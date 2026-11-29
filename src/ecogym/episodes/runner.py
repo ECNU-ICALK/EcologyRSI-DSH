@@ -77,9 +77,10 @@ from .workspace import LOCAL_STAGE, SCORED_STAGE, export_visible, task_brief
 
 EVENT_KINDS = frozenset({"episode_started", "episode_evaluated", "episode_submitted", "episode_note",
                          "expert_question", "episode_scored", "episode_finished"})
-PROMPT = ("请先阅读当前目录下的 TASK.md 和 AGENTS.md，然后独立完成任务：研究数据，编写并改进 submission/ 中的预测程序，"
-          "用 ecogym 工具检验；每当 evaluate_local 通过替换门槛时立即调用 submit 锁定里程碑（同代码复用缓存零耗时；"
-          "已有有效起始程序时无需重复提交未修改的原模板）。")
+PROMPT = ("请先阅读当前目录下的 TASK.md、AGENTS.md 和 data/profile.md（起始模板的完整本地检验明细已预置在 "
+          "data/start_eval.json 中，切勿在未改代码前空跑 evaluate_local），然后独立完成任务：在拟合期内部切分多窗口验证思路，"
+          "临时脚本与备份放在 ./notes/ 下（严禁写 /tmp/）；修改 submission/ 后用 evaluate_local 检验（前 3 次不同代码检验免费，"
+          "频繁刷检验会触发 Ladder 门槛抬升），通过替换门槛时立即调用 submit 锁定里程碑。")
 PREDICTIONS = "scored.npz"
 CONTINUE_SHARE = 0.25  # an agent that ends with more than this share of its time left gets a follow-up session
 MAX_CONTINUATIONS = 3
@@ -156,13 +157,18 @@ class Events:
             ledger.append(self.run_id, kind, body)
 
 
-def _final_program(tools: EpisodeTools, root: Path, programs: Path) -> dict[str, Any] | None:
-    """The submission selected by the local policy, else the starting program; with no
-    starting program (a harness without a template), a snapshot of the current submission/ directory."""
+def _final_program(tools: EpisodeTools, root: Path, programs: Path, *,
+                   allow_ratchet: bool = False) -> dict[str, Any] | None:
+    """The submission selected by the local policy, else an auto-ratcheted passing local eval (on timeout),
+    else the starting program; with no starting program, a snapshot of the current submission/ directory."""
 
     final = tools.final()
     if final is not None:
         return final
+    if allow_ratchet:
+        ratchet = tools.best_passing_eval()
+        if ratchet is not None:
+            return ratchet
     if tools.start is not None:
         return tools.start
     fallback = programs / "submissions" / "final-fallback" / "program"
@@ -264,6 +270,12 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                             on_close=close_tools, programs=programs)
         if selection_error is not None:
             raise selection_error
+        # Auto-Ratchet safety net: if the episode timed out before calling submit(), promote the best
+        # passing evaluate_local snapshot already verified & archived under programs/evals/<nnn>/program.
+        if session.status == "timeout" and tools.final() is None:
+            ratchet = tools.best_passing_eval()
+            if ratchet is not None:
+                final = ratchet
         if final is not None:
             if not session.trajectory["files"].get("workspace.tar.gz"):
                 raise RuntimeError("the selected program could not be archived")
@@ -288,6 +300,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                                            "coverage", "cells", "fit_seconds", "seconds", "errors", "references")}
     scored.update({"n": final.get("n") if final else None, "digest": final["digest"] if final else None,
                    "auto": bool(final.get("auto")) if final else False,
+                   "auto_ratchet": bool(final.get("auto_ratchet")) if final else False,
                    "start": bool(final.get("start")) if final else False, "predictions": PREDICTIONS,
                    "predictions_digest": file_digest(stored)})
     events("episode_scored", scored)

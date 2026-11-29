@@ -1073,27 +1073,45 @@ class Evolution:
             session = outcome["session"]
             budget = settings.minutes * 60
             stalled = _builder_stalled(outcome)
+            no_proposed = not any(item["status"] == "proposed" for item in outcome["candidates"])
             # failed calls kept the evolver from working for most of its time and it left nothing to compare: the
             # provider decided this generation, not the evidence (evo:0f0d4068b8b1 generation 5: 871 of 900 s, two
             # duplicates without proposals), so the generation is reviewed again rather than spent
-            crippled = stalled > STALL_SHARE * budget and not any(item["status"] == "proposed"
-                                                                  for item in outcome["candidates"])
-            if session["status"] != "infra_failed" and not crippled:
+            crippled = stalled > STALL_SHARE * budget and no_proposed
+            # Transient upstream content-filter / early-abort hiccup (e.g. PI_AI_ERROR sensitive content on step 8
+            # after 55 s leaving 0 candidates): retry cleanly once without failing the run.
+            early_abort = (
+                no_proposed
+                and float(session.get("seconds") or 0.0) < min(180.0, 0.25 * budget)
+                and (
+                    bool(session.get("upstream_error"))
+                    or (session.get("failed_calls") or 0) > 0
+                    or "sensitive" in str(session.get("final_text") or "").lower()
+                    or "pi_ai_error" in str(session.get("final_text") or "").lower()
+                )
+            )
+            if session["status"] != "infra_failed" and not crippled and not (early_abort and not reruns):
                 return outcome
             body = {"generation": generation, **stage_extra, **{key: session.get(key) for key in (
                 "status", "seconds", "tokens", "metered_tokens", "llm_calls", "answered_calls", "failed_calls",
                 "trajectory", "upstream_error", "stalled_seconds")}, "candidates": []}
-            if crippled and session["status"] != "infra_failed":
+            if early_abort and session["status"] != "infra_failed" and not crippled:
+                body["early_abort"] = (
+                    f"evolver ended early ({session.get('seconds', 0):.1f}s) with 0 candidates after upstream error; retrying once"
+                )
+                body["rerun"] = True
+            elif crippled and session["status"] != "infra_failed":
                 body["status"] = "infra_failed"
                 body["stalled"] = (f"failed model calls kept the evolver from working for {stalled:.0f} of its "
                                    f"{budget:.0f} seconds and it left no candidate to compare")
-            if gate is not None and gate.limit > 0 and not reruns:
+            if not body.get("rerun") and gate is not None and gate.limit > 0 and not reruns:
                 body["rerun"] = True
             self._log(run_id, "evolver_finished", body)
             if body.get("rerun"):  # one more session, after the outage if the service is down
                 reruns += 1
-                if gate.confirm(session.get("upstream_error") or body.get("stalled") or ""):
-                    gate.wait(self.cancel)  # ServiceDown once the outage outlasts outage_minutes
+                if gate is not None and not body.get("early_abort"):
+                    if gate.confirm(session.get("upstream_error") or body.get("stalled") or ""):
+                        gate.wait(self.cancel)  # ServiceDown once the outage outlasts outage_minutes
                 continue
             raise ServiceDown(f"the evolver got no model reply: {session.get('upstream_error') or 'service failure'}"
                               if not body.get("stalled") else f"the evolver could not work: {body['stalled']} "
@@ -1376,8 +1394,14 @@ class Evolution:
                     task_difficulty=difficulty,
                 )
 
+            auto_relay_fast = (
+                not config.template_fast_track
+                and total_stages > 1
+                and _recent_template_keep_rate(view) >= 0.90
+            )
             stage_fast = (
-                bool(stage_found) and config.template_fast_track
+                bool(stage_found)
+                and (config.template_fast_track or auto_relay_fast)
                 and all(item.get("template_only") for item in stage_found)
             )
             if not stage_found:
@@ -1728,6 +1752,20 @@ class Evolution:
             entry["service_reruns"] = unstable
         self._notify("episode", entry)
         return entry
+
+
+def _recent_template_keep_rate(view: dict[str, Any], *, min_episodes: int = 8) -> float:
+    """Share of scored episodes in the most recent finished non-baseline round that scored on the start template."""
+
+    for round_ in reversed(view.get("rounds") or ()):
+        if not round_.get("finished") or int(round_.get("generation") or 0) == 0:
+            continue
+        eps = [e for e in (round_.get("episodes") or ()) if usable(e) and not e.get("fast_track")]
+        if len(eps) < min_episodes:
+            return 0.0
+        kept = sum(1 for e in eps if e.get("scored_start"))
+        return kept / len(eps)
+    return 0.0
 
 
 __all__ = ["Evolution", "EvolveConfig", "RunBusy", "RunStopped", "ServiceDown", "Snapshot", "State", "claim_resume",

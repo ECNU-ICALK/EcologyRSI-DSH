@@ -253,14 +253,18 @@ def select_finalists(
 
     When the same candidate (matched by behavior/digest, e.g. a stage-1 leader cross-checked on stage-2's
     complementary tasks) was evaluated in multiple stages, its per-task paired deltas are merged across stages
-    so cross-batch generalization directly governs finalist selection. When ``skip_if_all_worse`` is True and
-    every scored candidate falls below ``-min_delta`` without beating the incumbent, returns ``[]`` to avoid
-    wasting a full-suite final gate on clearly dominated candidates.
+    so cross-batch generalization directly governs finalist selection. To eliminate cross-subset baseline-difficulty
+    bias (where a Stage-1 runner-up tested only on low-baseline tasks could otherwise outscore a 2-stage survivor
+    or Stage-2 head-to-head winner), finalists are ranked by head-to-head final-stage dominance, cross-stage
+    coverage, and headroom-normalized task gain ``delta / max(0.20, 1 - incumbent)``.
     """
 
     if limit <= 0:
         return []
     merged: dict[str, dict[str, Any]] = {}
+    final_stage = max((int(sr.get("stage") or 0) for sr in stage_records), default=0)
+    final_stage_deltas: dict[str, tuple[bool, float]] = {}  # key -> (beats_incumbent, stage_mean_delta)
+    final_carried_keys: set[str] = set()
     for stage_rec in stage_records:
         stage_num = int(stage_rec.get("stage") or 0)
         by_name = {str(item["name"]): item for item in stage_rec.get("candidates") or [] if item.get("digest")}
@@ -269,6 +273,11 @@ def select_finalists(
             if not cand or not cand.get("digest"):
                 continue
             key = str(cand.get("behavior") or cand["digest"])
+            if stage_num == final_stage:
+                if cand.get("carried_leader"):
+                    final_carried_keys.add(key)
+                if _finite(row.get("mean_delta")):
+                    final_stage_deltas[key] = (bool(row.get("beats_incumbent")), float(row["mean_delta"]))
             bucket = merged.get(key)
             if bucket is None:
                 bucket = {
@@ -277,6 +286,7 @@ def select_finalists(
                     "label": str(row.get("label") or cand.get("label") or cand["name"]),
                     "name": str(cand["name"]),
                     "task_deltas": {},  # task_id -> list[float]
+                    "task_norm_deltas": {},  # task_id -> list[float]
                     "raw_scores": {},  # task_id -> list[float]
                     "stages_seen": [],
                     "fallback_row": row,
@@ -295,18 +305,37 @@ def select_finalists(
                 if not tid:
                     continue
                 if _finite(td.get("delta")):
-                    bucket["task_deltas"].setdefault(tid, []).append(float(td["delta"]))
+                    d_val = float(td["delta"])
+                    bucket["task_deltas"].setdefault(tid, []).append(d_val)
+                    inc_val = td.get("incumbent")
+                    if _finite(inc_val):
+                        headroom = max(0.20, 1.0 - max(0.0, float(inc_val)))
+                        bucket["task_norm_deltas"].setdefault(tid, []).append(d_val / headroom)
+                    else:
+                        bucket["task_norm_deltas"].setdefault(tid, []).append(d_val)
                 if _finite(td.get("candidate")):
                     bucket["raw_scores"].setdefault(tid, []).append(float(td["candidate"]))
 
+    # Determine head-to-head champion on the final relay stage when a carried leader was cross-checked there.
+    h2h_champion_key: str | None = None
+    if final_stage > 1 and final_carried_keys:
+        beating_final = [(k, d) for k, (b, d) in final_stage_deltas.items() if b]
+        if beating_final:
+            best_k, best_d = max(beating_final, key=lambda pair: pair[1])
+            carried_deltas = [final_stage_deltas[k][1] for k in final_carried_keys if k in final_stage_deltas]
+            if best_k in final_carried_keys or (carried_deltas and best_d > max(carried_deltas) + 1e-9):
+                h2h_champion_key = best_k
+
     scored: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-    for bucket in merged.values():
+    for key, bucket in merged.items():
         fb = bucket["fallback_row"]
         if bucket["task_deltas"]:
             per_task = [sum(vals) / len(vals) for vals in bucket["task_deltas"].values()]
             paired = len(per_task)
             better = sum(1 for d in per_task if d > 0.0)
             mean_delta: float | None = round(sum(per_task) / paired, 6)
+            norm_per_task = [sum(vals) / len(vals) for vals in bucket["task_norm_deltas"].values()]
+            norm_mean_delta: float | None = round(sum(norm_per_task) / len(norm_per_task), 6) if norm_per_task else mean_delta
             win_rate = better / paired
             beats = bool(mean_delta > 0.0 and better >= paired / 2.0)
             total_tasks = max(paired, int(fb.get("total_tasks") or paired))
@@ -314,6 +343,7 @@ def select_finalists(
             paired = int(fb.get("paired") or 0)
             better = int(fb.get("better") or 0)
             mean_delta = float(fb["mean_delta"]) if _finite(fb.get("mean_delta")) else None
+            norm_mean_delta = mean_delta
             win_rate = float(fb.get("win_rate") or 0.0)
             beats = bool(fb.get("beats_incumbent"))
             total_tasks = int(fb.get("total_tasks") or 0)
@@ -322,11 +352,15 @@ def select_finalists(
             mean_score: float | None = sum(raw_means) / len(raw_means)
         else:
             mean_score = float(fb["mean_score"]) if _finite(fb.get("mean_score")) else None
+        is_h2h_champ = bool(beats and key == h2h_champion_key)
+        stages_bonus = len(bucket["stages_seen"]) if beats else 0
         score_key = (
             beats,
             paired > 0,
+            is_h2h_champ,
+            stages_bonus,
+            norm_mean_delta if norm_mean_delta is not None else -math.inf,
             mean_delta if mean_delta is not None else -math.inf,
-            len(bucket["stages_seen"]),
             bucket["stage"],
             win_rate,
             mean_score if mean_score is not None else -math.inf,
@@ -339,6 +373,8 @@ def select_finalists(
                 "name": bucket["name"],
                 "label": bucket["label"],
                 "mean_delta": mean_delta,
+                "norm_mean_delta": norm_mean_delta,
+                "h2h_champion": is_h2h_champ,
                 "better": better,
                 "paired": paired,
                 "total_tasks": total_tasks,

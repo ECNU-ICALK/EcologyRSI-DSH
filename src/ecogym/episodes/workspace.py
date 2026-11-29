@@ -109,7 +109,14 @@ def data_profile(
         cells = [cell for cell in start_report["cells"] if isinstance(cell.get("skill"), (int, float))]
         score = start_report.get("score")
         score_s = f"{float(score):+.4f}" if isinstance(score, (int, float)) else "–"
-        lines += ["", f"## 起始模板本地检验短板（总分 {score_s}，状态 `{start_report.get('status')}`）", ""]
+        lines += [
+            "",
+            f"## 起始模板本地检验短板与全格明细（总分 {score_s}，状态 `{start_report.get('status')}`）",
+            "",
+            "以下为宿主在回合开始前预计算的完整 `evaluate_local` 基准结果（JSON 见 `data/start_eval.json`），"
+            "**无需在修改代码前空跑 `evaluate_local`**。",
+            "",
+        ]
         by_h: dict[int, list[float]] = {}
         for cell in cells:
             _, _, hz = str(cell.get("cell", "")).partition("@")
@@ -118,13 +125,19 @@ def data_profile(
         if by_h:
             h_parts = [f"h={h}: `{sum(vals) / len(vals):+.4f}`" for h, vals in sorted(by_h.items())]
             lines.append("- **分时距均值**：" + " · ".join(h_parts))
-        weakest = sorted(cells, key=lambda item: float(item["skill"]))[:4]
-        if weakest:
-            lines.append("- **最弱计分格（优先攻克）**：")
-            for cell in weakest:
+        ordered_cells = sorted(cells, key=lambda item: float(item["skill"]))
+        if ordered_cells:
+            lines += [
+                "- **全格本地技能明细（最弱计分格排最前，优先攻克）**：",
+                "",
+                "| 计分格（由弱到强） | 技能 | RMSE | 基线 RMSE | 样本数 |",
+                "|---|---:|---:|---:|---:|",
+            ]
+            for cell in ordered_cells:
                 lines.append(
-                    f"  - `{cell['cell']}`：技能 `{float(cell['skill']):+.4f}`"
-                    f"（RMSE `{float(cell.get('rmse', 0)):.4g}` vs 基线 `{float(cell.get('baseline_rmse', 0)):.4g}`）"
+                    f"| `{cell['cell']}` | `{float(cell['skill']):+.4f}` | "
+                    f"{float(cell.get('rmse', 0)):.4g} | {float(cell.get('baseline_rmse', 0)):.4g} | "
+                    f"{cell.get('n', '–')} |"
                 )
     return "\n".join(lines) + "\n"
 
@@ -174,6 +187,29 @@ def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
     (data_dir / "README.md").write_text(readme, encoding="utf-8")
     profile_text = data_profile(bench, bounds, list(columns), values, start_report=start_report)
     (data_dir / "profile.md").write_text(profile_text, encoding="utf-8")
+    if start_report is not None:
+        cells_map = {
+            str(cell["cell"]): {
+                "skill": round(float(cell["skill"]), 4),
+                "rmse": round(float(cell.get("rmse", 0.0)), 6),
+                "baseline_rmse": round(float(cell.get("baseline_rmse", 0.0)), 6),
+                "n": int(cell.get("n", 0)),
+            }
+            for cell in (start_report.get("cells") or ())
+            if isinstance(cell.get("skill"), (int, float))
+        }
+        start_eval = {
+            "status": start_report.get("status"),
+            "score": round(float(start_report["score"]), 4)
+            if isinstance(start_report.get("score"), (int, float)) else None,
+            "interval": [round(float(v), 4) for v in (start_report.get("interval") or [])],
+            "coverage": round(float(start_report.get("coverage", 0.0)), 3),
+            "fit_seconds": start_report.get("fit_seconds"),
+            "seconds": start_report.get("seconds"),
+            "cells": cells_map,
+        }
+        (data_dir / "start_eval.json").write_text(json.dumps(start_eval, ensure_ascii=False, indent=2),
+                                                  encoding="utf-8")
     return {"rows": int(keep.sum()), "columns": list(columns), "boundaries": bounds, "expert": bool(expert.strip())}
 
 
@@ -188,7 +224,8 @@ def _data_readme(bench: Bench, bounds: dict[str, Any], rows: int, coverage: dict
         "每个时间步一行，缺失值为空。",
         "- `columns.csv`：每列的含义、角色、单位、有效范围，以及读数保持可用的最长步数（用于前向填充）。",
         "- `spec.json`：裁判传给 `Predictor(spec)` 的同一份说明。",
-        "- `profile.md`：预计算的列分布、自相关与起始模板本地弱项画像（可直接参考，免去重复写基础 EDA）。",
+        "- `profile.md`：预计算的列分布、自相关与起始模板完整逐格基准画像（可直接参考，免去重复写基础 EDA）。",
+        "- `start_eval.json`（若有起始模板）：宿主预计算的起始模板 `evaluate_local` 完整 JSON（含总分、逐格技能与 RMSE），切勿在未改代码前空跑 `evaluate_local`。",
         "- `background.md`：任务提供的背景资料。",
         *(["- `expert.md`：领域专家的提示，以及对以往回合中问题的回答。"] if expert else []),
         "",
@@ -267,9 +304,9 @@ def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: 
 
 ## 数据与信息集
 
-- 数据都在 `data/` 下，先读 `data/README.md` 和 `data/profile.md`（已预计算各列分布与起始模板弱项）。
+- 数据都在 `data/` 下，先读 `data/README.md`、`data/profile.md` 与 `data/start_eval.json`（已预计算各列分布与起始模板全部逐格本地基准，**切勿在未改代码前空跑 `evaluate_local`**）。
 - 预报只能使用起点及以前的观测。{known_now}
-- 工作区以外的文件和网络都不可访问；`web_search` 可以用来查资料。
+- 沙箱只允许写入当前工作区目录：临时探针脚本、内部交叉验证与代码备份请放在 `./notes/` 下，**严禁读写 `/tmp/`**；工作区以外的文件和网络均不可访问，`web_search` 可以用来查资料。
 
 ## 提交
 

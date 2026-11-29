@@ -3233,9 +3233,13 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             defaults.local_selection ? h("label", { className: "eg-field" }, h("span", null, "提交选择"),
               h("select", { className: "eg-input", value: values.local_selection, onChange: set("local_selection") },
                 h("option", { value: "walk_forward/1" }, "双折因果前滚检验（推荐）"),
-                h("option", { value: "best_local/1" }, "保留最高分合格提交"),
+                h("option", { value: "best_local/1" }, "保留最高分合格提交（单窗旧版，易过拟合）"),
                 h("option", { value: "rolling_blocks/1" }, "要求多窗口一致"),
-                h("option", { value: "single_window/1" }, "使用最后一次合格提交"))) : null,
+                h("option", { value: "single_window/1" }, "使用最后一次合格提交")),
+              values.local_selection && values.local_selection !== "walk_forward/1"
+                ? h("small", { className: "eg-hint", style: { color: "var(--warn, #b45309)" } },
+                    "提示：非双折前滚策略缺少早期拟合折校验，强模板下容易过拟合本地短窗，建议改用「双折因果前滚检验」。")
+                : null) : null,
             field("outage_minutes", "模型服务故障时最多等几分钟", { type: "number", min: 0, step: 10 }, "测试请求也没有回复时不开始新回合、每分钟试一次；等满还没恢复，运行停下；0 = 不等")),
           h("div", { className: "eg-checks" },
             check("auto_resume", "自动继续：服务恢复后，或后端（DSH）重启后，后端自己接着运行"),

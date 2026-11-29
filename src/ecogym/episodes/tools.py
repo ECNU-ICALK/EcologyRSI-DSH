@@ -48,7 +48,12 @@ MAX_FILES = 300
 MAX_BYTES = 20_000_000
 SKIP = {"__pycache__", ".git", "tmp", ".ipynb_checkpoints"}
 NOTE_KINDS = ("finding", "lesson", "dead_end")
-REPLACE_MARGIN = 0.02  # local-score gain a submission needs over the starting program to replace it
+REPLACE_MARGIN = 0.02  # baseline local-score gain a submission needs over the starting program to replace it
+MIN_REPLACE_MARGIN = 0.010  # floor for adaptive headroom-scaled margin on already-strong templates
+HEADROOM_MARGIN_SCALE = 0.025  # margin = clip(0.025 * (1 - max(0, start_score)), 0.010, 0.020)
+LADDER_FREE_EVALS = 3  # first N distinct healthy local evaluations incur zero adaptive-query penalty
+LADDER_STEP_PENALTY = 0.0025  # extra margin per distinct healthy query beyond LADDER_FREE_EVALS (The Ladder)
+LADDER_MAX_PENALTY = 0.015
 SINGLE_WINDOW_SELECTION = "single_window/1"
 BEST_LOCAL_SELECTION = "best_local/1"
 ROLLING_SELECTION = "rolling_blocks/1"
@@ -66,7 +71,25 @@ WINDOW_LOSS_CAP = 0.02
 WALK_FORWARD_MEAN_MARGIN = 0.015
 WALK_FORWARD_PRE_FLOOR = 0.0
 WALK_FORWARD_HORIZON_CAP = 0.05
+WALK_FORWARD_WINDOW_LOSS_CAP = 0.025
 SCORE_TOLERANCE = 1e-12
+
+
+def effective_replace_margin(start_score: float | None, unique_evals: int = 0) -> float:
+    """Headroom-adaptive + Ladder-penalized local replacement margin.
+
+    Relaxes smoothly from ``REPLACE_MARGIN`` (0.020) down to ``MIN_REPLACE_MARGIN`` (0.010) when the starting
+    template is already strong (``start_score > 0.20``), while tightening by ``LADDER_STEP_PENALTY`` per
+    distinct healthy local query beyond ``LADDER_FREE_EVALS`` to deter test-on-gate p-hacking.
+    """
+
+    if start_score is None or not math.isfinite(start_score):
+        base = REPLACE_MARGIN
+    else:
+        headroom = max(0.0, 1.0 - max(0.0, float(start_score)))
+        base = max(MIN_REPLACE_MARGIN, min(REPLACE_MARGIN, HEADROOM_MARGIN_SCALE * headroom))
+    penalty = min(LADDER_MAX_PENALTY, LADDER_STEP_PENALTY * max(0, int(unique_evals) - LADDER_FREE_EVALS))
+    return round(base + penalty, 6)
 
 
 def selection_rule_text(policy: str) -> str:
@@ -74,9 +97,12 @@ def selection_rule_text(policy: str) -> str:
         return f"评分用最后一次被接受、且本地总分比起始程序高至少 {REPLACE_MARGIN:g} 的提交，否则用起始程序。"
     if policy == WALK_FORWARD_SELECTION:
         return (
-            f"候选须完成本地检验并覆盖所有计分格；相对有效起始程序，近期本地窗口总分须提高至少 {REPLACE_MARGIN:g}，"
-            f"且在拟合期内部留出的更早因果前滚折上不退化（≥ {WALK_FORWARD_PRE_FLOOR:+.2g}）、"
-            f"两折平均增益至少 {WALK_FORWARD_MEAN_MARGIN:g}、"
+            f"候选须完成本地检验并覆盖所有计分格；相对有效起始程序，近期本地窗口总分须提高至少有效替换门槛"
+            f"（常规 {REPLACE_MARGIN:g}，强模板按剩余空间适度放宽至最低 {MIN_REPLACE_MARGIN:g}，"
+            f"前 {LADDER_FREE_EVALS} 次不同代码检验免费，超出后每次 +{LADDER_STEP_PENALTY:g} 防刷分惩罚）、"
+            f"3 个子窗口均无严重退化（≥ -{WALK_FORWARD_WINDOW_LOSS_CAP:g}）、"
+            f"在拟合期内部留出的更早因果前滚折上不退化（≥ {WALK_FORWARD_PRE_FLOOR:+.2g}）、"
+            f"两折平均增益达到有效门槛的 75%（常规 {WALK_FORWARD_MEAN_MARGIN:g}）、"
             f"近期折及双折平均任一时距退化均不超过 {WALK_FORWARD_HORIZON_CAP:g}。"
             "满足条件的提交中双折均分最高者用于评分，没有通过则继续用起始程序；"
             "拟合期过短不足以切分前滚折时退回近期窗口最高分规则；起始程序无效时可用通过完整性检验的提交恢复。"
@@ -86,7 +112,8 @@ def selection_rule_text(policy: str) -> str:
     windows = (f"将至少 {MIN_BLOCKS} 个时间块顺序分成 {WINDOW_COUNT} 个窗口，至少两个窗口进步，"
                f"每个窗口的退化不得超过 {WINDOW_LOSS_CAP:g}。" if policy == ROLLING_SELECTION
                else f"本地结果附带 {WINDOW_COUNT} 个窗口的稳定性诊断。")
-    return (f"候选须完成本地检验并覆盖所有计分格；相对有效起始程序，本地总分须提高至少 {REPLACE_MARGIN:g}。"
+    return (f"候选须完成本地检验并覆盖所有计分格；相对有效起始程序，本地总分须提高至少 {REPLACE_MARGIN:g}"
+            f"（前 {LADDER_FREE_EVALS} 次不同代码检验免费，超出后每次 +{LADDER_STEP_PENALTY:g}）。"
             f"{windows}满足条件的提交中本地总分最高者用于评分，"
             "没有通过的提交则继续用起始程序。起始程序无效时，可用通过完整性检验的提交恢复。")
 
@@ -96,7 +123,7 @@ def _healthy(report: dict[str, Any]) -> bool:
             and math.isfinite(report["score"]))
 
 
-def rolling_selection(candidate: Evaluation, start: Evaluation) -> dict[str, Any]:
+def rolling_selection(candidate: Evaluation, start: Evaluation, *, margin: float = REPLACE_MARGIN) -> dict[str, Any]:
     """Paired local-stage selection, with whole calendar blocks shared by the two programs."""
 
     stage = candidate.stage
@@ -105,7 +132,7 @@ def rolling_selection(candidate: Evaluation, start: Evaluation) -> dict[str, Any
     blocks = np.unique(stage.blocks)
     delta = candidate.score() - start.score()
     result = {"policy": ROLLING_SELECTION, "passed": False, "eligible_blocks": int(blocks.size),
-              "delta": delta, "windows": []}
+              "delta": delta, "effective_margin": margin, "windows": []}
     if blocks.size < MIN_BLOCKS:
         return {**result, "reason": "insufficient_blocks"}
     windows = result["windows"]
@@ -119,7 +146,7 @@ def rolling_selection(candidate: Evaluation, start: Evaluation) -> dict[str, Any
     gains = [window["delta"] for window in windows]
     if not math.isfinite(delta) or not all(math.isfinite(gain) for gain in gains):
         return {**result, "reason": "nonfinite_score"}
-    if delta + SCORE_TOLERANCE < REPLACE_MARGIN:
+    if delta + SCORE_TOLERANCE < margin:
         return {**result, "reason": "overall_gain_below_margin"}
     if min(gains) < -WINDOW_LOSS_CAP - SCORE_TOLERANCE:
         return {**result, "reason": "window_loss_above_cap"}
@@ -142,15 +169,20 @@ def walk_forward_selection(
     start_pre: Evaluation | None = None,
     pre_available: bool = True,
     pre_invalid: bool = False,
+    margin: float | None = None,
 ) -> dict[str, Any]:
     """Two-fold causal walk-forward selection across ``calibration_pre`` and ``calibration_uq``."""
 
-    diagnostic = rolling_selection(candidate, start)
+    eff_margin = REPLACE_MARGIN if margin is None else float(margin)
+    eff_mean_margin = round(0.75 * eff_margin, 6)
+    diagnostic = rolling_selection(candidate, start, margin=eff_margin)
     uq_delta = diagnostic["delta"]
     cand_h = horizon_objectives(candidate)
     start_h = horizon_objectives(start)
     uq_h_deltas = {str(h): round(cand_h[h] - start_h[h], 4) for h in start_h if h in cand_h}
     min_uq_h = min((cand_h[h] - start_h[h] for h in start_h if h in cand_h), default=0.0)
+    win_gains = [w["delta"] for w in diagnostic["windows"] if isinstance(w.get("delta"), (int, float))]
+    min_win = min(win_gains) if len(win_gains) >= WINDOW_COUNT else 0.0
     base = {
         **diagnostic,
         "policy": WALK_FORWARD_SELECTION,
@@ -159,11 +191,15 @@ def walk_forward_selection(
         "window_reason": diagnostic["reason"],
         "uq_horizons": uq_h_deltas,
         "pre_available": pre_available,
+        "effective_margin": eff_margin,
+        "effective_mean_margin": eff_mean_margin,
     }
-    if not math.isfinite(uq_delta) or not math.isfinite(min_uq_h):
+    if not math.isfinite(uq_delta) or not math.isfinite(min_uq_h) or not math.isfinite(min_win):
         return {**base, "reason": "nonfinite_score"}
-    if uq_delta + SCORE_TOLERANCE < REPLACE_MARGIN:
+    if uq_delta + SCORE_TOLERANCE < eff_margin:
         return {**base, "reason": "overall_gain_below_margin"}
+    if len(win_gains) >= WINDOW_COUNT and min_win < -WALK_FORWARD_WINDOW_LOSS_CAP - SCORE_TOLERANCE:
+        return {**base, "reason": "window_loss_above_cap"}
     if min_uq_h < -WALK_FORWARD_HORIZON_CAP - SCORE_TOLERANCE:
         return {**base, "reason": "horizon_loss_above_cap"}
     if not pre_available:
@@ -199,7 +235,7 @@ def walk_forward_selection(
         return {**enriched, "reason": "pre_fold_regression"}
     if min_wf_h < -WALK_FORWARD_HORIZON_CAP - SCORE_TOLERANCE:
         return {**enriched, "reason": "horizon_loss_above_cap"}
-    if wf_delta + SCORE_TOLERANCE < WALK_FORWARD_MEAN_MARGIN:
+    if wf_delta + SCORE_TOLERANCE < eff_mean_margin:
         return {**enriched, "reason": "walk_forward_gain_below_margin"}
     return {**enriched, "passed": True, "reason": "passed"}
 
@@ -367,11 +403,21 @@ def builtin_submission_audit(
 
     warnings: list[str] = []
     if start_digest and digest and digest == start_digest:
-        warnings.append("当前 submission/ 与起始模板内容完全相同，未产生有效代码改动。")
+        warnings.append(
+            "当前 submission/ 与起始模板内容完全相同，未产生有效代码改动"
+            "（起始模板完整逐格基准已预置在 data/start_eval.json 与 data/profile.md 中，无需空跑 evaluate_local）。"
+        )
     if summary.get("status") == "ok":
         cells = summary.get("cells") or {}
         if cells and all(abs(float(item.get("skill") or 0.0)) < 1e-4 for item in cells.values()):
             warnings.append("全部计分格技能接近 0（与朴素基线无差），请检查残差方向或模型预测是否生效。")
+    else:
+        errs = [str(e) for e in (summary.get("errors") or ())]
+        err_blob = " ".join(errs) + " " + str(summary.get("stderr_tail") or "")
+        if "NameError:" in err_blob:
+            warnings.append("检测到 NameError：修改 predictor.py 前请先读清循环与推导式作用域变量，并用 python -m py_compile 或冒烟脚本验证后再调 evaluate_local。")
+        if "KeyError:" in err_blob:
+            warnings.append("检测到 KeyError：请勿硬编码特定任务的列名，应通过 spec['targets'] 或 data/columns.csv 的 role 动态发现输入列。")
     uq_h = selection.get("uq_horizons") or {}
     bad_h = [(k, float(v)) for k, v in uq_h.items() if isinstance(v, (int, float)) and float(v) < -0.03]
     if bad_h:
@@ -379,8 +425,9 @@ def builtin_submission_audit(
         warnings.append(f"存在显著退化时距：{desc}，建议按短/长时距分开建模或增强长时距收缩正则。")
     delta = selection.get("delta")
     pre_delta = selection.get("pre_delta")
+    eff_margin = selection.get("effective_margin", REPLACE_MARGIN)
     if (isinstance(delta, (int, float)) and isinstance(pre_delta, (int, float))
-            and float(delta) > REPLACE_MARGIN and float(pre_delta) < 0.0):
+            and float(delta) > float(eff_margin) and float(pre_delta) < 0.0):
         warnings.append(
             f"近期检验窗增益 {delta:+.4f}，但更早拟合折前滚变化 {pre_delta:+.4f}，疑似过拟合近期窗口。"
         )
@@ -495,6 +542,8 @@ class EpisodeTools:
             self._local_cache[(start["digest"], LOCAL_STAGE)] = (start["report"], start["evaluation"])
         self.submissions: list[dict[str, Any]] = []
         self.evaluations = 0
+        self._unique_eval_digests: set[str] = set()
+        self._best_passing_eval: dict[str, Any] | None = None
         self.notes: list[dict[str, Any]] = []
         self.questions: list[dict[str, Any]] = []
         self.rescue_triggered = False
@@ -596,6 +645,25 @@ class EpisodeTools:
                 self.start_cache.set_pre(self.bench, start_digest, self.limits, result)
             return result
 
+    def _unique_eval_count(self, digest: str | None, *, healthy: bool) -> int:
+        start_digest = self.start.get("digest") if self.start else None
+        with self._lock:
+            if healthy and digest and digest != start_digest:
+                self._unique_eval_digests.add(digest)
+            return len(self._unique_eval_digests)
+
+    def _effective_margin(self, unique_evals: int) -> float:
+        start_score: float | None = None
+        if self.start is not None:
+            raw = (self.start.get("local") or {}).get("score")
+            if isinstance(raw, (int, float)) and math.isfinite(raw):
+                start_score = float(raw)
+            elif "evaluation" in self.start:
+                val = self.start["evaluation"].score()
+                if math.isfinite(val):
+                    start_score = float(val)
+        return effective_replace_margin(start_score, unique_evals)
+
     def _run_local(self, kind: str) -> tuple[int, str, Path, dict[str, Any], bool, dict[str, Any]]:
         self._open()
         if clock.now() > self.deadline:
@@ -606,21 +674,28 @@ class EpisodeTools:
         digest = snapshot(self.root / "work" / "submission", program)
         report, evaluation, reused = self._judge_stage(program, digest, LOCAL_STAGE)
         summary = _summary(report)
-        accepted, selection = self._selection(report, evaluation, summary, program=program, digest=digest)
+        unique_evals = self._unique_eval_count(digest, healthy=_healthy(report))
+        accepted, selection = self._selection(
+            report, evaluation, summary, program=program, digest=digest, unique_evals=unique_evals
+        )
         selection["candidate_score"] = report["score"]
+        selection["unique_evaluations"] = unique_evals
         if reused:
             selection["reused_local"] = True
         return number, digest, program, summary, accepted, selection
 
     def _selection(self, report: dict[str, Any], evaluation: Evaluation, summary: dict[str, Any], *,
-                   program: Path | None = None, digest: str | None = None) -> tuple[bool, dict[str, Any]]:
+                   program: Path | None = None, digest: str | None = None,
+                   unique_evals: int = 0) -> tuple[bool, dict[str, Any]]:
         policy = self.selection_policy
+        margin = self._effective_margin(unique_evals)
         if policy == SINGLE_WINDOW_SELECTION:
             accepted = summary["status"] == "ok" and summary["coverage"] > 0
             gain = None if self.start is None else summary["score"] - self.start["local"]["score"]
             passed = accepted and (self.start is None or
                                    summary["score"] >= self.start["local"]["score"] + REPLACE_MARGIN)
             return accepted, {"policy": policy, "passed": passed, "delta": gain,
+                              "effective_margin": REPLACE_MARGIN,
                               "reason": "passed" if passed else "below_margin" if accepted else "invalid_submission"}
         accepted = _healthy(report)
         if not accepted:
@@ -633,13 +708,19 @@ class EpisodeTools:
         if policy == WALK_FORWARD_SELECTION:
             pre_stage = calibration_pre_stage(self.bench)
             if pre_stage is None:
-                return True, walk_forward_selection(evaluation, self.start["evaluation"], pre_available=False)
-            prelim = walk_forward_selection(evaluation, self.start["evaluation"], pre_available=False)
+                return True, walk_forward_selection(
+                    evaluation, self.start["evaluation"], pre_available=False, margin=margin
+                )
+            prelim = walk_forward_selection(
+                evaluation, self.start["evaluation"], pre_available=False, margin=margin
+            )
             if not prelim["passed"]:
                 return True, {**prelim, "passed": False, "pre_available": True}
             start_pre = self._start_pre_evaluation()
             if start_pre is None or program is None:
-                return True, walk_forward_selection(evaluation, self.start["evaluation"], pre_available=False)
+                return True, walk_forward_selection(
+                    evaluation, self.start["evaluation"], pre_available=False, margin=margin
+                )
             pre_report, cand_pre, _ = self._judge_stage(program, digest, PRE_LOCAL_STAGE)
             return True, walk_forward_selection(
                 evaluation,
@@ -648,19 +729,37 @@ class EpisodeTools:
                 start_pre=start_pre,
                 pre_available=True,
                 pre_invalid=not _healthy(pre_report),
+                margin=margin,
             )
-        diagnostic = rolling_selection(evaluation, self.start["evaluation"])
+        diagnostic = rolling_selection(evaluation, self.start["evaluation"], margin=margin)
         if policy == ROLLING_SELECTION:
             return True, diagnostic
         gain = diagnostic["delta"]
-        passed = gain >= REPLACE_MARGIN
+        passed = gain >= margin
         return True, {**diagnostic, "policy": policy, "passed": passed,
+                      "effective_margin": margin,
                       "reason": "passed" if passed else "overall_gain_below_margin",
                       "window_passed": diagnostic["passed"], "window_reason": diagnostic["reason"]}
 
     def best_local(self) -> dict[str, Any] | None:
         accepted = [item for item in self.submissions if item.get("accepted")]
         return max(accepted, key=lambda item: item["local"]["score"], default=None)
+
+    def best_passing_eval(self) -> dict[str, Any] | None:
+        """Best passing ``evaluate_local`` snapshot saved as an auto-ratchet safety net on timeout."""
+
+        with self._lock:
+            return dict(self._best_passing_eval) if self._best_passing_eval is not None else None
+
+    def _rank_key(self, item: dict[str, Any]) -> tuple[float, float, int]:
+        sel = item["local_selection"]
+        if self.selection_policy == WALK_FORWARD_SELECTION:
+            return (
+                float(sel.get("walk_forward_score", sel["candidate_score"])),
+                float(sel["candidate_score"]),
+                -int(item["n"]),
+            )
+        return (float(sel["candidate_score"]), float(sel["candidate_score"]), -int(item["n"]))
 
     def replaces_start(self, item: dict[str, Any]) -> bool:
         """Whether the submission passed the replacement policy at the time of its local check."""
@@ -691,16 +790,25 @@ class EpisodeTools:
         if left <= 0 or left > window:
             return None
         self.rescue_triggered = True
+        has_valid_start = bool(self.start is not None and self.start.get("healthy"))
         custom = self.root / "harness" / "hooks" / "rescue.md"
         if custom.is_file() and not custom.is_symlink():
             try:
                 text = custom.read_text(encoding="utf-8", errors="replace").strip()[:1500]
                 if text:
-                    return f"[预算告急救援 · 剩 {left / 60:.1f} 分钟]\n{text}"
+                    anchor = ("（注：当前存在有效起始模板保底，未替换时默认按起始模板评分，不会记 0 分。）\n"
+                              if has_valid_start else "")
+                    return f"[预算告急救援 · 剩 {left / 60:.1f} 分钟]\n{anchor}{text}"
             except OSError:
                 pass
+        if has_valid_start:
+            return (
+                f"[预算告急救援 · 剩 {left / 60:.1f} 分钟] 尚无通过替换条件的合格提交（当前自动保底使用起始模板，不会记 0 分）。"
+                "请立即停止开放式探索：若当前改动已通过或接近替换门槛请立刻 evaluate_local + submit；"
+                "若改动幅度较小但多窗稳定为正，可 submit 记录该思路（供后续代际提取）并整理最终回复。"
+            )
         return (
-            f"[预算告急救援 · 剩 {left / 60:.1f} 分钟] 尚无通过替换条件的合格提交！"
+            f"[预算告急救援 · 剩 {left / 60:.1f} 分钟] 尚无合格提交且无有效起始模板保底！"
             "请立即停止开放式探索，保留当前本地表现最稳的改动，调用 evaluate_local 确认覆盖率与增益后立刻 submit 锁定。"
         )
 
@@ -711,7 +819,15 @@ class EpisodeTools:
         hook = self.root / "harness" / "hooks" / "audit_submission.py"
         hook_error: str | None = None
         if hook.is_file() and not hook.is_symlink():
-            extra, error = run_audit_hook(hook, self.runtime, summary=summary, selection=selection, program=program)
+            final = self.final()
+            enriched_sel = {
+                **selection,
+                "has_valid_start": bool(self.start is not None and self.start.get("healthy")),
+                "scored_now": final["n"] if final is not None else ("start" if self.start is not None else None),
+                "evaluations_count": self.evaluations,
+                "unique_evaluations": len(self._unique_eval_digests),
+            }
+            extra, error = run_audit_hook(hook, self.runtime, summary=summary, selection=enriched_sel, program=program)
             if extra:
                 self.hook_fired = True
                 warnings.extend(extra)
@@ -722,10 +838,13 @@ class EpisodeTools:
     def task_info(self) -> dict[str, Any]:
         best, final = self.best_local(), self.final()
         rescue = self._pacing_notice()
+        unique_evals = len(self._unique_eval_digests)
         return {
             "minutes_left": round(max(0.0, self.deadline - clock.now()) / 60, 1),
             **self.usage(),
             "local_evaluations": self.evaluations,
+            "unique_evaluations": unique_evals,
+            "current_replace_margin": self._effective_margin(unique_evals),
             "start_local_score": None if self.start is None else self.start["local"]["score"],
             "submissions": [{"n": item["n"], "digest": item["digest"][:12], "local_score": item["local"]["score"],
                              "accepted": item["accepted"], "replaces_start": self.replaces_start(item),
@@ -738,11 +857,31 @@ class EpisodeTools:
         }
 
     def evaluate_local(self) -> dict[str, Any]:
-        number, digest, program, summary, _, selection = self._run_local("evals")
+        number, digest, program, summary, accepted, selection = self._run_local("evals")
         with self._lock:
             self._open()
             self.evaluations += 1
+            if accepted and selection.get("passed"):
+                cand = {
+                    "n": number,
+                    "digest": digest,
+                    "program": str(program),
+                    "auto_ratchet": True,
+                    "local": summary,
+                    "local_selection": selection,
+                }
+                if (self._best_passing_eval is None
+                        or self._rank_key(cand) > self._rank_key(self._best_passing_eval)):
+                    self._best_passing_eval = cand
+            unique_evals = len(self._unique_eval_digests)
         audit_warnings, hook_error = self._audit_submission(program, digest, summary, selection)
+        if unique_evals >= LADDER_FREE_EVALS and self.selection_policy != SINGLE_WINDOW_SELECTION:
+            next_margin = self._effective_margin(unique_evals + 1)
+            audit_warnings = [
+                *audit_warnings,
+                f"已用 {unique_evals} 次不同代码本地检验（前 {LADDER_FREE_EVALS} 次免费）；"
+                f"继续新增检验将使替换门槛按 Ladder 规则抬升至 {next_margin:+.4f}，建议先在拟合期内部切分滚动窗离线筛优后再调 evaluate_local。",
+            ][:HOOK_MAX_WARNINGS]
         rescue = self._pacing_notice()
         self.event("episode_evaluated", {"n": number, "digest": digest, "local": summary,
                                          "local_selection": selection,
@@ -765,6 +904,8 @@ class EpisodeTools:
                                          "replaces_start": replaces,
                                          **({"audit_warnings": audit_warnings} if audit_warnings else {}),
                                          **({"hook_error": hook_error} if hook_error else {})})
+        eff_margin = selection.get("effective_margin", REPLACE_MARGIN)
+        eff_mean_margin = selection.get("effective_mean_margin", WALK_FORWARD_MEAN_MARGIN)
         if not accepted:
             verdict = f"未接受。请检查本地检验状态、成绩和预报覆盖率。现在评分用{self.scored_text()}。"
         elif replaces and self.final() is record:
@@ -779,7 +920,9 @@ class EpisodeTools:
             caution = "本地检验期比隐藏期短得多，这么小的提升常常不能在隐藏期上成立。" if small and gain > 0 else ""
             detail = ""
             if small:
-                detail = f"：本地比起始程序 {gain:+.4f}，替换至少要高 {REPLACE_MARGIN:g}"
+                detail = f"：本地比起始程序 {gain:+.4f}，替换至少要高 {eff_margin:g}"
+            elif reason == "window_loss_above_cap":
+                detail = f"：存在本地子窗口显著退化（超过单窗上限 {WALK_FORWARD_WINDOW_LOSS_CAP:g}）"
             elif reason == "pre_fold_regression" and isinstance(selection.get("pre_delta"), (int, float)):
                 detail = (f"：近期窗口 {gain:+.4f}，但更早拟合折前滚检验 {selection['pre_delta']:+.4f}"
                           "（发生跨时间段退化，疑似过拟合近期窗口）")
@@ -789,7 +932,7 @@ class EpisodeTools:
                 selection.get("walk_forward_delta"), (int, float)
             ):
                 detail = (f"：双折平均增益 {selection['walk_forward_delta']:+.4f}，"
-                          f"至少需要 {WALK_FORWARD_MEAN_MARGIN:g}")
+                          f"至少需要 {eff_mean_margin:g}")
             verdict = f"已接受，未达到本地替换条件{detail}。现在评分用{self.scored_text()}。{caution}"
         return {"n": number, "digest": digest[:12], "accepted": accepted, "replaces_start": replaces,
                 "verdict": verdict, "local_selection": selection, **summary,
@@ -830,8 +973,10 @@ class EpisodeTools:
         return {"recorded": True, "message": "已转给专家；不会立即回答，请继续工作。"}
 
 
-__all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "LOCAL_SELECTION_POLICIES", "REPLACE_MARGIN",
-           "ROLLING_SELECTION", "SINGLE_WINDOW_SELECTION", "WALK_FORWARD_HORIZON_CAP", "WALK_FORWARD_MEAN_MARGIN",
-           "WALK_FORWARD_PRE_FLOOR", "WALK_FORWARD_SELECTION", "EpisodeTools", "StartCache",
-           "builtin_submission_audit", "horizon_objectives", "rolling_selection", "run_audit_hook",
+__all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "HEADROOM_MARGIN_SCALE", "LADDER_FREE_EVALS",
+           "LADDER_MAX_PENALTY", "LADDER_STEP_PENALTY", "LOCAL_SELECTION_POLICIES", "MIN_REPLACE_MARGIN",
+           "REPLACE_MARGIN", "ROLLING_SELECTION", "SINGLE_WINDOW_SELECTION", "WALK_FORWARD_HORIZON_CAP",
+           "WALK_FORWARD_MEAN_MARGIN", "WALK_FORWARD_PRE_FLOOR", "WALK_FORWARD_SELECTION",
+           "WALK_FORWARD_WINDOW_LOSS_CAP", "EpisodeTools", "StartCache", "builtin_submission_audit",
+           "effective_replace_margin", "horizon_objectives", "rolling_selection", "run_audit_hook",
            "selection_rule_text", "snapshot", "starting_program", "walk_forward_selection"]
