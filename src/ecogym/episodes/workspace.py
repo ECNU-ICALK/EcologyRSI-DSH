@@ -225,7 +225,8 @@ def _data_readme(bench: Bench, bounds: dict[str, Any], rows: int, coverage: dict
         "- `columns.csv`：每列的含义、角色、单位、有效范围，以及读数保持可用的最长步数（用于前向填充）。",
         "- `spec.json`：裁判传给 `Predictor(spec)` 的同一份说明。",
         "- `profile.md`：预计算的列分布、自相关与起始模板完整逐格基准画像（可直接参考，免去重复写基础 EDA）。",
-        "- `start_eval.json`（若有起始模板）：宿主预计算的起始模板 `evaluate_local` 完整 JSON（含总分、逐格技能与 RMSE），切勿在未改代码前空跑 `evaluate_local`。",
+        "- `start_eval.json`（若有起始模板）：宿主预计算的起始模板 `evaluate_local` 完整 JSON（含总分、"
+        "逐格技能与 RMSE），切勿在未改代码前空跑 `evaluate_local`。",
         "- `background.md`：任务提供的背景资料。",
         *(["- `expert.md`：领域专家的提示，以及对以往回合中问题的回答。"] if expert else []),
         "",
@@ -333,7 +334,7 @@ def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: 
 ## 最终回复
 
 用中文写：最终方法、本地成绩（总分与逐格）、有效与无效的尝试、给后续回合的经验。
-"""
+"""  # noqa: E501 (the agents read this text as it is: its lines are not wrapped)
 
 
 __all__ = ["LOCAL_STAGE", "SCORED_STAGE", "boundaries", "data_profile", "export_visible", "task_brief"]

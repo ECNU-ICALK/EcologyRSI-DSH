@@ -14,18 +14,24 @@ from unittest.mock import MagicMock, Mock, patch
 from ecogym.episodes.agent import Session
 from ecogym.episodes.judge import Limits
 from ecogym.episodes.mcp import ToolError
+from ecogym.evolution.discovery import (
+    discovery_handoff,
+    discovery_sources,
+    include_discovery,
+    method_guidance,
+    search_query,
+    should_discover_methods,
+)
 from ecogym.evolution.evidence import archive, overview
 from ecogym.evolution.evolver import (
     EvolverSettings,
     EvolverTools,
     _discover_methods,
-    _discovery_handoff,
-    _discovery_sources,
-    _include_discovery,
-    _method_guidance,
     _publish_adapter,
-    _should_discover_methods,
     archive_readme,
+    dead_ends,
+    patch_lines,
+    placeholder_proposal,
     run_evolver,
 )
 from ecogym.evolution.loop import _builder_stalled
@@ -57,11 +63,11 @@ class ResearchTests(unittest.TestCase):
         control = self.tools("internal", self.registry)
         self.assertEqual({tool.name for tool in control.catalog()},
                          {"task_info", "check_candidate", "screen_templates", "reset_candidate", "note", "ask_expert"})
-        auto = _method_guidance("autonomous", generation=1, registry=self.registry, search=True, view={"rounds": []})
+        auto = method_guidance("autonomous", generation=1, registry=self.registry, search=True, view={"rounds": []})
         self.assertNotIn(METHOD, auto)
         self.assertIn("web_search", auto)
         self.registry.cards.assert_not_called()
-        supplied = _method_guidance("supplied", generation=1, registry=self.registry, search=False,
+        supplied = method_guidance("supplied", generation=1, registry=self.registry, search=False,
                                     view={"rounds": []})
         self.assertIn(METHOD, supplied)
         self.assertIn(SOURCE, supplied)
@@ -116,8 +122,8 @@ class ResearchTests(unittest.TestCase):
         view = {"rounds": [{"generation": 1, "finished": True,
                             "evolver": {"method_research": {"records": [{"source": SOURCE}]}},
                             "public_references": [{"model": METHOD, "delta": 0.04}]}]}
-        first = _method_guidance("autonomous", generation=1, registry=None, search=True, view=view)
-        later = _method_guidance("autonomous", generation=2, registry=None, search=True, view=view)
+        first = method_guidance("autonomous", generation=1, registry=None, search=True, view=view)
+        later = method_guidance("autonomous", generation=2, registry=None, search=True, view=view)
         self.assertNotIn(SOURCE, first)
         self.assertIn(SOURCE, later)
         self.assertIn(METHOD, later)
@@ -168,13 +174,15 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(make.call_args.kwargs["tokens"], 120)
         self.assertEqual(handoff["status"], "partial")
         self.assertEqual(handoff["unmatched_records"], 1)
+        # the queries the session's tool calls name count too, not only those the search log words as DSH 0.2 does
+        self.assertEqual(handoff["distinct_queries"], 2)
         self.assertEqual(handoff["records"][0]["source_title"], "Official benchmark")
         self.assertEqual(handoff["search_leads"], [{"query": "recent benchmark", "sources": [
             {"source": seen, "title": "Official benchmark"},
         ]}])
         self.assertFalse(researcher.exists())
         builder = Session("finished", 0, False, 5, 230, 150, 4, 4, 0, 0, "candidate", {}, {})
-        _include_discovery(builder, session)
+        include_discovery(builder, session)
         self.assertEqual((builder.seconds, builder.metered_tokens, builder.llm_calls), (8, 220, 6))
         self.assertEqual(builder.final_text, "candidate")
         self.assertEqual(builder.activity["web_queries"], session.activity["web_queries"])
@@ -191,22 +199,88 @@ class ResearchTests(unittest.TestCase):
                 log.write(json.dumps({"path": "/anthropic/v1/messages", "status": 200, "response": json.dumps(body),
                                       "request": {"messages": [{"content": [{
                                           "text": f"Perform a web search for the query: {query}"}]}]}}) + "\n")
-        sources, leads, queries = _discovery_sources(trajectory)
+        sources, leads, queries = discovery_sources(trajectory)
         self.assertEqual(len(sources), 4)
         self.assertEqual([lead["query"] for lead in leads], ["first", "second"])
         self.assertEqual(queries, ["first", "second", "third"])
-        self.assertEqual(_discovery_handoff([], sources, year=2026, queries=queries)["distinct_queries"], 3)
+        self.assertEqual(discovery_handoff([], sources, year=2026, queries=queries)["distinct_queries"], 3)
+
+    def test_search_queries_are_read_from_reworded_requests(self):
+        def request(content):
+            return {"messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": content}]}
+
+        dsh = [{"type": "text", "text": "Perform a web search for the query: recent benchmark"}]
+        self.assertEqual(search_query(request(dsh)), "recent benchmark")
+        self.assertEqual(search_query(request("Search the web for: lightweight model\nList sources.")),
+                         "lightweight model")
+        self.assertEqual(search_query(request("greenhouse climate forecasting")), "greenhouse climate forecasting")
+        self.assertIsNone(search_query({"messages": []}))
+        self.assertIsNone(search_query(None))
 
     def test_discovery_completion_requires_recent_and_distinct_evidence(self):
         other = "https://example.test/method"
         records = [{"lane": "competitive", "source": SOURCE, "year": 2025, "family": "A"},
                    {"lane": "practical", "source": other, "year": 2000, "family": "B"}]
         sources = {SOURCE: "A", other: "B"}
-        self.assertEqual(_discovery_handoff(records, sources, year=2026, queries=["Q", "q"])["status"], "partial")
-        self.assertEqual(_discovery_handoff(records, sources, year=2026, queries=["q", "different"])["status"],
+        self.assertEqual(discovery_handoff(records, sources, year=2026, queries=["Q", "q"])["status"], "partial")
+        self.assertEqual(discovery_handoff(records, sources, year=2026, queries=["q", "different"])["status"],
                          "complete")
-        self.assertEqual(_discovery_handoff(records, sources, year=2030, queries=["q", "different"])["status"],
+        self.assertEqual(discovery_handoff(records, sources, year=2030, queries=["q", "different"])["status"],
                          "partial")
+
+
+class CandidateReminderTests(unittest.TestCase):
+    """The host reminds an evolver of unfinished candidates and of directions that already failed."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        (self.root / "work" / "proposals").mkdir(parents=True)
+
+    def tools(self, **extra):
+        return EvolverTools(root=self.root, incumbent=None, names=["a", "b"], tag="test", smoke=None, runtime=None,
+                            limits=Limits(), forbidden=(), deadline=clock.now() + 60, usage=dict,
+                            event=lambda *_: None, generation=2, **extra)
+
+    def test_task_info_lists_what_is_left_once_little_time_remains(self):
+        tools = self.tools()
+        self.assertNotIn("reminders", tools.task_info())  # all of its 60 seconds are left
+        tools.opened = clock.now() - 600  # ... of 660: under three tenths
+        (self.root / "work/proposals/a.md").write_text("改了什么、依据、预期和风险。" * 10, encoding="utf-8")
+        tools.checks["a"] = {"ok": False, "problems": ["模板程序没有在本地检验期上正常完成"]}
+        reminders = tools.task_info()["reminders"]
+        self.assertEqual(reminders, ["候选 a 的检查没有通过：模板程序没有在本地检验期上正常完成",
+                                     "候选 b 还没有用 check_candidate 检查",
+                                     "proposals/b.md 还没有写：没写时宿主只能用摘要和改动文件生成占位提案"])
+
+    def test_a_missing_proposal_gets_a_placeholder_from_the_summary_and_files(self):
+        text = placeholder_proposal("a", "fit per horizon", [{"path": "template/predictor.py", "status": "modified",
+                                                              "added": 3, "removed": 1}], "g1b")
+        self.assertIn("宿主生成的占位提案", text)
+        self.assertIn("g1b", text)
+        self.assertIn("fit per horizon", text)
+        self.assertIn("`template/predictor.py`（modified，+3/-1）", text)
+
+    def test_a_candidate_repeating_a_failed_direction_is_warned(self):
+        patch_text = "--- a/template/predictor.py\n+++ b/template/predictor.py\n@@ -1 +1,2 @@\n-x = 1\n+x = 2\n+y = x\n"
+        lines = patch_lines([{"path": "template/predictor.py", "patch": patch_text},
+                             {"path": "harness.toml", "patch": "+summary = 'other'\n"}])
+        self.assertEqual(lines, {"template/predictor.py:x = 2", "template/predictor.py:y = x"})
+        candidate = {"name": "a", "changes": [{"path": "template/predictor.py", "patch": patch_text}],
+                     "decision": {"adopted": False, "delta": 0.001, "reason": "below_practical_delta"}}
+        passed = {**candidate, "name": "b", "decision": {"adopted": False, "delta": 0.02, "reason": "interval"}}
+        view = {"run_id": "evo:old123456789", "rounds": [{"generation": 1, "finished": True,
+                                                         "candidates": [candidate, passed]}]}
+        failed = dead_ends([view], 0.005, current="evo:now")
+        self.assertEqual([(item["label"], item["delta"]) for item in failed], [("old123-g1a", 0.001)])
+        tools = self.tools(dead_ends=failed)
+        tools._edits["a"] = (lines | {"template/predictor.py:z = 3"},) * 2  # 2 of its 3 lines repeat old123-g1a
+        tools._edits["b"] = ({"template/ecotk/new.py:w = 1"},) * 2
+        warning = tools.dead_end_warnings("a")
+        self.assertEqual(len(warning), 1)
+        self.assertIn("67% 和 old123-g1a 相同", warning[0])
+        self.assertEqual(tools.dead_end_warnings("b"), [])
 
 
 class BuilderBudgetTests(unittest.TestCase):
@@ -308,15 +382,21 @@ class BuilderBudgetTests(unittest.TestCase):
         r2_kept = {"generation": 2, "finished": True, "outcome": "kept", "evolver": {"method_research": {}}}
         r3_kept = {"generation": 3, "finished": True, "outcome": "kept", "evolver": {"method_research": {}}}
         r3_adopted = {"generation": 3, "finished": True, "outcome": "adopted", "evolver": {"method_research": {}}}
-        self.assertTrue(_should_discover_methods("autonomous", 1, {"rounds": []}))
-        self.assertFalse(_should_discover_methods("internal", 1, {"rounds": []}))
-        self.assertFalse(_should_discover_methods("autonomous", 2, {"rounds": [r1_disc]}))
+        self.assertTrue(should_discover_methods("autonomous", 1, {"rounds": []}))
+        self.assertFalse(should_discover_methods("internal", 1, {"rounds": []}))
+        self.assertFalse(should_discover_methods("autonomous", 2, {"rounds": [r1_disc]}))
         # Gen 3 has r1_disc in its last 2 rounds -> cooldown prevents back-to-back discovery
-        self.assertFalse(_should_discover_methods("autonomous", 3, {"rounds": [r1_disc, r2_kept]}))
+        self.assertFalse(should_discover_methods("autonomous", 3, {"rounds": [r1_disc, r2_kept]}))
         # Gen 4 after two consecutive non-adopting non-discovery rounds (r2, r3) -> triggers!
-        self.assertTrue(_should_discover_methods("autonomous", 4, {"rounds": [r1_disc, r2_kept, r3_kept]}))
+        self.assertTrue(should_discover_methods("autonomous", 4, {"rounds": [r1_disc, r2_kept, r3_kept]}))
         # Gen 4 when r3 adopted -> does not trigger
-        self.assertFalse(_should_discover_methods("autonomous", 4, {"rounds": [r1_disc, r2_kept, r3_adopted]}))
+        self.assertFalse(should_discover_methods("autonomous", 4, {"rounds": [r1_disc, r2_kept, r3_adopted]}))
+        # a relay round's discovery is its stage 1's; the round's evolver, its last stage, does not hold it
+        discovered = {"method_research": {"discovery": {"status": "complete"}}}
+        r1_relay = {"generation": 1, "finished": True, "outcome": "kept", "evolver": {"method_research": {}},
+                    "relay_stages": [{"stage": 1, "evolver": discovered},
+                                     {"stage": 2, "evolver": {"method_research": {}}}]}
+        self.assertFalse(should_discover_methods("autonomous", 3, {"rounds": [r1_relay, r2_kept]}))
 
     def test_screen_result_and_evidence_expose_per_horizon_gains_and_stepping_stones(self):
         ref = {"t1": {"score": 0.10, "horizons": {1: 0.20, 6: 0.05, 24: 0.05}}}

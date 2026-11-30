@@ -202,7 +202,7 @@ class RelayHelpersTests(unittest.TestCase):
         self.assertEqual(origin["better"], 4)
         self.assertAlmostEqual(origin["mean_delta"], 0.04, places=5)
 
-        # Early exit when all candidates regress below -min_delta
+        # a candidate no better than the incumbent on its screening tasks never goes on, whatever the settings
         all_worse = [{
             "stage": 1,
             "candidates": [{"name": "r1a", "label": "g1r1a", "digest": "d_bad", "behavior": "b_bad"}],
@@ -213,9 +213,8 @@ class RelayHelpersTests(unittest.TestCase):
                 "task_deltas": [{"task": "t0", "delta": -0.04}, {"task": "t1", "delta": -0.04}],
             }],
         }]
-        self.assertEqual(select_finalists(all_worse, limit=1, min_delta=0.005, skip_if_all_worse=True), [])
-        self.assertEqual(len(select_finalists(all_worse, limit=1, min_delta=0.005, skip_if_all_worse=False)), 1)
-        # Neutral candidate (-0.001 > -0.005) is NOT pruned
+        self.assertEqual(select_finalists(all_worse, limit=1), [])
+        # ... a slightly worse one neither (until 0.6.0 it went on unless every candidate lost over min_delta)
         neutral = [{
             "stage": 1,
             "candidates": [{"name": "r1a", "label": "g1r1a", "digest": "d_neu", "behavior": "b_neu"}],
@@ -226,7 +225,11 @@ class RelayHelpersTests(unittest.TestCase):
                 "task_deltas": [{"task": "t0", "delta": 0.002}, {"task": "t1", "delta": -0.004}],
             }],
         }]
-        self.assertEqual(len(select_finalists(neutral, limit=1, min_delta=0.005, skip_if_all_worse=True)), 1)
+        self.assertEqual(select_finalists(neutral, limit=1), [])
+        # one the screening could not measure (its episodes all failed) goes on: the gate is its first measurement
+        unmeasured = [{**neutral[0], "ranking": [{**neutral[0]["ranking"][0], "paired": 0, "better": 0,
+                                                  "mean_delta": None, "task_deltas": []}]}]
+        self.assertEqual([item["digest"] for item in select_finalists(unmeasured, limit=1)], ["d_neu"])
 
     def test_render_relay_brief_and_auto_defaults(self):
         self.assertEqual(effective_relay_candidates(1, 0), 2)
@@ -313,7 +316,7 @@ class RelayLoopTests(unittest.TestCase):
     def test_two_stage_relay_end_to_end_and_resume(self):
         config = EvolveConfig(
             suite="synthetic.relay", generations=1, candidates=1, repeats=1,
-            concurrency=2, relay_stages=2, relay_candidates=2, relay_batch=2,
+            concurrency=2, relay_stages=2, relay_candidates=2, relay_batch=2, evolver_minutes=30,
         )
         self._seed_gen0(config)
         with patch("ecogym.evolution.loop.suite_spec", return_value=self.suite):
@@ -331,6 +334,8 @@ class RelayLoopTests(unittest.TestCase):
                 "stage_tag": kwargs.get("stage_tag"),
                 "relay_note": kwargs.get("relay_note"),
                 "candidates_requested": kwargs["settings"].candidates,
+                "minutes": kwargs["settings"].minutes,
+                "inherited": kwargs.get("inherited_discovery"),
             })
             stage_tag = kwargs.get("stage_tag") or ""
             if stage_tag == "-r1":
@@ -353,10 +358,17 @@ class RelayLoopTests(unittest.TestCase):
                      "base": {"label": kwargs.get("starting_label"), "digest": kwargs["starting"].digest},
                      "agent": asdict(self.harnesses["h_r2b"].agent), "changes": [], "problems": [], "warnings": []},
                 ]
+            research = {"mode": "autonomous", "web_search_calls": 0, "probes": [],
+                        "records": [{"name": f"method{stage_tag}"}]}
+            if stage_tag == "-r1":
+                research["discovery"] = {"status": "partial", "records": [{"source": "https://example.test/m"}],
+                                         "search_leads": [], "session": {"seconds": 60.0, "stalled_seconds": 0.0}}
+            else:
+                research["inherited_discovery"] = kwargs["inherited_discovery"]
             return {
                 "session": {"status": "finished", "seconds": 12.0, "tokens": 5000, "metered_tokens": 2500,
                             "llm_calls": 3, "answered_calls": 3, "failed_calls": 0, "final_text": "done"},
-                "candidates": cands,
+                "candidates": cands, "method_research": research,
             }
 
         ep_counter = {"n": 0}
@@ -406,6 +418,10 @@ class RelayLoopTests(unittest.TestCase):
         self.assertEqual(evolver_calls[1]["extra_archived"], ["g1r1a", "g1r1b"])
         self.assertFalse(evolver_calls[1]["allow_discovery"])
         self.assertIn("g1r1b", evolver_calls[1]["relay_note"])
+        # 30 evolver minutes in two stages of 15; stage 2 reads the research stage 1 handed over
+        self.assertEqual([call["minutes"] for call in evolver_calls], [15.0, 15.0])
+        self.assertIsNone(evolver_calls[0]["inherited"])
+        self.assertEqual(evolver_calls[1]["inherited"]["records"], [{"source": "https://example.test/m"}])
 
         # Screening reused Gen 0 incumbent baseline:
         # Stage 1 = 4 cand eps (r1a, r1b x 2 tasks)
@@ -442,6 +458,12 @@ class RelayLoopTests(unittest.TestCase):
                             for c in round1["relay_stages"][1]["candidates"]))
         self.assertEqual(round1["candidates"][0]["relay_origin"]["label"], "g1r2a")
         self.assertEqual(len(evolver_sessions(final_view)), 2)
+        # the round's research holds both stages': the last stage's session alone hid stage 1's discovery
+        self.assertEqual(round1["evolver"]["method_research"].get("discovery"), None)
+        self.assertEqual(round1["method_research"]["discovery"]["status"], "partial")
+        self.assertEqual([item["name"] for item in round1["method_research"]["records"]],
+                         ["method-r1", "method-r2"])
+        self.assertNotIn("inherited_discovery", round1["method_research"])
 
         svc = Service(self.ledger_path)
         s1_view = svc.evolver_session("evo:relay", "1", steps="0", stage="1")
@@ -462,7 +484,7 @@ class RelayLoopTests(unittest.TestCase):
     def test_relay_resume_after_stage1_reuses_stage1_from_ledger(self):
         config = EvolveConfig(
             suite="synthetic.relay", generations=1, candidates=1, repeats=1,
-            concurrency=2, relay_stages=2, relay_candidates=2, relay_batch=2,
+            concurrency=2, relay_stages=2, relay_candidates=2, relay_batch=2, evolver_minutes=30,
         )
         self._seed_gen0(config)
         with patch("ecogym.evolution.loop.suite_spec", return_value=self.suite):
@@ -540,7 +562,7 @@ class RelayLoopTests(unittest.TestCase):
     def test_relay_all_worse_early_exit_skips_final_gate(self):
         config = EvolveConfig(
             suite="synthetic.relay", generations=1, candidates=1, repeats=1,
-            concurrency=2, relay_stages=2, relay_candidates=2, relay_batch=2, early_prune=True,
+            concurrency=2, relay_stages=2, relay_candidates=2, relay_batch=2, evolver_minutes=30,
         )
         self._seed_gen0(config)
         with patch("ecogym.evolution.loop.suite_spec", return_value=self.suite):
@@ -603,6 +625,13 @@ class RelayLoopTests(unittest.TestCase):
             EvolveConfig(suite="s", relay_candidates=7)
         restored = EvolveConfig.from_dict({"suite": "s"})
         self.assertEqual((restored.relay_stages, restored.relay_batch, restored.relay_candidates), (1, 0, 0))
+        # each stage's evolver needs 15 minutes: fewer stages run otherwise, and the episode estimate follows
+        self.assertEqual([EvolveConfig(suite="s", relay_stages=3, evolver_minutes=minutes).stages
+                          for minutes in (14, 20, 30, 44, 45)], [1, 1, 2, 2, 3])
+        self.assertEqual(EvolveConfig(suite="s", relay_stages=2, evolver_minutes=20).episodes_per_round(8),
+                         EvolveConfig(suite="s").episodes_per_round(8))
+        self.assertEqual(EvolveConfig(suite="s", relay_stages=2, evolver_minutes=30, candidates=2,
+                                      repeats=2).episodes_per_round(8), (16, 8 * 2 * 3 + 2 * 4 * 2))
         service = Service(self.ledger_path)
         defaults = service.catalog()["evolve_defaults"]
         self.assertEqual(defaults["relay_stages"], 1)

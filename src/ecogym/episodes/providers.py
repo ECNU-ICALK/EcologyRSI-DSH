@@ -264,6 +264,15 @@ def check(ref: str) -> str:
 
 
 PROBE_REFUSED = (401, 403, 404)  # bad key, no access to the model, unknown model: no session could get a reply
+
+
+def _refused(code: int, detail: str) -> bool:
+    """Whether a test request's error means no session could get a reply now: a refusal (``PROBE_REFUSED``), or
+    a 400 about the one tool every agent call carries. On 2026-11-02 pjlab answered every call 400 '"auto" tool
+    choice requires --enable-auto-tool-choice' for an hour; evo:d62a09136dac started then, and its evolver
+    failed on its first call. Until 0.6.0 the probe only noted such a 400 and let a run start."""
+
+    return code in PROBE_REFUSED or (code == 400 and "tool" in detail.casefold())
 PROBE_TOOL = {"type": "function", "function": {"name": "echo", "description": "Repeat a word.",
                                                "parameters": {"type": "object",
                                                               "properties": {"word": {"type": "string"}},
@@ -286,11 +295,11 @@ def probe(ref: str, *, timeout: float = 20.0) -> str:
     """Send the model one tiny request from the host, as the gateway would; ``ModelError`` if it is refused.
 
     Settings can list a model the key may not use (the provider answers 403 to every call), which only a
-    real request reveals. Refusals (401, 403, 404) raise with the provider's message; anything else (rate
-    limits, outages, parameters a provider dislikes) passes with a note, since sessions retry those. The
-    request carries one tool, as every agent call does: a provider whose tool calling is misconfigured (on
-    2026-11-02 one answered 400 "auto tool choice requires --enable-auto-tool-choice" for an hour) shows it
-    only then.
+    real request reveals. Refusals (401, 403, 404, and a 400 about tools: ``_refused``) raise with the
+    provider's message; anything else (rate limits, outages, parameters a provider dislikes) passes with a
+    note, since sessions retry those. The request carries one tool, as every agent call does: a provider
+    whose tool calling is misconfigured (on 2026-11-02 one answered 400 "auto tool choice requires
+    --enable-auto-tool-choice" for an hour) shows it only then.
     """
 
     route, model = resolve(ref)
@@ -301,7 +310,7 @@ def probe(ref: str, *, timeout: float = 20.0) -> str:
         return "ok"
     except urllib.error.HTTPError as error:
         detail = _message(error.read(4000).decode("utf-8", "replace"))
-        if error.code in PROBE_REFUSED:
+        if _refused(error.code, detail):
             raise ModelError(f"{route.provider}/{model}: the provider refused a test request ({error.code} "
                              f"{detail}); choose another model or check the key's access") from None
         return f"test request answered {error.code}: {detail}"
@@ -394,7 +403,7 @@ def answers(
         if not text.strip():
             return "down", "the reply was empty"
         return "down", f"the reply had no choice ({problem or _message(text)})"
-    except urllib.error.HTTPError as error:
+    except urllib.error.HTTPError as error:  # a 400 about tools mid-run is waited out: that one lasted an hour
         detail = f"answered {error.code}: {_message(error.read(4000).decode('utf-8', 'replace'))}"
         return ("refused" if error.code in PROBE_REFUSED else "down"), detail
     except (ModelError, LookupError) as error:  # no such route or model, no key (SecretMissing is a LookupError)

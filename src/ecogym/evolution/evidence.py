@@ -303,8 +303,13 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
     scores: dict[str, dict[str, list[float]]] = {}
     cells: dict[str, dict[str, dict[str, list[float]]]] = {}
     kept: dict[str, list[int]] = {}  # harness -> [scored on the starting program, episodes that had one]
+    templates: dict[str, dict[str, float]] = {}  # harness -> task -> its template judged on the fast track
     for round_ in view["rounds"]:
         for item in _round_all_episodes(round_):
+            if item.get("fast_track"):
+                if item.get("status") == "finished" and isinstance(item.get("score"), (int, float)):
+                    templates.setdefault(item["harness"], {})[item["task"]] = float(item["score"])
+                continue
             record = records.get(item["episode"])
             scored = (record or {}).get("scored")
             if not scored or item.get("status") not in ("finished", "timeout"):
@@ -336,6 +341,17 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
         mark = "（在任）" if harness == incumbent else ""
         lines.append(f"| {names.get(harness, '')} `{harness[:12]}`{mark} | " + " | ".join(row)
                      + f" | {_signed(_mean(means))} |")
+    if templates:
+        lines += ["", "## 模板直评（快速通道）", "",
+                  "这些版本的模板在隐藏期上各评了一次，没有跑智能体回合（候选只改模板、智能体多数保留模板时，"
+                  "这一代或这一接力阶段走快速通道）。分数是模板本身的成绩，不算进上表的回合。", "",
+                  "| 版本 | " + " | ".join(f"`{task}`" for task in tasks) + " | 平均 |",
+                  "|---|" + "---|" * (len(tasks) + 1)]
+        for harness, by_task in templates.items():
+            row = [_signed(by_task[task]) if task in by_task else "–" for task in tasks]
+            mark = "（在任）" if harness == incumbent else ""
+            lines.append(f"| {names.get(harness, '')} `{harness[:12]}`{mark} | " + " | ".join(row)
+                         + f" | {_signed(_mean([by_task[task] for task in tasks if task in by_task]))} |")
     if kept:
         # the rule the run's episodes were scored by, as the agents read it (a run before 0.4.0: the latest
         # passing submission); 0.4.0 wrote "the latest" here for every run, while best_local/1 picks the highest
@@ -1043,7 +1059,8 @@ def triage(
         lines.append(f"- **本地→隐藏期过拟合反转**：无回撤超过 {OVERFIT_GAP:.2f} 的提交。")
 
     if horizon_skills:
-        lines += ["", "### 分时距隐藏期瓶颈（由弱到强）", "", "| 预报时距 | 在任版本均分 | 全部回合均分 | 样本数 |", "|---|---|---|---|"]
+        lines += ["", "### 分时距隐藏期瓶颈（由弱到强）", "",
+                  "| 预报时距 | 在任版本均分 | 全部回合均分 | 样本数 |", "|---|---|---|---|"]
         ordered_h = sorted(horizon_skills, key=lambda h: float(np.mean(inc_horizon_skills.get(h) or horizon_skills[h])))
         for h in ordered_h:
             inc_v = _mean(inc_horizon_skills.get(h, []))
@@ -1063,10 +1080,12 @@ def triage(
         diff_txt = f"，差值 {_signed((mean_a or 0.0) - (mean_i or 0.0), 4)}" if mean_i is not None else ""
         lines.append(
             f"- **提交审计钩子（`hook_fired`）**：触发告警 {len(hook_acted)}/{total_scored} 回合"
-            f"（{len(hook_acted) / total_scored:.0%}），触发均分 {_signed(mean_a, 4)} vs 未触发 {_signed(mean_i, 4)}{diff_txt}。"
+            f"（{len(hook_acted) / total_scored:.0%}），"
+            f"触发均分 {_signed(mean_a, 4)} vs 未触发 {_signed(mean_i, 4)}{diff_txt}。"
         )
     else:
-        lines.append("- **提交审计钩子（`hooks/audit_submission.py`）**：尚未在任何回合触发告警（当前 Harness 未配置或未命中告警）。")
+        lines.append("- **提交审计钩子（`hooks/audit_submission.py`）**："
+                     "尚未在任何回合触发告警（当前 Harness 未配置或未命中告警）。")
 
     rescue_acted = [float(rec["scored"]["score"]) for _, rec in scored_items
                     if (rec.get("finished") or {}).get("rescue_triggered")]
@@ -1258,9 +1277,11 @@ def innovations(
         pre_d = entry.get("pre_delta")
         pre_txt = f"，早折 {_signed(pre_d, 4)}" if isinstance(pre_d, (int, float)) else ""
         lines += [
-            f"## {idx}. `{entry['episode']}` · `{entry['task_id']}`（本地 Δ {_signed(entry.get('delta'), 4)}，{win_txt}{pre_txt}）",
+            f"## {idx}. `{entry['episode']}` · `{entry['task_id']}`（本地 Δ {_signed(entry.get('delta'), 4)}，"
+            f"{win_txt}{pre_txt}）",
             "",
-            f"- 角色：{entry.get('role', '')}；代码位置：`evidence/{entry['code_dir']}`（完整 diff 见 `evidence/{entry['diff_path']}`）",
+            f"- 角色：{entry.get('role', '')}；代码位置："
+            f"`evidence/{entry['code_dir']}`（完整 diff 见 `evidence/{entry['diff_path']}`）",
         ]
         if entry.get("note"):
             lines.append(f"- 智能体说明：{_clip(entry['note'], 500)}")
@@ -1268,7 +1289,8 @@ def innovations(
             lines.append(f"- 笔记摘要：{_clip(entry['fallback_note'], 400)}")
         diff_text = (entry.get("diff") or "").strip()
         if diff_text:
-            clipped = diff_text if len(diff_text) <= diff_limit else diff_text[:diff_limit] + "\n…（diff 截断，完整版见文件）"
+            clipped = (diff_text if len(diff_text) <= diff_limit
+                       else diff_text[:diff_limit] + "\n…（diff 截断，完整版见文件）")
             lines += ["", f"{FENCE}diff", clipped, FENCE, ""]
         else:
             lines.append("")
@@ -1300,14 +1322,16 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
         gen = int(round_.get("generation") or 0)
         for stage in round_.get("relay_stages") or ():
             for item in stage.get("episodes") or ():
-                if not item.get("episode"):
+                if not item.get("episode") or item.get("fast_track"):
                     continue
                 role = "在任" if item["role"] == "incumbent" else f"接力候选 {item.get('candidate')}"
                 roles[item["episode"]] = f"第 {gen} 代接力阶段 {stage.get('stage')}，{role}"
                 ep_generations[item["episode"]] = gen
         for item in round_["episodes"]:
-            if not item.get("episode"):
-                continue  # the episode raised before it could start; nothing was recorded
+            # no episode: it raised before it could start. A fast-track entry (``fast:``) judged a template
+            # without an agent and has no events: folding it stopped every later evolver (2026-11-30 review)
+            if not item.get("episode") or item.get("fast_track"):
+                continue
             role = "在任" if item["role"] == "incumbent" else f"候选 {item.get('candidate')}"
             roles[item["episode"]] = f"第 {gen} 代，{role}"
             ep_generations[item["episode"]] = gen

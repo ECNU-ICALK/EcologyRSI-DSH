@@ -48,7 +48,6 @@ import contextlib
 import copy
 import difflib
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -92,20 +91,7 @@ from ..kernel.fs import CopyError, copy_regular_tree
 from ..kernel.ledger import Ledger
 from ..task.spec import TaskSpec, base_id
 from ..task.suite import SuiteSpec
-from .discovery import (
-    DISCOVERY_LANES,
-    DISCOVERY_PROMPT,
-    DISCOVERY_SHARE,
-    STAGNATION_DISCOVERY_ROUNDS,
-    DiscoveryStop,
-    discover_methods,
-    discovery_handoff,
-    discovery_sources,
-    include_discovery,
-    method_guidance,
-    search_source_results,
-    should_discover_methods,
-)
+from .discovery import discover_methods, include_discovery, method_guidance, should_discover_methods
 from .ensemble import ensemble_scores
 from .evidence import related_runs, same_tasks, version_label, write_evidence
 from .methods import MethodError, canonical_source
@@ -128,6 +114,8 @@ PROMPT_BLOAT_CHARS = 14_000  # combined instructions.md + memory/lessons.md char
 MAX_RECOMMENDED_SKILLS = 4  # skill directory count above which selection accuracy tends to degrade
 NOTE_KINDS = ("lesson", "finding", "dead_end")
 PROPOSAL_LIMIT = 20_000
+PROPOSAL_MIN = 80  # characters a written proposal has at least (the template's headings alone have fewer)
+REMIND_SHARE = 0.3  # task_info lists what is left to do once this share of the session's time remains
 METHOD_RESEARCH_MODES = ("internal", "supplied", "autonomous")
 METHOD_RESEARCH_MARKER = "\n<!-- ecogym-method-research -->\n"
 METHOD_RECORD_LIMIT = 12
@@ -329,6 +317,51 @@ def edit_overlap(first: set[str], second: set[str]) -> float:
     return len(first & second) / len(first | second) if first and second else 0.0
 
 
+def placeholder_proposal(name: str, summary: str, changes: Sequence[Mapping[str, Any]], base: str | None) -> str:
+    """The proposal the host records for a candidate whose evolver wrote none: what it can tell without one."""
+
+    files = "\n".join(f"- `{item['path']}`（{item.get('status', '')}，"
+                      f"+{item.get('added', 0)}/-{item.get('removed', 0)}）"
+                      for item in changes[:20])
+    return (f"# 候选 {name}（宿主生成的占位提案：评审没有写提案）\n\n## 起点\n\n{base or '在任版本'}\n\n"
+            f"## 改了什么\n\n摘要：{summary or '（没有摘要）'}\n\n{files}\n\n## 依据、预期和风险\n\n评审没有写。\n")
+
+
+def patch_lines(changes: Sequence[Mapping[str, Any]]) -> set[str]:
+    """``edit_lines`` of a recorded candidate, from the patches the ledger keeps of its changes."""
+
+    found = set()
+    for change in changes:
+        path = str(change.get("path") or "")
+        if not path or path == "harness.toml":
+            continue
+        for line in str(change.get("patch") or "").splitlines():
+            if line.startswith("+") and not line.startswith("+++") and line[1:].strip():
+                found.add(f"{path}:{line[1:].strip()}")
+    return found
+
+
+def dead_ends(views: Sequence[dict[str, Any]], min_delta: float, *, current: str) -> list[dict[str, Any]]:
+    """Candidates of these runs compared on all their training tasks that did not pass and gained less than
+    ``min_delta``, with their added lines (``patch_lines``). A new candidate repeating most of one is warned
+    (``EvolverTools.dead_end_warnings``): in the 2026-11-30 review of 200 examples, evolvers proposed the same
+    directions again across runs (exogenous-column ranking, global profile weights, online bias correction) and
+    they failed again."""
+
+    found = []
+    for view in views:
+        for round_, candidate in _compared(view, finished_only=True):
+            decision = candidate["decision"]
+            delta = decision.get("delta")
+            if decision.get("adopted") or not isinstance(delta, (int, float)) or delta >= min_delta:
+                continue
+            if lines := patch_lines(candidate.get("changes") or ()):
+                found.append({"label": version_label(view["run_id"], round_["generation"], candidate["name"],
+                                                     current=current),
+                              "delta": float(delta), "reason": str(decision.get("reason") or ""), "lines": lines})
+    return found
+
+
 def _children_counts(view: dict[str, Any], prior: Sequence[dict[str, Any]] = ()) -> dict[str, int]:
     """How many compared candidates branched from each harness digest (base or parent) across runs."""
 
@@ -382,9 +415,9 @@ def _normalize_ast_constants(source: str) -> str | None:
 
     class _MaskScalars(ast.NodeTransformer):
         def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.AST:
-            if isinstance(node.op, (ast.UAdd, ast.USub)) and isinstance(node.operand, ast.Constant):
-                if isinstance(node.operand.value, (int, float)) and not isinstance(node.operand.value, bool):
-                    return ast.Constant(value=0)
+            if (isinstance(node.op, (ast.UAdd, ast.USub)) and isinstance(node.operand, ast.Constant)
+                    and isinstance(node.operand.value, (int, float)) and not isinstance(node.operand.value, bool)):
+                return ast.Constant(value=0)
             return self.generic_visit(node)
 
         def visit_Constant(self, node: ast.Constant) -> ast.AST:
@@ -448,7 +481,8 @@ _SUBMIT_NUDGE = re.compile(
 
 
 def hook_problems(staging: Path, runtime: Runtime | None) -> list[str]:
-    """Static syntax check and counterfactual fixture contract tests for ``hooks/audit_submission.py`` and ``hooks/rescue.md``."""
+    """Static syntax check and counterfactual fixture contract tests for ``hooks/audit_submission.py`` and
+    ``hooks/rescue.md``."""
 
     problems: list[str] = []
     rescue_path = staging / "hooks" / "rescue.md"
@@ -584,15 +618,19 @@ class EvolverTools:
                  generation: int, cancel: threading.Event | None = None, pinned: bool = False,
                  others: Sequence[Bench] = (), archived: dict[str, Harness] | None = None,
                  known: dict[str, str] | None = None, workers: int = 4, method_research: str = "internal",
-                 method_registry: MethodRegistry | None = None, stagnant_rounds: int = 0) -> None:
+                 method_registry: MethodRegistry | None = None, stagnant_rounds: int = 0,
+                 dead_ends: Sequence[dict[str, Any]] = ()) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
         A changed template runs on ``smoke``'s local check (it must finish there) and on each of ``others``
         (the other training tasks; problems there are warnings), ``workers`` tasks at a time (``check_workers``).
         ``archived`` are the versions a candidate may be reset to (label -> harness); ``known`` the behavior
-        digests the loop would not run again (-> label)."""
+        digests the loop would not run again (-> label); ``dead_ends`` the failed candidates a new one is warned
+        against repeating (``dead_ends``)."""
 
         self.root = root
+        self.opened = clock.now()
+        self.dead_ends = tuple(dead_ends)
         self.workers = check_workers(workers)
         self.cancel = cancel
         self.pinned = pinned
@@ -702,7 +740,8 @@ class EvolverTools:
                                    "rationale": {"type": "string", "description": "取舍依据与本地检验结论"},
                                    "candidate": {"type": "string", "enum": list(self.names)},
                                    "digest": {"type": "string",
-                                              "description": "仅当调用了 probe_method 时填其返回的 64 位十六进制哈希；否则留空不填"},
+                                              "description": "仅当调用了 probe_method 时填其返回的 64 位十六进制哈希；"
+                                                             "否则留空不填"},
                                }}, self.record_method))
             if self.method_registry is not None:
                 tools.append(Tool("probe_method", "用你找到的公开来源 URL 精确匹配宿主预先审核的方法。"
@@ -714,9 +753,44 @@ class EvolverTools:
         return tools
 
     def task_info(self) -> dict[str, Any]:
-        return {"minutes_left": round(max(0.0, self.deadline - clock.now()) / 60, 1), **self.usage(),
+        left = max(0.0, self.deadline - clock.now())
+        info = {"minutes_left": round(left / 60, 1), **self.usage(),
                 "candidates": {name: {"ok": item["ok"], "problems": item["problems"]} if (item := self.checks.get(name))
                                else "not checked yet" for name in self.names}}
+        if left <= REMIND_SHARE * max(0.0, self.deadline - self.opened):
+            info["reminders"] = self.reminders()
+        return info
+
+    def reminders(self) -> list[str]:
+        """What is still to do on each candidate, for ``task_info`` once ``REMIND_SHARE`` of the time is left: a
+        candidate the session never checked may fail the host's final check, and one without a proposal leaves
+        the next generations only a placeholder (until 0.6.0 it was not run at all)."""
+
+        found = []
+        for name in self.names:
+            item = self.checks.get(name)
+            if item is None:
+                found.append(f"候选 {name} 还没有用 check_candidate 检查")
+            elif not item["ok"]:
+                found.append(f"候选 {name} 的检查没有通过：{(item['problems'] or [''])[0][:200]}")
+            if len(_read_text(self.work / "proposals" / f"{name}.md", PROPOSAL_LIMIT).strip()) < PROPOSAL_MIN:
+                found.append(f"proposals/{name}.md 还没有写：没写时宿主只能用摘要和改动文件生成占位提案")
+        return found or ["每个候选都已检查通过、写了提案；剩下的时间可以复查提案或记笔记（note）"]
+
+    def dead_end_warnings(self, name: str) -> list[str]:
+        """Warnings for the failed candidates (``dead_ends``) whose added lines mostly coincide with ``name``'s
+        (relative to the version it started from)."""
+
+        mine = self._edits.get(name, (set(), set()))[1]
+        found = []
+        for item in self.dead_ends:
+            share = edit_overlap(mine, item["lines"])
+            if share >= SIMILAR_EDITS:
+                found.append(f"候选 {name} 新增或改动的行有 {share:.0%} 和 {item['label']} 相同。"
+                             f"{item['label']} 比较过、"
+                             f"没有采纳（Δ {item['delta']:+.4f}，{item['reason']}），同一个方向多半还是通不过："
+                             "换一个方向，或者在提案里写清这次有什么不同。")
+        return found[:3]
 
     def _next(self) -> int:
         with self._lock:
@@ -811,10 +885,12 @@ class EvolverTools:
                 continue
             share, own = self._overlap_score(name, other, edits)
             if share >= HARD_OVERLAP_EDITS:
-                scope = f"在共同起点 {self.bases[name]} 之上" if own is not None and name in self.bases else "相对在任版本"
+                scope = (f"在共同起点 {self.bases[name]} 之上" if own is not None and name in self.bases
+                         else "相对在任版本")
                 problems.append(
                     f"候选 {name} 与 {other} {scope}的改动重叠度高达 {share:.0%}（≥ 硬上限 {HARD_OVERLAP_EDITS:.0%}）："
-                    "两候选过于同构，白白拆分同一代 Bonferroni 检验力。请将一个候选改为正交方向（如参考 evidence/innovations.md 引入新特征、新模型族或改进 Harness 流程）。"
+                    "两候选过于同构，白白拆分同一代 Bonferroni 检验力。请将一个候选改为正交方向"
+                    "（如参考 evidence/innovations.md 引入新特征、新模型族或改进 Harness 流程）。"
                 )
         return problems
 
@@ -852,6 +928,8 @@ class EvolverTools:
                             "在它上面做出新的改动")
         self._edits[name] = self._edit_sets(name, staging)
         smoke, warnings = None, bloat_warnings(staging)
+        if changes:
+            warnings.extend(self.dead_end_warnings(name))
         template_changed = any(item["path"].startswith("template/") for item in changes)
         non_template_changed = any(
             not item["path"].startswith("template/") and item["path"] != "harness.toml" for item in changes
@@ -900,12 +978,17 @@ class EvolverTools:
                     predictor_changed=any(item["path"] == "template/predictor.py" for item in changes),
                     template_dir=staging / "template",
                 ))
+        base = self.bases.get(name)
         proposal = _read_text(self.work / "proposals" / f"{name}.md", PROPOSAL_LIMIT).strip()
-        if len(proposal) < 80:
-            problems.append(f"proposals/{name}.md 还没有写（至少写清改动、依据、预期和风险）")
+        if len(proposal) < PROPOSAL_MIN and changes:
+            # a candidate is judged by its episodes, not its write-up: until 0.6.0 a missing proposal kept a checked
+            # candidate from running, and a generation whose evolver wrote none had nothing to compare
+            warnings.append(f"proposals/{name}.md 还没有写（写清改动、依据、预期和风险）。会话结束时仍没有，"
+                            "宿主用摘要和"
+                            "改动文件生成占位提案，以后各代只能读到这些")
+            proposal = placeholder_proposal(name, harness.summary, changes, base)
         status = ("unchanged" if not changes else "duplicate" if same is not None else "invalid" if problems
                   else "proposed")
-        base = self.bases.get(name)
         result = {"name": name, "ok": status == "proposed", "status": status, "digest": harness.digest,
                   "summary": harness.summary, "agent": asdict(harness.agent), "problems": problems,
                   "warnings": warnings, "changes": changes, "smoke": smoke, "proposal": proposal,
@@ -982,7 +1065,7 @@ class EvolverTools:
                         task: {
                             "status": report["status"],
                             "score": report["score"] if report["status"] == "ok" else None,
-                            "horizons": _report_horizons(report) if report["status"] == "ok" else {},
+                            "horizons": report_horizon_scores(report) if report["status"] == "ok" else {},
                         }
                         for task, report in reports.items()
                     }
@@ -1004,7 +1087,7 @@ class EvolverTools:
                         task: {
                             "status": report["status"],
                             "score": report["score"] if report["status"] == "ok" else None,
-                            "horizons": _report_horizons(report) if report["status"] == "ok" else {},
+                            "horizons": report_horizon_scores(report) if report["status"] == "ok" else {},
                         }
                         for task, report in reports.items()
                     }
@@ -1122,7 +1205,8 @@ class EvolverTools:
                 "variants": results, "left": SCREEN_TOTAL - self._screened,
                 "seconds": round(time.monotonic() - started, 1),
                 **({"incumbent_failed": without} if without else {}),
-                "note": "本地检验期比隐藏期短得多：以多个任务的平均增益、双折前滚增益（walk_forward_gain）和更好的任务数为准，"
+                "note": "本地检验期比隐藏期短得多：以多个任务的平均增益、双折前滚增益（walk_forward_gain）"
+                        "和更好的任务数为准，"
                         "单个任务上的本地差别常常在隐藏期上不成立。选中的变体复制进 candidates/<名字>/template/，"
                         "再用 check_candidate 检查；最终由隐藏期上的比较决定。"
                         + ("在任版本的模板在 incumbent_failed 列出的任务上没有正常完成，增益只在其他任务上算。"
@@ -1187,8 +1271,8 @@ class EvolverTools:
             incumbent = ref_task.get("score")
             ok = report["status"] == "ok" and report["coverage"] >= 0.999
             score = report["score"] if ok else None
-            cand_h = _report_horizons(report) if ok else {}
-            ref_h = ref_task.get("horizons") or (_report_horizons(ref_task) if ref_task.get("cells") else {})
+            cand_h = report_horizon_scores(report) if ok else {}
+            ref_h = ref_task.get("horizons") or (report_horizon_scores(ref_task) if ref_task.get("cells") else {})
             task_h_delta = {}
             for h, c_val in sorted(cand_h.items()):
                 if h in ref_h and isinstance(ref_h[h], float):
@@ -1305,7 +1389,8 @@ class EvolverTools:
             if len(self.method_records) >= METHOD_RECORD_LIMIT:
                 raise ToolError(f"at most {METHOD_RECORD_LIMIT} method records per review")
             self.method_records.append(item)
-        return {"recorded": True, **({"note": "未配置 probe_method，已自动忽略非哈希 digest 参数"} if ignored_digest else {})}
+        ignored = {"note": "未配置 probe_method，已自动忽略非哈希 digest 参数"} if ignored_digest else {}
+        return {"recorded": True, **ignored}
 
     def note(self, kind: str, text: str) -> dict[str, Any]:
         self._open()
@@ -1423,7 +1508,8 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
         if len(lines) > 260 and not helper_py:
             found.append(
                 f"可编辑性提醒：template/predictor.py 单文件已达 {len(lines)} 行且未拆分辅助模块，"
-                "建议按特征/模型/融合拆分文件或标记 `# EVOLVE-BLOCK` 槽位，降低内循环局部修改时触发 NameError/作用域错误的概率。"
+                "建议按特征/模型/融合拆分文件或标记 `# EVOLVE-BLOCK` 槽位，"
+                "降低内循环局部修改时触发 NameError/作用域错误的概率。"
             )
     for task, report in reports.items():
         if report["status"] != "ok" or report["coverage"] < 0.999:
@@ -1468,24 +1554,11 @@ def _archive_rows(archived: dict[str, Harness]) -> list[str]:
             ""]
 
 
-def _report_horizons(report: dict[str, Any]) -> dict[int, float]:
-    """Mean cell objective (or skill) per forecast horizon from a judge report."""
-
-    return report_horizon_scores(report)
-
-
-_should_discover_methods = should_discover_methods
-_DiscoveryStop = DiscoveryStop
-_search_source_results = search_source_results
-_discovery_sources = discovery_sources
-_discovery_handoff = discovery_handoff
-_include_discovery = include_discovery
-_method_guidance = method_guidance
-
-
 def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, settings: EvolverSettings,
                       tasks: Sequence[TaskSpec], benches: dict[str, Bench], limits: Limits, started: float,
                       cancel: threading.Event | None, observe_search: Callable[[dict[str, Any]], None]):
+    """``discovery.discover_methods`` with this module's gateway and agent, which tests replace."""
+
     return discover_methods(
         root=root, trajectory=trajectory, runtime=runtime, settings=settings, tasks=tasks, benches=benches,
         limits=limits, started=started, cancel=cancel, observe_search=observe_search,
@@ -1498,7 +1571,7 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
           incumbent: Harness, limits: Limits, forbidden: Sequence[str], minutes: float, tokens: int,
           deadline: float, archived: dict[str, Harness] | None = None,
           local_selection: str = DEFAULT_LOCAL_SELECTION, relay_note: str = "",
-          starting_label: str | None = None, operator_guide: str = "") -> str:
+          starting_label: str | None = None, operator_guide: str = "", fast_track_note: str = "") -> str:
     gates = suite.gates
     confidence = adjusted_confidence(gates.confidence, len(names))
     critical = signed_rank_critical(len(tasks), (1 - confidence) / 2) if gates.test == "signed_rank" else -1
@@ -1570,6 +1643,7 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
             else []
         ),
         "",
+        *([fast_track_note.strip(), ""] if fast_track_note.strip() else []),
         "通过的候选中增益最大的一个成为新的在任版本。在任版本在以后的每一代都会重新运行，它的成绩估计会越来越准。"
         "与在任版本或以往比较过的候选内容相同的候选不会运行。"
         "被采纳的版本最后还要在你看不到的留出任务和更晚的封存时期上各验证一次。",
@@ -1616,7 +1690,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "",
         "- `triage.md`：零 LLM 自动分诊报告（提交损耗/高分未交、本地→隐藏期过拟合反转、分时距瓶颈、"
         "技能与钩子激活归因 ACT、以及 HDA 成本效率指标 ΔScore/MToken）；建议最先阅读；",
-        "- `innovations.md`：内循环踏脚石代码 Diff 池（自动提取未跨过单回合替换门槛但多窗口一致为正的物理特征与模型改动，"
+        "- `innovations.md`："
+        "内循环踏脚石代码 Diff 池（自动提取未跨过单回合替换门槛但多窗口一致为正的物理特征与模型改动，"
         "含完整代码路径与 diff；平台期请优先浏览并移植到 `variants/` 做跨任务 `screen_templates` 验证）；",
         "- `overview.md`：各版本在各训练任务上的隐藏期成绩、在任版本的逐格技能、各版本几个回合的预报平均后的成绩、"
         "上一代的比较结果，以及在任版本一路被采纳时的增益（采纳记录）；",
@@ -1648,7 +1723,13 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 local_selection: str = DEFAULT_LOCAL_SELECTION, starting: Harness | None = None,
                 starting_label: str | None = None, extra_archived: Mapping[str, Harness] | None = None,
                 extra_known: Mapping[str, str] | None = None, relay_note: str = "",
-                allow_discovery: bool = True, stage_tag: str = "") -> dict[str, Any]:
+                allow_discovery: bool = True, stage_tag: str = "",
+                inherited_discovery: Mapping[str, Any] | None = None, fast_track_note: str = "") -> dict[str, Any]:
+    """One evolver session. ``inherited_discovery``: the research an earlier relay stage of this generation
+    handed over (``fold.round_discovery``); a session that runs no discovery of its own reads it as its handoff,
+    with its own web search off as after any discovery, and records it as ``inherited_discovery``.
+    ``fast_track_note``: how this generation's template-only candidates would be compared (``EVOLVE.md``)."""
+
     if method_research not in METHOD_RESEARCH_MODES:
         raise ValueError(f"method_research must be one of {', '.join(METHOD_RESEARCH_MODES)}")
     if method_research == "internal":
@@ -1680,7 +1761,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     if method_registry is not None:
         method_registry.check_agent_isolation(root, runtime)
     discovery = discovery_session = None
-    if allow_discovery and _should_discover_methods(method_research, generation, view):
+    inherited = False
+    if allow_discovery and should_discover_methods(method_research, generation, view):
         if search_available:
             discovery_root = root.with_name(name + "-discovery")
             if method_registry is not None:
@@ -1696,6 +1778,11 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             deadline = gateway.deadline = clock.now() + settings.minutes * 60
         else:
             discovery = {"status": "search_unavailable", "records": []}
+    elif inherited_discovery and method_research == "autonomous":
+        # the session that found it is on the earlier stage's record (its time, tokens and stalls)
+        discovery = {key: value for key, value in inherited_discovery.items()
+                     if key not in ("session", "builder_started_at", "handoff_sha256")}
+        inherited = True
 
     for path in (work / "candidates", work / "proposals", work / "variants", root / "harness" / "skills", trajectory):
         path.mkdir(parents=True, exist_ok=True)
@@ -1710,8 +1797,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         else:
             prompt = ("先读 METHOD_RESEARCH.md 中的独立调研交接，判断哪些原理值得借鉴，并保留相应依据。"
                       "公开方法可借鉴、跳过或与内部想法组合，无需复现。 " + prompt)
-        guidance = _method_guidance(method_research, generation=generation, registry=method_registry,
-                                    search=search_available, view=view, discovery=discovery)
+        guidance = method_guidance(method_research, generation=generation, registry=method_registry,
+                                   search=search_available, view=view, discovery=discovery)
         (work / "METHOD_RESEARCH.md").write_text(guidance, encoding="utf-8")
         if discovery is not None:
             discovery["handoff_sha256"] = hashlib.sha256(guidance.encode("utf-8")).hexdigest()
@@ -1759,9 +1846,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         episode_minutes=episode_minutes, episode_tokens=episode_tokens, model=model, incumbent=incumbent,
         limits=limits, forbidden=forbidden, minutes=settings.minutes, tokens=gateway.token_budget, deadline=deadline,
         archived=archived, local_selection=local_selection, relay_note=relay_note, starting_label=seed_base_label,
-        operator_guide=op_guide,
+        operator_guide=op_guide, fast_track_note=fast_track_note,
     ), encoding="utf-8")
     events = Events(ledger_path, run_id, frozenset({"evolver_note", "expert_question"}))
+    failed = dead_ends((*prior, view), suite.gates.min_delta if suite is not None else 0.0, current=run_id)
     known = known_versions(view, incumbent, prior)
     if extra_known:
         known.update(extra_known)
@@ -1771,7 +1859,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          generation=generation, cancel=cancel, pinned=model is not None, archived=archived,
                          known=known, workers=workers,
                          method_research=method_research, method_registry=method_registry,
-                         stagnant_rounds=_trailing_stagnant_rounds(view))
+                         stagnant_rounds=_trailing_stagnant_rounds(view), dead_ends=failed)
     if seed_base_label:
         for candidate in names:
             tools.bases[candidate] = seed_base_label
@@ -1790,10 +1878,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     except Cancelled as error:
         if discovery_session is not None:
             if error.session is not None:
-                _include_discovery(error.session, discovery_session)
+                include_discovery(error.session, discovery_session)
             elif session is not None:
                 session.status = "interrupted"
-                _include_discovery(session, discovery_session)
+                include_discovery(session, discovery_session)
                 error.session = session
         raise
     finally:
@@ -1802,7 +1890,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     # (the merged count read as the builder searching while its search was off)
     builder_searches = (session.activity.get("tool_calls") or {}).get("web_search", 0)
     if discovery_session is not None:
-        _include_discovery(session, discovery_session)
+        include_discovery(session, discovery_session)
     outcome = {"session": session.to_dict(), "candidates": candidates}
     if method_research != "internal":
         activity = session.activity
@@ -1821,7 +1909,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             for item in tools.method_records:
                 item["discovered_before_build"] = item["source"] in discovered_sources
                 item["lead_found_before_build"] = item["source"] in lead_sources
-            outcome["method_research"]["discovery"] = discovery
+            outcome["method_research"]["inherited_discovery" if inherited else "discovery"] = discovery
     return outcome
 
 
@@ -1841,6 +1929,6 @@ def _names(view: dict[str, Any], incumbent: Harness) -> dict[str, str]:
 
 
 __all__ = ["HARD_OVERLAP_EDITS", "METHOD_RESEARCH_MODES", "NAMES", "EvolverSettings", "EvolverTools",
-           "archive_readme", "archive_versions", "bloat_warnings", "brief", "copy_tree",
+           "archive_readme", "archive_versions", "bloat_warnings", "brief", "copy_tree", "dead_ends",
            "edit_lines", "edit_overlap", "evolver_follow_up", "forbidden_terms", "hook_problems",
-           "is_scalar_only_template_diff", "known_versions", "run_evolver"]
+           "is_scalar_only_template_diff", "known_versions", "patch_lines", "placeholder_proposal", "run_evolver"]

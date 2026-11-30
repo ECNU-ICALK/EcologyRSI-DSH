@@ -78,8 +78,10 @@ from .workspace import LOCAL_STAGE, SCORED_STAGE, export_visible, task_brief
 EVENT_KINDS = frozenset({"episode_started", "episode_evaluated", "episode_submitted", "episode_note",
                          "expert_question", "episode_scored", "episode_finished"})
 PROMPT = ("请先阅读当前目录下的 TASK.md、AGENTS.md 和 data/profile.md（起始模板的完整本地检验明细已预置在 "
-          "data/start_eval.json 中，切勿在未改代码前空跑 evaluate_local），然后独立完成任务：在拟合期内部切分多窗口验证思路，"
-          "临时脚本与备份放在 ./notes/ 下（严禁写 /tmp/）；修改 submission/ 后用 evaluate_local 检验（前 3 次不同代码检验免费，"
+          "data/start_eval.json 中，切勿在未改代码前空跑 evaluate_local），然后独立完成任务："
+          "在拟合期内部切分多窗口验证思路，"
+          "临时脚本与备份放在 ./notes/ 下（严禁写 /tmp/）；"
+          "修改 submission/ 后用 evaluate_local 检验（前 3 次不同代码检验免费，"
           "频繁刷检验会触发 Ladder 门槛抬升），通过替换门槛时立即调用 submit 锁定里程碑。")
 PREDICTIONS = "scored.npz"
 CONTINUE_SHARE = 0.25  # an agent that ends with more than this share of its time left gets a follow-up session

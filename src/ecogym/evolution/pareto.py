@@ -253,7 +253,8 @@ def operator_schedule_section(
     for extra in names[2:]:
         lines.append(
             f"- **候选 `{extra}`（精简消融或护栏加固 / Ablation & Guardrail）**：清理 `evidence/triage.md` "
-            "中零激活技能与冗余指令（反膨胀），或通过 `hooks/audit_submission.py` / `hooks/rescue.md` 加固提交门禁与预算节奏。"
+            "中零激活技能与冗余指令（反膨胀），"
+            "或通过 `hooks/audit_submission.py` / `hooks/rescue.md` 加固提交门禁与预算节奏。"
         )
     return "\n".join(lines) + "\n"
 

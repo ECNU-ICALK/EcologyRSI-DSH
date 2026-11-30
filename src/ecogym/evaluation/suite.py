@@ -68,6 +68,7 @@ from .scoring import objective
 
 MIN_TAIL_DRAWS = 10  # bootstrap draws beyond the quantile that bounds an interval
 VETO_REPLICATES = 2  # replicates each version needs on a task before its regression can block adoption
+PARETO_TIE = 0.0005  # a deterministic task loss this small counts as no loss (``compare_suite(deterministic=True)``)
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,7 +216,14 @@ def _cells(evaluations: Sequence[Evaluation]) -> dict[str, float]:
 
 
 def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
-                  confidence: float | None = None) -> SuiteDecision:
+                  confidence: float | None = None, deterministic: bool = False) -> SuiteDecision:
+    """``deterministic``: each version is one fixed program judged once per task (a template comparison without
+    agents), so a task gain is exact. A candidate no task of which loses more than ``PARETO_TIE`` then passes on
+    its mean gain alone (``pareto_improvement``): a fix that changes only a few tasks and leaves the others
+    bit-identical can never be adopted by a test over the signs of the task gains (evo:7fa21a9920cd generation 2
+    rejected a 19-line numeric fix that left its healthy tasks bit-identical and took one task from −0.957 up by
+    +0.394; evo:f66f49531b52 generation 1 a similar one)."""
+
     if not pairs:
         raise ValueError("a suite comparison needs at least one task")
     level = gates.confidence if confidence is None else confidence
@@ -286,7 +294,10 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     if delta <= gates.min_delta:
         adopted, reason = False, "below_practical_delta"
     elif interval[0] <= 0.0:
-        adopted, reason = False, "interval_crosses_zero"
+        if deterministic and not degraded and all(verdict.delta >= -PARETO_TIE for verdict in verdicts):
+            adopted, reason = True, "pareto_improvement"
+        else:
+            adopted, reason = False, "interval_crosses_zero"
     elif failed:
         adopted, reason = False, "task_regression:" + ",".join(failed)
     elif degraded:

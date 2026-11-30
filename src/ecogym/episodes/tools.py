@@ -415,9 +415,11 @@ def builtin_submission_audit(
         errs = [str(e) for e in (summary.get("errors") or ())]
         err_blob = " ".join(errs) + " " + str(summary.get("stderr_tail") or "")
         if "NameError:" in err_blob:
-            warnings.append("检测到 NameError：修改 predictor.py 前请先读清循环与推导式作用域变量，并用 python -m py_compile 或冒烟脚本验证后再调 evaluate_local。")
+            warnings.append("检测到 NameError：修改 predictor.py 前请先读清循环与推导式作用域变量，"
+                            "并用 python -m py_compile 或冒烟脚本验证后再调 evaluate_local。")
         if "KeyError:" in err_blob:
-            warnings.append("检测到 KeyError：请勿硬编码特定任务的列名，应通过 spec['targets'] 或 data/columns.csv 的 role 动态发现输入列。")
+            warnings.append("检测到 KeyError：请勿硬编码特定任务的列名，"
+                            "应通过 spec['targets'] 或 data/columns.csv 的 role 动态发现输入列。")
     uq_h = selection.get("uq_horizons") or {}
     bad_h = [(k, float(v)) for k, v in uq_h.items() if isinstance(v, (int, float)) and float(v) < -0.03]
     if bad_h:
@@ -803,7 +805,8 @@ class EpisodeTools:
                 pass
         if has_valid_start:
             return (
-                f"[预算告急救援 · 剩 {left / 60:.1f} 分钟] 尚无通过替换条件的合格提交（当前自动保底使用起始模板，不会记 0 分）。"
+                f"[预算告急救援 · 剩 {left / 60:.1f} 分钟] 尚无通过替换条件的合格提交（当前自动保底使用起始模板，"
+                "不会记 0 分）。"
                 "请立即停止开放式探索：若当前改动已通过或接近替换门槛请立刻 evaluate_local + submit；"
                 "若改动幅度较小但多窗稳定为正，可 submit 记录该思路（供后续代际提取）并整理最终回复。"
             )
@@ -880,7 +883,8 @@ class EpisodeTools:
             audit_warnings = [
                 *audit_warnings,
                 f"已用 {unique_evals} 次不同代码本地检验（前 {LADDER_FREE_EVALS} 次免费）；"
-                f"继续新增检验将使替换门槛按 Ladder 规则抬升至 {next_margin:+.4f}，建议先在拟合期内部切分滚动窗离线筛优后再调 evaluate_local。",
+                f"继续新增检验将使替换门槛按 Ladder 规则抬升至 {next_margin:+.4f}，"
+                "建议先在拟合期内部切分滚动窗离线筛优后再调 evaluate_local。",
             ][:HOOK_MAX_WARNINGS]
         rescue = self._pacing_notice()
         self.event("episode_evaluated", {"n": number, "digest": digest, "local": summary,

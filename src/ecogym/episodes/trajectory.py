@@ -170,7 +170,8 @@ def submission_files(trajectory: Path, scored: dict[str, Any] | None, *, max_byt
     if scored.get("auto_ratchet") and scored.get("n") is not None:
         prefix = f"evals/{int(scored['n']):03d}/program/"
     else:
-        folder = "final-fallback" if scored.get("auto") else "start" if scored.get("start") else f"{int(scored['n']):03d}"
+        folder = ("final-fallback" if scored.get("auto") else "start" if scored.get("start")
+                  else f"{int(scored['n']):03d}")
         prefix = f"submissions/{folder}/program/"
     with tarfile.open(archive_path) as archive:
         files = _members(archive, prefix, max_bytes)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import http.client
 import http.server
@@ -23,7 +24,7 @@ import numpy as np
 from ecogym.episodes import sandbox as sbx
 from ecogym.episodes.agent import AgentSpec, _matches_session_root, dsh_patch
 from ecogym.episodes.export import export
-from ecogym.episodes.gateway import Gateway, _ConnPool, _RepetitionBreaker, _read_request_body
+from ecogym.episodes.gateway import Gateway, _ConnPool, _read_request_body, _RepetitionBreaker
 from ecogym.episodes.governor import ComputeGovernor, SlotCancelled
 from ecogym.episodes.judge import Limits, Run, report_of
 from ecogym.episodes.workspace import export_visible
@@ -120,6 +121,31 @@ class GatewayPoolAndBodyTests(unittest.TestCase):
         p2 = route.session_profile("m2", "high", "http://127.0.0.1:1/route/pjlab", "RK")
         self.assertEqual(p1["models"][0]["maxTokens"], DEFAULT_ROUTE_MAX_TOKENS)
         self.assertEqual(p2["models"][0]["maxTokens"], 16000)
+
+    def test_a_route_without_tool_calling_cannot_start_a_run_but_is_waited_out_mid_run(self):
+        import io
+        import urllib.error
+
+        from ecogym.episodes import providers
+
+        def opener(message):
+            body = json.dumps({"error": {"code": 400, "message": message}}).encode()
+
+            class Refusing:
+                def open(self, request, timeout):
+                    raise urllib.error.HTTPError("https://api.example/v1", 400, "Bad Request", {}, io.BytesIO(body))
+
+            return None, Refusing()
+
+        route = providers.Route("pjlab", "pjlab", "openai-completions", "https://api.example/v1", "K", ("m1",))
+        tools = '"auto" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set'
+        with patch.object(providers, "resolve", return_value=(route, "m1")):
+            with patch.object(providers, "_test_request", return_value=opener(tools)):
+                with self.assertRaises(providers.ModelError):
+                    providers.probe("pjlab/m1")  # evo:d62a09136dac started anyway and failed at its first call
+                self.assertEqual(providers.answers("pjlab/m1")[0], "down")  # mid-run: it lasted an hour
+            with patch.object(providers, "_test_request", return_value=opener("max_tokens is too small")):
+                self.assertIn("answered 400", providers.probe("pjlab/m1"))  # other parameters: sessions retry
 
     def test_gateway_reuses_keep_alive_connection_over_loopback(self):
         accepted = 0
@@ -421,9 +447,8 @@ class GovernorAndSandboxTests(unittest.TestCase):
         cancel = threading.Event()
         with gov.slot():
             cancel.set()
-            with self.assertRaises(SlotCancelled):
-                with gov.slot(cancel=cancel):
-                    pass
+            with self.assertRaises(SlotCancelled), gov.slot(cancel=cancel):
+                pass
 
     def test_bubblewrap_backend_builds_unshared_network_and_binds(self):
         backend = sbx.BubblewrapBackend()
@@ -835,10 +860,8 @@ class BatchThreeRefactorTests(unittest.TestCase):
                         conn1.request("POST", "/deepseek/v1/chat/completions", body=body,
                                       headers={"Authorization": "Bearer tok", "Content-Type": "application/json"})
                         resp1 = conn1.getresponse()
-                        try:
+                        with contextlib.suppress(http.client.IncompleteRead):
                             resp1.read()
-                        except http.client.IncompleteRead:
-                            pass
                     finally:
                         conn1.close()
                     self.assertEqual(gw.degenerate_aborts, 1)
@@ -999,7 +1022,8 @@ class HarnessSelfEvolutionTests(unittest.TestCase):
         self.assertIn("profile.md", readme)
 
     def test_budget_rescue_audit_hooks_and_bloat_checks(self):
-        from ecogym.episodes.sandbox import available as sandbox_available, discover_runtime
+        from ecogym.episodes.sandbox import available as sandbox_available
+        from ecogym.episodes.sandbox import discover_runtime
         from ecogym.episodes.tools import EpisodeTools, builtin_submission_audit, run_audit_hook
         from ecogym.evolution.evolver import bloat_warnings, hook_problems
         from ecogym.harness import store
@@ -1392,7 +1416,8 @@ class DeepEvolutionFixesTests(unittest.TestCase):
             sub_dir = root / "work" / "submission"
             sub_dir.mkdir(parents=True)
             (sub_dir / "predictor.py").write_text("# v1\n", encoding="utf-8")
-            start = {"digest": "start_dig", "start": True, "local": {"score": 0.0}, "healthy": True, "evaluation": anchor}
+            start = {"digest": "start_dig", "start": True, "local": {"score": 0.0}, "healthy": True,
+                     "evaluation": anchor}
             tools = EpisodeTools(
                 bench=bench, root=root, runtime=None, limits=Limits(), deadline=clock.now() + 60,
                 usage=dict, event=lambda *_: None, start=start, selection_policy=WALK_FORWARD_SELECTION,
@@ -1423,7 +1448,8 @@ class DeepEvolutionFixesTests(unittest.TestCase):
 
             # Builtin audit detects NameError / KeyError
             warns = builtin_submission_audit(
-                {"status": "too_many_errors", "errors": ["NameError: name 'h' is not defined", "KeyError: 'air_temperature'"]},
+                {"status": "too_many_errors",
+                 "errors": ["NameError: name 'h' is not defined", "KeyError: 'air_temperature'"]},
                 {},
             )
             self.assertTrue(any("NameError" in w for w in warns))
@@ -1509,7 +1535,8 @@ class DeepEvolutionFixesTests(unittest.TestCase):
             self.assertIn("innovations.md", (ev_dir / "triage.md").read_text(encoding="utf-8"))
 
     def test_novelty_gates_scalar_ast_hook_fixtures_and_record_method(self):
-        from ecogym.episodes.sandbox import available as sandbox_available, discover_runtime
+        from ecogym.episodes.sandbox import available as sandbox_available
+        from ecogym.episodes.sandbox import discover_runtime
         from ecogym.evolution.evolver import (
             EvolverTools,
             hook_problems,
@@ -1560,8 +1587,9 @@ class DeepEvolutionFixesTests(unittest.TestCase):
             )
             same_lines = {"template/p.py:a = 1", "template/p.py:b = 2", "template/p.py:c = 3"}
             diff_lines = {"template/p.py:x = 9", "template/p.py:y = 8", "template/p.py:z = 7"}
-            self.assertTrue(tools.overlap_problems("b", {"a": (same_lines, same_lines), "b": (same_lines, same_lines)}))
-            self.assertEqual(tools.overlap_problems("b", {"a": (same_lines, same_lines), "b": (diff_lines, diff_lines)}), [])
+            same, different = (same_lines, same_lines), (diff_lines, diff_lines)
+            self.assertTrue(tools.overlap_problems("b", {"a": same, "b": same}))
+            self.assertEqual(tools.overlap_problems("b", {"a": same, "b": different}), [])
             # Unedited sibling (empty own edits) must not trigger false overlap block
             self.assertEqual(tools.overlap_problems("a", {"a": (same_lines, same_lines), "b": (same_lines, set())}), [])
 
@@ -1578,7 +1606,8 @@ class DeepEvolutionFixesTests(unittest.TestCase):
 
         # Reproduces evo:b4b3d27dc7aa Gen 1 bug:
         # Stage 1 has low incumbent baseline (0.08): r1a (+0.1220) loses to r1b (+0.1356).
-        # Stage 2 has higher incumbent baseline (0.20): carried r1b wins all tasks (+0.1074, 8-task raw mean +0.1215 < 0.1220!),
+        # Stage 2 has higher incumbent baseline (0.20): carried r1b wins all tasks
+        # (+0.1074, 8-task raw mean +0.1215 < 0.1220!),
         # and r2b beats carried r1b head-to-head on Stage 2 (+0.1150).
         stages = [
             {

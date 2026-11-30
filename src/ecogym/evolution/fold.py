@@ -238,7 +238,56 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             _closing(view, event)
     for round_ in view["rounds"]:
         round_["candidates"] = [round_["candidates"][name] for name in sorted(round_["candidates"])]
+        if research := round_research(round_):
+            round_["method_research"] = research
     return view
+
+
+def round_sessions(round_: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The evolver sessions whose work a round kept: each relay stage's last session in stage order, or else the
+    round's last session (a session the service cut short was reviewed again)."""
+
+    stages = sorted((stage for stage in round_.get("relay_stages") or () if stage.get("evolver")),
+                    key=lambda stage: int(stage["stage"]))
+    if stages:
+        return [stage["evolver"] for stage in stages]
+    return [round_["evolver"]] if round_.get("evolver") else []
+
+
+def round_discovery(round_: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The research a round's independent discovery session handed over (relay stage 1, or the round's only
+    session); None when none ran or search was unavailable."""
+
+    for session in round_sessions(round_):
+        found = (session.get("method_research") or {}).get("discovery")
+        if found and found.get("status") != "search_unavailable":
+            return found
+    return None
+
+
+def round_research(round_: Mapping[str, Any]) -> dict[str, Any] | None:
+    """A round's method research over its kept sessions (``round_sessions``): the probes, records and queries of
+    every relay stage together, and the discovery handed over. A round's ``evolver`` is its last relay stage's
+    session, so until 0.6.0 every reader of a relay round's research (later discoveries' cooldown, the next
+    generations' guidance, the public reference check, the panel) missed stage 1's discovery."""
+
+    found = [research for session in round_sessions(round_) if (research := session.get("method_research"))]
+    if len(found) <= 1:
+        return found[0] if found else None
+    merged: dict[str, Any] = {**found[-1], "sessions": len(found)}
+    for key in ("probes", "records", "web_queries"):
+        merged[key] = [item for research in found for item in research.get(key) or ()]
+    for key in ("web_search_calls", "discovery_web_search_calls"):
+        merged[key] = sum(int(research.get(key) or 0) for research in found)
+    merged["search_responses"] = {key: sum(int((research.get("search_responses") or {}).get(key) or 0)
+                                           for research in found) for key in ("attempted", "http_200")}
+    merged.pop("inherited_discovery", None)
+    discovery = next((research["discovery"] for research in found if research.get("discovery")), None)
+    if discovery is not None:
+        merged["discovery"] = discovery
+    else:
+        merged.pop("discovery", None)
+    return merged
 
 
 def _going_on(view: dict[str, Any], status: str) -> None:
@@ -379,4 +428,5 @@ def summary(view: dict[str, Any], spent: dict[str, Any] | None = None) -> dict[s
     }
 
 
-__all__ = ["EVENT_KINDS", "SCORED_STATUSES", "START", "evolver_sessions", "fold", "spending", "summary"]
+__all__ = ["EVENT_KINDS", "SCORED_STATUSES", "START", "evolver_sessions", "fold", "round_discovery", "round_research",
+           "round_sessions", "spending", "summary"]

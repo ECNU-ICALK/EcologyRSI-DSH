@@ -1,5 +1,24 @@
 # Changelog
 
+## ecogym 0.6.0 — 修好两个停止运行的错误、确定性快速通道、从最新版本起步、更省的接力
+
+依据 2026-11-30 对 200 个进化例子的逐条复盘。
+
+- **修复：一个任务少一个重复回合时运行停下**（`evolution/loop.py`）。放宽“重复不足”时写错了变量名（`too_few_replicated`），第一次遇到这种情况就抛 `NameError`：`evo:cd3b3de10d82` 第 1 代因此失败。最多四分之一的训练任务回合不足时照常比较（`under_replicated`），更多时这一代不采纳。
+- **修复：快速通道的条目让下一代的评审停下**（`evolution/evidence.py`、`verify.py`、`ensemble.py`）。快速通道（`fast:`）的条目只是模板评分，没有回合事件；写证据时按回合折叠它们会抛错。现在证据只折叠真实回合，模板成绩单列在 `overview.md` 的“模板直评（快速通道）”表里；封存验证和平均预报跳过这些条目，接力筛选的在任基准也只用智能体回合。
+- **快速通道上的确定性采纳**（`evaluation/suite.py`）。快速通道上每个版本在每个任务上只评一次模板，任务增益没有随机误差：平均增益过门槛、没有任务变差超过 0.0005（`PARETO_TIE`）、关键时距不超限时就采纳（`pareto_improvement`），不论区间是否跨 0。`evo:7fa21a9920cd` 第 2 代的 g2b 只加了 19 行数值卫生，健康任务逐位不变，+0.048 的增益全部来自修好的那个 −0.957 任务，符号秩区间不可能排除 0，在任版本带着这个已知的错误又跑了很多代；`evo:f66f49531b52` 第 1 代的同类修复也被拒绝。
+- **自动快速通道**（`EvolveConfig.auto_fast_track`，默认开启，`--auto-fast-track/--no-auto-fast-track`，面板勾选项）。上一代跑过智能体的回合里至少 90% 按起始模板评分、这一代的候选又都只改模板时，这一代走快速通道；最后一代总是跑智能体。账本里 3,332 个计分的进化回合有 73.9% 按模板评分（11 月 17 日以来 80.2%）。代计划记下 `fast_track`，续跑时照计划执行；快速通道的轮次不再让下一代的保留率算成 0。评审的 `EVOLVE.md` 在可能走快速通道时写明这条规则。0.6.0 之前记录的运行保持关闭。
+- **默认从最新版本起步**（`EvolveConfig.harness = "latest"`，CLI 与面板同）。起点取最新一次有采纳的运行的最终版本：它的整条来历（`ancestry`）都只在这个任务组的训练任务之内进化过，方法调查模式相容，本机能解析到它；没有时用 `seed`。`evolve_started` 的 `seed` 记下 `requested` 和 `from_run`。在现在的账本里，`greenhouse.wide.climate@2` 会从 `52a58c8ce037-g1b`（`1d4319a01d8f`）起步，而不是朴素的 `seed`。
+- **接力更省**（`evolution/relay.py`、`loop.py`）。筛选增益为 0 或负的候选一律不进终审（以前只有 `--early-prune` 且全部候选都差过 `min_delta` 时才不进；筛选没测到的候选仍然进）。每段至少 15 分钟评审时间（`MIN_STAGE_MINUTES`），不够时少分几段，每段的时间是评审分钟数除以段数；面板和回合估算用实际段数。第 1 段做过独立调查时（第 1 代或停滞期），第 2、3 段沿用它（`inherited_discovery`，这几段的评审不再开网页检索）；以前后几段拿不到调查结果，评审自己开着检索，账本里 17 次这样的会话一共只搜了 2 次。
+- **一代的方法调查按所有接力段合并**（`fold.round_research`、`round_discovery`）。一代的 `evolver` 记录是最后一段的，第 1 段的调查以前对所有读者都不可见：停滞期调查的冷却、后几代的调研记录、公开方法对照和面板。现在都读合并后的结果，面板读 `round.method_research`。
+- **测试请求拒绝不会调用工具的模型**（`episodes/providers.py`）。开始前的测试请求回答 400 且说的是工具调用时，运行不能开始：2026-11-02 pjlab 一个小时里对每次调用都回答 400 “auto tool choice requires --enable-auto-tool-choice”，那时开始的 `evo:d62a09136dac` 第一次评审调用就失败。运行中途遇到同样的 400 仍按服务故障等待。
+- **评审没写提案时不再作废候选**（`evolution/evolver.py`）。宿主用摘要和改动文件生成占位提案，并给出提醒；会话只剩三成时间时，`task_info` 的 `reminders` 列出还没检查、没通过检查或没写提案的候选。
+- **跨运行提醒死路**（`evolver.dead_ends`）。候选新增的行有一半以上和本次或以往运行里没采纳、增益不到 `min_delta` 的候选相同时，`check_candidate` 提醒（不阻止）。复盘里评审跨运行反复提出同样失败过的方向。
+- **调查会话的检索词不依赖 DSH 的措辞**（`discovery.search_query`）。以前只认 “Perform a web search for the query: ”；现在读请求里第一段用户文字，并合并会话工具调用里的检索词。
+- **删掉不用的代码**：`evolver.py` 里指向 `discovery.py` 的别名（`_should_discover_methods` 等 7 个）和 `_report_horizons`、`loop._model_key`、`sandbox.backend_name`、`select_finalists` 的 `min_delta` 与 `skip_if_all_worse` 参数，以及未用的导入（`json`、4 个调查常量、`PROBE_EVERY`）。`ruff` 从 53 处问题到 0。
+- 本版本也包含 0.5.0 之后没发布的三次提交：代内小批接力、模板快轨、首重复剪枝、SSE 广播与缓存（`a68c287`）；零 LLM 分诊 `triage.md`、可进化的提交审计与救援钩子、DGM 父本权重（`97a6d52`）；内循环踏脚石池、Ladder 门槛、新颖性拒绝、接力余量排名与 AIMD 限流（`0c891d6`）。
+- 测量身份包含 `loop.py`、`evolver.py`、`evolver.md` 和各层代码，在一代中途换成 0.6.0 会让这一代重跑，所以在两代之间部署。`make test`（234 个，21 个因缺数据跳过）、`ruff check src tests`、两个面板脚本的语法检查和 `uv lock --check --offline` 通过。
+
 ## ecogym 0.5.0 — 双折因果前滚选拔、回合内同摘要缓存、分时距归因与停滞期方法调研
 
 - **双折因果前滚提交选择成为新建运行默认规则**（`episodes/tools.py`、`episodes/judge.py`）：新增 `walk_forward/1`（`calibration_pre` + `calibration_uq`）。仅在候选通过近期窗口 `calibration_uq`（总分提升 ≥ 0.02、单时距退化不超过 0.05）后，惰性在拟合期内部切分出的更早因果前滚折 `calibration_pre` 上复验，要求早折不退化（≥ 0.0）、单时距退化不超过 0.05 且双折均值提升 ≥ 0.015，按双折均分排序选优；拟合期过短的任务自动退回近期窗口最高分规则。已记录运行仍保持各自的 `local_selection` 不变。48 个历史回合重放中，有害替换从 8 个降至 4 个（4 个番茄过拟合回合全部拦截），全回合均分由 +0.1987 升至 +0.2002；在 `thermal` 与 `mobility` 公开基准上均选出隐藏验证期正收益方案。
