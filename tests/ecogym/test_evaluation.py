@@ -58,6 +58,32 @@ class ScoringTests(unittest.TestCase):
         self.assertAlmostEqual(decision.horizons[1], 1.0)
         self.assertAlmostEqual(decision.horizons[6], -0.2)
 
+    def test_a_deterministic_comparison_adopts_a_fix_that_leaves_the_other_tasks_unchanged(self):
+        bench = synthetic_bench()
+        stage = bench.stage("model_selection")
+        genome = bench.genome(PERSISTENCE)
+        same = Evaluation(genome, stage, stage.baseline, np.zeros(len(stage.cells)))
+        fixed = Evaluation(genome, stage, stage.observed.copy(), np.zeros(len(stage.cells)))
+        worse = Evaluation(genome, stage, stage.baseline + 0.1 * (stage.baseline - stage.observed),
+                           np.zeros(len(stage.cells)))
+        unchanged = [TaskPair(f"task-{i}", (same,), (same,)) for i in range(1, 8)]
+        pairs = [TaskPair("task-0", (fixed,), (same,)), *unchanged]
+        gates = SuiteGates(test="signed_rank")
+        # one task fixed, seven bit-identical: the signed-rank interval cannot exclude zero
+        self.assertEqual(compare_suite(pairs, gates, "seed").reason, "interval_crosses_zero")
+        decision = compare_suite(pairs, gates, "seed", deterministic=True)
+        self.assertTrue(decision.adopted)
+        self.assertEqual(decision.reason, "pareto_improvement")
+        # a real loss on another task still blocks, and so does a guarded horizon that lost too much
+        lossy = [TaskPair("task-0", (fixed,), (same,)), TaskPair("task-1", (worse,), (same,)), *unchanged[1:]]
+        self.assertEqual(compare_suite(lossy, gates, "seed", deterministic=True).reason, "interval_crosses_zero")
+        guarded = SuiteGates(test="signed_rank", max_horizon_loss=((6, 0.01),))
+        forecast = stage.observed.copy()
+        forecast[1] = stage.observed[1] + 1.25 * (stage.baseline[1] - stage.observed[1])
+        trade = Evaluation(genome, stage, forecast, np.zeros(len(stage.cells)))
+        traded = [TaskPair("task-0", (trade,), (same,)), *unchanged]
+        self.assertFalse(compare_suite(traded, guarded, "seed", deterministic=True).adopted)
+
 
 class BootstrapTests(unittest.TestCase):
     def test_legal_starts_need_consecutive_blocks(self):

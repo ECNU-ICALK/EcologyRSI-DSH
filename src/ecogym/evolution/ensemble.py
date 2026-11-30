@@ -37,7 +37,8 @@ def ensemble_scores(view: dict[str, Any], bench: Callable[[str], Bench], *,
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for round_ in view["rounds"]:
         for entry in round_["episodes"]:
-            if entry.get("status") in SCORED_STATUSES and entry.get("predictions"):
+            # a fast-track entry is the template judged once, not an agent's attempt
+            if entry.get("status") in SCORED_STATUSES and entry.get("predictions") and not entry.get("fast_track"):
                 for key in (entry["harness"], EVERY):
                     groups.setdefault((key, entry["task"]), []).append(entry)
     loaded: dict[str, Evaluation | None] = {}

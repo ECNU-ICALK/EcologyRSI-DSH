@@ -29,6 +29,17 @@ def effective_relay_candidates(candidates: int, relay_candidates: int) -> int:
     return min(4, max(2, candidates))
 
 
+MIN_STAGE_MINUTES = 15.0  # evolver minutes each relay stage needs at least; fewer stages run otherwise
+
+
+def effective_relay_stages(relay_stages: int, evolver_minutes: float) -> int:
+    """Relay stages a generation runs: ``relay_stages``, but no more than ``evolver_minutes`` gives each stage
+    ``MIN_STAGE_MINUTES``; 1 is a standard round. With 20 minutes split in two, each stage's evolver had 10 (8 at
+    least): too little to read the evidence, screen variants and check candidates (2026-11-30 review)."""
+
+    return max(1, min(relay_stages, math.floor(evolver_minutes / MIN_STAGE_MINUTES)))
+
+
 def effective_relay_batch(total_tasks: int, *, total_stages: int, batch_size: int = 0) -> int:
     """Number of training tasks screened per relay stage."""
 
@@ -242,25 +253,29 @@ def pick_stage_leader(
     }
 
 
-def select_finalists(
-    stage_records: Sequence[Mapping[str, Any]],
-    *,
-    limit: int,
-    min_delta: float = 0.0,
-    skip_if_all_worse: bool = False,
-) -> list[dict[str, Any]]:
+def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) -> list[dict[str, Any]]:
     """Select up to ``limit`` best distinct candidates across all completed relay stages for the final gate.
 
     When the same candidate (matched by behavior/digest, e.g. a stage-1 leader cross-checked on stage-2's
     complementary tasks) was evaluated in multiple stages, its per-task paired deltas are merged across stages
-    so cross-batch generalization directly governs finalist selection. When ``skip_if_all_worse`` is True and
-    every scored candidate falls below ``-min_delta`` without beating the incumbent, returns ``[]`` to avoid
-    wasting a full-suite final gate on clearly dominated candidates.
+    so cross-batch generalization directly governs finalist selection. To eliminate cross-subset baseline-difficulty
+    bias (where a Stage-1 runner-up tested only on low-baseline tasks could otherwise outscore a 2-stage survivor
+    or Stage-2 head-to-head winner), finalists are ranked by head-to-head final-stage dominance, cross-stage
+    coverage, and headroom-normalized task gain ``delta / max(0.20, 1 - incumbent)``.
+
+    A candidate whose merged screening gain is zero or less never goes on: a finalist costs every training task
+    ``repeats`` episodes, and one no better than the incumbent on its own screening tasks is not expected to pass
+    on all of them. Until 0.6.0 only a run with ``early_prune`` dropped them, and only when every candidate was
+    worse by more than ``min_delta``. A candidate the screening could not measure (no paired task) still goes:
+    the gate is its first measurement.
     """
 
     if limit <= 0:
         return []
     merged: dict[str, dict[str, Any]] = {}
+    final_stage = max((int(sr.get("stage") or 0) for sr in stage_records), default=0)
+    final_stage_deltas: dict[str, tuple[bool, float]] = {}  # key -> (beats_incumbent, stage_mean_delta)
+    final_carried_keys: set[str] = set()
     for stage_rec in stage_records:
         stage_num = int(stage_rec.get("stage") or 0)
         by_name = {str(item["name"]): item for item in stage_rec.get("candidates") or [] if item.get("digest")}
@@ -269,6 +284,11 @@ def select_finalists(
             if not cand or not cand.get("digest"):
                 continue
             key = str(cand.get("behavior") or cand["digest"])
+            if stage_num == final_stage:
+                if cand.get("carried_leader"):
+                    final_carried_keys.add(key)
+                if _finite(row.get("mean_delta")):
+                    final_stage_deltas[key] = (bool(row.get("beats_incumbent")), float(row["mean_delta"]))
             bucket = merged.get(key)
             if bucket is None:
                 bucket = {
@@ -277,6 +297,7 @@ def select_finalists(
                     "label": str(row.get("label") or cand.get("label") or cand["name"]),
                     "name": str(cand["name"]),
                     "task_deltas": {},  # task_id -> list[float]
+                    "task_norm_deltas": {},  # task_id -> list[float]
                     "raw_scores": {},  # task_id -> list[float]
                     "stages_seen": [],
                     "fallback_row": row,
@@ -295,18 +316,38 @@ def select_finalists(
                 if not tid:
                     continue
                 if _finite(td.get("delta")):
-                    bucket["task_deltas"].setdefault(tid, []).append(float(td["delta"]))
+                    d_val = float(td["delta"])
+                    bucket["task_deltas"].setdefault(tid, []).append(d_val)
+                    inc_val = td.get("incumbent")
+                    if _finite(inc_val):
+                        headroom = max(0.20, 1.0 - max(0.0, float(inc_val)))
+                        bucket["task_norm_deltas"].setdefault(tid, []).append(d_val / headroom)
+                    else:
+                        bucket["task_norm_deltas"].setdefault(tid, []).append(d_val)
                 if _finite(td.get("candidate")):
                     bucket["raw_scores"].setdefault(tid, []).append(float(td["candidate"]))
 
+    # Determine head-to-head champion on the final relay stage when a carried leader was cross-checked there.
+    h2h_champion_key: str | None = None
+    if final_stage > 1 and final_carried_keys:
+        beating_final = [(k, d) for k, (b, d) in final_stage_deltas.items() if b]
+        if beating_final:
+            best_k, best_d = max(beating_final, key=lambda pair: pair[1])
+            carried_deltas = [final_stage_deltas[k][1] for k in final_carried_keys if k in final_stage_deltas]
+            if best_k in final_carried_keys or (carried_deltas and best_d > max(carried_deltas) + 1e-9):
+                h2h_champion_key = best_k
+
     scored: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-    for bucket in merged.values():
+    for key, bucket in merged.items():
         fb = bucket["fallback_row"]
         if bucket["task_deltas"]:
             per_task = [sum(vals) / len(vals) for vals in bucket["task_deltas"].values()]
             paired = len(per_task)
             better = sum(1 for d in per_task if d > 0.0)
             mean_delta: float | None = round(sum(per_task) / paired, 6)
+            norm_per_task = [sum(vals) / len(vals) for vals in bucket["task_norm_deltas"].values()]
+            norm_mean_delta: float | None = (round(sum(norm_per_task) / len(norm_per_task), 6) if norm_per_task
+                                             else mean_delta)
             win_rate = better / paired
             beats = bool(mean_delta > 0.0 and better >= paired / 2.0)
             total_tasks = max(paired, int(fb.get("total_tasks") or paired))
@@ -314,6 +355,7 @@ def select_finalists(
             paired = int(fb.get("paired") or 0)
             better = int(fb.get("better") or 0)
             mean_delta = float(fb["mean_delta"]) if _finite(fb.get("mean_delta")) else None
+            norm_mean_delta = mean_delta
             win_rate = float(fb.get("win_rate") or 0.0)
             beats = bool(fb.get("beats_incumbent"))
             total_tasks = int(fb.get("total_tasks") or 0)
@@ -322,11 +364,15 @@ def select_finalists(
             mean_score: float | None = sum(raw_means) / len(raw_means)
         else:
             mean_score = float(fb["mean_score"]) if _finite(fb.get("mean_score")) else None
+        is_h2h_champ = bool(beats and key == h2h_champion_key)
+        stages_bonus = len(bucket["stages_seen"]) if beats else 0
         score_key = (
             beats,
             paired > 0,
+            is_h2h_champ,
+            stages_bonus,
+            norm_mean_delta if norm_mean_delta is not None else -math.inf,
             mean_delta if mean_delta is not None else -math.inf,
-            len(bucket["stages_seen"]),
             bucket["stage"],
             win_rate,
             mean_score if mean_score is not None else -math.inf,
@@ -339,6 +385,8 @@ def select_finalists(
                 "name": bucket["name"],
                 "label": bucket["label"],
                 "mean_delta": mean_delta,
+                "norm_mean_delta": norm_mean_delta,
+                "h2h_champion": is_h2h_champ,
                 "better": better,
                 "paired": paired,
                 "total_tasks": total_tasks,
@@ -348,17 +396,10 @@ def select_finalists(
         scored.append((score_key, item))
 
     ordered = sorted(scored, key=lambda pair: pair[0], reverse=True)
-    if skip_if_all_worse and ordered:
-        def _viable(item: dict[str, Any]) -> bool:
-            org = item["relay_origin"]
-            if org["beats_incumbent"] or org["paired"] <= 0:
-                return True
-            md = org["mean_delta"]
-            return md is not None and md >= -abs(min_delta)
-
-        if not any(_viable(item) for _, item in ordered):
-            return []
-    return [item for _, item in ordered[:limit]]
+    viable = [item for _, item in ordered
+              if item["relay_origin"]["paired"] <= 0
+              or (item["relay_origin"]["mean_delta"] is not None and item["relay_origin"]["mean_delta"] > 0.0)]
+    return viable[:limit]
 
 
 def _fmt_delta(value: Any) -> str:
@@ -391,16 +432,19 @@ def render_relay_brief(
     if starting_digest != incumbent_digest:
         lines += [
             f"- **本阶段默认出发版本**：上一阶段胜出的 `{starting_label}`（`{starting_digest[:12]}`）。"
-            f"`candidates/` 下的每个候选目录已经初始化为 `{starting_label}` 的完整副本；`incumbent/` 仍保留本代真正在任版本"
+            f"`candidates/` 下的每个候选目录已经初始化为 `{starting_label}` 的完整副本；"
+            "`incumbent/` 仍保留本代真正在任版本"
             f"（`{incumbent_digest[:12]}`），所有阶段候选也保存在 `archive/` 中。",
             "- **你的目标**：先阅读 `evidence/` 中上一阶段各回合的摘要、程序与会话记录，针对薄弱任务或可泛化方向在 "
-            f"`{starting_label}` 之上进一步改进（如要回退或组合，可用 `reset_candidate` 切回 `incumbent` 或其他阶段版本）。"
+            f"`{starting_label}` 之上进一步改进（如要回退或组合，"
+            "可用 `reset_candidate` 切回 `incumbent` 或其他阶段版本）。"
             f"不要原样提交未修改的 `{starting_label}`（它已保留在终审候选池中）。",
         ]
     else:
         lines += [
             f"- **本阶段默认出发版本**：本代在任版本 `{incumbent_digest[:12]}`。",
-            "- **你的目标**：提出结构互补、各有侧重的候选，在当前小批任务上并行试错，挑出更有潜力的方向交给下一阶段继续精修。",
+            "- **你的目标**：提出结构互补、各有侧重的候选，在当前小批任务上并行试错，"
+            "挑出更有潜力的方向交给下一阶段继续精修。",
         ]
     if prior_stages:
         lines += ["", "### 本代前序接力阶段结果", ""]
@@ -439,8 +483,10 @@ def render_relay_brief(
 
 
 __all__ = [
+    "MIN_STAGE_MINUTES",
     "effective_relay_batch",
     "effective_relay_candidates",
+    "effective_relay_stages",
     "pick_stage_leader",
     "rank_stage_candidates",
     "render_relay_brief",

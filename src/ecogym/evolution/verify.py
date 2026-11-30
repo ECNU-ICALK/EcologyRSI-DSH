@@ -171,8 +171,9 @@ def latest_programs(view: dict[str, Any], harness: str, *, until: int | None = N
             continue
         here: dict[str, list[str]] = {}
         for entry in round_["episodes"]:
+            # a fast-track entry judged the template without an agent: no episode record holds its program
             if (entry.get("harness") == harness and entry.get("status") in SCORED_STATUSES
-                    and entry.get("episode")):
+                    and entry.get("episode") and not entry.get("fast_track")):
                 here.setdefault(entry["task"], []).append(entry["episode"])
         found.update(here)
     return found
@@ -932,7 +933,7 @@ def adoption_sources(view: dict[str, Any], generation: int) -> tuple[str, str, d
     mine: dict[str, list[str]] = {}
     for entry in round_["episodes"]:
         if (entry.get("role") == "candidate" and entry.get("candidate") == round_["adopted"]
-                and entry.get("status") in SCORED_STATUSES and entry.get("episode")):
+                and entry.get("status") in SCORED_STATUSES and entry.get("episode") and not entry.get("fast_track")):
             mine.setdefault(entry["task"], []).append(entry["episode"])
     return parent, adopted, latest_programs(view, parent, until=generation), mine
 

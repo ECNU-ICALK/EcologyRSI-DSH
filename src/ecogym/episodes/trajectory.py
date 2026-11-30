@@ -167,12 +167,106 @@ def submission_files(trajectory: Path, scored: dict[str, Any] | None, *, max_byt
     if not scored or not archive_path.is_file() or (scored.get("n") is None and not scored.get("auto")
                                                     and not scored.get("start")):
         return {}
-    folder = "final-fallback" if scored.get("auto") else "start" if scored.get("start") else f"{int(scored['n']):03d}"
+    if scored.get("auto_ratchet") and scored.get("n") is not None:
+        prefix = f"evals/{int(scored['n']):03d}/program/"
+    else:
+        folder = ("final-fallback" if scored.get("auto") else "start" if scored.get("start")
+                  else f"{int(scored['n']):03d}")
+        prefix = f"submissions/{folder}/program/"
     with tarfile.open(archive_path) as archive:
-        files = _members(archive, f"submissions/{folder}/program/", max_bytes)
+        files = _members(archive, prefix, max_bytes)
         if not files and scored.get("auto"):
             files = _stored_submission(archive, scored.get("digest"), max_bytes)
     return files
+
+
+def attempt_files(trajectory: Path, kind: str, n: int | str, *, max_bytes: int = 400_000) -> dict[str, bytes]:
+    """Extract one stored attempt (``submissions/<nnn>`` or ``evals/<nnn>`` or ``submissions/start``)."""
+
+    archive_path = trajectory / "workspace.tar.gz"
+    if not archive_path.is_file() or kind not in ("submissions", "evals"):
+        return {}
+    folder = n if isinstance(n, str) else f"{int(n):03d}"
+    with tarfile.open(archive_path) as archive:
+        return _members(archive, f"{kind}/{folder}/program/", max_bytes)
+
+
+def best_attempt_program(
+    trajectory: Path,
+    record: dict[str, Any],
+    *,
+    max_bytes: int = 400_000,
+    min_delta: float = 0.001,
+) -> tuple[dict[str, Any] | None, dict[str, bytes]]:
+    """Return the best window-consistent positive local attempt from an episode (even if below replace margin).
+
+    Used to surface stepping-stone innovations (e.g., physical features with +0.002 across 3/3 windows)
+    that prudently did not replace a strong starting template on one short task window.
+    """
+
+    start = record.get("start") or {}
+    start_digest = start.get("digest")
+    start_score_raw = (start.get("local") or {}).get("score")
+    start_score = float(start_score_raw) if isinstance(start_score_raw, (int, float)) else None
+    candidates: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def inspect_items(items: Any, kind: str, is_sub: bool) -> None:
+        for item in items or ():
+            local = item.get("local") or {}
+            sel = item.get("local_selection") or {}
+            dig = item.get("digest")
+            n = item.get("n")
+            if n is None or not dig or (start_digest and dig == start_digest):
+                continue
+            if local.get("status") != "ok" or float(local.get("coverage") or 0.0) < 0.999:
+                continue
+            score = local.get("score")
+            if not isinstance(score, (int, float)):
+                continue
+            delta = sel.get("delta")
+            if not isinstance(delta, (int, float)):
+                delta = (float(score) - start_score) if start_score is not None else float(score)
+            delta = float(delta)
+            if delta < min_delta:
+                continue
+            windows = sel.get("windows") or ()
+            win_deltas = [float(w["delta"]) for w in windows if isinstance(w.get("delta"), (int, float))]
+            win_wins = sum(1 for d in win_deltas if d > 0.0)
+            min_win = min(win_deltas) if win_deltas else None
+            pre_delta = sel.get("pre_delta") if isinstance(sel.get("pre_delta"), (int, float)) else None
+            # Reject single-window p-hacking spikes with heavy collapse on another sub-window or pre-fold.
+            if win_deltas and (win_wins < (len(win_deltas) + 1) // 2 or (min_win is not None and min_win < -0.015)):
+                continue
+            if pre_delta is not None and pre_delta < -0.01:
+                continue
+            meta = {
+                "kind": kind,
+                "n": int(n),
+                "digest": str(dig),
+                "score": float(score),
+                "delta": delta,
+                "window_wins": win_wins,
+                "window_count": len(win_deltas),
+                "min_window_delta": min_win,
+                "pre_delta": float(pre_delta) if pre_delta is not None else None,
+                "note": str(item.get("note") or "").strip(),
+                "reason": str(sel.get("reason") or ""),
+                "replaces_start": bool(item.get("replaces_start") or sel.get("passed")),
+                "cells": local.get("cells") or {},
+            }
+            rank = (win_wins == len(win_deltas) and len(win_deltas) >= 3, win_wins, delta, is_sub, -int(n))
+            candidates.append((rank, meta))
+
+    inspect_items(record.get("submissions"), "submissions", True)
+    inspect_items(record.get("evaluations"), "evals", False)
+    if not candidates:
+        return None, {}
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    for _, meta in candidates:
+        files = attempt_files(trajectory, meta["kind"], meta["n"], max_bytes=max_bytes)
+        if files:
+            return meta, files
+    return None, {}
 
 
 class ProgramMismatch(ValueError):
@@ -258,5 +352,5 @@ def store(root: Path, target: Path, node: Path | None, *, programs: Path | None 
     return {"files": files, "summary": summary}
 
 
-__all__ = ["ProgramMismatch", "extract_submission", "session_events", "sessions", "store", "submission_files",
-           "summarize"]
+__all__ = ["ProgramMismatch", "attempt_files", "best_attempt_program", "extract_submission", "session_events",
+           "sessions", "store", "submission_files", "summarize"]

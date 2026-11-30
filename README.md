@@ -2,7 +2,7 @@
 
 **让大模型研究智能体在生态预测任务上自己做研究，并在严格的统计检验下，一代代改进它的工作方式。**
 
-![ecogym 0.5.0](https://img.shields.io/badge/ecogym-0.5.0-2ea44f)
+![ecogym 0.6.0](https://img.shields.io/badge/ecogym-0.6.0-2ea44f)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![macOS](https://img.shields.io/badge/agents-macOS-555555)
 ![DeepSeek Harness 0.2.2-rc.5](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-4d6bfe)
@@ -164,7 +164,9 @@ flowchart TB
    - `check_candidate`：检查候选能否加载、是否超限、有没有写死任务名；模板改了就实际运行一遍。
    - `reset_candidate`：把候选换成某个存档版本，再在上面修改。
    - 同一个模板在一次会话里只评一次。会话剩下的时间不够时，宿主停止试新的变体，给评审留出做候选的时间。
-3. **回合**：通过检查、且和以往比较过的版本都不同的候选，与在任版本一起在每个训练任务上各跑几个回合（`@2` 任务组是 2 个）。
+3. **回合**：通过检查、且和以往比较过的版本都不同的候选，与在任版本一起在每个训练任务上各跑几个回合（`@2` 任务组是 2 个）。没写提案的候选照样运行，宿主用摘要和改动文件生成占位提案；评审会话只剩三成时间时，`task_info` 列出还没检查、没通过或没写提案的候选；候选的改动和以往没采纳、增益不到门槛的候选大部分相同时，`check_candidate` 会提醒。
+   - **快速通道**：这一代的候选都只改 `template/` 时，不跑智能体回合，每个版本的模板在每个训练任务的隐藏期上各评一次（`fast:` 条目）。`--template-fast-track` 一律这样做；默认开启的 `--auto-fast-track` 只在上一代跑过智能体的回合里至少 90% 按起始模板评分时这样做，最后一代总是跑智能体。
+   - **代内接力**（`--relay-stages 2|3`）：每代先在互补的小批训练任务上各快筛几个候选（每个 1 个回合），胜出者交给下一段继续改，最后只把筛选增益为正的候选送进全量比较。每段至少要 15 分钟评审时间，评审分钟数不够时少分几段；第 1 段做过方法调查时，后面几段沿用它的结果，不再各自检索。
 4. **比较与采纳**：逐任务计算“候选 − 在任”的增益。过门槛的候选里，增益最大的一个成为新的在任版本。
 5. **复核（可选，0.4.0 起默认关闭）**：打开 `--check-adoptions` 时，每次采纳后，被采纳的候选和被它替换的版本在那一代的全部重复回合的程序，在训练任务的封存期 validation 上各评一次。评审智能体看不到这些结果，它们只用来让人判断进化是否真实。默认关闭，是因为每次复核都用掉这些版本在 validation 上唯一的一次评测，评的又是被采纳挑出来的程序样本。
 
@@ -189,7 +191,8 @@ flowchart TB
   1. 候选比在任版本的平均增益大于 `min_delta`（默认 0.005）；
   2. 各任务增益的区间下限大于 0。8 个训练任务的 `@2` 任务组用符号秩检验，几乎每个任务都要更好；`@1` 用 t 区间；少于 3 个任务时用分层自助法。一代有多个候选时按 Bonferroni 调整；
   3. 没有任务可信地变差超过 `task_cap`（默认 0.03）。这一条要求两个版本在这个任务上都至少有 2 个回合。
-- **在任版本的成绩**：新代只使用同代在任回合作对照。双方须达到计划重复数。服务故障的回合重试，仍不可用时记为缺项。
+- **快速通道上的比较**：每个版本在每个任务上只有一个确定的模板成绩，任务增益没有随机误差。平均增益大于 `min_delta`、没有任务变差超过 0.0005、关键时距没有超限时就采纳（`pareto_improvement`），不论区间是否跨 0：只修好一个任务、其余任务逐位不变的修复，符号秩区间永远排除不了 0。
+- **在任版本的成绩**：新代只使用同代在任回合作对照。每个训练任务上双方都要有可用回合；最多四分之一的训练任务（至少 1 个）回合数不到计划重复数时照常比较，结果里记为 `under_replicated`，更多时这一代不采纳。服务故障的回合重试，仍不可用时记为缺项。
 
 ### 独立验证
 
@@ -312,7 +315,7 @@ ecogym expert list | answer | note                  # 专家的问题、回答�
 ecogym export --out <目录>                          # 导出训练数据
 ```
 
-`evolve run` 的常用选项：`--harness`（起点版本，默认 `seed`）、`--generations`、`--candidates`、`--repeats`、`--minutes`、`--tokens`、`--model`、`--evolver-model`、`--evolver-minutes`、`--concurrency`、`--outage-minutes`、`--label`；还有 `--method-research autonomous|internal|supplied`（默认 `autonomous`，见 docs/evolution.md 第 3、27、28 节）、`--method-registry`、`--local-selection walk_forward/1|best_local/1|rolling_blocks/1|single_window/1`（默认 `walk_forward/1`）和 `--check-adoptions`（默认关闭，`--no-check-adoptions` 照旧可用）。开始前，宿主检查每个模型的提供方和密钥，并发一个很小的测试请求：调用不了的模型不能开始运行。
+`evolve run` 的常用选项：`--harness`（起点版本，默认 `latest`：最新一次有采纳的运行的最终版本，它的整条来历只在这个任务组的训练任务上进化过，调查模式也相容；没有时用 `seed`。账本里记下 `requested` 和 `from_run`）、`--generations`、`--candidates`、`--repeats`、`--minutes`、`--tokens`、`--model`、`--evolver-model`、`--evolver-minutes`、`--concurrency`、`--outage-minutes`、`--label`；还有 `--method-research autonomous|internal|supplied`（默认 `autonomous`，见 docs/evolution.md 第 3、27、28 节）、`--method-registry`、`--local-selection walk_forward/1|best_local/1|rolling_blocks/1|single_window/1`（默认 `walk_forward/1`）、`--check-adoptions`（默认关闭，`--no-check-adoptions` 照旧可用）、`--template-fast-track`、`--auto-fast-track`（默认开启）、`--early-prune` 和 `--relay-stages`。开始前，宿主检查每个模型的提供方和密钥，并发一个带工具的很小的测试请求：调用不了的模型不能开始运行，回答 400 且说的是工具调用的（提供方没开工具调用解析）也算调用不了。运行中途遇到同样的 400 时照常按服务故障等待。
 
 ### 服务接口
 
@@ -374,7 +377,8 @@ ecogym seal <run> --stage validation                       # 封存评测，每�
 - 目前只有温室一个领域。留出隔间和训练隔间共享天气和日历，主要检验向其他控制策略的迁移；向未来时期的迁移由封存期检验。
 - 在已经不错的版本附近，候选的真实增益常在 +0.005 到 +0.015 之间。4 个训练任务确认不了这么小的增益；8 个训练任务、每个 2 个回合时，几乎每个任务都变好的候选，+0.005 左右的增益也能确认，但一代要跑 48 个回合。
 - 本地检验期只有 9 到 14 天，智能体在好模板上的小改动多半是过拟合本地检验，所以替换模板要求本地高 0.02。
-- 最近的运行里，只有一到两成的回合用的是智能体自己的程序，平均还不如模板：比较的大多是模板，研究智能体的长处还没有用好。
+- 研究智能体在好模板上基本不起作用：账本里 3,332 个计分的进化回合有 73.9% 按起始模板评分（11 月 17 日以来 1,944 个回合里是 80.2%），智能体换掉模板时平均还不如模板；3,442 个进化回合一次 `web_search` 也没调用过。比较的大多是模板，所以 0.6.0 起这种情况下纯模板候选自动走快速通道（`--auto-fast-track`）。
+- 一个回合在失败的模型调用上等了一半以上的时间才算服务故障、重跑（`STALL_SHARE` = 0.5）。11 月 17 日以来计分的 1,325 个回合里，237 个（17.9%）等了三分之一到一半的时间，其中 57 个得 0 分，照常计入比较。门槛没有降低：降到三分之一会多重跑约 18% 的回合，而这些 0 分大多出在朴素的 `seed` 模板上，默认的 `latest` 起点避开了它。
 - 不少逻辑还没有单元测试，靠离线检查和真实运行验证。
 
 更多见 [docs/evolution.md](docs/evolution.md) 第 9 节。

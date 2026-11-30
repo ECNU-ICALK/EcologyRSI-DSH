@@ -667,6 +667,7 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
                               method_registry=args.method_registry or os.environ.get("ECOGYM_METHOD_REGISTRY"),
                               local_selection=args.local_selection,
                               template_fast_track=args.template_fast_track,
+                              auto_fast_track=args.auto_fast_track,
                               early_prune=args.early_prune,
                               relay_stages=args.relay_stages,
                               relay_batch=args.relay_batch,
@@ -681,6 +682,10 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
     run_id = run_id or evolution.start(label=args.label)
     first, later = config.episodes_per_round(len(evolution.tasks))
     if not args.json:
+        seed = evolution.view(run_id)["seed"]
+        origin = (f" (latest: from {seed['from_run']})" if seed.get("from_run") else
+                  " (latest: no version evolved on these tasks yet)" if seed.get("requested") else "")
+        print(f"start {seed.get('name', '')} {seed['digest'][:12]}{origin}", flush=True)
         print(f"{run_id} on {config.suite}: {len(evolution.tasks)} training tasks, {config.generations} rounds x "
               f"{config.candidates} candidates, {config.repeats} episode(s) per harness and task\n"
               f"  {first + config.generations * later} episodes (plus retries and rerun rounds) of "
@@ -1021,7 +1026,10 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
     start = _add_subcommand(evolves, "run", cmd_evolve_run, "start (or --resume) an evolution run", ledger=True)
     start.add_argument("--suite", help="suite id (see `ecogym suites`) or a suite TOML file")
     start.add_argument("--resume", metavar="RUN", help="continue this run after its last finished round")
-    start.add_argument("--harness", default="seed", help="starting harness: seed, a directory or a stored digest")
+    start.add_argument("--harness", default="latest",
+                       help="starting harness: latest (the final version of the newest run that adopted one, trained "
+                            "on this suite's training tasks alone; seed when there is none), seed, a directory or a "
+                            "stored digest")
     start.add_argument("--generations", type=int, default=3, help="proposal rounds after the baseline round")
     start.add_argument("--candidates", type=int, default=2, help="candidate harnesses per round (1-6)")
     start.add_argument("--repeats", type=int, default=None,
@@ -1048,10 +1056,14 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
                        help="check each adoption on the training tasks' sealed validation period (off by default)")
     start.add_argument("--template-fast-track", action=argparse.BooleanOptionalAction, default=False,
                        help="evaluate pure template-only rounds deterministically without LLM agent episodes")
+    start.add_argument("--auto-fast-track", action=argparse.BooleanOptionalAction, default=True,
+                       help="do so by itself when the last round's agents kept their start template in 90%% of "
+                            "their episodes, except in the last generation (on by default)")
     start.add_argument("--early-prune", action=argparse.BooleanOptionalAction, default=False,
                        help="prune clearly dominated candidates after replicate 0 when repeats >= 2")
     start.add_argument("--relay-stages", type=int, default=1,
-                       help="intra-generation mini-batch relay stages (1: off, 2-3: multi-stage relay)")
+                       help="intra-generation mini-batch relay stages (1: off, 2-3: multi-stage relay); each stage "
+                            "needs 15 of the evolver minutes, fewer stages run otherwise")
     start.add_argument("--relay-batch", type=int, default=0,
                        help="training tasks per relay stage (0: auto stratified ceil(tasks / relay_stages))")
     start.add_argument("--relay-candidates", type=int, default=0,

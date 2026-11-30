@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import http.client
 import http.server
@@ -23,7 +24,7 @@ import numpy as np
 from ecogym.episodes import sandbox as sbx
 from ecogym.episodes.agent import AgentSpec, _matches_session_root, dsh_patch
 from ecogym.episodes.export import export
-from ecogym.episodes.gateway import Gateway, _ConnPool, _RepetitionBreaker, _read_request_body
+from ecogym.episodes.gateway import Gateway, _ConnPool, _read_request_body, _RepetitionBreaker
 from ecogym.episodes.governor import ComputeGovernor, SlotCancelled
 from ecogym.episodes.judge import Limits, Run, report_of
 from ecogym.episodes.workspace import export_visible
@@ -120,6 +121,31 @@ class GatewayPoolAndBodyTests(unittest.TestCase):
         p2 = route.session_profile("m2", "high", "http://127.0.0.1:1/route/pjlab", "RK")
         self.assertEqual(p1["models"][0]["maxTokens"], DEFAULT_ROUTE_MAX_TOKENS)
         self.assertEqual(p2["models"][0]["maxTokens"], 16000)
+
+    def test_a_route_without_tool_calling_cannot_start_a_run_but_is_waited_out_mid_run(self):
+        import io
+        import urllib.error
+
+        from ecogym.episodes import providers
+
+        def opener(message):
+            body = json.dumps({"error": {"code": 400, "message": message}}).encode()
+
+            class Refusing:
+                def open(self, request, timeout):
+                    raise urllib.error.HTTPError("https://api.example/v1", 400, "Bad Request", {}, io.BytesIO(body))
+
+            return None, Refusing()
+
+        route = providers.Route("pjlab", "pjlab", "openai-completions", "https://api.example/v1", "K", ("m1",))
+        tools = '"auto" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set'
+        with patch.object(providers, "resolve", return_value=(route, "m1")):
+            with patch.object(providers, "_test_request", return_value=opener(tools)):
+                with self.assertRaises(providers.ModelError):
+                    providers.probe("pjlab/m1")  # evo:d62a09136dac started anyway and failed at its first call
+                self.assertEqual(providers.answers("pjlab/m1")[0], "down")  # mid-run: it lasted an hour
+            with patch.object(providers, "_test_request", return_value=opener("max_tokens is too small")):
+                self.assertIn("answered 400", providers.probe("pjlab/m1"))  # other parameters: sessions retry
 
     def test_gateway_reuses_keep_alive_connection_over_loopback(self):
         accepted = 0
@@ -421,9 +447,8 @@ class GovernorAndSandboxTests(unittest.TestCase):
         cancel = threading.Event()
         with gov.slot():
             cancel.set()
-            with self.assertRaises(SlotCancelled):
-                with gov.slot(cancel=cancel):
-                    pass
+            with self.assertRaises(SlotCancelled), gov.slot(cancel=cancel):
+                pass
 
     def test_bubblewrap_backend_builds_unshared_network_and_binds(self):
         backend = sbx.BubblewrapBackend()
@@ -835,10 +860,8 @@ class BatchThreeRefactorTests(unittest.TestCase):
                         conn1.request("POST", "/deepseek/v1/chat/completions", body=body,
                                       headers={"Authorization": "Bearer tok", "Content-Type": "application/json"})
                         resp1 = conn1.getresponse()
-                        try:
+                        with contextlib.suppress(http.client.IncompleteRead):
                             resp1.read()
-                        except http.client.IncompleteRead:
-                            pass
                     finally:
                         conn1.close()
                     self.assertEqual(gw.degenerate_aborts, 1)
@@ -999,7 +1022,8 @@ class HarnessSelfEvolutionTests(unittest.TestCase):
         self.assertIn("profile.md", readme)
 
     def test_budget_rescue_audit_hooks_and_bloat_checks(self):
-        from ecogym.episodes.sandbox import available as sandbox_available, discover_runtime
+        from ecogym.episodes.sandbox import available as sandbox_available
+        from ecogym.episodes.sandbox import discover_runtime
         from ecogym.episodes.tools import EpisodeTools, builtin_submission_audit, run_audit_hook
         from ecogym.evolution.evolver import bloat_warnings, hook_problems
         from ecogym.harness import store
@@ -1346,6 +1370,339 @@ class HarnessSelfEvolutionTests(unittest.TestCase):
         self.assertIn("精简消融或护栏加固", op_md)
         self.assertIn("g1a", op_md)
         self.assertIn("g1b", op_md)
+
+
+class DeepEvolutionFixesTests(unittest.TestCase):
+    def test_adaptive_ladder_margin_window_collapse_and_auto_ratchet(self):
+        import tarfile
+        from dataclasses import replace
+
+        from ecogym.episodes.runner import _final_program
+        from ecogym.episodes.tools import (
+            WALK_FORWARD_SELECTION,
+            EpisodeTools,
+            builtin_submission_audit,
+            effective_replace_margin,
+            walk_forward_selection,
+        )
+        from ecogym.episodes.trajectory import submission_files
+        from ecogym.episodes.workspace import LOCAL_STAGE, task_brief
+        from ecogym.kernel import clock
+
+        # Headroom-adaptive + Ladder query penalty
+        self.assertAlmostEqual(effective_replace_margin(0.0, 1), 0.020, places=5)
+        self.assertAlmostEqual(effective_replace_margin(0.20, 3), 0.020, places=5)
+        self.assertAlmostEqual(effective_replace_margin(0.40, 2), 0.015, places=5)
+        self.assertAlmostEqual(effective_replace_margin(0.40, 6), 0.0225, places=5)
+        self.assertAlmostEqual(effective_replace_margin(0.80, 0), 0.010, places=5)
+
+        # Single-window collapse guard inside walk_forward_selection
+        bench = synthetic_bench(frame=synthetic_frame(days=120))
+        stage = replace(bench.stage(LOCAL_STAGE), observed=bench.stage(LOCAL_STAGE).baseline + 1)
+        anchor = Evaluation(Genome("start"), stage, stage.observed - np.ones(stage.size),
+                            np.zeros(len(stage.cells), dtype=int))
+        windows = [np.isin(stage.blocks, blocks) for blocks in np.array_split(np.unique(stage.blocks), 3)]
+        errors = np.ones(stage.size)
+        for mask, gain in zip(windows, (0.09, 0.06, -0.04), strict=True):
+            errors[mask] = 1 - gain if gain >= 0 else 1 / (1 + gain)
+        phacked = Evaluation(Genome("phack"), stage, stage.observed - errors, np.zeros(len(stage.cells), dtype=int))
+        wf = walk_forward_selection(phacked, anchor, pre_available=False)
+        self.assertFalse(wf["passed"])
+        self.assertEqual(wf["reason"], "window_loss_above_cap")
+
+        # Auto-Ratchet promotes passing evaluate_local snapshot on timeout, and trajectory extracts it from evals/
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub_dir = root / "work" / "submission"
+            sub_dir.mkdir(parents=True)
+            (sub_dir / "predictor.py").write_text("# v1\n", encoding="utf-8")
+            start = {"digest": "start_dig", "start": True, "local": {"score": 0.0}, "healthy": True,
+                     "evaluation": anchor}
+            tools = EpisodeTools(
+                bench=bench, root=root, runtime=None, limits=Limits(), deadline=clock.now() + 60,
+                usage=dict, event=lambda *_: None, start=start, selection_policy=WALK_FORWARD_SELECTION,
+            )
+            good_err = np.full(stage.size, 0.94)
+            good_eval = Evaluation(Genome("good"), stage, stage.observed - good_err,
+                                   np.zeros(len(stage.cells), dtype=int))
+            good_rep = report_of(bench, good_eval, Run(np.empty(0), "ok", [], 0.1, 0.2, ""))
+            with (patch("ecogym.episodes.tools.calibration_pre_stage", return_value=None),
+                  patch("ecogym.episodes.tools.judge_program", return_value=(good_rep, good_eval))):
+                ev = tools.evaluate_local()
+            self.assertTrue(ev["local_selection"]["passed"])
+            self.assertIsNone(tools.final())
+            self.assertIsNotNone(tools.best_passing_eval())
+            # Without ratchet -> start; with ratchet (on timeout) -> auto_ratchet eval snapshot
+            self.assertTrue(_final_program(tools, root, root, allow_ratchet=False)["start"])
+            ratcheted = _final_program(tools, root, root, allow_ratchet=True)
+            self.assertTrue(ratcheted["auto_ratchet"])
+            self.assertEqual(ratcheted["n"], 1)
+
+            # Archive evals/001/program into workspace.tar.gz and verify submission_files reads auto_ratchet
+            traj_dir = root / "traj"
+            traj_dir.mkdir()
+            with tarfile.open(traj_dir / "workspace.tar.gz", "w:gz") as arc:
+                arc.add(root / "evals", arcname="evals")
+            extracted = submission_files(traj_dir, {"n": 1, "auto_ratchet": True, "start": False, "auto": False})
+            self.assertEqual(extracted.get("predictor.py"), b"# v1\n")
+
+            # Builtin audit detects NameError / KeyError
+            warns = builtin_submission_audit(
+                {"status": "too_many_errors",
+                 "errors": ["NameError: name 'h' is not defined", "KeyError: 'air_temperature'"]},
+                {},
+            )
+            self.assertTrue(any("NameError" in w for w in warns))
+            self.assertTrue(any("KeyError" in w for w in warns))
+
+            # start_eval.json written by export_visible and sandbox /tmp rule in task_brief
+            data_dir = root / "data"
+            export_visible(bench, data_dir, start_report=good_rep)
+            start_json = json.loads((data_dir / "start_eval.json").read_text(encoding="utf-8"))
+            self.assertEqual(start_json["status"], "ok")
+            self.assertTrue(start_json["cells"])
+            tb = task_brief(bench, {"scored_days": 10}, minutes=10, tokens=1000, deadline=clock.now() + 60,
+                            limits=Limits(), start_local=0.20)
+            self.assertIn("start_eval.json", tb)
+            self.assertIn("/tmp/", tb)
+
+    def test_stepping_stone_extraction_and_innovations_report(self):
+        import tarfile
+
+        from ecogym.evolution.evidence import write_evidence
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger_path = root / "ledger.sqlite3"
+            traj_dir = root / "traj-ep1"
+            traj_dir.mkdir()
+            src = root / "stage"
+            (src / "submissions" / "start" / "program").mkdir(parents=True)
+            (src / "submissions" / "007" / "program").mkdir(parents=True)
+            (src / "submissions" / "start" / "program" / "predictor.py").write_text(
+                "def feat(df):\n    return df[['temp', 'rh']]\n", encoding="utf-8",
+            )
+            (src / "submissions" / "007" / "program" / "predictor.py").write_text(
+                "def feat(df):\n    df['vpd'] = (100.0 - df['rh']) * 0.01\n    return df[['temp', 'rh', 'vpd']]\n",
+                encoding="utf-8",
+            )
+            with tarfile.open(traj_dir / "workspace.tar.gz", "w:gz") as arc:
+                arc.add(src / "submissions", arcname="submissions")
+
+            with Ledger(ledger_path) as ledger:
+                ledger.append("ep:stone1", "episode_started", {
+                    "task_id": "t1", "harness": {"digest": "h1", "name": "g1a"},
+                    "model": "m", "minutes": 10, "tokens": 1000, "replace_margin": 0.02,
+                    "start": {"digest": "dig_start", "local": {"score": 0.2100}},
+                })
+                ledger.append("ep:stone1", "episode_submitted", {
+                    "n": 7, "digest": "dig_vpd", "accepted": True, "replaces_start": False,
+                    "note": "新增物理特征 VPD，三窗口全部为正",
+                    "local": {"status": "ok", "score": 0.2124, "coverage": 1.0, "cells": {}},
+                    "local_selection": {
+                        "passed": False, "delta": 0.0024, "reason": "overall_gain_below_margin",
+                        "windows": [{"delta": 0.002}, {"delta": 0.003}, {"delta": 0.0022}],
+                    },
+                })
+                ledger.append("ep:stone1", "episode_scored", {
+                    "score": 0.2500, "start": True, "auto": False, "n": None,
+                    "digest": "dig_start", "status": "ok", "coverage": 1.0, "origins": 10,
+                    "interval": [0.24, 0.26], "cells": [], "references": {},
+                })
+                ledger.append("ep:stone1", "episode_finished", {
+                    "status": "finished", "seconds": 300, "tokens": 100_000, "metered_tokens": 50_000,
+                    "llm_calls": 10, "failed_calls": 0, "trajectory": {"dir": str(traj_dir)}, "final_text": "done",
+                })
+            view = {
+                "run_id": "evo:stone", "incumbent": "h1", "seed": {"digest": "h1", "name": "seed"},
+                "suite": {"train": ["t1"]},
+                "rounds": [{
+                    "generation": 1, "finished": True, "incumbent": "h1", "candidates": [], "notes": [],
+                    "episodes": [{"episode": "ep:stone1", "role": "incumbent", "harness": "h1", "task": "t1",
+                                  "status": "finished", "score": 0.25}],
+                }],
+            }
+            ev_dir = root / "evidence"
+            with Ledger(ledger_path) as ledger:
+                meta = write_evidence(ev_dir, ledger=ledger, view=view, tasks=["t1"], names={"h1": "g1a"})
+            self.assertEqual(meta["innovations"], 1)
+            self.assertTrue((ev_dir / "episodes" / "ep-stone1" / "best_attempt" / "predictor.py").is_file())
+            self.assertIn("vpd", (ev_dir / "episodes" / "ep-stone1" / "best_attempt.diff").read_text(encoding="utf-8"))
+            inno = (ev_dir / "innovations.md").read_text(encoding="utf-8")
+            self.assertIn("ep:stone1", inno)
+            self.assertIn("3/3 ★", inno)
+            self.assertIn("df['vpd']", inno)
+            self.assertIn("innovations.md", (ev_dir / "triage.md").read_text(encoding="utf-8"))
+
+    def test_novelty_gates_scalar_ast_hook_fixtures_and_record_method(self):
+        from ecogym.episodes.sandbox import available as sandbox_available
+        from ecogym.episodes.sandbox import discover_runtime
+        from ecogym.evolution.evolver import (
+            EvolverTools,
+            hook_problems,
+            is_scalar_only_template_diff,
+        )
+        from ecogym.kernel import clock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_t, scal_t, struct_t = root / "base", root / "scal", root / "struct"
+            for d in (base_t, scal_t, struct_t):
+                d.mkdir()
+            (base_t / "predictor.py").write_text("W = 0.50\ndef f(x):\n    return x * W - 0.1\n", encoding="utf-8")
+            (scal_t / "predictor.py").write_text("W = 0.65\ndef f(x):\n    return x * W - 0.2\n", encoding="utf-8")
+            (struct_t / "predictor.py").write_text(
+                "W = 0.65\ndef f(x):\n    return (x * W) + (x ** 2) * 0.05\n", encoding="utf-8",
+            )
+            self.assertTrue(is_scalar_only_template_diff(base_t, scal_t))
+            self.assertFalse(is_scalar_only_template_diff(base_t, struct_t))
+
+            # Hook counterfactual checks: rescue.md false zero rule & audit_submission false-positive submit nudge
+            bad_rescue = root / "bad_rescue"
+            (bad_rescue / "hooks").mkdir(parents=True)
+            (bad_rescue / "hooks" / "rescue.md").write_text("立刻提交；没有提交的成绩记为 0！\n", encoding="utf-8")
+            self.assertTrue(any("记为 0" in p for p in hook_problems(bad_rescue, None)))
+
+            ok_rescue = root / "ok_rescue"
+            (ok_rescue / "hooks").mkdir(parents=True)
+            (ok_rescue / "hooks" / "rescue.md").write_text("无起始模板时未提交的成绩记为 0。\n", encoding="utf-8")
+            self.assertEqual(hook_problems(ok_rescue, None), [])
+
+            if sandbox_available():
+                rt = discover_runtime()
+                noisy_hook = root / "noisy_hook"
+                (noisy_hook / "hooks").mkdir(parents=True)
+                (noisy_hook / "hooks" / "audit_submission.py").write_text(
+                    "def audit(summary, selection, files):\n"
+                    "    return ['AUDIT: submit it now!']\n",
+                    encoding="utf-8",
+                )
+                self.assertTrue(any("反事实契约校验失败" in p for p in hook_problems(noisy_hook, rt)))
+
+            # Overlap hard blocking & record_method parenthetical URL / non-registry digest UX
+            tools = EvolverTools(
+                root=root, incumbent=None, names=["a", "b"], tag="t", smoke=None, runtime=None,
+                limits=Limits(), forbidden=(), deadline=clock.now() + 1000, usage=dict,
+                event=lambda *_: None, generation=2, method_research="autonomous", stagnant_rounds=2,
+            )
+            same_lines = {"template/p.py:a = 1", "template/p.py:b = 2", "template/p.py:c = 3"}
+            diff_lines = {"template/p.py:x = 9", "template/p.py:y = 8", "template/p.py:z = 7"}
+            same, different = (same_lines, same_lines), (diff_lines, diff_lines)
+            self.assertTrue(tools.overlap_problems("b", {"a": same, "b": same}))
+            self.assertEqual(tools.overlap_problems("b", {"a": same, "b": different}), [])
+            # Unedited sibling (empty own edits) must not trigger false overlap block
+            self.assertEqual(tools.overlap_problems("a", {"a": (same_lines, same_lines), "b": (same_lines, set())}), [])
+
+            res = tools.record_method(
+                "https://doi.org/10.1287/opre.17.2.226 (Bates & Granger 1969)",
+                "Forecast Combination", "adapt", "Combined two models.", "a", digest="非哈希中文摘要",
+            )
+            self.assertTrue(res["recorded"])
+            self.assertEqual(tools.method_records[0]["source"], "https://doi.org/10.1287/opre.17.2.226")
+            self.assertEqual(tools.method_records[0]["digest"], "")
+
+    def test_relay_select_finalists_fixes_cross_stage_baseline_bias(self):
+        from ecogym.evolution.relay import select_finalists
+
+        # Reproduces evo:b4b3d27dc7aa Gen 1 bug:
+        # Stage 1 has low incumbent baseline (0.08): r1a (+0.1220) loses to r1b (+0.1356).
+        # Stage 2 has higher incumbent baseline (0.20): carried r1b wins all tasks
+        # (+0.1074, 8-task raw mean +0.1215 < 0.1220!),
+        # and r2b beats carried r1b head-to-head on Stage 2 (+0.1150).
+        stages = [
+            {
+                "stage": 1,
+                "candidates": [
+                    {"name": "r1a", "label": "g1r1a", "digest": "da", "behavior": "ba"},
+                    {"name": "r1b", "label": "g1r1b", "digest": "db", "behavior": "bb"},
+                ],
+                "ranking": [
+                    {
+                        "name": "r1b", "label": "g1r1b", "digest": "db", "beats_incumbent": True,
+                        "paired": 2, "better": 2, "total_tasks": 2, "mean_delta": 0.1356, "win_rate": 1.0,
+                        "task_deltas": [
+                            {"task": "t0", "incumbent": 0.08, "candidate": 0.2156, "delta": 0.1356},
+                            {"task": "t1", "incumbent": 0.08, "candidate": 0.2156, "delta": 0.1356},
+                        ],
+                    },
+                    {
+                        "name": "r1a", "label": "g1r1a", "digest": "da", "beats_incumbent": True,
+                        "paired": 2, "better": 2, "total_tasks": 2, "mean_delta": 0.1220, "win_rate": 1.0,
+                        "task_deltas": [
+                            {"task": "t0", "incumbent": 0.08, "candidate": 0.2020, "delta": 0.1220},
+                            {"task": "t1", "incumbent": 0.08, "candidate": 0.2020, "delta": 0.1220},
+                        ],
+                    },
+                ],
+            },
+            {
+                "stage": 2,
+                "candidates": [
+                    {"name": "r2b", "label": "g1r2b", "digest": "dc", "behavior": "bc"},
+                    {"name": "r2_lead", "label": "g1r1b", "digest": "db", "behavior": "bb", "carried_leader": True},
+                ],
+                "ranking": [
+                    {
+                        "name": "r2b", "label": "g1r2b", "digest": "dc", "beats_incumbent": True,
+                        "paired": 2, "better": 2, "total_tasks": 2, "mean_delta": 0.1150, "win_rate": 1.0,
+                        "task_deltas": [
+                            {"task": "t2", "incumbent": 0.20, "candidate": 0.3150, "delta": 0.1150},
+                            {"task": "t3", "incumbent": 0.20, "candidate": 0.3150, "delta": 0.1150},
+                        ],
+                    },
+                    {
+                        "name": "r2_lead", "label": "g1r1b", "digest": "db", "beats_incumbent": True,
+                        "paired": 2, "better": 2, "total_tasks": 2, "mean_delta": 0.1074, "win_rate": 1.0,
+                        "task_deltas": [
+                            {"task": "t2", "incumbent": 0.20, "candidate": 0.3074, "delta": 0.1074},
+                            {"task": "t3", "incumbent": 0.20, "candidate": 0.3074, "delta": 0.1074},
+                        ],
+                    },
+                ],
+            },
+        ]
+        top2 = select_finalists(stages, limit=2)
+        self.assertEqual([item["digest"] for item in top2], ["dc", "db"])
+        self.assertTrue(top2[0]["relay_origin"]["h2h_champion"])
+        # When Stage 2 candidate loses to carried r1b, 2-stage undefeated r1b beats 1-stage runner-up r1a
+        stages[1]["ranking"][0]["mean_delta"] = 0.09
+        stages[1]["ranking"][0]["task_deltas"] = [
+            {"task": "t2", "incumbent": 0.20, "candidate": 0.29, "delta": 0.09},
+            {"task": "t3", "incumbent": 0.20, "candidate": 0.29, "delta": 0.09},
+        ]
+        top1 = select_finalists(stages, limit=1)
+        self.assertEqual(top1[0]["digest"], "db")
+
+    def test_upstream_aimd_limiter_and_recent_template_keep_rate(self):
+        from ecogym.episodes.gateway import _UpstreamLimiter
+        from ecogym.evolution.loop import _recent_template_keep_rate
+
+        lim = _UpstreamLimiter(max_inflight=16, min_inflight=4, window=10, backoff_rate=0.15,
+                               backoff_cooldown=0.0, recover_cooldown=0.0)
+        self.assertEqual(lim.limit, 16)
+        # 6 ok + 2 fails (25% fail rate across 8 calls) -> multiplicative halve 16 -> 8
+        for ok in (True, True, True, True, True, True, False, False):
+            self.assertTrue(lim.acquire(lambda: False))
+            lim.release(ok=ok, now=100.0)
+        self.assertEqual(lim.limit, 8)
+        # 12 healthy calls -> additive recovery
+        for idx in range(12):
+            self.assertTrue(lim.acquire(lambda: False))
+            lim.release(ok=True, now=200.0 + idx)
+        self.assertGreater(lim.limit, 8)
+
+        view_high_keep = {
+            "rounds": [{
+                "generation": 2, "finished": True,
+                "episodes": [
+                    {"status": "finished", "score": 0.2, "scored_start": True, "predictions": "p.npz"}
+                    for _ in range(9)
+                ]
+                + [{"status": "finished", "score": 0.22, "scored_start": False, "predictions": "p.npz"}],
+            }]
+        }
+        self.assertAlmostEqual(_recent_template_keep_rate(view_high_keep), 0.9, places=4)
+        self.assertEqual(_recent_template_keep_rate({"rounds": []}), 0.0)
 
 
 if __name__ == "__main__":

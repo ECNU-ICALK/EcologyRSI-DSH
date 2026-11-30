@@ -51,7 +51,7 @@ import numpy as np
 
 from ..episodes.history import fold_episode
 from ..episodes.tools import REPLACE_MARGIN, SINGLE_WINDOW_SELECTION, selection_rule_text
-from ..episodes.trajectory import submission_files
+from ..episodes.trajectory import attempt_files, best_attempt_program, submission_files
 from ..episodes.transcripts import session_threads
 from ..kernel.ledger import Ledger
 from .fold import SCORED_STATUSES, fold
@@ -130,6 +130,7 @@ def episode_summary(record: dict[str, Any], *, role: str) -> str:
         low, high = scored.get("interval") or [None, None]
         references = "、".join(f"{name} {_signed(value)}" for name, value in (scored.get("references") or {}).items())
         source = ("自动快照（没有被接受的提交）" if scored.get("auto") else
+                  f"第 {scored.get('n')} 次本地检验（超时自动保底提升）" if scored.get("auto_ratchet") else
                   f"起始程序（没有被接受的提交在本地比它高 {record.get('replace_margin')} 以上）" if scored.get("start")
                   else f"第 {scored.get('n')} 次提交")
         lines += [f"## 隐藏期成绩（model_selection，{scored.get('origins')} 个起点）", "",
@@ -302,8 +303,13 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
     scores: dict[str, dict[str, list[float]]] = {}
     cells: dict[str, dict[str, dict[str, list[float]]]] = {}
     kept: dict[str, list[int]] = {}  # harness -> [scored on the starting program, episodes that had one]
+    templates: dict[str, dict[str, float]] = {}  # harness -> task -> its template judged on the fast track
     for round_ in view["rounds"]:
         for item in _round_all_episodes(round_):
+            if item.get("fast_track"):
+                if item.get("status") == "finished" and isinstance(item.get("score"), (int, float)):
+                    templates.setdefault(item["harness"], {})[item["task"]] = float(item["score"])
+                continue
             record = records.get(item["episode"])
             scored = (record or {}).get("scored")
             if not scored or item.get("status") not in ("finished", "timeout"):
@@ -335,6 +341,17 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
         mark = "（在任）" if harness == incumbent else ""
         lines.append(f"| {names.get(harness, '')} `{harness[:12]}`{mark} | " + " | ".join(row)
                      + f" | {_signed(_mean(means))} |")
+    if templates:
+        lines += ["", "## 模板直评（快速通道）", "",
+                  "这些版本的模板在隐藏期上各评了一次，没有跑智能体回合（候选只改模板、智能体多数保留模板时，"
+                  "这一代或这一接力阶段走快速通道）。分数是模板本身的成绩，不算进上表的回合。", "",
+                  "| 版本 | " + " | ".join(f"`{task}`" for task in tasks) + " | 平均 |",
+                  "|---|" + "---|" * (len(tasks) + 1)]
+        for harness, by_task in templates.items():
+            row = [_signed(by_task[task]) if task in by_task else "–" for task in tasks]
+            mark = "（在任）" if harness == incumbent else ""
+            lines.append(f"| {names.get(harness, '')} `{harness[:12]}`{mark} | " + " | ".join(row)
+                         + f" | {_signed(_mean([by_task[task] for task in tasks if task in by_task]))} |")
     if kept:
         # the rule the run's episodes were scored by, as the agents read it (a run before 0.4.0: the latest
         # passing submission); 0.4.0 wrote "the latest" here for every run, while best_local/1 picks the highest
@@ -605,17 +622,23 @@ def _scored_local(record: dict[str, Any]) -> float | None:
     scored = record.get("scored") or {}
     if scored.get("start"):
         return ((record.get("start") or {}).get("local") or {}).get("score")
+    if scored.get("auto_ratchet"):
+        found = next((item for item in record.get("evaluations") or () if item.get("n") == scored.get("n")), None)
+        return ((found or {}).get("local") or {}).get("score")
     found = next((item for item in record["submissions"] if item.get("n") == scored.get("n")), None)
     return ((found or {}).get("local") or {}).get("score")
 
 
 def _scored_source(record: dict[str, Any]) -> str:
     scored = record.get("scored") or {}
-    return ("自动快照" if scored.get("auto") else "起始程序（模板）" if scored.get("start")
+    return ("自动快照" if scored.get("auto") else
+            f"第 {scored.get('n')} 次本地检验（超时自动保底）" if scored.get("auto_ratchet") else
+            "起始程序（模板）" if scored.get("start")
             else f"第 {scored.get('n')} 次提交")
 
 
-def program_diff(before: dict[str, bytes], after: dict[str, bytes], limit: int = CONTRAST_DIFF) -> str:
+def program_diff(before: dict[str, bytes], after: dict[str, bytes], limit: int = CONTRAST_DIFF,
+                 *, from_label: str = "差", to_label: str = "好") -> str:
     """A unified diff from one scored program to another (file name -> bytes, as ``submission_files`` reads)."""
 
     chunks = []
@@ -624,12 +647,12 @@ def program_diff(before: dict[str, bytes], after: dict[str, bytes], limit: int =
         if old == new:
             continue
         if b"\x00" in (old or b"") or b"\x00" in (new or b""):
-            where = "只在好回合中有" if old is None else "只在差回合中有" if new is None else "不同"
+            where = f"只在 {to_label} 中有" if old is None else f"只在 {from_label} 中有" if new is None else "不同"
             chunks.append(f"（{relative}：二进制文件，{where}）")
             continue
         chunks.append("\n".join(difflib.unified_diff(
             (old or b"").decode("utf-8", "replace").splitlines(), (new or b"").decode("utf-8", "replace").splitlines(),
-            f"差/{relative}", f"好/{relative}", n=2, lineterm="")))
+            f"{from_label}/{relative}", f"{to_label}/{relative}", n=2, lineterm="")))
     return _clip("\n".join(chunks), limit)
 
 
@@ -1036,7 +1059,8 @@ def triage(
         lines.append(f"- **本地→隐藏期过拟合反转**：无回撤超过 {OVERFIT_GAP:.2f} 的提交。")
 
     if horizon_skills:
-        lines += ["", "### 分时距隐藏期瓶颈（由弱到强）", "", "| 预报时距 | 在任版本均分 | 全部回合均分 | 样本数 |", "|---|---|---|---|"]
+        lines += ["", "### 分时距隐藏期瓶颈（由弱到强）", "",
+                  "| 预报时距 | 在任版本均分 | 全部回合均分 | 样本数 |", "|---|---|---|---|"]
         ordered_h = sorted(horizon_skills, key=lambda h: float(np.mean(inc_horizon_skills.get(h) or horizon_skills[h])))
         for h in ordered_h:
             inc_v = _mean(inc_horizon_skills.get(h, []))
@@ -1056,10 +1080,12 @@ def triage(
         diff_txt = f"，差值 {_signed((mean_a or 0.0) - (mean_i or 0.0), 4)}" if mean_i is not None else ""
         lines.append(
             f"- **提交审计钩子（`hook_fired`）**：触发告警 {len(hook_acted)}/{total_scored} 回合"
-            f"（{len(hook_acted) / total_scored:.0%}），触发均分 {_signed(mean_a, 4)} vs 未触发 {_signed(mean_i, 4)}{diff_txt}。"
+            f"（{len(hook_acted) / total_scored:.0%}），"
+            f"触发均分 {_signed(mean_a, 4)} vs 未触发 {_signed(mean_i, 4)}{diff_txt}。"
         )
     else:
-        lines.append("- **提交审计钩子（`hooks/audit_submission.py`）**：尚未在任何回合触发告警（当前 Harness 未配置或未命中告警）。")
+        lines.append("- **提交审计钩子（`hooks/audit_submission.py`）**："
+                     "尚未在任何回合触发告警（当前 Harness 未配置或未命中告警）。")
 
     rescue_acted = [float(rec["scored"]["score"]) for _, rec in scored_items
                     if (rec.get("finished") or {}).get("rescue_triggered")]
@@ -1180,17 +1206,106 @@ def triage(
     return "\n".join(lines) + "\n"
 
 
+INNOVATION_DIFF_LIMIT = 4000
+INNOVATION_MAX_ITEMS = 10
+
+
+def innovations(
+    items: Sequence[dict[str, Any]],
+    *,
+    max_items: int = INNOVATION_MAX_ITEMS,
+    diff_limit: int = INNOVATION_DIFF_LIMIT,
+) -> str:
+    """Zero-LLM digest of inner-loop stepping-stone innovations (including sub-threshold multi-window wins).
+
+    Even when a strong template prevents a single-task +0.002~+0.015 improvement from replacing start on one
+    short local window, harvesting its code diff for cross-task ``screen_templates`` verification turns noisy
+    local micro-gains into statistically verified template upgrades.
+    """
+
+    lines = [
+        "# 内循环踏脚石改进与代码 Diff 池（自动提取）",
+        "",
+        "自动汇总各回合相对起始模板**本地多窗口一致为正**的代码改动（包括未跨过单回合替换门槛、"
+        "因此回合最终仍沿用起始模板计分的高价值物理特征与建模思路）。",
+        "",
+        "> **建议用法**：不要只在旧模板上微调标量权重！优先挑选下方三窗全正或跨目标/物理特征清晰的改动，"
+        "直接读取对应 `best_attempt/`（或 `submission/`）代码并移植到 `variants/`，用 `screen_templates` "
+        "在**全部训练任务**上联合检验其泛化增益。",
+        "",
+    ]
+    if not items:
+        lines.append("（暂无满足多窗口一致正向条件的内循环代码改动。）")
+        return "\n".join(lines) + "\n"
+
+    # Deduplicate by attempt content digest; prioritize latest generation, full 3/3 window wins, then delta.
+    dedup: dict[str, dict[str, Any]] = {}
+    for entry in items:
+        dig = str(entry.get("digest") or "")
+        key = dig or f"{entry.get('episode')}:{entry.get('n')}"
+        prev = dedup.get(key)
+        rank = (
+            int(entry.get("generation") or 0),
+            bool(entry.get("window_count", 0) >= 3 and entry.get("window_wins", 0) == entry.get("window_count", 0)),
+            float(entry.get("delta") or 0.0),
+        )
+        if prev is None or rank > prev["_rank"]:
+            dedup[key] = {**entry, "_rank": rank}
+    ranked = sorted(dedup.values(), key=lambda item: item["_rank"], reverse=True)[:max_items]
+
+    lines += [
+        "| 回合 | 世代/角色 | 任务 | 本地 Δ | 窗口一致 | 隐藏期得分(若替换) | 代码目录 | 改动说明 |",
+        "|---|---|---|---:|---|---:|---|---|",
+    ]
+    for entry in ranked:
+        wc = int(entry.get("window_count") or 0)
+        ww = int(entry.get("window_wins") or 0)
+        win_txt = f"{ww}/{wc}" + (" ★" if wc >= 3 and ww == wc else "") if wc else "–"
+        hid_d = entry.get("hidden_delta")
+        hid_txt = _signed(hid_d, 4) if isinstance(hid_d, (int, float)) else "未替换(保底模板)"
+        note = _clip(entry.get("note") or entry.get("fallback_note") or "", 110).replace("|", "/").replace("\n", " ")
+        lines.append(
+            f"| `{entry['episode']}` | {entry.get('role', '')} | `{entry['task_id']}` | "
+            f"{_signed(entry.get('delta'), 4)} | {win_txt} | {hid_txt} | `{entry['code_dir']}` | {note or '–'} |"
+        )
+    lines.append("")
+
+    for idx, entry in enumerate(ranked[:8], 1):
+        wc = int(entry.get("window_count") or 0)
+        ww = int(entry.get("window_wins") or 0)
+        win_txt = f"{ww}/{wc} 窗为正" if wc else "单窗"
+        pre_d = entry.get("pre_delta")
+        pre_txt = f"，早折 {_signed(pre_d, 4)}" if isinstance(pre_d, (int, float)) else ""
+        lines += [
+            f"## {idx}. `{entry['episode']}` · `{entry['task_id']}`（本地 Δ {_signed(entry.get('delta'), 4)}，"
+            f"{win_txt}{pre_txt}）",
+            "",
+            f"- 角色：{entry.get('role', '')}；代码位置："
+            f"`evidence/{entry['code_dir']}`（完整 diff 见 `evidence/{entry['diff_path']}`）",
+        ]
+        if entry.get("note"):
+            lines.append(f"- 智能体说明：{_clip(entry['note'], 500)}")
+        elif entry.get("fallback_note"):
+            lines.append(f"- 笔记摘要：{_clip(entry['fallback_note'], 400)}")
+        diff_text = (entry.get("diff") or "").strip()
+        if diff_text:
+            clipped = (diff_text if len(diff_text) <= diff_limit
+                       else diff_text[:diff_limit] + "\n…（diff 截断，完整版见文件）")
+            lines += ["", f"{FENCE}diff", clipped, FENCE, ""]
+        else:
+            lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks: Sequence[str],
                    names: dict[str, str], expert_text: str = "",
                    ensembles: dict[str, dict[str, dict[str, Any]]] | None = None,
                    archived: Mapping[str, Any] | None = None,
                    prior: Sequence[dict[str, Any]] | None = None,
                    incumbent: Any = None) -> dict[str, Any]:
-    """Write ``overview.md``, ``triage.md``, ``archive.md``, ``lessons.md``, ``contrasts.md``, ``expert.md``,
-    ``prior_runs.md`` and one folder per episode (``summary.md``, ``transcript.md``, the scored ``submission/``);
-    ``archived`` maps the labels of the versions copied into the evolver's ``archive/`` to their harnesses,
-    ``prior`` lists the runs whose training tasks are all among this run's (``related_runs``, read from the
-    ledger when None)."""
+    """Write ``overview.md``, ``triage.md``, ``innovations.md``, ``archive.md``, ``lessons.md``, ``contrasts.md``,
+    ``expert.md``, ``prior_runs.md`` and one folder per episode (``summary.md``, ``transcript.md``, the scored
+    ``submission/`` and, when scored on start, any stepping-stone ``best_attempt/`` + ``best_attempt.diff``)."""
 
     harness_map: dict[str, Any] = {}
     if incumbent is not None and getattr(incumbent, "digest", None):
@@ -1201,34 +1316,117 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
     archived = _archived(archived)
 
     target.mkdir(parents=True, exist_ok=True)
-    roles = {}
+    roles: dict[str, str] = {}
+    ep_generations: dict[str, int] = {}
     for round_ in view["rounds"]:
+        gen = int(round_.get("generation") or 0)
         for stage in round_.get("relay_stages") or ():
             for item in stage.get("episodes") or ():
-                if not item.get("episode"):
+                if not item.get("episode") or item.get("fast_track"):
                     continue
                 role = "在任" if item["role"] == "incumbent" else f"接力候选 {item.get('candidate')}"
-                roles[item["episode"]] = f"第 {round_['generation']} 代接力阶段 {stage.get('stage')}，{role}"
+                roles[item["episode"]] = f"第 {gen} 代接力阶段 {stage.get('stage')}，{role}"
+                ep_generations[item["episode"]] = gen
         for item in round_["episodes"]:
-            if not item.get("episode"):
-                continue  # the episode raised before it could start; nothing was recorded
+            # no episode: it raised before it could start. A fast-track entry (``fast:``) judged a template
+            # without an agent and has no events: folding it stopped every later evolver (2026-11-30 review)
+            if not item.get("episode") or item.get("fast_track"):
+                continue
             role = "在任" if item["role"] == "incumbent" else f"候选 {item.get('candidate')}"
-            roles[item["episode"]] = f"第 {round_['generation']} 代，{role}"
+            roles[item["episode"]] = f"第 {gen} 代，{role}"
+            ep_generations[item["episode"]] = gen
     records = {episode: fold_episode(ledger.events(episode)) for episode in roles}
     episodes_dir = target / "episodes"
     programs: dict[str, dict[str, bytes]] = {}
     transcripts_by_ep: dict[str, str] = {}
+    innovation_entries: list[dict[str, Any]] = []
     transcripts = 0
     for episode, record in records.items():
-        folder = episodes_dir / episode.replace(":", "-")
+        ep_slug = episode.replace(":", "-")
+        folder = episodes_dir / ep_slug
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "summary.md").write_text(episode_summary(record, role=roles[episode]), encoding="utf-8")
         trajectory = Path(((record.get("finished") or {}).get("trajectory") or {}).get("dir", ""))
-        programs[episode] = submission_files(trajectory, record.get("scored"))
+        scored = record.get("scored") or {}
+        programs[episode] = submission_files(trajectory, scored)
         for relative, data in programs[episode].items():
             path = folder / "submission" / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
+        # Harvest stepping-stone innovations: both sub-threshold attempts (when scored on start) and winning
+        # replacements (diffed against the starting template) so the evolver never misses inner-loop code discoveries.
+        fallback_note = next(
+            (str(n.get("text") or "").strip() for n in (record.get("notes") or ())
+             if n.get("kind") in ("finding", "lesson") and str(n.get("text") or "").strip()),
+            "",
+        )
+        if trajectory.name and scored.get("start"):
+            meta, attempt_data = best_attempt_program(trajectory, record)
+            if meta and attempt_data and attempt_data != programs[episode]:
+                for relative, data in attempt_data.items():
+                    path = folder / "best_attempt" / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+                diff_text = program_diff(programs[episode], attempt_data, limit=12_000,
+                                         from_label="start", to_label="best_attempt")
+                (folder / "best_attempt.diff").write_text(diff_text, encoding="utf-8")
+                innovation_entries.append({
+                    "episode": episode,
+                    "generation": ep_generations.get(episode, 0),
+                    "role": roles[episode],
+                    "task_id": record["task_id"],
+                    "code_dir": f"episodes/{ep_slug}/best_attempt/",
+                    "diff_path": f"episodes/{ep_slug}/best_attempt.diff",
+                    "diff": diff_text,
+                    "fallback_note": fallback_note,
+                    "hidden_delta": None,
+                    **meta,
+                })
+        elif trajectory.name and not scored.get("auto") and scored.get("n") is not None and programs[episode]:
+            start_data = attempt_files(trajectory, "submissions", "start")
+            if start_data and start_data != programs[episode]:
+                sub_rec = next(
+                    (s for s in (record.get("submissions") or ()) if s.get("n") == scored.get("n")),
+                    None,
+                )
+                sel = (sub_rec or {}).get("local_selection") or {}
+                local_d = sel.get("delta")
+                if not isinstance(local_d, (int, float)):
+                    s_loc = ((record.get("start") or {}).get("local") or {}).get("score")
+                    c_loc = _scored_local(record)
+                    local_d = (float(c_loc) - float(s_loc)) if (
+                        isinstance(c_loc, (int, float)) and isinstance(s_loc, (int, float))
+                    ) else None
+                windows = sel.get("windows") or ()
+                win_deltas = [float(w["delta"]) for w in windows if isinstance(w.get("delta"), (int, float))]
+                win_wins = sum(1 for d in win_deltas if d > 0.0)
+                if isinstance(local_d, (int, float)) and local_d >= 0.001:
+                    diff_text = program_diff(start_data, programs[episode], limit=12_000,
+                                             from_label="start", to_label="submission")
+                    (folder / "submission.diff").write_text(diff_text, encoding="utf-8")
+                    hid_score = scored.get("score")
+                    loc_score = _scored_local(record)
+                    # Only promote replacing submissions that did not severely collapse on hidden.
+                    if not (isinstance(loc_score, (int, float)) and isinstance(hid_score, (int, float))
+                            and (float(loc_score) - float(hid_score)) > OVERFIT_GAP):
+                        innovation_entries.append({
+                            "episode": episode,
+                            "generation": ep_generations.get(episode, 0),
+                            "role": roles[episode],
+                            "task_id": record["task_id"],
+                            "code_dir": f"episodes/{ep_slug}/submission/",
+                            "diff_path": f"episodes/{ep_slug}/submission.diff",
+                            "diff": diff_text,
+                            "digest": scored.get("digest"),
+                            "n": scored.get("n"),
+                            "delta": float(local_d),
+                            "window_wins": win_wins,
+                            "window_count": len(win_deltas),
+                            "pre_delta": sel.get("pre_delta"),
+                            "note": str((sub_rec or {}).get("note") or "").strip(),
+                            "fallback_note": fallback_note,
+                            "hidden_delta": float(hid_score) if isinstance(hid_score, (int, float)) else None,
+                        })
         if text := transcript(record, role=roles[episode]):
             (folder / "transcript.md").write_text(text, encoding="utf-8")
             transcripts_by_ep[episode] = text
@@ -1236,10 +1434,15 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
     record = lineage(view, related_runs(ledger, view) if prior is None else prior)
     (target / "overview.md").write_text(overview(view, records, tasks, names, ensembles)
                                         + (f"\n{record}" if record else ""), encoding="utf-8")
-    (target / "triage.md").write_text(
-        triage(view, records, names, harnesses=harness_map, transcripts_by_ep=transcripts_by_ep),
-        encoding="utf-8",
-    )
+    triage_md = triage(view, records, names, harnesses=harness_map, transcripts_by_ep=transcripts_by_ep)
+    if innovation_entries:
+        triage_md += (
+            f"\n## 4. 内循环踏脚石代码池（{len(innovation_entries)} 处待跨任务验证改动）\n\n"
+            "已自动提取未跨过单回合替换门槛但本地多窗口一致为正的内循环代码 Diff，汇总于 `evidence/innovations.md`。"
+            "请务必在修改模板前先查看该文件，避免重复空调旧标量权重。\n"
+        )
+    (target / "triage.md").write_text(triage_md, encoding="utf-8")
+    (target / "innovations.md").write_text(innovations(innovation_entries), encoding="utf-8")
     (target / "archive.md").write_text(archive(view, archived), encoding="utf-8")
     (target / "lessons.md").write_text(lessons(records.values(), names), encoding="utf-8")
     (target / "contrasts.md").write_text(contrasts(view, records, names, programs), encoding="utf-8")
@@ -1254,8 +1457,12 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
         if all((target / name).is_file() for name in files):
             widest = files
             break
-    return {"episodes": len(records), "transcripts": transcripts, "prior_runs": bool(earlier), "widest": widest}
+    return {
+        "episodes": len(records), "transcripts": transcripts, "prior_runs": bool(earlier),
+        "widest": widest, "innovations": len(innovation_entries),
+    }
 
 
-__all__ = ["archive", "contrast_pairs", "contrasts", "episode_summary", "lessons", "overview", "prior_runs",
-           "program_diff", "related_runs", "same_tasks", "transcript", "triage", "version_label", "write_evidence"]
+__all__ = ["archive", "contrast_pairs", "contrasts", "episode_summary", "innovations", "lessons", "overview",
+           "prior_runs", "program_diff", "related_runs", "same_tasks", "transcript", "triage", "version_label",
+           "write_evidence"]

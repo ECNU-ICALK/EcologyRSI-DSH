@@ -242,11 +242,6 @@ def active_backend() -> SandboxBackend | None:
     return None
 
 
-def backend_name() -> str | None:
-    backend = active_backend()
-    return backend.name if backend is not None else None
-
-
 def available() -> bool:
     return active_backend() is not None
 
@@ -353,7 +348,6 @@ __all__ = [
     "active_backend",
     "agent_profile",
     "available",
-    "backend_name",
     "check_workers",
     "confine",
     "confine_agent",

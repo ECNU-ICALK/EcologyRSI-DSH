@@ -1179,7 +1179,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const since = timeOf(round.started_at);
       const elapsed = since === null ? "" : `（这一代已进行 ${duration((Date.now() - since) / 1000)}）`;
       if (round.generation === 0) return `第 0 代基线：起点 Harness 正在各训练任务上运行${elapsed}`;
-      const relayTotal = Number(view.config?.relay_stages || 1);
+      const relayTotal = relayCount(view.config);
       if (relayTotal > 1 && !round.plan) {
         const stages = round.relay_stages || [];
         const activeStage = stages.find((st) => !st.finished);
@@ -1460,7 +1460,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const busy = new Set(live.map(slot));
       const done = new Set(mine.filter((item) => round?.plan ? SCORED.includes(item.status) : item.status !== "running")
         .map(slot).filter((key) => !busy.has(key))).size;
-      const relayTotal = Number(view.config?.relay_stages || 1);
+      const relayTotal = relayCount(view.config);
       const activeStage = !round?.plan && relayTotal > 1 ? (round?.relay_stages || []).find((st) => !st.finished && st.plan_id) : null;
       const inRelayReview = Boolean(round?.generation) && relayTotal > 1 && !round?.plan && !activeStage;
       const reviewing = inRelayReview || (Boolean(round?.generation) && relayTotal <= 1 && (!round.evolver || round.evolver.rerun)); // no episodes until it ends
@@ -2082,7 +2082,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const redone = earlier && !evolver.rerun ? hint(`这一代的第一次评审会话被模型服务故障打断，下面是服务恢复后重新做的评审（之前那次用了 ${duration(round.earlier_evolvers[0].seconds)}）。`) : null;
       const steps = recorded && session?.recorded !== false; // a session whose model never answered leaves no steps
       const final = String(evolver.final_text || "").trim();
-      const research = evolver.method_research;
+      const research = round.method_research || evolver.method_research; // every relay stage's, merged by the fold
       const researched = research?.discovery?.session?.seconds; // part of the session time shown above
       const external = round.public_references;
       return h(Fragment, null,
@@ -2911,7 +2911,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       return h("div", { className: "eg-live-scores" },
         relayStages.length ? h("div", { style: { marginBottom: liveInfo.scored.length ? "10px" : 0 } },
           h("div", { className: "eg-label", style: { marginTop: 0 } },
-            `第 ${liveInfo.generation} 代内接力阶段进展（共 ${view.config?.relay_stages || relayStages.length} 段）`),
+            `第 ${liveInfo.generation} 代内接力阶段进展（共 ${Math.max(relayCount(view.config), relayStages.length)} 段）`),
           h("div", { className: "eg-cell-chips", style: { marginTop: "6px" } },
             relayStages.map((st) => {
               const lead = st.leader;
@@ -3006,9 +3006,23 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         body) : null);
     }
 
+    /** Relay stages a generation runs (ecogym.evolution.relay.effective_relay_stages): each needs 15 evolver minutes. */
+    function relayCount(config) {
+      const wanted = Math.max(1, Number(config?.relay_stages) || 1);
+      return Math.max(1, Math.min(wanted, Math.floor((Number(config?.evolver_minutes) || 0) / 15)));
+    }
+
     /** The run's settings; advice for its agents is written on the 专家 page (one form for every run). */
     function ConfigCard({ view, catalog, go }) {
       const config = view.config || {};
+      const stages = relayCount(config);
+      const relayText = stages > 1
+        ? `${stages} 阶段接力（每阶段 ${config.relay_candidates || `自动 ${Math.min(4, Math.max(2, Number(config.candidates || 1)))}`} 候选 × ${config.relay_batch || "自动分层"} 任务） → 终审 ${config.candidates} 候选`
+        : Number(config.relay_stages || 1) > 1
+          ? `设了 ${config.relay_stages} 阶段，但每代评审 ${config.evolver_minutes} 分钟不够每阶段 15 分钟，0.6.0 起按单段全量运行`
+          : "关闭（单段全量）";
+      const fastText = config.template_fast_track ? "纯模板候选一律走确定性快轨"
+        : config.auto_fast_track ? "智能体九成以上保留模板时，纯模板候选自动走快轨（最后一代仍跑智能体）" : "常规双层回合";
       return h(Card, { title: "运行配置", actions: h(Button, { onClick: () => go({ tab: "expert", page: null }) }, "写专家建议") },
         h(KV, { pairs: [
           ["代数 × 每代候选", `${config.generations} × ${config.candidates}`],
@@ -3022,10 +3036,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           ["模型服务故障时", `${!isNum(config.outage_minutes) ? "–" : config.outage_minutes > 0 ? `最多等 ${config.outage_minutes} 分钟` : "不等"}`
             + `${config.auto_resume ? "；停下后后端自动继续" : ""}`],
           ["采纳后自动复核", config.check_adoptions ? "每次采纳后在训练任务的封存时期 validation 上复核" : "不复核（可以在「概览」的独立验证里补做）"],
-          ["快轨 / 早停剪枝", `${config.template_fast_track ? "开启纯模板确定性快轨" : "常规双层回合"}；${config.early_prune ? "第 0 重复后劣势剪枝" : "跑满全部重复"}`],
-          ["代内小批接力", Number(config.relay_stages || 1) > 1
-            ? `${config.relay_stages} 阶段接力（每阶段 ${config.relay_candidates || `自动 ${Math.min(4, Math.max(2, Number(config.candidates || 1)))}`} 候选 × ${config.relay_batch || "自动分层"} 任务） → 终审 ${config.candidates} 候选`
-            : "关闭（单段全量）"],
+          ["快轨 / 早停剪枝", `${fastText}；${config.early_prune ? "第 0 重复后劣势剪枝" : "跑满全部重复"}`],
+          ["代内小批接力", relayText],
           ["采纳门槛", gateText(view.gates)],
           ["训练任务", (view.suite?.train || []).map((task) => taskShort(catalog, task)).join("、")],
           ["任务组", h(Mono, null, config.suite || "")],
@@ -3119,7 +3131,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const r = Number(values.repeats) || 0;
       const c = Math.max(1, Number(values.concurrency) || 1);
       const m = Number(values.minutes) || 0;
-      const rs = Math.max(1, Number(values.relay_stages) || 1);
+      const rsWanted = Math.max(1, Number(values.relay_stages) || 1);
+      const rs = relayCount(values);
       const rc = rs > 1 ? (Number(values.relay_candidates) > 0 ? Number(values.relay_candidates) : Math.min(4, Math.max(2, k || 1))) : 0;
       const rb = rs > 1 ? (Number(values.relay_batch) > 0 ? Math.min(n, Number(values.relay_batch)) : (n ? Math.max(1, Math.ceil(n / rs)) : 0)) : 0;
       const relayEpsPerGen = rs > 1 ? rs * rb * rc : 0;
@@ -3168,7 +3181,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             h("label", { className: "eg-field", style: { gridColumn: "span 2" } }, h("span", null, "任务组"),
               h("select", { className: "eg-input", value: values.suite, onChange: set("suite") }, suites.map((item) => h("option", { key: item.id, value: item.id },
                 `${item.title}（${item.id}）${item.recommended ? " · 推荐" : ""}`)))),
-            field("harness", "起点 Harness", { autoComplete: "off" }, "seed（自带的初始版本），或以前采纳的版本的摘要前缀"),
+            field("harness", "起点 Harness", { autoComplete: "off" }, "latest（只在这个任务组的训练任务上进化出的最新版本，没有时用 seed）、seed（自带的初始版本），或以前采纳的版本的摘要前缀"),
             h("label", { className: "eg-field", style: { gridColumn: "1 / -1" } }, h("span", null, "标签（可选）"),
               h("input", { className: "eg-input", maxLength: 200, value: values.label, onChange: set("label"), placeholder: "说明这次运行，例如：温室任务组，10 代 × 2 个候选，低负载" }))),
           suite ? h(Details, { summary: "这个任务组怎样决定采纳" }, hint(designText(suite, k, r)),
@@ -3182,7 +3195,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 h("option", { value: "1" }, "关闭（单段全量）"),
                 h("option", { value: "2" }, "2 阶段接力（推荐：互补子集快筛 → 优胜接力 → 全量终审）"),
                 h("option", { value: "3" }, "3 阶段接力（更密迭代：3 轮小批接力 → 全量终审）")),
-              h("small", null, "在单代内部并行多候选快筛并基于优胜版本接力迭代，最后仅选最优者进入全量门控，不增加 Bonferroni 惩罚")),
+              h("small", null, rsWanted > rs
+                ? `每阶段的评审至少要 15 分钟：每代评审 ${Number(values.evolver_minutes) || 0} 分钟时按 ${rs > 1 ? `${rs} 阶段` : "单段全量"}运行（在高级设置里加评审分钟数）`
+                : "在单代内部并行多候选快筛并基于优胜版本接力迭代，最后仅选最优者进入全量门控，不增加 Bonferroni 惩罚；评审时间按阶段均分")),
             rs > 1 ? field("relay_candidates", "每接力阶段候选数（0 = 自动）", { type: "number", min: 0, max: 6, step: 1 },
               `当前自动为 ${rc} 个并行候选`) : null,
             rs > 1 ? field("relay_batch", "每接力阶段抽样任务数（0 = 自动）", { type: "number", min: 0, max: Math.max(1, n), step: 1 },
@@ -3233,14 +3248,19 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             defaults.local_selection ? h("label", { className: "eg-field" }, h("span", null, "提交选择"),
               h("select", { className: "eg-input", value: values.local_selection, onChange: set("local_selection") },
                 h("option", { value: "walk_forward/1" }, "双折因果前滚检验（推荐）"),
-                h("option", { value: "best_local/1" }, "保留最高分合格提交"),
+                h("option", { value: "best_local/1" }, "保留最高分合格提交（单窗旧版，易过拟合）"),
                 h("option", { value: "rolling_blocks/1" }, "要求多窗口一致"),
-                h("option", { value: "single_window/1" }, "使用最后一次合格提交"))) : null,
+                h("option", { value: "single_window/1" }, "使用最后一次合格提交")),
+              values.local_selection && values.local_selection !== "walk_forward/1"
+                ? h("small", { className: "eg-hint", style: { color: "var(--warn, #b45309)" } },
+                    "提示：非双折前滚策略缺少早期拟合折校验，强模板下容易过拟合本地短窗，建议改用「双折因果前滚检验」。")
+                : null) : null,
             field("outage_minutes", "模型服务故障时最多等几分钟", { type: "number", min: 0, step: 10 }, "测试请求也没有回复时不开始新回合、每分钟试一次；等满还没恢复，运行停下；0 = 不等")),
           h("div", { className: "eg-checks" },
             check("auto_resume", "自动继续：服务恢复后，或后端（DSH）重启后，后端自己接着运行"),
             check("check_adoptions", "每次采纳后，在训练任务更晚的封存时期上复核一次（只重评程序，评审看不到结果）"),
             check("template_fast_track", "纯模板确定性快轨：当候选仅改动 template/ 时，直接在隐藏期确定性比较模板，免跑昂贵的智能体回合"),
+            check("auto_fast_track", "自动快轨：上一代九成以上的回合保留了起始模板、候选又只改模板时，这一代直接比较模板（最后一代仍跑智能体）"),
             check("early_prune", "第 0 重复后早停剪枝：每任务多重复时，若候选在首轮过半任务上显著劣于在任版本则跳过后续重复")))),
         problem ? h(Alert, { tone: "danger" }, problem) : null,
         h("div", { className: "eg-actions", style: { marginTop: "16px" } },

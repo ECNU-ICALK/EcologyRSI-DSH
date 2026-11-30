@@ -88,7 +88,7 @@ EVOLVE_FIELDS = {"harness": str, "generations": int, "candidates": int, "repeats
                  "tokens": int, "model": str, "evolver_minutes": float, "evolver_tokens": int, "evolver_model": str,
                  "concurrency": int, "retries": int, "outage_minutes": float, "auto_resume": _flag,
                  "check_adoptions": _flag, "method_research": str, "local_selection": str,
-                 "template_fast_track": _flag, "early_prune": _flag,
+                 "template_fast_track": _flag, "auto_fast_track": _flag, "early_prune": _flag,
                  "relay_stages": int, "relay_batch": int, "relay_candidates": int}
 HARNESS_TEXT = ("instructions.md", "memory/lessons.md", "harness.toml")
 ARENA = "方法竞技"
@@ -143,7 +143,8 @@ ROUTES = (
     Route("GET", "evolutions/{run}", "evolution", "进化",
           "一次进化运行：各代、候选与比较、验证、训练任务的参考成绩、起点是哪些运行进化出来的、后端会不会自动继续它"),
     Route("GET", "evolutions/{run}/evolver/{generation}", "evolver_session", "进化",
-          "一代的评审会话：看了哪些证据和版本、调了哪些工具、改了哪些文件，以及每一步（?steps=0 不带每一步，?stage=N 选接力阶段）",
+          "一代的评审会话：看了哪些证据和版本、调了哪些工具、改了哪些文件，以及每一步（?steps=0 不带每一步，"
+          "?stage=N 选接力阶段）",
           query=("steps", "stage")),
     Route("POST", "evolutions/{run}/stop", "stop", "进化", "这一代结束后停止"),
     Route("POST", "evolutions/{run}/abort", "abort", "进化", "立即中止：正在运行的智能体停下，继续时这一代重跑"),
@@ -891,10 +892,7 @@ class Service:
         with Ledger(self.ledger_path) as ledger:
             self._sync_read_model(ledger)
         with self._cache_lock:
-            if evolution:
-                ids = list(self._ep_by_evo.get(evolution, ()))
-            else:
-                ids = list(self._ep_order)
+            ids = list(self._ep_by_evo.get(evolution, ())) if evolution else list(self._ep_order)
             raw_items: list[dict[str, Any]] = []
             for rid in reversed(ids):
                 if parsed_since is not None and self._ep_last_seq.get(rid, 0) <= parsed_since:
@@ -1454,7 +1452,7 @@ def _handler(service: Service) -> type[BaseHTTPRequestHandler]:
                 self.wfile.write(b": keepalive\n\n")
             else:
                 text = json.dumps(jsonable(payload), ensure_ascii=False)
-                self.wfile.write(f"event: {event_name}\ndata: {text}\n\n".encode("utf-8"))
+                self.wfile.write(f"event: {event_name}\ndata: {text}\n\n".encode())
             self.wfile.flush()
 
         def _authorized(self) -> bool:
