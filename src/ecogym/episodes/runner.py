@@ -29,7 +29,10 @@ trouble more than the harness (in evo:7fa21a9920cd an incumbent episode lost
 381 of its 480 seconds that way, never submitted and scored as its crashing
 template). An episode stopped
 during its session or its judging (``cancel``) is recorded as
-``interrupted``, unscored, before the interruption propagates.
+``interrupted``, unscored, before the interruption propagates. One whose
+agent exited with an error before its first model call
+(``ecogym.episodes.agent.AgentCrashed``) failed on this machine, not at the
+provider: it is recorded as ``error``, unscored, and the error propagates.
 """
 
 from __future__ import annotations

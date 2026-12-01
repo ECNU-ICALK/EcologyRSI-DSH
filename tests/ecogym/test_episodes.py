@@ -17,6 +17,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import shutil
 import tempfile
 import time
 import unittest
@@ -571,6 +572,62 @@ class SandboxTests(unittest.TestCase):
                                       stderr=stderr, timeout=120).returncode
             self.assertEqual(code, 0, err.read_text(errors="replace")[:500])
             self.assertEqual(out.read_text().split(), ["started", "denied"])
+
+
+# Stands in for dsh: stats its output streams as node does at startup, writes to stderr, then exits with code 3
+# ("crash") or 0 ("quiet"), in both cases without a model call.
+FAKE_AGENT = """#!{python}
+import os, sys
+os.fstat(1)
+os.fstat(2)
+sys.stderr.write("agent log line\\n")
+sys.stderr.flush()
+sys.exit(3 if {mode!r} == "crash" else 0)
+"""
+
+
+@requires_sandbox
+class AgentSessionTests(unittest.TestCase):
+    """``run_agent`` with a stand-in agent under the real sandbox, its trajectory in the protected ecogym home."""
+
+    def session(self, mode: str):
+        from dataclasses import replace
+
+        from ecogym.episodes.agent import AgentSpec, run_agent
+
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, True)
+        base = Path(tempfile.mkdtemp(dir=sbx.scratch_root()))
+        self.addCleanup(shutil.rmtree, base, True)
+        root, self.trajectory = base / "episode", home / "trajectories" / "ep-test"
+        fake = root / "bin" / "dsh"
+        fake.parent.mkdir(parents=True)
+        fake.write_text(FAKE_AGENT.format(python=RUNTIME.python, mode=mode), encoding="utf-8")
+        fake.chmod(0o755)
+        gateway = Gateway(key=None, token="episode-token", log_path=self.trajectory / "llm_calls.jsonl",
+                          token_budget=1000, deadline=clock.now() + 120)
+        with patch.dict(os.environ, {"ECOGYM_HOME": str(home)}):
+            return run_agent(root=root, prompt="hello", agent=AgentSpec(model="deepseek-v4-flash", web_search=False),
+                             tools=[], gateway=gateway, deadline=clock.now() + 120, trajectory=self.trajectory,
+                             runtime=replace(RUNTIME, dsh=fake))
+
+    def test_an_agent_that_dies_before_any_model_call_is_a_host_error(self):
+        """Under 0.5.0 on macOS 27.2.1 every agent aborted at startup; counted as service failures, evo:510569dbe1ab
+        ran 138 such attempts and waited out 6 outages, though no model was ever asked."""
+
+        from ecogym.episodes.agent import AgentCrashed
+
+        with self.assertRaises(AgentCrashed) as caught:
+            self.session("crash")
+        session = caught.exception.session
+        self.assertEqual((session.status, session.exit_code, session.llm_calls), ("error", 3, 0))
+        self.assertIn("code 3", str(caught.exception))
+        self.assertIn("agent log line", str(caught.exception))
+        self.assertIn("agent log line", (self.trajectory / "agent_stderr.txt").read_text(encoding="utf-8"))
+
+    def test_an_agent_that_ends_cleanly_without_a_reply_is_still_a_service_failure(self):
+        session = self.session("quiet")  # it could also stat its output in the protected home
+        self.assertEqual((session.status, session.exit_code), ("infra_failed", 0))
 
 
 class TrajectorySummaryTests(unittest.TestCase):

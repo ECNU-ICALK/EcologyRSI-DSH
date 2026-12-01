@@ -857,7 +857,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     const EP_STATUS = {
       running: ["运行中", "info", "ongoing"], finished: ["已完成", "success", "done"], timeout: ["到时结束", "success", "done"],
       infra_failed: ["服务故障", "danger", "error"], interrupted: ["已中断", "warning", "warning"],
-      unfinished: ["未结束", "warning", "warning"],
+      error: ["出错", "danger", "error"], unfinished: ["未结束", "warning", "warning"],
     };
     const CAND_STATUS = {
       proposed: ["已提出", "neutral"], adopted: ["已采纳", "success"], passed: ["通过门槛", "success"],
@@ -3376,7 +3376,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           + "包括调用一直失败、会话提前结束后剩下的时间），超过一半，所以记为服务故障：成绩照常给出，但不计为 Harness 的成绩；"
           + `进化运行还有重试次数时会重跑这个回合。${finished.upstream_error ? `最后一次失败：${finished.upstream_error}` : ""}`)
           : record.status === "infra_failed" ? h(Alert, { tone: "danger" }, h("b", null, "模型服务没有回复："),
-            finished.upstream_error || "没有一次模型调用得到回复（服务故障，不计为 Harness 的成绩）") : null,
+            finished.upstream_error || "没有一次模型调用得到回复（服务故障，不计为 Harness 的成绩）")
+          : record.status === "error" ? h(Alert, { tone: "danger" }, h("b", null, "回合在本机出错（不是模型服务的问题）："),
+            finished.error || "没有计分") : null,
         scored?.errors?.length ? h(Alert, { tone: "warning" }, h("b", null, "程序在隐藏期上的错误："), scored.errors.slice(0, 3).join("；")) : null,
         h("div", { className: "eg-stats" },
           h(Stat, { label: "隐藏期总分", value: scored ? h("span", { className: toneClass(scored.score, 4) }, signed(scored.score)) : "–",
