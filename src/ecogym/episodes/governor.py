@@ -92,13 +92,21 @@ def judge_governor() -> ComputeGovernor:
 
 
 def configure_judge_limit(limit: int) -> None:
-    """Set the host-wide judge cap unless pinned by ``ECOGYM_MAX_JUDGES``."""
+    """Set the host-wide judge cap unless pinned by ``ECOGYM_MAX_JUDGES``: ``limit`` (a run's concurrency), but
+    never more judges than this machine has CPUs.
+
+    A judge runs one single-threaded program against wall-clock limits (``Limits``: 30 s a forecast, 900 s in all).
+    More judges than CPUs only slow every one down until those limits fail programs that pass on an idle machine.
+    In evo:173a8ea6a062 (32 episodes on a 12-CPU Mac) the first 32 episodes ended together and were judged together:
+    fits took 9-26 s instead of 2.4-3.1 s, and 9 of 31 unchanged start templates timed out, scoring down to -0.74
+    where the same program on the same task scored +0.17 to +0.27 when judged later. Runs of 16 or fewer
+    concurrent episodes had no such timeouts."""
 
     raw = os.environ.get("ECOGYM_MAX_JUDGES", "").strip()
     if raw.isascii() and raw.isdigit() and int(raw) > 0:
         _GOVERNOR.configure(int(raw))
         return
-    _GOVERNOR.configure(limit)
+    _GOVERNOR.configure(min(int(limit), os.cpu_count() or 2))
 
 
 __all__ = ["ComputeGovernor", "SlotCancelled", "configure_judge_limit", "judge_governor"]
