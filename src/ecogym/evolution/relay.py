@@ -13,6 +13,7 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from ..episodes.judge import score_usable
 from ..task.spec import TaskSpec
 from .fold import SCORED_STATUSES
 
@@ -124,7 +125,9 @@ def rank_stage_candidates(
     inc_scores: dict[str, list[float]] = {}
     cand_scores: dict[tuple[str, str], list[float]] = {}
     for entry in entries:
-        if entry.get("status") not in SCORED_STATUSES or not _finite(entry.get("score")):
+        if (entry.get("status") not in SCORED_STATUSES
+                or not score_usable(entry.get("score_status"), entry.get("score_rejudged"))
+                or not _finite(entry.get("score"))):
             continue
         task_id = str(entry.get("task") or "")
         if task_id not in task_ids:

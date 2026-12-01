@@ -61,7 +61,7 @@ from .judge import (
     JUDGE_PROTOCOL,
     Limits,
     file_digest,
-    judge_program,
+    judge_steady,
     missing,
     reference_scores,
     report_of,
@@ -82,12 +82,13 @@ from .workspace import LOCAL_STAGE, SCORED_STAGE, export_visible, task_brief
 
 EVENT_KINDS = frozenset({"episode_started", "episode_evaluated", "episode_submitted", "episode_note",
                          "expert_question", "episode_scored", "episode_finished"})
-PROMPT = ("请先阅读当前目录下的 TASK.md、AGENTS.md 和 data/profile.md（起始模板的完整本地检验明细已预置在 "
-          "data/start_eval.json 中，切勿在未改代码前空跑 evaluate_local），然后独立完成任务："
-          "在拟合期内部切分多窗口验证思路，"
-          "临时脚本与备份放在 ./notes/ 下（严禁写 /tmp/）；"
-          "修改 submission/ 后用 evaluate_local 检验（前 3 次不同代码检验免费，"
-          "频繁刷检验会触发 Ladder 门槛抬升），通过替换门槛时立即调用 submit 锁定里程碑。")
+PROMPT = ("请先阅读当前目录下的 TASK.md、AGENTS.md 和 data/profile.md（若 AGENTS.md 与 TASK.md 或工具返回规则不一致，"
+          "一律以 TASK.md 和工具返回为准；起始模板的完整本地检验明细已预置在 data/start_eval.json 中，"
+          "切勿在未改代码前空跑 evaluate_local），然后独立完成任务：在拟合期内部切分多窗口验证思路，"
+          "临时脚本与备份放在 ./notes/ 下（严禁写 /tmp/）；每次 ecogym 工具返回都带真实剩余分钟数 minutes_left，"
+          "切勿凭步数或感觉估算时间（快模型剩 ≥4 分钟勿提前收尾；慢模型剩 ≤25% 及时收尾记 note 与写报告）；"
+          "修改 submission/ 后用 evaluate_local 检验（前 3 次不同代码检验免费），"
+          "通过替换门槛时立即调用 submit 锁定里程碑。")
 PREDICTIONS = "scored.npz"
 CONTINUE_SHARE = 0.25  # an agent that ends with more than this share of its time left gets a follow-up session
 MAX_CONTINUATIONS = 3
@@ -108,7 +109,8 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float):
 
     def ask(n: int, reply: str) -> str | None:
         left = deadline - clock.now()
-        work = tools.evaluations + len(tools.submissions)
+        fresh = getattr(tools, "fresh_evaluations", tools.evaluations)
+        work = fresh + len(tools.submissions)
         if n > MAX_CONTINUATIONS or left < CONTINUE_SHARE * minutes * 60 or work == started_at[0]:
             return None
         best = tools.best_local()
@@ -121,12 +123,24 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float):
         last_best[0] = best_score
         state = (f"现在评分用{tools.scored_text()}；已接受的提交里本地最好 {best['local']['score']:+.4f}。"
                  if best else f"还没有被接受的提交，现在评分用{tools.scored_text()}。")
+        unique_digests = getattr(tools, "_unique_eval_digests", None)
+        margin_fn = getattr(tools, "_effective_margin", None)
+        if unique_digests is not None and callable(margin_fn):
+            budget_line = (f"已做 {tools.evaluations} 次本地检验（{len(unique_digests)} 份不同代码），"
+                           f"当前有效替换门槛 {margin_fn(len(unique_digests)):+.4f}。")
+        else:
+            budget_line = ""
+        better_key = ("双折均分（walk_forward_score）更高" if tools.selection_policy == "walk_forward/1"
+                      else "本地总分更高")
         return "\n".join([
-            f"这是同一个回合的第 {n + 1} 段会话。上一段会话已经结束，但这个回合还剩约 {left / 60:.0f} 分钟"
-            f"（共 {minutes:g} 分钟）。工作区里的文件和提交都还在，用 task_info 查看。{state}",
-            "请继续改进：先读 TASK.md 和 submission/ 回顾已经做过的事，再找在拟合期内部多个滚动窗口上都稳定的改进；"
-            f"每次 evaluate_local 通过替换门槛且更优时立即 submit 锁定。{selection_rule_text(tools.selection_policy)}"
-            "截止前留出时间收尾，写最终回复。",
+            f"这是同一个回合的第 {n + 1} 段会话。上一段会话已经结束，但这个回合真实还剩 {left / 60:.1f} 分钟"
+            f"（共 {minutes:g} 分钟，以工具返回的 minutes_left 为准，勿凭步数猜时间）。"
+            f"工作区文件和提交都还在。{state}{budget_line}",
+            "不必从头重读 TASK.md；直接接着上一段进展改进，优先做结构性或新特征改动而非在本地单窗上反复调标量系数，"
+            f"在拟合期内部多个滚动窗口上验证后再用 evaluate_local 确认；"
+            f"每次通过替换门槛且{better_key}时立即 submit 锁定（未过门槛切勿额外 submit）。"
+            f"{selection_rule_text(tools.selection_policy)}"
+            "截止前留出时间用 note 记录关键数字并写中文最终回复。",
             "", "上一段会话的最终回复（节选）：", "", reply.strip()[-2500:] or "（没有）",
         ])
 
@@ -166,8 +180,9 @@ class Events:
 
 def _final_program(tools: EpisodeTools, root: Path, programs: Path, *,
                    allow_ratchet: bool = False) -> dict[str, Any] | None:
-    """The submission selected by the local policy, else an auto-ratcheted passing local eval (on timeout),
-    else the starting program; with no starting program, a snapshot of the current submission/ directory."""
+    """The submission selected by the local policy, else an auto-ratcheted passing local eval (when
+    ``allow_ratchet`` is set), else the starting program; with no starting program, a snapshot of the current
+    submission/ directory."""
 
     final = tools.final()
     if final is not None:
@@ -266,9 +281,11 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
     def close_tools() -> None:
         nonlocal final, selection_error
         tools.close()
-        # Select and, for an automatic fallback, snapshot before the archive is written.
+        # Select (including the Auto-Ratchet safety net for any ended session with no accepted submission:
+        # 5 finished sessions in 0.4-0.5 passed locally by +0.03 to +0.24 from the naive template and were
+        # otherwise scored as 0.000) and, for an automatic fallback, snapshot before the archive is written.
         try:
-            final = _final_program(tools, root, programs)
+            final = _final_program(tools, root, programs, allow_ratchet=True)
         except Exception as error:
             selection_error = error
 
@@ -279,17 +296,11 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                             on_close=close_tools, programs=programs)
         if selection_error is not None:
             raise selection_error
-        # Auto-Ratchet safety net: if the episode timed out before calling submit(), promote the best
-        # passing evaluate_local snapshot already verified & archived under programs/evals/<nnn>/program.
-        if session.status == "timeout" and tools.final() is None:
-            ratchet = tools.best_passing_eval()
-            if ratchet is not None:
-                final = ratchet
         if final is not None:
             if not session.trajectory["files"].get("workspace.tar.gz"):
                 raise RuntimeError("the selected program could not be archived")
-            report, evaluation = judge_program(bench, Path(final["program"]), SCORED_STAGE, runtime,
-                                               limits=config.limits, cancel=cancel)
+            report, evaluation = judge_steady(bench, Path(final["program"]), SCORED_STAGE, runtime,
+                                              limits=config.limits, cancel=cancel)
         else:
             evaluation = missing(bench.stage(SCORED_STAGE))
             report = report_of(bench, evaluation, None)
@@ -314,6 +325,8 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
     stored = save_predictions(trajectory / PREDICTIONS, bench, evaluation)
     scored = {key: report[key] for key in ("stage", "judge_protocol", "status", "origins", "score", "interval",
                                            "coverage", "cells", "fit_seconds", "seconds", "errors", "references")}
+    if "rejudged" in report:  # the first judging ended as the machine's load can make it end (``judge_steady``)
+        scored["rejudged"] = report["rejudged"]
     scored.update({"n": final.get("n") if final else None, "digest": final["digest"] if final else None,
                    "auto": bool(final.get("auto")) if final else False,
                    "auto_ratchet": bool(final.get("auto_ratchet")) if final else False,

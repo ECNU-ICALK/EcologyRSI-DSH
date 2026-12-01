@@ -33,15 +33,21 @@ def _reference(bench: Bench, name: str) -> Evaluation | None:
     return Evaluation(Genome(name), stage, predictions, np.zeros(len(stage.cells), dtype=int))
 
 
-def classical_reference_tool(benches: Sequence[Bench], *, check_open: Callable[[], None]) -> Tool:
+def classical_reference_tool(
+    benches: Sequence[Bench],
+    *,
+    check_open: Callable[[], None],
+    extra: Callable[[], dict[str, Any]] | None = None,
+) -> Tool:
     """List available references or run one against local origins. Return aggregate metrics only."""
 
     def call(name: str = "") -> dict[str, Any]:
         check_open()
+        tail = extra() if extra is not None else {}
         catalogs = {bench.task.id: [*BASELINES, *(f"preset:{key}" for key in sorted(bench.task.presets))]
                     for bench in benches}
         if not name:
-            return {"stage": LOCAL_STAGE, "methods": catalogs}
+            return {"stage": LOCAL_STAGE, "methods": catalogs, **tail}
         if not any(name in methods for methods in catalogs.values()):
             raise ToolError("unknown reference method; omit name to list the available methods")
         rows = {}
@@ -56,7 +62,7 @@ def classical_reference_tool(benches: Sequence[Bench], *, check_open: Callable[[
                 "origins": evaluation.stage.size,
                 "cells": {row["cell"]: {"objective": row["objective"], "n": row["n"]} for row in evaluation.cells()},
             }
-        return {"stage": LOCAL_STAGE, "name": name, "fit_scope": "calibration_fit", "tasks": rows}
+        return {"stage": LOCAL_STAGE, "name": name, "fit_scope": "calibration_fit", "tasks": rows, **tail}
 
     return Tool("classical_reference",
                 "列出持久、季节朴素、按拟合期选出的朴素基线，以及任务登记的经典方法。填 name 可试算一个方法，"

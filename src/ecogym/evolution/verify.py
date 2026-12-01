@@ -74,9 +74,11 @@ from ..episodes.judge import (
     JUDGE_PROTOCOL,
     file_digest,
     judge_program,
+    judge_steady,
     load_predictions,
     reference_scores,
     save_predictions,
+    score_usable,
 )
 from ..episodes.providers import canonical
 from ..episodes.runner import EpisodeConfig, run_episode
@@ -174,6 +176,7 @@ def latest_programs(view: dict[str, Any], harness: str, *, until: int | None = N
         for entry in round_["episodes"]:
             # a fast-track entry judged the template without an agent: no episode record holds its program
             if (entry.get("harness") == harness and entry.get("status") in SCORED_STATUSES
+                    and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
                     and entry.get("episode") and not entry.get("fast_track")):
                 here.setdefault(entry["task"], []).append(entry["episode"])
         found.update(here)
@@ -190,7 +193,10 @@ def _looks(ledger: Ledger, wanted: Sequence[tuple[str, str, str, Sequence[str]]]
             missing.append({"version": label, "task": task, "reason": "duplicate_episode", "episodes": list(episodes)})
             continue
         records = [_episode(ledger, episode) for episode in episodes]
-        if any(record is None or record["status"] not in SCORED_STATUSES or record["task_id"] != task
+        if any(record is None or record["status"] not in SCORED_STATUSES
+               or not score_usable((record.get("scored") or {}).get("status"),
+                                   (record.get("scored") or {}).get("rejudged"))
+               or record["task_id"] != task
                or (record.get("harness") or {}).get("digest") != harness for record in records):
             missing.append({"version": label, "task": task, "reason": "episode_record_unavailable",
                             "episodes": list(episodes)})
@@ -323,6 +329,7 @@ def _entry(record: dict[str, Any], **extra: Any) -> dict[str, Any]:
     return {"episode": record["episode"], "task": record["task_id"], "status": record["status"],
             "score": scored.get("score"), "interval": scored.get("interval"), "predictions": predictions,
             "predictions_digest": scored.get("predictions_digest"), "judge_protocol": scored.get("judge_protocol"),
+            "score_status": scored.get("status"), "score_rejudged": bool(scored.get("rejudged")),
             **extra}
 
 
@@ -353,6 +360,7 @@ def complete(body: dict[str, Any] | None) -> bool:
     tasks, held = body.get("tasks") or [], body.get("versions") or {}
     return bool(tasks and held) and all(
         (entry := (version.get("episodes") or {}).get(task, {})).get("status") in SCORED_STATUSES
+        and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
         and entry.get("episode") and entry.get("predictions") for version in held.values() for task in tasks)
 
 
@@ -370,7 +378,10 @@ def _prediction_intact(entry: dict[str, Any]) -> bool:
 def _holdout_record(ledger: Ledger, episode: str | None, harness: str, task: str,
                     expected: dict[str, Any]) -> dict[str, Any] | None:
     record = _episode(ledger, episode)
-    if (record is not None and record["status"] in SCORED_STATUSES and record["task_id"] == task
+    scored = (record or {}).get("scored") or {}
+    if (record is not None and record["status"] in SCORED_STATUSES
+            and score_usable(scored.get("status"), scored.get("rejudged"))
+            and record["task_id"] == task
             and (record.get("harness") or {}).get("digest") == harness
             and record["context"].get("role") == HOLDOUT and _ran_under(conditions_of(record), expected)):
         return record
@@ -446,7 +457,10 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
             key = exposure_key(benches[task.id], harness, SCORED_STAGE, HOLDOUT, conditions=conditions)
             legacy_key = exposure_key(benches[task.id], harness, SCORED_STAGE, HOLDOUT)
             done = [record for old in (legacy_key, key) for record in attempts.get(old, [])
-                    if record["status"] in SCORED_STATUSES and _ran_under(conditions_of(record), conditions)]
+                    if record["status"] in SCORED_STATUSES
+                    and score_usable((record.get("scored") or {}).get("status"),
+                                     (record.get("scored") or {}).get("rejudged"))
+                    and _ran_under(conditions_of(record), conditions)]
             if done:
                 results[label][task.id] = _entry(done[-1], reused=True)
             else:
@@ -465,12 +479,17 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
             if not ledger.claim_exposure(key, task=task.id, stage=HOLDOUT, method=harness, run_id=run_id):
                 tried = _attempts(ledger, {key}).get(key, [])
                 done = [record for record in tried if record["status"] in SCORED_STATUSES
+                        and score_usable((record.get("scored") or {}).get("status"),
+                                         (record.get("scored") or {}).get("rejudged"))
                         and _ran_under(conditions_of(record), conditions)]
                 if done:  # another verification finished it meanwhile
                     return label, task.id, _entry(done[-1], reused=True)
                 claim = next((item for item in ledger.exposures(task=task.id) if item["key"] == key), None)
                 live = [record for record in tried
-                        if record["status"] not in RETRYABLE and _age(record["updated_at"]) < stale]
+                        if record["status"] not in RETRYABLE
+                        and score_usable((record.get("scored") or {}).get("status"),
+                                         (record.get("scored") or {}).get("rejudged"))
+                        and _age(record["updated_at"]) < stale]
                 if live or (not tried and claim is not None and _age(claim["at"]) < CLAIM_GRACE):
                     raise PermissionError(f"{label} {harness[:12]} on {task.id} is being verified elsewhere "
                                           f"({live[-1]['episode'] if live else 'starting'})")
@@ -497,7 +516,9 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                      "score": result["score"], "interval": result["scored"]["interval"],
                      "predictions": result["predictions"],
                      "predictions_digest": result["scored"].get("predictions_digest"),
-                     "judge_protocol": result["scored"].get("judge_protocol"), "reused": False}
+                     "judge_protocol": result["scored"].get("judge_protocol"),
+                     "score_status": result["scored"].get("status"),
+                     "score_rejudged": bool(result["scored"].get("rejudged")), "reused": False}
             if result["status"] != "infra_failed":
                 break
         return label, task.id, entry
@@ -509,7 +530,9 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
     missing = []
     for label, by_task in results.items():
         for task_id, entry in by_task.items():
-            if entry["status"] in SCORED_STATUSES and entry.get("predictions"):
+            if (entry["status"] in SCORED_STATUSES
+                    and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
+                    and entry.get("predictions")):
                 try:
                     evaluation = load_predictions(Path(entry["predictions"]), benches[task_id],
                                                   expect=entry.get("predictions_digest"))
@@ -854,8 +877,8 @@ def _seal_locked(ledger_path: Path, run_id: str, stage: str, looks: Sequence[Loo
                             # Freeze the entire look before judging its first program.
                             _record_look(ledger, run_id, stage, look, key, judged)
                     for episode, program in programs:
-                        report, evaluation = judge_program(bench, program, stage, runtime, limits=limits,
-                                                           sealed=access, cancel=cancel)
+                        report, evaluation = judge_steady(bench, program, stage, runtime, limits=limits,
+                                                          sealed=access, cancel=cancel, judge=judge_program)
                         path = store / key / filename(look, look.episodes.index(episode))
                         path.parent.mkdir(parents=True, exist_ok=True)
                         save_predictions(path, bench, evaluation)
@@ -863,7 +886,8 @@ def _seal_locked(ledger_path: Path, run_id: str, stage: str, looks: Sequence[Loo
                                            "status": report["status"], "score": report["score"],
                                            "interval": report["interval"], "coverage": report["coverage"],
                                            "origins": report["origins"], "cells": report["cells"],
-                                           "predictions": str(path), "predictions_digest": file_digest(path)}
+                                           "predictions": str(path), "predictions_digest": file_digest(path),
+                                           **({"rejudged": report["rejudged"]} if "rejudged" in report else {})}
                         with Ledger(ledger_path) as ledger:
                             _record_look(ledger, run_id, stage, look, key, judged)
             finally:
@@ -945,7 +969,9 @@ def adoption_sources(view: dict[str, Any], generation: int) -> tuple[str, str, d
     mine: dict[str, list[str]] = {}
     for entry in round_["episodes"]:
         if (entry.get("role") == "candidate" and entry.get("candidate") == round_["adopted"]
-                and entry.get("status") in SCORED_STATUSES and entry.get("episode") and not entry.get("fast_track")):
+                and entry.get("status") in SCORED_STATUSES
+                and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
+                and entry.get("episode") and not entry.get("fast_track")):
             mine.setdefault(entry["task"], []).append(entry["episode"])
     return parent, adopted, latest_programs(view, parent, until=generation), mine
 

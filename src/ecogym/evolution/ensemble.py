@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 
-from ..episodes.judge import average, load_predictions
+from ..episodes.judge import average, load_predictions, score_usable
 from ..evaluation.harness import Bench, Evaluation
 from .fold import SCORED_STATUSES
 
@@ -38,7 +38,8 @@ def ensemble_scores(view: dict[str, Any], bench: Callable[[str], Bench], *,
     for round_ in view["rounds"]:
         for entry in round_["episodes"]:
             # a fast-track entry is the template judged once, not an agent's attempt
-            if entry.get("status") in SCORED_STATUSES and entry.get("predictions") and not entry.get("fast_track"):
+            if (entry.get("status") in SCORED_STATUSES and entry.get("predictions") and not entry.get("fast_track")
+                    and score_usable(entry.get("score_status"), entry.get("score_rejudged"))):
                 for key in (entry["harness"], EVERY):
                     groups.setdefault((key, entry["task"]), []).append(entry)
     loaded: dict[str, Evaluation | None] = {}

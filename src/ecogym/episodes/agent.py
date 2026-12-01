@@ -24,6 +24,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import threading
@@ -278,16 +279,188 @@ def _stop(process: subprocess.Popen[bytes], root: Path) -> None:
     _kill_stragglers(root)  # agent jobs in other process groups
 
 
+_SHIM_TIMEOUT = """#!{python}
+import os, signal, subprocess, sys
+
+def _parse_duration(raw: str) -> float:
+    mult = {{"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}}
+    if raw and raw[-1].lower() in mult:
+        return float(raw[:-1]) * mult[raw[-1].lower()]
+    return float(raw)
+
+def _parse_signal(raw: str) -> int:
+    name = raw.upper()
+    if name.isdigit():
+        return int(name)
+    if not name.startswith("SIG"):
+        name = "SIG" + name
+    return int(getattr(signal, name, signal.SIGTERM))
+
+args = sys.argv[1:]
+sig = signal.SIGTERM
+kill_after = None
+preserve = False
+idx = 0
+while idx < len(args):
+    item = args[idx]
+    if item == "--":
+        idx += 1
+        break
+    if item in ("-s", "--signal") and idx + 1 < len(args):
+        sig = _parse_signal(args[idx + 1])
+        idx += 2
+    elif item.startswith("--signal="):
+        sig = _parse_signal(item.split("=", 1)[1])
+        idx += 1
+    elif item in ("-k", "--kill-after") and idx + 1 < len(args):
+        kill_after = _parse_duration(args[idx + 1])
+        idx += 2
+    elif item.startswith("--kill-after="):
+        kill_after = _parse_duration(item.split("=", 1)[1])
+        idx += 1
+    elif item in ("--preserve-status", "--foreground", "-v", "--verbose"):
+        preserve = preserve or item == "--preserve-status"
+        idx += 1
+    elif item.startswith("-"):
+        idx += 1
+    else:
+        break
+if idx + 1 >= len(args):
+    sys.stderr.write("timeout: missing duration or command\\n")
+    sys.exit(125)
+try:
+    duration = _parse_duration(args[idx])
+except ValueError:
+    sys.stderr.write(f"timeout: invalid time interval '{{args[idx]}}'\\n")
+    sys.exit(125)
+cmd = args[idx + 1 :]
+try:
+    proc = subprocess.Popen(cmd, start_new_session=True)
+except FileNotFoundError:
+    sys.stderr.write(f"timeout: failed to run command '{{cmd[0]}}': No such file or directory\\n")
+    sys.exit(127)
+except PermissionError:
+    sys.stderr.write(f"timeout: failed to run command '{{cmd[0]}}': Permission denied\\n")
+    sys.exit(126)
+try:
+    rc = proc.wait(timeout=duration if duration > 0 else None)
+    sys.exit(rc if rc >= 0 else 128 - rc)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        pass
+    grace = kill_after if kill_after is not None else 5.0
+    try:
+        rc = proc.wait(timeout=max(0.1, grace))
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        rc = proc.wait()
+    if preserve:
+        sys.exit(rc if rc >= 0 else 128 - rc)
+    sys.exit(124)
+"""
+
+_SHIM_MD5SUM = """#!{python}
+import hashlib, sys
+
+def _digest(stream) -> str:
+    h = hashlib.md5()
+    for chunk in iter(lambda: stream.read(1 << 16), b""):
+        h.update(chunk)
+    return h.hexdigest()
+
+args = [a for a in sys.argv[1:] if a != "--"]
+check = False
+files = []
+for a in args:
+    if a in ("-c", "--check"):
+        check = True
+    elif a in ("-b", "--binary", "-t", "--text", "--quiet", "--status"):
+        continue
+    else:
+        files.append(a)
+if check:
+    rc = 0
+    for manifest in files or ["-"]:
+        lines = sys.stdin if manifest == "-" else open(manifest, encoding="utf-8", errors="replace")
+        for line in lines:
+            parts = line.strip().split(None, 1)
+            if len(parts) != 2:
+                continue
+            expected, name = parts[0], parts[1].lstrip("*")
+            try:
+                with open(name, "rb") as fh:
+                    ok = _digest(fh) == expected.lower()
+            except OSError:
+                ok = False
+            print(f"{{name}}: {{'OK' if ok else 'FAILED'}}")
+            if not ok:
+                rc = 1
+    sys.exit(rc)
+if not files:
+    print(f"{{_digest(sys.stdin.buffer)}}  -")
+    sys.exit(0)
+rc = 0
+for name in files:
+    if name == "-":
+        print(f"{{_digest(sys.stdin.buffer)}}  -")
+        continue
+    try:
+        with open(name, "rb") as fh:
+            print(f"{{_digest(fh)}}  {{name}}")
+    except OSError as err:
+        sys.stderr.write(f"md5sum: {{name}}: {{err.strerror}}\\n")
+        rc = 1
+sys.exit(rc)
+"""
+
+_SHIM_NPROC = """#!{python}
+import os
+print(os.cpu_count() or 1)
+"""
+
+_SHIMS = {"timeout": _SHIM_TIMEOUT, "md5sum": _SHIM_MD5SUM, "nproc": _SHIM_NPROC}
+
+
+def install_shims(root: Path, runtime: Runtime, system_path: str) -> Path | None:
+    """Install tiny POSIX shims under ``root/shims`` for commands absent from ``system_path`` (e.g. ``nproc`` on
+    macOS, and ``timeout``/``md5sum`` on older macOS). Native binaries always win because ``shims`` is appended at
+    the end of ``PATH``."""
+
+    missing = [name for name in _SHIMS if shutil.which(name, path=system_path) is None]
+    if not missing:
+        return None
+    shims_dir = root / "shims"
+    shims_dir.mkdir(parents=True, exist_ok=True)
+    for name in missing:
+        target = shims_dir / name
+        target.write_text(_SHIMS[name].format(python=runtime.python), encoding="utf-8")
+        target.chmod(0o755)
+    return shims_dir
+
+
 def session_env(root: Path, runtime: Runtime, gateway: Gateway) -> dict[str, str]:
     assert runtime.dsh is not None
-    path = os.pathsep.join([str(runtime.dsh.parent), str(runtime.python.parent), "/usr/bin", "/bin", "/usr/sbin",
-                            "/sbin"])
-    return {"PATH": path, "HOME": str(root / "home"), "DSH_HOME": str(root / "home"), "TMPDIR": str(root / "tmp"),
-            "LANG": "en_US.UTF-8", "DSH_PERMISSION_MODE": "danger-full-access", "DEEPSEEK_API_KEY": gateway.token,
-            ROUTE_KEY: gateway.token,
-            "DEEPSEEK_BASE_URL": gateway.base_url, "DEEPSEEK_SEARCH_BASE_URL": gateway.base_url + "/anthropic/v1",
-            "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost", "PYTHONDONTWRITEBYTECODE": "1",
-            **thread_limits()}
+    parts = [str(runtime.dsh.parent), str(runtime.python.parent), "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    shims = root / "shims"
+    if shims.is_dir():
+        parts.append(str(shims))
+    env = {"PATH": os.pathsep.join(parts), "HOME": str(root / "home"), "DSH_HOME": str(root / "home"),
+           "TMPDIR": str(root / "tmp"), "LANG": "en_US.UTF-8", "DSH_PERMISSION_MODE": "danger-full-access",
+           "DEEPSEEK_API_KEY": gateway.token, ROUTE_KEY: gateway.token,
+           "DEEPSEEK_BASE_URL": gateway.base_url, "DEEPSEEK_SEARCH_BASE_URL": gateway.base_url + "/anthropic/v1",
+           "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost", "PYTHONDONTWRITEBYTECODE": "1",
+           **thread_limits()}
+    # Let episode probe/backtest scripts import ``predictor`` and ``ecotk`` from any cwd inside ``work/``
+    # (Python searches cwd/script dir before PYTHONPATH, and the judge uses -P -s -B with its own clean env).
+    submission = root / "work" / "submission"
+    if submission.is_dir():
+        env["PYTHONPATH"] = str(submission)
+    return env
 
 
 class Cancelled(RuntimeError):
@@ -417,6 +590,11 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         patch = root / "session.patch.yml"
         patch.write_text(dsh_patch(agent, home=root / "home", skills=root / "harness" / "skills", gateway=gateway,
                                    mcp=mcp), encoding="utf-8")
+        install_shims(
+            root, runtime,
+            os.pathsep.join([str(runtime.dsh.parent), str(runtime.python.parent), "/usr/bin", "/bin", "/usr/sbin",
+                             "/sbin"]),
+        )
         env = session_env(root, runtime, gateway)
         profile = agent_profile(root, [gateway.port, mcp.port], runtime, (stdout_path, stderr_path))
         if on_start is not None:
@@ -508,5 +686,5 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
     return session
 
 
-__all__ = ["AgentCrashed", "AgentSpec", "Cancelled", "Session", "dsh_patch", "dsh_version", "make_gateway",
-           "run_agent", "session_env"]
+__all__ = ["AgentCrashed", "AgentSpec", "Cancelled", "Session", "dsh_patch", "dsh_version", "install_shims",
+           "make_gateway", "run_agent", "session_env"]

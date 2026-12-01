@@ -128,9 +128,10 @@ def data_profile(
         ordered_cells = sorted(cells, key=lambda item: float(item["skill"]))
         if ordered_cells:
             lines += [
-                "- **全格本地技能明细（最弱计分格排最前，优先攻克）**：",
+                "- **全格本地技能明细（本地最弱计分格排最前；注意：本地检验期仅 1–2 周，"
+                "单窗弱格在更长隐藏期上未必弱，切勿仅凭单窗把某格残差置零或过度收缩）**：",
                 "",
-                "| 计分格（由弱到强） | 技能 | RMSE | 基线 RMSE | 样本数 |",
+                "| 计分格（由低到高） | 技能 | RMSE | 基线 RMSE | 样本数 |",
                 "|---|---:|---:|---:|---:|",
             ]
             for cell in ordered_cells:
@@ -307,28 +308,32 @@ def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: 
 
 - 数据都在 `data/` 下，先读 `data/README.md`、`data/profile.md` 与 `data/start_eval.json`（已预计算各列分布与起始模板全部逐格本地基准，**切勿在未改代码前空跑 `evaluate_local`**）。
 - 预报只能使用起点及以前的观测。{known_now}
-- 沙箱只允许写入当前工作区目录：临时探针脚本、内部交叉验证与代码备份请放在 `./notes/` 下，**严禁读写 `/tmp/`**；工作区以外的文件和网络均不可访问，`web_search` 可以用来查资料。
+- 沙箱只允许写入当前工作区目录：临时探针脚本、内部交叉验证与代码备份请放在 `./notes/` 或 `$TMPDIR` 下，**严禁读写 `/tmp/`**（`cp … /tmp && 补丁` 会因失败导致补丁静默未执行）；修改代码优先用 `edit` 工具或 Python（macOS 的 BSD `sed -i` 需写 `sed -i ''`）；`PYTHONPATH` 已包含 `submission/`，`from predictor import Predictor` 与 `from ecotk import backtest` 可在工作区任意子目录直接导入；工作区以外的文件和网络均不可访问，`web_search` 可以用来查资料。
 
 ## 提交
 
 {submit_line}
-{rule_line}- 运行环境：Python 3.12，已装 numpy、pandas、scipy、scikit-learn、statsmodels；不能安装其他包，不能联网。
+{rule_line}- **规则优先级**：若 `AGENTS.md`（可能继承自早期 Harness 版本）中关于评分选择规则、门槛、是否先空跑 `evaluate_local` 或未提交保底的说明与本文件（`TASK.md`）或工具返回不一致，**一律以 `TASK.md` 和工具返回为准**。
+- 运行环境：Python 3.12，已装 numpy、pandas、scipy、scikit-learn、statsmodels；不能安装其他包，不能联网。
 {limit_line}
 - `submission/` 最多 20 MB、300 个文件，不能有符号链接。
 
 ## ecogym 工具（MCP）
 
+- 每个 ecogym 工具的返回结果都包含真实剩余清醒分钟数 `minutes_left`（以工具返回为准）。
 - `task_info`：剩余时间与 token、已提交的版本、最好的本地成绩、现在评分用哪个程序。
 - `classical_reference`：列出持久、季节朴素和任务登记的经典方法；填 `name` 试算一个，只返回本地检验期的汇总成绩。
-- `evaluate_local`：按裁判协议在本地检验期上运行 `submission/`，返回总分和逐格技能。
+- `evaluate_local`：按裁判协议在本地检验期上运行 `submission/`，返回总分、逐格技能、耗时 `seconds` 与 `minutes_left`。
 - `submit`：保存当前 `submission/` 的快照并在本地检验期上运行；{rule}。
 - `note`：记录发现、经验、无效方向（kind = finding / lesson / dead_end）。
 - `ask_expert`：给领域专家留言；不会立即回答，不要等待。回答会出现在以后回合的 `data/expert.md` 里。
 
 ## 预算
 
-{minutes:.0f} 分钟，截止约 {ends}（机器休眠的时间不计，剩余时间以 `task_info` 为准）；
+{minutes:.0f} 分钟，截止约 {ends}（机器休眠的时间不计，**剩余时间一律以工具返回的 `minutes_left` 为准，勿凭步数或钟点估算**）；
 最多 {tokens:,} 个计费 token（命中缓存的输入 token 按 1/10 计）。
+- 快模型（每步仅数秒）：剩 4 分钟以上且仍有结构性思路时勿提前收尾，`evaluate_local` 实际耗时见返回中的 `seconds`。
+- 慢模型（每步可能 30–60 秒）：启动大网格前先看 `minutes_left`；剩 ≤25% 时间时停止新探索，确认最优通过版本已提交、用 `note` 记录关键数字并写出最终回复，避免超时丢失报告。
 到截止时间时，进程会被终止，{rule}。
 
 ## 最终回复

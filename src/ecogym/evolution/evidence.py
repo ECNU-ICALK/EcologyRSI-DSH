@@ -50,7 +50,14 @@ from typing import Any
 import numpy as np
 
 from ..episodes.history import fold_episode
-from ..episodes.tools import REPLACE_MARGIN, SINGLE_WINDOW_SELECTION, selection_rule_text
+from ..episodes.judge import score_usable
+from ..episodes.tools import (
+    DEFAULT_LOCAL_SELECTION,
+    REPLACE_MARGIN,
+    SINGLE_WINDOW_SELECTION,
+    instruction_warnings,
+    selection_rule_text,
+)
 from ..episodes.trajectory import attempt_files, best_attempt_program, submission_files
 from ..episodes.transcripts import session_threads
 from ..kernel.ledger import Ledger
@@ -119,6 +126,16 @@ def error_kinds(errors: Sequence[Any]) -> str:
     return "、".join(f"{name} ×{count}" for name, count in counts.most_common())
 
 
+def _entry_scored_usable(item: Mapping[str, Any], scored: Mapping[str, Any] | None) -> bool:
+    """Whether a round entry and its scored record measure the harness (not an unconfirmed judge timeout/crash)."""
+
+    if item.get("status") not in SCORED_STATUSES or not scored:
+        return False
+    status = scored.get("status") if "status" in scored else item.get("score_status")
+    rejudged = scored.get("rejudged") if "rejudged" in scored else item.get("score_rejudged")
+    return score_usable(status, rejudged)
+
+
 def episode_summary(record: dict[str, Any], *, role: str) -> str:
     scored, finished = record.get("scored") or {}, record.get("finished") or {}
     harness = record.get("harness") or {}
@@ -143,21 +160,39 @@ def episode_summary(record: dict[str, Any], *, role: str) -> str:
         low, high = scored.get("interval") or [None, None]
         references = "、".join(f"{name} {_signed(value)}" for name, value in (scored.get("references") or {}).items())
         source = ("自动快照（没有被接受的提交）" if scored.get("auto") else
-                  f"第 {scored.get('n')} 次本地检验（超时自动保底提升）" if scored.get("auto_ratchet") else
+                  f"第 {scored.get('n')} 次本地检验（自动保底提升）" if scored.get("auto_ratchet") else
                   f"起始程序（没有被接受的提交在本地比它高 {record.get('replace_margin')} 以上）" if scored.get("start")
                   else f"第 {scored.get('n')} 次提交")
+        rejudged_note = (f"（首次裁判 {scored['rejudged'].get('status')}，复判确认）"
+                         if isinstance(scored.get("rejudged"), dict) else "")
+        local = (((record.get("start") or {}).get("local") or {}) if scored.get("start") else
+                 next((item.get("local") or {} for item in record.get("evaluations") or ()
+                       if item.get("n") == scored.get("n")), {}) if scored.get("auto_ratchet") else
+                 next((item.get("local") or {} for item in record["submissions"]
+                       if item.get("n") == scored.get("n")), {}))
+        raw_local_cells = local.get("cells")
+        if isinstance(raw_local_cells, dict):
+            local_cells = raw_local_cells
+        elif isinstance(raw_local_cells, list):
+            local_cells = {str(c.get("cell")): c for c in raw_local_cells if isinstance(c, dict) and c.get("cell")}
+        else:
+            local_cells = {}
         lines += [f"## 隐藏期成绩（model_selection，{scored.get('origins')} 个起点）", "",
                   f"总分 **{_signed(scored.get('score'), 4)}**，95% 区间 [{_signed(low)}, {_signed(high)}]，"
-                  f"覆盖率 {_number(scored.get('coverage'), '.0%')}，程序状态 {scored.get('status')}，"
+                  f"覆盖率 {_number(scored.get('coverage'), '.0%')}，程序状态 {scored.get('status')}{rejudged_note}，"
                   f"评分程序：{source}。",
-                  f"同一批起点上的参考（宿主内置方法，只用拟合期拟合）：{references}。", "",
-                  "| 格 | 技能 | RMSE | 基线 RMSE |", "|---|---|---|---|"]
+                  f"同一批起点上的参考（宿主内置方法，只用拟合期拟合）：{references}。", ""]
+        if not score_usable(scored.get("status"), scored.get("rejudged")):
+            lines += [f"注意：本回合裁判状态为 `{scored.get('status')}` 且未经复判确认（可能由本机高负载导致），"
+                      "该分数不计入版本比较与证据总览均值。", ""]
+        lines += ["| 格 | 隐藏期技能 | 本地技能 | RMSE | 基线 RMSE |", "|---|---|---|---|---|"]
         for cell in scored.get("cells") or []:
             # a cell without a single forecast (a program cut off early) has no RMSE: null in the ledger
-            lines.append(f"| {cell.get('cell')} | {_signed(cell.get('skill'))} | {_number(cell.get('rmse'), '.4g')} | "
-                         f"{_number(cell.get('baseline_rmse'), '.4g')} |")
-        local = ((record.get("start") or {}).get("local") or {}) if scored.get("start") else next(
-            (item.get("local") or {} for item in record["submissions"] if item.get("n") == scored.get("n")), {})
+            cell_key = cell.get("cell")
+            loc_cell = local_cells.get(cell_key) if isinstance(local_cells, dict) else None
+            loc_skill = loc_cell.get("skill") if isinstance(loc_cell, dict) else None
+            lines.append(f"| {cell_key} | {_signed(cell.get('skill'))} | {_signed(loc_skill)} | "
+                         f"{_number(cell.get('rmse'), '.4g')} | {_number(cell.get('baseline_rmse'), '.4g')} |")
         if (scored.get("cells") and all(_finite(cell.get("skill")) and abs(cell["skill"]) < 1e-9
                                         for cell in scored["cells"])
                 and abs(local.get("score") or 0.0) > 1e-9):
@@ -261,7 +296,7 @@ def _attribution_rows(attribution: dict[str, Any], round_: dict[str, Any], recor
         scored = record.get("scored") or {}
         label = "incumbent" if entry.get("role") == "incumbent" else entry.get("candidate")
         template = templates.get((label, entry.get("task")))
-        if (entry.get("status") not in SCORED_STATUSES or scored.get("start") or scored.get("auto")
+        if (not _entry_scored_usable(entry, scored) or scored.get("start") or scored.get("auto")
                 or type(scored.get("n")) is not int or template is None
                 or not isinstance(scored.get("score"), (int, float))):
             continue
@@ -320,15 +355,20 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
     cells: dict[str, dict[str, dict[str, list[float]]]] = {}
     kept: dict[str, list[int]] = {}  # harness -> [scored on the starting program, episodes that had one]
     templates: dict[str, dict[str, float]] = {}  # harness -> task -> its template judged on the fast track
+    unconfirmed_judge = 0
     for round_ in view["rounds"]:
         for item in _round_all_episodes(round_):
             if item.get("fast_track"):
-                if item.get("status") == "finished" and isinstance(item.get("score"), (int, float)):
+                if (item.get("status") == "finished" and isinstance(item.get("score"), (int, float))
+                        and score_usable(item.get("score_status"), item.get("score_rejudged"))):
                     templates.setdefault(item["harness"], {})[item["task"]] = float(item["score"])
                 continue
             record = records.get(item.get("episode") or "")
             scored = (record or {}).get("scored")
-            if not scored or item.get("status") not in ("finished", "timeout") or not _finite(scored.get("score")):
+            if not scored or item.get("status") not in SCORED_STATUSES or not _finite(scored.get("score")):
+                continue
+            if not _entry_scored_usable(item, scored):
+                unconfirmed_judge += 1
                 continue
             scores.setdefault(item["harness"], {}).setdefault(item["task"], []).append(scored["score"])
             if (record or {}).get("start"):
@@ -358,6 +398,11 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
         mark = "（在任）" if harness == incumbent else ""
         lines.append(f"| {names.get(harness, '')} `{harness[:12]}`{mark} | " + " | ".join(row)
                      + f" | {_signed(_mean(means))} |")
+    if unconfirmed_judge:
+        lines += [
+            "",
+            f"注：另有 {unconfirmed_judge} 个回合因裁判超时或崩溃且未经复判确认，已排除出上表均值与逐格统计。",
+        ]
     if templates:
         lines += ["", "## 模板直评（快速通道）", "",
                   "这些版本的模板在隐藏期上各评了一次，没有跑智能体回合（候选只改模板、智能体多数保留模板时，"
@@ -582,7 +627,11 @@ def lessons(records: Iterable[dict[str, Any]], names: dict[str, str]) -> str:
             tag = f"（`{record['task_id']}`，{names.get(harness, '')} `{harness[:12]}`，{record['episode']}）"
             groups.setdefault(note.get("kind", "finding"), []).append(f"- {text} {tag}")
     titles = {"lesson": "经验（lesson）", "dead_end": "无效方向（dead_end）", "finding": "发现（finding）"}
-    lines = ["# 内循环智能体的笔记", "", "智能体在回合中用 note 记下的内容，按类型汇总、去重。", ""]
+    lines = ["# 内循环智能体的笔记", "",
+             "智能体在回合中用 note 记下的内容，按类型汇总、去重。"
+             "注意：智能体只能看到较短的可见期与本地检验期，本地单窗的弱格或调参结论在更长隐藏期上常常反转"
+             "（例如本地很弱的格在隐藏期可能很强），"
+             "吸收进 `memory/lessons.md` 前请先对照 `overview.md` 的隐藏期逐格表核实。", ""]
     for kind, items in groups.items():
         if items:
             lines += [f"## {titles.get(kind, kind)}", "", *items, ""]
@@ -651,7 +700,7 @@ def _scored_local(record: dict[str, Any]) -> float | None:
 def _scored_source(record: dict[str, Any]) -> str:
     scored = record.get("scored") or {}
     return ("自动快照" if scored.get("auto") else
-            f"第 {scored.get('n')} 次本地检验（超时自动保底）" if scored.get("auto_ratchet") else
+            f"第 {scored.get('n')} 次本地检验（自动保底）" if scored.get("auto_ratchet") else
             "起始程序（模板）" if scored.get("start")
             else f"第 {scored.get('n')} 次提交")
 
@@ -684,7 +733,7 @@ def contrast_pairs(view: dict[str, Any], records: dict[str, dict[str, Any]]) -> 
     for round_ in view["rounds"]:
         for item in _round_all_episodes(round_):
             record = records.get(item.get("episode") or "")
-            if (record is not None and item.get("status") in SCORED_STATUSES
+            if (record is not None and _entry_scored_usable(item, record.get("scored"))
                     and isinstance((record.get("scored") or {}).get("score"), float)):
                 groups.setdefault((item["harness"], item["task"]), []).append(record)
     pairs = []
@@ -933,6 +982,7 @@ def triage(
 
     seen_eps: set[str] = set()
     scored_items: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    unconfirmed_judge = 0
     for round_ in view.get("rounds") or ():
         for item in _round_all_episodes(round_):
             ep = item.get("episode")
@@ -944,6 +994,9 @@ def triage(
             seen_eps.add(ep)
             scored = record.get("scored") or {}
             if item.get("status") in SCORED_STATUSES and isinstance(scored.get("score"), (int, float)):
+                if not _entry_scored_usable(item, scored):
+                    unconfirmed_judge += 1
+                    continue
                 scored_items.append((item, record))
 
     lines = [
@@ -955,11 +1008,20 @@ def triage(
         "## 1. 失败模式与提交损耗分诊",
         "",
     ]
+    incumbent = str(view.get("incumbent") or "")
+    policy = str((view.get("config") or {}).get("local_selection") or DEFAULT_LOCAL_SELECTION)
+    inc_harness = (harnesses or {}).get(incumbent)
+    inc_root = getattr(inc_harness, "root", None)
+    if inc_root is not None:
+        inc_warnings = instruction_warnings(Path(inc_root), local_selection=policy)
+        if inc_warnings:
+            lines.append("- ⚠ **在任版本说明/经验存在规则矛盾或高风险指令（建议在本代清理）**：")
+            for warn in inc_warnings:
+                lines.append(f"  - {warn}")
     if not scored_items:
         lines.append("（暂无已评分回合可供分诊。）")
         return "\n".join(lines) + "\n"
 
-    incumbent = str(view.get("incumbent") or "")
     # (missed_gain, kind_tag, item, record, start_local, max_eval)
     sub_loss: list[tuple[float, str, dict[str, Any], dict[str, Any], float | None, float | None]] = []
     overfits: list[tuple[float, dict[str, Any], dict[str, Any], float, float]] = []
@@ -1002,7 +1064,7 @@ def triage(
         if not subs and not strong_template:
             zero_subs_weak += 1
 
-        if scored.get("start") or scored.get("auto") or not subs:
+        if (scored.get("start") or scored.get("auto") or not subs) and not scored.get("auto_ratchet"):
             missed_gain = (max_eval - start_local) if (max_eval is not None and start_local is not None) else 0.0
             has_high_eval = any_passed or missed_gain >= max(REPLACE_MARGIN, UNSUBMITTED_GAIN)
             if any_passed:
@@ -1023,9 +1085,11 @@ def triage(
                     overfits.append((gap, item, record, float(local_val), hidden_val))
 
     total_scored = len(scored_items)
+    excluded_txt = f"，排除未复判裁判异常 {unconfirmed_judge}" if unconfirmed_judge else ""
     lines.append(
         f"- 统计范围：{total_scored} 个已评分回合（触顶超时 {timeouts}，弱模板零提交 {zero_subs_weak}，"
-        f"强模板合规沿用 {kept_strong_template}，触发预算救援 {rescued}，触发审计钩子 {hooked}，复读熔断 {aborts}）。"
+        f"强模板合规沿用 {kept_strong_template}，触发预算救援 {rescued}，触发审计钩子 {hooked}，"
+        f"复读熔断 {aborts}{excluded_txt}）。"
     )
     if sub_loss:
         sub_loss.sort(key=lambda row: (-row[0], row[2].get("episode", "")))

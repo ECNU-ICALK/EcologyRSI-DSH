@@ -540,6 +540,41 @@ def judge_program(bench: Bench, program_dir: Path, stage: str, runtime: Runtime,
     return report_of(bench, evaluation, run), evaluation
 
 
+# results the machine's load can cause: a program slowed past the wall-clock limits, or killed (``judge_steady``)
+HOST_SENSITIVE = ("timeout", "fit_timeout", "crashed")
+
+
+def score_usable(status: str | None, rejudged: Any = None) -> bool:
+    """Whether a judging result measures the program itself rather than an unconfirmed host-load timeout or crash.
+
+    Older records without a recorded judging status (``None``) stay usable; a ``HOST_SENSITIVE`` status counts only
+    once ``judge_steady`` confirmed it with a second judging (``rejudged``).
+    """
+
+    return status not in HOST_SENSITIVE or bool(rejudged)
+
+
+def judge_steady(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, *, limits: Limits | None = None,
+                 sealed: SealedAccess | None = None,
+                 cancel: threading.Event | None = None,
+                 judge: Any = None) -> tuple[dict[str, Any], Evaluation]:
+    """``judge_program``, run once more when its result is one the machine's load can cause (``HOST_SENSITIVE``).
+
+    The second result stands, the first kept under ``rejudged``; still not ``ok``, the program is too slow or breaks
+    by itself, and its score counts as the program's. A program's forecasts do not depend on the load, its time does:
+    in evo:173a8ea6a062, 9 of 31 unchanged start templates timed out while 32 programs were judged at once on 12
+    CPUs, scoring down to -0.74 where the same program on the same task scored +0.17 to +0.27 when judged later."""
+
+    fn = judge_program if judge is None else judge
+    report, evaluation = fn(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel)
+    if report["status"] not in HOST_SENSITIVE:
+        return report, evaluation
+    first = {key: report.get(key) for key in ("status", "coverage", "score", "fit_seconds", "seconds")}
+    report, evaluation = fn(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel)
+    report["rejudged"] = first
+    return report, evaluation
+
+
 def judge(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, *, limits: Limits | None = None,
           sealed: SealedAccess | None = None, references: bool = True,
           cancel: threading.Event | None = None) -> dict[str, Any]:
@@ -595,7 +630,7 @@ def reference_scores(bench: Bench, stage: str) -> dict[str, float]:
     return scores
 
 
-__all__ = ["JUDGE_PROTOCOL", "PRE_LOCAL_STAGE", "SUBMISSION", "Limits", "Run", "Stream", "average",
-           "calibration_pre_stage", "file_digest", "judge", "judge_program", "load_predictions", "missing",
-           "predictor_spec", "reference_scores", "report_of", "run_predictor", "save_predictions", "score",
-           "stage_stream", "timestamps", "visible_columns"]
+__all__ = ["HOST_SENSITIVE", "JUDGE_PROTOCOL", "PRE_LOCAL_STAGE", "SUBMISSION", "Limits", "Run", "Stream", "average",
+           "calibration_pre_stage", "file_digest", "judge", "judge_program", "judge_steady", "load_predictions",
+           "missing", "predictor_spec", "reference_scores", "report_of", "run_predictor", "save_predictions",
+           "score", "score_usable", "stage_stream", "timestamps", "visible_columns"]
