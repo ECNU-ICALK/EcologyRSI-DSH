@@ -481,7 +481,18 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                                     limits=config.limits, local_selection=config.local_selection,
                                     context={"evolution": run_id, "role": HOLDOUT, "version": label,
                                              "exposure": key, "attempt": attempt})
-            result = run_episode(episode, ledger_path, bench=benches[task.id], cancel=cancel)
+            try:
+                result = run_episode(episode, ledger_path, bench=benches[task.id], cancel=cancel)
+            except (Cancelled, KeyboardInterrupt):
+                raise
+            except Exception as error:
+                # this machine failed the episode (an agent that never reached the gateway, a broken judge): tried
+                # again like a service failure, then left missing (``unscored_episode``). Raised, one such task
+                # failed the whole verification, every finished episode with it
+                entry = {"episode": getattr(error, "episode", None), "task": task.id, "status": "error",
+                         "error": f"{type(error).__name__}: {error}"[:1000], "score": None, "interval": None,
+                         "predictions": None, "predictions_digest": None, "judge_protocol": None, "reused": False}
+                continue
             entry = {"episode": result["episode"], "task": task.id, "status": result["status"],
                      "score": result["score"], "interval": result["scored"]["interval"],
                      "predictions": result["predictions"],

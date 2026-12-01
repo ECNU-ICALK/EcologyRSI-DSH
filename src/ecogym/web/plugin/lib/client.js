@@ -2078,8 +2078,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       }
       const page = () => go({ page: "evolver", id: `${view.run_id}|${round.generation}`, back });
       const trouble = sessionTrouble(evolver);
-      const earlier = (round.earlier_evolvers || []).filter((item) => item.rerun).length;
-      const redone = earlier && !evolver.rerun ? hint(`这一代的第一次评审会话被模型服务故障打断，下面是服务恢复后重新做的评审（之前那次用了 ${duration(round.earlier_evolvers[0].seconds)}）。`) : null;
+      const first = (round.earlier_evolvers || []).find((item) => item.rerun);
+      const redone = first && !evolver.rerun ? hint(first.status === "error"
+        ? `这一代的第一次评审会话在本机出错（不是模型服务的问题）：${first.error || "没有记下原因"}。下面是重新做的评审。`
+        : `这一代的第一次评审会话被模型服务故障打断，下面是服务恢复后重新做的评审（之前那次用了 ${duration(first.seconds)}）。`) : null;
       const steps = recorded && session?.recorded !== false; // a session whose model never answered leaves no steps
       const final = String(evolver.final_text || "").trim();
       const research = round.method_research || evolver.method_research; // every relay stage's, merged by the fold
@@ -3597,7 +3599,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         h("div", { className: "eg-act-main" }, item.kind === "tool" ? h(ToolAction, { item, catalog }) : h(WriteAction, { item })))));
     }
 
-    const SESSION_STATUS = { ...EP_STATUS, error: ["出错", "danger", "error"] };
+    const SESSION_STATUS = EP_STATUS; // episodes and evolver sessions share their statuses, "error" included
     /** How long failed model calls kept a session (an episode or an evolver session) from working. */
     const stalledFor = (item) => (isNum(item.stalled_seconds) ? `${Math.round(item.stalled_seconds)} 秒` : "大半时间");
 

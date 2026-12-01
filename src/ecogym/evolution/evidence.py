@@ -81,6 +81,19 @@ def _signed(value: Any, digits: int = 3) -> str:
     return f"{value:+.{digits}f}" if isinstance(value, (int, float)) and np.isfinite(value) else "–"
 
 
+def _finite(value: Any) -> bool:
+    """A number that can be formatted and averaged: the ledger stores NaN and infinity as null (a cell without a
+    single forecast has no RMSE), so a record read back may hold None where the judge had NaN."""
+
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and bool(np.isfinite(value))
+
+
+def _number(value: Any, spec: str) -> str:
+    """``value`` formatted with ``spec``, "–" when it is missing (``_finite``)."""
+
+    return format(value, spec) if _finite(value) else "–"
+
+
 def _minutes(at: str, start: str) -> str:
     try:
         delta = datetime.fromisoformat(at) - datetime.fromisoformat(start)
@@ -135,15 +148,18 @@ def episode_summary(record: dict[str, Any], *, role: str) -> str:
                   else f"第 {scored.get('n')} 次提交")
         lines += [f"## 隐藏期成绩（model_selection，{scored.get('origins')} 个起点）", "",
                   f"总分 **{_signed(scored.get('score'), 4)}**，95% 区间 [{_signed(low)}, {_signed(high)}]，"
-                  f"覆盖率 {scored.get('coverage', 0):.0%}，程序状态 {scored.get('status')}，评分程序：{source}。",
+                  f"覆盖率 {_number(scored.get('coverage'), '.0%')}，程序状态 {scored.get('status')}，"
+                  f"评分程序：{source}。",
                   f"同一批起点上的参考（宿主内置方法，只用拟合期拟合）：{references}。", "",
                   "| 格 | 技能 | RMSE | 基线 RMSE |", "|---|---|---|---|"]
-        for cell in scored.get("cells", []):
-            lines.append(f"| {cell['cell']} | {_signed(cell['skill'])} | {cell['rmse']:.4g} | "
-                         f"{cell['baseline_rmse']:.4g} |")
+        for cell in scored.get("cells") or []:
+            # a cell without a single forecast (a program cut off early) has no RMSE: null in the ledger
+            lines.append(f"| {cell.get('cell')} | {_signed(cell.get('skill'))} | {_number(cell.get('rmse'), '.4g')} | "
+                         f"{_number(cell.get('baseline_rmse'), '.4g')} |")
         local = ((record.get("start") or {}).get("local") or {}) if scored.get("start") else next(
             (item.get("local") or {} for item in record["submissions"] if item.get("n") == scored.get("n")), {})
-        if (scored.get("cells") and all(abs(cell["skill"]) < 1e-9 for cell in scored["cells"])
+        if (scored.get("cells") and all(_finite(cell.get("skill")) and abs(cell["skill"]) < 1e-9
+                                        for cell in scored["cells"])
                 and abs(local.get("score") or 0.0) > 1e-9):
             # 2026-11-01: a program at +0.105 on the local check forecast the baseline exactly in the hidden period
             lines += ["", f"注意：隐藏期每一格的预报都和朴素基线完全相同（技能恰好为 0），而同一程序在本地检验期上是 "
@@ -228,7 +244,7 @@ def _attribution_rows(attribution: dict[str, Any], round_: dict[str, Any], recor
              "|---|---|---|---|---|---|"]
     templates: dict[tuple[str, str], float] = {}
     for label, arm in arms.items():
-        version = f"{label} `{arm.get('harness', '')[:12]}`" if label != "incumbent" else "在任"
+        version = f"{label} `{str(arm.get('harness') or '')[:12]}`" if label != "incumbent" else "在任"
         for task, row in arm["tasks"].items():
             reference = row.get("template") or {}
             if reference.get("status") == "ok" and isinstance(reference.get("score"), (int, float)):
@@ -310,18 +326,19 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                 if item.get("status") == "finished" and isinstance(item.get("score"), (int, float)):
                     templates.setdefault(item["harness"], {})[item["task"]] = float(item["score"])
                 continue
-            record = records.get(item["episode"])
+            record = records.get(item.get("episode") or "")
             scored = (record or {}).get("scored")
-            if not scored or item.get("status") not in ("finished", "timeout"):
+            if not scored or item.get("status") not in ("finished", "timeout") or not _finite(scored.get("score")):
                 continue
             scores.setdefault(item["harness"], {}).setdefault(item["task"], []).append(scored["score"])
             if (record or {}).get("start"):
                 counts = kept.setdefault(item["harness"], [0, 0])
                 counts[0] += bool(scored.get("start"))
                 counts[1] += 1
-            for cell in scored["cells"]:
-                cells.setdefault(item["harness"], {}).setdefault(item["task"], {}).setdefault(
-                    cell["cell"], []).append(cell["skill"])
+            for cell in scored.get("cells") or ():
+                if _finite(cell.get("skill")):  # null: the cell had no forecast
+                    cells.setdefault(item["harness"], {}).setdefault(item["task"], {}).setdefault(
+                        cell["cell"], []).append(cell["skill"])
     incumbent = view["incumbent"]
     lines = ["# 证据总览", "",
              f"在任版本：{names.get(incumbent, '')} `{incumbent[:12]}`。"
@@ -411,17 +428,19 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                 problems = "；".join(candidate.get("problems", []))
                 lines.append(f"- 候选 {candidate['name']}：{candidate['status']}；{problems}")
                 continue
-            per_task = "；".join(f"`{item['task']}` {_signed(item['delta'])}" for item in decision["tasks"])
-            low, high = decision["interval"]
+            per_task = "；".join(f"`{item.get('task')}` {_signed(item.get('delta'))}"
+                                for item in decision.get("tasks") or ())
+            low, high = decision.get("interval") or (None, None)
             horizons = decision.get("horizons") or {}
             ordered_h = sorted(
                 ((int(k), float(v)) for k, v in horizons.items() if str(k).isdigit() and isinstance(v, (int, float))),
                 key=lambda kv: kv[0],
             )
             per_horizon = "；各时距：" + "，".join(f"h={h} {_signed(val)}" for h, val in ordered_h) if ordered_h else ""
-            lines.append(f"- 候选 {candidate['name']} `{candidate.get('digest', '')[:12]}`：{candidate['status']}，"
-                         f"Δ {_signed(decision['delta'], 4)}，区间 [{_signed(low)}, {_signed(high)}]，"
-                         f"{decision['reason']}。各任务：{per_task}{per_horizon}")
+            lines.append(f"- 候选 {candidate['name']} `{str(candidate.get('digest') or '')[:12]}`："
+                         f"{candidate['status']}，Δ {_signed(decision.get('delta'), 4)}，"
+                         f"区间 [{_signed(low)}, {_signed(high)}]，{decision.get('reason')}。"
+                         f"各任务：{per_task}{per_horizon}")
     return "\n".join(lines) + "\n"
 
 

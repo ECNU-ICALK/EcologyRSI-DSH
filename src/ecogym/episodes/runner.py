@@ -30,13 +30,15 @@ trouble more than the harness (in evo:7fa21a9920cd an incumbent episode lost
 template). An episode stopped
 during its session or its judging (``cancel``) is recorded as
 ``interrupted``, unscored, before the interruption propagates. One whose
-agent exited with an error before its first model call
-(``ecogym.episodes.agent.AgentCrashed``) failed on this machine, not at the
-provider: it is recorded as ``error``, unscored, and the error propagates.
+agent never reached the gateway (``ecogym.episodes.agent.AgentCrashed``)
+failed on this machine, not at the provider: it is recorded as ``error``,
+unscored, and the error propagates, as any other error does, carrying the
+episode's id (``episode``).
 """
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import tempfile
 import threading
@@ -54,7 +56,7 @@ from ..kernel.canonical import digest
 from ..kernel.ledger import Ledger
 from ..task.spec import task_spec
 from . import expert
-from .agent import AgentSpec, Cancelled, make_gateway, run_agent
+from .agent import AgentSpec, Cancelled, Session, make_gateway, run_agent
 from .judge import (
     JUDGE_PROTOCOL,
     Limits,
@@ -294,11 +296,18 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
     except BaseException as error:  # the agent or the judge was stopped (or broke): nothing is scored
         if logged:
             status = "interrupted" if isinstance(error, (Cancelled, KeyboardInterrupt)) else "error"
-            events("episode_finished", {"status": status, "error": f"{type(error).__name__}: {error}"[:2000],
-                                        "seconds": round(time.time() - started, 1), "tokens": gateway.tokens,
-                                        "metered_tokens": gateway.metered, "llm_calls": gateway.calls,
-                                        "submissions": len(tools.submissions), "unsettled": gateway.unsettled,
-                                        "trajectory": {"dir": str(trajectory)}})
+            record = {"status": status, "error": f"{type(error).__name__}: {error}"[:2000],
+                      "seconds": round(time.time() - started, 1), "tokens": gateway.tokens,
+                      "metered_tokens": gateway.metered, "llm_calls": gateway.calls,
+                      "submissions": len(tools.submissions), "unsettled": gateway.unsettled,
+                      "trajectory": {"dir": str(trajectory)}}
+            session = getattr(error, "session", None)  # ``Cancelled`` and ``AgentCrashed`` carry the record
+            if isinstance(session, Session):
+                record.update({"exit_code": session.exit_code, "trajectory": session.trajectory})
+            events("episode_finished", record)
+            # the caller's record of this attempt names the episode, whose page says what went wrong
+            with contextlib.suppress(AttributeError):
+                error.episode = episode_id
         raise
 
     report["references"] = reference_scores(bench, SCORED_STAGE)

@@ -62,7 +62,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..episodes import providers
-from ..episodes.agent import AgentSpec, Cancelled, make_gateway, run_agent
+from ..episodes.agent import AgentCrashed, AgentSpec, Cancelled, make_gateway, run_agent
 from ..episodes.classical import classical_reference_tool
 from ..episodes.judge import PRE_LOCAL_STAGE, Limits, calibration_pre_stage, judge_program, reference_scores
 from ..episodes.mcp import Tool, ToolError
@@ -1883,6 +1883,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 session.status = "interrupted"
                 include_discovery(session, discovery_session)
                 error.session = session
+        raise
+    except AgentCrashed as error:  # the loop reviews once more, then stops the run (``_run_evolver_session``)
+        if discovery_session is not None:
+            include_discovery(error.session, discovery_session)
         raise
     finally:
         shutil.rmtree(root, ignore_errors=True)

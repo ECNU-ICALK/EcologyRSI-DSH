@@ -46,6 +46,12 @@ class ServiceDown(RuntimeError):
         self.outage = outage
 
 
+class HostFailure(RuntimeError):
+    """This machine failed every attempt, not the model service: every episode of a round was an ``error`` (an
+    agent that never reached the gateway, a broken judge), or an evolver session failed so twice in a row. The run
+    fails and can be resumed by hand; it is not resumed by itself, since waiting changes nothing."""
+
+
 class RunBusy(RuntimeError):
     """The ledger says the run is running, in a process that is still alive."""
 
@@ -266,6 +272,7 @@ __all__ = [
     "OUTAGE_RERUNS",
     "PROBE_EVERY",
     "SERVICE_RERUNS",
+    "HostFailure",
     "RunBusy",
     "RunStopped",
     "ServiceDown",

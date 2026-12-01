@@ -187,6 +187,33 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(builder.final_text, "candidate")
         self.assertEqual(builder.activity["web_queries"], session.activity["web_queries"])
 
+    def test_a_research_session_that_never_reaches_the_gateway_leaves_the_builder_to_go_on(self):
+        """Counted as a service failure, such a session left an empty handoff and the builder ran; raised
+        (``AgentCrashed``), it stopped the whole run."""
+
+        from ecogym.episodes.agent import AgentCrashed
+
+        trajectory = self.root / "crashed-research"
+        trajectory.mkdir()
+        task = SimpleNamespace(id="private-id", title="Hourly process", targets=("y",), horizons=(1, 6),
+                               season_steps=24, history_steps=48, history_scope="rolling", exogenous_roles=())
+
+        def crashing_agent(**kwargs):
+            raise AgentCrashed("the agent exited with code -6 before its first model call",
+                               Session("error", -6, False, 1.5, 0, 0, 0, 0, 0, 0, "", {"dir": str(trajectory)}, {}))
+
+        with (patch("ecogym.evolution.evolver.make_gateway", return_value=Mock()),
+              patch("ecogym.evolution.evolver.run_agent", side_effect=crashing_agent)):
+            handoff, session = _discover_methods(
+                root=self.root / "research", trajectory=trajectory, runtime=None,
+                settings=EvolverSettings(minutes=4, tokens=400), tasks=[task],
+                benches={task.id: SimpleNamespace(frame=SimpleNamespace(step="1h"))}, limits=Limits(),
+                started=clock.now(), cancel=None, observe_search=Mock())
+        self.assertEqual((session.status, session.exit_code), ("error", -6))
+        self.assertEqual((handoff["status"], handoff["records"]), ("no_matched_sources", []))
+        self.assertIn("AgentCrashed", handoff["error"])
+        self.assertEqual(handoff["session"]["status"], "error")
+
     def test_every_search_query_counts_though_only_two_become_leads(self):
         """evo:ee1aa9c321df's researcher ran 14 distinct queries; the handoff reported 2 (the leads)."""
 

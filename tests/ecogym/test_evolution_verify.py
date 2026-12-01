@@ -112,6 +112,61 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(body["versions"]["seed"]["episodes"]["holdout"]["episode"], "ep:correct")
         self.assertEqual(body["versions"]["final"]["episodes"]["holdout"]["episode"], "ep:final")
 
+    def test_a_holdout_episode_that_failed_on_this_machine_is_missing_and_runs_again(self):
+        """An agent that never reached the gateway raises from run_episode. The verification records the task as
+        missing instead of failing with everything it finished, and the next verification runs it again: an
+        ``error`` attempt does not hold its exposure."""
+
+        self.holdout = [SimpleNamespace(id="holdout")]
+        self.start()
+        crashes = []
+
+        def run(config, *args, **kwargs):
+            if config.harness == "seed" and len(crashes) < 2:  # both attempts of the first verification
+                episode = f"ep:crash{len(crashes)}"
+                self.append("episode_started", {"task_id": "holdout", "harness": {"digest": "seed"},
+                                               "model": "deepseek-v4-flash", "minutes": 8, "tokens": 3000,
+                                               "context": dict(config.context),
+                                               "local_selection": config.local_selection}, run=episode)
+                self.append("episode_finished", {"status": "error", "error": "AgentCrashed: …"}, run=episode)
+                error = RuntimeError("the agent exited with code -6 before its first model call")
+                error.episode = episode
+                crashes.append(error)
+                raise error
+            episode = f"ep:{config.harness}"
+            (self.root / "test.npz").touch()
+            self.append("episode_started", {"task_id": "holdout", "harness": {"digest": config.harness},
+                                           "model": "deepseek-v4-flash", "minutes": 8, "tokens": 3000,
+                                           "context": dict(config.context),
+                                               "local_selection": config.local_selection}, run=episode)
+            self.append("episode_scored", {"digest": episode + "-program", "score": 0.2, "interval": None,
+                                          "predictions": "test.npz", "judge_protocol": verify.JUDGE_PROTOCOL},
+                        run=episode)
+            self.append("episode_finished", {"status": "finished", "trajectory": {"dir": str(self.root)}},
+                        run=episode)
+            return {"episode": episode, "task": "holdout", "harness": config.harness, "status": "finished",
+                    "predictions": str(self.root / "test.npz"), "score": 0.2,
+                    "scored": {"interval": None, "judge_protocol": verify.JUDGE_PROTOCOL}}
+
+        def open_bench(task, benches):
+            benches[task] = object()
+
+        with (patch.object(verify, "_open", side_effect=open_bench),
+              patch.object(verify, "exposure_key", side_effect=lambda _, harness, *a, **kw: f"exposure-{harness}"),
+              patch.object(verify, "run_episode", side_effect=run) as runs,
+              patch.object(verify, "load_predictions"),
+              patch.object(verify, "_compare", return_value=None)):
+            first = verify.verify_holdout(self.ledger, self.run)
+            second = verify.verify_holdout(self.ledger, self.run)
+        self.assertEqual(runs.call_count, 4)  # seed twice (both failed), final once, seed again
+        self.assertFalse(first["complete"])
+        self.assertEqual(first["missing"], [{"version": "seed", "task": "holdout", "reason": "unscored_episode"}])
+        failed = first["versions"]["seed"]["episodes"]["holdout"]
+        self.assertEqual((failed["status"], failed["episode"]), ("error", "ep:crash1"))
+        self.assertEqual(first["versions"]["final"]["episodes"]["holdout"]["episode"], "ep:new")
+        self.assertTrue(second["complete"])
+        self.assertEqual(second["versions"]["seed"]["episodes"]["holdout"]["episode"], "ep:seed")
+
     def test_run_summary_marks_every_incomplete_verification(self):
         """The run list read "已验证" for a holdout verification with missing tasks (2026-11-18 review)."""
 
