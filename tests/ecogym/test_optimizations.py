@@ -571,6 +571,23 @@ class GovernorAndSandboxTests(unittest.TestCase):
             with self.assertRaises(SlotCancelled), gov.slot(cancel=cancel):
                 pass
 
+    def test_a_run_never_judges_more_programs_at_once_than_the_machine_has_cpus(self):
+        """evo:173a8ea6a062 ran 32 episodes on a 12-CPU Mac: they ended together, 32 judges ran at once, fits took
+        9-26 s instead of 2.4-3.1 s and 9 of 31 unchanged start templates timed out."""
+
+        from ecogym.episodes import governor
+
+        shared = governor.judge_governor()
+        self.addCleanup(shared.configure, shared.capacity)
+        with patch.dict(os.environ, {"ECOGYM_MAX_JUDGES": ""}), patch.object(governor.os, "cpu_count", return_value=12):
+            governor.configure_judge_limit(32)
+            self.assertEqual(shared.capacity, 12)
+            governor.configure_judge_limit(4)
+            self.assertEqual(shared.capacity, 4)
+        with patch.dict(os.environ, {"ECOGYM_MAX_JUDGES": "40"}):
+            governor.configure_judge_limit(32)
+            self.assertEqual(shared.capacity, 40)  # pinned by hand: as asked
+
     def test_bubblewrap_backend_builds_unshared_network_and_binds(self):
         backend = sbx.BubblewrapBackend()
         with tempfile.TemporaryDirectory() as tmp:
