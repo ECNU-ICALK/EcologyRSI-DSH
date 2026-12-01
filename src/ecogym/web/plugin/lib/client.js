@@ -892,10 +892,12 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       return `${episode || task.episodes?.[0] || ""}（${task.dataset}）`;
     }
     const taskName = (catalog, id) => taskShort(catalog, id).split("（")[0];
+    const HOST_SENSITIVE_SCORES = ["timeout", "fit_timeout", "crashed"];
+    const scoreUsable = (entry) => !HOST_SENSITIVE_SCORES.includes(entry?.score_status) || Boolean(entry?.score_rejudged);
     function groupScoresByTask(entries, keep = null) {
       const byTask = new Map();
       for (const entry of entries || []) {
-        if (!SCORED.includes(entry.status) || !isNum(entry.score) || (keep && !keep(entry))) continue;
+        if (!SCORED.includes(entry.status) || !scoreUsable(entry) || !isNum(entry.score) || (keep && !keep(entry))) continue;
         if (!byTask.has(entry.task)) byTask.set(entry.task, []);
         byTask.get(entry.task).push(entry.score);
       }
@@ -1342,6 +1344,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         replicate: item.context?.replicate ?? 0,
         status: item.status,
         score: item.score,
+        score_status: item.score_status,
+        score_rejudged: Boolean(item.score_rejudged),
         tokens: item.tokens,
         seconds: item.seconds,
         started_at: item.started_at,
@@ -1353,7 +1357,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     function liveRoundSummary(view, round, mine) {
       const tasks = view.suite?.train || [];
       const entries = (mine || []).map(toRoundEntry);
-      const scored = entries.filter((entry) => SCORED.includes(entry.status) && isNum(entry.score));
+      const scored = entries.filter((entry) => SCORED.includes(entry.status) && scoreUsable(entry) && isNum(entry.score));
       // Fallback per-task incumbent score from earlier finished rounds of the same incumbent digest.
       const priorIncByTask = groupScoresByTask(
         (view.rounds || []).filter((other) => other !== round && other.finished).flatMap((other) => other.episodes || []),
@@ -3381,6 +3385,12 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             finished.upstream_error || "没有一次模型调用得到回复（服务故障，不计为 Harness 的成绩）")
           : record.status === "error" ? h(Alert, { tone: "danger" }, h("b", null, "回合在本机出错（不是模型服务的问题）："),
             finished.error || "没有计分") : null,
+        scored && HOST_SENSITIVE_SCORES.includes(scored.status)
+          ? h(Alert, { tone: "warning" }, h("b", null, `裁判状态异常（${scored.status}）：`),
+            scored.rejudged
+              ? `首次裁判 ${scored.rejudged.status}，复判后确认仍未正常完成，该成绩计为程序本身表现。`
+              : "未经复判确认（可能由本机高负载导致超时或中止），不计入版本比较与均分。")
+          : null,
         scored?.errors?.length ? h(Alert, { tone: "warning" }, h("b", null, "程序在隐藏期上的错误："), scored.errors.slice(0, 3).join("；")) : null,
         h("div", { className: "eg-stats" },
           h(Stat, { label: "隐藏期总分", value: scored ? h("span", { className: toneClass(scored.score, 4) }, signed(scored.score)) : "–",
@@ -3388,6 +3398,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h(Stat, { label: "最好的本地成绩", value: Number.isFinite(best) ? signed(best) : "–", sub: isNum(record.start?.local?.score)
             ? `已接受的提交；起始程序 ${signed(record.start.local.score)}` : "本地检验期，已接受的提交" }),
           h(Stat, { label: "提交 / 检验", value: `${(record.submissions || []).length} / ${(record.evaluations || []).length}`, sub: scored?.auto ? "没有被接受的提交：按当时的程序评分"
+            : scored?.auto_ratchet ? `自动保底提升：评分用第 ${scored.n} 次本地检验`
             : scored?.start ? "评分用起始程序：没有提交通过替换条件" : scored?.n ? `评分用第 ${scored.n} 次提交` : "" }),
           h(Stat, { label: "笔记 / 问题", value: `${(record.notes || []).length} / ${(record.questions || []).length}` }),
           h(Stat, { label: "Token", value: tokens(finished.tokens), sub: finished.llm_calls ? `${finished.llm_calls} 次模型调用` : "" }),

@@ -68,7 +68,14 @@ from ..episodes.judge import PRE_LOCAL_STAGE, Limits, calibration_pre_stage, jud
 from ..episodes.mcp import Tool, ToolError
 from ..episodes.runner import Events
 from ..episodes.sandbox import Runtime, check_workers, discover_runtime, ecogym_home, scratch_root
-from ..episodes.tools import DEFAULT_LOCAL_SELECTION, SINGLE_WINDOW_SELECTION, run_audit_hook, selection_rule_text
+from ..episodes.tools import (
+    DEFAULT_LOCAL_SELECTION,
+    SINGLE_WINDOW_SELECTION,
+    instruction_warnings,
+    is_scalar_only_template_diff,
+    run_audit_hook,
+    selection_rule_text,
+)
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
 from ..evaluation.harness import Bench
 from ..evaluation.suite import adjusted_confidence, report_horizon_scores, signed_rank_critical
@@ -405,55 +412,6 @@ def bloat_warnings(staging: Path) -> list[str]:
     return found
 
 
-def _normalize_ast_constants(source: str) -> str | None:
-    """Parse Python source and replace numeric/boolean literal values so scalar-only tweaks compare identical."""
-
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        return None
-
-    class _MaskScalars(ast.NodeTransformer):
-        def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.AST:
-            if (isinstance(node.op, (ast.UAdd, ast.USub)) and isinstance(node.operand, ast.Constant)
-                    and isinstance(node.operand.value, (int, float)) and not isinstance(node.operand.value, bool)):
-                return ast.Constant(value=0)
-            return self.generic_visit(node)
-
-        def visit_Constant(self, node: ast.Constant) -> ast.AST:
-            if isinstance(node.value, (int, float, bool)):
-                return ast.Constant(value=0)
-            return node
-
-    masked = _MaskScalars().visit(tree)
-    return ast.dump(masked, include_attributes=False)
-
-
-def is_scalar_only_template_diff(baseline_template: Path, candidate_template: Path) -> bool:
-    """Return True when template Python files changed textually ONLY in numeric/boolean literal constants."""
-
-    if not baseline_template.is_dir() or not candidate_template.is_dir():
-        return False
-    base_py = {p.relative_to(baseline_template).as_posix(): p for p in baseline_template.rglob("*.py")
-               if p.is_file() and not p.is_symlink()}
-    cand_py = {p.relative_to(candidate_template).as_posix(): p for p in candidate_template.rglob("*.py")
-               if p.is_file() and not p.is_symlink()}
-    if set(base_py) != set(cand_py):
-        return False
-    changed_any = False
-    for rel, cand_path in cand_py.items():
-        old_src = _read_text(base_py[rel], 400_000)
-        new_src = _read_text(cand_path, 400_000)
-        if old_src == new_src:
-            continue
-        changed_any = True
-        old_ast = _normalize_ast_constants(old_src)
-        new_ast = _normalize_ast_constants(new_src)
-        if old_ast is None or new_ast is None or old_ast != new_ast:
-            return False
-    return changed_any
-
-
 def _trailing_stagnant_rounds(view: Mapping[str, Any]) -> int:
     """Count consecutive trailing finished rounds without an adoption."""
 
@@ -619,7 +577,8 @@ class EvolverTools:
                  others: Sequence[Bench] = (), archived: dict[str, Harness] | None = None,
                  known: dict[str, str] | None = None, workers: int = 4, method_research: str = "internal",
                  method_registry: MethodRegistry | None = None, stagnant_rounds: int = 0,
-                 dead_ends: Sequence[dict[str, Any]] = ()) -> None:
+                 dead_ends: Sequence[dict[str, Any]] = (),
+                 local_selection: str = DEFAULT_LOCAL_SELECTION) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
         A changed template runs on ``smoke``'s local check (it must finish there) and on each of ``others``
@@ -644,6 +603,7 @@ class EvolverTools:
         self._edits: dict[str, tuple[set[str], set[str]]] = {}
         self._scalar_only: dict[str, bool] = {}
         self.stagnant_rounds = max(0, int(stagnant_rounds))
+        self.local_selection = local_selection
         self.names = tuple(names)
         self.tag = tag
         self.smoke = smoke
@@ -728,7 +688,8 @@ class EvolverTools:
                  self.ask_expert),
         ]
         if self.method_research != "internal":
-            tools.append(classical_reference_tool((self.smoke, *self.others), check_open=self._open))
+            tools.append(classical_reference_tool((self.smoke, *self.others), check_open=self._open,
+                                                  extra=self._clock_hint))
             tools.append(Tool("record_method", "记录你考察的公开方法、可核验来源、取舍和本地试验依据。"
                               "direct=原方法，adapt=移植思路，skip=不采用；要归因到候选时填 candidate。",
                               {"type": "object", "required": ["source", "name", "decision", "rationale"],
@@ -752,14 +713,17 @@ class EvolverTools:
                                       "variant": {"type": "string"}}}, self.probe_method))
         return tools
 
-    def task_info(self) -> dict[str, Any]:
+    def _clock_hint(self, *, with_reminders: bool = False) -> dict[str, Any]:
         left = max(0.0, self.deadline - clock.now())
-        info = {"minutes_left": round(left / 60, 1), **self.usage(),
+        hint: dict[str, Any] = {"minutes_left": round(left / 60, 1)}
+        if with_reminders and left <= REMIND_SHARE * max(0.0, self.deadline - self.opened):
+            hint["reminders"] = self.reminders()
+        return hint
+
+    def task_info(self) -> dict[str, Any]:
+        return {**self._clock_hint(with_reminders=True), **self.usage(),
                 "candidates": {name: {"ok": item["ok"], "problems": item["problems"]} if (item := self.checks.get(name))
                                else "not checked yet" for name in self.names}}
-        if left <= REMIND_SHARE * max(0.0, self.deadline - self.opened):
-            info["reminders"] = self.reminders()
-        return info
 
     def reminders(self) -> list[str]:
         """What is still to do on each candidate, for ``task_info`` once ``REMIND_SHARE`` of the time is left: a
@@ -817,7 +781,7 @@ class EvolverTools:
                 self.bases[name] = base
             self.checks.pop(name, None)
         return {"reset": True, "name": name, "base": base, "digest": source.digest,
-                "summary": source.summary,
+                "summary": source.summary, **self._clock_hint(),
                 "message": f"candidates/{name}/ 现在是 {base} 的副本。在它上面修改；改动和比较都相对在任版本计算，"
                            f"proposals/{name}.md 里写明从哪个版本出发、为什么。"}
 
@@ -927,7 +891,10 @@ class EvolverTools:
             problems.append(f"与{same}内容相同（harness.toml 的名称和摘要不算）：比较过的版本不会再运行，"
                             "在它上面做出新的改动")
         self._edits[name] = self._edit_sets(name, staging)
-        smoke, warnings = None, bloat_warnings(staging)
+        smoke, warnings = None, [
+            *bloat_warnings(staging),
+            *instruction_warnings(staging, local_selection=self.local_selection),
+        ]
         if changes:
             warnings.extend(self.dead_end_warnings(name))
         template_changed = any(item["path"].startswith("template/") for item in changes)
@@ -1126,6 +1093,7 @@ class EvolverTools:
                     shown["status"] = "invalid"
             else:
                 shown["warnings"] = [*shown.get("warnings", []), *self.similar(name, all_edits)]
+        shown.update(self._clock_hint(with_reminders=True))
         return shown
 
     def screen_templates(self, variants: Sequence[str]) -> dict[str, Any]:
@@ -1203,7 +1171,7 @@ class EvolverTools:
         without = sorted(task for task, item in reference.items() if not isinstance(item.get("score"), float))
         return {"incumbent_mean": base, "tasks": [bench.task.id for bench in (self.smoke, *self.others)],
                 "variants": results, "left": SCREEN_TOTAL - self._screened,
-                "seconds": round(time.monotonic() - started, 1),
+                "seconds": round(time.monotonic() - started, 1), **self._clock_hint(with_reminders=True),
                 **({"incumbent_failed": without} if without else {}),
                 "note": "本地检验期比隐藏期短得多：以多个任务的平均增益、双折前滚增益（walk_forward_gain）"
                         "和更好的任务数为准，"
@@ -1327,14 +1295,14 @@ class EvolverTools:
                 result = {"source": source, "status": "select_digest" if found else "unregistered",
                           **({"matches": [item.describe() for item in found[:METHOD_RECORD_LIMIT]]} if found else {})}
                 self.method_probes.append({"source": source, "status": result["status"]})
-                return result
+                return {**result, **self._clock_hint(with_reminders=True)}
             if self.cancel is not None and self.cancel.is_set():
                 raise Cancelled("the run was cancelled")
             if (self._screened >= SCREEN_TOTAL
                     or self.deadline - clock.now() - max(self._variant_seconds, default=0.0) < SCREEN_RESERVE):
                 result = {"source": source, "status": "budget_reserved", "method": matched[0].describe()}
                 self.method_probes.append(result)
-                return result
+                return {**result, **self._clock_hint(with_reminders=True)}
             with tempfile.TemporaryDirectory(prefix="ecogym-method-", dir=scratch_root()) as scratch:
                 folder = Path(scratch)
                 template = folder / "template"
@@ -1356,7 +1324,7 @@ class EvolverTools:
                     except OSError as error:
                         raise ToolError(f"could not stage a fresh variant: {error.strerror}") from None
                     result["variant"] = variant
-            return result
+            return {**result, **self._clock_hint(with_reminders=True)}
 
     def record_method(self, source: str, name: str, decision: str, rationale: str, candidate: str = "",
                       digest: str = "") -> dict[str, Any]:
@@ -1390,7 +1358,7 @@ class EvolverTools:
                 raise ToolError(f"at most {METHOD_RECORD_LIMIT} method records per review")
             self.method_records.append(item)
         ignored = {"note": "未配置 probe_method，已自动忽略非哈希 digest 参数"} if ignored_digest else {}
-        return {"recorded": True, **ignored}
+        return {"recorded": True, **self._clock_hint(), **ignored}
 
     def note(self, kind: str, text: str) -> dict[str, Any]:
         self._open()
@@ -1398,13 +1366,13 @@ class EvolverTools:
             raise ToolError(f"kind must be one of {NOTE_KINDS}")
         self.event("evolver_note", {"generation": self.generation, "kind": kind, "text": str(text)[:4000],
                                     "at_unix": time.time()})
-        return {"recorded": True}
+        return {"recorded": True, **self._clock_hint(with_reminders=True)}
 
     def ask_expert(self, question: str, context: str = "") -> dict[str, Any]:
         self._open()
         self.event("expert_question", {"generation": self.generation, "question": str(question)[:4000],
                                        "context": str(context)[:4000], "at_unix": time.time()})
-        return {"recorded": True, "message": "已转给专家；不会立即回答，请继续工作。"}
+        return {"recorded": True, **self._clock_hint(), "message": "已转给专家；不会立即回答，请继续工作。"}
 
     def collect(self) -> list[dict[str, Any]]:
         """The host's own final check of every candidate (after the session); valid ones are stored."""
@@ -1859,7 +1827,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          generation=generation, cancel=cancel, pinned=model is not None, archived=archived,
                          known=known, workers=workers,
                          method_research=method_research, method_registry=method_registry,
-                         stagnant_rounds=_trailing_stagnant_rounds(view), dead_ends=failed)
+                         stagnant_rounds=_trailing_stagnant_rounds(view), dead_ends=failed,
+                         local_selection=local_selection)
     if seed_base_label:
         for candidate in names:
             tools.bases[candidate] = seed_base_label
@@ -1935,4 +1904,5 @@ def _names(view: dict[str, Any], incumbent: Harness) -> dict[str, str]:
 __all__ = ["HARD_OVERLAP_EDITS", "METHOD_RESEARCH_MODES", "NAMES", "EvolverSettings", "EvolverTools",
            "archive_readme", "archive_versions", "bloat_warnings", "brief", "copy_tree", "dead_ends",
            "edit_lines", "edit_overlap", "evolver_follow_up", "forbidden_terms", "hook_problems",
-           "is_scalar_only_template_diff", "known_versions", "patch_lines", "placeholder_proposal", "run_evolver"]
+           "instruction_warnings", "is_scalar_only_template_diff", "known_versions", "patch_lines",
+           "placeholder_proposal", "run_evolver"]

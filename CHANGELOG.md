@@ -34,7 +34,14 @@
 - **面板**：快速通道的一代在回合格子上方说明没有智能体回合，模板成绩的格子不能点开；`pareto_improvement` 有对应的说明；选代内接力时，评审分钟数不够每段 15 分钟就自动加到够；同一件事统一叫“快速通道”。插件的 `package.json` 版本改为 0.6.0。命令行开始运行时写出实际的接力段数和评审会话数。
 - **删掉不用的代码**：`evolver.py` 里指向 `discovery.py` 的别名（`_should_discover_methods` 等 7 个）和 `_report_horizons`、`loop._model_key`、`sandbox.backend_name`、`select_finalists` 的 `min_delta` 与 `skip_if_all_worse` 参数，以及未用的导入（`json`、4 个调查常量、`PROBE_EVERY`）。`ruff` 从 53 处问题到 0。
 - 本版本也包含 0.5.0 之后没发布的三次提交：代内小批接力、模板快轨、首重复剪枝、SSE 广播与缓存（`a68c287`）；零 LLM 分诊 `triage.md`、可进化的提交审计与救援钩子、DGM 父本权重（`97a6d52`）；内循环踏脚石池、Ladder 门槛、新颖性拒绝、接力余量排名与 AIMD 限流（`0c891d6`）。
-- 测量身份包含 `loop.py`、`evolver.py`、`evolver.md` 和各层代码，在一代中途换成 0.6.0 会让这一代重跑，所以在两代之间部署。`make test`（256 个；设好 `ECOGYM_DATA_ROOT` 时全部运行，否则 21 个因缺数据跳过）、`ruff check src tests`、两个面板脚本的语法检查和 `uv lock --check --offline` 通过。原因和数据见 `docs/evolution.md` 第 29 节。
+- **2026-12-01 回合级审阅后续修复**（依据 `reports/episode-review-2026-12-01/README.md` 甄别出的非 API 外部故障类真问题与卡顿记账缺陷）：
+  - **裁判负载异常自动复判与伪分拦截**（`episodes/judge.py`、`history.py`、`evolution/loop.py`、`verify.py`、`evidence.py`、`relay.py`、`ensemble.py`、`web/plugin/lib/client.js`）：新增 `judge_steady`（遇到 `timeout`/`fit_timeout`/`crashed` 自动复判一次并记录 `rejudged`）与 `score_usable`；全链路过滤未经复判确认的裁判异常，避免单次高负载超时伪分（如 `evo:173a8ea6a062` 将 +0.224 拉低到 +0.098）污染版本比较、证据总览、接力排序、集成预报与封存验证；同步修复 `verify._seal` 调用 `judge_steady`；`episode_summary` 并列展示隐藏期与本地逐格技能。
+  - **在途与排队调用纳入卡顿统计**（`episodes/gateway.py`）：新增下游断连检测（`_client_disconnected`）让排队调用及时退出；因会话结束被取消的排队等待（`aborted_in_queue`）与首字节前/静默中断的在途调用以有界区间并集计入 `stalled_seconds()`；流写入中途断开不再误标 `aborted_by_close`，修复如 `ep:35ac72847a97`（实卡 55%、账本只记 25%）逃过 `infra_failed` 的问题。
+  - **全工具返回真实剩余时间与续跑/保底修复**（`episodes/tools.py`、`classical.py`、`runner.py`、`workspace.py`、`evolution/evolver.py`）：内循环和评审的全部工具调用均返回 `minutes_left`（评审后期自动附带 `reminders`）；Auto-Ratchet 在 `finished` 与 `timeout` 会话统一生效，保护朴素模板起步已过门槛却忘 `submit` 的回合；移除救援提示中鼓励未过门槛也 `submit` 的表述；续跑改按非缓存检验 `fresh_evaluations` 计数且不再要求重读 `TASK.md`。
+  - **消除 macOS 沙箱环境摩擦**（`episodes/agent.py`）：`install_shims()` 在会话 `PATH` 末尾按需补齐系统缺失的 `timeout`/`md5sum`/`nproc` 垫片；`session_env()` 自动将 `work/submission` 加入 `PYTHONPATH` 消除切换目录后的 `No module named predictor/ecotk`。
+  - **Harness 规则矛盾检测与种子修复**（`episodes/tools.py`、`workspace.py`、`evolution/evolver.py`、`evidence.py`、`evolver.md`、`harness/seed/`）：`builtin_submission_audit` 增加单窗逐格置零与强模板纯标量微调告警；新增 `instruction_warnings()` 在 `check_candidate` 与 `triage.md` 提醒过时评分规则、空跑基线要求与逐格置零；修正种子技能 `forecast-experiments/SKILL.md`、种子 `instructions.md` 与 `data/profile.md`（去除“最弱格优先攻克”误导）。
+  - **自动快速通道覆盖第 0 代与接力阶段**（`evolution/loop.py`）：`_recent_template_keep_rate()` 不再跳过第 0 代基线，并在顶层回合为空或走快通时回退读取 `relay_stages`；`auto_relay_fast` 正确遵循 `config.auto_fast_track`。
+- 测量身份包含 `loop.py`、`evolver.py`、`evolver.md` 和各层代码，在一代中途换成 0.6.0 会让这一代重跑，所以在两代之间部署。`make test`（269 个；设好 `ECOGYM_DATA_ROOT` 时全部运行，否则 21 个因缺数据跳过）、`ruff check src tests`、两个面板脚本的语法检查和 `uv lock --check --offline` 通过。原因和数据见 `docs/evolution.md` 第 29 节。
 
 ## ecogym 0.5.0 — 双折因果前滚选拔、回合内同摘要缓存、分时距归因与停滞期方法调研
 

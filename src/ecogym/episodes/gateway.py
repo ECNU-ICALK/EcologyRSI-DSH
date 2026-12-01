@@ -38,6 +38,7 @@ import contextlib
 import http.client
 import json
 import os
+import select
 import socket
 import ssl
 import sys
@@ -346,6 +347,20 @@ def _abort(connection: Any) -> None:
             sock.shutdown(socket.SHUT_RDWR)
 
 
+def _client_disconnected(sock: Any) -> bool:
+    """Non-blocking check for whether the downstream HTTP client (DSH) already closed its socket."""
+
+    if sock is None:
+        return False
+    try:
+        readable, _, _ = select.select([sock], [], [], 0.0)
+        if not readable:
+            return False
+        return sock.recv(1, socket.MSG_PEEK) == b""
+    except (OSError, ValueError):
+        return False
+
+
 class _QuietServer(ThreadingHTTPServer):
     """Dropped connections are normal when a session is torn down; don't dump their tracebacks."""
 
@@ -497,6 +512,8 @@ class Gateway:
         self.refused = 0
         self.last_failure = ""  # status and provider message of the latest failed call, for the session record
         self._outcomes: list[tuple[float, bool]] = []  # (awake start, answered) for chronological stall accounting
+        # bounded awake intervals [start, end] spent queued or waiting unanswered when a call was cut off at close
+        self._stalled_spans: list[tuple[float, float]] = []
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._log_stream: Any = None
@@ -630,24 +647,44 @@ class Gateway:
             return bool(self._outcomes) and not max(self._outcomes)[1]
 
     def stalled_seconds(self, until: float | None = None) -> float:
-        """Awake seconds the session waited on failed model calls: from the first of a run of consecutive failed
-        calls to the start of the next answered one, or to ``until`` (default now) if the run has not ended."""
+        """Awake seconds the session waited on failed model calls: union of runs of consecutive failed calls (from
+        the first to the start of the next answered one, or to ``until`` if the run has not ended) and bounded
+        waits of calls cut off while queued or still waiting for a reply when the session closed."""
 
         with self._lock:
             ordered = sorted(self._outcomes)
-        stalled = 0.0
+            spans = list(self._stalled_spans)
+        end = clock.now() if until is None else until
+        intervals: list[tuple[float, float]] = []
         failing_since: float | None = None
         for began, answered in ordered:
             if answered:
                 if failing_since is not None:
-                    stalled += max(0.0, began - failing_since)
+                    if began > failing_since:
+                        intervals.append((failing_since, began))
                     failing_since = None
             elif failing_since is None:
                 failing_since = began
-        if failing_since is not None:
-            end = clock.now() if until is None else until
-            stalled += max(0.0, end - failing_since)
-        return stalled
+        if failing_since is not None and end > failing_since:
+            intervals.append((failing_since, end))
+        for start, stop in spans:
+            clamped = min(stop, end) if until is not None else stop
+            if clamped > start:
+                intervals.append((start, clamped))
+        if not intervals:
+            return 0.0
+        intervals.sort()
+        total = 0.0
+        cur_start, cur_end = intervals[0]
+        for start, stop in intervals[1:]:
+            if start <= cur_end:
+                if stop > cur_end:
+                    cur_end = stop
+            else:
+                total += cur_end - cur_start
+                cur_start, cur_end = start, stop
+        total += cur_end - cur_start
+        return total
 
     def refusal(self) -> str | None:
         if self.deadline is not None and clock.now() > self.deadline:  # awake time: a sleep spends no budget
@@ -678,8 +715,8 @@ class Gateway:
             return connection
         return http.client.HTTPSConnection(host, port, timeout=self.connect_timeout, context=context)
 
-    def record(self, entry: dict[str, Any], *, started: float | None = None) -> None:
-        """Count and log one call; ``started`` is its start on the awake clock (default: now)."""
+    def record(self, entry: dict[str, Any], *, started: float | None = None, ended: float | None = None) -> None:
+        """Count and log one call; ``started`` and ``ended`` are on the awake clock (default: now)."""
 
         began = clock.now() if started is None else started
         with self._lock:
@@ -699,9 +736,31 @@ class Gateway:
             if entry.get("status") == 200 and "error" not in entry and ("reply" in entry or "response" in entry):
                 self.answered += 1
                 self._outcomes.append((began, True))
-            elif entry.get("aborted_by_close"):
-                # Interrupted because the session itself closed/timed out: not a provider outage.
+            elif entry.get("aborted_in_queue"):
+                # Session ended while this call waited behind the upstream concurrency limiter: count the exact
+                # bounded wait it actually spent without flipping ``failing`` into the future.
                 self.failed += 1
+                waited = float(entry.get("queued_seconds") or entry.get("seconds") or 0.0)
+                stop = ended if ended is not None else (began + waited)
+                if stop > began:
+                    self._stalled_spans.append((began, stop))
+            elif entry.get("aborted_by_close"):
+                # Interrupted because the session itself closed/timed out: does not flip ``failing`` or extrapolate
+                # past session end, but time already spent queued, waiting without a first byte, or stalled silent
+                # before close still counts as bounded stall (35ac72847a97 lost 6 min of in-flight stall otherwise).
+                self.failed += 1
+                queued = float(entry.get("queued_seconds") or 0.0)
+                elapsed = float(entry.get("seconds") or 0.0)
+                stop = ended if ended is not None else (began + elapsed)
+                if "first_byte_seconds" not in entry and stop > began:
+                    self._stalled_spans.append((began, stop))
+                else:
+                    if queued > 0.0:
+                        q_end = min(stop, began + queued) if stop > began else began + queued
+                        self._stalled_spans.append((began, q_end))
+                    idle = float(entry.get("stream_idle_seconds") or 0.0)
+                    if idle >= 15.0 and stop > began:
+                        self._stalled_spans.append((max(began, stop - idle), stop))
             else:
                 self.failed += 1
                 self._outcomes.append((began, False))
@@ -807,10 +866,26 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
             pool_key = gateway.pool_key(upstream)
             limiter = _limiter_for(pool_key)
             acquired = limiter.acquire(
-                lambda: gateway._closed or (gateway.deadline is not None and clock.now() > gateway.deadline)
+                lambda: (gateway._closed
+                         or (gateway.deadline is not None and clock.now() > gateway.deadline)
+                         or _client_disconnected(self.connection))
             )
             if not acquired:
-                self._json(429, "session quota exhausted: the session ended while waiting for an upstream slot")
+                waited = round(time.monotonic() - started, 3)
+                ended_awake = clock.now()
+                deadline_hit = gateway.deadline is not None and ended_awake > gateway.deadline
+                client_left = _client_disconnected(self.connection) and not gateway._closed and not deadline_hit
+                entry["queued_seconds"] = waited
+                entry["seconds"] = waited
+                if client_left:
+                    entry["error"] = "client disconnected while waiting for an upstream slot"
+                else:
+                    entry["status"] = 429
+                    entry["error"] = "session ended while waiting for an upstream slot"
+                    entry["aborted_in_queue"] = True
+                    with contextlib.suppress(OSError):
+                        self._json(429, "session quota exhausted: the session ended while waiting for an upstream slot")
+                gateway.record(entry, started=awake, ended=ended_awake)
                 return
             # The wait for a slot is this host's queue, not the provider's time. Counted against ``call_timeout``,
             # it cut off calls at their first chunk: in evo:173a8ea6a062 generation 0, 39 calls were aborted as
@@ -822,7 +897,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
             entry["queued_seconds"] = round(upstream_started - started, 3)
             connection: http.client.HTTPConnection | None = None
             reused = False
-            writing_downstream = False
+            last_chunk_at: float | None = None
             try:
                 connection, reused = gateway._pool.acquire(pool_key, lambda: gateway.connection(upstream))
                 response: http.client.HTTPResponse | None = None
@@ -870,6 +945,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         entry["first_byte_seconds"] = round(time.monotonic() - upstream_started, 3)
                         if connection.sock is not None:
                             connection.sock.settimeout(gateway.stream_timeout)
+                    last_chunk_at = time.monotonic()
                     if len(captured) < CAPTURE_LIMIT:
                         captured.extend(chunk[: CAPTURE_LIMIT - len(captured)])
                     if breaker is not None:
@@ -886,10 +962,8 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                                     b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n'
                                     b"data: [DONE]\n\n"
                                 )
-                                writing_downstream = True
                                 self.wfile.write(f"{len(stop_evt):X}\r\n".encode() + stop_evt + b"\r\n")
                                 self.wfile.flush()
-                                writing_downstream = False
                                 with contextlib.suppress(Exception):
                                     connection.close()
                                 connection = None
@@ -897,14 +971,10 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                             raise _StreamAbortedError(loop_reason)
                     if gateway.call_timeout > 0 and time.monotonic() - upstream_started > gateway.call_timeout:
                         raise _StreamAbortedError(f"single LLM call exceeded {gateway.call_timeout:.0f}s")
-                    writing_downstream = True
                     self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
                     self.wfile.flush()
-                    writing_downstream = False
-                writing_downstream = True
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
-                writing_downstream = False
                 keep_alive = (
                     connection is not None
                     and not gateway._closed
@@ -921,8 +991,12 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 entry["error"] = f"{type(error).__name__}: {error}"
                 deadline_hit = gateway.deadline is not None and clock.now() >= gateway.deadline
                 client_gone = isinstance(error, (BrokenPipeError, ConnectionResetError))
-                if gateway._closed or (client_gone and (writing_downstream or deadline_hit)):
+                if gateway._closed or (client_gone and deadline_hit):
                     entry["aborted_by_close"] = True
+                    if last_chunk_at is not None:
+                        idle = round(time.monotonic() - last_chunk_at, 3)
+                        if idle >= 15.0:
+                            entry["stream_idle_seconds"] = idle
                 if "status" not in entry:
                     with contextlib.suppress(OSError):
                         self._json(502, f"upstream failed: {type(error).__name__}")
@@ -951,7 +1025,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 elif text:
                     entry["response"] = text[:RAW_LOG_LIMIT]
                 entry["seconds"] = round(time.monotonic() - started, 3)
-                gateway.record(entry, started=awake)
+                gateway.record(entry, started=awake, ended=clock.now())
 
     return Handler
 

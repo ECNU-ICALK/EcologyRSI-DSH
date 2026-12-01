@@ -19,15 +19,17 @@ the latest accepted submission the session itself saw.
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -392,12 +394,154 @@ _HOOK_RUNNER = (
 )
 
 
+def _normalize_ast_constants(source: str) -> str | None:
+    """Parse Python source and replace numeric/boolean literal values so scalar-only tweaks compare identical."""
+
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+
+    class _MaskScalars(ast.NodeTransformer):
+        def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.AST:
+            if (isinstance(node.op, (ast.UAdd, ast.USub)) and isinstance(node.operand, ast.Constant)
+                    and isinstance(node.operand.value, (int, float)) and not isinstance(node.operand.value, bool)):
+                return ast.Constant(value=0)
+            return self.generic_visit(node)
+
+        def visit_Constant(self, node: ast.Constant) -> ast.AST:
+            if isinstance(node.value, (int, float, bool)):
+                return ast.Constant(value=0)
+            return node
+
+    masked = _MaskScalars().visit(tree)
+    return ast.dump(masked, include_attributes=False)
+
+
+def is_scalar_only_template_diff(baseline_template: Path, candidate_template: Path) -> bool:
+    """Return True when template Python files changed textually ONLY in numeric/boolean literal constants."""
+
+    if not baseline_template.is_dir() or not candidate_template.is_dir():
+        return False
+    base_py = {p.relative_to(baseline_template).as_posix(): p for p in baseline_template.rglob("*.py")
+               if p.is_file() and not p.is_symlink()}
+    cand_py = {p.relative_to(candidate_template).as_posix(): p for p in candidate_template.rglob("*.py")
+               if p.is_file() and not p.is_symlink()}
+    if set(base_py) != set(cand_py):
+        return False
+    changed_any = False
+    for rel, cand_path in cand_py.items():
+        try:
+            old_src = base_py[rel].read_text(encoding="utf-8", errors="replace")[:400_000]
+            new_src = cand_path.read_text(encoding="utf-8", errors="replace")[:400_000]
+        except OSError:
+            return False
+        if old_src == new_src:
+            continue
+        changed_any = True
+        old_ast = _normalize_ast_constants(old_src)
+        new_ast = _normalize_ast_constants(new_src)
+        if old_ast is None or new_ast is None or old_ast != new_ast:
+            return False
+    return changed_any
+
+
+_FALSE_ZERO_RULE = re.compile(
+    r"(没有提交|未提交|不提交).{0,12}(记为\s*0|计为\s*0|得\s*0\s*分|成绩为\s*0)"
+    r"|(no submission|unsubmitted).{0,24}(score[sd]?\s*(as\s*)?0|zero)",
+    re.IGNORECASE,
+)
+_LAST_SUBMIT_RULE = re.compile(
+    r"(只有.{0,12})?(最后一次|最终一次)(已接受|被接受|有效)?的?提交.{0,14}(才会被|会被|用于|作为)?(评分|计分|为准)"
+    r"|only\s+the\s+last\s+accepted\s+submission.{0,24}(score[sd]?|count[sd]?)",
+    re.IGNORECASE,
+)
+_BASELINE_EVAL_SUBMIT = re.compile(
+    r"(任何建模之前|开始建模前|先让朴素基线|先调用\s*`?evaluate_local`?).{0,40}"
+    r"(?:evaluate_local.{0,30})?(?:并|再|然后)\s*`?submit`?\s*(?:一次)?",
+    re.IGNORECASE,
+)
+_CELL_ZERO_RULE = re.compile(
+    r"(?:逐格置零|按格置零|把该格(?:修正|残差)?置零|单格(?:修正|残差)?置零"
+    r"|将负格(?:修正|残差)?置零|改为纯基线[（(]最稳[）)])",
+    re.IGNORECASE,
+)
+_NEGATED_HINT = (
+    "不再", "不是", "并非", "切勿", "不要", "禁止", "避免", "慎用", "切忌", "反模式", "误称", "旧规则", "过时",
+)
+_NO_START_GUARD = (
+    "无起始模板", "没有起始程序", "没有有效起始", "起始程序缺失", "起始程序无效", "无有效起始", "without a starting",
+)
+
+
+def instruction_warnings(staging: Path, *, local_selection: str = DEFAULT_LOCAL_SELECTION) -> list[str]:
+    """Non-blocking warnings when harness prose/skills/lessons contradict active host rules or push harmful idioms."""
+
+    targets: list[tuple[str, Path]] = [
+        ("instructions.md", staging / "instructions.md"),
+        ("memory/lessons.md", staging / "memory" / "lessons.md"),
+    ]
+    skills_dir = staging / "skills"
+    if skills_dir.is_dir():
+        for skill_md in sorted(skills_dir.glob("*/SKILL.md")):
+            if skill_md.is_file() and not skill_md.is_symlink():
+                targets.append((skill_md.relative_to(staging).as_posix(), skill_md))
+
+    warnings: list[str] = []
+    for rel, path in targets:
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")[:200_000]
+        except OSError:
+            continue
+        lines = text.splitlines()
+        if local_selection != SINGLE_WINDOW_SELECTION and any(
+            _LAST_SUBMIT_RULE.search(line) and not any(g in line for g in _NEGATED_HINT)
+            for line in lines
+        ):
+            warnings.append(
+                f"{rel} 含过时评分规则（误称“最后一次已接受提交才评分”）：当前运行使用 `{local_selection}`，"
+                "过门槛后自动取最优候选、未过门槛则沿用起始模板，请删除或更新该条说明以免误导智能体。"
+            )
+        if any(
+            _BASELINE_EVAL_SUBMIT.search(line)
+            and not any(g in line for g in (*_NEGATED_HINT, *_NO_START_GUARD, "scored_now"))
+            for line in lines
+        ):
+            warnings.append(
+                f"{rel} 要求建模前先对基线调用 evaluate_local 并 submit：宿主已预置起始模板基准"
+                "（data/start_eval.json 与 data/profile.md），无条件空跑会与 TASK.md 冲突并浪费步骤。"
+            )
+        if any(
+            _CELL_ZERO_RULE.search(line)
+            and not any(g in line for g in (*_NEGATED_HINT, "风险", "负收益", "过拟合", "退化", "陷阱", "有害"))
+            for line in lines
+        ):
+            warnings.append(
+                f"{rel} 建议“逐格置零/单格残差置零”：单窗本地负格在更长隐藏期往往有显著正技能，"
+                "历史回合中逐格置零曾导致严重隐藏期负收益，请删除该条经验或改为跨窗稳健收缩。"
+            )
+        if any(
+            _FALSE_ZERO_RULE.search(line)
+            and not any(g in line for g in (*_NEGATED_HINT, *_NO_START_GUARD))
+            for line in lines
+        ):
+            warnings.append(
+                f"{rel} 误称“未提交记为 0 分”：存在有效起始模板时未替换会沿用起始模板计分，请补充前提条件。"
+            )
+    return warnings
+
+
 def builtin_submission_audit(
     summary: dict[str, Any],
     selection: dict[str, Any],
     *,
     start_digest: str | None = None,
     digest: str | None = None,
+    start_cells: Mapping[str, Any] | None = None,
+    start_score: float | None = None,
+    scalar_only: bool = False,
 ) -> list[str]:
     """Deterministic local-check warnings surfaced directly to the inner agent on evaluate_local/submit."""
 
@@ -411,6 +555,20 @@ def builtin_submission_audit(
         cells = summary.get("cells") or {}
         if cells and all(abs(float(item.get("skill") or 0.0)) < 1e-4 for item in cells.values()):
             warnings.append("全部计分格技能接近 0（与朴素基线无差），请检查残差方向或模型预测是否生效。")
+        elif cells and isinstance(start_cells, Mapping):
+            zeroed = []
+            for cell_key, item in cells.items():
+                cand_skill = item.get("skill") if isinstance(item, Mapping) else None
+                base_item = start_cells.get(cell_key)
+                base_skill = base_item.get("skill") if isinstance(base_item, Mapping) else None
+                if (isinstance(cand_skill, (int, float)) and isinstance(base_skill, (int, float))
+                        and abs(float(cand_skill)) < 1e-4 and abs(float(base_skill)) >= 0.03):
+                    zeroed.append(f"{cell_key}（模板 {float(base_skill):+.3f}→0）")
+            if zeroed:
+                warnings.append(
+                    f"检测到计分格退化为接近 0（朴素基线）：{'、'.join(zeroed[:4])}。"
+                    "在单窗本地检验上将残差置零或大幅收缩，在更长隐藏期常导致显著负收益，切勿仅凭单窗置零。"
+                )
     else:
         errs = [str(e) for e in (summary.get("errors") or ())]
         err_blob = " ".join(errs) + " " + str(summary.get("stderr_tail") or "")
@@ -420,6 +578,11 @@ def builtin_submission_audit(
         if "KeyError:" in err_blob:
             warnings.append("检测到 KeyError：请勿硬编码特定任务的列名，"
                             "应通过 spec['targets'] 或 data/columns.csv 的 role 动态发现输入列。")
+    if scalar_only and isinstance(start_score, (int, float)) and float(start_score) >= 0.10:
+        warnings.append(
+            "检测到当前改动仅微调数值常数（AST 结构未变）：在强模板上反复在本地单窗扫描标量系数极易过拟合近期窗口，"
+            "建议优先引入新特征、跨目标因果项或异构模型结构。"
+        )
     uq_h = selection.get("uq_horizons") or {}
     bad_h = [(k, float(v)) for k, v in uq_h.items() if isinstance(v, (int, float)) and float(v) < -0.03]
     if bad_h:
@@ -544,6 +707,7 @@ class EpisodeTools:
             self._local_cache[(start["digest"], LOCAL_STAGE)] = (start["report"], start["evaluation"])
         self.submissions: list[dict[str, Any]] = []
         self.evaluations = 0
+        self.fresh_evaluations = 0  # non-cached evaluate_local calls (so cached re-checks do not trigger follow-ups)
         self._unique_eval_digests: set[str] = set()
         self._best_passing_eval: dict[str, Any] | None = None
         self.notes: list[dict[str, Any]] = []
@@ -577,7 +741,8 @@ class EpisodeTools:
         return [
             Tool("task_info", "剩余时间与 token、已提交的版本、最好的本地成绩。",
                  {"type": "object", "properties": {}}, self.task_info),
-            classical_reference_tool((self.bench,), check_open=self._open),
+            classical_reference_tool((self.bench,), check_open=self._open,
+                                     extra=lambda: {"minutes_left": self._minutes_left()}),
             Tool("evaluate_local",
                  "按裁判协议在本地检验期上运行当前的 submission/ 目录（快照），返回总分、95% 区间、逐格技能、覆盖率、"
                  "替换条件、用时和错误信息。不会提交。",
@@ -782,6 +947,9 @@ class EpisodeTools:
             return f"起始程序（本地 {self.start['local']['score']:+.4f}）"
         return "还没有被接受的提交"
 
+    def _minutes_left(self) -> float:
+        return round(max(0.0, self.deadline - clock.now()) / 60, 1)
+
     def _pacing_notice(self) -> str | None:
         """Budget-rescue nudge (Self-HPO pattern) when time is running low with no qualifying submission."""
 
@@ -806,19 +974,32 @@ class EpisodeTools:
         if has_valid_start:
             return (
                 f"[预算告急救援 · 剩 {left / 60:.1f} 分钟] 尚无通过替换条件的合格提交（当前自动保底使用起始模板，"
-                "不会记 0 分）。"
-                "请立即停止开放式探索：若当前改动已通过或接近替换门槛请立刻 evaluate_local + submit；"
-                "若改动幅度较小但多窗稳定为正，可 submit 记录该思路（供后续代际提取）并整理最终回复。"
+                "不会记 0 分）。请立即停止开放式探索：若工作区有尚未检验的潜力改动，先调一次 evaluate_local 确认，"
+                "仅当 local_selection.passed 为 true 时立即 submit 锁定（复用缓存、零额外耗时）；"
+                "未过替换门槛切勿额外调用 submit，直接用 note 记录关键多窗结果与死路"
+                "（evaluate_local 快照已自动归档供提取），"
+                "并立即写出中文最终回复。"
             )
         return (
             f"[预算告急救援 · 剩 {left / 60:.1f} 分钟] 尚无合格提交且无有效起始模板保底！"
-            "请立即停止开放式探索，保留当前本地表现最稳的改动，调用 evaluate_local 确认覆盖率与增益后立刻 submit 锁定。"
+            "请立即停止开放式探索，保留当前本地表现最稳的改动，调用 evaluate_local 确认覆盖率与增益后立刻 submit 锁定，"
+            "再用 note 记录要点并写出中文最终回复。"
         )
 
     def _audit_submission(self, program: Path, digest: str, summary: dict[str, Any],
                           selection: dict[str, Any]) -> tuple[list[str], str | None]:
         start_digest = self.start.get("digest") if self.start else None
-        warnings = builtin_submission_audit(summary, selection, start_digest=start_digest, digest=digest)
+        start_local = (self.start.get("local") or {}) if self.start else {}
+        start_program = self.start.get("program") if self.start else None
+        scalar_only = bool(
+            start_program and digest and digest != start_digest
+            and is_scalar_only_template_diff(Path(start_program), program)
+        )
+        warnings = builtin_submission_audit(
+            summary, selection, start_digest=start_digest, digest=digest,
+            start_cells=start_local.get("cells"), start_score=start_local.get("score"),
+            scalar_only=scalar_only,
+        )
         hook = self.root / "harness" / "hooks" / "audit_submission.py"
         hook_error: str | None = None
         if hook.is_file() and not hook.is_symlink():
@@ -843,7 +1024,7 @@ class EpisodeTools:
         rescue = self._pacing_notice()
         unique_evals = len(self._unique_eval_digests)
         return {
-            "minutes_left": round(max(0.0, self.deadline - clock.now()) / 60, 1),
+            "minutes_left": self._minutes_left(),
             **self.usage(),
             "local_evaluations": self.evaluations,
             "unique_evaluations": unique_evals,
@@ -864,6 +1045,8 @@ class EpisodeTools:
         with self._lock:
             self._open()
             self.evaluations += 1
+            if not selection.get("reused_local"):
+                self.fresh_evaluations += 1
             if accepted and selection.get("passed"):
                 cand = {
                     "n": number,
@@ -891,7 +1074,7 @@ class EpisodeTools:
                                          "local_selection": selection,
                                          **({"audit_warnings": audit_warnings} if audit_warnings else {}),
                                          **({"hook_error": hook_error} if hook_error else {})})
-        return {"digest": digest[:12], "local_selection": selection, **summary,
+        return {"digest": digest[:12], "minutes_left": self._minutes_left(), "local_selection": selection, **summary,
                 **({"audit_warnings": audit_warnings} if audit_warnings else {}),
                 **({"budget_rescue": rescue} if rescue else {})}
 
@@ -938,8 +1121,8 @@ class EpisodeTools:
                 detail = (f"：双折平均增益 {selection['walk_forward_delta']:+.4f}，"
                           f"至少需要 {eff_mean_margin:g}")
             verdict = f"已接受，未达到本地替换条件{detail}。现在评分用{self.scored_text()}。{caution}"
-        return {"n": number, "digest": digest[:12], "accepted": accepted, "replaces_start": replaces,
-                "verdict": verdict, "local_selection": selection, **summary,
+        return {"n": number, "digest": digest[:12], "minutes_left": self._minutes_left(), "accepted": accepted,
+                "replaces_start": replaces, "verdict": verdict, "local_selection": selection, **summary,
                 **({"audit_warnings": audit_warnings} if audit_warnings else {}),
                 **({"budget_rescue": rescue} if rescue else {})}
 
@@ -968,13 +1151,16 @@ class EpisodeTools:
                   "at": time.time()}
         self._record(self.notes, record)
         self.event("episode_note", record)
-        return {"recorded": len(self.notes)}
+        rescue = self._pacing_notice()
+        return {"recorded": len(self.notes), "minutes_left": self._minutes_left(),
+                **({"budget_rescue": rescue} if rescue else {})}
 
     def ask_expert(self, question: str, context: str = "") -> dict[str, Any]:
         record = {"question": str(question)[:4000], "context": str(context)[:4000], "at": time.time()}
         self._record(self.questions, record)
         self.event("expert_question", record)
-        return {"recorded": True, "message": "已转给专家；不会立即回答，请继续工作。"}
+        return {"recorded": True, "minutes_left": self._minutes_left(),
+                "message": "已转给专家；不会立即回答，请继续工作。"}
 
 
 __all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "HEADROOM_MARGIN_SCALE", "LADDER_FREE_EVALS",
@@ -982,5 +1168,6 @@ __all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "HEADROOM_MARGIN_S
            "REPLACE_MARGIN", "ROLLING_SELECTION", "SINGLE_WINDOW_SELECTION", "WALK_FORWARD_HORIZON_CAP",
            "WALK_FORWARD_MEAN_MARGIN", "WALK_FORWARD_PRE_FLOOR", "WALK_FORWARD_SELECTION",
            "WALK_FORWARD_WINDOW_LOSS_CAP", "EpisodeTools", "StartCache", "builtin_submission_audit",
-           "effective_replace_margin", "horizon_objectives", "rolling_selection", "run_audit_hook",
-           "selection_rule_text", "snapshot", "starting_program", "walk_forward_selection"]
+           "effective_replace_margin", "horizon_objectives", "instruction_warnings",
+           "is_scalar_only_template_diff", "rolling_selection",
+           "run_audit_hook", "selection_rule_text", "snapshot", "starting_program", "walk_forward_selection"]

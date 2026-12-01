@@ -72,6 +72,7 @@ def summary(record: dict[str, Any]) -> dict[str, Any]:
         "harness": record.get("harness") or {}, "model": record.get("model"), "context": record["context"],
         "minutes": record.get("minutes"),
         "score": scored.get("score"), "interval": scored.get("interval"), "best_local": best,
+        "score_status": scored.get("status"), "score_rejudged": bool(scored.get("rejudged")),
         "submissions": len(record["submissions"]), "evaluations": len(record["evaluations"]),
         "notes": len(record["notes"]), "questions": len(record["questions"]),
         "seconds": finished.get("seconds"), "tokens": finished.get("tokens"),

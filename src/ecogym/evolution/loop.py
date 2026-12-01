@@ -88,9 +88,11 @@ from ..episodes.judge import (
     calibration_pre_stage,
     file_digest,
     judge_program,
+    judge_steady,
     load_predictions,
     reference_scores,
     save_predictions,
+    score_usable,
 )
 from ..episodes.mcp import ToolError
 from ..episodes.runner import STALL_SHARE, EpisodeConfig, run_episode
@@ -268,13 +270,21 @@ def _slot(entry: dict[str, Any]) -> tuple[str, str, str | None, str, int]:
 
 
 def usable(entry: dict[str, Any]) -> bool:
-    return entry.get("status") in SCORED_STATUSES and bool(entry.get("predictions"))
+    """An episode whose score measures its harness: the agent ran, its forecasts are stored, and its scored program
+    was judged to the end. A judging that ended as the machine's load can make it end (``HOST_SENSITIVE``) counts
+    only once a second judging confirmed it (``judge_steady``). Counted, 3 timed-out judgings of unchanged start
+    templates entered evo:173a8ea6a062's comparisons, and its evolvers read the incumbent's mean as +0.098 where
+    its template scores about +0.224."""
+
+    if entry.get("status") not in SCORED_STATUSES or not entry.get("predictions"):
+        return False
+    return score_usable(entry.get("score_status"), entry.get("score_rejudged"))
 
 
 def _scored_program(scored: dict[str, Any]) -> dict[str, Any]:
     return {"program_digest": scored.get("digest"), "scored_start": bool(scored.get("start")),
             "score_stage": scored.get("stage"), "judge_protocol": scored.get("judge_protocol"),
-            "score_status": scored.get("status")}
+            "score_status": scored.get("status"), "score_rejudged": bool(scored.get("rejudged"))}
 
 
 def _builder_stalled(outcome: dict[str, Any]) -> float:
@@ -1500,7 +1510,8 @@ class Evolution:
                 )
 
             auto_relay_fast = (
-                not config.template_fast_track
+                config.auto_fast_track
+                and not config.template_fast_track
                 and total_stages > 1
                 and _recent_template_keep_rate(view) >= AUTO_FAST_TRACK_KEEP
             )
@@ -1650,6 +1661,8 @@ class Evolution:
                           "metered_tokens": finished.get("metered_tokens"), "seconds": finished.get("seconds"),
                           **_scored_program(scored),
                           "score_limits_match": started.get("limits") == asdict(self.config.limits)})
+            if not usable(entry):
+                continue
             try:
                 self._evaluation(entry)
             except (OSError, ValueError, KeyError):
@@ -1725,8 +1738,9 @@ class Evolution:
                 program_dir.mkdir()
                 try:
                     prog_digest = snapshot_program(harness.root / "template", program_dir)
-                    report, evaluation = judge_program(
-                        bench, program_dir, SCORED_STAGE, runtime, limits=self.config.limits, cancel=self.cancel
+                    report, evaluation = judge_steady(
+                        bench, program_dir, SCORED_STAGE, runtime, limits=self.config.limits, cancel=self.cancel,
+                        judge=judge_program,
                     )
                 except Cancelled:
                     raise
@@ -1734,6 +1748,8 @@ class Evolution:
                     entry.update({"status": "error", "error": f"{type(error).__name__}: {error}"[:1000],
                                   "seconds": 0.0})
                     return entry
+            if "rejudged" in report:
+                entry["score_rejudged"] = True
             pred_path = out_dir / f"{label}-{task.id.replace(':', '_').replace('/', '_')}.npz"
             save_predictions(pred_path, bench, evaluation)
             pred_digest = file_digest(pred_path)
@@ -1862,13 +1878,19 @@ class Evolution:
 
 
 def _recent_template_keep_rate(view: dict[str, Any], *, min_episodes: int = 8) -> float:
-    """Share of scored episodes that scored on their start template, in the most recent finished non-baseline round
-    that ran agents: a fast-tracked round, or one with nothing to compare, says nothing about what agents do."""
+    """Share of usable scored episodes that scored on their start template in the most recent finished round that
+    ran agents (including Generation 0 baseline and relay stages when the final comparison was fast-tracked)."""
 
     for round_ in reversed(view.get("rounds") or ()):
-        if not round_.get("finished") or int(round_.get("generation") or 0) == 0:
+        if not round_.get("finished"):
             continue
         agents = [e for e in (round_.get("episodes") or ()) if not e.get("fast_track")]
+        if not agents:
+            agents = [
+                e for stage in (round_.get("relay_stages") or ())
+                for e in (stage.get("episodes") or ())
+                if not e.get("fast_track")
+            ]
         if not agents:
             continue
         eps = [e for e in agents if usable(e)]
