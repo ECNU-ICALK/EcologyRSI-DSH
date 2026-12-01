@@ -67,11 +67,14 @@ DRAIN_SECONDS = 10.0  # how long ``close`` waits for cut-off calls to finish and
 CONNECT_TIMEOUT = 15.0
 UPSTREAM_TIMEOUT = 75.0  # response headers, and the first byte (TTFB) from the provider, once connected
 STREAM_TIMEOUT = 45.0  # idle silence between chunks once the upstream response has started
-CALL_TIMEOUT = 180.0  # hard total wall-time cap for a single LLM call (prevents slow trickle loops burning an episode)
+# hard wall-time cap for a single LLM call once it goes upstream (prevents slow trickle loops burning an episode);
+# the wait for an upstream slot (``_UpstreamLimiter``) does not count
+CALL_TIMEOUT = 180.0
 IDLE_CONNECTION_TTL = 55.0  # reuse keep-alive sockets safely below common 60 s upstream idle timeouts
 MAX_IDLE_PER_UPSTREAM = 8
 UPSTREAM_MAX_INFLIGHT = max(2, int(os.environ.get("ECOGYM_UPSTREAM_MAX_INFLIGHT", "16") or "16"))
 UPSTREAM_MIN_INFLIGHT = 4
+OVERLOAD_STATUSES = (429, 500, 502, 503, 504)  # replies that lower the upstream limit (``_UpstreamLimiter``)
 _STALE_CONN_ERRORS = (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError,
                       ConnectionResetError, ConnectionAbortedError, ssl.SSLEOFError)
 _SSL_LOCK = threading.Lock()
@@ -79,7 +82,14 @@ _SSL_CONTEXT: ssl.SSLContext | None = None
 
 
 class _UpstreamLimiter:
-    """Process-wide AIMD concurrency governor per upstream host to prevent high-concurrency API storms."""
+    """Process-wide AIMD concurrency governor per upstream host to prevent high-concurrency API storms.
+
+    Only replies that say the provider is overloaded (``OVERLOAD_STATUSES``) lower the limit, and answered calls
+    raise it again. A failed connection (TLS cut, handshake or read timeout, a reply cut short) or a stream the
+    gateway itself ended is no signal either way (``release(ok=None)``). On token-plan such failures do not
+    follow the load: 16-26 % of calls with 3 concurrent sessions (2026-11-24 to 26), 3-8 % with 16 or 32
+    (11-28 to 30). Counted as overload, they kept the limit low, and 32 sessions queued for minutes behind it
+    (evo:173a8ea6a062 generation 0)."""
 
     def __init__(self, *, max_inflight: int = UPSTREAM_MAX_INFLIGHT, min_inflight: int = UPSTREAM_MIN_INFLIGHT,
                  window: int = 20, backoff_rate: float = 0.15, backoff_cooldown: float = 10.0,
@@ -106,10 +116,15 @@ class _UpstreamLimiter:
             self.inflight += 1
             return True
 
-    def release(self, *, ok: bool, now: float | None = None) -> None:
+    def release(self, *, ok: bool | None, now: float | None = None) -> None:
+        """Free a slot; ``ok`` is the call's signal about the provider's load (``None``: none)."""
+
         ts = time.monotonic() if now is None else now
         with self._cond:
             self.inflight = max(0, self.inflight - 1)
+            if ok is None:
+                self._cond.notify_all()
+                return
             self._window.append(bool(ok))
             n = len(self._window)
             fails = sum(1 for v in self._window if not v)
@@ -789,6 +804,14 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
             if not acquired:
                 self._json(429, "session quota exhausted: the session ended while waiting for an upstream slot")
                 return
+            # The wait for a slot is this host's queue, not the provider's time. Counted against ``call_timeout``,
+            # it cut off calls at their first chunk: in evo:173a8ea6a062 generation 0, 39 calls were aborted as
+            # "exceeded 180s" after waiting a median 183 s before they connected, and each abort counted as an
+            # upstream failure that pulls the limit down. The phase timings (``connect_seconds``, ``headers_seconds``,
+            # ``first_byte_seconds``) count from here too, as before the limiter; ``seconds`` is the whole call,
+            # queue included.
+            upstream_started = time.monotonic()
+            entry["queued_seconds"] = round(upstream_started - started, 3)
             connection: http.client.HTTPConnection | None = None
             reused = False
             writing_downstream = False
@@ -802,7 +825,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         if not reused:
                             connection.connect()  # TCP, proxy tunnel and TLS handshake, within connect_timeout
                             # each phase's time is logged, so the timeouts can be set from data
-                            entry["connect_seconds"] = round(time.monotonic() - started, 3)
+                            entry["connect_seconds"] = round(time.monotonic() - upstream_started, 3)
                         else:
                             entry["connect_seconds"] = 0.0
                         entry["reused_connection"] = reused
@@ -822,7 +845,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         raise
                 assert response is not None
                 entry["status"] = response.status
-                entry["headers_seconds"] = round(time.monotonic() - started, 3)
+                entry["headers_seconds"] = round(time.monotonic() - upstream_started, 3)
                 content_type = response.getheader("Content-Type", "")
                 self.send_response(response.status)
                 for hkey, value in response.getheaders():
@@ -836,7 +859,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     if not chunk:
                         break
                     if not captured:
-                        entry["first_byte_seconds"] = round(time.monotonic() - started, 3)
+                        entry["first_byte_seconds"] = round(time.monotonic() - upstream_started, 3)
                         if connection.sock is not None:
                             connection.sock.settimeout(gateway.stream_timeout)
                     if len(captured) < CAPTURE_LIMIT:
@@ -864,7 +887,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                                 connection = None
                                 break
                             raise _StreamAbortedError(loop_reason)
-                    if gateway.call_timeout > 0 and time.monotonic() - started > gateway.call_timeout:
+                    if gateway.call_timeout > 0 and time.monotonic() - upstream_started > gateway.call_timeout:
                         raise _StreamAbortedError(f"single LLM call exceeded {gateway.call_timeout:.0f}s")
                     writing_downstream = True
                     self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
@@ -904,12 +927,14 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     with contextlib.suppress(Exception):
                         connection.close()
             finally:
-                status_val = entry.get("status")
-                transient_fail = (
-                    ("error" in entry and not entry.get("aborted_by_close"))
-                    or status_val in (429, 500, 502, 503, 504)
-                )
-                limiter.release(ok=not transient_fail)
+                # the limit follows the provider's load only: an overloaded reply lowers it, an answer raises it,
+                # a failed connection or an aborted stream says nothing about load (``_UpstreamLimiter``)
+                if entry.get("status") in OVERLOAD_STATUSES:
+                    limiter.release(ok=False)
+                elif "error" in entry:
+                    limiter.release(ok=None)
+                else:
+                    limiter.release(ok=True)
                 text = captured.decode("utf-8", "replace")
                 entry["usage"] = usage_of(text, content_type)
                 reply = assemble(text, content_type) if entry.get("status") == 200 else None
@@ -923,6 +948,6 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-__all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH",
-           "STREAM_TIMEOUT", "UPSTREAM_MAX_INFLIGHT", "UPSTREAM_MIN_INFLIGHT", "UPSTREAM_TIMEOUT",
+__all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX",
+           "SEARCH_PATH", "STREAM_TIMEOUT", "UPSTREAM_MAX_INFLIGHT", "UPSTREAM_MIN_INFLIGHT", "UPSTREAM_TIMEOUT",
            "Gateway", "_UpstreamLimiter", "assemble", "metered_tokens", "tokens_of", "usage_of"]

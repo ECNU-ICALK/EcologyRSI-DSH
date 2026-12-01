@@ -147,6 +147,127 @@ class GatewayPoolAndBodyTests(unittest.TestCase):
             with patch.object(providers, "_test_request", return_value=opener("max_tokens is too small")):
                 self.assertIn("answered 400", providers.probe("pjlab/m1"))  # other parameters: sessions retry
 
+    def test_the_wait_for_an_upstream_slot_does_not_count_against_the_call_timeout(self):
+        """evo:173a8ea6a062 generation 0: 39 calls waited behind the host's own upstream limiter for a median 183 s
+        and were then aborted at their first chunk as having "exceeded 180s"; each abort counted as an upstream
+        failure against the limit."""
+
+        from urllib.parse import urlparse
+
+        from ecogym.episodes.gateway import _limiter_for
+
+        class Quick(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                usage = {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+                payload = json.dumps({"choices": [{"message": {"role": "assistant", "content": "ok"},
+                                                   "finish_reason": "stop"}], "usage": usage}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quick)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        url = f"http://127.0.0.1:{upstream.server_address[1]}"
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "calls.jsonl"
+            gateway = Gateway(key="real-key", token="tok", log_path=log_path, upstream=url, call_timeout=1.0).start()
+            limiter = _limiter_for(gateway.pool_key(urlparse(url)))
+            with limiter._cond:
+                limiter.limit, limiter.inflight = 1, 1  # another session holds the only slot
+            freeing = threading.Timer(1.5, limiter.release, kwargs={"ok": True})
+            freeing.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", gateway.port, timeout=10)
+                body = json.dumps({"model": "deepseek-v4-flash", "messages": [{"role": "user", "content": "hi"}]})
+                conn.request("POST", "/deepseek/v1/chat/completions", body=body,
+                             headers={"Authorization": "Bearer tok", "Content-Type": "application/json"})
+                reply = conn.getresponse()
+                text = reply.read()
+                conn.close()
+            finally:
+                freeing.join()
+                gateway.close()
+            record = json.loads(log_path.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(reply.status, 200)
+        self.assertIn(b'"ok"', text)
+        self.assertNotIn("error", record)
+        self.assertGreaterEqual(record["queued_seconds"], 1.4)
+        self.assertGreaterEqual(record["seconds"], record["queued_seconds"])
+        self.assertLess(record["first_byte_seconds"], 1.0)  # the upstream's own time, not the queue's
+
+    def test_only_overloaded_replies_lower_the_upstream_limit(self):
+        """Cut connections failed as often with 3 sessions as with 32 on token-plan; counted as overload they kept
+        the shared limit low and the sessions queued for minutes (evo:173a8ea6a062 generation 0). 429s still
+        lower it."""
+
+        from urllib.parse import urlparse
+
+        from ecogym.episodes.gateway import _limiter_for
+
+        mode = {"reply": "cut"}
+
+        class Flaky(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if mode["reply"] == "cut":
+                    self.close_connection = True  # no reply at all: the client sees RemoteDisconnected
+                    return
+                payload = b'{"error": {"message": "rate limited"}}'
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Flaky)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        url = f"http://127.0.0.1:{upstream.server_address[1]}"
+        body = json.dumps({"model": "deepseek-v4-flash", "messages": [{"role": "user", "content": "hi"}]})
+
+        def call() -> int:
+            conn = http.client.HTTPConnection("127.0.0.1", gateway.port, timeout=10)
+            try:
+                conn.request("POST", "/deepseek/v1/chat/completions", body=body,
+                             headers={"Authorization": "Bearer tok", "Content-Type": "application/json"})
+                reply = conn.getresponse()
+                reply.read()
+                return reply.status
+            finally:
+                conn.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "calls.jsonl"
+            gateway = Gateway(key="real-key", token="tok", log_path=log_path, upstream=url).start()
+            self.addCleanup(gateway.close)
+            limiter = _limiter_for(gateway.pool_key(urlparse(url)))
+            start = limiter.limit
+            self.assertEqual([call() for _ in range(10)], [502] * 10)
+            records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(all("RemoteDisconnected" in record["error"] for record in records))
+            self.assertEqual(limiter.limit, start)  # ten cut connections: the limit is unchanged
+            self.assertEqual(limiter.inflight, 0)
+            mode["reply"] = "busy"
+            self.assertEqual([call() for _ in range(8)], [429] * 8)
+            self.assertEqual(limiter.limit, max(limiter.min_inflight, start // 2))  # eight 429s: halved
+            self.assertEqual(limiter.inflight, 0)
+
     def test_gateway_reuses_keep_alive_connection_over_loopback(self):
         accepted = 0
 
