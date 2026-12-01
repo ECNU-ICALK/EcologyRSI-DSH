@@ -63,7 +63,9 @@ class AgentSpec:
 
 @dataclass(slots=True)
 class Session:
-    status: str  # finished | timeout | infra_failed (no model call was answered; episodes add a stall rule)
+    # finished | timeout | infra_failed (no model call was answered; episodes add a stall rule) | interrupted
+    # (``Cancelled``) | error (the agent exited abnormally before any model call: ``AgentCrashed``)
+    status: str
     exit_code: int | None
     killed: bool
     seconds: float
@@ -291,6 +293,28 @@ class Cancelled(RuntimeError):
     session: Session | None = None
 
 
+class AgentCrashed(RuntimeError):
+    """The agent exited abnormally before it made a single model call: this machine failed it, not the provider.
+
+    Raised by ``run_agent`` after the trajectory is stored, with the session's record (``session``, status
+    ``error``). Counted as service failures, such sessions were run again and again and waited on as an outage
+    although no model was ever asked: under 0.5.0 on macOS 27.2.1, evo:510569dbe1ab made 138 attempts that each
+    ended within 1.5 s (node aborted at startup, exit -6) and waited out 6 outages."""
+
+    def __init__(self, message: str, session: Session) -> None:
+        super().__init__(message)
+        self.session = session
+
+
+def _crash_message(exit_code: int | None, seconds: float, stderr: Path) -> str:
+    try:
+        head = " ".join(stderr.read_text(encoding="utf-8", errors="replace").split())[:300]
+    except OSError:
+        head = ""
+    return (f"the agent exited with code {exit_code} after {seconds:.1f} s without making a model call, so the "
+            f"provider was never asked{f'; its stderr: {head}' if head else ''} ({stderr})")
+
+
 def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], gateway: Gateway, deadline: float,
               trajectory: Path, runtime: Runtime, on_start: Callable[[dict[str, Any]], None] | None = None,
               cancel: threading.Event | None = None,
@@ -301,8 +325,10 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
     ``deadline`` is on the awake clock (``ecogym.kernel.clock.now()``), like the gateway's and the tools'.
 
     Setting ``cancel`` stops the agent within seconds and raises ``Cancelled`` (after the trajectory is stored).
-    When the agent ends on its own, ``follow_up(n, last_reply)`` may return the prompt of continuation ``n``
-    (a new DSH session in the same workspace, with the same gateway, tools and deadline), or None to stop.
+    An agent that exits with an error before its first model call raises ``AgentCrashed``, also after the
+    trajectory is stored. When the agent ends on its own, ``follow_up(n, last_reply)`` may return the prompt of
+    continuation ``n`` (a new DSH session in the same workspace, with the same gateway, tools and deadline), or
+    None to stop.
 
     When the session ends, however it ends, it is sealed in this order: ``on_close`` (the tools stop their work:
     running local checks are cancelled and nothing more is recorded), the tool server waits for the calls still
@@ -394,8 +420,11 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         except Exception as error:  # a broken trajectory must not hide the session's own outcome
             stored = {"files": {}, "summary": {"error": f"{type(error).__name__}: {error}"}}
     timed_out = killed or (gateway.refused > 0 and ended >= deadline)
-    status = ("interrupted" if cancelled is not None else "infra_failed" if gateway.answered == 0
-              else "timeout" if timed_out else "finished")
+    # the agent ended on its own, abnormally, and never reached the gateway: no provider was involved
+    crashed = (cancelled is None and not killed and exit_code not in (None, 0) and gateway.calls == 0
+               and gateway.refused == 0)
+    status = ("interrupted" if cancelled is not None else "error" if crashed
+              else "infra_failed" if gateway.answered == 0 else "timeout" if timed_out else "finished")
     final_text = stdout_path.read_text(encoding="utf-8", errors="replace")[-8000:] if stdout_path.exists() else ""
     session = Session(status=status, exit_code=exit_code, killed=killed, seconds=round(time.time() - started, 1),
                       tokens=gateway.tokens, metered_tokens=gateway.metered, llm_calls=gateway.calls,
@@ -413,8 +442,10 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
     if cancelled is not None:
         cancelled.session = session
         raise cancelled
+    if crashed:
+        raise AgentCrashed(_crash_message(exit_code, session.seconds, stderr_path), session)
     return session
 
 
-__all__ = ["AgentSpec", "Cancelled", "Session", "dsh_patch", "dsh_version", "make_gateway", "run_agent",
-           "session_env"]
+__all__ = ["AgentCrashed", "AgentSpec", "Cancelled", "Session", "dsh_patch", "dsh_version", "make_gateway",
+           "run_agent", "session_env"]

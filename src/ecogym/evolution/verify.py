@@ -7,8 +7,8 @@
   right before its episode starts, so a version meets a holdout task once per
   model and budget across all runs; a later verification of the same version
   under the same conditions reuses the recorded episode. An exposure whose
-  episode failed for service reasons, was interrupted or went stale may run
-  again, and verifying a run again fills in exactly those.
+  episode failed for service reasons or on this machine, was interrupted or
+  went stale may run again, and verifying a run again fills in exactly those.
 * ``verify_sealed``: the programs those versions submitted are fitted on
   every row before ``validation`` (or ``final_test``) and streamed through
   it; ``final_test`` needs all of ``validation`` first. Nobody looked at these
@@ -97,7 +97,8 @@ from .loop import EvolveConfig
 
 HOLDOUT = "holdout"
 SEALED = "sealed"
-RETRYABLE = ("infra_failed", "interrupted")
+# ``error``: the host failed the episode (its agent crashed before any model call, the judge broke); nothing ran
+RETRYABLE = ("infra_failed", "interrupted", "error")
 CLAIM_GRACE = 600.0  # seconds: a claim this young with no episode yet belongs to a verifier that is starting it
 
 
