@@ -26,6 +26,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -147,7 +148,7 @@ class SandboxBackend(Protocol):
                         argv: list[str]) -> list[str]: ...
 
     def confine_agent(self, episode_dir: Path, ports: list[int], runtime: Runtime, profile_path: Path,
-                      argv: list[str]) -> list[str]: ...
+                      argv: list[str], logs: Sequence[Path] = ()) -> list[str]: ...
 
 
 class SeatbeltBackend:
@@ -163,8 +164,8 @@ class SeatbeltBackend:
         return confine(profile, profile_path, argv)
 
     def confine_agent(self, episode_dir: Path, ports: list[int], runtime: Runtime, profile_path: Path,
-                      argv: list[str]) -> list[str]:
-        profile = agent_profile(episode_dir, ports, runtime)
+                      argv: list[str], logs: Sequence[Path] = ()) -> list[str]:
+        profile = agent_profile(episode_dir, ports, runtime, logs)
         return confine(profile, profile_path, argv)
 
 
@@ -216,7 +217,8 @@ class BubblewrapBackend:
         return cmd
 
     def confine_agent(self, episode_dir: Path, ports: list[int], runtime: Runtime, profile_path: Path,
-                      argv: list[str]) -> list[str]:
+                      argv: list[str], logs: Sequence[Path] = ()) -> list[str]:
+        # ``logs`` needs nothing here: masking a path with a tmpfs does not affect descriptors already open on it
         if not self.available():
             raise SandboxUnavailable("bubblewrap (bwrap) is not available on this Linux host")
         cmd = [*self._base_args(list(runtime.read_roots), [episode_dir], unshare_net=False), "--", *argv]
@@ -276,11 +278,13 @@ def protected_roots() -> list[Path]:
     return list(dict.fromkeys(found))
 
 
-def _profile(reads: list[Path], writes: list[Path], links: tuple[Path, ...], network: str) -> str:
+def _profile(reads: list[Path], writes: list[Path], links: tuple[Path, ...], network: str,
+             metadata: Sequence[Path] = ()) -> str:
     reads = [path.resolve() for path in reads]
     writes = [path.resolve() for path in writes]
     denied = " ".join(f"(subpath {_quote(root)})" for root in [*DENIED_ROOTS, *protected_roots()])
     literals = list(links) + _ancestors(reads + writes + list(links))
+    literals += [spelling for path in metadata for spelling in _spellings(path)]
     lines = [
         "(version 1)",
         "(allow default)",
@@ -301,10 +305,15 @@ def scratch_root() -> Path:
     return root.resolve()
 
 
-def agent_profile(episode_dir: Path, ports: list[int], runtime: Runtime) -> str:
+def agent_profile(episode_dir: Path, ports: list[int], runtime: Runtime, logs: Sequence[Path] = ()) -> str:
+    """``logs``: the files the host opened as the agent's stdout and stderr. They lie in the trajectory, under the
+    protected ecogym home; the agent may stat them (never read them). Since macOS 27.2.1 the sandbox refuses
+    ``fstat`` on a descriptor whose file it may not read, and node aborts at startup when ``fstat`` on its stdio
+    fails with anything but EBADF: after the update on 2026-11-30 every session ended within two seconds."""
+
     allowed = " ".join(f'(remote ip "localhost:{int(port)}")' for port in ports)
     network = f"(deny network-outbound)\n(allow network-outbound {allowed})"
-    return _profile(list(runtime.read_roots), [episode_dir], runtime.links, network)
+    return _profile(list(runtime.read_roots), [episode_dir], runtime.links, network, metadata=logs)
 
 
 def program_profile(program_dir: Path, runtime: Runtime) -> str:
@@ -330,13 +339,14 @@ def confine_program(program_dir: Path, runtime: Runtime, profile_path: Path, arg
 
 
 def confine_agent(episode_dir: Path, ports: list[int], runtime: Runtime, profile_path: Path,
-                  argv: list[str]) -> list[str]:
-    """Confine an agent session using the active platform backend (Seatbelt or Bubblewrap)."""
+                  argv: list[str], logs: Sequence[Path] = ()) -> list[str]:
+    """Confine an agent session using the active platform backend (Seatbelt or Bubblewrap); ``logs`` are the
+    files its stdout and stderr go to (``agent_profile``)."""
 
     backend = active_backend()
     if backend is None:
         raise SandboxUnavailable("no supported process confinement backend (needs macOS sandbox-exec or Linux bwrap)")
-    return backend.confine_agent(episode_dir, ports, runtime, profile_path, argv)
+    return backend.confine_agent(episode_dir, ports, runtime, profile_path, argv, logs)
 
 
 __all__ = [

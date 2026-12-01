@@ -84,6 +84,25 @@ class ScoringTests(unittest.TestCase):
         traded = [TaskPair("task-0", (trade,), (same,)), *unchanged]
         self.assertFalse(compare_suite(traded, guarded, "seed", deterministic=True).adopted)
 
+    def test_a_deterministic_comparison_vetoes_a_task_it_breaks(self):
+        """Seven tasks fixed, one broken by more than task_cap: with one agent episode per side the loss could be
+        bad luck and the gain interval excludes zero, so it passes; judged deterministically, the loss is real."""
+
+        bench = synthetic_bench()
+        stage = bench.stage("model_selection")
+        genome = bench.genome(PERSISTENCE)
+        same = Evaluation(genome, stage, stage.baseline, np.zeros(len(stage.cells)))
+        fixed = Evaluation(genome, stage, stage.observed.copy(), np.zeros(len(stage.cells)))
+        broken = Evaluation(genome, stage, stage.baseline + 0.1 * (stage.baseline - stage.observed),
+                            np.zeros(len(stage.cells)))
+        pairs = [TaskPair(f"task-{i}", (fixed,), (same,)) for i in range(7)]
+        pairs.append(TaskPair("task-7", (broken,), (same,)))
+        agents = compare_suite(pairs, SuiteGates(), "seed")
+        self.assertEqual((agents.adopted, agents.tasks[-1].reason), (True, "unconfirmed_regression"))
+        templates = compare_suite(pairs, SuiteGates(), "seed", deterministic=True)
+        self.assertEqual((templates.adopted, templates.reason), (False, "task_regression:task-7"))
+        self.assertEqual(templates.tasks[-1].reason, "credible_regression")
+
 
 class BootstrapTests(unittest.TestCase):
     def test_legal_starts_need_consecutive_blocks(self):

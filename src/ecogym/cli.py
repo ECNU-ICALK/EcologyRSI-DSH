@@ -306,8 +306,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
+    from .kernel.ledger import LedgerError
+
     with Ledger(args.ledger) as ledger:
-        print(f"{ledger.verify()} events verified in {args.ledger}")
+        try:
+            print(f"{ledger.verify()} events verified in {args.ledger}")
+        except LedgerError as error:
+            print(f"{args.ledger}: {error}", file=sys.stderr)
+            return 1
     return 0
 
 
@@ -686,11 +692,15 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
         origin = (f" (latest: from {seed['from_run']})" if seed.get("from_run") else
                   " (latest: no version evolved on these tasks yet)" if seed.get("requested") else "")
         print(f"start {seed.get('name', '')} {seed['digest'][:12]}{origin}", flush=True)
+        if config.relay_stages > config.stages:
+            print(f"relay: {config.relay_stages} stages asked, {config.stages} run (each stage needs 15 of the "
+                  f"{config.evolver_minutes:g} evolver minutes)", flush=True)
         print(f"{run_id} on {config.suite}: {len(evolution.tasks)} training tasks, {config.generations} rounds x "
               f"{config.candidates} candidates, {config.repeats} episode(s) per harness and task\n"
               f"  {first + config.generations * later} episodes (plus retries and rerun rounds) of "
               f"{config.minutes:g} min and "
-              f"{config.generations} evolver sessions of {config.evolver_minutes:g} min, "
+              f"{config.generations * config.stages} evolver sessions of "
+              f"{config.evolver_minutes / config.stages:g} min, "
               f"{config.concurrency} at a time (ledger {args.ledger})", flush=True)
     result = evolution.run(run_id)
     if args.json:

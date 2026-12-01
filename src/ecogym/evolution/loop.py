@@ -368,8 +368,9 @@ def latest_version(ledger: Ledger, train: Sequence[str], *, method_research: str
     """The final version of the newest run that adopted one and its run id, for ``harness = "latest"``; None when
     no run qualifies. Every run that evolved it, back to a version no run adopted, trained on tasks all among
     ``train``: a version evolved with another task in view may have learned from one of this suite's holdout
-    tasks (``evidence.related_runs`` applies the same rule to what the evolver reads). A run with web research
-    and one without (or with another registry) never pass versions to each other, and the version must
+    tasks (``evidence.related_runs`` applies the same rule to what the evolver reads). As there, a version from a
+    run with method research reaches only runs with the same mode and registry (an ``internal`` run never starts
+    from one found with web research); one from an ``internal`` run reaches every mode. The version must
     resolve here."""
 
     probe = {"run_id": "", "suite": {"train": list(train)}, "config": {"method_research": method_research},

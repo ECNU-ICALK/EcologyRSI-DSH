@@ -249,17 +249,36 @@ class Ledger:
         return [run_id for run_id, kind in rows if first is None or kind == first]
 
     def verify(self) -> int:
-        """Re-derive the hash chain; return the number of events checked."""
+        """Re-derive the hash chain and check that no row was removed; return the number of events checked.
+
+        A chain recomputed after rows were deleted is consistent again, so the hashes alone miss it. Sequence
+        numbers do not: ``AUTOINCREMENT`` never reuses one, and an append that rolls back leaves no gap, so a
+        missing number is a removed row (the newest ones too: ``sqlite_sequence`` keeps the highest ever used).
+        On 2026-11-30 the live ledger had lost 4,065 of 33,381 events that way and its chain still verified."""
 
         prev = _GENESIS
         count = 0
+        expected = 1
+        missing: list[tuple[int, int]] = []  # first and last sequence number of each run of removed rows
         for seq, run_id, kind, at, body, stored_prev, stored_hash in self._db.execute(
             "SELECT seq, run_id, kind, at, body, prev, hash FROM events ORDER BY seq"
         ):
             if stored_prev != prev or _event_hash(prev, run_id, kind, at, body) != stored_hash:
                 raise LedgerError(f"ledger hash chain is broken at event {seq}")
+            if seq != expected:
+                missing.append((expected, seq - 1))
             prev = stored_hash
             count += 1
+            expected = seq + 1
+        row = self._db.execute("SELECT seq FROM sqlite_sequence WHERE name = 'events'").fetchone()
+        if row is not None and int(row[0]) >= expected:
+            missing.append((expected, int(row[0])))
+        if missing:
+            removed = sum(last - first + 1 for first, last in missing)
+            shown = ", ".join(f"{first}" if first == last else f"{first}-{last}" for first, last in missing[:5])
+            raise LedgerError(f"{removed} events were removed from the ledger (sequence numbers {shown}"
+                              f"{', …' if len(missing) > 5 else ''}; {len(missing)} gaps); the {count} left chain "
+                              "correctly, so the chain was recomputed after the removal")
         return count
 
     def claim_exposure(self, key: str, *, task: str, stage: str, method: str, run_id: str) -> bool:
