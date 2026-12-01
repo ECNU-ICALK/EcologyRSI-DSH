@@ -38,7 +38,12 @@ has its own) while it left no candidate to compare, is reviewed
 once more, after the outage; a second such session, or an outage longer than
 ``outage_minutes``, stops the run (``ServiceDown``, resumable, and resumed by
 the service itself with ``auto_resume``): its generation runs again rather
-than being spent on the outage.
+than being spent on the outage. Failures of this machine instead (an agent
+that never reached the gateway, ``AgentCrashed``) are not waited out: an
+episode that fails so is retried within ``retries``, an evolver session is
+reviewed once more, and a round none of whose episodes ran, or an evolver that
+failed twice, stops the run (``HostFailure``, resumable by hand only). A
+research session that fails so leaves the builder without its findings.
 Failed candidates stay in the record; later evolvers read them in
 ``archive.md``. All loop state is recomputed from the ledger at every round,
 so ``Evolution.run`` continues an interrupted run after its last finished
@@ -56,6 +61,7 @@ Holdout tasks and sealed stages are touched only by
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import hashlib
 import math
@@ -73,7 +79,7 @@ import numpy as np
 
 from .. import __version__
 from ..episodes import expert, providers
-from ..episodes.agent import Cancelled
+from ..episodes.agent import AgentCrashed, Cancelled
 from ..episodes.governor import configure_judge_limit
 from ..episodes.history import fold_episode
 from ..episodes.judge import (
@@ -108,6 +114,7 @@ from .fold import EVENT_KINDS, SCORED_STATUSES, fold, round_discovery, round_res
 from .lifecycle import (
     OUTAGE_RERUNS,
     SERVICE_RERUNS,
+    HostFailure,
     RunBusy,
     RunStopped,
     ServiceDown,
@@ -351,15 +358,19 @@ def measured_sources(package: Path) -> list[Path]:
 
 
 def _require_replies(entries: list[dict[str, Any]]) -> None:
-    """Stop the run (resumably) when no episode of a round ran: no model reply (the provider is down or
-    refusing) or a host error, after retries; the reasons say which."""
+    """Stop the run (resumably) when no episode of a round ran, after retries: ``HostFailure`` when every attempt
+    failed on this machine (``error``), else ``ServiceDown`` (no model reply: the provider is down or refusing;
+    or a mix). The reasons are counted, most frequent first: many episodes failing alike give one line."""
 
-    if entries and not any(entry.get("status") != "infra_failed" and entry.get("status") != "error"
-                           for entry in entries):
-        reasons = sorted({entry.get("upstream_error") or entry.get("error") or entry.get("status", "")
-                          for entry in entries})
-        raise ServiceDown("no episode of this round ran (no model reply or a host error, after retries): "
-                          + "; ".join(reasons)[:1500],
+    if entries and not any(entry.get("status") not in ("infra_failed", "error") for entry in entries):
+        counts = collections.Counter(entry.get("upstream_error") or entry.get("error") or entry.get("status", "")
+                                     for entry in entries)
+        reasons = "; ".join(f"{count}× {reason}" if count > 1 else reason
+                            for reason, count in counts.most_common())[:1500]
+        if all(entry.get("status") == "error" for entry in entries):
+            raise HostFailure("no episode of this round ran: this machine failed every attempt, not the model "
+                              f"service (after retries): {reasons}")
+        raise ServiceDown(f"no episode of this round ran (no model reply or a host error, after retries): {reasons}",
                           outage=all(entry.get("status") == "infra_failed" for entry in entries))
 
 
@@ -1119,7 +1130,7 @@ class Evolution:
         config = self.config
         with Ledger(self.ledger_path) as ledger:  # the training tasks' guidance only: never a holdout task's
             advice = expert.guidance(ledger, self.tasks, until=snapshot.until)
-        gate, reruns = self._gate(config.evolver_model), 0
+        gate, reruns, crashes = self._gate(config.evolver_model), 0, 0
         stage_extra = {"relay_stage": relay_stage} if relay_stage is not None else {}
         while True:
             try:
@@ -1146,6 +1157,20 @@ class Evolution:
                                                           "answered_calls", "failed_calls", "trajectory",
                                                           "upstream_error", "unsettled")}})
                 raise
+            except AgentCrashed as error:
+                # no call reached the gateway: this machine failed the session. Once may be chance (counted as a
+                # service failure, it was reviewed again); a second time the run stops, since waiting changes
+                # nothing
+                body = error.session.to_dict()
+                self._log(run_id, "evolver_finished", {
+                    "generation": generation, **stage_extra, "status": "error", "candidates": [],
+                    "error": f"{type(error).__name__}: {error}"[:2000], **({"rerun": True} if not crashes else {}),
+                    **{key: body.get(key) for key in ("seconds", "tokens", "metered_tokens", "llm_calls",
+                                                      "answered_calls", "failed_calls", "exit_code", "trajectory")}})
+                crashes += 1
+                if crashes > 1:
+                    raise HostFailure(f"the evolver session failed on this machine twice: {error}") from error
+                continue
             except Exception as error:
                 self._log(run_id, "evolver_finished", {"generation": generation, **stage_extra, "status": "error",
                                                        "error": f"{type(error).__name__}: {error}"[:2000]})
@@ -1795,8 +1820,9 @@ class Evolution:
             except (Cancelled, KeyboardInterrupt):
                 raise
             except Exception as error:  # a broken episode is recorded and retried, never fatal to the run
-                entry.update({"episode": None, "status": "error", "error": f"{type(error).__name__}: {error}"[:1000],
-                              "attempt": attempt})
+                # ``episode``: set by run_episode once the episode was logged, so the run's page links to it
+                entry.update({"episode": getattr(error, "episode", None), "status": "error",
+                              "error": f"{type(error).__name__}: {error}"[:1000], "attempt": attempt})
                 failures += 1
                 if failures > self.config.retries:
                     break
@@ -1853,5 +1879,5 @@ def _recent_template_keep_rate(view: dict[str, Any], *, min_episodes: int = 8) -
     return 0.0
 
 
-__all__ = ["Evolution", "EvolveConfig", "RunBusy", "RunStopped", "ServiceDown", "Snapshot", "State", "claim_resume",
-           "finish_run", "owner", "result_of", "run_models", "spent_by", "stale", "usable"]
+__all__ = ["Evolution", "EvolveConfig", "HostFailure", "RunBusy", "RunStopped", "ServiceDown", "Snapshot", "State",
+           "claim_resume", "finish_run", "owner", "result_of", "run_models", "spent_by", "stale", "usable"]

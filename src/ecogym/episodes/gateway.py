@@ -615,6 +615,14 @@ class Gateway:
                 "tokens_total": self.tokens, "llm_calls": self.calls}
 
     @property
+    def calls_started(self) -> int:
+        """Calls that entered the gateway on their way to the provider, recorded or not (``calls`` counts the
+        recorded ones only: a call still running when the gateway closed may never be)."""
+
+        with self._lock:
+            return self._calls_started
+
+    @property
     def failing(self) -> bool:
         """Whether the latest model calls failed (a run of failed calls has not ended)."""
 

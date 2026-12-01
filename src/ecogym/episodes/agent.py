@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -43,6 +44,11 @@ from .sandbox import Runtime, agent_profile, confine_agent, thread_limits
 from .trajectory import store
 
 ROUTE_KEY = "ECOGYM_ROUTE_API_KEY"  # the session's token for a provider route (never a real key)
+# bytes of each of the agent's output streams kept in the trajectory (the first and the last half). The agent writes
+# them through descriptors the host opened, and may make them as large as it likes; the host hashes, reads and keeps
+# them afterwards
+OUTPUT_LIMIT = 8 << 20
+TAIL_BYTES = 64 << 10  # bytes read back from the end of the agent's stdout for its last reply
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,7 +70,7 @@ class AgentSpec:
 @dataclass(slots=True)
 class Session:
     # finished | timeout | infra_failed (no model call was answered; episodes add a stall rule) | interrupted
-    # (``Cancelled``) | error (the agent exited abnormally before any model call: ``AgentCrashed``)
+    # (``Cancelled``) | error (not one call reached the gateway: ``AgentCrashed``)
     status: str
     exit_code: int | None
     killed: bool
@@ -294,25 +300,72 @@ class Cancelled(RuntimeError):
 
 
 class AgentCrashed(RuntimeError):
-    """The agent exited abnormally before it made a single model call: this machine failed it, not the provider.
+    """The session ended without a single call reaching the gateway: this machine failed it, not the provider.
 
     Raised by ``run_agent`` after the trajectory is stored, with the session's record (``session``, status
-    ``error``). Counted as service failures, such sessions were run again and again and waited on as an outage
-    although no model was ever asked: under 0.5.0 on macOS 27.2.1, evo:510569dbe1ab made 138 attempts that each
-    ended within 1.5 s (node aborted at startup, exit -6) and waited out 6 outages."""
+    ``error``), however the agent ended (an error, a clean exit, the deadline): no provider was asked. Counted as
+    service failures, such sessions were run again and again and waited on as an outage: under 0.5.0 on macOS
+    27.2.1, evo:510569dbe1ab made 138 attempts that each ended within 1.5 s (node aborted at startup, exit -6) and
+    waited out 6 outages. The message is the same for the same failure (no times, paths or addresses), so that
+    callers can count repeats of one cause."""
 
     def __init__(self, message: str, session: Session) -> None:
         super().__init__(message)
         self.session = session
 
 
-def _crash_message(exit_code: int | None, seconds: float, stderr: Path) -> str:
+_ADDRESS = re.compile(r"0x[0-9a-fA-F]+")
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def _crash_message(exit_code: int | None, killed: bool, stderr: Path, root: Path) -> str:
+    """Why a session never reached the gateway, the same text for the same cause: the exit and the start of the
+    agent's stderr, without addresses, ids or the episode's own paths."""
+
     try:
-        head = " ".join(stderr.read_text(encoding="utf-8", errors="replace").split())[:300]
+        with stderr.open("rb") as stream:
+            head = stream.read(4096).decode("utf-8", "replace")
     except OSError:
         head = ""
-    return (f"the agent exited with code {exit_code} after {seconds:.1f} s without making a model call, so the "
-            f"provider was never asked{f'; its stderr: {head}' if head else ''} ({stderr})")
+    for place in {str(root), str(root.resolve())}:
+        head = head.replace(place, "<episode>")
+    head = _UUID.sub("<id>", _ADDRESS.sub("0x…", " ".join(head.split())))[:300]
+    how = "ran until its deadline" if killed else f"exited with code {exit_code}"
+    return (f"the agent {how} before its first model call, so no provider was asked"
+            + (f"; its stderr began: {head}" if head else ""))
+
+
+def _bound(path: Path, limit: int = OUTPUT_LIMIT) -> None:
+    """Cut an output file longer than ``limit`` to its first and last ``limit // 2`` bytes around a note (read by
+    seeking: a sparse file of any nominal size costs nothing to cut)."""
+
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return
+    if size <= limit:
+        return
+    half = limit // 2
+    with path.open("rb") as stream:
+        head = stream.read(half)
+        stream.seek(size - half)
+        tail = stream.read(half)
+    note = f"\n\n---- ecogym: {size - 2 * half} bytes of this output were cut ----\n\n".encode()
+    pending = path.with_name(path.name + ".tmp")
+    pending.write_bytes(head + note + tail)
+    pending.replace(path)
+
+
+def _tail(path: Path, start: int = 0, limit: int = TAIL_BYTES) -> str:
+    """The text of ``path`` from byte ``start`` on, at most its last ``limit`` bytes."""
+
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(start, size - limit))
+            return stream.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return ""
 
 
 def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], gateway: Gateway, deadline: float,
@@ -325,8 +378,8 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
     ``deadline`` is on the awake clock (``ecogym.kernel.clock.now()``), like the gateway's and the tools'.
 
     Setting ``cancel`` stops the agent within seconds and raises ``Cancelled`` (after the trajectory is stored).
-    An agent that exits with an error before its first model call raises ``AgentCrashed``, also after the
-    trajectory is stored. When the agent ends on its own, ``follow_up(n, last_reply)`` may return the prompt of
+    A session in which no call ever reached the gateway raises ``AgentCrashed``, also after the trajectory is
+    stored. When the agent ends on its own, ``follow_up(n, last_reply)`` may return the prompt of
     continuation ``n`` (a new DSH session in the same workspace, with the same gateway, tools and deadline), or
     None to stop.
 
@@ -368,7 +421,10 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         profile = agent_profile(root, [gateway.port, mcp.port], runtime, (stdout_path, stderr_path))
         if on_start is not None:
             on_start({"dsh": dsh_version(runtime.dsh, env), "profile": profile})
-        with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr, clock.awake():
+        for path in (stdout_path, stderr_path):
+            path.unlink(missing_ok=True)
+        # appending only: every write the agent makes lands at the end, wherever it seeks
+        with stdout_path.open("ab") as stdout, stderr_path.open("ab") as stderr, clock.awake():
             text: str | None = prompt
             while text is not None:
                 offset = stdout_path.stat().st_size  # this session's reply starts here
@@ -395,7 +451,7 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                 text = None
                 if follow_up is not None and not killed and exit_code == 0 and gateway.answered:
                     stdout.flush()
-                    reply = stdout_path.read_bytes()[offset:].decode("utf-8", "replace")
+                    reply = _tail(stdout_path, offset)  # this session's reply, at most its last TAIL_BYTES
                     text = follow_up(continuations + 1, reply[-3000:])
                 if text is not None:
                     continuations += 1
@@ -415,17 +471,22 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         with log_lock:
             log_closed[0] = True
             mcp_log.close()
+        for path in (stdout_path, stderr_path):
+            try:
+                _bound(path)
+            except OSError:
+                traceback.print_exc()
         try:
             stored = store(root, trajectory, runtime.node_root / "bin" / "node", programs=programs)
         except Exception as error:  # a broken trajectory must not hide the session's own outcome
             stored = {"files": {}, "summary": {"error": f"{type(error).__name__}: {error}"}}
     timed_out = killed or (gateway.refused > 0 and ended >= deadline)
-    # the agent ended on its own, abnormally, and never reached the gateway: no provider was involved
-    crashed = (cancelled is None and not killed and exit_code not in (None, 0) and gateway.calls == 0
-               and gateway.refused == 0)
+    # not one call entered the gateway (``calls_started`` counts those still unrecorded when it closed), and none
+    # was refused: whether the agent failed, exited cleanly or ran out its time, no provider was involved
+    crashed = cancelled is None and gateway.calls_started == 0 and gateway.refused == 0
     status = ("interrupted" if cancelled is not None else "error" if crashed
               else "infra_failed" if gateway.answered == 0 else "timeout" if timed_out else "finished")
-    final_text = stdout_path.read_text(encoding="utf-8", errors="replace")[-8000:] if stdout_path.exists() else ""
+    final_text = _tail(stdout_path)[-8000:]
     session = Session(status=status, exit_code=exit_code, killed=killed, seconds=round(time.time() - started, 1),
                       tokens=gateway.tokens, metered_tokens=gateway.metered, llm_calls=gateway.calls,
                       answered_calls=gateway.answered,
@@ -443,7 +504,7 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         cancelled.session = session
         raise cancelled
     if crashed:
-        raise AgentCrashed(_crash_message(exit_code, session.seconds, stderr_path), session)
+        raise AgentCrashed(_crash_message(exit_code, killed, stderr_path, root), session)
     return session
 
 

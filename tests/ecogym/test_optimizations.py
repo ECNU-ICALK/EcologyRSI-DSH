@@ -1672,6 +1672,57 @@ class DeepEvolutionFixesTests(unittest.TestCase):
             self.assertIn("df['vpd']", inno)
             self.assertIn("innovations.md", (ev_dir / "triage.md").read_text(encoding="utf-8"))
 
+    def test_evidence_survives_failed_attempts_cells_without_forecasts_and_missing_episodes(self):
+        """What a generation leaves after failures must not stop the next evolver: an episode that failed on the
+        host (``error``, logged, unscored), one whose program was cut off before forecasting (its cells' RMSE is
+        NaN, stored as null; evo:cd3b3de10d82 once stopped on a TypeError formatting such a value), a fast-track
+        entry of a relay stage (``fast:``, no events) and an episode whose events are gone from the ledger."""
+
+        from ecogym.evolution.evidence import write_evidence
+
+        nan = float("nan")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger_path = root / "ledger.sqlite3"
+            traj = root / "traj"
+            traj.mkdir()
+            started = {"task_id": "t1", "harness": {"digest": "h1", "name": "seed"}, "model": "m", "minutes": 10,
+                       "tokens": 1000, "replace_margin": 0.02, "start": {"digest": "d0", "local": {"score": 0.2}}}
+            with Ledger(ledger_path) as ledger:
+                ledger.append("ep:cut", "episode_started", started)
+                ledger.append("ep:cut", "episode_scored", {
+                    "score": -0.9, "start": True, "auto": False, "n": None, "digest": "d0", "status": "timeout",
+                    "coverage": 0.0, "origins": 10, "interval": [nan, nan], "references": {},
+                    "cells": [{"cell": "air@1", "skill": nan, "rmse": nan, "baseline_rmse": nan, "n": 0}]})
+                ledger.append("ep:cut", "episode_finished", {"status": "timeout", "seconds": 600, "tokens": 10,
+                                                             "llm_calls": 3, "trajectory": {"dir": str(traj)}})
+                ledger.append("ep:crash", "episode_started", started)
+                ledger.append("ep:crash", "episode_finished", {
+                    "status": "error", "exit_code": -6, "seconds": 1.5, "tokens": 0, "llm_calls": 0,
+                    "error": "AgentCrashed: the agent exited with code -6 before its first model call",
+                    "trajectory": {"dir": str(traj)}})
+            entry = {"role": "incumbent", "harness": "h1", "task": "t1"}
+            view = {
+                "run_id": "evo:failures", "incumbent": "h1", "seed": {"digest": "h1", "name": "seed"},
+                "suite": {"train": ["t1"]},
+                "rounds": [{
+                    "generation": 1, "finished": True, "incumbent": "h1", "candidates": [], "notes": [],
+                    "relay_stages": [{"stage": 1, "episodes": [
+                        {**entry, "episode": "fast:h1:t1", "fast_track": True, "status": "finished", "score": 0.2}]}],
+                    "episodes": [
+                        {**entry, "episode": "ep:cut", "status": "timeout", "score": -0.9},
+                        {**entry, "episode": "ep:crash", "status": "error", "error": "AgentCrashed: …"},
+                        {**entry, "episode": "ep:gone", "status": "finished", "score": 0.1},
+                        {**entry, "episode": None, "status": "error", "error": "OSError: no workspace"},
+                    ],
+                }],
+            }
+            with Ledger(ledger_path) as ledger:
+                write_evidence(root / "evidence", ledger=ledger, view=view, tasks=["t1"], names={"h1": "seed"})
+            summary = (root / "evidence" / "episodes" / "ep-cut" / "summary.md").read_text(encoding="utf-8")
+            self.assertIn("| air@1 | – | – | – |", summary)
+            self.assertIn("覆盖率 0%", summary)
+
     def test_novelty_gates_scalar_ast_hook_fixtures_and_record_method(self):
         from ecogym.episodes.sandbox import available as sandbox_available
         from ecogym.episodes.sandbox import discover_runtime

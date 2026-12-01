@@ -145,7 +145,7 @@ class SandboxBackend(Protocol):
     def available(self) -> bool: ...
 
     def confine_program(self, program_dir: Path, runtime: Runtime, profile_path: Path,
-                        argv: list[str]) -> list[str]: ...
+                        argv: list[str], logs: Sequence[Path] = ()) -> list[str]: ...
 
     def confine_agent(self, episode_dir: Path, ports: list[int], runtime: Runtime, profile_path: Path,
                       argv: list[str], logs: Sequence[Path] = ()) -> list[str]: ...
@@ -159,8 +159,9 @@ class SeatbeltBackend:
     def available(self) -> bool:
         return sys.platform == "darwin" and shutil.which("sandbox-exec") is not None
 
-    def confine_program(self, program_dir: Path, runtime: Runtime, profile_path: Path, argv: list[str]) -> list[str]:
-        profile = program_profile(program_dir, runtime)
+    def confine_program(self, program_dir: Path, runtime: Runtime, profile_path: Path, argv: list[str],
+                        logs: Sequence[Path] = ()) -> list[str]:
+        profile = program_profile(program_dir, runtime, logs)
         return confine(profile, profile_path, argv)
 
     def confine_agent(self, episode_dir: Path, ports: list[int], runtime: Runtime, profile_path: Path,
@@ -209,7 +210,9 @@ class BubblewrapBackend:
                 args += ["--bind", str(path), str(path)]
         return args
 
-    def confine_program(self, program_dir: Path, runtime: Runtime, profile_path: Path, argv: list[str]) -> list[str]:
+    def confine_program(self, program_dir: Path, runtime: Runtime, profile_path: Path, argv: list[str],
+                        logs: Sequence[Path] = ()) -> list[str]:
+        # ``logs`` needs nothing here, as for the agent (``confine_agent``)
         if not self.available():
             raise SandboxUnavailable("bubblewrap (bwrap) is not available on this Linux host")
         cmd = [*self._base_args(list(runtime.python_roots), [program_dir], unshare_net=True), "--", *argv]
@@ -307,17 +310,23 @@ def scratch_root() -> Path:
 
 def agent_profile(episode_dir: Path, ports: list[int], runtime: Runtime, logs: Sequence[Path] = ()) -> str:
     """``logs``: the files the host opened as the agent's stdout and stderr. They lie in the trajectory, under the
-    protected ecogym home; the agent may stat them (never read them). Since macOS 27.2.1 the sandbox refuses
-    ``fstat`` on a descriptor whose file it may not read, and node aborts at startup when ``fstat`` on its stdio
-    fails with anything but EBADF: after the update on 2026-11-30 every session ended within two seconds."""
+    protected ecogym home; the agent may stat them (never read them). On macOS 27.2.1 the sandbox refuses
+    ``fstat`` on a descriptor whose file the process may not read (measured: ``fstat`` fails with EPERM), and node
+    aborts at startup when ``fstat`` on its stdio fails with anything but EBADF. The same profile without this
+    allowance ran agents until the update on 2026-11-30 14:03 and failed every session within two seconds after
+    it; the system before the update was not tested, so the change in the sandbox is inferred from the timing."""
 
     allowed = " ".join(f'(remote ip "localhost:{int(port)}")' for port in ports)
     network = f"(deny network-outbound)\n(allow network-outbound {allowed})"
     return _profile(list(runtime.read_roots), [episode_dir], runtime.links, network, metadata=logs)
 
 
-def program_profile(program_dir: Path, runtime: Runtime) -> str:
-    return _profile(list(runtime.python_roots), [program_dir], runtime.links, "(deny network*)")
+def program_profile(program_dir: Path, runtime: Runtime, logs: Sequence[Path] = ()) -> str:
+    """``logs``: the file the host opened as the judged program's stderr, outside its directory: the program may
+    stat it, as the agent may its output (``agent_profile``). Python starts without it; a program that runs node,
+    or anything else that checks its stdio, would not."""
+
+    return _profile(list(runtime.python_roots), [program_dir], runtime.links, "(deny network*)", metadata=logs)
 
 
 def confine(profile: str, profile_path: Path, argv: list[str]) -> list[str]:
@@ -329,13 +338,15 @@ def confine(profile: str, profile_path: Path, argv: list[str]) -> list[str]:
     return ["sandbox-exec", "-f", str(profile_path), *argv]
 
 
-def confine_program(program_dir: Path, runtime: Runtime, profile_path: Path, argv: list[str]) -> list[str]:
-    """Confine a submitted predictor using the active platform backend (Seatbelt or Bubblewrap)."""
+def confine_program(program_dir: Path, runtime: Runtime, profile_path: Path, argv: list[str],
+                    logs: Sequence[Path] = ()) -> list[str]:
+    """Confine a submitted predictor using the active platform backend (Seatbelt or Bubblewrap); ``logs`` is the
+    file its stderr goes to (``program_profile``)."""
 
     backend = active_backend()
     if backend is None:
         raise SandboxUnavailable("no supported process confinement backend (needs macOS sandbox-exec or Linux bwrap)")
-    return backend.confine_program(program_dir, runtime, profile_path, argv)
+    return backend.confine_program(program_dir, runtime, profile_path, argv, logs)
 
 
 def confine_agent(episode_dir: Path, ports: list[int], runtime: Runtime, profile_path: Path,

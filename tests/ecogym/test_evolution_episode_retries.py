@@ -92,6 +92,93 @@ class EpisodeRetryTests(unittest.TestCase):
         self.assertEqual(len(attempts), 1 + self.evolution.config.retries)
         self.assertNotIn("service_reruns", entry)
 
+    def test_a_host_error_names_the_episode_it_logged(self):
+        """The run's page links an attempt that failed on the host to its episode, whose page says why; an error
+        raised before the episode was logged has none."""
+
+        logged = RuntimeError("the agent exited with code -6 before its first model call")
+        logged.episode = "ep:logged"  # as run_episode tags what it raises once the episode is in the ledger
+        entry, attempts = self.run_slot([RuntimeError("no workspace"), logged], Gate(down=False))
+        self.assertEqual((entry["status"], entry["episode"], len(attempts)), ("error", "ep:logged", 2))
+        entry, _ = self.run_slot([logged, RuntimeError("no workspace")], Gate(down=False))
+        self.assertIsNone(entry["episode"])
+
+    def test_a_round_that_failed_on_this_machine_stops_as_a_host_failure(self):
+        """Not as ``ServiceDown``: the model service was never asked. The reasons are counted, not repeated."""
+
+        from ecogym.evolution.loop import HostFailure, ServiceDown, _require_replies
+
+        crash = "AgentCrashed: the agent exited with code -6 before its first model call, so no provider was asked"
+        with self.assertRaises(HostFailure) as caught:
+            _require_replies([{"status": "error", "error": crash}] * 16)
+        self.assertIn(f"16× {crash}", str(caught.exception))
+        self.assertNotIsInstance(caught.exception, ServiceDown)
+        with self.assertRaises(ServiceDown) as mixed:
+            _require_replies([{"status": "error", "error": crash}, {"status": "infra_failed", "upstream_error": "503"}])
+        self.assertFalse(mixed.exception.outage)
+        _require_replies([{"status": "error", "error": crash}, {"status": "finished"}])  # one ran: the round goes on
+
+
+class EvolverCrashTests(unittest.TestCase):
+    """An evolver session in which no call reached the gateway (``AgentCrashed``)."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        bench = synthetic_bench()
+        suite = SimpleNamespace(id="synthetic", train=[bench.task.id], digest="suite",
+                                gates=SimpleNamespace(test="t", confidence=0.95), tasks=lambda _: [bench.task])
+        self.ledger_path = Path(directory.name) / "ledger.sqlite3"
+        with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+            self.evolution = Evolution(EvolveConfig(suite="synthetic", repeats=1, concurrency=1), self.ledger_path)
+        self.evolution.benches[bench.task.id] = bench
+
+    def review(self, outcomes):
+        from ecogym.evolution.evolver import EvolverSettings
+
+        def run_evolver(**kwargs):
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        with (patch("ecogym.evolution.loop.run_evolver", side_effect=run_evolver),
+              patch.object(self.evolution, "_gate", return_value=None)):
+            return self.evolution._run_evolver_session("evo:test", 1, SimpleNamespace(digest="seed"), {"rounds": []},
+                                                       Snapshot(0, {}), settings=EvolverSettings(minutes=20))
+
+    def finished(self):
+        from ecogym.kernel.ledger import Ledger
+
+        with Ledger(self.ledger_path) as ledger:
+            return [event.body for event in ledger.events("evo:test") if event.kind == "evolver_finished"]
+
+    @staticmethod
+    def crashed():
+        from ecogym.episodes.agent import AgentCrashed, Session
+
+        session = Session(status="error", exit_code=-6, killed=False, seconds=1.5, tokens=0, metered_tokens=0,
+                          llm_calls=0, answered_calls=0, failed_calls=0, refused_calls=0, final_text="",
+                          trajectory={"dir": "trajectory", "files": {}}, activity={})
+        return AgentCrashed("the agent exited with code -6 before its first model call", session)
+
+    def test_one_crash_is_reviewed_again(self):
+        """Counted as a service failure, a crashed evolver was reviewed once more; raised, one crash stopped the run."""
+
+        done = {"session": {"status": "finished", "seconds": 600.0, "stalled_seconds": 0.0, "failed_calls": 0},
+                "candidates": [{"status": "proposed"}]}
+        self.assertIs(self.review([self.crashed(), done]), done)
+        first, = self.finished()
+        self.assertEqual((first["status"], first["rerun"], first["exit_code"]), ("error", True, -6))
+        self.assertIn("AgentCrashed", first["error"])
+
+    def test_a_second_crash_stops_the_run_as_a_host_failure(self):
+        from ecogym.evolution.loop import HostFailure
+
+        with self.assertRaises(HostFailure):
+            self.review([self.crashed(), self.crashed()])
+        self.assertEqual([item.get("rerun") for item in self.finished()], [True, None])
+
 
 if __name__ == "__main__":
     unittest.main()

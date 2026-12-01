@@ -380,7 +380,9 @@ def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], 
     (run_dir / "tmp").mkdir(exist_ok=True)
     # The allowlisted environment below sets PYTHONHASHSEED. -I would ignore it. Keep -I's safe import path
     # and disabled user site explicitly, without inheriting any other PYTHON* environment variables.
-    argv = confine_program(run_dir, runtime, profile, [str(runtime.python), "-P", "-s", "-B", RUNNER])
+    stderr = profile.with_suffix(".stderr")  # outside the program's directory: it may stat it, never read it
+    argv = confine_program(run_dir, runtime, profile, [str(runtime.python), "-P", "-s", "-B", RUNNER],
+                           logs=(stderr,))
     env = {"PATH": "/usr/bin:/bin", "HOME": str(run_dir), "TMPDIR": str(run_dir / "tmp"), "LANG": "en_US.UTF-8",
            "PYTHONHASHSEED": "0", **thread_limits(JUDGE_THREADS)}
     targets, horizons = spec["targets"], spec["horizons"]
@@ -388,7 +390,6 @@ def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], 
     errors: list[str] = []
     started = time.monotonic()
     deadline = started + limits.total_seconds
-    stderr = profile.with_suffix(".stderr")
     program = _Program(argv, run_dir, env, stderr)
     limit, stopped, over = [deadline + WRITE_GRACE], [], threading.Event()
     threading.Thread(target=_watch, args=(program, limit, cancel, stopped, over), daemon=True,
