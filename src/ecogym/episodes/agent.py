@@ -339,7 +339,7 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         patch.write_text(dsh_patch(agent, home=root / "home", skills=root / "harness" / "skills", gateway=gateway,
                                    mcp=mcp), encoding="utf-8")
         env = session_env(root, runtime, gateway)
-        profile = agent_profile(root, [gateway.port, mcp.port], runtime)
+        profile = agent_profile(root, [gateway.port, mcp.port], runtime, (stdout_path, stderr_path))
         if on_start is not None:
             on_start({"dsh": dsh_version(runtime.dsh, env), "profile": profile})
         with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr, clock.awake():
@@ -347,7 +347,8 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
             while text is not None:
                 offset = stdout_path.stat().st_size  # this session's reply starts here
                 argv = confine_agent(root, [gateway.port, mcp.port], runtime, root / "agent.sb",
-                                     [str(runtime.dsh), "--profile", "headless", "--patch", str(patch), text])
+                                     [str(runtime.dsh), "--profile", "headless", "--patch", str(patch), text],
+                                     logs=(stdout_path, stderr_path))
                 process = subprocess.Popen(argv, cwd=root / "work", env=env, stdin=subprocess.DEVNULL,
                                            stdout=stdout, stderr=stderr, start_new_session=True)
                 exit_code = None

@@ -1335,7 +1335,11 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             role = "在任" if item["role"] == "incumbent" else f"候选 {item.get('candidate')}"
             roles[item["episode"]] = f"第 {gen} 代，{role}"
             ep_generations[item["episode"]] = gen
-    records = {episode: fold_episode(ledger.events(episode)) for episode in roles}
+    # a round names every attempt it made, and a ledger can lose an episode's events (on 2026-11-30 the live one
+    # had been rewritten without them): an episode with no events of its own has nothing to show
+    recorded = ledger.events_by_runs(list(roles))
+    records = {episode: fold_episode(events) for episode, events in recorded.items()
+               if events and events[0].kind == "episode_started"}
     episodes_dir = target / "episodes"
     programs: dict[str, dict[str, bytes]] = {}
     transcripts_by_ep: dict[str, str] = {}

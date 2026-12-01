@@ -924,7 +924,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
     function reasonText(catalog, reason) {
       if (!reason) return "";
-      const fixed = { improved: "通过全部门槛", below_practical_delta: "平均增益没有超过实用门槛",
+      const fixed = { improved: "通过全部门槛", pareto_improvement: "快速通道上确定性地更好：没有任务变差", below_practical_delta: "平均增益没有超过实用门槛",
         interval_crosses_zero: "增益的置信区间包含 0", better: "更好", worse: "更差", within_uncertainty: "在不确定范围内",
         credible_regression: "可信地变差", unconfirmed_regression: "变差，但只有一个回合，不作否决" };
       if (fixed[reason]) return fixed[reason];
@@ -2010,7 +2010,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                   ? h(Tag, { tone: "success" }, `胜出 ${leader.label}（Δ ${signed(leader.mean_delta, 4)}，${leader.better}/${leader.paired} 更好）`)
                   : h(Tag, { tone: "neutral" }, "未超在任，保留原起点"))
                 : h(Tag, { tone: "info" }, st.plan_id ? "小批快筛进行中" : "评审编写候选中"),
-              st.fast_track ? h(Tag, { tone: "info" }, "模板快轨") : null,
+              st.fast_track ? h(Tag, { tone: "info" }, "快速通道") : null,
               hasStageSession ? h("span", { style: { marginLeft: "auto" } },
                 h(Link, { onClick: () => go({ page: "evolver", id: `${view.run_id}|${round.generation}|${st.stage}`, back }) },
                   "看本阶段评审 →")) : null),
@@ -2260,16 +2260,18 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         const base = round.generation ? bases.get(entry.task) : null; // the colour: above or below the incumbent's mean
         return h("button", { key: entry.episode || `${entry.task}-${entry.replicate}-${entry.generation ?? ""}`, type: "button", className: "eg-score",
           "data-live": running ? "true" : undefined,
-          disabled: !entry.episode, style: { background: ok && isNum(base) ? mix(entry.score - base, 0.03) : undefined, opacity: faded ? 0.5 : undefined },
-          title: `${entry.episode || "回合没能开始"}${faded ? `：第 ${entry.generation} 代的在任回合，比较时一并计入` : ""}\n`
+          disabled: !entry.episode || entry.fast_track, style: { background: ok && isNum(base) ? mix(entry.score - base, 0.03) : undefined, opacity: faded ? 0.5 : undefined },
+          title: `${entry.fast_track ? "模板直评（快速通道）：这个版本的模板在隐藏期上评了一次，没有智能体回合" : entry.episode || "回合没能开始"}${faded ? `：第 ${entry.generation} 代的在任回合，比较时一并计入` : ""}\n`
             + `${EP_STATUS[entry.status]?.[0] || entry.status} · ${tokens(entry.tokens)} token · ${duration(entry.seconds)}`
             + `${entry.error ? `\n${String(entry.error).slice(0, 300)}` : ""}`,
           onClick: () => go({ page: "episode", id: entry.episode, back }) },
         ok ? signed(entry.score, 3) : running ? "运行中" : h("span", { className: "eg-bad" }, EP_STATUS[entry.status]?.[0] || entry.status));
       };
       const pooled = earlier.length ? Math.round((earlier.length + entries.filter((entry) => entry.role === "incumbent").length) / Math.max(1, tasks.length)) : 0;
+      const fast = entries.some((entry) => entry.fast_track);
       return h(Fragment, null,
         isLive ? hint(`本代正在运行：已实时显示 ${liveInfo.scored.length} 个已完结回合的隐藏期成绩（虚线框为运行中回合），随进度自动更新。`) : null,
+        fast ? hint("这一代走快速通道：候选只改了模板，每个版本的模板在每个训练任务的隐藏期上各评一次，没有跑智能体回合。下面的格子是模板的成绩，比较是确定性的。") : null,
         h(Table, { head: ["版本", ...tasks.map((task) => taskHead(catalog, task, "")), ["平均", "num", "各任务回合均值的平均（在任一行含淡色的早先回合）"]] },
           rows.map((row) => {
             const means = [];
@@ -2298,6 +2300,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       if (reason === "improved") {
         return h(Fragment, null, head, h("b", { className: "eg-good" }, " 通过全部门槛："),
           `增益超过实用门槛 ${signed(gates?.min_delta, 3)}，区间 ${range} 整个在 0 以上，没有任务可信变差。`);
+      }
+      if (reason === "pareto_improvement") {
+        return h(Fragment, null, head, h("b", { className: "eg-good" }, " 采纳（快速通道）："),
+          `每个版本的模板在每个任务上评了一次，成绩是确定的：增益超过实用门槛 ${signed(gates?.min_delta, 3)}，没有任务变差超过 0.0005，所以区间 ${range} 包含 0 也采纳。`);
       }
       if (reason === "interval_crosses_zero") {
         return h(Fragment, null, head, h("b", null, " 不采纳："),
@@ -3021,8 +3027,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         : Number(config.relay_stages || 1) > 1
           ? `设了 ${config.relay_stages} 阶段，但每代评审 ${config.evolver_minutes} 分钟不够每阶段 15 分钟，0.6.0 起按单段全量运行`
           : "关闭（单段全量）";
-      const fastText = config.template_fast_track ? "纯模板候选一律走确定性快轨"
-        : config.auto_fast_track ? "智能体九成以上保留模板时，纯模板候选自动走快轨（最后一代仍跑智能体）" : "常规双层回合";
+      const fastText = config.template_fast_track ? "纯模板候选一律走快速通道"
+        : config.auto_fast_track ? "智能体九成以上保留模板时，纯模板候选自动走快速通道（最后一代仍跑智能体）" : "常规双层回合";
       return h(Card, { title: "运行配置", actions: h(Button, { onClick: () => go({ tab: "expert", page: null }) }, "写专家建议") },
         h(KV, { pairs: [
           ["代数 × 每代候选", `${config.generations} × ${config.candidates}`],
@@ -3036,7 +3042,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           ["模型服务故障时", `${!isNum(config.outage_minutes) ? "–" : config.outage_minutes > 0 ? `最多等 ${config.outage_minutes} 分钟` : "不等"}`
             + `${config.auto_resume ? "；停下后后端自动继续" : ""}`],
           ["采纳后自动复核", config.check_adoptions ? "每次采纳后在训练任务的封存时期 validation 上复核" : "不复核（可以在「概览」的独立验证里补做）"],
-          ["快轨 / 早停剪枝", `${fastText}；${config.early_prune ? "第 0 重复后劣势剪枝" : "跑满全部重复"}`],
+          ["快速通道 / 早停剪枝", `${fastText}；${config.early_prune ? "第 0 重复后劣势剪枝" : "跑满全部重复"}`],
           ["代内小批接力", relayText],
           ["采纳门槛", gateText(view.gates)],
           ["训练任务", (view.suite?.train || []).map((task) => taskShort(catalog, task)).join("、")],
@@ -3116,6 +3122,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           const next = { ...old, [key]: value };
           const picked = key === "suite" ? suites.find((item) => item.id === value) : null;
           if (picked?.repeats) next.repeats = picked.repeats; // another suite: its own design
+          // each relay stage's evolver needs 15 minutes (relay.MIN_STAGE_MINUTES): give it the time it asks for
+          const stages = key === "relay_stages" ? Number(value) || 1 : 1;
+          if (stages > 1 && (Number(old.evolver_minutes) || 0) < 15 * stages) next.evolver_minutes = String(15 * stages);
           return next;
         });
       };
@@ -3259,8 +3268,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h("div", { className: "eg-checks" },
             check("auto_resume", "自动继续：服务恢复后，或后端（DSH）重启后，后端自己接着运行"),
             check("check_adoptions", "每次采纳后，在训练任务更晚的封存时期上复核一次（只重评程序，评审看不到结果）"),
-            check("template_fast_track", "纯模板确定性快轨：当候选仅改动 template/ 时，直接在隐藏期确定性比较模板，免跑昂贵的智能体回合"),
-            check("auto_fast_track", "自动快轨：上一代九成以上的回合保留了起始模板、候选又只改模板时，这一代直接比较模板（最后一代仍跑智能体）"),
+            check("template_fast_track", "快速通道：当候选仅改动 template/ 时，直接在隐藏期确定性比较模板，免跑昂贵的智能体回合"),
+            check("auto_fast_track", "自动快速通道：上一代九成以上的回合保留了起始模板、候选又只改模板时，这一代直接比较模板（最后一代仍跑智能体）"),
             check("early_prune", "第 0 重复后早停剪枝：每任务多重复时，若候选在首轮过半任务上显著劣于在任版本则跳过后续重复")))),
         problem ? h(Alert, { tone: "danger" }, problem) : null,
         h("div", { className: "eg-actions", style: { marginTop: "16px" } },

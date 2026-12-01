@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -544,6 +545,32 @@ class SandboxTests(unittest.TestCase):
         self.assertTrue(out["secret"].startswith("DENIED"), out)
         self.assertTrue(out["data"].startswith("DENIED"), out)
         self.assertTrue(out["net"].startswith("DENIED"), out)  # port 9 is not the gateway port
+
+    @unittest.skipUnless(RUNTIME is not None and RUNTIME.node_root is not None, "node not available")
+    def test_the_agent_starts_with_its_output_in_the_protected_home(self):
+        """On macOS 27.2.1 the sandbox refused fstat on the agent's stdout and stderr, files in the trajectory under
+        the protected ecogym home, and node aborted at startup: every session of evo:510569dbe1ab ended in two
+        seconds with no model call. The agent may stat those two files, and still not read them."""
+
+        import subprocess
+
+        node = str(RUNTIME.node_root / "bin" / "node")
+        script = ("const fs = require('fs'); console.log('started');"
+                  "try { fs.readFileSync(process.argv[1]); console.log('READ') } catch (e) { console.log('denied') }")
+        with (tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"ECOGYM_HOME": home}),
+              tempfile.TemporaryDirectory(dir=sbx.scratch_root()) as tmp):
+            episode = Path(tmp)
+            (episode / "work").mkdir()
+            logs = Path(home) / "trajectories" / "ep-test"
+            logs.mkdir(parents=True)
+            out, err = logs / "agent_stdout.txt", logs / "agent_stderr.txt"
+            argv = sbx.confine_agent(episode, [65000], RUNTIME, episode / "agent.sb", [node, "-e", script, str(out)],
+                                     logs=(out, err))
+            with out.open("wb") as stdout, err.open("wb") as stderr:
+                code = subprocess.run(argv, cwd=episode / "work", stdin=subprocess.DEVNULL, stdout=stdout,
+                                      stderr=stderr, timeout=120).returncode
+            self.assertEqual(code, 0, err.read_text(errors="replace")[:500])
+            self.assertEqual(out.read_text().split(), ["started", "denied"])
 
 
 class TrajectorySummaryTests(unittest.TestCase):

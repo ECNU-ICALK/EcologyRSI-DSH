@@ -42,7 +42,9 @@ A candidate is adopted only if all hold:
    the gates' own ``confidence``. The veto needs two replicates of each
    version on the task: with a single candidate episode the interval covers
    day-block noise only, and one unlucky run would read as a credible loss
-   (such a task is reported as ``unconfirmed_regression``). Verification
+   (such a task is reported as ``unconfirmed_regression``). A deterministic
+   comparison (templates judged without agents, ``deterministic``) has no such
+   spread, and its veto needs one judgment per side. Verification
    (``ecogym.evolution.verify``) has one result per version and task, so its
    verdicts never carry a per-task veto.
 
@@ -222,7 +224,8 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     its mean gain alone (``pareto_improvement``): a fix that changes only a few tasks and leaves the others
     bit-identical can never be adopted by a test over the signs of the task gains (evo:7fa21a9920cd generation 2
     rejected a 19-line numeric fix that left its healthy tasks bit-identical and took one task from −0.957 up by
-    +0.394; evo:f66f49531b52 generation 1 a similar one)."""
+    +0.394; evo:f66f49531b52 generation 1 a similar one). The per-task veto applies with one judgment per side:
+    with no run-to-run spread, a credible loss on a task is confirmed by it."""
 
     if not pairs:
         raise ValueError("a suite comparison needs at least one task")
@@ -259,8 +262,9 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         delta = point_c - point_i
         group_gains.setdefault(pair.group or pair.task, []).append(delta)
         if high < 0.0 and -delta > gates.task_cap:
-            # one run per side: the interval holds day-block noise only, not the agent's run-to-run spread
-            confirmed = min(len(pair.candidate), len(pair.incumbent)) >= VETO_REPLICATES
+            # one run per side: the interval holds day-block noise only, not the agent's run-to-run spread. A
+            # deterministic comparison has no such spread, so its single judgment confirms the loss
+            confirmed = deterministic or min(len(pair.candidate), len(pair.incumbent)) >= VETO_REPLICATES
             passed, reason = (False, "credible_regression") if confirmed else (True, "unconfirmed_regression")
         else:
             passed, reason = True, "better" if delta > 0 else "within_uncertainty"

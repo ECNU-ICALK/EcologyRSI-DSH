@@ -246,7 +246,9 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             "harness": {"digest": harness.digest, "name": harness.name, "parent": harness.parent},
             "model": agent.model, "agent": asdict(agent), "minutes": config.minutes, "tokens": config.tokens,
             "limits": asdict(config.limits), "context": config.context, "root": str(root),
-            "dsh": facts["dsh"], "sandbox": digest(facts["profile"].replace(str(root), "<episode>")),
+            "dsh": facts["dsh"], "sandbox": digest(facts["profile"].replace(str(root), "<episode>")
+                                                   .replace(str(trajectory.resolve()), "<trajectory>")
+                                                   .replace(str(trajectory), "<trajectory>")),
             "visible_rows": visible["rows"], "boundaries": visible["boundaries"], "expert_entries": len(advice),
             "expert_until": config.expert_until, "replace_margin": REPLACE_MARGIN,
             "local_selection": config.local_selection,

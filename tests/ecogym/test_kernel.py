@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from ecogym.kernel import ConfigError, Fields, canonical_json, digest
-from ecogym.kernel.ledger import Ledger, LedgerError
+from ecogym.kernel.ledger import Ledger, LedgerConflict, LedgerError, _event_hash
 
 
 class CanonicalTests(unittest.TestCase):
@@ -67,6 +67,35 @@ class LedgerTests(unittest.TestCase):
         database.close()
         with Ledger(self.path) as ledger, self.assertRaises(LedgerError):
             ledger.verify()
+
+    def test_rows_removed_and_rechained_are_detected(self):
+        """The live ledger lost 4,065 events on 2026-11-30 and its recomputed chain still verified."""
+
+        with Ledger(self.path) as ledger:
+            for index in range(5):
+                ledger.append("run:a", "step", {"i": index})
+        database = sqlite3.connect(self.path)
+        database.execute("DELETE FROM events WHERE seq IN (2, 5)")  # one in the middle, the newest
+        prev = "0" * 64
+        for seq, run_id, kind, at, body in database.execute(
+                "SELECT seq, run_id, kind, at, body FROM events ORDER BY seq").fetchall():
+            new_hash = _event_hash(prev, run_id, kind, at, body)
+            database.execute("UPDATE events SET prev = ?, hash = ? WHERE seq = ?", (prev, new_hash, seq))
+            prev = new_hash
+        database.commit()
+        database.close()
+        with Ledger(self.path) as ledger, self.assertRaises(LedgerError) as caught:
+            ledger.verify()
+        self.assertIn("2 events were removed", str(caught.exception))
+        self.assertIn("sequence numbers 2, 5", str(caught.exception))
+
+    def test_a_rolled_back_append_leaves_no_gap(self):
+        with Ledger(self.path) as ledger:
+            ledger.append("run:a", "step", {"i": 0})
+            with self.assertRaises(LedgerConflict):
+                ledger.append("run:a", "step", {"i": 1}, after=99)
+            ledger.append("run:a", "step", {"i": 2})
+            self.assertEqual(ledger.verify(), 2)
 
     def test_exposure_claimed_once(self):
         with Ledger(self.path) as ledger:
