@@ -29,7 +29,11 @@ import traceback
 import numpy as np
 import pandas as pd
 
-PROTOCOL = sys.stdout
+# Detach OS fd 1 from the protocol pipe so native C/Fortran/subprocess writes to stdout go to stderr instead
+# of corrupting the JSON IPC stream.
+_proto_fd = os.dup(1)
+os.dup2(2, 1)
+PROTOCOL = os.fdopen(_proto_fd, "w", encoding="utf-8", buffering=1)
 sys.stdout = sys.stderr
 
 

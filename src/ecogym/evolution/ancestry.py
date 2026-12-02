@@ -65,7 +65,7 @@ def _step(view: dict[str, Any], digest: str) -> dict[str, Any] | None:
             if final else {}}
 
 
-def ancestry(ledger: Ledger, digest: str, *, exclude: str = "") -> list[dict[str, Any]]:
+def ancestry(ledger: Ledger, digest: str, *, exclude: str = "", limit: int | None = LIMIT) -> list[dict[str, Any]]:
     """The runs that evolved ``digest`` (a run's starting version), newest first; the entry after a run's is about
     that run's own starting version. ``exclude`` is the run asking, never its own ancestor."""
 
@@ -76,7 +76,9 @@ def ancestry(ledger: Ledger, digest: str, *, exclude: str = "") -> list[dict[str
             runs.append(event.run_id)
     chain: list[dict[str, Any]] = []
     seen = {exclude}
-    while len(chain) < LIMIT:
+    seen_digests: set[str] = set()
+    while (limit is None or len(chain) < limit) and digest not in seen_digests:
+        seen_digests.add(digest)
         step = None
         for run_id in adopters.get(digest, []):
             if run_id in seen:

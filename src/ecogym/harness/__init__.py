@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import threading
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -120,20 +121,22 @@ class Harness:
         """Lay the harness out for one episode: AGENTS.md, skills and the starting submission."""
 
         work = episode_root / "work"
+        work.mkdir(parents=True, exist_ok=True)
         instructions = (self.root / "instructions.md").read_text(encoding="utf-8").strip()
         lessons = self.root / "memory" / "lessons.md"
         if lessons.is_file():
             instructions += "\n\n" + lessons.read_text(encoding="utf-8").strip()
         (work / "AGENTS.md").write_text(instructions + "\n", encoding="utf-8")
+        ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".*")
         skills = episode_root / "harness" / "skills"
         skills.parent.mkdir(parents=True, exist_ok=True)
         if (self.root / "skills").is_dir():
-            shutil.copytree(self.root / "skills", skills, dirs_exist_ok=True)
+            shutil.copytree(self.root / "skills", skills, dirs_exist_ok=True, ignore=ignore)
         else:
             skills.mkdir(exist_ok=True)
         if (self.root / "hooks").is_dir():
-            shutil.copytree(self.root / "hooks", episode_root / "harness" / "hooks", dirs_exist_ok=True)
-        shutil.copytree(self.root / "template", work / "submission", dirs_exist_ok=True)
+            shutil.copytree(self.root / "hooks", episode_root / "harness" / "hooks", dirs_exist_ok=True, ignore=ignore)
+        shutil.copytree(self.root / "template", work / "submission", dirs_exist_ok=True, ignore=ignore)
 
     def describe(self) -> dict[str, Any]:
         return {"digest": self.digest, "name": self.name, "parent": self.parent, "author": self.author,
@@ -143,23 +146,29 @@ class Harness:
 def content_files(root: Path) -> list[Path]:
     """Every file of a harness, relative to its root; rejects links and oversize content."""
 
-    if not (root / "harness.toml").is_file():
+    if root.is_symlink() or not root.is_dir():
+        raise HarnessError(f"{root} is not a directory")
+    if not (root / "harness.toml").is_file() or (root / "harness.toml").is_symlink():
         raise HarnessError(f"{root} has no harness.toml")
     files, total = [], 0
     for directory, names, filenames in os.walk(root, followlinks=False):
-        for name in names:
+        kept = sorted(name for name in names if not name.startswith(".") and name != "__pycache__")
+        for name in kept:
             if os.path.islink(os.path.join(directory, name)):
                 raise HarnessError(f"{Path(directory) / name}: links are not allowed in a harness")
-        names[:] = sorted(name for name in names if not name.startswith(".") and name != "__pycache__")
+        names[:] = kept
         for name in sorted(filenames):
             path = Path(directory) / name
             if name.startswith("."):
                 continue
-            if path.is_symlink():
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode):
                 raise HarnessError(f"{path}: links are not allowed in a harness")
+            if not stat.S_ISREG(info.st_mode):
+                raise HarnessError(f"{path.relative_to(root)}: only regular files are allowed in a harness")
             if path.suffix not in SUFFIXES:
                 raise HarnessError(f"{path.relative_to(root)}: file type {path.suffix or '(none)'} is not allowed")
-            total += path.stat().st_size
+            total += info.st_size
             files.append(path.relative_to(root))
     if len(files) > MAX_FILES or total > MAX_BYTES:
         raise HarnessError(f"{root}: {len(files)} files, {total} bytes exceed {MAX_FILES} files / {MAX_BYTES} bytes")

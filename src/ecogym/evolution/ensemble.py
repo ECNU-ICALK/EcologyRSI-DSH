@@ -11,6 +11,7 @@ whether the programs of different episodes complement each other.
 
 from __future__ import annotations
 
+import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -50,7 +51,7 @@ def ensemble_scores(view: dict[str, Any], bench: Callable[[str], Bench], *,
             try:
                 loaded[path] = load_predictions(Path(path), bench(entry["task"]),
                                                 expect=entry.get("predictions_digest"))
-            except (OSError, KeyError, ValueError) as error:
+            except (OSError, KeyError, ValueError, EOFError, zipfile.BadZipFile) as error:
                 loaded[path] = None
                 if failures is not None:
                     failures.append(f"{path}: {type(error).__name__}: {error}")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 from collections.abc import Sequence
 from typing import Any
 
@@ -25,9 +26,11 @@ def _e(value: Any) -> str:
 
 
 def _num(value: Any, digits: int = 4, signed: bool = False) -> str:
-    if value is None or (isinstance(value, float) and value != value):
+    if value is None or isinstance(value, bool):
         return "–"
     if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            return "–"
         return f"{value:+.{digits}f}" if signed else f"{value:.{digits}f}"
     return _e(value)
 
@@ -110,20 +113,24 @@ def _generation(generation: dict[str, Any]) -> str:
 
 
 def render_run(run: dict[str, Any], bench: Bench | None = None) -> str:
-    result = run.get("result", {})
+    result = run.get("result") or {}
     title = f"ecogym run {run['run_id']}"
     parts = [f"<!doctype html><html><head><meta charset='utf-8'><title>{_e(title)}</title><style>{_STYLE}</style>"
              "</head><body>", f"<h1>{_e(title)}</h1>",
-             f"<p class='muted'>{_e(run['task_id'])} · {_e(run.get('label') or 'no label')}"
-             f" · status {_e(run['status'])}"
-             f" · started {_e(run['started_at'])} · ecogym {_e(run.get('ecogym'))}</p>"]
-    proposer = run["proposer"]
-    config = run["config"]
+             f"<p class='muted'>{_e(run.get('task_id') or '–')} · {_e(run.get('label') or 'no label')}"
+             f" · status {_e(run.get('status') or '–')}"
+             f" · started {_e(run.get('started_at') or '–')} · ecogym {_e(run.get('ecogym') or '–')}</p>"]
+    if run.get("error"):
+        parts.append(f"<p class='bad'>Error: {_e(run['error'])}</p>")
+    proposer = run.get("proposer") or {}
+    config = run.get("config") or {}
     parts.append("<h2>Summary</h2>")
     parts.append(_table(["", "value"], [
-        ["proposer", _e(f"{proposer['name']} {json.dumps(proposer['options'])}")],
-        ["generations × candidates", _e(f"{config['generations']} × {config['candidates']} (seed {config['seed']})")],
-        ["trust region", _e(f"step ≤ {config['max_step']} of range, ≤ {config['max_changes']} coordinates")],
+        ["proposer", _e(f"{proposer.get('name', '–')} {json.dumps(proposer.get('options') or {})}")],
+        ["generations × candidates", _e(f"{config.get('generations', '–')} × {config.get('candidates', '–')} "
+                                        f"(seed {config.get('seed', '–')})")],
+        ["trust region", _e(f"step ≤ {config.get('max_step', '–')} of range, "
+                            f"≤ {config.get('max_changes', '–')} coordinates")],
         ["seed score (model_selection)", _num(result.get("seed_score"), 4, True)],
         ["final score (model_selection)", _num(result.get("incumbent_score"), 4, True)],
         ["promotions", _e(result.get("promotions", "–"))],

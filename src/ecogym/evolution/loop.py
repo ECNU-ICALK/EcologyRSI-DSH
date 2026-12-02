@@ -108,7 +108,6 @@ from ..kernel.canonical import digest
 from ..kernel.ledger import Ledger
 from ..task.spec import TaskSpec
 from ..task.suite import signed_rank_reachable, suite_spec
-from .ancestry import LIMIT as ANCESTRY_LIMIT
 from .ancestry import ancestry
 from .evidence import related_runs
 from .evolver import METHOD_RESEARCH_MODES, NAMES, EvolverSettings, run_evolver
@@ -194,6 +193,17 @@ class EvolveConfig:
     relay_candidates: int = 0  # candidates explored per relay stage (0: auto min(4, max(2, candidates)))
 
     def __post_init__(self) -> None:
+        int_fields = (
+            self.generations, self.repeats, self.concurrency, self.retries,
+            self.candidates, self.relay_stages, self.relay_batch, self.relay_candidates,
+            self.tokens, self.evolver_tokens,
+        )
+        if any(isinstance(v, bool) or not isinstance(v, int) for v in int_fields):
+            raise ValueError("integer config fields must be integers, not booleans")
+        float_fields = (self.minutes, self.evolver_minutes, self.outage_minutes)
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v))
+               for v in float_fields):
+            raise ValueError("minute budgets must be finite numbers")
         if self.generations < 1 or self.repeats < 1 or self.concurrency < 1 or self.retries < 0:
             raise ValueError("generations, repeats and concurrency must be positive, retries non-negative")
         if not 1 <= self.candidates <= 6:
@@ -206,7 +216,7 @@ class EvolveConfig:
             raise ValueError("relay_candidates must lie in 0..6")
         if self.minutes <= 0 or self.evolver_minutes <= 0 or self.tokens <= 0 or self.evolver_tokens <= 0:
             raise ValueError("budgets must be positive")
-        if not (math.isfinite(self.outage_minutes) and self.outage_minutes >= 0):
+        if self.outage_minutes < 0:
             raise ValueError("outage_minutes must be a finite number of minutes, 0 or more")
         if self.method_research not in METHOD_RESEARCH_MODES:
             raise ValueError(f"method_research must be one of {', '.join(METHOD_RESEARCH_MODES)}")
@@ -277,6 +287,9 @@ def usable(entry: dict[str, Any]) -> bool:
     its template scores about +0.224."""
 
     if entry.get("status") not in SCORED_STATUSES or not entry.get("predictions"):
+        return False
+    score = entry.get("score")
+    if score is not None and not (isinstance(score, (int, float)) and math.isfinite(float(score))):
         return False
     return score_usable(entry.get("score_status"), entry.get("score_rejudged"))
 
@@ -400,9 +413,9 @@ def latest_version(ledger: Ledger, train: Sequence[str], *, method_research: str
     for run_id, other in allowed.items():  # newest first
         if not other["adoptions"]:
             continue
-        chain = ancestry(ledger, other["incumbent"])
-        if not chain or len(chain) >= ANCESTRY_LIMIT or any(step["run_id"] not in allowed for step in chain):
-            continue  # every run in its history must qualify, and the whole history must be in view
+        chain = ancestry(ledger, other["incumbent"], limit=None)
+        if not chain or any(step["run_id"] not in allowed for step in chain):
+            continue  # every run in its history must qualify
         with contextlib.suppress(HarnessError):
             return resolve(other["incumbent"]), run_id
     return None
@@ -648,16 +661,17 @@ class Evolution:
         last = view["rounds"][-1] if view["rounds"] else {}
         unfinished_same = last if last.get("generation") == generation and not last["finished"] else {}
         plan = unfinished_same.get("plan")
+        measurement = self._measurement()
         resuming_relay = (
             not plan
             and generation > 0
             and self.config.stages > 1
             and bool(unfinished_same.get("relay_stages"))
+            and any(st.get("measurement") == measurement for st in (unfinished_same.get("relay_stages") or ()))
             and unfinished_same.get("incumbent") == incumbent.digest
             and unfinished_same.get("expert_until") is not None
             and isinstance(unfinished_same.get("guidance"), dict)
         )
-        measurement = self._measurement()
         if plan:
             if plan["incumbent"] != incumbent.digest:
                 raise ValueError("the interrupted round was planned for another incumbent than the run's finished "
@@ -804,7 +818,8 @@ class Evolution:
             "generation": generation, "incumbent": adopted["digest"] if adopted else incumbent.digest,
             "adopted": adopted["name"] if adopted else None, "outcome": "adopted" if adopted else "kept",
         })
-        self._record_template_attribution(run_id, generation, plan, jobs, entries, view)
+        if not fast_tracked:
+            self._record_template_attribution(run_id, generation, plan, jobs, entries, view)
         references = self._public_reference(research, entries, adopted["name"] if adopted else None)
         if references:
             self._log(run_id, "method_reference_checked", {"generation": generation, **references})
@@ -1644,7 +1659,8 @@ class Evolution:
             task = started["task_id"]
             entry = {"task": task, "harness": started["harness"]["digest"], "role": context["role"],
                      "candidate": context.get("candidate"), "replicate": context["replicate"],
-                     "guidance": snapshot.guidance[task], "attempt": context["attempt"]}
+                     "guidance": snapshot.guidance[task], "attempt": context["attempt"],
+                     **({"relay_stage": context["relay_stage"]} if context.get("relay_stage") is not None else {})}
             slot = _slot(entry)
             attempts[slot] = max(attempts.get(slot, 0), context["attempt"] + 1)
             if slot in recovered:
@@ -1754,7 +1770,7 @@ class Evolution:
             save_predictions(pred_path, bench, evaluation)
             pred_digest = file_digest(pred_path)
             entry.update({
-                "status": "finished" if report["status"] == "ok" else "error",
+                "status": "finished",
                 "score": report["score"],
                 "predictions": str(pred_path),
                 "predictions_digest": pred_digest,
@@ -1763,6 +1779,7 @@ class Evolution:
                 "score_stage": SCORED_STAGE,
                 "judge_protocol": JUDGE_PROTOCOL,
                 "score_status": report["status"],
+                "score_rejudged": "rejudged" in report,
                 "score_limits_match": True,
                 "seconds": report["seconds"],
             })
@@ -1879,8 +1896,11 @@ class Evolution:
 
 def _recent_template_keep_rate(view: dict[str, Any], *, min_episodes: int = 8) -> float:
     """Share of usable scored episodes that scored on their start template in the most recent finished round that
-    ran agents (including Generation 0 baseline and relay stages when the final comparison was fast-tracked)."""
+    ran agents (including Generation 0 baseline and relay stages when the final comparison was fast-tracked).
+    When the round ran episodes for the current incumbent, measure only the incumbent so rejected candidates cannot
+    push an agent-dependent incumbent over ``AUTO_FAST_TRACK_KEEP``."""
 
+    incumbent = view.get("incumbent")
     for round_ in reversed(view.get("rounds") or ()):
         if not round_.get("finished"):
             continue
@@ -1894,6 +1914,10 @@ def _recent_template_keep_rate(view: dict[str, Any], *, min_episodes: int = 8) -
         if not agents:
             continue
         eps = [e for e in agents if usable(e)]
+        if incumbent:
+            inc_eps = [e for e in eps if e.get("harness") == incumbent]
+            if inc_eps:
+                eps = inc_eps
         if len(eps) < min_episodes:
             return 0.0
         kept = sum(1 for e in eps if e.get("scored_start"))

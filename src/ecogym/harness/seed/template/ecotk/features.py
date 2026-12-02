@@ -29,7 +29,12 @@ def profile(series: pd.Series, period: int, horizon: int, cycles=(1, 2)) -> pd.S
 
 
 def time_of_day(index: pd.DatetimeIndex, period_hours: float = 24.0) -> pd.DataFrame:
-    hours = index.hour + index.minute / 60.0
+    if period_hours <= 24.0:
+        hours = index.hour + index.minute / 60.0 + index.second / 3600.0
+    elif abs(period_hours - 168.0) < 1e-6:
+        hours = index.dayofweek * 24.0 + index.hour + index.minute / 60.0 + index.second / 3600.0
+    else:
+        hours = (index.asi8 / 3_600_000_000_000.0) % period_hours
     angle = 2 * np.pi * hours / period_hours
     return pd.DataFrame({"tod_sin": np.sin(angle), "tod_cos": np.cos(angle)}, index=index)
 

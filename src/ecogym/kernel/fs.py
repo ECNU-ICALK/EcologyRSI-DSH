@@ -32,10 +32,11 @@ def copy_regular_tree(
     skip_set = set(skip_dirs)
     count = total = 0
     for directory, names, filenames in os.walk(source, followlinks=False):
-        for name in list(names):
+        kept = sorted(name for name in names if name not in skip_set and not name.startswith("."))
+        for name in kept:
             if os.path.islink(os.path.join(directory, name)):
                 raise CopyError(f"{name}: symlinks are not allowed")
-        names[:] = sorted(name for name in names if name not in skip_set and not name.startswith("."))
+        names[:] = kept
         for name in sorted(filenames):
             if skip_file is not None and skip_file(name):
                 continue
@@ -46,12 +47,24 @@ def copy_regular_tree(
             if info.st_nlink > 1:
                 raise CopyError(f"{path.relative_to(source)}: hard links are not allowed")
             count += 1
-            total += info.st_size
-            if count > max_files or total > max_bytes:
+            if count > max_files or total + info.st_size > max_bytes:
                 raise CopyError(f"more than {max_files} files or {max_bytes} bytes")
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                finfo = os.fstat(descriptor)
+                if not stat.S_ISREG(finfo.st_mode):
+                    raise CopyError(f"{path.relative_to(source)}: only regular files are allowed")
+                if finfo.st_nlink > 1:
+                    raise CopyError(f"{path.relative_to(source)}: hard links are not allowed")
+            except BaseException:
+                os.close(descriptor)
+                raise
+            remaining = max_bytes - total
             with os.fdopen(descriptor, "rb") as stream:
-                data = stream.read(max_bytes + 1)
+                data = stream.read(remaining + 1)
+            if len(data) > remaining:
+                raise CopyError(f"more than {max_files} files or {max_bytes} bytes")
+            total += len(data)
             relative = path.relative_to(source)
             destination = target / relative
             destination.parent.mkdir(parents=True, exist_ok=True)

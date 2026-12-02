@@ -28,8 +28,10 @@ import contextlib
 import copy
 import hmac
 import json
+import math
 import re
 import socket
+import sqlite3
 import statistics
 import sys
 import threading
@@ -84,12 +86,30 @@ def _flag(value: Any) -> bool:
     return value if isinstance(value, bool) else str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
-EVOLVE_FIELDS = {"harness": str, "generations": int, "candidates": int, "repeats": int, "minutes": float,
-                 "tokens": int, "model": str, "evolver_minutes": float, "evolver_tokens": int, "evolver_model": str,
-                 "concurrency": int, "retries": int, "outage_minutes": float, "auto_resume": _flag,
+def _int(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError("expected an integer, got boolean")
+    return int(value)
+
+
+def _float(value: Any) -> float:
+    if isinstance(value, bool):
+        raise ValueError("expected a number, got boolean")
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError("expected a finite number")
+    return out
+
+
+_HARNESS_REF = re.compile(r"^(?:seed|[0-9a-f]{4,64})$")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]", "::1"})
+
+EVOLVE_FIELDS = {"harness": str, "generations": _int, "candidates": _int, "repeats": _int, "minutes": _float,
+                 "tokens": _int, "model": str, "evolver_minutes": _float, "evolver_tokens": _int, "evolver_model": str,
+                 "concurrency": _int, "retries": _int, "outage_minutes": _float, "auto_resume": _flag,
                  "check_adoptions": _flag, "method_research": str, "local_selection": str,
                  "template_fast_track": _flag, "auto_fast_track": _flag, "early_prune": _flag,
-                 "relay_stages": int, "relay_batch": int, "relay_candidates": int}
+                 "relay_stages": _int, "relay_batch": _int, "relay_candidates": _int}
 HARNESS_TEXT = ("instructions.md", "memory/lessons.md", "harness.toml")
 ARENA = "方法竞技"
 
@@ -273,21 +293,30 @@ class _LedgerBroadcaster:
                     with self._cond:
                         if self._subscribers <= 0:
                             return
-                    latest = ledger.last_seq()
-                    if latest > current:
-                        delta = ledger.events_since(current)
-                        runs = list(dict.fromkeys(ev.run_id for ev in delta))
-                        kinds = list(dict.fromkeys(ev.kind for ev in delta))
-                        payload = {"seq": latest, "count": len(delta), "runs": runs[:50], "kinds": kinds[:20]}
-                        with self._cond:
-                            self._last_batch = (current, latest, payload)
-                            self._seq = latest
-                            self._cond.notify_all()
-                        current = latest
-                        continue
+                    try:
+                        latest = ledger.last_seq()
+                        if latest > current:
+                            delta = ledger.events_since(current)
+                            if delta:
+                                end_seq = delta[-1].seq
+                                runs = list(dict.fromkeys(ev.run_id for ev in delta))
+                                kinds = list(dict.fromkeys(ev.kind for ev in delta))
+                                payload = {"seq": end_seq, "count": len(delta), "runs": runs[:50], "kinds": kinds[:20]}
+                                with self._cond:
+                                    self._last_batch = (current, end_seq, payload)
+                                    self._seq = max(self._seq, end_seq)
+                                    self._cond.notify_all()
+                                current = end_seq
+                                continue
+                    except (sqlite3.Error, OSError):
+                        pass
                     self._closing.wait(SSE_POLL_SECONDS)
         except Exception:
+            pass
+        finally:
             with self._cond:
+                if self._thread is threading.current_thread():
+                    self._thread = None
                 self._cond.notify_all()
 
 
@@ -303,7 +332,8 @@ class Service:
         self.token = token
         self._benches: dict[str, Bench] = {}
         self._lock = threading.Lock()
-        self._jobs = threading.Lock()  # held from "is it running?" until the new thread is registered
+        self._state_lock = threading.Lock()  # guards _errors, _resume_notes, _model_checks
+        self._jobs = threading.RLock()  # held from "is it running?" until the new thread is registered
         self._stops: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._errors: dict[str, str] = {}  # failures raised before a run could log anything
@@ -341,12 +371,16 @@ class Service:
                 self._cancels.pop(key, None)
             for key in [k for k, thread in self._exporting.items() if not thread.is_alive()]:
                 self._exporting.pop(key, None)
-        with self._lock:
+            for key in [k for k, thread in self._threads.items()
+                        if not thread.is_alive() and k not in self._evolutions]:
+                self._threads.pop(key, None)
+                self._stops.pop(key, None)
+        with self._state_lock:
             for key in [k for k, (stamp, _) in list(self._model_checks.items()) if now - stamp >= MODEL_CHECK_SECONDS]:
                 self._model_checks.pop(key, None)
-        for store in (self._errors, self._resume_notes):
-            while len(store) > MAX_TRACKED_ERRORS:
-                store.pop(next(iter(store)), None)
+            for store in (self._errors, self._resume_notes):
+                while len(store) > MAX_TRACKED_ERRORS:
+                    store.pop(next(iter(store)), None)
 
     def _sync_read_model(self, ledger: Ledger) -> int:
         """Keep evolution views, spending, and episode summaries synchronized with ``ledger.last_seq()``."""
@@ -532,14 +566,17 @@ class Service:
             item["stale"] = not item["active"] and self._stale(view)
             runs.append(item)
         known = {item["run_id"] for item in runs}
-        for run_id, error in self._errors.items():
+        with self._state_lock:
+            errors_snapshot = list(self._errors.items())
+        for run_id, error in errors_snapshot:
             if run_id.startswith("evo:") and run_id not in known:
                 runs.append({"run_id": run_id, "status": "failed", "error": error, "active": False})
         return list(reversed(runs))
 
     def _alive(self, run_id: str, *, verifying: bool = False) -> bool:
-        thread = (self._verifying if verifying else self._threads).get(run_id)
-        return thread is not None and thread.is_alive()
+        with self._jobs:
+            thread = (self._verifying if verifying else self._threads).get(run_id)
+            return thread is not None and thread.is_alive()
 
     def _stale(self, view: dict[str, Any]) -> bool:
         """Says running, but no thread of this service runs it and its owner process is gone (``loop.stale``);
@@ -561,8 +598,9 @@ class Service:
                     raise ApiError(HTTPStatus.NOT_FOUND, f"no evolution run {run_id}")
                 view = copy.deepcopy(cached)
                 spent = copy.deepcopy(self._evo_spent.get(run_id))
-                ep_refs = self._ep_refs
+                ep_refs = dict(self._ep_refs)
                 cached_ancestry = self._evo_ancestry.get(run_id)
+                cache_seq = self._cache_seq
             references: dict[str, Any] = {}
             for round_ in view["rounds"]:
                 for entry in round_["episodes"]:
@@ -572,13 +610,16 @@ class Service:
             if cached_ancestry is None:
                 cached_ancestry = ancestry(ledger, view["seed"]["digest"], exclude=run_id)
                 with self._cache_lock:
-                    self._evo_ancestry[run_id] = cached_ancestry
+                    if self._cache_seq == cache_seq:
+                        self._evo_ancestry[run_id] = cached_ancestry
             view["ancestry"] = copy.deepcopy(cached_ancestry)
             view["spent"] = spent if spent is not None else spent_by(ledger, view)
         view["active"] = self._alive(run_id)
         view["verifying"] = self._alive(run_id, verifying=True)
         view["stale"] = not view["active"] and self._stale(view)
-        view["error"] = view.get("error") or self._errors.get(run_id)
+        with self._state_lock:
+            recorded_error = self._errors.get(run_id)
+        view["error"] = view.get("error") or recorded_error
         view["task_references"] = references
         view["resume_plan"] = self.resume_plan(view)
         return view
@@ -610,17 +651,19 @@ class Service:
         from .evolution import Evolution, EvolveConfig
         from .task.suite import suite_spec
 
-        try:
-            values = {key: kind(body[key]) for key, kind in EVOLVE_FIELDS.items()
-                      if body.get(key) not in (None, "")}
-            values.setdefault("repeats", suite_spec(str(body["suite"])).repeats)  # the suite's design
-            config = EvolveConfig(suite=str(body["suite"]), method_registry=environ.get("ECOGYM_METHOD_REGISTRY"),
-                                  **values)
-            evolution = Evolution(config, self.ledger_path)
-            run_id = evolution.start(label=str(body.get("label", ""))[:200])
-        except (KeyError, TypeError, ValueError, OSError) as error:
-            raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
         with self._jobs:
+            if self._closing.is_set():
+                raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "the service is shutting down")
+            try:
+                values = {key: kind(body[key]) for key, kind in EVOLVE_FIELDS.items()
+                          if body.get(key) not in (None, "")}
+                values.setdefault("repeats", suite_spec(str(body["suite"])).repeats)  # the suite's design
+                config = EvolveConfig(suite=str(body["suite"]), method_registry=environ.get("ECOGYM_METHOD_REGISTRY"),
+                                      **values)
+                evolution = Evolution(config, self.ledger_path)
+                run_id = evolution.start(label=str(body.get("label", ""))[:200])
+            except (KeyError, TypeError, ValueError, OSError) as error:
+                raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
             self._launch(run_id, evolution)
         return {"run_id": run_id}
 
@@ -633,7 +676,8 @@ class Service:
             try:
                 evolution.run(run_id, stop=stop.is_set)
             except Exception as error:  # logged as evolve_failed by the loop
-                self._errors[run_id] = f"{type(error).__name__}: {error}"
+                with self._state_lock:
+                    self._errors[run_id] = f"{type(error).__name__}: {error}"
             finally:
                 with self._jobs:  # a finished run keeps no benches or predictions in memory
                     if self._evolutions.get(run_id) is evolution:
@@ -678,7 +722,8 @@ class Service:
             except (ValueError, RunBusy, LedgerConflict) as error:
                 raise ApiError(HTTPStatus.CONFLICT, f"{error}" + ("; resume with force" if isinstance(error, RunBusy)
                                                                   else "")) from None
-            self._errors.pop(run_id, None)
+            with self._state_lock:
+                self._errors.pop(run_id, None)
             self._launch(run_id, evolution)
 
     def resumable(self, view: dict[str, Any]) -> str | None:
@@ -726,7 +771,8 @@ class Service:
         for view in views:
             why = self.resumable(view)
             if why is None:
-                self._resume_notes.pop(view["run_id"], None)
+                with self._state_lock:
+                    self._resume_notes.pop(view["run_id"], None)
                 continue
             item: dict[str, Any] = {"run_id": view["run_id"], "why": why, "at": datetime.now(UTC).isoformat()}
             if why == "service_down":
@@ -742,7 +788,8 @@ class Service:
                     item["resumed"] = True
                 except ApiError as error:
                     item.update(resumed=False, error=str(error))
-            self._resume_notes[view["run_id"]] = item
+            with self._state_lock:
+                self._resume_notes[view["run_id"]] = item
             found.append(item)
         return found
 
@@ -755,7 +802,8 @@ class Service:
         if why is None:
             return None
         used = sum(1 for item in view.get("resumes", []) if item.get("by") == "auto")
-        note = self._resume_notes.get(view["run_id"]) or {}
+        with self._state_lock:
+            note = dict(self._resume_notes.get(view["run_id"]) or {})
         return {"why": why, "enabled": self.auto_resuming, "left": AUTO_RESUME_LIMIT - used,
                 "every_seconds": AUTO_RESUME_EVERY, "checked_at": note.get("at"),
                 "waiting_for": note.get("waiting_for"), "error": note.get("error")}
@@ -802,7 +850,8 @@ class Service:
                 raise ApiError(HTTPStatus.NOT_FOUND, str(error)) from None
             except (ValueError, RunBusy, LedgerConflict) as error:
                 raise ApiError(HTTPStatus.CONFLICT, str(error)) from None
-            self._errors.pop(run_id, None)
+            with self._state_lock:
+                self._errors.pop(run_id, None)
         return {"run_id": run_id, "finished": True, **result}
 
     def verify_evolution(self, run_id: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -814,6 +863,8 @@ class Service:
             raise ApiError(HTTPStatus.BAD_REQUEST, "verify needs kind holdout, kind sealed with a sealed stage, "
                                                    "or kind adoptions")
         with self._jobs:  # one at a time: verifications of runs that share a version claim the same exposures
+            if self._closing.is_set():
+                raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "the service is shutting down")
             busy = next((other for other, thread in self._verifying.items() if thread.is_alive()), None)
             if busy is not None:
                 raise ApiError(HTTPStatus.CONFLICT, f"{run_id} is already being verified" if busy == run_id
@@ -839,19 +890,26 @@ class Service:
                     else:
                         verify_sealed(self.ledger_path, run_id, str(stage), cancel=cancel)
                 except Exception as error:
-                    self._errors[run_id] = f"verification failed: {type(error).__name__}: {error}"
+                    with self._state_lock:
+                        self._errors[run_id] = f"verification failed: {type(error).__name__}: {error}"
 
-            self._errors.pop(run_id, None)
+            with self._state_lock:
+                self._errors.pop(run_id, None)
             thread = threading.Thread(target=work, name=f"verify {run_id}", daemon=True)
             self._verifying[run_id] = thread
             thread.start()
         return {"run_id": run_id, "verifying": stage if kind == "sealed" else kind}
 
     def _orphaned(self, item: dict[str, Any]) -> bool:
-        """Says running, belongs to a run this service does not run, and started before the service did."""
+        """Says running, belongs to a run that is not live (here or in another live process), and started before
+        this service did."""
 
         run_id = (item.get("context") or {}).get("evolution")
         if item.get("status") != "running" or not run_id or self._alive(run_id) or self._alive(run_id, verifying=True):
+            return False
+        with self._cache_lock:
+            parent = self._evo_views.get(run_id)
+        if parent is not None and parent.get("status") == "running" and not self._stale(parent):
             return False
         return datetime.fromisoformat(item["started_at"]) < self.started
 
@@ -931,11 +989,11 @@ class Service:
         if latest > cursor:
             with Ledger(self.ledger_path) as ledger:
                 delta = ledger.events_since(cursor)
-                latest = ledger.last_seq()
-            cursor = latest
-            runs = list(dict.fromkeys(ev.run_id for ev in delta))
-            kinds = list(dict.fromkeys(ev.kind for ev in delta))
-            yield "update", {"seq": latest, "count": len(delta), "runs": runs[:50], "kinds": kinds[:20]}
+            if delta:
+                cursor = delta[-1].seq
+                runs = list(dict.fromkeys(ev.run_id for ev in delta))
+                kinds = list(dict.fromkeys(ev.kind for ev in delta))
+                yield "update", {"seq": cursor, "count": len(delta), "runs": runs[:50], "kinds": kinds[:20]}
 
         self._broadcaster.subscribe()
         try:
@@ -947,7 +1005,9 @@ class Service:
                     if payload is None:
                         with Ledger(self.ledger_path) as ledger:
                             delta = ledger.events_since(cursor)
-                            new_seq = ledger.last_seq()
+                        if not delta:
+                            continue
+                        new_seq = delta[-1].seq
                         runs = list(dict.fromkeys(ev.run_id for ev in delta))
                         kinds = list(dict.fromkeys(ev.kind for ev in delta))
                         payload = {"seq": new_seq, "count": len(delta), "runs": runs[:50], "kinds": kinds[:20]}
@@ -986,6 +1046,8 @@ class Service:
     def harness(self, ref: str) -> dict[str, Any]:
         from .harness import HarnessError, content_files, resolve
 
+        if not _HARNESS_REF.fullmatch(ref):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "harness ref must be 'seed' or a stored hex digest")
         try:
             harness = resolve(ref)
         except HarnessError as error:
@@ -998,26 +1060,31 @@ class Service:
     def harness_diff(self, before: str, after: str) -> list[dict[str, Any]]:
         from .harness import HarnessError, diff, resolve
 
+        if not _HARNESS_REF.fullmatch(before) or not _HARNESS_REF.fullmatch(after):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "harness ref must be 'seed' or a stored hex digest")
         try:
             return diff(resolve(before).root, resolve(after).root)
         except HarnessError as error:
             raise ApiError(HTTPStatus.NOT_FOUND, str(error)) from None
 
     def model_check(self, body: dict[str, Any]) -> dict[str, Any]:
-        """Can this model run now? Route, model and key, then one tiny request (cached for ten minutes)."""
+        """Can this model run now? Route, model and key, then one tiny request (successful checks cached 10 min)."""
 
         from .episodes import providers
 
         ref = str(body.get("model") or "").strip()
-        cached = self._model_checks.get(ref)
+        with self._state_lock:
+            cached = self._model_checks.get(ref)
         if cached is not None and time.monotonic() - cached[0] < MODEL_CHECK_SECONDS:
             return cached[1]
         try:
             canonical = providers.check(ref)
             result = {"model": canonical, "ok": True, "note": providers.probe(canonical)}
         except providers.ModelError as error:
-            result = {"model": ref, "ok": False, "error": str(error)}
-        self._model_checks[ref] = (time.monotonic(), result)
+            return {"model": ref, "ok": False, "error": str(error)}
+        if result.get("note") == "ok":
+            with self._state_lock:
+                self._model_checks[ref] = (time.monotonic(), result)
         return result
 
     def model_benchmark(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -1032,10 +1099,11 @@ class Service:
         if not 1 <= len(cleaned) <= 6:
             raise ApiError(HTTPStatus.BAD_REQUEST, "benchmark needs 1 to 6 model references")
         try:
-            probes = max(1, min(12, int(body.get("probes") or 6)))
-            concurrency = max(1, min(6, int(body.get("concurrency") or 3)))
-            timeout = max(5.0, min(60.0, float(body.get("timeout") or 25.0)))
-            context_chars = max(0, min(16_000, int(body.get("context_chars", 4000))))
+            probes = max(1, min(12, _int(body["probes"]) if body.get("probes") is not None else 6))
+            concurrency = max(1, min(6, _int(body["concurrency"]) if body.get("concurrency") is not None else 3))
+            timeout = max(5.0, min(60.0, _float(body["timeout"]) if body.get("timeout") is not None else 25.0))
+            context_chars = max(0, min(16_000, _int(body["context_chars"]) if body.get("context_chars") is not None
+                                       else 4000))
         except (TypeError, ValueError) as error:
             raise ApiError(HTTPStatus.BAD_REQUEST, str(error)) from None
 
@@ -1134,11 +1202,15 @@ class Service:
 
     def exports(self) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
-        for export_id, thread in sorted(self._exporting.items(), reverse=True):
+        with self._jobs:
+            export_threads = sorted(self._exporting.items(), reverse=True)
+        with self._state_lock:
+            errors = dict(self._errors)
+        for export_id, thread in export_threads:
             if thread.is_alive():
                 items.append({"id": export_id, "path": str(self._exports_root() / export_id), "running": True})
-            elif export_id in self._errors:
-                items.append({"id": export_id, "running": False, "error": self._errors[export_id]})
+            elif export_id in errors:
+                items.append({"id": export_id, "running": False, "error": errors[export_id]})
         for manifest in sorted(self._exports_root().glob("*/manifest.json"), reverse=True):
             try:
                 body = json.loads(manifest.read_text(encoding="utf-8"))
@@ -1154,18 +1226,23 @@ class Service:
         from .task.suite import suite_spec
 
         try:
-            min_score = None if body.get("min_score") is None else float(body["min_score"])
+            min_score = None if body.get("min_score") is None else _float(body["min_score"])
+            margin = _float(body["margin"]) if body.get("margin") is not None else 0.02
+            if margin < 0:
+                raise ValueError("margin must be non-negative")
             holdout_of = body.get("holdout_of") or []
             if not isinstance(holdout_of, list) or not all(isinstance(item, str) for item in holdout_of):
                 raise TypeError("holdout_of must be a list of suite ids")
             for suite in holdout_of:
                 suite_spec(suite)  # an unknown suite fails here, not in the export thread
             options = {"min_score": min_score, "include_failed": bool(body.get("include_failed", False)),
-                       "evolver": bool(body.get("evolver", True)), "margin": float(body.get("margin", 0.02)),
+                       "evolver": bool(body.get("evolver", True)), "margin": margin,
                        "cross_prompt": bool(body.get("cross_prompt", False)), "holdout_of": holdout_of}
         except (TypeError, ValueError, KeyError) as error:
             raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
         with self._jobs:
+            if self._closing.is_set():
+                raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "the service is shutting down")
             if any(thread.is_alive() for thread in self._exporting.values()):
                 raise ApiError(HTTPStatus.CONFLICT, "an export is already running")
             export_id = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -1180,7 +1257,8 @@ class Service:
                 try:
                     export(self.ledger_path, target, **options)
                 except Exception as error:
-                    self._errors[export_id] = f"{type(error).__name__}: {error}"
+                    with self._state_lock:
+                        self._errors[export_id] = f"{type(error).__name__}: {error}"
 
             thread = threading.Thread(target=work, name=f"export {export_id}", daemon=True)
             self._exporting[export_id] = thread
@@ -1236,7 +1314,11 @@ class Service:
         with self._jobs:
             stops, cancels = list(self._stops.values()), list(self._cancels.values())
             evolutions = dict(self._evolutions)
-            threads = {**self._threads, **{f"verify {key}": value for key, value in self._verifying.items()}}
+            threads = {
+                **self._threads,
+                **{f"verify {key}": value for key, value in self._verifying.items()},
+                **{f"export {key}": value for key, value in self._exporting.items()},
+            }
         for evolution in evolutions.values():  # a shutdown, not a person: the run may resume by itself
             if evolution.stop_reason is None:
                 evolution.stop_reason = "shutdown"
@@ -1260,13 +1342,16 @@ class Service:
 
     def _run_view(self, ledger: Ledger, run_id: str) -> dict[str, Any]:
         events = ledger.events(run_id)
-        thread = self._threads.get(run_id)
-        alive = thread is not None and thread.is_alive()
+        with self._jobs:
+            thread = self._threads.get(run_id)
+            alive = thread is not None and thread.is_alive()
+        with self._state_lock:
+            recorded_error = self._errors.get(run_id)
         if not events:
-            if thread is None:
+            if thread is None and recorded_error is None:
                 raise ApiError(HTTPStatus.NOT_FOUND, f"no run {run_id}")
             status = "starting" if alive else "failed"
-            return {"run_id": run_id, "status": status, "active": alive, "error": self._errors.get(run_id),
+            return {"run_id": run_id, "status": status, "active": alive, "error": recorded_error,
                     "generations": [], "sealed": []}
         view = fold(events)
         view["active"] = alive
@@ -1342,9 +1427,11 @@ class Service:
             genome = body.get("genome")
             seed = bench.genome(genome) if genome else bench.preset(str(body.get("preset", "")))
             config = RunConfig(
-                generations=int(body.get("generations", 3)), candidates=int(body.get("candidates", 4)),
-                seed=int(body.get("seed", 0)), max_step=float(body.get("max_step", 0.15)),
-                max_changes=int(body.get("max_changes", 3)),
+                generations=_int(body["generations"]) if body.get("generations") is not None else 3,
+                candidates=_int(body["candidates"]) if body.get("candidates") is not None else 4,
+                seed=_int(body["seed"]) if body.get("seed") is not None else 0,
+                max_step=_float(body["max_step"]) if body.get("max_step") is not None else 0.15,
+                max_changes=_int(body["max_changes"]) if body.get("max_changes") is not None else 3,
             )
             proposer = make_proposer(str(body.get("proposer", "sweep")), body.get("options") or {})
         except (KeyError, TypeError, ValueError) as error:
@@ -1360,25 +1447,37 @@ class Service:
             except RunStopped:
                 pass
             except Exception as error:  # logged as run_failed by the arena once the run has started
-                self._errors[run_id] = f"{type(error).__name__}: {error}"
+                with self._state_lock:
+                    self._errors[run_id] = f"{type(error).__name__}: {error}"
+            finally:
+                with self._jobs:
+                    if self._threads.get(run_id) is threading.current_thread():
+                        self._threads.pop(run_id, None)
+                        self._stops.pop(run_id, None)
 
-        thread = threading.Thread(target=work, name=run_id, daemon=True)
-        self._stops[run_id] = stop
-        self._threads[run_id] = thread
-        thread.start()
+        with self._jobs:
+            if self._closing.is_set():
+                raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "the service is shutting down")
+            thread = threading.Thread(target=work, name=run_id, daemon=True)
+            self._stops[run_id] = stop
+            self._threads[run_id] = thread
+            thread.start()
         return {"run_id": run_id}
 
     def stop(self, run_id: str) -> dict[str, Any]:
-        if run_id not in self._stops:
-            raise ApiError(HTTPStatus.NOT_FOUND, f"{run_id} is not running in this service")
-        if run_id in self._evolutions:
-            self._evolutions[run_id].stop_reason = "user"
-        self._stops[run_id].set()
+        with self._jobs:
+            stop_event = self._stops.get(run_id)
+            if stop_event is None:
+                raise ApiError(HTTPStatus.NOT_FOUND, f"{run_id} is not running in this service")
+            evolution = self._evolutions.get(run_id)
+            if evolution is not None:
+                evolution.stop_reason = "user"
+            stop_event.set()
         return {"run_id": run_id, "stopping": True}
 
     def _finished(self, run_id: str) -> tuple[dict[str, Any], Bench]:
         view = self.run(run_id)
-        if view["status"] != "finished":
+        if view["status"] != "finished" or "task_id" not in view:
             raise ApiError(HTTPStatus.CONFLICT, f"{run_id} has not finished")
         return view, self.bench(view["task_id"])
 
@@ -1394,6 +1493,8 @@ class Service:
 
     def cells(self, run_id: str) -> dict[str, Any]:
         view = self.run(run_id)
+        if "task_id" not in view or "seed" not in view:
+            raise ApiError(HTTPStatus.CONFLICT, f"{run_id} has not started yet")
         bench = self.bench(view["task_id"])
         methods = {"seed": bench.genome(view["seed"])}
         if view.get("result"):
@@ -1407,7 +1508,7 @@ class Service:
 
     def report(self, run_id: str) -> str:
         view = self.run(run_id)
-        return render_run(view, self.bench(view["task_id"]) if view.get("result") else None)
+        return render_run(view, self.bench(view["task_id"]) if view.get("result") and "task_id" in view else None)
 
 
 def _handler(service: Service) -> type[BaseHTTPRequestHandler]:
@@ -1456,21 +1557,38 @@ def _handler(service: Service) -> type[BaseHTTPRequestHandler]:
             self.wfile.flush()
 
         def _authorized(self) -> bool:
+            if service.token is None:
+                host = (self.headers.get("Host") or "").strip().lower()
+                if host:
+                    hostname = host.split("]", 1)[0] + "]" if host.startswith("[") else host.split(":", 1)[0]
+                    if hostname not in _LOOPBACK_HOSTS:
+                        return False
+                return True
             given = (self.headers.get("Authorization") or "").encode("utf-8", "replace")
-            return service.token is None or hmac.compare_digest(given, f"Bearer {service.token}".encode())
+            return hmac.compare_digest(given, f"Bearer {service.token}".encode())
 
         def _body(self) -> dict[str, Any]:
             """A POST's JSON object; checked before any route runs."""
 
             if self.headers.get("X-Ecogym") != "1":
                 raise ApiError(HTTPStatus.FORBIDDEN, "POST requests need the X-Ecogym: 1 header")
-            length = int(self.headers.get("Content-Length") or 0)
+            raw_len = self.headers.get("Content-Length")
+            try:
+                length = int(raw_len) if raw_len not in (None, "") else 0
+            except ValueError:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "invalid Content-Length") from None
+            if length < 0:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "negative Content-Length")
             if self.headers.get("Transfer-Encoding") or length > MAX_BODY:
                 self.close_connection = True  # the body stays unread; it must not be parsed as a request
                 if length > MAX_BODY:
                     raise ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "body too large")
                 raise ApiError(HTTPStatus.LENGTH_REQUIRED, "POST bodies need a Content-Length")
-            body = json.loads(self.rfile.read(length) or b"{}")
+            raw = self.rfile.read(length) if length else b""
+            if len(raw) != length:
+                self.close_connection = True
+                raise ApiError(HTTPStatus.BAD_REQUEST, "truncated request body")
+            body = json.loads(raw or b"{}")
             if not isinstance(body, dict):
                 raise ApiError(HTTPStatus.BAD_REQUEST, "the body must be a JSON object")
             return body

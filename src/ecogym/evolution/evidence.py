@@ -42,6 +42,8 @@ import difflib
 import gzip
 import json
 import re
+import tarfile
+import zipfile
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -296,27 +298,31 @@ def _attribution_rows(attribution: dict[str, Any], round_: dict[str, Any], recor
         scored = record.get("scored") or {}
         label = "incumbent" if entry.get("role") == "incumbent" else entry.get("candidate")
         template = templates.get((label, entry.get("task")))
-        if (not _entry_scored_usable(entry, scored) or scored.get("start") or scored.get("auto")
+        if (not _entry_scored_usable(entry, scored) or scored.get("start")
+                or (scored.get("auto") and not scored.get("auto_ratchet"))
                 or type(scored.get("n")) is not int or template is None
                 or not isinstance(scored.get("score"), (int, float))):
             continue
-        submission = next((item for item in record.get("submissions") or [] if item.get("n") == scored["n"]), {})
+        ratchet = bool(scored.get("auto_ratchet"))
+        source_pool = (record.get("evaluations") or []) if ratchet else (record.get("submissions") or [])
+        submission = next((item for item in source_pool if item.get("n") == scored["n"]), {})
         local = (submission.get("local_selection") or {}).get("delta")
         if not isinstance(local, (int, float)):
             start = ((record.get("start") or {}).get("local") or {}).get("score")
             score = (submission.get("local") or {}).get("score")
             local = score - start if isinstance(score, (int, float)) and isinstance(start, (int, float)) else None
-        replaced.append((scored["score"] - template, entry, scored["n"], local))
+        replaced.append((scored["score"] - template, entry, scored["n"], local, ratchet))
     if replaced:
         replaced.sort(key=lambda item: item[0])
         worse = sum(1 for hidden, *_ in replaced if hidden < 0)
         lines += ["", f"提交替换了模板的回合 {len(replaced)} 个：隐藏期上比模板好 {len(replaced) - worse} 个、"
                       f"差 {worse} 个，平均 {_signed(_mean([hidden for hidden, *_ in replaced]), 4)}。从最差的开始列出"
                       "（本地增益是这次提交在本地检验期上相对模板的增益）："]
-        for hidden, entry, number, local in replaced[:REPLACEMENT_LINES]:
+        for hidden, entry, number, local, ratchet in replaced[:REPLACEMENT_LINES]:
             version = "在任" if entry.get("role") == "incumbent" else f"候选 {entry.get('candidate')}"
+            what = f"第 {number} 次本地检验（自动保底）" if ratchet else f"第 {number} 次提交"
             lines.append(f"- {version} `{entry.get('task')}` 重复 {entry.get('replicate', 0)}"
-                         f"（`{entry.get('episode')}`）：第 {number} 次提交，本地 {_signed(local, 4)} → "
+                         f"（`{entry.get('episode')}`）：{what}，本地 {_signed(local, 4)} → "
                          f"隐藏期 {_signed(hidden, 4)}")
         if len(replaced) > REPLACEMENT_LINES:
             lines.append(f"- 另有 {len(replaced) - REPLACEMENT_LINES} 个，见各回合的 summary.md。")
@@ -422,8 +428,12 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                       "按模板评分的回合：" + "；".join(f"{names.get(harness, '')} `{harness[:12]}` {done}/{total}"
                                                 for harness, (done, total) in kept.items()) + "。"]
     measured = [round_ for round_ in view["rounds"] if round_["finished"] and round_.get("template_attribution")]
+    usable_measured = [
+        round_ for round_ in measured
+        if (round_.get("template_attribution") or {}).get("status") in ("complete", "partial")
+    ]
     if measured:
-        round_ = measured[-1]
+        round_ = usable_measured[-1] if usable_measured else measured[-1]
         attribution = round_["template_attribution"]
         lines += ["", f"## 第 {round_['generation']} 代的起始模板与提交表现", "",
                   "固定模板和各回合提交在相同的开发期预测起点评分。回合超出模板的分差含候选选择与运行波动，"
@@ -608,6 +618,26 @@ def archive(view: dict[str, Any], archived: Mapping[str, Any] | None = None) -> 
             if candidate.get("proposal"):
                 lines += ["", "提案（节选）：", "", "> " + _clip(candidate["proposal"], 1500).replace("\n", "\n> ")]
             lines.append("")
+        promoted_digests = {c.get("digest") for c in round_["candidates"] if c.get("digest")}
+        relay_stages = round_.get("relay_stages") or ()
+        if relay_stages:
+            screened_lines: list[str] = []
+            for st in relay_stages:
+                rankings = {r.get("name"): r for r in (st.get("ranking") or ()) if isinstance(r, dict)}
+                for cand in st.get("candidates") or ():
+                    if cand.get("carried_leader") or (cand.get("digest") and cand["digest"] in promoted_digests):
+                        continue
+                    rank = rankings.get(cand.get("name")) or {}
+                    delta_s = _signed(rank.get("delta"), 4) if isinstance(rank.get("delta"), (int, float)) else "–"
+                    mean_s = _signed(rank.get("mean"), 4) if isinstance(rank.get("mean"), (int, float)) else "–"
+                    ver = str(cand.get("digest") or "无有效版本")[:12]
+                    summ = _clip(cand.get("summary", ""), 240)
+                    screened_lines.append(
+                        f"- 接力阶段 {st.get('stage')} 候选 `{cand.get('label') or cand.get('name')}` `{ver}`："
+                        f"初筛 Δ {delta_s}（均分 {mean_s}，未晋级终审）。{summ}"
+                    )
+            if screened_lines:
+                lines += ["### 接力初筛未晋级候选（避免重复试错）", "", *screened_lines, ""]
         if round_["notes"]:
             lines += ["评审员的笔记：", *[f"- [{note.get('kind')}] {_clip(note.get('text', ''), NOTE_LIMIT)}"
                                     for note in round_["notes"]], ""]
@@ -847,6 +877,7 @@ def prior_runs(ledger: Ledger, view: dict[str, Any], runs: Sequence[dict[str, An
         lines = [f"## `{run_id}`（{str(other.get('started_at', ''))[:10]}，起点 {seed.get('name', '')} "
                  f"`{str(seed.get('digest', ''))[:12]}`，{status}，采纳 {len(other['adoptions'])} 次；{tasks}）", ""]
         for round_ in rounds:
+            promoted_digests = {c.get("digest") for c in round_["candidates"] if c.get("digest")}
             for candidate in round_["candidates"]:
                 decision = candidate.get("decision") or {}
                 result = (f"Δ {_signed(decision['delta'], 4)}，{decision.get('reason')}"
@@ -858,6 +889,18 @@ def prior_runs(ledger: Ledger, view: dict[str, Any], runs: Sequence[dict[str, An
                 lines.append(f"- 第 {round_['generation']} 代候选 {candidate['name']} "
                              f"`{str(candidate.get('digest') or '')[:12]}`：{result}{adopted}。"
                              f"{_clip(candidate.get('summary', ''), 300)}{copy}")
+            for st in round_.get("relay_stages") or ():
+                rankings = {r.get("name"): r for r in (st.get("ranking") or ()) if isinstance(r, dict)}
+                for cand in st.get("candidates") or ():
+                    if cand.get("carried_leader") or (cand.get("digest") and cand["digest"] in promoted_digests):
+                        continue
+                    rank = rankings.get(cand.get("name")) or {}
+                    delta_s = _signed(rank.get("delta"), 4) if isinstance(rank.get("delta"), (int, float)) else "–"
+                    lines.append(
+                        f"- 第 {round_['generation']} 代接力阶段 {st.get('stage')} 候选 "
+                        f"`{cand.get('label') or cand.get('name')}` `{str(cand.get('digest') or '')[:12]}`："
+                        f"初筛 Δ {delta_s}（未晋级终审）。{_clip(cand.get('summary', ''), 240)}"
+                    )
         if other["notes"]:
             lines += ["", "评审员的笔记：", *[f"- [{note.get('kind')}] {_clip(note.get('text', ''), 600)}"
                                          for note in other["notes"]]]
@@ -922,7 +965,7 @@ def _invoked_skills_from_calls(record: dict[str, Any]) -> set[str] | None:
                         continue
                     if isinstance(args, dict) and args.get("name"):
                         found.add(str(args["name"]).lower())
-    except OSError:
+    except (OSError, EOFError, zipfile.BadZipFile):
         return None
     return found
 
@@ -1435,7 +1478,10 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
         (folder / "summary.md").write_text(episode_summary(record, role=roles[episode]), encoding="utf-8")
         trajectory = Path(((record.get("finished") or {}).get("trajectory") or {}).get("dir", ""))
         scored = record.get("scored") or {}
-        programs[episode] = submission_files(trajectory, scored)
+        try:
+            programs[episode] = submission_files(trajectory, scored)
+        except (OSError, EOFError, tarfile.TarError, zipfile.BadZipFile):
+            programs[episode] = {}
         for relative, data in programs[episode].items():
             path = folder / "submission" / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -1448,7 +1494,10 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             "",
         )
         if trajectory.name and scored.get("start"):
-            meta, attempt_data = best_attempt_program(trajectory, record)
+            try:
+                meta, attempt_data = best_attempt_program(trajectory, record)
+            except (OSError, EOFError, tarfile.TarError, zipfile.BadZipFile):
+                meta, attempt_data = None, {}
             if meta and attempt_data and attempt_data != programs[episode]:
                 for relative, data in attempt_data.items():
                     path = folder / "best_attempt" / relative
@@ -1469,11 +1518,20 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                     "hidden_delta": None,
                     **meta,
                 })
-        elif trajectory.name and not scored.get("auto") and scored.get("n") is not None and programs[episode]:
-            start_data = attempt_files(trajectory, "submissions", "start")
+        elif (trajectory.name and (not scored.get("auto") or scored.get("auto_ratchet"))
+              and scored.get("n") is not None and programs[episode]):
+            try:
+                start_data = attempt_files(trajectory, "submissions", "start")
+            except (OSError, EOFError, tarfile.TarError, zipfile.BadZipFile):
+                start_data = {}
             if start_data and start_data != programs[episode]:
+                source_pool = (
+                    (record.get("evaluations") or ())
+                    if scored.get("auto_ratchet")
+                    else (record.get("submissions") or ())
+                )
                 sub_rec = next(
-                    (s for s in (record.get("submissions") or ()) if s.get("n") == scored.get("n")),
+                    (s for s in source_pool if s.get("n") == scored.get("n")),
                     None,
                 )
                 sel = (sub_rec or {}).get("local_selection") or {}
@@ -1514,7 +1572,11 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                             "fallback_note": fallback_note,
                             "hidden_delta": float(hid_score) if isinstance(hid_score, (int, float)) else None,
                         })
-        if text := transcript(record, role=roles[episode]):
+        try:
+            text = transcript(record, role=roles[episode])
+        except (OSError, EOFError, tarfile.TarError, zipfile.BadZipFile):
+            text = ""
+        if text:
             (folder / "transcript.md").write_text(text, encoding="utf-8")
             transcripts_by_ep[episode] = text
             transcripts += 1

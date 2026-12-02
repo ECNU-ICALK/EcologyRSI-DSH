@@ -37,6 +37,8 @@ def exposure_key(bench: Bench, genome: Genome, stage: str) -> str:
 def seal(bench: Bench, ledger: Ledger, genome: Genome, stage: str, *, run_id: str, label: str = "") -> dict[str, Any]:
     if stage not in SEALED_STAGES:
         raise ValueError(f"{stage} is not a sealed stage")
+    if sum(bench.partitions.rows.get(stage, {}).values()) <= 0:
+        raise ValueError(f"sealed stage {stage} has no rows on {bench.task.id}")
     if stage == "final_test":
         prior = exposure_key(bench, genome, "validation")
         if not any(item["key"] == prior for item in ledger.exposures(method=genome.digest)):

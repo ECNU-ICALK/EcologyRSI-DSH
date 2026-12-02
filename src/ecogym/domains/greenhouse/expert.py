@@ -57,6 +57,7 @@ def validate_mechanisms(value: Any, task: TaskSpec) -> dict[str, list[dict[str, 
         if not isinstance(items, (list, tuple)):
             raise SolverError(f"terms.{target} must be a list")
         normalized = []
+        seen: set[tuple[str, str | None]] = set()
         for index, raw in enumerate(items):
             where = f"terms.{target}[{index}]"
             if not isinstance(raw, Mapping) or raw.get("op") not in MECHANISMS:
@@ -64,15 +65,23 @@ def validate_mechanisms(value: Any, task: TaskSpec) -> dict[str, list[dict[str, 
             fields = MECHANISMS[raw["op"]]
             if set(raw) != {"op", *fields}:
                 raise SolverError(f"{where} ({raw['op']}) takes exactly {list(fields)}")
-            term = {"op": raw["op"]}
+            term: dict[str, Any] = {"op": raw["op"]}
             if "col" in fields:
                 if not isinstance(raw["col"], str) or not raw["col"]:
                     raise SolverError(f"{where}.col must be a column name")
                 term["col"] = raw["col"]
             if "reference" in fields:
-                if isinstance(raw["reference"], bool) or not isinstance(raw["reference"], (int, float)):
-                    raise SolverError(f"{where}.reference must be a number")
+                if (
+                    isinstance(raw["reference"], bool)
+                    or not isinstance(raw["reference"], (int, float))
+                    or not math.isfinite(float(raw["reference"]))
+                ):
+                    raise SolverError(f"{where}.reference must be a finite number")
                 term["reference"] = float(raw["reference"])
+            key = (term["op"], term.get("col"))
+            if key in seen:
+                raise SolverError(f"{where}: duplicate mechanism term {key}")
+            seen.add(key)
             normalized.append(term)
         result[target] = normalized
     return result
@@ -87,6 +96,8 @@ def validate_profile_days(value: Any, task: TaskSpec) -> list[int]:
     ):
         raise SolverError("profile_days is a list of distinct positive integers")
     reach = task.history_steps - 1
+    if task.season_steps > reach:
+        raise SolverError(f"season_steps ({task.season_steps}) reaches beyond the task history ({reach} steps)")
     for day in value:
         if task.season_steps * day - min(task.horizons) > reach:
             raise SolverError(f"profile day {day} reaches beyond the task history ({reach} steps)")

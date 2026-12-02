@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any
@@ -63,6 +64,15 @@ def _autocorr(series: np.ndarray, lag: int) -> float | None:
     return float(np.corrcoef(x, y)[0, 1])
 
 
+def _finite_float(value: Any, digits: int | None = None) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    out = float(value)
+    if not math.isfinite(out):
+        return None
+    return round(out, digits) if digits is not None else out
+
+
 def data_profile(
     bench: Bench,
     bounds: dict[str, Any],
@@ -105,10 +115,24 @@ def data_profile(
             f"| `{name}` | {role} | {rate:.0%} | {float(np.mean(finite)):.3g} | "
             f"{float(np.std(finite)):.3g} | {p5:.3g} / {p50:.3g} / {p95:.3g} | {ac1_s} | {acs_s} |"
         )
+    cum_cols = [
+        name for name in columns
+        if name not in task.target_names and (name.startswith("cumulative_") or name.startswith("cum_"))
+    ]
+    if cum_cols:
+        joined = "、".join(f"`{name}`" for name in cum_cols)
+        lines += [
+            "",
+            f"> **累计量漂移警示**：非目标列 {joined} 为单调递增累计量，在本地检验期与隐藏期之间存在系统性量级漂移；"
+            "直接将原始累计值放入回归或树特征极易在隐藏期失真，如需使用请先做步间或日内差分。",
+        ]
     if start_report and start_report.get("cells"):
-        cells = [cell for cell in start_report["cells"] if isinstance(cell.get("skill"), (int, float))]
-        score = start_report.get("score")
-        score_s = f"{float(score):+.4f}" if isinstance(score, (int, float)) else "–"
+        cells = [
+            cell for cell in start_report["cells"]
+            if _finite_float(cell.get("skill")) is not None
+        ]
+        score = _finite_float(start_report.get("score"))
+        score_s = f"{score:+.4f}" if score is not None else "–"
         lines += [
             "",
             f"## 起始模板本地检验短板与全格明细（总分 {score_s}，状态 `{start_report.get('status')}`）",
@@ -135,9 +159,13 @@ def data_profile(
                 "|---|---:|---:|---:|---:|",
             ]
             for cell in ordered_cells:
+                rmse = _finite_float(cell.get("rmse"))
+                base_rmse = _finite_float(cell.get("baseline_rmse"))
+                rmse_s = f"{rmse:.4g}" if rmse is not None else "–"
+                base_s = f"{base_rmse:.4g}" if base_rmse is not None else "–"
                 lines.append(
                     f"| `{cell['cell']}` | `{float(cell['skill']):+.4f}` | "
-                    f"{float(cell.get('rmse', 0)):.4g} | {float(cell.get('baseline_rmse', 0)):.4g} | "
+                    f"{rmse_s} | {base_s} | "
                     f"{cell.get('n', '–')} |"
                 )
     return "\n".join(lines) + "\n"
@@ -191,26 +219,30 @@ def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
     if start_report is not None:
         cells_map = {
             str(cell["cell"]): {
-                "skill": round(float(cell["skill"]), 4),
-                "rmse": round(float(cell.get("rmse", 0.0)), 6),
-                "baseline_rmse": round(float(cell.get("baseline_rmse", 0.0)), 6),
+                "skill": _finite_float(cell.get("skill"), 4),
+                "rmse": _finite_float(cell.get("rmse"), 6),
+                "baseline_rmse": _finite_float(cell.get("baseline_rmse"), 6),
                 "n": int(cell.get("n", 0)),
             }
             for cell in (start_report.get("cells") or ())
-            if isinstance(cell.get("skill"), (int, float))
+            if _finite_float(cell.get("skill")) is not None
         }
+        raw_interval = start_report.get("interval") or []
+        clean_interval = [_finite_float(v, 4) for v in raw_interval]
+        valid_interval = len(clean_interval) == 2 and all(v is not None for v in clean_interval)
         start_eval = {
             "status": start_report.get("status"),
-            "score": round(float(start_report["score"]), 4)
-            if isinstance(start_report.get("score"), (int, float)) else None,
-            "interval": [round(float(v), 4) for v in (start_report.get("interval") or [])],
-            "coverage": round(float(start_report.get("coverage", 0.0)), 3),
-            "fit_seconds": start_report.get("fit_seconds"),
-            "seconds": start_report.get("seconds"),
+            "score": _finite_float(start_report.get("score"), 4),
+            "interval": clean_interval if valid_interval else [],
+            "coverage": _finite_float(start_report.get("coverage", 0.0), 3),
+            "fit_seconds": _finite_float(start_report.get("fit_seconds"), 3),
+            "seconds": _finite_float(start_report.get("seconds"), 3),
             "cells": cells_map,
         }
-        (data_dir / "start_eval.json").write_text(json.dumps(start_eval, ensure_ascii=False, indent=2),
-                                                  encoding="utf-8")
+        (data_dir / "start_eval.json").write_text(
+            json.dumps(start_eval, ensure_ascii=False, indent=2, allow_nan=False),
+            encoding="utf-8",
+        )
     return {"rows": int(keep.sum()), "columns": list(columns), "boundaries": bounds, "expert": bool(expert.strip())}
 
 

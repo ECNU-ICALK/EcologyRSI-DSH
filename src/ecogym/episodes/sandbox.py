@@ -51,10 +51,12 @@ class Runtime:
     node_root: Path | None  # the Node installation holding dsh
     dsh: Path | None
     links: tuple[Path, ...] = ()  # symlinks met while resolving the interpreters (readable as literals)
+    dsh_root: Path | None = None  # resolved package root when dsh lives outside node_root
 
     @property
     def read_roots(self) -> tuple[Path, ...]:
-        return self.python_roots + ((self.node_root,) if self.node_root else ())
+        extra = tuple(root for root in (self.node_root, self.dsh_root) if root is not None)
+        return tuple(dict.fromkeys(self.python_roots + extra))
 
 
 def symlinks(path: Path, limit: int = 40) -> list[Path]:
@@ -127,16 +129,22 @@ def discover_runtime() -> Runtime:
     roots = tuple(dict.fromkeys(Path(item).resolve() for item in json.loads(probe.stdout)))
     dsh = os.environ.get("ECOGYM_DSH_BIN") or shutil.which("dsh")
     node_root = None
+    dsh_root = None
     dsh_path = None
     links = symlinks(python)
     if dsh:
         dsh_path = Path(dsh).expanduser()
+        resolved_dsh = dsh_path.resolve()
+        for parent in resolved_dsh.parents:
+            if (parent / "package.json").is_file():
+                dsh_root = parent
+                break
         node = shutil.which("node", path=str(dsh_path.parent)) or shutil.which("node")
         if node:
             node_root = Path(node).resolve().parent.parent
             links += symlinks(Path(node)) + symlinks(dsh_path)
     return Runtime(python=python, python_roots=roots, node_root=node_root, dsh=dsh_path,
-                   links=tuple(dict.fromkeys(links)))
+                   links=tuple(dict.fromkeys(links)), dsh_root=dsh_root)
 
 
 class SandboxBackend(Protocol):

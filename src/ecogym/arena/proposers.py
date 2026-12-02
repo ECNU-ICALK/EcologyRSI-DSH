@@ -98,6 +98,8 @@ class RandomProposer:
                     "incumbent": context.incumbent.digest}
         rng = random.Random(int(digest(material)[:16], 16))
         coordinates = axes(context.incumbent)
+        if not coordinates:
+            return []
         edits = []
         for _ in range(k):
             count = rng.randint(1, min(context.max_changes, len(coordinates)))

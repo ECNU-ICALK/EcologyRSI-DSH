@@ -114,13 +114,29 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float):
         if n > MAX_CONTINUATIONS or left < CONTINUE_SHARE * minutes * 60 or work == started_at[0]:
             return None
         best = tools.best_local()
-        best_score = float(best["local"]["score"]) if best else None
-        # From continuation 2 onward, stop if a passing submission exists and the prior continuation made no gain.
-        if (n >= 2 and tools.final() is not None and last_best[0] is not None
-                and (best_score is None or best_score <= last_best[0] + 1e-6)):
+        final_sub = tools.final()
+
+        def _entry_score(item: dict[str, Any] | None) -> float | None:
+            if not isinstance(item, dict):
+                return None
+            sel = item.get("local_selection") or {}
+            if isinstance(sel.get("walk_forward_score"), (int, float)):
+                return float(sel["walk_forward_score"])
+            loc = item.get("local") or {}
+            if isinstance(loc.get("score"), (int, float)):
+                return float(loc["score"])
+            return None
+
+        tracked_score = _entry_score(final_sub)
+        if tracked_score is None:
+            tracked_score = _entry_score(best)
+        # From continuation 2 onward, stop if a passing submission exists and the prior continuation made no gain
+        # on the selected scoring submission (not rejected single-window overfits).
+        if (n >= 2 and final_sub is not None and last_best[0] is not None
+                and (tracked_score is None or tracked_score <= last_best[0] + 1e-6)):
             return None
         started_at[0] = work
-        last_best[0] = best_score
+        last_best[0] = tracked_score
         state = (f"现在评分用{tools.scored_text()}；已接受的提交里本地最好 {best['local']['score']:+.4f}。"
                  if best else f"还没有被接受的提交，现在评分用{tools.scored_text()}。")
         unique_digests = getattr(tools, "_unique_eval_digests", None)
@@ -296,6 +312,23 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                             on_close=close_tools, programs=programs)
         if selection_error is not None:
             raise selection_error
+        status = session.status
+        budget = config.minutes * 60
+        if status != "infra_failed" and session.stalled_seconds > STALL_SHARE * budget:
+            status = "infra_failed"  # the provider, not the harness: most of the time went to waiting on it
+        if status == "infra_failed":
+            # Do not burn hidden-stage judge CPU slots on provider-stalled episodes that loop.py will discard.
+            finished = {
+                **session.to_dict(), "status": status, "local_evaluations": tools.evaluations,
+                "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
+                "score": None, "local_check": LOCAL_STAGE,
+                "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
+            }
+            if status != session.status:
+                finished["stalled"] = (f"failed model calls kept the agent from working for "
+                                       f"{session.stalled_seconds:.0f} of its {budget:.0f} seconds")
+            events("episode_finished", finished)
+            return {"episode": episode_id, **finished, "scored": {}, "predictions": None}
         if final is not None:
             if not session.trajectory["files"].get("workspace.tar.gz"):
                 raise RuntimeError("the selected program could not be archived")

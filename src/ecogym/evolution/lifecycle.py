@@ -19,7 +19,7 @@ from ..episodes import providers
 from ..episodes.agent import Cancelled
 from ..harness import HarnessError, resolve
 from ..kernel.ledger import Ledger
-from .fold import evolver_sessions, fold, spending
+from .fold import all_round_episodes, evolver_sessions, fold, spending
 
 if TYPE_CHECKING:
     from .loop import EvolveConfig
@@ -225,7 +225,7 @@ def claim_resume(ledger_path: Path, run_id: str, *, by: str, why: str | None = N
 def result_of(view: dict[str, Any], spent: dict[str, Any] | None = None) -> dict[str, Any]:
     """The body of ``evolve_finished`` without its timing: the final version and what the run spent."""
 
-    episodes = [item for round_ in view["rounds"] for item in round_["episodes"]]
+    episodes = all_round_episodes(view)
     evolvers = evolver_sessions(view)
     body = {
         "seed": view["seed"]["digest"], "final": view["incumbent"], "adoptions": len(view["adoptions"]),

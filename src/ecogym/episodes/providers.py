@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -163,6 +164,7 @@ def _dsh_tools() -> tuple[str, Path]:
 
 
 _CACHE: dict[str, Any] = {}
+_CACHE_LOCK = threading.Lock()
 
 
 def dsh_settings() -> dict[str, Any]:
@@ -174,14 +176,15 @@ def dsh_settings() -> dict[str, Any]:
         stamp = (str(path), stat.st_mtime_ns, stat.st_size)
     except OSError:
         return {"providers": {}, "default": None}
-    if _CACHE.get("stamp") != stamp:
-        node, root = _dsh_tools()
-        done = subprocess.run([node, "-e", READ_SCRIPT, str(root), str(path)], capture_output=True, text=True,
-                              timeout=60, stdin=subprocess.DEVNULL)
-        if done.returncode != 0:
-            raise ModelError(f"cannot read {path}: {done.stderr.strip()[-500:]}")
-        _CACHE.update(stamp=stamp, value=json.loads(done.stdout or "{}"))
-    return _CACHE["value"]
+    with _CACHE_LOCK:
+        if _CACHE.get("stamp") != stamp:
+            node, root = _dsh_tools()
+            done = subprocess.run([node, "-e", READ_SCRIPT, str(root), str(path)], capture_output=True, text=True,
+                                  timeout=60, stdin=subprocess.DEVNULL)
+            if done.returncode != 0:
+                raise ModelError(f"cannot read {path}: {done.stderr.strip()[-500:]}")
+            _CACHE.update(stamp=stamp, value=json.loads(done.stdout or "{}"))
+        return _CACHE["value"]
 
 
 def _route(provider: str, profile: Any) -> Route:
@@ -314,7 +317,7 @@ def probe(ref: str, *, timeout: float = 20.0) -> str:
             raise ModelError(f"{route.provider}/{model}: the provider refused a test request ({error.code} "
                              f"{detail}); choose another model or check the key's access") from None
         return f"test request answered {error.code}: {detail}"
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
         return f"test request failed: {type(error).__name__}: {error}"
 
 

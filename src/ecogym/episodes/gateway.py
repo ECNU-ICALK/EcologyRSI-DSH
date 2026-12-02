@@ -38,6 +38,7 @@ import contextlib
 import http.client
 import json
 import os
+import posixpath
 import select
 import socket
 import ssl
@@ -48,7 +49,7 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from ..kernel import clock
 
@@ -276,7 +277,12 @@ def _read_request_body(rfile: Any, headers: Any, limit: int) -> bytes:
         raise ValueError("negative Content-Length")
     if length > limit:
         raise _BodyTooLargeError(f"request body exceeds {limit} bytes")
-    return rfile.read(length) if length else b""
+    if not length:
+        return b""
+    data = rfile.read(length)
+    if len(data) != length:
+        raise ValueError("truncated request body")
+    return data
 
 
 class _ConnPool:
@@ -520,6 +526,7 @@ class Gateway:
         self._server: ThreadingHTTPServer | None = None
         self.on_call: Callable[[dict[str, Any]], None] | None = None
         self._closed = False  # set by close: no new call is taken
+        self._stopping = False  # set while agent subprocesses are torn down (prevents false failing flips)
         self._sealed = False  # set once close returns: nothing more is written to the log
         self._active: dict[int, Any] = {}  # calls in progress -> their upstream connection (None before it opens)
         self._pool = _ConnPool()
@@ -553,18 +560,30 @@ class Gateway:
                 return prefix, self._upstreams[prefix]
         return None
 
+    def mark_stopping(self, stopping: bool = True) -> None:
+        """Mark whether the host is actively tearing down the session's agent processes."""
+
+        with self._lock:
+            self._stopping = bool(stopping)
+
     def permits(self, method: str, prefix: str, rest: str) -> bool:
         """Whether a request for ``rest`` (the path after ``prefix``, without the query) may go upstream."""
 
-        if not self.search_enabled and rest.startswith(SEARCH_PATH):
+        decoded = unquote(rest)
+        if not decoded.startswith("/") or "\\" in decoded or "\x00" in decoded:
+            return False
+        if any(segment in (".", "..") for segment in decoded.split("/")):
+            return False
+        normalized = posixpath.normpath(decoded)
+        if not self.search_enabled and (normalized == SEARCH_PATH.rstrip("/") or normalized.startswith(SEARCH_PATH)):
             return False
         if self.chat is None:
             return True
         if method != "POST":
             return False
-        if rest == "/chat/completions":
+        if normalized == "/chat/completions":
             return prefix == self.chat
-        return prefix == PREFIX and rest.startswith(SEARCH_PATH)
+        return prefix == PREFIX and normalized.startswith(SEARCH_PATH)
 
     def start(self) -> Gateway:
         self._server = _QuietServer(("127.0.0.1", 0), _handler(self))
@@ -874,15 +893,20 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 waited = round(time.monotonic() - started, 3)
                 ended_awake = clock.now()
                 deadline_hit = gateway.deadline is not None and ended_awake > gateway.deadline
-                client_left = _client_disconnected(self.connection) and not gateway._closed and not deadline_hit
+                client_left = (
+                    _client_disconnected(self.connection)
+                    and not gateway._closed
+                    and not gateway._stopping
+                    and not deadline_hit
+                )
                 entry["queued_seconds"] = waited
                 entry["seconds"] = waited
+                entry["aborted_in_queue"] = True
                 if client_left:
                     entry["error"] = "client disconnected while waiting for an upstream slot"
                 else:
                     entry["status"] = 429
                     entry["error"] = "session ended while waiting for an upstream slot"
-                    entry["aborted_in_queue"] = True
                     with contextlib.suppress(OSError):
                         self._json(429, "session quota exhausted: the session ended while waiting for an upstream slot")
                 gateway.record(entry, started=awake, ended=ended_awake)
@@ -898,6 +922,22 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
             connection: http.client.HTTPConnection | None = None
             reused = False
             last_chunk_at: float | None = None
+            writing_downstream = False
+            limiter_released = False
+
+            def _release_limiter() -> None:
+                nonlocal limiter_released
+                if limiter_released:
+                    return
+                limiter_released = True
+                # the limit follows the provider's load only: an overloaded reply lowers it, an answer raises it,
+                # a failed connection or an aborted stream says nothing about load (``_UpstreamLimiter``)
+                if entry.get("status") in OVERLOAD_STATUSES:
+                    limiter.release(ok=False)
+                elif "error" in entry:
+                    limiter.release(ok=None)
+                else:
+                    limiter.release(ok=True)
             try:
                 connection, reused = gateway._pool.acquire(pool_key, lambda: gateway.connection(upstream))
                 response: http.client.HTTPResponse | None = None
@@ -930,12 +970,14 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 entry["status"] = response.status
                 entry["headers_seconds"] = round(time.monotonic() - upstream_started, 3)
                 content_type = response.getheader("Content-Type", "")
+                writing_downstream = True
                 self.send_response(response.status)
                 for hkey, value in response.getheaders():
                     if hkey.lower() not in HOP:
                         self.send_header(hkey, value)
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
+                writing_downstream = False
                 breaker = _RepetitionBreaker() if "event-stream" in content_type else None
                 while True:
                     chunk = response.read1(65536)
@@ -958,12 +1000,18 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                                 # Consecutive repetition on retry: end SSE cleanly as length-truncated so DSH
                                 # advances instead of re-sending the identical prompt into another loop.
                                 entry["degenerate_graceful_stop"] = True
+                                prefix_sep = b"" if captured.endswith(b"\n\n") else b"\n\n"
                                 stop_evt = (
-                                    b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n'
-                                    b"data: [DONE]\n\n"
+                                    prefix_sep
+                                    + b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n'
+                                    + b"data: [DONE]\n\n"
                                 )
+                                if len(captured) < CAPTURE_LIMIT:
+                                    captured.extend(stop_evt[: CAPTURE_LIMIT - len(captured)])
+                                writing_downstream = True
                                 self.wfile.write(f"{len(stop_evt):X}\r\n".encode() + stop_evt + b"\r\n")
                                 self.wfile.flush()
+                                writing_downstream = False
                                 with contextlib.suppress(Exception):
                                     connection.close()
                                 connection = None
@@ -971,10 +1019,10 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                             raise _StreamAbortedError(loop_reason)
                     if gateway.call_timeout > 0 and time.monotonic() - upstream_started > gateway.call_timeout:
                         raise _StreamAbortedError(f"single LLM call exceeded {gateway.call_timeout:.0f}s")
+                    writing_downstream = True
                     self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
                     self.wfile.flush()
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
+                    writing_downstream = False
                 keep_alive = (
                     connection is not None
                     and not gateway._closed
@@ -987,16 +1035,26 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 elif connection is not None:
                     connection.close()
                 connection = None
+                _release_limiter()
+                writing_downstream = True
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                writing_downstream = False
             except (OSError, http.client.HTTPException) as error:
                 entry["error"] = f"{type(error).__name__}: {error}"
                 deadline_hit = gateway.deadline is not None and clock.now() >= gateway.deadline
                 client_gone = isinstance(error, (BrokenPipeError, ConnectionResetError))
-                if gateway._closed or (client_gone and deadline_hit):
+                idle = round(time.monotonic() - last_chunk_at, 3) if last_chunk_at is not None else 0.0
+                active_client_abort = (
+                    writing_downstream
+                    and client_gone
+                    and "first_byte_seconds" in entry
+                    and idle < 15.0
+                )
+                if gateway._closed or gateway._stopping or (client_gone and deadline_hit) or active_client_abort:
                     entry["aborted_by_close"] = True
-                    if last_chunk_at is not None:
-                        idle = round(time.monotonic() - last_chunk_at, 3)
-                        if idle >= 15.0:
-                            entry["stream_idle_seconds"] = idle
+                    if last_chunk_at is not None and idle >= 15.0:
+                        entry["stream_idle_seconds"] = idle
                 if "status" not in entry:
                     with contextlib.suppress(OSError):
                         self._json(502, f"upstream failed: {type(error).__name__}")
@@ -1009,14 +1067,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     with contextlib.suppress(Exception):
                         connection.close()
             finally:
-                # the limit follows the provider's load only: an overloaded reply lowers it, an answer raises it,
-                # a failed connection or an aborted stream says nothing about load (``_UpstreamLimiter``)
-                if entry.get("status") in OVERLOAD_STATUSES:
-                    limiter.release(ok=False)
-                elif "error" in entry:
-                    limiter.release(ok=None)
-                else:
-                    limiter.release(ok=True)
+                _release_limiter()
                 text = captured.decode("utf-8", "replace")
                 entry["usage"] = usage_of(text, content_type)
                 reply = assemble(text, content_type) if entry.get("status") == 200 else None

@@ -257,19 +257,39 @@ function rejection(ctx, req) {
   return connection.requestRejection(req);
 }
 
-/** The request body, or null once it passes MAX_BODY_BYTES (the rest is drained, not kept). */
+/** The request body, or null once it passes MAX_BODY_BYTES (destroys the stream to avoid unbounded draining). */
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let settled = false;
     req.on("data", (chunk) => {
+      if (settled) return;
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) resolve(null);
-      else chunks.push(chunk);
+      if (size > MAX_BODY_BYTES) {
+        settled = true;
+        chunks.length = 0;
+        req.pause();
+        resolve(null);
+      } else {
+        chunks.push(chunk);
+      }
     });
-    req.once("end", () => resolve(Buffer.concat(chunks)));
-    req.once("error", reject);
-    req.once("close", () => reject(new Error("the request was aborted"))); // no-op after "end"
+    req.once("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+    req.once("close", () => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("the request was aborted"));
+    });
   });
 }
 
@@ -281,7 +301,12 @@ async function forward(sidecar, req, res, path) {
     } catch {
       return undefined; // the browser went away mid-upload
     }
-    if (body === null) return sendJson(res, 413, { error: "请求体太大" });
+    if (body === null) {
+      res.setHeader("connection", "close");
+      sendJson(res, 413, { error: "请求体太大" });
+      res.once("finish", () => req.destroy());
+      return undefined;
+    }
   }
   return new Promise((done) => {
     const headers = {};
@@ -331,7 +356,9 @@ async function handle(ctx, sidecar, req, res) {
     return sendJson(res, denied, { error: reason });
   }
   if (req.method !== "GET" && req.method !== "POST") return sendJson(res, 405, { error: "method not allowed" });
-  if (Number(req.headers["content-length"] || 0) > MAX_BODY_BYTES) return sendJson(res, 413, { error: "请求体太大" });
+  const contentLen = req.headers["content-length"] !== undefined ? Number(req.headers["content-length"]) : 0;
+  if (!Number.isFinite(contentLen) || contentLen < 0) return sendJson(res, 400, { error: "无效的 Content-Length" });
+  if (contentLen > MAX_BODY_BYTES) return sendJson(res, 413, { error: "请求体太大" });
   if (rest === "/_status") return sendJson(res, 200, sidecar.status());
   if (rest === "/_restart") {
     if (req.method !== "POST" || req.headers["x-ecogym"] !== "1") return sendJson(res, 403, { error: "POST with X-Ecogym: 1" });

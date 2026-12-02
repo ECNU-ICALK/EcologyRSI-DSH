@@ -41,7 +41,7 @@ from ..kernel import clock
 from ..kernel.canonical import digest as canonical_digest
 from ..kernel.fs import CopyError, copy_regular_tree
 from .classical import classical_reference_tool
-from .judge import JUDGE_PROTOCOL, PRE_LOCAL_STAGE, Limits, calibration_pre_stage, judge_program
+from .judge import JUDGE_PROTOCOL, PRE_LOCAL_STAGE, Limits, calibration_pre_stage, judge_program, judge_steady
 from .mcp import Tool, ToolError
 from .sandbox import Runtime, SandboxUnavailable, confine_program, scratch_root, thread_limits
 from .workspace import LOCAL_STAGE
@@ -125,11 +125,23 @@ def _healthy(report: dict[str, Any]) -> bool:
             and math.isfinite(report["score"]))
 
 
+def _same_local_stage(first: Any, second: Any) -> bool:
+    if first is second:
+        return first.name == LOCAL_STAGE
+    return (
+        first.name == LOCAL_STAGE
+        and second.name == LOCAL_STAGE
+        and np.array_equal(first.time, second.time)
+        and np.array_equal(first.blocks, second.blocks)
+        and [c.key for c in first.cells] == [c.key for c in second.cells]
+    )
+
+
 def rolling_selection(candidate: Evaluation, start: Evaluation, *, margin: float = REPLACE_MARGIN) -> dict[str, Any]:
     """Paired local-stage selection, with whole calendar blocks shared by the two programs."""
 
     stage = candidate.stage
-    if stage is not start.stage or stage.name != LOCAL_STAGE:
+    if not _same_local_stage(stage, start.stage):
         raise ValueError("rolling selection requires the same local stage for both programs")
     blocks = np.unique(stage.blocks)
     delta = candidate.score() - start.score()
@@ -181,10 +193,14 @@ def walk_forward_selection(
     uq_delta = diagnostic["delta"]
     cand_h = horizon_objectives(candidate)
     start_h = horizon_objectives(start)
+    uq_h_raw = [cand_h[h] - start_h[h] for h in start_h if h in cand_h]
     uq_h_deltas = {str(h): round(cand_h[h] - start_h[h], 4) for h in start_h if h in cand_h}
-    min_uq_h = min((cand_h[h] - start_h[h] for h in start_h if h in cand_h), default=0.0)
+    min_uq_h = min(uq_h_raw, default=0.0) if all(math.isfinite(v) for v in uq_h_raw) else math.nan
     win_gains = [w["delta"] for w in diagnostic["windows"] if isinstance(w.get("delta"), (int, float))]
-    min_win = min(win_gains) if len(win_gains) >= WINDOW_COUNT else 0.0
+    min_win = (
+        (min(win_gains) if all(math.isfinite(v) for v in win_gains) else math.nan)
+        if len(win_gains) >= WINDOW_COUNT else 0.0
+    )
     base = {
         **diagnostic,
         "policy": WALK_FORWARD_SELECTION,
@@ -213,12 +229,15 @@ def walk_forward_selection(
     pre_delta = pre_score - pre_base
     cand_pre_h = horizon_objectives(candidate_pre)
     start_pre_h = horizon_objectives(start_pre)
+    pre_h_raw = [cand_pre_h[h] - start_pre_h[h] for h in start_pre_h if h in cand_pre_h]
     pre_h_deltas = {str(h): round(cand_pre_h[h] - start_pre_h[h], 4) for h in start_pre_h if h in cand_pre_h}
-    min_pre_h = min((cand_pre_h[h] - start_pre_h[h] for h in start_pre_h if h in cand_pre_h), default=0.0)
+    min_pre_h = min(pre_h_raw, default=0.0) if all(math.isfinite(v) for v in pre_h_raw) else math.nan
     shared_h = [h for h in start_h if h in cand_h and h in start_pre_h and h in cand_pre_h]
     wf_h_raw = {h: 0.5 * ((cand_h[h] - start_h[h]) + (cand_pre_h[h] - start_pre_h[h])) for h in shared_h}
     wf_h_deltas = {str(h): round(val, 4) for h, val in wf_h_raw.items()}
-    min_wf_h = min(wf_h_raw.values(), default=0.0)
+    min_wf_h = (
+        min(wf_h_raw.values(), default=0.0) if all(math.isfinite(v) for v in wf_h_raw.values()) else math.nan
+    )
     wf_delta = 0.5 * (uq_delta + pre_delta)
     wf_score = 0.5 * (candidate.score() + pre_score)
     enriched = {
@@ -708,7 +727,9 @@ class EpisodeTools:
         self.submissions: list[dict[str, Any]] = []
         self.evaluations = 0
         self.fresh_evaluations = 0  # non-cached evaluate_local calls (so cached re-checks do not trigger follow-ups)
-        self._unique_eval_digests: set[str] = set()
+        # digest -> 1-based query index at first healthy evaluation (so later retries do not retroactively raise
+        # the Ladder margin for an already-evaluated passing snapshot)
+        self._unique_eval_digests: dict[str, int] = {}
         self._best_passing_eval: dict[str, Any] | None = None
         self.notes: list[dict[str, Any]] = []
         self.questions: list[dict[str, Any]] = []
@@ -805,7 +826,11 @@ class EpisodeTools:
             start_program = self.start.get("program")
             if not start_program:
                 return None
-            report, evaluation, _ = self._judge_stage(Path(start_program), start_digest, PRE_LOCAL_STAGE)
+            with self._slots:
+                report, evaluation = judge_steady(
+                    self.bench, Path(start_program), PRE_LOCAL_STAGE, self.runtime,
+                    limits=self.limits, cancel=self.closing, judge=judge_program,
+                )
             result = evaluation if _healthy(report) else None
             self.start["pre_evaluation"] = result
             if self.start_cache is not None and start_digest and result is not None:
@@ -816,7 +841,9 @@ class EpisodeTools:
         start_digest = self.start.get("digest") if self.start else None
         with self._lock:
             if healthy and digest and digest != start_digest:
-                self._unique_eval_digests.add(digest)
+                if digest not in self._unique_eval_digests:
+                    self._unique_eval_digests[digest] = len(self._unique_eval_digests) + 1
+                return self._unique_eval_digests[digest]
             return len(self._unique_eval_digests)
 
     def _effective_margin(self, unique_evals: int) -> float:

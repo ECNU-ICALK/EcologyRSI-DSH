@@ -28,10 +28,21 @@ const buf = fs.readFileSync(process.argv[1]);
 const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 let start = 0; const out = [];
 while (start < buf.length) {
-  let next = buf.indexOf(magic, start + 4);
-  if (next < 0) next = buf.length;
-  out.push(zlib.zstdDecompressSync(buf.subarray(start, next)));
-  start = next;
+  let search = start + 4;
+  let decoded = null;
+  while (true) {
+    let next = buf.indexOf(magic, search);
+    if (next < 0) next = buf.length;
+    try {
+      decoded = zlib.zstdDecompressSync(buf.subarray(start, next));
+      out.push(decoded);
+      start = next;
+      break;
+    } catch (err) {
+      if (next >= buf.length) throw err;
+      search = next + 1;
+    }
+  }
 }
 process.stdout.write(Buffer.concat(out));
 """
@@ -114,7 +125,7 @@ def _no_links(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
     return member if member.isfile() or member.isdir() else None
 
 
-PROGRAM_SKIP = ("tmp/", "_ecogym", "__pycache__/")
+PROGRAM_SKIP = ("tmp/", "__pycache__/")
 
 
 def _members(archive: tarfile.TarFile, prefix: str, max_bytes: int) -> dict[str, bytes]:
@@ -123,7 +134,9 @@ def _members(archive: tarfile.TarFile, prefix: str, max_bytes: int) -> dict[str,
         if not member.isfile() or not member.name.startswith(prefix) or member.size > max_bytes:
             continue
         relative = member.name[len(prefix):]
-        if relative.startswith(PROGRAM_SKIP) or relative in ("stderr.log",) or relative.endswith(".pyc"):
+        basename = relative.rsplit("/", 1)[-1]
+        if (relative.startswith(PROGRAM_SKIP) or basename.startswith("_ecogym")
+                or basename == "stderr.log" or basename.endswith(".pyc")):
             continue
         stream = archive.extractfile(member)
         if stream is not None:
@@ -206,7 +219,8 @@ def best_attempt_program(
 
     start = record.get("start") or {}
     start_digest = start.get("digest")
-    start_score_raw = (start.get("local") or {}).get("score")
+    start_local = start.get("local") or {}
+    start_score_raw = start_local.get("score") if start_local.get("status") in (None, "ok") else None
     start_score = float(start_score_raw) if isinstance(start_score_raw, (int, float)) else None
     candidates: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
@@ -254,7 +268,15 @@ def best_attempt_program(
                 "replaces_start": bool(item.get("replaces_start") or sel.get("passed")),
                 "cells": local.get("cells") or {},
             }
-            rank = (win_wins == len(win_deltas) and len(win_deltas) >= 3, win_wins, delta, is_sub, -int(n))
+            rank = (
+                bool(meta["replaces_start"]),
+                pre_delta is None or pre_delta >= 0.0,
+                win_wins == len(win_deltas) and len(win_deltas) >= 3,
+                win_wins,
+                delta,
+                is_sub,
+                -int(n),
+            )
             candidates.append((rank, meta))
 
     inspect_items(record.get("submissions"), "submissions", True)
@@ -264,7 +286,7 @@ def best_attempt_program(
     candidates.sort(key=lambda pair: pair[0], reverse=True)
     for _, meta in candidates:
         files = attempt_files(trajectory, meta["kind"], meta["n"], max_bytes=max_bytes)
-        if files:
+        if "predictor.py" in files:
             return meta, files
     return None, {}
 
@@ -337,14 +359,25 @@ def store(root: Path, target: Path, node: Path | None, *, programs: Path | None 
     pending = target / "workspace.tar.gz.tmp"
     try:
         with tarfile.open(pending, "w:gz") as archive:
-            work = root / "work"
-            for item in sorted(work.iterdir()) if work.is_dir() else []:
-                if item.name != "data":
-                    archive.add(item, arcname=f"work/{item.name}", filter=_no_links)
+            # Archive host-owned program snapshots first so transient/unreadable files in work/ never drop them.
             for folder in ("submissions", "evals"):
                 source = (programs or root) / folder
                 if source.is_dir():
                     archive.add(source, arcname=folder, filter=_no_links)
+            work = root / "work"
+            for item in sorted(work.iterdir()) if work.is_dir() else []:
+                if item.name == "data":
+                    continue
+                if item.is_file() and not item.is_symlink():
+                    with contextlib.suppress(OSError):
+                        archive.add(item, arcname=f"work/{item.name}", filter=_no_links)
+                elif item.is_dir() and not item.is_symlink():
+                    for path in sorted(item.rglob("*")):
+                        if path.is_symlink() or not path.is_file():
+                            continue
+                        with contextlib.suppress(OSError):
+                            rel = path.relative_to(work).as_posix()
+                            archive.add(path, arcname=f"work/{rel}", filter=_no_links)
         pending.replace(target / "workspace.tar.gz")
     finally:
         pending.unlink(missing_ok=True)

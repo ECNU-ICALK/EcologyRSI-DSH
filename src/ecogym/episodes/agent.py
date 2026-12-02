@@ -24,6 +24,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -262,6 +263,27 @@ def _kill_stragglers(root: Path) -> None:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             continue
+    if not pids:
+        return
+    # Wait briefly for graceful exit, then SIGKILL any stragglers that ignored SIGTERM.
+    end = time.monotonic() + 1.5
+    alive = list(pids)
+    while alive and time.monotonic() < end:
+        still = []
+        for pid in alive:
+            try:
+                os.kill(pid, 0)
+                still.append(pid)
+            except OSError:
+                continue
+        alive = still
+        if alive:
+            time.sleep(0.1)
+    for pid in alive:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            continue
 
 
 def _stop(process: subprocess.Popen[bytes], root: Path) -> None:
@@ -279,11 +301,10 @@ def _stop(process: subprocess.Popen[bytes], root: Path) -> None:
     _kill_stragglers(root)  # agent jobs in other process groups
 
 
-_SHIM_TIMEOUT = """#!{python}
-import os, signal, subprocess, sys
+_SHIM_TIMEOUT = """import os, signal, subprocess, sys
 
 def _parse_duration(raw: str) -> float:
-    mult = {{"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}}
+    mult = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
     if raw and raw[-1].lower() in mult:
         return float(raw[:-1]) * mult[raw[-1].lower()]
     return float(raw)
@@ -331,17 +352,27 @@ if idx + 1 >= len(args):
 try:
     duration = _parse_duration(args[idx])
 except ValueError:
-    sys.stderr.write(f"timeout: invalid time interval '{{args[idx]}}'\\n")
+    sys.stderr.write(f"timeout: invalid time interval '{args[idx]}'\\n")
     sys.exit(125)
 cmd = args[idx + 1 :]
 try:
     proc = subprocess.Popen(cmd, start_new_session=True)
 except FileNotFoundError:
-    sys.stderr.write(f"timeout: failed to run command '{{cmd[0]}}': No such file or directory\\n")
+    sys.stderr.write(f"timeout: failed to run command '{cmd[0]}': No such file or directory\\n")
     sys.exit(127)
 except PermissionError:
-    sys.stderr.write(f"timeout: failed to run command '{{cmd[0]}}': Permission denied\\n")
+    sys.stderr.write(f"timeout: failed to run command '{cmd[0]}': Permission denied\\n")
     sys.exit(126)
+
+def _forward_signal(signum, _frame):
+    try:
+        os.killpg(proc.pid, signum)
+    except OSError:
+        pass
+    sys.exit(128 + signum)
+
+signal.signal(signal.SIGTERM, _forward_signal)
+signal.signal(signal.SIGINT, _forward_signal)
 try:
     rc = proc.wait(timeout=duration if duration > 0 else None)
     sys.exit(rc if rc >= 0 else 128 - rc)
@@ -364,8 +395,7 @@ except subprocess.TimeoutExpired:
     sys.exit(124)
 """
 
-_SHIM_MD5SUM = """#!{python}
-import hashlib, sys
+_SHIM_MD5SUM = """import hashlib, sys
 
 def _digest(stream) -> str:
     h = hashlib.md5()
@@ -397,29 +427,28 @@ if check:
                     ok = _digest(fh) == expected.lower()
             except OSError:
                 ok = False
-            print(f"{{name}}: {{'OK' if ok else 'FAILED'}}")
+            print(f"{name}: {'OK' if ok else 'FAILED'}")
             if not ok:
                 rc = 1
     sys.exit(rc)
 if not files:
-    print(f"{{_digest(sys.stdin.buffer)}}  -")
+    print(f"{_digest(sys.stdin.buffer)}  -")
     sys.exit(0)
 rc = 0
 for name in files:
     if name == "-":
-        print(f"{{_digest(sys.stdin.buffer)}}  -")
+        print(f"{_digest(sys.stdin.buffer)}  -")
         continue
     try:
         with open(name, "rb") as fh:
-            print(f"{{_digest(fh)}}  {{name}}")
+            print(f"{_digest(fh)}  {name}")
     except OSError as err:
-        sys.stderr.write(f"md5sum: {{name}}: {{err.strerror}}\\n")
+        sys.stderr.write(f"md5sum: {name}: {err.strerror}\\n")
         rc = 1
 sys.exit(rc)
 """
 
-_SHIM_NPROC = """#!{python}
-import os
+_SHIM_NPROC = """import os
 print(os.cpu_count() or 1)
 """
 
@@ -436,9 +465,13 @@ def install_shims(root: Path, runtime: Runtime, system_path: str) -> Path | None
         return None
     shims_dir = root / "shims"
     shims_dir.mkdir(parents=True, exist_ok=True)
+    py_quoted = shlex.quote(str(runtime.python))
     for name in missing:
+        script = shims_dir / f"_{name}.py"
+        script.write_text(_SHIMS[name], encoding="utf-8")
         target = shims_dir / name
-        target.write_text(_SHIMS[name].format(python=runtime.python), encoding="utf-8")
+        # Use #!/bin/sh wrapper so spaces in runtime.python or root never break kernel shebang parsing.
+        target.write_text(f"#!/bin/sh\nexec {py_quoted} {shlex.quote(str(script))} \"$@\"\n", encoding="utf-8")
         target.chmod(0o755)
     return shims_dir
 
@@ -605,6 +638,7 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         with stdout_path.open("ab") as stdout, stderr_path.open("ab") as stderr, clock.awake():
             text: str | None = prompt
             while text is not None:
+                gateway.mark_stopping(False)
                 offset = stdout_path.stat().st_size  # this session's reply starts here
                 argv = confine_agent(root, [gateway.port, mcp.port], runtime, root / "agent.sb",
                                      [str(runtime.dsh), "--profile", "headless", "--patch", str(patch), text],
@@ -624,6 +658,7 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                         except subprocess.TimeoutExpired:
                             continue
                 finally:
+                    gateway.mark_stopping(True)
                     _stop(process, root)
                     exit_code = process.returncode if exit_code is None else exit_code
                 text = None

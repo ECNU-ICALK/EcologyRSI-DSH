@@ -98,10 +98,10 @@ def _episode_ranges(
     cut = a + (b - a) * protocol.calibration_percent // 100
     if not a < cut < b:
         raise ProtocolError("calibration range is too short to split")
-    uq_start = bisect_left(ts, ts[cut - 1] + protocol.embargo)
+    uq_start = max(cut, bisect_left(ts, ts[cut - 1] + protocol.embargo))
     if uq_start >= b:
         raise ProtocolError("calibration_uq is empty after the embargo")
-    selection_start = max(feedback[0], bisect_left(ts, ts[b - 1] + protocol.embargo))
+    selection_start = max(b, feedback[0], bisect_left(ts, ts[b - 1] + protocol.embargo))
     if selection_start >= feedback[1]:
         raise ProtocolError("model_selection is empty after the embargo")
     ranges = {

@@ -361,18 +361,26 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     let ledgerSource = null;
     let ledgerConnected = false;
     let ledgerReconnect = null;
+    let ledgerDisconnectedOnce = false;
     function connectLedgerEvents() {
       if (typeof EventSource === "undefined" || ledgerSource || !ledgerListeners.size) return;
       try {
         const es = new EventSource(API + Api.events);
         ledgerSource = es;
-        es.addEventListener("sync", () => { ledgerConnected = true; });
+        es.addEventListener("sync", () => {
+          ledgerConnected = true;
+          if (ledgerDisconnectedOnce) {
+            ledgerDisconnectedOnce = false;
+            ledgerListeners.forEach((fn) => fn());
+          }
+        });
         es.addEventListener("update", () => {
           ledgerConnected = true;
           ledgerListeners.forEach((fn) => fn());
         });
         es.onerror = () => {
           ledgerConnected = false;
+          ledgerDisconnectedOnce = true;
           es.close();
           if (ledgerSource === es) ledgerSource = null;
           if (ledgerListeners.size && !ledgerReconnect) {
@@ -473,12 +481,23 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             load();
           }, 300);
         }) : null;
+        const onVisible = () => {
+          if (!alive || document.hidden) return;
+          clearTimeout(timer);
+          load();
+        };
+        if (interval && typeof document !== "undefined") {
+          document.addEventListener("visibilitychange", onVisible);
+        }
         load();
         return () => {
           alive = false;
           clearTimeout(timer);
           clearTimeout(pushTimer);
           unsub?.();
+          if (interval && typeof document !== "undefined") {
+            document.removeEventListener("visibilitychange", onVisible);
+          }
         };
       }, [path, interval, enabled, tick]);
       const reload = useCallback(() => setTick((value) => value + 1), []);
@@ -620,7 +639,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         let alive = true;
         setState({ pending: true });
         const timer = setTimeout(() => api(Api.modelCheck, { body: { model: ref } }).then((value) => {
-          if (value?.ok) modelChecks.set(ref, value); // a refusal is asked again next time (a key may be added)
+          if (value?.ok && value?.note === "ok") modelChecks.set(ref, value); // transient probe warnings retry next time
           if (alive) setState(value);
         }).catch((error) => {
           if (alive) setState({ ok: false, error: `测试失败：${error.message}` });
@@ -643,7 +662,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       if (ref && !listed) help = "这个模型不在 DSH 当前的设置里，开始运行时会被拒绝；请换一个。";
       else if (ref && route) help = route.runnable ? routeNote(route) : `不可用：${route.problem}`;
       const tested = !check ? null : check.pending ? h("span", { className: "eg-faint" }, "正在测试能否调用…")
-        : check.ok ? h("span", { className: "eg-good" }, check.note && check.note !== "ok" ? `测试请求：${check.note}` : "已测试：可以调用")
+        : check.ok ? (check.note && check.note !== "ok"
+          ? h("span", { className: "eg-warn" }, `测试请求：${check.note}`)
+          : h("span", { className: "eg-good" }, "已测试：可以调用"))
           : h("span", { className: "eg-bad" }, check.error);
       return h("label", { className: "eg-field" }, h("span", null, label),
         h("select", { className: "eg-input", value: ref, onChange },
@@ -905,11 +926,20 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
     function EpisodeScoreChip({ entry, catalog, go, back, rolePrefix = true }) {
       const who = entry.role === "candidate" ? `${rolePrefix ? "候选 " : ""}${entry.candidate}` : "在任";
+      const ok = SCORED.includes(entry.status) && scoreUsable(entry) && isNum(entry.score);
+      const statusLabel = !SCORED.includes(entry.status)
+        ? (EP_STATUS[entry.status]?.[0] || entry.status)
+        : !scoreUsable(entry) ? `裁判异常(${entry.score_status})` : "–";
+      const disabled = !entry.episode || Boolean(entry.fast_track);
       return h("button", {
-        key: entry.episode, type: "button", className: "eg-score",
-        title: `${taskShort(catalog, entry.task)} · ${entry.role === "candidate" ? `候选 ${entry.candidate}` : "在任"} · 隐藏期 ${signed(entry.score, 4)}`,
-        onClick: () => go({ page: "episode", id: entry.episode, back }),
-      }, `${who} · ${taskName(catalog, entry.task)} `, h("b", { className: toneClass(entry.score, 3) }, signed(entry.score, 3)));
+        key: entry.episode || `${entry.role}-${entry.candidate}-${entry.task}-${entry.replicate}`,
+        type: "button", className: "eg-score", disabled,
+        title: `${taskShort(catalog, entry.task)} · ${entry.role === "candidate" ? `候选 ${entry.candidate}` : "在任"} · `
+          + `${entry.fast_track ? "快速通道模板直评 · " : ""}${ok ? `隐藏期 ${signed(entry.score, 4)}` : statusLabel}`,
+        onClick: disabled ? undefined : () => go({ page: "episode", id: entry.episode, back }),
+      }, `${who} · ${taskName(catalog, entry.task)} `,
+      ok ? h("b", { className: toneClass(entry.score, 3) }, signed(entry.score, 3))
+        : h("span", { className: "eg-bad" }, statusLabel));
     }
     /** A task as a column of a Table's head: its episode with the dataset below, the task id on hover. */
     function taskHead(catalog, id, kind = "num") {
@@ -928,7 +958,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       if (!reason) return "";
       const fixed = { improved: "通过全部门槛", pareto_improvement: "快速通道上确定性地更好：没有任务变差", below_practical_delta: "平均增益没有超过实用门槛",
         interval_crosses_zero: "增益的置信区间包含 0", better: "更好", worse: "更差", within_uncertainty: "在不确定范围内",
-        credible_regression: "可信地变差", unconfirmed_regression: "变差，但只有一个回合，不作否决" };
+        credible_regression: "可信地变差", unconfirmed_regression: "变差，但只有一个回合，不作否决",
+        pruned_after_replicate_0: "第 1 轮重复显著落后，已早剪枝", nonfinite_score: "评分为非有限值（NaN/Inf）",
+        relay_screening: "接力初筛", in_progress: "回合进行中" };
       if (fixed[reason]) return fixed[reason];
       const list = (text) => text.split(",").map((task) => taskShort(catalog, task)).join("、");
       if (reason.startsWith("task_regression:")) return `有任务可信变差：${list(reason.slice(16))}`;
@@ -1280,8 +1312,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           : key === "interrupted" ? h(Alert, { tone: "warning" }, h("b", null, "已中断："), `运行它的进程已经退出（或很久没有新记录），${choice}`)
             : view.waiting && key === "running" ? h(Alert, { tone: "warning" }, h("b", null, "等待模型服务："), `${view.waiting.error || view.waiting.probe || "没有回复"}。`
               + `每分钟试一次，恢复后接着运行；等满 ${view.waiting.limit_minutes ?? "?"} 分钟还没恢复，运行停下${view.config?.auto_resume ? "，服务恢复后自动继续" : "，之后可以继续"}。`)
-            : view.ended_early ? h(Alert, { tone: "info" }, h("b", null, "提前结束："),
-              `停在第 ${view.result?.last_generation ?? "?"} 代之后（计划 ${view.result?.planned_generations ?? "?"} 代），最终版本是那时的在任版本。`)
+            : view.ended_early ? h(Fragment, null,
+              h(Alert, { tone: "info" }, h("b", null, "提前结束："),
+                `停在第 ${view.result?.last_generation ?? "?"} 代之后（计划 ${view.result?.planned_generations ?? "?"} 代），最终版本是那时的在任版本。`),
+              view.error ? h(Alert, { tone: "warning" }, view.error) : null)
               : view.error ? h(Alert, { tone: "warning" }, view.error) : null;
       return h(Fragment, null, confirmEl,
         h("button", { className: "eg-back", onClick: () => go({ page: null }) }, "← 全部进化运行"),
@@ -1374,6 +1408,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const incScoredTasks = tasks.map((task) => incByTask.get(task)).filter((vals) => vals && vals.length).map((vals) => mean(vals));
       const provisionalIncumbent = incScoredTasks.length ? mean(incScoredTasks) : null;
       const activeStage = !round.plan ? (round.relay_stages || []).find((st) => !st.finished && st.plan_id) : null;
+      const stageTasks = activeStage && (activeStage.tasks || []).length ? activeStage.tasks : tasks;
       const trackedCandidates = activeStage ? (activeStage.candidates || []) : (round.candidates || []);
       const candidates = new Map();
       for (const candidate of trackedCandidates) {
@@ -1433,7 +1468,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           before: paired.length ? mean(paired.map((item) => item.incumbent)) : null,
           after: paired.length ? mean(paired.map((item) => item.candidate)) : mean(taskPoints.map((item) => item.candidate)),
           paired: paired.length,
-          totalTasks: tasks.length,
+          totalTasks: stageTasks.length,
           better: paired.filter((item) => item.delta > 0).length,
           candScored: candEntries.length,
           incScored: scored.filter((entry) => entry.role === "incumbent").length,
@@ -1448,7 +1483,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         scored,
         provisionalIncumbent,
         incTasksDone: incScoredTasks.length,
-        totalTasks: tasks.length,
+        totalTasks: stageTasks.length,
         candidates,
       };
     }
@@ -1503,7 +1538,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const table = new Map();
       const liveDigests = new Set();
       const addEntry = (entry) => {
-        if (!isNum(entry.score) || !SCORED.includes(entry.status)) return;
+        if (!isNum(entry.score) || !SCORED.includes(entry.status) || !scoreUsable(entry)) return;
         if (!table.has(entry.harness)) table.set(entry.harness, new Map());
         const byTask = table.get(entry.harness);
         if (!byTask.has(entry.task)) byTask.set(entry.task, []);
@@ -1565,7 +1600,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       return h(Table, { head: ["任务", ...labels.map((label) => [label === "seed" ? "起点" : "最终", "num"]), ...(labels.length > 1 ? [["最终 − 起点", "num"]] : []), "回合"] },
         tasks.map((task) => {
           const entries = labels.map((label) => versions[label][field]?.[task] || {});
-          const scores = entries.map((entry) => entry.score);
+          const scores = entries.map((entry) => (field === "episodes"
+            ? (SCORED.includes(entry.status) && scoreUsable(entry) ? entry.score : null)
+            : (scoreUsable(entry) ? entry.score : null)));
           const change = labels.length > 1 && isNum(scores[0]) && isNum(scores[1]) ? scores[1] - scores[0] : null;
           return h("tr", { key: task }, h("td", null, h(TaskLabel, { catalog, id: task })),
             scores.map((value, index) => h("td", { key: labels[index], className: `num ${toneClass(value)}` }, signed(value, 3))),
@@ -1583,7 +1620,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const busy = view.verifying;
       const holdout = view.verification?.holdout;
       const unfinished = holdout ? (holdout.tasks || []).filter((task) => Object.values(holdout.versions || {})
-        .some((version) => !SCORED.includes(version.episodes?.[task]?.status))) : [];
+        .some((version) => {
+          const ep = version.episodes?.[task];
+          return !SCORED.includes(ep?.status) || !scoreUsable(ep);
+        })) : [];
       const run = async (kind, stage) => {
         const ok = await ask(kind === "holdout" && unfinished.length
           ? { title: `补跑 ${unfinished.length} 个留出任务？`, text: "只重跑上次没有成绩的回合（服务故障或被中断）；已有成绩的回合直接复用。", confirm: "开始补跑" }
@@ -1628,8 +1668,11 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
               : h("span", { className: "eg-faint" }, Object.keys(row.body.versions || {}).length < 2 ? "只有一个版本（没有采纳过候选），没有可比较的对象" : "没有可比较的任务"),
               decision ? decisionBreakdown(decision) : null,
               row.key === "holdout" ? h("div", { style: { marginTop: "6px" } },
-                unfinished.length ? h("span", { className: "eg-bad" }, `${unfinished.length} 个任务没有成绩 `) : null,
-                h(Button, { disabled: busy || !finished, onClick: () => run("holdout") }, unfinished.length ? "补跑" : "核验并补跑")) : null,
+                unfinished.length ? h("span", { className: "eg-bad" }, `${unfinished.length} 个任务没有可用成绩 `)
+                  : row.body.complete === false && (row.body.missing || []).length
+                    ? h("span", { className: "eg-bad" }, `缺 ${row.body.missing.length} 项：${missingText(row.body.missing)} `) : null,
+                h(Button, { disabled: busy || !finished, onClick: () => run("holdout") },
+                  unfinished.length || row.body.complete === false ? "补跑" : "核验并补跑")) : null,
               row.key !== "holdout" && row.body.complete === false ? h("div", { style: { marginTop: "6px" } },
                 h("span", { className: "eg-bad" }, `只评了计划的一部分，缺 ${(row.body.missing || []).length} 项：${missingText(row.body.missing)}。结论只代表评到的任务。 `),
                 h(Button, { disabled: busy || !finished, onClick: () => run("sealed", row.key) }, "补评")) : null));
@@ -1747,6 +1790,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       for (const round of view.rounds || []) {
         const found = (round.candidates || []).find((item) => item.digest === base.digest);
         if (found) return `从本次第 ${round.generation} 代的候选 ${found.name} 出发（存档 ${base.label}）`;
+        for (const st of round.relay_stages || []) {
+          const rFound = (st.candidates || []).find((item) => item.digest === base.digest);
+          if (rFound) return `从本次第 ${round.generation} 代接力阶段 ${st.stage} 的候选 ${rFound.label || rFound.name} 出发（存档 ${base.label}）`;
+        }
       }
       return `从其他运行的候选 ${base.label || short(base.digest)} 出发（存档）`;
     }
@@ -1774,9 +1821,14 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const rounds = lastAttempts(view);
       if (!rounds.length) return null;
       const own = new Map(); // a candidate's digest -> its node
-      rounds.forEach((round, index) => (round.candidates || []).forEach((candidate) => {
-        if (candidate.digest && !own.has(candidate.digest)) own.set(candidate.digest, `c${index}-${candidate.name}`);
-      }));
+      rounds.forEach((round, index) => {
+        (round.candidates || []).forEach((candidate) => {
+          if (candidate.digest && !own.has(candidate.digest)) own.set(candidate.digest, `c${index}-${candidate.name}`);
+        });
+        (round.relay_stages || []).forEach((st) => (st.candidates || []).forEach((cand) => {
+          if (cand.digest && !own.has(cand.digest)) own.set(cand.digest, `t${index}`);
+        }));
+      });
       const externals = [];
       for (const round of rounds) {
         for (const candidate of round.candidates || []) {
@@ -2101,7 +2153,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         error ? h(Alert, { tone: "warning" }, `读不到评审会话：${error.message}`) : null,
         research ? h(Fragment, null,
           h("div", { className: "eg-label" }, "方法调查"),
-          hint(`${isNum(research.discovery_web_search_calls) && research.discovery ? `独立调查会话${isNum(researched) ? `用时 ${duration(researched)}、` : ""}网页检索 ${research.discovery_web_search_calls} 次，评审会话` : "网页检索"} ${research.web_search_calls || 0} 次，登记方法试跑 ${(research.probes || []).filter((item) => item.status === "evaluated").length} 次。`),
+          hint(`${isNum(research.discovery_web_search_calls) && research.discovery && research.discovery.status !== "search_unavailable" ? `独立调查会话${isNum(researched) ? `用时 ${duration(researched)}、` : ""}网页检索 ${research.discovery_web_search_calls} 次，评审会话` : "网页检索"} ${research.web_search_calls || 0} 次，登记方法试跑 ${(research.probes || []).filter((item) => item.status === "evaluated").length} 次。`),
           (research.records || []).map((item, i) => h("div", { key: i, className: "eg-note" },
             h("span", { className: "eg-chip" }, ({ direct: "直接复用", adapt: "改造借鉴", skip: "本轮跳过" })[item.decision] || item.decision),
             " ", item.name, item.rationale ? ` · ${item.rationale}` : "")),
@@ -2238,7 +2290,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const adoptedAt = Math.max(-1, ...(view.adoptions || []).filter((item) => item.digest === round.incumbent).map((item) => item.generation));
       return (view.rounds || []).filter((other) => other !== round && other.finished && other.generation > adoptedAt && other.generation < round.generation)
         .flatMap((other) => (other.episodes || []).filter((entry) => entry.role === "incumbent" && entry.harness === round.incumbent
-          && SCORED.includes(entry.status) && (entry.guidance ?? null) === (round.guidance?.[entry.task] ?? null))
+          && SCORED.includes(entry.status) && scoreUsable(entry) && (entry.guidance ?? null) === (round.guidance?.[entry.task] ?? null))
           .map((entry) => ({ ...entry, generation: other.generation })));
     }
 
@@ -2258,20 +2310,23 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           rows.push({ key: candidate.name, label: `候选 ${candidate.name}`, match: (entry) => entry.role === "candidate" && entry.candidate === candidate.name });
         }
       }
-      const scores = (list) => list.filter((entry) => SCORED.includes(entry.status) && isNum(entry.score)).map((entry) => entry.score);
+      const scores = (list) => list.filter((entry) => SCORED.includes(entry.status) && scoreUsable(entry) && isNum(entry.score)).map((entry) => entry.score);
       const bases = new Map(tasks.map((task) => [task, mean(scores([...entries, ...earlier].filter((entry) => entry.role === "incumbent" && entry.task === task)))]));
       const chip = (entry, faded) => {
-        const ok = SCORED.includes(entry.status) && isNum(entry.score);
+        const ok = SCORED.includes(entry.status) && scoreUsable(entry) && isNum(entry.score);
         const running = entry.status === "running";
         const base = round.generation ? bases.get(entry.task) : null; // the colour: above or below the incumbent's mean
+        const statusText = !SCORED.includes(entry.status)
+          ? (EP_STATUS[entry.status]?.[0] || entry.status)
+          : !scoreUsable(entry) ? `裁判异常(${entry.score_status})` : "–";
         return h("button", { key: entry.episode || `${entry.task}-${entry.replicate}-${entry.generation ?? ""}`, type: "button", className: "eg-score",
           "data-live": running ? "true" : undefined,
           disabled: !entry.episode || entry.fast_track, style: { background: ok && isNum(base) ? mix(entry.score - base, 0.03) : undefined, opacity: faded ? 0.5 : undefined },
           title: `${entry.fast_track ? "模板直评（快速通道）：这个版本的模板在隐藏期上评了一次，没有智能体回合" : entry.episode || "回合没能开始"}${faded ? `：第 ${entry.generation} 代的在任回合，比较时一并计入` : ""}\n`
-            + `${EP_STATUS[entry.status]?.[0] || entry.status} · ${tokens(entry.tokens)} token · ${duration(entry.seconds)}`
+            + `${EP_STATUS[entry.status]?.[0] || entry.status}${!scoreUsable(entry) ? ` · 裁判 ${entry.score_status}（未经复判确认）` : ""} · ${tokens(entry.tokens)} token · ${duration(entry.seconds)}`
             + `${entry.error ? `\n${String(entry.error).slice(0, 300)}` : ""}`,
           onClick: () => go({ page: "episode", id: entry.episode, back }) },
-        ok ? signed(entry.score, 3) : running ? "运行中" : h("span", { className: "eg-bad" }, EP_STATUS[entry.status]?.[0] || entry.status));
+        ok ? signed(entry.score, 3) : running ? "运行中" : h("span", { className: "eg-bad" }, statusText));
       };
       const pooled = earlier.length ? Math.round((earlier.length + entries.filter((entry) => entry.role === "incumbent").length) / Math.max(1, tasks.length)) : 0;
       const fast = entries.some((entry) => entry.fast_track);
@@ -2475,13 +2530,21 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       return `从 ${signed(from, 3)} 到 ${signed(to, 3)}（差别在误差内）`;
     }
 
-    const NOT_ADOPTED = [["passed", "也通过了门槛（同一代只采纳增益最大的一个）"], ["veto", "有训练任务可信地变差（一票否决）"],
+    const NOT_ADOPTED = [["passed", "也通过了门槛（同一代只采纳增益最大的一个）"], ["pruned", "第 1 轮重复显著落后被早剪枝"],
+      ["missing", "部分任务缺少可用回合"], ["veto", "有训练任务可信地变差（一票否决）"],
       ["small", "可信地更好但高得不够多（没超过门槛）"], ["noise", "在误差内（分不清好坏）"], ["below", "可信地更差"]];
 
     /** The compared candidates that were not adopted, in one sentence: why, and on how many tasks they were better. */
     function notAdoptedText(rest, adoptions) {
-      const kind = (item) => (item.candidate.status === "passed" ? "passed" : item.side === "below" ? "below"
-        : String(item.decision.reason || "").startsWith("task_regression") ? "veto" : item.side === "above" ? "small" : "noise");
+      const kind = (item) => {
+        const reason = String(item.decision.reason || "");
+        if (item.candidate.status === "passed") return "passed";
+        if (reason === "pruned_after_replicate_0") return "pruned";
+        if (reason.startsWith("missing_tasks:")) return "missing";
+        if (item.side === "below") return "below";
+        if (reason.startsWith("task_regression")) return "veto";
+        return item.side === "above" ? "small" : "noise";
+      };
       const counts = {};
       for (const item of rest) counts[kind(item)] = (counts[kind(item)] || 0) + 1;
       const listed = NOT_ADOPTED.filter(([name]) => counts[name]);
@@ -2674,19 +2737,20 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         }
         const side = deltas.length >= 2 && interval[0] > 0 ? "above"
           : deltas.length >= 2 && interval[1] < 0 ? "below" : "noise";
+        const stageTaskSet = new Set(stages.filter((st) => (st.ranking || []).some((r) => (r.digest || r.name) === (rec.digest || rec.name))).flatMap((st) => st.tasks || []));
         return {
           round,
-          candidate: { name: rec.name, digest: rec.digest, summary: rec.summary, status: "proposed" },
+          candidate: { name: rec.name, digest: rec.digest, summary: rec.summary, status: round.finished ? "not_adopted" : "proposed" },
           decision: { delta, interval, reason: "relay_screening" },
           side,
           before: baseLevel,
           after: isNum(rec.meanScore) ? rec.meanScore : baseLevel + delta,
-          provisional: true,
+          provisional: !round.finished,
           relayStage: rec.stage,
           relayAdvanced: rec.advanced,
           live: {
             paired: deltas.length,
-            totalTasks: Math.max(deltas.length, (stages[0]?.tasks || []).length),
+            totalTasks: Math.max(deltas.length, stageTaskSet.size || (stages[0]?.tasks || []).length),
             better: deltas.filter((d) => d > 0).length,
             candScored: deltas.length,
           },
@@ -3346,7 +3410,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const [running, setRunning] = useState(true);
       const { data: record, error } = useResource(Api.episode(id), { interval: running ? 5000 : 0 });
       useEffect(() => {
-        if (record) setRunning(epKey(record) === "running");
+        if (record) setRunning(record.status === "running" && !record.orphaned);
       }, [record]);
       useTick(running && Boolean(record));
       if (error && !record) return h(Alert, { tone: "danger" }, `无法读取回合 ${id}：${error.message}`);
@@ -3782,10 +3846,22 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         setOptions((old) => ({ ...old, [key]: value }));
       };
       const start = async () => {
+        const rawMin = options.min_score.trim();
+        const minScore = rawMin === "" ? null : Number(rawMin);
+        if (minScore !== null && !Number.isFinite(minScore)) {
+          toast("导出失败：SFT 最低分必须是有效数字或留空", "danger");
+          return;
+        }
+        const rawMargin = options.margin.trim();
+        const margin = rawMargin === "" ? 0.02 : Number(rawMargin);
+        if (!Number.isFinite(margin) || margin < 0) {
+          toast("导出失败：偏好对最小分差必须是非负数字", "danger");
+          return;
+        }
         setPosting(true);
         try {
-          const body = { evolver: options.evolver, include_failed: options.include_failed, margin: Number(options.margin) || 0.02,
-            cross_prompt: options.cross_prompt, min_score: options.min_score.trim() === "" ? null : Number(options.min_score) };
+          const body = { evolver: options.evolver, include_failed: options.include_failed, margin,
+            cross_prompt: options.cross_prompt, min_score: minScore };
           const started = await api(Api.exports, { body });
           toast(`正在导出到 ${started.path}`);
           reload();

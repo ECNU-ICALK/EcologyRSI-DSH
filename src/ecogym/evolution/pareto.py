@@ -35,13 +35,23 @@ def _finite(value: Any) -> float | None:
 def extract_points(
     by_label: Mapping[str, dict[str, Any]],
     digests: Mapping[str, str],
+    *,
+    parent: str | None = None,
 ) -> list[ArchivePoint]:
-    """Build multi-objective points for archived versions that have a complete suite decision."""
+    """Build multi-objective points for archived versions that have a complete suite decision.
+
+    When ``parent`` is given, restrict to candidates compared against that exact parent baseline so
+    deltas relative to older weaker incumbents never falsely dominate candidates compared against
+    the current incumbent.
+    """
 
     points: list[ArchivePoint] = []
     for label, digest_id in digests.items():
         candidate = by_label.get(label)
         if not isinstance(candidate, dict):
+            continue
+        cand_parent = str(candidate.get("parent") or "")
+        if parent is not None and cand_parent != parent:
             continue
         decision = candidate.get("decision")
         if not isinstance(decision, dict) or candidate.get("missing"):
@@ -69,7 +79,7 @@ def extract_points(
                 horizons=horizons,
                 groups=groups,
                 status=str(candidate.get("status") or ""),
-                parent=str(candidate.get("parent") or ""),
+                parent=cand_parent,
             )
         )
     return points
@@ -144,6 +154,8 @@ def crossover_pairs(
         for j in range(i + 1, len(viable)):
             a, b = viable[i], viable[j]
             if a.digest == b.digest:
+                continue
+            if a.parent and b.parent and a.parent != b.parent:
                 continue
             a_wins: list[tuple[str, float]] = []
             b_wins: list[tuple[str, float]] = []
@@ -264,10 +276,11 @@ def render_pareto_section(
     digests: Mapping[str, str],
     *,
     children_counts: Mapping[str, int] | None = None,
+    parent: str | None = None,
 ) -> str:
     """Markdown section summarizing the multi-objective Pareto frontier, DGM stepping stones, and crossover pairs."""
 
-    points = extract_points(by_label, digests)
+    points = extract_points(by_label, digests, parent=parent)
     if len(points) < 2:
         return ""
     front = pareto_front(points)

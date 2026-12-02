@@ -30,8 +30,12 @@ def jsonable(value: Any) -> Any:
         return bool(value)
     if isinstance(value, (float, np.floating)):
         number = float(value)
-        return number if math.isfinite(number) else None
+        if not math.isfinite(number):
+            return None
+        return 0.0 if number == 0.0 else number
     if isinstance(value, np.ndarray):
+        if value.ndim == 0:
+            return jsonable(value.item())
         return [jsonable(item) for item in value.tolist()]
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {field.name: jsonable(getattr(value, field.name)) for field in dataclasses.fields(value)}

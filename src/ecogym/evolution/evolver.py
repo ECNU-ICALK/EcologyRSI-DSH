@@ -565,6 +565,7 @@ def archive_readme(view: dict[str, Any], archived: dict[str, Harness], prior: Se
         by_label,
         {label: h.digest for label, h in archived.items()},
         children_counts=_children_counts(view, prior),
+        parent=incumbent or None,
     )
     return "\n".join(lines) + "\n" + pareto_md
 
@@ -780,6 +781,8 @@ class EvolverTools:
             else:
                 self.bases[name] = base
             self.checks.pop(name, None)
+            self._scalar_only.pop(name, None)
+            self._edits.pop(name, None)
         return {"reset": True, "name": name, "base": base, "digest": source.digest,
                 "summary": source.summary, **self._clock_hint(),
                 "message": f"candidates/{name}/ 现在是 {base} 的副本。在它上面修改；改动和比较都相对在任版本计算，"
@@ -908,13 +911,16 @@ class EvolverTools:
             and not non_template_changed
             and is_scalar_only_template_diff(ref_template, staging / "template")
         )
-        self._scalar_only[name] = scalar_only
+        if not changes or same is not None or problems:
+            self._scalar_only.pop(name, None)
+        else:
+            self._scalar_only[name] = scalar_only
         if scalar_only:
             warnings.append(
                 "检测到纯标量常数微调（template/*.py 的 AST 结构未变，仅改动数值字面量）："
                 "强基线平台期单靠调权极难跨过终审门槛，建议优先结合 evidence/innovations.md 引入新特征或异构模型。"
             )
-            if self.stagnant_rounds >= 1 and len(self.names) >= 2:
+            if not problems and self.stagnant_rounds >= 1 and len(self.names) >= 2:
                 other_scalar = any(
                     other != name and self._scalar_only.get(other)
                     for other in self.names
@@ -924,6 +930,7 @@ class EvolverTools:
                         f"已连续 {self.stagnant_rounds} 代未采纳，禁止多个候选均仅微调数值常数："
                         "请将本候选改为结构性改动（新增物理/统计特征、引入异构模型族，或优化技能/钩子/流程）。"
                     )
+                    self._scalar_only.pop(name, None)
         if template_changed:
             reports = self._judge_template(staging / "template", folder)
             report = reports[self.smoke.task.id]
@@ -1379,6 +1386,7 @@ class EvolverTools:
 
         self.closing.set()  # no tool of the session runs alongside
         self._judge_cancel = self.cancel
+        self._scalar_only.clear()  # recompute from final directories so stale interactive checks never poison siblings
         found = []
         for name in self.names:
             if self.cancel is not None and self.cancel.is_set():
@@ -1403,9 +1411,20 @@ class EvolverTools:
         edits = {result["name"]: self._edits[result["name"]] for result in found
                  if result["ok"] and result["name"] in self._edits}  # every directory final: the overlap is exact
         accepted_names: list[str] = []
+        accepted_scalar = False
         for result in found:
             name = result["name"]
             if not result["ok"] or name not in edits:
+                continue
+            if self.stagnant_rounds >= 1 and len(self.names) >= 2 and result.get("scalar_only") and accepted_scalar:
+                result["ok"] = False
+                result["status"] = "invalid"
+                result["problems"] = [
+                    *result.get("problems", []),
+                    f"已连续 {self.stagnant_rounds} 代未采纳，禁止多个候选均仅微调数值常数："
+                    "请将本候选改为结构性改动（新增物理/统计特征、引入异构模型族，或优化技能/钩子/流程）。",
+                ]
+                result.pop("harness", None)
                 continue
             prior_edits = {prev: edits[prev] for prev in accepted_names}
             hard_overlap = self.overlap_problems(name, {**prior_edits, name: edits[name]}) if prior_edits else []
@@ -1416,6 +1435,8 @@ class EvolverTools:
                 result.pop("harness", None)
                 continue
             accepted_names.append(name)
+            if result.get("scalar_only"):
+                accepted_scalar = True
         final_edits = {name: edits[name] for name in accepted_names}
         for result in found:
             if result["name"] in final_edits:
@@ -1805,7 +1826,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     by_label = {version_label(other["run_id"], round_["generation"], cand["name"], current=view["run_id"]): cand
                 for other in (*prior, view) for round_, cand in _compared(other)}
     children = _children_counts(view, prior)
-    points = extract_points(by_label, {label: h.digest for label, h in archived.items()})
+    points = extract_points(by_label, {label: h.digest for label, h in archived.items()}, parent=incumbent.digest)
     op_guide = operator_schedule_section(
         names, points=points, children_counts=children, pairs=crossover_pairs(points)
     )

@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -199,13 +200,22 @@ def _run_view(ledger: Ledger, run_id: str) -> dict[str, Any]:
     return fold(ledger.events(matches[0]))
 
 
+def _fmt_score(value: Any) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+        return f"{float(value):+.4f}"
+    return "–"
+
+
 def cmd_runs(args: argparse.Namespace) -> int:
     with Ledger(args.ledger) as ledger:
         runs = [fold(ledger.events(run_id)) for run_id in ledger.runs(first="run_started")]
     rows = []
     for run in runs:
-        result = run.get("result", {})
-        score = f"{result['seed_score']:+.4f} -> {result['incumbent_score']:+.4f}" if result else ""
+        result = run.get("result") or {}
+        score = (
+            f"{_fmt_score(result.get('seed_score'))} -> {_fmt_score(result.get('incumbent_score'))}"
+            if result else ""
+        )
         rows.append([run["run_id"], run["started_at"][:19], run["task_id"], run["proposer"]["name"], run["status"],
                      score, len(run["sealed"])])
     print(_table(["run", "started", "task", "proposer", "status", "score", "sealed"], rows) if rows else "no runs")
@@ -530,13 +540,19 @@ def cmd_episode_show(args: argparse.Namespace) -> int:
         body = event["body"]
         detail = ""
         if event["kind"] in ("episode_evaluated", "episode_submitted"):
-            detail = f"local {body['local']['score']:+.4f} ({body['local']['status']})"
+            local = body.get("local") or {}
+            detail = f"local {_fmt_score(local.get('score'))} ({local.get('status', '–')})"
         elif event["kind"] == "episode_note":
             detail = f"[{body['kind']}] {body['text'][:120]}"
         elif event["kind"] == "episode_scored":
-            detail = f"hidden {body['score']:+.4f}"
+            detail = f"hidden {_fmt_score(body.get('score'))}"
         elif event["kind"] == "episode_finished":
-            detail = f"{body['status']}, {body['seconds']:.0f} s, {body['tokens']:,} tokens"
+            secs = body.get("seconds")
+            toks = body.get("tokens")
+            status_s = str(body.get("status", "–"))
+            detail = f"{status_s}, {secs:.0f} s" if isinstance(secs, (int, float)) else status_s
+            if isinstance(toks, int):
+                detail += f", {toks:,} tokens"
         print(f"{event['at'][:19].replace('T', ' ')}  {event['kind']:<18} {detail}")
     return 0
 
@@ -745,7 +761,9 @@ def cmd_evolve_list(args: argparse.Namespace) -> int:
 
 
 def cmd_evolve_show(args: argparse.Namespace) -> int:
+    from .episodes.judge import score_usable
     from .evolution import fold
+    from .evolution.fold import SCORED_STATUSES
     from .evolution.loop import spent_by
 
     with Ledger(args.ledger) as ledger:
@@ -758,9 +776,12 @@ def cmd_evolve_show(args: argparse.Namespace) -> int:
     for round_ in view["rounds"]:
         scores: dict[str, list[float]] = {}
         for entry in round_["episodes"]:
-            if isinstance(entry.get("score"), float):
+            if (entry.get("status") in SCORED_STATUSES
+                    and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
+                    and isinstance(entry.get("score"), (int, float))
+                    and math.isfinite(float(entry["score"]))):
                 key = "incumbent" if entry["role"] == "incumbent" else f"candidate {entry['candidate']}"
-                scores.setdefault(key, []).append(entry["score"])
+                scores.setdefault(key, []).append(float(entry["score"]))
         means = ", ".join(f"{key} {sum(values) / len(values):+.4f} ({len(values)})" for key, values in scores.items())
         print(f"\nround {round_['generation']}  {round_.get('outcome') or 'unfinished'}  episodes: {means or '–'}")
         for st in round_.get("relay_stages") or []:
@@ -773,9 +794,16 @@ def cmd_evolve_show(args: argparse.Namespace) -> int:
                   f"{len(st.get('candidates') or [])} candidates {lead}")
         for candidate in round_["candidates"]:
             decision = candidate.get("decision") or {}
-            gain = (f"gain {decision['delta']:+.4f} [{decision['interval'][0]:+.4f}, {decision['interval'][1]:+.4f}] "
-                    f"{decision['reason']}" if decision.get("delta") is not None else "; ".join(
-                        candidate.get("problems", []))[:120])
+            if decision.get("delta") is not None:
+                lo, hi = (decision.get("interval") or [None, None])[:2]
+                gain = (
+                    f"gain {_fmt_score(decision['delta'])} [{_fmt_score(lo)}, {_fmt_score(hi)}] "
+                    f"{decision.get('reason', '')}"
+                )
+            elif decision.get("reason"):
+                gain = str(decision["reason"])[:120]
+            else:
+                gain = "; ".join(candidate.get("problems", []))[:120]
             print(f"  {candidate['name']} {str(candidate.get('digest') or '')[:12]:<12} {candidate['status']:<12} "
                   f"{gain}")
             if candidate.get("summary"):
@@ -789,9 +817,12 @@ def cmd_evolve_show(args: argparse.Namespace) -> int:
     for name, body in [("holdout", verification["holdout"]), *verification["sealed"].items()]:
         if body:
             decision = body.get("decision") or {}
-            means = ", ".join(f"{key} {body['means'][key]:+.4f}" for key in ("seed", "final")
+            means = ", ".join(f"{key} {_fmt_score(body['means'][key])}" for key in ("seed", "final")
                               if body["means"].get(key) is not None)
-            gain = f"; final - seed {decision['delta']:+.4f} -> {decision['reason']}" if decision else ""
+            gain = (
+                f"; final - seed {_fmt_score(decision.get('delta'))} -> {decision.get('reason', '')}"
+                if decision else ""
+            )
             partial = f" (incomplete: {_missing(body.get('missing'))})" if body.get("complete") is False else ""
             print(f"\nverified on {name}: {means}{gain}{partial}")
     with Ledger(args.ledger) as ledger:
@@ -806,7 +837,9 @@ def cmd_evolve_show(args: argparse.Namespace) -> int:
 
 
 def cmd_evolve_verify(args: argparse.Namespace) -> int:
+    from .episodes.judge import score_usable
     from .evolution import verify_holdout, verify_sealed
+    from .evolution.fold import SCORED_STATUSES
 
     with Ledger(args.ledger) as ledger:
         run_id = _match(ledger, args.run, "evolve_started", "evo:")
@@ -821,14 +854,19 @@ def cmd_evolve_verify(args: argparse.Namespace) -> int:
         if version is None:
             continue
         items = version.get("episodes") or version.get("tasks") or {}
-        cells = ", ".join(f"{task} {item['score']:+.4f}" for task, item in items.items()
-                          if isinstance(item.get("score"), float))
+        cells = ", ".join(
+            f"{task} {_fmt_score(item['score'])}" for task, item in items.items()
+            if (not args.holdout or item.get("status") in SCORED_STATUSES)
+            and score_usable(item.get("score_status"), item.get("score_rejudged"))
+            and isinstance(item.get("score"), (int, float)) and math.isfinite(float(item["score"]))
+        )
         mean = body["means"].get(label)
-        print(f"  {label} {version['digest'][:12]}: mean {f'{mean:+.4f}' if mean is not None else '–'}; {cells}")
+        print(f"  {label} {version['digest'][:12]}: mean {_fmt_score(mean)}; {cells}")
     decision = body.get("decision")
     if decision:
-        low, high = decision["interval"]
-        print(f"  final - seed: {decision['delta']:+.4f} [{low:+.4f}, {high:+.4f}] -> {decision['reason']}")
+        low, high = (decision.get("interval") or [None, None])[:2]
+        print(f"  final - seed: {_fmt_score(decision.get('delta'))} [{_fmt_score(low)}, {_fmt_score(high)}] -> "
+              f"{decision.get('reason', '')}")
     if body.get("complete") is False:
         print(f"  incomplete: {_missing(body.get('missing'))}; the result covers the judged tasks only")
     return 0
