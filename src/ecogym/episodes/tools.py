@@ -419,8 +419,10 @@ def starting_program(bench: Bench, root: Path, runtime: Runtime, limits: Limits,
 HOOK_TIMEOUT = 5.0
 HOOK_MAX_WARNINGS = 8
 HOOK_WARNING_CHARS = 300
-RESCUE_MAX_SECONDS = 300.0
+RESCUE_MAX_SECONDS = 360.0
 RESCUE_SHARE = 0.25
+WRAP_UP_MAX_SECONDS = 180.0
+WRAP_UP_SHARE = 0.15
 _HOOK_RUNNER = (
     "import importlib.util, json, sys\n"
     "payload = json.load(sys.stdin)\n"
@@ -638,6 +640,56 @@ def _call_is_tail_bounded(
     return False
 
 
+def _is_targets_iter(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "targets"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+    )
+
+
+def _if_excludes_var(node: ast.If, target_var: str) -> bool:
+    """Whether an ``if`` statement skips or filters against ``target_var`` (``u != t`` or ``if u == t: continue``)."""
+
+    if not isinstance(node.test, ast.Compare):
+        return False
+    mentions = any(isinstance(n, ast.Name) and n.id == target_var for n in ast.walk(node.test))
+    if not mentions:
+        return False
+    if any(isinstance(op, ast.NotEq) for op in node.test.ops):
+        return True
+    return any(isinstance(op, ast.Eq) for op in node.test.ops) and any(
+        isinstance(stmt, ast.Continue) for stmt in node.body
+    )
+
+
+def _tree_uses_cross_target(tree: ast.AST) -> bool:
+    """Detect AST patterns pairing distinct targets from ``self.targets``."""
+
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        for node in ast.walk(fn):
+            if isinstance(node, ast.For) and _is_targets_iter(node.iter):
+                loop_var = node.target.id if isinstance(node.target, ast.Name) else None
+                for inner in ast.walk(node):
+                    if inner is node:
+                        continue
+                    if isinstance(inner, ast.For) and _is_targets_iter(inner.iter):
+                        return True
+                    if isinstance(inner, ast.comprehension) and _is_targets_iter(inner.iter):
+                        return True
+                    if loop_var is not None and isinstance(inner, ast.If) and _if_excludes_var(inner, loop_var):
+                        return True
+            elif isinstance(node, ast.comprehension) and _is_targets_iter(node.iter):
+                # e.g. [c for c in self.targets if c != target]
+                for cond in node.ifs:
+                    if isinstance(cond, ast.Compare) and any(isinstance(op, ast.NotEq) for op in cond.ops):
+                        return True
+    return False
+
+
 def template_structure_warnings(template_dir: Path, *, target_count: int = 0) -> list[str]:
     """Static structural diagnostics for template bottlenecks: O(T^2) per-origin rebuilds, over-shrunk residuals,
     and missing cross-target couplings on multi-target tasks."""
@@ -726,7 +778,15 @@ def template_structure_warnings(template_dir: Path, *, target_count: int = 0) ->
         # 3) Check whether multi-target predictors systematically exclude cross-target history
         if ("in self.targets" in src or "not in self.targets" in src) and "_pick_exog" in src:
             skips_all_targets += 1
-        if any(tok in src for tok in ("cross_target", "other_target", "vpd", "vapor_pressure", "dewpoint")):
+        low = src.lower()
+        if (
+            any(
+                tok in low
+                for tok in ("cross_target", "other_target", "multi_target", "coupled_target",
+                            "vpd", "vapor_pressure", "dewpoint")
+            )
+            or _tree_uses_cross_target(tree)
+        ):
             uses_other_targets = True
 
     if shrink_low and has_multilayer_blend:
@@ -737,9 +797,9 @@ def template_structure_warnings(template_dir: Path, *, target_count: int = 0) ->
         )
     if target_count >= 2 and skips_all_targets > 0 and not uses_other_targets:
         warnings.append(
-            f"物理耦合盲区提醒：当前任务含 {target_count} 个耦合目标变量，但模板外生特征筛选排除了其余目标列"
-            "（`self.targets`）且未构造跨目标耦合项（如温湿度饱和水汽压差 VPD、温差与通风/CO₂ 协同变化），"
-            "建议在 h=6/24 引入因果跨目标滞后与物理耦合特征。"
+            f"跨目标耦合盲区提醒：当前任务含 {target_count} 个目标变量，但模板外生特征筛选排除了其余目标列"
+            "（`self.targets`）且未构造跨目标因果特征，"
+            "建议在中长时距引入其他目标变量的因果滞后、近期变化率或目标间耦合关系特征。"
         )
     return warnings
 
@@ -975,7 +1035,9 @@ class EpisodeTools:
                  start: dict[str, Any] | None = None, programs: Path | None = None,
                  selection_policy: str = DEFAULT_LOCAL_SELECTION,
                  reuse_local: bool | None = None, start_cache: StartCache | None = None,
-                 budget_minutes: float | None = None) -> None:
+                 budget_minutes: float | None = None,
+                 deadline_fn: Callable[[], float | None] | None = None,
+                 grace_seconds: float = 0.0) -> None:
         """``start`` is the judged starting program (``starting_program``), if any."""
 
         if selection_policy not in LOCAL_SELECTION_POLICIES:
@@ -987,6 +1049,8 @@ class EpisodeTools:
         self.runtime = runtime
         self.limits = limits
         self.deadline = deadline
+        self._deadline_fn = deadline_fn
+        self.grace_seconds = max(0.0, float(grace_seconds))
         self.budget_minutes = budget_minutes
         self.usage = usage
         self.event = event
@@ -1065,27 +1129,31 @@ class EpisodeTools:
             self._counter += 1
             return self._counter
 
-    def _judge_stage(self, program: Path, digest: str | None, stage: str) -> tuple[dict[str, Any], Evaluation, bool]:
+    def _judge_stage(self, program: Path, digest: str | None, stage: str, *,
+                     cancel: threading.Event | None = None,
+                     check_open: bool = True) -> tuple[dict[str, Any], Evaluation, bool]:
         if self._reuse_local and digest:
             with self._lock:
                 cached = self._local_cache.get((digest, stage))
             if cached is not None:
                 return cached[0], cached[1], True
         with self._slots:
-            self._open()
+            if check_open:
+                self._open()
             if self._reuse_local and digest:
                 with self._lock:
                     cached = self._local_cache.get((digest, stage))
                 if cached is not None:
                     return cached[0], cached[1], True
+            stop_event = self.closing if cancel is None else cancel
             report, evaluation = judge_program(self.bench, program, stage, self.runtime, limits=self.limits,
-                                               cancel=self.closing)
+                                               cancel=stop_event)
             if self._reuse_local and digest and _healthy(report):
                 with self._lock:
                     self._local_cache[(digest, stage)] = (report, evaluation)
         return report, evaluation, False
 
-    def _start_pre_evaluation(self) -> Evaluation | None:
+    def _start_pre_evaluation(self, *, cancel: threading.Event | None = None) -> Evaluation | None:
         if self.start is None:
             return None
         with self._pre_lock:
@@ -1100,10 +1168,11 @@ class EpisodeTools:
             start_program = self.start.get("program")
             if not start_program:
                 return None
+            stop_event = self.closing if cancel is None else cancel
             with self._slots:
                 report, evaluation = judge_steady(
                     self.bench, Path(start_program), PRE_LOCAL_STAGE, self.runtime,
-                    limits=self.limits, cancel=self.closing, judge=judge_program,
+                    limits=self.limits, cancel=stop_event, judge=judge_program,
                 )
             result = evaluation if _healthy(report) else None
             self.start["pre_evaluation"] = result
@@ -1134,7 +1203,8 @@ class EpisodeTools:
 
     def _run_local(self, kind: str) -> tuple[int, str, Path, dict[str, Any], bool, dict[str, Any]]:
         self._open()
-        if clock.now() > self.deadline:
+        cutoff = self._current_deadline() + (self.grace_seconds if kind == "submissions" else 0.0)
+        if clock.now() > cutoff:
             raise ToolError("the episode deadline has passed")
         number = self._next()
         program = self.programs / kind / f"{number:03d}" / "program"
@@ -1152,9 +1222,53 @@ class EpisodeTools:
             selection["reused_local"] = True
         return number, digest, program, summary, accepted, selection
 
+    def has_evaluated_digest(self, digest: str) -> bool:
+        if self.start is not None and digest == self.start.get("digest"):
+            return True
+        with self._lock:
+            return (digest, LOCAL_STAGE) in self._local_cache or digest in self._unique_eval_digests
+
+    def evaluate_ratchet_snapshot(self, program: Path, digest: str, *,
+                                  cancel: threading.Event | None = None) -> dict[str, Any] | None:
+        """Evaluate an unsubmitted modified workspace snapshot on timeout under the exact local selection gate.
+
+        Uses only visible ``LOCAL_STAGE`` (and ``PRE_LOCAL_STAGE`` under ``walk_forward/1``) with the same
+        replacement margin; returns a passing auto-ratchet candidate only when healthy and passing, else None."""
+
+        if self.has_evaluated_digest(digest):
+            return None
+        number = self._next()
+        report, evaluation, reused = self._judge_stage(program, digest, LOCAL_STAGE, cancel=cancel, check_open=False)
+        summary = _summary(report)
+        unique_evals = self._unique_eval_count(digest, healthy=_healthy(report))
+        accepted, selection = self._selection(
+            report, evaluation, summary, program=program, digest=digest, unique_evals=unique_evals,
+            cancel=cancel, check_open=False,
+        )
+        selection["candidate_score"] = report["score"]
+        selection["unique_evaluations"] = unique_evals
+        if reused:
+            selection["reused_local"] = True
+        self.event("episode_evaluated", {
+            "n": number, "digest": digest, "local": summary, "local_selection": selection,
+            "auto_workspace_check": True,
+        })
+        if accepted and selection.get("passed"):
+            return {
+                "n": number,
+                "digest": digest,
+                "program": str(program),
+                "auto_ratchet": True,
+                "auto_workspace_ratchet": True,
+                "local": summary,
+                "local_selection": selection,
+            }
+        return None
+
     def _selection(self, report: dict[str, Any], evaluation: Evaluation, summary: dict[str, Any], *,
                    program: Path | None = None, digest: str | None = None,
-                   unique_evals: int = 0) -> tuple[bool, dict[str, Any]]:
+                   unique_evals: int = 0, cancel: threading.Event | None = None,
+                   check_open: bool = True) -> tuple[bool, dict[str, Any]]:
         policy = self.selection_policy
         margin = self._effective_margin(unique_evals)
         if policy == SINGLE_WINDOW_SELECTION:
@@ -1184,12 +1298,14 @@ class EpisodeTools:
             )
             if not prelim["passed"]:
                 return True, {**prelim, "passed": False, "pre_available": True}
-            start_pre = self._start_pre_evaluation()
+            start_pre = self._start_pre_evaluation(cancel=cancel)
             if start_pre is None or program is None:
                 return True, walk_forward_selection(
                     evaluation, self.start["evaluation"], pre_available=False, margin=margin
                 )
-            pre_report, cand_pre, _ = self._judge_stage(program, digest, PRE_LOCAL_STAGE)
+            pre_report, cand_pre, _ = self._judge_stage(
+                program, digest, PRE_LOCAL_STAGE, cancel=cancel, check_open=check_open
+            )
             return True, walk_forward_selection(
                 evaluation,
                 self.start["evaluation"],
@@ -1248,15 +1364,36 @@ class EpisodeTools:
             return f"起始程序（本地 {self.start['local']['score']:+.4f}）"
         return "还没有被接受的提交"
 
+    def _current_deadline(self) -> float:
+        if self._deadline_fn is not None:
+            resolved = self._deadline_fn()
+            if resolved is not None:
+                return float(resolved)
+        return self.deadline
+
     def _minutes_left(self) -> float:
-        return round(max(0.0, self.deadline - clock.now()) / 60, 1)
+        return round(max(0.0, self._current_deadline() - clock.now()) / 60, 1)
+
+    def _wrap_up_notice(self) -> str | None:
+        """Gentle wrap-up reminder near the deadline when a qualifying submission is already locked."""
+
+        if self.final() is None:
+            return None
+        left = self._current_deadline() - clock.now()
+        window = min(WRAP_UP_MAX_SECONDS, WRAP_UP_SHARE * self.budget_minutes * 60.0) if self.budget_minutes else 120.0
+        if left <= 0 or left > window:
+            return None
+        return (
+            f"[临近截止 · 剩 {left / 60:.1f} 分钟] 已锁定合格提交：{self.scored_text()}。"
+            "请勿再开启长耗时新实验；若尚未记录关键发现与无效方向，请尽快调用 note 并写出中文最终回复。"
+        )
 
     def _pacing_notice(self) -> str | None:
         """Budget-rescue nudge (Self-HPO pattern) when time is running low with no qualifying submission."""
 
         if self.final() is not None:
             return None
-        left = self.deadline - clock.now()
+        left = self._current_deadline() - clock.now()
         window = min(RESCUE_MAX_SECONDS, RESCUE_SHARE * self.budget_minutes * 60.0) if self.budget_minutes else 180.0
         if left <= 0 or left > window:
             return None
@@ -1323,6 +1460,7 @@ class EpisodeTools:
     def task_info(self) -> dict[str, Any]:
         best, final = self.best_local(), self.final()
         rescue = self._pacing_notice()
+        wrap_up = self._wrap_up_notice()
         unique_evals = len(self._unique_eval_digests)
         return {
             "minutes_left": self._minutes_left(),
@@ -1339,6 +1477,7 @@ class EpisodeTools:
             "scored_now": final["n"] if final is not None else "start" if self.start is not None else None,
             "best_local": None if best is None else {"n": best["n"], "score": best["local"]["score"]},
             **({"budget_rescue": rescue} if rescue else {}),
+            **({"wrap_up_notice": wrap_up} if wrap_up else {}),
         }
 
     def evaluate_local(self) -> dict[str, Any]:
@@ -1371,13 +1510,15 @@ class EpisodeTools:
                 "建议先在拟合期内部切分滚动窗离线筛优后再调 evaluate_local。",
             ][:HOOK_MAX_WARNINGS]
         rescue = self._pacing_notice()
+        wrap_up = self._wrap_up_notice()
         self.event("episode_evaluated", {"n": number, "digest": digest, "local": summary,
                                          "local_selection": selection,
                                          **({"audit_warnings": audit_warnings} if audit_warnings else {}),
                                          **({"hook_error": hook_error} if hook_error else {})})
         return {"digest": digest[:12], "minutes_left": self._minutes_left(), "local_selection": selection, **summary,
                 **({"audit_warnings": audit_warnings} if audit_warnings else {}),
-                **({"budget_rescue": rescue} if rescue else {})}
+                **({"budget_rescue": rescue} if rescue else {}),
+                **({"wrap_up_notice": wrap_up} if wrap_up else {})}
 
     def submit(self, note: str = "") -> dict[str, Any]:
         number, digest, program, summary, accepted, selection = self._run_local("submissions")
@@ -1387,6 +1528,7 @@ class EpisodeTools:
         replaces = self.replaces_start(record)
         audit_warnings, hook_error = self._audit_submission(program, digest, summary, selection)
         rescue = self._pacing_notice()
+        wrap_up = self._wrap_up_notice()
         self.event("episode_submitted", {**{key: record[key] for key in ("n", "digest", "accepted", "note", "local",
                                                                         "local_selection")},
                                          "replaces_start": replaces,
@@ -1425,7 +1567,8 @@ class EpisodeTools:
         return {"n": number, "digest": digest[:12], "minutes_left": self._minutes_left(), "accepted": accepted,
                 "replaces_start": replaces, "verdict": verdict, "local_selection": selection, **summary,
                 **({"audit_warnings": audit_warnings} if audit_warnings else {}),
-                **({"budget_rescue": rescue} if rescue else {})}
+                **({"budget_rescue": rescue} if rescue else {}),
+                **({"wrap_up_notice": wrap_up} if wrap_up else {})}
 
     def final(self) -> dict[str, Any] | None:
         """Pick a qualifying submission under the recorded policy."""

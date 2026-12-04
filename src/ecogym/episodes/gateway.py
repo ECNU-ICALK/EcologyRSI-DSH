@@ -74,6 +74,9 @@ STREAM_TIMEOUT = 45.0  # idle silence between chunks once the upstream response 
 CALL_TIMEOUT = 180.0
 STREAM_CALL_TIMEOUT = 900.0
 MIN_STREAM_BYTES_PER_SEC = 16.0
+STALL_COMPENSATION_SHARE = 0.5  # compensate up to 50% of base budget lost to provider stalls / limiter queueing
+STALL_COMPENSATION_MAX_SECONDS = 900.0  # hard cap on stall compensation (15 min) so runs never hang indefinitely
+WRAP_UP_GRACE = 90.0  # grace seconds for already-streaming responses and final submit/note past deadline
 DNS_RETRY_SLEEP = 0.25
 IDLE_CONNECTION_TTL = 55.0  # reuse keep-alive sockets safely below common 60 s upstream idle timeouts
 MAX_IDLE_PER_UPSTREAM = 8
@@ -488,6 +491,25 @@ def assemble(text: str, content_type: str) -> dict[str, Any] | None:
     return {"message": message, "finish_reason": finish}
 
 
+def _merge_interval_seconds(intervals: list[tuple[float, float]]) -> float:
+    """Total union length of [start, stop] intervals without double-counting overlaps."""
+
+    if not intervals:
+        return 0.0
+    ordered = sorted(intervals)
+    total = 0.0
+    cur_start, cur_end = ordered[0]
+    for start, stop in ordered[1:]:
+        if start <= cur_end:
+            if stop > cur_end:
+                cur_end = stop
+        else:
+            total += cur_end - cur_start
+            cur_start, cur_end = start, stop
+    total += cur_end - cur_start
+    return total
+
+
 class Gateway:
     """``key`` serves ``/deepseek`` (None: no DeepSeek route); ``routes``: provider -> (base URL, key, headers).
 
@@ -502,7 +524,8 @@ class Gateway:
                  routes: dict[str, tuple[str, str, dict[str, str]]] | None = None, chat: str | None = None,
                  upstream_timeout: float = UPSTREAM_TIMEOUT, stream_timeout: float = STREAM_TIMEOUT,
                  connect_timeout: float = CONNECT_TIMEOUT, call_timeout: float = CALL_TIMEOUT,
-                 stream_call_timeout: float = STREAM_CALL_TIMEOUT) -> None:
+                 stream_call_timeout: float = STREAM_CALL_TIMEOUT,
+                 stall_compensation_cap: float = 0.0, grace_seconds: float = 0.0) -> None:
         self.token = token
         self.chat = chat
         self.search_enabled = True
@@ -520,6 +543,8 @@ class Gateway:
         self.connect_timeout = min(float(connect_timeout), self.upstream_timeout)
         self.call_timeout = float(call_timeout)
         self.stream_call_timeout = float(stream_call_timeout)
+        self.stall_compensation_cap = max(0.0, float(stall_compensation_cap))
+        self.grace_seconds = max(0.0, float(grace_seconds))
         self.tokens = 0  # every token the provider reported
         self.metered = 0  # cost-weighted tokens, what the budget counts
         self.calls = 0
@@ -530,6 +555,8 @@ class Gateway:
         self._outcomes: list[tuple[float, bool]] = []  # (awake start, answered) for chronological stall accounting
         # bounded awake intervals [start, end] spent queued or waiting unanswered when a call was cut off at close
         self._stalled_spans: list[tuple[float, float]] = []
+        # bounded awake intervals [start, end] spent waiting behind the local upstream concurrency limiter
+        self._queued_spans: list[tuple[float, float]] = []
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._log_stream: Any = None
@@ -702,21 +729,65 @@ class Gateway:
                 intervals.append((start, clamped))
         if not intervals:
             return 0.0
-        intervals.sort()
-        total = 0.0
-        cur_start, cur_end = intervals[0]
-        for start, stop in intervals[1:]:
-            if start <= cur_end:
-                if stop > cur_end:
-                    cur_end = stop
-            else:
-                total += cur_end - cur_start
-                cur_start, cur_end = start, stop
-        total += cur_end - cur_start
-        return total
+        return _merge_interval_seconds(intervals)
+
+    @property
+    def has_active_calls(self) -> bool:
+        with self._lock:
+            return bool(self._active)
+
+    def compensated_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
+        """Bounded awake seconds returned to the session deadline for upstream stalls and limiter queue waits.
+
+        When ``include_ongoing`` is True (live session), an active failing streak is compensated only after the
+        session has received at least one answer (so dead providers fail fast while transient mid/late-session
+        502 bursts do not kill an otherwise healthy retry). When ``include_ongoing`` is False (sealed session
+        accounting), only recovered stalls, bounded cut-off waits, and local queue waits count—preventing an
+        unrecovered fatal outage from masking ``_provider_starved``."""
+
+        if self.stall_compensation_cap <= 0.0:
+            return 0.0
+        with self._lock:
+            ordered = sorted(self._outcomes)
+            spans = list(self._stalled_spans)
+            queued = list(self._queued_spans)
+            answered = self.answered
+        end = clock.now() if until is None else until
+        intervals: list[tuple[float, float]] = []
+        failing_since: float | None = None
+        for began, ok in ordered:
+            if ok:
+                if failing_since is not None:
+                    if began > failing_since:
+                        intervals.append((failing_since, began))
+                    failing_since = None
+            elif failing_since is None:
+                failing_since = began
+        if include_ongoing and answered > 0 and failing_since is not None and end > failing_since:
+            intervals.append((failing_since, end))
+        for start, stop in (*spans, *queued):
+            clamped = min(stop, end) if until is not None else stop
+            if clamped > start:
+                intervals.append((start, clamped))
+        return min(self.stall_compensation_cap, _merge_interval_seconds(intervals))
+
+    def effective_deadline(self, now: float | None = None) -> float | None:
+        """Awake-clock deadline including bounded compensation for provider stalls and limiter queueing."""
+
+        if self.deadline is None:
+            return None
+        return self.deadline + self.compensated_seconds(now, include_ongoing=True)
+
+    def stream_deadline(self, now: float | None = None) -> float | None:
+        """Awake-clock limit for an already-streaming SSE call (``effective_deadline + grace_seconds``)."""
+
+        eff = self.effective_deadline(now)
+        return None if eff is None else eff + self.grace_seconds
 
     def refusal(self) -> str | None:
-        if self.deadline is not None and clock.now() > self.deadline:  # awake time: a sleep spends no budget
+        now_awake = clock.now()
+        eff = self.effective_deadline(now_awake)
+        if eff is not None and now_awake > eff:  # awake time: a sleep or bounded provider stall spends no budget
             return "the session deadline has passed"
         if self.metered >= self.token_budget:
             return f"the session token budget ({self.token_budget} cost-weighted tokens) is spent"
@@ -765,6 +836,11 @@ class Gateway:
             if entry.get("status") == 200 and "error" not in entry and ("reply" in entry or "response" in entry):
                 self.answered += 1
                 self._outcomes.append((began, True))
+                queued = float(entry.get("queued_seconds") or 0.0)
+                if queued >= 0.5:
+                    q_stop = min(ended, began + queued) if (ended is not None and ended > began) else (began + queued)
+                    if q_stop > began:
+                        self._queued_spans.append((began, q_stop))
             elif entry.get("aborted_in_queue"):
                 # Session ended while this call waited behind the upstream concurrency limiter: count the exact
                 # bounded wait it actually spent without flipping ``failing`` into the future.
@@ -896,13 +972,14 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
             limiter = _limiter_for(pool_key)
             acquired = limiter.acquire(
                 lambda: (gateway._closed
-                         or (gateway.deadline is not None and clock.now() > gateway.deadline)
+                         or ((eff := gateway.effective_deadline()) is not None and clock.now() > eff)
                          or _client_disconnected(self.connection))
             )
             if not acquired:
                 waited = round(time.monotonic() - started, 3)
                 ended_awake = clock.now()
-                deadline_hit = gateway.deadline is not None and ended_awake > gateway.deadline
+                eff_end = gateway.effective_deadline(ended_awake)
+                deadline_hit = eff_end is not None and ended_awake > eff_end
                 client_left = (
                     _client_disconnected(self.connection)
                     and not gateway._closed
@@ -1043,7 +1120,8 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                                 connection = None
                                 break
                             raise _StreamAbortedError(loop_reason)
-                    if gateway._closed or (gateway.deadline is not None and clock.now() > gateway.deadline):
+                    stream_limit = gateway.stream_deadline() if is_active_sse else gateway.effective_deadline()
+                    if gateway._closed or (stream_limit is not None and clock.now() > stream_limit):
                         raise _StreamAbortedError("the session deadline has passed")
                     elapsed = now_mono - upstream_started
                     if is_active_sse and gateway.stream_call_timeout > 0 and elapsed > gateway.stream_call_timeout:
@@ -1082,7 +1160,9 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 writing_downstream = False
             except (OSError, http.client.HTTPException) as error:
                 entry["error"] = f"{type(error).__name__}: {error}"
-                deadline_hit = gateway.deadline is not None and clock.now() >= gateway.deadline
+                now_awake = clock.now()
+                eff_now = gateway.effective_deadline(now_awake)
+                deadline_hit = eff_now is not None and now_awake >= eff_now
                 client_gone = isinstance(error, (BrokenPipeError, ConnectionResetError))
                 session_cut = isinstance(error, _StreamAbortedError) and deadline_hit
                 idle = round(time.monotonic() - last_chunk_at, 3) if last_chunk_at is not None else 0.0
@@ -1129,6 +1209,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
 
 
 __all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP", "MIN_STREAM_BYTES_PER_SEC",
-           "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH", "STREAM_CALL_TIMEOUT", "STREAM_TIMEOUT",
-           "UPSTREAM_MAX_INFLIGHT", "UPSTREAM_MIN_INFLIGHT", "UPSTREAM_TIMEOUT", "Gateway", "_UpstreamLimiter",
+           "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH", "STALL_COMPENSATION_MAX_SECONDS",
+           "STALL_COMPENSATION_SHARE", "STREAM_CALL_TIMEOUT", "STREAM_TIMEOUT", "UPSTREAM_MAX_INFLIGHT",
+           "UPSTREAM_MIN_INFLIGHT", "UPSTREAM_TIMEOUT", "WRAP_UP_GRACE", "Gateway", "_UpstreamLimiter",
            "assemble", "metered_tokens", "tokens_of", "usage_of"]

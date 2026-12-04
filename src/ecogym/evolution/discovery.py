@@ -42,24 +42,40 @@ QUERY_SAID = re.compile(r"(?:query|for)\s*[:：]\s*(\S.*)", re.IGNORECASE | re.D
 class DiscoveryStop(threading.Event):
     """Bound discovery on the awake clock without using the builder's time for timeout grace."""
 
-    def __init__(self, deadline: float, cancel: threading.Event | None) -> None:
+    def __init__(self, deadline: float, cancel: threading.Event | None,
+                 deadline_fn: Callable[[], float | None] | None = None) -> None:
         super().__init__()
         self.deadline = deadline
+        self._deadline_fn = deadline_fn
         self.cancel = cancel
 
     def is_set(self) -> bool:
-        return clock.now() >= self.deadline or (self.cancel is not None and self.cancel.is_set())
+        val = self._deadline_fn() if self._deadline_fn is not None else None
+        dl = float(val) if val is not None else self.deadline
+        return clock.now() >= dl or (self.cancel is not None and self.cancel.is_set())
 
 
-def should_discover_methods(method_research: str, generation: int, view: dict[str, Any]) -> bool:
-    """Run independent autonomous discovery at generation 1, or after >=2 consecutive stagnant rounds."""
+def should_discover_methods(
+    method_research: str,
+    generation: int,
+    view: dict[str, Any],
+    *,
+    collapsed: bool = False,
+) -> bool:
+    """Run independent autonomous discovery at generation 1, or on stagnation.
+
+    Standard trigger: after >=2 consecutive stagnant non-discovery rounds.
+    Accelerated triggers (still honoring a 1-round cooldown against back-to-back discovery):
+    - Severe basin collapse (``collapsed=True``, all compared candidates have ``err_corr > 0.99``):
+      triggers after 1 stagnant round.
+    - Short runs (``0 < config.generations <= 5``): triggers starting at generation 3 after
+      1 trailing stagnant non-discovery round so new methods still have generations to be exploited.
+    """
 
     if method_research != "autonomous":
         return False
     if generation == 1:
         return True
-    if generation <= STAGNATION_DISCOVERY_ROUNDS:
-        return False
     finished = sorted(
         (
             item
@@ -68,6 +84,26 @@ def should_discover_methods(method_research: str, generation: int, view: dict[st
         ),
         key=lambda item: int(item["generation"]),
     )
+    if not finished:
+        return False
+
+    if collapsed:
+        last = finished[-1]
+        if last.get("outcome") == "adopted":
+            return False
+        return not (round_research(last) or {}).get("discovery")
+
+    total_gens = int((view.get("config") or {}).get("generations") or 0)
+    if 0 < total_gens <= 5:
+        if generation < 3:
+            return False
+        last = finished[-1]
+        if last.get("outcome") == "adopted":
+            return False
+        return not (round_research(last) or {}).get("discovery")
+
+    if generation <= STAGNATION_DISCOVERY_ROUNDS:
+        return False
     if len(finished) < STAGNATION_DISCOVERY_ROUNDS:
         return False
     recent = finished[-STAGNATION_DISCOVERY_ROUNDS:]
@@ -249,6 +285,7 @@ def discovery_follow_up(
     minutes: float,
     records: list[dict[str, Any]],
     lock: threading.Lock,
+    deadline_fn: Callable[[], float | None] | None = None,
 ) -> Callable[[int, str], str | None]:
     """Single-tool-call recovery follow-up when a discovery session exits early with missing evidence
     (e.g. an upstream provider parser silently dropping batched parallel tool calls into ``tool_calls=[]``)."""
@@ -257,7 +294,8 @@ def discovery_follow_up(
         del reply
         if n > 1:
             return None
-        left = deadline - clock.now()
+        cur_dl = float(val) if (deadline_fn is not None and (val := deadline_fn()) is not None) else deadline
+        left = cur_dl - clock.now()
         min_left = min(30.0, 0.25 * max(0.0, minutes) * 60.0)
         if left < min_left:
             return None
@@ -314,6 +352,9 @@ def discover_methods(
     tokens = max(1, int(settings.tokens * DISCOVERY_SHARE))
     deadline = started + minutes * 60
     gateway = make_gateway_fn(trajectory, tokens=tokens, deadline=deadline, model=settings.model)
+    gateway.stall_compensation_cap = min(300.0, 0.5 * minutes * 60)
+    gateway.grace_seconds = 30.0
+    deadline_fn = getattr(gateway, "effective_deadline", None)
     records: list[dict[str, Any]] = []
     lock = threading.Lock()
     publication_year = time.gmtime().tm_year
@@ -370,14 +411,16 @@ def discover_methods(
         )
     )
     (work / "TASK_PROFILE.md").write_text(profile_text, encoding="utf-8")
-    follow_up = discovery_follow_up(deadline=deadline, minutes=minutes, records=records, lock=lock)
+    follow_up = discovery_follow_up(deadline=deadline, minutes=minutes, records=records, lock=lock,
+                                    deadline_fn=deadline_fn)
     crashed = ""
     try:
         try:
             session = run_agent_fn(root=root, prompt=DISCOVERY_PROMPT,
                                    agent=AgentSpec(settings.model, "low", subagent_depth=0, parallel_tool_calls=1),
                                    tools=tools, gateway=gateway, deadline=deadline, trajectory=trajectory,
-                                   runtime=runtime, cancel=DiscoveryStop(deadline, cancel), follow_up=follow_up)
+                                   runtime=runtime, cancel=DiscoveryStop(deadline, cancel, deadline_fn=deadline_fn),
+                                   follow_up=follow_up)
         except Cancelled as error:
             if error.session is None or (cancel is not None and cancel.is_set()):
                 raise
@@ -406,7 +449,7 @@ def include_discovery(session: Session, discovery: Session) -> None:
     for field in ("tokens", "metered_tokens", "llm_calls", "answered_calls", "failed_calls", "refused_calls",
                   "unsettled"):
         setattr(session, field, getattr(session, field) + getattr(discovery, field))
-    for field in ("seconds", "asleep_seconds", "stalled_seconds"):
+    for field in ("seconds", "asleep_seconds", "stalled_seconds", "extended_seconds"):
         setattr(session, field, round(getattr(session, field) + getattr(discovery, field), 1))
     session.trajectory["discovery"] = discovery.trajectory
     for key in ("sessions", "subagents"):

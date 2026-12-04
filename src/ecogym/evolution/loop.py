@@ -219,11 +219,11 @@ class EvolveConfig:
     generations: int = 3
     candidates: int = 1
     repeats: int = 2  # one episode per version and task makes adoptions fragile (docs/evolution.md, section 16)
-    minutes: float = 10.0
-    tokens: int = 3_000_000
+    minutes: float = 30.0
+    tokens: int = 5_000_000
     model: str | None = None  # pin the inner agents' model (<provider>/<model>); None lets each harness choose
-    evolver_minutes: float = 20.0
-    evolver_tokens: int = 4_000_000
+    evolver_minutes: float = 45.0
+    evolver_tokens: int = 6_000_000
     evolver_model: str = "deepseek-v4-pro"
     evolver_models: tuple[str, ...] = ()  # optional proposer model rotation ring across generations/stages
     concurrency: int = 4
@@ -471,6 +471,17 @@ def latest_version(ledger: Ledger, train: Sequence[str], *, method_research: str
         with contextlib.suppress(HarnessError):
             return resolve(other["incumbent"]), run_id
     return None
+
+
+def _step_down_reasoning_effort(effort: str) -> str:
+    """Step down ``reasoning_effort`` one notch within valid DSH ``EFFORTS`` (off/low/high/max).
+
+    DSH's ``llm-deepseek`` rejects ``"medium"`` with ``UNSUPPORTED_REASONING_EFFORT``, so stepping
+    ``max -> high -> low`` (and ``medium -> low`` if ever supplied) stays valid across every route.
+    """
+
+    mapping = {"max": "high", "high": "low", "medium": "low"}
+    return mapping.get(str(effort or "").strip().lower(), effort)
 
 
 class Evolution:
@@ -1321,14 +1332,85 @@ class Evolution:
             difficulty[task.id] = round(regret + 0.5 * spread.get(task.id, 0.0), 6)
         return difficulty
 
-    def _evolver_model_for(self, generation: int, *, relay_stage: int | None = None) -> str:
-        """Select proposer model for this session, rotating across ``config.evolver_models`` across rounds/stages."""
+    def _evolver_model_for(
+        self,
+        generation: int,
+        *,
+        relay_stage: int | None = None,
+        view: Mapping[str, Any] | None = None,
+    ) -> str:
+        """Select proposer model via health + diversity-aware weighted routing within the current run.
+
+        When all configured models are healthy (or ``view`` is omitted), rotates deterministically across
+        ``config.evolver_models`` to maximize proposer diversity. Models that timed out, crashed, or
+        stream-stalled in this run are downweighted so subsequent generations route around flaky models.
+        """
 
         ring = list(dict.fromkeys(ref for ref in (self.config.evolver_model, *self.config.evolver_models) if ref))
         if len(ring) <= 1:
             return self.config.evolver_model
         offset = (max(1, generation) - 1) + (max(0, relay_stage - 1) if relay_stage is not None else 0)
-        return ring[offset % len(ring)]
+        if view is None:
+            return ring[offset % len(ring)]
+
+        uses: dict[str, int] = {m: 0 for m in ring}
+        valid_ok: dict[str, float] = {m: 0.0 for m in ring}
+        failures: dict[str, float] = {m: 0.0 for m in ring}
+        adoptions: dict[str, int] = {m: 0 for m in ring}
+        last_model: str | None = None
+        seen_objs: set[int] = set()
+        stall_threshold = 0.25 * max(60.0, float(self.config.evolver_minutes) * 60.0)
+
+        def _record_session(ev: Any) -> None:
+            nonlocal last_model
+            if not isinstance(ev, Mapping) or id(ev) in seen_objs:
+                return
+            seen_objs.add(id(ev))
+            m = str(ev.get("model") or "")
+            if m not in uses:
+                return
+            uses[m] += 1
+            last_model = m
+            cands = ev.get("candidates") or ()
+            has_prop = any(isinstance(c, Mapping) and c.get("status") == "proposed" for c in cands)
+            stalled_s = float(ev.get("stalled_seconds") or 0.0)
+            is_stalled = bool(ev.get("stalled")) or stalled_s > stall_threshold
+            status = str(ev.get("status") or "")
+            if status in ("infra_failed", "error") or is_stalled or ev.get("early_abort") or ev.get("timeout_retry"):
+                failures[m] += 1.0
+            elif status == "timeout":
+                failures[m] += 1.0 if not has_prop else 0.5
+            elif has_prop:
+                valid_ok[m] += 1.0
+
+        for round_ in view.get("rounds") or ():
+            has_relay_ev = False
+            for stage in round_.get("relay_stages") or ():
+                for earlier in stage.get("earlier_evolvers") or ():
+                    _record_session(earlier)
+                if stage.get("evolver"):
+                    has_relay_ev = True
+                    _record_session(stage.get("evolver"))
+            for earlier in round_.get("earlier_evolvers") or ():
+                _record_session(earlier)
+            if not has_relay_ev:
+                _record_session(round_.get("evolver"))
+            if round_.get("finished") and round_.get("outcome") == "adopted":
+                win_m = str((round_.get("evolver") or {}).get("model") or "")
+                if win_m in adoptions:
+                    adoptions[win_m] += 1
+
+        if all(failures[m] == 0.0 for m in ring):
+            return ring[offset % len(ring)]
+
+        scores: dict[str, float] = {}
+        for m in ring:
+            health = (1.0 + valid_ok[m]) / (1.0 + uses[m] + 2.0 * failures[m])
+            reward = 0.25 * (adoptions[m] / max(1, uses[m]))
+            diversity = 0.35 / (1.0 + uses[m])
+            recency_pen = 0.10 if (m == last_model and len(ring) > 1) else 0.0
+            scores[m] = health + reward + diversity - recency_pen
+        return max(ring, key=lambda m: (round(scores[m], 6), -((ring.index(m) - offset) % len(ring))))
 
     def _incumbent_fold_evals(self, incumbent: Harness) -> tuple[dict[str, Evaluation], dict[str, Evaluation]]:
         """Extract cached ``LOCAL_STAGE`` & ``PRE_LOCAL_STAGE`` evaluations from ``StartCache`` and
@@ -1455,17 +1537,23 @@ class Evolution:
         with Ledger(self.ledger_path) as ledger:  # the training tasks' guidance only: never a holdout task's
             advice = expert.guidance(ledger, self.tasks, until=snapshot.until)
         inc_local_evals, inc_pre_evals = self._incumbent_fold_evals(incumbent)
-        gate, reruns, crashes = self._gate(settings.model), 0, 0
-        session_meta = {
-            **({"relay_stage": relay_stage} if relay_stage is not None else {}),
-            **({"model": settings.model} if settings.model else {}),
-        }
+        active_settings = settings
+        gate, reruns, crashes = self._gate(active_settings.model), 0, 0
         while True:
+            session_meta = {
+                **({"relay_stage": relay_stage} if relay_stage is not None else {}),
+                **({"model": active_settings.model} if active_settings.model else {}),
+                **(
+                    {"reasoning_effort": active_settings.reasoning_effort}
+                    if active_settings.reasoning_effort != settings.reasoning_effort
+                    else {}
+                ),
+            }
             try:
                 outcome = run_evolver(
                     run_id=run_id, generation=generation, incumbent=incumbent, suite=self.suite,
                     tasks=self.tasks, benches=self.benches, view=view, ledger_path=self.ledger_path,
-                    settings=settings, repeats=config.repeats, episode_minutes=config.minutes,
+                    settings=active_settings, repeats=config.repeats, episode_minutes=config.minutes,
                     episode_tokens=config.tokens, model=config.model, limits=config.limits,
                     expert_text=expert.render(advice) if advice else "", cancel=self.cancel,
                     workers=config.concurrency, method_research=config.method_research,
@@ -1509,7 +1597,7 @@ class Evolution:
                                                        "error": f"{type(error).__name__}: {error}"[:2000]})
                 raise
             session = outcome["session"]
-            budget = settings.minutes * 60
+            budget = active_settings.minutes * 60
             stalled = _builder_stalled(outcome)
             no_proposed = not any(item["status"] == "proposed" for item in outcome["candidates"])
             # failed calls kept the evolver from working for most of its time and it left nothing to compare: the
@@ -1528,16 +1616,41 @@ class Evolution:
                     or "pi_ai_error" in str(session.get("final_text") or "").lower()
                 )
             )
-            if session["status"] != "infra_failed" and not crippled and not (early_abort and not reruns):
+            stepped_effort = _step_down_reasoning_effort(active_settings.reasoning_effort)
+            timed_out_empty = (
+                session.get("status") == "timeout"
+                and no_proposed
+                and not reruns
+                and (stepped_effort != active_settings.reasoning_effort or stalled > 0.20 * budget)
+            )
+            if (
+                session["status"] != "infra_failed"
+                and not crippled
+                and not (early_abort and not reruns)
+                and not timed_out_empty
+            ):
+                if active_settings.reasoning_effort != settings.reasoning_effort:
+                    session["reasoning_effort"] = active_settings.reasoning_effort
                 return outcome
             body = {"generation": generation, **session_meta, **{key: session.get(key) for key in (
                 "status", "seconds", "tokens", "metered_tokens", "llm_calls", "answered_calls", "failed_calls",
-                "trajectory", "upstream_error", "stalled_seconds")}, "candidates": []}
+                "trajectory", "upstream_error", "stalled_seconds", "extended_seconds")}, "candidates": []}
             if early_abort and session["status"] != "infra_failed" and not crippled:
                 body["early_abort"] = (
                     f"evolver ended early ({session.get('seconds', 0):.1f}s) with 0 candidates after upstream error; "
                     "retrying once"
                 )
+                body["rerun"] = True
+            elif timed_out_empty and session["status"] != "infra_failed" and not crippled:
+                if stepped_effort != active_settings.reasoning_effort:
+                    body["timeout_retry"] = (
+                        f"evolver timed out with 0 candidates; stepping down reasoning_effort "
+                        f"{active_settings.reasoning_effort}->{stepped_effort} and retrying once"
+                    )
+                else:
+                    body["timeout_retry"] = (
+                        f"evolver timed out with 0 candidates after {stalled:.0f}s provider stalls; retrying once"
+                    )
                 body["rerun"] = True
             elif crippled and session["status"] != "infra_failed":
                 body["status"] = "infra_failed"
@@ -1548,8 +1661,16 @@ class Evolution:
             self._log(run_id, "evolver_finished", body)
             if body.get("rerun"):  # one more session, after the outage if the service is down
                 reruns += 1
-                if (gate is not None and not body.get("early_abort")
-                        and gate.confirm(session.get("upstream_error") or body.get("stalled") or "")):
+                if stepped_effort != active_settings.reasoning_effort and (
+                    timed_out_empty or crippled or session.get("status") in ("timeout", "infra_failed")
+                ):
+                    active_settings = replace(active_settings, reasoning_effort=stepped_effort)
+                if (
+                    gate is not None
+                    and not body.get("early_abort")
+                    and not body.get("timeout_retry")
+                    and gate.confirm(session.get("upstream_error") or body.get("stalled") or "")
+                ):
                     gate.wait(self.cancel)  # ServiceDown once the outage outlasts outage_minutes
                 continue
             raise ServiceDown(f"the evolver got no model reply: {session.get('upstream_error') or 'service failure'}"
@@ -1597,9 +1718,11 @@ class Evolution:
             "generation": generation,
             **({"relay_stage": relay_stage} if relay_stage is not None else {}),
             **({"model": model} if model else {}),
+            **({"reasoning_effort": session["reasoning_effort"]} if session.get("reasoning_effort") else {}),
             **{key: session.get(key) for key in ("status", "seconds", "tokens", "metered_tokens", "llm_calls",
                                                  "answered_calls", "failed_calls", "trajectory", "activity",
-                                                 "upstream_error", "continuations")},
+                                                 "upstream_error", "continuations", "stalled_seconds",
+                                                 "extended_seconds")},
             "final_text": session["final_text"][-4000:],
             "candidates": [{"name": item["name"], "status": item["status"]} for item in outcome["candidates"]],
             **({"method_research": outcome["method_research"]} if "method_research" in outcome else {}),
@@ -1608,7 +1731,7 @@ class Evolution:
     def _propose(self, run_id: str, generation: int, incumbent: Harness, view: dict[str, Any],
                  state: State, snapshot: Snapshot) -> list[dict[str, Any]]:
         config = self.config
-        chosen_model = self._evolver_model_for(generation)
+        chosen_model = self._evolver_model_for(generation, view=view)
         settings = EvolverSettings(minutes=config.evolver_minutes, tokens=config.evolver_tokens,
                                    model=chosen_model, candidates=config.candidates)
         outcome = self._run_evolver_session(run_id, generation, incumbent, view, snapshot, settings=settings)
@@ -1671,7 +1794,7 @@ class Evolution:
                 beh = cand.get("behavior")
                 if beh and beh not in extra_known:
                     extra_known[beh] = f"本代前序接力阶段候选 {cand.get('label') or cand.get('name')}"
-        chosen_model = self._evolver_model_for(generation, relay_stage=stage)
+        chosen_model = self._evolver_model_for(generation, relay_stage=stage, view=live_view)
         settings = EvolverSettings(minutes=stage_minutes, tokens=stage_tokens,
                                    model=chosen_model, candidates=stage_cands)
         # a later stage reads the research stage 1 handed over instead of searching again: until 0.6.0 it got none,

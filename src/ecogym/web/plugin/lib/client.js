@@ -3201,7 +3201,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
 
     function NewEvolutionForm({ go, catalog }) {
-      const SAVED_SCHEMA = 3;
+      const SAVED_SCHEMA = 4;
       const suites = catalog?.suites || [];
       const defaults = catalog?.evolve_defaults || {};
       const routes = useModelRoutes(catalog);
@@ -3215,12 +3215,21 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             saved = {};
           }
         }
-        if (saved._schema !== SAVED_SCHEMA) {
+        const savedVersion = Number(saved._schema || 0);
+        if (savedVersion < SAVED_SCHEMA) {
           saved = { ...saved };
-          if (saved.harness === "latest") delete saved.harness;
-          delete saved.use_prior_runs;
-          if (saved.local_selection === "single_window/1" || saved.local_selection === "best_local/1") {
-            delete saved.local_selection;
+          if (savedVersion < 3) {
+            if (saved.harness === "latest") delete saved.harness;
+            delete saved.use_prior_runs;
+            if (saved.local_selection === "single_window/1" || saved.local_selection === "best_local/1") {
+              delete saved.local_selection;
+            }
+          }
+          if (savedVersion < 4) {
+            if (Number(saved.minutes) > 0 && Number(saved.minutes) <= 15) delete saved.minutes;
+            if (Number(saved.evolver_minutes) > 0 && Number(saved.evolver_minutes) <= 25) delete saved.evolver_minutes;
+            if (Number(saved.tokens) > 0 && Number(saved.tokens) <= 3000000) delete saved.tokens;
+            if (Number(saved.evolver_tokens) > 0 && Number(saved.evolver_tokens) <= 4000000) delete saved.evolver_tokens;
           }
         }
         const chosen = suites.find((item) => item.id === saved.suite) || recommended;
@@ -3271,6 +3280,15 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const r = Number(values.repeats) || 0;
       const c = Math.max(1, Number(values.concurrency) || 1);
       const m = Number(values.minutes) || 0;
+      const em = Number(values.evolver_minutes) || 0;
+      const slowModel = /sage|reasoner|\bpro\b|r1|o1|o3|opus|thinking/i.test(String(values.model || ""));
+      const budgetWarn = m > 0 && m < 15
+        ? `当前每回合仅 ${m} 分钟，容易频繁「到时结束」并丢失未提交进展，建议设为 ≥ 20–30 分钟。`
+        : slowModel && m > 0 && m < 25
+          ? `当前研究模型（${values.model}）单步推理较慢，${m} 分钟通常只够 10–20 步，建议每回合 ≥ 30 分钟、每代评审 ≥ 45 分钟。`
+          : em > 0 && em < 30
+            ? `当前每代评审仅 ${em} 分钟，复杂代次或慢模型易在检查候选前超时，建议 ≥ 45 分钟。`
+            : "";
       const rsWanted = Math.max(1, Number(values.relay_stages) || 1);
       const rs = relayCount(values);
       const rc = rs > 1 ? (Number(values.relay_candidates) > 0 ? Number(values.relay_candidates) : Math.min(4, Math.max(2, k || 1))) : 0;
@@ -3342,18 +3360,31 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h("div", { className: "eg-form" },
             field("generations", "代数", { type: "number", min: 1, max: 30, step: 1 }, "代数越多，找到改进的机会越多"),
             field("candidates", "每代终审候选数", { type: "number", min: 1, max: 6, step: 1 }, "进入全量门控的候选数；多个候选时门槛按 Bonferroni 加严"),
+            field("minutes", "每个回合的分钟数", { type: "number", min: 1, step: 5 }, "按机器醒着的工作时间计；上限而非死等，上游卡顿/排队会自动顺延补偿"),
+            field("evolver_minutes", "每代评审分钟数", { type: "number", min: 1, step: 5 }, "读证据、批量试模板与生成候选的预算（快模型可提前结束）"),
             h("label", { className: "eg-field" }, h("span", null, "代内小批接力进化"),
               h("select", { className: "eg-input", value: String(values.relay_stages ?? 1), onChange: set("relay_stages") },
                 h("option", { value: "1" }, "关闭（单段全量）"),
                 h("option", { value: "2" }, "2 阶段接力（推荐：互补子集快筛 → 优胜接力 → 全量终审）"),
                 h("option", { value: "3" }, "3 阶段接力（更密迭代：3 轮小批接力 → 全量终审）")),
               h("small", null, rsWanted > rs
-                ? `每阶段的评审至少要 15 分钟：每代评审 ${Number(values.evolver_minutes) || 0} 分钟时按 ${rs > 1 ? `${rs} 阶段` : "单段全量"}运行（在高级设置里加评审分钟数）`
+                ? `每阶段的评审至少要 15 分钟：每代评审 ${Number(values.evolver_minutes) || 0} 分钟时按 ${rs > 1 ? `${rs} 阶段` : "单段全量"}运行（请调大每代评审分钟数）`
                 : "在单代内部并行多候选快筛并基于优胜版本接力迭代，最后仅选最优者进入全量门控，不增加 Bonferroni 惩罚；评审时间按阶段均分")),
             rs > 1 ? field("relay_candidates", "每接力阶段候选数（0 = 自动）", { type: "number", min: 0, max: 6, step: 1 },
               `当前自动为 ${rc} 个并行候选`) : null,
             rs > 1 ? field("relay_batch", "每接力阶段抽样任务数（0 = 自动）", { type: "number", min: 0, max: Math.max(1, n), step: 1 },
               `当前自动分层均分为每阶段 ${rb} 个任务`) : null),
+          h("div", { className: "eg-field", style: { marginTop: "14px" } }, h("span", null, "时间预算预设（回合 / 评审）"),
+            h("div", { className: "eg-actions" }, TIME_PRESETS.map(([epMin, evMin, name, note]) => h(Button, {
+              key: `${epMin}-${evMin}`,
+              variant: m === epMin && em === evMin ? "primary" : "outline",
+              onClick: () => setValues((old) => {
+                const stages = Math.max(1, Number(old.relay_stages) || 1);
+                return { ...old, minutes: String(epMin), evolver_minutes: String(Math.max(evMin, stages > 1 ? 15 * stages : evMin)) };
+              }),
+            }, `${name}${note ? ` · ${note}` : ""}`))),
+            h("small", null, "时间预算是上限不是强制等待：快模型做完会提前结束；慢推理模型（如 Sage）建议选 30–45 分钟以上，减少「到时结束」。")),
+          budgetWarn ? h(Alert, { tone: "warning" }, budgetWarn) : null,
           h("div", { className: "eg-field", style: { marginTop: "14px" } }, h("span", null, "电脑负载：同时运行几个回合"),
             h("div", { className: "eg-actions" }, LOADS.map(([count, name, note]) => h(Button, { key: count, variant: c === count ? "primary" : "outline",
               onClick: () => setValues((old) => ({ ...old, concurrency: String(count) })) }, `${name}（${count} 个）${note ? ` · ${note}` : ""}`))),
@@ -3394,13 +3425,11 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h("div", { style: { marginTop: "12px" } },
             h(ModelBenchmarkBox, { routes, onApply: (picked) => setValues((old) => ({ ...old, model: picked, evolver_model: picked })) })),
           catalog?.models?.error ? h(Alert, { tone: "warning" }, `读取 DSH 的模型设置失败：${catalog.models.error}`) : null),
-        h(Card, null, h(Details, { summary: "高级设置：回合与评审的预算、服务故障时怎么办、复核" },
+        h(Card, null, h(Details, { summary: "高级设置：Token 预算、并发、服务故障时怎么办、复核" },
           h("div", { className: "eg-form", style: { marginTop: "10px" } },
             field("repeats", "每个版本每个任务的回合数", { type: "number", min: 1, max: 5, step: 1 }, "多跑几次能看清回合间的随机差异"),
-            field("minutes", "每个回合的分钟数", { type: "number", min: 1, step: 1 }, "按机器醒着的时间计"),
             field("tokens", "每个回合的计费 token", { type: "number", min: 10000, step: 10000 }, "命中缓存的输入 token 按 1/10 计"),
             field("concurrency", "同时运行的回合", { type: "number", min: 1, max: 16, step: 1 }),
-            field("evolver_minutes", "每代评审分钟数", { type: "number", min: 1, step: 1 }),
             field("evolver_tokens", "每代评审计费 token", { type: "number", min: 10000, step: 10000 }),
             defaults.method_research ? h("label", { className: "eg-field" }, h("span", null, "方法调查"),
               h("select", { className: "eg-input", value: values.method_research, onChange: set("method_research") },
@@ -3433,6 +3462,12 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h("span", { className: "eg-hint" }, `${estimate}${checked("auto_resume") ? "停下后会自动继续。" : ""}`)));
     }
 
+    const TIME_PRESETS = [
+      [20, 30, "标准（20 / 30 分）", "快模型"],
+      [30, 45, "充裕（30 / 45 分）", "推荐"],
+      [45, 60, "深度（45 / 60 分）", "慢/深度推理模型"],
+      [60, 90, "超长（60 / 90 分）", "复杂任务"],
+    ];
     const LOADS = [[2, "低", "适合笔记本、长时间运行"], [3, "中", ""], [6, "高", "最快、最热"]];
 
     /* ---- episodes ------------------------------------------------------------------------------------------ */
@@ -3449,7 +3484,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           title: "回合",
           text: "一个回合是 DSH 智能体在隔离工作区里独立解一个任务的完整过程：读数据、查资料、写代码、做实验、提交预测程序，再由宿主在隐藏时期上逐时刻打分。完整轨迹都会保存。",
           actions: h("div", { className: "eg-actions" },
-            [["", "全部"], ["running", "运行中"], ["finished", "已完成"], ["infra_failed", "服务故障"]].map(([val, label]) =>
+            [["", "全部"], ["running", "运行中"], ["finished", "已完成"], ["timeout", "到时结束"], ["infra_failed", "服务故障"]].map(([val, label]) =>
               h(Button, { key: val || "all", variant: statusFilter === val ? "primary" : "outline",
                 onClick: () => { setStatusFilter(val); setLimit(EPISODE_PAGE); } }, label))),
         }),
@@ -3547,12 +3582,13 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h(Stat, { label: "最好的本地成绩", value: Number.isFinite(best) ? signed(best) : "–", sub: isNum(record.start?.local?.score)
             ? `已接受的提交；起始程序 ${signed(record.start.local.score)}` : "本地检验期，已接受的提交" }),
           h(Stat, { label: "提交 / 检验", value: `${(record.submissions || []).length} / ${(record.evaluations || []).length}`, sub: scored?.auto ? "没有被接受的提交：按当时的程序评分"
+            : scored?.auto_workspace_ratchet ? `超时工作区自动保底：评分用截止时工作区快照（第 ${scored.n} 次检验）`
             : scored?.auto_ratchet ? `自动保底提升：评分用第 ${scored.n} 次本地检验`
             : scored?.start ? "评分用起始程序：没有提交通过替换条件" : scored?.n ? `评分用第 ${scored.n} 次提交` : "" }),
           h(Stat, { label: "笔记 / 问题", value: `${(record.notes || []).length} / ${(record.questions || []).length}` }),
           h(Stat, { label: "Token", value: tokens(finished.tokens), sub: finished.llm_calls ? `${finished.llm_calls} 次模型调用` : "" }),
           h(Stat, { label: "用时", value: duration(finished.seconds), sub: finished.status
-            ? `状态 ${finished.status}${finished.asleep_seconds >= 60 ? `；其中休眠 ${duration(finished.asleep_seconds)}，不计入时限` : ""}` : "进行中" })),
+            ? `状态 ${finished.status}${finished.asleep_seconds >= 60 ? `；其中休眠 ${duration(finished.asleep_seconds)}，不计入时限` : ""}${finished.extended_seconds >= 10 ? `；上游卡顿补偿 ${duration(finished.extended_seconds)}` : ""}` : "进行中" })),
         scored ? h(Card, { title: "隐藏期逐格技能", hint: `宿主用隐藏时期之前的全部数据拟合提交的程序，再逐个时间步送入新观测、在每个计分起点要求预报；技能相对朴素基线，大于 0 更好。同一批起点上的参考：${refs || "–"}` },
           h(CellMatrix, { task, cells: scored.cells })) : null,
         timeline.length ? h(Card, { title: "时间线", hint: "智能体在本地检验期上的检验和提交（隐藏期成绩只在结束后计算）。" },

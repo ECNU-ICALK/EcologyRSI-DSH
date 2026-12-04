@@ -11,51 +11,222 @@ whether the programs of different episodes complement each other.
 
 from __future__ import annotations
 
+import math
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from ..episodes.judge import average, load_predictions, score_usable
+from ..episodes.judge import SUBMISSION, average, load_predictions, score_usable
 from ..evaluation.harness import Bench, Evaluation
-from .fold import SCORED_STATUSES
+from ..solvers.base import Genome
+from .fold import SCORED_STATUSES, round_episodes
 
 EVERY = "all"  # the key of every version's episodes together
 
 
-def ensemble_scores(view: dict[str, Any], bench: Callable[[str], Bench], *,
-                    failures: list[str] | None = None) -> dict[str, dict[str, dict[str, Any]]]:
+def error_correlation(eval_a: Evaluation, eval_b: Evaluation) -> float | None:
+    """Weighted mean per-cell Pearson correlation of forecast errors between two aligned evaluations.
+
+    Computing per-cell correlation (weighted by ``stage.weights``) makes the metric invariant to target
+    physical units (e.g. temperature vs concentration) while yielding ``1.0`` for identical or positively
+    scaled error patterns and dropping when two predictors err on different origins or regimes.
+    """
+
+    stage_a, stage_b = eval_a.stage, eval_b.stage
+    if (
+        stage_a is not stage_b
+        and (
+            stage_a.name != stage_b.name
+            or not np.array_equal(stage_a.time, stage_b.time)
+            or [cell.key for cell in stage_a.cells] != [cell.key for cell in stage_b.cells]
+        )
+    ):
+        return None
+    err_a = np.asarray(eval_a.predicted, dtype=np.float64) - np.asarray(stage_a.observed, dtype=np.float64)
+    err_b = np.asarray(eval_b.predicted, dtype=np.float64) - np.asarray(stage_a.observed, dtype=np.float64)
+    if err_a.ndim != 2 or err_a.shape != err_b.shape:
+        return None
+    weights = np.asarray(stage_a.weights, dtype=np.float64)
+    if weights.size != err_a.shape[0]:
+        weights = np.ones(err_a.shape[0], dtype=np.float64)
+
+    weighted_sum = 0.0
+    weight_total = 0.0
+    for idx in range(err_a.shape[0]):
+        w = float(weights[idx]) if idx < weights.size and math.isfinite(float(weights[idx])) else 1.0
+        if w <= 0.0:
+            continue
+        va = err_a[idx]
+        vb = err_b[idx]
+        ok = np.isfinite(va) & np.isfinite(vb)
+        if int(ok.sum()) < 4:
+            continue
+        xa = va[ok]
+        xb = vb[ok]
+        ma = xa - float(np.mean(xa))
+        mb = xb - float(np.mean(xb))
+        na = float(np.dot(ma, ma))
+        nb = float(np.dot(mb, mb))
+        if na <= 1e-18 and nb <= 1e-18:
+            if np.allclose(xa, xb, atol=1e-12, rtol=1e-9):
+                weighted_sum += w * 1.0
+                weight_total += w
+            continue
+        if na <= 1e-18 or nb <= 1e-18:
+            continue
+        corr = float(np.dot(ma, mb) / math.sqrt(na * nb))
+        if math.isfinite(corr):
+            corr = max(-1.0, min(1.0, corr))
+            weighted_sum += w * corr
+            weight_total += w
+    if weight_total <= 0.0:
+        return None
+    return weighted_sum / weight_total
+
+
+def multi_task_error_correlation(
+    evals_a: Mapping[str, Evaluation] | None,
+    evals_b: Mapping[str, Evaluation] | None,
+) -> float | None:
+    """Mean ``error_correlation`` across every shared task in two task->Evaluation maps."""
+
+    if not evals_a or not evals_b:
+        return None
+    corrs: list[float] = []
+    for task_id in sorted(set(evals_a) & set(evals_b)):
+        ev_a = evals_a.get(task_id)
+        ev_b = evals_b.get(task_id)
+        if ev_a is None or ev_b is None:
+            continue
+        val = error_correlation(ev_a, ev_b)
+        if val is not None and math.isfinite(val):
+            corrs.append(val)
+    return float(sum(corrs) / len(corrs)) if corrs else None
+
+
+def convex_blend_evaluation(
+    eval_a: Evaluation,
+    eval_b: Evaluation,
+    weight_b: float,
+    *,
+    label: str = "blend",
+) -> Evaluation:
+    """Pointwise convex blend ``(1 - weight_b) * eval_a + weight_b * eval_b`` on aligned origins.
+
+    Origins missing from either member stay NaN so blending never gains coverage artificially.
+    """
+
+    w = float(weight_b)
+    if not (0.0 <= w <= 1.0):
+        raise ValueError(f"weight_b must lie in [0, 1], got {weight_b}")
+    data = eval_a.stage
+    if (
+        eval_b.stage is not data
+        and (
+            eval_b.stage.name != data.name
+            or not np.array_equal(eval_b.stage.time, data.time)
+            or [cell.key for cell in eval_b.stage.cells] != [cell.key for cell in data.cells]
+        )
+    ):
+        raise ValueError("only evaluations of the same stage, origins and cells can be blended")
+    pa = np.asarray(eval_a.predicted, dtype=np.float64)
+    pb = np.asarray(eval_b.predicted, dtype=np.float64)
+    both = np.isfinite(pa) & np.isfinite(pb)
+    blended = np.where(both, (1.0 - w) * pa + w * pb, np.nan)
+    return Evaluation(
+        Genome(SUBMISSION, {"label": label, "weight_b": round(w, 4)}),
+        data,
+        blended,
+        np.zeros(len(data.cells), dtype=np.int64),
+    )
+
+
+def _load_cached_prediction(
+    entry: Mapping[str, Any],
+    bench: Callable[[str], Bench],
+    loaded: dict[str, Evaluation | None],
+    *,
+    failures: list[str] | None,
+    reported_failures: set[str],
+) -> Evaluation | None:
+    """Load one episode's stored ``.npz`` predictions at most once per shared ``loaded`` cache."""
+
+    path = str(entry.get("predictions") or "")
+    if not path:
+        return None
+    if path not in loaded:
+        try:
+            loaded[path] = load_predictions(
+                Path(path), bench(str(entry["task"])), expect=entry.get("predictions_digest")
+            )
+        except (OSError, KeyError, ValueError, EOFError, zipfile.BadZipFile) as error:
+            loaded[path] = None
+            if failures is not None:
+                reported_failures.add(path)
+                failures.append(f"{path}: {type(error).__name__}: {error}")
+    elif loaded[path] is None and failures is not None and path not in reported_failures:
+        reported_failures.add(path)
+        failures.append(f"{path}: cached load failure")
+    return loaded[path]
+
+
+def ensemble_scores(
+    view: dict[str, Any],
+    bench: Callable[[str], Bench],
+    *,
+    failures: list[str] | None = None,
+    include_fast_track: bool = False,
+    cache: dict[str, Evaluation | None] | None = None,
+) -> dict[str, dict[str, dict[str, Any]]]:
     """``{harness digest or "all": {task: {"n", "score", "mean", "left_out"}}}`` for a folded evolution run.
 
     ``n`` members forecast every origin; ``score`` is their averaged forecasts' objective and ``mean`` the mean
     of their own; ``left_out`` counts the group's episodes with missing forecasts. Only groups of at least two
     complete members, and "all" only where a task has episodes of several versions. Members whose stored
     forecasts cannot be read (moved, changed, judged on other data) are skipped and named in ``failures``.
+
+    When ``include_fast_track`` is True, deterministic fast-track template evaluations also participate in
+    cross-version ``"all"`` ensembles (deduplicated to one latest entry per ``(harness, task)`` so identical
+    fast-track replays of the same template are never averaged with themselves). Pass a shared ``cache`` dict
+    (keyed by prediction file path) to reuse loaded evaluations across ``version_diversity`` and
+    ``ensemble_scores`` without reading the same ``.npz`` files from disk twice.
     """
 
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    fast_latest: dict[tuple[str, str], dict[str, Any]] = {}
     for round_ in view["rounds"]:
-        for entry in round_["episodes"]:
-            # a fast-track entry is the template judged once, not an agent's attempt
-            if (entry.get("status") in SCORED_STATUSES and entry.get("predictions") and not entry.get("fast_track")
-                    and score_usable(entry.get("score_status"), entry.get("score_rejudged"))):
-                for key in (entry["harness"], EVERY):
-                    groups.setdefault((key, entry["task"]), []).append(entry)
-    loaded: dict[str, Evaluation | None] = {}
+        entries = list(round_.get("episodes") or ())
+        if include_fast_track:
+            for stage in round_.get("relay_stages") or ():
+                entries.extend(stage.get("episodes") or ())
+        for entry in entries:
+            if not (
+                entry.get("status") in SCORED_STATUSES
+                and entry.get("predictions")
+                and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
+            ):
+                continue
+            if entry.get("fast_track"):
+                if include_fast_track and entry.get("harness") and entry.get("task"):
+                    fast_latest[(entry["harness"], entry["task"])] = entry
+                continue
+            for key in (entry["harness"], EVERY):
+                groups.setdefault((key, entry["task"]), []).append(entry)
+    if include_fast_track:
+        for (harness, task), entry in fast_latest.items():
+            # Only add to cross-version EVERY if that harness has no regular episodes on this task already
+            if (harness, task) not in groups:
+                groups.setdefault((EVERY, task), []).append(entry)
+    loaded: dict[str, Evaluation | None] = cache if cache is not None else {}
+    reported_failures: set[str] = set()
 
     def member(entry: dict[str, Any]) -> Evaluation | None:
-        path = entry["predictions"]
-        if path not in loaded:
-            try:
-                loaded[path] = load_predictions(Path(path), bench(entry["task"]),
-                                                expect=entry.get("predictions_digest"))
-            except (OSError, KeyError, ValueError, EOFError, zipfile.BadZipFile) as error:
-                loaded[path] = None
-                if failures is not None:
-                    failures.append(f"{path}: {type(error).__name__}: {error}")
-        return loaded[path]
+        return _load_cached_prediction(
+            entry, bench, loaded, failures=failures, reported_failures=reported_failures
+        )
 
     found: dict[str, dict[str, dict[str, Any]]] = {}
     for (key, task), entries in groups.items():
@@ -71,4 +242,254 @@ def ensemble_scores(view: dict[str, Any], bench: Callable[[str], Bench], *,
     return found
 
 
-__all__ = ["EVERY", "ensemble_scores"]
+def version_diversity(
+    view: Mapping[str, Any],
+    bench: Callable[[str], Bench],
+    *,
+    incumbent: str | None = None,
+    digests: Mapping[str, str] | None = None,
+    failures: list[str] | None = None,
+    cache: dict[str, Evaluation | None] | None = None,
+) -> dict[str, Any]:
+    """Cross-version error correlation and equal-weight blend diagnostics across episodes AND fast-track runs.
+
+    Returns a dict with:
+    - ``err_corr_vs_incumbent``: ``{harness_digest: float}``
+    - ``pairwise``: complementary pair dicts sorted by highest ``blend_gain`` then lowest ``err_corr``
+    - ``compared_count``: count of non-incumbent versions with measured error correlation vs incumbent
+    - ``min_err_corr`` / ``max_err_corr``: extrema of ``err_corr_vs_incumbent``
+    - ``all_collapsed_985`` / ``all_collapsed_990``: True when >=2 compared candidates all exceed 0.985 / 0.990
+    - ``recent_compared_count`` / ``recent_min_err_corr`` / ``recent_collapsed_985`` / ``recent_collapsed_990``:
+      collapse metrics restricted to trailing finished rounds compared against the current ``incumbent``
+      (preventing an early weak outlier from masking recent basin collapse).
+
+    Pass an optional ``cache`` dict (keyed by prediction file path) to share loaded ``.npz`` evaluations with
+    ``ensemble_scores``.
+    """
+
+    inc_digest = str(incumbent or view.get("incumbent") or "")
+    seed_digest = str((view.get("seed") or {}).get("digest") or "")
+    ancestor_incumbents: set[str] = {d for d in (inc_digest, seed_digest) if d}
+    wanted: set[str] | None = None
+    if digests is not None:
+        wanted = {str(d) for d in digests.values() if d}
+        if inc_digest:
+            wanted.add(inc_digest)
+
+    # Collect usable entries per (harness, task), keeping the latest finished generation's entries
+    # (deduplicated by episode id across relay_stages and round episodes) so replicates from one round
+    # average cleanly while stale pre-upgrade or unfinished-round replicates don't mix.
+    by_ht_gen: dict[tuple[str, str], tuple[int, list[dict[str, Any]]]] = {}
+    candidate_digests: set[str] = set()
+    has_role_meta = False
+    round_records: list[tuple[int, int, str, set[str], set[str], set[str], set[str]]] = []
+    for round_idx, round_ in enumerate(view.get("rounds") or ()):
+        if round_.get("finished") is False:
+            continue
+        gen = int(round_.get("generation") or 0)
+        r_inc = str(round_.get("incumbent") or "")
+        if r_inc:
+            ancestor_incumbents.add(r_inc)
+        r_final_cands: set[str] = set()
+        r_cands: set[str] = set()
+        r_adopted: set[str] = set()
+        cand_parents: set[str] = set()
+        if round_.get("outcome") == "adopted" and round_.get("incumbent_after"):
+            r_adopted.add(str(round_["incumbent_after"]))
+        for cand in round_.get("candidates") or ():
+            if isinstance(cand, Mapping):
+                has_role_meta = True
+                if cand.get("parent"):
+                    cand_parents.add(str(cand["parent"]))
+                if cand.get("digest"):
+                    c_dig = str(cand["digest"])
+                    candidate_digests.add(c_dig)
+                    r_final_cands.add(c_dig)
+                    r_cands.add(c_dig)
+                    if cand.get("status") == "adopted" or (
+                        isinstance(cand.get("decision"), Mapping) and cand["decision"].get("adopted")
+                    ):
+                        r_adopted.add(c_dig)
+        if not r_inc and len(cand_parents) == 1:
+            r_inc = next(iter(cand_parents))
+        for st in round_.get("relay_stages") or ():
+            for cand in st.get("candidates") or ():
+                if isinstance(cand, Mapping) and not cand.get("carried_leader"):
+                    has_role_meta = True
+                    if cand.get("digest"):
+                        c_dig = str(cand["digest"])
+                        candidate_digests.add(c_dig)
+                        r_cands.add(c_dig)
+        all_entries = round_episodes(round_)
+        per_ht: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        r_ep_digs: set[str] = set()
+        for entry in all_entries:
+            h_dig = str(entry.get("harness") or "")
+            task_id = str(entry.get("task") or "")
+            if not h_dig or not task_id:
+                continue
+            role = entry.get("role")
+            if role:
+                has_role_meta = True
+                if role == "candidate":
+                    candidate_digests.add(h_dig)
+                    r_cands.add(h_dig)
+            if wanted is not None and h_dig not in wanted:
+                continue
+            if (
+                entry.get("status") in SCORED_STATUSES
+                and entry.get("predictions")
+                and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
+            ):
+                per_ht.setdefault((h_dig, task_id), []).append(entry)
+                r_ep_digs.add(h_dig)
+        for key, items in per_ht.items():
+            prev = by_ht_gen.get(key)
+            if prev is None or gen >= prev[0]:
+                by_ht_gen[key] = (gen, items)
+        round_records.append((gen, round_idx, r_inc, r_adopted, r_final_cands, r_cands, r_ep_digs))
+
+    loaded: dict[str, Evaluation | None] = cache if cache is not None else {}
+    reported_failures: set[str] = set()
+
+    def _load(entry: Mapping[str, Any]) -> Evaluation | None:
+        return _load_cached_prediction(
+            entry, bench, loaded, failures=failures, reported_failures=reported_failures
+        )
+
+    rep_evals: dict[str, dict[str, Evaluation]] = {}
+    for (h_dig, task_id), (_gen, entries) in by_ht_gen.items():
+        evs = [ev for ev in (_load(e) for e in entries) if ev is not None and np.isfinite(ev.predicted).all()]
+        if not evs:
+            continue
+        rep_evals.setdefault(h_dig, {})[task_id] = evs[0] if len(evs) == 1 else average(evs, label=h_dig[:12])
+
+    err_corr_vs_inc: dict[str, float] = {}
+    inc_map = rep_evals.get(inc_digest) or {}
+    if inc_map:
+        for h_dig, tmap in rep_evals.items():
+            if h_dig == inc_digest:
+                continue
+            corr = multi_task_error_correlation(tmap, inc_map)
+            if corr is not None and math.isfinite(corr):
+                err_corr_vs_inc[h_dig] = round(corr, 4)
+
+    # Pairwise error correlation & equal-weight 50/50 blend score across non-seed versions
+    version_ids = sorted(d for d in rep_evals if not (seed_digest and d == seed_digest and d != inc_digest))
+    pairwise: list[dict[str, Any]] = []
+    for i in range(len(version_ids)):
+        for j in range(i + 1, len(version_ids)):
+            da, db = version_ids[i], version_ids[j]
+            ma, mb = rep_evals[da], rep_evals[db]
+            shared = sorted(set(ma) & set(mb))
+            if not shared:
+                continue
+            corrs: list[float] = []
+            sa_list: list[float] = []
+            sb_list: list[float] = []
+            blend_list: list[float] = []
+            for tid in shared:
+                eva, evb = ma[tid], mb[tid]
+                c_val = error_correlation(eva, evb)
+                if c_val is not None and math.isfinite(c_val):
+                    corrs.append(c_val)
+                try:
+                    blended = average([eva, evb], label="pair")
+                except ValueError:
+                    continue
+                sa, sb, s_bl = eva.score(), evb.score(), blended.score()
+                if all(math.isfinite(v) for v in (sa, sb, s_bl)):
+                    sa_list.append(sa)
+                    sb_list.append(sb)
+                    blend_list.append(s_bl)
+            if not blend_list:
+                continue
+            mean_a = float(sum(sa_list) / len(sa_list))
+            mean_b = float(sum(sb_list) / len(sb_list))
+            mean_blend = float(sum(blend_list) / len(blend_list))
+            mean_corr = float(sum(corrs) / len(corrs)) if corrs else None
+            pairwise.append({
+                "a_digest": da,
+                "b_digest": db,
+                "tasks": len(blend_list),
+                "err_corr": round(mean_corr, 4) if mean_corr is not None else None,
+                "score_a": round(mean_a, 4),
+                "score_b": round(mean_b, 4),
+                "blend_score": round(mean_blend, 4),
+                "blend_gain": round(mean_blend - max(mean_a, mean_b), 4),
+                "mean_gain": round(mean_blend - 0.5 * (mean_a + mean_b), 4),
+            })
+    pairwise.sort(
+        key=lambda item: (
+            -(item["blend_gain"]),
+            item["err_corr"] if item["err_corr"] is not None else 1.0,
+            item["a_digest"],
+            item["b_digest"],
+        )
+    )
+
+    # Collapse metrics must exclude ``seed`` and ancestor incumbents so Round-0 naive baseline
+    # never masks genuine candidate basin collapse onto the current incumbent.
+    eligible_digests = {
+        h_dig
+        for h_dig in err_corr_vs_inc
+        if h_dig not in ancestor_incumbents and (not has_role_meta or h_dig in candidate_digests)
+    }
+    corr_vals = [err_corr_vs_inc[h_dig] for h_dig in eligible_digests]
+    compared_count = len(corr_vals)
+    min_corr = min(corr_vals) if corr_vals else None
+    max_corr = max(corr_vals) if corr_vals else None
+
+    # Trailing collapse against the current incumbent: walk backwards over finished rounds matching
+    # ``inc_digest`` until >= 2 compared candidates are collected so an early weak outlier cannot mask
+    # recent basin collapse. Prefer authoritative final ``round_["candidates"]`` over dropped intermediate
+    # relay-stage candidates when present so a weak dropped Stage-1 reject cannot mask final-round collapse.
+    recent_digests: set[str] = set()
+    for _gen, _idx, r_inc, r_adopted, r_final_cands, r_cands, r_ep_digs in sorted(
+        round_records, key=lambda item: (item[0], item[1]), reverse=True
+    ):
+        if inc_digest:
+            if r_inc and r_inc != inc_digest:
+                break
+            if not r_inc and inc_digest in r_adopted:
+                break
+        final_elig = r_final_cands & eligible_digests
+        round_elig = final_elig if final_elig else ((r_cands if has_role_meta else r_ep_digs) & eligible_digests)
+        if not round_elig:
+            continue
+        recent_digests |= round_elig
+        if len(recent_digests) >= 2:
+            break
+    recent_corr_vals = [err_corr_vs_inc[h_dig] for h_dig in recent_digests]
+    recent_compared_count = len(recent_corr_vals)
+    recent_min_corr = min(recent_corr_vals) if recent_corr_vals else None
+    recent_collapsed_985 = bool(
+        recent_compared_count >= 2 and recent_min_corr is not None and recent_min_corr > 0.985
+    )
+    recent_collapsed_990 = bool(
+        recent_compared_count >= 2 and recent_min_corr is not None and recent_min_corr > 0.990
+    )
+
+    return {
+        "err_corr_vs_incumbent": err_corr_vs_inc,
+        "pairwise": pairwise,
+        "compared_count": compared_count,
+        "min_err_corr": min_corr,
+        "max_err_corr": max_corr,
+        "all_collapsed_985": bool(compared_count >= 2 and min_corr is not None and min_corr > 0.985),
+        "all_collapsed_990": bool(compared_count >= 2 and min_corr is not None and min_corr > 0.990),
+        "recent_compared_count": recent_compared_count,
+        "recent_min_err_corr": recent_min_corr,
+        "recent_collapsed_985": recent_collapsed_985,
+        "recent_collapsed_990": recent_collapsed_990,
+    }
+
+
+__all__ = [
+    "EVERY",
+    "convex_blend_evaluation",
+    "ensemble_scores",
+    "error_correlation",
+    "multi_task_error_correlation",
+    "version_diversity",
+]

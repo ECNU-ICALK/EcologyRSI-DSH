@@ -1221,6 +1221,104 @@ def render_local_residual_profile(
     return out
 
 
+_STATIC_WARN_MECHANISMS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    (
+        "跨目标",
+        "跨目标耦合",
+        re.compile(
+            r"cross_target|other_target|multi_target|coupled_target|跨目标|目标耦合|vpd|vapor_pressure|dewpoint",
+            re.I,
+        ),
+    ),
+    (
+        "结构衰减提醒",
+        "去衰减/混合权重重配",
+        re.compile(r"profile_shrink|direct_w|w_direct|去衰减|衰减|残差收缩|凸堆叠|stacking", re.I),
+    ),
+    (
+        "O(T²)",
+        "O(1) 尾部切片提速",
+        re.compile(
+            r"last_only|tail_rows|tail_window|max_lag|O\(1\)|O\(T|尾部切片|截断历史|单步特征|hist(?:ory)?\.iloc\[-",
+            re.I,
+        ),
+    ),
+)
+
+
+def _added_diff_lines(patch: str, limit: int = 3000) -> str:
+    """Return only added unified-diff lines (excluding removed incumbent lines, context lines, and headers)."""
+
+    out: list[str] = []
+    used = 0
+    for line in patch.splitlines():
+        if line.startswith("+") and not line.startswith("+++"):
+            text = line[1:].strip()
+            if not text:
+                continue
+            out.append(text)
+            used += len(text) + 1
+            if used >= limit:
+                break
+    return "\n".join(out)
+
+
+def _split_demoted_static_warnings(
+    view: Mapping[str, Any], warnings: Sequence[str]
+) -> tuple[list[str], list[str]]:
+    """Demote static ``template_structure_warnings`` whose corresponding mechanism failed in the previous 2 rounds."""
+
+    if not warnings:
+        return [], []
+    recent_rounds = [
+        round_
+        for round_ in (view.get("rounds") or ())
+        if round_.get("finished") and int(round_.get("generation") or 0) > 0
+    ][-2:]
+    if len(recent_rounds) < 2:
+        return list(warnings), []
+
+    round_blobs: list[str] = []
+    for round_ in recent_rounds:
+        parts: list[str] = []
+        for cand in round_.get("candidates") or ():
+            dec = cand.get("decision")
+            if not isinstance(dec, Mapping) or not dec:
+                continue
+            if cand.get("status") == "adopted" or dec.get("adopted"):
+                continue
+            summary = str(cand.get("summary") or "").strip()
+            if summary:
+                parts.append(summary)
+            changed_lines: list[str] = []
+            for ch in cand.get("changes") or ():
+                if isinstance(ch, Mapping) and ch.get("path") != "harness.toml" and ch.get("patch"):
+                    extracted = _added_diff_lines(str(ch["patch"]))
+                    if extracted:
+                        changed_lines.append(extracted)
+            if changed_lines:
+                parts.extend(changed_lines)
+            elif not summary and cand.get("proposal"):
+                # Minimal fallback only when neither summary nor changes are present
+                parts.append(str(cand["proposal"])[:400])
+        round_blobs.append("\n".join(parts))
+
+    active: list[str] = []
+    demoted: list[str] = []
+    for warn in warnings:
+        matched_label: str | None = None
+        for marker, label, pattern in _STATIC_WARN_MECHANISMS:
+            if marker in warn:
+                if all(pattern.search(blob) for blob in round_blobs):
+                    matched_label = label
+                break
+        if matched_label is not None:
+            demoted.append(matched_label)
+        else:
+            active.append(warn)
+    return active, demoted
+
+
 def triage(
     view: dict[str, Any],
     records: dict[str, dict[str, Any]],
@@ -1311,10 +1409,16 @@ def triage(
             for warn in inc_warnings:
                 lines.append(f"  - {warn}")
         struct_warnings = template_structure_warnings(Path(inc_root) / "template", target_count=target_count)
-        if struct_warnings:
+        active_struct, demoted_struct = _split_demoted_static_warnings(view, struct_warnings)
+        if active_struct:
             lines.append("- ⚠ **在任版本模板存在计算复杂度或结构衰减瓶颈（建议优先优化）**：")
-            for warn in struct_warnings:
+            for warn in active_struct:
                 lines.append(f"  - {warn}")
+        if demoted_struct:
+            lines.append(
+                f"- ℹ **已降级静态提示（前 2 轮已连续尝试对应修复但未通过采纳门槛，请勿重复同质修补）**："
+                f"{'、'.join(dict.fromkeys(demoted_struct))}。"
+            )
     inc_judge_secs = [
         float(rec["scored"]["seconds"])
         for item, rec in scored_items

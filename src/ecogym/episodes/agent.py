@@ -92,6 +92,8 @@ class Session:
     # awake seconds failed model calls kept the agent from working (Gateway.stalled_seconds), up to the deadline
     # when the session ended in the middle of a run of failed calls
     stalled_seconds: float = 0.0
+    # bounded awake seconds added to the deadline to compensate for recovered provider stalls and limiter queueing
+    extended_seconds: float = 0.0
     # tool and model calls still running when the session was sealed: they record nothing more, so its numbers
     # may miss what they did (0 normally; see run_agent)
     unsettled: int = 0
@@ -101,7 +103,8 @@ class Session:
         return asdict(self)
 
 
-def make_gateway(trajectory: Path, *, tokens: int, deadline: float, model: str) -> Gateway:
+def make_gateway(trajectory: Path, *, tokens: int, deadline: float, model: str,
+                 stall_compensation_cap: float = 0.0, grace_seconds: float = 0.0) -> Gateway:
     """The session's gateway for ``model`` (``<provider>/<model>`` or a DeepSeek id); fails if it cannot run.
 
     The DeepSeek route also serves web search, so it is kept, when a key exists, for other providers too; the
@@ -116,7 +119,8 @@ def make_gateway(trajectory: Path, *, tokens: int, deadline: float, model: str) 
     chat = PREFIX if route.provider == providers.DEEPSEEK else ROUTE_PREFIX + route.provider
     return Gateway(key=resolve_secret(providers.DEEPSEEK_KEY) if needs_deepseek else None,
                    token=secrets.token_urlsafe(24), log_path=trajectory / "llm_calls.jsonl", token_budget=tokens,
-                   deadline=deadline, proxy=os.environ.get("ECOGYM_UPSTREAM_PROXY") or None, routes=extra, chat=chat)
+                   deadline=deadline, proxy=os.environ.get("ECOGYM_UPSTREAM_PROXY") or None, routes=extra, chat=chat,
+                   stall_compensation_cap=stall_compensation_cap, grace_seconds=grace_seconds)
 
 
 # DSH's default retries a failed model call 5 times over about 15 s, which gives up inside a provider's error
@@ -214,12 +218,30 @@ def dsh_patch(agent: AgentSpec, *, home: Path, skills: Path, gateway: Gateway, m
     return rows
 
 
+_DSH_VERSION_LOCK = threading.Lock()
+_DSH_VERSION_CACHE: dict[tuple[str, int, int], str] = {}
+
+
 def dsh_version(dsh: Path, env: dict[str, str]) -> str:
+    cache_key: tuple[str, int, int] | None = None
+    try:
+        st = dsh.stat()
+        cache_key = (str(dsh), st.st_mtime_ns, st.st_size)
+        with _DSH_VERSION_LOCK:
+            cached = _DSH_VERSION_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    except OSError:
+        pass
     try:
         done = subprocess.run([str(dsh), "--version"], capture_output=True, text=True, timeout=60, env=env)
-        return done.stdout.strip()
+        version = done.stdout.strip() or "unknown"
     except (OSError, subprocess.TimeoutExpired):
         return "unknown"
+    if cache_key is not None and version != "unknown":
+        with _DSH_VERSION_LOCK:
+            _DSH_VERSION_CACHE[cache_key] = version
+    return version
 
 
 def _matches_session_root(command: str, needle: str) -> bool:
@@ -619,6 +641,15 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
     cancelled: Cancelled | None = None
     unsettled = 0
     stdout_path, stderr_path = trajectory / "agent_stdout.txt", trajectory / "agent_stderr.txt"
+    def _effective_deadline(at: float | None = None) -> float:
+        eff_fn = getattr(gateway, "effective_deadline", None)
+        if callable(eff_fn):
+            eff = eff_fn(at)
+            if eff is not None:
+                return float(eff)
+        gw_dl = getattr(gateway, "deadline", None)
+        return float(gw_dl) if gw_dl is not None else deadline
+
     try:
         patch = root / "session.patch.yml"
         patch.write_text(dsh_patch(agent, home=root / "home", skills=root / "harness" / "skills", gateway=gateway,
@@ -650,7 +681,8 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                     while exit_code is None:
                         if cancel is not None and cancel.is_set():
                             raise Cancelled("the session was cancelled")
-                        if clock.now() > deadline + 30:  # awake time, like the gateway's and the tools'
+                        grace = max(0.0, float(getattr(gateway, "grace_seconds", 0.0) or 0.0))
+                        if clock.now() > _effective_deadline() + grace + 30:  # awake time, like gateway and tools
                             killed = True
                             break
                         try:
@@ -693,7 +725,11 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
             stored = store(root, trajectory, runtime.node_root / "bin" / "node", programs=programs)
         except Exception as error:  # a broken trajectory must not hide the session's own outcome
             stored = {"files": {}, "summary": {"error": f"{type(error).__name__}: {error}"}}
-    timed_out = killed or (gateway.refused > 0 and ended >= deadline)
+    final_deadline = _effective_deadline(ended)
+    base_deadline = float(gateway.deadline) if getattr(gateway, "deadline", None) is not None else deadline
+    comp_fn = getattr(gateway, "compensated_seconds", None)
+    extended_seconds = round(float(comp_fn(ended, include_ongoing=False)), 1) if callable(comp_fn) else 0.0
+    timed_out = killed or (gateway.refused > 0 and ended >= final_deadline)
     # not one call entered the gateway (``calls_started`` counts those still unrecorded when it closed), and none
     # was refused: whether the agent failed, exited cleanly or ran out its time, no provider was involved
     crashed = cancelled is None and gateway.calls_started == 0 and gateway.refused == 0
@@ -709,8 +745,9 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                       asleep_seconds=round(clock.asleep_since(started, awake_started), 1),
                       # a session that ended while its calls kept failing (DSH gives up after a few minutes of
                       # errors) could not use the rest of its time either
-                      stalled_seconds=round(gateway.stalled_seconds(max(ended, deadline) if gateway.failing
+                      stalled_seconds=round(gateway.stalled_seconds(max(ended, base_deadline) if gateway.failing
                                                                     else ended), 1),
+                      extended_seconds=extended_seconds,
                       unsettled=unsettled,
                       degenerate_aborts=gateway.degenerate_aborts)
     if cancelled is not None:

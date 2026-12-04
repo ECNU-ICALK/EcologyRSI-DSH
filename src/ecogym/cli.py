@@ -1085,12 +1085,12 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
     start.add_argument("--repeats", type=int, default=None,
                        help="episodes per harness and training task per round (default: what the suite is designed "
                             "for, 2 unless it says otherwise)")
-    start.add_argument("--minutes", type=float, default=20.0, help="time budget of one episode (awake time)")
-    start.add_argument("--tokens", type=int, default=3_000_000, help="cost-weighted token budget of one episode")
+    start.add_argument("--minutes", type=float, default=30.0, help="time budget of one episode (awake time)")
+    start.add_argument("--tokens", type=int, default=5_000_000, help="cost-weighted token budget of one episode")
     start.add_argument("--model", default=None,
                        help="pin the inner agents' model, <provider>/<model> (default: each harness's own)")
-    start.add_argument("--evolver-minutes", type=float, default=30.0)
-    start.add_argument("--evolver-tokens", type=int, default=4_000_000)
+    start.add_argument("--evolver-minutes", type=float, default=45.0)
+    start.add_argument("--evolver-tokens", type=int, default=6_000_000)
     start.add_argument("--evolver-model", default="deepseek-v4-pro", help="the evolver's model, <provider>/<model>")
     start.add_argument("--evolver-models", default="",
                        help="optional comma-separated rotation ring of proposer models across generations/stages")
@@ -1216,7 +1216,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_ep.add_argument("task", help="task id, or <task id>:<episode> for another episode of its dataset")
     run_ep.add_argument("--harness", default="seed", help="seed, a harness directory, or a stored digest prefix")
     run_ep.add_argument("--minutes", type=float, default=30.0, help="time budget (awake time)")
-    run_ep.add_argument("--tokens", type=int, default=4_000_000,
+    run_ep.add_argument("--tokens", type=int, default=5_000_000,
                         help="token budget (cost-weighted: cached prompt tokens count a tenth)")
     run_ep.add_argument("--model", default=None,
                         help="override the harness model: <provider>/<model> or a DeepSeek model id")

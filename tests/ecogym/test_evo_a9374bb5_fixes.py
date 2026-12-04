@@ -627,7 +627,7 @@ class EvoA9374bb5FixesTests(unittest.TestCase):
         client_js = (
             Path(__file__).resolve().parents[2] / "src" / "ecogym" / "web" / "plugin" / "lib" / "client.js"
         ).read_text(encoding="utf-8")
-        self.assertIn("const SAVED_SCHEMA = 3;", client_js)
+        self.assertIn("const SAVED_SCHEMA = 4;", client_js)
         self.assertIn('saved.harness === "latest"', client_js)
         self.assertIn("use_prior_runs", client_js)
         self.assertIn("恢复推荐默认", client_js)

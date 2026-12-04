@@ -66,6 +66,7 @@ import numpy as np
 from ..episodes import providers
 from ..episodes.agent import AgentCrashed, AgentSpec, Cancelled, make_gateway, run_agent
 from ..episodes.classical import classical_reference_tool
+from ..episodes.gateway import STALL_COMPENSATION_MAX_SECONDS, STALL_COMPENSATION_SHARE, WRAP_UP_GRACE
 from ..episodes.judge import PRE_LOCAL_STAGE, Limits, calibration_pre_stage, judge_program, reference_scores
 from ..episodes.mcp import Tool, ToolError
 from ..episodes.runner import Events
@@ -80,7 +81,7 @@ from ..episodes.tools import (
     template_structure_warnings,
 )
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
-from ..evaluation.harness import Bench
+from ..evaluation.harness import Bench, Evaluation
 from ..evaluation.suite import adjusted_confidence, report_horizon_scores, signed_rank_critical
 from ..harness import (
     MAX_BYTES,
@@ -105,14 +106,21 @@ from ..task.spec import TaskSpec, base_id
 from ..task.suite import SuiteSpec
 from .atlas import build_data_atlas, sanitize_discovery_text
 from .discovery import discover_methods, include_discovery, method_guidance, method_source, should_discover_methods
-from .ensemble import ensemble_scores
+from .ensemble import convex_blend_evaluation, ensemble_scores, multi_task_error_correlation, version_diversity
 from .evidence import related_runs, same_tasks, version_label, write_evidence
 from .pareto import (
+    build_island_table,
+    build_structural_directives,
+    clade_progress,
     crossover_pairs,
+    extract_absolute_scores,
+    extract_model_families,
     extract_points,
+    format_families,
     operator_schedule_section,
     render_pareto_section,
     select_stepping_stone_parent,
+    unused_ml_families,
 )
 
 if TYPE_CHECKING:
@@ -123,6 +131,14 @@ SCREEN_LIMIT = 12  # template variants screen_templates judges in one call
 SCREEN_TOTAL = 48  # ... and in one evolver session
 SCREEN_TIE = 0.0005  # a task's local change this small counts as neither better nor worse
 SCREEN_RESERVE = 180.0  # session seconds a screen leaves for writing and checking candidates after it returns
+BLEND_WEIGHT_GRID: tuple[float, ...] = (0.10, 0.20, 0.35, 0.50)  # fixed grid fitted strictly on calibration_pre
+ORTHOGONAL_ERR_CORR_MAX = 0.985  # max err_corr vs incumbent to qualify for orthogonal pre-screen track
+ORTHOGONAL_MIN_SOLO_GAIN = -0.05  # solo gain floor for orthogonal blend candidates
+CLONAL_SIBLING_ERR_CORR = 0.995  # sibling err_corr threshold for stagnation clonal rejection
+CLONAL_SIBLING_SCORE_GAP = 0.015  # siblings differing by >= this score are distinct amplitudes, not clones
+PARADIGM_SWITCH_MAX_ERR_CORR = 0.992  # hard err_corr ceiling vs incumbent on paradigm-switch/reset slots
+PARADIGM_SWITCH_BREAKTHROUGH_GAIN = 0.02  # genuine breakthrough gain exempts from pure-collinearity rejection
+HARD_DEAD_END_OVERLAP = 0.60  # intra-run dead-end edit overlap upgraded to hard rejection under stagnation
 VARIANT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$")
 ARCHIVE_LIMIT = 24  # earlier candidates copied into the evolver's archive/
 SIMILAR_EDITS = 0.5  # two candidates sharing this share of their added lines get a warning
@@ -139,7 +155,7 @@ METHOD_RESEARCH_MARKER = "\n<!-- ecogym-method-research -->\n"
 METHOD_RECORD_LIMIT = 12
 METHOD_DECISIONS = ("direct", "adapt", "skip")
 MAX_SHARED_JUDGED = 256  # bounded in-memory LRU cap for cross-generation local template smoke cache
-MAX_SHARED_EVALS = 128  # bounded LRU cap for cross-generation template Evaluation objects (> 2 * SCREEN_TOTAL)
+MAX_SHARED_EVALS = 256  # bounded LRU cap matched to MAX_SHARED_JUDGED so incumbent evals never desync/evict early
 PROMPT = ("请先阅读当前目录下的 EVOLVE.md 和 AGENTS.md，然后评审 evidence/ 中的证据，"
           "在 candidates/ 下完成各个候选 Harness，写好 proposals/，并用 check_candidate 逐个检查通过。")
 
@@ -162,8 +178,8 @@ def smoke_cache_key(
 
 @dataclass(frozen=True, slots=True)
 class EvolverSettings:
-    minutes: float = 30.0
-    tokens: int = 4_000_000
+    minutes: float = 45.0
+    tokens: int = 6_000_000
     model: str = "deepseek-v4-pro"
     reasoning_effort: str = "high"
     candidates: int = 2
@@ -312,10 +328,12 @@ def archive_versions(view: dict[str, Any], incumbent: Harness,
     then the seed. The incumbent is left out (``work/incumbent`` holds it), and so is any version already listed."""
 
     found: dict[str, Harness] = {}
+    need_seed_slot = bool((view.get("seed") or {}).get("digest") and view["seed"]["digest"] != incumbent.digest)
+    cap_before_seed = ARCHIVE_LIMIT - 1 if need_seed_slot else ARCHIVE_LIMIT
 
     def add(label: str, digest: str | None) -> None:
         # a round interrupted and run again repeats its labels: the newer one, seen first, keeps the label
-        if (len(found) < ARCHIVE_LIMIT and digest and digest != incumbent.digest and label not in found
+        if (len(found) < cap_before_seed and digest and digest != incumbent.digest and label not in found
                 and all(harness.digest != digest for harness in found.values())):
             with contextlib.suppress(HarnessError):  # not in this machine's store: listed, not copied
                 found[label] = resolve(digest)
@@ -450,7 +468,16 @@ MECHANISM_CLUSTERS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     (
         "profile_median_swap",
         "日廓线均值替换中位数/分位数",
-        re.compile(r"(?<![A-Za-z0-9])(nanmedian|nanpercentile|median_profile|trimmed_mean)|中位数廓线", re.I),
+        re.compile(
+            r"(?<![A-Za-z0-9_])(median_profile|profile_median|profile_quantile|diurnal_median|hod_median|"
+            r"phase_median|trimmed_mean)(?![A-Za-z0-9_])"
+            r"|中位数廓线|分位数廓线"
+            r"|(?<![A-Za-z0-9_])(?:prof(?:ile)?|diurnal|hod|hour|phase|season|slot)(?![A-Za-z0-9_])[^\n]{0,48}"
+            r"(?<![A-Za-z0-9_])(?:nanmedian|nanpercentile)(?![A-Za-z0-9_])"
+            r"|(?<![A-Za-z0-9_])(?:nanmedian|nanpercentile)(?![A-Za-z0-9_])[^\n]{0,48}"
+            r"(?<![A-Za-z0-9_])(?:prof(?:ile)?|diurnal|hod|hour|phase|season|slot)(?![A-Za-z0-9_])",
+            re.I,
+        ),
     ),
     (
         "exog_corr_rerank",
@@ -514,6 +541,7 @@ def dead_ends(views: Sequence[dict[str, Any]], min_delta: float, *, current: str
                 summary = str(candidate.get("summary") or "")
                 found.append({
                     "label": version_label(view["run_id"], round_["generation"], candidate["name"], current=current),
+                    "same_run": (view.get("run_id") or view.get("id")) == current,
                     "delta": delta,
                     "reason": str(decision.get("reason") or ""),
                     "lines": lines,
@@ -524,22 +552,53 @@ def dead_ends(views: Sequence[dict[str, Any]], min_delta: float, *, current: str
 
 
 def _children_counts(view: dict[str, Any], prior: Sequence[dict[str, Any]] = ()) -> dict[str, int]:
-    """How many compared candidates branched from each harness digest (base or parent) across runs."""
+    """How many compared candidates branched from each harness digest (base or parent) across runs.
+
+    Deduplicates promoted relay candidates against their relay-stage records (matching ``clade_progress``)
+    and skips uncompared proposal-rejected entries or unfinished rounds (except finished relay stages).
+    """
 
     counts: dict[str, int] = {}
+    seen_edges: set[tuple[str, str]] = set()
+    uncompared_statuses = frozenset({"invalid", "unchanged", "duplicate", "rejected"})
+
+    def _record(origin: Any, child: Any) -> None:
+        if not origin:
+            return
+        o_dig = str(origin)
+        c_dig = str(child or "")
+        if c_dig:
+            if c_dig == o_dig:
+                return
+            edge = (o_dig, c_dig)
+            if edge in seen_edges:
+                return
+            seen_edges.add(edge)
+        counts[o_dig] = counts.get(o_dig, 0) + 1
+
     for other in (*prior, view):
         for round_ in other.get("rounds") or ():
-            for candidate in round_.get("candidates") or ():
-                origin = (candidate.get("base") or {}).get("digest") or candidate.get("parent")
-                if origin:
-                    counts[str(origin)] = counts.get(str(origin), 0) + 1
+            round_unfinished = round_.get("finished") is False
+            if not round_unfinished:
+                for candidate in round_.get("candidates") or ():
+                    if (
+                        candidate.get("decision") is None
+                        and candidate.get("status") in uncompared_statuses
+                    ):
+                        continue
+                    origin = (candidate.get("base") or {}).get("digest") or candidate.get("parent")
+                    _record(origin, candidate.get("digest"))
             for stage in round_.get("relay_stages") or ():
+                if round_unfinished:
+                    if stage.get("finished") is not True:
+                        continue
+                elif stage.get("finished") is False:
+                    continue
                 for candidate in stage.get("candidates") or ():
                     if candidate.get("carried_leader"):
                         continue
                     origin = (candidate.get("base") or {}).get("digest") or candidate.get("parent")
-                    if origin:
-                        counts[str(origin)] = counts.get(str(origin), 0) + 1
+                    _record(origin, candidate.get("digest"))
     return counts
 
 
@@ -666,8 +725,21 @@ def hook_problems(staging: Path, runtime: Runtime | None) -> list[str]:
     return problems
 
 
-def archive_readme(view: dict[str, Any], archived: dict[str, Harness], prior: Sequence[dict[str, Any]] = (),
-                   incumbent: str = "") -> str:
+def archive_readme(
+    view: dict[str, Any],
+    archived: dict[str, Harness],
+    prior: Sequence[dict[str, Any]] = (),
+    incumbent: str = "",
+    *,
+    cross_generation: bool = False,
+    incumbent_abs: Mapping[str, Any] | None = None,
+    abs_by_digest: Mapping[str, Mapping[str, Any]] | None = None,
+    families_by_digest: Mapping[str, frozenset[str]] | None = None,
+    err_corr_by_digest: Mapping[str, float] | None = None,
+    task_groups: Mapping[str, str] | None = None,
+    clade_stats: Mapping[str, Mapping[str, Any]] | None = None,
+    islands: Mapping[str, Any] | None = None,
+) -> str:
     """``work/archive/README.md``: what each archived version is and how it did."""
 
     ours = len((view.get("suite") or {}).get("train") or [])
@@ -725,6 +797,14 @@ def archive_readme(view: dict[str, Any], archived: dict[str, Harness], prior: Se
         {label: h.digest for label, h in archived.items()},
         children_counts=_children_counts(view, prior),
         parent=incumbent or None,
+        cross_generation=cross_generation,
+        incumbent_abs=incumbent_abs,
+        abs_by_digest=abs_by_digest,
+        families_by_digest=families_by_digest,
+        err_corr_by_digest=err_corr_by_digest,
+        task_groups=task_groups,
+        clade_stats=clade_stats,
+        islands=islands,
     )
     return "\n".join(lines) + "\n" + pareto_md
 
@@ -825,9 +905,16 @@ def _remove_path(target: Path) -> None:
         shutil.rmtree(target)
 
 
-def _transplant_template(incumbent: Harness, source: Harness, target: Path) -> bool:
+def _transplant_template(
+    incumbent: Harness,
+    source: Harness,
+    target: Path,
+    *,
+    preserve_incumbent_backtest: bool = False,
+) -> bool:
     """Fork ``incumbent`` into ``target``, replacing only ``template/`` with ``source``'s template while keeping
-    ``incumbent``'s causal ``local_fit_end`` ``ecotk/backtest.py`` when ``source`` carries an older version."""
+    ``incumbent``'s ``ecotk/backtest.py`` when ``preserve_incumbent_backtest`` is True or when ``source`` lacks
+    causal ``local_fit_end``."""
 
     src_template = source.root / "template"
     if src_template.is_symlink() or not src_template.is_dir():
@@ -841,7 +928,9 @@ def _transplant_template(incumbent: Harness, source: Harness, target: Path) -> b
     if inc_bt.is_file() and src_bt.is_file():
         inc_bt_text = _read_text(inc_bt, 120_000)
         src_bt_text = _read_text(src_bt, 120_000)
-        if "local_fit_end" in inc_bt_text and "local_fit_end" not in src_bt_text:
+        if (preserve_incumbent_backtest and inc_bt_text != src_bt_text) or (
+            "local_fit_end" in inc_bt_text and "local_fit_end" not in src_bt_text
+        ):
             src_bt.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(inc_bt, src_bt)
             upgraded_backtest = True
@@ -859,7 +948,10 @@ class EvolverTools:
                  dead_ends: Sequence[dict[str, Any]] = (),
                  local_selection: str = DEFAULT_LOCAL_SELECTION, stage_prefix: str = "",
                  shared_judged: dict[tuple[Any, ...], dict[str, dict[str, Any]]] | None = None,
-                 shared_evals: dict[tuple[Any, ...], dict[str, Any]] | None = None
+                 shared_evals: dict[tuple[Any, ...], dict[str, Any]] | None = None,
+                 paradigm_switch_slots: Iterable[str] = (),
+                 clean_slate_slots: Iterable[str] = (),
+                 deadline_fn: Callable[[], float | None] | None = None,
                  ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
@@ -889,8 +981,12 @@ class EvolverTools:
         self._edits: dict[str, tuple[set[str], set[str]]] = {}
         self._scalar_only: dict[str, bool] = {}
         self._template_sigs: dict[str, tuple[str, ...] | None] = {}
+        self._template_digests: dict[str, str] = {}
+        self._template_means: dict[str, float] = {}
         self._validated: set[str] = set()
         self.stagnant_rounds = max(0, int(stagnant_rounds))
+        self.clean_slate_slots: set[str] = set(clean_slate_slots)
+        self.paradigm_switch_slots: set[str] = set(paradigm_switch_slots) | self.clean_slate_slots
         self.local_selection = local_selection
         self.stage_prefix = str(stage_prefix)
         self.names = tuple(names)
@@ -901,6 +997,7 @@ class EvolverTools:
         self.limits = limits
         self.forbidden = tuple(forbidden)
         self.deadline = deadline
+        self._deadline_fn = deadline_fn
         self.usage = usage
         self.event = event
         self.generation = generation
@@ -912,11 +1009,13 @@ class EvolverTools:
         self._archive_smokes: dict[str, dict[str, dict[str, Any]]] = {}
         self._incumbent_lock = threading.Lock()  # held while it is judged
         self._screen_lock = threading.Lock()  # one screen_templates call at a time: each already judges several tasks
-        self._screened = 0  # variants screened in this session
+        self._screened: float = 0.0  # variants screened in this session (fractional under scope="fast")
         self._shared_judged = shared_judged
         self._shared_evals = shared_evals
-        self._judged: dict[str, dict[str, dict[str, Any]]] = {}  # template content digest -> its reports by task
-        self._judged_pre: dict[str, dict[str, dict[str, Any]]] = {}  # template digest -> calibration_pre reports
+        self._local_evals: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._partial_evals: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._judged: dict[tuple[str, tuple[str, ...]], dict[str, dict[str, Any]]] = {}
+        self._judged_pre: dict[tuple[str, tuple[str, ...]], dict[str, dict[str, Any]]] = {}
         self._variant_seconds: list[float] = []  # how long each screened variant took (awake time)
         self.method_research = method_research
         self.method_registry = method_registry
@@ -950,17 +1049,27 @@ class EvolverTools:
                  self.check_candidate),
             Tool("screen_templates",
                  "批量试模板：variants/ 下每个目录是一个完整的 template/ 副本（含 predictor.py），"
-                 "在每个训练任务的本地检验期上按裁判协议运行，和在任版本的模板比较，"
-                 "返回每个变体的平均分、平均增益、更好和更差的任务数与各任务分数，按平均增益排序。"
-                 f"每次最多 {SCREEN_LIMIT} 个、每个会话最多 {SCREEN_TOTAL} 个。每个变体在每个训练任务上各运行一次，"
-                 f"同时运行 {self.workers} 个：模板每次运行要几秒到二十几秒，一次试 6 个变体可能要几分钟，"
-                 "结果里的 seconds 是这次用的时间，按它安排剩下的时间；"
-                 "内容和这次会话里试过的模板完全相同的变体不再运行。"
-                 "只用本地检验期，不涉及隐藏期。用它在做成候选之前多试几个方向或参数，"
-                 "再把选中的变体复制进候选的 template/。",
+                 "在训练任务的本地检验期上按裁判协议运行并与在任版本比较，返回每个变体的平均分、平均增益、"
+                 "与在任的误差相关性 err_corr、分组增益 group_gains/group_split、双折前滚增益 walk_forward_gain，"
+                 "以及在 calibration_pre 上严格因果拟合权重并在 calibration_uq 上评估的凸融合增益 blend_wf_gain。"
+                 "支持两级筛选：scope=\"fast\" 按每个数据集组确定性抽取 1 个代表任务并同时跑 pre+uq（仅扣按比例配额），"
+                 "适合每代快速迭代 3–5 轮原型/调参/堆叠；scope=\"full\"（默认）在全部训练任务上验证并双轨晋级"
+                 "（Top-3 正增益 + Top-2 低 err_corr 正交变体，哪怕单模型略负）做 pre 复折与因果凸融合评估。"
+                 f"每次最多 {SCREEN_LIMIT} 个、每个会话最多 {SCREEN_TOTAL} 个等价全量配额，"
+                 f"同时运行 {self.workers} 个任务；内容和本次试过完全相同的变体自动复用缓存。"
+                 "只用本地检验期，不涉及隐藏期。",
                  {"type": "object", "required": ["variants"],
-                  "properties": {"variants": {"type": "array", "items": {"type": "string"}, "minItems": 1,
-                                              "maxItems": SCREEN_LIMIT}}},
+                  "properties": {
+                      "variants": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                                   "maxItems": SCREEN_LIMIT},
+                      "scope": {
+                          "type": "string",
+                          "enum": ["fast", "full"],
+                          "description": (
+                              "fast=每数据集组1代表任务快筛(跑pre+uq、按比例扣配额)；full=全训练任务验证(默认)"
+                          ),
+                      },
+                  }},
                  self.screen_templates),
             Tool("reset_candidate",
                  "把一个候选目录重置为在任版本（base 为 incumbent）或 archive/ 里某个以往版本的副本。"
@@ -1015,10 +1124,18 @@ class EvolverTools:
                                       "variant": {"type": "string"}}}, self.probe_method))
         return tools
 
+    def _current_deadline(self) -> float:
+        if self._deadline_fn is not None:
+            resolved = self._deadline_fn()
+            if resolved is not None:
+                return float(resolved)
+        return self.deadline
+
     def _clock_hint(self, *, with_reminders: bool = False) -> dict[str, Any]:
-        left = max(0.0, self.deadline - clock.now())
+        cur_deadline = self._current_deadline()
+        left = max(0.0, cur_deadline - clock.now())
         hint: dict[str, Any] = {"minutes_left": round(left / 60, 1)}
-        if with_reminders and left <= REMIND_SHARE * max(0.0, self.deadline - self.opened):
+        if with_reminders and left <= REMIND_SHARE * max(0.0, cur_deadline - self.opened):
             hint["reminders"] = self.reminders()
         return hint
 
@@ -1043,6 +1160,101 @@ class EvolverTools:
                 found.append(f"proposals/{name}.md 还没有写：没写时宿主只能用摘要和改动文件生成占位提案")
         return found or ["每个候选都已检查通过、写了提案；剩下的时间可以复查提案或记笔记（note）"]
 
+    def _evals_store(self) -> dict[tuple[Any, ...], dict[str, Any]]:
+        return self._shared_evals if self._shared_evals is not None else self._local_evals
+
+    def _all_benches(self) -> list[Bench]:
+        return [self.smoke, *self.others] if self.smoke is not None else []
+
+    def _fast_benches(self) -> list[Bench]:
+        """Deterministically pick 1 representative bench per ``task.dataset`` group for ``scope='fast'``."""
+
+        by_group: dict[str, list[Bench]] = {}
+        for bench in self._all_benches():
+            grp = str(getattr(bench.task, "dataset", "") or base_id(bench.task.id))
+            by_group.setdefault(grp, []).append(bench)
+        picked: list[Bench] = []
+        for grp in sorted(by_group):
+            members = sorted(by_group[grp], key=lambda b: b.task.id)
+            picked.append(members[0])
+        return picked
+
+    @staticmethod
+    def _task_group_map(benches: Sequence[Bench]) -> dict[str, str]:
+        return {b.task.id: str(getattr(b.task, "dataset", "") or base_id(b.task.id)) for b in benches}
+
+    def _incumbent_template_digest(self) -> str | None:
+        if self.incumbent is None:
+            return None
+        template = self.incumbent.root / "template"
+        if not (template / "predictor.py").is_file():
+            return None
+        with contextlib.suppress(OSError):
+            return template_digest(template)
+        return None
+
+    def _get_cached_evals(
+        self, stage: str, tpl_digest: str | None, benches: Sequence[Bench]
+    ) -> dict[str, Any] | None:
+        """Retrieve cached Evaluation objects for ``(stage, tpl_digest, benches)`` with zero extra judging.
+
+        Refreshes LRU order on hits so incumbent evaluations are never evicted prematurely mid-session.
+        """
+
+        if not tpl_digest or not benches:
+            return None
+        store_map = self._evals_store()
+        exact_key = smoke_cache_key(stage, tpl_digest, tuple(b.digest for b in benches), self.limits)
+        with self._lock:
+            found = store_map.get(exact_key)
+            if found is not None:
+                store_map[exact_key] = store_map.pop(exact_key)
+                return dict(found)
+            all_benches = self._all_benches()
+            full_benches = (
+                [b for b in all_benches if calibration_pre_stage(b) is not None]
+                if stage == PRE_LOCAL_STAGE
+                else all_benches
+            )
+            if full_benches and len(full_benches) != len(benches):
+                full_key = smoke_cache_key(stage, tpl_digest, tuple(b.digest for b in full_benches), self.limits)
+                full_found = store_map.get(full_key)
+                if full_found is not None:
+                    store_map[full_key] = store_map.pop(full_key)
+                    sliced = {b.task.id: full_found[b.task.id] for b in benches if b.task.id in full_found}
+                    if len(sliced) == len(benches):
+                        return sliced
+            partial = self._partial_evals.get(exact_key)
+            if partial:
+                return dict(partial)
+        return None
+
+    def dead_end_problems(self, name: str, *, mine: set[str] | None = None) -> list[str]:
+        """Under stagnation (``stagnant_rounds >= 1``), upgrade intra-run dead-end overlap >= 60% to hard rejection."""
+
+        if self.stagnant_rounds < 1:
+            return []
+        if mine is None:
+            with self._lock:
+                mine = self._edits.get(name, (set(), set()))[1]
+        if not mine:
+            return []
+        problems: list[str] = []
+        for item in self.dead_ends:
+            same_run = bool(item.get("same_run", "-" not in str(item.get("label") or "")))
+            if not same_run:
+                continue
+            share = edit_overlap(mine, item["lines"])
+            if share >= HARD_DEAD_END_OVERLAP:
+                problems.append(
+                    f"停滞期重复死胡同硬拦截：候选 {name} 新增或改动的行有 {share:.0%} 与本次运行已失败的 "
+                    f"{item['label']} 相同（Δ {item['delta']:+.4f}，{item['reason']}；"
+                    f"上限 {HARD_DEAD_END_OVERLAP:.0%}）。"
+                    "请彻底切换新特征来源或异构模型族，不要重复已失败补丁。"
+                )
+                break
+        return problems
+
     def dead_end_warnings(
         self,
         name: str,
@@ -1062,6 +1274,9 @@ class EvolverTools:
         found = []
         for item in self.dead_ends:
             share = edit_overlap(mine, item["lines"])
+            same_run = bool(item.get("same_run", "-" not in str(item.get("label") or "")))
+            if self.stagnant_rounds >= 1 and same_run and share >= HARD_DEAD_END_OVERLAP:
+                continue  # already hard-rejected by dead_end_problems
             if share >= SIMILAR_EDITS:
                 found.append(f"候选 {name} 新增或改动的行有 {share:.0%} 和 {item['label']} 相同。"
                              f"{item['label']} 比较过、"
@@ -1127,6 +1342,8 @@ class EvolverTools:
             self.checks.pop(name, None)
             self._scalar_only.pop(name, None)
             self._template_sigs.pop(name, None)
+            self._template_digests.pop(name, None)
+            self._template_means.pop(name, None)
             self._edits.pop(name, None)
             self._validated.discard(name)
             shutil.rmtree(self.root / "validated" / name, ignore_errors=True)
@@ -1318,6 +1535,8 @@ class EvolverTools:
                     self._edits.pop(name, None)
                     self._scalar_only.pop(name, None)
                     self._template_sigs.pop(name, None)
+                    self._template_digests.pop(name, None)
+                    self._template_means.pop(name, None)
             err_res = {"name": name, "ok": False, "status": "invalid", "problems": [str(error)]}
             return err_res, None, epoch, "", None, None
         problems = term_problems(staging, self.forbidden)
@@ -1370,6 +1589,7 @@ class EvolverTools:
             and is_scalar_only_template_diff(ref_template, staging / "template")
         )
         if changes:
+            problems.extend(self.dead_end_problems(name, mine=edit_pair[1]))
             warnings.extend(self.dead_end_warnings(name, mine=edit_pair[1], is_scalar_only=scalar_only))
         if scalar_only:
             warnings.append(
@@ -1378,7 +1598,10 @@ class EvolverTools:
             )
         func_duplicate = False
         final_sig: tuple[str, ...] | None = None
+        final_tpl_digest: str | None = None
+        final_tpl_mean: float | None = None
         if template_changed and not untouched_seeded:
+            cand_tpl_digest = template_digest(staging / "template")
             reports = self._judge_template(staging / "template", folder)
             report = reports[self.smoke.task.id]
             smoke = {key: report[key] for key in ("status", "score", "coverage", "fit_seconds", "seconds")}
@@ -1394,13 +1617,31 @@ class EvolverTools:
                 smoke["tasks"] = {task: {"status": item["status"], "score": item["score"],
                                          "coverage": item["coverage"], "incumbent_score": reference[task].get("score")}
                                   for task, item in reports.items()}
+                all_benches = self._all_benches()
+                cand_evals = self._get_cached_evals(LOCAL_STAGE, cand_tpl_digest, all_benches)
+                inc_evals = self._get_cached_evals(LOCAL_STAGE, self._incumbent_template_digest(), all_benches)
+                inc_err_corr = multi_task_error_correlation(cand_evals, inc_evals)
+                if inc_err_corr is not None:
+                    smoke["err_corr"] = round(inc_err_corr, 4)
+                ok_scores = [
+                    float(item["score"])
+                    for item in reports.values()
+                    if item.get("status") == "ok" and isinstance(item.get("score"), (int, float))
+                ]
+                ref_scores = [
+                    float(item["score"])
+                    for item in reference.values()
+                    if isinstance(item.get("score"), (int, float))
+                ]
+                cand_mean = float(sum(ok_scores) / len(ok_scores)) if ok_scores else None
+                inc_mean = float(sum(ref_scores) / len(ref_scores)) if ref_scores else None
                 warnings.extend(template_warnings(
                     reports, reference, main=self.smoke.task.id,
                     predictor_changed=any(item["path"] == "template/predictor.py" for item in changes),
                     template_dir=staging / "template",
                     target_count=len(getattr(self.smoke.task, "targets", ())),
                 ))
-                task_ids = [bench.task.id for bench in (self.smoke, *self.others)]
+                task_ids = [bench.task.id for bench in all_benches]
                 sig = _template_signature(reports, task_ids)
                 inc_sig = _template_signature(reference, task_ids)
                 blocked_sig = False
@@ -1418,11 +1659,23 @@ class EvolverTools:
                     if sig == arch_sig:
                         arch_tpl_edited = any(line.startswith("template/") for line in edit_pair[1])
                         arch_other_edited = (
-                            any(not item["path"].startswith("template/") and item["path"] != "harness.toml"
-                                for item in diff(arch_obj.root, staging))
-                            or harness.agent != arch_obj.agent
+                            non_template_changed
+                            if base_scope == "template"
+                            else (
+                                any(not item["path"].startswith("template/") and item["path"] != "harness.toml"
+                                    for item in diff(arch_obj.root, staging))
+                                or harness.agent != arch_obj.agent
+                            )
                         )
-                        if behavior_digest(arch_obj) in self.known and not arch_other_edited:
+                        if name in self.clean_slate_slots:
+                            if not problems:
+                                func_duplicate = True
+                            problems.append(
+                                f"Clean-Slate 岛屿重置槽位 {name} 的模板预测与最小起点 {base_label} 完全一致"
+                                "（尚未构建有效异构模型）；请在重置后的模板上实现新范式后再提交。"
+                            )
+                            blocked_sig = True
+                        elif behavior_digest(arch_obj) in self.known and not arch_other_edited:
                             if not problems:
                                 func_duplicate = True
                             problems.append(
@@ -1436,8 +1689,26 @@ class EvolverTools:
                                 f"但在全部训练任务本地检验期上的预测与 {base_label} 完全一致，"
                                 "请检查新增分支是否生效。"
                             )
+                if (
+                    not blocked_sig
+                    and self.stagnant_rounds >= 1
+                    and name in self.paradigm_switch_slots
+                    and inc_err_corr is not None
+                    and inc_err_corr >= PARADIGM_SWITCH_MAX_ERR_CORR
+                ):
+                    cand_gain = (cand_mean - inc_mean) if (cand_mean is not None and inc_mean is not None) else 0.0
+                    if cand_gain < PARADIGM_SWITCH_BREAKTHROUGH_GAIN:
+                        problems.append(
+                            f"停滞期行为新颖性硬拦截：候选 {name} 为范式切换/岛屿重置槽位，"
+                            f"但与在任模板在本地检验期上的误差相关性高达 {inc_err_corr:.4f}"
+                            f"（≥ 上限 {PARADIGM_SWITCH_MAX_ERR_CORR:.3f}），仍坍缩在原局部最优盆地；"
+                            "请换用异构模型族或特征范式后再提交。"
+                        )
+                        blocked_sig = True
                 if not blocked_sig and not non_template_changed and not problems:
                     final_sig = sig
+                    final_tpl_digest = cand_tpl_digest
+                    final_tpl_mean = cand_mean
         proposal = raw_proposal
         if len(proposal) < PROPOSAL_MIN and changes:
             # a candidate is judged by its episodes, not its write-up: until 0.6.0 a missing proposal kept a checked
@@ -1468,8 +1739,14 @@ class EvolverTools:
                     self._scalar_only.pop(name, None)
                 if final_sig is None:
                     self._template_sigs.pop(name, None)
+                    self._template_digests.pop(name, None)
+                    self._template_means.pop(name, None)
                 else:
                     self._template_sigs[name] = final_sig
+                    if final_tpl_digest is not None:
+                        self._template_digests[name] = final_tpl_digest
+                    if final_tpl_mean is not None:
+                        self._template_means[name] = final_tpl_mean
                 self.checks[name] = {key: value for key, value in result.items() if key != "changes"}
         return result, staging, epoch, raw_proposal, edit_pair, final_sig
 
@@ -1480,7 +1757,7 @@ class EvolverTools:
         *,
         stage: str,
         benches: Sequence[Bench],
-        cache: dict[str, dict[str, dict[str, Any]]],
+        cache: dict[tuple[str, tuple[str, ...]], dict[str, dict[str, Any]]],
         prefix: str,
     ) -> dict[str, dict[str, Any]]:
         """Judge ``template`` on ``stage`` across ``benches`` in parallel with content-digest caching."""
@@ -1488,16 +1765,39 @@ class EvolverTools:
         if not benches:
             return {}
         key = template_digest(template)
-        shared_key = smoke_cache_key(stage, key, tuple(b.digest for b in benches), self.limits)
+        bench_digs = tuple(b.digest for b in benches)
+        cache_key = (key, bench_digs)
+        shared_key = smoke_cache_key(stage, key, bench_digs, self.limits)
+        evals_store = self._evals_store()
         with self._lock:
-            known = cache.get(key)
+            known = cache.get(cache_key)
             if known is None and self._shared_judged is not None:
                 known = self._shared_judged.get(shared_key)
                 if known is not None:
                     self._shared_judged[shared_key] = self._shared_judged.pop(shared_key)
-                    cache[key] = copy.deepcopy(known)
-            if known is not None and self._shared_evals is not None and shared_key in self._shared_evals:
-                self._shared_evals[shared_key] = self._shared_evals.pop(shared_key)
+                    cache[cache_key] = copy.deepcopy(known)
+            if known is None:
+                # Subset hit from a full-suite cached evaluation (e.g. scope="fast" after scope="full")
+                all_benches = self._all_benches()
+                full_benches = (
+                    [b for b in all_benches if calibration_pre_stage(b) is not None]
+                    if stage == PRE_LOCAL_STAGE
+                    else all_benches
+                )
+                if full_benches and len(full_benches) != len(benches):
+                    full_digs = tuple(b.digest for b in full_benches)
+                    full_cache_key = (key, full_digs)
+                    full_shared_key = smoke_cache_key(stage, key, full_digs, self.limits)
+                    full_known = cache.get(full_cache_key)
+                    if full_known is None and self._shared_judged is not None:
+                        full_known = self._shared_judged.get(full_shared_key)
+                    if full_known is not None:
+                        sliced = {b.task.id: full_known[b.task.id] for b in benches if b.task.id in full_known}
+                        if len(sliced) == len(benches):
+                            known = sliced
+                            cache[cache_key] = copy.deepcopy(sliced)
+            if known is not None and shared_key in evals_store:
+                evals_store[shared_key] = evals_store.pop(shared_key)
         if known is not None:
             return copy.deepcopy(known)
         cancel = self._judge_cancel
@@ -1522,43 +1822,73 @@ class EvolverTools:
         evals = {
             bench.task.id: pair[1]
             for bench, pair in zip(benches, judged_pairs, strict=True)
-            if pair[1] is not None
+            if pair[0].get("status") == "ok" and pair[1] is not None
         }
         result = {bench.task.id: report for bench, report in zip(benches, reports, strict=True)}
         if all(report["status"] == "ok" for report in reports):
             with self._lock:
-                cache[key] = copy.deepcopy(result)
+                cache[cache_key] = copy.deepcopy(result)
                 if self._shared_judged is not None:
                     self._shared_judged.pop(shared_key, None)
                     while len(self._shared_judged) >= MAX_SHARED_JUDGED:
                         self._shared_judged.pop(next(iter(self._shared_judged)), None)
                     self._shared_judged[shared_key] = copy.deepcopy(result)
-                if self._shared_evals is not None and len(evals) == len(benches):
-                    self._shared_evals.pop(shared_key, None)
-                    while len(self._shared_evals) >= MAX_SHARED_EVALS:
-                        self._shared_evals.pop(next(iter(self._shared_evals)), None)
-                    self._shared_evals[shared_key] = evals
+                if len(evals) == len(benches):
+                    evals_store.pop(shared_key, None)
+                    while len(evals_store) >= MAX_SHARED_EVALS:
+                        evals_store.pop(next(iter(evals_store)), None)
+                    evals_store[shared_key] = evals
+                self._partial_evals.pop(shared_key, None)
+        elif evals:
+            with self._lock:
+                self._partial_evals.pop(shared_key, None)
+                while len(self._partial_evals) >= 32:
+                    self._partial_evals.pop(next(iter(self._partial_evals)), None)
+                self._partial_evals[shared_key] = evals
         return result
 
-    def _judge_template(self, template: Path, folder: Path) -> dict[str, dict[str, Any]]:
-        """Judge reports of a template on every check task's local check."""
+    def _judge_template(
+        self, template: Path, folder: Path, *, benches: Sequence[Bench] | None = None
+    ) -> dict[str, dict[str, Any]]:
+        """Judge reports of a template on local check across ``benches`` (all check tasks by default)."""
 
+        target = list(benches) if benches is not None else self._all_benches()
         return self._judge_template_stage(
-            template, folder, stage=LOCAL_STAGE, benches=[self.smoke, *self.others],
+            template, folder, stage=LOCAL_STAGE, benches=target,
             cache=self._judged, prefix="program",
         )
 
-    def _judge_template_pre(self, template: Path, folder: Path) -> dict[str, dict[str, Any]]:
-        """Judge a template on ``calibration_pre`` for training tasks that support the earlier walk-forward fold."""
+    def _judge_template_pre(
+        self, template: Path, folder: Path, *, benches: Sequence[Bench] | None = None
+    ) -> dict[str, dict[str, Any]]:
+        """Judge a template on ``calibration_pre`` for tasks supporting the earlier walk-forward fold."""
 
-        benches = [bench for bench in (self.smoke, *self.others) if calibration_pre_stage(bench) is not None]
+        source = list(benches) if benches is not None else self._all_benches()
+        eligible = [bench for bench in source if calibration_pre_stage(bench) is not None]
         return self._judge_template_stage(
-            template, folder, stage=PRE_LOCAL_STAGE, benches=benches,
+            template, folder, stage=PRE_LOCAL_STAGE, benches=eligible,
             cache=self._judged_pre, prefix="pre-program",
         )
 
-    def incumbent_pre_smoke(self) -> dict[str, dict[str, Any]]:
+    def incumbent_pre_smoke(self, benches: Sequence[Bench] | None = None) -> dict[str, dict[str, Any]]:
         with self._incumbent_lock:
+            if benches is not None and self._incumbent_pre_smoke is not None:
+                return {b.task.id: self._incumbent_pre_smoke[b.task.id]
+                        for b in benches if b.task.id in self._incumbent_pre_smoke}
+            if benches is not None:
+                template = self.incumbent.root / "template"
+                if not (template / "predictor.py").is_file():
+                    return {}
+                reports = self._judge_template_pre(template, self.root / "checks" / "incumbent-pre-sub",
+                                                   benches=benches)
+                return {
+                    task: {
+                        "status": report["status"],
+                        "score": report["score"] if report["status"] == "ok" else None,
+                        "horizons": report_horizon_scores(report) if report["status"] == "ok" else {},
+                    }
+                    for task, report in reports.items()
+                }
             if self._incumbent_pre_smoke is None:
                 template = self.incumbent.root / "template"
                 if not (template / "predictor.py").is_file():
@@ -1589,11 +1919,28 @@ class EvolverTools:
             for task, report in reports.items()
         }
 
-    def incumbent_smoke(self) -> dict[str, dict[str, Any]]:
+    def incumbent_smoke(self, benches: Sequence[Bench] | None = None) -> dict[str, dict[str, Any]]:
         """The incumbent's own template on the same local checks, by task (judged once per session; concurrent
         checks wait for it): the reference for a candidate's template scores."""
 
         with self._incumbent_lock:
+            if benches is not None and self._incumbent_smoke is not None:
+                return {b.task.id: self._incumbent_smoke[b.task.id]
+                        for b in benches if b.task.id in self._incumbent_smoke}
+            if benches is not None:
+                template = self.incumbent.root / "template"
+                if not (template / "predictor.py").is_file():
+                    return {b.task.id: {"status": "no_template", "score": None} for b in benches}
+                reports = self._judge_template(template, self.root / "checks" / "incumbent-sub", benches=benches)
+                return {
+                    task: {
+                        "status": report["status"],
+                        "score": report["score"] if report["status"] == "ok" else None,
+                        "horizons": report_horizon_scores(report) if report["status"] == "ok" else {},
+                        "forecast_digest": report.get("forecast_digest") if report["status"] == "ok" else None,
+                    }
+                    for task, report in reports.items()
+                }
             if self._incumbent_smoke is None:
                 self._incumbent_smoke = self._smoke_summary(
                     self.incumbent.root / "template", self.root / "checks" / "incumbent"
@@ -1628,6 +1975,47 @@ class EvolverTools:
             with self._lock:
                 self._models[ref] = known
         return known
+
+    def _clonal_sibling_problem(self, name: str, peers: Sequence[str]) -> str | None:
+        """Under stagnation (``stagnant_rounds >= 1``), reject clonal sibling template-only candidates whose
+        local error correlation ``err_corr >= CLONAL_SIBLING_ERR_CORR`` (0.995) with nearly indistinguishable skill."""
+
+        if self.stagnant_rounds < 1:
+            return None
+        with self._lock:
+            my_dig = self._template_digests.get(name)
+            my_mean = self._template_means.get(name)
+            peer_info = [
+                (other, self._template_digests.get(other), self._template_means.get(other))
+                for other in peers
+                if other != name
+            ]
+        if not my_dig:
+            return None
+        all_benches = self._all_benches()
+        my_evals = self._get_cached_evals(LOCAL_STAGE, my_dig, all_benches)
+        if not my_evals:
+            return None
+        for other, other_dig, other_mean in peer_info:
+            if not other_dig:
+                continue
+            other_evals = self._get_cached_evals(LOCAL_STAGE, other_dig, all_benches)
+            corr = multi_task_error_correlation(my_evals, other_evals)
+            if corr is None or corr < CLONAL_SIBLING_ERR_CORR:
+                continue
+            if (
+                my_mean is not None
+                and other_mean is not None
+                and abs(my_mean - other_mean) >= CLONAL_SIBLING_SCORE_GAP
+            ):
+                continue
+            return (
+                f"停滞期行为同质克隆硬拦截：候选 {name} 与 {other} 均仅修改模板，"
+                f"在本地检验期上的误差相关性高达 {corr:.4f}（≥ 上限 {CLONAL_SIBLING_ERR_CORR:.3f}），"
+                "两者几乎落入同一局部最优盆地，白白消耗同一代 Bonferroni 检验力；"
+                "请将其中一个改为异构模型族或正交特征方向。"
+            )
+        return None
 
     def check_candidate(self, name: str) -> dict[str, Any]:
         self._open()
@@ -1680,10 +2068,21 @@ class EvolverTools:
                 shown["ok"] = False
                 shown["status"] = "duplicate"
                 rejected_post = True
+        if shown.get("ok") and self.stagnant_rounds >= 1:
+            with self._lock:
+                ok_peers = [other for other in self.names if other != name and self.checks.get(other, {}).get("ok")]
+            clonal_msg = self._clonal_sibling_problem(name, ok_peers)
+            if clonal_msg is not None:
+                shown["problems"] = [*shown.get("problems", []), clonal_msg]
+                shown["ok"] = False
+                shown["status"] = "duplicate"
+                rejected_post = True
         if rejected_post:
             with self._lock:
                 if self._reset_epochs.get(name, 0) == epoch:
                     self._template_sigs.pop(name, None)
+                    self._template_digests.pop(name, None)
+                    self._template_means.pop(name, None)
                     self._scalar_only.pop(name, None)
                     self.checks[name] = {
                         **self.checks.get(name, {}),
@@ -1708,21 +2107,43 @@ class EvolverTools:
         shown.update(self._clock_hint(with_reminders=True))
         return shown
 
-    def screen_templates(self, variants: Sequence[str]) -> dict[str, Any]:
-        """Judge template variants (directories under ``work/variants/``) on every training task's local check and
-        compare each with the incumbent's template, best mean gain first.
+    @staticmethod
+    def _screen_sort_key(item: Mapping[str, Any]) -> tuple[int, float, float, str]:
+        """Tiered ranking so verified two-fold winners are never outranked by unverified raw uq gains."""
 
-        A check_candidate costs a candidate slot and an hour of episodes to learn what one template does; the local
-        check of a whole template takes seconds, and its mean over the training tasks predicts the hidden-period
-        gain well (2026-11-04: correlation +0.86 over nine candidates), its per-task changes poorly (+0.21). So the
-        evolver can try many directions or settings here and spend its candidates on the best. Only the local check
-        period is used: nothing here tells the hidden period's values. Calls run one at a time.
+        wf = item.get("walk_forward_gain")
+        bwf = item.get("blend_wf_gain")
+        gain = item.get("gain")
+        wf_vals = [float(v) for v in (wf, bwf) if isinstance(v, (int, float))]
+        best_wf = max(wf_vals) if wf_vals else None
+        g_val = float(gain) if isinstance(gain, (int, float)) else None
+        name = str(item.get("name") or "")
+        if best_wf is not None and best_wf > 0.0:
+            return (0, -best_wf, -(g_val if g_val is not None else -1e9), name)
+        if best_wf is None and g_val is not None and g_val > 0.0:
+            return (1, -g_val, 0.0, name)
+        if best_wf is not None or g_val is not None:
+            primary = best_wf if best_wf is not None else g_val
+            assert primary is not None
+            return (2, -primary, -(g_val if g_val is not None else -1e9), name)
+        return (3, 0.0, 0.0, name)
 
-        A variant is not started when the session would have less than ``SCREEN_RESERVE`` seconds left after it
-        (its time taken as the slowest variant so far): on 2026-11-05 a screen started eight minutes before the
-        deadline ran past it twice, and both candidates stayed copies of the incumbent."""
+    def screen_templates(self, variants: Sequence[str], scope: str = "full") -> dict[str, Any]:
+        """Judge template variants (directories under ``work/variants/``) on training tasks' local checks and
+        compare each with the incumbent's template.
+
+        Supports a 2-tier evaluation cascade:
+        - ``scope="fast"``: deterministically selects 1 representative task per ``task.dataset`` group, runs
+          both ``calibration_uq`` and ``calibration_pre``, and charges fractional quota (``len(fast)/len(all)``).
+        - ``scope="full"`` (default): judges every training task on ``calibration_uq``, computes zero-extra-judge
+          ``err_corr`` vs incumbent, and runs dual-track promotion (Top-3 positive gain + Top-2 orthogonal
+          lowest-``err_corr`` down to ``-0.05``) to ``calibration_pre`` + strictly causal convex blend evaluation.
+        """
 
         self._open()
+        scope_norm = str(scope or "full").strip().lower()
+        if scope_norm not in ("fast", "full"):
+            raise ToolError("scope must be 'fast' or 'full'")
         names = [str(item).strip().removeprefix("variants/").strip("/") for item in (variants or [])]
         if not names:
             raise ToolError("variants must name at least one directory under variants/")
@@ -1734,68 +2155,127 @@ class EvolverTools:
         if bad:
             raise ToolError(f"{bad[0]}: a variant is the name of a directory under variants/ (letters, digits, . _ -)")
         started = time.monotonic()
+        all_benches = self._all_benches()
+        active_benches = self._fast_benches() if scope_norm == "fast" else all_benches
+        task_groups = self._task_group_map(active_benches)
+        unit_cost = (
+            1.0
+            if scope_norm == "full" or len(active_benches) >= len(all_benches)
+            else max(0.25, round(len(active_benches) / max(1, len(all_benches)), 2))
+        )
         with self._screen_lock:
-            if self._screened + len(names) > SCREEN_TOTAL:
-                left = SCREEN_TOTAL - self._screened
-                raise ToolError(f"this session may screen {SCREEN_TOTAL} variants; {left} left")
-            reference = self.incumbent_smoke()
+            if self._screened + len(names) * unit_cost > SCREEN_TOTAL + 1e-9:
+                left_val = max(0.0, SCREEN_TOTAL - self._screened)
+                raise ToolError(f"this session may screen {SCREEN_TOTAL} variants; {left_val:g} left")
+            reference = self.incumbent_smoke(active_benches if scope_norm == "fast" else None)
+            inc_tpl_dig = self._incumbent_template_digest()
+            inc_uq_evals = self._get_cached_evals(LOCAL_STAGE, inc_tpl_dig, active_benches)
             scores = [item["score"] for item in reference.values() if isinstance(item.get("score"), float)]
             base = float(sum(scores) / len(scores)) if scores else None
             results = []
+            tpl_digests: dict[str, str] = {}
             for index, name in enumerate(names):
                 if self.cancel is not None and self.cancel.is_set():
                     raise Cancelled("the run was cancelled")
                 self._open()
-                left = self.deadline - clock.now()
+                left = self._current_deadline() - clock.now()
                 need = max(self._variant_seconds, default=0.0)  # the slowest variant judged so far this session
                 if left - need < SCREEN_RESERVE:  # results that come after the session ends help nobody
                     problem = f"会话只剩 {left / 60:.1f} 分钟，来不及试它：先把已有的结果做成候选、检查候选"
                     results += [{"name": skipped, "status": "skipped", "problem": problem} for skipped in names[index:]]
                     break
                 began = clock.now()
-                results.append(self._screen_one(name, reference))
-                if results[-1]["status"] in ("ok", "failed"):  # judged: a missing or broken directory costs nothing
-                    self._screened += 1
+                item_res, cand_dig = self._screen_one(
+                    name, reference, benches=active_benches, task_groups=task_groups, inc_evals=inc_uq_evals,
+                )
+                results.append(item_res)
+                if cand_dig:
+                    tpl_digests[name] = cand_dig
+                if item_res["status"] in ("ok", "failed"):  # judged: a missing or broken directory costs nothing
+                    self._screened = round(self._screened + unit_cost, 4)
                     self._variant_seconds.append(clock.now() - began)
-            # Lazily verify the top promising variants on calibration_pre (walk-forward check) to flag uq-only overfit.
-            promising = sorted(
-                (item for item in results if item.get("status") == "ok" and (item.get("gain") or 0.0) > 0.0),
-                key=lambda item: -(item.get("gain") or 0.0),
-            )[:3]
-            if promising and any(calibration_pre_stage(b) is not None for b in (self.smoke, *self.others)):
+            # Pre-fold walk-forward & strictly causal convex blend evaluation:
+            # - scope="fast": run on every ok variant down to ORTHOGONAL_MIN_SOLO_GAIN
+            # - scope="full": dual-track promotion (Top-3 positive gain + Top-2 orthogonal lowest err_corr)
+            pre_benches = [b for b in active_benches if calibration_pre_stage(b) is not None]
+            if scope_norm == "fast":
+                promising = [item for item in results if item.get("status") == "ok"]
+            else:
+                track1 = sorted(
+                    (item for item in results if item.get("status") == "ok" and (item.get("gain") or 0.0) > 0.0),
+                    key=lambda item: -(item.get("gain") or 0.0),
+                )[:3]
+                track1_names = {item["name"] for item in track1}
+                track2 = sorted(
+                    (
+                        item for item in results
+                        if item.get("status") == "ok"
+                        and item["name"] not in track1_names
+                        and isinstance(item.get("err_corr"), (int, float))
+                        and float(item["err_corr"]) < ORTHOGONAL_ERR_CORR_MAX
+                        and isinstance(item.get("gain"), (int, float))
+                        and float(item["gain"]) >= ORTHOGONAL_MIN_SOLO_GAIN
+                    ),
+                    key=lambda item: (float(item["err_corr"]), -float(item["gain"])),
+                )[:2]
+                promising = [*track1, *track2]
+            if promising and pre_benches:
                 need = max(self._variant_seconds, default=0.0)
-                if self.deadline - clock.now() - need * 1.5 >= SCREEN_RESERVE:
-                    pre_ref = self.incumbent_pre_smoke()
+                if self._current_deadline() - clock.now() - need * 1.5 >= SCREEN_RESERVE:
+                    pre_ref = self.incumbent_pre_smoke(pre_benches if scope_norm == "fast" else None)
                     for item in promising:
                         if self.cancel is not None and self.cancel.is_set():
                             raise Cancelled("the run was cancelled")
                         self._open()
-                        if self.deadline - clock.now() - need < SCREEN_RESERVE:
+                        if self._current_deadline() - clock.now() - need < SCREEN_RESERVE:
                             break
-                        self._attach_pre_screen(item, pre_ref)
-        results.sort(
-            key=lambda item: (
-                item.get("walk_forward_gain") is None and item.get("gain") is None,
-                -(item["walk_forward_gain"] if isinstance(item.get("walk_forward_gain"), (int, float))
-                  else (item.get("gain") or -1e9)),
-            )
-        )
+                        self._attach_pre_screen(
+                            item,
+                            pre_ref,
+                            active_benches=active_benches,
+                            pre_benches=pre_benches,
+                            tpl_digest=tpl_digests.get(item["name"]),
+                            task_groups=task_groups,
+                        )
+        results.sort(key=self._screen_sort_key)
         skipped = [item["name"] for item in results if item["status"] == "skipped"]
         without = sorted(task for task, item in reference.items() if not isinstance(item.get("score"), float))
-        return {"incumbent_mean": base, "tasks": [bench.task.id for bench in (self.smoke, *self.others)],
-                "variants": results, "left": SCREEN_TOTAL - self._screened,
+        left_raw = max(0.0, SCREEN_TOTAL - self._screened)
+        left_out: int | float = round(left_raw) if abs(left_raw - round(left_raw)) < 1e-6 else round(left_raw, 2)
+        fast_note = (
+            f"本次为快速分层初筛（scope=\"fast\"，覆盖 {len(active_benches)}/{len(all_benches)} 个代表任务，"
+            f"每个变体仅扣 {unit_cost:g} 配额，且已同步运行 pre+uq 双折与因果凸融合评估）；"
+            "入围最终候选前请再用 scope=\"full\" 做全任务确认。"
+            if scope_norm == "fast"
+            else ""
+        )
+        return {"scope": scope_norm, "incumbent_mean": base,
+                "tasks": [bench.task.id for bench in active_benches],
+                "variants": results, "left": left_out,
                 "seconds": round(time.monotonic() - started, 1), **self._clock_hint(with_reminders=True),
                 **({"incumbent_failed": without} if without else {}),
-                "note": "本地检验期比隐藏期短得多：以多个任务的平均增益、双折前滚增益（walk_forward_gain）"
-                        "和更好的任务数为准，"
-                        "单个任务上的本地差别常常在隐藏期上不成立。选中的变体复制进 candidates/<名字>/template/，"
+                "note": fast_note
+                        + "本地检验期比隐藏期短得多：以多个任务的平均增益、双折前滚增益（walk_forward_gain）、"
+                        "分组一致性（group_gains/group_split）、误差相关性（err_corr）与因果凸融合双折增益"
+                        "（blend_wf_gain）为准。即使单模型 gain 略负，只要 err_corr 低且 blend_wf_gain 为正，"
+                        "就适合作为异构成员与在任模型做因果 OOF 融合。"
+                        "选中的变体复制进 candidates/<名字>/template/，"
                         "再用 check_candidate 检查；最终由隐藏期上的比较决定。"
                         + ("在任版本的模板在 incumbent_failed 列出的任务上没有正常完成，增益只在其他任务上算。"
                            if without else "")
                         + (f"会话剩下的时间不够，{'、'.join(skipped)} 没有试（status 为 skipped，不计入次数）："
                            "现在就把最好的结果做成候选，写好提案，用 check_candidate 检查。" if skipped else "")}
 
-    def _attach_pre_screen(self, item: dict[str, Any], pre_ref: dict[str, dict[str, Any]]) -> None:
+    def _attach_pre_screen(
+        self,
+        item: dict[str, Any],
+        pre_ref: dict[str, dict[str, Any]],
+        *,
+        active_benches: Sequence[Bench] | None = None,
+        pre_benches: Sequence[Bench] | None = None,
+        tpl_digest: str | None = None,
+        task_groups: Mapping[str, str] | None = None,
+    ) -> None:
         if not pre_ref:
             return
         source = self.work / "variants" / item["name"]
@@ -1805,7 +2285,8 @@ class EvolverTools:
         template = folder / "template"
         try:
             copy_tree(source, template)
-            reports = self._judge_template_pre(template, folder)
+            cand_dig = tpl_digest or template_digest(template)
+            reports = self._judge_template_pre(template, folder, benches=pre_benches)
         except (HarnessError, OSError):
             return
         finally:
@@ -1822,31 +2303,134 @@ class EvolverTools:
             if isinstance(item.get("gain"), (int, float)):
                 item["walk_forward_gain"] = round(0.5 * (float(item["gain"]) + pre_gain), 4)
 
-    def _screen_one(self, name: str, reference: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        # Strictly causal convex blend: fit blend_w on calibration_pre ONLY (zero calibration_uq peeking!),
+        # then evaluate that frozen weight on calibration_uq to report blend_pre_gain, blend_uq_gain, blend_wf_gain.
+        uq_target = list(active_benches) if active_benches is not None else self._all_benches()
+        pre_target = (
+            list(pre_benches)
+            if pre_benches is not None
+            else [b for b in uq_target if calibration_pre_stage(b) is not None]
+        )
+        inc_dig = self._incumbent_template_digest()
+        inc_pre_evals = self._get_cached_evals(PRE_LOCAL_STAGE, inc_dig, pre_target)
+        cand_pre_evals = self._get_cached_evals(PRE_LOCAL_STAGE, cand_dig, pre_target)
+        inc_uq_evals = self._get_cached_evals(LOCAL_STAGE, inc_dig, uq_target)
+        cand_uq_evals = self._get_cached_evals(LOCAL_STAGE, cand_dig, uq_target)
+        if not (inc_pre_evals and cand_pre_evals and inc_uq_evals and cand_uq_evals):
+            return
+        shared_pre = [
+            tid
+            for tid in sorted(set(inc_pre_evals) & set(cand_pre_evals))
+            if np.isfinite(inc_pre_evals[tid].predicted).all() and np.isfinite(cand_pre_evals[tid].predicted).all()
+        ]
+        shared_uq = [
+            tid
+            for tid in sorted(set(inc_uq_evals) & set(cand_uq_evals))
+            if np.isfinite(inc_uq_evals[tid].predicted).all() and np.isfinite(cand_uq_evals[tid].predicted).all()
+        ]
+        if not shared_pre or not shared_uq:
+            return
+
+        best_w: float | None = None
+        best_pre_gain = -1e18
+        for w in BLEND_WEIGHT_GRID:
+            deltas_w: list[float] = []
+            for tid in shared_pre:
+                try:
+                    blended = convex_blend_evaluation(inc_pre_evals[tid], cand_pre_evals[tid], w)
+                    s_bl = blended.score()
+                    s_inc = inc_pre_evals[tid].score()
+                except ValueError:
+                    continue
+                if np.isfinite(s_bl) and np.isfinite(s_inc):
+                    deltas_w.append(float(s_bl - s_inc))
+            if deltas_w:
+                mean_w = float(sum(deltas_w) / len(deltas_w))
+                if mean_w > best_pre_gain + 1e-12:
+                    best_pre_gain = mean_w
+                    best_w = w
+        if best_w is None:
+            return
+
+        uq_deltas: dict[str, float] = {}
+        for tid in shared_uq:
+            try:
+                blended_uq = convex_blend_evaluation(inc_uq_evals[tid], cand_uq_evals[tid], best_w)
+                s_bl = blended_uq.score()
+                s_inc = inc_uq_evals[tid].score()
+            except ValueError:
+                continue
+            if np.isfinite(s_bl) and np.isfinite(s_inc):
+                uq_deltas[tid] = float(s_bl - s_inc)
+        if not uq_deltas:
+            return
+        blend_uq_gain = float(sum(uq_deltas.values()) / len(uq_deltas))
+        blend_wf_gain = 0.5 * (best_pre_gain + blend_uq_gain)
+        item["blend_w"] = best_w
+        item["blend_pre_gain"] = round(best_pre_gain, 4)
+        item["blend_uq_gain"] = round(blend_uq_gain, 4)
+        item["blend_wf_gain"] = round(blend_wf_gain, 4)
+        if task_groups:
+            bg_vals: dict[str, list[float]] = {}
+            for tid, d_val in uq_deltas.items():
+                grp = task_groups.get(tid)
+                if grp:
+                    bg_vals.setdefault(grp, []).append(d_val)
+            if len(bg_vals) >= 2:
+                bg_means = {g: round(float(sum(vs) / len(vs)), 4) for g, vs in sorted(bg_vals.items()) if vs}
+                item["blend_group_gains"] = bg_means
+                item["blend_group_split"] = bool(
+                    max(bg_means.values()) > SCREEN_TIE and min(bg_means.values()) < -SCREEN_TIE
+                )
+
+    def _screen_one(
+        self,
+        name: str,
+        reference: dict[str, dict[str, Any]],
+        *,
+        benches: Sequence[Bench] | None = None,
+        task_groups: Mapping[str, str] | None = None,
+        inc_evals: Mapping[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], str | None]:
         source = self.work / "variants" / name
         if source.is_symlink() or not source.is_dir():
-            return {"name": name, "status": "missing", "problem": f"variants/{name}/ 不存在或不是目录"}
+            return {"name": name, "status": "missing", "problem": f"variants/{name}/ 不存在或不是目录"}, None
         folder = self.root / "checks" / f"screen-{self._next():03d}-{name}"
         template = folder / "template"
+        cand_dig: str | None = None
+        active = list(benches) if benches is not None else self._all_benches()
         try:
             try:
                 copy_tree(source, template)
             except (HarnessError, OSError) as error:
-                return {"name": name, "status": "invalid", "problem": str(error)}
+                return {"name": name, "status": "invalid", "problem": str(error)}, None
             if not (template / "predictor.py").is_file():
                 return {"name": name, "status": "invalid",
                         "problem": "没有 predictor.py：变体应是一个完整的 template/ 目录副本，例如 "
-                                   f"cp -r candidates/a/template variants/{name}"}
-            reports = self._judge_template(template, folder)
+                                   f"cp -r candidates/a/template variants/{name}"}, None
+            cand_dig = template_digest(template)
+            reports = self._judge_template(template, folder, benches=active)
         finally:
             shutil.rmtree(folder, ignore_errors=True)
-        return self._screen_result(name, reports, reference)
+        res = self._screen_result(name, reports, reference, task_groups=task_groups)
+        if res.get("status") == "ok" and cand_dig and inc_evals:
+            cand_evals = self._get_cached_evals(LOCAL_STAGE, cand_dig, active)
+            ec = multi_task_error_correlation(cand_evals, inc_evals)
+            if ec is not None:
+                res["err_corr"] = round(ec, 4)
+        return res, cand_dig
 
     @staticmethod
-    def _screen_result(name: str, reports: dict[str, dict[str, Any]],
-                       reference: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    def _screen_result(
+        name: str,
+        reports: dict[str, dict[str, Any]],
+        reference: dict[str, dict[str, Any]],
+        *,
+        task_groups: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
         tasks, failed = {}, []
         horizon_deltas: dict[int, list[float]] = {}
+        group_deltas: dict[str, list[float]] = {}
         for task, report in reports.items():
             ref_task = reference.get(task) or {}
             incumbent = ref_task.get("score")
@@ -1860,10 +2444,13 @@ class EvolverTools:
                     d_val = c_val - ref_h[h]
                     task_h_delta[str(h)] = round(d_val, 4)
                     horizon_deltas.setdefault(h, []).append(d_val)
+            task_delta = score - incumbent if isinstance(score, float) and isinstance(incumbent, float) else None
+            if task_delta is not None and task_groups and task in task_groups:
+                group_deltas.setdefault(task_groups[task], []).append(task_delta)
             entry: dict[str, Any] = {
                 "score": score,
                 "incumbent": incumbent,
-                "delta": score - incumbent if isinstance(score, float) and isinstance(incumbent, float) else None,
+                "delta": task_delta,
             }
             if task_h_delta:
                 entry["horizons"] = task_h_delta
@@ -1889,6 +2476,12 @@ class EvolverTools:
         if mean_horizons:
             out["horizons"] = mean_horizons
             out["worst_horizon"] = min(mean_horizons.values())
+        if group_deltas:
+            g_means = {g: round(float(sum(vs) / len(vs)), 4) for g, vs in sorted(group_deltas.items()) if vs}
+            out["group_gains"] = g_means
+            out["group_split"] = bool(
+                len(g_means) >= 2 and max(g_means.values()) > SCREEN_TIE and min(g_means.values()) < -SCREEN_TIE
+            )
         return out
 
     def probe_method(self, source: str, digest: str = "", variant: str = "") -> dict[str, Any]:
@@ -1911,8 +2504,8 @@ class EvolverTools:
                 return {**result, **self._clock_hint(with_reminders=True)}
             if self.cancel is not None and self.cancel.is_set():
                 raise Cancelled("the run was cancelled")
-            if (self._screened >= SCREEN_TOTAL
-                    or self.deadline - clock.now() - max(self._variant_seconds, default=0.0) < SCREEN_RESERVE):
+            left_for_probe = self._current_deadline() - clock.now() - max(self._variant_seconds, default=0.0)
+            if self._screened >= SCREEN_TOTAL or left_for_probe < SCREEN_RESERVE:
                 result = {"source": source, "status": "budget_reserved", "method": matched[0].describe()}
                 self.method_probes.append(result)
                 return {**result, **self._clock_hint(with_reminders=True)}
@@ -1994,6 +2587,8 @@ class EvolverTools:
         self._judge_cancel = self.cancel
         self._scalar_only.clear()  # recompute from final directories so stale interactive checks never poison siblings
         self._template_sigs.clear()
+        self._template_digests.clear()
+        self._template_means.clear()
         found = []
         for name in self.names:
             if self.cancel is not None and self.cancel.is_set():
@@ -2095,6 +2690,13 @@ class EvolverTools:
                 ]
                 result.pop("harness", None)
                 continue
+            clonal_msg = self._clonal_sibling_problem(name, accepted_names)
+            if clonal_msg is not None:
+                result["ok"] = False
+                result["status"] = "duplicate"
+                result["problems"] = [*result.get("problems", []), clonal_msg]
+                result.pop("harness", None)
+                continue
             prior_edits = {prev: edits[prev] for prev in accepted_names}
             hard_overlap = self.overlap_problems(name, {**prior_edits, name: edits[name]}) if prior_edits else []
             if hard_overlap:
@@ -2118,7 +2720,8 @@ class EvolverTools:
 FOLLOW_UP_SHARE = 0.5  # an evolver that ends with more than this share of its time left gets one follow-up session
 
 
-def evolver_follow_up(*, deadline: float, minutes: float, widest: Sequence[str] | None
+def evolver_follow_up(*, deadline: float, minutes: float, widest: Sequence[str] | None,
+                      deadline_fn: Callable[[], float | None] | None = None,
                       ) -> Callable[[int, str], str | None]:
     """The prompt of the one follow-up an evolver gets when it ends early: read the two sessions of the widest
     contrast, then keep or revise the candidates.
@@ -2128,7 +2731,8 @@ def evolver_follow_up(*, deadline: float, minutes: float, widest: Sequence[str] 
     The raw sessions are what Meta-Harness found a proposer needs most, so the spare time goes to them."""
 
     def ask(n: int, reply: str) -> str | None:
-        left = deadline - clock.now()
+        current_dl = float(dl) if (deadline_fn is not None and (dl := deadline_fn()) is not None) else deadline
+        left = current_dl - clock.now()
         if n > 1 or not widest or left < FOLLOW_UP_SHARE * minutes * 60:
             return None
         best, worst = widest
@@ -2235,9 +2839,23 @@ def render_crossover_brief(
     points: Sequence[Any],
     *,
     max_diff_chars: int = 10_000,
+    diversity: Mapping[str, Any] | None = None,
+    families_by_label: Mapping[str, frozenset[str]] | None = None,
 ) -> str:
     """AlphaEvolve-style Inspiration Context: side-by-side unified diffs of complementary stepping stones relative
-    to ``incumbent`` so the evolver can directly recombine orthogonal mechanisms without hunting archive trees."""
+    to ``incumbent``, enriched with pairwise error correlations, 50/50 blend gain estimates (including fast-track
+    evaluations), and AST model families."""
+
+    label_by_digest = {h.digest: lbl for lbl, h in archived.items()}
+    label_by_digest[incumbent.digest] = "incumbent"
+    err_vs_inc: Mapping[str, float] = (diversity or {}).get("err_corr_vs_incumbent") or {}
+    pairwise_rows: Sequence[Mapping[str, Any]] = (diversity or {}).get("pairwise") or ()
+    pair_lookup: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for row in pairwise_rows:
+        da, db = str(row.get("a_digest") or ""), str(row.get("b_digest") or "")
+        if da and db:
+            pair_lookup[(da, db)] = row
+            pair_lookup[(db, da)] = row
 
     chosen_labels: list[tuple[str, str]] = []
     if pairs:
@@ -2248,6 +2866,45 @@ def render_crossover_brief(
                 (a_lbl, f"擅长 {top['a_strength']}"),
                 (b_lbl, f"擅长 {top['b_strength']}"),
             ]
+    incumbent_pair_mode = False
+    if not chosen_labels and pairwise_rows:
+        # Surface complementary low-err_corr / positive-blend archived pairs (including fast-track runs!)
+        for row in pairwise_rows:
+            la = label_by_digest.get(str(row.get("a_digest") or ""))
+            lb = label_by_digest.get(str(row.get("b_digest") or ""))
+            b_gain = float(row.get("blend_gain") or 0.0)
+            is_comp = b_gain > 0.0 or (
+                row.get("err_corr") is not None and float(row["err_corr"]) < 0.97 and b_gain >= -0.005
+            )
+            if not is_comp or not la or not lb or la == lb or "seed" in (la, lb):
+                continue
+            ec_s = f"err_corr={row['err_corr']:.3f}" if row.get("err_corr") is not None else "互补误差"
+            if la in archived and lb in archived:
+                chosen_labels = [
+                    (la, f"隐藏均分 {row['score_a']:+.4f}（{ec_s}）"),
+                    (
+                        lb,
+                        f"隐藏均分 {row['score_b']:+.4f}"
+                        f"（50/50 融合 {row['blend_score']:+.4f}，Δ {row['blend_gain']:+.4f}）",
+                    ),
+                ]
+                break
+            partner = (
+                lb
+                if la == "incumbent" and lb in archived
+                else (la if lb == "incumbent" and la in archived else "")
+            )
+            if partner:
+                p_score = row["score_b"] if partner == lb else row["score_a"]
+                chosen_labels = [
+                    (
+                        partner,
+                        f"相对在任互补（{ec_s}，单分 {p_score:+.4f}，"
+                        f"与在任 50/50 融合 {row['blend_score']:+.4f}，Δ {row['blend_gain']:+.4f}）",
+                    ),
+                ]
+                incumbent_pair_mode = True
+                break
     if not chosen_labels:
         viable = sorted(
             (pt for pt in points if pt.delta > -0.002 and pt.label in archived),
@@ -2261,7 +2918,8 @@ def render_crossover_brief(
             chosen_labels.append((pt.label, f"Δ {pt.delta:+.4f}，胜率 {pt.win_share:.0%}"))
             if len(chosen_labels) >= 2:
                 break
-    if len(chosen_labels) < 2:
+    min_sections = 1 if incumbent_pair_mode else 2
+    if len(chosen_labels) < min_sections:
         return ""
 
     per_budget = max(2_000, max_diff_chars // len(chosen_labels))
@@ -2276,22 +2934,72 @@ def render_crossover_brief(
         ]
         if changes:
             sections.append((label, strength, cand_h, changes))
-    if len(sections) < 2:
+    if len(sections) < min_sections:
         return ""
 
     lines = [
         "# 帕累托互补父本交叉参考（Inspiration Context）",
         "",
-        "以下并列展示两个互补踏脚石版本相对当前在任版本的 `template/` 核心代码差异。"
-        "建议在 `variants/` 中把两者的正交有效结构（如分时距特征、异构子模型、稳健锚点）合并后"
-        "用 `screen_templates` 验证：",
+        (
+            "以下展示与当前在任版本误差互补的存档版本相对在任的 `template/` 核心代码差异。"
+            "建议在 `variants/` 中把两者的正交有效结构合并或做因果 OOF 凸堆叠后用 `screen_templates` 验证："
+            if len(sections) == 1
+            else "以下并列展示两个互补踏脚石版本相对当前在任版本的 `template/` 核心代码差异。"
+            "建议在 `variants/` 中把两者的正交有效结构（如分时距特征、异构子模型、稳健锚点）合并后"
+            "用 `screen_templates` 验证："
+        ),
         "",
     ]
+
+    # Surface pairwise error correlation & complementary 50/50 blend diagnostics (episodes + fast-track)
+    pair_key = (
+        (sections[0][2].digest, sections[1][2].digest)
+        if len(sections) >= 2
+        else (incumbent.digest, sections[0][2].digest)
+    )
+    top_div_rows: list[Mapping[str, Any]] = []
+    direct_pair = pair_lookup.get(pair_key)
+    if direct_pair is not None:
+        top_div_rows.append(direct_pair)
+    for row in pairwise_rows:
+        if len(top_div_rows) >= 5:
+            break
+        if row is direct_pair:
+            continue
+        la = label_by_digest.get(str(row.get("a_digest") or ""))
+        lb = label_by_digest.get(str(row.get("b_digest") or ""))
+        if la and lb:
+            top_div_rows.append(row)
+    if top_div_rows:
+        lines += [
+            "## 版本对误差相关性与 50/50 互补融合估计（含快速通道直评）",
+            "",
+            "| 版本 A | 版本 B | 共享任务 | 误差相关 err_corr | 各自均分 | 50/50 融合均分 | 相对较强者增益 |",
+            "|---|---|---:|---:|---|---:|---:|",
+        ]
+        for row in top_div_rows:
+            la = label_by_digest.get(str(row.get("a_digest") or ""), str(row.get("a_digest") or "")[:10])
+            lb = label_by_digest.get(str(row.get("b_digest") or ""), str(row.get("b_digest") or "")[:10])
+            ec_s = f"{row['err_corr']:.4f}" if row.get("err_corr") is not None else "–"
+            lines.append(
+                f"| `{la}` | `{lb}` | {row['tasks']} | {ec_s} | "
+                f"{row['score_a']:+.4f} / {row['score_b']:+.4f} | "
+                f"{row['blend_score']:+.4f} | {row['blend_gain']:+.4f} |"
+            )
+        lines.append("")
+
     for label, strength, cand_h, changes in sections:
+        meta_bits: list[str] = []
+        if families_by_label and label in families_by_label:
+            meta_bits.append(f"模型族 `{format_families(families_by_label[label])}`")
+        if cand_h.digest in err_vs_inc:
+            meta_bits.append(f"相对在任 `err_corr={err_vs_inc[cand_h.digest]:.4f}`")
+        meta_line = f"- 多样性画像：{'；'.join(meta_bits)}" if meta_bits else ""
         lines += [
             f"## 存档 `{label}`（`{cand_h.digest[:12]}` · {strength}）",
             "",
             f"- 摘要：{(cand_h.summary or '').strip()[:300]}",
+            *([meta_line] if meta_line else []),
             "",
             "```diff",
         ]
@@ -2336,12 +3044,18 @@ def _discovery_bottleneck_hint(
     *,
     min_delta: float = 0.005,
     atlas_bullets: Sequence[str] = (),
+    used_families: Iterable[str] = (),
+    saturated_families: Iterable[str] = (),
+    unused_ml_hints: Sequence[str] = (),
 ) -> str:
     """Strictly sanitized methodological bottleneck brief for discovery (zero task IDs/scores)."""
 
     stagnant = _trailing_stagnant_rounds(view)
     clean_atlas = [item.strip() for item in atlas_bullets if isinstance(item, str) and item.strip()]
-    if not clean_atlas and generation <= 1 and stagnant < 1:
+    clean_used = sorted({str(f) for f in used_families if f})
+    clean_sat = sorted({str(f) for f in saturated_families if f})
+    clean_unused = [item.strip() for item in unused_ml_hints if isinstance(item, str) and item.strip()]
+    if not clean_atlas and not clean_sat and generation <= 1 and stagnant < 1:
         return ""
     if clean_atlas:
         bullets = list(clean_atlas)
@@ -2363,9 +3077,22 @@ def _discovery_bottleneck_hint(
         if multi_target:
             bullets.insert(
                 1,
-                "多目标生态状态之间存在强物理耦合（如温湿度、辐射与碳水通量的能量/质量平衡），"
-                "优先检索跨目标联合状态滞后特征或向量自回归/多输出残差修正方案。",
+                "多目标时序状态之间存在显著跨目标耦合，优先检索跨目标联合状态滞后特征、"
+                "向量自回归（VAR）或多输出联合残差修正方案。",
             )
+    if clean_used:
+        bullets.append(f"本轮进化已尝试的模型族：{', '.join(clean_used)}。")
+    if clean_sat:
+        bullets.append(
+            f"以下模型族在本轮进化中已饱和停滞，检索时请刻意避开同类方案并寻找结构正交的新范式："
+            f"{', '.join(clean_sat)}。"
+        )
+    if clean_unused:
+        bullets.append(
+            "当前运行沙箱已安装但尚未探索的异构 ML 模型族可作为落地候选："
+            + "；".join(clean_unused[:4])
+            + "。"
+        )
     local_failed = dead_ends((dict(view),), min_delta, current=str(view.get("run_id") or ""))
     sat = saturated_mechanisms(local_failed)
     if sat:
@@ -2716,9 +3443,13 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     trajectory = ecogym_home() / "trajectories" / name
     names = NAMES[: settings.candidates]
     started = clock.now()
-    deadline = started + settings.minutes * 60  # awake time: a sleeping machine spends none of it
+    base_budget = settings.minutes * 60
+    stall_cap = min(STALL_COMPENSATION_MAX_SECONDS, STALL_COMPENSATION_SHARE * base_budget)
+    deadline = started + base_budget  # awake time: a sleeping machine spends none of it
     gateway = make_gateway(trajectory, tokens=settings.tokens, deadline=deadline,
                            model=settings.model)  # an unusable model fails before anything is created
+    gateway.stall_compensation_cap = stall_cap
+    gateway.grace_seconds = WRAP_UP_GRACE
     search_available = method_research != "supplied" and gateway.has_deepseek
     search_responses = {"attempted": 0, "http_200": 0}
     search_lock = threading.Lock()
@@ -2747,9 +3478,53 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         tasks, benches, incumbent_template=inc_tpl,
         pre_evals=resolved_pre_evals or None, local_evals=resolved_local_evals or None,
     )
+    task_groups = {t.id: str(getattr(t, "dataset", "") or base_id(t.id)) for t in tasks}
+    abs_by_digest = extract_absolute_scores(view, task_groups=task_groups)
+    inc_abs = abs_by_digest.get(incumbent.digest)
+    prediction_cache: dict[str, Evaluation | None] = {}
+    diversity = version_diversity(view, benches.__getitem__, incumbent=incumbent.digest, cache=prediction_cache)
+    all_collapsed_985 = bool(diversity.get("all_collapsed_985"))
+    all_collapsed_990 = bool(diversity.get("all_collapsed_990"))
+    recent_collapsed_985 = bool(diversity.get("recent_collapsed_985"))
+    recent_collapsed_990 = bool(diversity.get("recent_collapsed_990"))
+    collapsed_985 = all_collapsed_985 or recent_collapsed_985
+    collapsed_990 = all_collapsed_990 or recent_collapsed_990
+    inc_families = extract_model_families(inc_tpl)
+
+    # Pre-scan current run's model-family inventory & saturation for both discovery and EVOLVE.md
+    run_own_archived = archive_versions(view, incumbent, ())
+    run_families_by_digest: dict[str, frozenset[str]] = {incumbent.digest: inc_families}
+    for h_obj in run_own_archived.values():
+        h_root = getattr(h_obj, "root", None)
+        run_families_by_digest[h_obj.digest] = extract_model_families(
+            (h_root / "template") if isinstance(h_root, Path) else None
+        )
+    fam_fail_counts: dict[str, set[str]] = {}
+    for _round, cand in _compared(view, finished_only=True):
+        c_dig = str(cand.get("digest") or "")
+        dec = cand.get("decision") or {}
+        if not c_dig or dec.get("adopted"):
+            continue
+        fams = run_families_by_digest.get(c_dig)
+        if fams is None:
+            with contextlib.suppress(HarnessError):
+                h_res = resolve(c_dig)
+                fams = extract_model_families(h_res.root / "template")
+                run_families_by_digest[c_dig] = fams
+        for fam in fams or ():
+            fam_fail_counts.setdefault(fam, set()).add(c_dig)
+    run_used_families: set[str] = set(inc_families)
+    for fams in run_families_by_digest.values():
+        run_used_families |= set(fams)
+    saturated_families: set[str] = {fam for fam, digs in fam_fail_counts.items() if len(digs) >= 2}
+    if collapsed_985:
+        saturated_families |= set(inc_families)
+    unused_ml_hints = unused_ml_families(run_used_families, runtime=runtime)
+
     discovery = discovery_session = None
     inherited = False
-    if allow_discovery and should_discover_methods(method_research, generation, view):
+    disc_kwargs = {"collapsed": True} if collapsed_990 else {}
+    if allow_discovery and should_discover_methods(method_research, generation, view, **disc_kwargs):
         if search_available:
             discovery_root = root.with_name(name + "-discovery")
             if method_registry is not None:
@@ -2757,11 +3532,14 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             disc_hint = _discovery_bottleneck_hint(
                 generation, view, tasks, min_delta=suite.gates.min_delta if suite is not None else 0.005,
                 atlas_bullets=atlas.discovery_bullets,
+                used_families=run_used_families if generation > 1 else (),
+                saturated_families=saturated_families if generation > 1 else (),
+                unused_ml_hints=unused_ml_hints if generation > 1 else (),
             )
             disc_extra = {"bottleneck_hint": disc_hint} if disc_hint else {}
             discovery, discovery_session = _discover_methods(
                 root=discovery_root, trajectory=trajectory.with_name(discovery_root.name), runtime=runtime,
-                settings=settings, tasks=tasks, benches=benches, limits=limits, started=started, cancel=cancel,
+                settings=settings, tasks=tasks, benches=benches, limits=limits, started=clock.now(), cancel=cancel,
                 observe_search=observe_search, **disc_extra)
             discovery["search_responses"] = dict(search_responses)
             # the research had its own time and tokens: the builder's budget starts now and whole, as in any other
@@ -2813,9 +3591,6 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 archived[label] = version
     for label, version in archived.items():
         fork(version, work / "archive" / label)
-    if archived:
-        (work / "archive" / "README.md").write_text(archive_readme(view, archived, prior, incumbent.digest),
-                                                    encoding="utf-8")
     seed_harness = starting or incumbent
     seed_base_label = (
         starting_label
@@ -2824,35 +3599,156 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     )
     by_label = _combined_by_label(view, prior)
     children = _children_counts(view, prior)
+    clade_stats = clade_progress(view, prior, abs_by_digest=abs_by_digest)
     archived_digests = {label: h.digest for label, h in archived.items()}
-    # Keep candidates compared directly against the current incumbent strictly separate from cross-parent archives
-    # so large deltas measured against an older weaker incumbent never poison stepping-stone parent selection.
-    own_points = extract_points(by_label, archived_digests, parent=incumbent.digest)
+    families_by_digest: dict[str, frozenset[str]] = dict(run_families_by_digest)
+    families_by_label: dict[str, frozenset[str]] = {}
+    for label, h_obj in archived.items():
+        if h_obj.digest not in families_by_digest:
+            h_root = getattr(h_obj, "root", None)
+            families_by_digest[h_obj.digest] = extract_model_families(
+                (h_root / "template") if isinstance(h_root, Path) else None
+            )
+        families_by_label[label] = families_by_digest[h_obj.digest]
+
+    # Exact current-parent stepping stones plus cross-generation absolute-score re-anchored points
+    # (retains Gen 1 siblings without orphaning while blocking stale cross-parent deltas lacking absolute scores).
+    own_points = extract_points(
+        by_label, archived_digests, parent=incumbent.digest,
+        incumbent_abs=inc_abs, abs_by_digest=abs_by_digest,
+        families_by_digest=families_by_digest,
+        err_corr_by_digest=diversity["err_corr_vs_incumbent"],
+        task_groups=task_groups,
+    )
+    all_points = extract_points(
+        by_label, archived_digests, parent=incumbent.digest,
+        cross_generation=True, incumbent_abs=inc_abs, abs_by_digest=abs_by_digest,
+        families_by_digest=families_by_digest,
+        err_corr_by_digest=diversity["err_corr_vs_incumbent"],
+        task_groups=task_groups,
+    )
     cross_points: list[Any] = []
-    if len(own_points) < 2 and archived:
-        known_lbls = {pt.label for pt in own_points}
+    if len(all_points) < 2 and archived:
+        known_lbls = {pt.label for pt in all_points}
         cross_points = [
             pt for pt in extract_points(by_label, archived_digests, parent=None)
             if pt.label not in known_lbls and pt.delta > 0.0
         ]
-    pairs = crossover_pairs(own_points) or (crossover_pairs(cross_points) if cross_points else [])
-    brief_points = own_points if len(own_points) >= 2 else [*own_points, *cross_points]
+    islands = build_island_table(
+        all_points,
+        incumbent_digest=incumbent.digest,
+        incumbent_families=inc_families,
+        incumbent_abs=inc_abs,
+        children_counts=children,
+        clade_stats=clade_stats,
+    )
+    if archived:
+        (work / "archive" / "README.md").write_text(
+            archive_readme(
+                view, archived, prior, incumbent.digest,
+                cross_generation=True, incumbent_abs=inc_abs, abs_by_digest=abs_by_digest,
+                families_by_digest=families_by_digest, err_corr_by_digest=diversity["err_corr_vs_incumbent"],
+                task_groups=task_groups, clade_stats=clade_stats, islands=islands,
+            ),
+            encoding="utf-8",
+        )
+    pairs = crossover_pairs(all_points) or (crossover_pairs(cross_points) if cross_points else [])
+    brief_points = all_points if len(all_points) >= 2 else [*all_points, *cross_points]
     stagnant = _trailing_stagnant_rounds(view)
     seeded_bases: dict[str, str] = {}
     seeded_scopes: dict[str, str] = {}
     seeded_upgraded: set[str] = set()
     seeded_behaviors: dict[str, str] = {}
+    clean_slate_slots: set[str] = set()
+    paradigm_switch_slots: set[str] = set()
+
     if seed_base_label:
         for candidate in names:
             seeded_bases[candidate] = seed_base_label
-    elif stagnant >= 1 and len(names) >= 2 and starting is None:
-        stone = select_stepping_stone_parent(own_points, children)
-        if stone and stone["label"] in archived and archived[stone["label"]].digest != incumbent.digest:
-            seeded_bases[names[1]] = str(stone["label"])
+    elif stagnant >= 1 and len(names) >= 2 and (starting is None or starting.digest == incumbent.digest):
+        seed_arch = archived.get("seed")
+        can_clean_slate = (
+            seed_arch is not None
+            and seed_arch.digest != incumbent.digest
+            and (seed_arch.root / "template" / "predictor.py").is_file()
+        )
+
+        def _eligible_island_member(
+            island_key: str,
+            *,
+            extra_check: Callable[[Mapping[str, Any]], bool] | None = None,
+        ) -> Mapping[str, Any] | None:
+            island = islands.get(island_key) or {}
+            ordered: list[Mapping[str, Any]] = []
+            lead = island.get("leader")
+            if isinstance(lead, Mapping):
+                ordered.append(lead)
+            for member in island.get("members") or ():
+                if isinstance(member, Mapping) and all(
+                    member.get("digest") != item.get("digest") for item in ordered
+                ):
+                    ordered.append(member)
+            for item in ordered:
+                lbl = str(item.get("label") or "")
+                dig = str(item.get("digest") or "")
+                if not lbl or lbl not in archived or archived[lbl].digest == incumbent.digest:
+                    continue
+                if int(item.get("children") or 0) >= 2:
+                    continue
+                if dig and bool((clade_stats.get(dig) or {}).get("stagnant")):
+                    continue
+                if extra_check is not None and not extra_check(item):
+                    continue
+                return item
+            return None
+
+        i1_pick = _eligible_island_member("island_1")
+        i2_pick = _eligible_island_member(
+            "island_2",
+            extra_check=lambda item: not own_points or float(item.get("niche_gain") or 0.0) >= 0.002,
+        )
+        should_clean_slate = all_collapsed_985 or (recent_collapsed_985 and i1_pick is None)
+
+        if should_clean_slate and can_clean_slate:
+            # Clean-Slate island reset: all compared candidates collapsed (or recent candidates collapsed
+            # against the current incumbent with no eligible un-exhausted Island 1 leader) ->
+            # reset slot b's template/ to minimal seed template while keeping improved instructions & backtest!
+            seeded_bases[names[1]] = "seed"
+            clean_slate_slots.add(names[1])
+            paradigm_switch_slots.add(names[1])
+        else:
+            if i1_pick is not None:
+                seeded_bases[names[1]] = str(i1_pick["label"])
+                paradigm_switch_slots.add(names[1])
+            elif i2_pick is not None:
+                seeded_bases[names[1]] = str(i2_pick["label"])
+            else:
+                stone = (
+                    select_stepping_stone_parent(own_points, children, clade_stats=clade_stats)
+                    or select_stepping_stone_parent(all_points, children, clade_stats=clade_stats)
+                )
+                if stone and stone["label"] in archived and archived[stone["label"]].digest != incumbent.digest:
+                    seeded_bases[names[1]] = str(stone["label"])
+            if collapsed_985:
+                paradigm_switch_slots.add(names[1])
 
     for candidate in names:
         custom_base = seeded_bases.get(candidate)
-        if custom_base and custom_base != seed_base_label and custom_base in archived:
+        if candidate in clean_slate_slots and custom_base in archived:
+            _remove_path(work / "candidates" / candidate)
+            slot_upgraded = _transplant_template(
+                incumbent,
+                archived[custom_base],
+                work / "candidates" / candidate,
+                preserve_incumbent_backtest=True,
+            )
+            seeded_scopes[candidate] = "template"
+            if slot_upgraded:
+                seeded_upgraded.add(candidate)
+            with contextlib.suppress(HarnessError):
+                seeded_behaviors[candidate] = behavior_digest(Harness.load(work / "candidates" / candidate))
+            start_text = f"{custom_base}\n"
+        elif custom_base and custom_base != seed_base_label and custom_base in archived:
             slot_scope, slot_upgraded = _seed_stepping_stone_slot(
                 incumbent, archived[custom_base], work / "candidates" / candidate, local_selection=local_selection
             )
@@ -2876,21 +3772,54 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         evidence = write_evidence(
             work / "evidence", ledger=ledger, view=view, tasks=[task.id for task in tasks],
             names=_names(view, incumbent), expert_text=expert_text,
-            ensembles=ensemble_scores(view, benches.__getitem__), archived=archived, prior=prior,
+            ensembles=ensemble_scores(
+                view, benches.__getitem__, include_fast_track=True, cache=prediction_cache
+            ), archived=archived,
+            prior=prior,
             incumbent=incumbent, target_count=max_targets, local_evals=resolved_local_evals or None,
             season_by_task=season_map, data_atlas_md=atlas.markdown,
         )
     if relay_note.strip():
         (work / "evidence" / "relay.md").write_text(relay_note, encoding="utf-8")
-    crossover_md = render_crossover_brief(incumbent, archived, pairs, brief_points)
+    crossover_md = render_crossover_brief(
+        incumbent, archived, pairs, brief_points,
+        diversity=diversity, families_by_label=families_by_label,
+    )
     if crossover_md:
         (work / "evidence" / "crossover_brief.md").write_text(crossover_md, encoding="utf-8")
     failed = dead_ends((*prior, view), suite.gates.min_delta if suite is not None else 0.0, current=run_id)
     sat = saturated_mechanisms(failed)
     custom_seeded_bases = {c: b for c, b in seeded_bases.items() if b != seed_base_label}
+
+    # Build domain-agnostic structural directives from template warnings, local runtime, and Data Atlas
+    inc_struct_warnings = (
+        template_structure_warnings(inc_tpl, target_count=max_targets) if inc_tpl is not None else []
+    )
+    max_inc_local_sec = 0.0
+    if inc_tpl is not None and (inc_tpl / "predictor.py").is_file():
+        real_benches = [benches[t.id] for t in tasks if isinstance(benches.get(t.id), Bench)]
+        if real_benches:
+            with contextlib.suppress(OSError):
+                inc_key = smoke_cache_key(
+                    LOCAL_STAGE, template_digest(inc_tpl), tuple(b.digest for b in real_benches), limits
+                )
+                cached_reps = session_shared_judged.get(inc_key) or {}
+                max_inc_local_sec = max(
+                    (float(rep.get("seconds") or 0.0) for rep in cached_reps.values() if isinstance(rep, Mapping)),
+                    default=0.0,
+                )
+    struct_directives = build_structural_directives(
+        inc_struct_warnings, max_local_seconds=max_inc_local_sec, atlas=atlas,
+    )
+    is_seed_start = str((view.get("seed") or {}).get("digest") or "") == incumbent.digest
     op_guide = operator_schedule_section(
-        names, points=own_points, children_counts=children, pairs=pairs,
+        names, points=all_points, children_counts=children, pairs=pairs,
         seeded_bases=custom_seeded_bases, has_crossover_brief=bool(crossover_md),
+        generation=generation, is_seed_start=is_seed_start, islands=islands,
+        clade_stats=clade_stats, clean_slate_slots=clean_slate_slots,
+        incumbent_families=inc_families, used_families=run_used_families,
+        saturated_families=saturated_families, unused_ml_hints=unused_ml_hints,
+        structural_directives=struct_directives,
     )
     if sat:
         sat_lines = [
@@ -2904,6 +3833,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             "",
         ]
         op_guide = (op_guide.rstrip() + "\n\n" + "\n".join(sat_lines)) if op_guide.strip() else "\n".join(sat_lines)
+    # Start the builder's full budget right after workspace/evidence preparation finishes so disk & ledger
+    # assembly overhead never subtracts from the evolver's allotted minutes.
+    deadline = gateway.deadline = clock.now() + base_budget
+    deadline_fn = getattr(gateway, "effective_deadline", None)
     (work / "EVOLVE.md").write_text(brief(
         generation=generation, suite=suite, tasks=tasks, benches=benches, names=names, repeats=repeats,
         episode_minutes=episode_minutes, episode_tokens=episode_tokens, model=model, incumbent=incumbent,
@@ -2924,7 +3857,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          method_research=method_research, method_registry=method_registry,
                          stagnant_rounds=stagnant, dead_ends=failed,
                          local_selection=local_selection, stage_prefix=stage_tag.lstrip("-"),
-                         shared_judged=session_shared_judged, shared_evals=session_shared_evals)
+                         shared_judged=session_shared_judged, shared_evals=session_shared_evals,
+                         paradigm_switch_slots=paradigm_switch_slots, clean_slate_slots=clean_slate_slots,
+                         deadline_fn=deadline_fn)
     for candidate, base_lbl in seeded_bases.items():
         tools.bases[candidate] = base_lbl
         if candidate in seeded_scopes:
@@ -2936,7 +3871,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     agent = AgentSpec(model=settings.model, reasoning_effort=settings.reasoning_effort,
                       web_search=method_research != "supplied" and discovery is None,
                       subagent_depth=1, parallel_tool_calls=10)
-    follow_up = evolver_follow_up(deadline=deadline, minutes=settings.minutes, widest=evidence.get("widest"))
+    follow_up = evolver_follow_up(deadline=deadline, minutes=settings.minutes, widest=evidence.get("widest"),
+                                  deadline_fn=deadline_fn)
     session = None
     try:
         if discovery is not None:
