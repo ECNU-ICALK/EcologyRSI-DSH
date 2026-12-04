@@ -69,9 +69,12 @@ DRAIN_SECONDS = 10.0  # how long ``close`` waits for cut-off calls to finish and
 CONNECT_TIMEOUT = 15.0
 UPSTREAM_TIMEOUT = 75.0  # response headers, and the first byte (TTFB) from the provider, once connected
 STREAM_TIMEOUT = 45.0  # idle silence between chunks once the upstream response has started
-# hard wall-time cap for a single LLM call once it goes upstream (prevents slow trickle loops burning an episode);
-# the wait for an upstream slot (``_UpstreamLimiter``) does not count
+# hard wall-time cap for non-streaming calls or before active SSE token flow begins;
+# active SSE streams with healthy byte throughput may run up to ``STREAM_CALL_TIMEOUT``
 CALL_TIMEOUT = 180.0
+STREAM_CALL_TIMEOUT = 900.0
+MIN_STREAM_BYTES_PER_SEC = 16.0
+DNS_RETRY_SLEEP = 0.25
 IDLE_CONNECTION_TTL = 55.0  # reuse keep-alive sockets safely below common 60 s upstream idle timeouts
 MAX_IDLE_PER_UPSTREAM = 8
 UPSTREAM_MAX_INFLIGHT = max(2, int(os.environ.get("ECOGYM_UPSTREAM_MAX_INFLIGHT", "16") or "16"))
@@ -137,10 +140,15 @@ class _UpstreamLimiter:
                 if new_limit < self.limit:
                     self.limit = new_limit
                     self._last_adjust = ts
-            elif ok and n >= recover_min and rate < 0.05 and (ts - self._last_adjust) >= self._recover_cooldown:
-                if self.limit < self.max_inflight:
-                    self.limit += 1
-                    self._last_adjust = ts
+            elif (
+                ok
+                and n >= recover_min
+                and rate < 0.05
+                and (ts - self._last_adjust) >= self._recover_cooldown
+                and self.limit < self.max_inflight
+            ):
+                self.limit += 1
+                self._last_adjust = ts
             self._cond.notify_all()
 
 
@@ -493,7 +501,8 @@ class Gateway:
                  token_budget: int = 3_000_000, deadline: float | None = None, proxy: str | None = None,
                  routes: dict[str, tuple[str, str, dict[str, str]]] | None = None, chat: str | None = None,
                  upstream_timeout: float = UPSTREAM_TIMEOUT, stream_timeout: float = STREAM_TIMEOUT,
-                 connect_timeout: float = CONNECT_TIMEOUT, call_timeout: float = CALL_TIMEOUT) -> None:
+                 connect_timeout: float = CONNECT_TIMEOUT, call_timeout: float = CALL_TIMEOUT,
+                 stream_call_timeout: float = STREAM_CALL_TIMEOUT) -> None:
         self.token = token
         self.chat = chat
         self.search_enabled = True
@@ -510,6 +519,7 @@ class Gateway:
         self.stream_timeout = float(stream_timeout)
         self.connect_timeout = min(float(connect_timeout), self.upstream_timeout)
         self.call_timeout = float(call_timeout)
+        self.stream_call_timeout = float(stream_call_timeout)
         self.tokens = 0  # every token the provider reported
         self.metered = 0  # cost-weighted tokens, what the budget counts
         self.calls = 0
@@ -921,6 +931,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
             entry["queued_seconds"] = round(upstream_started - started, 3)
             connection: http.client.HTTPConnection | None = None
             reused = False
+            first_chunk_at: float | None = None
             last_chunk_at: float | None = None
             writing_downstream = False
             limiter_released = False
@@ -957,6 +968,16 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         connection.request(method, path, body=body or None, headers=headers)
                         response = connection.getresponse()
                         break
+                    except socket.gaierror:
+                        # Transient resolver hiccup on macOS/SystemConfiguration: retry once on a fresh socket.
+                        if not reused and attempt == 0 and not gateway._closed:
+                            with contextlib.suppress(Exception):
+                                connection.close()
+                            time.sleep(DNS_RETRY_SLEEP)
+                            connection = gateway.connection(upstream)
+                            entry["dns_retried"] = True
+                            continue
+                        raise
                     except _STALE_CONN_ERRORS:
                         # Keep-alive socket closed while idle: retry transparently once on a fresh connection.
                         if reused and attempt == 0 and not gateway._closed:
@@ -978,16 +999,21 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
                 writing_downstream = False
-                breaker = _RepetitionBreaker() if "event-stream" in content_type else None
+                is_active_sse = response.status == 200 and "event-stream" in content_type.lower()
+                breaker = _RepetitionBreaker() if "event-stream" in content_type.lower() else None
+                stream_bytes = 0
                 while True:
                     chunk = response.read1(65536)
                     if not chunk:
                         break
-                    if not captured:
-                        entry["first_byte_seconds"] = round(time.monotonic() - upstream_started, 3)
+                    now_mono = time.monotonic()
+                    if stream_bytes == 0:
+                        first_chunk_at = now_mono
+                        entry["first_byte_seconds"] = round(now_mono - upstream_started, 3)
                         if connection.sock is not None:
                             connection.sock.settimeout(gateway.stream_timeout)
-                    last_chunk_at = time.monotonic()
+                    stream_bytes += len(chunk)
+                    last_chunk_at = now_mono
                     if len(captured) < CAPTURE_LIMIT:
                         captured.extend(chunk[: CAPTURE_LIMIT - len(captured)])
                     if breaker is not None:
@@ -1017,8 +1043,22 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                                 connection = None
                                 break
                             raise _StreamAbortedError(loop_reason)
-                    if gateway.call_timeout > 0 and time.monotonic() - upstream_started > gateway.call_timeout:
-                        raise _StreamAbortedError(f"single LLM call exceeded {gateway.call_timeout:.0f}s")
+                    if gateway._closed or (gateway.deadline is not None and clock.now() > gateway.deadline):
+                        raise _StreamAbortedError("the session deadline has passed")
+                    elapsed = now_mono - upstream_started
+                    if is_active_sse and gateway.stream_call_timeout > 0 and elapsed > gateway.stream_call_timeout:
+                        raise _StreamAbortedError(
+                            f"single streaming LLM call exceeded {gateway.stream_call_timeout:.0f}s"
+                        )
+                    if gateway.call_timeout > 0 and elapsed > gateway.call_timeout:
+                        if not is_active_sse:
+                            raise _StreamAbortedError(f"single LLM call exceeded {gateway.call_timeout:.0f}s")
+                        stream_elapsed = (now_mono - first_chunk_at) if first_chunk_at is not None else elapsed
+                        if stream_elapsed >= 10.0 and (stream_bytes / stream_elapsed) < MIN_STREAM_BYTES_PER_SEC:
+                            raise _StreamAbortedError(
+                                f"slow trickle stream ({stream_bytes}B in {stream_elapsed:.0f}s "
+                                f"< {MIN_STREAM_BYTES_PER_SEC:g}B/s)"
+                            )
                     writing_downstream = True
                     self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
                     self.wfile.flush()
@@ -1044,6 +1084,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 entry["error"] = f"{type(error).__name__}: {error}"
                 deadline_hit = gateway.deadline is not None and clock.now() >= gateway.deadline
                 client_gone = isinstance(error, (BrokenPipeError, ConnectionResetError))
+                session_cut = isinstance(error, _StreamAbortedError) and deadline_hit
                 idle = round(time.monotonic() - last_chunk_at, 3) if last_chunk_at is not None else 0.0
                 active_client_abort = (
                     writing_downstream
@@ -1051,7 +1092,13 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     and "first_byte_seconds" in entry
                     and idle < 15.0
                 )
-                if gateway._closed or gateway._stopping or (client_gone and deadline_hit) or active_client_abort:
+                if (
+                    gateway._closed
+                    or gateway._stopping
+                    or (client_gone and deadline_hit)
+                    or session_cut
+                    or active_client_abort
+                ):
                     entry["aborted_by_close"] = True
                     if last_chunk_at is not None and idle >= 15.0:
                         entry["stream_idle_seconds"] = idle
@@ -1081,6 +1128,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-__all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX",
-           "SEARCH_PATH", "STREAM_TIMEOUT", "UPSTREAM_MAX_INFLIGHT", "UPSTREAM_MIN_INFLIGHT", "UPSTREAM_TIMEOUT",
-           "Gateway", "_UpstreamLimiter", "assemble", "metered_tokens", "tokens_of", "usage_of"]
+__all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP", "MIN_STREAM_BYTES_PER_SEC",
+           "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH", "STREAM_CALL_TIMEOUT", "STREAM_TIMEOUT",
+           "UPSTREAM_MAX_INFLIGHT", "UPSTREAM_MIN_INFLIGHT", "UPSTREAM_TIMEOUT", "Gateway", "_UpstreamLimiter",
+           "assemble", "metered_tokens", "tokens_of", "usage_of"]

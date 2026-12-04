@@ -39,7 +39,7 @@ import numpy as np
 from ..evaluation.harness import Bench, Evaluation
 from ..kernel import clock
 from ..kernel.canonical import digest as canonical_digest
-from ..kernel.fs import CopyError, copy_regular_tree
+from ..kernel.fs import CopyError, copy_regular_tree, hash_regular_tree
 from .classical import classical_reference_tool
 from .judge import JUDGE_PROTOCOL, PRE_LOCAL_STAGE, Limits, calibration_pre_stage, judge_program, judge_steady
 from .mcp import Tool, ToolError
@@ -261,6 +261,10 @@ def walk_forward_selection(
     return {**enriched, "passed": True, "reason": "passed"}
 
 
+def _skip_submission_file(name: str) -> bool:
+    return name.startswith((".", "_ecogym")) or name.endswith(".pyc") or name == "stderr.log"
+
+
 def snapshot(source: Path, target: Path) -> str:
     """Copy a submission directory without following links; return its content digest."""
 
@@ -275,9 +279,7 @@ def snapshot(source: Path, target: Path) -> str:
             max_files=MAX_FILES,
             max_bytes=MAX_BYTES,
             skip_dirs=SKIP,
-            skip_file=lambda name: (
-                name.startswith(".") or name.startswith("_ecogym") or name.endswith(".pyc") or name == "stderr.log"
-            ),
+            skip_file=_skip_submission_file,
             hash_header=b"ecogym.submission/1\n",
         )
     except CopyError as error:
@@ -298,6 +300,24 @@ def _summary(report: dict[str, Any]) -> dict[str, Any]:
         "errors": report["errors"][:3],
         "stderr_tail": report["stderr"][-1500:],
     }
+
+
+def submission_digest_of(source: Path) -> str | None:
+    """Compute the exact ``ecogym.submission/1`` content digest of ``source`` in memory without copying files."""
+
+    if source.is_symlink() or not source.is_dir() or not (source / "predictor.py").is_file():
+        return None
+    try:
+        return hash_regular_tree(
+            source,
+            max_files=MAX_FILES,
+            max_bytes=MAX_BYTES,
+            skip_dirs=SKIP,
+            skip_file=_skip_submission_file,
+            hash_header=b"ecogym.submission/1\n",
+        )
+    except (CopyError, OSError):
+        return None
 
 
 class StartCache:
@@ -347,6 +367,12 @@ class StartCache:
                 if _healthy(report):
                     self._entries[key] = entry
             return report, evaluation, entry
+
+    def peek_local(self, bench: Bench, program_digest: str, limits: Limits) -> dict[str, Any] | None:
+        key = self.key(bench, program_digest, limits)
+        with self._guard:
+            cached = self._entries.get(key)
+            return dict(cached) if cached is not None else None
 
     def get_pre(self, bench: Bench, program_digest: str, limits: Limits) -> tuple[bool, Evaluation | None]:
         key = self.key(bench, program_digest, limits)
@@ -482,15 +508,134 @@ _BASELINE_EVAL_SUBMIT = re.compile(
 )
 _CELL_ZERO_RULE = re.compile(
     r"(?:逐格置零|按格置零|把该格(?:修正|残差)?置零|单格(?:修正|残差)?置零"
-    r"|将负格(?:修正|残差)?置零|改为纯基线[（(]最稳[）)])",
+    r"|将负格(?:修正|残差)?置零|改为纯基线[（(]最稳[）)]"
+    r"|对该格(?:修正|残差)?乘\s*0\.[0-9]+.{0,12}(?:或)?置零"
+    r"|任一窗口(?:明显)?转负.{0,24}(?:置零|乘\s*0\.[0-9]+))",
     re.IGNORECASE,
 )
+_LEGACY_FIXED_MARGIN_RULE = re.compile(
+    r"只有本地(?:总分)?比(?:起始)?(?:模板|程序)高\s*(?:≥|>=|至少)?\s*0\.02\s*(?:才会被|才|方能)?(?:评分|计分|替换)",
+    re.IGNORECASE,
+)
+_WALK_FORWARD_HINTS = ("前滚", "双折", "walk_forward", "有效替换门槛", "自适应门槛", "剩余空间")
 _NEGATED_HINT = (
     "不再", "不是", "并非", "切勿", "不要", "禁止", "避免", "慎用", "切忌", "反模式", "误称", "旧规则", "过时",
 )
 _NO_START_GUARD = (
     "无起始模板", "没有起始程序", "没有有效起始", "起始程序缺失", "起始程序无效", "无有效起始", "without a starting",
 )
+
+
+def _ast_calls(node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call):
+            if isinstance(child.func, ast.Attribute):
+                names.add(child.func.attr)
+            elif isinstance(child.func, ast.Name):
+                names.add(child.func.id)
+    return names
+
+
+def template_structure_warnings(template_dir: Path, *, target_count: int = 0) -> list[str]:
+    """Static structural diagnostics for template bottlenecks: O(T^2) per-origin rebuilds, over-shrunk residuals,
+    and missing cross-target couplings on multi-target tasks."""
+
+    if not template_dir.is_dir():
+        return []
+    py_files = sorted(
+        p for p in template_dir.rglob("*.py")
+        if p.is_file() and not p.is_symlink() and "ecotk" not in p.relative_to(template_dir).parts
+    )
+    if not py_files:
+        return []
+
+    warnings: list[str] = []
+    shrink_low = False
+    has_multilayer_blend = False
+    skips_all_targets = 0
+    uses_other_targets = False
+
+    for path in py_files:
+        rel = path.relative_to(template_dir).as_posix()
+        try:
+            src = path.read_text(encoding="utf-8", errors="replace")[:300_000]
+            tree = ast.parse(src, filename=rel)
+        except (OSError, SyntaxError):
+            continue
+
+        # 1) Detect O(T^2) per-origin full-history matrix rebuild inside forecast / _one
+        funcs_by_name: dict[str, list[ast.FunctionDef]] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                funcs_by_name.setdefault(node.name, []).append(node)
+        matrix_builders = {
+            fname for fname, fnodes in funcs_by_name.items()
+            if fname in ("_build", "build_features")
+            or any("column_stack" in _ast_calls(fn) and "iloc" not in _ast_calls(fn) for fn in fnodes)
+        }
+        flagged_o_t2 = False
+        for entry_name in ("forecast", "_one"):
+            if flagged_o_t2 or not matrix_builders:
+                break
+            for entry_fn in funcs_by_name.get(entry_name, ()):
+                src_seg = ast.get_source_segment(src, entry_fn) or ""
+                # Check top-level statements of forecast/_one (outside conditional refit blocks) calling _build(hist)
+                unconditional_calls: set[str] = set()
+                for stmt in entry_fn.body:
+                    if isinstance(stmt, ast.If):
+                        continue
+                    unconditional_calls |= _ast_calls(stmt)
+                hit = matrix_builders & unconditional_calls
+                if hit and ("[-1:]" in src_seg or "[-1]" in src_seg) and "iloc[-" not in src_seg:
+                    warnings.append(
+                        f"性能瓶颈告警：`template/{rel}` 的 `{entry_name}()` 在每个预测起点无条件调用 "
+                        f"`{sorted(hit)[0]}()` 对全量历史重算完整特征矩阵后再取 `[-1:]`（整体复杂度 O(T²)，"
+                        "使隐藏期慢 15–30 倍并严重挤压 `screen_templates` 试错次数）；"
+                        "建议单步推理仅截取最大滞后所需的尾部窗口（如 `hist.iloc[-(max_lag + 8):]`）"
+                        "或编写 O(1) 单行特征提取。"
+                    )
+                    flagged_o_t2 = True
+                    break
+
+        # 2) Detect extreme nested residual shrinkage (e.g. PROFILE_SHRINK <= 0.25 + DIRECT_W / W_DIRECT)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+                value = node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                targets = [node.target]
+                value = node.value
+            else:
+                continue
+            for tgt in targets:
+                tname = tgt.id if isinstance(tgt, ast.Name) else ""
+                if tname == "PROFILE_SHRINK" and isinstance(value, ast.Constant):
+                    val = value.value
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and 0.0 < float(val) <= 0.25:
+                        shrink_low = True
+                if tname in ("DIRECT_W", "W_DIRECT"):
+                    has_multilayer_blend = True
+
+        # 3) Check whether multi-target predictors systematically exclude cross-target history
+        if ("in self.targets" in src or "not in self.targets" in src) and "_pick_exog" in src:
+            skips_all_targets += 1
+        if any(tok in src for tok in ("cross_target", "other_target", "vpd", "vapor_pressure", "dewpoint")):
+            uses_other_targets = True
+
+    if shrink_low and has_multilayer_blend:
+        warnings.append(
+            "结构衰减提醒：模板同时存在多层混合（`W_DIRECT`/`DIRECT_W`）与极低的 `PROFILE_SHRINK`（≤ 0.25），"
+            "导致 h>1 残差模型的输出实际有效权重不足 6%～10%，新增特征信号会被压制 90% 以上；"
+            "建议对新增特征使用独立成员或基于拟合期因果验证折自适应估计融合权重。"
+        )
+    if target_count >= 2 and skips_all_targets > 0 and not uses_other_targets:
+        warnings.append(
+            f"物理耦合盲区提醒：当前任务含 {target_count} 个耦合目标变量，但模板外生特征筛选排除了其余目标列"
+            "（`self.targets`）且未构造跨目标耦合项（如温湿度饱和水汽压差 VPD、温差与通风/CO₂ 协同变化），"
+            "建议在 h=6/24 引入因果跨目标滞后与物理耦合特征。"
+        )
+    return warnings
 
 
 def instruction_warnings(staging: Path, *, local_selection: str = DEFAULT_LOCAL_SELECTION) -> list[str]:
@@ -523,6 +668,17 @@ def instruction_warnings(staging: Path, *, local_selection: str = DEFAULT_LOCAL_
                 f"{rel} 含过时评分规则（误称“最后一次已接受提交才评分”）：当前运行使用 `{local_selection}`，"
                 "过门槛后自动取最优候选、未过门槛则沿用起始模板，请删除或更新该条说明以免误导智能体。"
             )
+        if (
+            local_selection == WALK_FORWARD_SELECTION
+            and not any(h in text for h in _WALK_FORWARD_HINTS)
+            and any(_LEGACY_FIXED_MARGIN_RULE.search(line) and not any(g in line for g in _NEGATED_HINT)
+                    for line in lines)
+        ):
+            warnings.append(
+                f"{rel} 仍写有旧版固定单窗 +0.02 门槛说明而未说明 `{local_selection}` 双折前滚与自适应门槛规则："
+                "建议同步当前规则（若从早期跨运行存档迁移模板，"
+                "请用 reset_candidate(..., scope=\"template\") 保留当前指令层）。"
+            )
         if any(
             _BASELINE_EVAL_SUBMIT.search(line)
             and not any(g in line for g in (*_NEGATED_HINT, *_NO_START_GUARD, "scored_now"))
@@ -548,6 +704,18 @@ def instruction_warnings(staging: Path, *, local_selection: str = DEFAULT_LOCAL_
         ):
             warnings.append(
                 f"{rel} 误称“未提交记为 0 分”：存在有效起始模板时未替换会沿用起始模板计分，请补充前提条件。"
+            )
+    backtest_py = staging / "template" / "ecotk" / "backtest.py"
+    if backtest_py.is_file() and not backtest_py.is_symlink():
+        try:
+            bt_src = backtest_py.read_text(encoding="utf-8", errors="replace")[:120_000]
+        except OSError:
+            bt_src = ""
+        if "def windows(" in bt_src and "local_fit_end" not in bt_src:
+            warnings.append(
+                "template/ecotk/backtest.py 的 windows() 未按 local_fit_end 做因果截断，"
+                "离线多窗回测会混入本地检验期目标值；"
+                "建议升级 backtest.py 或在迁移旧存档时使用 reset_candidate(..., scope=\"template\")。"
             )
     return warnings
 
@@ -1197,4 +1365,5 @@ __all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "HEADROOM_MARGIN_S
            "WALK_FORWARD_WINDOW_LOSS_CAP", "EpisodeTools", "StartCache", "builtin_submission_audit",
            "effective_replace_margin", "horizon_objectives", "instruction_warnings",
            "is_scalar_only_template_diff", "rolling_selection",
-           "run_audit_hook", "selection_rule_text", "snapshot", "starting_program", "walk_forward_selection"]
+           "run_audit_hook", "selection_rule_text", "snapshot", "starting_program",
+           "submission_digest_of", "template_structure_warnings", "walk_forward_selection"]

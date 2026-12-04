@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -282,6 +283,32 @@ PROBE_TOOL = {"type": "function", "function": {"name": "echo", "description": "R
                                                               "required": ["word"]}}}
 
 
+DNS_RETRY_SLEEP = 0.25
+
+
+def _is_dns_error(error: BaseException) -> bool:
+    if isinstance(error, socket.gaierror):
+        return True
+    return isinstance(error, urllib.error.URLError) and isinstance(error.reason, socket.gaierror)
+
+
+def _open_with_dns_retry(
+    opener: urllib.request.OpenerDirector,
+    request: urllib.request.Request,
+    *,
+    timeout: float,
+) -> Any:
+    """Open an upstream test request, retrying once on transient resolver ``gaierror`` blips."""
+
+    try:
+        return opener.open(request, timeout=timeout)
+    except (urllib.error.URLError, socket.gaierror) as error:
+        if not _is_dns_error(error):
+            raise
+        time.sleep(DNS_RETRY_SLEEP)
+        return opener.open(request, timeout=timeout)
+
+
 def _message(text: str) -> str:
     try:
         body = json.loads(text)
@@ -308,7 +335,7 @@ def probe(ref: str, *, timeout: float = 20.0) -> str:
     route, model = resolve(ref)
     request, opener = _test_request(route, model)
     try:
-        with opener.open(request, timeout=timeout):
+        with _open_with_dns_retry(opener, request, timeout=timeout):
             pass  # accepted: closing drops the rest of the stream
         return "ok"
     except urllib.error.HTTPError as error:
@@ -378,7 +405,7 @@ def answers(
     try:
         route, model = resolve(ref)
         request, opener = _test_request(route, model, context_chars=context_chars, max_tokens=max_tokens)
-        with opener.open(request, timeout=timeout) as response:
+        with _open_with_dns_retry(opener, request, timeout=timeout) as response:
             lines: list[bytes] = []
             seen, streamed, problem = 0, False, ""
             for raw in response:

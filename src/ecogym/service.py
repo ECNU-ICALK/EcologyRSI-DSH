@@ -101,13 +101,19 @@ def _float(value: Any) -> float:
     return out
 
 
+def _str_tuple(value: Any) -> tuple[str, ...]:
+    from .evolution.loop import parse_model_ring
+
+    return parse_model_ring(value)
+
+
 _HARNESS_REF = re.compile(r"^(?:seed|[0-9a-f]{4,64})$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]", "::1"})
 
 EVOLVE_FIELDS = {"harness": str, "generations": _int, "candidates": _int, "repeats": _int, "minutes": _float,
                  "tokens": _int, "model": str, "evolver_minutes": _float, "evolver_tokens": _int, "evolver_model": str,
-                 "concurrency": _int, "retries": _int, "outage_minutes": _float, "auto_resume": _flag,
-                 "check_adoptions": _flag, "method_research": str, "local_selection": str,
+                 "evolver_models": _str_tuple, "concurrency": _int, "retries": _int, "outage_minutes": _float,
+                 "auto_resume": _flag, "check_adoptions": _flag, "method_research": str, "local_selection": str,
                  "template_fast_track": _flag, "auto_fast_track": _flag, "early_prune": _flag,
                  "relay_stages": _int, "relay_batch": _int, "relay_candidates": _int}
 HARNESS_TEXT = ("instructions.md", "memory/lessons.md", "harness.toml")

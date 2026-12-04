@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
+
+from ..kernel.canonical import finite_float
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,10 +28,7 @@ class ArchivePoint:
     groups: dict[str, float]
     status: str
     parent: str
-
-
-def _finite(value: Any) -> float | None:
-    return float(value) if isinstance(value, (int, float)) and math.isfinite(value) else None
+    tasks: dict[str, float] = field(default_factory=dict)
 
 
 def extract_points(
@@ -56,19 +55,24 @@ def extract_points(
         decision = candidate.get("decision")
         if not isinstance(decision, dict) or candidate.get("missing"):
             continue
-        delta = _finite(decision.get("delta"))
+        delta = finite_float(decision.get("delta"))
         if delta is None:
             continue
         tasks = decision.get("tasks") or []
-        better = sum(1 for item in tasks if (_finite(item.get("delta")) or 0.0) > 0.0)
+        better = sum(1 for item in tasks if (finite_float(item.get("delta")) or 0.0) > 0.0)
         win_share = better / len(tasks) if tasks else 0.0
+        task_map: dict[str, float] = {}
+        for item in tasks:
+            if (isinstance(item, Mapping) and item.get("task")
+                    and (t_val := finite_float(item.get("delta"))) is not None):
+                task_map[str(item["task"])] = t_val
         horizons: dict[int, float] = {}
         for key, value in (decision.get("horizons") or {}).items():
-            if str(key).isdigit() and (val := _finite(value)) is not None:
+            if str(key).isdigit() and (val := finite_float(value)) is not None:
                 horizons[int(key)] = val
         groups: dict[str, float] = {}
         for key, entry in (decision.get("groups") or {}).items():
-            if isinstance(entry, dict) and (val := _finite(entry.get("delta"))) is not None:
+            if isinstance(entry, dict) and (val := finite_float(entry.get("delta"))) is not None:
                 groups[str(key)] = val
         points.append(
             ArchivePoint(
@@ -80,6 +84,7 @@ def extract_points(
                 groups=groups,
                 status=str(candidate.get("status") or ""),
                 parent=cand_parent,
+                tasks=task_map,
             )
         )
     return points
@@ -139,16 +144,17 @@ def crossover_pairs(
     points: Sequence[ArchivePoint],
     *,
     max_pairs: int = 3,
-    min_niche_advantage: float = 0.003,
+    min_niche_advantage: float = 0.001,
     max_overall_drop: float = -0.015,
 ) -> list[dict[str, Any]]:
-    """Suggest complementary parent pairs whose strengths lie on different horizons or task groups."""
+    """Suggest complementary parent pairs whose strengths lie on different horizons, groups, or tasks."""
 
     viable = [pt for pt in points if pt.delta > max_overall_drop]
     if len(viable) < 2:
         return []
     horizons = sorted({h for pt in viable for h in pt.horizons})
     groups = sorted({g for pt in viable for g in pt.groups})
+    tasks = sorted({t for pt in viable for t in pt.tasks})
     scored: list[tuple[float, dict[str, Any]]] = []
     for i in range(len(viable)):
         for j in range(i + 1, len(viable)):
@@ -173,6 +179,15 @@ def crossover_pairs(
                         a_wins.append((f"组 {g}", diff))
                     elif -diff >= min_niche_advantage:
                         b_wins.append((f"组 {g}", -diff))
+            if not (a_wins and b_wins):
+                task_thresh = max(0.0015, 1.5 * min_niche_advantage)
+                for t in tasks:
+                    if t in a.tasks and t in b.tasks:
+                        diff = a.tasks[t] - b.tasks[t]
+                        if diff >= task_thresh:
+                            a_wins.append((f"任务 {t}", diff))
+                        elif -diff >= task_thresh:
+                            b_wins.append((f"任务 {t}", -diff))
             if a_wins and b_wins:
                 best_a = max(a_wins, key=lambda item: item[1])
                 best_b = max(b_wins, key=lambda item: item[1])
@@ -230,12 +245,31 @@ def dgm_parent_weights(
     return ranked
 
 
+def select_stepping_stone_parent(
+    points: Sequence[ArchivePoint],
+    children_counts: Mapping[str, int] | None = None,
+    *,
+    min_delta: float = -0.0015,
+    min_win_share: float = 0.5,
+) -> dict[str, Any] | None:
+    """Pick the highest-priority stepping-stone parent for host-driven exploration slot initialization."""
+
+    eligible = [pt for pt in points if pt.delta >= min_delta and pt.win_share >= min_win_share]
+    if not eligible:
+        return None
+    positive = [pt for pt in eligible if pt.delta > 0.0]
+    ranked = dgm_parent_weights(positive or eligible, children_counts)
+    return ranked[0] if ranked else None
+
+
 def operator_schedule_section(
     names: Sequence[str],
     *,
     points: Sequence[ArchivePoint] = (),
     children_counts: Mapping[str, int] | None = None,
     pairs: Sequence[Mapping[str, Any]] = (),
+    seeded_bases: Mapping[str, str] | None = None,
+    has_crossover_brief: bool = False,
 ) -> str:
     """Explicit orthogonal mutation roles across parallel candidate slots in one generation."""
 
@@ -244,23 +278,45 @@ def operator_schedule_section(
     dgm = dgm_parent_weights(points, children_counts)
     unexplored = next((item for item in dgm if item["children"] == 0), dgm[0] if dgm else None)
     top_pair = pairs[0] if pairs else None
+    seeded_b = (seeded_bases or {}).get(names[1])
+    brief_ref = (
+        "（互补版本相对在任的完整代码 Diff 已生成于 `evidence/crossover_brief.md`，可直接对照合并）"
+        if has_crossover_brief
+        else ""
+    )
     lines = ["", "### 本代多候选正交分工建议（Operator Schedule）", ""]
     lines.append(
         f"- **候选 `{names[0]}`（定向开发 / Exploit）**：基于当前起点，优先针对 `evidence/triage.md` 排在首位的"
-        "单点病灶做精准修复或单一机制升级，严格保留在任版本已验证有效的核心机制。"
+        "单点病灶（性能瓶颈、残差薄弱工况或最弱时距）做精准修复，严格保留在任版本已验证有效的核心机制。"
     )
-    if top_pair:
+    if seeded_b:
+        prefix = f"宿主已将 `candidates/{names[1]}/` 直接初始化为踏脚石 `{seeded_b}` 的基础版本："
+        if top_pair:
+            explore_hint = (
+                f"{prefix}请在此基础上吸收帕累托互补搭档 `{top_pair['a']}`（强于 {top_pair['a_strength']}）× "
+                f"`{top_pair['b']}`（强于 {top_pair['b_strength']}）的正交结构{brief_ref}，切勿原样未改直接提交。"
+            )
+        else:
+            explore_hint = (
+                f"{prefix}请在其正增益机制之上叠加新的正交物理特征（如跨目标耦合/周相位/目标时刻廓线）或异构模型族{brief_ref}，"
+                "切勿原样未改直接提交。"
+            )
+    elif top_pair:
         explore_hint = (
             f"优先尝试帕累托交叉重组 `{top_pair['a']}`（强于 {top_pair['a_strength']}）× "
-            f"`{top_pair['b']}`（强于 {top_pair['b_strength']}），抽取两者互补结构合并。"
+            f"`{top_pair['b']}`（强于 {top_pair['b_strength']}），抽取两者互补结构合并{brief_ref}。"
         )
     elif unexplored:
         explore_hint = (
             f"优先从高权未充分探索的踏脚石 `{unexplored['label']}`（Δ {unexplored['delta']:+.4f}，"
-            f"衍生 {unexplored['children']} 次）出发（`reset_candidate`），尝试不同模型族、分时距架构或特征范式。"
+            f"衍生 {unexplored['children']} 次）出发（`reset_candidate`），"
+            f"尝试不同模型族、分时距架构或特征范式{brief_ref}。"
         )
     else:
-        explore_hint = "尝试与第一个候选明显不同的结构性方案（不同模型族、分时距建模或新特征来源），避免只改同类超参。"
+        explore_hint = (
+            "尝试与第一个候选明显不同的结构性方案（不同模型族、跨目标耦合建模或新特征来源），"
+            "避免只改同类超参。"
+        )
     lines.append(f"- **候选 `{names[1]}`（结构探索 / Explore or Crossover）**：{explore_hint}")
     for extra in names[2:]:
         lines.append(
@@ -326,4 +382,5 @@ __all__ = [
     "operator_schedule_section",
     "pareto_front",
     "render_pareto_section",
+    "select_stepping_stone_parent",
 ]

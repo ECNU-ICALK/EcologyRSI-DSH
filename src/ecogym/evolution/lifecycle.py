@@ -10,7 +10,7 @@ import socket
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 from ..episodes import providers
 from ..episodes.agent import Cancelled
 from ..harness import HarnessError, resolve
-from ..kernel.ledger import Ledger
+from ..kernel.ledger import Event, Ledger
 from .fold import all_round_episodes, evolver_sessions, fold, spending
 
 if TYPE_CHECKING:
@@ -150,7 +150,8 @@ def run_models(config: EvolveConfig, seed: str) -> list[str]:
     if not agents:
         with contextlib.suppress(HarnessError, OSError, ValueError):
             agents = resolve(seed).agent.model
-    return [key for key in dict.fromkeys(model_key(ref) for ref in (agents, config.evolver_model)) if key]
+    all_refs = (agents, config.evolver_model, *getattr(config, "evolver_models", ()))
+    return [key for key in dict.fromkeys(model_key(ref) for ref in all_refs) if key]
 
 
 def _pid_alive(pid: int) -> bool:
@@ -222,14 +223,66 @@ def claim_resume(ledger_path: Path, run_id: str, *, by: str, why: str | None = N
     return view
 
 
+def run_durations(
+    view: dict[str, Any],
+    events: Sequence[Event],
+    *,
+    current_seconds: float | None = None,
+) -> dict[str, float]:
+    """Cumulative active execution seconds across resumed segments, plus end-to-end wall-clock seconds."""
+
+    prior_active = 0.0
+    seg_start: float | None = None
+    last_active_ts: float | None = None
+    for event in events:
+        ts = datetime.fromisoformat(event.at).timestamp()
+        if event.kind == "evolve_started":
+            seg_start = ts
+            last_active_ts = ts
+            continue
+        if event.kind == "evolve_resumed":
+            if seg_start is not None and last_active_ts is not None:
+                prior_active += max(0.0, last_active_ts - seg_start)
+            seg_start = ts
+            last_active_ts = ts
+            continue
+        if event.kind == "round_started" and seg_start is None:
+            seg_start = ts
+            last_active_ts = ts
+            continue
+        if seg_start is not None:
+            last_active_ts = ts
+        if event.kind in ("evolve_failed", "evolve_finished") and seg_start is not None:
+            prior_active += max(0.0, ts - seg_start)
+            seg_start = None
+
+    if current_seconds is not None:
+        active = round(prior_active + max(0.0, float(current_seconds)), 1)
+    else:
+        if seg_start is not None and last_active_ts is not None:
+            prior_active += max(0.0, last_active_ts - seg_start)
+        active = round(prior_active, 1)
+
+    started_ts = datetime.fromisoformat(view["started_at"]).timestamp()
+    end_ts = datetime.fromisoformat(events[-1].at).timestamp() if events else started_ts
+    if current_seconds is not None and seg_start is not None:
+        end_ts = max(end_ts, seg_start + max(0.0, float(current_seconds)))
+    wall = round(max(active, end_ts - started_ts), 1)
+    return {"seconds": active, "wall_seconds": wall}
+
+
 def result_of(view: dict[str, Any], spent: dict[str, Any] | None = None) -> dict[str, Any]:
     """The body of ``evolve_finished`` without its timing: the final version and what the run spent."""
 
     episodes = all_round_episodes(view)
+    agent_episodes = [item for item in episodes if not item.get("fast_track")]
+    fast_evaluations = [item for item in episodes if item.get("fast_track")]
     evolvers = evolver_sessions(view)
     body = {
         "seed": view["seed"]["digest"], "final": view["incumbent"], "adoptions": len(view["adoptions"]),
-        "rounds": sum(1 for round_ in view["rounds"] if round_["finished"]), "episodes": len(episodes),
+        "rounds": sum(1 for round_ in view["rounds"] if round_["finished"]),
+        "episodes": len(agent_episodes),
+        "fast_evaluations": len(fast_evaluations),
         "tokens": sum(item.get("tokens") or 0 for item in [*episodes, *evolvers]),
         "metered_tokens": sum(item.get("metered_tokens") or 0 for item in [*episodes, *evolvers]),
     }
@@ -261,7 +314,7 @@ def finish_run(ledger_path: Path, run_id: str, *, force: bool = False) -> dict[s
         finished = [round_["generation"] for round_ in view["rounds"] if round_["finished"]]
         if not finished:
             raise ValueError(f"{run_id} has no finished round: it has nothing to verify")
-        body = {**result_of(view, spent_by(ledger, view)), "ended_early": True,
+        body = {**result_of(view, spent_by(ledger, view)), **run_durations(view, events), "ended_early": True,
                 "planned_generations": view["config"]["generations"], "last_generation": max(finished),
                 "was": view["status"]}
         ledger.append(run_id, "evolve_finished", body, after=events[-1].seq)
@@ -282,6 +335,7 @@ __all__ = [
     "model_key",
     "owner",
     "result_of",
+    "run_durations",
     "run_models",
     "spent_by",
     "stale",

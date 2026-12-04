@@ -41,7 +41,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
 import os
 import sys
 import time
@@ -57,7 +56,7 @@ from .data.catalog import data_root, dataset_specs
 from .domains import load_domains
 from .evaluation.gates import objective_interval
 from .evaluation.harness import Bench
-from .kernel.canonical import jsonable
+from .kernel.canonical import finite_float, is_finite, jsonable
 from .kernel.ledger import Ledger
 from .report import render_run
 from .solvers.base import Genome, solver_specs
@@ -201,9 +200,8 @@ def _run_view(ledger: Ledger, run_id: str) -> dict[str, Any]:
 
 
 def _fmt_score(value: Any) -> str:
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
-        return f"{float(value):+.4f}"
-    return "–"
+    score = finite_float(value)
+    return f"{score:+.4f}" if score is not None else "–"
 
 
 def cmd_runs(args: argparse.Namespace) -> int:
@@ -622,7 +620,8 @@ def _progress(kind: str, body: dict[str, Any]) -> None:
     elif kind == "evolver_finished":
         found = ", ".join(f"{item['name']}={item['status']}" for item in body.get("candidates", []))
         stage = f" [relay {body['relay_stage']}]" if body.get("relay_stage") is not None else ""
-        print(f"{stamp}   evolver{stage} {body.get('status')} in {body.get('seconds', 0):.0f} s: "
+        model = f" ({body['model']})" if body.get("model") else ""
+        print(f"{stamp}   evolver{stage}{model} {body.get('status')} in {body.get('seconds', 0):.0f} s: "
               f"{found or body.get('error')}", flush=True)
     elif kind == "relay_stage_planned":
         names = ", ".join(item["name"] for item in body.get("candidates", [])) or "none"
@@ -683,6 +682,7 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
                               candidates=args.candidates, repeats=repeats, minutes=args.minutes,
                               tokens=args.tokens, model=args.model, evolver_minutes=args.evolver_minutes,
                               evolver_tokens=args.evolver_tokens, evolver_model=args.evolver_model,
+                              evolver_models=getattr(args, "evolver_models", ""),
                               concurrency=args.concurrency, retries=args.retries,
                               outage_minutes=args.outage_minutes, auto_resume=args.auto_resume,
                               check_adoptions=args.check_adoptions, method_research=args.method_research,
@@ -722,8 +722,9 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
     if args.json:
         _print_json({"run_id": run_id, **result})
         return 0
+    fast_note = f", {result['fast_evaluations']} fast-track evals" if result.get("fast_evaluations") else ""
     print(f"\n{run_id} finished: seed {result['seed'][:12]} -> final {result['final'][:12]}, "
-          f"{result['adoptions']} adoption(s), {result['episodes']} episodes compared "
+          f"{result['adoptions']} adoption(s), {result['episodes']} episodes compared{fast_note} "
           f"({result.get('attempts', result['episodes'])} started), {result['tokens']:,} tokens spent")
     print(f"next: ecogym evolve verify {run_id} --holdout")
     return 0
@@ -751,7 +752,8 @@ def cmd_evolve_list(args: argparse.Namespace) -> int:
         _print_json(runs)
         return 0
     rows = [[item["run_id"], item["started_at"][:16].replace("T", " "), item["suite"]["id"], item["status"],
-             f"{item['rounds_finished']}/{item['generations']}", item["adoptions"], item["episodes"],
+             f"{item['rounds_finished']}/{item['generations']}", item["adoptions"],
+             f"{item['episodes']}+{item['fast_evaluations']}ft" if item.get("fast_evaluations") else item["episodes"],
              f"{item['seed']['digest'][:12]} -> {item['incumbent'][:12]}",
              ", ".join((["holdout"] if item["verified"]["holdout"] else []) + item["verified"]["sealed"]),
              item["label"]] for item in runs]
@@ -778,10 +780,9 @@ def cmd_evolve_show(args: argparse.Namespace) -> int:
         for entry in round_["episodes"]:
             if (entry.get("status") in SCORED_STATUSES
                     and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
-                    and isinstance(entry.get("score"), (int, float))
-                    and math.isfinite(float(entry["score"]))):
+                    and (score := finite_float(entry.get("score"))) is not None):
                 key = "incumbent" if entry["role"] == "incumbent" else f"candidate {entry['candidate']}"
-                scores.setdefault(key, []).append(float(entry["score"]))
+                scores.setdefault(key, []).append(score)
         means = ", ".join(f"{key} {sum(values) / len(values):+.4f} ({len(values)})" for key, values in scores.items())
         print(f"\nround {round_['generation']}  {round_.get('outcome') or 'unfinished'}  episodes: {means or '–'}")
         for st in round_.get("relay_stages") or []:
@@ -858,7 +859,7 @@ def cmd_evolve_verify(args: argparse.Namespace) -> int:
             f"{task} {_fmt_score(item['score'])}" for task, item in items.items()
             if (not args.holdout or item.get("status") in SCORED_STATUSES)
             and score_usable(item.get("score_status"), item.get("score_rejudged"))
-            and isinstance(item.get("score"), (int, float)) and math.isfinite(float(item["score"]))
+            and is_finite(item.get("score"))
         )
         mean = body["means"].get(label)
         print(f"  {label} {version['digest'][:12]}: mean {_fmt_score(mean)}; {cells}")
@@ -1090,6 +1091,8 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
     start.add_argument("--evolver-minutes", type=float, default=30.0)
     start.add_argument("--evolver-tokens", type=int, default=4_000_000)
     start.add_argument("--evolver-model", default="deepseek-v4-pro", help="the evolver's model, <provider>/<model>")
+    start.add_argument("--evolver-models", default="",
+                       help="optional comma-separated rotation ring of proposer models across generations/stages")
     start.add_argument("--method-research", choices=("internal", "supplied", "autonomous"), default="autonomous",
                        help="investigate external methods, use supplied methods, or use internal evidence")
     start.add_argument("--method-registry", help="host-approved method directory (or ECOGYM_METHOD_REGISTRY)")

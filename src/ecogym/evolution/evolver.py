@@ -54,12 +54,14 @@ import shutil
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+import numpy as np
 
 from ..episodes import providers
 from ..episodes.agent import AgentCrashed, AgentSpec, Cancelled, make_gateway, run_agent
@@ -75,6 +77,7 @@ from ..episodes.tools import (
     is_scalar_only_template_diff,
     run_audit_hook,
     selection_rule_text,
+    template_structure_warnings,
 )
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
 from ..evaluation.harness import Bench
@@ -92,17 +95,24 @@ from ..harness import (
     resolve,
     store,
     term_problems,
+    write_meta,
 )
 from ..kernel import clock
+from ..kernel.canonical import finite_float
 from ..kernel.fs import CopyError, copy_regular_tree
 from ..kernel.ledger import Ledger
 from ..task.spec import TaskSpec, base_id
 from ..task.suite import SuiteSpec
-from .discovery import discover_methods, include_discovery, method_guidance, should_discover_methods
+from .discovery import discover_methods, include_discovery, method_guidance, method_source, should_discover_methods
 from .ensemble import ensemble_scores
 from .evidence import related_runs, same_tasks, version_label, write_evidence
-from .methods import MethodError, canonical_source
-from .pareto import crossover_pairs, extract_points, operator_schedule_section, render_pareto_section
+from .pareto import (
+    crossover_pairs,
+    extract_points,
+    operator_schedule_section,
+    render_pareto_section,
+    select_stepping_stone_parent,
+)
 
 if TYPE_CHECKING:
     from .methods import MethodRegistry
@@ -127,8 +137,25 @@ METHOD_RESEARCH_MODES = ("internal", "supplied", "autonomous")
 METHOD_RESEARCH_MARKER = "\n<!-- ecogym-method-research -->\n"
 METHOD_RECORD_LIMIT = 12
 METHOD_DECISIONS = ("direct", "adapt", "skip")
+MAX_SHARED_JUDGED = 256  # bounded in-memory cap for cross-generation local template smoke cache
 PROMPT = ("请先阅读当前目录下的 EVOLVE.md 和 AGENTS.md，然后评审 evidence/ 中的证据，"
           "在 candidates/ 下完成各个候选 Harness，写好 proposals/，并用 check_candidate 逐个检查通过。")
+
+
+def smoke_cache_key(
+    stage: str,
+    template_id: str,
+    bench_digests: tuple[str, ...],
+    limits: Limits,
+) -> tuple[Any, ...]:
+    """Canonical cache key for ``shared_judged`` including judge limits so mismatched limits never collide."""
+
+    return (
+        stage,
+        template_id,
+        bench_digests,
+        (limits.fit_seconds, limits.forecast_seconds, limits.total_seconds, limits.max_error_share),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,13 +202,6 @@ def _read_text(path: Path, limit: int) -> str:
         return stream.read(limit).decode("utf-8", "replace")
 
 
-def _method_source(value: str) -> str:
-    try:
-        return canonical_source(value)
-    except MethodError as error:
-        raise ToolError(str(error)) from None
-
-
 def _publish_adapter(root: Path, adapter: Path, variant: str) -> None:
     """Publish the verified source in a new variant, without following workspace links."""
 
@@ -225,12 +245,69 @@ def _compared(view: dict[str, Any], *, finished_only: bool = False) -> list[tupl
             and not str(candidate["decision"].get("reason", "")).startswith("missing_tasks")]
 
 
+def _relay_compared_map(views: Sequence[dict[str, Any]], *, current: str) -> dict[str, dict[str, Any]]:
+    """Synthesize decision-compatible records for positive intra-generation relay candidates not promoted to final."""
+
+    found: dict[str, dict[str, Any]] = {}
+    for other in views:
+        rid = str(other.get("run_id") or "")
+        for round_ in other.get("rounds") or ():
+            if not round_.get("finished"):
+                continue
+            promoted = {c.get("digest") for c in (round_.get("candidates") or ()) if c.get("digest")}
+            parent = str(round_.get("incumbent") or "")
+            for st in round_.get("relay_stages") or ():
+                rankings = {str(r.get("name") or ""): r for r in (st.get("ranking") or ()) if isinstance(r, Mapping)}
+                for cand in st.get("candidates") or ():
+                    if cand.get("carried_leader") or not cand.get("digest") or cand["digest"] in promoted:
+                        continue
+                    rk = rankings.get(str(cand.get("name") or "")) or {}
+                    mean_d = finite_float(rk.get("mean_delta"))
+                    if mean_d is None or mean_d <= 0.0:
+                        continue
+                    raw_lbl = str(cand.get("label") or f"g{round_['generation']}{cand['name']}")
+                    label = raw_lbl if rid == current else f"{rid.partition(':')[2][:6]}-{raw_lbl}"
+                    t_list = [
+                        {"task": td["task"], "delta": td_val}
+                        for td in (rk.get("task_deltas") or ())
+                        if isinstance(td, Mapping) and td.get("task")
+                        and (td_val := finite_float(td.get("delta"))) is not None
+                    ]
+                    found[label] = {
+                        **cand,
+                        "parent": parent,
+                        "status": "relay_screened",
+                        "decision": {
+                            "adopted": False,
+                            "reason": "relay_stage_screened",
+                            "delta": mean_d,
+                            "tasks": t_list,
+                            "horizons": {},
+                            "groups": {},
+                        },
+                    }
+    return found
+
+
+def _combined_by_label(
+    view: dict[str, Any], prior: Sequence[dict[str, Any]] = ()
+) -> dict[str, dict[str, Any]]:
+    cur_id = str(view.get("run_id") or "")
+    by_label = _relay_compared_map((*prior, view), current=cur_id)
+    for other in (*prior, view):
+        other_id = str(other.get("run_id") or "")
+        for round_, cand in _compared(other):
+            lbl = version_label(other_id, round_["generation"], cand["name"], current=cur_id)
+            by_label[lbl] = cand
+    return by_label
+
+
 def archive_versions(view: dict[str, Any], incumbent: Harness,
                      prior: Sequence[dict[str, Any]] = ()) -> dict[str, Harness]:
     """Earlier versions a candidate may start from, keyed by label: every stored candidate this run compared
-    (``g2b``, newest first), then those of ``prior`` runs on the same training tasks (``35ad33-g1b``: first the
-    ones compared with this run's incumbent, by their gain), then the seed. The incumbent is left out
-    (``work/incumbent`` holds it), and so is any version already listed under another label."""
+    (``g2b``, newest first), positive relay-screened stepping stones of this run, then those of ``prior`` runs on
+    the same training tasks (``35ad33-g1b``: first the ones compared with this run's incumbent, by their gain),
+    then the seed. The incumbent is left out (``work/incumbent`` holds it), and so is any version already listed."""
 
     found: dict[str, Harness] = {}
 
@@ -241,9 +318,15 @@ def archive_versions(view: dict[str, Any], incumbent: Harness,
             with contextlib.suppress(HarnessError):  # not in this machine's store: listed, not copied
                 found[label] = resolve(digest)
 
+    cur_id = str(view.get("run_id") or "")
     for round_, candidate in reversed(_compared(view)):
-        add(version_label(view["run_id"], round_["generation"], candidate["name"], current=view["run_id"]),
+        add(version_label(cur_id, round_["generation"], candidate["name"], current=cur_id),
             candidate.get("digest"))
+    own_relay = _relay_compared_map((view,), current=cur_id)
+    for r_label, r_cand in sorted(
+        own_relay.items(), key=lambda kv: -float((kv[1].get("decision") or {}).get("delta") or 0.0)
+    ):
+        add(r_label, r_cand.get("digest"))
     earlier = [(other, round_, candidate) for other in prior for round_, candidate in _compared(other)]
     earlier.sort(key=lambda item: (item[2].get("parent") != incumbent.digest, -(item[2]["decision"].get("delta") or 0)))
     for other, round_, candidate in earlier:
@@ -348,24 +431,93 @@ def patch_lines(changes: Sequence[Mapping[str, Any]]) -> set[str]:
     return found
 
 
+MECHANISM_CLUSTERS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    (
+        "online_ema_bias",
+        "在线 EMA/递推偏差漂移修正",
+        re.compile(
+            r"(?<![A-Za-z0-9])(ema_bias|bias_ema|online_bias|ewma|kalman_bias|drift_ema)|在线偏差|递推偏差",
+            re.I,
+        ),
+    ),
+    (
+        "horizon_scalar_reweight",
+        "分时距融合/收缩标量微调",
+        re.compile(r"(?<![A-Za-z0-9])(direct_w|w_direct|profile_shrink|blend_w|horizon_weight|shrink_factor)", re.I),
+    ),
+    (
+        "profile_median_swap",
+        "日廓线均值替换中位数/分位数",
+        re.compile(r"(?<![A-Za-z0-9])(nanmedian|nanpercentile|median_profile|trimmed_mean)|中位数廓线", re.I),
+    ),
+    (
+        "exog_corr_rerank",
+        "外生变量相关性重排/截断",
+        re.compile(r"(?<![A-Za-z0-9])(corrcoef|spearman|top_k_exog|exog_rank|select_exog)|相关性排序", re.I),
+    ),
+    (
+        "cell_zero_gate",
+        "单窗弱格逐格置零门控",
+        re.compile(r"(?<![A-Za-z0-9])(zero_cell|disable_cell|cell_gate|mute_cell)|逐格置零|屏蔽弱格", re.I),
+    ),
+)
+
+
+def classify_mechanisms(lines: Iterable[str], summary: str = "") -> set[str]:
+    """Map added patch lines (and optional summary text) onto recurring failed mechanism clusters."""
+
+    blob = "\n".join(line.partition(":")[2] or line for line in lines)
+    if summary:
+        blob = f"{summary}\n{blob}"
+    if not blob.strip():
+        return set()
+    return {cid for cid, _label, pattern in MECHANISM_CLUSTERS if pattern.search(blob)}
+
+
+def saturated_mechanisms(
+    failed: Sequence[Mapping[str, Any]], *, min_count: int = 2
+) -> dict[str, tuple[str, list[str]]]:
+    """Return ``{cluster_id: (human_label, [version_labels...])}`` for mechanisms failing >= ``min_count`` times."""
+
+    buckets: dict[str, list[str]] = {}
+    labels_map = {cid: label for cid, label, _ in MECHANISM_CLUSTERS}
+    for item in failed:
+        mechs = item.get("mechanisms")
+        if mechs is None:
+            mechs = classify_mechanisms(item.get("lines") or (), str(item.get("summary") or ""))
+        for cid in mechs:
+            buckets.setdefault(cid, []).append(str(item.get("label") or "?"))
+    return {
+        cid: (labels_map.get(cid, cid), list(dict.fromkeys(vers)))
+        for cid, vers in buckets.items()
+        if len(set(vers)) >= min_count
+    }
+
+
 def dead_ends(views: Sequence[dict[str, Any]], min_delta: float, *, current: str) -> list[dict[str, Any]]:
     """Candidates of these runs compared on all their training tasks that did not pass and gained less than
-    ``min_delta``, with their added lines (``patch_lines``). A new candidate repeating most of one is warned
-    (``EvolverTools.dead_end_warnings``): in the 2026-11-30 review of 200 examples, evolvers proposed the same
-    directions again across runs (exogenous-column ranking, global profile weights, online bias correction) and
-    they failed again."""
+    ``min_delta``, with their added lines (``patch_lines``) and classified mechanism clusters. A new candidate
+    repeating most of one is warned (``EvolverTools.dead_end_warnings``): in the 2026-11-30 review of 200 examples,
+    evolvers proposed the same directions again across runs (exogenous-column ranking, global profile weights,
+    online bias correction) and they failed again."""
 
     found = []
     for view in views:
         for round_, candidate in _compared(view, finished_only=True):
             decision = candidate["decision"]
-            delta = decision.get("delta")
-            if decision.get("adopted") or not isinstance(delta, (int, float)) or delta >= min_delta:
+            delta = finite_float(decision.get("delta"))
+            if decision.get("adopted") or delta is None or delta >= min_delta:
                 continue
             if lines := patch_lines(candidate.get("changes") or ()):
-                found.append({"label": version_label(view["run_id"], round_["generation"], candidate["name"],
-                                                     current=current),
-                              "delta": float(delta), "reason": str(decision.get("reason") or ""), "lines": lines})
+                summary = str(candidate.get("summary") or "")
+                found.append({
+                    "label": version_label(view["run_id"], round_["generation"], candidate["name"], current=current),
+                    "delta": delta,
+                    "reason": str(decision.get("reason") or ""),
+                    "lines": lines,
+                    "summary": summary,
+                    "mechanisms": sorted(classify_mechanisms(lines, summary)),
+                })
     return found
 
 
@@ -536,15 +688,14 @@ def archive_readme(view: dict[str, Any], archived: dict[str, Harness], prior: Se
              "标 ◇ 的版本虽然总分未通过，但在最远预报时距上明显优于当时在任版本且总分未明显退化，"
              "适合抽取其长时距结构与当前版本组合。", "",
              "| 目录 | 摘要 | 当时的结果 | 好于当时在任的任务 | 当时的在任 |", "|---|---|---|---|---|"]
-    by_label = {version_label(other["run_id"], round_["generation"], candidate["name"], current=view["run_id"]):
-                candidate for other in (*prior, view) for round_, candidate in _compared(other)}
+    by_label = _combined_by_label(view, prior)
     for label, harness in archived.items():
         candidate = by_label.get(label) or {}
         decision = candidate.get("decision") or {}
         tasks = decision.get("tasks") or []
         everywhere = bool(tasks) and not candidate.get("missing") and all((item.get("delta") or 0) > 0
                                                                           for item in tasks)
-        stack = everywhere and candidate.get("status") not in ("adopted", "passed")
+        stack = everywhere and candidate.get("status") not in ("adopted", "passed", "relay_screened")
         horizons = decision.get("horizons") or {}
         parsed_h = sorted((int(k), float(v)) for k, v in horizons.items() if str(k).isdigit()
                           and isinstance(v, (int, float)))
@@ -570,6 +721,125 @@ def archive_readme(view: dict[str, Any], archived: dict[str, Harness], prior: Se
     return "\n".join(lines) + "\n" + pareto_md
 
 
+def _forecast_digest(evaluation: Any) -> str | None:
+    """Canonical rounded forecast fingerprint on a local check so silent no-op edits are caught."""
+
+    predicted = getattr(evaluation, "predicted", None)
+    if predicted is None:
+        return None
+    arr = np.round(np.array(predicted, dtype="<f8", copy=True, order="C"), 8)
+    arr[np.isnan(arr)] = np.nan
+    arr[arr == 0] = 0.0
+    return hashlib.sha256(arr.tobytes()).hexdigest()
+
+
+def _template_signature(
+    reports: Mapping[str, Mapping[str, Any]] | None,
+    task_ids: Sequence[str],
+) -> tuple[str, ...] | None:
+    if not reports or not task_ids:
+        return None
+    digests: list[str] = []
+    for tid in task_ids:
+        item = reports.get(tid) or {}
+        fd = item.get("forecast_digest")
+        if item.get("status") != "ok" or not isinstance(fd, str) or not fd:
+            return None
+        digests.append(fd)
+    return tuple(digests)
+
+
+_PLACEHOLDER_MARKER = "（宿主生成的占位提案：评审没有写提案）"
+
+
+def _synthesize_summary(
+    proposal: str,
+    changes: Sequence[Mapping[str, Any]],
+    *,
+    forbidden: Sequence[str] = (),
+    ref_summaries: Iterable[str] = (),
+) -> str:
+    """Synthesize a concise harness summary when the evolver forgot to update harness.toml summary."""
+
+    forb_lower = tuple(term.lower() for term in forbidden if term)
+    stale_set = {s.strip() for s in ref_summaries if s and s.strip()}
+
+    def _usable(text: str) -> bool:
+        if not text or text in stale_set:
+            return False
+        low = text.lower()
+        return not any(term in low for term in forb_lower)
+
+    raw_proposal = proposal or ""
+    if _PLACEHOLDER_MARKER not in raw_proposal:
+        lines = [line.strip() for line in raw_proposal.splitlines()]
+        in_what = False
+        for line in lines:
+            if line.startswith("## "):
+                in_what = "改了什么" in line
+                continue
+            if not in_what or not line or line.startswith("#"):
+                continue
+            cleaned = re.sub(r"^[-*0-9.)\s]+", "", line).strip()
+            if cleaned.startswith("摘要："):
+                cleaned = cleaned.removeprefix("摘要：").strip()
+            if len(cleaned) >= 12 and "没有摘要" not in cleaned and "评审没有写" not in cleaned and _usable(cleaned):
+                return cleaned[:240]
+        for line in lines:
+            if not line or line.startswith("#"):
+                continue
+            cleaned = re.sub(r"^[-*0-9.)\s]+", "", line).strip()
+            if cleaned.startswith("摘要："):
+                cleaned = cleaned.removeprefix("摘要：").strip()
+            if len(cleaned) >= 16 and "评审没有写" not in cleaned and _usable(cleaned):
+                return cleaned[:240]
+    paths = [
+        str(item.get("path") or "")
+        for item in changes
+        if item.get("path") and item.get("path") != "harness.toml"
+    ]
+    if paths:
+        shown = "、".join(paths[:4]) + (" 等" if len(paths) > 4 else "")
+        return f"自动更新摘要：修改 {shown}"[:240]
+    return ""
+
+
+_STALE_SUMMARY_WARN = (
+    "harness.toml 的 summary 仍与起点版本相同，未反映本候选的实际改动；"
+    "请更新 summary（会话结束仍未更新时，宿主将按提案自动生成摘要）。"
+)
+
+
+def _remove_path(target: Path) -> None:
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif target.exists():
+        shutil.rmtree(target)
+
+
+def _transplant_template(incumbent: Harness, source: Harness, target: Path) -> bool:
+    """Fork ``incumbent`` into ``target``, replacing only ``template/`` with ``source``'s template while keeping
+    ``incumbent``'s causal ``local_fit_end`` ``ecotk/backtest.py`` when ``source`` carries an older version."""
+
+    src_template = source.root / "template"
+    if src_template.is_symlink() or not src_template.is_dir():
+        raise HarnessError(f"{source.name} has no template/ directory")
+    fork(incumbent, target)
+    upgraded_backtest = False
+    shutil.rmtree(target / "template", ignore_errors=True)
+    copy_tree(src_template, target / "template")
+    inc_bt = incumbent.root / "template" / "ecotk" / "backtest.py"
+    src_bt = target / "template" / "ecotk" / "backtest.py"
+    if inc_bt.is_file() and src_bt.is_file():
+        inc_bt_text = _read_text(inc_bt, 120_000)
+        src_bt_text = _read_text(src_bt, 120_000)
+        if "local_fit_end" in inc_bt_text and "local_fit_end" not in src_bt_text:
+            src_bt.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(inc_bt, src_bt)
+            upgraded_backtest = True
+    return upgraded_backtest
+
+
 class EvolverTools:
     def __init__(self, *, root: Path, incumbent: Harness, names: Sequence[str], tag: str, smoke: Bench,
                  runtime: Runtime, limits: Limits, forbidden: Sequence[str], deadline: float,
@@ -579,7 +849,9 @@ class EvolverTools:
                  known: dict[str, str] | None = None, workers: int = 4, method_research: str = "internal",
                  method_registry: MethodRegistry | None = None, stagnant_rounds: int = 0,
                  dead_ends: Sequence[dict[str, Any]] = (),
-                 local_selection: str = DEFAULT_LOCAL_SELECTION) -> None:
+                 local_selection: str = DEFAULT_LOCAL_SELECTION, stage_prefix: str = "",
+                 shared_judged: dict[tuple[Any, ...], dict[str, dict[str, Any]]] | None = None
+                 ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
         A changed template runs on ``smoke``'s local check (it must finish there) and on each of ``others``
@@ -600,11 +872,18 @@ class EvolverTools:
         self.archived = dict(archived or {})
         self.known = dict(known or {})
         self.bases: dict[str, str] = {}  # candidate -> archive label it was last reset to
+        self._base_scopes: dict[str, str] = {}  # candidate -> "full" or "template"
+        self._upgraded_backtests: set[str] = set()
+        self._seeded_behaviors: dict[str, str] = {}  # host-seeded stepping-stone initial behavior digests
+        self._reset_epochs: dict[str, int] = {}  # per-candidate monotonic reset counter to drop stale checks
         # candidate -> its added lines (against the incumbent, against its base) at its latest check
         self._edits: dict[str, tuple[set[str], set[str]]] = {}
         self._scalar_only: dict[str, bool] = {}
+        self._template_sigs: dict[str, tuple[str, ...] | None] = {}
+        self._validated: set[str] = set()
         self.stagnant_rounds = max(0, int(stagnant_rounds))
         self.local_selection = local_selection
+        self.stage_prefix = str(stage_prefix)
         self.names = tuple(names)
         self.tag = tag
         self.smoke = smoke
@@ -621,9 +900,11 @@ class EvolverTools:
         self._counter = 0
         self._incumbent_smoke: dict[str, dict[str, Any]] | None = None  # the incumbent template's checks, once
         self._incumbent_pre_smoke: dict[str, dict[str, Any]] | None = None  # incumbent on calibration_pre (lazy)
+        self._archive_smokes: dict[str, dict[str, dict[str, Any]]] = {}
         self._incumbent_lock = threading.Lock()  # held while it is judged
         self._screen_lock = threading.Lock()  # one screen_templates call at a time: each already judges several tasks
         self._screened = 0  # variants screened in this session
+        self._shared_judged = shared_judged
         self._judged: dict[str, dict[str, dict[str, Any]]] = {}  # template content digest -> its reports by task
         self._judged_pre: dict[str, dict[str, dict[str, Any]]] = {}  # template digest -> calibration_pre reports
         self._variant_seconds: list[float] = []  # how long each screened variant took (awake time)
@@ -672,12 +953,18 @@ class EvolverTools:
                                               "maxItems": SCREEN_LIMIT}}},
                  self.screen_templates),
             Tool("reset_candidate",
-                 "把一个候选目录重置为在任版本（base 为 incumbent）或 archive/ 里某个以往版本的完整副本，"
-                 "原有改动全部丢弃，然后在它上面修改。比较对象始终是在任版本；"
-                 "与以往比较过的版本内容完全相同的候选不会运行。",
+                 "把一个候选目录重置为在任版本（base 为 incumbent）或 archive/ 里某个以往版本的副本。"
+                 "scope 默认为 full（整包替换）；若只想从早期跨运行存档迁移 template/ 代码而保留当前在任版本的 "
+                 "instructions.md、skills/、memory/lessons.md、hooks/、[agent] 及新版 ecotk/backtest.py，"
+                 "请传 scope=\"template\"。比较对象始终是在任版本；与以往比较过的版本内容完全相同的候选不会运行。",
                  {"type": "object", "required": ["name", "base"],
                   "properties": {"name": {"type": "string", "enum": list(self.names)},
-                                 "base": {"type": "string", "enum": ["incumbent", *self.archived]}}},
+                                 "base": {"type": "string", "enum": ["incumbent", *self.archived]},
+                                 "scope": {
+                                     "type": "string",
+                                     "enum": ["full", "template"],
+                                     "description": "full=整包重置；template=仅替换 template/ 代码并保留在任指令层",
+                                 }}},
                  self.reset_candidate),
             Tool("note", "记下关于怎样改进 Harness 的经验、发现或无效方向，供以后各代参考。",
                  {"type": "object", "required": ["kind", "text"],
@@ -695,8 +982,12 @@ class EvolverTools:
                               "direct=原方法，adapt=移植思路，skip=不采用；要归因到候选时填 candidate。",
                               {"type": "object", "required": ["source", "name", "decision", "rationale"],
                                "properties": {
-                                   "source": {"type": "string",
-                                              "description": "纯 HTTP(S) 链接（不要附加括号或作者说明，如 https://arxiv.org/abs/2205.13504）"},
+                                   "source": {
+                                       "type": "string",
+                                       "description": (
+                                           "纯 HTTP(S) 链接（不要附加括号或作者说明，如 https://arxiv.org/abs/2205.13504）"
+                                       ),
+                                   },
                                    "name": {"type": "string", "description": "公开方法名称"},
                                    "decision": {"type": "string", "enum": list(METHOD_DECISIONS)},
                                    "rationale": {"type": "string", "description": "取舍依据与本地检验结论"},
@@ -742,11 +1033,22 @@ class EvolverTools:
                 found.append(f"proposals/{name}.md 还没有写：没写时宿主只能用摘要和改动文件生成占位提案")
         return found or ["每个候选都已检查通过、写了提案；剩下的时间可以复查提案或记笔记（note）"]
 
-    def dead_end_warnings(self, name: str) -> list[str]:
+    def dead_end_warnings(
+        self,
+        name: str,
+        *,
+        mine: set[str] | None = None,
+        is_scalar_only: bool | None = None,
+    ) -> list[str]:
         """Warnings for the failed candidates (``dead_ends``) whose added lines mostly coincide with ``name``'s
-        (relative to the version it started from)."""
+        (relative to the version it started from), plus concept-level mechanism saturation alerts."""
 
-        mine = self._edits.get(name, (set(), set()))[1]
+        if mine is None or is_scalar_only is None:
+            with self._lock:
+                if mine is None:
+                    mine = self._edits.get(name, (set(), set()))[1]
+                if is_scalar_only is None:
+                    is_scalar_only = self._scalar_only.get(name, False)
         found = []
         for item in self.dead_ends:
             share = edit_overlap(mine, item["lines"])
@@ -755,6 +1057,19 @@ class EvolverTools:
                              f"{item['label']} 比较过、"
                              f"没有采纳（Δ {item['delta']:+.4f}，{item['reason']}），同一个方向多半还是通不过："
                              "换一个方向，或者在提案里写清这次有什么不同。")
+        if len(found) < 3 and mine:
+            sat = saturated_mechanisms(self.dead_ends)
+            if sat and (len(mine) < 60 or is_scalar_only):
+                for cid in sorted(classify_mechanisms(mine) & sat.keys()):
+                    human_label, vers = sat[cid]
+                    shown = "、".join(vers[:4])
+                    found.append(
+                        f"机制饱和预警：候选 {name} 重复触及已连续失败 {len(vers)} 次的同类方向「{human_label}」"
+                        f"（历史未通过：{shown}）。同族局部微调在强基线上极难跨过终审门槛，"
+                        "建议参考 evidence/triage.md 与 evidence/innovations.md 改试跨目标耦合、状态门控或异构模型族。"
+                    )
+                    if len(found) >= 3:
+                        break
         return found[:3]
 
     def _next(self) -> int:
@@ -762,47 +1077,138 @@ class EvolverTools:
             self._counter += 1
             return self._counter
 
-    def reset_candidate(self, name: str, base: str) -> dict[str, Any]:
+    def reset_candidate(self, name: str, base: str, scope: str = "full") -> dict[str, Any]:
         self._open()
         if name not in self.names:
             raise ToolError(f"name must be one of {list(self.names)}")
         if base != "incumbent" and base not in self.archived:
             raise ToolError(f"base must be incumbent or one of {list(self.archived)}")
+        if scope not in ("full", "template"):
+            raise ToolError("scope must be 'full' or 'template'")
         source = self.incumbent if base == "incumbent" else self.archived[base]
+        if scope == "template" and base != "incumbent":
+            src_template = source.root / "template"
+            if src_template.is_symlink() or not src_template.is_dir():
+                raise ToolError(f"存档 {base} 不含 template/ 目录，无法按 scope='template' 重置")
         target = self.work / "candidates" / name
+        upgraded_backtest = False
+        hygiene_warnings: list[str] = []
         with self._lock:  # never two resets of one directory at once
-            if target.is_symlink() or target.is_file():
-                target.unlink()
-            elif target.exists():
-                shutil.rmtree(target)
-            fork(source, target)
+            self._reset_epochs[name] = self._reset_epochs.get(name, 0) + 1
+            _remove_path(target)
+            if scope == "template" and base != "incumbent":
+                upgraded_backtest = _transplant_template(self.incumbent, source, target)
+            else:
+                fork(source, target)
+                if base != "incumbent":
+                    hygiene_warnings = instruction_warnings(target, local_selection=self.local_selection)
             if base == "incumbent":
                 self.bases.pop(name, None)
+                self._base_scopes.pop(name, None)
+                self._upgraded_backtests.discard(name)
             else:
                 self.bases[name] = base
+                self._base_scopes[name] = scope
+                if upgraded_backtest:
+                    self._upgraded_backtests.add(name)
+                else:
+                    self._upgraded_backtests.discard(name)
+            self._seeded_behaviors.pop(name, None)
             self.checks.pop(name, None)
             self._scalar_only.pop(name, None)
+            self._template_sigs.pop(name, None)
             self._edits.pop(name, None)
-        return {"reset": True, "name": name, "base": base, "digest": source.digest,
-                "summary": source.summary, **self._clock_hint(),
-                "message": f"candidates/{name}/ 现在是 {base} 的副本。在它上面修改；改动和比较都相对在任版本计算，"
-                           f"proposals/{name}.md 里写明从哪个版本出发、为什么。"}
+            self._validated.discard(name)
+            shutil.rmtree(self.root / "validated" / name, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                (self.root / "validated" / f"{name}.proposal.md").unlink()
+        out: dict[str, Any] = {
+            "reset": True, "name": name, "base": base, "scope": scope, "digest": source.digest,
+            "summary": source.summary, **self._clock_hint(),
+            "message": (
+                f"candidates/{name}/ 已保留在任版本的指令/技能/经验/[agent]，仅将 template/ 替换为 {base} 的代码"
+                + ("（并自动保留支持 local_fit_end 因果截断的 ecotk/backtest.py）" if upgraded_backtest else "")
+                + f"。请在它上面修改并在 proposals/{name}.md 写明起点。"
+                if scope == "template" and base != "incumbent"
+                else f"candidates/{name}/ 现在是 {base} 的副本。在它上面修改；改动和比较都相对在任版本计算，"
+                     f"proposals/{name}.md 里写明从哪个版本出发、为什么。"
+            ),
+        }
+        if upgraded_backtest:
+            out["upgraded_backtest"] = True
+        if hygiene_warnings:
+            out["warnings"] = [
+                *hygiene_warnings,
+                f"提示：存档 {base} 含有早期运行的旧版指令或工具包；若只需迁移其模板模型，建议改调 "
+                f"reset_candidate(name={name!r}, base={base!r}, scope='template')。",
+            ]
+        return out
 
-    def _edit_sets(self, name: str, root: Path) -> tuple[set[str], set[str]]:
-        """A candidate's added lines relative to the incumbent, and relative to the archived version it was reset
-        to (the same set when it starts from the incumbent)."""
+    def _ref_summaries(self, name: str, *, base_label: str | None = None, use_current_base: bool = True) -> set[str]:
+        """Reference summaries (incumbent and, if any, starting archive) that indicate an un-updated summary."""
+
+        refs = {self.incumbent.summary.strip()}
+        lbl = self.bases.get(name) if use_current_base else base_label
+        if lbl and lbl in self.archived:
+            refs.add(self.archived[lbl].summary.strip())
+        refs.discard("")
+        return refs
+
+    def _edit_sets(
+        self,
+        name: str,
+        root: Path,
+        *,
+        base_label: str | None = None,
+        base_scope: str | None = None,
+        upgraded_bt: bool | None = None,
+        use_current_base: bool = True,
+    ) -> tuple[set[str], set[str]]:
+        """A candidate's added lines relative to the incumbent, and relative to the starting version it was reset
+        to (accounting for ``scope='template'`` hybrids so unchanged incumbent prose/backtest lines never pollute
+        overlap or dead-end checks)."""
 
         against_incumbent = edit_lines(root, self.incumbent.root)
-        base = self.bases.get(name)
-        return against_incumbent, edit_lines(root, self.archived[base].root) if base else against_incumbent
+        if use_current_base:
+            with self._lock:
+                base = self.bases.get(name)
+                scope = self._base_scopes.get(name)
+                upgraded = name in self._upgraded_backtests
+        else:
+            base, scope, upgraded = base_label, base_scope, bool(upgraded_bt)
+        if not base or base not in self.archived:
+            return against_incumbent, against_incumbent
+        if scope == "template":
+            against_base_tpl = {
+                line for line in edit_lines(root, self.archived[base].root)
+                if line.startswith("template/")
+            }
+            if upgraded:
+                against_base_tpl = {
+                    line for line in against_base_tpl
+                    if not line.startswith("template/ecotk/backtest.py:")
+                } | {
+                    line for line in against_incumbent
+                    if line.startswith("template/ecotk/backtest.py:")
+                }
+            against_base_other = {line for line in against_incumbent if not line.startswith("template/")}
+            return against_incumbent, against_base_tpl | against_base_other
+        return against_incumbent, edit_lines(root, self.archived[base].root)
 
     def _current_edits(self, name: str) -> tuple[set[str], set[str]]:
         """Another candidate's edit sets as its directory stands now (copied without following links)."""
 
         folder = self.root / "checks" / f"{name}-peek-{self._next():03d}"
         try:
-            copy_tree(self.work / "candidates" / name, folder)
-            return self._edit_sets(name, folder)
+            with self._lock:
+                copy_tree(self.work / "candidates" / name, folder)
+                base_label = self.bases.get(name)
+                base_scope = self._base_scopes.get(name)
+                upgraded_bt = name in self._upgraded_backtests
+            return self._edit_sets(
+                name, folder, base_label=base_label, base_scope=base_scope,
+                upgraded_bt=upgraded_bt, use_current_base=False,
+            )
         except (HarnessError, OSError):
             return set(), set()
         finally:
@@ -864,13 +1270,32 @@ class EvolverTools:
     def inspect(self, name: str) -> tuple[dict[str, Any], Path | None]:
         """Check one candidate; the result and the normalized copy (None when it cannot be loaded)."""
 
+        result, staging, _epoch, _raw_prop, _edit_pair, _sig = self._inspect(name)
+        return result, staging
+
+    def _inspect(
+        self, name: str
+    ) -> tuple[dict[str, Any], Path | None, int, str, tuple[set[str], set[str]] | None, tuple[str, ...] | None]:
+        """Thread-safe candidate inspection guarded by per-candidate reset epochs."""
+
         if name not in self.names:
             raise ToolError(f"name must be one of {list(self.names)}")
         folder = self.root / "checks" / f"{name}-{self._next():03d}"
         staging, baseline = folder / "harness", folder / "baseline"
-        meta = {"name": f"{self.tag}-g{self.generation}{name}", "parent": self.incumbent.digest, "author": "evolver"}
+        meta = {
+            "name": f"{self.tag}-g{self.generation}{self.stage_prefix}{name}",
+            "parent": self.incumbent.digest,
+            "author": "evolver",
+        }
         try:
-            copy_tree(self.work / "candidates" / name, staging)
+            with self._lock:
+                epoch = self._reset_epochs.get(name, 0)
+                base_label = self.bases.get(name)
+                base_scope = self._base_scopes.get(name)
+                upgraded_bt = name in self._upgraded_backtests
+                seeded_beh = self._seeded_behaviors.get(name)
+                raw_proposal = _read_text(self.work / "proposals" / f"{name}.md", PROPOSAL_LIMIT).strip()
+                copy_tree(self.work / "candidates" / name, staging)
             ignored = sorted(item.name for item in staging.iterdir() if item.name not in LAYOUT)
             for item in ignored:  # nothing outside the harness layout reaches the inner agent; drop it
                 path = staging / item
@@ -878,60 +1303,72 @@ class EvolverTools:
             harness = normalize(staging, **meta)
             normalize(fork(self.incumbent, baseline), **meta)  # same meta, so only real edits show in the diff
         except HarnessError as error:
-            self._edits.pop(name, None)
-            self._scalar_only.pop(name, None)
-            return {"name": name, "ok": False, "status": "invalid", "problems": [str(error)]}, None
+            with self._lock:
+                if self._reset_epochs.get(name, 0) == epoch:
+                    self._edits.pop(name, None)
+                    self._scalar_only.pop(name, None)
+                    self._template_sigs.pop(name, None)
+            err_res = {"name": name, "ok": False, "status": "invalid", "problems": [str(error)]}
+            return err_res, None, epoch, "", None, None
         problems = term_problems(staging, self.forbidden)
         problems.extend(hook_problems(staging, self.runtime))
         if (not self.pinned and harness.agent.model != self.incumbent.agent.model
                 and (problem := self.model_problem(harness.agent.model))):
             problems.append(problem)
         changes = diff(baseline, staging)
-        same = self.known.get(behavior_digest(harness)) if changes else None
+        beh = behavior_digest(harness)
+        untouched_seeded = bool(seeded_beh and beh == seeded_beh)
+        same = self.known.get(beh) if (changes and not untouched_seeded) else None
         if not changes:
             problems.append("与在任版本完全相同")
+        elif untouched_seeded:
+            problems.append(
+                f"候选 {name} 尚未在宿主预置的踏脚石起点（{base_label or '存档'}）之上做出任何修改："
+                "请在此基础上叠加正交改进，或用 reset_candidate 更换起点。"
+            )
         elif same is not None:
             problems.append(f"与{same}内容相同（harness.toml 的名称和摘要不算）：比较过的版本不会再运行，"
                             "在它上面做出新的改动")
-        self._edits[name] = self._edit_sets(name, staging)
+        edit_pair = self._edit_sets(
+            name, staging, base_label=base_label, base_scope=base_scope,
+            upgraded_bt=upgraded_bt, use_current_base=False,
+        )
         smoke, warnings = None, [
             *bloat_warnings(staging),
             *instruction_warnings(staging, local_selection=self.local_selection),
         ]
-        if changes:
-            warnings.extend(self.dead_end_warnings(name))
         template_changed = any(item["path"].startswith("template/") for item in changes)
         non_template_changed = any(
             not item["path"].startswith("template/") and item["path"] != "harness.toml" for item in changes
         ) or (not self.pinned and harness.agent.model != self.incumbent.agent.model)
-        base_label = self.bases.get(name)
-        ref_template = (self.archived[base_label].root / "template") if base_label else (baseline / "template")
+        ref_sums = self._ref_summaries(name, base_label=base_label, use_current_base=False)
+        if (template_changed or non_template_changed) and harness.summary.strip() in ref_sums:
+            warnings.append(_STALE_SUMMARY_WARN)
+        if base_label and base_label in self.archived:
+            ref_template = self.archived[base_label].root / "template"
+            inc_bt = baseline / "template" / "ecotk" / "backtest.py"
+            if upgraded_bt and inc_bt.is_file():
+                ref_template = folder / "ref_template"
+                copy_tree(self.archived[base_label].root / "template", ref_template)
+                (ref_template / "ecotk").mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(inc_bt, ref_template / "ecotk" / "backtest.py")
+        else:
+            ref_template = baseline / "template"
         scalar_only = (
             template_changed
             and not non_template_changed
             and is_scalar_only_template_diff(ref_template, staging / "template")
         )
-        if not changes or same is not None or problems:
-            self._scalar_only.pop(name, None)
-        else:
-            self._scalar_only[name] = scalar_only
+        if changes:
+            warnings.extend(self.dead_end_warnings(name, mine=edit_pair[1], is_scalar_only=scalar_only))
         if scalar_only:
             warnings.append(
                 "检测到纯标量常数微调（template/*.py 的 AST 结构未变，仅改动数值字面量）："
                 "强基线平台期单靠调权极难跨过终审门槛，建议优先结合 evidence/innovations.md 引入新特征或异构模型。"
             )
-            if not problems and self.stagnant_rounds >= 1 and len(self.names) >= 2:
-                other_scalar = any(
-                    other != name and self._scalar_only.get(other)
-                    for other in self.names
-                )
-                if other_scalar:
-                    problems.append(
-                        f"已连续 {self.stagnant_rounds} 代未采纳，禁止多个候选均仅微调数值常数："
-                        "请将本候选改为结构性改动（新增物理/统计特征、引入异构模型族，或优化技能/钩子/流程）。"
-                    )
-                    self._scalar_only.pop(name, None)
-        if template_changed:
+        func_duplicate = False
+        final_sig: tuple[str, ...] | None = None
+        if template_changed and not untouched_seeded:
             reports = self._judge_template(staging / "template", folder)
             report = reports[self.smoke.task.id]
             smoke = {key: report[key] for key in ("status", "score", "coverage", "fit_seconds", "seconds")}
@@ -951,27 +1388,80 @@ class EvolverTools:
                     reports, reference, main=self.smoke.task.id,
                     predictor_changed=any(item["path"] == "template/predictor.py" for item in changes),
                     template_dir=staging / "template",
+                    target_count=len(getattr(self.smoke.task, "targets", ())),
                 ))
-        base = self.bases.get(name)
-        proposal = _read_text(self.work / "proposals" / f"{name}.md", PROPOSAL_LIMIT).strip()
+                task_ids = [bench.task.id for bench in (self.smoke, *self.others)]
+                sig = _template_signature(reports, task_ids)
+                inc_sig = _template_signature(reference, task_ids)
+                blocked_sig = False
+                if not non_template_changed and sig is not None and sig == inc_sig:
+                    if not problems:
+                        func_duplicate = True
+                    problems.append(
+                        "模板虽修改了代码，但在全部训练任务本地检验期上的逐时刻预测与在任版本模板完全一致"
+                        "（常见原因：新增分支被 try/except 静默吞掉回退，或门控条件从未触发）；请修复后再提交。"
+                    )
+                    blocked_sig = True
+                elif base_label and base_label in self.archived and sig is not None:
+                    arch_obj = self.archived[base_label]
+                    arch_sig = _template_signature(self._archive_smoke(base_label), task_ids)
+                    if sig == arch_sig:
+                        arch_tpl_edited = any(line.startswith("template/") for line in edit_pair[1])
+                        arch_other_edited = (
+                            any(not item["path"].startswith("template/") and item["path"] != "harness.toml"
+                                for item in diff(arch_obj.root, staging))
+                            or harness.agent != arch_obj.agent
+                        )
+                        if behavior_digest(arch_obj) in self.known and not arch_other_edited:
+                            if not problems:
+                                func_duplicate = True
+                            problems.append(
+                                f"模板在全部训练任务本地检验期上的逐时刻预测与已比较过的起点存档 {base_label} 完全一致"
+                                "（新增门控或修改未产生任何预测变化）；请检查条件是否触发或是否存在静默异常回退。"
+                            )
+                            blocked_sig = True
+                        elif arch_tpl_edited:
+                            warnings.append(
+                                f"提醒：相对起点存档 {base_label} 修改了 template/，"
+                                f"但在全部训练任务本地检验期上的预测与 {base_label} 完全一致，"
+                                "请检查新增分支是否生效。"
+                            )
+                if not blocked_sig and not non_template_changed and not problems:
+                    final_sig = sig
+        proposal = raw_proposal
         if len(proposal) < PROPOSAL_MIN and changes:
             # a candidate is judged by its episodes, not its write-up: until 0.6.0 a missing proposal kept a checked
             # candidate from running, and a generation whose evolver wrote none had nothing to compare
             warnings.append(f"proposals/{name}.md 还没有写（写清改动、依据、预期和风险）。会话结束时仍没有，"
                             "宿主用摘要和"
                             "改动文件生成占位提案，以后各代只能读到这些")
-            proposal = placeholder_proposal(name, harness.summary, changes, base)
-        status = ("unchanged" if not changes else "duplicate" if same is not None else "invalid" if problems
-                  else "proposed")
+            proposal = placeholder_proposal(name, harness.summary, changes, base_label)
+        status = (
+            "unchanged" if (not changes or untouched_seeded)
+            else "duplicate" if (same is not None or func_duplicate)
+            else "invalid" if problems
+            else "proposed"
+        )
         result = {"name": name, "ok": status == "proposed", "status": status, "digest": harness.digest,
                   "summary": harness.summary, "agent": asdict(harness.agent), "problems": problems,
                   "warnings": warnings, "changes": changes, "smoke": smoke, "proposal": proposal,
                   "scalar_only": scalar_only,
-                  "base": {"label": base, "digest": self.archived[base].digest} if base else None,
+                  "base": {"label": base_label, "digest": self.archived[base_label].digest}
+                  if (base_label and base_label in self.archived) else None,
                   "ignored": [f"{item}（不属于 Harness 的目录结构，已忽略）" for item in ignored]}
         with self._lock:
-            self.checks[name] = {key: value for key, value in result.items() if key != "changes"}
-        return result, staging
+            if self._reset_epochs.get(name, 0) == epoch:
+                self._edits[name] = edit_pair
+                if status == "proposed":
+                    self._scalar_only[name] = scalar_only
+                else:
+                    self._scalar_only.pop(name, None)
+                if final_sig is None:
+                    self._template_sigs.pop(name, None)
+                else:
+                    self._template_sigs[name] = final_sig
+                self.checks[name] = {key: value for key, value in result.items() if key != "changes"}
+        return result, staging, epoch, raw_proposal, edit_pair, final_sig
 
     def _judge_template_stage(
         self,
@@ -988,8 +1478,13 @@ class EvolverTools:
         if not benches:
             return {}
         key = template_digest(template)
+        shared_key = smoke_cache_key(stage, key, tuple(b.digest for b in benches), self.limits)
         with self._lock:
             known = cache.get(key)
+            if known is None and self._shared_judged is not None:
+                known = self._shared_judged.get(shared_key)
+                if known is not None:
+                    cache[key] = copy.deepcopy(known)
         if known is not None:
             return copy.deepcopy(known)
         cancel = self._judge_cancel
@@ -998,7 +1493,13 @@ class EvolverTools:
             program = folder / f"{prefix}-{index}"
             shutil.rmtree(program, ignore_errors=True)
             shutil.copytree(template, program)
-            report, _ = judge_program(benches[index], program, stage, self.runtime, limits=self.limits, cancel=cancel)
+            report, evaluation = judge_program(
+                benches[index], program, stage, self.runtime, limits=self.limits, cancel=cancel
+            )
+            if report.get("status") == "ok":
+                fd = _forecast_digest(evaluation)
+                if fd is not None:
+                    report = {**report, "forecast_digest": fd}
             return report
 
         workers = min(len(benches), self.workers)
@@ -1008,6 +1509,10 @@ class EvolverTools:
         if all(report["status"] == "ok" for report in reports):
             with self._lock:
                 cache[key] = copy.deepcopy(result)
+                if self._shared_judged is not None:
+                    while len(self._shared_judged) >= MAX_SHARED_JUDGED and shared_key not in self._shared_judged:
+                        self._shared_judged.pop(next(iter(self._shared_judged)), None)
+                    self._shared_judged[shared_key] = copy.deepcopy(result)
         return result
 
     def _judge_template(self, template: Path, folder: Path) -> dict[str, dict[str, Any]]:
@@ -1045,27 +1550,43 @@ class EvolverTools:
                     }
             return self._incumbent_pre_smoke
 
+    def _smoke_summary(self, template: Path | None, check_dir: Path) -> dict[str, dict[str, Any]]:
+        if template is None or not (template / "predictor.py").is_file():
+            return {bench.task.id: {"status": "no_template", "score": None} for bench in (self.smoke, *self.others)}
+        reports = self._judge_template(template, check_dir)
+        return {
+            task: {
+                "status": report["status"],
+                "score": report["score"] if report["status"] == "ok" else None,
+                "horizons": report_horizon_scores(report) if report["status"] == "ok" else {},
+                "forecast_digest": report.get("forecast_digest") if report["status"] == "ok" else None,
+            }
+            for task, report in reports.items()
+        }
+
     def incumbent_smoke(self) -> dict[str, dict[str, Any]]:
         """The incumbent's own template on the same local checks, by task (judged once per session; concurrent
         checks wait for it): the reference for a candidate's template scores."""
 
         with self._incumbent_lock:
             if self._incumbent_smoke is None:
-                template = self.incumbent.root / "template"
-                if not (template / "predictor.py").is_file():
-                    self._incumbent_smoke = {bench.task.id: {"status": "no_template", "score": None}
-                                             for bench in (self.smoke, *self.others)}
-                else:
-                    reports = self._judge_template(template, self.root / "checks" / "incumbent")
-                    self._incumbent_smoke = {
-                        task: {
-                            "status": report["status"],
-                            "score": report["score"] if report["status"] == "ok" else None,
-                            "horizons": report_horizon_scores(report) if report["status"] == "ok" else {},
-                        }
-                        for task, report in reports.items()
-                    }
+                self._incumbent_smoke = self._smoke_summary(
+                    self.incumbent.root / "template", self.root / "checks" / "incumbent"
+                )
             return self._incumbent_smoke
+
+    def _archive_smoke(self, label: str) -> dict[str, dict[str, Any]]:
+        """Local check reports for an archived harness's template (judged lazily once per label)."""
+
+        with self._incumbent_lock:
+            cached = self._archive_smokes.get(label)
+            if cached is None:
+                arch = self.archived.get(label)
+                template = (arch.root / "template") if arch is not None else None
+                safe = re.sub(r"[^A-Za-z0-9._-]", "_", label)[:40]
+                cached = self._smoke_summary(template, self.root / "checks" / f"archive-{safe}")
+                self._archive_smokes[label] = cached
+            return cached
 
     def model_problem(self, ref: str) -> str:
         """Why a candidate's own model cannot run (route, key, one tiny request; cached per run), or ""."""
@@ -1085,21 +1606,80 @@ class EvolverTools:
 
     def check_candidate(self, name: str) -> dict[str, Any]:
         self._open()
-        result, _ = self.inspect(name)
+        result, staging, epoch, raw_proposal, edit_pair, sig = self._inspect(name)
         shown = {key: value for key, value in result.items() if key not in ("changes", "proposal")}
         shown["changes"] = [{key: item[key] for key in ("path", "status", "added", "removed")}
                             for item in result.get("changes", [])]
-        if name in self._edits:  # the other candidates as their directories stand now, not at their last check
+        rejected_post = False
+        if edit_pair is not None:  # the other candidates as their directories stand now, not at their last check
             edits = {other: self._current_edits(other) for other in self.names if other != name}
-            all_edits = {**edits, name: self._edits[name]}
+            all_edits = {**edits, name: edit_pair}
             hard_overlap = self.overlap_problems(name, all_edits)
             if hard_overlap:
                 shown["problems"] = [*shown.get("problems", []), *hard_overlap]
                 shown["ok"] = False
                 if shown.get("status") == "proposed":
                     shown["status"] = "invalid"
+                rejected_post = True
             else:
                 shown["warnings"] = [*shown.get("warnings", []), *self.similar(name, all_edits)]
+        if shown.get("ok") and result.get("scalar_only") and self.stagnant_rounds >= 1 and len(self.names) >= 2:
+            with self._lock:
+                other_scalar = any(
+                    other != name and self.checks.get(other, {}).get("ok") and self._scalar_only.get(other)
+                    for other in self.names
+                )
+            if other_scalar:
+                shown["problems"] = [
+                    *shown.get("problems", []),
+                    f"已连续 {self.stagnant_rounds} 代未采纳，禁止多个候选均仅微调数值常数："
+                    "请将本候选改为结构性改动（新增物理/统计特征、引入异构模型族，或优化技能/钩子/流程）。",
+                ]
+                shown["ok"] = False
+                shown["status"] = "invalid"
+                rejected_post = True
+        if shown.get("ok") and sig is not None:
+            with self._lock:
+                twin = next(
+                    (other for other in self.names
+                     if other != name and self.checks.get(other, {}).get("ok")
+                     and self._template_sigs.get(other) == sig),
+                    None,
+                )
+            if twin is not None:
+                shown["problems"] = [
+                    *shown.get("problems", []),
+                    f"候选 {name} 与 {twin} 均仅修改模板，且在全部训练任务本地检验期上的逐时刻预测完全一致；"
+                    "请将其中一个改为正交方向。",
+                ]
+                shown["ok"] = False
+                shown["status"] = "duplicate"
+                rejected_post = True
+        if rejected_post:
+            with self._lock:
+                if self._reset_epochs.get(name, 0) == epoch:
+                    self._template_sigs.pop(name, None)
+                    self._scalar_only.pop(name, None)
+                    self.checks[name] = {
+                        **self.checks.get(name, {}),
+                        "ok": False,
+                        "status": shown["status"],
+                        "problems": list(shown.get("problems", [])),
+                    }
+        elif shown.get("ok") and staging is not None:
+            snap_dir = self.root / "validated" / name
+            prop_snap = self.root / "validated" / f"{name}.proposal.md"
+            with self._lock:
+                if self._reset_epochs.get(name, 0) == epoch:
+                    shutil.rmtree(snap_dir, ignore_errors=True)
+                    with contextlib.suppress(HarnessError, OSError):
+                        copy_tree(staging, snap_dir)
+                        self._validated.add(name)
+                        if len(raw_proposal) >= PROPOSAL_MIN:
+                            prop_snap.write_text(raw_proposal + "\n", encoding="utf-8")
+                        else:
+                            with contextlib.suppress(OSError):
+                                prop_snap.unlink()
         shown.update(self._clock_hint(with_reminders=True))
         return shown
 
@@ -1164,6 +1744,7 @@ class EvolverTools:
                     for item in promising:
                         if self.cancel is not None and self.cancel.is_set():
                             raise Cancelled("the run was cancelled")
+                        self._open()
                         if self.deadline - clock.now() - need < SCREEN_RESERVE:
                             break
                         self._attach_pre_screen(item, pre_ref)
@@ -1287,7 +1868,7 @@ class EvolverTools:
 
     def probe_method(self, source: str, digest: str = "", variant: str = "") -> dict[str, Any]:
         self._open()
-        source = _method_source(source)
+        source = method_source(source)
         if self.method_registry is None or self.method_research == "internal":
             raise ToolError("this session has no registered methods")
         if not isinstance(variant, str) or (variant and not VARIANT_NAME.fullmatch(variant)):
@@ -1353,7 +1934,7 @@ class EvolverTools:
         raw_source = str(source).strip() if isinstance(source, str) else source
         if isinstance(raw_source, str) and re.match(r"^https?://\S+\s+[\(（\[].+[\)）\]]$", raw_source):
             raw_source = raw_source.split(None, 1)[0]
-        source = _method_source(raw_source)
+        source = method_source(raw_source)
         if self.method_research == "supplied" and not (
                 self.method_registry and self.method_registry.find_source(source)):
             raise ToolError("supplied mode records sources listed in the method cards")
@@ -1387,16 +1968,66 @@ class EvolverTools:
         self.closing.set()  # no tool of the session runs alongside
         self._judge_cancel = self.cancel
         self._scalar_only.clear()  # recompute from final directories so stale interactive checks never poison siblings
+        self._template_sigs.clear()
         found = []
         for name in self.names:
             if self.cancel is not None and self.cancel.is_set():
                 raise Cancelled("the run was cancelled")
             result, staging = self.inspect(name)
+            if (not result["ok"] and result.get("status") in ("invalid", "unchanged", "duplicate")
+                    and name in self._validated and (self.root / "validated" / name).is_dir()):
+                target = self.work / "candidates" / name
+                with contextlib.suppress(HarnessError, OSError):
+                    _remove_path(target)
+                    copy_tree(self.root / "validated" / name, target)
+                    prop_path = self.work / "proposals" / f"{name}.md"
+                    saved_prop = self.root / "validated" / f"{name}.proposal.md"
+                    if len(_read_text(prop_path, PROPOSAL_LIMIT).strip()) < PROPOSAL_MIN and saved_prop.is_file():
+                        shutil.copyfile(saved_prop, prop_path)
+                    restored, restored_staging = self.inspect(name)
+                    if restored["ok"]:
+                        restored["warnings"] = [
+                            *restored.get("warnings", []),
+                            "会话结束时工作区处于未完成或报错状态，宿主已自动回滚至本会话最近一次通过 "
+                            "check_candidate 的健康快照。",
+                        ]
+                        restored["restored_snapshot"] = True
+                        result, staging = restored, restored_staging
             if self.method_records:
                 records = [item for item in self.method_records if item["candidate"] == name]
                 if records:
                     result["method_research"] = records
             if result["ok"] and staging is not None:
+                ref_sums = self._ref_summaries(name)
+                if result["summary"].strip() in ref_sums:
+                    auto_sum = _synthesize_summary(
+                        result.get("proposal", ""),
+                        result.get("changes", ()),
+                        forbidden=self.forbidden,
+                        ref_summaries=ref_sums,
+                    )
+                    if auto_sum and auto_sum not in ref_sums:
+                        loaded_pre = Harness.load(staging)
+                        write_meta(
+                            staging,
+                            name=loaded_pre.name,
+                            parent=loaded_pre.parent,
+                            author=loaded_pre.author,
+                            summary=auto_sum,
+                            agent=loaded_pre.agent,
+                        )
+                        reloaded = Harness.load(staging)
+                        result["summary"] = reloaded.summary
+                        result["digest"] = reloaded.digest
+                        baseline_dir = staging.parent / "baseline"
+                        if baseline_dir.is_dir():
+                            result["changes"] = diff(baseline_dir, staging)
+                        if _PLACEHOLDER_MARKER in str(result.get("proposal") or ""):
+                            result["proposal"] = placeholder_proposal(
+                                name, reloaded.summary, result["changes"], self.bases.get(name)
+                            )
+                        result["warnings"] = [w for w in result.get("warnings", []) if w != _STALE_SUMMARY_WARN]
+                        result["auto_summary"] = True
                 if records := result.get("method_research"):
                     template_id = template_digest(staging / "template")
                     for item in records:
@@ -1412,6 +2043,7 @@ class EvolverTools:
                  if result["ok"] and result["name"] in self._edits}  # every directory final: the overlap is exact
         accepted_names: list[str] = []
         accepted_scalar = False
+        accepted_sigs: dict[tuple[str, ...], str] = {}
         for result in found:
             name = result["name"]
             if not result["ok"] or name not in edits:
@@ -1426,6 +2058,18 @@ class EvolverTools:
                 ]
                 result.pop("harness", None)
                 continue
+            sig = self._template_sigs.get(name)
+            if sig is not None and sig in accepted_sigs:
+                twin = accepted_sigs[sig]
+                result["ok"] = False
+                result["status"] = "duplicate"
+                result["problems"] = [
+                    *result.get("problems", []),
+                    f"候选 {name} 与 {twin} 均仅修改模板，且在全部训练任务本地检验期上的逐时刻预测完全一致；"
+                    "已跳过重复候选以保护同一代 Bonferroni 检验力。",
+                ]
+                result.pop("harness", None)
+                continue
             prior_edits = {prev: edits[prev] for prev in accepted_names}
             hard_overlap = self.overlap_problems(name, {**prior_edits, name: edits[name]}) if prior_edits else []
             if hard_overlap:
@@ -1437,6 +2081,8 @@ class EvolverTools:
             accepted_names.append(name)
             if result.get("scalar_only"):
                 accepted_scalar = True
+            if sig is not None:
+                accepted_sigs[sig] = name
         final_edits = {name: edits[name] for name in accepted_names}
         for result in found:
             if result["name"] in final_edits:
@@ -1477,10 +2123,12 @@ def evolver_follow_up(*, deadline: float, minutes: float, widest: Sequence[str] 
 
 TEMPLATE_DROP = 0.02  # a changed template this far below the incumbent's on a task's check gets a warning
 TEMPLATE_FLOOR = -0.2  # ... and one this far below the naive baseline gets one whatever the incumbent scored
+TEMPLATE_SLOW_TASK_SECONDS = 25.0  # local check single-task runtime above which throughput warning fires
 
 
 def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, dict[str, Any]], *, main: str,
-                      predictor_changed: bool = True, template_dir: Path | None = None) -> list[str]:
+                      predictor_changed: bool = True, template_dir: Path | None = None,
+                      target_count: int = 0) -> list[str]:
     """What a changed template's check runs (judge reports by task, ``main`` first) suggest is wrong, without
     blocking the candidate; ``reference`` holds the incumbent template's status and score by task."""
 
@@ -1490,6 +2138,8 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
         found.append("模板在每一格的预报都和朴素基线完全相同（本地技能恰好为 0）：在基线上加的修正一格也没有生效。"
                      "如果模板本该建模，检查残差的方向（目标应为 真值 − 基线，预报 = 基线 + 修正）、"
                      "启用门槛和回退条件。")
+    if template_dir is not None:
+        found.extend(template_structure_warnings(template_dir, target_count=target_count))
     if predictor_changed and template_dir is not None and (template_dir / "predictor.py").is_file():
         pred_src = _read_text(template_dir / "predictor.py", 200_000)
         lines = pred_src.splitlines()
@@ -1500,6 +2150,19 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
                 "建议按特征/模型/融合拆分文件或标记 `# EVOLVE-BLOCK` 槽位，"
                 "降低内循环局部修改时触发 NameError/作用域错误的概率。"
             )
+    slowest_task = ""
+    slowest_sec = 0.0
+    for task, report in reports.items():
+        sec = report.get("seconds")
+        if isinstance(sec, (int, float)) and float(sec) > slowest_sec:
+            slowest_sec = float(sec)
+            slowest_task = task
+    if slowest_sec >= TEMPLATE_SLOW_TASK_SECONDS:
+        found.append(
+            f"本地检验耗时偏长：单任务最高耗时 {slowest_sec:.1f}s（`{slowest_task}`）。"
+            "过慢的模板会大幅压缩每代 `screen_templates` 可试变体数并增加隐藏期超时风险；"
+            "请检查是否存在每步重算全量历史特征矩阵（O(T²)）或过频的提升树重拟合。"
+        )
     for task, report in reports.items():
         if report["status"] != "ok" or report["coverage"] < 0.999:
             if task != main:  # on the main task this is a problem, not a warning
@@ -1515,6 +2178,104 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
             found.append(f"模板在 {task} 上本地 {score:+.3f}{versus}，比朴素基线差很多：这个任务的回合从比朴素基线"
                          "还差的起点开始。常见原因是数值问题，例如近乎常数的列标准化后被放大、外推失控或缺失值处理。")
     return found
+
+
+def _seed_stepping_stone_slot(
+    incumbent: Harness,
+    source: Harness,
+    target: Path,
+    *,
+    local_selection: str = DEFAULT_LOCAL_SELECTION,
+) -> tuple[str, bool]:
+    """Initialize a candidate directory from ``source``, preserving ``incumbent``'s clean instruction/backtest layer
+    whenever ``source`` carries legacy instruction contradictions that ``incumbent`` already fixed.
+
+    Returns ``(scope, upgraded_backtest)`` where ``scope`` is ``"template"`` or ``"full"``.
+    """
+
+    _remove_path(target)
+    src_warns = instruction_warnings(source.root, local_selection=local_selection)
+    inc_warns = instruction_warnings(incumbent.root, local_selection=local_selection)
+    if len(src_warns) > len(inc_warns):
+        upgraded = _transplant_template(incumbent, source, target)
+        return "template", upgraded
+    fork(source, target)
+    return "full", False
+
+
+def render_crossover_brief(
+    incumbent: Harness,
+    archived: Mapping[str, Harness],
+    pairs: Sequence[Mapping[str, Any]],
+    points: Sequence[Any],
+    *,
+    max_diff_chars: int = 10_000,
+) -> str:
+    """AlphaEvolve-style Inspiration Context: side-by-side unified diffs of complementary stepping stones relative
+    to ``incumbent`` so the evolver can directly recombine orthogonal mechanisms without hunting archive trees."""
+
+    chosen_labels: list[tuple[str, str]] = []
+    if pairs:
+        top = pairs[0]
+        a_lbl, b_lbl = str(top["a"]), str(top["b"])
+        if a_lbl in archived and b_lbl in archived:
+            chosen_labels = [
+                (a_lbl, f"擅长 {top['a_strength']}"),
+                (b_lbl, f"擅长 {top['b_strength']}"),
+            ]
+    if not chosen_labels:
+        viable = sorted(
+            (pt for pt in points if pt.delta > -0.002 and pt.label in archived),
+            key=lambda pt: (-pt.delta, -pt.win_share, pt.label),
+        )
+        seen_digests: set[str] = set()
+        for pt in viable:
+            if pt.digest in seen_digests or pt.digest == incumbent.digest:
+                continue
+            seen_digests.add(pt.digest)
+            chosen_labels.append((pt.label, f"Δ {pt.delta:+.4f}，胜率 {pt.win_share:.0%}"))
+            if len(chosen_labels) >= 2:
+                break
+    if len(chosen_labels) < 2:
+        return ""
+
+    per_budget = max(2_000, max_diff_chars // len(chosen_labels))
+    sections: list[tuple[str, str, Harness, list[dict[str, Any]]]] = []
+    for label, strength in chosen_labels:
+        cand_h = archived.get(label)
+        if cand_h is None:
+            continue
+        changes = [
+            ch for ch in diff(incumbent.root, cand_h.root, limit=per_budget)
+            if str(ch.get("path") or "").startswith("template/")
+        ]
+        if changes:
+            sections.append((label, strength, cand_h, changes))
+    if len(sections) < 2:
+        return ""
+
+    lines = [
+        "# 帕累托互补父本交叉参考（Inspiration Context）",
+        "",
+        "以下并列展示两个互补踏脚石版本相对当前在任版本的 `template/` 核心代码差异。"
+        "建议在 `variants/` 中把两者的正交有效结构（如分时距特征、异构子模型、稳健锚点）合并后"
+        "用 `screen_templates` 验证：",
+        "",
+    ]
+    for label, strength, cand_h, changes in sections:
+        lines += [
+            f"## 存档 `{label}`（`{cand_h.digest[:12]}` · {strength}）",
+            "",
+            f"- 摘要：{(cand_h.summary or '').strip()[:300]}",
+            "",
+            "```diff",
+        ]
+        patch_blob = "\n".join(str(ch.get("patch") or "") for ch in changes)
+        if len(patch_blob) > per_budget:
+            patch_blob = patch_blob[:per_budget] + "\n…（其余 diff 见 archive/" + label + "/）"
+        lines.append(patch_blob)
+        lines += ["```", ""]
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def _task_rows(tasks: Sequence[TaskSpec], benches: dict[str, Bench]) -> list[str]:
@@ -1543,15 +2304,47 @@ def _archive_rows(archived: dict[str, Harness]) -> list[str]:
             ""]
 
 
+def _discovery_bottleneck_hint(
+    generation: int, view: Mapping[str, Any], tasks: Sequence[Any], *, min_delta: float = 0.005
+) -> str:
+    """Strictly sanitized methodological bottleneck brief for post-Gen-1 / stagnant discovery (zero task IDs/scores)."""
+
+    stagnant = _trailing_stagnant_rounds(view)
+    if generation <= 1 and stagnant < 1:
+        return ""
+    multi_target = any(len(getattr(t, "targets", ())) >= 2 for t in tasks)
+    bullets = [
+        "中长预报时距（h > 1）残差技能显著低于短时距：单靠自回归滞后与全局分时距收缩权重微调已接近上限，"
+        "优先检索直接多步（direct multi-horizon）状态空间、物理守恒耦合或分时距异构子模型方法。",
+        "日变化爬坡/晨昏切换等快速跃变时段的残差远大于平稳期：优先检索状态门控（regime-switching / threshold gating）、"
+        "非对称/鲁棒损失或分段线性+梯度提升混合残差结构。",
+        "必须在标准 Python 科学计算栈（numpy / scipy / scikit-learn / statsmodels）内实现 O(1) 单步在线推理，"
+        "避免在每个预报起点重算全量历史特征矩阵（O(T²)）。",
+    ]
+    if multi_target:
+        bullets.insert(
+            1,
+            "多目标生态状态之间存在强物理耦合（如温湿度、辐射与碳水通量的能量/质量平衡），"
+            "优先检索跨目标联合状态滞后特征或向量自回归/多输出残差修正方案。",
+        )
+    local_failed = dead_ends((dict(view),), min_delta, current=str(view.get("run_id") or ""))
+    sat = saturated_mechanisms(local_failed)
+    if sat:
+        sat_names = "、".join(label for label, _vers in sat.values())
+        bullets.append(f"以下局部修补方向在本轮进化中已多次未通过采纳门槛，请避开同质方案：{sat_names}。")
+    return "\n".join(f"- {item}" for item in bullets)
+
+
 def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, settings: EvolverSettings,
                       tasks: Sequence[TaskSpec], benches: dict[str, Bench], limits: Limits, started: float,
-                      cancel: threading.Event | None, observe_search: Callable[[dict[str, Any]], None]):
+                      cancel: threading.Event | None, observe_search: Callable[[dict[str, Any]], None],
+                      bottleneck_hint: str = ""):
     """``discovery.discover_methods`` with this module's gateway and agent, which tests replace."""
 
     return discover_methods(
         root=root, trajectory=trajectory, runtime=runtime, settings=settings, tasks=tasks, benches=benches,
         limits=limits, started=started, cancel=cancel, observe_search=observe_search,
-        make_gateway_fn=make_gateway, run_agent_fn=run_agent,
+        make_gateway_fn=make_gateway, run_agent_fn=run_agent, bottleneck_hint=bottleneck_hint,
     )
 
 
@@ -1560,7 +2353,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
           incumbent: Harness, limits: Limits, forbidden: Sequence[str], minutes: float, tokens: int,
           deadline: float, archived: dict[str, Harness] | None = None,
           local_selection: str = DEFAULT_LOCAL_SELECTION, relay_note: str = "",
-          starting_label: str | None = None, operator_guide: str = "", fast_track_note: str = "") -> str:
+          starting_label: str | None = None, operator_guide: str = "", fast_track_note: str = "",
+          has_crossover_brief: bool = False, seeded_bases: Mapping[str, str] | None = None) -> str:
     gates = suite.gates
     confidence = adjusted_confidence(gates.confidence, len(names))
     critical = signed_rank_critical(len(tasks), (1 - confidence) / 2) if gates.test == "signed_rank" else -1
@@ -1586,6 +2380,16 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         f"上一阶段胜出版本 `{starting_label}`（在任版本为 `{incumbent.digest[:12]}`）"
         if starting_label
         else f"在任版本 `{incumbent.digest[:12]}`"
+    )
+    custom_seeds = {
+        cname: blbl for cname, blbl in (seeded_bases or {}).items()
+        if cname in names and blbl != starting_label
+    }
+    seeded_desc = "、".join(f"`candidates/{c}/` 已预置为踏脚石 `{b}`" for c, b in custom_seeds.items())
+    seed_note = (
+        f"（其中 {seeded_desc}，其余为{start_desc}副本）"
+        if custom_seeds
+        else f"，每个都已是{start_desc}的完整副本"
     )
     return "\n".join([
         f"# 第 {generation} 代：改进 Harness",
@@ -1639,7 +2443,7 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "",
         "## 你的产出",
         "",
-        f"- 候选：{candidate_list}，每个都已是{start_desc}的完整副本，直接修改，"
+        f"- 候选：{candidate_list}{seed_note}，直接修改，"
         "或先用 `reset_candidate` 换成在任版本或某个存档版本；",
         "- 理由：写在工作区根目录的 `proposals/<名字>.md`（已有模板），不要放进候选目录——候选目录里的每个文件都会成为"
         "这个 Harness 的一部分，交给内循环智能体；",
@@ -1677,8 +2481,16 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "",
         "## 证据（`evidence/`）",
         "",
-        "- `triage.md`：零 LLM 自动分诊报告（提交损耗/高分未交、本地→隐藏期过拟合反转、分时距瓶颈、"
-        "技能与钩子激活归因 ACT、以及 HDA 成本效率指标 ΔScore/MToken）；建议最先阅读；",
+        "- `triage.md`：零 LLM 自动分诊报告（模板结构复杂度与衰减诊断、本地检验期分相位/跃变残差剖析、"
+        "提交损耗、本地→隐藏期过拟合反转、分时距瓶颈、技能激活归因 ACT 及成本效率 HDA）；建议最先阅读；",
+        *(
+            [
+                "- `crossover_brief.md`：帕累托互补踏脚石父本的 `template/` 核心代码 Diff 并列对照"
+                "（平台期做算子交叉合并时直接参考）；"
+            ]
+            if has_crossover_brief
+            else []
+        ),
         "- `innovations.md`："
         "内循环踏脚石代码 Diff 池（自动提取未跨过单回合替换门槛但多窗口一致为正的物理特征与模型改动，"
         "含完整代码路径与 diff；平台期请优先浏览并移植到 `variants/` 做跨任务 `screen_templates` 验证）；",
@@ -1713,7 +2525,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 starting_label: str | None = None, extra_archived: Mapping[str, Harness] | None = None,
                 extra_known: Mapping[str, str] | None = None, relay_note: str = "",
                 allow_discovery: bool = True, stage_tag: str = "",
-                inherited_discovery: Mapping[str, Any] | None = None, fast_track_note: str = "") -> dict[str, Any]:
+                inherited_discovery: Mapping[str, Any] | None = None, fast_track_note: str = "",
+                shared_judged: dict[tuple[Any, ...], dict[str, dict[str, Any]]] | None = None,
+                local_evals: Mapping[str, Any] | None = None
+                ) -> dict[str, Any]:
     """One evolver session. ``inherited_discovery``: the research an earlier relay stage of this generation
     handed over (``fold.round_discovery``); a session that runs no discovery of its own reads it as its handoff,
     with its own web search off as after any discovery, and records it as ``inherited_discovery``.
@@ -1756,10 +2571,14 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             discovery_root = root.with_name(name + "-discovery")
             if method_registry is not None:
                 method_registry.check_agent_isolation(discovery_root, runtime)
+            disc_hint = _discovery_bottleneck_hint(
+                generation, view, tasks, min_delta=suite.gates.min_delta if suite is not None else 0.005
+            )
+            disc_extra = {"bottleneck_hint": disc_hint} if disc_hint else {}
             discovery, discovery_session = _discover_methods(
                 root=discovery_root, trajectory=trajectory.with_name(discovery_root.name), runtime=runtime,
                 settings=settings, tasks=tasks, benches=benches, limits=limits, started=started, cancel=cancel,
-                observe_search=observe_search)
+                observe_search=observe_search, **disc_extra)
             discovery["search_responses"] = dict(search_responses)
             # the research had its own time and tokens: the builder's budget starts now and whole, as in any other
             # generation (its gateway, made before the research only so that an unusable model fails first, has
@@ -1811,34 +2630,96 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         if starting is not None and starting.digest != incumbent.digest and starting_label in archived
         else None
     )
+    by_label = _combined_by_label(view, prior)
+    children = _children_counts(view, prior)
+    archived_digests = {label: h.digest for label, h in archived.items()}
+    # Keep candidates compared directly against the current incumbent strictly separate from cross-parent archives
+    # so large deltas measured against an older weaker incumbent never poison stepping-stone parent selection.
+    own_points = extract_points(by_label, archived_digests, parent=incumbent.digest)
+    cross_points: list[Any] = []
+    if len(own_points) < 2 and archived:
+        known_lbls = {pt.label for pt in own_points}
+        cross_points = [
+            pt for pt in extract_points(by_label, archived_digests, parent=None)
+            if pt.label not in known_lbls and pt.delta > 0.0
+        ]
+    pairs = crossover_pairs(own_points) or (crossover_pairs(cross_points) if cross_points else [])
+    brief_points = own_points if len(own_points) >= 2 else [*own_points, *cross_points]
+    stagnant = _trailing_stagnant_rounds(view)
+    seeded_bases: dict[str, str] = {}
+    seeded_scopes: dict[str, str] = {}
+    seeded_upgraded: set[str] = set()
+    seeded_behaviors: dict[str, str] = {}
+    if seed_base_label:
+        for candidate in names:
+            seeded_bases[candidate] = seed_base_label
+    elif stagnant >= 1 and len(names) >= 2 and starting is None:
+        stone = select_stepping_stone_parent(own_points, children)
+        if stone and stone["label"] in archived and archived[stone["label"]].digest != incumbent.digest:
+            seeded_bases[names[1]] = str(stone["label"])
+
     for candidate in names:
-        fork(seed_harness, work / "candidates" / candidate)
+        custom_base = seeded_bases.get(candidate)
+        if custom_base and custom_base != seed_base_label and custom_base in archived:
+            slot_scope, slot_upgraded = _seed_stepping_stone_slot(
+                incumbent, archived[custom_base], work / "candidates" / candidate, local_selection=local_selection
+            )
+            seeded_scopes[candidate] = slot_scope
+            if slot_upgraded:
+                seeded_upgraded.add(candidate)
+            with contextlib.suppress(HarnessError):
+                seeded_behaviors[candidate] = behavior_digest(Harness.load(work / "candidates" / candidate))
+            start_text = f"{custom_base}\n"
+        else:
+            fork(seed_harness, work / "candidates" / candidate)
+            start_text = f"{seed_base_label}\n" if seed_base_label else ""
         (work / "proposals" / f"{candidate}.md").write_text(
-            f"# 候选 {candidate}\n\n## 起点\n\n## 改了什么\n\n## 依据\n\n## 预期\n\n## 风险\n", encoding="utf-8")
+            f"# 候选 {candidate}\n\n## 起点\n{start_text}\n## 改了什么\n\n## 依据\n\n## 预期\n\n## 风险\n",
+            encoding="utf-8",
+        )
     forbidden = forbidden_terms(tasks)
+    max_targets = max((len(getattr(task, "targets", ())) for task in tasks), default=0)
+    season_map = {task.id: int(getattr(task, "season_steps", 24) or 24) for task in tasks}
     with Ledger(ledger_path) as ledger:
-        evidence = write_evidence(work / "evidence", ledger=ledger, view=view, tasks=[task.id for task in tasks],
-                                  names=_names(view, incumbent), expert_text=expert_text,
-                                  ensembles=ensemble_scores(view, benches.__getitem__), archived=archived, prior=prior,
-                                  incumbent=incumbent)
+        evidence = write_evidence(
+            work / "evidence", ledger=ledger, view=view, tasks=[task.id for task in tasks],
+            names=_names(view, incumbent), expert_text=expert_text,
+            ensembles=ensemble_scores(view, benches.__getitem__), archived=archived, prior=prior,
+            incumbent=incumbent, target_count=max_targets, local_evals=local_evals, season_by_task=season_map,
+        )
     if relay_note.strip():
         (work / "evidence" / "relay.md").write_text(relay_note, encoding="utf-8")
-    by_label = {version_label(other["run_id"], round_["generation"], cand["name"], current=view["run_id"]): cand
-                for other in (*prior, view) for round_, cand in _compared(other)}
-    children = _children_counts(view, prior)
-    points = extract_points(by_label, {label: h.digest for label, h in archived.items()}, parent=incumbent.digest)
+    crossover_md = render_crossover_brief(incumbent, archived, pairs, brief_points)
+    if crossover_md:
+        (work / "evidence" / "crossover_brief.md").write_text(crossover_md, encoding="utf-8")
+    failed = dead_ends((*prior, view), suite.gates.min_delta if suite is not None else 0.0, current=run_id)
+    sat = saturated_mechanisms(failed)
+    custom_seeded_bases = {c: b for c, b in seeded_bases.items() if b != seed_base_label}
     op_guide = operator_schedule_section(
-        names, points=points, children_counts=children, pairs=crossover_pairs(points)
+        names, points=own_points, children_counts=children, pairs=pairs,
+        seeded_bases=custom_seeded_bases, has_crossover_brief=bool(crossover_md),
     )
+    if sat:
+        sat_lines = [
+            "### 历史饱和死胡同预警（请勿重复微调）",
+            "",
+            *[
+                f"- **{human_label}**：已在 {len(vers)} 个候选（{'、'.join(vers[:4])}）中未通过终审门槛，"
+                "请勿再提交仅微调该机制的候选。"
+                for _cid, (human_label, vers) in sat.items()
+            ],
+            "",
+        ]
+        op_guide = (op_guide.rstrip() + "\n\n" + "\n".join(sat_lines)) if op_guide.strip() else "\n".join(sat_lines)
     (work / "EVOLVE.md").write_text(brief(
         generation=generation, suite=suite, tasks=tasks, benches=benches, names=names, repeats=repeats,
         episode_minutes=episode_minutes, episode_tokens=episode_tokens, model=model, incumbent=incumbent,
         limits=limits, forbidden=forbidden, minutes=settings.minutes, tokens=gateway.token_budget, deadline=deadline,
         archived=archived, local_selection=local_selection, relay_note=relay_note, starting_label=seed_base_label,
-        operator_guide=op_guide, fast_track_note=fast_track_note,
+        operator_guide=op_guide, fast_track_note=fast_track_note, has_crossover_brief=bool(crossover_md),
+        seeded_bases=seeded_bases,
     ), encoding="utf-8")
     events = Events(ledger_path, run_id, frozenset({"evolver_note", "expert_question"}))
-    failed = dead_ends((*prior, view), suite.gates.min_delta if suite is not None else 0.0, current=run_id)
     known = known_versions(view, incumbent, prior)
     if extra_known:
         known.update(extra_known)
@@ -1848,11 +2729,17 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          generation=generation, cancel=cancel, pinned=model is not None, archived=archived,
                          known=known, workers=workers,
                          method_research=method_research, method_registry=method_registry,
-                         stagnant_rounds=_trailing_stagnant_rounds(view), dead_ends=failed,
-                         local_selection=local_selection)
-    if seed_base_label:
-        for candidate in names:
-            tools.bases[candidate] = seed_base_label
+                         stagnant_rounds=stagnant, dead_ends=failed,
+                         local_selection=local_selection, stage_prefix=stage_tag.lstrip("-"),
+                         shared_judged=shared_judged)
+    for candidate, base_lbl in seeded_bases.items():
+        tools.bases[candidate] = base_lbl
+        if candidate in seeded_scopes:
+            tools._base_scopes[candidate] = seeded_scopes[candidate]
+        if candidate in seeded_upgraded:
+            tools._upgraded_backtests.add(candidate)
+        if candidate in seeded_behaviors:
+            tools._seeded_behaviors[candidate] = seeded_behaviors[candidate]
     agent = AgentSpec(model=settings.model, reasoning_effort=settings.reasoning_effort,
                       web_search=method_research != "supplied" and discovery is None,
                       subagent_depth=1, parallel_tool_calls=10)

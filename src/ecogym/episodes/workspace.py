@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import csv
 import json
-import math
 import time
 from pathlib import Path
 from typing import Any
@@ -21,6 +20,7 @@ import numpy as np
 
 from ..evaluation.harness import Bench
 from ..kernel import clock
+from ..kernel.canonical import finite_float
 from .judge import Limits, episode_of, iso, predictor_spec, reference_scores, visible_columns
 
 SCORED_STAGE = "model_selection"
@@ -62,15 +62,6 @@ def _autocorr(series: np.ndarray, lag: int) -> float | None:
     if sx <= 1e-12 or sy <= 1e-12:
         return None
     return float(np.corrcoef(x, y)[0, 1])
-
-
-def _finite_float(value: Any, digits: int | None = None) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    out = float(value)
-    if not math.isfinite(out):
-        return None
-    return round(out, digits) if digits is not None else out
 
 
 def data_profile(
@@ -129,9 +120,9 @@ def data_profile(
     if start_report and start_report.get("cells"):
         cells = [
             cell for cell in start_report["cells"]
-            if _finite_float(cell.get("skill")) is not None
+            if finite_float(cell.get("skill")) is not None
         ]
-        score = _finite_float(start_report.get("score"))
+        score = finite_float(start_report.get("score"))
         score_s = f"{score:+.4f}" if score is not None else "–"
         lines += [
             "",
@@ -159,8 +150,8 @@ def data_profile(
                 "|---|---:|---:|---:|---:|",
             ]
             for cell in ordered_cells:
-                rmse = _finite_float(cell.get("rmse"))
-                base_rmse = _finite_float(cell.get("baseline_rmse"))
+                rmse = finite_float(cell.get("rmse"))
+                base_rmse = finite_float(cell.get("baseline_rmse"))
                 rmse_s = f"{rmse:.4g}" if rmse is not None else "–"
                 base_s = f"{base_rmse:.4g}" if base_rmse is not None else "–"
                 lines.append(
@@ -219,24 +210,24 @@ def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
     if start_report is not None:
         cells_map = {
             str(cell["cell"]): {
-                "skill": _finite_float(cell.get("skill"), 4),
-                "rmse": _finite_float(cell.get("rmse"), 6),
-                "baseline_rmse": _finite_float(cell.get("baseline_rmse"), 6),
+                "skill": finite_float(cell.get("skill"), 4),
+                "rmse": finite_float(cell.get("rmse"), 6),
+                "baseline_rmse": finite_float(cell.get("baseline_rmse"), 6),
                 "n": int(cell.get("n", 0)),
             }
             for cell in (start_report.get("cells") or ())
-            if _finite_float(cell.get("skill")) is not None
+            if finite_float(cell.get("skill")) is not None
         }
         raw_interval = start_report.get("interval") or []
-        clean_interval = [_finite_float(v, 4) for v in raw_interval]
+        clean_interval = [finite_float(v, 4) for v in raw_interval]
         valid_interval = len(clean_interval) == 2 and all(v is not None for v in clean_interval)
         start_eval = {
             "status": start_report.get("status"),
-            "score": _finite_float(start_report.get("score"), 4),
+            "score": finite_float(start_report.get("score"), 4),
             "interval": clean_interval if valid_interval else [],
-            "coverage": _finite_float(start_report.get("coverage", 0.0), 3),
-            "fit_seconds": _finite_float(start_report.get("fit_seconds"), 3),
-            "seconds": _finite_float(start_report.get("seconds"), 3),
+            "coverage": finite_float(start_report.get("coverage", 0.0), 3),
+            "fit_seconds": finite_float(start_report.get("fit_seconds"), 3),
+            "seconds": finite_float(start_report.get("seconds"), 3),
             "cells": cells_map,
         }
         (data_dir / "start_eval.json").write_text(

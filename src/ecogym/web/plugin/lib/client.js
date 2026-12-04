@@ -1182,7 +1182,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             h("span", { className: "eg-row-main" },
               h("div", { className: "eg-row-title" }, run.label || run.run_id),
               h("div", { className: "eg-row-meta" }, [run.suite?.title || run.suite?.id, `第 ${run.rounds_finished ?? 0} / ${run.generations ?? "?"} 代`,
-                `采纳 ${run.adoptions ?? 0} 次`, `${run.episodes ?? 0} 个回合`, run.tokens ? `${tokens(run.tokens)} token` : null, when(run.started_at)].filter(Boolean).join(" · ")),
+                `采纳 ${run.adoptions ?? 0} 次`, `${run.episodes ?? 0} 个回合${run.fast_evaluations ? ` · ${run.fast_evaluations} 次直评` : ""}`, run.tokens ? `${tokens(run.tokens)} token` : null, when(run.started_at)].filter(Boolean).join(" · ")),
               h(GainTags, { verified: run.verified, style: { marginTop: "4px" } })),
             h("span", { className: "eg-row-side" }, h(Tag, { tone }, text), run.ended_early ? h(Tag, { title: "停下后就此结束，剩下的代没有运行" }, "提前结束") : null,
               run.verifying ? h(Tag, { tone: "info" }, "验证中") : null));
@@ -1237,22 +1237,52 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     function runFacts(view) {
       const rounds = view.rounds || [];
       const done = rounds.filter((round) => round.generation > 0 && round.finished).length;
-      const episodes = rounds.flatMap((round) => round.episodes || []);
-      const failures = episodes.filter((item) => !SCORED.includes(item.status)).length;
+      const seen = new Set();
+      const allEntries = [];
+      for (const round of rounds) {
+        for (const stage of round.relay_stages || []) {
+          for (const item of stage.episodes || []) {
+            if (item.episode && seen.has(item.episode)) continue;
+            if (item.episode) seen.add(item.episode);
+            allEntries.push(item);
+          }
+        }
+        for (const item of round.episodes || []) {
+          if (item.episode && seen.has(item.episode)) continue;
+          if (item.episode) seen.add(item.episode);
+          allEntries.push(item);
+        }
+      }
+      const agentEpisodes = allEntries.filter((item) => !item.fast_track);
+      const fastCount = allEntries.filter((item) => item.fast_track).length;
+      const failures = agentEpisodes.filter((item) => !SCORED.includes(item.status)).length;
       // what the run spent: every attempt and evolver session the service counted (view.spent), retries, rounds cut
       // short and holdout episodes included; the rounds alone hold only the episodes the comparisons used
       const spent = view.spent;
+      const evSessions = rounds.flatMap((round) => {
+        const earlier = round.earlier_evolvers || [];
+        const relay = round.relay_evolvers || [];
+        if (relay.length) {
+          return [...earlier, ...relay, ...(round.evolver && round.evolver.relay_stage == null ? [round.evolver] : [])];
+        }
+        return [...earlier, round.evolver].filter(Boolean);
+      });
       const used = isNum(spent?.tokens) ? spent.tokens
-        : [...episodes, ...rounds.flatMap((round) => [...(round.earlier_evolvers || []), round.evolver].filter(Boolean))]
-          .reduce((sum, item) => sum + (item.tokens || 0), 0);
+        : [...allEntries, ...evSessions].reduce((sum, item) => sum + (item.tokens || 0), 0);
       const attempts = (spent?.episodes?.attempts ?? 0) + (spent?.verification?.attempts ?? 0);
-      const extra = attempts > episodes.length ? `，共启动 ${attempts} 次（含重试、中断和留出验证）` : "";
+      const fastText = fastCount ? `，另 ${fastCount} 次模板直评` : "";
+      const extra = attempts > agentEpisodes.length ? `，共启动 ${attempts} 次真实回合（含重试、中断和留出验证）` : "";
       const start = timeOf(view.started_at);
       const end = view.status === "running" ? Date.now() : timeOf(view.finished_at || view.updated_at);
+      const wallSec = isNum(view.result?.wall_seconds) ? view.result.wall_seconds : (start !== null && end !== null ? (end - start) / 1000 : null);
+      const activeSec = view.status !== "running" && isNum(view.result?.seconds) ? view.result.seconds : wallSec;
+      const timeText = activeSec !== null
+        ? `用时 ${duration(activeSec)}${wallSec !== null && wallSec - activeSec >= 300 ? `（含中断挂起总跨度 ${duration(wallSec)}）` : ""}`
+        : null;
       return [`第 ${done} / ${view.config?.generations ?? "?"} 代`, `采纳 ${(view.adoptions || []).length} 次`,
-        `${episodes.length} 个回合进入比较${failures ? `（${failures} 个故障或中断）` : ""}${extra}`,
+        `${agentEpisodes.length} 个回合进入比较${failures ? `（${failures} 个故障或中断）` : ""}${fastText}${extra}`,
         used ? `${tokens(used)} token${spent ? "（全部尝试）" : ""}` : null,
-        `用时 ${duration(start !== null && end !== null ? (end - start) / 1000 : null)}`].filter(Boolean);
+        timeText].filter(Boolean);
     }
 
     const RUN_SECTIONS = [["overview", "概览"], ["process", "每一代"], ["versions", "版本与成绩"], ["settings", "设置"]];
@@ -2071,7 +2101,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 h(Link, { onClick: () => go({ page: "evolver", id: `${view.run_id}|${round.generation}|${st.stage}`, back }) },
                   "看本阶段评审 →")) : null),
             h("div", { className: "eg-faint", style: { marginTop: "4px" } },
-              `出发版本：${startLabel} · 抽样任务（${tasks.length}）：${tasks.map((task) => taskName(catalog, task)).join("、") || "–"}`),
+              `出发版本：${startLabel}${st.evolver?.model ? ` · 评审模型：${st.evolver.model}` : ""} · 抽样任务（${tasks.length}）：${tasks.map((task) => taskName(catalog, task)).join("、") || "–"}`),
             ranking.length ? h(Table, { head: ["阶段候选", ["配对均差 Δ", "num"], ["更好 / 配对", "num"], ["候选均分", "num"], "结论"] },
               ranking.map((row) => h("tr", { key: row.name, id: `eg-cand-${index}-${row.name}` },
                 h("td", null, h("b", null, row.label || row.name), " ", h(Mono, null, short(row.digest)),
@@ -2145,7 +2175,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const external = round.public_references;
       return h(Fragment, null,
         h("div", { className: "eg-story-sub" }, [evolver.status === "finished" ? null : SESSION_STATUS[evolver.status]?.[0] || evolver.status,
-          duration(evolver.seconds), evolver.tokens ? `${tokens(evolver.tokens)} token` : null, `${evolver.llm_calls ?? "–"} 次模型调用`,
+          evolver.model || null, duration(evolver.seconds), evolver.tokens ? `${tokens(evolver.tokens)} token` : null, `${evolver.llm_calls ?? "–"} 次模型调用`,
           session?.turns ? `${session.turns} 步` : null, evolver.continuations ? `含 ${evolver.continuations} 段续跑` : null].filter(Boolean).join(" · "),
         steps ? h(Fragment, null, " · ", h(Link, { onClick: page }, "看评审的每一步 →")) : null),
         trouble ? h(Alert, { tone: "danger" }, h("b", null, trouble[0]), trouble[1]) : null,
@@ -2363,8 +2393,11 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           `增益超过实用门槛 ${signed(gates?.min_delta, 3)}，区间 ${range} 整个在 0 以上，没有任务可信变差。`);
       }
       if (reason === "pareto_improvement") {
-        return h(Fragment, null, head, h("b", { className: "eg-good" }, " 采纳（快速通道）："),
-          `每个版本的模板在每个任务上评了一次，成绩是确定的：增益超过实用门槛 ${signed(gates?.min_delta, 3)}，没有任务变差超过 0.0005，所以区间 ${range} 包含 0 也采纳。`);
+        const aboveGate = isNum(decision?.delta) && isNum(gates?.min_delta) && decision.delta > gates.min_delta;
+        return h(Fragment, null, head, h("b", { className: "eg-good" }, " 采纳（确定性 · 帕累托改进）："),
+          aboveGate
+            ? `模板成绩是确定的：增益超过实用门槛 ${signed(gates?.min_delta, 3)}，没有任务变差超过 0.0005，所以区间 ${range} 包含 0 也采纳。`
+            : `模板成绩是确定的：区间 ${range} 整体大于 0 且没有任务变差超过 0.002（平台期严格帕累托改进）。`);
       }
       if (reason === "interval_crosses_zero") {
         return h(Fragment, null, head, h("b", null, " 不采纳："),
@@ -3105,7 +3138,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           ["每个版本每个任务的回合", String(config.repeats ?? "–")],
           ["回合预算", `${config.minutes} 分钟，${Number(config.tokens || 0).toLocaleString()} 计费 token`],
           ["内循环模型", config.model || "由 Harness 决定"],
-          ["评审智能体", `${config.evolver_model}，${config.evolver_minutes} 分钟，${Number(config.evolver_tokens || 0).toLocaleString()} 计费 token`],
+          ["评审智能体", `${config.evolver_model}${(config.evolver_models || []).length ? `（轮换：${config.evolver_models.join("、")}）` : ""}，${config.evolver_minutes} 分钟，${Number(config.evolver_tokens || 0).toLocaleString()} 计费 token`],
           ["方法调查", ({ autonomous: "由评审智能体自主调查", supplied: "提供已登记的外部方法" })[config.method_research] || "沿用内部证据与存档"],
           ["提交选择", ({ "walk_forward/1": "双折因果前滚检验", "best_local/1": "保留最高分合格提交", "rolling_blocks/1": "要求多窗口一致" })[config.local_selection] || "使用最后一次合格提交"],
           ["并发 / 重试", `${config.concurrency} / ${config.retries}`],
@@ -3163,29 +3196,51 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
 
     function NewEvolutionForm({ go, catalog }) {
+      const SAVED_SCHEMA = 2;
       const suites = catalog?.suites || [];
       const defaults = catalog?.evolve_defaults || {};
       const routes = useModelRoutes(catalog);
       const recommended = suites.find((item) => item.recommended) || suites[0];
-      const [values, setValues] = useState(() => {
-        let saved = {};
-        try {
-          saved = JSON.parse(localStorage.getItem(SAVED) || "{}") || {};
-        } catch {
-          saved = {};
+      const buildInitialValues = (rawSaved = null) => {
+        let saved = rawSaved;
+        if (saved === null) {
+          try {
+            saved = JSON.parse(localStorage.getItem(SAVED) || "{}") || {};
+          } catch {
+            saved = {};
+          }
+        }
+        if (saved._schema !== SAVED_SCHEMA) {
+          saved = { ...saved };
+          if (saved.harness === "seed") delete saved.harness;
+          if (saved.local_selection === "single_window/1" || saved.local_selection === "best_local/1") {
+            delete saved.local_selection;
+          }
         }
         const chosen = suites.find((item) => item.id === saved.suite) || recommended;
+        const fieldKeys = [...new Set([...Object.keys(defaults), "evolver_models"])];
         const start = { suite: chosen?.id || "", label: "",
-          ...Object.fromEntries(Object.keys(defaults).map((key) => [key, saved[key] ?? defaults[key] ?? ""])) };
+          ...Object.fromEntries(fieldKeys.map((key) => {
+            const raw = saved[key] ?? defaults[key] ?? "";
+            return [key, Array.isArray(raw) ? raw.join(", ") : raw];
+          })) };
         if (start.method_research === "supplied" && !catalog?.method_registry_available) {
           start.method_research = defaults.method_research;
         }
         // the episodes per task the suite is designed for, unless the saved form was for this suite
         if (chosen?.repeats && !(saved.suite === chosen.id && saved.repeats)) start.repeats = chosen.repeats;
         return { ...start, model: modelRef(start.model), evolver_model: modelRef(start.evolver_model) };
-      });
+      };
+      const [values, setValues] = useState(() => buildInitialValues());
       const [busy, setBusy] = useState(false);
       const [problem, setProblem] = useState("");
+      const resetDefaults = () => {
+        try { localStorage.removeItem(SAVED); } catch {}
+        setValues((old) => buildInitialValues({
+          _schema: SAVED_SCHEMA, model: old.model, evolver_model: old.evolver_model, evolver_models: old.evolver_models,
+        }));
+        toast("已恢复推荐默认配置（保留模型选择）");
+      };
       const set = (key) => (event) => {
         const value = event.target.value;
         setValues((old) => {
@@ -3229,15 +3284,23 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         setProblem("");
         if (!values.suite) return setProblem("请选择任务组");
         const body = { suite: values.suite, label: values.label.trim() };
-        for (const key of Object.keys(defaults)) {
+        for (const key of new Set([...Object.keys(defaults), "evolver_models"])) {
           if (typeof defaults[key] === "boolean") {
             body[key] = values[key] === true || values[key] === "true";
+            continue;
+          }
+          if (key === "evolver_models" || Array.isArray(defaults[key])) {
+            const items = [...new Set(
+              (Array.isArray(values[key]) ? values[key] : String(values[key] ?? "").split(/[,，]/))
+                .map((part) => String(part).trim()).filter(Boolean)
+            )];
+            if (items.length) body[key] = items;
             continue;
           }
           const value = String(values[key] ?? "").trim();
           if (value !== "") body[key] = typeof defaults[key] === "number" ? Number(value) : value;
         }
-        localStorage.setItem(SAVED, JSON.stringify({ ...body, label: undefined }));
+        try { localStorage.setItem(SAVED, JSON.stringify({ ...body, label: undefined, _schema: SAVED_SCHEMA })); } catch {}
         setBusy(true);
         try {
           const started = await api(Api.evolutions, { body });
@@ -3252,15 +3315,19 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const check = (key, label) => h("label", { className: "eg-check", key },
         h("input", { type: "checkbox", checked: checked(key), onChange: (event) => setValues((old) => ({ ...old, [key]: event.target.checked })) }), label);
       const estimate = `最多 ${episodes} 个回合${rs > 1 ? `（含每代 ${rs} 阶段接力快筛 ${relayEpsPerGen} 回合）` : ""}和 ${evolverSessions} 次评审会话，约 ${hours.toFixed(1)} 小时，计费 token 上限约 ${(budget / 1e6).toFixed(0)}M。`;
+      const harnessHint = String(values.harness || "").trim() === "seed"
+        ? "⚠ 当前填为 seed（将退回朴素初始模板，不继承历史采纳版本）；常规实验建议填 latest"
+        : "latest（只在这个任务组的训练任务上进化出的最新版本，没有时用 seed）、seed（自带的初始版本），或以前采纳的版本的摘要前缀";
       return h("form", { onSubmit: submit },
         h("button", { type: "button", className: "eg-back", onClick: () => go({ page: null }) }, "← 全部进化运行"),
-        h(PageHead, { title: "新建 Harness 进化", text: "第 0 代先让起点 Harness 在每个训练任务上跑一遍，作为基线。之后每一代，评审智能体读完成绩和过程，改出几个候选；候选和在任版本在每个训练任务上同时跑，只有可信地更好才换上。运行在后台进行，关闭页面不影响。" }),
+        h(PageHead, { title: "新建 Harness 进化", text: "第 0 代先让起点 Harness 在每个训练任务上跑一遍，作为基线。之后每一代，评审智能体读完成绩和过程，改出几个候选；候选和在任版本在每个训练任务上同时跑，只有可信地更好才换上。运行在后台进行，关闭页面不影响。" },
+          h(Button, { type: "button", onClick: resetDefaults }, "恢复推荐默认")),
         h(Card, { title: "1. 进化什么", hint: suite ? `训练任务 ${n} 个：${suite.train.map((task) => taskShort(catalog, task)).join("、")}；留出任务 ${suite.holdout_tasks} 个，只在最后验证时运行。` : "没有可用的任务组。" },
           h("div", { className: "eg-form" },
             h("label", { className: "eg-field", style: { gridColumn: "span 2" } }, h("span", null, "任务组"),
               h("select", { className: "eg-input", value: values.suite, onChange: set("suite") }, suites.map((item) => h("option", { key: item.id, value: item.id },
                 `${item.title}（${item.id}）${item.recommended ? " · 推荐" : ""}`)))),
-            field("harness", "起点 Harness", { autoComplete: "off" }, "latest（只在这个任务组的训练任务上进化出的最新版本，没有时用 seed）、seed（自带的初始版本），或以前采纳的版本的摘要前缀"),
+            field("harness", "起点 Harness", { autoComplete: "off" }, harnessHint),
             h("label", { className: "eg-field", style: { gridColumn: "1 / -1" } }, h("span", null, "标签（可选）"),
               h("input", { className: "eg-input", maxLength: 200, value: values.label, onChange: set("label"), placeholder: "说明这次运行，例如：温室任务组，10 代 × 2 个候选，低负载" }))),
           suite ? h(Details, { summary: "这个任务组怎样决定采纳" }, hint(designText(suite, k, r)),
@@ -3292,7 +3359,18 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
               empty: `由 Harness 决定（起点版本用 ${catalog?.harness_model || "DeepSeek"}）`,
               note: "固定后，每个回合都用这个模型；不固定时由各版本 Harness 的 [agent] 决定（支持 <提供方>/<模型> 或 DeepSeek 模型 id）。" }),
             h(ModelSelect, { label: "评审智能体（改 Harness）", value: values.evolver_model, onChange: set("evolver_model"), routes,
-              note: "每一代读证据、写候选的评审会话用这个模型。" })),
+              note: "每一代读证据、写候选的评审会话用这个模型。" }),
+            h("label", { className: "eg-field", style: { gridColumn: "1 / -1" } },
+              h("span", null, "评审模型轮换列表（可选）"),
+              h("input", {
+                className: "eg-input",
+                name: "evolver_models",
+                autoComplete: "off",
+                value: values.evolver_models ?? "",
+                onChange: set("evolver_models"),
+                placeholder: "例如：deepseek-reasoner, anthropic/claude-sonnet（逗号分隔，留空不轮换）",
+              }),
+              h("small", null, "留空则每代都用上面的主评审模型；填写额外模型后，与主评审模型组成轮换环，按代次/接力阶段交替出题（支持 <提供方>/<模型> 或 DeepSeek 模型 id）。"))),
           (() => {
             const pair = pickAsymmetricModels(routes);
             if (!pair) return null;
@@ -3717,6 +3795,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h("div", { className: "eg-meta" },
             h("span", null, h("b", null, "运行"), h(Link, { onClick: () => go(toRun) }, data.run_id)),
             stage ? h("span", null, h("b", null, "接力阶段"), `第 ${stage}${data.total_stages ? ` / ${data.total_stages}` : ""} 段`) : null,
+            session.model ? h("span", null, h("b", null, "模型"), session.model) : null,
             h("span", null, h("b", null, "这一代的在任"), h(Mono, null, short(data.incumbent))),
             h("span", null, h("b", null, "开始"), when(data.started_at, true))))),
         trouble ? h(Alert, { tone: "danger" }, h("b", null, trouble[0]), trouble[1]) : null,

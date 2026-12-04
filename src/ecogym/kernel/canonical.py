@@ -56,10 +56,28 @@ def canonical_json(value: Any) -> str:
     )
 
 
+def finite_float(value: Any, digits: int | None = None) -> float | None:
+    """Return ``float(value)`` (optionally rounded to ``digits``) when ``value`` is a finite real number
+    (excluding booleans), else ``None``."""
+
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        return None
+    number = float(value)
+    if not math.isfinite(number):
+        return None
+    return round(number, digits) if digits is not None else number
+
+
+def is_finite(value: Any) -> bool:
+    """Whether ``value`` is a finite real number (excluding booleans)."""
+
+    return finite_float(value) is not None
+
+
 def digest(value: Any) -> str:
     """SHA-256 hex digest of the canonical JSON encoding of ``value``."""
 
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
 
 
-__all__ = ["canonical_json", "digest", "jsonable"]
+__all__ = ["canonical_json", "digest", "finite_float", "is_finite", "jsonable"]

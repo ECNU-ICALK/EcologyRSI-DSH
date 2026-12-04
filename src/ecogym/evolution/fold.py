@@ -330,21 +330,36 @@ def _closing(view: dict[str, Any], event: Event) -> None:
             view["verification"]["sealed"][stage] = {"at": event.at, **event.body}
 
 
+def round_episodes(round_: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Every episode recorded in one round and its intra-generation relay stages (deduplicated by episode id)."""
+
+    found: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for stage in round_.get("relay_stages") or ():
+        for item in stage.get("episodes") or ():
+            ep = item.get("episode")
+            if ep and ep in seen:
+                continue
+            if ep:
+                seen.add(ep)
+            found.append(item)
+    for item in round_.get("episodes") or ():
+        ep = item.get("episode")
+        if ep and ep in seen:
+            continue
+        if ep:
+            seen.add(ep)
+        found.append(item)
+    return found
+
+
 def all_round_episodes(view: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Every episode recorded in the run's rounds and intra-generation relay stages (deduplicated by episode id)."""
 
     found: list[dict[str, Any]] = []
     seen: set[str] = set()
     for round_ in view["rounds"]:
-        for stage in round_.get("relay_stages") or ():
-            for item in stage.get("episodes") or ():
-                ep = item.get("episode")
-                if ep and ep in seen:
-                    continue
-                if ep:
-                    seen.add(ep)
-                found.append(item)
-        for item in round_["episodes"]:
+        for item in round_episodes(round_):
             ep = item.get("episode")
             if ep and ep in seen:
                 continue
@@ -363,7 +378,7 @@ def evolver_sessions(view: dict[str, Any]) -> list[dict[str, Any]]:
         relay_evs = round_.get("relay_evolvers") or []
         if relay_evs:
             found.extend(relay_evs)
-            if round_.get("evolver") and round_["evolver"] is not relay_evs[-1]:
+            if round_.get("evolver") and round_["evolver"] != relay_evs[-1]:
                 found.append(round_["evolver"])
         elif round_.get("evolver"):
             found.append(round_["evolver"])
@@ -427,13 +442,22 @@ def verified_gains(view: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def summary(view: dict[str, Any], spent: dict[str, Any] | None = None) -> dict[str, Any]:
-    """A run's listing. ``episodes`` counts the episodes its comparisons used; with ``spent`` (``spending``),
-    ``tokens`` is what the run spent on every attempt and session, ``attempts`` how many episodes it started.
-    Without it, ``tokens`` covers those comparison episodes and the recorded evolver sessions only."""
+    """A run's listing. ``episodes`` counts the agent episodes its comparisons used (``fast_evaluations`` counts
+    deterministic template evaluations); with ``spent`` (``spending``), ``tokens`` is what the run spent on every
+    attempt and session, ``attempts`` how many episodes it started. Without it, ``tokens`` covers those comparison
+    episodes and the recorded evolver sessions only."""
 
     rounds = view["rounds"]
     episodes = all_round_episodes(view)
+    agent_episodes = [item for item in episodes if not item.get("fast_track")]
+    fast_evaluations = [item for item in episodes if item.get("fast_track")]
     sessions = [*episodes, *evolver_sessions(view)]
+    result = view.get("result") or {}
+    timing = {
+        key: result[key]
+        for key in ("seconds", "wall_seconds")
+        if isinstance(result.get(key), (int, float))
+    }
     extra = {} if spent is None else {"tokens": spent["tokens"], "metered_tokens": spent["metered_tokens"],
                                       "attempts": spent["episodes"]["attempts"] + spent["verification"]["attempts"],
                                       "spent": spent}
@@ -443,7 +467,8 @@ def summary(view: dict[str, Any], spent: dict[str, Any] | None = None) -> dict[s
         "suite": view["suite"], "seed": view["seed"], "incumbent": view["incumbent"],
         "generations": view["config"]["generations"],
         "rounds_finished": sum(1 for round_ in rounds if round_["finished"] and round_["generation"] > 0),
-        "adoptions": len(view["adoptions"]), "episodes": len(episodes),
+        "adoptions": len(view["adoptions"]), "episodes": len(agent_episodes),
+        "fast_evaluations": len(fast_evaluations),
         "candidates": sum(len(round_["candidates"]) for round_ in rounds),
         "tokens": sum(item.get("tokens") or 0 for item in sessions),
         "metered_tokens": sum(item.get("metered_tokens") or 0 for item in sessions),
@@ -458,9 +483,10 @@ def summary(view: dict[str, Any], spent: dict[str, Any] | None = None) -> dict[s
         "adoption_gains": [item.get("delta") for item in view["adoptions"]],
         "ended_early": bool(view.get("ended_early")),
         "error": (view.get("error") or "")[:300] or None,
+        **timing,
         **extra,
     }
 
 
 __all__ = ["EVENT_KINDS", "SCORED_STATUSES", "START", "all_round_episodes", "evolver_sessions", "fold",
-           "round_discovery", "round_research", "round_sessions", "spending", "summary"]
+           "round_discovery", "round_episodes", "round_research", "round_sessions", "spending", "summary"]

@@ -93,6 +93,20 @@ PREDICTIONS = "scored.npz"
 CONTINUE_SHARE = 0.25  # an agent that ends with more than this share of its time left gets a follow-up session
 MAX_CONTINUATIONS = 3
 STALL_SHARE = 0.5  # an episode whose agent waited on failed model calls for more of its time is infra_failed
+ZERO_PROGRESS_STALL_SHARE = 0.15  # timeout with zero local evals/submissions after provider stalls is infra_failed
+
+
+def _provider_starved(session: Session, tools: EpisodeTools, budget: float) -> str | None:
+    """Return a stall diagnostic when provider stalls invalidated an episode's measurement."""
+
+    if session.stalled_seconds > STALL_SHARE * budget:
+        return (f"failed model calls kept the agent from working for "
+                f"{session.stalled_seconds:.0f} of its {budget:.0f} seconds")
+    if (session.status == "timeout" and tools.evaluations == 0 and len(tools.submissions) == 0
+            and session.stalled_seconds >= ZERO_PROGRESS_STALL_SHARE * budget):
+        return (f"provider stalls ({session.stalled_seconds:.0f} of {budget:.0f} seconds) "
+                "starved the episode to timeout before any local evaluation or submission")
+    return None
 
 
 def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float):
@@ -314,8 +328,9 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             raise selection_error
         status = session.status
         budget = config.minutes * 60
-        if status != "infra_failed" and session.stalled_seconds > STALL_SHARE * budget:
-            status = "infra_failed"  # the provider, not the harness: most of the time went to waiting on it
+        stalled_note = _provider_starved(session, tools, budget) if status != "infra_failed" else None
+        if stalled_note is not None:
+            status = "infra_failed"  # the provider, not the harness: stalls invalidated this episode
         if status == "infra_failed":
             # Do not burn hidden-stage judge CPU slots on provider-stalled episodes that loop.py will discard.
             finished = {
@@ -324,9 +339,8 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "score": None, "local_check": LOCAL_STAGE,
                 "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
             }
-            if status != session.status:
-                finished["stalled"] = (f"failed model calls kept the agent from working for "
-                                       f"{session.stalled_seconds:.0f} of its {budget:.0f} seconds")
+            if stalled_note is not None:
+                finished["stalled"] = stalled_note
             events("episode_finished", finished)
             return {"episode": episode_id, **finished, "scored": {}, "predictions": None}
         if final is not None:
@@ -366,21 +380,15 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                    "start": bool(final.get("start")) if final else False, "predictions": PREDICTIONS,
                    "predictions_digest": file_digest(stored)})
     events("episode_scored", scored)
-    status = session.status
-    budget = config.minutes * 60
-    if status != "infra_failed" and session.stalled_seconds > STALL_SHARE * budget:
-        status = "infra_failed"  # the provider, not the harness: most of the time went to waiting on it
     finished = {
-        **session.to_dict(), "status": status, "local_evaluations": tools.evaluations,
+        **session.to_dict(), "status": session.status, "local_evaluations": tools.evaluations,
         "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
         "score": scored["score"], "local_check": LOCAL_STAGE,
         "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
     }
-    if status != session.status:
-        finished["stalled"] = (f"failed model calls kept the agent from working for {session.stalled_seconds:.0f} "
-                               f"of its {budget:.0f} seconds")
     events("episode_finished", finished)
     return {"episode": episode_id, **finished, "scored": scored, "predictions": str(trajectory / PREDICTIONS)}
 
 
-__all__ = ["EVENT_KINDS", "PREDICTIONS", "PROMPT", "EpisodeConfig", "Events", "run_episode"]
+__all__ = ["EVENT_KINDS", "PREDICTIONS", "PROMPT", "STALL_SHARE", "ZERO_PROGRESS_STALL_SHARE",
+           "EpisodeConfig", "Events", "_provider_starved", "run_episode"]

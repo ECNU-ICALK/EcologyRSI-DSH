@@ -134,6 +134,8 @@ def _members(archive: tarfile.TarFile, prefix: str, max_bytes: int) -> dict[str,
         if not member.isfile() or not member.name.startswith(prefix) or member.size > max_bytes:
             continue
         relative = member.name[len(prefix):]
+        if not relative or relative.startswith("/") or ".." in Path(relative).parts:
+            continue
         basename = relative.rsplit("/", 1)[-1]
         if (relative.startswith(PROGRAM_SKIP) or basename.startswith("_ecogym")
                 or basename == "stderr.log" or basename.endswith(".pyc")):

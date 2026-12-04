@@ -13,9 +13,9 @@ class CopyError(RuntimeError):
     """A directory tree violates regular-file, link, or size limits."""
 
 
-def copy_regular_tree(
+def _walk_regular_tree(
     source: Path,
-    target: Path,
+    target: Path | None,
     *,
     max_files: int,
     max_bytes: int,
@@ -23,9 +23,6 @@ def copy_regular_tree(
     skip_file: Callable[[str], bool] | None = None,
     hash_header: bytes | None = None,
 ) -> str:
-    """Copy regular files from ``source`` to ``target`` without following links; returns SHA-256 when ``hash_header``
-    is provided, else an empty string."""
-
     if source.is_symlink() or not source.is_dir():
         raise CopyError(f"{source.name} must be a directory")
     sha = hashlib.sha256(hash_header) if hash_header is not None else None
@@ -66,13 +63,61 @@ def copy_regular_tree(
                 raise CopyError(f"more than {max_files} files or {max_bytes} bytes")
             total += len(data)
             relative = path.relative_to(source)
-            destination = target / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(data)
+            if target is not None:
+                destination = target / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(data)
             if sha is not None:
                 sha.update(f"{relative.as_posix()}\n{len(data)}\n".encode())
                 sha.update(data)
     return sha.hexdigest() if sha is not None else ""
 
 
-__all__ = ["CopyError", "copy_regular_tree"]
+def copy_regular_tree(
+    source: Path,
+    target: Path,
+    *,
+    max_files: int,
+    max_bytes: int,
+    skip_dirs: Collection[str] = (),
+    skip_file: Callable[[str], bool] | None = None,
+    hash_header: bytes | None = None,
+) -> str:
+    """Copy regular files from ``source`` to ``target`` without following links; returns SHA-256 when ``hash_header``
+    is provided, else an empty string."""
+
+    return _walk_regular_tree(
+        source,
+        target,
+        max_files=max_files,
+        max_bytes=max_bytes,
+        skip_dirs=skip_dirs,
+        skip_file=skip_file,
+        hash_header=hash_header,
+    )
+
+
+def hash_regular_tree(
+    source: Path,
+    *,
+    max_files: int,
+    max_bytes: int,
+    skip_dirs: Collection[str] = (),
+    skip_file: Callable[[str], bool] | None = None,
+    hash_header: bytes,
+) -> str:
+    """Hash regular files under ``source`` with the exact same traversal and link/size checks as
+    ``copy_regular_tree`` without copying files to disk."""
+
+    return _walk_regular_tree(
+        source,
+        None,
+        max_files=max_files,
+        max_bytes=max_bytes,
+        skip_dirs=skip_dirs,
+        skip_file=skip_file,
+        hash_header=hash_header,
+    )
+
+
+__all__ = ["CopyError", "copy_regular_tree", "hash_regular_tree"]

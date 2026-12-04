@@ -14,12 +14,9 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ..episodes.judge import score_usable
+from ..kernel.canonical import is_finite
 from ..task.spec import TaskSpec
 from .fold import SCORED_STATUSES
-
-
-def _finite(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
 
 
 def effective_relay_candidates(candidates: int, relay_candidates: int) -> int:
@@ -31,6 +28,7 @@ def effective_relay_candidates(candidates: int, relay_candidates: int) -> int:
 
 
 MIN_STAGE_MINUTES = 15.0  # evolver minutes each relay stage needs at least; fewer stages run otherwise
+TAIL_TOLERANCE = 0.0005  # single-task dip below this noise floor does not incur tail penalty (matches PARETO_TIE)
 
 
 def effective_relay_stages(relay_stages: int, evolver_minutes: float) -> int:
@@ -81,7 +79,7 @@ def select_stage_tasks(
                 bucket,
                 key=lambda pair: (
                     -float(task_difficulty[pair[1].id])
-                    if pair[1].id in task_difficulty and _finite(task_difficulty[pair[1].id])
+                    if pair[1].id in task_difficulty and is_finite(task_difficulty[pair[1].id])
                     else 0.0,
                     pair[0],
                 ),
@@ -112,6 +110,19 @@ def select_stage_tasks(
     return chosen
 
 
+def _hodges_lehmann(deltas: Sequence[float]) -> float | None:
+    """Hodges-Lehmann estimator (median of all Walsh pairwise averages), robust to single-task outliers."""
+
+    n = len(deltas)
+    if n == 0:
+        return None
+    walsh = sorted(0.5 * (deltas[i] + deltas[j]) for i in range(n) for j in range(i, n))
+    mid = len(walsh) // 2
+    if len(walsh) % 2 == 1:
+        return walsh[mid]
+    return 0.5 * (walsh[mid - 1] + walsh[mid])
+
+
 def rank_stage_candidates(
     candidates: Sequence[Mapping[str, Any]],
     entries: Sequence[Mapping[str, Any]],
@@ -127,7 +138,7 @@ def rank_stage_candidates(
     for entry in entries:
         if (entry.get("status") not in SCORED_STATUSES
                 or not score_usable(entry.get("score_status"), entry.get("score_rejudged"))
-                or not _finite(entry.get("score"))):
+                or not is_finite(entry.get("score"))):
             continue
         task_id = str(entry.get("task") or "")
         if task_id not in task_ids:
@@ -143,7 +154,7 @@ def rank_stage_candidates(
         contemporary = inc_scores.get(task_id)
         if contemporary:
             inc_mean_by_task[task_id] = (sum(contemporary) / len(contemporary), False)
-        elif incumbent_baseline and _finite(incumbent_baseline.get(task_id)):
+        elif incumbent_baseline and is_finite(incumbent_baseline.get(task_id)):
             inc_mean_by_task[task_id] = (float(incumbent_baseline[task_id]), True)
 
     ranked: list[dict[str, Any]] = []
@@ -184,9 +195,12 @@ def rank_stage_candidates(
         better = sum(1 for d in paired_deltas if d > 0.0)
         worse = sum(1 for d in paired_deltas if d < 0.0)
         mean_delta = sum(paired_deltas) / paired if paired else None
+        hl_delta = _hodges_lehmann(paired_deltas)
         mean_score = sum(raw_means) / len(raw_means) if raw_means else None
         incumbent_mean = sum(inc_means) / len(inc_means) if inc_means else None
         min_delta = min(paired_deltas) if paired_deltas else None
+        tail_loss = max(0.0, -(min_delta or 0.0) - TAIL_TOLERANCE) if min_delta is not None else 0.0
+        robust_delta = (hl_delta - tail_loss) if hl_delta is not None else None
         win_rate = better / paired if paired else 0.0
         beats = bool(paired > 0 and mean_delta is not None and mean_delta > 0.0 and better >= paired / 2.0)
         ranked.append({
@@ -200,6 +214,8 @@ def rank_stage_candidates(
             "better": better,
             "worse": worse,
             "mean_delta": round(mean_delta, 6) if mean_delta is not None else None,
+            "hl_delta": round(hl_delta, 6) if hl_delta is not None else None,
+            "robust_delta": round(robust_delta, 6) if robust_delta is not None else None,
             "mean_score": round(mean_score, 6) if mean_score is not None else None,
             "incumbent_mean": round(incumbent_mean, 6) if incumbent_mean is not None else None,
             "min_delta": round(min_delta, 6) if min_delta is not None else None,
@@ -212,6 +228,7 @@ def rank_stage_candidates(
         key=lambda row: (
             row["paired"] > 0,
             row["beats_incumbent"],
+            row["robust_delta"] if row["robust_delta"] is not None else -math.inf,
             row["mean_delta"] if row["mean_delta"] is not None else -math.inf,
             row["win_rate"],
             row["min_delta"] if row["min_delta"] is not None else -math.inf,
@@ -264,7 +281,7 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
     so cross-batch generalization directly governs finalist selection. To eliminate cross-subset baseline-difficulty
     bias (where a Stage-1 runner-up tested only on low-baseline tasks could otherwise outscore a 2-stage survivor
     or Stage-2 head-to-head winner), finalists are ranked by head-to-head final-stage dominance, cross-stage
-    coverage, and headroom-normalized task gain ``delta / max(0.20, 1 - incumbent)``.
+    coverage, and outlier-robust headroom-normalized task gain.
 
     A candidate whose merged screening gain is zero or less never goes on: a finalist costs every training task
     ``repeats`` episodes, and one no better than the incumbent on its own screening tasks is not expected to pass
@@ -277,7 +294,7 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
         return []
     merged: dict[str, dict[str, Any]] = {}
     final_stage = max((int(sr.get("stage") or 0) for sr in stage_records), default=0)
-    final_stage_deltas: dict[str, tuple[bool, float]] = {}  # key -> (beats_incumbent, stage_mean_delta)
+    final_stage_deltas: dict[str, tuple[bool, float]] = {}  # key -> (beats_incumbent, stage_robust_or_mean_delta)
     final_carried_keys: set[str] = set()
     for stage_rec in stage_records:
         stage_num = int(stage_rec.get("stage") or 0)
@@ -290,8 +307,9 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             if stage_num == final_stage:
                 if cand.get("carried_leader"):
                     final_carried_keys.add(key)
-                if _finite(row.get("mean_delta")):
-                    final_stage_deltas[key] = (bool(row.get("beats_incumbent")), float(row["mean_delta"]))
+                stage_signal = row.get("robust_delta") if is_finite(row.get("robust_delta")) else row.get("mean_delta")
+                if is_finite(stage_signal):
+                    final_stage_deltas[key] = (bool(row.get("beats_incumbent")), float(stage_signal))
             bucket = merged.get(key)
             if bucket is None:
                 bucket = {
@@ -318,16 +336,16 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
                 tid = str(td.get("task") or "")
                 if not tid:
                     continue
-                if _finite(td.get("delta")):
+                if is_finite(td.get("delta")):
                     d_val = float(td["delta"])
                     bucket["task_deltas"].setdefault(tid, []).append(d_val)
                     inc_val = td.get("incumbent")
-                    if _finite(inc_val):
+                    if is_finite(inc_val):
                         headroom = max(0.20, 1.0 - max(0.0, float(inc_val)))
                         bucket["task_norm_deltas"].setdefault(tid, []).append(d_val / headroom)
                     else:
                         bucket["task_norm_deltas"].setdefault(tid, []).append(d_val)
-                if _finite(td.get("candidate")):
+                if is_finite(td.get("candidate")):
                     bucket["raw_scores"].setdefault(tid, []).append(float(td["candidate"]))
 
     # Determine head-to-head champion on the final relay stage when a carried leader was cross-checked there.
@@ -351,14 +369,20 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             norm_per_task = [sum(vals) / len(vals) for vals in bucket["task_norm_deltas"].values()]
             norm_mean_delta: float | None = (round(sum(norm_per_task) / len(norm_per_task), 6) if norm_per_task
                                              else mean_delta)
+            hl_norm = _hodges_lehmann(norm_per_task) if norm_per_task else _hodges_lehmann(per_task)
+            min_task_delta = min(per_task)
+            tail_penalty = max(0.0, -min_task_delta - TAIL_TOLERANCE)
+            robust_norm_delta: float | None = (round(hl_norm - tail_penalty, 6) if hl_norm is not None
+                                               else norm_mean_delta)
             win_rate = better / paired
             beats = bool(mean_delta > 0.0 and better >= paired / 2.0)
             total_tasks = max(paired, int(fb.get("total_tasks") or paired))
         else:
             paired = int(fb.get("paired") or 0)
             better = int(fb.get("better") or 0)
-            mean_delta = float(fb["mean_delta"]) if _finite(fb.get("mean_delta")) else None
+            mean_delta = float(fb["mean_delta"]) if is_finite(fb.get("mean_delta")) else None
             norm_mean_delta = mean_delta
+            robust_norm_delta = float(fb["robust_delta"]) if is_finite(fb.get("robust_delta")) else norm_mean_delta
             win_rate = float(fb.get("win_rate") or 0.0)
             beats = bool(fb.get("beats_incumbent"))
             total_tasks = int(fb.get("total_tasks") or 0)
@@ -366,7 +390,7 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             raw_means = [sum(vals) / len(vals) for vals in bucket["raw_scores"].values()]
             mean_score: float | None = sum(raw_means) / len(raw_means)
         else:
-            mean_score = float(fb["mean_score"]) if _finite(fb.get("mean_score")) else None
+            mean_score = float(fb["mean_score"]) if is_finite(fb.get("mean_score")) else None
         is_h2h_champ = bool(beats and key == h2h_champion_key)
         stages_bonus = len(bucket["stages_seen"]) if beats else 0
         score_key = (
@@ -374,6 +398,7 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             paired > 0,
             is_h2h_champ,
             stages_bonus,
+            robust_norm_delta if robust_norm_delta is not None else -math.inf,
             norm_mean_delta if norm_mean_delta is not None else -math.inf,
             mean_delta if mean_delta is not None else -math.inf,
             bucket["stage"],
@@ -389,6 +414,7 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
                 "label": bucket["label"],
                 "mean_delta": mean_delta,
                 "norm_mean_delta": norm_mean_delta,
+                "robust_norm_delta": robust_norm_delta,
                 "h2h_champion": is_h2h_champ,
                 "better": better,
                 "paired": paired,
@@ -406,7 +432,7 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
 
 
 def _fmt_delta(value: Any) -> str:
-    return f"{float(value):+.4f}" if _finite(value) else "–"
+    return f"{float(value):+.4f}" if is_finite(value) else "–"
 
 
 def render_relay_brief(
