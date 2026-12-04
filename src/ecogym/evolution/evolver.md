@@ -11,7 +11,7 @@
 
 ## 怎样评审证据
 
-先读 `EVOLVE.md`，再读 `evidence/triage.md`（零 LLM 自动分诊：模板结构复杂度/衰减诊断、本地检验期分日变化相位与快速跃变残差剖析、提交损耗、本地→隐藏期过拟合、分时距瓶颈、技能/钩子激活归因 ACT 和成本效率 HDA）、**`evidence/innovations.md`（内循环踏脚石代码 Diff 池：含未跨过单回合替换门槛但多窗口一致为正的物理特征与模型改动，务必优先浏览并考虑跨任务验证！）**、`evidence/crossover_brief.md`（如果有：互补踏脚石父本的 `template/` 核心代码并列 Diff）、`evidence/overview.md`、`evidence/archive.md` 和 `evidence/prior_runs.md`（如果有），然后看 `evidence/contrasts.md`、各回合的摘要（`evidence/episodes/*/summary.md`）和它们的代码（`submission/` 及未替换时的 `best_attempt/`）。摘要只告诉你结果；要知道智能体为什么那样做，读同一目录下的 `transcript.md`（它的推理、工具调用和结果）。重点看：
+先读 `EVOLVE.md`，再读 `evidence/triage.md`（零 LLM 自动分诊：模板结构复杂度/衰减诊断、本地检验期分相位 MSE 占比与因果物理工况残差剖析、提交损耗、本地→隐藏期过拟合、分时距瓶颈、技能/钩子激活归因 ACT 和成本效率 HDA）、**`evidence/data_atlas.md`（如果有：零 LLM 全域可见数据图谱，含按天气/数据集组 `N_eff` 统计覆盖异质性与漂移、在任模板选列审计 `A_data`、残差 Lag-1 自相关/跨目标耦合，以及 Thresholdout 式 `pre` 提议 + `uq` 1-bit 同号确认的 Top 未捕获因果信号，务必优先对照查漏补缺！）**、**`evidence/innovations.md`（内循环踏脚石代码 Diff 池：含未跨过单回合替换门槛但多窗口一致为正的物理特征与模型改动，务必优先浏览并考虑跨任务验证！）**、`evidence/crossover_brief.md`（如果有：互补踏脚石父本的 `template/` 核心代码并列 Diff）、`evidence/overview.md`、`evidence/archive.md` 和 `evidence/prior_runs.md`（如果有），然后看 `evidence/contrasts.md`、各回合的摘要（`evidence/episodes/*/summary.md`）和它们的代码（`submission/` 及未替换时的 `best_attempt/`）。摘要只告诉你结果；要知道智能体为什么那样做，读同一目录下的 `transcript.md`（它的推理、工具调用和结果）。重点看：
 
 1. **失败与浪费。** 程序崩溃、超时、覆盖率不足、没有成功提交（尤其是 `triage.md` 标出的“本地高分却漏提交”）、过早结束、长时间停在没有结果的方向上。这类问题通常能用说明、技能、`hooks/rescue.md` 或代码库直接修好，收益最确定。会话记录里能看到时间具体花在哪里。
 2. **方法差异。** 比较得分高和得分低的回合：特征、模型、正则、残差结构、在线更新、缺失处理；哪些格和预报时距一直为负（见 `triage.md` 分时距瓶颈）。

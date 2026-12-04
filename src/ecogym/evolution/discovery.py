@@ -20,7 +20,8 @@ from ..episodes.mcp import Tool, ToolError
 from ..episodes.sandbox import Runtime
 from ..evaluation.harness import Bench
 from ..kernel import clock
-from ..task.spec import TaskSpec
+from ..task.spec import TaskSpec, base_id
+from .atlas import discovery_forbidden_terms, sanitize_discovery_text
 from .fold import round_research
 from .methods import MethodError, canonical_source
 
@@ -30,10 +31,10 @@ if TYPE_CHECKING:
 
 DISCOVERY_SHARE = 0.30
 DISCOVERY_LANES = ("competitive", "practical")
-DISCOVERY_PROMPT = ("阅读 TASK_PROFILE.md。本阶段只调研公开方法。第一步用 web_search 提交两条独立查询，"
-                    "分别寻找近期有比较成绩的竞争路线与能用现有输入和预算的轻量路线。"
-                    "收到首批结果后，下一个工具调用就用 record_discovery 简明记录找到的路线与适用边界。"
-                    "只有一条可核实时先记一条；先记录，再决定是否补充检索。")
+DISCOVERY_PROMPT = ("阅读 TASK_PROFILE.md。本阶段只调研公开方法，**每次仅发起 1 个工具调用**（不要并行发多个调用）。"
+                    "先用 1 次 web_search 检索近期有比较成绩的竞争路线；收到结果后，下一步立刻用 1 次 "
+                    "record_discovery 简明记录该路线与适用边界；随后再独立发起第 2 次 web_search 寻找"
+                    "能用现有输入和预算、结构不同的轻量路线，并立即调用 record_discovery 记录。")
 STAGNATION_DISCOVERY_ROUNDS = 2
 QUERY_SAID = re.compile(r"(?:query|for)\s*[:：]\s*(\S.*)", re.IGNORECASE | re.DOTALL)
 
@@ -162,6 +163,137 @@ def method_source(value: str) -> str:
         raise ToolError(str(error)) from None
 
 
+def _sanitized_task_profiles(tasks: Sequence[TaskSpec], benches: dict[str, Bench]) -> list[dict[str, Any]]:
+    """Deduplicated, zero-title-leak protocol summary for online ``discovery.py`` sessions.
+
+    Never emits ``task.title``, ``task.id``, ``task.dataset``, or episode/team names (which leaked raw dataset
+    and team identifiers straight into web-search context before Stage 0).
+    """
+
+    forb_lower = {term.casefold() for term in discovery_forbidden_terms(tasks)}
+    grouped: dict[tuple[Any, ...], dict[str, Any]] = {}
+    groups_by_sig: dict[tuple[Any, ...], set[str]] = {}
+    for task in tasks[:32]:
+        tid = str(getattr(task, "id", "") or "")
+        head = tid.split(".", 1)[0] if "." in tid else ""
+        head_clean = sanitize_discovery_text(head.lower(), tasks) if head else ""
+        domain = (
+            head_clean
+            if (
+                head
+                and head_clean == head.lower()
+                and re.fullmatch(r"[A-Za-z]+", head)
+                and head.casefold() not in forb_lower
+                and head != tid
+            )
+            else "multivariate_time_series"
+        )
+        raw_targets = getattr(task, "targets", ()) or ()
+        target_vars = tuple(
+            name for item in raw_targets
+            if (name := str(getattr(item, "name", item) or "").strip())
+            and name.casefold() not in forb_lower
+            and sanitize_discovery_text(name, tasks) == name
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+        )
+        bench = benches.get(tid)
+        raw_step = str(getattr(getattr(bench, "frame", None), "step", "1h") if bench is not None else "1h")
+        step = raw_step if re.fullmatch(r"[0-9]+[a-zA-Z]+", raw_step) else "1h"
+        horizons = tuple(int(h) for h in (getattr(task, "horizons", ()) or ()))
+        roles = tuple(
+            clean_r for r in (getattr(task, "exogenous_roles", ()) or ())
+            if (clean_r := sanitize_discovery_text(str(r), tasks))
+            and clean_r.casefold() not in forb_lower
+        )
+        raw_scope = str(getattr(task, "history_scope", "partition") or "partition")
+        history_scope = raw_scope if raw_scope in ("partition", "episode", "series", "window") else "partition"
+        sig = (
+            domain,
+            len(raw_targets),
+            target_vars,
+            horizons,
+            step,
+            int(getattr(task, "season_steps", 24) or 24),
+            int(getattr(task, "history_steps", 48) or 48),
+            history_scope,
+            roles,
+        )
+        entry = grouped.get(sig)
+        if entry is None:
+            entry = {
+                "domain": domain,
+                "task_count": 0,
+                "dataset_groups": 0,
+                "target_count": len(raw_targets),
+                **({"target_variables": list(target_vars)} if target_vars else {}),
+                "horizons_in_steps": list(horizons),
+                "step": step,
+                "season_steps": sig[5],
+                "minimum_origin_history_steps": sig[6],
+                "history_scope": sig[7],
+                "input_roles": list(roles),
+            }
+            grouped[sig] = entry
+            groups_by_sig[sig] = set()
+        entry["task_count"] += 1
+        gid = str(getattr(task, "dataset", "") or (base_id(tid) if tid else tid))
+        groups_by_sig[sig].add(gid)
+    for sig, entry in grouped.items():
+        entry["dataset_groups"] = len(groups_by_sig[sig])
+    return list(grouped.values())
+
+
+def discovery_follow_up(
+    *,
+    deadline: float,
+    minutes: float,
+    records: list[dict[str, Any]],
+    lock: threading.Lock,
+) -> Callable[[int, str], str | None]:
+    """Single-tool-call recovery follow-up when a discovery session exits early with missing evidence
+    (e.g. an upstream provider parser silently dropping batched parallel tool calls into ``tool_calls=[]``)."""
+
+    def ask(n: int, reply: str) -> str | None:
+        del reply
+        if n > 1:
+            return None
+        left = deadline - clock.now()
+        min_left = min(30.0, 0.25 * max(0.0, minutes) * 60.0)
+        if left < min_left:
+            return None
+        with lock:
+            count = len(records)
+            lanes = {item.get("lane") for item in records}
+            recorded_brief = [
+                f"{item.get('lane')}: {item.get('method', '')} ({item.get('family', '')})"
+                for item in records
+            ]
+        if count == 0:
+            return (
+                "这是同一调研会话的第 2 段（全新进程，无前段对话记忆）。上一段会话尚未通过 `record_discovery` "
+                "记录任何可核验来源（部分模型服务会丢弃并行或大批量工具调用）。\n"
+                "请先阅读当前目录的 `TASK_PROFILE.md`，随后**每次只发起 1 个工具调用**：\n"
+                "1) 先调用 1 次 `web_search`（使用脱敏英文方法学检索词，切勿包含任务或数据集专名）；\n"
+                "2) 收到返回 URL 后，下一步立刻只调用 1 次 `record_discovery` 记录该来源与可借鉴原理；\n"
+                "3) 若时间充裕，再单次调用 1 次不同方法族的 `web_search` 与 `record_discovery`。"
+            )
+        missing = [lane for lane in DISCOVERY_LANES if lane not in lanes]
+        if missing and left >= 0.35 * max(0.0, minutes) * 60.0:
+            lane_desc = "近期有公开对比成绩的竞争路线（competitive）" if missing[0] == "competitive" else (
+                "结构不同的轻量可落地路线（practical）"
+            )
+            already = "；".join(recorded_brief)
+            return (
+                f"这是同一调研会话的第 2 段（全新进程，请先阅读当前目录的 `TASK_PROFILE.md`）。"
+                f"当前已记录 {count} 条来源（{already}），还缺少 `{missing[0]}` 路线（{lane_desc}），"
+                f"仍剩约 {left / 60:.1f} 分钟。请**每次只发起 1 个工具调用**："
+                "先执行 1 次不同方法族的独立 `web_search`，随后立即调用 1 次 `record_discovery` 补齐该路线。"
+            )
+        return None
+
+    return ask
+
+
 def discover_methods(
     *,
     root: Path,
@@ -215,12 +347,11 @@ def discover_methods(
                                                                         "idea", "applicability")}}}, record_discovery)]
     work = root / "work"
     work.mkdir(parents=True, exist_ok=True)
-    profile = [{"task_description": task.title[:160], "target_count": len(task.targets),
-                "horizons_in_steps": task.horizons, "step": benches[task.id].frame.step,
-                "season_steps": task.season_steps, "minimum_origin_history_steps": task.history_steps,
-                "history_scope": task.history_scope, "input_roles": task.exogenous_roles} for task in tasks[:12]]
-    (work / "TASK_PROFILE.md").write_text(
-        f"# 只读任务轮廓\n\n{json.dumps(profile, ensure_ascii=False, indent=2)}\n\n"
+    profile = _sanitized_task_profiles(tasks, benches)
+    profile_json = json.dumps(profile, ensure_ascii=False, indent=2)
+    clean_hint = sanitize_discovery_text(bottleneck_hint, tasks)
+    profile_text = (
+        f"# 只读任务轮廓（已脱敏）\n\n{profile_json}\n\n"
         "逐起点预测，只有当时已观测的历史；任何未来真实观测都不可用。用时间前推切分与逐目标、时距的 RMSE 技能。"
         "最小历史步数是计分起点的资格条件，裁判实际提供的因果历史可以更长。"
         f"本地运行限制为拟合 {limits.fit_seconds:g} 秒、逐次预测 {limits.forecast_seconds:g} 秒、"
@@ -233,19 +364,20 @@ def discover_methods(
         "用泛化任务描述检索，不识别或搜索原始数据集，不发送任务标题原文、记录、观测值、文件、代码或密钥。"
         "本阶段没有候选或评估工具，不写预测代码。\n"
         + (
-            f"\n## 当前模型族瓶颈与检索重点（脱敏方法学摘要）\n\n{bottleneck_hint.strip()}\n"
-            if bottleneck_hint.strip()
+            f"\n## 当前模型族瓶颈与检索重点（脱敏方法学摘要）\n\n{clean_hint}\n"
+            if clean_hint
             else ""
-        ),
-        encoding="utf-8",
+        )
     )
+    (work / "TASK_PROFILE.md").write_text(profile_text, encoding="utf-8")
+    follow_up = discovery_follow_up(deadline=deadline, minutes=minutes, records=records, lock=lock)
     crashed = ""
     try:
         try:
             session = run_agent_fn(root=root, prompt=DISCOVERY_PROMPT,
-                                   agent=AgentSpec(settings.model, "low", subagent_depth=0),
+                                   agent=AgentSpec(settings.model, "low", subagent_depth=0, parallel_tool_calls=1),
                                    tools=tools, gateway=gateway, deadline=deadline, trajectory=trajectory,
-                                   runtime=runtime, cancel=DiscoveryStop(deadline, cancel))
+                                   runtime=runtime, cancel=DiscoveryStop(deadline, cancel), follow_up=follow_up)
         except Cancelled as error:
             if error.session is None or (cancel is not None and cancel.is_set()):
                 raise
@@ -336,6 +468,7 @@ __all__ = [
     "STAGNATION_DISCOVERY_ROUNDS",
     "DiscoveryStop",
     "discover_methods",
+    "discovery_follow_up",
     "discovery_handoff",
     "discovery_sources",
     "include_discovery",

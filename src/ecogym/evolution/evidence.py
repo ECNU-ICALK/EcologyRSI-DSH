@@ -1001,23 +1001,55 @@ def _subset_skill(err: np.ndarray, base_err: np.ndarray, mask: np.ndarray) -> fl
     return (b_rmse - rmse) / denom
 
 
+def _causal_radiation_column(origins: Any) -> str | None:
+    cols = getattr(origins, "columns", None)
+    if not cols:
+        return None
+    for preferred in ("outside_radiation", "solar_radiation", "global_radiation", "radiation"):
+        if preferred in cols:
+            return preferred
+    for col in cols:
+        low = str(col).lower()
+        if ("radiation" in low or "solar" in low) and "cum" not in low:
+            return str(col)
+    return None
+
+
 def render_local_residual_profile(
     local_evals: Mapping[str, Any] | None,
     season_by_task: Mapping[str, int] | None = None,
 ) -> list[str]:
-    """Zero-leakage physical regime & transition error breakdown strictly from ``LOCAL_STAGE`` (calibration_uq)."""
+    """Zero-leakage physical regime & causal transition breakdown strictly from ``LOCAL_STAGE`` (calibration_uq).
+
+    Flags the dominant error-energy diurnal phase by **normalized MSE share** (not lowest relative skill, which
+    previously misflagged low-variance nighttime Q1), and splits transition/radiation regimes strictly on
+    origin-known causal observables (eliminating denominator selection bias from future ``|base_err|``).
+    """
 
     if not local_evals:
         return []
-    phase_labels = (
+    diurnal_phase_labels = (
         (0, "Q1 夜间/黎明前 [0, S/4)"),
         (1, "Q2 日出/上午爬坡 [S/4, S/2)"),
         (2, "Q3 正午/午后峰值 [S/2, 3S/4)"),
         (3, "Q4 傍晚/入夜过渡 [3S/4, S)"),
     )
+    generic_phase_labels = (
+        (0, "Q1 周期第1象限 [0, S/4)"),
+        (1, "Q2 周期第2象限 [S/4, S/2)"),
+        (2, "Q3 周期第3象限 [S/2, 3S/4)"),
+        (3, "Q4 周期第4象限 [3S/4, S)"),
+    )
+    seen_seasons: set[int] = set()
     phase_vals: dict[int, list[float]] = {0: [], 1: [], 2: [], 3: []}
+    phase_mse_shares: dict[int, list[float]] = {0: [], 1: [], 2: [], 3: []}
+    phase_base_shares: dict[int, list[float]] = {0: [], 1: [], 2: [], 3: []}
     jump_by_h: dict[int, list[float]] = {}
     steady_by_h: dict[int, list[float]] = {}
+    jump_mse_by_h: dict[int, list[float]] = {}
+    high_rad_by_h: dict[int, list[float]] = {}
+    low_rad_by_h: dict[int, list[float]] = {}
+    high_rad_mse_by_h: dict[int, list[float]] = {}
 
     for task_id, ev in local_evals.items():
         stage = getattr(ev, "stage", None)
@@ -1028,9 +1060,11 @@ def render_local_residual_profile(
         base = getattr(stage, "baseline", None)
         times = getattr(stage, "time", None)
         cells = getattr(stage, "cells", None)
+        origins = getattr(stage, "origins", None)
         if pred is None or obs is None or base is None or times is None or not cells:
             continue
         season = int((season_by_task or {}).get(task_id) or 24)
+        seen_seasons.add(season)
         pred_arr = np.asarray(pred, dtype=float)
         obs_arr = np.asarray(obs, dtype=float)
         base_arr = np.asarray(base, dtype=float)
@@ -1039,61 +1073,150 @@ def render_local_residual_profile(
         err_mat = pred_arr - obs_arr
         base_err_mat = base_arr - obs_arr
         t_arr = np.asarray(times, dtype=np.int64)
+
+        rad_arr: np.ndarray | None = None
+        rad_col = _causal_radiation_column(origins) if origins is not None else None
+        if rad_col is not None and hasattr(origins, "past"):
+            try:
+                cand_rad = np.asarray(origins.past(rad_col, 0), dtype=float)
+                if cand_rad.size == err_mat.shape[1]:
+                    rad_arr = cand_rad
+            except (KeyError, ValueError, TypeError):
+                rad_arr = None
+
         for c_idx, cell in enumerate(cells):
             if c_idx >= err_mat.shape[0]:
                 break
             h = int(getattr(cell, "horizon", 1))
+            target_name = str(getattr(cell, "target", "") or "")
             err = err_mat[c_idx]
             b_err = base_err_mat[c_idx]
+            fin = np.isfinite(err) & np.isfinite(b_err)
+            tot_sq = float(np.sum(err[fin] ** 2)) if fin.any() else 0.0
+            tot_bsq = float(np.sum(b_err[fin] ** 2)) if fin.any() else 0.0
             if season >= 4 and t_arr.size == err.size:
                 target_phase = (t_arr + h) % season
                 q_idx = np.clip((target_phase * 4) // season, 0, 3)
                 for q in range(4):
-                    sk = _subset_skill(err, b_err, q_idx == q)
+                    q_mask = q_idx == q
+                    sk = _subset_skill(err, b_err, q_mask)
                     if sk is not None:
                         phase_vals[q].append(sk)
-            abs_jump = np.abs(b_err)
-            finite = np.isfinite(abs_jump)
-            if int(finite.sum()) >= 12:
-                thresh = float(np.quantile(abs_jump[finite], 0.75))
-                j_sk = _subset_skill(err, b_err, finite & (abs_jump >= thresh))
-                s_sk = _subset_skill(err, b_err, finite & (abs_jump < thresh))
-                if j_sk is not None:
-                    jump_by_h.setdefault(h, []).append(j_sk)
-                if s_sk is not None:
-                    steady_by_h.setdefault(h, []).append(s_sk)
+                    q_fin = fin & q_mask
+                    if int(q_fin.sum()) >= 4:
+                        if tot_sq > 1e-12:
+                            phase_mse_shares[q].append(float(np.sum(err[q_fin] ** 2)) / tot_sq)
+                        if tot_bsq > 1e-12:
+                            phase_base_shares[q].append(float(np.sum(b_err[q_fin] ** 2)) / tot_bsq)
 
-    if not any(phase_vals.values()) and not jump_by_h:
+            # Causal origin-known step rate |y(t) - y(t-1)| (zero future-target denominator selection bias).
+            causal_jump: np.ndarray | None = None
+            if origins is not None and target_name and hasattr(origins, "past"):
+                try:
+                    y0 = np.asarray(origins.past(target_name, 0), dtype=float)
+                    y1 = np.asarray(origins.past(target_name, 1), dtype=float)
+                    if y0.size == err.size and y1.size == err.size:
+                        causal_jump = np.abs(y0 - y1)
+                except (KeyError, ValueError, TypeError):
+                    causal_jump = None
+            if causal_jump is not None:
+                c_fin = fin & np.isfinite(causal_jump)
+                if int(c_fin.sum()) >= 12:
+                    thresh = float(np.quantile(causal_jump[c_fin], 0.75))
+                    j_mask = c_fin & (causal_jump >= thresh)
+                    s_mask = c_fin & (causal_jump < thresh)
+                    if thresh <= 0.0 or not s_mask.any():
+                        j_mask = c_fin & (causal_jump > thresh)
+                        s_mask = c_fin & (causal_jump <= thresh)
+                    j_sk = _subset_skill(err, b_err, j_mask)
+                    s_sk = _subset_skill(err, b_err, s_mask)
+                    if j_sk is not None and s_sk is not None:
+                        jump_by_h.setdefault(h, []).append(j_sk)
+                        steady_by_h.setdefault(h, []).append(s_sk)
+                        c_tot_sq = float(np.sum(err[c_fin] ** 2))
+                        if c_tot_sq > 1e-12:
+                            jump_mse_by_h.setdefault(h, []).append(float(np.sum(err[j_mask] ** 2)) / c_tot_sq)
+
+            if rad_arr is not None:
+                r_fin = fin & np.isfinite(rad_arr)
+                pos_rad = rad_arr[r_fin & (rad_arr > 1e-6)]
+                if int(r_fin.sum()) >= 16 and pos_rad.size >= 8:
+                    r_thr = float(np.median(pos_rad))
+                    hi_mask = r_fin & (rad_arr >= r_thr)
+                    lo_mask = r_fin & (rad_arr < r_thr)
+                    hi_sk = _subset_skill(err, b_err, hi_mask)
+                    lo_sk = _subset_skill(err, b_err, lo_mask)
+                    if hi_sk is not None and lo_sk is not None:
+                        high_rad_by_h.setdefault(h, []).append(hi_sk)
+                        low_rad_by_h.setdefault(h, []).append(lo_sk)
+                        r_tot_sq = float(np.sum(err[r_fin] ** 2))
+                        if r_tot_sq > 1e-12:
+                            high_rad_mse_by_h.setdefault(h, []).append(float(np.sum(err[hi_mask] ** 2)) / r_tot_sq)
+
+    if not any(phase_vals.values()) and not jump_by_h and not high_rad_by_h:
         return []
 
     out = [
         "",
         "### 在任模板本地检验期残差物理工况画像（`calibration_uq`，零隐藏期泄漏）",
         "",
-        "按目标时刻所处的季节/日内相位以及状态跃迁幅度拆解本地技能，定位模型在何种物理工况失准：",
+        "按目标时刻日内相位的**归一化 MSE 占比**（定位主误差能量来源）及**因果可观测物理工况**拆解：",
         "",
     ]
+    phase_labels = diurnal_phase_labels if (not seen_seasons or seen_seasons == {24}) else generic_phase_labels
     if any(phase_vals.values()):
-        out += ["| 目标时刻相位段 | 本地平均技能 | 诊断提示 |", "|---|---|---|"]
-        means_q = {q: _mean(vals) for q, vals in phase_vals.items() if vals}
-        weakest_q = min(means_q, key=lambda k: means_q[k] or 0.0) if means_q else -1
+        out += [
+            "| 目标时刻相位段 | 归一化 MSE 占比 | 基线方差占比 | 本地相对技能 | 诊断提示 |",
+            "|---|---:|---:|---:|---|",
+        ]
+        means_q = {q: m for q, vals in phase_vals.items() if vals and (m := _mean(vals)) is not None}
+        mse_q = {q: m for q, vals in phase_mse_shares.items() if vals and (m := _mean(vals)) is not None}
+        base_q = {q: m for q, vals in phase_base_shares.items() if vals and (m := _mean(vals)) is not None}
+        dominant_q = max(mse_q, key=mse_q.__getitem__) if mse_q else -1
+        weakest_skill_q = min(means_q, key=means_q.__getitem__) if means_q else -1
         for q, title in phase_labels:
             if not phase_vals[q]:
                 continue
             val = means_q.get(q)
-            hint = "⚠ 最薄弱相位段（优先补强该相位辐射/设定点/跨目标先验）" if q == weakest_q else "正常"
-            out.append(f"| {title} | {_signed(val, 4)} | {hint} |")
+            m_share = mse_q.get(q)
+            b_share = base_q.get(q)
+            m_txt = f"{m_share:.1%}" if m_share is not None else "–"
+            b_txt = f"{b_share:.1%}" if b_share is not None else "–"
+            if q == dominant_q:
+                hint = "⚠ 主误差来源（贡献最高 MSE 占比，优先攻坚该相位特征与动力学）"
+            elif q == weakest_skill_q and m_share is not None and m_share < 0.20:
+                hint = "低方差时段（MSE 占比低，相对技能受分母偏小影响，勿过度调参）"
+            else:
+                hint = "常规"
+            out.append(f"| {title} | {m_txt} | {b_txt} | {_signed(val, 4)} | {hint} |")
         out.append("")
     if jump_by_h:
         out += [
-            "| 预报时距 | 剧烈跃迁段技能 (Top 25% 变幅) | 平稳段技能 (其余 75%) | 跃迁 − 平稳差值 |",
-            "|---|---|---|---|",
+            "| 预报时距 | 剧烈跃迁段技能 (因果 Top 25% \\|Δy_t\\|) "
+            "| 平稳段技能 (其余 75%) | 跃迁 − 平稳差值 | 跃迁段 MSE 占比 |",
+            "|---|---:|---:|---:|---:|",
         ]
         for h in sorted(jump_by_h):
             jv = _mean(jump_by_h.get(h, []))
             sv = _mean(steady_by_h.get(h, []))
             diff_v = (jv - sv) if (jv is not None and sv is not None) else None
-            out.append(f"| `h={h}` | {_signed(jv, 4)} | {_signed(sv, 4)} | {_signed(diff_v, 4)} |")
+            jm = _mean(jump_mse_by_h.get(h, []))
+            jm_txt = f"{jm:.1%}" if jm is not None else "–"
+            out.append(f"| `h={h}` | {_signed(jv, 4)} | {_signed(sv, 4)} | {_signed(diff_v, 4)} | {jm_txt} |")
+        out.append("")
+    if high_rad_by_h:
+        out += [
+            "| 预报时距 | 起点高辐射/强日照技能 (`rad_t`) | 起点弱辐射/夜间技能 "
+            "| 强 − 弱差值 | 起点强辐射段 MSE 占比 |",
+            "|---|---:|---:|---:|---:|",
+        ]
+        for h in sorted(high_rad_by_h):
+            hv = _mean(high_rad_by_h.get(h, []))
+            lv = _mean(low_rad_by_h.get(h, []))
+            diff_v = (hv - lv) if (hv is not None and lv is not None) else None
+            hm = _mean(high_rad_mse_by_h.get(h, []))
+            hm_txt = f"{hm:.1%}" if hm is not None else "–"
+            out.append(f"| `h={h}` | {_signed(hv, 4)} | {_signed(lv, 4)} | {_signed(diff_v, 4)} | {hm_txt} |")
         out.append("")
     return out
 
@@ -1112,10 +1235,49 @@ def triage(
     """Zero-LLM failure triage, ACT skill/hook activation attribution, and HDA cost-efficiency metrics."""
 
     seen_eps: set[str] = set()
+    seen_fast: set[tuple[str, str, str]] = set()
     scored_items: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    fast_horizon_skills: dict[int, list[float]] = {}
+    fast_inc_horizon_skills: dict[int, list[float]] = {}
+    fast_inc_judge_secs: list[float] = []
+    incumbent = str(view.get("incumbent") or "")
     unconfirmed_judge = 0
     for round_ in view.get("rounds") or ():
         for item in round_episodes(round_):
+            if item.get("fast_track"):
+                if (
+                    item.get("status") == "finished"
+                    and score_usable(item.get("score_status"), item.get("score_rejudged"))
+                ):
+                    fkey = (str(item.get("episode") or ""), str(item.get("task") or ""), str(item.get("harness") or ""))
+                    if fkey not in seen_fast:
+                        seen_fast.add(fkey)
+                        if (
+                            item.get("harness") == incumbent
+                            and isinstance(item.get("seconds"), (int, float))
+                            and np.isfinite(item["seconds"])
+                        ):
+                            fast_inc_judge_secs.append(float(item["seconds"]))
+                        raw_cells = item.get("cells") or ()
+                        raw_horizons = item.get("horizons") or {}
+                        if raw_cells:
+                            for cell in raw_cells:
+                                _, _, h_str = str(cell.get("cell") or "").rpartition("@")
+                                skill = cell.get("skill")
+                                if h_str.isdigit() and isinstance(skill, (int, float)) and np.isfinite(skill):
+                                    h = int(h_str)
+                                    fast_horizon_skills.setdefault(h, []).append(float(skill))
+                                    if item.get("harness") == incumbent:
+                                        fast_inc_horizon_skills.setdefault(h, []).append(float(skill))
+                        elif isinstance(raw_horizons, Mapping):
+                            for h_key, val in raw_horizons.items():
+                                h_str = str(h_key)
+                                if h_str.isdigit() and isinstance(val, (int, float)) and np.isfinite(val):
+                                    h = int(h_str)
+                                    fast_horizon_skills.setdefault(h, []).append(float(val))
+                                    if item.get("harness") == incumbent:
+                                        fast_inc_horizon_skills.setdefault(h, []).append(float(val))
+                continue
             ep = item.get("episode")
             if not ep or ep in seen_eps:
                 continue
@@ -1139,7 +1301,6 @@ def triage(
         "## 1. 失败模式与提交损耗分诊",
         "",
     ]
-    incumbent = str(view.get("incumbent") or "")
     policy = str((view.get("config") or {}).get("local_selection") or DEFAULT_LOCAL_SELECTION)
     inc_harness = (harnesses or {}).get(incumbent)
     inc_root = getattr(inc_harness, "root", None)
@@ -1158,7 +1319,7 @@ def triage(
         float(rec["scored"]["seconds"])
         for item, rec in scored_items
         if item.get("harness") == incumbent and isinstance((rec.get("scored") or {}).get("seconds"), (int, float))
-    ]
+    ] + fast_inc_judge_secs
     if inc_judge_secs and max(inc_judge_secs) >= 150.0:
         lines.append(
             f"- ⚠ **在任模板评测耗时告警**：隐藏期单任务最高裁判耗时达 {max(inc_judge_secs):.0f}s"
@@ -1167,14 +1328,28 @@ def triage(
         )
     if not scored_items:
         lines.append("（暂无已评分回合可供分诊。）")
+        if fast_horizon_skills:
+            lines += ["", "### 分时距隐藏期瓶颈（由弱到强，含快速通道模板直评）", "",
+                      "| 预报时距 | 在任版本均分 | 全部评测均分 | 样本数 |", "|---|---|---|---|"]
+            ordered_h = sorted(
+                fast_horizon_skills,
+                key=lambda h: float(np.mean(fast_inc_horizon_skills.get(h) or fast_horizon_skills[h])),
+            )
+            for h in ordered_h:
+                inc_v = _mean(fast_inc_horizon_skills.get(h, []))
+                all_v = _mean(fast_horizon_skills[h])
+                lines.append(
+                    f"| `h={h}` | {_signed(inc_v, 4)} | {_signed(all_v, 4)} | {len(fast_horizon_skills[h])} |"
+                )
+            lines.append("")
         lines += render_local_residual_profile(local_evals, season_by_task)
         return "\n".join(lines) + "\n"
 
     # (missed_gain, kind_tag, item, record, start_local, max_eval)
     sub_loss: list[tuple[float, str, dict[str, Any], dict[str, Any], float | None, float | None]] = []
     overfits: list[tuple[float, dict[str, Any], dict[str, Any], float, float]] = []
-    horizon_skills: dict[int, list[float]] = {}
-    inc_horizon_skills: dict[int, list[float]] = {}
+    horizon_skills: dict[int, list[float]] = {h: list(vals) for h, vals in fast_horizon_skills.items()}
+    inc_horizon_skills: dict[int, list[float]] = {h: list(vals) for h, vals in fast_inc_horizon_skills.items()}
     rescued = 0
     hooked = 0
     aborts = 0
@@ -1638,7 +1813,8 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                    incumbent: Any = None,
                    target_count: int = 0,
                    local_evals: Mapping[str, Any] | None = None,
-                   season_by_task: Mapping[str, int] | None = None) -> dict[str, Any]:
+                   season_by_task: Mapping[str, int] | None = None,
+                   data_atlas_md: str = "") -> dict[str, Any]:
     """Write ``overview.md``, ``triage.md``, ``innovations.md``, ``archive.md``, ``lessons.md``, ``contrasts.md``,
     ``expert.md``, ``prior_runs.md`` and one folder per episode (``summary.md``, ``transcript.md``, the scored
     ``submission/`` and, when scored on start, any stepping-stone ``best_attempt/`` + ``best_attempt.diff``)."""
@@ -1817,6 +1993,8 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             "请务必在修改模板前先查看该文件，避免重复空调旧标量权重。\n"
         )
     (target / "triage.md").write_text(triage_md, encoding="utf-8")
+    if data_atlas_md.strip():
+        (target / "data_atlas.md").write_text(data_atlas_md, encoding="utf-8")
     (target / "innovations.md").write_text(innovations(innovation_entries), encoding="utf-8")
     (target / "archive.md").write_text(archive(view, archived), encoding="utf-8")
     (target / "lessons.md").write_text(lessons(records.values(), names), encoding="utf-8")
@@ -1834,7 +2012,7 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             break
     return {
         "episodes": len(records), "transcripts": transcripts, "prior_runs": bool(earlier),
-        "widest": widest, "innovations": len(innovation_entries),
+        "widest": widest, "innovations": len(innovation_entries), "data_atlas": bool(data_atlas_md.strip()),
     }
 
 

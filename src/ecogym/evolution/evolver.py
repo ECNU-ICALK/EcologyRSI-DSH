@@ -103,6 +103,7 @@ from ..kernel.fs import CopyError, copy_regular_tree
 from ..kernel.ledger import Ledger
 from ..task.spec import TaskSpec, base_id
 from ..task.suite import SuiteSpec
+from .atlas import build_data_atlas, sanitize_discovery_text
 from .discovery import discover_methods, include_discovery, method_guidance, method_source, should_discover_methods
 from .ensemble import ensemble_scores
 from .evidence import related_runs, same_tasks, version_label, write_evidence
@@ -137,7 +138,8 @@ METHOD_RESEARCH_MODES = ("internal", "supplied", "autonomous")
 METHOD_RESEARCH_MARKER = "\n<!-- ecogym-method-research -->\n"
 METHOD_RECORD_LIMIT = 12
 METHOD_DECISIONS = ("direct", "adapt", "skip")
-MAX_SHARED_JUDGED = 256  # bounded in-memory cap for cross-generation local template smoke cache
+MAX_SHARED_JUDGED = 256  # bounded in-memory LRU cap for cross-generation local template smoke cache
+MAX_SHARED_EVALS = 128  # bounded LRU cap for cross-generation template Evaluation objects (> 2 * SCREEN_TOTAL)
 PROMPT = ("请先阅读当前目录下的 EVOLVE.md 和 AGENTS.md，然后评审 evidence/ 中的证据，"
           "在 candidates/ 下完成各个候选 Harness，写好 proposals/，并用 check_candidate 逐个检查通过。")
 
@@ -850,7 +852,8 @@ class EvolverTools:
                  method_registry: MethodRegistry | None = None, stagnant_rounds: int = 0,
                  dead_ends: Sequence[dict[str, Any]] = (),
                  local_selection: str = DEFAULT_LOCAL_SELECTION, stage_prefix: str = "",
-                 shared_judged: dict[tuple[Any, ...], dict[str, dict[str, Any]]] | None = None
+                 shared_judged: dict[tuple[Any, ...], dict[str, dict[str, Any]]] | None = None,
+                 shared_evals: dict[tuple[Any, ...], dict[str, Any]] | None = None
                  ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
@@ -905,6 +908,7 @@ class EvolverTools:
         self._screen_lock = threading.Lock()  # one screen_templates call at a time: each already judges several tasks
         self._screened = 0  # variants screened in this session
         self._shared_judged = shared_judged
+        self._shared_evals = shared_evals
         self._judged: dict[str, dict[str, dict[str, Any]]] = {}  # template content digest -> its reports by task
         self._judged_pre: dict[str, dict[str, dict[str, Any]]] = {}  # template digest -> calibration_pre reports
         self._variant_seconds: list[float] = []  # how long each screened variant took (awake time)
@@ -1484,12 +1488,15 @@ class EvolverTools:
             if known is None and self._shared_judged is not None:
                 known = self._shared_judged.get(shared_key)
                 if known is not None:
+                    self._shared_judged[shared_key] = self._shared_judged.pop(shared_key)
                     cache[key] = copy.deepcopy(known)
+            if known is not None and self._shared_evals is not None and shared_key in self._shared_evals:
+                self._shared_evals[shared_key] = self._shared_evals.pop(shared_key)
         if known is not None:
             return copy.deepcopy(known)
         cancel = self._judge_cancel
 
-        def one(index: int) -> dict[str, Any]:
+        def one(index: int) -> tuple[dict[str, Any], Any]:
             program = folder / f"{prefix}-{index}"
             shutil.rmtree(program, ignore_errors=True)
             shutil.copytree(template, program)
@@ -1500,19 +1507,31 @@ class EvolverTools:
                 fd = _forecast_digest(evaluation)
                 if fd is not None:
                     report = {**report, "forecast_digest": fd}
-            return report
+            return report, evaluation
 
         workers = min(len(benches), self.workers)
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="template-check") as pool:
-            reports = list(pool.map(one, range(len(benches))))
+            judged_pairs = list(pool.map(one, range(len(benches))))
+        reports = [pair[0] for pair in judged_pairs]
+        evals = {
+            bench.task.id: pair[1]
+            for bench, pair in zip(benches, judged_pairs, strict=True)
+            if pair[1] is not None
+        }
         result = {bench.task.id: report for bench, report in zip(benches, reports, strict=True)}
         if all(report["status"] == "ok" for report in reports):
             with self._lock:
                 cache[key] = copy.deepcopy(result)
                 if self._shared_judged is not None:
-                    while len(self._shared_judged) >= MAX_SHARED_JUDGED and shared_key not in self._shared_judged:
+                    self._shared_judged.pop(shared_key, None)
+                    while len(self._shared_judged) >= MAX_SHARED_JUDGED:
                         self._shared_judged.pop(next(iter(self._shared_judged)), None)
                     self._shared_judged[shared_key] = copy.deepcopy(result)
+                if self._shared_evals is not None and len(evals) == len(benches):
+                    self._shared_evals.pop(shared_key, None)
+                    while len(self._shared_evals) >= MAX_SHARED_EVALS:
+                        self._shared_evals.pop(next(iter(self._shared_evals)), None)
+                    self._shared_evals[shared_key] = evals
         return result
 
     def _judge_template(self, template: Path, folder: Path) -> dict[str, dict[str, Any]]:
@@ -2305,34 +2324,48 @@ def _archive_rows(archived: dict[str, Harness]) -> list[str]:
 
 
 def _discovery_bottleneck_hint(
-    generation: int, view: Mapping[str, Any], tasks: Sequence[Any], *, min_delta: float = 0.005
+    generation: int,
+    view: Mapping[str, Any],
+    tasks: Sequence[Any],
+    *,
+    min_delta: float = 0.005,
+    atlas_bullets: Sequence[str] = (),
 ) -> str:
-    """Strictly sanitized methodological bottleneck brief for post-Gen-1 / stagnant discovery (zero task IDs/scores)."""
+    """Strictly sanitized methodological bottleneck brief for discovery (zero task IDs/scores)."""
 
     stagnant = _trailing_stagnant_rounds(view)
-    if generation <= 1 and stagnant < 1:
+    clean_atlas = [item.strip() for item in atlas_bullets if isinstance(item, str) and item.strip()]
+    if not clean_atlas and generation <= 1 and stagnant < 1:
         return ""
-    multi_target = any(len(getattr(t, "targets", ())) >= 2 for t in tasks)
-    bullets = [
-        "中长预报时距（h > 1）残差技能显著低于短时距：单靠自回归滞后与全局分时距收缩权重微调已接近上限，"
-        "优先检索直接多步（direct multi-horizon）状态空间、物理守恒耦合或分时距异构子模型方法。",
-        "日变化爬坡/晨昏切换等快速跃变时段的残差远大于平稳期：优先检索状态门控（regime-switching / threshold gating）、"
-        "非对称/鲁棒损失或分段线性+梯度提升混合残差结构。",
-        "必须在标准 Python 科学计算栈（numpy / scipy / scikit-learn / statsmodels）内实现 O(1) 单步在线推理，"
-        "避免在每个预报起点重算全量历史特征矩阵（O(T²)）。",
-    ]
-    if multi_target:
-        bullets.insert(
-            1,
-            "多目标生态状态之间存在强物理耦合（如温湿度、辐射与碳水通量的能量/质量平衡），"
-            "优先检索跨目标联合状态滞后特征或向量自回归/多输出残差修正方案。",
-        )
+    if clean_atlas:
+        bullets = list(clean_atlas)
+        if not any("O(1)" in item for item in bullets):
+            bullets.append(
+                "必须在标准 Python 科学计算栈（numpy / scipy / scikit-learn / statsmodels）内实现 O(1) 单步在线推理，"
+                "避免在每个预报起点重算全量历史特征矩阵。"
+            )
+    else:
+        multi_target = any(len(getattr(t, "targets", ())) >= 2 for t in tasks)
+        bullets = [
+            "中长预报时距（h > 1）残差技能显著低于短时距：单靠自回归滞后与全局分时距收缩权重微调已接近上限，"
+            "优先检索直接多步（direct multi-horizon）状态空间、物理守恒耦合或分时距异构子模型方法。",
+            "日变化爬坡/晨昏切换等快速跃变时段的残差远大于平稳期：优先检索状态门控"
+            "（regime-switching / threshold gating）、非对称/鲁棒损失或分段线性+梯度提升混合残差结构。",
+            "必须在标准 Python 科学计算栈（numpy / scipy / scikit-learn / statsmodels）内实现 O(1) 单步在线推理，"
+            "避免在每个预报起点重算全量历史特征矩阵（O(T²)）。",
+        ]
+        if multi_target:
+            bullets.insert(
+                1,
+                "多目标生态状态之间存在强物理耦合（如温湿度、辐射与碳水通量的能量/质量平衡），"
+                "优先检索跨目标联合状态滞后特征或向量自回归/多输出残差修正方案。",
+            )
     local_failed = dead_ends((dict(view),), min_delta, current=str(view.get("run_id") or ""))
     sat = saturated_mechanisms(local_failed)
     if sat:
         sat_names = "、".join(label for label, _vers in sat.values())
         bullets.append(f"以下局部修补方向在本轮进化中已多次未通过采纳门槛，请避开同质方案：{sat_names}。")
-    return "\n".join(f"- {item}" for item in bullets)
+    return sanitize_discovery_text("\n".join(f"- {item}" for item in bullets), tasks)
 
 
 def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, settings: EvolverSettings,
@@ -2354,7 +2387,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
           deadline: float, archived: dict[str, Harness] | None = None,
           local_selection: str = DEFAULT_LOCAL_SELECTION, relay_note: str = "",
           starting_label: str | None = None, operator_guide: str = "", fast_track_note: str = "",
-          has_crossover_brief: bool = False, seeded_bases: Mapping[str, str] | None = None) -> str:
+          has_crossover_brief: bool = False, seeded_bases: Mapping[str, str] | None = None,
+          has_data_atlas: bool = False) -> str:
     gates = suite.gates
     confidence = adjusted_confidence(gates.confidence, len(names))
     critical = signed_rank_critical(len(tasks), (1 - confidence) / 2) if gates.test == "signed_rank" else -1
@@ -2481,8 +2515,17 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "",
         "## 证据（`evidence/`）",
         "",
-        "- `triage.md`：零 LLM 自动分诊报告（模板结构复杂度与衰减诊断、本地检验期分相位/跃变残差剖析、"
+        "- `triage.md`：零 LLM 自动分诊报告（模板结构复杂度与衰减诊断、本地检验期分相位 MSE 占比/因果工况残差剖析、"
         "提交损耗、本地→隐藏期过拟合反转、分时距瓶颈、技能激活归因 ACT 及成本效率 HDA）；建议最先阅读；",
+        *(
+            [
+                "- `data_atlas.md`：零 LLM 全域可见数据图谱与双折残差体检（按天气/数据集组 `N_eff` 统计覆盖异质性与"
+                "漂移、在任模板选列审计 `A_data`、残差 Lag-1 自相关与跨目标耦合、以及 Thresholdout 式 `pre` 提议 + "
+                "`uq` 1-bit 同号确认的 Top 未捕获因果信号，物理零暴露 `uq` 原始残差）；建议紧随 `triage.md` 阅读；"
+            ]
+            if has_data_atlas
+            else []
+        ),
         *(
             [
                 "- `crossover_brief.md`：帕累托互补踏脚石父本的 `template/` 核心代码 Diff 并列对照"
@@ -2516,6 +2559,121 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
     ])
 
 
+def _warm_incumbent_evals(
+    *,
+    incumbent: Harness,
+    tasks: Sequence[TaskSpec],
+    benches: Mapping[str, Any],
+    runtime: Any,
+    limits: Limits,
+    workers: int,
+    cancel: threading.Event | None,
+    shared_judged: dict[tuple[Any, ...], dict[str, dict[str, Any]]],
+    shared_evals: dict[tuple[Any, ...], dict[str, Any]],
+    local_evals: Mapping[str, Any] | None,
+    pre_evals: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """Reuse or pre-warm incumbent ``LOCAL_STAGE`` and ``PRE_LOCAL_STAGE`` evaluations so both ``data_atlas.md``
+    and ``EvolverTools.incumbent_smoke()`` / ``incumbent_pre_smoke()`` hit cache with ~0s net overhead."""
+
+    resolved_local: dict[str, Any] = dict(local_evals or {})
+    resolved_pre: dict[str, Any] = dict(pre_evals or {})
+    inc_root = getattr(incumbent, "root", None)
+    template = (inc_root / "template") if isinstance(inc_root, Path) else None
+    if template is None or not (template / "predictor.py").is_file():
+        return resolved_local, resolved_pre, False
+    real_benches = [benches[t.id] for t in tasks if isinstance(benches.get(t.id), Bench)]
+    if not real_benches or len(real_benches) != len(tasks):
+        return resolved_local, resolved_pre, False
+    try:
+        tpl_dig = template_digest(template)
+    except OSError:
+        return resolved_local, resolved_pre, False
+
+    local_key = smoke_cache_key(LOCAL_STAGE, tpl_dig, tuple(b.digest for b in real_benches), limits)
+    if local_key in shared_evals:
+        shared_evals[local_key] = shared_evals.pop(local_key)
+        if len(resolved_local) < len(real_benches):
+            resolved_local = dict(shared_evals[local_key])
+    pre_benches = [b for b in real_benches if calibration_pre_stage(b) is not None]
+    pre_key = (
+        smoke_cache_key(PRE_LOCAL_STAGE, tpl_dig, tuple(b.digest for b in pre_benches), limits)
+        if pre_benches
+        else None
+    )
+    if pre_benches and pre_key is not None and pre_key in shared_evals:
+        shared_evals[pre_key] = shared_evals.pop(pre_key)
+        if len(resolved_pre) < len(pre_benches):
+            resolved_pre = dict(shared_evals[pre_key])
+
+    if not isinstance(runtime, Runtime):
+        return resolved_local, resolved_pre, False
+
+    warmed_any = False
+    stage_jobs: list[tuple[str, list[Bench], tuple[Any, ...], dict[str, Any]]] = []
+    if len(resolved_local) < len(real_benches):
+        stage_jobs.append((LOCAL_STAGE, real_benches, local_key, resolved_local))
+    if pre_benches and pre_key is not None and len(resolved_pre) < len(pre_benches):
+        stage_jobs.append((PRE_LOCAL_STAGE, pre_benches, pre_key, resolved_pre))
+    if not stage_jobs:
+        return resolved_local, resolved_pre, False
+    if cancel is not None and cancel.is_set():
+        raise Cancelled("judging was cancelled")
+
+    max_workers = check_workers(workers)
+    with tempfile.TemporaryDirectory(prefix="warm-incumbent-", dir=scratch_root()) as tmp:
+        tmp_root = Path(tmp)
+        for stage_name, stage_benches, stage_key, target_map in stage_jobs:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled("judging was cancelled")
+
+            def _run_one(index: int, *, _stage: str = stage_name, _benches: list[Bench] = stage_benches) -> tuple[
+                dict[str, Any], Any
+            ]:
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled("judging was cancelled")
+                prog_dir = tmp_root / f"{_stage}-{index}"
+                shutil.rmtree(prog_dir, ignore_errors=True)
+                shutil.copytree(template, prog_dir)
+                report, evaluation = judge_program(
+                    _benches[index], prog_dir, _stage, runtime, limits=limits, cancel=cancel
+                )
+                if report.get("status") == "ok":
+                    fd = _forecast_digest(evaluation)
+                    if fd is not None:
+                        report = {**report, "forecast_digest": fd}
+                return report, evaluation
+
+            try:
+                with ThreadPoolExecutor(
+                    max_workers=min(len(stage_benches), max_workers), thread_name_prefix="warm-incumbent"
+                ) as pool:
+                    pairs = list(pool.map(_run_one, range(len(stage_benches))))
+            except Cancelled:
+                raise
+            except (OSError, ValueError, RuntimeError):
+                continue
+            warmed_any = True
+            reports = {bench.task.id: pair[0] for bench, pair in zip(stage_benches, pairs, strict=True)}
+            evals = {
+                bench.task.id: pair[1]
+                for bench, pair in zip(stage_benches, pairs, strict=True)
+                if pair[0].get("status") == "ok" and pair[1] is not None
+            }
+            target_map.update(evals)
+            if all(rep.get("status") == "ok" for rep in reports.values()):
+                shared_judged.pop(stage_key, None)
+                while len(shared_judged) >= MAX_SHARED_JUDGED:
+                    shared_judged.pop(next(iter(shared_judged)), None)
+                shared_judged[stage_key] = copy.deepcopy(reports)
+                if len(evals) == len(stage_benches):
+                    shared_evals.pop(stage_key, None)
+                    while len(shared_evals) >= MAX_SHARED_EVALS:
+                        shared_evals.pop(next(iter(shared_evals)), None)
+                    shared_evals[stage_key] = dict(evals)
+    return resolved_local, resolved_pre, warmed_any
+
+
 def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: SuiteSpec, tasks: Sequence[TaskSpec],
                 benches: dict[str, Bench], view: dict[str, Any], ledger_path: Path, settings: EvolverSettings,
                 repeats: int, episode_minutes: float, episode_tokens: int, model: str | None, limits: Limits,
@@ -2527,7 +2685,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 allow_discovery: bool = True, stage_tag: str = "",
                 inherited_discovery: Mapping[str, Any] | None = None, fast_track_note: str = "",
                 shared_judged: dict[tuple[Any, ...], dict[str, dict[str, Any]]] | None = None,
-                local_evals: Mapping[str, Any] | None = None
+                shared_evals: dict[tuple[Any, ...], dict[str, Any]] | None = None,
+                local_evals: Mapping[str, Any] | None = None,
+                pre_evals: Mapping[str, Any] | None = None
                 ) -> dict[str, Any]:
     """One evolver session. ``inherited_discovery``: the research an earlier relay stage of this generation
     handed over (``fold.round_discovery``); a session that runs no discovery of its own reads it as its handoff,
@@ -2564,6 +2724,22 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
 
     if method_registry is not None:
         method_registry.check_agent_isolation(root, runtime)
+    session_shared_judged = shared_judged if shared_judged is not None else {}
+    session_shared_evals = shared_evals if shared_evals is not None else {}
+    resolved_local_evals, resolved_pre_evals, warmed_inc = _warm_incumbent_evals(
+        incumbent=incumbent, tasks=tasks, benches=benches, runtime=runtime, limits=limits, workers=workers,
+        cancel=cancel, shared_judged=session_shared_judged, shared_evals=session_shared_evals,
+        local_evals=local_evals, pre_evals=pre_evals,
+    )
+    if warmed_inc:
+        started = clock.now()
+        deadline = gateway.deadline = started + settings.minutes * 60
+    inc_root = getattr(incumbent, "root", None)
+    inc_tpl = (inc_root / "template") if isinstance(inc_root, Path) else None
+    atlas = build_data_atlas(
+        tasks, benches, incumbent_template=inc_tpl,
+        pre_evals=resolved_pre_evals or None, local_evals=resolved_local_evals or None,
+    )
     discovery = discovery_session = None
     inherited = False
     if allow_discovery and should_discover_methods(method_research, generation, view):
@@ -2572,7 +2748,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             if method_registry is not None:
                 method_registry.check_agent_isolation(discovery_root, runtime)
             disc_hint = _discovery_bottleneck_hint(
-                generation, view, tasks, min_delta=suite.gates.min_delta if suite is not None else 0.005
+                generation, view, tasks, min_delta=suite.gates.min_delta if suite is not None else 0.005,
+                atlas_bullets=atlas.discovery_bullets,
             )
             disc_extra = {"bottleneck_hint": disc_hint} if disc_hint else {}
             discovery, discovery_session = _discover_methods(
@@ -2685,7 +2862,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             work / "evidence", ledger=ledger, view=view, tasks=[task.id for task in tasks],
             names=_names(view, incumbent), expert_text=expert_text,
             ensembles=ensemble_scores(view, benches.__getitem__), archived=archived, prior=prior,
-            incumbent=incumbent, target_count=max_targets, local_evals=local_evals, season_by_task=season_map,
+            incumbent=incumbent, target_count=max_targets, local_evals=resolved_local_evals or None,
+            season_by_task=season_map, data_atlas_md=atlas.markdown,
         )
     if relay_note.strip():
         (work / "evidence" / "relay.md").write_text(relay_note, encoding="utf-8")
@@ -2717,7 +2895,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         limits=limits, forbidden=forbidden, minutes=settings.minutes, tokens=gateway.token_budget, deadline=deadline,
         archived=archived, local_selection=local_selection, relay_note=relay_note, starting_label=seed_base_label,
         operator_guide=op_guide, fast_track_note=fast_track_note, has_crossover_brief=bool(crossover_md),
-        seeded_bases=seeded_bases,
+        seeded_bases=seeded_bases, has_data_atlas=bool(atlas.markdown),
     ), encoding="utf-8")
     events = Events(ledger_path, run_id, frozenset({"evolver_note", "expert_question"}))
     known = known_versions(view, incumbent, prior)
@@ -2731,7 +2909,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          method_research=method_research, method_registry=method_registry,
                          stagnant_rounds=stagnant, dead_ends=failed,
                          local_selection=local_selection, stage_prefix=stage_tag.lstrip("-"),
-                         shared_judged=shared_judged)
+                         shared_judged=session_shared_judged, shared_evals=session_shared_evals)
     for candidate, base_lbl in seeded_bases.items():
         tools.bases[candidate] = base_lbl
         if candidate in seeded_scopes:

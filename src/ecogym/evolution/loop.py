@@ -71,7 +71,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
@@ -86,13 +86,16 @@ from ..episodes.governor import configure_judge_limit
 from ..episodes.history import fold_episode
 from ..episodes.judge import (
     JUDGE_PROTOCOL,
+    PRE_LOCAL_STAGE,
     Limits,
+    Run,
     calibration_pre_stage,
     file_digest,
     judge_program,
     judge_steady,
     load_predictions,
     reference_scores,
+    report_of,
     save_predictions,
     score_usable,
 )
@@ -117,6 +120,7 @@ from ..evaluation.suite import (
     TaskPair,
     adjusted_confidence,
     compare_suite,
+    report_horizon_scores,
 )
 from ..harness import Harness, HarnessError, behavior_digest, resolve
 from ..kernel import clock
@@ -127,6 +131,7 @@ from ..task.suite import signed_rank_reachable, suite_spec
 from .ancestry import ancestry
 from .evidence import related_runs
 from .evolver import (
+    MAX_SHARED_EVALS,
     MAX_SHARED_JUDGED,
     METHOD_RESEARCH_MODES,
     NAMES,
@@ -486,6 +491,7 @@ class Evolution:
         self._evaluations: dict[str, Evaluation] = {}
         self._start_cache = StartCache()
         self._template_smoke_cache: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = {}
+        self._template_eval_cache: dict[tuple[Any, ...], dict[str, Evaluation]] = {}
         self._notify_lock = threading.Lock()
         self._gates: dict[str, ServiceGate] = {}  # model -> its gate, for the models the run was started with
         self.method_registry = None
@@ -1321,20 +1327,23 @@ class Evolution:
         offset = (max(1, generation) - 1) + (max(0, relay_stage - 1) if relay_stage is not None else 0)
         return ring[offset % len(ring)]
 
-    def _incumbent_local_evals(self, incumbent: Harness) -> dict[str, Evaluation]:
-        """Extract cached ``LOCAL_STAGE`` evaluations from ``StartCache`` and pre-seed ``_template_smoke_cache``."""
+    def _incumbent_fold_evals(self, incumbent: Harness) -> tuple[dict[str, Evaluation], dict[str, Evaluation]]:
+        """Extract cached ``LOCAL_STAGE`` & ``PRE_LOCAL_STAGE`` evaluations from ``StartCache`` and
+        ``_template_eval_cache`` (also pre-seeding ``_template_smoke_cache`` & ``_template_eval_cache``)."""
 
         root = getattr(incumbent, "root", None)
         if not isinstance(root, Path) or not (root / "template" / "predictor.py").is_file() or not self.benches:
-            return {}
+            return {}, {}
         try:
             prog_digest = submission_digest_of(root / "template")
             tpl_digest = template_digest(root / "template")
         except (OSError, ValueError):
-            return {}
+            return {}, {}
         if not prog_digest:
-            return {}
+            return {}, {}
+
         local_evals: dict[str, Evaluation] = {}
+        pre_evals: dict[str, Evaluation] = {}
         smoke_reports: dict[str, dict[str, Any]] = {}
         all_ok = len(self.tasks) > 0
         for task in self.tasks:
@@ -1345,25 +1354,80 @@ class Evolution:
             cached = self._start_cache.peek_local(bench, prog_digest, self.config.limits)
             if cached is None:
                 all_ok = False
-                continue
-            report = cached.get("report") or {}
-            evaluation = cached.get("evaluation")
-            if evaluation is not None:
-                local_evals[task.id] = evaluation
-            if report.get("status") == "ok":
-                fd = _forecast_digest(evaluation) if evaluation is not None else None
-                smoke_reports[task.id] = {**report, **({"forecast_digest": fd} if fd is not None else {})}
             else:
-                all_ok = False
-        if all_ok and len(smoke_reports) == len(self.tasks):
-            shared_key = smoke_cache_key(
+                report = cached.get("report") or {}
+                evaluation = cached.get("evaluation")
+                if evaluation is not None:
+                    local_evals[task.id] = evaluation
+                if report.get("status") == "ok":
+                    fd = _forecast_digest(evaluation) if evaluation is not None else None
+                    smoke_reports[task.id] = {**report, **({"forecast_digest": fd} if fd is not None else {})}
+                else:
+                    all_ok = False
+            found_pre, cached_pre = self._start_cache.get_pre(bench, prog_digest, self.config.limits)
+            if found_pre and cached_pre is not None:
+                pre_evals[task.id] = cached_pre
+
+        if all(t.id in self.benches for t in self.tasks) and self.tasks:
+            local_key = smoke_cache_key(
                 LOCAL_STAGE, tpl_digest, tuple(self.benches[t.id].digest for t in self.tasks), self.config.limits
             )
-            if shared_key not in self._template_smoke_cache:
-                while len(self._template_smoke_cache) >= MAX_SHARED_JUDGED:
-                    self._template_smoke_cache.pop(next(iter(self._template_smoke_cache)), None)
-                self._template_smoke_cache[shared_key] = smoke_reports
-        return local_evals
+            if all_ok and len(smoke_reports) == len(self.tasks):
+                if local_key not in self._template_smoke_cache:
+                    while len(self._template_smoke_cache) >= MAX_SHARED_JUDGED:
+                        self._template_smoke_cache.pop(next(iter(self._template_smoke_cache)), None)
+                    self._template_smoke_cache[local_key] = smoke_reports
+                else:
+                    self._template_smoke_cache[local_key] = self._template_smoke_cache.pop(local_key)
+                if len(local_evals) == len(self.tasks):
+                    if local_key not in self._template_eval_cache:
+                        while len(self._template_eval_cache) >= MAX_SHARED_EVALS:
+                            self._template_eval_cache.pop(next(iter(self._template_eval_cache)), None)
+                        self._template_eval_cache[local_key] = dict(local_evals)
+                    else:
+                        self._template_eval_cache[local_key] = self._template_eval_cache.pop(local_key)
+            elif len(local_evals) < len(self.tasks) and local_key in self._template_eval_cache:
+                self._template_eval_cache[local_key] = self._template_eval_cache.pop(local_key)
+                local_evals = dict(self._template_eval_cache[local_key])
+
+            pre_benches = [
+                self.benches[t.id] for t in self.tasks if calibration_pre_stage(self.benches[t.id]) is not None
+            ]
+            if pre_benches:
+                pre_key = smoke_cache_key(
+                    PRE_LOCAL_STAGE, tpl_digest, tuple(b.digest for b in pre_benches), self.config.limits
+                )
+                if len(pre_evals) == len(pre_benches):
+                    if pre_key not in self._template_eval_cache:
+                        while len(self._template_eval_cache) >= MAX_SHARED_EVALS:
+                            self._template_eval_cache.pop(next(iter(self._template_eval_cache)), None)
+                        self._template_eval_cache[pre_key] = dict(pre_evals)
+                    else:
+                        self._template_eval_cache[pre_key] = self._template_eval_cache.pop(pre_key)
+                    if pre_key not in self._template_smoke_cache:
+                        pre_smoke_reports: dict[str, dict[str, Any]] = {}
+                        for b in pre_benches:
+                            ev = pre_evals[b.task.id]
+                            rep = report_of(b, ev, Run(np.empty(0), "ok", [], None, 0.0, ""))
+                            fd = _forecast_digest(ev)
+                            if fd is not None:
+                                rep = {**rep, "forecast_digest": fd}
+                            pre_smoke_reports[b.task.id] = rep
+                        while len(self._template_smoke_cache) >= MAX_SHARED_JUDGED:
+                            self._template_smoke_cache.pop(next(iter(self._template_smoke_cache)), None)
+                        self._template_smoke_cache[pre_key] = pre_smoke_reports
+                    else:
+                        self._template_smoke_cache[pre_key] = self._template_smoke_cache.pop(pre_key)
+                elif len(pre_evals) < len(pre_benches) and pre_key in self._template_eval_cache:
+                    self._template_eval_cache[pre_key] = self._template_eval_cache.pop(pre_key)
+                    pre_evals = dict(self._template_eval_cache[pre_key])
+
+        return local_evals, pre_evals
+
+    def _incumbent_local_evals(self, incumbent: Harness) -> dict[str, Evaluation]:
+        """Extract cached ``LOCAL_STAGE`` evaluations from ``StartCache`` and pre-seed ``_template_smoke_cache``."""
+
+        return self._incumbent_fold_evals(incumbent)[0]
 
     def _run_evolver_session(
         self,
@@ -1387,7 +1451,7 @@ class Evolution:
         config = self.config
         with Ledger(self.ledger_path) as ledger:  # the training tasks' guidance only: never a holdout task's
             advice = expert.guidance(ledger, self.tasks, until=snapshot.until)
-        inc_local_evals = self._incumbent_local_evals(incumbent)
+        inc_local_evals, inc_pre_evals = self._incumbent_fold_evals(incumbent)
         gate, reruns, crashes = self._gate(settings.model), 0, 0
         session_meta = {
             **({"relay_stage": relay_stage} if relay_stage is not None else {}),
@@ -1408,7 +1472,9 @@ class Evolution:
                     stage_tag=stage_tag, inherited_discovery=inherited_discovery,
                     fast_track_note=self._fast_track_note(generation, view),
                     shared_judged=self._template_smoke_cache,
+                    shared_evals=self._template_eval_cache,
                     local_evals=inc_local_evals or None,
+                    pre_evals=inc_pre_evals or None,
                 )
             except (Cancelled, KeyboardInterrupt) as error:
                 stopped = getattr(error, "session", None)
@@ -2040,6 +2106,16 @@ class Evolution:
                 "score_rejudged": "rejudged" in report,
                 "score_limits_match": True,
                 "seconds": report["seconds"],
+                "horizons": {
+                    str(h): round(float(val), 4)
+                    for h, val in report_horizon_scores(report).items()
+                    if is_finite(val)
+                },
+                "cells": [
+                    {"cell": str(cell["cell"]), "skill": round(float(cell["skill"]), 4)}
+                    for cell in (report.get("cells") or ())
+                    if isinstance(cell, Mapping) and cell.get("cell") and is_finite(cell.get("skill"))
+                ],
             })
             self._evaluations[ep_id] = evaluation
             if notify:

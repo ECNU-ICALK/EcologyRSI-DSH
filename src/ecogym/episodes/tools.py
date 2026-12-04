@@ -29,7 +29,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -526,6 +526,11 @@ _NO_START_GUARD = (
 )
 
 
+_TAIL_MODE_KWARGS = frozenset({
+    "last_only", "tail_only", "single", "only_last", "last_row", "tail", "tail_len", "max_rows", "window",
+})
+
+
 def _ast_calls(node: ast.AST) -> set[str]:
     names: set[str] = set()
     for child in ast.walk(node):
@@ -535,6 +540,102 @@ def _ast_calls(node: ast.AST) -> set[str]:
             elif isinstance(child.func, ast.Name):
                 names.add(child.func.id)
     return names
+
+
+def _call_name(call: ast.Call) -> str:
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    return ""
+
+
+def _is_tail_bound_expr(expr: ast.AST | None) -> bool:
+    """True for slice lower-bound expressions that bound a tail window (e.g. ``-w``, ``n - w``, ``max(0, n - w)``),
+    excluding single-element ``-1`` indexing and forward offsets like ``0``, ``1``, or ``k + 1``."""
+
+    if expr is None:
+        return False
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Sub):
+        return True
+    if (
+        isinstance(expr, ast.UnaryOp)
+        and isinstance(expr.op, ast.USub)
+        and not (isinstance(expr.operand, ast.Constant) and expr.operand.value == 1)
+    ):
+        return True
+    if isinstance(expr, ast.Call) and _call_name(expr) == "max":
+        return any(_is_tail_bound_expr(arg) for arg in expr.args)
+    return False
+
+
+def _fn_has_tail_slice(fn: ast.FunctionDef) -> bool:
+    """True when ``fn`` slices history/arrays down to a bounded tail window (e.g. ``slice(n - w, n)``, ``.tail(...)``,
+    or negative/subtraction slice lower bound rather than just indexing ``[-1:]`` or ``[i + 1:]``)."""
+
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Call):
+            cname = _call_name(node)
+            if cname == "tail":
+                return True
+            if cname == "slice" and node.args and _is_tail_bound_expr(node.args[0]):
+                return True
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.slice, ast.Slice)
+            and _is_tail_bound_expr(node.slice.lower)
+        ):
+            return True
+    return False
+
+
+def _entry_slices_history_tail(entry_fn: ast.FunctionDef) -> bool:
+    """True when ``entry_fn`` itself slices its history input to a bounded tail window (e.g. ``hist.iloc[-200:]``
+    or ``hist.tail(200)``), ignoring single-row lookups such as ``hist['y'].iloc[-1]``."""
+
+    for node in ast.walk(entry_fn):
+        if isinstance(node, ast.Call) and _call_name(node) == "tail":
+            return True
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.slice, ast.Slice)
+            and _is_tail_bound_expr(node.slice.lower)
+        ):
+            return True
+    return False
+
+
+def _call_is_tail_bounded(
+    call: ast.Call, entry_fn: ast.FunctionDef, builder_fns: Sequence[ast.FunctionDef]
+) -> bool:
+    if _entry_slices_history_tail(entry_fn):
+        return True
+    for arg in call.args:
+        if isinstance(arg, ast.Call) and _call_name(arg) == "tail":
+            return True
+        if isinstance(arg, ast.Subscript) and isinstance(arg.slice, ast.Slice) and _is_tail_bound_expr(arg.slice.lower):
+            return True
+    for kw in call.keywords:
+        if kw.arg not in _TAIL_MODE_KWARGS:
+            continue
+        if isinstance(kw.value, ast.Constant) and not kw.value.value:
+            continue
+        if any(_fn_has_tail_slice(fn) for fn in builder_fns):
+            return True
+    # Also support positional tail-mode args (e.g. ``self._build(hist, True)`` for ``_build(self, hist, last_only)``).
+    for fn in builder_fns:
+        if not _fn_has_tail_slice(fn):
+            continue
+        params = [a.arg for a in fn.args.args]
+        if params and params[0] in ("self", "cls"):
+            params = params[1:]
+        for pos_idx, arg in enumerate(call.args):
+            if pos_idx >= len(params) or params[pos_idx] not in _TAIL_MODE_KWARGS:
+                continue
+            if isinstance(arg, ast.Constant) and not arg.value:
+                continue
+            return True
+    return False
 
 
 def template_structure_warnings(template_dir: Path, *, target_count: int = 0) -> list[str]:
@@ -581,16 +682,21 @@ def template_structure_warnings(template_dir: Path, *, target_count: int = 0) ->
             for entry_fn in funcs_by_name.get(entry_name, ()):
                 src_seg = ast.get_source_segment(src, entry_fn) or ""
                 # Check top-level statements of forecast/_one (outside conditional refit blocks) calling _build(hist)
-                unconditional_calls: set[str] = set()
+                unbounded_hits: set[str] = set()
                 for stmt in entry_fn.body:
                     if isinstance(stmt, ast.If):
                         continue
-                    unconditional_calls |= _ast_calls(stmt)
-                hit = matrix_builders & unconditional_calls
-                if hit and ("[-1:]" in src_seg or "[-1]" in src_seg) and "iloc[-" not in src_seg:
+                    for child in ast.walk(stmt):
+                        if isinstance(child, ast.Call):
+                            cname = _call_name(child)
+                            if cname in matrix_builders and not _call_is_tail_bounded(
+                                child, entry_fn, funcs_by_name.get(cname, ())
+                            ):
+                                unbounded_hits.add(cname)
+                if unbounded_hits and ("[-1:]" in src_seg or "[-1]" in src_seg):
                     warnings.append(
                         f"性能瓶颈告警：`template/{rel}` 的 `{entry_name}()` 在每个预测起点无条件调用 "
-                        f"`{sorted(hit)[0]}()` 对全量历史重算完整特征矩阵后再取 `[-1:]`（整体复杂度 O(T²)，"
+                        f"`{sorted(unbounded_hits)[0]}()` 对全量历史重算完整特征矩阵后再取 `[-1:]`（整体复杂度 O(T²)，"
                         "使隐藏期慢 15–30 倍并严重挤压 `screen_templates` 试错次数）；"
                         "建议单步推理仅截取最大滞后所需的尾部窗口（如 `hist.iloc[-(max_lag + 8):]`）"
                         "或编写 O(1) 单行特征提取。"
