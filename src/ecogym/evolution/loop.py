@@ -82,6 +82,7 @@ import numpy as np
 from .. import __version__
 from ..episodes import expert, providers
 from ..episodes.agent import AgentCrashed, Cancelled
+from ..episodes.gateway import GatewayTimeouts
 from ..episodes.governor import configure_judge_limit
 from ..episodes.history import fold_episode
 from ..episodes.judge import (
@@ -182,6 +183,8 @@ TEMPLATE_ATTRIBUTION_SECONDS = 600.0
 # round of template-only candidates judges the templates instead. In the 2026-11-30 review, agents kept a strong
 # template in most episodes, and their replacements scored below the template they replaced on average
 AUTO_FAST_TRACK_KEEP = 0.9
+EPISODE_STAGGER_SECONDS = 1.5  # per-slot launch stagger in high-concurrency (>4) first waves to avoid RPM bursts
+EPISODE_STAGGER_MAX_SECONDS = 30.0
 LATEST = "latest"  # ``EvolveConfig.harness``: opt-in to start from the newest version evolved on this suite's tasks
 SEED = "seed"  # ``EvolveConfig.harness``: default independent start from the built-in original harness
 
@@ -219,10 +222,10 @@ class EvolveConfig:
     generations: int = 3
     candidates: int = 1
     repeats: int = 2  # one episode per version and task makes adoptions fragile (docs/evolution.md, section 16)
-    minutes: float = 30.0
+    minutes: float = 45.0
     tokens: int = 5_000_000
     model: str | None = None  # pin the inner agents' model (<provider>/<model>); None lets each harness choose
-    evolver_minutes: float = 45.0
+    evolver_minutes: float = 60.0
     evolver_tokens: int = 6_000_000
     evolver_model: str = "deepseek-v4-pro"
     evolver_models: tuple[str, ...] = ()  # optional proposer model rotation ring across generations/stages
@@ -232,6 +235,7 @@ class EvolveConfig:
     outage_minutes: float = 120.0  # how long a round waits for the model service to answer again (0: not at all)
     auto_resume: bool = True  # the service continues the run by itself after it restarts or the service recovers
     limits: Limits = field(default_factory=Limits)
+    timeouts: GatewayTimeouts = field(default_factory=GatewayTimeouts)
     method_research: str = "autonomous"
     method_registry: str | None = None
     local_selection: str = DEFAULT_LOCAL_SELECTION
@@ -289,7 +293,8 @@ class EvolveConfig:
     def from_dict(cls, body: dict[str, Any]) -> EvolveConfig:
         valid = {f.name for f in fields(cls)}
         values = {key: value for key, value in body.items() if key in valid}
-        values["limits"] = Limits(**values.get("limits", {}))
+        values["limits"] = Limits(**(values.get("limits") or {}))
+        values["timeouts"] = GatewayTimeouts(**(values.get("timeouts") or {}))
         # Runs recorded before 0.3.2 keep their historical defaults when omitted from the ledger.
         for key, default in _LEGACY_CONFIG_DEFAULTS.items():
             values.setdefault(key, default)
@@ -1634,7 +1639,8 @@ class Evolution:
                 return outcome
             body = {"generation": generation, **session_meta, **{key: session.get(key) for key in (
                 "status", "seconds", "tokens", "metered_tokens", "llm_calls", "answered_calls", "failed_calls",
-                "trajectory", "upstream_error", "stalled_seconds", "extended_seconds")}, "candidates": []}
+                "trajectory", "upstream_error", "stalled_seconds", "queued_seconds", "lost_seconds",
+                "extended_seconds")}, "candidates": []}
             if early_abort and session["status"] != "infra_failed" and not crippled:
                 body["early_abort"] = (
                     f"evolver ended early ({session.get('seconds', 0):.1f}s) with 0 candidates after upstream error; "
@@ -1722,7 +1728,7 @@ class Evolution:
             **{key: session.get(key) for key in ("status", "seconds", "tokens", "metered_tokens", "llm_calls",
                                                  "answered_calls", "failed_calls", "trajectory", "activity",
                                                  "upstream_error", "continuations", "stalled_seconds",
-                                                 "extended_seconds")},
+                                                 "queued_seconds", "lost_seconds", "extended_seconds")},
             "final_text": session["final_text"][-4000:],
             "candidates": [{"name": item["name"], "status": item["status"]} for item in outcome["candidates"]],
             **({"method_research": outcome["method_research"]} if "method_research" in outcome else {}),
@@ -1733,7 +1739,8 @@ class Evolution:
         config = self.config
         chosen_model = self._evolver_model_for(generation, view=view)
         settings = EvolverSettings(minutes=config.evolver_minutes, tokens=config.evolver_tokens,
-                                   model=chosen_model, candidates=config.candidates)
+                                   model=chosen_model, candidates=config.candidates,
+                                   timeouts=config.timeouts)
         outcome = self._run_evolver_session(run_id, generation, incumbent, view, snapshot, settings=settings)
         found = []
         seen = state.tried | {behavior_digest(incumbent)}
@@ -1796,7 +1803,8 @@ class Evolution:
                     extra_known[beh] = f"本代前序接力阶段候选 {cand.get('label') or cand.get('name')}"
         chosen_model = self._evolver_model_for(generation, relay_stage=stage, view=live_view)
         settings = EvolverSettings(minutes=stage_minutes, tokens=stage_tokens,
-                                   model=chosen_model, candidates=stage_cands)
+                                   model=chosen_model, candidates=stage_cands,
+                                   timeouts=config.timeouts)
         # a later stage reads the research stage 1 handed over instead of searching again: until 0.6.0 it got none,
         # and with their own search on, the ledger's 17 later-stage builders searched twice in all
         inherited = round_discovery(live_view["rounds"][-1]) if stage > 1 and live_view["rounds"] else None
@@ -1976,15 +1984,9 @@ class Evolution:
                     task_difficulty=difficulty,
                 )
 
-            auto_relay_fast = (
-                config.auto_fast_track
-                and not config.template_fast_track
-                and total_stages > 1
-                and _recent_template_keep_rate(view) >= AUTO_FAST_TRACK_KEEP
-            )
             stage_fast = (
                 bool(stage_found)
-                and (config.template_fast_track or auto_relay_fast)
+                and config.template_fast_track
                 and all(item.get("template_only") for item in stage_found)
             )
             if not stage_found:
@@ -2046,15 +2048,37 @@ class Evolution:
     ) -> list[dict[str, Any]]:
         """Run a batch of episode specs concurrently, reusing verified recovered slots and cancelling on error."""
 
+        pending_count = sum(
+            1 for harness, role, name, task, replicate in batch
+            if (harness.digest, role, name, task.id, replicate) not in recovered
+        )
+        stagger = self.config.concurrency > 4 and pending_count > 4
+
+        def _launch_slot(delay: float, spec_item: tuple[Harness, str, str | None, TaskSpec, int],
+                         slot_attempts: int) -> dict[str, Any]:
+            if delay > 0.0 and self.cancel.wait(delay):
+                raise Cancelled("the run was cancelled")
+            return self._episode(
+                run_id, generation, *spec_item, snapshot, plan_id, slot_attempts,
+                **({"relay_stage": relay_stage} if relay_stage is not None else {}),
+            )
+
         with ThreadPoolExecutor(max_workers=self.config.concurrency, thread_name_prefix=prefix) as pool:
             pending = []
+            launch_idx = 0
             for spec in batch:
                 harness, role, name, task, replicate = spec
                 slot = (harness.digest, role, name, task.id, replicate)
-                future = None if slot in recovered else pool.submit(
-                    self._episode, run_id, generation, *spec, snapshot, plan_id, attempts.get(slot, 0),
-                    **({"relay_stage": relay_stage} if relay_stage is not None else {}),
-                )
+                if slot in recovered:
+                    future = None
+                else:
+                    delay = (
+                        min(EPISODE_STAGGER_SECONDS * launch_idx, EPISODE_STAGGER_MAX_SECONDS)
+                        if (stagger and launch_idx < self.config.concurrency)
+                        else 0.0
+                    )
+                    launch_idx += 1
+                    future = pool.submit(_launch_slot, delay, spec, attempts.get(slot, 0))
                 pending.append((slot, future))
             try:
                 return [recovered[slot] if future is None else future.result() for slot, future in pending]
@@ -2303,8 +2327,8 @@ class Evolution:
             label = f"{run_id} 第{generation}代{stage_text} {who} {task.id}"
             config = EpisodeConfig(
                 task=task.id, harness=harness.digest, minutes=self.config.minutes, tokens=self.config.tokens,
-                model=self.config.model, label=label, limits=self.config.limits, expert_until=snapshot.until,
-                local_selection=self.config.local_selection,
+                model=self.config.model, label=label, limits=self.config.limits, timeouts=self.config.timeouts,
+                expert_until=snapshot.until, local_selection=self.config.local_selection,
                 context={"evolution": run_id, "generation": generation, "role": role, "candidate": name,
                          "replicate": replicate, "attempt": attempt, "round_plan": plan_id,
                          **({"relay_stage": relay_stage} if relay_stage is not None else {})},

@@ -877,13 +877,91 @@ def instruction_warnings(staging: Path, *, local_selection: str = DEFAULT_LOCAL_
             bt_src = backtest_py.read_text(encoding="utf-8", errors="replace")[:120_000]
         except OSError:
             bt_src = ""
-        if "def windows(" in bt_src and "local_fit_end" not in bt_src:
+        if _backtest_windows_missing_causal_truncation(bt_src):
             warnings.append(
                 "template/ecotk/backtest.py 的 windows() 未按 local_fit_end 做因果截断，"
                 "离线多窗回测会混入本地检验期目标值；"
                 "建议升级 backtest.py 或在迁移旧存档时使用 reset_candidate(..., scope=\"template\")。"
             )
     return warnings
+
+
+_CAUSAL_TRUNCATION_NAMES = ("local_fit_end", "fit_end", "cutoff", "end_at")
+
+
+def _ast_has_truncation_marker(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """True when ``fn`` accepts or references a causal truncation parameter/name (ignoring its docstring)."""
+
+    args = fn.args
+    all_args = [*args.posonlyargs, *args.args, *args.kwonlyargs]
+    if args.vararg is not None:
+        all_args.append(args.vararg)
+    if args.kwarg is not None:
+        all_args.append(args.kwarg)
+    for arg in all_args:
+        low = arg.arg.lower()
+        if any(tok in low for tok in _CAUSAL_TRUNCATION_NAMES):
+            return True
+
+    body_nodes = list(fn.body)
+    if (
+        body_nodes
+        and isinstance(body_nodes[0], ast.Expr)
+        and isinstance(body_nodes[0].value, ast.Constant)
+        and isinstance(body_nodes[0].value.value, str)
+    ):
+        body_nodes = body_nodes[1:]
+
+    for stmt in body_nodes:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name):
+                low = node.id.lower()
+            elif isinstance(node, ast.Attribute):
+                low = node.attr.lower()
+            elif isinstance(node, ast.keyword) and node.arg:
+                low = node.arg.lower()
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                low = node.value.lower()
+            else:
+                continue
+            if any(tok in low for tok in _CAUSAL_TRUNCATION_NAMES):
+                return True
+    return False
+
+
+def _backtest_windows_missing_causal_truncation(src: str) -> bool:
+    """AST check: True when ``backtest.py`` defines ``windows(...)`` without causal fit-end truncation."""
+
+    if not src.strip():
+        return False
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return "def windows(" in src and not any(tok in src for tok in _CAUSAL_TRUNCATION_NAMES)
+    top_funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    windows_fn: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            top_funcs[node.name] = node
+            if node.name == "windows":
+                windows_fn = node
+    if windows_fn is None:
+        return False
+    visited: set[str] = set()
+    queue: list[ast.FunctionDef | ast.AsyncFunctionDef] = [windows_fn]
+    while queue:
+        cur = queue.pop()
+        if cur.name in visited:
+            continue
+        visited.add(cur.name)
+        if _ast_has_truncation_marker(cur):
+            return False
+        for node in ast.walk(cur):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                callee = top_funcs.get(node.func.id)
+                if callee is not None and callee.name not in visited:
+                    queue.append(callee)
+    return True
 
 
 def builtin_submission_audit(

@@ -27,7 +27,7 @@ const LOG_LINES = 300;
 const BOOT_FAILURES = 3; // consecutive exits before the service ever got ready: stop retrying until asked
 const RESTART_DELAYS_MS = [2_000, 5_000, 15_000, 30_000, 60_000];
 const STOP_GRACE_MS = 40_000; // the service stops its agents first (up to ~30 s)
-const PROXY_TIMEOUT_MS = 120_000;
+const PROXY_TIMEOUT_MS = 300_000;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const HOP = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
   "transfer-encoding", "upgrade"];

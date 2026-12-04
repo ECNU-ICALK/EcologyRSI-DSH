@@ -40,7 +40,7 @@ from ..harness import AgentOptions
 from ..kernel import clock
 from ..kernel.secrets import has_secret, resolve_secret
 from . import providers
-from .gateway import PREFIX, ROUTE_PREFIX, Gateway
+from .gateway import PREFIX, ROUTE_PREFIX, Gateway, GatewayTimeouts
 from .mcp import McpServer, Tool
 from .sandbox import Runtime, agent_profile, confine_agent, thread_limits
 from .trajectory import store
@@ -92,6 +92,10 @@ class Session:
     # awake seconds failed model calls kept the agent from working (Gateway.stalled_seconds), up to the deadline
     # when the session ended in the middle of a run of failed calls
     stalled_seconds: float = 0.0
+    # awake seconds calls spent waiting behind the local upstream concurrency limiter (Gateway.queued_seconds)
+    queued_seconds: float = 0.0
+    # awake seconds lost to provider failures, cut-off waits, and local limiter queueing (Gateway.lost_seconds)
+    lost_seconds: float = 0.0
     # bounded awake seconds added to the deadline to compensate for recovered provider stalls and limiter queueing
     extended_seconds: float = 0.0
     # tool and model calls still running when the session was sealed: they record nothing more, so its numbers
@@ -104,7 +108,8 @@ class Session:
 
 
 def make_gateway(trajectory: Path, *, tokens: int, deadline: float, model: str,
-                 stall_compensation_cap: float = 0.0, grace_seconds: float = 0.0) -> Gateway:
+                 stall_compensation_cap: float = 0.0, grace_seconds: float = 0.0,
+                 timeouts: GatewayTimeouts | None = None) -> Gateway:
     """The session's gateway for ``model`` (``<provider>/<model>`` or a DeepSeek id); fails if it cannot run.
 
     The DeepSeek route also serves web search, so it is kept, when a key exists, for other providers too; the
@@ -117,9 +122,13 @@ def make_gateway(trajectory: Path, *, tokens: int, deadline: float, model: str,
         extra[route.provider] = (route.base_url, resolve_secret(route.key_env), route.headers)
     needs_deepseek = route.provider == providers.DEEPSEEK or has_secret(providers.DEEPSEEK_KEY)
     chat = PREFIX if route.provider == providers.DEEPSEEK else ROUTE_PREFIX + route.provider
+    to = timeouts or GatewayTimeouts()
     return Gateway(key=resolve_secret(providers.DEEPSEEK_KEY) if needs_deepseek else None,
                    token=secrets.token_urlsafe(24), log_path=trajectory / "llm_calls.jsonl", token_budget=tokens,
                    deadline=deadline, proxy=os.environ.get("ECOGYM_UPSTREAM_PROXY") or None, routes=extra, chat=chat,
+                   connect_timeout=to.connect_timeout, upstream_timeout=to.upstream_timeout,
+                   stream_timeout=to.stream_timeout, call_timeout=to.call_timeout,
+                   stream_call_timeout=to.stream_call_timeout,
                    stall_compensation_cap=stall_compensation_cap, grace_seconds=grace_seconds)
 
 
@@ -145,7 +154,8 @@ def _model_rows(agent: AgentSpec, gateway: Gateway) -> str:
     return rows
 
 
-def dsh_patch(agent: AgentSpec, *, home: Path, skills: Path, gateway: Gateway, mcp: McpServer) -> str:
+def dsh_patch(agent: AgentSpec, *, home: Path, skills: Path, gateway: Gateway, mcp: McpServer,
+              tool_call_timeout_ms: int = 2_400_000, search_timeout_ms: int = 180_000) -> str:
     thinking = "disabled" if agent.reasoning_effort == "off" else "enabled"
     search = agent.web_search and gateway.has_deepseek  # web search runs on DeepSeek's API
     rows = f"""- id: credentials
@@ -174,7 +184,7 @@ def dsh_patch(agent: AgentSpec, *, home: Path, skills: Path, gateway: Gateway, m
   config:
     search: {"true" if search else "false"}
     fetch: false
-    searchTimeoutMs: 90000
+    searchTimeoutMs: {max(30_000, int(search_timeout_ms))}
 - id: web-fetch-http
   disabled: true
 - id: session-title-llm
@@ -213,7 +223,7 @@ def dsh_patch(agent: AgentSpec, *, home: Path, skills: Path, gateway: Gateway, m
         headers:
           Authorization: {json.dumps(f'Bearer {mcp.token}')}
         failOnStartupError: true
-        toolCallTimeoutMs: 1200000
+        toolCallTimeoutMs: {max(600_000, int(tool_call_timeout_ms))}
 """
     return rows
 
@@ -600,7 +610,8 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
               trajectory: Path, runtime: Runtime, on_start: Callable[[dict[str, Any]], None] | None = None,
               cancel: threading.Event | None = None,
               follow_up: Callable[[int, str], str | None] | None = None,
-              on_close: Callable[[], None] | None = None, programs: Path | None = None) -> Session:
+              on_close: Callable[[], None] | None = None, programs: Path | None = None,
+              tool_call_timeout_ms: int | None = None) -> Session:
     """Run one session to completion or the deadline; ``on_start`` gets the DSH version and sandbox profile.
 
     ``deadline`` is on the awake clock (``ecogym.kernel.clock.now()``), like the gateway's and the tools'.
@@ -652,8 +663,16 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
 
     try:
         patch = root / "session.patch.yml"
+        gw_tool_ms = getattr(gateway, "tool_call_timeout_ms", None)
+        effective_tool_ms = (
+            max(600_000, int(tool_call_timeout_ms))
+            if tool_call_timeout_ms is not None
+            else max(600_000, int(gw_tool_ms))
+            if isinstance(gw_tool_ms, (int, float)) and gw_tool_ms > 0
+            else max(2_400_000, int(float(getattr(gateway, "stream_call_timeout", 1200.0) or 1200.0) * 1500))
+        )
         patch.write_text(dsh_patch(agent, home=root / "home", skills=root / "harness" / "skills", gateway=gateway,
-                                   mcp=mcp), encoding="utf-8")
+                                   mcp=mcp, tool_call_timeout_ms=effective_tool_ms), encoding="utf-8")
         install_shims(
             root, runtime,
             os.pathsep.join([str(runtime.dsh.parent), str(runtime.python.parent), "/usr/bin", "/bin", "/usr/sbin",
@@ -694,7 +713,8 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                     _stop(process, root)
                     exit_code = process.returncode if exit_code is None else exit_code
                 text = None
-                if follow_up is not None and not killed and exit_code == 0 and gateway.answered:
+                if (follow_up is not None and not killed and exit_code == 0 and gateway.answered
+                        and not getattr(gateway, "deadline_refused", False)):
                     stdout.flush()
                     reply = _tail(stdout_path, offset)  # this session's reply, at most its last TAIL_BYTES
                     text = follow_up(continuations + 1, reply[-3000:])
@@ -729,7 +749,17 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
     base_deadline = float(gateway.deadline) if getattr(gateway, "deadline", None) is not None else deadline
     comp_fn = getattr(gateway, "compensated_seconds", None)
     extended_seconds = round(float(comp_fn(ended, include_ongoing=False)), 1) if callable(comp_fn) else 0.0
-    timed_out = killed or (gateway.refused > 0 and ended >= final_deadline)
+    stalled_until = max(ended, base_deadline) if gateway.failing else ended
+    stalled_seconds = round(gateway.stalled_seconds(stalled_until), 1)
+    queued_fn = getattr(gateway, "queued_seconds", None)
+    queued_seconds = round(float(queued_fn(ended)), 1) if callable(queued_fn) else 0.0
+    lost_fn = getattr(gateway, "lost_seconds", None)
+    lost_seconds = round(float(lost_fn(stalled_until)), 1) if callable(lost_fn) else stalled_seconds
+    timed_out = (
+        killed
+        or bool(getattr(gateway, "deadline_refused", False))
+        or (gateway.refused > 0 and ended >= final_deadline)
+    )
     # not one call entered the gateway (``calls_started`` counts those still unrecorded when it closed), and none
     # was refused: whether the agent failed, exited cleanly or ran out its time, no provider was involved
     crashed = cancelled is None and gateway.calls_started == 0 and gateway.refused == 0
@@ -745,8 +775,9 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                       asleep_seconds=round(clock.asleep_since(started, awake_started), 1),
                       # a session that ended while its calls kept failing (DSH gives up after a few minutes of
                       # errors) could not use the rest of its time either
-                      stalled_seconds=round(gateway.stalled_seconds(max(ended, base_deadline) if gateway.failing
-                                                                    else ended), 1),
+                      stalled_seconds=stalled_seconds,
+                      queued_seconds=queued_seconds,
+                      lost_seconds=lost_seconds,
                       extended_seconds=extended_seconds,
                       unsettled=unsettled,
                       degenerate_aborts=gateway.degenerate_aborts)

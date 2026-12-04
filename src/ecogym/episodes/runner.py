@@ -58,7 +58,7 @@ from ..kernel.ledger import Ledger
 from ..task.spec import task_spec
 from . import expert
 from .agent import AgentSpec, Cancelled, Session, make_gateway, run_agent
-from .gateway import STALL_COMPENSATION_MAX_SECONDS, STALL_COMPENSATION_SHARE, WRAP_UP_GRACE
+from .gateway import STALL_COMPENSATION_SHARE, GatewayTimeouts
 from .judge import (
     JUDGE_PROTOCOL,
     Limits,
@@ -119,16 +119,25 @@ def _episode_prompt(start: dict[str, Any] | None) -> str:
 
 
 def _provider_starved(session: Session, tools: EpisodeTools, budget: float) -> str | None:
-    """Return a stall diagnostic when uncompensated provider stalls invalidated an episode's measurement."""
+    """Return a stall diagnostic when uncompensated provider stalls or queueing invalidated an episode."""
 
     extended = max(0.0, float(getattr(session, "extended_seconds", 0.0) or 0.0))
-    uncompensated = max(0.0, session.stalled_seconds - extended)
+    lost = max(session.stalled_seconds, float(getattr(session, "lost_seconds", 0.0) or 0.0))
+    uncompensated = max(0.0, lost - extended)
     if uncompensated > STALL_SHARE * budget:
         comp_note = f" ({extended:.0f}s compensated)" if extended > 0 else ""
+        if lost > session.stalled_seconds + 0.5:
+            queued = float(getattr(session, "queued_seconds", 0.0) or 0.0)
+            return (f"provider stalls and upstream queueing kept the agent from working for "
+                    f"{lost:.0f} of its {budget:.0f} seconds "
+                    f"(stalled {session.stalled_seconds:.0f}s, queued {queued:.0f}s{comp_note})")
         return (f"failed model calls kept the agent from working for "
                 f"{session.stalled_seconds:.0f} of its {budget:.0f} seconds{comp_note}")
     if (session.status == "timeout" and tools.evaluations == 0 and len(tools.submissions) == 0
             and uncompensated >= ZERO_PROGRESS_STALL_SHARE * budget):
+        if lost > session.stalled_seconds + 0.5:
+            return (f"provider stalls and upstream queueing ({lost:.0f} of {budget:.0f} seconds) "
+                    "starved the episode to timeout before any local evaluation or submission")
         return (f"provider stalls ({session.stalled_seconds:.0f} of {budget:.0f} seconds) "
                 "starved the episode to timeout before any local evaluation or submission")
     return None
@@ -210,12 +219,13 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
 class EpisodeConfig:
     task: str
     harness: str = "seed"
-    minutes: float = 30.0
+    minutes: float = 45.0
     tokens: int = 5_000_000  # cost-weighted, see ecogym.episodes.gateway
     model: str | None = None  # pin the model; None uses the harness's choice
     label: str = ""
     keep: bool = False
     limits: Limits = field(default_factory=Limits)
+    timeouts: GatewayTimeouts = field(default_factory=GatewayTimeouts)
     context: dict[str, Any] = field(default_factory=dict)  # who ran it: evolution run, round, role, candidate
     expert_until: int | None = None  # expert guidance recorded up to this ledger sequence number (None: all)
     local_selection: str = DEFAULT_LOCAL_SELECTION
@@ -289,12 +299,14 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
     trajectory = ecogym_home() / "trajectories" / root.name
     started = time.time()
     base_budget = config.minutes * 60
-    stall_cap = min(STALL_COMPENSATION_MAX_SECONDS, STALL_COMPENSATION_SHARE * base_budget)
+    timeouts = config.timeouts
     deadline = clock.now() + base_budget  # awake time: a sleeping machine spends none of the budget
     gateway = make_gateway(trajectory, tokens=config.tokens, deadline=deadline,
                            model=agent.model)  # fails (unknown route, missing key) before anything is created
-    gateway.stall_compensation_cap = stall_cap
-    gateway.grace_seconds = WRAP_UP_GRACE
+    timeouts.apply(gateway, base_budget=base_budget, share=STALL_COMPENSATION_SHARE)
+    gateway.tool_call_timeout_ms = max(
+        2_400_000, int(config.limits.total_seconds * 1500), int(timeouts.stream_call_timeout * 1500)
+    )
     for path in (root / "work" / "data", trajectory):
         path.mkdir(parents=True, exist_ok=True)
     events = Events(ledger_path, episode_id)
@@ -319,7 +331,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                          usage=gateway.usage, event=events, start=start, programs=programs,
                          selection_policy=config.local_selection, start_cache=start_cache,
                          budget_minutes=config.minutes, deadline_fn=deadline_fn,
-                         grace_seconds=WRAP_UP_GRACE)
+                         grace_seconds=timeouts.wrap_up_grace)
 
     logged = []
 
@@ -335,7 +347,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             "judge_protocol": JUDGE_PROTOCOL,
             "harness": {"digest": harness.digest, "name": harness.name, "parent": harness.parent},
             "model": agent.model, "agent": asdict(agent), "minutes": config.minutes, "tokens": config.tokens,
-            "limits": asdict(config.limits), "context": config.context, "root": str(root),
+            "limits": asdict(config.limits), "timeouts": asdict(timeouts), "context": config.context, "root": str(root),
             "dsh": facts["dsh"], "sandbox": digest(facts["profile"].replace(str(root), "<episode>")
                                                    .replace(str(trajectory.resolve()), "<trajectory>")
                                                    .replace(str(trajectory), "<trajectory>")),

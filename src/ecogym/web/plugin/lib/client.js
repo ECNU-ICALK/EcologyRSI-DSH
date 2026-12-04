@@ -3142,6 +3142,16 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           ["方法调查", ({ autonomous: "由评审智能体自主调查", supplied: "提供已登记的外部方法" })[config.method_research] || "沿用内部证据与存档"],
           ["提交选择", ({ "walk_forward/1": "双折因果前滚检验", "best_local/1": "保留最高分合格提交", "rolling_blocks/1": "要求多窗口一致" })[config.local_selection] || "使用最后一次合格提交"],
           ["并发 / 重试", `${config.concurrency} / ${config.retries}`],
+          ["LLM 超时（秒）", (() => {
+            const to = config.timeouts;
+            if (!to || typeof to !== "object") return "历史默认（未记录）";
+            return `首字节 ${to.upstream_timeout ?? 180} / 流静音 ${to.stream_timeout ?? 180} / 非流 ${to.call_timeout ?? 300} / 流上限 ${to.stream_call_timeout ?? 1200} / 收尾宽限 ${to.wrap_up_grace ?? 180} / 卡顿补偿 ${to.stall_compensation_seconds ?? 900}`;
+          })()],
+          ["程序评分时限（秒）", (() => {
+            const lm = config.limits;
+            if (!lm || typeof lm !== "object") return "历史默认（未记录）";
+            return `fit ${lm.fit_seconds ?? 600} / forecast ${lm.forecast_seconds ?? 60} / 总计 ${lm.total_seconds ?? 1800}`;
+          })()],
           ["模型服务故障时", `${!isNum(config.outage_minutes) ? "–" : config.outage_minutes > 0 ? `最多等 ${config.outage_minutes} 分钟` : "不等"}`
             + `${config.auto_resume ? "；停下后后端自动继续" : ""}`],
           ["采纳后自动复核", config.check_adoptions ? "每次采纳后在训练任务的封存时期 validation 上复核" : "不复核（可以在「概览」的独立验证里补做）"],
@@ -3201,7 +3211,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
 
     function NewEvolutionForm({ go, catalog }) {
-      const SAVED_SCHEMA = 4;
+      const SAVED_SCHEMA = 5;
       const suites = catalog?.suites || [];
       const defaults = catalog?.evolve_defaults || {};
       const routes = useModelRoutes(catalog);
@@ -3230,6 +3240,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             if (Number(saved.evolver_minutes) > 0 && Number(saved.evolver_minutes) <= 25) delete saved.evolver_minutes;
             if (Number(saved.tokens) > 0 && Number(saved.tokens) <= 3000000) delete saved.tokens;
             if (Number(saved.evolver_tokens) > 0 && Number(saved.evolver_tokens) <= 4000000) delete saved.evolver_tokens;
+          }
+          if (savedVersion < 5) {
+            if (Number(saved.concurrency) > 16) delete saved.concurrency;
           }
         }
         const chosen = suites.find((item) => item.id === saved.suite) || recommended;
@@ -3289,6 +3302,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           : em > 0 && em < 30
             ? `当前每代评审仅 ${em} 分钟，复杂代次或慢模型易在检查候选前超时，建议 ≥ 45 分钟。`
             : "";
+      const concurrencyWarn = c > 16
+        ? `当前同时运行 ${c} 个回合（> 16），过高并发易触发模型服务商 RPM 限流（HTTP 429）与本机排队积压，建议控制在 4–16 以内。`
+        : "";
       const rsWanted = Math.max(1, Number(values.relay_stages) || 1);
       const rs = relayCount(values);
       const rc = rs > 1 ? (Number(values.relay_candidates) > 0 ? Number(values.relay_candidates) : Math.min(4, Math.max(2, k || 1))) : 0;
@@ -3389,6 +3405,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             h("div", { className: "eg-actions" }, LOADS.map(([count, name, note]) => h(Button, { key: count, variant: c === count ? "primary" : "outline",
               onClick: () => setValues((old) => ({ ...old, concurrency: String(count) })) }, `${name}（${count} 个）${note ? ` · ${note}` : ""}`))),
             h("small", null, "每个回合都在本机运行智能体的实验和程序评分。同时运行越多，结束得越快、电脑也越热；模型调用在提供方，不占本机。")),
+          concurrencyWarn ? h(Alert, { tone: "warning" }, concurrencyWarn) : null,
           h("p", { className: "eg-hint", style: { marginBottom: 0 } }, estimate)),
         h(Card, { title: "3. 用哪个模型", hint: modelsHint },
           h("div", { className: "eg-form", style: { gridTemplateColumns: "repeat(auto-fill, minmax(320px, 1fr))" } },
@@ -3429,7 +3446,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h("div", { className: "eg-form", style: { marginTop: "10px" } },
             field("repeats", "每个版本每个任务的回合数", { type: "number", min: 1, max: 5, step: 1 }, "多跑几次能看清回合间的随机差异"),
             field("tokens", "每个回合的计费 token", { type: "number", min: 10000, step: 10000 }, "命中缓存的输入 token 按 1/10 计"),
-            field("concurrency", "同时运行的回合", { type: "number", min: 1, max: 16, step: 1 }),
+            field("concurrency", "同时运行的回合", { type: "number", min: 1, max: 32, step: 1 }, c > 16 ? "⚠ 超过 16 并发易触发服务商 RPM 限流（429）与排队积压" : "推荐 4–16，上限 32"),
             field("evolver_tokens", "每代评审计费 token", { type: "number", min: 10000, step: 10000 }),
             defaults.method_research ? h("label", { className: "eg-field" }, h("span", null, "方法调查"),
               h("select", { className: "eg-input", value: values.method_research, onChange: set("method_research") },
@@ -3455,6 +3472,18 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             check("auto_fast_track", "自动快速通道：上一代九成以上的回合保留了起始模板、候选又只改模板时，这一代直接比较模板（最后一代仍跑智能体）"),
             check("early_prune", "第 0 重复后早停剪枝：每任务多重复时，若候选在首轮过半任务上显著劣于在任版本则跳过后续重复"),
             check("use_prior_runs", "跨运行参考历史经验：把以往同任务运行的候选、存档与评审笔记放进证据（默认关闭，保持每次进化完全独立）")))),
+        h(Card, null, h(Details, { summary: "超时与容错参数：LLM 流式/首字节超时、收尾宽限与程序 fit/forecast 时限（单位：秒，启动时可调）" },
+          h("div", { className: "eg-form", style: { marginTop: "10px" } },
+            field("stream_timeout", "流式输出静音超时（秒）", { type: "number", min: 10, step: 30 }, "HTTP 200 开始流式输出后，相邻分片最长允许静默时间（防深度思考断流，默认 180）"),
+            field("upstream_timeout", "模型首字节 TTFB 超时（秒）", { type: "number", min: 10, step: 30 }, "建连后等待上游返回响应头与首字节的最长时间（高并发建议 ≥ 180）"),
+            field("call_timeout", "单次非流式调用超时（秒）", { type: "number", min: 30, step: 60 }, "非流式调用或首字节前的总耗时上限（默认 300）"),
+            field("stream_call_timeout", "单次流式调用总上限（秒）", { type: "number", min: 60, step: 120 }, "单次活跃流式回复允许的最长总耗时（默认 1200）"),
+            field("connect_timeout", "TCP/TLS 连接超时（秒）", { type: "number", min: 5, step: 5 }, "建连与 TLS 握手超时（默认 30）"),
+            field("wrap_up_grace", "到时收尾宽限（秒）", { type: "number", min: 0, step: 30 }, "超过预算后允许正在生成的回复与最终提交完成收尾的宽限（默认 180）"),
+            field("stall_compensation_seconds", "卡顿/排队顺延补偿上限（秒）", { type: "number", min: 0, step: 120 }, "上游故障或排队占用时间可自动顺延返还的上限，0 = 不补偿（默认 900）"),
+            field("fit_seconds", "预测程序 fit 超时（秒）", { type: "number", min: 10, step: 60 }, "单次裁判拟合 fit(history) 允许的最长时间（高并发建议 ≥ 600）"),
+            field("forecast_seconds", "单次 forecast 超时（秒）", { type: "number", min: 5, step: 10 }, "单个预测起点调用 forecast 的最长耗时（默认 60）"),
+            field("total_seconds", "单任务评分总时限（秒）", { type: "number", min: 30, step: 120 }, "单任务 fit 加全部 forecast 评测的总时限（默认 1800）")))),
         problem ? h(Alert, { tone: "danger" }, problem) : null,
         h("div", { className: "eg-actions", style: { marginTop: "16px" } },
           h(Button, { variant: "primary", disabled: busy, onClick: () => submit() }, busy ? "正在启动…" : "开始进化"),
@@ -3463,10 +3492,11 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
 
     const TIME_PRESETS = [
-      [20, 30, "标准（20 / 30 分）", "快模型"],
-      [30, 45, "充裕（30 / 45 分）", "推荐"],
-      [45, 60, "深度（45 / 60 分）", "慢/深度推理模型"],
-      [60, 90, "超长（60 / 90 分）", "复杂任务"],
+      [20, 35, "快速（20 / 35 分）", "快模型"],
+      [30, 45, "标准（30 / 45 分）", "常规"],
+      [45, 60, "深度（45 / 60 分）", "推荐"],
+      [60, 90, "超长（60 / 90 分）", "慢推理 / 高并发"],
+      [90, 120, "极长（90 / 120 分）", "重度探索"],
     ];
     const LOADS = [[2, "低", "适合笔记本、长时间运行"], [3, "中", ""], [6, "高", "最快、最热"]];
 
@@ -3796,8 +3826,12 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
 
     const SESSION_STATUS = EP_STATUS; // episodes and evolver sessions share their statuses, "error" included
-    /** How long failed model calls kept a session (an episode or an evolver session) from working. */
-    const stalledFor = (item) => (isNum(item.stalled_seconds) ? `${Math.round(item.stalled_seconds)} 秒` : "大半时间");
+    /** How long failed model calls or upstream queueing kept a session from working. */
+    const stalledFor = (item) => {
+      const lost = isNum(item.lost_seconds) ? Math.max(Number(item.stalled_seconds) || 0, item.lost_seconds)
+        : isNum(item.stalled_seconds) ? item.stalled_seconds : null;
+      return lost !== null ? `${Math.round(lost)} 秒` : "大半时间";
+    };
 
     /** Why an evolver session did not end normally, as [title, text]; null when it did. */
     function sessionTrouble(session) {

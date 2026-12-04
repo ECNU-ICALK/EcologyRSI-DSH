@@ -474,11 +474,67 @@ def cmd_dsh_autostart(args: argparse.Namespace) -> int:
     return 0
 
 
+def _limits_from_args(args: argparse.Namespace):
+    from .episodes.judge import Limits
+
+    return Limits(
+        fit_seconds=args.fit_seconds,
+        forecast_seconds=args.forecast_seconds,
+        total_seconds=args.total_seconds,
+    )
+
+
+def _timeouts_from_args(args: argparse.Namespace):
+    from .episodes.gateway import GatewayTimeouts
+
+    return GatewayTimeouts(
+        connect_timeout=args.connect_timeout,
+        upstream_timeout=args.upstream_timeout,
+        stream_timeout=args.stream_timeout,
+        call_timeout=args.call_timeout,
+        stream_call_timeout=args.stream_call_timeout,
+        wrap_up_grace=args.wrap_up_grace,
+        stall_compensation_seconds=args.stall_compensation_seconds,
+    )
+
+
+def _add_timeout_args(parser: argparse.ArgumentParser) -> None:
+    from .episodes.gateway import GatewayTimeouts
+    from .episodes.judge import Limits
+
+    lim = Limits()
+    to = GatewayTimeouts()
+    parser.add_argument("--fit-seconds", type=float, default=lim.fit_seconds,
+                        help=f"judge fit(history) timeout in seconds (default {lim.fit_seconds:g})")
+    parser.add_argument("--forecast-seconds", type=float, default=lim.forecast_seconds,
+                        help=f"judge per-origin forecast timeout in seconds (default {lim.forecast_seconds:g})")
+    parser.add_argument("--total-seconds", type=float, default=lim.total_seconds,
+                        help=f"judge total fit+forecast timeout per task in seconds (default {lim.total_seconds:g})")
+    parser.add_argument("--connect-timeout", type=float, default=to.connect_timeout,
+                        help=f"LLM TCP/TLS connect timeout in seconds (default {to.connect_timeout:g})")
+    parser.add_argument("--upstream-timeout", type=float, default=to.upstream_timeout,
+                        help=f"LLM headers/TTFB timeout in seconds (default {to.upstream_timeout:g})")
+    parser.add_argument("--stream-timeout", type=float, default=to.stream_timeout,
+                        help=f"LLM SSE idle silence timeout between chunks in seconds (default {to.stream_timeout:g})")
+    parser.add_argument("--call-timeout", type=float, default=to.call_timeout,
+                        help=f"non-streaming LLM call timeout in seconds (default {to.call_timeout:g})")
+    parser.add_argument("--stream-call-timeout", type=float, default=to.stream_call_timeout,
+                        help=f"streaming LLM single-call wall-time cap in seconds (default {to.stream_call_timeout:g})")
+    parser.add_argument("--wrap-up-grace", type=float, default=to.wrap_up_grace,
+                        help="post-deadline grace seconds for active streams & final submit "
+                             f"(default {to.wrap_up_grace:g})")
+    parser.add_argument("--stall-compensation-seconds", type=float, default=to.stall_compensation_seconds,
+                        help="max seconds returned to deadline for recovered provider stalls/queueing "
+                             f"(0 disables, default {to.stall_compensation_seconds:g})")
+
+
 def cmd_episode_run(args: argparse.Namespace) -> int:
     from .episodes.runner import EpisodeConfig, run_episode
 
     config = EpisodeConfig(task=args.task, harness=args.harness, minutes=args.minutes, tokens=args.tokens,
-                           model=args.model, label=args.label, keep=args.keep, local_selection=args.local_selection)
+                           model=args.model, label=args.label, keep=args.keep,
+                           limits=_limits_from_args(args), timeouts=_timeouts_from_args(args),
+                           local_selection=args.local_selection)
     print(f"episode on {args.task} with harness {args.harness}, {args.minutes:g} min; this runs the agent end to end")
     result = run_episode(config, args.ledger)
     if args.json:
@@ -687,6 +743,7 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
                               outage_minutes=args.outage_minutes, auto_resume=args.auto_resume,
                               check_adoptions=args.check_adoptions, method_research=args.method_research,
                               method_registry=args.method_registry or os.environ.get("ECOGYM_METHOD_REGISTRY"),
+                              limits=_limits_from_args(args), timeouts=_timeouts_from_args(args),
                               local_selection=args.local_selection,
                               template_fast_track=args.template_fast_track,
                               auto_fast_track=args.auto_fast_track,
@@ -1085,11 +1142,11 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
     start.add_argument("--repeats", type=int, default=None,
                        help="episodes per harness and training task per round (default: what the suite is designed "
                             "for, 2 unless it says otherwise)")
-    start.add_argument("--minutes", type=float, default=30.0, help="time budget of one episode (awake time)")
+    start.add_argument("--minutes", type=float, default=45.0, help="time budget of one episode (awake time)")
     start.add_argument("--tokens", type=int, default=5_000_000, help="cost-weighted token budget of one episode")
     start.add_argument("--model", default=None,
                        help="pin the inner agents' model, <provider>/<model> (default: each harness's own)")
-    start.add_argument("--evolver-minutes", type=float, default=45.0)
+    start.add_argument("--evolver-minutes", type=float, default=60.0)
     start.add_argument("--evolver-tokens", type=int, default=6_000_000)
     start.add_argument("--evolver-model", default="deepseek-v4-pro", help="the evolver's model, <provider>/<model>")
     start.add_argument("--evolver-models", default="",
@@ -1125,6 +1182,7 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
                        help="parallel candidates explored per relay stage (0: auto min(4, max(2, candidates)))")
     start.add_argument("--force", action="store_true", help="--resume even though the ledger says it is running")
     start.add_argument("--label", default="")
+    _add_timeout_args(start)
     _add_subcommand(evolves, "list", cmd_evolve_list, "evolution runs in the ledger", ledger=True)
     _add_subcommand(evolves, "show", cmd_evolve_show, "rounds, candidates and decisions of a run",
                     ledger=True).add_argument("run")
@@ -1215,7 +1273,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_ep = _add_subcommand(episodes, "run", cmd_episode_run, "run one sandboxed agent episode on a task", ledger=True)
     run_ep.add_argument("task", help="task id, or <task id>:<episode> for another episode of its dataset")
     run_ep.add_argument("--harness", default="seed", help="seed, a harness directory, or a stored digest prefix")
-    run_ep.add_argument("--minutes", type=float, default=30.0, help="time budget (awake time)")
+    run_ep.add_argument("--minutes", type=float, default=45.0, help="time budget (awake time)")
     run_ep.add_argument("--tokens", type=int, default=5_000_000,
                         help="token budget (cost-weighted: cached prompt tokens count a tenth)")
     run_ep.add_argument("--model", default=None,
@@ -1223,6 +1281,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_ep.add_argument("--label", default="")
     run_ep.add_argument("--local-selection", choices=LOCAL_SELECTION_POLICIES, default=DEFAULT_LOCAL_SELECTION)
     run_ep.add_argument("--keep", action="store_true", help="keep the scratch workspace after the episode")
+    _add_timeout_args(run_ep)
     _add_subcommand(episodes, "list", cmd_episode_list, "episodes in the ledger", ledger=True)
     _add_subcommand(episodes, "show", cmd_episode_show, "an episode's events", ledger=True).add_argument("episode")
 

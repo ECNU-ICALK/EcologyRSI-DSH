@@ -497,7 +497,8 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
         for attempt in range(config.retries + 1):
             episode = EpisodeConfig(task=task.id, harness=harness, minutes=config.minutes, tokens=config.tokens,
                                     model=config.model, label=f"{run_id} 留出验证 {label} {task.id}",
-                                    limits=config.limits, local_selection=config.local_selection,
+                                    limits=config.limits, timeouts=config.timeouts,
+                                    local_selection=config.local_selection,
                                     context={"evolution": run_id, "role": HOLDOUT, "version": label,
                                              "exposure": key, "attempt": attempt})
             try:

@@ -352,8 +352,18 @@ def discover_methods(
     tokens = max(1, int(settings.tokens * DISCOVERY_SHARE))
     deadline = started + minutes * 60
     gateway = make_gateway_fn(trajectory, tokens=tokens, deadline=deadline, model=settings.model)
-    gateway.stall_compensation_cap = min(300.0, 0.5 * minutes * 60)
-    gateway.grace_seconds = 30.0
+    timeouts = getattr(settings, "timeouts", None)
+    if timeouts is not None:
+        timeouts.apply(gateway, base_budget=minutes * 60, share=0.5)
+        gateway.grace_seconds = min(float(timeouts.wrap_up_grace), 90.0)
+        stream_call_s = float(timeouts.stream_call_timeout)
+    else:
+        gateway.stall_compensation_cap = min(600.0, 0.5 * minutes * 60)
+        gateway.grace_seconds = 60.0
+        stream_call_s = float(getattr(gateway, "stream_call_timeout", 1200.0) or 1200.0)
+    gateway.tool_call_timeout_ms = max(
+        2_400_000, int(limits.total_seconds * 1500), int(stream_call_s * 1500)
+    )
     deadline_fn = getattr(gateway, "effective_deadline", None)
     records: list[dict[str, Any]] = []
     lock = threading.Lock()
@@ -449,7 +459,7 @@ def include_discovery(session: Session, discovery: Session) -> None:
     for field in ("tokens", "metered_tokens", "llm_calls", "answered_calls", "failed_calls", "refused_calls",
                   "unsettled"):
         setattr(session, field, getattr(session, field) + getattr(discovery, field))
-    for field in ("seconds", "asleep_seconds", "stalled_seconds", "extended_seconds"):
+    for field in ("seconds", "asleep_seconds", "stalled_seconds", "queued_seconds", "lost_seconds", "extended_seconds"):
         setattr(session, field, round(getattr(session, field) + getattr(discovery, field), 1))
     session.trajectory["discovery"] = discovery.trajectory
     for key in ("sessions", "subagents"):

@@ -12,9 +12,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from ecogym.cli import build_parser
-from ecogym.episodes.agent import dsh_version
-from ecogym.episodes.gateway import Gateway
+from ecogym.cli import _limits_from_args, _timeouts_from_args, build_parser
+from ecogym.episodes.agent import AgentSpec, dsh_patch, dsh_version
+from ecogym.episodes.gateway import Gateway, GatewayTimeouts
 from ecogym.episodes.judge import Limits
 from ecogym.episodes.runner import (
     PROMPT,
@@ -30,6 +30,7 @@ from ecogym.evolution.evolver import EvolverSettings, EvolverTools, evolver_foll
 from ecogym.evolution.loop import EvolveConfig
 from ecogym.harness import seed
 from ecogym.kernel import clock
+from ecogym.service import Service
 
 from .helpers import synthetic_bench
 
@@ -37,32 +38,151 @@ from .helpers import synthetic_bench
 class GenerousDefaultsTests(unittest.TestCase):
     def test_evolve_episode_evolver_and_cli_defaults_are_generous_and_aligned(self):
         cfg = EvolveConfig(suite="demo")
-        self.assertEqual(cfg.minutes, 30.0)
+        self.assertEqual(cfg.minutes, 45.0)
         self.assertEqual(cfg.tokens, 5_000_000)
-        self.assertEqual(cfg.evolver_minutes, 45.0)
+        self.assertEqual(cfg.evolver_minutes, 60.0)
         self.assertEqual(cfg.evolver_tokens, 6_000_000)
-        # 45 evolver minutes automatically supports 2-stage and 3-stage relay (15 min/stage minimum)
+        self.assertEqual(cfg.limits, Limits(fit_seconds=600.0, forecast_seconds=60.0, total_seconds=1800.0))
+        self.assertEqual(
+            cfg.timeouts,
+            GatewayTimeouts(
+                connect_timeout=30.0, upstream_timeout=180.0, stream_timeout=180.0,
+                call_timeout=300.0, stream_call_timeout=1200.0,
+                wrap_up_grace=180.0, stall_compensation_seconds=900.0,
+            ),
+        )
+        # 60 evolver minutes automatically supports 2-stage and 3-stage relay (15 min/stage minimum)
         self.assertEqual(EvolveConfig(suite="demo", relay_stages=2).stages, 2)
         self.assertEqual(EvolveConfig(suite="demo", relay_stages=3).stages, 3)
 
         ep_cfg = EpisodeConfig(task="demo")
-        self.assertEqual(ep_cfg.minutes, 30.0)
+        self.assertEqual(ep_cfg.minutes, 45.0)
         self.assertEqual(ep_cfg.tokens, 5_000_000)
+        self.assertEqual(ep_cfg.timeouts.stream_timeout, 180.0)
 
         ev_cfg = EvolverSettings()
-        self.assertEqual(ev_cfg.minutes, 45.0)
+        self.assertEqual(ev_cfg.minutes, 60.0)
         self.assertEqual(ev_cfg.tokens, 6_000_000)
+        self.assertEqual(ev_cfg.timeouts.upstream_timeout, 180.0)
 
         parser = build_parser()
         args = parser.parse_args(["evolve", "run", "--suite", "demo"])
-        self.assertEqual(args.minutes, 30.0)
+        self.assertEqual(args.minutes, 45.0)
         self.assertEqual(args.tokens, 5_000_000)
-        self.assertEqual(args.evolver_minutes, 45.0)
+        self.assertEqual(args.evolver_minutes, 60.0)
         self.assertEqual(args.evolver_tokens, 6_000_000)
+        self.assertEqual(args.stream_timeout, 180.0)
+        self.assertEqual(args.upstream_timeout, 180.0)
+        self.assertEqual(args.fit_seconds, 600.0)
+        self.assertEqual(args.total_seconds, 1800.0)
 
         ep_args = parser.parse_args(["episode", "run", "demo"])
-        self.assertEqual(ep_args.minutes, 30.0)
+        self.assertEqual(ep_args.minutes, 45.0)
         self.assertEqual(ep_args.tokens, 5_000_000)
+        self.assertEqual(ep_args.stream_timeout, 180.0)
+        self.assertEqual(ep_args.fit_seconds, 600.0)
+
+    def test_configurable_timeout_and_limit_controls_cli_service_gateway_and_legacy_roundtrip(self):
+        parser = build_parser()
+        custom = parser.parse_args([
+            "evolve", "run", "--suite", "demo",
+            "--fit-seconds", "900", "--forecast-seconds", "120", "--total-seconds", "2400",
+            "--connect-timeout", "45", "--upstream-timeout", "240", "--stream-timeout", "300",
+            "--call-timeout", "420", "--stream-call-timeout", "1800",
+            "--wrap-up-grace", "240", "--stall-compensation-seconds", "2400",
+        ])
+        lim = _limits_from_args(custom)
+        to = _timeouts_from_args(custom)
+        self.assertEqual((lim.fit_seconds, lim.forecast_seconds, lim.total_seconds), (900.0, 120.0, 2400.0))
+        self.assertEqual(
+            (to.connect_timeout, to.upstream_timeout, to.stream_timeout, to.call_timeout,
+             to.stream_call_timeout, to.wrap_up_grace, to.stall_compensation_seconds),
+            (45.0, 240.0, 300.0, 420.0, 1800.0, 240.0, 2400.0),
+        )
+
+        # Validation rejects invalid timeouts / limits
+        with self.assertRaises(ValueError):
+            GatewayTimeouts(stream_timeout=0.0)
+        with self.assertRaises(ValueError):
+            GatewayTimeouts(wrap_up_grace=-1.0)
+        with self.assertRaises(ValueError):
+            Limits(fit_seconds=0.0)
+
+        # Round-trip & backward compatibility for legacy ledger configs without timeouts
+        cfg = EvolveConfig(suite="demo", limits=lim, timeouts=to)
+        rt = EvolveConfig.from_dict(cfg.to_dict())
+        self.assertEqual(rt.limits, lim)
+        self.assertEqual(rt.timeouts, to)
+        legacy = EvolveConfig.from_dict({"suite": "demo", "minutes": 10.0, "evolver_minutes": 20.0})
+        self.assertEqual(legacy.timeouts, GatewayTimeouts())
+        self.assertEqual(legacy.limits, Limits())
+
+        # GatewayTimeouts.apply + dsh_patch dynamic toolCallTimeoutMs & searchTimeoutMs
+        with tempfile.TemporaryDirectory() as tmp:
+            gw = Gateway(key=None, token="tok", log_path=Path(tmp) / "llm.jsonl", deadline=10_000.0).start()
+            try:
+                to.apply(gw, base_budget=1800.0)
+                self.assertEqual(gw.stream_timeout, 300.0)
+                self.assertEqual(gw.upstream_timeout, 240.0)
+                self.assertEqual(gw.connect_timeout, 45.0)
+                self.assertEqual(gw.call_timeout, 420.0)
+                self.assertEqual(gw.stream_call_timeout, 1800.0)
+                self.assertEqual(gw.grace_seconds, 240.0)
+                self.assertEqual(gw.stall_compensation_cap, 900.0)  # min(2400, 0.5 * 1800)
+
+                fake_mcp = SimpleNamespace(port=12345, token="m")
+                patch_text = dsh_patch(
+                    AgentSpec(model="deepseek-v4-pro"), home=Path(tmp), skills=Path(tmp),
+                    gateway=gw, mcp=fake_mcp, tool_call_timeout_ms=3_600_000, search_timeout_ms=180_000,
+                )
+                self.assertIn("toolCallTimeoutMs: 3600000", patch_text)
+                self.assertIn("searchTimeoutMs: 180000", patch_text)
+            finally:
+                gw.close()
+
+            # Service.catalog exposes all 10 timeout/limit defaults; start_evolution wires them into EvolveConfig
+            svc = Service(Path(tmp) / "ledger.sqlite3")
+            cat = svc.catalog()
+            ed = cat["evolve_defaults"]
+            for key, expected in (
+                ("minutes", 45.0), ("evolver_minutes", 60.0),
+                ("connect_timeout", 30.0), ("upstream_timeout", 180.0), ("stream_timeout", 180.0),
+                ("call_timeout", 300.0), ("stream_call_timeout", 1200.0),
+                ("wrap_up_grace", 180.0), ("stall_compensation_seconds", 900.0),
+                ("fit_seconds", 600.0), ("forecast_seconds", 60.0), ("total_seconds", 1800.0),
+            ):
+                self.assertEqual(ed[key], expected, msg=f"catalog default mismatch for {key}")
+
+            captured: dict[str, object] = {}
+
+            class _FakeEvo:
+                def __init__(self, config, ledger_path):
+                    captured["config"] = config
+
+                def start(self, *, label=""):
+                    return "evo:fake12345678"
+
+            with (
+                patch("ecogym.evolution.Evolution", _FakeEvo),
+                patch.object(svc, "_launch", lambda *_a, **_k: None),
+                patch("ecogym.task.suite.suite_spec", return_value=SimpleNamespace(repeats=2)),
+            ):
+                res = svc.start_evolution({
+                    "suite": "demo", "minutes": 60, "evolver_minutes": 90,
+                    "stream_timeout": 300, "upstream_timeout": 240, "wrap_up_grace": 240,
+                    "stall_compensation_seconds": 2400, "fit_seconds": 900, "forecast_seconds": 90,
+                    "total_seconds": 2700,
+                })
+            self.assertEqual(res["run_id"], "evo:fake12345678")
+            got = captured["config"]
+            assert isinstance(got, EvolveConfig)
+            self.assertEqual(got.timeouts.stream_timeout, 300.0)
+            self.assertEqual(got.timeouts.upstream_timeout, 240.0)
+            self.assertEqual(got.timeouts.wrap_up_grace, 240.0)
+            self.assertEqual(got.timeouts.stall_compensation_seconds, 2400.0)
+            self.assertEqual(got.limits.fit_seconds, 900.0)
+            self.assertEqual(got.limits.forecast_seconds, 90.0)
+            self.assertEqual(got.limits.total_seconds, 2700.0)
 
 
 class StallCompensationAndGraceTests(unittest.TestCase):
@@ -393,7 +513,7 @@ sandbox.globalThis = sandbox;
 sandbox.self = sandbox.window;
 const instrumented = src.replace(
   "return module.exports;",
-  "exports.__test = { NewEvolutionForm, EpisodePage, EpisodeList, SAVED }; return module.exports;"
+  "exports.__test = { NewEvolutionForm, ConfigCard, EpisodePage, EpisodeList, SAVED }; return module.exports;"
 );
 vm.runInNewContext(instrumented, sandbox);
 const exp = loadedDef.factory((id) => (id === "react" ? React : {})).__test;
@@ -428,18 +548,21 @@ const catalog = {
     repeats: 2, recommended: true, gates: { min_delta: 0.005, confidence: 0.9, task_cap: 0.03 },
   }],
   evolve_defaults: {
-    harness: "seed", generations: 3, candidates: 1, repeats: 2, minutes: 30, tokens: 5000000,
-    model: null, evolver_minutes: 45, evolver_tokens: 6000000, evolver_model: "deepseek-v4-pro",
+    harness: "seed", generations: 3, candidates: 1, repeats: 2, minutes: 45, tokens: 5000000,
+    model: null, evolver_minutes: 60, evolver_tokens: 6000000, evolver_model: "deepseek-v4-pro",
     evolver_models: [], concurrency: 4, retries: 1, outage_minutes: 120, auto_resume: true,
     check_adoptions: false, method_research: "autonomous", local_selection: "walk_forward/1",
     template_fast_track: false, auto_fast_track: true, early_prune: false, use_prior_runs: false,
     relay_stages: 1, relay_batch: 0, relay_candidates: 0,
+    connect_timeout: 30, upstream_timeout: 180, stream_timeout: 180, call_timeout: 300,
+    stream_call_timeout: 1200, wrap_up_grace: 180, stall_compensation_seconds: 900,
+    fit_seconds: 600, forecast_seconds: 60, total_seconds: 1800,
   },
   models: { providers: [] },
 };
 
 (async () => {
-  // 1) Schema 3 -> 4 migrates legacy tight defaults (10/20 min) to 30/45 min, but keeps explicit 45/60 min
+  // 1) Schema 3 -> 5 migrates legacy tight defaults (10/20 min) to 45/60 min & populates timeout defaults
   localStorage.setItem(exp.SAVED, JSON.stringify({
     _schema: 3, minutes: 10, evolver_minutes: 20, tokens: 3000000, evolver_tokens: 4000000,
     model: "token-plan/Sage-S2.1-Flash",
@@ -447,8 +570,10 @@ const catalog = {
   resetHooks();
   let tree = exp.NewEvolutionForm({ go: () => {}, catalog });
   let vals = states.find((s) => s && typeof s === "object" && "minutes" in s);
-  assert.strictEqual(vals.minutes, 30);
-  assert.strictEqual(vals.evolver_minutes, 45);
+  assert.strictEqual(vals.minutes, 45);
+  assert.strictEqual(vals.evolver_minutes, 60);
+  assert.strictEqual(vals.stream_timeout, 180);
+  assert.strictEqual(vals.fit_seconds, 600);
   assert.strictEqual(vals.tokens, 5000000);
   assert.strictEqual(vals.evolver_tokens, 6000000);
 
@@ -462,14 +587,42 @@ const catalog = {
   assert.strictEqual(vals.minutes, 45);
   assert.strictEqual(vals.evolver_minutes, 60);
 
-  // 2) Slow-model warning appears when Sage is paired with 20 min, and clears after clicking 45/60 preset
+  // 2) Slow-model warning appears when Sage is paired with 20 min, and clears after clicking 45/60 preset;
+  //    timeout controls render in the form and ConfigCard renders configured timeouts & limits.
   localStorage.setItem(exp.SAVED, JSON.stringify({
-    _schema: 4, minutes: 20, evolver_minutes: 45, model: "token-plan/Sage-S2.1-Flash",
+    _schema: 5, minutes: 20, evolver_minutes: 45, model: "token-plan/Sage-S2.1-Flash",
   }));
   resetHooks();
   tree = exp.NewEvolutionForm({ go: () => {}, catalog });
   let txt = renderText(tree);
   assert(txt.includes("单步推理较慢"), txt);
+  assert(txt.includes("超时与容错参数：LLM 流式/首字节超时"), txt);
+  const timeoutToggle = findAll(
+    tree,
+    (n) => n.type === "summary" || (n.type === "button" && renderText(n).includes("超时与容错参数"))
+  )[0];
+  if (timeoutToggle && typeof timeoutToggle.props?.onClick === "function") {
+    timeoutToggle.props.onClick({ preventDefault: () => {} });
+    rerenderReset();
+    tree = exp.NewEvolutionForm({ go: () => {}, catalog });
+    txt = renderText(tree);
+    assert(txt.includes("流式输出静音超时（秒）"), txt);
+    assert(txt.includes("预测程序 fit 超时（秒）"), txt);
+  }
+  const cfgTxt = renderText(exp.ConfigCard({
+    go: () => {}, catalog,
+    view: {
+      config: {
+        ...catalog.evolve_defaults,
+        timeouts: { upstream_timeout: 240, stream_timeout: 300, call_timeout: 420,
+                    stream_call_timeout: 1800, wrap_up_grace: 240, stall_compensation_seconds: 2400 },
+        limits: { fit_seconds: 900, forecast_seconds: 90, total_seconds: 2700 },
+      },
+      suite: { train: ["t1"] },
+    },
+  }));
+  assert(cfgTxt.includes("流静音 300"), cfgTxt);
+  assert(cfgTxt.includes("fit 900 / forecast 90 / 总计 2700"), cfgTxt);
   const deepBtn = findAll(
     tree,
     (n) => (n.type === "button" || typeof n.type === "function")

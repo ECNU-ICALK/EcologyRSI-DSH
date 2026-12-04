@@ -56,7 +56,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -66,7 +66,7 @@ import numpy as np
 from ..episodes import providers
 from ..episodes.agent import AgentCrashed, AgentSpec, Cancelled, make_gateway, run_agent
 from ..episodes.classical import classical_reference_tool
-from ..episodes.gateway import STALL_COMPENSATION_MAX_SECONDS, STALL_COMPENSATION_SHARE, WRAP_UP_GRACE
+from ..episodes.gateway import STALL_COMPENSATION_SHARE, GatewayTimeouts
 from ..episodes.judge import PRE_LOCAL_STAGE, Limits, calibration_pre_stage, judge_program, reference_scores
 from ..episodes.mcp import Tool, ToolError
 from ..episodes.runner import Events
@@ -178,11 +178,12 @@ def smoke_cache_key(
 
 @dataclass(frozen=True, slots=True)
 class EvolverSettings:
-    minutes: float = 45.0
+    minutes: float = 60.0
     tokens: int = 6_000_000
     model: str = "deepseek-v4-pro"
     reasoning_effort: str = "high"
     candidates: int = 2
+    timeouts: GatewayTimeouts = field(default_factory=GatewayTimeouts)
 
 
 def template_digest(template: Path) -> str:
@@ -1537,7 +1538,7 @@ class EvolverTools:
                     self._template_sigs.pop(name, None)
                     self._template_digests.pop(name, None)
                     self._template_means.pop(name, None)
-            err_res = {"name": name, "ok": False, "status": "invalid", "problems": [str(error)]}
+            err_res = {"name": name, "ok": False, "status": "invalid", "template_only": False, "problems": [str(error)]}
             return err_res, None, epoch, "", None, None
         problems = term_problems(staging, self.forbidden)
         problems.extend(hook_problems(staging, self.runtime))
@@ -1723,10 +1724,17 @@ class EvolverTools:
             else "invalid" if problems
             else "proposed"
         )
+        agent_changed = asdict(harness.agent) != asdict(self.incumbent.agent)
+        template_only = (
+            status == "proposed"
+            and template_changed
+            and not agent_changed
+            and all(item["path"].startswith("template/") or item["path"] == "harness.toml" for item in changes)
+        )
         result = {"name": name, "ok": status == "proposed", "status": status, "digest": harness.digest,
                   "summary": harness.summary, "agent": asdict(harness.agent), "problems": problems,
                   "warnings": warnings, "changes": changes, "smoke": smoke, "proposal": proposal,
-                  "scalar_only": scalar_only,
+                  "scalar_only": scalar_only, "template_only": template_only,
                   "base": {"label": base_label, "digest": self.archived[base_label].digest}
                   if (base_label and base_label in self.archived) else None,
                   "ignored": [f"{item}（不属于 Harness 的目录结构，已忽略）" for item in ignored]}
@@ -2078,6 +2086,7 @@ class EvolverTools:
                 shown["status"] = "duplicate"
                 rejected_post = True
         if rejected_post:
+            shown["template_only"] = False
             with self._lock:
                 if self._reset_epochs.get(name, 0) == epoch:
                     self._template_sigs.pop(name, None)
@@ -2088,6 +2097,7 @@ class EvolverTools:
                         **self.checks.get(name, {}),
                         "ok": False,
                         "status": shown["status"],
+                        "template_only": False,
                         "problems": list(shown.get("problems", [])),
                     }
         elif shown.get("ok") and staging is not None:
@@ -2743,6 +2753,10 @@ def evolver_follow_up(*, deadline: float, minutes: float, widest: Sequence[str] 
             "差距最大的一组，同一版 Harness、同一个任务。看两个智能体在哪一步做了不同的选择、各自把时间花在哪里、"
             "差回合为什么没有做对。",
             "然后判断候选要不要据此修改：要改就改，并重新用 check_candidate 检查；不需要改就不要改。"
+            "注意：若已有候选通过 `check_candidate` 且 `template_only: true`（仅修改 `template/`），"
+            "复盘总结请优先用 `note` 工具记录，切勿为了补充少量经验而随意编辑候选目录里的 "
+            "`memory/lessons.md` 或 `instructions.md`——改动非 `template/` 文件会破坏纯模板快速通道资格，"
+            "使原本秒级完成的模板验证退回高成本全量智能体回合；仅当确认必须改动指令/流程且收益明确时再改。",
             "最终回复里先写一段你从这两份会话记录里看到的差别，再写各候选的方向、依据和预期。",
             "", "上一段会话的最终回复（节选）：", "", reply.strip()[-1500:] or "（没有）",
         ])
@@ -3221,8 +3235,11 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "",
         f"每个候选要 {repeats} × {len(tasks)} 个回合、约一小时才知道结果，每代只有 {len(names)} 个；"
         "模板在本地检验期上跑一遍只要几秒。所以先在 `variants/` 里多试：把模板复制成几个目录"
-        "（`cp -r candidates/a/template variants/<名字>`），各改一处，调用 `screen_templates`，一次在全部训练任务的"
-        f"本地检验期上比较最多 {SCREEN_LIMIT} 个（每个会话最多 {SCREEN_TOTAL} 个），再把最好的复制进候选。"
+        "（`cp -r candidates/a/template variants/<名字>`），各改一处，调用 `screen_templates` 比较"
+        f"（单次最多 {SCREEN_LIMIT} 个，每个会话总配额 {SCREEN_TOTAL} 个），再把最好的复制进候选。"
+        "**多变体探索请先调用 `screen_templates(variants, scope=\"fast\")`**（每数据集组抽 1 个代表任务先做快筛、"
+        "按比例扣减配额并节省时间），筛选出入围变体后再调用 `screen_templates(variants, scope=\"full\")` "
+        "在全部训练任务上做全量双折终筛。"
         "可以用它扫一个参数的几个取值、比较几种结构，或检查两个改动叠在一起是否还有效。"
         "以多个任务的平均增益和更好的任务数为准：单个任务上的本地差别常常在隐藏期上不成立。"
         "`variants/` 不属于任何 Harness，不会交给内循环智能体。",
@@ -3444,12 +3461,14 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     names = NAMES[: settings.candidates]
     started = clock.now()
     base_budget = settings.minutes * 60
-    stall_cap = min(STALL_COMPENSATION_MAX_SECONDS, STALL_COMPENSATION_SHARE * base_budget)
+    timeouts = settings.timeouts
     deadline = started + base_budget  # awake time: a sleeping machine spends none of it
     gateway = make_gateway(trajectory, tokens=settings.tokens, deadline=deadline,
                            model=settings.model)  # an unusable model fails before anything is created
-    gateway.stall_compensation_cap = stall_cap
-    gateway.grace_seconds = WRAP_UP_GRACE
+    timeouts.apply(gateway, base_budget=base_budget, share=STALL_COMPENSATION_SHARE)
+    gateway.tool_call_timeout_ms = max(
+        2_400_000, int(limits.total_seconds * 1500), int(timeouts.stream_call_timeout * 1500)
+    )
     search_available = method_research != "supplied" and gateway.has_deepseek
     search_responses = {"attempted": 0, "http_200": 0}
     search_lock = threading.Lock()

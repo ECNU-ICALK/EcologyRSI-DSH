@@ -116,6 +116,10 @@ EVOLVE_FIELDS = {"harness": str, "generations": _int, "candidates": _int, "repea
                  "auto_resume": _flag, "check_adoptions": _flag, "method_research": str, "local_selection": str,
                  "template_fast_track": _flag, "auto_fast_track": _flag, "early_prune": _flag,
                  "use_prior_runs": _flag, "relay_stages": _int, "relay_batch": _int, "relay_candidates": _int}
+LIMIT_FIELDS = {"fit_seconds": _float, "forecast_seconds": _float, "total_seconds": _float}
+TIMEOUT_FIELDS = {"connect_timeout": _float, "upstream_timeout": _float, "stream_timeout": _float,
+                  "call_timeout": _float, "stream_call_timeout": _float, "wrap_up_grace": _float,
+                  "stall_compensation_seconds": _float}
 HARNESS_TEXT = ("instructions.md", "memory/lessons.md", "harness.toml")
 ARENA = "方法竞技"
 
@@ -519,7 +523,11 @@ class Service:
             "models": providers.describe(),  # model routes for the pickers: DeepSeek and DSH's providers
             "tasks": [_task_entry(task) for task in task_specs()],
             "suites": [_suite_entry(suite) for suite in suite_specs()],
-            "evolve_defaults": {key: defaults[key] for key in EVOLVE_FIELDS},
+            "evolve_defaults": {
+                **{key: defaults[key] for key in EVOLVE_FIELDS},
+                **{key: defaults["limits"][key] for key in LIMIT_FIELDS},
+                **{key: defaults["timeouts"][key] for key in TIMEOUT_FIELDS},
+            },
             "method_registry_available": registry_available,
             "datasets": sorted({task.dataset for task in task_specs()}),
             "solvers": [s.describe() for s in solver_specs()],
@@ -654,6 +662,8 @@ class Service:
         return found
 
     def start_evolution(self, body: dict[str, Any]) -> dict[str, Any]:
+        from .episodes.gateway import GatewayTimeouts
+        from .episodes.judge import Limits
         from .evolution import Evolution, EvolveConfig
         from .task.suite import suite_spec
 
@@ -663,6 +673,22 @@ class Service:
             try:
                 values = {key: kind(body[key]) for key, kind in EVOLVE_FIELDS.items()
                           if body.get(key) not in (None, "")}
+                raw_limits = dict(body.get("limits")) if isinstance(body.get("limits"), dict) else {}
+                limit_vals = {key: kind(raw_limits[key]) for key, kind in LIMIT_FIELDS.items()
+                              if raw_limits.get(key) not in (None, "")}
+                for key, kind in LIMIT_FIELDS.items():
+                    if body.get(key) not in (None, ""):
+                        limit_vals[key] = kind(body[key])
+                if limit_vals:
+                    values["limits"] = Limits(**limit_vals)
+                raw_timeouts = dict(body.get("timeouts")) if isinstance(body.get("timeouts"), dict) else {}
+                timeout_vals = {key: kind(raw_timeouts[key]) for key, kind in TIMEOUT_FIELDS.items()
+                                if raw_timeouts.get(key) not in (None, "")}
+                for key, kind in TIMEOUT_FIELDS.items():
+                    if body.get(key) not in (None, ""):
+                        timeout_vals[key] = kind(body[key])
+                if timeout_vals:
+                    values["timeouts"] = GatewayTimeouts(**timeout_vals)
                 values.setdefault("repeats", suite_spec(str(body["suite"])).repeats)  # the suite's design
                 config = EvolveConfig(suite=str(body["suite"]), method_registry=environ.get("ECOGYM_METHOD_REGISTRY"),
                                       **values)
