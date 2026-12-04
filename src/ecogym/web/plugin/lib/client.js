@@ -3146,6 +3146,11 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             + `${config.auto_resume ? "；停下后后端自动继续" : ""}`],
           ["采纳后自动复核", config.check_adoptions ? "每次采纳后在训练任务的封存时期 validation 上复核" : "不复核（可以在「概览」的独立验证里补做）"],
           ["快速通道 / 早停剪枝", `${fastText}；${config.early_prune ? "第 0 重复后劣势剪枝" : "跑满全部重复"}`],
+          ["运行独立性", config.use_prior_runs
+            ? "跨运行参考以往候选、存档与评审笔记"
+            : config.use_prior_runs === false
+              ? "完全独立（不读取以往运行记录与存档）"
+              : "历史默认（跨运行参考以往候选与笔记）"],
           ["代内小批接力", relayText],
           ["采纳门槛", gateText(view.gates)],
           ["训练任务", (view.suite?.train || []).map((task) => taskShort(catalog, task)).join("、")],
@@ -3196,7 +3201,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
 
     function NewEvolutionForm({ go, catalog }) {
-      const SAVED_SCHEMA = 2;
+      const SAVED_SCHEMA = 3;
       const suites = catalog?.suites || [];
       const defaults = catalog?.evolve_defaults || {};
       const routes = useModelRoutes(catalog);
@@ -3212,7 +3217,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         }
         if (saved._schema !== SAVED_SCHEMA) {
           saved = { ...saved };
-          if (saved.harness === "seed") delete saved.harness;
+          if (saved.harness === "latest") delete saved.harness;
+          delete saved.use_prior_runs;
           if (saved.local_selection === "single_window/1" || saved.local_selection === "best_local/1") {
             delete saved.local_selection;
           }
@@ -3315,9 +3321,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const check = (key, label) => h("label", { className: "eg-check", key },
         h("input", { type: "checkbox", checked: checked(key), onChange: (event) => setValues((old) => ({ ...old, [key]: event.target.checked })) }), label);
       const estimate = `最多 ${episodes} 个回合${rs > 1 ? `（含每代 ${rs} 阶段接力快筛 ${relayEpsPerGen} 回合）` : ""}和 ${evolverSessions} 次评审会话，约 ${hours.toFixed(1)} 小时，计费 token 上限约 ${(budget / 1e6).toFixed(0)}M。`;
-      const harnessHint = String(values.harness || "").trim() === "seed"
-        ? "⚠ 当前填为 seed（将退回朴素初始模板，不继承历史采纳版本）；常规实验建议填 latest"
-        : "latest（只在这个任务组的训练任务上进化出的最新版本，没有时用 seed）、seed（自带的初始版本），或以前采纳的版本的摘要前缀";
+      const harnessHint = String(values.harness || "").trim() === "latest"
+        ? "⚠ 当前填为 latest（将继承以往运行的最新采纳版本，非独立实验）；常规独立实验建议保持默认 seed"
+        : "seed（默认：每次独立从最原始自带版本开始进化）；如需续跑也可填 latest 或以往采纳版本的摘要前缀";
       return h("form", { onSubmit: submit },
         h("button", { type: "button", className: "eg-back", onClick: () => go({ page: null }) }, "← 全部进化运行"),
         h(PageHead, { title: "新建 Harness 进化", text: "第 0 代先让起点 Harness 在每个训练任务上跑一遍，作为基线。之后每一代，评审智能体读完成绩和过程，改出几个候选；候选和在任版本在每个训练任务上同时跑，只有可信地更好才换上。运行在后台进行，关闭页面不影响。" },
@@ -3418,7 +3424,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             check("check_adoptions", "每次采纳后，在训练任务更晚的封存时期上复核一次（只重评程序，评审看不到结果）"),
             check("template_fast_track", "快速通道：当候选仅改动 template/ 时，直接在隐藏期确定性比较模板，免跑昂贵的智能体回合"),
             check("auto_fast_track", "自动快速通道：上一代九成以上的回合保留了起始模板、候选又只改模板时，这一代直接比较模板（最后一代仍跑智能体）"),
-            check("early_prune", "第 0 重复后早停剪枝：每任务多重复时，若候选在首轮过半任务上显著劣于在任版本则跳过后续重复")))),
+            check("early_prune", "第 0 重复后早停剪枝：每任务多重复时，若候选在首轮过半任务上显著劣于在任版本则跳过后续重复"),
+            check("use_prior_runs", "跨运行参考历史经验：把以往同任务运行的候选、存档与评审笔记放进证据（默认关闭，保持每次进化完全独立）")))),
         problem ? h(Alert, { tone: "danger" }, problem) : null,
         h("div", { className: "eg-actions", style: { marginTop: "16px" } },
           h(Button, { variant: "primary", disabled: busy, onClick: () => submit() }, busy ? "正在启动…" : "开始进化"),

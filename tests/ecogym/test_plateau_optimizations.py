@@ -1782,31 +1782,33 @@ const findNode = (node, pred) => {
       repeats: 2, recommended: true, gates: { min_delta: 0.005, confidence: 0.9, task_cap: 0.03 },
     }],
     evolve_defaults: {
-      harness: "latest", generations: 3, candidates: 1, repeats: 2, minutes: 10, tokens: 3000000,
+      harness: "seed", generations: 3, candidates: 1, repeats: 2, minutes: 10, tokens: 3000000,
       model: null, evolver_minutes: 20, evolver_tokens: 4000000, evolver_model: "deepseek-v4-pro",
       evolver_models: [], concurrency: 4, retries: 1, outage_minutes: 120, auto_resume: true,
       check_adoptions: false, method_research: "autonomous", local_selection: "walk_forward/1",
-      template_fast_track: false, auto_fast_track: true, early_prune: false,
+      template_fast_track: false, auto_fast_track: true, early_prune: false, use_prior_runs: false,
       relay_stages: 1, relay_batch: 0, relay_candidates: 0,
     },
     models: { providers: [] },
   };
   localStorage.setItem(exp.SAVED, JSON.stringify({
-    harness: "seed", local_selection: "single_window/1", generations: 5,
+    _schema: 2, harness: "latest", use_prior_runs: true, local_selection: "single_window/1", generations: 5,
   }));
   resetHooks();
   let tree = exp.NewEvolutionForm({ go: () => {}, catalog });
   const formVals = states.find((s) => s && typeof s === "object" && "harness" in s);
-  assert.strictEqual(formVals.harness, "latest");
+  assert.strictEqual(formVals.harness, "seed");
+  assert.strictEqual(formVals.use_prior_runs, false);
   assert.strictEqual(formVals.local_selection, "walk_forward/1");
   assert.strictEqual(formVals.generations, 5);
   assert.strictEqual(formVals.evolver_models, "");
   await tree.props.onSubmit({ preventDefault: () => {} });
   const sent0 = JSON.parse(apiCalls[0].opts.body);
-  assert.strictEqual(sent0.harness, "latest");
+  assert.strictEqual(sent0.harness, "seed");
+  assert.strictEqual(sent0.use_prior_runs, false);
   assert.strictEqual(sent0.evolver_models, undefined);
   const stored0 = JSON.parse(localStorage.getItem(exp.SAVED));
-  assert.strictEqual(stored0._schema, 2);
+  assert.strictEqual(stored0._schema, 3);
 
   // Fill evolver_models (ASCII + Chinese comma + whitespace), submit, verify payload & localStorage persistence.
   resetHooks();
@@ -1820,7 +1822,7 @@ const findNode = (node, pred) => {
   const sent1 = JSON.parse(apiCalls[1].opts.body);
   assert.deepStrictEqual(sent1.evolver_models, ["deepseek-reasoner", "anthropic/claude-sonnet"]);
   const stored1 = JSON.parse(localStorage.getItem(exp.SAVED));
-  assert.strictEqual(stored1._schema, 2);
+  assert.strictEqual(stored1._schema, 3);
   assert.deepStrictEqual(stored1.evolver_models, ["deepseek-reasoner", "anthropic/claude-sonnet"]);
 
   // Reloading NewEvolutionForm restores evolver_models into comma-separated input string; clearing omits it.

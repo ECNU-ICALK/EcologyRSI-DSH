@@ -115,7 +115,7 @@ EVOLVE_FIELDS = {"harness": str, "generations": _int, "candidates": _int, "repea
                  "evolver_models": _str_tuple, "concurrency": _int, "retries": _int, "outage_minutes": _float,
                  "auto_resume": _flag, "check_adoptions": _flag, "method_research": str, "local_selection": str,
                  "template_fast_track": _flag, "auto_fast_track": _flag, "early_prune": _flag,
-                 "relay_stages": _int, "relay_batch": _int, "relay_candidates": _int}
+                 "use_prior_runs": _flag, "relay_stages": _int, "relay_batch": _int, "relay_candidates": _int}
 HARNESS_TEXT = ("instructions.md", "memory/lessons.md", "harness.toml")
 ARENA = "方法竞技"
 

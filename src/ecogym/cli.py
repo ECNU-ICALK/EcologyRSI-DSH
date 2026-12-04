@@ -691,6 +691,7 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
                               template_fast_track=args.template_fast_track,
                               auto_fast_track=args.auto_fast_track,
                               early_prune=args.early_prune,
+                              use_prior_runs=args.use_prior_runs,
                               relay_stages=args.relay_stages,
                               relay_batch=args.relay_batch,
                               relay_candidates=args.relay_candidates)
@@ -1075,10 +1076,10 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
     start = _add_subcommand(evolves, "run", cmd_evolve_run, "start (or --resume) an evolution run", ledger=True)
     start.add_argument("--suite", help="suite id (see `ecogym suites`) or a suite TOML file")
     start.add_argument("--resume", metavar="RUN", help="continue this run after its last finished round")
-    start.add_argument("--harness", default="latest",
-                       help="starting harness: latest (the final version of the newest run that adopted one, trained "
-                            "on this suite's training tasks alone; seed when there is none), seed, a directory or a "
-                            "stored digest")
+    start.add_argument("--harness", default="seed",
+                       help="starting harness: seed (default, independent start from the built-in original harness), "
+                            "latest (the final version of the newest run that adopted one on this suite), a directory "
+                            "or a stored digest")
     start.add_argument("--generations", type=int, default=3, help="proposal rounds after the baseline round")
     start.add_argument("--candidates", type=int, default=2, help="candidate harnesses per round (1-6)")
     start.add_argument("--repeats", type=int, default=None,
@@ -1112,6 +1113,9 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
                             "their episodes, except in the last generation (on by default)")
     start.add_argument("--early-prune", action=argparse.BooleanOptionalAction, default=False,
                        help="prune clearly dominated candidates after replicate 0 when repeats >= 2")
+    start.add_argument("--use-prior-runs", action=argparse.BooleanOptionalAction, default=False,
+                       help="expose prior runs' candidates, archives, and notes to the evolver (off by default so "
+                            "each run is independent)")
     start.add_argument("--relay-stages", type=int, default=1,
                        help="intra-generation mini-batch relay stages (1: off, 2-3: multi-stage relay); each stage "
                             "needs 15 of the evolver minutes, fewer stages run otherwise")

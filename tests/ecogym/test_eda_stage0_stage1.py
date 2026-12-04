@@ -965,6 +965,138 @@ class Stage0AndStage1Tests(unittest.TestCase):
         for term in discovery_forbidden_terms(tasks):
             self.assertNotIn(term.lower(), captured["bottleneck_hint"].lower())
 
+    def test_independent_seed_default_isolates_prior_runs(self) -> None:
+        from ecogym.evolution.loop import EvolveConfig
+
+        cfg = EvolveConfig(suite="smoke")
+        self.assertEqual(cfg.harness, "seed")
+        self.assertFalse(cfg.use_prior_runs)
+        legacy = EvolveConfig.from_dict({"suite": "smoke", "harness": "latest"})
+        self.assertTrue(legacy.use_prior_runs)
+        explicit = EvolveConfig.from_dict(cfg.to_dict())
+        self.assertEqual(explicit.harness, "seed")
+        self.assertFalse(explicit.use_prior_runs)
+
+        tasks, benches = _multi_group_fixture(perturb_hidden=False)
+        pre_evals: dict[str, Evaluation] = {}
+        uq_evals: dict[str, Evaluation] = {}
+        for tid, bench in benches.items():
+            built = calibration_pre_stage(bench)
+            assert built is not None
+            for stg, out_map in ((built[1], pre_evals), (bench.stage(LOCAL_STAGE), uq_evals)):
+                out_map[tid] = Evaluation(Genome("g"), stg, stg.observed - 0.05, np.zeros(len(stg.cells), dtype=int))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"ECOGYM_HOME": str(Path(tmp) / "home")}):
+            root = Path(tmp)
+            inc = store(_make_harness(root / "seed_h", name="seed"))
+            prior_h = store(_make_harness(root / "prior_h", name="prior"))
+            ledger_path = root / "ledger.sqlite3"
+            with Ledger(ledger_path) as ledger:
+                ledger.append("evo:prev", "evolve_started", {
+                    "suite": {"id": "smoke", "train": [t.id for t in tasks]},
+                    "config": {"method_research": "internal", "model": None, "minutes": 5.0, "tokens": 10_000},
+                    "seed": {"digest": inc.digest, "name": "seed", "behavior": "b_seed"},
+                })
+                ledger.append("evo:prev", "round_started", {"generation": 1, "incumbent": inc.digest})
+                ledger.append("evo:prev", "candidate_proposed", {
+                    "generation": 1, "name": "a", "digest": prior_h.digest, "behavior": "b_prior_a",
+                    "summary": "prior run winning template", "parent": inc.digest,
+                })
+                ledger.append("evo:prev", "candidate_compared", {
+                    "generation": 1, "name": "a", "digest": prior_h.digest,
+                    "decision": {"adopted": True, "delta": 0.05, "interval": [0.02, 0.08],
+                                 "reason": "adopted", "tasks": []},
+                })
+                ledger.append("evo:prev", "harness_adopted", {
+                    "generation": 1, "name": "a", "digest": prior_h.digest, "delta": 0.05,
+                })
+                ledger.append("evo:prev", "evolver_note", {
+                    "generation": 1, "kind": "lesson", "text": "SECRET_PRIOR_LESSON",
+                })
+                ledger.append("evo:prev", "round_finished", {
+                    "generation": 1, "outcome": "adopted", "incumbent": prior_h.digest,
+                })
+
+            suite = SimpleNamespace(
+                id="smoke",
+                train=tuple(t.id for t in tasks),
+                holdout=(),
+                digest="sd",
+                gates=SuiteGates(min_delta=0.005, confidence=0.90, task_cap=0.03, test="signed_rank"),
+            )
+            view = {
+                "run_id": "evo:fresh",
+                "incumbent": inc.digest,
+                "seed": {"digest": inc.digest, "name": "seed", "behavior": "b_seed"},
+                "suite": {"id": "smoke", "train": [t.id for t in tasks]},
+                "config": {"method_research": "internal", "model": None, "minutes": 5.0, "tokens": 10_000,
+                           "use_prior_runs": False},
+                "rounds": [],
+                "adoptions": [],
+            }
+
+            from ecogym.evolution.evolver import EvolverTools as RealEvolverTools
+
+            def run_once(use_prior: bool) -> dict[str, object]:
+                obs: dict[str, object] = {}
+
+                def spy_tools(*args, **kwargs):
+                    obs["known"] = dict(kwargs.get("known") or {})
+                    return RealEvolverTools(*args, **kwargs)
+
+                def fake_builder(*, root: Path, **_kw) -> Session:
+                    work = root / "work"
+                    obs["has_prior_md"] = (work / "evidence" / "prior_runs.md").exists()
+                    obs["prior_md"] = (
+                        (work / "evidence" / "prior_runs.md").read_text(encoding="utf-8")
+                        if obs["has_prior_md"] else ""
+                    )
+                    obs["archive_entries"] = (
+                        sorted(p.name for p in (work / "archive").iterdir())
+                        if (work / "archive").exists() else []
+                    )
+                    return Session("finished", 0, False, 1.0, 100, 100, 1, 1, 0, 0, "", {}, {})
+
+                with (
+                    patch("ecogym.evolution.evolver.discover_runtime", return_value=object()),
+                    patch("ecogym.evolution.evolver.make_gateway", return_value=_mock_gateway()),
+                    patch("ecogym.evolution.evolver.EvolverTools", side_effect=spy_tools),
+                    patch("ecogym.evolution.evolver.run_agent", side_effect=fake_builder),
+                ):
+                    run_evolver(
+                        run_id="evo:fresh",
+                        generation=1,
+                        incumbent=inc,
+                        suite=suite,  # type: ignore[arg-type]
+                        tasks=tasks,
+                        benches=benches,
+                        view=view,
+                        ledger_path=ledger_path,
+                        settings=EvolverSettings(minutes=10.0, tokens=100_000, candidates=1),
+                        repeats=1,
+                        episode_minutes=5.0,
+                        episode_tokens=10_000,
+                        model=None,
+                        limits=Limits(),
+                        method_research="internal",
+                        allow_discovery=False,
+                        local_evals=uq_evals,
+                        pre_evals=pre_evals,
+                        use_prior_runs=use_prior,
+                    )
+                return obs
+
+            isolated = run_once(False)
+            self.assertFalse(isolated["has_prior_md"])
+            self.assertEqual(isolated["archive_entries"], [])
+            self.assertNotIn("b_prior_a", isolated["known"])
+
+            coupled = run_once(True)
+            self.assertTrue(coupled["has_prior_md"])
+            self.assertIn("SECRET_PRIOR_LESSON", coupled["prior_md"])
+            self.assertTrue(any("prev" in name for name in coupled["archive_entries"]))
+            self.assertIn("b_prior_a", coupled["known"])
+
 
 if __name__ == "__main__":
     unittest.main()

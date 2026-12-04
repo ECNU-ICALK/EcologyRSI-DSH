@@ -672,19 +672,25 @@ def archive_readme(view: dict[str, Any], archived: dict[str, Harness], prior: Se
 
     ours = len((view.get("suite") or {}).get("train") or [])
     fewer = "、".join(f"`{other['run_id']}`" for other in prior if not same_tasks(view, other))
+    has_prior = bool(prior)
     lines = ["# 存档：以往比较过的版本", "",
-             "每个目录是一个以往版本的完整副本（只读参考）：`g2b` 这样的是本次运行的候选，`35ad33-g1b` 这样带前缀的来自"
-             "其他运行（前缀是运行编号的开头），它们的训练任务都在本次之内。新候选可以从其中任何一个出发：调用 "
-             "`reset_candidate(name, base)` 把 `candidates/<name>/` 重置为它的副本再修改，也可以把两个版本在不同任务上"
-             "有效的部分合到一个候选里。比较对象始终是在任版本。与本次或训练任务相同的运行里比较过的版本内容相同的候选"
-             "不会运行。"
+             ("每个目录是一个以往版本的完整副本（只读参考）：`g2b` 这样的是本次运行的候选，`35ad33-g1b` 这样带前缀的"
+              "来自其他运行（前缀是运行编号的开头），它们的训练任务都在本次之内。新候选可以从其中任何一个出发：调用 "
+              "`reset_candidate(name, base)` 把 `candidates/<name>/` 重置为它的副本再修改，也可以把两个版本在不同任务上"
+              "有效的部分合到一个候选里。比较对象始终是在任版本。与本次或训练任务相同的运行里比较过的版本内容相同的候选"
+              "不会运行。"
+              if has_prior else
+              "每个目录是本次运行中以往版本的完整副本（只读参考），例如 `g2b`、`seed`。新候选可以从其中任何一个出发："
+              "调用 `reset_candidate(name, base)` 把 `candidates/<name>/` 重置为它的副本再修改，也可以把两个版本在不同"
+              "任务上有效的部分合到一个候选里。比较对象始终是在任版本。与本次运行里已比较过的版本内容相同的候选不会重复运行。")
              + (f"来自训练任务比本次少的运行（{fewer}）的版本只在那几个任务上比较过，"
                 f"可以原样在本次的 {ours} 个训练任务上再比较一次：任务多了，以前分不清的小增益可能分得清。"
                 if fewer else "")
              + "下表的增益是相对它当时的在任版本、在当时的训练任务上算的，"
              "“当时的在任”一列标出它是否就是本次的在任版本；"
-             "本次运行的细节见 `evidence/archive.md`，其他运行见 `evidence/prior_runs.md`。"
-             "标 ★ 的版本在当时的全部训练任务上都好于在任版本，只是平均增益不够大或区间跨 0，没被采纳："
+             + ("本次运行的细节见 `evidence/archive.md`，其他运行见 `evidence/prior_runs.md`。"
+                if has_prior else "本次运行的细节见 `evidence/archive.md`。")
+             + "标 ★ 的版本在当时的全部训练任务上都好于在任版本，只是平均增益不够大或区间跨 0，没被采纳："
              "这样的改动多半是真的但很小，在它上面再加一处有效的改动，或把两个 ★ 版本的改动合在一起，"
              "最可能通过门槛（先用 `screen_templates` 在本地检验期上看叠加后是否还有效）。"
              "标 ◇ 的版本虽然总分未通过，但在最远预报时距上明显优于当时在任版本且总分未明显退化，"
@@ -2687,7 +2693,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 shared_judged: dict[tuple[Any, ...], dict[str, dict[str, Any]]] | None = None,
                 shared_evals: dict[tuple[Any, ...], dict[str, Any]] | None = None,
                 local_evals: Mapping[str, Any] | None = None,
-                pre_evals: Mapping[str, Any] | None = None
+                pre_evals: Mapping[str, Any] | None = None,
+                use_prior_runs: bool | None = None,
                 ) -> dict[str, Any]:
     """One evolver session. ``inherited_discovery``: the research an earlier relay stage of this generation
     handed over (``fold.round_discovery``); a session that runs no discovery of its own reads it as its handoff,
@@ -2789,8 +2796,16 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             discovery["handoff_sha256"] = hashlib.sha256(guidance.encode("utf-8")).hexdigest()
     (work / "AGENTS.md").write_text(base, encoding="utf-8")
     fork(incumbent, work / "incumbent")
-    with Ledger(ledger_path) as ledger:
-        prior = related_runs(ledger, view)
+    read_prior = (
+        bool((view.get("config") or {}).get("use_prior_runs", False))
+        if use_prior_runs is None
+        else bool(use_prior_runs)
+    )
+    if read_prior:
+        with Ledger(ledger_path) as ledger:
+            prior = related_runs(ledger, view)
+    else:
+        prior = []
     archived = archive_versions(view, incumbent, prior)
     if extra_archived:
         for label, version in extra_archived.items():

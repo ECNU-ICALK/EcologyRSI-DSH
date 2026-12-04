@@ -182,7 +182,8 @@ TEMPLATE_ATTRIBUTION_SECONDS = 600.0
 # round of template-only candidates judges the templates instead. In the 2026-11-30 review, agents kept a strong
 # template in most episodes, and their replacements scored below the template they replaced on average
 AUTO_FAST_TRACK_KEEP = 0.9
-LATEST = "latest"  # ``EvolveConfig.harness``: start from the newest version evolved on this suite's tasks
+LATEST = "latest"  # ``EvolveConfig.harness``: opt-in to start from the newest version evolved on this suite's tasks
+SEED = "seed"  # ``EvolveConfig.harness``: default independent start from the built-in original harness
 
 
 _MODEL_SEP = re.compile(r"[,，]")
@@ -207,13 +208,14 @@ _LEGACY_CONFIG_DEFAULTS = {
     "method_research": "internal",
     "local_selection": SINGLE_WINDOW_SELECTION,
     "auto_fast_track": False,  # runs recorded before 0.6.0 ran every round with agents unless asked otherwise
+    "use_prior_runs": True,  # runs recorded before 0.6.3 read prior runs from the same ledger by default
 }
 
 
 @dataclass(frozen=True, slots=True)
 class EvolveConfig:
     suite: str
-    harness: str = LATEST  # a harness reference, or the newest version evolved on these tasks (``latest_version``)
+    harness: str = SEED  # independent start from ``seed`` by default; ``latest``/digest opts into continuation
     generations: int = 3
     candidates: int = 1
     repeats: int = 2  # one episode per version and task makes adoptions fragile (docs/evolution.md, section 16)
@@ -237,6 +239,7 @@ class EvolveConfig:
     # ... also by itself when agents kept their template (``AUTO_FAST_TRACK_KEEP``), but never in the last generation
     auto_fast_track: bool = True
     early_prune: bool = False  # prune clearly dominated candidates after replicate 0 (when repeats >= 2)
+    use_prior_runs: bool = False  # keep each run independent by default; True reads prior runs' archive/notes/dedup
     relay_stages: int = 1  # 1: standard single-stage round; 2-3: intra-generation mini-batch relay stages
     relay_batch: int = 0  # tasks per relay stage (0: auto stratified ceil(tasks / relay_stages))
     relay_candidates: int = 0  # candidates explored per relay stage (0: auto min(4, max(2, candidates)))
@@ -1475,6 +1478,7 @@ class Evolution:
                     shared_evals=self._template_eval_cache,
                     local_evals=inc_local_evals or None,
                     pre_evals=inc_pre_evals or None,
+                    use_prior_runs=config.use_prior_runs,
                 )
             except (Cancelled, KeyboardInterrupt) as error:
                 stopped = getattr(error, "session", None)
