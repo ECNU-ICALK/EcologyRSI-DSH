@@ -174,10 +174,15 @@ def installed_ml_packages(runtime: Any = None) -> frozenset[str]:
         for root in roots:
             try:
                 root_path = Path(root)
-                for dist in root_path.glob("lib/python*/site-packages/*.dist-info"):
-                    pkg = dist.name.split("-", 1)[0].lower().replace("_", "-")
-                    if pkg:
-                        found.add(pkg)
+                for pattern in (
+                    "lib/python*/site-packages/*.dist-info",
+                    "lib/python*/dist-packages/*.dist-info",
+                    "local/lib/python*/dist-packages/*.dist-info",
+                ):
+                    for dist in root_path.glob(pattern):
+                        pkg = dist.name.split("-", 1)[0].lower().replace("_", "-")
+                        if pkg:
+                            found.add(pkg)
             except OSError:
                 continue
     if found:

@@ -1,4 +1,4 @@
-"""Process confinement for agents and submitted programs (macOS Seatbelt and Linux bubblewrap).
+"""Process confinement for agents and submitted programs (macOS Seatbelt, Linux bubblewrap, Linux user isolation).
 
 Two confinement modes, both preserving ordinary runtimes while isolating secrets and hidden data:
 
@@ -16,14 +16,19 @@ session may see, configured anywhere: ``$ECOGYM_HOME`` (ledger, trajectories, se
 the data root and the frame cache (``protected_roots``). A data root moved to /opt or /private/tmp
 stays unreadable. On macOS, ancestors of allowed paths get metadata access only, so path resolution
 works without listing directories. On Linux, ``BubblewrapBackend`` provides mount/PID/IPC/network
-namespace isolation via ``bwrap``.
+namespace isolation via ``bwrap`` when namespaces are permitted; in restricted root containers where
+namespaces are blocked (e.g. Google Colab or unprivileged Docker), ``UserIsolationBackend`` drops
+privileges via ``setpriv`` to a dedicated unprivileged user (``ECOGYM_SANDBOX_USER``, default
+``ecogym-agent``) with ``--no-new-privs`` and locks down protected roots to owner-only permissions.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -32,10 +37,16 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Protocol
 
+try:
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX
+    pwd = None  # type: ignore[assignment]
+
 from ..data.catalog import cache_dir, data_root
 
 DENIED_ROOTS = ("/Users", "/Volumes", "/private/var/folders")
 LINUX_DENIED_ROOTS = ("/home", "/root", "/mnt", "/media")
+DEFAULT_SANDBOX_USER = "ecogym-agent"
 
 
 class SandboxUnavailable(RuntimeError):
@@ -185,13 +196,36 @@ def _path_exists(path: Path) -> bool:
         return False
 
 
+@lru_cache(maxsize=4)
+def _bwrap_usable(bwrap: str) -> bool:
+    """Verify ``bwrap`` can create namespaces (restricted containers like Google Colab block them)."""
+
+    probe_bin = shutil.which("true")
+    probe_cmd = [probe_bin] if probe_bin else [sys.executable, "-c", "pass"]
+    try:
+        done = subprocess.run(
+            [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc",
+             "--unshare-net", "--ro-bind", "/", "/", "--", *probe_cmd],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        return done.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 class BubblewrapBackend:
     """Linux ``bwrap`` namespace confinement (mount/PID/IPC isolation; unshared network for programs)."""
 
     name = "bubblewrap"
 
     def available(self) -> bool:
-        return sys.platform.startswith("linux") and shutil.which("bwrap") is not None
+        if not sys.platform.startswith("linux"):
+            return False
+        bwrap = shutil.which("bwrap")
+        return bwrap is not None and _bwrap_usable(bwrap)
 
     @staticmethod
     def _base_args(reads: list[Path], writes: list[Path], *, unshare_net: bool) -> list[str]:
@@ -237,8 +271,228 @@ class BubblewrapBackend:
         return cmd
 
 
+def _sandbox_identity() -> tuple[str, int, int] | None:
+    """Resolve ``ECOGYM_SANDBOX_USER`` (default ``ecogym-agent``) to ``(name, uid, gid)`` if unprivileged."""
+
+    if pwd is None:
+        return None
+    user = os.environ.get("ECOGYM_SANDBOX_USER", DEFAULT_SANDBOX_USER).strip() or DEFAULT_SANDBOX_USER
+    try:
+        entry = pwd.getpwnam(user)
+    except KeyError:
+        return None
+    if entry.pw_uid == 0:
+        return None
+    return user, int(entry.pw_uid), int(entry.pw_gid)
+
+
+def _mode_allows(st: os.stat_result, uid: int, gid: int, bit_owner: int, bit_group: int, bit_other: int) -> bool:
+    mode = stat.S_IMODE(st.st_mode)
+    if st.st_uid == uid:
+        return bool(mode & bit_owner)
+    if st.st_gid == gid:
+        return bool(mode & bit_group)
+    return bool(mode & bit_other)
+
+
+def _check_runtime_accessible(paths: Sequence[Path], user: str, uid: int, gid: int) -> None:
+    """Ensure ``user`` can traverse every ancestor and execute each runtime binary."""
+
+    checked: set[Path] = set()
+    for raw in paths:
+        candidates = [Path(os.path.abspath(raw)), raw.resolve(), *symlinks(raw)]
+        for target in candidates:
+            if target in checked:
+                continue
+            checked.add(target)
+            for parent in reversed(target.parents):
+                if parent == Path("/"):
+                    continue
+                try:
+                    st = parent.stat()
+                except OSError:
+                    break
+                if not _mode_allows(st, uid, gid, 0o100, 0o010, 0o001):
+                    raise SandboxUnavailable(
+                        f"sandbox user {user} cannot traverse {parent} to run {raw}; "
+                        "install the runtime in a world-traversable directory (e.g. /opt/ecogym/runtime)"
+                    )
+        try:
+            resolved = raw.resolve()
+            st = resolved.stat()
+        except OSError as error:
+            raise SandboxUnavailable(f"sandbox runtime executable not accessible at {raw}: {error}") from None
+        if not _mode_allows(st, uid, gid, 0o100, 0o010, 0o001):
+            raise SandboxUnavailable(
+                f"sandbox user {user} cannot execute {resolved}; ensure runtime files are world-readable/executable"
+            )
+
+
+def _chown_tree(root: Path, uid: int, gid: int, *, root_mode: int | None = 0o700) -> None:
+    """Recursively assign ``(uid, gid)`` to non-symlink entries under ``root`` without following symlinks."""
+
+    if root.is_symlink() or not _path_exists(root):
+        return
+    try:
+        st = root.lstat()
+    except OSError:
+        return
+    if st.st_uid != uid or st.st_gid != gid:
+        os.chown(root, uid, gid, follow_symlinks=False)
+    if root_mode is not None and stat.S_ISDIR(st.st_mode):
+        os.chmod(root, root_mode)
+    if not stat.S_ISDIR(st.st_mode):
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            entry = base / name
+            try:
+                est = entry.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(est.st_mode):
+                continue
+            if est.st_uid != uid or est.st_gid != gid:
+                with contextlib.suppress(FileNotFoundError):
+                    os.chown(entry, uid, gid, follow_symlinks=False)
+
+
+def _ensure_scratch_parents_traversable(work_dir: Path, scratch: Path) -> None:
+    """Allow the sandbox user to traverse ``scratch`` and intermediate parents without listing them (``0o711``)."""
+
+    euid = os.geteuid() if hasattr(os, "geteuid") else -1
+    resolved_scratch = scratch.resolve()
+    resolved_work = work_dir.resolve()
+    if resolved_scratch.is_dir() and not resolved_scratch.is_symlink():
+        try:
+            if resolved_scratch.lstat().st_uid == euid:
+                os.chmod(resolved_scratch, 0o711)
+        except OSError:
+            pass
+    for parent in resolved_work.parents:
+        if parent == resolved_scratch or parent == Path("/"):
+            break
+        if resolved_scratch in parent.parents and not parent.is_symlink():
+            try:
+                if parent.lstat().st_uid == euid:
+                    os.chmod(parent, 0o711)
+            except OSError:
+                pass
+
+
+def _harden_protected_roots(runtime: Runtime) -> None:
+    """Lock down host-owned sensitive directories so the unprivileged sandbox user cannot read them."""
+
+    euid = os.geteuid() if hasattr(os, "geteuid") else -1
+    keep_open = tuple(p.resolve() for p in runtime.read_roots)
+    for raw in (ecogym_home(), data_root(), cache_dir()):
+        if raw.is_symlink() or not _path_exists(raw):
+            continue
+        resolved = raw.resolve()
+        try:
+            st = resolved.lstat()
+        except OSError:
+            continue
+        if st.st_uid != euid or not stat.S_ISDIR(st.st_mode):
+            continue
+        contains_runtime = any(keep == resolved or resolved in keep.parents for keep in keep_open)
+        if not contains_runtime:
+            with contextlib.suppress(OSError):
+                os.chmod(resolved, 0o700)
+            continue
+        # Runtime lives under this root (e.g. default $ECOGYM_HOME/runtime): keep root traversable (not listable)
+        # and lock down every sibling that is not an ancestor of the runtime.
+        with contextlib.suppress(OSError):
+            os.chmod(resolved, 0o711)
+        try:
+            children = list(resolved.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if child.is_symlink():
+                continue
+            try:
+                cst = child.lstat()
+            except OSError:
+                continue
+            if cst.st_uid != euid:
+                continue
+            child_resolved = child.resolve()
+            if any(keep == child_resolved or child_resolved in keep.parents for keep in keep_open):
+                continue
+            with contextlib.suppress(OSError):
+                os.chmod(child, 0o700 if stat.S_ISDIR(cst.st_mode) else 0o600)
+
+
+class UserIsolationBackend:
+    """Linux UID/GID privilege-drop confinement via ``setpriv`` for containers without namespaces (e.g. Colab).
+
+    Requires running the host as root with ``setpriv`` and a dedicated unprivileged user (``ECOGYM_SANDBOX_USER``,
+    default ``ecogym-agent``). Isolates protected host directories (``$ECOGYM_HOME``, data root, frame cache,
+    host ``/proc/<pid>/environ``) via filesystem ownership/modes and ``--no-new-privs``. Does not create a
+    separate network namespace (unavailable in restricted containers); programs still run with a minimal env and
+    agents route model/tool traffic through the local gateway and MCP server.
+    """
+
+    name = "user"
+
+    def available(self) -> bool:
+        return (
+            sys.platform.startswith("linux")
+            and hasattr(os, "geteuid")
+            and os.geteuid() == 0
+            and shutil.which("setpriv") is not None
+            and _sandbox_identity() is not None
+        )
+
+    def prepare_workspace(self, path: Path) -> None:
+        if not self.available():
+            return
+        identity = _sandbox_identity()
+        if identity is None:
+            return
+        _, uid, gid = identity
+        _chown_tree(path, uid, gid, root_mode=None)
+
+    def _confine(self, work_dir: Path, runtime: Runtime, runtime_bins: Sequence[Path],
+                 profile_path: Path, argv: list[str]) -> list[str]:
+        if not self.available():
+            user = os.environ.get("ECOGYM_SANDBOX_USER", DEFAULT_SANDBOX_USER).strip() or DEFAULT_SANDBOX_USER
+            raise SandboxUnavailable(
+                "user isolation requires Linux root, setpriv, and an unprivileged user "
+                f"(create with `useradd -M -s /bin/bash {user}` or set ECOGYM_SANDBOX_USER)"
+            )
+        identity = _sandbox_identity()
+        assert identity is not None
+        user, uid, gid = identity
+        _harden_protected_roots(runtime)
+        _check_runtime_accessible(runtime_bins, user, uid, gid)
+        _ensure_scratch_parents_traversable(work_dir, scratch_root())
+        cmd = ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "--no-new-privs", "--", *argv]
+        profile_path.write_text(" ".join(cmd) + "\n", encoding="utf-8")
+        _chown_tree(work_dir, uid, gid, root_mode=0o700)
+        return cmd
+
+    def confine_program(self, program_dir: Path, runtime: Runtime, profile_path: Path, argv: list[str],
+                        logs: Sequence[Path] = ()) -> list[str]:
+        return self._confine(program_dir, runtime, [runtime.python], profile_path, argv)
+
+    def confine_agent(self, episode_dir: Path, ports: list[int], runtime: Runtime, profile_path: Path,
+                      argv: list[str], logs: Sequence[Path] = ()) -> list[str]:
+        bins = [runtime.python]
+        if runtime.dsh is not None:
+            bins.append(runtime.dsh)
+        if runtime.node_root is not None:
+            node = runtime.node_root / "bin" / "node"
+            if node.exists():
+                bins.append(node)
+        return self._confine(episode_dir, runtime, bins, profile_path, argv)
+
+
 _SEATBELT = SeatbeltBackend()
 _BUBBLEWRAP = BubblewrapBackend()
+_USER_ISOLATION = UserIsolationBackend()
 
 
 def active_backend() -> SandboxBackend | None:
@@ -249,10 +503,21 @@ def active_backend() -> SandboxBackend | None:
         return _SEATBELT if _SEATBELT.available() else None
     if forced == "bubblewrap":
         return _BUBBLEWRAP if _BUBBLEWRAP.available() else None
-    for backend in (_SEATBELT, _BUBBLEWRAP):
+    if forced in ("user", "user-isolation"):
+        return _USER_ISOLATION if _USER_ISOLATION.available() else None
+    for backend in (_SEATBELT, _BUBBLEWRAP, _USER_ISOLATION):
         if backend.available():
             return backend
     return None
+
+
+def prepare_workspace_tree(path: Path) -> None:
+    """Adjust ownership of host-written files inside an active sandboxed workspace when required by the backend."""
+
+    backend = active_backend()
+    prepare = getattr(backend, "prepare_workspace", None)
+    if callable(prepare):
+        prepare(path)
 
 
 def available() -> bool:
@@ -311,7 +576,8 @@ def _profile(reads: list[Path], writes: list[Path], links: tuple[Path, ...], net
 
 
 def scratch_root() -> Path:
-    root = Path(os.environ.get("ECOGYM_SCRATCH") or "/private/tmp/ecogym")
+    default = "/private/tmp/ecogym" if sys.platform == "darwin" else "/tmp/ecogym"
+    root = Path(os.environ.get("ECOGYM_SCRATCH") or default)
     root.mkdir(parents=True, exist_ok=True)
     return root.resolve()
 
@@ -348,32 +614,40 @@ def confine(profile: str, profile_path: Path, argv: list[str]) -> list[str]:
 
 def confine_program(program_dir: Path, runtime: Runtime, profile_path: Path, argv: list[str],
                     logs: Sequence[Path] = ()) -> list[str]:
-    """Confine a submitted predictor using the active platform backend (Seatbelt or Bubblewrap); ``logs`` is the
-    file its stderr goes to (``program_profile``)."""
+    """Confine a submitted predictor using the active platform backend (Seatbelt, Bubblewrap, or Linux user
+    isolation); ``logs`` is the file its stderr goes to (``program_profile``)."""
 
     backend = active_backend()
     if backend is None:
-        raise SandboxUnavailable("no supported process confinement backend (needs macOS sandbox-exec or Linux bwrap)")
+        raise SandboxUnavailable(
+            "no supported process confinement backend (needs macOS sandbox-exec, Linux bwrap, "
+            "or Linux root + setpriv + unprivileged ECOGYM_SANDBOX_USER)"
+        )
     return backend.confine_program(program_dir, runtime, profile_path, argv, logs)
 
 
 def confine_agent(episode_dir: Path, ports: list[int], runtime: Runtime, profile_path: Path,
                   argv: list[str], logs: Sequence[Path] = ()) -> list[str]:
-    """Confine an agent session using the active platform backend (Seatbelt or Bubblewrap); ``logs`` are the
-    files its stdout and stderr go to (``agent_profile``)."""
+    """Confine an agent session using the active platform backend (Seatbelt, Bubblewrap, or Linux user
+    isolation); ``logs`` are the files its stdout and stderr go to (``agent_profile``)."""
 
     backend = active_backend()
     if backend is None:
-        raise SandboxUnavailable("no supported process confinement backend (needs macOS sandbox-exec or Linux bwrap)")
+        raise SandboxUnavailable(
+            "no supported process confinement backend (needs macOS sandbox-exec, Linux bwrap, "
+            "or Linux root + setpriv + unprivileged ECOGYM_SANDBOX_USER)"
+        )
     return backend.confine_agent(episode_dir, ports, runtime, profile_path, argv, logs)
 
 
 __all__ = [
+    "DEFAULT_SANDBOX_USER",
     "BubblewrapBackend",
     "Runtime",
     "SandboxBackend",
     "SandboxUnavailable",
     "SeatbeltBackend",
+    "UserIsolationBackend",
     "active_backend",
     "agent_profile",
     "available",
@@ -383,6 +657,7 @@ __all__ = [
     "confine_program",
     "discover_runtime",
     "ecogym_home",
+    "prepare_workspace_tree",
     "program_profile",
     "protected_roots",
     "runtime_python",

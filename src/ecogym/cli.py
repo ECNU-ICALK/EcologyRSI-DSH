@@ -422,6 +422,29 @@ def cmd_dsh_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_dsh_remote(args: argparse.Namespace) -> int:
+    from .web import configure_remote
+
+    if args.off:
+        result = configure_remote(url=None)
+    elif args.url:
+        result = configure_remote(url=args.url, token=args.token, proxy=args.proxy)
+    else:
+        raise ValueError("pass a remote URL (e.g. https://...trycloudflare.com) or --off to return to local mode")
+    if args.json:
+        _print_json(result)
+        return 0
+    if result["mode"] == "remote":
+        print(f"DSH plugin set to remote backend: {result['remote_url']} "
+              f"(token {'set' if result['remote_token_configured'] else 'not set'})")
+        print(f"  settings: {result['settings']}")
+        print("  在本地 DSH「生态进化」面板点击「重新启动后端」或重启 `dsh web` 即生效。")
+    else:
+        print(f"DSH plugin restored to local backend ({result['settings']})")
+        print("  在本地 DSH「生态进化」面板点击「重新启动后端」或重启 `dsh web` 即生效。")
+    return 0
+
+
 def cmd_dsh_autostart(args: argparse.Namespace) -> int:
     from .web import autostart, autostart_log, autostart_status
 
@@ -1125,6 +1148,14 @@ def _add_dsh_commands(commands) -> None:
     auto.add_argument("action", choices=("on", "off", "status"))
     auto.add_argument("--profile", default="web", help="a DSH profile that serves the web UI (default web)")
     auto.add_argument("--wait", type=float, default=90.0, help="seconds `on` waits for the web address (default 90)")
+    remote = _add_subcommand(dshs, "remote", cmd_dsh_remote,
+                             "point the local DSH 生态进化 panel at a remote `ecogym serve` URL (e.g. Colab), "
+                             "or --off to switch back to local mode")
+    remote.add_argument("url", nargs="?", default=None, help="remote `ecogym serve` base URL (http:// or https://)")
+    remote.add_argument("--token", default=None, help="Bearer token of the remote `ecogym serve`")
+    remote.add_argument("--proxy", default=None,
+                        help="optional HTTP proxy URL (e.g. http://127.0.0.1:7890; auto-detects macOS proxy if unset)")
+    remote.add_argument("--off", action="store_true", help="clear remote mode and return to local backend")
 
 
 def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]) -> None:
