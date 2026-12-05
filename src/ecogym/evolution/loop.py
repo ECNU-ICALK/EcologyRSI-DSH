@@ -130,6 +130,7 @@ from ..kernel.ledger import Ledger
 from ..task.spec import TaskSpec
 from ..task.suite import signed_rank_reachable, suite_spec
 from .ancestry import ancestry
+from .ensemble import version_diversity
 from .evidence import related_runs
 from .evolver import (
     MAX_SHARED_EVALS,
@@ -142,6 +143,7 @@ from .evolver import (
     smoke_cache_key,
     template_digest,
 )
+from .experience import curate_round_deltas
 from .fold import EVENT_KINDS, SCORED_STATUSES, fold, round_discovery, round_research
 from .lifecycle import (
     OUTAGE_RERUNS,
@@ -1027,11 +1029,43 @@ class Evolution:
         })
         if not fast_tracked:
             self._record_template_attribution(run_id, generation, plan, jobs, entries, view)
+        self._record_round_playbook(run_id, generation)
         references = self._public_reference(research, entries, adopted["name"] if adopted else None)
         if references:
             self._log(run_id, "method_reference_checked", {"generation": generation, **references})
         if adopted:
             self._check_adoptions(run_id, [generation])
+
+    def _record_round_playbook(self, run_id: str, generation: int) -> None:
+        """Deterministically append a host-verified ``playbook_updated`` delta event after round commit."""
+
+        try:
+            latest_view = self.view(run_id)
+            task_groups = {
+                task.id: str(getattr(task, "dataset", "") or task.id.partition(":")[0])
+                for task in self.tasks
+            }
+            diversity = None
+            if self.benches:
+                try:
+                    diversity = version_diversity(
+                        latest_view,
+                        self.benches.__getitem__,
+                        incumbent=latest_view["incumbent"],
+                    )
+                except Cancelled:
+                    raise
+                except Exception:
+                    diversity = None
+            delta_body = curate_round_deltas(
+                latest_view, generation, task_groups=task_groups, diversity=diversity
+            )
+            if delta_body:
+                self._log(run_id, "playbook_updated", delta_body)
+        except Cancelled:
+            raise
+        except Exception:  # experience curation must never block a committed round
+            return
 
     def _record_template_attribution(self, run_id: str, generation: int, plan: dict[str, Any],
                                      jobs: list[tuple[Harness, str, str | None]], entries: list[dict[str, Any]],
@@ -1707,6 +1741,8 @@ class Evolution:
                 "problems": candidate.get("problems", []), "warnings": candidate.get("warnings", [])}
         if candidate.get("method_research"):
             body["method_research"] = candidate["method_research"]
+        if candidate.get("hypothesis"):
+            body["hypothesis"] = candidate["hypothesis"]
         changes = candidate.get("changes", [])
         agent_changed = candidate.get("agent") != asdict(incumbent.agent)
         template_only = (
@@ -1924,6 +1960,8 @@ class Evolution:
             }
             if item.get("method_research"):
                 body["method_research"] = item["method_research"]
+            if item.get("hypothesis"):
+                body["hypothesis"] = item["hypothesis"]
             self._log(run_id, "candidate_proposed", body)
             promoted.append({
                 "name": final_name, "digest": item["digest"], "harness": harness_obj,

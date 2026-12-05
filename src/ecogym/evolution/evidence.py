@@ -66,6 +66,7 @@ from ..episodes.transcripts import session_threads
 from ..episodes.workspace import LOCAL_STAGE
 from ..kernel.canonical import is_finite
 from ..kernel.ledger import Ledger
+from .experience import build_experience_artifacts, episode_note_veracity_badge
 from .fold import SCORED_STATUSES, fold, round_episodes
 
 FINAL_REPORT_LIMIT = 6000
@@ -619,24 +620,83 @@ def archive(view: dict[str, Any], archived: Mapping[str, Any] | None = None) -> 
     return "\n".join(lines) + "\n"
 
 
-def lessons(records: Iterable[dict[str, Any]], names: dict[str, str]) -> str:
+def _template_score_map(
+    view: Mapping[str, Any], records: Mapping[str, Mapping[str, Any]]
+) -> dict[tuple[str, str], float]:
+    """Collect known hidden-stage template scores keyed by ``(harness_digest, task_id)`` with zero extra judging."""
+
+    found: dict[tuple[str, str], float] = {}
+    for round_ in view.get("rounds") or ():
+        attr = round_.get("template_attribution") or {}
+        for arm in (attr.get("arms") or {}).values():
+            if not isinstance(arm, Mapping):
+                continue
+            h_dig = str(arm.get("harness") or "")
+            for tid, row in (arm.get("tasks") or {}).items():
+                tpl = (row.get("template") or {}) if isinstance(row, Mapping) else {}
+                sc = tpl.get("score")
+                if h_dig and tpl.get("status") == "ok" and isinstance(sc, (int, float)) and is_finite(sc):
+                    found[(h_dig, str(tid))] = float(sc)
+        for item in round_episodes(round_):
+            if (
+                item.get("fast_track")
+                and item.get("status") == "finished"
+                and score_usable(item.get("score_status"), item.get("score_rejudged"))
+                and isinstance(item.get("score"), (int, float))
+                and is_finite(item["score"])
+            ):
+                h_dig = str(item.get("harness") or "")
+                tid = str(item.get("task") or "")
+                if h_dig and tid:
+                    found.setdefault((h_dig, tid), float(item["score"]))
+    for rec in records.values():
+        scored = rec.get("scored") or {}
+        h_dig = str((rec.get("harness") or {}).get("digest") or "")
+        tid = str(rec.get("task_id") or "")
+        sc = scored.get("score")
+        if (
+            h_dig and tid and scored.get("start")
+            and score_usable(scored.get("status"), scored.get("rejudged"))
+            and isinstance(sc, (int, float)) and is_finite(sc)
+        ):
+            found.setdefault((h_dig, tid), float(sc))
+    return found
+
+
+def lessons(
+    records: Iterable[dict[str, Any]],
+    names: dict[str, str],
+    *,
+    transcripts_by_ep: Mapping[str, str] | None = None,
+    template_scores: Mapping[tuple[str, str], float] | None = None,
+) -> str:
     groups: dict[str, list[str]] = {"lesson": [], "dead_end": [], "finding": []}
     seen: set[str] = set()
+    tx_map = transcripts_by_ep or {}
+    tpl_map = template_scores or {}
     for record in records:
         harness = (record.get("harness") or {}).get("digest", "")
+        tid = str(record.get("task_id") or "")
+        ep_id = str(record.get("episode") or "")
+        tpl_score = tpl_map.get((harness, tid))
+        tx_text = tx_map.get(ep_id, "")
         for note in record["notes"]:
             text = _clip(note.get("text", ""), NOTE_LIMIT)
             if not text or text in seen:
                 continue
             seen.add(text)
-            tag = f"（`{record['task_id']}`，{names.get(harness, '')} `{harness[:12]}`，{record['episode']}）"
-            groups.setdefault(note.get("kind", "finding"), []).append(f"- {text} {tag}")
+            badge = episode_note_veracity_badge(
+                record, text, template_score=tpl_score, transcript_text=tx_text
+            )
+            prefix = f"{badge} " if badge else ""
+            tag = f"（`{tid}`，{names.get(harness, '')} `{harness[:12]}`，{ep_id}）"
+            groups.setdefault(note.get("kind", "finding"), []).append(f"- {prefix}{text} {tag}")
     titles = {"lesson": "经验（lesson）", "dead_end": "无效方向（dead_end）", "finding": "发现（finding）"}
-    lines = ["# 内循环智能体的笔记", "",
-             "智能体在回合中用 note 记下的内容，按类型汇总、去重。"
+    lines = ["# 内循环智能体的笔记（含宿主客观可信度徽章）", "",
+             "智能体在回合中用 note 记下的内容，按类型汇总、去重，并由宿主按隐藏期实测与轨迹核验自动标注客观徽章。"
              "注意：智能体只能看到较短的可见期与本地检验期，本地单窗的弱格或调参结论在更长隐藏期上常常反转"
-             "（例如本地很弱的格在隐藏期可能很强），"
-             "吸收进 `memory/lessons.md` 前请先对照 `overview.md` 的隐藏期逐格表核实。", ""]
+             "（标 `❌ 反转` 或 `⚠ 声称多窗/前滚验证但未检出对应记录` 的条目切勿直接写入 `memory/lessons.md`），"
+             "吸收前请先对照 `overview.md` 与 `experience_bank.md` 核实。", ""]
     for kind, items in groups.items():
         if items:
             lines += [f"## {titles.get(kind, kind)}", "", *items, ""]
@@ -1918,10 +1978,13 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                    target_count: int = 0,
                    local_evals: Mapping[str, Any] | None = None,
                    season_by_task: Mapping[str, int] | None = None,
-                   data_atlas_md: str = "") -> dict[str, Any]:
+                   data_atlas_md: str = "",
+                   diversity: Mapping[str, Any] | None = None,
+                   task_groups: Mapping[str, str] | None = None,
+                   experience_artifacts: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Write ``overview.md``, ``triage.md``, ``innovations.md``, ``archive.md``, ``lessons.md``, ``contrasts.md``,
-    ``expert.md``, ``prior_runs.md`` and one folder per episode (``summary.md``, ``transcript.md``, the scored
-    ``submission/`` and, when scored on start, any stepping-stone ``best_attempt/`` + ``best_attempt.diff``)."""
+    ``attribution_ledger.md``, ``lineage_chain.md``, ``trial_journal.md``, ``experience_bank.md``, ``expert.md``,
+    ``prior_runs.md`` and one folder per episode."""
 
     harness_map: dict[str, Any] = {}
     if incumbent is not None and getattr(incumbent, "digest", None):
@@ -2101,8 +2164,25 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
         (target / "data_atlas.md").write_text(data_atlas_md, encoding="utf-8")
     (target / "innovations.md").write_text(innovations(innovation_entries), encoding="utf-8")
     (target / "archive.md").write_text(archive(view, archived), encoding="utf-8")
-    (target / "lessons.md").write_text(lessons(records.values(), names), encoding="utf-8")
+    tpl_scores = _template_score_map(view, records)
+    (target / "lessons.md").write_text(
+        lessons(records.values(), names, transcripts_by_ep=transcripts_by_ep, template_scores=tpl_scores),
+        encoding="utf-8",
+    )
     (target / "contrasts.md").write_text(contrasts(view, records, names, programs), encoding="utf-8")
+    exp = (
+        dict(experience_artifacts)
+        if experience_artifacts is not None
+        else build_experience_artifacts(view, prior=prior_list, task_groups=task_groups, diversity=diversity)
+    )
+    if exp.get("attribution_md"):
+        (target / "attribution_ledger.md").write_text(str(exp["attribution_md"]), encoding="utf-8")
+    if exp.get("lineage_md"):
+        (target / "lineage_chain.md").write_text(str(exp["lineage_md"]), encoding="utf-8")
+    if exp.get("trial_journal_md"):
+        (target / "trial_journal.md").write_text(str(exp["trial_journal_md"]), encoding="utf-8")
+    if exp.get("experience_bank_md"):
+        (target / "experience_bank.md").write_text(str(exp["experience_bank_md"]), encoding="utf-8")
     if expert_text.strip():
         (target / "expert.md").write_text(expert_text, encoding="utf-8")
     if earlier := prior_runs(ledger, view, prior_list, archived):
@@ -2117,6 +2197,11 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
     return {
         "episodes": len(records), "transcripts": transcripts, "prior_runs": bool(earlier),
         "widest": widest, "innovations": len(innovation_entries), "data_atlas": bool(data_atlas_md.strip()),
+        "attribution": bool(exp.get("attribution_md")),
+        "lineage_chain": bool(exp.get("lineage_md")),
+        "trial_journal": bool(exp.get("trial_journal_md")),
+        "experience_bank": bool(exp.get("experience_bank_md")),
+        "playbook_entries": len((exp.get("playbook") or {}).get("entries") or ()),
     }
 
 

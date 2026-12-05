@@ -41,6 +41,7 @@ EVENT_KINDS = frozenset({
     "relay_stage_finished",
     "evolver_finished",
     "evolver_note",
+    "evolver_screen",  # compact screen_templates local trial batch recorded for cross-generation trial journal
     "expert_question",
     "candidate_proposed",
     "candidate_rejected",
@@ -48,6 +49,7 @@ EVENT_KINDS = frozenset({
     "candidate_compared",
     "harness_adopted",
     "round_finished",
+    "playbook_updated",  # host-verified incremental ACE experience playbook delta after round commit
     "evolve_finished",
     "evolve_failed",
     "holdout_verified",
@@ -76,6 +78,8 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
         **start.body,
         "rounds": [],
         "notes": [],
+        "screens": [],
+        "playbook_deltas": [],
         "questions": [],
         "incumbent": start.body["seed"]["digest"],
         "adoptions": [],
@@ -109,6 +113,17 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             if target is not None and "template_attribution" not in target:
                 target["template_attribution"] = body
             continue
+        if event.kind == "playbook_updated":
+            entry = {"at": event.at, **body}
+            view["playbook_deltas"].append(entry)
+            target = next(
+                (item for item in reversed(view["rounds"])
+                 if item["generation"] == body.get("generation") and item["finished"]),
+                None,
+            )
+            if target is not None:
+                target["playbook_update"] = entry
+            continue
         if event.kind in ("outage_started", "outage_ended"):
             if event.kind == "outage_started":
                 view["waiting"] = {"since": event.at, **body}
@@ -135,7 +150,7 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                 pending = None
                 continue
             current = {"generation": body["generation"], "incumbent": body["incumbent"], "started_at": event.at,
-                       "evolver": None, "notes": [], "candidates": {}, "episodes": [], "adopted": None,
+                       "evolver": None, "notes": [], "screens": [], "candidates": {}, "episodes": [], "adopted": None,
                        "finished": False, "guidance": body.get("guidance"),
                        "expert_until": body.get("expert_until"), "relay_stages": []}
             pending = None
@@ -144,6 +159,11 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             view["notes"].append({"at": event.at, **body})
             if current is not None:
                 current["notes"].append({"at": event.at, **body})
+        elif event.kind == "evolver_screen":
+            entry = {"at": event.at, **body}
+            view["screens"].append(entry)
+            if current is not None:
+                current["screens"].append(entry)
         elif event.kind == "expert_question":
             view["questions"].append({"id": f"{event.run_id}#{event.seq}", "at": event.at, **body})
         elif current is None:

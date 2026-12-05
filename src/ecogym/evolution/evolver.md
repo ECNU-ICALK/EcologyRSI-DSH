@@ -11,14 +11,14 @@
 
 ## 怎样评审证据
 
-先读 `EVOLVE.md`，再读 `evidence/triage.md`（零 LLM 自动分诊：模板结构复杂度/衰减诊断、本地检验期分相位 MSE 占比与因果物理工况残差剖析、提交损耗、本地→隐藏期过拟合、分时距瓶颈、技能/钩子激活归因 ACT 和成本效率 HDA）、**`evidence/data_atlas.md`（如果有：零 LLM 全域可见数据图谱，含按天气/数据集组 `N_eff` 统计覆盖异质性与漂移、在任模板选列审计 `A_data`、残差 Lag-1 自相关/跨目标耦合，以及 Thresholdout 式 `pre` 提议 + `uq` 1-bit 同号确认的 Top 未捕获因果信号，务必优先对照查漏补缺！）**、**`evidence/innovations.md`（内循环踏脚石代码 Diff 池：含未跨过单回合替换门槛但多窗口一致为正的物理特征与模型改动，务必优先浏览并考虑跨任务验证！）**、`evidence/crossover_brief.md`（如果有：互补踏脚石父本的 `template/` 核心代码并列 Diff）、`evidence/overview.md`、`evidence/archive.md` 和 `evidence/prior_runs.md`（如果有），然后看 `evidence/contrasts.md`、各回合的摘要（`evidence/episodes/*/summary.md`）和它们的代码（`submission/` 及未替换时的 `best_attempt/`）。摘要只告诉你结果；要知道智能体为什么那样做，读同一目录下的 `transcript.md`（它的推理、工具调用和结果）。重点看：
+先读 `EVOLVE.md`，再读 `evidence/triage.md`（零 LLM 自动分诊：模板结构复杂度/衰减诊断、本地检验期分相位 MSE 占比与因果物理工况残差剖析、提交损耗、本地→隐藏期过拟合、分时距瓶颈、技能/钩子激活归因 ACT 和成本效率 HDA）、**`evidence/experience_bank.md`、`evidence/attribution_ledger.md`、`evidence/lineage_chain.md` 与 `evidence/trial_journal.md`（如果有：宿主零 LLM 自动核销的结构化进化经验库、四维确认对账、祖先谱系因果链与跨代 `screen_templates` 本地试错账本，含已确认有效机制、时距/分组边界条件、本地→隐藏期反转陷阱、已合入当前在任模板清单、单因子消融分解与 7 维机制盲区审计，务必优先对照以防重复踩坑！）**、**`evidence/data_atlas.md`（如果有：零 LLM 全域可见数据图谱，含按天气/数据集组 `N_eff` 统计覆盖异质性与漂移、在任模板选列审计 `A_data`、残差 Lag-1 自相关/跨目标耦合，以及 Thresholdout 式 `pre` 提议 + `uq` 1-bit 同号确认的 Top 未捕获因果信号，务必优先对照查漏补缺！）**、**`evidence/innovations.md`（内循环踏脚石代码 Diff 池：含未跨过单回合替换门槛但多窗口一致为正的物理特征与模型改动，务必优先浏览并考虑跨任务验证！）**、`evidence/crossover_brief.md`（如果有：互补踏脚石父本的 `template/` 核心代码并列 Diff）、`evidence/overview.md`、`evidence/archive.md` 和 `evidence/prior_runs.md`（如果有），然后看 `evidence/contrasts.md`、各回合的摘要（`evidence/episodes/*/summary.md`）和它们的代码（`submission/` 及未替换时的 `best_attempt/`）。摘要只告诉你结果；要知道智能体为什么那样做，读同一目录下的 `transcript.md`（它的推理、工具调用和结果）。重点看：
 
 1. **失败与浪费。** 程序崩溃、超时、覆盖率不足、没有成功提交（尤其是 `triage.md` 标出的“本地高分却漏提交”）、过早结束、长时间停在没有结果的方向上。这类问题通常能用说明、技能、`hooks/rescue.md` 或代码库直接修好，收益最确定。会话记录里能看到时间具体花在哪里。
 2. **方法差异。** 比较得分高和得分低的回合：特征、模型、正则、残差结构、在线更新、缺失处理；哪些格和预报时距一直为负（见 `triage.md` 分时距瓶颈）。
 3. **过拟合与成本效率。** 本地检验分数高而隐藏期分数低，说明选择方式有问题，可在 `hooks/audit_submission.py` 里增加程序化审计提醒或收紧局部特征复杂度；若 `triage.md` 标出某版本高成本低增益（Token 明显升高而增量极小），优先简化流程而非继续堆砌说明。
 4. **回合间差异。** 同一版本在同一任务上多次运行的差别就是噪声的尺度，小于它的差别不要当成规律。`contrasts.md` 列出同一版本、同一任务上最好和最差的回合和两者程序的差别：提示完全相同，差别只来自智能体自己的选择。至少对差距最大的一组，打开两份 `transcript.md` 对照：好回合做对了什么、差回合在哪一步走偏、各自把时间花在哪里。这是让好的做法成为常态的直接依据，只看摘要和程序 diff 看不出来。
 5. **以往候选。** `archive.md` 记录了本次运行每个候选改了什么、结果如何、为什么没被采纳；`prior_runs.md` 是训练任务都在本次之内的以往运行的候选结果和评审笔记。不要重复已经失败的方向；可以吸收没被采纳的候选在部分任务或格上有效的部分。一个在多数任务上好于在任版本、只因区间跨 0 没被采纳的候选不一定无效：任务少时，小增益本来就分辨不出来。
-6. **笔记与专家意见。** `evidence/lessons.md` 汇总了智能体在回合中记下的发现和教训；`evidence/expert.md`（如果有）是领域专家的意见。注意核验：回合报告里宣称的“多窗口/前滚验证”须以 `summary.md` 的记录和 `transcript.md` 的实际执行命令为准；单窗本地的弱格（在 `summary.md` 中已与隐藏期并列对照）在更长隐藏期常常反转，不要把单窗假象或“逐格置零”写进 `memory/lessons.md`。
+6. **笔记与专家意见。** `evidence/lessons.md` 汇总了智能体在回合中记下的发现和教训，并由宿主附带了客观隐藏期实测徽章与未检出验证告警（如 `[替换模板 · 隐藏期 +0.018 ✅]`、`[❌ 反转]`、`[⚠ 声称多窗/前滚验证但未检出对应记录]`）；`evidence/expert.md`（如果有）是领域专家的意见。切勿把标为反转或未检出验证的本地单窗假象写进 `memory/lessons.md`。
 
 回合很多时，可以用子智能体并行阅读，每个负责几个回合，交回结构化的结论（现象、证据、可能的原因）。会话记录较大，按问题去读或用 grep 查，不必通读。
 
@@ -33,7 +33,7 @@
 - `memory/lessons.md` 会拼在智能体 AGENTS.md 的末尾。写成一条一条简短、通用、可执行的经验，注明证据强弱和适用条件。逐条修改：新增、改写或删除具体的条目，不要整篇重写——反复整篇改写会把仍然成立的具体经验压缩成空泛的原则；**当某项改动已合入 `template/`，或 `triage.md` / `check_candidate` 指出 `instructions.md`、`skills/`、`memory/lessons.md` 中存在与宿主规则矛盾或过时的条目时，应及时删除或更新**，并用 `note` 记下原因。控制在几十行以内。
 - 技能和经验要能用在**新的**任务上。不要写死某个任务的列名、目标名、文件名或调出来的参数；不要把一个任务上一次失败的修法写成所有任务都要遵守的规则，写成“出现……时，先……”这样带条件的做法。这两种写法是自进化的技能在新任务上失效的主要原因。
 - 技能少而精。新增技能前先考虑能否并进已有技能；每个技能的 `description` 写清楚什么时候用。技能越多，智能体越容易选错技能。
-- 在 `proposals/<名字>.md` 写：改了什么；依据哪些证据（回合、格、现象）；预期哪些任务和格会变好、为什么；可能的风险。
+- 在 `proposals/<名字>.md` 顶部填好 6 行结构化假设头（`base`、`mechanism_tags`、`edit_scope`、`expected_direction`、`expected_groups`、`falsification`、`ablation_variants`），正文写：改了什么；依据哪些证据（回合、格、现象）；预期哪些任务和格会变好、为什么；可能的风险。**当单个候选同时打包 ≥2 个独立机制改动时，尽量在 `screen_templates(scope="fast")` 中顺手跑单因子对照并在 `ablation_variants` 中登记变体名**，以便宿主自动计算边际贡献与交互项、避免混杂归因；若要重探 `experience_bank.md` 标为已证伪/反转的方向，必须在 `falsification` 中明示本次打破了哪条旧边界条件。
 - 若证据总览提供了固定模板与回合的配对结果，先判断收益来自模板还是智能体相对模板的修改，再选择要改的组件。写清能推翻本次假设的观测结果，以及可能退步的目标或时距。只有部分任务配对时，注明证据覆盖范围。
 - 在 `harness.toml` 的 `summary` 里用一两句话概括这个版本。`name`、`parent`、`author` 由宿主填写。
 

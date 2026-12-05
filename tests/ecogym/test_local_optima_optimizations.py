@@ -44,6 +44,7 @@ from ecogym.evolution.evolver import (
     EvolverTools,
     _children_counts,
     _discovery_bottleneck_hint,
+    _proposal_body_text,
     archive_versions,
     classify_mechanisms,
     instruction_warnings,
@@ -746,7 +747,7 @@ class P01LineageIslandsEnsembleTests(unittest.TestCase):
                 self.assertIn("SEED_BASELINE_TEMPLATE", str(captured_cs["b_pred"]))
                 self.assertIn("Improved incumbent instructions", str(captured_cs["b_instr"]))
                 self.assertIn("IMPROVED_BACKTEST", str(captured_cs["b_bt"]))
-                self.assertLess(len(str(captured_cs["b_prop"])), PROPOSAL_MIN)
+                self.assertLess(len(_proposal_body_text(str(captured_cs["b_prop"]))), PROPOSAL_MIN)
                 self.assertIn("Clean-Slate", str(captured_cs["evolve_md"]))
                 self.assertIn("饱和模型族禁令", str(captured_cs["evolve_md"]))
                 self.assertIn("ExtraTreesRegressor", str(captured_cs["evolve_md"]))

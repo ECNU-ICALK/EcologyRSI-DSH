@@ -880,7 +880,7 @@ class PlateauOptimizationsTests(unittest.TestCase):
         """
 
         from ecogym.episodes.judge import Run, report_of
-        from ecogym.evolution.evolver import PROPOSAL_MIN, run_evolver
+        from ecogym.evolution.evolver import PROPOSAL_MIN, _proposal_body_text, run_evolver
 
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"ECOGYM_HOME": str(Path(tmp) / "home")}):
             root = Path(tmp)
@@ -956,7 +956,7 @@ class PlateauOptimizationsTests(unittest.TestCase):
                 )
             self.assertIn("OWN_STONE", seen_b["predictor"])
             self.assertNotIn("OLD_STONE", seen_b["predictor"])
-            self.assertLess(len(seen_b["proposal"]), PROPOSAL_MIN)
+            self.assertLess(len(_proposal_body_text(seen_b["proposal"])), PROPOSAL_MIN)
             self.assertIn("已预置为踏脚石 `g3a`", seen_b["evolve_md"])
             # Untouched host-seeded slot b must NOT be accepted as a ghost candidate!
             cand_b = next(c for c in outcome["candidates"] if c["name"] == "b")

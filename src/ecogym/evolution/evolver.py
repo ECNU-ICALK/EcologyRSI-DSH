@@ -70,7 +70,14 @@ from ..episodes.gateway import STALL_COMPENSATION_SHARE, GatewayTimeouts
 from ..episodes.judge import PRE_LOCAL_STAGE, Limits, calibration_pre_stage, judge_program, reference_scores
 from ..episodes.mcp import Tool, ToolError
 from ..episodes.runner import Events
-from ..episodes.sandbox import Runtime, check_workers, discover_runtime, ecogym_home, scratch_root
+from ..episodes.sandbox import (
+    Runtime,
+    check_workers,
+    discover_runtime,
+    ecogym_home,
+    prepare_workspace_tree,
+    scratch_root,
+)
 from ..episodes.tools import (
     DEFAULT_LOCAL_SELECTION,
     SINGLE_WINDOW_SELECTION,
@@ -108,6 +115,18 @@ from .atlas import build_data_atlas, sanitize_discovery_text
 from .discovery import discover_methods, include_discovery, method_guidance, method_source, should_discover_methods
 from .ensemble import convex_blend_evaluation, ensemble_scores, multi_task_error_correlation, version_diversity
 from .evidence import related_runs, same_tasks, version_label, write_evidence
+from .experience import (
+    DIMENSION_LABELS,
+    PROPOSAL_FRONTMATTER_TEMPLATE,
+    build_experience_artifacts,
+    extract_change_profile,
+    has_meaningful_falsification,
+    hypothesis_warnings,
+    parse_hypothesis,
+    render_evolve_experience_summary,
+    strip_hypothesis_frontmatter,
+    summarize_screen_batch,
+)
 from .pareto import (
     build_island_table,
     build_structural_directives,
@@ -238,6 +257,7 @@ def _publish_adapter(root: Path, adapter: Path, variant: str) -> None:
             with contextlib.suppress(OSError):
                 os.rmdir(variant, dir_fd=directory)
             raise
+    prepare_workspace_tree(root / "work" / "variants" / variant)
 
 
 def forbidden_terms(tasks: Sequence[TaskSpec]) -> list[str]:
@@ -841,6 +861,61 @@ def _template_signature(
 _PLACEHOLDER_MARKER = "（宿主生成的占位提案：评审没有写提案）"
 
 
+def _proposal_body_text(proposal: str) -> str:
+    """Proposal body without its optional frontmatter block (so an untouched template stays < PROPOSAL_MIN)."""
+
+    return strip_hypothesis_frontmatter(proposal)
+
+
+def _variant_diff_meta(incumbent_template: Path | None, variant_dir: Path, tpl_digest: str | None) -> dict[str, Any]:
+    """Fast, bounded diff summary of a screened template variant against ``incumbent/template``."""
+
+    if incumbent_template is None or not incumbent_template.is_dir() or not variant_dir.is_dir():
+        return {"template_digest": tpl_digest or ""}
+    changes: list[dict[str, Any]] = []
+    added_total = 0
+    removed_total = 0
+    seen_rel: set[str] = set()
+    for base_dir in (variant_dir, incumbent_template):
+        if len(changes) >= 8:
+            break
+        for py_path in sorted(base_dir.rglob("*.py")):
+            if py_path.is_symlink() or not py_path.is_file():
+                continue
+            rel = py_path.relative_to(base_dir).as_posix()
+            if rel in seen_rel or "__pycache__" in rel:
+                continue
+            seen_rel.add(rel)
+            old_p = incumbent_template / rel
+            new_p = variant_dir / rel
+            old_lines = _read_text(old_p, 80_000).splitlines() if old_p.is_file() else []
+            new_lines = _read_text(new_p, 80_000).splitlines() if new_p.is_file() else []
+            if old_lines == new_lines:
+                continue
+            patch_lines_list = list(difflib.unified_diff(old_lines, new_lines, lineterm="", n=1))
+            added = sum(1 for ln in patch_lines_list if ln.startswith("+") and not ln.startswith("+++"))
+            removed = sum(1 for ln in patch_lines_list if ln.startswith("-") and not ln.startswith("---"))
+            added_total += added
+            removed_total += removed
+            changes.append({
+                "path": f"template/{rel}",
+                "status": "added" if not old_lines else "removed" if not new_lines else "modified",
+                "added": added,
+                "removed": removed,
+                "patch": "\n".join(patch_lines_list)[:8_000],
+            })
+            if len(changes) >= 8:
+                break
+    profile = extract_change_profile(changes)
+    return {
+        "template_digest": tpl_digest or "",
+        "mechanisms": profile["mechanism_tags"],
+        "changed_symbols": profile["changed_symbols"],
+        "added": added_total,
+        "removed": removed_total,
+    }
+
+
 def _synthesize_summary(
     proposal: str,
     changes: Sequence[Mapping[str, Any]],
@@ -861,7 +936,7 @@ def _synthesize_summary(
 
     raw_proposal = proposal or ""
     if _PLACEHOLDER_MARKER not in raw_proposal:
-        lines = [line.strip() for line in raw_proposal.splitlines()]
+        lines = [line.strip() for line in _proposal_body_text(raw_proposal).splitlines()]
         in_what = False
         for line in lines:
             if line.startswith("## "):
@@ -953,6 +1028,8 @@ class EvolverTools:
                  paradigm_switch_slots: Iterable[str] = (),
                  clean_slate_slots: Iterable[str] = (),
                  deadline_fn: Callable[[], float | None] | None = None,
+                 playbook_dead_ends: Sequence[Mapping[str, Any]] = (),
+                 relay_stage: int | None = None,
                  ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
@@ -965,6 +1042,8 @@ class EvolverTools:
         self.root = root
         self.opened = clock.now()
         self.dead_ends = tuple(dead_ends)
+        self.playbook_dead_ends = tuple(playbook_dead_ends)
+        self.relay_stage = relay_stage
         self.workers = check_workers(workers)
         self.cancel = cancel
         self.pinned = pinned
@@ -1157,7 +1236,8 @@ class EvolverTools:
                 found.append(f"候选 {name} 还没有用 check_candidate 检查")
             elif not item["ok"]:
                 found.append(f"候选 {name} 的检查没有通过：{(item['problems'] or [''])[0][:200]}")
-            if len(_read_text(self.work / "proposals" / f"{name}.md", PROPOSAL_LIMIT).strip()) < PROPOSAL_MIN:
+            prop_raw = _read_text(self.work / "proposals" / f"{name}.md", PROPOSAL_LIMIT)
+            if len(_proposal_body_text(prop_raw)) < PROPOSAL_MIN:
                 found.append(f"proposals/{name}.md 还没有写：没写时宿主只能用摘要和改动文件生成占位提案")
         return found or ["每个候选都已检查通过、写了提案；剩下的时间可以复查提案或记笔记（note）"]
 
@@ -1262,9 +1342,13 @@ class EvolverTools:
         *,
         mine: set[str] | None = None,
         is_scalar_only: bool | None = None,
+        changes: Sequence[Mapping[str, Any]] = (),
+        summary: str = "",
+        proposal: str = "",
     ) -> list[str]:
         """Warnings for the failed candidates (``dead_ends``) whose added lines mostly coincide with ``name``'s
-        (relative to the version it started from), plus concept-level mechanism saturation alerts."""
+        (relative to the version it started from), concept-level mechanism saturation alerts, and dynamic
+        Playbook dead-end / overfit-trap warnings with explicit historical boundary conditions."""
 
         if mine is None or is_scalar_only is None:
             with self._lock:
@@ -1283,12 +1367,14 @@ class EvolverTools:
                              f"{item['label']} 比较过、"
                              f"没有采纳（Δ {item['delta']:+.4f}，{item['reason']}），同一个方向多半还是通不过："
                              "换一个方向，或者在提案里写清这次有什么不同。")
+        warned_mechs: set[str] = set()
         if len(found) < 3 and mine:
             sat = saturated_mechanisms(self.dead_ends)
             if sat and (len(mine) < 60 or is_scalar_only):
                 for cid in sorted(classify_mechanisms(mine) & sat.keys()):
                     human_label, vers = sat[cid]
                     shown = "、".join(vers[:4])
+                    warned_mechs.add(cid)
                     found.append(
                         f"机制饱和预警：候选 {name} 重复触及已连续失败 {len(vers)} 次的同类方向「{human_label}」"
                         f"（历史未通过：{shown}）。同族局部微调在强基线上极难跨过终审门槛，"
@@ -1296,6 +1382,45 @@ class EvolverTools:
                     )
                     if len(found) >= 3:
                         break
+        if len(found) < 3 and self.playbook_dead_ends and (mine or changes or proposal):
+            spec = parse_hypothesis(proposal)
+            profile = extract_change_profile(
+                changes, summary=summary, proposal=proposal, hypothesis=spec, added_lines=mine
+            )
+            cand_tags = set(profile["mechanism_tags"]) - warned_mechs
+            meaningful_falsif = has_meaningful_falsification(spec)
+            for entry in self.playbook_dead_ends:
+                entry_tags = set(entry.get("mechanism_tags") or ())
+                if entry.get("mechanism_id"):
+                    entry_tags.add(str(entry["mechanism_id"]))
+                matched = sorted(cand_tags & entry_tags)
+                if not matched:
+                    continue
+                warned_mechs.update(matched)
+                cand_tags -= set(matched)
+                refs = "、".join(
+                    f"{r.get('cand')}({r.get('delta'):+.4f})"
+                    for r in (entry.get("evidence_refs") or ())[-3:]
+                    if isinstance(r, Mapping) and isinstance(r.get("delta"), (int, float))
+                )
+                is_inherited = bool(entry.get("inherited") or entry.get("status") == "inherited_provisional")
+                if entry.get("category") == "overfit_trap":
+                    kind_lbl = "跨运行历史反转陷阱（待本运行复核）" if is_inherited else "本地→隐藏期反转陷阱"
+                else:
+                    kind_lbl = "跨运行历史证伪方向（待本运行复核）" if is_inherited else "动态经验库已证伪方向"
+                boundary_note = (
+                    "（已检测到你在 falsification 中声明了破界条件，请确认本地双折验证无反转）"
+                    if meaningful_falsif
+                    else "；如确需重探，请在提案顶部 falsification 明示本次打破了哪条旧边界条件。"
+                )
+                found.append(
+                    f"{kind_lbl}预警：候选 {name} 命中「{entry.get('title') or matched[0]}」"
+                    f"（{entry.get('condition') or '历史多次未通过'}"
+                    + (f"；历史证据：{refs}" if refs else "")
+                    + f"）{boundary_note}"
+                )
+                if len(found) >= 3:
+                    break
         return found[:3]
 
     def _next(self) -> int:
@@ -1328,6 +1453,7 @@ class EvolverTools:
                 fork(source, target)
                 if base != "incumbent":
                     hygiene_warnings = instruction_warnings(target, local_selection=self.local_selection)
+            prepare_workspace_tree(target)
             if base == "incumbent":
                 self.bases.pop(name, None)
                 self._base_scopes.pop(name, None)
@@ -1591,7 +1717,10 @@ class EvolverTools:
         )
         if changes:
             problems.extend(self.dead_end_problems(name, mine=edit_pair[1]))
-            warnings.extend(self.dead_end_warnings(name, mine=edit_pair[1], is_scalar_only=scalar_only))
+            warnings.extend(self.dead_end_warnings(
+                name, mine=edit_pair[1], is_scalar_only=scalar_only,
+                changes=changes, summary=harness.summary, proposal=raw_proposal,
+            ))
         if scalar_only:
             warnings.append(
                 "检测到纯标量常数微调（template/*.py 的 AST 结构未变，仅改动数值字面量）："
@@ -1606,6 +1735,7 @@ class EvolverTools:
             reports = self._judge_template(staging / "template", folder)
             report = reports[self.smoke.task.id]
             smoke = {key: report[key] for key in ("status", "score", "coverage", "fit_seconds", "seconds")}
+            smoke["template_digest"] = cand_tpl_digest[:16]
             smoke["errors"] = report["errors"][:3]
             smoke["stderr_tail"] = report["stderr"][-1200:]
             smoke["cells"] = {cell["cell"]: round(cell["skill"], 4) for cell in report["cells"]}
@@ -1711,13 +1841,24 @@ class EvolverTools:
                     final_tpl_digest = cand_tpl_digest
                     final_tpl_mean = cand_mean
         proposal = raw_proposal
-        if len(proposal) < PROPOSAL_MIN and changes:
+        is_placeholder_prop = len(_proposal_body_text(proposal)) < PROPOSAL_MIN
+        if is_placeholder_prop and changes:
             # a candidate is judged by its episodes, not its write-up: until 0.6.0 a missing proposal kept a checked
             # candidate from running, and a generation whose evolver wrote none had nothing to compare
             warnings.append(f"proposals/{name}.md 还没有写（写清改动、依据、预期和风险）。会话结束时仍没有，"
                             "宿主用摘要和"
                             "改动文件生成占位提案，以后各代只能读到这些")
             proposal = placeholder_proposal(name, harness.summary, changes, base_label)
+        hyp_spec = parse_hypothesis(raw_proposal) if not is_placeholder_prop else parse_hypothesis("")
+        if changes and not is_placeholder_prop:
+            cand_profile = extract_change_profile(
+                changes, summary=harness.summary, proposal=raw_proposal, hypothesis=hyp_spec
+            )
+            warnings.extend(hypothesis_warnings(
+                raw_proposal,
+                is_placeholder=is_placeholder_prop,
+                template_mechanisms=cand_profile["mechanism_tags"],
+            ))
         status = (
             "unchanged" if (not changes or untouched_seeded)
             else "duplicate" if (same is not None or func_duplicate)
@@ -1735,6 +1876,7 @@ class EvolverTools:
                   "summary": harness.summary, "agent": asdict(harness.agent), "problems": problems,
                   "warnings": warnings, "changes": changes, "smoke": smoke, "proposal": proposal,
                   "scalar_only": scalar_only, "template_only": template_only,
+                  **({"hypothesis": hyp_spec.to_dict()} if hyp_spec.has_frontmatter else {}),
                   "base": {"label": base_label, "digest": self.archived[base_label].digest}
                   if (base_label and base_label in self.archived) else None,
                   "ignored": [f"{item}（不属于 Harness 的目录结构，已忽略）" for item in ignored]}
@@ -2109,7 +2251,7 @@ class EvolverTools:
                     with contextlib.suppress(HarnessError, OSError):
                         copy_tree(staging, snap_dir)
                         self._validated.add(name)
-                        if len(raw_proposal) >= PROPOSAL_MIN:
+                        if len(_proposal_body_text(raw_proposal)) >= PROPOSAL_MIN:
                             prop_snap.write_text(raw_proposal + "\n", encoding="utf-8")
                         else:
                             with contextlib.suppress(OSError):
@@ -2248,6 +2390,30 @@ class EvolverTools:
                             task_groups=task_groups,
                         )
         results.sort(key=self._screen_sort_key)
+        elapsed_screen = round(time.monotonic() - started, 1)
+        inc_tpl_dir = (self.incumbent.root / "template") if self.incumbent is not None else None
+        variant_diffs: dict[str, dict[str, Any]] = {}
+        for item in results:
+            vname = str(item.get("name") or "")
+            if vname and item.get("status") in ("ok", "failed"):
+                with contextlib.suppress(OSError, HarnessError):
+                    variant_diffs[vname] = _variant_diff_meta(
+                        inc_tpl_dir, self.work / "variants" / vname, tpl_digests.get(vname)
+                    )
+        screen_event = summarize_screen_batch(
+            generation=self.generation,
+            scope=scope_norm,
+            incumbent_digest=self.incumbent.digest if self.incumbent is not None else "",
+            incumbent_mean=base,
+            tasks=[bench.task.id for bench in active_benches],
+            results=results,
+            seconds=elapsed_screen,
+            variant_diffs=variant_diffs,
+            relay_stage=self.relay_stage,
+        )
+        if screen_event["variants"]:
+            with contextlib.suppress(Exception):
+                self.event("evolver_screen", screen_event)
         skipped = [item["name"] for item in results if item["status"] == "skipped"]
         without = sorted(task for task, item in reference.items() if not isinstance(item.get("score"), float))
         left_raw = max(0.0, SCREEN_TOTAL - self._screened)
@@ -2262,7 +2428,7 @@ class EvolverTools:
         return {"scope": scope_norm, "incumbent_mean": base,
                 "tasks": [bench.task.id for bench in active_benches],
                 "variants": results, "left": left_out,
-                "seconds": round(time.monotonic() - started, 1), **self._clock_hint(with_reminders=True),
+                "seconds": elapsed_screen, **self._clock_hint(with_reminders=True),
                 **({"incumbent_failed": without} if without else {}),
                 "note": fast_note
                         + "本地检验期比隐藏期短得多：以多个任务的平均增益、双折前滚增益（walk_forward_gain）、"
@@ -2612,7 +2778,10 @@ class EvolverTools:
                     copy_tree(self.root / "validated" / name, target)
                     prop_path = self.work / "proposals" / f"{name}.md"
                     saved_prop = self.root / "validated" / f"{name}.proposal.md"
-                    if len(_read_text(prop_path, PROPOSAL_LIMIT).strip()) < PROPOSAL_MIN and saved_prop.is_file():
+                    if (
+                        len(_proposal_body_text(_read_text(prop_path, PROPOSAL_LIMIT))) < PROPOSAL_MIN
+                        and saved_prop.is_file()
+                    ):
                         shutil.copyfile(saved_prop, prop_path)
                     restored, restored_staging = self.inspect(name)
                     if restored["ok"]:
@@ -3061,6 +3230,8 @@ def _discovery_bottleneck_hint(
     used_families: Iterable[str] = (),
     saturated_families: Iterable[str] = (),
     unused_ml_hints: Sequence[str] = (),
+    blind_dimensions: Sequence[str] = (),
+    refuted_mechanisms: Sequence[str] = (),
 ) -> str:
     """Strictly sanitized methodological bottleneck brief for discovery (zero task IDs/scores)."""
 
@@ -3069,7 +3240,8 @@ def _discovery_bottleneck_hint(
     clean_used = sorted({str(f) for f in used_families if f})
     clean_sat = sorted({str(f) for f in saturated_families if f})
     clean_unused = [item.strip() for item in unused_ml_hints if isinstance(item, str) and item.strip()]
-    if not clean_atlas and not clean_sat and generation <= 1 and stagnant < 1:
+    clean_refuted = [str(item).strip() for item in refuted_mechanisms if str(item).strip()]
+    if not clean_atlas and not clean_sat and not clean_refuted and generation <= 1 and stagnant < 1:
         return ""
     if clean_atlas:
         bullets = list(clean_atlas)
@@ -3109,9 +3281,19 @@ def _discovery_bottleneck_hint(
         )
     local_failed = dead_ends((dict(view),), min_delta, current=str(view.get("run_id") or ""))
     sat = saturated_mechanisms(local_failed)
-    if sat:
-        sat_names = "、".join(label for label, _vers in sat.values())
-        bullets.append(f"以下局部修补方向在本轮进化中已多次未通过采纳门槛，请避开同质方案：{sat_names}。")
+    avoid_names = list(dict.fromkeys([
+        *(label for label, _vers in sat.values()),
+        *clean_refuted,
+    ]))
+    if avoid_names:
+        bullets.append(f"以下局部修补或高反转方向在本轮进化中已多次证伪，请避开同质方案：{'、'.join(avoid_names[:6])}。")
+    clean_blind = [
+        DIMENSION_LABELS.get(str(d), str(d))
+        for d in blind_dimensions
+        if str(d).strip() and str(d) != "harness_workflow"
+    ]
+    if clean_blind:
+        bullets.append(f"本轮尚未探索的空白改进维度（优先定向检索）：{'、'.join(clean_blind[:4])}。")
     return sanitize_discovery_text("\n".join(f"- {item}" for item in bullets), tasks)
 
 
@@ -3135,7 +3317,9 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
           local_selection: str = DEFAULT_LOCAL_SELECTION, relay_note: str = "",
           starting_label: str | None = None, operator_guide: str = "", fast_track_note: str = "",
           has_crossover_brief: bool = False, seeded_bases: Mapping[str, str] | None = None,
-          has_data_atlas: bool = False) -> str:
+          has_data_atlas: bool = False, has_experience_bank: bool = False,
+          has_attribution_ledger: bool = False, has_lineage_chain: bool = False,
+          has_trial_journal: bool = False) -> str:
     gates = suite.gates
     confidence = adjusted_confidence(gates.confidence, len(names))
     critical = signed_rank_critical(len(tasks), (1 - confidence) / 2) if gates.test == "signed_rank" else -1
@@ -3227,7 +3411,19 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         f"- 候选：{candidate_list}{seed_note}，直接修改，"
         "或先用 `reset_candidate` 换成在任版本或某个存档版本；",
         "- 理由：写在工作区根目录的 `proposals/<名字>.md`（已有模板），不要放进候选目录——候选目录里的每个文件都会成为"
-        "这个 Harness 的一部分，交给内循环智能体；",
+        "这个 Harness 的一部分，交给内循环智能体；建议在提案顶部添加结构化假设头（YAML Frontmatter）"
+        "以便宿主自动核销：\n"
+        "  ```yaml\n"
+        "  ---\n"
+        "  base: incumbent\n"
+        "  mechanism_tags: [cross_target_coupling]\n"
+        "  edit_scope: [template_feature]\n"
+        "  expected_direction: {overall: '+', h1: '+', h6: '+'}\n"
+        "  expected_groups: {all: '+'}\n"
+        "  falsification: '若目标时距在隐藏期未见正增益则推翻'\n"
+        "  ablation_variants: []\n"
+        "  ---\n"
+        "  ```",
         "- 用 `check_candidate` 检查每个候选。没有通过检查、与在任版本或以往比较过的版本相同的候选不会运行；"
         "两个候选的改动大部分相同时会有提醒。可选 `hooks/audit_submission.py` 会做语法与沙箱冒烟测试。",
         *([operator_guide.strip(), ""] if operator_guide.strip() else [""]),
@@ -3267,6 +3463,38 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "",
         "- `triage.md`：零 LLM 自动分诊报告（模板结构复杂度与衰减诊断、本地检验期分相位 MSE 占比/因果工况残差剖析、"
         "提交损耗、本地→隐藏期过拟合反转、分时距瓶颈、技能激活归因 ACT 及成本效率 HDA）；建议最先阅读；",
+        *(
+            [
+                "- `experience_bank.md`：确认式结构化进化经验库（已确认有效机制、时距/数据组边界条件、"
+                "本地→隐藏期过拟合陷阱、已证伪死路、已合入当前在任模板清单，以及 7 维正交机制覆盖度盲区审计）；"
+            ]
+            if has_experience_bank
+            else []
+        ),
+        *(
+            [
+                "- `attribution_ledger.md`：四维确定性对账账本（改动机制/符号 ↔ 事前预期 ↔ 本地双折 ↔ 隐藏期多维实测"
+                "与 6 态确认裁决、CONFOUNDED_BUNDLE 标记及高惊奇反转预警）；"
+            ]
+            if has_attribution_ledger
+            else []
+        ),
+        *(
+            [
+                "- `lineage_chain.md`：祖先谱系因果链（seed→在任每跳采纳机制与分时距增益）"
+                "及当前在任节点上已证伪的派生分支日志；"
+            ]
+            if has_lineage_chain
+            else []
+        ),
+        *(
+            [
+                "- `trial_journal.md`：跨代持久化的 `screen_templates` 本地试错账本"
+                "（保留正交低相关原型、已证伪原型与单因子消融分解）；"
+            ]
+            if has_trial_journal
+            else []
+        ),
         *(
             [
                 "- `data_atlas.md`：零 LLM 全域可见数据图谱与双折残差体检（按天气/数据集组 `N_eff` 统计覆盖异质性与"
@@ -3540,6 +3768,18 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         saturated_families |= set(inc_families)
     unused_ml_hints = unused_ml_families(run_used_families, runtime=runtime)
 
+    read_prior = (
+        bool((view.get("config") or {}).get("use_prior_runs", False))
+        if use_prior_runs is None
+        else bool(use_prior_runs)
+    )
+    if read_prior:
+        with Ledger(ledger_path) as ledger:
+            prior = related_runs(ledger, view)
+    else:
+        prior = []
+    exp_artifacts = build_experience_artifacts(view, prior=prior, task_groups=task_groups, diversity=diversity)
+
     discovery = discovery_session = None
     inherited = False
     disc_kwargs = {"collapsed": True} if collapsed_990 else {}
@@ -3554,6 +3794,17 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 used_families=run_used_families if generation > 1 else (),
                 saturated_families=saturated_families if generation > 1 else (),
                 unused_ml_hints=unused_ml_hints if generation > 1 else (),
+                blind_dimensions=(
+                    (exp_artifacts["playbook"]["coverage"].get("blind_spots") or ())
+                    if generation > 1 else ()
+                ),
+                refuted_mechanisms=(
+                    [
+                        str(e.get("title") or e.get("mechanism_id") or "")
+                        for e in exp_artifacts["playbook_dead_ends"]
+                    ]
+                    if (generation > 1 or prior) else ()
+                ),
             )
             disc_extra = {"bottleneck_hint": disc_hint} if disc_hint else {}
             discovery, discovery_session = _discover_methods(
@@ -3593,16 +3844,6 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             discovery["handoff_sha256"] = hashlib.sha256(guidance.encode("utf-8")).hexdigest()
     (work / "AGENTS.md").write_text(base, encoding="utf-8")
     fork(incumbent, work / "incumbent")
-    read_prior = (
-        bool((view.get("config") or {}).get("use_prior_runs", False))
-        if use_prior_runs is None
-        else bool(use_prior_runs)
-    )
-    if read_prior:
-        with Ledger(ledger_path) as ledger:
-            prior = related_runs(ledger, view)
-    else:
-        prior = []
     archived = archive_versions(view, incumbent, prior)
     if extra_archived:
         for label, version in extra_archived.items():
@@ -3780,7 +4021,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         else:
             fork(seed_harness, work / "candidates" / candidate)
             start_text = f"{seed_base_label}\n" if seed_base_label else ""
+        prop_base = start_text.strip() or "incumbent"
         (work / "proposals" / f"{candidate}.md").write_text(
+            f"{PROPOSAL_FRONTMATTER_TEMPLATE.format(base=prop_base)}\n"
             f"# 候选 {candidate}\n\n## 起点\n{start_text}\n## 改了什么\n\n## 依据\n\n## 预期\n\n## 风险\n",
             encoding="utf-8",
         )
@@ -3797,6 +4040,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             prior=prior,
             incumbent=incumbent, target_count=max_targets, local_evals=resolved_local_evals or None,
             season_by_task=season_map, data_atlas_md=atlas.markdown,
+            diversity=diversity, task_groups=task_groups, experience_artifacts=exp_artifacts,
         )
     if relay_note.strip():
         (work / "evidence" / "relay.md").write_text(relay_note, encoding="utf-8")
@@ -3852,6 +4096,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             "",
         ]
         op_guide = (op_guide.rstrip() + "\n\n" + "\n".join(sat_lines)) if op_guide.strip() else "\n".join(sat_lines)
+    exp_summary = render_evolve_experience_summary(exp_artifacts["playbook"], stagnant_rounds=stagnant)
+    if exp_summary.strip():
+        op_guide = (op_guide.rstrip() + "\n\n" + exp_summary.strip()) if op_guide.strip() else exp_summary.strip()
     # Start the builder's full budget right after workspace/evidence preparation finishes so disk & ledger
     # assembly overhead never subtracts from the evolver's allotted minutes.
     deadline = gateway.deadline = clock.now() + base_budget
@@ -3863,11 +4110,20 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         archived=archived, local_selection=local_selection, relay_note=relay_note, starting_label=seed_base_label,
         operator_guide=op_guide, fast_track_note=fast_track_note, has_crossover_brief=bool(crossover_md),
         seeded_bases=seeded_bases, has_data_atlas=bool(atlas.markdown),
+        has_experience_bank=bool(evidence.get("experience_bank")),
+        has_attribution_ledger=bool(evidence.get("attribution")),
+        has_lineage_chain=bool(evidence.get("lineage_chain")),
+        has_trial_journal=bool(evidence.get("trial_journal")),
     ), encoding="utf-8")
-    events = Events(ledger_path, run_id, frozenset({"evolver_note", "expert_question"}))
+    events = Events(ledger_path, run_id, frozenset({"evolver_note", "expert_question", "evolver_screen"}))
     known = known_versions(view, incumbent, prior)
     if extra_known:
         known.update(extra_known)
+    relay_stage_num = (
+        int(stage_tag.removeprefix("-r"))
+        if stage_tag.startswith("-r") and stage_tag.removeprefix("-r").isdigit()
+        else None
+    )
     tools = EvolverTools(root=root, incumbent=incumbent, names=names, tag=tag, smoke=benches[tasks[0].id],
                          others=[benches[task.id] for task in tasks[1:]], runtime=runtime, limits=limits,
                          forbidden=forbidden, deadline=deadline, usage=gateway.usage, event=events,
@@ -3878,7 +4134,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          local_selection=local_selection, stage_prefix=stage_tag.lstrip("-"),
                          shared_judged=session_shared_judged, shared_evals=session_shared_evals,
                          paradigm_switch_slots=paradigm_switch_slots, clean_slate_slots=clean_slate_slots,
-                         deadline_fn=deadline_fn)
+                         deadline_fn=deadline_fn,
+                         playbook_dead_ends=exp_artifacts["playbook_dead_ends"],
+                         relay_stage=relay_stage_num)
     for candidate, base_lbl in seeded_bases.items():
         tools.bases[candidate] = base_lbl
         if candidate in seeded_scopes:
