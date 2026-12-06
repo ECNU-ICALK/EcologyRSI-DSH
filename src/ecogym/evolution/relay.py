@@ -10,10 +10,12 @@ statistical power and zero selection-bias contamination at the final adoption ga
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ..episodes.judge import score_usable
+from ..evaluation.suite import signed_rank_critical
 from ..kernel.canonical import is_finite
 from ..task.spec import TaskSpec
 from .fold import SCORED_STATUSES
@@ -29,6 +31,38 @@ def effective_relay_candidates(candidates: int, relay_candidates: int) -> int:
 
 MIN_STAGE_MINUTES = 15.0  # evolver minutes each relay stage needs at least; fewer stages run otherwise
 TAIL_TOLERANCE = 0.0005  # single-task dip below this noise floor does not incur tail penalty (matches PARETO_TIE)
+SEVERE_SLOW_RUNTIME_SECONDS = 180.0  # local runtime above which a runner-up risks hidden judge timeout
+_SLOW_TASK_SEC_RE = re.compile(r"单任务最高耗时\s*([0-9]+(?:\.[0-9]+)?)s")
+_JUDGE_TIMEOUT_STATUSES = frozenset({"timeout", "fit_timeout"})
+
+
+def effective_relay_finalists(requested: int, *, tasks: int, test: str, confidence: float) -> int:
+    """Power-preserving cap on relay finalists promoted into the full-suite adoption gate.
+
+    On small-N ``signed_rank`` suites (e.g. N=8 at 95% confidence), Bonferroni correction across ``k=4``
+    finalists collapses the Wilcoxon critical rank-sum to ``c=0`` (requiring 8/8 strictly positive tasks with
+    zero noise dips), defeating relay's stated purpose of preserving statistical power. While relay stages still
+    explore full ``relay_candidates``, finalist promotion is monotonically capped at the largest ``k <= requested``
+    keeping ``c >= min(2, c_best)`` (for N=8, 95%: ``k <= 2`` with ``c >= 2``; for N>=10: unchanged).
+    """
+
+    req = max(1, int(requested))
+    if req <= 1 or test != "signed_rank" or tasks < 3 or not is_finite(confidence):
+        return req
+    conf = float(confidence)
+    if not (0.0 < conf < 1.0):
+        return req
+    c_best = signed_rank_critical(tasks, (1.0 - conf) / 2.0)
+    if c_best < 0:
+        # compare_suite falls back to tasks_t whenever even k=1 cannot run signed_rank
+        return req
+    if c_best == 0:
+        return 1
+    target_c = 2 if c_best >= 2 else 1
+    for k in range(req, 0, -1):
+        if signed_rank_critical(tasks, (1.0 - conf) / (2.0 * k)) >= target_c:
+            return k
+    return 1
 
 
 def effective_relay_stages(relay_stages: int, evolver_minutes: float) -> int:
@@ -310,14 +344,33 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
     final_stage_deltas: dict[str, tuple[bool, float]] = {}  # key -> (beats_incumbent, stage_signal)
     final_carried_keys: set[str] = set()
     stage_scores: dict[str, dict[int, float]] = {}  # key -> {stage_num -> stage_robust_norm_delta}
+    stage_loc_scores: dict[str, dict[int, float]] = {}  # key -> {stage_num -> pure HL norm location (no tail crash)}
     stage_task_deltas: dict[tuple[str, int], dict[str, list[float]]] = {}
     stage_task_norm_deltas: dict[tuple[str, int], dict[str, list[float]]] = {}
     stage_fallback_signals: dict[tuple[str, int], list[float]] = {}
     stage_beats: dict[tuple[str, int], bool] = {}
     stage_carried_keys: set[tuple[int, str]] = set()
+    parent_by_digest: dict[str, str] = {}
+    timeout_digests: set[str] = set()
     for stage_rec in stage_records:
         stage_num = int(stage_rec.get("stage") or 0)
         by_name = {str(item["name"]): item for item in stage_rec.get("candidates") or [] if item.get("digest")}
+        for item in by_name.values():
+            dig = str(item.get("digest") or "")
+            base_dig = str((item.get("base") or {}).get("digest") or "")
+            if dig and base_dig and base_dig != dig:
+                parent_by_digest.setdefault(dig, base_dig)
+        for ep in stage_rec.get("episodes") or ():
+            if (
+                isinstance(ep, Mapping)
+                and ep.get("role") == "candidate"
+                and str(ep.get("score_status") or "") in _JUDGE_TIMEOUT_STATUSES
+            ):
+                ep_dig = str(ep.get("harness") or "")
+                if not ep_dig and ep.get("candidate") in by_name:
+                    ep_dig = str(by_name[str(ep["candidate"])].get("digest") or "")
+                if ep_dig:
+                    timeout_digests.add(ep_dig)
         for row in stage_rec.get("ranking") or []:
             cand = by_name.get(str(row.get("name") or ""))
             if not cand or not cand.get("digest"):
@@ -382,20 +435,26 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             stage_per_task = [sum(vals) / len(vals) for vals in st_td.values()]
             stage_norm_per_task = [sum(vals) / len(vals) for vals in stage_task_norm_deltas[(key, stage_num)].values()]
             row_signal = _robust_norm_from_deltas(stage_per_task, stage_norm_per_task)
+            loc_signal = _hodges_lehmann(stage_norm_per_task or stage_per_task)
             st_paired = len(stage_per_task)
             st_better = sum(1 for d in stage_per_task if d > 0.0)
             st_beats = bool(sum(stage_per_task) > 0.0 and st_better >= st_paired / 2.0)
         else:
             fbs = stage_fallback_signals.get((key, stage_num))
             row_signal = (sum(fbs) / len(fbs)) if fbs else None
+            loc_signal = row_signal
             st_beats = stage_beats.get((key, stage_num), False)
         if row_signal is not None:
             stage_scores.setdefault(key, {})[stage_num] = row_signal
+            if loc_signal is not None:
+                stage_loc_scores.setdefault(key, {})[stage_num] = round(float(loc_signal), 6)
             if stage_num == final_stage:
                 final_stage_deltas[key] = (st_beats, float(row_signal))
 
-    # Calibrate additive stage difficulty offsets onto the final stage's scale using cross-stage anchors
-    # (preferring carried_leader bridges so head-to-head order is preserved transitively across stages).
+    # Calibrate additive stage difficulty offsets onto the final stage's scale using symmetric Hodges-Lehmann
+    # location shifts (without single-task asymmetric crash tail_penalty, so one anchor's single-task crash cannot
+    # inject a -0.20 bias onto unrelated earlier-stage model families; the anchor's own calibrated_delta still uses
+    # its tail-penalized stage_scores).
     stage_offsets: dict[int, float] = {}
     if final_stage > 0:
         stage_offsets[final_stage] = 0.0
@@ -408,7 +467,7 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
                     continue
                 carried_shifts: list[float] = []
                 any_shifts: list[float] = []
-                for cand_key, s_map in stage_scores.items():
+                for cand_key, s_map in stage_loc_scores.items():
                     if s not in s_map:
                         continue
                     for t, t_offset in stage_offsets.items():
@@ -417,9 +476,9 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
                             if (t, cand_key) in stage_carried_keys or (s, cand_key) in stage_carried_keys:
                                 carried_shifts.append(shift)
                             any_shifts.append(shift)
-                chosen = carried_shifts or any_shifts
-                if chosen:
-                    stage_offsets[s] = sum(chosen) / len(chosen)
+                chosen_shifts = carried_shifts or any_shifts
+                if chosen_shifts:
+                    stage_offsets[s] = sum(chosen_shifts) / len(chosen_shifts)
                     changed = True
         for s in all_stages:
             stage_offsets.setdefault(s, 0.0)
@@ -508,7 +567,67 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
     viable = [item for _, item in ordered
               if item["relay_origin"]["paired"] <= 0
               or (item["relay_origin"]["mean_delta"] is not None and item["relay_origin"]["mean_delta"] > 0.0)]
-    return viable[:limit]
+    if limit <= 1 or len(viable) <= 1:
+        return viable[:limit]
+
+    def _is_slow_runtime(cand: Mapping[str, Any]) -> bool:
+        dig = str(cand.get("digest") or "")
+        if dig and dig in timeout_digests:
+            return True
+        smoke = cand.get("smoke")
+        if isinstance(smoke, Mapping):
+            sec = smoke.get("seconds")
+            if is_finite(sec) and float(sec) >= SEVERE_SLOW_RUNTIME_SECONDS:
+                return True
+        for warn in cand.get("warnings") or ():
+            match = _SLOW_TASK_SEC_RE.search(str(warn))
+            if match and float(match.group(1)) >= SEVERE_SLOW_RUNTIME_SECONDS:
+                return True
+        return False
+
+    def _ancestors_of(start_digest: str) -> set[str]:
+        found: set[str] = set()
+        cur = parent_by_digest.get(start_digest)
+        while cur and cur not in found and cur != start_digest:
+            found.add(cur)
+            cur = parent_by_digest.get(cur)
+        return found
+
+    chosen: list[dict[str, Any]] = []
+    chosen_ancestors: set[str] = set()
+    chosen_has_fast = False
+    chosen_has_positive_robust = False
+    for item in viable:
+        if len(chosen) >= limit:
+            break
+        dig = str(item.get("digest") or "")
+        slow = _is_slow_runtime(item)
+        ro = item["relay_origin"]
+        rob = ro.get("robust_norm_delta")
+        is_positive_robust = bool(ro.get("beats_incumbent")) and (rob is None or float(rob) > 0.0)
+        if chosen:
+            # Skip a lower-ranked ancestor already superseded by a better descendant in chosen
+            if dig and dig in chosen_ancestors:
+                continue
+            # Skip a lower-ranked severe slow/timeout-prone runner-up when a faster viable finalist already beat it
+            if slow and chosen_has_fast:
+                continue
+            # Skip a negative-robust / outlier-driven runner-up once a genuinely positive-robust finalist is chosen
+            # (prevents noisy mean>0, robust<=0 runners-up from wasting final-gate episodes & Bonferroni power)
+            if chosen_has_positive_robust and ro.get("paired", 0) > 0 and not is_positive_robust:
+                continue
+        chosen.append(item)
+        if dig:
+            chosen_ancestors.update(_ancestors_of(dig))
+        base_dig = str((item.get("base") or {}).get("digest") or "")
+        if base_dig:
+            chosen_ancestors.add(base_dig)
+            chosen_ancestors.update(_ancestors_of(base_dig))
+        if not slow:
+            chosen_has_fast = True
+        if is_positive_robust:
+            chosen_has_positive_robust = True
+    return chosen
 
 
 def _fmt_delta(value: Any) -> str:
@@ -526,17 +645,23 @@ def render_relay_brief(
     starting_digest: str,
     incumbent_digest: str,
     final_limit: int,
+    requested_limit: int | None = None,
 ) -> str:
     """Markdown guidance explaining the current intra-generation relay stage to the evolver."""
 
     task_list = "、".join(f"`{task.id}`" for task in stage_tasks)
+    cap_note = (
+        f"（已按符号秩 Bonferroni 检验力上限从配置的 {requested_limit} 自动收紧至 {final_limit}，避免落入 c=0 悬崖）"
+        if requested_limit is not None and requested_limit > final_limit
+        else ""
+    )
     lines = [
         f"## 代内小批接力进化（第 {generation} 代 · 阶段 {stage}/{total_stages}）",
         "",
         f"本代启用了 **{total_stages} 阶段小批接力筛选 + 全量终审**。",
         f"- **本阶段评测子批（{len(stage_tasks)} 个分层任务，每任务 1 重复）**：{task_list}。",
-        f"- **终审晋级名额**：全部 {total_stages} 个接力阶段结束后，宿主从各阶段优胜候选中选出最好的 {final_limit} 个，"
-        "与本代在任版本在**全部训练任务**上做干净的正式配对门控。",
+        f"- **终审晋级名额**：全部 {total_stages} 个接力阶段结束后，宿主从各阶段优胜候选中选出最好的 {final_limit} 个"
+        f"{cap_note}，与本代在任版本在**全部训练任务**上做干净的正式配对门控。",
     ]
     if starting_digest != incumbent_digest:
         lines += [
@@ -593,8 +718,10 @@ def render_relay_brief(
 
 __all__ = [
     "MIN_STAGE_MINUTES",
+    "SEVERE_SLOW_RUNTIME_SECONDS",
     "effective_relay_batch",
     "effective_relay_candidates",
+    "effective_relay_finalists",
     "effective_relay_stages",
     "pick_stage_leader",
     "rank_stage_candidates",

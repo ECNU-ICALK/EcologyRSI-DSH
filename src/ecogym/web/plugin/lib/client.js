@@ -226,17 +226,45 @@ textarea.eg-input{resize:vertical;min-height:72px;line-height:1.5}
 .eg-chart .cand line{stroke:var(--dsw-alias-label-tertiary);stroke-width:1.6}
 .eg-chart .cand circle{fill:var(--dsw-alias-bg-base);stroke:var(--dsw-alias-label-secondary);stroke-width:2}
 .eg-chart .cand[data-side=above] line,.eg-chart .cand[data-side=above] circle{stroke:var(--dsw-alias-state-success-primary)}
+.eg-chart .cand[data-side=promising] line,.eg-chart .cand[data-side=promising] circle{stroke:var(--dsw-alias-state-warn-primary)}
 .eg-chart .cand[data-side=below] line,.eg-chart .cand[data-side=below] circle{stroke:var(--dsw-alias-state-error-primary)}
 .eg-chart .cand[data-adopted=true] circle{fill:var(--dsw-alias-state-success-primary)}
-.eg-chart .cand:hover circle{stroke-width:3}
+.eg-chart .cand[data-relay=true]{opacity:.78}
+.eg-chart .cand[data-relay=true] line{stroke-dasharray:2 2;stroke-width:1.2}
+.eg-chart .cand:hover circle,.eg-chart .cand:hover rect{stroke-width:3}
 .eg-chart .cand text{fill:var(--dsw-alias-label-secondary);font-size:11px}
+.eg-chart .cand text.delta{font-size:10px;fill:var(--dsw-alias-label-tertiary)}
+.eg-chart .cand[data-side=above] text.delta{fill:var(--dsw-alias-state-success-primary)}
+.eg-chart .cand[data-side=promising] text.delta{fill:var(--dsw-alias-state-warn-primary);font-weight:500}
+.eg-chart .cand[data-side=below] text.delta{fill:var(--dsw-alias-state-error-primary)}
 .eg-chart .cand[data-live=true]{opacity:.85}
 .eg-chart .cand[data-live=true] line{stroke-dasharray:3 3}
 .eg-chart .cand[data-live=true] circle{stroke-dasharray:3 2}
+.eg-chart .frontier{fill:none;stroke:var(--dsw-alias-state-business-primary);stroke-width:1.8;stroke-dasharray:5 3;opacity:.85}
+.eg-chart .base-link{fill:none;stroke:var(--dsw-alias-state-business-primary);stroke-width:1.3;stroke-dasharray:3 3;opacity:.55}
+.eg-chart .relay-link{fill:none;stroke:var(--dsw-alias-label-tertiary);stroke-width:1.2;stroke-dasharray:2 3;opacity:.7}
+.eg-chart .gate-band{stroke:var(--dsw-alias-state-success-primary);stroke-width:1;stroke-dasharray:3 4;opacity:.55}
+.eg-chart .inc-round{fill:var(--dsw-alias-bg-base);stroke:var(--dsw-alias-label-primary);stroke-width:1.6}
+.eg-chart .clip-mark{fill:var(--dsw-alias-label-tertiary);font-size:10px}
+.eg-chart .ep-dot{cursor:pointer}
+.eg-chart .ep-dot:hover{stroke-width:2.6;opacity:1}
+.eg-chart .ep-stem{stroke:var(--dsw-alias-border-l3);stroke-width:1.4}
+.eg-chart .ep-mean{stroke-width:2.4;stroke-linecap:round}
+.eg-chart .ep-inc-line{fill:none;stroke:var(--dsw-alias-label-primary);stroke-width:2.2}
+.eg-chart .ep-best-line{fill:none;stroke:var(--dsw-alias-state-business-primary);stroke-width:1.8;stroke-dasharray:5 3}
 .eg-chart .live-link{fill:none;stroke:var(--dsw-alias-state-business-primary);stroke-width:2;stroke-dasharray:4 4;opacity:.8}
 .eg-chart .live-link[data-side=above]{stroke:var(--dsw-alias-state-success-primary)}
 .eg-chart .live-link[data-side=below]{stroke:var(--dsw-alias-state-error-primary)}
 .eg-chart .trunk[data-live=true]{stroke-dasharray:5 4;opacity:.75}
+.eg-kpi-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:8px;margin-bottom:12px}
+.eg-kpi{background:var(--eg-fill);border-radius:10px;padding:8px 11px;min-width:0}
+.eg-kpi-label{font-size:11.5px;color:var(--dsw-alias-label-tertiary)}
+.eg-kpi-val{font-size:14px;font-weight:600;line-height:20px;font-variant-numeric:tabular-nums;margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.eg-kpi-sub{font-size:11.5px;color:var(--dsw-alias-label-secondary);margin-top:1px;overflow-wrap:anywhere}
+.eg-chart-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:10px}
+.eg-diag{margin-top:10px;display:flex;flex-direction:column;gap:6px}
+.eg-diag .eg-alert{margin-top:0;padding:8px 12px;font-size:12.5px}
+.eg-heat-block{outline:1.5px solid var(--dsw-alias-state-warn-primary);outline-offset:-2px;border-radius:4px}
 .eg-live-scores{margin-top:12px;padding-top:10px;border-top:.5px solid var(--dsw-alias-border-l2)}
 .eg-live-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;font-size:12.5px;margin-top:6px}
 .eg-score[data-live=true]{color:var(--dsw-alias-state-business-primary);border:.5px dashed var(--dsw-alias-state-business-primary);background:transparent}
@@ -2723,8 +2751,133 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h("p", { className: "eg-read" }, h("b", null, "怎么读成绩　"), read))));
     }
 
-    const S = { width: 960, height: 290, left: 54, right: 184, top: 26, bottom: 46 };
+    const S = { width: 960, height: 312, left: 56, right: 192, top: 30, bottom: 52 };
     const REFERENCE_NAMES = { expert: "专家模型", recipe_seed: "recipe 种子" };
+
+    /** Exact Wilcoxon signed-rank critical rank-sum (mirrors ecogym.evaluation.suite.signed_rank_critical). */
+    function signedRankCritical(n, tail) {
+      if (!Number.isInteger(n) || n < 1 || n > 24 || !isNum(tail) || tail <= 0) return -1;
+      const total = (n * (n + 1)) / 2;
+      const counts = new Array(total + 1).fill(0);
+      counts[0] = 1;
+      for (let rank = 1; rank <= n; rank += 1) {
+        for (let s = total; s >= rank; s -= 1) counts[s] += counts[s - rank];
+      }
+      const denom = 2 ** n;
+      let cum = 0;
+      let crit = -1;
+      for (let s = 0; s <= total; s += 1) {
+        cum += counts[s];
+        if (cum / denom <= tail * (1 + 1e-9)) crit = s;
+        else break;
+      }
+      return crit;
+    }
+
+    /** Power-preserving cap on relay finalists promoted into the full-suite gate (mirrors ecogym.evolution.relay.effective_relay_finalists). */
+    function effectiveRelayFinalists(requested, { tasks, test, confidence = 0.95, criticalTable = null } = {}) {
+      const req = Math.max(1, Math.trunc(Number(requested) || 1));
+      const n = Math.trunc(Number(tasks) || 0);
+      const conf = Number(confidence);
+      if (req <= 1 || test !== "signed_rank" || n < 3 || !isNum(conf) || !(conf > 0 && conf < 1)) return req;
+      const critOf = (k) => {
+        const mapped = criticalTable?.[String(k)];
+        return Number.isInteger(mapped) ? mapped : signedRankCritical(n, (1 - conf) / (2 * k));
+      };
+      const cBest = critOf(1);
+      if (cBest < 0) return req; // compare_suite falls back to tasks_t whenever even k=1 cannot run signed_rank
+      if (cBest === 0) return 1;
+      const targetC = cBest >= 2 ? 2 : 1;
+      for (let k = req; k >= 1; k -= 1) {
+        if (critOf(k) >= targetC) return k;
+      }
+      return 1;
+    }
+
+    /** Visual classification of a compared candidate: highlights promising near-misses separately from flat noise. */
+    function classifyCandidate(point, minDelta = 0.005) {
+      if (!point) return "noise";
+      if (point.side === "above" || point.side === "below") return point.side;
+      const decision = point.decision;
+      if (point.provisional || point.relayOnly || !decision || decision.reason !== "interval_crosses_zero") return "noise";
+      const { better, total } = tasksBetter(decision);
+      const floor = isNum(minDelta) ? minDelta : 0;
+      if (isNum(decision.delta) && decision.delta > floor && total > 0 && better > total / 2) return "promising";
+      return "noise";
+    }
+
+    const isJudgeTimeout = (entry) => entry?.score_status === "timeout" || entry?.score_status === "fit_timeout";
+    const isJudgeAnomaly = (entry) => HOST_SENSITIVE_SCORES.includes(entry?.score_status);
+
+    /** Extract deterministic template replay stats for one arm in round.template_attribution. */
+    function templateScoreOf(round, armKey) {
+      const taskMap = round?.template_attribution?.arms?.[armKey]?.tasks;
+      if (!taskMap || typeof taskMap !== "object") return null;
+      const entries = Object.values(taskMap);
+      if (!entries.length) return null;
+      const okScores = [];
+      let timeoutCount = 0;
+      for (const row of entries) {
+        const tpl = row?.template;
+        if (!tpl) continue;
+        if (tpl.status === "ok" && isNum(tpl.score)) okScores.push(tpl.score);
+        else if (tpl.status === "timeout" || tpl.status === "fit_timeout") timeoutCount += 1;
+      }
+      return {
+        mean: okScores.length ? mean(okScores) : null,
+        okCount: okScores.length,
+        timeoutCount,
+        totalCount: entries.length,
+      };
+    }
+
+    /** Deduplicated episode list for one round (relay stages + final round, or live entries before commit). */
+    function roundEpisodeList(round, liveInfo) {
+      const seen = new Set();
+      const list = [];
+      const push = (entry, relayStage = null) => {
+        if (!entry) return;
+        const ep = entry.episode;
+        if (ep && seen.has(ep)) return;
+        if (ep) seen.add(ep);
+        const usable = SCORED.includes(entry.status) && scoreUsable(entry) && isNum(entry.score);
+        const sourceKind = (entry.fast_track || entry.scored_start === true) ? "template"
+          : entry.scored_start === false ? "own" : "unknown";
+        list.push({
+          ...entry,
+          generation: round.generation,
+          relay_stage: entry.relay_stage ?? relayStage,
+          usable,
+          judgeTimeout: isJudgeTimeout(entry),
+          judgeAnomaly: isJudgeAnomaly(entry),
+          sourceKind,
+        });
+      };
+      for (const st of round.relay_stages || []) {
+        for (const entry of st.episodes || []) push(entry, st.stage);
+      }
+      if ((round.episodes || []).length) {
+        for (const entry of round.episodes) push(entry, null);
+      } else if (!round.finished && liveInfo && liveInfo.generation === round.generation) {
+        for (const entry of liveInfo.entries || []) push(entry, entry.relay_stage ?? null);
+      }
+      return list;
+    }
+
+    /** Compute best built-in reference method on the suite (or on one task when taskId is given). */
+    function bestReference(view, taskId = null) {
+      const tasks = taskId ? [taskId] : (view.suite?.train || []);
+      let reference = null;
+      const names = new Set(tasks.flatMap((task) => Object.keys(view.task_references?.[task] || {})));
+      for (const name of names) {
+        if (name === "naive") continue;
+        const values = tasks.map((task) => view.task_references?.[task]?.[name]);
+        if (values.length && values.every(isNum) && (!reference || mean(values) > reference.value)) {
+          reference = { name, value: mean(values) };
+        }
+      }
+      return reference;
+    }
 
     function relayStagePoints(round, baseLevel) {
       const stages = round.relay_stages || [];
@@ -2742,24 +2895,50 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
               name: row.name,
               label: row.label || `g${round.generation}${row.name}`,
               digest: row.digest,
+              base: meta.base || null,
               summary: row.summary || meta.summary || "",
               stage: st.stage,
+              stages: new Set([st.stage]),
               advanced: Boolean(st.leader?.advanced && st.leader?.name === row.name),
               byTask: new Map(),
-              meanScore: row.mean_score,
+              byTaskCand: new Map(),
+              byTaskInc: new Map(),
+              fallbackDeltas: [],
+              meanScores: [],
             };
             byDigest.set(key, rec);
-          } else if (st.leader?.advanced && st.leader?.name === row.name) {
-            rec.advanced = true;
+          } else {
+            rec.stages.add(st.stage);
+            if (st.leader?.advanced && st.leader?.name === row.name) rec.advanced = true;
           }
+          rec.fallbackDeltas.push(row.mean_delta);
+          if (isNum(row.mean_score)) rec.meanScores.push(row.mean_score);
           for (const td of row.task_deltas || []) {
-            if (td?.task && isNum(td.delta)) rec.byTask.set(td.task, td.delta);
+            if (!td?.task) continue;
+            if (isNum(td.delta)) {
+              if (!rec.byTask.has(td.task)) rec.byTask.set(td.task, []);
+              rec.byTask.get(td.task).push(td.delta);
+            }
+            if (isNum(td.candidate)) {
+              if (!rec.byTaskCand.has(td.task)) rec.byTaskCand.set(td.task, []);
+              rec.byTaskCand.get(td.task).push(td.candidate);
+            }
+            if (isNum(td.incumbent)) {
+              if (!rec.byTaskInc.has(td.task)) rec.byTaskInc.set(td.task, []);
+              rec.byTaskInc.get(td.task).push(td.incumbent);
+            }
           }
         }
       }
       return [...byDigest.values()].map((rec) => {
-        const deltas = [...rec.byTask.values()];
-        const delta = deltas.length ? mean(deltas) : 0;
+        const taskEntries = [...rec.byTask.entries()].map(([task, vals]) => ({
+          task,
+          delta: mean(vals),
+          candidate: rec.byTaskCand.has(task) ? mean(rec.byTaskCand.get(task)) : null,
+          incumbent: rec.byTaskInc.has(task) ? mean(rec.byTaskInc.get(task)) : null,
+        }));
+        const deltas = taskEntries.map((item) => item.delta);
+        const delta = deltas.length ? mean(deltas) : (rec.fallbackDeltas.length ? mean(rec.fallbackDeltas) : 0);
         let interval = [delta, delta];
         if (deltas.length >= 3) {
           const variance = deltas.reduce((s, d) => s + (d - delta) ** 2, 0) / (deltas.length - 1);
@@ -2771,15 +2950,18 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         const side = deltas.length >= 2 && interval[0] > 0 ? "above"
           : deltas.length >= 2 && interval[1] < 0 ? "below" : "noise";
         const stageTaskSet = new Set(stages.filter((st) => (st.ranking || []).some((r) => (r.digest || r.name) === (rec.digest || rec.name))).flatMap((st) => st.tasks || []));
+        const meanScore = rec.meanScores.length ? mean(rec.meanScores) : null;
         return {
           round,
-          candidate: { name: rec.name, digest: rec.digest, summary: rec.summary, status: round.finished ? "not_adopted" : "proposed" },
-          decision: { delta, interval, reason: "relay_screening" },
+          candidate: { name: rec.name, digest: rec.digest, base: rec.base, summary: rec.summary, status: round.finished ? "not_adopted" : "proposed" },
+          decision: { delta, interval, reason: "relay_screening", tasks: taskEntries },
           side,
           before: baseLevel,
-          after: isNum(rec.meanScore) ? rec.meanScore : baseLevel + delta,
+          after: isNum(meanScore) ? meanScore : baseLevel + delta,
           provisional: !round.finished,
+          relayOnly: true,
           relayStage: rec.stage,
+          relayStages: [...rec.stages].sort((a, b) => a - b),
           relayAdvanced: rec.advanced,
           live: {
             paired: deltas.length,
@@ -2791,14 +2973,434 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       });
     }
 
-    /**
-     * The run's score over its generations: a flat line for the incumbent (a step up is an adoption), a dot per
-     * candidate with the interval of its gain drawn around the line, the earlier runs that evolved the starting
-     * version (dashed) and the host's best built-in method (dotted).
-     */
-    function ScoreChart({ view, catalog, onPick, liveInfo }) {
+    /** Unified run-level analytics & bottleneck diagnostics for KPI strip, charts, and diagnosis callouts. */
+    function evolutionAnalytics(view, catalog, liveInfo) {
       const rounds = lastAttempts(view);
       const tasks = view.suite?.train || [];
+      const minDelta = isNum(view.gates?.min_delta) ? view.gates.min_delta : 0.005;
+      const confidence = isNum(view.gates?.confidence) ? view.gates.confidence : 0.95;
+      const isSignedRank = view.gates?.test === "signed_rank";
+      const compared = comparisons(view);
+      const byGenCompared = new Map();
+      for (const item of compared) {
+        if (!byGenCompared.has(item.round.generation)) byGenCompared.set(item.round.generation, []);
+        byGenCompared.get(item.round.generation).push(item);
+      }
+      const activeRelayStages = relayCount(view.config);
+      const requestedK = Math.max(1, Number(view.config?.candidates) || 1);
+      const plannedFinalK = activeRelayStages > 1
+        ? effectiveRelayFinalists(requestedK, { tasks: tasks.length, test: view.gates?.test, confidence })
+        : requestedK;
+      const roundActualK = (round) => {
+        const genItems = byGenCompared.get(round.generation) || [];
+        if (!genItems.length) return 0;
+        const planned = (round.plan?.candidates || []).length;
+        const nonRejected = (round.candidates || []).filter((c) => c && c.status !== "rejected").length;
+        return Math.max(genItems.length, planned, nonRejected);
+      };
+      const maxComparedInRound = Math.max(0, ...rounds.map((r) => roundActualK(r)));
+      const effectiveK = maxComparedInRound || plannedFinalK;
+      const srCrit1 = isSignedRank && tasks.length >= 3 ? signedRankCritical(tasks.length, (1 - confidence) / 2) : null;
+      const srTail = (1 - confidence) / (2 * effectiveK);
+      const srCritical = isSignedRank && tasks.length >= 3 && srCrit1 !== null && srCrit1 >= 0
+        ? signedRankCritical(tasks.length, srTail)
+        : null;
+
+      const level = versionLevels(view);
+      const seedLevel = level(view.seed?.digest);
+      const currentLevel = level(view.incumbent);
+      const allEpisodes = [];
+      const incByDigestRounds = new Map();
+      const incByDigestTaskRounds = new Map();
+      const hasCompletedRelay = rounds.some((r) => r.finished && (r.relay_stages || []).some((st) => (st.ranking || []).length > 0));
+      const hasFinalEpisodes = rounds.some((r) => r.generation > 0 && (r.episodes || []).some((e) => SCORED.includes(e.status) && scoreUsable(e) && isNum(e.score)));
+      const templateProgression = [];
+      let seedTemplate = null;
+      let bestTemplate = null;
+
+      for (const round of rounds) {
+        const eps = roundEpisodeList(round, liveInfo);
+        allEpisodes.push(...eps);
+        const genItems = byGenCompared.get(round.generation) || [];
+        const ownIncMean = versionMean(round, round.incumbent);
+        const roundIncMean = isNum(ownIncMean)
+          ? ownIncMean
+          : (genItems.length && isNum(genItems[0].before) ? genItems[0].before : null);
+        if (isNum(roundIncMean) && round.incumbent) {
+          if (!incByDigestRounds.has(round.incumbent)) incByDigestRounds.set(round.incumbent, []);
+          incByDigestRounds.get(round.incumbent).push({ generation: round.generation, mean: roundIncMean });
+        }
+        if (round.incumbent) {
+          const byTask = groupScoresByTask(round.episodes || [], (entry) => entry.role === "incumbent" && entry.harness === round.incumbent);
+          if (byTask.size) {
+            if (!incByDigestTaskRounds.has(round.incumbent)) incByDigestTaskRounds.set(round.incumbent, new Map());
+            const taskHist = incByDigestTaskRounds.get(round.incumbent);
+            for (const [tid, vals] of byTask.entries()) {
+              if (!taskHist.has(tid)) taskHist.set(tid, []);
+              taskHist.get(tid).push({ generation: round.generation, mean: mean(vals) });
+            }
+          }
+        }
+        const incTpl = templateScoreOf(round, "incumbent");
+        if (incTpl && isNum(incTpl.mean) && seedTemplate === null && round.incumbent === view.seed?.digest) {
+          seedTemplate = incTpl.mean;
+        }
+        if (round.generation > 0 && round.template_attribution?.arms) {
+          let roundBestTpl = null;
+          for (const [armKey, armObj] of Object.entries(round.template_attribution.arms)) {
+            if (armKey === "incumbent" || !armObj) continue;
+            const st = templateScoreOf(round, armKey);
+            if (!st || !isNum(st.mean)) continue;
+            const completeEnough = st.okCount >= Math.max(1, Math.ceil(st.totalCount * 0.75));
+            if (!completeEnough) continue;
+            if (!roundBestTpl || st.mean > roundBestTpl.mean) {
+              roundBestTpl = { generation: round.generation, name: armKey, label: `g${round.generation}${armKey}`, ...st };
+            }
+          }
+          if (roundBestTpl) {
+            templateProgression.push({ ...roundBestTpl, incMean: incTpl?.mean ?? null });
+            if (!bestTemplate || roundBestTpl.mean > bestTemplate.mean) bestTemplate = roundBestTpl;
+          }
+        }
+      }
+
+      const usableEps = allEpisodes.filter((e) => e.usable);
+      const agentEps = allEpisodes.filter((e) => !e.fast_track);
+      const fastEps = allEpisodes.filter((e) => e.fast_track);
+      const timeoutCount = agentEps.filter((e) => e.status === "timeout").length;
+      const judgeTimeoutEps = agentEps.filter((e) => e.judgeTimeout);
+      const judgeTimeoutCount = judgeTimeoutEps.length;
+      const judgeTimeoutByCand = new Map();
+      for (const ep of judgeTimeoutEps) {
+        const who = ep.role === "candidate" ? `g${ep.generation}${ep.candidate || "?"}` : `g${ep.generation}在任`;
+        judgeTimeoutByCand.set(who, (judgeTimeoutByCand.get(who) || 0) + 1);
+      }
+      const failCount = agentEps.filter((e) => !SCORED.includes(e.status) && e.status !== "running" && e.status !== "pruned").length;
+      const templateCount = usableEps.filter((e) => e.sourceKind === "template").length;
+      const ownCount = usableEps.filter((e) => e.sourceKind === "own").length;
+      const knownSourceCount = templateCount + ownCount;
+
+      // Within-task replicate spread: measures stochastic noise floor of normal episodes (excluding judge timeouts/crashes)
+      const repBuckets = new Map();
+      for (const ep of usableEps) {
+        if (ep.fast_track || ep.judgeAnomaly) continue;
+        const key = `${ep.generation}|${ep.relay_stage ?? ""}|${ep.role}|${ep.candidate ?? ""}|${ep.task}`;
+        if (!repBuckets.has(key)) repBuckets.set(key, []);
+        repBuckets.get(key).push(ep);
+      }
+      const spreads = [];
+      let mixedSourcePairs = 0;
+      for (const bucket of repBuckets.values()) {
+        if (bucket.length < 2) continue;
+        const vals = bucket.map((e) => e.score);
+        spreads.push(Math.max(...vals) - Math.min(...vals));
+        const kinds = new Set(bucket.map((e) => e.sourceKind).filter((k) => k !== "unknown"));
+        if (kinds.size >= 2) mixedSourcePairs += 1;
+      }
+      const meanSpread = spreads.length ? mean(spreads) : null;
+      const maxSpread = spreads.length ? Math.max(...spreads) : null;
+
+      // Generation frontier (best compared candidate per generation)
+      const frontier = [];
+      for (const round of rounds) {
+        if (round.generation === 0) continue;
+        const genItems = (byGenCompared.get(round.generation) || []).filter((item) => {
+          const reason = String(item.decision?.reason || "");
+          return !reason.startsWith("missing_tasks:") && reason !== "pruned_after_replicate_0";
+        });
+        const pool = genItems.length ? genItems : (byGenCompared.get(round.generation) || []);
+        if (!pool.length) continue;
+        const best = pool.reduce((top, cur) => (cur.decision.delta > top.decision.delta ? cur : top));
+        const { better, total } = tasksBetter(best.decision);
+        const taskList = (best.decision.tasks || []).filter((t) => isNum(t.delta));
+        const worst = taskList.length ? taskList.reduce((w, t) => (t.delta < w.delta ? t : w)) : null;
+        frontier.push({
+          generation: round.generation,
+          label: `g${round.generation}${best.candidate.name}`,
+          candidate: best.candidate.name,
+          delta: best.decision.delta,
+          after: best.after,
+          before: best.before,
+          better,
+          total,
+          worstTask: worst,
+          reason: best.decision.reason,
+          visualSide: classifyCandidate(best, minDelta),
+          adopted: best.candidate.status === "adopted",
+        });
+      }
+      const overallBest = frontier.length
+        ? frontier.reduce((top, cur) => ((isNum(cur.after) ? cur.after : -Infinity) > (isNum(top.after) ? top.after : -Infinity) ? cur : top))
+        : null;
+
+      // Relay-stage frontier fallback (used when no final-gate candidate has settled yet, e.g. paused/in-progress relay run)
+      const relayFrontier = [];
+      for (const round of rounds) {
+        if (round.generation === 0) continue;
+        const ownLvl = level(round.incumbent);
+        const baseLvl = isNum(ownLvl)
+          ? ownLvl
+          : (liveInfo && isNum(liveInfo.provisionalIncumbent) ? liveInfo.provisionalIncumbent : null);
+        const fallbackBase = isNum(baseLvl) ? baseLvl : (isNum(currentLevel) ? currentLevel : (isNum(seedLevel) ? seedLevel : 0));
+        const rPts = relayStagePoints(round, fallbackBase);
+        if (!rPts.length) continue;
+        const best = rPts.reduce((top, cur) => (cur.decision.delta > top.decision.delta ? cur : top));
+        const projected = isNum(baseLvl) ? baseLvl + best.decision.delta : best.after;
+        relayFrontier.push({
+          generation: round.generation,
+          label: `g${round.generation}${best.candidate.name}`,
+          candidate: best.candidate.name,
+          delta: best.decision.delta,
+          after: projected,
+          rawMean: best.after,
+          before: fallbackBase,
+          better: best.live?.better ?? 0,
+          total: best.live?.paired ?? (best.live?.totalTasks || 0),
+          relayStage: best.relayStage,
+          relayStages: best.relayStages || [best.relayStage],
+          relayAdvanced: Boolean(best.relayAdvanced),
+          finished: Boolean(round.finished),
+          outcome: round.outcome || null,
+          relayOnly: true,
+        });
+      }
+      const overallRelayBest = relayFrontier.length
+        ? relayFrontier.reduce((top, cur) => ((isNum(cur.after) ? cur.after : -Infinity) > (isNum(top.after) ? top.after : -Infinity) ? cur : top))
+        : null;
+
+      // Live provisional frontier (matches ScoreChart livePts precedence when final-gate or non-relay episodes are running)
+      let overallLiveBest = null;
+      if (liveInfo && liveInfo.generation > 0 && liveInfo.candidates && liveInfo.candidates.size) {
+        const liveRound = rounds.find((r) => r.generation === liveInfo.generation && !r.finished) || liveInfo.round;
+        if (liveRound && !(byGenCompared.get(liveRound.generation) || []).length) {
+          const ownLvl = level(liveRound.incumbent);
+          const baseLvl = isNum(ownLvl)
+            ? ownLvl
+            : (isNum(liveInfo.provisionalIncumbent) ? liveInfo.provisionalIncumbent
+              : (isNum(currentLevel) ? currentLevel : (isNum(seedLevel) ? seedLevel : 0)));
+          const seenRelay = new Set(
+            relayStagePoints(liveRound, baseLvl).flatMap((pt) => [pt.candidate.name, pt.candidate.digest].filter(Boolean)),
+          );
+          const inFinalGate = Boolean(liveRound.plan);
+          const liveCands = [...liveInfo.candidates.values()].filter((item) => item && !item.candidate?.carried_leader
+            && (inFinalGate || (!seenRelay.has(item.candidate?.name) && !seenRelay.has(item.candidate?.digest)))
+            && (isNum(item.delta) || isNum(item.after)));
+          if (liveCands.length) {
+            const bestLive = liveCands.reduce((top, cur) => {
+              const td = isNum(top.delta) ? top.delta : (top.after - baseLvl);
+              const cd = isNum(cur.delta) ? cur.delta : (cur.after - baseLvl);
+              return cd > td ? cur : top;
+            });
+            const delta = isNum(bestLive.delta) ? bestLive.delta : (bestLive.after - baseLvl);
+            overallLiveBest = {
+              generation: liveRound.generation,
+              label: `g${liveRound.generation}${bestLive.candidate.name}`,
+              candidate: bestLive.candidate.name,
+              delta,
+              after: isNum(baseLvl) ? baseLvl + delta : bestLive.after,
+              before: baseLvl,
+              better: bestLive.better ?? 0,
+              paired: bestLive.paired ?? 0,
+              total: bestLive.paired ?? (bestLive.totalTasks || 0),
+              totalTasks: bestLive.totalTasks || tasks.length || 0,
+              finalGate: inFinalGate,
+              provisional: true,
+            };
+          }
+        }
+      }
+
+      // Actionable bottleneck diagnostics
+      const diagnostics = [];
+      const nearMisses = compared.filter((item) => classifyCandidate(item, minDelta) === "promising");
+      if (nearMisses.length) {
+        const cliffMisses = isSignedRank && tasks.length >= 3 && srCrit1 !== null && srCrit1 >= 0
+          ? nearMisses.filter((item) => {
+            if (item.decision?.basis && item.decision.basis !== "tasks_signed_rank") return false;
+            const roundK = roundActualK(item.round) || effectiveK;
+            return signedRankCritical(tasks.length, (1 - confidence) / (2 * roundK)) === 0;
+          })
+          : [];
+        const focusPool = cliffMisses.length ? cliffMisses : nearMisses;
+        const top = focusPool.reduce((a, b) => (b.decision.delta > a.decision.delta ? b : a));
+        const { better, total } = tasksBetter(top.decision);
+        const negTasks = (top.decision.tasks || []).filter((t) => isNum(t.delta) && t.delta <= 0).sort((a, b) => a.delta - b.delta);
+        const worstDesc = negTasks.length
+          ? `最差任务 ${taskName(catalog, negTasks[0].task)} ${signed(negTasks[0].delta, 3)}${negTasks.length > 1 ? `（共 ${negTasks.length} 个任务 ≤ 0）` : ""}`
+          : `区间下限 ${signed(top.decision.interval[0], 3)}`;
+        if (cliffMisses.length) {
+          const cliffK = Math.max(...cliffMisses.map((item) => roundActualK(item.round) || effectiveK));
+          const safeCap = effectiveRelayFinalists(cliffK, { tasks: tasks.length, test: view.gates?.test, confidence });
+          const advice = activeRelayStages > 1
+            ? (plannedFinalK < cliffK
+              ? `当前虽已开启 ${activeRelayStages} 阶段接力快筛，但历史代次实际终审候选数为 ${cliffK}，导致晋级候选同场终审并触发 c = 0 悬崖；现行接力逻辑会自动把后续代次终审上限收敛至 ${plannedFinalK} 个（新建运行时建议将「每代终审候选数」设为 1–${plannedFinalK} 个，保留接力多候选探索）。`
+              : `当前虽已开启 ${activeRelayStages} 阶段接力快筛，但 ${tasks.length} 个训练任务在终审 ${cliffK} 个候选时仍处于 c = 0（需全任务为正）；可增加训练任务数或保持每代终审 1 个候选。`)
+            : `建议将「每代终审候选数」降为 1–${Math.max(1, safeCap)} 个，并开启「2 阶段接力快筛」保持多候选探索。`;
+          diagnostics.push({
+            tone: "warning",
+            kind: "bonferroni_cliff",
+            title: "门控过严（Bonferroni 悬崖，c = 0）",
+            detail: `已有代次以 ${cliffK} 个终审候选在 ${tasks.length} 个训练任务上将符号秩门槛收紧为「${tasks.length}/${tasks.length} 全部为正」，任意 1 个任务的微弱波动就会否决采纳。`
+              + `已有 ${cliffMisses.length} 个候选平均增益超过门槛（最高 g${top.round.generation}${top.candidate.name} ${signed(top.decision.delta, 3)}，${better}/${total} 任务更好，${worstDesc}）却未采纳。`
+              + advice,
+          });
+        } else {
+          diagnostics.push({
+            tone: "info",
+            kind: "single_task_drag",
+            title: "高分候选被个别任务拖累",
+            detail: `有 ${nearMisses.length} 个候选平均增益超过门槛 ${signed(minDelta, 3)} 且过半任务更好（最高 g${top.round.generation}${top.candidate.name} ${signed(top.decision.delta, 3)}，${better}/${total} 更好），`
+              + `但因 ${worstDesc} 导致置信区间跨零；点上方「逐任务热图」可定位具体瓶颈隔间。`,
+          });
+        }
+      }
+
+      if (judgeTimeoutCount > 0) {
+        const whoText = [...judgeTimeoutByCand.entries()].map(([who, cnt]) => `${who} ×${cnt}`).join("、");
+        diagnostics.push({
+          tone: "warning",
+          kind: "judge_timeout",
+          title: "隐藏期裁判评分出现超时扣分",
+          detail: `共有 ${judgeTimeoutCount} 个回合在隐藏期程序评分阶段超时（${whoText}），裁判给出极低惩罚分并把纵轴大幅下拉、掩盖正常候选走势；`
+            + "可切换上方「聚焦均值」或「回合轨迹 → 排除裁判超时」看清主趋势，并检查对应模板是否存在 O(T²) 逐时刻重算或慢拟合。",
+        });
+      }
+
+      if (spreads.length >= 2 && isNum(meanSpread) && meanSpread >= Math.max(0.015, minDelta * 3) && (view.adoptions || []).length === 0) {
+        diagnostics.push({
+          tone: "warning",
+          kind: "replicate_noise",
+          title: "同任务重复回合波动过大",
+          detail: `同版本在同一任务上的重复回合平均极差达 ${plain(meanSpread, 3)}（最大 ${plain(maxSpread, 3)}，共 ${spreads.length} 组`
+            + `${mixedSourcePairs ? `，其中 ${mixedSourcePairs} 组一边用模板一边用自写代码` : ""}），`
+            + `已达到采纳门槛 ${plain(minDelta, 3)} 的 ${(meanSpread / Math.max(minDelta, 1e-4)).toFixed(1)} 倍；回合随机噪声容易把真实提升拖成「区间跨零」。点「回合轨迹」可查看离散回合。`,
+        });
+      }
+
+      const smallConsistent = compared.filter((item) => item.decision.reason === "below_practical_delta"
+        && (item.side === "above" || (tasksBetter(item.decision).total > 0 && tasksBetter(item.decision).better >= tasksBetter(item.decision).total - 1 && item.decision.delta > 0)));
+      if (smallConsistent.length && (view.adoptions || []).length === 0) {
+        const bestSmall = smallConsistent.reduce((a, b) => (b.decision.delta > a.decision.delta ? b : a));
+        const tmplShare = knownSourceCount >= 4 ? templateCount / knownSourceCount : null;
+        diagnostics.push({
+          tone: "info",
+          kind: "plateau",
+          title: "小幅稳定改进未过实用门槛",
+          detail: `有 ${smallConsistent.length} 个候选在绝大多数任务上稳定优于在任（最高 g${bestSmall.round.generation}${bestSmall.candidate.name} ${signed(bestSmall.decision.delta, 4)}），但低于实用门槛 ${signed(minDelta, 3)}`
+            + `${isNum(tmplShare) && tmplShare >= 0.8 ? `；且 ${Math.round(tmplShare * 100)}% 回合沿用起始模板，已接近当前模板结构平台期` : ""}。`,
+        });
+      }
+
+      if (agentEps.length >= 4 && (timeoutCount + failCount) / agentEps.length >= 0.25) {
+        diagnostics.push({
+          tone: "warning",
+          kind: "timeout_rate",
+          title: "超时 / 故障回合比例偏高",
+          detail: `${agentEps.length} 个智能体回合中有 ${timeoutCount} 个到时结束、${failCount} 个故障（合计 ${Math.round(((timeoutCount + failCount) / agentEps.length) * 100)}%），`
+            + "会放大单任务噪声并拖慢收敛；建议提高单回合分钟数或降低并发。",
+        });
+      }
+
+      let maxDrift = 0;
+      let driftDigest = null;
+      let driftSeries = null;
+      for (const [dig, series] of incByDigestRounds.entries()) {
+        if (series.length < 2) continue;
+        const vals = series.map((item) => item.mean);
+        const span = Math.max(...vals) - Math.min(...vals);
+        if (span > maxDrift) {
+          maxDrift = span;
+          driftDigest = dig;
+          driftSeries = series;
+        }
+      }
+      let maxTaskDrift = 0;
+      let taskDriftInfo = null;
+      for (const [dig, taskHist] of incByDigestTaskRounds.entries()) {
+        for (const [tid, series] of taskHist.entries()) {
+          if (series.length < 2) continue;
+          const vals = series.map((item) => item.mean);
+          const span = Math.max(...vals) - Math.min(...vals);
+          if (span > maxTaskDrift) {
+            maxTaskDrift = span;
+            taskDriftInfo = { digest: dig, task: tid, span, series };
+          }
+        }
+      }
+      if (maxDrift >= 0.02 && driftSeries) {
+        diagnostics.push({
+          tone: "info",
+          kind: "incumbent_drift",
+          title: "同一在任版本跨代实测波动明显",
+          detail: `在任版本 ${versionAlias(view, driftDigest)} 在不同代的实测均分跨度达 ${plain(maxDrift, 3)}（${driftSeries.map((s) => `第${s.generation}代 ${signed(s.mean, 3)}`).join(" → ")}）；`
+            + "「按代进展」图已用菱形标出各代实测基线，候选点仍按同期配对差 Δ 对齐到参考横线。点「回合轨迹」可查看逐回合分布。",
+        });
+      } else if (maxTaskDrift >= 0.05 && taskDriftInfo) {
+        diagnostics.push({
+          tone: "info",
+          kind: "incumbent_drift",
+          title: "同一在任版本单任务跨代漂移明显",
+          detail: `在任版本 ${versionAlias(view, taskDriftInfo.digest)} 虽然全套均分看似平稳，但单任务跨代起伏剧烈（如 ${taskName(catalog, taskDriftInfo.task)}：`
+            + `${taskDriftInfo.series.map((s) => `第${s.generation}代 ${signed(s.mean, 3)}`).join(" → ")}，跨度 ${plain(taskDriftInfo.span, 3)}）；`
+            + "同期配对时，在任某代偶然高分就会把优秀候选在该任务上压成负差 Δ。",
+        });
+      }
+
+      const seedSeries = incByDigestRounds.get(view.seed?.digest) || [];
+
+      return {
+        rounds,
+        tasks,
+        minDelta,
+        confidence,
+        isSignedRank,
+        effectiveK,
+        plannedFinalK,
+        srCritical,
+        seedLevel,
+        currentLevel,
+        seedSeries,
+        hasCompletedRelay,
+        hasFinalEpisodes,
+        templateProgression,
+        seedTemplate,
+        bestTemplate,
+        frontier,
+        overallBest,
+        relayFrontier,
+        overallRelayBest,
+        overallLiveBest,
+        allEpisodes,
+        episodeStats: {
+          total: allEpisodes.length,
+          usableCount: usableEps.length,
+          agentCount: agentEps.length,
+          fastCount: fastEps.length,
+          timeoutCount,
+          judgeTimeoutCount,
+          failCount,
+          templateCount,
+          ownCount,
+          knownSourceCount,
+          replicatePairs: spreads.length,
+          meanSpread,
+          maxSpread,
+          mixedSourcePairs,
+        },
+        diagnostics,
+      };
+    }
+
+    /**
+     * The run's score over its generations: incumbent trunk (steps up on adoption), best-candidate frontier,
+     * archive-branching curves, relay-stage progression, per-round contemporary incumbent markers, and
+     * candidate dots with intervals (supporting full-range or focused-mean Y zoom).
+     */
+    function ScoreChart({ view, catalog, onPick, liveInfo, zoom = "full", showRelay = true }) {
+      const rounds = lastAttempts(view);
+      const tasks = view.suite?.train || [];
+      const minDelta = isNum(view.gates?.min_delta) ? view.gates.min_delta : 0;
+      const isSignedRank = view.gates?.test === "signed_rank";
       const level = versionLevels(view);
       const before = [];
       for (const step of view.ancestry || []) {
@@ -2806,7 +3408,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         before.unshift(step);
       }
       const columns = [...before.map((step) => ({ kind: "before", step, weight: 0.8 })),
-        ...rounds.map((round) => ({ kind: "round", round, weight: 1 })), { kind: "end", weight: 0.5 }];
+        ...rounds.map((round) => ({ kind: "round", round, weight: 1 })), { kind: "end", weight: 0.55 }];
       let carried = null;
       for (const column of columns) {
         if (column.kind === "before") continue;
@@ -2825,11 +3427,15 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       for (const column of columns) {
         if (column.kind !== "round" || !isNum(column.level)) continue;
         const settled = (column.round.candidates || []).filter((candidate) => byCandidate.has(candidate)).map((candidate) => byCandidate.get(candidate));
+        const relayPts = showRelay ? relayStagePoints(column.round, column.level) : [];
         if (settled.length) {
-          column.points = settled;
+          column.points = relayPts.length ? [...relayPts, ...settled] : settled;
+          const ownIncMean = versionMean(column.round, column.round.incumbent);
+          const firstWithBefore = settled.find((item) => isNum(item.before));
+          column.roundIncMean = isNum(ownIncMean) ? ownIncMean : (firstWithBefore ? firstWithBefore.before : null);
         } else {
-          const relayPts = relayStagePoints(column.round, column.level);
-          const seenKeys = new Set(relayPts.flatMap((pt) => [pt.candidate.name, pt.candidate.digest].filter(Boolean)));
+          const allRelayPts = relayStagePoints(column.round, column.level);
+          const seenKeys = new Set(allRelayPts.flatMap((pt) => [pt.candidate.name, pt.candidate.digest].filter(Boolean)));
           const inFinalGate = Boolean(column.round.plan);
           const livePts = (!column.round.finished && liveInfo && liveInfo.generation === column.round.generation && liveInfo.candidates.size)
             ? [...liveInfo.candidates.values()]
@@ -2852,30 +3458,47 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 };
               })
             : [];
-          column.points = [...relayPts, ...livePts];
+          column.points = [...allRelayPts, ...livePts];
+          column.roundIncMean = versionMean(column.round, column.round.incumbent);
+        }
+        const ptCount = (column.points || []).length;
+        if (ptCount > 2) column.weight = Math.max(1, 0.55 + ptCount * 0.48);
+      }
+      const reference = bestReference(view);
+      const coreValues = [
+        ...placed.map((column) => column.level),
+        ...before.map((step) => step.before),
+        ...(reference ? [reference.value] : []),
+      ];
+      const fullValues = [...coreValues];
+      for (const column of columns) {
+        if (column.kind === "round" && isNum(column.level)) {
+          if (minDelta > 0 && column.round.generation > 0) coreValues.push(column.level + minDelta);
+          if (isNum(column.roundIncMean)) coreValues.push(column.roundIncMean);
+        }
+        for (const point of column.points || []) {
+          const projected = column.level + point.decision.delta;
+          if (isNum(projected)) {
+            coreValues.push(projected);
+            fullValues.push(projected);
+          }
+          if (isNum(point.decision.interval?.[0]) && isNum(point.decision.interval?.[1])) {
+            fullValues.push(column.level + point.decision.interval[0], column.level + point.decision.interval[1]);
+          }
         }
       }
-      let reference = null;
-      const names = new Set(tasks.flatMap((task) => Object.keys(view.task_references?.[task] || {})));
-      for (const name of names) {
-        if (name === "naive") continue;
-        const values = tasks.map((task) => view.task_references?.[task]?.[name]);
-        if (values.length && values.every(isNum) && (!reference || mean(values) > reference.value)) reference = { name, value: mean(values) };
-      }
-      const values = [...placed.map((column) => column.level), ...before.map((step) => step.before), ...(reference ? [reference.value] : [])];
-      for (const column of columns) {
-        for (const point of column.points || []) values.push(column.level + point.decision.interval[0], column.level + point.decision.interval[1]);
-      }
-      let lo = Math.min(...values);
-      let hi = Math.max(...values);
-      const pad = Math.max((hi - lo) * 0.08, 0.004);
+      const sourceValues = zoom === "focus" ? coreValues : fullValues;
+      let lo = Math.min(...sourceValues);
+      let hi = Math.max(...sourceValues);
+      const pad = Math.max((hi - lo) * (zoom === "focus" ? 0.18 : 0.08), zoom === "focus" ? 0.006 : 0.004);
       lo -= pad;
       hi += pad;
       const { ticks, digits } = niceTicks(lo, hi, 4);
       const plotH = S.height - S.top - S.bottom;
       const y = (value) => S.top + (1 - (value - lo) / (hi - lo)) * plotH;
+      const clampY = (py) => Math.max(S.top, Math.min(S.height - S.bottom, py));
       const total = columns.reduce((sum, column) => sum + column.weight, 0);
-      const width = Math.max(S.width, S.left + S.right + Math.round(total * 84)); // a long run: wider, and it scrolls
+      const width = Math.max(S.width, S.left + S.right + Math.round(total * 96)); // a long or dense run scrolls cleanly
       const plotW = width - S.left - S.right;
       let cursor = S.left;
       for (const column of columns) {
@@ -2886,24 +3509,45 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       }
       const end = columns[columns.length - 1];
       const first = columns.find((column) => column.kind !== "before" && isNum(column.level));
+      const posByDigest = new Map();
       for (const column of columns) { // a candidate's dot: its gain above or below the incumbent's line
         const points = column.points || [];
-        const room = Math.min(30, (column.x1 - column.x0 - 40) / Math.max(1, points.length));
+        const spanW = Math.max(24, column.x1 - column.x0 - 28);
+        const room = Math.min(44, spanW / Math.max(1, points.length));
+        column.room = room;
         points.forEach((point, i) => {
-          point.x = column.cx + 10 + (i - (points.length - 1) / 2) * room;
-          point.y = y(column.level + point.decision.delta);
+          point.x = column.cx + (points.length === 1 ? 6 : (i - (points.length - 1) / 2) * room);
+          point.y = clampY(y(column.level + point.decision.delta));
+          point.visualSide = classifyCandidate(point, minDelta);
+          const dig = point.candidate?.digest;
+          if (dig && (!posByDigest.has(dig) || !point.relayOnly)) {
+            posByDigest.set(dig, {
+              x: point.x, y: point.y, generation: column.round.generation,
+              label: `g${column.round.generation}${point.candidate.name}`,
+            });
+          }
         });
       }
       const parts = [];
       ticks.forEach((tick) => parts.push(h("line", { key: `g${tick}`, className: "grid", x1: S.left, x2: end.x1, y1: y(tick), y2: y(tick) }),
         h("text", { key: `t${tick}`, x: S.left - 8, y: y(tick) + 4, textAnchor: "end" }, signed(tick, digits))));
-      parts.push(h("text", { key: "axis", x: 4, y: 12 }, "成绩（训练任务平均）"));
+      parts.push(h("text", { key: "axis", x: 4, y: 13 }, zoom === "focus" ? "成绩（训练任务平均 · 聚焦均值）" : "成绩（训练任务平均）"));
+      const textW = (text, size = 11) => [...String(text || "")].reduce(
+        (w, ch) => w + (/[\u2e80-\uffff]/.test(ch) ? size : size * 0.6), 0,
+      );
+      const relayStageSpan = (stages, fallback) => {
+        const arr = Array.isArray(stages) && stages.length ? stages : (fallback != null ? [fallback] : []);
+        if (!arr.length) return "1";
+        return arr.length >= 2 && arr[0] !== arr[arr.length - 1] ? `${arr[0]}–${arr[arr.length - 1]}` : String(arr[0]);
+      };
+      const fixedLabels = [];
       if (lo < 0 && hi > 0) {
         parts.push(h("line", { key: "zero", className: "zero", x1: S.left, x2: end.x1, y1: y(0), y2: y(0) }),
           h("text", { key: "zero-t", x: S.left + 4, y: y(0) - 4 }, "0 = 朴素预报"));
+        fixedLabels.push({ x0: S.left + 4, x1: S.left + 4 + textW("0 = 朴素预报", 11), y: y(0) - 4 });
       }
       const labels = [];
-      if (reference) {
+      if (reference && reference.value >= lo && reference.value <= hi) {
         parts.push(h("line", { key: "ref", className: "ref", x1: S.left, x2: end.x1, y1: y(reference.value), y2: y(reference.value) },
           h("title", null, `宿主内置方法 ${reference.name}${reference.name === "expert" ? "（2026-10 研究中人工设计的专家模型）" : ""}在同一批起点上的成绩（各训练任务平均），只作对照`)));
         labels.push({ key: "ref", y: y(reference.value), text: `${REFERENCE_NAMES[reference.name] || reference.name} ${signed(reference.value, 3)}`, className: "ref-t" });
@@ -2919,6 +3563,64 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         h("text", { key: `bl${index}`, x: (column.cx + next.x) / 2 - 8, y: (y(step.before) + next.y) / 2 + 4, textAnchor: "end", className: "note" },
           `采纳 g${step.generation}${step.name}`));
       });
+      // practical adoption threshold band (incumbent + min_delta) for candidate generations
+      if (minDelta > 0) {
+        let lastGateY = null;
+        columns.forEach((column, index) => {
+          if (column.kind !== "round" || column.round.generation === 0 || !isNum(column.level)) return;
+          const gateVal = column.level + minDelta;
+          if (gateVal < lo || gateVal > hi) return;
+          const gy = y(gateVal);
+          lastGateY = { y: gy, val: gateVal };
+          parts.push(h("line", { key: `gb${index}`, className: "gate-band", x1: column.x0, x2: column.x1, y1: gy, y2: gy },
+            h("title", null, `第 ${column.round.generation} 代实用门槛：在任 ${signed(column.level, 3)} + ${plain(minDelta, 3)} = ${signed(gateVal, 3)}`)));
+        });
+        if (lastGateY && zoom === "focus") {
+          labels.push({ key: "gate", y: lastGateY.y, text: `门槛 ${signed(lastGateY.val, 3)}`, className: "note" });
+        }
+      }
+      // best-candidate frontier polyline across generations (shows real improvement even when incumbent stays flat)
+      const frontierPts = [];
+      const gen0Col = columns.find((col) => col.kind === "round" && col.round.generation === 0 && isNum(col.level));
+      if (gen0Col) frontierPts.push({ x: gen0Col.cx, y: y(gen0Col.level), label: `起点 ${signed(gen0Col.level, 3)}` });
+      else if (first) frontierPts.push({ x: first.x0, y: y(first.level), label: `起点 ${signed(first.level, 3)}` });
+      columns.forEach((column) => {
+        if (column.kind !== "round" || column.round.generation === 0 || !(column.points || []).length) return;
+        const settled = column.points.filter((pt) => !pt.relayOnly);
+        const pool = settled.length ? settled : column.points;
+        const valid = pool.filter((pt) => !String(pt.decision?.reason || "").startsWith("missing_tasks:") && pt.decision?.reason !== "pruned_after_replicate_0");
+        const pickFrom = valid.length ? valid : pool;
+        if (!pickFrom.length) return;
+        const best = pickFrom.reduce((top, cur) => (cur.decision.delta > top.decision.delta ? cur : top));
+        frontierPts.push({
+          x: best.x,
+          y: best.y,
+          label: `g${column.round.generation}${best.candidate.name} ${signed(column.level + best.decision.delta, 3)} (${signed(best.decision.delta, 3)})`,
+        });
+      });
+      if (frontierPts.length >= 2) {
+        const dPath = frontierPts.map((pt, idx) => `${idx ? "L" : "M"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(" ");
+        parts.push(h("path", { key: "frontier", className: "frontier", d: dPath },
+          h("title", null, `各代最佳候选前沿轨迹：\n${frontierPts.map((pt) => pt.label).join(" → ")}`)));
+      }
+      // archive-branching arcs (when a later candidate built on an un-adopted earlier candidate in archive/)
+      columns.forEach((column, index) => {
+        if (column.kind !== "round" || column.round.generation === 0) return;
+        (column.points || []).forEach((point) => {
+          if (point.relayOnly) return;
+          const baseDig = point.candidate?.base?.digest;
+          if (!baseDig || baseDig === column.digest) return;
+          const src = posByDigest.get(baseDig);
+          if (!src || src.generation >= column.round.generation) return;
+          const midX = (src.x + point.x) / 2;
+          const ctrlY = Math.min(src.y, point.y) - 22;
+          parts.push(h("path", {
+            key: `bl${index}-${point.candidate.name}`,
+            className: "base-link",
+            d: `M${src.x.toFixed(1)},${src.y.toFixed(1)} Q${midX.toFixed(1)},${Math.max(S.top, ctrlY).toFixed(1)} ${point.x.toFixed(1)},${point.y.toFixed(1)}`,
+          }, h("title", null, `跨代分支：g${column.round.generation}${point.candidate.name} 从第 ${src.generation} 代候选 ${src.label} 接着改进`)));
+        });
+      });
       // the incumbent: one flat segment per generation; an adoption steps up to the next segment
       let previous = null;
       columns.forEach((column, index) => {
@@ -2929,14 +3631,27 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           x1: column.x0, x2: column.x1, y1: y(column.level), y2: y(column.level),
           onClick: column.kind === "round" ? () => onPick({ generation: column.round.generation }) : undefined },
         h("title", null, `${column.kind === "end" ? (view.status === "finished" ? "最终版本" : "现在在任的版本") : `第 ${column.round.generation} 代的在任版本`}：`
-          + `${alias === "起点" ? `起点（${seedOrigin(view)}）` : alias} ${short(column.digest)}\n成绩 ${signed(column.level, 3)}`
-          + `${column.liveLevel ? `（进行中暂估，已完成 ${liveInfo.incTasksDone}/${liveInfo.totalTasks} 个任务）` : "：它作为在任版本的全部回合在各训练任务上的平均"}`)));
-        if (changed && column.kind === "round") { // after an adoption only the name: the column's candidates sit beside it
-          parts.push(h("text", { key: `sl${index}`, x: column.x0 + 4, y: y(column.level) - 7, className: "strong" },
-            column.round.generation ? alias : `${alias} ${signed(column.level, 3)}${column.liveLevel ? "（暂估）" : ""}`));
+          + `${alias === "起点" ? `起点（${seedOrigin(view)}）` : alias} ${short(column.digest)}\n参考基线 ${signed(column.level, 3)}`
+          + `${isNum(column.roundIncMean) && Math.abs(column.roundIncMean - column.level) >= 0.0005 ? `\n本代实测均分 ${signed(column.roundIncMean, 3)}` : ""}`
+          + `${column.liveLevel ? `（进行中暂估，已完成 ${liveInfo.incTasksDone}/${liveInfo.totalTasks} 个任务）` : ""}`)));
+        // contemporary incumbent marker when this round's measured incumbent drifted from the shared reference trunk
+        if (column.kind === "round" && isNum(column.roundIncMean) && Math.abs(column.roundIncMean - column.level) >= 0.002
+            && column.roundIncMean >= lo && column.roundIncMean <= hi) {
+          const rx = column.x0 + 10;
+          const ry = y(column.roundIncMean);
+          parts.push(h("polygon", {
+            key: `ir${index}`,
+            className: "inc-round",
+            points: `${rx},${ry - 4.5} ${rx + 4.5},${ry} ${rx},${ry + 4.5} ${rx - 4.5},${ry}`,
+          }, h("title", null, `第 ${column.round.generation} 代在任版本本代实测均分 ${signed(column.roundIncMean, 3)}（相对参考横线 ${signed(column.level, 3)} 差 ${signed(column.roundIncMean - column.level, 3)}；候选点按同期配对差 Δ 对齐到横线）`)));
+        }
+        if (changed && column.kind === "round") {
+          const slText = column.round.generation ? alias : `${alias} ${signed(column.level, 3)}${column.liveLevel ? "（暂估）" : ""}`;
+          parts.push(h("text", { key: `sl${index}`, x: column.x0 + 4, y: y(column.level) - 7, className: "strong" }, slText));
+          fixedLabels.push({ x0: column.x0 + 4, x1: column.x0 + 4 + textW(slText, 11), y: y(column.level) - 7 });
         }
         if (previous && previous.digest !== column.digest) {
-          const chosen = (previous.points || []).find((point) => point.candidate.digest === column.digest);
+          const chosen = (previous.points || []).find((point) => !point.relayOnly && point.candidate.digest === column.digest);
           if (chosen) {
             parts.push(h("path", { key: `a${index}`, className: "adopt", d: `M${chosen.x},${chosen.y} L${column.x0},${y(column.level)}` },
               h("title", null, `采纳 g${previous.round.generation}${chosen.candidate.name}：从下一代起由它做在任版本`)));
@@ -2944,48 +3659,186 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         }
         previous = column;
       });
-      labels.push({ key: "end", y: y(end.level), className: "strong",
+      labels.push({ key: "end", y: clampY(y(end.level)), className: "strong",
         text: `${view.status === "finished" ? "最终" : "现在"}：${end.digest === view.seed?.digest ? "仍是起点" : versionAlias(view, end.digest)} ${signed(end.level, 3)}` });
+      if (frontierPts.length >= 2) {
+        const lastF = frontierPts[frontierPts.length - 1];
+        if (Math.abs(lastF.y - clampY(y(end.level))) >= 8) {
+          labels.push({ key: "frontier", y: lastF.y, className: "ref-t", text: `前沿 ${lastF.label.split(" ").slice(0, 2).join(" ")}` });
+        }
+      }
       // candidates: a dot at incumbent + gain, the interval of the gain around the incumbent's line
+      const clipTopY = S.top + 8;
+      const clipBotY = S.height - S.bottom - 1;
+      const clipMarks = [];
+      const allDots = [];
+      for (const column of columns) {
+        if (column.kind !== "round" || !isNum(column.level)) continue;
+        for (const point of column.points || []) {
+          const rawTop = y(column.level + point.decision.interval[1]);
+          const rawBottom = y(column.level + point.decision.interval[0]);
+          if (rawTop < S.top - 1) clipMarks.push({ x: point.x, y: clipTopY });
+          if (rawBottom > S.height - S.bottom + 1) clipMarks.push({ x: point.x, y: clipBotY });
+          const r = point.candidate.status === "adopted" ? 6 : point.provisional ? 5.5 : point.relayOnly ? 5 : 4.5;
+          allDots.push({ x: point.x, y: point.y, r });
+        }
+      }
+      const placedLabels = [];
       columns.forEach((column, index) => {
         let prevRelayLeader = null;
+        const relayByName = new Map();
+        const relayByDigest = new Map();
+        const jtoByCand = new Map();
+        for (const ep of column.round?.episodes || []) {
+          if (ep.role === "candidate" && isJudgeTimeout(ep)) {
+            jtoByCand.set(ep.candidate, (jtoByCand.get(ep.candidate) || 0) + 1);
+          }
+        }
         (column.points || []).forEach((point) => {
-          const { candidate, decision, side, before: was, after: now, provisional, live } = point;
-          const top = y(column.level + decision.interval[1]);
-          const bottom = y(column.level + decision.interval[0]);
+          if (point.relayOnly) {
+            relayByName.set(point.candidate.name, point);
+            if (point.candidate.digest) relayByDigest.set(point.candidate.digest, point);
+          }
+        });
+        (column.points || []).forEach((point, ptIdx) => {
+          const { candidate, decision, side, visualSide, before: was, after: now, provisional, relayOnly, live } = point;
+          const rawTop = y(column.level + decision.interval[1]);
+          const rawBottom = y(column.level + decision.interval[0]);
+          const top = clampY(rawTop);
+          const bottom = clampY(rawBottom);
+          const topClipped = rawTop < S.top - 1;
+          const bottomClipped = rawBottom > S.height - S.bottom + 1;
           const name = `g${column.round.generation}${candidate.name}`;
-          const missingVeto = !provisional && String(decision.reason || "").startsWith("missing_tasks:");
+          const missingVeto = !provisional && !relayOnly && String(decision.reason || "").startsWith("missing_tasks:");
           const projected = column.level + decision.delta;
+          const { better, total: taskTotal } = tasksBetter(decision);
           const labelText = provisional
-            ? `${name} ${point.relayStage ? "快筛" : point.finalGate ? "终审暂估" : "暂估"} ${signed(projected, 3)} (${signed(decision.delta, 3)})`
-            : missingVeto ? `${name}（缺项未采纳）` : name;
-          if (provisional) {
-            const chain = prevRelayLeader && (!point.relayStage || point.relayStage > prevRelayLeader.relayStage);
-            const fromX = chain ? prevRelayLeader.x : column.x0;
-            const fromY = chain ? prevRelayLeader.y : y(column.level);
-            parts.push(h("path", { key: `ll${index}-${candidate.name}`, className: "live-link", "data-side": side,
+            ? `${name} ${point.relayStage ? "快筛" : point.finalGate ? "终审暂估" : "暂估"} ${signed(projected, 3)}`
+            : relayOnly ? candidate.name
+              : missingVeto ? `${name}（缺项）` : name;
+          const showDeltaSub = !provisional && !relayOnly && !missingVeto && (column.room || 0) >= 32;
+          const deltaSubText = showDeltaSub
+            ? `${signed(decision.delta, 3)}${(column.room || 0) >= 42 && taskTotal > 0 ? `·${better}/${taskTotal}` : ""}`
+            : "";
+          if (provisional || relayOnly) {
+            const explicitSrc = candidate.base?.digest ? relayByDigest.get(candidate.base.digest) : null;
+            const chain = explicitSrc && (!point.relayStage || explicitSrc.relayStage < point.relayStage)
+              ? explicitSrc
+              : (prevRelayLeader && (!point.relayStage || point.relayStage > prevRelayLeader.relayStage) ? prevRelayLeader : null);
+            const fromX = chain ? chain.x : column.x0;
+            const fromY = chain ? chain.y : y(column.level);
+            parts.push(h("path", { key: `ll${index}-${relayOnly ? "r-" : ""}${candidate.name}-${ptIdx}`,
+              className: provisional ? "live-link" : "relay-link", "data-side": side,
               d: `M${fromX},${fromY} L${point.x},${point.y}` }));
+          } else if (candidate.relay_origin) {
+            const origPt = relayByName.get(candidate.relay_origin.name) || relayByDigest.get(candidate.digest);
+            if (origPt) {
+              parts.push(h("path", { key: `rl${index}-${candidate.name}`, className: "relay-link",
+                d: `M${origPt.x},${origPt.y} L${point.x},${point.y}` },
+              h("title", null, `${name} 接力晋级自阶段 ${candidate.relay_origin.stage} 的 ${candidate.relay_origin.label}`)));
+            }
           }
           if (point.relayAdvanced) prevRelayLeader = point;
-          parts.push(h("g", { key: `c${index}-${candidate.name}`, className: "cand", "data-side": side,
-            "data-adopted": String(candidate.status === "adopted"), "data-live": (provisional || missingVeto) ? "true" : undefined,
+          const basisLabel = decision.basis === "tasks_signed_rank"
+            ? "符号秩位置区间" : decision.basis === "tasks_t" ? "任务 t 区间" : "误差区间";
+          const minY = topClipped ? clipTopY + 13 : S.top + 9;
+          const maxBottomY = bottomClipped ? clipBotY - 13 : S.height - S.bottom - 5;
+          const maxMainY = showDeltaSub ? maxBottomY - 10 : Math.min(S.height - S.bottom - 4, maxBottomY);
+          const clampLbl = (v) => Math.max(minY, Math.min(maxMainY, v));
+          const halfW = Math.max(
+            17,
+            Math.max(textW(labelText, 11), showDeltaSub ? textW(deltaSubText, 10) : 0) / 2 + 2,
+          );
+          const aboveTop = top - (showDeltaSub ? 15 : 6);
+          const belowBot = bottom + 12;
+          const aboveDot = point.y - (showDeltaSub ? 19 : 11);
+          const belowDot = point.y + 16;
+          const canAboveTop = !topClipped && aboveTop >= minY && Math.abs(top - y(column.level)) >= 14;
+          const canBelowBot = !bottomClipped && belowBot <= maxMainY;
+          const candidatesY = canAboveTop
+            ? [clampLbl(aboveTop), clampLbl(canBelowBot ? belowBot : aboveDot), clampLbl(aboveDot), clampLbl(belowDot), clampLbl(belowBot)]
+            : canBelowBot
+              ? [clampLbl(belowBot), clampLbl(!topClipped ? aboveTop : aboveDot), clampLbl(aboveDot), clampLbl(belowDot), clampLbl(aboveTop)]
+              : [clampLbl(aboveDot), clampLbl(belowDot), clampLbl(belowBot), clampLbl(aboveTop)];
+          for (let step = 1; step <= 10; step += 1) {
+            candidatesY.push(clampLbl(candidatesY[0] + step * 13), clampLbl(candidatesY[0] - step * 13));
+          }
+          const hitsClip = (cy) => {
+            const subCy = showDeltaSub ? cy + 10 : null;
+            const clipClearX = Math.max(28, halfW + 7);
+            return clipMarks.some((cm) => Math.abs(cm.x - point.x) < clipClearX
+              && (Math.abs(cm.y - cy) < 13 || (subCy !== null && Math.abs(cm.y - subCy) < 13)));
+          };
+          const hitsPlaced = (cy) => {
+            const subCy = showDeltaSub ? cy + 10 : null;
+            return placedLabels.some((p) => Math.abs(p.x - point.x) < Math.max(34, halfW + p.halfW)
+              && (Math.abs(p.y - cy) < 12 || (subCy !== null && Math.abs(p.y - subCy) < 12)));
+          };
+          const hitsSoft = (cy) => {
+            const subCy = showDeltaSub ? cy + 10 : null;
+            const boxTop = cy - 9;
+            const boxBot = (subCy !== null ? subCy : cy) + 2;
+            const lx0 = point.x - halfW;
+            const lx1 = point.x + halfW;
+            if (allDots.some((d) => Math.abs(d.x - point.x) < halfW + d.r + 1.5
+              && boxBot > d.y - d.r - 1 && boxTop < d.y + d.r + 1)) {
+              return true;
+            }
+            return fixedLabels.some((f) => lx0 < f.x1 + 2 && f.x0 - 2 < lx1
+              && (Math.abs(f.y - cy) < 12 || (subCy !== null && Math.abs(f.y - subCy) < 12)));
+          };
+          const hitsHard = (cy) => hitsClip(cy) || hitsPlaced(cy);
+          const scanYs = [];
+          for (let sy = minY; sy <= maxMainY; sy += 4) scanYs.push(sy);
+          if (scanYs.length && scanYs[scanYs.length - 1] < maxMainY) scanYs.push(maxMainY);
+          scanYs.sort((a, b) => Math.abs(a - candidatesY[0]) - Math.abs(b - candidatesY[0]));
+          let mainY = candidatesY.find((cy) => !hitsHard(cy) && !hitsSoft(cy));
+          if (mainY === undefined) mainY = scanYs.find((sy) => !hitsHard(sy) && !hitsSoft(sy));
+          if (mainY === undefined) mainY = candidatesY.find((cy) => !hitsHard(cy));
+          if (mainY === undefined) mainY = scanYs.find((sy) => !hitsHard(sy));
+          if (mainY === undefined) mainY = candidatesY.find((cy) => !hitsClip(cy));
+          if (mainY === undefined) mainY = scanYs.find((sy) => !hitsClip(sy)) ?? candidatesY[0];
+          const subY = showDeltaSub ? Math.min(maxBottomY, mainY + 10) : null;
+          placedLabels.push({ x: point.x, y: mainY, halfW });
+          if (subY !== null) placedLabels.push({ x: point.x, y: subY, halfW });
+          const tplInfo = !provisional && !relayOnly ? templateScoreOf(column.round, candidate.name) : null;
+          const incTpl = !provisional && !relayOnly ? templateScoreOf(column.round, "incumbent") : null;
+          const jtoCount = !provisional && !relayOnly ? (jtoByCand.get(candidate.name) || 0) : 0;
+          const keyId = `c${index}-${relayOnly ? "r-" : ""}${candidate.name}-${ptIdx}`;
+          const dotRadius = candidate.status === "adopted" ? 6 : provisional ? 5.5 : relayOnly ? 3.5 : 4.5;
+          parts.push(h("g", { key: keyId, className: "cand", "data-side": visualSide,
+            "data-adopted": String(candidate.status === "adopted"),
+            "data-live": (provisional || missingVeto) ? "true" : undefined,
+            "data-relay": relayOnly ? "true" : undefined,
             onClick: () => onPick({ generation: column.round.generation, name: candidate.name }) },
           h("title", null, provisional
-            ? `${name} · 进行中（暂估，最终结论待本代全部回合结束）\n暂估成绩 ${signed(now, 3)}，在任对照 ${signed(was, 3)}`
+            ? `${name} · ${relayOnly ? `接力阶段 ${relayStageSpan(point.relayStages, point.relayStage)} 快筛` : "进行中（暂估）"}\n暂估成绩 ${signed(now, 3)}，在任对照 ${signed(was, 3)}`
               + `\n暂估差 ${signed(decision.delta, 4)}（已配对 ${live.paired}/${live.totalTasks} 个任务，其中 ${live.better} 个更好；已完成 ${live.candScored} 个候选回合）`
               + `${candidate.summary ? `\n${candidate.summary}` : ""}`
-            : `${name} · ${(CAND_STATUS[candidate.status] || [candidate.status])[0]}\n成绩 ${signed(now, 3)}，这一代的在任版本 ${signed(was, 3)}`
-              + `\n差 ${signed(decision.delta, 4)}，误差范围 [${signed(decision.interval[0], 3)}, ${signed(decision.interval[1], 3)}]：${CREDIBLE_TEXT[side]}`
-              + `\n${reasonText(catalog, decision.reason)}${candidate.summary ? `\n${candidate.summary}` : ""}`),
+            : relayOnly
+              ? `${name} · 接力阶段 ${relayStageSpan(point.relayStages, point.relayStage)} 快筛${point.relayAdvanced ? "（本阶段胜出）" : ""}\n快筛均分 ${signed(now, 3)}，配对差 ${signed(decision.delta, 4)}（${live.better}/${live.paired} 更好）`
+                + `${candidate.summary ? `\n${candidate.summary}` : ""}`
+              : `${name} · ${(CAND_STATUS[candidate.status] || [candidate.status])[0]}\n本代实测成绩 ${signed(now, 3)}，本代在任 ${signed(was, 3)}`
+                + `\n配对差 Δ ${signed(decision.delta, 4)}（${taskTotal} 个任务中 ${better} 个更好）`
+                + `${tplInfo && isNum(tplInfo.mean) ? `\n确定性模板直评 ${signed(tplInfo.mean, 3)}${incTpl && isNum(incTpl.mean) ? `（在任模板 ${signed(incTpl.mean, 3)}）` : ""}${tplInfo.timeoutCount ? ` · 含 ${tplInfo.timeoutCount} 任务模板超时` : ""}` : ""}`
+                + `${jtoCount ? `\n⚠ 含 ${jtoCount} 个隐藏期裁判评分超时回合` : ""}`
+                + `\n${basisLabel} [${signed(decision.interval[0], 3)}, ${signed(decision.interval[1], 3)}]：${CREDIBLE_TEXT[side]}`
+                + `${isSignedRank && decision.basis === "tasks_signed_rank" ? "（非对称正常：圆点为均值，竖线为 Hodges–Lehmann 位置区间）" : ""}`
+                + `\n${reasonText(catalog, decision.reason)}${candidate.summary ? `\n${candidate.summary}` : ""}`),
           h("line", { x1: point.x, x2: point.x, y1: top, y2: bottom }),
-          h("line", { className: "cap", x1: point.x - 4, x2: point.x + 4, y1: top, y2: top }),
-          h("line", { className: "cap", x1: point.x - 4, x2: point.x + 4, y1: bottom, y2: bottom }),
-          h("circle", { cx: point.x, cy: point.y, r: candidate.status === "adopted" ? 6 : provisional ? 5.5 : 4.5 }),
-          // the name above the bar, or below it when the bar's top would sit on the incumbent's line
-          h("text", { x: point.x, y: Math.abs(top - y(column.level)) < 14 ? bottom + 14 : top - 6, textAnchor: "middle" }, labelText)));
+          !topClipped ? h("line", { className: "cap", x1: point.x - 4, x2: point.x + 4, y1: top, y2: top })
+            : h("text", { className: "clip-mark", x: point.x, y: clipTopY, textAnchor: "middle" }, "▲"),
+          !bottomClipped ? h("line", { className: "cap", x1: point.x - 4, x2: point.x + 4, y1: bottom, y2: bottom })
+            : h("text", { className: "clip-mark", x: point.x, y: clipBotY, textAnchor: "middle" }, "▼"),
+          relayOnly
+            ? h("rect", { x: point.x - dotRadius, y: point.y - dotRadius, width: dotRadius * 2, height: dotRadius * 2,
+              transform: `rotate(45 ${point.x} ${point.y})`, style: { fill: "var(--dsw-alias-bg-base)", strokeWidth: 1.8 } })
+            : h("circle", { cx: point.x, cy: point.y, r: dotRadius }),
+          h("text", { x: point.x, y: mainY, textAnchor: "middle" }, labelText),
+          showDeltaSub ? h("text", { className: "delta", x: point.x, y: subY, textAnchor: "middle" }, deltaSubText) : null));
         });
       });
-      // the right margin: the final score and the reference, kept apart
+      // the right margin: the final score, frontier and reference, kept apart
       labels.sort((a, b) => a.y - b.y);
       for (let i = 1; i < labels.length; i += 1) labels[i].y = Math.max(labels[i].y, labels[i - 1].y + 16);
       labels.forEach((label) => parts.push(h("text", { key: `m${label.key}`, x: end.x1 + 8, y: label.y + 4, className: label.className }, label.text)));
@@ -3003,6 +3856,425 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       });
       return h("svg", { viewBox: `0 0 ${width} ${S.height}`, role: "img", "aria-label": "各代成绩的变化",
         style: { minWidth: `${Math.round(width * 0.8)}px` } }, parts);
+    }
+
+    /** Per-task delta heatmap across generations & candidates: exposes which exact tasks improved or blocked adoption. */
+    function TaskEvolutionMatrix({ view, catalog, onPick, liveInfo }) {
+      const rounds = lastAttempts(view);
+      const tasks = view.suite?.train || [];
+      const minDelta = isNum(view.gates?.min_delta) ? view.gates.min_delta : 0.005;
+      const g0 = rounds.find((r) => r.generation === 0);
+      const g0ByTask = groupScoresByTask(g0 ? roundEpisodeList(g0, liveInfo) : [], (entry) => entry.role === "incumbent");
+      const cols = [];
+      let incTplScore = null;
+      for (const item of comparisons(view)) {
+        const byTask = new Map((item.decision.tasks || []).map((t) => [t.task, t]));
+        const jtoTasks = new Set(
+          (item.round.episodes || [])
+            .filter((ep) => ep.role === "candidate" && ep.candidate === item.candidate.name && isJudgeTimeout(ep))
+            .map((ep) => ep.task),
+        );
+        const tplInfo = templateScoreOf(item.round, item.candidate.name);
+        if (incTplScore === null) {
+          const it = templateScoreOf(item.round, "incumbent");
+          if (it && isNum(it.mean)) incTplScore = it.mean;
+        }
+        cols.push({
+          key: `g${item.round.generation}-${item.candidate.name}`,
+          generation: item.round.generation,
+          name: item.candidate.name,
+          label: `g${item.round.generation}${item.candidate.name}`,
+          status: item.candidate.status,
+          decision: item.decision,
+          visualSide: classifyCandidate(item, minDelta),
+          byTask,
+          jtoTasks,
+          tplInfo,
+          provisional: false,
+        });
+      }
+      const hasAnyTemplateAttr = cols.some((col) => col.tplInfo && (isNum(col.tplInfo.mean) || col.tplInfo.timeoutCount > 0));
+      // Include completed relay-only rounds (e.g. relay_no_viable_candidate) or live provisional candidates
+      for (const round of rounds) {
+        if (round.generation === 0) continue;
+        const hasSettled = cols.some((c) => c.generation === round.generation);
+        if (hasSettled) continue;
+        for (const pt of relayStagePoints(round, 0)) {
+          const byTask = new Map((pt.decision.tasks || []).map((t) => [t.task, t]));
+          cols.push({
+            key: `r${round.generation}-${pt.candidate.name}`,
+            generation: round.generation,
+            name: pt.candidate.name,
+            label: `g${round.generation}${pt.candidate.name}`,
+            status: "relay",
+            decision: pt.decision,
+            visualSide: pt.side,
+            byTask,
+            provisional: true,
+          });
+        }
+        if (!round.finished && liveInfo && liveInfo.generation === round.generation) {
+          for (const item of liveInfo.candidates.values()) {
+            const byTask = new Map((item.taskPoints || []).map((t) => [t.task, t]));
+            cols.push({
+              key: `live-${round.generation}-${item.candidate.name}`,
+              generation: round.generation,
+              name: item.candidate.name,
+              label: `g${round.generation}${item.candidate.name}`,
+              status: "live",
+              decision: { delta: item.delta, interval: item.interval, reason: "in_progress", tasks: item.taskPoints || [] },
+              visualSide: item.side,
+              byTask,
+              provisional: true,
+            });
+          }
+        }
+      }
+      if (!tasks.length || !cols.length) {
+        return hint("第 1 代候选比较开始后，这里会按训练任务展开每个候选的逐任务增减（Δ），帮助定位哪一个任务拉高或挡下了采纳。");
+      }
+      const shortOutcome = (col) => {
+        if (col.status === "adopted") return h(Tag, { tone: "success" }, "采纳");
+        if (col.status === "passed") return h(Tag, { tone: "success" }, "通过");
+        if (col.status === "relay") return h(Tag, { tone: "info" }, "快筛");
+        if (col.status === "live") return h(Tag, { tone: "info" }, "暂估");
+        const reason = String(col.decision?.reason || "");
+        if (reason === "interval_crosses_zero") return h(Tag, { tone: col.visualSide === "promising" ? "warning" : "neutral" }, "跨零");
+        if (reason === "below_practical_delta") return h(Tag, { tone: "neutral" }, "低门槛");
+        if (reason.startsWith("task_regression:")) return h(Tag, { tone: "danger" }, "否决");
+        if (reason.startsWith("missing_tasks:")) return h(Tag, { tone: "warning" }, "缺项");
+        if (reason === "pruned_after_replicate_0") return h(Tag, { tone: "neutral" }, "早剪");
+        return h(Tag, { tone: "neutral" }, "未采纳");
+      };
+      return h(Fragment, null,
+        h(Table, {
+          head: [
+            "训练任务",
+            ...(g0ByTask.size ? [["起点基线", "num", "第 0 代起点版本在该任务上的均值"]] : []),
+            ...cols.map((col) => [
+              h("button", {
+                type: "button",
+                className: "eg-where",
+                onClick: () => onPick({ generation: col.generation, name: col.name }),
+                title: `点开查看 ${col.label} 的改动、回合与评审过程`,
+              }, col.label),
+              "num",
+            ]),
+          ],
+        },
+        tasks.map((task) => {
+          const baseVals = g0ByTask.get(task) || [];
+          const baseScore = baseVals.length ? mean(baseVals) : null;
+          return h("tr", { key: task },
+            h("td", { style: { whiteSpace: "nowrap" } }, h(TaskLabel, { catalog, id: task })),
+            g0ByTask.size ? h("td", { className: "num eg-faint" }, isNum(baseScore) ? signed(baseScore, 3) : "–") : null,
+            cols.map((col) => {
+              const item = col.byTask.get(task);
+              const d = item?.delta;
+              const isBlocker = col.visualSide === "promising" && isNum(d) && d <= 0;
+              const hasJto = Boolean(col.jtoTasks && col.jtoTasks.has(task));
+              return h("td", {
+                key: col.key,
+                className: `num${isBlocker ? " eg-heat-block" : ""}`,
+                style: { background: isNum(d) ? mix(d, 0.03) : undefined },
+                title: item
+                  ? `${col.label} · ${taskShort(catalog, task)}\n候选 ${signed(item.candidate, 4)} vs 在任 ${signed(item.incumbent, 4)}（Δ ${signed(d, 4)}）`
+                    + `${item.replicates ? `\n回合数：候选 ${item.replicates[0]} / 在任 ${item.replicates[1]}` : ""}`
+                    + `${item.interval ? `\n单任务区间 [${signed(item.interval[0], 3)}, ${signed(item.interval[1], 3)}]` : ""}`
+                    + `${hasJto ? "\n⚠ 该任务含裁判评分超时回合（timeout 扣分）" : ""}`
+                    + `${isBlocker ? "\n⚠ 拖累区间跨零的负增益任务" : ""}`
+                  : `${col.label} 未在此任务上配对`,
+              }, isNum(d)
+                ? h("span", { className: toneClass(d, 3) }, signed(d, 3), hasJto ? " ⏱" : "", isBlocker ? " !" : "")
+                : h("span", { className: "eg-faint" }, "–"));
+            }));
+        }),
+        h("tr", { key: "sum-delta", style: { fontWeight: 600 } },
+          h("td", null, "平均增益 Δ"),
+          g0ByTask.size ? h("td", { className: "num eg-faint" }, "0.000") : null,
+          cols.map((col) => h("td", { key: col.key, className: `num ${toneClass(col.decision?.delta, 3)}` }, signed(col.decision?.delta, 3)))),
+        h("tr", { key: "sum-win" },
+          h("td", { className: "eg-faint" }, "更好任务"),
+          g0ByTask.size ? h("td", { className: "num eg-faint" }, "–") : null,
+          cols.map((col) => {
+            const { better, total } = tasksBetter(col.decision);
+            return h("td", { key: col.key, className: "num" }, total ? `${better}/${total}` : "–");
+          })),
+        h("tr", { key: "sum-ci" },
+          h("td", { className: "eg-faint" }, "区间下限"),
+          g0ByTask.size ? h("td", { className: "num eg-faint" }, "–") : null,
+          cols.map((col) => {
+            const lo = col.decision?.interval?.[0];
+            return h("td", { key: col.key, className: `num ${toneClass(lo, 3)}` }, isNum(lo) ? signed(lo, 3) : "–");
+          })),
+        hasAnyTemplateAttr ? h("tr", { key: "sum-tpl" },
+          h("td", { className: "eg-faint" }, "模板直评"),
+          g0ByTask.size ? h("td", { className: "num eg-faint" }, isNum(incTplScore) ? signed(incTplScore, 3) : "–") : null,
+          cols.map((col) => {
+            const tp = col.tplInfo;
+            if (!tp) return h("td", { key: col.key, className: "num eg-faint" }, "–");
+            const txt = isNum(tp.mean)
+              ? `${signed(tp.mean, 3)}${tp.timeoutCount ? ` (⏱${tp.timeoutCount})` : ""}`
+              : tp.timeoutCount ? `超时(${tp.timeoutCount})` : "–";
+            return h("td", {
+              key: col.key,
+              className: `num ${tp.timeoutCount ? "eg-bad" : isNum(tp.mean) && isNum(incTplScore) ? toneClass(tp.mean - incTplScore, 3) : ""}`,
+              title: `确定性起始模板在隐藏期直评均分：${tp.okCount}/${tp.totalCount} 任务正常${tp.timeoutCount ? `，${tp.timeoutCount} 任务超时` : ""}`,
+            }, txt);
+          })) : null,
+        h("tr", { key: "sum-verdict" },
+          h("td", { className: "eg-faint" }, "结论"),
+          g0ByTask.size ? h("td", { className: "num eg-faint" }, "基线") : null,
+          cols.map((col) => h("td", { key: col.key, className: "num" }, shortOutcome(col))))),
+        hint("每格为候选相对同期在任版本在该任务上的配对差 Δ（绿升红降）。橙框带「!」标出高分候选被挡下时的负增益瓶颈任务，「⏱」表示该任务含裁判评分超时；点列标题可跳转查看该候选。"));
+    }
+
+    /** Episode-level scatter & progression chart across generations (and filterable to a single task). */
+    function EpisodeTrajectoryChart({ view, catalog, go, liveInfo, taskFilter = "", showRelay = false, excludeJudgeTimeout = false }) {
+      const rounds = lastAttempts(view);
+      const minDelta = isNum(view.gates?.min_delta) ? view.gates.min_delta : 0.005;
+      const back = { page: "evolution", id: view.run_id };
+      const byGenCandSide = new Map();
+      for (const item of comparisons(view)) {
+        byGenCandSide.set(`${item.round.generation}:${item.candidate.name}`, classifyCandidate(item, minDelta));
+      }
+      const genCols = [];
+      let skippedCount = 0;
+      let jtoShownCount = 0;
+      for (const round of rounds) {
+        const raw = roundEpisodeList(round, liveInfo).filter((ep) => !taskFilter || ep.task === taskFilter);
+        const usableAll = raw.filter((ep) => ep.usable);
+        const hasFinal = usableAll.some((ep) => ep.relay_stage == null);
+        const usable = (!showRelay && hasFinal && round.generation > 0)
+          ? usableAll.filter((ep) => ep.relay_stage == null)
+          : usableAll;
+        skippedCount += raw.filter((ep) => !ep.usable && ep.status !== "running" && ep.status !== "pruned").length;
+        if (!usable.length) continue;
+        // Group episodes into arms: incumbent first, then relay arms, then final candidates
+        const armMap = new Map();
+        for (const ep of usable) {
+          if (ep.judgeTimeout) jtoShownCount += 1;
+          const isInc = ep.role === "incumbent";
+          const isRelay = ep.relay_stage != null;
+          const armKey = isInc ? "0:incumbent" : `${isRelay ? `1:r${ep.relay_stage}:` : "2:"}${ep.candidate || "cand"}`;
+          const rawCand = String(ep.candidate || "候选");
+          const armLabel = isInc ? "在任"
+            : isRelay ? (rawCand.endsWith("_lead") ? `r${ep.relay_stage}复` : rawCand)
+              : rawCand;
+          const armFullLabel = isInc ? "在任" : `${isRelay ? `接力阶段 ${ep.relay_stage} · ` : "候选 "}${rawCand}`;
+          if (!armMap.has(armKey)) {
+            armMap.set(armKey, { key: armKey, label: armLabel, fullLabel: armFullLabel, isInc, isRelay, candidate: ep.candidate, episodes: [] });
+          }
+          armMap.get(armKey).episodes.push(ep);
+        }
+        const arms = [...armMap.values()].sort((a, b) => a.key.localeCompare(b.key)).map((arm) => {
+          arm.episodes.sort((a, b) => (timeOf(a.started_at) ?? 0) - (timeOf(b.started_at) ?? 0)
+            || String(a.task).localeCompare(String(b.task)) || (a.replicate ?? 0) - (b.replicate ?? 0));
+          const scores = arm.episodes.map((e) => e.score);
+          const cleanScores = arm.episodes.filter((e) => !e.judgeTimeout).map((e) => e.score);
+          const scaleScores = excludeJudgeTimeout && cleanScores.length ? cleanScores : scores;
+          return {
+            ...arm,
+            mean: mean(scores),
+            min: Math.min(...scores),
+            max: Math.max(...scores),
+            scaleMin: Math.min(...scaleScores),
+            scaleMax: Math.max(...scaleScores),
+            hasJudgeTimeout: arm.episodes.some((e) => e.judgeTimeout),
+          };
+        });
+        genCols.push({ round, generation: round.generation, arms, weight: Math.max(1, 0.55 + arms.length * 0.48) });
+      }
+      const allEps = genCols.flatMap((col) => col.arms.flatMap((arm) => arm.episodes));
+      if (!allEps.length) {
+        return hint(taskFilter ? `任务 ${taskShort(catalog, taskFilter)} 还没有已评分回合。` : "还没有已评分回合。");
+      }
+      const scaleEps = excludeJudgeTimeout ? allEps.filter((e) => !e.judgeTimeout) : allEps;
+      const scaleScores = (scaleEps.length ? scaleEps : allEps).map((e) => e.score);
+      const reference = bestReference(view, taskFilter || null);
+      const yVals = [...scaleScores, ...(reference ? [reference.value] : [])];
+      let lo = Math.min(...yVals);
+      let hi = Math.max(...yVals);
+      const pad = Math.max((hi - lo) * 0.12, 0.008);
+      lo -= pad;
+      hi += pad;
+      const { ticks, digits } = niceTicks(lo, hi, 4);
+      const plotH = S.height - S.top - S.bottom;
+      const y = (value) => S.top + (1 - (value - lo) / (hi - lo)) * plotH;
+      const clampY = (py) => Math.max(S.top, Math.min(S.height - S.bottom, py));
+      const totalWeight = genCols.reduce((s, col) => s + col.weight, 0);
+      const width = Math.max(S.width, S.left + S.right + Math.round(totalWeight * 108));
+      const plotW = width - S.left - S.right;
+      let cursor = S.left;
+      for (const col of genCols) {
+        col.x0 = cursor;
+        col.x1 = cursor + (col.weight / totalWeight) * plotW;
+        col.cx = (col.x0 + col.x1) / 2;
+        cursor = col.x1;
+        const armCount = Math.max(1, col.arms.length);
+        const armSpan = (col.x1 - col.x0 - 20) / armCount;
+        col.arms.forEach((arm, idx) => {
+          arm.cx = col.x0 + 10 + (idx + 0.5) * armSpan;
+          arm.span = armSpan;
+        });
+      }
+      const parts = [];
+      ticks.forEach((tick) => parts.push(
+        h("line", { key: `g${tick}`, className: "grid", x1: S.left, x2: width - S.right, y1: y(tick), y2: y(tick) }),
+        h("text", { key: `t${tick}`, x: S.left - 8, y: y(tick) + 4, textAnchor: "end" }, signed(tick, digits)),
+      ));
+      parts.push(h("text", { key: "axis", x: 4, y: 13 },
+        taskFilter
+          ? `单回合隐藏期成绩 · ${taskName(catalog, taskFilter)}`
+          : excludeJudgeTimeout ? "单回合隐藏期成绩（纵轴排除裁判超时）" : "单回合隐藏期成绩（按代与版本展开）"));
+      if (lo < 0 && hi > 0) {
+        parts.push(
+          h("line", { key: "zero", className: "zero", x1: S.left, x2: width - S.right, y1: y(0), y2: y(0) }),
+          h("text", { key: "zero-t", x: S.left + 4, y: y(0) - 4 }, "0 = 朴素预报"),
+        );
+      }
+      const marginLabels = [];
+      if (reference && reference.value >= lo && reference.value <= hi) {
+        parts.push(h("line", { key: "ref", className: "ref", x1: S.left, x2: width - S.right, y1: y(reference.value), y2: y(reference.value) }));
+        marginLabels.push({ key: "ref-t", y: y(reference.value), cls: "ref-t",
+          text: `${REFERENCE_NAMES[reference.name] || reference.name} ${signed(reference.value, 3)}` });
+      }
+      // Generation separators + labels
+      genCols.forEach((col, idx) => {
+        if (idx > 0) {
+          parts.push(h("line", { key: `sep${idx}`, className: "sep", x1: col.x0, x2: col.x0, y1: S.top, y2: S.height - S.bottom }));
+        }
+        parts.push(h("text", { key: `x${idx}`, x: col.cx, y: S.height - S.bottom + 20, textAnchor: "middle", className: "strong" },
+          `第 ${col.generation} 代`));
+        const epTotal = col.arms.reduce((s, a) => s + a.episodes.length, 0);
+        parts.push(h("text", { key: `xs${idx}`, x: col.cx, y: S.height - S.bottom + 36, textAnchor: "middle" }, `${epTotal} 回合`));
+      });
+      // Trend lines across generations: incumbent mean & best candidate mean
+      const incTrend = [];
+      const bestCandTrend = [];
+      genCols.forEach((col) => {
+        const incArm = col.arms.find((a) => a.isInc);
+        if (incArm && isNum(incArm.mean)) incTrend.push({ x: incArm.cx, y: clampY(y(incArm.mean)), gen: col.generation, val: incArm.mean });
+        const candArms = col.arms.filter((a) => !a.isInc && !a.isRelay);
+        const pool = candArms.length ? candArms : col.arms.filter((a) => !a.isInc);
+        if (pool.length) {
+          const best = pool.reduce((a, b) => (b.mean > a.mean ? b : a));
+          bestCandTrend.push({ x: best.cx, y: clampY(y(best.mean)), gen: col.generation, label: best.label, val: best.mean });
+        } else if (incArm && col.generation === 0 && isNum(incArm.mean)) {
+          bestCandTrend.push({ x: incArm.cx, y: clampY(y(incArm.mean)), gen: 0, label: "起点", val: incArm.mean });
+        }
+      });
+      if (incTrend.length >= 2) {
+        parts.push(h("path", { key: "ep-inc-line", className: "ep-inc-line",
+          d: incTrend.map((p, i) => `${i ? "L" : "M"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ") },
+        h("title", null, `在任回合均值轨迹：${incTrend.map((p) => `第${p.gen}代 ${signed(p.val, 3)}`).join(" → ")}`)));
+      }
+      if (bestCandTrend.length >= 2) {
+        parts.push(h("path", { key: "ep-best-line", className: "ep-best-line",
+          d: bestCandTrend.map((p, i) => `${i ? "L" : "M"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ") },
+        h("title", null, `每代最佳候选回合均值：${bestCandTrend.map((p) => `第${p.gen}代(${p.label}) ${signed(p.val, 3)}`).join(" → ")}`)));
+      }
+      // Plot arms & individual episodes
+      genCols.forEach((col, gIdx) => {
+        const adoptedName = col.round.adopted;
+        const placedArmLabels = [];
+        col.arms.forEach((arm, aIdx) => {
+          const isAdopted = Boolean(!arm.isInc && !arm.isRelay && adoptedName && arm.candidate === adoptedName);
+          const candSide = !arm.isInc && !arm.isRelay ? byGenCandSide.get(`${col.generation}:${arm.candidate}`) : null;
+          const color = arm.isInc ? "var(--dsw-alias-label-primary)"
+            : (isAdopted || candSide === "above") ? "var(--dsw-alias-state-success-primary)"
+              : candSide === "promising" ? "var(--dsw-alias-state-warn-primary)"
+                : (candSide === "below" || arm.hasJudgeTimeout) ? "var(--dsw-alias-state-error-primary)"
+                  : arm.isRelay ? "var(--dsw-alias-label-tertiary)"
+                    : "var(--dsw-alias-state-business-primary)";
+          if (arm.episodes.length >= 2) {
+            parts.push(h("line", { key: `st${gIdx}-${aIdx}`, className: "ep-stem",
+              x1: arm.cx, x2: arm.cx, y1: clampY(y(arm.scaleMax)), y2: clampY(y(arm.scaleMin)) }));
+          }
+          // Arm mean tick
+          parts.push(h("line", { key: `mn${gIdx}-${aIdx}`, className: "ep-mean",
+            x1: arm.cx - 8, x2: arm.cx + 8, y1: clampY(y(arm.mean)), y2: clampY(y(arm.mean)), style: { stroke: color } },
+          h("title", null, `第 ${col.generation} 代 ${arm.fullLabel}：${arm.episodes.length} 个回合，均值 ${signed(arm.mean, 4)}（范围 ${signed(arm.min, 3)} ~ ${signed(arm.max, 3)}）`
+            + `${arm.hasJudgeTimeout ? "\n⚠ 含隐藏期裁判评分超时回合" : ""}`)));
+          // Arm micro-label at top of stem (staggered if adjacent labels would collide)
+          let lblY = Math.max(S.top + 9, clampY(y(arm.scaleMax)) - 7);
+          for (let step = 0; step < 3; step += 1) {
+            if (!placedArmLabels.some((p) => Math.abs(p.x - arm.cx) < 38 && Math.abs(p.y - lblY) < 12)) break;
+            lblY = Math.min(S.height - S.bottom - 4, lblY + 12);
+          }
+          placedArmLabels.push({ x: arm.cx, y: lblY });
+          parts.push(h("text", { key: `al${gIdx}-${aIdx}`, x: arm.cx, y: lblY,
+            textAnchor: "middle", style: { fontSize: "10px", fill: color } },
+          h("title", null, arm.fullLabel), arm.label));
+          // Individual episode points (jittered deterministically in order)
+          const jitterW = Math.min(18, Math.max(4, arm.span * 0.48));
+          arm.episodes.forEach((ep, eIdx) => {
+            const frac = arm.episodes.length === 1 ? 0 : (eIdx / (arm.episodes.length - 1)) - 0.5;
+            const px = arm.cx + frac * jitterW;
+            const rawPy = y(ep.score);
+            const py = clampY(rawPy);
+            const clipped = rawPy > S.height - S.bottom + 1 || rawPy < S.top - 1;
+            const isTmpl = ep.sourceKind === "template";
+            const isAgentTimeout = ep.status === "timeout";
+            const isJto = ep.judgeTimeout;
+            const clickable = Boolean(ep.episode && !ep.fast_track);
+            const sourceText = ep.fast_track ? "快速通道模板直评" : ep.sourceKind === "template" ? "按起始模板评分"
+              : ep.sourceKind === "own" ? "按智能体自写程序评分" : "评分程序来源未记";
+            const dotColor = isJto ? "var(--dsw-alias-state-error-primary)" : color;
+            const tip = `${ep.episode || "模板直评"} · 第 ${col.generation} 代 ${arm.fullLabel}\n任务：${taskShort(catalog, ep.task)}（重复 #${(ep.replicate ?? 0) + 1}）`
+              + `\n隐藏期成绩 ${signed(ep.score, 4)}${isNum(ep.best_local) ? ` · 本地最好 ${signed(ep.best_local, 4)}` : ""}`
+              + `${isJto ? `\n⚠ 裁判评分超时 (${ep.score_status}${ep.score_rejudged ? " · 复判确认" : ""})` : ""}`
+              + `\n${sourceText} · ${(EP_STATUS[ep.status] || [ep.status])[0]}${isNum(ep.seconds) ? ` · ${duration(ep.seconds)}` : ""}${ep.tokens ? ` · ${tokens(ep.tokens)} token` : ""}`
+              + `${clickable ? "\n点击打开该回合详情" : ""}`;
+            if (clipped && excludeJudgeTimeout) {
+              parts.push(h("text", {
+                key: `ep${gIdx}-${aIdx}-${ep.episode || eIdx}`,
+                className: "ep-dot clip-mark",
+                x: px, y: rawPy > S.height - S.bottom ? S.height - S.bottom - 1 : S.top + 8,
+                textAnchor: "middle",
+                style: { fill: "var(--dsw-alias-state-error-primary)" },
+                onClick: clickable ? () => go({ page: "episode", id: ep.episode, back }) : undefined,
+              }, h("title", null, tip), rawPy > S.height - S.bottom ? "▼" : "▲"));
+              return;
+            }
+            const common = {
+              key: `ep${gIdx}-${aIdx}-${ep.episode || eIdx}`,
+              className: "ep-dot",
+              onClick: clickable ? () => go({ page: "episode", id: ep.episode, back }) : undefined,
+              style: {
+                fill: isTmpl ? "var(--dsw-alias-bg-base)" : dotColor,
+                stroke: dotColor,
+                strokeWidth: (isAgentTimeout || isJto) ? 2.0 : 1.4,
+                strokeDasharray: (isAgentTimeout || isJto) ? "2 1.5" : undefined,
+                opacity: isJto ? 0.95 : isTmpl ? 0.9 : 0.78,
+              },
+            };
+            parts.push(isTmpl
+              ? h("rect", { ...common, x: px - 3.3, y: py - 3.3, width: 6.6, height: 6.6, rx: 1 }, h("title", null, tip))
+              : h("circle", { ...common, cx: px, cy: py, r: 3.6 }, h("title", null, tip)));
+          });
+        });
+      });
+      const lastInc = incTrend[incTrend.length - 1];
+      const lastBest = bestCandTrend[bestCandTrend.length - 1];
+      if (lastInc) marginLabels.push({ key: "mi", y: lastInc.y, cls: "strong", text: `在任均值 ${signed(lastInc.val, 3)}` });
+      if (lastBest && lastBest.gen > 0) marginLabels.push({ key: "mb", y: lastBest.y, cls: "ref-t", text: `最佳候选 ${signed(lastBest.val, 3)}` });
+      marginLabels.sort((a, b) => a.y - b.y);
+      for (let i = 1; i < marginLabels.length; i += 1) marginLabels[i].y = Math.max(marginLabels[i].y, marginLabels[i - 1].y + 16);
+      marginLabels.forEach((lbl) => parts.push(h("text", { key: lbl.key, x: width - S.right + 8, y: lbl.y + 4, className: lbl.cls }, lbl.text)));
+
+      return h(Fragment, null,
+        h("div", { className: "eg-chart" }, h("svg", {
+          viewBox: `0 0 ${width} ${S.height}`, role: "img", "aria-label": "各代单回合隐藏期成绩分布",
+          style: { minWidth: `${Math.round(width * 0.8)}px` },
+        }, parts)),
+        h("div", { className: "eg-legend eg-chart" },
+          h("span", null, "● 实心圆：智能体自写程序（或旧版未记）"),
+          h("span", null, "□ 空心方：按起始模板评分 / 模板直评"),
+          h("span", null, "虚线边：到时结束 / 裁判超时回合（红框）"),
+          h("span", null, "粗横杠：该版本本代均值；点击任意点打开回合详情"),
+          jtoShownCount ? h("span", { className: "eg-bad" }, `含 ${jtoShownCount} 个裁判评分超时回合`) : null,
+          skippedCount ? h("span", { className: "eg-warn" }, `另有 ${skippedCount} 个故障/无效回合未计入`) : null));
     }
 
     function LiveIntraGenPanel({ view, catalog, go, liveInfo }) {
@@ -3067,27 +4339,146 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
 
     function ScoreCard({ view, catalog, onPick, go, liveInfo }) {
+      const [tab, setTab] = useState("generations");
+      const [zoom, setZoom] = useState("full");
+      const [showRelay, setShowRelay] = useState(false);
+      const [epShowRelay, setEpShowRelay] = useState(false);
+      const [epHideJto, setEpHideJto] = useState(false);
+      const [taskFilter, setTaskFilter] = useState("");
+      const analytics = useMemo(() => evolutionAnalytics(view, catalog, liveInfo), [view, catalog, liveInfo]);
       const level = versionLevels(view);
-      const hasSettled = lastAttempts(view).some((round) => isNum(level(round.incumbent)));
+      const hasSettled = analytics.rounds.some((round) => isNum(level(round.incumbent)));
       const hasLive = Boolean(liveInfo);
       if (!hasSettled && !hasLive) return null; // nothing scored yet
-      const chart = h(ScoreChart, { view, catalog, onPick, liveInfo });
       const icon = (body) => h("svg", { width: 28, height: 14, "aria-hidden": "true" }, body);
-      return h(Card, { title: "成绩怎样变化", hint: "横线是在任版本（当前在用的版本）的成绩：平着表示没有换版本，往上跳一次就是换上了更好的版本。每个圆点是一个候选，竖线是它和在任版本之差的误差范围；进行中的一代用虚线标出实时暂估进展。点一个候选，看那一代的过程。" },
-        h("div", { className: "eg-chart" }, chart),
+      const ep = analytics.episodeStats;
+      const adoptionsCount = (view.adoptions || []).length;
+      const bestFrontier = analytics.overallBest;
+      const lastFrontier = analytics.frontier[analytics.frontier.length - 1];
+      const liveCandidate = !bestFrontier ? analytics.overallLiveBest : null;
+      const bestLive = liveCandidate && (liveCandidate.finalGate || !analytics.overallRelayBest) ? liveCandidate : null;
+      const bestRelay = !bestFrontier && !bestLive ? analytics.overallRelayBest : null;
+      const lastRelay = !bestFrontier && !bestLive ? analytics.relayFrontier[analytics.relayFrontier.length - 1] : null;
+      const shownFrontier = bestFrontier || bestLive || bestRelay;
+      const relayStageText = bestRelay
+        ? (Array.isArray(bestRelay.relayStages) && bestRelay.relayStages.length >= 2
+          && bestRelay.relayStages[0] !== bestRelay.relayStages[bestRelay.relayStages.length - 1]
+          ? `${bestRelay.relayStages[0]}–${bestRelay.relayStages[bestRelay.relayStages.length - 1]}`
+          : String(bestRelay.relayStage))
+        : "";
+      const tmplRatio = ep.knownSourceCount > 0 ? Math.round((ep.templateCount / ep.knownSourceCount) * 100) : null;
+      const ownRatio = ep.knownSourceCount > 0 ? Math.round((ep.ownCount / ep.knownSourceCount) * 100) : null;
+      const seedSeriesText = !adoptionsCount && analytics.seedSeries.length >= 2
+        ? `尚未换版本（各代实测 ${analytics.seedSeries.map((s) => signed(s.mean, 3)).join(" → ")}）`
+        : adoptionsCount ? `已采纳 ${adoptionsCount} 次` : "尚未换版本（保留起点）";
+      const tplProgressText = analytics.bestTemplate && isNum(analytics.bestTemplate.mean)
+        && (!isNum(analytics.seedTemplate) || analytics.bestTemplate.mean - analytics.seedTemplate >= 0.005)
+        ? ` · 模板直评 ${isNum(analytics.seedTemplate) ? `${signed(analytics.seedTemplate, 3)} → ` : ""}${analytics.bestTemplate.label} ${signed(analytics.bestTemplate.mean, 3)}`
+        : "";
+      const srHint = analytics.isSignedRank && analytics.srCritical !== null && analytics.srCritical >= 0
+        ? `竖线是各任务增益的符号秩位置区间（当前每代 ${analytics.effectiveK} 个候选，${analytics.srCritical === 0 ? `须 ${analytics.tasks.length}/${analytics.tasks.length} 任务全为正，竖线即最差～最好任务范围` : `允许负增益名次和 ≤ ${analytics.srCritical}`}）`
+        : "竖线是候选与在任之差的置信区间";
+      const tabs = [["generations", "按代进展"], ["tasks", "逐任务热图"], ["episodes", "回合轨迹"]];
+      return h(Card, {
+        title: "成绩怎样变化",
+        hint: `黑横线是在任版本成绩，蓝虚线连起各代最佳候选前沿（即使未采纳也能看到探索进展）；${srHint}。切换右侧视图可看逐任务瓶颈与单回合轨迹。`,
+        actions: h("span", { className: "eg-switch", role: "tablist", "aria-label": "成绩视图切换" },
+          tabs.map(([id, label]) => h("button", {
+            key: id, type: "button", role: "tab", "aria-pressed": String(tab === id),
+            onClick: () => setTab(id),
+          }, label))),
+      },
+      h("div", { className: "eg-kpi-strip" },
+        h("div", { className: "eg-kpi" },
+          h("div", { className: "eg-kpi-label" }, "在任版本轨迹"),
+          h("div", { className: "eg-kpi-val" }, `${signed(analytics.seedLevel, 3)} → ${signed(analytics.currentLevel, 3)}`),
+          h("div", { className: "eg-kpi-sub" }, seedSeriesText)),
+        h("div", { className: "eg-kpi" },
+          h("div", { className: "eg-kpi-label" }, "最佳候选前沿"),
+          h("div", { className: `eg-kpi-val ${shownFrontier ? toneClass(shownFrontier.delta, 3) : ""}` },
+            shownFrontier
+              ? `${shownFrontier.label} ${signed(shownFrontier.after, 3)} (${signed(shownFrontier.delta, 3)})`
+              : "暂无比较"),
+          h("div", { className: "eg-kpi-sub" }, bestFrontier
+            ? `${bestFrontier.better}/${bestFrontier.total} 任务更好${lastFrontier && lastFrontier.label !== bestFrontier.label ? ` · 最新代最佳 ${lastFrontier.label} (${signed(lastFrontier.delta, 3)})` : ""}${tplProgressText}`
+            : bestLive
+              ? `${bestLive.finalGate ? "全量终审" : "本代"}暂估${bestLive.delta > 0 ? "领先" : "最高"}${bestLive.paired > 0 ? ` · ${bestLive.better}/${bestLive.paired} 任务更好` : ""}（进行中${bestLive.totalTasks > 0 ? ` ${bestLive.paired}/${bestLive.totalTasks}` : ""}）`
+              : bestRelay
+                ? `接力阶段 ${relayStageText} ${bestRelay.delta > 0 ? "快筛暂领先" : "快筛最高"} · ${bestRelay.better}/${bestRelay.total} 任务更好${lastRelay && lastRelay.label !== bestRelay.label ? ` · 最新代 ${lastRelay.label} (${signed(lastRelay.delta, 3)})` : ""}${bestRelay.finished ? "（未进全量终审）" : "（待全量终审）"}`
+                : "完成第 1 代比较后显示")),
+        h("div", { className: "eg-kpi" },
+          h("div", { className: "eg-kpi-label" }, "有效回合与来源"),
+          h("div", { className: "eg-kpi-val" }, `${ep.usableCount} / ${ep.total} 回合`),
+          h("div", { className: "eg-kpi-sub" }, [
+            tmplRatio !== null ? `模板 ${tmplRatio}% · 自写 ${ownRatio}%` : ep.fastCount ? `含 ${ep.fastCount} 次模板直评` : null,
+            ep.judgeTimeoutCount ? `裁判超时 ${ep.judgeTimeoutCount}` : null,
+            ep.timeoutCount ? `回合到时 ${ep.timeoutCount}` : null,
+            ep.failCount ? `故障 ${ep.failCount}` : null,
+          ].filter(Boolean).join(" · ") || "全部正常完成")),
+        h("div", { className: "eg-kpi" },
+          h("div", { className: "eg-kpi-label" }, "同任务重复离散度"),
+          h("div", { className: `eg-kpi-val ${isNum(ep.meanSpread) && ep.meanSpread >= Math.max(0.015, analytics.minDelta * 3) ? "eg-warn" : ""}` },
+            isNum(ep.meanSpread) ? `±${plain(ep.meanSpread, 3)}` : ep.fastCount && !ep.agentCount ? "确定性 0.000" : "–"),
+          h("div", { className: "eg-kpi-sub" }, isNum(ep.meanSpread)
+            ? `${ep.replicatePairs} 组重复 · 最大极差 ${plain(ep.maxSpread, 3)}（门槛 ${plain(analytics.minDelta, 3)}）`
+            : "每任务 ≥ 2 次重复时统计"))),
+      tab === "generations" ? h(Fragment, null,
+        h("div", { className: "eg-chart-controls" },
+          h("span", { className: "eg-switch" }, [
+            ["full", "纵轴：含完整区间"],
+            ["focus", "纵轴：聚焦均值（防极端误差棒压缩）"],
+          ].map(([mode, text]) => h("button", {
+            key: mode, type: "button", "aria-pressed": String(zoom === mode), onClick: () => setZoom(mode),
+          }, text))),
+          analytics.hasCompletedRelay ? h("span", { className: "eg-switch" }, [
+            [false, "仅终审候选"],
+            [true, "含代内接力阶段"],
+          ].map(([flag, text]) => h("button", {
+            key: String(flag), type: "button", "aria-pressed": String(showRelay === flag), onClick: () => setShowRelay(flag),
+          }, text))) : null),
+        h("div", { className: "eg-chart" }, h(ScoreChart, { view, catalog, onPick, liveInfo, zoom, showRelay })),
         h("div", { className: "eg-legend eg-chart" },
-          h("span", null, icon(h("line", { className: "trunk", x1: 1, x2: 27, y1: 7, y2: 7 })), "在任版本的成绩"),
+          h("span", null, icon(h("line", { className: "trunk", x1: 1, x2: 27, y1: 7, y2: 7 })), "在任版本参考线"),
+          h("span", null, icon(h("line", { className: "frontier", x1: 1, x2: 27, y1: 11, y2: 3 })), "各代最佳候选前沿"),
           h("span", null, icon(h("g", { className: "cand", "data-side": "above" }, h("line", { x1: 14, x2: 14, y1: 1, y2: 13 }), h("circle", { cx: 14, cy: 7, r: 4 }))),
-            "候选：整段竖线在横线上方，才算可信地更好"),
+            "区间整段在横线上方（可信更好）"),
+          h("span", null, icon(h("g", { className: "cand", "data-side": "promising" }, h("line", { x1: 14, x2: 14, y1: 1, y2: 13 }), h("circle", { cx: 14, cy: 7, r: 4 }))),
+            "均分超门槛且过半任务更好，但区间跨零"),
           h("span", null, icon(h("g", { className: "cand", "data-side": "noise" }, h("line", { x1: 14, x2: 14, y1: 1, y2: 13 }), h("circle", { cx: 14, cy: 7, r: 4 }))),
-            "竖线跨过横线：差别在误差内，分不清好坏"),
+            "在误差内 / 未超门槛"),
           h("span", null, icon(h("g", { className: "cand", "data-side": "below" }, h("line", { x1: 14, x2: 14, y1: 1, y2: 13 }), h("circle", { cx: 14, cy: 7, r: 4 }))),
-            "整段在下方：可信地更差"),
+            "整段在下方（可信更差）"),
           h("span", null, icon(h("line", { className: "adopt", x1: 1, x2: 27, y1: 12, y2: 2 })), "采纳"),
-          hasLive ? h("span", null, icon(h("line", { className: "live-link", x1: 1, x2: 27, y1: 12, y2: 2 })), "当前代进行中（暂估，随已完成回合更新）") : null,
-          (view.ancestry || []).length ? h("span", null, icon(h("line", { className: "before", x1: 1, x2: 27, y1: 12, y2: 2 })), "此前的运行（起点是怎么来的）") : null,
-          h("span", null, icon(h("line", { className: "ref", x1: 1, x2: 27, y1: 7, y2: 7 })), "对照：宿主内置的预报方法（不参与进化）")),
-        h(LiveIntraGenPanel, { view, catalog, go, liveInfo }));
+          h("span", null, icon(h("line", { className: "gate-band", x1: 1, x2: 27, y1: 7, y2: 7 })), `实用门槛 +${plain(analytics.minDelta, 3)}`),
+          hasLive ? h("span", null, icon(h("line", { className: "live-link", x1: 1, x2: 27, y1: 12, y2: 2 })), "当前代进行中（暂估）") : null,
+          (view.ancestry || []).length ? h("span", null, icon(h("line", { className: "before", x1: 1, x2: 27, y1: 12, y2: 2 })), "此前的运行") : null,
+          h("span", null, icon(h("line", { className: "ref", x1: 1, x2: 27, y1: 7, y2: 7 })), "对照：宿主内置方法")))
+        : tab === "tasks" ? h(TaskEvolutionMatrix, { view, catalog, onPick, liveInfo })
+          : h(Fragment, null,
+            h("div", { className: "eg-chart-controls" },
+              h("label", { style: { display: "inline-flex", alignItems: "center", gap: "8px", fontSize: "12.5px" } },
+                h("span", { className: "eg-faint" }, "筛选任务"),
+                h("select", { className: "eg-input", style: { width: "auto", padding: "4px 10px" },
+                  value: taskFilter, onChange: (event) => setTaskFilter(event.target.value) },
+                h("option", { value: "" }, `全部 ${analytics.tasks.length} 个训练任务`),
+                analytics.tasks.map((task) => h("option", { key: task, value: task }, taskShort(catalog, task))))),
+              analytics.hasCompletedRelay && analytics.hasFinalEpisodes ? h("span", { className: "eg-switch" }, [
+                [false, "仅终审回合"],
+                [true, "含代内接力"],
+              ].map(([flag, text]) => h("button", {
+                key: String(flag), type: "button", "aria-pressed": String(epShowRelay === flag), onClick: () => setEpShowRelay(flag),
+              }, text))) : null,
+              ep.judgeTimeoutCount > 0 ? h("span", { className: "eg-switch" }, [
+                [false, "纵轴：含全部回合"],
+                [true, "纵轴：排除裁判超时"],
+              ].map(([flag, text]) => h("button", {
+                key: String(flag), type: "button", "aria-pressed": String(epHideJto === flag), onClick: () => setEpHideJto(flag),
+              }, text))) : null),
+            h(EpisodeTrajectoryChart, { view, catalog, go, liveInfo, taskFilter, showRelay: epShowRelay, excludeJudgeTimeout: epHideJto })),
+      analytics.diagnostics.length ? h("div", { className: "eg-diag" },
+        analytics.diagnostics.map((item) => h(Alert, { key: item.kind, tone: item.tone },
+          h("b", null, `${item.title}：`), item.detail))) : null,
+      h(LiveIntraGenPanel, { view, catalog, go, liveInfo }));
     }
 
     function HarnessCard({ view }) {
@@ -3125,13 +4516,21 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     function ConfigCard({ view, catalog, go }) {
       const config = view.config || {};
       const stages = relayCount(config);
+      const trainTasks = (view.suite?.train || []).length;
+      const finalCap = stages > 1
+        ? effectiveRelayFinalists(config.candidates, {
+          tasks: trainTasks,
+          test: view.gates?.test,
+          confidence: isNum(view.gates?.confidence) ? view.gates.confidence : 0.95,
+        })
+        : Number(config.candidates || 1);
       const relayText = stages > 1
-        ? `${stages} 阶段接力（每阶段 ${config.relay_candidates || `自动 ${Math.min(4, Math.max(2, Number(config.candidates || 1)))}`} 候选 × ${config.relay_batch || "自动分层"} 任务） → 终审 ${config.candidates} 候选`
+        ? `${stages} 阶段接力（每阶段 ${config.relay_candidates || `自动 ${Math.min(4, Math.max(2, Number(config.candidates || 1)))}`} 候选 × ${config.relay_batch || "自动分层"} 任务） → 终审${finalCap < Number(config.candidates || 1) ? `上限 ${finalCap}（配置 ${config.candidates}）` : ` ${finalCap} `}候选`
         : Number(config.relay_stages || 1) > 1
           ? `设了 ${config.relay_stages} 阶段，但每代评审 ${config.evolver_minutes} 分钟不够每阶段 15 分钟，0.6.0 起按单段全量运行`
           : "关闭（单段全量）";
       const fastText = config.template_fast_track ? "纯模板候选一律走快速通道"
-        : config.auto_fast_track ? "智能体九成以上保留模板时，纯模板候选自动走快速通道（最后一代仍跑智能体）" : "常规双层回合";
+        : config.auto_fast_track ? "智能体 85% 以上保留模板时，纯模板候选自动走快速通道（最后一代仍跑智能体）" : "常规双层回合";
       return h(Card, { title: "运行配置", actions: h(Button, { onClick: () => go({ tab: "expert", page: null }) }, "写专家建议") },
         h(KV, { pairs: [
           ["代数 × 每代候选", `${config.generations} × ${config.candidates}`],
@@ -3176,8 +4575,13 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
 
     /** The critical count of a signed-rank suite for k candidates a round (−1: the test cannot pass); null otherwise. */
     function rankCritical(suite, k) {
-      const value = suite?.signed_rank_critical?.[String(Math.min(6, Math.max(1, Number(k) || 1)))];
-      return Number.isInteger(value) ? value : null;
+      const req = Math.max(1, Math.trunc(Number(k) || 1));
+      const value = suite?.signed_rank_critical?.[String(req)];
+      if (Number.isInteger(value)) return value;
+      const n = suite?.train?.length || 0;
+      if (suite?.gates?.test !== "signed_rank" || n < 3) return null;
+      const conf = isNum(suite?.gates?.confidence) ? suite.gates.confidence : 0.95;
+      return signedRankCritical(n, (1 - conf) / (2 * req));
     }
 
     /** A signed-rank suite's gate in words for k candidates a round; "" for a t-interval suite or one that cannot pass. */
@@ -3200,9 +4604,14 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           + (repeats >= 2 ? `每个版本每个任务有 ${repeats} 个回合，所以还要没有任务可信地变差超过 ${plain(suite.gates?.task_cap ?? 0.03, 2)}（单任务否决）。`
             : "每个版本每个任务只有 1 个回合时，单任务否决不起作用。");
       }
-      if (rankCritical(suite, k) !== null) return `${head}${k || 1} 个候选时，这个任务组的训练任务太少，符号秩检验通不过；请减少每代的候选数。`;
+      const c1 = suite?.gates?.test === "signed_rank" && (suite.train?.length || 0) >= 3
+        ? (rankCritical(suite, 1) ?? signedRankCritical(suite.train.length, (1 - (suite.gates?.confidence ?? 0.95)) / 2))
+        : null;
+      if (c1 !== null && c1 >= 0 && rankCritical(suite, k) !== null) {
+        return `${head}${k || 1} 个候选时，这个任务组的训练任务太少，符号秩检验通不过；请减少每代的候选数。`;
+      }
       if (suite.train.length < 3) return `${head}训练任务少于 3 个时，区间只反映任务内的随机差异，算不上真正的检验。`;
-      return `${head}采纳看各训练任务增益的 t 区间：区间下限大于 0、平均增益也超过门槛，才算可信。在一个已经不错的版本附近，`
+      return `${head}${c1 !== null && c1 < 0 ? "训练任务数不足以运行符号秩检验，自动回退为" : "采纳看"}各训练任务增益的 t 区间：区间下限大于 0、平均增益也超过门槛，才算可信。在一个已经不错的版本附近，`
         + "各任务增益的差别主要来自任务本身，所以训练任务越多，越小的增益也能确认；同一任务多跑几次帮助不大。";
     }
     function NewEvolution({ go, catalog, catalogError }) {
@@ -3288,10 +4697,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         + "模型调用经 ecogym 的本机网关转发：真实密钥留在本机，沙箱里只有一次性令牌，每次调用都记入轨迹。"
         + (fallback ? ` DSH 自己的默认模型是 ${fallback.provider}/${fallback.model}。` : "");
       const n = suite?.train?.length || 0;
-      const g = Number(values.generations) || 0;
-      const k = Number(values.candidates) || 0;
-      const r = Number(values.repeats) || 0;
-      const c = Math.max(1, Number(values.concurrency) || 1);
+      const g = Math.max(0, Math.trunc(Number(values.generations) || 0));
+      const k = Math.max(0, Math.trunc(Number(values.candidates) || 0));
+      const r = Math.max(0, Math.trunc(Number(values.repeats) || 0));
+      const c = Math.max(1, Math.trunc(Number(values.concurrency) || 1));
       const m = Number(values.minutes) || 0;
       const em = Number(values.evolver_minutes) || 0;
       const slowModel = /sage|reasoner|\bpro\b|r1|o1|o3|opus|thinking/i.test(String(values.model || ""));
@@ -3307,13 +4716,62 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         : "";
       const rsWanted = Math.max(1, Number(values.relay_stages) || 1);
       const rs = relayCount(values);
-      const rc = rs > 1 ? (Number(values.relay_candidates) > 0 ? Number(values.relay_candidates) : Math.min(4, Math.max(2, k || 1))) : 0;
-      const rb = rs > 1 ? (Number(values.relay_batch) > 0 ? Math.min(n, Number(values.relay_batch)) : (n ? Math.max(1, Math.ceil(n / rs)) : 0)) : 0;
+      const conf = suite?.gates?.confidence ?? 0.95;
+      const isSignedRank = suite?.gates?.test === "signed_rank" && n >= 3;
+      const srCrit1 = isSignedRank ? (rankCritical(suite, 1) ?? signedRankCritical(n, (1 - conf) / 2)) : null;
+      const srActive = isSignedRank && srCrit1 !== null && srCrit1 >= 0;
+      const finalK = k > 0 && rs > 1
+        ? effectiveRelayFinalists(k, {
+          tasks: n,
+          test: suite?.gates?.test,
+          confidence: conf,
+          criticalTable: suite?.signed_rank_critical,
+        })
+        : k;
+      const srCritRaw = srActive && k >= 1
+        ? (rankCritical(suite, k) ?? signedRankCritical(n, (1 - conf) / (2 * k)))
+        : null;
+      const srCrit = srActive && finalK >= 1
+        ? (rankCritical(suite, finalK) ?? signedRankCritical(n, (1 - conf) / (2 * finalK)))
+        : null;
+      const rcManual = Math.max(0, Math.trunc(Number(values.relay_candidates) || 0));
+      const rbManual = Math.max(0, Math.trunc(Number(values.relay_batch) || 0));
+      const rc = rs > 1
+        ? (rcManual > 0
+          ? Math.min(6, Math.max(1, rcManual))
+          : Math.min(4, Math.max(2, k || 1)))
+        : 0;
+      const rb = rs > 1
+        ? (rbManual > 0
+          ? Math.min(n, Math.max(1, rbManual))
+          : (n ? Math.max(1, Math.ceil(n / rs)) : 0))
+        : 0;
+      const candGateWarn = srCritRaw !== null && srCritRaw < 0
+        ? {
+          tone: "danger",
+          quickFix: true,
+          text: `当前每代终审候选数为 ${k}，超过 ${n} 个训练任务的符号秩检验上限，任何候选都无法通过采纳门槛${rs > 1 ? "（启动前校验按此配置值检查）" : ""}；请将「每代终审候选数」调小。`,
+        }
+        : srActive && rs > 1 && finalK < k && srCrit !== null && srCrit > 0
+          ? {
+            tone: "info",
+            quickFix: false,
+            text: `已开启 ${rs} 阶段接力进化：每阶段仍探索 ${rc} 个候选，但进入全量终审时后端会自动把候选数从 ${k} 上限收敛为 ${finalK} 个（${n} 个任务符号秩 c = ${srCrit}），避免 Bonferroni 悬崖。`,
+          }
+          : srCrit === 0
+            ? {
+              tone: "warning",
+              quickFix: k > 1,
+              text: k > 1
+                ? `当前每代终审候选数为 ${k}，Bonferroni 校正会把 ${n} 个训练任务的符号秩门槛收紧为「${n}/${n} 全部更好」（c = 0），单个任务的随机波动就会挡下高分候选。建议终审候选设为 1–2 个，并用「2 阶段接力进化」探索更多候选（不增加 Bonferroni 惩罚）。`
+                : `当前任务组仅有 ${n} 个训练任务，即使每代 1 个终审候选，符号秩门槛仍要求「${n}/${n} 全部更好」（c = 0），单个任务的随机波动就会挡下高分候选。`,
+            }
+            : null;
       const relayEpsPerGen = rs > 1 ? rs * rb * rc : 0;
-      const episodes = n * r + g * (n * r * (k + 1) + relayEpsPerGen);
+      const episodes = n * r + g * (n * r * (finalK + 1) + relayEpsPerGen);
       const evolverSessions = g * rs;
       const relayHoursPerGen = rs > 1 ? (rs * Math.ceil((rb * rc) / c) * m) / 60 : 0;
-      const hours = (Math.ceil((n * r) / c) * m + g * ((Number(values.evolver_minutes) || 0) + Math.ceil((n * r * (k + 1)) / c) * m)) / 60 + g * relayHoursPerGen;
+      const hours = (Math.ceil((n * r) / c) * m + g * ((Number(values.evolver_minutes) || 0) + Math.ceil((n * r * (finalK + 1)) / c) * m)) / 60 + g * relayHoursPerGen;
       const budget = episodes * (Number(values.tokens) || 0) + g * (Number(values.evolver_tokens) || 0);
       const field = (key, label, attrs = {}, note = "") => h("label", { className: "eg-field", key },
         h("span", null, label), h("input", { className: "eg-input", value: values[key] ?? "", onChange: set(key), ...attrs }),
@@ -3354,7 +4812,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const checked = (key) => values[key] === true || values[key] === "true";
       const check = (key, label) => h("label", { className: "eg-check", key },
         h("input", { type: "checkbox", checked: checked(key), onChange: (event) => setValues((old) => ({ ...old, [key]: event.target.checked })) }), label);
-      const estimate = `最多 ${episodes} 个回合${rs > 1 ? `（含每代 ${rs} 阶段接力快筛 ${relayEpsPerGen} 回合）` : ""}和 ${evolverSessions} 次评审会话，约 ${hours.toFixed(1)} 小时，计费 token 上限约 ${(budget / 1e6).toFixed(0)}M。`;
+      const estimate = `最多 ${episodes} 个回合${rs > 1 ? `（含每代 ${rs} 阶段接力快筛 ${relayEpsPerGen} 回合${finalK < k ? `，终审自动上限 ${finalK} 候选` : ""}）` : ""}和 ${evolverSessions} 次评审会话，约 ${hours.toFixed(1)} 小时，计费 token 上限约 ${(budget / 1e6).toFixed(0)}M。`;
       const harnessHint = String(values.harness || "").trim() === "latest"
         ? "⚠ 当前填为 latest（将继承以往运行的最新采纳版本，非独立实验）；常规独立实验建议保持默认 seed"
         : "seed（默认：每次独立从最原始自带版本开始进化）；如需续跑也可填 latest 或以往采纳版本的摘要前缀";
@@ -3370,7 +4828,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             field("harness", "起点 Harness", { autoComplete: "off" }, harnessHint),
             h("label", { className: "eg-field", style: { gridColumn: "1 / -1" } }, h("span", null, "标签（可选）"),
               h("input", { className: "eg-input", maxLength: 200, value: values.label, onChange: set("label"), placeholder: "说明这次运行，例如：温室任务组，10 代 × 2 个候选，低负载" }))),
-          suite ? h(Details, { summary: "这个任务组怎样决定采纳" }, hint(designText(suite, k, r)),
+          suite ? h(Details, { summary: "这个任务组怎样决定采纳" }, hint(designText(suite, srCritRaw !== null && srCritRaw < 0 ? k : finalK, r)),
             suite.notes ? h("p", { className: "eg-hint", style: { whiteSpace: "pre-wrap" } }, suite.notes) : null) : null),
         h(Card, { title: "2. 进化多久、多快" },
           h("div", { className: "eg-form" },
@@ -3390,6 +4848,23 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
               `当前自动为 ${rc} 个并行候选`) : null,
             rs > 1 ? field("relay_batch", "每接力阶段抽样任务数（0 = 自动）", { type: "number", min: 0, max: Math.max(1, n), step: 1 },
               `当前自动分层均分为每阶段 ${rb} 个任务`) : null),
+          candGateWarn ? h(Alert, { tone: candGateWarn.tone },
+            h("div", null, candGateWarn.text),
+            candGateWarn.quickFix ? h("div", { className: "eg-actions", style: { marginTop: "8px" } },
+              h(Button, {
+                variant: "outline",
+                onClick: () => setValues((old) => {
+                  const stages = Math.max(2, Number(old.relay_stages) || 2);
+                  const keepExplore = Math.max(Number(old.relay_candidates) || 0, Math.min(4, Math.max(2, Number(old.candidates) || 2)));
+                  return {
+                    ...old,
+                    candidates: "1",
+                    relay_stages: String(stages),
+                    relay_candidates: String(keepExplore),
+                    evolver_minutes: String(Math.max(Number(old.evolver_minutes) || 0, 15 * stages)),
+                  };
+                }),
+              }, "改用推荐：终审 1 候选 + 2 阶段接力")) : null) : null,
           h("div", { className: "eg-field", style: { marginTop: "14px" } }, h("span", null, "时间预算预设（回合 / 评审）"),
             h("div", { className: "eg-actions" }, TIME_PRESETS.map(([epMin, evMin, name, note]) => h(Button, {
               key: `${epMin}-${evMin}`,
@@ -3469,7 +4944,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             check("auto_resume", "自动继续：服务恢复后，或后端（DSH）重启后，后端自己接着运行"),
             check("check_adoptions", "每次采纳后，在训练任务更晚的封存时期上复核一次（只重评程序，评审看不到结果）"),
             check("template_fast_track", "快速通道：当候选仅改动 template/ 时，直接在隐藏期确定性比较模板，免跑昂贵的智能体回合"),
-            check("auto_fast_track", "自动快速通道：上一代九成以上的回合保留了起始模板、候选又只改模板时，这一代直接比较模板（最后一代仍跑智能体）"),
+            check("auto_fast_track", "自动快速通道：上一代 85% 以上的回合保留了起始模板、候选又只改模板时，这一代直接比较模板（最后一代仍跑智能体）"),
             check("early_prune", "第 0 重复后早停剪枝：每任务多重复时，若候选在首轮过半任务上显著劣于在任版本则跳过后续重复"),
             check("use_prior_runs", "跨运行参考历史经验：把以往同任务运行的候选、存档与评审笔记放进证据（默认关闭，保持每次进化完全独立）")))),
         h(Card, null, h(Details, { summary: "超时与容错参数：LLM 流式/首字节超时、收尾宽限与程序 fit/forecast 时限（单位：秒，启动时可调）" },

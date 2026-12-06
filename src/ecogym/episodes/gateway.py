@@ -851,6 +851,8 @@ class Gateway:
         self.late = 0  # calls recorded after the session was sealed: counted here only, never logged
         self.degenerate_aborts = 0  # SSE streams terminated due to degenerate repetition loops
         self._degenerate_streak = 0  # consecutive calls hitting degenerate loops (2nd+ terminates gracefully)
+        self._search_http_200 = 0  # answered HTTP 200 calls on SEARCH_PATH in this session
+        self._search_auth_failed = 0  # HTTP 401/403 auth failures on SEARCH_PATH in this session
 
     @property
     def port(self) -> int:
@@ -1109,6 +1111,12 @@ class Gateway:
         eff = self.effective_deadline(now)
         return None if eff is None else eff + self.grace_seconds
 
+    def search_auth_broken(self) -> bool:
+        """Whether web search (``SEARCH_PATH``) has already failed auth repeatedly with 0 HTTP 200 in this session."""
+
+        with self._lock:
+            return self._search_http_200 == 0 and self._search_auth_failed >= 2
+
     def refusal(self) -> str | None:
         now_awake = clock.now()
         eff = self.effective_deadline(now_awake)
@@ -1140,7 +1148,14 @@ class Gateway:
             return connection
         return http.client.HTTPSConnection(host, port, timeout=self.connect_timeout, context=context)
 
-    def record(self, entry: dict[str, Any], *, started: float | None = None, ended: float | None = None) -> None:
+    def record(
+        self,
+        entry: dict[str, Any],
+        *,
+        started: float | None = None,
+        ended: float | None = None,
+        search_auth_counted: bool = False,
+    ) -> None:
         """Count and log one call; ``started`` and ``ended`` are on the awake clock (default: now)."""
 
         began = clock.now() if started is None else started
@@ -1156,10 +1171,13 @@ class Gateway:
                 self._degenerate_streak += 1
             elif entry.get("status") == 200 and "error" not in entry:
                 self._degenerate_streak = 0
+            is_search_call = SEARCH_PATH in str(entry.get("path") or "")
             # an empty 200 is no answer: a provider coming back from an outage sent those, and sessions whose
             # only "answers" were empty would otherwise count as having run
             if entry.get("status") == 200 and "error" not in entry and ("reply" in entry or "response" in entry):
                 self.answered += 1
+                if is_search_call:
+                    self._search_http_200 += 1
                 self._outcomes.append((began, True))
                 queued = float(entry.get("queued_seconds") or 0.0)
                 if queued >= 0.5:
@@ -1203,6 +1221,8 @@ class Gateway:
                         self._stalled_spans.append((max(began, stop - idle), stop))
             else:
                 self.failed += 1
+                if not search_auth_counted and is_search_call and entry.get("status") in (401, 403):
+                    self._search_auth_failed += 1
                 self._outcomes.append((began, False))
                 detail = entry.get("error") or entry.get("response") or ("an empty reply" if entry.get("status") == 200
                                                                          else "")
@@ -1263,11 +1283,20 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
             found = gateway.upstream_for(self.path)
             if found is None:
                 return self._json(404, f"unknown route {self.path}")
-            if not gateway.permits(method, found[0], self.path[len(found[0]):].split("?", 1)[0]):
+            subpath = self.path[len(found[0]):].split("?", 1)[0]
+            if not gateway.permits(method, found[0], subpath):
                 with gateway._lock:
                     gateway.refused += 1
                 return self._json(403, f"{method} {self.path} is not open in this session: only chat completions "
                                        "on the session's own route, and web search")
+            if found[0] == PREFIX and subpath.startswith(SEARCH_PATH) and gateway.search_auth_broken():
+                with gateway._lock:
+                    gateway.refused += 1
+                return self._json(
+                    403,
+                    "web search authentication already failed repeatedly in this session; "
+                    "skipping further upstream search calls",
+                )
             reason = gateway.refusal()
             if reason:
                 with gateway._lock:
@@ -1390,6 +1419,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
             response: http.client.HTTPResponse | None = None
             reused = False
             first_chunk_at: float | None = None
+            search_auth_counted = False
             last_chunk_at: float | None = None
             writing_downstream = False
             limiter_released = False
@@ -1457,6 +1487,11 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     base_ra = 2.0 if parsed_ra is None else max(0.5, min(parsed_ra, 30.0))
                     retry_after_seconds = min(30.0, base_ra + random.uniform(0.0, 0.5))
                 content_type = response.getheader("Content-Type", "")
+                if SEARCH_PATH in str(entry.get("path") or "") and response.status in (401, 403):
+                    with gateway._lock:
+                        if not gateway._sealed:
+                            gateway._search_auth_failed += 1
+                            search_auth_counted = True
                 writing_downstream = True
                 self.send_response(response.status)
                 for hkey, value in response.getheaders():
@@ -1713,7 +1748,12 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 elif text:
                     entry["response"] = text[:RAW_LOG_LIMIT]
                 entry["seconds"] = round(time.monotonic() - started, 3)
-                gateway.record(entry, started=awake, ended=clock.now())
+                gateway.record(
+                    entry,
+                    started=awake,
+                    ended=clock.now(),
+                    search_auth_counted=search_auth_counted,
+                )
 
     return Handler
 

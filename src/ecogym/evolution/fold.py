@@ -137,6 +137,10 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             _running(view)
             if body.get("owner"):
                 view["owner"] = body["owner"]
+            if (isinstance(body.get("concurrency"), int)
+                    and not isinstance(body.get("concurrency"), bool)
+                    and body["concurrency"] > 0):
+                view["config"] = {**(view.get("config") or {}), "concurrency": body["concurrency"]}
             continue
         if event.kind == "round_started":
             view.pop("waiting", None)

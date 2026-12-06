@@ -117,8 +117,12 @@ def format_families(families: Iterable[str]) -> str:
     return " + ".join(ordered)
 
 
-def extract_model_families(template_dir: Path | None) -> frozenset[str]:
-    """Static AST extraction of canonical ML/time-series model families used by a template directory."""
+def extract_model_families(template_dir: Path | None, *, require_used: bool = False) -> frozenset[str]:
+    """Static AST extraction of canonical ML/time-series model families used by a template directory.
+
+    When ``require_used=True``, imported module/symbol tokens are only counted if their local binding is
+    actually loaded in code (preventing unused-import spoofing of hard overlap/dead-end escape hatches).
+    """
 
     if template_dir is None or not template_dir.is_dir():
         return frozenset()
@@ -137,17 +141,35 @@ def extract_model_families(template_dir: Path | None) -> frozenset[str]:
             tree = ast.parse(src, filename=path.name)
         except (OSError, SyntaxError):
             continue
+        file_imports: list[tuple[str, set[str]]] = []
+        loaded_names: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    seen_tokens.add(alias.name.split(".")[0])
+                    top = alias.name.split(".")[0]
+                    bound = alias.asname or top
+                    if require_used:
+                        file_imports.append((bound, {top}))
+                    else:
+                        seen_tokens.add(top)
             elif isinstance(node, ast.ImportFrom):
-                if node.module:
-                    seen_tokens.add(node.module.split(".")[0])
+                mod_top = node.module.split(".")[0] if node.module else ""
+                if not require_used and mod_top:
+                    seen_tokens.add(mod_top)
                 for alias in node.names:
-                    seen_tokens.add(alias.name)
+                    if require_used:
+                        if alias.name != "*":
+                            bound = alias.asname or alias.name
+                            toks = {alias.name}
+                            if mod_top:
+                                toks.add(mod_top)
+                            file_imports.append((bound, toks))
+                    else:
+                        seen_tokens.add(alias.name)
             elif isinstance(node, ast.Name):
-                seen_tokens.add(node.id)
+                if not require_used or isinstance(node.ctx, ast.Load):
+                    seen_tokens.add(node.id)
+                    loaded_names.add(node.id)
             elif isinstance(node, ast.Attribute):
                 seen_tokens.add(node.attr)
                 if node.attr in _LINALG_SOLVERS and (
@@ -155,6 +177,10 @@ def extract_model_families(template_dir: Path | None) -> frozenset[str]:
                     or (isinstance(node.value, ast.Name) and node.value.id == "linalg")
                 ):
                     has_linalg_solve = True
+        if require_used:
+            for bound, toks in file_imports:
+                if bound in loaded_names:
+                    seen_tokens.update(toks)
 
     families: set[str] = set()
     for fam_id, tokens in _FAMILY_TOKENS:

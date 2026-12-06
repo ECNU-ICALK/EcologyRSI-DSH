@@ -199,11 +199,15 @@ def stale(view: dict[str, Any]) -> bool:
 
 
 def claim_resume(ledger_path: Path, run_id: str, *, by: str, why: str | None = None, force: bool = False,
-                 expect: int | None = None) -> dict[str, Any]:
+                 expect: int | None = None, concurrency: int | None = None) -> dict[str, Any]:
     """Record that this process continues a stopped or failed run (or one whose process is gone), before it starts."""
 
     from ..kernel.ledger import LedgerConflict
 
+    if concurrency is not None and (
+        isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1
+    ):
+        raise ValueError("concurrency must be a positive integer")
     with Ledger(ledger_path) as ledger:
         events = ledger.events(run_id)
         if not events or events[0].kind != "evolve_started":
@@ -216,10 +220,13 @@ def claim_resume(ledger_path: Path, run_id: str, *, by: str, why: str | None = N
         if view["status"] == "running" and not force and not stale(view):
             raise RunBusy(f"{run_id} may still be running in another process (owner {view.get('owner') or 'unknown'}"
                           f", last event {view['updated_at']})")
-        ledger.append(run_id, "evolve_resumed",
-                      {"by": by, "why": why or view.get("stop_reason") or ("stale" if view["status"] == "running"
-                                                                           else None),
-                       "status": view["status"], "owner": owner()}, after=events[-1].seq)
+        body: dict[str, Any] = {
+            "by": by, "why": why or view.get("stop_reason") or ("stale" if view["status"] == "running" else None),
+            "status": view["status"], "owner": owner(),
+        }
+        if concurrency is not None:
+            body["concurrency"] = concurrency
+        ledger.append(run_id, "evolve_resumed", body, after=events[-1].seq)
     return view
 
 

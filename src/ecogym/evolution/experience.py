@@ -26,6 +26,7 @@ never read.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -955,6 +956,67 @@ def _extract_local_smoke_metrics(smoke: Mapping[str, Any] | None) -> dict[str, A
     return out
 
 
+JUDGE_TIMEOUT_STATUSES = frozenset({"timeout", "fit_timeout"})
+
+
+def candidate_judge_timeout_info(
+    round_: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+) -> tuple[bool, int, int]:
+    """Return ``(contaminated, timeout_episodes, total_episodes)`` for a compared candidate.
+
+    A negative hidden outcome driven by judge/scoring timeouts (e.g. an O(T²) template hitting the
+    scoring time limit and receiving severe timeout penalty scores while non-timeout tasks scored
+    positively) reflects a runtime performance bug rather than an algorithmic failure; it must neither
+    refute the algorithm's mechanism tags in the Playbook nor poison ``dead_ends`` against faster fixes.
+    """
+
+    name = str(candidate.get("name") or "")
+    digest_id = str(candidate.get("digest") or "")
+    decision = candidate.get("decision")
+    if not isinstance(decision, Mapping):
+        return False, 0, 0
+    if bool(decision.get("adopted")) or candidate.get("status") == "adopted":
+        return False, 0, 0
+
+    cand_eps = [
+        ep for ep in (round_.get("episodes") or ())
+        if isinstance(ep, Mapping)
+        and ep.get("role") == "candidate"
+        and (
+            (name and ep.get("candidate") == name)
+            or (digest_id and ep.get("harness") == digest_id)
+        )
+    ]
+    total_eps = len(cand_eps)
+    if total_eps == 0:
+        return False, 0, 0
+    jto_eps = [ep for ep in cand_eps if str(ep.get("score_status") or "") in JUDGE_TIMEOUT_STATUSES]
+    jto_count = len(jto_eps)
+    if jto_count == 0:
+        return False, 0, total_eps
+
+    jto_tasks = {str(ep.get("task") or "") for ep in jto_eps if ep.get("task")}
+    tasks_list = decision.get("tasks") or ()
+    jto_task_deltas = [
+        dv for item in tasks_list
+        if isinstance(item, Mapping)
+        and str(item.get("task") or "") in jto_tasks
+        and (dv := finite_float(item.get("delta"))) is not None
+    ]
+    non_jto_deltas = [
+        dv for item in tasks_list
+        if isinstance(item, Mapping)
+        and str(item.get("task") or "") not in jto_tasks
+        and (dv := finite_float(item.get("delta"))) is not None
+    ]
+    hurt_by_jto = any(d < 0.0 for d in jto_task_deltas)
+    non_jto_positive = bool(non_jto_deltas) and (sum(non_jto_deltas) / len(non_jto_deltas) > 0.0)
+    heavy_jto = jto_count >= max(2, math.ceil(0.20 * total_eps))
+    contaminated = bool(hurt_by_jto and (heavy_jto or non_jto_positive))
+    return contaminated, jto_count, total_eps
+
+
 def _classify_verdict(
     *,
     adopted: bool,
@@ -967,6 +1029,9 @@ def _classify_verdict(
     groups: Mapping[str, float],
     local_uq_delta: float | None,
     err_corr: float | None,
+    timeout_contaminated: bool = False,
+    judge_timeout_episodes: int = 0,
+    total_episodes: int = 0,
 ) -> tuple[str, list[str]]:
     """Deterministic 6-state confirmation verdict (+ inconclusive noise) and concrete evidence flags."""
 
@@ -975,6 +1040,13 @@ def _classify_verdict(
         if horizons and min(horizons.values()) <= -0.003:
             flags.append("采纳但伴随单时距轻微回撤")
         return VERDICT_CONFIRMED_WIN, flags
+
+    if timeout_contaminated:
+        flags.append(
+            f"隐藏期含 {judge_timeout_episodes}/{total_episodes} 个裁判评分超时回合"
+            "（运行时超时扣分，不证伪算法机制；排查 O(T²)/慢拟合后再评估）"
+        )
+        return VERDICT_INCONCLUSIVE_NOISE, flags
 
     # Check local-to-hidden illusion (IDM high surprise)
     if local_uq_delta is not None and (
@@ -1296,6 +1368,7 @@ def build_attribution_records(
                 and base_digest in prior_verified_bases
             )
             confounded = bool(profile["confounded"]) and not stacked_on_verified
+            timeout_contaminated, jto_count, cand_ep_total = candidate_judge_timeout_info(round_, cand)
             verdict, verdict_flags = _classify_verdict(
                 adopted=adopted,
                 status=str(cand.get("status") or ""),
@@ -1307,6 +1380,9 @@ def build_attribution_records(
                 groups=groups,
                 local_uq_delta=local_uq,
                 err_corr=err_corr,
+                timeout_contaminated=timeout_contaminated,
+                judge_timeout_episodes=jto_count,
+                total_episodes=cand_ep_total,
             )
             exp_check = _check_expectations(
                 spec,
@@ -1347,6 +1423,8 @@ def build_attribution_records(
                 "win_share": round(win_share, 4),
                 "horizons": {h: round(v, 4) for h, v in sorted(horizons.items())},
                 "groups": {g: round(v, 4) for g, v in sorted(groups.items())},
+                "judge_timeout_episodes": jto_count,
+                "timeout_contaminated": timeout_contaminated,
                 "verdict": verdict,
                 "verdict_flags": verdict_flags,
                 "expectation_check": exp_check,
@@ -2314,6 +2392,9 @@ def verify_playbook_delta(
                 or (actual_verdict == VERDICT_TRADE_OFF_SPECIALIST and actual_delta > 0.001)
             ):
                 bad_reason = f"polarity_mismatch:SUPPORT_on_{actual_verdict or 'unknown'}"
+                break
+            if op_type in ("REFUTE", "DEPRECATE") and matched.get("timeout_contaminated"):
+                bad_reason = f"timeout_contaminated_evidence:{matched.get('label')}"
                 break
             if op_type in ("REFUTE", "DEPRECATE") and not (
                 actual_verdict in (

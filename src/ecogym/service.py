@@ -613,14 +613,40 @@ class Service:
                 view = copy.deepcopy(cached)
                 spent = copy.deepcopy(self._evo_spent.get(run_id))
                 ep_refs = dict(self._ep_refs)
+                ep_meta: dict[str, tuple[Any, Any]] = {}
+                for round_ in view["rounds"]:
+                    for stage in round_.get("relay_stages") or ():
+                        for entry in stage.get("episodes") or ():
+                            eid = entry.get("episode")
+                            if eid and eid not in ep_meta and eid in self._ep_summaries:
+                                s = self._ep_summaries[eid]
+                                ep_meta[eid] = (s.get("started_at"), s.get("best_local"))
+                    for entry in round_.get("episodes") or ():
+                        eid = entry.get("episode")
+                        if eid and eid not in ep_meta and eid in self._ep_summaries:
+                            s = self._ep_summaries[eid]
+                            ep_meta[eid] = (s.get("started_at"), s.get("best_local"))
                 cached_ancestry = self._evo_ancestry.get(run_id)
                 cache_seq = self._cache_seq
             references: dict[str, Any] = {}
             for round_ in view["rounds"]:
-                for entry in round_["episodes"]:
+                round_entries = [
+                    *(entry for stage in (round_.get("relay_stages") or ()) for entry in (stage.get("episodes") or ())),
+                    *(round_.get("episodes") or ()),
+                ]
+                for entry in round_entries:
                     ep_id = entry.get("episode")
-                    if ep_id and entry["task"] not in references and ep_id in ep_refs:
-                        references[entry["task"]] = ep_refs[ep_id]
+                    if ep_id:
+                        task_id = entry.get("task")
+                        if task_id and task_id not in references and ep_id in ep_refs:
+                            references[task_id] = ep_refs[ep_id]
+                        meta = ep_meta.get(ep_id)
+                        if meta is not None:
+                            started_at, best_local = meta
+                            if started_at is not None and entry.get("started_at") is None:
+                                entry["started_at"] = started_at
+                            if best_local is not None and entry.get("best_local") is None:
+                                entry["best_local"] = best_local
             if cached_ancestry is None:
                 cached_ancestry = ancestry(ledger, view["seed"]["digest"], exclude=run_id)
                 with self._cache_lock:
@@ -724,11 +750,17 @@ class Service:
     def resume_evolution(self, run_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """Continue after the last finished round; the interrupted round starts again."""
 
-        self._resume(run_id, force=bool(body.get("force")), by="user")
-        return {"run_id": run_id, "resumed": True}
+        concurrency: int | None = None
+        if body.get("concurrency") not in (None, ""):
+            try:
+                concurrency = _int(body["concurrency"])
+            except (TypeError, ValueError) as error:
+                raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
+        self._resume(run_id, force=bool(body.get("force")), by="user", concurrency=concurrency)
+        return {"run_id": run_id, "resumed": True, **({"concurrency": concurrency} if concurrency is not None else {})}
 
     def _resume(self, run_id: str, *, force: bool = False, by: str = "user", why: str | None = None,
-                expect: int | None = None) -> None:
+                expect: int | None = None, concurrency: int | None = None) -> None:
         """Launch a stopped run again, recorded first (``loop.claim_resume``) so that no other process continues it
         too. ``expect``: only if the run's newest event is still that one (the automatic resume decided on it)."""
 
@@ -745,12 +777,16 @@ class Service:
             if not events or events[0].kind != "evolve_started":
                 raise ApiError(HTTPStatus.NOT_FOUND, f"no evolution run {run_id}")
             try:  # a config this version cannot run fails before anything is recorded
-                evolution = Evolution(EvolveConfig.from_dict(fold(events)["config"]), self.ledger_path)
+                cfg_dict = dict(fold(events)["config"])
+                if concurrency is not None:
+                    cfg_dict["concurrency"] = concurrency
+                evolution = Evolution(EvolveConfig.from_dict(cfg_dict), self.ledger_path)
             except (KeyError, TypeError, ValueError, OSError) as error:
                 raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
             try:  # the run reads as running in this process from here on, for every other process too
                 claim_resume(self.ledger_path, run_id, by=by, why=why, force=force,
-                             expect=events[-1].seq if expect is None else expect)
+                             expect=events[-1].seq if expect is None else expect,
+                             concurrency=concurrency)
             except (ValueError, RunBusy, LedgerConflict) as error:
                 raise ApiError(HTTPStatus.CONFLICT, f"{error}" + ("; resume with force" if isinstance(error, RunBusy)
                                                                   else "")) from None

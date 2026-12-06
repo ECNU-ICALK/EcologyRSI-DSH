@@ -39,6 +39,8 @@ episode's id (``episode``).
 from __future__ import annotations
 
 import contextlib
+import math
+import re
 import shutil
 import tempfile
 import threading
@@ -98,6 +100,45 @@ MAX_CONTINUATIONS = 3
 STALL_SHARE = 0.5  # an episode whose agent waited on failed model calls for more of its time is infra_failed
 ZERO_PROGRESS_STALL_SHARE = 0.15  # timeout with zero local evals/submissions after provider stalls is infra_failed
 WEAK_START_THRESHOLD = 0.05  # starting template local score below this is treated as a naive/weak baseline
+STRONG_START_KEEP_SCORE = 0.08  # strong starting template score above which deliberate keep-start ends cleanly
+STRONG_START_KEEP_MIN_REPLY_CHARS = 120  # require a substantive report explaining why alternatives were rejected
+STRONG_START_KEEP_ELAPSED_SHARE = 0.45  # fallback work threshold if agent did not log a note or local eval
+_KEEP_START_RE = re.compile(
+    r"(?:保留起始模板|保留原始模板|保持起始模板|沿用起始模板|沿用原模板|继续使用起始模板"
+    r"|回退(?:到|至)?起始模板|scored_now\s*=\s*['\"]?start['\"]?"
+    r"|keep(?:ing)?\s+(?:the\s+)?start(?:ing)?\s+template"
+    r"|retain(?:ing)?\s+(?:the\s+)?start(?:ing)?\s+template)",
+    re.IGNORECASE,
+)
+
+
+def _deliberate_strong_template_keep(
+    tools: EpisodeTools,
+    reply: str,
+    *,
+    left: float,
+    minutes: float,
+) -> bool:
+    """Whether the agent rationally chose to keep an already-strong starting template after real investigation.
+
+    Prevents forcing a follow-up continuation (which tends to push strong-template episodes into overfitting or
+    hitting the wall-clock timeout) while still nudging premature stops on naive baselines or lazy exits.
+    """
+
+    start = getattr(tools, "start", None)
+    if not isinstance(start, dict) or not start.get("healthy"):
+        return False
+    score = (start.get("local") or {}).get("score")
+    if not isinstance(score, (int, float)) or not math.isfinite(float(score)) or float(score) < STRONG_START_KEEP_SCORE:
+        return False
+    text = (reply or "").strip()
+    if len(text) < STRONG_START_KEEP_MIN_REPLY_CHARS or not _KEEP_START_RE.search(text):
+        return False
+    has_eval = int(getattr(tools, "evaluations", 0) or 0) > 0
+    has_notes = len(getattr(tools, "notes", ()) or ()) > 0
+    elapsed = max(0.0, float(minutes) * 60.0 - float(left))
+    spent_meaningful_time = minutes > 0 and elapsed >= STRONG_START_KEEP_ELAPSED_SHARE * float(minutes) * 60.0
+    return bool(has_eval or has_notes or spent_meaningful_time)
 
 
 def _episode_prompt(start: dict[str, Any] | None) -> str:
@@ -166,6 +207,8 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
         best = tools.best_local()
         final_sub = tools.final()
         if final_sub is not None and left < CONTINUE_MIN_SECONDS_WITH_SUB:
+            return None
+        if final_sub is None and _deliberate_strong_template_keep(tools, reply, left=left, minutes=minutes):
             return None
 
         def _entry_score(item: dict[str, Any] | None) -> float | None:

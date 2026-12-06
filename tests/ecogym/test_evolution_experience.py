@@ -2393,6 +2393,143 @@ class AdversarialAndRegressionTests(unittest.TestCase):
             if excl_tag is not None:
                 self.assertNotIn(excl_tag, prof["mechanism_tags"], msg=text)
 
+    def test_judge_timeout_contaminated_candidate_does_not_refute_algorithm_or_poison_dead_ends(self):
+        from ecogym.evolution.evolver import dead_ends
+        from ecogym.evolution.experience import (
+            VERDICT_CONFIRMED_REGRESSION,
+            VERDICT_INCONCLUSIVE_NOISE,
+            build_attribution_records,
+            candidate_judge_timeout_info,
+            curate_round_deltas,
+            verify_playbook_delta,
+        )
+
+        tasks = [f"greenhouse.agc2018.cucumber.climate@1:T{i}" for i in range(4)] + [
+            f"greenhouse.agc2019.tomato.climate@1:T{i}" for i in range(4, 8)
+        ]
+        # Mirror evo:bf0c6c988b25 Gen 1:
+        # - g1d (slow O(T^2) ridge) hits 4/16 judge timeouts -> negative on those 4 tasks, +0.0284 on other 4 tasks
+        # - g1b (genuine bad edit, all score_status="ok") -> real regression
+        # - g1e (1/16 judge timeout + genuinely bad on all other 7 tasks) -> still a real regression!
+        g1d_deltas = [-0.126, -0.142, -0.140, -0.010, 0.012, 0.047, 0.064, -0.147]
+        g1b_deltas = [-0.04, -0.03, -0.02, -0.05, -0.02, -0.01, -0.03, 0.01]
+        g1e_deltas = [-0.12, -0.04, -0.05, -0.03, -0.04, -0.02, -0.03, -0.04]
+
+        def _dec(deltas):
+            return {
+                "adopted": False,
+                "reason": "task_regression:T0",
+                "delta": sum(deltas) / len(deltas),
+                "interval": [min(deltas), max(deltas)],
+                "tasks": [
+                    {"task": t, "delta": d, "incumbent": 0.15, "candidate": 0.15 + d,
+                     "reason": "credible_regression" if d < -0.05 else "ok"}
+                    for t, d in zip(tasks, deltas, strict=True)
+                ],
+            }
+
+        episodes = []
+        for cname, dig, jto_idxs in [
+            ("d", "dig_g1d", {0, 1, 2, 7}),
+            ("b", "dig_g1b", set()),
+            ("e", "dig_g1e", {0}),
+        ]:
+            for idx, t in enumerate(tasks):
+                for rep in (0, 1):
+                    is_jto = (rep == 0 and idx in jto_idxs)
+                    episodes.append({
+                        "episode": f"ep:{cname}-{idx}-{rep}",
+                        "task": t,
+                        "harness": dig,
+                        "role": "candidate",
+                        "candidate": cname,
+                        "replicate": rep,
+                        "status": "finished",
+                        "score": -0.14 if is_jto else 0.16,
+                        "score_status": "timeout" if is_jto else "ok",
+                        "score_rejudged": is_jto,
+                    })
+
+        ridge_patch = [{"path": "template/predictor.py", "patch": "+def build_profiles(): pass\n+class _Ridge: pass\n"}]
+        bad_patch = [{"path": "template/predictor.py", "patch": "+def bad_model(): return 0\n"}]
+        view = {
+            "run_id": "evo:bf0c6c988b25",
+            "incumbent": "seed0",
+            "seed": {"digest": "seed0", "name": "seed"},
+            "rounds": [{
+                "generation": 1,
+                "finished": True,
+                "incumbent": "seed0",
+                "episodes": episodes,
+                "candidates": [
+                    {
+                        "name": "d", "digest": "dig_g1d", "parent": "seed0", "status": "not_adopted",
+                        "summary": "causal rolling diurnal profile + ridge residual",
+                        "proposal": "---\nmechanism_tags: [diurnal_profile, anomaly_ridge]\n---\n# d\n",
+                        "changes": ridge_patch,
+                        "smoke": {"score": 0.16, "incumbent_score": 0.0, "status": "ok"},
+                        "decision": _dec(g1d_deltas),
+                    },
+                    {
+                        "name": "b", "digest": "dig_g1b", "parent": "seed0", "status": "not_adopted",
+                        "summary": "bad_model",
+                        "proposal": "---\nmechanism_tags: [online_ema_bias]\n---\n# b\n",
+                        "changes": bad_patch,
+                        "decision": _dec(g1b_deltas),
+                    },
+                    {
+                        "name": "e", "digest": "dig_g1e", "parent": "seed0", "status": "not_adopted",
+                        "summary": "bad_model_with_one_timeout",
+                        "proposal": "---\nmechanism_tags: [tail_bias_calibration]\n---\n# e\n",
+                        "changes": [{"path": "template/predictor.py", "patch": "+def bad_e(): return -1\n"}],
+                        "decision": _dec(g1e_deltas),
+                    },
+                ],
+            }],
+        }
+
+        c_d, c_b, c_e = view["rounds"][0]["candidates"]
+        self.assertEqual(candidate_judge_timeout_info(view["rounds"][0], c_d), (True, 4, 16))
+        self.assertEqual(candidate_judge_timeout_info(view["rounds"][0], c_b), (False, 0, 16))
+        self.assertEqual(candidate_judge_timeout_info(view["rounds"][0], c_e), (False, 1, 16))
+
+        recs = build_attribution_records(view)
+        rec_d = next(r for r in recs if r["label"] == "g1d")
+        rec_b = next(r for r in recs if r["label"] == "g1b")
+        rec_e = next(r for r in recs if r["label"] == "g1e")
+        self.assertTrue(rec_d["timeout_contaminated"])
+        self.assertEqual(rec_d["judge_timeout_episodes"], 4)
+        self.assertEqual(rec_d["verdict"], VERDICT_INCONCLUSIVE_NOISE)
+        self.assertEqual(rec_b["verdict"], VERDICT_CONFIRMED_REGRESSION)
+        self.assertEqual(rec_e["verdict"], VERDICT_CONFIRMED_REGRESSION)
+
+        # Deterministic playbook delta must NOT refute g1d's algorithmic tags
+        delta = curate_round_deltas(view, generation=1)
+        self.assertIsNotNone(delta)
+        refuted_cands = {
+            ref["cand"] for op in delta["ops"] if op["op"] == "REFUTE" for ref in op.get("evidence_refs") or ()
+        }
+        self.assertNotIn("g1d", refuted_cands)
+        self.assertIn("g1b", refuted_cands)
+        self.assertIn("g1e", refuted_cands)
+
+        # Even a manually supplied REFUTE op citing g1d must be rejected by verify_playbook_delta
+        accepted, rejected = verify_playbook_delta(
+            [{"op": "REFUTE", "id": "exp-anomaly_ridge", "title": "anomaly_ridge",
+              "evidence_refs": [{"gen": 1, "cand": "g1d", "delta": round(rec_d["hidden_delta"], 4)}]}],
+            recs,
+        )
+        self.assertEqual(accepted, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("timeout_contaminated_evidence", rejected[0]["reason"])
+
+        # evolver.dead_ends must exclude timeout-contaminated g1d, while keeping g1b and g1e
+        de = dead_ends([view], min_delta=0.005, current="evo:bf0c6c988b25")
+        de_labels = {item["label"] for item in de}
+        self.assertNotIn("g1d", de_labels)
+        self.assertIn("g1b", de_labels)
+        self.assertIn("g1e", de_labels)
+
 
 if __name__ == "__main__":
     unittest.main()

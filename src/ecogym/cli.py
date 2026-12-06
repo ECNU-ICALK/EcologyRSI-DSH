@@ -744,13 +744,18 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
     from .evolution import Evolution, EvolveConfig, fold
 
     run_id = None
+    resume_concurrency: int | None = None
     if args.resume:
         from .evolution.loop import RunBusy, claim_resume
         from .kernel.ledger import LedgerConflict
 
         with Ledger(args.ledger) as ledger:
             run_id = _match(ledger, args.resume, "evolve_started", "evo:")
-            config = EvolveConfig.from_dict(fold(ledger.events(run_id))["config"])
+            cfg_dict = dict(fold(ledger.events(run_id))["config"])
+            if args.concurrency is not None:
+                cfg_dict["concurrency"] = args.concurrency
+                resume_concurrency = args.concurrency
+            config = EvolveConfig.from_dict(cfg_dict)
     else:
         if not args.suite:
             raise SystemExit("evolve run needs --suite (or --resume RUN)")
@@ -762,7 +767,7 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
                               tokens=args.tokens, model=args.model, evolver_minutes=args.evolver_minutes,
                               evolver_tokens=args.evolver_tokens, evolver_model=args.evolver_model,
                               evolver_models=getattr(args, "evolver_models", ""),
-                              concurrency=args.concurrency, retries=args.retries,
+                              concurrency=3 if args.concurrency is None else args.concurrency, retries=args.retries,
                               outage_minutes=args.outage_minutes, auto_resume=args.auto_resume,
                               check_adoptions=args.check_adoptions, method_research=args.method_research,
                               method_registry=args.method_registry or os.environ.get("ECOGYM_METHOD_REGISTRY"),
@@ -778,12 +783,16 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
     evolution = Evolution(config, args.ledger, on_event=None if args.json else _progress)
     if run_id is not None:
         try:  # claim only after checking the environment that will resume it
-            claim_resume(args.ledger, run_id, by="cli", force=args.force)
+            claim_resume(args.ledger, run_id, by="cli", force=args.force, concurrency=resume_concurrency)
         except (ValueError, RunBusy, LedgerConflict) as error:
             raise SystemExit(f"{error}" + ("; pass --force if it is not" if isinstance(error, RunBusy)
                                            else "")) from None
     run_id = run_id or evolution.start(label=args.label)
-    first, later = config.episodes_per_round(len(evolution.tasks))
+    first, later = config.episodes_per_round(
+        len(evolution.tasks),
+        test=str(getattr(evolution.suite.gates, "test", "") or "") or None,
+        confidence=float(getattr(evolution.suite.gates, "confidence", 0.95)),
+    )
     if not args.json:
         seed = evolution.view(run_id)["seed"]
         origin = (f" (latest: from {seed['from_run']})" if seed.get("from_run") else
@@ -1186,7 +1195,8 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
                        help="investigate external methods, use supplied methods, or use internal evidence")
     start.add_argument("--method-registry", help="host-approved method directory (or ECOGYM_METHOD_REGISTRY)")
     start.add_argument("--local-selection", choices=sel_policies, default=default_sel)
-    start.add_argument("--concurrency", type=int, default=3, help="episodes running at the same time")
+    start.add_argument("--concurrency", type=int, default=None,
+                       help="episodes running at the same time (default 3; overrides saved value on --resume)")
     start.add_argument("--retries", type=int, default=1, help="reruns of an episode that never got a model reply")
     start.add_argument("--outage-minutes", type=float, default=120.0,
                        help="how long a round waits for a model service that stopped answering (0: stop at once)")

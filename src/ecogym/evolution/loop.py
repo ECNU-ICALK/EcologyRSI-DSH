@@ -166,6 +166,7 @@ from .lifecycle import (
 from .relay import (
     effective_relay_batch,
     effective_relay_candidates,
+    effective_relay_finalists,
     effective_relay_stages,
     pick_stage_leader,
     rank_stage_candidates,
@@ -182,9 +183,10 @@ PUBLIC_REFERENCE_SECONDS = 120.0  # shared by all tasks in this optional develop
 # kept its template already scored it), and the budget is a cap, not a wait
 TEMPLATE_ATTRIBUTION_SECONDS = 600.0
 # ``auto_fast_track``: the share of the last agent round's episodes scored on their start template from which a
-# round of template-only candidates judges the templates instead. In the 2026-11-30 review, agents kept a strong
-# template in most episodes, and their replacements scored below the template they replaced on average
-AUTO_FAST_TRACK_KEEP = 0.9
+# round of template-only candidates judges the templates instead. On 8-task × 2-repeat suites (16 incumbent episodes),
+# 0.85 triggers cleanly once >= 14/16 (87.5%) episodes keep the strong starting template (avoiding 40+ min/episode
+# no-op agent loops while keeping genuinely active templates like 10/16 = 62.5% in full agent mode).
+AUTO_FAST_TRACK_KEEP = 0.85
 EPISODE_STAGGER_SECONDS = 1.5  # per-slot launch stagger in high-concurrency (>4) first waves to avoid RPM bursts
 EPISODE_STAGGER_MAX_SECONDS = 30.0
 LATEST = "latest"  # ``EvolveConfig.harness``: opt-in to start from the newest version evolved on this suite's tasks
@@ -308,10 +310,17 @@ class EvolveConfig:
 
         return effective_relay_stages(self.relay_stages, self.evolver_minutes)
 
-    def episodes_per_round(self, tasks: int) -> tuple[int, int]:
+    def episodes_per_round(
+        self, tasks: int, *, test: str | None = None, confidence: float = 0.95
+    ) -> tuple[int, int]:
         """Episodes in round 0 and in each later round with every candidate valid."""
 
-        later = tasks * self.repeats * (self.candidates + 1)
+        final_cands = (
+            effective_relay_finalists(self.candidates, tasks=tasks, test=test, confidence=confidence)
+            if (self.stages > 1 and test)
+            else self.candidates
+        )
+        later = tasks * self.repeats * (final_cands + 1)
         if self.stages > 1:
             batch = effective_relay_batch(tasks, total_stages=self.stages, batch_size=self.relay_batch)
             relay_cands = effective_relay_candidates(self.candidates, self.relay_candidates)
@@ -1791,6 +1800,16 @@ class Evolution:
         self._log_evolver_finished(run_id, generation, outcome, model=chosen_model)
         return found
 
+    def _relay_finalist_limit(self) -> int:
+        """Power-preserving finalist cap for intra-generation relay promotion."""
+
+        return effective_relay_finalists(
+            self.config.candidates,
+            tasks=len(self.tasks),
+            test=str(getattr(self.suite.gates, "test", "t") or "t"),
+            confidence=float(getattr(self.suite.gates, "confidence", 0.95)),
+        )
+
     def _plan_relay_stage(
         self,
         run_id: str,
@@ -1821,11 +1840,13 @@ class Evolution:
             task_difficulty=task_difficulty,
         )
         live_view = self.view(run_id)
+        final_limit = self._relay_finalist_limit()
         relay_note = render_relay_brief(
             generation=generation, stage=stage, total_stages=total_stages,
             stage_tasks=stage_tasks, prior_stages=completed_stages,
             starting_label=starting_label, starting_digest=starting.digest,
-            incumbent_digest=incumbent.digest, final_limit=config.candidates,
+            incumbent_digest=incumbent.digest, final_limit=final_limit,
+            requested_limit=config.candidates,
         )
         extra_known: dict[str, str] = {}
         if starting.digest != incumbent.digest:
@@ -1925,7 +1946,7 @@ class Evolution:
     ) -> list[dict[str, Any]]:
         """Promote top cross-stage relay finalists as official round candidates (or early-exit if all worse)."""
 
-        finalists = select_finalists(completed_stages, limit=self.config.candidates)
+        finalists = select_finalists(completed_stages, limit=self._relay_finalist_limit())
         promoted: list[dict[str, Any]] = []
         for idx, item in enumerate(finalists):
             final_name = NAMES[idx]
