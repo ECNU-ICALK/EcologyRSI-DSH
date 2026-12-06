@@ -12,7 +12,9 @@ from ecogym.kernel.ledger import Ledger
 class EvolutionMethodTests(unittest.TestCase):
     def test_legacy_runs_keep_the_previous_research_mode(self):
         self.assertEqual(EvolveConfig(suite="demo").method_research, "autonomous")
-        self.assertEqual(EvolveConfig.from_dict({"suite": "demo"}).method_research, "internal")
+        self.assertEqual(EvolveConfig.from_dict({"suite": "demo"}).method_research, "autonomous")
+        self.assertEqual(EvolveConfig.from_dict({"suite": "demo", "method_research": "internal"}).method_research,
+                         "internal")
         config = EvolveConfig(suite="demo", method_research="supplied", method_registry="methods")
         self.assertTrue(Path(config.method_registry).is_absolute())
         self.assertEqual(EvolveConfig.from_dict(config.to_dict()), config)

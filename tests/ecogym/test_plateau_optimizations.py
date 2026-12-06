@@ -1804,7 +1804,7 @@ const findNode = (node, pred) => {
   assert.strictEqual(formVals.harness, "seed");
   assert.strictEqual(formVals.use_prior_runs, false);
   assert.strictEqual(formVals.local_selection, "walk_forward/1");
-  assert.strictEqual(formVals.generations, 5);
+  assert.strictEqual(formVals.generations, 3);
   assert.strictEqual(formVals.minutes, 45);
   assert.strictEqual(formVals.evolver_minutes, 60);
   assert.strictEqual(formVals.stream_timeout, 180);
@@ -1822,7 +1822,7 @@ const findNode = (node, pred) => {
   assert.strictEqual(sent0.fit_seconds, 600);
   assert.strictEqual(sent0.evolver_models, undefined);
   const stored0 = JSON.parse(localStorage.getItem(exp.SAVED));
-  assert.strictEqual(stored0._schema, 5);
+  assert.strictEqual(stored0._schema, 6);
 
   // Fill evolver_models (ASCII + Chinese comma + whitespace), submit, verify payload & localStorage persistence.
   resetHooks();
@@ -1836,7 +1836,7 @@ const findNode = (node, pred) => {
   const sent1 = JSON.parse(apiCalls[1].opts.body);
   assert.deepStrictEqual(sent1.evolver_models, ["deepseek-reasoner", "anthropic/claude-sonnet"]);
   const stored1 = JSON.parse(localStorage.getItem(exp.SAVED));
-  assert.strictEqual(stored1._schema, 5);
+  assert.strictEqual(stored1._schema, 6);
   assert.deepStrictEqual(stored1.evolver_models, ["deepseek-reasoner", "anthropic/claude-sonnet"]);
 
   // Reloading NewEvolutionForm restores evolver_models into comma-separated input string; clearing omits it.

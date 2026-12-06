@@ -935,8 +935,8 @@ def build_data_atlas(
     n_tasks = len(valid_tasks)
     n_groups = len(groups)
     neff_note = (
-        f"共 **{n_tasks}** 个训练任务，归属 **{n_groups}** 个独立天气/数据集组（**有效独立样本 `N_eff ≈ {n_groups}`**，"
-        "切勿将同组多隔间当作独立样本）。"
+        f"共 **{n_tasks}** 个训练任务，归属 **{n_groups}** 个独立数据集组（**有效独立样本 `N_eff ≈ {n_groups}`**，"
+        "切勿将同组多轨迹/隔间当作独立样本）。"
         if n_groups < n_tasks
         else f"共 **{n_tasks}** 个训练任务（{n_groups} 个独立数据集组）。"
     )
@@ -1177,7 +1177,7 @@ def build_data_atlas(
         )
     if sig_kinds & {"exog_level", "exog_same_phase", "exog_diff1"}:
         disc_bullets.append(
-            "中长时距残差与外生气象/控制变量仍存在跨组一致未捕获相关："
+            "中长时距残差与外生环境/控制变量仍存在跨组一致未捕获相关："
             "优先检索带滞后外生变量选择（ARX / exogenous lag-selected GBDT or regularized linear）方法。"
         )
     has_strong_drift = any(

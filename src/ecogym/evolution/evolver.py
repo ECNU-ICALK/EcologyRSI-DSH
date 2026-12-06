@@ -57,7 +57,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -159,6 +159,11 @@ SCREEN_LIMIT = 12  # template variants screen_templates judges in one call
 SCREEN_TOTAL = 48  # ... and in one evolver session
 SCREEN_TIE = 0.0005  # a task's local change this small counts as neither better nor worse
 SCREEN_RESERVE = 180.0  # session seconds a screen leaves for writing and checking candidates after it returns
+# Cap local screening/smoke per-task judge limits (calibration_uq is ~4x smaller than model_selection):
+# prevents one slow O(T^2) candidate from hanging screen_templates for 13-16 minutes inside an evolver session.
+SCREEN_TASK_TOTAL_SECONDS = 180.0
+SCREEN_TASK_FIT_SECONDS = 120.0
+SCREEN_TASK_FORECAST_SECONDS = 30.0
 BLEND_WEIGHT_GRID: tuple[float, ...] = (0.10, 0.20, 0.35, 0.50)  # fixed grid fitted strictly on calibration_pre
 ORTHOGONAL_ERR_CORR_MAX = 0.985  # max err_corr vs incumbent to qualify for orthogonal pre-screen track
 ORTHOGONAL_MIN_SOLO_GAIN = -0.05  # solo gain floor for orthogonal blend candidates
@@ -171,9 +176,12 @@ VARIANT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$")
 ARCHIVE_LIMIT = 24  # earlier candidates copied into the evolver's archive/
 SIMILAR_EDITS = 0.5  # two candidates sharing this share of their added lines get a warning
 HARD_OVERLAP_EDITS = 0.65  # share at or above which twin candidates are rejected to protect Bonferroni power
+COLD_START_NAIVE_LOCAL_SCORE = 0.05  # incumbent local mean <= this on Gen 1 non-stagnant start is naive cold-start
 FUNCTIONAL_ORTHOGONAL_ERR_CORR = 0.95  # local err_corr below which textual scaffolding overlap is functionally distinct
 FAMILY_ORTHOGONAL_ERR_CORR = 0.985  # local err_corr ceiling when two candidates also use distinct ML model families
-TEMPLATE_HARD_MAX_LOCAL_SECONDS = 300.0  # single-task local runtime cap rejecting O(T²)/timeout-prone templates early
+# Strictly below SCREEN_TASK_TOTAL_SECONDS (180s) so 150-179s O(T^2) slow templates finish local judging and hit
+# the explicit hard-cap diagnostic rather than being unreachable behind the 180s judge timeout.
+TEMPLATE_HARD_MAX_LOCAL_SECONDS = 150.0  # single-task local runtime cap rejecting O(T²)/timeout-prone templates early
 SPEEDUP_REF_MIN_MAX_SECONDS = 10.0  # reference worst task must be at least this slow to exempt a bit-identical speedup
 SPEEDUP_REF_MIN_TOTAL_SECONDS = 25.0  # or total local runtime across tasks must be at least this slow
 SPEEDUP_MIN_RATIO = 2.0  # verified speedup refactor must cut total local runtime by at least 2x
@@ -576,6 +584,8 @@ def dead_ends(views: Sequence[dict[str, Any]], min_delta: float, *, current: str
             delta = finite_float(decision.get("delta"))
             if decision.get("adopted") or delta is None or delta >= min_delta:
                 continue
+            if str(decision.get("reason") or "") == "pruned_after_replicate_0":
+                continue  # 1-replicate early-pruned candidate must not hard-block a mechanism as a dead end
             timeout_contaminated, _, _ = candidate_judge_timeout_info(round_, candidate)
             if timeout_contaminated:
                 continue  # runtime/judge timeout crash must not block faster algorithmic fixes as dead ends
@@ -1106,6 +1116,7 @@ class EvolverTools:
                  deadline_fn: Callable[[], float | None] | None = None,
                  playbook_dead_ends: Sequence[Mapping[str, Any]] = (),
                  relay_stage: int | None = None,
+                 fast_track_active: bool = False,
                  ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
@@ -1120,6 +1131,7 @@ class EvolverTools:
         self.dead_ends = tuple(dead_ends)
         self.playbook_dead_ends = tuple(playbook_dead_ends)
         self.relay_stage = relay_stage
+        self.fast_track_active = bool(fast_track_active)
         self.workers = check_workers(workers)
         self.cancel = cancel
         self.pinned = pinned
@@ -1142,6 +1154,7 @@ class EvolverTools:
         # Tracks all checked templates (even when non-template files also changed) for functional orthogonality checks
         self._checked_template_digests: dict[str, str] = {}
         self._checked_template_families: dict[str, frozenset[str]] = {}
+        self._checked_template_sigs: dict[str, tuple[str, ...]] = {}
         self._validated: set[str] = set()
         self.stagnant_rounds = max(0, int(stagnant_rounds))
         self.clean_slate_slots: set[str] = set(clean_slate_slots)
@@ -1622,6 +1635,7 @@ class EvolverTools:
             self._template_means.pop(name, None)
             self._checked_template_digests.pop(name, None)
             self._checked_template_families.pop(name, None)
+            self._checked_template_sigs.pop(name, None)
             self._edits.pop(name, None)
             self._validated.discard(name)
             shutil.rmtree(self.root / "validated" / name, ignore_errors=True)
@@ -1826,6 +1840,117 @@ class EvolverTools:
         is_orth = corr < FUNCTIONAL_ORTHOGONAL_ERR_CORR or (diff_fams and corr < FAMILY_ORTHOGONAL_ERR_CORR)
         return is_orth, corr, diff_fams
 
+    @staticmethod
+    def _reports_mean_score(reports: Mapping[str, Mapping[str, Any]] | None) -> float | None:
+        if not reports:
+            return None
+        if all(item.get("status") == "no_template" for item in reports.values()):
+            return 0.0
+        scores = [
+            float(val)
+            for item in reports.values()
+            if item.get("status") == "ok"
+            and isinstance((val := item.get("score")), (int, float))
+            and not isinstance(val, bool)
+            and math.isfinite(float(val))
+        ]
+        return (sum(scores) / len(scores)) if scores else None
+
+    def _cached_template_sig(self, tpl_digest: str | None) -> tuple[str, ...] | None:
+        if not tpl_digest:
+            return None
+        all_benches = self._all_benches()
+        if not all_benches:
+            return None
+        bench_digs = tuple(b.digest for b in all_benches)
+        task_ids = [b.task.id for b in all_benches]
+        shared_key = smoke_cache_key(LOCAL_STAGE, tpl_digest, bench_digs, self.limits)
+        with self._lock:
+            reports = self._judged.get((tpl_digest, bench_digs))
+            if reports is None and self._shared_judged is not None:
+                reports = self._shared_judged.get(shared_key)
+        return _template_signature(reports, task_ids) if reports is not None else None
+
+    def _cold_start_template_relaxation(
+        self,
+        name: str,
+        other: str,
+        *,
+        edits: Mapping[str, tuple[set[str], set[str]]] | None,
+        use_collected: bool = False,
+    ) -> bool:
+        """Downgrade textual scaffolding overlap to a soft warning for paired Gen-1 strong-baseline templates.
+
+        On a non-stagnant Gen 1 cold start from a naive template (local mean <= 0.05), two genuinely different
+        strong baselines (e.g., pure exogenous Ridge vs exogenous Ridge+HistGBDT) necessarily share most of
+        their data/exogenous-alignment/refit scaffolding relative to the naive seed template, inflating line
+        overlap above ``HARD_OVERLAP_EDITS`` even when they represent a clean A/B comparison. Identical
+        predictions (``sig``), identical template trees, strong starting bases (e.g. Stage 2 leaders > 0.05),
+        and non-template prose clones remain hard-rejected; strict ``HARD_OVERLAP_EDITS`` applies once a strong
+        template is adopted or ``stagnant_rounds >= 1``.
+        """
+
+        if self.generation != 1 or self.stagnant_rounds > 0:
+            return False
+        if not self._template_overlap_eligible(name, other, edits):
+            return False
+        if use_collected:
+            with self._lock:
+                my_dig = self._checked_template_digests.get(name)
+                other_dig = self._checked_template_digests.get(other)
+                my_sig = self._checked_template_sigs.get(name)
+                other_sig = self._checked_template_sigs.get(other)
+        else:
+            my_tpl = self.work / "candidates" / name / "template"
+            other_tpl = self.work / "candidates" / other / "template"
+            try:
+                my_dig = template_digest(my_tpl) if (my_tpl / "predictor.py").is_file() else None
+                other_dig = template_digest(other_tpl) if (other_tpl / "predictor.py").is_file() else None
+            except (OSError, ValueError):
+                my_dig = other_dig = None
+            with self._lock:
+                my_sig = (
+                    self._checked_template_sigs.get(name)
+                    if my_dig and self._checked_template_digests.get(name) == my_dig
+                    else None
+                )
+                other_sig = (
+                    self._checked_template_sigs.get(other)
+                    if other_dig and self._checked_template_digests.get(other) == other_dig
+                    else None
+                )
+            if my_sig is None:
+                my_sig = self._cached_template_sig(my_dig)
+            if other_sig is None:
+                other_sig = self._cached_template_sig(other_dig)
+        if not my_dig or not other_dig or my_dig == other_dig:
+            return False
+        if my_sig is not None and other_sig is not None and my_sig == other_sig:
+            return False
+        checked_inc = False
+        for cand in (name, other):
+            base = self.bases.get(cand)
+            if base:
+                if base not in self.archived:
+                    return False
+                try:
+                    ref_mean = self._reports_mean_score(self._archive_smoke(base))
+                except Exception:
+                    return False
+            else:
+                if checked_inc:
+                    continue
+                if self.smoke is None or self.incumbent is None:
+                    return False
+                try:
+                    ref_mean = self._reports_mean_score(self.incumbent_smoke())
+                except Exception:
+                    return False
+                checked_inc = True
+            if ref_mean is None or ref_mean > COLD_START_NAIVE_LOCAL_SCORE:
+                return False
+        return True
+
     def similar(
         self,
         name: str,
@@ -1859,6 +1984,15 @@ class EvolverTools:
                             f"{other} 尚未检查评估，暂放行；请随后调用 check_candidate({other!r}) 核验误差相关性。"
                         )
                     continue
+                if self._cold_start_template_relaxation(
+                    name, other, edits=edits, use_collected=use_collected
+                ):
+                    found.append(
+                        f"冷启动放行提醒：候选 {name} 与 {other} 共享较多模板骨架代码（行重叠 {share:.0%}），"
+                        f"因当前为第 1 代朴素起点（本地均分 ≤ {COLD_START_NAIVE_LOCAL_SCORE:.2f}），"
+                        "已降级为软提醒放行以支持强基线成对对照（逐时刻预测完全一致仍会被拦截）。"
+                    )
+                    continue
             base = self.bases.get(name)
             if own is not None and base:
                 found.append(f"候选 {name} 和 {other} 都从 {base} 出发，在 {base} 之上各自的改动有 {own:.0%} 相同："
@@ -1881,7 +2015,9 @@ class EvolverTools:
 
         Allows candidates that share common feature/profile scaffolding relative to a naive baseline when their
         verified local validation predictions are functionally orthogonal (``err_corr < 0.95``, or distinct model
-        families with ``err_corr < 0.985``).
+        families with ``err_corr < 0.985``), or during a non-stagnant Gen 1 cold start from a naive template
+        (local mean <= 0.05) where paired strong-baseline comparisons necessarily share exogenous/refit scaffolding
+        (identical predictions ``sig`` and non-template prose clones are still hard-rejected).
         """
 
         problems = []
@@ -1894,6 +2030,10 @@ class EvolverTools:
                     name, other, edits=edits, use_collected=use_collected
                 )
                 if is_orth:
+                    continue
+                if self._cold_start_template_relaxation(
+                    name, other, edits=edits, use_collected=use_collected
+                ):
                     continue
                 scope = (f"在共同起点 {self.bases[name]} 之上" if own is not None and name in self.bases
                          else "相对在任版本")
@@ -1947,6 +2087,9 @@ class EvolverTools:
                     self._template_sigs.pop(name, None)
                     self._template_digests.pop(name, None)
                     self._template_means.pop(name, None)
+                    self._checked_template_digests.pop(name, None)
+                    self._checked_template_families.pop(name, None)
+                    self._checked_template_sigs.pop(name, None)
             err_res = {"name": name, "ok": False, "status": "invalid", "template_only": False, "problems": [str(error)]}
             return err_res, None, epoch, "", None, None
         problems = term_problems(staging, self.forbidden)
@@ -2023,6 +2166,7 @@ class EvolverTools:
         final_tpl_mean: float | None = None
         checked_tpl_digest: str | None = None
         checked_tpl_families: frozenset[str] = frozenset()
+        checked_tpl_sig: tuple[str, ...] | None = None
         if template_changed and not untouched_seeded:
             cand_tpl_digest = template_digest(staging / "template")
             reports = self._judge_template(staging / "template", folder)
@@ -2033,8 +2177,16 @@ class EvolverTools:
             smoke["stderr_tail"] = report["stderr"][-1200:]
             smoke["cells"] = {cell["cell"]: round(cell["skill"], 4) for cell in report["cells"]}
             if report["status"] != "ok" or report["coverage"] < 0.999:
-                problems.append(f"模板程序没有在本地检验期上正常完成：状态 {report['status']}，"
-                                f"覆盖率 {report['coverage']:.0%}，错误 {report['errors'][:1]}")
+                msg = (f"模板程序没有在本地检验期上正常完成：状态 {report['status']}，"
+                       f"覆盖率 {report['coverage']:.0%}，错误 {report['errors'][:1]}")
+                if report["status"] in ("timeout", "fit_timeout"):
+                    local_total = min(float(self.limits.total_seconds), SCREEN_TASK_TOTAL_SECONDS)
+                    local_fit = min(float(self.limits.fit_seconds), SCREEN_TASK_FIT_SECONDS)
+                    msg += (
+                        f"（本地快筛单任务硬超时上限：总计 {local_total:.0f}s / fit {local_fit:.0f}s；"
+                        "请先消除 O(T²) 逐起点全量重算或降低重拟合频率后再提交）"
+                    )
+                problems.append(msg)
             else:
                 checked_tpl_digest = cand_tpl_digest
                 checked_tpl_families = cand_tpl_families
@@ -2053,10 +2205,15 @@ class EvolverTools:
                             slowest_task = t_id
                         if t_id != self.smoke.task.id and str(t_rep.get("status") or "") in ("timeout", "fit_timeout"):
                             timeout_tasks.append(t_id)
+                    effective_local_total = min(float(self.limits.total_seconds), SCREEN_TASK_TOTAL_SECONDS)
                     hard_cap = (
-                        min(TEMPLATE_HARD_MAX_LOCAL_SECONDS, 0.50 * float(self.limits.total_seconds))
+                        min(
+                            TEMPLATE_HARD_MAX_LOCAL_SECONDS,
+                            effective_local_total,
+                            0.50 * float(self.limits.total_seconds),
+                        )
                         if float(self.limits.total_seconds) >= 60.0
-                        else TEMPLATE_HARD_MAX_LOCAL_SECONDS
+                        else min(TEMPLATE_HARD_MAX_LOCAL_SECONDS, effective_local_total)
                     )
                     if slowest_sec >= hard_cap:
                         problems.append(
@@ -2102,6 +2259,7 @@ class EvolverTools:
                 ))
                 task_ids = [bench.task.id for bench in all_benches]
                 sig = _template_signature(reports, task_ids)
+                checked_tpl_sig = sig
                 inc_sig = _template_signature(reference, task_ids)
                 blocked_sig = False
                 if not non_template_changed and sig is not None and sig == inc_sig:
@@ -2242,9 +2400,14 @@ class EvolverTools:
                 if checked_tpl_digest is None:
                     self._checked_template_digests.pop(name, None)
                     self._checked_template_families.pop(name, None)
+                    self._checked_template_sigs.pop(name, None)
                 else:
                     self._checked_template_digests[name] = checked_tpl_digest
                     self._checked_template_families[name] = checked_tpl_families
+                    if checked_tpl_sig is not None:
+                        self._checked_template_sigs[name] = checked_tpl_sig
+                    else:
+                        self._checked_template_sigs.pop(name, None)
                 if final_sig is None:
                     self._template_sigs.pop(name, None)
                     self._template_digests.pop(name, None)
@@ -2309,13 +2472,19 @@ class EvolverTools:
         if known is not None:
             return copy.deepcopy(known)
         cancel = self._judge_cancel
+        local_limits = replace(
+            self.limits,
+            total_seconds=min(self.limits.total_seconds, SCREEN_TASK_TOTAL_SECONDS),
+            fit_seconds=min(self.limits.fit_seconds, SCREEN_TASK_FIT_SECONDS),
+            forecast_seconds=min(self.limits.forecast_seconds, SCREEN_TASK_FORECAST_SECONDS),
+        )
 
         def one(index: int) -> tuple[dict[str, Any], Any]:
             program = folder / f"{prefix}-{index}"
             shutil.rmtree(program, ignore_errors=True)
             shutil.copytree(template, program)
             report, evaluation = judge_program(
-                benches[index], program, stage, self.runtime, limits=self.limits, cancel=cancel
+                benches[index], program, stage, self.runtime, limits=local_limits, cancel=cancel
             )
             if report.get("status") == "ok":
                 fd = _forecast_digest(evaluation)
@@ -2542,7 +2711,24 @@ class EvolverTools:
         shown["changes"] = [{key: item[key] for key in ("path", "status", "added", "removed")}
                             for item in result.get("changes", [])]
         rejected_post = False
-        if edit_pair is not None:  # the other candidates as their directories stand now, not at their last check
+        if shown.get("ok") and sig is not None:
+            with self._lock:
+                twin = next(
+                    (other for other in self.names
+                     if other != name and self.checks.get(other, {}).get("ok")
+                     and self._template_sigs.get(other) == sig),
+                    None,
+                )
+            if twin is not None:
+                shown["problems"] = [
+                    *shown.get("problems", []),
+                    f"候选 {name} 与 {twin} 均仅修改模板，且在全部训练任务本地检验期上的逐时刻预测完全一致；"
+                    "请将其中一个改为正交方向。",
+                ]
+                shown["ok"] = False
+                shown["status"] = "duplicate"
+                rejected_post = True
+        if not rejected_post and edit_pair is not None:  # the other candidates as their directories stand now
             edits = {other: self._current_edits(other) for other in self.names if other != name}
             all_edits = {**edits, name: edit_pair}
             hard_overlap = self.overlap_problems(name, all_edits)
@@ -2569,23 +2755,6 @@ class EvolverTools:
                 shown["ok"] = False
                 shown["status"] = "invalid"
                 rejected_post = True
-        if shown.get("ok") and sig is not None:
-            with self._lock:
-                twin = next(
-                    (other for other in self.names
-                     if other != name and self.checks.get(other, {}).get("ok")
-                     and self._template_sigs.get(other) == sig),
-                    None,
-                )
-            if twin is not None:
-                shown["problems"] = [
-                    *shown.get("problems", []),
-                    f"候选 {name} 与 {twin} 均仅修改模板，且在全部训练任务本地检验期上的逐时刻预测完全一致；"
-                    "请将其中一个改为正交方向。",
-                ]
-                shown["ok"] = False
-                shown["status"] = "duplicate"
-                rejected_post = True
         if shown.get("ok") and self.stagnant_rounds >= 1:
             with self._lock:
                 ok_peers = [other for other in self.names if other != name and self.checks.get(other, {}).get("ok")]
@@ -2595,6 +2764,17 @@ class EvolverTools:
                 shown["ok"] = False
                 shown["status"] = "duplicate"
                 rejected_post = True
+        if shown.get("ok") and self.fast_track_active and not shown.get("template_only"):
+            changed_paths = [str(item.get("path") or "") for item in shown.get("changes", [])]
+            has_tpl = any(p.startswith("template/") for p in changed_paths)
+            non_tpl = [p for p in changed_paths if p and not p.startswith("template/") and p != "harness.toml"]
+            if has_tpl and non_tpl:
+                shown["warnings"] = [
+                    *shown.get("warnings", []),
+                    f"⚠ 本代已满足快速通道条件，但候选 {name} 在修改 template/ 的同时还改动了非模板文件"
+                    f"（{', '.join(non_tpl[:3])}），会导致整代放弃 2 分钟模板直评快速通道并退回耗时数小时的"
+                    "完整智能体回合；若非刻意修改内循环指令/技能，请还原这些非模板文件并重新 check_candidate。",
+                ]
         if rejected_post:
             shown["template_only"] = False
             with self._lock:
@@ -3135,6 +3315,7 @@ class EvolverTools:
         self._template_means.clear()
         self._checked_template_digests.clear()
         self._checked_template_families.clear()
+        self._checked_template_sigs.clear()
         found = []
         for name in self.names:
             if self.cancel is not None and self.cancel.is_set():
@@ -3734,8 +3915,9 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
     pinned = (f"本次运行把内循环的模型固定为 `{model}`，修改 `model` 不起作用。" if model
               else f"在任版本用 `{incumbent.agent.model}`；可以改，但更强的模型也更贵、更慢。")
     candidate_list = "、".join(f"`candidates/{name}/`" for name in names)
+    start_kind = "本分支进化起点" if ("束进化" in relay_note) else "上一阶段胜出版本"
     start_desc = (
-        f"上一阶段胜出版本 `{starting_label}`（在任版本为 `{incumbent.digest[:12]}`）"
+        f"{start_kind} `{starting_label}`（在任版本为 `{incumbent.digest[:12]}`）"
         if starting_label
         else f"在任版本 `{incumbent.digest[:12]}`"
     )
@@ -3809,6 +3991,7 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "  ```yaml\n"
         "  ---\n"
         "  base: incumbent\n"
+        "  evidence_refs: [triage.md, data_atlas.md]\n"
         "  mechanism_tags: [cross_target_coupling]\n"
         "  edit_scope: [template_feature]\n"
         "  expected_direction: {overall: '+', h1: '+', h6: '+'}\n"
@@ -4145,7 +4328,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     for _round, cand in _compared(view, finished_only=True):
         c_dig = str(cand.get("digest") or "")
         dec = cand.get("decision") or {}
-        if not c_dig or dec.get("adopted"):
+        if not c_dig or dec.get("adopted") or str(dec.get("reason") or "") == "pruned_after_replicate_0":
             continue
         fams = run_families_by_digest.get(c_dig)
         if fams is None:
@@ -4432,6 +4615,17 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             with contextlib.suppress(HarnessError):
                 seeded_behaviors[candidate] = behavior_digest(Harness.load(work / "candidates" / candidate))
             start_text = f"{custom_base}\n"
+        elif fast_track_note and seed_harness.digest != incumbent.digest and (seed_harness.root / "template").is_dir():
+            # Keep incumbent's non-template shell while transplanting the branch parent's template/ so
+            # template-only edits on non-incumbent beam branches qualify for 2-minute fast-track evaluation.
+            _remove_path(work / "candidates" / candidate)
+            slot_upgraded = _transplant_template(incumbent, seed_harness, work / "candidates" / candidate)
+            seeded_scopes[candidate] = "template"
+            if slot_upgraded:
+                seeded_upgraded.add(candidate)
+            with contextlib.suppress(HarnessError):
+                seeded_behaviors[candidate] = behavior_digest(Harness.load(work / "candidates" / candidate))
+            start_text = f"{seed_base_label}\n" if seed_base_label else ""
         else:
             fork(seed_harness, work / "candidates" / candidate)
             start_text = f"{seed_base_label}\n" if seed_base_label else ""
@@ -4497,6 +4691,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         incumbent_families=inc_families, used_families=run_used_families,
         saturated_families=saturated_families, unused_ml_hints=unused_ml_hints,
         structural_directives=struct_directives,
+        fast_track_active=bool(fast_track_note),
     )
     if sat:
         sat_lines = [
@@ -4533,11 +4728,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     known = known_versions(view, incumbent, prior)
     if extra_known:
         known.update(extra_known)
-    relay_stage_num = (
-        int(stage_tag.removeprefix("-r"))
-        if stage_tag.startswith("-r") and stage_tag.removeprefix("-r").isdigit()
-        else None
-    )
+    m_stage = re.match(r"^-r(\d+)(?:$|-)", stage_tag)
+    relay_stage_num = int(m_stage.group(1)) if m_stage else None
     tools = EvolverTools(root=root, incumbent=incumbent, names=names, tag=tag, smoke=benches[tasks[0].id],
                          others=[benches[task.id] for task in tasks[1:]], runtime=runtime, limits=limits,
                          forbidden=forbidden, deadline=deadline, usage=gateway.usage, event=events,
@@ -4550,7 +4742,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          paradigm_switch_slots=paradigm_switch_slots, clean_slate_slots=clean_slate_slots,
                          deadline_fn=deadline_fn,
                          playbook_dead_ends=exp_artifacts["playbook_dead_ends"],
-                         relay_stage=relay_stage_num)
+                         relay_stage=relay_stage_num,
+                         fast_track_active=bool(fast_track_note))
     for candidate, base_lbl in seeded_bases.items():
         tools.bases[candidate] = base_lbl
         if candidate in seeded_scopes:
@@ -4629,7 +4822,8 @@ def _names(view: dict[str, Any], incumbent: Harness) -> dict[str, str]:
     return names
 
 
-__all__ = ["HARD_OVERLAP_EDITS", "METHOD_RESEARCH_MODES", "NAMES", "EvolverSettings", "EvolverTools",
+__all__ = ["COLD_START_NAIVE_LOCAL_SCORE", "HARD_OVERLAP_EDITS", "METHOD_RESEARCH_MODES", "NAMES",
+           "EvolverSettings", "EvolverTools",
            "archive_readme", "archive_versions", "bloat_warnings", "brief", "copy_tree", "dead_ends",
            "edit_lines", "edit_overlap", "evolver_follow_up", "forbidden_terms", "hook_problems",
            "instruction_warnings", "is_scalar_only_template_diff", "known_versions", "patch_lines",

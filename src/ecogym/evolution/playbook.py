@@ -1,0 +1,1295 @@
+"""Host-verified Experience Playbook & 7-dimension coverage auditing (extracted from ``experience.py``).
+
+Provides deterministic lifecycle folding, anti-hallucination delta verification, incremental
+delta application, round curation, dead-end extraction, and markdown rendering for the
+Verified Evolutionary Experience Loop (VEEL).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from ..kernel.canonical import finite_float
+
+SCHEMA_PLAYBOOK = "ecogym.experience-playbook/1"
+MAX_PLAYBOOK_ENTRIES = 36
+EVIDENCE_DELTA_TOL = 5e-4
+
+# 6 primary confirmation verdicts (+ inconclusive noise bucket so ambiguous noise is never misclassified)
+VERDICT_CONFIRMED_WIN = "CONFIRMED_WIN"
+VERDICT_CONFIRMED_MICRO_STEP = "CONFIRMED_MICRO_STEP"
+VERDICT_TRADE_OFF_SPECIALIST = "TRADE_OFF_SPECIALIST"
+VERDICT_INEFFECTIVE_NOOP = "INEFFECTIVE_NOOP"
+VERDICT_LOCAL_TO_HIDDEN_ILLUSION = "LOCAL_TO_HIDDEN_ILLUSION"
+VERDICT_CONFIRMED_REGRESSION = "CONFIRMED_REGRESSION"
+VERDICT_INCONCLUSIVE_NOISE = "INCONCLUSIVE_NOISE"
+
+ALL_VERDICTS = frozenset({
+    VERDICT_CONFIRMED_WIN,
+    VERDICT_CONFIRMED_MICRO_STEP,
+    VERDICT_TRADE_OFF_SPECIALIST,
+    VERDICT_INEFFECTIVE_NOOP,
+    VERDICT_LOCAL_TO_HIDDEN_ILLUSION,
+    VERDICT_CONFIRMED_REGRESSION,
+    VERDICT_INCONCLUSIVE_NOISE,
+})
+
+VERDICT_LABELS: dict[str, str] = {
+    VERDICT_CONFIRMED_WIN: "已确认胜出 (CONFIRMED_WIN)",
+    VERDICT_CONFIRMED_MICRO_STEP: "已确认微步踏脚石 (CONFIRMED_MICRO_STEP)",
+    VERDICT_TRADE_OFF_SPECIALIST: "维度权衡专长 (TRADE_OFF_SPECIALIST)",
+    VERDICT_INEFFECTIVE_NOOP: "无效空改 (INEFFECTIVE_NOOP)",
+    VERDICT_LOCAL_TO_HIDDEN_ILLUSION: "本地→隐藏期反转假象 (LOCAL_TO_HIDDEN_ILLUSION)",
+    VERDICT_CONFIRMED_REGRESSION: "已确认退化 (CONFIRMED_REGRESSION)",
+    VERDICT_INCONCLUSIVE_NOISE: "噪声/未决 (INCONCLUSIVE_NOISE)",
+}
+
+PLAYBOOK_STATUSES = frozenset({
+    "provisional",
+    "inherited_provisional",
+    "confirmed",
+    "contested",
+    "absorbed_in_incumbent",
+    "refuted",
+    "deprecated",
+})
+
+PLAYBOOK_CATEGORIES = frozenset({
+    "confirmed_mechanism",
+    "regime_boundary",
+    "overfit_trap",
+    "dead_end",
+    "harness_ops",
+})
+
+PLAYBOOK_OPS = frozenset({
+    "ADD",
+    "SUPPORT",
+    "REFUTE",
+    "REFINE_CONDITION",
+    "MERGE",
+    "MARK_ABSORBED",
+    "DEPRECATE",
+})
+
+# 7 orthogonal improvement axes for MetaShare Task-Blind Mechanism Coverage Auditing
+EXPLORATION_DIMENSIONS: tuple[tuple[str, str], ...] = (
+    ("input_exog", "输入与外生特征选择/变换"),
+    ("cross_target", "跨目标耦合与联合状态"),
+    ("anchor_baseline", "基线与季节/廓线锚点构造"),
+    ("nonlinear_model", "异构非线性模型族与容量"),
+    ("oof_stacking", "多尺度/多模型集成与因果 OOF 凸堆叠"),
+    ("residual_dynamics", "残差时序动力学、门控与数值/一致性修复"),
+    ("harness_workflow", "内循环指令、技能、经验、钩子与流程"),
+)
+DIMENSION_LABELS: dict[str, str] = dict(EXPLORATION_DIMENSIONS)
+
+_POSITIVE_VERDICTS = frozenset({VERDICT_CONFIRMED_WIN, VERDICT_CONFIRMED_MICRO_STEP})
+_NEGATIVE_VERDICTS = frozenset({VERDICT_CONFIRMED_REGRESSION, VERDICT_LOCAL_TO_HIDDEN_ILLUSION})
+_BAD_TRAILING_VERDICTS = frozenset({
+    VERDICT_CONFIRMED_REGRESSION,
+    VERDICT_LOCAL_TO_HIDDEN_ILLUSION,
+    VERDICT_INEFFECTIVE_NOOP,
+})
+
+
+def _clip(text: str, limit: int) -> str:
+    cleaned = " ".join(str(text or "").split())
+    return cleaned if len(cleaned) <= limit else cleaned[:limit] + "…"
+
+
+def _mechanism_maps() -> tuple[Mapping[str, str], Mapping[str, str]]:
+    from .experience import MECHANISM_LABELS, MECHANISM_TO_DIM
+
+    return MECHANISM_LABELS, MECHANISM_TO_DIM
+
+
+def _summarize_dim_effects(effect_map: Mapping[Any, Sequence[float]]) -> dict[str, float]:
+    return {
+        str(k): round(float(sum(vs) / len(vs)), 4)
+        for k, vs in sorted(effect_map.items(), key=lambda kv: str(kv[0]))
+        if vs
+    }
+
+
+def _dedup_refs(raw_refs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    deduped: list[dict[str, Any]] = []
+    seen_keys: set[tuple[int, str]] = set()
+    for r in raw_refs:
+        if not isinstance(r, Mapping):
+            continue
+        rk = (int(r.get("gen") or 0), str(r.get("cand") or ""))
+        if rk in seen_keys:
+            continue
+        seen_keys.add(rk)
+        deduped.append(dict(r))
+    return deduped
+
+
+def _ref_stats(refs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Single canonical evidence-reference counter shared by ADD, MERGE, and REFUTE transitions."""
+
+    pos = neg = illusions = noops = noise = tradeoffs = 0
+    severe_reg = False
+    for r in refs:
+        verdict = str(r.get("verdict") or "")
+        if verdict in _POSITIVE_VERDICTS:
+            pos += 1
+        elif verdict in _NEGATIVE_VERDICTS:
+            neg += 1
+            if verdict == VERDICT_LOCAL_TO_HIDDEN_ILLUSION:
+                illusions += 1
+            if float(r.get("delta") or 0.0) <= -0.005:
+                severe_reg = True
+        elif verdict == VERDICT_INEFFECTIVE_NOOP:
+            noops += 1
+        elif verdict == VERDICT_INCONCLUSIVE_NOISE:
+            noise += 1
+        elif verdict == VERDICT_TRADE_OFF_SPECIALIST:
+            tradeoffs += 1
+    ordered = sorted(enumerate(refs), key=lambda ir: (int(ir[1].get("gen") or 0), ir[0]))
+    trailing_two_bad = len(ordered) >= 2 and all(
+        str(r.get("verdict") or "") in _BAD_TRAILING_VERDICTS for _, r in ordered[-2:]
+    )
+    return {
+        "pos": pos,
+        "neg": neg,
+        "illusions": illusions,
+        "noops": noops,
+        "noise": noise,
+        "tradeoffs": tradeoffs,
+        "severe_reg": severe_reg,
+        "trailing_two_bad": trailing_two_bad,
+    }
+
+
+def _synthesize_deterministic_entries(
+    attribution_records: Sequence[Mapping[str, Any]],
+    *,
+    trunk_digests: set[str],
+    inherited: bool = False,
+) -> list[dict[str, Any]]:
+    """Deterministically fold attribution records into lifecycle-managed Playbook entries by mechanism."""
+
+    mech_labels, mech_to_dim = _mechanism_maps()
+    buckets: dict[str, list[Mapping[str, Any]]] = {}
+    for rec in attribution_records:
+        if rec.get("early_pruned") or str(rec.get("reason") or "") == "pruned_after_replicate_0":
+            continue
+        for tag in rec.get("mechanism_tags") or ():
+            buckets.setdefault(str(tag), []).append(rec)
+
+    entries: list[dict[str, Any]] = []
+    for mech_id, recs in sorted(buckets.items()):
+        helpful = harmful = neutral = l2h_hits = l2h_total = illusions = noops = tradeoffs = pos_tradeoffs = 0
+        adopted_on_trunk = False
+        adopted_gens: list[int] = []
+        h_effects: dict[int, list[float]] = {}
+        g_effects: dict[str, list[float]] = {}
+        refs: list[dict[str, Any]] = []
+        recent_outcomes: list[str] = []
+
+        for rec in recs:
+            verdict = str(rec.get("verdict") or VERDICT_INCONCLUSIVE_NOISE)
+            hd = float(rec.get("hidden_delta") or 0.0)
+            ld = finite_float(rec.get("local_uq_delta"))
+            gen = int(rec.get("generation") or 0)
+            if ld is not None and abs(ld) >= 0.001:
+                l2h_total += 1
+                if (ld > 0 and hd > 0) or (ld < 0 and hd < 0):
+                    l2h_hits += 1
+            if verdict in _POSITIVE_VERDICTS:
+                helpful += 1
+                recent_outcomes.append("pos")
+            elif verdict in _NEGATIVE_VERDICTS:
+                harmful += 1
+                recent_outcomes.append("neg")
+                if verdict == VERDICT_LOCAL_TO_HIDDEN_ILLUSION:
+                    illusions += 1
+            elif verdict == VERDICT_INEFFECTIVE_NOOP:
+                neutral += 1
+                noops += 1
+                recent_outcomes.append("noop")
+            elif verdict == VERDICT_TRADE_OFF_SPECIALIST:
+                tradeoffs += 1
+                if hd > 0.002:
+                    pos_tradeoffs += 1
+                recent_outcomes.append("tradeoff")
+            else:
+                neutral += 1
+                recent_outcomes.append("noise")
+
+            if rec.get("adopted") and str(rec.get("digest") or "") in trunk_digests:
+                adopted_on_trunk = True
+                adopted_gens.append(gen)
+
+            for h, hv in (rec.get("horizons") or {}).items():
+                h_effects.setdefault(int(h), []).append(float(hv))
+            for g, gv in (rec.get("groups") or {}).items():
+                g_effects.setdefault(str(g), []).append(float(gv))
+            refs.append({
+                "gen": gen,
+                "cand": str(rec.get("label") or rec.get("name") or ""),
+                "verdict": verdict,
+                "delta": round(hd, 4),
+            })
+
+        last_adopted_gen = max(adopted_gens) if adopted_gens else -1
+        post_adopt_failures = sum(
+            1 for r in recs
+            if int(r.get("generation") or 0) > last_adopted_gen
+            and r.get("verdict") in _NEGATIVE_VERDICTS
+        )
+        post_adopt_micro = sum(
+            1 for r in recs
+            if int(r.get("generation") or 0) > last_adopted_gen
+            and r.get("verdict") == VERDICT_CONFIRMED_MICRO_STEP
+        )
+        trailing_two_bad = len(recent_outcomes) >= 2 and all(o in ("neg", "noop") for o in recent_outcomes[-2:])
+
+        h_avg = _summarize_dim_effects(h_effects)
+        g_avg = _summarize_dim_effects(g_effects)
+        pos_h = [f"h={k}({v:+.3f})" for k, v in h_avg.items() if v >= 0.002]
+        neg_h = [f"h={k}({v:+.3f})" for k, v in h_avg.items() if v <= -0.0015]
+        pos_g = [f"{k}({v:+.3f})" for k, v in g_avg.items() if v >= 0.002]
+        neg_g = [f"{k}({v:+.3f})" for k, v in g_avg.items() if v <= -0.0015]
+        has_dim_split = bool((pos_h and neg_h) or (pos_g and neg_g))
+
+        # Only classify as overfit_trap when local->hidden agreement is no better than coin-flip (<=50%)
+        # and illusions strictly outnumber positive hidden-gain trade-off specialists (prevents a single
+        # buggy/slow candidate from poisoning a core family like Ridge right after Gen 1).
+        genuine_overfit_trap = (
+            illusions >= 1
+            and helpful == 0
+            and illusions > pos_tradeoffs
+            and (l2h_total == 0 or (l2h_hits / l2h_total) <= 0.5)
+        )
+
+        human = mech_labels.get(mech_id, mech_id)
+        dim = mech_to_dim.get(mech_id, "residual_dynamics")
+
+        if adopted_on_trunk and post_adopt_failures == 0 and not has_dim_split and post_adopt_micro == 0:
+            status = "absorbed_in_incumbent"
+            category = "confirmed_mechanism"
+            condition = "该机制核心改动已合入当前在任版本主干"
+            guidance = "勿重复实现相同改动；仅在具备新正交证据时考虑扩展其适用时距或模型族。"
+        elif genuine_overfit_trap:
+            status = "refuted"
+            category = "overfit_trap"
+            condition = f"本地→隐藏期同号率 {l2h_hits}/{l2h_total}（出现 {illusions} 次显著反转）"
+            guidance = "本地短期窗口改善极易在隐藏期反转；严禁仅凭单折本地增益提交，须双折+强正则验证。"
+        elif has_dim_split or (helpful >= 1 and harmful >= 1) or (tradeoffs >= 1 and helpful == 0):
+            status = "contested"
+            category = "regime_boundary"
+            cond_bits: list[str] = []
+            if pos_h and neg_h:
+                cond_bits.append(f"时距边界：正向 {', '.join(pos_h)} vs 负向 {', '.join(neg_h)}")
+            if pos_g and neg_g:
+                cond_bits.append(f"分组边界：正向 {', '.join(pos_g)} vs 负向 {', '.join(neg_g)}")
+            if not cond_bits:
+                if pos_h or pos_g:
+                    pos_summary = ", ".join(pos_h or pos_g)
+                    cond_bits.append(f"单任务波动分化（均值均为正：{pos_summary}，需收敛单任务尾损）")
+                elif neg_h or neg_g:
+                    neg_summary = ", ".join(neg_h or neg_g)
+                    cond_bits.append(f"偏负分化（负向 {neg_summary}）")
+            if helpful >= 1 and harmful >= 1:
+                cond_bits.append(f"正向 {helpful} 次 vs 负向/反转 {harmful} 次（扩展适用范围易退化）")
+            elif pos_tradeoffs >= 1 and illusions >= 1:
+                cond_bits.append(f"正向权衡 {pos_tradeoffs} 次 vs 局部反转 {illusions} 次（需收敛尾部失控任务）")
+            condition = "；".join(cond_bits) or "不同时距或数据组表现方向相反"
+            guidance = "切忌全局无条件替换；按正向时距/工况做显式分流或条件门控隔离。"
+        elif helpful >= 1 and trailing_two_bad and not adopted_on_trunk:
+            status = "deprecated"
+            category = "dead_end"
+            condition = "早期有正向记录，但最近连续 2 次独立验证均退化或无效果"
+            guidance = "该方向边际收益已枯竭，自动清退活跃建议区；转向其他正交维度。"
+        elif (
+            harmful >= 2 or (harmful >= 1 and any(r["delta"] <= -0.005 for r in refs)) or noops >= 2
+        ) and helpful == 0:
+            status = "refuted"
+            category = "dead_end"
+            condition = f"累计负向/空改 {harmful + noops} 次、零正向兑现"
+            guidance = "已证伪或无效方向；如确需重探，必须在提案 falsification 中写明打破了哪条旧边界条件。"
+        elif helpful >= 2 and harmful == 0:
+            status = "confirmed"
+            category = "harness_ops" if mech_id == "harness_workflow_prose" else "confirmed_mechanism"
+            condition = (
+                f"多次隐藏期独立同向兑现（{helpful} 正 / 0 负"
+                + ("；主干已含初版，且有更新正向微步待叠加" if adopted_on_trunk else "")
+                + "）"
+            )
+            guidance = f"优先在 {', '.join(pos_h) or '全时距'} 上保留或与其他微步踏脚石正交叠加。"
+        elif helpful >= 1 and harmful == 0:
+            status = "provisional"
+            category = "harness_ops" if mech_id == "harness_workflow_prose" else "confirmed_mechanism"
+            condition = "单次隐藏期正向兑现（待独立二次确认或与正交踏脚石叠加）"
+            guidance = "可作为踏脚石组合候选，优先与作用在不同时距/维度的正增益机制叠加。"
+        else:
+            status = "provisional"
+            if harmful > helpful:
+                category = "dead_end"
+            elif mech_id == "harness_workflow_prose":
+                category = "harness_ops"
+            else:
+                category = "confirmed_mechanism"
+            condition = f"历史信号偏弱或混杂（正 {helpful} / 负 {harmful} / 中性 {neutral}）"
+            guidance = "避免孤立微调，需通过单因子消融确认净贡献后再决定去留。"
+
+        inherited_from_status: str | None = None
+        if inherited:
+            inherited_from_status = status
+            status = "inherited_provisional"
+            condition = f"[跨运行继承·待本运行复核] {condition}"
+
+        entry_obj: dict[str, Any] = {
+            "id": f"exp-{mech_id}",
+            "mechanism_id": mech_id,
+            "category": category,
+            "title": human,
+            "condition": condition,
+            "guidance": guidance,
+            "mechanism_tags": [mech_id],
+            "dimensions": [dim],
+            "status": status,
+            "helpful_count": helpful,
+            "harmful_count": harmful,
+            "neutral_count": neutral,
+            "local_to_hidden_hits": l2h_hits,
+            "local_to_hidden_total": l2h_total,
+            "horizon_effects": h_avg,
+            "group_effects": g_avg,
+            "evidence_refs": refs[-6:],
+            "last_updated_gen": max((int(r["gen"]) for r in refs), default=0),
+            "source": "inherited" if inherited else "deterministic",
+        }
+        if inherited_from_status is not None:
+            entry_obj["inherited_from_status"] = inherited_from_status
+        entries.append(entry_obj)
+    return entries
+
+
+def verify_playbook_delta(
+    delta_ops: Sequence[Mapping[str, Any]],
+    attribution_records: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Host anti-hallucination verification gate for ACE incremental Playbook delta operations."""
+
+    by_gen_cand: dict[tuple[int, str], Mapping[str, Any]] = {}
+    by_label: dict[str, Mapping[str, Any]] = {}
+    for rec in attribution_records:
+        gen = int(rec.get("generation") or 0)
+        name = str(rec.get("name") or "")
+        label = str(rec.get("label") or f"g{gen}{name}")
+        by_gen_cand[(gen, name)] = rec
+        by_gen_cand[(gen, label)] = rec
+        by_label[label] = rec
+
+    accepted: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    for raw_op in delta_ops or ():
+        if not isinstance(raw_op, Mapping):
+            rejected.append({"op": raw_op, "reason": "non_mapping_op"})
+            continue
+        op_type = str(raw_op.get("op") or "").strip().upper()
+        if op_type not in PLAYBOOK_OPS:
+            rejected.append({"op": dict(raw_op), "reason": f"unknown_op:{op_type}"})
+            continue
+        eid = str(raw_op.get("id") or "").strip()
+        if not eid:
+            rejected.append({"op": dict(raw_op), "reason": "missing_id"})
+            continue
+        if op_type == "ADD" and not str(raw_op.get("title") or "").strip():
+            rejected.append({"op": dict(raw_op), "reason": "missing_title"})
+            continue
+        if op_type == "MERGE":
+            tgt = str(raw_op.get("target_id") or "").strip()
+            if not tgt or tgt == eid:
+                rejected.append({"op": dict(raw_op), "reason": "invalid_merge_target"})
+                continue
+        if op_type == "REFINE_CONDITION" and not (
+            str(raw_op.get("condition") or "").strip() or str(raw_op.get("guidance") or "").strip()
+        ):
+            rejected.append({"op": dict(raw_op), "reason": "missing_refinement"})
+            continue
+        refs = raw_op.get("evidence_refs") or ()
+        if not isinstance(refs, (list, tuple)):
+            rejected.append({"op": dict(raw_op), "reason": "invalid_evidence_refs_type"})
+            continue
+        if op_type in ("SUPPORT", "REFUTE", "MARK_ABSORBED", "DEPRECATE") and not refs:
+            rejected.append({"op": dict(raw_op), "reason": "missing_evidence_refs"})
+            continue
+        bad_reason: str | None = None
+        verified_refs: list[dict[str, Any]] = []
+        seen_in_op: set[tuple[int, str]] = set()
+        for ref in refs:
+            if not isinstance(ref, Mapping):
+                bad_reason = "invalid_evidence_ref_type"
+                break
+            gen = ref.get("gen")
+            if isinstance(gen, bool):
+                bad_reason = "invalid_gen_bool"
+                break
+            cand = str(ref.get("cand") or "").strip()
+            matched = None
+            if isinstance(gen, int) and cand:
+                matched = by_gen_cand.get((gen, cand))
+            elif gen is None and cand:
+                matched = by_label.get(cand)
+            if matched is None:
+                bad_reason = f"unknown_evidence_ref:g{gen}:{cand}"
+                break
+            if "delta" in ref and ref.get("delta") is not None:
+                claimed_delta = finite_float(ref.get("delta"))
+                if claimed_delta is None:
+                    bad_reason = f"invalid_delta:{ref.get('delta')!r}"
+                    break
+            else:
+                claimed_delta = None
+            actual_delta = float(matched["hidden_delta"])
+            if claimed_delta is not None and abs(claimed_delta - actual_delta) > EVIDENCE_DELTA_TOL:
+                bad_reason = f"delta_mismatch:{claimed_delta:+.4f}!={actual_delta:+.4f}"
+                break
+            claimed_verdict = str(ref.get("verdict") or "").strip()
+            actual_verdict = str(matched.get("verdict") or "")
+            if claimed_verdict and claimed_verdict != actual_verdict:
+                bad_reason = f"verdict_mismatch:{claimed_verdict}!={actual_verdict}"
+                break
+            if op_type == "SUPPORT" and not (
+                actual_verdict in _POSITIVE_VERDICTS
+                or (actual_verdict == VERDICT_TRADE_OFF_SPECIALIST and actual_delta > 0.001)
+            ):
+                bad_reason = f"polarity_mismatch:SUPPORT_on_{actual_verdict or 'unknown'}"
+                break
+            if op_type in ("REFUTE", "DEPRECATE") and matched.get("timeout_contaminated"):
+                bad_reason = f"timeout_contaminated_evidence:{matched.get('label')}"
+                break
+            if op_type in ("REFUTE", "DEPRECATE") and (
+                matched.get("early_pruned") or str(matched.get("reason") or "") == "pruned_after_replicate_0"
+            ):
+                bad_reason = f"early_pruned_evidence:{matched.get('label')}"
+                break
+            if op_type in ("REFUTE", "DEPRECATE") and not (
+                actual_verdict in _BAD_TRAILING_VERDICTS or actual_delta <= 0.0
+            ):
+                bad_reason = f"polarity_mismatch:{op_type}_on_{actual_verdict or 'unknown'}"
+                break
+            if op_type == "MARK_ABSORBED" and not matched.get("adopted"):
+                bad_reason = f"not_adopted:{matched.get('label')}"
+                break
+            ref_key = (int(matched["generation"]), str(matched["label"]))
+            if ref_key in seen_in_op:
+                continue
+            seen_in_op.add(ref_key)
+            verified_refs.append({
+                "gen": ref_key[0],
+                "cand": ref_key[1],
+                "verdict": actual_verdict,
+                "delta": round(actual_delta, 4),
+            })
+        if bad_reason is not None:
+            rejected.append({"op": dict(raw_op), "reason": bad_reason})
+            continue
+        clean = dict(raw_op)
+        clean["op"] = op_type
+        if verified_refs:
+            clean["evidence_refs"] = verified_refs
+        accepted.append(clean)
+    return accepted, rejected
+
+
+def apply_playbook_deltas(
+    base_entries: Sequence[Mapping[str, Any]],
+    delta_events: Sequence[Mapping[str, Any]],
+    attribution_records: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Apply host-verified incremental ACE delta operations onto base Playbook entries (never full rewrite)."""
+
+    mech_labels, mech_to_dim = _mechanism_maps()
+    by_id: dict[str, dict[str, Any]] = {}
+    seen_refs_by_id: dict[str, dict[tuple[int, str], dict[str, Any]]] = {}
+    for e in base_entries:
+        if not isinstance(e, Mapping) or not e.get("id"):
+            continue
+        eid0 = str(e["id"])
+        copied = dict(e)
+        copied["evidence_refs"] = list(e.get("evidence_refs") or ())
+        copied["mechanism_tags"] = list(e.get("mechanism_tags") or ())
+        copied["dimensions"] = list(e.get("dimensions") or ())
+        by_id[eid0] = copied
+        seen_map: dict[tuple[int, str], dict[str, Any]] = {}
+        for r in copied["evidence_refs"]:
+            if isinstance(r, Mapping):
+                seen_map.setdefault((int(r.get("gen") or 0), str(r.get("cand") or "")), dict(r))
+        seen_refs_by_id[eid0] = seen_map
+    adopted_ref_keys: set[tuple[int, str]] = {
+        (
+            int(r.get("generation") or 0),
+            str(r.get("label") or f"g{int(r.get('generation') or 0)}{r.get('name') or ''}"),
+        )
+        for r in attribution_records
+        if isinstance(r, Mapping) and r.get("adopted")
+    }
+    rejected_total = 0
+
+    def _make_entry(
+        eid: str, op: Mapping[str, Any], gen: int, source: str, *, refs_init: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        refs_clean = _dedup_refs(refs_init)
+        cat = str(op.get("category") or "confirmed_mechanism")
+        if cat not in PLAYBOOK_CATEGORIES:
+            cat = "confirmed_mechanism"
+        st = str(op.get("status") or "provisional")
+        if st not in PLAYBOOK_STATUSES:
+            st = "provisional"
+        tags = [str(t) for t in (op.get("mechanism_tags") or ()) if str(t).strip()]
+        mech_id = tags[0] if tags else eid.removeprefix("exp-")
+        if not tags and mech_id:
+            tags = [mech_id]
+        dims = list(dict.fromkeys(mech_to_dim.get(t, "residual_dynamics") for t in tags)) or ["residual_dynamics"]
+        rs = _ref_stats(refs_clean)
+        has_adopted_ref = any(
+            (int(r.get("gen") or 0), str(r.get("cand") or "")) in adopted_ref_keys for r in refs_clean
+        )
+        if cat == "overfit_trap":
+            if rs["illusions"] == 0:
+                cat = "dead_end"
+            elif rs["pos"] > 0:
+                cat = "regime_boundary"
+        if st == "confirmed":
+            if rs["pos"] < 2 or rs["neg"] > 0:
+                st = "provisional"
+        elif st == "refuted":
+            if not (
+                rs["pos"] == 0
+                and (
+                    rs["neg"] >= 2
+                    or rs["noops"] >= 2
+                    or (cat == "overfit_trap" and rs["illusions"] >= 1)
+                    or (rs["neg"] >= 1 and rs["severe_reg"])
+                )
+            ):
+                st = "provisional"
+        elif st == "absorbed_in_incumbent":
+            if not (has_adopted_ref and rs["neg"] == 0):
+                st = "provisional"
+            elif cat != "harness_ops":
+                cat = "confirmed_mechanism"
+        elif st == "contested":
+            if not ((rs["pos"] >= 1 and rs["neg"] >= 1) or rs["tradeoffs"] >= 1):
+                st = "provisional"
+        elif st == "deprecated":
+            if not (rs["pos"] >= 1 and rs["trailing_two_bad"] and not has_adopted_ref):
+                st = "provisional"
+        elif st == "inherited_provisional":
+            if source != "inherited":
+                st = "provisional"
+        elif st != "provisional":
+            st = "provisional"
+        return {
+            "id": eid,
+            "mechanism_id": mech_id,
+            "category": cat,
+            "title": _clip(str(op.get("title") or mech_labels.get(mech_id, eid)), 120),
+            "condition": _clip(str(op.get("condition") or ""), 240),
+            "guidance": _clip(str(op.get("guidance") or ""), 300),
+            "mechanism_tags": tags,
+            "dimensions": dims,
+            "status": st,
+            "helpful_count": rs["pos"],
+            "harmful_count": rs["neg"],
+            "neutral_count": max(0, len(refs_clean) - rs["pos"] - rs["neg"] - rs["tradeoffs"]),
+            "local_to_hidden_hits": 0,
+            "local_to_hidden_total": 0,
+            "horizon_effects": {},
+            "group_effects": {},
+            "evidence_refs": refs_clean[-8:],
+            "last_updated_gen": gen,
+            "source": source,
+        }
+
+    for event in delta_events or ():
+        if not isinstance(event, Mapping):
+            continue
+        ops = event.get("ops") or ()
+        gen = int(event.get("generation") or 0)
+        source = str(event.get("source") or "curated")
+        accepted, rejected = verify_playbook_delta(ops, attribution_records)
+        rejected_total += len(rejected)
+        for op in accepted:
+            kind = op["op"]
+            eid = str(op.get("id") or "").strip()
+            if kind == "ADD":
+                if not eid or eid in by_id:
+                    continue
+                init_refs = _dedup_refs(list(op.get("evidence_refs") or ()))
+                by_id[eid] = _make_entry(eid, op, gen, source, refs_init=init_refs)
+                seen_refs_by_id[eid] = {(int(r.get("gen") or 0), str(r.get("cand") or "")): dict(r) for r in init_refs}
+                continue
+            if kind == "MERGE":
+                target_id = str(op.get("target_id") or "").strip()
+                if eid in by_id and target_id and target_id in by_id and target_id != eid:
+                    entry, tgt = by_id[eid], by_id[target_id]
+                    tgt_seen = seen_refs_by_id.setdefault(target_id, {})
+                    src_seen = seen_refs_by_id.get(eid) or {
+                        (int(r.get("gen") or 0), str(r.get("cand") or "")): dict(r)
+                        for r in (entry.get("evidence_refs") or ())
+                        if isinstance(r, Mapping)
+                    }
+                    overlap_refs: list[dict[str, Any]] = []
+                    extra_refs: list[dict[str, Any]] = []
+                    for rk, r in src_seen.items():
+                        if rk in tgt_seen:
+                            overlap_refs.append(r)
+                        else:
+                            tgt_seen[rk] = dict(r)
+                            extra_refs.append(dict(r))
+                    ov = _ref_stats(overlap_refs)
+                    ov_neu = max(0, len(overlap_refs) - ov["pos"] - ov["neg"] - ov["tradeoffs"])
+                    tgt["helpful_count"] = int(tgt.get("helpful_count") or 0) + max(
+                        0, int(entry.get("helpful_count") or 0) - ov["pos"]
+                    )
+                    tgt["harmful_count"] = int(tgt.get("harmful_count") or 0) + max(
+                        0, int(entry.get("harmful_count") or 0) - ov["neg"]
+                    )
+                    tgt["neutral_count"] = int(tgt.get("neutral_count") or 0) + max(
+                        0, int(entry.get("neutral_count") or 0) - ov_neu
+                    )
+                    direct_extra: list[dict[str, Any]] = []
+                    for r in op.get("evidence_refs") or ():
+                        rk = (int(r.get("gen") or 0), str(r.get("cand") or ""))
+                        if rk in tgt_seen:
+                            continue
+                        tgt_seen[rk] = dict(r)
+                        direct_extra.append(dict(r))
+                    if direct_extra:
+                        ds = _ref_stats(direct_extra)
+                        tgt["helpful_count"] = int(tgt.get("helpful_count") or 0) + ds["pos"]
+                        tgt["harmful_count"] = int(tgt.get("harmful_count") or 0) + ds["neg"]
+                        tgt["neutral_count"] = int(tgt.get("neutral_count") or 0) + max(
+                            0, len(direct_extra) - ds["pos"] - ds["neg"] - ds["tradeoffs"]
+                        )
+                        extra_refs.extend(direct_extra)
+                    if extra_refs:
+                        tgt["evidence_refs"] = (list(tgt.get("evidence_refs") or ()) + extra_refs)[-8:]
+                    tgt["mechanism_tags"] = list(dict.fromkeys([
+                        *(tgt.get("mechanism_tags") or ()), *(entry.get("mechanism_tags") or ()),
+                    ]))
+                    tgt["dimensions"] = list(dict.fromkeys([
+                        *(tgt.get("dimensions") or ()), *(entry.get("dimensions") or ()),
+                    ]))
+                    src_cond = str(entry.get("condition") or "").strip()
+                    tgt_cond = str(tgt.get("condition") or "").strip()
+                    if src_cond:
+                        if not tgt_cond or tgt_cond in src_cond:
+                            tgt["condition"] = src_cond
+                        elif src_cond not in tgt_cond:
+                            tgt["condition"] = _clip(f"{tgt_cond}；{src_cond}", 240)
+                    if not str(tgt.get("guidance") or "").strip() and str(entry.get("guidance") or "").strip():
+                        tgt["guidance"] = _clip(str(entry["guidance"]), 300)
+                    tgt["last_updated_gen"] = max(
+                        int(tgt.get("last_updated_gen") or 0), int(entry.get("last_updated_gen") or 0), gen
+                    )
+                    ms = _ref_stats(list(tgt_seen.values()))
+                    m_help = int(tgt.get("helpful_count") or 0)
+                    m_harm = int(tgt.get("harmful_count") or 0)
+                    m_neu = int(tgt.get("neutral_count") or 0)
+                    m_illusion = (
+                        tgt.get("category") == "overfit_trap"
+                        or entry.get("category") == "overfit_trap"
+                        or ms["illusions"] > 0
+                    )
+                    m_tradeoff = (
+                        tgt.get("status") == "contested"
+                        or entry.get("status") == "contested"
+                        or ms["tradeoffs"] > 0
+                    )
+                    m_absorbed = (
+                        tgt.get("status") == "absorbed_in_incumbent"
+                        or entry.get("status") == "absorbed_in_incumbent"
+                    )
+                    m_enough_noops = ms["noops"] >= 2 or (ms["noise"] == 0 and m_neu >= 2 and ms["noops"] >= 1)
+                    if m_illusion and m_help == 0 and m_harm >= 1:
+                        tgt["status"], tgt["category"] = "refuted", "overfit_trap"
+                    elif (m_help >= 1 and m_harm >= 1) or (m_tradeoff and m_help == 0):
+                        tgt["status"], tgt["category"] = "contested", "regime_boundary"
+                    elif m_absorbed and m_harm == 0:
+                        tgt["status"] = "absorbed_in_incumbent"
+                        if tgt.get("category") != "harness_ops":
+                            tgt["category"] = "confirmed_mechanism"
+                    elif m_help == 0 and (m_harm >= 2 or (m_harm >= 1 and ms["severe_reg"]) or m_enough_noops):
+                        tgt["status"] = "refuted"
+                        if tgt.get("category") != "overfit_trap":
+                            tgt["category"] = "dead_end"
+                    elif m_help >= 2 and m_harm == 0 and tgt.get("status") in (
+                        "provisional", "inherited_provisional", "confirmed"
+                    ):
+                        tgt["status"] = "confirmed"
+                    by_id.pop(eid, None)
+                    seen_refs_by_id.pop(eid, None)
+                continue
+            if eid not in by_id:
+                if kind in ("SUPPORT", "REFUTE", "MARK_ABSORBED", "REFINE_CONDITION") and (
+                    op.get("title") or op.get("mechanism_tags")
+                ):
+                    by_id[eid] = _make_entry(eid, op, gen, source, refs_init=[])
+                    seen_refs_by_id[eid] = {}
+                else:
+                    continue
+            entry = by_id[eid]
+            existing_refs = list(entry.get("evidence_refs") or ())
+            entry_seen = seen_refs_by_id.setdefault(
+                eid,
+                {(int(r.get("gen") or 0), str(r.get("cand") or "")): dict(r) for r in existing_refs},
+            )
+            new_refs: list[dict[str, Any]] = []
+            for r in op.get("evidence_refs") or ():
+                rk = (int(r.get("gen") or 0), str(r.get("cand") or ""))
+                if rk in entry_seen:
+                    continue
+                rec_copy = dict(r)
+                entry_seen[rk] = rec_copy
+                new_refs.append(rec_copy)
+            if new_refs:
+                entry["evidence_refs"] = (existing_refs + new_refs)[-8:]
+            all_rs = _ref_stats(list(entry_seen.values()))
+            new_rs = _ref_stats(new_refs)
+            if kind == "SUPPORT":
+                if new_refs:
+                    entry["helpful_count"] = int(entry.get("helpful_count") or 0) + len(new_refs)
+                help_cnt = int(entry.get("helpful_count") or 0)
+                harm_cnt = int(entry.get("harmful_count") or 0)
+                if harm_cnt > 0 and help_cnt >= 1 and new_refs:
+                    entry["status"], entry["category"] = "contested", "regime_boundary"
+                elif harm_cnt == 0 and help_cnt >= 2 and (
+                    entry.get("status") in ("provisional", "inherited_provisional")
+                    or (
+                        entry.get("status") == "absorbed_in_incumbent"
+                        and any(int(r.get("gen") or 0) > int(entry.get("last_updated_gen") or 0) for r in new_refs)
+                    )
+                ):
+                    entry["status"] = "confirmed"
+            elif kind == "REFUTE":
+                if new_refs:
+                    if new_rs["neg"]:
+                        entry["harmful_count"] = int(entry.get("harmful_count") or 0) + new_rs["neg"]
+                    if new_rs["noops"] + new_rs["noise"]:
+                        entry["neutral_count"] = (
+                            int(entry.get("neutral_count") or 0) + new_rs["noops"] + new_rs["noise"]
+                        )
+                    if new_rs["illusions"]:
+                        entry["category"] = "overfit_trap"
+                harm_cnt = int(entry.get("harmful_count") or 0)
+                neu_cnt = int(entry.get("neutral_count") or 0)
+                help_cnt = int(entry.get("helpful_count") or 0)
+                enough_noops = all_rs["noops"] >= 2 or (
+                    all_rs["noise"] == 0 and neu_cnt >= 2 and (all_rs["noops"] >= 1 or new_rs["noops"] >= 1)
+                )
+                if help_cnt == 0 and (
+                    harm_cnt >= 2
+                    or (entry.get("category") == "overfit_trap" and harm_cnt >= 1)
+                    or (harm_cnt >= 1 and all_rs["severe_reg"])
+                    or enough_noops
+                ):
+                    entry["status"] = "refuted"
+                    if entry.get("category") != "overfit_trap":
+                        entry["category"] = "dead_end"
+                elif help_cnt == 0 and new_rs["tradeoffs"] and entry.get("category") != "overfit_trap":
+                    entry["status"], entry["category"] = "contested", "regime_boundary"
+                elif help_cnt > 0 and new_refs:
+                    if harm_cnt >= 1 or new_rs["tradeoffs"]:
+                        entry["status"], entry["category"] = "contested", "regime_boundary"
+                    elif all_rs["trailing_two_bad"] and entry.get("status") != "absorbed_in_incumbent":
+                        entry["status"], entry["category"] = "deprecated", "dead_end"
+            elif kind == "REFINE_CONDITION":
+                if op.get("condition"):
+                    new_cond = _clip(str(op["condition"]), 240)
+                    old_cond = str(entry.get("condition") or "").strip()
+                    if not old_cond or new_cond in old_cond:
+                        entry["condition"] = old_cond or new_cond
+                    elif old_cond in new_cond:
+                        entry["condition"] = new_cond
+                    else:
+                        entry["condition"] = _clip(f"{old_cond}；{new_cond}", 240)
+                if op.get("guidance"):
+                    entry["guidance"] = _clip(str(op["guidance"]), 300)
+                if new_rs["tradeoffs"] and not (
+                    entry.get("category") == "overfit_trap" and int(entry.get("helpful_count") or 0) == 0
+                ):
+                    entry["status"], entry["category"] = "contested", "regime_boundary"
+            elif kind == "MARK_ABSORBED":
+                if new_refs:
+                    entry["helpful_count"] = int(entry.get("helpful_count") or 0) + len(new_refs)
+                if int(entry.get("harmful_count") or 0) > 0:
+                    entry["status"], entry["category"] = "contested", "regime_boundary"
+                else:
+                    entry["status"] = "absorbed_in_incumbent"
+                    if entry.get("category") != "harness_ops":
+                        entry["category"] = "confirmed_mechanism"
+            elif kind == "DEPRECATE":
+                if new_refs:
+                    if new_rs["neg"]:
+                        entry["harmful_count"] = int(entry.get("harmful_count") or 0) + new_rs["neg"]
+                    if new_rs["noops"] + new_rs["noise"]:
+                        entry["neutral_count"] = (
+                            int(entry.get("neutral_count") or 0) + new_rs["noops"] + new_rs["noise"]
+                        )
+                entry["status"] = "deprecated"
+            entry["last_updated_gen"] = max(int(entry.get("last_updated_gen") or 0), gen)
+
+    priority = {
+        "overfit_trap": 0,
+        "regime_boundary": 1,
+        "confirmed_mechanism": 2,
+        "dead_end": 3,
+        "harness_ops": 4,
+    }
+    status_rank = {
+        "confirmed": 0,
+        "contested": 1,
+        "refuted": 2,
+        "provisional": 3,
+        "inherited_provisional": 4,
+        "absorbed_in_incumbent": 5,
+        "deprecated": 6,
+    }
+    ordered = sorted(
+        by_id.values(),
+        key=lambda e: (
+            status_rank.get(str(e.get("status") or ""), 9),
+            priority.get(str(e.get("category") or ""), 9),
+            -(int(e.get("helpful_count") or 0) + int(e.get("harmful_count") or 0)),
+            -int(e.get("last_updated_gen") or 0),
+            str(e.get("id") or ""),
+        ),
+    )
+    return ordered[:MAX_PLAYBOOK_ENTRIES], rejected_total
+
+
+def curate_round_deltas(
+    view: Mapping[str, Any],
+    generation: int,
+    *,
+    task_groups: Mapping[str, str] | None = None,
+    diversity: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Deterministically generate a host-verified ``playbook_updated`` delta event for one finished round."""
+
+    from .experience import MECHANISM_LABELS, build_attribution_records, build_lineage_chain
+
+    all_records = build_attribution_records(view, task_groups=task_groups, diversity=diversity)
+    round_records = [r for r in all_records if int(r.get("generation") or 0) == int(generation)]
+    if not round_records:
+        return None
+    chain = build_lineage_chain(view, all_records)
+    trunk = chain["trunk_digests"]
+
+    ops: list[dict[str, Any]] = []
+    for rec in round_records:
+        if rec.get("early_pruned") or str(rec.get("reason") or "") == "pruned_after_replicate_0":
+            continue
+        verdict = str(rec.get("verdict") or "")
+        ref = {
+            "gen": int(rec["generation"]),
+            "cand": str(rec["label"]),
+            "verdict": verdict,
+            "delta": round(float(rec["hidden_delta"]), 4),
+        }
+        for mech_id in rec.get("mechanism_tags") or ():
+            eid = f"exp-{mech_id}"
+            common = {
+                "id": eid,
+                "title": MECHANISM_LABELS.get(mech_id, mech_id),
+                "mechanism_tags": [mech_id],
+                "evidence_refs": [ref],
+            }
+            if rec.get("adopted") and str(rec.get("digest") or "") in trunk:
+                ops.append({"op": "MARK_ABSORBED", "category": "confirmed_mechanism", **common})
+            elif verdict in _POSITIVE_VERDICTS:
+                ops.append({
+                    "op": "SUPPORT",
+                    "category": "harness_ops" if mech_id == "harness_workflow_prose" else "confirmed_mechanism",
+                    **common,
+                })
+            elif verdict in _BAD_TRAILING_VERDICTS:
+                ops.append({
+                    "op": "REFUTE",
+                    "category": "overfit_trap" if verdict == VERDICT_LOCAL_TO_HIDDEN_ILLUSION else "dead_end",
+                    **common,
+                })
+            elif verdict == VERDICT_TRADE_OFF_SPECIALIST:
+                flags_txt = "；".join(rec.get("verdict_flags") or ())
+                ops.append({
+                    "op": "REFINE_CONDITION",
+                    "category": "regime_boundary",
+                    "condition": flags_txt or "存在跨时距或跨数据组方向分化",
+                    **common,
+                })
+    if not ops:
+        return None
+    verified_ops, _ = verify_playbook_delta(ops, all_records)
+    if not verified_ops:
+        return None
+    return {
+        "schema": SCHEMA_PLAYBOOK,
+        "generation": int(generation),
+        "source": "deterministic",
+        "ops": verified_ops[:32],
+        "summary": {
+            "compared": len(round_records),
+            "verdicts": {
+                v: sum(1 for r in round_records if r.get("verdict") == v)
+                for v in sorted({str(r.get("verdict") or "") for r in round_records})
+            },
+        },
+    }
+
+
+def audit_mechanism_coverage(
+    attribution_records: Sequence[Mapping[str, Any]],
+    screens: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """MetaShare Task-Blind Mechanism Auditor: coverage & outcome stats across 7 orthogonal axes."""
+
+    _, mech_to_dim = _mechanism_maps()
+    stats: dict[str, dict[str, Any]] = {
+        dim_id: {
+            "dimension": dim_id,
+            "label": dim_label,
+            "candidates": 0,
+            "screen_variants": 0,
+            "wins": 0,
+            "micro_steps": 0,
+            "tradeoffs": 0,
+            "illusions": 0,
+            "failures": 0,
+        }
+        for dim_id, dim_label in EXPLORATION_DIMENSIONS
+    }
+    for rec in attribution_records:
+        if rec.get("early_pruned") or str(rec.get("reason") or "") == "pruned_after_replicate_0":
+            continue
+        verdict = str(rec.get("verdict") or "")
+        for dim in rec.get("dimensions") or ():
+            if dim not in stats:
+                continue
+            row = stats[dim]
+            row["candidates"] += 1
+            if verdict == VERDICT_CONFIRMED_WIN:
+                row["wins"] += 1
+            elif verdict == VERDICT_CONFIRMED_MICRO_STEP:
+                row["micro_steps"] += 1
+            elif verdict == VERDICT_TRADE_OFF_SPECIALIST:
+                row["tradeoffs"] += 1
+            elif verdict == VERDICT_LOCAL_TO_HIDDEN_ILLUSION:
+                row["illusions"] += 1
+            elif verdict in (VERDICT_CONFIRMED_REGRESSION, VERDICT_INEFFECTIVE_NOOP):
+                row["failures"] += 1
+
+    for batch in screens or ():
+        for var in batch.get("variants") or ():
+            if not isinstance(var, Mapping):
+                continue
+            dims = {mech_to_dim.get(str(m), "residual_dynamics") for m in (var.get("mechanisms") or ())}
+            for dim in dims:
+                if dim in stats:
+                    stats[dim]["screen_variants"] += 1
+
+    rows = list(stats.values())
+    blind_spots = [row["dimension"] for row in rows if row["candidates"] == 0]
+    under_explored = [
+        row["dimension"] for row in rows
+        if row["candidates"] <= 1 and row["wins"] == 0 and row["dimension"] != "harness_workflow"
+    ]
+    return {"rows": rows, "blind_spots": blind_spots, "under_explored": under_explored}
+
+
+def build_experience_playbook(
+    view: Mapping[str, Any],
+    *,
+    prior: Sequence[Mapping[str, Any]] = (),
+    task_groups: Mapping[str, str] | None = None,
+    diversity: Mapping[str, Any] | None = None,
+    attribution_records: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Fold current run (and strictly allowed ``prior`` runs, downgraded to ``inherited_provisional``)
+    into the canonical Verified Experience Playbook + 7-dimension coverage audit."""
+
+    from .experience import build_attribution_records, build_lineage_chain
+
+    own_records = (
+        list(attribution_records)
+        if attribution_records is not None
+        else build_attribution_records(view, task_groups=task_groups, diversity=diversity)
+    )
+    chain = build_lineage_chain(view, own_records)
+    own_entries = _synthesize_deterministic_entries(own_records, trunk_digests=chain["trunk_digests"], inherited=False)
+
+    merged: dict[str, dict[str, Any]] = {e["id"]: e for e in own_entries}
+    prior_all_records: list[dict[str, Any]] = []
+    prior_all_trunks: set[str] = set()
+    prior_curated_entries: list[dict[str, Any]] = []
+    for other in prior or ():
+        p_records = build_attribution_records(other, task_groups=task_groups)
+        if not p_records:
+            continue
+        p_chain = build_lineage_chain(other, p_records)
+        prior_all_records.extend(p_records)
+        prior_all_trunks |= set(p_chain["trunk_digests"])
+        p_curated = [
+            ev for ev in (other.get("playbook_deltas") or ())
+            if isinstance(ev, Mapping) and str(ev.get("source") or "curated") != "deterministic"
+        ]
+        if p_curated:
+            p_base = _synthesize_deterministic_entries(
+                p_records, trunk_digests=p_chain["trunk_digests"], inherited=True
+            )
+            p_applied, _ = apply_playbook_deltas(p_base, p_curated, p_records)
+            for pe in p_applied:
+                pe["status"] = "inherited_provisional"
+                if not str(pe.get("condition") or "").startswith("[跨运行继承"):
+                    pe["condition"] = f"[跨运行继承·待本运行复核] {pe.get('condition') or ''}".strip()
+                prior_curated_entries.append(pe)
+    if prior_all_records:
+        for pe in _synthesize_deterministic_entries(
+            prior_all_records, trunk_digests=prior_all_trunks, inherited=True
+        ):
+            if pe["id"] not in merged:
+                merged[pe["id"]] = pe
+    for pe in prior_curated_entries:
+        if pe["id"] not in merged:
+            merged[pe["id"]] = pe
+
+    curated_events = [
+        ev for ev in (view.get("playbook_deltas") or ())
+        if isinstance(ev, Mapping) and str(ev.get("source") or "curated") != "deterministic"
+    ]
+    entries, rejected_ops = apply_playbook_deltas(list(merged.values()), curated_events, own_records)
+    coverage = audit_mechanism_coverage(own_records, view.get("screens") or ())
+    return {
+        "schema": SCHEMA_PLAYBOOK,
+        "run_id": str(view.get("run_id") or ""),
+        "incumbent": str(view.get("incumbent") or ""),
+        "entries": entries,
+        "rejected_curated_ops": rejected_ops,
+        "coverage": coverage,
+    }
+
+
+def playbook_dead_ends(playbook: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Extract active refuted dead-ends and local→hidden overfit traps for dynamic ``dead_end_warnings``."""
+
+    found: list[dict[str, Any]] = []
+    for entry in playbook.get("entries") or ():
+        if not isinstance(entry, Mapping):
+            continue
+        status = str(entry.get("status") or "")
+        category = str(entry.get("category") or "")
+        harmful = int(entry.get("harmful_count") or 0)
+        is_inherited = status == "inherited_provisional" or entry.get("source") == "inherited"
+        if is_inherited:
+            if not (category == "overfit_trap" or (category == "dead_end" and harmful >= 2)):
+                continue
+        elif status in ("refuted", "deprecated") or category in ("dead_end", "overfit_trap"):
+            if status == "provisional" and (
+                (category == "overfit_trap" and harmful < 1)
+                or (category != "overfit_trap" and harmful < 2)
+            ):
+                continue
+        else:
+            continue
+        found.append({
+            "id": str(entry.get("id") or ""),
+            "mechanism_id": str(entry.get("mechanism_id") or ""),
+            "mechanism_tags": list(entry.get("mechanism_tags") or ()),
+            "category": category,
+            "status": status,
+            "inherited": is_inherited,
+            "title": str(entry.get("title") or ""),
+            "condition": str(entry.get("condition") or ""),
+            "guidance": str(entry.get("guidance") or ""),
+            "harmful_count": harmful,
+            "evidence_refs": list(entry.get("evidence_refs") or ()),
+        })
+    return found
+
+
+def render_experience_bank(playbook: Mapping[str, Any]) -> str:
+    """Render ``evidence/experience_bank.md``: structured lifecycle Playbook + 7-dim coverage auditor."""
+
+    entries = list(playbook.get("entries") or ())
+    coverage = playbook.get("coverage") or {}
+    lines = [
+        "# 结构化进化经验库（Verified Experience Playbook & 机制覆盖审计）",
+        "",
+        "基于宿主隐藏期确认账本自动归纳与增量策展，严格区分**已确认有效**、**边界分化/条件适用**、"
+        "**本地→隐藏期过拟合陷阱**、**已证伪死路**与**已合入当前在任模板（勿重复实现）**。",
+        "",
+    ]
+    if not entries:
+        lines += ["（尚无经过隐藏期核销的机制经验条目；完成第 1 代比较后将自动填充。）", ""]
+    else:
+        sections: tuple[tuple[str, str, Any], ...] = (
+            (
+                "## 1. 已确认有效机制与待叠加踏脚石",
+                "这些方向在隐藏期已出现正向兑现且尚未完全吸收进在任主干，优先保留或正交叠加：",
+                lambda e: e.get("category") in ("confirmed_mechanism", "harness_ops")
+                and e.get("status") in ("confirmed", "provisional", "inherited_provisional"),
+            ),
+            (
+                "## 2. 工况与时距边界条件（Contested / Regime Boundaries）",
+                "同一机制在不同时距或不同数据组方向相反，**切忌全局替换**，须按条件隔离或分时距门控：",
+                lambda e: e.get("status") != "absorbed_in_incumbent"
+                and (e.get("category") == "regime_boundary" or e.get("status") == "contested"),
+            ),
+            (
+                "## 3. 本地→隐藏期过拟合陷阱（Overfit Traps）",
+                "在本地检验期表现显著为正却在隐藏期反转/归零的高惊奇方向：",
+                lambda e: e.get("status") != "absorbed_in_incumbent" and e.get("category") == "overfit_trap",
+            ),
+            (
+                "## 4. 已证伪死路与自动清退方向（Dead Ends & Deprecated）",
+                "多次验证负向或无效的方向；如确需重探，必须在提案 `falsification` 中明示打破了哪条旧边界条件：",
+                lambda e: e.get("status") != "absorbed_in_incumbent"
+                and (e.get("category") == "dead_end" or e.get("status") in ("refuted", "deprecated")),
+            ),
+        )
+        emitted_ids: set[str] = set()
+        for heading, desc, pred in sections:
+            matched = [e for e in entries if e.get("id") not in emitted_ids and pred(e)]
+            if not matched:
+                continue
+            for e in matched:
+                emitted_ids.add(str(e.get("id")))
+            lines += [heading, "", desc, ""]
+            for e in matched:
+                refs_txt = "、".join(
+                    f"`{r['cand']}`({r['delta']:+.4f})" for r in (e.get("evidence_refs") or ())[-3:]
+                )
+                l2h = (
+                    f"，本地→隐藏同号 {e['local_to_hidden_hits']}/{e['local_to_hidden_total']}"
+                    if int(e.get("local_to_hidden_total") or 0) > 0
+                    else ""
+                )
+                lines.append(
+                    f"- **`{e['mechanism_id']}` · {e['title']}** [`{e['status']}` | "
+                    f"正 {e.get('helpful_count', 0)} / 负 {e.get('harmful_count', 0)}{l2h}]"
+                )
+                lines.append(f"  - 边界与证据：{e.get('condition') or '–'}（证据：{refs_txt or '无'}）")
+                lines.append(f"  - 执行建议：{e.get('guidance') or '–'}")
+            lines.append("")
+
+        absorbed = [
+            e for e in entries
+            if e.get("id") not in emitted_ids and e.get("status") == "absorbed_in_incumbent"
+        ]
+        if absorbed:
+            names_txt = "、".join(f"`{e['mechanism_id']}`（{e['title']}）" for e in absorbed)
+            lines += [
+                "## 5. 已合入当前在任模板的机制（已折叠，勿重复探索）",
+                "",
+                f"- 当前在任主干已内置：{names_txt}。",
+                "",
+            ]
+
+    rows = coverage.get("rows") or ()
+    if rows:
+        lines += [
+            "## 6. 七维正交机制覆盖度审计（MetaShare Task-Blind Auditor）",
+            "",
+            "| 改进维度 | 已比较候选 | 本地筛选变体 | 胜出 | 微步踏脚石 | 维度分化 | 本地反转 | 退化/空改 | 审计建议 |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---|",
+        ]
+        for row in rows:
+            cands = int(row.get("candidates") or 0)
+            wins = int(row.get("wins") or 0)
+            micros = int(row.get("micro_steps") or 0)
+            ill = int(row.get("illusions") or 0)
+            fails = int(row.get("failures") or 0)
+            if cands == 0:
+                hint = "★ 零尝试盲区（优先探索）"
+            elif ill >= 2 and wins == 0:
+                hint = "⚠ 高反转区（严控双折）"
+            elif fails >= 2 and wins == 0 and micros == 0:
+                hint = "已饱和/多败（换思路）"
+            elif wins > 0 or micros > 0:
+                hint = "已证实有效维度"
+            else:
+                hint = "常规"
+            lines.append(
+                f"| `{row['dimension']}` {row['label']} | {cands} | {row.get('screen_variants', 0)} | "
+                f"{wins} | {micros} | {row.get('tradeoffs', 0)} | {ill} | {fails} | {hint} |"
+            )
+        blind = coverage.get("blind_spots") or ()
+        if blind:
+            blind_names = "、".join(f"`{d}`（{DIMENSION_LABELS.get(d, d)}）" for d in blind)
+            lines += ["", f"- **当前零尝试盲区维度**：{blind_names}。停滞期探索槽位应优先切入上述空白维度。"]
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_evolve_experience_summary(playbook: Mapping[str, Any], *, stagnant_rounds: int = 0) -> str:
+    """Compact high-signal Playbook & blind-spot digest embedded directly in ``EVOLVE.md``."""
+
+    entries = list(playbook.get("entries") or ())
+    coverage = playbook.get("coverage") or {}
+    blind = [d for d in (coverage.get("blind_spots") or ()) if d != "harness_workflow"]
+    dead = playbook_dead_ends(playbook)
+    contested = [e for e in entries if e.get("status") == "contested"]
+    micros = [
+        e for e in entries
+        if e.get("category") == "confirmed_mechanism"
+        and e.get("status") in ("confirmed", "provisional")
+        and int(e.get("helpful_count") or 0) >= 1
+    ]
+    if not dead and not contested and not micros and not (stagnant_rounds >= 1 and blind):
+        return ""
+    lines = ["### 确认式经验闭环摘要（详见 `evidence/experience_bank.md` 与 `attribution_ledger.md`）", ""]
+    if micros:
+        top = "；".join(
+            f"`{e['mechanism_id']}`（{e['title']}，正 {e.get('helpful_count', 0)}）" for e in micros[:4]
+        )
+        lines.append(f"- **已确认正向/可叠加机制**：{top}。")
+    if contested:
+        top = "；".join(f"`{e['mechanism_id']}`（{e.get('condition', '')}）" for e in contested[:3])
+        lines.append(f"- **边界分化机制（禁全局替换，须条件/分时距隔离）**：{top}。")
+    if dead:
+        top = "；".join(
+            f"`{e['mechanism_id']}`（{e['title']}：{e.get('condition', '')}）" for e in dead[:4]
+        )
+        lines.append(f"- **动态已证伪/反转陷阱（勿重蹈覆辙）**：{top}。")
+    if blind:
+        b_txt = "、".join(f"`{d}`（{DIMENSION_LABELS.get(d, d)}）" for d in blind[:4])
+        lines.append(f"- **机制覆盖盲区（0 尝试维度）**：{b_txt}。")
+    lines.append("")
+    return "\n".join(lines)
+
+
+__all__ = [
+    "ALL_VERDICTS",
+    "DIMENSION_LABELS",
+    "EVIDENCE_DELTA_TOL",
+    "EXPLORATION_DIMENSIONS",
+    "MAX_PLAYBOOK_ENTRIES",
+    "PLAYBOOK_CATEGORIES",
+    "PLAYBOOK_OPS",
+    "PLAYBOOK_STATUSES",
+    "SCHEMA_PLAYBOOK",
+    "VERDICT_CONFIRMED_MICRO_STEP",
+    "VERDICT_CONFIRMED_REGRESSION",
+    "VERDICT_CONFIRMED_WIN",
+    "VERDICT_INCONCLUSIVE_NOISE",
+    "VERDICT_INEFFECTIVE_NOOP",
+    "VERDICT_LABELS",
+    "VERDICT_LOCAL_TO_HIDDEN_ILLUSION",
+    "VERDICT_TRADE_OFF_SPECIALIST",
+    "apply_playbook_deltas",
+    "audit_mechanism_coverage",
+    "build_experience_playbook",
+    "curate_round_deltas",
+    "playbook_dead_ends",
+    "render_evolve_experience_summary",
+    "render_experience_bank",
+    "verify_playbook_delta",
+]

@@ -139,15 +139,12 @@ class RoundDecisionTests(unittest.TestCase):
         self.assertEqual(round_["outcome"], "adopted")
 
     def test_agents_still_run_in_the_last_generation_and_where_they_replaced_templates(self):
-        for generations, kept, legacy in ((2, 9, False), (3, 8, False), (3, 9, True)):
-            with self.subTest(generations=generations, kept=kept, legacy=legacy):
+        for generations, kept in ((2, 9), (3, 8)):
+            with self.subTest(generations=generations, kept=kept):
                 folder = tempfile.TemporaryDirectory()
                 self.addCleanup(folder.cleanup)
                 self.ledger_path = Path(folder.name) / "ledger.sqlite3"
                 evo = self.evolution(generations=generations)
-                if legacy:  # a run recorded before 0.6.0 has no auto_fast_track: it keeps running agents
-                    evo.config = EvolveConfig.from_dict({key: value for key, value in evo.config.to_dict().items()
-                                                         if key != "auto_fast_track"})
                 self.finish_round(1, kept=kept)
                 round_, ran_agents = self.fast_round(evo)
                 self.assertTrue(ran_agents)

@@ -1016,10 +1016,10 @@ class BatchThreeRefactorTests(unittest.TestCase):
                     self.assertEqual(resp2.status, 200)
                     self.assertIn('"finish_reason":"length"', raw2)
                     self.assertIn("data: [DONE]", raw2)
-                    self.assertEqual(gw.degenerate_aborts, 2)
-                    self.assertEqual(gw.answered, 1)
                 finally:
                     gw.close()
+                self.assertEqual(gw.degenerate_aborts, 2)
+                self.assertEqual(gw.answered, 1)
                 entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
                 self.assertEqual(len(entries), 2)
                 self.assertTrue(entries[0]["degenerate_loop"])

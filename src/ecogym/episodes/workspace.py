@@ -195,6 +195,7 @@ def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
     spec = {
         **predictor_spec(bench),
         "local_fit_end": bounds["local_fit_end"],
+        "history_scope": task.history_scope,
         "target_weights": {target.name: float(target.weight) for target in task.targets},
     }
     (data_dir / "spec.json").write_text(json.dumps(spec, ensure_ascii=False, indent=1), encoding="utf-8")

@@ -1,0 +1,221 @@
+# Freshwater Microalgae Microcosm 2026 — Block 1 (Temperature x Light Intensity x Phosphorus).
+# Eight factorial treatments (25/35 degC x White L0/9ND x P 1%/100% WC), 21 communities, 12 days,
+# with a scheduled ~25x serial dilution transfer between Day 6 and Day 7.
+# Densities are log10(1 + raw_yolo_count) from the 5-class YOLO segmentation model (all 5 species active).
+id = "microcosm_algae_b1_2026"
+title = "Microalgae microcosm 2026, Block 1 (Temperature x Light x Phosphorus)"
+source = "微宇宙实验数据20261204 (block1_data.csv, initial_environment.csv, initial_community.csv)"
+path = "microcosm/algae_2026"
+bundled = "data"
+loader = "microcosm_panel"
+step = "1d"
+episodes = "block1_data.csv"
+
+# ---- species population log-densities (targets) -----------------------------
+[[columns]]
+name = "log_synwsp"
+role = "population"
+unit = "log10_count"
+label = "聚球藻 SYNWSP 对数密度"
+required = true
+valid = [0.0, 8.0]
+
+[[columns]]
+name = "log_chlre"
+role = "population"
+unit = "log10_count"
+label = "莱茵衣藻 CHLRE 对数密度"
+required = true
+valid = [0.0, 8.0]
+
+[[columns]]
+name = "log_gollo"
+role = "population"
+unit = "log10_count"
+label = "多芒藻 GOLLO 对数密度"
+required = true
+valid = [0.0, 8.0]
+
+[[columns]]
+name = "log_scesp"
+role = "population"
+unit = "log10_count"
+label = "栅藻 SCESP 对数密度"
+required = true
+valid = [0.0, 8.0]
+
+[[columns]]
+name = "log_chlvu"
+role = "population"
+unit = "log10_count"
+label = "普通小球藻 CHLVU 对数密度"
+required = true
+valid = [0.0, 8.0]
+
+# ---- causal community aggregate state ---------------------------------------
+[[columns]]
+name = "log_total_density"
+role = "community_state"
+unit = "log10_count"
+label = "群落总对数密度"
+required = true
+valid = [0.0, 9.0]
+
+# ---- scheduled protocol & dilution transfer events (known at origin) --------
+[[columns]]
+name = "culture_day"
+role = "action"
+unit = "days"
+label = "培养天数"
+required = true
+valid = [1.0, 12.0]
+
+[[columns]]
+name = "post_dilution"
+role = "action"
+unit = "flag"
+label = "是否稀释后阶段"
+required = true
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "dilution_next_1d"
+role = "action"
+unit = "flag"
+label = "未来 1 天内发生 25x 稀释"
+required = true
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "dilution_within_2d"
+role = "action"
+unit = "flag"
+label = "未来 2 天内发生 25x 稀释"
+required = true
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "dilution_within_3d"
+role = "action"
+unit = "flag"
+label = "未来 3 天内发生 25x 稀释"
+required = true
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "days_since_dilution"
+role = "action"
+unit = "days"
+label = "稀释后天数"
+required = true
+valid = [0.0, 6.0]
+
+# ---- environmental treatment conditions (known at origin) -------------------
+[[columns]]
+name = "temperature_c"
+role = "environment"
+unit = "degC"
+label = "培养温度"
+required = true
+valid = [0.0, 60.0]
+
+[[columns]]
+name = "nd_filter_level"
+role = "environment"
+unit = "nd_level"
+label = "中性减光片等级 (0/3/6/9)"
+required = true
+valid = [0.0, 12.0]
+
+[[columns]]
+name = "light_white"
+role = "environment"
+unit = "flag"
+label = "白光处理"
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "light_red"
+role = "environment"
+unit = "flag"
+label = "红光处理"
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "light_blue"
+role = "environment"
+unit = "flag"
+label = "蓝光处理"
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "light_red_blue"
+role = "environment"
+unit = "flag"
+label = "红蓝复合光处理"
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "nitrogen_wc_pct"
+role = "environment"
+unit = "percent"
+label = "氮浓度 (% WC)"
+required = true
+valid = [0.0, 200.0]
+
+[[columns]]
+name = "phosphorus_wc_pct"
+role = "environment"
+unit = "percent"
+label = "磷浓度 (% WC)"
+required = true
+valid = [0.0, 200.0]
+
+# ---- initial community composition (known at Day 0 inoculation) -------------
+[[columns]]
+name = "richness"
+role = "community"
+unit = "species"
+label = "接种物种丰富度"
+required = true
+valid = [1.0, 5.0]
+
+[[columns]]
+name = "inoc_synwsp_frac"
+role = "community"
+unit = "fraction"
+label = "聚球藻初始接种占比"
+required = true
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "inoc_chlre_frac"
+role = "community"
+unit = "fraction"
+label = "莱茵衣藻初始接种占比"
+required = true
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "inoc_gollo_frac"
+role = "community"
+unit = "fraction"
+label = "多芒藻初始接种占比"
+required = true
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "inoc_scesp_frac"
+role = "community"
+unit = "fraction"
+label = "栅藻初始接种占比"
+required = true
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "inoc_chlvu_frac"
+role = "community"
+unit = "fraction"
+label = "普通小球藻初始接种占比"
+required = true
+valid = [0.0, 1.0]

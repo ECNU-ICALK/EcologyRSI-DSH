@@ -66,6 +66,19 @@ SCORED_STATUSES = ("finished", "timeout")  # the agent ran; its submission count
 AFTER_FINISH = frozenset({"holdout_verified", "sealed_task", "sealed_verified", "adoption_checked"})
 
 
+def _record_beam_evolver(container: dict[str, Any], body: dict[str, Any]) -> None:
+    """Keep the latest evolver session per ``beam_branch`` and archive superseded attempts in ``earlier_evolvers``."""
+
+    branches = container.setdefault("beam_evolvers", [])
+    branch = body.get("beam_branch")
+    prev_idx = next((i for i, ev in enumerate(branches) if ev.get("beam_branch") == branch), None)
+    if prev_idx is not None:
+        container.setdefault("earlier_evolvers", []).append(branches[prev_idx])
+        branches[prev_idx] = body
+    else:
+        branches.append(body)
+
+
 def fold(events: Sequence[Event]) -> dict[str, Any]:
     if not events or events[0].kind != START:
         raise ValueError("an evolution run starts with evolve_started")
@@ -82,6 +95,16 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
         "playbook_deltas": [],
         "questions": [],
         "incumbent": start.body["seed"]["digest"],
+        "frontier": [{
+            "digest": start.body["seed"]["digest"],
+            "behavior": start.body["seed"].get("behavior") or start.body["seed"]["digest"],
+            "label": start.body["seed"].get("name") or "seed",
+            "score": None,
+            "delta": 0.0,
+            "generation": 0,
+            "role": "incumbent",
+            "passed": True,
+        }],
         "adoptions": [],
         "verification": {"holdout": None, "sealed": {}},
         "last_seq": events[-1].seq,
@@ -144,13 +167,15 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             continue
         if event.kind == "round_started":
             view.pop("waiting", None)
-            _running(view)  # resumed by a version that logged no evolve_resumed
+            _running(view)
             view["owner"] = body.get("owner")
             if (current is not None and not current["finished"]
                     and current["generation"] == body["generation"]
                     and ((body.get("resume_plan") and (current.get("plan") or {}).get("id") == body["resume_plan"])
                          or (body.get("resume_relay") and current.get("relay_stages")))):
                 current["resumed_at"] = event.at
+                if "incumbent_reused" in body:
+                    current["incumbent_reused"] = bool(body["incumbent_reused"])
                 pending = None
                 continue
             current = {"generation": body["generation"], "incumbent": body["incumbent"], "started_at": event.at,
@@ -176,6 +201,10 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             continue
         elif event.kind == "round_planned":
             current["plan"] = body
+            if "incumbent_reused" in body:
+                current["incumbent_reused"] = bool(body["incumbent_reused"])
+            else:
+                current.pop("incumbent_reused", None)
         elif event.kind == "relay_stage_planned":
             stage_num = int(body["stage"])
             existing = next((item for item in current["relay_stages"] if item["stage"] == stage_num), None)
@@ -188,6 +217,7 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                 "plan_id": body.get("plan_id"),
                 "measurement": body.get("measurement"),
                 "tasks": list(body.get("tasks") or []),
+                "incumbent_tasks": list(body.get("incumbent_tasks") or []),
                 "starting": body.get("starting"),
                 "candidates": list(body.get("candidates") or []),
                 "rejected": list(body.get("rejected") or []),
@@ -211,6 +241,7 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                 "episodes": list(body.get("episodes") or []),
                 "ranking": list(body.get("ranking") or []),
                 "leader": body.get("leader"),
+                **({"elites": list(body["elites"])} if isinstance(body.get("elites"), list) else {}),
                 "fast_track": bool(body.get("fast_track")),
                 "finished": True,
                 "finished_at": event.at,
@@ -224,10 +255,15 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                     existing = {"stage": stage_num, "started_at": event.at, "episodes": [], "ranking": [],
                                 "leader": None, "finished": False, "evolver": None, "candidates": []}
                     current["relay_stages"].append(existing)
-                if existing.get("evolver") is not None:
+                if body.get("beam_branch") is not None:
+                    _record_beam_evolver(existing, body)
+                elif existing.get("evolver") is not None:
                     existing.setdefault("earlier_evolvers", []).append(existing["evolver"])
                 existing["evolver"] = body
                 current.setdefault("relay_evolvers", []).append(body)
+                current["evolver"] = body
+            elif body.get("beam_branch") is not None:
+                _record_beam_evolver(current, body)
                 current["evolver"] = body
             else:
                 if current["evolver"] is not None:  # a session the service cut short, reviewed again (``rerun``)
@@ -237,10 +273,11 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             status = "proposed" if event.kind == "candidate_proposed" else body.get("status", "rejected")
             current["candidates"][body["name"]] = {**body, "status": status, "decision": None}
         elif event.kind == "episodes_finished":
-            if current.get("plan"):
-                current["episodes"] = body["episodes"]
+            current["episodes"] = body["episodes"]
+            if body.get("incumbent_reused"):
+                current["incumbent_reused"] = True
             else:
-                current["episodes"].extend(body["episodes"])
+                current.pop("incumbent_reused", None)
         elif event.kind == "candidate_compared":
             entry = current["candidates"].setdefault(body["name"], {"name": body["name"], "status": "proposed"})
             entry["decision"] = body["decision"]
@@ -256,6 +293,9 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             current["finished_at"] = event.at
             current["incumbent_after"] = body["incumbent"]
             current["outcome"] = body.get("outcome")
+            if isinstance(body.get("frontier"), list):
+                current["frontier"] = list(body["frontier"])
+                view["frontier"] = list(body["frontier"])
             view["incumbent"] = body["incumbent"]
             if pending is not None and body.get("adopted") == pending["name"]:
                 current["adopted"] = pending["name"]
@@ -273,13 +313,23 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
 
 
 def round_sessions(round_: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """The evolver sessions whose work a round kept: each relay stage's last session in stage order, or else the
+    """The evolver sessions whose work a round kept: each relay stage's/beam branch's kept session(s), or else the
     round's last session (a session the service cut short was reviewed again)."""
 
     stages = sorted((stage for stage in round_.get("relay_stages") or () if stage.get("evolver")),
                     key=lambda stage: int(stage["stage"]))
     if stages:
-        return [stage["evolver"] for stage in stages]
+        found: list[dict[str, Any]] = []
+        for stage in stages:
+            branches = stage.get("beam_evolvers") or []
+            if branches:
+                found.extend(branches)
+            else:
+                found.append(stage["evolver"])
+        return found
+    beam_evs = round_.get("beam_evolvers") or []
+    if beam_evs:
+        return list(beam_evs)
     return [round_["evolver"]] if round_.get("evolver") else []
 
 
@@ -394,16 +444,23 @@ def all_round_episodes(view: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def evolver_sessions(view: dict[str, Any]) -> list[dict[str, Any]]:
-    """Every evolver session's record, those reviewed again after an outage and relay stages included."""
+    """Every evolver session's record, including reruns after outages, relay stages, and beam branches."""
 
     found: list[dict[str, Any]] = []
     for round_ in view["rounds"]:
         found.extend(round_.get("earlier_evolvers", []))
         relay_evs = round_.get("relay_evolvers") or []
+        beam_evs = round_.get("beam_evolvers") or []
         if relay_evs:
             found.extend(relay_evs)
-            if round_.get("evolver") and round_["evolver"] != relay_evs[-1]:
-                found.append(round_["evolver"])
+            ev = round_.get("evolver")
+            if ev and not any(item is ev or item == ev for item in relay_evs):
+                found.append(ev)
+        elif beam_evs:
+            found.extend(beam_evs)
+            ev = round_.get("evolver")
+            if ev and not any(item is ev or item == ev for item in beam_evs):
+                found.append(ev)
         elif round_.get("evolver"):
             found.append(round_["evolver"])
     return found
@@ -472,7 +529,7 @@ def summary(view: dict[str, Any], spent: dict[str, Any] | None = None) -> dict[s
     episodes and the recorded evolver sessions only."""
 
     rounds = view["rounds"]
-    episodes = all_round_episodes(view)
+    episodes = [item for item in all_round_episodes(view) if not item.get("reused") and item.get("status") != "pruned"]
     agent_episodes = [item for item in episodes if not item.get("fast_track")]
     fast_evaluations = [item for item in episodes if item.get("fast_track")]
     sessions = [*episodes, *evolver_sessions(view)]

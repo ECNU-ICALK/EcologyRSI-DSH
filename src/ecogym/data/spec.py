@@ -69,6 +69,7 @@ class DatasetSpec:
     tables: tuple[TableSpec, ...]
     derived: tuple[DerivedSpec, ...]
     digest: str
+    bundled_dir: Path | None = None
 
     @property
     def steps_per_day(self) -> int:
@@ -141,6 +142,11 @@ def load_dataset_spec(path: str | Path) -> DatasetSpec:
     columns = tuple(_column(item) for item in fields.tables("columns"))
     tables = tuple(_table(item) for item in fields.tables("tables", []))
     derived = tuple(_derived(item) for item in fields.tables("derived", []))
+    bundled = fields.raw("bundled", "")
+    if bundled and not isinstance(bundled, str):
+        raise ConfigError(f"{fields.where}.bundled must be a relative path string")
+    bundled_dir = (Path(path).resolve().parent / bundled).resolve() if bundled else None
+    digest_body = {key: value for key, value in raw.items() if key != "bundled"}
     spec = DatasetSpec(
         id=fields.str("id"),
         title=fields.str("title"),
@@ -153,7 +159,8 @@ def load_dataset_spec(path: str | Path) -> DatasetSpec:
         columns=columns,
         tables=tables,
         derived=derived,
-        digest=digest(raw),
+        digest=digest(digest_body),
+        bundled_dir=bundled_dir,
     )
     fields.done()
     names = [column.name for column in columns]

@@ -1,0 +1,39 @@
+# Balanced cross-domain ecological forecasting suite: greenhouse climate + microalgae microcosm.
+#
+# Eight training tasks split 50/50 across domains (2 AGC 2018 cucumber + 2 AGC 2019 tomato +
+# 2 microcosm Block 1 + 2 microcosm Block 2), keeping per-generation compute identical to
+# greenhouse.wide.climate@2 while forcing harnesses to generalize across hourly physical climate
+# and daily multi-species population dynamics with scheduled dilution shocks.
+id = "ecology.cross_domain@1"
+title = "跨领域生态预测（4 温室 + 4 微宇宙、八个训练任务、符号秩检验）：四数据集、十四任务"
+repeats = 2
+notes = """
+将微宇宙藻类群落与温室气候合并为均衡 8 任务跨领域基准（两领域各占 50%，与原温室 8 任务算力开销持平）。
+训练（8）：温室黄瓜 AiCU/DeepGreens、番茄 AICU/Automatoes；微宇宙 B1 (T25_L0, T35_L0)、B2 (RD_N100, BU_N001)。
+留出（6）：温室黄瓜 Sonoma、番茄 IUACAAS；微宇宙 B1 (T35_L9)、B2 (RB_N100, WT_L0_L3, WT_L6_L9)。
+"""
+train = [
+    "greenhouse.agc2018.cucumber.climate@1",
+    "greenhouse.agc2018.cucumber.climate@1:DeepGreens",
+    "greenhouse.agc2019.tomato.climate@1",
+    "greenhouse.agc2019.tomato.climate@1:Automatoes",
+    "microcosm.b1.community@1",
+    "microcosm.b1.community@1:B1_T35_L0",
+    "microcosm.b2.community@1",
+    "microcosm.b2.community@1:B2_BU_N001",
+]
+holdout = [
+    "greenhouse.agc2018.cucumber.climate@1:Sonoma",
+    "greenhouse.agc2019.tomato.climate@1:IUACAAS",
+    "microcosm.b1.community@1:B1_T35_L9",
+    "microcosm.b2.community@1:B2_RB_N100",
+    "microcosm.b2.community@1:B2_WT_L0_L3",
+    "microcosm.b2.community@1:B2_WT_L6_L9",
+]
+
+[gates]
+test = "signed_rank"
+min_delta = 0.005
+confidence = 0.95
+resamples = 2000
+task_cap = 0.03

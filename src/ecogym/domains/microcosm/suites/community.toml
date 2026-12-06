@@ -1,0 +1,37 @@
+# Standalone microalgae microcosm experiment suite: eight training regimes, four holdout regimes.
+#
+# Runs evolution exclusively on the 2026 freshwater microalgae microcosm dataset (Block 1 and Block 2).
+# Training spans both experimental blocks (temperature x light x P in Block 1; red/blue/red+blue/white
+# light color, light intensity, and N x P in Block 2). Holdout tests transfer to four unseen environmental
+# stress regimes (35 degC + 9ND double stress, blue low-N, red+blue high-N, and white low-light 6ND/9ND).
+id = "microcosm.community@1"
+title = "微宇宙藻类群落（单独实验、八个训练工况、符号秩检验）：两批次、十二工况"
+repeats = 2
+notes = """
+仅在微宇宙藻类群落数据集上运行进化实验。
+训练（8 个工况）：Block 1（25°C L0、35°C L0、25°C 9ND）+ Block 2（红光高氮、红光低氮、蓝光高氮、红蓝低氮、白光高光 L0/3ND）。
+留出（4 个工况）：Block 1（35°C 9ND 双胁迫）+ Block 2（蓝光低氮、红蓝高氮、白光弱光 6ND/9ND）。
+"""
+train = [
+    "microcosm.b1.community@1",
+    "microcosm.b1.community@1:B1_T35_L0",
+    "microcosm.b1.community@1:B1_T25_L9",
+    "microcosm.b2.community@1",
+    "microcosm.b2.community@1:B2_RD_N001",
+    "microcosm.b2.community@1:B2_BU_N100",
+    "microcosm.b2.community@1:B2_RB_N001",
+    "microcosm.b2.community@1:B2_WT_L0_L3",
+]
+holdout = [
+    "microcosm.b1.community@1:B1_T35_L9",
+    "microcosm.b2.community@1:B2_BU_N001",
+    "microcosm.b2.community@1:B2_RB_N100",
+    "microcosm.b2.community@1:B2_WT_L6_L9",
+]
+
+[gates]
+test = "signed_rank"
+min_delta = 0.005
+confidence = 0.95
+resamples = 2000
+task_cap = 0.03

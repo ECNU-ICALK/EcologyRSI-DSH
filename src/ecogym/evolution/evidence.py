@@ -56,7 +56,6 @@ from ..episodes.judge import score_usable
 from ..episodes.tools import (
     DEFAULT_LOCAL_SELECTION,
     REPLACE_MARGIN,
-    SINGLE_WINDOW_SELECTION,
     instruction_warnings,
     selection_rule_text,
     template_structure_warnings,
@@ -64,7 +63,7 @@ from ..episodes.tools import (
 from ..episodes.trajectory import attempt_files, best_attempt_program, submission_files
 from ..episodes.transcripts import session_threads
 from ..episodes.workspace import LOCAL_STAGE
-from ..kernel.canonical import is_finite
+from ..kernel.canonical import finite_float, is_finite
 from ..kernel.ledger import Ledger
 from .experience import build_experience_artifacts, episode_note_veracity_badge
 from .fold import SCORED_STATUSES, fold, round_episodes
@@ -88,6 +87,8 @@ UNSUBMITTED_GAIN = 0.02  # local eval gain over start that was never submitted
 HDA_COST_RATIO_WARN = 1.25  # candidate token ratio above which small gains are flagged as inefficient
 HDA_MIN_GAIN = 0.015
 RUN_STATUS = {"running": "运行中或已中断", "finished": "已完成", "failed": "失败", "stopped": "已停止"}
+MAX_MATERIALIZED_ROUNDS = 2  # recent finished generations whose raw tarballs & transcripts are extracted to disk
+MAX_MATERIALIZED_EPISODES = 64  # hard O(1) cap on per-evolver-session tarball/transcript disk materialization
 
 
 def _signed(value: Any, digits: int = 3) -> str:
@@ -333,17 +334,31 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
 
     scores: dict[str, dict[str, list[float]]] = {}
     cells: dict[str, dict[str, dict[str, list[float]]]] = {}
+    fast_cells: dict[str, dict[str, dict[str, list[float]]]] = {}
     kept: dict[str, list[int]] = {}  # harness -> [scored on the starting program, episodes that had one]
     templates: dict[str, dict[str, float]] = {}  # harness -> task -> its template judged on the fast track
     unconfirmed_judge = 0
+    seen_eps: set[str] = set()
     for round_ in view["rounds"]:
         for item in round_episodes(round_):
+            if item.get("reused"):
+                continue
             if item.get("fast_track"):
                 if (item.get("status") == "finished" and isinstance(item.get("score"), (int, float))
                         and score_usable(item.get("score_status"), item.get("score_rejudged"))):
                     templates.setdefault(item["harness"], {})[item["task"]] = float(item["score"])
+                    for cell in item.get("cells") or ():
+                        if isinstance(cell, Mapping) and cell.get("cell") and is_finite(cell.get("skill")):
+                            fast_cells.setdefault(item["harness"], {}).setdefault(item["task"], {}).setdefault(
+                                str(cell["cell"]), []
+                            ).append(float(cell["skill"]))
                 continue
-            record = records.get(item.get("episode") or "")
+            ep_id = item.get("episode") or ""
+            if ep_id and ep_id in seen_eps:
+                continue
+            if ep_id:
+                seen_eps.add(ep_id)
+            record = records.get(ep_id)
             scored = (record or {}).get("scored")
             if not scored or item.get("status") not in SCORED_STATUSES or not is_finite(scored.get("score")):
                 continue
@@ -360,9 +375,22 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                     cells.setdefault(item["harness"], {}).setdefault(item["task"], {}).setdefault(
                         cell["cell"], []).append(cell["skill"])
     incumbent = view["incumbent"]
+    frontier_items = [item for item in (view.get("frontier") or ()) if isinstance(item, Mapping) and item.get("digest")]
+    frontier_note = ""
+    if len(frontier_items) > 1:
+        f_bits = []
+        for idx_f, item in enumerate(frontier_items):
+            lbl = str(item.get("label") or str(item["digest"])[:12])
+            sc = finite_float(item.get("score"))
+            dl = finite_float(item.get("delta"))
+            sc_s = f" {_signed(sc, 3)}" if sc is not None else ""
+            dl_s = f" (Δ{_signed(dl, 3)})" if idx_f > 0 and dl is not None else ""
+            f_bits.append(f"`{lbl}` `{str(item['digest'])[:8]}`{sc_s}{dl_s}")
+        frontier_note = f"\n当前活跃 Top-{len(frontier_items)} 精英束：{'、'.join(f_bits)}。"
     lines = ["# 证据总览", "",
              f"在任版本：{names.get(incumbent, '')} `{incumbent[:12]}`。"
-             "表中是训练任务上隐藏期（model_selection）的总分，括号里是回合数；多个回合时给出均值和最小–最大。", "",
+             "表中是训练任务上隐藏期（model_selection）的总分，括号里是回合数；多个回合时给出均值和最小–最大。"
+             + frontier_note, "",
              "| 版本 | " + " | ".join(f"`{task}`" for task in tasks) + " | 平均 |",
              "|---|" + "---|" * (len(tasks) + 1)]
     for harness, by_task in scores.items():
@@ -395,9 +423,7 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
             lines.append(f"| {names.get(harness, '')} `{harness[:12]}`{mark} | " + " | ".join(row)
                          + f" | {_signed(_mean([by_task[task] for task in tasks if task in by_task]))} |")
     if kept:
-        # the rule the run's episodes were scored by, as the agents read it (a run before 0.4.0: the latest
-        # passing submission); 0.4.0 wrote "the latest" here for every run, while best_local/1 picks the highest
-        policy = (view.get("config") or {}).get("local_selection") or SINGLE_WINDOW_SELECTION
+        policy = (view.get("config") or {}).get("local_selection") or DEFAULT_LOCAL_SELECTION
         lines += ["", f"回合评分用哪个程序（`{policy}`）：{selection_rule_text(policy)}"
                       "按模板评分的回合：" + "；".join(f"{names.get(harness, '')} `{harness[:12]}` {done}/{total}"
                                                 for harness, (done, total) in kept.items()) + "。"]
@@ -428,12 +454,18 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                 if drift:
                     lines.append(f"- {name} 的固定模板在 {', '.join(drift)} 产生不同预测，该处缺少稳定参考。")
             lines += _attribution_rows(attribution, round_, records, names)
-    if incumbent in cells:
-        keys = sorted({key for by_cell in cells[incumbent].values() for key in by_cell}, key=_cell_order)
+    inc_cell_map = cells.get(incumbent) or fast_cells.get(incumbent)
+    if inc_cell_map:
+        cell_title = (
+            "## 在任版本的逐格技能（各回合均值）"
+            if incumbent in cells
+            else "## 在任版本的逐格技能（模板直评）"
+        )
+        keys = sorted({key for by_cell in inc_cell_map.values() for key in by_cell}, key=_cell_order)
         header = "| 格 | " + " | ".join(f"`{task}`" for task in tasks) + " |"
-        lines += ["", "## 在任版本的逐格技能（各回合均值）", "", header, "|---|" + "---|" * len(tasks)]
+        lines += ["", cell_title, "", header, "|---|" + "---|" * len(tasks)]
         for key in keys:
-            values = [_mean(cells[incumbent].get(task, {}).get(key, [])) for task in tasks]
+            values = [_mean(inc_cell_map.get(task, {}).get(key, [])) for task in tasks]
             lines.append(f"| {key} | " + " | ".join(_signed(value) for value in values) + " |")
     averaged = [harness for harness in scores if (ensembles or {}).get(harness)]
     if averaged:
@@ -450,7 +482,13 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
     finished = [round_ for round_ in view["rounds"] if round_["finished"] and round_["generation"] > 0]
     if finished:
         last = finished[-1]
-        lines += ["", f"## 第 {last['generation']} 代的比较（候选 − 在任，训练任务）", ""]
+        reused_src = next(
+            (e.get("reused_from_generation") for e in (last.get("episodes") or ())
+             if e.get("reused") and e.get("reused_from_generation") is not None),
+            None,
+        )
+        reused_note = f"（在任对照复用自第 {reused_src} 代）" if reused_src is not None else ""
+        lines += ["", f"## 第 {last['generation']} 代的比较（候选 − 在任，训练任务）{reused_note}", ""]
         for candidate in last["candidates"]:
             decision = candidate.get("decision")
             if not decision:
@@ -466,10 +504,26 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                 key=lambda kv: kv[0],
             )
             per_horizon = "；各时距：" + "，".join(f"h={h} {_signed(val)}" for h, val in ordered_h) if ordered_h else ""
-            lines.append(f"- 候选 {candidate['name']} `{str(candidate.get('digest') or '')[:12]}`："
+            groups = decision.get("groups") or {}
+            per_group = ""
+            if isinstance(groups, Mapping) and len(groups) >= 2:
+                g_bits = [
+                    f"`{g}` {_signed(info.get('delta'))}"
+                    for g, info in sorted(groups.items())
+                    if isinstance(info, Mapping) and is_finite(info.get("delta"))
+                ]
+                if g_bits:
+                    per_group = "；各数据组：" + "，".join(g_bits)
+            parent_tag = candidate.get("beam_parent_label") or str(candidate.get("beam_parent") or "")[:8]
+            branch_tag = (
+                f" [束分支 {candidate['beam_branch']}←{parent_tag}]"
+                if candidate.get("beam_branch") is not None and candidate.get("beam_parent")
+                else ""
+            )
+            lines.append(f"- 候选 {candidate['name']} `{str(candidate.get('digest') or '')[:12]}`{branch_tag}："
                          f"{candidate['status']}，Δ {_signed(decision.get('delta'), 4)}，"
                          f"区间 [{_signed(low)}, {_signed(high)}]，{decision.get('reason')}。"
-                         f"各任务：{per_task}{per_horizon}")
+                         f"各任务：{per_task}{per_horizon}{per_group}")
     return "\n".join(lines) + "\n"
 
 
@@ -536,7 +590,17 @@ def archive(view: dict[str, Any], archived: Mapping[str, Any] | None = None) -> 
             lines += [f"评审会话状态：{evolver['status']} {evolver.get('error', '')}", ""]
         for candidate in round_["candidates"]:
             version = (candidate.get("digest") or "无有效版本")[:12]
-            lines.append(f"### 候选 {candidate['name']} `{version}` —— {candidate['status']}")
+            branch_info = (
+                f"（束分支 {candidate['beam_branch']}，起点 "
+                f"`{candidate.get('beam_parent_label') or str(candidate.get('beam_parent') or '')[:12]}`）"
+                if candidate.get("beam_branch") is not None and candidate.get("beam_parent")
+                else ""
+            )
+            lines.append(f"### 候选 {candidate['name']} `{version}` —— {candidate['status']}{branch_info}")
+            hyp = candidate.get("hypothesis") if isinstance(candidate.get("hypothesis"), Mapping) else None
+            ev_refs = (hyp.get("evidence_refs") or ()) if hyp else ()
+            if ev_refs:
+                lines.append("- 修改依据：" + "、".join(f"`{ref}`" for ref in ev_refs[:6]))
             if candidate.get("summary"):
                 lines.append(f"- 摘要：{_clip(candidate['summary'], 600)}")
             changes = candidate.get("changes") or []
@@ -579,6 +643,15 @@ def archive(view: dict[str, Any], archived: Mapping[str, Any] | None = None) -> 
                 if ordered_h:
                     h_text = "，".join(f"h={h} {_signed(val)}" for h, val in ordered_h)
                     lines.append(f"- 分时距平均变化：{h_text}")
+                groups = decision.get("groups") or {}
+                if isinstance(groups, Mapping) and len(groups) >= 2:
+                    g_text = "，".join(
+                        f"`{g}` {_signed(info.get('delta'))}（{info.get('tasks', '?')} 任务）"
+                        for g, info in sorted(groups.items())
+                        if isinstance(info, Mapping) and is_finite(info.get("delta"))
+                    )
+                    if g_text:
+                        lines.append(f"- 分数据组平均变化：{g_text}")
                 label = f"g{round_['generation']}{candidate['name']}"
                 if candidate.get("digest") and archived.get(label) == candidate["digest"]:
                     lines.append(f"- 完整内容在工作区的 `archive/{label}/`，"
@@ -795,9 +868,15 @@ def contrast_pairs(view: dict[str, Any], records: dict[str, dict[str, Any]]) -> 
     episodes differ by at least ``CONTRAST_GAP``, the widest gap first."""
 
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    seen_eps: set[str] = set()
     for round_ in view["rounds"]:
         for item in round_episodes(round_):
-            record = records.get(item.get("episode") or "")
+            ep_id = item.get("episode") or ""
+            if item.get("reused") or (ep_id and ep_id in seen_eps):
+                continue
+            if ep_id:
+                seen_eps.add(ep_id)
+            record = records.get(ep_id)
             if (record is not None and _entry_scored_usable(item, record.get("scored"))
                     and isinstance((record.get("scored") or {}).get("score"), float)):
                 groups.setdefault((item["harness"], item["task"]), []).append(record)
@@ -1075,6 +1154,51 @@ def _causal_radiation_column(origins: Any) -> str | None:
     return None
 
 
+def _causal_event_column(origins: Any, horizon: int) -> tuple[str, np.ndarray] | None:
+    """Find a causal binary scheduled-action/event column (e.g. ``action_next_1``) usable for regime splits."""
+
+    cols = getattr(origins, "columns", None)
+    if not cols or not hasattr(origins, "past"):
+        return None
+    spec_fn = getattr(origins, "spec", None)
+    preferred_tokens = (f"_{horizon}d", f"next_{horizon}", f"within_{horizon}", "next_1", "within_")
+    candidates: list[tuple[int, str]] = []
+    for col in cols:
+        name = str(col)
+        role = ""
+        if callable(spec_fn):
+            try:
+                role = str(getattr(spec_fn(name), "role", "") or "")
+            except (KeyError, ValueError, TypeError):
+                role = ""
+        if role not in ("action", "control", "schedule", "event"):
+            continue
+        low = name.lower()
+        prio = 10
+        for idx, tok in enumerate(preferred_tokens):
+            if tok in low:
+                prio = idx
+                break
+        candidates.append((prio, name))
+    for _, name in sorted(candidates):
+        try:
+            arr = np.asarray(origins.past(name, 0), dtype=float)
+        except (KeyError, ValueError, TypeError):
+            continue
+        fin = np.isfinite(arr)
+        if int(fin.sum()) < 10:
+            continue
+        uniq = np.unique(arr[fin])
+        if (
+            uniq.size == 2
+            and np.all((uniq == 0.0) | (uniq == 1.0))
+            and int((fin & (arr > 0.5)).sum()) >= 4
+            and int((fin & (arr <= 0.5)).sum()) >= 4
+        ):
+            return name, arr
+    return None
+
+
 def render_local_residual_profile(
     local_evals: Mapping[str, Any] | None,
     season_by_task: Mapping[str, int] | None = None,
@@ -1082,7 +1206,7 @@ def render_local_residual_profile(
     """Zero-leakage physical regime & causal transition breakdown strictly from ``LOCAL_STAGE`` (calibration_uq).
 
     Flags the dominant error-energy diurnal phase by **normalized MSE share** (not lowest relative skill, which
-    previously misflagged low-variance nighttime Q1), and splits transition/radiation regimes strictly on
+    previously misflagged low-variance nighttime Q1), and splits transition/radiation/action-event regimes strictly on
     origin-known causal observables (eliminating denominator selection bias from future ``|base_err|``).
     """
 
@@ -1110,6 +1234,10 @@ def render_local_residual_profile(
     high_rad_by_h: dict[int, list[float]] = {}
     low_rad_by_h: dict[int, list[float]] = {}
     high_rad_mse_by_h: dict[int, list[float]] = {}
+    event_on_by_h: dict[int, list[float]] = {}
+    event_off_by_h: dict[int, list[float]] = {}
+    event_mse_by_h: dict[int, list[float]] = {}
+    event_cols_by_h: dict[int, set[str]] = {}
 
     for task_id, ev in local_evals.items():
         stage = getattr(ev, "stage", None)
@@ -1144,10 +1272,14 @@ def render_local_residual_profile(
             except (KeyError, ValueError, TypeError):
                 rad_arr = None
 
+        event_cache: dict[int, tuple[str, np.ndarray] | None] = {}
         for c_idx, cell in enumerate(cells):
             if c_idx >= err_mat.shape[0]:
                 break
             h = int(getattr(cell, "horizon", 1))
+            if origins is not None and h not in event_cache:
+                ev_hit = _causal_event_column(origins, h)
+                event_cache[h] = ev_hit if (ev_hit is not None and ev_hit[1].size == err_mat.shape[1]) else None
             target_name = str(getattr(cell, "target", "") or "")
             err = err_mat[c_idx]
             b_err = base_err_mat[c_idx]
@@ -1213,14 +1345,37 @@ def render_local_residual_profile(
                         if r_tot_sq > 1e-12:
                             high_rad_mse_by_h.setdefault(h, []).append(float(np.sum(err[hi_mask] ** 2)) / r_tot_sq)
 
-    if not any(phase_vals.values()) and not jump_by_h and not high_rad_by_h:
+            ev_hit = event_cache.get(h)
+            if ev_hit is not None:
+                ev_col, ev_arr = ev_hit
+                e_fin = fin & np.isfinite(ev_arr)
+                on_mask = e_fin & (ev_arr > 0.5)
+                off_mask = e_fin & (ev_arr <= 0.5)
+                on_sk = _subset_skill(err, b_err, on_mask)
+                off_sk = _subset_skill(err, b_err, off_mask)
+                if on_sk is not None and off_sk is not None:
+                    event_on_by_h.setdefault(h, []).append(on_sk)
+                    event_off_by_h.setdefault(h, []).append(off_sk)
+                    event_cols_by_h.setdefault(h, set()).add(ev_col)
+                    e_tot_sq = float(np.sum(err[e_fin] ** 2))
+                    if e_tot_sq > 1e-12:
+                        event_mse_by_h.setdefault(h, []).append(float(np.sum(err[on_mask] ** 2)) / e_tot_sq)
+
+    has_phase = any(phase_vals.values())
+    if not has_phase and not jump_by_h and not high_rad_by_h and not event_on_by_h:
         return []
+
+    if has_phase:
+        phase_desc = "日内相位" if (not seen_seasons or seen_seasons == {24}) else "周期相位"
+        intro = f"按目标时刻{phase_desc}的**归一化 MSE 占比**（定位主误差能量来源）及**因果可观测物理工况**拆解："
+    else:
+        intro = "按**因果可观测物理工况**（剧烈跃迁段与计划干预/事件段）拆解本地残差与误差能量占比："
 
     out = [
         "",
         "### 在任模板本地检验期残差物理工况画像（`calibration_uq`，零隐藏期泄漏）",
         "",
-        "按目标时刻日内相位的**归一化 MSE 占比**（定位主误差能量来源）及**因果可观测物理工况**拆解：",
+        intro,
         "",
     ]
     phase_labels = diurnal_phase_labels if (not seen_seasons or seen_seasons == {24}) else generic_phase_labels
@@ -1277,6 +1432,23 @@ def render_local_residual_profile(
             hm = _mean(high_rad_mse_by_h.get(h, []))
             hm_txt = f"{hm:.1%}" if hm is not None else "–"
             out.append(f"| `h={h}` | {_signed(hv, 4)} | {_signed(lv, 4)} | {_signed(diff_v, 4)} | {hm_txt} |")
+        out.append("")
+    if event_on_by_h:
+        out += [
+            "| 预报时距 | 计划动作/事件触发段技能 (因果指示=1) | 常规段技能 (指示=0) "
+            "| 触发 − 常规差值 | 触发段 MSE 占比 | 指示列 |",
+            "|---|---:|---:|---:|---:|---|",
+        ]
+        for h in sorted(event_on_by_h):
+            on_v = _mean(event_on_by_h.get(h, []))
+            off_v = _mean(event_off_by_h.get(h, []))
+            diff_v = (on_v - off_v) if (on_v is not None and off_v is not None) else None
+            em = _mean(event_mse_by_h.get(h, []))
+            em_txt = f"{em:.1%}" if em is not None else "–"
+            cols_txt = ", ".join(f"`{c}`" for c in sorted(event_cols_by_h.get(h, ()))[:2]) or "–"
+            out.append(
+                f"| `h={h}` | {_signed(on_v, 4)} | {_signed(off_v, 4)} | {_signed(diff_v, 4)} | {em_txt} | {cols_txt} |"
+            )
         out.append("")
     return out
 
@@ -2008,17 +2180,45 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                 ep_generations[item["episode"]] = gen
         for item in round_["episodes"]:
             # no episode: it raised before it could start. A fast-track entry (``fast:``) judged a template
-            # without an agent and has no events: folding it stopped every later evolver (2026-11-30 review)
-            if not item.get("episode") or item.get("fast_track"):
+            # without an agent and has no events. A reused incumbent entry belongs to its original generation.
+            if not item.get("episode") or item.get("fast_track") or item.get("reused"):
                 continue
             role = "在任" if item["role"] == "incumbent" else f"候选 {item.get('candidate')}"
-            roles[item["episode"]] = f"第 {gen} 代，{role}"
-            ep_generations[item["episode"]] = gen
+            roles.setdefault(item["episode"], f"第 {gen} 代，{role}")
+            ep_generations.setdefault(item["episode"], gen)
     # a round names every attempt it made, and a ledger can lose an episode's events (on 2026-11-30 the live one
     # had been rewritten without them): an episode with no events of its own has nothing to show
     recorded = ledger.events_by_runs(list(roles))
     records = {episode: fold_episode(events) for episode, events in recorded.items()
                if events and events[0].kind == "episode_started"}
+    # Bound expensive tarball/gzip materialization to O(1) across long multi-generation runs:
+    # always materialize all episodes when <= MAX_MATERIALIZED_EPISODES, otherwise prioritize the
+    # active + latest MAX_MATERIALIZED_ROUNDS generations and current incumbent/frontier harnesses.
+    finished_gens = sorted({int(r.get("generation") or 0) for r in view["rounds"] if r.get("finished")})
+    recent_gens = set(finished_gens[-MAX_MATERIALIZED_ROUNDS:]) | {
+        int(r.get("generation") or 0) for r in view["rounds"] if not r.get("finished")
+    }
+    priority_harnesses = {
+        str(h) for h in (
+            view.get("incumbent"),
+            *(f.get("digest") for f in (view.get("frontier") or ()) if isinstance(f, Mapping)),
+        ) if h
+    }
+    if len(records) <= MAX_MATERIALIZED_EPISODES:
+        materialize_set = set(records)
+    else:
+        ordered_eps = sorted(
+            records.keys(),
+            key=lambda ep: (
+                ep_generations.get(ep, 0) in recent_gens,
+                str((records[ep].get("harness") or {}).get("digest") or "") in priority_harnesses,
+                ep_generations.get(ep, 0),
+                ep,
+            ),
+            reverse=True,
+        )
+        materialize_set = set(ordered_eps[:MAX_MATERIALIZED_EPISODES])
+
     episodes_dir = target / "episodes"
     programs: dict[str, dict[str, bytes]] = {}
     transcripts_by_ep: dict[str, str] = {}
@@ -2029,6 +2229,9 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
         folder = episodes_dir / ep_slug
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "summary.md").write_text(episode_summary(record, role=roles[episode]), encoding="utf-8")
+        if episode not in materialize_set:
+            programs[episode] = {}
+            continue
         trajectory = Path(((record.get("finished") or {}).get("trajectory") or {}).get("dir", ""))
         scored = record.get("scored") or {}
         try:

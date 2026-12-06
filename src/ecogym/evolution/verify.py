@@ -83,7 +83,6 @@ from ..episodes.judge import (
 from ..episodes.providers import canonical
 from ..episodes.runner import EpisodeConfig, run_episode
 from ..episodes.sandbox import discover_runtime, ecogym_home, scratch_root
-from ..episodes.tools import SINGLE_WINDOW_SELECTION
 from ..episodes.trajectory import ProgramMismatch, extract_submission
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
 from ..evaluation.harness import Bench, Evaluation
@@ -127,8 +126,7 @@ def holdout_conditions(config: EvolveConfig) -> dict[str, Any]:
 
 
 def _selection_conditions(conditions: dict[str, Any], policy: str | None) -> dict[str, Any]:
-    # Keep historical exposure digests stable. The old policy was implicit in their records.
-    if policy and policy != SINGLE_WINDOW_SELECTION:
+    if policy:
         conditions["local_selection"] = policy
     return conditions
 
@@ -244,34 +242,26 @@ def _first_looks(ledger: Ledger, looks: Sequence[Look], stage: str) -> tuple[lis
     benches: dict[str, Bench] = {}
     first, replaced = [], set()
     for look in looks:
-        found = _reused(ledger, judged, _key_bench(look.task, benches), look, stage)
+        found = _reused(judged, _key_bench(look.task, benches), look, stage)
         planned = (found or {}).get("plan")
         episodes = tuple(planned["episodes"]) if planned else tuple(program_episodes(found))
         if not episodes or set(episodes) == set(look.episodes):
             first.append(look)
             continue
-        if planned:
-            earlier: Look | None = Look(look.label, look.harness, look.task, episodes, look.conditions,
-                                        dict(planned.get("program_digests") or {}), planned.get("bench_identity"))
-        else:  # recorded before looks kept their plan: its program is read from the episode record
-            resolved, _ = _looks(ledger, [(look.label, look.harness, look.task, episodes)])
-            earlier = resolved[0] if resolved and resolved[0].conditions == look.conditions else None
-        if earlier is None:  # unreadable: the seal reports the conflict (prior_exposure_differs)
+        if not planned:
             first.append(look)
             continue
+        earlier = Look(look.label, look.harness, look.task, episodes, look.conditions,
+                       dict(planned.get("program_digests") or {}), planned.get("bench_identity"))
         first.append(earlier)
         replaced.add((look.label, look.task))
     return first, replaced
 
 
-def _result_conditions(ledger: Ledger, result: dict[str, Any]) -> dict[str, Any] | None:
-    """The conditions a recorded sealed result measured: recorded with it, or (results recorded before looks
-    named them) those of the episode whose program it judged."""
+def _result_conditions(result: dict[str, Any]) -> dict[str, Any] | None:
+    """The conditions recorded with a sealed result."""
 
-    if result.get("conditions"):
-        return result["conditions"]
-    events = ledger.events(result["episode"]) if result.get("episode") else []
-    return conditions_of(fold_episode(events)) if events else None
+    return result.get("conditions") or None
 
 
 def program_episodes(result: dict[str, Any] | None) -> list[str]:
@@ -455,8 +445,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
             if task.id in results[label]:
                 continue
             key = exposure_key(benches[task.id], harness, SCORED_STAGE, HOLDOUT, conditions=conditions)
-            legacy_key = exposure_key(benches[task.id], harness, SCORED_STAGE, HOLDOUT)
-            done = [record for old in (legacy_key, key) for record in attempts.get(old, [])
+            done = [record for record in attempts.get(key, [])
                     if record["status"] in SCORED_STATUSES
                     and score_usable((record.get("scored") or {}).get("status"),
                                      (record.get("scored") or {}).get("rejudged"))
@@ -660,28 +649,25 @@ def _ran_under(conditions: dict[str, Any], expected: dict[str, Any]) -> bool:
             and (expected["model"] is None or conditions["model"] == expected["model"]))
 
 
-def _matches(ledger: Ledger, result: dict[str, Any], look: Look) -> bool:
-    if _result_conditions(ledger, result) != look.conditions:
+def _matches(result: dict[str, Any], look: Look) -> bool:
+    if _result_conditions(result) != look.conditions:
         return False
     planned = result.get("plan")
-    if planned is not None:
-        return (set(planned["episodes"]) == set(look.episodes)
-                and planned["program_digests"] == look.program_digests
-                and planned.get("bench_identity") == look.bench_identity)
-    # Legacy looks can be reused when the ledger proves they measured exactly the intended programs.
-    return set(program_episodes(result)) == set(look.episodes) and all(
-        ((_episode(ledger, episode) or {}).get("scored") or {}).get("digest") == program
-        for episode, program in look.program_digests.items())
+    if planned is None:
+        return False
+    return (set(planned["episodes"]) == set(look.episodes)
+            and planned["program_digests"] == look.program_digests
+            and planned.get("bench_identity") == look.bench_identity)
 
 
 def gaps(ledger: Ledger, body: dict[str, Any] | None, looks: Sequence[Look]) -> list[Look]:
-    """The planned looks a recorded verification lacks, or holds under other conditions (results recorded
-    before looks named their conditions, judged on programs of other runs): what verifying again would add."""
+    """The planned looks a recorded verification lacks or holds under other conditions."""
 
+    del ledger
     held = {(label, task): result for label, version in ((body or {}).get("versions") or {}).items()
             for task, result in (version.get("tasks") or {}).items() if result}
     return [look for look in looks
-            if not (result := held.get((look.label, look.task))) or not _matches(ledger, result, look)
+            if not (result := held.get((look.label, look.task))) or not _matches(result, look)
             or result.get("judge_protocol") != JUDGE_PROTOCOL or set(program_episodes(result)) != set(look.episodes)
             or not all(_prediction_intact(entry) for entry in result.get("programs") or [result])]
 
@@ -774,18 +760,11 @@ def _stage_lock(path: Path, run_id: str, stage: str) -> Iterator[None]:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def _reused(ledger: Ledger, judged: dict[str, dict[str, Any]], bench: Bench, look: Look,
+def _reused(judged: dict[str, dict[str, Any]], bench: Bench, look: Look,
             stage: str) -> dict[str, Any] | None:
-    """The recorded result that stands for ``look``: one under its key, or one recorded before looks named their
-    conditions whose program's episode ran under the same conditions; None when the look was never taken."""
+    """The recorded result that stands for ``look`` under its key, or None when never taken."""
 
-    found = judged.get(look_key(bench, look, stage))
-    if found is not None:
-        return found
-    old = judged.get(exposure_key(bench, look.harness, stage, SEALED))
-    if old is not None and _result_conditions(ledger, old) == look.conditions:
-        return old
-    return None
+    return judged.get(look_key(bench, look, stage))
 
 
 def _evaluations(result: dict[str, Any], bench: Bench, data: Any) -> tuple[Evaluation, ...]:
@@ -838,16 +817,16 @@ def _seal_locked(ledger_path: Path, run_id: str, stage: str, looks: Sequence[Loo
         access = SealedAccess(stage, key)
         with _stage_lock(ecogym_home() / "verifications" / "sealed-exposures" / f"{key}.lock", run_id, stage):
             with Ledger(ledger_path) as ledger:
-                found = _reused(ledger, _judged(ledger), bench, look, stage)
-                matches = found is None or _matches(ledger, found, look)
+                found = _reused(_judged(ledger), bench, look, stage)
+                matches = found is None or _matches(found, look)
+            if found is not None and found.get("judge_protocol") != JUDGE_PROTOCOL:
+                unavailable.append({**cell, "reason": "prior_judge_protocol_differs", "source_run": found["run_id"],
+                                    "judge_protocol": found.get("judge_protocol")})
+                continue
             if not matches:
                 unavailable.append({**cell, "reason": "prior_exposure_differs", "source_run": found["run_id"],
                                     "expected_episodes": list(look.episodes),
                                     "judged_episodes": program_episodes(found)})
-                continue
-            if found is not None and found.get("judge_protocol") != JUDGE_PROTOCOL:
-                unavailable.append({**cell, "reason": "prior_judge_protocol_differs", "source_run": found["run_id"],
-                                    "judge_protocol": found.get("judge_protocol")})
                 continue
             recorded_programs = (found.get("programs") or [found]) if found else []
             judged = {

@@ -13,10 +13,11 @@ like the judge counts it (coverage q: objective = q * skill - (1 - q)).
     from ecotk import backtest
     spec = json.load(open("../data/spec.json"))
     history = pd.read_csv("../data/history.csv", index_col="time", parse_dates=True)
-    print(backtest.rolling(Predictor, spec, history, count=3, days=5))
+    print(backtest.rolling(Predictor, spec, history, count=3))
 """
 
 import json
+import math
 import re
 from pathlib import Path
 
@@ -24,15 +25,36 @@ import numpy as np
 import pandas as pd
 
 _FIT_END_RE = re.compile(r"拟合用\s+([0-9T:-]+)\s+之前的行")
+_SKILL_EPSILON = 1e-12
 
 
-def _baseline(values, position, spec, target, horizon):
+def _finite_number(value) -> float | None:
+    if value is None or isinstance(value, (bool, np.bool_)):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def _baseline(values, position, spec, target, horizon, *, ts=None, ts_to_pos=None, step=None, start=None,
+              history_scope="partition"):
     now = values[position]
-    season = spec["season_steps"]
-    if spec["baselines"].get(f"{target}@{horizon}") == "seasonal" and horizon <= season:
-        back = position - (season - horizon)
-        if back >= 0 and np.isfinite(values[back]):
-            return values[back]
+    season = spec.get("season_steps", 1)
+    baselines = spec.get("baselines") or {}
+    if baselines.get(f"{target}@{horizon}") == "seasonal" and horizon <= season:
+        offset = season - horizon
+        if ts is not None and ts_to_pos is not None and step is not None and pd.notna(step) and step > pd.Timedelta(0):
+            back_ts = ts - step * offset
+            if history_scope != "partition" or start is None or back_ts >= start:
+                back = ts_to_pos.get(back_ts)
+                if back is not None and np.isfinite(values[back]):
+                    return values[back]
+        else:
+            back = position - offset
+            if back >= 0 and np.isfinite(values[back]):
+                return values[back]
     return now
 
 
@@ -70,49 +92,162 @@ def _clip(value: float, bounds: dict, target: str) -> float:
     return value
 
 
+def _align_timestamp(value, index: pd.Index) -> pd.Timestamp:
+    ts = pd.Timestamp(value)
+    tz = getattr(index, "tz", None)
+    if tz is not None and ts.tzinfo is None:
+        return ts.tz_localize(tz)
+    if tz is None and ts.tzinfo is not None:
+        return ts.tz_convert("UTC").tz_localize(None)
+    return ts
+
+
+def _default_window_days(one: pd.Timedelta, *, span: pd.Timedelta | None = None, count: int = 3, spec=None) -> float:
+    if pd.isna(one) or one <= pd.Timedelta(0):
+        return 5.0
+    if one <= pd.Timedelta(hours=6):
+        return 5.0
+    horizons = (spec or {}).get("horizons") or (1,)
+    max_h = max((int(h) for h in horizons), default=1)
+    hist_s = max(1, int((spec or {}).get("history_steps") or 1))
+    min_steps = max(12, max_h + hist_s + 4)
+    target_steps = max(30, 5 * (max_h + hist_s))
+    target_days = float((one * target_steps) / pd.Timedelta(days=1))
+    if span is not None and span > pd.Timedelta(0):
+        max_fit_days = float((span / max(2, count + 1)) / pd.Timedelta(days=1))
+        min_days = float((one * min_steps) / pd.Timedelta(days=1))
+        if max_fit_days < target_days:
+            target_days = max(min_days, max_fit_days)
+    return target_days
+
+
+def _forecast_items(raw) -> list:
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    if isinstance(raw, np.ndarray) and raw.ndim >= 1:
+        return list(raw)
+    return []
+
+
+def _prepare_history(history: pd.DataFrame) -> pd.DataFrame:
+    if history.index.isna().any():
+        na_count = int(history.index.isna().sum())
+        raise ValueError(
+            f"history index contains {na_count} missing (NaT/NA) timestamp(s); drop or fix before backtesting"
+        )
+    if history.index.has_duplicates:
+        dup_count = int(history.index.duplicated().sum())
+        raise ValueError(
+            f"history index contains {dup_count} duplicate timestamp(s); deduplicate before backtesting"
+        )
+    if not history.index.is_monotonic_increasing:
+        history = history.sort_index()
+    return history
+
+
 def run(predictor_class, spec, history: pd.DataFrame, start, end) -> dict:
     """Score one causal window [start, end) of ``history`` using the streaming protocol."""
 
-    start, end = pd.Timestamp(start), pd.Timestamp(end)
+    history = _prepare_history(history)
+    start = _align_timestamp(start, history.index)
+    end = _align_timestamp(end, history.index)
+    if pd.isna(start) or pd.isna(end):
+        raise ValueError("start and end must be valid non-null timestamps")
     embargo_steps = max(0, int(spec.get("embargo") or 0))
     step = pd.Timedelta(spec["step"]) if spec.get("step") else pd.Series(history.index).diff().median()
-    fit_cutoff = start - step * embargo_steps if embargo_steps and pd.notna(step) else start
+    use_ts_lookup = pd.notna(step) and step > pd.Timedelta(0)
+    fit_cutoff = start - step * embargo_steps if embargo_steps and use_ts_lookup else start
     fit_part = history[history.index < fit_cutoff]
+    embargo_mask = (
+        (history.index >= fit_cutoff) & (history.index < start) if (embargo_steps and use_ts_lookup) else None
+    )
+    has_embargo_gap = bool(embargo_mask is not None and embargo_mask.any())
+    stream_history = (
+        history.mask(pd.Series(embargo_mask, index=history.index)) if has_embargo_gap else history
+    )
     window = np.flatnonzero((history.index >= start) & (history.index < end))
     predictor = predictor_class(spec)
-    predictor.fit(fit_part)
+    predictor.fit(fit_part.copy())
     horizons, targets = spec["horizons"], spec["targets"]
     bounds = spec.get("bounds") or {}
     target_weights = spec.get("target_weights") or {}
     history_steps = max(1, int(spec.get("history_steps", 1)))
+    history_scope = str(spec.get("history_scope") or "partition")
     errors = {(t, h): [] for t in targets for h in horizons}
     base = {(t, h): [] for t in targets for h in horizons}
     asked = {(t, h): 0 for t in targets for h in horizons}
-    columns = {t: history[t].to_numpy(dtype=float) for t in targets}
+    columns = {t: stream_history[t].to_numpy(dtype=float) for t in targets}
+    ts_to_pos = {ts: idx for idx, ts in enumerate(history.index)} if use_ts_lookup else None
     has_step = callable(getattr(predictor, "forecast_step", None))
-    last = window[-1] if window.size else -1
+    first = int(window[0]) if window.size else 0
+    last = int(window[-1]) if window.size else -1
     for position in window:
+        ts = history.index[position]
         if has_step:
-            forecast = predictor.forecast_step(history.index[position], history.iloc[position].to_dict())
+            forecast = predictor.forecast_step(ts, stream_history.iloc[position].to_dict())
         else:
-            forecast = predictor.forecast(history.iloc[: position + 1])
-        if position + max(horizons) > last or position + 1 < history_steps:
-            continue
-        if not all(np.all(np.isfinite(columns[t][position - history_steps + 1 : position + 1])) for t in targets):
-            continue
-        if not all(np.isfinite(columns[t][position + h]) for t in targets for h in horizons):
-            continue
+            forecast = predictor.forecast(stream_history.iloc[: position + 1].copy())
+        if use_ts_lookup and ts_to_pos is not None:
+            hist_positions = []
+            hist_ok = True
+            for k in range(history_steps):
+                prev_ts = ts - step * k
+                if history_scope == "partition" and prev_ts < start:
+                    hist_ok = False
+                    break
+                prev_pos = ts_to_pos.get(prev_ts)
+                if prev_pos is None:
+                    hist_ok = False
+                    break
+                hist_positions.append(prev_pos)
+            if not hist_ok:
+                continue
+            if not all(all(np.isfinite(columns[t][p]) for p in hist_positions) for t in targets):
+                continue
+            label_positions: dict[int, int] = {}
+            labels_ok = True
+            for h in horizons:
+                fut_ts = ts + step * h
+                if fut_ts >= end:
+                    labels_ok = False
+                    break
+                fut_pos = ts_to_pos.get(fut_ts)
+                if fut_pos is None:
+                    labels_ok = False
+                    break
+                label_positions[h] = fut_pos
+            if not labels_ok:
+                continue
+            if not all(np.isfinite(columns[t][label_positions[h]]) for t in targets for h in horizons):
+                continue
+        else:
+            min_pos = first if history_scope == "partition" else 0
+            if position + max(horizons) > last or position - history_steps + 1 < min_pos:
+                continue
+            if not all(np.all(np.isfinite(columns[t][position - history_steps + 1 : position + 1])) for t in targets):
+                continue
+            if not all(np.isfinite(columns[t][position + h]) for t in targets for h in horizons):
+                continue
+            label_positions = {h: position + h for h in horizons}
         for t in targets:
             raw = forecast.get(t) if isinstance(forecast, dict) else None
-            values = list(raw) if isinstance(raw, (list, tuple, np.ndarray)) else []
+            values = _forecast_items(raw)
             for i, h in enumerate(horizons):
-                truth = columns[t][position + h]
+                truth = columns[t][label_positions[h]]
                 asked[(t, h)] += 1
                 value = values[i] if i < len(values) else None
-                if value is not None and np.isfinite(value):
-                    clipped = _clip(float(value), bounds, t)
+                numeric = _finite_number(value)
+                if numeric is not None:
+                    clipped = _clip(numeric, bounds, t)
                     errors[(t, h)].append(clipped - truth)
-                    base[(t, h)].append(_baseline(columns[t], position, spec, t, h) - truth)
+                    base[(t, h)].append(
+                        _baseline(
+                            columns[t], position, spec, t, h,
+                            ts=ts, ts_to_pos=ts_to_pos, step=step if use_ts_lookup else None,
+                            start=start, history_scope=history_scope,
+                        )
+                        - truth
+                    )
     cells = {}
     scored: list[tuple[float, float]] = []
     by_horizon: dict[int, list[tuple[float, float]]] = {h: [] for h in horizons}
@@ -128,11 +263,22 @@ def run(predictor_class, spec, history: pd.DataFrame, start, end) -> dict:
             scored.append((obj, weight))
             by_horizon[h].append((obj, weight))
             continue
-        rmse = float(np.sqrt(np.mean(np.square(values))))
-        base_rmse = float(np.sqrt(np.mean(np.square(base[(t, h)]))))
-        denominator = max(rmse, base_rmse)
-        skill = 0.0 if denominator == 0 else (base_rmse - rmse) / denominator
+        err_arr = np.asarray(values, dtype=np.float64)
+        base_arr = np.asarray(base[(t, h)], dtype=np.float64)
+        with np.errstate(over="ignore", invalid="ignore"):
+            rmse = float(np.sqrt(np.mean(np.square(err_arr))))
+            base_rmse = float(np.sqrt(np.mean(np.square(base_arr))))
+        if not np.isfinite(rmse) or not np.isfinite(base_rmse):
+            skill = -1.0
+        else:
+            denominator = max(rmse, base_rmse)
+            if denominator <= _SKILL_EPSILON:
+                skill = 0.0
+            else:
+                skill = float(np.clip((base_rmse - rmse) / denominator, -1.0, 1.0))
         obj = coverage * skill - (1.0 - coverage)
+        if not math.isfinite(obj):
+            obj = -1.0
         cells[f"{t}@{h}"] = {
             "n": len(values),
             "coverage": coverage,
@@ -161,34 +307,51 @@ def run(predictor_class, spec, history: pd.DataFrame, start, end) -> dict:
 def windows(
     history: pd.DataFrame,
     count: int = 3,
-    days: float = 5.0,
+    days: float | None = None,
     step: str | None = None,
     *,
     before=None,
     fit_only: bool = True,
     spec=None,
 ):
-    """``count`` consecutive causal windows of ``days`` before the local check period when ``fit_only`` is true."""
+    """``count`` consecutive causal windows before the local check period when ``fit_only`` is true.
 
+    When ``days`` is omitted, adapts automatically to ``step`` (5 days for hourly tasks; ~30 steps for daily tasks).
+    """
+
+    if history.empty or count <= 0:
+        return []
+    if days is not None and float(days) <= 0:
+        return []
+    history = _prepare_history(history)
     one = pd.Timedelta(step) if step else pd.Series(history.index).diff().median()
+    if pd.isna(one) or one <= pd.Timedelta(0):
+        return []
     full_end = history.index[-1] + one
-    length = pd.Timedelta(days=days)
-    min_train = max(length, pd.Timedelta(days=5))
     end = full_end
     if before is not None:
-        end = min(full_end, pd.Timestamp(before))
+        end = min(full_end, _align_timestamp(before, history.index))
     elif fit_only:
         detected = _detect_fit_end(spec)
         if detected is not None:
             # Never leak past local_fit_end into the held-out evaluate_local check period.
-            end = min(full_end, detected)
+            end = min(full_end, _align_timestamp(detected, history.index))
         else:
             span = full_end - history.index[0]
-            tail = max(length, span * 0.2)
-            if full_end - tail > history.index[0] + min_train:
+            default_days = _default_window_days(one, span=span, count=count, spec=spec) if days is None else float(days)
+            fallback_len = pd.Timedelta(days=default_days)
+            fallback_min = max(fallback_len, pd.Timedelta(days=5))
+            tail = max(fallback_len, span * 0.2)
+            if full_end - tail > history.index[0] + fallback_min:
                 end = full_end - tail
+    fit_span = end - history.index[0]
+    chosen_days = _default_window_days(one, span=fit_span, count=count, spec=spec) if days is None else float(days)
+    if chosen_days <= 0:
+        return []
+    length = pd.Timedelta(days=chosen_days)
+    min_train = max(length, pd.Timedelta(days=5))
     available = end - (history.index[0] + min_train)
-    if available <= pd.Timedelta(0):
+    if pd.isna(available) or available <= pd.Timedelta(0):
         return []
     actual_count = min(count, max(1, int(available // length))) if available >= length else 1
     actual_length = min(length, available)
@@ -201,7 +364,7 @@ def rolling(
     spec,
     history: pd.DataFrame,
     count: int = 3,
-    days: float = 5.0,
+    days: float | None = None,
     *,
     before=None,
     fit_only: bool = True,

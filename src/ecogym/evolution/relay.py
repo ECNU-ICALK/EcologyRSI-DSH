@@ -273,6 +273,69 @@ def rank_stage_candidates(
     return ranked
 
 
+def pick_stage_elites(
+    ranked: Sequence[Mapping[str, Any]],
+    *,
+    k: int = 1,
+    fallback_elites: Sequence[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Choose up to ``k`` distinct advancing stage elites (``beats_incumbent``) for the next relay stage.
+
+    Strictly bounded to ``<= max(1, k)`` entries and deduplicated by ``behavior`` (fallback ``digest``).
+    Falls back to ``fallback_elites[:k]`` when no candidate beat the incumbent in this stage.
+    """
+
+    limit = max(1, int(k))
+    chosen: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in ranked:
+        if not (row.get("beats_incumbent") and row.get("digest")):
+            continue
+        key = str(row.get("behavior") or row["digest"])
+        if key in seen:
+            continue
+        seen.add(key)
+        chosen.append({
+            "advanced": True,
+            "name": row["name"],
+            "label": row.get("label") or row["name"],
+            "digest": row["digest"],
+            "behavior": row.get("behavior"),
+            "mean_delta": row.get("mean_delta"),
+            "better": row.get("better", 0),
+            "paired": row.get("paired", 0),
+            "total_tasks": row.get("total_tasks", 0),
+        })
+        if len(chosen) >= limit:
+            break
+    if len(chosen) >= limit:
+        return chosen
+    top = ranked[0] if (ranked and not chosen) else None
+    for item in fallback_elites:
+        dig = str(item.get("digest") or "")
+        if not dig:
+            continue
+        key = str(item.get("behavior") or dig)
+        if key in seen:
+            continue
+        seen.add(key)
+        chosen.append({
+            "advanced": False,
+            "name": None,
+            "label": str(item.get("label") or dig[:12]),
+            "digest": dig,
+            "behavior": item.get("behavior"),
+            "mean_delta": (top.get("mean_delta") if top is not None
+                           else item.get("mean_delta", item.get("delta"))),
+            "better": top.get("better", 0) if top is not None else item.get("better", 0),
+            "paired": top.get("paired", 0) if top is not None else item.get("paired", 0),
+            "total_tasks": top.get("total_tasks", 0) if top is not None else item.get("total_tasks", 0),
+        })
+        if len(chosen) >= limit:
+            break
+    return chosen
+
+
 def pick_stage_leader(
     ranked: Sequence[Mapping[str, Any]],
     *,
@@ -281,30 +344,12 @@ def pick_stage_leader(
 ) -> dict[str, Any]:
     """Choose the next relay stage's starting harness: advance only when the top candidate beats the incumbent."""
 
-    top = ranked[0] if ranked else None
-    if top and top.get("beats_incumbent") and top.get("digest"):
-        return {
-            "advanced": True,
-            "name": top["name"],
-            "label": top.get("label") or top["name"],
-            "digest": top["digest"],
-            "behavior": top.get("behavior"),
-            "mean_delta": top.get("mean_delta"),
-            "better": top.get("better", 0),
-            "paired": top.get("paired", 0),
-            "total_tasks": top.get("total_tasks", 0),
-        }
-    return {
-        "advanced": False,
-        "name": None,
-        "label": fallback_label,
-        "digest": fallback_digest,
-        "behavior": None,
-        "mean_delta": top.get("mean_delta") if top else None,
-        "better": top.get("better", 0) if top else 0,
-        "paired": top.get("paired", 0) if top else 0,
-        "total_tasks": top.get("total_tasks", 0) if top else 0,
-    }
+    elites = pick_stage_elites(
+        ranked,
+        k=1,
+        fallback_elites=[{"digest": fallback_digest, "label": fallback_label, "behavior": None}],
+    )
+    return elites[0]
 
 
 def _robust_norm_from_deltas(per_task: Sequence[float], norm_per_task: Sequence[float]) -> float | None:
@@ -723,6 +768,7 @@ __all__ = [
     "effective_relay_candidates",
     "effective_relay_finalists",
     "effective_relay_stages",
+    "pick_stage_elites",
     "pick_stage_leader",
     "rank_stage_candidates",
     "render_relay_brief",

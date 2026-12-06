@@ -562,7 +562,7 @@ const catalog = {
 };
 
 (async () => {
-  // 1) Schema 3 -> 5 migrates legacy tight defaults (10/20 min) to 45/60 min & populates timeout defaults
+  // 1) Stale schema (< 6) resets cleanly to recommended defaults (45/60 min & timeout defaults)
   localStorage.setItem(exp.SAVED, JSON.stringify({
     _schema: 3, minutes: 10, evolver_minutes: 20, tokens: 3000000, evolver_tokens: 4000000,
     model: "token-plan/Sage-S2.1-Flash",
@@ -577,9 +577,9 @@ const catalog = {
   assert.strictEqual(vals.tokens, 5000000);
   assert.strictEqual(vals.evolver_tokens, 6000000);
 
-  // Explicit generous schema-3 values (45/60) are preserved
+  // Explicit generous current-schema values (45/60) are preserved
   localStorage.setItem(exp.SAVED, JSON.stringify({
-    _schema: 3, minutes: 45, evolver_minutes: 60, model: "token-plan/Sage-S2.1-Flash",
+    _schema: 6, minutes: 45, evolver_minutes: 60, model: "token-plan/Sage-S2.1-Flash",
   }));
   resetHooks();
   tree = exp.NewEvolutionForm({ go: () => {}, catalog });
@@ -590,7 +590,7 @@ const catalog = {
   // 2) Slow-model warning appears when Sage is paired with 20 min, and clears after clicking 45/60 preset;
   //    timeout controls render in the form and ConfigCard renders configured timeouts & limits.
   localStorage.setItem(exp.SAVED, JSON.stringify({
-    _schema: 5, minutes: 20, evolver_minutes: 45, model: "token-plan/Sage-S2.1-Flash",
+    _schema: 6, minutes: 20, evolver_minutes: 45, model: "token-plan/Sage-S2.1-Flash",
   }));
   resetHooks();
   tree = exp.NewEvolutionForm({ go: () => {}, catalog });

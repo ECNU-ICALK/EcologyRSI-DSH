@@ -115,6 +115,7 @@ EVOLVE_FIELDS = {"harness": str, "generations": _int, "candidates": _int, "repea
                  "evolver_models": _str_tuple, "concurrency": _int, "retries": _int, "outage_minutes": _float,
                  "auto_resume": _flag, "check_adoptions": _flag, "method_research": str, "local_selection": str,
                  "template_fast_track": _flag, "auto_fast_track": _flag, "early_prune": _flag,
+                 "beam_width": _int, "reuse_incumbent": _flag,
                  "use_prior_runs": _flag, "relay_stages": _int, "relay_batch": _int, "relay_candidates": _int}
 LIMIT_FIELDS = {"fit_seconds": _float, "forecast_seconds": _float, "total_seconds": _float}
 TIMEOUT_FIELDS = {"connect_timeout": _float, "upstream_timeout": _float, "stream_timeout": _float,
@@ -174,8 +175,8 @@ ROUTES = (
           "一次进化运行：各代、候选与比较、验证、训练任务的参考成绩、起点是哪些运行进化出来的、后端会不会自动继续它"),
     Route("GET", "evolutions/{run}/evolver/{generation}", "evolver_session", "进化",
           "一代的评审会话：看了哪些证据和版本、调了哪些工具、改了哪些文件，以及每一步（?steps=0 不带每一步，"
-          "?stage=N 选接力阶段）",
-          query=("steps", "stage")),
+          "?stage=N 选接力阶段，?branch=B 选束进化分支）",
+          query=("steps", "stage", "branch")),
     Route("POST", "evolutions/{run}/stop", "stop", "进化", "这一代结束后停止"),
     Route("POST", "evolutions/{run}/abort", "abort", "进化", "立即中止：正在运行的智能体停下，继续时这一代重跑"),
     Route("POST", "evolutions/{run}/resume", "resume_evolution", "进化",
@@ -665,7 +666,7 @@ class Service:
         return view
 
     def evolver_session(self, run_id: str, generation: str, *, steps: str | None = None,
-                        stage: str | None = None) -> dict[str, Any]:
+                        stage: str | None = None, branch: str | None = None) -> dict[str, Any]:
         from .evolution.process import evolver_session
 
         if not generation.isdigit():
@@ -675,6 +676,11 @@ class Service:
             if not (stage.isascii() and stage.isdigit()):
                 raise ApiError(HTTPStatus.BAD_REQUEST, "stage must be a whole number")
             stage_num = int(stage)
+        branch_num: int | None = None
+        if branch is not None and branch != "":
+            if not (branch.isascii() and branch.isdigit()) or int(branch) < 1:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "branch must be a positive whole number")
+            branch_num = int(branch)
         with Ledger(self.ledger_path) as ledger:
             self._sync_read_model(ledger)
         with self._cache_lock:
@@ -682,7 +688,7 @@ class Service:
         if view is None:
             raise ApiError(HTTPStatus.NOT_FOUND, f"no evolution run {run_id}")
         found = evolver_session(view, int(generation), steps=steps not in ("0", "false", "no"),
-                                stage=stage_num)
+                                stage=stage_num, branch=branch_num)
         if found is None:
             raise ApiError(HTTPStatus.NOT_FOUND, f"{run_id} has no finished evolver session in generation {generation}")
         return found

@@ -281,7 +281,11 @@ def run_durations(
 def result_of(view: dict[str, Any], spent: dict[str, Any] | None = None) -> dict[str, Any]:
     """The body of ``evolve_finished`` without its timing: the final version and what the run spent."""
 
-    episodes = all_round_episodes(view)
+    raw_episodes = all_round_episodes(view)
+    episodes = [
+        item for item in raw_episodes
+        if not item.get("reused") and item.get("status") != "pruned"
+    ]
     agent_episodes = [item for item in episodes if not item.get("fast_track")]
     fast_evaluations = [item for item in episodes if item.get("fast_track")]
     evolvers = evolver_sessions(view)

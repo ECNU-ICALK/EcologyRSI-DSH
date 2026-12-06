@@ -103,6 +103,7 @@ WEAK_START_THRESHOLD = 0.05  # starting template local score below this is treat
 STRONG_START_KEEP_SCORE = 0.08  # strong starting template score above which deliberate keep-start ends cleanly
 STRONG_START_KEEP_MIN_REPLY_CHARS = 120  # require a substantive report explaining why alternatives were rejected
 STRONG_START_KEEP_ELAPSED_SHARE = 0.45  # fallback work threshold if agent did not log a note or local eval
+STRONG_START_STUCK_ELAPSED_SHARE = 0.60  # stop forcing continuations if strong-start agent spent >=60% with 0 evals
 _KEEP_START_RE = re.compile(
     r"(?:保留起始模板|保留原始模板|保持起始模板|沿用起始模板|沿用原模板|继续使用起始模板"
     r"|回退(?:到|至)?起始模板|scored_now\s*=\s*['\"]?start['\"]?"
@@ -210,6 +211,25 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
             return None
         if final_sub is None and _deliberate_strong_template_keep(tools, reply, left=left, minutes=minutes):
             return None
+        # Guard against strong-template episodes stuck in long bash-only loops without a single local eval:
+        # forcing another session after >=60% of budget was spent with zero progress wastes wall-clock time.
+        if (
+            final_sub is None
+            and tools.evaluations == 0
+            and len(tools.submissions) == 0
+            and minutes > 0
+            and (float(minutes) * 60.0 - float(left)) >= STRONG_START_STUCK_ELAPSED_SHARE * float(minutes) * 60.0
+        ):
+            start_info = getattr(tools, "start", None)
+            start_score = ((start_info or {}).get("local") or {}).get("score") if isinstance(start_info, dict) else None
+            if (
+                isinstance(start_info, dict)
+                and start_info.get("healthy")
+                and isinstance(start_score, (int, float))
+                and math.isfinite(float(start_score))
+                and float(start_score) >= STRONG_START_KEEP_SCORE
+            ):
+                return None
 
         def _entry_score(item: dict[str, Any] | None) -> float | None:
             if not isinstance(item, dict):

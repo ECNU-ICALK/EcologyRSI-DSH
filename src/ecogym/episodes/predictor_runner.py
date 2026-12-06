@@ -48,6 +48,8 @@ def failure(error):
 
 
 def number(value):
+    if isinstance(value, (bool, np.bool_)):
+        return None
     try:
         value = float(value)
     except (TypeError, ValueError):
@@ -105,6 +107,14 @@ class History:
         return pd.DataFrame(self.values[: self.size].copy(), index=index, columns=self.columns)
 
 
+def _forecast_items(raw):
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    if isinstance(raw, np.ndarray) and raw.ndim >= 1:
+        return list(raw)
+    return []
+
+
 def _run_forecast(predictor, history, spec, *, use_step=False):
     started = time.monotonic()
     try:
@@ -116,7 +126,7 @@ def _run_forecast(predictor, history, spec, *, use_step=False):
         values = {}
         width = len(spec["horizons"])
         for target in spec["targets"]:
-            items = list(result.get(target, [])) if isinstance(result, dict) else []
+            items = _forecast_items(result.get(target)) if isinstance(result, dict) else []
             values[target] = [number(items[i]) if i < len(items) else None for i in range(width)]
         send({"op": "forecast", "values": values, "seconds": round(time.monotonic() - started, 4)})
     except Exception as error:  # every failure is reported to the judge, never raised

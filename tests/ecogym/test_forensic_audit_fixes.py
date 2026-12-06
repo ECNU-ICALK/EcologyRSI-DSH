@@ -1510,26 +1510,26 @@ const catalog = {
   models: { providers: [] },
 };
 
-// 1) ConfigCard shows "历史默认（未记录）" for legacy runs lacking config.timeouts / config.limits
-const legacyTxt = renderText(exp.ConfigCard({
+// 1) ConfigCard shows clean defaults when config.timeouts / config.limits are omitted (no legacy branches)
+const defaultTxt = renderText(exp.ConfigCard({
   go: () => {}, catalog,
   view: { config: { generations: 3, candidates: 1, minutes: 20, tokens: 3000000, evolver_model: "m",
                     evolver_minutes: 30, evolver_tokens: 4000000, concurrency: 4, retries: 1 },
           suite: { train: ["t1"] } },
 }));
-assert(legacyTxt.includes("历史默认（未记录）"), legacyTxt);
-assert(!legacyTxt.includes("流静音 180"), legacyTxt);
-assert(!legacyTxt.includes("fit 600"), legacyTxt);
+assert(defaultTxt.includes("流静音 180"), defaultTxt);
+assert(defaultTxt.includes("fit 600"), defaultTxt);
+assert(defaultTxt.includes("Top-K 束进化"), defaultTxt);
 
-// 2) Schema < 5 migrates concurrency > 16 back to default 4
+// 2) Stale schema (< 6) resets cleanly to recommended defaults (no multi-version migration chain)
 localStorage.setItem(exp.SAVED, JSON.stringify({ _schema: 4, concurrency: 32, minutes: 45 }));
 resetHooks();
 exp.NewEvolutionForm({ go: () => {}, catalog });
 let vals = states.find((s) => s && typeof s === "object" && "concurrency" in s);
 assert.strictEqual(vals.concurrency, 4);
 
-// 3) Schema 5 with concurrency = 24 displays RPM 429 warning, input max is 32, and stall comp hint says 默认 900
-localStorage.setItem(exp.SAVED, JSON.stringify({ _schema: 5, concurrency: 24, minutes: 45 }));
+// 3) Current schema (6) with concurrency=24 shows RPM 429 warning, max=32, stall comp 默认 900
+localStorage.setItem(exp.SAVED, JSON.stringify({ _schema: 6, concurrency: 24, minutes: 45 }));
 resetHooks();
 let tree = exp.NewEvolutionForm({ go: () => {}, catalog });
 const detailsEls = findAll(

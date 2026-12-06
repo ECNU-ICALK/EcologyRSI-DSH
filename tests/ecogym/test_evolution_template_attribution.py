@@ -197,13 +197,14 @@ class TemplateAttributionTests(unittest.TestCase):
         self.assertIn("| 在任 | `t2` | +0.1700 | – | 1/2 | 1 |", text)
         self.assertIn("提交替换了模板的回合 1 个：隐藏期上比模板好 0 个、差 1 个", text)
         self.assertIn("在任 `t1` 重复 0（`ep:1`）：第 3 次提交，本地 +0.0220 → 隐藏期 -0.0200", text)
-        legacy = overview({"incumbent": "seed", "config": {}, "rounds": rounds}, records, ["t1", "t2"], {})
-        self.assertIn(f"（`{SINGLE_WINDOW_SELECTION}`）", legacy)
-        self.assertIn("最后一次被接受", legacy)
+        defaulted = overview({"incumbent": "seed", "config": {}, "rounds": rounds}, records, ["t1", "t2"], {})
+        self.assertIn(f"（`{WALK_FORWARD_SELECTION}`）", defaulted)
 
     def test_local_selection_defaults_for_new_and_legacy_rounds(self):
         self.assertEqual(self.evolution.config.local_selection, WALK_FORWARD_SELECTION)
-        self.assertEqual(EvolveConfig.from_dict({"suite": "legacy"}).local_selection, SINGLE_WINDOW_SELECTION)
+        self.assertEqual(EvolveConfig.from_dict({"suite": "default"}).local_selection, WALK_FORWARD_SELECTION)
+        self.assertEqual(EvolveConfig(suite="synthetic", local_selection=SINGLE_WINDOW_SELECTION).local_selection,
+                         SINGLE_WINDOW_SELECTION)
         self.assertEqual(EvolveConfig(suite="synthetic", local_selection=BEST_LOCAL_SELECTION).local_selection,
                          BEST_LOCAL_SELECTION)
         self.assertEqual(EvolveConfig(suite="synthetic", local_selection=ROLLING_SELECTION).local_selection,

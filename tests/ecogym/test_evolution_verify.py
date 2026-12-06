@@ -50,6 +50,7 @@ class VerificationTests(unittest.TestCase):
         (self.root / "test.npz").touch()
         self.append("episode_started", {"task_id": task, "harness": {"digest": harness},
                                        "model": "deepseek-v4-flash", "minutes": minutes, "tokens": tokens,
+                                       "local_selection": self.config.local_selection,
                                        "context": {"role": role}}, run=episode)
         self.append("episode_scored", {"digest": episode + "-program", "score": 0.2, "interval": None,
                                       "predictions": "test.npz", "judge_protocol": protocol}, run=episode)

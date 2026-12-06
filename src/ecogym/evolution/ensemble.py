@@ -25,6 +25,7 @@ from ..solvers.base import Genome
 from .fold import SCORED_STATUSES, round_episodes
 
 EVERY = "all"  # the key of every version's episodes together
+MAX_PAIRWISE_VERSIONS = 16  # cap O(V^2) pairwise blend comparisons to O(1) across long runs
 
 
 def error_correlation(eval_a: Evaluation, eval_b: Evaluation) -> float | None:
@@ -197,12 +198,15 @@ def ensemble_scores(
 
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     fast_latest: dict[tuple[str, str], dict[str, Any]] = {}
+    seen_eps: set[str] = set()
     for round_ in view["rounds"]:
         entries = list(round_.get("episodes") or ())
         if include_fast_track:
             for stage in round_.get("relay_stages") or ():
                 entries.extend(stage.get("episodes") or ())
         for entry in entries:
+            if entry.get("reused"):
+                continue
             if not (
                 entry.get("status") in SCORED_STATUSES
                 and entry.get("predictions")
@@ -213,6 +217,11 @@ def ensemble_scores(
                 if include_fast_track and entry.get("harness") and entry.get("task"):
                     fast_latest[(entry["harness"], entry["task"])] = entry
                 continue
+            ep_id = str(entry.get("episode") or "")
+            if ep_id and ep_id in seen_eps:
+                continue
+            if ep_id:
+                seen_eps.add(ep_id)
             for key in (entry["harness"], EVERY):
                 groups.setdefault((key, entry["task"]), []).append(entry)
     if include_fast_track:
@@ -374,8 +383,42 @@ def version_diversity(
             if corr is not None and math.isfinite(corr):
                 err_corr_vs_inc[h_dig] = round(corr, 4)
 
-    # Pairwise error correlation & equal-weight 50/50 blend score across non-seed versions
-    version_ids = sorted(d for d in rep_evals if not (seed_digest and d == seed_digest and d != inc_digest))
+    # Pairwise error correlation & equal-weight 50/50 blend score across bounded non-seed versions
+    all_version_ids = sorted(d for d in rep_evals if not (seed_digest and d == seed_digest and d != inc_digest))
+    if len(all_version_ids) <= MAX_PAIRWISE_VERSIONS:
+        version_ids = all_version_ids
+    else:
+        priority_ids: list[str] = []
+        seen_p: set[str] = set()
+
+        def _add_p(dig: str) -> None:
+            if dig and dig in rep_evals and dig not in seen_p and dig in all_version_ids:
+                seen_p.add(dig)
+                priority_ids.append(dig)
+
+        _add_p(inc_digest)
+        for item in view.get("frontier") or ():
+            if isinstance(item, Mapping):
+                _add_p(str(item.get("digest") or ""))
+        for _gen, _idx, _r_inc, _r_ad, r_final_cands, r_cands, _r_eps in sorted(
+            round_records, key=lambda item: (item[0], item[1]), reverse=True
+        )[:2]:
+            for dig in sorted(r_final_cands or r_cands):
+                _add_p(dig)
+        # Fill remaining slots up to MAX_PAIRWISE_VERSIONS by highest mean task score
+        scored_rest: list[tuple[float, str]] = []
+        for dig in all_version_ids:
+            if dig in seen_p:
+                continue
+            vals = [s for ev in rep_evals[dig].values() if math.isfinite(s := ev.score())]
+            mean_s = (sum(vals) / len(vals)) if vals else float("-inf")
+            scored_rest.append((mean_s, dig))
+        scored_rest.sort(key=lambda item: (-item[0], item[1]))
+        for _, dig in scored_rest:
+            if len(priority_ids) >= MAX_PAIRWISE_VERSIONS:
+                break
+            priority_ids.append(dig)
+        version_ids = sorted(priority_ids[:MAX_PAIRWISE_VERSIONS])
     pairwise: list[dict[str, Any]] = []
     for i in range(len(version_ids)):
         for j in range(i + 1, len(version_ids)):

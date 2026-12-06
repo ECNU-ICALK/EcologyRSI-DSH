@@ -1226,6 +1226,7 @@ def operator_schedule_section(
     saturated_families: Iterable[str] = (),
     unused_ml_hints: Sequence[str] = (),
     structural_directives: Sequence[str] = (),
+    fast_track_active: bool = False,
 ) -> str:
     """Explicit orthogonal mutation roles across parallel candidate slots in one generation."""
 
@@ -1332,12 +1333,30 @@ def operator_schedule_section(
             )
             lines.append(f"- **候选 `{names[1]}`（结构探索 / Explore or Crossover）**：{explore_hint}")
 
-    for extra in names[2:]:
-        lines.append(
-            f"- **候选 `{extra}`（精简消融或护栏加固 / Ablation & Guardrail）**：清理 `evidence/triage.md` "
-            "中零激活技能与冗余指令（反膨胀），"
-            "或通过 `hooks/audit_submission.py` / `hooks/rescue.md` 加固提交门禁与预算节奏。"
-        )
+    for extra_idx, extra in enumerate(names[2:]):
+        if fast_track_active:
+            lines.append(
+                f"- **候选 `{extra}`（纯模板正交探索 / Template-Only Explore）**：当前代已满足快速通道条件，"
+                "请**仅修改 `template/`**（勿改动 `instructions.md`、`memory/`、`skills/` 或 `hooks/` 以免丧失"
+                " 2 分钟快速通道），探索与前序候选不同模型族、外生驱动选择或分时距集成结构。"
+            )
+        elif generation == 1 and is_seed_start:
+            lines.append(
+                f"- **候选 `{extra}`（范式 C：异构混合集成与外生驱动 / Hybrid & Exogenous）**："
+                "在 `seed` 朴素起点上**切勿保留 0 分模板只做文档护栏**；请直接构建强模板"
+                "（如正则化岭回归 + 梯度提升树混合、多周期同相位廓线锚 + 外生特征选择 + 周期在线重拟合），"
+                "与前序候选形成多路强基座竞争。"
+            )
+        elif extra_idx == 0:
+            lines.append(
+                f"- **候选 `{extra}`（精简消融或护栏加固 / Ablation & Guardrail）**：仅当 `evidence/triage.md` "
+                "存在明显漏提交/高过拟合缺口或零激活技能冗余时清理并加固护栏；否则同样用于正交模板模型探索。"
+            )
+        else:
+            lines.append(
+                f"- **候选 `{extra}`（补充正交模型探索 / Orthogonal Model Explore）**：探索与前序候选不同模型族"
+                "、跨目标耦合或外生驱动架构，避免把多个槽位浪费在无模板改动的文案微调上。"
+            )
 
     # AST Model-Family Inventory + Saturated-Family Blacklist + Unused Installed ML Libraries
     inc_fams = sorted({str(f) for f in incumbent_families if f})

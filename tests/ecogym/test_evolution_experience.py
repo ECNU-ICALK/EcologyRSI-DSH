@@ -169,6 +169,7 @@ class HypothesisAndTaxonomyTests(unittest.TestCase):
         proposal = (
             "---\r\n"
             "base: g2a  # archived stepping stone\r\n"
+            "evidence_refs: [triage.md:residual_profile]\r\n"
             "mechanism_tags: [cross_target_coupling, nonlinear_model_family]\r\n"
             "edit_scope:\r\n"
             "  - template_feature\r\n"
@@ -184,6 +185,7 @@ class HypothesisAndTaxonomyTests(unittest.TestCase):
         spec = parse_hypothesis(proposal)
         self.assertTrue(spec.has_frontmatter)
         self.assertEqual(spec.base, "g2a")
+        self.assertEqual(spec.evidence_refs, ("triage.md:residual_profile",))
         self.assertEqual(spec.mechanism_tags, ("cross_target_coupling", "nonlinear_model_family"))
         self.assertEqual(spec.edit_scope, ("template_feature", "template_model"))
         self.assertEqual(spec.expected_direction, {"overall": "+", "h1": "+", "h6": "+", "h24": "0"})

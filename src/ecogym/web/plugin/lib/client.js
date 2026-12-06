@@ -371,8 +371,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       catalog: "catalog", events: "events", stages: (task) => `tasks/${enc(task)}/stages`,
       evolutions: "evolutions", evolution: (id) => `evolutions/${enc(id)}`,
       evolutionAction: (id, action) => `evolutions/${enc(id)}/${action}`,
-      evolverSession: (id, generation, steps = true, stage = null) => {
-        const q = [steps ? "" : "steps=0", stage ? `stage=${enc(stage)}` : ""].filter(Boolean).join("&");
+      evolverSession: (id, generation, steps = true, stage = null, branch = null) => {
+        const q = [steps ? "" : "steps=0", stage ? `stage=${enc(stage)}` : "", branch ? `branch=${enc(branch)}` : ""].filter(Boolean).join("&");
         return `evolutions/${enc(id)}/evolver/${enc(generation)}${q ? `?${q}` : ""}`;
       },
       episodes: "episodes", episode: (id) => `episodes/${enc(id)}`, episodeTranscript: (id) => `episodes/${enc(id)}/transcript`,
@@ -905,13 +905,15 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     };
     const EP_STATUS = {
       running: ["运行中", "info", "ongoing"], finished: ["已完成", "success", "done"], timeout: ["到时结束", "success", "done"],
+      pruned: ["早剪跳过", "neutral", "done"],
       infra_failed: ["服务故障", "danger", "error"], interrupted: ["已中断", "warning", "warning"],
       error: ["出错", "danger", "error"], unfinished: ["未结束", "warning", "warning"],
     };
     const CAND_STATUS = {
       proposed: ["已提出", "neutral"], adopted: ["已采纳", "success"], passed: ["通过门槛", "success"],
       not_adopted: ["未采纳", "neutral"], invalid: ["未通过检查", "danger"], unchanged: ["没有改动", "neutral"],
-      duplicate: ["与以往版本相同", "warning"], rejected: ["被拒绝", "danger"], carried: ["上段胜出对照", "info"],
+      duplicate: ["与以往版本相同", "warning"], rejected: ["被拒绝", "danger"],
+      budget_capped: ["超出配额", "neutral"], carried: ["上段胜出对照", "info"],
     };
     const ROLE = { incumbent: "在任", candidate: "候选", holdout: "留出验证" };
     /** Which version an episode ran for its run (its ``context``): 在任, 候选 a, 留出验证. */
@@ -1267,15 +1269,20 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const done = rounds.filter((round) => round.generation > 0 && round.finished).length;
       const seen = new Set();
       const allEntries = [];
+      let prunedCount = 0;
       for (const round of rounds) {
         for (const stage of round.relay_stages || []) {
           for (const item of stage.episodes || []) {
+            if (item.reused) continue;
+            if (item.status === "pruned") { prunedCount += 1; continue; }
             if (item.episode && seen.has(item.episode)) continue;
             if (item.episode) seen.add(item.episode);
             allEntries.push(item);
           }
         }
         for (const item of round.episodes || []) {
+          if (item.reused) continue;
+          if (item.status === "pruned") { prunedCount += 1; continue; }
           if (item.episode && seen.has(item.episode)) continue;
           if (item.episode) seen.add(item.episode);
           allEntries.push(item);
@@ -1290,8 +1297,12 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const evSessions = rounds.flatMap((round) => {
         const earlier = round.earlier_evolvers || [];
         const relay = round.relay_evolvers || [];
+        const beam = round.beam_evolvers || [];
         if (relay.length) {
           return [...earlier, ...relay, ...(round.evolver && round.evolver.relay_stage == null ? [round.evolver] : [])];
+        }
+        if (beam.length) {
+          return [...earlier, ...beam, ...(round.evolver && round.evolver.beam_branch == null ? [round.evolver] : [])];
         }
         return [...earlier, round.evolver].filter(Boolean);
       });
@@ -1299,6 +1310,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         : [...allEntries, ...evSessions].reduce((sum, item) => sum + (item.tokens || 0), 0);
       const attempts = (spent?.episodes?.attempts ?? 0) + (spent?.verification?.attempts ?? 0);
       const fastText = fastCount ? `，另 ${fastCount} 次模板直评` : "";
+      const prunedText = prunedCount ? `，早剪跳过 ${prunedCount} 个` : "";
       const extra = attempts > agentEpisodes.length ? `，共启动 ${attempts} 次真实回合（含重试、中断和留出验证）` : "";
       const start = timeOf(view.started_at);
       const end = view.status === "running" ? Date.now() : timeOf(view.finished_at || view.updated_at);
@@ -1308,7 +1320,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         ? `用时 ${duration(activeSec)}${wallSec !== null && wallSec - activeSec >= 300 ? `（含中断挂起总跨度 ${duration(wallSec)}）` : ""}`
         : null;
       return [`第 ${done} / ${view.config?.generations ?? "?"} 代`, `采纳 ${(view.adoptions || []).length} 次`,
-        `${agentEpisodes.length} 个回合进入比较${failures ? `（${failures} 个故障或中断）` : ""}${fastText}${extra}`,
+        `${agentEpisodes.length} 个回合进入比较${failures ? `（${failures} 个故障或中断）` : ""}${prunedText}${fastText}${extra}`,
         used ? `${tokens(used)} token${spent ? "（全部尝试）" : ""}` : null,
         timeText].filter(Boolean);
     }
@@ -1415,15 +1427,38 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
 
     function filterRoundEpisodes(round, episodes) {
-      const since = timeOf(round?.started_at) ?? 0;
-      if (round?.plan) {
-        return (episodes || []).filter((item) => item.context?.round_plan === round.plan.id);
+      const list = episodes || [];
+      if (!round) return [];
+      const since = timeOf(round.started_at) ?? 0;
+      const afterStart = (item) => {
+        const started = timeOf(item.started_at);
+        return started === null || started >= since - 1000;
+      };
+      if (round.plan) {
+        return list.filter((item) => {
+          if (item.context?.relay_stage != null) return false;
+          if (item.context?.round_plan != null && round.plan.id) {
+            return item.context.round_plan === round.plan.id;
+          }
+          return afterStart(item);
+        });
       }
-      const activeStage = (round?.relay_stages || []).find((st) => !st.finished && st.plan_id);
+      const stages = round.relay_stages || [];
+      const activeStage = stages.find((st) => !st.finished && st.plan_id);
       if (activeStage) {
-        return (episodes || []).filter((item) => item.context?.round_plan === activeStage.plan_id);
+        return list.filter((item) => {
+          const epPlan = item.context?.round_plan;
+          const epStage = item.context?.relay_stage;
+          if (epPlan != null) {
+            if (epPlan !== activeStage.plan_id) return false;
+            if (epStage != null && Number(epStage) !== Number(activeStage.stage)) return false;
+            return true;
+          }
+          return epStage != null && Number(epStage) === Number(activeStage.stage);
+        });
       }
-      return (episodes || []).filter((item) => (timeOf(item.started_at) ?? 0) >= since - 1000);
+      if (stages.length > 0) return [];
+      return list.filter((item) => item.context?.relay_stage == null && afterStart(item));
     }
 
     function toRoundEntry(item) {
@@ -1434,6 +1469,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         role: item.context?.role,
         candidate: item.context?.candidate ?? null,
         replicate: item.context?.replicate ?? 0,
+        relay_stage: item.context?.relay_stage ?? null,
         status: item.status,
         score: item.score,
         score_status: item.score_status,
@@ -1453,7 +1489,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       // Fallback per-task incumbent score from earlier finished rounds of the same incumbent digest.
       const priorIncByTask = groupScoresByTask(
         (view.rounds || []).filter((other) => other !== round && other.finished).flatMap((other) => other.episodes || []),
-        (entry) => entry.role === "incumbent" && entry.harness === round.incumbent,
+        (entry) => !entry.fast_track && !entry.reused && entry.status !== "pruned" && entry.harness === round.incumbent,
       );
       const incByTask = groupScoresByTask(scored, (entry) => entry.role === "incumbent");
       const incMeanOf = (task) => {
@@ -1549,32 +1585,48 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     /** What runs now: the current generation's episodes (polled while the run is active), with its progress. */
     function LiveCard({ view, catalog, go, liveEpisodes, liveInfo }) {
       const round = (view.rounds || [])[(view.rounds || []).length - 1];
-      const mine = liveEpisodes || [];
+      const roundFinished = Boolean(round?.finished);
+      const mine = round && !roundFinished ? filterRoundEpisodes(round, liveEpisodes) : [];
+      const relayTotal = relayCount(view.config);
+      const activeStage = !roundFinished && !round?.plan && relayTotal > 1 ? (round?.relay_stages || []).find((st) => !st.finished && st.plan_id) : null;
       const resumed = timeOf(round?.resumed_at) ?? 0;
       const live = mine.filter((item) => item.status === "running" && (timeOf(item.started_at) ?? 0) >= resumed - 1000);
       // one slot per version, task and replicate: an episode tried again after a provider failure counts once, at its end
       const slot = (item) => [item.context?.role, item.context?.candidate, item.task_id, item.context?.replicate].join("|");
       const busy = new Set(live.map(slot));
-      const done = new Set(mine.filter((item) => round?.plan ? SCORED.includes(item.status) : item.status !== "running")
+      const inRelayReview = !roundFinished && Boolean(round?.generation) && relayTotal > 1 && !round?.plan && !activeStage;
+      const reviewing = inRelayReview || (!roundFinished && Boolean(round?.generation) && relayTotal <= 1 && (!round.evolver || round.evolver.rerun)); // no episodes until it ends
+      const runnable = Array.isArray(round?.plan?.candidates)
+        ? round.plan.candidates.length
+        : (round?.candidates || []).filter((candidate) => candidate.status === "proposed" || (candidate.digest && candidate.decision)).length;
+      const idle = !roundFinished && Boolean(round?.generation) && !reviewing && !activeStage && !runnable; // no candidate can run: the loop runs no episodes
+      const observedIncSlots = activeStage ? new Set(mine.filter((item) => item.context?.role === "incumbent").map((item) => item.task_id)).size : 0;
+      const plannedIncSlots = activeStage && Array.isArray(activeStage.incumbent_tasks) ? activeStage.incumbent_tasks.length : 0;
+      const incSlots = activeStage ? Math.max(plannedIncSlots, observedIncSlots) : 0;
+      const planReused = round?.incumbent_reused !== undefined ? Boolean(round.incumbent_reused) : Boolean(round?.plan?.incumbent_reused);
+      const hasLiveInc = mine.some((item) => item.context?.role === "incumbent"
+        && (!resumed || (timeOf(item.started_at) ?? 0) >= resumed - 1000));
+      const incReused = planReused && !hasLiveInc;
+      const incArm = incReused ? 0 : 1;
+      const done = new Set(mine.filter((item) => (!activeStage && incReused && item.context?.role === "incumbent"
+        ? false
+        : (round?.plan || activeStage) ? SCORED.includes(item.status) : item.status !== "running"))
         .map(slot).filter((key) => !busy.has(key))).size;
-      const relayTotal = relayCount(view.config);
-      const activeStage = !round?.plan && relayTotal > 1 ? (round?.relay_stages || []).find((st) => !st.finished && st.plan_id) : null;
-      const inRelayReview = Boolean(round?.generation) && relayTotal > 1 && !round?.plan && !activeStage;
-      const reviewing = inRelayReview || (Boolean(round?.generation) && relayTotal <= 1 && (!round.evolver || round.evolver.rerun)); // no episodes until it ends
-      const runnable = (round?.candidates || []).filter((candidate) => candidate.status === "proposed" || (candidate.digest && candidate.decision)).length;
-      const idle = Boolean(round?.generation) && !reviewing && !activeStage && !runnable; // no candidate can run: the loop runs no episodes
-      const incSlots = activeStage ? new Set(mine.filter((item) => item.context?.role === "incumbent").map((item) => item.task_id)).size : 0;
+      const plannedRepeats = round?.plan?.fast_track ? 1 : (view.config?.repeats || 1);
       const total = activeStage
         ? (activeStage.tasks || []).length * (activeStage.candidates || []).length + incSlots
-        : round && !reviewing && !idle ? (view.suite?.train || []).length * (view.config?.repeats || 1) * (1 + runnable) : 0;
+        : round && !roundFinished && !reviewing && !idle ? (view.suite?.train || []).length * plannedRepeats * (incArm + runnable) : 0;
       const scopeLabel = activeStage ? `接力阶段 ${activeStage.stage}/${relayTotal} ` : "这一代 ";
-      const quiet = reviewing ? "评审智能体正在读证据、写候选；它结束后回合才开始。" : idle ? "这一代没有可以运行的候选，不跑回合。" : "现在没有运行中的回合。";
+      const reuseNote = !activeStage && incReused ? "，已复用在任" : "";
+      const quiet = roundFinished ? "本代已完成，正在整理诊断并准备下一代。"
+        : reviewing ? "评审智能体正在读证据、写候选；它结束后回合才开始。"
+          : idle ? "这一代没有可以运行的候选，不跑回合。" : "现在没有运行中的回合。";
       const scoredDone = (liveInfo?.scored || []).slice().sort((a, b) => (timeOf(b.started_at) ?? 0) - (timeOf(a.started_at) ?? 0));
       return h(Card, { title: "正在进行", hint: phaseOf(view) },
         total ? h("div", { className: "eg-live" },
           h("div", { className: "eg-progress" }, h("i", { style: { width: `${Math.min(100, (done / total) * 100)}%` } })),
           h("span", null, `${scopeLabel}${Math.min(done, total)} / ${total} 个回合已结束${live.length ? `，${live.length} 个正在运行` : ""}`
-            + `（同时最多 ${view.config?.concurrency ?? "?"} 个）`)) : null,
+            + `${reuseNote}（同时最多 ${view.config?.concurrency ?? "?"} 个）`)) : null,
         live.length ? h(Table, { head: ["任务", "版本", "模型", ["已运行", "num"], "回合"] },
           live.map((item) => h("tr", { key: item.episode, className: "eg-click",
             onClick: () => go({ page: "episode", id: item.episode, back: { page: "evolution", id: view.run_id } }) },
@@ -1595,7 +1647,11 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const tasks = view.suite?.train || [];
       const table = new Map();
       const liveDigests = new Set();
+      const seenEps = new Set();
       const addEntry = (entry) => {
+        if (entry.reused || entry.status === "pruned") return;
+        if (entry.episode && seenEps.has(entry.episode)) return;
+        if (entry.episode) seenEps.add(entry.episode);
         if (!isNum(entry.score) || !SCORED.includes(entry.status) || !scoreUsable(entry)) return;
         if (!table.has(entry.harness)) table.set(entry.harness, new Map());
         const byTask = table.get(entry.harness);
@@ -1842,7 +1898,11 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
 
     /** Where a candidate's content came from, in words. */
     function baseText(view, candidate) {
-      const base = candidate.base;
+      const base = candidate.base?.digest
+        ? candidate.base
+        : (candidate.beam_parent && candidate.beam_parent !== candidate.parent
+          ? { digest: candidate.beam_parent, label: candidate.beam_parent_label || short(candidate.beam_parent) }
+          : null);
       if (!base?.digest) return "从在任版本出发";
       if (base.digest === view.seed?.digest) return `从起点版本出发（存档 ${base.label || "seed"}）`;
       for (const round of view.rounds || []) {
@@ -1890,9 +1950,11 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const externals = [];
       for (const round of rounds) {
         for (const candidate of round.candidates || []) {
-          const digest = candidate.base?.digest;
+          const digest = candidate.base?.digest
+            || (candidate.beam_parent && candidate.beam_parent !== round.incumbent ? candidate.beam_parent : null);
+          const label = candidate.base?.label || candidate.beam_parent_label || (digest ? short(digest) : "");
           if (digest && !own.has(digest) && digest !== view.seed?.digest && !externals.some((item) => item.digest === digest)) {
-            externals.push({ digest, label: candidate.base.label });
+            externals.push({ digest, label });
           }
         }
       }
@@ -1945,7 +2007,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
               + `[${signed(decision.interval?.[0], 3)}, ${signed(decision.interval?.[1], 3)}]：${reasonText(catalog, decision.reason)}` : ""].filter(Boolean).join("\n"),
             pick: () => onPick({ generation: round.generation, name: candidate.name }) });
           rows = Math.max(rows, row + 1);
-          const base = candidate.base?.digest;
+          const base = candidate.base?.digest
+            || (candidate.beam_parent && candidate.beam_parent !== round.incumbent ? candidate.beam_parent : null);
           if (!base) edges.push({ kind: "fork", from: `t${index}`, to: id });
           else if (own.has(base)) edges.push({ kind: "base", from: own.get(base), to: id });
           else if (base === view.seed?.digest) edges.push({ kind: "base", from: "t0", to: id });
@@ -2008,11 +2071,18 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
 
     function LineageCard({ view, catalog, onPick }) {
-      if (!(view.rounds || []).length) return null;
+      const rounds = lastAttempts(view);
+      if (!rounds.length) return null;
       const item = (icon, text) => h("span", { key: text }, icon, text);
       const kinds = new Set();
-      for (const round of view.rounds || []) {
-        for (const candidate of round.candidates || []) kinds.add(candidate.base?.digest ? "base" : "fork");
+      for (const round of rounds) {
+        for (const candidate of round.candidates || []) {
+          const hasBase = Boolean(
+            candidate.base?.digest
+            || (candidate.beam_parent && candidate.beam_parent !== round.incumbent),
+          );
+          kinds.add(hasBase ? "base" : "fork");
+        }
       }
       return h(Card, { title: "版本从哪里来", hint: "每一列是一代。最上面一行是在任版本（当前在用的版本）：一路平着连下去，表示一直没有换。下面是这一代评审改出的候选，连线指向它是在哪个版本上改的。候选被采纳时，有一条绿线连到下一代的在任版本。点一个版本，跳到「每一代」里那一代的过程。" },
         h("div", { className: "eg-graph" }, h(Lineage, { view, catalog, onPick })),
@@ -2062,7 +2132,18 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         for (const candidate of round.candidates) counts[candidate.status] = (counts[candidate.status] || 0) + 1;
         parts.push(Object.entries(counts).map(([status, count]) => `${count} 个${(CAND_STATUS[status] || [status])[0]}`).join("、"));
       }
-      parts.push(`${(round.episodes || []).length} 个回合`, round.evolver ? `评审 ${duration(round.evolver.seconds)}` : null);
+      const eps = round.episodes || [];
+      const reusedN = eps.filter((e) => e.reused).length;
+      const prunedN = eps.filter((e) => e.status === "pruned").length;
+      const ranN = eps.length - reusedN - prunedN;
+      const epNotes = [reusedN ? `复用在任 ${reusedN}` : null, prunedN ? `早剪 ${prunedN}` : null].filter(Boolean);
+      const epText = epNotes.length ? `${ranN} 个实跑回合（${epNotes.join("、")}）` : `${eps.length} 个回合`;
+      const frontierN = Array.isArray(round.frontier) ? round.frontier.length : 0;
+      parts.push(
+        epText,
+        frontierN > 1 ? `Top-${frontierN} 精英束` : null,
+        round.evolver ? `评审 ${duration(round.evolver.seconds)}` : null,
+      );
       if (tries > 1) parts.push(`跑了 ${tries} 次（前 ${tries - 1} 次被中断，不算数）`);
       return parts.filter(Boolean).join(" · ");
     }
@@ -2112,7 +2193,13 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           const ranking = st.ranking || [];
           const episodes = (st.episodes || []).filter((entry) => entry.episode);
           const carriedNames = new Set((st.candidates || []).filter((c) => c.carried_leader).map((c) => c.name));
-          const hasStageSession = Boolean(st.evolver?.trajectory?.dir);
+          const recordedBranch = (!st.evolver?.trajectory?.dir && Array.isArray(st.beam_evolvers))
+            ? [...st.beam_evolvers].reverse().find((item) => item?.trajectory?.dir)
+            : null;
+          const hasStageSession = Boolean(st.evolver?.trajectory?.dir || recordedBranch);
+          const stageSessionId = recordedBranch?.beam_branch != null
+            ? `${view.run_id}|${round.generation}|${st.stage}|${recordedBranch.beam_branch}`
+            : `${view.run_id}|${round.generation}|${st.stage}`;
           const startLabel = st.starting?.label && st.starting.label !== "incumbent"
             ? `上段胜出 ${st.starting.label} (${short(st.starting.digest)})`
             : `在任 ${short(round.incumbent)}`;
@@ -2126,7 +2213,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 : h(Tag, { tone: "info" }, st.plan_id ? "小批快筛进行中" : "评审编写候选中"),
               st.fast_track ? h(Tag, { tone: "info" }, "快速通道") : null,
               hasStageSession ? h("span", { style: { marginLeft: "auto" } },
-                h(Link, { onClick: () => go({ page: "evolver", id: `${view.run_id}|${round.generation}|${st.stage}`, back }) },
+                h(Link, { onClick: () => go({ page: "evolver", id: stageSessionId, back }) },
                   "看本阶段评审 →")) : null),
             h("div", { className: "eg-faint", style: { marginTop: "4px" } },
               `出发版本：${startLabel}${st.evolver?.model ? ` · 评审模型：${st.evolver.model}` : ""} · 抽样任务（${tasks.length}）：${tasks.map((task) => taskName(catalog, task)).join("、") || "–"}`),
@@ -2184,13 +2271,21 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
 
     function EvolverStep({ view, round, go, back }) {
-      const evolver = round.evolver;
+      const beamList = Array.isArray(round.beam_evolvers) && round.beam_evolvers.length > 1 ? round.beam_evolvers : null;
+      const defaultBranch = beamList ? Number(beamList[beamList.length - 1]?.beam_branch || beamList.length) : null;
+      const [selectedBranch, setSelectedBranch] = useState(defaultBranch);
+      const activeBranch = beamList
+        ? (beamList.some((item) => Number(item.beam_branch) === Number(selectedBranch)) ? Number(selectedBranch) : defaultBranch)
+        : null;
+      const evolver = beamList
+        ? (beamList.find((item) => Number(item.beam_branch) === activeBranch) || round.evolver)
+        : round.evolver;
       const recorded = Boolean(evolver?.trajectory?.dir);
-      const { data: session, error } = useResource(recorded ? Api.evolverSession(view.run_id, round.generation, false) : null);
+      const { data: session, error } = useResource(recorded ? Api.evolverSession(view.run_id, round.generation, false, null, activeBranch) : null);
       if (!evolver) {
         return hint(view.active && !round.finished ? "评审智能体正在阅读证据、编写候选…" : "这一代没有评审记录。");
       }
-      const page = () => go({ page: "evolver", id: `${view.run_id}|${round.generation}`, back });
+      const page = () => go({ page: "evolver", id: activeBranch ? `${view.run_id}|${round.generation}||${activeBranch}` : `${view.run_id}|${round.generation}`, back });
       const trouble = sessionTrouble(evolver);
       const first = (round.earlier_evolvers || []).find((item) => item.rerun);
       const redone = first && !evolver.rerun ? hint(first.status === "error"
@@ -2202,6 +2297,18 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const researched = research?.discovery?.session?.seconds; // part of the session time shown above
       const external = round.public_references;
       return h(Fragment, null,
+        beamList ? h("div", { className: "eg-chip-row", style: { marginBottom: 8 } },
+          beamList.map((item) => {
+            const b = Number(item.beam_branch || 0);
+            const active = b === activeBranch;
+            return h("button", {
+              key: b,
+              type: "button",
+              className: `eg-chip${active ? " eg-chip-active" : ""}`,
+              style: active ? { fontWeight: 600, borderColor: "var(--dsw-alias-border-focus, currentColor)" } : undefined,
+              onClick: () => setSelectedBranch(b),
+            }, `束分支 ${b}${item.beam_parent ? ` (${short(item.beam_parent)})` : ""}`);
+          })) : null,
         h("div", { className: "eg-story-sub" }, [evolver.status === "finished" ? null : SESSION_STATUS[evolver.status]?.[0] || evolver.status,
           evolver.model || null, duration(evolver.seconds), evolver.tokens ? `${tokens(evolver.tokens)} token` : null, `${evolver.llm_calls ?? "–"} 次模型调用`,
           session?.turns ? `${session.turns} 步` : null, evolver.continuations ? `含 ${evolver.continuations} 段续跑` : null].filter(Boolean).join(" · "),
@@ -2229,7 +2336,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     const READ_GROUPS = { brief: "说明", guide: "说明", evidence: "证据", summary: "回合摘要", transcript: "回合会话记录", program: "回合的程序",
       episode: "回合", archive: "存档版本", incumbent: "在任版本", candidate: "候选", proposal: "提案", other: "其他" };
     const EVIDENCE_FILES = { "triage.md": "病灶分诊与效率归因", "overview.md": "证据总览", "archive.md": "以往候选",
-      "lessons.md": "内循环笔记", "contrasts.md": "回合对照", "prior_runs.md": "以往运行", "expert.md": "专家意见" };
+      "data_atlas.md": "全域数据图谱", "experience_bank.md": "经验库", "attribution_ledger.md": "四维归因账本",
+      "trial_journal.md": "试验日志", "lineage_chain.md": "演化谱系", "innovations.md": "踏脚石池",
+      "crossover_brief.md": "交叉简报", "lessons.md": "内循环笔记", "contrasts.md": "回合对照",
+      "prior_runs.md": "以往运行", "expert.md": "专家意见" };
     const whereText = (where) => (where[0] ? `线程 ${where[0] + 1} 第 ${where[1]} 步` : `第 ${where[1]} 步`);
 
     function readText(item) {
@@ -2280,7 +2390,11 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
 
     function CandidateStory({ view, index, candidate, catalog, focused }) {
-      const base = candidate.base?.digest ? candidate.base : null;
+      const base = candidate.base?.digest
+        ? candidate.base
+        : (candidate.beam_parent && candidate.beam_parent !== candidate.parent
+          ? { digest: candidate.beam_parent, label: candidate.beam_parent_label || short(candidate.beam_parent) }
+          : null);
       const [against, setAgainst] = useState(base ? "base" : "incumbent");
       const fromBase = against === "base" && base && candidate.digest;
       const { data: baseDiff, error } = useResource(fromBase ? Api.harnessDiff(base.digest, candidate.digest) : null);
@@ -2288,9 +2402,15 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       return h("div", { id: `eg-cand-${index}-${candidate.name}`, className: "eg-cand", "data-adopted": String(candidate.status === "adopted"),
         "data-focus": String(Boolean(focused)) },
       h("div", { className: "eg-cand-head" }, h("b", null, `候选 ${candidate.name}`), h(StatusTag, { map: CAND_STATUS, keyName: candidate.status }),
+        candidate.beam_branch != null ? h(Tag, { tone: "info" }, `束分支 ${candidate.beam_branch}${candidate.beam_parent_label ? ` · ${candidate.beam_parent_label}` : ""}`) : null,
         candidate.relay_origin ? h(Tag, { tone: "info" }, `来自接力阶段 ${candidate.relay_origin.stage} · ${candidate.relay_origin.label}（小批 ${signed(candidate.relay_origin.mean_delta, 3)}）`) : null,
         h(Mono, { title: candidate.digest }, short(candidate.digest)), h("span", { className: "eg-faint" }, baseText(view, candidate))),
       candidate.summary ? h("div", { className: "eg-cand-summary" }, candidate.summary) : null,
+      (candidate.hypothesis?.evidence_refs?.length || candidate.hypothesis?.mechanism_tags?.length)
+        ? h("div", { className: "eg-chips", style: { marginTop: "6px" } },
+          ...(candidate.hypothesis?.evidence_refs || []).map((ref) => h("span", { key: `ev:${ref}`, className: "eg-chip", title: "修改依据（evidence_refs）" }, `依据: ${ref}`)),
+          ...(candidate.hypothesis?.mechanism_tags || []).map((tag) => h("span", { key: `mech:${tag}`, className: "eg-chip", title: "改动机制标签（mechanism_tags）" }, tag)))
+        : null,
       h("div", { className: "eg-label" }, base ? h(Fragment, null, "改了什么　",
         h("span", { className: "eg-switch" }, [["base", `相对出发的版本 ${base.label || short(base.digest)}`], ["incumbent", "相对在任版本（比较的对象）"]]
           .map(([key, text]) => h("button", { key, type: "button", "aria-pressed": String(against === key), onClick: () => setAgainst(key) }, text))))
@@ -2309,8 +2429,14 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       h(CheckView, { candidate, catalog }));
     }
 
-    /** A proposal with content, not only the headings of the skeleton the host puts in proposals/. */
-    const written = (text) => String(text || "").split("\n").some((line) => line.trim() && !line.trim().startsWith("#"));
+    /** A proposal with content, not only YAML frontmatter or the headings of the skeleton the host puts in proposals/. */
+    const written = (text) => {
+      const stripped = String(text || "").replace(
+        /^\ufeff?\s*(?:```(?:ya?ml)?\s*\r?\n)?---\s*\r?\n[\s\S]*?\r?\n---\s*(?:\r?\n```[ \t]*)?(?:\r?\n|$)/i,
+        "",
+      );
+      return stripped.split("\n").some((line) => line.trim() && !line.trim().startsWith("#"));
+    };
 
     /** The host's own check of a candidate after the session: problems, warnings, the template's local scores. */
     function CheckView({ candidate, catalog }) {
@@ -2380,11 +2506,14 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         return h("button", { key: entry.episode || `${entry.task}-${entry.replicate}-${entry.generation ?? ""}`, type: "button", className: "eg-score",
           "data-live": running ? "true" : undefined,
           disabled: !entry.episode || entry.fast_track, style: { background: ok && isNum(base) ? mix(entry.score - base, 0.03) : undefined, opacity: faded ? 0.5 : undefined },
-          title: `${entry.fast_track ? "模板直评（快速通道）：这个版本的模板在隐藏期上评了一次，没有智能体回合" : entry.episode || "回合没能开始"}${faded ? `：第 ${entry.generation} 代的在任回合，比较时一并计入` : ""}\n`
+          title: `${entry.fast_track ? "模板直评（快速通道）：这个版本的模板在隐藏期上评了一次，没有智能体回合"
+            : entry.status === "pruned" ? "早剪跳过：第 0 重复显著落后于在任版本，跳过后续重复"
+              : entry.episode || "回合没能开始"}${faded ? `：第 ${entry.generation} 代的在任回合，比较时一并计入`
+            : entry.reused && entry.reused_from_generation != null ? `（复用自第 ${entry.reused_from_generation} 代）` : ""}\n`
             + `${EP_STATUS[entry.status]?.[0] || entry.status}${!scoreUsable(entry) ? ` · 裁判 ${entry.score_status}（未经复判确认）` : ""} · ${tokens(entry.tokens)} token · ${duration(entry.seconds)}`
             + `${entry.error ? `\n${String(entry.error).slice(0, 300)}` : ""}`,
           onClick: () => go({ page: "episode", id: entry.episode, back }) },
-        ok ? signed(entry.score, 3) : running ? "运行中" : h("span", { className: "eg-bad" }, statusText));
+        ok ? signed(entry.score, 3) : running ? "运行中" : h("span", { className: entry.status === "pruned" ? "eg-faint" : "eg-bad" }, statusText));
       };
       const pooled = earlier.length ? Math.round((earlier.length + entries.filter((entry) => entry.role === "incumbent").length) / Math.max(1, tasks.length)) : 0;
       const fast = entries.some((entry) => entry.fast_track);
@@ -2503,7 +2632,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       if (!round.finished) return round.generation ? null : hint(view.active ? "这一代还在进行。" : unfinishedText(view));
       if (round.generation === 0) {
         return h("p", null, `起点版本 ${short(round.incumbent)} 在各训练任务上的均分 ${signed(versionMean(round, round.incumbent), 3)}。`
-          + (round.plan ? "之后每一代只用同代在任和候选回合做采纳比较。" : "这些回合纳入了历史比较的在任池。"));
+          + "之后每一代在同测量条件下比较候选与在任版本。");
       }
       if (round.adopted) {
         const check = checkText(round.sealed_check);
@@ -3064,9 +3193,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         }
       }
 
-      const usableEps = allEpisodes.filter((e) => e.usable);
-      const agentEps = allEpisodes.filter((e) => !e.fast_track);
-      const fastEps = allEpisodes.filter((e) => e.fast_track);
+      const uniqueEps = allEpisodes.filter((e) => !e.reused && e.status !== "pruned");
+      const usableEps = uniqueEps.filter((e) => e.usable);
+      const agentEps = uniqueEps.filter((e) => !e.fast_track);
+      const fastEps = uniqueEps.filter((e) => e.fast_track);
       const timeoutCount = agentEps.filter((e) => e.status === "timeout").length;
       const judgeTimeoutEps = agentEps.filter((e) => e.judgeTimeout);
       const judgeTimeoutCount = judgeTimeoutEps.length;
@@ -4542,24 +4672,27 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           ["提交选择", ({ "walk_forward/1": "双折因果前滚检验", "best_local/1": "保留最高分合格提交", "rolling_blocks/1": "要求多窗口一致" })[config.local_selection] || "使用最后一次合格提交"],
           ["并发 / 重试", `${config.concurrency} / ${config.retries}`],
           ["LLM 超时（秒）", (() => {
-            const to = config.timeouts;
-            if (!to || typeof to !== "object") return "历史默认（未记录）";
+            const to = config.timeouts || {};
             return `首字节 ${to.upstream_timeout ?? 180} / 流静音 ${to.stream_timeout ?? 180} / 非流 ${to.call_timeout ?? 300} / 流上限 ${to.stream_call_timeout ?? 1200} / 收尾宽限 ${to.wrap_up_grace ?? 180} / 卡顿补偿 ${to.stall_compensation_seconds ?? 900}`;
           })()],
           ["程序评分时限（秒）", (() => {
-            const lm = config.limits;
-            if (!lm || typeof lm !== "object") return "历史默认（未记录）";
+            const lm = config.limits || {};
             return `fit ${lm.fit_seconds ?? 600} / forecast ${lm.forecast_seconds ?? 60} / 总计 ${lm.total_seconds ?? 1800}`;
           })()],
           ["模型服务故障时", `${!isNum(config.outage_minutes) ? "–" : config.outage_minutes > 0 ? `最多等 ${config.outage_minutes} 分钟` : "不等"}`
             + `${config.auto_resume ? "；停下后后端自动继续" : ""}`],
           ["采纳后自动复核", config.check_adoptions ? "每次采纳后在训练任务的封存时期 validation 上复核" : "不复核（可以在「概览」的独立验证里补做）"],
           ["快速通道 / 早停剪枝", `${fastText}；${config.early_prune ? "第 0 重复后劣势剪枝" : "跑满全部重复"}`],
+          ["Top-K 束进化 / 在任复用", (() => {
+            const beamW = Number(config.beam_width || 1);
+            const elites = Array.isArray(view.frontier) && view.frontier.length > 1
+              ? `（当前活跃：${view.frontier.map((f) => `${f.label || short(f.digest)}${isNum(f.score) ? ` ${signed(f.score, 3)}` : ""}`).join("、")}）`
+              : "";
+            return `${beamW > 1 ? `Top-${beamW} 固定宽度精英束${elites}` : "单主干（K=1）"}；${config.reuse_incumbent ? "4 代内复用已核验在任回合" : "每代重跑在任对照"}`;
+          })()],
           ["运行独立性", config.use_prior_runs
             ? "跨运行参考以往候选、存档与评审笔记"
-            : config.use_prior_runs === false
-              ? "完全独立（不读取以往运行记录与存档）"
-              : "历史默认（跨运行参考以往候选与笔记）"],
+            : "完全独立（不读取以往运行记录与存档）"],
           ["代内小批接力", relayText],
           ["采纳门槛", gateText(view.gates)],
           ["训练任务", (view.suite?.train || []).map((task) => taskShort(catalog, task)).join("、")],
@@ -4620,7 +4753,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
 
     function NewEvolutionForm({ go, catalog }) {
-      const SAVED_SCHEMA = 5;
+      const SAVED_SCHEMA = 6;
       const suites = catalog?.suites || [];
       const defaults = catalog?.evolve_defaults || {};
       const routes = useModelRoutes(catalog);
@@ -4634,25 +4767,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             saved = {};
           }
         }
-        const savedVersion = Number(saved._schema || 0);
-        if (savedVersion < SAVED_SCHEMA) {
-          saved = { ...saved };
-          if (savedVersion < 3) {
-            if (saved.harness === "latest") delete saved.harness;
-            delete saved.use_prior_runs;
-            if (saved.local_selection === "single_window/1" || saved.local_selection === "best_local/1") {
-              delete saved.local_selection;
-            }
-          }
-          if (savedVersion < 4) {
-            if (Number(saved.minutes) > 0 && Number(saved.minutes) <= 15) delete saved.minutes;
-            if (Number(saved.evolver_minutes) > 0 && Number(saved.evolver_minutes) <= 25) delete saved.evolver_minutes;
-            if (Number(saved.tokens) > 0 && Number(saved.tokens) <= 3000000) delete saved.tokens;
-            if (Number(saved.evolver_tokens) > 0 && Number(saved.evolver_tokens) <= 4000000) delete saved.evolver_tokens;
-          }
-          if (savedVersion < 5) {
-            if (Number(saved.concurrency) > 16) delete saved.concurrency;
-          }
+        if (Number(saved._schema || 0) !== SAVED_SCHEMA) {
+          saved = {};
         }
         const chosen = suites.find((item) => item.id === saved.suite) || recommended;
         const fieldKeys = [...new Set([...Object.keys(defaults), "evolver_models"])];
@@ -4693,7 +4809,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const suite = suites.find((item) => item.id === values.suite);
       const runnable = routes.filter((item) => item.runnable).length;
       const fallback = catalog?.models?.dsh_default;
-      const modelsHint = `可选 DSH 设置里的全部提供方（${catalog?.models?.settings || "~/.dsh/settings.yaml"}），共 ${runnable} 个可用。`
+      const modelsHint = `可选 DSH 设置里的全部提供方（${catalog?.models?.settings || "~/.dsh/profiles/web/cordis.patch.yml"}），共 ${runnable} 个可用。`
         + "模型调用经 ecogym 的本机网关转发：真实密钥留在本机，沙箱里只有一次性令牌，每次调用都记入轨迹。"
         + (fallback ? ` DSH 自己的默认模型是 ${fallback.provider}/${fallback.model}。` : "");
       const n = suite?.train?.length || 0;
@@ -4767,11 +4883,16 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 : `当前任务组仅有 ${n} 个训练任务，即使每代 1 个终审候选，符号秩门槛仍要求「${n}/${n} 全部更好」（c = 0），单个任务的随机波动就会挡下高分候选。`,
             }
             : null;
+      const beamW = Math.max(1, Math.min(4, Math.trunc(Number(values.beam_width) || 1)));
+      const reuseInc = values.reuse_incumbent === true || values.reuse_incumbent === "true";
+      const finalArms = reuseInc ? finalK : (finalK + 1);
       const relayEpsPerGen = rs > 1 ? rs * rb * rc : 0;
-      const episodes = n * r + g * (n * r * (finalK + 1) + relayEpsPerGen);
-      const evolverSessions = g * rs;
+      const episodes = n * r + g * (n * r * finalArms + relayEpsPerGen);
+      const branchSlotCap = rs > 1 ? rc : k;
+      const activeBranches = beamW > 1 && branchSlotCap >= 2 ? Math.min(beamW, branchSlotCap) : 1;
+      const evolverSessions = activeBranches > 1 ? rs + Math.max(0, g - 1) * rs * activeBranches : g * rs;
       const relayHoursPerGen = rs > 1 ? (rs * Math.ceil((rb * rc) / c) * m) / 60 : 0;
-      const hours = (Math.ceil((n * r) / c) * m + g * ((Number(values.evolver_minutes) || 0) + Math.ceil((n * r * (finalK + 1)) / c) * m)) / 60 + g * relayHoursPerGen;
+      const hours = (Math.ceil((n * r) / c) * m + g * ((Number(values.evolver_minutes) || 0) + Math.ceil((n * r * finalArms) / c) * m)) / 60 + g * relayHoursPerGen;
       const budget = episodes * (Number(values.tokens) || 0) + g * (Number(values.evolver_tokens) || 0);
       const field = (key, label, attrs = {}, note = "") => h("label", { className: "eg-field", key },
         h("span", null, label), h("input", { className: "eg-input", value: values[key] ?? "", onChange: set(key), ...attrs }),
@@ -4812,7 +4933,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const checked = (key) => values[key] === true || values[key] === "true";
       const check = (key, label) => h("label", { className: "eg-check", key },
         h("input", { type: "checkbox", checked: checked(key), onChange: (event) => setValues((old) => ({ ...old, [key]: event.target.checked })) }), label);
-      const estimate = `最多 ${episodes} 个回合${rs > 1 ? `（含每代 ${rs} 阶段接力快筛 ${relayEpsPerGen} 回合${finalK < k ? `，终审自动上限 ${finalK} 候选` : ""}）` : ""}和 ${evolverSessions} 次评审会话，约 ${hours.toFixed(1)} 小时，计费 token 上限约 ${(budget / 1e6).toFixed(0)}M。`;
+      const estimate = `最多 ${episodes} 个回合（每代固定 ≤ ${n * r * finalArms + relayEpsPerGen} 回合${reuseInc ? "，已复用在任" : ""}${beamW > 1 ? `，Top-${beamW} 束宽` : ""}${rs > 1 ? `，含 ${rs} 阶段接力 ${relayEpsPerGen} 回合${finalK < k ? `、终审上限 ${finalK} 候选` : ""}` : ""}）和 ${evolverSessions} 次评审轮次，约 ${hours.toFixed(1)} 小时，计费 token 上限约 ${(budget / 1e6).toFixed(0)}M。`;
       const harnessHint = String(values.harness || "").trim() === "latest"
         ? "⚠ 当前填为 latest（将继承以往运行的最新采纳版本，非独立实验）；常规独立实验建议保持默认 seed"
         : "seed（默认：每次独立从最原始自带版本开始进化）；如需续跑也可填 latest 或以往采纳版本的摘要前缀";
@@ -4836,10 +4957,17 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             field("candidates", "每代终审候选数", { type: "number", min: 1, max: 6, step: 1 }, "进入全量门控的候选数；多个候选时门槛按 Bonferroni 加严"),
             field("minutes", "每个回合的分钟数", { type: "number", min: 1, step: 5 }, "按机器醒着的工作时间计；上限而非死等，上游卡顿/排队会自动顺延补偿"),
             field("evolver_minutes", "每代评审分钟数", { type: "number", min: 1, step: 5 }, "读证据、批量试模板与生成候选的预算（快模型可提前结束）"),
+            h("label", { className: "eg-field" }, h("span", null, "Top-K 束进化宽度（K）"),
+              h("select", { className: "eg-input", value: String(values.beam_width ?? 1), onChange: set("beam_width") },
+                h("option", { value: "1" }, "关闭（K = 1，单主干）"),
+                h("option", { value: "2" }, "Top-2 精英束（推荐：每代保留最好 2 个各自独立进化）"),
+                h("option", { value: "3" }, "Top-3 精英束（3 路并行谱系）"),
+                h("option", { value: "4" }, "Top-4 精英束（上限 4 路）")),
+              h("small", null, "每代从「旧精英 ∪ 新候选」中只保留最好的 Top-K 个互异版本，并把固定候选数分配给这 K 个父代独立进化，绝不无限膨胀。")),
             h("label", { className: "eg-field" }, h("span", null, "代内小批接力进化"),
               h("select", { className: "eg-input", value: String(values.relay_stages ?? 1), onChange: set("relay_stages") },
                 h("option", { value: "1" }, "关闭（单段全量）"),
-                h("option", { value: "2" }, "2 阶段接力（推荐：互补子集快筛 → 优胜接力 → 全量终审）"),
+                h("option", { value: "2" }, "2 阶段接力（互补子集快筛 → 优胜接力 → 全量终审）"),
                 h("option", { value: "3" }, "3 阶段接力（更密迭代：3 轮小批接力 → 全量终审）")),
               h("small", null, rsWanted > rs
                 ? `每阶段的评审至少要 15 分钟：每代评审 ${Number(values.evolver_minutes) || 0} 分钟时按 ${rs > 1 ? `${rs} 阶段` : "单段全量"}运行（请调大每代评审分钟数）`
@@ -4865,6 +4993,24 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                   };
                 }),
               }, "改用推荐：终审 1 候选 + 2 阶段接力")) : null) : null,
+          h("div", { className: "eg-field", style: { marginTop: "14px" } }, h("span", null, "高效模式一键预设"),
+            h("div", { className: "eg-actions" },
+              h(Button, {
+                variant: beamW === 2 && reuseInc && rs === 1 && k === 2 ? "primary" : "outline",
+                onClick: () => {
+                  setValues((old) => ({
+                    ...old,
+                    candidates: "2",
+                    beam_width: "2",
+                    relay_stages: "1",
+                    early_prune: true,
+                    reuse_incumbent: true,
+                    auto_fast_track: true,
+                  }));
+                  toast("已设为高效 Top-2 束进化：每代固定 2 候选分属 2 精英父代 + 复用在任 + 首轮早停剪枝", "success");
+                },
+              }, "高效 Top-2 束进化（固定回合预算，不膨胀）")),
+            h("small", null, "相比 2 阶段接力（每代 84–116 回合），该模式每代严格封顶于 2×任务×重复（8 任务×2 重复 = 32 回合），搭配早停剪枝与自动快速通道大幅提速。")),
           h("div", { className: "eg-field", style: { marginTop: "14px" } }, h("span", null, "时间预算预设（回合 / 评审）"),
             h("div", { className: "eg-actions" }, TIME_PRESETS.map(([epMin, evMin, name, note]) => h(Button, {
               key: `${epMin}-${evMin}`,
@@ -4946,6 +5092,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             check("template_fast_track", "快速通道：当候选仅改动 template/ 时，直接在隐藏期确定性比较模板，免跑昂贵的智能体回合"),
             check("auto_fast_track", "自动快速通道：上一代 85% 以上的回合保留了起始模板、候选又只改模板时，这一代直接比较模板（最后一代仍跑智能体）"),
             check("early_prune", "第 0 重复后早停剪枝：每任务多重复时，若候选在首轮过半任务上显著劣于在任版本则跳过后续重复"),
+            check("reuse_incumbent", "复用近期在任回合：4 代内且测量环境/专家提示不变时，直接复用已核验的在任版本回合，免除每代重复跑在任基线"),
             check("use_prior_runs", "跨运行参考历史经验：把以往同任务运行的候选、存档与评审笔记放进证据（默认关闭，保持每次进化完全独立）")))),
         h(Card, null, h(Details, { summary: "超时与容错参数：LLM 流式/首字节超时、收尾宽限与程序 fit/forecast 时限（单位：秒，启动时可调）" },
           h("div", { className: "eg-form", style: { marginTop: "10px" } },
@@ -5319,8 +5466,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
 
     function EvolverPage({ id, go, catalog, back }) {
-      const [run = "", generation = "", stage = ""] = String(id || "").split("|");
-      const { data, error } = useResource(Api.evolverSession(run, generation, true, stage || null));
+      const [run = "", generation = "", stage = "", branch = ""] = String(id || "").split("|");
+      const { data, error } = useResource(Api.evolverSession(run, generation, true, stage || null, branch || null));
       const [flash, setFlash] = useState(null);
       useEffect(() => {
         if (!flash) return undefined;
@@ -5340,9 +5487,24 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const calls = session.activity?.tool_calls || {};
       const used = Object.values(calls).reduce((sum, count) => sum + count, 0);
       const stageLabel = stage ? ` · 接力阶段 ${stage}${data.total_stages ? `/${data.total_stages}` : ""}` : "";
+      const branchNum = branch ? Number(branch) : data.beam_branch;
+      const branchLabel = branchNum ? ` · 束分支 ${branchNum}` : "";
+      const beamBranches = Array.isArray(data.beam_branches) && data.beam_branches.length > 1 ? data.beam_branches : null;
       return h(Fragment, null, returning,
         h("div", { className: "eg-head" }, h("div", { className: "eg-head-main" },
-          h("div", { className: "eg-title-line" }, h("h1", null, `第 ${data.generation} 代${stageLabel}的评审会话`), h(StatusTag, { map: SESSION_STATUS, keyName: session.status })),
+          h("div", { className: "eg-title-line" }, h("h1", null, `第 ${data.generation} 代${stageLabel}${branchLabel}的评审会话`), h(StatusTag, { map: SESSION_STATUS, keyName: session.status })),
+          beamBranches ? h("div", { className: "eg-chip-row", style: { marginTop: 6, marginBottom: 6 } },
+            beamBranches.map((item) => {
+              const b = Number(item.branch || 0);
+              const active = b === Number(branchNum || 0);
+              return h("button", {
+                key: b,
+                type: "button",
+                className: `eg-chip${active ? " eg-chip-active" : ""}`,
+                style: active ? { fontWeight: 600, borderColor: "var(--dsw-alias-border-focus, currentColor)" } : undefined,
+                onClick: () => go({ page: "evolver", id: `${run}|${generation}|${stage}|${b}`, back }),
+              }, `束分支 ${b}${item.parent ? ` (${short(item.parent)})` : ""}`);
+            })) : null,
           h("p", null, "评审智能体在自己的工作区里读证据、在候选目录里改 Harness，用宿主的工具检查。下面依次是它看过的材料、关键动作、产出的候选、最后的总结和完整的每一步。"),
           h("div", { className: "eg-meta" },
             h("span", null, h("b", null, "运行"), h(Link, { onClick: () => go(toRun) }, data.run_id)),
@@ -5363,10 +5525,21 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h(Actions, { items: data.timeline, onStep: jump, catalog })),
         h(Card, { title: "产出的候选", hint: "会话结束后宿主再检查一遍；回合、比较和结果在运行页这一代的过程里。",
           actions: h(Button, { onClick: () => go(toRun) }, "看这一代的比较和结果") },
-        (data.candidates || []).length ? data.candidates.map((candidate) => h("div", { key: candidate.name, className: "eg-note" },
-          h("b", null, `候选 ${candidate.name}`), " ", h(StatusTag, { map: CAND_STATUS, keyName: candidate.status }), " ", h(Mono, null, short(candidate.digest)),
-          h("span", { className: "eg-faint" }, candidate.base?.label ? ` · 从存档 ${candidate.base.label} 出发` : " · 从在任版本出发"),
-          candidate.summary ? h("div", null, candidate.summary) : null)) : hint("没有候选。")),
+        (data.candidates || []).length ? data.candidates.map((candidate) => {
+          const originText = candidate.base?.label
+            ? ` · 从存档 ${candidate.base.label} 出发`
+            : (candidate.beam_parent && candidate.beam_parent !== data.incumbent
+              ? ` · 从束起点 ${candidate.beam_parent_label || short(candidate.beam_parent)} 出发`
+              : " · 从在任版本出发");
+          const evRefs = candidate.hypothesis?.evidence_refs || [];
+          return h("div", { key: candidate.name, className: "eg-note" },
+            h("b", null, `候选 ${candidate.name}`), " ", h(StatusTag, { map: CAND_STATUS, keyName: candidate.status }),
+            candidate.beam_branch != null ? h(Fragment, null, " ", h(Tag, { tone: "info" }, `束分支 ${candidate.beam_branch}`)) : null,
+            " ", h(Mono, null, short(candidate.digest)),
+            h("span", { className: "eg-faint" }, originText),
+            evRefs.length ? h("div", { className: "eg-faint" }, `修改依据：${evRefs.join("、")}`) : null,
+            candidate.summary ? h("div", null, candidate.summary) : null);
+        }) : hint("没有候选。")),
         data.final_text ? h(Card, { title: "评审的总结（会话最后的回复）" }, h(Markdown, { text: data.final_text })) : null,
         (data.notes || []).length ? h(Card, { title: "记下的笔记", hint: "以后各代的评审在证据里会读到。" },
           data.notes.map((note, index) => h("div", { key: index, className: "eg-note" }, h("span", { className: "eg-chip" }, NOTE_KIND[note.kind] || note.kind), " ", note.text))) : null,

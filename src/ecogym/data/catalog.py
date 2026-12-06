@@ -50,7 +50,12 @@ def data_root() -> Path:
 
 
 def dataset_dir(spec: DatasetSpec, root: Path | None = None) -> Path:
-    return (root or data_root()) / spec.path
+    primary = (root or data_root()) / spec.path
+    if primary.is_dir():
+        return primary
+    if root is None and spec.bundled_dir is not None and spec.bundled_dir.is_dir():
+        return spec.bundled_dir
+    return primary
 
 
 def cache_dir() -> Path:

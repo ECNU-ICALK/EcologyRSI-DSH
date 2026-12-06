@@ -229,12 +229,29 @@ def load_csv_tables(spec: DatasetSpec, root: Path) -> Frame:
     return Frame.build(spec.id, spec.step, episodes, specs)
 
 
+SourceFiles = Callable[[DatasetSpec, Path], list[Path]]
 LOADERS: dict[str, Loader] = {"csv_tables": load_csv_tables}
+SOURCE_FILES: dict[str, SourceFiles] = {}
+
+
+def register_loader(name: str, loader: Loader, *, files: SourceFiles | None = None) -> Loader:
+    """Register a dataset loader (and optional source-file lister for cache keys)."""
+
+    existing = LOADERS.get(name)
+    if existing is not None and existing is not loader:
+        raise ValueError(f"loader {name} is already registered")
+    LOADERS[name] = loader
+    if files is not None:
+        SOURCE_FILES[name] = files
+    return loader
 
 
 def source_files(spec: DatasetSpec, root: Path) -> list[Path]:
     """Every file a load would read, for cache keys."""
 
+    custom = SOURCE_FILES.get(spec.loader)
+    if custom is not None:
+        return sorted(set(custom(spec, root)))
     files = []
     for directory in sorted(path.parent for path in root.glob(spec.episodes)):
         for table in spec.tables:
@@ -244,4 +261,4 @@ def source_files(spec: DatasetSpec, root: Path) -> list[Path]:
     return sorted(set(files))
 
 
-__all__ = ["LOADERS", "Loader", "load_csv_tables", "source_files"]
+__all__ = ["LOADERS", "SOURCE_FILES", "Loader", "SourceFiles", "load_csv_tables", "register_loader", "source_files"]

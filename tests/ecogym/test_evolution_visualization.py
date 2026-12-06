@@ -106,7 +106,8 @@ const instrumented = src.replace(
   "return module.exports;",
   "exports.__test = { signedRankCritical, effectiveRelayFinalists, rankCritical, designText, "
     + "classifyCandidate, relayStagePoints, evolutionAnalytics, ScoreChart, TaskEvolutionMatrix, "
-    + "EpisodeTrajectoryChart, ScoreCard, ConfigCard, NewEvolutionForm, SAVED }; "
+    + "EpisodeTrajectoryChart, ScoreCard, Scoreboard, EpisodeGrid, runFacts, ConfigCard, "
+    + "NewEvolutionForm, LiveCard, filterRoundEpisodes, liveRoundSummary, SAVED }; "
     + "return module.exports;"
 );
 vm.runInNewContext(instrumented, sandbox);
@@ -2151,6 +2152,408 @@ class EvolutionVisualizationTests(unittest.TestCase):
             return { ok: true };
             """,
             {"pausedView": paused_view},
+        )
+        self.assertTrue(out["ok"])
+
+    def test_live_card_phase_filtering_and_reused_incumbent_progress(self) -> None:
+        out = _run_client_vm(
+            r"""
+            const tasks = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"];
+            const baseCatalog = { tasks: tasks.map((id) => ({ id, title: id })) };
+            const nowIso = new Date().toISOString();
+            const earlierIso = new Date(Date.now() - 120000).toISOString();
+
+            // 1) Colab 2 Gen 2 Stage 2 regression:
+            //    Stage 1 has 16 finished candidate + 4 finished incumbent episodes (p-s1, relay_stage=1),
+            //    Stage 2 has 4 tasks x 3 candidates = 12 slots (p-s2, relay_stage=2): 1 finished + 11 running.
+            const stage1Eps = [];
+            for (const task_id of tasks.slice(0, 4)) {
+              stage1Eps.push({
+                episode: `ep:s1-inc-${task_id}`, task_id, status: "finished", score: 0.15,
+                score_status: "ok", started_at: earlierIso,
+                context: { role: "incumbent", candidate: null, replicate: 0, round_plan: "p-s1", relay_stage: 1 },
+              });
+            }
+            for (const cand of ["r1a", "r1b", "r1c", "r1d"]) {
+              for (const task_id of tasks.slice(0, 4)) {
+                stage1Eps.push({
+                  episode: `ep:s1-${cand}-${task_id}`, task_id, status: "finished", score: 0.18,
+                  score_status: "ok", started_at: earlierIso,
+                  context: { role: "candidate", candidate: cand, replicate: 0, round_plan: "p-s1", relay_stage: 1 },
+                });
+              }
+            }
+            const stage2Eps = [];
+            let s2Idx = 0;
+            for (const cand of ["r2a", "r2b", "r2_lead"]) {
+              for (const task_id of tasks.slice(4, 8)) {
+                const finished = s2Idx === 0;
+                stage2Eps.push({
+                  episode: `ep:s2-${cand}-${task_id}`, task_id,
+                  status: finished ? "finished" : "running",
+                  score: finished ? 0.21 : null, score_status: finished ? "ok" : null,
+                  started_at: nowIso,
+                  context: { role: "candidate", candidate: cand, replicate: 0, round_plan: "p-s2", relay_stage: 2 },
+                });
+                s2Idx += 1;
+              }
+            }
+            const stage2Round = {
+              generation: 2, incumbent: "d_inc", started_at: earlierIso, finished: false,
+              candidates: [], episodes: [],
+              relay_stages: [
+                { stage: 1, plan_id: "p-s1", finished: true, tasks: tasks.slice(0, 4),
+                  candidates: [{ name: "r1a" }, { name: "r1b" }, { name: "r1c" }, { name: "r1d" }] },
+                { stage: 2, plan_id: "p-s2", finished: false, tasks: tasks.slice(4, 8),
+                  candidates: [{ name: "r2a" }, { name: "r2b" }, { name: "r2_lead" }] },
+              ],
+            };
+            const stage2View = {
+              run_id: "evo:colab2", active: true, incumbent: "d_inc",
+              suite: { train: tasks },
+              config: { relay_stages: 2, evolver_minutes: 60, repeats: 2, concurrency: 12 },
+              rounds: [stage2Round],
+            };
+            const rawStage2 = [...stage1Eps, ...stage2Eps];
+            assert.strictEqual(exp.filterRoundEpisodes(stage2Round, rawStage2).length, 12);
+            // Pass UNFILTERED rawStage2 directly to LiveCard to verify LiveCard filters to active stage itself!
+            const cardS2 = expand(exp.LiveCard({
+              view: stage2View, catalog: baseCatalog, go: () => {}, liveEpisodes: rawStage2, liveInfo: null,
+            }));
+            const textS2 = renderText(cardS2);
+            assert(textS2.includes("接力阶段 2/2 1 / 12 个回合已结束，11 个正在运行"), textS2);
+            assert(!textS2.includes("12 / 12"), textS2);
+            const barS2 = findAll(cardS2, (n) => n.type === "i" && n.props?.style?.width)[0];
+            assert(barS2 && parseFloat(barS2.props.style.width) < 10, `bar width was ${barS2?.props?.style?.width}`);
+
+            // 2) Between Stage 1 finish and Stage 2 plan (relay review): Stage 1 finished episodes MUST NOT leak!
+            const reviewRound = {
+              generation: 2, incumbent: "d_inc", started_at: earlierIso, finished: false,
+              candidates: [], episodes: [],
+              relay_stages: [
+                { stage: 1, plan_id: "p-s1", finished: true, tasks: tasks.slice(0, 4), candidates: [{ name: "r1a" }] },
+              ],
+            };
+            assert.strictEqual(exp.filterRoundEpisodes(reviewRound, stage1Eps).length, 0);
+            const cardRev = expand(exp.LiveCard({
+              view: { ...stage2View, rounds: [reviewRound] },
+              catalog: baseCatalog, go: () => {}, liveEpisodes: stage1Eps, liveInfo: null,
+            }));
+            assert.strictEqual(findAll(cardRev, (n) => n.props?.className === "eg-progress").length, 0);
+
+            // 3) Final Gate after Relay Stage 1 + Stage 2:
+            //    16 Stage 1 + 12 Stage 2 finished episodes MUST NOT leak into Final Gate done count!
+            const finalEps = [
+              {
+                episode: "ep:f-1", task_id: "t0", status: "finished", score: 0.22, score_status: "ok",
+                started_at: nowIso,
+                context: { role: "candidate", candidate: "a", replicate: 0, round_plan: "p-final" },
+              },
+              {
+                episode: "ep:f-2", task_id: "t1", status: "finished", score: 0.23, score_status: "ok",
+                started_at: nowIso,
+                context: { role: "incumbent", candidate: null, replicate: 0, round_plan: "p-final" },
+              },
+              { episode: "ep:f-3", task_id: "t2", status: "running", started_at: nowIso,
+                context: { role: "candidate", candidate: "a", replicate: 0, round_plan: "p-final" } },
+              { episode: "ep:f-4", task_id: "t3", status: "running", started_at: nowIso,
+                context: { role: "candidate", candidate: "b", replicate: 0, round_plan: "p-final" } },
+            ];
+            const finalRound = {
+              generation: 2, incumbent: "d_inc", started_at: earlierIso, finished: false,
+              evolver: { status: "finished" },
+              plan: { id: "p-final", candidates: [{ name: "a", digest: "da" }, { name: "b", digest: "db" }] },
+              candidates: [
+                { name: "a", status: "proposed", digest: "da" },
+                { name: "b", status: "proposed", digest: "db" },
+              ],
+              episodes: [],
+              relay_stages: [
+                { stage: 1, plan_id: "p-s1", finished: true, tasks: tasks.slice(0, 4), candidates: [{ name: "r1a" }] },
+                { stage: 2, plan_id: "p-s2", finished: true, tasks: tasks.slice(4, 8), candidates: [{ name: "r2a" }] },
+              ],
+            };
+            const rawFinal = [...stage1Eps, ...stage2Eps.map((e) => ({ ...e, status: "finished" })), ...finalEps];
+            const cardFinal = expand(exp.LiveCard({
+              view: { ...stage2View, config: { ...stage2View.config, repeats: 1 }, rounds: [finalRound] },
+              catalog: baseCatalog, go: () => {}, liveEpisodes: rawFinal, liveInfo: null,
+            }));
+            const textFinal = renderText(cardFinal);
+            // 8 tasks * 1 repeat * (1 inc + 2 cands) = 24; only 2 Final Gate eps finished, 2 running
+            assert(textFinal.includes("这一代 2 / 24 个回合已结束，2 个正在运行"), textFinal);
+
+            // 4) Reused incumbent (round.plan.incumbent_reused = true):
+            //    8 tasks * 2 repeats * 2 candidates = 32 scheduled (NOT 48), reaches 32 / 32 (100%)!
+            const reusedPlanRound = {
+              generation: 2, incumbent: "d_g1a", started_at: earlierIso, finished: false,
+              evolver: { status: "finished" },
+              plan: {
+                id: "p-reuse", incumbent_reused: true,
+                candidates: [{ name: "a", digest: "da" }, { name: "b", digest: "db" }],
+              },
+              candidates: [
+                { name: "a", status: "proposed", digest: "da" },
+                { name: "b", status: "proposed", digest: "db" },
+              ],
+              episodes: [], relay_stages: [],
+            };
+            const candOnly32 = [];
+            for (const cand of ["a", "b"]) {
+              for (const task_id of tasks) {
+                for (const rep of [0, 1]) {
+                  candOnly32.push({
+                    episode: `ep:r-${cand}-${task_id}-${rep}`, task_id, harness: cand === "a" ? "da" : "db",
+                    status: "finished", score: 0.24, score_status: "ok", started_at: nowIso,
+                    context: { role: "candidate", candidate: cand, replicate: rep, round_plan: "p-reuse" },
+                  });
+                }
+              }
+            }
+            const reuseView = {
+              run_id: "evo:reuse", active: true, incumbent: "d_g1a",
+              suite: { train: tasks },
+              config: { relay_stages: 1, evolver_minutes: 60, repeats: 2, concurrency: 8, reuse_incumbent: true },
+              rounds: [
+                {
+                  generation: 1, incumbent: "seed", incumbent_after: "d_g1a", finished: true, adopted: "a",
+                  episodes: tasks.map((task, idx) => ({
+                    episode: `ep:g1-${idx}`, task, harness: "d_g1a", role: "candidate", candidate: "a",
+                    replicate: 0, status: "finished", score: 0.20, score_status: "ok",
+                  })),
+                },
+                reusedPlanRound,
+              ],
+            };
+            const cardReuseDone = expand(exp.LiveCard({
+              view: reuseView, catalog: baseCatalog, go: () => {}, liveEpisodes: candOnly32, liveInfo: null,
+            }));
+            const textReuseDone = renderText(cardReuseDone);
+            assert(textReuseDone.includes("这一代 32 / 32 个回合已结束，已复用在任"), textReuseDone);
+            const barReuseDone = findAll(cardReuseDone, (n) => n.type === "i" && n.props?.style?.width)[0];
+            assert.strictEqual(barReuseDone.props.style.width, "100%");
+
+            // Mid-round reused incumbent (10 done, 4 running -> 10 / 32)
+            const candMid = candOnly32.slice(0, 14).map((ep, idx) => (
+              idx < 10 ? ep : { ...ep, status: "running", score: null }
+            ));
+            const cardReuseMid = expand(exp.LiveCard({
+              view: reuseView, catalog: baseCatalog, go: () => {}, liveEpisodes: candMid, liveInfo: null,
+            }));
+            const textReuseMid = renderText(cardReuseMid);
+            assert(textReuseMid.includes("这一代 10 / 32 个回合已结束，4 个正在运行，已复用在任"), textReuseMid);
+
+            // Live incumbent fallback safety: if incumbent episodes actually started despite plan flag, total = 48
+            const cardFallback = expand(exp.LiveCard({
+              view: reuseView, catalog: baseCatalog, go: () => {},
+              liveEpisodes: [
+                ...candMid,
+                { episode: "ep:inc-live", task_id: "t0", status: "running", started_at: nowIso,
+                  context: { role: "incumbent", candidate: null, replicate: 0, round_plan: "p-reuse" } },
+              ],
+              liveInfo: null,
+            }));
+            const fallbackText = renderText(cardFallback);
+            assert(fallbackText.includes("这一代 10 / 48 个回合已结束，5 个正在运行"), fallbackText);
+
+            // 5) liveRoundSummary uses Gen 1 adopted candidate scores (role="candidate") as prior incumbent!
+            const liveInfo = exp.liveRoundSummary(reuseView, reusedPlanRound, candOnly32.slice(0, 8));
+            const candA = liveInfo.candidates.get("a");
+            assert(candA && Math.abs(candA.delta - 0.04) < 1e-6, `expected +0.04 delta, got ${JSON.stringify(candA)}`);
+
+            // 6) Fallback filtering when round_plan is omitted (only relay_stage is set)
+            const noPlanEps = [
+              { episode: "ep:np1", task_id: "t0", status: "finished",
+                context: { role: "candidate", candidate: "r1a", replicate: 0, relay_stage: 1 } },
+              { episode: "ep:np2", task_id: "t4", status: "running",
+                context: { role: "candidate", candidate: "r2a", replicate: 0, relay_stage: 2 } },
+              { episode: "ep:npf", task_id: "t0", status: "running",
+                context: { role: "candidate", candidate: "a", replicate: 0 } },
+            ];
+            assert.deepStrictEqual(
+              exp.filterRoundEpisodes(stage2Round, noPlanEps).map((e) => e.episode),
+              ["ep:np2"],
+            );
+            assert.deepStrictEqual(
+              exp.filterRoundEpisodes(finalRound, noPlanEps).map((e) => e.episode),
+              ["ep:npf"],
+            );
+
+            // 7) LiveCard between finished round and next round_started: NO bogus 0 / 32 bar!
+            const finishedRound = { ...reusedPlanRound, finished: true };
+            const betweenCard = expand(exp.LiveCard({
+              view: { ...reuseView, rounds: [finishedRound] },
+              catalog: baseCatalog, go: () => {}, liveEpisodes: [], liveInfo: null,
+            }));
+            const betweenText = renderText(betweenCard);
+            assert.strictEqual(findAll(betweenCard, (n) => n.props?.className === "eg-progress").length, 0);
+            assert(betweenText.includes("本代已完成，正在整理诊断并准备下一代"), betweenText);
+
+            // 8) LiveCard with planned relay incumbent_tasks shows full denominator immediately!
+            const stage1WithInc = {
+              generation: 1, incumbent: "seed", started_at: earlierIso, finished: false,
+              candidates: [], episodes: [],
+              relay_stages: [{
+                stage: 1, plan_id: "p-s1-inc", finished: false,
+                tasks: tasks.slice(0, 4),
+                incumbent_tasks: tasks.slice(0, 4),
+                candidates: [{ name: "r1a" }, { name: "r1b" }, { name: "r1c" }],
+              }],
+            };
+            const cardPlannedInc = expand(exp.LiveCard({
+              view: { ...stage2View, rounds: [stage1WithInc] },
+              catalog: baseCatalog, go: () => {},
+              liveEpisodes: [{
+                episode: "ep:s1-cand-0", task_id: "t0", status: "running", started_at: nowIso,
+                context: { role: "candidate", candidate: "r1a", replicate: 0, round_plan: "p-s1-inc", relay_stage: 1 },
+              }],
+              liveInfo: null,
+            }));
+            const textPlannedInc = renderText(cardPlannedInc);
+            // 4 tasks * 3 candidates + 4 planned incumbent_tasks = 16 from second 0!
+            assert(textPlannedInc.includes("接力阶段 1/2 0 / 16 个回合已结束，1 个正在运行"), textPlannedInc);
+
+            // 9) LiveCard on same-measurement resume:
+            //    (a) round.incumbent_reused=false overrides stale plan.incumbent_reused=true immediately (total=48)!
+            const resumedDropRound = {
+              ...reusedPlanRound,
+              resumed_at: nowIso,
+              incumbent_reused: false,
+            };
+            const cardResDrop = expand(exp.LiveCard({
+              view: { ...reuseView, rounds: [reuseView.rounds[0], resumedDropRound] },
+              catalog: baseCatalog, go: () => {}, liveEpisodes: candMid, liveInfo: null,
+            }));
+            const textResDrop = renderText(cardResDrop);
+            assert(textResDrop.includes("这一代 10 / 48 个回合已结束"), textResDrop);
+            assert(!textResDrop.includes("已复用在任"), textResDrop);
+
+            //    (b) round.incumbent_reused=true overrides missing plan flag AND ignores pre-resume incumbent episodes!
+            const resumedEnableRound = {
+              ...reusedPlanRound,
+              plan: { id: "p-reuse", candidates: reusedPlanRound.plan.candidates },
+              resumed_at: nowIso,
+              incumbent_reused: true,
+            };
+            const staleIncEp = {
+              episode: "ep:stale-inc-t0", task_id: "t0", harness: "d_g1a", status: "finished",
+              score: 0.20, score_status: "ok", started_at: earlierIso,
+              context: { role: "incumbent", candidate: null, replicate: 0, round_plan: "p-reuse" },
+            };
+            const cardResEnable = expand(exp.LiveCard({
+              view: { ...reuseView, rounds: [reuseView.rounds[0], resumedEnableRound] },
+              catalog: baseCatalog, go: () => {}, liveEpisodes: [staleIncEp, ...candMid], liveInfo: null,
+            }));
+            const textResEnable = renderText(cardResEnable);
+            // Stale pre-resume incumbent episode must NOT flip total to 48 nor inflate done from 10 to 11!
+            assert(textResEnable.includes("这一代 10 / 32 个回合已结束，4 个正在运行，已复用在任"), textResEnable);
+
+            // 10) toRoundEntry preserves relay_stage so EpisodeTrajectoryChart does not misclassify live Stage 2!
+            const s2WithS1Eps = {
+              ...stage2Round,
+              relay_stages: [
+                {
+                  ...stage2Round.relay_stages[0],
+                  episodes: [{
+                    episode: "ep:s1-r1a-t0", task: "t0", role: "candidate", candidate: "r1a",
+                    replicate: 0, status: "finished", score: 0.18, score_status: "ok",
+                  }],
+                },
+                stage2Round.relay_stages[1],
+              ],
+            };
+            const s2LiveInfo = exp.liveRoundSummary(stage2View, s2WithS1Eps, [stage2Eps[0]]);
+            assert.strictEqual(s2LiveInfo.entries[0].relay_stage, 2);
+            const trajS2 = expand(exp.EpisodeTrajectoryChart({
+              view: { ...stage2View, rounds: [s2WithS1Eps] },
+              catalog: baseCatalog, go: () => {}, liveInfo: s2LiveInfo,
+            }));
+            const trajS2Text = renderText(trajS2);
+            assert(trajS2Text.includes("接力阶段 2 · r2a"), trajS2Text);
+            assert(trajS2Text.includes("接力阶段 1 · r1a"), trajS2Text);
+
+            // 11) runFacts, Scoreboard, and EpisodeGrid handle early_prune ("pruned") and reused incumbent cleanly!
+            const prunedAndReusedView = {
+              run_id: "evo:pr", status: "finished", incumbent: "d_g1a",
+              seed: { digest: "seed", name: "seed" },
+              suite: { train: ["t0", "t1"] },
+              config: { generations: 2, repeats: 2 },
+              adoptions: [{ generation: 1, name: "a", digest: "d_g1a", delta: 0.05 }],
+              rounds: [
+                {
+                  generation: 0, incumbent: "seed", incumbent_after: "seed", finished: true,
+                  episodes: [
+                    {
+                      episode: "ep:g0-t0", task: "t0", harness: "seed", role: "incumbent",
+                      replicate: 0, status: "finished", score: 0.10, score_status: "ok",
+                    },
+                    {
+                      episode: "ep:g0-t1", task: "t1", harness: "seed", role: "incumbent",
+                      replicate: 0, status: "finished", score: 0.10, score_status: "ok",
+                    },
+                  ],
+                  relay_stages: [],
+                },
+                {
+                  generation: 1, incumbent: "seed", incumbent_after: "d_g1a", finished: true,
+                  candidates: [
+                    { name: "a", status: "adopted", digest: "d_g1a" },
+                    { name: "b", status: "not_adopted", digest: "d_g1b" },
+                  ],
+                  episodes: [
+                    {
+                      episode: "ep:g0-t0", task: "t0", harness: "seed", role: "incumbent", replicate: 0,
+                      status: "finished", score: 0.10, score_status: "ok", reused: true, reused_from_generation: 0,
+                    },
+                    {
+                      episode: "ep:g0-t1", task: "t1", harness: "seed", role: "incumbent", replicate: 0,
+                      status: "finished", score: 0.10, score_status: "ok", reused: true, reused_from_generation: 0,
+                    },
+                    {
+                      episode: "ep:g1-a-t0", task: "t0", harness: "d_g1a", role: "candidate", candidate: "a",
+                      replicate: 0, status: "finished", score: 0.20, score_status: "ok",
+                    },
+                    {
+                      episode: "ep:g1-a-t1", task: "t1", harness: "d_g1a", role: "candidate", candidate: "a",
+                      replicate: 0, status: "finished", score: 0.20, score_status: "ok",
+                    },
+                    {
+                      episode: "ep:g1-b-t0", task: "t0", harness: "d_g1b", role: "candidate", candidate: "b",
+                      replicate: 0, status: "finished", score: 0.05, score_status: "ok",
+                    },
+                    {
+                      episode: null, task: "t0", harness: "d_g1b", role: "candidate", candidate: "b",
+                      replicate: 1, status: "pruned", tokens: 0, seconds: 0,
+                    },
+                  ],
+                  relay_stages: [],
+                },
+              ],
+            };
+            const factsPR = exp.runFacts(prunedAndReusedView).join(" | ");
+            // 5 real episodes (2 G0 + 3 G1), 0 failures (pruned must NOT be counted as 故障或中断!)
+            assert(factsPR.includes("5 个回合进入比较"), factsPR);
+            assert(!factsPR.includes("故障或中断"), factsPR);
+            assert(factsPR.includes("早剪跳过 1 个"), factsPR);
+
+            const boardPR = expand(exp.Scoreboard({
+              view: prunedAndReusedView, catalog: baseCatalog, liveInfo: null,
+            }));
+            const boardText = renderText(boardPR);
+            // seed has 1 episode per task (reused G1 incumbent must NOT double-count to (2)!)
+            assert(boardText.includes("+0.100  (1)"), boardText);
+            assert(!boardText.includes("(2)"), boardText);
+
+            const gridPR = expand(exp.EpisodeGrid({
+              view: prunedAndReusedView, round: prunedAndReusedView.rounds[1],
+              catalog: baseCatalog, go: () => {}, back: {}, liveInfo: null,
+            }));
+            const gridText = renderText(gridPR);
+            assert(gridText.includes("早剪跳过"), gridText);
+            assert(!gridText.includes("pruned"), gridText);
+            assert.strictEqual(findAll(gridPR, (n) => n.props?.className === "eg-bad").length, 0);
+
+            return { ok: true };
+            """,
         )
         self.assertTrue(out["ok"])
 

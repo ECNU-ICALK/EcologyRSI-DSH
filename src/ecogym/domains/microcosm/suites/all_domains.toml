@@ -1,0 +1,47 @@
+# Full combined ecological suite: all 8 greenhouse training compartments + all 8 microcosm training regimes.
+#
+# Sixteen training tasks across four datasets (cucumber 2018, tomato 2019, microcosm Block 1 & Block 2),
+# verified on six holdout tasks (two greenhouse compartments and four unseen microcosm regimes).
+# Designed for repeats = 1 per generation so total episode budget stays close to an 8-task repeats = 2 run
+# while 16 tasks provide strong exact Wilcoxon signed-rank statistical power across multiple candidates.
+id = "ecology.all@1"
+title = "全领域联合实验（8 温室 + 8 微宇宙、十六训练任务、符号秩检验）：四数据集、二十二任务"
+repeats = 1
+notes = """
+全量联合基准：合并 greenhouse.wide.climate@2 全部 8 个温室训练隔间与 microcosm.community@1 全部 8 个微宇宙训练工况。
+训练（16）：温室 8 隔间（黄瓜 4 + 番茄 4）+ 微宇宙 8 工况（Block 1 三工况 + Block 2 五工况）。
+留出（6）：温室 2 隔间（Sonoma、IUACAAS）+ 微宇宙 4 工况（T35_L9、BU_N001、RB_N100、WT_L6_L9）。
+"""
+train = [
+    "greenhouse.agc2018.cucumber.climate@1",
+    "greenhouse.agc2018.cucumber.climate@1:DeepGreens",
+    "greenhouse.agc2018.cucumber.climate@1:Croperators",
+    "greenhouse.agc2018.cucumber.climate@1:iGrow",
+    "greenhouse.agc2019.tomato.climate@1",
+    "greenhouse.agc2019.tomato.climate@1:Automatoes",
+    "greenhouse.agc2019.tomato.climate@1:Digilog",
+    "greenhouse.agc2019.tomato.climate@1:TheAutomators",
+    "microcosm.b1.community@1",
+    "microcosm.b1.community@1:B1_T35_L0",
+    "microcosm.b1.community@1:B1_T25_L9",
+    "microcosm.b2.community@1",
+    "microcosm.b2.community@1:B2_RD_N001",
+    "microcosm.b2.community@1:B2_BU_N100",
+    "microcosm.b2.community@1:B2_RB_N001",
+    "microcosm.b2.community@1:B2_WT_L0_L3",
+]
+holdout = [
+    "greenhouse.agc2018.cucumber.climate@1:Sonoma",
+    "greenhouse.agc2019.tomato.climate@1:IUACAAS",
+    "microcosm.b1.community@1:B1_T35_L9",
+    "microcosm.b2.community@1:B2_BU_N001",
+    "microcosm.b2.community@1:B2_RB_N100",
+    "microcosm.b2.community@1:B2_WT_L6_L9",
+]
+
+[gates]
+test = "signed_rank"
+min_delta = 0.005
+confidence = 0.95
+resamples = 2000
+task_cap = 0.03

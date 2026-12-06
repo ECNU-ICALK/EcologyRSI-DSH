@@ -106,7 +106,6 @@ from ..episodes.sandbox import discover_runtime, ecogym_home, scratch_root
 from ..episodes.tools import (
     DEFAULT_LOCAL_SELECTION,
     LOCAL_SELECTION_POLICIES,
-    SINGLE_WINDOW_SELECTION,
     StartCache,
     submission_digest_of,
 )
@@ -130,6 +129,13 @@ from ..kernel.ledger import Ledger
 from ..task.spec import TaskSpec
 from ..task.suite import signed_rank_reachable, suite_spec
 from .ancestry import ancestry
+from .beam import (
+    MAX_BEAM_WIDTH,
+    allocate_beam_slots,
+    extract_frontier,
+    render_beam_brief,
+    select_top_k_frontier,
+)
 from .ensemble import version_diversity
 from .evidence import related_runs
 from .evolver import (
@@ -168,6 +174,7 @@ from .relay import (
     effective_relay_candidates,
     effective_relay_finalists,
     effective_relay_stages,
+    pick_stage_elites,
     pick_stage_leader,
     rank_stage_candidates,
     render_relay_brief,
@@ -191,6 +198,7 @@ EPISODE_STAGGER_SECONDS = 1.5  # per-slot launch stagger in high-concurrency (>4
 EPISODE_STAGGER_MAX_SECONDS = 30.0
 LATEST = "latest"  # ``EvolveConfig.harness``: opt-in to start from the newest version evolved on this suite's tasks
 SEED = "seed"  # ``EvolveConfig.harness``: default independent start from the built-in original harness
+INCUMBENT_REUSE_MAX_AGE_ROUNDS = 4  # refresh reused incumbent episodes after this many generations
 
 
 _MODEL_SEP = re.compile(r"[,，]")
@@ -210,21 +218,13 @@ def parse_model_ring(value: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys(part.strip() for part in parts if part.strip()))
 
 
-_LEGACY_CONFIG_DEFAULTS = {
-    "auto_resume": False,
-    "method_research": "internal",
-    "local_selection": SINGLE_WINDOW_SELECTION,
-    "auto_fast_track": False,  # runs recorded before 0.6.0 ran every round with agents unless asked otherwise
-    "use_prior_runs": True,  # runs recorded before 0.6.3 read prior runs from the same ledger by default
-}
-
-
 @dataclass(frozen=True, slots=True)
 class EvolveConfig:
     suite: str
     harness: str = SEED  # independent start from ``seed`` by default; ``latest``/digest opts into continuation
     generations: int = 3
     candidates: int = 1
+    beam_width: int = 1  # bounded Top-K elite frontier width (1: single-incumbent; 2-4: parallel Top-K beam evolution)
     repeats: int = 2  # one episode per version and task makes adoptions fragile (docs/evolution.md, section 16)
     minutes: float = 45.0
     tokens: int = 5_000_000
@@ -246,7 +246,8 @@ class EvolveConfig:
     template_fast_track: bool = False  # evaluate template-only candidates deterministically without LLM episodes
     # ... also by itself when agents kept their template (``AUTO_FAST_TRACK_KEEP``), but never in the last generation
     auto_fast_track: bool = True
-    early_prune: bool = False  # prune clearly dominated candidates after replicate 0 (when repeats >= 2)
+    early_prune: bool = True  # prune clearly dominated candidates after replicate 0 (when repeats >= 2)
+    reuse_incumbent: bool = False  # reuse recent verified same-run incumbent episodes (same measurement & guidance)
     use_prior_runs: bool = False  # keep each run independent by default; True reads prior runs' archive/notes/dedup
     relay_stages: int = 1  # 1: standard single-stage round; 2-3: intra-generation mini-batch relay stages
     relay_batch: int = 0  # tasks per relay stage (0: auto stratified ceil(tasks / relay_stages))
@@ -255,11 +256,13 @@ class EvolveConfig:
     def __post_init__(self) -> None:
         int_fields = (
             self.generations, self.repeats, self.concurrency, self.retries,
-            self.candidates, self.relay_stages, self.relay_batch, self.relay_candidates,
+            self.candidates, self.beam_width, self.relay_stages, self.relay_batch, self.relay_candidates,
             self.tokens, self.evolver_tokens,
         )
         if any(isinstance(v, bool) or not isinstance(v, int) for v in int_fields):
             raise ValueError("integer config fields must be integers, not booleans")
+        if not isinstance(self.reuse_incumbent, bool) or not isinstance(self.early_prune, bool):
+            raise ValueError("reuse_incumbent and early_prune must be booleans")
         float_fields = (self.minutes, self.evolver_minutes, self.outage_minutes)
         if any(not is_finite(v) for v in float_fields):
             raise ValueError("minute budgets must be finite numbers")
@@ -267,6 +270,8 @@ class EvolveConfig:
             raise ValueError("generations, repeats and concurrency must be positive, retries non-negative")
         if not 1 <= self.candidates <= 6:
             raise ValueError("candidates must lie in 1..6")
+        if not 1 <= self.beam_width <= MAX_BEAM_WIDTH:
+            raise ValueError(f"beam_width must lie in 1..{MAX_BEAM_WIDTH}")
         if not 1 <= self.relay_stages <= 3:
             raise ValueError("relay_stages must lie in 1..3")
         if self.relay_batch < 0:
@@ -299,9 +304,6 @@ class EvolveConfig:
         values = {key: value for key, value in body.items() if key in valid}
         values["limits"] = Limits(**(values.get("limits") or {}))
         values["timeouts"] = GatewayTimeouts(**(values.get("timeouts") or {}))
-        # Runs recorded before 0.3.2 keep their historical defaults when omitted from the ledger.
-        for key, default in _LEGACY_CONFIG_DEFAULTS.items():
-            values.setdefault(key, default)
         return cls(**values)
 
     @property
@@ -320,7 +322,8 @@ class EvolveConfig:
             if (self.stages > 1 and test)
             else self.candidates
         )
-        later = tasks * self.repeats * (final_cands + 1)
+        inc_arm = 0 if self.reuse_incumbent else 1
+        later = tasks * self.repeats * (final_cands + inc_arm)
         if self.stages > 1:
             batch = effective_relay_batch(tasks, total_stages=self.stages, batch_size=self.relay_batch)
             relay_cands = effective_relay_candidates(self.candidates, self.relay_candidates)
@@ -333,6 +336,7 @@ class State:
     generation: int  # the next round to run
     incumbent: str
     tried: set[str]  # behavior digests of the seed and of every candidate compared in a finished round
+    frontier: tuple[dict[str, Any], ...] = ()  # bounded Top-K active elite parents (1 <= len <= beam_width)
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,8 +441,9 @@ MEASURED_LAYERS = ("data", "domains", "episodes", "evaluation", "harness", "kern
 def measured_sources(package: Path) -> list[Path]:
     """The files whose bytes a round's measurement identity (``Evolution._measurement``) covers."""
 
-    sources = [package / "evolution" / name for name in ("loop.py", "evolver.py", "evolver.md", "discovery.py",
-                                                         "lifecycle.py", "methods.py", "pareto.py", "relay.py")]
+    sources = [package / "evolution" / name for name in ("beam.py", "loop.py", "evolver.py", "evolver.md",
+                                                         "discovery.py", "lifecycle.py", "methods.py",
+                                                         "pareto.py", "playbook.py", "relay.py")]
     for layer in MEASURED_LAYERS:
         root = package / layer
         # hidden files (.DS_Store) and byte code come and go without changing anything
@@ -446,6 +451,15 @@ def measured_sources(package: Path) -> list[Path]:
                               and not any(part.startswith(".") or part == "__pycache__"
                                           for part in path.relative_to(root).parts)))
     return sources
+
+
+def _safe_behavior(harness: Any, fallback: str) -> str:
+    """Return ``behavior_digest(harness)``, falling back to ``fallback`` for minimal test harnesses."""
+
+    try:
+        return behavior_digest(harness)
+    except (AttributeError, TypeError, OSError):
+        return fallback
 
 
 def _require_replies(entries: list[dict[str, Any]]) -> None:
@@ -522,6 +536,7 @@ class Evolution:
         self._start_cache = StartCache()
         self._template_smoke_cache: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = {}
         self._template_eval_cache: dict[tuple[Any, ...], dict[str, Evaluation]] = {}
+        self._cache_lock = threading.Lock()
         self._notify_lock = threading.Lock()
         self._gates: dict[str, ServiceGate] = {}  # model -> its gate, for the models the run was started with
         self.method_registry = None
@@ -690,7 +705,8 @@ class Evolution:
                 decision = candidate.get("decision")
                 if decision and not candidate.get("missing") and not decision["reason"].startswith("missing_tasks"):
                     tried.add(candidate.get("behavior") or candidate["digest"])
-        return State(generation, incumbent, tried)
+        frontier = tuple(extract_frontier(view, beam_width=self.config.beam_width))
+        return State(generation, incumbent, tried, frontier)
 
     def _measurement(self) -> str:
         """Identity of the inputs and local software allowed to fill the same round plan."""
@@ -768,6 +784,75 @@ class Evolution:
         programs = latest_programs(view, incumbent_digest)
         return all(len(programs.get(task.id, ())) >= self.config.repeats for task in self.tasks)
 
+    def _reusable_incumbent_episodes(
+        self,
+        view: dict[str, Any],
+        incumbent: Harness,
+        snapshot: Snapshot,
+        measurement: str,
+        generation: int,
+    ) -> tuple[list[dict[str, Any]], int] | None:
+        """Reuse verified non-fast-track episodes of ``incumbent`` from a recent same-measurement round.
+
+        Eliminates redundant incumbent re-evaluation when ``config.reuse_incumbent`` is enabled, while
+        enforcing strict freshness (``<= INCUMBENT_REUSE_MAX_AGE_ROUNDS``), identical ``measurement`` and
+        expert ``guidance``, matching judge limits, and on-disk prediction integrity.
+        """
+
+        if not self.config.reuse_incumbent or generation <= 0:
+            return None
+        task_ids = [task.id for task in self.tasks]
+        for round_ in reversed(view.get("rounds") or ()):
+            if not round_.get("finished"):
+                continue
+            src_gen = int(round_.get("generation", -1))
+            if src_gen < 0 or (generation - src_gen) > INCUMBENT_REUSE_MAX_AGE_ROUNDS:
+                break
+            if (round_.get("plan") or {}).get("measurement") != measurement:
+                continue
+            by_task: dict[str, list[dict[str, Any]]] = {}
+            seen_eps: set[str] = set()
+            for entry in round_.get("episodes") or ():
+                if (
+                    entry.get("harness") != incumbent.digest
+                    or entry.get("fast_track")
+                    or entry.get("reused")
+                    or not usable(entry)
+                    or entry.get("score_limits_match") is False
+                    or entry.get("score_stage") not in (None, SCORED_STAGE)
+                    or entry.get("judge_protocol") not in (None, JUDGE_PROTOCOL)
+                ):
+                    continue
+                task_id = str(entry.get("task") or "")
+                if task_id not in snapshot.guidance:
+                    continue
+                if (entry.get("guidance") or None) != snapshot.guidance.get(task_id):
+                    continue
+                ep_id = str(entry.get("episode") or "")
+                if not ep_id or ep_id in seen_eps:
+                    continue
+                try:
+                    self._evaluation(entry)
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+                seen_eps.add(ep_id)
+                by_task.setdefault(task_id, []).append(entry)
+            if all(len(by_task.get(tid, ())) >= self.config.repeats for tid in task_ids):
+                reused: list[dict[str, Any]] = []
+                for tid in task_ids:
+                    ordered = sorted(by_task[tid], key=lambda item: int(item.get("replicate", 0)))
+                    for rep_idx, entry in enumerate(ordered[: self.config.repeats]):
+                        reused.append({
+                            **entry,
+                            "role": "incumbent",
+                            "candidate": None,
+                            "replicate": rep_idx,
+                            "reused": True,
+                            "reused_from_generation": src_gen,
+                        })
+                return reused, src_gen
+        return None
+
     def _any_fast_track_passes(
         self,
         run_id: str,
@@ -843,23 +928,48 @@ class Evolution:
                 until = ledger.last_seq()
                 snapshot = Snapshot(until, {task.id: _guidance_digest(expert.guidance(ledger, task, until=until))
                                             for task in self.tasks})
+        pre_entries: list[dict[str, Any]] | None = None
+        reused_incumbent: list[dict[str, Any]] | None = None
+        same_plan_resume = bool(plan and plan["measurement"] == measurement)
+        if same_plan_resume and not bool(plan.get("fast_track")) and plan.get("candidates"):
+            reused_pack = self._reusable_incumbent_episodes(view, incumbent, snapshot, measurement, generation)
+            if reused_pack is not None:
+                reused_incumbent = reused_pack[0]
         self._log(run_id, "round_started", {"generation": generation, "incumbent": incumbent.digest, "owner": owner(),
                                             "expert_until": snapshot.until, "guidance": snapshot.guidance,
-                                            **({"resume_plan": plan["id"]} if plan else {}),
+                                            **({"resume_plan": plan["id"],
+                                                **({"incumbent_reused": bool(reused_incumbent)}
+                                                   if same_plan_resume else {})} if plan else {}),
                                             **({"resume_relay": True} if resuming_relay else {})})
-        pre_entries: list[dict[str, Any]] | None = None
         if plan:
-            candidates = [{**item, "harness": resolve(item["digest"])} for item in plan["candidates"]]
-            # a plan says whether it is fast-tracked since 0.6.0; before, only template_fast_track did that
-            fast_tracked = (bool(plan["fast_track"]) if "fast_track" in plan
-                            else self._fast_track(generation, candidates, view))
+            prior_cands = {
+                str(c.get("name") or ""): c
+                for c in (unfinished_same.get("candidates") or ())
+                if isinstance(c, Mapping) and c.get("name")
+            }
+            candidates = []
+            for item in plan["candidates"]:
+                merged = {**item, "harness": resolve(item["digest"])}
+                prior_c = prior_cands.get(str(item.get("name") or ""))
+                if prior_c:
+                    for meta_key in ("beam_branch", "beam_parent", "beam_parent_label", "base"):
+                        if merged.get(meta_key) is None and prior_c.get(meta_key) is not None:
+                            merged[meta_key] = prior_c[meta_key]
+                candidates.append(merged)
+            fast_tracked = bool(plan.get("fast_track"))
             if plan["measurement"] != measurement:
                 # the data, code or runtime changed while the round was interrupted (an upgrade, a new DSH): its
                 # episodes so far measured something else. The same candidates under the same expert guidance are
                 # measured again, every slot, under a new plan; nothing of the old one is reused, and its episodes
                 # stay in the ledger and in the run's cost.
-                plan = {**{key: value for key, value in plan.items() if key not in ("id", "replaces", "reason")},
-                        "measurement": measurement, "replaces": plan["id"], "reason": "environment_changed"}
+                if not fast_tracked and candidates:
+                    reused_pack = self._reusable_incumbent_episodes(view, incumbent, snapshot, measurement, generation)
+                    if reused_pack is not None:
+                        reused_incumbent = reused_pack[0]
+                plan = {**{key: value for key, value in plan.items()
+                           if key not in ("id", "replaces", "reason", "incumbent_reused")},
+                        "measurement": measurement, "replaces": plan["id"], "reason": "environment_changed",
+                        **({"incumbent_reused": True} if reused_incumbent else {})}
                 plan["id"] = digest({"run": run_id, **plan})
                 self._log(run_id, "round_planned", plan)
         else:
@@ -877,6 +987,9 @@ class Evolution:
                     row["template_only"] = True
                 if item.get("relay_origin"):
                     row["relay_origin"] = item["relay_origin"]
+                for meta_key in ("beam_branch", "beam_parent", "beam_parent_label", "base"):
+                    if item.get(meta_key) is not None:
+                        row[meta_key] = item[meta_key]
                 plan_candidates.append(row)
             if (
                 not fast_tracked
@@ -930,9 +1043,14 @@ class Evolution:
                 else:
                     _cleanup_probe(probe_entries)
             if not plan:
+                if not fast_tracked and candidates:
+                    reused_pack = self._reusable_incumbent_episodes(view, incumbent, snapshot, measurement, generation)
+                    if reused_pack is not None:
+                        reused_incumbent = reused_pack[0]
                 plan = {"schema": "ecogym.round-plan/1", "generation": generation, "incumbent": incumbent.digest,
                         "measurement": measurement, "expert_until": snapshot.until, "guidance": snapshot.guidance,
-                        "candidates": plan_candidates, "fast_track": fast_tracked}
+                        "candidates": plan_candidates, "fast_track": fast_tracked,
+                        **({"incumbent_reused": True} if reused_incumbent else {})}
                 plan["id"] = digest({"run": run_id, **plan})
             self._log(run_id, "round_planned", plan)
         if generation and not candidates:
@@ -943,8 +1061,11 @@ class Evolution:
                 )
                 else "no_candidates"
             )
-            self._log(run_id, "round_finished", {"generation": generation, "incumbent": incumbent.digest,
-                                                 "adopted": None, "outcome": outcome})
+            self._log(run_id, "round_finished", {
+                "generation": generation, "incumbent": incumbent.digest,
+                "adopted": None, "outcome": outcome,
+                "frontier": [dict(item) for item in state.frontier[: self.config.beam_width]],
+            })
             return
         jobs = [(incumbent, "incumbent", None)] + [(item["harness"], "candidate", item["name"]) for item in candidates]
         if pre_entries is not None:
@@ -954,15 +1075,32 @@ class Evolution:
         elif fast_tracked:
             entries = self._fast_track_templates(run_id, generation, jobs, snapshot, plan["id"])
         else:
-            entries = self._episodes(run_id, generation, jobs, snapshot, plan["id"])
+            entries = self._episodes(
+                run_id, generation, jobs, snapshot, plan["id"],
+                **({"reused_incumbent": reused_incumbent} if reused_incumbent else {}),
+            )
         self._log(run_id, "episodes_finished", {
             "generation": generation, "episodes": entries,
             **({"fast_track": True} if fast_tracked else {}),
+            **({"incumbent_reused": True} if reused_incumbent else {}),
         })
-        _require_replies(entries)
+        fresh_entries = [entry for entry in entries if not entry.get("reused")]
+        _require_replies(fresh_entries or entries)
         if generation == 0:
-            self._log(run_id, "round_finished", {"generation": 0, "incumbent": incumbent.digest, "adopted": None,
-                                                 "outcome": "baseline"})
+            next_frontier = select_top_k_frontier(
+                state.frontier,
+                incumbent_digest=incumbent.digest,
+                incumbent_behavior=_safe_behavior(incumbent, incumbent.digest),
+                incumbent_label=str(view["seed"].get("name") or "seed"),
+                generation=0,
+                round_episodes=entries,
+                beam_width=self.config.beam_width,
+                seed_digest=str(view["seed"].get("digest") or ""),
+            )
+            self._log(run_id, "round_finished", {
+                "generation": 0, "incumbent": incumbent.digest, "adopted": None,
+                "outcome": "baseline", "frontier": next_frontier,
+            })
             self._record_template_attribution(run_id, generation, plan, jobs, entries, view)
             return
         research = None
@@ -976,6 +1114,7 @@ class Evolution:
         required_replicates = 1 if fast_tracked else self.config.repeats
         max_under_replicated = max(1, len(self.tasks) // 4) if required_replicates >= 2 else 0
         passing = []
+        compared_records: list[dict[str, Any]] = []
         for candidate in candidates:
             pruned = any(entry.get("status") == "pruned" and entry.get("candidate") == candidate["name"]
                          for entry in entries)
@@ -1023,6 +1162,15 @@ class Evolution:
                             "interval": [None, None], "confidence": confidence, "tasks": [], "cells": {}}
             body["decision"] = decision
             self._log(run_id, "candidate_compared", body)
+            rec_item: dict[str, Any] = {
+                **body,
+                "behavior": _safe_behavior(candidate["harness"], candidate["digest"]),
+                "status": "passed" if decision["adopted"] else "not_adopted",
+            }
+            for meta_key in ("beam_branch", "beam_parent", "beam_parent_label", "base"):
+                if candidate.get(meta_key) is not None:
+                    rec_item[meta_key] = candidate[meta_key]
+            compared_records.append(rec_item)
             if decision["adopted"]:
                 passing.append((decision, candidate))
         adopted = None
@@ -1032,9 +1180,47 @@ class Evolution:
                                                   "digest": adopted["digest"], "delta": decision["delta"],
                                                   "interval": decision["interval"], "parent": incumbent.digest,
                                                   "passing": len(passing)})
+            for rec in compared_records:
+                if rec["name"] == adopted["name"]:
+                    rec["status"] = "adopted"
+        final_incumbent = adopted["digest"] if adopted else incumbent.digest
+        final_inc_beh = (
+            _safe_behavior(adopted["harness"], adopted["digest"])
+            if adopted
+            else _safe_behavior(incumbent, incumbent.digest)
+        )
+        final_inc_label = (
+            f"g{generation}{adopted['name']}"
+            if adopted
+            else str(state.frontier[0].get("label") if state.frontier else "incumbent")
+        )
+        final_inc_score = None
+        if adopted:
+            for rec in compared_records:
+                if rec["name"] == adopted["name"]:
+                    cand_scores = [
+                        val for t in (rec["decision"].get("tasks") or ())
+                        if isinstance(t, Mapping) and (val := finite_float(t.get("candidate"))) is not None
+                    ]
+                    if cand_scores:
+                        final_inc_score = sum(cand_scores) / len(cand_scores)
+                    break
+        next_frontier = select_top_k_frontier(
+            state.frontier,
+            incumbent_digest=final_incumbent,
+            incumbent_behavior=final_inc_beh,
+            incumbent_label=final_inc_label,
+            incumbent_score=final_inc_score,
+            generation=generation,
+            round_candidates=compared_records,
+            round_episodes=entries,
+            beam_width=self.config.beam_width,
+            seed_digest=str(view["seed"].get("digest") or ""),
+        )
         self._log(run_id, "round_finished", {
-            "generation": generation, "incumbent": adopted["digest"] if adopted else incumbent.digest,
+            "generation": generation, "incumbent": final_incumbent,
             "adopted": adopted["name"] if adopted else None, "outcome": "adopted" if adopted else "kept",
+            "frontier": next_frontier,
         })
         if not fast_tracked:
             self._record_template_attribution(run_id, generation, plan, jobs, entries, view)
@@ -1436,13 +1622,23 @@ class Evolution:
             for stage in round_.get("relay_stages") or ():
                 for earlier in stage.get("earlier_evolvers") or ():
                     _record_session(earlier)
-                if stage.get("evolver"):
+                stage_beams = stage.get("beam_evolvers") or ()
+                if stage_beams:
+                    has_relay_ev = True
+                    for bev in stage_beams:
+                        _record_session(bev)
+                elif stage.get("evolver"):
                     has_relay_ev = True
                     _record_session(stage.get("evolver"))
             for earlier in round_.get("earlier_evolvers") or ():
                 _record_session(earlier)
             if not has_relay_ev:
-                _record_session(round_.get("evolver"))
+                round_beams = round_.get("beam_evolvers") or ()
+                if round_beams:
+                    for bev in round_beams:
+                        _record_session(bev)
+                else:
+                    _record_session(round_.get("evolver"))
             if round_.get("finished") and round_.get("outcome") == "adopted":
                 win_m = str((round_.get("evolver") or {}).get("model") or "")
                 if win_m in adoptions:
@@ -1580,16 +1776,29 @@ class Evolution:
         allow_discovery: bool = True,
         stage_tag: str = "",
         inherited_discovery: dict[str, Any] | None = None,
+        beam_branch: int | None = None,
+        beam_parent: str | None = None,
+        isolated_caches: bool = False,
+        workers: int | None = None,
     ) -> dict[str, Any]:
         config = self.config
         with Ledger(self.ledger_path) as ledger:  # the training tasks' guidance only: never a holdout task's
             advice = expert.guidance(ledger, self.tasks, until=snapshot.until)
-        inc_local_evals, inc_pre_evals = self._incumbent_fold_evals(incumbent)
+        with self._cache_lock:
+            inc_local_evals, inc_pre_evals = self._incumbent_fold_evals(incumbent)
+            if isolated_caches:
+                session_judged: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = dict(self._template_smoke_cache)
+                session_evals: dict[tuple[Any, ...], Evaluation] = dict(self._template_eval_cache)
+            else:
+                session_judged = self._template_smoke_cache
+                session_evals = self._template_eval_cache
         active_settings = settings
         gate, reruns, crashes = self._gate(active_settings.model), 0, 0
         while True:
             session_meta = {
                 **({"relay_stage": relay_stage} if relay_stage is not None else {}),
+                **({"beam_branch": beam_branch} if beam_branch is not None else {}),
+                **({"beam_parent": beam_parent} if beam_parent else {}),
                 **({"model": active_settings.model} if active_settings.model else {}),
                 **(
                     {"reasoning_effort": active_settings.reasoning_effort}
@@ -1604,14 +1813,15 @@ class Evolution:
                     settings=active_settings, repeats=config.repeats, episode_minutes=config.minutes,
                     episode_tokens=config.tokens, model=config.model, limits=config.limits,
                     expert_text=expert.render(advice) if advice else "", cancel=self.cancel,
-                    workers=config.concurrency, method_research=config.method_research,
+                    workers=workers if workers is not None else config.concurrency,
+                    method_research=config.method_research,
                     method_registry=self.method_registry, local_selection=config.local_selection,
                     starting=starting, starting_label=starting_label, extra_archived=extra_archived,
                     extra_known=extra_known, relay_note=relay_note, allow_discovery=allow_discovery,
                     stage_tag=stage_tag, inherited_discovery=inherited_discovery,
                     fast_track_note=self._fast_track_note(generation, view),
-                    shared_judged=self._template_smoke_cache,
-                    shared_evals=self._template_eval_cache,
+                    shared_judged=session_judged,
+                    shared_evals=session_evals,
                     local_evals=inc_local_evals or None,
                     pre_evals=inc_pre_evals or None,
                     use_prior_runs=config.use_prior_runs,
@@ -1644,6 +1854,17 @@ class Evolution:
                 self._log(run_id, "evolver_finished", {"generation": generation, **session_meta, "status": "error",
                                                        "error": f"{type(error).__name__}: {error}"[:2000]})
                 raise
+            finally:
+                if isolated_caches:
+                    with self._cache_lock:
+                        for k, v in session_judged.items():
+                            self._template_smoke_cache[k] = v
+                            while len(self._template_smoke_cache) > MAX_SHARED_JUDGED:
+                                self._template_smoke_cache.pop(next(iter(self._template_smoke_cache)), None)
+                        for k, v in session_evals.items():
+                            self._template_eval_cache[k] = v
+                            while len(self._template_eval_cache) > MAX_SHARED_EVALS:
+                                self._template_eval_cache.pop(next(iter(self._template_eval_cache)), None)
             session = outcome["session"]
             budget = active_settings.minutes * 60
             stalled = _builder_stalled(outcome)
@@ -1762,12 +1983,23 @@ class Evolution:
         )
         return body, template_only
 
-    def _log_evolver_finished(self, run_id: str, generation: int, outcome: dict[str, Any],
-                              *, relay_stage: int | None = None, model: str | None = None) -> None:
+    def _log_evolver_finished(
+        self,
+        run_id: str,
+        generation: int,
+        outcome: dict[str, Any],
+        *,
+        relay_stage: int | None = None,
+        model: str | None = None,
+        beam_branch: int | None = None,
+        beam_parent: str | None = None,
+    ) -> None:
         session = outcome["session"]
         self._log(run_id, "evolver_finished", {
             "generation": generation,
             **({"relay_stage": relay_stage} if relay_stage is not None else {}),
+            **({"beam_branch": beam_branch} if beam_branch is not None else {}),
+            **({"beam_parent": beam_parent} if beam_parent else {}),
             **({"model": model} if model else {}),
             **({"reasoning_effort": session["reasoning_effort"]} if session.get("reasoning_effort") else {}),
             **{key: session.get(key) for key in ("status", "seconds", "tokens", "metered_tokens", "llm_calls",
@@ -1779,22 +2011,273 @@ class Evolution:
             **({"method_research": outcome["method_research"]} if "method_research" in outcome else {}),
         })
 
+    def _resolve_beam_parents(
+        self,
+        frontier: Sequence[Mapping[str, Any]],
+        incumbent: Harness,
+    ) -> list[tuple[dict[str, Any], Harness]]:
+        """Resolve up to ``config.beam_width`` distinct frontier harnesses (falling back to incumbent)."""
+
+        resolved: list[tuple[dict[str, Any], Harness]] = []
+        seen_digests: set[str] = set()
+        for raw in frontier[: self.config.beam_width]:
+            dig = str(raw.get("digest") or "")
+            if not dig or dig in seen_digests:
+                continue
+            try:
+                harness = incumbent if dig == incumbent.digest else resolve(dig)
+            except HarnessError:
+                continue
+            seen_digests.add(dig)
+            resolved.append((dict(raw), harness))
+        if not resolved:
+            resolved.append((
+                {"digest": incumbent.digest, "behavior": behavior_digest(incumbent), "label": "incumbent"},
+                incumbent,
+            ))
+        return resolved
+
+    def _run_beam_branches(
+        self,
+        run_id: str,
+        generation: int,
+        incumbent: Harness,
+        view: dict[str, Any],
+        snapshot: Snapshot,
+        resolved_parents: Sequence[tuple[dict[str, Any], Harness]],
+        *,
+        total_candidates: int,
+        total_minutes: float,
+        total_tokens: int,
+        chosen_model: str,
+        relay_stage: int | None = None,
+        relay_note: str = "",
+        extra_archived: dict[str, Harness] | None = None,
+        extra_known: dict[str, str] | None = None,
+        allow_discovery: bool = True,
+        stage_tag: str = "",
+        inherited_discovery: dict[str, Any] | None = None,
+    ) -> list[tuple[int, dict[str, Any], Harness, dict[str, Any]]]:
+        """Run independent parallel per-parent evolver branches with strict total quota == ``total_candidates``."""
+
+        frontier_dicts = [info for info, _ in resolved_parents]
+        harness_by_digest = {info["digest"]: harness for info, harness in resolved_parents}
+        branch_plan = allocate_beam_slots(frontier_dicts, total_candidates)
+        n_branches = len(branch_plan)
+        parallel = self.config.concurrency > 1 and n_branches > 1
+        branch_tokens = max(min(total_tokens, 1_500_000), int(total_tokens / n_branches))
+        branch_minutes = total_minutes if parallel else round(max(8.0, total_minutes / n_branches), 1)
+        branch_workers = max(1, self.config.concurrency // n_branches) if parallel else self.config.concurrency
+
+        fast_track_active = bool(self._fast_track_note(generation, view))
+
+        def _run_one(
+            idx: int, parent_info: dict[str, Any], quota: int
+        ) -> tuple[int, dict[str, Any], Harness, dict[str, Any]]:
+            parent_harness = harness_by_digest[parent_info["digest"]]
+            parent_label = str(parent_info.get("label") or parent_harness.name)
+            beam_note = render_beam_brief(
+                generation=generation,
+                branch_index=idx,
+                total_branches=n_branches,
+                parent=parent_info,
+                frontier=frontier_dicts,
+                branch_quota=quota,
+                beam_width=self.config.beam_width,
+                fast_track_active=fast_track_active,
+            )
+            combined_note = f"{relay_note.strip()}\n\n{beam_note.strip()}\n" if relay_note.strip() else beam_note
+            branch_archived = dict(extra_archived or {})
+            branch_known = dict(extra_known or {})
+            for peer_idx, (peer_info, peer_harness) in enumerate(resolved_parents):
+                peer_label = str(peer_info.get("label") or f"beam{peer_idx + 1}")
+                if peer_harness.digest != incumbent.digest:
+                    branch_archived.setdefault(peer_label, peer_harness)
+                if peer_harness.digest == parent_harness.digest:
+                    continue
+                peer_beh = str(peer_info.get("behavior") or behavior_digest(peer_harness))
+                branch_known.setdefault(peer_beh, f"同代并行 Top-K 精英分支 {peer_label}")
+            settings = EvolverSettings(
+                minutes=branch_minutes,
+                tokens=branch_tokens,
+                model=chosen_model,
+                candidates=quota,
+                timeouts=self.config.timeouts,
+            )
+            outcome = self._run_evolver_session(
+                run_id, generation, incumbent, view, snapshot,
+                settings=settings,
+                relay_stage=relay_stage,
+                starting=parent_harness,
+                starting_label=parent_label if parent_harness.digest != incumbent.digest else None,
+                extra_archived=branch_archived or None,
+                extra_known=branch_known or None,
+                relay_note=combined_note,
+                allow_discovery=(allow_discovery and idx == 0),
+                stage_tag=f"{stage_tag}-b{idx + 1}",
+                inherited_discovery=inherited_discovery,
+                beam_branch=idx + 1,
+                beam_parent=parent_harness.digest,
+                isolated_caches=parallel,
+                workers=branch_workers,
+            )
+            return idx, parent_info, parent_harness, outcome
+
+        def _run_safe(
+            idx: int, parent_info: dict[str, Any], quota: int
+        ) -> tuple[tuple[int, dict[str, Any], Harness, dict[str, Any]] | None, BaseException | None]:
+            try:
+                return _run_one(idx, parent_info, quota), None
+            except Cancelled:
+                raise
+            except Exception as error:
+                return None, error
+
+        if parallel:
+            with ThreadPoolExecutor(max_workers=min(n_branches, self.config.concurrency),
+                                    thread_name_prefix="beam-evolver") as pool:
+                futures = [
+                    pool.submit(_run_safe, idx, p_info, quota)
+                    for idx, (p_info, quota) in enumerate(branch_plan)
+                ]
+                outcomes = [future.result() for future in futures]
+        else:
+            outcomes = [_run_safe(idx, p_info, quota) for idx, (p_info, quota) in enumerate(branch_plan)]
+        results = [item for item, err in outcomes if item is not None and err is None]
+        errors = [err for _, err in outcomes if err is not None]
+        if not results and errors:
+            raise errors[0]
+        results.sort(key=lambda item: item[0])
+        return results
+
+    def _collect_beam_candidates(
+        self,
+        run_id: str,
+        generation: int,
+        incumbent: Harness,
+        branch_results: Sequence[tuple[int, dict[str, Any], Harness, dict[str, Any]]],
+        seen: set[str],
+        *,
+        budget: int,
+        chosen_model: str,
+        relay_stage: int | None = None,
+        stage_seen: set[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Deduplicate, budget-cap, and log candidates across parallel Top-K beam branches."""
+
+        found: list[dict[str, Any]] = []
+        rejected: list[dict[str, Any]] = []
+        for idx, parent_info, parent_harness, outcome in branch_results:
+            p_label = str(parent_info.get("label") or parent_harness.name)
+            dup_msg = (
+                f"与在任版本、分支起点 {p_label}、同代其他分支或以往比较过的候选内容相同"
+                if parent_harness.digest != incumbent.digest
+                else "与在任版本、同代其他分支或以往比较过的候选内容相同"
+            )
+            for candidate in outcome["candidates"]:
+                raw_name = candidate["name"]
+                body, template_only = self._candidate_record(
+                    generation, incumbent, candidate, seen, duplicate_msg=dup_msg
+                )
+                body["beam_branch"] = idx + 1
+                body["beam_parent"] = parent_harness.digest
+                body["beam_parent_label"] = p_label
+                if candidate["status"] == "proposed" and len(found) < budget:
+                    assigned = NAMES[len(found)]
+                    candidate["name"] = assigned
+                    if assigned != raw_name or parent_harness.digest != incumbent.digest:
+                        proposal_txt = str(body.get("proposal") or "")
+                        if proposal_txt:
+                            p_lines = proposal_txt.splitlines()
+                            branch_note = f"（束分支 {idx + 1}，起点 {p_label}）"
+                            for line_idx, line in enumerate(p_lines):
+                                if re.match(r"^#\s*候选\s+\S+", line.strip()):
+                                    if f"束分支 {idx + 1}" not in line:
+                                        suffix = "（宿主生成的占位提案：评审没有写提案）" if "占位提案" in line else ""
+                                        p_lines[line_idx] = f"# 候选 {assigned}{branch_note}{suffix}"
+                                    break
+                            body["proposal"] = "\n".join(p_lines) + ("\n" if proposal_txt.endswith("\n") else "")
+                        if assigned != raw_name and body.get("warnings"):
+                            body["warnings"] = [
+                                str(w).replace(f"候选 {raw_name}", f"候选 {assigned}（分支 {idx + 1}）")
+                                for w in body["warnings"]
+                            ]
+                    if relay_stage is not None:
+                        r_name = f"r{relay_stage}{assigned}"
+                        record = {
+                            **body, "name": r_name, "local_name": assigned,
+                            "label": f"g{generation}{r_name}", "template_only": template_only,
+                        }
+                        found.append({**record, "harness": candidate["harness"]})
+                        if stage_seen is not None and body.get("behavior"):
+                            stage_seen.add(body["behavior"])
+                    else:
+                        body["name"] = assigned
+                        self._log(run_id, "candidate_proposed", body)
+                        found.append({
+                            "name": assigned, "digest": candidate["digest"],
+                            "harness": candidate["harness"], "template_only": template_only,
+                            "beam_branch": idx + 1, "beam_parent": parent_harness.digest,
+                            "beam_parent_label": p_label,
+                            **({"base": body["base"]} if body.get("base") else {}),
+                        })
+                else:
+                    rej_status = "budget_capped" if candidate["status"] == "proposed" else candidate["status"]
+                    if relay_stage is not None:
+                        rejected.append({
+                            "name": f"r{relay_stage}b{idx + 1}{raw_name}",
+                            "status": rej_status,
+                            "problems": candidate.get("problems", []),
+                        })
+                    else:
+                        rej_name = f"b{idx + 1}{raw_name}"
+                        body["name"] = rej_name
+                        candidate["name"] = rej_name
+                        body["status"] = rej_status
+                        candidate["status"] = rej_status
+                        self._log(run_id, "candidate_rejected", body)
+            self._log_evolver_finished(
+                run_id, generation, outcome, relay_stage=relay_stage, model=chosen_model,
+                beam_branch=idx + 1, beam_parent=parent_harness.digest,
+            )
+        return found, rejected
+
     def _propose(self, run_id: str, generation: int, incumbent: Harness, view: dict[str, Any],
                  state: State, snapshot: Snapshot) -> list[dict[str, Any]]:
         config = self.config
         chosen_model = self._evolver_model_for(generation, view=view)
+        seen = state.tried | {behavior_digest(incumbent)}
+        if config.beam_width > 1 and config.candidates >= 2:
+            resolved_parents = self._resolve_beam_parents(state.frontier, incumbent)
+            if len(resolved_parents) >= 2:
+                seen |= {behavior_digest(h) for _, h in resolved_parents}
+                branch_results = self._run_beam_branches(
+                    run_id, generation, incumbent, view, snapshot, resolved_parents,
+                    total_candidates=config.candidates,
+                    total_minutes=config.evolver_minutes,
+                    total_tokens=config.evolver_tokens,
+                    chosen_model=chosen_model,
+                )
+                found, _ = self._collect_beam_candidates(
+                    run_id, generation, incumbent, branch_results, seen,
+                    budget=config.candidates, chosen_model=chosen_model,
+                )
+                return found
+
         settings = EvolverSettings(minutes=config.evolver_minutes, tokens=config.evolver_tokens,
                                    model=chosen_model, candidates=config.candidates,
                                    timeouts=config.timeouts)
         outcome = self._run_evolver_session(run_id, generation, incumbent, view, snapshot, settings=settings)
         found = []
-        seen = state.tried | {behavior_digest(incumbent)}
         for candidate in outcome["candidates"]:
             body, template_only = self._candidate_record(generation, incumbent, candidate, seen)
             if candidate["status"] == "proposed":
                 self._log(run_id, "candidate_proposed", body)
-                found.append({"name": candidate["name"], "digest": candidate["digest"],
-                              "harness": candidate["harness"], "template_only": template_only})
+                found.append({
+                    "name": candidate["name"], "digest": candidate["digest"],
+                    "harness": candidate["harness"], "template_only": template_only,
+                    **({"base": body["base"]} if body.get("base") else {}),
+                })
             else:
                 self._log(run_id, "candidate_rejected", body)
         self._log_evolver_finished(run_id, generation, outcome, model=chosen_model)
@@ -1830,8 +2313,10 @@ class Evolution:
         stage_minutes: float,
         stage_tokens: int,
         task_difficulty: dict[str, float] | None = None,
+        stage_elites: Sequence[Mapping[str, Any]] | None = None,
+        incumbent_baseline: Mapping[str, float] | None = None,
     ) -> tuple[str, list[TaskSpec], list[dict[str, Any]]]:
-        """Run one relay stage's evolver session, carry prior leader for cross-batch checks, and log its plan."""
+        """Run one relay stage's evolver session(s), carry prior leader for cross-batch checks, and log its plan."""
 
         config = self.config
         stage_tasks = select_stage_tasks(
@@ -1859,20 +2344,12 @@ class Evolution:
                 if beh and beh not in extra_known:
                     extra_known[beh] = f"本代前序接力阶段候选 {cand.get('label') or cand.get('name')}"
         chosen_model = self._evolver_model_for(generation, relay_stage=stage, view=live_view)
-        settings = EvolverSettings(minutes=stage_minutes, tokens=stage_tokens,
-                                   model=chosen_model, candidates=stage_cands,
-                                   timeouts=config.timeouts)
-        # a later stage reads the research stage 1 handed over instead of searching again: until 0.6.0 it got none,
-        # and with their own search on, the ledger's 17 later-stage builders searched twice in all
+        # In bounded Top-K beam mode, reserve 1 slot inside stage_cands for the carried leader on stage > 1
+        # so Stage 2 total candidates never inflate above Stage 1's stage_cands budget.
+        reserve_carry = 1 if (config.beam_width > 1 and stage > 1 and starting.digest != incumbent.digest
+                              and stage_cands >= 2) else 0
+        new_budget = max(1, stage_cands - reserve_carry)
         inherited = round_discovery(live_view["rounds"][-1]) if stage > 1 and live_view["rounds"] else None
-        outcome = self._run_evolver_session(
-            run_id, generation, incumbent, live_view, snapshot,
-            settings=settings, relay_stage=stage, starting=starting,
-            starting_label=starting_label if starting.digest != incumbent.digest else None,
-            extra_archived=extra_archived, extra_known=extra_known,
-            relay_note=relay_note, allow_discovery=(stage == 1), stage_tag=f"-r{stage}",
-            inherited_discovery=inherited,
-        )
         stage_found: list[dict[str, Any]] = []
         stage_rejected: list[dict[str, Any]] = []
         seen = state.tried | {behavior_digest(incumbent)} | stage_seen
@@ -1883,27 +2360,71 @@ class Evolution:
             if starting.digest != incumbent.digest
             else None
         )
-        for candidate in outcome["candidates"]:
-            body, template_only = self._candidate_record(
-                generation, incumbent, candidate, seen, duplicate_msg=dup_msg
+        beam_parents = (
+            self._resolve_beam_parents(stage_elites or (), incumbent)
+            if config.beam_width > 1 and new_budget >= 2
+            else []
+        )
+        if len(beam_parents) >= 2:
+            seen |= {behavior_digest(h) for _, h in beam_parents}
+            branch_results = self._run_beam_branches(
+                run_id, generation, incumbent, live_view, snapshot, beam_parents,
+                total_candidates=new_budget,
+                total_minutes=stage_minutes,
+                total_tokens=stage_tokens,
+                chosen_model=chosen_model,
+                relay_stage=stage,
+                relay_note=relay_note,
+                extra_archived=extra_archived,
+                extra_known=extra_known,
+                allow_discovery=(stage == 1),
+                stage_tag=f"-r{stage}",
+                inherited_discovery=inherited,
             )
-            if candidate["status"] == "proposed":
-                r_name = f"r{stage}{candidate['name']}"
-                record = {
-                    **body, "name": r_name, "local_name": candidate["name"],
-                    "label": f"g{generation}{r_name}", "template_only": template_only,
-                }
-                stage_found.append({**record, "harness": candidate["harness"]})
-                if body.get("behavior"):
-                    stage_seen.add(body["behavior"])
-            else:
-                stage_rejected.append({
-                    "name": f"r{stage}{candidate['name']}", "status": candidate["status"],
-                    "problems": candidate.get("problems", []),
-                })
+            stage_found, stage_rejected = self._collect_beam_candidates(
+                run_id, generation, incumbent, branch_results, seen,
+                budget=new_budget, chosen_model=chosen_model,
+                relay_stage=stage, stage_seen=stage_seen,
+            )
+        else:
+            settings = EvolverSettings(minutes=stage_minutes, tokens=stage_tokens,
+                                       model=chosen_model, candidates=new_budget,
+                                       timeouts=config.timeouts)
+            outcome = self._run_evolver_session(
+                run_id, generation, incumbent, live_view, snapshot,
+                settings=settings, relay_stage=stage, starting=starting,
+                starting_label=starting_label if starting.digest != incumbent.digest else None,
+                extra_archived=extra_archived, extra_known=extra_known,
+                relay_note=relay_note, allow_discovery=(stage == 1), stage_tag=f"-r{stage}",
+                inherited_discovery=inherited,
+            )
+            for candidate in outcome["candidates"]:
+                body, template_only = self._candidate_record(
+                    generation, incumbent, candidate, seen, duplicate_msg=dup_msg
+                )
+                if candidate["status"] == "proposed":
+                    r_name = f"r{stage}{candidate['name']}"
+                    record = {
+                        **body, "name": r_name, "local_name": candidate["name"],
+                        "label": f"g{generation}{r_name}", "template_only": template_only,
+                    }
+                    stage_found.append({**record, "harness": candidate["harness"]})
+                    if body.get("behavior"):
+                        stage_seen.add(body["behavior"])
+                else:
+                    stage_rejected.append({
+                        "name": f"r{stage}{candidate['name']}", "status": candidate["status"],
+                        "problems": candidate.get("problems", []),
+                    })
+            self._log_evolver_finished(run_id, generation, outcome, relay_stage=stage, model=chosen_model)
         # Cross-batch verification: carry the prior stage's advancing leader onto stage s's complementary batch
         # so multi-stage finalist selection scores its genuine cross-batch generalization.
-        if stage > 1 and stage_found and starting.digest != incumbent.digest:
+        if (
+            stage > 1
+            and stage_found
+            and starting.digest != incumbent.digest
+            and (config.beam_width == 1 or len(stage_found) < stage_cands)
+        ):
             lead_beh = behavior_digest(starting)
             if all(item.get("behavior") != lead_beh for item in stage_found):
                 prior_cand = next(
@@ -1920,7 +2441,6 @@ class Evolution:
                     "carried_leader": True,
                     "harness": starting,
                 })
-        self._log_evolver_finished(run_id, generation, outcome, relay_stage=stage, model=chosen_model)
         stage_plan_id = digest({
             "schema": "ecogym.relay-stage-plan/1",
             "run": run_id, "generation": generation, "stage": stage, "measurement": measurement,
@@ -1928,10 +2448,21 @@ class Evolution:
             "candidates": [item["digest"] for item in stage_found],
         })
         plan_cands = [{key: val for key, val in item.items() if key != "harness"} for item in stage_found]
+        stage_fast_planned = (
+            bool(stage_found)
+            and config.template_fast_track
+            and all(item.get("template_only") for item in stage_found)
+        )
+        incumbent_tasks = (
+            [task.id for task in stage_tasks if task.id not in incumbent_baseline]
+            if (stage_found and not stage_fast_planned and incumbent_baseline is not None)
+            else []
+        )
         self._log(run_id, "relay_stage_planned", {
             "generation": generation, "stage": stage, "total_stages": total_stages,
             "plan_id": stage_plan_id, "measurement": measurement,
             "tasks": [task.id for task in stage_tasks],
+            "incumbent_tasks": incumbent_tasks,
             "starting": {"digest": starting.digest, "label": starting_label},
             "candidates": plan_cands, "rejected": stage_rejected,
         })
@@ -1983,10 +2514,18 @@ class Evolution:
                 body["method_research"] = item["method_research"]
             if item.get("hypothesis"):
                 body["hypothesis"] = item["hypothesis"]
+            if item.get("beam_branch") is not None:
+                body["beam_branch"] = item["beam_branch"]
+            if item.get("beam_parent"):
+                body["beam_parent"] = item["beam_parent"]
+            if item.get("beam_parent_label"):
+                body["beam_parent_label"] = item["beam_parent_label"]
             self._log(run_id, "candidate_proposed", body)
             promoted.append({
                 "name": final_name, "digest": item["digest"], "harness": harness_obj,
                 "template_only": bool(item.get("template_only")), "relay_origin": origin,
+                **({k: item[k] for k in ("beam_branch", "beam_parent", "beam_parent_label", "base")
+                    if item.get(k) is not None}),
             })
         return promoted
 
@@ -2009,6 +2548,7 @@ class Evolution:
             if item.get("measurement") == measurement
         }
         starting, starting_label = incumbent, "incumbent"
+        stage_elites: list[dict[str, Any]] = [dict(item) for item in state.frontier[: config.beam_width]]
         extra_archived: dict[str, Harness] = {}
         stage_seen: set[str] = set()
         completed_stages: list[dict[str, Any]] = []
@@ -2028,6 +2568,8 @@ class Evolution:
                     with contextlib.suppress(HarnessError):
                         starting = resolve(leader["digest"])
                         starting_label = str(leader.get("label") or leader.get("name") or starting.name)
+                if isinstance(saved.get("elites"), list) and saved["elites"]:
+                    stage_elites = [dict(item) for item in saved["elites"][: config.beam_width]]
                 continue
 
             if saved and saved.get("plan_id"):
@@ -2040,7 +2582,8 @@ class Evolution:
                     run_id, generation, stage, total_stages, incumbent, starting, starting_label,
                     state, snapshot, measurement, completed_stages, extra_archived, stage_seen,
                     stage_cands=stage_cands, stage_minutes=stage_minutes, stage_tokens=stage_tokens,
-                    task_difficulty=difficulty,
+                    task_difficulty=difficulty, stage_elites=stage_elites,
+                    incumbent_baseline=baseline,
                 )
 
             stage_fast = (
@@ -2071,10 +2614,15 @@ class Evolution:
                 ranked = rank_stage_candidates(stage_found, stage_entries, stage_tasks, incumbent_baseline=baseline)
 
             leader = pick_stage_leader(ranked, fallback_digest=starting.digest, fallback_label=starting_label)
+            if config.beam_width > 1:
+                stage_elites = pick_stage_elites(
+                    ranked, k=config.beam_width, fallback_elites=stage_elites
+                )
             stage_body = {
                 "generation": generation, "stage": stage, "total_stages": total_stages,
                 "plan_id": stage_plan_id, "tasks": [task.id for task in stage_tasks],
                 "episodes": stage_entries, "ranking": ranked, "leader": leader,
+                **({"elites": stage_elites} if config.beam_width > 1 else {}),
                 **({"fast_track": True} if stage_fast else {}),
             }
             self._log(run_id, "relay_stage_finished", stage_body)
@@ -2227,12 +2775,15 @@ class Evolution:
 
         if len(self.tasks) < 3:
             return set()
-        incumbent_scores = {
-            entry["task"]: score
-            for entry in wave1
-            if entry.get("role") == "incumbent" and usable(entry)
-            and (score := finite_float(entry.get("score"))) is not None
-        }
+        inc_by_task: dict[str, list[float]] = {}
+        for entry in wave1:
+            if (
+                entry.get("role") == "incumbent"
+                and usable(entry)
+                and (score := finite_float(entry.get("score"))) is not None
+            ):
+                inc_by_task.setdefault(entry["task"], []).append(score)
+        incumbent_scores = {task_id: sum(vals) / len(vals) for task_id, vals in inc_by_task.items() if vals}
         if len(incumbent_scores) < len(self.tasks):
             return set()
         pruned: set[str] = set()
@@ -2336,25 +2887,35 @@ class Evolution:
                                 thread_name_prefix="fast-track") as pool:
             return list(pool.map(run_one, work_items))
 
-    def _episodes(self, run_id: str, generation: int, jobs: list[tuple[Harness, str, str | None]],
-                  snapshot: Snapshot, plan_id: str) -> list[dict[str, Any]]:
+    def _episodes(
+        self,
+        run_id: str,
+        generation: int,
+        jobs: list[tuple[Harness, str, str | None]],
+        snapshot: Snapshot,
+        plan_id: str,
+        *,
+        reused_incumbent: Sequence[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         # replicate by replicate, task by task, every version in turn: no version waits behind another's queue
+        reused = list(reused_incumbent or ())
+        active_jobs = [job for job in jobs if job[1] != "incumbent"] if reused else jobs
         specs = [(harness, role, name, task, replicate) for replicate in range(self.config.repeats)
-                 for task in self.tasks for harness, role, name in jobs]
+                 for task in self.tasks for harness, role, name in active_jobs]
         recovered, attempts = self._recover_episodes(run_id, generation, plan_id, snapshot)
 
         def run_batch(batch: Sequence[tuple[Harness, str, str | None, TaskSpec, int]]) -> list[dict[str, Any]]:
             return self._run_episode_pool(batch, recovered, attempts, run_id, generation, snapshot, plan_id)
 
         if not (self.config.early_prune and generation > 0 and self.config.repeats >= 2):
-            return run_batch(specs)
+            return [*reused, *run_batch(specs)]
 
         wave1_specs = [spec for spec in specs if spec[4] == 0]
         wave2_specs = [spec for spec in specs if spec[4] > 0]
         wave1_results = run_batch(wave1_specs)
-        pruned = self._prunable_candidates(wave1_results, jobs)
+        pruned = self._prunable_candidates([*reused, *wave1_results], jobs)
         if not pruned:
-            return [*wave1_results, *run_batch(wave2_specs)]
+            return [*reused, *wave1_results, *run_batch(wave2_specs)]
         kept_specs = [spec for spec in wave2_specs if spec[2] not in pruned]
         pruned_entries = [
             {"episode": None, "task": task.id, "harness": harness.digest, "role": role, "candidate": name,
@@ -2363,7 +2924,7 @@ class Evolution:
             for harness, role, name, task, replicate in wave2_specs
             if name in pruned
         ]
-        return [*wave1_results, *run_batch(kept_specs), *pruned_entries]
+        return [*reused, *wave1_results, *run_batch(kept_specs), *pruned_entries]
 
     def _episode(self, run_id: str, generation: int, harness: Harness, role: str, name: str | None,
                  task: TaskSpec, replicate: int, snapshot: Snapshot, plan_id: str,

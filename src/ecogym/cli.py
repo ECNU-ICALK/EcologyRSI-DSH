@@ -365,8 +365,7 @@ def cmd_dsh_install(args: argparse.Namespace) -> int:
             raise ValueError(f"--env takes KEY=VALUE, not {item!r}")
         env[key] = value
     try:
-        result = install(profile=args.profile, home=args.home, ledger=args.ledger, env=env,
-                         keep_legacy=args.keep_legacy)
+        result = install(profile=args.profile, home=args.home, ledger=args.ledger, env=env)
     except (RuntimeError, OSError) as error:
         print(f"ecogym: {error}", file=sys.stderr)
         return 2
@@ -379,8 +378,6 @@ def cmd_dsh_install(args: argparse.Namespace) -> int:
           f"  settings:   {result['settings']}")
     for key, value in result["env"].items():
         print(f"              {key}={value}")
-    if result["legacy_backup"]:
-        print(f"  removed the EcologyRSI plugin block from cordis.patch.yml (backup {result['legacy_backup']})")
     for note in result.get("notes") or []:
         print(f"  note: {note}")
     if not check["agent_runtime_found"]:
@@ -776,6 +773,8 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
                               template_fast_track=args.template_fast_track,
                               auto_fast_track=args.auto_fast_track,
                               early_prune=args.early_prune,
+                              beam_width=args.beam_width,
+                              reuse_incumbent=args.reuse_incumbent,
                               use_prior_runs=args.use_prior_runs,
                               relay_stages=args.relay_stages,
                               relay_batch=args.relay_batch,
@@ -1149,8 +1148,6 @@ def _add_dsh_commands(commands) -> None:
                              help="extra environment for the service (repeatable); ECOGYM_DATA_ROOT, "
                                   "ECOGYM_RUNTIME_PYTHON, ECOGYM_DSH_BIN and ECOGYM_CACHE_DIR are taken from "
                                   "this shell")
-            sub.add_argument("--keep-legacy", action="store_true",
-                             help="leave the EcologyRSI plugin block in the profile's cordis.patch.yml")
     auto = _add_subcommand(dshs, "autostart", cmd_dsh_autostart,
                            "macOS: launchd starts `dsh --profile web --no-open` at login and after "
                            "a crash (on), stops it and removes the job (off), or reports it")
@@ -1207,10 +1204,16 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
     start.add_argument("--template-fast-track", action=argparse.BooleanOptionalAction, default=False,
                        help="evaluate pure template-only rounds deterministically without LLM agent episodes")
     start.add_argument("--auto-fast-track", action=argparse.BooleanOptionalAction, default=True,
-                       help="do so by itself when the last round's agents kept their start template in 90%% of "
+                       help="do so by itself when the last round's agents kept their start template in 85%% of "
                             "their episodes, except in the last generation (on by default)")
-    start.add_argument("--early-prune", action=argparse.BooleanOptionalAction, default=False,
-                       help="prune clearly dominated candidates after replicate 0 when repeats >= 2")
+    start.add_argument("--early-prune", action=argparse.BooleanOptionalAction, default=True,
+                       help="prune clearly dominated candidates after replicate 0 when repeats >= 2 (on by default)")
+    start.add_argument("--beam-width", type=int, default=1,
+                       help="bounded Top-K elite frontier width (1-4); splits the fixed candidate budget across K "
+                            "parents so each evolves independently without multiplying episodes")
+    start.add_argument("--reuse-incumbent", action=argparse.BooleanOptionalAction, default=False,
+                       help="reuse verified recent same-measurement incumbent episodes instead of re-running "
+                            "incumbent every generation (off by default)")
     start.add_argument("--use-prior-runs", action=argparse.BooleanOptionalAction, default=False,
                        help="expose prior runs' candidates, archives, and notes to the evolver (off by default so "
                             "each run is independent)")

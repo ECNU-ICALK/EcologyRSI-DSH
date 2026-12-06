@@ -1,0 +1,123 @@
+# Forecast 4-species microalgae microcosm community log-densities 1, 2, and 3 days ahead (Block 2).
+id = "microcosm.b2.community@1"
+title = "微宇宙藻类群落 Block 2（B2_RD_N100）：4 活跃物种 1/2/3 天对数密度预测"
+dataset = "microcosm_algae_b2_2026"
+episodes = ["B2_RD_N100"]
+horizons = [1, 2, 3]
+history_steps = 2
+history_scope = "partition"
+block_steps = 5
+season_steps = 1
+knowledge_files = ["../knowledge.md"]
+notes = """
+Block 2（光色×氮×磷 与 光强梯度）微宇宙实验：20 个活跃群落 × 12 天（第 6→7 天 25 倍稀释传代），
+目标为 4 个活跃藻种（SYNWSP/CHLRE/SCESP/CHLVU，多芒藻 S3 未生长已排除）的 log10(1 + cells/mL)。
+图像采集失败孔记为 NaN；每个 12 天轨迹占 15 天槽位（含 3 天 NaN 间隔）。
+"""
+
+[[targets]]
+name = "log_synwsp"
+weight = 0.25
+bounds = [0.0, 8.0]
+
+[[targets]]
+name = "log_chlre"
+weight = 0.25
+bounds = [0.0, 8.0]
+
+[[targets]]
+name = "log_scesp"
+weight = 0.25
+bounds = [0.0, 8.0]
+
+[[targets]]
+name = "log_chlvu"
+weight = 0.25
+bounds = [0.0, 8.0]
+
+[exogenous]
+roles = ["community_state", "action", "environment", "community"]
+min_coverage = 0.2
+
+[exogenous.max_fill_age]
+community_state = 0
+action = 0
+environment = 0
+community = 0
+
+[baselines]
+menu = ["persistence"]
+tie_tolerance = 1e-12
+
+[protocol]
+kind = "four_stage"
+train_fraction = 0.64
+feedback_fraction = 0.45
+development_fraction = 0.18
+feedback_gap = 1
+embargo = 3
+calibration_percent = 65
+min_fit_origins = 40
+min_fit_blocks = 10
+min_uq_rows = 30
+min_uq_blocks = 6
+
+[gates]
+min_delta = 0.005
+confidence = 0.95
+resamples = 1000
+min_blocks = 8
+moving_block = 3
+min_starts = 4
+cell_alpha = 0.05
+cell_cap = 0.03
+
+# ---- seed methods -----------------------------------------------------------
+[presets.expert]
+solver = "microcosm.community_growth@1"
+note = "presence-gated ecological growth + scheduled dilution shock + competitor crowding ridge"
+
+[presets.expert.params]
+alpha = 10.0
+scale = 1.0
+drivers = [
+    "culture_day",
+    "post_dilution",
+    "days_since_dilution",
+    "log_total_density",
+    "richness",
+    "phosphorus_wc_pct",
+    "nd_filter_level",
+]
+
+[presets.expert.params.inoculation_columns]
+log_synwsp = "inoc_synwsp_frac"
+log_chlre = "inoc_chlre_frac"
+log_scesp = "inoc_scesp_frac"
+log_chlvu = "inoc_chlvu_frac"
+
+[presets.expert.params.dilution_columns]
+"1" = "dilution_next_1d"
+"2" = "dilution_within_2d"
+"3" = "dilution_within_3d"
+
+[presets.recipe_seed]
+solver = "recipe_ridge@1"
+note = "target lags + scheduled dilution, culture day, crowding, richness and phosphorus"
+
+[presets.recipe_seed.params]
+alpha = 0.5
+anchor = "baseline"
+scale = 0.7
+terms = [
+    { op = "target_lag", k = 0 },
+    { op = "target_lag", k = 1 },
+    { op = "exogenous", col = "culture_day", lag = 0 },
+    { op = "exogenous", col = "post_dilution", lag = 0 },
+    { op = "exogenous", col = "dilution_next_1d", lag = 0 },
+    { op = "exogenous", col = "dilution_within_2d", lag = 0 },
+    { op = "exogenous", col = "dilution_within_3d", lag = 0 },
+    { op = "exogenous", col = "log_total_density", lag = 0 },
+    { op = "exogenous", col = "richness", lag = 0 },
+    { op = "exogenous", col = "phosphorus_wc_pct", lag = 0 },
+]

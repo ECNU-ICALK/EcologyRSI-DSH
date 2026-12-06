@@ -205,7 +205,7 @@ SESSION_FIELDS = ("status", "model", "seconds", "tokens", "metered_tokens", "llm
 
 
 def evolver_session(view: dict[str, Any], generation: int, *, steps: bool = True,
-                    stage: int | None = None) -> dict[str, Any] | None:
+                    stage: int | None = None, branch: int | None = None) -> dict[str, Any] | None:
     """The evolver session of ``generation`` in the run ``view`` (``evolution.fold``): the round's facts, the
     ``summarize`` of its session and, with ``steps``, its threads (``episodes.transcripts``). None when the
     generation had no evolver session (generation 0, or a round that ended before one finished)."""
@@ -214,14 +214,34 @@ def evolver_session(view: dict[str, Any], generation: int, *, steps: bool = True
     if not rounds:
         return None
     round_ = rounds[-1]  # a round interrupted and run again: the last attempt
-    evolver = round_["evolver"]
+    container: dict[str, Any] = round_
     stage_entry: dict[str, Any] | None = None
     if stage is not None:
         stage_entry = next((item for item in round_.get("relay_stages") or ()
                             if item.get("stage") == stage and item.get("evolver")), None)
         if stage_entry is None:
             return None
-        evolver = stage_entry["evolver"]
+        container = stage_entry
+    beam_list = list(container.get("beam_evolvers") or ())
+    if branch is not None:
+        if beam_list:
+            matched = next((item for item in beam_list if item.get("beam_branch") == branch), None)
+            if matched is None:
+                return None
+            evolver = matched
+        elif container["evolver"].get("beam_branch") == branch or branch == 1:
+            evolver = container["evolver"]
+        else:
+            return None
+    else:
+        evolver = container["evolver"]
+        if not (evolver.get("trajectory") or {}).get("dir") and beam_list:
+            recorded_beam = next(
+                (item for item in reversed(beam_list) if (item.get("trajectory") or {}).get("dir")),
+                None,
+            )
+            if recorded_beam is not None:
+                evolver = recorded_beam
     directory = str((evolver.get("trajectory") or {}).get("dir") or "")
     found = session_threads(Path(directory) / "llm_calls.jsonl.gz", (), PANEL_LIMITS, arguments=True) \
         if directory else []
@@ -231,20 +251,43 @@ def evolver_session(view: dict[str, Any], generation: int, *, steps: bool = True
             item.pop("arguments", None)  # its text holds the same, written out
     if stage_entry is not None:
         raw_candidates = stage_entry.get("candidates") or ()
-        candidates = [{**{key: candidate.get(key) for key in ("name", "label", "digest", "summary", "base")
+        candidates = [{**{key: candidate.get(key) for key in ("name", "label", "digest", "summary", "base",
+                                                              "beam_branch", "beam_parent", "beam_parent_label",
+                                                              "hypothesis")
                           if key in candidate},
                        "status": "carried" if candidate.get("carried_leader") else candidate.get("status", "proposed")}
                       for candidate in raw_candidates]
     else:
-        candidates = [{key: candidate.get(key) for key in ("name", "status", "digest", "summary", "base")}
+        candidates = [{**{key: candidate.get(key) for key in ("name", "status", "digest", "summary", "base")},
+                       **({key: candidate[key]
+                           for key in ("beam_branch", "beam_parent", "beam_parent_label", "hypothesis")
+                           if key in candidate})}
                       for candidate in round_["candidates"]]
-    result = {"run_id": view["run_id"], "generation": generation, "incumbent": round_["incumbent"],
-              "started_at": round_["started_at"], "session": {key: evolver.get(key) for key in SESSION_FIELDS},
-              "final_text": evolver.get("final_text") or "", "notes": round_["notes"],
-              "candidates": candidates,
-              "turns": len({(index, item["step"]) for index, thread in enumerate(found) for item in thread["steps"]
-                            if "step" in item}),
-              "recorded": bool(found), **summary}
+    result: dict[str, Any] = {
+        "run_id": view["run_id"], "generation": generation, "incumbent": round_["incumbent"],
+        "started_at": round_["started_at"], "session": {key: evolver.get(key) for key in SESSION_FIELDS},
+        "final_text": evolver.get("final_text") or "", "notes": round_["notes"],
+        "candidates": candidates,
+        "turns": len({(index, item["step"]) for index, thread in enumerate(found) for item in thread["steps"]
+                      if "step" in item}),
+        "recorded": bool(found), **summary,
+    }
+    if evolver.get("beam_branch") is not None:
+        result["beam_branch"] = evolver.get("beam_branch")
+    if evolver.get("beam_parent"):
+        result["beam_parent"] = evolver.get("beam_parent")
+    if beam_list:
+        result["beam_branches"] = [
+            {
+                "branch": item.get("beam_branch"),
+                "parent": item.get("beam_parent"),
+                "status": item.get("status"),
+                "model": item.get("model"),
+                "seconds": item.get("seconds"),
+                "tokens": item.get("tokens"),
+            }
+            for item in beam_list
+        ]
     if stage_entry is not None:
         result["stage"] = stage
         result["total_stages"] = stage_entry.get("total_stages")

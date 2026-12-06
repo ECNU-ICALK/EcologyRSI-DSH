@@ -17,7 +17,7 @@ from ..data.catalog import dataset_spec, register_dataset
 from ..task.spec import check_task, register_task
 from ..task.suite import check_suite, register_suite
 
-BUILTIN = ("ecogym.domains.greenhouse",)
+BUILTIN = ("ecogym.domains.greenhouse", "ecogym.domains.microcosm")
 _LOADED: dict[str, ModuleType] = {}
 
 
