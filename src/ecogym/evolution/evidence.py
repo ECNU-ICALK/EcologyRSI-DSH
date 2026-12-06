@@ -42,6 +42,8 @@ import difflib
 import gzip
 import json
 import re
+import tarfile
+import zipfile
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -57,11 +59,15 @@ from ..episodes.tools import (
     SINGLE_WINDOW_SELECTION,
     instruction_warnings,
     selection_rule_text,
+    template_structure_warnings,
 )
 from ..episodes.trajectory import attempt_files, best_attempt_program, submission_files
 from ..episodes.transcripts import session_threads
+from ..episodes.workspace import LOCAL_STAGE
+from ..kernel.canonical import is_finite
 from ..kernel.ledger import Ledger
-from .fold import SCORED_STATUSES, fold
+from .experience import build_experience_artifacts, episode_note_veracity_badge
+from .fold import SCORED_STATUSES, fold, round_episodes
 
 FINAL_REPORT_LIMIT = 6000
 NOTE_LIMIT = 1200
@@ -85,20 +91,13 @@ RUN_STATUS = {"running": "运行中或已中断", "finished": "已完成", "fail
 
 
 def _signed(value: Any, digits: int = 3) -> str:
-    return f"{value:+.{digits}f}" if isinstance(value, (int, float)) and np.isfinite(value) else "–"
-
-
-def _finite(value: Any) -> bool:
-    """A number that can be formatted and averaged: the ledger stores NaN and infinity as null (a cell without a
-    single forecast has no RMSE), so a record read back may hold None where the judge had NaN."""
-
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and bool(np.isfinite(value))
+    return f"{value:+.{digits}f}" if is_finite(value) else "–"
 
 
 def _number(value: Any, spec: str) -> str:
-    """``value`` formatted with ``spec``, "–" when it is missing (``_finite``)."""
+    """``value`` formatted with ``spec``, "–" when it is missing (``is_finite``)."""
 
-    return format(value, spec) if _finite(value) else "–"
+    return format(value, spec) if is_finite(value) else "–"
 
 
 def _minutes(at: str, start: str) -> str:
@@ -193,7 +192,7 @@ def episode_summary(record: dict[str, Any], *, role: str) -> str:
             loc_skill = loc_cell.get("skill") if isinstance(loc_cell, dict) else None
             lines.append(f"| {cell_key} | {_signed(cell.get('skill'))} | {_signed(loc_skill)} | "
                          f"{_number(cell.get('rmse'), '.4g')} | {_number(cell.get('baseline_rmse'), '.4g')} |")
-        if (scored.get("cells") and all(_finite(cell.get("skill")) and abs(cell["skill"]) < 1e-9
+        if (scored.get("cells") and all(is_finite(cell.get("skill")) and abs(cell["skill"]) < 1e-9
                                         for cell in scored["cells"])
                 and abs(local.get("score") or 0.0) > 1e-9):
             # 2026-11-01: a program at +0.105 on the local check forecast the baseline exactly in the hidden period
@@ -296,54 +295,35 @@ def _attribution_rows(attribution: dict[str, Any], round_: dict[str, Any], recor
         scored = record.get("scored") or {}
         label = "incumbent" if entry.get("role") == "incumbent" else entry.get("candidate")
         template = templates.get((label, entry.get("task")))
-        if (not _entry_scored_usable(entry, scored) or scored.get("start") or scored.get("auto")
+        if (not _entry_scored_usable(entry, scored) or scored.get("start")
+                or (scored.get("auto") and not scored.get("auto_ratchet"))
                 or type(scored.get("n")) is not int or template is None
                 or not isinstance(scored.get("score"), (int, float))):
             continue
-        submission = next((item for item in record.get("submissions") or [] if item.get("n") == scored["n"]), {})
+        ratchet = bool(scored.get("auto_ratchet"))
+        source_pool = (record.get("evaluations") or []) if ratchet else (record.get("submissions") or [])
+        submission = next((item for item in source_pool if item.get("n") == scored["n"]), {})
         local = (submission.get("local_selection") or {}).get("delta")
         if not isinstance(local, (int, float)):
             start = ((record.get("start") or {}).get("local") or {}).get("score")
             score = (submission.get("local") or {}).get("score")
             local = score - start if isinstance(score, (int, float)) and isinstance(start, (int, float)) else None
-        replaced.append((scored["score"] - template, entry, scored["n"], local))
+        replaced.append((scored["score"] - template, entry, scored["n"], local, ratchet))
     if replaced:
         replaced.sort(key=lambda item: item[0])
         worse = sum(1 for hidden, *_ in replaced if hidden < 0)
         lines += ["", f"提交替换了模板的回合 {len(replaced)} 个：隐藏期上比模板好 {len(replaced) - worse} 个、"
                       f"差 {worse} 个，平均 {_signed(_mean([hidden for hidden, *_ in replaced]), 4)}。从最差的开始列出"
                       "（本地增益是这次提交在本地检验期上相对模板的增益）："]
-        for hidden, entry, number, local in replaced[:REPLACEMENT_LINES]:
+        for hidden, entry, number, local, ratchet in replaced[:REPLACEMENT_LINES]:
             version = "在任" if entry.get("role") == "incumbent" else f"候选 {entry.get('candidate')}"
+            what = f"第 {number} 次本地检验（自动保底）" if ratchet else f"第 {number} 次提交"
             lines.append(f"- {version} `{entry.get('task')}` 重复 {entry.get('replicate', 0)}"
-                         f"（`{entry.get('episode')}`）：第 {number} 次提交，本地 {_signed(local, 4)} → "
+                         f"（`{entry.get('episode')}`）：{what}，本地 {_signed(local, 4)} → "
                          f"隐藏期 {_signed(hidden, 4)}")
         if len(replaced) > REPLACEMENT_LINES:
             lines.append(f"- 另有 {len(replaced) - REPLACEMENT_LINES} 个，见各回合的 summary.md。")
     return lines
-
-
-def _round_all_episodes(round_: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """All scored/recorded episodes of a round, including its intra-generation relay stages (deduplicated)."""
-
-    seen: set[str] = set()
-    items: list[dict[str, Any]] = []
-    for stage in round_.get("relay_stages") or ():
-        for entry in stage.get("episodes") or ():
-            ep = entry.get("episode")
-            if ep and ep in seen:
-                continue
-            if ep:
-                seen.add(ep)
-            items.append(entry)
-    for entry in round_.get("episodes") or ():
-        ep = entry.get("episode")
-        if ep and ep in seen:
-            continue
-        if ep:
-            seen.add(ep)
-        items.append(entry)
-    return items
 
 
 def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Sequence[str],
@@ -357,7 +337,7 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
     templates: dict[str, dict[str, float]] = {}  # harness -> task -> its template judged on the fast track
     unconfirmed_judge = 0
     for round_ in view["rounds"]:
-        for item in _round_all_episodes(round_):
+        for item in round_episodes(round_):
             if item.get("fast_track"):
                 if (item.get("status") == "finished" and isinstance(item.get("score"), (int, float))
                         and score_usable(item.get("score_status"), item.get("score_rejudged"))):
@@ -365,7 +345,7 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                 continue
             record = records.get(item.get("episode") or "")
             scored = (record or {}).get("scored")
-            if not scored or item.get("status") not in SCORED_STATUSES or not _finite(scored.get("score")):
+            if not scored or item.get("status") not in SCORED_STATUSES or not is_finite(scored.get("score")):
                 continue
             if not _entry_scored_usable(item, scored):
                 unconfirmed_judge += 1
@@ -376,7 +356,7 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                 counts[0] += bool(scored.get("start"))
                 counts[1] += 1
             for cell in scored.get("cells") or ():
-                if _finite(cell.get("skill")):  # null: the cell had no forecast
+                if is_finite(cell.get("skill")):  # null: the cell had no forecast
                     cells.setdefault(item["harness"], {}).setdefault(item["task"], {}).setdefault(
                         cell["cell"], []).append(cell["skill"])
     incumbent = view["incumbent"]
@@ -422,8 +402,12 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                       "按模板评分的回合：" + "；".join(f"{names.get(harness, '')} `{harness[:12]}` {done}/{total}"
                                                 for harness, (done, total) in kept.items()) + "。"]
     measured = [round_ for round_ in view["rounds"] if round_["finished"] and round_.get("template_attribution")]
+    usable_measured = [
+        round_ for round_ in measured
+        if (round_.get("template_attribution") or {}).get("status") in ("complete", "partial")
+    ]
     if measured:
-        round_ = measured[-1]
+        round_ = usable_measured[-1] if usable_measured else measured[-1]
         attribution = round_["template_attribution"]
         lines += ["", f"## 第 {round_['generation']} 代的起始模板与提交表现", "",
                   "固定模板和各回合提交在相同的开发期预测起点评分。回合超出模板的分差含候选选择与运行波动，"
@@ -608,30 +592,111 @@ def archive(view: dict[str, Any], archived: Mapping[str, Any] | None = None) -> 
             if candidate.get("proposal"):
                 lines += ["", "提案（节选）：", "", "> " + _clip(candidate["proposal"], 1500).replace("\n", "\n> ")]
             lines.append("")
+        promoted_digests = {c.get("digest") for c in round_["candidates"] if c.get("digest")}
+        relay_stages = round_.get("relay_stages") or ()
+        if relay_stages:
+            screened_lines: list[str] = []
+            for st in relay_stages:
+                rankings = {r.get("name"): r for r in (st.get("ranking") or ()) if isinstance(r, dict)}
+                for cand in st.get("candidates") or ():
+                    if cand.get("carried_leader") or (cand.get("digest") and cand["digest"] in promoted_digests):
+                        continue
+                    rank = rankings.get(cand.get("name")) or {}
+                    raw_delta = rank.get("mean_delta") if is_finite(rank.get("mean_delta")) else rank.get("delta")
+                    raw_mean = rank.get("mean_score") if is_finite(rank.get("mean_score")) else rank.get("mean")
+                    delta_s = _signed(raw_delta, 4)
+                    mean_s = _signed(raw_mean, 4)
+                    ver = str(cand.get("digest") or "无有效版本")[:12]
+                    summ = _clip(cand.get("summary", ""), 240)
+                    screened_lines.append(
+                        f"- 接力阶段 {st.get('stage')} 候选 `{cand.get('label') or cand.get('name')}` `{ver}`："
+                        f"初筛 Δ {delta_s}（均分 {mean_s}，未晋级终审）。{summ}"
+                    )
+            if screened_lines:
+                lines += ["### 接力初筛未晋级候选（避免重复试错）", "", *screened_lines, ""]
         if round_["notes"]:
             lines += ["评审员的笔记：", *[f"- [{note.get('kind')}] {_clip(note.get('text', ''), NOTE_LIMIT)}"
                                     for note in round_["notes"]], ""]
     return "\n".join(lines) + "\n"
 
 
-def lessons(records: Iterable[dict[str, Any]], names: dict[str, str]) -> str:
+def _template_score_map(
+    view: Mapping[str, Any], records: Mapping[str, Mapping[str, Any]]
+) -> dict[tuple[str, str], float]:
+    """Collect known hidden-stage template scores keyed by ``(harness_digest, task_id)`` with zero extra judging."""
+
+    found: dict[tuple[str, str], float] = {}
+    for round_ in view.get("rounds") or ():
+        attr = round_.get("template_attribution") or {}
+        for arm in (attr.get("arms") or {}).values():
+            if not isinstance(arm, Mapping):
+                continue
+            h_dig = str(arm.get("harness") or "")
+            for tid, row in (arm.get("tasks") or {}).items():
+                tpl = (row.get("template") or {}) if isinstance(row, Mapping) else {}
+                sc = tpl.get("score")
+                if h_dig and tpl.get("status") == "ok" and isinstance(sc, (int, float)) and is_finite(sc):
+                    found[(h_dig, str(tid))] = float(sc)
+        for item in round_episodes(round_):
+            if (
+                item.get("fast_track")
+                and item.get("status") == "finished"
+                and score_usable(item.get("score_status"), item.get("score_rejudged"))
+                and isinstance(item.get("score"), (int, float))
+                and is_finite(item["score"])
+            ):
+                h_dig = str(item.get("harness") or "")
+                tid = str(item.get("task") or "")
+                if h_dig and tid:
+                    found.setdefault((h_dig, tid), float(item["score"]))
+    for rec in records.values():
+        scored = rec.get("scored") or {}
+        h_dig = str((rec.get("harness") or {}).get("digest") or "")
+        tid = str(rec.get("task_id") or "")
+        sc = scored.get("score")
+        if (
+            h_dig and tid and scored.get("start")
+            and score_usable(scored.get("status"), scored.get("rejudged"))
+            and isinstance(sc, (int, float)) and is_finite(sc)
+        ):
+            found.setdefault((h_dig, tid), float(sc))
+    return found
+
+
+def lessons(
+    records: Iterable[dict[str, Any]],
+    names: dict[str, str],
+    *,
+    transcripts_by_ep: Mapping[str, str] | None = None,
+    template_scores: Mapping[tuple[str, str], float] | None = None,
+) -> str:
     groups: dict[str, list[str]] = {"lesson": [], "dead_end": [], "finding": []}
     seen: set[str] = set()
+    tx_map = transcripts_by_ep or {}
+    tpl_map = template_scores or {}
     for record in records:
         harness = (record.get("harness") or {}).get("digest", "")
+        tid = str(record.get("task_id") or "")
+        ep_id = str(record.get("episode") or "")
+        tpl_score = tpl_map.get((harness, tid))
+        tx_text = tx_map.get(ep_id, "")
         for note in record["notes"]:
             text = _clip(note.get("text", ""), NOTE_LIMIT)
             if not text or text in seen:
                 continue
             seen.add(text)
-            tag = f"（`{record['task_id']}`，{names.get(harness, '')} `{harness[:12]}`，{record['episode']}）"
-            groups.setdefault(note.get("kind", "finding"), []).append(f"- {text} {tag}")
+            badge = episode_note_veracity_badge(
+                record, text, template_score=tpl_score, transcript_text=tx_text
+            )
+            prefix = f"{badge} " if badge else ""
+            tag = f"（`{tid}`，{names.get(harness, '')} `{harness[:12]}`，{ep_id}）"
+            groups.setdefault(note.get("kind", "finding"), []).append(f"- {prefix}{text} {tag}")
     titles = {"lesson": "经验（lesson）", "dead_end": "无效方向（dead_end）", "finding": "发现（finding）"}
-    lines = ["# 内循环智能体的笔记", "",
-             "智能体在回合中用 note 记下的内容，按类型汇总、去重。"
+    lines = ["# 内循环智能体的笔记（含宿主客观可信度徽章）", "",
+             "智能体在回合中用 note 记下的内容，按类型汇总、去重，并由宿主按隐藏期实测与轨迹核验自动标注客观徽章。"
              "注意：智能体只能看到较短的可见期与本地检验期，本地单窗的弱格或调参结论在更长隐藏期上常常反转"
-             "（例如本地很弱的格在隐藏期可能很强），"
-             "吸收进 `memory/lessons.md` 前请先对照 `overview.md` 的隐藏期逐格表核实。", ""]
+             "（标 `❌ 反转` 或 `⚠ 声称多窗/前滚验证但未检出对应记录` 的条目切勿直接写入 `memory/lessons.md`），"
+             "吸收前请先对照 `overview.md` 与 `experience_bank.md` 核实。", ""]
     for kind, items in groups.items():
         if items:
             lines += [f"## {titles.get(kind, kind)}", "", *items, ""]
@@ -731,7 +796,7 @@ def contrast_pairs(view: dict[str, Any], records: dict[str, dict[str, Any]]) -> 
 
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for round_ in view["rounds"]:
-        for item in _round_all_episodes(round_):
+        for item in round_episodes(round_):
             record = records.get(item.get("episode") or "")
             if (record is not None and _entry_scored_usable(item, record.get("scored"))
                     and isinstance((record.get("scored") or {}).get("score"), float)):
@@ -847,6 +912,7 @@ def prior_runs(ledger: Ledger, view: dict[str, Any], runs: Sequence[dict[str, An
         lines = [f"## `{run_id}`（{str(other.get('started_at', ''))[:10]}，起点 {seed.get('name', '')} "
                  f"`{str(seed.get('digest', ''))[:12]}`，{status}，采纳 {len(other['adoptions'])} 次；{tasks}）", ""]
         for round_ in rounds:
+            promoted_digests = {c.get("digest") for c in round_["candidates"] if c.get("digest")}
             for candidate in round_["candidates"]:
                 decision = candidate.get("decision") or {}
                 result = (f"Δ {_signed(decision['delta'], 4)}，{decision.get('reason')}"
@@ -858,6 +924,19 @@ def prior_runs(ledger: Ledger, view: dict[str, Any], runs: Sequence[dict[str, An
                 lines.append(f"- 第 {round_['generation']} 代候选 {candidate['name']} "
                              f"`{str(candidate.get('digest') or '')[:12]}`：{result}{adopted}。"
                              f"{_clip(candidate.get('summary', ''), 300)}{copy}")
+            for st in round_.get("relay_stages") or ():
+                rankings = {r.get("name"): r for r in (st.get("ranking") or ()) if isinstance(r, dict)}
+                for cand in st.get("candidates") or ():
+                    if cand.get("carried_leader") or (cand.get("digest") and cand["digest"] in promoted_digests):
+                        continue
+                    rank = rankings.get(cand.get("name")) or {}
+                    raw_delta = rank.get("mean_delta") if is_finite(rank.get("mean_delta")) else rank.get("delta")
+                    delta_s = _signed(raw_delta, 4)
+                    lines.append(
+                        f"- 第 {round_['generation']} 代接力阶段 {st.get('stage')} 候选 "
+                        f"`{cand.get('label') or cand.get('name')}` `{str(cand.get('digest') or '')[:12]}`："
+                        f"初筛 Δ {delta_s}（未晋级终审）。{_clip(cand.get('summary', ''), 240)}"
+                    )
         if other["notes"]:
             lines += ["", "评审员的笔记：", *[f"- [{note.get('kind')}] {_clip(note.get('text', ''), 600)}"
                                          for note in other["notes"]]]
@@ -922,7 +1001,7 @@ def _invoked_skills_from_calls(record: dict[str, Any]) -> set[str] | None:
                         continue
                     if isinstance(args, dict) and args.get("name"):
                         found.add(str(args["name"]).lower())
-    except OSError:
+    except (OSError, EOFError, zipfile.BadZipFile):
         return None
     return found
 
@@ -970,6 +1049,336 @@ def _best_eval_detail(record: dict[str, Any]) -> tuple[float | None, bool, str]:
     return best_score, any_passed, best_reason
 
 
+def _subset_skill(err: np.ndarray, base_err: np.ndarray, mask: np.ndarray) -> float | None:
+    ok = mask & np.isfinite(err) & np.isfinite(base_err)
+    if int(ok.sum()) < 4:
+        return None
+    rmse = float(np.sqrt(np.mean(err[ok] ** 2)))
+    b_rmse = float(np.sqrt(np.mean(base_err[ok] ** 2)))
+    denom = max(rmse, b_rmse)
+    if denom <= 1e-12:
+        return 0.0
+    return (b_rmse - rmse) / denom
+
+
+def _causal_radiation_column(origins: Any) -> str | None:
+    cols = getattr(origins, "columns", None)
+    if not cols:
+        return None
+    for preferred in ("outside_radiation", "solar_radiation", "global_radiation", "radiation"):
+        if preferred in cols:
+            return preferred
+    for col in cols:
+        low = str(col).lower()
+        if ("radiation" in low or "solar" in low) and "cum" not in low:
+            return str(col)
+    return None
+
+
+def render_local_residual_profile(
+    local_evals: Mapping[str, Any] | None,
+    season_by_task: Mapping[str, int] | None = None,
+) -> list[str]:
+    """Zero-leakage physical regime & causal transition breakdown strictly from ``LOCAL_STAGE`` (calibration_uq).
+
+    Flags the dominant error-energy diurnal phase by **normalized MSE share** (not lowest relative skill, which
+    previously misflagged low-variance nighttime Q1), and splits transition/radiation regimes strictly on
+    origin-known causal observables (eliminating denominator selection bias from future ``|base_err|``).
+    """
+
+    if not local_evals:
+        return []
+    diurnal_phase_labels = (
+        (0, "Q1 夜间/黎明前 [0, S/4)"),
+        (1, "Q2 日出/上午爬坡 [S/4, S/2)"),
+        (2, "Q3 正午/午后峰值 [S/2, 3S/4)"),
+        (3, "Q4 傍晚/入夜过渡 [3S/4, S)"),
+    )
+    generic_phase_labels = (
+        (0, "Q1 周期第1象限 [0, S/4)"),
+        (1, "Q2 周期第2象限 [S/4, S/2)"),
+        (2, "Q3 周期第3象限 [S/2, 3S/4)"),
+        (3, "Q4 周期第4象限 [3S/4, S)"),
+    )
+    seen_seasons: set[int] = set()
+    phase_vals: dict[int, list[float]] = {0: [], 1: [], 2: [], 3: []}
+    phase_mse_shares: dict[int, list[float]] = {0: [], 1: [], 2: [], 3: []}
+    phase_base_shares: dict[int, list[float]] = {0: [], 1: [], 2: [], 3: []}
+    jump_by_h: dict[int, list[float]] = {}
+    steady_by_h: dict[int, list[float]] = {}
+    jump_mse_by_h: dict[int, list[float]] = {}
+    high_rad_by_h: dict[int, list[float]] = {}
+    low_rad_by_h: dict[int, list[float]] = {}
+    high_rad_mse_by_h: dict[int, list[float]] = {}
+
+    for task_id, ev in local_evals.items():
+        stage = getattr(ev, "stage", None)
+        if stage is None or getattr(stage, "name", None) != LOCAL_STAGE:
+            continue  # strictly enforce zero hidden-stage / sealed-stage access
+        pred = getattr(ev, "predicted", None)
+        obs = getattr(stage, "observed", None)
+        base = getattr(stage, "baseline", None)
+        times = getattr(stage, "time", None)
+        cells = getattr(stage, "cells", None)
+        origins = getattr(stage, "origins", None)
+        if pred is None or obs is None or base is None or times is None or not cells:
+            continue
+        season = int((season_by_task or {}).get(task_id) or 24)
+        seen_seasons.add(season)
+        pred_arr = np.asarray(pred, dtype=float)
+        obs_arr = np.asarray(obs, dtype=float)
+        base_arr = np.asarray(base, dtype=float)
+        if pred_arr.ndim != 2 or pred_arr.shape != obs_arr.shape or base_arr.shape != obs_arr.shape:
+            continue
+        err_mat = pred_arr - obs_arr
+        base_err_mat = base_arr - obs_arr
+        t_arr = np.asarray(times, dtype=np.int64)
+
+        rad_arr: np.ndarray | None = None
+        rad_col = _causal_radiation_column(origins) if origins is not None else None
+        if rad_col is not None and hasattr(origins, "past"):
+            try:
+                cand_rad = np.asarray(origins.past(rad_col, 0), dtype=float)
+                if cand_rad.size == err_mat.shape[1]:
+                    rad_arr = cand_rad
+            except (KeyError, ValueError, TypeError):
+                rad_arr = None
+
+        for c_idx, cell in enumerate(cells):
+            if c_idx >= err_mat.shape[0]:
+                break
+            h = int(getattr(cell, "horizon", 1))
+            target_name = str(getattr(cell, "target", "") or "")
+            err = err_mat[c_idx]
+            b_err = base_err_mat[c_idx]
+            fin = np.isfinite(err) & np.isfinite(b_err)
+            tot_sq = float(np.sum(err[fin] ** 2)) if fin.any() else 0.0
+            tot_bsq = float(np.sum(b_err[fin] ** 2)) if fin.any() else 0.0
+            if season >= 4 and t_arr.size == err.size:
+                target_phase = (t_arr + h) % season
+                q_idx = np.clip((target_phase * 4) // season, 0, 3)
+                for q in range(4):
+                    q_mask = q_idx == q
+                    sk = _subset_skill(err, b_err, q_mask)
+                    if sk is not None:
+                        phase_vals[q].append(sk)
+                    q_fin = fin & q_mask
+                    if int(q_fin.sum()) >= 4:
+                        if tot_sq > 1e-12:
+                            phase_mse_shares[q].append(float(np.sum(err[q_fin] ** 2)) / tot_sq)
+                        if tot_bsq > 1e-12:
+                            phase_base_shares[q].append(float(np.sum(b_err[q_fin] ** 2)) / tot_bsq)
+
+            # Causal origin-known step rate |y(t) - y(t-1)| (zero future-target denominator selection bias).
+            causal_jump: np.ndarray | None = None
+            if origins is not None and target_name and hasattr(origins, "past"):
+                try:
+                    y0 = np.asarray(origins.past(target_name, 0), dtype=float)
+                    y1 = np.asarray(origins.past(target_name, 1), dtype=float)
+                    if y0.size == err.size and y1.size == err.size:
+                        causal_jump = np.abs(y0 - y1)
+                except (KeyError, ValueError, TypeError):
+                    causal_jump = None
+            if causal_jump is not None:
+                c_fin = fin & np.isfinite(causal_jump)
+                if int(c_fin.sum()) >= 12:
+                    thresh = float(np.quantile(causal_jump[c_fin], 0.75))
+                    j_mask = c_fin & (causal_jump >= thresh)
+                    s_mask = c_fin & (causal_jump < thresh)
+                    if thresh <= 0.0 or not s_mask.any():
+                        j_mask = c_fin & (causal_jump > thresh)
+                        s_mask = c_fin & (causal_jump <= thresh)
+                    j_sk = _subset_skill(err, b_err, j_mask)
+                    s_sk = _subset_skill(err, b_err, s_mask)
+                    if j_sk is not None and s_sk is not None:
+                        jump_by_h.setdefault(h, []).append(j_sk)
+                        steady_by_h.setdefault(h, []).append(s_sk)
+                        c_tot_sq = float(np.sum(err[c_fin] ** 2))
+                        if c_tot_sq > 1e-12:
+                            jump_mse_by_h.setdefault(h, []).append(float(np.sum(err[j_mask] ** 2)) / c_tot_sq)
+
+            if rad_arr is not None:
+                r_fin = fin & np.isfinite(rad_arr)
+                pos_rad = rad_arr[r_fin & (rad_arr > 1e-6)]
+                if int(r_fin.sum()) >= 16 and pos_rad.size >= 8:
+                    r_thr = float(np.median(pos_rad))
+                    hi_mask = r_fin & (rad_arr >= r_thr)
+                    lo_mask = r_fin & (rad_arr < r_thr)
+                    hi_sk = _subset_skill(err, b_err, hi_mask)
+                    lo_sk = _subset_skill(err, b_err, lo_mask)
+                    if hi_sk is not None and lo_sk is not None:
+                        high_rad_by_h.setdefault(h, []).append(hi_sk)
+                        low_rad_by_h.setdefault(h, []).append(lo_sk)
+                        r_tot_sq = float(np.sum(err[r_fin] ** 2))
+                        if r_tot_sq > 1e-12:
+                            high_rad_mse_by_h.setdefault(h, []).append(float(np.sum(err[hi_mask] ** 2)) / r_tot_sq)
+
+    if not any(phase_vals.values()) and not jump_by_h and not high_rad_by_h:
+        return []
+
+    out = [
+        "",
+        "### 在任模板本地检验期残差物理工况画像（`calibration_uq`，零隐藏期泄漏）",
+        "",
+        "按目标时刻日内相位的**归一化 MSE 占比**（定位主误差能量来源）及**因果可观测物理工况**拆解：",
+        "",
+    ]
+    phase_labels = diurnal_phase_labels if (not seen_seasons or seen_seasons == {24}) else generic_phase_labels
+    if any(phase_vals.values()):
+        out += [
+            "| 目标时刻相位段 | 归一化 MSE 占比 | 基线方差占比 | 本地相对技能 | 诊断提示 |",
+            "|---|---:|---:|---:|---|",
+        ]
+        means_q = {q: m for q, vals in phase_vals.items() if vals and (m := _mean(vals)) is not None}
+        mse_q = {q: m for q, vals in phase_mse_shares.items() if vals and (m := _mean(vals)) is not None}
+        base_q = {q: m for q, vals in phase_base_shares.items() if vals and (m := _mean(vals)) is not None}
+        dominant_q = max(mse_q, key=mse_q.__getitem__) if mse_q else -1
+        weakest_skill_q = min(means_q, key=means_q.__getitem__) if means_q else -1
+        for q, title in phase_labels:
+            if not phase_vals[q]:
+                continue
+            val = means_q.get(q)
+            m_share = mse_q.get(q)
+            b_share = base_q.get(q)
+            m_txt = f"{m_share:.1%}" if m_share is not None else "–"
+            b_txt = f"{b_share:.1%}" if b_share is not None else "–"
+            if q == dominant_q:
+                hint = "⚠ 主误差来源（贡献最高 MSE 占比，优先攻坚该相位特征与动力学）"
+            elif q == weakest_skill_q and m_share is not None and m_share < 0.20:
+                hint = "低方差时段（MSE 占比低，相对技能受分母偏小影响，勿过度调参）"
+            else:
+                hint = "常规"
+            out.append(f"| {title} | {m_txt} | {b_txt} | {_signed(val, 4)} | {hint} |")
+        out.append("")
+    if jump_by_h:
+        out += [
+            "| 预报时距 | 剧烈跃迁段技能 (因果 Top 25% \\|Δy_t\\|) "
+            "| 平稳段技能 (其余 75%) | 跃迁 − 平稳差值 | 跃迁段 MSE 占比 |",
+            "|---|---:|---:|---:|---:|",
+        ]
+        for h in sorted(jump_by_h):
+            jv = _mean(jump_by_h.get(h, []))
+            sv = _mean(steady_by_h.get(h, []))
+            diff_v = (jv - sv) if (jv is not None and sv is not None) else None
+            jm = _mean(jump_mse_by_h.get(h, []))
+            jm_txt = f"{jm:.1%}" if jm is not None else "–"
+            out.append(f"| `h={h}` | {_signed(jv, 4)} | {_signed(sv, 4)} | {_signed(diff_v, 4)} | {jm_txt} |")
+        out.append("")
+    if high_rad_by_h:
+        out += [
+            "| 预报时距 | 起点高辐射/强日照技能 (`rad_t`) | 起点弱辐射/夜间技能 "
+            "| 强 − 弱差值 | 起点强辐射段 MSE 占比 |",
+            "|---|---:|---:|---:|---:|",
+        ]
+        for h in sorted(high_rad_by_h):
+            hv = _mean(high_rad_by_h.get(h, []))
+            lv = _mean(low_rad_by_h.get(h, []))
+            diff_v = (hv - lv) if (hv is not None and lv is not None) else None
+            hm = _mean(high_rad_mse_by_h.get(h, []))
+            hm_txt = f"{hm:.1%}" if hm is not None else "–"
+            out.append(f"| `h={h}` | {_signed(hv, 4)} | {_signed(lv, 4)} | {_signed(diff_v, 4)} | {hm_txt} |")
+        out.append("")
+    return out
+
+
+_STATIC_WARN_MECHANISMS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    (
+        "跨目标",
+        "跨目标耦合",
+        re.compile(
+            r"cross_target|other_target|multi_target|coupled_target|跨目标|目标耦合|vpd|vapor_pressure|dewpoint",
+            re.I,
+        ),
+    ),
+    (
+        "结构衰减提醒",
+        "去衰减/混合权重重配",
+        re.compile(r"profile_shrink|direct_w|w_direct|去衰减|衰减|残差收缩|凸堆叠|stacking", re.I),
+    ),
+    (
+        "O(T²)",
+        "O(1) 尾部切片提速",
+        re.compile(
+            r"last_only|tail_rows|tail_window|max_lag|O\(1\)|O\(T|尾部切片|截断历史|单步特征|hist(?:ory)?\.iloc\[-",
+            re.I,
+        ),
+    ),
+)
+
+
+def _added_diff_lines(patch: str, limit: int = 3000) -> str:
+    """Return only added unified-diff lines (excluding removed incumbent lines, context lines, and headers)."""
+
+    out: list[str] = []
+    used = 0
+    for line in patch.splitlines():
+        if line.startswith("+") and not line.startswith("+++"):
+            text = line[1:].strip()
+            if not text:
+                continue
+            out.append(text)
+            used += len(text) + 1
+            if used >= limit:
+                break
+    return "\n".join(out)
+
+
+def _split_demoted_static_warnings(
+    view: Mapping[str, Any], warnings: Sequence[str]
+) -> tuple[list[str], list[str]]:
+    """Demote static ``template_structure_warnings`` whose corresponding mechanism failed in the previous 2 rounds."""
+
+    if not warnings:
+        return [], []
+    recent_rounds = [
+        round_
+        for round_ in (view.get("rounds") or ())
+        if round_.get("finished") and int(round_.get("generation") or 0) > 0
+    ][-2:]
+    if len(recent_rounds) < 2:
+        return list(warnings), []
+
+    round_blobs: list[str] = []
+    for round_ in recent_rounds:
+        parts: list[str] = []
+        for cand in round_.get("candidates") or ():
+            dec = cand.get("decision")
+            if not isinstance(dec, Mapping) or not dec:
+                continue
+            if cand.get("status") == "adopted" or dec.get("adopted"):
+                continue
+            summary = str(cand.get("summary") or "").strip()
+            if summary:
+                parts.append(summary)
+            changed_lines: list[str] = []
+            for ch in cand.get("changes") or ():
+                if isinstance(ch, Mapping) and ch.get("path") != "harness.toml" and ch.get("patch"):
+                    extracted = _added_diff_lines(str(ch["patch"]))
+                    if extracted:
+                        changed_lines.append(extracted)
+            if changed_lines:
+                parts.extend(changed_lines)
+            elif not summary and cand.get("proposal"):
+                # Minimal fallback only when neither summary nor changes are present
+                parts.append(str(cand["proposal"])[:400])
+        round_blobs.append("\n".join(parts))
+
+    active: list[str] = []
+    demoted: list[str] = []
+    for warn in warnings:
+        matched_label: str | None = None
+        for marker, label, pattern in _STATIC_WARN_MECHANISMS:
+            if marker in warn:
+                if all(pattern.search(blob) for blob in round_blobs):
+                    matched_label = label
+                break
+        if matched_label is not None:
+            demoted.append(matched_label)
+        else:
+            active.append(warn)
+    return active, demoted
+
+
 def triage(
     view: dict[str, Any],
     records: dict[str, dict[str, Any]],
@@ -977,14 +1386,56 @@ def triage(
     *,
     harnesses: Mapping[str, Any] | None = None,
     transcripts_by_ep: Mapping[str, str] | None = None,
+    target_count: int = 0,
+    local_evals: Mapping[str, Any] | None = None,
+    season_by_task: Mapping[str, int] | None = None,
 ) -> str:
     """Zero-LLM failure triage, ACT skill/hook activation attribution, and HDA cost-efficiency metrics."""
 
     seen_eps: set[str] = set()
+    seen_fast: set[tuple[str, str, str]] = set()
     scored_items: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    fast_horizon_skills: dict[int, list[float]] = {}
+    fast_inc_horizon_skills: dict[int, list[float]] = {}
+    fast_inc_judge_secs: list[float] = []
+    incumbent = str(view.get("incumbent") or "")
     unconfirmed_judge = 0
     for round_ in view.get("rounds") or ():
-        for item in _round_all_episodes(round_):
+        for item in round_episodes(round_):
+            if item.get("fast_track"):
+                if (
+                    item.get("status") == "finished"
+                    and score_usable(item.get("score_status"), item.get("score_rejudged"))
+                ):
+                    fkey = (str(item.get("episode") or ""), str(item.get("task") or ""), str(item.get("harness") or ""))
+                    if fkey not in seen_fast:
+                        seen_fast.add(fkey)
+                        if (
+                            item.get("harness") == incumbent
+                            and isinstance(item.get("seconds"), (int, float))
+                            and np.isfinite(item["seconds"])
+                        ):
+                            fast_inc_judge_secs.append(float(item["seconds"]))
+                        raw_cells = item.get("cells") or ()
+                        raw_horizons = item.get("horizons") or {}
+                        if raw_cells:
+                            for cell in raw_cells:
+                                _, _, h_str = str(cell.get("cell") or "").rpartition("@")
+                                skill = cell.get("skill")
+                                if h_str.isdigit() and isinstance(skill, (int, float)) and np.isfinite(skill):
+                                    h = int(h_str)
+                                    fast_horizon_skills.setdefault(h, []).append(float(skill))
+                                    if item.get("harness") == incumbent:
+                                        fast_inc_horizon_skills.setdefault(h, []).append(float(skill))
+                        elif isinstance(raw_horizons, Mapping):
+                            for h_key, val in raw_horizons.items():
+                                h_str = str(h_key)
+                                if h_str.isdigit() and isinstance(val, (int, float)) and np.isfinite(val):
+                                    h = int(h_str)
+                                    fast_horizon_skills.setdefault(h, []).append(float(val))
+                                    if item.get("harness") == incumbent:
+                                        fast_inc_horizon_skills.setdefault(h, []).append(float(val))
+                continue
             ep = item.get("episode")
             if not ep or ep in seen_eps:
                 continue
@@ -1008,7 +1459,6 @@ def triage(
         "## 1. 失败模式与提交损耗分诊",
         "",
     ]
-    incumbent = str(view.get("incumbent") or "")
     policy = str((view.get("config") or {}).get("local_selection") or DEFAULT_LOCAL_SELECTION)
     inc_harness = (harnesses or {}).get(incumbent)
     inc_root = getattr(inc_harness, "root", None)
@@ -1018,15 +1468,52 @@ def triage(
             lines.append("- ⚠ **在任版本说明/经验存在规则矛盾或高风险指令（建议在本代清理）**：")
             for warn in inc_warnings:
                 lines.append(f"  - {warn}")
+        struct_warnings = template_structure_warnings(Path(inc_root) / "template", target_count=target_count)
+        active_struct, demoted_struct = _split_demoted_static_warnings(view, struct_warnings)
+        if active_struct:
+            lines.append("- ⚠ **在任版本模板存在计算复杂度或结构衰减瓶颈（建议优先优化）**：")
+            for warn in active_struct:
+                lines.append(f"  - {warn}")
+        if demoted_struct:
+            lines.append(
+                f"- ℹ **已降级静态提示（前 2 轮已连续尝试对应修复但未通过采纳门槛，请勿重复同质修补）**："
+                f"{'、'.join(dict.fromkeys(demoted_struct))}。"
+            )
+    inc_judge_secs = [
+        float(rec["scored"]["seconds"])
+        for item, rec in scored_items
+        if item.get("harness") == incumbent and isinstance((rec.get("scored") or {}).get("seconds"), (int, float))
+    ] + fast_inc_judge_secs
+    if inc_judge_secs and max(inc_judge_secs) >= 150.0:
+        lines.append(
+            f"- ⚠ **在任模板评测耗时告警**：隐藏期单任务最高裁判耗时达 {max(inc_judge_secs):.0f}s"
+            f"（均值 {_mean(inc_judge_secs) or 0.0:.0f}s），接近超时红线且严重挤压每代 `screen_templates` 试错轮数；"
+            "优先将单步预测改为尾部切片 `O(1)` 特征提取或降低在线重拟合频率。"
+        )
     if not scored_items:
         lines.append("（暂无已评分回合可供分诊。）")
+        if fast_horizon_skills:
+            lines += ["", "### 分时距隐藏期瓶颈（由弱到强，含快速通道模板直评）", "",
+                      "| 预报时距 | 在任版本均分 | 全部评测均分 | 样本数 |", "|---|---|---|---|"]
+            ordered_h = sorted(
+                fast_horizon_skills,
+                key=lambda h: float(np.mean(fast_inc_horizon_skills.get(h) or fast_horizon_skills[h])),
+            )
+            for h in ordered_h:
+                inc_v = _mean(fast_inc_horizon_skills.get(h, []))
+                all_v = _mean(fast_horizon_skills[h])
+                lines.append(
+                    f"| `h={h}` | {_signed(inc_v, 4)} | {_signed(all_v, 4)} | {len(fast_horizon_skills[h])} |"
+                )
+            lines.append("")
+        lines += render_local_residual_profile(local_evals, season_by_task)
         return "\n".join(lines) + "\n"
 
     # (missed_gain, kind_tag, item, record, start_local, max_eval)
     sub_loss: list[tuple[float, str, dict[str, Any], dict[str, Any], float | None, float | None]] = []
     overfits: list[tuple[float, dict[str, Any], dict[str, Any], float, float]] = []
-    horizon_skills: dict[int, list[float]] = {}
-    inc_horizon_skills: dict[int, list[float]] = {}
+    horizon_skills: dict[int, list[float]] = {h: list(vals) for h, vals in fast_horizon_skills.items()}
+    inc_horizon_skills: dict[int, list[float]] = {h: list(vals) for h, vals in fast_inc_horizon_skills.items()}
     rescued = 0
     hooked = 0
     aborts = 0
@@ -1150,6 +1637,7 @@ def triage(
             all_v = _mean(horizon_skills[h])
             lines.append(f"| `h={h}` | {_signed(inc_v, 4)} | {_signed(all_v, 4)} | {len(horizon_skills[h])} |")
         lines.append("")
+    lines += render_local_residual_profile(local_evals, season_by_task)
 
     # Section 2: ACT Skill & Hook Activation Attribution
     lines += ["## 2. 技能与钩子激活归因（ACT Attribution）", ""]
@@ -1380,15 +1868,123 @@ def innovations(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _harvest_prior_innovations(
+    target: Path,
+    *,
+    ledger: Ledger,
+    prior: Sequence[dict[str, Any]],
+    tasks: Sequence[str],
+    existing_digests: set[str],
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Harvest multi-window-positive inner-loop stepping-stone diffs from related prior runs when this run
+    (e.g. under ``auto_fast_track``) has few inner-loop episodes of its own."""
+
+    if limit <= 0 or not prior:
+        return []
+    task_set = set(tasks)
+    cand_eps: list[tuple[str, str, int]] = []  # (ep_id, run_id, generation)
+    seen_ep_ids: set[str] = set()
+    for other in prior[:6]:
+        rid = str(other.get("run_id") or "")
+        for round_ in reversed(other.get("rounds") or ()):
+            gen = int(round_.get("generation") or 0)
+            for item in round_episodes(round_):
+                ep = item.get("episode")
+                if (not ep or ep in seen_ep_ids or item.get("fast_track")
+                        or item.get("task") not in task_set or item.get("status") not in SCORED_STATUSES):
+                    continue
+                seen_ep_ids.add(ep)
+                cand_eps.append((ep, rid, gen))
+                if len(cand_eps) >= 48:
+                    break
+            if len(cand_eps) >= 48:
+                break
+        if len(cand_eps) >= 48:
+            break
+    if not cand_eps:
+        return []
+
+    recorded = ledger.events_by_runs([ep for ep, _, _ in cand_eps])
+    harvested: list[dict[str, Any]] = []
+    prior_dir = target / "prior_innovations"
+    for ep, rid, gen in cand_eps:
+        evts = recorded.get(ep)
+        if not evts or evts[0].kind != "episode_started":
+            continue
+        rec = fold_episode(evts)
+        trajectory = Path(((rec.get("finished") or {}).get("trajectory") or {}).get("dir", ""))
+        scored = rec.get("scored") or {}
+        if not trajectory.name or not scored.get("start"):
+            continue
+        try:
+            meta, attempt_data = best_attempt_program(trajectory, rec, min_delta=0.003)
+        except (OSError, EOFError, tarfile.TarError, zipfile.BadZipFile):
+            continue
+        if not meta or not attempt_data:
+            continue
+        dig = str(meta.get("digest") or "")
+        if dig and dig in existing_digests:
+            continue
+        wc = int(meta.get("window_count") or 0)
+        ww = int(meta.get("window_wins") or 0)
+        if wc >= 3 and ww < 2:
+            continue
+        try:
+            start_data = submission_files(trajectory, scored)
+        except (OSError, EOFError, tarfile.TarError, zipfile.BadZipFile):
+            continue
+        if not start_data or attempt_data == start_data:
+            continue
+        ep_slug = ep.replace(":", "-")
+        folder = prior_dir / ep_slug
+        for relative, data in attempt_data.items():
+            path = folder / "best_attempt" / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        diff_text = program_diff(start_data, attempt_data, limit=12_000, from_label="start", to_label="best_attempt")
+        (folder / "best_attempt.diff").write_text(diff_text, encoding="utf-8")
+        fallback_note = next(
+            (str(n.get("text") or "").strip() for n in (rec.get("notes") or ())
+             if n.get("kind") in ("finding", "lesson") and str(n.get("text") or "").strip()),
+            "",
+        )
+        if dig:
+            existing_digests.add(dig)
+        short_run = rid.partition(":")[2][:6] or rid[:6]
+        harvested.append({
+            "episode": ep,
+            "generation": -1,
+            "role": f"历史运行 `{short_run}` 第 {gen} 代",
+            "task_id": rec["task_id"],
+            "code_dir": f"prior_innovations/{ep_slug}/best_attempt/",
+            "diff_path": f"prior_innovations/{ep_slug}/best_attempt.diff",
+            "diff": diff_text,
+            "fallback_note": fallback_note,
+            "hidden_delta": None,
+            **meta,
+        })
+        if len(harvested) >= limit:
+            break
+    return harvested
+
+
 def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks: Sequence[str],
                    names: dict[str, str], expert_text: str = "",
                    ensembles: dict[str, dict[str, dict[str, Any]]] | None = None,
                    archived: Mapping[str, Any] | None = None,
                    prior: Sequence[dict[str, Any]] | None = None,
-                   incumbent: Any = None) -> dict[str, Any]:
+                   incumbent: Any = None,
+                   target_count: int = 0,
+                   local_evals: Mapping[str, Any] | None = None,
+                   season_by_task: Mapping[str, int] | None = None,
+                   data_atlas_md: str = "",
+                   diversity: Mapping[str, Any] | None = None,
+                   task_groups: Mapping[str, str] | None = None,
+                   experience_artifacts: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Write ``overview.md``, ``triage.md``, ``innovations.md``, ``archive.md``, ``lessons.md``, ``contrasts.md``,
-    ``expert.md``, ``prior_runs.md`` and one folder per episode (``summary.md``, ``transcript.md``, the scored
-    ``submission/`` and, when scored on start, any stepping-stone ``best_attempt/`` + ``best_attempt.diff``)."""
+    ``attribution_ledger.md``, ``lineage_chain.md``, ``trial_journal.md``, ``experience_bank.md``, ``expert.md``,
+    ``prior_runs.md`` and one folder per episode."""
 
     harness_map: dict[str, Any] = {}
     if incumbent is not None and getattr(incumbent, "digest", None):
@@ -1435,7 +2031,10 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
         (folder / "summary.md").write_text(episode_summary(record, role=roles[episode]), encoding="utf-8")
         trajectory = Path(((record.get("finished") or {}).get("trajectory") or {}).get("dir", ""))
         scored = record.get("scored") or {}
-        programs[episode] = submission_files(trajectory, scored)
+        try:
+            programs[episode] = submission_files(trajectory, scored)
+        except (OSError, EOFError, tarfile.TarError, zipfile.BadZipFile):
+            programs[episode] = {}
         for relative, data in programs[episode].items():
             path = folder / "submission" / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -1448,7 +2047,10 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             "",
         )
         if trajectory.name and scored.get("start"):
-            meta, attempt_data = best_attempt_program(trajectory, record)
+            try:
+                meta, attempt_data = best_attempt_program(trajectory, record)
+            except (OSError, EOFError, tarfile.TarError, zipfile.BadZipFile):
+                meta, attempt_data = None, {}
             if meta and attempt_data and attempt_data != programs[episode]:
                 for relative, data in attempt_data.items():
                     path = folder / "best_attempt" / relative
@@ -1469,11 +2071,20 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                     "hidden_delta": None,
                     **meta,
                 })
-        elif trajectory.name and not scored.get("auto") and scored.get("n") is not None and programs[episode]:
-            start_data = attempt_files(trajectory, "submissions", "start")
+        elif (trajectory.name and (not scored.get("auto") or scored.get("auto_ratchet"))
+              and scored.get("n") is not None and programs[episode]):
+            try:
+                start_data = attempt_files(trajectory, "submissions", "start")
+            except (OSError, EOFError, tarfile.TarError, zipfile.BadZipFile):
+                start_data = {}
             if start_data and start_data != programs[episode]:
+                source_pool = (
+                    (record.get("evaluations") or ())
+                    if scored.get("auto_ratchet")
+                    else (record.get("submissions") or ())
+                )
                 sub_rec = next(
-                    (s for s in (record.get("submissions") or ()) if s.get("n") == scored.get("n")),
+                    (s for s in source_pool if s.get("n") == scored.get("n")),
                     None,
                 )
                 sel = (sub_rec or {}).get("local_selection") or {}
@@ -1514,14 +2125,34 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                             "fallback_note": fallback_note,
                             "hidden_delta": float(hid_score) if isinstance(hid_score, (int, float)) else None,
                         })
-        if text := transcript(record, role=roles[episode]):
+        try:
+            text = transcript(record, role=roles[episode])
+        except (OSError, EOFError, tarfile.TarError, zipfile.BadZipFile):
+            text = ""
+        if text:
             (folder / "transcript.md").write_text(text, encoding="utf-8")
             transcripts_by_ep[episode] = text
             transcripts += 1
-    record = lineage(view, related_runs(ledger, view) if prior is None else prior)
+    prior_list = related_runs(ledger, view) if prior is None else list(prior)
+    if len(innovation_entries) < INNOVATION_MAX_ITEMS and prior_list:
+        seen_digs = {str(item.get("digest") or "") for item in innovation_entries if item.get("digest")}
+        innovation_entries.extend(
+            _harvest_prior_innovations(
+                target,
+                ledger=ledger,
+                prior=prior_list,
+                tasks=tasks,
+                existing_digests=seen_digs,
+                limit=INNOVATION_MAX_ITEMS - len(innovation_entries),
+            )
+        )
+    record = lineage(view, prior_list)
     (target / "overview.md").write_text(overview(view, records, tasks, names, ensembles)
                                         + (f"\n{record}" if record else ""), encoding="utf-8")
-    triage_md = triage(view, records, names, harnesses=harness_map, transcripts_by_ep=transcripts_by_ep)
+    triage_md = triage(
+        view, records, names, harnesses=harness_map, transcripts_by_ep=transcripts_by_ep,
+        target_count=target_count, local_evals=local_evals, season_by_task=season_by_task,
+    )
     if innovation_entries:
         triage_md += (
             f"\n## 4. 内循环踏脚石代码池（{len(innovation_entries)} 处待跨任务验证改动）\n\n"
@@ -1529,13 +2160,32 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             "请务必在修改模板前先查看该文件，避免重复空调旧标量权重。\n"
         )
     (target / "triage.md").write_text(triage_md, encoding="utf-8")
+    if data_atlas_md.strip():
+        (target / "data_atlas.md").write_text(data_atlas_md, encoding="utf-8")
     (target / "innovations.md").write_text(innovations(innovation_entries), encoding="utf-8")
     (target / "archive.md").write_text(archive(view, archived), encoding="utf-8")
-    (target / "lessons.md").write_text(lessons(records.values(), names), encoding="utf-8")
+    tpl_scores = _template_score_map(view, records)
+    (target / "lessons.md").write_text(
+        lessons(records.values(), names, transcripts_by_ep=transcripts_by_ep, template_scores=tpl_scores),
+        encoding="utf-8",
+    )
     (target / "contrasts.md").write_text(contrasts(view, records, names, programs), encoding="utf-8")
+    exp = (
+        dict(experience_artifacts)
+        if experience_artifacts is not None
+        else build_experience_artifacts(view, prior=prior_list, task_groups=task_groups, diversity=diversity)
+    )
+    if exp.get("attribution_md"):
+        (target / "attribution_ledger.md").write_text(str(exp["attribution_md"]), encoding="utf-8")
+    if exp.get("lineage_md"):
+        (target / "lineage_chain.md").write_text(str(exp["lineage_md"]), encoding="utf-8")
+    if exp.get("trial_journal_md"):
+        (target / "trial_journal.md").write_text(str(exp["trial_journal_md"]), encoding="utf-8")
+    if exp.get("experience_bank_md"):
+        (target / "experience_bank.md").write_text(str(exp["experience_bank_md"]), encoding="utf-8")
     if expert_text.strip():
         (target / "expert.md").write_text(expert_text, encoding="utf-8")
-    if earlier := prior_runs(ledger, view, prior, archived):
+    if earlier := prior_runs(ledger, view, prior_list, archived):
         (target / "prior_runs.md").write_text(earlier, encoding="utf-8")
     widest = None  # the widest contrast whose two sessions are both on file (best first): a follow-up reads them
     for _, _, _, ordered in contrast_pairs(view, records):
@@ -1546,7 +2196,12 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             break
     return {
         "episodes": len(records), "transcripts": transcripts, "prior_runs": bool(earlier),
-        "widest": widest, "innovations": len(innovation_entries),
+        "widest": widest, "innovations": len(innovation_entries), "data_atlas": bool(data_atlas_md.strip()),
+        "attribution": bool(exp.get("attribution_md")),
+        "lineage_chain": bool(exp.get("lineage_md")),
+        "trial_journal": bool(exp.get("trial_journal_md")),
+        "experience_bank": bool(exp.get("experience_bank_md")),
+        "playbook_entries": len((exp.get("playbook") or {}).get("entries") or ()),
     }
 
 

@@ -67,8 +67,8 @@ class RunConfig:
     stage: str = "model_selection"
 
     def __post_init__(self) -> None:
-        if self.generations < 1 or self.candidates < 1 or self.max_changes < 1:
-            raise ValueError("generations, candidates and max_changes must be positive")
+        if self.generations < 1 or self.candidates < 1 or self.max_changes < 1 or self.chunk_blocks < 1:
+            raise ValueError("generations, candidates, max_changes and chunk_blocks must be positive")
         if not 0 < self.max_step <= 1 or not 0 < self.screen_fraction < 1:
             raise ValueError("max_step must lie in (0, 1] and screen_fraction in (0, 1)")
         if self.stage not in ("model_selection", "calibration_uq"):

@@ -26,6 +26,7 @@ environment holds is reported, since the DSH launchd starts cannot see it.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import plistlib
@@ -184,6 +185,52 @@ def uninstall(*, profile: str = "web") -> dict[str, Any]:
             "settings_kept_for": owner if path.is_file() else None}
 
 
+def configure_remote(*, url: str | None = None, token: str | None = None, proxy: str | None = None) -> dict[str, Any]:
+    """Point the DSH plugin at a remote ``ecogym serve`` URL (or clear remote mode when ``url`` is None)."""
+
+    from urllib.parse import urlparse
+
+    path = settings_path()
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(settings, dict):
+            settings = {}
+    except (OSError, ValueError):
+        settings = {}
+    if url is None:
+        settings.pop("remote_url", None)
+        settings.pop("remote_token", None)
+        settings.pop("remote_proxy", None)
+    else:
+        cleaned = url.strip().rstrip("/")
+        parsed = urlparse(cleaned)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"remote URL must be http:// or https:// with a hostname, got {url!r}")
+        settings["remote_url"] = cleaned
+        if token is not None:
+            if token.strip():
+                settings["remote_token"] = token.strip()
+            else:
+                settings.pop("remote_token", None)
+        if proxy is not None:
+            if proxy.strip():
+                settings["remote_proxy"] = proxy.strip()
+            else:
+                settings.pop("remote_proxy", None)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(settings, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    if settings.get("remote_token"):
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+    return {
+        "mode": "remote" if settings.get("remote_url") else "local",
+        "remote_url": settings.get("remote_url"),
+        "remote_token_configured": bool(settings.get("remote_token")),
+        "remote_proxy": settings.get("remote_proxy"),
+        "settings": str(path),
+    }
+
+
 def status(*, profile: str = "web") -> dict[str, Any]:
     directory = profile_dir(profile)
     manifest = _manifest(directory)
@@ -196,7 +243,11 @@ def status(*, profile: str = "web") -> dict[str, Any]:
     env = (settings or {}).get("env") or {}
     home = Path((settings or {}).get("home") or Path.home() / ".ecogym")
     runtime = Path(env.get("ECOGYM_RUNTIME_PYTHON") or home / "runtime" / "python" / "bin" / "python")
+    remote_url = (settings or {}).get("remote_url") or os.environ.get("ECOGYM_REMOTE_URL") or None
     return {
+        "mode": "remote" if remote_url else "local",
+        "remote_url": remote_url,
+        "remote_token_configured": bool((settings or {}).get("remote_token") or os.environ.get("ECOGYM_REMOTE_TOKEN")),
         "dsh": os.environ.get("ECOGYM_DSH_BIN") or shutil.which("dsh"),
         "profile": str(directory),
         "installed": PACKAGE in (manifest.get("dependencies") or {}),
@@ -350,5 +401,5 @@ def autostart_status(*, profile: str = "web", since: int = 0) -> dict[str, Any]:
     return found
 
 
-__all__ = ["PACKAGE", "autostart", "autostart_log", "autostart_status", "install", "launch_agent", "plugin_dir",
-           "profile_dir", "remove_legacy", "settings_path", "status", "uninstall"]
+__all__ = ["PACKAGE", "autostart", "autostart_log", "autostart_status", "configure_remote", "install",
+           "launch_agent", "plugin_dir", "profile_dir", "remove_legacy", "settings_path", "status", "uninstall"]

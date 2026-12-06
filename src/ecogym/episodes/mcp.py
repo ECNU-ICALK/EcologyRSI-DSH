@@ -74,7 +74,12 @@ def _read_body(rfile: Any, headers: Any, limit: int = MAX_REQUEST_BYTES) -> byte
         raise ValueError("negative Content-Length")
     if length > limit:
         raise _BodyTooLargeError(f"request exceeds {limit} bytes")
-    return rfile.read(length) if length else b""
+    if not length:
+        return b""
+    data = rfile.read(length)
+    if len(data) != length:
+        raise ValueError("truncated request body")
+    return data
 
 
 class _QuietServer(ThreadingHTTPServer):
@@ -138,10 +143,15 @@ class McpServer:
             self._server.server_close()
         return self.unsettled
 
-    def dispatch(self, message: dict[str, Any]) -> dict[str, Any] | None:
-        method, params, ident = message.get("method"), message.get("params") or {}, message.get("id")
+    def dispatch(self, message: Any) -> dict[str, Any] | None:
+        if not isinstance(message, dict):
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
+        method, raw_params, ident = message.get("method"), message.get("params"), message.get("id")
         if ident is None:
             return None
+        if raw_params is not None and not isinstance(raw_params, dict):
+            return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32602, "message": "params must be an object"}}
+        params = raw_params or {}
         if method == "initialize":
             result: Any = {"protocolVersion": params.get("protocolVersion") or PROTOCOL_VERSION,
                            "capabilities": {"tools": {"listChanged": False}},
@@ -238,9 +248,15 @@ def _handler(server: McpServer) -> type[BaseHTTPRequestHandler]:
                 return self._reply(400, {"jsonrpc": "2.0", "id": None,
                                          "error": {"code": -32700, "message": "parse error"}})
             if isinstance(message, list):
+                if not message:
+                    return self._reply(400, {"jsonrpc": "2.0", "id": None,
+                                             "error": {"code": -32600, "message": "empty batch"}})
                 replies = [reply for item in message if (reply := server.dispatch(item)) is not None]
                 return self._reply(200, replies) if replies else self._reply(202)
-            if (isinstance(message, dict) and message.get("method") == "tools/call" and message.get("id") is not None
+            if not isinstance(message, dict):
+                return self._reply(400, {"jsonrpc": "2.0", "id": None,
+                                         "error": {"code": -32600, "message": "invalid request"}})
+            if (message.get("method") == "tools/call" and message.get("id") is not None
                     and "text/event-stream" in (self.headers.get("Accept") or "")):
                 return self._stream(message)
             reply = server.dispatch(message)

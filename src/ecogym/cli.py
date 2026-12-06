@@ -56,7 +56,7 @@ from .data.catalog import data_root, dataset_specs
 from .domains import load_domains
 from .evaluation.gates import objective_interval
 from .evaluation.harness import Bench
-from .kernel.canonical import jsonable
+from .kernel.canonical import finite_float, is_finite, jsonable
 from .kernel.ledger import Ledger
 from .report import render_run
 from .solvers.base import Genome, solver_specs
@@ -199,13 +199,21 @@ def _run_view(ledger: Ledger, run_id: str) -> dict[str, Any]:
     return fold(ledger.events(matches[0]))
 
 
+def _fmt_score(value: Any) -> str:
+    score = finite_float(value)
+    return f"{score:+.4f}" if score is not None else "–"
+
+
 def cmd_runs(args: argparse.Namespace) -> int:
     with Ledger(args.ledger) as ledger:
         runs = [fold(ledger.events(run_id)) for run_id in ledger.runs(first="run_started")]
     rows = []
     for run in runs:
-        result = run.get("result", {})
-        score = f"{result['seed_score']:+.4f} -> {result['incumbent_score']:+.4f}" if result else ""
+        result = run.get("result") or {}
+        score = (
+            f"{_fmt_score(result.get('seed_score'))} -> {_fmt_score(result.get('incumbent_score'))}"
+            if result else ""
+        )
         rows.append([run["run_id"], run["started_at"][:19], run["task_id"], run["proposer"]["name"], run["status"],
                      score, len(run["sealed"])])
     print(_table(["run", "started", "task", "proposer", "status", "score", "sealed"], rows) if rows else "no runs")
@@ -414,6 +422,29 @@ def cmd_dsh_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_dsh_remote(args: argparse.Namespace) -> int:
+    from .web import configure_remote
+
+    if args.off:
+        result = configure_remote(url=None)
+    elif args.url:
+        result = configure_remote(url=args.url, token=args.token, proxy=args.proxy)
+    else:
+        raise ValueError("pass a remote URL (e.g. https://...trycloudflare.com) or --off to return to local mode")
+    if args.json:
+        _print_json(result)
+        return 0
+    if result["mode"] == "remote":
+        print(f"DSH plugin set to remote backend: {result['remote_url']} "
+              f"(token {'set' if result['remote_token_configured'] else 'not set'})")
+        print(f"  settings: {result['settings']}")
+        print("  在本地 DSH「生态进化」面板点击「重新启动后端」或重启 `dsh web` 即生效。")
+    else:
+        print(f"DSH plugin restored to local backend ({result['settings']})")
+        print("  在本地 DSH「生态进化」面板点击「重新启动后端」或重启 `dsh web` 即生效。")
+    return 0
+
+
 def cmd_dsh_autostart(args: argparse.Namespace) -> int:
     from .web import autostart, autostart_log, autostart_status
 
@@ -466,11 +497,67 @@ def cmd_dsh_autostart(args: argparse.Namespace) -> int:
     return 0
 
 
+def _limits_from_args(args: argparse.Namespace):
+    from .episodes.judge import Limits
+
+    return Limits(
+        fit_seconds=args.fit_seconds,
+        forecast_seconds=args.forecast_seconds,
+        total_seconds=args.total_seconds,
+    )
+
+
+def _timeouts_from_args(args: argparse.Namespace):
+    from .episodes.gateway import GatewayTimeouts
+
+    return GatewayTimeouts(
+        connect_timeout=args.connect_timeout,
+        upstream_timeout=args.upstream_timeout,
+        stream_timeout=args.stream_timeout,
+        call_timeout=args.call_timeout,
+        stream_call_timeout=args.stream_call_timeout,
+        wrap_up_grace=args.wrap_up_grace,
+        stall_compensation_seconds=args.stall_compensation_seconds,
+    )
+
+
+def _add_timeout_args(parser: argparse.ArgumentParser) -> None:
+    from .episodes.gateway import GatewayTimeouts
+    from .episodes.judge import Limits
+
+    lim = Limits()
+    to = GatewayTimeouts()
+    parser.add_argument("--fit-seconds", type=float, default=lim.fit_seconds,
+                        help=f"judge fit(history) timeout in seconds (default {lim.fit_seconds:g})")
+    parser.add_argument("--forecast-seconds", type=float, default=lim.forecast_seconds,
+                        help=f"judge per-origin forecast timeout in seconds (default {lim.forecast_seconds:g})")
+    parser.add_argument("--total-seconds", type=float, default=lim.total_seconds,
+                        help=f"judge total fit+forecast timeout per task in seconds (default {lim.total_seconds:g})")
+    parser.add_argument("--connect-timeout", type=float, default=to.connect_timeout,
+                        help=f"LLM TCP/TLS connect timeout in seconds (default {to.connect_timeout:g})")
+    parser.add_argument("--upstream-timeout", type=float, default=to.upstream_timeout,
+                        help=f"LLM headers/TTFB timeout in seconds (default {to.upstream_timeout:g})")
+    parser.add_argument("--stream-timeout", type=float, default=to.stream_timeout,
+                        help=f"LLM SSE idle silence timeout between chunks in seconds (default {to.stream_timeout:g})")
+    parser.add_argument("--call-timeout", type=float, default=to.call_timeout,
+                        help=f"non-streaming LLM call timeout in seconds (default {to.call_timeout:g})")
+    parser.add_argument("--stream-call-timeout", type=float, default=to.stream_call_timeout,
+                        help=f"streaming LLM single-call wall-time cap in seconds (default {to.stream_call_timeout:g})")
+    parser.add_argument("--wrap-up-grace", type=float, default=to.wrap_up_grace,
+                        help="post-deadline grace seconds for active streams & final submit "
+                             f"(default {to.wrap_up_grace:g})")
+    parser.add_argument("--stall-compensation-seconds", type=float, default=to.stall_compensation_seconds,
+                        help="max seconds returned to deadline for recovered provider stalls/queueing "
+                             f"(0 disables, default {to.stall_compensation_seconds:g})")
+
+
 def cmd_episode_run(args: argparse.Namespace) -> int:
     from .episodes.runner import EpisodeConfig, run_episode
 
     config = EpisodeConfig(task=args.task, harness=args.harness, minutes=args.minutes, tokens=args.tokens,
-                           model=args.model, label=args.label, keep=args.keep, local_selection=args.local_selection)
+                           model=args.model, label=args.label, keep=args.keep,
+                           limits=_limits_from_args(args), timeouts=_timeouts_from_args(args),
+                           local_selection=args.local_selection)
     print(f"episode on {args.task} with harness {args.harness}, {args.minutes:g} min; this runs the agent end to end")
     result = run_episode(config, args.ledger)
     if args.json:
@@ -530,13 +617,19 @@ def cmd_episode_show(args: argparse.Namespace) -> int:
         body = event["body"]
         detail = ""
         if event["kind"] in ("episode_evaluated", "episode_submitted"):
-            detail = f"local {body['local']['score']:+.4f} ({body['local']['status']})"
+            local = body.get("local") or {}
+            detail = f"local {_fmt_score(local.get('score'))} ({local.get('status', '–')})"
         elif event["kind"] == "episode_note":
             detail = f"[{body['kind']}] {body['text'][:120]}"
         elif event["kind"] == "episode_scored":
-            detail = f"hidden {body['score']:+.4f}"
+            detail = f"hidden {_fmt_score(body.get('score'))}"
         elif event["kind"] == "episode_finished":
-            detail = f"{body['status']}, {body['seconds']:.0f} s, {body['tokens']:,} tokens"
+            secs = body.get("seconds")
+            toks = body.get("tokens")
+            status_s = str(body.get("status", "–"))
+            detail = f"{status_s}, {secs:.0f} s" if isinstance(secs, (int, float)) else status_s
+            if isinstance(toks, int):
+                detail += f", {toks:,} tokens"
         print(f"{event['at'][:19].replace('T', ' ')}  {event['kind']:<18} {detail}")
     return 0
 
@@ -606,7 +699,8 @@ def _progress(kind: str, body: dict[str, Any]) -> None:
     elif kind == "evolver_finished":
         found = ", ".join(f"{item['name']}={item['status']}" for item in body.get("candidates", []))
         stage = f" [relay {body['relay_stage']}]" if body.get("relay_stage") is not None else ""
-        print(f"{stamp}   evolver{stage} {body.get('status')} in {body.get('seconds', 0):.0f} s: "
+        model = f" ({body['model']})" if body.get("model") else ""
+        print(f"{stamp}   evolver{stage}{model} {body.get('status')} in {body.get('seconds', 0):.0f} s: "
               f"{found or body.get('error')}", flush=True)
     elif kind == "relay_stage_planned":
         names = ", ".join(item["name"] for item in body.get("candidates", [])) or "none"
@@ -650,13 +744,18 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
     from .evolution import Evolution, EvolveConfig, fold
 
     run_id = None
+    resume_concurrency: int | None = None
     if args.resume:
         from .evolution.loop import RunBusy, claim_resume
         from .kernel.ledger import LedgerConflict
 
         with Ledger(args.ledger) as ledger:
             run_id = _match(ledger, args.resume, "evolve_started", "evo:")
-            config = EvolveConfig.from_dict(fold(ledger.events(run_id))["config"])
+            cfg_dict = dict(fold(ledger.events(run_id))["config"])
+            if args.concurrency is not None:
+                cfg_dict["concurrency"] = args.concurrency
+                resume_concurrency = args.concurrency
+            config = EvolveConfig.from_dict(cfg_dict)
     else:
         if not args.suite:
             raise SystemExit("evolve run needs --suite (or --resume RUN)")
@@ -667,26 +766,33 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
                               candidates=args.candidates, repeats=repeats, minutes=args.minutes,
                               tokens=args.tokens, model=args.model, evolver_minutes=args.evolver_minutes,
                               evolver_tokens=args.evolver_tokens, evolver_model=args.evolver_model,
-                              concurrency=args.concurrency, retries=args.retries,
+                              evolver_models=getattr(args, "evolver_models", ""),
+                              concurrency=3 if args.concurrency is None else args.concurrency, retries=args.retries,
                               outage_minutes=args.outage_minutes, auto_resume=args.auto_resume,
                               check_adoptions=args.check_adoptions, method_research=args.method_research,
                               method_registry=args.method_registry or os.environ.get("ECOGYM_METHOD_REGISTRY"),
+                              limits=_limits_from_args(args), timeouts=_timeouts_from_args(args),
                               local_selection=args.local_selection,
                               template_fast_track=args.template_fast_track,
                               auto_fast_track=args.auto_fast_track,
                               early_prune=args.early_prune,
+                              use_prior_runs=args.use_prior_runs,
                               relay_stages=args.relay_stages,
                               relay_batch=args.relay_batch,
                               relay_candidates=args.relay_candidates)
     evolution = Evolution(config, args.ledger, on_event=None if args.json else _progress)
     if run_id is not None:
         try:  # claim only after checking the environment that will resume it
-            claim_resume(args.ledger, run_id, by="cli", force=args.force)
+            claim_resume(args.ledger, run_id, by="cli", force=args.force, concurrency=resume_concurrency)
         except (ValueError, RunBusy, LedgerConflict) as error:
             raise SystemExit(f"{error}" + ("; pass --force if it is not" if isinstance(error, RunBusy)
                                            else "")) from None
     run_id = run_id or evolution.start(label=args.label)
-    first, later = config.episodes_per_round(len(evolution.tasks))
+    first, later = config.episodes_per_round(
+        len(evolution.tasks),
+        test=str(getattr(evolution.suite.gates, "test", "") or "") or None,
+        confidence=float(getattr(evolution.suite.gates, "confidence", 0.95)),
+    )
     if not args.json:
         seed = evolution.view(run_id)["seed"]
         origin = (f" (latest: from {seed['from_run']})" if seed.get("from_run") else
@@ -706,8 +812,9 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
     if args.json:
         _print_json({"run_id": run_id, **result})
         return 0
+    fast_note = f", {result['fast_evaluations']} fast-track evals" if result.get("fast_evaluations") else ""
     print(f"\n{run_id} finished: seed {result['seed'][:12]} -> final {result['final'][:12]}, "
-          f"{result['adoptions']} adoption(s), {result['episodes']} episodes compared "
+          f"{result['adoptions']} adoption(s), {result['episodes']} episodes compared{fast_note} "
           f"({result.get('attempts', result['episodes'])} started), {result['tokens']:,} tokens spent")
     print(f"next: ecogym evolve verify {run_id} --holdout")
     return 0
@@ -735,7 +842,8 @@ def cmd_evolve_list(args: argparse.Namespace) -> int:
         _print_json(runs)
         return 0
     rows = [[item["run_id"], item["started_at"][:16].replace("T", " "), item["suite"]["id"], item["status"],
-             f"{item['rounds_finished']}/{item['generations']}", item["adoptions"], item["episodes"],
+             f"{item['rounds_finished']}/{item['generations']}", item["adoptions"],
+             f"{item['episodes']}+{item['fast_evaluations']}ft" if item.get("fast_evaluations") else item["episodes"],
              f"{item['seed']['digest'][:12]} -> {item['incumbent'][:12]}",
              ", ".join((["holdout"] if item["verified"]["holdout"] else []) + item["verified"]["sealed"]),
              item["label"]] for item in runs]
@@ -745,7 +853,9 @@ def cmd_evolve_list(args: argparse.Namespace) -> int:
 
 
 def cmd_evolve_show(args: argparse.Namespace) -> int:
+    from .episodes.judge import score_usable
     from .evolution import fold
+    from .evolution.fold import SCORED_STATUSES
     from .evolution.loop import spent_by
 
     with Ledger(args.ledger) as ledger:
@@ -758,9 +868,11 @@ def cmd_evolve_show(args: argparse.Namespace) -> int:
     for round_ in view["rounds"]:
         scores: dict[str, list[float]] = {}
         for entry in round_["episodes"]:
-            if isinstance(entry.get("score"), float):
+            if (entry.get("status") in SCORED_STATUSES
+                    and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
+                    and (score := finite_float(entry.get("score"))) is not None):
                 key = "incumbent" if entry["role"] == "incumbent" else f"candidate {entry['candidate']}"
-                scores.setdefault(key, []).append(entry["score"])
+                scores.setdefault(key, []).append(score)
         means = ", ".join(f"{key} {sum(values) / len(values):+.4f} ({len(values)})" for key, values in scores.items())
         print(f"\nround {round_['generation']}  {round_.get('outcome') or 'unfinished'}  episodes: {means or '–'}")
         for st in round_.get("relay_stages") or []:
@@ -773,9 +885,16 @@ def cmd_evolve_show(args: argparse.Namespace) -> int:
                   f"{len(st.get('candidates') or [])} candidates {lead}")
         for candidate in round_["candidates"]:
             decision = candidate.get("decision") or {}
-            gain = (f"gain {decision['delta']:+.4f} [{decision['interval'][0]:+.4f}, {decision['interval'][1]:+.4f}] "
-                    f"{decision['reason']}" if decision.get("delta") is not None else "; ".join(
-                        candidate.get("problems", []))[:120])
+            if decision.get("delta") is not None:
+                lo, hi = (decision.get("interval") or [None, None])[:2]
+                gain = (
+                    f"gain {_fmt_score(decision['delta'])} [{_fmt_score(lo)}, {_fmt_score(hi)}] "
+                    f"{decision.get('reason', '')}"
+                )
+            elif decision.get("reason"):
+                gain = str(decision["reason"])[:120]
+            else:
+                gain = "; ".join(candidate.get("problems", []))[:120]
             print(f"  {candidate['name']} {str(candidate.get('digest') or '')[:12]:<12} {candidate['status']:<12} "
                   f"{gain}")
             if candidate.get("summary"):
@@ -789,9 +908,12 @@ def cmd_evolve_show(args: argparse.Namespace) -> int:
     for name, body in [("holdout", verification["holdout"]), *verification["sealed"].items()]:
         if body:
             decision = body.get("decision") or {}
-            means = ", ".join(f"{key} {body['means'][key]:+.4f}" for key in ("seed", "final")
+            means = ", ".join(f"{key} {_fmt_score(body['means'][key])}" for key in ("seed", "final")
                               if body["means"].get(key) is not None)
-            gain = f"; final - seed {decision['delta']:+.4f} -> {decision['reason']}" if decision else ""
+            gain = (
+                f"; final - seed {_fmt_score(decision.get('delta'))} -> {decision.get('reason', '')}"
+                if decision else ""
+            )
             partial = f" (incomplete: {_missing(body.get('missing'))})" if body.get("complete") is False else ""
             print(f"\nverified on {name}: {means}{gain}{partial}")
     with Ledger(args.ledger) as ledger:
@@ -806,7 +928,9 @@ def cmd_evolve_show(args: argparse.Namespace) -> int:
 
 
 def cmd_evolve_verify(args: argparse.Namespace) -> int:
+    from .episodes.judge import score_usable
     from .evolution import verify_holdout, verify_sealed
+    from .evolution.fold import SCORED_STATUSES
 
     with Ledger(args.ledger) as ledger:
         run_id = _match(ledger, args.run, "evolve_started", "evo:")
@@ -821,14 +945,19 @@ def cmd_evolve_verify(args: argparse.Namespace) -> int:
         if version is None:
             continue
         items = version.get("episodes") or version.get("tasks") or {}
-        cells = ", ".join(f"{task} {item['score']:+.4f}" for task, item in items.items()
-                          if isinstance(item.get("score"), float))
+        cells = ", ".join(
+            f"{task} {_fmt_score(item['score'])}" for task, item in items.items()
+            if (not args.holdout or item.get("status") in SCORED_STATUSES)
+            and score_usable(item.get("score_status"), item.get("score_rejudged"))
+            and is_finite(item.get("score"))
+        )
         mean = body["means"].get(label)
-        print(f"  {label} {version['digest'][:12]}: mean {f'{mean:+.4f}' if mean is not None else '–'}; {cells}")
+        print(f"  {label} {version['digest'][:12]}: mean {_fmt_score(mean)}; {cells}")
     decision = body.get("decision")
     if decision:
-        low, high = decision["interval"]
-        print(f"  final - seed: {decision['delta']:+.4f} [{low:+.4f}, {high:+.4f}] -> {decision['reason']}")
+        low, high = (decision.get("interval") or [None, None])[:2]
+        print(f"  final - seed: {_fmt_score(decision.get('delta'))} [{_fmt_score(low)}, {_fmt_score(high)}] -> "
+              f"{decision.get('reason', '')}")
     if body.get("complete") is False:
         print(f"  incomplete: {_missing(body.get('missing'))}; the result covers the judged tasks only")
     return 0
@@ -1028,6 +1157,14 @@ def _add_dsh_commands(commands) -> None:
     auto.add_argument("action", choices=("on", "off", "status"))
     auto.add_argument("--profile", default="web", help="a DSH profile that serves the web UI (default web)")
     auto.add_argument("--wait", type=float, default=90.0, help="seconds `on` waits for the web address (default 90)")
+    remote = _add_subcommand(dshs, "remote", cmd_dsh_remote,
+                             "point the local DSH 生态进化 panel at a remote `ecogym serve` URL (e.g. Colab), "
+                             "or --off to switch back to local mode")
+    remote.add_argument("url", nargs="?", default=None, help="remote `ecogym serve` base URL (http:// or https://)")
+    remote.add_argument("--token", default=None, help="Bearer token of the remote `ecogym serve`")
+    remote.add_argument("--proxy", default=None,
+                        help="optional HTTP proxy URL (e.g. http://127.0.0.1:7890; auto-detects macOS proxy if unset)")
+    remote.add_argument("--off", action="store_true", help="clear remote mode and return to local backend")
 
 
 def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]) -> None:
@@ -1036,27 +1173,30 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
     start = _add_subcommand(evolves, "run", cmd_evolve_run, "start (or --resume) an evolution run", ledger=True)
     start.add_argument("--suite", help="suite id (see `ecogym suites`) or a suite TOML file")
     start.add_argument("--resume", metavar="RUN", help="continue this run after its last finished round")
-    start.add_argument("--harness", default="latest",
-                       help="starting harness: latest (the final version of the newest run that adopted one, trained "
-                            "on this suite's training tasks alone; seed when there is none), seed, a directory or a "
-                            "stored digest")
+    start.add_argument("--harness", default="seed",
+                       help="starting harness: seed (default, independent start from the built-in original harness), "
+                            "latest (the final version of the newest run that adopted one on this suite), a directory "
+                            "or a stored digest")
     start.add_argument("--generations", type=int, default=3, help="proposal rounds after the baseline round")
     start.add_argument("--candidates", type=int, default=2, help="candidate harnesses per round (1-6)")
     start.add_argument("--repeats", type=int, default=None,
                        help="episodes per harness and training task per round (default: what the suite is designed "
                             "for, 2 unless it says otherwise)")
-    start.add_argument("--minutes", type=float, default=20.0, help="time budget of one episode (awake time)")
-    start.add_argument("--tokens", type=int, default=3_000_000, help="cost-weighted token budget of one episode")
+    start.add_argument("--minutes", type=float, default=45.0, help="time budget of one episode (awake time)")
+    start.add_argument("--tokens", type=int, default=5_000_000, help="cost-weighted token budget of one episode")
     start.add_argument("--model", default=None,
                        help="pin the inner agents' model, <provider>/<model> (default: each harness's own)")
-    start.add_argument("--evolver-minutes", type=float, default=30.0)
-    start.add_argument("--evolver-tokens", type=int, default=4_000_000)
+    start.add_argument("--evolver-minutes", type=float, default=60.0)
+    start.add_argument("--evolver-tokens", type=int, default=6_000_000)
     start.add_argument("--evolver-model", default="deepseek-v4-pro", help="the evolver's model, <provider>/<model>")
+    start.add_argument("--evolver-models", default="",
+                       help="optional comma-separated rotation ring of proposer models across generations/stages")
     start.add_argument("--method-research", choices=("internal", "supplied", "autonomous"), default="autonomous",
                        help="investigate external methods, use supplied methods, or use internal evidence")
     start.add_argument("--method-registry", help="host-approved method directory (or ECOGYM_METHOD_REGISTRY)")
     start.add_argument("--local-selection", choices=sel_policies, default=default_sel)
-    start.add_argument("--concurrency", type=int, default=3, help="episodes running at the same time")
+    start.add_argument("--concurrency", type=int, default=None,
+                       help="episodes running at the same time (default 3; overrides saved value on --resume)")
     start.add_argument("--retries", type=int, default=1, help="reruns of an episode that never got a model reply")
     start.add_argument("--outage-minutes", type=float, default=120.0,
                        help="how long a round waits for a model service that stopped answering (0: stop at once)")
@@ -1071,6 +1211,9 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
                             "their episodes, except in the last generation (on by default)")
     start.add_argument("--early-prune", action=argparse.BooleanOptionalAction, default=False,
                        help="prune clearly dominated candidates after replicate 0 when repeats >= 2")
+    start.add_argument("--use-prior-runs", action=argparse.BooleanOptionalAction, default=False,
+                       help="expose prior runs' candidates, archives, and notes to the evolver (off by default so "
+                            "each run is independent)")
     start.add_argument("--relay-stages", type=int, default=1,
                        help="intra-generation mini-batch relay stages (1: off, 2-3: multi-stage relay); each stage "
                             "needs 15 of the evolver minutes, fewer stages run otherwise")
@@ -1080,6 +1223,7 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
                        help="parallel candidates explored per relay stage (0: auto min(4, max(2, candidates)))")
     start.add_argument("--force", action="store_true", help="--resume even though the ledger says it is running")
     start.add_argument("--label", default="")
+    _add_timeout_args(start)
     _add_subcommand(evolves, "list", cmd_evolve_list, "evolution runs in the ledger", ledger=True)
     _add_subcommand(evolves, "show", cmd_evolve_show, "rounds, candidates and decisions of a run",
                     ledger=True).add_argument("run")
@@ -1170,14 +1314,15 @@ def build_parser() -> argparse.ArgumentParser:
     run_ep = _add_subcommand(episodes, "run", cmd_episode_run, "run one sandboxed agent episode on a task", ledger=True)
     run_ep.add_argument("task", help="task id, or <task id>:<episode> for another episode of its dataset")
     run_ep.add_argument("--harness", default="seed", help="seed, a harness directory, or a stored digest prefix")
-    run_ep.add_argument("--minutes", type=float, default=30.0, help="time budget (awake time)")
-    run_ep.add_argument("--tokens", type=int, default=4_000_000,
+    run_ep.add_argument("--minutes", type=float, default=45.0, help="time budget (awake time)")
+    run_ep.add_argument("--tokens", type=int, default=5_000_000,
                         help="token budget (cost-weighted: cached prompt tokens count a tenth)")
     run_ep.add_argument("--model", default=None,
                         help="override the harness model: <provider>/<model> or a DeepSeek model id")
     run_ep.add_argument("--label", default="")
     run_ep.add_argument("--local-selection", choices=LOCAL_SELECTION_POLICIES, default=DEFAULT_LOCAL_SELECTION)
     run_ep.add_argument("--keep", action="store_true", help="keep the scratch workspace after the episode")
+    _add_timeout_args(run_ep)
     _add_subcommand(episodes, "list", cmd_episode_list, "episodes in the ledger", ledger=True)
     _add_subcommand(episodes, "show", cmd_episode_show, "an episode's events", ledger=True).add_argument("episode")
 

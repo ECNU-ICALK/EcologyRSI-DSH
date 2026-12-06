@@ -74,7 +74,10 @@ def run(predictor_class, spec, history: pd.DataFrame, start, end) -> dict:
     """Score one causal window [start, end) of ``history`` using the streaming protocol."""
 
     start, end = pd.Timestamp(start), pd.Timestamp(end)
-    fit_part = history[history.index < start]
+    embargo_steps = max(0, int(spec.get("embargo") or 0))
+    step = pd.Timedelta(spec["step"]) if spec.get("step") else pd.Series(history.index).diff().median()
+    fit_cutoff = start - step * embargo_steps if embargo_steps and pd.notna(step) else start
+    fit_part = history[history.index < fit_cutoff]
     window = np.flatnonzero((history.index >= start) & (history.index < end))
     predictor = predictor_class(spec)
     predictor.fit(fit_part)
@@ -100,7 +103,8 @@ def run(predictor_class, spec, history: pd.DataFrame, start, end) -> dict:
         if not all(np.isfinite(columns[t][position + h]) for t in targets for h in horizons):
             continue
         for t in targets:
-            values = list(forecast.get(t, [])) if isinstance(forecast, dict) else []
+            raw = forecast.get(t) if isinstance(forecast, dict) else None
+            values = list(raw) if isinstance(raw, (list, tuple, np.ndarray)) else []
             for i, h in enumerate(horizons):
                 truth = columns[t][position + h]
                 asked[(t, h)] += 1
@@ -175,14 +179,21 @@ def windows(
         end = min(full_end, pd.Timestamp(before))
     elif fit_only:
         detected = _detect_fit_end(spec)
-        if detected is not None and detected - length * count >= history.index[0] + min_train:
+        if detected is not None:
+            # Never leak past local_fit_end into the held-out evaluate_local check period.
             end = min(full_end, detected)
         else:
             span = full_end - history.index[0]
             tail = max(length, span * 0.2)
-            if full_end - tail - length * count >= history.index[0] + min_train:
+            if full_end - tail > history.index[0] + min_train:
                 end = full_end - tail
-    return [(end - length * (count - i), end - length * (count - i - 1)) for i in range(count)]
+    available = end - (history.index[0] + min_train)
+    if available <= pd.Timedelta(0):
+        return []
+    actual_count = min(count, max(1, int(available // length))) if available >= length else 1
+    actual_length = min(length, available)
+    return [(end - actual_length * (actual_count - i), end - actual_length * (actual_count - i - 1))
+            for i in range(actual_count)]
 
 
 def rolling(

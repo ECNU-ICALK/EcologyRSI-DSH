@@ -40,9 +40,17 @@ class BlockSums:
 
         if counts is None:
             counts = np.ones((1, self.blocks.size))
-        reduce = lambda values: values @ counts.T  # noqa: E731  (cells, resamples)
+
+        def _reduce(values: np.ndarray) -> np.ndarray:
+            if np.all(np.isfinite(values)):
+                return values @ counts.T  # (cells, resamples)
+            # Avoid IEEE-754 (+inf) * 0.0 -> NaN when an overflowed block is absent from a bootstrap draw.
+            finite = np.where(np.isfinite(values), values, 0.0) @ counts.T
+            overflow = (~np.isfinite(values)).astype(float) @ (counts > 0).T
+            return np.where(overflow > 0, np.inf, finite)
+
         return BlockSums(
-            np.zeros(0), reduce(self.eligible), reduce(self.n), reduce(self.sse_method), reduce(self.sse_base)
+            np.zeros(0), _reduce(self.eligible), _reduce(self.n), _reduce(self.sse_method), _reduce(self.sse_base)
         )
 
 
@@ -70,6 +78,8 @@ def skill(method_rmse: np.ndarray, base_rmse: np.ndarray) -> np.ndarray:
     denominator = np.maximum(method_rmse, base_rmse)
     with np.errstate(invalid="ignore", divide="ignore"):
         value = (base_rmse - method_rmse) / denominator
+    # Mathematical limit as method_rmse -> +inf with finite base_rmse is -1.0 (not (-inf)/(+inf) = NaN).
+    value = np.where(np.isinf(method_rmse) & np.isfinite(base_rmse), -1.0, value)
     return np.where(denominator <= SKILL_EPSILON, 0.0, value)
 
 
@@ -82,7 +92,8 @@ def cell_objectives(sums: BlockSums) -> np.ndarray:
         base = np.sqrt(sums.sse_base / n)
         quality = np.clip(sums.n / sums.eligible, 0.0, 1.0)
     value = quality * np.clip(skill(method, base), -1.0, 1.0) + (1.0 - quality) * MISSING_PENALTY
-    return np.where(n > 0, value, MISSING_PENALTY)
+    safe = np.where(np.isfinite(value), value, MISSING_PENALTY)
+    return np.where(n > 0, safe, MISSING_PENALTY)
 
 
 def objective(sums: BlockSums, weights: np.ndarray) -> np.ndarray:

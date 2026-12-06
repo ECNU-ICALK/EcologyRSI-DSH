@@ -30,8 +30,12 @@ def jsonable(value: Any) -> Any:
         return bool(value)
     if isinstance(value, (float, np.floating)):
         number = float(value)
-        return number if math.isfinite(number) else None
+        if not math.isfinite(number):
+            return None
+        return 0.0 if number == 0.0 else number
     if isinstance(value, np.ndarray):
+        if value.ndim == 0:
+            return jsonable(value.item())
         return [jsonable(item) for item in value.tolist()]
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {field.name: jsonable(getattr(value, field.name)) for field in dataclasses.fields(value)}
@@ -52,10 +56,28 @@ def canonical_json(value: Any) -> str:
     )
 
 
+def finite_float(value: Any, digits: int | None = None) -> float | None:
+    """Return ``float(value)`` (optionally rounded to ``digits``) when ``value`` is a finite real number
+    (excluding booleans), else ``None``."""
+
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        return None
+    number = float(value)
+    if not math.isfinite(number):
+        return None
+    return round(number, digits) if digits is not None else number
+
+
+def is_finite(value: Any) -> bool:
+    """Whether ``value`` is a finite real number (excluding booleans)."""
+
+    return finite_float(value) is not None
+
+
 def digest(value: Any) -> str:
     """SHA-256 hex digest of the canonical JSON encoding of ``value``."""
 
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
 
 
-__all__ = ["canonical_json", "digest", "jsonable"]
+__all__ = ["canonical_json", "digest", "finite_float", "is_finite", "jsonable"]

@@ -199,8 +199,9 @@ def summarize(threads: Iterable[dict[str, Any]]) -> dict[str, Any]:
     return {"reads": list(reads.values()), "timeline": timeline}
 
 
-SESSION_FIELDS = ("status", "seconds", "tokens", "metered_tokens", "llm_calls", "answered_calls", "failed_calls",
-                  "continuations", "error", "upstream_error", "stalled", "stalled_seconds", "activity", "rerun")
+SESSION_FIELDS = ("status", "model", "seconds", "tokens", "metered_tokens", "llm_calls", "answered_calls",
+                  "failed_calls", "continuations", "error", "upstream_error", "stalled", "stalled_seconds",
+                  "activity", "rerun")
 
 
 def evolver_session(view: dict[str, Any], generation: int, *, steps: bool = True,

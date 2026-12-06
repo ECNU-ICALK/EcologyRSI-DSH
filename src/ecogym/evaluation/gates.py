@@ -19,6 +19,7 @@ can never trade away a cell the incumbent had already won.
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -132,7 +133,9 @@ def compare(
             if resampled.size:
                 lower = percentile(resampled, gates.cell_alpha / 2.0)
                 upper = percentile(resampled, 1.0 - gates.cell_alpha / 2.0)
-        if lower is None:
+        if not (math.isfinite(nrmse_a) and math.isfinite(nrmse_b) and math.isfinite(d)):
+            passed, reason = False, "nonfinite_score"
+        elif lower is None or not math.isfinite(lower):
             passed, reason = False, "insufficient_evidence"
         elif d > cap:
             passed, reason = False, "regression_above_cap"
@@ -142,7 +145,9 @@ def compare(
             passed, reason = True, "better" if d <= 0 else "within_uncertainty"
         verdicts.append(CellVerdict(cell.key, int(total), nrmse_a, nrmse_b, d, lower, upper, cap, passed, reason))
 
-    if delta <= gates.min_delta:
+    if not (math.isfinite(delta) and math.isfinite(interval[0]) and math.isfinite(interval[1])):
+        promoted, reason = False, "nonfinite_score"
+    elif delta <= gates.min_delta:
         promoted, reason = False, "below_practical_delta"
     elif blocks.size < gates.min_blocks:
         promoted, reason = False, "insufficient_evidence"

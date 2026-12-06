@@ -65,7 +65,11 @@ def summary(record: dict[str, Any]) -> dict[str, Any]:
     """The listing fields of one episode record."""
 
     finished, scored = record.get("finished") or {}, record.get("scored") or {}
-    best = max((item["local"]["score"] for item in record["submissions"] if item.get("accepted")), default=None)
+    best = max(
+        (float(item["local"]["score"]) for item in record["submissions"]
+         if item.get("accepted") and isinstance((item.get("local") or {}).get("score"), (int, float))),
+        default=None,
+    )
     return {
         "episode": record["episode"], "task_id": record["task_id"], "label": record.get("label") or "",
         "status": record["status"], "started_at": record["started_at"], "updated_at": record["updated_at"],

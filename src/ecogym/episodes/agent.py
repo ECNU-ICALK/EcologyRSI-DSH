@@ -24,6 +24,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -39,7 +40,7 @@ from ..harness import AgentOptions
 from ..kernel import clock
 from ..kernel.secrets import has_secret, resolve_secret
 from . import providers
-from .gateway import PREFIX, ROUTE_PREFIX, Gateway
+from .gateway import PREFIX, ROUTE_PREFIX, Gateway, GatewayTimeouts
 from .mcp import McpServer, Tool
 from .sandbox import Runtime, agent_profile, confine_agent, thread_limits
 from .trajectory import store
@@ -91,6 +92,12 @@ class Session:
     # awake seconds failed model calls kept the agent from working (Gateway.stalled_seconds), up to the deadline
     # when the session ended in the middle of a run of failed calls
     stalled_seconds: float = 0.0
+    # awake seconds calls spent waiting behind the local upstream concurrency limiter (Gateway.queued_seconds)
+    queued_seconds: float = 0.0
+    # awake seconds lost to provider failures, cut-off waits, and local limiter queueing (Gateway.lost_seconds)
+    lost_seconds: float = 0.0
+    # bounded awake seconds added to the deadline to compensate for recovered provider stalls and limiter queueing
+    extended_seconds: float = 0.0
     # tool and model calls still running when the session was sealed: they record nothing more, so its numbers
     # may miss what they did (0 normally; see run_agent)
     unsettled: int = 0
@@ -100,7 +107,9 @@ class Session:
         return asdict(self)
 
 
-def make_gateway(trajectory: Path, *, tokens: int, deadline: float, model: str) -> Gateway:
+def make_gateway(trajectory: Path, *, tokens: int, deadline: float, model: str,
+                 stall_compensation_cap: float = 0.0, grace_seconds: float = 0.0,
+                 timeouts: GatewayTimeouts | None = None) -> Gateway:
     """The session's gateway for ``model`` (``<provider>/<model>`` or a DeepSeek id); fails if it cannot run.
 
     The DeepSeek route also serves web search, so it is kept, when a key exists, for other providers too; the
@@ -113,9 +122,14 @@ def make_gateway(trajectory: Path, *, tokens: int, deadline: float, model: str) 
         extra[route.provider] = (route.base_url, resolve_secret(route.key_env), route.headers)
     needs_deepseek = route.provider == providers.DEEPSEEK or has_secret(providers.DEEPSEEK_KEY)
     chat = PREFIX if route.provider == providers.DEEPSEEK else ROUTE_PREFIX + route.provider
+    to = timeouts or GatewayTimeouts()
     return Gateway(key=resolve_secret(providers.DEEPSEEK_KEY) if needs_deepseek else None,
                    token=secrets.token_urlsafe(24), log_path=trajectory / "llm_calls.jsonl", token_budget=tokens,
-                   deadline=deadline, proxy=os.environ.get("ECOGYM_UPSTREAM_PROXY") or None, routes=extra, chat=chat)
+                   deadline=deadline, proxy=os.environ.get("ECOGYM_UPSTREAM_PROXY") or None, routes=extra, chat=chat,
+                   connect_timeout=to.connect_timeout, upstream_timeout=to.upstream_timeout,
+                   stream_timeout=to.stream_timeout, call_timeout=to.call_timeout,
+                   stream_call_timeout=to.stream_call_timeout,
+                   stall_compensation_cap=stall_compensation_cap, grace_seconds=grace_seconds)
 
 
 # DSH's default retries a failed model call 5 times over about 15 s, which gives up inside a provider's error
@@ -140,7 +154,8 @@ def _model_rows(agent: AgentSpec, gateway: Gateway) -> str:
     return rows
 
 
-def dsh_patch(agent: AgentSpec, *, home: Path, skills: Path, gateway: Gateway, mcp: McpServer) -> str:
+def dsh_patch(agent: AgentSpec, *, home: Path, skills: Path, gateway: Gateway, mcp: McpServer,
+              tool_call_timeout_ms: int = 2_400_000, search_timeout_ms: int = 180_000) -> str:
     thinking = "disabled" if agent.reasoning_effort == "off" else "enabled"
     search = agent.web_search and gateway.has_deepseek  # web search runs on DeepSeek's API
     rows = f"""- id: credentials
@@ -169,7 +184,7 @@ def dsh_patch(agent: AgentSpec, *, home: Path, skills: Path, gateway: Gateway, m
   config:
     search: {"true" if search else "false"}
     fetch: false
-    searchTimeoutMs: 90000
+    searchTimeoutMs: {max(30_000, int(search_timeout_ms))}
 - id: web-fetch-http
   disabled: true
 - id: session-title-llm
@@ -208,17 +223,35 @@ def dsh_patch(agent: AgentSpec, *, home: Path, skills: Path, gateway: Gateway, m
         headers:
           Authorization: {json.dumps(f'Bearer {mcp.token}')}
         failOnStartupError: true
-        toolCallTimeoutMs: 1200000
+        toolCallTimeoutMs: {max(600_000, int(tool_call_timeout_ms))}
 """
     return rows
 
 
+_DSH_VERSION_LOCK = threading.Lock()
+_DSH_VERSION_CACHE: dict[tuple[str, int, int], str] = {}
+
+
 def dsh_version(dsh: Path, env: dict[str, str]) -> str:
+    cache_key: tuple[str, int, int] | None = None
+    try:
+        st = dsh.stat()
+        cache_key = (str(dsh), st.st_mtime_ns, st.st_size)
+        with _DSH_VERSION_LOCK:
+            cached = _DSH_VERSION_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    except OSError:
+        pass
     try:
         done = subprocess.run([str(dsh), "--version"], capture_output=True, text=True, timeout=60, env=env)
-        return done.stdout.strip()
+        version = done.stdout.strip() or "unknown"
     except (OSError, subprocess.TimeoutExpired):
         return "unknown"
+    if cache_key is not None and version != "unknown":
+        with _DSH_VERSION_LOCK:
+            _DSH_VERSION_CACHE[cache_key] = version
+    return version
 
 
 def _matches_session_root(command: str, needle: str) -> bool:
@@ -262,6 +295,27 @@ def _kill_stragglers(root: Path) -> None:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             continue
+    if not pids:
+        return
+    # Wait briefly for graceful exit, then SIGKILL any stragglers that ignored SIGTERM.
+    end = time.monotonic() + 1.5
+    alive = list(pids)
+    while alive and time.monotonic() < end:
+        still = []
+        for pid in alive:
+            try:
+                os.kill(pid, 0)
+                still.append(pid)
+            except OSError:
+                continue
+        alive = still
+        if alive:
+            time.sleep(0.1)
+    for pid in alive:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            continue
 
 
 def _stop(process: subprocess.Popen[bytes], root: Path) -> None:
@@ -279,11 +333,10 @@ def _stop(process: subprocess.Popen[bytes], root: Path) -> None:
     _kill_stragglers(root)  # agent jobs in other process groups
 
 
-_SHIM_TIMEOUT = """#!{python}
-import os, signal, subprocess, sys
+_SHIM_TIMEOUT = """import os, signal, subprocess, sys
 
 def _parse_duration(raw: str) -> float:
-    mult = {{"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}}
+    mult = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
     if raw and raw[-1].lower() in mult:
         return float(raw[:-1]) * mult[raw[-1].lower()]
     return float(raw)
@@ -331,17 +384,27 @@ if idx + 1 >= len(args):
 try:
     duration = _parse_duration(args[idx])
 except ValueError:
-    sys.stderr.write(f"timeout: invalid time interval '{{args[idx]}}'\\n")
+    sys.stderr.write(f"timeout: invalid time interval '{args[idx]}'\\n")
     sys.exit(125)
 cmd = args[idx + 1 :]
 try:
     proc = subprocess.Popen(cmd, start_new_session=True)
 except FileNotFoundError:
-    sys.stderr.write(f"timeout: failed to run command '{{cmd[0]}}': No such file or directory\\n")
+    sys.stderr.write(f"timeout: failed to run command '{cmd[0]}': No such file or directory\\n")
     sys.exit(127)
 except PermissionError:
-    sys.stderr.write(f"timeout: failed to run command '{{cmd[0]}}': Permission denied\\n")
+    sys.stderr.write(f"timeout: failed to run command '{cmd[0]}': Permission denied\\n")
     sys.exit(126)
+
+def _forward_signal(signum, _frame):
+    try:
+        os.killpg(proc.pid, signum)
+    except OSError:
+        pass
+    sys.exit(128 + signum)
+
+signal.signal(signal.SIGTERM, _forward_signal)
+signal.signal(signal.SIGINT, _forward_signal)
 try:
     rc = proc.wait(timeout=duration if duration > 0 else None)
     sys.exit(rc if rc >= 0 else 128 - rc)
@@ -364,8 +427,7 @@ except subprocess.TimeoutExpired:
     sys.exit(124)
 """
 
-_SHIM_MD5SUM = """#!{python}
-import hashlib, sys
+_SHIM_MD5SUM = """import hashlib, sys
 
 def _digest(stream) -> str:
     h = hashlib.md5()
@@ -397,29 +459,28 @@ if check:
                     ok = _digest(fh) == expected.lower()
             except OSError:
                 ok = False
-            print(f"{{name}}: {{'OK' if ok else 'FAILED'}}")
+            print(f"{name}: {'OK' if ok else 'FAILED'}")
             if not ok:
                 rc = 1
     sys.exit(rc)
 if not files:
-    print(f"{{_digest(sys.stdin.buffer)}}  -")
+    print(f"{_digest(sys.stdin.buffer)}  -")
     sys.exit(0)
 rc = 0
 for name in files:
     if name == "-":
-        print(f"{{_digest(sys.stdin.buffer)}}  -")
+        print(f"{_digest(sys.stdin.buffer)}  -")
         continue
     try:
         with open(name, "rb") as fh:
-            print(f"{{_digest(fh)}}  {{name}}")
+            print(f"{_digest(fh)}  {name}")
     except OSError as err:
-        sys.stderr.write(f"md5sum: {{name}}: {{err.strerror}}\\n")
+        sys.stderr.write(f"md5sum: {name}: {err.strerror}\\n")
         rc = 1
 sys.exit(rc)
 """
 
-_SHIM_NPROC = """#!{python}
-import os
+_SHIM_NPROC = """import os
 print(os.cpu_count() or 1)
 """
 
@@ -436,9 +497,13 @@ def install_shims(root: Path, runtime: Runtime, system_path: str) -> Path | None
         return None
     shims_dir = root / "shims"
     shims_dir.mkdir(parents=True, exist_ok=True)
+    py_quoted = shlex.quote(str(runtime.python))
     for name in missing:
+        script = shims_dir / f"_{name}.py"
+        script.write_text(_SHIMS[name], encoding="utf-8")
         target = shims_dir / name
-        target.write_text(_SHIMS[name].format(python=runtime.python), encoding="utf-8")
+        # Use #!/bin/sh wrapper so spaces in runtime.python or root never break kernel shebang parsing.
+        target.write_text(f"#!/bin/sh\nexec {py_quoted} {shlex.quote(str(script))} \"$@\"\n", encoding="utf-8")
         target.chmod(0o755)
     return shims_dir
 
@@ -545,7 +610,8 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
               trajectory: Path, runtime: Runtime, on_start: Callable[[dict[str, Any]], None] | None = None,
               cancel: threading.Event | None = None,
               follow_up: Callable[[int, str], str | None] | None = None,
-              on_close: Callable[[], None] | None = None, programs: Path | None = None) -> Session:
+              on_close: Callable[[], None] | None = None, programs: Path | None = None,
+              tool_call_timeout_ms: int | None = None) -> Session:
     """Run one session to completion or the deadline; ``on_start`` gets the DSH version and sandbox profile.
 
     ``deadline`` is on the awake clock (``ecogym.kernel.clock.now()``), like the gateway's and the tools'.
@@ -586,10 +652,27 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
     cancelled: Cancelled | None = None
     unsettled = 0
     stdout_path, stderr_path = trajectory / "agent_stdout.txt", trajectory / "agent_stderr.txt"
+    def _effective_deadline(at: float | None = None) -> float:
+        eff_fn = getattr(gateway, "effective_deadline", None)
+        if callable(eff_fn):
+            eff = eff_fn(at)
+            if eff is not None:
+                return float(eff)
+        gw_dl = getattr(gateway, "deadline", None)
+        return float(gw_dl) if gw_dl is not None else deadline
+
     try:
         patch = root / "session.patch.yml"
+        gw_tool_ms = getattr(gateway, "tool_call_timeout_ms", None)
+        effective_tool_ms = (
+            max(600_000, int(tool_call_timeout_ms))
+            if tool_call_timeout_ms is not None
+            else max(600_000, int(gw_tool_ms))
+            if isinstance(gw_tool_ms, (int, float)) and gw_tool_ms > 0
+            else max(2_400_000, int(float(getattr(gateway, "stream_call_timeout", 1200.0) or 1200.0) * 1500))
+        )
         patch.write_text(dsh_patch(agent, home=root / "home", skills=root / "harness" / "skills", gateway=gateway,
-                                   mcp=mcp), encoding="utf-8")
+                                   mcp=mcp, tool_call_timeout_ms=effective_tool_ms), encoding="utf-8")
         install_shims(
             root, runtime,
             os.pathsep.join([str(runtime.dsh.parent), str(runtime.python.parent), "/usr/bin", "/bin", "/usr/sbin",
@@ -605,6 +688,7 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         with stdout_path.open("ab") as stdout, stderr_path.open("ab") as stderr, clock.awake():
             text: str | None = prompt
             while text is not None:
+                gateway.mark_stopping(False)
                 offset = stdout_path.stat().st_size  # this session's reply starts here
                 argv = confine_agent(root, [gateway.port, mcp.port], runtime, root / "agent.sb",
                                      [str(runtime.dsh), "--profile", "headless", "--patch", str(patch), text],
@@ -616,7 +700,8 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                     while exit_code is None:
                         if cancel is not None and cancel.is_set():
                             raise Cancelled("the session was cancelled")
-                        if clock.now() > deadline + 30:  # awake time, like the gateway's and the tools'
+                        grace = max(0.0, float(getattr(gateway, "grace_seconds", 0.0) or 0.0))
+                        if clock.now() > _effective_deadline() + grace + 30:  # awake time, like gateway and tools
                             killed = True
                             break
                         try:
@@ -624,10 +709,12 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                         except subprocess.TimeoutExpired:
                             continue
                 finally:
+                    gateway.mark_stopping(True)
                     _stop(process, root)
                     exit_code = process.returncode if exit_code is None else exit_code
                 text = None
-                if follow_up is not None and not killed and exit_code == 0 and gateway.answered:
+                if (follow_up is not None and not killed and exit_code == 0 and gateway.answered
+                        and not getattr(gateway, "deadline_refused", False)):
                     stdout.flush()
                     reply = _tail(stdout_path, offset)  # this session's reply, at most its last TAIL_BYTES
                     text = follow_up(continuations + 1, reply[-3000:])
@@ -658,7 +745,21 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
             stored = store(root, trajectory, runtime.node_root / "bin" / "node", programs=programs)
         except Exception as error:  # a broken trajectory must not hide the session's own outcome
             stored = {"files": {}, "summary": {"error": f"{type(error).__name__}: {error}"}}
-    timed_out = killed or (gateway.refused > 0 and ended >= deadline)
+    final_deadline = _effective_deadline(ended)
+    base_deadline = float(gateway.deadline) if getattr(gateway, "deadline", None) is not None else deadline
+    comp_fn = getattr(gateway, "compensated_seconds", None)
+    extended_seconds = round(float(comp_fn(ended, include_ongoing=False)), 1) if callable(comp_fn) else 0.0
+    stalled_until = max(ended, base_deadline) if gateway.failing else ended
+    stalled_seconds = round(gateway.stalled_seconds(stalled_until), 1)
+    queued_fn = getattr(gateway, "queued_seconds", None)
+    queued_seconds = round(float(queued_fn(ended)), 1) if callable(queued_fn) else 0.0
+    lost_fn = getattr(gateway, "lost_seconds", None)
+    lost_seconds = round(float(lost_fn(stalled_until)), 1) if callable(lost_fn) else stalled_seconds
+    timed_out = (
+        killed
+        or bool(getattr(gateway, "deadline_refused", False))
+        or (gateway.refused > 0 and ended >= final_deadline)
+    )
     # not one call entered the gateway (``calls_started`` counts those still unrecorded when it closed), and none
     # was refused: whether the agent failed, exited cleanly or ran out its time, no provider was involved
     crashed = cancelled is None and gateway.calls_started == 0 and gateway.refused == 0
@@ -674,8 +775,10 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                       asleep_seconds=round(clock.asleep_since(started, awake_started), 1),
                       # a session that ended while its calls kept failing (DSH gives up after a few minutes of
                       # errors) could not use the rest of its time either
-                      stalled_seconds=round(gateway.stalled_seconds(max(ended, deadline) if gateway.failing
-                                                                    else ended), 1),
+                      stalled_seconds=stalled_seconds,
+                      queued_seconds=queued_seconds,
+                      lost_seconds=lost_seconds,
+                      extended_seconds=extended_seconds,
                       unsettled=unsettled,
                       degenerate_aborts=gateway.degenerate_aborts)
     if cancelled is not None:

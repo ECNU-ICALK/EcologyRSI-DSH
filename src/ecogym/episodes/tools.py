@@ -29,7 +29,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -39,9 +39,9 @@ import numpy as np
 from ..evaluation.harness import Bench, Evaluation
 from ..kernel import clock
 from ..kernel.canonical import digest as canonical_digest
-from ..kernel.fs import CopyError, copy_regular_tree
+from ..kernel.fs import CopyError, copy_regular_tree, hash_regular_tree
 from .classical import classical_reference_tool
-from .judge import JUDGE_PROTOCOL, PRE_LOCAL_STAGE, Limits, calibration_pre_stage, judge_program
+from .judge import JUDGE_PROTOCOL, PRE_LOCAL_STAGE, Limits, calibration_pre_stage, judge_program, judge_steady
 from .mcp import Tool, ToolError
 from .sandbox import Runtime, SandboxUnavailable, confine_program, scratch_root, thread_limits
 from .workspace import LOCAL_STAGE
@@ -125,11 +125,23 @@ def _healthy(report: dict[str, Any]) -> bool:
             and math.isfinite(report["score"]))
 
 
+def _same_local_stage(first: Any, second: Any) -> bool:
+    if first is second:
+        return first.name == LOCAL_STAGE
+    return (
+        first.name == LOCAL_STAGE
+        and second.name == LOCAL_STAGE
+        and np.array_equal(first.time, second.time)
+        and np.array_equal(first.blocks, second.blocks)
+        and [c.key for c in first.cells] == [c.key for c in second.cells]
+    )
+
+
 def rolling_selection(candidate: Evaluation, start: Evaluation, *, margin: float = REPLACE_MARGIN) -> dict[str, Any]:
     """Paired local-stage selection, with whole calendar blocks shared by the two programs."""
 
     stage = candidate.stage
-    if stage is not start.stage or stage.name != LOCAL_STAGE:
+    if not _same_local_stage(stage, start.stage):
         raise ValueError("rolling selection requires the same local stage for both programs")
     blocks = np.unique(stage.blocks)
     delta = candidate.score() - start.score()
@@ -181,10 +193,14 @@ def walk_forward_selection(
     uq_delta = diagnostic["delta"]
     cand_h = horizon_objectives(candidate)
     start_h = horizon_objectives(start)
+    uq_h_raw = [cand_h[h] - start_h[h] for h in start_h if h in cand_h]
     uq_h_deltas = {str(h): round(cand_h[h] - start_h[h], 4) for h in start_h if h in cand_h}
-    min_uq_h = min((cand_h[h] - start_h[h] for h in start_h if h in cand_h), default=0.0)
+    min_uq_h = min(uq_h_raw, default=0.0) if all(math.isfinite(v) for v in uq_h_raw) else math.nan
     win_gains = [w["delta"] for w in diagnostic["windows"] if isinstance(w.get("delta"), (int, float))]
-    min_win = min(win_gains) if len(win_gains) >= WINDOW_COUNT else 0.0
+    min_win = (
+        (min(win_gains) if all(math.isfinite(v) for v in win_gains) else math.nan)
+        if len(win_gains) >= WINDOW_COUNT else 0.0
+    )
     base = {
         **diagnostic,
         "policy": WALK_FORWARD_SELECTION,
@@ -213,12 +229,15 @@ def walk_forward_selection(
     pre_delta = pre_score - pre_base
     cand_pre_h = horizon_objectives(candidate_pre)
     start_pre_h = horizon_objectives(start_pre)
+    pre_h_raw = [cand_pre_h[h] - start_pre_h[h] for h in start_pre_h if h in cand_pre_h]
     pre_h_deltas = {str(h): round(cand_pre_h[h] - start_pre_h[h], 4) for h in start_pre_h if h in cand_pre_h}
-    min_pre_h = min((cand_pre_h[h] - start_pre_h[h] for h in start_pre_h if h in cand_pre_h), default=0.0)
+    min_pre_h = min(pre_h_raw, default=0.0) if all(math.isfinite(v) for v in pre_h_raw) else math.nan
     shared_h = [h for h in start_h if h in cand_h and h in start_pre_h and h in cand_pre_h]
     wf_h_raw = {h: 0.5 * ((cand_h[h] - start_h[h]) + (cand_pre_h[h] - start_pre_h[h])) for h in shared_h}
     wf_h_deltas = {str(h): round(val, 4) for h, val in wf_h_raw.items()}
-    min_wf_h = min(wf_h_raw.values(), default=0.0)
+    min_wf_h = (
+        min(wf_h_raw.values(), default=0.0) if all(math.isfinite(v) for v in wf_h_raw.values()) else math.nan
+    )
     wf_delta = 0.5 * (uq_delta + pre_delta)
     wf_score = 0.5 * (candidate.score() + pre_score)
     enriched = {
@@ -242,6 +261,10 @@ def walk_forward_selection(
     return {**enriched, "passed": True, "reason": "passed"}
 
 
+def _skip_submission_file(name: str) -> bool:
+    return name.startswith((".", "_ecogym")) or name.endswith(".pyc") or name == "stderr.log"
+
+
 def snapshot(source: Path, target: Path) -> str:
     """Copy a submission directory without following links; return its content digest."""
 
@@ -256,9 +279,7 @@ def snapshot(source: Path, target: Path) -> str:
             max_files=MAX_FILES,
             max_bytes=MAX_BYTES,
             skip_dirs=SKIP,
-            skip_file=lambda name: (
-                name.startswith(".") or name.startswith("_ecogym") or name.endswith(".pyc") or name == "stderr.log"
-            ),
+            skip_file=_skip_submission_file,
             hash_header=b"ecogym.submission/1\n",
         )
     except CopyError as error:
@@ -279,6 +300,24 @@ def _summary(report: dict[str, Any]) -> dict[str, Any]:
         "errors": report["errors"][:3],
         "stderr_tail": report["stderr"][-1500:],
     }
+
+
+def submission_digest_of(source: Path) -> str | None:
+    """Compute the exact ``ecogym.submission/1`` content digest of ``source`` in memory without copying files."""
+
+    if source.is_symlink() or not source.is_dir() or not (source / "predictor.py").is_file():
+        return None
+    try:
+        return hash_regular_tree(
+            source,
+            max_files=MAX_FILES,
+            max_bytes=MAX_BYTES,
+            skip_dirs=SKIP,
+            skip_file=_skip_submission_file,
+            hash_header=b"ecogym.submission/1\n",
+        )
+    except (CopyError, OSError):
+        return None
 
 
 class StartCache:
@@ -329,6 +368,12 @@ class StartCache:
                     self._entries[key] = entry
             return report, evaluation, entry
 
+    def peek_local(self, bench: Bench, program_digest: str, limits: Limits) -> dict[str, Any] | None:
+        key = self.key(bench, program_digest, limits)
+        with self._guard:
+            cached = self._entries.get(key)
+            return dict(cached) if cached is not None else None
+
     def get_pre(self, bench: Bench, program_digest: str, limits: Limits) -> tuple[bool, Evaluation | None]:
         key = self.key(bench, program_digest, limits)
         with self._guard:
@@ -374,8 +419,10 @@ def starting_program(bench: Bench, root: Path, runtime: Runtime, limits: Limits,
 HOOK_TIMEOUT = 5.0
 HOOK_MAX_WARNINGS = 8
 HOOK_WARNING_CHARS = 300
-RESCUE_MAX_SECONDS = 300.0
+RESCUE_MAX_SECONDS = 360.0
 RESCUE_SHARE = 0.25
+WRAP_UP_MAX_SECONDS = 180.0
+WRAP_UP_SHARE = 0.15
 _HOOK_RUNNER = (
     "import importlib.util, json, sys\n"
     "payload = json.load(sys.stdin)\n"
@@ -463,15 +510,298 @@ _BASELINE_EVAL_SUBMIT = re.compile(
 )
 _CELL_ZERO_RULE = re.compile(
     r"(?:逐格置零|按格置零|把该格(?:修正|残差)?置零|单格(?:修正|残差)?置零"
-    r"|将负格(?:修正|残差)?置零|改为纯基线[（(]最稳[）)])",
+    r"|将负格(?:修正|残差)?置零|改为纯基线[（(]最稳[）)]"
+    r"|对该格(?:修正|残差)?乘\s*0\.[0-9]+.{0,12}(?:或)?置零"
+    r"|任一窗口(?:明显)?转负.{0,24}(?:置零|乘\s*0\.[0-9]+))",
     re.IGNORECASE,
 )
+_LEGACY_FIXED_MARGIN_RULE = re.compile(
+    r"只有本地(?:总分)?比(?:起始)?(?:模板|程序)高\s*(?:≥|>=|至少)?\s*0\.02\s*(?:才会被|才|方能)?(?:评分|计分|替换)",
+    re.IGNORECASE,
+)
+_WALK_FORWARD_HINTS = ("前滚", "双折", "walk_forward", "有效替换门槛", "自适应门槛", "剩余空间")
 _NEGATED_HINT = (
     "不再", "不是", "并非", "切勿", "不要", "禁止", "避免", "慎用", "切忌", "反模式", "误称", "旧规则", "过时",
 )
 _NO_START_GUARD = (
     "无起始模板", "没有起始程序", "没有有效起始", "起始程序缺失", "起始程序无效", "无有效起始", "without a starting",
 )
+
+
+_TAIL_MODE_KWARGS = frozenset({
+    "last_only", "tail_only", "single", "only_last", "last_row", "tail", "tail_len", "max_rows", "window",
+})
+
+
+def _ast_calls(node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call):
+            if isinstance(child.func, ast.Attribute):
+                names.add(child.func.attr)
+            elif isinstance(child.func, ast.Name):
+                names.add(child.func.id)
+    return names
+
+
+def _call_name(call: ast.Call) -> str:
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    return ""
+
+
+def _is_tail_bound_expr(expr: ast.AST | None) -> bool:
+    """True for slice lower-bound expressions that bound a tail window (e.g. ``-w``, ``n - w``, ``max(0, n - w)``),
+    excluding single-element ``-1`` indexing and forward offsets like ``0``, ``1``, or ``k + 1``."""
+
+    if expr is None:
+        return False
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Sub):
+        return True
+    if (
+        isinstance(expr, ast.UnaryOp)
+        and isinstance(expr.op, ast.USub)
+        and not (isinstance(expr.operand, ast.Constant) and expr.operand.value == 1)
+    ):
+        return True
+    if isinstance(expr, ast.Call) and _call_name(expr) == "max":
+        return any(_is_tail_bound_expr(arg) for arg in expr.args)
+    return False
+
+
+def _fn_has_tail_slice(fn: ast.FunctionDef) -> bool:
+    """True when ``fn`` slices history/arrays down to a bounded tail window (e.g. ``slice(n - w, n)``, ``.tail(...)``,
+    or negative/subtraction slice lower bound rather than just indexing ``[-1:]`` or ``[i + 1:]``)."""
+
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Call):
+            cname = _call_name(node)
+            if cname == "tail":
+                return True
+            if cname == "slice" and node.args and _is_tail_bound_expr(node.args[0]):
+                return True
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.slice, ast.Slice)
+            and _is_tail_bound_expr(node.slice.lower)
+        ):
+            return True
+    return False
+
+
+def _entry_slices_history_tail(entry_fn: ast.FunctionDef) -> bool:
+    """True when ``entry_fn`` itself slices its history input to a bounded tail window (e.g. ``hist.iloc[-200:]``
+    or ``hist.tail(200)``), ignoring single-row lookups such as ``hist['y'].iloc[-1]``."""
+
+    for node in ast.walk(entry_fn):
+        if isinstance(node, ast.Call) and _call_name(node) == "tail":
+            return True
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.slice, ast.Slice)
+            and _is_tail_bound_expr(node.slice.lower)
+        ):
+            return True
+    return False
+
+
+def _call_is_tail_bounded(
+    call: ast.Call, entry_fn: ast.FunctionDef, builder_fns: Sequence[ast.FunctionDef]
+) -> bool:
+    if _entry_slices_history_tail(entry_fn):
+        return True
+    for arg in call.args:
+        if isinstance(arg, ast.Call) and _call_name(arg) == "tail":
+            return True
+        if isinstance(arg, ast.Subscript) and isinstance(arg.slice, ast.Slice) and _is_tail_bound_expr(arg.slice.lower):
+            return True
+    for kw in call.keywords:
+        if kw.arg not in _TAIL_MODE_KWARGS:
+            continue
+        if isinstance(kw.value, ast.Constant) and not kw.value.value:
+            continue
+        if any(_fn_has_tail_slice(fn) for fn in builder_fns):
+            return True
+    # Also support positional tail-mode args (e.g. ``self._build(hist, True)`` for ``_build(self, hist, last_only)``).
+    for fn in builder_fns:
+        if not _fn_has_tail_slice(fn):
+            continue
+        params = [a.arg for a in fn.args.args]
+        if params and params[0] in ("self", "cls"):
+            params = params[1:]
+        for pos_idx, arg in enumerate(call.args):
+            if pos_idx >= len(params) or params[pos_idx] not in _TAIL_MODE_KWARGS:
+                continue
+            if isinstance(arg, ast.Constant) and not arg.value:
+                continue
+            return True
+    return False
+
+
+def _is_targets_iter(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "targets"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+    )
+
+
+def _if_excludes_var(node: ast.If, target_var: str) -> bool:
+    """Whether an ``if`` statement skips or filters against ``target_var`` (``u != t`` or ``if u == t: continue``)."""
+
+    if not isinstance(node.test, ast.Compare):
+        return False
+    mentions = any(isinstance(n, ast.Name) and n.id == target_var for n in ast.walk(node.test))
+    if not mentions:
+        return False
+    if any(isinstance(op, ast.NotEq) for op in node.test.ops):
+        return True
+    return any(isinstance(op, ast.Eq) for op in node.test.ops) and any(
+        isinstance(stmt, ast.Continue) for stmt in node.body
+    )
+
+
+def _tree_uses_cross_target(tree: ast.AST) -> bool:
+    """Detect AST patterns pairing distinct targets from ``self.targets``."""
+
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        for node in ast.walk(fn):
+            if isinstance(node, ast.For) and _is_targets_iter(node.iter):
+                loop_var = node.target.id if isinstance(node.target, ast.Name) else None
+                for inner in ast.walk(node):
+                    if inner is node:
+                        continue
+                    if isinstance(inner, ast.For) and _is_targets_iter(inner.iter):
+                        return True
+                    if isinstance(inner, ast.comprehension) and _is_targets_iter(inner.iter):
+                        return True
+                    if loop_var is not None and isinstance(inner, ast.If) and _if_excludes_var(inner, loop_var):
+                        return True
+            elif isinstance(node, ast.comprehension) and _is_targets_iter(node.iter):
+                # e.g. [c for c in self.targets if c != target]
+                for cond in node.ifs:
+                    if isinstance(cond, ast.Compare) and any(isinstance(op, ast.NotEq) for op in cond.ops):
+                        return True
+    return False
+
+
+def template_structure_warnings(template_dir: Path, *, target_count: int = 0) -> list[str]:
+    """Static structural diagnostics for template bottlenecks: O(T^2) per-origin rebuilds, over-shrunk residuals,
+    and missing cross-target couplings on multi-target tasks."""
+
+    if not template_dir.is_dir():
+        return []
+    py_files = sorted(
+        p for p in template_dir.rglob("*.py")
+        if p.is_file() and not p.is_symlink() and "ecotk" not in p.relative_to(template_dir).parts
+    )
+    if not py_files:
+        return []
+
+    warnings: list[str] = []
+    shrink_low = False
+    has_multilayer_blend = False
+    skips_all_targets = 0
+    uses_other_targets = False
+
+    for path in py_files:
+        rel = path.relative_to(template_dir).as_posix()
+        try:
+            src = path.read_text(encoding="utf-8", errors="replace")[:300_000]
+            tree = ast.parse(src, filename=rel)
+        except (OSError, SyntaxError):
+            continue
+
+        # 1) Detect O(T^2) per-origin full-history matrix rebuild inside forecast / _one
+        funcs_by_name: dict[str, list[ast.FunctionDef]] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                funcs_by_name.setdefault(node.name, []).append(node)
+        matrix_builders = {
+            fname for fname, fnodes in funcs_by_name.items()
+            if fname in ("_build", "build_features")
+            or any("column_stack" in _ast_calls(fn) and "iloc" not in _ast_calls(fn) for fn in fnodes)
+        }
+        flagged_o_t2 = False
+        for entry_name in ("forecast", "_one"):
+            if flagged_o_t2 or not matrix_builders:
+                break
+            for entry_fn in funcs_by_name.get(entry_name, ()):
+                src_seg = ast.get_source_segment(src, entry_fn) or ""
+                # Check top-level statements of forecast/_one (outside conditional refit blocks) calling _build(hist)
+                unbounded_hits: set[str] = set()
+                for stmt in entry_fn.body:
+                    if isinstance(stmt, ast.If):
+                        continue
+                    for child in ast.walk(stmt):
+                        if isinstance(child, ast.Call):
+                            cname = _call_name(child)
+                            if cname in matrix_builders and not _call_is_tail_bounded(
+                                child, entry_fn, funcs_by_name.get(cname, ())
+                            ):
+                                unbounded_hits.add(cname)
+                if unbounded_hits and ("[-1:]" in src_seg or "[-1]" in src_seg):
+                    warnings.append(
+                        f"性能瓶颈告警：`template/{rel}` 的 `{entry_name}()` 在每个预测起点无条件调用 "
+                        f"`{sorted(unbounded_hits)[0]}()` 对全量历史重算完整特征矩阵后再取 `[-1:]`（整体复杂度 O(T²)，"
+                        "使隐藏期慢 15–30 倍并严重挤压 `screen_templates` 试错次数）；"
+                        "建议单步推理仅截取最大滞后所需的尾部窗口（如 `hist.iloc[-(max_lag + 8):]`）"
+                        "或编写 O(1) 单行特征提取。"
+                    )
+                    flagged_o_t2 = True
+                    break
+
+        # 2) Detect extreme nested residual shrinkage (e.g. PROFILE_SHRINK <= 0.25 + DIRECT_W / W_DIRECT)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+                value = node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                targets = [node.target]
+                value = node.value
+            else:
+                continue
+            for tgt in targets:
+                tname = tgt.id if isinstance(tgt, ast.Name) else ""
+                if tname == "PROFILE_SHRINK" and isinstance(value, ast.Constant):
+                    val = value.value
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and 0.0 < float(val) <= 0.25:
+                        shrink_low = True
+                if tname in ("DIRECT_W", "W_DIRECT"):
+                    has_multilayer_blend = True
+
+        # 3) Check whether multi-target predictors systematically exclude cross-target history
+        if ("in self.targets" in src or "not in self.targets" in src) and "_pick_exog" in src:
+            skips_all_targets += 1
+        low = src.lower()
+        if (
+            any(
+                tok in low
+                for tok in ("cross_target", "other_target", "multi_target", "coupled_target",
+                            "vpd", "vapor_pressure", "dewpoint")
+            )
+            or _tree_uses_cross_target(tree)
+        ):
+            uses_other_targets = True
+
+    if shrink_low and has_multilayer_blend:
+        warnings.append(
+            "结构衰减提醒：模板同时存在多层混合（`W_DIRECT`/`DIRECT_W`）与极低的 `PROFILE_SHRINK`（≤ 0.25），"
+            "导致 h>1 残差模型的输出实际有效权重不足 6%～10%，新增特征信号会被压制 90% 以上；"
+            "建议对新增特征使用独立成员或基于拟合期因果验证折自适应估计融合权重。"
+        )
+    if target_count >= 2 and skips_all_targets > 0 and not uses_other_targets:
+        warnings.append(
+            f"跨目标耦合盲区提醒：当前任务含 {target_count} 个目标变量，但模板外生特征筛选排除了其余目标列"
+            "（`self.targets`）且未构造跨目标因果特征，"
+            "建议在中长时距引入其他目标变量的因果滞后、近期变化率或目标间耦合关系特征。"
+        )
+    return warnings
 
 
 def instruction_warnings(staging: Path, *, local_selection: str = DEFAULT_LOCAL_SELECTION) -> list[str]:
@@ -504,6 +834,17 @@ def instruction_warnings(staging: Path, *, local_selection: str = DEFAULT_LOCAL_
                 f"{rel} 含过时评分规则（误称“最后一次已接受提交才评分”）：当前运行使用 `{local_selection}`，"
                 "过门槛后自动取最优候选、未过门槛则沿用起始模板，请删除或更新该条说明以免误导智能体。"
             )
+        if (
+            local_selection == WALK_FORWARD_SELECTION
+            and not any(h in text for h in _WALK_FORWARD_HINTS)
+            and any(_LEGACY_FIXED_MARGIN_RULE.search(line) and not any(g in line for g in _NEGATED_HINT)
+                    for line in lines)
+        ):
+            warnings.append(
+                f"{rel} 仍写有旧版固定单窗 +0.02 门槛说明而未说明 `{local_selection}` 双折前滚与自适应门槛规则："
+                "建议同步当前规则（若从早期跨运行存档迁移模板，"
+                "请用 reset_candidate(..., scope=\"template\") 保留当前指令层）。"
+            )
         if any(
             _BASELINE_EVAL_SUBMIT.search(line)
             and not any(g in line for g in (*_NEGATED_HINT, *_NO_START_GUARD, "scored_now"))
@@ -530,7 +871,97 @@ def instruction_warnings(staging: Path, *, local_selection: str = DEFAULT_LOCAL_
             warnings.append(
                 f"{rel} 误称“未提交记为 0 分”：存在有效起始模板时未替换会沿用起始模板计分，请补充前提条件。"
             )
+    backtest_py = staging / "template" / "ecotk" / "backtest.py"
+    if backtest_py.is_file() and not backtest_py.is_symlink():
+        try:
+            bt_src = backtest_py.read_text(encoding="utf-8", errors="replace")[:120_000]
+        except OSError:
+            bt_src = ""
+        if _backtest_windows_missing_causal_truncation(bt_src):
+            warnings.append(
+                "template/ecotk/backtest.py 的 windows() 未按 local_fit_end 做因果截断，"
+                "离线多窗回测会混入本地检验期目标值；"
+                "建议升级 backtest.py 或在迁移旧存档时使用 reset_candidate(..., scope=\"template\")。"
+            )
     return warnings
+
+
+_CAUSAL_TRUNCATION_NAMES = ("local_fit_end", "fit_end", "cutoff", "end_at")
+
+
+def _ast_has_truncation_marker(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """True when ``fn`` accepts or references a causal truncation parameter/name (ignoring its docstring)."""
+
+    args = fn.args
+    all_args = [*args.posonlyargs, *args.args, *args.kwonlyargs]
+    if args.vararg is not None:
+        all_args.append(args.vararg)
+    if args.kwarg is not None:
+        all_args.append(args.kwarg)
+    for arg in all_args:
+        low = arg.arg.lower()
+        if any(tok in low for tok in _CAUSAL_TRUNCATION_NAMES):
+            return True
+
+    body_nodes = list(fn.body)
+    if (
+        body_nodes
+        and isinstance(body_nodes[0], ast.Expr)
+        and isinstance(body_nodes[0].value, ast.Constant)
+        and isinstance(body_nodes[0].value.value, str)
+    ):
+        body_nodes = body_nodes[1:]
+
+    for stmt in body_nodes:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name):
+                low = node.id.lower()
+            elif isinstance(node, ast.Attribute):
+                low = node.attr.lower()
+            elif isinstance(node, ast.keyword) and node.arg:
+                low = node.arg.lower()
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                low = node.value.lower()
+            else:
+                continue
+            if any(tok in low for tok in _CAUSAL_TRUNCATION_NAMES):
+                return True
+    return False
+
+
+def _backtest_windows_missing_causal_truncation(src: str) -> bool:
+    """AST check: True when ``backtest.py`` defines ``windows(...)`` without causal fit-end truncation."""
+
+    if not src.strip():
+        return False
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return "def windows(" in src and not any(tok in src for tok in _CAUSAL_TRUNCATION_NAMES)
+    top_funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    windows_fn: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            top_funcs[node.name] = node
+            if node.name == "windows":
+                windows_fn = node
+    if windows_fn is None:
+        return False
+    visited: set[str] = set()
+    queue: list[ast.FunctionDef | ast.AsyncFunctionDef] = [windows_fn]
+    while queue:
+        cur = queue.pop()
+        if cur.name in visited:
+            continue
+        visited.add(cur.name)
+        if _ast_has_truncation_marker(cur):
+            return False
+        for node in ast.walk(cur):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                callee = top_funcs.get(node.func.id)
+                if callee is not None and callee.name not in visited:
+                    queue.append(callee)
+    return True
 
 
 def builtin_submission_audit(
@@ -682,7 +1113,9 @@ class EpisodeTools:
                  start: dict[str, Any] | None = None, programs: Path | None = None,
                  selection_policy: str = DEFAULT_LOCAL_SELECTION,
                  reuse_local: bool | None = None, start_cache: StartCache | None = None,
-                 budget_minutes: float | None = None) -> None:
+                 budget_minutes: float | None = None,
+                 deadline_fn: Callable[[], float | None] | None = None,
+                 grace_seconds: float = 0.0) -> None:
         """``start`` is the judged starting program (``starting_program``), if any."""
 
         if selection_policy not in LOCAL_SELECTION_POLICIES:
@@ -694,6 +1127,8 @@ class EpisodeTools:
         self.runtime = runtime
         self.limits = limits
         self.deadline = deadline
+        self._deadline_fn = deadline_fn
+        self.grace_seconds = max(0.0, float(grace_seconds))
         self.budget_minutes = budget_minutes
         self.usage = usage
         self.event = event
@@ -708,7 +1143,9 @@ class EpisodeTools:
         self.submissions: list[dict[str, Any]] = []
         self.evaluations = 0
         self.fresh_evaluations = 0  # non-cached evaluate_local calls (so cached re-checks do not trigger follow-ups)
-        self._unique_eval_digests: set[str] = set()
+        # digest -> 1-based query index at first healthy evaluation (so later retries do not retroactively raise
+        # the Ladder margin for an already-evaluated passing snapshot)
+        self._unique_eval_digests: dict[str, int] = {}
         self._best_passing_eval: dict[str, Any] | None = None
         self.notes: list[dict[str, Any]] = []
         self.questions: list[dict[str, Any]] = []
@@ -770,27 +1207,31 @@ class EpisodeTools:
             self._counter += 1
             return self._counter
 
-    def _judge_stage(self, program: Path, digest: str | None, stage: str) -> tuple[dict[str, Any], Evaluation, bool]:
+    def _judge_stage(self, program: Path, digest: str | None, stage: str, *,
+                     cancel: threading.Event | None = None,
+                     check_open: bool = True) -> tuple[dict[str, Any], Evaluation, bool]:
         if self._reuse_local and digest:
             with self._lock:
                 cached = self._local_cache.get((digest, stage))
             if cached is not None:
                 return cached[0], cached[1], True
         with self._slots:
-            self._open()
+            if check_open:
+                self._open()
             if self._reuse_local and digest:
                 with self._lock:
                     cached = self._local_cache.get((digest, stage))
                 if cached is not None:
                     return cached[0], cached[1], True
+            stop_event = self.closing if cancel is None else cancel
             report, evaluation = judge_program(self.bench, program, stage, self.runtime, limits=self.limits,
-                                               cancel=self.closing)
+                                               cancel=stop_event)
             if self._reuse_local and digest and _healthy(report):
                 with self._lock:
                     self._local_cache[(digest, stage)] = (report, evaluation)
         return report, evaluation, False
 
-    def _start_pre_evaluation(self) -> Evaluation | None:
+    def _start_pre_evaluation(self, *, cancel: threading.Event | None = None) -> Evaluation | None:
         if self.start is None:
             return None
         with self._pre_lock:
@@ -805,7 +1246,12 @@ class EpisodeTools:
             start_program = self.start.get("program")
             if not start_program:
                 return None
-            report, evaluation, _ = self._judge_stage(Path(start_program), start_digest, PRE_LOCAL_STAGE)
+            stop_event = self.closing if cancel is None else cancel
+            with self._slots:
+                report, evaluation = judge_steady(
+                    self.bench, Path(start_program), PRE_LOCAL_STAGE, self.runtime,
+                    limits=self.limits, cancel=stop_event, judge=judge_program,
+                )
             result = evaluation if _healthy(report) else None
             self.start["pre_evaluation"] = result
             if self.start_cache is not None and start_digest and result is not None:
@@ -816,7 +1262,9 @@ class EpisodeTools:
         start_digest = self.start.get("digest") if self.start else None
         with self._lock:
             if healthy and digest and digest != start_digest:
-                self._unique_eval_digests.add(digest)
+                if digest not in self._unique_eval_digests:
+                    self._unique_eval_digests[digest] = len(self._unique_eval_digests) + 1
+                return self._unique_eval_digests[digest]
             return len(self._unique_eval_digests)
 
     def _effective_margin(self, unique_evals: int) -> float:
@@ -833,7 +1281,8 @@ class EpisodeTools:
 
     def _run_local(self, kind: str) -> tuple[int, str, Path, dict[str, Any], bool, dict[str, Any]]:
         self._open()
-        if clock.now() > self.deadline:
+        cutoff = self._current_deadline() + (self.grace_seconds if kind == "submissions" else 0.0)
+        if clock.now() > cutoff:
             raise ToolError("the episode deadline has passed")
         number = self._next()
         program = self.programs / kind / f"{number:03d}" / "program"
@@ -851,9 +1300,53 @@ class EpisodeTools:
             selection["reused_local"] = True
         return number, digest, program, summary, accepted, selection
 
+    def has_evaluated_digest(self, digest: str) -> bool:
+        if self.start is not None and digest == self.start.get("digest"):
+            return True
+        with self._lock:
+            return (digest, LOCAL_STAGE) in self._local_cache or digest in self._unique_eval_digests
+
+    def evaluate_ratchet_snapshot(self, program: Path, digest: str, *,
+                                  cancel: threading.Event | None = None) -> dict[str, Any] | None:
+        """Evaluate an unsubmitted modified workspace snapshot on timeout under the exact local selection gate.
+
+        Uses only visible ``LOCAL_STAGE`` (and ``PRE_LOCAL_STAGE`` under ``walk_forward/1``) with the same
+        replacement margin; returns a passing auto-ratchet candidate only when healthy and passing, else None."""
+
+        if self.has_evaluated_digest(digest):
+            return None
+        number = self._next()
+        report, evaluation, reused = self._judge_stage(program, digest, LOCAL_STAGE, cancel=cancel, check_open=False)
+        summary = _summary(report)
+        unique_evals = self._unique_eval_count(digest, healthy=_healthy(report))
+        accepted, selection = self._selection(
+            report, evaluation, summary, program=program, digest=digest, unique_evals=unique_evals,
+            cancel=cancel, check_open=False,
+        )
+        selection["candidate_score"] = report["score"]
+        selection["unique_evaluations"] = unique_evals
+        if reused:
+            selection["reused_local"] = True
+        self.event("episode_evaluated", {
+            "n": number, "digest": digest, "local": summary, "local_selection": selection,
+            "auto_workspace_check": True,
+        })
+        if accepted and selection.get("passed"):
+            return {
+                "n": number,
+                "digest": digest,
+                "program": str(program),
+                "auto_ratchet": True,
+                "auto_workspace_ratchet": True,
+                "local": summary,
+                "local_selection": selection,
+            }
+        return None
+
     def _selection(self, report: dict[str, Any], evaluation: Evaluation, summary: dict[str, Any], *,
                    program: Path | None = None, digest: str | None = None,
-                   unique_evals: int = 0) -> tuple[bool, dict[str, Any]]:
+                   unique_evals: int = 0, cancel: threading.Event | None = None,
+                   check_open: bool = True) -> tuple[bool, dict[str, Any]]:
         policy = self.selection_policy
         margin = self._effective_margin(unique_evals)
         if policy == SINGLE_WINDOW_SELECTION:
@@ -883,12 +1376,14 @@ class EpisodeTools:
             )
             if not prelim["passed"]:
                 return True, {**prelim, "passed": False, "pre_available": True}
-            start_pre = self._start_pre_evaluation()
+            start_pre = self._start_pre_evaluation(cancel=cancel)
             if start_pre is None or program is None:
                 return True, walk_forward_selection(
                     evaluation, self.start["evaluation"], pre_available=False, margin=margin
                 )
-            pre_report, cand_pre, _ = self._judge_stage(program, digest, PRE_LOCAL_STAGE)
+            pre_report, cand_pre, _ = self._judge_stage(
+                program, digest, PRE_LOCAL_STAGE, cancel=cancel, check_open=check_open
+            )
             return True, walk_forward_selection(
                 evaluation,
                 self.start["evaluation"],
@@ -947,15 +1442,36 @@ class EpisodeTools:
             return f"起始程序（本地 {self.start['local']['score']:+.4f}）"
         return "还没有被接受的提交"
 
+    def _current_deadline(self) -> float:
+        if self._deadline_fn is not None:
+            resolved = self._deadline_fn()
+            if resolved is not None:
+                return float(resolved)
+        return self.deadline
+
     def _minutes_left(self) -> float:
-        return round(max(0.0, self.deadline - clock.now()) / 60, 1)
+        return round(max(0.0, self._current_deadline() - clock.now()) / 60, 1)
+
+    def _wrap_up_notice(self) -> str | None:
+        """Gentle wrap-up reminder near the deadline when a qualifying submission is already locked."""
+
+        if self.final() is None:
+            return None
+        left = self._current_deadline() - clock.now()
+        window = min(WRAP_UP_MAX_SECONDS, WRAP_UP_SHARE * self.budget_minutes * 60.0) if self.budget_minutes else 120.0
+        if left <= 0 or left > window:
+            return None
+        return (
+            f"[临近截止 · 剩 {left / 60:.1f} 分钟] 已锁定合格提交：{self.scored_text()}。"
+            "请勿再开启长耗时新实验；若尚未记录关键发现与无效方向，请尽快调用 note 并写出中文最终回复。"
+        )
 
     def _pacing_notice(self) -> str | None:
         """Budget-rescue nudge (Self-HPO pattern) when time is running low with no qualifying submission."""
 
         if self.final() is not None:
             return None
-        left = self.deadline - clock.now()
+        left = self._current_deadline() - clock.now()
         window = min(RESCUE_MAX_SECONDS, RESCUE_SHARE * self.budget_minutes * 60.0) if self.budget_minutes else 180.0
         if left <= 0 or left > window:
             return None
@@ -1022,6 +1538,7 @@ class EpisodeTools:
     def task_info(self) -> dict[str, Any]:
         best, final = self.best_local(), self.final()
         rescue = self._pacing_notice()
+        wrap_up = self._wrap_up_notice()
         unique_evals = len(self._unique_eval_digests)
         return {
             "minutes_left": self._minutes_left(),
@@ -1038,6 +1555,7 @@ class EpisodeTools:
             "scored_now": final["n"] if final is not None else "start" if self.start is not None else None,
             "best_local": None if best is None else {"n": best["n"], "score": best["local"]["score"]},
             **({"budget_rescue": rescue} if rescue else {}),
+            **({"wrap_up_notice": wrap_up} if wrap_up else {}),
         }
 
     def evaluate_local(self) -> dict[str, Any]:
@@ -1070,13 +1588,15 @@ class EpisodeTools:
                 "建议先在拟合期内部切分滚动窗离线筛优后再调 evaluate_local。",
             ][:HOOK_MAX_WARNINGS]
         rescue = self._pacing_notice()
+        wrap_up = self._wrap_up_notice()
         self.event("episode_evaluated", {"n": number, "digest": digest, "local": summary,
                                          "local_selection": selection,
                                          **({"audit_warnings": audit_warnings} if audit_warnings else {}),
                                          **({"hook_error": hook_error} if hook_error else {})})
         return {"digest": digest[:12], "minutes_left": self._minutes_left(), "local_selection": selection, **summary,
                 **({"audit_warnings": audit_warnings} if audit_warnings else {}),
-                **({"budget_rescue": rescue} if rescue else {})}
+                **({"budget_rescue": rescue} if rescue else {}),
+                **({"wrap_up_notice": wrap_up} if wrap_up else {})}
 
     def submit(self, note: str = "") -> dict[str, Any]:
         number, digest, program, summary, accepted, selection = self._run_local("submissions")
@@ -1086,6 +1606,7 @@ class EpisodeTools:
         replaces = self.replaces_start(record)
         audit_warnings, hook_error = self._audit_submission(program, digest, summary, selection)
         rescue = self._pacing_notice()
+        wrap_up = self._wrap_up_notice()
         self.event("episode_submitted", {**{key: record[key] for key in ("n", "digest", "accepted", "note", "local",
                                                                         "local_selection")},
                                          "replaces_start": replaces,
@@ -1124,7 +1645,8 @@ class EpisodeTools:
         return {"n": number, "digest": digest[:12], "minutes_left": self._minutes_left(), "accepted": accepted,
                 "replaces_start": replaces, "verdict": verdict, "local_selection": selection, **summary,
                 **({"audit_warnings": audit_warnings} if audit_warnings else {}),
-                **({"budget_rescue": rescue} if rescue else {})}
+                **({"budget_rescue": rescue} if rescue else {}),
+                **({"wrap_up_notice": wrap_up} if wrap_up else {})}
 
     def final(self) -> dict[str, Any] | None:
         """Pick a qualifying submission under the recorded policy."""
@@ -1170,4 +1692,5 @@ __all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "HEADROOM_MARGIN_S
            "WALK_FORWARD_WINDOW_LOSS_CAP", "EpisodeTools", "StartCache", "builtin_submission_audit",
            "effective_replace_margin", "horizon_objectives", "instruction_warnings",
            "is_scalar_only_template_diff", "rolling_selection",
-           "run_audit_hook", "selection_rule_text", "snapshot", "starting_program", "walk_forward_selection"]
+           "run_audit_hook", "selection_rule_text", "snapshot", "starting_program",
+           "submission_digest_of", "template_structure_warnings", "walk_forward_selection"]

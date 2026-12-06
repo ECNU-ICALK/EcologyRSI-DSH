@@ -35,20 +35,26 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import email.utils
 import http.client
 import json
+import math
 import os
+import posixpath
+import random
 import select
+import selectors
 import socket
 import ssl
 import sys
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from ..kernel import clock
 
@@ -65,16 +71,73 @@ CACHE_WEIGHT = 0.1  # budget weight of a prompt token served from the provider's
 DRAIN_SECONDS = 10.0  # how long ``close`` waits for cut-off calls to finish and be recorded
 # TCP connect, proxy tunnel and TLS handshake. A healthy handshake takes a second or two; in evo:27d3aaf8aee2 98 of
 # 2,130 calls (2026-11-24/25) hung in the handshake until the 75 s limit below, 7,352 s spent waiting on nothing
-CONNECT_TIMEOUT = 15.0
-UPSTREAM_TIMEOUT = 75.0  # response headers, and the first byte (TTFB) from the provider, once connected
-STREAM_TIMEOUT = 45.0  # idle silence between chunks once the upstream response has started
-# hard wall-time cap for a single LLM call once it goes upstream (prevents slow trickle loops burning an episode);
-# the wait for an upstream slot (``_UpstreamLimiter``) does not count
-CALL_TIMEOUT = 180.0
+CONNECT_TIMEOUT = 30.0
+UPSTREAM_TIMEOUT = 180.0  # response headers, and the first byte (TTFB) from the provider, once connected
+STREAM_TIMEOUT = 180.0  # idle silence between chunks once the upstream response has started
+# hard wall-time cap for non-streaming calls or before active SSE token flow begins;
+# active SSE streams with healthy byte throughput may run up to ``STREAM_CALL_TIMEOUT``
+CALL_TIMEOUT = 300.0
+STREAM_CALL_TIMEOUT = 1200.0
+MIN_STREAM_BYTES_PER_SEC = 16.0
+STALL_COMPENSATION_SHARE = 0.5  # compensate up to 50% of base budget lost to provider stalls / queueing (up to cap)
+STALL_COMPENSATION_MAX_SECONDS = 900.0  # hard cap on stall compensation (15 min) so runs never hang indefinitely
+WRAP_UP_GRACE = 180.0  # grace seconds for already-streaming responses and final submit/note past deadline
+SSE_KEEPALIVE_INTERVAL = 30.0  # emit SSE comment keepalive during long upstream pauses to prevent client idle drops
+LOCAL_QUEUE_MAX_WAIT = 120.0  # bound local limiter wait so calls return retryable 429 before client 300s disconnects
+DNS_RETRY_SLEEP = 0.25
 IDLE_CONNECTION_TTL = 55.0  # reuse keep-alive sockets safely below common 60 s upstream idle timeouts
 MAX_IDLE_PER_UPSTREAM = 8
 UPSTREAM_MAX_INFLIGHT = max(2, int(os.environ.get("ECOGYM_UPSTREAM_MAX_INFLIGHT", "16") or "16"))
 UPSTREAM_MIN_INFLIGHT = 4
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayTimeouts:
+    """User-configurable LLM gateway and session-tail timeouts (all in seconds)."""
+
+    connect_timeout: float = CONNECT_TIMEOUT
+    upstream_timeout: float = UPSTREAM_TIMEOUT
+    stream_timeout: float = STREAM_TIMEOUT
+    call_timeout: float = CALL_TIMEOUT
+    stream_call_timeout: float = STREAM_CALL_TIMEOUT
+    wrap_up_grace: float = WRAP_UP_GRACE
+    stall_compensation_seconds: float = STALL_COMPENSATION_MAX_SECONDS
+
+    def __post_init__(self) -> None:
+        positive = (
+            ("connect_timeout", self.connect_timeout),
+            ("upstream_timeout", self.upstream_timeout),
+            ("stream_timeout", self.stream_timeout),
+            ("call_timeout", self.call_timeout),
+            ("stream_call_timeout", self.stream_call_timeout),
+        )
+        for name, val in positive:
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+                raise ValueError(f"{name} must be a positive finite number of seconds")
+        for name, val in (
+            ("wrap_up_grace", self.wrap_up_grace),
+            ("stall_compensation_seconds", self.stall_compensation_seconds),
+        ):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0:
+                raise ValueError(f"{name} must be a non-negative finite number of seconds")
+
+    def apply(self, gateway: Any, *, base_budget: float | None = None,
+              share: float = STALL_COMPENSATION_SHARE) -> None:
+        """Apply these timeouts to a ``Gateway`` (or mock gateway in tests)."""
+
+        gateway.upstream_timeout = float(self.upstream_timeout)
+        gateway.stream_timeout = float(self.stream_timeout)
+        gateway.connect_timeout = min(float(self.connect_timeout), float(self.upstream_timeout))
+        gateway.call_timeout = float(self.call_timeout)
+        gateway.stream_call_timeout = float(self.stream_call_timeout)
+        gateway.grace_seconds = float(self.wrap_up_grace)
+        if base_budget is not None:
+            gateway.stall_compensation_cap = min(
+                float(self.stall_compensation_seconds),
+                max(0.0, float(share) * float(base_budget)),
+            )
+        else:
+            gateway.stall_compensation_cap = float(self.stall_compensation_seconds)
 OVERLOAD_STATUSES = (429, 500, 502, 503, 504)  # replies that lower the upstream limit (``_UpstreamLimiter``)
 _STALE_CONN_ERRORS = (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError,
                       ConnectionResetError, ConnectionAbortedError, ssl.SSLEOFError)
@@ -82,8 +145,40 @@ _SSL_LOCK = threading.Lock()
 _SSL_CONTEXT: ssl.SSLContext | None = None
 
 
+def _parse_retry_after(value: str | None, *, now_unix: float | None = None) -> float | None:
+    """Parse HTTP ``Retry-After`` header (delta seconds or HTTP-date) into non-negative seconds."""
+
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+    except ValueError:
+        try:
+            dt = email.utils.parsedate_to_datetime(raw)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return None
+        if dt is None:
+            return None
+        ref = time.time() if now_unix is None else float(now_unix)
+        secs = dt.timestamp() - ref
+        return max(0.0, secs) if math.isfinite(secs) else None
+    return max(0.0, secs) if math.isfinite(secs) else None
+
+
+class _WaitTicket:
+    """One FIFO queue entry inside ``_UpstreamLimiter``."""
+
+    __slots__ = ("event",)
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+
+
 class _UpstreamLimiter:
-    """Process-wide AIMD concurrency governor per upstream host to prevent high-concurrency API storms.
+    """Process-wide FIFO AIMD concurrency governor per upstream host with shared 429 RPM pacing.
 
     Only replies that say the provider is overloaded (``OVERLOAD_STATUSES``) lower the limit, and answered calls
     raise it again. A failed connection (TLS cut, handshake or read timeout, a reply cut short) or a stream the
@@ -94,39 +189,112 @@ class _UpstreamLimiter:
 
     def __init__(self, *, max_inflight: int = UPSTREAM_MAX_INFLIGHT, min_inflight: int = UPSTREAM_MIN_INFLIGHT,
                  window: int = 20, backoff_rate: float = 0.15, backoff_cooldown: float = 10.0,
-                 recover_cooldown: float = 15.0) -> None:
+                 recover_cooldown: float = 15.0, clock_fn: Callable[[], float] | None = None) -> None:
         self.max_inflight = max(1, int(max_inflight))
         self.min_inflight = max(1, min(int(min_inflight), self.max_inflight))
         self.limit = self.max_inflight
         self.inflight = 0
+        self.next_dispatch_at = 0.0
         self._window: collections.deque[bool] = collections.deque(maxlen=max(4, int(window)))
+        self._consecutive_ok = 0
+        self._pace_step = 0.0
         self._backoff_rate = backoff_rate
         self._backoff_cooldown = backoff_cooldown
         self._recover_cooldown = recover_cooldown
         self._last_adjust = 0.0
-        self._cond = threading.Condition()
+        self._clock = clock_fn or time.monotonic
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._waiters: collections.deque[_WaitTicket] = collections.deque()
 
-    def acquire(self, aborted: Callable[[], bool]) -> bool:
-        with self._cond:
-            while self.inflight >= self.limit:
+    def _wake_head(self) -> None:
+        if self._waiters:
+            self._waiters[0].event.set()
+
+    def acquire_status(self, aborted: Callable[[], bool], *, max_wait: float | None = None) -> str:
+        """Acquire a slot in FIFO order; returns ``'acquired'``, ``'aborted'``, or ``'timeout'``."""
+
+        if aborted():
+            return "aborted"
+        started = self._clock()
+        deadline_mono = (started + float(max_wait)) if (max_wait is not None and max_wait >= 0.0) else None
+        ticket = _WaitTicket()
+        with self._lock:
+            now_ts = self._clock()
+            if not self._waiters and self.inflight < self.limit and now_ts >= self.next_dispatch_at:
+                self.inflight += 1
+                if self._pace_step > 0.0:
+                    self.next_dispatch_at = max(self.next_dispatch_at, now_ts + self._pace_step)
+                return "acquired"
+            self._waiters.append(ticket)
+        in_queue = True
+        try:
+            while True:
                 if aborted():
-                    return False
-                self._cond.wait(timeout=0.25)
-            if aborted():
-                return False
-            self.inflight += 1
-            return True
+                    return "aborted"
+                wait_s = 0.25
+                acquired = False
+                with self._lock:
+                    now_ts = self._clock()
+                    if deadline_mono is not None and now_ts >= deadline_mono:
+                        return "timeout"
+                    if self._waiters and self._waiters[0] is ticket and self.inflight < self.limit:
+                        pace_wait = self.next_dispatch_at - now_ts
+                        if pace_wait <= 0.0:
+                            self._waiters.popleft()
+                            in_queue = False
+                            self.inflight += 1
+                            if self._pace_step > 0.0 and self._waiters:
+                                self.next_dispatch_at = max(self.next_dispatch_at, now_ts + self._pace_step)
+                            if self.inflight < self.limit:
+                                self._wake_head()
+                            acquired = True
+                        else:
+                            wait_s = min(0.25, pace_wait)
+                    if not acquired:
+                        if deadline_mono is not None:
+                            wait_s = min(wait_s, max(0.0, deadline_mono - now_ts))
+                        ticket.event.clear()
+                if acquired:
+                    if aborted():
+                        with self._lock:
+                            self.inflight = max(0, self.inflight - 1)
+                            if self.inflight < self.limit:
+                                self._wake_head()
+                        return "aborted"
+                    return "acquired"
+                ticket.event.wait(timeout=max(0.0, wait_s))
+        finally:
+            if in_queue:
+                with self._lock:
+                    with contextlib.suppress(ValueError):
+                        self._waiters.remove(ticket)
+                    if self.inflight < self.limit:
+                        self._wake_head()
 
-    def release(self, *, ok: bool | None, now: float | None = None) -> None:
+    def acquire(self, aborted: Callable[[], bool], *, max_wait: float | None = None) -> bool:
+        return self.acquire_status(aborted, max_wait=max_wait) == "acquired"
+
+    def release(self, *, ok: bool | None, now: float | None = None, retry_after: float | None = None) -> None:
         """Free a slot; ``ok`` is the call's signal about the provider's load (``None``: none)."""
 
-        ts = time.monotonic() if now is None else now
-        with self._cond:
+        ts = self._clock() if now is None else float(now)
+        with self._lock:
             self.inflight = max(0, self.inflight - 1)
+            if retry_after is not None and math.isfinite(retry_after) and retry_after > 0.0:
+                clamped = min(30.0, float(retry_after))
+                self.next_dispatch_at = max(self.next_dispatch_at, ts + clamped)
+                self._pace_step = 0.15
             if ok is None:
-                self._cond.notify_all()
+                if self.inflight < self.limit:
+                    self._wake_head()
                 return
             self._window.append(bool(ok))
+            if ok:
+                self._consecutive_ok += 1
+                self._pace_step = 0.0
+            else:
+                self._consecutive_ok = 0
             n = len(self._window)
             fails = sum(1 for v in self._window if not v)
             rate = fails / n if n else 0.0
@@ -136,11 +304,20 @@ class _UpstreamLimiter:
                 if new_limit < self.limit:
                     self.limit = new_limit
                     self._last_adjust = ts
-            elif ok and n >= recover_min and rate < 0.05 and (ts - self._last_adjust) >= self._recover_cooldown:
-                if self.limit < self.max_inflight:
-                    self.limit += 1
-                    self._last_adjust = ts
-            self._cond.notify_all()
+            elif (
+                ok
+                and self.limit < self.max_inflight
+                and (ts - self._last_adjust) >= self._recover_cooldown
+                and (
+                    self._consecutive_ok >= 6
+                    or (n >= recover_min and rate <= 0.10)
+                )
+            ):
+                self.limit += 1
+                self._last_adjust = ts
+                self._consecutive_ok = 0
+            if self.inflight < self.limit:
+                self._wake_head()
 
 
 _LIMITERS_LOCK = threading.Lock()
@@ -276,7 +453,12 @@ def _read_request_body(rfile: Any, headers: Any, limit: int) -> bytes:
         raise ValueError("negative Content-Length")
     if length > limit:
         raise _BodyTooLargeError(f"request body exceeds {limit} bytes")
-    return rfile.read(length) if length else b""
+    if not length:
+        return b""
+    data = rfile.read(length)
+    if len(data) != length:
+        raise ValueError("truncated request body")
+    return data
 
 
 class _ConnPool:
@@ -338,13 +520,124 @@ class _ConnPool:
                 conn.close()
 
 
-def _abort(connection: Any) -> None:
-    """Cut an upstream connection a handler is reading from: its read fails at once, and the call is recorded."""
+def _response_sock(connection: Any, response: Any = None) -> Any:
+    """Live underlying socket for an HTTPConnection/HTTPResponse (even when ``will_close`` cleared ``conn.sock``)."""
 
     sock = getattr(connection, "sock", None)
     if sock is not None:
+        return sock
+    fp = getattr(response, "fp", None) if response is not None else None
+    raw = getattr(fp, "raw", None) if fp is not None else None
+    return getattr(raw, "_sock", None)
+
+
+def _abort(connection: Any) -> None:
+    """Cut an upstream connection/socket a handler is reading from: its read fails at once, and it is recorded."""
+
+    sock = connection if hasattr(connection, "shutdown") else getattr(connection, "sock", None)
+    if sock is not None:
         with contextlib.suppress(OSError, ValueError):
             sock.shutdown(socket.SHUT_RDWR)
+
+
+def _peek_nonblocking(fp: Any, sock: Any) -> tuple[bytes, bool]:
+    """Non-blocking peek on ``response.fp`` returning ``(data, would_block)`` without poisoning ``SocketIO``."""
+
+    prev_to = sock.gettimeout()
+    try:
+        sock.settimeout(0.0)
+        try:
+            buf = fp.peek(1)
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            return b"", True
+        if buf:
+            return buf, False
+        # For SSLSocket, SSLWantReadError was raised above, so b"" here is true EOF (close_notify / peer close).
+        # For plain sockets, SocketIO.readinto() turns BlockingIOError into None -> BufferedReader.peek() returns b"",
+        # so distinguish EAGAIN from EOF via MSG_PEEK.
+        if isinstance(sock, ssl.SSLSocket):
+            return b"", False
+        try:
+            probe = sock.recv(1, socket.MSG_PEEK)
+        except BlockingIOError:
+            return b"", True
+        return (b"", False) if probe == b"" else (probe, False)
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            sock.settimeout(prev_to)
+
+
+def _wait_response_readable(response: http.client.HTTPResponse, sock: Any, timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for readable upstream payload bytes without poisoning ``SocketIO``.
+
+    Handles trailing chunk ``\\r\\n`` split across packets, TLS 1.3 non-application records (e.g.
+    ``NewSessionTicket``) that wake ``select`` without yielding app bytes, and clean EOF.
+    """
+
+    if response.isclosed():
+        return True
+    if not response.chunked and response.length == 0:
+        return True
+    fp = getattr(response, "fp", None)
+    if fp is None or sock is None:
+        return True
+
+    end = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        try:
+            buf, would_block = _peek_nonblocking(fp, sock)
+        except (OSError, ValueError):
+            return True
+        if not would_block:
+            if not buf:
+                return True  # true EOF: let response.read1() finish cleanly
+            if response.chunked and response.chunk_left == 0:
+                if len(buf) >= 2 and buf.startswith(b"\r\n"):
+                    # Exact _get_chunk_left() transition: discard completed chunk's CRLF now in memory buffer.
+                    fp.read(2)
+                    response.chunk_left = None
+                    if len(buf) > 2:
+                        return True
+                    continue
+                if buf != b"\r":
+                    return True
+                # Rare 1-byte '\r' split across segments: wait until '\n' (or timeout) arrives.
+            else:
+                return True
+
+        holding_cr = response.chunked and response.chunk_left == 0 and buf == b"\r"
+        if isinstance(sock, ssl.SSLSocket):
+            with contextlib.suppress(OSError, ValueError):
+                if sock.pending() > 0:
+                    if holding_cr:
+                        return True
+                    continue
+
+        remaining = end - time.monotonic()
+        if remaining <= 0.0:
+            return False
+        try:
+            with selectors.DefaultSelector() as sel:
+                sel.register(sock, selectors.EVENT_READ)
+                ready = bool(sel.select(timeout=remaining))
+        except (OSError, ValueError):
+            return True
+        if not ready:
+            return False
+        if holding_cr:
+            if isinstance(sock, ssl.SSLSocket):
+                return True
+            try:
+                probe = sock.recv(1, socket.MSG_PEEK)
+            except BlockingIOError:
+                continue
+            except (OSError, ValueError):
+                return True
+            if probe == b"\n":
+                fp.read(2)
+                response.chunk_left = None
+                continue
+            return True
 
 
 def _client_disconnected(sock: Any) -> bool:
@@ -474,6 +767,25 @@ def assemble(text: str, content_type: str) -> dict[str, Any] | None:
     return {"message": message, "finish_reason": finish}
 
 
+def _merge_interval_seconds(intervals: list[tuple[float, float]]) -> float:
+    """Total union length of [start, stop] intervals without double-counting overlaps."""
+
+    if not intervals:
+        return 0.0
+    ordered = sorted(intervals)
+    total = 0.0
+    cur_start, cur_end = ordered[0]
+    for start, stop in ordered[1:]:
+        if start <= cur_end:
+            if stop > cur_end:
+                cur_end = stop
+        else:
+            total += cur_end - cur_start
+            cur_start, cur_end = start, stop
+    total += cur_end - cur_start
+    return total
+
+
 class Gateway:
     """``key`` serves ``/deepseek`` (None: no DeepSeek route); ``routes``: provider -> (base URL, key, headers).
 
@@ -487,7 +799,9 @@ class Gateway:
                  token_budget: int = 3_000_000, deadline: float | None = None, proxy: str | None = None,
                  routes: dict[str, tuple[str, str, dict[str, str]]] | None = None, chat: str | None = None,
                  upstream_timeout: float = UPSTREAM_TIMEOUT, stream_timeout: float = STREAM_TIMEOUT,
-                 connect_timeout: float = CONNECT_TIMEOUT, call_timeout: float = CALL_TIMEOUT) -> None:
+                 connect_timeout: float = CONNECT_TIMEOUT, call_timeout: float = CALL_TIMEOUT,
+                 stream_call_timeout: float = STREAM_CALL_TIMEOUT,
+                 stall_compensation_cap: float = 0.0, grace_seconds: float = 0.0) -> None:
         self.token = token
         self.chat = chat
         self.search_enabled = True
@@ -504,22 +818,31 @@ class Gateway:
         self.stream_timeout = float(stream_timeout)
         self.connect_timeout = min(float(connect_timeout), self.upstream_timeout)
         self.call_timeout = float(call_timeout)
+        self.stream_call_timeout = float(stream_call_timeout)
+        self.stall_compensation_cap = max(0.0, float(stall_compensation_cap))
+        self.grace_seconds = max(0.0, float(grace_seconds))
+        self.sse_keepalive_interval = SSE_KEEPALIVE_INTERVAL
+        self.queue_wait_timeout: float | None = None
         self.tokens = 0  # every token the provider reported
         self.metered = 0  # cost-weighted tokens, what the budget counts
         self.calls = 0
         self.answered = 0  # upstream replied 200 with a body
         self.failed = 0  # upstream error status, no response, or an empty 200 (a provider in trouble)
         self.refused = 0
+        self.deadline_refused = False  # True once any call was refused/aborted due to session deadline
         self.last_failure = ""  # status and provider message of the latest failed call, for the session record
         self._outcomes: list[tuple[float, bool]] = []  # (awake start, answered) for chronological stall accounting
         # bounded awake intervals [start, end] spent queued or waiting unanswered when a call was cut off at close
         self._stalled_spans: list[tuple[float, float]] = []
+        # bounded awake intervals [start, end] spent waiting behind the local upstream concurrency limiter
+        self._queued_spans: list[tuple[float, float]] = []
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._log_stream: Any = None
         self._server: ThreadingHTTPServer | None = None
         self.on_call: Callable[[dict[str, Any]], None] | None = None
         self._closed = False  # set by close: no new call is taken
+        self._stopping = False  # set while agent subprocesses are torn down (prevents false failing flips)
         self._sealed = False  # set once close returns: nothing more is written to the log
         self._active: dict[int, Any] = {}  # calls in progress -> their upstream connection (None before it opens)
         self._pool = _ConnPool()
@@ -528,6 +851,8 @@ class Gateway:
         self.late = 0  # calls recorded after the session was sealed: counted here only, never logged
         self.degenerate_aborts = 0  # SSE streams terminated due to degenerate repetition loops
         self._degenerate_streak = 0  # consecutive calls hitting degenerate loops (2nd+ terminates gracefully)
+        self._search_http_200 = 0  # answered HTTP 200 calls on SEARCH_PATH in this session
+        self._search_auth_failed = 0  # HTTP 401/403 auth failures on SEARCH_PATH in this session
 
     @property
     def port(self) -> int:
@@ -553,18 +878,30 @@ class Gateway:
                 return prefix, self._upstreams[prefix]
         return None
 
+    def mark_stopping(self, stopping: bool = True) -> None:
+        """Mark whether the host is actively tearing down the session's agent processes."""
+
+        with self._lock:
+            self._stopping = bool(stopping)
+
     def permits(self, method: str, prefix: str, rest: str) -> bool:
         """Whether a request for ``rest`` (the path after ``prefix``, without the query) may go upstream."""
 
-        if not self.search_enabled and rest.startswith(SEARCH_PATH):
+        decoded = unquote(rest)
+        if not decoded.startswith("/") or "\\" in decoded or "\x00" in decoded:
+            return False
+        if any(segment in (".", "..") for segment in decoded.split("/")):
+            return False
+        normalized = posixpath.normpath(decoded)
+        if not self.search_enabled and (normalized == SEARCH_PATH.rstrip("/") or normalized.startswith(SEARCH_PATH)):
             return False
         if self.chat is None:
             return True
         if method != "POST":
             return False
-        if rest == "/chat/completions":
+        if normalized == "/chat/completions":
             return prefix == self.chat
-        return prefix == PREFIX and rest.startswith(SEARCH_PATH)
+        return prefix == PREFIX and normalized.startswith(SEARCH_PATH)
 
     def start(self) -> Gateway:
         self._server = _QuietServer(("127.0.0.1", 0), _handler(self))
@@ -673,21 +1010,117 @@ class Gateway:
                 intervals.append((start, clamped))
         if not intervals:
             return 0.0
-        intervals.sort()
-        total = 0.0
-        cur_start, cur_end = intervals[0]
-        for start, stop in intervals[1:]:
-            if start <= cur_end:
-                if stop > cur_end:
-                    cur_end = stop
-            else:
-                total += cur_end - cur_start
-                cur_start, cur_end = start, stop
-        total += cur_end - cur_start
-        return total
+        return _merge_interval_seconds(intervals)
+
+    def queued_seconds(self, until: float | None = None) -> float:
+        """Awake seconds calls spent waiting behind the local upstream concurrency limiter."""
+
+        with self._lock:
+            queued = list(self._queued_spans)
+        if not queued:
+            return 0.0
+        end = clock.now() if until is None else until
+        intervals: list[tuple[float, float]] = []
+        for start, stop in queued:
+            clamped = min(stop, end) if until is not None else stop
+            if clamped > start:
+                intervals.append((start, clamped))
+        if not intervals:
+            return 0.0
+        return _merge_interval_seconds(intervals)
+
+    def lost_seconds(self, until: float | None = None) -> float:
+        """Awake seconds lost to provider failures, cut-off waits, and local limiter queueing (exact union
+        matching the un-capped numerator of ``compensated_seconds``)."""
+
+        with self._lock:
+            ordered = sorted(self._outcomes)
+            spans = list(self._stalled_spans)
+            queued = list(self._queued_spans)
+        end = clock.now() if until is None else until
+        intervals: list[tuple[float, float]] = []
+        failing_since: float | None = None
+        for began, answered in ordered:
+            if answered:
+                if failing_since is not None:
+                    if began > failing_since:
+                        intervals.append((failing_since, began))
+                    failing_since = None
+            elif failing_since is None:
+                failing_since = began
+        if failing_since is not None and end > failing_since:
+            intervals.append((failing_since, end))
+        for start, stop in (*spans, *queued):
+            clamped = min(stop, end) if until is not None else stop
+            if clamped > start:
+                intervals.append((start, clamped))
+        if not intervals:
+            return 0.0
+        return _merge_interval_seconds(intervals)
+
+    @property
+    def has_active_calls(self) -> bool:
+        with self._lock:
+            return bool(self._active)
+
+    def compensated_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
+        """Bounded awake seconds returned to the session deadline for upstream stalls and limiter queue waits.
+
+        When ``include_ongoing`` is True (live session), an active failing streak is compensated only after the
+        session has received at least one answer (so dead providers fail fast while transient mid/late-session
+        502 bursts do not kill an otherwise healthy retry). When ``include_ongoing`` is False (sealed session
+        accounting), only recovered stalls, bounded cut-off waits, and local queue waits count—preventing an
+        unrecovered fatal outage from masking ``_provider_starved``."""
+
+        if self.stall_compensation_cap <= 0.0:
+            return 0.0
+        with self._lock:
+            ordered = sorted(self._outcomes)
+            spans = list(self._stalled_spans)
+            queued = list(self._queued_spans)
+            answered = self.answered
+        end = clock.now() if until is None else until
+        intervals: list[tuple[float, float]] = []
+        failing_since: float | None = None
+        for began, ok in ordered:
+            if ok:
+                if failing_since is not None:
+                    if began > failing_since:
+                        intervals.append((failing_since, began))
+                    failing_since = None
+            elif failing_since is None:
+                failing_since = began
+        if include_ongoing and answered > 0 and failing_since is not None and end > failing_since:
+            intervals.append((failing_since, end))
+        for start, stop in (*spans, *queued):
+            clamped = min(stop, end) if until is not None else stop
+            if clamped > start:
+                intervals.append((start, clamped))
+        return min(self.stall_compensation_cap, _merge_interval_seconds(intervals))
+
+    def effective_deadline(self, now: float | None = None) -> float | None:
+        """Awake-clock deadline including bounded compensation for provider stalls and limiter queueing."""
+
+        if self.deadline is None:
+            return None
+        return self.deadline + self.compensated_seconds(now, include_ongoing=True)
+
+    def stream_deadline(self, now: float | None = None) -> float | None:
+        """Awake-clock limit for an already-streaming SSE call (``effective_deadline + grace_seconds``)."""
+
+        eff = self.effective_deadline(now)
+        return None if eff is None else eff + self.grace_seconds
+
+    def search_auth_broken(self) -> bool:
+        """Whether web search (``SEARCH_PATH``) has already failed auth repeatedly with 0 HTTP 200 in this session."""
+
+        with self._lock:
+            return self._search_http_200 == 0 and self._search_auth_failed >= 2
 
     def refusal(self) -> str | None:
-        if self.deadline is not None and clock.now() > self.deadline:  # awake time: a sleep spends no budget
+        now_awake = clock.now()
+        eff = self.effective_deadline(now_awake)
+        if eff is not None and now_awake > eff:  # awake time: a sleep or bounded provider stall spends no budget
             return "the session deadline has passed"
         if self.metered >= self.token_budget:
             return f"the session token budget ({self.token_budget} cost-weighted tokens) is spent"
@@ -715,7 +1148,14 @@ class Gateway:
             return connection
         return http.client.HTTPSConnection(host, port, timeout=self.connect_timeout, context=context)
 
-    def record(self, entry: dict[str, Any], *, started: float | None = None, ended: float | None = None) -> None:
+    def record(
+        self,
+        entry: dict[str, Any],
+        *,
+        started: float | None = None,
+        ended: float | None = None,
+        search_auth_counted: bool = False,
+    ) -> None:
         """Count and log one call; ``started`` and ``ended`` are on the awake clock (default: now)."""
 
         began = clock.now() if started is None else started
@@ -731,11 +1171,29 @@ class Gateway:
                 self._degenerate_streak += 1
             elif entry.get("status") == 200 and "error" not in entry:
                 self._degenerate_streak = 0
+            is_search_call = SEARCH_PATH in str(entry.get("path") or "")
             # an empty 200 is no answer: a provider coming back from an outage sent those, and sessions whose
             # only "answers" were empty would otherwise count as having run
             if entry.get("status") == 200 and "error" not in entry and ("reply" in entry or "response" in entry):
                 self.answered += 1
+                if is_search_call:
+                    self._search_http_200 += 1
                 self._outcomes.append((began, True))
+                queued = float(entry.get("queued_seconds") or 0.0)
+                if queued >= 0.5:
+                    q_stop = min(ended, began + queued) if (ended is not None and ended > began) else (began + queued)
+                    if q_stop > began:
+                        self._queued_spans.append((began, q_stop))
+            elif entry.get("queue_timeout"):
+                # Local limiter queue wait hit max_wait before deadline: retryable 429; count wait as queued_spans
+                # so compensation and _provider_starved account for it without falsely flipping ``failing``.
+                self.failed += 1
+                waited = float(entry.get("queued_seconds") or entry.get("seconds") or 0.0)
+                stop = ended if ended is not None else (began + waited)
+                if stop > began:
+                    self._queued_spans.append((began, stop))
+                detail = entry.get("error") or "local upstream queue busy"
+                self.last_failure = f"429: {str(detail).strip()[:400]}"
             elif entry.get("aborted_in_queue"):
                 # Session ended while this call waited behind the upstream concurrency limiter: count the exact
                 # bounded wait it actually spent without flipping ``failing`` into the future.
@@ -763,6 +1221,8 @@ class Gateway:
                         self._stalled_spans.append((max(began, stop - idle), stop))
             else:
                 self.failed += 1
+                if not search_auth_counted and is_search_call and entry.get("status") in (401, 403):
+                    self._search_auth_failed += 1
                 self._outcomes.append((began, False))
                 detail = entry.get("error") or entry.get("response") or ("an empty reply" if entry.get("status") == 200
                                                                          else "")
@@ -789,10 +1249,12 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:  # quiet
             return None
 
-        def _json(self, status: int, message: str) -> None:
+        def _json(self, status: int, message: str, *, headers: dict[str, str] | None = None) -> None:
             data = json.dumps({"error": {"message": f"ecogym gateway: {message}", "type": "ecogym_gateway"}}).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
+            for hkey, hval in (headers or {}).items():
+                self.send_header(hkey, hval)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -821,20 +1283,36 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
             found = gateway.upstream_for(self.path)
             if found is None:
                 return self._json(404, f"unknown route {self.path}")
-            if not gateway.permits(method, found[0], self.path[len(found[0]):].split("?", 1)[0]):
+            subpath = self.path[len(found[0]):].split("?", 1)[0]
+            if not gateway.permits(method, found[0], subpath):
                 with gateway._lock:
                     gateway.refused += 1
                 return self._json(403, f"{method} {self.path} is not open in this session: only chat completions "
                                        "on the session's own route, and web search")
+            if found[0] == PREFIX and subpath.startswith(SEARCH_PATH) and gateway.search_auth_broken():
+                with gateway._lock:
+                    gateway.refused += 1
+                return self._json(
+                    403,
+                    "web search authentication already failed repeatedly in this session; "
+                    "skipping further upstream search calls",
+                )
             reason = gateway.refusal()
             if reason:
                 with gateway._lock:
                     gateway.refused += 1
+                    if "deadline" in reason:
+                        gateway.deadline_refused = True
                 # "quota exhausted" is what DSH classifies as QUOTA, which it does not retry: waiting changes
                 # nothing here, and the session's retry policy would otherwise keep it for minutes
                 return self._json(429, f"session quota exhausted: {reason}")
             ident = gateway._enter()
             if ident is None:
+                now_awake = clock.now()
+                eff = gateway.effective_deadline(now_awake)
+                if eff is not None and now_awake >= eff:
+                    with gateway._lock:
+                        gateway.deadline_refused = True
                 return self._json(429, "session quota exhausted: the session has ended")
             try:
                 self._relay(method, body, found, ident)
@@ -865,27 +1343,69 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
             content_type = ""
             pool_key = gateway.pool_key(upstream)
             limiter = _limiter_for(pool_key)
-            acquired = limiter.acquire(
-                lambda: (gateway._closed
-                         or (gateway.deadline is not None and clock.now() > gateway.deadline)
-                         or _client_disconnected(self.connection))
+            aborted_by_deadline = False
+
+            def _aborted_in_queue() -> bool:
+                nonlocal aborted_by_deadline
+                eff = gateway.effective_deadline()
+                if eff is not None and clock.now() >= eff:
+                    aborted_by_deadline = True
+                    return True
+                if gateway._closed:
+                    return True
+                return _client_disconnected(self.connection)
+
+            queue_max_wait = (
+                float(gateway.queue_wait_timeout)
+                if gateway.queue_wait_timeout is not None
+                else min(LOCAL_QUEUE_MAX_WAIT, float(gateway.upstream_timeout))
             )
-            if not acquired:
+            acq_status = limiter.acquire_status(_aborted_in_queue, max_wait=queue_max_wait)
+            if acq_status != "acquired":
                 waited = round(time.monotonic() - started, 3)
                 ended_awake = clock.now()
-                deadline_hit = gateway.deadline is not None and ended_awake > gateway.deadline
-                client_left = _client_disconnected(self.connection) and not gateway._closed and not deadline_hit
+                eff_end = gateway.effective_deadline(ended_awake)
+                deadline_hit = aborted_by_deadline or (eff_end is not None and ended_awake > eff_end)
+                client_left = (
+                    _client_disconnected(self.connection)
+                    and not gateway._closed
+                    and not gateway._stopping
+                    and not deadline_hit
+                )
                 entry["queued_seconds"] = waited
                 entry["seconds"] = waited
+                if (
+                    acq_status == "timeout"
+                    and not gateway._closed
+                    and not gateway._stopping
+                    and not deadline_hit
+                    and not client_left
+                ):
+                    entry["status"] = 429
+                    entry["queue_timeout"] = True
+                    entry["error"] = f"local upstream queue busy after {waited:.1f}s; retryable"
+                    gateway.record(entry, started=awake, ended=ended_awake)
+                    with contextlib.suppress(OSError):
+                        self._json(
+                            429,
+                            "upstream concurrency queue busy, please retry shortly",
+                            headers={"Retry-After": "5"},
+                        )
+                    return
+                entry["aborted_in_queue"] = True
                 if client_left:
                     entry["error"] = "client disconnected while waiting for an upstream slot"
+                    gateway.record(entry, started=awake, ended=ended_awake)
                 else:
                     entry["status"] = 429
                     entry["error"] = "session ended while waiting for an upstream slot"
-                    entry["aborted_in_queue"] = True
+                    with gateway._lock:
+                        gateway.refused += 1
+                        if deadline_hit:
+                            gateway.deadline_refused = True
+                    gateway.record(entry, started=awake, ended=ended_awake)
                     with contextlib.suppress(OSError):
                         self._json(429, "session quota exhausted: the session ended while waiting for an upstream slot")
-                gateway.record(entry, started=awake, ended=ended_awake)
                 return
             # The wait for a slot is this host's queue, not the provider's time. Counted against ``call_timeout``,
             # it cut off calls at their first chunk: in evo:173a8ea6a062 generation 0, 39 calls were aborted as
@@ -896,11 +1416,30 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
             upstream_started = time.monotonic()
             entry["queued_seconds"] = round(upstream_started - started, 3)
             connection: http.client.HTTPConnection | None = None
+            response: http.client.HTTPResponse | None = None
             reused = False
+            first_chunk_at: float | None = None
+            search_auth_counted = False
             last_chunk_at: float | None = None
+            writing_downstream = False
+            limiter_released = False
+            retry_after_seconds: float | None = None
+
+            def _release_limiter() -> None:
+                nonlocal limiter_released
+                if limiter_released:
+                    return
+                limiter_released = True
+                # the limit follows the provider's load only: an overloaded reply lowers it, an answer raises it,
+                # a failed connection or an aborted stream says nothing about load (``_UpstreamLimiter``)
+                if entry.get("status") in OVERLOAD_STATUSES:
+                    limiter.release(ok=False, retry_after=retry_after_seconds)
+                elif "error" in entry:
+                    limiter.release(ok=None)
+                else:
+                    limiter.release(ok=True)
             try:
                 connection, reused = gateway._pool.acquire(pool_key, lambda: gateway.connection(upstream))
-                response: http.client.HTTPResponse | None = None
                 for attempt in range(2):
                     if not gateway._attach(ident, connection):  # the session ended before this call went upstream
                         raise ConnectionAbortedError("the session ended before the call went upstream")
@@ -917,6 +1456,16 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         connection.request(method, path, body=body or None, headers=headers)
                         response = connection.getresponse()
                         break
+                    except socket.gaierror:
+                        # Transient resolver hiccup on macOS/SystemConfiguration: retry once on a fresh socket.
+                        if not reused and attempt == 0 and not gateway._closed:
+                            with contextlib.suppress(Exception):
+                                connection.close()
+                            time.sleep(DNS_RETRY_SLEEP)
+                            connection = gateway.connection(upstream)
+                            entry["dns_retried"] = True
+                            continue
+                        raise
                     except _STALE_CONN_ERRORS:
                         # Keep-alive socket closed while idle: retry transparently once on a fresh connection.
                         if reused and attempt == 0 and not gateway._closed:
@@ -927,25 +1476,154 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                             continue
                         raise
                 assert response is not None
+                resp_sock = _response_sock(connection, response)
+                if resp_sock is not None and connection.sock is None and not gateway._attach(ident, resp_sock):
+                    raise ConnectionAbortedError("the session ended before the call went upstream")
+                headers_at = time.monotonic()
                 entry["status"] = response.status
-                entry["headers_seconds"] = round(time.monotonic() - upstream_started, 3)
+                entry["headers_seconds"] = round(headers_at - upstream_started, 3)
+                if response.status == 429:
+                    parsed_ra = _parse_retry_after(response.getheader("Retry-After"))
+                    base_ra = 2.0 if parsed_ra is None else max(0.5, min(parsed_ra, 30.0))
+                    retry_after_seconds = min(30.0, base_ra + random.uniform(0.0, 0.5))
                 content_type = response.getheader("Content-Type", "")
+                if SEARCH_PATH in str(entry.get("path") or "") and response.status in (401, 403):
+                    with gateway._lock:
+                        if not gateway._sealed:
+                            gateway._search_auth_failed += 1
+                            search_auth_counted = True
+                writing_downstream = True
                 self.send_response(response.status)
                 for hkey, value in response.getheaders():
                     if hkey.lower() not in HOP:
                         self.send_header(hkey, value)
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
-                breaker = _RepetitionBreaker() if "event-stream" in content_type else None
+                writing_downstream = False
+                is_active_sse = response.status == 200 and "event-stream" in content_type.lower()
+                breaker = _RepetitionBreaker() if "event-stream" in content_type.lower() else None
+                keepalive_interval = max(
+                    0.01,
+                    float(getattr(gateway, "sse_keepalive_interval", SSE_KEEPALIVE_INTERVAL) or SSE_KEEPALIVE_INTERVAL),
+                )
+                stream_bytes = 0
                 while True:
-                    chunk = response.read1(65536)
+                    now_mono = time.monotonic()
+                    now_awake = clock.now()
+                    idle_origin = last_chunk_at if last_chunk_at is not None else headers_at
+                    idle_budget = gateway.stream_timeout if stream_bytes > 0 else gateway.upstream_timeout
+                    remaining_idle = idle_budget - (now_mono - idle_origin)
+                    stream_limit = (
+                        gateway.stream_deadline(now_awake)
+                        if is_active_sse else gateway.effective_deadline(now_awake)
+                    )
+                    remaining_to_limit = (stream_limit - now_awake) if stream_limit is not None else math.inf
+                    if is_active_sse:
+                        remaining_to_cap = (
+                            gateway.stream_call_timeout - (now_mono - upstream_started)
+                            if gateway.stream_call_timeout > 0 else math.inf
+                        )
+                    else:
+                        remaining_to_cap = (
+                            gateway.call_timeout - (now_mono - upstream_started)
+                            if gateway.call_timeout > 0 else math.inf
+                        )
+                    if remaining_to_limit <= 0.0:
+                        raise _StreamAbortedError("the session deadline has passed")
+                    if gateway._closed:
+                        raise _StreamAbortedError("the session has ended")
+                    if remaining_to_cap <= 0.0:
+                        if is_active_sse:
+                            raise _StreamAbortedError(
+                                f"single streaming LLM call exceeded {gateway.stream_call_timeout:.0f}s"
+                            )
+                        raise _StreamAbortedError(f"single LLM call exceeded {gateway.call_timeout:.0f}s")
+                    if remaining_idle <= 0.0:
+                        raise TimeoutError(f"upstream stream idle timeout after {idle_budget:.0f}s")
+                    total_remaining = min(remaining_idle, remaining_to_limit, remaining_to_cap)
+                    active_sock = _response_sock(connection, response) or resp_sock
+                    if is_active_sse and active_sock is not None:
+                        slice_timeout = min(keepalive_interval, total_remaining)
+                        if not _wait_response_readable(response, active_sock, slice_timeout):
+                            after_mono = time.monotonic()
+                            after_awake = clock.now()
+                            after_limit = gateway.stream_deadline(after_awake)
+                            if after_limit is not None and after_awake >= after_limit:
+                                raise _StreamAbortedError("the session deadline has passed")
+                            if gateway._closed:
+                                raise _StreamAbortedError("the session has ended")
+                            if (
+                                gateway.stream_call_timeout > 0
+                                and (after_mono - upstream_started) >= gateway.stream_call_timeout
+                            ):
+                                raise _StreamAbortedError(
+                                    f"single streaming LLM call exceeded {gateway.stream_call_timeout:.0f}s"
+                                )
+                            if (after_mono - idle_origin) >= idle_budget:
+                                raise TimeoutError(f"upstream stream idle timeout after {idle_budget:.0f}s")
+                            keepalive = b": keepalive\n\n"
+                            writing_downstream = True
+                            self.wfile.write(f"{len(keepalive):X}\r\n".encode() + keepalive + b"\r\n")
+                            self.wfile.flush()
+                            writing_downstream = False
+                            continue
+                        if gateway._closed:
+                            after_awake = clock.now()
+                            after_limit = gateway.stream_deadline(after_awake)
+                            if after_limit is not None and after_awake >= after_limit:
+                                raise _StreamAbortedError("the session deadline has passed")
+                            raise _StreamAbortedError("the session has ended")
+                    if active_sock is not None and math.isfinite(total_remaining):
+                        active_sock.settimeout(max(0.05, total_remaining))
+                    try:
+                        chunk = response.read1(65536)
+                    except TimeoutError:
+                        after_mono = time.monotonic()
+                        after_awake = clock.now()
+                        after_limit = (
+                            gateway.stream_deadline(after_awake)
+                            if is_active_sse else gateway.effective_deadline(after_awake)
+                        )
+                        if after_limit is not None and after_awake >= after_limit:
+                            raise _StreamAbortedError("the session deadline has passed") from None
+                        if gateway._closed:
+                            raise _StreamAbortedError("the session has ended") from None
+                        if (
+                            is_active_sse
+                            and gateway.stream_call_timeout > 0
+                            and (after_mono - upstream_started) >= gateway.stream_call_timeout
+                        ):
+                            raise _StreamAbortedError(
+                                f"single streaming LLM call exceeded {gateway.stream_call_timeout:.0f}s"
+                            ) from None
+                        if (
+                            not is_active_sse
+                            and gateway.call_timeout > 0
+                            and (after_mono - upstream_started) >= gateway.call_timeout
+                        ):
+                            raise _StreamAbortedError(
+                                f"single LLM call exceeded {gateway.call_timeout:.0f}s"
+                            ) from None
+                        raise
                     if not chunk:
+                        if gateway._closed:
+                            after_awake = clock.now()
+                            after_limit = (
+                                gateway.stream_deadline(after_awake)
+                                if is_active_sse else gateway.effective_deadline(after_awake)
+                            )
+                            if after_limit is not None and after_awake >= after_limit:
+                                raise _StreamAbortedError("the session deadline has passed")
+                            raise _StreamAbortedError("the session has ended")
                         break
-                    if not captured:
-                        entry["first_byte_seconds"] = round(time.monotonic() - upstream_started, 3)
-                        if connection.sock is not None:
-                            connection.sock.settimeout(gateway.stream_timeout)
-                    last_chunk_at = time.monotonic()
+                    now_mono = time.monotonic()
+                    if stream_bytes == 0:
+                        first_chunk_at = now_mono
+                        entry["first_byte_seconds"] = round(now_mono - upstream_started, 3)
+                        if active_sock is not None:
+                            active_sock.settimeout(gateway.stream_timeout)
+                    stream_bytes += len(chunk)
+                    last_chunk_at = now_mono
                     if len(captured) < CAPTURE_LIMIT:
                         captured.extend(chunk[: CAPTURE_LIMIT - len(captured)])
                     if breaker is not None:
@@ -958,23 +1636,46 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                                 # Consecutive repetition on retry: end SSE cleanly as length-truncated so DSH
                                 # advances instead of re-sending the identical prompt into another loop.
                                 entry["degenerate_graceful_stop"] = True
+                                prefix_sep = b"" if captured.endswith(b"\n\n") else b"\n\n"
                                 stop_evt = (
-                                    b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n'
-                                    b"data: [DONE]\n\n"
+                                    prefix_sep
+                                    + b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n'
+                                    + b"data: [DONE]\n\n"
                                 )
+                                if len(captured) < CAPTURE_LIMIT:
+                                    captured.extend(stop_evt[: CAPTURE_LIMIT - len(captured)])
+                                writing_downstream = True
                                 self.wfile.write(f"{len(stop_evt):X}\r\n".encode() + stop_evt + b"\r\n")
                                 self.wfile.flush()
+                                writing_downstream = False
+                                with contextlib.suppress(Exception):
+                                    response.close()
                                 with contextlib.suppress(Exception):
                                     connection.close()
                                 connection = None
                                 break
                             raise _StreamAbortedError(loop_reason)
-                    if gateway.call_timeout > 0 and time.monotonic() - upstream_started > gateway.call_timeout:
-                        raise _StreamAbortedError(f"single LLM call exceeded {gateway.call_timeout:.0f}s")
+                    stream_limit = gateway.stream_deadline() if is_active_sse else gateway.effective_deadline()
+                    if gateway._closed or (stream_limit is not None and clock.now() > stream_limit):
+                        raise _StreamAbortedError("the session deadline has passed")
+                    elapsed = now_mono - upstream_started
+                    if is_active_sse and gateway.stream_call_timeout > 0 and elapsed > gateway.stream_call_timeout:
+                        raise _StreamAbortedError(
+                            f"single streaming LLM call exceeded {gateway.stream_call_timeout:.0f}s"
+                        )
+                    if gateway.call_timeout > 0 and elapsed > gateway.call_timeout:
+                        if not is_active_sse:
+                            raise _StreamAbortedError(f"single LLM call exceeded {gateway.call_timeout:.0f}s")
+                        stream_elapsed = (now_mono - first_chunk_at) if first_chunk_at is not None else elapsed
+                        if stream_elapsed >= 10.0 and (stream_bytes / stream_elapsed) < MIN_STREAM_BYTES_PER_SEC:
+                            raise _StreamAbortedError(
+                                f"slow trickle stream ({stream_bytes}B in {stream_elapsed:.0f}s "
+                                f"< {MIN_STREAM_BYTES_PER_SEC:g}B/s)"
+                            )
+                    writing_downstream = True
                     self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
                     self.wfile.flush()
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
+                    writing_downstream = False
                 keep_alive = (
                     connection is not None
                     and not gateway._closed
@@ -984,19 +1685,45 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 )
                 if keep_alive and connection is not None:
                     gateway._pool.release(pool_key, connection)
-                elif connection is not None:
-                    connection.close()
+                else:
+                    if response is not None:
+                        with contextlib.suppress(Exception):
+                            response.close()
+                    if connection is not None:
+                        connection.close()
                 connection = None
+                _release_limiter()
+                writing_downstream = True
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                writing_downstream = False
             except (OSError, http.client.HTTPException) as error:
                 entry["error"] = f"{type(error).__name__}: {error}"
-                deadline_hit = gateway.deadline is not None and clock.now() >= gateway.deadline
+                now_awake = clock.now()
+                eff_now = gateway.effective_deadline(now_awake)
+                deadline_hit = eff_now is not None and now_awake >= eff_now
                 client_gone = isinstance(error, (BrokenPipeError, ConnectionResetError))
-                if gateway._closed or (client_gone and deadline_hit):
+                session_cut = isinstance(error, _StreamAbortedError) and deadline_hit
+                if session_cut and "deadline" in str(error):
+                    with gateway._lock:
+                        gateway.deadline_refused = True
+                idle = round(time.monotonic() - last_chunk_at, 3) if last_chunk_at is not None else 0.0
+                active_client_abort = (
+                    writing_downstream
+                    and client_gone
+                    and "first_byte_seconds" in entry
+                    and idle < 15.0
+                )
+                if (
+                    gateway._closed
+                    or gateway._stopping
+                    or (client_gone and deadline_hit)
+                    or session_cut
+                    or active_client_abort
+                ):
                     entry["aborted_by_close"] = True
-                    if last_chunk_at is not None:
-                        idle = round(time.monotonic() - last_chunk_at, 3)
-                        if idle >= 15.0:
-                            entry["stream_idle_seconds"] = idle
+                    if last_chunk_at is not None and idle >= 15.0:
+                        entry["stream_idle_seconds"] = idle
                 if "status" not in entry:
                     with contextlib.suppress(OSError):
                         self._json(502, f"upstream failed: {type(error).__name__}")
@@ -1005,18 +1732,14 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     # so that the client sees the failure now and retries; kept alive, it would wait for the rest
                     # until its own timeout (about 270 s for DSH, with an 8-minute episode running)
                     self.close_connection = True
+                if response is not None:
+                    with contextlib.suppress(Exception):
+                        response.close()
                 if connection is not None:
                     with contextlib.suppress(Exception):
                         connection.close()
             finally:
-                # the limit follows the provider's load only: an overloaded reply lowers it, an answer raises it,
-                # a failed connection or an aborted stream says nothing about load (``_UpstreamLimiter``)
-                if entry.get("status") in OVERLOAD_STATUSES:
-                    limiter.release(ok=False)
-                elif "error" in entry:
-                    limiter.release(ok=None)
-                else:
-                    limiter.release(ok=True)
+                _release_limiter()
                 text = captured.decode("utf-8", "replace")
                 entry["usage"] = usage_of(text, content_type)
                 reply = assemble(text, content_type) if entry.get("status") == 200 else None
@@ -1025,11 +1748,19 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 elif text:
                     entry["response"] = text[:RAW_LOG_LIMIT]
                 entry["seconds"] = round(time.monotonic() - started, 3)
-                gateway.record(entry, started=awake, ended=clock.now())
+                gateway.record(
+                    entry,
+                    started=awake,
+                    ended=clock.now(),
+                    search_auth_counted=search_auth_counted,
+                )
 
     return Handler
 
 
-__all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX",
-           "SEARCH_PATH", "STREAM_TIMEOUT", "UPSTREAM_MAX_INFLIGHT", "UPSTREAM_MIN_INFLIGHT", "UPSTREAM_TIMEOUT",
-           "Gateway", "_UpstreamLimiter", "assemble", "metered_tokens", "tokens_of", "usage_of"]
+__all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP", "LOCAL_QUEUE_MAX_WAIT",
+           "MIN_STREAM_BYTES_PER_SEC", "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH",
+           "SSE_KEEPALIVE_INTERVAL", "STALL_COMPENSATION_MAX_SECONDS", "STALL_COMPENSATION_SHARE",
+           "STREAM_CALL_TIMEOUT", "STREAM_TIMEOUT", "UPSTREAM_MAX_INFLIGHT", "UPSTREAM_MIN_INFLIGHT",
+           "UPSTREAM_TIMEOUT", "WRAP_UP_GRACE", "Gateway", "GatewayTimeouts", "_UpstreamLimiter",
+           "_parse_retry_after", "assemble", "metered_tokens", "tokens_of", "usage_of"]

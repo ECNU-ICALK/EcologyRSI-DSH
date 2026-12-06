@@ -84,13 +84,18 @@ class ResearchTools:
         frame = self.bench.frame
         return [name for name in sorted(frame.columns) if frame.specs[name].role in task.exogenous_roles]
 
+    def _read_column(self, origins: Any, column: str) -> np.ndarray:
+        spec = self.bench.frame.specs[column]
+        max_age = self.bench.task.fill_age.get(spec.role, 0)
+        return origins.past_filled(column, 0, max_age) if max_age > 0 else origins.past(column, 0)
+
     def overview(self) -> dict[str, Any]:
         task, bench = self.bench.task, self.bench
         fit = bench.stage("calibration_fit")
         columns = []
         for name in self._inputs():
             spec = bench.frame.specs[name]
-            values = fit.origins.past(name, 0)
+            values = self._read_column(fit.origins, name)
             columns.append({"column": name, "role": spec.role, "unit": spec.unit, "label": spec.label,
                             "coverage_fit": _round(float(np.isfinite(values).mean()), 3)})
         incumbent = bench.evaluate(self.incumbent, "model_selection")
@@ -107,11 +112,12 @@ class ResearchTools:
         }
 
     def column_profile(self, column: str, stage: str = "calibration_fit") -> dict[str, Any]:
-        if column not in self.bench.frame.columns:
-            raise KeyError(f"unknown column {column}")
+        allowed = set(self._inputs()) | set(self.bench.task.target_names)
+        if column not in allowed:
+            raise KeyError(f"unknown or unavailable column {column}")
         data, index = self._stage(stage)
         origins = data.origins.take(index)
-        values = origins.past(column, 0)
+        values = self._read_column(origins, column)
         finite = values[np.isfinite(values)]
         season = self.bench.task.season_steps
         phase = np.mod(origins.time, season)
@@ -143,7 +149,7 @@ class ResearchTools:
         season = self.bench.task.season_steps
         phase = np.mod(origins.time, season)
         days = np.floor_divide(origins.time, self.bench.task.block_steps)
-        inputs = {name: _corr(origins.past(name, 0), error) for name in self._inputs()}
+        inputs = {name: _corr(self._read_column(origins, name), error) for name in self._inputs()}
         ranked = sorted(((name, r) for name, r in inputs.items() if r is not None), key=lambda item: -abs(item[1]))
         rmse = float(np.sqrt(np.nanmean(error**2)))
         base_rmse = float(np.sqrt(np.nanmean(base**2)))

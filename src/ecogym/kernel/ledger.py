@@ -79,7 +79,11 @@ def _now() -> str:
 
 
 def _event_hash(prev: str, run_id: str, kind: str, at: str, body: str) -> str:
-    material = prev + "\n" + canonical_json({"run_id": run_id, "kind": kind, "at": at, "body": json.loads(body)})
+    try:
+        parsed = json.loads(body)
+    except (ValueError, TypeError) as error:
+        raise LedgerError(f"corrupt event JSON body: {error}") from None
+    material = prev + "\n" + canonical_json({"run_id": run_id, "kind": kind, "at": at, "body": parsed})
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
@@ -95,18 +99,22 @@ class Ledger:
         key = self._file_key()
         with _INIT_LOCK:
             ready = key is not None and key in _INITIALIZED
-        if not ready:
-            self._db.execute("PRAGMA journal_mode=WAL")
-            self._db.executescript(_SCHEMA)
-            row = self._db.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
-            if row is None:
-                self._db.execute("INSERT INTO meta (key, value) VALUES ('schema', ?)", (SCHEMA_VERSION,))
-            elif row[0] != SCHEMA_VERSION:
-                self._db.close()
-                raise LedgerError(f"{self.path} uses ledger schema {row[0]}, expected {SCHEMA_VERSION}")
-            new_key = self._file_key()
-            if new_key is not None:
-                with _INIT_LOCK:
+            if not ready:
+                try:
+                    self._db.execute("PRAGMA journal_mode=WAL")
+                    self._db.executescript(_SCHEMA)
+                    with self._transaction() as db:
+                        db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema', ?)", (SCHEMA_VERSION,))
+                        row = db.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
+                    if row is None or row[0] != SCHEMA_VERSION:
+                        raise LedgerError(
+                            f"{self.path} uses ledger schema {row[0] if row else None}, expected {SCHEMA_VERSION}"
+                        )
+                except BaseException:
+                    self._db.close()
+                    raise
+                new_key = self._file_key()
+                if new_key is not None:
                     _INITIALIZED.add(new_key)
 
     def _file_key(self) -> tuple[str, int, int] | None:
@@ -260,17 +268,23 @@ class Ledger:
         count = 0
         expected = 1
         missing: list[tuple[int, int]] = []  # first and last sequence number of each run of removed rows
-        for seq, run_id, kind, at, body, stored_prev, stored_hash in self._db.execute(
-            "SELECT seq, run_id, kind, at, body, prev, hash FROM events ORDER BY seq"
-        ):
-            if stored_prev != prev or _event_hash(prev, run_id, kind, at, body) != stored_hash:
-                raise LedgerError(f"ledger hash chain is broken at event {seq}")
-            if seq != expected:
-                missing.append((expected, seq - 1))
-            prev = stored_hash
-            count += 1
-            expected = seq + 1
-        row = self._db.execute("SELECT seq FROM sqlite_sequence WHERE name = 'events'").fetchone()
+        self._db.execute("BEGIN")
+        try:
+            for seq, run_id, kind, at, body, stored_prev, stored_hash in self._db.execute(
+                "SELECT seq, run_id, kind, at, body, prev, hash FROM events ORDER BY seq"
+            ):
+                if stored_prev != prev or _event_hash(prev, run_id, kind, at, body) != stored_hash:
+                    raise LedgerError(f"ledger hash chain is broken at event {seq}")
+                if seq < expected:
+                    raise LedgerError(f"ledger has non-monotonic sequence number {seq} (expected >= {expected})")
+                if seq != expected:
+                    missing.append((expected, seq - 1))
+                prev = stored_hash
+                count += 1
+                expected = seq + 1
+            row = self._db.execute("SELECT seq FROM sqlite_sequence WHERE name = 'events'").fetchone()
+        finally:
+            self._db.execute("COMMIT")
         if row is not None and int(row[0]) >= expected:
             missing.append((expected, int(row[0])))
         if missing:

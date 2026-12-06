@@ -15,6 +15,7 @@ from ecogym.evolution.loop import Evolution, EvolveConfig
 from ecogym.evolution.relay import (
     effective_relay_batch,
     effective_relay_candidates,
+    effective_relay_finalists,
     pick_stage_leader,
     rank_stage_candidates,
     render_relay_brief,
@@ -230,6 +231,268 @@ class RelayHelpersTests(unittest.TestCase):
         unmeasured = [{**neutral[0], "ranking": [{**neutral[0]["ranking"][0], "paired": 0, "better": 0,
                                                   "mean_delta": None, "task_deltas": []}]}]
         self.assertEqual([item["digest"] for item in select_finalists(unmeasured, limit=1)], ["d_neu"])
+
+    def test_select_finalists_prunes_superseded_ancestor_and_slow_runtime_runner_up(self):
+        # 1) Gen 2 scenario: Stage-2 r2d explicitly branched from Stage-1 r1b and outranked it ->
+        #    do not waste a final-gate slot & Bonferroni power promoting r1b alongside r2d.
+        stages_ancestor = [
+            {
+                "stage": 1,
+                "candidates": [
+                    {"name": "r1a", "label": "g2r1a", "digest": "d_r1a", "behavior": "b_r1a"},
+                    {"name": "r1b", "label": "g2r1b", "digest": "d_r1b", "behavior": "b_r1b"},
+                ],
+                "ranking": [
+                    {"name": "r1a", "label": "g2r1a", "digest": "d_r1a", "beats_incumbent": True,
+                     "paired": 2, "better": 2, "total_tasks": 2, "mean_delta": 0.018, "win_rate": 1.0,
+                     "mean_score": 0.168,
+                     "task_deltas": [{"task": "t0", "delta": 0.018}, {"task": "t1", "delta": 0.018}]},
+                    {"name": "r1b", "label": "g2r1b", "digest": "d_r1b", "beats_incumbent": True,
+                     "paired": 2, "better": 2, "total_tasks": 2, "mean_delta": 0.015, "win_rate": 1.0,
+                     "mean_score": 0.165,
+                     "task_deltas": [{"task": "t0", "delta": 0.015}, {"task": "t1", "delta": 0.015}]},
+                ],
+            },
+            {
+                "stage": 2,
+                "candidates": [
+                    {"name": "r2d", "label": "g2r2d", "digest": "d_r2d", "behavior": "b_r2d",
+                     "base": {"digest": "d_r1b", "label": "g2r1b"}},
+                    {"name": "r2c", "label": "g2r2c", "digest": "d_r2c", "behavior": "b_r2c"},
+                ],
+                "ranking": [
+                    {"name": "r2d", "label": "g2r2d", "digest": "d_r2d", "beats_incumbent": True,
+                     "paired": 2, "better": 2, "total_tasks": 2, "mean_delta": 0.025, "win_rate": 1.0,
+                     "mean_score": 0.175,
+                     "task_deltas": [{"task": "t2", "delta": 0.025}, {"task": "t3", "delta": 0.025}]},
+                    {"name": "r2c", "label": "g2r2c", "digest": "d_r2c", "behavior": "b_r2c", "beats_incumbent": True,
+                     "paired": 2, "better": 2, "total_tasks": 2, "mean_delta": 0.020, "win_rate": 1.0,
+                     "mean_score": 0.170,
+                     "task_deltas": [{"task": "t2", "delta": 0.020}, {"task": "t3", "delta": 0.020}]},
+                ],
+            },
+        ]
+        chosen = select_finalists(stages_ancestor, limit=4)
+        self.assertEqual([c["digest"] for c in chosen], ["d_r2d", "d_r2c", "d_r1a"])
+
+        # 2) Gen 1 scenario: slow O(T^2) runner-up r1a (warnings + smoke.seconds=243s) must be dropped
+        #    when faster viable finalist r2a already beat it, but kept when it is the #1 candidate.
+        stages_slow = [
+            {
+                "stage": 1,
+                "candidates": [
+                    {"name": "r1a", "label": "g1r1a", "digest": "d_slow", "behavior": "b_slow",
+                     "warnings": ["本地检验耗时偏长：单任务最高耗时 381.8s（O(T²)）"],
+                     "smoke": {"status": "ok", "seconds": 243.0}},
+                ],
+                "ranking": [
+                    {"name": "r1a", "label": "g1r1a", "digest": "d_slow", "beats_incumbent": True,
+                     "paired": 2, "better": 2, "total_tasks": 2, "mean_delta": 0.015, "win_rate": 1.0,
+                     "mean_score": 0.165,
+                     "task_deltas": [{"task": "t0", "delta": 0.015}, {"task": "t1", "delta": 0.015}]},
+                ],
+            },
+            {
+                "stage": 2,
+                "candidates": [
+                    {"name": "r2a", "label": "g1r2a", "digest": "d_fast", "behavior": "b_fast",
+                     "warnings": [], "smoke": {"status": "ok", "seconds": 3.6}},
+                ],
+                "ranking": [
+                    {"name": "r2a", "label": "g1r2a", "digest": "d_fast", "beats_incumbent": True,
+                     "paired": 2, "better": 2, "total_tasks": 2, "mean_delta": 0.025, "win_rate": 1.0,
+                     "mean_score": 0.175,
+                     "task_deltas": [{"task": "t2", "delta": 0.025}, {"task": "t3", "delta": 0.025}]},
+                ],
+            },
+        ]
+        self.assertEqual([c["digest"] for c in select_finalists(stages_slow, limit=4)], ["d_fast"])
+        # When slow candidate is the sole/top viable candidate, never drop it
+        self.assertEqual([c["digest"] for c in select_finalists([stages_slow[0]], limit=4)], ["d_slow"])
+
+        # 3) Healthy 35s ML template (above 25s advisory warning, well below 180s severe timeout risk)
+        #    must NOT be falsely pruned, while a candidate with a stage judge timeout IS pruned.
+        stages_runtime_distinction = [
+            {
+                "stage": 1,
+                "candidates": [
+                    {"name": "r1_ml", "label": "g1r1a", "digest": "d_ml35", "behavior": "b_ml35",
+                     "warnings": ["本地检验耗时偏长：单任务最高耗时 35.0s（`t0`）。请检查是否存在 O(T²)"],
+                     "smoke": {"status": "ok", "seconds": 35.0}},
+                    {"name": "r1_jto", "label": "g1r1b", "digest": "d_jto", "behavior": "b_jto",
+                     "warnings": [], "smoke": {"status": "ok", "seconds": 12.0}},
+                ],
+                "episodes": [
+                    {"role": "candidate", "candidate": "r1_jto", "harness": "d_jto", "score_status": "timeout"},
+                ],
+                "ranking": [
+                    {"name": "r1_ml", "label": "g1r1a", "digest": "d_ml35", "beats_incumbent": True,
+                     "paired": 2, "better": 2, "total_tasks": 2, "mean_delta": 0.020, "win_rate": 1.0,
+                     "mean_score": 0.170,
+                     "task_deltas": [{"task": "t0", "delta": 0.020}, {"task": "t1", "delta": 0.020}]},
+                    {"name": "r1_jto", "label": "g1r1b", "digest": "d_jto", "beats_incumbent": True,
+                     "paired": 2, "better": 2, "total_tasks": 2, "mean_delta": 0.018, "win_rate": 1.0,
+                     "mean_score": 0.168,
+                     "task_deltas": [{"task": "t0", "delta": 0.018}, {"task": "t1", "delta": 0.018}]},
+                ],
+            },
+            {
+                "stage": 2,
+                "candidates": [
+                    {"name": "r2_fast", "label": "g1r2a", "digest": "d_fast2", "behavior": "b_fast2",
+                     "warnings": [], "smoke": {"status": "ok", "seconds": 4.0}},
+                ],
+                "ranking": [
+                    {"name": "r2_fast", "label": "g1r2a", "digest": "d_fast2", "beats_incumbent": True,
+                     "paired": 2, "better": 2, "total_tasks": 2, "mean_delta": 0.025, "win_rate": 1.0,
+                     "mean_score": 0.175,
+                     "task_deltas": [{"task": "t2", "delta": 0.025}, {"task": "t3", "delta": 0.025}]},
+                ],
+            },
+        ]
+        self.assertEqual([c["digest"] for c in select_finalists(stages_runtime_distinction, limit=4)],
+                         ["d_fast2", "d_ml35"])
+
+    def test_select_finalists_unbiased_anchor_offset_transitive_ancestors_and_negative_robust_pruning(self):
+        # 1) Anchor single-task crash in Stage 2 must NOT poison Stage 1's additive difficulty offset by -0.20,
+        #    and negative-robust runner-ups (mean>0 via noisy spikes, robust<=0) must be dropped once a
+        #    positive-robust finalist is chosen.
+        stages_crash = [
+            {
+                "stage": 1,
+                "candidates": [
+                    {"name": "r1a", "label": "g2r1a", "digest": "d_anchor", "behavior": "b_anchor"},
+                    {"name": "r1b", "label": "g2r1b", "digest": "d_orth", "behavior": "b_orth"},
+                ],
+                "ranking": [
+                    {"name": "r1a", "label": "g2r1a", "digest": "d_anchor", "beats_incumbent": True,
+                     "paired": 4, "better": 4, "total_tasks": 4, "mean_delta": 0.030, "win_rate": 1.0,
+                     "task_deltas": [
+                         {"task": "t0", "incumbent": 0.15, "delta": 0.030},
+                         {"task": "t1", "incumbent": 0.15, "delta": 0.030},
+                         {"task": "t2", "incumbent": 0.15, "delta": 0.030},
+                         {"task": "t3", "incumbent": 0.15, "delta": 0.030},
+                     ]},
+                    {"name": "r1b", "label": "g2r1b", "digest": "d_orth", "beats_incumbent": True,
+                     "paired": 4, "better": 3, "total_tasks": 4, "mean_delta": 0.020, "win_rate": 0.75,
+                     "task_deltas": [
+                         {"task": "t0", "incumbent": 0.15, "delta": 0.025},
+                         {"task": "t1", "incumbent": 0.15, "delta": 0.025},
+                         {"task": "t2", "incumbent": 0.15, "delta": 0.020},
+                         {"task": "t3", "incumbent": 0.15, "delta": 0.010},
+                     ]},
+                ],
+            },
+            {
+                "stage": 2,
+                "candidates": [
+                    {"name": "r2d", "label": "g2r2d", "digest": "d_win", "behavior": "b_win"},
+                    {"name": "r2c", "label": "g2r2c", "digest": "d_noisy", "behavior": "b_noisy"},
+                    {"name": "r2_lead", "label": "g2r1a", "digest": "d_anchor", "behavior": "b_anchor",
+                     "carried_leader": True},
+                ],
+                "ranking": [
+                    {"name": "r2d", "label": "g2r2d", "digest": "d_win", "beats_incumbent": True,
+                     "paired": 4, "better": 4, "total_tasks": 4, "mean_delta": 0.025, "win_rate": 1.0,
+                     "task_deltas": [
+                         {"task": "t4", "incumbent": 0.15, "delta": 0.025},
+                         {"task": "t5", "incumbent": 0.15, "delta": 0.025},
+                         {"task": "t6", "incumbent": 0.15, "delta": 0.025},
+                         {"task": "t7", "incumbent": 0.15, "delta": 0.025},
+                     ]},
+                    # Noisy runner-up: mean_delta > 0 (+0.010), but single-task -0.060 crash -> robust_norm_delta < 0!
+                    {"name": "r2c", "label": "g2r2c", "digest": "d_noisy", "beats_incumbent": True,
+                     "paired": 4, "better": 3, "total_tasks": 4, "mean_delta": 0.010, "win_rate": 0.75,
+                     "task_deltas": [
+                         {"task": "t4", "incumbent": 0.15, "delta": 0.035},
+                         {"task": "t5", "incumbent": 0.15, "delta": 0.035},
+                         {"task": "t6", "incumbent": 0.15, "delta": 0.030},
+                         {"task": "t7", "incumbent": 0.15, "delta": -0.060},
+                     ]},
+                    # Carried anchor crashes on 1 task (-0.13) while 3 tasks are +0.02..+0.03
+                    {"name": "r2_lead", "label": "g2r1a", "digest": "d_anchor", "beats_incumbent": False,
+                     "paired": 4, "better": 3, "total_tasks": 4, "mean_delta": -0.015, "win_rate": 0.75,
+                     "task_deltas": [
+                         {"task": "t4", "incumbent": 0.15, "delta": 0.025},
+                         {"task": "t5", "incumbent": 0.15, "delta": 0.025},
+                         {"task": "t6", "incumbent": 0.15, "delta": 0.020},
+                         {"task": "t7", "incumbent": 0.15, "delta": -0.130},
+                     ]},
+                ],
+            },
+        ]
+        chosen = select_finalists(stages_crash, limit=4)
+        # d_noisy (robust < 0) and d_anchor (crashed) are pruned; d_orth (positive robust, uncorrupted offset) survives!
+        self.assertEqual([c["digest"] for c in chosen], ["d_win", "d_orth"])
+        # Offset uses pure HL location (not -0.15 crash tail penalty), so d_orth calibrated_delta stays positive!
+        self.assertGreater(chosen[1]["relay_origin"]["calibrated_delta"], 0.0)
+
+        # 2) Transitive 2-hop ancestor pruning (r3 -> r2 -> r1) and cycle safety
+        stages_chain = [
+            {
+                "stage": 1,
+                "candidates": [{"name": "r1a", "label": "g1r1a", "digest": "d1", "behavior": "b1",
+                                "base": {"digest": "d3"}}],  # adversarial cycle back to d3
+                "ranking": [{
+                    "name": "r1a", "beats_incumbent": True, "paired": 2, "better": 2, "total_tasks": 2,
+                    "mean_delta": 0.010,
+                    "task_deltas": [{"task": "t0", "delta": 0.010}, {"task": "t1", "delta": 0.010}],
+                }],
+            },
+            {
+                "stage": 2,
+                "candidates": [{"name": "r2a", "label": "g1r2a", "digest": "d2", "behavior": "b2",
+                                "base": {"digest": "d1"}}],
+                "ranking": [{
+                    "name": "r2a", "beats_incumbent": True, "paired": 2, "better": 2, "total_tasks": 2,
+                    "mean_delta": 0.020,
+                    "task_deltas": [{"task": "t2", "delta": 0.020}, {"task": "t3", "delta": 0.020}],
+                }],
+            },
+            {
+                "stage": 3,
+                "candidates": [{"name": "r3a", "label": "g1r3a", "digest": "d3", "behavior": "b3",
+                                "base": {"digest": "d2"}}],
+                "ranking": [{
+                    "name": "r3a", "beats_incumbent": True, "paired": 2, "better": 2, "total_tasks": 2,
+                    "mean_delta": 0.030,
+                    "task_deltas": [{"task": "t4", "delta": 0.030}, {"task": "t5", "delta": 0.030}],
+                }],
+            },
+        ]
+        self.assertEqual([c["digest"] for c in select_finalists(stages_chain, limit=4)], ["d3"])
+
+        # 3) If ALL viable candidates have robust_norm_delta <= 0, the #1 candidate is still preserved
+        stages_only_neg_rob = [{
+            "stage": 1,
+            "candidates": [{"name": "r1a", "label": "g1r1a", "digest": "d_only", "behavior": "b_only"}],
+            "ranking": [{"name": "r1a", "beats_incumbent": True, "paired": 4, "better": 3, "total_tasks": 4,
+                         "mean_delta": 0.010, "task_deltas": [
+                             {"task": "t0", "delta": 0.035}, {"task": "t1", "delta": 0.035},
+                             {"task": "t2", "delta": 0.030}, {"task": "t3", "delta": -0.060},
+                         ]}],
+        }]
+        self.assertEqual([c["digest"] for c in select_finalists(stages_only_neg_rob, limit=2)], ["d_only"])
+
+    def test_effective_relay_finalists_monotonic_and_avoids_bonferroni_cliff(self):
+        # N=8 signed_rank at 95%: k=4 hits c=0 cliff -> monotonically capped to k<=2 (c>=2)
+        self.assertEqual(
+            [effective_relay_finalists(k, tasks=8, test="signed_rank", confidence=0.95) for k in range(1, 7)],
+            [1, 2, 2, 2, 2, 2],
+        )
+        # N=10 signed_rank at 95%: c>=3 even at k=6 -> untouched
+        self.assertEqual(
+            [effective_relay_finalists(k, tasks=10, test="signed_rank", confidence=0.95) for k in range(1, 7)],
+            [1, 2, 3, 4, 5, 6],
+        )
+        # N=7 signed_rank at 95%: c(1)=2, c(2)=1 -> capped to 1
+        self.assertEqual(
+            [effective_relay_finalists(k, tasks=7, test="signed_rank", confidence=0.95) for k in range(1, 5)],
+            [1, 1, 1, 1],
+        )
+        # Non-signed_rank ("t") or <3 tasks -> untouched
+        self.assertEqual(effective_relay_finalists(4, tasks=8, test="t", confidence=0.95), 4)
+        self.assertEqual(effective_relay_finalists(4, tasks=2, test="signed_rank", confidence=0.95), 4)
 
     def test_render_relay_brief_and_auto_defaults(self):
         self.assertEqual(effective_relay_candidates(1, 0), 2)

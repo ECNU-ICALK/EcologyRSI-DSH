@@ -42,9 +42,11 @@ from __future__ import annotations
 import gzip
 import itertools
 import json
+import math
 import os
 import re
 import time
+import zipfile
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -58,7 +60,7 @@ from ..task.spec import task_spec
 from ..task.suite import SuiteGates, suite_spec
 from .gateway import assemble
 from .history import episode_records
-from .judge import load_predictions
+from .judge import load_predictions, score_usable
 from .sandbox import scratch_root
 
 SESSION_DIR = r"/(?:ep|evo|seal)-[A-Za-z0-9_.-]+"
@@ -73,6 +75,7 @@ REDACT = (
 )
 MESSAGE_KEYS = ("role", "content", "reasoning_content", "tool_calls", "tool_call_id", "name")
 SUBMIT_TOOL = "mcp__ecogym__submit"
+EVAL_TOOL = "mcp__ecogym__evaluate_local"
 COMPLETE_REPLIES = ("stop", "tool_calls", "function_call")
 PAIR_GATES = SuiteGates(resamples=1000)
 MAX_PAIRS_PER_TASK = 50
@@ -178,10 +181,17 @@ def _sessions(ledger: Ledger) -> Iterator[dict[str, Any]]:
             yield {"kind": "episode", "id": record["episode"], "record": record, "trajectory": Path(trajectory),
                    "root": record.get("root") or ""}
     for run_id in ledger.runs(first="evolve_started"):
+        seen_ids: dict[str, int] = {}
         for event in ledger.events(run_id, kind="evolver_finished"):
             trajectory = (event.body.get("trajectory") or {}).get("dir")
             if trajectory:
-                yield {"kind": "evolver", "id": f"{run_id}/g{event.body['generation']}", "run": run_id,
+                stage = event.body.get("relay_stage")
+                base_id = (f"{run_id}/g{event.body['generation']}/r{stage}" if stage is not None
+                           else f"{run_id}/g{event.body['generation']}")
+                seen_ids[base_id] = seen_ids.get(base_id, 0) + 1
+                session_id = base_id if seen_ids[base_id] == 1 else f"{base_id}#{seen_ids[base_id]}"
+                yield {"kind": "evolver", "id": session_id, "run": run_id,
+                       "outcome_key": None if stage is not None else f"{run_id}/g{event.body['generation']}",
                        "body": event.body, "trajectory": Path(trajectory), "root": ""}
 
 
@@ -204,18 +214,25 @@ def _scored_submission(record: dict[str, Any]) -> dict[str, Any] | None:
     if (scored.get("start") or scored.get("auto") or type(number) is not int
             or not isinstance(digest, str) or not digest):
         return None
+    if scored.get("auto_ratchet"):
+        found = next((item for item in record.get("evaluations") or ()
+                      if item.get("n") == number and item.get("digest") == digest), None)
+        return {**found, "_auto_ratchet": True} if found is not None else None
     return next((item for item in record["submissions"] if item.get("accepted") is True
                  and item.get("n") == number and item.get("digest") == digest), None)
 
 
 def _submission_calls(messages: list[dict[str, Any]], submission: dict[str, Any]) -> set[str]:
-    """IDs of actual submit calls whose tool response confirms the ledger's number and program digest."""
+    """IDs of actual submit (or auto-ratchet evaluate_local) calls matching the ledger's program digest."""
+
+    ratchet = bool(submission.get("_auto_ratchet"))
+    target_tool = EVAL_TOOL if ratchet else SUBMIT_TOOL
     submitted, matched = set(), set()
     digest = submission["digest"]
     for message in messages:
         if message.get("role") == "assistant":
             for call in message.get("tool_calls") or []:
-                if (call.get("function") or {}).get("name") == SUBMIT_TOOL and call.get("id"):
+                if (call.get("function") or {}).get("name") == target_tool and call.get("id"):
                     submitted.add(call["id"])
         elif message.get("role") == "tool" and message.get("tool_call_id") in submitted:
             content = message.get("content")
@@ -225,8 +242,12 @@ def _submission_calls(messages: list[dict[str, Any]], submission: dict[str, Any]
                 reply = json.loads(content)
             except ValueError:
                 continue
-            if (isinstance(reply, dict) and reply.get("accepted") is True and reply.get("n") == submission["n"]
-                    and reply.get("digest") in (digest, digest[:12])):
+            if not isinstance(reply, dict) or reply.get("digest") not in (digest, digest[:12]):
+                continue
+            if ratchet:
+                if reply.get("status") == "ok" and (reply.get("local_selection") or {}).get("passed") is True:
+                    matched.add(message["tool_call_id"])
+            elif reply.get("accepted") is True and reply.get("n") == submission["n"]:
                 matched.add(message["tool_call_id"])
     return matched
 
@@ -247,19 +268,29 @@ def _episode_meta(record: dict[str, Any]) -> dict[str, Any]:
     scored, finished = record.get("scored") or {}, record.get("finished") or {}
     references = scored.get("references") or {}
     score = scored.get("score")
+    usable_score = score_usable(scored.get("status"), scored.get("rejudged"))
+    finite_score = isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score)
+    ratchet = bool(scored.get("auto_ratchet"))
     return {
         "kind": "episode", "session": record["episode"], "task": record["task_id"],
         "harness": (record.get("harness") or {}).get("digest"), "model": record.get("model"),
         "status": record["status"], "score": score, "interval": scored.get("interval"),
+        "score_status": scored.get("status"), "score_usable": usable_score,
         "references": references, "context": record.get("context") or {},
-        "beats": {name: score > value for name, value in references.items()} if isinstance(score, float) else {},
+        "beats": (
+            {name: float(score) > float(value) for name, value in references.items()
+             if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)}
+            if finite_score and usable_score else {}
+        ),
         "tokens": finished.get("tokens"), "seconds": finished.get("seconds"),
         "submissions": len(record["submissions"]),
         "accepted_submissions": sum(1 for item in record["submissions"] if item.get("accepted")),
-        # None: no submission was scored; the judge scored the starting program (start) or, in records from
-        # before the starting program was judged, a snapshot of submission/ (auto)
-        "scored_submission": scored.get("n"),
+        # None: no submission was scored; the judge scored the starting program (start), an auto-ratcheted
+        # passing local evaluation (auto_ratchet), or a legacy snapshot of submission/ (auto)
+        "scored_submission": None if ratchet else scored.get("n"),
+        "scored_evaluation": scored.get("n") if ratchet else None,
         "auto": bool(scored.get("auto")),
+        "auto_ratchet": ratchet,
         "start": bool(scored.get("start")),
     }
 
@@ -322,26 +353,33 @@ def export(ledger_path: Path, target: Path, *, min_score: float | None = 0.0, in
                                             "task": record["task_id"], "harness": meta["harness"],
                                             "kind": note.get("kind"), "text": note.get("text"),
                                             "sources": note.get("sources", []), "at": note.get("at"),
-                                            "score": meta["score"],
+                                            "score": meta["score"] if meta["score_usable"] else None,
                                             **({"independent_validation": validation} if validation else {})},
                                            ensure_ascii=False) + "\n")
                     counts["notes"] += 1
-                good = meta["status"] in ("finished", "timeout") and validation is None
+                scored_status = (record.get("scored") or {}).get("status")
+                judge_ok = meta["score_usable"] and scored_status in (None, "ok")
+                good = meta["status"] in ("finished", "timeout") and validation is None and judge_ok
                 submission = _scored_submission(record)
                 local_score = ((submission or {}).get("local") or {}).get("score")
                 start_score = ((record.get("start") or {}).get("local") or {}).get("score")
                 local_gain = (local_score - start_score if isinstance(local_score, (float, int))
                               and isinstance(start_score, (float, int)) else None)
+                finite_score = isinstance(meta["score"], (int, float)) and math.isfinite(meta["score"])
                 passes = good and submission is not None and (
-                    min_score is None or (isinstance(meta["score"], float) and meta["score"] > min_score))
+                    min_score is None or (finite_score and float(meta["score"]) > min_score))
             else:
                 if not evolver:
                     continue
                 body = session["body"]
-                outcome = outcomes.get(session["id"], {"adopted": None, "deltas": {}})
+                outcome_key = session.get("outcome_key")
+                outcome = outcomes.get(outcome_key, {"adopted": None, "deltas": {}}) if outcome_key else {
+                    "adopted": None, "deltas": {},
+                }
                 validation = "holdout_task" if session["run"] in tainted_evolver_runs else None
                 meta = {"kind": "evolver", "session": session["id"], "run": session["run"],
                         "generation": body["generation"], "status": body.get("status"),
+                        **({"relay_stage": body["relay_stage"]} if body.get("relay_stage") is not None else {}),
                         "candidates": body.get("candidates", []), "adopted": outcome["adopted"],
                         "deltas": outcome["deltas"], "tokens": body.get("tokens"), "seconds": body.get("seconds"),
                         "independent_validation": validation}
@@ -364,14 +402,24 @@ def export(ledger_path: Path, target: Path, *, min_score: float | None = 0.0, in
             links = [_submission_calls(chain["messages"], submission) if submission else set() for chain in found]
             call_ids = set().union(*links)
             tool_id = next(iter(call_ids)) if len(call_ids) == 1 else None
-            if passes and submission and not any(chain["complete"] and tool_id in link
-                                                 for chain, link in zip(found, links, strict=True)):
+            # When subagent_fork clones the parent's prefix, both parent and child contain tool_id; only the
+            # continuing main thread (largest last_seq among complete chains containing tool_id) receives credit.
+            credited_candidates = [
+                index for index, (chain, link) in enumerate(zip(found, links, strict=True))
+                if chain["complete"] and tool_id is not None and tool_id in link
+            ]
+            credited_index = (
+                max(credited_candidates,
+                    key=lambda idx: (found[idx].get("last_seq") or 0, len(found[idx]["messages"])))
+                if credited_candidates else None
+            )
+            if passes and submission and credited_index is None:
                 skip("episode without an attributable scored submission thread")
             for index, chain in enumerate(found):
                 thread_meta = {}
                 thread_passes = passes and chain["complete"]
                 if session["kind"] == "episode":
-                    credited = chain["complete"] and tool_id in links[index]
+                    credited = index == credited_index
                     thread_passes = thread_passes and credited
                     thread_meta = {"credited_tool_call_id": tool_id if credited else None,
                                    "episode_score": meta["score"],
@@ -440,11 +488,21 @@ def _preferences(path: Path, scored: dict[str, list[dict[str, Any]]], main: dict
                 continue
             try:
                 bench = Bench.open(task_spec(task_id))
-                evaluations = {item["session"]: load_predictions(Path(item["predictions"]), bench,
-                                                                 expect=item.get("predictions_digest"))
-                               for item in items}
             except (OSError, KeyError, ValueError):
                 skip("preference task without data or matching predictions")
+                continue
+            evaluations = {}
+            valid_items = []
+            for item in items:
+                try:
+                    evaluations[item["session"]] = load_predictions(
+                        Path(item["predictions"]), bench, expect=item.get("predictions_digest"),
+                    )
+                    valid_items.append(item)
+                except (OSError, KeyError, ValueError, EOFError, zipfile.BadZipFile):
+                    skip("preference episode without matching predictions")
+            items = valid_items
+            if len(items) < 2:
                 continue
             candidates = sorted(itertools.combinations(items, 2), key=lambda pair: -abs(pair[0]["score"]
                                                                                       - pair[1]["score"]))

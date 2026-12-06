@@ -41,6 +41,7 @@ EVENT_KINDS = frozenset({
     "relay_stage_finished",
     "evolver_finished",
     "evolver_note",
+    "evolver_screen",  # compact screen_templates local trial batch recorded for cross-generation trial journal
     "expert_question",
     "candidate_proposed",
     "candidate_rejected",
@@ -48,6 +49,7 @@ EVENT_KINDS = frozenset({
     "candidate_compared",
     "harness_adopted",
     "round_finished",
+    "playbook_updated",  # host-verified incremental ACE experience playbook delta after round commit
     "evolve_finished",
     "evolve_failed",
     "holdout_verified",
@@ -76,6 +78,8 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
         **start.body,
         "rounds": [],
         "notes": [],
+        "screens": [],
+        "playbook_deltas": [],
         "questions": [],
         "incumbent": start.body["seed"]["digest"],
         "adoptions": [],
@@ -109,6 +113,17 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             if target is not None and "template_attribution" not in target:
                 target["template_attribution"] = body
             continue
+        if event.kind == "playbook_updated":
+            entry = {"at": event.at, **body}
+            view["playbook_deltas"].append(entry)
+            target = next(
+                (item for item in reversed(view["rounds"])
+                 if item["generation"] == body.get("generation") and item["finished"]),
+                None,
+            )
+            if target is not None:
+                target["playbook_update"] = entry
+            continue
         if event.kind in ("outage_started", "outage_ended"):
             if event.kind == "outage_started":
                 view["waiting"] = {"since": event.at, **body}
@@ -122,6 +137,10 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             _running(view)
             if body.get("owner"):
                 view["owner"] = body["owner"]
+            if (isinstance(body.get("concurrency"), int)
+                    and not isinstance(body.get("concurrency"), bool)
+                    and body["concurrency"] > 0):
+                view["config"] = {**(view.get("config") or {}), "concurrency": body["concurrency"]}
             continue
         if event.kind == "round_started":
             view.pop("waiting", None)
@@ -135,7 +154,7 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                 pending = None
                 continue
             current = {"generation": body["generation"], "incumbent": body["incumbent"], "started_at": event.at,
-                       "evolver": None, "notes": [], "candidates": {}, "episodes": [], "adopted": None,
+                       "evolver": None, "notes": [], "screens": [], "candidates": {}, "episodes": [], "adopted": None,
                        "finished": False, "guidance": body.get("guidance"),
                        "expert_until": body.get("expert_until"), "relay_stages": []}
             pending = None
@@ -144,6 +163,11 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             view["notes"].append({"at": event.at, **body})
             if current is not None:
                 current["notes"].append({"at": event.at, **body})
+        elif event.kind == "evolver_screen":
+            entry = {"at": event.at, **body}
+            view["screens"].append(entry)
+            if current is not None:
+                current["screens"].append(entry)
         elif event.kind == "expert_question":
             view["questions"].append({"id": f"{event.run_id}#{event.seq}", "at": event.at, **body})
         elif current is None:
@@ -167,8 +191,13 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                 "starting": body.get("starting"),
                 "candidates": list(body.get("candidates") or []),
                 "rejected": list(body.get("rejected") or []),
+                "episodes": [],
+                "ranking": [],
+                "leader": None,
+                "fast_track": False,
                 "finished": False,
             })
+            existing.pop("finished_at", None)
         elif event.kind == "relay_stage_finished":
             stage_num = int(body["stage"])
             existing = next((item for item in current["relay_stages"] if item["stage"] == stage_num), None)
@@ -315,9 +344,53 @@ def _closing(view: dict[str, Any], event: Event) -> None:
         view["stop_reason"] = event.body.get("reason")  # user | shutdown | service_down | None (other failures)
         view.pop("waiting", None)
     elif event.kind == "holdout_verified":
-        view["verification"]["holdout"] = {"at": event.at, **event.body}
+        held = view["verification"].get("holdout")
+        if not (event.body.get("complete") is False and held and held.get("complete") is not False):
+            view["verification"]["holdout"] = {"at": event.at, **event.body}
     elif event.kind == "sealed_verified":
-        view["verification"]["sealed"][event.body["stage"]] = {"at": event.at, **event.body}
+        stage = event.body["stage"]
+        held = view["verification"]["sealed"].get(stage)
+        if not (event.body.get("complete") is False and held and held.get("complete") is not False):
+            view["verification"]["sealed"][stage] = {"at": event.at, **event.body}
+
+
+def round_episodes(round_: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Every episode recorded in one round and its intra-generation relay stages (deduplicated by episode id)."""
+
+    found: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for stage in round_.get("relay_stages") or ():
+        for item in stage.get("episodes") or ():
+            ep = item.get("episode")
+            if ep and ep in seen:
+                continue
+            if ep:
+                seen.add(ep)
+            found.append(item)
+    for item in round_.get("episodes") or ():
+        ep = item.get("episode")
+        if ep and ep in seen:
+            continue
+        if ep:
+            seen.add(ep)
+        found.append(item)
+    return found
+
+
+def all_round_episodes(view: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Every episode recorded in the run's rounds and intra-generation relay stages (deduplicated by episode id)."""
+
+    found: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for round_ in view["rounds"]:
+        for item in round_episodes(round_):
+            ep = item.get("episode")
+            if ep and ep in seen:
+                continue
+            if ep:
+                seen.add(ep)
+            found.append(item)
+    return found
 
 
 def evolver_sessions(view: dict[str, Any]) -> list[dict[str, Any]]:
@@ -329,7 +402,7 @@ def evolver_sessions(view: dict[str, Any]) -> list[dict[str, Any]]:
         relay_evs = round_.get("relay_evolvers") or []
         if relay_evs:
             found.extend(relay_evs)
-            if round_.get("evolver") and round_["evolver"] is not relay_evs[-1]:
+            if round_.get("evolver") and round_["evolver"] != relay_evs[-1]:
                 found.append(round_["evolver"])
         elif round_.get("evolver"):
             found.append(round_["evolver"])
@@ -393,13 +466,22 @@ def verified_gains(view: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def summary(view: dict[str, Any], spent: dict[str, Any] | None = None) -> dict[str, Any]:
-    """A run's listing. ``episodes`` counts the episodes its comparisons used; with ``spent`` (``spending``),
-    ``tokens`` is what the run spent on every attempt and session, ``attempts`` how many episodes it started.
-    Without it, ``tokens`` covers those comparison episodes and the recorded evolver sessions only."""
+    """A run's listing. ``episodes`` counts the agent episodes its comparisons used (``fast_evaluations`` counts
+    deterministic template evaluations); with ``spent`` (``spending``), ``tokens`` is what the run spent on every
+    attempt and session, ``attempts`` how many episodes it started. Without it, ``tokens`` covers those comparison
+    episodes and the recorded evolver sessions only."""
 
     rounds = view["rounds"]
-    episodes = [item for round_ in rounds for item in round_["episodes"]]
+    episodes = all_round_episodes(view)
+    agent_episodes = [item for item in episodes if not item.get("fast_track")]
+    fast_evaluations = [item for item in episodes if item.get("fast_track")]
     sessions = [*episodes, *evolver_sessions(view)]
+    result = view.get("result") or {}
+    timing = {
+        key: result[key]
+        for key in ("seconds", "wall_seconds")
+        if isinstance(result.get(key), (int, float))
+    }
     extra = {} if spent is None else {"tokens": spent["tokens"], "metered_tokens": spent["metered_tokens"],
                                       "attempts": spent["episodes"]["attempts"] + spent["verification"]["attempts"],
                                       "spent": spent}
@@ -409,7 +491,8 @@ def summary(view: dict[str, Any], spent: dict[str, Any] | None = None) -> dict[s
         "suite": view["suite"], "seed": view["seed"], "incumbent": view["incumbent"],
         "generations": view["config"]["generations"],
         "rounds_finished": sum(1 for round_ in rounds if round_["finished"] and round_["generation"] > 0),
-        "adoptions": len(view["adoptions"]), "episodes": len(episodes),
+        "adoptions": len(view["adoptions"]), "episodes": len(agent_episodes),
+        "fast_evaluations": len(fast_evaluations),
         "candidates": sum(len(round_["candidates"]) for round_ in rounds),
         "tokens": sum(item.get("tokens") or 0 for item in sessions),
         "metered_tokens": sum(item.get("metered_tokens") or 0 for item in sessions),
@@ -424,9 +507,10 @@ def summary(view: dict[str, Any], spent: dict[str, Any] | None = None) -> dict[s
         "adoption_gains": [item.get("delta") for item in view["adoptions"]],
         "ended_early": bool(view.get("ended_early")),
         "error": (view.get("error") or "")[:300] or None,
+        **timing,
         **extra,
     }
 
 
-__all__ = ["EVENT_KINDS", "SCORED_STATUSES", "START", "evolver_sessions", "fold", "round_discovery", "round_research",
-           "round_sessions", "spending", "summary"]
+__all__ = ["EVENT_KINDS", "SCORED_STATUSES", "START", "all_round_episodes", "evolver_sessions", "fold",
+           "round_discovery", "round_episodes", "round_research", "round_sessions", "spending", "summary"]

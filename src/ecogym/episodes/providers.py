@@ -27,7 +27,9 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -163,6 +165,7 @@ def _dsh_tools() -> tuple[str, Path]:
 
 
 _CACHE: dict[str, Any] = {}
+_CACHE_LOCK = threading.Lock()
 
 
 def dsh_settings() -> dict[str, Any]:
@@ -174,14 +177,15 @@ def dsh_settings() -> dict[str, Any]:
         stamp = (str(path), stat.st_mtime_ns, stat.st_size)
     except OSError:
         return {"providers": {}, "default": None}
-    if _CACHE.get("stamp") != stamp:
-        node, root = _dsh_tools()
-        done = subprocess.run([node, "-e", READ_SCRIPT, str(root), str(path)], capture_output=True, text=True,
-                              timeout=60, stdin=subprocess.DEVNULL)
-        if done.returncode != 0:
-            raise ModelError(f"cannot read {path}: {done.stderr.strip()[-500:]}")
-        _CACHE.update(stamp=stamp, value=json.loads(done.stdout or "{}"))
-    return _CACHE["value"]
+    with _CACHE_LOCK:
+        if _CACHE.get("stamp") != stamp:
+            node, root = _dsh_tools()
+            done = subprocess.run([node, "-e", READ_SCRIPT, str(root), str(path)], capture_output=True, text=True,
+                                  timeout=60, stdin=subprocess.DEVNULL)
+            if done.returncode != 0:
+                raise ModelError(f"cannot read {path}: {done.stderr.strip()[-500:]}")
+            _CACHE.update(stamp=stamp, value=json.loads(done.stdout or "{}"))
+        return _CACHE["value"]
 
 
 def _route(provider: str, profile: Any) -> Route:
@@ -279,6 +283,32 @@ PROBE_TOOL = {"type": "function", "function": {"name": "echo", "description": "R
                                                               "required": ["word"]}}}
 
 
+DNS_RETRY_SLEEP = 0.25
+
+
+def _is_dns_error(error: BaseException) -> bool:
+    if isinstance(error, socket.gaierror):
+        return True
+    return isinstance(error, urllib.error.URLError) and isinstance(error.reason, socket.gaierror)
+
+
+def _open_with_dns_retry(
+    opener: urllib.request.OpenerDirector,
+    request: urllib.request.Request,
+    *,
+    timeout: float,
+) -> Any:
+    """Open an upstream test request, retrying once on transient resolver ``gaierror`` blips."""
+
+    try:
+        return opener.open(request, timeout=timeout)
+    except (urllib.error.URLError, socket.gaierror) as error:
+        if not _is_dns_error(error):
+            raise
+        time.sleep(DNS_RETRY_SLEEP)
+        return opener.open(request, timeout=timeout)
+
+
 def _message(text: str) -> str:
     try:
         body = json.loads(text)
@@ -305,7 +335,7 @@ def probe(ref: str, *, timeout: float = 20.0) -> str:
     route, model = resolve(ref)
     request, opener = _test_request(route, model)
     try:
-        with opener.open(request, timeout=timeout):
+        with _open_with_dns_retry(opener, request, timeout=timeout):
             pass  # accepted: closing drops the rest of the stream
         return "ok"
     except urllib.error.HTTPError as error:
@@ -314,7 +344,7 @@ def probe(ref: str, *, timeout: float = 20.0) -> str:
             raise ModelError(f"{route.provider}/{model}: the provider refused a test request ({error.code} "
                              f"{detail}); choose another model or check the key's access") from None
         return f"test request answered {error.code}: {detail}"
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
         return f"test request failed: {type(error).__name__}: {error}"
 
 
@@ -375,7 +405,7 @@ def answers(
     try:
         route, model = resolve(ref)
         request, opener = _test_request(route, model, context_chars=context_chars, max_tokens=max_tokens)
-        with opener.open(request, timeout=timeout) as response:
+        with _open_with_dns_retry(opener, request, timeout=timeout) as response:
             lines: list[bytes] = []
             seen, streamed, problem = 0, False, ""
             for raw in response:

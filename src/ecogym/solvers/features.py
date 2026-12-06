@@ -40,7 +40,7 @@ class ExogenousReads:
             values = ctx.exogenous(origins, column, 0)[rows]
             observed = values[np.isfinite(values)]
             coverage = observed.size / values.size if values.size else 0.0
-            if coverage < ctx.task.min_coverage:
+            if observed.size == 0 or coverage < ctx.task.min_coverage:
                 raise SolverError(
                     f"column {column} is observed at {coverage:.3f} of fit origins, below {ctx.task.min_coverage}"
                 )

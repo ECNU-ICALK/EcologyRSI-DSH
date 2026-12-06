@@ -41,11 +41,6 @@ class ComputeGovernor:
             return self._capacity
 
     @property
-    def in_use(self) -> int:
-        with self._cond:
-            return self._in_use
-
-    @property
     def peak(self) -> int:
         with self._cond:
             return self._peak
@@ -57,10 +52,6 @@ class ComputeGovernor:
         with self._cond:
             self._capacity = cap
             self._cond.notify_all()
-
-    def reset_peak(self) -> None:
-        with self._cond:
-            self._peak = self._in_use
 
     @contextmanager
     def slot(self, cancel: threading.Event | None = None) -> Iterator[None]:

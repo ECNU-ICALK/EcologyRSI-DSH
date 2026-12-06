@@ -35,5 +35,5 @@ include = ["ecogym*"]
 "ecogym.domains.greenhouse" = ["*.toml", "*.md", "tasks/*.toml", "suites/*.toml"]
 "ecogym.evolution" = ["*.md"]
 "ecogym.web" = ["*.html", "plugin/package.json", "plugin/cordis.patch.yml", "plugin/README.md", "plugin/lib/*.js"]
-"ecogym.harness" = ["seed/*.toml", "seed/*.md", "seed/skills/*/*.md", "seed/template/*.py", "seed/template/ecotk/*.py",
-                    "seed/memory/*.md"]
+"ecogym.harness" = ["seed/*.toml", "seed/*.md", "seed/hooks/*", "seed/skills/*/*.md", "seed/template/*.py",
+                    "seed/template/ecotk/*.py", "seed/memory/*.md"]

@@ -71,6 +71,9 @@ from .scoring import objective
 MIN_TAIL_DRAWS = 10  # bootstrap draws beyond the quantile that bounds an interval
 VETO_REPLICATES = 2  # replicates each version needs on a task before its regression can block adoption
 PARETO_TIE = 0.0005  # a deterministic task loss this small counts as no loss (``compare_suite(deterministic=True)``)
+PARETO_MIN_DELTA = 0.001  # minimum mean gain for a strict plateau Pareto improvement below min_delta
+PARETO_DELTA_SHARE = 0.2  # plateau Pareto improvement needs at least 20 % of min_delta when interval[0] > 0
+PLATEAU_TASK_TOLERANCE = 0.002  # max single-task dip tolerated when interval[0] > 0 confirms suite-wide gain
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,7 +264,9 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         point_i = float(np.mean([item.score() for item in pair.incumbent]))
         delta = point_c - point_i
         group_gains.setdefault(pair.group or pair.task, []).append(delta)
-        if high < 0.0 and -delta > gates.task_cap:
+        if not (math.isfinite(point_c) and math.isfinite(point_i) and math.isfinite(delta)):
+            passed, reason = False, "nonfinite_score"
+        elif high < 0.0 and -delta > gates.task_cap:
             # one run per side: the interval holds day-block noise only, not the agent's run-to-run spread. A
             # deterministic comparison has no such spread, so its single judgment confirms the loss
             confirmed = deterministic or min(len(pair.candidate), len(pair.incumbent)) >= VETO_REPLICATES
@@ -295,10 +300,19 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     horizons = {horizon: float(np.mean(values)) for horizon, values in sorted(horizon_gains.items())}
     degraded = [str(horizon) for horizon, cap in gates.max_horizon_loss
                 if horizon not in horizons or horizons[horizon] < -cap]
-    if delta <= gates.min_delta:
-        adopted, reason = False, "below_practical_delta"
+    if not (math.isfinite(delta) and math.isfinite(interval[0]) and math.isfinite(interval[1])):
+        adopted, reason = False, "nonfinite_score"
+    elif delta <= gates.min_delta:
+        pareto_floor = max(PARETO_MIN_DELTA, PARETO_DELTA_SHARE * gates.min_delta) if gates.min_delta > 0 else 0.0
+        if (deterministic and not failed and not degraded and interval[0] > 0.0 and delta > pareto_floor
+                and all(math.isfinite(verdict.delta) and verdict.delta >= -PLATEAU_TASK_TOLERANCE
+                        for verdict in verdicts)):
+            adopted, reason = True, "pareto_improvement"
+        else:
+            adopted, reason = False, "below_practical_delta"
     elif interval[0] <= 0.0:
-        if deterministic and not degraded and all(verdict.delta >= -PARETO_TIE for verdict in verdicts):
+        if (deterministic and not failed and not degraded
+                and all(math.isfinite(verdict.delta) and verdict.delta >= -PARETO_TIE for verdict in verdicts)):
             adopted, reason = True, "pareto_improvement"
         else:
             adopted, reason = False, "interval_crosses_zero"

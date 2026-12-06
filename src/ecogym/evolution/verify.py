@@ -497,7 +497,8 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
         for attempt in range(config.retries + 1):
             episode = EpisodeConfig(task=task.id, harness=harness, minutes=config.minutes, tokens=config.tokens,
                                     model=config.model, label=f"{run_id} 留出验证 {label} {task.id}",
-                                    limits=config.limits, local_selection=config.local_selection,
+                                    limits=config.limits, timeouts=config.timeouts,
+                                    local_selection=config.local_selection,
                                     context={"evolution": run_id, "role": HOLDOUT, "version": label,
                                              "exposure": key, "attempt": attempt})
             try:
@@ -835,81 +836,90 @@ def _seal_locked(ledger_path: Path, run_id: str, stage: str, looks: Sequence[Loo
             continue
         key = look_key(bench, look, stage)
         access = SealedAccess(stage, key)
-        with Ledger(ledger_path) as ledger:
-            found = _reused(ledger, _judged(ledger), bench, look, stage)
-            matches = found is None or _matches(ledger, found, look)
-        if not matches:
-            unavailable.append({**cell, "reason": "prior_exposure_differs", "source_run": found["run_id"],
-                                "expected_episodes": list(look.episodes), "judged_episodes": program_episodes(found)})
-            continue
-        if found is not None and found.get("judge_protocol") != JUDGE_PROTOCOL:
-            unavailable.append({**cell, "reason": "prior_judge_protocol_differs", "source_run": found["run_id"],
-                                "judge_protocol": found.get("judge_protocol")})
-            continue
-        recorded_programs = (found.get("programs") or [found]) if found else []
-        judged = {item["episode"]: item for item in recorded_programs if item.get("episode")}
-        remaining = tuple(episode for episode in look.episodes if episode not in judged)
-        if remaining and (look.label, look.task) in reuse_only:
-            continue  # too few programs for the plan (listed as missing_replicates): no new look at the stage
-        if remaining and found is not None and found["run_id"] != run_id:
-            unavailable.append({**cell, "reason": "pending_in_source_run", "source_run": found["run_id"],
-                                "episodes": list(remaining)})
-        elif remaining:
-            scratch = scratch_root() / f"seal-{uuid.uuid4().hex[:12]}"
-            try:
-                programs, problems = _extract(ledger_path, replace(look, episodes=remaining), scratch)
-                missing = [episode for episode in remaining if episode not in {name for name, _ in programs}]
-                if missing:
-                    unavailable.append({**cell, "reason": "program_unavailable",
-                                        "episodes": missing,
-                                        "detail": "; ".join(problems)[:1000]})
-                if programs:
-                    if runtime is None:
-                        runtime = discover_runtime()
-                    with Ledger(ledger_path) as ledger:
-                        if not ledger.claim_exposure(key, task=look.task, stage=stage, method=look.harness,
-                                                     run_id=run_id):
-                            claim = next((item for item in ledger.exposures(task=look.task) if item["key"] == key), {})
-                            if claim.get("run_id") != run_id:
-                                raise PermissionError(f"{look.label} {look.harness[:12]} on {look.task} was claimed "
-                                                      f"for {stage} by {claim.get('run_id')}; complete that run first")
-                        if found is None:
-                            # Freeze the entire look before judging its first program.
-                            _record_look(ledger, run_id, stage, look, key, judged)
-                    for episode, program in programs:
-                        report, evaluation = judge_steady(bench, program, stage, runtime, limits=limits,
-                                                          sealed=access, cancel=cancel, judge=judge_program)
-                        path = store / key / filename(look, look.episodes.index(episode))
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        save_predictions(path, bench, evaluation)
-                        judged[episode] = {"episode": episode, "program_digest": look.program_digests.get(episode),
-                                           "status": report["status"], "score": report["score"],
-                                           "interval": report["interval"], "coverage": report["coverage"],
-                                           "origins": report["origins"], "cells": report["cells"],
-                                           "predictions": str(path), "predictions_digest": file_digest(path),
-                                           **({"rejudged": report["rejudged"]} if "rejudged" in report else {})}
+        with _stage_lock(ecogym_home() / "verifications" / "sealed-exposures" / f"{key}.lock", run_id, stage):
+            with Ledger(ledger_path) as ledger:
+                found = _reused(ledger, _judged(ledger), bench, look, stage)
+                matches = found is None or _matches(ledger, found, look)
+            if not matches:
+                unavailable.append({**cell, "reason": "prior_exposure_differs", "source_run": found["run_id"],
+                                    "expected_episodes": list(look.episodes),
+                                    "judged_episodes": program_episodes(found)})
+                continue
+            if found is not None and found.get("judge_protocol") != JUDGE_PROTOCOL:
+                unavailable.append({**cell, "reason": "prior_judge_protocol_differs", "source_run": found["run_id"],
+                                    "judge_protocol": found.get("judge_protocol")})
+                continue
+            recorded_programs = (found.get("programs") or [found]) if found else []
+            judged = {
+                item["episode"]: item
+                for item in recorded_programs
+                if item.get("episode") and _prediction_intact(item)
+            }
+            remaining = tuple(episode for episode in look.episodes if episode not in judged)
+            if remaining and (look.label, look.task) in reuse_only:
+                continue  # too few programs for the plan (listed as missing_replicates): no new look at the stage
+            if remaining and found is not None and found["run_id"] != run_id:
+                unavailable.append({**cell, "reason": "pending_in_source_run", "source_run": found["run_id"],
+                                    "episodes": list(remaining)})
+            elif remaining:
+                scratch = scratch_root() / f"seal-{uuid.uuid4().hex[:12]}"
+                try:
+                    programs, problems = _extract(ledger_path, replace(look, episodes=remaining), scratch)
+                    missing = [episode for episode in remaining if episode not in {name for name, _ in programs}]
+                    if missing:
+                        unavailable.append({**cell, "reason": "program_unavailable",
+                                            "episodes": missing,
+                                            "detail": "; ".join(problems)[:1000]})
+                    if programs:
+                        if runtime is None:
+                            runtime = discover_runtime()
                         with Ledger(ledger_path) as ledger:
-                            _record_look(ledger, run_id, stage, look, key, judged)
-            finally:
-                shutil.rmtree(scratch, ignore_errors=True)
-        if not judged:
-            continue
-        if remaining:
-            result = _look_result(look, key, judged)
-        else:
-            result = {name: value for name, value in found.items()
-                      if name not in ("stage", "version", "harness", "task", "run_id")}
-            result["reused"] = True
-            result["source_run"] = found["run_id"]
-            result["judged_as"] = found.get("version")
-            result["conditions"] = look.conditions
-        results[look.label][look.task] = result
-        if set(judged) == set(look.episodes):
-            try:
-                evaluations.setdefault(look.label, {})[look.task] = _evaluations(
-                    result, bench, bench.stage(stage, sealed=access))
-            except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
-                unavailable.append({**cell, "reason": "predictions_unavailable"})
+                            if not ledger.claim_exposure(key, task=look.task, stage=stage, method=look.harness,
+                                                         run_id=run_id):
+                                claim = next((item for item in ledger.exposures(task=look.task)
+                                              if item["key"] == key), {})
+                                if claim.get("run_id") != run_id:
+                                    raise PermissionError(
+                                        f"{look.label} {look.harness[:12]} on {look.task} was claimed "
+                                        f"for {stage} by {claim.get('run_id')}; complete that run first"
+                                    )
+                            if found is None:
+                                # Freeze the entire look before judging its first program.
+                                _record_look(ledger, run_id, stage, look, key, judged)
+                        for episode, program in programs:
+                            report, evaluation = judge_steady(bench, program, stage, runtime, limits=limits,
+                                                              sealed=access, cancel=cancel, judge=judge_program)
+                            path = store / key / filename(look, look.episodes.index(episode))
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            save_predictions(path, bench, evaluation)
+                            judged[episode] = {"episode": episode, "program_digest": look.program_digests.get(episode),
+                                               "status": report["status"], "score": report["score"],
+                                               "interval": report["interval"], "coverage": report["coverage"],
+                                               "origins": report["origins"], "cells": report["cells"],
+                                               "predictions": str(path), "predictions_digest": file_digest(path),
+                                               **({"rejudged": report["rejudged"]} if "rejudged" in report else {})}
+                            with Ledger(ledger_path) as ledger:
+                                _record_look(ledger, run_id, stage, look, key, judged)
+                finally:
+                    shutil.rmtree(scratch, ignore_errors=True)
+            if not judged:
+                continue
+            if remaining:
+                result = _look_result(look, key, judged)
+            else:
+                result = {name: value for name, value in found.items()
+                          if name not in ("stage", "version", "harness", "task", "run_id")}
+                result["reused"] = True
+                result["source_run"] = found["run_id"]
+                result["judged_as"] = found.get("version")
+                result["conditions"] = look.conditions
+            results[look.label][look.task] = result
+            if set(judged) == set(look.episodes):
+                try:
+                    evaluations.setdefault(look.label, {})[look.task] = _evaluations(
+                        result, bench, bench.stage(stage, sealed=access))
+                except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
+                    unavailable.append({**cell, "reason": "predictions_unavailable"})
     return results, evaluations, unavailable
 
 
@@ -940,10 +950,21 @@ ADOPTION_STAGE = "validation"  # final_test stays untouched until the run's own 
 
 
 def unchecked(view: dict[str, Any]) -> list[int]:
-    """The generations whose adoption has no complete check."""
+    """The generations whose adoption has no settled check.
 
-    done = {item.get("generation") for item in view.get("adoption_checks", [])
-            if not item.get("error") and item.get("complete") is not False}
+    A check whose only missing items are ``no_program`` (e.g. a fast-track adoption round that never ran
+    agent episodes) cannot become complete on retry, so it is treated as settled once recorded.
+    """
+
+    done = {
+        item.get("generation")
+        for item in view.get("adoption_checks", [])
+        if not item.get("error")
+        and (
+            item.get("complete") is not False
+            or (item.get("missing") and all(m.get("reason") == "no_program" for m in item["missing"]))
+        )
+    }
     return [item["generation"] for item in view["adoptions"] if item["generation"] not in done]
 
 
@@ -1043,8 +1064,13 @@ def check_adoptions(ledger_path: Path, run_id: str, *, generations: list[int] | 
             raise
         except Exception as error:  # recorded, and tried again by the next check of this run
             body["error"] = f"{type(error).__name__}: {error}"[:1000]
-        with Ledger(ledger_path) as ledger:
-            ledger.append(run_id, "adoption_checked", body)
+        prior_check = next(
+            (item for item in reversed(view.get("adoption_checks", [])) if item.get("generation") == generation),
+            None,
+        )
+        if prior_check != body:
+            with Ledger(ledger_path) as ledger:
+                ledger.append(run_id, "adoption_checked", body)
         bodies.append(body)
     return bodies
 

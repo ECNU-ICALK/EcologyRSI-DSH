@@ -101,11 +101,11 @@ def guidance(ledger: Ledger, tasks: TaskSpec | Sequence[TaskSpec] | None, *,
         if not replies:
             continue
         asked_on = item["task_id"]
-        if targets is not None and asked_on is not None:  # None: an evolver asked, the answer is general
+        if asked_on is not None:  # None: an evolver asked, the answer is general
             if item["role"] == "holdout":
-                if asked_on not in {task.id for task in targets}:
+                if targets is None or asked_on not in {task.id for task in targets}:
                     continue
-            elif _dataset(asked_on, datasets) not in {task.dataset for task in targets}:
+            elif targets is not None and _dataset(asked_on, datasets) not in {task.dataset for task in targets}:
                 continue
         for reply in replies:
             entries.append({"kind": "answer", "question": item["question"], "text": reply["text"], "at": reply["at"]})

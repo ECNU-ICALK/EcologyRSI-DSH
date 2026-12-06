@@ -20,6 +20,7 @@ import numpy as np
 
 from ..evaluation.harness import Bench
 from ..kernel import clock
+from ..kernel.canonical import finite_float
 from .judge import Limits, episode_of, iso, predictor_spec, reference_scores, visible_columns
 
 SCORED_STAGE = "model_selection"
@@ -105,10 +106,24 @@ def data_profile(
             f"| `{name}` | {role} | {rate:.0%} | {float(np.mean(finite)):.3g} | "
             f"{float(np.std(finite)):.3g} | {p5:.3g} / {p50:.3g} / {p95:.3g} | {ac1_s} | {acs_s} |"
         )
+    cum_cols = [
+        name for name in columns
+        if name not in task.target_names and (name.startswith("cumulative_") or name.startswith("cum_"))
+    ]
+    if cum_cols:
+        joined = "、".join(f"`{name}`" for name in cum_cols)
+        lines += [
+            "",
+            f"> **累计量漂移警示**：非目标列 {joined} 为单调递增累计量，在本地检验期与隐藏期之间存在系统性量级漂移；"
+            "直接将原始累计值放入回归或树特征极易在隐藏期失真，如需使用请先做步间或日内差分。",
+        ]
     if start_report and start_report.get("cells"):
-        cells = [cell for cell in start_report["cells"] if isinstance(cell.get("skill"), (int, float))]
-        score = start_report.get("score")
-        score_s = f"{float(score):+.4f}" if isinstance(score, (int, float)) else "–"
+        cells = [
+            cell for cell in start_report["cells"]
+            if finite_float(cell.get("skill")) is not None
+        ]
+        score = finite_float(start_report.get("score"))
+        score_s = f"{score:+.4f}" if score is not None else "–"
         lines += [
             "",
             f"## 起始模板本地检验短板与全格明细（总分 {score_s}，状态 `{start_report.get('status')}`）",
@@ -135,9 +150,13 @@ def data_profile(
                 "|---|---:|---:|---:|---:|",
             ]
             for cell in ordered_cells:
+                rmse = finite_float(cell.get("rmse"))
+                base_rmse = finite_float(cell.get("baseline_rmse"))
+                rmse_s = f"{rmse:.4g}" if rmse is not None else "–"
+                base_s = f"{base_rmse:.4g}" if base_rmse is not None else "–"
                 lines.append(
                     f"| `{cell['cell']}` | `{float(cell['skill']):+.4f}` | "
-                    f"{float(cell.get('rmse', 0)):.4g} | {float(cell.get('baseline_rmse', 0)):.4g} | "
+                    f"{rmse_s} | {base_s} | "
                     f"{cell.get('n', '–')} |"
                 )
     return "\n".join(lines) + "\n"
@@ -191,26 +210,30 @@ def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
     if start_report is not None:
         cells_map = {
             str(cell["cell"]): {
-                "skill": round(float(cell["skill"]), 4),
-                "rmse": round(float(cell.get("rmse", 0.0)), 6),
-                "baseline_rmse": round(float(cell.get("baseline_rmse", 0.0)), 6),
+                "skill": finite_float(cell.get("skill"), 4),
+                "rmse": finite_float(cell.get("rmse"), 6),
+                "baseline_rmse": finite_float(cell.get("baseline_rmse"), 6),
                 "n": int(cell.get("n", 0)),
             }
             for cell in (start_report.get("cells") or ())
-            if isinstance(cell.get("skill"), (int, float))
+            if finite_float(cell.get("skill")) is not None
         }
+        raw_interval = start_report.get("interval") or []
+        clean_interval = [finite_float(v, 4) for v in raw_interval]
+        valid_interval = len(clean_interval) == 2 and all(v is not None for v in clean_interval)
         start_eval = {
             "status": start_report.get("status"),
-            "score": round(float(start_report["score"]), 4)
-            if isinstance(start_report.get("score"), (int, float)) else None,
-            "interval": [round(float(v), 4) for v in (start_report.get("interval") or [])],
-            "coverage": round(float(start_report.get("coverage", 0.0)), 3),
-            "fit_seconds": start_report.get("fit_seconds"),
-            "seconds": start_report.get("seconds"),
+            "score": finite_float(start_report.get("score"), 4),
+            "interval": clean_interval if valid_interval else [],
+            "coverage": finite_float(start_report.get("coverage", 0.0), 3),
+            "fit_seconds": finite_float(start_report.get("fit_seconds"), 3),
+            "seconds": finite_float(start_report.get("seconds"), 3),
             "cells": cells_map,
         }
-        (data_dir / "start_eval.json").write_text(json.dumps(start_eval, ensure_ascii=False, indent=2),
-                                                  encoding="utf-8")
+        (data_dir / "start_eval.json").write_text(
+            json.dumps(start_eval, ensure_ascii=False, indent=2, allow_nan=False),
+            encoding="utf-8",
+        )
     return {"rows": int(keep.sum()), "columns": list(columns), "boundaries": bounds, "expert": bool(expert.strip())}
 
 
@@ -330,8 +353,9 @@ def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: 
 
 ## 预算
 
-{minutes:.0f} 分钟，截止约 {ends}（机器休眠的时间不计，**剩余时间一律以工具返回的 `minutes_left` 为准，勿凭步数或钟点估算**）；
+{minutes:.0f} 分钟，截止约 {ends}（机器休眠与上游服务卡顿/排队会自动顺延补偿，**剩余时间一律以工具返回的 `minutes_left` 为准，勿凭步数或钟点估算**）；
 最多 {tokens:,} 个计费 token（命中缓存的输入 token 按 1/10 计）。
+- 若起始模板为朴素/弱基线（本地分近 0）：在前 1/3 时间内优先写出第一版干净有效模型并调用 `evaluate_local`（`walk_forward/1` 已含更早拟合折因果前滚校验）+ `submit` 锁定保底里程碑，避免长时间重复探索或自建慢速回测导致超时归零。
 - 快模型（每步仅数秒）：剩 4 分钟以上且仍有结构性思路时勿提前收尾，`evaluate_local` 实际耗时见返回中的 `seconds`。
 - 慢模型（每步可能 30–60 秒）：启动大网格前先看 `minutes_left`；剩 ≤25% 时间时停止新探索，确认最优通过版本已提交、用 `note` 记录关键数字并写出最终回复，避免超时丢失报告。
 到截止时间时，进程会被终止，{rule}。

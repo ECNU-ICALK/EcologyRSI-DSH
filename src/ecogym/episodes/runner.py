@@ -39,11 +39,14 @@ episode's id (``episode``).
 from __future__ import annotations
 
 import contextlib
+import math
+import re
 import shutil
 import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -57,6 +60,7 @@ from ..kernel.ledger import Ledger
 from ..task.spec import task_spec
 from . import expert
 from .agent import AgentSpec, Cancelled, Session, make_gateway, run_agent
+from .gateway import STALL_COMPENSATION_SHARE, GatewayTimeouts
 from .judge import (
     JUDGE_PROTOCOL,
     Limits,
@@ -91,11 +95,97 @@ PROMPT = ("请先阅读当前目录下的 TASK.md、AGENTS.md 和 data/profile.m
           "通过替换门槛时立即调用 submit 锁定里程碑。")
 PREDICTIONS = "scored.npz"
 CONTINUE_SHARE = 0.25  # an agent that ends with more than this share of its time left gets a follow-up session
+CONTINUE_MIN_SECONDS_WITH_SUB = 240.0  # avoid launching a rushed continuation (<4 min) once a passing sub is locked
 MAX_CONTINUATIONS = 3
 STALL_SHARE = 0.5  # an episode whose agent waited on failed model calls for more of its time is infra_failed
+ZERO_PROGRESS_STALL_SHARE = 0.15  # timeout with zero local evals/submissions after provider stalls is infra_failed
+WEAK_START_THRESHOLD = 0.05  # starting template local score below this is treated as a naive/weak baseline
+STRONG_START_KEEP_SCORE = 0.08  # strong starting template score above which deliberate keep-start ends cleanly
+STRONG_START_KEEP_MIN_REPLY_CHARS = 120  # require a substantive report explaining why alternatives were rejected
+STRONG_START_KEEP_ELAPSED_SHARE = 0.45  # fallback work threshold if agent did not log a note or local eval
+_KEEP_START_RE = re.compile(
+    r"(?:保留起始模板|保留原始模板|保持起始模板|沿用起始模板|沿用原模板|继续使用起始模板"
+    r"|回退(?:到|至)?起始模板|scored_now\s*=\s*['\"]?start['\"]?"
+    r"|keep(?:ing)?\s+(?:the\s+)?start(?:ing)?\s+template"
+    r"|retain(?:ing)?\s+(?:the\s+)?start(?:ing)?\s+template)",
+    re.IGNORECASE,
+)
 
 
-def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float):
+def _deliberate_strong_template_keep(
+    tools: EpisodeTools,
+    reply: str,
+    *,
+    left: float,
+    minutes: float,
+) -> bool:
+    """Whether the agent rationally chose to keep an already-strong starting template after real investigation.
+
+    Prevents forcing a follow-up continuation (which tends to push strong-template episodes into overfitting or
+    hitting the wall-clock timeout) while still nudging premature stops on naive baselines or lazy exits.
+    """
+
+    start = getattr(tools, "start", None)
+    if not isinstance(start, dict) or not start.get("healthy"):
+        return False
+    score = (start.get("local") or {}).get("score")
+    if not isinstance(score, (int, float)) or not math.isfinite(float(score)) or float(score) < STRONG_START_KEEP_SCORE:
+        return False
+    text = (reply or "").strip()
+    if len(text) < STRONG_START_KEEP_MIN_REPLY_CHARS or not _KEEP_START_RE.search(text):
+        return False
+    has_eval = int(getattr(tools, "evaluations", 0) or 0) > 0
+    has_notes = len(getattr(tools, "notes", ()) or ()) > 0
+    elapsed = max(0.0, float(minutes) * 60.0 - float(left))
+    spent_meaningful_time = minutes > 0 and elapsed >= STRONG_START_KEEP_ELAPSED_SHARE * float(minutes) * 60.0
+    return bool(has_eval or has_notes or spent_meaningful_time)
+
+
+def _episode_prompt(start: dict[str, Any] | None) -> str:
+    """Initial prompt; adds fast-milestone guidance when starting from a naive/weak baseline."""
+
+    weak_start = (
+        start is None
+        or not start.get("healthy")
+        or float((start.get("local") or {}).get("score") or 0.0) < WEAK_START_THRESHOLD
+    )
+    if not weak_start:
+        return PROMPT
+    return (
+        PROMPT
+        + " 当前起始模板为朴素/弱基线，请勿把大量时间花在重复探索或自建慢速全量回测上："
+        "在前 1/3 时间内先实现第一版干净有效模型并直接用 evaluate_local（walk_forward/1 已含更早拟合折前滚校验）确认，"
+        "通过后立刻 submit 锁定保底里程碑，再基于该里程碑逐步迭代。"
+    )
+
+
+def _provider_starved(session: Session, tools: EpisodeTools, budget: float) -> str | None:
+    """Return a stall diagnostic when uncompensated provider stalls or queueing invalidated an episode."""
+
+    extended = max(0.0, float(getattr(session, "extended_seconds", 0.0) or 0.0))
+    lost = max(session.stalled_seconds, float(getattr(session, "lost_seconds", 0.0) or 0.0))
+    uncompensated = max(0.0, lost - extended)
+    if uncompensated > STALL_SHARE * budget:
+        comp_note = f" ({extended:.0f}s compensated)" if extended > 0 else ""
+        if lost > session.stalled_seconds + 0.5:
+            queued = float(getattr(session, "queued_seconds", 0.0) or 0.0)
+            return (f"provider stalls and upstream queueing kept the agent from working for "
+                    f"{lost:.0f} of its {budget:.0f} seconds "
+                    f"(stalled {session.stalled_seconds:.0f}s, queued {queued:.0f}s{comp_note})")
+        return (f"failed model calls kept the agent from working for "
+                f"{session.stalled_seconds:.0f} of its {budget:.0f} seconds{comp_note}")
+    if (session.status == "timeout" and tools.evaluations == 0 and len(tools.submissions) == 0
+            and uncompensated >= ZERO_PROGRESS_STALL_SHARE * budget):
+        if lost > session.stalled_seconds + 0.5:
+            return (f"provider stalls and upstream queueing ({lost:.0f} of {budget:.0f} seconds) "
+                    "starved the episode to timeout before any local evaluation or submission")
+        return (f"provider stalls ({session.stalled_seconds:.0f} of {budget:.0f} seconds) "
+                "starved the episode to timeout before any local evaluation or submission")
+    return None
+
+
+def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
+               deadline_fn: Callable[[], float | None] | None = None):
     """Prompts for follow-up sessions: agents tend to stop early, so the rest of the time would go unused.
 
     A follow-up is a fresh DSH session in the same workspace: it sees the files, the submissions (task_info)
@@ -108,19 +198,40 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float):
     last_best: list[float | None] = [None]  # best local score at previous continuation (diminishing-returns guard)
 
     def ask(n: int, reply: str) -> str | None:
-        left = deadline - clock.now()
+        current_dl = float(dl) if (deadline_fn is not None and (dl := deadline_fn()) is not None) else deadline
+        left = current_dl - clock.now()
         fresh = getattr(tools, "fresh_evaluations", tools.evaluations)
         work = fresh + len(tools.submissions)
         if n > MAX_CONTINUATIONS or left < CONTINUE_SHARE * minutes * 60 or work == started_at[0]:
             return None
         best = tools.best_local()
-        best_score = float(best["local"]["score"]) if best else None
-        # From continuation 2 onward, stop if a passing submission exists and the prior continuation made no gain.
-        if (n >= 2 and tools.final() is not None and last_best[0] is not None
-                and (best_score is None or best_score <= last_best[0] + 1e-6)):
+        final_sub = tools.final()
+        if final_sub is not None and left < CONTINUE_MIN_SECONDS_WITH_SUB:
+            return None
+        if final_sub is None and _deliberate_strong_template_keep(tools, reply, left=left, minutes=minutes):
+            return None
+
+        def _entry_score(item: dict[str, Any] | None) -> float | None:
+            if not isinstance(item, dict):
+                return None
+            sel = item.get("local_selection") or {}
+            if isinstance(sel.get("walk_forward_score"), (int, float)):
+                return float(sel["walk_forward_score"])
+            loc = item.get("local") or {}
+            if isinstance(loc.get("score"), (int, float)):
+                return float(loc["score"])
+            return None
+
+        tracked_score = _entry_score(final_sub)
+        if tracked_score is None:
+            tracked_score = _entry_score(best)
+        # From continuation 2 onward, stop if a passing submission exists and the prior continuation made no gain
+        # on the selected scoring submission (not rejected single-window overfits).
+        if (n >= 2 and final_sub is not None and last_best[0] is not None
+                and (tracked_score is None or tracked_score <= last_best[0] + 1e-6)):
             return None
         started_at[0] = work
-        last_best[0] = best_score
+        last_best[0] = tracked_score
         state = (f"现在评分用{tools.scored_text()}；已接受的提交里本地最好 {best['local']['score']:+.4f}。"
                  if best else f"还没有被接受的提交，现在评分用{tools.scored_text()}。")
         unique_digests = getattr(tools, "_unique_eval_digests", None)
@@ -151,12 +262,13 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float):
 class EpisodeConfig:
     task: str
     harness: str = "seed"
-    minutes: float = 30.0
-    tokens: int = 4_000_000  # cost-weighted, see ecogym.episodes.gateway
+    minutes: float = 45.0
+    tokens: int = 5_000_000  # cost-weighted, see ecogym.episodes.gateway
     model: str | None = None  # pin the model; None uses the harness's choice
     label: str = ""
     keep: bool = False
     limits: Limits = field(default_factory=Limits)
+    timeouts: GatewayTimeouts = field(default_factory=GatewayTimeouts)
     context: dict[str, Any] = field(default_factory=dict)  # who ran it: evolution run, round, role, candidate
     expert_until: int | None = None  # expert guidance recorded up to this ledger sequence number (None: all)
     local_selection: str = DEFAULT_LOCAL_SELECTION
@@ -229,43 +341,56 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
     agent = AgentSpec.of(harness.agent, config.model)
     trajectory = ecogym_home() / "trajectories" / root.name
     started = time.time()
-    deadline = clock.now() + config.minutes * 60  # awake time: a sleeping machine spends none of the budget
+    base_budget = config.minutes * 60
+    timeouts = config.timeouts
+    deadline = clock.now() + base_budget  # awake time: a sleeping machine spends none of the budget
     gateway = make_gateway(trajectory, tokens=config.tokens, deadline=deadline,
                            model=agent.model)  # fails (unknown route, missing key) before anything is created
+    timeouts.apply(gateway, base_budget=base_budget, share=STALL_COMPENSATION_SHARE)
+    gateway.tool_call_timeout_ms = max(
+        2_400_000, int(config.limits.total_seconds * 1500), int(timeouts.stream_call_timeout * 1500)
+    )
     for path in (root / "work" / "data", trajectory):
         path.mkdir(parents=True, exist_ok=True)
     events = Events(ledger_path, episode_id)
     harness.install(root)
     start = starting_program(bench, root, runtime, config.limits, programs=programs, cache=start_cache)
-    deadline = clock.now() + config.minutes * 60  # the clock starts after the starting program was judged
-    gateway.deadline = deadline
     with Ledger(ledger_path) as ledger:
         advice = expert.guidance(ledger, bench.task, until=config.expert_until)
     visible = export_visible(
         bench, root / "work" / "data", expert=expert.render(advice) if advice else "",
         start_report=start["report"] if start else None,
     )
+    deadline = clock.now() + base_budget  # the clock starts after starting program & visible data export finish
+    gateway.deadline = deadline
     (root / "work" / "TASK.md").write_text(task_brief(bench, visible["boundaries"], minutes=config.minutes,
                                                       tokens=config.tokens, deadline=deadline, limits=config.limits,
                                                       selection_policy=config.local_selection,
                                                       start_local=start["local"]["score"] if start else None),
                                            encoding="utf-8")
     (root / "work" / "notes").mkdir(exist_ok=True)
+    deadline_fn = getattr(gateway, "effective_deadline", None)
     tools = EpisodeTools(bench=bench, root=root, runtime=runtime, limits=config.limits, deadline=deadline,
                          usage=gateway.usage, event=events, start=start, programs=programs,
                          selection_policy=config.local_selection, start_cache=start_cache,
-                         budget_minutes=config.minutes)
+                         budget_minutes=config.minutes, deadline_fn=deadline_fn,
+                         grace_seconds=timeouts.wrap_up_grace)
 
     logged = []
 
     def started_event(facts: dict[str, Any]) -> None:
+        nonlocal deadline
+        # Refresh deadline right before DSH launches so shims/dsh_version/setup never eat the agent's budget.
+        deadline = clock.now() + base_budget
+        gateway.deadline = deadline
+        tools.deadline = deadline
         logged.append(True)
         events("episode_started", {
             "task_id": bench.task.id, "label": config.label, "bench": bench.identity, "ecogym": __version__,
             "judge_protocol": JUDGE_PROTOCOL,
             "harness": {"digest": harness.digest, "name": harness.name, "parent": harness.parent},
             "model": agent.model, "agent": asdict(agent), "minutes": config.minutes, "tokens": config.tokens,
-            "limits": asdict(config.limits), "context": config.context, "root": str(root),
+            "limits": asdict(config.limits), "timeouts": asdict(timeouts), "context": config.context, "root": str(root),
             "dsh": facts["dsh"], "sandbox": digest(facts["profile"].replace(str(root), "<episode>")
                                                    .replace(str(trajectory.resolve()), "<trajectory>")
                                                    .replace(str(trajectory), "<trajectory>")),
@@ -277,25 +402,69 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
 
     final = None
     selection_error = None
+    pending_workspace: tuple[str, Path] | None = None
 
     def close_tools() -> None:
-        nonlocal final, selection_error
+        nonlocal final, selection_error, pending_workspace
         tools.close()
         # Select (including the Auto-Ratchet safety net for any ended session with no accepted submission:
         # 5 finished sessions in 0.4-0.5 passed locally by +0.03 to +0.24 from the naive template and were
         # otherwise scored as 0.000) and, for an automatic fallback, snapshot before the archive is written.
         try:
             final = _final_program(tools, root, programs, allow_ratchet=True)
+            if tools.final() is None:
+                ws_dir = programs / "timeout-workspace" / "program"
+                ws_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    ws_digest = snapshot(root / "work" / "submission", ws_dir)
+                except ToolError:
+                    ws_digest = ""
+                if ws_digest and not tools.has_evaluated_digest(ws_digest):
+                    pending_workspace = (ws_digest, ws_dir)
         except Exception as error:
             selection_error = error
 
     try:
-        session = run_agent(root=root, prompt=PROMPT, agent=agent, tools=tools.catalog(), gateway=gateway,
-                            deadline=deadline, trajectory=trajectory, runtime=runtime, on_start=started_event,
-                            cancel=cancel, follow_up=_follow_up(tools, deadline=deadline, minutes=config.minutes),
+        session = run_agent(root=root, prompt=_episode_prompt(start), agent=agent, tools=tools.catalog(),
+                            gateway=gateway, deadline=deadline, trajectory=trajectory, runtime=runtime,
+                            on_start=started_event, cancel=cancel,
+                            follow_up=_follow_up(tools, deadline=deadline, minutes=config.minutes,
+                                                 deadline_fn=deadline_fn),
                             on_close=close_tools, programs=programs)
         if selection_error is not None:
             raise selection_error
+        status = session.status
+        budget = base_budget
+        stalled_note = _provider_starved(session, tools, budget) if status != "infra_failed" else None
+        if stalled_note is not None:
+            status = "infra_failed"  # the provider, not the harness: stalls invalidated this episode
+        if status == "infra_failed":
+            # Do not burn hidden-stage judge CPU slots on provider-stalled episodes that loop.py will discard.
+            finished = {
+                **session.to_dict(), "status": status, "local_evaluations": tools.evaluations,
+                "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
+                "score": None, "local_check": LOCAL_STAGE,
+                "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
+            }
+            if stalled_note is not None:
+                finished["stalled"] = stalled_note
+            events("episode_finished", finished)
+            return {"episode": episode_id, **finished, "scored": {}, "predictions": None}
+        if status == "timeout" and tools.final() is None and pending_workspace is not None:
+            ws_digest, ws_dir = pending_workspace
+            try:
+                ws_cand = tools.evaluate_ratchet_snapshot(ws_dir, ws_digest, cancel=cancel)
+            except Cancelled:
+                raise
+            except Exception:
+                ws_cand = None
+            if ws_cand is not None and (
+                final is None
+                or final.get("start")
+                or final.get("auto")
+                or tools._rank_key(ws_cand) > tools._rank_key(final)
+            ):
+                final = ws_cand
         if final is not None:
             if not session.trajectory["files"].get("workspace.tar.gz"):
                 raise RuntimeError("the selected program could not be archived")
@@ -330,24 +499,19 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
     scored.update({"n": final.get("n") if final else None, "digest": final["digest"] if final else None,
                    "auto": bool(final.get("auto")) if final else False,
                    "auto_ratchet": bool(final.get("auto_ratchet")) if final else False,
+                   "auto_workspace_ratchet": bool(final.get("auto_workspace_ratchet")) if final else False,
                    "start": bool(final.get("start")) if final else False, "predictions": PREDICTIONS,
                    "predictions_digest": file_digest(stored)})
     events("episode_scored", scored)
-    status = session.status
-    budget = config.minutes * 60
-    if status != "infra_failed" and session.stalled_seconds > STALL_SHARE * budget:
-        status = "infra_failed"  # the provider, not the harness: most of the time went to waiting on it
     finished = {
-        **session.to_dict(), "status": status, "local_evaluations": tools.evaluations,
+        **session.to_dict(), "status": session.status, "local_evaluations": tools.evaluations,
         "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
         "score": scored["score"], "local_check": LOCAL_STAGE,
         "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
     }
-    if status != session.status:
-        finished["stalled"] = (f"failed model calls kept the agent from working for {session.stalled_seconds:.0f} "
-                               f"of its {budget:.0f} seconds")
     events("episode_finished", finished)
     return {"episode": episode_id, **finished, "scored": scored, "predictions": str(trajectory / PREDICTIONS)}
 
 
-__all__ = ["EVENT_KINDS", "PREDICTIONS", "PROMPT", "EpisodeConfig", "Events", "run_episode"]
+__all__ = ["EVENT_KINDS", "PREDICTIONS", "PROMPT", "STALL_SHARE", "ZERO_PROGRESS_STALL_SHARE",
+           "EpisodeConfig", "Events", "_provider_starved", "run_episode"]

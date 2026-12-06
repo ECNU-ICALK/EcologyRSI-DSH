@@ -254,7 +254,8 @@ class LatestVersionTests(unittest.TestCase):
         versions = {name: SimpleNamespace(digest=name, name=name, summary="", agent=SimpleNamespace(model="m"))
                     for name in ("dA", "seed-digest")}
         versions["seed"] = versions["seed-digest"]
-        for config, start in (({}, "dA"), ({"method_research": "internal"}, "seed-digest")):
+        for config, start in (({"harness": "latest"}, "dA"),
+                              ({"harness": "latest", "method_research": "internal"}, "seed-digest")):
             with (patch("ecogym.evolution.loop.suite_spec", return_value=suite),
                   patch("ecogym.evolution.loop.resolve", side_effect=versions.__getitem__),
                   patch("ecogym.evolution.loop.behavior_digest", side_effect=lambda harness: harness.digest),
@@ -265,6 +266,17 @@ class LatestVersionTests(unittest.TestCase):
             self.assertEqual(seed["digest"], start)
             self.assertEqual(seed["requested"], "latest")
             self.assertEqual(seed["from_run"], "evo:a" if start == "dA" else None)
+
+        # Default config starts independently from built-in seed without inheriting evo:a.
+        with (patch("ecogym.evolution.loop.suite_spec", return_value=suite),
+              patch("ecogym.evolution.loop.resolve", side_effect=versions.__getitem__),
+              patch("ecogym.evolution.loop.behavior_digest", side_effect=lambda harness: harness.digest),
+              patch("ecogym.evolution.loop.providers")):
+            evo_default = Evolution(EvolveConfig(suite="s"), self.ledger_path)
+            default_run = evo_default.start()
+        default_seed = evo_default.view(default_run)["seed"]
+        self.assertEqual(default_seed["digest"], "seed-digest")
+        self.assertNotIn("from_run", default_seed)
 
 
 if __name__ == "__main__":

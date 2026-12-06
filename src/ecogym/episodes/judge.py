@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import queue
 import shutil
@@ -72,10 +73,26 @@ _PRE_STAGE_LOCK = threading.Lock()
 
 @dataclass(frozen=True, slots=True)
 class Limits:
-    fit_seconds: float = 300.0
-    forecast_seconds: float = 30.0  # one forecast
-    total_seconds: float = 900.0  # fit plus the whole stream
+    fit_seconds: float = 600.0
+    forecast_seconds: float = 60.0  # one forecast
+    total_seconds: float = 1800.0  # fit plus the whole stream
     max_error_share: float = 0.2
+
+    def __post_init__(self) -> None:
+        for name, val in (
+            ("fit_seconds", self.fit_seconds),
+            ("forecast_seconds", self.forecast_seconds),
+            ("total_seconds", self.total_seconds),
+        ):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+                raise ValueError(f"{name} must be a positive finite number of seconds")
+        if (
+            isinstance(self.max_error_share, bool)
+            or not isinstance(self.max_error_share, (int, float))
+            or not math.isfinite(self.max_error_share)
+            or not (0.0 <= self.max_error_share <= 1.0)
+        ):
+            raise ValueError("max_error_share must lie in [0, 1]")
 
 
 @dataclass(frozen=True, slots=True, eq=False)
