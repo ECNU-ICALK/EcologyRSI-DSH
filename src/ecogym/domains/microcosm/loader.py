@@ -49,9 +49,8 @@ LIGHT_COLOR_FLAGS: dict[str, tuple[float, float, float, float]] = {
     "红+蓝": (0.0, 0.0, 0.0, 1.0),
 }
 
-# Deterministic community sequence balancing species presence and richness strata (1, 2, 4, 5)
-# in every contiguous slice so fit, local check, model selection, validation, and final test
-# all observe every species across monocultures and polycultures.
+# Deterministic community sequence balancing 5-species presence and richness strata (1, 2, 4, 5)
+# in Block 1 across the 5/3/6/4/3 stage slots (10/6/12/8/6 complete wells).
 BALANCED_COMMUNITIES: tuple[int, ...] = (
     1, 12, 13, 18, 10,
     21, 4, 9,
@@ -60,10 +59,27 @@ BALANCED_COMMUNITIES: tuple[int, ...] = (
     3, 15, 20,
 )
 
+# Deterministic community sequence for 4-species Block 2 (S3 excluded -> 20 active communities:
+# 8 monocultures, 6 pairs, 4 triples, 2 quads; overall mean richness = 2.00, 10 occurrences per species).
+# Balanced purely from initial_community.csv across the 5/4/4/4/3 stage slots (10/8/8/8/6 complete wells):
+#   - calibration_fit (5): (17, 4, 12, 1, 18) -> richness {1, 2, 3, 4} (internal pre-split sees all 4 species)
+#   - calibration_uq  (4): (5, 6, 8, 20)      -> richness {1, 2, 3}, exact 50% presence for all 4 species
+#   - model_selection (4): (7, 14, 11, 21)    -> richness {1, 2, 4}, exact 50% presence for all 4 species
+#   - validation      (4): (2, 13, 9, 16)     -> richness {1, 2, 3}, all 4 species represented
+#   - final_test      (3): (10, 15, 19)       -> richness {1, 2, 3}, all 4 species represented
+BALANCED_COMMUNITIES_B2: tuple[int, ...] = (
+    17, 4, 12, 1, 18,
+    5, 6, 8, 20,
+    7, 14, 11, 21,
+    2, 13, 9, 16,
+    10, 15, 19,
+)
+
 BLOCK_CONFIG: dict[str, dict] = {
     "block1_data.csv": {
         "block": 1,
         "species": (1, 2, 3, 4, 5),
+        "communities": BALANCED_COMMUNITIES,
         "exclude_communities": frozenset(),
         "failed_snapshot_is_missing": False,
         "episodes": (
@@ -78,6 +94,7 @@ BLOCK_CONFIG: dict[str, dict] = {
         # S3 (GOLLO) failed to grow in Block 2 and the 4-class YOLO model outputs 0 for all S3 rows;
         # community 3 (S3 monoculture) is structurally empty across all 16 environments.
         "species": (1, 2, 4, 5),
+        "communities": BALANCED_COMMUNITIES_B2,
         "exclude_communities": frozenset({3}),
         "failed_snapshot_is_missing": True,
         "episodes": (
@@ -134,8 +151,12 @@ def _read_observations(
     return grid
 
 
-def _order_trajectories(env_ids: tuple[int, int], exclude: frozenset[int]) -> list[tuple[int, int]]:
-    communities = [c for c in BALANCED_COMMUNITIES if c not in exclude]
+def _order_trajectories(
+    env_ids: tuple[int, int],
+    exclude: frozenset[int],
+    community_order: tuple[int, ...] = BALANCED_COMMUNITIES,
+) -> list[tuple[int, int]]:
+    communities = [c for c in community_order if c not in exclude]
     pairs: list[tuple[int, int]] = []
     for index, community in enumerate(communities):
         first, second = (env_ids[0], env_ids[1]) if index % 2 == 0 else (env_ids[1], env_ids[0])
@@ -173,9 +194,10 @@ def load_microcosm_panel(spec: DatasetSpec, root: Path) -> Frame:
     column_names = tuple(column.name for column in spec.columns)
     specs = {column.name: column for column in spec.columns}
 
+    community_order: tuple[int, ...] = config["communities"]
     episodes: list[tuple[str, np.ndarray, dict[str, np.ndarray]]] = []
     for episode_name, env_ids in config["episodes"]:
-        trajectories = _order_trajectories(env_ids, exclude)
+        trajectories = _order_trajectories(env_ids, exclude, community_order)
         times: list[int] = []
         buffers: dict[str, list[float]] = {name: [] for name in column_names}
 
@@ -252,6 +274,7 @@ register_loader("microcosm_panel", load_microcosm_panel, files=microcosm_source_
 __all__ = [
     "ACTIVE_DAYS",
     "BALANCED_COMMUNITIES",
+    "BALANCED_COMMUNITIES_B2",
     "BASE_DAY",
     "BLOCK_CONFIG",
     "SLOT_DAYS",

@@ -160,9 +160,9 @@ SCREEN_TOTAL = 48  # ... and in one evolver session
 SCREEN_TIE = 0.0005  # a task's local change this small counts as neither better nor worse
 SCREEN_RESERVE = 180.0  # session seconds a screen leaves for writing and checking candidates after it returns
 # Cap local screening/smoke per-task judge limits (calibration_uq is ~4x smaller than model_selection):
-# prevents one slow O(T^2) candidate from hanging screen_templates for 13-16 minutes inside an evolver session.
-SCREEN_TASK_TOTAL_SECONDS = 180.0
-SCREEN_TASK_FIT_SECONDS = 120.0
+# prevents one slow O(T^2) candidate from hanging screen_templates or triggering 30-40% hidden-stage timeouts.
+SCREEN_TASK_TOTAL_SECONDS = 120.0
+SCREEN_TASK_FIT_SECONDS = 90.0
 SCREEN_TASK_FORECAST_SECONDS = 30.0
 BLEND_WEIGHT_GRID: tuple[float, ...] = (0.10, 0.20, 0.35, 0.50)  # fixed grid fitted strictly on calibration_pre
 ORTHOGONAL_ERR_CORR_MAX = 0.985  # max err_corr vs incumbent to qualify for orthogonal pre-screen track
@@ -179,9 +179,9 @@ HARD_OVERLAP_EDITS = 0.65  # share at or above which twin candidates are rejecte
 COLD_START_NAIVE_LOCAL_SCORE = 0.05  # incumbent local mean <= this on Gen 1 non-stagnant start is naive cold-start
 FUNCTIONAL_ORTHOGONAL_ERR_CORR = 0.95  # local err_corr below which textual scaffolding overlap is functionally distinct
 FAMILY_ORTHOGONAL_ERR_CORR = 0.985  # local err_corr ceiling when two candidates also use distinct ML model families
-# Strictly below SCREEN_TASK_TOTAL_SECONDS (180s) so 150-179s O(T^2) slow templates finish local judging and hit
-# the explicit hard-cap diagnostic rather than being unreachable behind the 180s judge timeout.
-TEMPLATE_HARD_MAX_LOCAL_SECONDS = 150.0  # single-task local runtime cap rejecting O(T²)/timeout-prone templates early
+# Strictly below SCREEN_TASK_TOTAL_SECONDS (120s) so 90-119s slow/O(T^2) templates finish local judging and hit
+# the explicit hard-cap diagnostic rather than leaking into hidden evaluation and triggering high-concurrency timeouts.
+TEMPLATE_HARD_MAX_LOCAL_SECONDS = 90.0  # single-task local runtime cap rejecting O(T²)/timeout-prone templates early
 SPEEDUP_REF_MIN_MAX_SECONDS = 10.0  # reference worst task must be at least this slow to exempt a bit-identical speedup
 SPEEDUP_REF_MIN_TOTAL_SECONDS = 25.0  # or total local runtime across tasks must be at least this slow
 SPEEDUP_MIN_RATIO = 2.0  # verified speedup refactor must cut total local runtime by at least 2x
@@ -1742,10 +1742,19 @@ class EvolverTools:
         if not mine[1] or not theirs[1]:  # sibling has not been modified from its starting base yet
             return 0.0, None
         base = self.bases.get(name)
-        if base and self.bases.get(other) == base:
+        other_base = self.bases.get(other)
+        if base and other_base == base:
             own = edit_overlap(mine[1], theirs[1])
             return own, own
-        return edit_overlap(mine[0], theirs[0]), None
+        raw = edit_overlap(mine[0], theirs[0])
+        if base and other_base and base != other_base and raw < 0.90:
+            # Distinct archived ancestors (e.g. climbing from g1a vs g1r1c while incumbent is still seed) may share
+            # inherited scaffolding relative to incumbent even when their own incremental edits are orthogonal.
+            mine_tpl = any(line.startswith("template/") for line in mine[1])
+            their_tpl = any(line.startswith("template/") for line in theirs[1])
+            if mine_tpl and their_tpl:
+                return min(raw, edit_overlap(mine[1], theirs[1])), None
+        return raw, None
 
     def _template_overlap_eligible(
         self,
@@ -1833,7 +1842,9 @@ class EvolverTools:
             # strictly enforced once ``other`` is checked and again during ``collect()``.
             if not use_collected and my_evals is not None and other_evals is None:
                 with self._lock:
-                    other_checked = other in self.checks
+                    other_checked = (
+                        other in self.checks and self._checked_template_digests.get(other) == other_dig
+                    )
                 if not other_checked:
                     return True, None, diff_fams
             return False, None, False
@@ -2040,7 +2051,7 @@ class EvolverTools:
                 problems.append(
                     f"候选 {name} 与 {other} {scope}的改动重叠度高达 {share:.0%}（≥ 硬上限 {HARD_OVERLAP_EDITS:.0%}）："
                     "两候选过于同构，白白拆分同一代 Bonferroni 检验力。请将一个候选改为正交方向"
-                    "（如参考 evidence/innovations.md 引入新特征、新模型族或改进 Harness 流程）。"
+                    "（如参考 evidence/innovations.md 引入新特征、异构模型族或分时距/分目标解耦建模）。"
                 )
         return problems
 
@@ -2430,6 +2441,7 @@ class EvolverTools:
         benches: Sequence[Bench],
         cache: dict[tuple[str, tuple[str, ...]], dict[str, dict[str, Any]]],
         prefix: str,
+        max_workers: int | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Judge ``template`` on ``stage`` across ``benches`` in parallel with content-digest caching."""
 
@@ -2492,7 +2504,8 @@ class EvolverTools:
                     report = {**report, "forecast_digest": fd}
             return report, evaluation
 
-        workers = min(len(benches), self.workers)
+        worker_cap = self.workers if max_workers is None else max(1, min(self.workers, int(max_workers)))
+        workers = min(len(benches), worker_cap)
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="template-check") as pool:
             judged_pairs = list(pool.map(one, range(len(benches))))
         reports = [pair[0] for pair in judged_pairs]
@@ -2525,18 +2538,20 @@ class EvolverTools:
         return result
 
     def _judge_template(
-        self, template: Path, folder: Path, *, benches: Sequence[Bench] | None = None
+        self, template: Path, folder: Path, *, benches: Sequence[Bench] | None = None,
+        max_workers: int | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Judge reports of a template on local check across ``benches`` (all check tasks by default)."""
 
         target = list(benches) if benches is not None else self._all_benches()
         return self._judge_template_stage(
             template, folder, stage=LOCAL_STAGE, benches=target,
-            cache=self._judged, prefix="program",
+            cache=self._judged, prefix="program", max_workers=max_workers,
         )
 
     def _judge_template_pre(
-        self, template: Path, folder: Path, *, benches: Sequence[Bench] | None = None
+        self, template: Path, folder: Path, *, benches: Sequence[Bench] | None = None,
+        max_workers: int | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Judge a template on ``calibration_pre`` for tasks supporting the earlier walk-forward fold."""
 
@@ -2544,7 +2559,7 @@ class EvolverTools:
         eligible = [bench for bench in source if calibration_pre_stage(bench) is not None]
         return self._judge_template_stage(
             template, folder, stage=PRE_LOCAL_STAGE, benches=eligible,
-            cache=self._judged_pre, prefix="pre-program",
+            cache=self._judged_pre, prefix="pre-program", max_workers=max_workers,
         )
 
     def incumbent_pre_smoke(self, benches: Sequence[Bench] | None = None) -> dict[str, dict[str, Any]]:
@@ -2874,7 +2889,10 @@ class EvolverTools:
             base = float(sum(scores) / len(scores)) if scores else None
             results = []
             tpl_digests: dict[str, str] = {}
-            for index, name in enumerate(names):
+            variant_workers = min(len(names), max(1, self.workers // max(1, len(active_benches))))
+            task_workers = max(1, self.workers // variant_workers)
+            index = 0
+            while index < len(names):
                 if self.cancel is not None and self.cancel.is_set():
                     raise Cancelled("the run was cancelled")
                 self._open()
@@ -2884,16 +2902,33 @@ class EvolverTools:
                     problem = f"会话只剩 {left / 60:.1f} 分钟，来不及试它：先把已有的结果做成候选、检查候选"
                     results += [{"name": skipped, "status": "skipped", "problem": problem} for skipped in names[index:]]
                     break
-                began = clock.now()
-                item_res, cand_dig = self._screen_one(
-                    name, reference, benches=active_benches, task_groups=task_groups, inc_evals=inc_uq_evals,
-                )
-                results.append(item_res)
-                if cand_dig:
-                    tpl_digests[name] = cand_dig
-                if item_res["status"] in ("ok", "failed"):  # judged: a missing or broken directory costs nothing
-                    self._screened = round(self._screened + unit_cost, 4)
-                    self._variant_seconds.append(clock.now() - began)
+                wave = names[index:index + variant_workers]
+                index += len(wave)
+                if len(wave) == 1:
+                    began = clock.now()
+                    item_res, cand_dig = self._screen_one(
+                        wave[0], reference, benches=active_benches, task_groups=task_groups,
+                        inc_evals=inc_uq_evals, max_workers=task_workers,
+                    )
+                    wave_out = [(wave[0], item_res, cand_dig, clock.now() - began)]
+                else:
+                    def _run_screen_variant(vname: str) -> tuple[str, dict[str, Any], str | None, float]:
+                        t0 = clock.now()
+                        res_i, dig_i = self._screen_one(
+                            vname, reference, benches=active_benches, task_groups=task_groups,
+                            inc_evals=inc_uq_evals, max_workers=task_workers,
+                        )
+                        return vname, res_i, dig_i, clock.now() - t0
+
+                    with ThreadPoolExecutor(max_workers=len(wave), thread_name_prefix="screen-variant") as pool:
+                        wave_out = list(pool.map(_run_screen_variant, wave))
+                for vname, item_res, cand_dig, elapsed_v in wave_out:
+                    results.append(item_res)
+                    if cand_dig:
+                        tpl_digests[vname] = cand_dig
+                    if item_res["status"] in ("ok", "failed"):  # judged: a missing or broken directory costs nothing
+                        self._screened = round(self._screened + unit_cost, 4)
+                        self._variant_seconds.append(elapsed_v)
             # Pre-fold walk-forward & strictly causal convex blend evaluation:
             # - scope="fast": run on every ok variant down to ORTHOGONAL_MIN_SOLO_GAIN
             # - scope="full": dual-track promotion (Top-3 positive gain + Top-2 orthogonal lowest err_corr)
@@ -2923,20 +2958,42 @@ class EvolverTools:
                 need = max(self._variant_seconds, default=0.0)
                 if self._current_deadline() - clock.now() - need * 1.5 >= SCREEN_RESERVE:
                     pre_ref = self.incumbent_pre_smoke(pre_benches if scope_norm == "fast" else None)
-                    for item in promising:
+                    pre_variant_workers = min(len(promising), max(1, self.workers // max(1, len(pre_benches))))
+                    pre_task_workers = max(1, self.workers // pre_variant_workers)
+                    p_idx = 0
+                    while p_idx < len(promising):
                         if self.cancel is not None and self.cancel.is_set():
                             raise Cancelled("the run was cancelled")
                         self._open()
                         if self._current_deadline() - clock.now() - need < SCREEN_RESERVE:
                             break
-                        self._attach_pre_screen(
-                            item,
-                            pre_ref,
-                            active_benches=active_benches,
-                            pre_benches=pre_benches,
-                            tpl_digest=tpl_digests.get(item["name"]),
-                            task_groups=task_groups,
-                        )
+                        p_wave = promising[p_idx:p_idx + pre_variant_workers]
+                        p_idx += len(p_wave)
+                        if len(p_wave) == 1:
+                            self._attach_pre_screen(
+                                p_wave[0],
+                                pre_ref,
+                                active_benches=active_benches,
+                                pre_benches=pre_benches,
+                                tpl_digest=tpl_digests.get(p_wave[0]["name"]),
+                                task_groups=task_groups,
+                                max_workers=pre_task_workers,
+                            )
+                        else:
+                            def _run_pre_variant(it: dict[str, Any]) -> None:
+                                self._attach_pre_screen(
+                                    it,
+                                    pre_ref,
+                                    active_benches=active_benches,
+                                    pre_benches=pre_benches,
+                                    tpl_digest=tpl_digests.get(it["name"]),
+                                    task_groups=task_groups,
+                                    max_workers=pre_task_workers,
+                                )
+
+                            with ThreadPoolExecutor(max_workers=len(p_wave),
+                                                    thread_name_prefix="screen-pre-variant") as pool:
+                                list(pool.map(_run_pre_variant, p_wave))
         results.sort(key=self._screen_sort_key)
         elapsed_screen = round(time.monotonic() - started, 1)
         inc_tpl_dir = (self.incumbent.root / "template") if self.incumbent is not None else None
@@ -2999,6 +3056,7 @@ class EvolverTools:
         pre_benches: Sequence[Bench] | None = None,
         tpl_digest: str | None = None,
         task_groups: Mapping[str, str] | None = None,
+        max_workers: int | None = None,
     ) -> None:
         if not pre_ref:
             return
@@ -3010,7 +3068,7 @@ class EvolverTools:
         try:
             copy_tree(source, template)
             cand_dig = tpl_digest or template_digest(template)
-            reports = self._judge_template_pre(template, folder, benches=pre_benches)
+            reports = self._judge_template_pre(template, folder, benches=pre_benches, max_workers=max_workers)
         except (HarnessError, OSError):
             return
         finally:
@@ -3115,6 +3173,7 @@ class EvolverTools:
         benches: Sequence[Bench] | None = None,
         task_groups: Mapping[str, str] | None = None,
         inc_evals: Mapping[str, Any] | None = None,
+        max_workers: int | None = None,
     ) -> tuple[dict[str, Any], str | None]:
         source = self.work / "variants" / name
         if source.is_symlink() or not source.is_dir():
@@ -3133,7 +3192,7 @@ class EvolverTools:
                         "problem": "没有 predictor.py：变体应是一个完整的 template/ 目录副本，例如 "
                                    f"cp -r candidates/a/template variants/{name}"}, None
             cand_dig = template_digest(template)
-            reports = self._judge_template(template, folder, benches=active)
+            reports = self._judge_template(template, folder, benches=active, max_workers=max_workers)
         finally:
             shutil.rmtree(folder, ignore_errors=True)
         res = self._screen_result(name, reports, reference, task_groups=task_groups)
@@ -3512,12 +3571,30 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
     if predictor_changed and template_dir is not None and (template_dir / "predictor.py").is_file():
         pred_src = _read_text(template_dir / "predictor.py", 200_000)
         lines = pred_src.splitlines()
-        helper_py = [p for p in template_dir.glob("*.py") if p.name != "predictor.py"]
+        builtin_ecotk = {"__init__.py", "backtest.py", "features.py", "models.py"}
+        helper_py = [
+            p for p in template_dir.rglob("*.py")
+            if p.is_file()
+            and not p.is_symlink()
+            and p.relative_to(template_dir).as_posix() != "predictor.py"
+            and not (
+                p.relative_to(template_dir).parts[:1] == ("ecotk",)
+                and len(p.relative_to(template_dir).parts) == 2
+                and p.name in builtin_ecotk
+            )
+        ]
         if len(lines) > 260 and not helper_py:
             found.append(
                 f"可编辑性提醒：template/predictor.py 单文件已达 {len(lines)} 行且未拆分辅助模块，"
                 "建议按特征/模型/融合拆分文件或标记 `# EVOLVE-BLOCK` 槽位，"
                 "降低内循环局部修改时触发 NameError/作用域错误的概率。"
+            )
+        elif len(lines) > 500:
+            found.append(
+                f"可编辑性提醒：template/predictor.py 主文件已达 {len(lines)} 行"
+                f"（已拆分 {len(helper_py)} 个辅助模块），"
+                "建议继续把独立模型成员或特征块抽离至子模块或标记 `# EVOLVE-BLOCK` 槽位，"
+                "避免主文件过度膨胀拖累内循环修改效率。"
             )
     slowest_task = ""
     slowest_sec = 0.0

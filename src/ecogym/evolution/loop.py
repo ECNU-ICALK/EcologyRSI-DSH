@@ -179,6 +179,7 @@ from .relay import (
     rank_stage_candidates,
     render_relay_brief,
     select_finalists,
+    select_local_finalists,
     select_stage_tasks,
 )
 
@@ -194,11 +195,13 @@ TEMPLATE_ATTRIBUTION_SECONDS = 600.0
 # 0.85 triggers cleanly once >= 14/16 (87.5%) episodes keep the strong starting template (avoiding 40+ min/episode
 # no-op agent loops while keeping genuinely active templates like 10/16 = 62.5% in full agent mode).
 AUTO_FAST_TRACK_KEEP = 0.85
+RELAY_AUTO_FAST_TRACK_KEEP = 0.75  # relay preliminary screening fast-track threshold when template retention is high
 EPISODE_STAGGER_SECONDS = 1.5  # per-slot launch stagger in high-concurrency (>4) first waves to avoid RPM bursts
 EPISODE_STAGGER_MAX_SECONDS = 30.0
 LATEST = "latest"  # ``EvolveConfig.harness``: opt-in to start from the newest version evolved on this suite's tasks
 SEED = "seed"  # ``EvolveConfig.harness``: default independent start from the built-in original harness
-INCUMBENT_REUSE_MAX_AGE_ROUNDS = 4  # refresh reused incumbent episodes after this many generations
+INCUMBENT_REUSE_MAX_AGE_ROUNDS = 4  # refresh reused template-kept incumbent episodes after this many generations
+STOCHASTIC_INCUMBENT_REUSE_MAX_AGE = 2  # shorter refresh horizon for agent-edited (non-template-kept) incumbents
 
 
 _MODEL_SEP = re.compile(r"[,，]")
@@ -838,6 +841,19 @@ class Evolution:
                 seen_eps.add(ep_id)
                 by_task.setdefault(task_id, []).append(entry)
             if all(len(by_task.get(tid, ())) >= self.config.repeats for tid in task_ids):
+                matched_all = [e for tid in task_ids for e in by_task[tid][: self.config.repeats]]
+                scored_flags = [bool(e.get("scored_start")) for e in matched_all if "scored_start" in e]
+                is_stochastic = bool(scored_flags) and (
+                    sum(scored_flags) / len(scored_flags) < AUTO_FAST_TRACK_KEEP
+                )
+                # Winner's Curse guard: never reuse stochastic (agent-edited) episodes from the adopting round
+                # itself (role=="candidate"), whose lucky replicate spikes (e.g. +0.019 on one task) would otherwise
+                # freeze an unbeatable wall for 4 straight generations; and cap stochastic incumbent reuse at 2 rounds.
+                if is_stochastic:
+                    if all(e.get("role") == "candidate" for e in matched_all):
+                        continue
+                    if (generation - src_gen) > STOCHASTIC_INCUMBENT_REUSE_MAX_AGE:
+                        continue
                 reused: list[dict[str, Any]] = []
                 for tid in task_ids:
                     ordered = sorted(by_task[tid], key=lambda item: int(item.get("replicate", 0)))
@@ -1075,9 +1091,16 @@ class Evolution:
         elif fast_tracked:
             entries = self._fast_track_templates(run_id, generation, jobs, snapshot, plan["id"])
         else:
+            relay_screened_positive = bool(candidates) and all(
+                isinstance(item.get("relay_origin"), Mapping)
+                and bool(item["relay_origin"].get("beats_incumbent"))
+                and (finite_float(item["relay_origin"].get("mean_delta")) or 0.0) > 0.0
+                for item in candidates
+            )
             entries = self._episodes(
                 run_id, generation, jobs, snapshot, plan["id"],
                 **({"reused_incumbent": reused_incumbent} if reused_incumbent else {}),
+                **({"relay_screened_positive": True} if relay_screened_positive else {}),
             )
         self._log(run_id, "episodes_finished", {
             "generation": generation, "episodes": entries,
@@ -1515,12 +1538,26 @@ class Evolution:
             if not round_.get("finished"):
                 continue
             by_task: dict[str, list[float]] = {}
+            matched_entries: list[dict[str, Any]] = []
             for entry in round_.get("episodes") or ():
                 # a fast-track entry scored the template alone: the agents a stage runs are measured against agents
                 if (entry.get("harness") == incumbent.digest and usable(entry) and not entry.get("fast_track")
                         and (score := finite_float(entry.get("score"))) is not None
                         and (entry.get("guidance") or None) == snapshot.guidance.get(entry["task"])):
                     by_task.setdefault(entry["task"], []).append(score)
+                    matched_entries.append(entry)
+            if not matched_entries:
+                continue
+            # Winner's Curse guard: do not lock relay mini-batch screening onto a stochastic adopting round's
+            # candidate episodes (role=="candidate" with kept_start < AUTO_FAST_TRACK_KEEP); let the next relay
+            # round run 1 fresh contemporary incumbent episode per task to obtain an unbiased baseline.
+            scored_flags = [bool(e.get("scored_start")) for e in matched_entries if "scored_start" in e]
+            if (
+                scored_flags
+                and (sum(scored_flags) / len(scored_flags)) < AUTO_FAST_TRACK_KEEP
+                and all(e.get("role") == "candidate" for e in matched_entries)
+            ):
+                continue
             for task_id, scores in by_task.items():
                 if task_id not in found and scores:
                     found[task_id] = sum(scores) / len(scores)
@@ -2150,6 +2187,49 @@ class Evolution:
         results.sort(key=lambda item: item[0])
         return results
 
+    @staticmethod
+    def _remap_branch_warnings(
+        warnings: Sequence[Any],
+        *,
+        raw_name: str,
+        assigned: str,
+        branch_num: int,
+        slot_map: Mapping[str, str],
+    ) -> list[str]:
+        """Remap branch-local candidate slot names (including sibling pairs like ``候选 a 和 b``) cleanly."""
+
+        if not warnings:
+            return []
+        needs_remap = assigned != raw_name or any(k != v for k, v in slot_map.items())
+        if not needs_remap:
+            return [str(w) for w in warnings]
+        pair_re = re.compile(r"候选\s+([a-j])\s*(和|与)\s*([a-j])(?=\s|[^\w]|$)")
+        single_re = re.compile(r"候选\s+([a-j])(?=\s|[^\w]|$)")
+
+        def _fmt(slot: str) -> str:
+            mapped = slot_map.get(slot, slot)
+            if slot == raw_name:
+                return f"{assigned}（分支 {branch_num}）" if assigned != raw_name else assigned
+            return f"{mapped}（分支 {branch_num}）" if mapped != slot else slot
+
+        remapped: list[str] = []
+        for warn in warnings:
+            text = str(warn)
+            text = pair_re.sub(
+                lambda m: f"候选 {_fmt(m.group(1))} {m.group(2)} {_fmt(m.group(3))}",
+                text,
+            )
+
+            def _sub_single(m: re.Match[str], src: str = text) -> str:
+                slot = m.group(1)
+                if slot not in slot_map or src[m.end():].startswith("（分支"):
+                    return m.group(0)
+                return f"候选 {_fmt(slot)}"
+
+            text = single_re.sub(_sub_single, text)
+            remapped.append(text)
+        return remapped
+
     def _collect_beam_candidates(
         self,
         run_id: str,
@@ -2162,11 +2242,14 @@ class Evolution:
         chosen_model: str,
         relay_stage: int | None = None,
         stage_seen: set[str] | None = None,
+        prefer_template_only: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Deduplicate, budget-cap, and log candidates across parallel Top-K beam branches."""
+        """Deduplicate, budget-cap, local-screen (non-relay), and log candidates across parallel Top-K beam branches."""
 
         found: list[dict[str, Any]] = []
         rejected: list[dict[str, Any]] = []
+        pending_non_relay: list[dict[str, Any]] = []
+        assigned_count = 0
         for idx, parent_info, parent_harness, outcome in branch_results:
             p_label = str(parent_info.get("label") or parent_harness.name)
             dup_msg = (
@@ -2174,6 +2257,8 @@ class Evolution:
                 if parent_harness.digest != incumbent.digest
                 else "与在任版本、同代其他分支或以往比较过的候选内容相同"
             )
+            branch_entries: list[tuple[str, dict[str, Any], dict[str, Any], bool, str | None]] = []
+            slot_map: dict[str, str] = {}
             for candidate in outcome["candidates"]:
                 raw_name = candidate["name"]
                 body, template_only = self._candidate_record(
@@ -2182,9 +2267,23 @@ class Evolution:
                 body["beam_branch"] = idx + 1
                 body["beam_parent"] = parent_harness.digest
                 body["beam_parent_label"] = p_label
-                if candidate["status"] == "proposed" and len(found) < budget:
-                    assigned = NAMES[len(found)]
+                if candidate["status"] == "proposed" and assigned_count < budget:
+                    assigned = NAMES[assigned_count]
+                    assigned_count += 1
                     candidate["name"] = assigned
+                    slot_map[raw_name] = assigned
+                    branch_entries.append((raw_name, candidate, body, template_only, assigned))
+                else:
+                    rej_name = (
+                        f"r{relay_stage}b{idx + 1}{raw_name}"
+                        if relay_stage is not None
+                        else f"b{idx + 1}{raw_name}"
+                    )
+                    slot_map[raw_name] = rej_name
+                    branch_entries.append((raw_name, candidate, body, template_only, None))
+
+            for raw_name, candidate, body, template_only, assigned in branch_entries:
+                if assigned is not None:
                     if assigned != raw_name or parent_harness.digest != incumbent.digest:
                         proposal_txt = str(body.get("proposal") or "")
                         if proposal_txt:
@@ -2197,11 +2296,14 @@ class Evolution:
                                         p_lines[line_idx] = f"# 候选 {assigned}{branch_note}{suffix}"
                                     break
                             body["proposal"] = "\n".join(p_lines) + ("\n" if proposal_txt.endswith("\n") else "")
-                        if assigned != raw_name and body.get("warnings"):
-                            body["warnings"] = [
-                                str(w).replace(f"候选 {raw_name}", f"候选 {assigned}（分支 {idx + 1}）")
-                                for w in body["warnings"]
-                            ]
+                        if body.get("warnings"):
+                            body["warnings"] = self._remap_branch_warnings(
+                                body["warnings"],
+                                raw_name=raw_name,
+                                assigned=assigned,
+                                branch_num=idx + 1,
+                                slot_map=slot_map,
+                            )
                     if relay_stage is not None:
                         r_name = f"r{relay_stage}{assigned}"
                         record = {
@@ -2213,12 +2315,17 @@ class Evolution:
                             stage_seen.add(body["behavior"])
                     else:
                         body["name"] = assigned
-                        self._log(run_id, "candidate_proposed", body)
-                        found.append({
-                            "name": assigned, "digest": candidate["digest"],
-                            "harness": candidate["harness"], "template_only": template_only,
-                            "beam_branch": idx + 1, "beam_parent": parent_harness.digest,
+                        pending_non_relay.append({
+                            "name": assigned,
+                            "digest": candidate["digest"],
+                            "harness": candidate["harness"],
+                            "template_only": template_only,
+                            "beam_branch": idx + 1,
+                            "beam_parent": parent_harness.digest,
                             "beam_parent_label": p_label,
+                            "smoke": body.get("smoke"),
+                            "_body": body,
+                            "_candidate": candidate,
                             **({"base": body["base"]} if body.get("base") else {}),
                         })
                 else:
@@ -2236,6 +2343,33 @@ class Evolution:
                         body["status"] = rej_status
                         candidate["status"] = rej_status
                         self._log(run_id, "candidate_rejected", body)
+
+        if relay_stage is None and pending_non_relay:
+            kept, pruned = select_local_finalists(
+                pending_non_relay,
+                limit=self._relay_finalist_limit(),
+                total_tasks=len(self.tasks),
+                prefer_template_only=prefer_template_only,
+            )
+            for item in kept:
+                body = item["_body"]
+                self._log(run_id, "candidate_proposed", body)
+                found.append({
+                    key: item[key]
+                    for key in ("name", "digest", "harness", "template_only",
+                                "beam_branch", "beam_parent", "beam_parent_label", "base")
+                    if key in item
+                })
+            for item, reason in pruned:
+                body = item["_body"]
+                cand_obj = item["_candidate"]
+                body["status"] = "local_pruned"
+                body["problems"] = [*body.get("problems", []), reason]
+                cand_obj["status"] = "local_pruned"
+                cand_obj["problems"] = [*cand_obj.get("problems", []), reason]
+                self._log(run_id, "candidate_rejected", body)
+
+        for idx, _parent_info, parent_harness, outcome in branch_results:
             self._log_evolver_finished(
                 run_id, generation, outcome, relay_stage=relay_stage, model=chosen_model,
                 beam_branch=idx + 1, beam_parent=parent_harness.digest,
@@ -2247,6 +2381,7 @@ class Evolution:
         config = self.config
         chosen_model = self._evolver_model_for(generation, view=view)
         seen = state.tried | {behavior_digest(incumbent)}
+        prefer_tpl = bool(self._fast_track_note(generation, view))
         if config.beam_width > 1 and config.candidates >= 2:
             resolved_parents = self._resolve_beam_parents(state.frontier, incumbent)
             if len(resolved_parents) >= 2:
@@ -2261,6 +2396,7 @@ class Evolution:
                 found, _ = self._collect_beam_candidates(
                     run_id, generation, incumbent, branch_results, seen,
                     budget=config.candidates, chosen_model=chosen_model,
+                    prefer_template_only=prefer_tpl,
                 )
                 return found
 
@@ -2268,17 +2404,41 @@ class Evolution:
                                    model=chosen_model, candidates=config.candidates,
                                    timeouts=config.timeouts)
         outcome = self._run_evolver_session(run_id, generation, incumbent, view, snapshot, settings=settings)
-        found = []
+        found: list[dict[str, Any]] = []
+        pending: list[dict[str, Any]] = []
         for candidate in outcome["candidates"]:
             body, template_only = self._candidate_record(generation, incumbent, candidate, seen)
             if candidate["status"] == "proposed":
-                self._log(run_id, "candidate_proposed", body)
-                found.append({
+                pending.append({
                     "name": candidate["name"], "digest": candidate["digest"],
                     "harness": candidate["harness"], "template_only": template_only,
+                    "smoke": body.get("smoke"),
+                    "_body": body, "_candidate": candidate,
                     **({"base": body["base"]} if body.get("base") else {}),
                 })
             else:
+                self._log(run_id, "candidate_rejected", body)
+        if pending:
+            kept, pruned = select_local_finalists(
+                pending,
+                limit=self._relay_finalist_limit(),
+                total_tasks=len(self.tasks),
+                prefer_template_only=prefer_tpl,
+            )
+            for item in kept:
+                self._log(run_id, "candidate_proposed", item["_body"])
+                found.append({
+                    key: item[key]
+                    for key in ("name", "digest", "harness", "template_only", "base")
+                    if key in item
+                })
+            for item, reason in pruned:
+                body = item["_body"]
+                cand_obj = item["_candidate"]
+                body["status"] = "local_pruned"
+                body["problems"] = [*body.get("problems", []), reason]
+                cand_obj["status"] = "local_pruned"
+                cand_obj["problems"] = [*cand_obj.get("problems", []), reason]
                 self._log(run_id, "candidate_rejected", body)
         self._log_evolver_finished(run_id, generation, outcome, model=chosen_model)
         return found
@@ -2448,10 +2608,9 @@ class Evolution:
             "candidates": [item["digest"] for item in stage_found],
         })
         plan_cands = [{key: val for key, val in item.items() if key != "harness"} for item in stage_found]
-        stage_fast_planned = (
-            bool(stage_found)
-            and config.template_fast_track
-            and all(item.get("template_only") for item in stage_found)
+        stage_fast_planned, _ = self._relay_stage_fast_track(
+            generation, stage_found, completed_stages, live_view,
+            stage_tasks=stage_tasks, incumbent_baseline=incumbent_baseline,
         )
         incumbent_tasks = (
             [task.id for task in stage_tasks if task.id not in incumbent_baseline]
@@ -2498,7 +2657,14 @@ class Evolution:
             for warn in item.get("warnings") or ():
                 text = str(warn)
                 if local_name and f"候选 {local_name}" in text:
-                    text = text.replace(f"候选 {local_name}", f"候选 {final_name}（{origin_label}）")
+                    tagged = f"候选 {final_name}（{origin_label}）"
+                    text = re.sub(
+                        rf"候选\s+{re.escape(local_name)}\s*(和|与)\s*([a-j])(?=\s|[^\w]|$)",
+                        lambda m, tag=tagged: f"{tag} {m.group(1)} 原同段槽位 {m.group(2)}",
+                        text,
+                    )
+                    if tagged not in text:
+                        text = text.replace(f"候选 {local_name}", tagged)
                 rebound_warnings.append(text)
             harness_obj = resolve(item["digest"])
             body = {
@@ -2586,16 +2752,15 @@ class Evolution:
                     incumbent_baseline=baseline,
                 )
 
-            stage_fast = (
-                bool(stage_found)
-                and config.template_fast_track
-                and all(item.get("template_only") for item in stage_found)
+            stage_fast, judge_inc_fast = self._relay_stage_fast_track(
+                generation, stage_found, completed_stages, self.view(run_id),
+                stage_tasks=stage_tasks, incumbent_baseline=baseline,
             )
             if not stage_found:
                 stage_entries: list[dict[str, Any]] = []
                 ranked: list[dict[str, Any]] = []
             elif stage_fast:
-                stage_jobs = [(incumbent, "incumbent", None)] + [
+                stage_jobs = ([(incumbent, "incumbent", None)] if judge_inc_fast else []) + [
                     (item["harness"], "candidate", item["name"]) for item in stage_found
                 ]
                 stage_entries = self._fast_track_templates(
@@ -2887,6 +3052,44 @@ class Evolution:
                                 thread_name_prefix="fast-track") as pool:
             return list(pool.map(run_one, work_items))
 
+    def _relay_stage_fast_track(
+        self,
+        generation: int,
+        stage_found: Sequence[Mapping[str, Any]],
+        completed_stages: Sequence[Mapping[str, Any]],
+        view: Mapping[str, Any],
+        *,
+        stage_tasks: Sequence[TaskSpec],
+        incumbent_baseline: Mapping[str, float] | None = None,
+    ) -> tuple[bool, bool]:
+        """Return ``(use_fast_track, include_incumbent_template)`` for one relay screening stage.
+
+        Honors both explicit ``template_fast_track`` and ``auto_fast_track`` when all stage candidates are
+        ``template_only`` and template retention is high (either globally via ``_recent_template_keep_rate`` or
+        across earlier relay stages' template-modifying candidates in the same generation). When ``incumbent``
+        itself is still agent-dependent (e.g. ``seed`` in beam mode, where its raw template scores 0.0 while its
+        agent baseline is positive), omits judging ``incumbent``'s raw template so candidates are compared fairly
+        and conservatively against the agent-derived ``incumbent_baseline``.
+        """
+
+        if not (generation > 0 and stage_found and all(item.get("template_only") for item in stage_found)):
+            return False, False
+        if self.config.template_fast_track:
+            return True, True
+        if not self.config.auto_fast_track:
+            return False, False
+        inc_keep = _recent_template_keep_rate(view)
+        if inc_keep >= AUTO_FAST_TRACK_KEEP:
+            return True, True
+        has_full_baseline = bool(
+            incumbent_baseline is not None
+            and stage_tasks
+            and all(is_finite(incumbent_baseline.get(task.id)) for task in stage_tasks)
+        )
+        if has_full_baseline and _relay_template_keep_rate(completed_stages) >= RELAY_AUTO_FAST_TRACK_KEEP:
+            return True, False
+        return False, False
+
     def _episodes(
         self,
         run_id: str,
@@ -2896,6 +3099,7 @@ class Evolution:
         plan_id: str,
         *,
         reused_incumbent: Sequence[dict[str, Any]] | None = None,
+        relay_screened_positive: bool = False,
     ) -> list[dict[str, Any]]:
         # replicate by replicate, task by task, every version in turn: no version waits behind another's queue
         reused = list(reused_incumbent or ())
@@ -2907,7 +3111,15 @@ class Evolution:
         def run_batch(batch: Sequence[tuple[Harness, str, str | None, TaskSpec, int]]) -> list[dict[str, Any]]:
             return self._run_episode_pool(batch, recovered, attempts, run_id, generation, snapshot, plan_id)
 
-        if not (self.config.early_prune and generation > 0 and self.config.repeats >= 2):
+        # Avoid doubling wall-clock time on high-concurrency rounds when every finalist already passed positive
+        # multi-task relay screening and all replicates fit in a single concurrency wave.
+        should_split_early_prune = (
+            self.config.early_prune
+            and generation > 0
+            and self.config.repeats >= 2
+            and (len(specs) > self.config.concurrency or not relay_screened_positive)
+        )
+        if not should_split_early_prune:
             return [*reused, *run_batch(specs)]
 
         wave1_specs = [spec for spec in specs if spec[4] == 0]
@@ -3054,11 +3266,52 @@ def _recent_template_keep_rate(view: dict[str, Any], *, min_episodes: int = 8) -
             inc_eps = [e for e in eps if e.get("harness") == incumbent]
             if inc_eps:
                 eps = inc_eps
+            else:
+                # Current incumbent was adopted in a subsequent fast-track (template-only) round, so it shares the
+                # exact non-template shell of that agent round's winning harness (``incumbent_after``). Measure that
+                # winner instead of mixing in superseded seed/losing arms whose low keep-rate causes a false exit.
+                round_inc = round_.get("incumbent_after")
+                if round_inc:
+                    round_inc_eps = [e for e in eps if e.get("harness") == round_inc]
+                    if round_inc_eps and (
+                        len(round_inc_eps) >= min_episodes
+                        or (sum(1 for e in round_inc_eps if e.get("scored_start")) / len(round_inc_eps))
+                        < AUTO_FAST_TRACK_KEEP
+                    ):
+                        eps = round_inc_eps
         if len(eps) < min_episodes:
             return 0.0
         kept = sum(1 for e in eps if e.get("scored_start"))
         return kept / len(eps)
     return 0.0
+
+
+def _relay_template_keep_rate(completed_stages: Sequence[Mapping[str, Any]], *, min_episodes: int = 8) -> float:
+    """Share of usable non-fast-track episodes in prior completed relay stages (whose candidate modified
+    ``template/``) that scored on their start template without replacing it."""
+
+    eps: list[Mapping[str, Any]] = []
+    for stage in completed_stages:
+        tpl_names = {
+            str(c.get("name") or "")
+            for c in (stage.get("candidates") or ())
+            if isinstance(c, Mapping) and (
+                c.get("template_only")
+                or any(str(ch.get("path") or "").startswith("template/") for ch in (c.get("changes") or ()))
+            )
+        }
+        for entry in stage.get("episodes") or ():
+            if (
+                isinstance(entry, Mapping)
+                and entry.get("role") == "candidate"
+                and not entry.get("fast_track")
+                and usable(entry)
+                and (not tpl_names or str(entry.get("candidate") or "") in tpl_names)
+            ):
+                eps.append(entry)
+    if len(eps) < min_episodes:
+        return 0.0
+    return sum(1 for e in eps if e.get("scored_start")) / len(eps)
 
 
 __all__ = ["Evolution", "EvolveConfig", "HostFailure", "RunBusy", "RunStopped", "ServiceDown", "Snapshot", "State",

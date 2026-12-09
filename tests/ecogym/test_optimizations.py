@@ -1527,12 +1527,14 @@ class DeepEvolutionFixesTests(unittest.TestCase):
         from ecogym.episodes.workspace import LOCAL_STAGE, task_brief
         from ecogym.kernel import clock
 
-        # Headroom-adaptive + Ladder query penalty
+        # Headroom-adaptive (realistic ecological skill curve 0.05 -> 0.30) + Ladder query penalty
         self.assertAlmostEqual(effective_replace_margin(0.0, 1), 0.020, places=5)
-        self.assertAlmostEqual(effective_replace_margin(0.20, 3), 0.020, places=5)
-        self.assertAlmostEqual(effective_replace_margin(0.40, 2), 0.015, places=5)
-        self.assertAlmostEqual(effective_replace_margin(0.40, 6), 0.0225, places=5)
-        self.assertAlmostEqual(effective_replace_margin(0.80, 0), 0.010, places=5)
+        self.assertAlmostEqual(effective_replace_margin(0.05, 3), 0.020, places=5)
+        self.assertAlmostEqual(effective_replace_margin(0.20, 3), 0.0128, places=5)
+        self.assertAlmostEqual(effective_replace_margin(0.25, 2), 0.0104, places=5)
+        self.assertAlmostEqual(effective_replace_margin(0.40, 2), 0.008, places=5)
+        self.assertAlmostEqual(effective_replace_margin(0.40, 6), 0.0155, places=5)
+        self.assertAlmostEqual(effective_replace_margin(0.80, 0), 0.008, places=5)
 
         # Single-window collapse guard inside walk_forward_selection
         bench = synthetic_bench(frame=synthetic_frame(days=120))

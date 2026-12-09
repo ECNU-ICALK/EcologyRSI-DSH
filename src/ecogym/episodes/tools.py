@@ -51,8 +51,9 @@ MAX_BYTES = 20_000_000
 SKIP = {"__pycache__", ".git", "tmp", ".ipynb_checkpoints"}
 NOTE_KINDS = ("finding", "lesson", "dead_end")
 REPLACE_MARGIN = 0.02  # baseline local-score gain a submission needs over the starting program to replace it
-MIN_REPLACE_MARGIN = 0.010  # floor for adaptive headroom-scaled margin on already-strong templates
-HEADROOM_MARGIN_SCALE = 0.025  # margin = clip(0.025 * (1 - max(0, start_score)), 0.010, 0.020)
+MIN_REPLACE_MARGIN = 0.008  # floor for adaptive headroom-scaled margin on already-strong templates
+STRONG_START_FLOOR = 0.05  # start_score threshold below which full REPLACE_MARGIN applies
+HEADROOM_MARGIN_SCALE = 0.048  # margin = clip(0.020 - 0.048 * max(0, start_score - 0.05), 0.008, 0.020)
 LADDER_FREE_EVALS = 3  # first N distinct healthy local evaluations incur zero adaptive-query penalty
 LADDER_STEP_PENALTY = 0.0025  # extra margin per distinct healthy query beyond LADDER_FREE_EVALS (The Ladder)
 LADDER_MAX_PENALTY = 0.015
@@ -80,16 +81,16 @@ SCORE_TOLERANCE = 1e-12
 def effective_replace_margin(start_score: float | None, unique_evals: int = 0) -> float:
     """Headroom-adaptive + Ladder-penalized local replacement margin.
 
-    Relaxes smoothly from ``REPLACE_MARGIN`` (0.020) down to ``MIN_REPLACE_MARGIN`` (0.010) when the starting
-    template is already strong (``start_score > 0.20``), while tightening by ``LADDER_STEP_PENALTY`` per
-    distinct healthy local query beyond ``LADDER_FREE_EVALS`` to deter test-on-gate p-hacking.
+    Relaxes smoothly from ``REPLACE_MARGIN`` (0.020) at naive/weak starts (``start_score <= 0.05``) down to
+    ``MIN_REPLACE_MARGIN`` (0.008) across realistic strong-template skill levels (``0.05 -> 0.30``), while keeping
+    walk-forward pre-fold/window/horizon guards and Ladder query penalties intact to deter test-on-gate p-hacking.
     """
 
     if start_score is None or not math.isfinite(start_score):
         base = REPLACE_MARGIN
     else:
-        headroom = max(0.0, 1.0 - max(0.0, float(start_score)))
-        base = max(MIN_REPLACE_MARGIN, min(REPLACE_MARGIN, HEADROOM_MARGIN_SCALE * headroom))
+        excess = max(0.0, float(start_score) - STRONG_START_FLOOR)
+        base = max(MIN_REPLACE_MARGIN, min(REPLACE_MARGIN, REPLACE_MARGIN - HEADROOM_MARGIN_SCALE * excess))
     penalty = min(LADDER_MAX_PENALTY, LADDER_STEP_PENALTY * max(0, int(unique_evals) - LADDER_FREE_EVALS))
     return round(base + penalty, 6)
 
@@ -754,6 +755,36 @@ def template_structure_warnings(template_dir: Path, *, target_count: int = 0) ->
                         "或编写 O(1) 单行特征提取。"
                     )
                     flagged_o_t2 = True
+                    break
+
+        # 1b) Detect unconditional full-history .sort_index() inside forecast/_one (O(T^2 log T) copy per origin)
+        flagged_sort = False
+        for entry_name in ("forecast", "_one"):
+            if flagged_sort:
+                break
+            for entry_fn in funcs_by_name.get(entry_name, ()):
+                src_seg = ast.get_source_segment(src, entry_fn) or ""
+                if "is_monotonic_increasing" in src_seg:
+                    continue
+                for stmt in entry_fn.body:
+                    if isinstance(stmt, ast.If):
+                        continue
+                    has_sort = any(
+                        isinstance(child, ast.Call) and _call_name(child) == "sort_index"
+                        for child in ast.walk(stmt)
+                    )
+                    if has_sort:
+                        warnings.append(
+                            f"性能瓶颈告警：`template/{rel}` 的 `{entry_name}()` "
+                            "在每个预测起点无条件调用 `.sort_index()` 对全量历史 DataFrame 排序并复制"
+                            "（整体复杂度 O(T² log T)，在长隐藏期高并发下易拖慢 2–5 倍甚至超时）；"
+                            "裁判传入的 `history` 已按时间递增，若需防御请改为 "
+                            "`if not history.index.is_monotonic_increasing:` 条件判断，"
+                            "且单步取值优先直接访问 `history.iloc[-1]` / `history.tail(...)`。"
+                        )
+                        flagged_sort = True
+                        break
+                if flagged_sort:
                     break
 
         # 2) Detect extreme nested residual shrinkage (e.g. PROFILE_SHRINK <= 0.25 + DIRECT_W / W_DIRECT)

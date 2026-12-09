@@ -913,7 +913,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       proposed: ["已提出", "neutral"], adopted: ["已采纳", "success"], passed: ["通过门槛", "success"],
       not_adopted: ["未采纳", "neutral"], invalid: ["未通过检查", "danger"], unchanged: ["没有改动", "neutral"],
       duplicate: ["与以往版本相同", "warning"], rejected: ["被拒绝", "danger"],
-      budget_capped: ["超出配额", "neutral"], carried: ["上段胜出对照", "info"],
+      budget_capped: ["超出配额", "neutral"], local_pruned: ["本地初筛未入围", "neutral"], carried: ["上段胜出对照", "info"],
     };
     const ROLE = { incumbent: "在任", candidate: "候选", holdout: "留出验证" };
     /** Which version an episode ran for its run (its ``context``): 在任, 候选 a, 留出验证. */

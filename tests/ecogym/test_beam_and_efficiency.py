@@ -1924,5 +1924,814 @@ class ColdStartOverlapRuntimeCapAndPromptTests(unittest.TestCase):
         self.assertIn("强在任或平台期", text)
 
 
+class DualRunForensicOptimizationTests(unittest.TestCase):
+    """Regression tests for empirical optimizations derived from evo:f517a068ef03 and evo:c39a4c5eeac0."""
+
+    def test_relay_noise_filter_blocks_50pct_split_and_negative_hl_hijack(self) -> None:
+        from ecogym.evolution.relay import rank_stage_candidates, select_finalists
+
+        tasks = [SimpleNamespace(id=f"t{i}", dataset="g") for i in range(4)]
+        baseline = {f"t{i}": 0.18 for i in range(4)}
+        cands = [
+            {"name": "r1_prose_noise", "label": "g2r1d", "digest": "d_noise", "behavior": "b_noise"},
+            {"name": "r1_outlier", "label": "g2r1c", "digest": "d_out", "behavior": "b_out"},
+            {"name": "r1_real_win", "label": "g2r1w", "digest": "d_win", "behavior": "b_win"},
+        ]
+
+        def _ep(cname: str, tid: str, score: float) -> dict[str, object]:
+            return {
+                "role": "candidate", "candidate": cname, "task": tid, "status": "finished",
+                "score": score, "score_status": "ok", "score_rejudged": False,
+            }
+
+        # r1_prose_noise: 2/4 split (+0.0017 mean, negative robust_delta -0.0152) -> MUST NOT beat incumbent
+        # r1_outlier: 1/4 huge lucky task (+0.034) and 3/4 losses (-0.006) -> mean > 0 but hl_delta < 0 -> MUST NOT beat
+        # r1_real_win: 3/4 wins (+0.015 mean, +0.015 hl) -> MUST beat incumbent
+        entries = [
+            _ep("r1_prose_noise", "t0", 0.18 - 0.0175),
+            _ep("r1_prose_noise", "t1", 0.18 - 0.0079),
+            _ep("r1_prose_noise", "t2", 0.18 + 0.0077),
+            _ep("r1_prose_noise", "t3", 0.18 + 0.0245),
+            _ep("r1_outlier", "t0", 0.18 - 0.003),
+            _ep("r1_outlier", "t1", 0.18 - 0.006),
+            _ep("r1_outlier", "t2", 0.18 - 0.011),
+            _ep("r1_outlier", "t3", 0.18 + 0.034),
+            _ep("r1_real_win", "t0", 0.18 + 0.020),
+            _ep("r1_real_win", "t1", 0.18 + 0.025),
+            _ep("r1_real_win", "t2", 0.18 + 0.020),
+            _ep("r1_real_win", "t3", 0.18 - 0.005),
+        ]
+        ranked = rank_stage_candidates(cands, entries, tasks, incumbent_baseline=baseline)
+        by_name = {r["name"]: r for r in ranked}
+        self.assertFalse(by_name["r1_prose_noise"]["beats_incumbent"], by_name["r1_prose_noise"])
+        self.assertFalse(by_name["r1_outlier"]["beats_incumbent"], by_name["r1_outlier"])
+        self.assertTrue(by_name["r1_real_win"]["beats_incumbent"], by_name["r1_real_win"])
+
+        # select_finalists drops noisy candidates completely when no real winner exists (avoids wasted final gate)
+        noise_only = [{"stage": 1, "candidates": cands[:2], "ranking": [by_name["r1_prose_noise"],
+                                                                        by_name["r1_outlier"]]}]
+        self.assertEqual(select_finalists(noise_only, limit=2), [])
+
+        # Real winner advances alone without carrying noisy runner-up
+        mixed = [{"stage": 1, "candidates": cands, "ranking": ranked}]
+        chosen = select_finalists(mixed, limit=2)
+        self.assertEqual([c["digest"] for c in chosen], ["d_win"])
+
+    def test_smart_early_prune_and_relay_auto_fast_track_fairness(self) -> None:
+        from ecogym.evolution.loop import _relay_template_keep_rate
+
+        tasks = [SimpleNamespace(id=f"t{i}", dataset="g") for i in range(4)]
+        suite = SimpleNamespace(
+            id="s", digest="sdig", title="s",
+            tasks=lambda kind="train": list(tasks) if kind == "train" else [],
+            gates=SimpleNamespace(min_delta=0.005, confidence=0.95, test="t"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = Path(tmp) / "ledger.sqlite3"
+            # 1) High concurrency (16 >= 8 specs) + relay_screened_positive -> single wave (no 2x wall-time split!)
+            cfg_hi = EvolveConfig(suite="s", generations=4, repeats=2, concurrency=16, early_prune=True)
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo_hi = Evolution(cfg_hi, lp)
+            h_a = SimpleNamespace(digest="da", name="a", agent=SimpleNamespace(model="m"))
+            snap = Snapshot(1, {t.id: "g1" for t in tasks})
+            batch_sizes: list[int] = []
+
+            def fake_pool(batch, *args, **kwargs):
+                batch_sizes.append(len(batch))
+                return [
+                    {"episode": f"ep:{r}:{t.id}", "task": t.id, "harness": h.digest, "role": role,
+                     "candidate": cname, "replicate": r, "guidance": "g1", "status": "finished", "score": 0.2}
+                    for h, role, cname, t, r in batch
+                ]
+
+            with (
+                patch.object(evo_hi, "_recover_episodes", return_value=({}, {})),
+                patch.object(evo_hi, "_run_episode_pool", side_effect=fake_pool),
+            ):
+                evo_hi._episodes(
+                    "evo:hi", 1, [(h_a, "candidate", "a")], snap, "p1",
+                    reused_incumbent=[{"role": "incumbent", "task": t.id, "status": "finished", "score": 0.15}
+                                      for t in tasks],
+                    relay_screened_positive=True,
+                )
+            self.assertEqual(batch_sizes, [8])  # all 8 specs in ONE single wave!
+
+            # Unscreened (relay_screened_positive=False) still splits wave1/wave2 even when concurrency is high
+            batch_sizes.clear()
+            with (
+                patch.object(evo_hi, "_recover_episodes", return_value=({}, {})),
+                patch.object(evo_hi, "_run_episode_pool", side_effect=fake_pool),
+            ):
+                evo_hi._episodes(
+                    "evo:hi", 1, [(h_a, "candidate", "a")], snap, "p1",
+                    reused_incumbent=[{"role": "incumbent", "task": t.id, "status": "finished", "score": 0.15}
+                                      for t in tasks],
+                    relay_screened_positive=False,
+                )
+            self.assertEqual(batch_sizes, [4, 4])
+
+            # 2) Relay auto_fast_track triggers safely on strong-template retention without comparing against seed 0.0
+            completed = [{
+                "stage": 1,
+                "candidates": [
+                    {"name": "r1a", "template_only": False, "changes": [{"path": "instructions.md"}]},
+                    {"name": "r1b", "template_only": True, "changes": [{"path": "template/predictor.py"}]},
+                    {"name": "r1c", "template_only": True, "changes": [{"path": "template/predictor.py"}]},
+                ],
+                "episodes": [
+                    # r1a (prose-only) has 0% keep rate -> excluded from template-modified retention calculation
+                    *[{"role": "candidate", "candidate": "r1a", "task": f"t{i}", "status": "finished",
+                       "predictions": f"/tmp/a{i}.npz", "score": 0.13, "score_status": "ok",
+                       "scored_start": False} for i in range(4)],
+                    # r1b & r1c (template-modified) kept start template on 7/8 = 87.5% >= 0.75!
+                    *[{"role": "candidate", "candidate": "r1b", "task": f"t{i}", "status": "finished",
+                       "predictions": f"/tmp/b{i}.npz", "score": 0.18, "score_status": "ok",
+                       "scored_start": i != 0} for i in range(4)],
+                    *[{"role": "candidate", "candidate": "r1c", "task": f"t{i}", "status": "finished",
+                       "predictions": f"/tmp/c{i}.npz", "score": 0.19, "score_status": "ok",
+                       "scored_start": True} for i in range(4)],
+                ],
+            }]
+            self.assertAlmostEqual(_relay_template_keep_rate(completed), 7 / 8, places=5)
+            view_seed_inc = {
+                "incumbent": "seed_dig",
+                "rounds": [{
+                    "generation": 0, "finished": True,
+                    "episodes": [
+                        {"role": "incumbent", "harness": "seed_dig", "task": f"t{i}", "status": "finished",
+                         "predictions": f"/tmp/s{i}_{r}.npz", "score": 0.14, "score_status": "ok",
+                         "scored_start": False}
+                        for i in range(4) for r in range(2)
+                    ],
+                }],
+            }
+            stage_cands = [{"name": "r2a", "template_only": True}]
+            baseline = {t.id: 0.14 for t in tasks}
+            use_ft, judge_inc = evo_hi._relay_stage_fast_track(
+                2, stage_cands, completed, view_seed_inc, stage_tasks=tasks, incumbent_baseline=baseline,
+            )
+            self.assertTrue(use_ft)
+            self.assertFalse(judge_inc)  # MUST NOT re-score seed's 0.0 naive template; uses agent baseline!
+
+            # If a candidate edited non-template files (template_only=False), relay fast-track stays OFF
+            use_ft_nt, _ = evo_hi._relay_stage_fast_track(
+                2, [{"name": "r2a", "template_only": False}], completed, view_seed_inc,
+                stage_tasks=tasks, incumbent_baseline=baseline,
+            )
+            self.assertFalse(use_ft_nt)
+
+    def test_parallel_screen_templates_and_cross_base_overlap_with_stale_check(self) -> None:
+        import threading
+        import time as _time
+        from dataclasses import replace
+
+        from ecogym.evolution.evolver import template_digest
+
+        bench0 = synthetic_bench(frame=synthetic_frame(days=45))
+        bench0.task = replace(bench0.task, id="g1:a", dataset="g1")
+        bench1 = synthetic_bench(frame=synthetic_frame(days=45))
+        bench1.task = replace(bench1.task, id="g2:b", dataset="g2")
+        stage0 = bench0.stage("calibration_uq")
+        stage1 = bench1.stage("calibration_uq")
+        inc = resolve_harness("seed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            for cname in ("a", "b"):
+                shutil.copytree(inc.root, ws / "work" / "candidates" / cname)
+            (ws / "work" / "proposals").mkdir(parents=True)
+            for vname in ("v1", "v2", "v3", "v4"):
+                vdir = ws / "work" / "variants" / vname
+                shutil.copytree(inc.root / "template", vdir)
+                p = vdir / "predictor.py"
+                p.write_text(p.read_text(encoding="utf-8") + f"\n# VARIANT={vname}\n", encoding="utf-8")
+
+            tools = EvolverTools(
+                root=ws, incumbent=inc, names=("a", "b"), tag="par", smoke=bench0, others=(bench1,),
+                runtime=SimpleNamespace(), limits=Limits(), forbidden=(),
+                deadline=clock.now() + 3600.0, usage=lambda: {}, event=lambda *_: None,
+                generation=2, workers=8,
+            )
+            active = 0
+            peak = 0
+            lock = threading.Lock()
+
+            def fake_judge(b, tpl_dir, stg, runtime, limits=None, cancel=None):
+                nonlocal active, peak
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                _time.sleep(0.05)
+                with lock:
+                    active -= 1
+                s_obj = b.stage(stg)
+                src = (tpl_dir / "predictor.py").read_text(encoding="utf-8")
+                shift = 0.05 if "VARIANT=v" in src else 0.0
+                pred = s_obj.baseline + shift * (s_obj.observed - s_obj.baseline)
+                ev = Evaluation(Genome(src[-12:]), s_obj, pred, np.zeros(len(s_obj.cells), dtype=int))
+                rep = {
+                    "status": "ok", "coverage": 1.0, "score": ev.score(), "fit_seconds": 0.05, "seconds": 0.05,
+                    "errors": [], "stderr": "", "cells": ev.cells(), "forecast_digest": f"fd:{stg}:{shift}",
+                }
+                return rep, ev
+
+            with patch("ecogym.evolution.evolver.judge_program", side_effect=fake_judge):
+                res = tools.screen_templates(["v1", "v2", "v3", "v4"], scope="fast")
+
+            self.assertEqual(len(res["variants"]), 4)
+            self.assertTrue(all(v["status"] == "ok" for v in res["variants"]))
+            self.assertGreaterEqual(peak, 4)  # ran variants concurrently across >= 4 threads!
+            self.assertLessEqual(peak, 8)     # never exceeded workers=8 cap!
+
+            # Cross-base overlap: distinct archived ancestors with orthogonal incremental edits are NOT blocked
+            shared_anc = {f"template/predictor.py:anc_{i}" for i in range(40)}
+            own_a = {f"template/predictor.py:a_{i}" for i in range(10)}
+            own_b = {f"template/predictor.py:b_{i}" for i in range(10)}
+            tools.bases["a"] = "g1a"
+            tools.bases["b"] = "g1r1c"
+            edits = {"a": (shared_anc | own_a, own_a), "b": (shared_anc | own_b, own_b)}
+            share, _ = tools._overlap_score("a", "b", edits)
+            self.assertEqual(share, 0.0)
+
+            # Stale sibling check: editing b after a prior check no longer blocks checking a before b is re-checked
+            tools.bases.clear()
+            pred_a = stage0.observed + 0.2 * np.ones_like(stage0.observed)
+            ev_a = Evaluation(Genome("a"), stage0, pred_a, np.zeros(len(stage0.cells), dtype=int))
+            ev_a1 = Evaluation(Genome("a1"), stage1, stage1.observed + 0.2, np.zeros(len(stage1.cells), dtype=int))
+            p_a = ws / "work" / "candidates" / "a" / "template" / "predictor.py"
+            p_b = ws / "work" / "candidates" / "b" / "template" / "predictor.py"
+            p_a.write_text(p_a.read_text(encoding="utf-8") + "\n# MODEL_A\n", encoding="utf-8")
+            p_b.write_text(p_b.read_text(encoding="utf-8") + "\n# MODEL_B_NEW\n", encoding="utf-8")
+            dig_a = template_digest(ws / "work" / "candidates" / "a" / "template")
+            tools.checks["b"] = {"ok": True}
+            tools._checked_template_digests["b"] = "old_stale_digest"
+            with patch.object(tools, "_get_cached_evals", side_effect=lambda st, d, *a, **kw:
+                              {"g1:a": ev_a, "g2:b": ev_a1} if d == dig_a else None):
+                is_orth, corr, _ = tools._functional_orthogonality("a", "b", edits=edits, use_collected=False)
+            self.assertTrue(is_orth)
+            self.assertIsNone(corr)
+
+    def test_relay_blocks_subthreshold_tail_crash_and_unverified_neg_calibrated_stage1_runner_up(self) -> None:
+        from ecogym.evolution.relay import rank_stage_candidates, select_finalists
+
+        # 1) Exact evo:c3261d4cc844 g1r1b replay: 3/4 wins but mean_delta=+0.0046 < 0.005 AND -0.0411 crash drives
+        #    robust_delta = -0.0309 <= 0 -> MUST NOT beat incumbent or steal a Stage-1 elite beam slot.
+        tasks = [SimpleNamespace(id=f"t{i}", dataset="g") for i in range(4)]
+        baseline = {"t0": 0.0865, "t1": 0.1188, "t2": 0.1403, "t3": 0.1259}
+        cands = [
+            {"name": "r1a", "label": "g1r1a", "digest": "d_r1a", "behavior": "b_r1a"},
+            {"name": "r1b", "label": "g1r1b", "digest": "d_r1b", "behavior": "b_r1b"},
+        ]
+
+        def _ep(cname: str, tid: str, score: float) -> dict[str, object]:
+            return {
+                "role": "candidate", "candidate": cname, "task": tid, "status": "finished",
+                "score": score, "score_status": "ok", "score_rejudged": False,
+            }
+
+        entries = [
+            _ep("r1a", "t0", 0.0891), _ep("r1a", "t1", 0.1072), _ep("r1a", "t2", 0.1463), _ep("r1a", "t3", 0.1521),
+            _ep("r1b", "t0", 0.1188), _ep("r1b", "t1", 0.1401), _ep("r1b", "t2", 0.0993), _ep("r1b", "t3", 0.1317),
+        ]
+        ranked = rank_stage_candidates(cands, entries, tasks, incumbent_baseline=baseline)
+        by_name = {r["name"]: r for r in ranked}
+        self.assertTrue(by_name["r1a"]["beats_incumbent"], by_name["r1a"])
+        self.assertFalse(by_name["r1b"]["beats_incumbent"], by_name["r1b"])
+
+        # 2) Even when an earlier-stage runner-up cleared mean >= 0.005 (+0.006) with a tail crash (robust_norm <= 0),
+        #    if Stage-2 cross-checking drags its calibrated_delta <= 0 and it was never verified on Stage 2,
+        #    select_finalists MUST drop it instead of wasting a full final gate.
+        stages_unverified_tail = [
+            {
+                "stage": 1,
+                "candidates": [
+                    {"name": "r1a", "label": "g1r1a", "digest": "d_lead", "behavior": "b_lead"},
+                    {"name": "r1b", "label": "g1r1b", "digest": "d_weak", "behavior": "b_weak"},
+                ],
+                "ranking": [
+                    {"name": "r1a", "label": "g1r1a", "digest": "d_lead", "beats_incumbent": True,
+                     "paired": 4, "better": 3, "total_tasks": 4, "mean_delta": 0.008, "win_rate": 0.75,
+                     "task_deltas": [
+                         {"task": "t0", "incumbent": 0.12, "delta": 0.012},
+                         {"task": "t1", "incumbent": 0.12, "delta": 0.012},
+                         {"task": "t2", "incumbent": 0.12, "delta": 0.012},
+                         {"task": "t3", "incumbent": 0.12, "delta": -0.004},
+                     ]},
+                    {"name": "r1b", "label": "g1r1b", "digest": "d_weak", "beats_incumbent": True,
+                     "paired": 4, "better": 3, "total_tasks": 4, "mean_delta": 0.006, "win_rate": 0.75,
+                     "task_deltas": [
+                         {"task": "t0", "incumbent": 0.12, "delta": 0.024},
+                         {"task": "t1", "incumbent": 0.12, "delta": 0.022},
+                         {"task": "t2", "incumbent": 0.12, "delta": 0.018},
+                         {"task": "t3", "incumbent": 0.12, "delta": -0.040},
+                     ]},
+                ],
+            },
+            {
+                "stage": 2,
+                "candidates": [
+                    {"name": "r2_lead", "label": "g1r1a", "digest": "d_lead", "behavior": "b_lead",
+                     "carried_leader": True},
+                    {"name": "r2a", "label": "g1r2a", "digest": "d_r2a", "behavior": "b_r2a"},
+                ],
+                "ranking": [
+                    {"name": "r2_lead", "label": "g1r1a", "digest": "d_lead", "beats_incumbent": False,
+                     "paired": 4, "better": 1, "total_tasks": 4, "mean_delta": -0.030, "win_rate": 0.25,
+                     "task_deltas": [
+                         {"task": "t4", "incumbent": 0.15, "delta": -0.025},
+                         {"task": "t5", "incumbent": 0.15, "delta": -0.035},
+                         {"task": "t6", "incumbent": 0.15, "delta": 0.010},
+                         {"task": "t7", "incumbent": 0.15, "delta": -0.070},
+                     ]},
+                    {"name": "r2a", "label": "g1r2a", "digest": "d_r2a", "beats_incumbent": False,
+                     "paired": 4, "better": 2, "total_tasks": 4, "mean_delta": 0.004, "win_rate": 0.50,
+                     "task_deltas": [
+                         {"task": "t4", "incumbent": 0.15, "delta": -0.009},
+                         {"task": "t5", "incumbent": 0.15, "delta": 0.043},
+                         {"task": "t6", "incumbent": 0.15, "delta": 0.019},
+                         {"task": "t7", "incumbent": 0.15, "delta": -0.037},
+                     ]},
+                ],
+            },
+        ]
+        self.assertEqual(select_finalists(stages_unverified_tail, limit=2), [])
+
+
+class ColabV4V5ForensicOptimizationTests(unittest.TestCase):
+    """Regression tests for empirical fixes from Colab V4 (evo:c3261d4cc844) and V5 (evo:79607e36aac1)."""
+
+    def test_keep_rate_uses_agent_round_winner_after_fast_track_adoption(self) -> None:
+        from ecogym.evolution.loop import _recent_template_keep_rate
+
+        def _ep(harness: str, kept: bool) -> dict[str, object]:
+            return {
+                "status": "finished", "predictions": "p.npz", "score": 0.18,
+                "score_status": "ok", "score_rejudged": False,
+                "harness": harness, "scored_start": kept, "fast_track": False,
+            }
+
+        # Replay V4 R2 -> R3(fast_track adopted g3a) -> R4 keep-rate check:
+        # R2 had seed (0/16), g2a (16/16), g2b (16/16) with incumbent_after=g2b.
+        # R3 adopted g3a via fast_track (no agent episodes). R4 MUST read g2b's 16/16 = 1.0, NOT all-48 (66.7%)!
+        v4_view = {
+            "incumbent": "g3a",
+            "rounds": [
+                {
+                    "generation": 2, "finished": True, "incumbent_after": "g2b",
+                    "episodes": (
+                        [_ep("seed", False) for _ in range(16)]
+                        + [_ep("g2a", True) for _ in range(16)]
+                        + [_ep("g2b", True) for _ in range(16)]
+                    ),
+                },
+                {
+                    "generation": 3, "finished": True, "incumbent_after": "g3a",
+                    "episodes": [{"fast_track": True, "harness": "g3a", "status": "finished", "score": 0.181}],
+                },
+            ],
+        }
+        self.assertAlmostEqual(_recent_template_keep_rate(v4_view), 1.0, places=4)
+
+        # Replay V5 R3 -> R4(fast_track adopted g4a) -> R5 keep-rate check:
+        # R3 had seed (0/16), g3a (15/16), g3b (10/16) with incumbent_after=g3a -> MUST return 15/16 = 0.9375!
+        v5_view = {
+            "incumbent": "g4a",
+            "rounds": [
+                {
+                    "generation": 3, "finished": True, "incumbent_after": "g3a",
+                    "episodes": (
+                        [_ep("seed", False) for _ in range(16)]
+                        + [_ep("g3a", True) for _ in range(15)] + [_ep("g3a", False)]
+                        + [_ep("g3b", True) for _ in range(10)] + [_ep("g3b", False) for _ in range(6)]
+                    ),
+                },
+                {
+                    "generation": 4, "finished": True, "incumbent_after": "g4a",
+                    "episodes": [{"fast_track": True, "harness": "g4a", "status": "finished", "score": 0.172}],
+                },
+            ],
+        }
+        self.assertAlmostEqual(_recent_template_keep_rate(v5_view), 15 / 16, places=4)
+
+        # Safety guard: if that agent round's winner (incumbent_after) was agent-dependent (1/4 kept in relay),
+        # high-keep rejected candidates MUST NOT pull it over AUTO_FAST_TRACK_KEEP!
+        agent_dep_view = {
+            "incumbent": "g2_ft",
+            "rounds": [
+                {
+                    "generation": 1, "finished": True, "incumbent_after": "g1_agent_dep",
+                    "episodes": [{"fast_track": True, "harness": "g1_agent_dep", "status": "finished", "score": 0.2}],
+                    "relay_stages": [{
+                        "stage": 1,
+                        "episodes": (
+                            [_ep("g1_agent_dep", True)] + [_ep("g1_agent_dep", False) for _ in range(3)]
+                            + [_ep("g1_rejected", True) for _ in range(12)]
+                        ),
+                    }],
+                },
+            ],
+        }
+        self.assertEqual(_recent_template_keep_rate(agent_dep_view), 0.0)
+
+    def test_select_local_finalists_caps_n8_bonferroni_and_preserves_beam_diversity(self) -> None:
+        from dataclasses import asdict
+
+        from ecogym.evaluation.suite import SuiteGates
+        from ecogym.evolution.relay import select_local_finalists
+
+        def _smoke(deltas: list[float]) -> dict[str, object]:
+            return {
+                "tasks": {
+                    f"t{i}": {"status": "ok", "score": 0.18 + d, "incumbent_score": 0.18, "coverage": 1.0}
+                    for i, d in enumerate(deltas)
+                }
+            }
+
+        # Case 1 (V4 R5 pattern): Branch 1 has a (+0.004) & b (degraded -0.031, 0/8);
+        # Branch 2 has c (+0.002) & d (+0.011). Cap=2 must drop b (degraded) and c, keeping [a, d] (1 per branch)!
+        cands_v4 = [
+            {"name": "a", "beam_branch": 1, "smoke": _smoke([0.004, 0.005, 0.003, 0.006, 0.002, 0.007, -0.001, 0.006])},
+            {"name": "b", "beam_branch": 1, "smoke": _smoke([-0.031] * 8)},
+            {"name": "c", "beam_branch": 2, "smoke": _smoke([0.002, 0.003, 0.001, 0.002, 0.004, -0.002, 0.003, 0.003])},
+            {"name": "d", "beam_branch": 2, "smoke": _smoke([0.011, 0.012, 0.010, 0.009, 0.014, 0.011, 0.008, 0.013])},
+        ]
+        kept_1, pruned_1 = select_local_finalists(cands_v4, limit=2, total_tasks=8)
+        self.assertEqual([c["name"] for c in kept_1], ["a", "d"])
+        self.assertEqual([c["name"] for c, _ in pruned_1], ["b", "c"])
+        self.assertIn("本地检验整体退化", pruned_1[0][1])
+        self.assertIn("Bonferroni 检验力", pruned_1[1][1])
+
+        # Case 2 (V5 R7 pattern): Branch 1 a & b are BOTH locally degraded; Branch 2 c & d are both strong.
+        # Both a & b must be pruned, letting BOTH strong Branch 2 candidates [c, d] enter hidden evaluation!
+        cands_v5 = [
+            {
+                "name": "a", "beam_branch": 1,
+                "smoke": _smoke([-0.008, -0.007, -0.009, -0.006, -0.008, -0.010, 0.001, 0.001]),
+            },
+            {
+                "name": "b", "beam_branch": 1,
+                "smoke": _smoke([-0.012, -0.011, -0.015, -0.010, -0.012, -0.014, 0.002, 0.001]),
+            },
+            {"name": "c", "beam_branch": 2, "smoke": _smoke([0.008, 0.009, 0.007, 0.006, 0.010, 0.009, -0.001, 0.008])},
+            {"name": "d", "beam_branch": 2, "smoke": _smoke([0.012, 0.013, 0.011, 0.010, 0.014, 0.012, 0.009, 0.015])},
+        ]
+        kept_2, pruned_2 = select_local_finalists(cands_v5, limit=2, total_tasks=8)
+        self.assertEqual([c["name"] for c in kept_2], ["c", "d"])
+        self.assertEqual([c["name"] for c, _ in pruned_2], ["a", "b"])
+
+        # Case 3: End-to-end _collect_beam_candidates on N=8 signed_rank (95%, candidates=4, beam_width=2)
+        # verifies local_pruned candidates are logged as candidate_rejected and ONLY k=2 advance to candidate_proposed,
+        # AND Branch-2 sibling slot warnings (`候选 a 和 b`) are cleanly remapped to `候选 c（分支 2） 和 d（分支 2）`!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lp = root / "ledger.sqlite3"
+            tasks_8 = [SimpleNamespace(id=f"t{i}", dataset="g") for i in range(8)]
+            suite_8 = SimpleNamespace(
+                id="s8", title="s8", train=[t.id for t in tasks_8], holdout=[], digest="sd8",
+                gates=SuiteGates(min_delta=0.005, confidence=0.95, test="signed_rank"),
+                tasks=lambda _: tasks_8,
+            )
+            cfg = EvolveConfig(suite="s8", generations=4, candidates=4, beam_width=2, relay_stages=1)
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite_8):
+                evo = Evolution(cfg, lp)
+
+            agent = resolve_harness("seed").agent
+            h_inc = SimpleNamespace(name="inc", digest="d_inc", root=root / "none", agent=agent)
+            h_el2 = SimpleNamespace(name="el2", digest="d_el2", root=root / "none", agent=agent)
+            h_c = {
+                lbl: SimpleNamespace(name=lbl, digest=f"d_{lbl}", root=root / "none", agent=agent)
+                for lbl in ("a1", "b1", "a2", "b2")
+            }
+            run_id = "evo:beam_local_screen"
+            with Ledger(lp) as ledger:
+                ledger.append(run_id, "evolve_started", {
+                    "config": cfg.to_dict(), "suite": {"id": "s8", "train": [t.id for t in tasks_8], "digest": "sd8"},
+                    "seed": {"digest": "d_inc", "behavior": "beh:d_inc", "name": "inc"},
+                })
+                ledger.append(run_id, "round_started", {"generation": 5, "incumbent": "d_inc"})
+
+            out1 = {
+                "session": {"status": "finished", "seconds": 2.0, "tokens": 100, "metered_tokens": 50,
+                            "llm_calls": 1, "answered_calls": 1, "failed_calls": 0, "final_text": "b1"},
+                "candidates": [
+                    {
+                        "name": "a", "status": "proposed", "ok": True, "digest": "d_a1", "harness": h_c["a1"],
+                        "summary": "b1-good", "proposal": "# 候选 a\n\n" + "x" * 90, "agent": asdict(agent),
+                        "changes": [{"path": "template/predictor.py", "patch": "+a"}], "problems": [], "warnings": [],
+                        "smoke": cands_v4[0]["smoke"],
+                    },
+                    {
+                        "name": "b", "status": "proposed", "ok": True, "digest": "d_b1", "harness": h_c["b1"],
+                        "summary": "b1-degraded", "proposal": "# 候选 b\n\n" + "y" * 90, "agent": asdict(agent),
+                        "changes": [{"path": "template/predictor.py", "patch": "+b"}], "problems": [], "warnings": [],
+                        "smoke": cands_v4[1]["smoke"],
+                    },
+                ],
+            }
+            out2 = {
+                "session": {"status": "finished", "seconds": 2.0, "tokens": 100, "metered_tokens": 50,
+                            "llm_calls": 1, "answered_calls": 1, "failed_calls": 0, "final_text": "b2"},
+                "candidates": [
+                    {
+                        "name": "a", "status": "proposed", "ok": True, "digest": "d_a2", "harness": h_c["a2"],
+                        "summary": "b2-mid", "proposal": "# 候选 a\n\n" + "z" * 90, "agent": asdict(agent),
+                        "changes": [{"path": "template/predictor.py", "patch": "+c"}], "problems": [],
+                        "warnings": ["候选 a 和 b 都从 g4a 出发，改动有 55% 相同"],
+                        "smoke": cands_v4[2]["smoke"],
+                    },
+                    {
+                        "name": "b", "status": "proposed", "ok": True, "digest": "d_b2", "harness": h_c["b2"],
+                        "summary": "b2-best", "proposal": "# 候选 b\n\n" + "w" * 90, "agent": asdict(agent),
+                        "changes": [{"path": "template/predictor.py", "patch": "+d"}], "problems": [],
+                        "warnings": ["候选 b 与 a 共享较多模板骨架代码（行重叠 70%），属功能正交模型"],
+                        "smoke": cands_v4[3]["smoke"],
+                    },
+                ],
+            }
+            with patch("ecogym.evolution.loop.behavior_digest", side_effect=lambda h: f"beh:{h.digest}"):
+                found, _ = evo._collect_beam_candidates(
+                    run_id, 5, h_inc,
+                    [(0, {"label": "g4inc"}, h_inc, out1), (1, {"label": "g4el2"}, h_el2, out2)],
+                    {"beh:d_inc", "beh:d_el2"}, budget=4, chosen_model="m",
+                )
+            self.assertEqual([c["name"] for c in found], ["a", "d"])
+            view = evo.view(run_id)
+            by_name = {c["name"]: c for c in view["rounds"][-1]["candidates"]}
+            self.assertEqual(by_name["a"]["status"], "proposed")
+            self.assertEqual(by_name["d"]["status"], "proposed")
+            self.assertEqual(by_name["b"]["status"], "local_pruned")
+            self.assertEqual(by_name["c"]["status"], "local_pruned")
+            # Branch-2 sibling slot warning remapping: both slots accurately renamed to c and d!
+            self.assertIn("候选 c（分支 2） 和 d（分支 2）", by_name["c"]["warnings"][0])
+            self.assertIn("候选 d（分支 2） 与 c（分支 2）", by_name["d"]["warnings"][0])
+
+    def test_tightened_runtime_caps_sort_index_diagnostic_and_ecotk_helper_detection(self) -> None:
+        from ecogym.episodes.tools import template_structure_warnings
+        from ecogym.evolution.evolver import (
+            SCREEN_TASK_FIT_SECONDS,
+            SCREEN_TASK_TOTAL_SECONDS,
+            TEMPLATE_HARD_MAX_LOCAL_SECONDS,
+            template_warnings,
+        )
+        from ecogym.evolution.relay import SEVERE_SLOW_RUNTIME_SECONDS
+
+        # 1) Tightened runtime caps preserve strict ordering
+        self.assertEqual(TEMPLATE_HARD_MAX_LOCAL_SECONDS, 90.0)
+        self.assertEqual(SCREEN_TASK_TOTAL_SECONDS, 120.0)
+        self.assertEqual(SCREEN_TASK_FIT_SECONDS, 90.0)
+        self.assertEqual(SEVERE_SLOW_RUNTIME_SECONDS, 75.0)
+        self.assertLess(TEMPLATE_HARD_MAX_LOCAL_SECONDS, SCREEN_TASK_TOTAL_SECONDS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tpl = Path(tmp) / "template"
+            (tpl / "ecotk").mkdir(parents=True)
+            # Built-in ecotk files do NOT count as user-split helpers
+            for builtin in ("__init__.py", "backtest.py", "features.py", "models.py"):
+                (tpl / "ecotk" / builtin).write_text("# builtin\n", encoding="utf-8")
+
+            # 2) Unconditional history.sort_index() inside forecast() triggers O(T^2 log T) warning
+            (tpl / "predictor.py").write_text(
+                "class Predictor:\n"
+                "    def forecast(self, history):\n"
+                "        history = history.sort_index()\n"
+                "        return {'y': [float(history['y'].iloc[-1])]}\n",
+                encoding="utf-8",
+            )
+            warns_bad = template_structure_warnings(tpl)
+            self.assertTrue(any(".sort_index()" in w and "O(T² log T)" in w for w in warns_bad), warns_bad)
+
+            # Guarded by is_monotonic_increasing stays silent
+            (tpl / "predictor.py").write_text(
+                "class Predictor:\n"
+                "    def forecast(self, history):\n"
+                "        if not history.index.is_monotonic_increasing:\n"
+                "            history = history.sort_index()\n"
+                "        return {'y': [float(history['y'].iloc[-1])]}\n",
+                encoding="utf-8",
+            )
+            warns_ok = template_structure_warnings(tpl)
+            self.assertFalse(any(".sort_index()" in w for w in warns_ok), warns_ok)
+
+            # 3) Custom helper module under template/ecotk/ suppresses false "未拆分辅助模块" warning,
+            #    while >500-line monolith still receives a targeted reminder naming the helper count.
+            dummy_rep = {"t0": {"status": "ok", "score": 0.2, "coverage": 1.0, "seconds": 5.0, "cells": []}}
+            dummy_ref = {"t0": {"status": "ok", "score": 0.19}}
+            (tpl / "predictor.py").write_text("\n".join(f"x_{i} = {i}" for i in range(300)) + "\n", encoding="utf-8")
+            w_no_helper = template_warnings(dummy_rep, dummy_ref, main="t0", template_dir=tpl)
+            self.assertTrue(any("且未拆分辅助模块" in w for w in w_no_helper), w_no_helper)
+
+            (tpl / "ecotk" / "phase_member.py").write_text("def member(): return 0.0\n", encoding="utf-8")
+            w_with_helper_300 = template_warnings(dummy_rep, dummy_ref, main="t0", template_dir=tpl)
+            self.assertFalse(any("可编辑性提醒" in w for w in w_with_helper_300), w_with_helper_300)
+
+            (tpl / "predictor.py").write_text("\n".join(f"x_{i} = {i}" for i in range(550)) + "\n", encoding="utf-8")
+            w_with_helper_550 = template_warnings(dummy_rep, dummy_ref, main="t0", template_dir=tpl)
+            self.assertTrue(any("已拆分 1 个辅助模块" in w for w in w_with_helper_550), w_with_helper_550)
+            self.assertFalse(any("且未拆分辅助模块" in w for w in w_with_helper_550), w_with_helper_550)
+
+
+class ColabV6ForensicOptimizationTests(unittest.TestCase):
+    """Regression tests for V6 Colab runs (evo:9d5878ec4d29 Greenhouse & evo:462bb7b7b6f8 Microcosm)."""
+
+    def test_winners_curse_guard_blocks_stochastic_adopting_round_reuse_and_baseline(self) -> None:
+        from ecogym.evaluation.suite import SuiteGates
+        from ecogym.evolution.loop import INCUMBENT_REUSE_MAX_AGE_ROUNDS, STOCHASTIC_INCUMBENT_REUSE_MAX_AGE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lp = root / "ledger.sqlite3"
+            tasks = [SimpleNamespace(id=f"t{i}", dataset="g") for i in range(4)]
+            suite = SimpleNamespace(
+                id="s4", title="s4", train=[t.id for t in tasks], holdout=[], digest="sd4",
+                gates=SuiteGates(min_delta=0.005, confidence=0.95, test="t"),
+                tasks=lambda _: tasks,
+            )
+            cfg = EvolveConfig(suite="s4", generations=8, candidates=2, repeats=2, reuse_incumbent=True)
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo = Evolution(cfg, lp)
+            snap = SimpleNamespace(until=0, guidance={t.id: "g1" for t in tasks})
+            h_g1b = _fake_harness("g1b", "d_g1b")
+            h_g6a = _fake_harness("g6a", "d_g6a")
+
+            def _make_eps(harness: str, role: str, kept_n: int, score: float, gen: int) -> list[dict[str, object]]:
+                eps = []
+                idx = 0
+                for t in tasks:
+                    for rep in range(2):
+                        eps.append({
+                            "episode": f"ep:g{gen}:{harness}:{t.id}:{rep}",
+                            "task": t.id, "harness": harness, "role": role,
+                            "candidate": "b" if role == "candidate" else None,
+                            "replicate": rep, "guidance": "g1", "status": "finished",
+                            "score": score, "score_status": "ok", "score_rejudged": False,
+                            "scored_start": idx < kept_n, "predictions": "p.npz",
+                        })
+                        idx += 1
+                return eps
+
+            # 1) Stochastic adopting round (R1 g1b: role="candidate", kept=2/8=25% < 85%) -> MUST NOT be reused
+            #    as incumbent OR frozen as relay baseline (prevents 4-round Winner's Curse poisoning!)
+            view_r1 = {
+                "rounds": [{
+                    "generation": 1, "finished": True, "plan": {"measurement": "m1"},
+                    "episodes": _make_eps("d_g1b", "candidate", kept_n=2, score=0.2109, gen=1),
+                }]
+            }
+            with patch.object(evo, "_evaluation", return_value=object()):
+                self.assertIsNone(evo._reusable_incumbent_episodes(view_r1, h_g1b, snap, "m1", generation=2))
+            self.assertEqual(evo._incumbent_baseline(view_r1, h_g1b, snap), {})
+
+            # 2) Once R2 runs unbiased role="incumbent" episodes (still stochastic kept=2/8), reuse is allowed
+            #    up to STOCHASTIC_INCUMBENT_REUSE_MAX_AGE (2 rounds: R3, R4) and expires at R5!
+            view_r2 = {
+                "rounds": [
+                    *view_r1["rounds"],
+                    {
+                        "generation": 2, "finished": True, "plan": {"measurement": "m1"},
+                        "episodes": _make_eps("d_g1b", "incumbent", kept_n=2, score=0.1915, gen=2),
+                    },
+                ]
+            }
+            with patch.object(evo, "_evaluation", return_value=object()):
+                self.assertIsNotNone(evo._reusable_incumbent_episodes(view_r2, h_g1b, snap, "m1", generation=3))
+                self.assertIsNotNone(
+                    evo._reusable_incumbent_episodes(
+                        view_r2, h_g1b, snap, "m1", generation=2 + STOCHASTIC_INCUMBENT_REUSE_MAX_AGE
+                    )
+                )
+                self.assertIsNone(
+                    evo._reusable_incumbent_episodes(
+                        view_r2, h_g1b, snap, "m1", generation=2 + STOCHASTIC_INCUMBENT_REUSE_MAX_AGE + 1
+                    )
+                )
+            bl_r2 = evo._incumbent_baseline(view_r2, h_g1b, snap)
+            self.assertEqual(len(bl_r2), 4)
+            self.assertAlmostEqual(bl_r2["t0"], 0.1915, places=4)
+
+            # 3) Deterministic template-kept adopting round (R6 g6a: role="candidate", kept=8/8=100% >= 85%)
+            #    has zero Winner's Curse -> full INCUMBENT_REUSE_MAX_AGE_ROUNDS (4 rounds) reuse & baseline!
+            view_r6 = {
+                "rounds": [{
+                    "generation": 6, "finished": True, "plan": {"measurement": "m1"},
+                    "episodes": _make_eps("d_g6a", "candidate", kept_n=8, score=0.1784, gen=6),
+                }]
+            }
+            with patch.object(evo, "_evaluation", return_value=object()):
+                self.assertIsNotNone(
+                    evo._reusable_incumbent_episodes(
+                        view_r6, h_g6a, snap, "m1", generation=6 + INCUMBENT_REUSE_MAX_AGE_ROUNDS
+                    )
+                )
+            self.assertEqual(len(evo._incumbent_baseline(view_r6, h_g6a, snap)), 4)
+
+    def test_local_finalists_protects_fast_track_and_positive_template_over_unscreened_candidate(self) -> None:
+        from ecogym.evolution.relay import select_local_finalists
+
+        def _smoke(deltas: list[float]) -> dict[str, object]:
+            return {
+                "tasks": {
+                    f"t{i}": {"status": "ok", "score": 0.18 + d, "incumbent_score": 0.18, "coverage": 1.0}
+                    for i, d in enumerate(deltas)
+                }
+            }
+
+        # Exact replay of V6 evo:9d5878ec4d29 R7:
+        # a: template_only=True, +0.0033 (6/8 better, 1 noisy local dip -0.0040)
+        # b: template_only=False (hooks/instructions only, smoke=None)
+        # c: template_only=True, +0.0019 (6/8 better); d: template_only=True, +0.0013 (6/8 better)
+        r7_cands = [
+            {
+                "name": "a", "beam_branch": 1, "template_only": True,
+                "smoke": _smoke([0.006, 0.005, 0.004, 0.006, 0.005, 0.005, -0.0006, -0.0040]),
+            },
+            {"name": "b", "beam_branch": 1, "template_only": False, "smoke": None},
+            {
+                "name": "c", "beam_branch": 2, "template_only": True,
+                "smoke": _smoke([0.003, 0.003, 0.002, 0.003, 0.002, 0.003, -0.0002, -0.0003]),
+            },
+            {
+                "name": "d", "beam_branch": 2, "template_only": True,
+                "smoke": _smoke([0.002, 0.002, 0.002, 0.002, 0.001, 0.002, -0.0001, -0.0009]),
+            },
+        ]
+        # Both with prefer_template_only=True (fast-track active) AND False, positive template 'a' MUST beat 'b'!
+        for pref in (True, False):
+            kept, pruned = select_local_finalists(r7_cands, limit=2, total_tasks=8, prefer_template_only=pref)
+            self.assertEqual([c["name"] for c in kept], ["a", "c"], f"prefer_template_only={pref}")
+            self.assertEqual([c["name"] for c, _ in pruned], ["b", "d"], f"prefer_template_only={pref}")
+
+    def test_aimd_429_pacing_escalates_and_decays_smoothly(self) -> None:
+        from ecogym.episodes.gateway import _UpstreamLimiter
+
+        clk = [100.0]
+        lim = _UpstreamLimiter(max_inflight=8, min_inflight=2, clock_fn=lambda: clk[0])
+        # 1st 429 -> 0.15s; 2nd -> 0.225s; 3rd -> 0.3375s
+        for expected in (0.15, 0.225, 0.3375):
+            lim.inflight = 1
+            lim.release(ok=False, now=clk[0], retry_after=2.0)
+            self.assertAlmostEqual(lim._pace_step, expected, places=4)
+        # Single ok=True MUST NOT slam _pace_step back to 0.0 (eliminates 429 thundering-herd storms!)
+        lim.inflight = 1
+        lim.release(ok=True, now=clk[0] + 3.0)
+        self.assertAlmostEqual(lim._pace_step, 0.3375, places=4)
+        # After 4 consecutive ok=True, _pace_step decays smoothly by 0.75x
+        for i in range(3):
+            lim.inflight = 1
+            lim.release(ok=True, now=clk[0] + 4.0 + i)
+        self.assertAlmostEqual(lim._pace_step, round(0.3375 * 0.75, 4), places=4)
+
+    def test_promote_relay_finalists_avoids_self_referential_sibling_warning(self) -> None:
+        from ecogym.evaluation.suite import SuiteGates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lp = root / "ledger.sqlite3"
+            tasks = [SimpleNamespace(id="t0", dataset="g")]
+            suite = SimpleNamespace(
+                id="s1", title="s1", train=["t0"], holdout=[], digest="sd1",
+                gates=SuiteGates(min_delta=0.005, confidence=0.95, test="t"),
+                tasks=lambda _: tasks,
+            )
+            cfg = EvolveConfig(suite="s1", generations=2, candidates=2, relay_stages=2)
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo = Evolution(cfg, lp)
+            h_inc = _fake_harness("inc", "d_inc")
+            h_a = _fake_harness("a", "d_a")
+            h_b = _fake_harness("b", "d_b")
+            run_id = "evo:warn_remap"
+            with Ledger(lp) as ledger:
+                ledger.append(run_id, "evolve_started", {
+                    "config": cfg.to_dict(), "suite": {"id": "s1", "train": ["t0"], "digest": "sd1"},
+                    "seed": {"digest": "d_inc", "behavior": "beh:d_inc", "name": "inc"},
+                })
+                ledger.append(run_id, "round_started", {"generation": 1, "incumbent": "d_inc"})
+            stages = [{
+                "stage": 1,
+                "candidates": [
+                    {"name": "r1a", "local_name": "a", "label": "g1r1a", "digest": "d_a", "behavior": "beh:d_a",
+                     "summary": "s1", "proposal": "# 候选 a\n\n" + "x" * 90,
+                     "warnings": ["候选 a 与 b 共享较多模板骨架代码（行重叠 96%）"]},
+                    {"name": "r1b", "local_name": "b", "label": "g1r1b", "digest": "d_b", "behavior": "beh:d_b",
+                     "summary": "s2", "proposal": "# 候选 b\n\n" + "y" * 90, "warnings": []},
+                ],
+                "ranking": [
+                    {"name": "r1b", "label": "g1r1b", "digest": "d_b", "beats_incumbent": True,
+                     "paired": 1, "better": 1, "total_tasks": 1, "mean_delta": 0.02, "win_rate": 1.0,
+                     "task_deltas": [{"task": "t0", "incumbent": 0.14, "delta": 0.02}]},
+                    {"name": "r1a", "label": "g1r1a", "digest": "d_a", "beats_incumbent": True,
+                     "paired": 1, "better": 1, "total_tasks": 1, "mean_delta": 0.01, "win_rate": 1.0,
+                     "task_deltas": [{"task": "t0", "incumbent": 0.14, "delta": 0.01}]},
+                ],
+            }]
+            with (
+                patch("ecogym.evolution.loop.resolve", side_effect={"d_a": h_a, "d_b": h_b}.get),
+                patch("ecogym.evolution.loop.behavior_digest", side_effect=lambda h: f"beh:{h.digest}"),
+            ):
+                evo._promote_relay_finalists(run_id, 1, h_inc, stages)
+            view = evo.view(run_id)
+            cand_b = next(c for c in view["rounds"][-1]["candidates"] if c["name"] == "b")
+            self.assertIn("候选 b（g1r1a） 与 原同段槽位 b", cand_b["warnings"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

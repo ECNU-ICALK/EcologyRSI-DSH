@@ -50,13 +50,14 @@ menu = ["persistence"]
 tie_tolerance = 1e-12
 
 [protocol]
+# Aligned to 15-day well slots across 40 wells (20 communities x 2 envs): 10/8/8/8/6 complete wells, zero split wells.
 kind = "four_stage"
-train_fraction = 0.64
-feedback_fraction = 0.45
-development_fraction = 0.18
+train_fraction = 0.649
+feedback_fraction = 0.305
+development_fraction = 0.201
 feedback_gap = 1
 embargo = 3
-calibration_percent = 65
+calibration_percent = 56
 min_fit_origins = 40
 min_fit_blocks = 10
 min_uq_rows = 30

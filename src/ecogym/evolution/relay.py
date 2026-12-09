@@ -16,7 +16,7 @@ from typing import Any
 
 from ..episodes.judge import score_usable
 from ..evaluation.suite import signed_rank_critical
-from ..kernel.canonical import is_finite
+from ..kernel.canonical import finite_float, is_finite
 from ..task.spec import TaskSpec
 from .fold import SCORED_STATUSES
 
@@ -31,7 +31,9 @@ def effective_relay_candidates(candidates: int, relay_candidates: int) -> int:
 
 MIN_STAGE_MINUTES = 15.0  # evolver minutes each relay stage needs at least; fewer stages run otherwise
 TAIL_TOLERANCE = 0.0005  # single-task dip below this noise floor does not incur tail penalty (matches PARETO_TIE)
-SEVERE_SLOW_RUNTIME_SECONDS = 180.0  # local runtime above which a runner-up risks hidden judge timeout
+RELAY_SPLIT_MIN_DELTA = 0.002  # minimum mean_delta for a 50%-split (e.g. 2/4) relay batch to count as beating incumbent
+RELAY_TAIL_CRASH_MIN_DELTA = 0.005  # minimum mean_delta when a single-task crash drives robust_delta <= 0 on >= 4 tasks
+SEVERE_SLOW_RUNTIME_SECONDS = 75.0  # local runtime above which a runner-up risks hidden judge timeout
 _SLOW_TASK_SEC_RE = re.compile(r"单任务最高耗时\s*([0-9]+(?:\.[0-9]+)?)s")
 _JUDGE_TIMEOUT_STATUSES = frozenset({"timeout", "fit_timeout"})
 
@@ -157,6 +159,38 @@ def _hodges_lehmann(deltas: Sequence[float]) -> float | None:
     return 0.5 * (walsh[mid - 1] + walsh[mid])
 
 
+def _relay_beats_incumbent(
+    *,
+    paired: int,
+    better: int,
+    mean_delta: float | None,
+    hl_delta: float | None,
+    robust_delta: float | None,
+) -> bool:
+    """Whether a relay screening candidate shows credible net improvement over incumbent.
+
+    Blocks three observed failure modes from hijacking relay leadership and wasting final-gate episodes:
+    1) A single-task outlier pulling ``mean_delta > 0`` while the Hodges-Lehmann median ``hl_delta <= 0``.
+    2) Exact 50%-split noise on >= 4 tasks (e.g. 2/4 wins with ``+0.001`` mean and negative ``robust_delta``).
+    3) Sub-threshold tail-crashing candidates on >= 4 tasks (e.g. 3/4 with ``mean_delta < 0.005`` AND a single-task
+       regression deep enough to drive ``robust_delta <= 0`` — such as ``g1r1b``'s ``+0.0046`` mean / ``-0.0411`` dip).
+    """
+
+    if paired <= 0 or mean_delta is None or mean_delta <= 0.0 or better < paired / 2.0:
+        return False
+    if hl_delta is not None and hl_delta <= 0.0:
+        return False
+    if paired >= 4:
+        if better <= paired / 2.0:
+            if mean_delta < RELAY_SPLIT_MIN_DELTA:
+                return False
+            if robust_delta is not None and robust_delta <= 0.0:
+                return False
+        elif mean_delta < RELAY_TAIL_CRASH_MIN_DELTA and robust_delta is not None and robust_delta <= 0.0:
+            return False
+    return True
+
+
 def rank_stage_candidates(
     candidates: Sequence[Mapping[str, Any]],
     entries: Sequence[Mapping[str, Any]],
@@ -236,7 +270,13 @@ def rank_stage_candidates(
         tail_loss = max(0.0, -(min_delta or 0.0) - TAIL_TOLERANCE) if min_delta is not None else 0.0
         robust_delta = (hl_delta - tail_loss) if hl_delta is not None else None
         win_rate = better / paired if paired else 0.0
-        beats = bool(paired > 0 and mean_delta is not None and mean_delta > 0.0 and better >= paired / 2.0)
+        beats = _relay_beats_incumbent(
+            paired=paired,
+            better=better,
+            mean_delta=mean_delta,
+            hl_delta=hl_delta,
+            robust_delta=robust_delta,
+        )
         ranked.append({
             "name": name,
             "label": str(candidate.get("label") or name),
@@ -483,7 +523,15 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             loc_signal = _hodges_lehmann(stage_norm_per_task or stage_per_task)
             st_paired = len(stage_per_task)
             st_better = sum(1 for d in stage_per_task if d > 0.0)
-            st_beats = bool(sum(stage_per_task) > 0.0 and st_better >= st_paired / 2.0)
+            st_mean = sum(stage_per_task) / st_paired if st_paired else None
+            st_hl = _hodges_lehmann(stage_per_task)
+            st_beats = _relay_beats_incumbent(
+                paired=st_paired,
+                better=st_better,
+                mean_delta=st_mean,
+                hl_delta=st_hl,
+                robust_delta=row_signal,
+            )
         else:
             fbs = stage_fallback_signals.get((key, stage_num))
             row_signal = (sum(fbs) / len(fbs)) if fbs else None
@@ -553,7 +601,14 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             if robust_norm_delta is None:
                 robust_norm_delta = norm_mean_delta
             win_rate = better / paired
-            beats = bool(mean_delta > 0.0 and better >= paired / 2.0)
+            hl_merged = _hodges_lehmann(per_task)
+            beats = _relay_beats_incumbent(
+                paired=paired,
+                better=better,
+                mean_delta=mean_delta,
+                hl_delta=hl_merged,
+                robust_delta=robust_norm_delta,
+            )
             total_tasks = max(paired, int(fb.get("total_tasks") or paired))
         else:
             paired = int(fb.get("paired") or 0)
@@ -609,9 +664,30 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
         scored.append((score_key, item))
 
     ordered = sorted(scored, key=lambda pair: pair[0], reverse=True)
-    viable = [item for _, item in ordered
-              if item["relay_origin"]["paired"] <= 0
-              or (item["relay_origin"]["mean_delta"] is not None and item["relay_origin"]["mean_delta"] > 0.0)]
+    viable: list[dict[str, Any]] = []
+    for _, item in ordered:
+        ro = item["relay_origin"]
+        if ro["paired"] <= 0:
+            viable.append(item)
+            continue
+        if not (ro["beats_incumbent"] and ro["mean_delta"] is not None and ro["mean_delta"] > 0.0):
+            continue
+        # Reject an unverified earlier-stage runner-up when cross-stage anchor calibration turns <= 0
+        # AND its own stage screening was already tail-negative (robust_norm_delta <= 0) or sub-threshold.
+        unverified_earlier = final_stage > 1 and final_stage not in (ro.get("stages_tested") or ())
+        cal = ro.get("calibrated_delta")
+        rob = ro.get("robust_norm_delta")
+        if (
+            unverified_earlier
+            and cal is not None
+            and float(cal) <= 0.0
+            and (
+                (rob is not None and float(rob) <= 0.0)
+                or float(ro["mean_delta"]) < RELAY_TAIL_CRASH_MIN_DELTA
+            )
+        ):
+            continue
+        viable.append(item)
     if limit <= 1 or len(viable) <= 1:
         return viable[:limit]
 
@@ -761,6 +837,150 @@ def render_relay_brief(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _local_smoke_stats(smoke: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Summarize strictly visible local-check (``calibration_uq``) paired deltas against the incumbent."""
+
+    tasks = smoke.get("tasks") if isinstance(smoke, Mapping) else None
+    if not isinstance(tasks, Mapping) or not tasks:
+        return None
+    deltas: list[float] = []
+    scores: list[float] = []
+    for item in tasks.values():
+        if not isinstance(item, Mapping) or item.get("status") != "ok":
+            continue
+        sc = finite_float(item.get("score"))
+        if sc is None:
+            continue
+        scores.append(sc)
+        inc_sc = finite_float(item.get("incumbent_score"))
+        if inc_sc is not None:
+            deltas.append(sc - inc_sc)
+    if len(deltas) < 2:
+        return None
+    paired = len(deltas)
+    mean_delta = sum(deltas) / paired
+    better = sum(1 for d in deltas if d > 1e-9)
+    hl_delta = _hodges_lehmann(deltas)
+    min_delta = min(deltas)
+    degraded = (better == 0 and mean_delta < -0.001) or (mean_delta <= -0.005 and better <= paired // 2)
+    tail_loss = max(0.0, -min_delta - TAIL_TOLERANCE)
+    # Soften single-task tail penalty on short noisy calibration_uq so one -0.004 local dip does not invert a
+    # broad +0.003 (6/8) gain below an unscreened smoke=None candidate.
+    robust_delta = (hl_delta - 0.5 * tail_loss) if hl_delta is not None else mean_delta
+    positive_local = bool(
+        not degraded
+        and mean_delta > 0.0
+        and (hl_delta is None or hl_delta > 0.0)
+        and better > paired / 2.0
+    )
+    return {
+        "paired": paired,
+        "better": better,
+        "mean_delta": round(mean_delta, 6),
+        "hl_delta": round(hl_delta, 6) if hl_delta is not None else None,
+        "robust_delta": round(robust_delta, 6),
+        "min_delta": round(min_delta, 6),
+        "mean_score": round(sum(scores) / len(scores), 6),
+        "degraded": degraded,
+        "positive_local": positive_local,
+    }
+
+
+def select_local_finalists(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    limit: int,
+    total_tasks: int = 0,
+    prefer_template_only: bool = False,
+) -> tuple[list[dict[str, Any]], list[tuple[dict[str, Any], str]]]:
+    """Pre-select up to ``limit`` finalists before the hidden adoption gate using ONLY visible local smoke scores.
+
+    Preserves statistical validity (zero peeking at hidden ``model_selection``), prevents small-N Bonferroni collapse
+    (e.g. ``k=4 -> c=0`` cliff on N=8 Wilcoxon signed-rank suites during fast-track or final-generation rounds),
+    auto-prunes locally degraded candidates when viable alternatives exist, preserves Top-K beam branch diversity,
+    and avoids letting unscreened non-template edits evict locally positive template candidates or break fast-track.
+    """
+
+    items = [dict(c) for c in candidates]
+    if not items:
+        return [], []
+    cap = max(1, int(limit))
+    stats_by_idx = [_local_smoke_stats(item.get("smoke")) for item in items]
+    pruned_reasons: dict[int, str] = {}
+
+    if len(items) >= 2:
+        non_degraded = [i for i, st in enumerate(stats_by_idx) if st is None or not st["degraded"]]
+        if non_degraded:
+            for i, st in enumerate(stats_by_idx):
+                if st is not None and st["degraded"]:
+                    pruned_reasons[i] = (
+                        f"本地检验整体退化（均值差 {st['mean_delta']:+.4f}，"
+                        f"仅 {st['better']}/{st['paired']} 个任务优于在任版本），"
+                        "已由本地初筛自动拦截，不占用终审名额与 Bonferroni 检验力"
+                    )
+
+    survivors = [i for i in range(len(items)) if i not in pruned_reasons]
+    if len(survivors) > cap:
+        def _rank_key(idx: int) -> tuple[Any, ...]:
+            st = stats_by_idx[idx]
+            tpl_ok = bool(items[idx].get("template_only"))
+            # In fast-track regime, keep non-degraded template_only candidates ahead of non-template edits so
+            # an unscreened hooks/instructions edit never breaks fast-track for the entire round.
+            ft_pref = (tpl_ok and (st is None or not st["degraded"])) if prefer_template_only else False
+            if st is None:
+                return (ft_pref, True, False, 0.0, 0.0, 0.5, 0.0, -idx)
+            return (
+                ft_pref,
+                not st["degraded"],
+                bool(st.get("positive_local")),
+                round(float(st["robust_delta"]), 6),
+                round(float(st["mean_delta"]), 6),
+                round(st["better"] / st["paired"], 4),
+                round(float(st["min_delta"]), 6),
+                -idx,
+            )
+
+        by_branch: dict[Any, list[int]] = {}
+        for idx in survivors:
+            br = items[idx].get("beam_branch")
+            if br is not None:
+                by_branch.setdefault(br, []).append(idx)
+
+        selected: list[int] = []
+        selected_set: set[int] = set()
+        if len(by_branch) >= 2 and cap >= 2:
+            branch_tops = [max(idxs, key=_rank_key) for idxs in by_branch.values()]
+            branch_tops.sort(key=_rank_key, reverse=True)
+            for idx in branch_tops[:cap]:
+                selected.append(idx)
+                selected_set.add(idx)
+        remaining = sorted((i for i in survivors if i not in selected_set), key=_rank_key, reverse=True)
+        for idx in remaining:
+            if len(selected) >= cap:
+                break
+            selected.append(idx)
+            selected_set.add(idx)
+
+        task_txt = f" {total_tasks} 任务" if total_tasks > 0 else ""
+        for idx in survivors:
+            if idx in selected_set:
+                continue
+            st = stats_by_idx[idx]
+            if st is not None:
+                pruned_reasons[idx] = (
+                    f"本地检验初筛未入围终审（为保护{task_txt} Bonferroni 检验力，本代择优保留最多 {cap} 个候选；"
+                    f"本地均值差 {st['mean_delta']:+.4f}，{st['better']}/{st['paired']} 个任务优于在任）"
+                )
+            else:
+                pruned_reasons[idx] = (
+                    f"本地初筛未入围终审（为保护{task_txt} Bonferroni 检验力，本代择优保留最多 {cap} 个候选）"
+                )
+
+    kept = [items[i] for i in range(len(items)) if i not in pruned_reasons]
+    pruned = [(items[i], pruned_reasons[i]) for i in range(len(items)) if i in pruned_reasons]
+    return kept, pruned
+
+
 __all__ = [
     "MIN_STAGE_MINUTES",
     "SEVERE_SLOW_RUNTIME_SECONDS",
@@ -773,5 +993,6 @@ __all__ = [
     "rank_stage_candidates",
     "render_relay_brief",
     "select_finalists",
+    "select_local_finalists",
     "select_stage_tasks",
 ]

@@ -241,6 +241,45 @@ class MicrocosmDomainTests(unittest.TestCase):
             self.assertEqual(report["coverage"], 1.0)
             self.assertEqual(report["score"], 0.0)
 
+    def test_zero_split_wells_and_block2_balanced_richness_and_species_across_stages(self):
+        from ecogym.domains.microcosm.loader import BALANCED_COMMUNITIES, BALANCED_COMMUNITIES_B2
+        from ecogym.protocol.partitions import STAGES
+
+        self.assertEqual(len(BALANCED_COMMUNITIES), 21)
+        self.assertEqual(set(BALANCED_COMMUNITIES), set(range(1, 22)))
+        self.assertEqual(len(BALANCED_COMMUNITIES_B2), 20)
+        self.assertEqual(set(BALANCED_COMMUNITIES_B2), set(range(1, 22)) - {3})
+
+        standalone = suite_spec("microcosm.community@1")
+        for ref in (*standalone.train, *standalone.holdout):
+            with self.subTest(task=ref):
+                bench = Bench.open(task_spec(ref))
+                frame = bench.frame
+                # Every stage must align strictly to complete 12-day wells (zero split wells across boundaries)
+                total_present = 0
+                for stage in STAGES:
+                    rows = int(bench.partitions.rows[stage][bench.task.episodes[0]])
+                    self.assertEqual(rows % ACTIVE_DAYS, 0, f"{ref} {stage} split a 12-day well ({rows} rows)")
+                    total_present += rows
+                expected_wells = 42 if bench.task.dataset == "microcosm_algae_b1_2026" else 40
+                self.assertEqual(total_present, expected_wells * ACTIVE_DAYS)
+
+                # Block 2: calibration_fit covers all 4 richness strata {1,2,3,4}; uq & ms have exact 50% inoculation
+                # presence across all 4 active species (eliminates the old {1,4}-only uq optimism bias).
+                if bench.task.dataset == "microcosm_algae_b2_2026":
+                    fit_mask = bench.partitions.mask(frame, "calibration_fit") & frame.present
+                    fit_rich = {int(v) for v in frame.columns["richness"][fit_mask]}
+                    self.assertEqual(fit_rich, {1, 2, 3, 4})
+                    for st in STAGES:
+                        st_mask = bench.partitions.mask(frame, st) & frame.present
+                        inoc_cols = ("inoc_synwsp_frac", "inoc_chlre_frac", "inoc_scesp_frac", "inoc_chlvu_frac")
+                        rates = [float(np.mean(frame.columns[col][st_mask] > 0.0)) for col in inoc_cols]
+                        for col, rate in zip(inoc_cols, rates, strict=True):
+                            self.assertGreater(rate, 0.20, f"{ref} {st} {col} under-represented ({rate:.2f})")
+                        if st in ("calibration_uq", "model_selection"):
+                            for col, rate in zip(inoc_cols, rates, strict=True):
+                                self.assertAlmostEqual(rate, 0.5, places=6, msg=f"{ref} {st} {col}={rate}")
+
 
 if __name__ == "__main__":
     unittest.main()

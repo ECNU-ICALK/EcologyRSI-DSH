@@ -284,7 +284,14 @@ class _UpstreamLimiter:
             if retry_after is not None and math.isfinite(retry_after) and retry_after > 0.0:
                 clamped = min(30.0, float(retry_after))
                 self.next_dispatch_at = max(self.next_dispatch_at, ts + clamped)
-                self._pace_step = 0.15
+                # First 429 starts gentle drip pacing (<=0.15s); sustained 429s escalate multiplicatively up to
+                # min(2.0s, clamped) so high-concurrency waves converge to sustainable RPM without stalling
+                # sub-second hints.
+                max_step = min(2.0, clamped)
+                if self._pace_step <= 0.0:
+                    self._pace_step = min(0.15, max_step)
+                else:
+                    self._pace_step = min(max_step, round(self._pace_step * 1.5, 4))
             if ok is None:
                 if self.inflight < self.limit:
                     self._wake_head()
@@ -292,7 +299,8 @@ class _UpstreamLimiter:
             self._window.append(bool(ok))
             if ok:
                 self._consecutive_ok += 1
-                self._pace_step = 0.0
+                if self._pace_step > 0.0 and self._consecutive_ok >= 4:
+                    self._pace_step = 0.0 if self._pace_step <= 0.16 else round(self._pace_step * 0.75, 4)
             else:
                 self._consecutive_ok = 0
             n = len(self._window)
@@ -1494,9 +1502,14 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                             search_auth_counted = True
                 writing_downstream = True
                 self.send_response(response.status)
+                has_retry_after = False
                 for hkey, value in response.getheaders():
                     if hkey.lower() not in HOP:
+                        if hkey.lower() == "retry-after":
+                            has_retry_after = True
                         self.send_header(hkey, value)
+                if response.status == 429 and not has_retry_after and retry_after_seconds is not None:
+                    self.send_header("Retry-After", str(max(1, math.ceil(retry_after_seconds))))
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
                 writing_downstream = False
@@ -1574,7 +1587,9 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                                 raise _StreamAbortedError("the session deadline has passed")
                             raise _StreamAbortedError("the session has ended")
                     if active_sock is not None and math.isfinite(total_remaining):
-                        active_sock.settimeout(max(0.05, total_remaining))
+                        with contextlib.suppress(OSError, ValueError):
+                            if active_sock.fileno() >= 0:
+                                active_sock.settimeout(max(0.05, total_remaining))
                     try:
                         chunk = response.read1(65536)
                     except TimeoutError:
