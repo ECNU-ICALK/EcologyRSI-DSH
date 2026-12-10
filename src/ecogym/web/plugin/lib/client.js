@@ -395,9 +395,13 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       try {
         const es = new EventSource(API + Api.events);
         ledgerSource = es;
-        es.addEventListener("sync", () => {
+        es.addEventListener("sync", (ev) => {
           ledgerConnected = true;
-          if (ledgerDisconnectedOnce) {
+          let reset = false;
+          try {
+            reset = Boolean(ev && ev.data && JSON.parse(ev.data).reset);
+          } catch {}
+          if (ledgerDisconnectedOnce || reset) {
             ledgerDisconnectedOnce = false;
             ledgerListeners.forEach((fn) => fn());
           }
@@ -3120,11 +3124,16 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const plannedFinalK = activeRelayStages > 1
         ? effectiveRelayFinalists(requestedK, { tasks: tasks.length, test: view.gates?.test, confidence })
         : requestedK;
+      const UNCOMPARED_CANDIDATE_STATUSES = new Set([
+        "rejected", "invalid", "unchanged", "duplicate", "budget_capped", "local_pruned",
+      ]);
       const roundActualK = (round) => {
         const genItems = byGenCompared.get(round.generation) || [];
         if (!genItems.length) return 0;
         const planned = (round.plan?.candidates || []).length;
-        const nonRejected = (round.candidates || []).filter((c) => c && c.status !== "rejected").length;
+        const nonRejected = (round.candidates || []).filter(
+          (c) => c && !UNCOMPARED_CANDIDATE_STATUSES.has(c.status),
+        ).length;
         return Math.max(genItems.length, planned, nonRejected);
       };
       const maxComparedInRound = Math.max(0, ...rounds.map((r) => roundActualK(r)));

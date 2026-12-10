@@ -80,6 +80,8 @@ from ..episodes.sandbox import (
     scratch_root,
 )
 from ..episodes.tools import (
+    _FALSE_ZERO_RULE,
+    _NO_START_GUARD,
     DEFAULT_LOCAL_SELECTION,
     SINGLE_WINDOW_SELECTION,
     instruction_warnings,
@@ -125,6 +127,7 @@ from .ensemble import convex_blend_evaluation, ensemble_scores, multi_task_error
 from .evidence import related_runs, same_tasks, version_label, write_evidence
 from .experience import (
     DIMENSION_LABELS,
+    MECHANISM_TAXONOMY,
     PROPOSAL_FRONTMATTER_TEMPLATE,
     build_experience_artifacts,
     candidate_judge_timeout_info,
@@ -498,44 +501,17 @@ def patch_lines(changes: Sequence[Mapping[str, Any]]) -> set[str]:
     return found
 
 
-MECHANISM_CLUSTERS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
-    (
-        "online_ema_bias",
-        "在线 EMA/递推偏差漂移修正",
-        re.compile(
-            r"(?<![A-Za-z0-9])(ema_bias|bias_ema|online_bias|ewma|kalman_bias|drift_ema)|在线偏差|递推偏差",
-            re.I,
-        ),
-    ),
-    (
-        "horizon_scalar_reweight",
-        "分时距融合/收缩标量微调",
-        re.compile(r"(?<![A-Za-z0-9])(direct_w|w_direct|profile_shrink|blend_w|horizon_weight|shrink_factor)", re.I),
-    ),
-    (
-        "profile_median_swap",
-        "日廓线均值替换中位数/分位数",
-        re.compile(
-            r"(?<![A-Za-z0-9_])(median_profile|profile_median|profile_quantile|diurnal_median|hod_median|"
-            r"phase_median|trimmed_mean)(?![A-Za-z0-9_])"
-            r"|中位数廓线|分位数廓线"
-            r"|(?<![A-Za-z0-9_])(?:prof(?:ile)?|diurnal|hod|hour|phase|season|slot)(?![A-Za-z0-9_])[^\n]{0,48}"
-            r"(?<![A-Za-z0-9_])(?:nanmedian|nanpercentile)(?![A-Za-z0-9_])"
-            r"|(?<![A-Za-z0-9_])(?:nanmedian|nanpercentile)(?![A-Za-z0-9_])[^\n]{0,48}"
-            r"(?<![A-Za-z0-9_])(?:prof(?:ile)?|diurnal|hod|hour|phase|season|slot)(?![A-Za-z0-9_])",
-            re.I,
-        ),
-    ),
-    (
-        "exog_corr_rerank",
-        "外生变量相关性重排/截断",
-        re.compile(r"(?<![A-Za-z0-9])(corrcoef|spearman|top_k_exog|exog_rank|select_exog)|相关性排序", re.I),
-    ),
-    (
-        "cell_zero_gate",
-        "单窗弱格逐格置零门控",
-        re.compile(r"(?<![A-Za-z0-9])(zero_cell|disable_cell|cell_gate|mute_cell)|逐格置零|屏蔽弱格", re.I),
-    ),
+_LEGACY_CLUSTER_IDS = frozenset({
+    "online_ema_bias",
+    "horizon_scalar_reweight",
+    "profile_median_swap",
+    "exog_corr_rerank",
+    "cell_zero_gate",
+})
+MECHANISM_CLUSTERS: tuple[tuple[str, str, re.Pattern[str]], ...] = tuple(
+    (mid, label, pattern)
+    for mid, label, _dim, pattern in MECHANISM_TAXONOMY
+    if mid in _LEGACY_CLUSTER_IDS
 )
 
 
@@ -619,7 +595,7 @@ def _children_counts(view: dict[str, Any], prior: Sequence[dict[str, Any]] = ())
 
     counts: dict[str, int] = {}
     seen_edges: set[tuple[str, str]] = set()
-    uncompared_statuses = frozenset({"invalid", "unchanged", "duplicate", "rejected"})
+    uncompared_statuses = frozenset({"invalid", "unchanged", "duplicate", "rejected", "budget_capped", "local_pruned"})
 
     def _record(origin: Any, child: Any) -> None:
         if not origin:
@@ -699,11 +675,6 @@ def _trailing_stagnant_rounds(view: Mapping[str, Any]) -> int:
     return stagnant
 
 
-_FALSE_ZERO_RULE = re.compile(
-    r"(没有提交|未提交|不提交).{0,12}(记为\s*0|计为\s*0|得\s*0\s*分|成绩为\s*0)"
-    r"|(no submission|unsubmitted).{0,24}(score[sd]?\s*(as\s*)?0|zero)",
-    re.IGNORECASE,
-)
 _SUBMIT_NUDGE = re.compile(
     r"(submit\s*(it\s*)?now|call\s+submit|立刻提交|立即提交|马上提交|尽快提交)",
     re.IGNORECASE,
@@ -721,9 +692,7 @@ def hook_problems(staging: Path, runtime: Runtime | None) -> list[str]:
             problems.append("hooks/rescue.md 必须是普通文件")
         else:
             rescue_text = _read_text(rescue_path, 32_000)
-            if _FALSE_ZERO_RULE.search(rescue_text) and not any(
-                cond in rescue_text for cond in ("无起始模板", "没有起始程序", "没有有效起始", "without a starting")
-            ):
+            if _FALSE_ZERO_RULE.search(rescue_text) and not any(cond in rescue_text for cond in _NO_START_GUARD):
                 problems.append(
                     "hooks/rescue.md 包含与宿主规则矛盾的表述（误称未提交成绩记为 0）："
                     "当存在有效起始模板时，未通过替换条件默认沿用起始模板计分，请修正该条规则。"
@@ -1339,6 +1308,24 @@ class EvolverTools:
     def _all_benches(self) -> list[Bench]:
         return [self.smoke, *self.others] if self.smoke is not None else []
 
+    def _stage_benches(self, stage: str) -> list[Bench]:
+        all_benches = self._all_benches()
+        if stage == PRE_LOCAL_STAGE:
+            return [b for b in all_benches if calibration_pre_stage(b) is not None]
+        return all_benches
+
+    def _clear_candidate_cache(self, name: str) -> None:
+        """Drop per-candidate inspection caches (caller must hold ``self._lock``)."""
+
+        self._edits.pop(name, None)
+        self._scalar_only.pop(name, None)
+        self._template_sigs.pop(name, None)
+        self._template_digests.pop(name, None)
+        self._template_means.pop(name, None)
+        self._checked_template_digests.pop(name, None)
+        self._checked_template_families.pop(name, None)
+        self._checked_template_sigs.pop(name, None)
+
     def _fast_benches(self) -> list[Bench]:
         """Deterministically pick 1 representative bench per ``task.dataset`` group for ``scope='fast'``."""
 
@@ -1390,12 +1377,7 @@ class EvolverTools:
             if found is not None:
                 store_map[exact_key] = store_map.pop(exact_key)
                 return dict(found)
-            all_benches = self._all_benches()
-            full_benches = (
-                [b for b in all_benches if calibration_pre_stage(b) is not None]
-                if stage == PRE_LOCAL_STAGE
-                else all_benches
-            )
+            full_benches = self._stage_benches(stage)
             if full_benches and len(full_benches) != len(benches):
                 full_key = smoke_cache_key(stage, tpl_digest, tuple(b.digest for b in full_benches), self.limits)
                 full_found = store_map.get(full_key)
@@ -1629,14 +1611,7 @@ class EvolverTools:
                     self._upgraded_backtests.discard(name)
             self._seeded_behaviors.pop(name, None)
             self.checks.pop(name, None)
-            self._scalar_only.pop(name, None)
-            self._template_sigs.pop(name, None)
-            self._template_digests.pop(name, None)
-            self._template_means.pop(name, None)
-            self._checked_template_digests.pop(name, None)
-            self._checked_template_families.pop(name, None)
-            self._checked_template_sigs.pop(name, None)
-            self._edits.pop(name, None)
+            self._clear_candidate_cache(name)
             self._validated.discard(name)
             shutil.rmtree(self.root / "validated" / name, ignore_errors=True)
             with contextlib.suppress(OSError):
@@ -2091,17 +2066,11 @@ class EvolverTools:
             harness = normalize(staging, **meta)
             normalize(fork(self.incumbent, baseline), **meta)  # same meta, so only real edits show in the diff
         except HarnessError as error:
+            err_res = {"name": name, "ok": False, "status": "invalid", "template_only": False, "problems": [str(error)]}
             with self._lock:
                 if self._reset_epochs.get(name, 0) == epoch:
-                    self._edits.pop(name, None)
-                    self._scalar_only.pop(name, None)
-                    self._template_sigs.pop(name, None)
-                    self._template_digests.pop(name, None)
-                    self._template_means.pop(name, None)
-                    self._checked_template_digests.pop(name, None)
-                    self._checked_template_families.pop(name, None)
-                    self._checked_template_sigs.pop(name, None)
-            err_res = {"name": name, "ok": False, "status": "invalid", "template_only": False, "problems": [str(error)]}
+                    self._clear_candidate_cache(name)
+                    self.checks[name] = dict(err_res)
             return err_res, None, epoch, "", None, None
         problems = term_problems(staging, self.forbidden)
         problems.extend(hook_problems(staging, self.runtime))
@@ -2461,12 +2430,7 @@ class EvolverTools:
                     cache[cache_key] = copy.deepcopy(known)
             if known is None:
                 # Subset hit from a full-suite cached evaluation (e.g. scope="fast" after scope="full")
-                all_benches = self._all_benches()
-                full_benches = (
-                    [b for b in all_benches if calibration_pre_stage(b) is not None]
-                    if stage == PRE_LOCAL_STAGE
-                    else all_benches
-                )
+                full_benches = self._stage_benches(stage)
                 if full_benches and len(full_benches) != len(benches):
                     full_digs = tuple(b.digest for b in full_benches)
                     full_cache_key = (key, full_digs)
@@ -2562,6 +2526,28 @@ class EvolverTools:
             cache=self._judged_pre, prefix="pre-program", max_workers=max_workers,
         )
 
+    @staticmethod
+    def _smoke_entries(
+        reports: Mapping[str, Mapping[str, Any]], *, include_details: bool = True
+    ) -> dict[str, dict[str, Any]]:
+        entries: dict[str, dict[str, Any]] = {}
+        for task, report in reports.items():
+            ok = report["status"] == "ok"
+            entry: dict[str, Any] = {
+                "status": report["status"],
+                "score": report["score"] if ok else None,
+                "horizons": report_horizon_scores(report) if ok else {},
+            }
+            if include_details:
+                entry["seconds"] = (
+                    float(report["seconds"])
+                    if ok and isinstance(report.get("seconds"), (int, float))
+                    else None
+                )
+                entry["forecast_digest"] = report.get("forecast_digest") if ok else None
+            entries[task] = entry
+        return entries
+
     def incumbent_pre_smoke(self, benches: Sequence[Bench] | None = None) -> dict[str, dict[str, Any]]:
         with self._incumbent_lock:
             if benches is not None and self._incumbent_pre_smoke is not None:
@@ -2573,48 +2559,20 @@ class EvolverTools:
                     return {}
                 reports = self._judge_template_pre(template, self.root / "checks" / "incumbent-pre-sub",
                                                    benches=benches)
-                return {
-                    task: {
-                        "status": report["status"],
-                        "score": report["score"] if report["status"] == "ok" else None,
-                        "horizons": report_horizon_scores(report) if report["status"] == "ok" else {},
-                    }
-                    for task, report in reports.items()
-                }
+                return self._smoke_entries(reports, include_details=False)
             if self._incumbent_pre_smoke is None:
                 template = self.incumbent.root / "template"
                 if not (template / "predictor.py").is_file():
                     self._incumbent_pre_smoke = {}
                 else:
                     reports = self._judge_template_pre(template, self.root / "checks" / "incumbent-pre")
-                    self._incumbent_pre_smoke = {
-                        task: {
-                            "status": report["status"],
-                            "score": report["score"] if report["status"] == "ok" else None,
-                            "horizons": report_horizon_scores(report) if report["status"] == "ok" else {},
-                        }
-                        for task, report in reports.items()
-                    }
+                    self._incumbent_pre_smoke = self._smoke_entries(reports, include_details=False)
             return self._incumbent_pre_smoke
 
     def _smoke_summary(self, template: Path | None, check_dir: Path) -> dict[str, dict[str, Any]]:
         if template is None or not (template / "predictor.py").is_file():
             return {bench.task.id: {"status": "no_template", "score": None} for bench in (self.smoke, *self.others)}
-        reports = self._judge_template(template, check_dir)
-        return {
-            task: {
-                "status": report["status"],
-                "score": report["score"] if report["status"] == "ok" else None,
-                "seconds": (
-                    float(report["seconds"])
-                    if report["status"] == "ok" and isinstance(report.get("seconds"), (int, float))
-                    else None
-                ),
-                "horizons": report_horizon_scores(report) if report["status"] == "ok" else {},
-                "forecast_digest": report.get("forecast_digest") if report["status"] == "ok" else None,
-            }
-            for task, report in reports.items()
-        }
+        return self._smoke_entries(self._judge_template(template, check_dir))
 
     def incumbent_smoke(self, benches: Sequence[Bench] | None = None) -> dict[str, dict[str, Any]]:
         """The incumbent's own template on the same local checks, by task (judged once per session; concurrent
@@ -2629,20 +2587,7 @@ class EvolverTools:
                 if not (template / "predictor.py").is_file():
                     return {b.task.id: {"status": "no_template", "score": None} for b in benches}
                 reports = self._judge_template(template, self.root / "checks" / "incumbent-sub", benches=benches)
-                return {
-                    task: {
-                        "status": report["status"],
-                        "score": report["score"] if report["status"] == "ok" else None,
-                        "seconds": (
-                            float(report["seconds"])
-                            if report["status"] == "ok" and isinstance(report.get("seconds"), (int, float))
-                            else None
-                        ),
-                        "horizons": report_horizon_scores(report) if report["status"] == "ok" else {},
-                        "forecast_digest": report.get("forecast_digest") if report["status"] == "ok" else None,
-                    }
-                    for task, report in reports.items()
-                }
+                return self._smoke_entries(reports)
             if self._incumbent_smoke is None:
                 self._incumbent_smoke = self._smoke_summary(
                     self.incumbent.root / "template", self.root / "checks" / "incumbent"

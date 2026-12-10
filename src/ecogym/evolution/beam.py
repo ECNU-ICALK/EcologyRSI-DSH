@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from ..episodes.judge import score_usable
 from ..kernel.canonical import finite_float
 from .experience import candidate_judge_timeout_info
 
@@ -52,7 +53,7 @@ def _incumbent_score_from_episodes(
         score = finite_float(ep.get("score"))
         if score is None or ep.get("status") not in ("finished", "timeout"):
             continue
-        if ep.get("score_status") in ("timeout", "fit_timeout", "crashed") and not ep.get("score_rejudged"):
+        if not score_usable(ep.get("score_status"), ep.get("score_rejudged")):
             continue
         task_id = str(ep.get("task") or "")
         if task_id:
@@ -270,18 +271,19 @@ def extract_frontier(view: Mapping[str, Any], *, beam_width: int = 1) -> list[di
     seed = view.get("seed") or {}
     seed_digest = str(seed.get("digest") or "")
     seed_behavior = str(seed.get("behavior") or seed_digest)
+    seed_entry: dict[str, Any] = {
+        "digest": seed_digest,
+        "behavior": seed_behavior,
+        "label": str(seed.get("name") or "seed"),
+        "score": None,
+        "delta": 0.0,
+        "generation": 0,
+        "role": "incumbent",
+        "passed": True,
+    }
     finished = [r for r in (view.get("rounds") or ()) if isinstance(r, Mapping) and r.get("finished")]
     if not finished:
-        return [{
-            "digest": seed_digest,
-            "behavior": seed_behavior,
-            "label": str(seed.get("name") or "seed"),
-            "score": None,
-            "delta": 0.0,
-            "generation": 0,
-            "role": "incumbent",
-            "passed": True,
-        }]
+        return [seed_entry]
 
     last = finished[-1]
     incumbent = str(last.get("incumbent_after") or view.get("incumbent") or seed_digest)
@@ -304,16 +306,7 @@ def extract_frontier(view: Mapping[str, Any], *, beam_width: int = 1) -> list[di
             return cleaned
 
     # Deterministically fold across finished rounds when frontier was not explicitly logged
-    frontier: list[dict[str, Any]] = [{
-        "digest": seed_digest,
-        "behavior": seed_behavior,
-        "label": str(seed.get("name") or "seed"),
-        "score": None,
-        "delta": 0.0,
-        "generation": 0,
-        "role": "incumbent",
-        "passed": True,
-    }]
+    frontier: list[dict[str, Any]] = [seed_entry]
     for round_ in finished:
         gen = int(round_.get("generation") or 0)
         inc_after = str(round_.get("incumbent_after") or round_.get("incumbent") or seed_digest)

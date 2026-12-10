@@ -22,6 +22,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { connect as tlsConnect } from "node:tls";
@@ -34,6 +35,7 @@ const LOG_LINES = 300;
 const BOOT_FAILURES = 3; // consecutive exits before the service ever got ready: stop retrying until asked
 const RESTART_DELAYS_MS = [2_000, 5_000, 15_000, 30_000, 60_000];
 const STOP_GRACE_MS = 40_000; // the service stops its agents first (up to ~30 s)
+const CONNECT_TIMEOUT_MS = 30_000;
 const PROXY_TIMEOUT_MS = 300_000;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const HOP = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
@@ -168,7 +170,7 @@ function parseRemote(rawUrl, rawToken, rawProxy) {
 }
 
 /** Open a TLS socket to ``targetHost:targetPort`` tunnelled via an HTTP CONNECT proxy. */
-function openProxiedTlsSocket(proxy, targetHost, targetPort, timeoutMs, callback) {
+export function openProxiedTlsSocket(proxy, targetHost, targetPort, timeoutMs, callback, options = {}) {
   const connectReq = httpRequest({
     host: proxy.hostname,
     port: proxy.port,
@@ -179,17 +181,36 @@ function openProxiedTlsSocket(proxy, targetHost, targetPort, timeoutMs, callback
       ...(proxy.auth ? { "proxy-authorization": `Basic ${proxy.auth}` } : {}),
     },
   });
+  const signal = options?.signal;
   let settled = false;
+  const cleanupSignal = () => {
+    if (signal) signal.removeEventListener("abort", onAbort);
+  };
   const fail = (err) => {
     if (settled) return;
     settled = true;
+    cleanupSignal();
     callback(err);
   };
-  connectReq.setTimeout(timeoutMs, () => connectReq.destroy(new Error(`proxy CONNECT to ${proxy.origin} timed out`)));
+  const onTimeout = () => connectReq.destroy(new Error(`proxy CONNECT to ${proxy.origin} timed out`));
+  const onAbort = () => connectReq.destroy(new Error(`proxy CONNECT to ${proxy.origin} aborted`));
+  connectReq.setTimeout(timeoutMs, onTimeout);
   connectReq.once("error", fail);
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
   connectReq.once("connect", (proxyRes, socket, head) => {
-    if (settled) {
+    connectReq.setTimeout(0);
+    connectReq.removeListener("timeout", onTimeout);
+    socket.setTimeout(0);
+    cleanupSignal();
+    if (settled || signal?.aborted) {
       socket.destroy();
+      fail(new Error(`proxy CONNECT to ${proxy.origin} aborted`));
       return;
     }
     if (proxyRes.statusCode !== 200) {
@@ -199,9 +220,10 @@ function openProxiedTlsSocket(proxy, targetHost, targetPort, timeoutMs, callback
     }
     settled = true;
     if (head && head.length) socket.unshift(head);
+    const bareHost = String(targetHost || "").replace(/^\[|\]$/g, "");
     const tlsSocket = tlsConnect({
       socket,
-      servername: targetHost,
+      ...(isIP(bareHost) ? {} : { servername: targetHost }),
       ALPNProtocols: ["http/1.1"],
     });
     callback(null, tlsSocket);
@@ -239,6 +261,9 @@ export class Sidecar {
     this.home = typeof values.home === "string" ? values.home : "";
     this.ledger = typeof values.ledger === "string" ? values.ledger : "";
     this.env = stringEnv(values.env);
+    const rawConnectTimeout = Number(values.connect_timeout_ms ?? values.connectTimeoutMs);
+    this.connectTimeoutMs = Number.isFinite(rawConnectTimeout) && rawConnectTimeout > 0
+      ? rawConnectTimeout : CONNECT_TIMEOUT_MS;
     const rawUrl = values.remote_url ?? values.remoteUrl ?? process.env.ECOGYM_REMOTE_URL ?? "";
     const rawToken = values.remote_token ?? values.remoteToken ?? process.env.ECOGYM_REMOTE_TOKEN ?? "";
     const rawProxy = values.remote_proxy ?? values.remoteProxy ?? "";
@@ -496,12 +521,19 @@ async function forward(sidecar, req, res, path) {
     if (body !== undefined) headers["content-length"] = String(body.length);
     const isEventStream = path === "/api/events" || path.startsWith("/api/events?");
     const reqOpts = { host: targetHost, port: targetPort, method: req.method, path: targetPath, headers };
+    let connectAbort = null;
     if (remote && remote.proxy) {
       if (isHttps) {
-        reqOpts.agent = false;
-        reqOpts.createConnection = (_opts, cb) => openProxiedTlsSocket(
-          remote.proxy, targetHost, targetPort, 30_000, cb,
-        );
+        // Omit reqOpts.agent: in Node's https.request, agent:false creates a fresh https.Agent whose
+        // createConnection overrides reqOpts.createConnection and bypasses the proxy. Leaving agent
+        // undefined when createConnection is supplied bypasses https.globalAgent and invokes it directly.
+        connectAbort = new AbortController();
+        const timeoutMs = sidecar.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
+        reqOpts.createConnection = (_opts, cb) => {
+          openProxiedTlsSocket(
+            remote.proxy, targetHost, targetPort, timeoutMs, cb, { signal: connectAbort.signal },
+          );
+        };
       } else {
         reqOpts.host = remote.proxy.hostname;
         reqOpts.port = remote.proxy.port;
@@ -531,7 +563,10 @@ async function forward(sidecar, req, res, path) {
       done();
     });
     res.once("close", () => {
-      if (!res.writableFinished) upstream.destroy(); // the browser went away: do not keep the backend busy
+      if (!res.writableFinished) {
+        connectAbort?.abort();
+        upstream.destroy(); // the browser went away: do not keep the backend busy
+      }
       done();
     });
     upstream.end(body);

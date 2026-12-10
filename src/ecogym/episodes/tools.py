@@ -653,23 +653,28 @@ def _is_targets_iter(node: ast.AST) -> bool:
 def _if_excludes_var(node: ast.If, target_var: str) -> bool:
     """Whether an ``if`` statement skips or filters against ``target_var`` (``u != t`` or ``if u == t: continue``)."""
 
-    if not isinstance(node.test, ast.Compare):
+    if not isinstance(node.test, ast.Compare) or len(node.test.ops) != 1 or len(node.test.comparators) != 1:
         return False
-    mentions = any(isinstance(n, ast.Name) and n.id == target_var for n in ast.walk(node.test))
-    if not mentions:
+    left, op, right = node.test.left, node.test.ops[0], node.test.comparators[0]
+    if isinstance(left, ast.Name) and left.id == target_var:
+        other = right
+    elif isinstance(right, ast.Name) and right.id == target_var:
+        other = left
+    else:
         return False
-    if any(isinstance(op, ast.NotEq) for op in node.test.ops):
+    if isinstance(other, ast.Constant) or (isinstance(other, ast.Name) and other.id == target_var):
+        return False
+    if isinstance(op, ast.NotEq):
         return True
-    return any(isinstance(op, ast.Eq) for op in node.test.ops) and any(
-        isinstance(stmt, ast.Continue) for stmt in node.body
-    )
+    return isinstance(op, ast.Eq) and any(isinstance(stmt, ast.Continue) for stmt in node.body)
 
 
-def _tree_uses_cross_target(tree: ast.AST) -> bool:
+def _tree_uses_cross_target(tree: ast.AST, *, skip_funcs: Sequence[str] = ()) -> bool:
     """Detect AST patterns pairing distinct targets from ``self.targets``."""
 
+    skipped = set(skip_funcs)
     for fn in ast.walk(tree):
-        if not isinstance(fn, ast.FunctionDef):
+        if not isinstance(fn, ast.FunctionDef) or fn.name in skipped:
             continue
         for node in ast.walk(fn):
             if isinstance(node, ast.For) and _is_targets_iter(node.iter):
@@ -685,8 +690,20 @@ def _tree_uses_cross_target(tree: ast.AST) -> bool:
                         return True
             elif isinstance(node, ast.comprehension) and _is_targets_iter(node.iter):
                 # e.g. [c for c in self.targets if c != target]
+                comp_var = node.target.id if isinstance(node.target, ast.Name) else None
                 for cond in node.ifs:
-                    if isinstance(cond, ast.Compare) and any(isinstance(op, ast.NotEq) for op in cond.ops):
+                    if (
+                        isinstance(cond, ast.Compare)
+                        and len(cond.ops) == 1
+                        and len(cond.comparators) == 1
+                        and isinstance(cond.ops[0], ast.NotEq)
+                        and not isinstance(cond.left, ast.Constant)
+                        and not isinstance(cond.comparators[0], ast.Constant)
+                    ) and (
+                        comp_var is None
+                        or (isinstance(cond.left, ast.Name) and cond.left.id == comp_var)
+                        or (isinstance(cond.comparators[0], ast.Name) and cond.comparators[0].id == comp_var)
+                    ):
                         return True
     return False
 

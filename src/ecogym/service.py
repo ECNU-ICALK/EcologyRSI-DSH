@@ -38,6 +38,7 @@ import threading
 import time
 import traceback
 import uuid
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -251,6 +252,26 @@ def _task_entry(task: TaskSpec) -> dict[str, Any]:
     }
 
 
+def _sse_update_payload(delta: Sequence[Any]) -> dict[str, Any]:
+    """Compact SSE update payload summarizing a batch of new ledger events."""
+
+    runs = list(dict.fromkeys(ev.run_id for ev in delta))
+    kinds = list(dict.fromkeys(ev.kind for ev in delta))
+    return {"seq": delta[-1].seq, "count": len(delta), "runs": runs[:50], "kinds": kinds[:20]}
+
+
+def _chain_broken(ledger: Ledger, seq: int, expected_hash: str, tip_seq: int, tip_hash: str) -> bool:
+    """True when the ledger truncated below ``seq`` or rewrote the event at ``seq`` (breaking the hash chain)."""
+
+    if tip_seq < seq:
+        return True
+    if seq <= 0 or not expected_hash:
+        return False
+    if tip_seq == seq:
+        return tip_hash != expected_hash
+    return ledger.hash_at(seq) != expected_hash
+
+
 class _LedgerBroadcaster:
     """Single shared ledger watcher fanning out updates to all open SSE subscribers via one Condition."""
 
@@ -261,14 +282,49 @@ class _LedgerBroadcaster:
         self._subscribers = 0
         self._thread: threading.Thread | None = None
         self._seq = -1
-        self._last_batch: tuple[int, int, dict[str, Any]] | None = None  # (prev_seq, new_seq, payload)
+        self._epoch = 0  # incremented whenever the ledger is truncated, rewritten, or replaced
+        self._observed_seq = 0  # highest seq observed by any subscriber in the current epoch
+        self._observed_hash = ""
+        self._observed_file: tuple[str, int, int] | None = None
+        self._last_batch: tuple[int, int, int, dict[str, Any]] | None = None  # (epoch, prev_seq, new_seq, payload)
 
-    def subscribe(self) -> int:
+    @property
+    def epoch(self) -> int:
+        with self._cond:
+            return self._epoch
+
+    def _start_watch_locked(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._watch, name="ledger-sse-watch", daemon=True)
+            self._thread.start()
+
+    def _reset_idle_locked(self) -> None:
+        self._thread = None
+        self._seq = -1
+        self._observed_seq = 0
+        self._observed_hash = ""
+        self._observed_file = None
+        self._last_batch = None
+
+    def subscribe(
+        self,
+        *,
+        observed_epoch: int | None = None,
+        observed_seq: int = 0,
+        observed_hash: str = "",
+        observed_file: tuple[str, int, int] | None = None,
+    ) -> int:
         with self._cond:
             self._subscribers += 1
-            if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(target=self._watch, name="ledger-sse-watch", daemon=True)
-                self._thread.start()
+            if observed_epoch is None or observed_epoch == self._epoch:
+                if observed_seq > self._observed_seq:
+                    self._observed_seq = observed_seq
+                    self._observed_hash = observed_hash
+                    if observed_file is not None:
+                        self._observed_file = observed_file
+                elif observed_file is not None and self._observed_file is None:
+                    self._observed_file = observed_file
+            self._start_watch_locked()
             return self._seq
 
     def unsubscribe(self) -> None:
@@ -280,54 +336,126 @@ class _LedgerBroadcaster:
         with self._cond:
             self._cond.notify_all()
 
-    def wait_after(self, cursor: int, timeout: float) -> tuple[int, dict[str, Any] | None]:
-        """Block until the ledger advances past ``cursor``, ``timeout`` elapses, or closing is set."""
+    def wait_after(
+        self, cursor: int, epoch: int, timeout: float
+    ) -> tuple[int, int, dict[str, Any] | None, bool]:
+        """Block until the ledger advances past ``cursor``, resets (epoch changes), ``timeout`` elapses, or closing."""
 
         with self._cond:
-            if self._seq <= cursor and not self._closing.is_set():
+            if self._subscribers > 0 and not self._closing.is_set():
+                self._start_watch_locked()
+            if self._epoch == epoch and self._seq <= cursor and not self._closing.is_set():
                 self._cond.wait(timeout=timeout)
+            if self._epoch != epoch:
+                return max(0, self._seq), self._epoch, None, True
             if self._seq <= cursor:
-                return cursor, None
+                return cursor, epoch, None, False
             batch = self._last_batch
-            if batch is not None and batch[0] == cursor and batch[1] == self._seq:
-                return self._seq, batch[2]
-            return self._seq, None
+            if batch is not None and batch[0] == epoch and batch[1] == cursor and batch[2] == self._seq:
+                return self._seq, epoch, batch[3], False
+            return self._seq, epoch, None, False
+
+    def _record_reset(self, seq: int, tip_hash: str, file_key: tuple[str, int, int] | None) -> None:
+        with self._cond:
+            self._epoch += 1
+            self._seq = seq
+            self._observed_seq = seq
+            self._observed_hash = tip_hash
+            self._observed_file = file_key
+            self._last_batch = None
+            self._cond.notify_all()
 
     def _watch(self) -> None:
+        ledger: Ledger | None = None
+        opened_key: tuple[str, int, int] | None = None
+        current = 0
+        current_hash = ""
         try:
-            with Ledger(self._path) as ledger:
-                current = ledger.last_seq()
+            while not self._closing.is_set():
                 with self._cond:
-                    self._seq = max(self._seq, current)
-                    self._cond.notify_all()
-                while not self._closing.is_set():
-                    with self._cond:
-                        if self._subscribers <= 0:
-                            return
-                    try:
-                        latest = ledger.last_seq()
-                        if latest > current:
-                            delta = ledger.events_since(current)
-                            if delta:
-                                end_seq = delta[-1].seq
-                                runs = list(dict.fromkeys(ev.run_id for ev in delta))
-                                kinds = list(dict.fromkeys(ev.kind for ev in delta))
-                                payload = {"seq": end_seq, "count": len(delta), "runs": runs[:50], "kinds": kinds[:20]}
-                                with self._cond:
-                                    self._last_batch = (current, end_seq, payload)
-                                    self._seq = max(self._seq, end_seq)
-                                    self._cond.notify_all()
-                                current = end_seq
-                                continue
-                    except (sqlite3.Error, OSError):
-                        pass
-                    self._closing.wait(SSE_POLL_SECONDS)
+                    if self._subscribers <= 0:
+                        if self._thread is threading.current_thread():
+                            self._reset_idle_locked()
+                        return
+                    obs_seq = self._observed_seq
+                    obs_hash = self._observed_hash
+                    obs_file = self._observed_file
+                try:
+                    if ledger is None:
+                        ledger = Ledger(self._path)
+                        opened_key = ledger._file_key()
+                        current, current_hash = ledger.tip()
+                        if (
+                            (obs_file is not None and opened_key != obs_file)
+                            or _chain_broken(ledger, obs_seq, obs_hash, current, current_hash)
+                        ):
+                            self._record_reset(current, current_hash, opened_key)
+                        else:
+                            with self._cond:
+                                self._seq = max(self._seq, current)
+                                if current >= self._observed_seq:
+                                    self._observed_seq = current
+                                    self._observed_hash = current_hash
+                                    self._observed_file = opened_key
+                                self._cond.notify_all()
+                        continue
+                    disk_key = ledger._file_key()
+                    if disk_key is not None and disk_key != opened_key:
+                        reopened = Ledger(self._path)
+                        try:
+                            new_key = reopened._file_key()
+                            new_seq, new_hash = reopened.tip()
+                        except Exception:
+                            with contextlib.suppress(Exception):
+                                reopened.close()
+                            raise
+                        old_ledger = ledger
+                        ledger = reopened
+                        opened_key = new_key
+                        current, current_hash = new_seq, new_hash
+                        with contextlib.suppress(Exception):
+                            old_ledger.close()
+                        self._record_reset(current, current_hash, opened_key)
+                        continue
+                    latest, latest_hash = ledger.tip()
+                    if (
+                        _chain_broken(ledger, current, current_hash, latest, latest_hash)
+                        or _chain_broken(ledger, obs_seq, obs_hash, latest, latest_hash)
+                    ):
+                        current, current_hash = latest, latest_hash
+                        self._record_reset(latest, latest_hash, opened_key)
+                        continue
+                    if latest > current:
+                        delta = ledger.events_since(current)
+                        if delta:
+                            end_seq = delta[-1].seq
+                            end_hash = delta[-1].hash
+                            payload = _sse_update_payload(delta)
+                            with self._cond:
+                                self._last_batch = (self._epoch, current, end_seq, payload)
+                                self._seq = max(self._seq, end_seq)
+                                if end_seq >= self._observed_seq:
+                                    self._observed_seq = end_seq
+                                    self._observed_hash = end_hash
+                                    self._observed_file = opened_key
+                                self._cond.notify_all()
+                            current, current_hash = end_seq, end_hash
+                            continue
+                except (sqlite3.Error, OSError):
+                    pass
+                self._closing.wait(SSE_POLL_SECONDS)
         except Exception:
             pass
         finally:
+            if ledger is not None:
+                with contextlib.suppress(Exception):
+                    ledger.close()
             with self._cond:
                 if self._thread is threading.current_thread():
-                    self._thread = None
+                    if self._subscribers <= 0:
+                        self._reset_idle_locked()
+                    else:
+                        self._thread = None
                 self._cond.notify_all()
 
 
@@ -355,9 +483,13 @@ class Service:
         self._model_checks: dict[str, tuple[float, dict[str, Any]]] = {}
         self._closing = threading.Event()  # set by close: background loops end
         self._resume_notes: dict[str, dict[str, Any]] = {}  # run id -> what the last automatic-resume look found
-        # Incremental last_seq-keyed read model cache: eliminates O(N) full-ledger refolding on repeated polls.
+        # Incremental (file, seq, hash)-verified read model cache: avoids O(N) refolding on polls while
+        # invalidating cleanly on ledger file replacement, truncation, or in-place rewrite.
         self._cache_lock = threading.Lock()
         self._cache_seq: int = -1
+        self._cache_hash: str = ""
+        self._cache_file: tuple[str, int, int] | None = None
+        self._cache_gen: int = 0
         self._evo_order: list[str] = []
         self._evo_views: dict[str, dict[str, Any]] = {}
         self._evo_spent: dict[str, dict[str, Any]] = {}
@@ -403,11 +535,34 @@ class Service:
         from .evolution.fold import START as EVO_START
         from .evolution.fold import spending
 
+        def _index_episode(rid: str, evs: Sequence[Any], *, is_new: bool) -> str | None:
+            record = fold_episode(evs)
+            if is_new:
+                self._ep_order.append(rid)
+            self._ep_summaries[rid] = episode_summary(record)
+            refs = (record.get("scored") or {}).get("references")
+            if refs:
+                self._ep_refs[rid] = refs
+            self._ep_last_seq[rid] = evs[-1].seq
+            evo_id = (record.get("context") or {}).get("evolution")
+            if evo_id:
+                evo_key = str(evo_id)
+                if is_new:
+                    self._ep_by_evo.setdefault(evo_key, []).append(rid)
+                return evo_key
+            return None
+
         with self._cache_lock:
-            current = ledger.last_seq()
-            if current == self._cache_seq:
+            file_key = ledger._file_key()
+            current, tip_hash = ledger.tip()
+            same_file = file_key == self._cache_file
+            if same_file and current == self._cache_seq and tip_hash == self._cache_hash:
                 return current
-            if self._cache_seq < 0 or current < self._cache_seq:
+            if (
+                self._cache_seq < 0
+                or not same_file
+                or _chain_broken(ledger, self._cache_seq, self._cache_hash, current, tip_hash)
+            ):
                 evo_ids = ledger.runs(first=EVO_START)
                 evo_grouped = ledger.events_by_runs(evo_ids)
                 self._evo_order = list(evo_ids)
@@ -424,24 +579,19 @@ class Service:
                 self._ep_by_evo = {}
                 for rid in ep_ids:
                     evs = ep_grouped.get(rid)
-                    if not evs:
-                        continue
-                    record = fold_episode(evs)
-                    self._ep_order.append(rid)
-                    self._ep_summaries[rid] = episode_summary(record)
-                    refs = (record.get("scored") or {}).get("references")
-                    if refs:
-                        self._ep_refs[rid] = refs
-                    self._ep_last_seq[rid] = evs[-1].seq
-                    evo_id = (record.get("context") or {}).get("evolution")
-                    if evo_id:
-                        self._ep_by_evo.setdefault(str(evo_id), []).append(rid)
+                    if evs:
+                        _index_episode(rid, evs, is_new=True)
                 self._cache_seq = current
+                self._cache_hash = tip_hash
+                self._cache_file = file_key
+                self._cache_gen += 1
                 return current
 
             delta = ledger.events_since(self._cache_seq)
             if not delta:
                 self._cache_seq = current
+                self._cache_hash = tip_hash
+                self._cache_file = file_key
                 return current
             touched = list(dict.fromkeys(event.run_id for event in delta))
             grouped = ledger.events_by_runs(touched)
@@ -459,30 +609,20 @@ class Service:
                     touched_evos.add(rid)
                     evo_changed = True
                 elif first_kind == EP_START:
-                    is_new = rid not in self._ep_summaries
-                    record = fold_episode(evs)
-                    if is_new:
-                        self._ep_order.append(rid)
-                    self._ep_summaries[rid] = episode_summary(record)
-                    refs = (record.get("scored") or {}).get("references")
-                    if refs:
-                        self._ep_refs[rid] = refs
-                    self._ep_last_seq[rid] = evs[-1].seq
-                    evo_id = (record.get("context") or {}).get("evolution")
-                    if evo_id:
-                        evo_key = str(evo_id)
-                        if is_new:
-                            self._ep_by_evo.setdefault(evo_key, []).append(rid)
-                        if evo_key in self._evo_views:
-                            touched_evos.add(evo_key)
+                    evo_key = _index_episode(rid, evs, is_new=rid not in self._ep_summaries)
+                    if evo_key and evo_key in self._evo_views:
+                        touched_evos.add(evo_key)
             if evo_changed:
                 self._evo_ancestry.clear()  # adoption/verification in any run can update ancestry chains
             if touched_evos:
                 subset = {rid: self._evo_views[rid] for rid in touched_evos if rid in self._evo_views}
                 if subset:
                     self._evo_spent.update(spending(ledger, subset))
-            self._cache_seq = current
-            return current
+            self._cache_seq = delta[-1].seq
+            self._cache_hash = delta[-1].hash
+            self._cache_file = file_key
+            self._cache_gen += 1
+            return self._cache_seq
 
     def warm(self) -> None:
         """Import the evolution and episode code ahead of the first request (it takes seconds when cold)."""
@@ -628,7 +768,7 @@ class Service:
                             s = self._ep_summaries[eid]
                             ep_meta[eid] = (s.get("started_at"), s.get("best_local"))
                 cached_ancestry = self._evo_ancestry.get(run_id)
-                cache_seq = self._cache_seq
+                cache_gen = self._cache_gen
             references: dict[str, Any] = {}
             for round_ in view["rounds"]:
                 round_entries = [
@@ -651,7 +791,7 @@ class Service:
             if cached_ancestry is None:
                 cached_ancestry = ancestry(ledger, view["seed"]["digest"], exclude=run_id)
                 with self._cache_lock:
-                    if self._cache_seq == cache_seq:
+                    if self._cache_gen == cache_gen:
                         self._evo_ancestry[run_id] = cached_ancestry
             view["ancestry"] = copy.deepcopy(cached_ancestry)
             view["spent"] = spent if spent is not None else spent_by(ledger, view)
@@ -762,7 +902,7 @@ class Service:
                 concurrency = _int(body["concurrency"])
             except (TypeError, ValueError) as error:
                 raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
-        self._resume(run_id, force=bool(body.get("force")), by="user", concurrency=concurrency)
+        self._resume(run_id, force=_flag(body.get("force")), by="user", concurrency=concurrency)
         return {"run_id": run_id, "resumed": True, **({"concurrency": concurrency} if concurrency is not None else {})}
 
     def _resume(self, run_id: str, *, force: bool = False, by: str = "user", why: str | None = None,
@@ -919,7 +1059,7 @@ class Service:
             if self._alive(run_id) or self._alive(run_id, verifying=True):
                 raise ApiError(HTTPStatus.CONFLICT, f"{run_id} is running in this service; stop it first")
             try:
-                result = finish_run(self.ledger_path, run_id)
+                result = finish_run(self.ledger_path, run_id, force=_flag(body.get("force")))
             except KeyError as error:
                 raise ApiError(HTTPStatus.NOT_FOUND, str(error)) from None
             except (ValueError, RunBusy, LedgerConflict) as error:
@@ -966,6 +1106,11 @@ class Service:
                 except Exception as error:
                     with self._state_lock:
                         self._errors[run_id] = f"verification failed: {type(error).__name__}: {error}"
+                finally:
+                    with self._jobs:
+                        if self._verifying.get(run_id) is threading.current_thread():
+                            self._verifying.pop(run_id, None)
+                            self._cancels.pop(run_id, None)
 
             with self._state_lock:
                 self._errors.pop(run_id, None)
@@ -1055,36 +1200,71 @@ class Service:
             if not (since.isascii() and since.isdigit()):
                 raise ApiError(HTTPStatus.BAD_REQUEST, "since must be a non-negative whole number")
             cursor = int(since)
+        epoch = self._broadcaster.epoch
+        delta: list[Any] = []
         with Ledger(self.ledger_path) as ledger:
-            latest = ledger.last_seq()
-            if cursor is None:
+            file_key = ledger._file_key()
+            latest, latest_hash = ledger.tip()
+            reset_on_connect = cursor is not None and cursor > latest
+            if cursor is None or reset_on_connect:
                 cursor = latest
-        yield "sync", {"seq": latest}
-        if latest > cursor:
-            with Ledger(self.ledger_path) as ledger:
+                cursor_hash = latest_hash
+            elif latest > cursor:
                 delta = ledger.events_since(cursor)
-            if delta:
-                cursor = delta[-1].seq
-                runs = list(dict.fromkeys(ev.run_id for ev in delta))
-                kinds = list(dict.fromkeys(ev.kind for ev in delta))
-                yield "update", {"seq": cursor, "count": len(delta), "runs": runs[:50], "kinds": kinds[:20]}
+                if delta:
+                    latest = delta[-1].seq
+                    latest_hash = delta[-1].hash
+                cursor_hash = latest_hash
+            else:
+                cursor_hash = latest_hash
+        yield "sync", {"seq": latest, **({"reset": True} if reset_on_connect else {})}
+        if delta:
+            cursor = delta[-1].seq
+            cursor_hash = delta[-1].hash
+            yield "update", _sse_update_payload(delta)
+        elif cursor < latest:
+            # Ledger truncated between tip() and events_since(cursor); align with emitted sync baseline.
+            cursor = latest
+            cursor_hash = latest_hash
 
-        self._broadcaster.subscribe()
+        self._broadcaster.subscribe(
+            observed_epoch=epoch,
+            observed_seq=cursor,
+            observed_hash=cursor_hash,
+            observed_file=file_key,
+        )
         try:
+            post_epoch = self._broadcaster.epoch
+            with Ledger(self.ledger_path) as ledger:
+                post_key = ledger._file_key()
+                post_latest, post_hash = ledger.tip()
+                post_reset = (
+                    (file_key is not None and post_key != file_key)
+                    or _chain_broken(ledger, cursor, cursor_hash, post_latest, post_hash)
+                )
+            if post_reset:
+                cursor = post_latest
+                epoch = post_epoch
+                yield "sync", {"seq": cursor, "reset": True}
             last_ping = time.monotonic()
             while not self._closing.is_set():
                 wait_for = max(0.2, SSE_KEEPALIVE_SECONDS - (time.monotonic() - last_ping))
-                new_seq, payload = self._broadcaster.wait_after(cursor, wait_for)
+                new_seq, new_epoch, payload, reset = self._broadcaster.wait_after(cursor, epoch, wait_for)
+                if reset:
+                    cursor = new_seq
+                    epoch = new_epoch
+                    yield "sync", {"seq": cursor, "reset": True}
+                    last_ping = time.monotonic()
+                    continue
                 if new_seq > cursor:
                     if payload is None:
                         with Ledger(self.ledger_path) as ledger:
                             delta = ledger.events_since(cursor)
                         if not delta:
+                            cursor = new_seq
                             continue
                         new_seq = delta[-1].seq
-                        runs = list(dict.fromkeys(ev.run_id for ev in delta))
-                        kinds = list(dict.fromkeys(ev.kind for ev in delta))
-                        payload = {"seq": new_seq, "count": len(delta), "runs": runs[:50], "kinds": kinds[:20]}
+                        payload = _sse_update_payload(delta)
                     cursor = new_seq
                     yield "update", payload
                     last_ping = time.monotonic()
@@ -1309,9 +1489,14 @@ class Service:
                 raise TypeError("holdout_of must be a list of suite ids")
             for suite in holdout_of:
                 suite_spec(suite)  # an unknown suite fails here, not in the export thread
-            options = {"min_score": min_score, "include_failed": bool(body.get("include_failed", False)),
-                       "evolver": bool(body.get("evolver", True)), "margin": margin,
-                       "cross_prompt": bool(body.get("cross_prompt", False)), "holdout_of": holdout_of}
+            options = {
+                "min_score": min_score,
+                "include_failed": _flag(body["include_failed"]) if body.get("include_failed") is not None else False,
+                "evolver": _flag(body["evolver"]) if body.get("evolver") is not None else True,
+                "margin": margin,
+                "cross_prompt": _flag(body["cross_prompt"]) if body.get("cross_prompt") is not None else False,
+                "holdout_of": holdout_of,
+            }
         except (TypeError, ValueError, KeyError) as error:
             raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
         with self._jobs:
@@ -1328,11 +1513,18 @@ class Service:
             export_id = target.name
 
             def work() -> None:
+                failed = False
                 try:
                     export(self.ledger_path, target, **options)
                 except Exception as error:
+                    failed = True
                     with self._state_lock:
                         self._errors[export_id] = f"{type(error).__name__}: {error}"
+                finally:
+                    if not failed:
+                        with self._jobs:
+                            if self._exporting.get(export_id) is threading.current_thread():
+                                self._exporting.pop(export_id, None)
 
             thread = threading.Thread(target=work, name=f"export {export_id}", daemon=True)
             self._exporting[export_id] = thread
@@ -1606,21 +1798,25 @@ def _handler(service: Service) -> type[BaseHTTPRequestHandler]:
                        "application/json; charset=utf-8")
 
         def _send_sse(self, stream: Any) -> None:
-            first_event = next(stream, None)  # raises ApiError before headers if query params are invalid
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.close_connection = True
             try:
-                items = [] if first_event is None else [first_event]
-                for event_name, payload in items:
-                    self._write_sse(event_name, payload)
-                for event_name, payload in stream:
-                    self._write_sse(event_name, payload)
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                return
+                first_event = next(stream, None)  # raises ApiError before headers if query params are invalid
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.close_connection = True
+                try:
+                    items = [] if first_event is None else [first_event]
+                    for event_name, payload in items:
+                        self._write_sse(event_name, payload)
+                    for event_name, payload in stream:
+                        self._write_sse(event_name, payload)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+            finally:
+                with contextlib.suppress(Exception):
+                    stream.close()
 
         def _write_sse(self, event_name: str | None, payload: Any) -> None:
             if event_name is None:

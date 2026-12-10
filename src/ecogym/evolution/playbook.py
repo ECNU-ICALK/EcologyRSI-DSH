@@ -755,6 +755,15 @@ def apply_playbook_deltas(
                 entry["evidence_refs"] = (existing_refs + new_refs)[-8:]
             all_rs = _ref_stats(list(entry_seen.values()))
             new_rs = _ref_stats(new_refs)
+
+            def _record_non_positive(target: dict[str, Any] = entry, stats: dict[str, Any] = new_rs) -> None:
+                if stats["neg"]:
+                    target["harmful_count"] = int(target.get("harmful_count") or 0) + stats["neg"]
+                if stats["noops"] + stats["noise"]:
+                    target["neutral_count"] = (
+                        int(target.get("neutral_count") or 0) + stats["noops"] + stats["noise"]
+                    )
+
             if kind == "SUPPORT":
                 if new_refs:
                     entry["helpful_count"] = int(entry.get("helpful_count") or 0) + len(new_refs)
@@ -772,12 +781,7 @@ def apply_playbook_deltas(
                     entry["status"] = "confirmed"
             elif kind == "REFUTE":
                 if new_refs:
-                    if new_rs["neg"]:
-                        entry["harmful_count"] = int(entry.get("harmful_count") or 0) + new_rs["neg"]
-                    if new_rs["noops"] + new_rs["noise"]:
-                        entry["neutral_count"] = (
-                            int(entry.get("neutral_count") or 0) + new_rs["noops"] + new_rs["noise"]
-                        )
+                    _record_non_positive()
                     if new_rs["illusions"]:
                         entry["category"] = "overfit_trap"
                 harm_cnt = int(entry.get("harmful_count") or 0)
@@ -829,12 +833,7 @@ def apply_playbook_deltas(
                         entry["category"] = "confirmed_mechanism"
             elif kind == "DEPRECATE":
                 if new_refs:
-                    if new_rs["neg"]:
-                        entry["harmful_count"] = int(entry.get("harmful_count") or 0) + new_rs["neg"]
-                    if new_rs["noops"] + new_rs["noise"]:
-                        entry["neutral_count"] = (
-                            int(entry.get("neutral_count") or 0) + new_rs["noops"] + new_rs["noise"]
-                        )
+                    _record_non_positive()
                 entry["status"] = "deprecated"
             entry["last_updated_gen"] = max(int(entry.get("last_updated_gen") or 0), gen)
 

@@ -24,6 +24,7 @@ from typing import Any
 import numpy as np
 
 from ..episodes.judge import PRE_LOCAL_STAGE, calibration_pre_stage, episode_of, visible_columns
+from ..episodes.tools import _tree_uses_cross_target
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
 from ..evaluation.harness import Bench, Evaluation
 from ..task.spec import base_id
@@ -223,33 +224,6 @@ def _fn_guards_cumulative(fn: ast.FunctionDef) -> bool:
     return False
 
 
-def _is_targets_iter(node: ast.AST) -> bool:
-    return (
-        isinstance(node, ast.Attribute)
-        and node.attr == "targets"
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "self"
-    )
-
-
-def _tree_uses_cross_target(tree: ast.AST) -> bool:
-    """Detect nested loops or comprehensions pairing distinct elements of ``self.targets``."""
-
-    for fn in ast.walk(tree):
-        if not isinstance(fn, ast.FunctionDef) or fn.name == "_pick_exog":
-            continue
-        for node in ast.walk(fn):
-            if isinstance(node, ast.For) and _is_targets_iter(node.iter):
-                for inner in ast.walk(node):
-                    if inner is node:
-                        continue
-                    if isinstance(inner, ast.For) and _is_targets_iter(inner.iter):
-                        return True
-                    if isinstance(inner, ast.comprehension) and _is_targets_iter(inner.iter):
-                        return True
-    return False
-
-
 def _extract_template_selectors(template_dir: Path | None) -> dict[str, Any]:
     """Static AST inspection of incumbent template exogenous column selectors (never executes untrusted code)."""
 
@@ -275,7 +249,7 @@ def _extract_template_selectors(template_dir: Path | None) -> dict[str, Any]:
         low = src.lower()
         if any(
             tok in low for tok in ("cross_target", "other_target", "vpd", "vapor_pressure", "dewpoint")
-        ) or _tree_uses_cross_target(tree):
+        ) or _tree_uses_cross_target(tree, skip_funcs=("_pick_exog",)):
             info["uses_cross_target"] = True
         if ("in self.targets" in src or "not in self.targets" in src) and "_pick_exog" in src:
             info["skips_targets"] = True

@@ -339,7 +339,8 @@ def probe(ref: str, *, timeout: float = 20.0) -> str:
             pass  # accepted: closing drops the rest of the stream
         return "ok"
     except urllib.error.HTTPError as error:
-        detail = _message(error.read(4000).decode("utf-8", "replace"))
+        with contextlib.closing(error):
+            detail = _message(error.read(4000).decode("utf-8", "replace"))
         if _refused(error.code, detail):
             raise ModelError(f"{route.provider}/{model}: the provider refused a test request ({error.code} "
                              f"{detail}); choose another model or check the key's access") from None
@@ -434,7 +435,8 @@ def answers(
             return "down", "the reply was empty"
         return "down", f"the reply had no choice ({problem or _message(text)})"
     except urllib.error.HTTPError as error:  # a 400 about tools mid-run is waited out: that one lasted an hour
-        detail = f"answered {error.code}: {_message(error.read(4000).decode('utf-8', 'replace'))}"
+        with contextlib.closing(error):
+            detail = f"answered {error.code}: {_message(error.read(4000).decode('utf-8', 'replace'))}"
         return ("refused" if error.code in PROBE_REFUSED else "down"), detail
     except (ModelError, LookupError) as error:  # no such route or model, no key (SecretMissing is a LookupError)
         return "refused", f"{type(error).__name__}: {error}"[:300]

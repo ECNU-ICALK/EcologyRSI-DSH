@@ -16,6 +16,7 @@ chat model works.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import logging
@@ -175,15 +176,17 @@ class OpenAICompatibleClient:
                     return Reply(text, model, round(time.monotonic() - started, 2), usage)
                 if self._finish == "length":
                     # A reasoning model spent the whole budget before (or while) answering: give it more room.
+                    prev_budget = budget
                     budget = min(self.max_tokens_cap, budget * 2)
-                    last = AgentError(f"the reply hit the {budget // 2}-token limit; retrying with {budget}")
+                    last = AgentError(f"the reply hit the {prev_budget}-token limit; retrying with {budget}")
                 else:
                     last = AgentError("the model returned an empty message")
             except urllib.error.HTTPError as error:
-                last = error
-                if error.code not in self.RETRYABLE:
-                    detail = error.read().decode("utf-8", "replace")[:300]
-                    raise AgentError(f"HTTP {error.code} from {self.base_url}: {detail}") from None
+                with contextlib.closing(error):
+                    last = error
+                    if error.code not in self.RETRYABLE:
+                        detail = error.read().decode("utf-8", "replace")[:300]
+                        raise AgentError(f"HTTP {error.code} from {self.base_url}: {detail}") from None
             except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError) as error:
                 last = error  # network failures, cut streams, malformed payloads
             if attempt < self.retries:

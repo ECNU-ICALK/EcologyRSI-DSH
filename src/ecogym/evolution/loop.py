@@ -841,7 +841,11 @@ class Evolution:
                 seen_eps.add(ep_id)
                 by_task.setdefault(task_id, []).append(entry)
             if all(len(by_task.get(tid, ())) >= self.config.repeats for tid in task_ids):
-                matched_all = [e for tid in task_ids for e in by_task[tid][: self.config.repeats]]
+                selected_by_task = {
+                    tid: sorted(by_task[tid], key=lambda item: int(item.get("replicate", 0)))[: self.config.repeats]
+                    for tid in task_ids
+                }
+                matched_all = [e for tid in task_ids for e in selected_by_task[tid]]
                 scored_flags = [bool(e.get("scored_start")) for e in matched_all if "scored_start" in e]
                 is_stochastic = bool(scored_flags) and (
                     sum(scored_flags) / len(scored_flags) < AUTO_FAST_TRACK_KEEP
@@ -856,8 +860,7 @@ class Evolution:
                         continue
                 reused: list[dict[str, Any]] = []
                 for tid in task_ids:
-                    ordered = sorted(by_task[tid], key=lambda item: int(item.get("replicate", 0)))
-                    for rep_idx, entry in enumerate(ordered[: self.config.repeats]):
+                    for rep_idx, entry in enumerate(selected_by_task[tid]):
                         reused.append({
                             **entry,
                             "role": "incumbent",
@@ -1825,7 +1828,7 @@ class Evolution:
             inc_local_evals, inc_pre_evals = self._incumbent_fold_evals(incumbent)
             if isolated_caches:
                 session_judged: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = dict(self._template_smoke_cache)
-                session_evals: dict[tuple[Any, ...], Evaluation] = dict(self._template_eval_cache)
+                session_evals: dict[tuple[Any, ...], dict[str, Evaluation]] = dict(self._template_eval_cache)
             else:
                 session_judged = self._template_smoke_cache
                 session_evals = self._template_eval_cache
@@ -2203,8 +2206,8 @@ class Evolution:
         needs_remap = assigned != raw_name or any(k != v for k, v in slot_map.items())
         if not needs_remap:
             return [str(w) for w in warnings]
-        pair_re = re.compile(r"候选\s+([a-j])\s*(和|与)\s*([a-j])(?=\s|[^\w]|$)")
-        single_re = re.compile(r"候选\s+([a-j])(?=\s|[^\w]|$)")
+        pair_re = re.compile(r"候选\s+([a-j])\s*(和|与)\s*([a-j])(?![A-Za-z0-9_])")
+        single_re = re.compile(r"候选\s+([a-j])(?![A-Za-z0-9_])")
 
         def _fmt(slot: str) -> str:
             mapped = slot_map.get(slot, slot)
@@ -2296,14 +2299,14 @@ class Evolution:
                                         p_lines[line_idx] = f"# 候选 {assigned}{branch_note}{suffix}"
                                     break
                             body["proposal"] = "\n".join(p_lines) + ("\n" if proposal_txt.endswith("\n") else "")
-                        if body.get("warnings"):
-                            body["warnings"] = self._remap_branch_warnings(
-                                body["warnings"],
-                                raw_name=raw_name,
-                                assigned=assigned,
-                                branch_num=idx + 1,
-                                slot_map=slot_map,
-                            )
+                    if body.get("warnings"):
+                        body["warnings"] = self._remap_branch_warnings(
+                            body["warnings"],
+                            raw_name=raw_name,
+                            assigned=assigned,
+                            branch_num=idx + 1,
+                            slot_map=slot_map,
+                        )
                     if relay_stage is not None:
                         r_name = f"r{relay_stage}{assigned}"
                         record = {
@@ -2345,29 +2348,15 @@ class Evolution:
                         self._log(run_id, "candidate_rejected", body)
 
         if relay_stage is None and pending_non_relay:
-            kept, pruned = select_local_finalists(
+            found.extend(self._finalize_local_candidates(
+                run_id,
                 pending_non_relay,
-                limit=self._relay_finalist_limit(),
-                total_tasks=len(self.tasks),
                 prefer_template_only=prefer_template_only,
-            )
-            for item in kept:
-                body = item["_body"]
-                self._log(run_id, "candidate_proposed", body)
-                found.append({
-                    key: item[key]
-                    for key in ("name", "digest", "harness", "template_only",
-                                "beam_branch", "beam_parent", "beam_parent_label", "base")
-                    if key in item
-                })
-            for item, reason in pruned:
-                body = item["_body"]
-                cand_obj = item["_candidate"]
-                body["status"] = "local_pruned"
-                body["problems"] = [*body.get("problems", []), reason]
-                cand_obj["status"] = "local_pruned"
-                cand_obj["problems"] = [*cand_obj.get("problems", []), reason]
-                self._log(run_id, "candidate_rejected", body)
+                keep_keys=(
+                    "name", "digest", "harness", "template_only",
+                    "beam_branch", "beam_parent", "beam_parent_label", "base",
+                ),
+            ))
 
         for idx, _parent_info, parent_harness, outcome in branch_results:
             self._log_evolver_finished(
@@ -2375,6 +2364,36 @@ class Evolution:
                 beam_branch=idx + 1, beam_parent=parent_harness.digest,
             )
         return found, rejected
+
+    def _finalize_local_candidates(
+        self,
+        run_id: str,
+        pending: Sequence[dict[str, Any]],
+        *,
+        prefer_template_only: bool,
+        keep_keys: tuple[str, ...],
+    ) -> list[dict[str, Any]]:
+        """Apply local finalist pre-screening, logging proposed survivors and local_pruned rejections."""
+
+        kept, pruned = select_local_finalists(
+            pending,
+            limit=self._relay_finalist_limit(),
+            total_tasks=len(self.tasks),
+            prefer_template_only=prefer_template_only,
+        )
+        found: list[dict[str, Any]] = []
+        for item in kept:
+            self._log(run_id, "candidate_proposed", item["_body"])
+            found.append({key: item[key] for key in keep_keys if key in item})
+        for item, reason in pruned:
+            body = item["_body"]
+            cand_obj = item["_candidate"]
+            body["status"] = "local_pruned"
+            body["problems"] = [*body.get("problems", []), reason]
+            cand_obj["status"] = "local_pruned"
+            cand_obj["problems"] = [*cand_obj.get("problems", []), reason]
+            self._log(run_id, "candidate_rejected", body)
+        return found
 
     def _propose(self, run_id: str, generation: int, incumbent: Harness, view: dict[str, Any],
                  state: State, snapshot: Snapshot) -> list[dict[str, Any]]:
@@ -2419,27 +2438,12 @@ class Evolution:
             else:
                 self._log(run_id, "candidate_rejected", body)
         if pending:
-            kept, pruned = select_local_finalists(
+            found = self._finalize_local_candidates(
+                run_id,
                 pending,
-                limit=self._relay_finalist_limit(),
-                total_tasks=len(self.tasks),
                 prefer_template_only=prefer_tpl,
+                keep_keys=("name", "digest", "harness", "template_only", "base"),
             )
-            for item in kept:
-                self._log(run_id, "candidate_proposed", item["_body"])
-                found.append({
-                    key: item[key]
-                    for key in ("name", "digest", "harness", "template_only", "base")
-                    if key in item
-                })
-            for item, reason in pruned:
-                body = item["_body"]
-                cand_obj = item["_candidate"]
-                body["status"] = "local_pruned"
-                body["problems"] = [*body.get("problems", []), reason]
-                cand_obj["status"] = "local_pruned"
-                cand_obj["problems"] = [*cand_obj.get("problems", []), reason]
-                self._log(run_id, "candidate_rejected", body)
         self._log_evolver_finished(run_id, generation, outcome, model=chosen_model)
         return found
 
@@ -2656,15 +2660,18 @@ class Evolution:
             rebound_warnings: list[str] = []
             for warn in item.get("warnings") or ():
                 text = str(warn)
-                if local_name and f"候选 {local_name}" in text:
+                if local_name and "候选" in text:
                     tagged = f"候选 {final_name}（{origin_label}）"
                     text = re.sub(
-                        rf"候选\s+{re.escape(local_name)}\s*(和|与)\s*([a-j])(?=\s|[^\w]|$)",
+                        rf"候选\s+{re.escape(local_name)}\s*(和|与)\s*([a-j])(?![A-Za-z0-9_])",
                         lambda m, tag=tagged: f"{tag} {m.group(1)} 原同段槽位 {m.group(2)}",
                         text,
                     )
-                    if tagged not in text:
-                        text = text.replace(f"候选 {local_name}", tagged)
+                    text = re.sub(
+                        rf"候选\s+{re.escape(local_name)}(?!（{re.escape(origin_label)}）)(?![A-Za-z0-9_])",
+                        lambda _m, tag=tagged: tag,
+                        text,
+                    )
                 rebound_warnings.append(text)
             harness_obj = resolve(item["digest"])
             body = {
@@ -3292,21 +3299,25 @@ def _relay_template_keep_rate(completed_stages: Sequence[Mapping[str, Any]], *, 
 
     eps: list[Mapping[str, Any]] = []
     for stage in completed_stages:
-        tpl_names = {
-            str(c.get("name") or "")
-            for c in (stage.get("candidates") or ())
-            if isinstance(c, Mapping) and (
-                c.get("template_only")
+        stage_cands = [c for c in (stage.get("candidates") or ()) if isinstance(c, Mapping)]
+        if stage_cands:
+            tpl_names: set[str] | None = {
+                str(c.get("name") or "")
+                for c in stage_cands
+                if c.get("template_only")
                 or any(str(ch.get("path") or "").startswith("template/") for ch in (c.get("changes") or ()))
-            )
-        }
+            }
+            if not tpl_names:
+                continue
+        else:
+            tpl_names = None
         for entry in stage.get("episodes") or ():
             if (
                 isinstance(entry, Mapping)
                 and entry.get("role") == "candidate"
                 and not entry.get("fast_track")
                 and usable(entry)
-                and (not tpl_names or str(entry.get("candidate") or "") in tpl_names)
+                and (tpl_names is None or str(entry.get("candidate") or "") in tpl_names)
             ):
                 eps.append(entry)
     if len(eps) < min_episodes:

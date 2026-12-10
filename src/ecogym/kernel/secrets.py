@@ -81,11 +81,11 @@ def resolve_secret(name: str) -> str:
     if value:
         return value
     for attempt in range(3):  # a file another program is rewriting can read empty for a moment
-
         found = _lookup(name)
         if found:
             return found
-        time.sleep(0.3 * (attempt + 1))
+        if attempt < 2:
+            time.sleep(0.3 * (attempt + 1))
     raise SecretMissing(
         f"no {name}: set the environment variable, point ECOGYM_CREDENTIALS_FILE at a file with a "
         f"'{name}: ...' line, or store it in DSH (~/.dsh/.credentials.yaml)"

@@ -696,5 +696,1266 @@ class ServiceAndReportAuditTests(unittest.TestCase):
             self.assertIn("boom &lt;err&gt;", html_out)
 
 
+class DeliverableAuditPassTests(unittest.TestCase):
+    def test_select_local_finalists_prefer_template_only_overrides_beam_branch_diversity(self):
+        from ecogym.evolution.relay import _local_smoke_stats, select_local_finalists
+
+        def _cand(name: str, *, branch: int, tpl_only: bool, deltas: list[float]) -> dict:
+            smoke = {
+                "tasks": {
+                    f"t{i}": {"status": "ok", "score": 0.5 + d, "incumbent_score": 0.5}
+                    for i, d in enumerate(deltas)
+                }
+            }
+            stats = _local_smoke_stats(smoke)
+            self.assertIsNotNone(stats)
+            return {
+                "name": name,
+                "beam_branch": branch,
+                "template_only": tpl_only,
+                "smoke": smoke,
+            }
+
+        # Branch 1 has two non-degraded template_only candidates (put weaker first to verify ranking, not -idx);
+        # Branch 2 has a stronger non-template_only candidate.
+        # With prefer_template_only=True, beam diversity must NOT pull Branch 2 and collapse fast-track.
+        cands = [
+            _cand("b1_weak", branch=1, tpl_only=True, deltas=[0.01, 0.01, 0.01, 0.01]),
+            _cand("b1_strong", branch=1, tpl_only=True, deltas=[0.02, 0.02, 0.02, 0.02]),
+            _cand("b2a", branch=2, tpl_only=False, deltas=[0.05, 0.05, 0.05, 0.05]),
+        ]
+        kept, pruned = select_local_finalists(cands, limit=2, total_tasks=4, prefer_template_only=True)
+        self.assertEqual([c["name"] for c in kept], ["b1_weak", "b1_strong"])
+        self.assertEqual([c["name"] for c, _ in pruned], ["b2a"])
+
+        # When BOTH branches have non-degraded template_only candidates, 1-per-branch beam diversity picks the
+        # highest-ranked template_only candidate in each branch (NOT index 0).
+        cands_both = [
+            _cand("b1_low", branch=1, tpl_only=True, deltas=[0.01, 0.01, 0.01, 0.01]),
+            _cand("b1_high", branch=1, tpl_only=True, deltas=[0.03, 0.03, 0.03, 0.03]),
+            _cand("b2_nontpl", branch=2, tpl_only=False, deltas=[0.05, 0.05, 0.05, 0.05]),
+            _cand("b2_tpl", branch=2, tpl_only=True, deltas=[0.005, 0.005, 0.005, 0.005]),
+        ]
+        kept_both, _ = select_local_finalists(cands_both, limit=2, total_tasks=4, prefer_template_only=True)
+        self.assertEqual([c["name"] for c in kept_both], ["b1_high", "b2_tpl"])
+
+        # A locally degraded template_only candidate is pruned rather than prioritized for fast-track.
+        cands_deg = [
+            _cand("b1_deg", branch=1, tpl_only=True, deltas=[-0.02, -0.02, -0.02, -0.02]),
+            _cand("b1_ok", branch=1, tpl_only=False, deltas=[0.01, 0.01, 0.01, 0.01]),
+            _cand("b2_ok", branch=2, tpl_only=False, deltas=[0.02, 0.02, 0.02, 0.02]),
+        ]
+        kept_deg, pruned_deg = select_local_finalists(cands_deg, limit=2, total_tasks=4, prefer_template_only=True)
+        self.assertEqual([c["name"] for c in kept_deg], ["b1_ok", "b2_ok"])
+        self.assertEqual([c["name"] for c, _ in pruned_deg], ["b1_deg"])
+
+        # When NO candidate is template_only non-degraded, branch diversity falls back across all survivors.
+        cands_none = [
+            _cand("b1_low", branch=1, tpl_only=False, deltas=[0.02, 0.02, 0.02, 0.02]),
+            _cand("b1_high", branch=1, tpl_only=False, deltas=[0.03, 0.03, 0.03, 0.03]),
+            _cand("b2a", branch=2, tpl_only=False, deltas=[0.01, 0.01, 0.01, 0.01]),
+        ]
+        kept_none, _ = select_local_finalists(cands_none, limit=2, total_tasks=4, prefer_template_only=True)
+        self.assertEqual([c["name"] for c in kept_none], ["b1_high", "b2a"])
+
+    def test_children_counts_excludes_local_pruned_and_budget_capped(self):
+        from ecogym.evolution.evolver import _children_counts
+
+        view = {
+            "rounds": [{
+                "generation": 1,
+                "finished": True,
+                "candidates": [
+                    {"name": "a", "parent": "inc", "digest": "d1", "status": "adopted", "decision": {"adopted": True}},
+                    {"name": "b", "parent": "inc", "digest": "d2", "status": "local_pruned", "decision": None},
+                    {"name": "c", "parent": "inc", "digest": "d3", "status": "budget_capped", "decision": None},
+                    {"name": "d", "parent": "inc", "digest": "d4", "status": "invalid", "decision": None},
+                    {"name": "e", "parent": "inc", "digest": "d5", "status": "duplicate", "decision": None},
+                    {"name": "f", "parent": "inc", "digest": "d6", "status": "rejected", "decision": None},
+                    {"name": "g", "parent": "inc", "digest": "d7", "status": "unchanged", "decision": None},
+                ],
+            }],
+        }
+        self.assertEqual(_children_counts(view), {"inc": 1})
+
+    def test_client_js_round_actual_k_excludes_local_pruned_and_budget_capped(self):
+        from .test_evolution_visualization import _run_client_vm
+
+        tasks = [f"t{i}" for i in range(8)]
+        near_miss_tasks = [{"task": tid, "delta": -0.002 if i == 0 else 0.015} for i, tid in enumerate(tasks)]
+        view_pruned = {
+            "run_id": "evo:pruned",
+            "status": "finished",
+            "config": {"candidates": 4, "relay_stages": 1},
+            "gates": {"test": "signed_rank", "confidence": 0.95, "min_delta": 0.005},
+            "suite": {"id": "s1", "train": tasks},
+            "seed": {"digest": "seed"},
+            "incumbent": "seed",
+            "rounds": [{
+                "generation": 1,
+                "finished": True,
+                "incumbent": "seed",
+                "plan": {"candidates": ["a", "b"]},
+                "episodes": [],
+                "candidates": [
+                    {"name": "a", "digest": "da", "status": "not_adopted",
+                     "decision": {
+                         "delta": 0.012, "before": 0.2, "after": 0.212, "adopted": False,
+                         "reason": "interval_crosses_zero",
+                         "interval": [-0.002, 0.025], "basis": "tasks_signed_rank",
+                         "tasks": near_miss_tasks,
+                     }},
+                    {"name": "b", "digest": "db", "status": "not_adopted",
+                     "decision": {"delta": -0.01, "before": 0.2, "after": 0.19, "adopted": False, "tasks": []}},
+                    {"name": "c", "digest": "dc", "status": "local_pruned", "decision": None},
+                    {"name": "d", "digest": "dd", "status": "budget_capped", "decision": None},
+                    {"name": "e", "digest": "de", "status": "invalid", "decision": None},
+                ],
+            }],
+        }
+        view_failed = {
+            **view_pruned,
+            "rounds": [{
+                **view_pruned["rounds"][0],
+                "candidates": [
+                    *view_pruned["rounds"][0]["candidates"][:2],
+                    {"name": "c", "digest": "dc", "status": "failed", "decision": None},
+                    {"name": "d", "digest": "dd", "status": "failed", "decision": None},
+                ],
+            }],
+        }
+        res = _run_client_vm(
+            """
+            const aPruned = exp.evolutionAnalytics(payload.viewPruned, null);
+            const aFailed = exp.evolutionAnalytics(payload.viewFailed, null);
+            return {
+              prunedK: aPruned.effectiveK,
+              prunedCrit: aPruned.srCritical,
+              prunedCliff: aPruned.diagnostics.some((d) => d.kind === "bonferroni_cliff"),
+              failedK: aFailed.effectiveK,
+              failedCliff: aFailed.diagnostics.some((d) => d.kind === "bonferroni_cliff"),
+            };
+            """,
+            {"viewPruned": view_pruned, "viewFailed": view_failed},
+        )
+        self.assertEqual(res["prunedK"], 2)
+        self.assertEqual(res["prunedCrit"], 2)
+        self.assertFalse(res["prunedCliff"])
+        self.assertEqual(res["failedK"], 4)
+        self.assertTrue(res["failedCliff"])
+
+    def test_reusable_incumbent_episodes_sorts_before_winners_curse_check(self):
+        from ecogym.evolution.loop import Evolution
+
+        evo = object.__new__(Evolution)
+        evo.config = SimpleNamespace(repeats=1, reuse_incumbent=True)
+        evo.tasks = [SimpleNamespace(id="t1")]
+        evo._evaluation = lambda _entry: None
+        snapshot = SimpleNamespace(guidance={"t1": None})
+        incumbent = SimpleNamespace(digest="h-inc")
+
+        # Out-of-order replicates: replicate=1 is deterministic incumbent, replicate=0 is stochastic adopting candidate.
+        # Sorted [:repeats] selects replicate=0, which MUST trigger the Winner's Curse guard and refuse reuse.
+        view_reject = {
+            "rounds": [{
+                "generation": 1,
+                "finished": True,
+                "plan": {"measurement": "m1"},
+                "episodes": [
+                    {"harness": "h-inc", "task": "t1", "episode": "ep1", "replicate": 1,
+                     "status": "finished", "score_status": "ok", "score": 0.4, "predictions": "p1.npz",
+                     "role": "incumbent", "scored_start": True, "guidance": None},
+                    {"harness": "h-inc", "task": "t1", "episode": "ep0", "replicate": 0,
+                     "status": "finished", "score_status": "ok", "score": 0.5, "predictions": "p0.npz",
+                     "role": "candidate", "scored_start": False, "guidance": None},
+                ],
+            }],
+        }
+        self.assertIsNone(evo._reusable_incumbent_episodes(view_reject, incumbent, snapshot, "m1", 2))
+
+        # Mirror order: replicate=0 is deterministic incumbent, replicate=1 is stochastic candidate.
+        # Sorted [:repeats] selects replicate=0, so reuse succeeds and returns ep0.
+        view_allow = {
+            "rounds": [{
+                "generation": 1,
+                "finished": True,
+                "plan": {"measurement": "m1"},
+                "episodes": [
+                    {"harness": "h-inc", "task": "t1", "episode": "ep1", "replicate": 1,
+                     "status": "finished", "score_status": "ok", "score": 0.5, "predictions": "p1.npz",
+                     "role": "candidate", "scored_start": False, "guidance": None},
+                    {"harness": "h-inc", "task": "t1", "episode": "ep0", "replicate": 0,
+                     "status": "finished", "score_status": "ok", "score": 0.4, "predictions": "p0.npz",
+                     "role": "incumbent", "scored_start": True, "guidance": None},
+                ],
+            }],
+        }
+        reused = evo._reusable_incumbent_episodes(view_allow, incumbent, snapshot, "m1", 2)
+        self.assertIsNotNone(reused)
+        entries, src_gen = reused
+        self.assertEqual(src_gen, 1)
+        self.assertEqual([e["episode"] for e in entries], ["ep0"])
+
+    def test_promote_relay_finalists_rebinds_pair_and_standalone_warnings(self):
+        from ecogym.evolution.loop import Evolution
+
+        evo = object.__new__(Evolution)
+        evo._relay_finalist_limit = lambda: 2
+        logged: list[tuple[str, dict]] = []
+        evo._log = lambda _run_id, kind, body: logged.append((kind, body))
+
+        finalist = {
+            "digest": "dig-a",
+            "behavior": "beh-a",
+            "local_name": "a",
+            "relay_origin": {"label": "r1a", "name": "r1a", "stage": 1},
+            "proposal": "# 候选 a\n\n内容\n",
+            "warnings": [
+                "候选 a 和 b 重叠度高；另请复核 候选 a 的修改以及 候选 a：稳定性",
+                "候选 a的模板改动较小",
+            ],
+            "template_only": True,
+        }
+        fake_harness = SimpleNamespace(digest="dig-a")
+        with (
+            patch("ecogym.evolution.loop.select_finalists", return_value=[finalist]),
+            patch("ecogym.evolution.loop.resolve", return_value=fake_harness),
+            patch("ecogym.evolution.loop.behavior_digest", return_value="beh-a"),
+        ):
+            promoted = evo._promote_relay_finalists("run1", 1, SimpleNamespace(digest="inc"), [])
+        self.assertEqual(len(promoted), 1)
+        warnings = logged[0][1]["warnings"]
+        self.assertEqual(
+            warnings[0],
+            "候选 a（r1a） 和 原同段槽位 b 重叠度高；另请复核 候选 a（r1a） 的修改以及 候选 a（r1a）：稳定性",
+        )
+        self.assertEqual(warnings[1], "候选 a（r1a）的模板改动较小")
+
+    def test_ledger_evolution_episode_events_chunks_over_sqlite_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "chunk.sqlite3"
+            with Ledger(path) as ledger:
+                self.assertEqual(ledger.evolution_episode_events([], kinds=["episode_started"]), [])
+                self.assertEqual(ledger.evolution_episode_events(["evo:0"], kinds=[]), [])
+                run_ids = []
+                for idx in range(520):
+                    evo_id = f"evo:{idx}"
+                    run_ids.append(evo_id)
+                    ep_id = f"ep:{idx}"
+                    ledger.append(ep_id, "episode_started", {"context": {"evolution": evo_id}})
+                    ledger.append(ep_id, "episode_finished", {"score": idx / 1000.0})
+                events = ledger.evolution_episode_events(
+                    [*run_ids, run_ids[0]], kinds=["episode_started", "episode_finished", "episode_started"]
+                )
+                self.assertEqual(len(events), 1040)
+                seqs = [ev.seq for ev in events]
+                self.assertEqual(seqs, sorted(seqs))
+
+    def test_service_finish_evolution_forwards_force_and_sse_unsubscribes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = Service(Path(tmp) / "s.sqlite3")
+            calls: list[tuple[str, bool]] = []
+
+            def fake_finish(_path, run_id, *, force=False):
+                calls.append((run_id, force))
+                return {"incumbent": "seed", "generations": 1}
+
+            with patch("ecogym.evolution.loop.finish_run", side_effect=fake_finish):
+                service.finish_evolution("evo:1", {"force": True})
+                service.finish_evolution("evo:2", {})
+            self.assertEqual(calls, [("evo:1", True), ("evo:2", False)])
+
+            server = make_server(service, "127.0.0.1", 0)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_address[1]
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/api/events", headers={"Host": f"127.0.0.1:{port}"})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                # Read the initial sync frame, wait for subscription, then close BOTH resp and conn sockets.
+                line = resp.readline()
+                self.assertIn(b"event:", line)
+                for _ in range(40):
+                    with service._broadcaster._cond:
+                        if service._broadcaster._subscribers == 1:
+                            break
+                    threading.Event().wait(0.02)
+                resp.close()
+                conn.close()
+                # Append ledger events so the server writes to the closed socket, hits BrokenPipe/Reset,
+                # and closes the generator immediately via _send_sse's finally block.
+                for idx in range(3):
+                    with Ledger(service.ledger_path) as ledger:
+                        ledger.append("ping", "note", {"i": idx})
+                    for _ in range(30):
+                        with service._broadcaster._cond:
+                            if service._broadcaster._subscribers == 0:
+                                break
+                        threading.Event().wait(0.05)
+                    with service._broadcaster._cond:
+                        if service._broadcaster._subscribers == 0:
+                            break
+                with service._broadcaster._cond:
+                    self.assertEqual(service._broadcaster._subscribers, 0)
+            finally:
+                server.shutdown()
+                server.server_close()
+                service.close()
+
+    def test_service_verify_and_export_cleanup_thread_maps_and_keep_failed_exports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "svc.sqlite3"
+            with Ledger(ledger_path) as ledger:
+                ledger.append("evo:done", "evolve_started", {"seed": {"digest": "seed"}, "config": {}, "tasks": []})
+                ledger.append("evo:done", "evolve_finished", {"incumbent": "seed"})
+            service = Service(ledger_path)
+            done_verify = threading.Event()
+            try:
+                with patch(
+                    "ecogym.evolution.verify_holdout",
+                    side_effect=lambda *_a, **_kw: done_verify.set(),
+                ):
+                    service.verify_evolution("evo:done", {"kind": "holdout"})
+                    self.assertTrue(done_verify.wait(timeout=5))
+                for _ in range(40):
+                    with service._jobs:
+                        if "evo:done" not in service._verifying:
+                            break
+                    threading.Event().wait(0.02)
+                with service._jobs:
+                    self.assertNotIn("evo:done", service._verifying)
+                    self.assertNotIn("evo:done", service._cancels)
+
+                ok_done = threading.Event()
+                with patch("ecogym.episodes.export.export", side_effect=lambda *_a, **_kw: ok_done.set()):
+                    res_ok = service.start_export({})
+                    self.assertTrue(ok_done.wait(timeout=5))
+                for _ in range(40):
+                    with service._jobs:
+                        if res_ok["id"] not in service._exporting:
+                            break
+                    threading.Event().wait(0.02)
+                with service._jobs:
+                    self.assertNotIn(res_ok["id"], service._exporting)
+
+                fail_done = threading.Event()
+
+                def boom(*_a, **_kw):
+                    fail_done.set()
+                    raise RuntimeError("disk full")
+
+                with patch("ecogym.episodes.export.export", side_effect=boom):
+                    res_fail = service.start_export({})
+                    self.assertTrue(fail_done.wait(timeout=5))
+                for _ in range(40):
+                    with service._state_lock:
+                        if res_fail["id"] in service._errors:
+                            break
+                    threading.Event().wait(0.02)
+                listed = {item["id"]: item for item in service.exports()}
+                self.assertIn(res_fail["id"], listed)
+                self.assertIn("disk full", listed[res_fail["id"]].get("error", ""))
+            finally:
+                service.close()
+
+    def test_manifest_includes_csv_and_gateway_wait_seconds_helper(self):
+        manifest = (Path(__file__).resolve().parents[2] / "MANIFEST.in").read_text(encoding="utf-8")
+        self.assertIn("*.csv", manifest)
+        self.assertFalse(hasattr(Gateway, "has_active_calls"))
+
+        gw = object.__new__(Gateway)
+        gw._lock = threading.Lock()
+        gw._outcomes = [(10.0, False), (20.0, True), (30.0, False)]  # [10,20] recovered + [30,until] ongoing
+        gw._stalled_spans = [(15.0, 25.0)]  # overlaps [10,20] -> merged [10,25] = 15.0s
+        gw._queued_spans = [(1.0, 4.0)]  # 3.0s
+        gw.answered = 1
+        gw.stall_compensation_cap = 20.0
+        self.assertAlmostEqual(gw.stalled_seconds(until=35.0), 20.0, places=6)  # 15 + 5 ongoing
+        self.assertAlmostEqual(gw.queued_seconds(until=35.0), 3.0, places=6)
+        self.assertAlmostEqual(gw.lost_seconds(until=35.0), 23.0, places=6)
+        self.assertAlmostEqual(gw.compensated_seconds(until=35.0, include_ongoing=True), 20.0, places=6)  # capped at 20
+        self.assertAlmostEqual(gw.compensated_seconds(until=35.0, include_ongoing=False), 18.0, places=6)  # 15 + 3
+        gw.answered = 0
+        self.assertAlmostEqual(gw.compensated_seconds(until=35.0, include_ongoing=True), 18.0, places=6)
+
+    def test_atlas_cross_target_comprehension_and_pick_exog_exclusion(self):
+        from ecogym.evolution.atlas import _extract_template_selectors
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tpl_comp = Path(tmp) / "comp"
+            tpl_comp.mkdir()
+            (tpl_comp / "predictor.py").write_text(
+                "class M:\n"
+                "    def feat(self, t):\n"
+                "        return [c for c in self.targets if c != t]\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(_extract_template_selectors(tpl_comp)["uses_cross_target"])
+
+            tpl_exog = Path(tmp) / "exog"
+            tpl_exog.mkdir()
+            (tpl_exog / "predictor.py").write_text(
+                "class M:\n"
+                "    def _pick_exog(self, cols):\n"
+                "        return [c for c in cols if c not in self.targets]\n"
+                "    def _pick_other(self, t):\n"
+                "        return [c for c in cols if c != t]\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(_extract_template_selectors(tpl_exog)["uses_cross_target"])
+
+    def test_single_sourced_mechanisms_hook_guard_secrets_and_beam_score_usable(self):
+        from ecogym.evolution.beam import _incumbent_score_from_episodes
+        from ecogym.evolution.evolver import MECHANISM_CLUSTERS, hook_problems
+        from ecogym.evolution.experience import MECHANISM_TAXONOMY
+        from ecogym.kernel.secrets import SecretMissing, resolve_secret
+
+        ids = [mid for mid, _, _ in MECHANISM_CLUSTERS]
+        self.assertEqual(
+            ids,
+            ["online_ema_bias", "horizon_scalar_reweight", "profile_median_swap", "exog_corr_rerank", "cell_zero_gate"],
+        )
+        tax_map = {mid: (label, pat) for mid, label, _dim, pat in MECHANISM_TAXONOMY}
+        for mid, label, pat in MECHANISM_CLUSTERS:
+            self.assertEqual((label, pat), tax_map[mid])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            staging = Path(tmp) / "staging"
+            (staging / "hooks").mkdir(parents=True)
+            (staging / "hooks" / "rescue.md").write_text("无有效起始时，未提交记为 0。\n", encoding="utf-8")
+            self.assertEqual(hook_problems(staging, None), [])
+            (staging / "hooks" / "rescue.md").write_text("未提交记为 0。\n", encoding="utf-8")
+            self.assertEqual(len(hook_problems(staging, None)), 1)
+
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch("ecogym.kernel.secrets._lookup", return_value=None),
+            patch("ecogym.kernel.secrets.time.sleep") as mock_sleep,
+        ):
+            os.environ.pop("ECOGYM_NONEXISTENT_AUDIT_KEY", None)
+            with self.assertRaises(SecretMissing):
+                resolve_secret("ECOGYM_NONEXISTENT_AUDIT_KEY")
+            self.assertEqual(mock_sleep.call_count, 2)
+
+        episodes = [
+            {"harness": "inc", "task": "t1", "status": "finished", "score": 0.9, "score_status": "timeout"},
+            {"harness": "inc", "task": "t1", "status": "finished", "score": 0.4, "score_status": "ok"},
+            {"harness": "inc", "task": "t2", "status": "finished", "score": 0.6,
+             "score_status": "timeout", "score_rejudged": True},
+        ]
+        self.assertAlmostEqual(_incumbent_score_from_episodes(episodes, "inc"), 0.5, places=6)
+
+    def test_remap_branch_warnings_chinese_boundaries_and_branch1_sibling_rename(self):
+        from ecogym.evolution.loop import Evolution, EvolveConfig
+        from ecogym.harness import resolve
+
+        remapped = Evolution._remap_branch_warnings(
+            ["候选 a的改动与候选 b重叠", "候选 a 和 b重叠度高达 70%"],
+            raw_name="a",
+            assigned="c",
+            branch_num=2,
+            slot_map={"a": "c", "b": "d"},
+        )
+        self.assertEqual(
+            remapped,
+            ["候选 c（分支 2）的改动与候选 d（分支 2）重叠", "候选 c（分支 2） 和 d（分支 2）重叠度高达 70%"],
+        )
+
+        # Branch 1 starting from incumbent where candidate `a` keeps slot `a` but sibling `b` is rejected -> b1b:
+        # `a`'s warning must still remap `b` -> `b1b（分支 1）` so it doesn't collide with Branch 2's slot `b`.
+        seed = resolve("seed")
+        logged: list[tuple[str, dict]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            suite = SimpleNamespace(
+                id="s", digest="d", title="s",
+                tasks=lambda kind="train": [SimpleNamespace(id="t1", dataset="g")] if kind == "train" else [],
+                gates=SimpleNamespace(min_delta=0.005, confidence=0.95, test="t"),
+            )
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo = Evolution(EvolveConfig(suite="s", candidates=4, beam_width=2), Path(tmp) / "ledger.sqlite3")
+            evo._log = lambda _rid, kind, body: logged.append((kind, body))  # type: ignore[method-assign]
+            h_a = SimpleNamespace(digest="da", name="a", agent=seed.agent)
+            outcome_b1 = {
+                "candidates": [
+                    {
+                        "name": "a", "status": "proposed", "ok": True, "digest": "da", "harness": h_a,
+                        "agent": {"model": seed.agent.model, "reasoning_effort": seed.agent.reasoning_effort},
+                        "changes": [{"path": "template/predictor.py", "patch": "+x"}],
+                        "warnings": ["候选 a 和 b重叠度高达 60%"],
+                        "problems": [], "proposal": "# 候选 a\nbody\n",
+                    },
+                    {
+                        "name": "b", "status": "invalid", "ok": False, "digest": "db", "harness": None,
+                        "changes": [], "warnings": [], "problems": ["broken"], "proposal": "",
+                    },
+                ],
+                "session": {"status": "finished", "final_text": ""},
+            }
+            with patch("ecogym.evolution.loop.behavior_digest", return_value="beh_a"):
+                evo._collect_beam_candidates(
+                    "evo:1", 1, seed, [(0, {"label": "seed"}, seed, outcome_b1)], set(),
+                    budget=4, chosen_model="m",
+                )
+            proposed = [body for kind, body in logged if kind == "candidate_proposed"]
+            self.assertEqual(len(proposed), 1)
+            self.assertEqual(proposed[0]["warnings"], ["候选 a 和 b1b（分支 1）重叠度高达 60%"])
+
+    def test_relay_template_keep_rate_ignores_prose_only_stage(self):
+        from ecogym.evolution.loop import _relay_template_keep_rate
+
+        prose_only_stage = [{
+            "stage": 1,
+            "candidates": [{"name": "r1a", "template_only": False, "changes": [{"path": "instructions.md"}]}],
+            "episodes": [
+                {"role": "candidate", "candidate": "r1a", "task": f"t{i}", "status": "finished",
+                 "predictions": f"/tmp/p{i}.npz", "score": 0.2, "score_status": "ok", "scored_start": True}
+                for i in range(8)
+            ],
+        }]
+        self.assertEqual(_relay_template_keep_rate(prose_only_stage), 0.0)
+
+    def test_evolver_tools_clears_stale_checks_on_harness_error(self):
+        from ecogym.episodes.judge import Limits
+        from ecogym.evolution.evolver import EvolverTools
+        from ecogym.harness import fork, resolve
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seed = resolve("seed")
+            work = root / "workspace"
+            (work / "candidates" / "a").mkdir(parents=True)
+            fork(seed, work / "candidates" / "a")
+            (work / "proposals").mkdir(parents=True)
+            tools = EvolverTools(
+                root=root, incumbent=seed, names=("a",), tag="g1", smoke=None, runtime=None,
+                limits=Limits(), forbidden=(), deadline=1e18, usage=dict, event=lambda *a: None,
+                generation=1,
+            )
+            tools.checks["a"] = {"name": "a", "ok": True, "status": "proposed"}
+            (work / "candidates" / "a" / "harness.toml").write_text("not = [valid toml", encoding="utf-8")
+            res = tools.check_candidate("a")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], "invalid")
+            self.assertFalse(tools.checks["a"]["ok"])
+            self.assertEqual(tools.checks["a"]["status"], "invalid")
+
+    def test_gateway_on_call_error_and_negative_chunk_and_mcp_shared_reader(self):
+        import io
+        import urllib.request
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from ecogym.episodes import mcp
+        from ecogym.episodes.gateway import _BodyTooLargeError, _read_request_body
+
+        # Negative chunk size is a malformed body (ValueError -> 400), NOT _BodyTooLargeError (413).
+        with self.assertRaises(ValueError) as ctx:
+            _read_request_body(io.BytesIO(b"-1\r\n"), {"Transfer-Encoding": "chunked"}, 100)
+        self.assertNotIsInstance(ctx.exception, _BodyTooLargeError)
+        # mcp.py shares the single canonical _read_request_body & _BodyTooLargeError from gateway.py.
+        self.assertIs(mcp._read_request_body, _read_request_body)
+        self.assertIs(mcp._BodyTooLargeError, _BodyTooLargeError)
+
+        class _Upstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                close_hdr = self.headers.get("X-Test-Close") == "1"
+                payload = b'{"choices":[{"message":{"content":"ok"}}],"usage":{"total_tokens":3}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                if close_hdr:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv = HTTPServer(("127.0.0.1", 0), _Upstream)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                gw = Gateway(
+                    upstream=f"http://127.0.0.1:{srv.server_port}",
+                    key="k",
+                    token="tok",
+                    log_path=Path(tmp) / "calls.jsonl",
+                ).start()
+                try:
+                    # 1) Single-packet Connection: close response must not EBADF on active_sock.settimeout().
+                    req_close = urllib.request.Request(
+                        f"{gw.base_url}/chat/completions",
+                        data=b"{}",
+                        headers={"Authorization": "Bearer tok", "Content-Type": "application/json",
+                                 "X-Test-Close": "1"},
+                    )
+                    with urllib.request.urlopen(req_close, timeout=5) as resp:
+                        self.assertIn(b'"content":"ok"', resp.read())
+                    self.assertEqual(gw.answered, 1)
+                    self.assertEqual(gw.failed, 0)
+
+                    # 2) Observer exception in on_call must not abort before flushing terminating 0\r\n\r\n chunk.
+                    gw.on_call = lambda _rec: (_ for _ in ()).throw(RuntimeError("observer boom"))
+                    req_ka = urllib.request.Request(
+                        f"{gw.base_url}/chat/completions",
+                        data=b"{}",
+                        headers={"Authorization": "Bearer tok", "Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(req_ka, timeout=5) as resp:
+                        self.assertIn(b'"content":"ok"', resp.read())
+                    self.assertEqual(gw.answered, 2)
+                    self.assertEqual(gw.failed, 0)
+                finally:
+                    gw.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_gateway_concurrent_midstream_disconnect_and_close_race(self):
+        import http.client
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        first_chunk_sent = threading.Event()
+        release_upstream = threading.Event()
+
+        class _SlowStreamUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                chunk = b'data: {"choices":[{"delta":{"content":"part1"}}]}\n\n'
+                try:
+                    self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
+                    self.wfile.flush()
+                    first_chunk_sent.set()
+                    release_upstream.wait(timeout=3.0)
+                    self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowStreamUpstream)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                log_path = Path(tmp) / "calls.jsonl"
+                gw = Gateway(
+                    upstream=f"http://127.0.0.1:{srv.server_port}",
+                    key="k",
+                    token="tok",
+                    log_path=log_path,
+                ).start()
+                try:
+                    host_port = gw.base_url.removeprefix("http://").split("/", 1)[0]
+                    host, port_s = host_port.split(":")
+                    conn = http.client.HTTPConnection(host, int(port_s), timeout=5)
+                    conn.request(
+                        "POST",
+                        f"{gw.base_url.removeprefix('http://' + host_port)}/chat/completions",
+                        body=b"{}",
+                        headers={"Authorization": "Bearer tok", "Content-Type": "application/json"},
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    self.assertTrue(first_chunk_sent.wait(timeout=3.0))
+                    # Drop client socket mid-stream while concurrently closing the gateway.
+                    conn.close()
+                    unsettled = gw.close(timeout=3.0)
+                    release_upstream.set()
+                    self.assertEqual(unsettled, 0)
+                    self.assertEqual(gw.calls, 1)
+                    self.assertEqual(gw.failed, 1)
+                    self.assertFalse(gw.failing)  # aborted_by_close must not poison failing state
+                    lines = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
+                    self.assertEqual(len(lines), 1)
+                    self.assertTrue(lines[0].get("aborted_by_close"))
+                finally:
+                    release_upstream.set()
+                    gw.close(timeout=1.0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_service_events_stream_no_busy_spin_and_string_force_flag(self):
+        from ecogym.kernel.ledger import Ledger
+        from ecogym.service import Service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = Service(Path(tmp) / "ledger.sqlite3")
+            try:
+                seen_force: list[bool] = []
+                with patch(
+                    "ecogym.evolution.loop.finish_run",
+                    side_effect=lambda _lp, _rid, force=False: (seen_force.append(force), {"final": "x"})[1],
+                ):
+                    svc.finish_evolution("evo:1", {"force": "false"})
+                    svc.finish_evolution("evo:2", {"force": "true"})
+                self.assertEqual(seen_force, [False, True])
+
+                # Broadcaster seq ahead of ledger with empty events_since must advance cursor once, not spin.
+                svc._broadcaster._seq = 50
+                gen = svc.events_stream()
+                self.assertEqual(next(gen), ("sync", {"seq": 0}))
+                orig_since = Ledger.events_since
+                calls = 0
+
+                def _counting_since(ledger_self, seq):
+                    nonlocal calls
+                    calls += 1
+                    return orig_since(ledger_self, seq)
+
+                with patch.object(Ledger, "events_since", _counting_since):
+                    timer = threading.Timer(0.15, svc._closing.set)
+                    timer.start()
+                    try:
+                        list(gen)
+                    finally:
+                        timer.cancel()
+                self.assertEqual(calls, 1)
+            finally:
+                svc.close()
+
+    def test_agents_client_closes_http_error_and_cross_target_ignores_literals(self):
+        import ast
+        import email.message
+        import io
+        import urllib.error
+
+        from ecogym.agents.clients import AgentError, OpenAICompatibleClient
+        from ecogym.episodes.tools import _tree_uses_cross_target
+
+        fp = io.BytesIO(b"bad request")
+        err = urllib.error.HTTPError("http://127.0.0.1/v1", 400, "Bad", email.message.Message(), fp)
+        client = OpenAICompatibleClient(base_url="http://127.0.0.1/v1", model="m", retries=0)
+        with (
+            patch("ecogym.agents.clients.resolve_secret", return_value="k"),
+            patch.object(client, "_opener") as mock_opener,
+        ):
+            mock_opener.return_value.open.side_effect = err
+            with self.assertRaises(AgentError):
+                client.complete([{"role": "user", "content": "hi"}])
+        self.assertTrue(fp.closed)
+
+        # Literal target name comparisons must NOT false-positive as cross-target coupling.
+        lit_loop = ast.parse(
+            "class M:\n"
+            "    def fit(self, df):\n"
+            "        for t in self.targets:\n"
+            "            if t == 'temp':\n"
+            "                continue\n"
+            "            if t != 'hum':\n"
+            "                pass\n"
+            "        return [c for c in self.targets if c != 'temp']\n"
+        )
+        self.assertFalse(_tree_uses_cross_target(lit_loop))
+        real_cross = ast.parse(
+            "class M:\n"
+            "    def feat(self, cur):\n"
+            "        for u in self.targets:\n"
+            "            if u != cur:\n"
+            "                pass\n"
+        )
+        self.assertTrue(_tree_uses_cross_target(real_cross))
+
+    def test_ledger_events_by_runs_chunks_with_duplicate_kinds(self):
+        from ecogym.kernel import ledger as ledger_mod
+
+        with tempfile.TemporaryDirectory() as tmp, ledger_mod.Ledger(Path(tmp) / "ledger.sqlite3") as led:
+            for idx in range(5):
+                led.append(f"run:{idx}", "k1", {"i": idx})
+            with patch.object(ledger_mod, "_SQLITE_CHUNK", 3):
+                grouped = led.events_by_runs([f"run:{i}" for i in range(5)], kinds=["k1", "k1", "k2"])
+            self.assertEqual(len(grouped), 5)
+            self.assertTrue(all(len(evs) == 1 for evs in grouped.values()))
+
+    def test_service_start_export_parses_boolean_flags_with_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = Service(Path(tmp) / "ledger.sqlite3")
+            try:
+                cases = [
+                    ({}, {"include_failed": False, "evolver": True, "cross_prompt": False}),
+                    (
+                        {"include_failed": None, "evolver": None, "cross_prompt": None},
+                        {"include_failed": False, "evolver": True, "cross_prompt": False},
+                    ),
+                    (
+                        {"include_failed": "false", "evolver": "false", "cross_prompt": "false"},
+                        {"include_failed": False, "evolver": False, "cross_prompt": False},
+                    ),
+                    (
+                        {"include_failed": "true", "evolver": "0", "cross_prompt": "yes"},
+                        {"include_failed": True, "evolver": False, "cross_prompt": True},
+                    ),
+                    (
+                        {"include_failed": True, "evolver": False, "cross_prompt": True},
+                        {"include_failed": True, "evolver": False, "cross_prompt": True},
+                    ),
+                ]
+                for body, expected in cases:
+                    seen: dict[str, object] = {}
+                    done = threading.Event()
+
+                    def _fake_export(_lp, _target, _seen=seen, _done=done, **kwargs):
+                        _seen.update(kwargs)
+                        _done.set()
+
+                    with patch("ecogym.episodes.export.export", side_effect=_fake_export):
+                        res = svc.start_export(body)
+                        self.assertTrue(done.wait(timeout=5), f"export timed out for {body!r}")
+                    for _ in range(50):
+                        with svc._jobs:
+                            if res["id"] not in svc._exporting:
+                                break
+                        threading.Event().wait(0.01)
+                    for key, val in expected.items():
+                        self.assertIs(seen[key], val, f"body={body!r} key={key}")
+            finally:
+                svc.close()
+
+    def test_service_events_stream_recovers_from_ledger_truncation_and_replacement(self):
+        from ecogym import service as service_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "ledger.sqlite3"
+            with Ledger(ledger_path) as led:
+                for idx in range(5):
+                    led.append(f"ep:{idx}", "note", {"i": idx})
+
+            svc = Service(ledger_path)
+            streams: list[object] = []
+            try:
+                with patch.object(service_mod, "SSE_POLL_SECONDS", 0.02):
+                    s1 = svc.events_stream()
+                    s2 = svc.events_stream()
+                    streams.extend([s1, s2])
+                    self.assertEqual(next(s1), ("sync", {"seq": 5}))
+                    self.assertEqual(next(s2), ("sync", {"seq": 5}))
+
+                    # Start background pulls so both streams subscribe and wait at cursor=5.
+                    got: dict[str, list[tuple[str | None, object]]] = {"s1": [], "s2": []}
+
+                    def _pull_one(name: str, gen) -> None:
+                        got[name].append(next(gen))
+
+                    t1 = threading.Thread(target=_pull_one, args=("s1", s1), daemon=True)
+                    t2 = threading.Thread(target=_pull_one, args=("s2", s2), daemon=True)
+                    t1.start()
+                    t2.start()
+                    for _ in range(50):
+                        with svc._broadcaster._cond:
+                            if svc._broadcaster._subscribers == 2 and svc._broadcaster._seq == 5:
+                                break
+                        threading.Event().wait(0.02)
+
+                    # 1) Truncate ledger in-place so last_seq drops from 5 -> 0.
+                    with Ledger(ledger_path) as led, led._transaction() as db:
+                        db.execute("DELETE FROM events")
+                        db.execute("DELETE FROM sqlite_sequence WHERE name = 'events'")
+                    t1.join(timeout=3)
+                    t2.join(timeout=3)
+                    self.assertEqual(got["s1"], [("sync", {"seq": 0, "reset": True})])
+                    self.assertEqual(got["s2"], [("sync", {"seq": 0, "reset": True})])
+
+                    # 2) Subsequent write with seq=1 (< old cursor 5) must NOT wedge either stream,
+                    # and idle waiting after reset must not busy-spin on events_since.
+                    orig_since = Ledger.events_since
+                    since_calls = 0
+
+                    def _count_since(led_self, seq):
+                        nonlocal since_calls
+                        since_calls += 1
+                        return orig_since(led_self, seq)
+
+                    got["s1"].clear()
+                    got["s2"].clear()
+                    with patch.object(Ledger, "events_since", _count_since):
+                        t1 = threading.Thread(target=_pull_one, args=("s1", s1), daemon=True)
+                        t2 = threading.Thread(target=_pull_one, args=("s2", s2), daemon=True)
+                        t1.start()
+                        t2.start()
+                        threading.Event().wait(0.1)
+                        self.assertEqual(since_calls, 0, "idle post-reset stream must not spin on events_since")
+                        with Ledger(ledger_path) as led:
+                            led.append("ep:after-truncate", "note", {"fresh": True})
+                        t1.join(timeout=3)
+                        t2.join(timeout=3)
+                    self.assertEqual(len(got["s1"]), 1)
+                    self.assertEqual(len(got["s2"]), 1)
+                    for name in ("s1", "s2"):
+                        ev_name, payload = got[name][0]
+                        self.assertEqual(ev_name, "update")
+                        assert isinstance(payload, dict)
+                        self.assertEqual(payload["seq"], 1)
+                        self.assertIn("ep:after-truncate", payload["runs"])
+
+                    # 3) File replacement on disk (new inode) also resets connected streams cleanly.
+                    got["s1"].clear()
+                    t1 = threading.Thread(target=_pull_one, args=("s1", s1), daemon=True)
+                    t1.start()
+                    threading.Event().wait(0.05)
+                    replacement = Path(tmp) / "replacement.sqlite3"
+                    Ledger(replacement).close()
+                    for suffix in ("-wal", "-shm"):
+                        side = Path(f"{ledger_path}{suffix}")
+                        if side.exists():
+                            side.unlink()
+                    os.replace(replacement, ledger_path)
+                    t1.join(timeout=3)
+                    self.assertEqual(got["s1"], [("sync", {"seq": 0, "reset": True})])
+
+                    got["s1"].clear()
+                    t1 = threading.Thread(target=_pull_one, args=("s1", s1), daemon=True)
+                    t1.start()
+                    threading.Event().wait(0.05)
+                    with Ledger(ledger_path) as led:
+                        led.append("ep:after-replace", "note", {"v": 2})
+                    t1.join(timeout=3)
+                    self.assertEqual(len(got["s1"]), 1)
+                    ev_name, payload = got["s1"][0]
+                    self.assertEqual(ev_name, "update")
+                    assert isinstance(payload, dict)
+                    self.assertEqual(payload["seq"], 1)
+                    self.assertIn("ep:after-replace", payload["runs"])
+
+                    # 4) Reconnecting with ?since > latest clamps cursor and emits reset sync instead of wedging.
+                    s3 = svc.events_stream(since="50")
+                    streams.append(s3)
+                    self.assertEqual(next(s3), ("sync", {"seq": 1, "reset": True}))
+                    got["s3"] = []
+                    t3 = threading.Thread(target=_pull_one, args=("s3", s3), daemon=True)
+                    t3.start()
+                    threading.Event().wait(0.05)
+                    with Ledger(ledger_path) as led:
+                        led.append("ep:after-since-clamp", "note", {"v": 3})
+                    t3.join(timeout=3)
+                    self.assertEqual(len(got["s3"]), 1)
+                    ev_name, payload = got["s3"][0]
+                    self.assertEqual(ev_name, "update")
+                    assert isinstance(payload, dict)
+                    self.assertEqual(payload["seq"], 2)
+                    self.assertIn("ep:after-since-clamp", payload["runs"])
+            finally:
+                for stream in streams:
+                    stream.close()
+                svc.close()
+
+    def test_service_read_model_invalidates_on_replace_same_or_higher_seq_and_rewrite(self):
+        body = {
+            "suite": {"id": "s", "title": "s"},
+            "seed": {"digest": "seed"},
+            "config": {"generations": 1},
+            "tasks": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "ledger.sqlite3"
+            with Ledger(p) as led:
+                led.append("evo:old", "evolve_started", body)
+            svc = Service(p)
+            try:
+                self.assertEqual([r["run_id"] for r in svc.evolutions()], ["evo:old"])
+                self.assertEqual(svc.evolution("evo:old")["run_id"], "evo:old")
+
+                # 1) Replace file on disk with a new ledger having the EXACT SAME last_seq (1).
+                same = Path(tmp) / "same.sqlite3"
+                with Ledger(same) as led:
+                    led.append("evo:new_same", "evolve_started", body)
+                for sfx in ("-wal", "-shm"):
+                    Path(f"{p}{sfx}").unlink(missing_ok=True)
+                os.replace(same, p)
+                self.assertEqual([r["run_id"] for r in svc.evolutions()], ["evo:new_same"])
+
+                # 2) Replace file on disk with a new ledger having HIGHER last_seq (2).
+                higher = Path(tmp) / "higher.sqlite3"
+                with Ledger(higher) as led:
+                    led.append("evo:new1", "evolve_started", body)
+                    led.append("evo:new2", "evolve_started", body)
+                for sfx in ("-wal", "-shm"):
+                    Path(f"{p}{sfx}").unlink(missing_ok=True)
+                os.replace(higher, p)
+                self.assertEqual([r["run_id"] for r in svc.evolutions()], ["evo:new2", "evo:new1"])
+
+                # 3) In-place truncate + rewrite overtaking previous last_seq (2 -> 3).
+                with Ledger(p) as led, led._transaction() as db:
+                    db.execute("DELETE FROM events")
+                    db.execute("DELETE FROM sqlite_sequence WHERE name = 'events'")
+                with Ledger(p) as led:
+                    led.append("evo:tr1", "evolve_started", body)
+                    led.append("evo:tr2", "evolve_started", body)
+                    led.append("evo:tr3", "evolve_started", body)
+                self.assertEqual([r["run_id"] for r in svc.evolutions()], ["evo:tr3", "evo:tr2", "evo:tr1"])
+
+                # 4) In-place DELETE FROM events WITHOUT clearing sqlite_sequence + append (seq jumps 3 -> 4).
+                with Ledger(p) as led, led._transaction() as db:
+                    db.execute("DELETE FROM events")
+                with Ledger(p) as led:
+                    led.append("evo:keepseq1", "evolve_started", body)
+                self.assertEqual([r["run_id"] for r in svc.evolutions()], ["evo:keepseq1"])
+            finally:
+                svc.close()
+
+    def test_service_events_stream_handles_startup_truncation_race_and_in_place_rewrite(self):
+        from ecogym import service as service_mod
+
+        # 1) Startup race: truncation occurs after initial sync/post-subscribe check and before _watch reads tip().
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "race.sqlite3"
+            with Ledger(p) as led:
+                for idx in range(5):
+                    led.append(f"ep:{idx}", "note", {"i": idx})
+            svc = Service(p)
+            watch_opened = threading.Event()
+            allow_watch = threading.Event()
+            orig_tip = Ledger.tip
+
+            def _delayed_watch_tip(led_self):
+                if threading.current_thread().name == "ledger-sse-watch" and not watch_opened.is_set():
+                    watch_opened.set()
+                    allow_watch.wait(timeout=3)
+                return orig_tip(led_self)
+
+            stream = None
+            try:
+                with (
+                    patch.object(service_mod, "SSE_POLL_SECONDS", 0.02),
+                    patch.object(Ledger, "tip", _delayed_watch_tip),
+                ):
+                    stream = svc.events_stream()
+                    self.assertEqual(next(stream), ("sync", {"seq": 5}))
+                    got: list[tuple[str | None, object]] = []
+                    t = threading.Thread(target=lambda: got.append(next(stream)), daemon=True)
+                    t.start()
+                    self.assertTrue(watch_opened.wait(timeout=2))
+                    threading.Event().wait(0.05)
+                    with Ledger(p) as led, led._transaction() as db:
+                        db.execute("DELETE FROM events")
+                        db.execute("DELETE FROM sqlite_sequence WHERE name = 'events'")
+                    allow_watch.set()
+                    t.join(timeout=3)
+                    self.assertFalse(t.is_alive(), "SSE stream wedged on startup truncation race")
+                    self.assertEqual(got, [("sync", {"seq": 0, "reset": True})])
+
+                    got.clear()
+                    t2 = threading.Thread(target=lambda: got.append(next(stream)), daemon=True)
+                    t2.start()
+                    threading.Event().wait(0.05)
+                    with Ledger(p) as led:
+                        led.append("ep:after-race", "note", {"ok": True})
+                    t2.join(timeout=3)
+                    self.assertEqual(len(got), 1)
+                    self.assertEqual(got[0][0], "update")
+                    assert isinstance(got[0][1], dict)
+                    self.assertEqual(got[0][1]["seq"], 1)
+                    self.assertIn("ep:after-race", got[0][1]["runs"])
+            finally:
+                allow_watch.set()
+                if stream is not None:
+                    stream.close()
+                svc.close()
+
+        # 2) In-place truncate + rewrite overtaking current within one poll window must emit reset sync.
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "rewrite.sqlite3"
+            with Ledger(p) as led:
+                led.append("ep:1", "note", {"v": 1})
+                led.append("ep:2", "note", {"v": 2})
+            svc = Service(p)
+            stream = None
+            try:
+                with patch.object(service_mod, "SSE_POLL_SECONDS", 0.05):
+                    stream = svc.events_stream()
+                    self.assertEqual(next(stream), ("sync", {"seq": 2}))
+                    got = []
+                    t = threading.Thread(target=lambda: got.append(next(stream)), daemon=True)
+                    t.start()
+                    for _ in range(50):
+                        with svc._broadcaster._cond:
+                            if svc._broadcaster._subscribers == 1 and svc._broadcaster._seq == 2:
+                                break
+                        threading.Event().wait(0.01)
+                    with Ledger(p) as led, led._transaction() as db:
+                        db.execute("DELETE FROM events")
+                        db.execute("DELETE FROM sqlite_sequence WHERE name = 'events'")
+                    with Ledger(p) as led:
+                        led.append("ep:new1", "note", {"v": 10})
+                        led.append("ep:new2", "note", {"v": 20})
+                        led.append("ep:new3", "note", {"v": 30})
+                    t.join(timeout=3)
+                    self.assertEqual(got, [("sync", {"seq": 3, "reset": True})])
+            finally:
+                if stream is not None:
+                    stream.close()
+                svc.close()
+
+        # 3) events_stream(since="0") truncated between tip() and events_since(0) still emits reset sync.
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "since0.sqlite3"
+            with Ledger(p) as led:
+                led.append("ep:1", "note", {"v": 1})
+            svc = Service(p)
+            orig_since = Ledger.events_since
+            truncated_once = False
+
+            def _truncate_before_since(led_self, seq):
+                nonlocal truncated_once
+                if not truncated_once:
+                    truncated_once = True
+                    with Ledger(p) as wled, wled._transaction() as db:
+                        db.execute("DELETE FROM events")
+                        db.execute("DELETE FROM sqlite_sequence WHERE name = 'events'")
+                return orig_since(led_self, seq)
+
+            stream = None
+            try:
+                with patch.object(Ledger, "events_since", _truncate_before_since):
+                    stream = svc.events_stream(since="0")
+                    self.assertEqual(next(stream), ("sync", {"seq": 1}))
+                    self.assertEqual(next(stream), ("sync", {"seq": 0, "reset": True}))
+            finally:
+                if stream is not None:
+                    stream.close()
+                svc.close()
+
+    def test_client_js_sse_sync_reset_triggers_reload_without_initial_double_fire(self):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        client_js = Path(__file__).resolve().parents[2] / "src" / "ecogym" / "web" / "plugin" / "lib" / "client.js"
+        script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const src = fs.readFileSync(process.argv[1], "utf8");
+
+const created = [];
+let scheduled = [];
+class MockEventSource {
+  constructor(url) {
+    this.url = url;
+    this.listeners = new Map();
+    this.closed = false;
+    this.onerror = null;
+    created.push(this);
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  emit(type, data) {
+    for (const fn of this.listeners.get(type) || []) fn({ data });
+  }
+  close() {
+    this.closed = true;
+  }
+}
+
+const React = {
+  Fragment: Symbol("Fragment"),
+  Component: class {},
+  createElement: () => ({}),
+  useState: (v) => [v, () => {}],
+  useEffect: () => {},
+  useMemo: (fn) => fn(),
+  useRef: (v) => ({ current: v }),
+  useCallback: (fn) => fn,
+};
+let loadedDef = null;
+const sandbox = {
+  window: {
+    __ModuleLoader__: { load: (def) => { loadedDef = def; } },
+    location: { search: "", pathname: "/", origin: "http://127.0.0.1:8765" },
+    history: { pushState: () => {}, replaceState: () => {} },
+    addEventListener: () => {}, removeEventListener: () => {},
+  },
+  document: {
+    hidden: false,
+    createElement: () => ({ style: {}, dataset: {}, setAttribute: () => {}, appendChild: () => {}, textContent: "" }),
+    head: { appendChild: () => {}, append: () => {} },
+    getElementById: () => null, querySelector: () => null, title: "",
+    addEventListener: () => {}, removeEventListener: () => {},
+  },
+  EventSource: MockEventSource,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  URL, URLSearchParams,
+  fetch: async () => ({
+    ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({}),
+  }),
+  console,
+  setTimeout: (fn) => { scheduled.push(fn); return scheduled.length; },
+  clearTimeout: () => {},
+  setInterval: () => 0, clearInterval: () => {},
+  Date, Math, Number, String, Boolean, Object, Array, Set, Map, JSON, RegExp, Promise, Error, Intl, Symbol,
+};
+sandbox.globalThis = sandbox;
+sandbox.self = sandbox.window;
+const instrumented = src.replace(
+  "return module.exports;",
+  "exports.__sseTest = { subscribeLedger }; return module.exports;"
+);
+vm.runInNewContext(instrumented, sandbox);
+const { subscribeLedger } = loadedDef.factory((id) => (id === "react" ? React : {})).__sseTest;
+
+let fires = 0;
+const unsub = subscribeLedger(() => { fires += 1; });
+assert.strictEqual(created.length, 1);
+const es1 = created[0];
+assert.ok(es1.url.endsWith("/events"), es1.url);
+
+// 1) Initial sync without reset must NOT double-fire listeners.
+es1.emit("sync", JSON.stringify({ seq: 5 }));
+assert.strictEqual(fires, 0);
+
+// 2) Malformed sync JSON must not throw or spuriously fire.
+es1.emit("sync", "not-json{");
+assert.strictEqual(fires, 0);
+
+// 3) Reset sync MUST trigger listener refresh.
+es1.emit("sync", JSON.stringify({ seq: 0, reset: true }));
+assert.strictEqual(fires, 1);
+
+// 4) Subsequent non-reset sync must NOT fire again.
+es1.emit("sync", JSON.stringify({ seq: 0 }));
+assert.strictEqual(fires, 1);
+
+// 5) Update event fires listeners.
+es1.emit("update", JSON.stringify({ seq: 1, count: 1 }));
+assert.strictEqual(fires, 2);
+
+// 6) Disconnect -> reconnect -> sync fires once to catch up, then resets disconnected flag.
+es1.onerror();
+assert.strictEqual(es1.closed, true);
+assert.strictEqual(scheduled.length, 1);
+scheduled.shift()();
+assert.strictEqual(created.length, 2);
+const es2 = created[1];
+es2.emit("sync", JSON.stringify({ seq: 2 }));
+assert.strictEqual(fires, 3);
+es2.emit("sync", JSON.stringify({ seq: 2 }));
+assert.strictEqual(fires, 3);
+
+unsub();
+assert.strictEqual(es2.closed, true);
+console.log("CLIENT_JS_SSE_SYNC_RESET_OK");
+"""
+        done = subprocess.run([node, "-e", script, str(client_js)], capture_output=True, text=True, check=True)
+        self.assertIn("CLIENT_JS_SSE_SYNC_RESET_OK", done.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

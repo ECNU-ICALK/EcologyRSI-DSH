@@ -194,19 +194,29 @@ class Ledger:
                                  generation: int | None = None) -> list[Event]:
         """Read the requested events of episodes belonging to the selected evolution runs."""
 
-        if not runs or not kinds:
+        unique_runs = list(dict.fromkeys(runs))
+        unique_kinds = list(dict.fromkeys(kinds))
+        if not unique_runs or not unique_kinds:
             return []
-        run_args = ", ".join("?" for _ in runs)
-        kind_args = ", ".join("?" for _ in kinds)
+        kind_args = ", ".join("?" for _ in unique_kinds)
         filters = "" if generation is None else " AND json_extract(start.body, '$.context.generation') = ?"
-        args = (*runs, *kinds) if generation is None else (*runs, *kinds, generation)
-        rows = self._db.execute(
-            "SELECT event.seq, event.run_id, event.kind, event.at, event.body, event.hash "
-            "FROM events AS start JOIN events AS event ON event.run_id = start.run_id "
-            f"WHERE start.kind = 'episode_started' AND json_extract(start.body, '$.context.evolution') IN ({run_args}) "
-            f"AND event.kind IN ({kind_args}){filters} ORDER BY event.seq", args)
-        return [Event(seq, run_id, kind, at, json.loads(body), event_hash)
-                for seq, run_id, kind, at, body, event_hash in rows]
+        chunk_size = max(1, _SQLITE_CHUNK - len(unique_kinds) - (1 if generation is not None else 0))
+        events: list[Event] = []
+        for offset in range(0, len(unique_runs), chunk_size):
+            chunk = unique_runs[offset : offset + chunk_size]
+            run_args = ", ".join("?" for _ in chunk)
+            args = (*chunk, *unique_kinds) if generation is None else (*chunk, *unique_kinds, generation)
+            rows = self._db.execute(
+                "SELECT event.seq, event.run_id, event.kind, event.at, event.body, event.hash "
+                "FROM events AS start JOIN events AS event ON event.run_id = start.run_id "
+                "WHERE start.kind = 'episode_started' "
+                f"AND json_extract(start.body, '$.context.evolution') IN ({run_args}) "
+                f"AND event.kind IN ({kind_args}){filters} ORDER BY event.seq", args)
+            events.extend(Event(seq, run_id, kind, at, json.loads(body), event_hash)
+                          for seq, run_id, kind, at, body, event_hash in rows)
+        if len(unique_runs) > chunk_size:
+            events.sort(key=lambda item: item.seq)
+        return events
 
     def events_by_runs(self, run_ids: Sequence[str], *, kinds: Sequence[str] | None = None) -> dict[str, list[Event]]:
         """Batch-read events for many runs in chunked queries (avoids N+1 queries)."""
@@ -218,10 +228,12 @@ class Ledger:
         kind_clause = ""
         kind_args: tuple[str, ...] = ()
         if kinds is not None:
-            kind_clause = f" AND kind IN ({', '.join('?' for _ in kinds)})"
-            kind_args = tuple(kinds)
-        for offset in range(0, len(unique), _SQLITE_CHUNK):
-            chunk = unique[offset : offset + _SQLITE_CHUNK]
+            unique_kinds = list(dict.fromkeys(kinds))
+            kind_clause = f" AND kind IN ({', '.join('?' for _ in unique_kinds)})"
+            kind_args = tuple(unique_kinds)
+        chunk_size = max(1, _SQLITE_CHUNK - len(kind_args))
+        for offset in range(0, len(unique), chunk_size):
+            chunk = unique[offset : offset + chunk_size]
             placeholders = ", ".join("?" for _ in chunk)
             rows = self._db.execute(
                 f"SELECT seq, run_id, kind, at, body, hash FROM events "
@@ -246,6 +258,18 @@ class Ledger:
         """The sequence number of the newest event (0 for an empty ledger)."""
 
         return int(self._db.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
+
+    def tip(self) -> tuple[int, str]:
+        """``(seq, hash)`` of the newest event, or ``(0, '')`` for an empty ledger."""
+
+        row = self._db.execute("SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
+        return (0, "") if row is None else (int(row[0]), str(row[1]))
+
+    def hash_at(self, seq: int) -> str | None:
+        """The stored hash of event ``seq``, or ``None`` when no row has that sequence number."""
+
+        row = self._db.execute("SELECT hash FROM events WHERE seq = ?", (int(seq),)).fetchone()
+        return None if row is None else str(row[0])
 
     def runs(self, first: str | None = None) -> list[str]:
         """Run ids in order of their first event; ``first`` keeps runs whose first event has that kind."""

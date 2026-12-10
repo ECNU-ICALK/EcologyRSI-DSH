@@ -487,6 +487,25 @@ def clade_progress(
     parent_of: dict[str, str] = {}
     records: list[tuple[str, str, float]] = []  # (origin_digest, child_digest, gain)
     seen_edges: set[tuple[str, str]] = set()
+
+    def _record_edge(origin: str, child: str, delta: float, cand_parent: str, cur_inc: str) -> None:
+        edge = (origin, child) if child else None
+        if edge is not None:
+            if edge in seen_edges:
+                return
+            seen_edges.add(edge)
+        gain = _incremental_gain(origin, child, delta)
+        # Without absolute scores, avoid crediting stale cross-incumbent vs-seed deltas
+        if (
+            gain == delta
+            and cur_inc
+            and cand_parent
+            and cand_parent != cur_inc
+            and origin != cand_parent
+        ):
+            return
+        records.append((origin, child, gain))
+
     for other in (*prior, view):
         cur_inc = str(other.get("incumbent") or "")
         for round_ in other.get("rounds") or ():
@@ -501,23 +520,8 @@ def clade_progress(
                 dec = cand.get("decision") or {}
                 delta = finite_float(dec.get("delta"))
                 if origin and delta is not None and not cand.get("missing"):
-                    edge = (origin, child) if child else None
-                    if edge is not None:
-                        if edge in seen_edges:
-                            continue
-                        seen_edges.add(edge)
-                    gain = _incremental_gain(origin, child, delta)
-                    # Without absolute scores, avoid crediting stale cross-incumbent vs-seed deltas
                     cand_parent = str(cand.get("parent") or round_.get("incumbent") or "")
-                    if (
-                        gain == delta
-                        and cur_inc
-                        and cand_parent
-                        and cand_parent != cur_inc
-                        and origin != cand_parent
-                    ):
-                        continue
-                    records.append((origin, child, gain))
+                    _record_edge(origin, child, delta, cand_parent, cur_inc)
             for stage in round_.get("relay_stages") or ():
                 rankings = {str(r.get("name") or ""): r for r in (stage.get("ranking") or ()) if isinstance(r, Mapping)}
                 for cand in stage.get("candidates") or ():
@@ -535,22 +539,8 @@ def clade_progress(
                     rk = rankings.get(str(cand.get("name") or "")) or {}
                     delta = finite_float(rk.get("mean_delta"))
                     if origin and delta is not None:
-                        edge = (origin, child) if child else None
-                        if edge is not None:
-                            if edge in seen_edges:
-                                continue
-                            seen_edges.add(edge)
-                        gain = _incremental_gain(origin, child, delta)
                         cand_parent = str(cand.get("parent") or round_.get("incumbent") or "")
-                        if (
-                            gain == delta
-                            and cur_inc
-                            and cand_parent
-                            and cand_parent != cur_inc
-                            and origin != cand_parent
-                        ):
-                            continue
-                        records.append((origin, child, gain))
+                        _record_edge(origin, child, delta, cand_parent, cur_inc)
 
     buckets: dict[str, list[float]] = {}
     for origin, _child, delta in records:

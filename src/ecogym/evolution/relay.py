@@ -921,12 +921,17 @@ def select_local_finalists(
 
     survivors = [i for i in range(len(items)) if i not in pruned_reasons]
     if len(survivors) > cap:
+        def _is_ft_pref(idx: int) -> bool:
+            if not prefer_template_only:
+                return False
+            st = stats_by_idx[idx]
+            return bool(items[idx].get("template_only")) and (st is None or not st["degraded"])
+
         def _rank_key(idx: int) -> tuple[Any, ...]:
             st = stats_by_idx[idx]
-            tpl_ok = bool(items[idx].get("template_only"))
             # In fast-track regime, keep non-degraded template_only candidates ahead of non-template edits so
             # an unscreened hooks/instructions edit never breaks fast-track for the entire round.
-            ft_pref = (tpl_ok and (st is None or not st["degraded"])) if prefer_template_only else False
+            ft_pref = _is_ft_pref(idx)
             if st is None:
                 return (ft_pref, True, False, 0.0, 0.0, 0.5, 0.0, -idx)
             return (
@@ -940,8 +945,13 @@ def select_local_finalists(
                 -idx,
             )
 
+        # Preserve Top-K beam branch diversity without letting a branch lacking template_only candidates
+        # evict a non-degraded template_only finalist and collapse fast-track for the entire round.
+        has_ft_survivor = prefer_template_only and any(_is_ft_pref(idx) for idx in survivors)
         by_branch: dict[Any, list[int]] = {}
         for idx in survivors:
+            if has_ft_survivor and not _is_ft_pref(idx):
+                continue
             br = items[idx].get("beam_branch")
             if br is not None:
                 by_branch.setdefault(br, []).append(idx)

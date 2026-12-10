@@ -435,7 +435,9 @@ def _read_request_body(rfile: Any, headers: Any, limit: int) -> bytes:
                 raise ValueError("unexpected EOF in chunked request body")
             size_hex = line.split(b";", 1)[0].strip()
             size = int(size_hex, 16)
-            if size < 0 or len(out) + size > limit:
+            if size < 0:
+                raise ValueError("negative chunk size in request body")
+            if len(out) + size > limit:
                 raise _BodyTooLargeError(f"request body exceeds {limit} bytes")
             if size == 0:
                 while True:
@@ -991,85 +993,65 @@ class Gateway:
         with self._lock:
             return bool(self._outcomes) and not max(self._outcomes)[1]
 
+    def _wait_seconds(
+        self,
+        until: float | None,
+        *,
+        include_outcomes: bool = False,
+        include_stalled: bool = False,
+        include_queued: bool = False,
+        include_ongoing: bool = True,
+        require_answered: bool = False,
+    ) -> float:
+        """Merged awake seconds across requested failing-streak, stalled-span, and limiter-queue intervals."""
+
+        with self._lock:
+            ordered = sorted(self._outcomes) if include_outcomes else []
+            spans = list(self._stalled_spans) if include_stalled else []
+            queued = list(self._queued_spans) if include_queued else []
+            answered = self.answered
+        end = clock.now() if until is None else until
+        intervals: list[tuple[float, float]] = []
+        if include_outcomes:
+            failing_since: float | None = None
+            for began, ok in ordered:
+                if ok:
+                    if failing_since is not None:
+                        if began > failing_since:
+                            intervals.append((failing_since, began))
+                        failing_since = None
+                elif failing_since is None:
+                    failing_since = began
+            if (
+                include_ongoing
+                and (not require_answered or answered > 0)
+                and failing_since is not None
+                and end > failing_since
+            ):
+                intervals.append((failing_since, end))
+        for start, stop in (*spans, *queued):
+            clamped = min(stop, end) if until is not None else stop
+            if clamped > start:
+                intervals.append((start, clamped))
+        return _merge_interval_seconds(intervals) if intervals else 0.0
+
     def stalled_seconds(self, until: float | None = None) -> float:
         """Awake seconds the session waited on failed model calls: union of runs of consecutive failed calls (from
         the first to the start of the next answered one, or to ``until`` if the run has not ended) and bounded
         waits of calls cut off while queued or still waiting for a reply when the session closed."""
 
-        with self._lock:
-            ordered = sorted(self._outcomes)
-            spans = list(self._stalled_spans)
-        end = clock.now() if until is None else until
-        intervals: list[tuple[float, float]] = []
-        failing_since: float | None = None
-        for began, answered in ordered:
-            if answered:
-                if failing_since is not None:
-                    if began > failing_since:
-                        intervals.append((failing_since, began))
-                    failing_since = None
-            elif failing_since is None:
-                failing_since = began
-        if failing_since is not None and end > failing_since:
-            intervals.append((failing_since, end))
-        for start, stop in spans:
-            clamped = min(stop, end) if until is not None else stop
-            if clamped > start:
-                intervals.append((start, clamped))
-        if not intervals:
-            return 0.0
-        return _merge_interval_seconds(intervals)
+        return self._wait_seconds(until, include_outcomes=True, include_stalled=True)
 
     def queued_seconds(self, until: float | None = None) -> float:
         """Awake seconds calls spent waiting behind the local upstream concurrency limiter."""
 
-        with self._lock:
-            queued = list(self._queued_spans)
-        if not queued:
-            return 0.0
-        end = clock.now() if until is None else until
-        intervals: list[tuple[float, float]] = []
-        for start, stop in queued:
-            clamped = min(stop, end) if until is not None else stop
-            if clamped > start:
-                intervals.append((start, clamped))
-        if not intervals:
-            return 0.0
-        return _merge_interval_seconds(intervals)
+        return self._wait_seconds(until, include_queued=True)
 
     def lost_seconds(self, until: float | None = None) -> float:
         """Awake seconds lost to provider failures, cut-off waits, and local limiter queueing (exact union
         matching the un-capped numerator of ``compensated_seconds``)."""
 
-        with self._lock:
-            ordered = sorted(self._outcomes)
-            spans = list(self._stalled_spans)
-            queued = list(self._queued_spans)
-        end = clock.now() if until is None else until
-        intervals: list[tuple[float, float]] = []
-        failing_since: float | None = None
-        for began, answered in ordered:
-            if answered:
-                if failing_since is not None:
-                    if began > failing_since:
-                        intervals.append((failing_since, began))
-                    failing_since = None
-            elif failing_since is None:
-                failing_since = began
-        if failing_since is not None and end > failing_since:
-            intervals.append((failing_since, end))
-        for start, stop in (*spans, *queued):
-            clamped = min(stop, end) if until is not None else stop
-            if clamped > start:
-                intervals.append((start, clamped))
-        if not intervals:
-            return 0.0
-        return _merge_interval_seconds(intervals)
-
-    @property
-    def has_active_calls(self) -> bool:
-        with self._lock:
-            return bool(self._active)
+        return self._wait_seconds(until, include_outcomes=True, include_stalled=True, include_queued=True)
 
     def compensated_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
         """Bounded awake seconds returned to the session deadline for upstream stalls and limiter queue waits.
@@ -1082,29 +1064,15 @@ class Gateway:
 
         if self.stall_compensation_cap <= 0.0:
             return 0.0
-        with self._lock:
-            ordered = sorted(self._outcomes)
-            spans = list(self._stalled_spans)
-            queued = list(self._queued_spans)
-            answered = self.answered
-        end = clock.now() if until is None else until
-        intervals: list[tuple[float, float]] = []
-        failing_since: float | None = None
-        for began, ok in ordered:
-            if ok:
-                if failing_since is not None:
-                    if began > failing_since:
-                        intervals.append((failing_since, began))
-                    failing_since = None
-            elif failing_since is None:
-                failing_since = began
-        if include_ongoing and answered > 0 and failing_since is not None and end > failing_since:
-            intervals.append((failing_since, end))
-        for start, stop in (*spans, *queued):
-            clamped = min(stop, end) if until is not None else stop
-            if clamped > start:
-                intervals.append((start, clamped))
-        return min(self.stall_compensation_cap, _merge_interval_seconds(intervals))
+        total = self._wait_seconds(
+            until,
+            include_outcomes=True,
+            include_stalled=True,
+            include_queued=True,
+            include_ongoing=include_ongoing,
+            require_answered=True,
+        )
+        return min(self.stall_compensation_cap, total)
 
     def effective_deadline(self, now: float | None = None) -> float | None:
         """Awake-clock deadline including bounded compensation for provider stalls and limiter queueing."""
@@ -1247,7 +1215,8 @@ class Gateway:
                 self._log_stream.write(line)
                 self._log_stream.flush()
         if self.on_call is not None:
-            self.on_call({key: entry.get(key) for key in ("seq", "path", "status", "usage", "seconds", "model")})
+            with contextlib.suppress(Exception):
+                self.on_call({key: entry.get(key) for key in ("seq", "path", "status", "usage", "seconds", "model")})
 
 
 def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
@@ -1431,6 +1400,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
             last_chunk_at: float | None = None
             writing_downstream = False
             limiter_released = False
+            recorded = False
             retry_after_seconds: float | None = None
 
             def _release_limiter() -> None:
@@ -1446,6 +1416,27 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     limiter.release(ok=None)
                 else:
                     limiter.release(ok=True)
+
+            def _finalize_entry() -> None:
+                nonlocal recorded
+                if recorded:
+                    return
+                recorded = True
+                _release_limiter()
+                text = captured.decode("utf-8", "replace")
+                entry["usage"] = usage_of(text, content_type)
+                reply = assemble(text, content_type) if entry.get("status") == 200 else None
+                if reply is not None:
+                    entry["reply"] = reply
+                elif text:
+                    entry["response"] = text[:RAW_LOG_LIMIT]
+                entry["seconds"] = round(time.monotonic() - started, 3)
+                gateway.record(
+                    entry,
+                    started=awake,
+                    ended=clock.now(),
+                    search_auth_counted=search_auth_counted,
+                )
             try:
                 connection, reused = gateway._pool.acquire(pool_key, lambda: gateway.connection(upstream))
                 for attempt in range(2):
@@ -1636,7 +1627,9 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         first_chunk_at = now_mono
                         entry["first_byte_seconds"] = round(now_mono - upstream_started, 3)
                         if active_sock is not None:
-                            active_sock.settimeout(gateway.stream_timeout)
+                            with contextlib.suppress(OSError, ValueError):
+                                if active_sock.fileno() >= 0:
+                                    active_sock.settimeout(gateway.stream_timeout)
                     stream_bytes += len(chunk)
                     last_chunk_at = now_mono
                     if len(captured) < CAPTURE_LIMIT:
@@ -1705,12 +1698,18 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         with contextlib.suppress(Exception):
                             response.close()
                     if connection is not None:
-                        connection.close()
+                        with contextlib.suppress(Exception):
+                            connection.close()
                 connection = None
-                _release_limiter()
+                # Record before flushing the terminating EOF chunk so callers checking gw.answered/gw.tokens
+                # immediately after resp.read() observe the completed record without racing the handler thread.
+                _finalize_entry()
                 writing_downstream = True
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
+                try:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    self.close_connection = True
                 writing_downstream = False
             except (OSError, http.client.HTTPException) as error:
                 entry["error"] = f"{type(error).__name__}: {error}"
@@ -1739,6 +1738,13 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     entry["aborted_by_close"] = True
                     if last_chunk_at is not None and idle >= 15.0:
                         entry["stream_idle_seconds"] = idle
+                if response is not None:
+                    with contextlib.suppress(Exception):
+                        response.close()
+                if connection is not None:
+                    with contextlib.suppress(Exception):
+                        connection.close()
+                _finalize_entry()
                 if "status" not in entry:
                     with contextlib.suppress(OSError):
                         self._json(502, f"upstream failed: {type(error).__name__}")
@@ -1747,28 +1753,8 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     # so that the client sees the failure now and retries; kept alive, it would wait for the rest
                     # until its own timeout (about 270 s for DSH, with an 8-minute episode running)
                     self.close_connection = True
-                if response is not None:
-                    with contextlib.suppress(Exception):
-                        response.close()
-                if connection is not None:
-                    with contextlib.suppress(Exception):
-                        connection.close()
             finally:
-                _release_limiter()
-                text = captured.decode("utf-8", "replace")
-                entry["usage"] = usage_of(text, content_type)
-                reply = assemble(text, content_type) if entry.get("status") == 200 else None
-                if reply is not None:
-                    entry["reply"] = reply
-                elif text:
-                    entry["response"] = text[:RAW_LOG_LIMIT]
-                entry["seconds"] = round(time.monotonic() - started, 3)
-                gateway.record(
-                    entry,
-                    started=awake,
-                    ended=clock.now(),
-                    search_auth_counted=search_auth_counted,
-                )
+                _finalize_entry()
 
     return Handler
 

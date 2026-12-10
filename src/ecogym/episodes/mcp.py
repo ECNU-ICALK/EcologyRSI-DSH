@@ -22,7 +22,6 @@ after the session's submissions, events and logs are final.
 from __future__ import annotations
 
 import json
-import sys
 import threading
 import time
 import uuid
@@ -32,64 +31,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from ..kernel.canonical import jsonable
+from .gateway import _BodyTooLargeError, _QuietServer, _read_request_body
 
 PROTOCOL_VERSION = "2025-06-18"
 KEEPALIVE_SECONDS = 15.0  # a streamed tool call sends a comment this often while it runs
 DRAIN_SECONDS = 30.0  # how long ``stop`` waits for running tool calls (their judging is cancelled first)
 MAX_REQUEST_BYTES = 8_000_000  # bytes of one MCP JSON-RPC request body
-
-
-class _BodyTooLargeError(ValueError):
-    """Incoming MCP request exceeds the safety size limit."""
-
-
-def _read_body(rfile: Any, headers: Any, limit: int = MAX_REQUEST_BYTES) -> bytes:
-    transfer = (headers.get("Transfer-Encoding") or "").lower()
-    if "chunked" in transfer:
-        out = bytearray()
-        while True:
-            line = rfile.readline(65536)
-            if not line:
-                raise ValueError("unexpected EOF in chunked body")
-            size = int(line.split(b";", 1)[0].strip(), 16)
-            if size < 0 or len(out) + size > limit:
-                raise _BodyTooLargeError(f"request exceeds {limit} bytes")
-            if size == 0:
-                while True:
-                    trailer = rfile.readline(65536)
-                    if not trailer or trailer in (b"\r\n", b"\n"):
-                        break
-                return bytes(out)
-            chunk = rfile.read(size)
-            if len(chunk) != size:
-                raise ValueError("truncated chunk")
-            out.extend(chunk)
-            if rfile.readline(65536) not in (b"\r\n", b"\n"):
-                raise ValueError("malformed chunk terminator")
-    raw_len = headers.get("Content-Length")
-    if raw_len is None or raw_len == "":
-        return b""
-    length = int(raw_len)
-    if length < 0:
-        raise ValueError("negative Content-Length")
-    if length > limit:
-        raise _BodyTooLargeError(f"request exceeds {limit} bytes")
-    if not length:
-        return b""
-    data = rfile.read(length)
-    if len(data) != length:
-        raise ValueError("truncated request body")
-    return data
-
-
-class _QuietServer(ThreadingHTTPServer):
-    """Dropped connections are normal when the episode is torn down; don't dump their tracebacks."""
-
-    daemon_threads = True
-
-    def handle_error(self, request: Any, client_address: Any) -> None:
-        if not isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
-            super().handle_error(request, client_address)
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,7 +179,7 @@ def _handler(server: McpServer) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             try:
-                raw = _read_body(self.rfile, self.headers, MAX_REQUEST_BYTES)
+                raw = _read_request_body(self.rfile, self.headers, MAX_REQUEST_BYTES)
             except _BodyTooLargeError as error:
                 self.close_connection = True
                 return self._reply(413, {"error": str(error)})
