@@ -17,6 +17,11 @@
   - **Fix 1–4**：超时且无合格提交（按 `tools.final() is None` 判定）并伴随高未补偿失时（≥25% 且总失时 ≥45%）判 `infra_failed` 重跑；小样本子窗（`< 35` 起点）`1/√n` 自适应子窗上限（同步 `submit()` 拒绝文案与 `selection_rule_text()`）与强双折增益时有界前折微噪容忍（`-0.015`）；搜索 401 正常/异常退出统一钳制假性卡顿；`screen_templates` 透出 `template_digest`/`cached` 与两两高相关预警。
   - **5 项系统级进化修复与两轮 Review 15 项闭环**：过滤 `calibrated_delta <= 0` 的未复核早期亚军保 Bonferroni 检验力；中间接力阶段 0 严胜时允许最多 1 个正向踏脚石晋级下段跨批复核（全链路对齐 `render_relay_brief`/`render_beam_brief`/`loop.py`/`client.js` 标识，不放松终审门槛）；`_incumbent_baseline` 强制随机基线 2 代过期并安全池化近期无偏新鲜回合（含接力在任回合与 `src_gen < generation` 防护）；Gen 2+ 朴素起点非克隆强基线骨架重叠放行（仅在共享任务配对比较防跨子集错配）与 `_dead_horizons` 死时距检测（完整覆盖 `template/ecotk/` 业务模块）；VEEL 检测 `local_baseline_mismatch` 且 `render_experience_bank` 将单次混杂 `provisional` 条目独立展示，不再误印进「已证伪死路」。
   - **Beam + Relay Stage 2 协同保活与测试去竞态**：`effective_relay_candidates(..., beam_width=...)` 在 `beam_width > 1` 且自动模式下至少分配 `beam_width + 1` 槽位（同步 `loop.py`、`cli.py` 与 `client.js`），避免 Stage 2 扣除携带槽位后静默禁用束搜索；`render_beam_brief` 按 `incumbent_digest`/角色准确标注在任主干、上段胜出分支与上段踏脚石并渲染 `mean_delta`；消除 `test_codebase_audit_fixes.py` SSE 原位重写竞态。
+- **Colab V9 双域实跑深度复盘与 V10 优化（2026-12-11）**：基于 V9 温室（`evo:b01313f21b48`，`0.1569 → 0.2023` 3 次采纳 / Gen 9 `0.2037`）与微宇宙（`evo:34c1dafba48d`，`0.3878 → 0.4923` 3 次采纳 / Gen 8 `0.4947`，纯模板 `0.4938`）共 458 回合全量诊断，新增 4 项面向多运行并发与长周期演进的闭环优化：
+  - **跨运行全局回合并发槽位门控**（`evolution/loop.py`）：新增环境变量 `ECOGYM_MAX_CONCURRENT_EPISODES`（默认关闭，正整数启用），在 `run_episode` 计时器启动前按进程级 FIFO 信号量排队并响应取消，消除双进化并发抢占 16 上游槽位导致的 20 分钟/回合队列饥饿与误判 `infra_failed`/超时；
+  - **智能自动快速通道**（`evolution/loop.py`）：新增连续 `FAST_TRACK_STALL_RESET = 3` 代未采纳快通自动回切 1 代全量智能体回合破局；同时新增强模板饱和次判据（保留率 ≥65%、固定模板隐藏分 ≥0.25 且智能体相对固定模板净增 ≤ `+0.001` 时自动切快通，避免微宇宙 `0.4938` 强模板饱和后仍耗 3 小时跑负净增 LLM 回合）；
+  - **Top-K 束分时距互补追踪与双向杂交指令**（`evolution/beam.py`）：`select_top_k_frontier` 持久化并在新在任采纳后重锚各精英的 `horizon_deltas`，`render_beam_brief` 在检测到跨时距互补（如 Branch 2 `h=6/24` 领先而 `h=1` 固定负亏空）时向在任主干与精英分支双向发出定向杂交指令；
+  - **快通期反自杀岛屿预置与 Branch 2 自检结构指令**（`evolution/evolver.py`、`pareto.py`）：快通模式下不再强制把落后 `-0.025 ~ -0.033` 的旧岛屿遗迹或 `0.0` 种子塞进 Branch 1 槽位 `b`（防被 `select_local_finalists` 秒剪浪费半数预算），优先推荐/预置近优专长岛；修正 `build_structural_directives` 匹配 `O(T² log T)` 并让非在任束分支独立检查自身模板的 `O(T²)` 瓶颈。
 
 ## ecogym 0.6.0 — macOS 27.2.1 上的智能体启动、修好两个停止运行的错误、确定性快速通道、从最新版本起步、更省的接力
 

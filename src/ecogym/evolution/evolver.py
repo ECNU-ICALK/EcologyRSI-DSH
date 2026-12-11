@@ -4775,9 +4775,14 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         for candidate in names:
             seeded_bases[candidate] = seed_base_label
     elif stagnant >= 1 and len(names) >= 2 and (starting is None or starting.digest == incumbent.digest):
+        fast_track_auto_seed = bool(fast_track_note)
+        fast_track_island_floor = -0.012
         seed_arch = archived.get("seed")
+        # In fast-track template-only rounds, select_local_finalists auto-prunes locally degraded templates and no
+        # inner-loop agent runs to climb back from a 0.0 seed or a deeply lagging (-0.03) island relic.
         can_clean_slate = (
-            seed_arch is not None
+            not fast_track_auto_seed
+            and seed_arch is not None
             and seed_arch.digest != incumbent.digest
             and (seed_arch.root / "template" / "predictor.py").is_file()
         )
@@ -4785,6 +4790,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         def _eligible_island_member(
             island_key: str,
             *,
+            min_delta: float | None = None,
             extra_check: Callable[[Mapping[str, Any]], bool] | None = None,
         ) -> Mapping[str, Any] | None:
             island = islands.get(island_key) or {}
@@ -4806,14 +4812,19 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                     continue
                 if dig and bool((clade_stats.get(dig) or {}).get("stagnant")):
                     continue
+                item_delta = finite_float(item.get("delta"))
+                if min_delta is not None and item_delta is not None and item_delta < min_delta:
+                    continue
                 if extra_check is not None and not extra_check(item):
                     continue
                 return item
             return None
 
-        i1_pick = _eligible_island_member("island_1")
+        ft_floor = fast_track_island_floor if fast_track_auto_seed else None
+        i1_pick = _eligible_island_member("island_1", min_delta=ft_floor)
         i2_pick = _eligible_island_member(
             "island_2",
+            min_delta=ft_floor,
             extra_check=lambda item: not own_points or float(item.get("niche_gain") or 0.0) >= 0.002,
         )
         should_clean_slate = all_collapsed_985 or (recent_collapsed_985 and i1_pick is None)
@@ -4826,7 +4837,16 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             clean_slate_slots.add(names[1])
             paradigm_switch_slots.add(names[1])
         else:
-            if i1_pick is not None:
+            i1_delta = finite_float(i1_pick.get("delta")) if isinstance(i1_pick, Mapping) else None
+            # In fast-track rounds, prefer a near-parity horizon/group specialist over a lagging Island 1 relic so
+            # Slot b stays competitive through select_local_finalists instead of getting auto-pruned.
+            if (
+                fast_track_auto_seed
+                and i2_pick is not None
+                and (i1_pick is None or (i1_delta is not None and i1_delta < -0.008))
+            ):
+                seeded_bases[names[1]] = str(i2_pick["label"])
+            elif i1_pick is not None:
                 seeded_bases[names[1]] = str(i1_pick["label"])
                 paradigm_switch_slots.add(names[1])
             elif i2_pick is not None:
@@ -4914,17 +4934,24 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     sat = saturated_mechanisms(failed)
     custom_seeded_bases = {c: b for c, b in seeded_bases.items() if b != seed_base_label}
 
-    # Build domain-agnostic structural directives from template warnings, local runtime, and Data Atlas
+    # Build domain-agnostic structural directives from template warnings, local runtime, and Data Atlas.
+    # For non-incumbent beam branches, inspect the branch parent's own template so O(T^2) / runtime bottlenecks
+    # on Branch 2+ receive the same direct optimization directive.
+    active_tpl = (
+        seed_harness.root / "template"
+        if seed_harness.digest != incumbent.digest and (seed_harness.root / "template").is_dir()
+        else inc_tpl
+    )
     inc_struct_warnings = (
-        template_structure_warnings(inc_tpl, target_count=max_targets) if inc_tpl is not None else []
+        template_structure_warnings(active_tpl, target_count=max_targets) if active_tpl is not None else []
     )
     max_inc_local_sec = 0.0
-    if inc_tpl is not None and (inc_tpl / "predictor.py").is_file():
+    if active_tpl is not None and (active_tpl / "predictor.py").is_file():
         real_benches = [benches[t.id] for t in tasks if isinstance(benches.get(t.id), Bench)]
         if real_benches:
             with contextlib.suppress(OSError):
                 inc_key = smoke_cache_key(
-                    LOCAL_STAGE, template_digest(inc_tpl), tuple(b.digest for b in real_benches), limits
+                    LOCAL_STAGE, template_digest(active_tpl), tuple(b.digest for b in real_benches), limits
                 )
                 cached_reps = session_shared_judged.get(inc_key) or {}
                 max_inc_local_sec = max(

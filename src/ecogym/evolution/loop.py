@@ -65,13 +65,14 @@ import collections
 import contextlib
 import hashlib
 import math
+import os
 import re
 import shutil
 import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
@@ -195,7 +196,60 @@ TEMPLATE_ATTRIBUTION_SECONDS = 600.0
 # 0.85 triggers cleanly once >= 14/16 (87.5%) episodes keep the strong starting template (avoiding 40+ min/episode
 # no-op agent loops while keeping genuinely active templates like 10/16 = 62.5% in full agent mode).
 AUTO_FAST_TRACK_KEEP = 0.85
+AUTO_FAST_TRACK_SATURATED_KEEP = 0.65
+AUTO_FAST_TRACK_SATURATED_TEMPLATE_MIN = 0.25
+AUTO_FAST_TRACK_SATURATED_GAIN_CAP = 0.001
+FAST_TRACK_STALL_RESET = 3  # pause auto_fast_track for 1 agent round after N unadopted fast-track gens
 RELAY_AUTO_FAST_TRACK_KEEP = 0.75  # relay preliminary screening fast-track threshold when template retention is high
+
+_GLOBAL_EPISODE_GATE_LOCK = threading.Lock()
+_GLOBAL_EPISODE_GATE_LIMIT: int = 0
+_GLOBAL_EPISODE_GATE_SEM: threading.BoundedSemaphore | None = None
+
+
+def _global_episode_limit() -> int:
+    """Optional process-wide cap on live LLM episodes across simultaneous evolution runs.
+
+    Controlled by ``ECOGYM_MAX_CONCURRENT_EPISODES`` (unset or ``<= 0`` disables the cap).
+    Acquiring before ``run_episode`` starts prevents dual-run oversubscription from draining
+    per-episode wall-clock budgets in local upstream FIFO queues.
+    """
+
+    raw = os.environ.get("ECOGYM_MAX_CONCURRENT_EPISODES", "").strip()
+    if not raw:
+        return 0
+    try:
+        limit = int(raw)
+    except ValueError:
+        return 0
+    return limit if limit > 0 else 0
+
+
+@contextlib.contextmanager
+def _global_episode_slot(cancel: threading.Event) -> Iterator[None]:
+    """Acquire one process-wide episode slot before starting an episode's clock, respecting ``cancel``."""
+
+    global _GLOBAL_EPISODE_GATE_LIMIT, _GLOBAL_EPISODE_GATE_SEM
+    limit = _global_episode_limit()
+    if limit <= 0:
+        yield
+        return
+    with _GLOBAL_EPISODE_GATE_LOCK:
+        if _GLOBAL_EPISODE_GATE_SEM is None or limit != _GLOBAL_EPISODE_GATE_LIMIT:
+            _GLOBAL_EPISODE_GATE_SEM = threading.BoundedSemaphore(limit)
+            _GLOBAL_EPISODE_GATE_LIMIT = limit
+        sem = _GLOBAL_EPISODE_GATE_SEM
+    while True:
+        if cancel.is_set():
+            raise Cancelled("the run was cancelled")
+        if sem.acquire(timeout=0.2):
+            break
+    try:
+        if cancel.is_set():
+            raise Cancelled("the run was cancelled")
+        yield
+    finally:
+        sem.release()
 EPISODE_STAGGER_SECONDS = 1.5  # per-slot launch stagger in high-concurrency (>4) first waves to avoid RPM bursts
 EPISODE_STAGGER_MAX_SECONDS = 30.0
 LATEST = "latest"  # ``EvolveConfig.harness``: opt-in to start from the newest version evolved on this suite's tasks
@@ -744,30 +798,36 @@ class Evolution:
             return False
         if self.config.template_fast_track:
             return True
-        return self.config.auto_fast_track and _recent_template_keep_rate(view) >= AUTO_FAST_TRACK_KEEP
+        if not self.config.auto_fast_track:
+            return False
+        eligible, _ = _auto_fast_track_status(view)
+        return eligible
 
     def _fast_track(self, generation: int, candidates: Sequence[dict[str, Any]], view: dict[str, Any]) -> bool:
         """Whether a round judges each version's template once (``_fast_track_templates``) instead of running
         agent episodes: every candidate changes its template only, and the run asks for it (``template_fast_track``)
-        or, with ``auto_fast_track``, the agents of the last round that ran them scored on their start template in
-        at least ``AUTO_FAST_TRACK_KEEP`` of their episodes. Never by itself in the last generation, so that the
+        or, with ``auto_fast_track``, the last agent round's template retention or saturation triggers fast-track
+        without hitting ``FAST_TRACK_STALL_RESET``. Never by itself in the last generation, so that the
         final version is chosen with agents."""
 
         if not generation or not candidates or not all(item.get("template_only") for item in candidates):
             return False
         if self.config.template_fast_track:
             return True
-        return (self.config.auto_fast_track and generation < self.config.generations
-                and _recent_template_keep_rate(view) >= AUTO_FAST_TRACK_KEEP)
+        if not (self.config.auto_fast_track and generation < self.config.generations):
+            return False
+        eligible, _ = _auto_fast_track_status(view)
+        return eligible
 
     def _fast_track_note(self, generation: int, view: dict[str, Any]) -> str:
         """What the evolver's brief says about this generation's fast track (``_fast_track``); "" when it has none."""
 
         if self.config.template_fast_track:
             when = "本次运行设了快速通道"
-        elif (self.config.auto_fast_track and generation < self.config.generations
-              and (rate := _recent_template_keep_rate(view)) >= AUTO_FAST_TRACK_KEEP):
-            when = f"上一代 {rate:.0%} 的回合按起始模板评分"
+        elif self.config.auto_fast_track and generation < self.config.generations:
+            eligible, when = _auto_fast_track_status(view)
+            if not eligible:
+                return ""
         else:
             return ""
         pareto_floor = (
@@ -1020,7 +1080,7 @@ class Evolution:
                 and self.config.auto_fast_track
                 and candidates
                 and all(item.get("template_only") for item in candidates)
-                and _recent_template_keep_rate(view) >= AUTO_FAST_TRACK_KEEP
+                and _auto_fast_track_status(view)[0]
                 and self._incumbent_has_complete_agent_episodes(view, incumbent.digest)
             ):
                 probe_plan = {
@@ -3168,8 +3228,7 @@ class Evolution:
             return True, True
         if not self.config.auto_fast_track:
             return False, False
-        inc_keep = _recent_template_keep_rate(view)
-        if inc_keep >= AUTO_FAST_TRACK_KEEP:
+        if _auto_fast_track_status(view)[0]:
             return True, True
         has_full_baseline = bool(
             incumbent_baseline is not None
@@ -3256,8 +3315,9 @@ class Evolution:
                          **({"relay_stage": relay_stage} if relay_stage is not None else {})},
             )
             try:
-                result = run_episode(config, self.ledger_path, bench=self.benches[task.id], cancel=self.cancel,
-                                     start_cache=self._start_cache)
+                with _global_episode_slot(self.cancel):
+                    result = run_episode(config, self.ledger_path, bench=self.benches[task.id], cancel=self.cancel,
+                                         start_cache=self._start_cache)
             except (Cancelled, KeyboardInterrupt):
                 raise
             except Exception as error:  # a broken episode is recorded and retried, never fatal to the run
@@ -3374,6 +3434,113 @@ def _recent_template_keep_rate(view: dict[str, Any], *, min_episodes: int = 8) -
         kept = sum(1 for e in eps if e.get("scored_start"))
         return kept / len(eps)
     return 0.0
+
+
+def _trailing_unadopted_fast_track_rounds(view: Mapping[str, Any]) -> int:
+    """Count consecutive trailing finished fast-track rounds with no adoption (resets on adoption or agent round)."""
+
+    count = 0
+    for round_ in reversed(view.get("rounds") or ()):
+        if not round_.get("finished") or int(round_.get("generation") or 0) <= 0:
+            continue
+        plan_ft = bool((round_.get("plan") or {}).get("fast_track"))
+        eps = [e for e in (round_.get("episodes") or ()) if usable(e)]
+        is_ft = plan_ft or (bool(eps) and all(bool(e.get("fast_track")) for e in eps))
+        if is_ft and not round_.get("adopted"):
+            count += 1
+        else:
+            break
+    return count
+
+
+def _recent_template_attribution_saturated(
+    view: Mapping[str, Any], *, min_tasks: int = 4
+) -> tuple[bool, float, float]:
+    """Whether the most recent finished agent round's ``template_attribution`` shows inner-loop saturation
+    on a strong incumbent template (fixed template >= ``AUTO_FAST_TRACK_SATURATED_TEMPLATE_MIN`` and
+    mean ``episode_over_template <= AUTO_FAST_TRACK_SATURATED_GAIN_CAP``)."""
+
+    incumbent = view.get("incumbent")
+    for round_ in reversed(view.get("rounds") or ()):
+        if not round_.get("finished"):
+            continue
+        agents = [e for e in (round_.get("episodes") or ()) if not e.get("fast_track")]
+        if not agents:
+            agents = [
+                e for stage in (round_.get("relay_stages") or ())
+                for e in (stage.get("episodes") or ())
+                if not e.get("fast_track")
+            ]
+        if not agents:
+            continue
+        tattr = round_.get("template_attribution")
+        arms = (tattr or {}).get("arms") if isinstance(tattr, Mapping) else None
+        if not isinstance(arms, Mapping) or not arms:
+            return False, 0.0, 0.0
+        target_arm: Mapping[str, Any] | None = None
+        for wanted in (incumbent, round_.get("incumbent_after")):
+            if not wanted:
+                continue
+            for adata in arms.values():
+                if isinstance(adata, Mapping) and adata.get("harness") == wanted:
+                    target_arm = adata
+                    break
+            if target_arm is not None:
+                break
+        if target_arm is None:
+            return False, 0.0, 0.0
+        tasks_map = target_arm.get("tasks")
+        if not isinstance(tasks_map, Mapping):
+            return False, 0.0, 0.0
+        tpl_scores: list[float] = []
+        ep_overs: list[float] = []
+        for tdata in tasks_map.values():
+            if not isinstance(tdata, Mapping):
+                continue
+            tpl = tdata.get("template")
+            if not isinstance(tpl, Mapping) or tpl.get("status") not in ("ok", "drift"):
+                continue
+            t_sc = tpl.get("score")
+            if isinstance(t_sc, bool) or not isinstance(t_sc, (int, float)) or not math.isfinite(t_sc):
+                continue
+            over = tdata.get("episode_over_template")
+            if over is None:
+                ep_m = tdata.get("episode_mean")
+                if not isinstance(ep_m, bool) and isinstance(ep_m, (int, float)) and math.isfinite(ep_m):
+                    over = float(ep_m) - float(t_sc)
+            if isinstance(over, bool) or not isinstance(over, (int, float)) or not math.isfinite(over):
+                continue
+            tpl_scores.append(float(t_sc))
+            ep_overs.append(float(over))
+        if len(tpl_scores) < min_tasks:
+            return False, 0.0, 0.0
+        mean_tpl = sum(tpl_scores) / len(tpl_scores)
+        mean_over = sum(ep_overs) / len(ep_overs)
+        saturated = (
+            mean_tpl >= AUTO_FAST_TRACK_SATURATED_TEMPLATE_MIN
+            and mean_over <= AUTO_FAST_TRACK_SATURATED_GAIN_CAP
+        )
+        return saturated, mean_tpl, mean_over
+    return False, 0.0, 0.0
+
+
+def _auto_fast_track_status(view: Mapping[str, Any], *, min_episodes: int = 8) -> tuple[bool, str]:
+    """Unified auto-fast-track decision: high keep-rate OR strong-template saturation, with stall reset."""
+
+    if _trailing_unadopted_fast_track_rounds(view) >= FAST_TRACK_STALL_RESET:
+        return False, ""
+    keep = _recent_template_keep_rate(dict(view), min_episodes=min_episodes)
+    if keep >= AUTO_FAST_TRACK_KEEP:
+        return True, f"上一代 {keep:.0%} 的回合按起始模板评分"
+    if keep >= AUTO_FAST_TRACK_SATURATED_KEEP:
+        saturated, mean_tpl, mean_over = _recent_template_attribution_saturated(view)
+        if saturated:
+            return (
+                True,
+                f"上一代 {keep:.0%} 的回合按起始模板评分，且在任模板固定分已达 {mean_tpl:+.4f}、"
+                f"智能体相对模板净增仅 {mean_over:+.4f}（≤ +{AUTO_FAST_TRACK_SATURATED_GAIN_CAP:g}），内循环已饱和",
+            )
+    return False, ""
 
 
 def _relay_template_keep_rate(completed_stages: Sequence[Mapping[str, Any]], *, min_episodes: int = 8) -> float:

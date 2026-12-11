@@ -1123,7 +1123,7 @@ def build_structural_directives(
 
     directives: list[str] = []
     has_attenuation = any("结构衰减提醒" in w for w in struct_warnings)
-    has_o_t2 = any("O(T²)" in w for w in struct_warnings)
+    has_o_t2 = any("O(T²" in w for w in struct_warnings)
     is_slow = has_o_t2 or max_local_seconds > 20.0
 
     if has_attenuation:
@@ -1223,7 +1223,12 @@ def operator_schedule_section(
     if len(names) < 2:
         return ""
     clean_slate = set(clean_slate_slots)
-    dgm = dgm_parent_weights(points, children_counts, clade_stats=clade_stats)
+    dgm_pool = (
+        [pt for pt in points if _effective_delta(pt) >= -0.012]
+        if fast_track_active
+        else points
+    )
+    dgm = dgm_parent_weights(dgm_pool, children_counts, clade_stats=clade_stats)
     unexplored = next((item for item in dgm if item["children"] == 0 and not item.get("stagnant_clade")),
                       dgm[0] if dgm else None)
     top_pair = pairs[0] if pairs else None

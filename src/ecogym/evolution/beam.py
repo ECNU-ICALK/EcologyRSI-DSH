@@ -27,6 +27,64 @@ from .experience import candidate_judge_timeout_info
 
 MAX_BEAM_WIDTH = 4
 ELITE_LAG_TOLERANCE = 0.02  # keep strong non-incumbent elites only within this score gap of current incumbent
+HORIZON_COMPLEMENT_MIN_WIN = 0.0015
+HORIZON_COMPLEMENT_MIN_LAG = -0.0015
+HORIZON_SIBLING_CROSSOVER_MIN_WIN = 0.0020
+
+
+def _extract_horizon_deltas(source: Mapping[str, Any] | None) -> dict[str, float]:
+    """Extract finite per-horizon deltas keyed by horizon string from a decision or horizon map."""
+
+    if not isinstance(source, Mapping):
+        return {}
+    raw = source.get("horizons") if isinstance(source.get("horizons"), Mapping) else source
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, float] = {}
+    for key, val in raw.items():
+        if key in ("tasks", "groups", "cells", "interval", "delta"):
+            continue
+        v = finite_float(val)
+        if v is not None:
+            out[str(key)] = round(v, 6)
+    return out
+
+
+def _reanchor_horizon_deltas(
+    deltas: Mapping[str, float], adopted_inc_deltas: Mapping[str, float]
+) -> dict[str, float]:
+    """Re-anchor horizon deltas from the pre-adoption incumbent onto a newly adopted incumbent."""
+
+    if not deltas or not adopted_inc_deltas:
+        return dict(deltas)
+    return {
+        h: round(float(val) - float(adopted_inc_deltas[h]), 6)
+        for h, val in deltas.items()
+        if h in adopted_inc_deltas
+    }
+
+
+def _sorted_horizons(horizon_deltas: Mapping[str, Any] | None) -> list[tuple[str, float]]:
+    if not isinstance(horizon_deltas, Mapping):
+        return []
+    items: list[tuple[str, float]] = []
+    for k, raw in horizon_deltas.items():
+        v = finite_float(raw)
+        if v is not None:
+            items.append((str(k), float(v)))
+    items.sort(key=lambda kv: (0, int(kv[0])) if kv[0].isdigit() else (1, kv[0]))
+    return items
+
+
+def _horizon_complementarity(
+    item: Mapping[str, Any],
+) -> tuple[list[tuple[str, float]], list[tuple[str, float]], list[tuple[str, float]]]:
+    """Return ``(wins, lags, all_sorted)`` for one non-incumbent frontier elite relative to incumbent."""
+
+    ordered = _sorted_horizons(item.get("horizon_deltas"))
+    wins = [(h, v) for h, v in ordered if v >= HORIZON_COMPLEMENT_MIN_WIN]
+    lags = [(h, v) for h, v in ordered if v <= HORIZON_COMPLEMENT_MIN_LAG]
+    return wins, lags, ordered
 
 
 def _candidate_score(decision: Mapping[str, Any]) -> tuple[float | None, float, float | None]:
@@ -169,6 +227,15 @@ def select_top_k_frontier(
         if p_sc is not None:
             prev_scores[p_dig] = p_sc
 
+    # When a new incumbent is adopted in this round, capture its per-horizon deltas against the old incumbent so
+    # retained elites and sibling candidates can be re-anchored onto the new incumbent's horizon baseline.
+    adopted_inc_h: dict[str, float] = {}
+    if incumbent_digest and incumbent_digest != prev_inc_digest:
+        for cand in round_candidates:
+            if str(cand.get("digest") or "") == incumbent_digest and isinstance(cand.get("decision"), Mapping):
+                adopted_inc_h = _extract_horizon_deltas(cand["decision"])
+                break
+
     # Retain eligible prior elites (always re-anchored against current incumbent_score; never keep superseded seed
     # or carry stale ``passed=True`` immunity past ELITE_LAG_TOLERANCE).
     for item in prev_frontier:
@@ -184,6 +251,14 @@ def select_top_k_frontier(
         rel_delta = (score - inc_score) if (score is not None and inc_score is not None) else prior_delta
         if rel_delta is not None and round(rel_delta, 6) < -ELITE_LAG_TOLERANCE:
             continue
+        prev_h = _extract_horizon_deltas(item.get("horizon_deltas"))
+        if adopted_inc_h:
+            if dig == prev_inc_digest:
+                reanchored_h = {h: round(-v, 6) for h, v in adopted_inc_h.items()}
+            else:
+                reanchored_h = _reanchor_horizon_deltas(prev_h, adopted_inc_h) if prev_h else {}
+        else:
+            reanchored_h = prev_h
         retained = {
             "digest": dig,
             "behavior": str(item.get("behavior") or dig),
@@ -196,6 +271,8 @@ def select_top_k_frontier(
             "role": "elite",
             "passed": False,
         }
+        if reanchored_h:
+            retained["horizon_deltas"] = reanchored_h
         if item.get("beam_parent"):
             retained["beam_parent"] = str(item["beam_parent"])
         if finite_float(item.get("parent_gain")) is not None:
@@ -242,6 +319,9 @@ def select_top_k_frontier(
         rel_delta = (mean_score - inc_score) if (mean_score is not None and inc_score is not None) else delta
         if round(rel_delta, 6) < -ELITE_LAG_TOLERANCE:
             continue
+        cand_h = _extract_horizon_deltas(decision)
+        if cand_h and adopted_inc_h:
+            cand_h = _reanchor_horizon_deltas(cand_h, adopted_inc_h)
         entry: dict[str, Any] = {
             "digest": dig,
             "behavior": str(cand.get("behavior") or dig),
@@ -254,6 +334,8 @@ def select_top_k_frontier(
             "role": "elite",
             "passed": passed,
         }
+        if cand_h:
+            entry["horizon_deltas"] = cand_h
         if beam_parent:
             entry["beam_parent"] = beam_parent
         if parent_gain is not None:
@@ -402,6 +484,37 @@ def render_beam_brief(
         if fast_track_active and not parent_is_inc
         else f"`candidates/` 下的 {branch_quota} 个候选目录均已初始化为该版本的完整副本。"
     )
+    crossover_hints: list[str] = []
+    if not parent_is_inc:
+        p_wins, p_lags, _ = _horizon_complementarity(parent)
+        if p_wins and p_lags:
+            win_s = "、".join(f"`h={h}`（{v:+.4f}）" for h, v in p_wins)
+            lag_s = "、".join(f"`h={h}`（{v:+.4f}）" for h, v in p_lags)
+            lag_hs = "/".join(f"`h={h}`" for h, _ in p_lags)
+            crossover_hints.append(
+                f"- **跨分支分时距互补杂交（高优先）**：本分支相对在任主干已在 {win_s} 显著领先，"
+                f"但背负 {lag_s} 固定负亏空。**切勿只在领先时距上反复微调而永久背负短板**，"
+                f"优先对照当前在任主干 `incumbent/template/` 将其 {lag_hs} 路径定向移植进本分支以消除负亏空。"
+            )
+    else:
+        for idx_s, sib in enumerate(frontier):
+            if idx_s == branch_index or _is_incumbent(sib, idx_s):
+                continue
+            s_wins, s_lags, _ = _horizon_complementarity(sib)
+            if s_wins and max(v for _, v in s_wins) >= HORIZON_SIBLING_CROSSOVER_MIN_WIN:
+                sib_lbl = str(sib.get("label") or str(sib.get("digest") or "")[:12])
+                win_s = "、".join(f"`h={h}`（{v:+.4f}）" for h, v in s_wins)
+                lag_clause = (
+                    f"（仅在 {'、'.join(f'`h={h}`（{v:+.4f}）' for h, v in s_lags)} 落后）"
+                    if s_lags
+                    else ""
+                )
+                crossover_hints.append(
+                    f"- **跨分支分时距互补杂交（高优先）**：并行精英分支 `{sib_lbl}` 在 {win_s} 显著领先在任主干"
+                    f"{lag_clause}；优先参考 `archive/{sib_lbl}/template/` 将其领先时距机制定向合入在任主干，"
+                    "同时保留在任主干在优势时距上的表现。"
+                )
+
     lines = [
         f"## 有限宽度 Top-{beam_width} 束进化（第 {generation} 代 · 分支 {branch_index + 1}/{total_branches}）",
         "",
@@ -410,6 +523,7 @@ def render_beam_brief(
         f"**Top-{beam_width}** 个互异精英进入下一代，候选池绝不无限膨胀。",
         "- **独立性与互补性**：请专注在当前起点谱系上做实质性改进（不要与下列其他并行分支重复相同补丁；"
         "所有分支的候选最终都会与在任版本同场配对评估并择优留存 Top-K）。",
+        *crossover_hints,
         "",
         "### 本代并行活跃 Top-K 精英池",
         "",
@@ -447,6 +561,11 @@ def render_beam_brief(
         pg = finite_float(item.get("parent_gain"))
         if pg is not None and not item_is_inc:
             metrics.append(f"较分支父代 {pg:+.4f}")
+        if not item_is_inc:
+            _, _, h_ord = _horizon_complementarity(item)
+            if len(h_ord) >= 2 and (max(v for _, v in h_ord) - min(v for _, v in h_ord)) >= 0.002:
+                h_txt = " / ".join(f"h{h}:{v:+.4f}" for h, v in h_ord)
+                metrics.append(f"分时距 {h_txt}")
         m_txt = f"（{'，'.join(metrics)}）" if metrics else ""
         lines.append(f"- `{lbl}`（`{dig}`，{role_txt}）{m_txt}{marker}")
     return "\n".join(lines).rstrip() + "\n"
