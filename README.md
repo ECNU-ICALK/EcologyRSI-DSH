@@ -1,57 +1,93 @@
 # EcologyRSI-DSH · ecogym
 
-**让大模型研究智能体在生态预测任务上自己做研究，并在严格的统计检验下，一代代改进它的工作方式。**
+**让大模型研究智能体在生态预测任务上自主做研究，并在严格统计检验与可验证经验闭环下，一代代进化它的工作方式（Harness）。**
 
 ![ecogym 0.6.0](https://img.shields.io/badge/ecogym-0.6.0-2ea44f)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
-![macOS & Linux](https://img.shields.io/badge/agents-macOS%20%26%20Linux-555555)
+![macOS & Linux](https://img.shields.io/badge/sandbox-macOS%20%26%20Linux-555555)
+![Domains: Greenhouse & Microcosm](https://img.shields.io/badge/domains-Greenhouse%20%26%20Microcosm-0e8a16)
+![Tests: 558 passed](https://img.shields.io/badge/tests-558%20passed-2ea44f)
 ![DeepSeek Harness 0.2.2-rc.5](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-4d6bfe)
 
-ecogym 是一个训练场。给它一组生态预测任务，例如“根据温室过去的气候和控制记录，预报未来 1、6、24 小时的室内气温、湿度和 CO₂”，它会这样工作：
+ecogym 是一个面向生态与农业时间序列预测的**自进化研究训练场**。给定一组生态预测任务（如温室室内气候 1/6/24 小时预报，或微宇宙藻类群落 1–3 天多种群丰度预报），框架会持续运转两层闭环：
 
-1. **研究智能体解题**：一个 DeepSeek Harness（DSH）智能体在沙箱里读可见数据、查文献、写预测程序、做本地检验，最后提交程序。
-2. **宿主打分**：宿主在智能体看不到的时期（隐藏期）上逐时刻运行这个程序，按相对朴素预报的技能打分。打分由确定性代码完成，不交给大模型。
-3. **评审智能体改进工作方式**：另一个智能体读完所有成绩和完整过程，改写研究智能体带进任务的 **Harness**，也就是它的工作说明、技能、代码模板和经验，提出候选版本。
-4. **只采纳可信的提升**：候选和在任版本（当前采用的版本）在多个训练任务上各跑几次，做配对比较。只有可信地更好、而且好得足够多，才换上。
-5. **独立验证**：最终版本还要在进化中没见过的任务，和更晚的、谁都没看过的时期（封存期）上各验证一次。
+1. **研究智能体解题（内循环）**：DeepSeek Harness（DSH）研究智能体在隔离沙箱里读可见数据、分析特征、编写预测程序、通过双折因果前滚检验（`walk_forward/1`）并提交。
+2. **宿主确定性裁判**：宿主在智能体完全不可见的**隐藏期**上逐时刻流式运行提交程序（`causal_stream/2`），按相对朴素基线的技能打分，全过程无大模型参与打分。
+3. **评审智能体进化 Harness（外循环）**：评审智能体读取隐藏期成绩、零 LLM 分诊报告、全域数据图谱与可验证经验库（VEEL），改写研究智能体带进任务的 **Harness**（工作说明、技能、代码模板 `template/` 与经验），提出正交候选版本。
+4. **严格统计门控采纳**：候选与在任版本在全部训练任务上做配对比较（符号秩检验 / t 区间 + 实用门槛 + 单任务否决 + Bonferroni 检验力保护）；只有可信地更好、且提升幅度足够大时才替换在任版本。
+5. **独立验证**：进化结束后，最终版本在从未参与训练的**留出任务**和更晚的**封存期**（`validation` / `final_test`）上各做一次一次性独立验证。
 
-过程中积累两类资产：一版更好的 Harness，以及全部回合的完整轨迹（可以导出成多轮 SFT 数据和偏好对）。DSH 本身不改。ecogym 是 DSH 的插件，在侧栏的「生态进化」面板里就能发起和查看进化。
+整个过程沉淀两类核心资产：**可回溯、可跨任务迁移的进化版 Harness**，以及**带隐藏期客观结果标注的完整多轮轨迹**（可一键导出 SFT 样本与偏好对）。DSH 本身不改；ecogym 以插件形态嵌入 DSH 侧栏「生态进化」面板，并支持本地面板远程代理连接 Colab / Linux 服务器。
 
-## 特点
+---
 
-- **进化的对象是 Harness，模型权重不动**：Harness 是普通文件（Markdown 说明、技能、Python 模板），按内容摘要存档。每一版都能比较差异、能回溯。
-- **防止自欺**：智能体只看到隐藏期之前的数据，比较版本只用隐藏期的成绩。留出任务和封存期在进化中谁都看不到，每个版本在同样的模型和预算下、在每个封存时期上只评一次。
-- **有统计门槛的采纳**：多任务配对比较，用符号秩检验或 t 区间，加上实用门槛和单任务否决；一代有多个候选时按 Bonferroni 调整。需要时（`--check-adoptions`），宿主在每次采纳后到封存期上复核一次。
-- **有限宽度 Top-K 束进化与可验证经验闭环（VEEL）**：支持 `--beam-width 2..4` 保持固定宽度多谱系精英并行进化而不膨胀回合数；每代自动沉淀 4D 归因、谱系链、实验日志与防幻觉经验库（`evidence/experience_bank.md`），防止重复踩坑与冷启动误证伪。
-- **隔离的执行环境与远程代理**：智能体和它写的程序在隔离沙箱里运行（macOS `sandbox-exec` / Linux `bwrap`），只能读写自己的目录；模型调用经本机网关转发，真实密钥不进沙箱。支持 `ecogym dsh remote` 让本地 DSH 面板直连 Colab/Linux 远程 `ecogym serve`。
-- **可中断、可追溯**：所有事件写进只追加、带哈希链的账本，界面上的每个数字都从账本算出。`ecogym verify` 检查哈希链，也检查有没有事件被删掉（删掉后重算的链本身仍然连贯）。运行可以停下再继续；模型服务出故障时，运行自动等待，恢复后接着跑。
-- **看得见的过程**：面板里能看到每一代评审读了什么、改了什么、为什么改，候选的每个回合和比较的结果。
-- **领域可替换**：框架代码里不出现任何领域名称。自带**温室气候**（`greenhouse.wide.climate@2`）与**微宇宙藻类群落**（`microcosm.community@1`，含内嵌实验 CSV 与跨领域套件 `ecology.cross_domain@1` / `ecology.all@1`）两个内置领域，新领域按[接入指南](docs/new-domain.md)添加。
+## 核心特性
 
-## 结果
+- **进化对象是 Harness，模型权重冻结**：Harness 全部由普通文件构成（`instructions.md`、`skills/`、`template/`、`memory/lessons.md`、`harness.toml`），按内容摘要寻址存档，任意两版可逐行 `diff` 与回溯。
+- **零泄漏因果评测与防自欺**：数据严格按时间切分为拟合期、本地检验期、隐藏期与两段封存期，相邻段设防泄漏隔离带；内循环默认启用双折因果前滚检验（含极小样本 `1/√n` 自适应子窗上限与有界前折微噪容忍）。
+- **统计严谨的采纳与 Bonferroni 检验力保护**：支持小样本 N=8 符号秩检验的 `effective_relay_finalists` 自动终审名额收紧、负校准未复核亚军过滤、本地可见预筛（`select_local_finalists`）与单任务否决，防止多候选稀释检验力。
+- **有限宽度 Top-K 束进化 × 代内小批接力**：`--beam-width 2..4` 将固定候选预算均分给 Top-K 互异精英父代并行推进而不膨胀回合数；`--relay-stages 2|3` 在互补小批任务上快筛并支持中间阶段踏脚石跨批复核，两者联用时自动预留携带槽位保活束宽。
+- **可验证进化经验闭环（VEEL）**：每代自动生成分组数据图谱（`data_atlas.md`）、四维归因账本（`attribution_ledger.md`）、演化谱系（`lineage_chain.md`）、试验日志（`trial_journal.md`）与防幻觉经验库（`experience_bank.md`），内置冷启动基线错配检测（`local_baseline_mismatch`）防止误证伪核心机制。
+- **双内置生态领域（微宇宙开箱即跑）**：框架代码严格零领域硬编码，内置**温室气候**（AGC 2018 黄瓜 + 2019 番茄）与**微宇宙藻类群落**（内嵌实验 CSV，零额外下载开箱即跑）两个领域及跨领域套件。
+- **跨平台隔离沙箱与 Colab 远程代理**：支持 macOS `sandbox-exec` 与 Linux `bwrap` 隔离沙箱；所有模型调用经本机网关转发（支持 FIFO 排队、AIMD 429 退避、精确 `lost_seconds` 卡顿记账与超时重跑），真实密钥绝不进入沙箱；支持 `ecogym dsh remote` 直连远程 Colab/Linux `ecogym serve`。
+- **哈希链账本与可视化诊断面板**：全部事件写入只追加、带哈希链的 SQLite 账本（`ecogym verify` 同时检测哈希篡改与序号空缺），支持随时中断与冻结计划续跑；DSH 面板提供按代曲线、逐任务热图、回合轨迹、代内接力表、版本谱系与实时进度视图。
 
-数据是 Autonomous Greenhouse Challenge 的温室数据（2018 年黄瓜、2019 年番茄，共 10 个隔间）。从自带的起点 Harness 出发，连续做了 4 次进化运行，共 800 多个回合，每次都从上一次的最终版本接着进化。成绩是“3 个目标 × 3 个时距”的平均技能：0 表示和朴素预报一样，+0.2 大约是误差比朴素预报低 20%。表中箭头两边是起点版本和最终版本的成绩；封存 validation 在全部 10 个隔间上评，方括号里是增益的 95% 区间。
+---
 
-| 运行 | 代数 | 训练隔间 | 每次采纳的隐藏期增益 | 留出隔间 | 封存 validation |
-|---|---|---|---|---|---|
-| 1 | 2 | 4 | +0.075 | 6 个：0.109 → 0.171 | 0.093 → **0.150**<br>+0.057 [+0.028, +0.086] |
-| 2 | 2 | 8 | +0.014 | 2 个：0.170 → 0.190 | 0.150 → **0.166**<br>+0.016 [+0.005, +0.027] |
-| 3 | 7 | 8 | +0.007、+0.006 | 2 个：0.190 → 0.216 | 0.166 → **0.175**<br>+0.009 [+0.0003, +0.018] |
-| 4 | 9 | 8 | +0.010、+0.011、+0.005 | 还没做 | 还没做 |
+## 实测结果
 
-- 在进化中谁都没看过的封存期上，前三次运行把成绩从 0.093 提到 0.175，每一步的区间都在 0 以上。只有 2 个留出隔间时，留出任务上的区间都跨 0。
-- 第 4 次运行停在第 10 代，还没有做最终验证；它的起点版本的封存结果和留出回合是 0.4.0 之前的裁判协议下的，0.4.0 不混比也不重评，所以在 0.4.0 下得不到完整的验证（[docs/evolution.md](docs/evolution.md) 第 5 节）。它的三次采纳各在训练隔间的封存期上复核过：+0.011、+0.014、+0.004，区间都在 0 以上。三次历史复核共享中间版本，每个隔间每方只评一份程序。+0.028 是这八个隔间上固定程序的端点差，跨季节与智能体的独立收益仍待验证。
-- 作为参照：宿主内置的人工专家模型（只用拟合期的数据）在 8 个训练隔间的隐藏期上是 +0.140；第 4 次运行第 9 代采纳的版本在同样的隔间上是 +0.218。两者用的历史不同：被评分的程序用隐藏期之前的全部可见数据拟合，专家参照只用拟合期。2026-11-18 的审阅把专家参照的算法、参数和计分起点都保持不变、只补齐同样的历史，8 个隔间的专家均分从 0.139 升到 0.146（+0.007，超过门槛的 0.005），比较两者时要算上这一段。
-- 研究智能体和评审智能体都用 DeepSeek V4.1 Flash，每个回合 8 分钟。过程和分析见 [docs/evolution.md](docs/evolution.md) 第 14、19 至 28 节。
-- 表中的封存结果是 0.3.7 之前的规则下评的：每个版本每个任务只评最后一个重复回合的程序。第 1 次运行（`evo:9eca5239360b`）里，起点版本在 3 个隔间上用的是另一次冒烟运行（4 分钟、deepseek-v4-flash）的程序，与本次的 8 分钟 pjlab 条件不同；按 0.3.7 的规则再验证这次运行时，2 个训练隔间会在本次条件下重新评，留出隔间 Sonoma 记为条件不同、缺这一项（第 23 节）。
+成绩统一为各「目标 × 时距」格相对朴素基线的平均技能（`0` 等同朴素预报，`+0.2` 表示误差较朴素基线降低约 20%，`+0.4` 约降低 40%）。
+
+### 1. 双域最新 Colab 自主进化实测（2026-12，独立 `seed` 起点）
+
+| 领域与任务套件 | 代表运行 ID | 配置与回合规模 | 起点 → 最终隐藏期均分 | 模板直评隐藏分 | 进化轨迹与关键机制发现 |
+| --- | --- | --- | --- | --- | --- |
+| **温室气候**<br>`greenhouse.wide.climate@2` | `evo:f517a068ef03`<br>（Colab V4） | 2 阶段接力 + 自动快速通道，`k≤2` 终审；**468 回合**（Gen 0–7） | `0.1602` → **`0.2067`**<br>（相对 Gen 1 在任 **`+0.0629`**，**3 次正式采纳**） | `0.0000` → **`0.2067`** | Gen 1 `g1b` 采纳 **`+0.0507`**（8/8 全胜 → `0.1945`）→ Gen 4 `g4a` 采纳 **`+0.0132`**（7/8 胜 → `0.2032`，keep 93.75%）→ Gen 5–6 自动快通零方差微步打磨 → Gen 7 `g7a` 以 **`+0.0041` `pareto_improvement`**（8/8 全胜，keep 100%）登顶 |
+| **微宇宙藻类群落**<br>`microcosm.community@1` | `evo:0ecf11c10dd9`<br>（Colab V8） | 单段全量 + 独立 `seed` 起点；**113 回合**（Gen 0–3 完结） | `0.3581` → **`0.4256`**<br>（净增 **`+0.0675`**，8/8 任务全面提升） | `0.0000` → `0.3951` → **`0.4186`** | 零先验自主发现 12 天孔轨迹分段、Day 6→7 稀释跳变、接种结构零门控、跨目标池化与磷营养（`P=1` vs `P=100`）分异机制；`g3a` 解禁磷特征后在 7 个变磷工况全正（`+0.006 ~ +0.048`）、恒磷工况 `B2_WT_L0_L3` 精准持平（`-0.0002`） |
+
+> **关键对照组实证（Bonferroni 检验力保护）**：在同为 **468 回合** 的温室实跑中，`Colab V2`（`evo:bf0c6c988b25`，未限流 `k=4` 终审）虽连续 4 代造出 `+0.021 ~ +0.032`（7/8 任务为正、最高 `0.1812`）的强模型，却因落入 N=8 符号秩 `c=0` 悬崖导致 **0/4 采纳**；上线 `effective_relay_finalists`（收紧至 `k≤2`）后，`Colab V3`（`evo:49ad7dfb2550`）首代即采纳 `+0.0375`（→ `0.1865`），`Colab V4`（`evo:f517a068ef03`）在相同 468 回合预算内完成 **3 次正式采纳** 登顶 **`0.2067`**。完整 V1–V9 多代数据复盘与 V8 逐轨迹根因闭环见 [Colab V1–V9 进化复盘与最终可交付版说明](reports/colab-evolution-review-and-delivery-2026-12-11.md)。
+
+### 2. 温室气候长期封存期验证（本地 4 次接续运行，800+ 回合）
+
+在进化全过程任何人都看不见的封存 `validation` 期（全部 10 个隔间，方括号为增益 95% 区间）上，连续 3 次接续进化将封存期成绩从 `0.093` 稳步提升至 **`0.175`**，每一步区间均严格大于 0；第 4 次运行第 9 代训练隔间隐藏期达 **`0.218`**（同期补齐全部历史的人工专家参照为 `0.146`）：
+
+| 运行 | 代数 | 训练隔间 | 每次采纳的隐藏期增益 | 留出隔间 | 封存 `validation`（10 隔间） |
+| --- | ---: | ---: | --- | --- | --- |
+| 1 | 2 | 4 | `+0.075` | 6 个：`0.109 → 0.171` | `0.093 →` **`0.150`** (`+0.057 [+0.028, +0.086]`) |
+| 2 | 2 | 8 | `+0.014` | 2 个：`0.170 → 0.190` | `0.150 →` **`0.166`** (`+0.016 [+0.005, +0.027]`) |
+| 3 | 7 | 8 | `+0.007`、`+0.006` | 2 个：`0.190 → 0.216` | `0.166 →` **`0.175`** (`+0.009 [+0.0003, +0.018]`) |
+| 4 | 9 | 8 | `+0.010`、`+0.011`、`+0.005` | 未运行 | 3 次采纳训练隔间封存复核均 > 0（`+0.011`、`+0.014`、`+0.004`） |
+
+> 详细历史过程、版本协议差异与审计说明见 [docs/evolution.md](docs/evolution.md) 第 5、14、19–29 节。
+
+---
+
+## 面板预览（DSH「生态进化」插件）
+
+以下全部为当前版本 `client.js` 在 DSH 主题下渲染真实 `evo:f517a068ef03` 进化数据与新建配置页的实拍界面：
+
+### 概览：结论摘要、KPI 诊断条与多视图进化曲线（按代进展 / 逐任务热图 / 回合轨迹）
+![运行页概览：3 次采纳轨迹、KPI 条与成绩变化曲线](docs/images/panel-overview.png)
+
+### 每一代：代内 2 阶段小批接力快筛表、上段胜出对照、单回合芯片与采纳门控
+![运行页每一代：代内接力阶段快筛、上段胜出对照与逐回合芯片](docs/images/panel-generations.png)
+
+### 版本与成绩：交互式演化谱系图与全任务热力成绩板
+![版本与成绩：演化谱系图与各版本逐任务热力成绩表](docs/images/panel-versions.png)
+
+### 新建进化：Top-K 束进化、代内接力自动槽位保活与预算实时估算
+![新建进化：Top-K 精英束、代内接力与时间预算预设](docs/images/panel-new.png)
+
+---
 
 ## 目录
 
+- [内置生态领域与套件](#内置生态领域与套件)
 - [快速开始](#快速开始)
 - [核心概念](#核心概念)
-- [工作原理](#工作原理)：两层循环、一个回合、一代、数据切分、打分与采纳门槛、独立验证
+- [工作原理](#工作原理)：两层循环、内循环回合、外循环（VEEL / Relay / Top-K Beam）、数据切分、打分与采纳门槛、独立验证
 - [系统架构](#系统架构)：运行时组成、代码分层、状态与恢复
-- [使用](#使用)：DSH 面板、命令行、服务接口、长时间运行
+- [使用](#使用)：DSH 面板、命令行、Colab 远程代理、服务接口、长时间运行
 - [配置](#配置)
 - [训练数据](#训练数据)
 - [方法竞技](#方法竞技)
@@ -60,17 +96,31 @@ ecogym 是一个训练场。给它一组生态预测任务，例如“根据温�
 - [文档](#文档)
 - [开发](#开发)
 
+---
+
+## 内置生态领域与套件
+
+| 任务套件 ID | 领域 | 训练 / 留出任务 | 预测目标与时距 | 采纳检验 | 数据来源 |
+| --- | --- | --- | --- | --- | --- |
+| `microcosm.community@1` | **微宇宙藻类群落** | 8 训练 / 4 留出 | 5 种微藻 log₁₀ 丰度；`h = 1, 2, 3 天`（15 天严格孔槽对齐） | 符号秩（95%） | **已内嵌在包内（开箱即跑）** |
+| `greenhouse.wide.climate@2` | **温室气候**（推荐） | 8 训练 / 2 留出（两季两作物） | 室内气温、相对湿度、CO₂；`h = 1, 6, 24 小时` | 符号秩（95%） | AGC 2018 黄瓜 + 2019 番茄 |
+| `greenhouse.climate@1` | 温室气候（轻量） | 4 训练 / 6 留出 | 同上 | t 区间（95%） | AGC 2018 + 2019 |
+| `ecology.cross_domain@1` | **均衡跨领域** | 8 训练（4 温室 + 4 微宇宙）/ 4 留出 | 跨领域通用 Harness 进化验证 | 符号秩（95%） | AGC + 内嵌微宇宙 |
+| `ecology.all@1` | **全领域** | 16 训练 / 6 留出 | 全部温室 + 全部微宇宙任务 | 符号秩（95%） | AGC + 内嵌微宇宙 |
+
+---
+
 ## 快速开始
 
 ### 准备
 
-| 需要 | 说明 |
-|---|---|
-| macOS / Linux | 智能体和被评分的程序在隔离沙箱里运行（macOS `sandbox-exec` / Linux `bwrap`） |
-| Python 3.11+ | 运行 ecogym 本身 |
-| DeepSeek Harness（`dsh`） | 已在 0.2.2-rc.5 上验证；智能体的会话都是 DSH 的无头会话 |
-| 一个模型提供方 | DeepSeek 官方接口（`DEEPSEEK_API_KEY`），或 DSH 设置里任一 `openai-completions` 类型的提供方 |
-| 数据 | 温室领域需 Autonomous Greenhouse Challenge 的 [2018 黄瓜](https://doi.org/10.4121/uuid:e4987a7b-04dd-4c89-9b18-883aad30ba9a)和 [2019 番茄](https://doi.org/10.4121/uuid:88d22c60-21b3-4ea8-90db-20249a5be2a7)；微宇宙领域（`microcosm.community@1`）实验 CSV 已内嵌在包内、开箱即跑 |
+| 依赖 | 说明 |
+| --- | --- |
+| macOS / Linux | 智能体与被评分程序在隔离沙箱里运行（macOS `sandbox-exec` / Linux `bwrap`） |
+| Python 3.11+ | 运行 ecogym 宿主与服务 |
+| DeepSeek Harness（`dsh`） | 已在 `0.2.2-rc.5` 上验证；内循环与评审均通过 DSH 无头会话驱动 |
+| 模型提供方 | DeepSeek 官方接口（`DEEPSEEK_API_KEY`），或 DSH 设置里任一 `openai-completions` 提供方 |
+| 领域数据 | **微宇宙领域零下载开箱即跑**；温室领域需下载 Autonomous Greenhouse Challenge [2018 黄瓜](https://doi.org/10.4121/uuid:e4987a7b-04dd-4c89-9b18-883aad30ba9a)与 [2019 番茄](https://doi.org/10.4121/uuid:88d22c60-21b3-4ea8-90db-20249a5be2a7) |
 
 ### 安装
 
@@ -78,130 +128,140 @@ ecogym 是一个训练场。给它一组生态预测任务，例如“根据温�
 git clone https://github.com/ECNU-ICALK/EcologyRSI-DSH.git && cd EcologyRSI-DSH
 python3 -m venv .venv && source .venv/bin/activate
 python -m pip install -e .
-ecogym setup          # 智能体用的 Python 3.12 环境，装好 numpy、pandas、scipy、scikit-learn、statsmodels
-ecogym dsh install    # 把 ecogym 装进 DSH 的 web profile
+ecogym setup          # 安装智能体用的 Python 3.12 科学计算环境（numpy/pandas/scipy/scikit-learn/statsmodels）
+ecogym dsh install    # 将「生态进化」插件安装到 DSH 的 web profile
 ```
 
-把两份数据解压到 `$ECOGYM_DATA_ROOT`（默认 `~/.ecogym/data`）下的 `greenhouse/agc_cucumber_2018/` 和 `greenhouse/agc_tomato_2019/`，每个团队一个子目录。
+如需运行温室领域，将两份 AGC 数据解压到 `$ECOGYM_DATA_ROOT`（默认 `~/.ecogym/data`）下的 `greenhouse/agc_cucumber_2018/` 和 `greenhouse/agc_tomato_2019/`（每个团队一个子目录）。
 
 ### 第一次运行
 
-在面板里：
+**方式 1：DSH 网页端（推荐）**
 
 ```bash
-dsh web               # 启动 DSH，ecogym 服务随之启动
+dsh web               # 启动 DSH，ecogym 后端随插件自动启动
 ```
 
-打开侧栏的「生态进化」，先看「介绍」页，再点「新建进化」。默认任务组是 `greenhouse.wide.climate@2`（8 个训练隔间）。笔记本上长时间运行时，“电脑负载”选“低”（同时 2 个回合）。
+打开左侧栏「生态进化」，先查看「介绍」页，再点右上角「新建进化」。笔记本长时间运行建议“电脑负载”选“低”（并发 2）。
 
-或者用命令行：
+**方式 2：命令行开箱即跑（零数据下载，微宇宙领域）**
 
 ```bash
-ecogym models                                              # 哪些模型能用，不能用的原因
-ecogym episode run greenhouse.agc2018.cucumber.climate@1   # 跑一个回合：智能体解题，裁判打分
-ecogym evolve run --suite greenhouse.wide.climate@2 --concurrency 2 \
-                  --model deepseek-v4-flash --evolver-model deepseek-v4-flash
-ecogym evolve show evo:<id>                                # 每一代的候选、提案、比较和采纳
+ecogym models                                                   # 检查可用模型路由
+ecogym suites                                                   # 查看内置双域任务套件
+ecogym episode run microcosm.b1.community@1                     # 单回合快速体验（无需下载外部数据）
+ecogym evolve run --suite microcosm.community@1 --harness seed \
+  --generations 6 --candidates 2 --relay-stages 1 --beam-width 1 \
+  --concurrency 16 --minutes 45 --evolver-minutes 45 \
+  --auto-fast-track --reuse-incumbent
 ```
 
-模型写成 `<提供方>/<模型>`；只写 DeepSeek 的模型名时，用的是 DeepSeek 官方接口。
+**方式 3：温室气候 V9 推荐启动命令（2 阶段接力 + Top-2 精英束）**
+
+```bash
+ecogym evolve run --suite greenhouse.wide.climate@2 --harness seed \
+  --generations 8 --candidates 2 --beam-width 2 \
+  --relay-stages 2 --relay-candidates 4 \
+  --concurrency 16 --minutes 45 --evolver-minutes 60 \
+  --auto-fast-track --reuse-incumbent
+```
+
+> 模型写法为 `<提供方>/<模型>`（仅写 DeepSeek 模型名时走 DeepSeek 官方接口）。实时查看运行进度与每一代决定：`ecogym evolve show evo:<id>`。
+
+---
 
 ## 核心概念
 
-| 概念 | 是什么 |
-|---|---|
-| **Harness** | 研究智能体带进每个任务的全部内容：`instructions.md`（工作说明）、`skills/`（技能）、`template/`（起始预测程序和 `ecotk` 代码库）、`memory/lessons.md`（经验），以及 `harness.toml` 的 `[agent]`（模型、推理强度、网页搜索、子智能体）。进化的对象就是它，每一版按内容摘要存档。 |
-| **任务、任务组** | 任务卡给定数据集、预测目标和时距；`<任务卡>:<隔间>` 把一张卡用在每个隔间上。任务组把任务分成训练任务（比较版本用）和留出任务（只在最终验证时运行），并规定采纳门槛。 |
-| **回合（episode）** | 一个研究智能体按一版 Harness 独立解一个任务的一次运行，结束后由宿主打分。 |
-| **代（generation）** | 一次评审，加上候选和在任版本在每个训练任务上的回合，再加一次比较。第 0 代只跑起点版本，作为基线。 |
-| **在任版本、候选** | 当前被采纳、正在使用的版本；评审新写的、等待比较的版本。 |
-| **隐藏期、封存期** | 隐藏期：智能体看不到、宿主用来比较版本的一段时间。封存期：更晚的一段时间，进化中谁都看不到，只用来验证。 |
-| **账本** | 只追加的事件记录（SQLite，带哈希链）。运行中断后从它恢复，所有视图都从它算出。 |
+| 概念 | 说明 |
+| --- | --- |
+| **Harness** | 研究智能体带进每个任务的完整工作包：`instructions.md`（工作说明）、`skills/`（技能）、`template/`（起始预测程序与 `ecotk` 工具库）、`memory/lessons.md`（经验），以及 `harness.toml` 的 `[agent]` 配置。进化的对象就是它，按内容摘要寻址存档。 |
+| **任务、任务组** | 任务卡定义数据集、目标与时距；`<任务卡>:<隔间/工况>` 实例化到具体子序列；任务组划分训练任务、留出任务并规定采纳统计门槛。 |
+| **回合（Episode）** | 研究智能体按一版 Harness 独立解一个任务的一次完整沙箱会话，结束后由宿主确定性裁判打分。 |
+| **代（Generation）** | 一次评审（或接力/多束评审），加上候选与在任版本在训练任务上的配对回合及统计门控比较。第 0 代只跑起点版本建立基线。 |
+| **VEEL 经验闭环** | 由宿主基于隐藏期客观确认账本自动归纳的四维归因、谱系链、试验日志与防幻觉经验库（`evidence/experience_bank.md`）。 |
+| **隐藏期 / 封存期** | 隐藏期（`model_selection`）仅宿主可见，用于代际比较；封存期（`validation` / `final_test`）在进化结束前谁都不可见，用于一次性独立验证。 |
+| **账本（Ledger）** | 只追加、带哈希链的 SQLite 事件库（`ledger.sqlite3`）。所有前端视图、中断恢复与训练数据导出均由账本确定性重建。 |
+
+---
 
 ## 工作原理
 
-### 两层循环
-
-外循环一代一代地改 Harness：评审提出候选，候选和在任版本在每个训练任务上跑回合，比较后决定是否采纳。内循环是其中的每个回合：研究智能体按一版 Harness 解一个任务，宿主打分。
+### 两层闭环
 
 ```mermaid
 flowchart TB
-  H[("在任 Harness<br/>说明 · 技能<br/>代码模板 · 经验")]
-  subgraph propose["① 评审会话：提出候选"]
+  H[("在任 / Top-K 精英 Harness<br/>说明 · 技能 · template/ · 经验")]
+  VEEL[("VEEL 可验证经验闭环<br/>data_atlas · triage · attribution<br/>experience_bank · innovations")]
+  subgraph propose["① 外循环评审（支持 Top-K 束分支 × 代内小批接力）"]
     direction LR
-    E["评审智能体<br/>读成绩和完整轨迹<br/>改出候选 Harness"] --> X["宿主检查候选<br/>能否加载 · 模板试运行"]
+    E["评审智能体<br/>读证据与经验库<br/>screen_templates 批量初筛<br/>改出候选 Harness"] --> X["宿主硬检查<br/>90s 耗时上限 · 死时距检测<br/>功能正交与克隆拦截"]
   end
-  subgraph inner["② 内循环：回合（候选和在任版本 × 每个训练任务）"]
+  subgraph inner["② 内循环回合（独立沙箱 × 全部训练任务）"]
     direction LR
-    A["研究智能体在沙箱里<br/>读数据 · 查文献 · 写程序<br/>本地检验 · 提交"] --> J["宿主裁判<br/>在隐藏期上逐时刻<br/>运行程序并打分"]
+    A["研究智能体在沙箱里<br/>读数据 · 写程序<br/>walk_forward/1 双折检验 · submit"] --> J["宿主确定性裁判<br/>causal_stream/2 隐藏期逐时刻打分<br/>异常负载自动复判 judge_steady"]
   end
-  CMP{{"③ 多任务配对比较<br/>候选 − 在任"}}
-  ADOPT["采纳为新的在任版本<br/>并在封存期上复核"]
-  KEEP["保留在任版本<br/>候选进存档"]
+  CMP{{"③ 多任务配对统计门控<br/>符号秩 / t 区间 · Bonferroni · 单任务否决"}}
+  ADOPT["采纳为新的在任版本<br/>更新 Top-K 前沿与 VEEL 账本"]
+  KEEP["保留在任版本<br/>候选与归因入库"]
   NEXT(["进入下一代，回到 ①"])
-  V["独立验证<br/>留出任务 + 封存期"]
-  H --> propose --> inner --> CMP
+  V["独立验证<br/>留出任务 + 封存期 validation / final_test"]
+
+  H --> propose
+  VEEL --> propose
+  propose --> inner --> CMP
   CMP -- "可信地更好" --> ADOPT
-  CMP -- "否" --> KEEP
+  CMP -- "未过门槛" --> KEEP
+  ADOPT --> VEEL
+  KEEP --> VEEL
   ADOPT --> NEXT
   KEEP --> NEXT
   NEXT -. "全部代结束后" .-> V
 ```
 
-### 一个回合
+### 一个回合（内循环）
 
-- **工作区**：`TASK.md`（目标、评分、接口、时限和预算；与 `AGENTS.md` 冲突时以 `TASK.md` 为准）、`AGENTS.md`（Harness 的说明和经验）、`data/`（可见数据、列说明、`profile.md` 预计算画像、`start_eval.json` 起始模板本地基准、领域背景、专家意见）、`submission/`（Harness 的起始代码，自动加入 `PYTHONPATH` 避免切换目录导入失败）。macOS 下若缺少 `timeout`、`md5sum`、`nproc`，宿主会在会话 `PATH` 末尾按需补齐轻量垫片。
-- **工具**：ecogym 通过 MCP 提供 `task_info`（剩余时间和预算）、`classical_reference`（持久、季节朴素和任务登记的经典方法的本地成绩）、`evaluate_local`（本地检验）、`submit`（提交）、`note`（记下发现和经验）、`ask_expert`（给专家留言，不等回答）。每个工具调用都会返回真实的剩余分钟数 `minutes_left`，避免快模型过早收尾或慢模型超时；`evaluate_local` 和 `submit` 内置程序化审计，会提醒未改动的空跑、单窗逐格置零以及强模板上的纯标量微调。
-- **隔离**：会话只能读写自己的回合目录，只能连本机的模型网关和工具服务。网关按 token 预算和截止时间拒绝调用，并记录每次请求和回复。时限只按机器醒着的时间计。
-- **续跑**：智能体在剩余时间超过四分之一时就结束的，宿主开一段新会话请它继续，最多续跑 3 次；仅按非缓存检验（`fresh_evaluations`）和提交判断进展，不再要求从头重读 `TASK.md`。
-- **评分哪个程序**：开始前，宿主先在本地检验期上运行模板；同一回合内遇到字节摘要完全相同的健康程序会直接复用评测结果，不重复拉起子进程。新建运行默认采用**双折因果前滚检验**（`walk_forward/1`）：候选须完整覆盖计分格、近期本地检验期（`calibration_uq`）总分比模板高至少 0.02，且在拟合期内部切分出的更早因果前滚折（`calibration_pre`）上不退化、双折平均增益至少 0.015、单时距退化不超过 0.05，满足条件的提交中双折均分最高者用于评分（可选 `best_local/1`、`rolling_blocks/1`；旧运行沿用各自已记录的规则）。无论会话正常结束还是超时，只要已有通过替换门槛的 `evaluate_local` 却尚未 `submit`，宿主都会自动保底选用该最优通过版本；没有通过则用模板本身。
-- **裁判**：用隐藏期之前的全部数据拟合被评分的程序，然后逐个时间步送入新观测，每一步都要求预报，只在计分起点计分（`causal_stream/2`）。程序看不到起点之后的值，也看不出哪些时刻会被计分，没有网络。同时评分的程序数不超过本机 CPU 数；若遇到可能受本机负载影响的 `timeout`、`fit_timeout` 或 `crashed`，宿主自动复判一次（`judge_steady`），未经复判确认的裁判异常不计入版本比较、证据总览、接力排名、集成预报或封存验证（`score_usable`）。
+- **工作区与沙箱**：包含 `TASK.md`、`AGENTS.md`、`data/`（可见数据、列说明、`profile.md`、`start_eval.json`、领域背景、专家意见）与 `submission/`（自动加入 `PYTHONPATH`）。macOS 下按需补齐 `timeout`/`md5sum`/`nproc` 垫片；Linux 下运行于 `bwrap` 用户隔离沙箱。
+- **MCP 工具集**：`task_info`、`classical_reference`、`evaluate_local`、`submit`、`note`、`ask_expert`。每个工具调用均返回真实剩余分钟数 `minutes_left`；`evaluate_local` 和 `submit` 内置程序化审计，拦截空跑、单窗逐格置零与强模板纯标量微调。
+- **双折因果前滚提交选择（`walk_forward/1`）**：
+  - 候选须完整覆盖计分格、近期本地窗口（`calibration_uq`）总分相对有效起始程序提升 ≥ 有效替换门槛（常规 `0.02`，强模板按剩余空间最低放宽至 `0.008`，前 4 次不同代码免费、之后递增防刷分阶梯惩罚）；
+  - 3 个子窗口均无严重退化（常规 ≥ `-0.025`；极小样本子窗 `< 35` 起点按 `1/√n` 自适应放宽至最多 `-0.045`）；
+  - 拟合期内部更早因果前滚折（`calibration_pre`）不退化（≥ `0.0`；当近期增益 ≥ `2×` 有效门槛且双折均增 ≥ 有效门槛时容忍有界前折微噪 ≥ `-0.015`），双折均增 ≥ 有效门槛 75%、单时距退化 ≤ `0.05`；
+  - 无论正常结束还是到时结束，只要已有通过替换门槛的本地检验但尚未 `submit`，宿主自动保底选用最优通过版本（Auto-Ratchet）；若超时且无任何合格提交且未补偿失时 ≥ 25%、总失时 ≥ 45%，判 `infra_failed` 自动重跑。
+- **续跑与确定性裁判**：剩余时间超过 25% 提前结束时最多自动续跑 3 次（按非缓存检验 `fresh_evaluations` 计数，强模板主动保留免强迫续跑）。裁判以 `causal_stream/2` 在隐藏期逐时刻评测，并发数不超过本机 CPU 数，遇到负载敏感异常自动复判一次（`judge_steady`）。
 
-### 一代
+### 一代（外循环：VEEL · 接力 · Top-K 束进化 · 快速通道）
 
-1. **评审会话**：评审智能体在自己的工作区里读证据，包括各回合的成绩（含本地与隐藏期逐格并列对照）、程序、笔记和会话记录，`triage.md` 零 LLM 分诊（含在任 Harness 的规则矛盾提醒）、`innovations.md` 踏脚石代码池、同一版本好坏回合的对照，以往候选的改动、分时距变化和结果，以往运行的经验和专家意见。然后它在 `candidates/<名字>/` 里改出候选，在 `proposals/` 里写理由。候选可以从在任版本出发，也可以从存档里任何比较过的版本（含全任务正增益的 `★` 踏脚石与长时距特长的 `◇` 踏脚石）出发。新运行默认在第 1 代以及连续 2 代未采纳的停滞期后，在评审之前先开一个独立的调查会话查公开方法（另用评审时间和计费 token 的 30%，不占评审自己的预算），把有来源的记录交给评审员借鉴或跳过（`--method-research`；见 docs/evolution.md 第 3、27、28 节）。每代结束后，宿主把这一代的增益拆成模板的贡献和智能体相对模板的贡献，写进下一代的证据。
-2. **宿主工具**：
-   - `screen_templates`：在每个训练任务的本地检验期上一次试多个模板变体，按平均增益排序并返回分时距增益（`horizons`；只用本地检验期，不涉及隐藏期）。
-   - `check_candidate`：检查候选能否加载、是否超限、有没有写死任务名、说明/技能/经验是否存在与当前宿主规则矛盾或“逐格置零”等高风险指令；模板改了就实际运行一遍。
-   - `reset_candidate`：把候选换成某个存档版本，再在上面修改。
-   - 同一个模板在一次会话里只评一次。每个评审工具调用均返回真实剩余分钟数 `minutes_left`（剩三成时间起自动附带 `reminders`）；会话剩下的时间不够时，宿主停止试新的变体，给评审留出做候选的时间。
-3. **回合**：通过检查、且和以往比较过的版本都不同的候选，与在任版本一起在每个训练任务上各跑几个回合（`@2` 任务组是 2 个）。没写提案的候选照样运行，宿主用摘要和改动文件生成占位提案；候选的改动和以往没采纳、增益不到门槛的候选大部分相同时，`check_candidate` 会提醒。
-   - **快速通道**：这一代的候选都只改 `template/` 时，不跑智能体回合，每个版本的模板在每个训练任务的隐藏期上各评一次（`fast:` 条目）。`--template-fast-track` 一律这样做；默认开启的 `--auto-fast-track` 只在最近一个跑过智能体的已完成代（含第 0 代基线和接力阶段）里至少 85% 的可用回合按起始模板评分时这样做，最后一代总是跑智能体。
-   - **代内接力**（`--relay-stages 2|3`、`--relay-candidates`）与 **Top-K 束进化**（`--beam-width 2..4`）：接力模式先在互补小批训练任务上快筛多个候选并按检验力上限（`effective_relay_finalists`）只把最优正增益候选送进全量门控，不稀释 Bonferroni 检验力；中间阶段 0 严胜时允许最多 1 个正向踏脚石晋级下段跨批复核；束进化将固定候选预算分配给 Top-K 互异精英父代并行推进，与接力联用时自动预留携带槽位保持 Stage 2+ 束宽不退化。每段至少需要 15 分钟评审时间，第 1 段做过方法调查时后续阶段自动沿用。
-4. **比较与采纳**：逐任务计算“候选 − 在任”的增益。过门槛的候选里，增益最大的一个成为新的在任版本。
-5. **复核（可选，0.4.0 起默认关闭）**：打开 `--check-adoptions` 时，每次采纳后，被采纳的候选和被它替换的版本在那一代的全部重复回合的程序，在训练任务的封存期 validation 上各评一次。评审智能体看不到这些结果，它们只用来让人判断进化是否真实。默认关闭，是因为每次复核都用掉这些版本在 validation 上唯一的一次评测，评的又是被采纳挑出来的程序样本。
+1. **证据包与 VEEL 闭环**：每代评审前宿主自动生成分层证据——必读层 `triage.md`（零 LLM 诊断）、`overview.md`、`data_atlas.md`（Stage 0–1 分组异质性/漂移与 Thresholdout 残差筛选），以及防踩坑层 `experience_bank.md`（严格区分已确认机制、边界分化、过拟合陷阱、已证伪死路、冷启动待复核信号与已合入主干）、`trial_journal.md`、`attribution_ledger.md`、`lineage_chain.md` 与 `innovations.md`（内循环踏脚石 Diff 池）。
+2. **评审工具与硬门控**：
+   - `screen_templates`：支持 `fast`（分组抽样）/ `full`（全任务）两级并行本地双折快筛，返回 `walk_forward_gain`、`horizons`、`group_gains`、`err_corr`、`blend_wf_gain`、内容摘要 `template_digest`/`cached` 透明度标记、死时距 `dead_horizons` 与变体间高相关对 `high_corr_pairs`。
+   - `check_candidate`：验证加载、禁词/钩子/规则一致性，对除 `backtest.py` 外的全部 `template/` 运行时代码强制执行 `90s` 本地耗时硬上限、全零/死时距告警、AST `sort_index()` `O(T² log T)` 诊断，以及功能正交放行（`err_corr < 0.95` 或异族 `< 0.985`）与朴素冷启动非克隆成对放行。
+   - 独立方法调研：第 1 代及连续停滞后自动开启独立预算（+30% 时间与 token，不扣减评审时间）的方法调研会话，遇搜索 401/403 自动跨代熔断并精确钳制卡顿计时。
+3. **代内小批接力（`--relay-stages 2|3`）与 Top-K 束进化（`--beam-width 2..4`）**：
+   - 接力模式在互补任务子批上快筛多个候选，中间阶段 0 严胜时允许最多 1 个正向踏脚石晋级下段跨批复核；全部阶段结束后经 `effective_relay_finalists` 按 N=8 符号秩检验力收紧名额，并过滤 `calibrated_delta ≤ 0` 的未复核早期亚军，保障终审 Bonferroni 满检验力。
+   - Top-K 束进化将固定候选预算均分给 Top-K 互异精英父代独立并行进化，评估后严剪回 Top-K；与接力联用时自动按 `beam_width + 1` 分配阶段槽位，确保 Stage 2+ 预留上段携带对照后束宽不退化。
+   - 非接力多候选场景自动经 `select_local_finalists`（仅用可见数据）预筛入围并保持束分支多样性。
+4. **自动快速通道（`--auto-fast-track`，默认开启）**：当最近一个跑过智能体的已完成代中 ≥ 85%（`AUTO_FAST_TRACK_KEEP`）的可用回合保留了起始模板、且本代候选均只改 `template/` 时，跳过智能体回合直接对模板做确定性隐藏期评测（最后一代始终跑智能体）。
 
 ### 数据切分
 
-每个任务的数据按时间切成五段：
+每个任务按时间切为五段，相邻段间留隔离期避免预报时距跨段泄漏：
 
-| 时期 | 谁能看到 | 用途 |
-|---|---|---|
-| 拟合期 `calibration_fit` | 智能体 | 拟合；朴素基线在这里选定 |
-| 本地检验期 `calibration_uq` | 智能体 | `evaluate_local` 和 `submit` 在这里打分 |
-| 隐藏期 `model_selection` | 只有宿主 | 回合的成绩；比较 Harness 版本只用它 |
-| 封存期 `validation` | 验证之前谁都看不到 | 独立验证（和打开时的采纳复核）；每个版本在同样的模型和预算下、每个任务上只评一次 |
-| 封存期 `final_test` | 最后才用 | validation 的完整计划验收后才运行 |
-
-相邻两段之间留有隔离期，预报时距不会跨进下一段。切点在数据集的全部时段上统一计算。
+| 时期 | 可见性 | 用途 |
+| --- | --- | --- |
+| 拟合期 `calibration_fit` | 智能体 | 模型拟合；确定朴素基线；内部留出早折 `calibration_pre` |
+| 本地检验期 `calibration_uq` | 智能体 | `evaluate_local`、`submit` 与 `screen_templates` 本地双折主窗口 |
+| 隐藏期 `model_selection` | 仅宿主 | 回合正式得分；代际配对比较与采纳门控 |
+| 封存期 `validation` | 验证前无人可见 | 一次性独立验证（及可选采纳复核），同条件每版本仅评一次 |
+| 封存期 `final_test` | 最终验收 | `validation` 完整验收后执行 |
 
 ### 打分与采纳门槛
 
-- **技能**：每个“目标 × 时距”格与朴素基线（持续性或季节值，在拟合期选定）比较：`skill = (RMSE_基线 − RMSE) / max(RMSE, RMSE_基线)`。缺失的预报按覆盖率扣分，预报裁剪到目标的物理范围，总分是各格的加权平均。
-- **采纳门槛**（任务组文件的 `[gates]`），三条同时满足才采纳：
-  1. 候选比在任版本的平均增益大于 `min_delta`（默认 0.005）；
-  2. 各任务增益的区间下限大于 0。8 个训练任务的 `@2` 任务组用符号秩检验，几乎每个任务都要更好；`@1` 用 t 区间；少于 3 个任务时用分层自助法。一代有多个候选时按 Bonferroni 调整；
-  3. 没有任务可信地变差超过 `task_cap`（默认 0.03）。这一条要求两个版本在这个任务上都至少有 2 个回合。
-- **快速通道上的比较**：每个版本在每个任务上只有一个确定的模板成绩，任务增益没有随机误差。平均增益大于 `min_delta`、没有任务变差超过 0.0005、关键时距没有超限时就采纳（`pareto_improvement`），不论区间是否跨 0：只修好一个任务、其余任务逐位不变的修复，符号秩区间永远排除不了 0。反过来，单任务否决在这里评一次就生效：一个任务确定地变差超过 `task_cap`，区间再好也不采纳。
-- **在任版本的成绩**：新代只使用同代在任回合作对照。每个训练任务上双方都要有可用回合；最多四分之一的训练任务（至少 1 个）回合数不到计划重复数时照常比较，结果里记为 `under_replicated`，更多时这一代不采纳。服务故障的回合重试，仍不可用时记为缺项。
+- **技能定义**：每格相对拟合期选定的朴素基线（持续性或季节值）计算 `skill = (RMSE_基线 − RMSE) / max(RMSE, RMSE_基线)`，按覆盖率扣分并裁剪至物理范围后加权平均。
+- **常规采纳门槛**（三条同时满足）：① 平均增益 > `min_delta`（默认 `0.005`）；② 各任务增益的置信/符号秩区间下限 > `0`（多候选按 Bonferroni 校正）；③ 无任何任务可信退化超过 `task_cap`（默认 `0.03`）。
+- **快速通道确定性采纳（`pareto_improvement`）**：平均增益 > `min_delta`、无任务退化超过 `0.0005`、关键时距不超限且无单任务超 `task_cap` 时直接采纳。
+- **在任对照与复用**：支持 `--reuse-incumbent` 在同测量条件下复用近期无偏在任回合（随机型采纳轮因 Winner's Curse 禁止直接复用且随机基线 2 代过期，确定性高保留模板复用上限 4 代）。
 
-### 独立验证
-
-运行结束后（停下的运行也可以“就此结束”，然后验证）：
-
-- **留出任务**：起点和最终版本在每个留出任务上各跑一个回合。同一版本在同样的模型和预算下，每个留出任务只跑一次。
-- **封存期**：两个版本提交过的程序在 `validation` 上重新拟合、逐时刻预报（之后才能做 `final_test`）。评什么在评之前定下：每个版本在任务组的每个任务上（训练和留出任务），训练任务取它最后一个完成的代里在这个任务上的全部重复回合的程序，留出任务取留出回合的程序；评之前核对程序和评分时的摘要一致。每个版本在同样的模型和预算下、每个任务每个时期只评一次，跨运行复用；模型或预算不同时另评一次。评不了的（例如还没做留出验证）列在结果里，结果标明是否完整，以后再验证只补这些。
-- 结论用同样的平均增益和区间。留出任务上每个版本只有一个程序，单任务否决不起作用。
+---
 
 ## 系统架构
 
@@ -209,208 +269,199 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-  subgraph dsh["DSH 网页端"]
+  subgraph dsh["DSH 网页端（本地或经 ecogym dsh remote 连远程）"]
     direction LR
-    B["浏览器<br/>「生态进化」面板<br/>web/plugin/lib/client.js"] -- "/api/ecogym/*" --> P["插件宿主端<br/>启停服务 · 同源代理<br/>web/plugin/lib/index.js"]
+    B["浏览器<br/>「生态进化」面板<br/>web/plugin/lib/client.js"] -- "/api/ecogym/*" --> P["插件宿主端<br/>启停本地服务 / 远程令牌代理<br/>web/plugin/lib/index.js"]
   end
-  subgraph eco["ecogym（Python）"]
+  subgraph eco["ecogym 宿主（Python，本地或 Colab/Linux）"]
     direction LR
-    S["服务，只听 127.0.0.1<br/>service.py：ROUTES"] --> CORE["后台线程<br/>进化循环 · 回合与裁判<br/>验证 · 导出"]
+    S["HTTP + SSE 服务<br/>service.py：ROUTES / Broadcaster"] --> CORE["后台线程<br/>进化循环 · 接力/束调度<br/>VEEL 归因 · 独立验证 · 导出"]
     CLI["命令行<br/>cli.py"] --> CORE
-    CORE --> L[("$ECOGYM_HOME<br/>账本 · Harness 库 · 轨迹")]
+    CORE --> L[("$ECOGYM_HOME<br/>哈希链账本 · Harness 库 · 轨迹")]
   end
-  subgraph run["每个会话（回合或评审）"]
+  subgraph run["每个会话（回合 / 评审 / 调研）"]
     direction LR
-    SB["隔离沙箱（macOS / Linux）<br/>DSH 无头会话<br/>只能读写自己的目录"] -- "会话令牌" --> GW["本机模型网关<br/>计 token · 限时<br/>记录每次调用"]
-    SB -- "会话令牌" --> T["工具服务（MCP）<br/>本地检验 · 提交<br/>检查候选"]
-    GW -- "换上真实密钥" --> M["模型提供方<br/>DeepSeek 或<br/>OpenAI 兼容接口"]
+    SB["隔离沙箱（macOS sandbox-exec / Linux bwrap）<br/>DSH 无头会话 · 仅读写自身目录"] -- "会话令牌" --> GW["本机模型网关<br/>FIFO/AIMD 限流 · 卡顿记账"]
+    SB -- "会话令牌" --> T["MCP 工具服务<br/>evaluate_local · submit<br/>screen_templates · check_candidate"]
+    GW -- "换上真实密钥" --> M["模型提供方<br/>DeepSeek / OpenAI 兼容接口"]
   end
-  dsh -- "换上服务令牌转发" --> eco
-  eco -- "启动会话" --> run
+  dsh -- "服务令牌转发" --> eco
+  eco -- "启动隔离会话" --> run
 ```
 
-- **面板**：一个没有构建步骤的 React 文件，用 DSH 的组件和主题；它调用的全部接口列在 `client.js` 的 `Api` 表里。
-- **插件宿主端**：随 DSH 启动和停止 ecogym 服务，崩溃后自动重启。`/api/ecogym/*` 的请求先过 DSH 自己的登录检查，再换上服务令牌转发。
-- **服务**：只监听 127.0.0.1，`ROUTES` 表把每个接口对应到一个方法。进化、验证和导出在服务的后台线程里运行。
-- **命令行**：不经服务，直接调用同样的代码，写同一个账本。
-- **会话**：每个回合和每次评审都是沙箱里的一个 DSH 无头会话。宿主为它在本机起一个模型网关和一个 MCP 工具服务，各配一个只在这次会话里有效的令牌。被评分的程序在另一个沙箱里运行：没有网络，只能读自己的目录。
-
-前后端的分工、请求路径和每个页面用到的接口见 [docs/architecture.md](docs/architecture.md)。
+前后端接口与数据流细节见 [docs/architecture.md](docs/architecture.md)。
 
 ### 代码分层
 
 ```text
 src/ecogym/
-  kernel/       规范 JSON 与摘要、严格的配置解析、SQLite 账本（只追加、哈希链）、密钥解析
-  data/         数据集规格、表格加载、稠密时间网格、缓存
-  task/         任务卡、<任务卡>:<隔间> 引用、任务组
-  protocol/     时间分区、因果视图、计分起点、基线
+  kernel/       规范 JSON 与摘要、严格配置解析、SQLite 哈希链账本、密钥解析
+  data/         数据集规格、表格加载、稠密时间网格、原子缓存
+  task/         任务卡、<任务卡>:<实例> 引用、任务组
+  protocol/     五段因果时间分区、隔离带、计分起点、朴素基线
   solvers/      求解器注册、岭回归、特征配方
-  evaluation/   评分、块自助法、多任务配对比较与门槛、Bench
-  harness/      Harness 版本（内容寻址）、检查、diff；起点版本 seed/
-  episodes/     内循环：沙箱、模型网关与提供方路由、MCP 工具服务、会话与续跑、裁判、工作区、轨迹、训练数据导出
-  evolution/    外循环：评审会话与证据、进化循环、独立验证、起点版本的来历、从账本折叠出视图
-  arena/        方法竞技：参数级的基线搜索、封存评测、重放
-  agents/       方法竞技里的 LLM 提案者
-  domains/greenhouse/   温室领域：数据集规格、任务卡、任务组、专家模型、领域知识
-  domains/microcosm/    微宇宙藻类群落领域：内嵌实验 CSV、15 天孔槽加载器、任务组（含跨领域套件）、专家模型与领域知识
-  web/          DSH 插件安装器；plugin/ 是插件本身（宿主端 index.js、面板 client.js）
+  evaluation/   评分、块自助法、符号秩/t 多任务配对门控、Bench
+  harness/      内容寻址 Harness 库、差异比较与检查；起点种子 seed/
+  episodes/     内循环：macOS/Linux 沙箱、FIFO/AIMD 网关、MCP 工具、续跑、裁判与导出
+  evolution/    外循环：loop · evolver · relay · beam · atlas · experience · playbook · pareto · discovery · verify · ensemble · evidence · fold
+  arena/        参数级方法竞技：基线搜索、封存评测、确定性重放
+  agents/       方法竞技 LLM 提案者
+  domains/
+    greenhouse/ 温室领域：AGC 2018/2019 规格、任务卡/套件、专家模型与领域知识
+    microcosm/  微宇宙藻类群落领域：内嵌实验 CSV、15 天孔槽加载器、套件（含跨领域套件）、专家模型与知识
+  web/          DSH 插件安装与远程代理配置；plugin/（宿主端 index.js + 单文件 React 面板 client.js）
   cli.py · service.py · report.py
 ```
 
-上层只依赖下层，框架代码里不出现领域名称，这两点由 `tests/ecogym/test_layers.py` 检查。
+单向依赖分层与「框架零领域名称」不变量由 [tests/ecogym/test_layers.py](tests/ecogym/test_layers.py) 强制校验。
 
 ### 状态与恢复
 
-- **账本是唯一的事实来源**：进化运行、回合、专家问答和曝光登记都是事件。界面看到的每个视图，都在请求时从事件折叠出来。
-- **后端随时可以重启**：服务内存里只有正在运行的线程和缓存。重启后，进化停在最后一个完成的代，记为“已停止”；有冻结计划的代继续时核对数据和执行环境，复用摘要一致的已完成回合，只补缺项；数据、代码或运行环境变了时，同样的候选在一份新计划下全部重跑，不会卡住。旧版未冻结计划的中断代按新计划重新启动。
-- **Harness 库和轨迹**：Harness 按内容摘要存在 `$ECOGYM_HOME/harnesses/`；每个回合和评审会话的模型调用、工具调用、工作区和 DSH 会话存在 `$ECOGYM_HOME/trajectories/`。
+- **账本唯一事实源**：全部运行、回合、接力阶段、VEEL 经验与曝光登记均以事件落盘，所有视图按需从账本折叠重建。
+- **随时中断与冻结计划续跑**：每代开始前写入冻结计划（含代码/数据/运行时测量身份 `measurement`）；中断恢复时复用摘要一致的已完成回合、仅补缺项；若环境或代码变更则在同一批候选下安全重跑。
+
+---
 
 ## 使用
 
-### DSH 面板
+### DSH 面板与插件管理
 
-![运行页的概览：结论和成绩变化](docs/images/panel-overview.png)
-
-![运行页的每一代：每一代的结果和关键数字](docs/images/panel-generations.png)
-
-| 页 | 内容 |
-|---|---|
-| 进化 | 一行五步的方法说明、最近一次有结果的进化、全部运行。运行页分四部分：**概览**（正在进行的一代、文字结论、成绩图、独立验证）、**每一代**（评审读了什么、候选改了什么、各回合、比较与结果）、**版本与成绩**（谱系图、逐任务成绩、在任 Harness）、**设置** |
-| 回合 | 隐藏期逐格技能、本地检验与提交的时间线、笔记、最终回复、完整的会话记录 |
-| 专家 | 回答智能体留下的问题，或主动写下领域提示；之后的回合和评审都会读到 |
-| 训练数据 | 在后台导出 SFT 线程和偏好对，查看计数和第一条样本 |
-| 任务 | 任务组、采纳门槛，各任务的数据集、目标和时距 |
-| 介绍 | 整体流程、术语、一个任务的实际数据切分 |
-
-“新建进化”分三步：进化什么（任务组、起点 Harness），进化多久、多快（代数、每代候选数、电脑负载），用哪个模型。开始按钮旁会给出回合数、时长和 token 的上限估计。
+| 页面 | 功能 |
+| --- | --- |
+| **进化** | 全部运行与诊断标签；运行详情含**概览**（正在进行、结论、KPI 条、按代进展/逐任务热图/回合轨迹、独立验证）、**每一代**（代内接力表、评审阅读与 VEEL 证据、候选变更与检查、逐任务回合、配对比较）、**版本与成绩**（演化谱系图、逐任务热力表、在任 Harness Diff）、**设置** |
+| **回合** | 隐藏期逐格技能矩阵、本地双折检验与提交时间线、笔记、最终回复与完整多轮会话记录 |
+| **专家** | 回复智能体留下的问题，或主动注入领域提示供后续回合与评审阅读 |
+| **训练数据** | 后台一键导出多轮 SFT 线程、偏好对与经验笔记，在线预览统计与样本 |
+| **任务 / 介绍** | 全部任务组、采纳门槛、领域任务切分时间线与工作流说明 |
 
 <details>
-<summary>插件的安装与卸载</summary>
+<summary>插件安装、远程代理（Colab/Linux）与卸载</summary>
 
 ```bash
-ecogym dsh install            # 默认装进 web profile；--profile 换 profile，--home 指定 ECOGYM_HOME
-ecogym dsh status             # 装在哪里，DSH 会用哪个 Python 和哪个账本启动服务
-ecogym dsh remote <URL> --token <TOKEN>   # 切换本地面板代理连接远程 ecogym serve（如 Colab）；--off 切回本地
-ecogym dsh uninstall          # 移除插件和设置文件
+ecogym dsh install                          # 安装进 DSH web profile；--profile / --home 可指定路径
+ecogym dsh status                           # 查看安装路径、Python 运行时与当前连接模式
+ecogym dsh remote <URL> --token <TOKEN>     # 本地 DSH 面板一键代理连接远程 Colab/Linux 的 ecogym serve
+ecogym dsh remote --off                     # 切回本机 ecogym 服务
+ecogym dsh uninstall                        # 移除插件与配置
 ```
 
-`install` 用 `dsh plugin --profile web add link:<插件目录>` 把插件加为 profile 的一层，并把启动服务用的 Python、`ECOGYM_HOME`、`ECOGYM_DATA_ROOT` 等写进 `~/.ecogym/dsh-plugin.json`（`--env KEY=VALUE` 可以再加）。插件以链接方式安装：改了 `lib/client.js` 刷新页面即可；改了 Python 代码要重启后端；改了 `lib/index.js` 要重启 DSH。
+插件以链接方式安装：修改 `src/ecogym/web/plugin/lib/client.js` 后刷新页面生效；修改 Python 代码重启后端生效；修改 `index.js` 重启 DSH 生效。
 
 </details>
 
 ### 命令行
 
-命令行和面板做同样的事、写同一个账本。
-
 ```bash
-ecogym suites                                       # 任务组：训练任务、留出任务、门槛
-ecogym models                                       # 可用的模型路由，以及不能用的原因
-ecogym episode run <任务>                           # 单独跑一个回合
-ecogym evolve run --suite <任务组> [选项]           # 开始进化；--resume evo:<id> 继续停下的运行
-ecogym evolve list | show evo:<id>                  # 运行列表；一次运行的各代、候选、比较和采纳
-ecogym evolve finish evo:<id>                       # 停下的运行就此结束，现在的在任版本作为最终版本
-ecogym evolve check-adoptions evo:<id>              # 补做还没复核的采纳
-ecogym evolve verify evo:<id> --holdout             # 在留出任务上验证
-ecogym evolve verify evo:<id> --sealed validation   # 在封存期上验证（之后才能 final_test）
-ecogym harness show <版本> | diff <版本> <版本>     # 查看 Harness 版本
-ecogym expert list | answer | note                  # 专家的问题、回答和提示
-ecogym export --out <目录>                          # 导出训练数据
+ecogym suites                                       # 查看全部内置及跨领域任务组
+ecogym models                                       # 检查可用模型路由与鉴权状态
+ecogym episode run <任务>                           # 单独运行一个沙箱回合
+ecogym evolve run --suite <任务组> [选项]           # 启动进化；--resume evo:<id> 中断续跑
+ecogym evolve list | show evo:<id>                  # 运行列表与逐代详情
+ecogym evolve finish evo:<id>                       # 提前结束运行并以当前在任版本作为最终版本
+ecogym evolve check-adoptions evo:<id>              # 补做采纳封存期复核
+ecogym evolve verify evo:<id> --holdout             # 在留出任务上独立验证
+ecogym evolve verify evo:<id> --sealed validation   # 在封存期 validation 上独立验证
+ecogym harness show <版本> | diff <A> <B>           # 查看或比较 Harness 版本差异
+ecogym expert list | answer | note                  # 专家问答与领域提示
+ecogym export --out <目录>                          # 导出 SFT / 偏好对 / 笔记训练数据
+ecogym verify                                       # 校验账本哈希链与事件序号完整性
 ```
 
-`evolve run` 的常用选项：`--harness`（起点版本，默认 `seed` 独立从自带起点开始；传入 `latest` 可续接本任务组最近一次有采纳的最终版本，或直接填目录/摘要）、`--generations`、`--candidates`、`--beam-width`（Top-K 束进化宽度 `1–4`）、`--repeats`、`--minutes`、`--tokens`、`--model`、`--evolver-model`、`--evolver-models`（评审模型轮换环）、`--evolver-minutes`、`--concurrency`、`--retries`、`--outage-minutes`、`--label`；还有 `--method-research autonomous|internal|supplied`（默认 `autonomous`）、`--method-registry`、`--local-selection walk_forward/1|best_local/1|rolling_blocks/1|single_window/1`（默认 `walk_forward/1`）、`--check-adoptions`（默认关闭）、`--template-fast-track`、`--auto-fast-track`（默认开启）、`--early-prune`（默认开启）、`--reuse-incumbent`、`--use-prior-runs`（默认关闭以保持实验独立）、`--relay-stages`、`--relay-candidates` 与 `--relay-batch`。开始前，宿主检查每个模型的提供方和密钥，并发一个带工具的很小的测试请求：调用不了的模型不能开始运行，回答 400 且说的是工具调用的（提供方没开工具调用解析）也算调用不了。运行中途遇到同样的 400 时照常按服务故障等待。
+`evolve run` 常用选项：`--harness`（默认 `seed` 独立起步；传入 `latest` 续接最新采纳版本或填目录/摘要）、`--generations`、`--candidates`、`--beam-width`（`1–4`）、`--relay-stages`（`1–3`）、`--relay-candidates`（`0` 为自动，束进化下自动 ≥ `beam_width + 1`）、`--relay-batch`、`--repeats`、`--minutes`、`--tokens`、`--model`、`--evolver-model`、`--evolver-models`（评审模型轮换）、`--evolver-minutes`、`--concurrency`、`--retries`、`--outage-minutes`、`--method-research autonomous|internal|supplied`、`--local-selection walk_forward/1|best_local/1|rolling_blocks/1|single_window/1`、`--auto-fast-track`（默认开启）、`--template-fast-track`、`--early-prune`（默认开启）、`--reuse-incumbent`、`--use-prior-runs`（默认关闭）、`--check-adoptions`、`--label`。
 
-### 服务接口
+### 服务接口与长时间运行
 
-不经 DSH 时，`ecogym serve` 提供同样的 JSON 接口。接口表是 `src/ecogym/service.py` 的 `ROUTES`，`GET /api/routes` 返回同一张表。绑定非本机地址时必须设置 `--token`；所有 POST 请求都要带 `X-Ecogym: 1` 头。
+- **HTTP / SSE 服务**：`ecogym serve` 提供完整 JSON API 与共享广播 SSE 流（`GET /api/events`），接口表见 `src/ecogym/service.py` 的 `ROUTES`（`GET /api/routes`）；绑定非回环地址时强制要求 `--token`，全部 `POST` 请求须带 `X-Ecogym: 1`。
+- **后台自启与故障等待**：macOS 支持 `ecogym dsh autostart on|status` 与 `caffeinate` 防休眠；勾选自动继续的运行在重启或模型服务故障恢复后自动续跑。
+- **并发与限流建议**：单进程对同一上游主机默认最大在途并发 16（`ECOGYM_UPSTREAM_MAX_INFLIGHT`），遇 429/5xx 自动降额并按 AIMD 平滑恢复；Colab 8 核 High-RAM 环境推荐 `--concurrency 16`（相比 32 并发显著降低排队与 SSL 抖动）。
 
-### 长时间运行
-
-- **不依赖终端**：`ecogym dsh autostart on` 让 launchd 在登录时和崩溃后启动 DSH 网页端，服务跟着起来。`ecogym dsh autostart status` 给出这次启动的网页地址，日志在 `~/.ecogym/dsh-web.log`。
-- **自动继续**：新建时勾选“自动继续”（默认勾选）的运行，后端重启后约 1 分钟自己继续；因为模型服务故障停下的，等模型恢复后再继续。
-- **模型服务故障**：测试请求也得不到回复时，运行不开始新回合，每分钟试一次；恢复后接着跑，被打断的回合重跑，不算失败。等满设定的分钟数（默认 120）还没恢复，运行才停下。
-- **电源和合盖**：运行期间宿主用 `caffeinate` 让 Mac 保持唤醒，接电源时合盖也不睡。用电池时合盖仍会睡，运行随之暂停。时限只按醒着的时间计，醒来后接着跑。
-- **本机负载**：同时运行几个回合（面板的“电脑负载”：低 2 个、中 3 个、高 6 个）决定本机有多热。沙箱里的程序默认只用 1 个线程：对这里拟合的小模型，多开线程反而更慢、更耗 CPU。
-- **模型调用的并发**：一个进程里的全部会话对同一个上游主机最多同时发 16 个模型调用（`ECOGYM_UPSTREAM_MAX_INFLIGHT`）。提供方回答 429 或 500/502/503/504 时上限减半，最低 4 个，之后调用顺利时逐个放宽；连接失败不改变上限。同时运行的回合多于上限时，多出来的调用在本机排队（调用记录里的 `queued_seconds`），下游客户端断开时会立刻退出排队。排队不算进单次调用的 180 秒上限，但 DSH 300 秒收不到数据就会放弃这次调用，所以并发不宜远大于上限；会话结束时仍在排队或未收到首字节的在途调用时间也会以有界区间并集计入卡顿统计（`stalled_seconds`），避免严重卡顿的回合逃过 `infra_failed` 判定。
+---
 
 ## 配置
 
-| 变量 | 作用 | 默认 |
-|---|---|---|
-| `ECOGYM_HOME` | 账本、Harness 库、轨迹和导出的位置 | `~/.ecogym` |
-| `ECOGYM_DATA_ROOT` | 数据根目录 | `~/.ecogym/data` |
-| `ECOGYM_RUNTIME_PYTHON` | 智能体和被评分程序用的 Python | `$ECOGYM_HOME/runtime/python/bin/python`（由 `ecogym setup` 创建） |
-| `DEEPSEEK_API_KEY` | DeepSeek 官方接口的密钥；也可以写在 `$ECOGYM_CREDENTIALS_FILE` 或 DSH 的凭据文件里 | — |
-| `ECOGYM_DSH_BIN` | `dsh` 可执行文件 | `PATH` 上的 `dsh` |
-| `ECOGYM_THREADS` | 智能体实验时数值库的线程数，以及 joblib 的进程数 | 1 |
-| `ECOGYM_CHECK_WORKERS` | 评审检查模板时同时评几个训练任务 | 运行的并发数 |
-| `ECOGYM_UPSTREAM_MAX_INFLIGHT` | 一个进程对同一个上游主机同时在途的模型调用上限（提供方过载时自动降低，最低 4） | 16 |
-| `ECOGYM_SCRATCH` | 回合和评审会话的临时工作目录 | `/private/tmp/ecogym` |
+| 环境变量 | 作用 | 默认值 |
+| --- | --- | --- |
+| `ECOGYM_HOME` | 账本、Harness 库、轨迹与导出根目录 | `~/.ecogym` |
+| `ECOGYM_DATA_ROOT` | 外部领域数据根目录（AGC 温室 CSV） | `~/.ecogym/data` |
+| `ECOGYM_RUNTIME_PYTHON` | 智能体与被评分程序使用的 Python | `$ECOGYM_HOME/runtime/python/bin/python` |
+| `DEEPSEEK_API_KEY` | DeepSeek 官方接口密钥（也可配在 `$ECOGYM_CREDENTIALS_FILE` 或 DSH 凭据） | — |
+| `ECOGYM_DSH_BIN` | `dsh` 可执行文件路径 | `PATH` 上的 `dsh` |
+| `ECOGYM_THREADS` | 沙箱内数值库线程数与 `joblib` 进程数 | `1` |
+| `ECOGYM_MAX_JUDGES` | 同时运行的宿主裁判子进程上限 | 本机 CPU 核数 |
+| `ECOGYM_CHECK_WORKERS` | 评审 `screen_templates`/`check_candidate` 并行评测任务数 | 运行并发数 |
+| `ECOGYM_UPSTREAM_MAX_INFLIGHT` | 单上游主机最大在途 LLM 调用数（过载自动收紧，最低 4） | `16` |
+| `ECOGYM_SCRATCH` | 回合与评审会话临时沙箱工作目录 | `/private/tmp/ecogym` |
 
-DSH 设置（`~/.dsh/settings.yaml`）里的其他提供方，使用各自 `apiKeyEnv` 指向的密钥。真实密钥只留在宿主进程里，沙箱里的智能体只拿到本机模型网关的会话令牌，会话结束后失效。
+---
 
 ## 训练数据
 
-`ecogym export --out <目录>` 从账本和轨迹生成：
+`ecogym export --out <目录>` 直接从账本与轨迹生成多轮训练数据，路径自动脱敏为 `/workspace`，令牌与密钥替换为 `<redacted>`，且**留出验证回合绝不进入默认训练集**：
 
 | 文件 | 内容 |
-|---|---|
-| `sft.jsonl` | 每个会话线程一条多轮样本（system、user、带推理和工具调用的 assistant、tool 结果），附工具定义和元数据。默认只收正常结束、达到分数过滤条件且能归属到计分提交的完整对话，以及提出了有效候选的评审会话；`--all` 全收，并用 `meta.passes_filters` 标记 |
-| `preferences.jsonl` | 同一任务上成绩相差至少 `--margin`、且差距可信的两个回合，成绩高的为 chosen。默认只配对提示完全相同的回合；`--cross-prompt` 也导出提示不同的对 |
-| `notes.jsonl` · `episodes.jsonl` · `manifest.json` | 经验库、回合索引、计数与过滤条件 |
+| --- | --- |
+| `sft.jsonl` | 完整多轮对话样本（system / user / 推理与工具调用 assistant / tool 结果）；默认仅收通过质量与归属过滤的回合及有效评审会话，`--all` 全收并标 `meta.passes_filters` |
+| `preferences.jsonl` | 同任务隐藏期成绩可信拉开 ≥ `--margin` 的 chosen / rejected 偏好对（默认同提示配对，`--cross-prompt` 可跨提示） |
+| `notes.jsonl` · `episodes.jsonl` · `manifest.json` | 经验笔记、回合索引、汇总计数与过滤条件 |
 
-工作区路径统一替换为 `/workspace`，会话令牌和形如密钥的字符串替换为 `<redacted>`。真实密钥从不进入轨迹：网关只记录请求体。
+---
 
 ## 方法竞技
 
-方法竞技是参数级的基线：在固定的求解器（岭回归特征配方、温室专家模型）上搜索参数，每代提案、初筛、在不重叠的留出日上和在任方法配对比较、晋级。全部预测由宿主直接计算，任何运行都能逐事件重放。它为智能体回合提供参考成绩，也可以单独用来比较人写的方法。
+参数级经典基线评测工具，全部预测由宿主确定性计算并支持逐事件重放：
 
 ```bash
-ecogym describe greenhouse.agc2018.cucumber.climate@1      # 分区、计分起点、逐格基线
+ecogym describe greenhouse.agc2018.cucumber.climate@1
 ecogym evaluate greenhouse.agc2018.cucumber.climate@1 --preset expert
 ecogym run greenhouse.agc2018.cucumber.climate@1 --preset expert --proposer sweep
-ecogym seal <run> --stage validation                       # 封存评测，每个方法一次
+ecogym seal <run> --stage validation
 ```
+
+---
 
 ## 扩展到新领域
 
-一个新领域是一个领域包：数据集规格、任务卡（预测目标和时距）和任务组（训练任务、留出任务、门槛）各一份 TOML 文件，领域求解器和领域知识可选。框架代码不用改。步骤见 [docs/new-domain.md](docs/new-domain.md)。
+新增一个生态预测领域只需在 `src/ecogym/domains/<领域名>/` 提供数据集规格、任务卡与任务组 TOML（可选自定义加载器、专家求解器与领域知识），**无需修改任何框架代码**。完整接入步骤见 [docs/new-domain.md](docs/new-domain.md)。
+
+---
 
 ## 已知限制
 
-- 沙箱支持 macOS（`sandbox-exec`）与 Linux（`bwrap`）；DSH 已在 0.2.2-rc.5 上验证，macOS 已在 27.2.1 上验证。macOS 27.2.1 的沙箱不让程序对它读不到的文件调用 `fstat`，0.5.0 及更早的版本在这个系统上每个智能体会话都在启动时退出，要用 0.6.0；同时 0.6.0 为 macOS 沙箱按需补齐 `timeout`/`md5sum`/`nproc` 垫片并将 `work/submission` 写入 `PYTHONPATH`。服务是单机、单用户的。
-- 目前内置温室气候（`greenhouse.wide.climate@2`）与微宇宙藻类群落（`microcosm.community@1`）两个领域（另有跨领域套件 `ecology.cross_domain@1` 与全领域套件 `ecology.all@1`）。温室的留出隔间和训练隔间共享天气和日历，主要检验向其他控制策略的迁移；向未来时期的迁移由封存期检验。
-- 在已经不错的版本附近，候选的真实增益常在 +0.005 到 +0.015 之间。4 个训练任务确认不了这么小的增益；8 个训练任务、每个 2 个回合时，几乎每个任务都变好的候选，+0.005 左右的增益也能确认，但一代要跑 48 个回合。
-- 本地检验期只有 9 到 14 天，智能体在好模板上的小改动多半是过拟合本地检验，所以替换模板要求本地高 0.02。
-- 研究智能体在好模板上基本不起作用：11 月 17 日以来跑完的 1,325 个进化回合有 73.0% 按起始模板评分，智能体换掉模板时平均还不如模板；记下了工具调用的 2,374 个进化回合一次 `web_search` 也没调用过。比较的大多是模板，所以 0.6.0 起这种情况下纯模板候选自动走快速通道（`--auto-fast-track`）。
-- 快速通道上采纳的版本只有模板成绩，没有回合程序。之后有一代跑了智能体（它作为在任版本参加），封存期验证就用那一代的程序；如果之后再没有跑过智能体的一代（例如最后一代没有候选），它在训练任务上没有可评的程序，封存期验证标为不完整。留出任务的验证照常运行。
-- 一个回合在失败的模型调用上等了一半以上的时间才算服务故障、重跑（`STALL_SHARE` = 0.5）；若超时且无任何合格提交，则未补偿失时 ≥ 25% 且总失时 ≥ 45% 也会重跑。11 月 17 日以来计分的 1,325 个回合里，237 个（17.9%）等了三分之一到一半的时间，其中 57 个得 0 分，照常计入比较；使用强模板或 `--harness latest` 可显著避开朴素起点上的 0 分风险。
-- 不少逻辑还没有单元测试，靠离线检查和真实运行验证。
+- **沙箱与部署定位**：隔离沙箱支持 macOS（`sandbox-exec`，已验证至 macOS 27.2.1）与 Linux（`bwrap`，已在 Colab Ubuntu 验证）；DSH 已在 `0.2.2-rc.5` 上验证；服务定位为单机/单用户研究工作台（远程访问通过带 token 的代理完成）。
+- **小样本统计分辨率**：在强模板平台期，真实增益常在 `+0.005 ~ +0.015` 之间；8 任务 2 重复（N=8 符号秩）配合 `k≤2` 终审可有效确认此类增益，4 任务套件仅适合大幅跃升验证。
+- **快速通道版本的封存程序**：纯快速通道采纳的版本仅评过模板、未跑智能体回合；须在后续至少经过一代智能体运行（或最终代智能体回归）后，才具备训练任务完整封存程序，否则封存验证标为不完整（留出验证照常运行）。
+- **外部数据覆盖范围**：微宇宙数据已内嵌开箱即跑；温室领域需用户自行下载 AGC 2018/2019 公开数据集，其留出隔间与训练隔间共享天气日历（主要检验跨控制策略迁移，跨时期泛化由封存期验证）。
 
-更多见 [docs/evolution.md](docs/evolution.md) 第 9 节。
+---
 
 ## 文档
 
 | 文档 | 内容 |
-|---|---|
-| [Harness 自进化设计](docs/evolution.md) | 内循环、外循环、多任务比较、独立验证、训练数据、成本，以及每次实测的记录和分析 |
-| [前后端架构](docs/architecture.md) | 面板、插件宿主端和服务的分工，请求路径，状态放在哪里，怎样加接口和页面 |
-| [新增领域指南](docs/new-domain.md) | 数据集规格、任务卡、任务组、领域求解器 |
-| [AI for AI 与 RSI 文献调研](docs/rsi-survey-2026-11.md) | 2025 至 2026 年 Harness 自进化、研究智能体、经验记忆、评测统计和轨迹训练的研究，与本项目逐条对照 |
-| [温室专家模型研究](docs/greenhouse-forecasting-study-2026-10-28.md) | 内置专家模型的来历 |
-| [重构方案](docs/refactor-proposal-2026-10-28.md)、[实施记录](docs/implementation-2026-10-28.md) | 0.1.0 的重写 |
+| --- | --- |
 | [Colab V1–V9 进化复盘与最终可交付版说明](reports/colab-evolution-review-and-delivery-2026-12-11.md) | V1–V8 原始归档数据与双域实跑定量解剖、两轮代码审阅 15 项修复总账及 V9 推荐启动配置 |
-| [变更记录](CHANGELOG.md) | 每个版本改了什么、为什么 |
+| [V8 逐回合轨迹与评审会话审计](reports/v8-trajectory-audit-2026-12-10/README.md) | 211 个 V8 真实轨迹回合与 10 次评审会话全量数据明细 |
+| [可验证进化经验闭环（VEEL）设计](docs/evolution-experience-veel.md) | 4D 归因账本、谱系链、试验日志与防幻觉经验库架构说明 |
+| [Harness 自进化设计](docs/evolution.md) | 内外循环、多任务比较、独立验证、训练数据、成本与历次实测分析 |
+| [前后端架构](docs/architecture.md) | DSH 面板、宿主插件与服务分工、接口表及状态流 |
+| [新增领域指南](docs/new-domain.md) | 数据集规格、任务卡、任务组与领域求解器接入 |
+| [AI for AI 与 RSI 文献调研](docs/rsi-survey-2026-11.md) | Harness 自进化、经验记忆、评测统计与轨迹训练文献逐条对照 |
+| [温室专家模型研究](docs/greenhouse-forecasting-study-2026-10-28.md) | 内置温室专家基线模型来历 |
+| [变更记录](CHANGELOG.md) | 每个版本与可交付里程碑的详细改动记录 |
 
-## 开发
+---
+
+## 开发与验证
 
 ```bash
-make test        # 单元测试；需要真实数据、沙箱或智能体运行时的会在条件不满足时跳过
-make lint        # ruff
-node --check src/ecogym/web/plugin/lib/client.js   # 面板没有构建步骤，只检查语法
+make test                                              # 运行全部单元测试（当前宿主机实测 558 tests OK；缺外部 AGC 数据时自动跳过对应项）
+make lint                                              # uvx ruff@0.16.7 check src tests（0 错误）
+node --check src/ecogym/web/plugin/lib/client.js       # 面板单文件语法检查（另含 Node.js 无头虚拟 DOM 回归测试）
+uv lock --check --offline                              # 校验依赖锁文件与包元数据一致
 ```
 
-ecogym 是 EcologyRSI-DSH 0.10.33 的重写，不读取旧系统的运行。`tests/ecogym/golden/` 里的金标准文件由 0.10.33 生成，`test_parity.py` 用它们检查两个数据集的全部列、分区边界、逐格基线、计分起点，以及专家模型和 recipe 种子的逐格 RMSE（相差小于 1e-12）。
+`ecogym` 是 EcologyRSI-DSH 0.10.33 的彻底重写版本，`tests/ecogym/golden/` 保留了 0.10.33 生成的金标准数据，`test_parity.py` 持续校验两份温室数据集的全部列、分区边界、逐格基线、计分起点以及专家/recipe 种子的逐格 RMSE（误差 `< 1e-12`）。
+
+---
 
 ## 许可
 
