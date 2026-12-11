@@ -73,8 +73,11 @@ MIN_BLOCKS = 2 * WINDOW_COUNT
 WINDOW_LOSS_CAP = 0.02
 WALK_FORWARD_MEAN_MARGIN = 0.015
 WALK_FORWARD_PRE_FLOOR = 0.0
+WALK_FORWARD_PRE_NOISE_FLOOR = -0.015  # bounded pre-fold noise tolerance when two-fold gain clears full margin
 WALK_FORWARD_HORIZON_CAP = 0.05
 WALK_FORWARD_WINDOW_LOSS_CAP = 0.025
+SMALL_WINDOW_ORIGINS_REF = 35  # sub-windows below this origin count have elevated sampling SE
+WALK_FORWARD_SMALL_WINDOW_LOSS_CAP = 0.045  # cap for 1/sqrt(n) small-window loss scaling
 SCORE_TOLERANCE = 1e-12
 
 
@@ -103,8 +106,10 @@ def selection_rule_text(policy: str) -> str:
             f"候选须完成本地检验并覆盖所有计分格；相对有效起始程序，近期本地窗口总分须提高至少有效替换门槛"
             f"（常规 {REPLACE_MARGIN:g}，强模板按剩余空间适度放宽至最低 {MIN_REPLACE_MARGIN:g}，"
             f"前 {LADDER_FREE_EVALS} 次不同代码检验免费，超出后每次 +{LADDER_STEP_PENALTY:g} 防刷分惩罚）、"
-            f"3 个子窗口均无严重退化（≥ -{WALK_FORWARD_WINDOW_LOSS_CAP:g}）、"
-            f"在拟合期内部留出的更早因果前滚折上不退化（≥ {WALK_FORWARD_PRE_FLOOR:+.2g}）、"
+            f"3 个子窗口均无严重退化（常规 ≥ -{WALK_FORWARD_WINDOW_LOSS_CAP:g}，"
+            f"极小样本子窗按 1/√n 自适应放宽至最多 -{WALK_FORWARD_SMALL_WINDOW_LOSS_CAP:g}）、"
+            f"在拟合期内部留出的更早因果前滚折上不退化（≥ {WALK_FORWARD_PRE_FLOOR:+.2g}；"
+            f"若近期增益 ≥ 2×有效门槛且双折均增 ≥ 有效门槛，容忍前折微噪 ≥ {WALK_FORWARD_PRE_NOISE_FLOOR:+.3g}）、"
             f"两折平均增益达到有效门槛的 75%（常规 {WALK_FORWARD_MEAN_MARGIN:g}）、"
             f"近期折及双折平均任一时距退化均不超过 {WALK_FORWARD_HORIZON_CAP:g}。"
             "满足条件的提交中双折均分最高者用于评分，没有通过则继续用起始程序；"
@@ -176,6 +181,23 @@ def horizon_objectives(evaluation: Evaluation) -> dict[int, float]:
     return evaluation.horizon_scores()
 
 
+def _effective_window_loss_cap(windows: Sequence[Mapping[str, Any]]) -> float:
+    """Scale sub-window loss cap by 1/sqrt(n) when sub-windows have very few scored origins."""
+
+    origin_counts = [
+        int(w["origins"])
+        for w in windows
+        if isinstance(w.get("origins"), (int, float)) and not isinstance(w.get("origins"), bool)
+    ]
+    if not origin_counts:
+        return WALK_FORWARD_WINDOW_LOSS_CAP
+    min_origins = min(origin_counts)
+    if min_origins <= 0 or min_origins >= SMALL_WINDOW_ORIGINS_REF:
+        return WALK_FORWARD_WINDOW_LOSS_CAP
+    scaled = WALK_FORWARD_WINDOW_LOSS_CAP * math.sqrt(SMALL_WINDOW_ORIGINS_REF / min_origins)
+    return round(min(WALK_FORWARD_SMALL_WINDOW_LOSS_CAP, max(WALK_FORWARD_WINDOW_LOSS_CAP, scaled)), 4)
+
+
 def walk_forward_selection(
     candidate: Evaluation,
     start: Evaluation,
@@ -202,6 +224,7 @@ def walk_forward_selection(
         (min(win_gains) if all(math.isfinite(v) for v in win_gains) else math.nan)
         if len(win_gains) >= WINDOW_COUNT else 0.0
     )
+    eff_window_cap = _effective_window_loss_cap(diagnostic["windows"])
     base = {
         **diagnostic,
         "policy": WALK_FORWARD_SELECTION,
@@ -212,12 +235,13 @@ def walk_forward_selection(
         "pre_available": pre_available,
         "effective_margin": eff_margin,
         "effective_mean_margin": eff_mean_margin,
+        "effective_window_loss_cap": eff_window_cap,
     }
     if not math.isfinite(uq_delta) or not math.isfinite(min_uq_h) or not math.isfinite(min_win):
         return {**base, "reason": "nonfinite_score"}
     if uq_delta + SCORE_TOLERANCE < eff_margin:
         return {**base, "reason": "overall_gain_below_margin"}
-    if len(win_gains) >= WINDOW_COUNT and min_win < -WALK_FORWARD_WINDOW_LOSS_CAP - SCORE_TOLERANCE:
+    if len(win_gains) >= WINDOW_COUNT and min_win < -eff_window_cap - SCORE_TOLERANCE:
         return {**base, "reason": "window_loss_above_cap"}
     if min_uq_h < -WALK_FORWARD_HORIZON_CAP - SCORE_TOLERANCE:
         return {**base, "reason": "horizon_loss_above_cap"}
@@ -253,13 +277,24 @@ def walk_forward_selection(
     }
     if not math.isfinite(pre_delta) or not math.isfinite(min_pre_h) or not math.isfinite(min_wf_h):
         return {**enriched, "reason": "nonfinite_score"}
-    if pre_delta + SCORE_TOLERANCE < WALK_FORWARD_PRE_FLOOR:
+    pre_noise_tolerated = (
+        pre_delta + SCORE_TOLERANCE < WALK_FORWARD_PRE_FLOOR
+        and pre_delta + SCORE_TOLERANCE >= WALK_FORWARD_PRE_NOISE_FLOOR
+        and wf_delta + SCORE_TOLERANCE >= eff_margin
+        and uq_delta + SCORE_TOLERANCE >= 2.0 * eff_margin
+    )
+    if pre_delta + SCORE_TOLERANCE < WALK_FORWARD_PRE_FLOOR and not pre_noise_tolerated:
         return {**enriched, "reason": "pre_fold_regression"}
     if min_wf_h < -WALK_FORWARD_HORIZON_CAP - SCORE_TOLERANCE:
         return {**enriched, "reason": "horizon_loss_above_cap"}
     if wf_delta + SCORE_TOLERANCE < eff_mean_margin:
         return {**enriched, "reason": "walk_forward_gain_below_margin"}
-    return {**enriched, "passed": True, "reason": "passed"}
+    return {
+        **enriched,
+        "passed": True,
+        "reason": "passed",
+        **({"pre_noise_tolerated": True} if pre_noise_tolerated else {}),
+    }
 
 
 def _skip_submission_file(name: str) -> bool:
@@ -1678,7 +1713,8 @@ class EpisodeTools:
             if small:
                 detail = f"：本地比起始程序 {gain:+.4f}，替换至少要高 {eff_margin:g}"
             elif reason == "window_loss_above_cap":
-                detail = f"：存在本地子窗口显著退化（超过单窗上限 {WALK_FORWARD_WINDOW_LOSS_CAP:g}）"
+                eff_win_cap = selection.get("effective_window_loss_cap", WALK_FORWARD_WINDOW_LOSS_CAP)
+                detail = f"：存在本地子窗口显著退化（超过单窗上限 {eff_win_cap:g}）"
             elif reason == "pre_fold_regression" and isinstance(selection.get("pre_delta"), (int, float)):
                 detail = (f"：近期窗口 {gain:+.4f}，但更早拟合折前滚检验 {selection['pre_delta']:+.4f}"
                           "（发生跨时间段退化，疑似过拟合近期窗口）")
@@ -1735,8 +1771,9 @@ class EpisodeTools:
 
 __all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "HEADROOM_MARGIN_SCALE", "LADDER_FREE_EVALS",
            "LADDER_MAX_PENALTY", "LADDER_STEP_PENALTY", "LOCAL_SELECTION_POLICIES", "MIN_REPLACE_MARGIN",
-           "REPLACE_MARGIN", "ROLLING_SELECTION", "SINGLE_WINDOW_SELECTION", "WALK_FORWARD_HORIZON_CAP",
-           "WALK_FORWARD_MEAN_MARGIN", "WALK_FORWARD_PRE_FLOOR", "WALK_FORWARD_SELECTION",
+           "REPLACE_MARGIN", "ROLLING_SELECTION", "SINGLE_WINDOW_SELECTION", "SMALL_WINDOW_ORIGINS_REF",
+           "WALK_FORWARD_HORIZON_CAP", "WALK_FORWARD_MEAN_MARGIN", "WALK_FORWARD_PRE_FLOOR",
+           "WALK_FORWARD_PRE_NOISE_FLOOR", "WALK_FORWARD_SELECTION", "WALK_FORWARD_SMALL_WINDOW_LOSS_CAP",
            "WALK_FORWARD_WINDOW_LOSS_CAP", "EpisodeTools", "StartCache", "builtin_submission_audit",
            "effective_replace_margin", "horizon_objectives", "instruction_warnings",
            "is_scalar_only_template_diff", "rolling_selection",

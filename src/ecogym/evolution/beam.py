@@ -364,17 +364,42 @@ def render_beam_brief(
     branch_quota: int,
     beam_width: int,
     fast_track_active: bool = False,
+    incumbent_digest: str | None = None,
 ) -> str:
     """Concise markdown brief for one independent Top-K beam branch evolver."""
 
+    def _is_incumbent(item: Mapping[str, Any], idx: int | None) -> bool:
+        dig = str(item.get("digest") or "")
+        if incumbent_digest:
+            return bool(dig and dig == incumbent_digest)
+        role = str(item.get("role") or "")
+        if role == "incumbent":
+            return True
+        if role or item.get("stepping_stone") or item.get("advanced"):
+            return False
+        if item.get("advanced") is False and str(item.get("label") or "") == "incumbent":
+            return True
+        return idx == 0
+
+    parent_is_inc = _is_incumbent(parent, branch_index)
     p_label = str(parent.get("label") or str(parent.get("digest") or "")[:12])
     p_dig = str(parent.get("digest") or "")[:12]
     p_score = finite_float(parent.get("score"))
-    score_txt = f"（均分 {p_score:+.4f}）" if p_score is not None else ""
+    p_delta = finite_float(parent.get("delta"))
+    if p_delta is None:
+        p_delta = finite_float(parent.get("mean_delta"))
+    p_metrics: list[str] = []
+    if p_score is not None:
+        p_metrics.append(f"均分 {p_score:+.4f}")
+    if p_delta is not None and not parent_is_inc:
+        p_metrics.append(f"相对在任 {p_delta:+.4f}")
+    if (parent.get("stepping_stone") or parent.get("role") == "stepping_stone") and not parent_is_inc:
+        p_metrics.append("上段暂行踏脚石，须跨批达标才可进终审")
+    score_txt = f"（{'，'.join(p_metrics)}）" if p_metrics else ""
     init_note = (
         f"`candidates/` 下的 {branch_quota} 个候选目录已保留当前在任版本的非模板外壳并移植了 "
         f"`{p_label}` 的 `template/`，请**仅修改 `template/`** 以保持 2 分钟模板直评快速通道。"
-        if fast_track_active and branch_index > 0
+        if fast_track_active and not parent_is_inc
         else f"`candidates/` 下的 {branch_quota} 个候选目录均已初始化为该版本的完整副本。"
     )
     lines = [
@@ -394,15 +419,33 @@ def render_beam_brief(
         dig = str(item.get("digest") or "")[:12]
         sc = finite_float(item.get("score"))
         dl = finite_float(item.get("delta"))
+        if dl is None:
+            dl = finite_float(item.get("mean_delta"))
+        item_is_inc = _is_incumbent(item, idx)
         marker = " ← 本分支起点" if idx == branch_index else ""
-        role_txt = "在任主干" if idx == 0 else f"精英分支 #{idx + 1}"
+        if item_is_inc:
+            role_txt = "在任主干"
+        elif item.get("stepping_stone") or item.get("role") == "stepping_stone":
+            role_txt = "上段踏脚石（待跨批复核）"
+        elif item.get("advanced") or item.get("role") == "stage_winner":
+            role_txt = f"上段胜出分支 #{idx + 1}"
+        else:
+            role_txt = f"精英分支 #{idx + 1}"
         metrics = []
         if sc is not None:
             metrics.append(f"均分 {sc:+.4f}")
-        if dl is not None and idx > 0:
+        if dl is not None and not item_is_inc:
             metrics.append(f"相对在任 {dl:+.4f}")
+        paired = int(item.get("paired") or 0)
+        better = int(item.get("better") or 0)
+        if paired > 0 and not item_is_inc and (
+            item.get("advanced")
+            or item.get("stepping_stone")
+            or item.get("role") in ("stage_winner", "stepping_stone")
+        ):
+            metrics.append(f"上段 {better}/{paired} 胜")
         pg = finite_float(item.get("parent_gain"))
-        if pg is not None and idx > 0:
+        if pg is not None and not item_is_inc:
             metrics.append(f"较分支父代 {pg:+.4f}")
         m_txt = f"（{'，'.join(metrics)}）" if metrics else ""
         lines.append(f"- `{lbl}`（`{dig}`，{role_txt}）{m_txt}{marker}")

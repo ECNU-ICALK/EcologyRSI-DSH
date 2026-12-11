@@ -254,7 +254,7 @@ class EvolveConfig:
     use_prior_runs: bool = False  # keep each run independent by default; True reads prior runs' archive/notes/dedup
     relay_stages: int = 1  # 1: standard single-stage round; 2-3: intra-generation mini-batch relay stages
     relay_batch: int = 0  # tasks per relay stage (0: auto stratified ceil(tasks / relay_stages))
-    relay_candidates: int = 0  # candidates explored per relay stage (0: auto min(4, max(2, candidates)))
+    relay_candidates: int = 0  # candidates explored per relay stage (0: auto >= max(2, beam_width+1 if >1))
 
     def __post_init__(self) -> None:
         int_fields = (
@@ -329,7 +329,9 @@ class EvolveConfig:
         later = tasks * self.repeats * (final_cands + inc_arm)
         if self.stages > 1:
             batch = effective_relay_batch(tasks, total_stages=self.stages, batch_size=self.relay_batch)
-            relay_cands = effective_relay_candidates(self.candidates, self.relay_candidates)
+            relay_cands = effective_relay_candidates(
+                self.candidates, self.relay_candidates, beam_width=self.beam_width
+            )
             later += self.stages * batch * relay_cands
         return tasks * self.repeats, later
 
@@ -445,7 +447,7 @@ def measured_sources(package: Path) -> list[Path]:
     """The files whose bytes a round's measurement identity (``Evolution._measurement``) covers."""
 
     sources = [package / "evolution" / name for name in ("beam.py", "loop.py", "evolver.py", "evolver.md",
-                                                         "discovery.py", "lifecycle.py", "methods.py",
+                                                         "discovery.py", "experience.py", "lifecycle.py", "methods.py",
                                                          "pareto.py", "playbook.py", "relay.py")]
     for layer in MEASURED_LAYERS:
         root = package / layer
@@ -809,6 +811,8 @@ class Evolution:
             if not round_.get("finished"):
                 continue
             src_gen = int(round_.get("generation", -1))
+            if src_gen >= generation:
+                continue
             if src_gen < 0 or (generation - src_gen) > INCUMBENT_REUSE_MAX_AGE_ROUNDS:
                 break
             if (round_.get("plan") or {}).get("measurement") != measurement:
@@ -1529,44 +1533,93 @@ class Evolution:
             for body in bodies:
                 self._notify("adoption_checked", body)
 
-    def _incumbent_baseline(self, view: dict[str, Any], incumbent: Harness, snapshot: Snapshot) -> dict[str, float]:
-        """Per-task mean score of ``incumbent`` from the most recent finished round under the same expert guidance.
+    def _incumbent_baseline(
+        self,
+        view: dict[str, Any],
+        incumbent: Harness,
+        snapshot: Snapshot,
+        *,
+        generation: int | None = None,
+    ) -> dict[str, float]:
+        """Per-task pooled mean score of ``incumbent`` across recent unbiased finished rounds under the same guidance.
 
-        Used strictly for cheap intra-generation relay screening (reducing screening variance while avoiding
-        redundant incumbent episodes); the final adoption gate always runs fresh contemporary paired episodes.
+        Used strictly for cheap intra-generation relay screening (pooling fresh replicates across recent rounds to
+        reduce screening variance while avoiding redundant incumbent episodes); the final adoption gate always runs
+        fresh or strictly freshness-checked paired episodes. Enforces the same stochastic age expiry
+        (``STOCHASTIC_INCUMBENT_REUSE_MAX_AGE``) and Winner's Curse guard as ``_reusable_incumbent_episodes`` so a
+        lucky Gen 0 spike cannot freeze relay screening indefinitely.
         """
 
-        found: dict[str, float] = {}
+        pooled: dict[str, list[float]] = {}
+        seen_eps: set[str] = set()
+
+        def _collect(
+            ep_list: Sequence[Any],
+            by_task: dict[str, list[float]],
+            matched_entries: list[dict[str, Any]],
+            round_seen: set[str],
+            *,
+            incumbent_only: bool,
+        ) -> None:
+            for entry in ep_list:
+                if not isinstance(entry, Mapping):
+                    continue
+                if incumbent_only and entry.get("role") != "incumbent":
+                    continue
+                # a fast-track entry scored the template alone; a reused entry duplicates an earlier round
+                if (entry.get("harness") == incumbent.digest and usable(entry)
+                        and not entry.get("fast_track") and not entry.get("reused")
+                        and (score := finite_float(entry.get("score"))) is not None
+                        and (entry.get("guidance") or None) == snapshot.guidance.get(entry["task"])):
+                    ep_id = str(entry.get("episode") or "")
+                    if ep_id:
+                        if ep_id in seen_eps or ep_id in round_seen:
+                            continue
+                        round_seen.add(ep_id)
+                    by_task.setdefault(entry["task"], []).append(score)
+                    matched_entries.append(dict(entry))
+
         for round_ in reversed(view.get("rounds") or ()):
             if not round_.get("finished"):
                 continue
+            src_gen = int(round_.get("generation", -1))
+            if generation is not None and (
+                src_gen < 0 or src_gen >= generation or (generation - src_gen) > INCUMBENT_REUSE_MAX_AGE_ROUNDS
+            ):
+                continue
             by_task: dict[str, list[float]] = {}
             matched_entries: list[dict[str, Any]] = []
-            for entry in round_.get("episodes") or ():
-                # a fast-track entry scored the template alone: the agents a stage runs are measured against agents
-                if (entry.get("harness") == incumbent.digest and usable(entry) and not entry.get("fast_track")
-                        and (score := finite_float(entry.get("score"))) is not None
-                        and (entry.get("guidance") or None) == snapshot.guidance.get(entry["task"])):
-                    by_task.setdefault(entry["task"], []).append(score)
-                    matched_entries.append(entry)
+            round_seen: set[str] = set()
+            _collect(round_.get("episodes") or (), by_task, matched_entries, round_seen, incumbent_only=False)
+            if len(by_task) < len(self.tasks):
+                relay_eps = [
+                    ep
+                    for st in (round_.get("relay_stages") or ())
+                    if isinstance(st, Mapping)
+                    for ep in (st.get("episodes") or ())
+                ]
+                _collect(relay_eps, by_task, matched_entries, round_seen, incumbent_only=True)
             if not matched_entries:
                 continue
+            scored_flags = [bool(e.get("scored_start")) for e in matched_entries if "scored_start" in e]
+            is_stochastic = bool(scored_flags) and (
+                (sum(scored_flags) / len(scored_flags)) < AUTO_FAST_TRACK_KEEP
+            )
             # Winner's Curse guard: do not lock relay mini-batch screening onto a stochastic adopting round's
             # candidate episodes (role=="candidate" with kept_start < AUTO_FAST_TRACK_KEEP); let the next relay
             # round run 1 fresh contemporary incumbent episode per task to obtain an unbiased baseline.
-            scored_flags = [bool(e.get("scored_start")) for e in matched_entries if "scored_start" in e]
-            if (
-                scored_flags
-                and (sum(scored_flags) / len(scored_flags)) < AUTO_FAST_TRACK_KEEP
-                and all(e.get("role") == "candidate" for e in matched_entries)
-            ):
+            if is_stochastic and all(e.get("role") == "candidate" for e in matched_entries):
                 continue
+            if generation is not None and is_stochastic and (generation - src_gen) > STOCHASTIC_INCUMBENT_REUSE_MAX_AGE:
+                continue
+            seen_eps.update(round_seen)
             for task_id, scores in by_task.items():
-                if task_id not in found and scores:
-                    found[task_id] = sum(scores) / len(scores)
-            if len(found) >= len(self.tasks):
+                if scores:
+                    pooled.setdefault(task_id, []).extend(scores)
+            # Without a generation cutoff (legacy callers) stop once every task is covered by the newest valid round
+            if generation is None and len(pooled) >= len(self.tasks):
                 break
-        return found
+        return {task_id: sum(scores) / len(scores) for task_id, scores in pooled.items() if scores}
 
     def _task_difficulty(
         self, view: dict[str, Any], incumbent: Harness, baseline: dict[str, float]
@@ -2125,6 +2178,7 @@ class Evolution:
                 branch_quota=quota,
                 beam_width=self.config.beam_width,
                 fast_track_active=fast_track_active,
+                incumbent_digest=incumbent.digest,
             )
             combined_note = f"{relay_note.strip()}\n\n{beam_note.strip()}\n" if relay_note.strip() else beam_note
             branch_archived = dict(extra_archived or {})
@@ -2490,29 +2544,52 @@ class Evolution:
         )
         live_view = self.view(run_id)
         final_limit = self._relay_finalist_limit()
+        # In bounded Top-K beam mode, reserve 1 slot inside stage_cands for the carried leader on stage > 1
+        # so Stage 2 total candidates never inflate above Stage 1's stage_cands budget.
+        reserve_carry = 1 if (config.beam_width > 1 and stage > 1 and starting.digest != incumbent.digest
+                              and stage_cands >= 2) else 0
+        new_budget = max(1, stage_cands - reserve_carry)
+        beam_parents = (
+            self._resolve_beam_parents(stage_elites or (), incumbent)
+            if config.beam_width > 1 and new_budget >= 2
+            else []
+        )
         relay_note = render_relay_brief(
             generation=generation, stage=stage, total_stages=total_stages,
             stage_tasks=stage_tasks, prior_stages=completed_stages,
             starting_label=starting_label, starting_digest=starting.digest,
             incumbent_digest=incumbent.digest, final_limit=final_limit,
             requested_limit=config.candidates,
+            beam_mode=(len(beam_parents) >= 2),
         )
         extra_known: dict[str, str] = {}
         if starting.digest != incumbent.digest:
-            extra_known[behavior_digest(starting)] = (
-                f"本阶段出发的优胜版本 {starting_label}（已自动纳入本阶段互补对照与终审池，请在此基础上进一步改进）"
-            )
+            strict_won = {
+                str(row.get("digest") or "")
+                for st in completed_stages
+                for row in (st.get("ranking") or ())
+                if isinstance(row, Mapping) and row.get("beats_incumbent") and row.get("digest")
+            }
+            stepping_start = any(
+                (st.get("leader") or {}).get("stepping_stone")
+                and (st.get("leader") or {}).get("digest") == starting.digest
+                for st in completed_stages
+            ) and starting.digest not in strict_won
+            if stepping_start:
+                extra_known[behavior_digest(starting)] = (
+                    f"本阶段出发的暂行踏脚石 {starting_label}"
+                    "（已自动纳入本阶段互补对照验证，须跨批达标才可进入终审；请在此基础上修正尾损并改进）"
+                )
+            else:
+                extra_known[behavior_digest(starting)] = (
+                    f"本阶段出发的优胜版本 {starting_label}（已自动纳入本阶段互补对照与终审池，请在此基础上进一步改进）"
+                )
         for prev in completed_stages:
             for cand in prev.get("candidates") or ():
                 beh = cand.get("behavior")
                 if beh and beh not in extra_known:
                     extra_known[beh] = f"本代前序接力阶段候选 {cand.get('label') or cand.get('name')}"
         chosen_model = self._evolver_model_for(generation, relay_stage=stage, view=live_view)
-        # In bounded Top-K beam mode, reserve 1 slot inside stage_cands for the carried leader on stage > 1
-        # so Stage 2 total candidates never inflate above Stage 1's stage_cands budget.
-        reserve_carry = 1 if (config.beam_width > 1 and stage > 1 and starting.digest != incumbent.digest
-                              and stage_cands >= 2) else 0
-        new_budget = max(1, stage_cands - reserve_carry)
         inherited = round_discovery(live_view["rounds"][-1]) if stage > 1 and live_view["rounds"] else None
         stage_found: list[dict[str, Any]] = []
         stage_rejected: list[dict[str, Any]] = []
@@ -2523,11 +2600,6 @@ class Evolution:
             f"与在任版本、出发版本 {starting_label} 或已比较过的候选内容相同"
             if starting.digest != incumbent.digest
             else None
-        )
-        beam_parents = (
-            self._resolve_beam_parents(stage_elites or (), incumbent)
-            if config.beam_width > 1 and new_budget >= 2
-            else []
         )
         if len(beam_parents) >= 2:
             seen |= {behavior_digest(h) for _, h in beam_parents}
@@ -2708,11 +2780,13 @@ class Evolution:
 
         config = self.config
         total_stages = config.stages
-        stage_cands = effective_relay_candidates(config.candidates, config.relay_candidates)
+        stage_cands = effective_relay_candidates(
+            config.candidates, config.relay_candidates, beam_width=config.beam_width
+        )
         stage_minutes = round(config.evolver_minutes / total_stages, 1)  # at least relay.MIN_STAGE_MINUTES
         stage_tokens = max(min(config.evolver_tokens, 1_500_000), int(config.evolver_tokens / total_stages))
         task_by_id = {task.id: task for task in self.tasks}
-        baseline = self._incumbent_baseline(view, incumbent, snapshot)
+        baseline = self._incumbent_baseline(view, incumbent, snapshot, generation=generation)
         difficulty = self._task_difficulty(view, incumbent, baseline)
         current_round = (self.view(run_id).get("rounds") or [{}])[-1]
         saved_stages = {
@@ -2785,10 +2859,19 @@ class Evolution:
                 _require_replies(stage_entries)
                 ranked = rank_stage_candidates(stage_found, stage_entries, stage_tasks, incumbent_baseline=baseline)
 
-            leader = pick_stage_leader(ranked, fallback_digest=starting.digest, fallback_label=starting_label)
+            allow_ss = stage < total_stages
+            leader = pick_stage_leader(
+                ranked,
+                fallback_digest=starting.digest,
+                fallback_label=starting_label,
+                allow_stepping_stone=allow_ss,
+            )
             if config.beam_width > 1:
                 stage_elites = pick_stage_elites(
-                    ranked, k=config.beam_width, fallback_elites=stage_elites
+                    ranked,
+                    k=config.beam_width,
+                    fallback_elites=stage_elites,
+                    allow_stepping_stone=allow_ss,
                 )
             stage_body = {
                 "generation": generation, "stage": stage, "total_stages": total_stages,

@@ -107,7 +107,8 @@ const instrumented = src.replace(
   "exports.__test = { signedRankCritical, effectiveRelayFinalists, rankCritical, designText, "
     + "classifyCandidate, relayStagePoints, evolutionAnalytics, ScoreChart, TaskEvolutionMatrix, "
     + "EpisodeTrajectoryChart, ScoreCard, Scoreboard, EpisodeGrid, runFacts, ConfigCard, "
-    + "NewEvolutionForm, LiveCard, filterRoundEpisodes, liveRoundSummary, SAVED }; "
+    + "NewEvolutionForm, LiveCard, RelayStagesStep, LiveIntraGenPanel, "
+    + "filterRoundEpisodes, liveRoundSummary, SAVED }; "
     + "return module.exports;"
 );
 vm.runInNewContext(instrumented, sandbox);
@@ -2551,6 +2552,142 @@ class EvolutionVisualizationTests(unittest.TestCase):
             assert(gridText.includes("早剪跳过"), gridText);
             assert(!gridText.includes("pruned"), gridText);
             assert.strictEqual(findAll(gridPR, (n) => n.props?.className === "eg-bad").length, 0);
+
+            // Stepping-stone vs strict-win relay stage rendering in RelayStagesStep & LiveIntraGenPanel
+            const relayView = {
+              run_id: "evo:ss-ui",
+              config: { relay_stages: 2, evolver_minutes: 60 },
+              rounds: [
+                {
+                  generation: 1,
+                  incumbent: "seed00000000",
+                  relay_stages: [
+                    {
+                      stage: 1,
+                      total_stages: 2,
+                      finished: true,
+                      tasks: ["t0"],
+                      starting: { digest: "seed00000000", label: "incumbent" },
+                      leader: {
+                        advanced: true, stepping_stone: true, name: "r1c", label: "g1r1c",
+                        digest: "d_r1c_000000", mean_delta: 0.0023, better: 2, paired: 4,
+                      },
+                      candidates: [{ name: "r1c", label: "g1r1c", digest: "d_r1c_000000" }],
+                      ranking: [{
+                        name: "r1c", label: "g1r1c", digest: "d_r1c_000000",
+                        mean_delta: 0.0023, better: 2, paired: 4, mean_score: 0.1425, beats_incumbent: false,
+                      }],
+                      episodes: [],
+                    },
+                    {
+                      stage: 2,
+                      total_stages: 2,
+                      finished: true,
+                      tasks: ["t1"],
+                      starting: { digest: "d_r1c_000000", label: "g1r1c" },
+                      leader: {
+                        advanced: true, name: "r2a", label: "g1r2a",
+                        digest: "d_r2a_000000", mean_delta: 0.0187, better: 3, paired: 4,
+                      },
+                      candidates: [
+                        { name: "r2a", label: "g1r2a", digest: "d_r2a_000000" },
+                        { name: "r2_lead", label: "g1r1c", digest: "d_r1c_000000", carried_leader: true },
+                      ],
+                      ranking: [
+                        {
+                          name: "r2a", label: "g1r2a", digest: "d_r2a_000000",
+                          mean_delta: 0.0187, better: 3, paired: 4, mean_score: 0.160, beats_incumbent: true,
+                        },
+                        {
+                          name: "r2_lead", label: "g1r1c", digest: "d_r1c_000000",
+                          mean_delta: -0.010, better: 2, paired: 4, mean_score: 0.130, beats_incumbent: false,
+                        },
+                      ],
+                      episodes: [],
+                    },
+                  ],
+                },
+              ],
+            };
+            const relayTree = expand(exp.RelayStagesStep({
+              view: relayView, round: relayView.rounds[0], index: 0, catalog: baseCatalog, go: () => {}, back: {},
+            }));
+            const relayTxt = renderText(relayTree);
+            assert(relayTxt.includes("踏脚石暂行晋级 g1r1c"), relayTxt);
+            assert(relayTxt.includes("踏脚石晋级下段"), relayTxt);
+            assert(relayTxt.includes("出发版本：上段踏脚石 g1r1c"), relayTxt);
+            assert(relayTxt.includes("上段踏脚石对照"), relayTxt);
+            assert(!relayTxt.includes("出发版本：上段胜出 g1r1c"), relayTxt);
+            assert(relayTxt.includes("胜出 g1r2a"), relayTxt);
+            assert(relayTxt.includes("晋级下段起点"), relayTxt);
+
+            const livePanel = expand(exp.LiveIntraGenPanel({
+              view: relayView,
+              catalog: baseCatalog,
+              go: () => {},
+              liveInfo: {
+                generation: 1,
+                round: relayView.rounds[0],
+                scored: [],
+                candidates: new Map(),
+              },
+            }));
+            const liveTxt = renderText(livePanel);
+            assert(liveTxt.includes("踏脚石 g1r1c"), liveTxt);
+            const goodBadges = findAll(livePanel, (n) => n.type === "b" && n.props?.className === "eg-good");
+            assert.strictEqual(goodBadges.length, 1, "only strict stage win should have eg-good");
+            assert(renderText(goodBadges[0]).includes("g1r2a"), renderText(goodBadges[0]));
+
+            // NewEvolutionForm & ConfigCard auto relay_candidates reserves beam_width + 1 when beam_width > 1
+            const beamRelayCat = {
+              ...baseCatalog,
+              suites: [{
+                id: "greenhouse.wide.climate@2", title: "温室", recommended: true, repeats: 2,
+                train: ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"], holdout_tasks: 2,
+                gates: { test: "signed_rank", min_delta: 0.005, confidence: 0.95, task_cap: 0.03 },
+                signed_rank_critical: { "1": 3, "2": 2, "3": 1, "4": 0, "5": 0, "6": 0 },
+              }],
+              evolve_defaults: {
+                harness: "seed", generations: 4, candidates: 2, repeats: 2, minutes: 30,
+                tokens: 5000000, model: "", evolver_minutes: 60, evolver_tokens: 6000000,
+                evolver_model: "deepseek-v4-pro", concurrency: 4, retries: 1, outage_minutes: 120,
+                auto_resume: true, check_adoptions: false, method_research: "autonomous",
+                local_selection: "walk_forward/1", template_fast_track: false,
+                auto_fast_track: true, early_prune: true, beam_width: 2, reuse_incumbent: true,
+                use_prior_runs: false, relay_stages: 2, relay_batch: 0, relay_candidates: 0,
+              },
+            };
+            resetHooks();
+            const beamFormTxt = renderText(expand(exp.NewEvolutionForm({ go: () => {}, catalog: beamRelayCat })));
+            // Auto relay_candidates = max(2, beam_width + 1) = 3:
+            // relay eps/gen = 2*4*3 = 24, total = 16 + 4*(32+24) = 240
+            // evolver sessions: G1 = 1 + 2 = 3, G2..G4 = 3*(2 + 2) = 12 -> 15
+            assert(beamFormTxt.includes("当前自动为 3 个并行候选"), beamFormTxt);
+            assert(beamFormTxt.includes("最多 240 个回合"), beamFormTxt);
+            assert(beamFormTxt.includes("15 次评审轮次"), beamFormTxt);
+
+            // Manual under-budgeted relay_candidates=2 with beam_width=2 warns about Stage 2 carry-slot reduction
+            // and computes Stage 2 as 1 branch: G1 = 1 + 1 = 2, G2..G4 = 3*(2 + 1) = 9 -> 11 sessions, 208 eps
+            const manualUnderCat = {
+              ...beamRelayCat,
+              evolve_defaults: { ...beamRelayCat.evolve_defaults, relay_candidates: 2 },
+            };
+            resetHooks();
+            const manualUnderTxt = renderText(expand(exp.NewEvolutionForm({ go: () => {}, catalog: manualUnderCat })));
+            assert(manualUnderTxt.includes("最多 208 个回合"), manualUnderTxt);
+            assert(manualUnderTxt.includes("11 次评审轮次"), manualUnderTxt);
+            assert(manualUnderTxt.includes("阶段 2+ 须预留 1 槽携带上段优胜者"), manualUnderTxt);
+
+            const cfgTxt = renderText(expand(exp.ConfigCard({
+              view: {
+                config: { ...beamRelayCat.evolve_defaults, suite: "greenhouse.wide.climate@2" },
+                suite: beamRelayCat.suites[0],
+                gates: beamRelayCat.suites[0].gates,
+              },
+              catalog: beamRelayCat,
+              go: () => {},
+            })));
+            assert(cfgTxt.includes("自动 3 候选"), cfgTxt);
 
             return { ok: true };
             """,

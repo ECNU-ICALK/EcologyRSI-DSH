@@ -1719,19 +1719,31 @@ class DeliverableAuditPassTests(unittest.TestCase):
             svc = Service(p)
             watch_opened = threading.Event()
             allow_watch = threading.Event()
+            in_wait = threading.Event()
             orig_tip = Ledger.tip
+            orig_wait_after = svc._broadcaster.wait_after
 
             def _delayed_watch_tip(led_self):
-                if threading.current_thread().name == "ledger-sse-watch" and not watch_opened.is_set():
+                if (
+                    led_self.path == p
+                    and threading.current_thread().name == "ledger-sse-watch"
+                    and not watch_opened.is_set()
+                ):
                     watch_opened.set()
                     allow_watch.wait(timeout=3)
                 return orig_tip(led_self)
 
+            def _track_wait_after_startup(cursor, epoch, timeout):
+                in_wait.set()
+                return orig_wait_after(cursor, epoch, timeout)
+
             stream = None
+            watch_thread = None
             try:
                 with (
                     patch.object(service_mod, "SSE_POLL_SECONDS", 0.02),
                     patch.object(Ledger, "tip", _delayed_watch_tip),
+                    patch.object(svc._broadcaster, "wait_after", _track_wait_after_startup),
                 ):
                     stream = svc.events_stream()
                     self.assertEqual(next(stream), ("sync", {"seq": 5}))
@@ -1739,7 +1751,8 @@ class DeliverableAuditPassTests(unittest.TestCase):
                     t = threading.Thread(target=lambda: got.append(next(stream)), daemon=True)
                     t.start()
                     self.assertTrue(watch_opened.wait(timeout=2))
-                    threading.Event().wait(0.05)
+                    self.assertTrue(in_wait.wait(timeout=2))
+                    watch_thread = svc._broadcaster._thread
                     with Ledger(p) as led, led._transaction() as db:
                         db.execute("DELETE FROM events")
                         db.execute("DELETE FROM sqlite_sequence WHERE name = 'events'")
@@ -1764,7 +1777,10 @@ class DeliverableAuditPassTests(unittest.TestCase):
                 allow_watch.set()
                 if stream is not None:
                     stream.close()
+                watch_thread = watch_thread or svc._broadcaster._thread
                 svc.close()
+                if watch_thread is not None:
+                    watch_thread.join(timeout=2)
 
         # 2) In-place truncate + rewrite overtaking current within one poll window must emit reset sync.
         with tempfile.TemporaryDirectory() as tmp:
@@ -1773,19 +1789,45 @@ class DeliverableAuditPassTests(unittest.TestCase):
                 led.append("ep:1", "note", {"v": 1})
                 led.append("ep:2", "note", {"v": 2})
             svc = Service(p)
+            watch_ready = threading.Event()
+            allow_rewrite_poll = threading.Event()
+            in_wait = threading.Event()
+            tip_lock = threading.Lock()
+            watch_tip_calls = 0
+            orig_tip = Ledger.tip
+            orig_wait_after = svc._broadcaster.wait_after
+
+            def _gated_watch_tip(led_self):
+                nonlocal watch_tip_calls
+                if led_self.path == p and threading.current_thread().name == "ledger-sse-watch":
+                    with tip_lock:
+                        watch_tip_calls += 1
+                        call_num = watch_tip_calls
+                    if call_num == 2:
+                        watch_ready.set()
+                        allow_rewrite_poll.wait(timeout=3)
+                return orig_tip(led_self)
+
+            def _track_wait_after(cursor, epoch, timeout):
+                in_wait.set()
+                return orig_wait_after(cursor, epoch, timeout)
+
             stream = None
+            watch_thread = None
             try:
-                with patch.object(service_mod, "SSE_POLL_SECONDS", 0.05):
+                with (
+                    patch.object(service_mod, "SSE_POLL_SECONDS", 0.02),
+                    patch.object(Ledger, "tip", _gated_watch_tip),
+                    patch.object(svc._broadcaster, "wait_after", _track_wait_after),
+                ):
                     stream = svc.events_stream()
                     self.assertEqual(next(stream), ("sync", {"seq": 2}))
                     got = []
                     t = threading.Thread(target=lambda: got.append(next(stream)), daemon=True)
                     t.start()
-                    for _ in range(50):
-                        with svc._broadcaster._cond:
-                            if svc._broadcaster._subscribers == 1 and svc._broadcaster._seq == 2:
-                                break
-                        threading.Event().wait(0.01)
+                    self.assertTrue(watch_ready.wait(timeout=3))
+                    self.assertTrue(in_wait.wait(timeout=3))
+                    watch_thread = svc._broadcaster._thread
                     with Ledger(p) as led, led._transaction() as db:
                         db.execute("DELETE FROM events")
                         db.execute("DELETE FROM sqlite_sequence WHERE name = 'events'")
@@ -1793,12 +1835,18 @@ class DeliverableAuditPassTests(unittest.TestCase):
                         led.append("ep:new1", "note", {"v": 10})
                         led.append("ep:new2", "note", {"v": 20})
                         led.append("ep:new3", "note", {"v": 30})
+                    allow_rewrite_poll.set()
                     t.join(timeout=3)
+                    self.assertFalse(t.is_alive(), "SSE stream wedged on in-place rewrite overtaking current")
                     self.assertEqual(got, [("sync", {"seq": 3, "reset": True})])
             finally:
+                allow_rewrite_poll.set()
                 if stream is not None:
                     stream.close()
+                watch_thread = watch_thread or svc._broadcaster._thread
                 svc.close()
+                if watch_thread is not None:
+                    watch_thread.join(timeout=2)
 
         # 3) events_stream(since="0") truncated between tip() and events_since(0) still emits reset sync.
         with tempfile.TemporaryDirectory() as tmp:
@@ -1811,7 +1859,7 @@ class DeliverableAuditPassTests(unittest.TestCase):
 
             def _truncate_before_since(led_self, seq):
                 nonlocal truncated_once
-                if not truncated_once:
+                if led_self.path == p and not truncated_once:
                     truncated_once = True
                     with Ledger(p) as wled, wled._transaction() as db:
                         db.execute("DELETE FROM events")
@@ -1827,7 +1875,10 @@ class DeliverableAuditPassTests(unittest.TestCase):
             finally:
                 if stream is not None:
                     stream.close()
+                watch_thread = svc._broadcaster._thread
                 svc.close()
+                if watch_thread is not None:
+                    watch_thread.join(timeout=2)
 
     def test_client_js_sse_sync_reset_triggers_reload_without_initial_double_fire(self):
         import shutil

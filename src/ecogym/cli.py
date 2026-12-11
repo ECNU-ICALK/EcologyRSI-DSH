@@ -1223,7 +1223,8 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
     start.add_argument("--relay-batch", type=int, default=0,
                        help="training tasks per relay stage (0: auto stratified ceil(tasks / relay_stages))")
     start.add_argument("--relay-candidates", type=int, default=0,
-                       help="parallel candidates explored per relay stage (0: auto min(4, max(2, candidates)))")
+                       help="parallel candidates explored per relay stage (0: auto, reserves beam_width + 1 when "
+                            "beam_width > 1 so Stage 2+ keeps all beam branches active)")
     start.add_argument("--force", action="store_true", help="--resume even though the ledger says it is running")
     start.add_argument("--label", default="")
     _add_timeout_args(start)

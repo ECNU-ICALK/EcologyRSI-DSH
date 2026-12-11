@@ -1,5 +1,23 @@
 # Changelog
 
+## ecogym 0.6.0（2026-12-02 至 2026-12-11 最终可交付版里程碑）— Linux 沙箱与远程代理、VEEL 经验闭环、微宇宙内置领域、Top-K 束进化与 Colab V1–V9 实证闭环修复
+
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；汇总 0.6.0 首发后至 2026-12-11 的全部架构升级、双域 Colab V1–V8 实跑归因与 V8/V9 最终交付审阅闭环修复（完整数据与分析见 `reports/colab-evolution-review-and-delivery-2026-12-11.md` 与 `reports/v8-trajectory-audit-2026-12-10/README.md`）：
+
+- **Linux 沙箱与 DSH 远程后端代理**（`8bff056`、`b36e0e4`；`episodes/sandbox.py`、`episodes/agent.py`、`cli.py`、`web/plugin/lib/index.js`）：新增 Linux 用户隔离沙箱（`bwrap`）与 Ubuntu `dist-packages` 运行时检测，支持在 Colab/Linux 服务器上完整运行智能体与裁判；新增 `ecogym dsh remote <url> [--token ...] [--proxy ...] [--off]`，本地 DSH「生态进化」面板可直接代理连接远程 `ecogym serve`。
+- **可配置网关/裁判超时、SSE 共享广播与精确卡顿记账**（`19e18e8`、`b36e0e4`；`episodes/gateway.py`、`service.py`、`web/plugin/lib/client.js`）：支持按运行配置 `GatewayTimeouts`（含首字节/流静音/流上限/收尾宽限/卡顿补偿）与 `Limits`；引入 FIFO 排队与 AIMD 429 平滑退避；共享 `_LedgerBroadcaster` 增加 SSE 保活、账本截断与原位重写哈希链检测（触发前端 `sync(reset)` 自动重载），并修复排队截止与 `lost_seconds` 统计。
+- **分组数据图谱与可验证进化经验闭环（VEEL）**（`15176ec`、`a35014a`；`evolution/atlas.py`、`experience.py`、`playbook.py`、`evidence.py`）：新增 Stage 0–1 分组数据图谱 `data_atlas` 与双折 Thresholdout 残差筛选；落地完整 VEEL 闭环（4D 归因账本 `attribution`、谱系链 `lineage_chain`、实验日志 `trial_journal`、防幻觉经验库 `experience_bank` 与 `playbook` 饱和死胡同预警）。
+- **全新内置微宇宙藻类群落领域与跨领域套件**（`0fd7ed0`、`02ae13a`、`b36e0e4`；`domains/microcosm/`、`MANIFEST.in`）：新增 `microcosm.community@1`（含内嵌实验 CSV、`ecogym.loaders/2` 与严格 15 天孔槽零撕裂对齐 `BALANCED_COMMUNITIES_B2`）、均衡跨领域套件 `ecology.cross_domain@1` 与全领域套件 `ecology.all@1`；V8 微宇宙实跑 3 代从 `0.3581` 稳步跃升至 **`0.4256`**（净增 `+0.0675`，纯模板从 `0.0000` 升至 `0.4186`）。
+- **有限宽度 Top-K 束进化与默认独立起点**（`ace98e1`、`0fd7ed0`、`02ae13a`；`evolution/beam.py`、`loop.py`、`cli.py`、`client.js`）：新增 `--beam-width 1..4` 有限宽度 Top-K 束进化（将固定候选预算均分给 Top-K 互异精英父代独立并行进化，评估后严剪回 Top-K，不膨胀回合数）；默认起点调整为独立 `seed`（`--use-prior-runs` 默认关闭），防止跨运行先验泄漏；新增 `--reuse-incumbent` 与多评审模型轮换 `--evolver-models`。
+- **Colab V1–V6 双域实证优化**（`371f0cf`、`02ae13a`、`b36e0e4`）：
+  - `effective_relay_finalists` 按 N=8 符号秩 Bonferroni 检验力上限自动收紧终审名额（消除 `k=4` `c=0` 悬崖，温室 `evo:49ad7dfb2550` 首代即采纳，`evo:f517a068ef03` 在 468 回合内 3 次采纳登顶 **`0.2067`**）；
+  - 功能正交放行（`err_corr < 0.95` / 异族 `< 0.985`）、性能重构免判重复、`AUTO_FAST_TRACK_KEEP = 0.85`、搜索 401/403 跨代熔断、接力噪声过滤与锚点校准排名；
+  - `select_local_finalists` 仅用可见数据预筛保 Beam 多样性且防 Bonferroni 坍塌（`local_pruned`）；随机型采纳轮 Winner's Curse 复用防护（保留率 `< 85%` 禁复用、随机基线缩至 2 代）；本地耗时硬上限收紧至 `90s` + `sort_index()` 性能诊断；面板新增逐代漏斗、接力/实时面板与经验诊断视图。
+- **V8/V9 逐轨迹深度审计与最终交付审阅闭环（2026-12-10 ~ 2026-12-11）**：
+  - **Fix 1–4**：超时且无合格提交（按 `tools.final() is None` 判定）并伴随高未补偿失时（≥25% 且总失时 ≥45%）判 `infra_failed` 重跑；小样本子窗（`< 35` 起点）`1/√n` 自适应子窗上限（同步 `submit()` 拒绝文案与 `selection_rule_text()`）与强双折增益时有界前折微噪容忍（`-0.015`）；搜索 401 正常/异常退出统一钳制假性卡顿；`screen_templates` 透出 `template_digest`/`cached` 与两两高相关预警。
+  - **5 项系统级进化修复与两轮 Review 15 项闭环**：过滤 `calibrated_delta <= 0` 的未复核早期亚军保 Bonferroni 检验力；中间接力阶段 0 严胜时允许最多 1 个正向踏脚石晋级下段跨批复核（全链路对齐 `render_relay_brief`/`render_beam_brief`/`loop.py`/`client.js` 标识，不放松终审门槛）；`_incumbent_baseline` 强制随机基线 2 代过期并安全池化近期无偏新鲜回合（含接力在任回合与 `src_gen < generation` 防护）；Gen 2+ 朴素起点非克隆强基线骨架重叠放行（仅在共享任务配对比较防跨子集错配）与 `_dead_horizons` 死时距检测（完整覆盖 `template/ecotk/` 业务模块）；VEEL 检测 `local_baseline_mismatch` 且 `render_experience_bank` 将单次混杂 `provisional` 条目独立展示，不再误印进「已证伪死路」。
+  - **Beam + Relay Stage 2 协同保活与测试去竞态**：`effective_relay_candidates(..., beam_width=...)` 在 `beam_width > 1` 且自动模式下至少分配 `beam_width + 1` 槽位（同步 `loop.py`、`cli.py` 与 `client.js`），避免 Stage 2 扣除携带槽位后静默禁用束搜索；`render_beam_brief` 按 `incumbent_digest`/角色准确标注在任主干、上段胜出分支与上段踏脚石并渲染 `mean_delta`；消除 `test_codebase_audit_fixes.py` SSE 原位重写竞态。
+
 ## ecogym 0.6.0 — macOS 27.2.1 上的智能体启动、修好两个停止运行的错误、确定性快速通道、从最新版本起步、更省的接力
 
 依据 2026-11-30 对 200 个进化例子的逐条复盘，以及之后的整体复查。

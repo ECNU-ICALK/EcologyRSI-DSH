@@ -56,7 +56,7 @@ from ecogym.evolution.loop import (
     ServiceDown,
     Snapshot,
 )
-from ecogym.evolution.relay import pick_stage_elites
+from ecogym.evolution.relay import effective_relay_candidates, pick_stage_elites
 from ecogym.harness import Harness, fork
 from ecogym.harness import resolve as resolve_harness
 from ecogym.kernel import clock
@@ -219,6 +219,193 @@ class BeamPrimitivesAndConfigEdgeTests(unittest.TestCase):
         self.assertEqual([e["digest"] for e in topped], ["d1", "d_inc"])
         self.assertTrue(topped[0]["advanced"])
         self.assertFalse(topped[1]["advanced"])
+
+    def test_render_beam_brief_relay_stage2_stepping_stone_and_incumbent_fallback(self) -> None:
+        g1_ranked = [
+            {"name": "r1c", "label": "g1r1c", "digest": "d_r1c_abcdef", "behavior": "b_r1c",
+             "beats_incumbent": False, "paired": 4, "better": 2, "total_tasks": 4,
+             "mean_delta": 0.002323, "hl_delta": 0.002323, "robust_delta": -0.025229,
+             "min_delta": -0.028052, "win_rate": 0.5},
+        ]
+        fallback = [
+            {"digest": "seed_inc_1234", "behavior": "b_seed", "label": "incumbent",
+             "role": "incumbent", "score": 0.1426, "delta": 0.0},
+            {"digest": "d_prev_elite", "behavior": "b_prev", "label": "g0e1",
+             "role": "elite", "score": 0.1400, "delta": -0.0026},
+        ]
+        elites = pick_stage_elites(g1_ranked, k=2, fallback_elites=fallback, allow_stepping_stone=True)
+        self.assertEqual([e["digest"] for e in elites], ["d_r1c_abcdef", "seed_inc_1234"])
+        self.assertTrue(elites[0].get("stepping_stone"))
+        self.assertEqual(elites[1].get("role"), "incumbent")
+        self.assertAlmostEqual(elites[1].get("score"), 0.1426, places=4)
+
+        # Branch 0 is Stage 1 stepping stone (NOT incumbent!) under fast_track_active=True
+        brief_b0 = render_beam_brief(
+            generation=2, branch_index=0, total_branches=2,
+            parent=elites[0], frontier=elites, branch_quota=1, beam_width=2,
+            fast_track_active=True, incumbent_digest="seed_inc_1234",
+        )
+        self.assertIn(
+            "`g1r1c`（`d_r1c_abcdef`，上段踏脚石（待跨批复核））（相对在任 +0.0023，上段 2/4 胜） ← 本分支起点",
+            brief_b0,
+        )
+        self.assertIn("`incumbent`（`seed_inc_123`，在任主干）（均分 +0.1426）", brief_b0)
+        self.assertNotIn("`g1r1c`（`d_r1c_abcdef`，在任主干", brief_b0)
+        self.assertNotIn("精英分支 #2", brief_b0)
+        self.assertIn("移植了 `g1r1c` 的 `template/`", brief_b0)
+        self.assertIn("上段暂行踏脚石，须跨批达标才可进终审", brief_b0)
+
+        # Branch 1 is incumbent fallback at idx=1 under fast_track_active=True -> full copy, NOT template transplant
+        brief_b1 = render_beam_brief(
+            generation=2, branch_index=1, total_branches=2,
+            parent=elites[1], frontier=elites, branch_quota=1, beam_width=2,
+            fast_track_active=True, incumbent_digest="seed_inc_1234",
+        )
+        self.assertIn("均已初始化为该版本的完整副本", brief_b1)
+        self.assertNotIn("移植了 `incumbent`", brief_b1)
+        self.assertIn("`incumbent`（`seed_inc_123`，在任主干）（均分 +0.1426） ← 本分支起点", brief_b1)
+
+        # Even without explicit incumbent_digest, role="incumbent" & stepping_stone/advanced still label accurately
+        brief_no_dig = render_beam_brief(
+            generation=2, branch_index=0, total_branches=2,
+            parent=elites[0], frontier=elites, branch_quota=1, beam_width=2,
+            fast_track_active=True,
+        )
+        self.assertIn("`g1r1c`（`d_r1c_abcdef`，上段踏脚石（待跨批复核））", brief_no_dig)
+        self.assertIn("`incumbent`（`seed_inc_123`，在任主干）", brief_no_dig)
+        self.assertIn("移植了 `g1r1c` 的 `template/`", brief_no_dig)
+
+        # Strict Stage 1 winner + incumbent fallback labels idx=0 as 上段胜出分支 #1 and idx=1 as 在任主干
+        strict_elites = pick_stage_elites(
+            [{"name": "r1w", "label": "g1r1w", "digest": "d_win_123456", "behavior": "b_win",
+              "beats_incumbent": True, "paired": 4, "better": 4, "total_tasks": 4, "mean_delta": 0.031}],
+            k=2, fallback_elites=fallback,
+        )
+        brief_win = render_beam_brief(
+            generation=2, branch_index=0, total_branches=2,
+            parent=strict_elites[0], frontier=strict_elites, branch_quota=1, beam_width=2,
+            incumbent_digest="seed_inc_1234",
+        )
+        self.assertIn("`g1r1w`（`d_win_123456`，上段胜出分支 #1）（相对在任 +0.0310，上段 4/4 胜）", brief_win)
+        self.assertIn("`incumbent`（`seed_inc_123`，在任主干）", brief_win)
+
+        # When 0 candidates advance in Stage 1, fallback slot #2 keeps its own delta instead of failing top's delta
+        zero_adv = pick_stage_elites(
+            [{"name": "r1bad", "label": "g1r1bad", "digest": "d_bad", "behavior": "b_bad",
+              "beats_incumbent": False, "paired": 4, "better": 1, "total_tasks": 4, "mean_delta": -0.05}],
+            k=2, fallback_elites=fallback, allow_stepping_stone=False,
+        )
+        self.assertEqual([e["digest"] for e in zero_adv], ["seed_inc_1234", "d_prev_elite"])
+        self.assertAlmostEqual(zero_adv[0]["mean_delta"], -0.05, places=6)
+        self.assertAlmostEqual(zero_adv[1]["mean_delta"], -0.0026, places=6)
+
+        # 3-stage relay: Stage 2 has 0 winners & 0 stepping stones, falling back to Stage 1 stepping stone + incumbent.
+        # Stage 1 stepping stone MUST preserve stepping_stone=True, MUST NOT inherit unrelated failing top's delta,
+        # and if re-evaluated in Stage 2 (as r2_lead) uses its own Stage 2 delta instead of another candidate's delta.
+        s2_ranked_unrelated = [
+            {"name": "r2bad", "label": "g2r2bad", "digest": "d_r2bad", "behavior": "b_r2bad",
+             "beats_incumbent": False, "paired": 4, "better": 0, "total_tasks": 4, "mean_delta": -0.05},
+        ]
+        s3_elites_unseen = pick_stage_elites(
+            s2_ranked_unrelated, k=2, fallback_elites=elites, allow_stepping_stone=True,
+        )
+        self.assertTrue(s3_elites_unseen[0].get("stepping_stone"))
+        self.assertEqual(s3_elites_unseen[0].get("role"), "stepping_stone")
+        self.assertAlmostEqual(s3_elites_unseen[0]["mean_delta"], 0.002323, places=6)
+        s3_brief = render_beam_brief(
+            generation=2, branch_index=0, total_branches=2,
+            parent=s3_elites_unseen[0], frontier=s3_elites_unseen, branch_quota=1, beam_width=2,
+        )
+        self.assertIn("`g1r1c`（`d_r1c_abcdef`，上段踏脚石（待跨批复核））（相对在任 +0.0023，上段 2/4 胜）", s3_brief)
+        self.assertIn("`incumbent`（`seed_inc_123`，在任主干）", s3_brief)
+
+        s2_ranked_with_carried = [
+            {"name": "r2_lead", "label": "g1r1c", "digest": "d_r1c_abcdef", "behavior": "b_r1c",
+             "beats_incumbent": False, "paired": 4, "better": 1, "total_tasks": 4, "mean_delta": -0.012},
+            {"name": "r2bad", "label": "g2r2bad", "digest": "d_r2bad", "behavior": "b_r2bad",
+             "beats_incumbent": False, "paired": 4, "better": 0, "total_tasks": 4, "mean_delta": -0.05},
+        ]
+        s3_elites_carried = pick_stage_elites(
+            s2_ranked_with_carried, k=2, fallback_elites=elites, allow_stepping_stone=True,
+        )
+        self.assertTrue(s3_elites_carried[0].get("stepping_stone"))
+        self.assertAlmostEqual(s3_elites_carried[0]["mean_delta"], -0.012, places=6)
+        self.assertEqual(s3_elites_carried[0]["better"], 1)
+
+        # Stage 2 zero-advance after Stage 1 strict winner preserves stage_winner role (never mislabeled as 在任主干)
+        s3_after_win = pick_stage_elites(
+            s2_ranked_unrelated, k=2, fallback_elites=strict_elites, allow_stepping_stone=False,
+        )
+        self.assertEqual(s3_after_win[0].get("role"), "stage_winner")
+        self.assertAlmostEqual(s3_after_win[0]["mean_delta"], 0.031, places=6)
+        s3_win_brief = render_beam_brief(
+            generation=2, branch_index=0, total_branches=2,
+            parent=s3_after_win[0], frontier=s3_after_win, branch_quota=1, beam_width=2,
+        )
+        self.assertIn("`g1r1w`（`d_win_123456`，上段胜出分支 #1）（相对在任 +0.0310，上段 4/4 胜）", s3_win_brief)
+        self.assertIn("`incumbent`（`seed_inc_123`，在任主干）", s3_win_brief)
+
+        # Zero incumbents in frontier (2 Stage-1 winners) with fast_track_active=True: BOTH branches transplant template
+        two_winners = pick_stage_elites(
+            [
+                {"name": "r1w1", "label": "g1r1w1", "digest": "d_w1_1234567", "behavior": "b_w1",
+                 "beats_incumbent": True, "paired": 4, "better": 4, "total_tasks": 4, "mean_delta": 0.035},
+                {"name": "r1w2", "label": "g1r1w2", "digest": "d_w2_1234567", "behavior": "b_w2",
+                 "beats_incumbent": True, "paired": 4, "better": 3, "total_tasks": 4, "mean_delta": 0.022},
+            ],
+            k=2, fallback_elites=fallback,
+        )
+        for b_idx, lbl in ((0, "g1r1w1"), (1, "g1r1w2")):
+            b_txt = render_beam_brief(
+                generation=2, branch_index=b_idx, total_branches=2,
+                parent=two_winners[b_idx], frontier=two_winners, branch_quota=1, beam_width=2,
+                fast_track_active=True, incumbent_digest="seed_inc_1234",
+            )
+            self.assertIn(f"移植了 `{lbl}` 的 `template/`", b_txt)
+            self.assertNotIn("在任主干", b_txt)
+            self.assertIn("上段胜出分支 #1", b_txt)
+            self.assertIn("上段胜出分支 #2", b_txt)
+
+        # evolver.brief() also labels non-beam Stage-2 stepping stones accurately and reflects fast-track transplant
+        from ecogym.evaluation import Bench
+        from ecogym.evolution.evolver import brief as evolver_brief
+        from ecogym.evolution.relay import render_relay_brief
+
+        bench_brief = Bench.open("microcosm.b2.community@1")
+        fake_task = bench_brief.task
+        fake_inc = SimpleNamespace(digest="seed_inc_1234", agent=AgentSpec(model="m", reasoning_effort="low"))
+        fake_suite = SimpleNamespace(
+            id="demo", title="Demo",
+            gates=SimpleNamespace(test="t", confidence=0.95, min_delta=0.005, task_cap=0.03, max_horizon_loss=()),
+        )
+        ss_relay_md = render_relay_brief(
+            generation=1, stage=2, total_stages=2, stage_tasks=[fake_task],
+            prior_stages=[{
+                "stage": 1, "tasks": [fake_task.id],
+                "leader": {"advanced": True, "stepping_stone": True, "label": "g1r1c", "digest": "d_r1c_abcdef",
+                           "mean_delta": 0.0023, "better": 2, "paired": 4},
+                "ranking": g1_ranked,
+            }],
+            starting_label="g1r1c", starting_digest="d_r1c_abcdef",
+            incumbent_digest="seed_inc_1234", final_limit=2,
+        )
+        ev_ss_md = evolver_brief(
+            generation=1, suite=fake_suite, tasks=[fake_task], benches={fake_task.id: bench_brief},
+            names=["a"], repeats=1, episode_minutes=10.0, episode_tokens=100_000, model=None,
+            incumbent=fake_inc, limits=Limits(30, 10, 60), forbidden=(), minutes=10.0, tokens=100_000,
+            deadline=1e12, archived={"g1r1c": fake_inc}, relay_note=ss_relay_md, starting_label="g1r1c",
+        )
+        self.assertIn("上一阶段暂行踏脚石 `g1r1c`", ev_ss_md)
+        self.assertNotIn("上一阶段胜出版本 `g1r1c`", ev_ss_md)
+        ev_ft_md = evolver_brief(
+            generation=2, suite=fake_suite, tasks=[fake_task], benches={fake_task.id: bench_brief},
+            names=["a"], repeats=1, episode_minutes=10.0, episode_tokens=100_000, model=None,
+            incumbent=fake_inc, limits=Limits(30, 10, 60), forbidden=(), minutes=10.0, tokens=100_000,
+            deadline=1e12, archived={"g1r1c": fake_inc}, relay_note="## 束进化\n", starting_label="g1r1c",
+            fast_track_note="快速通道激活",
+        )
+        self.assertIn("保留在任版本非模板外壳并移植了本分支进化起点 `g1r1c`", ev_ft_md)
+        self.assertNotIn("每个都已是", ev_ft_md)
 
     def test_select_top_k_frontier_never_locks_seed_or_stale_passed_elites(self) -> None:
         # 1) Gen 0 seed (0.146, passed=True on inc_entry) -> Gen 1 adopts g1a (0.184) and g1b (0.182, passed=False).
@@ -572,6 +759,150 @@ class MultiGenBeamRelayAndReuseTests(unittest.TestCase):
         self.assertFalse(any(x.startswith("incumbent:") for x in ep_by_stage[None]))
         round1 = evo.view(run_id)["rounds"][-1]
         self.assertEqual(len(round1["relay_stages"][0]["elites"]), 2)
+
+    def test_beam_relay_auto_candidates_keeps_stage2_beam_active_and_labels_stepping_stone(self) -> None:
+        # 1) Unit checks for effective_relay_candidates with beam_width
+        self.assertEqual(effective_relay_candidates(2, 0), 2)  # backwards-compatible default beam_width=1
+        self.assertEqual(effective_relay_candidates(2, 0, beam_width=2), 3)
+        self.assertEqual(effective_relay_candidates(1, 0, beam_width=2), 3)
+        self.assertEqual(effective_relay_candidates(4, 0, beam_width=2), 4)
+        self.assertEqual(effective_relay_candidates(2, 0, beam_width=3), 4)
+        self.assertEqual(effective_relay_candidates(2, 0, beam_width=4), 5)
+        self.assertEqual(effective_relay_candidates(2, 0, beam_width=10), 5)  # clamped to MAX_BEAM_WIDTH=4
+        self.assertEqual(effective_relay_candidates(2, 4, beam_width=2), 4)  # manual override respected
+
+        # 2) End-to-end relay generation with candidates=2, beam_width=2, relay_stages=2, relay_candidates=0:
+        #    Stage 1 auto-scales to 3 candidates and yields a true stepping stone (2/4 split, mean=+0.0025,
+        #    hl=+0.0025, robust=-0.023 <= 0); Stage 2 reserves 1 slot for carried stepping stone and STILL has
+        #    new_budget=2 so BOTH beam branches (-r2-b1 stepping stone & -r2-b2 incumbent) run with accurate labels!
+        config = EvolveConfig(
+            suite="synthetic.beam", generations=1, candidates=2, repeats=1,
+            concurrency=2, beam_width=2, relay_stages=2, relay_candidates=0, relay_batch=4,
+            evolver_minutes=30, reuse_incumbent=True,
+        )
+        # Episode estimator matches auto stage_cands=3: round0=4, later = 4*1*2 (final, reused inc) + 2*4*3 (relay) = 32
+        self.assertEqual(config.episodes_per_round(4), (4, 32))
+        run_id = "evo:beamrelayauto"
+        self._init_run(run_id, config)
+        with Ledger(self.ledger_path) as ledger:
+            ledger.append(run_id, "round_started", {"generation": 0, "incumbent": "seed",
+                                                    "guidance": {t.id: None for t in self.tasks}})
+            ledger.append(run_id, "round_planned", {"id": "p0", "measurement": "m-auto"})
+            ledger.append(run_id, "episodes_finished", {
+                "generation": 0,
+                "episodes": [
+                    {"episode": f"ep:g0-{t.id}", "task": t.id, "harness": "seed", "role": "incumbent",
+                     "candidate": None, "replicate": 0, "guidance": None, "status": "finished",
+                     "score": 0.14, "predictions": str(self.root / f"g0-{t.id}.npz")}
+                    for t in self.tasks
+                ],
+            })
+            ledger.append(run_id, "round_finished", {"generation": 0, "incumbent": "seed", "outcome": "baseline"})
+
+        with patch("ecogym.evolution.loop.suite_spec", return_value=self.suite):
+            evo = Evolution(config, self.ledger_path)
+
+        harnesses = {
+            dig: _fake_harness(dig, dig)
+            for dig in ("seed", "r1_ss", "r1_bad1", "r1_bad2", "r2_b1_a", "r2_b2_a")
+        }
+        # On 4 tasks vs seed=0.14: deltas [+0.015, +0.023, -0.002, -0.026] ->
+        # better=2/4, mean=+0.0025, hl=+0.0025, robust=-0.023 <= 0 -> beats_incumbent=False, stepping_stone=True!
+        per_task_scores: dict[tuple[str, str], float] = {
+            ("r1_ss", "t0"): 0.155, ("r1_ss", "t1"): 0.163, ("r1_ss", "t2"): 0.138, ("r1_ss", "t3"): 0.114,
+            ("r1_bad1", "t0"): 0.10, ("r1_bad1", "t1"): 0.10, ("r1_bad1", "t2"): 0.10, ("r1_bad1", "t3"): 0.10,
+            ("r1_bad2", "t0"): 0.11, ("r1_bad2", "t1"): 0.11, ("r1_bad2", "t2"): 0.11, ("r1_bad2", "t3"): 0.11,
+            ("r2_b1_a", "t0"): 0.20, ("r2_b1_a", "t1"): 0.20, ("r2_b1_a", "t2"): 0.20, ("r2_b1_a", "t3"): 0.20,
+            ("r2_b2_a", "t0"): 0.19, ("r2_b2_a", "t1"): 0.19, ("r2_b2_a", "t2"): 0.19, ("r2_b2_a", "t3"): 0.19,
+        }
+        calls: list[dict[str, object]] = []
+        ep_n = {"n": 0}
+
+        def fake_run_evolver(**kwargs):
+            tag = kwargs.get("stage_tag") or ""
+            quota = kwargs["settings"].candidates
+            calls.append({
+                "tag": tag,
+                "quota": quota,
+                "starting": kwargs["starting"].digest if kwargs.get("starting") is not None else None,
+                "relay_note": kwargs.get("relay_note") or "",
+            })
+            if tag == "-r1":
+                picks = ["r1_ss", "r1_bad1", "r1_bad2"][:quota]
+            elif tag == "-r2-b1":
+                picks = ["r2_b1_a"][:quota]
+            else:
+                picks = ["r2_b2_a"][:quota]
+            return {
+                "session": {"status": "finished", "seconds": 5.0, "tokens": 1000, "metered_tokens": 500,
+                            "llm_calls": 2, "answered_calls": 2, "failed_calls": 0, "final_text": "ok"},
+                "candidates": [
+                    {"name": "abcd"[i], "status": "proposed", "ok": True, "digest": dig,
+                     "harness": harnesses[dig], "summary": dig, "proposal": "p" * 100,
+                     "agent": asdict(harnesses[dig].agent), "changes": [], "problems": [], "warnings": []}
+                    for i, dig in enumerate(picks)
+                ],
+            }
+
+        def fake_ep(rid, generation, harness, role, name, task, replicate, snapshot, plan_id,
+                    first_attempt, *, relay_stage=None):
+            ep_n["n"] += 1
+            sc = per_task_scores.get((harness.digest, task.id), 0.14)
+            return {
+                "episode": f"ep:{ep_n['n']}", "task": task.id, "harness": harness.digest, "role": role,
+                "candidate": name, "replicate": replicate, "guidance": snapshot.guidance[task.id],
+                "status": "finished", "score": sc,
+                "predictions": str(self.root / f"ep_auto{ep_n['n']}.npz"), "predictions_digest": "sha",
+                "tokens": 100, "metered_tokens": 50, "seconds": 1.0,
+                **({"relay_stage": relay_stage} if relay_stage is not None else {}),
+            }
+
+        with (
+            patch("ecogym.evolution.loop.resolve", side_effect=harnesses.get),
+            patch("ecogym.evolution.loop.behavior_digest", side_effect=lambda h: f"beh:{h.digest}"),
+            patch("ecogym.evolution.loop.run_evolver", side_effect=fake_run_evolver),
+            patch("ecogym.evolution.loop.expert.guidance", return_value=[]),
+            patch(
+                "ecogym.evolution.loop.compare_suite",
+                side_effect=lambda p, g, m, confidence=0.95, **kw: _fake_decision(
+                    delta=float(p[0].candidate[0]) - float(p[0].incumbent[0]), adopted=True,
+                    cand_score=float(p[0].candidate[0]), inc_score=float(p[0].incumbent[0]),
+                    tasks=self.tasks, confidence=confidence,
+                ),
+            ),
+            patch.object(evo, "_measurement", return_value="m-auto"),
+            patch.object(evo, "_episode", side_effect=fake_ep),
+            patch.object(evo, "_evaluation", side_effect=lambda e: e["score"]),
+            patch.object(evo, "_record_template_attribution"),
+            patch.object(evo, "_record_round_playbook"),
+        ):
+            view = evo.view(run_id)
+            evo._round(run_id, view, evo.state(view))
+
+        by_tag = {str(c["tag"]): c for c in calls}
+        self.assertEqual(by_tag["-r1"]["quota"], 3)
+        # Stage 2 MUST keep BOTH beam branches active (1 slot each + 1 carried stepping stone = 3 total)
+        self.assertIn("-r2-b1", by_tag)
+        self.assertIn("-r2-b2", by_tag)
+        self.assertEqual((by_tag["-r2-b1"]["quota"], by_tag["-r2-b2"]["quota"]), (1, 1))
+        self.assertEqual(by_tag["-r2-b1"]["starting"], "r1_ss")
+        self.assertEqual(by_tag["-r2-b2"]["starting"], "seed")
+        # Beam brief passed to Stage 2 branches MUST label r1_ss as stepping stone (NOT 在任主干) and seed as 在任主干
+        note_b1 = str(by_tag["-r2-b1"]["relay_note"])
+        note_b2 = str(by_tag["-r2-b2"]["relay_note"])
+        self.assertIn(
+            "`g1r1a`（`r1_ss`，上段踏脚石（待跨批复核））（相对在任 +0.0025，上段 2/4 胜） ← 本分支起点",
+            note_b1,
+        )
+        self.assertIn("`seed`（`seed`，在任主干）（均分 +0.1400）", note_b1)
+        self.assertNotIn("`g1r1a`（`r1_ss`，在任主干", note_b1)
+        self.assertIn("`seed`（`seed`，在任主干）（均分 +0.1400） ← 本分支起点", note_b2)
+        self.assertNotIn("精英分支 #2", note_b2)
+        # Relay brief in beam_mode MUST NOT falsely tell Branch 2 (seed) that candidates/ was copied from g1r1a!
+        self.assertIn("本阶段束进化分工", note_b2)
+        self.assertIn("上段暂行领跑（踏脚石）", note_b2)
+        self.assertNotIn("已经初始化为 `g1r1a` 的完整副本", note_b2)
+        self.assertNotIn("已经初始化为 `g1r1a` 的完整副本", note_b1)
 
     def test_reuse_incumbent_safety_fallbacks_early_prune_and_outage_detection(self) -> None:
         config = EvolveConfig(
@@ -1755,19 +2086,62 @@ class ColdStartOverlapRuntimeCapAndPromptTests(unittest.TestCase):
                 self.assertFalse(res_strong["ok"])
                 self.assertTrue(any("改动重叠度高达" in p for p in res_strong["problems"]), res_strong["problems"])
 
-            # 5) Stagnant round (stagnant_rounds=1) or Gen 2 keeps strict HARD_OVERLAP_EDITS!
-            for label, gen, stag in (("g1_stag", 1, 1), ("g2_nostag", 2, 0)):
-                ws_s = root / label
-                tools_s = self._make_tools(ws_s, bench, generation=gen, stagnant_rounds=stag)
-                self._write_paired_baseline(ws_s / "work" / "candidates" / "a" / "template" / "predictor.py", "ridge")
-                self._write_paired_baseline(
-                    ws_s / "work" / "candidates" / "b" / "template" / "predictor.py", "ridge_gbdt"
-                )
-                with patch("ecogym.evolution.evolver.judge_program", side_effect=make_judge(pred_naive)):
-                    self.assertTrue(tools_s.check_candidate("a")["ok"])
-                    res_s = tools_s.check_candidate("b")
-                    self.assertFalse(res_s["ok"], label)
-                    self.assertTrue(any("改动重叠度高达" in p for p in res_s["problems"]), res_s["problems"])
+            # 5) Gen 2+ still on a naive template (0 prior template adoptions, e.g. evo:de3b6808d394 Gen 2)
+            #    STILL relaxes scaffolding overlap for distinct non-clonal paired baselines (err_corr < 0.995),
+            #    while hard-rejecting near-clonal siblings (err_corr >= 0.995) AND strong Gen 2 incumbents (> 0.05)!
+            ws_g2_naive = root / "g2_still_naive"
+            tools_g2n = self._make_tools(ws_g2_naive, bench, generation=2, stagnant_rounds=1)
+            self._write_paired_baseline(
+                ws_g2_naive / "work" / "candidates" / "a" / "template" / "predictor.py", "ridge"
+            )
+            self._write_paired_baseline(
+                ws_g2_naive / "work" / "candidates" / "b" / "template" / "predictor.py", "ridge_gbdt"
+            )
+            with patch("ecogym.evolution.evolver.judge_program", side_effect=make_judge(pred_naive)):
+                self.assertTrue(tools_g2n.check_candidate("a")["ok"])
+                res_g2n = tools_g2n.check_candidate("b")
+                self.assertTrue(res_g2n["ok"], res_g2n)
+                self.assertTrue(any("冷启动放行提醒" in w for w in res_g2n["warnings"]), res_g2n["warnings"])
+
+            # Near-clonal twin (err_corr >= 0.995, tiny score gap) on Gen 2 naive seed MUST STILL be hard-rejected!
+            pred_clonal = actual + 0.50 * shared_err + 0.005 * extra_err  # err_corr > 0.9999 with pred_ridge
+            ws_g2_clonal = root / "g2_naive_clonal"
+            tools_g2c = self._make_tools(ws_g2_clonal, bench, generation=2, stagnant_rounds=1)
+            self._write_paired_baseline(
+                ws_g2_clonal / "work" / "candidates" / "a" / "template" / "predictor.py", "ridge"
+            )
+            self._write_paired_baseline(
+                ws_g2_clonal / "work" / "candidates" / "b" / "template" / "predictor.py", "ridge_gbdt"
+            )
+
+            def judge_clonal(b, tpl_dir, stg, runtime, limits=None, cancel=None):
+                src = (tpl_dir / "predictor.py").read_text(encoding="utf-8")
+                if "HistGradientBoostingRegressor(max_depth=3)" in src:
+                    return self._mock_eval(b, pred_clonal, forecast_digest="fd-clonal")
+                if "Ridge(alpha=1.0)" in src:
+                    return self._mock_eval(b, pred_ridge, forecast_digest="fd-ridge")
+                return self._mock_eval(b, pred_naive, forecast_digest="fd-inc")
+
+            with patch("ecogym.evolution.evolver.judge_program", side_effect=judge_clonal):
+                self.assertTrue(tools_g2c.check_candidate("a")["ok"])
+                res_g2c = tools_g2c.check_candidate("b")
+                self.assertFalse(res_g2c["ok"])
+                self.assertTrue(any("改动重叠度高达" in p for p in res_g2c["problems"]), res_g2c["problems"])
+
+            # Gen 2 with an ALREADY-STRONG incumbent (> 0.05) keeps strict HARD_OVERLAP_EDITS!
+            ws_g2_strong = root / "g2_strong_inc"
+            tools_g2s = self._make_tools(ws_g2_strong, bench, generation=2, stagnant_rounds=0)
+            self._write_paired_baseline(
+                ws_g2_strong / "work" / "candidates" / "a" / "template" / "predictor.py", "ridge"
+            )
+            self._write_paired_baseline(
+                ws_g2_strong / "work" / "candidates" / "b" / "template" / "predictor.py", "ridge_gbdt"
+            )
+            with patch("ecogym.evolution.evolver.judge_program", side_effect=make_judge(pred_strong_inc)):
+                self.assertTrue(tools_g2s.check_candidate("a")["ok"])
+                res_g2s = tools_g2s.check_candidate("b")
+                self.assertFalse(res_g2s["ok"])
+                self.assertTrue(any("改动重叠度高达" in p for p in res_g2s["problems"]), res_g2s["problems"])
 
             # 6) Identical template trees with trivial non-template diff MUST STILL be hard-rejected!
             ws_same_tpl = root / "g1_same_tpl"

@@ -546,6 +546,13 @@ def discover_methods(
             session, crashed = error.session, f"{type(error).__name__}: {error}"[:1000]
     finally:
         shutil.rmtree(root, ignore_errors=True)
+    auth_failed = aborted_auth or _any_auth_failed()
+    if auth_failed:
+        # Search-API 401/403 failure (fast-abort or clean exit while gateway.failing is set) is not a chat-model
+        # outage: clamp any deadline-extrapolated stall to actual elapsed seconds so builder stall accounting is exact.
+        cap = round(max(0.0, float(session.seconds)), 1)
+        session.stalled_seconds = min(float(session.stalled_seconds), cap)
+        session.lost_seconds = min(float(session.lost_seconds), cap)
     sources, search_leads, queries = discovery_sources(trajectory)
     # and the queries the session's tool calls name: the search log alone depends on how DSH words its request
     issued = [query for query in session.activity.get("web_queries") or () if isinstance(query, str) and query.strip()]
@@ -553,7 +560,7 @@ def discover_methods(
         handoff = discovery_handoff(records, sources, year=publication_year, queries=[*queries, *issued])
     return {**handoff, "minutes_budget": minutes, "token_budget": tokens, "sealed_at": time.time(),
             "search_leads": search_leads, "session": session.to_dict(),
-            **({"search_auth_failed": True} if (aborted_auth or _any_auth_failed()) else {}),
+            **({"search_auth_failed": True} if auth_failed else {}),
             **({"error": crashed} if crashed else {})}, session
 
 

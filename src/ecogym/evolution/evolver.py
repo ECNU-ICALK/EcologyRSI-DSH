@@ -179,7 +179,7 @@ VARIANT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$")
 ARCHIVE_LIMIT = 24  # earlier candidates copied into the evolver's archive/
 SIMILAR_EDITS = 0.5  # two candidates sharing this share of their added lines get a warning
 HARD_OVERLAP_EDITS = 0.65  # share at or above which twin candidates are rejected to protect Bonferroni power
-COLD_START_NAIVE_LOCAL_SCORE = 0.05  # incumbent local mean <= this on Gen 1 non-stagnant start is naive cold-start
+COLD_START_NAIVE_LOCAL_SCORE = 0.05  # incumbent local mean <= this marks a naive cold-start template (Gen 1+)
 FUNCTIONAL_ORTHOGONAL_ERR_CORR = 0.95  # local err_corr below which textual scaffolding overlap is functionally distinct
 FAMILY_ORTHOGONAL_ERR_CORR = 0.985  # local err_corr ceiling when two candidates also use distinct ML model families
 # Strictly below SCREEN_TASK_TOTAL_SECONDS (120s) so 90-119s slow/O(T^2) templates finish local judging and hit
@@ -1842,20 +1842,26 @@ class EvolverTools:
         ]
         return (sum(scores) / len(scores)) if scores else None
 
-    def _cached_template_sig(self, tpl_digest: str | None) -> tuple[str, ...] | None:
+    def _cached_template_reports(self, tpl_digest: str | None) -> dict[str, dict[str, Any]] | None:
         if not tpl_digest:
             return None
         all_benches = self._all_benches()
         if not all_benches:
             return None
         bench_digs = tuple(b.digest for b in all_benches)
-        task_ids = [b.task.id for b in all_benches]
         shared_key = smoke_cache_key(LOCAL_STAGE, tpl_digest, bench_digs, self.limits)
         with self._lock:
             reports = self._judged.get((tpl_digest, bench_digs))
             if reports is None and self._shared_judged is not None:
                 reports = self._shared_judged.get(shared_key)
-        return _template_signature(reports, task_ids) if reports is not None else None
+        return reports
+
+    def _cached_template_sig(self, tpl_digest: str | None) -> tuple[str, ...] | None:
+        reports = self._cached_template_reports(tpl_digest)
+        if reports is None:
+            return None
+        task_ids = [b.task.id for b in self._all_benches()]
+        return _template_signature(reports, task_ids)
 
     def _cold_start_template_relaxation(
         self,
@@ -1865,19 +1871,17 @@ class EvolverTools:
         edits: Mapping[str, tuple[set[str], set[str]]] | None,
         use_collected: bool = False,
     ) -> bool:
-        """Downgrade textual scaffolding overlap to a soft warning for paired Gen-1 strong-baseline templates.
+        """Downgrade textual scaffolding overlap to a soft warning while starting from a naive template.
 
-        On a non-stagnant Gen 1 cold start from a naive template (local mean <= 0.05), two genuinely different
-        strong baselines (e.g., pure exogenous Ridge vs exogenous Ridge+HistGBDT) necessarily share most of
-        their data/exogenous-alignment/refit scaffolding relative to the naive seed template, inflating line
-        overlap above ``HARD_OVERLAP_EDITS`` even when they represent a clean A/B comparison. Identical
-        predictions (``sig``), identical template trees, strong starting bases (e.g. Stage 2 leaders > 0.05),
-        and non-template prose clones remain hard-rejected; strict ``HARD_OVERLAP_EDITS`` applies once a strong
-        template is adopted or ``stagnant_rounds >= 1``.
+        Whenever both candidates start from a naive template (local mean <= ``COLD_START_NAIVE_LOCAL_SCORE``,
+        including Gen 2+ after 0 prior template adoptions), two genuinely different strong baselines (e.g., pure
+        exogenous Ridge vs exogenous Ridge+HistGBDT) necessarily share most of their data/exogenous-alignment/refit
+        scaffolding relative to the tiny naive seed template, inflating line overlap above ``HARD_OVERLAP_EDITS``.
+        Identical predictions (``sig``), identical template trees, near-clonal siblings (``err_corr >=
+        CLONAL_SIBLING_ERR_CORR`` with narrow score gap), strong starting bases (incumbent or Stage-1 leader > 0.05),
+        and non-template prose clones remain strictly hard-rejected.
         """
 
-        if self.generation != 1 or self.stagnant_rounds > 0:
-            return False
         if not self._template_overlap_eligible(name, other, edits):
             return False
         if use_collected:
@@ -1913,6 +1917,50 @@ class EvolverTools:
             return False
         if my_sig is not None and other_sig is not None and my_sig == other_sig:
             return False
+        all_benches = self._all_benches()
+        my_evals = self._get_cached_evals(LOCAL_STAGE, my_dig, all_benches, allow_subset=not use_collected)
+        if my_evals is None:
+            return False
+        other_evals = self._get_cached_evals(LOCAL_STAGE, other_dig, all_benches, allow_subset=not use_collected)
+        if other_evals is None:
+            return False
+        common_tasks = sorted(set(my_evals) & set(other_evals))
+        if not common_tasks:
+            return False
+        corr = multi_task_error_correlation(my_evals, other_evals)
+        if corr is not None and corr >= CLONAL_SIBLING_ERR_CORR:
+            my_reps = self._cached_template_reports(my_dig) or {}
+            other_reps = self._cached_template_reports(other_dig) or {}
+            my_scores: list[float] = []
+            other_scores: list[float] = []
+            for tid in common_tasks:
+                mr = my_reps.get(tid)
+                or_ = other_reps.get(tid)
+                mv = mr.get("score") if isinstance(mr, Mapping) and mr.get("status") == "ok" else None
+                ov = or_.get("score") if isinstance(or_, Mapping) and or_.get("status") == "ok" else None
+                both_rep_scores = (
+                    isinstance(mv, (int, float))
+                    and not isinstance(mv, bool)
+                    and math.isfinite(float(mv))
+                    and isinstance(ov, (int, float))
+                    and not isinstance(ov, bool)
+                    and math.isfinite(float(ov))
+                )
+                if both_rep_scores:
+                    m_val, o_val = float(mv), float(ov)
+                else:
+                    m_val, o_val = float(my_evals[tid].score()), float(other_evals[tid].score())
+                if math.isfinite(m_val) and math.isfinite(o_val):
+                    my_scores.append(m_val)
+                    other_scores.append(o_val)
+            my_mean = (sum(my_scores) / len(my_scores)) if my_scores else None
+            other_mean = (sum(other_scores) / len(other_scores)) if other_scores else None
+            if (
+                my_mean is None
+                or other_mean is None
+                or abs(my_mean - other_mean) < CLONAL_SIBLING_SCORE_GAP
+            ):
+                return False
         checked_inc = False
         for cand in (name, other):
             base = self.bases.get(cand)
@@ -1975,8 +2023,8 @@ class EvolverTools:
                 ):
                     found.append(
                         f"冷启动放行提醒：候选 {name} 与 {other} 共享较多模板骨架代码（行重叠 {share:.0%}），"
-                        f"因当前为第 1 代朴素起点（本地均分 ≤ {COLD_START_NAIVE_LOCAL_SCORE:.2f}），"
-                        "已降级为软提醒放行以支持强基线成对对照（逐时刻预测完全一致仍会被拦截）。"
+                        f"因当前仍处于朴素模板冷启动起点（本地均分 ≤ {COLD_START_NAIVE_LOCAL_SCORE:.2f}），"
+                        "已降级为软提醒放行以支持强基线成对对照（逐时刻预测完全一致或同质克隆仍会被拦截）。"
                     )
                     continue
             base = self.bases.get(name)
@@ -2001,9 +2049,10 @@ class EvolverTools:
 
         Allows candidates that share common feature/profile scaffolding relative to a naive baseline when their
         verified local validation predictions are functionally orthogonal (``err_corr < 0.95``, or distinct model
-        families with ``err_corr < 0.985``), or during a non-stagnant Gen 1 cold start from a naive template
-        (local mean <= 0.05) where paired strong-baseline comparisons necessarily share exogenous/refit scaffolding
-        (identical predictions ``sig`` and non-template prose clones are still hard-rejected).
+        families with ``err_corr < 0.985``), or while starting from a naive template (local mean <= 0.05, including
+        Gen 2+ after 0 prior template adoptions) where paired strong-baseline comparisons necessarily share
+        exogenous/refit scaffolding (identical predictions ``sig``, near-clonal siblings ``err_corr >= 0.995``
+        with narrow score gap, and non-template prose clones are still hard-rejected).
         """
 
         problems = []
@@ -2172,7 +2221,7 @@ class EvolverTools:
                 checked_tpl_families = cand_tpl_families
                 predictor_changed = any(item["path"] == "template/predictor.py" for item in changes)
                 predictor_code_changed = any(
-                    item["path"].startswith("template/") and not item["path"].startswith("template/ecotk/")
+                    item["path"].startswith("template/") and item["path"] != "template/ecotk/backtest.py"
                     for item in changes
                 )
                 if predictor_code_changed:
@@ -2234,6 +2283,7 @@ class EvolverTools:
                 warnings.extend(template_warnings(
                     reports, reference, main=self.smoke.task.id,
                     predictor_changed=predictor_changed,
+                    runtime_changed=predictor_code_changed,
                     template_dir=staging / "template",
                     target_count=len(getattr(self.smoke.task, "targets", ())),
                 ))
@@ -2941,6 +2991,93 @@ class EvolverTools:
                                 list(pool.map(_run_pre_variant, p_wave))
         results.sort(key=self._screen_sort_key)
         elapsed_screen = round(time.monotonic() - started, 1)
+        if self.stagnant_rounds >= 1:
+            slot_hint = (
+                f"（槽位 {'/'.join(sorted(self.paradigm_switch_slots))}）"
+                if self.paradigm_switch_slots
+                else ""
+            )
+            for item in results:
+                ec_val = item.get("err_corr")
+                gain_val = item.get("gain")
+                breakthrough = (
+                    isinstance(gain_val, (int, float))
+                    and not isinstance(gain_val, bool)
+                    and float(gain_val) >= PARADIGM_SWITCH_BREAKTHROUGH_GAIN
+                )
+                if (
+                    item.get("status") == "ok"
+                    and isinstance(ec_val, (int, float))
+                    and float(ec_val) >= PARADIGM_SWITCH_MAX_ERR_CORR
+                    and not breakthrough
+                ):
+                    item["novelty_warning"] = (
+                        f"停滞期高相关预警：与在任模板本地误差相关性高达 {float(ec_val):.4f}"
+                        f"（≥ 上限 {PARADIGM_SWITCH_MAX_ERR_CORR}），"
+                        f"若直接放进范式切换槽位{slot_hint}将在 check_candidate 被硬拦截。"
+                    )
+        # Compute zero-extra-cost pairwise error correlations among ok variants in this batch so the evolver
+        # spots near-clonal pairs BEFORE copying them to candidates/ and hitting check_candidate overlap rejection.
+        ok_digests = [
+            (str(item.get("name") or ""), tpl_digests.get(str(item.get("name") or "")))
+            for item in results
+            if item.get("status") == "ok" and tpl_digests.get(str(item.get("name") or ""))
+        ]
+        high_corr_pairs: list[dict[str, Any]] = []
+        if len(ok_digests) >= 2:
+            evals_by_name = {
+                vname: self._get_cached_evals(LOCAL_STAGE, vdig, active_benches)
+                for vname, vdig in ok_digests
+            }
+            for i in range(len(ok_digests)):
+                na, da = ok_digests[i]
+                ea = evals_by_name.get(na)
+                if not ea:
+                    continue
+                for j in range(i + 1, len(ok_digests)):
+                    nb, db = ok_digests[j]
+                    eb = evals_by_name.get(nb)
+                    if not eb:
+                        continue
+                    pair_ec = 1.0 if da == db else multi_task_error_correlation(ea, eb)
+                    if pair_ec is not None and pair_ec >= FUNCTIONAL_ORTHOGONAL_ERR_CORR:
+                        high_corr_pairs.append({"pair": [na, nb], "err_corr": round(float(pair_ec), 4)})
+            high_corr_pairs.sort(key=lambda item: -item["err_corr"])
+            high_corr_pairs = high_corr_pairs[:6]
+        cache_hits = [str(item.get("name") or "") for item in results if item.get("cached")]
+        judged_items = [item for item in results if item.get("status") in ("ok", "failed")]
+        need_cache_note = bool(
+            cache_hits
+            and (
+                len(cache_hits) == len(judged_items)
+                or any(item.get("cached") and item.get("mean") == 0.0 for item in results)
+            )
+        )
+        cache_note = (
+            f"缓存提示：变体 {'、'.join(cache_hits)} 的目录内容摘要（template_digest）与此前筛过的结果完全一致，"
+            "本次直接复用了缓存（并非按目录名缓存）；若你刚改的是 candidates/<名>/template/，"
+            "请先同步复制到 variants/<变体名>/ 再筛。"
+            if need_cache_note
+            else ""
+        )
+        dead_h_items = [
+            f"{item['name']}({','.join(f'h={h}' for h in item['dead_horizons'])})"
+            for item in results
+            if item.get("status") == "ok" and item.get("dead_horizons")
+        ]
+        dead_h_note = (
+            f"死时距提醒：变体 {'、'.join(dead_h_items[:4])} 存在整时距本地技能全为 0（退化回朴素基线），"
+            "请排查该时距的启用门槛或异常静默回退，避免白白损失该时距得分。"
+            if dead_h_items
+            else ""
+        )
+        pair_note = (
+            "变体间高相关提醒："
+            + "、".join(f"{p['pair'][0]}↔{p['pair'][1]} (err_corr={p['err_corr']:.4f})" for p in high_corr_pairs[:3])
+            + " 误差高度同向；多候选分工时请避免把共享骨架且高相关的变体同时塞进候选槽位。"
+            if high_corr_pairs
+            else ""
+        )
         inc_tpl_dir = (self.incumbent.root / "template") if self.incumbent is not None else None
         variant_diffs: dict[str, dict[str, Any]] = {}
         for item in results:
@@ -2980,7 +3117,12 @@ class EvolverTools:
                 "variants": results, "left": left_out,
                 "seconds": elapsed_screen, **self._clock_hint(with_reminders=True),
                 **({"incumbent_failed": without} if without else {}),
+                **({"cache_hit_variants": cache_hits} if cache_hits else {}),
+                **({"high_corr_pairs": high_corr_pairs} if high_corr_pairs else {}),
                 "note": fast_note
+                        + cache_note
+                        + dead_h_note
+                        + pair_note
                         + "本地检验期比隐藏期短得多：以多个任务的平均增益、双折前滚增益（walk_forward_gain）、"
                         "分组一致性（group_gains/group_split）、误差相关性（err_corr）与因果凸融合双折增益"
                         "（blend_wf_gain）为准。即使单模型 gain 略负，只要 err_corr 低且 blend_wf_gain 为正，"
@@ -3110,6 +3252,37 @@ class EvolverTools:
                     max(bg_means.values()) > SCREEN_TIE and min(bg_means.values()) < -SCREEN_TIE
                 )
 
+    def _is_stage_cached(
+        self,
+        tpl_digest: str,
+        benches: Sequence[Bench],
+        *,
+        stage: str = LOCAL_STAGE,
+        cache: dict[tuple[str, tuple[str, ...]], dict[str, dict[str, Any]]] | None = None,
+    ) -> bool:
+        """Read-only check whether judging ``(stage, tpl_digest, benches)`` will hit the content-digest cache."""
+
+        if not tpl_digest or not benches:
+            return False
+        target_cache = cache if cache is not None else (self._judged if stage == LOCAL_STAGE else self._judged_pre)
+        bench_digs = tuple(b.digest for b in benches)
+        cache_key = (tpl_digest, bench_digs)
+        shared_key = smoke_cache_key(stage, tpl_digest, bench_digs, self.limits)
+        with self._lock:
+            if cache_key in target_cache:
+                return True
+            if self._shared_judged is not None and shared_key in self._shared_judged:
+                return True
+            full_benches = self._stage_benches(stage)
+            if full_benches and len(full_benches) != len(benches):
+                full_digs = tuple(b.digest for b in full_benches)
+                full_known = target_cache.get((tpl_digest, full_digs))
+                if full_known is None and self._shared_judged is not None:
+                    full_known = self._shared_judged.get(smoke_cache_key(stage, tpl_digest, full_digs, self.limits))
+                if full_known is not None and all(b.task.id in full_known for b in benches):
+                    return True
+        return False
+
     def _screen_one(
         self,
         name: str,
@@ -3126,6 +3299,7 @@ class EvolverTools:
         folder = self.root / "checks" / f"screen-{self._next():03d}-{name}"
         template = folder / "template"
         cand_dig: str | None = None
+        was_cached = False
         active = list(benches) if benches is not None else self._all_benches()
         try:
             try:
@@ -3137,10 +3311,14 @@ class EvolverTools:
                         "problem": "没有 predictor.py：变体应是一个完整的 template/ 目录副本，例如 "
                                    f"cp -r candidates/a/template variants/{name}"}, None
             cand_dig = template_digest(template)
+            was_cached = self._is_stage_cached(cand_dig, active, stage=LOCAL_STAGE, cache=self._judged)
             reports = self._judge_template(template, folder, benches=active, max_workers=max_workers)
         finally:
             shutil.rmtree(folder, ignore_errors=True)
         res = self._screen_result(name, reports, reference, task_groups=task_groups)
+        if cand_dig:
+            res["template_digest"] = cand_dig[:12]
+        res["cached"] = bool(was_cached)
         if res.get("status") == "ok" and cand_dig and inc_evals:
             cand_evals = self._get_cached_evals(LOCAL_STAGE, cand_dig, active)
             ec = multi_task_error_correlation(cand_evals, inc_evals)
@@ -3204,6 +3382,14 @@ class EvolverTools:
         if mean_horizons:
             out["horizons"] = mean_horizons
             out["worst_horizon"] = min(mean_horizons.values())
+        dead_h = _dead_horizons(reports)
+        if dead_h:
+            out["dead_horizons"] = dead_h
+            h_desc = "、".join(f"h={h}" for h in dead_h)
+            out["dead_horizon_warning"] = (
+                f"死时距预警：{h_desc} 在全部评测任务上的本地技能均接近 0（|skill| < 1e-4），"
+                "表明该时距分支未生效或触发了静默回退。"
+            )
         if group_deltas:
             g_means = {g: round(float(sum(vs) / len(vs)), 4) for g, vs in sorted(group_deltas.items()) if vs}
             out["group_gains"] = g_means
@@ -3497,20 +3683,56 @@ def evolver_follow_up(*, deadline: float, minutes: float, widest: Sequence[str] 
 TEMPLATE_DROP = 0.02  # a changed template this far below the incumbent's on a task's check gets a warning
 TEMPLATE_FLOOR = -0.2  # ... and one this far below the naive baseline gets one whatever the incumbent scored
 TEMPLATE_SLOW_TASK_SECONDS = 25.0  # local check single-task runtime above which throughput warning fires
+DEAD_HORIZON_SKILL_EPS = 1e-4  # |skill| below this across every cell/task of a horizon flags silent fallback
+
+
+def _dead_horizons(reports: Mapping[str, Mapping[str, Any]], *, eps: float = DEAD_HORIZON_SKILL_EPS) -> list[int]:
+    """Horizons whose cells are all near-zero across every ok task while at least one other horizon is active."""
+
+    by_horizon: dict[int, list[float]] = {}
+    for report in reports.values():
+        if report.get("status") != "ok":
+            continue
+        for cell in report.get("cells") or ():
+            if not isinstance(cell, Mapping):
+                continue
+            _, sep, h_text = str(cell.get("cell", "")).rpartition("@")
+            if not sep or not h_text.isdigit():
+                continue
+            val = cell.get("objective")
+            if val is None:
+                val = cell.get("skill")
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                by_horizon.setdefault(int(h_text), []).append(abs(float(val)))
+    if len(by_horizon) < 2:
+        return []
+    dead = [h for h, vals in sorted(by_horizon.items()) if vals and max(vals) < eps]
+    if len(dead) == len(by_horizon):
+        return []  # all-zero template is already flagged by the existing all-cells-zero warning
+    return dead
 
 
 def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, dict[str, Any]], *, main: str,
-                      predictor_changed: bool = True, template_dir: Path | None = None,
-                      target_count: int = 0) -> list[str]:
+                      predictor_changed: bool = True, runtime_changed: bool = False,
+                      template_dir: Path | None = None, target_count: int = 0) -> list[str]:
     """What a changed template's check runs (judge reports by task, ``main`` first) suggest is wrong, without
     blocking the candidate; ``reference`` holds the incumbent template's status and score by task."""
 
     found = []
     cells = reports[main].get("cells") or []
-    if predictor_changed and cells and all(abs(cell["skill"]) < 1e-9 for cell in cells):
+    if (predictor_changed or runtime_changed) and cells and all(abs(cell["skill"]) < 1e-9 for cell in cells):
         found.append("模板在每一格的预报都和朴素基线完全相同（本地技能恰好为 0）：在基线上加的修正一格也没有生效。"
                      "如果模板本该建模，检查残差的方向（目标应为 真值 − 基线，预报 = 基线 + 修正）、"
                      "启用门槛和回退条件。")
+    elif predictor_changed or runtime_changed:
+        dead_h = _dead_horizons(reports)
+        if dead_h:
+            h_desc = "、".join(f"h={h}" for h in dead_h)
+            found.append(
+                f"部分时距退化为朴素基线（本地技能全为 0）：{h_desc} 在全部训练任务的所有目标格上本地技能均接近 0"
+                f"（|skill| < {DEAD_HORIZON_SKILL_EPS:g}），表明该时距的建模分支未生效或触发了静默回退"
+                "（如过严门控或异常捕获）；请排查该时距的特征与启用条件。"
+            )
     if template_dir is not None:
         found.extend(template_structure_warnings(template_dir, target_count=target_count))
     if predictor_changed and template_dir is not None and (template_dir / "predictor.py").is_file():
@@ -3937,7 +4159,11 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
     pinned = (f"本次运行把内循环的模型固定为 `{model}`，修改 `model` 不起作用。" if model
               else f"在任版本用 `{incumbent.agent.model}`；可以改，但更强的模型也更贵、更慢。")
     candidate_list = "、".join(f"`candidates/{name}/`" for name in names)
-    start_kind = "本分支进化起点" if ("束进化" in relay_note) else "上一阶段胜出版本"
+    start_kind = (
+        "本分支进化起点" if ("束进化" in relay_note)
+        else ("上一阶段暂行踏脚石" if ("暂行晋级的踏脚石" in relay_note or "暂行踏脚石" in relay_note)
+              else "上一阶段胜出版本")
+    )
     start_desc = (
         f"{start_kind} `{starting_label}`（在任版本为 `{incumbent.digest[:12]}`）"
         if starting_label
@@ -3951,7 +4177,11 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
     seed_note = (
         f"（其中 {seeded_desc}，其余为{start_desc}副本）"
         if custom_seeds
-        else f"，每个都已是{start_desc}的完整副本"
+        else (
+            f"，均已保留在任版本非模板外壳并移植了{start_desc}的 `template/`（以保持快速通道）"
+            if (fast_track_note and starting_label)
+            else f"，每个都已是{start_desc}的完整副本"
+        )
     )
     return "\n".join([
         f"# 第 {generation} 代：改进 Harness",

@@ -889,6 +889,8 @@ def _extract_local_smoke_metrics(smoke: Mapping[str, Any] | None) -> dict[str, A
         return {}
     tasks_map = smoke.get("tasks")
     deltas: list[float] = []
+    cand_scores: list[float] = []
+    inc_scores: list[float] = []
     if isinstance(tasks_map, Mapping):
         for item in tasks_map.values():
             if not isinstance(item, Mapping):
@@ -897,14 +899,20 @@ def _extract_local_smoke_metrics(smoke: Mapping[str, Any] | None) -> dict[str, A
             inc = finite_float(item.get("incumbent_score"))
             if sc is not None and inc is not None:
                 deltas.append(sc - inc)
+                cand_scores.append(sc)
+                inc_scores.append(inc)
     if not deltas:
         sc = finite_float(smoke.get("score"))
         inc = finite_float(smoke.get("incumbent_score"))
         if sc is not None and inc is not None:
             deltas.append(sc - inc)
+            cand_scores.append(sc)
+            inc_scores.append(inc)
     out: dict[str, Any] = {}
     if deltas:
         out["local_uq_delta"] = round(float(sum(deltas) / len(deltas)), 6)
+        out["local_cand_mean"] = round(float(sum(cand_scores) / len(cand_scores)), 6)
+        out["local_incumbent_mean"] = round(float(sum(inc_scores) / len(inc_scores)), 6)
         out["local_better"] = sum(1 for d in deltas if d > 0.0005)
         out["local_worse"] = sum(1 for d in deltas if d < -0.0005)
         out["local_tasks"] = len(deltas)
@@ -1004,6 +1012,9 @@ def _classify_verdict(
     timeout_contaminated: bool = False,
     judge_timeout_episodes: int = 0,
     total_episodes: int = 0,
+    local_baseline_mismatch: bool = False,
+    local_cand_mean: float | None = None,
+    hidden_cand_mean: float | None = None,
 ) -> tuple[str, list[str]]:
     """Deterministic 6-state confirmation verdict (+ inconclusive noise) and concrete evidence flags."""
 
@@ -1020,8 +1031,24 @@ def _classify_verdict(
         )
         return VERDICT_INCONCLUSIVE_NOISE, flags
 
-    # Check local-to-hidden illusion (IDM high surprise)
-    if local_uq_delta is not None and (
+    # Check local-to-hidden illusion (IDM high surprise).
+    # When the incumbent template is still naive (local <= 0.05) while hidden evaluation runs full agent
+    # episodes (hidden incumbent >= local + 0.05), local_uq_delta (vs 0.0 naive template) and hidden_delta
+    # (vs ~0.14 agent baseline) are on incompatible baselines; only flag illusion if the candidate's own
+    # absolute score genuinely collapsed from local to hidden.
+    if local_baseline_mismatch:
+        if (
+            local_cand_mean is not None
+            and hidden_cand_mean is not None
+            and local_cand_mean >= 0.05
+            and (
+                hidden_cand_mean <= 0.0
+                or (local_cand_mean - hidden_cand_mean >= 0.05 and hidden_cand_mean < 0.6 * local_cand_mean)
+            )
+        ):
+            flags.append(f"本地模板绝对分 {local_cand_mean:+.4f} → 隐藏绝对分 {hidden_cand_mean:+.4f} 明显坍塌")
+            return VERDICT_LOCAL_TO_HIDDEN_ILLUSION, flags
+    elif local_uq_delta is not None and (
         (local_uq_delta >= 0.005 and hidden_delta <= 0.0)
         or (local_uq_delta >= 0.002 and hidden_delta <= -0.001 and (local_uq_delta - hidden_delta) >= 0.003)
         or (local_uq_delta >= 0.02 and hidden_delta <= 0.001)
@@ -1053,7 +1080,9 @@ def _classify_verdict(
             flags.append(f"err_corr={err_corr:.4f} 近似恒等输出")
         return VERDICT_INEFFECTIVE_NOOP, flags
 
-    # Trade-off specialist across horizons, task groups, or tasks
+    # Trade-off specialist across horizons, task groups, or severe/inconsistent single-task regressions.
+    # Avoid downgrading broad high-gain candidates (all horizons & groups positive, win_share >= 0.625,
+    # no credible task veto, and only mild stochastic noise dips > -0.020) from CONFIRMED_MICRO_STEP.
     h_vals = list(horizons.values())
     h_tradeoff = len(h_vals) >= 2 and max(h_vals) >= 0.004 and min(h_vals) <= -0.002
     g_vals = list(groups.values())
@@ -1065,7 +1094,10 @@ def _classify_verdict(
         len(task_deltas) >= 2
         and hidden_delta >= 0.005
         and max(task_deltas) >= 0.015
-        and min(task_deltas) <= -0.002
+        and (
+            min(task_deltas) <= -0.020
+            or (win_share < 0.625 and min(task_deltas) <= -0.005)
+        )
     )
     if h_tradeoff or g_tradeoff or t_tradeoff:
         if h_tradeoff:
@@ -1321,6 +1353,30 @@ def build_attribution_records(
             local_uq = finite_float(smoke_m.get("local_uq_delta"))
             if local_uq is None and matched_screen is not None:
                 local_uq = finite_float(matched_screen.get("gain"))
+            local_cand_mean = finite_float(smoke_m.get("local_cand_mean"))
+            local_inc_mean = finite_float(smoke_m.get("local_incumbent_mean"))
+            if (local_cand_mean is None or local_inc_mean is None) and matched_screen is not None:
+                sc_mean = finite_float(matched_screen.get("mean"))
+                sc_gain = finite_float(matched_screen.get("gain"))
+                if sc_mean is not None and sc_gain is not None:
+                    local_cand_mean = sc_mean
+                    local_inc_mean = sc_mean - sc_gain
+            hidden_inc_vals = [
+                v for item in tasks_list
+                if isinstance(item, Mapping) and (v := finite_float(item.get("incumbent"))) is not None
+            ]
+            hidden_cand_vals = [
+                v for item in tasks_list
+                if isinstance(item, Mapping) and (v := finite_float(item.get("candidate"))) is not None
+            ]
+            hidden_inc_mean = (sum(hidden_inc_vals) / len(hidden_inc_vals)) if hidden_inc_vals else None
+            hidden_cand_mean = (sum(hidden_cand_vals) / len(hidden_cand_vals)) if hidden_cand_vals else None
+            local_baseline_mismatch = bool(
+                local_inc_mean is not None
+                and hidden_inc_mean is not None
+                and local_inc_mean <= 0.05
+                and (hidden_inc_mean - local_inc_mean) >= 0.05
+            )
             local_pre = finite_float(matched_screen.get("pre_gain")) if matched_screen else None
             local_wf = finite_float(matched_screen.get("walk_forward_gain")) if matched_screen else None
             if not view_inc or not round_inc or round_inc == view_inc:
@@ -1370,6 +1426,9 @@ def build_attribution_records(
                     timeout_contaminated=timeout_contaminated,
                     judge_timeout_episodes=jto_count,
                     total_episodes=cand_ep_total,
+                    local_baseline_mismatch=local_baseline_mismatch,
+                    local_cand_mean=local_cand_mean,
+                    hidden_cand_mean=hidden_cand_mean,
                 )
             exp_check = _check_expectations(
                 spec,
@@ -1405,6 +1464,7 @@ def build_attribution_records(
                 "local_uq_delta": local_uq,
                 "local_pre_delta": local_pre,
                 "local_wf_gain": local_wf,
+                **({"local_baseline_mismatch": True} if local_baseline_mismatch else {}),
                 "err_corr": err_corr,
                 "hidden_delta": round(hidden_delta, 6),
                 "interval": list(interval) if isinstance(interval, (list, tuple)) else [None, None],

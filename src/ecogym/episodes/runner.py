@@ -99,6 +99,8 @@ CONTINUE_MIN_SECONDS_WITH_SUB = 240.0  # avoid launching a rushed continuation (
 MAX_CONTINUATIONS = 3
 STALL_SHARE = 0.5  # an episode whose agent waited on failed model calls for more of its time is infra_failed
 ZERO_PROGRESS_STALL_SHARE = 0.15  # timeout with zero local evals/submissions after provider stalls is infra_failed
+NO_SUBMISSION_TIMEOUT_STALL_SHARE = 0.25  # timeout with 0 passing subs after >=25% uncompensated & >=45% total lost
+NO_SUBMISSION_TIMEOUT_LOST_SHARE = 0.45
 WEAK_START_THRESHOLD = 0.05  # starting template local score below this is treated as a naive/weak baseline
 STRONG_START_KEEP_SCORE = 0.08  # strong starting template score above which deliberate keep-start ends cleanly
 STRONG_START_KEEP_MIN_REPLY_CHARS = 120  # require a substantive report explaining why alternatives were rejected
@@ -182,6 +184,21 @@ def _provider_starved(session: Session, tools: EpisodeTools, budget: float) -> s
                     "starved the episode to timeout before any local evaluation or submission")
         return (f"provider stalls ({session.stalled_seconds:.0f} of {budget:.0f} seconds) "
                 "starved the episode to timeout before any local evaluation or submission")
+    final_fn = getattr(tools, "final", None)
+    has_passing_sub = (final_fn() is not None) if callable(final_fn) else (len(tools.submissions) > 0)
+    best_passing_fn = getattr(tools, "best_passing_eval", None)
+    has_passing = bool(has_passing_sub or (callable(best_passing_fn) and best_passing_fn() is not None))
+    if (session.status == "timeout" and not has_passing
+            and uncompensated >= NO_SUBMISSION_TIMEOUT_STALL_SHARE * budget
+            and lost >= NO_SUBMISSION_TIMEOUT_LOST_SHARE * budget):
+        comp_note = f" ({extended:.0f}s compensated)" if extended > 0 else ""
+        if lost > session.stalled_seconds + 0.5:
+            queued = float(getattr(session, "queued_seconds", 0.0) or 0.0)
+            return (f"provider stalls and upstream queueing ({lost:.0f} of {budget:.0f} seconds; "
+                    f"stalled {session.stalled_seconds:.0f}s, queued {queued:.0f}s{comp_note}) "
+                    "starved the episode to timeout without a passing submission")
+        return (f"provider stalls ({session.stalled_seconds:.0f} of {budget:.0f} seconds{comp_note}) "
+                "starved the episode to timeout without a passing submission")
     return None
 
 
@@ -533,5 +550,6 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
     return {"episode": episode_id, **finished, "scored": scored, "predictions": str(trajectory / PREDICTIONS)}
 
 
-__all__ = ["EVENT_KINDS", "PREDICTIONS", "PROMPT", "STALL_SHARE", "ZERO_PROGRESS_STALL_SHARE",
+__all__ = ["EVENT_KINDS", "NO_SUBMISSION_TIMEOUT_LOST_SHARE", "NO_SUBMISSION_TIMEOUT_STALL_SHARE",
+           "PREDICTIONS", "PROMPT", "STALL_SHARE", "ZERO_PROGRESS_STALL_SHARE",
            "EpisodeConfig", "Events", "_provider_starved", "run_episode"]

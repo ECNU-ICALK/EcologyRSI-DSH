@@ -195,7 +195,7 @@ def _synthesize_deterministic_entries(
             hd = float(rec.get("hidden_delta") or 0.0)
             ld = finite_float(rec.get("local_uq_delta"))
             gen = int(rec.get("generation") or 0)
-            if ld is not None and abs(ld) >= 0.001:
+            if ld is not None and abs(ld) >= 0.001 and not rec.get("local_baseline_mismatch"):
                 l2h_total += 1
                 if (ld > 0 and hd > 0) or (ld < 0 and hd < 0):
                     l2h_hits += 1
@@ -269,6 +269,12 @@ def _synthesize_deterministic_entries(
         human = mech_labels.get(mech_id, mech_id)
         dim = mech_to_dim.get(mech_id, "residual_dynamics")
 
+        severe_unconfounded = any(
+            float(r.get("hidden_delta") or 0.0) <= -0.005
+            and not (r.get("confounded") and r.get("local_baseline_mismatch"))
+            for r in recs
+            if r.get("verdict") in _NEGATIVE_VERDICTS
+        )
         if adopted_on_trunk and post_adopt_failures == 0 and not has_dim_split and post_adopt_micro == 0:
             status = "absorbed_in_incumbent"
             category = "confirmed_mechanism"
@@ -305,9 +311,7 @@ def _synthesize_deterministic_entries(
             category = "dead_end"
             condition = "早期有正向记录，但最近连续 2 次独立验证均退化或无效果"
             guidance = "该方向边际收益已枯竭，自动清退活跃建议区；转向其他正交维度。"
-        elif (
-            harmful >= 2 or (harmful >= 1 and any(r["delta"] <= -0.005 for r in refs)) or noops >= 2
-        ) and helpful == 0:
+        elif (harmful >= 2 or (harmful >= 1 and severe_unconfounded) or noops >= 2) and helpful == 0:
             status = "refuted"
             category = "dead_end"
             condition = f"累计负向/空改 {harmful + noops} 次、零正向兑现"
@@ -912,6 +916,14 @@ def curate_round_deltas(
                     **common,
                 })
             elif verdict in _BAD_TRAILING_VERDICTS:
+                # Do not emit permanent REFUTE ops from a single confounded naive-incumbent cold-start candidate
+                # whose local template baseline (0.0) differed from the hidden agent baseline (~0.14).
+                if (
+                    verdict != VERDICT_LOCAL_TO_HIDDEN_ILLUSION
+                    and rec.get("confounded")
+                    and rec.get("local_baseline_mismatch")
+                ):
+                    continue
                 ops.append({
                     "op": "REFUTE",
                     "category": "overfit_trap" if verdict == VERDICT_LOCAL_TO_HIDDEN_ILLUSION else "dead_end",
@@ -1151,7 +1163,23 @@ def render_experience_bank(playbook: Mapping[str, Any]) -> str:
                 "## 4. 已证伪死路与自动清退方向（Dead Ends & Deprecated）",
                 "多次验证负向或无效的方向；如确需重探，必须在提案 `falsification` 中明示打破了哪条旧边界条件：",
                 lambda e: e.get("status") != "absorbed_in_incumbent"
-                and (e.get("category") == "dead_end" or e.get("status") in ("refuted", "deprecated")),
+                and (
+                    e.get("status") in ("refuted", "deprecated")
+                    or (
+                        e.get("category") == "dead_end"
+                        and (
+                            e.get("status") not in ("provisional", "inherited_provisional")
+                            or int(e.get("harmful_count") or 0) >= 2
+                        )
+                    )
+                ),
+            ),
+            (
+                "## 4b. 待单因子复核的混杂/弱负信号（Provisional — 尚未证伪，非死路）",
+                "仅出现单次混杂或轻微负向（如冷启动多机制捆绑），尚未构成证伪；保留核心机制并在单因子消融下继续探索：",
+                lambda e: e.get("status") in ("provisional", "inherited_provisional")
+                and e.get("category") == "dead_end"
+                and int(e.get("harmful_count") or 0) < 2,
             ),
         )
         emitted_ids: set[str] = set()

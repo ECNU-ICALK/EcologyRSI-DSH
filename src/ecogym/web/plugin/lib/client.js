@@ -2204,15 +2204,23 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           const stageSessionId = recordedBranch?.beam_branch != null
             ? `${view.run_id}|${round.generation}|${st.stage}|${recordedBranch.beam_branch}`
             : `${view.run_id}|${round.generation}|${st.stage}`;
+          const priorStages = stages.filter((s) => Number(s.stage) < Number(st.stage));
+          const priorStrictDigests = new Set(priorStages.flatMap((s) => (s.ranking || [])
+            .filter((r) => r.beats_incumbent && r.digest).map((r) => r.digest)));
+          const priorSteppingDigests = new Set(priorStages
+            .filter((s) => s.leader?.stepping_stone && s.leader?.digest).map((s) => s.leader.digest));
+          const isSteppingDigest = (dig) => Boolean(dig && priorSteppingDigests.has(dig) && !priorStrictDigests.has(dig));
+          const startIsStepping = isSteppingDigest(st.starting?.digest);
           const startLabel = st.starting?.label && st.starting.label !== "incumbent"
-            ? `上段胜出 ${st.starting.label} (${short(st.starting.digest)})`
+            ? `${startIsStepping ? "上段踏脚石" : "上段胜出"} ${st.starting.label} (${short(st.starting.digest)})`
             : `在任 ${short(round.incumbent)}`;
           return h("div", { key: st.stage, className: "eg-cand", style: { marginTop: "8px" } },
             h("div", { className: "eg-cand-head" },
               h("b", null, `接力阶段 ${st.stage} / ${total}`),
               st.finished
                 ? (leader?.advanced
-                  ? h(Tag, { tone: "success" }, `胜出 ${leader.label}（Δ ${signed(leader.mean_delta, 4)}，${leader.better}/${leader.paired} 更好）`)
+                  ? h(Tag, { tone: leader.stepping_stone ? "info" : "success" },
+                    `${leader.stepping_stone ? "踏脚石暂行晋级" : "胜出"} ${leader.label}（Δ ${signed(leader.mean_delta, 4)}，${leader.better}/${leader.paired} 更好）`)
                   : h(Tag, { tone: "neutral" }, "未超在任，保留原起点"))
                 : h(Tag, { tone: "info" }, st.plan_id ? "小批快筛进行中" : "评审编写候选中"),
               st.fast_track ? h(Tag, { tone: "info" }, "快速通道") : null,
@@ -2224,11 +2232,16 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             ranking.length ? h(Table, { head: ["阶段候选", ["配对均差 Δ", "num"], ["更好 / 配对", "num"], ["候选均分", "num"], "结论"] },
               ranking.map((row) => h("tr", { key: row.name, id: `eg-cand-${index}-${row.name}` },
                 h("td", null, h("b", null, row.label || row.name), " ", h(Mono, null, short(row.digest)),
-                  carriedNames.has(row.name) ? h(Fragment, null, " ", h(Tag, { tone: "info" }, "上段胜出对照")) : null),
+                  carriedNames.has(row.name)
+                    ? h(Fragment, null, " ", h(Tag, { tone: "info" },
+                      isSteppingDigest(row.digest) ? "上段踏脚石对照" : "上段胜出对照"))
+                    : null),
                 h("td", { className: `num ${toneClass(row.mean_delta, 4)}` }, signed(row.mean_delta, 4)),
                 h("td", { className: "num" }, `${row.better ?? 0} / ${row.paired ?? 0}`),
                 h("td", { className: "num" }, signed(row.mean_score, 3)),
-                h("td", null, leader?.advanced && leader.name === row.name ? h(Tag, { tone: "success" }, "晋级下段起点")
+                h("td", null, leader?.advanced && leader.name === row.name
+                  ? h(Tag, { tone: leader.stepping_stone ? "info" : "success" },
+                    leader.stepping_stone ? "踏脚石晋级下段" : "晋级下段起点")
                   : row.beats_incumbent ? h(Tag, { tone: "info" }, "优于在任") : h(Tag, { tone: "neutral" }, "未超在任"))))) : null,
             episodes.length ? h("div", { className: "eg-cell-chips", style: { marginTop: "6px" } },
               episodes.map((entry) => h(EpisodeScoreChip, { key: entry.episode, entry, catalog, go, back, rolePrefix: false }))) : null);
@@ -2925,6 +2938,16 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         if (critOf(k) >= targetC) return k;
       }
       return 1;
+    }
+
+    /** Candidates explored per relay screening stage (mirrors ecogym.evolution.relay.effective_relay_candidates). */
+    function effectiveRelayCandidates(candidates, relayCandidates, beamWidth = 1) {
+      const manual = Math.max(0, Math.trunc(Number(relayCandidates) || 0));
+      if (manual > 0) return Math.min(6, Math.max(1, manual));
+      const bw = Math.max(1, Math.min(4, Math.trunc(Number(beamWidth) || 1)));
+      const minAuto = bw > 1 ? bw + 1 : 2;
+      const cap = Math.max(4, Math.min(6, minAuto));
+      return Math.min(cap, Math.max(minAuto, Math.trunc(Number(candidates) || 1)));
     }
 
     /** Visual classification of a compared candidate: highlights promising near-misses separately from flat noise. */
@@ -4447,7 +4470,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
               }, `阶段 ${st.stage}：`,
               st.finished
                 ? (lead?.advanced
-                  ? h("b", { className: "eg-good" }, `${lead.label} ${signed(lead.mean_delta, 3)} (${lead.better}/${lead.paired})`)
+                  ? h("b", { className: lead.stepping_stone ? undefined : "eg-good" },
+                    `${lead.stepping_stone ? "踏脚石 " : ""}${lead.label} ${signed(lead.mean_delta, 3)} (${lead.better}/${lead.paired})`)
                   : h("span", { className: "eg-faint" }, "保留原起点"))
                 : h("span", { className: "eg-faint" }, st.plan_id ? "小批快筛中…" : "评审中…"));
             }))) : null,
@@ -4664,7 +4688,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         })
         : Number(config.candidates || 1);
       const relayText = stages > 1
-        ? `${stages} 阶段接力（每阶段 ${config.relay_candidates || `自动 ${Math.min(4, Math.max(2, Number(config.candidates || 1)))}`} 候选 × ${config.relay_batch || "自动分层"} 任务） → 终审${finalCap < Number(config.candidates || 1) ? `上限 ${finalCap}（配置 ${config.candidates}）` : ` ${finalCap} `}候选`
+        ? `${stages} 阶段接力（每阶段 ${config.relay_candidates || `自动 ${effectiveRelayCandidates(config.candidates, 0, config.beam_width)}`} 候选 × ${config.relay_batch || "自动分层"} 任务） → 终审${finalCap < Number(config.candidates || 1) ? `上限 ${finalCap}（配置 ${config.candidates}）` : ` ${finalCap} `}候选`
         : Number(config.relay_stages || 1) > 1
           ? `设了 ${config.relay_stages} 阶段，但每代评审 ${config.evolver_minutes} 分钟不够每阶段 15 分钟，0.6.0 起按单段全量运行`
           : "关闭（单段全量）";
@@ -4859,13 +4883,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const srCrit = srActive && finalK >= 1
         ? (rankCritical(suite, finalK) ?? signedRankCritical(n, (1 - conf) / (2 * finalK)))
         : null;
+      const beamW = Math.max(1, Math.min(4, Math.trunc(Number(values.beam_width) || 1)));
       const rcManual = Math.max(0, Math.trunc(Number(values.relay_candidates) || 0));
       const rbManual = Math.max(0, Math.trunc(Number(values.relay_batch) || 0));
-      const rc = rs > 1
-        ? (rcManual > 0
-          ? Math.min(6, Math.max(1, rcManual))
-          : Math.min(4, Math.max(2, k || 1)))
-        : 0;
+      const rc = rs > 1 ? effectiveRelayCandidates(k, rcManual, beamW) : 0;
       const rb = rs > 1
         ? (rbManual > 0
           ? Math.min(n, Math.max(1, rbManual))
@@ -4892,14 +4913,19 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 : `当前任务组仅有 ${n} 个训练任务，即使每代 1 个终审候选，符号秩门槛仍要求「${n}/${n} 全部更好」（c = 0），单个任务的随机波动就会挡下高分候选。`,
             }
             : null;
-      const beamW = Math.max(1, Math.min(4, Math.trunc(Number(values.beam_width) || 1)));
       const reuseInc = values.reuse_incumbent === true || values.reuse_incumbent === "true";
       const finalArms = reuseInc ? finalK : (finalK + 1);
       const relayEpsPerGen = rs > 1 ? rs * rb * rc : 0;
       const episodes = n * r + g * (n * r * finalArms + relayEpsPerGen);
       const branchSlotCap = rs > 1 ? rc : k;
-      const activeBranches = beamW > 1 && branchSlotCap >= 2 ? Math.min(beamW, branchSlotCap) : 1;
-      const evolverSessions = activeBranches > 1 ? rs + Math.max(0, g - 1) * rs * activeBranches : g * rs;
+      const stage1Branches = beamW > 1 && branchSlotCap >= 2 ? Math.min(beamW, branchSlotCap) : 1;
+      const stage2Budget = rs > 1 && beamW > 1 && rc >= 2 ? Math.max(1, rc - 1) : branchSlotCap;
+      const stage2Branches = beamW > 1 && stage2Budget >= 2 ? Math.min(beamW, stage2Budget) : 1;
+      const evolverSessions = g > 0
+        ? (rs > 1
+          ? (1 + (rs - 1) * stage2Branches) + Math.max(0, g - 1) * (stage1Branches + (rs - 1) * stage2Branches)
+          : (stage1Branches > 1 ? 1 + Math.max(0, g - 1) * stage1Branches : g))
+        : 0;
       const relayHoursPerGen = rs > 1 ? (rs * Math.ceil((rb * rc) / c) * m) / 60 : 0;
       const hours = (Math.ceil((n * r) / c) * m + g * ((Number(values.evolver_minutes) || 0) + Math.ceil((n * r * finalArms) / c) * m)) / 60 + g * relayHoursPerGen;
       const budget = episodes * (Number(values.tokens) || 0) + g * (Number(values.evolver_tokens) || 0);
@@ -4982,7 +5008,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 ? `每阶段的评审至少要 15 分钟：每代评审 ${Number(values.evolver_minutes) || 0} 分钟时按 ${rs > 1 ? `${rs} 阶段` : "单段全量"}运行（请调大每代评审分钟数）`
                 : "在单代内部并行多候选快筛并基于优胜版本接力迭代，最后仅选最优者进入全量门控，不增加 Bonferroni 惩罚；评审时间按阶段均分")),
             rs > 1 ? field("relay_candidates", "每接力阶段候选数（0 = 自动）", { type: "number", min: 0, max: 6, step: 1 },
-              `当前自动为 ${rc} 个并行候选`) : null,
+              rcManual > 0 && beamW > 1 && rc < beamW + 1
+                ? `当前为 ${rc} 个并行候选（⚠ Top-${beamW} 束进化在阶段 2+ 须预留 1 槽携带上段优胜者，将缩减束宽；建议设 0 自动或 ≥ ${beamW + 1}）`
+                : `当前自动为 ${rc} 个并行候选`) : null,
             rs > 1 ? field("relay_batch", "每接力阶段抽样任务数（0 = 自动）", { type: "number", min: 0, max: Math.max(1, n), step: 1 },
               `当前自动分层均分为每阶段 ${rb} 个任务`) : null),
           candGateWarn ? h(Alert, { tone: candGateWarn.tone },
@@ -4992,7 +5020,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 variant: "outline",
                 onClick: () => setValues((old) => {
                   const stages = Math.max(2, Number(old.relay_stages) || 2);
-                  const keepExplore = Math.max(Number(old.relay_candidates) || 0, Math.min(4, Math.max(2, Number(old.candidates) || 2)));
+                  const keepExplore = Math.max(
+                    Number(old.relay_candidates) || 0,
+                    effectiveRelayCandidates(old.candidates || 2, 0, old.beam_width),
+                  );
                   return {
                     ...old,
                     candidates: "1",

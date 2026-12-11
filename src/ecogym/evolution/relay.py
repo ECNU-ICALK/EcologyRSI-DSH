@@ -21,18 +21,29 @@ from ..task.spec import TaskSpec
 from .fold import SCORED_STATUSES
 
 
-def effective_relay_candidates(candidates: int, relay_candidates: int) -> int:
-    """Candidates explored per relay screening stage (auto: at least 2, capped at 4)."""
+def effective_relay_candidates(
+    candidates: int, relay_candidates: int, *, beam_width: int = 1
+) -> int:
+    """Candidates explored per relay screening stage.
+
+    In auto mode (``relay_candidates <= 0``), picks at least ``2`` (and at least ``beam_width + 1`` when
+    ``beam_width > 1``, so Stage 2+ keeps all ``beam_width`` branches active after reserving 1 slot for
+    the carried Stage-1 leader), capped at ``4`` (or ``min(6, beam_width + 1)`` for ``beam_width >= 4``).
+    """
 
     if relay_candidates > 0:
         return min(6, max(1, relay_candidates))
-    return min(4, max(2, candidates))
+    bw = max(1, min(4, int(beam_width)))
+    min_auto = bw + 1 if bw > 1 else 2
+    cap = max(4, min(6, min_auto))
+    return min(cap, max(min_auto, candidates))
 
 
 MIN_STAGE_MINUTES = 15.0  # evolver minutes each relay stage needs at least; fewer stages run otherwise
 TAIL_TOLERANCE = 0.0005  # single-task dip below this noise floor does not incur tail penalty (matches PARETO_TIE)
 RELAY_SPLIT_MIN_DELTA = 0.002  # minimum mean_delta for a 50%-split (e.g. 2/4) relay batch to count as beating incumbent
 RELAY_TAIL_CRASH_MIN_DELTA = 0.005  # minimum mean_delta when a single-task crash drives robust_delta <= 0 on >= 4 tasks
+RELAY_STEPPING_STONE_MAX_LOSS = 0.06  # max tolerable single-task dip for an intermediate-stage stepping-stone leader
 SEVERE_SLOW_RUNTIME_SECONDS = 75.0  # local runtime above which a runner-up risks hidden judge timeout
 _SLOW_TASK_SEC_RE = re.compile(r"单任务最高耗时\s*([0-9]+(?:\.[0-9]+)?)s")
 _JUDGE_TIMEOUT_STATUSES = frozenset({"timeout", "fit_timeout"})
@@ -313,21 +324,61 @@ def rank_stage_candidates(
     return ranked
 
 
+def _finite_or_ninf(value: Any) -> float:
+    parsed = finite_float(value)
+    return parsed if parsed is not None else -math.inf
+
+
+def _relay_stepping_stone(row: Mapping[str, Any]) -> bool:
+    """Whether a sub-threshold Stage-1 candidate is still viable as an intermediate stepping stone to Stage 2.
+
+    Used ONLY when zero candidates strictly cleared ``beats_incumbent`` on an intermediate relay stage (e.g. a
+    working 2/4 split with positive mean >= 0.002 and positive Hodges-Lehmann median against a noisy stochastic
+    baseline). Strict ``beats_incumbent`` remains unchanged for final-gate promotion in ``select_finalists``, and
+    the carried stepping stone is cross-checked on the complementary Stage-2 batch before any final-gate cost.
+    """
+
+    if not row.get("digest"):
+        return False
+    paired = int(row.get("paired") or 0)
+    better = int(row.get("better") or 0)
+    mean_d = finite_float(row.get("mean_delta"))
+    hl_d = finite_float(row.get("hl_delta"))
+    min_d = finite_float(row.get("min_delta"))
+    if paired < 2 or better < paired / 2.0:
+        return False
+    if mean_d is None or mean_d < RELAY_SPLIT_MIN_DELTA:
+        return False
+    if hl_d is None or hl_d <= 0.0:
+        return False
+    return not (min_d is not None and min_d < -RELAY_STEPPING_STONE_MAX_LOSS)
+
+
 def pick_stage_elites(
     ranked: Sequence[Mapping[str, Any]],
     *,
     k: int = 1,
     fallback_elites: Sequence[Mapping[str, Any]] = (),
+    allow_stepping_stone: bool = False,
 ) -> list[dict[str, Any]]:
     """Choose up to ``k`` distinct advancing stage elites (``beats_incumbent``) for the next relay stage.
 
     Strictly bounded to ``<= max(1, k)`` entries and deduplicated by ``behavior`` (fallback ``digest``).
-    Falls back to ``fallback_elites[:k]`` when no candidate beat the incumbent in this stage.
+    When ``allow_stepping_stone=True`` and zero candidates strictly beat the incumbent, advances at most one
+    positive stepping stone (``mean_delta >= RELAY_SPLIT_MIN_DELTA``, ``hl_delta > 0``, ``better >= paired/2``,
+    ``min_delta >= -RELAY_STEPPING_STONE_MAX_LOSS``) so the next stage refines a working template instead of
+    restarting from a naive seed while keeping ``fallback_elites`` for any remaining beam slots.
     """
 
     limit = max(1, int(k))
     chosen: list[dict[str, Any]] = []
     seen: set[str] = set()
+    ranked_by_key: dict[str, Mapping[str, Any]] = {}
+    for row in ranked:
+        dig = str(row.get("digest") or "")
+        if dig:
+            ranked_by_key.setdefault(str(row.get("behavior") or dig), row)
+            ranked_by_key.setdefault(dig, row)
     for row in ranked:
         if not (row.get("beats_incumbent") and row.get("digest")):
             continue
@@ -337,6 +388,7 @@ def pick_stage_elites(
         seen.add(key)
         chosen.append({
             "advanced": True,
+            "role": "stage_winner",
             "name": row["name"],
             "label": row.get("label") or row["name"],
             "digest": row["digest"],
@@ -348,6 +400,33 @@ def pick_stage_elites(
         })
         if len(chosen) >= limit:
             break
+    if not chosen and allow_stepping_stone:
+        stepping = [row for row in ranked if _relay_stepping_stone(row)]
+        if stepping:
+            best_ss = max(
+                stepping,
+                key=lambda row: (
+                    _finite_or_ninf(row.get("hl_delta")),
+                    _finite_or_ninf(row.get("mean_delta")),
+                    _finite_or_ninf(row.get("robust_delta")),
+                    float(row.get("win_rate") or 0.0),
+                ),
+            )
+            key = str(best_ss.get("behavior") or best_ss["digest"])
+            seen.add(key)
+            chosen.append({
+                "advanced": True,
+                "stepping_stone": True,
+                "role": "stepping_stone",
+                "name": best_ss["name"],
+                "label": best_ss.get("label") or best_ss["name"],
+                "digest": best_ss["digest"],
+                "behavior": best_ss.get("behavior"),
+                "mean_delta": best_ss.get("mean_delta"),
+                "better": best_ss.get("better", 0),
+                "paired": best_ss.get("paired", 0),
+                "total_tasks": best_ss.get("total_tasks", 0),
+            })
     if len(chosen) >= limit:
         return chosen
     top = ranked[0] if (ranked and not chosen) else None
@@ -359,18 +438,40 @@ def pick_stage_elites(
         if key in seen:
             continue
         seen.add(key)
-        chosen.append({
+        prior_role = str(item.get("role") or "")
+        is_prior_non_inc = bool(
+            item.get("stepping_stone")
+            or prior_role in ("elite", "stage_winner", "stepping_stone")
+            or (item.get("advanced") and item.get("name"))
+        )
+        own_row = (ranked_by_key.get(key) or ranked_by_key.get(dig)) if is_prior_non_inc else None
+        use_top = top is not None and not chosen and not is_prior_non_inc
+        src = own_row if own_row is not None else (top if use_top else None)
+        entry: dict[str, Any] = {
             "advanced": False,
             "name": None,
             "label": str(item.get("label") or dig[:12]),
             "digest": dig,
             "behavior": item.get("behavior"),
-            "mean_delta": (top.get("mean_delta") if top is not None
+            "mean_delta": (src.get("mean_delta") if src is not None
                            else item.get("mean_delta", item.get("delta"))),
-            "better": top.get("better", 0) if top is not None else item.get("better", 0),
-            "paired": top.get("paired", 0) if top is not None else item.get("paired", 0),
-            "total_tasks": top.get("total_tasks", 0) if top is not None else item.get("total_tasks", 0),
-        })
+            "better": src.get("better", 0) if src is not None else item.get("better", 0),
+            "paired": src.get("paired", 0) if src is not None else item.get("paired", 0),
+            "total_tasks": src.get("total_tasks", 0) if src is not None else item.get("total_tasks", 0),
+        }
+        if item.get("stepping_stone"):
+            entry["stepping_stone"] = True
+        if prior_role:
+            entry["role"] = prior_role
+        elif item.get("stepping_stone"):
+            entry["role"] = "stepping_stone"
+        elif item.get("advanced") and item.get("name"):
+            entry["role"] = "stage_winner"
+        if finite_float(item.get("score")) is not None:
+            entry["score"] = round(float(item["score"]), 6)
+        if finite_float(item.get("parent_gain")) is not None:
+            entry["parent_gain"] = round(float(item["parent_gain"]), 6)
+        chosen.append(entry)
         if len(chosen) >= limit:
             break
     return chosen
@@ -381,13 +482,15 @@ def pick_stage_leader(
     *,
     fallback_digest: str,
     fallback_label: str,
+    allow_stepping_stone: bool = False,
 ) -> dict[str, Any]:
-    """Choose the next relay stage's starting harness: advance only when the top candidate beats the incumbent."""
+    """Choose the next relay stage's starting harness: advance on ``beats_incumbent`` (or stepping stone if allowed)."""
 
     elites = pick_stage_elites(
         ranked,
         k=1,
         fallback_elites=[{"digest": fallback_digest, "label": fallback_label, "behavior": None}],
+        allow_stepping_stone=allow_stepping_stone,
     )
     return elites[0]
 
@@ -725,7 +828,12 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
         slow = _is_slow_runtime(item)
         ro = item["relay_origin"]
         rob = ro.get("robust_norm_delta")
-        is_positive_robust = bool(ro.get("beats_incumbent")) and (rob is None or float(rob) > 0.0)
+        cal = ro.get("calibrated_delta")
+        is_positive_robust = (
+            bool(ro.get("beats_incumbent"))
+            and (rob is None or float(rob) > 0.0)
+            and (cal is None or float(cal) > 0.0)
+        )
         if chosen:
             # Skip a lower-ranked ancestor already superseded by a better descendant in chosen
             if dig and dig in chosen_ancestors:
@@ -733,8 +841,9 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             # Skip a lower-ranked severe slow/timeout-prone runner-up when a faster viable finalist already beat it
             if slow and chosen_has_fast:
                 continue
-            # Skip a negative-robust / outlier-driven runner-up once a genuinely positive-robust finalist is chosen
-            # (prevents noisy mean>0, robust<=0 runners-up from wasting final-gate episodes & Bonferroni power)
+            # Skip a negative-robust or negative-calibrated runner-up once a genuinely positive-robust and
+            # positive-calibrated finalist is chosen (prevents noisy or unverified earlier-stage runners-up whose
+            # anchor-calibrated delta turned <= 0 from wasting final-gate episodes & Bonferroni power)
             if chosen_has_positive_robust and ro.get("paired", 0) > 0 and not is_positive_robust:
                 continue
         chosen.append(item)
@@ -767,6 +876,7 @@ def render_relay_brief(
     incumbent_digest: str,
     final_limit: int,
     requested_limit: int | None = None,
+    beam_mode: bool = False,
 ) -> str:
     """Markdown guidance explaining the current intra-generation relay stage to the evolver."""
 
@@ -784,16 +894,68 @@ def render_relay_brief(
         f"- **终审晋级名额**：全部 {total_stages} 个接力阶段结束后，宿主从各阶段优胜候选中选出最好的 {final_limit} 个"
         f"{cap_note}，与本代在任版本在**全部训练任务**上做干净的正式配对门控。",
     ]
-    if starting_digest != incumbent_digest:
+    strict_won_digests = {
+        str(row.get("digest") or "")
+        for rec in prior_stages
+        for row in (rec.get("ranking") or ())
+        if isinstance(row, Mapping) and row.get("beats_incumbent") and row.get("digest")
+    }
+    stepping_leader_digests = {
+        str((rec.get("leader") or {}).get("digest") or "")
+        for rec in prior_stages
+        if isinstance(rec, Mapping) and (rec.get("leader") or {}).get("stepping_stone")
+    }
+    is_stepping_start = bool(
+        starting_digest != incumbent_digest
+        and starting_digest in stepping_leader_digests
+        and starting_digest not in strict_won_digests
+    )
+    if beam_mode:
+        if starting_digest != incumbent_digest:
+            if is_stepping_start:
+                lead_summary = (
+                    f"- **上段暂行领跑（踏脚石）**：`{starting_label}`（`{starting_digest[:12]}`；"
+                    "上段未严格跨过在任门槛，宿主已自动将其纳入本阶段互补对照验证，须跨批达标才可进入终审）。"
+                )
+            else:
+                lead_summary = (
+                    f"- **上段胜出领跑**：`{starting_label}`（`{starting_digest[:12]}`；"
+                    "宿主已自动将其纳入本阶段互补对照验证并保留在终审候选池中）。"
+                )
+            lines += [
+                lead_summary,
+                "- **本阶段束进化分工**：本阶段启用并行 Top-K 束进化，你的 `candidates/` 目录已按下方"
+                "「本分支独立进化起点」初始化（不要原样提交未修改的 "
+                f"`{starting_label}` 或其他并行分支起点）；`incumbent/` 仍保留本代真正在任版本"
+                f"（`{incumbent_digest[:12]}`），所有前序阶段候选也保存在 `archive/` 中。",
+            ]
+        else:
+            lines += [
+                "- **本阶段束进化分工**：本阶段启用并行 Top-K 束进化，你的 `candidates/` 目录已按下方"
+                f"「本分支独立进化起点」初始化（`incumbent/` 为本代在任版本 `{incumbent_digest[:12]}`）。",
+            ]
+    elif starting_digest != incumbent_digest:
+        if is_stepping_start:
+            start_desc = (
+                f"- **本阶段默认出发版本**：上一阶段暂行晋级的踏脚石 `{starting_label}`"
+                f"（`{starting_digest[:12]}`；上段未严格跨过在任门槛，需在本阶段互补任务上修正尾损）。"
+            )
+            carry_tail = (
+                f"不要原样提交未修改的 `{starting_label}`"
+                "（宿主已自动将其纳入本阶段互补对照验证，须跨批达标才可进入终审）。"
+            )
+        else:
+            start_desc = f"- **本阶段默认出发版本**：上一阶段胜出的 `{starting_label}`（`{starting_digest[:12]}`）。"
+            carry_tail = f"不要原样提交未修改的 `{starting_label}`（它已保留在终审候选池中）。"
         lines += [
-            f"- **本阶段默认出发版本**：上一阶段胜出的 `{starting_label}`（`{starting_digest[:12]}`）。"
-            f"`candidates/` 下的每个候选目录已经初始化为 `{starting_label}` 的完整副本；"
+            start_desc
+            + f"`candidates/` 下的每个候选目录已经初始化为 `{starting_label}` 的完整副本；"
             "`incumbent/` 仍保留本代真正在任版本"
             f"（`{incumbent_digest[:12]}`），所有阶段候选也保存在 `archive/` 中。",
             "- **你的目标**：先阅读 `evidence/` 中上一阶段各回合的摘要、程序与会话记录，针对薄弱任务或可泛化方向在 "
             f"`{starting_label}` 之上进一步改进（如要回退或组合，"
             "可用 `reset_candidate` 切回 `incumbent` 或其他阶段版本）。"
-            f"不要原样提交未修改的 `{starting_label}`（它已保留在终审候选池中）。",
+            + carry_tail,
         ]
     else:
         lines += [
@@ -807,12 +969,22 @@ def render_relay_brief(
             s_num = rec.get("stage")
             s_tasks = "、".join(f"`{t}`" for t in rec.get("tasks") or [])
             leader = rec.get("leader") or {}
-            lead_note = (
-                f"胜出并晋级下段起点：`{leader.get('label')}`（Δ {_fmt_delta(leader.get('mean_delta'))}，"
-                f"{leader.get('better', 0)}/{leader.get('paired', 0)} 更好）"
-                if leader.get("advanced")
-                else f"未超过在任版本，下段保持从 `{leader.get('label') or '在任'}` 出发"
-            )
+            if leader.get("advanced"):
+                if leader.get("stepping_stone"):
+                    lead_note = (
+                        f"踏脚石暂行晋级下段起点：`{leader.get('label')}`"
+                        f"（Δ {_fmt_delta(leader.get('mean_delta'))}，"
+                        f"{leader.get('better', 0)}/{leader.get('paired', 0)} 更好；"
+                        "作为阶段踏脚石暂行晋级，须在下一阶段互补任务上进一步修正尾损）"
+                    )
+                else:
+                    lead_note = (
+                        f"胜出并晋级下段起点：`{leader.get('label')}`"
+                        f"（Δ {_fmt_delta(leader.get('mean_delta'))}，"
+                        f"{leader.get('better', 0)}/{leader.get('paired', 0)} 更好）"
+                    )
+            else:
+                lead_note = f"未超过在任版本，下段保持从 `{leader.get('label') or '在任'}` 出发"
             lines.append(f"#### 阶段 {s_num}/{total_stages}（子批：{s_tasks}）— {lead_note}")
             lines.append("")
             ranking = rec.get("ranking") or []
@@ -993,6 +1165,7 @@ def select_local_finalists(
 
 __all__ = [
     "MIN_STAGE_MINUTES",
+    "RELAY_STEPPING_STONE_MAX_LOSS",
     "SEVERE_SLOW_RUNTIME_SECONDS",
     "effective_relay_batch",
     "effective_relay_candidates",
