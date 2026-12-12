@@ -473,6 +473,7 @@ class Service:
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()  # guards _errors, _resume_notes, _model_checks
         self._jobs = threading.RLock()  # held from "is it running?" until the new thread is registered
+        self._starting: set[str] = set()  # in-flight start_evolution probes (outside _jobs)
         self._stops: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._errors: dict[str, str] = {}  # failures raised before a run could log anything
@@ -839,9 +840,14 @@ class Service:
         from .evolution import Evolution, EvolveConfig
         from .task.suite import suite_spec
 
+        # Reserve a pending start under a short lock; perform config parsing, model network probes,
+        # and initial ledger write outside ``_jobs`` so concurrent status/stop/close calls never stall.
+        start_token = f"starting:{uuid.uuid4().hex[:12]}"
         with self._jobs:
             if self._closing.is_set():
                 raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "the service is shutting down")
+            self._starting.add(start_token)
+        try:
             try:
                 values = {key: kind(body[key]) for key, kind in EVOLVE_FIELDS.items()
                           if body.get(key) not in (None, "")}
@@ -868,7 +874,25 @@ class Service:
                 run_id = evolution.start(label=str(body.get("label", ""))[:200])
             except (KeyError, TypeError, ValueError, OSError) as error:
                 raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
-            self._launch(run_id, evolution)
+            closing = False
+            with self._jobs:
+                self._starting.discard(start_token)
+                if self._closing.is_set():
+                    closing = True
+                else:
+                    self._launch(run_id, evolution)
+            if closing:
+                with contextlib.suppress(Exception), Ledger(self.ledger_path) as ledger:
+                    ledger.append(run_id, "evolve_failed", {
+                        "error": "the service shut down before the run thread started",
+                        "stopped": True,
+                        "reason": "shutdown",
+                    })
+                raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "the service is shutting down")
+        except BaseException:
+            with self._jobs:
+                self._starting.discard(start_token)
+            raise
         return {"run_id": run_id}
 
     def _launch(self, run_id: str, evolution: Any) -> None:

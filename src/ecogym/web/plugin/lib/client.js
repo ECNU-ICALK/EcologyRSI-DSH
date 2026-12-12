@@ -4693,7 +4693,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           ? `设了 ${config.relay_stages} 阶段，但每代评审 ${config.evolver_minutes} 分钟不够每阶段 15 分钟，0.6.0 起按单段全量运行`
           : "关闭（单段全量）";
       const fastText = config.template_fast_track ? "纯模板候选一律走快速通道"
-        : config.auto_fast_track ? "智能体 85% 以上保留模板时，纯模板候选自动走快速通道（最后一代仍跑智能体）" : "常规双层回合";
+        : config.auto_fast_track ? "智能体 ≥85% 保留模板，或 ≥65% 保留且强模板 ≥0.25、智能体相对模板净增 ≤+0.001 时，纯模板候选自动走快速通道（连续 3 代未采纳回切 1 代智能体探针；最后一代仍跑智能体）" : "常规双层回合";
       return h(Card, { title: "运行配置", actions: h(Button, { onClick: () => go({ tab: "expert", page: null }) }, "写专家建议") },
         h(KV, { pairs: [
           ["代数 × 每代候选", `${config.generations} × ${config.candidates}`],
@@ -5130,7 +5130,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             check("auto_resume", "自动继续：服务恢复后，或后端（DSH）重启后，后端自己接着运行"),
             check("check_adoptions", "每次采纳后，在训练任务更晚的封存时期上复核一次（只重评程序，评审看不到结果）"),
             check("template_fast_track", "快速通道：当候选仅改动 template/ 时，直接在隐藏期确定性比较模板，免跑昂贵的智能体回合"),
-            check("auto_fast_track", "自动快速通道：上一代 85% 以上的回合保留了起始模板、候选又只改模板时，这一代直接比较模板（最后一代仍跑智能体）"),
+            check("auto_fast_track", "自动快速通道：最近智能体代 ≥85% 保留起始模板，或 ≥65% 保留且强模板 ≥0.25、智能体净增 ≤+0.001，且本代候选只改模板时直接比较模板（连续 3 代未采纳回切 1 代智能体探针；最后一代仍跑智能体）"),
             check("early_prune", "第 0 重复后早停剪枝：每任务多重复时，若候选在首轮过半任务上显著劣于在任版本则跳过后续重复"),
             check("reuse_incumbent", "复用近期在任回合：4 代内且测量环境/专家提示不变时，直接复用已核验的在任版本回合，免除每代重复跑在任基线"),
             check("use_prior_runs", "跨运行参考历史经验：把以往同任务运行的候选、存档与评审笔记放进证据（默认关闭，保持每次进化完全独立）")))),

@@ -192,6 +192,9 @@ def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
                              "" if spec.valid_min is None else spec.valid_min,
                              "" if spec.valid_max is None else spec.valid_max,
                              task.fill_age.get(spec.role, "")])
+    # ``data/spec.json`` embeds the exact ``predictor_spec(bench)`` dict passed by the judge to
+    # ``Predictor(spec)``, plus 3 workspace-only reference metadata keys (``local_fit_end``,
+    # ``history_scope``, ``target_weights``) that are NOT supplied to ``Predictor(spec)`` at judge time.
     spec = {
         **predictor_spec(bench),
         "local_fit_end": bounds["local_fit_end"],
@@ -248,7 +251,9 @@ def _data_readme(bench: Bench, bounds: dict[str, Any], rows: int, coverage: dict
         f"从 {bounds['visible'][0]} 到 {bounds['visible'][1]}（不含）。"
         "每个时间步一行，缺失值为空。",
         "- `columns.csv`：每列的含义、角色、单位、有效范围，以及读数保持可用的最长步数（用于前向填充）。",
-        "- `spec.json`：裁判传给 `Predictor(spec)` 的同一份说明。",
+        "- `spec.json`：包含裁判传给 `Predictor(spec)` 的全部字段，另附 3 个仅限工作区参考的元信息键"
+        "（`local_fit_end`、`history_scope`、`target_weights`；裁判运行时传给 `Predictor(spec)` 的字典不含这 3 个键，"
+        "请勿在 `Predictor.__init__` 中硬依赖它们）。",
         "- `profile.md`：预计算的列分布、自相关与起始模板完整逐格基准画像（可直接参考，免去重复写基础 EDA）。",
         "- `start_eval.json`（若有起始模板）：宿主预计算的起始模板 `evaluate_local` 完整 JSON（含总分、"
         "逐格技能与 RMSE），切勿在未改代码前空跑 `evaluate_local`。",

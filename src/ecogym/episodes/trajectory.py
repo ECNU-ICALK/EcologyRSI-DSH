@@ -179,30 +179,42 @@ def submission_files(trajectory: Path, scored: dict[str, Any] | None, *, max_byt
     """The files of the program an episode was scored with, read from its stored workspace."""
 
     archive_path = trajectory / "workspace.tar.gz"
-    if not scored or not archive_path.is_file() or (scored.get("n") is None and not scored.get("auto")
-                                                    and not scored.get("start")):
+    if not scored or not archive_path.is_file() or (
+        scored.get("n") is None
+        and not scored.get("auto")
+        and not scored.get("start")
+        and not scored.get("auto_workspace_ratchet")
+    ):
         return {}
-    if scored.get("auto_ratchet") and scored.get("n") is not None:
-        prefix = f"evals/{int(scored['n']):03d}/program/"
-    else:
-        folder = ("final-fallback" if scored.get("auto") else "start" if scored.get("start")
-                  else f"{int(scored['n']):03d}")
-        prefix = f"submissions/{folder}/program/"
     with tarfile.open(archive_path) as archive:
+        if scored.get("auto_workspace_ratchet"):
+            files = _members(archive, "timeout-workspace/program/", max_bytes)
+            if not files:
+                files = _stored_submission(archive, scored.get("digest"), max_bytes)
+            return files
+        if scored.get("auto_ratchet") and scored.get("n") is not None:
+            prefix = f"evals/{int(scored['n']):03d}/program/"
+        else:
+            folder = ("final-fallback" if scored.get("auto") else "start" if scored.get("start")
+                      else f"{int(scored['n']):03d}")
+            prefix = f"submissions/{folder}/program/"
         files = _members(archive, prefix, max_bytes)
         if not files and scored.get("auto"):
             files = _stored_submission(archive, scored.get("digest"), max_bytes)
     return files
 
 
-def attempt_files(trajectory: Path, kind: str, n: int | str, *, max_bytes: int = 400_000) -> dict[str, bytes]:
-    """Extract one stored attempt (``submissions/<nnn>`` or ``evals/<nnn>`` or ``submissions/start``)."""
+def attempt_files(trajectory: Path, kind: str, n: int | str = "", *, max_bytes: int = 400_000) -> dict[str, bytes]:
+    """Extract one stored attempt (``submissions/<nnn>``, ``evals/<nnn>``, ``submissions/start`` or
+    ``timeout-workspace``)."""
 
     archive_path = trajectory / "workspace.tar.gz"
-    if not archive_path.is_file() or kind not in ("submissions", "evals"):
+    if not archive_path.is_file() or kind not in ("submissions", "evals", "timeout-workspace"):
         return {}
-    folder = n if isinstance(n, str) else f"{int(n):03d}"
     with tarfile.open(archive_path) as archive:
+        if kind == "timeout-workspace":
+            return _members(archive, "timeout-workspace/program/", max_bytes)
+        folder = n if isinstance(n, str) else f"{int(n):03d}"
         return _members(archive, f"{kind}/{folder}/program/", max_bytes)
 
 
@@ -362,7 +374,7 @@ def store(root: Path, target: Path, node: Path | None, *, programs: Path | None 
     try:
         with tarfile.open(pending, "w:gz") as archive:
             # Archive host-owned program snapshots first so transient/unreadable files in work/ never drop them.
-            for folder in ("submissions", "evals"):
+            for folder in ("submissions", "evals", "timeout-workspace"):
                 source = (programs or root) / folder
                 if source.is_dir():
                     archive.add(source, arcname=folder, filter=_no_links)

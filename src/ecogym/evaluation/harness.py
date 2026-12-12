@@ -133,6 +133,8 @@ class Bench:
         self._stages: dict[str, StageData] = {}
         self._fits: dict[str, Any] = {}
         self._evaluations: dict[tuple[str, str], Evaluation] = {}
+        self._equal_history_fits: dict[tuple[str, str], Any] = {}
+        self._equal_history_evaluations: dict[tuple[str, str], Evaluation] = {}
 
     @classmethod
     def open(cls, task: str | TaskSpec, *, root: Path | None = None) -> Bench:
@@ -188,19 +190,50 @@ class Bench:
             self._stages[name] = data
         return data
 
+    def fit_data_before(self, stage: str) -> Origins:
+        """Every row before ``stage`` starts: the exact visible history cutoff an evolved program fits on."""
+
+        if stage not in self.partitions.intervals:
+            raise KeyError(f"unknown stage {stage}")
+        mask = np.zeros(len(self.frame), dtype=bool)
+        for episode, (start, _end) in self.partitions.intervals[stage].items():
+            code = self.frame.episode_code(episode)
+            mask |= (self.frame.episode == code) & (self.frame.time < start)
+        return Origins(self.frame, np.flatnonzero(mask), stage=f"before:{stage}", history=mask, labels=mask)
+
     def fitted(self, genome: Genome) -> Any:
         if genome.digest not in self._fits:
             spec = get_solver(genome.solver)
             self._fits[genome.digest] = spec.fit(self.fit_data, self.context, genome.params)
         return self._fits[genome.digest]
 
-    def evaluate(self, genome: Genome, stage: str, *, sealed: SealedAccess | None = None) -> Evaluation:
+    def fitted_before(self, genome: Genome, stage: str) -> Any:
+        """Fit ``genome`` on all rows strictly before ``stage`` starts (equal history to evolved programs)."""
+
         key = (genome.digest, stage)
-        if key in self._evaluations:
-            return self._evaluations[key]
+        if stage not in SEALED_STAGES and key in self._equal_history_fits:
+            return self._equal_history_fits[key]
         spec = get_solver(genome.solver)
-        state = self.fitted(genome)
+        state = spec.fit(self.fit_data_before(stage), self.context, genome.params)
+        if stage not in SEALED_STAGES:
+            self._equal_history_fits[key] = state
+        return state
+
+    def evaluate(
+        self,
+        genome: Genome,
+        stage: str,
+        *,
+        sealed: SealedAccess | None = None,
+        equal_history: bool = False,
+    ) -> Evaluation:
+        key = (genome.digest, stage)
+        cache = self._equal_history_evaluations if equal_history else self._evaluations
+        if key in cache:
+            return cache[key]
         data = self.stage(stage, sealed=sealed)
+        spec = get_solver(genome.solver)
+        state = self.fitted_before(genome, stage) if equal_history else self.fitted(genome)
         forecasts = spec.predict(state, data.origins.without_labels(), self.context)
         rows = []
         clipped = []
@@ -219,8 +252,27 @@ class Bench:
         describe = spec.describe_fit(state) if spec.describe_fit else {}
         evaluation = Evaluation(genome, data, np.stack(rows), np.array(clipped), describe)
         if stage not in SEALED_STAGES:
-            self._evaluations[key] = evaluation
+            cache[key] = evaluation
         return evaluation
 
+    def reference_scores(self, stage: str, *, sealed: SealedAccess | None = None) -> dict[str, float]:
+        """Built-in reference scores on ``stage``: ``naive`` (= 0), each task preset fitted on
+        ``calibration_fit``, plus ``expert_equal_history`` fitted on all rows strictly before ``stage`` starts."""
 
-__all__ = ["Bench", "Evaluation", "StageData"]
+        scores: dict[str, float] = {"naive": 0.0}
+        for name in sorted(self.task.presets):
+            scores[name] = self.evaluate(self.preset(name), stage, sealed=sealed).score()
+        if "expert" in self.task.presets:
+            scores["expert_equal_history"] = self.evaluate(
+                self.preset("expert"), stage, sealed=sealed, equal_history=True
+            ).score()
+        return scores
+
+
+def reference_scores(bench: Bench, stage: str, *, sealed: SealedAccess | None = None) -> dict[str, float]:
+    """Built-in reference scores on ``stage``, including ``expert_equal_history`` alongside ``expert``."""
+
+    return bench.reference_scores(stage, sealed=sealed)
+
+
+__all__ = ["Bench", "Evaluation", "StageData", "reference_scores"]
