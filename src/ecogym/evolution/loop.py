@@ -146,6 +146,7 @@ from .evolver import (
     NAMES,
     EvolverSettings,
     _forecast_digest,
+    non_template_shell_digest,
     run_evolver,
     smoke_cache_key,
     template_digest,
@@ -202,9 +203,101 @@ AUTO_FAST_TRACK_SATURATED_GAIN_CAP = 0.001
 FAST_TRACK_STALL_RESET = 3  # pause auto_fast_track for 1 agent round after N unadopted fast-track gens
 RELAY_AUTO_FAST_TRACK_KEEP = 0.75  # relay preliminary screening fast-track threshold when template retention is high
 
-_GLOBAL_EPISODE_GATE_LOCK = threading.Lock()
-_GLOBAL_EPISODE_GATE_LIMIT: int = 0
-_GLOBAL_EPISODE_GATE_SEM: threading.BoundedSemaphore | None = None
+class _SlotWaiter:
+    __slots__ = ("granted",)
+
+    def __init__(self) -> None:
+        self.granted = False
+
+
+class _FairEpisodeSlotPool:
+    """Process-wide fair per-run round-robin slot pool bounded by ``ECOGYM_MAX_CONCURRENT_EPISODES``.
+
+    Ensures a bursty run cannot starve a second run waiting for its first episode: when slots free up,
+    the queued run with the fewest currently active slots (ties broken by least-recently-served round-robin
+    order) receives the next slot, while a lone run freely borrows every idle slot.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._active: int = 0
+        self._active_by_run: collections.Counter[str] = collections.Counter()
+        self._queues: dict[str, collections.deque[_SlotWaiter]] = {}
+        self._serve_seq: int = 0
+        self._last_served_seq: dict[str, int] = {}
+
+    def _dispatch_locked(self, limit: int) -> None:
+        while self._active < limit and self._queues:
+            empty_keys = [rk for rk, dq in self._queues.items() if not dq]
+            for rk in empty_keys:
+                self._queues.pop(rk, None)
+            if not self._queues:
+                break
+            chosen = min(
+                self._queues.keys(),
+                key=lambda rk: (self._active_by_run.get(rk, 0), self._last_served_seq.get(rk, 0)),
+            )
+            dq = self._queues[chosen]
+            waiter = dq.popleft()
+            if not dq:
+                self._queues.pop(chosen, None)
+            waiter.granted = True
+            self._active += 1
+            self._active_by_run[chosen] += 1
+            self._serve_seq += 1
+            self._last_served_seq[chosen] = self._serve_seq
+            self._cond.notify_all()
+
+    def _release_locked(self, run_key: str, fallback_limit: int) -> None:
+        self._active = max(0, self._active - 1)
+        if self._active_by_run[run_key] > 1:
+            self._active_by_run[run_key] -= 1
+        else:
+            self._active_by_run.pop(run_key, None)
+        if self._active == 0 and not self._queues and len(self._last_served_seq) > 256:
+            self._last_served_seq.clear()
+        cur_limit = _global_episode_limit()
+        effective = cur_limit if cur_limit > 0 else fallback_limit
+        self._dispatch_locked(effective)
+        self._cond.notify_all()
+
+    def acquire(self, cancel: threading.Event, limit: int, run_key: str) -> None:
+        with self._cond:
+            if cancel.is_set():
+                raise Cancelled("the run was cancelled")
+            if not self._queues and self._active < limit:
+                self._active += 1
+                self._active_by_run[run_key] += 1
+                self._serve_seq += 1
+                self._last_served_seq[run_key] = self._serve_seq
+                return
+            waiter = _SlotWaiter()
+            self._queues.setdefault(run_key, collections.deque()).append(waiter)
+            self._dispatch_locked(limit)
+            while not waiter.granted:
+                if cancel.is_set():
+                    dq = self._queues.get(run_key)
+                    if dq is not None:
+                        with contextlib.suppress(ValueError):
+                            dq.remove(waiter)
+                        if not dq:
+                            self._queues.pop(run_key, None)
+                    raise Cancelled("the run was cancelled")
+                self._dispatch_locked(limit)
+                if waiter.granted:
+                    break
+                self._cond.wait(timeout=0.05)
+            if cancel.is_set():
+                self._release_locked(run_key, limit)
+                raise Cancelled("the run was cancelled")
+
+    def release(self, run_key: str, fallback_limit: int) -> None:
+        with self._cond:
+            self._release_locked(run_key, fallback_limit)
+
+
+_GLOBAL_EPISODE_POOL = _FairEpisodeSlotPool()
 
 
 def _global_episode_limit() -> int:
@@ -226,30 +319,21 @@ def _global_episode_limit() -> int:
 
 
 @contextlib.contextmanager
-def _global_episode_slot(cancel: threading.Event) -> Iterator[None]:
-    """Acquire one process-wide episode slot before starting an episode's clock, respecting ``cancel``."""
+def _global_episode_slot(cancel: threading.Event, *, run_id: str | None = None) -> Iterator[None]:
+    """Acquire one process-wide fair per-run episode slot before starting an episode's clock."""
 
-    global _GLOBAL_EPISODE_GATE_LIMIT, _GLOBAL_EPISODE_GATE_SEM
     limit = _global_episode_limit()
     if limit <= 0:
         yield
         return
-    with _GLOBAL_EPISODE_GATE_LOCK:
-        if _GLOBAL_EPISODE_GATE_SEM is None or limit != _GLOBAL_EPISODE_GATE_LIMIT:
-            _GLOBAL_EPISODE_GATE_SEM = threading.BoundedSemaphore(limit)
-            _GLOBAL_EPISODE_GATE_LIMIT = limit
-        sem = _GLOBAL_EPISODE_GATE_SEM
-    while True:
-        if cancel.is_set():
-            raise Cancelled("the run was cancelled")
-        if sem.acquire(timeout=0.2):
-            break
+    run_key = str(run_id or "")
+    _GLOBAL_EPISODE_POOL.acquire(cancel, limit, run_key)
     try:
         if cancel.is_set():
             raise Cancelled("the run was cancelled")
         yield
     finally:
-        sem.release()
+        _GLOBAL_EPISODE_POOL.release(run_key, limit)
 EPISODE_STAGGER_SECONDS = 1.5  # per-slot launch stagger in high-concurrency (>4) first waves to avoid RPM bursts
 EPISODE_STAGGER_MAX_SECONDS = 30.0
 LATEST = "latest"  # ``EvolveConfig.harness``: opt-in to start from the newest version evolved on this suite's tasks
@@ -429,6 +513,200 @@ def _scored_program(scored: dict[str, Any]) -> dict[str, Any]:
     return {"program_digest": scored.get("digest"), "scored_start": bool(scored.get("start")),
             "score_stage": scored.get("stage"), "judge_protocol": scored.get("judge_protocol"),
             "score_status": scored.get("status"), "score_rejudged": bool(scored.get("rejudged"))}
+
+
+def _episode_health_fields(
+    source: Mapping[str, Any], *, budget_seconds: float | None = None
+) -> dict[str, Any]:
+    """Compact episode health summary persisted onto round episode entries for reuse/baseline gating."""
+
+    lost = finite_float(source.get("lost_seconds")) or 0.0
+    stalled = finite_float(source.get("stalled_seconds")) or 0.0
+    extended = finite_float(source.get("extended_seconds")) or 0.0
+    uncomp = round(max(0.0, max(lost, stalled) - extended), 1)
+    raw_evals = source.get("local_evaluations")
+    raw_subs = source.get("submissions")
+    out: dict[str, Any] = {
+        "exit_code": source.get("exit_code"),
+        "local_evaluations": int(raw_evals) if isinstance(raw_evals, int) and not isinstance(raw_evals, bool) else None,
+        "submissions": int(raw_subs) if isinstance(raw_subs, int) and not isinstance(raw_subs, bool) else None,
+        "uncompensated_lost_seconds": uncomp,
+    }
+    if budget_seconds is not None and is_finite(budget_seconds):
+        out["budget_seconds"] = round(float(budget_seconds), 1)
+    return out
+
+
+def _episode_healthy_for_reuse(
+    entry: Mapping[str, Any], *, ledger: Ledger | None = None
+) -> bool:
+    """Return False when an episode entry shows crash/zero-progress or >25% uncompensated outage/stall loss.
+
+    Backwards-compatible with legacy ledgers lacking compact health fields: when ``ledger`` is supplied and
+    ``entry["episode"]`` exists, inspects its ``episode_started``/``episode_finished`` events; otherwise degrades
+    safely without rejecting healthy legacy entries.
+    """
+
+    exit_code = entry.get("exit_code")
+    local_evals = entry.get("local_evaluations")
+    submissions = entry.get("submissions")
+    uncomp = finite_float(entry.get("uncompensated_lost_seconds"))
+    budget_s = finite_float(entry.get("budget_seconds"))
+    has_compact = (
+        "exit_code" in entry
+        or "local_evaluations" in entry
+        or "submissions" in entry
+        or "uncompensated_lost_seconds" in entry
+    )
+    if not has_compact and ledger is not None and entry.get("episode"):
+        ep_id = str(entry["episode"])
+        try:
+            ep_events = ledger.events(ep_id)
+        except Exception:
+            ep_events = []
+        if ep_events:
+            started_body: Mapping[str, Any] = {}
+            finished_body: Mapping[str, Any] = {}
+            for ev in ep_events:
+                if ev.kind == "episode_started" and isinstance(ev.body, Mapping):
+                    started_body = ev.body
+                elif ev.kind == "episode_finished" and isinstance(ev.body, Mapping):
+                    finished_body = ev.body
+            if finished_body:
+                mins = finite_float(started_body.get("minutes"))
+                derived = _episode_health_fields(
+                    finished_body,
+                    budget_seconds=(mins * 60.0 if mins is not None and mins > 0 else budget_s),
+                )
+                exit_code = derived["exit_code"]
+                local_evals = derived["local_evaluations"]
+                submissions = derived["submissions"]
+                uncomp = finite_float(derived.get("uncompensated_lost_seconds"))
+                if budget_s is None:
+                    budget_s = finite_float(derived.get("budget_seconds"))
+    if exit_code not in (0, None) and local_evals == 0 and submissions == 0:
+        return False
+    return not (
+        uncomp is not None
+        and budget_s is not None
+        and budget_s > 0.0
+        and uncomp > 0.25 * budget_s
+    )
+
+
+def _normalize_template_sig(sig: Any) -> tuple[str, ...] | None:
+    if isinstance(sig, str) and sig:
+        return (sig,)
+    if isinstance(sig, (list, tuple)) and sig and all(isinstance(item, str) and item for item in sig):
+        return tuple(sig)
+    return None
+
+
+def _safe_shell_digest(harness: Any) -> str | None:
+    if harness is None:
+        return None
+    try:
+        return non_template_shell_digest(harness)
+    except (AttributeError, TypeError, OSError, HarnessError):
+        return None
+
+
+def _safe_template_digest(harness: Any) -> str | None:
+    root = getattr(harness, "root", None)
+    if not isinstance(root, Path) or not (root / "template").is_dir():
+        return None
+    try:
+        return template_digest(root / "template")
+    except (OSError, ValueError):
+        return None
+
+
+def _candidate_fp_keys(
+    cand: Mapping[str, Any],
+    *,
+    harness: Any = None,
+    template_only: bool = False,
+    fast_track_mode: bool = False,
+) -> set[tuple[Any, ...]]:
+    """Prediction-fingerprint deduplication keys for cross-branch / cross-stage candidates.
+
+    Keys on ``(non_template_shell_digest, template_sig)`` so candidates with different code but identical
+    local predictions and identical non-template shell are caught as duplicates, while strategy-only
+    candidates that modify ``instructions.md``/``hooks/``/``[agent]`` get a distinct shell digest and are
+    never falsely blocked. In pure-template / fast-track mode, pure ``template_only`` candidates also dedup
+    directly on ``template_sig``.
+    """
+
+    tpl_sig = _normalize_template_sig(cand.get("template_sig"))
+    if tpl_sig is None:
+        return set()
+    keys: set[tuple[Any, ...]] = set()
+    shell_dig = cand.get("non_template_shell_digest") or _safe_shell_digest(harness)
+    if isinstance(shell_dig, str) and shell_dig:
+        keys.add(("shell_tpl", shell_dig, tpl_sig))
+    if fast_track_mode and template_only:
+        keys.add(("tpl_only", tpl_sig))
+    return keys
+
+
+def _adopted_candidate_model(round_: Mapping[str, Any]) -> str:
+    """Resolve the proposing model of the winning adopted candidate for multi-model reward attribution."""
+
+    adopted_name = round_.get("adopted")
+    candidates = [c for c in (round_.get("candidates") or ()) if isinstance(c, Mapping)]
+    winner = next((c for c in candidates if adopted_name and c.get("name") == adopted_name), None)
+    if winner is None:
+        winner = next((c for c in candidates if c.get("status") == "adopted"), None)
+    if winner is not None:
+        if prop_m := str(winner.get("proposer_model") or ""):
+            return prop_m
+        win_branch = winner.get("beam_branch")
+        win_dig = str(winner.get("digest") or "")
+        origin = winner.get("relay_origin")
+        stages = [st for st in (round_.get("relay_stages") or ()) if isinstance(st, Mapping)]
+        if isinstance(origin, Mapping) and origin.get("stage") is not None:
+            try:
+                origin_stage = int(origin["stage"])
+            except (TypeError, ValueError):
+                origin_stage = -1
+            st = next((s for s in stages if int(s.get("stage") or -1) == origin_stage), None)
+            if st is not None:
+                for sc in st.get("candidates") or ():
+                    if (
+                        isinstance(sc, Mapping)
+                        and not sc.get("carried_leader")
+                        and ((win_dig and sc.get("digest") == win_dig) or sc.get("name") == origin.get("name"))
+                        and (sc_m := str(sc.get("proposer_model") or ""))
+                    ):
+                        return sc_m
+                if win_branch is not None:
+                    for bev in st.get("beam_evolvers") or ():
+                        if isinstance(bev, Mapping) and bev.get("beam_branch") == win_branch and bev.get("model"):
+                            return str(bev["model"])
+                if st_m := str((st.get("evolver") or {}).get("model") or ""):
+                    return st_m
+        if win_dig and stages:
+            for st in stages:
+                for sc in st.get("candidates") or ():
+                    if isinstance(sc, Mapping) and not sc.get("carried_leader") and sc.get("digest") == win_dig:
+                        if sc_m := str(sc.get("proposer_model") or ""):
+                            return sc_m
+                        sc_branch = sc.get("beam_branch") if sc.get("beam_branch") is not None else win_branch
+                        if sc_branch is not None:
+                            for bev in st.get("beam_evolvers") or ():
+                                if (
+                                    isinstance(bev, Mapping)
+                                    and bev.get("beam_branch") == sc_branch
+                                    and bev.get("model")
+                                ):
+                                    return str(bev["model"])
+                        if st_m := str((st.get("evolver") or {}).get("model") or ""):
+                            return st_m
+        if win_branch is not None:
+            for bev in round_.get("beam_evolvers") or ():
+                if isinstance(bev, Mapping) and bev.get("beam_branch") == win_branch and bev.get("model"):
+                    return str(bev["model"])
+    return str((round_.get("evolver") or {}).get("model") or "")
 
 
 def _builder_stalled(outcome: dict[str, Any]) -> float:
@@ -849,6 +1127,28 @@ class Evolution:
         programs = latest_programs(view, incumbent_digest)
         return all(len(programs.get(task.id, ())) >= self.config.repeats for task in self.tasks)
 
+    @contextlib.contextmanager
+    def _reuse_ledger(self, candidates: Sequence[Mapping[str, Any]]) -> Iterator[Ledger | None]:
+        """Lazily open the SQLite ledger only when legacy episode entries lack compact health fields."""
+
+        needs_lookup = any(
+            isinstance(e, Mapping)
+            and e.get("episode")
+            and not (
+                "exit_code" in e
+                or "local_evaluations" in e
+                or "submissions" in e
+                or "uncompensated_lost_seconds" in e
+            )
+            for e in candidates
+        )
+        ledger_path = getattr(self, "ledger_path", None)
+        if not needs_lookup or not isinstance(ledger_path, Path) or not ledger_path.is_file():
+            yield None
+            return
+        with Ledger(ledger_path) as ledger:
+            yield ledger
+
     def _reusable_incumbent_episodes(
         self,
         view: dict[str, Any],
@@ -861,79 +1161,88 @@ class Evolution:
 
         Eliminates redundant incumbent re-evaluation when ``config.reuse_incumbent`` is enabled, while
         enforcing strict freshness (``<= INCUMBENT_REUSE_MAX_AGE_ROUNDS``), identical ``measurement`` and
-        expert ``guidance``, matching judge limits, and on-disk prediction integrity.
+        expert ``guidance``, matching judge limits, episode health gating, and on-disk prediction integrity.
         """
 
         if not self.config.reuse_incumbent or generation <= 0:
             return None
         task_ids = [task.id for task in self.tasks]
-        for round_ in reversed(view.get("rounds") or ()):
-            if not round_.get("finished"):
-                continue
-            src_gen = int(round_.get("generation", -1))
-            if src_gen >= generation:
-                continue
-            if src_gen < 0 or (generation - src_gen) > INCUMBENT_REUSE_MAX_AGE_ROUNDS:
-                break
-            if (round_.get("plan") or {}).get("measurement") != measurement:
-                continue
-            by_task: dict[str, list[dict[str, Any]]] = {}
-            seen_eps: set[str] = set()
-            for entry in round_.get("episodes") or ():
-                if (
-                    entry.get("harness") != incumbent.digest
-                    or entry.get("fast_track")
-                    or entry.get("reused")
-                    or not usable(entry)
-                    or entry.get("score_limits_match") is False
-                    or entry.get("score_stage") not in (None, SCORED_STAGE)
-                    or entry.get("judge_protocol") not in (None, JUDGE_PROTOCOL)
-                ):
+        all_round_eps = [
+            e
+            for round_ in (view.get("rounds") or ())
+            if round_.get("finished")
+            for e in (round_.get("episodes") or ())
+            if isinstance(e, Mapping) and e.get("harness") == incumbent.digest
+        ]
+        with self._reuse_ledger(all_round_eps) as ledger:
+            for round_ in reversed(view.get("rounds") or ()):
+                if not round_.get("finished"):
                     continue
-                task_id = str(entry.get("task") or "")
-                if task_id not in snapshot.guidance:
+                src_gen = int(round_.get("generation", -1))
+                if src_gen >= generation:
                     continue
-                if (entry.get("guidance") or None) != snapshot.guidance.get(task_id):
+                if src_gen < 0 or (generation - src_gen) > INCUMBENT_REUSE_MAX_AGE_ROUNDS:
+                    break
+                if (round_.get("plan") or {}).get("measurement") != measurement:
                     continue
-                ep_id = str(entry.get("episode") or "")
-                if not ep_id or ep_id in seen_eps:
-                    continue
-                try:
-                    self._evaluation(entry)
-                except (OSError, ValueError, KeyError, TypeError):
-                    continue
-                seen_eps.add(ep_id)
-                by_task.setdefault(task_id, []).append(entry)
-            if all(len(by_task.get(tid, ())) >= self.config.repeats for tid in task_ids):
-                selected_by_task = {
-                    tid: sorted(by_task[tid], key=lambda item: int(item.get("replicate", 0)))[: self.config.repeats]
-                    for tid in task_ids
-                }
-                matched_all = [e for tid in task_ids for e in selected_by_task[tid]]
-                scored_flags = [bool(e.get("scored_start")) for e in matched_all if "scored_start" in e]
-                is_stochastic = bool(scored_flags) and (
-                    sum(scored_flags) / len(scored_flags) < AUTO_FAST_TRACK_KEEP
-                )
-                # Winner's Curse guard: never reuse stochastic (agent-edited) episodes from the adopting round
-                # itself (role=="candidate"), whose lucky replicate spikes (e.g. +0.019 on one task) would otherwise
-                # freeze an unbeatable wall for 4 straight generations; and cap stochastic incumbent reuse at 2 rounds.
-                if is_stochastic:
-                    if all(e.get("role") == "candidate" for e in matched_all):
+                by_task: dict[str, list[dict[str, Any]]] = {}
+                seen_eps: set[str] = set()
+                for entry in round_.get("episodes") or ():
+                    if (
+                        entry.get("harness") != incumbent.digest
+                        or entry.get("fast_track")
+                        or entry.get("reused")
+                        or not usable(entry)
+                        or entry.get("score_limits_match") is False
+                        or entry.get("score_stage") not in (None, SCORED_STAGE)
+                        or entry.get("judge_protocol") not in (None, JUDGE_PROTOCOL)
+                        or not _episode_healthy_for_reuse(entry, ledger=ledger)
+                    ):
                         continue
-                    if (generation - src_gen) > STOCHASTIC_INCUMBENT_REUSE_MAX_AGE:
+                    task_id = str(entry.get("task") or "")
+                    if task_id not in snapshot.guidance:
                         continue
-                reused: list[dict[str, Any]] = []
-                for tid in task_ids:
-                    for rep_idx, entry in enumerate(selected_by_task[tid]):
-                        reused.append({
-                            **entry,
-                            "role": "incumbent",
-                            "candidate": None,
-                            "replicate": rep_idx,
-                            "reused": True,
-                            "reused_from_generation": src_gen,
-                        })
-                return reused, src_gen
+                    if (entry.get("guidance") or None) != snapshot.guidance.get(task_id):
+                        continue
+                    ep_id = str(entry.get("episode") or "")
+                    if not ep_id or ep_id in seen_eps:
+                        continue
+                    try:
+                        self._evaluation(entry)
+                    except (OSError, ValueError, KeyError, TypeError):
+                        continue
+                    seen_eps.add(ep_id)
+                    by_task.setdefault(task_id, []).append(entry)
+                if all(len(by_task.get(tid, ())) >= self.config.repeats for tid in task_ids):
+                    selected_by_task = {
+                        tid: sorted(by_task[tid], key=lambda item: int(item.get("replicate", 0)))[: self.config.repeats]
+                        for tid in task_ids
+                    }
+                    matched_all = [e for tid in task_ids for e in selected_by_task[tid]]
+                    scored_flags = [bool(e.get("scored_start")) for e in matched_all if "scored_start" in e]
+                    is_stochastic = bool(scored_flags) and (
+                        sum(scored_flags) / len(scored_flags) < AUTO_FAST_TRACK_KEEP
+                    )
+                    # Winner's Curse guard: never reuse stochastic (agent-edited) episodes from the adopting round
+                    # itself (role=="candidate"), whose lucky replicate spikes (e.g. +0.019 on one task) would
+                    # freeze an unbeatable wall for 4 straight generations; cap stochastic incumbent reuse at 2.
+                    if is_stochastic:
+                        if all(e.get("role") == "candidate" for e in matched_all):
+                            continue
+                        if (generation - src_gen) > STOCHASTIC_INCUMBENT_REUSE_MAX_AGE:
+                            continue
+                    reused: list[dict[str, Any]] = []
+                    for tid in task_ids:
+                        for rep_idx, entry in enumerate(selected_by_task[tid]):
+                            reused.append({
+                                **entry,
+                                "role": "incumbent",
+                                "candidate": None,
+                                "replicate": rep_idx,
+                                "reused": True,
+                                "reused_from_generation": src_gen,
+                            })
+                    return reused, src_gen
         return None
 
     def _any_fast_track_passes(
@@ -1013,8 +1322,14 @@ class Evolution:
                                             for task in self.tasks})
         pre_entries: list[dict[str, Any]] | None = None
         reused_incumbent: list[dict[str, Any]] | None = None
+        stall_reset_probe = (
+            generation > 0
+            and self.config.auto_fast_track
+            and not self.config.template_fast_track
+            and _trailing_unadopted_fast_track_rounds(view) >= FAST_TRACK_STALL_RESET
+        )
         same_plan_resume = bool(plan and plan["measurement"] == measurement)
-        if same_plan_resume and not bool(plan.get("fast_track")) and plan.get("candidates"):
+        if same_plan_resume and not bool(plan.get("fast_track")) and plan.get("candidates") and not stall_reset_probe:
             reused_pack = self._reusable_incumbent_episodes(view, incumbent, snapshot, measurement, generation)
             if reused_pack is not None:
                 reused_incumbent = reused_pack[0]
@@ -1045,7 +1360,7 @@ class Evolution:
                 # episodes so far measured something else. The same candidates under the same expert guidance are
                 # measured again, every slot, under a new plan; nothing of the old one is reused, and its episodes
                 # stay in the ledger and in the run's cost.
-                if not fast_tracked and candidates:
+                if not fast_tracked and candidates and not stall_reset_probe:
                     reused_pack = self._reusable_incumbent_episodes(view, incumbent, snapshot, measurement, generation)
                     if reused_pack is not None:
                         reused_incumbent = reused_pack[0]
@@ -1126,7 +1441,7 @@ class Evolution:
                 else:
                     _cleanup_probe(probe_entries)
             if not plan:
-                if not fast_tracked and candidates:
+                if not fast_tracked and candidates and not stall_reset_probe:
                     reused_pack = self._reusable_incumbent_episodes(view, incumbent, snapshot, measurement, generation)
                     if reused_pack is not None:
                         reused_incumbent = reused_pack[0]
@@ -1600,85 +1915,121 @@ class Evolution:
         snapshot: Snapshot,
         *,
         generation: int | None = None,
+        measurement: str | None = None,
     ) -> dict[str, float]:
         """Per-task pooled mean score of ``incumbent`` across recent unbiased finished rounds under the same guidance.
 
         Used strictly for cheap intra-generation relay screening (pooling fresh replicates across recent rounds to
         reduce screening variance while avoiding redundant incumbent episodes); the final adoption gate always runs
         fresh or strictly freshness-checked paired episodes. Enforces the same stochastic age expiry
-        (``STOCHASTIC_INCUMBENT_REUSE_MAX_AGE``) and Winner's Curse guard as ``_reusable_incumbent_episodes`` so a
-        lucky Gen 0 spike cannot freeze relay screening indefinitely.
+        (``STOCHASTIC_INCUMBENT_REUSE_MAX_AGE``), Winner's Curse guard, episode health gate, and measurement /
+        limits / judge-protocol consistency checks as ``_reusable_incumbent_episodes``.
         """
 
         pooled: dict[str, list[float]] = {}
         seen_eps: set[str] = set()
-
-        def _collect(
-            ep_list: Sequence[Any],
-            by_task: dict[str, list[float]],
-            matched_entries: list[dict[str, Any]],
-            round_seen: set[str],
-            *,
-            incumbent_only: bool,
-        ) -> None:
-            for entry in ep_list:
-                if not isinstance(entry, Mapping):
-                    continue
-                if incumbent_only and entry.get("role") != "incumbent":
-                    continue
-                # a fast-track entry scored the template alone; a reused entry duplicates an earlier round
-                if (entry.get("harness") == incumbent.digest and usable(entry)
-                        and not entry.get("fast_track") and not entry.get("reused")
-                        and (score := finite_float(entry.get("score"))) is not None
-                        and (entry.get("guidance") or None) == snapshot.guidance.get(entry["task"])):
-                    ep_id = str(entry.get("episode") or "")
-                    if ep_id:
-                        if ep_id in seen_eps or ep_id in round_seen:
-                            continue
-                        round_seen.add(ep_id)
-                    by_task.setdefault(entry["task"], []).append(score)
-                    matched_entries.append(dict(entry))
-
-        for round_ in reversed(view.get("rounds") or ()):
-            if not round_.get("finished"):
-                continue
-            src_gen = int(round_.get("generation", -1))
-            if generation is not None and (
-                src_gen < 0 or src_gen >= generation or (generation - src_gen) > INCUMBENT_REUSE_MAX_AGE_ROUNDS
-            ):
-                continue
-            by_task: dict[str, list[float]] = {}
-            matched_entries: list[dict[str, Any]] = []
-            round_seen: set[str] = set()
-            _collect(round_.get("episodes") or (), by_task, matched_entries, round_seen, incumbent_only=False)
-            if len(by_task) < len(self.tasks):
-                relay_eps = [
+        candidate_entries = [
+            e
+            for round_ in (view.get("rounds") or ())
+            if round_.get("finished")
+            for e in (
+                *(round_.get("episodes") or ()),
+                *(
                     ep
                     for st in (round_.get("relay_stages") or ())
                     if isinstance(st, Mapping)
                     for ep in (st.get("episodes") or ())
-                ]
-                _collect(relay_eps, by_task, matched_entries, round_seen, incumbent_only=True)
-            if not matched_entries:
-                continue
-            scored_flags = [bool(e.get("scored_start")) for e in matched_entries if "scored_start" in e]
-            is_stochastic = bool(scored_flags) and (
-                (sum(scored_flags) / len(scored_flags)) < AUTO_FAST_TRACK_KEEP
+                ),
             )
-            # Winner's Curse guard: do not lock relay mini-batch screening onto a stochastic adopting round's
-            # candidate episodes (role=="candidate" with kept_start < AUTO_FAST_TRACK_KEEP); let the next relay
-            # round run 1 fresh contemporary incumbent episode per task to obtain an unbiased baseline.
-            if is_stochastic and all(e.get("role") == "candidate" for e in matched_entries):
-                continue
-            if generation is not None and is_stochastic and (generation - src_gen) > STOCHASTIC_INCUMBENT_REUSE_MAX_AGE:
-                continue
-            seen_eps.update(round_seen)
-            for task_id, scores in by_task.items():
-                if scores:
-                    pooled.setdefault(task_id, []).extend(scores)
-            # Without a generation cutoff (legacy callers) stop once every task is covered by the newest valid round
-            if generation is None and len(pooled) >= len(self.tasks):
-                break
+            if isinstance(e, Mapping) and e.get("harness") == incumbent.digest
+        ]
+
+        with self._reuse_ledger(candidate_entries) as ledger:
+            def _collect(
+                ep_list: Sequence[Any],
+                by_task: dict[str, list[float]],
+                matched_entries: list[dict[str, Any]],
+                round_seen: set[str],
+                *,
+                incumbent_only: bool,
+            ) -> None:
+                for entry in ep_list:
+                    if not isinstance(entry, Mapping):
+                        continue
+                    if incumbent_only and entry.get("role") != "incumbent":
+                        continue
+                    # a fast-track entry scored the template alone; a reused entry duplicates an earlier round
+                    if (
+                        entry.get("harness") == incumbent.digest
+                        and usable(entry)
+                        and not entry.get("fast_track")
+                        and not entry.get("reused")
+                        and entry.get("score_limits_match") is not False
+                        and entry.get("score_stage") in (None, SCORED_STAGE)
+                        and entry.get("judge_protocol") in (None, JUDGE_PROTOCOL)
+                        and _episode_healthy_for_reuse(entry, ledger=ledger)
+                        and (score := finite_float(entry.get("score"))) is not None
+                        and (entry.get("guidance") or None) == snapshot.guidance.get(entry["task"])
+                    ):
+                        ep_id = str(entry.get("episode") or "")
+                        if ep_id:
+                            if ep_id in seen_eps or ep_id in round_seen:
+                                continue
+                            round_seen.add(ep_id)
+                        by_task.setdefault(entry["task"], []).append(score)
+                        matched_entries.append(dict(entry))
+
+            for round_ in reversed(view.get("rounds") or ()):
+                if not round_.get("finished"):
+                    continue
+                src_gen = int(round_.get("generation", -1))
+                if generation is not None and (
+                    src_gen < 0 or src_gen >= generation or (generation - src_gen) > INCUMBENT_REUSE_MAX_AGE_ROUNDS
+                ):
+                    continue
+                by_task: dict[str, list[float]] = {}
+                matched_entries: list[dict[str, Any]] = []
+                round_seen: set[str] = set()
+                plan_meas = (round_.get("plan") or {}).get("measurement")
+                if measurement is None or plan_meas is None or plan_meas == measurement:
+                    _collect(round_.get("episodes") or (), by_task, matched_entries, round_seen, incumbent_only=False)
+                if len(by_task) < len(self.tasks):
+                    relay_eps = [
+                        ep
+                        for st in (round_.get("relay_stages") or ())
+                        if isinstance(st, Mapping)
+                        and (
+                            measurement is None
+                            or st.get("measurement") is None
+                            or st.get("measurement") == measurement
+                        )
+                        for ep in (st.get("episodes") or ())
+                    ]
+                    _collect(relay_eps, by_task, matched_entries, round_seen, incumbent_only=True)
+                if not matched_entries:
+                    continue
+                scored_flags = [bool(e.get("scored_start")) for e in matched_entries if "scored_start" in e]
+                is_stochastic = bool(scored_flags) and (
+                    (sum(scored_flags) / len(scored_flags)) < AUTO_FAST_TRACK_KEEP
+                )
+                # Winner's Curse guard: do not lock relay mini-batch screening onto a stochastic adopting round's
+                # candidate episodes (role=="candidate" with kept_start < AUTO_FAST_TRACK_KEEP); let the next relay
+                # round run 1 fresh contemporary incumbent episode per task to obtain an unbiased baseline.
+                if is_stochastic and all(e.get("role") == "candidate" for e in matched_entries):
+                    continue
+                if (
+                    generation is not None
+                    and is_stochastic
+                    and (generation - src_gen) > STOCHASTIC_INCUMBENT_REUSE_MAX_AGE
+                ):
+                    continue
+                seen_eps.update(round_seen)
+                for task_id, scores in by_task.items():
+                    if scores:
+                        pooled.setdefault(task_id, []).extend(scores)
+                # Without a generation cutoff (legacy callers) stop once every task is covered by the newest valid round
+                if generation is None and len(pooled) >= len(self.tasks):
+                    break
         return {task_id: sum(scores) / len(scores) for task_id, scores in pooled.items() if scores}
 
     def _task_difficulty(
@@ -1793,7 +2144,7 @@ class Evolution:
                 else:
                     _record_session(round_.get("evolver"))
             if round_.get("finished") and round_.get("outcome") == "adopted":
-                win_m = str((round_.get("evolver") or {}).get("model") or "")
+                win_m = _adopted_candidate_model(round_)
                 if win_m in adoptions:
                     adoptions[win_m] += 1
 
@@ -2100,19 +2451,54 @@ class Evolution:
                               if not body.get("stalled") else f"the evolver could not work: {body['stalled']} "
                               f"({session.get('upstream_error') or 'service failure'})")
 
-    def _candidate_record(self, generation: int, incumbent: Harness, candidate: dict[str, Any],
-                          seen: set[str], *, duplicate_msg: str | None = None) -> tuple[dict[str, Any], bool]:
-        behavior = behavior_digest(candidate["harness"]) if candidate["status"] == "proposed" else None
+    def _candidate_record(
+        self,
+        generation: int,
+        incumbent: Harness,
+        candidate: dict[str, Any],
+        seen: set[str],
+        *,
+        duplicate_msg: str | None = None,
+        seen_fps: set[tuple[Any, ...]] | None = None,
+        fast_track_mode: bool = False,
+        proposer_model: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        changes = candidate.get("changes", [])
+        agent_changed = candidate.get("agent") != asdict(incumbent.agent)
+        is_template_only_diff = (
+            not agent_changed
+            and any(item["path"].startswith("template/") for item in changes)
+            and all(item["path"].startswith("template/") or item["path"] == "harness.toml" for item in changes)
+        )
+        harness_obj = candidate.get("harness")
+        shell_dig = candidate.get("non_template_shell_digest") or _safe_shell_digest(harness_obj)
+        tpl_dig = candidate.get("template_digest") or _safe_template_digest(harness_obj)
+        tpl_sig_norm = _normalize_template_sig(candidate.get("template_sig"))
+        fp_keys = _candidate_fp_keys(
+            {**candidate, **({"non_template_shell_digest": shell_dig} if shell_dig else {})},
+            harness=harness_obj,
+            template_only=is_template_only_diff,
+            fast_track_mode=fast_track_mode,
+        )
+        behavior = behavior_digest(harness_obj) if candidate["status"] == "proposed" else None
         if behavior is not None and behavior in seen:
             candidate["status"], candidate["ok"] = "duplicate", False
             candidate["problems"] = [
                 *candidate["problems"],
                 duplicate_msg or "与在任版本或以往比较过的候选内容相同（harness.toml 的名称、摘要不算）",
             ]
+        elif behavior is not None and seen_fps is not None and fp_keys and any(k in seen_fps for k in fp_keys):
+            candidate["status"], candidate["ok"] = "duplicate", False
+            candidate["problems"] = [
+                *candidate["problems"],
+                "与同代其他分支或前序阶段候选的本地预测指纹完全一致（非模板外壳相同或处于纯模板快速通道）",
+            ]
         elif behavior is not None:
             seen.add(behavior)
+            if seen_fps is not None and fp_keys:
+                seen_fps.update(fp_keys)
         patches, budget = [], PATCH_LIMIT
-        for change in candidate.get("changes", []):
+        for change in changes:
             patch = change["patch"][: max(budget, 0)]
             budget -= len(patch)
             patches.append({**change, "patch": patch})
@@ -2126,14 +2512,18 @@ class Evolution:
             body["method_research"] = candidate["method_research"]
         if candidate.get("hypothesis"):
             body["hypothesis"] = candidate["hypothesis"]
-        changes = candidate.get("changes", [])
-        agent_changed = candidate.get("agent") != asdict(incumbent.agent)
-        template_only = (
-            candidate["status"] == "proposed"
-            and not agent_changed
-            and any(item["path"].startswith("template/") for item in changes)
-            and all(item["path"].startswith("template/") or item["path"] == "harness.toml" for item in changes)
-        )
+        if candidate.get("origin_label"):
+            body["origin_label"] = candidate["origin_label"]
+        if tpl_dig:
+            body["template_digest"] = tpl_dig
+        if shell_dig:
+            body["non_template_shell_digest"] = shell_dig
+        if tpl_sig_norm is not None:
+            body["template_sig"] = list(tpl_sig_norm)
+        prop_model = proposer_model or candidate.get("proposer_model")
+        if prop_model:
+            body["proposer_model"] = prop_model
+        template_only = candidate["status"] == "proposed" and is_template_only_diff
         return body, template_only
 
     def _log_evolver_finished(
@@ -2218,7 +2608,7 @@ class Evolution:
         branch_plan = allocate_beam_slots(frontier_dicts, total_candidates)
         n_branches = len(branch_plan)
         parallel = self.config.concurrency > 1 and n_branches > 1
-        branch_tokens = max(min(total_tokens, 1_500_000), int(total_tokens / n_branches))
+        branch_tokens = max(1, total_tokens // max(1, n_branches))
         branch_minutes = total_minutes if parallel else round(max(8.0, total_minutes / n_branches), 1)
         branch_workers = max(1, self.config.concurrency // n_branches) if parallel else self.config.concurrency
 
@@ -2359,7 +2749,10 @@ class Evolution:
         chosen_model: str,
         relay_stage: int | None = None,
         stage_seen: set[str] | None = None,
+        seen_fps: set[tuple[Any, ...]] | None = None,
+        stage_seen_fps: set[tuple[Any, ...]] | None = None,
         prefer_template_only: bool = False,
+        fast_track_mode: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Deduplicate, budget-cap, local-screen (non-relay), and log candidates across parallel Top-K beam branches."""
 
@@ -2367,6 +2760,8 @@ class Evolution:
         rejected: list[dict[str, Any]] = []
         pending_non_relay: list[dict[str, Any]] = []
         assigned_count = 0
+        active_fps = seen_fps if seen_fps is not None else set()
+        ft_dedup = fast_track_mode or prefer_template_only
         for idx, parent_info, parent_harness, outcome in branch_results:
             p_label = str(parent_info.get("label") or parent_harness.name)
             dup_msg = (
@@ -2379,7 +2774,14 @@ class Evolution:
             for candidate in outcome["candidates"]:
                 raw_name = candidate["name"]
                 body, template_only = self._candidate_record(
-                    generation, incumbent, candidate, seen, duplicate_msg=dup_msg
+                    generation,
+                    incumbent,
+                    candidate,
+                    seen,
+                    duplicate_msg=dup_msg,
+                    seen_fps=active_fps,
+                    fast_track_mode=ft_dedup,
+                    proposer_model=chosen_model,
                 )
                 body["beam_branch"] = idx + 1
                 body["beam_parent"] = parent_harness.digest
@@ -2423,15 +2825,22 @@ class Evolution:
                         )
                     if relay_stage is not None:
                         r_name = f"r{relay_stage}{assigned}"
+                        r_label = f"g{generation}{r_name}"
                         record = {
                             **body, "name": r_name, "local_name": assigned,
-                            "label": f"g{generation}{r_name}", "template_only": template_only,
+                            "label": r_label, "origin_label": r_label, "template_only": template_only,
                         }
                         found.append({**record, "harness": candidate["harness"]})
                         if stage_seen is not None and body.get("behavior"):
                             stage_seen.add(body["behavior"])
+                        if stage_seen_fps is not None:
+                            stage_seen_fps.update(_candidate_fp_keys(
+                                record, harness=candidate.get("harness"),
+                                template_only=template_only, fast_track_mode=ft_dedup,
+                            ))
                     else:
                         body["name"] = assigned
+                        body.setdefault("origin_label", f"g{generation}{assigned}")
                         pending_non_relay.append({
                             "name": assigned,
                             "digest": candidate["digest"],
@@ -2529,7 +2938,9 @@ class Evolution:
                 found, _ = self._collect_beam_candidates(
                     run_id, generation, incumbent, branch_results, seen,
                     budget=config.candidates, chosen_model=chosen_model,
+                    seen_fps=set(),
                     prefer_template_only=prefer_tpl,
+                    fast_track_mode=prefer_tpl,
                 )
                 return found
 
@@ -2539,8 +2950,13 @@ class Evolution:
         outcome = self._run_evolver_session(run_id, generation, incumbent, view, snapshot, settings=settings)
         found: list[dict[str, Any]] = []
         pending: list[dict[str, Any]] = []
+        seen_fps: set[tuple[Any, ...]] = set()
         for candidate in outcome["candidates"]:
-            body, template_only = self._candidate_record(generation, incumbent, candidate, seen)
+            body, template_only = self._candidate_record(
+                generation, incumbent, candidate, seen,
+                seen_fps=seen_fps, fast_track_mode=prefer_tpl, proposer_model=chosen_model,
+            )
+            body.setdefault("origin_label", f"g{generation}{candidate['name']}")
             if candidate["status"] == "proposed":
                 pending.append({
                     "name": candidate["name"], "digest": candidate["digest"],
@@ -2593,6 +3009,7 @@ class Evolution:
         task_difficulty: dict[str, float] | None = None,
         stage_elites: Sequence[Mapping[str, Any]] | None = None,
         incumbent_baseline: Mapping[str, float] | None = None,
+        stage_seen_fps: set[tuple[Any, ...]] | None = None,
     ) -> tuple[str, list[TaskSpec], list[dict[str, Any]]]:
         """Run one relay stage's evolver session(s), carry prior leader for cross-batch checks, and log its plan."""
 
@@ -2654,8 +3071,30 @@ class Evolution:
         stage_found: list[dict[str, Any]] = []
         stage_rejected: list[dict[str, Any]] = []
         seen = state.tried | {behavior_digest(incumbent)} | stage_seen
+        stage_ft_mode = config.template_fast_track or bool(self._fast_track_note(generation, live_view))
+        seen_fps: set[tuple[Any, ...]] = set(stage_seen_fps or ())
+        for prev in completed_stages:
+            for prev_cand in prev.get("candidates") or ():
+                if isinstance(prev_cand, Mapping):
+                    seen_fps.update(_candidate_fp_keys(
+                        prev_cand,
+                        template_only=bool(prev_cand.get("template_only")),
+                        fast_track_mode=stage_ft_mode,
+                    ))
         if starting.digest != incumbent.digest:
             seen.add(behavior_digest(starting))
+            prior_start = next(
+                (c for st in reversed(completed_stages) for c in (st.get("candidates") or ())
+                 if isinstance(c, Mapping) and c.get("digest") == starting.digest),
+                None,
+            )
+            if prior_start is not None:
+                seen_fps.update(_candidate_fp_keys(
+                    prior_start,
+                    harness=starting,
+                    template_only=bool(prior_start.get("template_only")),
+                    fast_track_mode=stage_ft_mode,
+                ))
         dup_msg = (
             f"与在任版本、出发版本 {starting_label} 或已比较过的候选内容相同"
             if starting.digest != incumbent.digest
@@ -2681,6 +3120,8 @@ class Evolution:
                 run_id, generation, incumbent, branch_results, seen,
                 budget=new_budget, chosen_model=chosen_model,
                 relay_stage=stage, stage_seen=stage_seen,
+                seen_fps=seen_fps, stage_seen_fps=stage_seen_fps,
+                fast_track_mode=stage_ft_mode,
             )
         else:
             settings = EvolverSettings(minutes=stage_minutes, tokens=stage_tokens,
@@ -2696,17 +3137,27 @@ class Evolution:
             )
             for candidate in outcome["candidates"]:
                 body, template_only = self._candidate_record(
-                    generation, incumbent, candidate, seen, duplicate_msg=dup_msg
+                    generation, incumbent, candidate, seen,
+                    duplicate_msg=dup_msg,
+                    seen_fps=seen_fps,
+                    fast_track_mode=stage_ft_mode,
+                    proposer_model=chosen_model,
                 )
                 if candidate["status"] == "proposed":
                     r_name = f"r{stage}{candidate['name']}"
+                    r_label = f"g{generation}{r_name}"
                     record = {
                         **body, "name": r_name, "local_name": candidate["name"],
-                        "label": f"g{generation}{r_name}", "template_only": template_only,
+                        "label": r_label, "origin_label": r_label, "template_only": template_only,
                     }
                     stage_found.append({**record, "harness": candidate["harness"]})
                     if body.get("behavior"):
                         stage_seen.add(body["behavior"])
+                    if stage_seen_fps is not None:
+                        stage_seen_fps.update(_candidate_fp_keys(
+                            record, harness=candidate.get("harness"),
+                            template_only=template_only, fast_track_mode=stage_ft_mode,
+                        ))
                 else:
                     stage_rejected.append({
                         "name": f"r{stage}{candidate['name']}", "status": candidate["status"],
@@ -2722,16 +3173,36 @@ class Evolution:
             and (config.beam_width == 1 or len(stage_found) < stage_cands)
         ):
             lead_beh = behavior_digest(starting)
-            if all(item.get("behavior") != lead_beh for item in stage_found):
-                prior_cand = next(
-                    (c for st in reversed(completed_stages) for c in st.get("candidates") or ()
-                     if c.get("digest") == starting.digest),
-                    {},
+            prior_cand = next(
+                (c for st in reversed(completed_stages) for c in st.get("candidates") or ()
+                 if c.get("digest") == starting.digest),
+                {},
+            )
+            lead_fps = _candidate_fp_keys(
+                prior_cand,
+                harness=starting,
+                template_only=bool(prior_cand.get("template_only")),
+                fast_track_mode=stage_ft_mode,
+            )
+            already_present = any(
+                item.get("behavior") == lead_beh
+                or bool(
+                    lead_fps
+                    and (lead_fps & _candidate_fp_keys(
+                        item,
+                        harness=item.get("harness"),
+                        template_only=bool(item.get("template_only")),
+                        fast_track_mode=stage_ft_mode,
+                    ))
                 )
+                for item in stage_found
+            )
+            if not already_present:
                 stage_found.append({
                     **prior_cand,
                     "name": f"r{stage}_lead",
                     "label": starting_label,
+                    "origin_label": str(prior_cand.get("origin_label") or starting_label),
                     "digest": starting.digest,
                     "behavior": lead_beh,
                     "carried_leader": True,
@@ -2814,7 +3285,16 @@ class Evolution:
                 "agent": item.get("agent"), "changes": item.get("changes", []), "smoke": item.get("smoke"),
                 "problems": [], "warnings": rebound_warnings,
                 "relay_origin": origin,
+                "origin_label": str(item.get("origin_label") or origin_label),
             }
+            if tpl_dig := (item.get("template_digest") or _safe_template_digest(harness_obj)):
+                body["template_digest"] = tpl_dig
+            if shell_dig := (item.get("non_template_shell_digest") or _safe_shell_digest(harness_obj)):
+                body["non_template_shell_digest"] = shell_dig
+            if item.get("template_sig"):
+                body["template_sig"] = list(item["template_sig"])
+            if item.get("proposer_model"):
+                body["proposer_model"] = item["proposer_model"]
             if item.get("method_research"):
                 body["method_research"] = item["method_research"]
             if item.get("hypothesis"):
@@ -2844,9 +3324,11 @@ class Evolution:
             config.candidates, config.relay_candidates, beam_width=config.beam_width
         )
         stage_minutes = round(config.evolver_minutes / total_stages, 1)  # at least relay.MIN_STAGE_MINUTES
-        stage_tokens = max(min(config.evolver_tokens, 1_500_000), int(config.evolver_tokens / total_stages))
+        stage_tokens = max(1, config.evolver_tokens // max(1, total_stages))
         task_by_id = {task.id: task for task in self.tasks}
-        baseline = self._incumbent_baseline(view, incumbent, snapshot, generation=generation)
+        baseline = self._incumbent_baseline(
+            view, incumbent, snapshot, generation=generation, measurement=measurement
+        )
         difficulty = self._task_difficulty(view, incumbent, baseline)
         current_round = (self.view(run_id).get("rounds") or [{}])[-1]
         saved_stages = {
@@ -2858,6 +3340,8 @@ class Evolution:
         stage_elites: list[dict[str, Any]] = [dict(item) for item in state.frontier[: config.beam_width]]
         extra_archived: dict[str, Harness] = {}
         stage_seen: set[str] = set()
+        stage_seen_fps: set[tuple[Any, ...]] = set()
+        stage_ft_mode = config.template_fast_track or bool(self._fast_track_note(generation, view))
         completed_stages: list[dict[str, Any]] = []
 
         for stage in range(1, total_stages + 1):
@@ -2870,6 +3354,11 @@ class Evolution:
                             h_obj = resolve(cand["digest"])
                             extra_archived[str(cand.get("label") or cand["name"])] = h_obj
                             stage_seen.add(str(cand.get("behavior") or behavior_digest(h_obj)))
+                            stage_seen_fps.update(_candidate_fp_keys(
+                                cand, harness=h_obj,
+                                template_only=bool(cand.get("template_only")),
+                                fast_track_mode=stage_ft_mode,
+                            ))
                 leader = saved.get("leader") or {}
                 if leader.get("advanced") and leader.get("digest"):
                     with contextlib.suppress(HarnessError):
@@ -2890,7 +3379,7 @@ class Evolution:
                     state, snapshot, measurement, completed_stages, extra_archived, stage_seen,
                     stage_cands=stage_cands, stage_minutes=stage_minutes, stage_tokens=stage_tokens,
                     task_difficulty=difficulty, stage_elites=stage_elites,
-                    incumbent_baseline=baseline,
+                    incumbent_baseline=baseline, stage_seen_fps=stage_seen_fps,
                 )
 
             stage_fast, judge_inc_fast = self._relay_stage_fast_track(
@@ -3069,10 +3558,17 @@ class Evolution:
             if (record["status"] not in SCORED_STATUSES or not artifact_dir or not scored.get("predictions")
                     or not scored.get("predictions_digest")):
                 continue
+            rec_minutes = finite_float(started.get("minutes"))
+            rec_budget = (
+                rec_minutes * 60.0
+                if (rec_minutes is not None and rec_minutes > 0)
+                else self.config.minutes * 60.0
+            )
             entry.update({"episode": record["episode"], "status": record["status"], "score": scored["score"],
                           "predictions": str(Path(artifact_dir) / scored["predictions"]),
                           "predictions_digest": scored["predictions_digest"], "tokens": finished.get("tokens"),
                           "metered_tokens": finished.get("metered_tokens"), "seconds": finished.get("seconds"),
+                          **_episode_health_fields(finished, budget_seconds=rec_budget),
                           **_scored_program(scored),
                           "score_limits_match": started.get("limits") == asdict(self.config.limits)})
             if not usable(entry):
@@ -3314,10 +3810,14 @@ class Evolution:
                          "replicate": replicate, "attempt": attempt, "round_plan": plan_id,
                          **({"relay_stage": relay_stage} if relay_stage is not None else {})},
             )
+            recheck_down = False
             try:
-                with _global_episode_slot(self.cancel):
-                    result = run_episode(config, self.ledger_path, bench=self.benches[task.id], cancel=self.cancel,
-                                         start_cache=self._start_cache)
+                with _global_episode_slot(self.cancel, run_id=run_id):
+                    if gate is not None and getattr(gate, "is_down", False):
+                        recheck_down = True
+                    else:
+                        result = run_episode(config, self.ledger_path, bench=self.benches[task.id], cancel=self.cancel,
+                                             start_cache=self._start_cache)
             except (Cancelled, KeyboardInterrupt):
                 raise
             except Exception as error:  # a broken episode is recorded and retried, never fatal to the run
@@ -3328,10 +3828,13 @@ class Evolution:
                 if failures > self.config.retries:
                     break
                 continue
+            if recheck_down:
+                continue
             scored = result.get("scored") or {}
             entry.update({"episode": result["episode"], "status": result["status"], "score": result["score"],
                           "predictions": result["predictions"],
                           "predictions_digest": scored.get("predictions_digest"), **_scored_program(scored),
+                          **_episode_health_fields(result, budget_seconds=self.config.minutes * 60.0),
                           "score_limits_match": True,
                           "attempt": attempt, "tokens": result["tokens"], "metered_tokens": result["metered_tokens"],
                           "seconds": result["seconds"]})
@@ -3368,8 +3871,8 @@ def _all_scored_on_fixed_start(
     tasks: Sequence[TaskSpec],
 ) -> bool:
     """True when every usable episode for both ``incumbent`` and ``candidate_name`` across ``tasks`` scored on its
-    fixed starting template (with a single ``program_digest`` per side and task), so task deltas have zero agent
-    variance even when non-template files (e.g. ``instructions.md`` hygiene) were cleaned up alongside the template."""
+    fixed starting template with identical ``program_digest``, consistent ``score``, and (when multi-replicate)
+    identical ``predictions_digest`` per side and task, ensuring zero agent or numeric non-determinism."""
 
     if not tasks:
         return False
@@ -3385,51 +3888,88 @@ def _all_scored_on_fixed_start(
         ]
         if not own or not inc:
             return False
-        if not all(e.get("scored_start") and e.get("program_digest") for e in (*own, *inc)):
-            return False
-        if len({e["program_digest"] for e in own}) != 1 or len({e["program_digest"] for e in inc}) != 1:
-            return False
+        for side in (own, inc):
+            if not all(e.get("scored_start") and e.get("program_digest") for e in side):
+                return False
+            if len({e["program_digest"] for e in side}) != 1:
+                return False
+            scores = [finite_float(e.get("score")) for e in side]
+            if any(s is None for s in scores):
+                return False
+            if len(side) > 1:
+                if (max(s for s in scores if s is not None) - min(s for s in scores if s is not None)) > 1e-9:
+                    return False
+                pred_digests = [e.get("predictions_digest") for e in side]
+                if any(not isinstance(pd, str) or not pd for pd in pred_digests):
+                    return False
+                if len(set(pred_digests)) != 1:
+                    return False
     return True
+
+
+def _round_target_agent_episodes(
+    round_: Mapping[str, Any],
+    incumbent: str | None,
+    *,
+    min_episodes: int = 8,
+) -> list[Mapping[str, Any]] | None:
+    """Usable non-fast-track episodes measuring ``incumbent`` (or same-shell ``incumbent_after``) in ``round_``.
+
+    Returns:
+    - a non-empty list (length >= ``min_episodes``) when ``round_`` has a valid measurement for the target arm;
+    - ``[]`` when the target arm was explicitly measured as low-keep (< ``AUTO_FAST_TRACK_KEEP``) even with fewer
+      episodes, blocking a false fallback to an older high-keep round;
+    - ``None`` when ``round_`` is a fast-track, empty, or relay/incomplete round lacking valid measurements for
+      the target arm so callers skip it via ``continue``.
+    """
+
+    agents = [e for e in (round_.get("episodes") or ()) if not e.get("fast_track")]
+    if not agents:
+        agents = [
+            e for stage in (round_.get("relay_stages") or ())
+            for e in (stage.get("episodes") or ())
+            if not e.get("fast_track")
+        ]
+    if not agents:
+        return None
+    eps = [e for e in agents if usable(e)]
+    if not eps:
+        return None
+    if incumbent:
+        inc_eps = [e for e in eps if e.get("harness") == incumbent]
+        if inc_eps:
+            if len(inc_eps) >= min_episodes:
+                return inc_eps
+            if (sum(1 for e in inc_eps if e.get("scored_start")) / len(inc_eps)) < AUTO_FAST_TRACK_KEEP:
+                return []
+            return None
+        round_inc = round_.get("incumbent_after")
+        if round_inc:
+            round_inc_eps = [e for e in eps if e.get("harness") == round_inc]
+            if round_inc_eps:
+                if len(round_inc_eps) >= min_episodes:
+                    return round_inc_eps
+                if (sum(1 for e in round_inc_eps if e.get("scored_start")) / len(round_inc_eps)) < AUTO_FAST_TRACK_KEEP:
+                    return []
+                return None
+        if any(e.get("harness") for e in eps):
+            return None
+    return eps if len(eps) >= min_episodes else None
 
 
 def _recent_template_keep_rate(view: dict[str, Any], *, min_episodes: int = 8) -> float:
     """Share of usable scored episodes that scored on their start template in the most recent finished round that
-    ran agents (including Generation 0 baseline and relay stages when the final comparison was fast-tracked).
-    When the round ran episodes for the current incumbent, measure only the incumbent so rejected candidates cannot
-    push an agent-dependent incumbent over ``AUTO_FAST_TRACK_KEEP``."""
+    has valid agent measurements for the current incumbent (or same-shell ``incumbent_after``). Skips relay or
+    incomplete rounds lacking valid measurements for the target arm via ``continue``."""
 
     incumbent = view.get("incumbent")
     for round_ in reversed(view.get("rounds") or ()):
         if not round_.get("finished"):
             continue
-        agents = [e for e in (round_.get("episodes") or ()) if not e.get("fast_track")]
-        if not agents:
-            agents = [
-                e for stage in (round_.get("relay_stages") or ())
-                for e in (stage.get("episodes") or ())
-                if not e.get("fast_track")
-            ]
-        if not agents:
+        eps = _round_target_agent_episodes(round_, incumbent, min_episodes=min_episodes)
+        if eps is None:
             continue
-        eps = [e for e in agents if usable(e)]
-        if incumbent:
-            inc_eps = [e for e in eps if e.get("harness") == incumbent]
-            if inc_eps:
-                eps = inc_eps
-            else:
-                # Current incumbent was adopted in a subsequent fast-track (template-only) round, so it shares the
-                # exact non-template shell of that agent round's winning harness (``incumbent_after``). Measure that
-                # winner instead of mixing in superseded seed/losing arms whose low keep-rate causes a false exit.
-                round_inc = round_.get("incumbent_after")
-                if round_inc:
-                    round_inc_eps = [e for e in eps if e.get("harness") == round_inc]
-                    if round_inc_eps and (
-                        len(round_inc_eps) >= min_episodes
-                        or (sum(1 for e in round_inc_eps if e.get("scored_start")) / len(round_inc_eps))
-                        < AUTO_FAST_TRACK_KEEP
-                    ):
-                        eps = round_inc_eps
-        if len(eps) < min_episodes:
+        if not eps:
             return 0.0
         kept = sum(1 for e in eps if e.get("scored_start"))
         return kept / len(eps)
@@ -3437,28 +3977,53 @@ def _recent_template_keep_rate(view: dict[str, Any], *, min_episodes: int = 8) -
 
 
 def _trailing_unadopted_fast_track_rounds(view: Mapping[str, Any]) -> int:
-    """Count consecutive trailing finished fast-track rounds with no adoption (resets on adoption or agent round)."""
+    """Count consecutive trailing finished fast-track rounds with no adoption.
 
+    Resets only after an adoption or a round that actually produced fresh (non-``fast_track``, non-``reused``)
+    usable incumbent agent episodes; an empty or fast-track-only round never clears stall-reset cooldown.
+    """
+
+    incumbent = view.get("incumbent")
     count = 0
     for round_ in reversed(view.get("rounds") or ()):
         if not round_.get("finished") or int(round_.get("generation") or 0) <= 0:
             continue
+        if round_.get("adopted"):
+            break
         plan_ft = bool((round_.get("plan") or {}).get("fast_track"))
         eps = [e for e in (round_.get("episodes") or ()) if usable(e)]
         is_ft = plan_ft or (bool(eps) and all(bool(e.get("fast_track")) for e in eps))
-        if is_ft and not round_.get("adopted"):
+        if is_ft:
             count += 1
-        else:
+            continue
+        round_inc = round_.get("incumbent_after") or round_.get("incumbent")
+        fresh_inc_agent = [
+            e for e in eps
+            if not e.get("fast_track")
+            and not e.get("reused")
+            and (
+                e.get("role") == "incumbent"
+                or (incumbent and e.get("harness") == incumbent)
+                or (round_inc and e.get("harness") == round_inc)
+            )
+        ]
+        if fresh_inc_agent:
             break
+        # Empty / no-candidate / reused-incumbent-only round without fresh incumbent agent episodes:
+        # do NOT clear stall-reset cooldown.
     return count
 
 
 def _recent_template_attribution_saturated(
     view: Mapping[str, Any], *, min_tasks: int = 4
 ) -> tuple[bool, float, float]:
-    """Whether the most recent finished agent round's ``template_attribution`` shows inner-loop saturation
-    on a strong incumbent template (fixed template >= ``AUTO_FAST_TRACK_SATURATED_TEMPLATE_MIN`` and
-    mean ``episode_over_template <= AUTO_FAST_TRACK_SATURATED_GAIN_CAP``)."""
+    """Whether the most recent finished agent round with valid ``template_attribution`` for the current incumbent
+    (or same-shell ``incumbent_after``) shows inner-loop saturation on a strong incumbent template (fixed template
+    >= ``AUTO_FAST_TRACK_SATURATED_TEMPLATE_MIN`` and ``episode_over_template`` <=
+    ``AUTO_FAST_TRACK_SATURATED_GAIN_CAP``).
+
+    Skips fast-track, relay-only, and incomplete rounds lacking valid ``template_attribution`` via ``continue``.
+    """
 
     incumbent = view.get("incumbent")
     for round_ in reversed(view.get("rounds") or ()):
@@ -3476,7 +4041,7 @@ def _recent_template_attribution_saturated(
         tattr = round_.get("template_attribution")
         arms = (tattr or {}).get("arms") if isinstance(tattr, Mapping) else None
         if not isinstance(arms, Mapping) or not arms:
-            return False, 0.0, 0.0
+            continue
         target_arm: Mapping[str, Any] | None = None
         for wanted in (incumbent, round_.get("incumbent_after")):
             if not wanted:
@@ -3488,10 +4053,10 @@ def _recent_template_attribution_saturated(
             if target_arm is not None:
                 break
         if target_arm is None:
-            return False, 0.0, 0.0
+            continue
         tasks_map = target_arm.get("tasks")
         if not isinstance(tasks_map, Mapping):
-            return False, 0.0, 0.0
+            continue
         tpl_scores: list[float] = []
         ep_overs: list[float] = []
         for tdata in tasks_map.values():
@@ -3513,7 +4078,7 @@ def _recent_template_attribution_saturated(
             tpl_scores.append(float(t_sc))
             ep_overs.append(float(over))
         if len(tpl_scores) < min_tasks:
-            return False, 0.0, 0.0
+            continue
         mean_tpl = sum(tpl_scores) / len(tpl_scores)
         mean_over = sum(ep_overs) / len(ep_overs)
         saturated = (

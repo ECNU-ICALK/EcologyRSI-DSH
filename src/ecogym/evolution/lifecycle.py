@@ -62,75 +62,341 @@ def owner() -> dict[str, Any]:
     return {"pid": os.getpid(), "host": socket.gethostname()}
 
 
-class ServiceGate:
-    """One model service as a run's sessions see it: up, or down since a confirmed outage."""
+class ModelHealth:
+    """Process-wide shared health state for one canonical model service.
 
-    def __init__(self, ref: str, limit: float, log: Callable[[str, dict[str, Any]], None]) -> None:
-        self.ref, self.limit, self.log = ref, limit, log
+    Tracks only cross-run up/down status, single-probe deduplication, and recovery/refusal broadcast.
+    Per-run logging callbacks, timeout limits, and terminal give-up state live exclusively on ``ServiceGate``
+    so a short-timeout run can never poison a concurrent long-timeout run or a later run.
+    """
+
+    def __init__(self, key: str) -> None:
+        self.key = key
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._up = threading.Event()
         self._up.set()
+        self._probing = False
+        self._status: str = "ok"  # "ok" | "down" | "refused"
+        self._note: str = ""
+        self._outage_id: int = 0
+        self._probe_seq: int = 0
+        self._epoch: int = 0
+        self._last_probe_at: float = 0.0
+        self._next_probe_at: float = 0.0
+        self._outage_outcomes: dict[int, tuple[str, str]] = {}
+
+    @property
+    def is_up(self) -> bool:
+        return self._up.is_set()
+
+    @property
+    def status(self) -> str:
+        with self._lock:
+            return self._status
+
+    @property
+    def note(self) -> str:
+        with self._lock:
+            return self._note
+
+    @property
+    def next_probe_at(self) -> float:
+        with self._lock:
+            return self._next_probe_at
+
+    def snapshot(self) -> tuple[bool, int, int, int, str, str]:
+        with self._lock:
+            return (
+                self._up.is_set(),
+                self._outage_id,
+                self._probe_seq,
+                self._epoch,
+                self._status,
+                self._note,
+            )
+
+    def outcome_for(self, outage_id: int) -> tuple[str, str] | None:
+        with self._lock:
+            return self._outage_outcomes.get(outage_id)
+
+    def mark_down(self, note: str) -> int:
+        with self._cond:
+            if self._up.is_set():
+                self._up.clear()
+                self._outage_id += 1
+                self._probe_seq = 0
+                self._status = "down"
+                self._note = note
+                now = time.monotonic()
+                self._last_probe_at = now
+                self._next_probe_at = now + PROBE_EVERY
+                self._epoch += 1
+                self._cond.notify_all()
+            return self._outage_id
+
+    def record_probe(self, state: str, note: str) -> None:
+        with self._cond:
+            self._status = state
+            self._note = note
+            self._last_probe_at = time.monotonic()
+            if state in ("ok", "refused"):
+                if not self._up.is_set() and self._outage_id > 0:
+                    self._outage_outcomes[self._outage_id] = (state, note)
+                    if len(self._outage_outcomes) > 32:
+                        self._outage_outcomes.pop(min(self._outage_outcomes), None)
+                self._up.set()
+            self._epoch += 1
+            self._cond.notify_all()
+
+    def try_begin_probe(self, outage_id: int) -> bool:
+        with self._cond:
+            if self._up.is_set() or self._outage_id != outage_id or self._probing:
+                return False
+            self._probing = True
+            return True
+
+    def abort_probe(self) -> None:
+        with self._cond:
+            if self._probing:
+                self._probing = False
+                self._cond.notify_all()
+
+    def finish_probe(self, outage_id: int, state: str, note: str) -> int:
+        with self._cond:
+            now = time.monotonic()
+            self._last_probe_at = now
+            self._probe_seq += 1
+            seq = self._probe_seq
+            self._status = state
+            self._note = note
+            if state in ("ok", "refused"):
+                self._outage_outcomes[outage_id] = (state, note)
+                if len(self._outage_outcomes) > 32:
+                    self._outage_outcomes.pop(min(self._outage_outcomes), None)
+                self._up.set()
+            else:
+                self._next_probe_at = now + PROBE_EVERY
+            self._probing = False
+            self._epoch += 1
+            self._cond.notify_all()
+            return seq
+
+    def wait_for_change(self, seen_epoch: int, timeout: float) -> None:
+        with self._cond:
+            if self._epoch == seen_epoch and not self._up.is_set() and self._probing:
+                self._cond.wait(timeout=max(0.0, timeout))
+
+
+_MODEL_HEALTH_LOCK = threading.Lock()
+_MODEL_HEALTH: dict[str, ModelHealth] = {}
+
+
+def model_health(ref: str) -> ModelHealth:
+    """Return the process-wide shared ``ModelHealth`` instance for canonical ``model_key(ref)``."""
+
+    key = model_key(ref) or ref
+    with _MODEL_HEALTH_LOCK:
+        health = _MODEL_HEALTH.get(key)
+        if health is None:
+            health = ModelHealth(key)
+            _MODEL_HEALTH[key] = health
+        return health
+
+
+class ServiceGate:
+    """Per-run outage gate backed by a process-wide shared ``ModelHealth`` for ``ref``.
+
+    Each run keeps its own ``log``, timeout ``limit``, local outage clock/probe counter, and ``_gave_up``
+    state while sharing outage detection and single-flight recovery probing across concurrent runs.
+    """
+
+    def __init__(
+        self,
+        ref: str,
+        limit: float,
+        log: Callable[[str, dict[str, Any]], None],
+        *,
+        health: ModelHealth | None = None,
+    ) -> None:
+        self.ref, self.limit, self.log = ref, limit, log
+        self._health = health if health is not None else model_health(ref)
+        self._lock = threading.Lock()
         self._since = 0.0
         self._probes = 0
-        self._probing = False
+        self._last_probe_seq = 0
+        self._active_outage_id: int | None = None
         self._gave_up: tuple[str, bool] | None = None
+
+    @property
+    def health(self) -> ModelHealth:
+        return self._health
+
+    @property
+    def is_down(self) -> bool:
+        """Fast non-blocking check: True if this gate has given up or the shared model health is currently down."""
+
+        if self._gave_up is not None:
+            return True
+        if self.limit <= 0:
+            return False
+        return not self._health.is_up
 
     def _refused(self, note: str) -> ServiceDown:
         return ServiceDown(f"{self.ref} refuses requests ({note}); fix the key or the model, then resume",
                            outage=False)
 
+    def _start_local_outage(self, outage_id: int, probe_seq: int, *, error: str, probe: str) -> None:
+        payload: dict[str, Any] | None = None
+        with self._lock:
+            if self._active_outage_id != outage_id:
+                self._active_outage_id = outage_id
+                self._since = time.monotonic()
+                self._probes = 1
+                self._last_probe_seq = probe_seq
+                payload = {
+                    "model": self.ref,
+                    "error": (error or "")[:500],
+                    "probe": probe,
+                    "limit_minutes": round(self.limit / 60, 1),
+                }
+        if payload is not None:
+            self.log("outage_started", payload)
+
+    def _finish_local_outage(
+        self,
+        outage_id: int,
+        *,
+        recovered: bool,
+        note: str,
+        gave_up: tuple[str, bool] | None = None,
+    ) -> None:
+        payload: dict[str, Any] | None = None
+        with self._lock:
+            if gave_up is not None and self._gave_up is None:
+                self._gave_up = gave_up
+            if self._active_outage_id == outage_id:
+                waited = max(0.0, time.monotonic() - self._since)
+                probes = self._probes
+                self._active_outage_id = None
+                payload = {
+                    "model": self.ref,
+                    "recovered": recovered,
+                    "seconds": round(waited),
+                    "probes": probes,
+                    **({} if recovered else {"error": note}),
+                }
+        if payload is not None:
+            self.log("outage_ended", payload)
+
+    def _sync_probes(self, outage_id: int, probe_seq: int) -> None:
+        with self._lock:
+            if self._active_outage_id == outage_id and probe_seq > self._last_probe_seq:
+                self._probes += probe_seq - self._last_probe_seq
+                self._last_probe_seq = probe_seq
+
     def confirm(self, error: str) -> bool:
         if self.limit <= 0:
             return False
-        if self._gave_up is not None or not self._up.is_set():
+        if self._gave_up is not None:
             return True
-        state, note = providers.answers(self.ref)
+        is_up, outage_id, probe_seq, _epoch, _status, note = self._health.snapshot()
+        if not is_up:
+            self._start_local_outage(outage_id, probe_seq, error=error, probe=note)
+            return True
+        state, probe_note = providers.answers(self.ref)
         if state == "refused":
-            raise self._refused(note)
+            self._health.record_probe("refused", probe_note)
+            raise self._refused(probe_note)
         if state == "ok":
+            self._health.record_probe("ok", probe_note)
             return False
-        with self._lock:
-            if self._up.is_set():
-                self._up.clear()
-                self._since, self._probes = time.monotonic(), 1
-                self.log("outage_started", {"model": self.ref, "error": (error or "")[:500], "probe": note,
-                                            "limit_minutes": round(self.limit / 60, 1)})
+        outage_id = self._health.mark_down(probe_note)
+        _, _, probe_seq, _, _, _ = self._health.snapshot()
+        self._start_local_outage(outage_id, probe_seq, error=error, probe=probe_note)
         return True
 
     def wait(self, cancel: threading.Event) -> None:
         while True:
-            if self._gave_up is not None:
-                raise ServiceDown(self._gave_up[0], outage=self._gave_up[1])
-            if self._up.is_set():
+            with self._lock:
+                gave_up = self._gave_up
+                tracked_id = self._active_outage_id
+            if gave_up is not None:
+                raise ServiceDown(gave_up[0], outage=gave_up[1])
+            if self.limit <= 0:
+                return
+            is_up, outage_id, probe_seq, epoch, status, note = self._health.snapshot()
+            if tracked_id is not None:
+                if tracked_id == outage_id:
+                    self._sync_probes(tracked_id, probe_seq)
+                outcome = self._health.outcome_for(tracked_id)
+                if outcome is not None:
+                    out_state, out_note = outcome
+                    if out_state == "refused":
+                        msg = str(self._refused(out_note))
+                        self._finish_local_outage(tracked_id, recovered=False, note=out_note, gave_up=(msg, False))
+                        raise ServiceDown(msg, outage=False)
+                    self._finish_local_outage(tracked_id, recovered=True, note=out_note)
+                    if is_up:
+                        return
+                    continue
+            if is_up:
+                if tracked_id is not None:
+                    if status == "refused" and tracked_id == outage_id:
+                        msg = str(self._refused(note))
+                        self._finish_local_outage(tracked_id, recovered=False, note=note, gave_up=(msg, False))
+                        raise ServiceDown(msg, outage=False)
+                    self._finish_local_outage(tracked_id, recovered=True, note=note)
                 return
             if cancel.is_set():
                 raise Cancelled("the run was cancelled")
+            self._start_local_outage(outage_id, probe_seq, error="", probe=note)
+            self._sync_probes(outage_id, probe_seq)
             with self._lock:
-                mine, self._probing = not self._probing, True
-            if not mine:
-                self._up.wait(5.0)
+                waited = time.monotonic() - self._since
+                probes = self._probes
+            if waited >= self.limit:
+                msg = (f"{self.ref} gave no reply for {waited / 60:.0f} minutes "
+                       f"({probes} test requests; the last: {note})")
+                self._finish_local_outage(outage_id, recovered=False, note=note, gave_up=(msg, True))
+                raise ServiceDown(msg, outage=True)
+            if not self._health.try_begin_probe(outage_id):
+                remaining = max(0.0, self.limit - waited)
+                self._health.wait_for_change(epoch, timeout=min(0.2, remaining))
                 continue
+            probed = False
             try:
-                if cancel.wait(PROBE_EVERY):
+                probe_delay = min(PROBE_EVERY, max(0.0, self._health.next_probe_at - time.monotonic()))
+                with self._lock:
+                    remaining = max(0.0, self.limit - (time.monotonic() - self._since))
+                if remaining + 1e-3 < probe_delay:
+                    if remaining > 0.0 and cancel.wait(remaining):
+                        raise Cancelled("the run was cancelled")
+                    continue
+                if probe_delay > 0.0 and cancel.wait(probe_delay):
                     raise Cancelled("the run was cancelled")
-                state, note = providers.answers(self.ref)
+                state, probe_note = providers.answers(self.ref)
+                new_seq = self._health.finish_probe(outage_id, state, probe_note)
+                probed = True
+                self._sync_probes(outage_id, new_seq)
                 with self._lock:
-                    self._probes += 1
                     waited = time.monotonic() - self._since
-                    if state == "ok":
-                        self._up.set()
-                    elif state == "refused":
-                        self._gave_up = (str(self._refused(note)), False)
-                    elif waited >= self.limit:
-                        self._gave_up = (f"{self.ref} gave no reply for {waited / 60:.0f} minutes "
-                                         f"({self._probes} test requests; the last: {note})", True)
-                    if state == "ok" or self._gave_up is not None:
-                        self.log("outage_ended", {"model": self.ref, "recovered": state == "ok",
-                                                  "seconds": round(waited), "probes": self._probes,
-                                                  **({} if state == "ok" else {"error": note})})
+                    probes = self._probes
+                if state == "ok":
+                    self._finish_local_outage(outage_id, recovered=True, note=probe_note)
+                    return
+                if state == "refused":
+                    msg = str(self._refused(probe_note))
+                    self._finish_local_outage(outage_id, recovered=False, note=probe_note, gave_up=(msg, False))
+                    raise ServiceDown(msg, outage=False)
+                if waited >= self.limit:
+                    msg = (f"{self.ref} gave no reply for {waited / 60:.0f} minutes "
+                           f"({probes} test requests; the last: {probe_note})")
+                    self._finish_local_outage(outage_id, recovered=False, note=probe_note, gave_up=(msg, True))
+                    raise ServiceDown(msg, outage=True)
             finally:
-                with self._lock:
-                    self._probing = False
+                if not probed:
+                    self._health.abort_probe()
 
 
 def model_key(ref: str | None) -> str | None:
@@ -337,12 +603,14 @@ __all__ = [
     "PROBE_EVERY",
     "SERVICE_RERUNS",
     "HostFailure",
+    "ModelHealth",
     "RunBusy",
     "RunStopped",
     "ServiceDown",
     "ServiceGate",
     "claim_resume",
     "finish_run",
+    "model_health",
     "model_key",
     "owner",
     "result_of",

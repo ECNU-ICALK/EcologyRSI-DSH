@@ -89,10 +89,20 @@ def prior_search_broken(view: Mapping[str, Any]) -> tuple[bool, str]:
                 continue
             for earlier in stage.get("earlier_evolvers") or ():
                 _inspect_session(earlier)
-            _inspect_session(stage.get("evolver"))
+            stage_beams = [ev for ev in (stage.get("beam_evolvers") or ()) if isinstance(ev, Mapping)]
+            for bev in stage_beams:
+                _inspect_session(bev)
+            stage_ev = stage.get("evolver")
+            if isinstance(stage_ev, Mapping) and not any(stage_ev is b or stage_ev == b for b in stage_beams):
+                _inspect_session(stage_ev)
         for earlier in round_.get("earlier_evolvers") or ():
             _inspect_session(earlier)
-        _inspect_session(round_.get("evolver"))
+        round_beams = [ev for ev in (round_.get("beam_evolvers") or ()) if isinstance(ev, Mapping)]
+        for bev in round_beams:
+            _inspect_session(bev)
+        round_ev = round_.get("evolver")
+        if isinstance(round_ev, Mapping) and not any(round_ev is b or round_ev == b for b in round_beams):
+            _inspect_session(round_ev)
 
     if total_http_200 > 0:
         return False, ""

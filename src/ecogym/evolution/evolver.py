@@ -48,6 +48,7 @@ import contextlib
 import copy
 import difflib
 import hashlib
+import json
 import math
 import os
 import re
@@ -245,6 +246,26 @@ def template_digest(template: Path) -> str:
     return sha.hexdigest()
 
 
+def non_template_shell_digest(harness: Harness) -> str:
+    """Digest of all non-``template/``, non-``harness.toml`` content files plus ``[agent]`` options.
+
+    Two harnesses sharing ``non_template_shell_digest`` differ only inside ``template/`` (or descriptive
+    ``harness.toml`` fields), whereas strategy-only edits to ``instructions.md``, ``skills/``, ``hooks/``,
+    ``memory/``, or ``[agent]`` produce a distinct digest.
+    """
+
+    sha = hashlib.sha256(b"ecogym.harness-shell/1\n")
+    sha.update(json.dumps(asdict(harness.agent), sort_keys=True).encode())
+    for relative in content_files(harness.root):
+        rel = relative.as_posix()
+        if rel == "harness.toml" or rel.startswith("template/"):
+            continue
+        data = (harness.root / relative).read_bytes()
+        sha.update(f"\n{rel}\n{len(data)}\n".encode())
+        sha.update(data)
+    return sha.hexdigest()
+
+
 def copy_tree(source: Path, target: Path) -> None:
     """Copy a directory the agent wrote, without following links; regular files only."""
 
@@ -314,7 +335,12 @@ def _compared(view: dict[str, Any], *, finished_only: bool = False) -> list[tupl
 
 
 def _relay_compared_map(views: Sequence[dict[str, Any]], *, current: str) -> dict[str, dict[str, Any]]:
-    """Synthesize decision-compatible records for positive intra-generation relay candidates not promoted to final."""
+    """Synthesize decision-compatible records for positive intra-generation relay candidates not promoted to final.
+
+    Merges evidence across ALL relay stages of a generation (including ``carried_leader`` cross-batch
+    evaluations and negative regressions) so a candidate that spiked on Stage 1 and regressed on Stage 2
+    cannot enter later archives with an optimistic Stage-1-only delta.
+    """
 
     found: dict[str, dict[str, Any]] = {}
     for other in views:
@@ -324,36 +350,105 @@ def _relay_compared_map(views: Sequence[dict[str, Any]], *, current: str) -> dic
                 continue
             promoted = {c.get("digest") for c in (round_.get("candidates") or ()) if c.get("digest")}
             parent = str(round_.get("incumbent") or "")
+            by_digest: dict[str, dict[str, Any]] = {}
             for st in round_.get("relay_stages") or ():
-                rankings = {str(r.get("name") or ""): r for r in (st.get("ranking") or ()) if isinstance(r, Mapping)}
-                for cand in st.get("candidates") or ():
-                    if cand.get("carried_leader") or not cand.get("digest") or cand["digest"] in promoted:
-                        continue
-                    rk = rankings.get(str(cand.get("name") or "")) or {}
+                if not isinstance(st, Mapping):
+                    continue
+                rank_rows = [r for r in (st.get("ranking") or ()) if isinstance(r, Mapping)]
+                rankings_by_name = {str(r.get("name") or ""): (idx, r) for idx, r in enumerate(rank_rows)}
+                rankings_by_dig: dict[str, tuple[int, Mapping[str, Any]]] = {}
+                for idx, r in enumerate(rank_rows):
+                    rdig = str(r.get("digest") or "")
+                    if rdig and rdig not in rankings_by_dig:
+                        rankings_by_dig[rdig] = (idx, r)
+                consumed_ranks: set[int] = set()
+
+                def _merge_rank(rec: dict[str, Any], rk: Mapping[str, Any]) -> None:
+                    stage_tasks_added = 0
+                    for td in rk.get("task_deltas") or ():
+                        if not isinstance(td, Mapping) or not td.get("task"):
+                            continue
+                        td_val = finite_float(td.get("delta"))
+                        if td_val is None:
+                            continue
+                        rec["task_deltas"].setdefault(str(td["task"]), []).append(td_val)
+                        stage_tasks_added += 1
                     mean_d = finite_float(rk.get("mean_delta"))
-                    if mean_d is None or mean_d <= 0.0:
+                    if stage_tasks_added == 0 and mean_d is not None:
+                        weight = max(1, int(rk.get("paired") or 1))
+                        rec["stage_means"].append((mean_d, weight))
+
+                for cand in st.get("candidates") or ():
+                    if not isinstance(cand, Mapping):
                         continue
-                    raw_lbl = str(cand.get("label") or f"g{round_['generation']}{cand['name']}")
-                    label = raw_lbl if rid == current else f"{rid.partition(':')[2][:6]}-{raw_lbl}"
-                    t_list = [
-                        {"task": td["task"], "delta": td_val}
-                        for td in (rk.get("task_deltas") or ())
-                        if isinstance(td, Mapping) and td.get("task")
-                        and (td_val := finite_float(td.get("delta"))) is not None
-                    ]
-                    found[label] = {
-                        **cand,
-                        "parent": parent,
-                        "status": "relay_screened",
-                        "decision": {
-                            "adopted": False,
-                            "reason": "relay_stage_screened",
-                            "delta": mean_d,
-                            "tasks": t_list,
-                            "horizons": {},
-                            "groups": {},
-                        },
-                    }
+                    dig = str(cand.get("digest") or "")
+                    if not dig or dig in promoted:
+                        continue
+                    cname = str(cand.get("name") or "")
+                    matched = rankings_by_name.get(cname) or rankings_by_dig.get(dig)
+                    rec = by_digest.get(dig)
+                    if rec is None:
+                        rec = {
+                            "cand": dict(cand),
+                            "has_origin": not bool(cand.get("carried_leader")),
+                            "task_deltas": {},
+                            "stage_means": [],
+                        }
+                        by_digest[dig] = rec
+                    elif not rec["has_origin"] and not cand.get("carried_leader"):
+                        rec["cand"] = dict(cand)
+                        rec["has_origin"] = True
+                    if matched is not None:
+                        r_idx, rk = matched
+                        if r_idx not in consumed_ranks:
+                            consumed_ranks.add(r_idx)
+                            _merge_rank(rec, rk)
+                for r_idx, rk in enumerate(rank_rows):
+                    if r_idx in consumed_ranks:
+                        continue
+                    rdig = str(rk.get("digest") or "")
+                    if rdig and rdig in by_digest and rdig not in promoted:
+                        consumed_ranks.add(r_idx)
+                        _merge_rank(by_digest[rdig], rk)
+
+            for rec in by_digest.values():
+                task_map: dict[str, list[float]] = rec["task_deltas"]
+                t_list = [
+                    {"task": tid, "delta": sum(vals) / len(vals)}
+                    for tid, vals in task_map.items()
+                    if vals
+                ]
+                stage_means: list[tuple[float, int]] = rec["stage_means"]
+                if t_list and stage_means:
+                    total_w = len(t_list) + sum(w for _, w in stage_means)
+                    merged_mean: float | None = (
+                        sum(item["delta"] for item in t_list) + sum(m * w for m, w in stage_means)
+                    ) / total_w
+                elif t_list:
+                    merged_mean = sum(item["delta"] for item in t_list) / len(t_list)
+                elif stage_means:
+                    total_w = sum(w for _, w in stage_means)
+                    merged_mean = sum(m * w for m, w in stage_means) / total_w
+                else:
+                    merged_mean = None
+                if merged_mean is None or merged_mean <= 0.0:
+                    continue
+                cand = {k: v for k, v in rec["cand"].items() if k != "carried_leader"}
+                raw_lbl = str(cand.get("label") or f"g{round_['generation']}{cand.get('name') or ''}")
+                label = raw_lbl if rid == current else f"{rid.partition(':')[2][:6]}-{raw_lbl}"
+                found[label] = {
+                    **cand,
+                    "parent": parent,
+                    "status": "relay_screened",
+                    "decision": {
+                        "adopted": False,
+                        "reason": "relay_stage_screened",
+                        "delta": merged_mean,
+                        "tasks": t_list,
+                        "horizons": {},
+                        "groups": {},
+                    },
+                }
     return found
 
 
@@ -2196,8 +2291,11 @@ class EvolverTools:
         checked_tpl_digest: str | None = None
         checked_tpl_families: frozenset[str] = frozenset()
         checked_tpl_sig: tuple[str, ...] | None = None
+        cand_tpl_digest_full = template_digest(staging / "template") if (staging / "template").is_dir() else None
+        shell_digest = non_template_shell_digest(harness)
+        origin_label = f"g{self.generation}{self.stage_prefix}{name}"
         if template_changed and not untouched_seeded:
-            cand_tpl_digest = template_digest(staging / "template")
+            cand_tpl_digest = cand_tpl_digest_full or template_digest(staging / "template")
             reports = self._judge_template(staging / "template", folder)
             report = reports[self.smoke.task.id]
             smoke = {key: report[key] for key in ("status", "score", "coverage", "fit_seconds", "seconds")}
@@ -2416,6 +2514,10 @@ class EvolverTools:
                   "summary": harness.summary, "agent": asdict(harness.agent), "problems": problems,
                   "warnings": warnings, "changes": changes, "smoke": smoke, "proposal": proposal,
                   "scalar_only": scalar_only, "template_only": template_only,
+                  "origin_label": origin_label,
+                  "non_template_shell_digest": shell_digest,
+                  **({"template_digest": cand_tpl_digest_full} if cand_tpl_digest_full else {}),
+                  **({"template_sig": list(checked_tpl_sig)} if checked_tpl_sig is not None else {}),
                   **({"hypothesis": hyp_spec.to_dict()} if hyp_spec.has_frontmatter else {}),
                   "base": {"label": base_label, "digest": self.archived[base_label].digest}
                   if (base_label and base_label in self.archived) else None,
@@ -2717,7 +2819,8 @@ class EvolverTools:
     def check_candidate(self, name: str) -> dict[str, Any]:
         self._open()
         result, staging, epoch, raw_proposal, edit_pair, sig = self._inspect(name)
-        shown = {key: value for key, value in result.items() if key not in ("changes", "proposal")}
+        shown = {key: value for key, value in result.items()
+                 if key not in ("changes", "proposal", "template_sig", "non_template_shell_digest")}
         shown["changes"] = [{key: item[key] for key in ("path", "status", "added", "removed")}
                             for item in result.get("changes", [])]
         rejected_post = False
@@ -4793,32 +4896,15 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             min_delta: float | None = None,
             extra_check: Callable[[Mapping[str, Any]], bool] | None = None,
         ) -> Mapping[str, Any] | None:
-            island = islands.get(island_key) or {}
-            ordered: list[Mapping[str, Any]] = []
-            lead = island.get("leader")
-            if isinstance(lead, Mapping):
-                ordered.append(lead)
-            for member in island.get("members") or ():
-                if isinstance(member, Mapping) and all(
-                    member.get("digest") != item.get("digest") for item in ordered
-                ):
-                    ordered.append(member)
-            for item in ordered:
-                lbl = str(item.get("label") or "")
-                dig = str(item.get("digest") or "")
-                if not lbl or lbl not in archived or archived[lbl].digest == incumbent.digest:
-                    continue
-                if int(item.get("children") or 0) >= 2:
-                    continue
-                if dig and bool((clade_stats.get(dig) or {}).get("stagnant")):
-                    continue
-                item_delta = finite_float(item.get("delta"))
-                if min_delta is not None and item_delta is not None and item_delta < min_delta:
-                    continue
-                if extra_check is not None and not extra_check(item):
-                    continue
-                return item
-            return None
+            return _select_eligible_island_member(
+                islands,
+                island_key,
+                archived=archived,
+                incumbent_digest=incumbent.digest,
+                clade_stats=clade_stats,
+                min_delta=min_delta,
+                extra_check=extra_check,
+            )
 
         ft_floor = fast_track_island_floor if fast_track_auto_seed else None
         i1_pick = _eligible_island_member("island_1", min_delta=ft_floor)
@@ -4856,7 +4942,13 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                     select_stepping_stone_parent(own_points, children, clade_stats=clade_stats)
                     or select_stepping_stone_parent(all_points, children, clade_stats=clade_stats)
                 )
-                if stone and stone["label"] in archived and archived[stone["label"]].digest != incumbent.digest:
+                stone_delta = finite_float(stone.get("delta")) if isinstance(stone, Mapping) else None
+                if (
+                    stone
+                    and stone["label"] in archived
+                    and archived[stone["label"]].digest != incumbent.digest
+                    and (ft_floor is None or (stone_delta is not None and stone_delta >= ft_floor))
+                ):
                     seeded_bases[names[1]] = str(stone["label"])
             if collapsed_985:
                 paradigm_switch_slots.add(names[1])
@@ -5086,6 +5178,51 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     return outcome
 
 
+def _select_eligible_island_member(
+    islands: Mapping[str, Any],
+    island_key: str,
+    *,
+    archived: Mapping[str, Harness],
+    incumbent_digest: str,
+    clade_stats: Mapping[str, Any],
+    min_delta: float | None = None,
+    extra_check: Callable[[Mapping[str, Any]], bool] | None = None,
+) -> Mapping[str, Any] | None:
+    """Select the first eligible archived member from ``island_key``.
+
+    When ``min_delta`` is enforced (e.g. fast-track ``-0.012`` floor), entries with missing/``None`` delta
+    are rejected rather than bypassing the floor; missing-delta entries belong strictly in exploration slots
+    where ``min_delta is None``.
+    """
+
+    island = islands.get(island_key) or {}
+    ordered: list[Mapping[str, Any]] = []
+    lead = island.get("leader")
+    if isinstance(lead, Mapping):
+        ordered.append(lead)
+    for member in island.get("members") or ():
+        if isinstance(member, Mapping) and all(
+            member.get("digest") != item.get("digest") for item in ordered
+        ):
+            ordered.append(member)
+    for item in ordered:
+        lbl = str(item.get("label") or "")
+        dig = str(item.get("digest") or "")
+        if not lbl or lbl not in archived or archived[lbl].digest == incumbent_digest:
+            continue
+        if int(item.get("children") or 0) >= 2:
+            continue
+        if dig and bool((clade_stats.get(dig) or {}).get("stagnant")):
+            continue
+        item_delta = finite_float(item.get("delta"))
+        if min_delta is not None and (item_delta is None or item_delta < min_delta):
+            continue
+        if extra_check is not None and not extra_check(item):
+            continue
+        return item
+    return None
+
+
 def _names(view: dict[str, Any], incumbent: Harness) -> dict[str, str]:
     names = {view["seed"]["digest"]: view["seed"].get("name", "seed"), incumbent.digest: incumbent.name}
     for round_ in view["rounds"]:
@@ -5105,5 +5242,5 @@ __all__ = ["COLD_START_NAIVE_LOCAL_SCORE", "HARD_OVERLAP_EDITS", "METHOD_RESEARC
            "EvolverSettings", "EvolverTools",
            "archive_readme", "archive_versions", "bloat_warnings", "brief", "copy_tree", "dead_ends",
            "edit_lines", "edit_overlap", "evolver_follow_up", "forbidden_terms", "hook_problems",
-           "instruction_warnings", "is_scalar_only_template_diff", "known_versions", "patch_lines",
-           "placeholder_proposal", "run_evolver"]
+           "instruction_warnings", "is_scalar_only_template_diff", "known_versions", "non_template_shell_digest",
+           "patch_lines", "placeholder_proposal", "run_evolver"]

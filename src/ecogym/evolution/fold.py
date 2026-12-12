@@ -111,6 +111,7 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
     }
     current: dict[str, Any] | None = None
     pending: dict[str, Any] | None = None  # the current round's adoption, applied when the round finishes
+    waiting_by_model: dict[str, dict[str, Any]] = {}
     for event in events[1:]:
         body = event.body
         if view["status"] == "finished" and event.kind not in AFTER_FINISH:
@@ -148,10 +149,24 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                 target["playbook_update"] = entry
             continue
         if event.kind in ("outage_started", "outage_ended"):
+            model_name = str(body.get("model") or "")
             if event.kind == "outage_started":
-                view["waiting"] = {"since": event.at, **body}
+                waiting_entry = {"since": event.at, **body}
+                waiting_by_model.pop(model_name, None)
+                waiting_by_model[model_name] = waiting_entry
+                view["waiting"] = waiting_entry
+                view["waiting_models"] = dict(waiting_by_model)
             else:
-                view.pop("waiting", None)
+                if model_name:
+                    waiting_by_model.pop(model_name, None)
+                else:
+                    waiting_by_model.clear()
+                if waiting_by_model:
+                    view["waiting"] = next(reversed(waiting_by_model.values()))
+                    view["waiting_models"] = dict(waiting_by_model)
+                else:
+                    view.pop("waiting", None)
+                    view.pop("waiting_models", None)
             if current is not None:
                 current.setdefault("outages", []).append({"at": event.at, "kind": event.kind, **body})
             continue
@@ -166,7 +181,9 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                 view["config"] = {**(view.get("config") or {}), "concurrency": body["concurrency"]}
             continue
         if event.kind == "round_started":
+            waiting_by_model.clear()
             view.pop("waiting", None)
+            view.pop("waiting_models", None)
             _running(view)
             view["owner"] = body.get("owner")
             if (current is not None and not current["finished"]
@@ -197,6 +214,8 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             view["questions"].append({"id": f"{event.run_id}#{event.seq}", "at": event.at, **body})
         elif current is None:
             if event.kind in ("evolve_finished", "evolve_failed", "holdout_verified", "sealed_verified"):
+                if event.kind in ("evolve_finished", "evolve_failed"):
+                    waiting_by_model.clear()
                 _closing(view, event)
             continue
         elif event.kind == "round_planned":
@@ -304,6 +323,8 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                                           "digest": pending["digest"], "delta": pending.get("delta")})
             pending = None
         else:
+            if event.kind in ("evolve_finished", "evolve_failed"):
+                waiting_by_model.clear()
             _closing(view, event)
     for round_ in view["rounds"]:
         round_["candidates"] = [round_["candidates"][name] for name in sorted(round_["candidates"])]
@@ -359,7 +380,7 @@ def round_research(round_: Mapping[str, Any]) -> dict[str, Any] | None:
     for key in ("web_search_calls", "discovery_web_search_calls"):
         merged[key] = sum(int(research.get(key) or 0) for research in found)
     merged["search_responses"] = {key: sum(int((research.get("search_responses") or {}).get(key) or 0)
-                                           for research in found) for key in ("attempted", "http_200")}
+                                           for research in found) for key in ("attempted", "http_200", "auth_failed")}
     merged.pop("inherited_discovery", None)
     discovery = next((research["discovery"] for research in found if research.get("discovery")), None)
     if discovery is not None:
@@ -388,11 +409,14 @@ def _closing(view: dict[str, Any], event: Event) -> None:
         view["finished_at"] = event.at
         view["result"] = event.body
         view["ended_early"] = bool(event.body.get("ended_early"))
+        view.pop("waiting", None)
+        view.pop("waiting_models", None)
     elif event.kind == "evolve_failed":
         view["status"] = "stopped" if event.body.get("stopped") else "failed"
         view["error"] = event.body.get("error")
         view["stop_reason"] = event.body.get("reason")  # user | shutdown | service_down | None (other failures)
         view.pop("waiting", None)
+        view.pop("waiting_models", None)
     elif event.kind == "holdout_verified":
         held = view["verification"].get("holdout")
         if not (event.body.get("complete") is False and held and held.get("complete") is not False):
