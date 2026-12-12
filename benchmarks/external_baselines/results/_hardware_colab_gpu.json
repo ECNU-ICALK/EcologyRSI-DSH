@@ -1,0 +1,25 @@
+{
+  "runtime": "colab_gpu",
+  "hostname": "64033eb36fc3",
+  "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+  "cpu_count": 12,
+  "mem_gb": 52.96,
+  "nvidia_smi": "NVIDIA L4, 23034 MiB, 8.9, 580.82.07",
+  "torch_probe": {
+    "cuda_available": true,
+    "gpu_name": "NVIDIA L4",
+    "vram_gb": 23.66,
+    "cuda_version": "13.2",
+    "packages": {
+      "torch": "2.15.0+cu132",
+      "chronos": "3.0.0",
+      "tabicl": "installed",
+      "tabpfn": "MISSING:ValueError",
+      "pytabkit": "MISSING:ValueError",
+      "tabm": "0.0.3",
+      "torchdiffeq": "0.2.5",
+      "timesfm": "installed",
+      "tirex": "installed"
+    }
+  }
+}

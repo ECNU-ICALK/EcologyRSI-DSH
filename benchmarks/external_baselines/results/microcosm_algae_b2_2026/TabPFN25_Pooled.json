@@ -1,0 +1,52 @@
+{
+  "schema": "ecogym.external_baseline/1",
+  "dataset": "microcosm_algae_b2_2026",
+  "domain": "microcosm",
+  "suite": "microcosm.community@1",
+  "stage": "model_selection",
+  "method": "TabPFN25_Pooled",
+  "regime": "R2_static",
+  "status": "skipped",
+  "error": "TabPFN-2.5 HuggingFace checkpoint is gated (requires HF_TOKEN + non-commercial license acceptance): TabPFNLicenseError: TabPFN requires a one-time license acceptance to download model weights\nfor local inference. Your datasets stay local and are never sent to Prior\nLabs, and TabPFN works offline once the weights are downloaded.\n\nThere is no interactive terminal available.\n\nTo authenticate in a non-interactive environ",
+  "timestamp_utc": "2026-12-12T12:33:02Z",
+  "seed": null,
+  "hardware": {
+    "device": "cuda",
+    "requested": "cuda",
+    "accelerator": "NVIDIA L4",
+    "gpu_name": "NVIDIA L4",
+    "gpu_vram_gb": 22.03,
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "cpu_count": 12,
+    "ram_gb": 52.96,
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "torch_version": "2.15.0+cu132",
+    "cuda_version": "13.2",
+    "label": "GPU (NVIDIA L4 (22.0GB))"
+  },
+  "hardware_label": "GPU (NVIDIA L4 (22.0GB))",
+  "train_mean": null,
+  "holdout_mean": null,
+  "all_mean": null,
+  "coverage_min": 0.0,
+  "coverage_mean": 0.0,
+  "fit_seconds": 0.0,
+  "wall_seconds": 0.0,
+  "horizon_means": {
+    "train": {},
+    "holdout": {},
+    "all": {}
+  },
+  "target_means": {
+    "train": {},
+    "holdout": {},
+    "all": {}
+  },
+  "tasks": {},
+  "extra": {
+    "suite_script": "microcosm_gpu.py",
+    "torch_device": "cuda",
+    "gated_or_unavailable": true
+  }
+}

@@ -37,7 +37,7 @@ ecogym 是一个面向生态与农业时间序列预测的**自进化研究训�
 ## 目录
 
 - [数据集、划分与评测指标](#数据集划分与评测指标)：用到的 4 份数据集、时间 × 任务双重训练/验证/测试划分、三层评测指标与判定标准
-- [实测结果](#实测结果)：双域自主进化实测与温室长期封存期验证
+- [实测结果](#实测结果)：双域自主进化实测、温室长期封存期验证与双域外部 SOTA 基线横向对比
 - [面板预览](#面板预览dsh生态进化插件)
 - [快速开始](#快速开始)
 - [核心概念](#核心概念)
@@ -216,8 +216,10 @@ ecogym 的评测体系分为三层，从单任务预测打分、回合内防过�
 
 | 领域与任务套件 | 代表运行 ID | 配置与回合规模 | 起点 → 最终隐藏期均分 | 模板直评隐藏分 | 进化轨迹与关键机制发现 |
 | --- | --- | --- | --- | --- | --- |
-| **温室气候**<br>`greenhouse.wide.climate@2` | `evo:f517a068ef03`<br>（Colab V4） | 2 阶段接力 + 自动快速通道，`k≤2` 终审；**468 回合**（Gen 0–7） | `0.1602` → **`0.2067`**<br>（相对 Gen 1 在任 **`+0.0629`**，**3 次正式采纳**；等历史专家基准 `0.1464`，原 `calibration_fit` 参照 `0.1395`） | `0.0000` → **`0.2067`** | Gen 1 `g1b` 采纳 **`+0.0507`**（8/8 全胜 → `0.1945`）→ Gen 4 `g4a` 采纳 **`+0.0132`**（7/8 胜 → `0.2032`，keep 93.75%）→ Gen 5–6 自动快通零方差微步打磨 → Gen 7 `g7a` 以 **`+0.0041` `pareto_improvement`**（8/8 全胜，keep 100%）登顶 |
-| **微宇宙藻类群落**<br>`microcosm.community@1` | `evo:0ecf11c10dd9`<br>（Colab V8） | 单段全量 + 独立 `seed` 起点；**113 回合**（Gen 0–3 完结） | `0.3581` → **`0.4033`**（正式采纳 G2a，净增 **`+0.0452`**；未采纳候选 `g3a` 达 `0.4256`，6/8 任务为正，下限 `-0.00080` 跨 0；等历史专家基准 `0.4055`，原 `calibration_fit` 参照 `0.3216`） | `0.0000` → **`0.3951`**（G2a 采纳模板；未采纳 `g3a` 模板 `0.4186`） | 基于 `knowledge.md` 提供的 12 天孔轨迹、Day 6→7 稀释、接种结构零与磷因子背景说明，自主建模并组合实现孔槽分段、稀释跳变响应、结构零门控、跨目标池化与磷营养（`P=1` vs `P=100`）分异特征；`g3a` 解禁磷特征后在 6/8 任务为正（下限 `-0.00080` 跨 0，未采纳） |
+| **温室气候**<br>`greenhouse.wide.climate@2` | `evo:f517a068ef03`<br>（Colab V4，单次峰值） | 2 阶段接力 + 自动快速通道，`k≤2` 终审；**468 回合**（Gen 0–7） | `0.1602` → **`0.2067`**<br>（相对 Gen 1 在任 **`+0.0629`**，**3 次正式采纳**；黄瓜 4 训 `0.1770` / 番茄 4 训 `0.2364`；等历史专家基准 `0.1464`） | `0.0000` → **`0.2067`** | Gen 1 `g1b` 采纳 **`+0.0507`**（8/8 全胜 → `0.1945`）→ Gen 4 `g4a` 采纳 **`+0.0132`**（7/8 胜 → `0.2032`，keep 93.75%）→ Gen 5–6 自动快通零方差微步打磨 → Gen 7 `g7a` 以 **`+0.0041` `pareto_improvement`**（8/8 全胜，keep 100%）登顶 |
+| **温室气候**<br>`greenhouse.wide.climate@2` | `evo:b01313f21b48`<br>（Colab V9，最新实跑） | 2 阶段接力 + 自动快速通道；Gen 0–9 | `0.1569` → **`0.2023`**<br>（正式采纳 G6d，**3 次采纳**；未采纳 G9c `0.2037` / G7c `0.2035`；等历史专家基准 `0.1464`） | — | G2a → G3c (`0.1985`) → G6d (`0.2023`)；G7–9 连续 3 代快通未采纳，直接催生 V10 快通停滞自动重置与束分时距双向杂交机制 |
+| **微宇宙藻类群落**<br>`microcosm.community@1` | `evo:34c1dafba48d`<br>（**Colab V9，最新峰值**） | 单段全量 + 独立 `seed` 起点；Gen 0–8 | `0.3878` → **`0.4923`**<br>（正式采纳 G7a，**3 次采纳**，较 V8 跃升 **`+0.0890`**；未采纳 G8a **`0.4947`**；等历史专家基准 `0.4055`） | `0.0000` → **`0.4938`**<br>（G7a 模板已达内循环饱和） | G6 `g5a`（模板 `0.4153`）→ G7 `g7a` 爆发式跃升至 **`0.4923`**（纯模板 **`0.4938`**）→ G8 内循环饱和（`0.4947`），**全面超越全部 26 项外部 CPU/GPU 基线** |
+| **微宇宙藻类群落**<br>`microcosm.community@1` | `evo:0ecf11c10dd9`<br>（Colab V8，历史参照） | 单段全量 + 独立 `seed` 起点；**113 回合**（Gen 0–3 完结） | `0.3581` → **`0.4033`**（正式采纳 G2a，净增 **`+0.0452`**；未采纳候选 `g3a` 达 `0.4256`，B1 `0.4068` / B2 `0.4369`；等历史专家基准 `0.4055`） | `0.0000` → **`0.3951`**（G2a 模板；`g3a` 模板 `0.4186`） | 基于 `knowledge.md` 自主组合孔槽分段、稀释跳变响应、结构零门控、跨目标池化与磷营养（`P=1` vs `P=100`）分异特征，其暴露的子窗门槛与冷启动问题推动 V9 登顶 `0.4923` |
 
 > **关键对照组实证（Bonferroni 检验力保护）**：在温室实跑中，`Colab V2`（`evo:bf0c6c988b25`，`k=4` 终审，468 回合）共 16 个候选即便按 `k=2` 折算，符号秩区间下限仍全为负（0/4 采纳，不能单独归因于 `k=4` 悬崖）；真正体现 `effective_relay_finalists` 收紧至 `k≤2` 带来检验力保护的实证来自 `Colab V3` G1a（`evo:49ad7dfb2550`，首代即采纳 `+0.0375` → `0.1865`）、`Colab V4` G4a（`evo:f517a068ef03`，7/8 正任务采纳 `+0.0132` → `0.2032`，全运行 3 次正式采纳登顶 **`0.2067`**）以及 `Colab V8` 微宇宙 G2a（`evo:0ecf11c10dd9`，正式采纳至 **`0.4033`**）。完整 V1–V9 多代数据复盘与 V8 逐轨迹根因闭环见 [Colab V1–V9 进化复盘与最终可交付版说明](reports/colab-evolution-review-and-delivery-2026-12-11.md)。
 
@@ -233,6 +235,246 @@ ecogym 的评测体系分为三层，从单任务预测打分、回合内防过�
 | 4 | 9 | 8 | `+0.010`、`+0.011`、`+0.005` | 未运行 | 3 次采纳训练隔间封存复核均 > 0（`+0.011`、`+0.014`、`+0.004`） |
 
 > 详细历史过程、版本协议差异与审计说明见 [docs/evolution.md](docs/evolution.md) 第 5、14、19–29 节。
+
+### 3. 双域外部 SOTA 基线公平横向对比（图 + 表，Google Colab CPU + NVIDIA L4 GPU 零泄漏全量实测）
+
+为客观评估 `ecogym` 自主进化 Harness 在双生态领域中的真实水准，我们在统一、严格零泄漏的评测框架（[`benchmarks/external_baselines/core.py`](benchmarks/external_baselines/core.py)）下，于 **Google Colab CPU**（Intel Xeon @ 2.20 GHz，2/12 vCPU）与 **Google Colab GPU**（NVIDIA L4 22.0 GB VRAM，CUDA 13.2，12 vCPU，53.0 GB RAM）上系统复现并实测了全部 **4 份内置数据集、100/100 项**外部基线实验（**98 项完整 `ok`、`coverage = 1.000`** + 2 项 HF 受限权重透明 `SKIP`，0 报错）。完整逐任务成绩与统计明细见 [`benchmarks/external_baselines/results/BENCHMARK_SUMMARY.md`](benchmarks/external_baselines/results/BENCHMARK_SUMMARY.md)。
+
+#### 3.1 双域同数据公平对比总览图
+
+![双域同数据公平对比总览：温室 8 训练隔间与微宇宙 8 训练工况（model_selection）](docs/images/benchmark-dual-domain-overview.png)
+
+> **严格同数据公平对比声明**：
+> - **同一测试集、同一评分器、零封存泄漏**：全部主表与图表均严格限定在**完全相同的任务集合与同一 `model_selection` 隐藏期**上（温室主表 = 同 8 训练隔间、留出子表 = 同 2 留出隔间；微宇宙主表 = 同 8 训练工况），绝不混排 8 任务均值与 10/12 任务均值，代码层硬性阻断 `validation` / `final_test`，直接复用 `ecogym` 宿主评分器（物理裁剪、拟合期择优朴素基线、覆盖率 `-1` 罚分与对称 RMSE 技能逐位一致）。
+> - **清晰区分算力范式与信息口径**：明确标注 `CPU 零预训练`、`GPU 从零训练` 与 `GPU 大规模预训练零样本（TSFM / TabFM）` 三条赛道，以及三种拟合/更新口径：`R1_cal_fit`（仅 `calibration_fit`）、`R2_static`（`t < stage_start` 拟合一次，评测期参数冻结且仅读 `≤ t` 因果观测）、`R3_online`（完整 `causal_stream/2` 逐时刻在线更新，与 `ecogym` 自主进化 100% 等权）。
+> - **防泄漏与防稻草人双重审计**：所有批量基础模型均强制通过 **2-样本对抗扰动检验**（`[x₀, x₁]` vs `[x₀, x₁ + 1000]`，`87/87` 次实测 `max_diff = 0.00e+00`），彻底修复了 `chronos-forecasting 3.0.0` 默认 `cross_learning=True` 与 `TimesFM` 跨批 `xreg` 隐性未来泄漏；同时经逐行代码与超参审计，修复了 `PySINDy` `unbias=True` 过拟合、`CatBoost Huber` 均值偏置、微宇宙分组 CV 早停与温室树模型 24h 隔离早停，保证全部外部基线均在公平合理配置下实测。
+
+---
+
+#### 3.2 温室气候同数据公平对比（`greenhouse.wide.climate@2`：`agc_cucumber_2018` + `agc_tomato_2019`）
+
+![温室气候同数据公平对比：8 训练隔间与 2 留出隔间（Sonoma + IUACAAS）](docs/images/benchmark-greenhouse-fair.png)
+
+##### 表 A：完全相同的 8 个训练隔间公平对比（`model_selection`，23 项外部基线全部完成）
+
+*所有分数均计算自完全相同的 8 个训练隔间（2018：`AiCU`/`DeepGreens`/`Croperators`/`iGrow`；2019：`AICU`/`Automatoes`/`Digilog`/`TheAutomators`）；Δ 为 `方法 − 基准`（正值表示外部领先，负值表示自进化领先）；Wilcoxon 检验基于 `ecogym.evaluation.suite` 精确配对符号秩。*
+
+| 排名 | 方法 | 范式 · 口径 · 硬件 | 8 训练隔间均分<br>（`2018` / `2019`） | Δ vs 最优进化<br>`Local G9 (0.2180)` | Δ vs 单次冷启动<br>`V4 G7a (0.2067)`（W/L, p） | 耗时 |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 1 | **`Chronos3_Covariates`** | 预训练 TSFM · `R2` · L4 GPU | **`0.2621`**（`0.2333` / `0.2909`） | `+0.0441` | `+0.0554`（8/0, `p=0.0078`） | `1488.7s` |
+| 2 | **`Chronos2_Covariates`** | 预训练 TSFM · `R2` · L4 GPU | **`0.2318`**（`0.2107` / `0.2529`） | `+0.0138` | `+0.0251`（8/0, `p=0.0078`） | `463.1s` |
+| 3 | **`Chronos3_Univar`** | 预训练 TSFM · `R2` · L4 GPU | **`0.2261`**（`0.1962` / `0.2560`） | `+0.0081` | `+0.0194`（8/0, `p=0.0078`） | `60.8s` |
+| **4** | **★ `Evo Local 4-Run G9`（本项目最优）** | **自进化 · `R3` · Local CPU** | **`0.2180`**（— / —） | **`0.0000`** | **`+0.0113`** | 进化模板 |
+| 5 | **`TiRex2`** | 预训练 xLSTM · `R2` · L4 GPU | `0.2165`（`0.1907` / `0.2423`） | `-0.0015` | `+0.0099`（7/1, `p=0.0781`） | `884.4s` |
+| **6** | **★ `Evo Colab V4 G7a`（本项目单次最优）** | **自进化 · `R3` · Colab CPU** | **`0.2067`**（`0.1770` / `0.2364`） | `-0.0113` | **`0.0000`（标尺）** | 进化模板 |
+| 7 | **`Chronos2_Univar`** | 预训练 TSFM · `R2` · L4 GPU | `0.2051`（`0.1746` / `0.2357`） | `-0.0129` | `-0.0015`（4/4, `p=0.7422`） | `20.1s` |
+| **8** | **★ `Evo Colab V9 G6d`（本项目 V9 采纳）** | **自进化 · `R3` · Colab CPU** | **`0.2023`**（未采纳 G9c `0.2037`） | `-0.0157` | `-0.0044` | 进化模板 |
+| 9 | **`TimesFM25`** | 预训练 TSFM · `R2` · L4 GPU | `0.1995`（`0.1601` / `0.2389`） | `-0.0185` | `-0.0072`（2/6, `p=0.1953`） | `105.2s` |
+| 10 | **`Online_EW4d_Diurnal`** | 在线统计 · `R3` · Xeon CPU | `0.1856`（`0.1661` / `0.2052`） | `-0.0324` | `-0.0210`（0/8, `p=0.0078`） | `1.1s` |
+| 11 | *`Evo Colab V4 Gen 0`（未进化起点）* | *自进化起点 · `R3` · Colab CPU* | *`0.1602`（`0.1390` / `0.1814`）* | *-0.0578* | *-0.0465* | — |
+| 12 | **`Anomaly-Ridge`** | 线性异常 · `R2` · Xeon CPU | `0.1474`（`0.1386` / `0.1563`） | `-0.0706` | `-0.0592`（0/8, `p=0.0078`） | `0.9s` |
+| 13 | **`DHR_TargetOnly`** | 谐波回归 · `R2` · Xeon CPU | `0.1468`（`0.1403` / `0.1533`） | `-0.0712` | `-0.0599`（0/8, `p=0.0078`） | `0.7s` |
+| 14 | **`expert_equal_history`** | 内置专家 · `R2` · Xeon CPU | `0.1464`（`0.1343` / `0.1586`） | `-0.0716` | `-0.0602`（0/8, `p=0.0078`） | `1.4s` |
+| 15 | **`ExtraTrees_Anomaly`** | 随机树 · `R2` · Xeon CPU | `0.1400`（`0.1239` / `0.1561`） | `-0.0780` | `-0.0667`（0/8, `p=0.0078`） | `27.1s` |
+| 16 | **`CatBoost_Anomaly`** | GBDT · `R2` · Xeon CPU | `0.1279`（`0.1084` / `0.1474`） | `-0.0901` | `-0.0788`（0/8, `p=0.0078`） | `27.3s` |
+| 17 | **`TabM_Anomaly`** | 从零表格 DL · `R2` · L4 GPU | `0.1253`（`0.1023` / `0.1483`） | `-0.0927` | `-0.0813`（0/8, `p=0.0078`） | `60.0s` |
+| 18 | **`DLinear_Proxy`** | 分解线性 · `R2` · Xeon CPU | `0.1251`（`0.1172` / `0.1330`） | `-0.0929` | `-0.0816`（0/8, `p=0.0078`） | `2.5s` |
+| 19 | **`XGBoost_Anomaly`** | GBDT · `R2` · Xeon CPU | `0.1196`（`0.1016` / `0.1377`） | `-0.0984` | `-0.0870`（0/8, `p=0.0078`） | `12.9s` |
+| 20 | **`LightGBM_Anomaly`** | GBDT · `R2` · Xeon CPU | `0.1186`（`0.1012` / `0.1360`） | `-0.0994` | `-0.0881`（0/8, `p=0.0078`） | `6.4s` |
+| 21 | **`recipe_seed_eq`** | 内置种子 · `R2` · Xeon CPU | `0.1045`（`0.1033` / `0.1057`） | `-0.1135` | `-0.1022`（0/8, `p=0.0078`） | `1.3s` |
+| 22 | **`DLinear_RevIN`** | 从零深度 TS · `R2` · L4 GPU | `0.1023`（`0.0680` / `0.1366`） | `-0.1157` | `-0.1044`（0/8, `p=0.0078`） | `44.5s` |
+| 23 | **`PatchTST_RevIN`** | 从零深度 TS · `R2` · L4 GPU | `0.0948`（`0.0738` / `0.1158`） | `-0.1232` | `-0.1118`（0/8, `p=0.0078`） | `32.5s` |
+| 24 | **`StatsForecast_MSTL_ETS`** | 经典统计 · `R2` · Xeon CPU | `0.0819`（`0.0519` / `0.1119`） | `-0.1361` | `-0.1247`（0/8, `p=0.0078`） | `683.5s` |
+| 25 | **`iTransformer_RevIN`** | 从零深度 TS · `R2` · L4 GPU | `0.0629`（`0.0376` / `0.0883`） | `-0.1551` | `-0.1437`（0/8, `p=0.0078`） | `32.3s` |
+| 26 | **`TimeXer_RevIN`** | 从零深度 TS · `R2` · L4 GPU | `0.0170`（`-0.0116` / `0.0457`） | `-0.2010` | `-0.1896`（0/8, `p=0.0078`） | `87.7s` |
+| 27 | **`naive`** | 朴素基线 · `R1` · Xeon CPU | `0.0000`（`0.0000` / `0.0000`） | `-0.2180` | `-0.2067`（0/8, `p=0.0078`） | `27.4s` |
+
+##### 表 B：完全相同的 2 个留出隔间公平对比（`Sonoma` + `IUACAAS`，`model_selection`）
+
+*仅在完全未参与进化的 2 个留出隔间上，将本项目留出实测最佳版本 **`Evo Local Run 3 (0.2160)`** 与全部 23 项外部基线按完全相同 2 隔间均值直接对齐（绝不混入训练隔间）。*
+
+| 排名 | 方法 | 范式 · 口径 · 硬件 | 2 留出隔间均分 | 2018 `Sonoma` | 2019 `IUACAAS` | Δ vs `Evo Local Run 3 (0.2160)` |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 1 | **`Chronos3_Covariates`** | 预训练 TSFM · `R2` · L4 GPU | **`0.2854`** | `0.2490` | `0.3218` | `+0.0694` |
+| 2 | **`Chronos2_Covariates`** | 预训练 TSFM · `R2` · L4 GPU | **`0.2529`** | `0.2179` | `0.2879` | `+0.0369` |
+| 3 | **`Chronos3_Univar`** | 预训练 TSFM · `R2` · L4 GPU | **`0.2372`** | `0.1947` | `0.2797` | `+0.0212` |
+| 4 | **`TiRex2`** | 预训练 xLSTM · `R2` · L4 GPU | `0.2272` | `0.1899` | `0.2645` | `+0.0112` |
+| 5 | **`Chronos2_Univar`** | 预训练 TSFM · `R2` · L4 GPU | `0.2252` | `0.1782` | `0.2722` | `+0.0092` |
+| 6 | **`Online_EW4d_Diurnal`** | 在线统计 · `R3` · Xeon CPU | `0.2177` | `0.1782` | `0.2572` | `+0.0017` |
+| **7** | **★ `Evo Local Run 3`（本项目留出实测）** | **自进化 · `R3` · Local CPU** | **`0.2160`** | — | — | **`0.0000`（标尺）** |
+| 8 | **`TimesFM25`** | 预训练 TSFM · `R2` · L4 GPU | `0.2129` | `0.1548` | `0.2710` | `-0.0031` |
+| 9 | **`DHR_TargetOnly`** | 谐波回归 · `R2` · Xeon CPU | `0.1754` | `0.1424` | `0.2083` | `-0.0406` |
+| 10 | **`expert_equal_history`** | 内置专家 · `R2` · Xeon CPU | `0.1696` | `0.1368` | `0.2023` | `-0.0464` |
+| 11 | **`Anomaly-Ridge`** | 线性异常 · `R2` · Xeon CPU | `0.1643` | `0.1157` | `0.2128` | `-0.0517` |
+| 12 | **`ExtraTrees_Anomaly`** | 随机树 · `R2` · Xeon CPU | `0.1640` | `0.1293` | `0.1987` | `-0.0520` |
+| 13 | **`XGBoost_Anomaly`** | GBDT · `R2` · Xeon CPU | `0.1635` | `0.1319` | `0.1952` | `-0.0525` |
+| 14 | **`LightGBM_Anomaly`** | GBDT · `R2` · Xeon CPU | `0.1625` | `0.1357` | `0.1893` | `-0.0535` |
+| 15 | **`CatBoost_Anomaly`** | GBDT · `R2` · Xeon CPU | `0.1625` | `0.1348` | `0.1902` | `-0.0535` |
+| 16 | **`DLinear_Proxy`** | 分解线性 · `R2` · Xeon CPU | `0.1526` | `0.1295` | `0.1757` | `-0.0634` |
+| 17 | **`TabM_Anomaly`** | 从零表格 DL · `R2` · L4 GPU | `0.1454` | `0.1104` | `0.1803` | `-0.0706` |
+| 18 | **`PatchTST_RevIN`** | 从零深度 TS · `R2` · L4 GPU | `0.1448` | `0.0868` | `0.2028` | `-0.0712` |
+| 19 | **`DLinear_RevIN`** | 从零深度 TS · `R2` · L4 GPU | `0.1340` | `0.0885` | `0.1795` | `-0.0820` |
+| 20 | **`recipe_seed_eq`** | 内置种子 · `R2` · Xeon CPU | `0.1134` | `0.0959` | `0.1309` | `-0.1026` |
+| 21 | **`StatsForecast_MSTL_ETS`** | 经典统计 · `R2` · Xeon CPU | `0.1111` | `0.0655` | `0.1567` | `-0.1049` |
+| 22 | **`iTransformer_RevIN`** | 从零深度 TS · `R2` · L4 GPU | `0.1080` | `0.0632` | `0.1529` | `-0.1080` |
+| 23 | **`TimeXer_RevIN`** | 从零深度 TS · `R2` · L4 GPU | `0.0482` | `-0.0189` | `0.1153` | `-0.1678` |
+| 24 | **`naive`** | 朴素基线 · `R1` · Xeon CPU | `0.0000` | `0.0000` | `0.0000` | `-0.2160` |
+
+---
+
+#### 3.3 微宇宙群落同数据公平对比（`microcosm.community@1`：`microcosm_algae_b1_2026` + `microcosm_algae_b2_2026`）
+
+![微宇宙群落同数据公平对比：8 训练工况（含 B1 与 B2 分集表现）](docs/images/benchmark-microcosm-fair.png)
+
+##### 表 C：完全相同的 8 个训练工况公平对比（`model_selection`，26 项有效完成 + 1 项受限权重透明 `SKIP`）
+
+*主排序列与所有 Δ 均严格基于完全相同的 **8 个训练工况**（B1：`T25_L0`/`T35_L0`/`T25_L9`；B2：`RD_N100`/`RD_N001`/`BU_N100`/`RB_N001`/`WT_L0_L3`）；右侧「外部 4 留出参考」仅供外部基线横向参考（因 V9 留出 4 工况尚未归档，不与 8 训练列混合比较）。全部方法均严格遵守接种结构零门控（`inoc == 0 -> 0`）与 3 天 NaN 孔边界零穿越。*
+
+| 排名 | 方法 | 范式 · 口径 · 硬件 | 8 训练工况均分<br>（`B1` / `B2`） | Δ vs 最优进化<br>`V9 G7a (0.4923)` | Δ vs `expert_eq`<br>（8 训 `0.4055`） | 外部 4 留出参考<br>（`B1` / `B2`） | 耗时 |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **1** | **★ `Evo Colab V9 G7a`（本项目最优）** | **自进化 · `R3` · Colab CPU** | **`0.4923`**<br>（纯模板 `0.4938`；未采纳 G8a **`0.4947`**） | **`0.0000`（标尺）** | **`+0.0868`** | — | 进化模板 |
+| 2 | **`ExtraTrees_Online`** | 在线树集成 · `R3` · Xeon CPU | `0.4797`（`0.4248` / `0.5127`） | `-0.0126` | `+0.0742` | `0.4663`（`0.3001` / `0.5217`） | `317.9s` |
+| 3 | **`Pooled_ET_Direct`** | 池化随机树 · `R2` · Xeon CPU | `0.4789`（`0.4262` / `0.5105`） | `-0.0134` | `+0.0734` | `0.4498`（`0.2459` / `0.5177`） | `17.8s` |
+| 4 | **`Pooled_ET_Residual`** | 池化残差树 · `R2` · Xeon CPU | `0.4658`（`0.4357` / `0.4839`） | `-0.0265` | `+0.0603` | `0.4635`（`0.2937` / `0.5200`） | `19.8s` |
+| 5 | **`RealMLP_Pooled`** | 表格 DL · `R2` · L4 GPU | `0.4562`（`0.4087` / `0.4847`） | `-0.0361` | `+0.0507` | `0.4361`（`0.2648` / `0.4932`） | `652.1s` |
+| 6 | **`TabICLv2_Pooled`** | 预训练 TabFM · `R2` · L4 GPU | `0.4512`（`0.4316` / `0.4629`） | `-0.0411` | `+0.0457` | `0.4211`（`0.2794` / `0.4683`） | `35.8s` |
+| 7 | **`CatBoost_Pooled_Huber`** | 鲁棒 GBDT · `R2` · Xeon CPU | `0.4406`（`0.4083` / `0.4600`） | `-0.0517` | `+0.0351` | `0.4561`（`0.3058` / `0.5062`） | `18.3s` |
+| 8 | **`CatBoost_Pooled_RMSE`** | 池化 GBDT · `R2` · Xeon CPU | `0.4388`（`0.4155` / `0.4528`） | `-0.0535` | `+0.0333` | `0.4322`（`0.2702` / `0.4862`） | `18.6s` |
+| 9 | **`MDR_SMap_EN`** | 生态动力学 · `R2` · Xeon CPU | `0.4339`（`0.3816` / `0.4653`） | `-0.0584` | `+0.0284` | `0.4072`（`0.2017` / `0.4757`） | `10.9s` |
+| 10 | **`EDM_SMap`** | 生态动力学 · `R2` · Xeon CPU | `0.4290`（`0.3792` / `0.4588`） | `-0.0633` | `+0.0235` | `0.3945`（`0.1789` / `0.4664`） | `1.3s` |
+| 11 | *`Evo Colab V8 G3a`（旧版未采纳）* | *自进化旧版 · `R3` · Colab CPU* | *`0.4256`（`0.4068` / `0.4369`）* | *-0.0667* | *+0.0201* | — | 进化模板 |
+| 12 | **`SVR_RBF`** | 核回归 · `R2` · Xeon CPU | `0.4152`（`0.3412` / `0.4595`） | `-0.0771` | `+0.0096` | `0.3947`（`0.1771` / `0.4672`） | `1.6s` |
+| 13 | **`XGBoost_Pooled`** | 池化 GBDT · `R2` · Xeon CPU | `0.4116`（`0.4059` / `0.4151`） | `-0.0807` | `+0.0061` | `0.4165`（`0.2655` / `0.4668`） | `5.9s` |
+| 14 | **`GPR_Matern_White`** | 贝叶斯核 · `R2` · Xeon CPU | `0.4106`（`0.3547` / `0.4442`） | `-0.0817` | `+0.0051` | `0.3748`（`0.1794` / `0.4399`） | `9.0s` |
+| 15 | **`Huber_a10`** | 鲁棒线性 · `R2` · Xeon CPU | `0.4061`（`0.3592` / `0.4342`） | `-0.0862` | `+0.0006` | `0.4329`（`0.1779` / `0.5180`） | `1.9s` |
+| 16 | **`TabM_Pooled`** | 表格 DL · `R2` · L4 GPU | `0.4061`（`0.3931` / `0.4138`） | `-0.0862` | `+0.0005` | `0.4074`（`0.2859` / `0.4479`） | `113.4s` |
+| 17 | **`expert_equal_history`** | 内置专家 · `R2` · Xeon CPU | `0.4055`（`0.3683` / `0.4278`） | `-0.0868` | `0.0000` | `0.3937`（`0.1997` / `0.4584`） | `0.5s` |
+| 18 | **`gLV_Pulse_Ridge`** | 机理 ODE · `R2` · Xeon CPU | `0.4044`（`0.3613` / `0.4302`） | `-0.0879` | `-0.0012` | `0.3880`（`0.1866` / `0.4551`） | `1.0s` |
+| 19 | *`Evo Colab V8 G2a`（旧版采纳）* | *自进化旧版 · `R3` · Colab CPU* | *`0.4033`（`0.3939` / `0.4090`）* | *-0.0890* | *-0.0022* | — | 进化模板 |
+| 20 | **`LightGBM_Pooled`** | 池化 GBDT · `R2` · Xeon CPU | `0.3944`（`0.3743` / `0.4064`） | `-0.0979` | `-0.0111` | `0.4051`（`0.2445` / `0.4587`） | `2.1s` |
+| 21 | **`Poly_SINDy_Ridge`** | 稀疏动力 · `R2` · Xeon CPU | `0.3893`（`0.3161` / `0.4332`） | `-0.1030` | `-0.0162` | `0.3688`（`0.0845` / `0.4635`） | `0.8s` |
+| 22 | **`PySINDy_Pulse`** | 稀疏动力 · `R2` · Xeon CPU | `0.3892`（`0.3090` / `0.4374`） | `-0.1031` | `-0.0163` | `0.3300`（`0.1133` / `0.4022`） | `4.2s` |
+| 23 | **`gLV_Iter_Pulse`** | 滚推机理 · `R2` · Xeon CPU | `0.3881`（`0.3274` / `0.4246`） | `-0.1042` | `-0.0174` | `0.3515`（`0.1503` / `0.4185`） | `1.7s` |
+| 24 | *`Evo Colab V8 Gen 0`（未进化起点）* | *自进化起点 · `R3` · Colab CPU* | *`0.3581`（`0.3553` / `0.3598`）* | *-0.1342* | *-0.0474* | — | — |
+| 25 | **`NSM_UDE_Pulse`** | 物理 Neural ODE · `R2` · L4 GPU | `0.3569`（`0.2581` / `0.4161`） | `-0.1354` | `-0.0486` | `0.3794`（`0.1909` / `0.4422`） | `555.5s` |
+| 26 | **`MiRNN_Masked`** | 微生物 RNN · `R2` · L4 GPU | `0.3499`（`0.2844` / `0.3891`） | `-0.1424` | `-0.0557` | `0.3901`（`0.2301` / `0.4435`） | `172.8s` |
+| 27 | **`recipe_seed_eq`** | 内置种子 · `R2` · Xeon CPU | `0.1993`（`0.1844` / `0.2082`） | `-0.2930` | `-0.2062` | `0.2234`（`0.1422` / `0.2505`） | `0.5s` |
+| 28 | **`Univar_AR1`** | 单变量下界 · `R2` · Xeon CPU | `0.1476`（`0.1717` / `0.1332`） | `-0.3447` | `-0.2579` | `0.1392`（`0.1046` / `0.1507`） | `0.3s` |
+| 29 | **`naive`** | 朴素基线 · `R1` · Xeon CPU | `0.0000`（`0.0000` / `0.0000`） | `-0.4923` | `-0.4055` | `0.0000`（`0.0000` / `0.0000`） | `0.5s` |
+| 30 | **`Chronos2_ShortSeq_Control`** | TSFM 反证 · `R2` · L4 GPU | `-0.1229`（`-0.1138` / `-0.1284`） | `-0.6152` | `-0.5284` | `-0.1521`（`-0.0910` / `-0.1725`） | `12.1s` |
+| — | **`TabPFN25_Pooled`** | 预训练 TabFM · `R2` · L4 GPU | `SKIP`（HF 受限权重） | — | — | `SKIP` | `0.0s` |
+
+---
+
+#### 3.4 我们模型目前的客观定位与下阶段方向
+
+综合双域 4 份数据集、100 项同数据零泄漏实测，区分「**同算力 / 零预训练赛道**」与「**跨范式直面 2026 GPU 预训练大模型**」两条视角，可以清晰定位 `ecogym` 自主进化 Harness 的真实水平：
+
+1. **同算力、零预训练赛道（CPU + 从零训练 GPU 深度学习）：双域 100% 领跑**
+   - **温室气候**：纯 CPU 自进化（`Local 4-Run G9 0.2180` / `Colab V4 G7a 0.2067` / `Colab V9 G6d 0.2023`）相对全部 12 项 CPU 外部基线（含强在线统计 `Online_EW4d_Diurnal 0.1856`、岭回归、全部 GBDT）及全部 5 项单隔间从零训练 GPU 模型（`TabM_Anomaly 0.1253`、`DLinear/PatchTST/iTransformer/TimeXer_RevIN 0.0170–0.1023`）实现 **17/17 全面胜出（V4 均以 8/8 全胜，精确 Wilcoxon `p = 0.0078`）**；在完全相同的 2 个留出隔间上，`Evo Local Run 3 (0.2160)` 亦大幅领先全部静态 CPU/从零 GPU 模型，并与最强在线统计 `Online_EW4d_Diurnal (0.2177)` 持平。
+   - **微宇宙群落**：`Evo Colab V9 G7a`（**`0.4923`**，纯模板 `0.4938`，未采纳 G8a `0.4947`）在 8 训练工况上登顶全榜 **#1**，不仅领先等历史专家 `+0.0868`，也压过全部 26 项外部 CPU/GPU 对手（含在线池化树 `ExtraTrees_Online 0.4797`、静态随机树 `Pooled_ET_Direct 0.4789`、5 折分组装袋 `RealMLP_Pooled 0.4562`、鲁棒 `CatBoost_Pooled_Huber 0.4406`、生态动力学 `MDR_SMap_EN 0.4339` 与连续物理 Neural ODE `NSM_UDE_Pulse 0.3569`）。
+2. **跨范式直面 2025–2026 GPU 大规模预训练基础模型（TSFM / TabFM）：领域分化高度显著**
+   - **非标准科学短面板（微宇宙）→ 自进化显著胜出**：温室冠军 `Chronos-2` 即使在微宇宙上接入真实字典格式历史+未来稀释协变量（`max_diff = 0.0`），仍跌至 **`-0.1229`**（0/12 负于专家，严格复现 MicroCastBench 结论）；而 2026 开源表格基础模型 `TabICLv2_Pooled`（`0.4512`）虽显著优于专家（`+0.0457`），仍落后本项目 V9 **`-0.0411`**。在无预训练语料覆盖、强物理/生态机理约束的科学小样本场景下，自主进化 Harness 展现了强不可替代性。
+   - **长时序周期物理数据（温室）→ 与一代/纯单变量 TSFM 相当，但落后于 512h 协变量/新一代 TSFM**：零预训练纯 CPU 自进化（`V4 0.2067` / `Local G9 0.2180`）**优于 `TimesFM25 (0.1995)`**、**打平 `Chronos2_Univar (0.2051)`**（4/4, `p=0.7422`）、**紧咬 `TiRex2 (0.2165)`**（Local G9 `0.2180` 略优）；但在 512h 长上下文 + 多变量协变量预训练注意力加持下，零样本 GPU 大模型 **`Chronos3_Univar (0.2261)`**、**`Chronos2_Covariates (0.2318)`** 与 **`Chronos3_Covariates (0.2621` 训 / `0.2854` 留出)** 仍领先本项目当前纯单隔间 CPU 模板 `+0.008 ~ +0.055`。
+3. **明确的下一阶段研究与进化方向**：
+   - **TSFM 先验 + 自进化在线残差混合**：在温室等长时序域引入开源 Apache-2.0 TSFM 零样本先验，让 `ecogym` 自主进化 Harness 专注学习在线跨季漂移校准与设定值物理残差，融合预训练泛化与在线自适应优势；
+   - **挖掘无 GPU 轻量沙箱的多尺度极限**：借鉴协变量 TSFM 在 6h/24h 上的优势，在纯 CPU 沙箱中引导进化探索更长上下文（168–512h）与动态协变量门控；
+   - **终极封存验收**：补齐微宇宙 V9 留出 4 工况，并在全部基线与进化版本冻结后完成双域 `validation → final_test` 一次性封存配对验收。
+
+---
+
+#### 3.5 外部 Baseline 方法详细说明与参考文献（按方法家族归类）
+
+以下按 7 个方法家族逐一说明表 A–C 中全部外部基线（温室 23 项 + 微宇宙 27 项）的核心原理、本实验中的精确零泄漏配置与关键实测发现：
+
+##### ① 时序基础模型（TSFM · GPU 零样本）
+- **`Chronos3_Covariates` / `Chronos3_Univar`**（温室）：Amazon 开源第三代时序基础模型 `amazon/chronos-3-small`（156M，Apache-2.0；Amazon Science 2026，承接 Ansari et al. 2024/2025）。使用 512h 因果历史上下文，`Covariates` 版额外输入拟合期筛选的存活过去传感器协变量与已知未来 24h 确定性时钟谐波；强制显式传入 `cross_learning=False` 并经 2-样本扰动检验验证 `max_diff = 0.0`。**实测**：`Chronos3_Covariates` 达 `0.2621`（留出 `0.2854`），`Chronos3_Univar` 达 `0.2261`，在温室上包揽全场前三。
+- **`Chronos2_Covariates` / `Chronos2_Univar`**（温室）：Amazon 通用多变量/协变量时序基础模型 `amazon/chronos-2`（Apache-2.0；Ansari et al. 2025, `arXiv:2510.15821`），通过组注意力在上下文内联合建模目标与协变量。同配 512h 因果窗口与 `cross_learning=False`（`max_diff = 0.0`）。**实测**：单变量版（`0.2051`）与自进化 V4 打平，加入协变量后跃升至 `0.2318`（留出 `0.2529`）。
+- **`Chronos2_ShortSeq_Control`**（微宇宙反证对照）：将同一 `amazon/chronos-2` 模型用于微宇宙 12 天短孔轨迹，通过字典格式 `inputs` 向 `predict_quantiles(..., cross_learning=False)` 严格传入每孔当前日 `d_cur ∈ [2..9]` 之前的真实历史密度，以及过去+未来已知的 Day 6→7 稀释标志与培养日程协变量（`mode_used="chronos2_dict_covariates"`，`max_diff = 0.0`）。**实测**：即便提供完整未来稀释协变量仍仅得 `-0.1229`，直接复现 MicroCastBench（Sergeev et al., NeurIPS 2026）的核心结论——通用长时序 TSFM 难以适配极短非周期微生态脉冲轨迹。
+- **`TiRex2`**（温室）：NX-AI 研发的 xLSTM 状态追踪多变量时序基础模型 `NX-AI/TiRex-2`（Auer et al. 2025/2026, `arXiv:2505.23719` & `arXiv:2607.01204`），以连续 Patch 掩码兼顾长短时距状态跟踪。采用官方通道优先 2D 张量输入（`target (1, 512)`、`past_covariates (C, 512)`、`future_covariates (4, 536)`，中位数分位点输出，`max_diff = 0.0`）。**实测**：8 训练 `0.2165`、留出 `0.2272`，与 `Evo Local 4-Run G9 (0.2180)` 几乎并驾齐驱。
+- **`TimesFM25`**（温室）：Google Research 解码器时序基础模型 `google/timesfm-2.5-200m-pytorch`（Apache-2.0；Das et al., ICML 2024, `arXiv:2310.10688`）。运行官方标准 512h 原始单变量零样本配置（启用 `force_flip_invariance=True`，经 2-样本扰动检验 `max_diff = 0.0`，规避 `forecast_with_covariates` 跨批 Ridge 池化泄漏）。**实测**：在 2019 番茄 24h 上表现优异，8 训练均分 `0.1995`，略低于自进化 V4 (`0.2067`)。
+
+##### ② 表格基础模型（TabFM）与现代表格深度学习（Tabular DL · GPU）
+- **`TabICLv2_Pooled`**（微宇宙）：SODA/Inria 2026 开源表格基础模型 `tabicl.TabICLRegressor`（BSD-3-Clause；Qu, Holzmüller, Varoquaux & Le Morvan, ICML 2026, `arXiv:2602.11139`），基于 QASSMax 可扩展注意力与大规模合成数据预训练实现单次前向上下文回归。采用跨物种池化直接目标表（原生处理 B2 Day 8 NaN，2-样本测试批扰动 `max_diff = 0.0`）。**实测**：8 训练 `0.4512`（B1 训练 `0.4316` 亮眼），落后 V9 `-0.0411`。
+- **`TabPFN25_Pooled`**（微宇宙）：PriorLabs 表格先验拟合网络 TabPFN-2.5（Hollmann et al., *Nature* 2025; Grinsztajn et al. 2025, `arXiv:2511.08667`）。因官方权重受 HuggingFace 非商用许可门禁限制且运行环境未配置授权令牌，评测框架自动诚实记录 `status="skipped"`，绝不计入有效榜单。
+- **`RealMLP_Pooled`**（微宇宙）：经大规模元调参默认配置的现代强表格 MLP（`pytabkit.RealMLP_TD_Regressor`；Holzmüller, Grinsztajn & Steinwart, NeurIPS 2024）。在跨物种池化表上采用**群落配对 5 折分组交叉验证装袋**（同一群落高低磷两孔同组防验证泄漏）。**实测**：8 训练 `0.4562`（B2 全集 `0.4879`），**全部 12 工况完胜 `expert_eq`（`p = 0.0005`）并位居微宇宙 GPU 基线第一**。
+- **`TabM_Pooled`（微宇宙）与 `TabM_Anomaly`（温室）**：受 BatchEnsemble 启发的参数高效隐式多 MLP 表格集成网络（Gorishniy, Kotelnikov & Babenko, ICLR 2025）。微宇宙采用 `pytabkit` `tabm-mini` + 群落配对 5 折分组 CV 装袋（`batch_size=64`，8 训练 `0.4061`）；温室采用 `pytabkit` + 显式 **24h 隔离时间验证切分** + 1%–99% 截断平稳化异常特征（8 训练 `0.1253`）。
+
+##### ③ 从零训练深度时序（RevIN）与微生态序列 / 神经微分方程（SciML · GPU）
+- **`DLinear_RevIN`**（温室）：PyTorch 端到端移动平均趋势-季节分解线性网络（Zeng et al., AAAI 2023）叠加可逆实例归一化 RevIN（Kim et al., ICLR 2022），96h 因果回看、拟合期内 24h 隔离验证早停，单隔间从零训练（8 训练 `0.1023`）。
+- **`PatchTST_RevIN`**（温室）：通道独立 Patch 切分 Transformer（Nie et al., ICLR 2023）叠加 RevIN，96h 回看、单隔间从零训练。在样本较多的 2019 留出 `IUACAAS` 达 `0.2028`，而 2018 仅 ~779h 训练窗受限（8 训练 `0.0948`）。
+- **`iTransformer_RevIN`**（温室）：倒置维度多变量 Transformer（将各变量整段历史映射为令牌做跨传感器自注意力；Liu et al., ICLR 2024）+ RevIN，单隔间小样本下高维注意力易过拟合（8 训练 `0.0629`）。
+- **`TimeXer_RevIN`**（温室）：结合内生 Patch 自注意力与外生变量跨注意力的外生时序 Transformer（Wang et al., NeurIPS 2024）+ RevIN；在单隔间 779–1146h 从零训练且严禁未来天气输入时严重过拟合外生漂移（8 训练 `0.0170`）。
+- **`NSM_UDE_Pulse`**（微宇宙）：借鉴物理约束神经物种中介方程 NSM（Thompson et al., *PNAS* 2026, `123(13):e2517661123`）与通用微分方程 UDE（Rackauckas et al. 2020, `arXiv:2001.04385`），定制分段 RK4 连续积分器：Days 1–6 连续积分 → Day 6→7 显式脉冲稀释跃变 → Days 7–12 跳过 Day 8 NaN，叠加接种零门控、有界残差 `0.8·tanh`、fit-only 尺度归一化与群落配对 4 折 CV 早停。**实测**：在平稳 B2 达 `0.4259`，B1 受限于仅 16 训练孔噪声（8 训练 `0.3569`）。
+- **`MiRNN_Masked`**（微宇宙）：面向微生物群落设计的零门控循环神经网络（Thompson et al., *PLOS Comp. Biol.* 2023, `e1011436`），以观测掩码 + 步长 `Δt` 跳过缺失日，配 `hidden=20`、`Dropout(0.15)`、`weight_decay=1e-2` 与群落配对 4 折 CV 早停。**实测**：B2 留出达 `0.4435`，8 训练 `0.3499`。
+
+##### ④ 树集成与梯度提升决策树（Trees & GBDT · CPU）
+- **`ExtraTrees_Online`**（微宇宙，`R3_online`）：严格因果孔边界（每完结一个 12 天孔并跨越 3 天 NaN 隔离带后）增量重拟合的跨物种池化极端随机树（Geurts, Ernst & Wehenkel 2006, *Machine Learning*）。**实测**：8 训练 `0.4797`（留出 `0.4663`，12/0 胜 `expert_eq`），外部微宇宙综合第一，仍落后自进化 V9 `-0.0126`。
+- **`Pooled_ET_Direct` / `Pooled_ET_Residual`**（微宇宙，`R2_static`）：跨物种池化（将单工况样本放大 4–5×）的 300 棵极端随机树（Geurts et al. 2006），分别直接预测绝对密度 `y(t+h)` 与增量残差 `y(t+h)-y(t)`。**实测**：直测版在稀释后绝对承载力清晰的 B2 达 `0.5132`（8 训练 `0.4789`，静态外部第一），残差版在噪声更强的 B1 登顶单数据集第一（`0.4002`）。
+- **`CatBoost_Pooled_Huber` / `CatBoost_Pooled_RMSE`**（微宇宙，`R2_static`）：有序梯度提升对称决策树（Prokhorenkova et al., NeurIPS 2018），原生支持 Day 8 NaN。`Huber` 版采用拟合期均值中心化 + `Huber(δ=0.5)`（Huber 1964），有效抑制 B1 锯齿与 B2 离群零，8 训练 `0.4406`、留出 `0.4561` 均反超 `RMSE` 版（`0.4388` / `0.4322`）。
+- **`XGBoost_Pooled` / `LightGBM_Pooled`**（微宇宙，`R2_static`）：跨物种池化原生 NaN 稀疏感知 XGBoost（Chen & Guestrin, KDD 2016；8 训练 `0.4116`）与强正则浅树 LightGBM（Ke et al., NeurIPS 2017；8 训练 `0.3944`）。
+- **`ExtraTrees_Anomaly` / `CatBoost_Anomaly` / `XGBoost_Anomaly` / `LightGBM_Anomaly`**（温室，`R2_static`）：在昼夜异常残差 + 平稳化外生差分（`e0-e1`, `e0-e24`）+ 同单位设定值差（剔除原始漂移水平 `e0`、湿差设定值与累计列）上构建的树集成与三大 GBDT；GBDT 全部启用拟合期内 24h 隔离时间早停与浅树强 L2 正则。**实测**：1h 与 2019 留出 `IUACAAS`（`0.1893–0.1987`）稳健，但静态树在 6h/24h 跨季漂移下整体处于 `0.1186–0.1400`。
+
+##### ⑤ 生态非线性动力学与稀疏系统辨识（EDM / gLV / SINDy · CPU）
+- **`MDR_SMap_EN`**（微宇宙）：多视角距离正则 S-Map（Chang et al. 2021, *Ecology Letters*），以状态空间多视角嵌入距离加权 + Elastic-Net 局部线性回归推断时变生态雅可比。**实测**：仅 10.9s 达 `0.4339`（10/2 显著胜 `expert_eq`，`p = 0.0122`），为纯生态动力学最优。
+- **`EDM_SMap`**（微宇宙）：经典经验动态建模局部加权线性映射（Sugihara 1994, *Phil. Trans. R. Soc. A*），1.3s 捕捉状态依赖非线性生长（8 训练 `0.4290`）。
+- **`gLV_Pulse_Ridge` / `gLV_Iter_Pulse`**（微宇宙）：离散广义 Lotka-Volterra 种间竞争模型（Stein et al., *PLOS Comp. Biol.* 2013），显式叠加 Day 6→7 25× 脉冲稀释项与岭正则；分别采用直接多时距映射（`0.4044`）与 1 步递归滚推（`0.3881`，在最难工况 `B2_BU_N100` 表现突出）。
+- **`Poly_SINDy_Ridge` / `PySINDy_Pulse`**（微宇宙）：基于稀疏非线性动力学辨识 SINDy（Brunton, Proctor & Kutz, *PNAS* 2016）与官方 `pysindy`（Kaptanoglu et al., *JOSS* 2022），在二次多项式+稀释控制词典上执行直接多时距回归；`PySINDy_Pulse` 使用均值中心化与正则 `STLSQ(threshold=0.05, alpha=20, unbias=False)`，两者 8 训练分精准对齐（`0.3893` vs `0.3892`）。
+
+##### ⑥ 经典统计、在线自适应、线性分解与鲁棒核回归（CPU）
+- **`Online_EW4d_Diurnal`**（温室，`R3_online`）：严格因果逐时刻更新的 4 天指数加权昼夜剖面（`α=0.25`）+ 无截距岭自回归异常模型（基于指数平滑思想，Hyndman et al. 2002）。仅用 `1.1s` 达 8 训练 `0.1856`、2 留出 `0.2177`，是全部 CPU 外部基线最强对手，验证了在线追踪跨季昼夜漂移的高杠杆效应。
+- **`Anomaly-Ridge`**（温室，`R2_static`）：基于精确整数小时（抗 2019 夏令时跳表）的昼夜异常岭回归（`α=10`；Hoerl & Kennard 1970），仅纳入安全设定值阶跃并硬排除 `+19.7σ` 漂移的 `humidity_deficit_setpoint` 与累计列（8 训练 `0.1474`，静态线性最优）。
+- **`DHR_TargetOnly`**（温室，`R2_static`）：纯目标动态谐波回归（24h 傅里叶谐波 + 目标因果滞后 + 岭正则；Young, Pedregal & Tych 1999），彻底免疫外生漂移，在 2 留出上达 `0.1754`（静态 CPU 留出第一）。
+- **`DLinear_Proxy`**（温室，`R2_static`）：48h 滑窗移动平均（核宽 25）趋势-季节分解 + 强岭回归（`α=50`）线性分解代理（Zeng et al., AAAI 2023；8 训练 `0.1251`）。
+- **`StatsForecast_MSTL_ETS`**（温室，`R2_static`）：Nixtla `StatsForecast` 多季节 LOESS 分解 `MSTL(24)`（Bandara, Hyndman & Bergmeir 2021）+ 状态空间自动指数平滑 `AutoETS(ZZN)`（Hyndman et al. 2002; Garza et al. 2022），在 168h 因果滑窗上逐起点拟合；1h 强（2019 `0.3315`）而 6h/24h 无阻尼趋势外推易偏移（8 训练 `0.0819`）。
+- **`SVR_RBF` / `GPR_Matern_White` / `Huber_a10` / `Univar_AR1`**（微宇宙，`R2_static`）：径向基核 ε-不敏感支持向量回归（Drucker et al., NeurIPS 1996；`0.4152`）、Matérn+白噪声高斯过程回归（Rasmussen & Williams 2006；`0.4106`）、强 L2 正则 Huber 鲁棒线性回归（Huber 1964；`0.4061`，B2 留出高达 `0.5180`）以及单物种一阶自回归下界 `Univar_AR1`（`0.1476`，验证忽视稀释与种间交互必然失效）。
+
+##### ⑦ 内置参照基准、可选 AutoML 与 `ecogym` 自主进化里程碑
+- **内置基准（`ecogym` 宿主精确实现）**：`naive`（`R1_cal_fit`，拟合期择优持续性/24h 季节零分基准）、`recipe_seed_eq`（`R2_static`，等历史通用岭回归种子，温室 `0.1045` / 微宇宙 `0.1993`）、`expert_equal_history`（`R2_static`，V11 等历史人工领域专家——温室 2 日昼夜廓线+机理集成 `0.1464`，微宇宙结构零门控+稀释交互+拥挤度岭回归 `0.4055`）。
+- **可选 AutoML**：`AutoGluon_TimeSeries`（Shchur et al., AutoML 2023, `arXiv:2308.05566`）与 `AutoGluon_Tabular_Pooled` 已在脚本中提供 `--include-automl` 接入（因依赖冲突默认不在主环境启用）。
+- **自主进化里程碑（`R3_online`，纯 CPU 沙箱零预训练）**：温室取本地 4 轮接续最优 **`Evo Local 4-Run G9 (0.2180)`**（Run 3 留出 `0.2160`）、单次冷启动最优 **`Evo Colab V4 G7a (0.2067)`** 与最新 **`Evo Colab V9 G6d (0.2023)`**；微宇宙取最新峰值 **`Evo Colab V9 G7a (0.4923` / 纯模板 `0.4938` / G8a `0.4947`)**，并以 `V8 G3a (0.4256)` / `V8 G2a (0.4033)` 与 `Gen 0` 展示跨代跃升轨迹。
+
+<details>
+<summary><strong>展开查看全部 36 篇核验参考文献（含作者、期刊/会议、arXiv/DOI 与官方仓库）</strong></summary>
+
+- **Ansari, A. F., Shchur, O., Küken, J., Auer, A., et al. (2025).** *Chronos-2: From Univariate to Universal Forecasting.* `arXiv:2510.15821` ([amazon-science/chronos-forecasting](https://github.com/amazon-science/chronos-forecasting)).
+- **Amazon Science (2026).** *Chronos-3 Open-Weight Time Series Foundation Model Family* (`amazon/chronos-3-small`, Apache-2.0; building on Ansari et al. 2024, `arXiv:2403.07815`, & Ansari et al. 2025, `arXiv:2510.15821`).
+- **Auer, A., Podest, P., Klotz, D., Böck, S., Klambauer, G., & Hochreiter, S. (2025/2026).** *TiRex: Zero-Shot Forecasting Across Long and Short Horizons with Enhanced In-Context Learning* (`arXiv:2505.23719`) & *TiRex-2: Generalizing TiRex to Multivariate Data and Streaming* (`arXiv:2607.01204`, [NX-AI/tirex-2](https://github.com/NX-AI/tirex-2)).
+- **Bandara, K., Hyndman, R. J., & Bergmeir, C. (2021).** *MSTL: A Seasonal-Trend Decomposition Algorithm for Time Series with Multiple Seasonal Patterns.* `arXiv:2107.13462` (*Int. J. Operational Research*).
+- **Brunton, S. L., Proctor, J. L., & Kutz, J. N. (2016).** *Discovering governing equations from data by sparse identification of nonlinear dynamical systems.* *PNAS*, 113(15), 3932–3937.
+- **Chang, C.-W., Miki, T., Ushio, M., Ke, P.-J., Lu, H.-P., Shiah, F.-K., & Hsieh, C.-h. (2021).** *Reconstructing large interaction networks from empirical time series data.* *Ecology Letters*, 24(12), 2763–2774 (`doi:10.1111/ele.13897`).
+- **Chen, T., & Guestrin, C. (2016).** *XGBoost: A Scalable Tree Boosting System.* *KDD 2016*.
+- **Das, A., Kong, W., Sen, R., & Zhou, Y. (2024).** *A decoder-only foundation model for time-series forecasting* (TimesFM; *ICML 2024*, `arXiv:2310.10688`; TimesFM 2.5 checkpoints at [google-research/timesfm](https://github.com/google-research/timesfm)).
+- **Drucker, H., Burges, C. J. C., Kaufman, L., Smola, A., & Vapnik, V. (1996).** *Support Vector Regression Machines.* *NeurIPS 1996*.
+- **Garza, F., Mergenthaler-Canseco, M., Challú, C., & Olivares, K. G. (2022).** *StatsForecast: Lightning fast forecasting with statistical and econometric models.* Nixtla (`statsforecast`).
+- **Geurts, P., Ernst, D., & Wehenkel, L. (2006).** *Extremely randomized trees.* *Machine Learning*, 63(1), 3–42.
+- **Gorishniy, Y., Kotelnikov, A., & Babenko, A. (2025).** *TabM: Advancing Tabular Deep Learning with Parameter-Efficient Ensembling.* *ICLR 2025* ([yandex-research/tabm](https://github.com/yandex-research/tabm)).
+- **Grinsztajn, L., Hollmann, N., Hutter, F., et al. (2025).** *TabPFN-2.5: Advancing the State of the Art in Tabular Foundation Models.* `arXiv:2511.08667` ([PriorLabs/TabPFN](https://github.com/PriorLabs/TabPFN)).
+- **Hoerl, A. E., & Kennard, R. W. (1970).** *Ridge Regression: Biased Estimation for Nonorthogonal Problems.* *Technometrics*, 12(1), 55–67.
+- **Hollmann, N., Müller, S., Purucker, L., Krishnakumar, A., Körfer, M., Hoo, S. B., Schirrmeister, R. T., & Hutter, F. (2025).** *Accurate predictions on small data with a tabular foundation model.* *Nature*, 637, 319–326.
+- **Holzmüller, D., Grinsztajn, L., & Steinwart, I. (2024).** *Better by Default: Strong Pre-Tuned MLPs and Boosted Trees on Tabular Data* (RealMLP / `pytabkit`). *NeurIPS 2024*.
+- **Huber, P. J. (1964).** *Robust Estimation of a Location Parameter.* *Annals of Mathematical Statistics*, 35(1), 73–101.
+- **Hyndman, R. J., Koehler, A. B., Snyder, R. D., & Grose, S. (2002).** *A state space framework for automatic forecasting using exponential smoothing methods.* *International Journal of Forecasting*, 18(3), 439–454.
+- **Kaptanoglu, A. A., de Silva, B. M., Fasel, U., et al. (2022).** *PySINDy: A comprehensive Python package for robust sparse system identification.* *Journal of Open Source Software (JOSS)*, 7(69), 3994 (`doi:10.21105/joss.03994`).
+- **Ke, G., Meng, Q., Finley, T., Wang, T., Chen, W., Ma, W., Ye, Q., & Liu, T.-Y. (2017).** *LightGBM: A Highly Efficient Gradient Boosting Decision Tree.* *NeurIPS 2017*.
+- **Kim, T., Kim, J., Tae, Y., Park, C., Choi, J.-H., & Choo, J. (2022).** *Reversible Instance Normalization for Accurate Time-Series Forecasting against Distribution Shift (RevIN).* *ICLR 2022*.
+- **Liu, Y., Hu, T., Zhang, H., Wu, H., Wang, S., Ma, L., & Long, M. (2024).** *iTransformer: Inverted Transformers Are Effective for Time Series Forecasting.* *ICLR 2024*.
+- **Nie, Y., Nguyen, N. H., Sinthong, P., & Kalagnanam, J. (2023).** *A Time Series is Worth 64 Words: Long-term Forecasting with Transformers (PatchTST).* *ICLR 2023*.
+- **Prokhorenkova, L., Gusev, G., Vorobev, A., Dorogush, A. V., & Gulin, A. (2018).** *CatBoost: unbiased boosting with categorical features.* *NeurIPS 2018*.
+- **Qu, J., Holzmüller, D., Varoquaux, G., & Le Morvan, M. (2026).** *TabICLv2: A better, faster, scalable, and open tabular foundation model.* *ICML 2026*, `arXiv:2602.11139` ([soda-inria/tabicl](https://github.com/soda-inria/tabicl)).
+- **Rackauckas, C., Ma, Y., Martensen, J., et al. (2020).** *Universal Differential Equations for Scientific Machine Learning.* `arXiv:2001.04385`.
+- **Rasmussen, C. E., & Williams, C. K. I. (2006).** *Gaussian Processes for Machine Learning.* MIT Press.
+- **Sergeev, F., et al. (2026).** *Forecasting Microbial Dynamics: Evaluation Protocol and Prior-Spectrum Benchmark (MicroCastBench).* *NeurIPS 2026*.
+- **Shchur, O., Türkmen, C., Erickson, N., Shen, H., Shirkov, A., Hu, T., & Wang, Y. (2023).** *AutoGluon-TimeSeries: AutoML for Probabilistic Time Series Forecasting.* *AutoML Conference 2023*, `arXiv:2308.05566`.
+- **Stein, R. R., Bucci, V., Toussaint, N. C., Buffie, C. G., Rätsch, G., Pamer, E. G., Sander, C., & Xavier, J. B. (2013).** *Ecological Modeling from Time-Series Inference: Insight into Dynamics and Stability of Intestinal Microbiota.* *PLOS Computational Biology*, 9(12), e1003388 (`doi:10.1371/journal.pcbi.1003388`).
+- **Sugihara, G. (1994).** *Nonlinear forecasting for the classification of natural time series.* *Philosophical Transactions of the Royal Society A*, 348(1688), 477–495.
+- **Thompson, J. C., Zavala, V. M., & Venturelli, O. S. (2023).** *Integrating a tailored recurrent neural network with Bayesian experimental design to optimize microbial community functions (MiRNN).* *PLOS Computational Biology*, 19(9), e1011436 (`doi:10.1371/journal.pcbi.1011436`).
+- **Thompson, J., Connors, B. M., Zavala, V. M., & Venturelli, O. S. (2026).** *Physics-constrained neural ordinary differential equation models to discover and predict microbial community dynamics (NSM).* *PNAS*, 123(13), e2517661123.
+- **Wang, Y., Wu, H., Dong, J., Qin, G., Zhang, H., Liu, Y., Qiu, Y., Wang, J., & Long, M. (2024).** *TimeXer: Empowering Transformers for Time Series Forecasting with Exogenous Variables.* *NeurIPS 2024*.
+- **Young, P. C., Pedregal, D. J., & Tych, W. (1999).** *Dynamic harmonic regression.* *Journal of Forecasting*, 18(6), 369–394.
+- **Zeng, A., Chen, M., Zhang, L., & Xu, Q. (2023).** *Are Transformers Effective for Time Series Forecasting? (DLinear).* *AAAI 2023*.
+
+</details>
 
 ---
 
