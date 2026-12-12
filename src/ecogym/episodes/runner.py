@@ -98,7 +98,7 @@ CONTINUE_SHARE = 0.25  # an agent that ends with more than this share of its tim
 CONTINUE_MIN_SECONDS_WITH_SUB = 240.0  # avoid launching a rushed continuation (<4 min) once a passing sub is locked
 MAX_CONTINUATIONS = 3
 STALL_SHARE = 0.5  # an episode whose agent waited on failed model calls for more of its time is infra_failed
-ZERO_PROGRESS_STALL_SHARE = 0.15  # timeout with zero local evals/submissions after provider stalls is infra_failed
+ZERO_PROGRESS_STALL_SHARE = 0.15  # timeout/non-zero exit with zero evals/subs after stalls is infra_failed
 NO_SUBMISSION_TIMEOUT_STALL_SHARE = 0.25  # timeout with 0 passing subs after >=25% uncompensated & >=45% total lost
 NO_SUBMISSION_TIMEOUT_LOST_SHARE = 0.45
 WEAK_START_THRESHOLD = 0.05  # starting template local score below this is treated as a naive/weak baseline
@@ -177,13 +177,16 @@ def _provider_starved(session: Session, tools: EpisodeTools, budget: float) -> s
                     f"(stalled {session.stalled_seconds:.0f}s, queued {queued:.0f}s{comp_note})")
         return (f"failed model calls kept the agent from working for "
                 f"{session.stalled_seconds:.0f} of its {budget:.0f} seconds{comp_note}")
-    if (session.status == "timeout" and tools.evaluations == 0 and len(tools.submissions) == 0
+    exit_code = getattr(session, "exit_code", None)
+    if ((session.status == "timeout" or exit_code not in (0, None))
+            and tools.evaluations == 0 and len(tools.submissions) == 0
             and uncompensated >= ZERO_PROGRESS_STALL_SHARE * budget):
+        ending = "to timeout" if session.status == "timeout" else f"to exit code {exit_code}"
         if lost > session.stalled_seconds + 0.5:
             return (f"provider stalls and upstream queueing ({lost:.0f} of {budget:.0f} seconds) "
-                    "starved the episode to timeout before any local evaluation or submission")
+                    f"starved the episode {ending} before any local evaluation or submission")
         return (f"provider stalls ({session.stalled_seconds:.0f} of {budget:.0f} seconds) "
-                "starved the episode to timeout before any local evaluation or submission")
+                f"starved the episode {ending} before any local evaluation or submission")
     final_fn = getattr(tools, "final", None)
     has_passing_sub = (final_fn() is not None) if callable(final_fn) else (len(tools.submissions) > 0)
     best_passing_fn = getattr(tools, "best_passing_eval", None)
@@ -461,6 +464,8 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
         except Exception as error:
             selection_error = error
 
+    session: Session | None = None
+    finished_logged = False
     try:
         session = run_agent(root=root, prompt=_episode_prompt(start), agent=agent, tools=tools.catalog(),
                             gateway=gateway, deadline=deadline, trajectory=trajectory, runtime=runtime,
@@ -486,6 +491,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             if stalled_note is not None:
                 finished["stalled"] = stalled_note
             events("episode_finished", finished)
+            finished_logged = True
             return {"episode": episode_id, **finished, "scored": {}, "predictions": None}
         if status == "timeout" and tools.final() is None and pending_workspace is not None:
             ws_digest, ws_dir = pending_workspace
@@ -510,44 +516,46 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
         else:
             evaluation = missing(bench.stage(SCORED_STAGE))
             report = report_of(bench, evaluation, None)
-    except BaseException as error:  # the agent or the judge was stopped (or broke): nothing is scored
-        if logged:
+        report["references"] = reference_scores(bench, SCORED_STAGE)
+        stored = save_predictions(trajectory / PREDICTIONS, bench, evaluation)
+        scored = {key: report[key] for key in ("stage", "judge_protocol", "status", "origins", "score", "interval",
+                                               "coverage", "cells", "fit_seconds", "seconds", "errors", "references")}
+        if "rejudged" in report:  # the first judging ended as the machine's load can make it end (``judge_steady``)
+            scored["rejudged"] = report["rejudged"]
+        scored.update({"n": final.get("n") if final else None, "digest": final["digest"] if final else None,
+                       "auto": bool(final.get("auto")) if final else False,
+                       "auto_ratchet": bool(final.get("auto_ratchet")) if final else False,
+                       "auto_workspace_ratchet": bool(final.get("auto_workspace_ratchet")) if final else False,
+                       "start": bool(final.get("start")) if final else False, "predictions": PREDICTIONS,
+                       "predictions_digest": file_digest(stored)})
+        events("episode_scored", scored)
+        finished = {
+            **session.to_dict(), "status": session.status, "local_evaluations": tools.evaluations,
+            "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
+            "score": scored["score"], "local_check": LOCAL_STAGE,
+            "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
+        }
+        events("episode_finished", finished)
+        finished_logged = True
+        return {"episode": episode_id, **finished, "scored": scored, "predictions": str(trajectory / PREDICTIONS)}
+    except BaseException as error:  # the agent, judge, or post-judge persistence stopped/broke: emit episode_finished
+        if logged and not finished_logged:
             status = "interrupted" if isinstance(error, (Cancelled, KeyboardInterrupt)) else "error"
             record = {"status": status, "error": f"{type(error).__name__}: {error}"[:2000],
                       "seconds": round(time.time() - started, 1), "tokens": gateway.tokens,
                       "metered_tokens": gateway.metered, "llm_calls": gateway.calls,
                       "submissions": len(tools.submissions), "unsettled": gateway.unsettled,
                       "trajectory": {"dir": str(trajectory)}}
-            session = getattr(error, "session", None)  # ``Cancelled`` and ``AgentCrashed`` carry the record
-            if isinstance(session, Session):
-                record.update({"exit_code": session.exit_code, "trajectory": session.trajectory})
+            err_session = getattr(error, "session", None)  # ``Cancelled`` and ``AgentCrashed`` carry the record
+            if not isinstance(err_session, Session):
+                err_session = session
+            if isinstance(err_session, Session):
+                record.update({"exit_code": err_session.exit_code, "trajectory": err_session.trajectory})
             events("episode_finished", record)
             # the caller's record of this attempt names the episode, whose page says what went wrong
             with contextlib.suppress(AttributeError):
                 error.episode = episode_id
         raise
-
-    report["references"] = reference_scores(bench, SCORED_STAGE)
-    stored = save_predictions(trajectory / PREDICTIONS, bench, evaluation)
-    scored = {key: report[key] for key in ("stage", "judge_protocol", "status", "origins", "score", "interval",
-                                           "coverage", "cells", "fit_seconds", "seconds", "errors", "references")}
-    if "rejudged" in report:  # the first judging ended as the machine's load can make it end (``judge_steady``)
-        scored["rejudged"] = report["rejudged"]
-    scored.update({"n": final.get("n") if final else None, "digest": final["digest"] if final else None,
-                   "auto": bool(final.get("auto")) if final else False,
-                   "auto_ratchet": bool(final.get("auto_ratchet")) if final else False,
-                   "auto_workspace_ratchet": bool(final.get("auto_workspace_ratchet")) if final else False,
-                   "start": bool(final.get("start")) if final else False, "predictions": PREDICTIONS,
-                   "predictions_digest": file_digest(stored)})
-    events("episode_scored", scored)
-    finished = {
-        **session.to_dict(), "status": session.status, "local_evaluations": tools.evaluations,
-        "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
-        "score": scored["score"], "local_check": LOCAL_STAGE,
-        "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
-    }
-    events("episode_finished", finished)
-    return {"episode": episode_id, **finished, "scored": scored, "predictions": str(trajectory / PREDICTIONS)}
 
 
 __all__ = ["EVENT_KINDS", "NO_SUBMISSION_TIMEOUT_LOST_SHARE", "NO_SUBMISSION_TIMEOUT_STALL_SHARE",

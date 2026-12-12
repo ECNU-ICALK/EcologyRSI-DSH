@@ -32,6 +32,7 @@ class ComputeGovernor:
     def __init__(self, limit: int | None = None) -> None:
         self._cond = threading.Condition()
         self._capacity = max(1, int(limit)) if limit is not None else _default_limit()
+        self._configured = False
         self._in_use = 0
         self._peak = 0
 
@@ -51,7 +52,23 @@ class ComputeGovernor:
         cap = max(1, int(limit))
         with self._cond:
             self._capacity = cap
+            self._configured = False
             self._cond.notify_all()
+
+    def configure_min(self, limit: int, *, ceiling: int | None = None) -> int:
+        """Set the slot cap on first explicit configuration, then monotonically raise without shrinking
+        below an already-configured higher limit (always bounded by ``ceiling`` when provided)."""
+
+        desired = max(1, int(limit))
+        cap_ceiling = max(1, int(ceiling)) if ceiling is not None else None
+        with self._cond:
+            target = max(self._capacity, desired) if self._configured else desired
+            if cap_ceiling is not None:
+                target = min(target, cap_ceiling)
+            self._capacity = max(1, target)
+            self._configured = True
+            self._cond.notify_all()
+            return self._capacity
 
     @contextmanager
     def slot(self, cancel: threading.Event | None = None) -> Iterator[None]:
@@ -83,21 +100,24 @@ def judge_governor() -> ComputeGovernor:
 
 
 def configure_judge_limit(limit: int) -> None:
-    """Set the host-wide judge cap unless pinned by ``ECOGYM_MAX_JUDGES``: ``limit`` (a run's concurrency), but
-    never more judges than this machine has CPUs.
+    """Set the host-wide judge cap unless pinned by ``ECOGYM_MAX_JUDGES``: monotonically raises to at least
+    ``min(limit, cpus)`` without shrinking below an already higher configured limit, and never exceeds the
+    machine's CPU count.
 
     A judge runs one single-threaded program against wall-clock limits (``Limits``: 30 s a forecast, 900 s in all).
     More judges than CPUs only slow every one down until those limits fail programs that pass on an idle machine.
     In evo:173a8ea6a062 (32 episodes on a 12-CPU Mac) the first 32 episodes ended together and were judged together:
     fits took 9-26 s instead of 2.4-3.1 s, and 9 of 31 unchanged start templates timed out, scoring down to -0.74
     where the same program on the same task scored +0.17 to +0.27 when judged later. Runs of 16 or fewer
-    concurrent episodes had no such timeouts."""
+    concurrent episodes had no such timeouts. Starting a second lower-concurrency run in the same process must not
+    shrink the shared process-wide cap underneath an already running higher-concurrency run."""
 
     raw = os.environ.get("ECOGYM_MAX_JUDGES", "").strip()
     if raw.isascii() and raw.isdigit() and int(raw) > 0:
         _GOVERNOR.configure(int(raw))
         return
-    _GOVERNOR.configure(min(int(limit), os.cpu_count() or 2))
+    cpus = max(1, os.cpu_count() or 2)
+    _GOVERNOR.configure_min(min(int(limit), cpus), ceiling=cpus)
 
 
 __all__ = ["ComputeGovernor", "SlotCancelled", "configure_judge_limit", "judge_governor"]

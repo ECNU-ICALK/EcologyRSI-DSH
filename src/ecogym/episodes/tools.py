@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import ast
 import copy
+import functools
+import hashlib
 import json
 import math
 import os
@@ -31,6 +33,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -743,16 +746,46 @@ def _tree_uses_cross_target(tree: ast.AST, *, skip_funcs: Sequence[str] = ()) ->
     return False
 
 
+@functools.lru_cache(maxsize=1)
+def _stock_ecotk_digests() -> dict[str, str]:
+    """SHA-256 digests of built-in seed ``template/ecotk/**/*.py`` files (relative to ``template/``)."""
+
+    digests: dict[str, str] = {}
+    try:
+        with resources.as_file(resources.files("ecogym.harness").joinpath("seed/template/ecotk")) as ecotk_dir:
+            if not ecotk_dir.is_dir():
+                return digests
+            for path in sorted(ecotk_dir.rglob("*.py")):
+                if path.is_file() and not path.is_symlink():
+                    rel = Path("ecotk", path.relative_to(ecotk_dir)).as_posix()
+                    digests[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+    except (OSError, ModuleNotFoundError):
+        pass
+    return digests
+
+
 def template_structure_warnings(template_dir: Path, *, target_count: int = 0) -> list[str]:
     """Static structural diagnostics for template bottlenecks: O(T^2) per-origin rebuilds, over-shrunk residuals,
     and missing cross-target couplings on multi-target tasks."""
 
     if not template_dir.is_dir():
         return []
-    py_files = sorted(
-        p for p in template_dir.rglob("*.py")
-        if p.is_file() and not p.is_symlink() and "ecotk" not in p.relative_to(template_dir).parts
-    )
+    stock_ecotk = _stock_ecotk_digests()
+    py_files: list[Path] = []
+    for path in sorted(template_dir.rglob("*.py")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel_path = path.relative_to(template_dir)
+        if any(part in SKIP for part in rel_path.parts):
+            continue
+        stock_digest = stock_ecotk.get(rel_path.as_posix())
+        if stock_digest is not None:
+            try:
+                if hashlib.sha256(path.read_bytes()).hexdigest() == stock_digest:
+                    continue
+            except OSError:
+                continue
+        py_files.append(path)
     if not py_files:
         return []
 
@@ -1306,7 +1339,7 @@ class EpisodeTools:
                     cached = self._local_cache.get((digest, stage))
                 if cached is not None:
                     return cached[0], cached[1], True
-            stop_event = self.closing if cancel is None else cancel
+            stop_event = (self.closing if check_open else None) if cancel is None else cancel
             report, evaluation = judge_program(self.bench, program, stage, self.runtime, limits=self.limits,
                                                cancel=stop_event)
             if self._reuse_local and digest and _healthy(report):
@@ -1314,32 +1347,37 @@ class EpisodeTools:
                     self._local_cache[(digest, stage)] = (report, evaluation)
         return report, evaluation, False
 
-    def _start_pre_evaluation(self, *, cancel: threading.Event | None = None) -> Evaluation | None:
+    def _start_pre_evaluation(self, *, cancel: threading.Event | None = None,
+                              check_open: bool = True) -> Evaluation | None:
         if self.start is None:
             return None
         with self._pre_lock:
-            if "pre_evaluation" in self.start:
-                return self.start["pre_evaluation"]
+            cached = self.start.get("pre_evaluation")
+            if cached is not None:
+                return cached
             start_digest = self.start.get("digest")
             if self.start_cache is not None and start_digest:
                 found, cached_pre = self.start_cache.get_pre(self.bench, start_digest, self.limits)
-                if found:
+                if found and cached_pre is not None:
                     self.start["pre_evaluation"] = cached_pre
                     return cached_pre
             start_program = self.start.get("program")
             if not start_program:
                 return None
-            stop_event = self.closing if cancel is None else cancel
+            stop_event = (self.closing if check_open else None) if cancel is None else cancel
             with self._slots:
+                if check_open:
+                    self._open()
                 report, evaluation = judge_steady(
                     self.bench, Path(start_program), PRE_LOCAL_STAGE, self.runtime,
                     limits=self.limits, cancel=stop_event, judge=judge_program,
                 )
-            result = evaluation if _healthy(report) else None
-            self.start["pre_evaluation"] = result
-            if self.start_cache is not None and start_digest and result is not None:
-                self.start_cache.set_pre(self.bench, start_digest, self.limits, result)
-            return result
+            if not _healthy(report):
+                return None
+            self.start["pre_evaluation"] = evaluation
+            if self.start_cache is not None and start_digest:
+                self.start_cache.set_pre(self.bench, start_digest, self.limits, evaluation)
+            return evaluation
 
     def _unique_eval_count(self, digest: str | None, *, healthy: bool) -> int:
         start_digest = self.start.get("digest") if self.start else None
@@ -1459,11 +1497,23 @@ class EpisodeTools:
             )
             if not prelim["passed"]:
                 return True, {**prelim, "passed": False, "pre_available": True}
-            start_pre = self._start_pre_evaluation(cancel=cancel)
+            start_pre = self._start_pre_evaluation(cancel=cancel, check_open=check_open)
             if start_pre is None or program is None:
-                return True, walk_forward_selection(
-                    evaluation, self.start["evaluation"], pre_available=False, margin=margin
+                unverified = walk_forward_selection(
+                    evaluation,
+                    self.start["evaluation"],
+                    candidate_pre=None,
+                    start_pre=None,
+                    pre_available=True,
+                    pre_invalid=True,
+                    margin=margin,
                 )
+                return True, {
+                    **unverified,
+                    "passed": False,
+                    "reason": "pre_fold_unavailable",
+                    "pre_retryable": True,
+                }
             pre_report, cand_pre, _ = self._judge_stage(
                 program, digest, PRE_LOCAL_STAGE, cancel=cancel, check_open=check_open
             )
@@ -1715,6 +1765,10 @@ class EpisodeTools:
             elif reason == "window_loss_above_cap":
                 eff_win_cap = selection.get("effective_window_loss_cap", WALK_FORWARD_WINDOW_LOSS_CAP)
                 detail = f"：存在本地子窗口显著退化（超过单窗上限 {eff_win_cap:g}）"
+            elif reason == "pre_fold_invalid":
+                detail = "：候选程序在更早拟合折前滚检验未通过完整性检查（可能超时或异常）"
+            elif reason == "pre_fold_unavailable":
+                detail = "：起始程序在更早拟合折前滚检验暂时失败（可重试），无法完成双折校验"
             elif reason == "pre_fold_regression" and isinstance(selection.get("pre_delta"), (int, float)):
                 detail = (f"：近期窗口 {gain:+.4f}，但更早拟合折前滚检验 {selection['pre_delta']:+.4f}"
                           "（发生跨时间段退化，疑似过拟合近期窗口）")

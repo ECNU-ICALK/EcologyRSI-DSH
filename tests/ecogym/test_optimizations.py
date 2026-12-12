@@ -579,11 +579,14 @@ class GovernorAndSandboxTests(unittest.TestCase):
 
         shared = governor.judge_governor()
         self.addCleanup(shared.configure, shared.capacity)
+        shared.configure(shared.capacity)
         with patch.dict(os.environ, {"ECOGYM_MAX_JUDGES": ""}), patch.object(governor.os, "cpu_count", return_value=12):
+            governor.configure_judge_limit(4)
+            self.assertEqual(shared.capacity, 4)
             governor.configure_judge_limit(32)
             self.assertEqual(shared.capacity, 12)
             governor.configure_judge_limit(4)
-            self.assertEqual(shared.capacity, 4)
+            self.assertEqual(shared.capacity, 12)  # never shrinks below an already-higher run's cap
         with patch.dict(os.environ, {"ECOGYM_MAX_JUDGES": "40"}):
             governor.configure_judge_limit(32)
             self.assertEqual(shared.capacity, 40)  # pinned by hand: as asked

@@ -738,7 +738,11 @@ def assemble(text: str, content_type: str) -> dict[str, Any] | None:
             choice = body["choices"][0]
         except (json.JSONDecodeError, KeyError, IndexError, TypeError):
             return None
-        message = {key: value for key, value in (choice.get("message") or {}).items() if value is not None}
+        if not isinstance(choice, dict):
+            return None
+        raw_message = choice.get("message")
+        message = ({key: value for key, value in raw_message.items() if value is not None}
+                   if isinstance(raw_message, dict) else {})
         alias = next((key for key in REASONING_FIELDS[1:] if isinstance(message.get(key), str) and message[key]), None)
         if alias and not message.get("reasoning_content"):
             message["reasoning_content"] = message.pop(alias)
@@ -752,7 +756,11 @@ def assemble(text: str, content_type: str) -> dict[str, Any] | None:
         return None
     for event in events:
         for choice in event.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
             delta = choice.get("delta") or {}
+            if not isinstance(delta, dict):
+                continue
             if delta.get("content"):
                 content.append(delta["content"])
             for key in REASONING_FIELDS:  # the first field a provider uses, as pi-ai reads it
@@ -760,13 +768,16 @@ def assemble(text: str, content_type: str) -> dict[str, Any] | None:
                     reasoning.append(delta[key])
                     break
             for call in delta.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
                 slot = calls.setdefault(int(call.get("index", 0)),
                                         {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
                 if call.get("id"):
                     slot["id"] = call["id"]
                 function = call.get("function") or {}
-                slot["function"]["name"] += function.get("name") or ""
-                slot["function"]["arguments"] += function.get("arguments") or ""
+                if isinstance(function, dict):
+                    slot["function"]["name"] += function.get("name") or ""
+                    slot["function"]["arguments"] += function.get("arguments") or ""
             if choice.get("finish_reason"):
                 finish = choice["finish_reason"]
     message: dict[str, Any] = {"role": "assistant", "content": "".join(content)}
@@ -775,6 +786,193 @@ def assemble(text: str, content_type: str) -> dict[str, Any] | None:
     if calls:
         message["tool_calls"] = [calls[index] for index in sorted(calls)]
     return {"message": message, "finish_reason": finish}
+
+
+def _has_nonempty_content_value(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, str) and item.strip():
+                return True
+            if isinstance(item, dict):
+                if item.get("type") in ("tool_use", "server_tool_use", "function_call", "tool_call"):
+                    return True
+                for key in ("text", "thinking", "content", "input_json", "partial_json", "arguments"):
+                    val = item.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return True
+                if item.get("tool_use") or item.get("function"):
+                    return True
+    return False
+
+
+def _has_nonempty_tool_calls(tool_calls: Any) -> bool:
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return False
+    for call in tool_calls:
+        if not isinstance(call, dict) or not call:
+            continue
+        if call.get("id") or call.get("name"):
+            return True
+        fn = call.get("function")
+        if isinstance(fn, dict) and (fn.get("name") or fn.get("arguments")):
+            return True
+    return False
+
+
+def _message_has_reply_payload(message: Any) -> bool:
+    if not isinstance(message, dict):
+        return False
+    if _has_nonempty_content_value(message.get("content")):
+        return True
+    for key in REASONING_FIELDS:
+        val = message.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+        if isinstance(val, (list, dict)) and val:
+            return True
+    if _has_nonempty_tool_calls(message.get("tool_calls")):
+        return True
+    fn_call = message.get("function_call")
+    return isinstance(fn_call, dict) and bool(fn_call.get("name") or fn_call.get("arguments"))
+
+
+def _json_body_has_reply_payload(body: dict[str, Any]) -> bool:
+    if not body or body.get("error") or body.get("type") == "error":
+        return False
+    if "choices" in body:
+        choices = body.get("choices")
+        if isinstance(choices, list):
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    continue
+                if _message_has_reply_payload(choice.get("message")) or _message_has_reply_payload(choice.get("delta")):
+                    return True
+                if isinstance(choice.get("text"), str) and choice["text"].strip():
+                    return True
+    if _has_nonempty_content_value(body.get("content")):
+        return True
+    output = body.get("output")
+    if isinstance(output, str) and output.strip():
+        return True
+    if isinstance(output, list) and len(output) > 0:
+        return True
+    if isinstance(body.get("output_text"), str) and body["output_text"].strip():
+        return True
+    if _has_nonempty_tool_calls(body.get("tool_calls")) or bool(body.get("tool_use")):
+        return True
+    if isinstance(body.get("candidates"), list) and len(body["candidates"]) > 0:
+        return True
+    if _message_has_reply_payload(body.get("message")):
+        return True
+    if isinstance(body.get("text"), str) and body["text"].strip():
+        return True
+    # Minimal valid API response stub carrying an explicit response id and metered token usage
+    # (only when standard payload envelopes like choices/content/output are not explicitly empty).
+    return bool(
+        body.get("id")
+        and tokens_of(body.get("usage")) > 0
+        and not any(key in body for key in ("choices", "content", "output", "candidates"))
+    )
+
+
+def _sse_event_has_reply_payload(event: Any) -> bool:
+    if not isinstance(event, dict) or event.get("error") or event.get("type") == "error":
+        return False
+    if "choices" in event:
+        choices = event.get("choices")
+        if not isinstance(choices, list):
+            return False
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            if _message_has_reply_payload(choice.get("delta")) or _message_has_reply_payload(choice.get("message")):
+                return True
+            if isinstance(choice.get("text"), str) and choice["text"].strip():
+                return True
+        return False
+    etype = event.get("type")
+    if etype == "content_block_delta":
+        delta = event.get("delta")
+        if isinstance(delta, dict):
+            for key in ("text", "thinking", "partial_json"):
+                val = delta.get(key)
+                if isinstance(val, str) and val.strip():
+                    return True
+        return False
+    if etype == "content_block_start":
+        block = event.get("content_block")
+        if isinstance(block, dict):
+            if block.get("type") in ("tool_use", "server_tool_use"):
+                return True
+            for key in ("text", "thinking"):
+                val = block.get(key)
+                if isinstance(val, str) and val.strip():
+                    return True
+        return False
+    if etype == "message_delta":
+        usage = event.get("usage")
+        if isinstance(usage, dict) and int(usage.get("output_tokens") or 0) > 0:
+            return True
+    if etype in (
+        "response.output_text.delta",
+        "response.output_text.done",
+        "response.reasoning_summary_text.delta",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.done",
+    ):
+        for key in ("delta", "text", "arguments"):
+            val = event.get(key)
+            if isinstance(val, str) and val.strip():
+                return True
+        return False
+    if etype == "response.completed":
+        resp = event.get("response")
+        return isinstance(resp, dict) and _json_body_has_reply_payload(resp)
+    if _has_nonempty_content_value(event.get("content")) or _has_nonempty_tool_calls(event.get("tool_calls")):
+        return True
+    return bool(
+        event.get("tool_use")
+        or event.get("output")
+        or (isinstance(event.get("output_text"), str) and event["output_text"].strip())
+    )
+
+
+def _is_valid_model_reply(entry: dict[str, Any], *, content_type: str = "") -> bool:
+    """Whether an HTTP 200 non-search model call carries an actual model reply (not keepalive/whitespace/HTML/empty)."""
+
+    if entry.get("status") != 200 or "error" in entry:
+        return False
+    if "reply" in entry:
+        reply = entry.get("reply")
+        return isinstance(reply, dict) and _message_has_reply_payload(reply.get("message"))
+    if "response" not in entry:
+        return False
+    raw = entry.get("response")
+    if isinstance(raw, dict):
+        return _json_body_has_reply_payload(raw)
+    if not isinstance(raw, str):
+        return False
+    text = raw.strip()
+    if not text:
+        return False
+    ctype = content_type.lower()
+    low = text.lower()
+    if "text/html" in ctype or low.startswith(("<!doctype", "<html", "<!--", "<head", "<body", "<title")):
+        return False
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    looks_like_sse = "event-stream" in ctype or (
+        bool(lines) and all(line.startswith((":", "data:", "event:", "id:", "retry:")) for line in lines)
+    )
+    if looks_like_sse:
+        events = _events(text)
+        return any(_sse_event_has_reply_payload(event) for event in events)
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(parsed, dict) and _json_body_has_reply_payload(parsed)
 
 
 def _merge_interval_seconds(intervals: list[tuple[float, float]]) -> float:
@@ -1131,6 +1329,7 @@ class Gateway:
         started: float | None = None,
         ended: float | None = None,
         search_auth_counted: bool = False,
+        content_type: str = "",
     ) -> None:
         """Count and log one call; ``started`` and ``ended`` are on the awake clock (default: now)."""
 
@@ -1142,67 +1341,76 @@ class Gateway:
             self.calls += 1
             self.tokens += tokens_of(entry.get("usage"))
             self.metered += metered_tokens(entry.get("usage"))
-            if entry.get("degenerate_loop"):
-                self.degenerate_aborts += 1
-                self._degenerate_streak += 1
-            elif entry.get("status") == 200 and "error" not in entry:
-                self._degenerate_streak = 0
             is_search_call = SEARCH_PATH in str(entry.get("path") or "")
-            # an empty 200 is no answer: a provider coming back from an outage sent those, and sessions whose
-            # only "answers" were empty would otherwise count as having run
-            if entry.get("status") == 200 and "error" not in entry and ("reply" in entry or "response" in entry):
-                self.answered += 1
-                if is_search_call:
+            if is_search_call:
+                # Web search calls must never pollute main-model health/stall accounting
+                # (answered, failed, _outcomes, _stalled_spans, _queued_spans, last_failure).
+                if entry.get("status") == 200 and "error" not in entry and ("reply" in entry or "response" in entry):
                     self._search_http_200 += 1
-                self._outcomes.append((began, True))
-                queued = float(entry.get("queued_seconds") or 0.0)
-                if queued >= 0.5:
-                    q_stop = min(ended, began + queued) if (ended is not None and ended > began) else (began + queued)
-                    if q_stop > began:
-                        self._queued_spans.append((began, q_stop))
-            elif entry.get("queue_timeout"):
-                # Local limiter queue wait hit max_wait before deadline: retryable 429; count wait as queued_spans
-                # so compensation and _provider_starved account for it without falsely flipping ``failing``.
-                self.failed += 1
-                waited = float(entry.get("queued_seconds") or entry.get("seconds") or 0.0)
-                stop = ended if ended is not None else (began + waited)
-                if stop > began:
-                    self._queued_spans.append((began, stop))
-                detail = entry.get("error") or "local upstream queue busy"
-                self.last_failure = f"429: {str(detail).strip()[:400]}"
-            elif entry.get("aborted_in_queue"):
-                # Session ended while this call waited behind the upstream concurrency limiter: count the exact
-                # bounded wait it actually spent without flipping ``failing`` into the future.
-                self.failed += 1
-                waited = float(entry.get("queued_seconds") or entry.get("seconds") or 0.0)
-                stop = ended if ended is not None else (began + waited)
-                if stop > began:
-                    self._stalled_spans.append((began, stop))
-            elif entry.get("aborted_by_close"):
-                # Interrupted because the session itself closed/timed out: does not flip ``failing`` or extrapolate
-                # past session end, but time already spent queued, waiting without a first byte, or stalled silent
-                # before close still counts as bounded stall (35ac72847a97 lost 6 min of in-flight stall otherwise).
-                self.failed += 1
-                queued = float(entry.get("queued_seconds") or 0.0)
-                elapsed = float(entry.get("seconds") or 0.0)
-                stop = ended if ended is not None else (began + elapsed)
-                if "first_byte_seconds" not in entry and stop > began:
-                    self._stalled_spans.append((began, stop))
-                else:
-                    if queued > 0.0:
-                        q_end = min(stop, began + queued) if stop > began else began + queued
-                        self._stalled_spans.append((began, q_end))
-                    idle = float(entry.get("stream_idle_seconds") or 0.0)
-                    if idle >= 15.0 and stop > began:
-                        self._stalled_spans.append((max(began, stop - idle), stop))
-            else:
-                self.failed += 1
-                if not search_auth_counted and is_search_call and entry.get("status") in (401, 403):
+                elif not search_auth_counted and entry.get("status") in (401, 403):
                     self._search_auth_failed += 1
-                self._outcomes.append((began, False))
-                detail = entry.get("error") or entry.get("response") or ("an empty reply" if entry.get("status") == 200
-                                                                         else "")
-                self.last_failure = f"{entry.get('status') or 'no response'}: {str(detail).strip()[:400]}"
+            else:
+                valid_reply = _is_valid_model_reply(entry, content_type=content_type)
+                if entry.get("degenerate_loop"):
+                    self.degenerate_aborts += 1
+                    self._degenerate_streak += 1
+                elif valid_reply:
+                    self._degenerate_streak = 0
+                # an empty/invalid 200 is no answer: a provider coming back from an outage sent those, and sessions
+                # whose only "answers" were empty/keepalive/HTML/garbage would otherwise count as having run
+                if valid_reply:
+                    self.answered += 1
+                    self._outcomes.append((began, True))
+                    queued = float(entry.get("queued_seconds") or 0.0)
+                    if queued >= 0.5:
+                        q_stop = (min(ended, began + queued) if (ended is not None and ended > began)
+                                  else (began + queued))
+                        if q_stop > began:
+                            self._queued_spans.append((began, q_stop))
+                elif entry.get("queue_timeout"):
+                    # Local limiter queue wait hit max_wait before deadline: retryable 429; count wait as queued_spans
+                    # so compensation and _provider_starved account for it without falsely flipping ``failing``.
+                    self.failed += 1
+                    waited = float(entry.get("queued_seconds") or entry.get("seconds") or 0.0)
+                    stop = ended if ended is not None else (began + waited)
+                    if stop > began:
+                        self._queued_spans.append((began, stop))
+                    detail = entry.get("error") or "local upstream queue busy"
+                    self.last_failure = f"429: {str(detail).strip()[:400]}"
+                elif entry.get("aborted_in_queue"):
+                    # Session ended while this call waited behind the upstream concurrency limiter: count the exact
+                    # bounded wait it actually spent without flipping ``failing`` into the future.
+                    self.failed += 1
+                    waited = float(entry.get("queued_seconds") or entry.get("seconds") or 0.0)
+                    stop = ended if ended is not None else (began + waited)
+                    if stop > began:
+                        self._stalled_spans.append((began, stop))
+                elif entry.get("aborted_by_close"):
+                    # Interrupted because the session itself closed/timed out: does not flip ``failing`` or extrapolate
+                    # past session end, but time already spent queued, waiting without a first byte, or stalled silent
+                    # before close still counts as bounded stall (35ac72847a97 lost 6 min of in-flight stall otherwise).
+                    self.failed += 1
+                    queued = float(entry.get("queued_seconds") or 0.0)
+                    elapsed = float(entry.get("seconds") or 0.0)
+                    stop = ended if ended is not None else (began + elapsed)
+                    if "first_byte_seconds" not in entry and stop > began:
+                        self._stalled_spans.append((began, stop))
+                    else:
+                        if queued > 0.0:
+                            q_end = min(stop, began + queued) if stop > began else began + queued
+                            self._stalled_spans.append((began, q_end))
+                        idle = float(entry.get("stream_idle_seconds") or 0.0)
+                        if idle >= 15.0 and stop > began:
+                            self._stalled_spans.append((max(began, stop - idle), stop))
+                else:
+                    self.failed += 1
+                    self._outcomes.append((began, False))
+                    if entry.get("status") == 200 and "error" not in entry:
+                        snippet = str(entry.get("response") or "").strip()[:200]
+                        detail = f"empty/invalid 200 reply ({snippet})" if snippet else "empty/invalid 200 reply"
+                    else:
+                        detail = entry.get("error") or entry.get("response") or ""
+                    self.last_failure = f"{entry.get('status') or 'no response'}: {str(detail).strip()[:400]}"
             entry["seq"] = self.calls
             entry["tokens_total"] = self.tokens
             entry["metered_total"] = self.metered
@@ -1436,6 +1644,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     started=awake,
                     ended=clock.now(),
                     search_auth_counted=search_auth_counted,
+                    content_type=content_type,
                 )
             try:
                 connection, reused = gateway._pool.acquire(pool_key, lambda: gateway.connection(upstream))
@@ -1764,4 +1973,4 @@ __all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP",
            "SSE_KEEPALIVE_INTERVAL", "STALL_COMPENSATION_MAX_SECONDS", "STALL_COMPENSATION_SHARE",
            "STREAM_CALL_TIMEOUT", "STREAM_TIMEOUT", "UPSTREAM_MAX_INFLIGHT", "UPSTREAM_MIN_INFLIGHT",
            "UPSTREAM_TIMEOUT", "WRAP_UP_GRACE", "Gateway", "GatewayTimeouts", "_UpstreamLimiter",
-           "_parse_retry_after", "assemble", "metered_tokens", "tokens_of", "usage_of"]
+           "_is_valid_model_reply", "_parse_retry_after", "assemble", "metered_tokens", "tokens_of", "usage_of"]
