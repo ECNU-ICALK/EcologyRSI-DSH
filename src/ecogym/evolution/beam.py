@@ -18,6 +18,7 @@ candidate or episode growth across generations.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -30,23 +31,55 @@ ELITE_LAG_TOLERANCE = 0.02  # keep strong non-incumbent elites only within this 
 HORIZON_COMPLEMENT_MIN_WIN = 0.0015
 HORIZON_COMPLEMENT_MIN_LAG = -0.0015
 HORIZON_SIBLING_CROSSOVER_MIN_WIN = 0.0020
+_QUALIFIED_HORIZON_RE = re.compile(r"^[A-Za-z0-9_.-]+[:@]([1-9][0-9]*)$")
+
+
+def _normalize_horizon_key(key: Any) -> str | None:
+    """Return canonical horizon key for strictly positive ints or unit/domain-qualified horizon keys."""
+
+    if isinstance(key, bool):
+        return None
+    if isinstance(key, int):
+        return str(key) if key > 0 else None
+    if not isinstance(key, str):
+        return None
+    s = key.strip()
+    if not s:
+        return None
+    if s.isascii() and s.isdigit():
+        h = int(s)
+        return str(h) if h > 0 else None
+    if _QUALIFIED_HORIZON_RE.fullmatch(s):
+        return s
+    return None
+
+
+def _horizon_key_order(key: str) -> tuple[int, str, int, str]:
+    if key.isascii() and key.isdigit():
+        return (0, "", int(key), key)
+    m = _QUALIFIED_HORIZON_RE.fullmatch(key)
+    if m:
+        sep_idx = len(key) - len(m.group(1)) - 1
+        return (1, key[:sep_idx], int(m.group(1)), key)
+    return (2, key, 0, key)
 
 
 def _extract_horizon_deltas(source: Mapping[str, Any] | None) -> dict[str, float]:
-    """Extract finite per-horizon deltas keyed by horizon string from a decision or horizon map."""
+    """Extract finite per-horizon deltas keyed by positive integer or unit-qualified horizon string."""
 
     if not isinstance(source, Mapping):
         return {}
-    raw = source.get("horizons") if isinstance(source.get("horizons"), Mapping) else source
+    raw = source.get("horizons") if "horizons" in source else source
     if not isinstance(raw, Mapping):
         return {}
     out: dict[str, float] = {}
     for key, val in raw.items():
-        if key in ("tasks", "groups", "cells", "interval", "delta"):
+        norm_key = _normalize_horizon_key(key)
+        if norm_key is None:
             continue
         v = finite_float(val)
         if v is not None:
-            out[str(key)] = round(v, 6)
+            out[norm_key] = round(v, 6)
     return out
 
 
@@ -69,10 +102,13 @@ def _sorted_horizons(horizon_deltas: Mapping[str, Any] | None) -> list[tuple[str
         return []
     items: list[tuple[str, float]] = []
     for k, raw in horizon_deltas.items():
+        norm_key = _normalize_horizon_key(k)
+        if norm_key is None:
+            continue
         v = finite_float(raw)
         if v is not None:
-            items.append((str(k), float(v)))
-    items.sort(key=lambda kv: (0, int(kv[0])) if kv[0].isdigit() else (1, kv[0]))
+            items.append((norm_key, float(v)))
+    items.sort(key=lambda kv: _horizon_key_order(kv[0]))
     return items
 
 
@@ -229,8 +265,16 @@ def select_top_k_frontier(
 
     # When a new incumbent is adopted in this round, capture its per-horizon deltas against the old incumbent so
     # retained elites and sibling candidates can be re-anchored onto the new incumbent's horizon baseline.
+    adopted_in_round = any(str(cand.get("digest") or "") == incumbent_digest for cand in round_candidates)
+    incumbent_changed = bool(
+        incumbent_digest
+        and (
+            (prev_inc_digest and incumbent_digest != prev_inc_digest)
+            or (not prev_inc_digest and adopted_in_round)
+        )
+    )
     adopted_inc_h: dict[str, float] = {}
-    if incumbent_digest and incumbent_digest != prev_inc_digest:
+    if incumbent_changed:
         for cand in round_candidates:
             if str(cand.get("digest") or "") == incumbent_digest and isinstance(cand.get("decision"), Mapping):
                 adopted_inc_h = _extract_horizon_deltas(cand["decision"])
@@ -252,11 +296,14 @@ def select_top_k_frontier(
         if rel_delta is not None and round(rel_delta, 6) < -ELITE_LAG_TOLERANCE:
             continue
         prev_h = _extract_horizon_deltas(item.get("horizon_deltas"))
-        if adopted_inc_h:
-            if dig == prev_inc_digest:
-                reanchored_h = {h: round(-v, 6) for h, v in adopted_inc_h.items()}
+        if incumbent_changed:
+            if adopted_inc_h:
+                if dig == prev_inc_digest:
+                    reanchored_h = {h: round(-v, 6) for h, v in adopted_inc_h.items()}
+                else:
+                    reanchored_h = _reanchor_horizon_deltas(prev_h, adopted_inc_h) if prev_h else {}
             else:
-                reanchored_h = _reanchor_horizon_deltas(prev_h, adopted_inc_h) if prev_h else {}
+                reanchored_h = {}
         else:
             reanchored_h = prev_h
         retained = {
@@ -320,8 +367,8 @@ def select_top_k_frontier(
         if round(rel_delta, 6) < -ELITE_LAG_TOLERANCE:
             continue
         cand_h = _extract_horizon_deltas(decision)
-        if cand_h and adopted_inc_h:
-            cand_h = _reanchor_horizon_deltas(cand_h, adopted_inc_h)
+        if incumbent_changed:
+            cand_h = _reanchor_horizon_deltas(cand_h, adopted_inc_h) if (cand_h and adopted_inc_h) else {}
         entry: dict[str, Any] = {
             "digest": dig,
             "behavior": str(cand.get("behavior") or dig),

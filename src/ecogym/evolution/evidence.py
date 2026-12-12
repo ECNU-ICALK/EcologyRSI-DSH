@@ -257,6 +257,59 @@ def _cell_order(key: str) -> tuple[str, int]:
 
 
 REPLACEMENT_LINES = 12  # episodes whose submission replaced the template, listed worst first
+SCISSORS_MIN_TEMPLATE_GAIN = 0.005  # positive fixed-template gain threshold for template-vs-agent scissors warning
+SCISSORS_MAX_OVER_TEMPLATE_DROP = -0.015  # sharp episode_over_template_gain drop threshold for scissors warning
+
+
+def _sorted_horizon_items(horizons: Mapping[Any, Any] | None) -> list[tuple[str, float]]:
+    items: list[tuple[tuple[int, str, int], str, float]] = []
+    for k, v in (horizons or {}).items():
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not is_finite(v):
+            continue
+        s = str(k).strip()
+        if s.isdigit() and int(s) > 0:
+            items.append(((0, "", int(s)), s, float(v)))
+        else:
+            unit, sep, h_str = s.partition(":")
+            if sep and unit and h_str.isdigit() and int(h_str) > 0:
+                items.append(((1, unit, int(h_str)), s, float(v)))
+    items.sort(key=lambda item: item[0])
+    return [(label, val) for _, label, val in items]
+
+
+def _scissors_divergences(
+    comparison: Mapping[str, Any],
+) -> tuple[list[tuple[str, float, float | None, float | None]], bool]:
+    """Detect template-vs-agent scissors divergence on per-task rows (and candidate mean fallback)."""
+
+    affected: list[tuple[str, float, float | None, float | None]] = []
+    for task_id, trow in sorted((comparison.get("tasks") or {}).items()):
+        if not isinstance(trow, Mapping):
+            continue
+        t_gain = finite_float(trow.get("template_gain"))
+        e_gain = finite_float(trow.get("episode_gain"))
+        eot_gain = finite_float(trow.get("episode_over_template_gain"))
+        if t_gain is not None and t_gain > SCISSORS_MIN_TEMPLATE_GAIN and (
+            (e_gain is not None and e_gain < 0.0)
+            or (eot_gain is not None and eot_gain <= SCISSORS_MAX_OVER_TEMPLATE_DROP)
+        ):
+            affected.append((str(task_id), t_gain, e_gain, eot_gain))
+    affected.sort(
+        key=lambda row: (row[3] if row[3] is not None else 0.0, row[2] if row[2] is not None else 0.0, row[0])
+    )
+    mean = comparison.get("mean_on_matched_tasks") or {}
+    m_tpl = finite_float(mean.get("template_gain"))
+    m_ep = finite_float(mean.get("episode_gain"))
+    m_eot = finite_float(mean.get("episode_over_template_gain"))
+    mean_triggered = bool(
+        m_tpl is not None
+        and m_tpl > SCISSORS_MIN_TEMPLATE_GAIN
+        and (
+            (m_ep is not None and m_ep < 0.0)
+            or (m_eot is not None and m_eot <= SCISSORS_MAX_OVER_TEMPLATE_DROP)
+        )
+    )
+    return affected, mean_triggered
 
 
 def _attribution_rows(attribution: dict[str, Any], round_: dict[str, Any], records: dict[str, dict[str, Any]],
@@ -449,11 +502,70 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                              f"{_signed(mean['template_gain'], 4)}，相对各自模板的回合增益差 "
                              f"{_signed(mean['episode_over_template_gain'], 4)}。"
                              f"匹配任务 {comparison['matched_tasks']}/{comparison['expected_tasks']}。")
+                scissors_tasks, scissors_mean = _scissors_divergences(comparison)
+                if scissors_tasks:
+                    task_bits = "；".join(
+                        f"`{tid}`（模板 {_signed(tg, 4)} / 回合 {_signed(eg, 4)} / 回合−模板差 {_signed(eot, 4)}）"
+                        for tid, tg, eg, eot in scissors_tasks
+                    )
+                    lines.append(
+                        f"- **⚠ 剪刀差告警**（候选 {name}）：固定模板正向提升但智能体回合反向回撤或大幅抵消，"
+                        f"受影响任务：{task_bits}。"
+                    )
+                elif scissors_mean:
+                    lines.append(
+                        f"- **⚠ 剪刀差告警**（候选 {name}）：固定模板均值 {_signed(mean['template_gain'], 4)} 为正，"
+                        f"但回合分差 {_signed(mean['episode_gain'], 4)} / 相对模板增益差 "
+                        f"{_signed(mean['episode_over_template_gain'], 4)} 出现反向拖累。"
+                    )
             for name, arm in attribution.get("arms", {}).items():
                 drift = [task for task, row in arm["tasks"].items() if row["template"]["status"] == "drift"]
                 if drift:
                     lines.append(f"- {name} 的固定模板在 {', '.join(drift)} 产生不同预测，该处缺少稳定参考。")
             lines += _attribution_rows(attribution, round_, records, names)
+        if len(usable_measured) > 1:
+            recent_measured = usable_measured[-3:]
+            lines += [
+                "",
+                f"### 近 {len(recent_measured)} 代模板与回合归因摘要",
+                "",
+                "| 代 | 候选 | 模板分差 | 回合分差 | 相对模板增益差 | 匹配任务 | 剪刀差告警 |",
+                "|---:|---|---:|---:|---:|---:|---|",
+            ]
+            for m_round in recent_measured:
+                m_attr = m_round.get("template_attribution") or {}
+                m_gen = m_round.get("generation")
+                m_comps = m_attr.get("comparisons") or {}
+                if m_comps:
+                    for cname, comp in m_comps.items():
+                        cmean = comp.get("mean_on_matched_tasks") or {}
+                        sc_tasks, sc_mean = _scissors_divergences(comp)
+                        sc_flag = f"⚠ {len(sc_tasks)} 任务" if sc_tasks else ("⚠ 均值" if sc_mean else "否")
+                        lines.append(
+                            f"| g{m_gen} | `{cname}` | {_signed(cmean.get('template_gain'), 4)} | "
+                            f"{_signed(cmean.get('episode_gain'), 4)} | "
+                            f"{_signed(cmean.get('episode_over_template_gain'), 4)} | "
+                            f"{comp.get('matched_tasks', 0)}/{comp.get('expected_tasks', 0)} | {sc_flag} |"
+                        )
+                else:
+                    inc_tasks = ((m_attr.get("arms") or {}).get("incumbent") or {}).get("tasks") or {}
+                    tpl_vals = [
+                        float((row.get("template") or {}).get("score"))
+                        for row in inc_tasks.values()
+                        if isinstance(row, Mapping)
+                        and (row.get("template") or {}).get("status") == "ok"
+                        and finite_float((row.get("template") or {}).get("score")) is not None
+                    ]
+                    eot_vals = [
+                        float(row["episode_over_template"])
+                        for row in inc_tasks.values()
+                        if isinstance(row, Mapping) and finite_float(row.get("episode_over_template")) is not None
+                    ]
+                    lines.append(
+                        f"| g{m_gen} | 在任基线 | 模板均分 {_signed(_mean(tpl_vals), 4)} | – | "
+                        f"回合−模板 {_signed(_mean(eot_vals), 4)} | "
+                        f"{m_attr.get('matched_arm_tasks', 0)}/{m_attr.get('expected_arm_tasks', 0)} | 否 |"
+                    )
     inc_cell_map = cells.get(incumbent) or fast_cells.get(incumbent)
     if inc_cell_map:
         cell_title = (
@@ -499,10 +611,7 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                                 for item in decision.get("tasks") or ())
             low, high = decision.get("interval") or (None, None)
             horizons = decision.get("horizons") or {}
-            ordered_h = sorted(
-                ((int(k), float(v)) for k, v in horizons.items() if str(k).isdigit() and isinstance(v, (int, float))),
-                key=lambda kv: kv[0],
-            )
+            ordered_h = _sorted_horizon_items(horizons)
             per_horizon = "；各时距：" + "，".join(f"h={h} {_signed(val)}" for h, val in ordered_h) if ordered_h else ""
             groups = decision.get("groups") or {}
             per_group = ""
@@ -632,14 +741,7 @@ def archive(view: dict[str, Any], archived: Mapping[str, Any] | None = None) -> 
                              f"{decision['reason']}；各任务 {per_task}"
                              f"（{better}/{len(decision['tasks'])} 个任务好于当时的在任版本）")
                 horizons = decision.get("horizons") or {}
-                ordered_h = sorted(
-                    (
-                        (int(k), float(v))
-                        for k, v in horizons.items()
-                        if str(k).isdigit() and isinstance(v, (int, float))
-                    ),
-                    key=lambda kv: kv[0],
-                )
+                ordered_h = _sorted_horizon_items(horizons)
                 if ordered_h:
                     h_text = "，".join(f"h={h} {_signed(val)}" for h, val in ordered_h)
                     lines.append(f"- 分时距平均变化：{h_text}")
@@ -1517,7 +1619,11 @@ def _split_demoted_static_warnings(
             dec = cand.get("decision")
             if not isinstance(dec, Mapping) or not dec:
                 continue
-            if cand.get("status") == "adopted" or dec.get("adopted"):
+            passed_gate = bool(cand.get("passed_gate") or dec.get("adopted") or cand.get("status") == "passed")
+            adopted = cand.get("status") == "adopted" or (
+                bool(round_.get("finished")) and bool(cand.get("name")) and round_.get("adopted") == cand.get("name")
+            )
+            if adopted or passed_gate:
                 continue
             summary = str(cand.get("summary") or "").strip()
             if summary:

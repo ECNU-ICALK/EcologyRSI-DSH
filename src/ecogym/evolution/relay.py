@@ -170,6 +170,12 @@ def _hodges_lehmann(deltas: Sequence[float]) -> float | None:
     return 0.5 * (walsh[mid - 1] + walsh[mid])
 
 
+def _min_paired_tasks(total_tasks: int) -> int:
+    """Minimum paired tasks required in a relay stage (strict majority of stage tasks)."""
+
+    return (int(total_tasks) // 2) + 1 if int(total_tasks) > 0 else 1
+
+
 def _relay_beats_incumbent(
     *,
     paired: int,
@@ -177,17 +183,20 @@ def _relay_beats_incumbent(
     mean_delta: float | None,
     hl_delta: float | None,
     robust_delta: float | None,
+    total_tasks: int = 0,
 ) -> bool:
     """Whether a relay screening candidate shows credible net improvement over incumbent.
 
-    Blocks three observed failure modes from hijacking relay leadership and wasting final-gate episodes:
-    1) A single-task outlier pulling ``mean_delta > 0`` while the Hodges-Lehmann median ``hl_delta <= 0``.
-    2) Exact 50%-split noise on >= 4 tasks (e.g. 2/4 wins with ``+0.001`` mean and negative ``robust_delta``).
-    3) Sub-threshold tail-crashing candidates on >= 4 tasks (e.g. 3/4 with ``mean_delta < 0.005`` AND a single-task
+    Blocks four observed failure modes from hijacking relay leadership and wasting final-gate episodes:
+    1) Sparse partial coverage (e.g. 1/4 or 2/4 paired tasks due to failed/missing episodes) claiming a win.
+    2) A single-task outlier pulling ``mean_delta > 0`` while the Hodges-Lehmann median ``hl_delta <= 0``.
+    3) Exact 50%-split noise on >= 4 tasks (e.g. 2/4 wins with ``+0.001`` mean and negative ``robust_delta``).
+    4) Sub-threshold tail-crashing candidates on >= 4 tasks (e.g. 3/4 with ``mean_delta < 0.005`` AND a single-task
        regression deep enough to drive ``robust_delta <= 0`` — such as ``g1r1b``'s ``+0.0046`` mean / ``-0.0411`` dip).
     """
 
-    if paired <= 0 or mean_delta is None or mean_delta <= 0.0 or better < paired / 2.0:
+    min_paired = _min_paired_tasks(total_tasks) if total_tasks > 0 else 1
+    if paired < min_paired or mean_delta is None or mean_delta <= 0.0 or better < paired / 2.0:
         return False
     if hl_delta is not None and hl_delta <= 0.0:
         return False
@@ -287,6 +296,7 @@ def rank_stage_candidates(
             mean_delta=mean_delta,
             hl_delta=hl_delta,
             robust_delta=robust_delta,
+            total_tasks=len(task_ids),
         )
         ranked.append({
             "name": name,
@@ -309,18 +319,24 @@ def rank_stage_candidates(
             "task_deltas": task_deltas,
         })
 
-    ranked.sort(
-        key=lambda row: (
-            row["paired"] > 0,
-            row["beats_incumbent"],
+    def _rank_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
+        paired = int(row["paired"])
+        total = int(row["total_tasks"])
+        has_min = paired >= _min_paired_tasks(total) if total > 0 else paired > 0
+        full_cov = total > 0 and paired >= total
+        return (
+            paired > 0,
+            bool(row["beats_incumbent"]),
+            has_min,
+            full_cov,
             row["robust_delta"] if row["robust_delta"] is not None else -math.inf,
             row["mean_delta"] if row["mean_delta"] is not None else -math.inf,
             row["win_rate"],
             row["min_delta"] if row["min_delta"] is not None else -math.inf,
             row["mean_score"] if row["mean_score"] is not None else -math.inf,
-        ),
-        reverse=True,
-    )
+        )
+
+    ranked.sort(key=_rank_key, reverse=True)
     return ranked
 
 
@@ -341,11 +357,13 @@ def _relay_stepping_stone(row: Mapping[str, Any]) -> bool:
     if not row.get("digest"):
         return False
     paired = int(row.get("paired") or 0)
+    total_tasks = int(row.get("total_tasks") or 0)
     better = int(row.get("better") or 0)
     mean_d = finite_float(row.get("mean_delta"))
     hl_d = finite_float(row.get("hl_delta"))
     min_d = finite_float(row.get("min_delta"))
-    if paired < 2 or better < paired / 2.0:
+    min_paired = max(2, _min_paired_tasks(total_tasks)) if total_tasks > 0 else 2
+    if paired < min_paired or better < paired / 2.0:
         return False
     if mean_d is None or mean_d < RELAY_SPLIT_MIN_DELTA:
         return False
@@ -386,7 +404,7 @@ def pick_stage_elites(
         if key in seen:
             continue
         seen.add(key)
-        chosen.append({
+        winner_entry: dict[str, Any] = {
             "advanced": True,
             "role": "stage_winner",
             "name": row["name"],
@@ -397,7 +415,10 @@ def pick_stage_elites(
             "better": row.get("better", 0),
             "paired": row.get("paired", 0),
             "total_tasks": row.get("total_tasks", 0),
-        })
+        }
+        if isinstance(row.get("horizon_deltas"), Mapping) and row["horizon_deltas"]:
+            winner_entry["horizon_deltas"] = dict(row["horizon_deltas"])
+        chosen.append(winner_entry)
         if len(chosen) >= limit:
             break
     if not chosen and allow_stepping_stone:
@@ -414,7 +435,7 @@ def pick_stage_elites(
             )
             key = str(best_ss.get("behavior") or best_ss["digest"])
             seen.add(key)
-            chosen.append({
+            ss_entry: dict[str, Any] = {
                 "advanced": True,
                 "stepping_stone": True,
                 "role": "stepping_stone",
@@ -426,7 +447,10 @@ def pick_stage_elites(
                 "better": best_ss.get("better", 0),
                 "paired": best_ss.get("paired", 0),
                 "total_tasks": best_ss.get("total_tasks", 0),
-            })
+            }
+            if isinstance(best_ss.get("horizon_deltas"), Mapping) and best_ss["horizon_deltas"]:
+                ss_entry["horizon_deltas"] = dict(best_ss["horizon_deltas"])
+            chosen.append(ss_entry)
     if len(chosen) >= limit:
         return chosen
     top = ranked[0] if (ranked and not chosen) else None
@@ -471,6 +495,16 @@ def pick_stage_elites(
             entry["score"] = round(float(item["score"]), 6)
         if finite_float(item.get("parent_gain")) is not None:
             entry["parent_gain"] = round(float(item["parent_gain"]), 6)
+        src_h = (
+            own_row.get("horizon_deltas")
+            if isinstance(own_row, Mapping)
+            and isinstance(own_row.get("horizon_deltas"), Mapping)
+            and own_row["horizon_deltas"]
+            else None
+        )
+        raw_h = src_h if src_h else item.get("horizon_deltas")
+        if isinstance(raw_h, Mapping) and raw_h:
+            entry["horizon_deltas"] = dict(raw_h)
         chosen.append(entry)
         if len(chosen) >= limit:
             break

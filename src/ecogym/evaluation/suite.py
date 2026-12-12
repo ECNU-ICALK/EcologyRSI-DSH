@@ -110,7 +110,7 @@ class SuiteDecision:
     interval_target: str = "mean_task_gain"
     scope: str = "observed_task_suite"
     groups: dict[str, dict[str, float | int]] = field(default_factory=dict)
-    horizons: dict[int, float] = field(default_factory=dict)
+    horizons: dict[int | str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -220,6 +220,13 @@ def _cells(evaluations: Sequence[Evaluation]) -> dict[str, float]:
     return {key: float(np.mean([row[key] for row in rows])) for key in rows[0]}
 
 
+def _pair_step_unit(pair: TaskPair) -> str:
+    stage = pair.candidate[0].stage
+    origins = getattr(stage, "origins", None)
+    frame = getattr(origins, "_frame", None)
+    return str(getattr(frame, "step", "") or "").strip()
+
+
 def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                   confidence: float | None = None, deterministic: bool = False) -> SuiteDecision:
     """``deterministic``: each version is one fixed program judged once per task (a template comparison without
@@ -248,6 +255,8 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     cell_gains: dict[str, list[float]] = {}
     group_gains: dict[str, list[float]] = {}
     horizon_gains: dict[int, list[float]] = {}
+    unit_horizon_gains: dict[tuple[str, int], list[float]] = {}
+    step_units: set[str] = set()
     for pair in pairs:
         _check(pair)
         blocks = pair.candidate[0].sums().blocks
@@ -277,14 +286,19 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                                     (len(pair.candidate), len(pair.incumbent)), passed, reason))
         before, after = _cells(pair.incumbent), _cells(pair.candidate)
         stage = pair.candidate[0].stage
+        unit = _pair_step_unit(pair)
+        if unit:
+            step_units.add(unit)
+        unit_key = unit or "step"
         by_horizon: dict[int, list[tuple[float, float]]] = {}
         for cell, weight in zip(stage.cells, stage.weights, strict=True):
             gain = after[cell.key] - before[cell.key]
             cell_gains.setdefault(cell.key, []).append(gain)
             by_horizon.setdefault(cell.horizon, []).append((gain, float(weight)))
         for horizon, values in by_horizon.items():
-            horizon_gains.setdefault(horizon, []).append(
-                sum(gain * weight for gain, weight in values) / sum(weight for _, weight in values))
+            h_gain = sum(gain * weight for gain, weight in values) / sum(weight for _, weight in values)
+            horizon_gains.setdefault(horizon, []).append(h_gain)
+            unit_horizon_gains.setdefault((unit_key, horizon), []).append(h_gain)
     gains = np.array([verdict.delta for verdict in verdicts])
     delta = float(gains.mean())
     if basis == "tasks_t":
@@ -297,9 +311,25 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         overall = np.sort(np.stack(draws)[picks, columns].mean(axis=1))
         interval = (percentile(overall, tail), percentile(overall, 1.0 - tail))
     failed = [verdict.task for verdict in verdicts if not verdict.passed]
-    horizons = {horizon: float(np.mean(values)) for horizon, values in sorted(horizon_gains.items())}
-    degraded = [str(horizon) for horizon, cap in gates.max_horizon_loss
-                if horizon not in horizons or horizons[horizon] < -cap]
+    multi_unit = len(step_units) > 1
+    if multi_unit:
+        horizons: dict[int | str, float] = {
+            f"{unit}:{horizon}": float(np.mean(values))
+            for (unit, horizon), values in sorted(unit_horizon_gains.items())
+        }
+        degraded = []
+        for horizon, cap in gates.max_horizon_loss:
+            matching = [
+                float(np.mean(values))
+                for (_unit, h), values in unit_horizon_gains.items()
+                if h == horizon
+            ]
+            if not matching or any(val < -cap for val in matching):
+                degraded.append(str(horizon))
+    else:
+        horizons = {horizon: float(np.mean(values)) for horizon, values in sorted(horizon_gains.items())}
+        degraded = [str(horizon) for horizon, cap in gates.max_horizon_loss
+                    if horizon not in horizons or horizons[horizon] < -cap]
     if not (math.isfinite(delta) and math.isfinite(interval[0]) and math.isfinite(interval[1])):
         adopted, reason = False, "nonfinite_score"
     elif delta <= gates.min_delta:

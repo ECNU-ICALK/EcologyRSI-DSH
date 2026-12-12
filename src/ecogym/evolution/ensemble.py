@@ -316,7 +316,9 @@ def version_diversity(
                     r_final_cands.add(c_dig)
                     r_cands.add(c_dig)
                     if cand.get("status") == "adopted" or (
-                        isinstance(cand.get("decision"), Mapping) and cand["decision"].get("adopted")
+                        bool(round_.get("finished"))
+                        and bool(cand.get("name"))
+                        and round_.get("adopted") == cand.get("name")
                     ):
                         r_adopted.add(c_dig)
         if not r_inc and len(cand_parents) == 1:

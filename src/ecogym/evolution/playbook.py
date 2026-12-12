@@ -127,21 +127,31 @@ def _dedup_refs(raw_refs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return deduped
 
 
-def _ref_stats(refs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _ref_stats(
+    refs: Sequence[Mapping[str, Any]],
+    *,
+    records_by_key: Mapping[tuple[int, str], Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Single canonical evidence-reference counter shared by ADD, MERGE, and REFUTE transitions."""
 
     pos = neg = illusions = noops = noise = tradeoffs = 0
+    pos_gens: set[int] = set()
     severe_reg = False
     for r in refs:
         verdict = str(r.get("verdict") or "")
+        gen = int(r.get("gen") or 0)
+        cand = str(r.get("cand") or "")
         if verdict in _POSITIVE_VERDICTS:
             pos += 1
+            pos_gens.add(gen)
         elif verdict in _NEGATIVE_VERDICTS:
             neg += 1
             if verdict == VERDICT_LOCAL_TO_HIDDEN_ILLUSION:
                 illusions += 1
             if float(r.get("delta") or 0.0) <= -0.005:
-                severe_reg = True
+                rec = records_by_key.get((gen, cand)) if records_by_key else None
+                if rec is None or (not rec.get("confounded") and not rec.get("local_baseline_mismatch")):
+                    severe_reg = True
         elif verdict == VERDICT_INEFFECTIVE_NOOP:
             noops += 1
         elif verdict == VERDICT_INCONCLUSIVE_NOISE:
@@ -154,6 +164,7 @@ def _ref_stats(refs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     )
     return {
         "pos": pos,
+        "pos_gens": len(pos_gens),
         "neg": neg,
         "illusions": illusions,
         "noops": noops,
@@ -185,7 +196,8 @@ def _synthesize_deterministic_entries(
         helpful = harmful = neutral = l2h_hits = l2h_total = illusions = noops = tradeoffs = pos_tradeoffs = 0
         adopted_on_trunk = False
         adopted_gens: list[int] = []
-        h_effects: dict[int, list[float]] = {}
+        supporting_gens: set[int] = set()
+        h_effects: dict[int | str, list[float]] = {}
         g_effects: dict[str, list[float]] = {}
         refs: list[dict[str, Any]] = []
         recent_outcomes: list[str] = []
@@ -201,6 +213,7 @@ def _synthesize_deterministic_entries(
                     l2h_hits += 1
             if verdict in _POSITIVE_VERDICTS:
                 helpful += 1
+                supporting_gens.add(gen)
                 recent_outcomes.append("pos")
             elif verdict in _NEGATIVE_VERDICTS:
                 harmful += 1
@@ -225,7 +238,9 @@ def _synthesize_deterministic_entries(
                 adopted_gens.append(gen)
 
             for h, hv in (rec.get("horizons") or {}).items():
-                h_effects.setdefault(int(h), []).append(float(hv))
+                is_int_h = (isinstance(h, int) and not isinstance(h, bool)) or str(h).isdigit()
+                hk: int | str = int(h) if is_int_h else str(h)
+                h_effects.setdefault(hk, []).append(float(hv))
             for g, gv in (rec.get("groups") or {}).items():
                 g_effects.setdefault(str(g), []).append(float(gv))
             refs.append({
@@ -271,7 +286,8 @@ def _synthesize_deterministic_entries(
 
         severe_unconfounded = any(
             float(r.get("hidden_delta") or 0.0) <= -0.005
-            and not (r.get("confounded") and r.get("local_baseline_mismatch"))
+            and not r.get("confounded")
+            and not r.get("local_baseline_mismatch")
             for r in recs
             if r.get("verdict") in _NEGATIVE_VERDICTS
         )
@@ -316,11 +332,11 @@ def _synthesize_deterministic_entries(
             category = "dead_end"
             condition = f"累计负向/空改 {harmful + noops} 次、零正向兑现"
             guidance = "已证伪或无效方向；如确需重探，必须在提案 falsification 中写明打破了哪条旧边界条件。"
-        elif helpful >= 2 and harmful == 0:
+        elif helpful >= 2 and len(supporting_gens) >= 2 and harmful == 0:
             status = "confirmed"
             category = "harness_ops" if mech_id == "harness_workflow_prose" else "confirmed_mechanism"
             condition = (
-                f"多次隐藏期独立同向兑现（{helpful} 正 / 0 负"
+                f"多代隐藏期独立同向兑现（{helpful} 正 / {len(supporting_gens)} 代 / 0 负"
                 + ("；主干已含初版，且有更新正向微步待叠加" if adopted_on_trunk else "")
                 + "）"
             )
@@ -328,7 +344,11 @@ def _synthesize_deterministic_entries(
         elif helpful >= 1 and harmful == 0:
             status = "provisional"
             category = "harness_ops" if mech_id == "harness_workflow_prose" else "confirmed_mechanism"
-            condition = "单次隐藏期正向兑现（待独立二次确认或与正交踏脚石叠加）"
+            condition = (
+                "同代多候选隐藏期正向兑现（待跨代独立二次确认或与正交踏脚石叠加）"
+                if helpful >= 2
+                else "单次隐藏期正向兑现（待独立二次确认或与正交踏脚石叠加）"
+            )
             guidance = "可作为踏脚石组合候选，优先与作用在不同时距/维度的正增益机制叠加。"
         else:
             status = "provisional"
@@ -527,14 +547,18 @@ def apply_playbook_deltas(
             if isinstance(r, Mapping):
                 seen_map.setdefault((int(r.get("gen") or 0), str(r.get("cand") or "")), dict(r))
         seen_refs_by_id[eid0] = seen_map
-    adopted_ref_keys: set[tuple[int, str]] = {
-        (
-            int(r.get("generation") or 0),
-            str(r.get("label") or f"g{int(r.get('generation') or 0)}{r.get('name') or ''}"),
-        )
-        for r in attribution_records
-        if isinstance(r, Mapping) and r.get("adopted")
-    }
+    records_by_key: dict[tuple[int, str], Mapping[str, Any]] = {}
+    adopted_ref_keys: set[tuple[int, str]] = set()
+    for r in attribution_records:
+        if not isinstance(r, Mapping):
+            continue
+        rgen = int(r.get("generation") or 0)
+        rlbl = str(r.get("label") or f"g{rgen}{r.get('name') or ''}")
+        records_by_key[(rgen, rlbl)] = r
+        if r.get("name"):
+            records_by_key[(rgen, str(r["name"]))] = r
+        if r.get("adopted"):
+            adopted_ref_keys.add((rgen, rlbl))
     rejected_total = 0
 
     def _make_entry(
@@ -552,7 +576,7 @@ def apply_playbook_deltas(
         if not tags and mech_id:
             tags = [mech_id]
         dims = list(dict.fromkeys(mech_to_dim.get(t, "residual_dynamics") for t in tags)) or ["residual_dynamics"]
-        rs = _ref_stats(refs_clean)
+        rs = _ref_stats(refs_clean, records_by_key=records_by_key)
         has_adopted_ref = any(
             (int(r.get("gen") or 0), str(r.get("cand") or "")) in adopted_ref_keys for r in refs_clean
         )
@@ -562,7 +586,7 @@ def apply_playbook_deltas(
             elif rs["pos"] > 0:
                 cat = "regime_boundary"
         if st == "confirmed":
-            if rs["pos"] < 2 or rs["neg"] > 0:
+            if rs["pos"] < 2 or rs["pos_gens"] < 2 or rs["neg"] > 0:
                 st = "provisional"
         elif st == "refuted":
             if not (
@@ -695,7 +719,7 @@ def apply_playbook_deltas(
                     tgt["last_updated_gen"] = max(
                         int(tgt.get("last_updated_gen") or 0), int(entry.get("last_updated_gen") or 0), gen
                     )
-                    ms = _ref_stats(list(tgt_seen.values()))
+                    ms = _ref_stats(list(tgt_seen.values()), records_by_key=records_by_key)
                     m_help = int(tgt.get("helpful_count") or 0)
                     m_harm = int(tgt.get("harmful_count") or 0)
                     m_neu = int(tgt.get("neutral_count") or 0)
@@ -726,7 +750,7 @@ def apply_playbook_deltas(
                         tgt["status"] = "refuted"
                         if tgt.get("category") != "overfit_trap":
                             tgt["category"] = "dead_end"
-                    elif m_help >= 2 and m_harm == 0 and tgt.get("status") in (
+                    elif m_help >= 2 and ms["pos_gens"] >= 2 and m_harm == 0 and tgt.get("status") in (
                         "provisional", "inherited_provisional", "confirmed"
                     ):
                         tgt["status"] = "confirmed"
@@ -757,8 +781,8 @@ def apply_playbook_deltas(
                 new_refs.append(rec_copy)
             if new_refs:
                 entry["evidence_refs"] = (existing_refs + new_refs)[-8:]
-            all_rs = _ref_stats(list(entry_seen.values()))
-            new_rs = _ref_stats(new_refs)
+            all_rs = _ref_stats(list(entry_seen.values()), records_by_key=records_by_key)
+            new_rs = _ref_stats(new_refs, records_by_key=records_by_key)
 
             def _record_non_positive(target: dict[str, Any] = entry, stats: dict[str, Any] = new_rs) -> None:
                 if stats["neg"]:
@@ -775,7 +799,7 @@ def apply_playbook_deltas(
                 harm_cnt = int(entry.get("harmful_count") or 0)
                 if harm_cnt > 0 and help_cnt >= 1 and new_refs:
                     entry["status"], entry["category"] = "contested", "regime_boundary"
-                elif harm_cnt == 0 and help_cnt >= 2 and (
+                elif harm_cnt == 0 and help_cnt >= 2 and all_rs["pos_gens"] >= 2 and (
                     entry.get("status") in ("provisional", "inherited_provisional")
                     or (
                         entry.get("status") == "absorbed_in_incumbent"

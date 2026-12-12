@@ -719,6 +719,7 @@ def extract_change_profile(
     proposal: str = "",
     hypothesis: HypothesisSpec | Mapping[str, Any] | None = None,
     added_lines: Iterable[str] | None = None,
+    screened_variants: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Classify a candidate or screened variant into canonical mechanism tags, symbols, and 7 dimensions."""
 
@@ -815,7 +816,13 @@ def extract_change_profile(
         dims.append("harness_workflow")
 
     template_tags = [t for t in tags if t != "harness_workflow_prose"]
-    confounded = len(template_tags) >= 2 and len(spec.ablation_variants) < 2
+    executed_screens = {str(v).strip() for v in (screened_variants or ()) if str(v).strip()}
+    verified_ablations = [
+        v
+        for v in dict.fromkeys(str(x).strip() for x in spec.ablation_variants if str(x).strip())
+        if v in executed_screens
+    ]
+    confounded = len(template_tags) >= 2 and len(verified_ablations) < 2
     return {
         "mechanism_tags": tags,
         "edit_scopes": scopes,
@@ -838,14 +845,33 @@ def _infer_task_group(task_id: str, task_groups: Mapping[str, str] | None = None
     return base
 
 
-def _extract_horizons_from_decision(decision: Mapping[str, Any]) -> dict[int, float]:
-    horizons: dict[int, float] = {}
+def _horizon_sort_key(key: int | str) -> tuple[int, str, int, str]:
+    if isinstance(key, int) and not isinstance(key, bool):
+        return (0, "", key, str(key))
+    s = str(key).strip()
+    if s.isdigit():
+        return (0, "", int(s), s)
+    unit, sep, h_str = s.partition(":")
+    if sep and h_str.isdigit():
+        return (1, unit, int(h_str), s)
+    return (2, s, 0, s)
+
+
+def _extract_horizons_from_decision(decision: Mapping[str, Any]) -> dict[int | str, float]:
+    horizons: dict[int | str, float] = {}
     raw_h = decision.get("horizons")
     if isinstance(raw_h, Mapping):
         for k, v in raw_h.items():
             fv = finite_float(v)
-            if str(k).isdigit() and fv is not None:
-                horizons[int(k)] = fv
+            if fv is None:
+                continue
+            s = str(k).strip()
+            if s.isdigit() and int(s) > 0:
+                horizons[int(s)] = fv
+            else:
+                unit, sep, h_str = s.partition(":")
+                if sep and unit and h_str.isdigit() and int(h_str) > 0:
+                    horizons[s] = fv
     if horizons:
         return horizons
     buckets: dict[int, list[float]] = {}
@@ -945,7 +971,11 @@ def candidate_judge_timeout_info(
     decision = candidate.get("decision")
     if not isinstance(decision, Mapping):
         return False, 0, 0
-    if bool(decision.get("adopted")) or candidate.get("status") == "adopted":
+    passed_gate = bool(decision.get("adopted")) or candidate.get("status") == "passed"
+    adopted = candidate.get("status") == "adopted" or (
+        bool(round_.get("finished")) and bool(name) and round_.get("adopted") == name
+    )
+    if passed_gate or adopted:
         return False, 0, 0
 
     def _match_eps(ep_list: Sequence[Any]) -> list[Mapping[str, Any]]:
@@ -1000,12 +1030,13 @@ def candidate_judge_timeout_info(
 def _classify_verdict(
     *,
     adopted: bool,
+    passed_gate: bool = False,
     status: str,
     hidden_delta: float,
     win_share: float,
     task_deltas: Sequence[float],
     credible_veto: bool,
-    horizons: Mapping[int, float],
+    horizons: Mapping[int | str, float],
     groups: Mapping[str, float],
     local_uq_delta: float | None,
     err_corr: float | None,
@@ -1019,9 +1050,9 @@ def _classify_verdict(
     """Deterministic 6-state confirmation verdict (+ inconclusive noise) and concrete evidence flags."""
 
     flags: list[str] = []
-    if adopted or (status == "passed" and hidden_delta > 0.0):
+    if adopted or ((passed_gate or status == "passed") and hidden_delta > 0.0):
         if horizons and min(horizons.values()) <= -0.003:
-            flags.append("采纳但伴随单时距轻微回撤")
+            flags.append("采纳但伴随单时距轻微回撤" if adopted else "过门但伴随单时距轻微回撤")
         return VERDICT_CONFIRMED_WIN, flags
 
     if timeout_contaminated:
@@ -1125,7 +1156,7 @@ def _check_expectations(
     spec: HypothesisSpec,
     *,
     hidden_delta: float,
-    horizons: Mapping[int, float],
+    horizons: Mapping[int | str, float],
     groups: Mapping[str, float],
     local_uq_delta: float | None,
 ) -> dict[str, Any]:
@@ -1152,6 +1183,9 @@ def _check_expectations(
         if key in ("overall", "total", "mean"):
             actual = hidden_delta
             label = "overall"
+        elif key in horizons:
+            actual = horizons[key]
+            label = f"h={key}"
         else:
             digits = key.strip().lower()
             for pref in ("horizon=", "horizon_", "horizon", "h=", "h_", "h"):
@@ -1232,6 +1266,9 @@ def _match_screen_for_candidate(
         if cand_td and var_td and var_td != cand_td:
             # Provably different templates: never fall back to name/symbol heuristic cross-matching
             continue
+        if cand_td and not var_td:
+            # Candidate has a known template_digest: never fall back to heuristic name/symbol matching
+            continue
         score = 0.0
         v_name = str(var.get("name") or "")
         if v_name == candidate_name or v_name.endswith(f"_{candidate_name}"):
@@ -1276,6 +1313,18 @@ def build_attribution_records(
         if gen <= 0 or round_.get("finished") is False:
             continue
         round_inc = str(round_.get("incumbent") or "")
+        gen_screened_variants: set[str] = {
+            str(var.get("name") or "").strip()
+            for batch in screens
+            if isinstance(batch, Mapping) and int(batch.get("generation") or 0) == gen
+            for var in (batch.get("variants") or ())
+            if isinstance(var, Mapping) and var.get("status") == "ok" and str(var.get("name") or "").strip()
+        }
+        for batch in round_.get("screens") or ():
+            if isinstance(batch, Mapping) and int(batch.get("generation") or gen) == gen:
+                for var in batch.get("variants") or ():
+                    if isinstance(var, Mapping) and var.get("status") == "ok" and str(var.get("name") or "").strip():
+                        gen_screened_variants.add(str(var["name"]).strip())
         for cand in round_.get("candidates") or ():
             decision = cand.get("decision")
             if not isinstance(decision, Mapping):
@@ -1289,6 +1338,14 @@ def build_attribution_records(
 
             name = str(cand.get("name") or "")
             label = f"g{gen}{name}"
+            relay_origin = cand.get("relay_origin") if isinstance(cand.get("relay_origin"), Mapping) else {}
+            origin_label = str(
+                cand.get("origin_label")
+                or relay_origin.get("label")
+                or relay_origin.get("name")
+                or cand.get("label")
+                or label
+            ).strip()
             digest_id = str(cand.get("digest") or "")
             base_obj = cand.get("base") if isinstance(cand.get("base"), Mapping) else {}
             beam_parent_dig = str(cand.get("beam_parent") or "")
@@ -1319,7 +1376,13 @@ def build_attribution_records(
                 falsification=str(hyp_raw.get("falsification") or ""),
                 ablation_variants=tuple(str(x) for x in (hyp_raw.get("ablation_variants") or ())),
             )
-            profile = extract_change_profile(changes, summary=summary, proposal=proposal, hypothesis=spec)
+            profile = extract_change_profile(
+                changes,
+                summary=summary,
+                proposal=proposal,
+                hypothesis=spec,
+                screened_variants=gen_screened_variants,
+            )
 
             tasks_list = decision.get("tasks") or ()
             task_deltas = [
@@ -1337,7 +1400,7 @@ def build_attribution_records(
             horizons = _extract_horizons_from_decision(decision)
             groups = _extract_groups_from_decision(decision, task_groups=task_groups)
             smoke_m = _extract_local_smoke_metrics(cand.get("smoke"))
-            cand_tpl_digest = str(smoke_m.get("template_digest") or "")
+            cand_tpl_digest = str(cand.get("template_digest") or smoke_m.get("template_digest") or "").strip()[:16]
             matched_screen = (
                 _match_screen_for_candidate(
                     screens,
@@ -1349,6 +1412,11 @@ def build_attribution_records(
                 )
                 if profile["is_template_change"] and not profile["is_prose_only"]
                 else None
+            )
+            screen_unmatched = bool(
+                profile["is_template_change"]
+                and not profile["is_prose_only"]
+                and (matched_screen is None or str(matched_screen.get("scope") or "") != "full")
             )
             local_uq = finite_float(smoke_m.get("local_uq_delta"))
             if local_uq is None and matched_screen is not None:
@@ -1394,7 +1462,10 @@ def build_attribution_records(
             if err_corr is None and matched_screen is not None:
                 err_corr = finite_float(matched_screen.get("err_corr"))
 
-            adopted = bool(decision.get("adopted")) or cand.get("status") == "adopted"
+            passed_gate = bool(decision.get("adopted"))
+            adopted = (cand.get("status") == "adopted") or (
+                bool(round_.get("finished")) and bool(name) and round_.get("adopted") == name
+            )
             # Check whether this candidate stacked on a previously verified micro-step/win archive base
             prior_verified_bases = {
                 str(r.get("digest") or "")
@@ -1414,6 +1485,7 @@ def build_attribution_records(
             else:
                 verdict, verdict_flags = _classify_verdict(
                     adopted=adopted,
+                    passed_gate=passed_gate,
                     status=str(cand.get("status") or ""),
                     hidden_delta=hidden_delta,
                     win_share=win_share,
@@ -1442,6 +1514,7 @@ def build_attribution_records(
                 "generation": gen,
                 "name": name,
                 "label": label,
+                "origin_label": origin_label,
                 "digest": digest_id,
                 "parent": parent_digest,
                 "base_label": base_label,
@@ -1449,6 +1522,7 @@ def build_attribution_records(
                 **({"beam_branch": int(cand["beam_branch"])} if cand.get("beam_branch") is not None else {}),
                 **({"beam_parent": str(cand["beam_parent"])} if cand.get("beam_parent") else {}),
                 "status": str(cand.get("status") or ""),
+                "passed_gate": passed_gate,
                 "adopted": adopted,
                 "summary": summary,
                 "evidence_refs": list(spec.evidence_refs),
@@ -1460,6 +1534,7 @@ def build_attribution_records(
                 "is_prose_only": profile["is_prose_only"],
                 "early_pruned": early_pruned,
                 "template_digest": cand_tpl_digest,
+                "screen_unmatched": screen_unmatched,
                 "hypothesis": spec.to_dict(),
                 "local_uq_delta": local_uq,
                 "local_pre_delta": local_pre,
@@ -1472,7 +1547,9 @@ def build_attribution_records(
                 "better": better,
                 "tasks": total_tasks,
                 "win_share": round(win_share, 4),
-                "horizons": {h: round(v, 4) for h, v in sorted(horizons.items())},
+                "horizons": {
+                    h: round(v, 4) for h, v in sorted(horizons.items(), key=lambda kv: _horizon_sort_key(kv[0]))
+                },
                 "groups": {g: round(v, 4) for g, v in sorted(groups.items())},
                 "judge_timeout_episodes": jto_count,
                 "timeout_contaminated": timeout_contaminated,
@@ -1539,7 +1616,9 @@ def render_attribution_ledger(records: Sequence[Mapping[str, Any]]) -> str:
             loc_s += f" (wf {_signed(rec['local_wf_gain'], 4)})"
         hid_s = f"{_signed(rec.get('hidden_delta'), 4)} ({rec.get('better', 0)}/{rec.get('tasks', 0)})"
         h_map = rec.get("horizons") or {}
-        h_cell = " / ".join(f"h{h}:{_signed(v, 3)}" for h, v in sorted(h_map.items())) or "–"
+        h_cell = " / ".join(
+            f"h{h}:{_signed(v, 3)}" for h, v in sorted(h_map.items(), key=lambda kv: _horizon_sort_key(kv[0]))
+        ) or "–"
         ec = finite_float(rec.get("err_corr"))
         ec_s = f"{ec:.3f}" if ec is not None else "–"
         verdict = str(rec.get("verdict") or "")
@@ -1582,7 +1661,10 @@ def render_attribution_ledger(records: Sequence[Mapping[str, Any]]) -> str:
     if micros:
         lines += ["## 可叠加微步踏脚石（多任务同向正增益但未过单步门槛）", ""]
         for rec in micros[-6:]:
-            h_txt = "，".join(f"h={h} {_signed(v, 3)}" for h, v in sorted((rec.get("horizons") or {}).items()))
+            h_txt = "，".join(
+                f"h={h} {_signed(v, 3)}"
+                for h, v in sorted((rec.get("horizons") or {}).items(), key=lambda kv: _horizon_sort_key(kv[0]))
+            )
             lines.append(
                 f"- `{rec['label']}`（Δ {_signed(rec.get('hidden_delta'), 4)}，"
                 f"{rec.get('better', 0)}/{rec.get('tasks', 0)}"
@@ -1606,6 +1688,7 @@ def build_lineage_chain(
     by_digest: dict[str, Mapping[str, Any]] = {}
     adopted_by_digest: dict[str, Mapping[str, Any]] = {}
     branches_by_origin: dict[str, list[Mapping[str, Any]]] = {}
+    passed_alts_by_origin: dict[str, list[Mapping[str, Any]]] = {}
 
     for rec in attribution_records:
         dig = str(rec.get("digest") or "")
@@ -1613,7 +1696,8 @@ def build_lineage_chain(
             by_digest.setdefault(dig, rec)
             if rec.get("adopted"):
                 adopted_by_digest[dig] = rec
-        # Index non-adopted sibling/failed branches under both their explicit base and parent incumbent
+        # Index non-adopted branches under both their explicit base and parent incumbent,
+        # strictly separating gate-passing positive runner-ups from failed/non-passing branches.
         if not rec.get("adopted"):
             origins = {
                 str(rec.get("base_digest") or ""),
@@ -1621,8 +1705,12 @@ def build_lineage_chain(
                 str(rec.get("parent") or ""),
             }
             origins.discard("")
+            is_passed_alt = bool(rec.get("passed_gate")) or (
+                str(rec.get("status") or "") == "passed" and float(rec.get("hidden_delta") or 0.0) > 0.0
+            )
+            target_map = passed_alts_by_origin if is_passed_alt else branches_by_origin
             for orig in origins:
-                branches_by_origin.setdefault(orig, []).append(rec)
+                target_map.setdefault(orig, []).append(rec)
 
     # Walk backward from incumbent to seed along explicit stepping-stone base_digest (when archived) or parent
     hops_rev: list[dict[str, Any]] = []
@@ -1649,6 +1737,7 @@ def build_lineage_chain(
             "is_stepping_stone": not bool(rec.get("adopted")),
             "record": rec,
             "failed_branches": list(branches_by_origin.get(cur, ())),
+            "passed_alternatives": list(passed_alts_by_origin.get(cur, ())),
         })
         if parent_dig == cur:
             break
@@ -1657,11 +1746,20 @@ def build_lineage_chain(
     hops = list(reversed(hops_rev))
     trunk_digests = {seed_dig, incumbent, *(h["digest"] for h in hops)}
     return {
-        "seed": {"digest": seed_dig, "name": seed_name, "failed_branches": list(branches_by_origin.get(seed_dig, ()))},
+        "seed": {
+            "digest": seed_dig,
+            "name": seed_name,
+            "failed_branches": list(branches_by_origin.get(seed_dig, ())),
+            "passed_alternatives": list(passed_alts_by_origin.get(seed_dig, ())),
+        },
         "incumbent": incumbent,
         "hops": hops,
         "incumbent_failed_branches": [
             r for r in branches_by_origin.get(incumbent, ())
+            if str(r.get("digest") or "") not in trunk_digests
+        ],
+        "incumbent_passed_alternatives": [
+            r for r in passed_alts_by_origin.get(incumbent, ())
             if str(r.get("digest") or "") not in trunk_digests
         ],
         "trunk_digests": trunk_digests,
@@ -1678,12 +1776,13 @@ def render_lineage_chain(
     seed = chain["seed"]
     hops = chain["hops"]
     inc_failed = chain["incumbent_failed_branches"]
+    inc_passed = chain.get("incumbent_passed_alternatives") or []
 
     lines = [
         "# 祖先谱系因果链与节点分支日志（HGM-Dual + AFlow）",
         "",
         "沿 `seed → 当前在任版本` 逐跳展示每一代采纳真正带来增益的机制与分时距变化，"
-        "并在每个节点下列出从该节点派生却未通过/无效的分支，防止在同一父本上重复撞墙。",
+        "并在每个节点下分别列出过门正面备选与未通过/无效分支，防止把正增益备选误当证伪或在同一父本上重复撞墙。",
         "",
         f"- **起点**：{seed['name']} `{seed['digest'][:12]}` → **当前在任**：`{chain['incumbent'][:12]}`"
         f"（共 {len(hops)} 跳采纳）。",
@@ -1701,7 +1800,10 @@ def render_lineage_chain(
             mechs = ", ".join(rec.get("mechanism_tags") or ()) or "未分类"
             syms = rec.get("changed_symbols") or ()
             m_txt = f"{mechs}" + (f" (`{','.join(syms[:3])}`)" if syms else "")
-            h_txt = " / ".join(f"h{h}:{_signed(v, 3)}" for h, v in sorted((rec.get("horizons") or {}).items())) or "–"
+            h_txt = " / ".join(
+                f"h{h}:{_signed(v, 3)}"
+                for h, v in sorted((rec.get("horizons") or {}).items(), key=lambda kv: _horizon_sort_key(kv[0]))
+            ) or "–"
             role_tag = " [踏脚石]" if hop.get("is_stepping_stone") else ""
             lines.append(
                 f"| {idx} | `{hop['parent'][:8]}` → **`{hop['label']}`**{role_tag} (`{hop['digest'][:8]}`) | "
@@ -1714,15 +1816,36 @@ def render_lineage_chain(
         lines += ["（当前在任版本仍为起点版本，尚无采纳跳次。）", ""]
 
     lines += [f"## 2. 当前在任版本 `{chain['incumbent'][:12]}` 上已尝试的派生分支（AFlow 节点局部日志）", ""]
+    if inc_passed:
+        lines += [
+            "### 过门正面备选（通过统计门禁，可作为交叉/叠加正样本）",
+            "",
+        ]
+        for rec in reversed(inc_passed):
+            mechs = ", ".join(rec.get("mechanism_tags") or ()) or "未分类"
+            h_txt = " / ".join(
+                f"h{h}:{_signed(v, 3)}"
+                for h, v in sorted((rec.get("horizons") or {}).items(), key=lambda kv: _horizon_sort_key(kv[0]))
+            )
+            lines.append(
+                f"- `{rec['label']}` [过门正面备选 | `{rec['verdict']}`]：Δ {_signed(rec.get('hidden_delta'), 4)}"
+                f"（{rec.get('better', 0)}/{rec.get('tasks', 0)}"
+                + (f"；{h_txt}" if h_txt else "")
+                + f"）| 机制 `{mechs}` — {_clip(rec.get('summary') or '', 110)}"
+            )
+        lines.append("")
     if inc_failed:
         lines += [
-            "以下分支已直接以当前在任版本为父本评测过但未采纳；不要重复提交同机制局部微调，"
+            "以下分支已直接以当前在任版本为父本评测过但未通过门禁；不要重复提交同机制局部微调，"
             "优先吸收 `CONFIRMED_MICRO_STEP` 叠加或针对 `TRADE_OFF_SPECIALIST` 做分时距/条件解耦：",
             "",
         ]
         for rec in reversed(inc_failed):
             mechs = ", ".join(rec.get("mechanism_tags") or ()) or "未分类"
-            h_txt = " / ".join(f"h{h}:{_signed(v, 3)}" for h, v in sorted((rec.get("horizons") or {}).items()))
+            h_txt = " / ".join(
+                f"h{h}:{_signed(v, 3)}"
+                for h, v in sorted((rec.get("horizons") or {}).items(), key=lambda kv: _horizon_sort_key(kv[0]))
+            )
             flags = "；".join(rec.get("verdict_flags") or ())
             lines.append(
                 f"- `{rec['label']}` [`{rec['verdict']}`]：Δ {_signed(rec.get('hidden_delta'), 4)}"
@@ -1733,27 +1856,53 @@ def render_lineage_chain(
                 + f" — {_clip(rec.get('summary') or '', 110)}"
             )
         lines.append("")
-    else:
+    elif not inc_passed:
         lines += ["（当前在任版本上尚未出现未采纳的派生分支。）", ""]
+
+    # Earlier ancestor gate-passing positive alternatives (separate from failed/falsified branches)
+    passed_alt_blocks: list[str] = []
+    ancestors_passed = [
+        (title, dig, alts)
+        for title, dig, alts in (
+            ("起点 seed", seed["digest"], seed.get("passed_alternatives") or ()),
+            *((f"节点 `{h['label']}`", h["digest"], h.get("passed_alternatives") or ()) for h in hops[:-1]),
+        )
+        if dig != chain["incumbent"] and alts
+    ]
+    for title, dig, alts in ancestors_passed[-3:]:
+        passed_alt_blocks.append(f"### {title} (`{dig[:8]}`) 上的过门正面备选（{len(alts)} 个）")
+        for rec in alts[-4:]:
+            passed_alt_blocks.append(
+                f"- `{rec['label']}` [过门正面备选 | `{rec['verdict']}`] Δ {_signed(rec.get('hidden_delta'), 4)}"
+                f"（{', '.join(rec.get('mechanism_tags') or ()) or '未分类'}）：{_clip(rec.get('summary') or '', 90)}"
+            )
+        passed_alt_blocks.append("")
 
     # Earlier ancestor failed branches (compact, up to last 3 ancestors)
     earlier_blocks: list[str] = []
     ancestors_to_show = [
-        ("起点 seed", seed["digest"], seed["failed_branches"]),
-        *((f"节点 `{h['label']}`", h["digest"], h["failed_branches"]) for h in hops[:-1]),
+        (title, dig, branches)
+        for title, dig, branches in (
+            ("起点 seed", seed["digest"], seed["failed_branches"]),
+            *((f"节点 `{h['label']}`", h["digest"], h["failed_branches"]) for h in hops[:-1]),
+        )
+        if dig != chain["incumbent"] and branches
     ]
     for title, dig, branches in ancestors_to_show[-3:]:
-        if dig == chain["incumbent"] or not branches:
-            continue
-        earlier_blocks.append(f"### {title} (`{dig[:8]}`) 上的历史未采纳分支（{len(branches)} 个）")
+        earlier_blocks.append(f"### {title} (`{dig[:8]}`) 上的历史未通过分支（{len(branches)} 个）")
         for rec in branches[-4:]:
             earlier_blocks.append(
                 f"- `{rec['label']}` [`{rec['verdict']}`] Δ {_signed(rec.get('hidden_delta'), 4)}"
                 f"（{', '.join(rec.get('mechanism_tags') or ()) or '未分类'}）：{_clip(rec.get('summary') or '', 90)}"
             )
         earlier_blocks.append("")
+
+    next_sec = 3
+    if passed_alt_blocks:
+        lines += [f"## {next_sec}. 历史过门正面备选（通过门禁但同代未被采纳，非证伪分支）", "", *passed_alt_blocks]
+        next_sec += 1
     if earlier_blocks:
-        lines += ["## 3. 早期祖先节点上的历史证伪分支（供参考）", "", *earlier_blocks]
+        lines += [f"## {next_sec}. 早期祖先节点上的历史证伪分支（供参考）", "", *earlier_blocks]
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -1771,6 +1920,7 @@ def summarize_screen_batch(
 ) -> dict[str, Any]:
     """Build compact ``evolver_screen`` ledger event payload from one ``screen_templates`` call."""
 
+    batch_task_ids = sorted({str(t).strip() for t in (tasks or ()) if str(t).strip()})
     compact_variants: list[dict[str, Any]] = []
     for item in results:
         if not isinstance(item, Mapping):
@@ -1779,10 +1929,18 @@ def summarize_screen_batch(
         if not name or item.get("status") == "skipped":
             continue
         vdiff = (variant_diffs or {}).get(name) or {}
+        raw_var_tasks = item.get("task_ids")
+        if isinstance(raw_var_tasks, (list, tuple)) and raw_var_tasks:
+            var_task_ids = sorted({str(t).strip() for t in raw_var_tasks if str(t).strip()})
+        elif isinstance(item.get("tasks"), Mapping) and item["tasks"]:
+            var_task_ids = sorted({str(t).strip() for t in item["tasks"] if str(t).strip()})
+        else:
+            var_task_ids = list(batch_task_ids)
         row: dict[str, Any] = {
             "name": name,
             "status": str(item.get("status") or ""),
             "scope": scope,
+            **({"task_ids": var_task_ids} if var_task_ids else {}),
         }
         for key in (
             "mean", "gain", "pre_gain", "walk_forward_gain", "err_corr",
@@ -1829,6 +1987,7 @@ def summarize_screen_batch(
         "incumbent": str(incumbent_digest),
         "incumbent_mean": round(float(incumbent_mean), 4) if finite_float(incumbent_mean) is not None else None,
         "task_count": len(tasks),
+        "task_ids": batch_task_ids,
         "seconds": round(float(seconds), 1),
         "variants": compact_variants,
     }
@@ -1846,14 +2005,21 @@ def analyze_screen_ablations(
     ``(generation, scope, task_count, incumbent)`` and compute marginal gains ``Δ(A)``, ``Δ(B)``, ``Δ(A+B)``
     and interaction ``Δ(A+B) - Δ(A) - Δ(B)``."""
 
-    # Group strictly by compatible evaluation basis so fast (subset tasks) is never subtracted from full (all tasks)
-    groups: dict[tuple[int, str, int, str], dict[str, Mapping[str, Any]]] = {}
+    # Group strictly by compatible evaluation basis (including exact task_ids when recorded) so
+    # fast (subset tasks) or different task subsets of equal size are never subtracted from each other.
+    groups: dict[tuple[int, str, int, tuple[str, ...], str], dict[str, Mapping[str, Any]]] = {}
     for batch in screens or ():
         if not isinstance(batch, Mapping):
             continue
         gen = int(batch.get("generation") or 0)
         b_scope = str(batch.get("scope") or "full")
-        t_cnt = int(batch.get("task_count") or 0)
+        raw_batch_tids = batch.get("task_ids")
+        batch_tids = (
+            tuple(sorted({str(t).strip() for t in raw_batch_tids if str(t).strip()}))
+            if isinstance(raw_batch_tids, (list, tuple)) and raw_batch_tids
+            else ()
+        )
+        t_cnt = int(batch.get("task_count") or len(batch_tids) or 0)
         inc_dig = str(batch.get("incumbent") or "")
         for var in batch.get("variants") or ():
             if not isinstance(var, Mapping) or var.get("status") != "ok":
@@ -1862,7 +2028,14 @@ def analyze_screen_ablations(
             if not vname:
                 continue
             v_scope = str(var.get("scope") or b_scope)
-            gkey = (gen, v_scope, t_cnt, inc_dig)
+            raw_var_tids = var.get("task_ids")
+            var_tids = (
+                tuple(sorted({str(t).strip() for t in raw_var_tids if str(t).strip()}))
+                if isinstance(raw_var_tids, (list, tuple)) and raw_var_tids
+                else batch_tids
+            )
+            eff_cnt = len(var_tids) if var_tids else t_cnt
+            gkey = (gen, v_scope, eff_cnt, var_tids, inc_dig)
             # Keep the LATEST record per variant name in chronological order
             groups.setdefault(gkey, {})[vname] = var
 
@@ -1888,7 +2061,7 @@ def analyze_screen_ablations(
     # Prefer full scope over fast scope when the same triplet exists in both
     ordered_groups = sorted(
         groups.items(),
-        key=lambda kv: (kv[0][0], 0 if kv[0][1] == "full" else 1, -kv[0][2], kv[0][3]),
+        key=lambda kv: (kv[0][0], 0 if kv[0][1] == "full" else 1, -kv[0][2], kv[0][3], kv[0][4]),
     )
 
     def _try_emit(
@@ -1933,7 +2106,7 @@ def analyze_screen_ablations(
         })
         return True
 
-    for (gen, scope, _t_cnt, _inc_dig), latest in ordered_groups:
+    for (gen, scope, _t_cnt, _tids, _inc_dig), latest in ordered_groups:
         if len(latest) < 3:
             continue
         # 1) Prioritize explicit hypothesis-declared ablation_variants triplets
@@ -2049,12 +2222,12 @@ def render_trial_journal(
         syms = tuple(sorted(var.get("changed_symbols") or ()))
         if syms and (gen, syms) in promoted_by_syms:
             for rec_td, tag_txt in reversed(promoted_by_syms[(gen, syms)]):
-                if not (td and rec_td and rec_td != td):
+                if not (rec_td and rec_td != td):
                     return tag_txt
         vname = str(var.get("name") or "")
         if (gen, vname) in promoted_by_name:
             for rec_td, tag_txt in reversed(promoted_by_name[(gen, vname)]):
-                if not (td and rec_td and rec_td != td):
+                if not (rec_td and rec_td != td):
                     return tag_txt
         return "未晋级"
 

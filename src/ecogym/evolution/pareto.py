@@ -315,13 +315,37 @@ def extract_absolute_scores(
 
     # Track parent->child horizon deltas for fallback reconstruction
     horizon_deltas: list[tuple[str, str, dict[int, float]]] = []
+    # Cross-round deduplication by episode ID so replayed/reused episodes never inflate counts or skew means
+    seen_ep_ids: set[str] = set()
 
     for round_ in view.get("rounds") or ():
         if round_.get("finished") is False:
             continue
         inc_dig = str(round_.get("incumbent") or "")
+        round_reused_inc = bool(round_.get("incumbent_reused"))
+        all_round_eps = round_episodes(round_)
 
-        # 1) Authoritative paired task means from suite decisions (deduplicated per (harness, task) within round)
+        # Classify (harness, task) pairs whose episodes in this round are strictly reused/already-seen duplicates
+        reused_ep_pairs: set[tuple[str, str]] = set()
+        fresh_ep_pairs: set[tuple[str, str]] = set()
+        for ep in all_round_eps:
+            if ep.get("status") not in SCORED_STATUSES:
+                continue
+            if not score_usable(ep.get("score_status"), ep.get("score_rejudged")):
+                continue
+            h_dig = str(ep.get("harness") or "")
+            tid = str(ep.get("task") or "")
+            if not h_dig or not tid:
+                continue
+            ep_id = str(ep.get("episode") or "").strip()
+            if ep.get("reused") or (ep_id and ep_id in seen_ep_ids):
+                reused_ep_pairs.add((h_dig, tid))
+            else:
+                fresh_ep_pairs.add((h_dig, tid))
+        only_reused_pairs = reused_ep_pairs - fresh_ep_pairs
+
+        # 1) Authoritative paired task means from suite decisions (deduplicated per (harness, task) within round,
+        #    and skipping reused-incumbent/duplicate-episode observations already captured in an earlier round)
         round_dec_tasks: dict[tuple[str, str], list[float]] = {}
         for cand in round_.get("candidates") or ():
             c_dig = str(cand.get("digest") or "")
@@ -333,10 +357,20 @@ def extract_absolute_scores(
                 if not isinstance(item, Mapping) or not item.get("task"):
                     continue
                 tid = str(item["task"])
-                if "candidate" in item and c_dig and (cv := finite_float(item.get("candidate"))) is not None:
+                if (
+                    "candidate" in item
+                    and c_dig
+                    and (cv := finite_float(item.get("candidate"))) is not None
+                    and not ((c_dig, tid) in only_reused_pairs and tid in task_vals.get(c_dig, {}))
+                ):
                     round_dec_tasks.setdefault((c_dig, tid), []).append(cv)
                 if "incumbent" in item and c_parent and (iv := finite_float(item.get("incumbent"))) is not None:
-                    round_dec_tasks.setdefault((c_parent, tid), []).append(iv)
+                    inc_already_seen = tid in task_vals.get(c_parent, {})
+                    inc_is_reused = (c_parent, tid) in only_reused_pairs or (
+                        round_reused_inc and c_parent == inc_dig and (c_parent, tid) not in fresh_ep_pairs
+                    )
+                    if not (inc_already_seen and inc_is_reused):
+                        round_dec_tasks.setdefault((c_parent, tid), []).append(iv)
             h_map = dec.get("horizons") or {}
             if c_dig and c_parent and isinstance(h_map, Mapping):
                 parsed = {
@@ -351,11 +385,18 @@ def extract_absolute_scores(
 
         # 2) Deduplicated usable episodes (including fast_track!), filling tasks not already covered by decisions
         round_ep_tasks: dict[tuple[str, str], list[float]] = {}
-        for ep in round_episodes(round_):
+        for ep in all_round_eps:
+            if ep.get("reused"):
+                continue
             if ep.get("status") not in SCORED_STATUSES:
                 continue
             if not score_usable(ep.get("score_status"), ep.get("score_rejudged")):
                 continue
+            ep_id = str(ep.get("episode") or "").strip()
+            if ep_id:
+                if ep_id in seen_ep_ids:
+                    continue
+                seen_ep_ids.add(ep_id)
             h_dig = str(ep.get("harness") or "")
             tid = str(ep.get("task") or "")
             if h_dig and tid and (sv := finite_float(ep.get("score"))) is not None:
@@ -388,8 +429,14 @@ def extract_absolute_scores(
             for tid, row in (arm.get("tasks") or {}).items():
                 if not isinstance(row, Mapping):
                     continue
-                if a_dig and tid not in task_vals.get(a_dig, {}):
-                    _add_task(a_dig, str(tid), row.get("episode_mean"))
+                tid_s = str(tid)
+                arm_reused = (a_dig, tid_s) in only_reused_pairs or (
+                    round_reused_inc and a_dig == inc_dig and (a_dig, tid_s) not in fresh_ep_pairs
+                )
+                if a_dig and tid_s not in task_vals.get(a_dig, {}):
+                    _add_task(a_dig, tid_s, row.get("episode_mean"))
+                if arm_reused and horizon_vals.get(a_dig):
+                    continue
                 ep_h = row.get("episode_horizons") or {}
                 if ep_h:
                     for h_k, hv in ep_h.items():
@@ -1220,138 +1267,141 @@ def operator_schedule_section(
 ) -> str:
     """Explicit orthogonal mutation roles across parallel candidate slots in one generation."""
 
-    if len(names) < 2:
+    if not names:
         return ""
-    clean_slate = set(clean_slate_slots)
-    dgm_pool = (
-        [pt for pt in points if _effective_delta(pt) >= -0.012]
-        if fast_track_active
-        else points
-    )
-    dgm = dgm_parent_weights(dgm_pool, children_counts, clade_stats=clade_stats)
-    unexplored = next((item for item in dgm if item["children"] == 0 and not item.get("stagnant_clade")),
-                      dgm[0] if dgm else None)
-    top_pair = pairs[0] if pairs else None
-    seeded_b = (seeded_bases or {}).get(names[1])
-    brief_ref = (
-        "（互补版本相对在任的完整代码 Diff 与误差相关性/50-50 融合收益已生成于"
-        " `evidence/crossover_brief.md`，可直接对照合并）"
-        if has_crossover_brief
-        else ""
-    )
-    lines = ["", "### 本代多候选正交分工建议（Operator Schedule）", ""]
+    lines: list[str] = []
+    if len(names) >= 2:
+        clean_slate = set(clean_slate_slots)
+        dgm_pool = (
+            [pt for pt in points if _effective_delta(pt) >= -0.012]
+            if fast_track_active
+            else points
+        )
+        dgm = dgm_parent_weights(dgm_pool, children_counts, clade_stats=clade_stats)
+        unexplored = next((item for item in dgm if item["children"] == 0 and not item.get("stagnant_clade")),
+                          dgm[0] if dgm else None)
+        top_pair = pairs[0] if pairs else None
+        seeded_b = (seeded_bases or {}).get(names[1])
+        brief_ref = (
+            "（互补版本相对在任的完整代码 Diff 与误差相关性/50-50 融合收益已生成于"
+            " `evidence/crossover_brief.md`，可直接对照合并）"
+            if has_crossover_brief
+            else ""
+        )
+        lines += ["", "### 本代多候选正交分工建议（Operator Schedule）", ""]
 
-    if generation == 1 and is_seed_start:
-        lines.append(
-            f"- **候选 `{names[0]}`（范式 A：可解释正则化线性 / 状态空间基线）**："
-            "从 `seed` 出发构建简洁高速的直接多步（direct multi-horizon）线性/样条/ARX 或状态空间残差模型"
-            "（如 `Ridge` / `HuberRegressor` + `SplineTransformer` / 跨目标因果滞后 + O(1) 尾部推理），"
-            "建立稳健、低方差的第一条进化谱系。"
-        )
-        lines.append(
-            f"- **候选 `{names[1]}`（范式 B：异构非线性树 / 神经网络 / 状态门控路线）**："
-            "刻意与候选 `a` 采用**不同模型族与误差结构**（如 `ExtraTreesRegressor` / `HistGradientBoostingRegressor` / "
-            "`MLPRegressor` / 分相位状态门控非参数残差），确保第 1 代即产出 `err_corr < 0.95` 的两条独立盆地"
-            "供后续岛屿交叉。"
-        )
-    else:
-        lines.append(
-            f"- **候选 `{names[0]}`（定向开发 / Exploit）**：基于当前起点，优先针对 `evidence/triage.md` "
-            "与 `evidence/data_atlas.md` 排在首位的单点病灶（性能瓶颈、残差薄弱工况或最弱时距）做精准修复，"
-            "严格保留在任版本已验证有效的核心机制。"
-        )
-        if names[1] in clean_slate:
-            sat_txt = "、".join(f"`{f}`" for f in sorted(saturated_families)) or "在任同类模型族"
+        if generation == 1 and is_seed_start:
             lines.append(
-                f"- **候选 `{names[1]}`（Clean-Slate 岛屿重置 / 强制范式跃迁）**："
-                "近期或全部已比较候选均坍缩至高误差相关盆地（`err_corr > 0.985`），"
-                f"宿主已将 `candidates/{names[1]}/template/` 重置为最小 `seed` 模板"
-                "（并保留改进后的 `instructions.md`、`ecotk/backtest.py` 与规则层）。"
-                f"**饱和模型族禁令**：禁止仅复现或微调 {sat_txt}；请从零构建全新异构模型族或特征范式，"
-                '并通过 `screen_templates(scope="fast")` 检验其与在任模板的误差相关性'
-                "（硬门禁要求 `err_corr < 0.992`）及因果凸融合增益 `blend_wf_gain`。"
+                f"- **候选 `{names[0]}`（范式 A：可解释正则化线性 / 状态空间基线）**："
+                "从 `seed` 出发构建简洁高速的直接多步（direct multi-horizon）线性/样条/ARX 或状态空间残差模型"
+                "（如 `Ridge` / `HuberRegressor` + `SplineTransformer` / 跨目标因果滞后 + O(1) 尾部推理），"
+                "建立稳健、低方差的第一条进化谱系。"
             )
-        elif seeded_b:
-            island_tag = ""
-            if islands:
-                i1_items = [
-                    m
-                    for m in (
-                        (islands.get("island_1") or {}).get("leader"),
-                        *((islands.get("island_1") or {}).get("members") or ()),
-                    )
-                    if isinstance(m, Mapping)
-                ]
-                i2_items = [
-                    m
-                    for m in (
-                        (islands.get("island_2") or {}).get("leader"),
-                        *((islands.get("island_2") or {}).get("members") or ()),
-                    )
-                    if isinstance(m, Mapping)
-                ]
-                i1 = next((m for m in i1_items if m.get("label") == seeded_b), None)
-                i2 = next((m for m in i2_items if m.get("label") == seeded_b), None)
-                if i1:
-                    island_tag = f"（来自 Island 1 异构正交岛：{i1.get('reason', '')}）"
-                elif i2:
-                    island_tag = f"（来自 Island 2 专长岛：{i2.get('niche', '')}）"
-            prefix = f"宿主已将 `candidates/{names[1]}/` 直接初始化为踏脚石 `{seeded_b}`{island_tag} 的基础版本："
-            if top_pair:
-                explore_hint = (
-                    f"{prefix}请在此基础上吸收帕累托互补搭档 `{top_pair['a']}`（强于 {top_pair['a_strength']}）× "
-                    f"`{top_pair['b']}`（强于 {top_pair['b_strength']}）的正交结构{brief_ref}，切勿原样未改直接提交。"
+            lines.append(
+                f"- **候选 `{names[1]}`（范式 B：异构非线性树 / 神经网络 / 状态门控路线）**："
+                "刻意与候选 `a` 采用**不同模型族与误差结构**（如 `ExtraTreesRegressor` / "
+                "`HistGradientBoostingRegressor` / `MLPRegressor` / 分相位状态门控非参数残差），"
+                "确保第 1 代即产出 `err_corr < 0.95` 的两条独立盆地供后续岛屿交叉。"
+            )
+        else:
+            lines.append(
+                f"- **候选 `{names[0]}`（定向开发 / Exploit）**：基于当前起点，优先针对 `evidence/triage.md` "
+                "与 `evidence/data_atlas.md` 排在首位的单点病灶（性能瓶颈、残差薄弱工况或最弱时距）做精准修复，"
+                "严格保留在任版本已验证有效的核心机制。"
+            )
+            if names[1] in clean_slate:
+                sat_txt = "、".join(f"`{f}`" for f in sorted(saturated_families)) or "在任同类模型族"
+                lines.append(
+                    f"- **候选 `{names[1]}`（Clean-Slate 岛屿重置 / 强制范式跃迁）**："
+                    "近期或全部已比较候选均坍缩至高误差相关盆地（`err_corr > 0.985`），"
+                    f"宿主已将 `candidates/{names[1]}/template/` 重置为最小 `seed` 模板"
+                    "（并保留改进后的 `instructions.md`、`ecotk/backtest.py` 与规则层）。"
+                    f"**饱和模型族禁令**：禁止仅复现或微调 {sat_txt}；请从零构建全新异构模型族或特征范式，"
+                    '并通过 `screen_templates(scope="fast")` 检验其与在任模板的误差相关性'
+                    "（硬门禁要求 `err_corr < 0.992`）及因果凸融合增益 `blend_wf_gain`。"
                 )
+            elif seeded_b:
+                island_tag = ""
+                if islands:
+                    i1_items = [
+                        m
+                        for m in (
+                            (islands.get("island_1") or {}).get("leader"),
+                            *((islands.get("island_1") or {}).get("members") or ()),
+                        )
+                        if isinstance(m, Mapping)
+                    ]
+                    i2_items = [
+                        m
+                        for m in (
+                            (islands.get("island_2") or {}).get("leader"),
+                            *((islands.get("island_2") or {}).get("members") or ()),
+                        )
+                        if isinstance(m, Mapping)
+                    ]
+                    i1 = next((m for m in i1_items if m.get("label") == seeded_b), None)
+                    i2 = next((m for m in i2_items if m.get("label") == seeded_b), None)
+                    if i1:
+                        island_tag = f"（来自 Island 1 异构正交岛：{i1.get('reason', '')}）"
+                    elif i2:
+                        island_tag = f"（来自 Island 2 专长岛：{i2.get('niche', '')}）"
+                prefix = f"宿主已将 `candidates/{names[1]}/` 直接初始化为踏脚石 `{seeded_b}`{island_tag} 的基础版本："
+                if top_pair:
+                    explore_hint = (
+                        f"{prefix}请在此基础上吸收帕累托互补搭档 `{top_pair['a']}`（强于 {top_pair['a_strength']}）× "
+                        f"`{top_pair['b']}`（强于 {top_pair['b_strength']}）的正交结构{brief_ref}，"
+                        "切勿原样未改直接提交。"
+                    )
+                else:
+                    explore_hint = (
+                        f"{prefix}请在其正增益机制之上叠加新的正交因果特征（如跨目标耦合/状态门控/周期相位）或异构模型族{brief_ref}，"
+                        "切勿原样未改直接提交。"
+                    )
+                lines.append(f"- **候选 `{names[1]}`（结构探索 / Explore or Crossover）**：{explore_hint}")
+            elif top_pair:
+                explore_hint = (
+                    f"优先尝试帕累托交叉重组 `{top_pair['a']}`（强于 {top_pair['a_strength']}）× "
+                    f"`{top_pair['b']}`（强于 {top_pair['b_strength']}），抽取两者互补结构合并{brief_ref}。"
+                )
+                lines.append(f"- **候选 `{names[1]}`（结构探索 / Explore or Crossover）**：{explore_hint}")
+            elif unexplored:
+                explore_hint = (
+                    f"优先从高权未充分探索的踏脚石 `{unexplored['label']}`（Δ {unexplored['delta']:+.4f}，"
+                    f"衍生 {unexplored['children']} 次）出发（`reset_candidate`），"
+                    f"尝试不同模型族、分时距架构或特征范式{brief_ref}。"
+                )
+                lines.append(f"- **候选 `{names[1]}`（结构探索 / Explore or Crossover）**：{explore_hint}")
             else:
                 explore_hint = (
-                    f"{prefix}请在其正增益机制之上叠加新的正交因果特征（如跨目标耦合/状态门控/周期相位）或异构模型族{brief_ref}，"
-                    "切勿原样未改直接提交。"
+                    "尝试与第一个候选明显不同的结构性方案（不同模型族、跨目标耦合建模或新特征来源），"
+                    "避免只改同类超参。"
                 )
-            lines.append(f"- **候选 `{names[1]}`（结构探索 / Explore or Crossover）**：{explore_hint}")
-        elif top_pair:
-            explore_hint = (
-                f"优先尝试帕累托交叉重组 `{top_pair['a']}`（强于 {top_pair['a_strength']}）× "
-                f"`{top_pair['b']}`（强于 {top_pair['b_strength']}），抽取两者互补结构合并{brief_ref}。"
-            )
-            lines.append(f"- **候选 `{names[1]}`（结构探索 / Explore or Crossover）**：{explore_hint}")
-        elif unexplored:
-            explore_hint = (
-                f"优先从高权未充分探索的踏脚石 `{unexplored['label']}`（Δ {unexplored['delta']:+.4f}，"
-                f"衍生 {unexplored['children']} 次）出发（`reset_candidate`），"
-                f"尝试不同模型族、分时距架构或特征范式{brief_ref}。"
-            )
-            lines.append(f"- **候选 `{names[1]}`（结构探索 / Explore or Crossover）**：{explore_hint}")
-        else:
-            explore_hint = (
-                "尝试与第一个候选明显不同的结构性方案（不同模型族、跨目标耦合建模或新特征来源），"
-                "避免只改同类超参。"
-            )
-            lines.append(f"- **候选 `{names[1]}`（结构探索 / Explore or Crossover）**：{explore_hint}")
+                lines.append(f"- **候选 `{names[1]}`（结构探索 / Explore or Crossover）**：{explore_hint}")
 
-    for extra_idx, extra in enumerate(names[2:]):
-        if fast_track_active:
-            lines.append(
-                f"- **候选 `{extra}`（纯模板正交探索 / Template-Only Explore）**：当前代已满足快速通道条件，"
-                "请**仅修改 `template/`**（勿改动 `instructions.md`、`memory/`、`skills/` 或 `hooks/` 以免丧失"
-                " 2 分钟快速通道），探索与前序候选不同模型族、外生驱动选择或分时距集成结构。"
-            )
-        elif generation == 1 and is_seed_start:
-            lines.append(
-                f"- **候选 `{extra}`（范式 C：异构混合集成与外生驱动 / Hybrid & Exogenous）**："
-                "在 `seed` 朴素起点上**切勿保留 0 分模板只做文档护栏**；请直接构建强模板"
-                "（如正则化岭回归 + 梯度提升树混合、多周期同相位廓线锚 + 外生特征选择 + 周期在线重拟合），"
-                "与前序候选形成多路强基座竞争。"
-            )
-        elif extra_idx == 0:
-            lines.append(
-                f"- **候选 `{extra}`（精简消融或护栏加固 / Ablation & Guardrail）**：仅当 `evidence/triage.md` "
-                "存在明显漏提交/高过拟合缺口或零激活技能冗余时清理并加固护栏；否则同样用于正交模板模型探索。"
-            )
-        else:
-            lines.append(
-                f"- **候选 `{extra}`（补充正交模型探索 / Orthogonal Model Explore）**：探索与前序候选不同模型族"
-                "、跨目标耦合或外生驱动架构，避免把多个槽位浪费在无模板改动的文案微调上。"
-            )
+        for extra_idx, extra in enumerate(names[2:]):
+            if fast_track_active:
+                lines.append(
+                    f"- **候选 `{extra}`（纯模板正交探索 / Template-Only Explore）**：当前代已满足快速通道条件，"
+                    "请**仅修改 `template/`**（勿改动 `instructions.md`、`memory/`、`skills/` 或 `hooks/` 以免丧失"
+                    " 2 分钟快速通道），探索与前序候选不同模型族、外生驱动选择或分时距集成结构。"
+                )
+            elif generation == 1 and is_seed_start:
+                lines.append(
+                    f"- **候选 `{extra}`（范式 C：异构混合集成与外生驱动 / Hybrid & Exogenous）**："
+                    "在 `seed` 朴素起点上**切勿保留 0 分模板只做文档护栏**；请直接构建强模板"
+                    "（如正则化岭回归 + 梯度提升树混合、多周期同相位廓线锚 + 外生特征选择 + 周期在线重拟合），"
+                    "与前序候选形成多路强基座竞争。"
+                )
+            elif extra_idx == 0:
+                lines.append(
+                    f"- **候选 `{extra}`（精简消融或护栏加固 / Ablation & Guardrail）**：仅当 `evidence/triage.md` "
+                    "存在明显漏提交/高过拟合缺口或零激活技能冗余时清理并加固护栏；否则同样用于正交模板模型探索。"
+                )
+            else:
+                lines.append(
+                    f"- **候选 `{extra}`（补充正交模型探索 / Orthogonal Model Explore）**：探索与前序候选不同模型族"
+                    "、跨目标耦合或外生驱动架构，避免把多个槽位浪费在无模板改动的文案微调上。"
+                )
 
     # AST Model-Family Inventory + Saturated-Family Blacklist + Unused Installed ML Libraries
     inc_fams = sorted({str(f) for f in incumbent_families if f})
@@ -1365,8 +1415,9 @@ def operator_schedule_section(
         )
         if sat_fams:
             sat_desc = "、".join(f"`{f}`（{_FAMILY_LABELS.get(f, f)}）" for f in sat_fams)
+            slot_hint = f"探索槽位（`{names[1]}`）" if len(names) >= 2 else f"当前槽位（`{names[0]}`）"
             lines.append(
-                f"- **饱和模型族黑名单**：{sat_desc} 已在多轮未通过采纳门槛；探索槽位（`{names[1]}`）"
+                f"- **饱和模型族黑名单**：{sat_desc} 已在多轮未通过采纳门槛；{slot_hint}"
                 "请优先跳出上述模型族，或将新异构学习器作为独立残差成员与在任模型做因果 OOF 凸融合。"
             )
         if unused_ml_hints:
@@ -1381,7 +1432,7 @@ def operator_schedule_section(
         for item in structural_directives:
             lines.append(f"- {item}")
 
-    return "\n".join(lines) + "\n"
+    return ("\n".join(lines) + "\n") if lines else ""
 
 
 def render_pareto_section(
