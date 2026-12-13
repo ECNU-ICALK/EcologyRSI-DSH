@@ -16,6 +16,9 @@ Strict invariants enforced by this module:
 
 from __future__ import annotations
 
+import copy
+import gc
+import inspect
 import json
 import math
 import os
@@ -58,6 +61,18 @@ from ecogym.task.spec import task_spec
 ALLOWED_STAGE = "model_selection"
 FORBIDDEN_STAGES = frozenset({"validation", "final_test"})
 VALID_REGIMES = ("R1_cal_fit", "R2_static", "R3_online", "R4_cross_episode")
+TRACK_BUILTIN = "builtin"
+TRACK_FOUNDATION = "track1_foundation"
+TRACK_R2_SCRATCH = "track2_r2_scratch"
+TRACK_R3_ONLINE = "track3_r3_online"
+TRACK_EVO = "track4_evo"
+VALID_TRACKS = (
+    TRACK_BUILTIN,
+    TRACK_FOUNDATION,
+    TRACK_R2_SCRATCH,
+    TRACK_R3_ONLINE,
+    TRACK_EVO,
+)
 BUILTIN_METHODS = ("naive", "recipe_seed", "recipe_seed_eq", "expert", "expert_equal_history")
 BUILTIN_REGIMES: dict[str, str] = {
     "naive": "R1_cal_fit",
@@ -66,7 +81,7 @@ BUILTIN_REGIMES: dict[str, str] = {
     "expert": "R1_cal_fit",
     "expert_equal_history": "R2_static",
 }
-RESULT_SCHEMA_VERSION = "ecogym.external_baseline/1"
+RESULT_SCHEMA_VERSION = "ecogym.external_baseline/2"
 DEFAULT_RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
 DATASET_TASKS: dict[str, dict[str, Any]] = {
@@ -187,6 +202,417 @@ def assert_valid_regime(regime: str) -> str:
     if regime not in VALID_REGIMES:
         raise ValueError(f"Invalid regime {regime!r}; expected one of {VALID_REGIMES}")
     return regime
+
+
+def assert_valid_track(track: str | None) -> str | None:
+    if track is None:
+        return None
+    if track not in VALID_TRACKS:
+        raise ValueError(f"Invalid track {track!r}; expected one of {VALID_TRACKS}")
+    return track
+
+
+def default_track_for(method: str, regime: str, extra_meta: Mapping[str, Any] | None = None) -> str:
+    """Infer Four-Track evaluation category when not explicitly supplied."""
+    if method in BUILTIN_METHODS:
+        return TRACK_BUILTIN
+    if regime == "R3_online":
+        return TRACK_R3_ONLINE
+    fam = str((extra_meta or {}).get("family") or "").lower()
+    if fam in ("tsfm", "tabfm", "foundation"):
+        return TRACK_FOUNDATION
+    return TRACK_R2_SCRATCH
+
+
+def set_global_seed(seed: int) -> None:
+    """Seed Python, NumPy, and (when available) PyTorch CPU + CUDA RNGs."""
+    s = int(seed)
+    random.seed(s)
+    np.random.seed(s)
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        torch.manual_seed(s)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(s)
+    except Exception:
+        pass
+
+
+def cuda_compute_capability(device: str | None = None) -> tuple[int, int] | None:
+    """Return ``(major, minor)`` CUDA SM capability for ``device``, or ``None`` if unavailable."""
+    if device is not None:
+        req = str(device).strip().lower()
+        if req in ("cpu", "mps"):
+            return None
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if not torch.cuda.is_available():
+            return None
+        dev_idx = 0
+        if device is not None and ":" in str(device):
+            try:
+                dev_idx = int(str(device).split(":", 1)[1])
+            except ValueError:
+                dev_idx = 0
+        major, minor = torch.cuda.get_device_capability(dev_idx)
+        return (int(major), int(minor))
+    except Exception:
+        return None
+
+
+def select_autocast_dtype(device: str = "auto") -> str:
+    """Select hardware-safe autocast precision (``'bf16'``, ``'fp16'``, or ``'fp32'``).
+
+    Avoids PyTorch >=2.3's ``is_bf16_supported(including_emulation=True)`` Turing T4 trap:
+    - Ampere/Ada/Hopper (``sm >= 8.0``, native bf16): ``'bf16'``
+    - Turing/Volta (``sm < 8.0``, e.g. Colab T4 ``sm_75``): ``'fp16'``
+    - CPU / MPS / no CUDA: ``'fp32'``
+    """
+    req = str(device).strip().lower() if device else "auto"
+    if req in ("cpu", "mps"):
+        return "fp32"
+    cap = cuda_compute_capability(None if req in ("auto", "gpu") else req)
+    if cap is None:
+        return "fp32"
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        try:
+            native_bf16 = bool(torch.cuda.is_bf16_supported(including_emulation=False))
+        except TypeError:
+            native_bf16 = bool(torch.cuda.is_bf16_supported()) and cap >= (8, 0)
+        if native_bf16 and cap >= (8, 0):
+            return "bf16"
+    except Exception:
+        if cap >= (8, 0):
+            return "bf16"
+    return "fp16"
+
+
+def recommended_batch_size(
+    device: str = "auto",
+    base_l4: int = 32,
+    t4_cap: int = 16,
+    a100_cap: int = 64,
+) -> int:
+    """Return a VRAM-safe batch size for Colab T4 (16GB), L4 (24GB), A100 (40GB+), or CPU."""
+    req = str(device).strip().lower() if device else "auto"
+    if req in ("cpu", "mps"):
+        return max(1, int(min(base_l4, t4_cap)))
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            vram_gb = float(props.total_memory) / (1024**3)
+            if vram_gb >= 36.0:
+                return max(1, int(a100_cap))
+            if vram_gb >= 20.0:
+                return max(1, int(base_l4))
+            return max(1, int(min(base_l4, t4_cap)))
+    except Exception:
+        pass
+    return max(1, int(min(base_l4, t4_cap)))
+
+
+def is_oom_error(exc: BaseException) -> bool:
+    """Detect CUDA / MPS / host out-of-memory exceptions."""
+    msg = str(exc).lower()
+    if "out of memory" in msg or "cuda error: out of memory" in msg or "mps backend out of memory" in msg:
+        return True
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        oom_cls = getattr(torch.cuda, "OutOfMemoryError", None)
+        if oom_cls is not None and isinstance(exc, oom_cls):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def clear_accelerator_cache() -> None:
+    """Run GC and empty CUDA / MPS allocator caches safely."""
+    gc.collect()
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        elif hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+            torch.mps.empty_cache()
+    except Exception:
+        pass
+
+
+def run_batched_with_oom_backoff(
+    fn: Callable[..., Any],
+    items: Sequence[Any],
+    batch_size: int,
+    min_batch_size: int = 1,
+) -> tuple[list[Any], int]:
+    """Execute ``fn`` over ``items`` in chunks, automatically halving ``batch_size`` on OOM.
+
+    Supports both ``fn(chunk)`` and ``fn(chunk, current_batch_size)`` callables.
+    Returns ``(results_list, effective_batch_size)``.
+    """
+    n = len(items)
+    bs = max(int(min_batch_size), int(batch_size))
+    min_bs = max(1, int(min_batch_size))
+    if n == 0:
+        return [], bs
+
+    takes_two_args = False
+    try:
+        params = [
+            p
+            for p in inspect.signature(fn).parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        takes_two_args = len(params) >= 2
+    except (TypeError, ValueError):
+        takes_two_args = False
+
+    results: list[Any] = []
+    pos = 0
+    while pos < n:
+        end = min(n, pos + bs)
+        chunk = items[pos:end]
+        try:
+            out = fn(chunk, bs) if takes_two_args else fn(chunk)
+            if isinstance(out, np.ndarray):
+                results.extend([out[i] for i in range(out.shape[0])])
+            else:
+                results.extend(list(out))
+            pos = end
+        except RuntimeError as exc:
+            if is_oom_error(exc) and bs > min_bs:
+                clear_accelerator_cache()
+                bs = max(min_bs, bs // 2)
+                continue
+            raise
+    return results, bs
+
+
+def perturb_sequence_shape(arr: np.ndarray, seed: int = 0) -> np.ndarray:
+    """Return a shape-altered copy of ``arr`` that CANNOT cancel under instance normalization.
+
+    Unlike a constant additive shift (which cancels identically in ``(x - mean(x)) / std(x)``),
+    this applies sign-flip + time-reversal + a non-constant ramp/sinusoid + deterministic noise
+    along the last axis while preserving original dtype and NaN mask.
+    """
+    src = np.asarray(arr)
+    orig_dtype = src.dtype
+    work = src.astype(np.float64, copy=True)
+    if work.size == 0:
+        return src.copy()
+
+    finite_mask = np.isfinite(work)
+    if not np.any(finite_mask):
+        return src.copy()
+
+    rng = np.random.default_rng(int(seed))
+    flat_shape = work.shape
+    length = flat_shape[-1]
+    reshaped = work.reshape(-1, length)
+    fmask = finite_mask.reshape(-1, length)
+
+    t = np.linspace(-1.0, 1.0, length, dtype=np.float64) if length > 1 else np.array([1.0], dtype=np.float64)
+    wave = 1.6 * (t * t - 1.0 / 3.0) + 1.4 * np.sin(5.3 * t + 0.4) - 1.1 * np.cos(9.7 * t - 0.2)
+
+    out = np.full_like(reshaped, np.nan)
+    for row_i in range(reshaped.shape[0]):
+        fm = fmask[row_i]
+        if not np.any(fm):
+            continue
+        vals = reshaped[row_i, fm]
+        mu = float(np.mean(vals))
+        sd = float(np.std(vals))
+        scale = max(sd, 1.0)
+        # Sign-flip around mean + non-linear/non-symmetric wave + noise (cannot cancel on ramps or under RevIN)
+        flipped = mu - (vals - mu)
+        noise = rng.normal(0.0, 0.5 * scale, size=vals.size)
+        pert = flipped + scale * wave[fm] + noise
+        if length == 1:
+            pert = vals * -2.0 + 3.0 * scale
+        out[row_i, fm] = pert
+
+    out = out.reshape(flat_shape)
+    if np.issubdtype(orig_dtype, np.floating):
+        return out.astype(orig_dtype, copy=False)
+    return out
+
+
+def perturb_tsfm_item(item: Any, seed: int = 0) -> Any:
+    """Recursively apply ``perturb_sequence_shape`` to a TSFM input dict, ndarray, or tensor."""
+    if isinstance(item, dict):
+        out: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(item.items()):
+            sub_seed = int(seed) + 31 * (idx + 1)
+            if k == "target":
+                if hasattr(v, "detach") and hasattr(v, "cpu"):
+                    import torch  # type: ignore[import-not-found]
+
+                    arr = perturb_sequence_shape(v.detach().cpu().numpy(), seed=sub_seed)
+                    out[k] = torch.from_numpy(arr).to(device=v.device, dtype=v.dtype)
+                else:
+                    out[k] = perturb_sequence_shape(np.asarray(v), seed=sub_seed)
+            elif isinstance(v, np.ndarray):
+                out[k] = perturb_sequence_shape(v, seed=sub_seed)
+            elif hasattr(v, "detach") and hasattr(v, "cpu"):
+                import torch  # type: ignore[import-not-found]
+
+                arr = perturb_sequence_shape(v.detach().cpu().numpy(), seed=sub_seed)
+                out[k] = torch.from_numpy(arr).to(device=v.device, dtype=v.dtype)
+            elif isinstance(v, dict):
+                out[k] = {
+                    ck: perturb_sequence_shape(np.asarray(cv), seed=sub_seed + ci + 1)
+                    for ci, (ck, cv) in enumerate(v.items())
+                }
+            else:
+                out[k] = copy.deepcopy(v)
+        return out
+    if isinstance(item, np.ndarray):
+        return perturb_sequence_shape(item, seed=seed)
+    if hasattr(item, "detach") and hasattr(item, "cpu"):
+        import torch  # type: ignore[import-not-found]
+
+        arr = perturb_sequence_shape(item.detach().cpu().numpy(), seed=seed)
+        return torch.from_numpy(arr).to(device=item.device, dtype=item.dtype)
+    return copy.deepcopy(item)
+
+
+def verify_batch_independence(
+    predict_batch_fn: Callable[[list[Any]], Any],
+    sample_items: list[Any],
+    perturb_fn: Callable[[Any], Any] | None = None,
+    tol: float = 1e-5,
+) -> dict[str, Any]:
+    """Adversarial 2-item shape-perturbation check guaranteeing zero cross-origin leakage.
+
+    Compares ``predict_batch_fn([item_0, item_1])[0]`` against
+    ``predict_batch_fn([item_0, perturb_fn(item_1)])[0]``. If ``item_0`` changes by more
+    than ``tol * max(1, ||out_0||_inf)`` (or OOMs at batch size 2), returns
+    ``passed=False`` and ``safe_batch_size=1`` so callers isolate every rolling origin.
+    """
+    if len(sample_items) < 2:
+        return {"passed": True, "max_diff": 0.0, "safe_batch_size": None, "n_checked": len(sample_items)}
+
+    perturber = perturb_fn if perturb_fn is not None else perturb_tsfm_item
+    item0, item1 = sample_items[0], sample_items[1]
+    item1_pert = perturber(item1)
+
+    def _first_to_array(raw: Any) -> np.ndarray:
+        first = raw[0]
+        if hasattr(first, "detach") and hasattr(first, "cpu"):
+            return np.asarray(first.detach().float().cpu().numpy(), dtype=np.float64)
+        return np.asarray(first, dtype=np.float64)
+
+    try:
+        out_a = _first_to_array(predict_batch_fn([item0, item1]))
+        out_b = _first_to_array(predict_batch_fn([item0, item1_pert]))
+    except RuntimeError as exc:
+        if is_oom_error(exc):
+            clear_accelerator_cache()
+            return {"passed": False, "max_diff": float("inf"), "safe_batch_size": 1, "n_checked": 2}
+        raise
+
+    fin_a = np.isfinite(out_a)
+    fin_b = np.isfinite(out_b)
+    if out_a.shape != out_b.shape or not np.array_equal(fin_a, fin_b):
+        max_diff = float("inf")
+    elif not np.any(fin_a):
+        max_diff = 0.0
+    else:
+        max_diff = float(np.max(np.abs(out_a[fin_a] - out_b[fin_b])))
+
+    scale = max(1.0, float(np.max(np.abs(out_a[fin_a])))) if np.any(fin_a) else 1.0
+    passed = bool(math.isfinite(max_diff) and max_diff <= float(tol) * scale)
+    return {
+        "passed": passed,
+        "max_diff": max_diff,
+        "safe_batch_size": None if passed else 1,
+        "n_checked": 2,
+    }
+
+
+def select_safe_exog_columns(
+    fit_df: pd.DataFrame,
+    candidate_cols: Sequence[str],
+    *,
+    min_finite_frac: float = 0.05,
+    min_std: float = 1e-8,
+    monotonic_diff_frac: float = 0.98,
+    monotonic_corr_thresh: float = 0.95,
+) -> tuple[list[str], dict[str, str]]:
+    """Strictly ``fit_df``-only domain-general exogenous column filter.
+
+    Drops columns that are missing, too sparse, near-constant, or monotonically
+    drifting (catching cumulative counters without hardcoding holdout column names).
+    Returns ``(kept_columns, dropped_reasons)``.
+    """
+    kept: list[str] = []
+    dropped: dict[str, str] = {}
+    for col in candidate_cols:
+        name = str(col)
+        if name not in fit_df.columns:
+            dropped[name] = "missing_column"
+            continue
+        arr = fit_df[name].to_numpy(dtype=np.float64, copy=False)
+        if arr.size == 0:
+            dropped[name] = "empty"
+            continue
+        fin_mask = np.isfinite(arr)
+        fin_frac = float(np.mean(fin_mask))
+        fin = arr[fin_mask]
+        if fin_frac < float(min_finite_frac) or fin.size < 10:
+            dropped[name] = f"low_finite_frac({fin_frac:.3f})"
+            continue
+        sd = float(np.std(fin))
+        if sd < float(min_std):
+            dropped[name] = f"near_constant(std={sd:.2e})"
+            continue
+
+        # Strictly fit-window monotonicity & linear-trend drift detector
+        idx_fin = np.flatnonzero(fin_mask).astype(np.float64)
+        idx_std = float(np.std(idx_fin))
+        corr = 0.0
+        if idx_std > 1e-12:
+            corr = float(np.corrcoef(idx_fin, fin)[0, 1])
+            if not math.isfinite(corr):
+                corr = 0.0
+        diffs = np.diff(fin)
+        nz = diffs[np.abs(diffs) > 1e-12]
+        dir_frac = float(max(np.mean(nz > 0.0), np.mean(nz < 0.0))) if nz.size >= 5 else 0.0
+        if abs(corr) >= float(monotonic_corr_thresh) or (
+            nz.size >= 10 and dir_frac >= float(monotonic_diff_frac) and abs(corr) >= 0.85
+        ):
+            dropped[name] = f"monotonic_drift(corr={corr:+.3f},dir={dir_frac:.3f})"
+            continue
+
+        # Strictly fit-window daily-resetting sawtooth cumulative counter detector
+        # (e.g., cumulative_irrigation resetting to 0 at midnight -> linear corr < 0.95).
+        if nz.size >= 15:
+            min_v = float(np.min(fin))
+            max_v = float(np.max(fin))
+            rng_v = max(max_v - min_v, 1e-12)
+            pos_nz = nz[nz > 0.0]
+            neg_nz = nz[nz < 0.0]
+            pos_frac = float(pos_nz.size) / float(nz.size)
+            if min_v >= -1e-6 and min_v <= 0.05 * rng_v and pos_frac >= 0.82 and neg_nz.size >= 5 and pos_nz.size >= 10:
+                neg_idx = np.flatnonzero(diffs < -1e-12)
+                reset_near_min = float(np.mean(fin[neg_idx + 1] <= min_v + 0.15 * rng_v)) if neg_idx.size else 0.0
+                med_ratio = float(np.median(np.abs(neg_nz))) / max(float(np.median(pos_nz)), 1e-12)
+                if reset_near_min >= 0.50 and med_ratio >= 3.0:
+                    dropped[name] = (
+                        f"sawtooth_cumulative(pos={pos_frac:.3f},reset={reset_near_min:.2f},ratio={med_ratio:.1f})"
+                    )
+                    continue
+
+        kept.append(name)
+    return kept, dropped
 
 
 def dataset_tasks(dataset: str, split: str = "all") -> tuple[str, ...]:
@@ -382,6 +808,22 @@ def _steps_to_datetime_index(steps: np.ndarray, step: str) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(ecogym_timestamps(steps, step), name="time")
 
 
+def index_to_unix_steps(index: pd.DatetimeIndex, step: str = "1h") -> np.ndarray:
+    """Convert any pandas DatetimeIndex (pandas 2.x or 3.x) into exact integer Unix steps.
+
+    Uses ``1970-01-01T00:00`` epoch so ``mod 24`` (hour-of-day) AND ``mod 168`` (hour-of-week)
+    are 100% consistent across ``fit_df`` and ``CausalBatch``.
+    """
+    unit = "h" if step == "1h" else "D"
+    return index.to_numpy(dtype=f"datetime64[{unit}]").astype(np.int64)
+
+
+def steps_to_unix_steps(steps: np.ndarray, step: str = "1h") -> np.ndarray:
+    """Convert ``ecogym`` integer steps (1899-12-30 epoch) into exact integer Unix steps."""
+    unit = "h" if step == "1h" else "D"
+    return ecogym_timestamps(np.asarray(steps, dtype=np.int64), step).astype(f"datetime64[{unit}]").astype(np.int64)
+
+
 def _build_dataframe(steps: np.ndarray, values: np.ndarray, columns: Sequence[str], step: str) -> pd.DataFrame:
     return pd.DataFrame(
         np.asarray(values, dtype=np.float64).copy(),
@@ -430,6 +872,20 @@ def result_path(dataset: str, method: str, results_dir: str | Path = DEFAULT_RES
     return Path(results_dir) / dataset / f"{safe_method_filename(method)}.json"
 
 
+def task_checkpoint_path(
+    dataset: str,
+    method: str,
+    episode: str,
+    results_dir: str | Path = DEFAULT_RESULTS_DIR,
+    *,
+    seed: int | None = None,
+) -> Path:
+    """Path to an atomic per-task checkpoint under ``<results_dir>/<dataset>/.tasks/<method>/``."""
+    ep_safe = safe_method_filename(episode)
+    suffix = f"_seed{int(seed)}" if seed is not None else ""
+    return Path(results_dir) / dataset / ".tasks" / safe_method_filename(method) / f"{ep_safe}{suffix}.json"
+
+
 def save_result_json(path: str | Path, payload: Mapping[str, Any]) -> Path:
     """Atomically write strictly RFC-8259 JSON (no NaN/Infinity literals)."""
     target = Path(path)
@@ -452,6 +908,76 @@ def save_result_json(path: str | Path, payload: Mapping[str, Any]) -> Path:
 
 def load_result_json(path: str | Path) -> dict[str, Any]:
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def compute_causal_ewma_diurnal(
+    steps: np.ndarray,
+    values: np.ndarray,
+    horizons: Sequence[int],
+    *,
+    alpha: float = 0.25,
+    fallback_median: float = 0.0,
+) -> tuple[dict[int, np.ndarray], np.ndarray, np.ndarray]:
+    """Purely deterministic strictly causal 24-hour EWMA diurnal filter (zero learned parameters).
+
+    At each timestamp ``t = steps[i]`` (``hod = t % 24``):
+    - Computes pre-update same-hour innovation ``a(t) = y(t) - P_pre[hod]`` (``0.0`` on first hit;
+      smooth ``0.5 * prev_a`` decay when ``y(t)`` is NaN without zero-reset spike on next valid step).
+    - Updates ``P[hod] = (1 - alpha) * P[hod] + alpha * y(t)`` strictly causally using ONLY ``y(t)``.
+    - Computes exact timestamp ``t - 1`` innovation difference ``da(t) = a(t) - a(t - 1)`` (``0.0`` if
+      ``t - 1`` was absent or NaN).
+    - Reads horizon anchor ``P_t[(t + h) % 24]`` (fallback ``last_valid`` -> ``fallback_median``).
+
+    Returns ``(anchors_by_h, anom_feat, da_feat)`` each of length ``len(steps)``.
+    """
+    s_arr = np.asarray(steps, dtype=np.int64)
+    y_arr = np.asarray(values, dtype=np.float64)
+    n = int(s_arr.size)
+    h_list = [int(h) for h in horizons]
+    anchors: dict[int, np.ndarray] = {h: np.empty(n, dtype=np.float64) for h in h_list}
+    anom_out = np.empty(n, dtype=np.float64)
+    da_out = np.empty(n, dtype=np.float64)
+    if n == 0:
+        return anchors, anom_out, da_out
+
+    prof = np.full(24, np.nan, dtype=np.float64)
+    a_rate = float(alpha)
+    one_m_a = 1.0 - a_rate
+    last_y = float(fallback_median)
+    prev_a = float("nan")
+    prev_t: int | None = None
+
+    for i in range(n):
+        t = int(s_arr[i])
+        hod = t % 24
+        y = float(y_arr[i])
+        is_adj = prev_t is not None and (t - prev_t) == 1
+        if math.isfinite(y):
+            p_cur = float(prof[hod])
+            if math.isfinite(p_cur):
+                a = y - p_cur
+                prof[hod] = one_m_a * p_cur + a_rate * y
+            else:
+                a = 0.0
+                prof[hod] = y
+            last_y = y
+            da = (a - prev_a) if (is_adj and math.isfinite(prev_a)) else 0.0
+            a_feat = a
+            next_prev_a = a
+        else:
+            a_feat = (0.5 * prev_a) if (is_adj and math.isfinite(prev_a)) else 0.0
+            da = 0.0
+            next_prev_a = float("nan")
+
+        anom_out[i] = a_feat
+        da_out[i] = da
+        for h in h_list:
+            p_fut = float(prof[(t + h) % 24])
+            anchors[h][i] = p_fut if math.isfinite(p_fut) else last_y
+        prev_a = next_prev_a
+        prev_t = t
+
+    return anchors, anom_out, da_out
 
 
 class CausalBatch:
@@ -506,6 +1032,9 @@ class CausalBatch:
         origin_steps.setflags(write=False)
         self.origin_steps: np.ndarray = origin_steps
         self.origin_times: pd.DatetimeIndex = _steps_to_datetime_index(origin_steps, self.step)
+        origin_unix = steps_to_unix_steps(origin_steps, self.step)
+        origin_unix.setflags(write=False)
+        self.origin_unix_steps: np.ndarray = origin_unix
 
         if regime == "R1_cal_fit":
             cal_start, cal_end = bench.partitions.intervals["calibration_fit"][self.episode]
@@ -520,7 +1049,11 @@ class CausalBatch:
         self._fit_values: np.ndarray = fit_values_arr
         self.fit_steps: np.ndarray = fit_steps_arr
         self.fit_times: pd.DatetimeIndex = _steps_to_datetime_index(self.fit_steps, self.step)
+        fit_unix = steps_to_unix_steps(fit_steps_arr, self.step)
+        fit_unix.setflags(write=False)
+        self.fit_unix_steps: np.ndarray = fit_unix
         self._fill_cache: dict[tuple[str, int], np.ndarray] = {}
+        self._ewma_cache: dict[tuple[str, float, tuple[int, ...], float], tuple[dict[int, np.ndarray], np.ndarray, np.ndarray]] = {}
         self._zeros_episode: np.ndarray = np.zeros(all_steps.size, dtype=np.int32)
         self._zeros_episode.setflags(write=False)
 
@@ -642,6 +1175,44 @@ class CausalBatch:
         rows, win_pos = np.nonzero(valid)
         out[rows, win_pos, :] = src[clipped[rows, win_pos], :]
         return out
+
+    def causal_ewma_diurnal(
+        self,
+        column: str,
+        horizons: Sequence[int],
+        *,
+        alpha: float = 0.25,
+        fallback_median: float = 0.0,
+    ) -> tuple[dict[int, np.ndarray], np.ndarray, np.ndarray]:
+        """Strictly causal 24-hour EWMA diurnal anchor + same-hour innovation ``(a, da)`` at each origin.
+
+        Runs ``compute_causal_ewma_diurnal`` sequentially over ``[fit; stream]`` and slices ONLY
+        at ``_origin_pos``, guaranteeing every origin depends strictly on ``step <= origin_step``.
+        """
+        if column not in self._col_index:
+            raise KeyError(f"Unknown visible column {column!r}; available: {self.columns}")
+        h_tuple = tuple(sorted({int(h) for h in horizons}))
+        key = (column, round(float(alpha), 8), h_tuple, round(float(fallback_median), 8))
+        cached = self._ewma_cache.get(key)
+        if cached is None:
+            unix_all = steps_to_unix_steps(self._all_steps, self.step)
+            vals = self._all_values[:, self._col_index[column]]
+            anc_all, anom_all, da_all = compute_causal_ewma_diurnal(
+                unix_all, vals, h_tuple, alpha=alpha, fallback_median=fallback_median
+            )
+            pos = self._origin_pos
+            sliced = (
+                {h: anc_all[h][pos].copy() for h in h_tuple},
+                anom_all[pos].copy(),
+                da_all[pos].copy(),
+            )
+            self._ewma_cache[key] = sliced
+            cached = sliced
+        return (
+            {h: cached[0][h].copy() for h in h_tuple},
+            cached[1].copy(),
+            cached[2].copy(),
+        )
 
     def iter_origins(self, lookback: int | None = None) -> Iterator[tuple[int, pd.Timestamp, pd.DataFrame]]:
         """Yield ``(origin_idx, origin_timestamp, causal_history_df)`` strictly causally."""
@@ -816,6 +1387,44 @@ def _extract_batch_forecast(
     return predicted
 
 
+def _slice_stage_data(data: StageData, max_origins: int | None) -> StageData:
+    """Slice ``StageData`` to its first ``max_origins`` eligible origins (for fast smoke checks)."""
+    if max_origins is None or max_origins <= 0 or max_origins >= data.size:
+        return data
+    k = int(max_origins)
+    sel = np.arange(k, dtype=np.int64)
+    return StageData(
+        name=data.name,
+        origins=data.origins.take(sel),
+        cells=data.cells,
+        observed=data.observed[:, :k].copy(),
+        baseline=data.baseline[:, :k].copy(),
+        blocks=data.blocks[:k].copy(),
+        scales=data.scales,
+        weights=data.weights,
+    )
+
+
+def _slice_stream_and_stage(stream: Stream, data: StageData, max_origins: int | None) -> tuple[Stream, StageData]:
+    """Synchronously truncate ``Stream`` and ``StageData`` to the first ``max_origins`` eligible origins."""
+    if max_origins is None or max_origins <= 0 or max_origins >= data.size:
+        return stream, data
+    k = int(max_origins)
+    sliced_data = _slice_stage_data(data, k)
+    ask_sub = stream.ask[:k].copy()
+    last_pos = int(ask_sub[-1]) + 1 if ask_sub.size else 0
+    sliced_stream = Stream(
+        stage=stream.stage,
+        columns=stream.columns,
+        fit_time=stream.fit_time,
+        fit_values=stream.fit_values,
+        time=stream.time[:last_pos].copy(),
+        values=stream.values[:last_pos].copy(),
+        ask=ask_sub,
+    )
+    return sliced_stream, sliced_data
+
+
 def evaluate_builtin(
     task_ref: str,
     builtin_name: str,
@@ -824,6 +1433,8 @@ def evaluate_builtin(
     results_dir: str | Path | None = None,
     data_root: str | Path | None = None,
     stage: str = ALLOWED_STAGE,
+    max_origins: int | None = None,
+    extra_meta: Mapping[str, Any] | None = None,
 ) -> TaskResult:
     """Evaluate a built-in ``ecogym`` reference method with bit-for-bit parity."""
     assert_allowed_stage(stage)
@@ -856,6 +1467,21 @@ def evaluate_builtin(
         evaluation = bench.evaluate(bench.preset("expert"), stage, equal_history=True)
     else:
         raise ValueError(f"Unhandled builtin {builtin_name!r}")
+
+    task_extra = copy.deepcopy(dict(extra_meta or {}))
+    if max_origins is not None and 0 < int(max_origins) < data.size:
+        k = int(max_origins)
+        sliced_data = _slice_stage_data(data, k)
+        evaluation = Evaluation(
+            evaluation.genome,
+            sliced_data,
+            evaluation.predicted[:, :k].copy(),
+            evaluation.clipped.copy(),
+            evaluation.fit,
+        )
+        task_extra["max_origins"] = k
+        task_extra["smoke_truncated"] = True
+
     wall = time.monotonic() - t0
     return _evaluation_to_task_result(
         bench,
@@ -864,6 +1490,7 @@ def evaluate_builtin(
         regime=regime,
         fit_seconds=wall,
         wall_seconds=wall,
+        extra=task_extra,
     )
 
 
@@ -878,6 +1505,7 @@ def evaluate_method(
     data_root: str | Path | None = None,
     stage: str = ALLOWED_STAGE,
     seed: int = 0,
+    max_origins: int | None = None,
     extra_meta: Mapping[str, Any] | None = None,
 ) -> TaskResult:
     """Evaluate a predictor on one ``ecogym`` task strictly on ``model_selection``.
@@ -888,10 +1516,11 @@ def evaluate_method(
     - Fitted once via ``predictor.fit(fit_df)`` where ``fit_df`` contains ONLY
       rows strictly before ``model_selection`` starts (or ``calibration_fit`` for
       ``R1_cal_fit``).
+    - May populate ``predictor.runtime_meta`` (dict) during ``fit`` / prediction;
+      it is copied per task (never mutating caller's shared ``extra_meta``).
     - Evaluated according to ``regime``:
-      * ``R2_static`` (or ``R1_cal_fit``): supports ``predict_causal(batch: CausalBatch)``
-        (preferred for fast vectorized / batched GPU models), ``forecast_step(ts, row)``,
-        or ``forecast(history_df)``. Parameters must remain frozen after ``fit()``.
+      * ``R2_static`` (or ``R1_cal_fit``): supports ``predict_causal(batch: CausalBatch)``,
+        ``forecast_step(ts, row)``, or ``forecast(history_df)``.
       * ``R3_online``: exact ``causal_stream/2`` step-by-step streaming over every row
         of ``model_selection`` via ``forecast_step(ts, row)`` or ``forecast(history_df)``.
     """
@@ -910,43 +1539,69 @@ def evaluate_method(
             results_dir=results_dir,
             data_root=data_root,
             stage=stage,
+            max_origins=max_origins,
+            extra_meta=extra_meta,
         )
 
     del hardware, results_dir  # recorded at dataset-level JSON by evaluate_dataset
-    random.seed(seed)
-    np.random.seed(seed)
+    set_global_seed(seed)
 
     bench = open_bench(task_ref, data_root=data_root)
-    stream, data = stage_stream(bench, stage)
+    raw_stream, raw_data = stage_stream(bench, stage)
+    stream, data = _slice_stream_and_stage(raw_stream, raw_data, max_origins)
     spec = predictor_spec(bench)
     targets = tuple(bench.task.target_names)
     horizons = tuple(bench.task.horizons)
     fit_df = _fit_frame_for_regime(bench, stream, regime)
 
+    task_extra = copy.deepcopy(dict(extra_meta or {}))
+    task_extra["seed"] = int(seed)
+    if max_origins is not None and 0 < int(max_origins) < raw_data.size:
+        task_extra["max_origins"] = int(max_origins)
+        task_extra["smoke_truncated"] = True
+
     t_start = time.monotonic()
-    predictor = make_predictor(spec)
+    accepts_seed = False
+    try:
+        sig = inspect.signature(make_predictor)
+        accepts_seed = "seed" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_seed = False
+    predictor = make_predictor(spec, seed=int(seed)) if accepts_seed else make_predictor(spec)
+    # Isolate predictor.runtime_meta if the predictor didn't create its own fresh dict
+    if isinstance(getattr(predictor, "runtime_meta", None), dict) and predictor.runtime_meta is extra_meta:
+        predictor.runtime_meta = {}
     t_fit_start = time.monotonic()
     predictor.fit(fit_df.copy())
     fit_seconds = time.monotonic() - t_fit_start
 
     has_causal_batch = callable(getattr(predictor, "predict_causal", None))
+    has_online_causal = callable(getattr(predictor, "predict_online_causal", None))
     has_step = callable(getattr(predictor, "forecast_step", None))
     has_forecast = callable(getattr(predictor, "forecast", None))
 
     if regime == "R3_online":
-        if not (has_step or has_forecast):
-            raise TypeError(
-                f"Method {method!r} in R3_online must implement forecast_step(ts, row) or forecast(history_df)."
+        if has_online_causal:
+            batch = CausalBatch(bench, stream, data, spec, regime=regime)
+            raw = predictor.predict_online_causal(batch)
+            predicted = _extract_batch_forecast(raw, targets, horizons, data.size)
+        elif has_step or has_forecast:
+            predicted = _run_stream(
+                predictor,
+                stream,
+                bench.frame.step,
+                targets,
+                horizons,
+                use_step=has_step,
+                only_asked=False,
             )
-        predicted = _run_stream(
-            predictor,
-            stream,
-            bench.frame.step,
-            targets,
-            horizons,
-            use_step=has_step,
-            only_asked=False,
-        )
+        else:
+            raise TypeError(
+                f"Method {method!r} in R3_online must implement forecast_step(ts, row), "
+                "forecast(history_df), or predict_online_causal(batch)."
+            )
     else:
         if has_causal_batch:
             batch = CausalBatch(bench, stream, data, spec, regime=regime)
@@ -979,6 +1634,11 @@ def evaluate_method(
             )
 
     wall_seconds = time.monotonic() - t_start
+    pred_meta = getattr(predictor, "runtime_meta", None)
+    if isinstance(pred_meta, Mapping):
+        for mk, mv in pred_meta.items():
+            task_extra[str(mk)] = copy.deepcopy(mv)
+
     run = Run(
         predicted=predicted,
         status="ok",
@@ -995,7 +1655,7 @@ def evaluate_method(
         regime=regime,
         fit_seconds=fit_seconds,
         wall_seconds=wall_seconds,
-        extra=extra_meta,
+        extra=task_extra,
     )
 
 
@@ -1066,6 +1726,63 @@ def _aggregate_keyed_means(
     return out
 
 
+def _aggregate_task_extras(
+    base_extra: Mapping[str, Any] | None,
+    task_items: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Merge dataset-level base metadata with clean aggregations of per-task runtime telemetry."""
+    merged = copy.deepcopy(dict(base_extra or {}))
+    per_task_extras = [t.get("extra") or {} for t in task_items if isinstance(t.get("extra"), Mapping)]
+    if not per_task_extras:
+        return merged
+
+    # Aggregate standard audit telemetry safely across tasks instead of overwriting with last task
+    max_diffs = [
+        float(e["batch_independence_max_diff"])
+        for e in per_task_extras
+        if isinstance(e.get("batch_independence_max_diff"), (int, float))
+        and math.isfinite(float(e["batch_independence_max_diff"]))
+    ]
+    if max_diffs:
+        merged["batch_independence_max_diff"] = max(max_diffs)
+        merged["batch_independence_passed"] = all(
+            bool(e.get("batch_independence_passed", True)) for e in per_task_extras if "batch_independence_max_diff" in e
+        )
+
+    eff_bs = [
+        int(e["effective_batch_size"])
+        for e in per_task_extras
+        if isinstance(e.get("effective_batch_size"), (int, float)) and not isinstance(e.get("effective_batch_size"), bool)
+    ]
+    if eff_bs:
+        merged["effective_batch_size_min"] = min(eff_bs)
+        merged["effective_batch_size_max"] = max(eff_bs)
+
+    for str_key in ("backend_used", "runtime_mode", "mode_used", "autocast_dtype"):
+        vals = sorted({str(e[str_key]) for e in per_task_extras if e.get(str_key) is not None})
+        if len(vals) == 1:
+            merged[str_key] = vals[0]
+        elif len(vals) > 1:
+            merged[str_key] = vals
+
+    for kw_key in ("cross_learning_kwargs",):
+        for e in per_task_extras:
+            if isinstance(e.get(kw_key), Mapping):
+                merged[kw_key] = dict(e[kw_key])
+                break
+
+    for mean_key in ("mean_best_epoch", "y_scale"):
+        vals = [
+            float(e[mean_key])
+            for e in per_task_extras
+            if isinstance(e.get(mean_key), (int, float)) and math.isfinite(float(e[mean_key]))
+        ]
+        if vals:
+            merged[f"{mean_key}_mean"] = round(float(np.mean(vals)), 4)
+
+    return merged
+
+
 def summarize_dataset_results(
     dataset: str,
     task_results: Mapping[str, Mapping[str, Any]],
@@ -1074,24 +1791,43 @@ def summarize_dataset_results(
     regime: str,
     hardware: str | Mapping[str, Any] | None = None,
     seed: int = 0,
+    track: str | None = None,
+    tasks_requested: Sequence[str] | None = None,
+    max_origins: int | None = None,
+    seeds: Sequence[int] | None = None,
+    seed_scores: Mapping[str, Mapping[str, float | None]] | None = None,
+    seed_task_scores: Mapping[str, Mapping[str, float | None]] | None = None,
+    score_std: Mapping[str, float | None] | None = None,
     extra_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble standardized dataset-level result JSON payload from per-task result dicts."""
     if dataset not in DATASET_TASKS:
         raise KeyError(f"Unknown dataset {dataset!r}; known: {', '.join(ALL_DATASETS)}")
+    assert_valid_track(track)
     info = DATASET_TASKS[dataset]
     hw = detect_hardware(hardware)
-    train_refs = tuple(info["train"])
-    holdout_refs = tuple(info["holdout"])
-    all_refs = train_refs + holdout_refs
+    full_train_refs = tuple(info["train"])
+    full_holdout_refs = tuple(info["holdout"])
+    full_all_refs = full_train_refs + full_holdout_refs
+
+    req_refs = tuple(tasks_requested) if tasks_requested is not None else full_all_refs
+    is_subset = set(req_refs) != set(full_all_refs)
+    train_refs = tuple(r for r in req_refs if r in full_train_refs)
+    holdout_refs = tuple(r for r in req_refs if r in full_holdout_refs)
 
     train_items = [task_results[r] for r in train_refs if r in task_results]
     holdout_items = [task_results[r] for r in holdout_refs if r in task_results]
-    all_items = [task_results[r] for r in all_refs if r in task_results]
+    all_items = [task_results[r] for r in req_refs if r in task_results]
 
-    train_complete = len(train_items) == len(train_refs) and all(t.get("status") == "ok" for t in train_items)
-    holdout_complete = len(holdout_items) == len(holdout_refs) and all(t.get("status") == "ok" for t in holdout_items)
-    all_complete = train_complete and holdout_complete
+    train_complete = bool(train_refs) and len(train_items) == len(train_refs) and all(
+        t.get("status") == "ok" for t in train_items
+    )
+    holdout_complete = bool(holdout_refs) and len(holdout_items) == len(holdout_refs) and all(
+        t.get("status") == "ok" for t in holdout_items
+    )
+    all_complete = len(all_items) == len(req_refs) and len(req_refs) > 0 and all(
+        t.get("status") == "ok" for t in all_items
+    )
 
     train_mean = _mean_or_none([t.get("score") for t in train_items]) if train_complete else None
     holdout_mean = _mean_or_none([t.get("score") for t in holdout_items]) if holdout_complete else None
@@ -1103,7 +1839,11 @@ def summarize_dataset_results(
     wall_seconds = round(sum(float(t.get("wall_seconds") or 0.0) for t in all_items), 4)
     fit_seconds = round(sum(float(t.get("fit_seconds") or 0.0) for t in all_items), 4)
 
-    errors = [f"{r}: {task_results[r].get('error')}" for r in all_refs if r in task_results and task_results[r].get("error")]
+    errors = [
+        f"{r}: {task_results[r].get('error')}"
+        for r in req_refs
+        if r in task_results and task_results[r].get("error")
+    ]
     if all_complete and coverage_min >= 1.0 - 1e-12:
         status = "ok"
     elif any(t.get("status") == "ok" for t in all_items):
@@ -1111,42 +1851,58 @@ def summarize_dataset_results(
     else:
         status = "error"
 
-    return _sanitize_json(
-        {
-            "schema": RESULT_SCHEMA_VERSION,
-            "dataset": dataset,
-            "domain": info["domain"],
-            "suite": info["suite"],
-            "stage": ALLOWED_STAGE,
-            "method": method,
-            "regime": regime,
-            "status": status,
-            "error": "; ".join(errors) if errors else None,
-            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "seed": seed,
-            "hardware": hw,
-            "hardware_label": hw.get("label", "unknown"),
-            "train_mean": train_mean,
-            "holdout_mean": holdout_mean,
-            "all_mean": all_mean,
-            "coverage_min": coverage_min,
-            "coverage_mean": coverage_mean,
-            "fit_seconds": fit_seconds,
-            "wall_seconds": wall_seconds,
-            "horizon_means": {
-                "train": _aggregate_keyed_means(train_items, "horizons") if train_items else {},
-                "holdout": _aggregate_keyed_means(holdout_items, "horizons") if holdout_items else {},
-                "all": _aggregate_keyed_means(all_items, "horizons") if all_items else {},
-            },
-            "target_means": {
-                "train": _aggregate_keyed_means(train_items, "targets") if train_items else {},
-                "holdout": _aggregate_keyed_means(holdout_items, "targets") if holdout_items else {},
-                "all": _aggregate_keyed_means(all_items, "targets") if all_items else {},
-            },
-            "tasks": {r: dict(task_results[r]) for r in all_refs if r in task_results},
-            "extra": dict(extra_meta or {}),
-        }
-    )
+    resolved_track = track if track is not None else default_track_for(method, regime, extra_meta)
+    merged_extra = _aggregate_task_extras(extra_meta, all_items)
+    if is_subset:
+        merged_extra["is_subset"] = True
+        merged_extra["requested_tasks"] = list(req_refs)
+    if max_origins is not None and int(max_origins) > 0:
+        merged_extra["max_origins"] = int(max_origins)
+        merged_extra["smoke_truncated"] = True
+
+    payload: dict[str, Any] = {
+        "schema": RESULT_SCHEMA_VERSION,
+        "dataset": dataset,
+        "domain": info["domain"],
+        "suite": info["suite"],
+        "stage": ALLOWED_STAGE,
+        "method": method,
+        "regime": regime,
+        "track": resolved_track,
+        "status": status,
+        "error": "; ".join(errors) if errors else None,
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "seed": seed,
+        "seeds": [int(s) for s in seeds] if seeds else [int(seed)],
+        "hardware": hw,
+        "hardware_label": hw.get("label", "unknown"),
+        "train_mean": train_mean,
+        "holdout_mean": holdout_mean,
+        "all_mean": all_mean,
+        "coverage_min": coverage_min,
+        "coverage_mean": coverage_mean,
+        "fit_seconds": fit_seconds,
+        "wall_seconds": wall_seconds,
+        "horizon_means": {
+            "train": _aggregate_keyed_means(train_items, "horizons") if train_items else {},
+            "holdout": _aggregate_keyed_means(holdout_items, "horizons") if holdout_items else {},
+            "all": _aggregate_keyed_means(all_items, "horizons") if all_items else {},
+        },
+        "target_means": {
+            "train": _aggregate_keyed_means(train_items, "targets") if train_items else {},
+            "holdout": _aggregate_keyed_means(holdout_items, "targets") if holdout_items else {},
+            "all": _aggregate_keyed_means(all_items, "targets") if all_items else {},
+        },
+        "tasks": {r: dict(task_results[r]) for r in req_refs if r in task_results},
+        "extra": merged_extra,
+    }
+    if seed_scores is not None:
+        payload["seed_scores"] = dict(seed_scores)
+    if seed_task_scores is not None:
+        payload["seed_task_scores"] = {str(sk): dict(sv) for sk, sv in seed_task_scores.items()}
+    if score_std is not None:
+        payload["score_std"] = dict(score_std)
+    return _sanitize_json(payload)
 
 
 def record_skipped_method(
@@ -1157,14 +1913,17 @@ def record_skipped_method(
     reason: str,
     hardware: str | Mapping[str, Any] | None = None,
     results_dir: str | Path = DEFAULT_RESULTS_DIR,
+    track: str | None = None,
     extra_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Persist a transparent ``status='skipped'`` record (e.g. gated HF weights or missing optional pkg)."""
     if dataset not in DATASET_TASKS:
         raise KeyError(f"Unknown dataset {dataset!r}")
     assert_valid_regime(regime)
+    assert_valid_track(track)
     info = DATASET_TASKS[dataset]
     hw = detect_hardware(hardware)
+    resolved_track = track if track is not None else default_track_for(method, regime, extra_meta)
     payload = _sanitize_json(
         {
             "schema": RESULT_SCHEMA_VERSION,
@@ -1174,10 +1933,12 @@ def record_skipped_method(
             "stage": ALLOWED_STAGE,
             "method": method,
             "regime": regime,
+            "track": resolved_track,
             "status": "skipped",
             "error": str(reason),
             "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "seed": None,
+            "seeds": [],
             "hardware": hw,
             "hardware_label": hw.get("label", "unknown"),
             "train_mean": None,
@@ -1190,11 +1951,141 @@ def record_skipped_method(
             "horizon_means": {"train": {}, "holdout": {}, "all": {}},
             "target_means": {"train": {}, "holdout": {}, "all": {}},
             "tasks": {},
-            "extra": dict(extra_meta or {}),
+            "extra": copy.deepcopy(dict(extra_meta or {})),
         }
     )
     save_result_json(result_path(dataset, method, results_dir), payload)
     return payload
+
+
+def _load_valid_task_checkpoint(
+    ckpt_path: Path,
+    *,
+    task_ref: str,
+    regime: str,
+    seed: int,
+    max_origins: int | None,
+) -> dict[str, Any] | None:
+    if not ckpt_path.is_file():
+        return None
+    try:
+        data = load_result_json(ckpt_path)
+    except Exception:
+        return None
+    if (
+        data.get("status") != "ok"
+        or data.get("stage") != ALLOWED_STAGE
+        or data.get("task") != task_ref
+        or data.get("regime") != regime
+    ):
+        return None
+    cov = data.get("coverage")
+    if not isinstance(cov, (int, float)) or float(cov) < 1.0 - 1e-12:
+        return None
+    extra = data.get("extra") or {}
+    if extra.get("seed") is not None and int(extra["seed"]) != int(seed):
+        return None
+    ckpt_mo = extra.get("max_origins")
+    if (max_origins is None) != (ckpt_mo is None):
+        return None
+    if max_origins is not None and int(ckpt_mo) != int(max_origins):
+        return None
+    return data
+
+
+def _merge_multiseed_task_results(per_seed: Mapping[int, dict[str, Any]]) -> dict[str, Any]:
+    """Combine per-seed ``TaskResult`` dicts for one task into a single averaged task dict."""
+    seed_list = sorted(per_seed)
+    items = [per_seed[s] for s in seed_list]
+    base = copy.deepcopy(items[0])
+    ok_all = all(it.get("status") == "ok" for it in items)
+    scores = [float(it["score"]) for it in items if isinstance(it.get("score"), (int, float)) and math.isfinite(it["score"])]
+    coverages = [float(it.get("coverage") or 0.0) for it in items]
+    base["status"] = "ok" if (ok_all and len(scores) == len(items) and min(coverages) >= 1.0 - 1e-12) else (
+        "partial" if any(it.get("status") == "ok" for it in items) else "error"
+    )
+    errs = [f"seed={s}: {per_seed[s].get('error')}" for s in seed_list if per_seed[s].get("error")]
+    base["error"] = "; ".join(errs) if errs else None
+    base["score"] = float(np.mean(scores)) if len(scores) == len(items) and scores else None
+    base["coverage"] = min(coverages) if coverages else 0.0
+    base["clipped"] = int(sum(int(it.get("clipped") or 0) for it in items))
+    base["fit_seconds"] = round(sum(float(it.get("fit_seconds") or 0.0) for it in items), 4)
+    base["wall_seconds"] = round(sum(float(it.get("wall_seconds") or 0.0) for it in items), 4)
+    base["horizons"] = _aggregate_keyed_means(items, "horizons")
+    base["targets"] = _aggregate_keyed_means(items, "targets")
+
+    # Average nested rmse & baseline_rmse across all seeds (not seed-0 only)
+    for nested_field in ("rmse", "baseline_rmse"):
+        merged_nested: dict[str, dict[str, float | None]] = {}
+        all_targets = sorted({str(t) for it in items for t in (it.get(nested_field) or {})})
+        for t in all_targets:
+            all_h = sorted(
+                {str(h) for it in items for h in ((it.get(nested_field) or {}).get(t) or {})},
+                key=lambda x: (int(x) if x.isdigit() else 999999, x),
+            )
+            merged_nested[t] = {}
+            for h in all_h:
+                vals = [
+                    float(v)
+                    for it in items
+                    for v in [((it.get(nested_field) or {}).get(t) or {}).get(h)]
+                    if isinstance(v, (int, float)) and math.isfinite(float(v))
+                ]
+                merged_nested[t][h] = float(np.mean(vals)) if len(vals) == len(items) and vals else None
+        base[nested_field] = merged_nested
+
+    # Average per-cell metrics across all seeds (matched by (target, horizon))
+    seed_cell_maps = [
+        {(str(c.get("target")), int(c.get("horizon", 0))): c for c in (it.get("cells") or []) if isinstance(c, Mapping)}
+        for it in items
+    ]
+    merged_cells: list[dict[str, Any]] = []
+    for cell_template in (base.get("cells") or []):
+        if not isinstance(cell_template, Mapping):
+            continue
+        ckey = (str(cell_template.get("target")), int(cell_template.get("horizon", 0)))
+        matched = [cm[ckey] for cm in seed_cell_maps if ckey in cm]
+        mcell = copy.deepcopy(dict(cell_template))
+        for num_k in ("rmse", "baseline_rmse", "skill", "objective", "coverage"):
+            vals = [
+                float(c[num_k])
+                for c in matched
+                if isinstance(c.get(num_k), (int, float)) and not isinstance(c.get(num_k), bool) and math.isfinite(float(c[num_k]))
+            ]
+            if vals:
+                mcell[num_k] = float(np.mean(vals)) if len(vals) == len(items) else None
+        merged_cells.append(mcell)
+    base["cells"] = merged_cells
+
+    extra = copy.deepcopy(base.get("extra") or {})
+    extra["seeds"] = seed_list
+    extra["seed_scores"] = {str(s): per_seed[s].get("score") for s in seed_list}
+    extra["score_std"] = float(np.std(scores, ddof=1)) if len(scores) >= 2 else 0.0
+    base["extra"] = extra
+    return base
+
+
+def _resolve_requested_tasks(dataset: str, tasks: Sequence[str] | None) -> tuple[str, ...]:
+    all_refs = dataset_tasks(dataset, split="all")
+    if tasks is None:
+        return all_refs
+    ep_to_ref = {task_episode(r): r for r in all_refs}
+    resolved: list[str] = []
+    for tok in tasks:
+        if tok in all_refs:
+            ref = tok
+        elif tok in ep_to_ref:
+            ref = ep_to_ref[tok]
+        else:
+            raise KeyError(
+                f"Unknown task/episode {tok!r} for dataset {dataset!r}; "
+                f"valid episodes: {sorted(ep_to_ref)} or refs: {list(all_refs)}"
+            )
+        if ref not in resolved:
+            resolved.append(ref)
+    if not resolved:
+        raise ValueError(f"Empty tasks list for dataset {dataset!r}")
+    return tuple(resolved)
 
 
 def evaluate_dataset(
@@ -1211,10 +2102,17 @@ def evaluate_dataset(
     seed: int = 0,
     catch_errors: bool = True,
     extra_meta: Mapping[str, Any] | None = None,
+    tasks: Sequence[str] | None = None,
+    max_origins: int | None = None,
+    checkpoint_tasks: bool = True,
+    track: str | None = None,
+    seeds: Sequence[int] | None = None,
 ) -> dict[str, Any]:
-    """Run ``method`` across all train + holdout tasks of ``dataset`` and atomically save JSON.
+    """Run ``method`` across train + holdout tasks (or a subset) of ``dataset`` and atomically save JSON.
 
-    Skips recomputation when a complete ``status == "ok"`` JSON already exists unless ``force=True``.
+    Supports atomic per-task checkpointing under ``<results_dir>/<dataset>/.tasks/<method>/``
+    for Colab disconnect recovery, optional ``max_origins`` smoke truncation, Four-Track
+    tagging via ``track``, and multi-seed averaging via ``seeds``.
     """
     assert_allowed_stage(stage)
     if isinstance(make_predictor, str):
@@ -1222,62 +2120,149 @@ def evaluate_dataset(
             raise ValueError(f"Unknown builtin {make_predictor!r}; expected one of {BUILTIN_METHODS}")
         regime = BUILTIN_REGIMES[make_predictor]
     assert_valid_regime(regime)
-    all_refs = dataset_tasks(dataset, split="all")
+    assert_valid_track(track)
+
+    req_refs = _resolve_requested_tasks(dataset, tasks)
+    seed_list = [int(s) for s in seeds] if (seeds is not None and len(seeds) > 0) else [int(seed)]
+    primary_seed = seed_list[0]
+    multi_seed = len(seed_list) > 1
     out_file = result_path(dataset, method, results_dir)
 
     if out_file.is_file() and not force:
         try:
             existing = load_result_json(out_file)
+            ex_extra = existing.get("extra") or {}
+            ex_mo = ex_extra.get("max_origins")
+            mo_match = (max_origins is None and ex_mo is None) or (
+                max_origins is not None and ex_mo is not None and int(ex_mo) == int(max_origins)
+            )
+            ex_seeds = existing.get("seeds") or ([existing.get("seed")] if existing.get("seed") is not None else [])
+            is_builtin = isinstance(make_predictor, str)
+            seeds_match = (is_builtin and existing.get("seed") is None) or ([int(s) for s in ex_seeds] == seed_list)
             if (
                 existing.get("status") == "ok"
                 and existing.get("stage") == ALLOWED_STAGE
-                and set(all_refs).issubset(set((existing.get("tasks") or {}).keys()))
-                and all((existing["tasks"][r].get("status") == "ok") for r in all_refs)
+                and existing.get("regime") == regime
+                and mo_match
+                and seeds_match
+                and set(req_refs) == set((existing.get("tasks") or {}).keys())
+                and all((existing["tasks"][r].get("status") == "ok") for r in req_refs)
             ):
                 return existing
         except Exception:
             pass  # Corrupt/incomplete file -> recompute cleanly
 
     hw = detect_hardware(hardware)
-    task_results: dict[str, dict[str, Any]] = {}
-    for task_ref in all_refs:
-        t0 = time.monotonic()
-        try:
-            res = evaluate_method(
-                task_ref,
-                make_predictor,
+    base_extra = copy.deepcopy(dict(extra_meta or {}))
+    per_seed_task_results: dict[int, dict[str, dict[str, Any]]] = {s: {} for s in seed_list}
+
+    for cur_seed in seed_list:
+        for task_ref in req_refs:
+            ep = task_episode(task_ref)
+            ckpt_file = task_checkpoint_path(
+                dataset,
+                method,
+                ep,
+                results_dir,
+                seed=cur_seed if (multi_seed or cur_seed != 0) else None,
+            )
+            if checkpoint_tasks and not force:
+                cached = _load_valid_task_checkpoint(
+                    ckpt_file,
+                    task_ref=task_ref,
+                    regime=regime,
+                    seed=cur_seed,
+                    max_origins=max_origins,
+                )
+                if cached is not None:
+                    per_seed_task_results[cur_seed][task_ref] = cached
+                    continue
+
+            t0 = time.monotonic()
+            try:
+                res = evaluate_method(
+                    task_ref,
+                    make_predictor,
+                    method=method,
+                    regime=regime,
+                    hardware=hw,
+                    results_dir=results_dir,
+                    data_root=data_root,
+                    stage=stage,
+                    seed=cur_seed,
+                    max_origins=max_origins,
+                    extra_meta=base_extra,
+                )
+                task_dict = res.to_dict()
+            except Exception as exc:
+                if not catch_errors:
+                    raise
+                tb = traceback.format_exc(limit=8)
+                task_dict = TaskResult(
+                    task=task_ref,
+                    dataset=dataset,
+                    episode=ep,
+                    split=split_of_task(task_ref),
+                    stage=stage,
+                    method=method,
+                    regime=regime,
+                    status="error",
+                    error=f"{type(exc).__name__}: {exc}",
+                    score=None,
+                    coverage=0.0,
+                    origins=0,
+                    clipped=0,
+                    fit_seconds=None,
+                    wall_seconds=round(time.monotonic() - t0, 4),
+                    extra={"traceback": tb[-2000:], "seed": cur_seed},
+                ).to_dict()
+
+            per_seed_task_results[cur_seed][task_ref] = task_dict
+            if checkpoint_tasks:
+                save_result_json(ckpt_file, task_dict)
+
+    if not multi_seed:
+        task_results = per_seed_task_results[primary_seed]
+        seed_scores_map = None
+        seed_task_scores_map = None
+        score_std_map = None
+    else:
+        task_results = {
+            r: _merge_multiseed_task_results({s: per_seed_task_results[s][r] for s in seed_list})
+            for r in req_refs
+        }
+        seed_scores_map = {}
+        seed_task_scores_map = {
+            str(s): {r: per_seed_task_results[s][r].get("score") for r in req_refs}
+            for s in seed_list
+        }
+        for s in seed_list:
+            sub_summary = summarize_dataset_results(
+                dataset,
+                per_seed_task_results[s],
                 method=method,
                 regime=regime,
                 hardware=hw,
-                results_dir=results_dir,
-                data_root=data_root,
-                stage=stage,
-                seed=seed,
-                extra_meta=extra_meta,
+                seed=s,
+                track=track,
+                tasks_requested=req_refs,
+                max_origins=max_origins,
+                extra_meta=base_extra,
             )
-            task_results[task_ref] = res.to_dict()
-        except Exception as exc:
-            if not catch_errors:
-                raise
-            tb = traceback.format_exc(limit=8)
-            task_results[task_ref] = TaskResult(
-                task=task_ref,
-                dataset=dataset,
-                episode=task_episode(task_ref),
-                split=split_of_task(task_ref),
-                stage=stage,
-                method=method,
-                regime=regime,
-                status="error",
-                error=f"{type(exc).__name__}: {exc}",
-                score=None,
-                coverage=0.0,
-                origins=0,
-                clipped=0,
-                fit_seconds=None,
-                wall_seconds=round(time.monotonic() - t0, 4),
-                extra={"traceback": tb[-2000:]},
-            ).to_dict()
+            seed_scores_map[str(s)] = {
+                "train_mean": sub_summary.get("train_mean"),
+                "holdout_mean": sub_summary.get("holdout_mean"),
+                "all_mean": sub_summary.get("all_mean"),
+            }
+        score_std_map = {}
+        for split_key in ("train_mean", "holdout_mean", "all_mean"):
+            vals = [
+                float(seed_scores_map[str(s)][split_key])
+                for s in seed_list
+                if isinstance(seed_scores_map[str(s)].get(split_key), (int, float))
+                and math.isfinite(float(seed_scores_map[str(s)][split_key]))
+            ]
+            score_std_map[split_key] = float(np.std(vals, ddof=1)) if len(vals) >= 2 else None
 
     payload = summarize_dataset_results(
         dataset,
@@ -1285,8 +2270,15 @@ def evaluate_dataset(
         method=method,
         regime=regime,
         hardware=hw,
-        seed=seed,
-        extra_meta=extra_meta,
+        seed=primary_seed,
+        track=track,
+        tasks_requested=req_refs,
+        max_origins=max_origins,
+        seeds=seed_list,
+        seed_scores=seed_scores_map,
+        seed_task_scores=seed_task_scores_map,
+        score_std=score_std_map,
+        extra_meta=base_extra,
     )
     save_result_json(out_file, payload)
     return payload
@@ -1380,27 +2372,49 @@ __all__ = [
     "MICROCOSM_DATASETS",
     "RESULT_SCHEMA_VERSION",
     "SUITES",
+    "TRACK_BUILTIN",
+    "TRACK_EVO",
+    "TRACK_FOUNDATION",
+    "TRACK_R2_SCRATCH",
+    "TRACK_R3_ONLINE",
     "VALID_REGIMES",
+    "VALID_TRACKS",
     "CausalBatch",
     "TaskResult",
     "assert_allowed_stage",
     "assert_valid_regime",
+    "assert_valid_track",
+    "clear_accelerator_cache",
+    "cuda_compute_capability",
     "dataset_of_task",
     "dataset_tasks",
+    "default_track_for",
     "detect_hardware",
     "evaluate_builtin",
     "evaluate_dataset",
     "evaluate_method",
     "get_reference_scores",
+    "index_to_unix_steps",
+    "is_oom_error",
     "load_result_json",
     "open_bench",
     "paired_task_comparison",
+    "perturb_sequence_shape",
+    "perturb_tsfm_item",
+    "recommended_batch_size",
     "record_skipped_method",
     "resolve_data_root",
     "result_path",
+    "run_batched_with_oom_backoff",
     "safe_method_filename",
     "save_result_json",
+    "select_autocast_dtype",
+    "select_safe_exog_columns",
+    "set_global_seed",
     "split_of_task",
+    "steps_to_unix_steps",
     "summarize_dataset_results",
+    "task_checkpoint_path",
     "task_episode",
+    "verify_batch_independence",
 ]

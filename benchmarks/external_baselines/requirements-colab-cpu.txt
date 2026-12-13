@@ -1,0 +1,19 @@
+# EcologyRSI-DSH External Baselines — Google Colab CPU Requirements
+# Single source of truth for CPU external baselines (greenhouse_cpu.py, microcosm_cpu.py)
+# and reporting/plotting (aggregate.py, plot_benchmarks.py).
+#
+# Notes:
+# - Installed via `python -m benchmarks.external_baselines.env_setup --profile cpu`
+#   which preserves Colab's preinstalled numpy/torch stack via a generated constraints file.
+# - `scikit-learn>=1.6,<1.10` prevents ABI/API breakage observed on Colab runtimes.
+# - Dead/unused dependencies (`statsmodels`, `torchdiffeq`) are intentionally excluded.
+
+pandas>=2.0
+scipy>=1.11
+scikit-learn>=1.6,<1.10
+lightgbm>=4.0
+xgboost>=2.0
+catboost>=1.2
+statsforecast>=1.7
+pysindy>=1.7
+matplotlib>=3.8

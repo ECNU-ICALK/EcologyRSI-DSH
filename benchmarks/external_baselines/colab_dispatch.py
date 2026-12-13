@@ -36,39 +36,42 @@ REMOTE_DATA_ROOT = "/content/ecogym_data"
 REMOTE_RESULTS_DIR = "/content/ecogym_results"
 
 CPU_BASE_PACKAGES = [
-    "pandas",
-    "scipy",
-    "scikit-learn",
-    "statsmodels",
-    "lightgbm",
-    "xgboost",
-    "catboost",
-    "statsforecast",
-    "pysindy",
+    "pandas>=2.0",
+    "scipy>=1.11",
+    "scikit-learn>=1.6,<1.10",
+    "lightgbm>=4.0",
+    "xgboost>=2.0",
+    "catboost>=1.2",
+    "statsforecast>=1.7",
+    "pysindy>=1.7",
+    "matplotlib>=3.8",
 ]
 
 GPU_CORE_PACKAGES = [
-    "pandas",
-    "scipy",
-    "scikit-learn",
-    "statsmodels",
-    "lightgbm",
-    "xgboost",
-    "catboost",
+    "pandas>=2.0",
+    "scipy>=1.11",
+    "scikit-learn>=1.6,<1.10",
+    "lightgbm>=4.0",
+    "xgboost>=2.0",
+    "catboost>=1.2",
+    "statsforecast>=1.7",
+    "pysindy>=1.7",
+    "matplotlib>=3.8",
     "chronos-forecasting>=2.2",
-    "tabicl",
-    "tabpfn",
-    "pytabkit",
-    "tabm",
-    "torchdiffeq",
+    "tabicl>=0.1",
+    "pytabkit>=1.4",
+    "tabm>=0.0.2",
+    "huggingface-hub>=0.24",
 ]
 
 # Best-effort optional GPU packages installed individually so version conflicts
-# never break the core GPU stack. Note: install `timesfm[torch]` (v2.5 torch)
-# and `tirex-2` (never v1 `tirex-ts`, to prevent mislabeling v1 as TiRex2).
+# never break the core GPU stack. Note: install `timesfm[torch,xreg]` (v2.5 torch + XReg),
+# `tirex-2` (never v1 `tirex-ts`, to prevent mislabeling v1 as TiRex2), and `tabpfn`
+# (enabling open-weights Apache-2.0 TabPFNv2_Pooled with zero HF_TOKEN).
 GPU_OPTIONAL_PACKAGES = [
-    "timesfm[torch]",
+    "timesfm[torch,xreg]",
     "tirex-2",
+    "tabpfn",
 ]
 
 SCRIPT_MAP = {
@@ -145,7 +148,16 @@ def build_code_tarball(out_path: Path) -> Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     include_files = ["pyproject.toml", "MANIFEST.in", "LICENSE", "NOTICE", "README.md"]
     include_dirs = ["src", "benchmarks/external_baselines"]
-    skip_parts = {"__pycache__", ".pytest_cache", ".ruff_cache", "results", ".DS_Store"}
+    skip_parts = {
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        "results",
+        "smoke_results",
+        ".tasks",
+        "_synthetic_greenhouse_data",
+        ".DS_Store",
+    }
 
     with tarfile.open(out_path, "w:gz") as tf:
         for rel in include_files:
@@ -996,21 +1008,22 @@ def cmd_run_audited_refresh(args: argparse.Namespace) -> int:
         "remote_venv": "/content/.bench-gpu-venv (Python 3.12 via uv)",
         "packages_core": [
             "torch",
-            "pandas",
-            "scipy",
+            "pandas>=2.0",
+            "scipy>=1.11",
             "scikit-learn>=1.6,<1.10",
-            "statsmodels",
-            "lightgbm",
-            "xgboost",
-            "catboost",
-            "pysindy",
+            "lightgbm>=4.0",
+            "xgboost>=2.0",
+            "catboost>=1.2",
+            "statsforecast>=1.7",
+            "pysindy>=1.7",
+            "matplotlib>=3.8",
             "chronos-forecasting>=2.2",
-            "tabicl",
-            "pytabkit",
-            "tabm",
-            "torchdiffeq",
+            "tabicl>=0.1",
+            "pytabkit>=1.4",
+            "tabm>=0.0.2",
+            "huggingface-hub>=0.24",
         ],
-        "packages_optional": ["timesfm[torch]", "tirex-2"],
+        "packages_optional": ["timesfm[torch,xreg]", "tirex-2", "tabpfn"],
         "phases": [{"label": lbl, "cmd": cmd} for lbl, cmd in phases],
         "total_refreshed_or_new_jsons": 37,
         "pull_overwrite_newly_produced_only": True,
@@ -1098,19 +1111,20 @@ def cmd_run_audited_refresh(args: argparse.Namespace) -> int:
 
             core_pkgs = [
                 "torch",
-                "pandas",
-                "scipy",
+                "pandas>=2.0",
+                "scipy>=1.11",
                 "scikit-learn>=1.6,<1.10",
-                "statsmodels",
-                "lightgbm",
-                "xgboost",
-                "catboost",
-                "pysindy",
+                "lightgbm>=4.0",
+                "xgboost>=2.0",
+                "catboost>=1.2",
+                "statsforecast>=1.7",
+                "pysindy>=1.7",
+                "matplotlib>=3.8",
                 "chronos-forecasting>=2.2",
-                "tabicl",
-                "pytabkit",
-                "tabm",
-                "torchdiffeq",
+                "tabicl>=0.1",
+                "pytabkit>=1.4",
+                "tabm>=0.0.2",
+                "huggingface-hub>=0.24",
             ]
             print("[remote] Installing Python 3.12 audited GPU+CPU stack:", core_pkgs, flush=True)
             p = subprocess.run([uv, "pip", "install", "--python", vpy, "-q", *core_pkgs])
@@ -1119,7 +1133,7 @@ def cmd_run_audited_refresh(args: argparse.Namespace) -> int:
                     r = subprocess.run([uv, "pip", "install", "--python", vpy, "-q", pkg])
                     print(f"[remote] core {{pkg}} -> rc={{r.returncode}}", flush=True)
 
-            for opt in ("timesfm[torch]", "tirex-2"):
+            for opt in ("timesfm[torch,xreg]", "tirex-2", "tabpfn"):
                 r = subprocess.run([uv, "pip", "install", "--python", vpy, "-q", opt])
                 print(f"[remote] optional {{opt}} -> rc={{r.returncode}}", flush=True)
 
@@ -1337,16 +1351,18 @@ def cmd_finish_greenhouse_gpu(args: argparse.Namespace) -> int:
 
             core_pkgs = [
                 "torch",
-                "pandas",
-                "scipy",
+                "pandas>=2.0",
+                "scipy>=1.11",
                 "scikit-learn>=1.6,<1.10",
-                "statsmodels",
-                "lightgbm",
-                "xgboost",
-                "catboost",
+                "lightgbm>=4.0",
+                "xgboost>=2.0",
+                "catboost>=1.2",
+                "matplotlib>=3.8",
                 "chronos-forecasting>=2.2",
-                "pytabkit",
-                "tabm",
+                "tabicl>=0.1",
+                "pytabkit>=1.4",
+                "tabm>=0.0.2",
+                "huggingface-hub>=0.24",
             ]
             print("[remote] Installing Python 3.12 GPU stack:", core_pkgs, flush=True)
             p = subprocess.run([uv, "pip", "install", "--python", vpy, "-q", *core_pkgs])
@@ -1355,7 +1371,7 @@ def cmd_finish_greenhouse_gpu(args: argparse.Namespace) -> int:
                     r = subprocess.run([uv, "pip", "install", "--python", vpy, "-q", pkg])
                     print(f"[remote] core {{pkg}} -> rc={{r.returncode}}", flush=True)
 
-            for opt in ("timesfm[torch]", "tirex-2"):
+            for opt in ("timesfm[torch,xreg]", "tirex-2", "tabpfn"):
                 r = subprocess.run([uv, "pip", "install", "--python", vpy, "-q", opt])
                 print(f"[remote] optional {{opt}} -> rc={{r.returncode}}", flush=True)
 

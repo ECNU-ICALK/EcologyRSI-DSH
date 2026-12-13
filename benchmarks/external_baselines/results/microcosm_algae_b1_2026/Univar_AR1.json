@@ -1,38 +1,42 @@
 {
-  "schema": "ecogym.external_baseline/1",
+  "schema": "ecogym.external_baseline/2",
   "dataset": "microcosm_algae_b1_2026",
   "domain": "microcosm",
   "suite": "microcosm.community@1",
   "stage": "model_selection",
   "method": "Univar_AR1",
   "regime": "R2_static",
+  "track": "track2_r2_scratch",
   "status": "ok",
   "error": null,
-  "timestamp_utc": "2026-12-12T11:29:50Z",
-  "seed": 42,
+  "timestamp_utc": "2026-12-13T12:14:53Z",
+  "seed": 0,
+  "seeds": [
+    0
+  ],
   "hardware": {
     "device": "cpu",
     "requested": "cpu",
     "accelerator": "none",
-    "gpu_name": null,
-    "gpu_vram_gb": null,
-    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
-    "cpu_count": 2,
-    "ram_gb": 12.67,
+    "gpu_name": "Tesla T4",
+    "gpu_vram_gb": 14.56,
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+    "cpu_count": 8,
+    "ram_gb": 50.99,
     "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
-    "python": "3.12.3",
-    "torch_version": null,
-    "cuda_version": null,
-    "label": "CPU (Intel(R) Xeon(R) CPU @ 2.20GHz, 2 cores)"
+    "python": "3.13.18",
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "label": "CPU (Intel(R) Xeon(R) CPU @ 2.00GHz, 8 cores)"
   },
-  "hardware_label": "CPU (Intel(R) Xeon(R) CPU @ 2.20GHz, 2 cores)",
-  "train_mean": 0.17165490159386057,
+  "hardware_label": "CPU (Intel(R) Xeon(R) CPU @ 2.00GHz, 8 cores)",
+  "train_mean": 0.17165490159386054,
   "holdout_mean": 0.10457355914872465,
-  "all_mean": 0.1548845659825766,
+  "all_mean": 0.15488456598257658,
   "coverage_min": 1.0,
   "coverage_mean": 1.0,
-  "fit_seconds": 0.1614,
-  "wall_seconds": 0.1734,
+  "fit_seconds": 0.0697,
+  "wall_seconds": 0.0763,
   "horizon_means": {
     "train": {
       "1": 0.11659038270907819,
@@ -88,8 +92,8 @@
       "coverage": 1.0,
       "origins": 96,
       "clipped": 0,
-      "fit_seconds": 0.0569,
-      "wall_seconds": 0.0605,
+      "fit_seconds": 0.0224,
+      "wall_seconds": 0.0239,
       "horizons": {
         "1": 0.11101278775424857,
         "2": 0.15012621185921957,
@@ -384,7 +388,10 @@
         }
       ],
       "extra": {
-        "suite_script": "microcosm_cpu.py"
+        "suite_script": "microcosm_cpu.py",
+        "mode": "full",
+        "family": "linear_univar",
+        "seed": 0
       }
     },
     "microcosm.b1.community@1:B1_T35_L0": {
@@ -401,8 +408,8 @@
       "coverage": 1.0,
       "origins": 96,
       "clipped": 0,
-      "fit_seconds": 0.0329,
-      "wall_seconds": 0.0347,
+      "fit_seconds": 0.0169,
+      "wall_seconds": 0.0188,
       "horizons": {
         "1": 0.0686655263577071,
         "2": 0.10307197755694913,
@@ -697,7 +704,10 @@
         }
       ],
       "extra": {
-        "suite_script": "microcosm_cpu.py"
+        "suite_script": "microcosm_cpu.py",
+        "mode": "full",
+        "family": "linear_univar",
+        "seed": 0
       }
     },
     "microcosm.b1.community@1:B1_T25_L9": {
@@ -710,12 +720,12 @@
       "regime": "R2_static",
       "status": "ok",
       "error": null,
-      "score": 0.2678872580751741,
+      "score": 0.26788725807517405,
       "coverage": 1.0,
       "origins": 96,
       "clipped": 0,
-      "fit_seconds": 0.0338,
-      "wall_seconds": 0.037,
+      "fit_seconds": 0.0156,
+      "wall_seconds": 0.0172,
       "horizons": {
         "1": 0.17009283401527892,
         "2": 0.30336089484171785,
@@ -1010,7 +1020,10 @@
         }
       ],
       "extra": {
-        "suite_script": "microcosm_cpu.py"
+        "suite_script": "microcosm_cpu.py",
+        "mode": "full",
+        "family": "linear_univar",
+        "seed": 0
       }
     },
     "microcosm.b1.community@1:B1_T35_L9": {
@@ -1027,8 +1040,8 @@
       "coverage": 1.0,
       "origins": 96,
       "clipped": 0,
-      "fit_seconds": 0.0378,
-      "wall_seconds": 0.0412,
+      "fit_seconds": 0.0148,
+      "wall_seconds": 0.0164,
       "horizons": {
         "1": 0.06286121215319117,
         "2": 0.10225364960605404,
@@ -1323,11 +1336,16 @@
         }
       ],
       "extra": {
-        "suite_script": "microcosm_cpu.py"
+        "suite_script": "microcosm_cpu.py",
+        "mode": "full",
+        "family": "linear_univar",
+        "seed": 0
       }
     }
   },
   "extra": {
-    "suite_script": "microcosm_cpu.py"
+    "suite_script": "microcosm_cpu.py",
+    "mode": "full",
+    "family": "linear_univar"
   }
 }

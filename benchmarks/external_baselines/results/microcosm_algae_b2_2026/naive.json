@@ -1,38 +1,42 @@
 {
-  "schema": "ecogym.external_baseline/1",
+  "schema": "ecogym.external_baseline/2",
   "dataset": "microcosm_algae_b2_2026",
   "domain": "microcosm",
   "suite": "microcosm.community@1",
   "stage": "model_selection",
   "method": "naive",
   "regime": "R1_cal_fit",
+  "track": "builtin",
   "status": "ok",
   "error": null,
-  "timestamp_utc": "2026-12-12T11:33:01Z",
-  "seed": 42,
+  "timestamp_utc": "2026-12-13T12:15:50Z",
+  "seed": 0,
+  "seeds": [
+    0
+  ],
   "hardware": {
     "device": "cpu",
     "requested": "cpu",
     "accelerator": "none",
-    "gpu_name": null,
-    "gpu_vram_gb": null,
-    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
-    "cpu_count": 2,
-    "ram_gb": 12.67,
+    "gpu_name": "Tesla T4",
+    "gpu_vram_gb": 14.56,
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+    "cpu_count": 8,
+    "ram_gb": 50.99,
     "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
-    "python": "3.12.3",
-    "torch_version": null,
-    "cuda_version": null,
-    "label": "CPU (Intel(R) Xeon(R) CPU @ 2.20GHz, 2 cores)"
+    "python": "3.13.18",
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "label": "CPU (Intel(R) Xeon(R) CPU @ 2.00GHz, 8 cores)"
   },
-  "hardware_label": "CPU (Intel(R) Xeon(R) CPU @ 2.20GHz, 2 cores)",
+  "hardware_label": "CPU (Intel(R) Xeon(R) CPU @ 2.00GHz, 8 cores)",
   "train_mean": 0.0,
   "holdout_mean": 0.0,
   "all_mean": 0.0,
   "coverage_min": 1.0,
   "coverage_mean": 1.0,
-  "fit_seconds": 0.208,
-  "wall_seconds": 0.208,
+  "fit_seconds": 0.5572,
+  "wall_seconds": 0.5572,
   "horizon_means": {
     "train": {
       "1": 0.0,
@@ -85,8 +89,8 @@
       "coverage": 1.0,
       "origins": 47,
       "clipped": 0,
-      "fit_seconds": 0.1106,
-      "wall_seconds": 0.1106,
+      "fit_seconds": 0.1556,
+      "wall_seconds": 0.1556,
       "horizons": {
         "1": 0.0,
         "2": 0.0,
@@ -324,7 +328,11 @@
           "horizon": 3
         }
       ],
-      "extra": {}
+      "extra": {
+        "suite_script": "microcosm_cpu.py",
+        "mode": "full",
+        "family": "builtin"
+      }
     },
     "microcosm.b2.community@1:B2_RD_N001": {
       "task": "microcosm.b2.community@1:B2_RD_N001",
@@ -340,8 +348,8 @@
       "coverage": 1.0,
       "origins": 56,
       "clipped": 0,
-      "fit_seconds": 0.0139,
-      "wall_seconds": 0.0139,
+      "fit_seconds": 0.0592,
+      "wall_seconds": 0.0592,
       "horizons": {
         "1": 0.0,
         "2": 0.0,
@@ -579,7 +587,11 @@
           "horizon": 3
         }
       ],
-      "extra": {}
+      "extra": {
+        "suite_script": "microcosm_cpu.py",
+        "mode": "full",
+        "family": "builtin"
+      }
     },
     "microcosm.b2.community@1:B2_BU_N100": {
       "task": "microcosm.b2.community@1:B2_BU_N100",
@@ -595,8 +607,8 @@
       "coverage": 1.0,
       "origins": 54,
       "clipped": 0,
-      "fit_seconds": 0.0143,
-      "wall_seconds": 0.0143,
+      "fit_seconds": 0.0592,
+      "wall_seconds": 0.0592,
       "horizons": {
         "1": 0.0,
         "2": 0.0,
@@ -834,7 +846,11 @@
           "horizon": 3
         }
       ],
-      "extra": {}
+      "extra": {
+        "suite_script": "microcosm_cpu.py",
+        "mode": "full",
+        "family": "builtin"
+      }
     },
     "microcosm.b2.community@1:B2_RB_N001": {
       "task": "microcosm.b2.community@1:B2_RB_N001",
@@ -850,8 +866,8 @@
       "coverage": 1.0,
       "origins": 57,
       "clipped": 0,
-      "fit_seconds": 0.0139,
-      "wall_seconds": 0.0139,
+      "fit_seconds": 0.0554,
+      "wall_seconds": 0.0554,
       "horizons": {
         "1": 0.0,
         "2": 0.0,
@@ -1089,7 +1105,11 @@
           "horizon": 3
         }
       ],
-      "extra": {}
+      "extra": {
+        "suite_script": "microcosm_cpu.py",
+        "mode": "full",
+        "family": "builtin"
+      }
     },
     "microcosm.b2.community@1:B2_WT_L0_L3": {
       "task": "microcosm.b2.community@1:B2_WT_L0_L3",
@@ -1105,8 +1125,8 @@
       "coverage": 1.0,
       "origins": 59,
       "clipped": 0,
-      "fit_seconds": 0.0135,
-      "wall_seconds": 0.0135,
+      "fit_seconds": 0.055,
+      "wall_seconds": 0.055,
       "horizons": {
         "1": 0.0,
         "2": 0.0,
@@ -1344,7 +1364,11 @@
           "horizon": 3
         }
       ],
-      "extra": {}
+      "extra": {
+        "suite_script": "microcosm_cpu.py",
+        "mode": "full",
+        "family": "builtin"
+      }
     },
     "microcosm.b2.community@1:B2_BU_N001": {
       "task": "microcosm.b2.community@1:B2_BU_N001",
@@ -1360,8 +1384,8 @@
       "coverage": 1.0,
       "origins": 38,
       "clipped": 0,
-      "fit_seconds": 0.0137,
-      "wall_seconds": 0.0137,
+      "fit_seconds": 0.0536,
+      "wall_seconds": 0.0536,
       "horizons": {
         "1": 0.0,
         "2": 0.0,
@@ -1599,7 +1623,11 @@
           "horizon": 3
         }
       ],
-      "extra": {}
+      "extra": {
+        "suite_script": "microcosm_cpu.py",
+        "mode": "full",
+        "family": "builtin"
+      }
     },
     "microcosm.b2.community@1:B2_RB_N100": {
       "task": "microcosm.b2.community@1:B2_RB_N100",
@@ -1615,8 +1643,8 @@
       "coverage": 1.0,
       "origins": 54,
       "clipped": 0,
-      "fit_seconds": 0.0141,
-      "wall_seconds": 0.0141,
+      "fit_seconds": 0.0551,
+      "wall_seconds": 0.0551,
       "horizons": {
         "1": 0.0,
         "2": 0.0,
@@ -1854,7 +1882,11 @@
           "horizon": 3
         }
       ],
-      "extra": {}
+      "extra": {
+        "suite_script": "microcosm_cpu.py",
+        "mode": "full",
+        "family": "builtin"
+      }
     },
     "microcosm.b2.community@1:B2_WT_L6_L9": {
       "task": "microcosm.b2.community@1:B2_WT_L6_L9",
@@ -1870,8 +1902,8 @@
       "coverage": 1.0,
       "origins": 42,
       "clipped": 0,
-      "fit_seconds": 0.014,
-      "wall_seconds": 0.014,
+      "fit_seconds": 0.0641,
+      "wall_seconds": 0.0641,
       "horizons": {
         "1": 0.0,
         "2": 0.0,
@@ -2109,10 +2141,16 @@
           "horizon": 3
         }
       ],
-      "extra": {}
+      "extra": {
+        "suite_script": "microcosm_cpu.py",
+        "mode": "full",
+        "family": "builtin"
+      }
     }
   },
   "extra": {
-    "suite_script": "microcosm_cpu.py"
+    "suite_script": "microcosm_cpu.py",
+    "mode": "full",
+    "family": "builtin"
   }
 }

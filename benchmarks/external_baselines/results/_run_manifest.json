@@ -1,0 +1,154 @@
+{
+  "ok": true,
+  "mode": "full",
+  "domain": "all",
+  "device": "cuda",
+  "smart_seeds_active": true,
+  "hardware_probe": {
+    "cuda": true,
+    "mps": false,
+    "device": "cuda",
+    "name": "Tesla T4",
+    "vram_gb": 14.56,
+    "sm": [
+      7,
+      5
+    ]
+  },
+  "synthetic_smoke": false,
+  "results_dir": "/content/drive/MyDrive/ecogym_bench/results_v21",
+  "summary_md": "/content/drive/MyDrive/ecogym_bench/results_v21/BENCHMARK_SUMMARY.md",
+  "summary_json": "/content/drive/MyDrive/ecogym_bench/results_v21/benchmark_summary.json",
+  "plots_dir": "/content/drive/MyDrive/ecogym_bench/results_v21/plots",
+  "data_report": {
+    "microcosm": {
+      "tier": "tier1_bundled_microcosm",
+      "ok": true,
+      "datasets": {
+        "microcosm_algae_b1_2026": {
+          "dataset": "microcosm_algae_b1_2026",
+          "ok": true,
+          "path": "/content/ecogym_bench/src/ecogym/domains/microcosm/data",
+          "file_count": 3,
+          "episodes_found": [
+            "data"
+          ],
+          "synthetic_smoke": false
+        },
+        "microcosm_algae_b2_2026": {
+          "dataset": "microcosm_algae_b2_2026",
+          "ok": true,
+          "path": "/content/ecogym_bench/src/ecogym/domains/microcosm/data",
+          "file_count": 3,
+          "episodes_found": [
+            "data"
+          ],
+          "synthetic_smoke": false
+        }
+      }
+    },
+    "greenhouse": {
+      "tier": "tier2_real_agc_staged",
+      "ok": true,
+      "data_root": "/content/ecogym_bench/ecogym_data",
+      "synthetic_smoke": false,
+      "datasets": {
+        "agc_cucumber_2018": {
+          "dataset": "agc_cucumber_2018",
+          "ok": true,
+          "path": "/content/ecogym_bench/ecogym_data/greenhouse/agc_cucumber_2018",
+          "file_count": 37,
+          "episodes_found": [
+            "AiCU",
+            "Croperators",
+            "DeepGreens",
+            "Reference(Growers)",
+            "Sonoma",
+            "iGrow"
+          ],
+          "synthetic_smoke": false
+        },
+        "agc_tomato_2019": {
+          "dataset": "agc_tomato_2019",
+          "ok": true,
+          "path": "/content/ecogym_bench/ecogym_data/greenhouse/agc_tomato_2019",
+          "file_count": 43,
+          "episodes_found": [
+            "AICU",
+            "Automatoes",
+            "Digilog",
+            "IUACAAS",
+            "Reference",
+            "TheAutomators"
+          ],
+          "synthetic_smoke": false
+        }
+      }
+    }
+  },
+  "total_wall_seconds": 5227.67,
+  "timestamp_utc": "2026-12-13T20:36:22Z",
+  "steps": [
+    {
+      "label": "Suite: greenhouse_gpu (full, deterministic 1-seed)",
+      "cmd": [
+        "/usr/bin/python3",
+        "-u",
+        "/content/ecogym_bench/benchmarks/external_baselines/greenhouse_gpu.py",
+        "--results-dir",
+        "/content/drive/MyDrive/ecogym_bench/results_v21",
+        "--mode",
+        "full",
+        "--data-root",
+        "/content/ecogym_bench/ecogym_data",
+        "--device",
+        "cuda",
+        "--seed",
+        "0",
+        "--methods",
+        "TimesFM25_XReg",
+        "Online_Chronos2_BiasCal",
+        "--include-chronos3",
+        "--force"
+      ],
+      "status": "ok",
+      "rc": 0,
+      "wall_seconds": 5081.26
+    },
+    {
+      "label": "Aggregate Four-Track Summary",
+      "cmd": [
+        "/usr/bin/python3",
+        "-u",
+        "-m",
+        "benchmarks.external_baselines.aggregate",
+        "--results-dir",
+        "/content/drive/MyDrive/ecogym_bench/results_v21",
+        "--output-md",
+        "/content/drive/MyDrive/ecogym_bench/results_v21/BENCHMARK_SUMMARY.md",
+        "--output-json",
+        "/content/drive/MyDrive/ecogym_bench/results_v21/benchmark_summary.json"
+      ],
+      "status": "ok",
+      "rc": 0,
+      "wall_seconds": 136.33
+    },
+    {
+      "label": "Generate Diagnostic Plots",
+      "cmd": [
+        "/usr/bin/python3",
+        "-u",
+        "/content/ecogym_bench/benchmarks/external_baselines/plot_benchmarks.py",
+        "--summary-json",
+        "/content/drive/MyDrive/ecogym_bench/results_v21/benchmark_summary.json",
+        "--out-dir",
+        "/content/drive/MyDrive/ecogym_bench/results_v21/plots",
+        "--lang",
+        "en"
+      ],
+      "status": "ok",
+      "rc": 0,
+      "wall_seconds": 8.57
+    }
+  ]
+}

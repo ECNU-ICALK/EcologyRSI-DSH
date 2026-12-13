@@ -1,0 +1,56 @@
+{
+  "schema": "ecogym.external_baseline/2",
+  "dataset": "agc_tomato_2019",
+  "domain": "greenhouse",
+  "suite": "greenhouse.wide.climate@2",
+  "stage": "model_selection",
+  "method": "TiRex2_Multivar",
+  "regime": "R2_static",
+  "track": "track1_foundation",
+  "status": "skipped",
+  "error": "TiRex2_Multivar requires CUDA sm >= 8.0 (detected sm_75); pass --allow-cpu-fallback to force CPU.",
+  "timestamp_utc": "2026-12-13T18:12:08Z",
+  "seed": null,
+  "seeds": [],
+  "hardware": {
+    "device": "cuda",
+    "requested": "cuda",
+    "accelerator": "Tesla T4",
+    "gpu_name": "Tesla T4",
+    "gpu_vram_gb": 14.56,
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+    "cpu_count": 8,
+    "ram_gb": 50.99,
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "python": "3.13.18",
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "label": "GPU (Tesla T4 (14.6GB))"
+  },
+  "hardware_label": "GPU (Tesla T4 (14.6GB))",
+  "train_mean": null,
+  "holdout_mean": null,
+  "all_mean": null,
+  "coverage_min": 0.0,
+  "coverage_mean": 0.0,
+  "fit_seconds": 0.0,
+  "wall_seconds": 0.0,
+  "horizon_means": {
+    "train": {},
+    "holdout": {},
+    "all": {}
+  },
+  "target_means": {
+    "train": {},
+    "holdout": {},
+    "all": {}
+  },
+  "tasks": {},
+  "extra": {
+    "family": "tsfm",
+    "checkpoint": "NX-AI/TiRex-2",
+    "covariates": true,
+    "joint_multivar": true,
+    "context_length": 512
+  }
+}

@@ -30,13 +30,43 @@ from ecogym.data.catalog import dataset_spec
 from ecogym.data.loaders import source_files
 from ecogym.domains import load_domains
 
-from .core import GREENHOUSE_DATASETS, resolve_data_root
+GREENHOUSE_DATASETS: tuple[str, ...] = ("agc_cucumber_2018", "agc_tomato_2019")
+
+
+def _resolve_data_root(data_root: str | Path | None = None) -> Path:
+    """Lightweight data-root resolver (zero pandas / core.py import for minimal .venv)."""
+    if data_root is not None:
+        return Path(data_root).expanduser().resolve()
+    env_root = os.environ.get("ECOGYM_DATA_ROOT")
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+    for cand in (
+        Path.home() / ".ecologyrsi-dsh" / "data",
+        Path.home() / ".ecogym" / "data",
+        Path("/content/ecogym_data"),
+        Path("/content/ecogym_bench/ecogym_data"),
+    ):
+        if (cand / "greenhouse").is_dir():
+            return cand.resolve()
+    return (Path.home() / ".ecologyrsi-dsh" / "data").resolve()
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUT_DIR = REPO_ROOT / "build" / "colab_bundles"
 
 _ROOT_META_FILES = ("pyproject.toml", "MANIFEST.in", "README.md", "LICENSE", "NOTICE")
-_EXCLUDED_DIR_NAMES = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".git", ".venv", ".ipynb_checkpoints"})
+_EXCLUDED_DIR_NAMES = frozenset(
+    {
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".git",
+        ".venv",
+        ".ipynb_checkpoints",
+        ".tasks",
+        "smoke_results",
+        "_synthetic_greenhouse_data",
+    }
+)
 _EXCLUDED_FILE_NAMES = frozenset({".DS_Store", "Thumbs.db"})
 _EXCLUDED_SUFFIXES = (".pyc", ".pyo", ".pyd", ".so", ".tar.gz", ".tgz", ".zip")
 
@@ -52,6 +82,8 @@ def _sha256_file(path: Path) -> str:
 def _should_skip_code_path(path: Path, rel: Path, *, include_results: bool) -> bool:
     parts = rel.parts
     if any(p in _EXCLUDED_DIR_NAMES or p.endswith(".egg-info") for p in parts):
+        return True
+    if len(parts) >= 3 and parts[:3] == ("benchmarks", "external_baselines", "smoke_results"):
         return True
     if not include_results and len(parts) >= 3 and parts[:3] == ("benchmarks", "external_baselines", "results"):
         return True
@@ -183,7 +215,7 @@ def build_agc_data_bundle(
     datasets: Sequence[str] = GREENHOUSE_DATASETS,
 ) -> dict[str, Any]:
     """Bundle exact AGC 2018 & 2019 source CSVs (excluding ``_archives/`` and PDFs)."""
-    root = resolve_data_root(data_root)
+    root = _resolve_data_root(data_root)
     entries = _collect_agc_files(root, datasets=datasets)
     info = _write_archive(Path(output_path), entries, fmt=fmt)
     info["kind"] = "agc_data"
@@ -203,7 +235,7 @@ def build_combined_bundle(
 ) -> dict[str, Any]:
     """Bundle code under ``repo/`` and AGC CSVs under ``ecogym_data/`` in one archive."""
     r_root = Path(repo_root).resolve() if repo_root is not None else REPO_ROOT
-    d_root = resolve_data_root(data_root)
+    d_root = _resolve_data_root(data_root)
     code_entries = [(p, f"repo/{rel}") for p, rel in _collect_code_files(r_root, include_results=include_results)]
     data_entries = [(p, f"ecogym_data/{rel}") for p, rel in _collect_agc_files(d_root, datasets=datasets)]
     info = _write_archive(Path(output_path), code_entries + data_entries, fmt=fmt)

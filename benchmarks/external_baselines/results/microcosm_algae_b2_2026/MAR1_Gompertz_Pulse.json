@@ -1,0 +1,2229 @@
+{
+  "schema": "ecogym.external_baseline/2",
+  "dataset": "microcosm_algae_b2_2026",
+  "domain": "microcosm",
+  "suite": "microcosm.community@1",
+  "stage": "model_selection",
+  "method": "MAR1_Gompertz_Pulse",
+  "regime": "R2_static",
+  "track": "track2_r2_scratch",
+  "status": "ok",
+  "error": null,
+  "timestamp_utc": "2026-12-13T12:16:43Z",
+  "seed": 0,
+  "seeds": [
+    0
+  ],
+  "hardware": {
+    "device": "cpu",
+    "requested": "cpu",
+    "accelerator": "none",
+    "gpu_name": "Tesla T4",
+    "gpu_vram_gb": 14.56,
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+    "cpu_count": 8,
+    "ram_gb": 50.99,
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "python": "3.13.18",
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "label": "CPU (Intel(R) Xeon(R) CPU @ 2.00GHz, 8 cores)"
+  },
+  "hardware_label": "CPU (Intel(R) Xeon(R) CPU @ 2.00GHz, 8 cores)",
+  "train_mean": 0.40025446389592895,
+  "holdout_mean": 0.4555540704493553,
+  "all_mean": 0.42099181635346383,
+  "coverage_min": 1.0,
+  "coverage_mean": 1.0,
+  "fit_seconds": 1.6919,
+  "wall_seconds": 2.3389,
+  "horizon_means": {
+    "train": {
+      "1": 0.34010872953851423,
+      "2": 0.4185620594483785,
+      "3": 0.4420926027008941
+    },
+    "holdout": {
+      "1": 0.45776588589728795,
+      "2": 0.4577617675543683,
+      "3": 0.4511345578964097
+    },
+    "all": {
+      "1": 0.38423016317305436,
+      "2": 0.43326194998812473,
+      "3": 0.4454833358992125
+    }
+  },
+  "target_means": {
+    "train": {
+      "log_chlre": 0.4092185612007837,
+      "log_chlvu": 0.32970995932537905,
+      "log_scesp": 0.5141108213685424,
+      "log_synwsp": 0.34797851368901067
+    },
+    "holdout": {
+      "log_chlre": 0.464367183522657,
+      "log_chlvu": 0.3450411642103714,
+      "log_scesp": 0.6067717856625822,
+      "log_synwsp": 0.40603614840181085
+    },
+    "all": {
+      "log_chlre": 0.4298992945714862,
+      "log_chlvu": 0.33545916115725116,
+      "log_scesp": 0.5488586829788074,
+      "log_synwsp": 0.3697501267063107
+    }
+  },
+  "tasks": {
+    "microcosm.b2.community@1": {
+      "task": "microcosm.b2.community@1",
+      "dataset": "microcosm_algae_b2_2026",
+      "episode": "B2_RD_N100",
+      "split": "train",
+      "stage": "model_selection",
+      "method": "MAR1_Gompertz_Pulse",
+      "regime": "R2_static",
+      "status": "ok",
+      "error": null,
+      "score": 0.3596082558906781,
+      "coverage": 1.0,
+      "origins": 47,
+      "clipped": 0,
+      "fit_seconds": 0.2068,
+      "wall_seconds": 0.287,
+      "horizons": {
+        "1": 0.3955076919710885,
+        "2": 0.35912748404094336,
+        "3": 0.32418959166000255
+      },
+      "targets": {
+        "log_synwsp": 0.3063122194295964,
+        "log_chlre": 0.2230328636940483,
+        "log_scesp": 0.5049307101491158,
+        "log_chlvu": 0.4041572302899519
+      },
+      "rmse": {
+        "log_synwsp": {
+          "1": 0.42224613286270435,
+          "2": 0.5910437061716247,
+          "3": 0.6625946282219872
+        },
+        "log_chlre": {
+          "1": 0.4013646155947663,
+          "2": 0.44850602453668226,
+          "3": 0.4536837546844062
+        },
+        "log_scesp": {
+          "1": 0.2975715392867688,
+          "2": 0.2907134616420522,
+          "3": 0.29687652561288114
+        },
+        "log_chlvu": {
+          "1": 0.2375982995809858,
+          "2": 0.29391102547212805,
+          "3": 0.33999027017504635
+        }
+      },
+      "baseline_rmse": {
+        "log_synwsp": {
+          "1": 0.620326352051088,
+          "2": 0.846041041632279,
+          "3": 0.944162674970296
+        },
+        "log_chlre": {
+          "1": 0.5848264816099147,
+          "2": 0.567641022646458,
+          "3": 0.530946044826754
+        },
+        "log_scesp": {
+          "1": 0.5722065675881151,
+          "2": 0.6050944413977167,
+          "3": 0.6124668671186573
+        },
+        "log_chlvu": {
+          "1": 0.44749968664889844,
+          "2": 0.49452915569294836,
+          "3": 0.5133811287004361
+        }
+      },
+      "cells": [
+        {
+          "cell": "log_synwsp@1",
+          "n": 47,
+          "eligible": 47,
+          "rmse": 0.42224613286270435,
+          "baseline_rmse": 0.620326352051088,
+          "mae": 0.2217349266823347,
+          "bias": 0.038418751692205974,
+          "nrmse": 0.15963751968233297,
+          "skill": 0.3193161446929316,
+          "objective": 0.3193161446929316,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 1
+        },
+        {
+          "cell": "log_synwsp@2",
+          "n": 47,
+          "eligible": 47,
+          "rmse": 0.5910437061716247,
+          "baseline_rmse": 0.846041041632279,
+          "mae": 0.30681893377211833,
+          "bias": 0.08139178047656821,
+          "nrmse": 0.2234543881726232,
+          "skill": 0.30140066842228397,
+          "objective": 0.3014006684222841,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 2
+        },
+        {
+          "cell": "log_synwsp@3",
+          "n": 47,
+          "eligible": 47,
+          "rmse": 0.6625946282219872,
+          "baseline_rmse": 0.944162674970296,
+          "mae": 0.36635380133721207,
+          "bias": 0.10232719010661814,
+          "nrmse": 0.25050546297978504,
+          "skill": 0.29821984517357364,
+          "objective": 0.29821984517357353,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 3
+        },
+        {
+          "cell": "log_chlre@1",
+          "n": 47,
+          "eligible": 47,
+          "rmse": 0.4013646155947663,
+          "baseline_rmse": 0.5848264816099147,
+          "mae": 0.20908548894206735,
+          "bias": -0.0173979465131535,
+          "nrmse": 0.18663843322259566,
+          "skill": 0.3137030756714593,
+          "objective": 0.3137030756714593,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 1
+        },
+        {
+          "cell": "log_chlre@2",
+          "n": 47,
+          "eligible": 47,
+          "rmse": 0.44850602453668226,
+          "baseline_rmse": 0.567641022646458,
+          "mae": 0.25686898597352137,
+          "bias": -0.011255745625496184,
+          "nrmse": 0.20855964491632417,
+          "skill": 0.20987735797237508,
+          "objective": 0.209877357972375,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 2
+        },
+        {
+          "cell": "log_chlre@3",
+          "n": 47,
+          "eligible": 47,
+          "rmse": 0.4536837546844062,
+          "baseline_rmse": 0.530946044826754,
+          "mae": 0.2646972714740519,
+          "bias": -0.06725250588649352,
+          "nrmse": 0.21096733957816818,
+          "skill": 0.14551815743831042,
+          "objective": 0.1455181574383106,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 3
+        },
+        {
+          "cell": "log_scesp@1",
+          "n": 47,
+          "eligible": 47,
+          "rmse": 0.2975715392867688,
+          "baseline_rmse": 0.5722065675881151,
+          "mae": 0.17289925489575256,
+          "bias": -0.036881679014855354,
+          "nrmse": 0.12538405941246752,
+          "skill": 0.47995784015368664,
+          "objective": 0.47995784015368675,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 1
+        },
+        {
+          "cell": "log_scesp@2",
+          "n": 47,
+          "eligible": 47,
+          "rmse": 0.2907134616420522,
+          "baseline_rmse": 0.6050944413977167,
+          "mae": 0.17624399782231137,
+          "bias": -0.039100191925046254,
+          "nrmse": 0.12249435558890466,
+          "skill": 0.5195568794673955,
+          "objective": 0.5195568794673956,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 2
+        },
+        {
+          "cell": "log_scesp@3",
+          "n": 47,
+          "eligible": 47,
+          "rmse": 0.29687652561288114,
+          "baseline_rmse": 0.6124668671186573,
+          "mae": 0.18974579984215162,
+          "bias": -0.06367376869904806,
+          "nrmse": 0.12509121004929227,
+          "skill": 0.5152774108262655,
+          "objective": 0.5152774108262655,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 3
+        },
+        {
+          "cell": "log_chlvu@1",
+          "n": 47,
+          "eligible": 47,
+          "rmse": 0.2375982995809858,
+          "baseline_rmse": 0.44749968664889844,
+          "mae": 0.12726757197624028,
+          "bias": -0.018764062470836798,
+          "nrmse": 0.11935457896627856,
+          "skill": 0.46905370736627605,
+          "objective": 0.4690537073662763,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 1
+        },
+        {
+          "cell": "log_chlvu@2",
+          "n": 47,
+          "eligible": 47,
+          "rmse": 0.29391102547212805,
+          "baseline_rmse": 0.49452915569294836,
+          "mae": 0.16446920026233172,
+          "bias": -0.03092024994398992,
+          "nrmse": 0.14764258313564263,
+          "skill": 0.4056750303017189,
+          "objective": 0.4056750303017189,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 2
+        },
+        {
+          "cell": "log_chlvu@3",
+          "n": 47,
+          "eligible": 47,
+          "rmse": 0.33999027017504635,
+          "baseline_rmse": 0.5133811287004361,
+          "mae": 0.18622406427600058,
+          "bias": -0.025757915974849842,
+          "nrmse": 0.17078992409010232,
+          "skill": 0.33774295320186054,
+          "objective": 0.33774295320186043,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 3
+        }
+      ],
+      "extra": {
+        "suite_script": "microcosm_cpu.py",
+        "mode": "mar1_gompertz",
+        "family": "ecological_dynamics",
+        "citation": "Ives et al. (2003)",
+        "seed": 0,
+        "exact_dilution_factor": 25.0,
+        "cv_alphas": {
+          "log_synwsp": 30.0,
+          "log_chlre": 100.0,
+          "log_scesp": 30.0,
+          "log_chlvu": 30.0
+        }
+      }
+    },
+    "microcosm.b2.community@1:B2_RD_N001": {
+      "task": "microcosm.b2.community@1:B2_RD_N001",
+      "dataset": "microcosm_algae_b2_2026",
+      "episode": "B2_RD_N001",
+      "split": "train",
+      "stage": "model_selection",
+      "method": "MAR1_Gompertz_Pulse",
+      "regime": "R2_static",
+      "status": "ok",
+      "error": null,
+      "score": 0.3171308218859697,
+      "coverage": 1.0,
+      "origins": 56,
+      "clipped": 0,
+      "fit_seconds": 0.2068,
+      "wall_seconds": 0.2924,
+      "horizons": {
+        "1": 0.23037796050778228,
+        "2": 0.34370939842710413,
+        "3": 0.3773051067230227
+      },
+      "targets": {
+        "log_synwsp": 0.2919536494948657,
+        "log_chlre": 0.32603940135076226,
+        "log_scesp": 0.44296501231129504,
+        "log_chlvu": 0.20756522438695574
+      },
+      "rmse": {
+        "log_synwsp": {
+          "1": 0.5999922714904867,
+          "2": 0.5253823338758477,
+          "3": 0.6056817379938275
+        },
+        "log_chlre": {
+          "1": 0.529529997099032,
+          "2": 0.5346792434362553,
+          "3": 0.5448635974737065
+        },
+        "log_scesp": {
+          "1": 0.35945181046866204,
+          "2": 0.4005111465997256,
+          "3": 0.39565139025512513
+        },
+        "log_chlvu": {
+          "1": 0.6135613398319797,
+          "2": 0.5586616347211274,
+          "3": 0.5569265185678663
+        }
+      },
+      "baseline_rmse": {
+        "log_synwsp": {
+          "1": 0.8388142843374896,
+          "2": 0.7430178374198784,
+          "3": 0.863089113785553
+        },
+        "log_chlre": {
+          "1": 0.6546133627911671,
+          "2": 0.8596849399312879,
+          "3": 0.9219137161697541
+        },
+        "log_scesp": {
+          "1": 0.5476304073008946,
+          "2": 0.748846867911238,
+          "3": 0.8244607159389366
+        },
+        "log_chlvu": {
+          "1": 0.6833253865702883,
+          "2": 0.7338404878536862,
+          "3": 0.775540100386099
+        }
+      },
+      "cells": [
+        {
+          "cell": "log_synwsp@1",
+          "n": 56,
+          "eligible": 56,
+          "rmse": 0.5999922714904867,
+          "baseline_rmse": 0.8388142843374896,
+          "mae": 0.2296357568538376,
+          "bias": 0.061050182458405634,
+          "nrmse": 0.26556074575116045,
+          "skill": 0.2847138124687859,
+          "objective": 0.2847138124687858,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 1
+        },
+        {
+          "cell": "log_synwsp@2",
+          "n": 56,
+          "eligible": 56,
+          "rmse": 0.5253823338758477,
+          "baseline_rmse": 0.7430178374198784,
+          "mae": 0.2092738696324147,
+          "bias": 0.09630990596059165,
+          "nrmse": 0.23253786926615014,
+          "skill": 0.29290750851926745,
+          "objective": 0.29290750851926756,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 2
+        },
+        {
+          "cell": "log_synwsp@3",
+          "n": 56,
+          "eligible": 56,
+          "rmse": 0.6056817379938275,
+          "baseline_rmse": 0.863089113785553,
+          "mae": 0.2798807858582441,
+          "bias": 0.15275985930992034,
+          "nrmse": 0.26807894313360353,
+          "skill": 0.2982396274965438,
+          "objective": 0.2982396274965438,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 3
+        },
+        {
+          "cell": "log_chlre@1",
+          "n": 56,
+          "eligible": 56,
+          "rmse": 0.529529997099032,
+          "baseline_rmse": 0.6546133627911671,
+          "mae": 0.2057310557462475,
+          "bias": 0.014962606278817523,
+          "nrmse": 0.29721049280069195,
+          "skill": 0.19107976219550352,
+          "objective": 0.19107976219550338,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 1
+        },
+        {
+          "cell": "log_chlre@2",
+          "n": 56,
+          "eligible": 56,
+          "rmse": 0.5346792434362553,
+          "baseline_rmse": 0.8596849399312879,
+          "mae": 0.24888152863423954,
+          "bias": 0.02453640303320574,
+          "nrmse": 0.3001006218770851,
+          "skill": 0.3780520995529006,
+          "objective": 0.37805209955290064,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 2
+        },
+        {
+          "cell": "log_chlre@3",
+          "n": 56,
+          "eligible": 56,
+          "rmse": 0.5448635974737065,
+          "baseline_rmse": 0.9219137161697541,
+          "mae": 0.2710277275000798,
+          "bias": 0.05244330173809605,
+          "nrmse": 0.3058168171802975,
+          "skill": 0.4089863423038827,
+          "objective": 0.4089863423038828,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 3
+        },
+        {
+          "cell": "log_scesp@1",
+          "n": 56,
+          "eligible": 56,
+          "rmse": 0.35945181046866204,
+          "baseline_rmse": 0.5476304073008946,
+          "mae": 0.1819423770876764,
+          "bias": 0.0431564748332682,
+          "nrmse": 0.18252714594338312,
+          "skill": 0.3436233531291811,
+          "objective": 0.3436233531291812,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 1
+        },
+        {
+          "cell": "log_scesp@2",
+          "n": 56,
+          "eligible": 56,
+          "rmse": 0.4005111465997256,
+          "baseline_rmse": 0.748846867911238,
+          "mae": 0.2077321287055793,
+          "bias": 0.049059064933393355,
+          "nrmse": 0.20337679315634785,
+          "skill": 0.4651628206486686,
+          "objective": 0.4651628206486686,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 2
+        },
+        {
+          "cell": "log_scesp@3",
+          "n": 56,
+          "eligible": 56,
+          "rmse": 0.39565139025512513,
+          "baseline_rmse": 0.8244607159389366,
+          "mae": 0.2040165714586014,
+          "bias": 0.056271239482184605,
+          "nrmse": 0.20090904246007613,
+          "skill": 0.5201088631560356,
+          "objective": 0.5201088631560356,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 3
+        },
+        {
+          "cell": "log_chlvu@1",
+          "n": 56,
+          "eligible": 56,
+          "rmse": 0.6135613398319797,
+          "baseline_rmse": 0.6833253865702883,
+          "mae": 0.31420068446031013,
+          "bias": -0.0016294972898734383,
+          "nrmse": 0.38045930201385114,
+          "skill": 0.10209491423765876,
+          "objective": 0.10209491423765878,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 1
+        },
+        {
+          "cell": "log_chlvu@2",
+          "n": 56,
+          "eligible": 56,
+          "rmse": 0.5586616347211274,
+          "baseline_rmse": 0.7338404878536862,
+          "mae": 0.2832889937116053,
+          "bias": -0.01017136903079061,
+          "nrmse": 0.3464168972349566,
+          "skill": 0.23871516498757983,
+          "objective": 0.2387151649875797,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 2
+        },
+        {
+          "cell": "log_chlvu@3",
+          "n": 56,
+          "eligible": 56,
+          "rmse": 0.5569265185678663,
+          "baseline_rmse": 0.775540100386099,
+          "mae": 0.2969843779459624,
+          "bias": -0.016551496615139827,
+          "nrmse": 0.3453409802275985,
+          "skill": 0.28188559393562873,
+          "objective": 0.28188559393562873,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 3
+        }
+      ],
+      "extra": {
+        "suite_script": "microcosm_cpu.py",
+        "mode": "mar1_gompertz",
+        "family": "ecological_dynamics",
+        "citation": "Ives et al. (2003)",
+        "seed": 0,
+        "exact_dilution_factor": 25.0,
+        "cv_alphas": {
+          "log_synwsp": 30.0,
+          "log_chlre": 100.0,
+          "log_scesp": 3.0,
+          "log_chlvu": 100.0
+        }
+      }
+    },
+    "microcosm.b2.community@1:B2_BU_N100": {
+      "task": "microcosm.b2.community@1:B2_BU_N100",
+      "dataset": "microcosm_algae_b2_2026",
+      "episode": "B2_BU_N100",
+      "split": "train",
+      "stage": "model_selection",
+      "method": "MAR1_Gompertz_Pulse",
+      "regime": "R2_static",
+      "status": "ok",
+      "error": null,
+      "score": 0.33461356795440983,
+      "coverage": 1.0,
+      "origins": 54,
+      "clipped": 0,
+      "fit_seconds": 0.2177,
+      "wall_seconds": 0.2964,
+      "horizons": {
+        "1": 0.2622813976873923,
+        "2": 0.32920168214934054,
+        "3": 0.41235762402649667
+      },
+      "targets": {
+        "log_synwsp": 0.27055954609083444,
+        "log_chlre": 0.40327761662645917,
+        "log_scesp": 0.4607738786725448,
+        "log_chlvu": 0.2038432304278008
+      },
+      "rmse": {
+        "log_synwsp": {
+          "1": 0.5531355731784022,
+          "2": 0.6937291761668642,
+          "3": 0.7873104760824793
+        },
+        "log_chlre": {
+          "1": 0.35981743996471094,
+          "2": 0.39214068270996194,
+          "3": 0.36450570184317815
+        },
+        "log_scesp": {
+          "1": 0.2503059994631479,
+          "2": 0.24973645161496769,
+          "3": 0.23367986082183292
+        },
+        "log_chlvu": {
+          "1": 0.43943592262808756,
+          "2": 0.45202803737846853,
+          "3": 0.44566768274574087
+        }
+      },
+      "baseline_rmse": {
+        "log_synwsp": {
+          "1": 0.6592915731570905,
+          "2": 0.9723869163690371,
+          "3": 1.238089698688065
+        },
+        "log_chlre": {
+          "1": 0.5497455605041048,
+          "2": 0.6269038330708908,
+          "3": 0.7145333067463581
+        },
+        "log_scesp": {
+          "1": 0.4423678644992573,
+          "2": 0.4495131938413501,
+          "3": 0.47086747705425164
+        },
+        "log_chlvu": {
+          "1": 0.4928947412360252,
+          "2": 0.5731497468994998,
+          "3": 0.6292468996151926
+        }
+      },
+      "cells": [
+        {
+          "cell": "log_synwsp@1",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.5531355731784022,
+          "baseline_rmse": 0.6592915731570905,
+          "mae": 0.29932060736209953,
+          "bias": -0.032927880279256534,
+          "nrmse": 0.2118274718216053,
+          "skill": 0.16101525379787363,
+          "objective": 0.16101525379787365,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 1
+        },
+        {
+          "cell": "log_synwsp@2",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.6937291761668642,
+          "baseline_rmse": 0.9723869163690371,
+          "mae": 0.38946528570945216,
+          "bias": -0.07667261209177703,
+          "nrmse": 0.26566886065907747,
+          "skill": 0.2865708449088362,
+          "objective": 0.2865708449088362,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 2
+        },
+        {
+          "cell": "log_synwsp@3",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.7873104760824793,
+          "baseline_rmse": 1.238089698688065,
+          "mae": 0.4370644054320469,
+          "bias": -0.07491447115487128,
+          "nrmse": 0.30150653072068206,
+          "skill": 0.3640925395657935,
+          "objective": 0.36409253956579346,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 3
+        },
+        {
+          "cell": "log_chlre@1",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.35981743996471094,
+          "baseline_rmse": 0.5497455605041048,
+          "mae": 0.18720215004419283,
+          "bias": -0.06339571784431788,
+          "nrmse": 0.18553105509716478,
+          "skill": 0.345483682242443,
+          "objective": 0.3454836822424429,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 1
+        },
+        {
+          "cell": "log_chlre@2",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.39214068270996194,
+          "baseline_rmse": 0.6269038330708908,
+          "mae": 0.22760719509946875,
+          "bias": -0.10000888999339012,
+          "nrmse": 0.20219774399161175,
+          "skill": 0.37448032373791795,
+          "objective": 0.3744803237379179,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 2
+        },
+        {
+          "cell": "log_chlre@3",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.36450570184317815,
+          "baseline_rmse": 0.7145333067463581,
+          "mae": 0.2178935782666731,
+          "bias": -0.1078685475732141,
+          "nrmse": 0.18794844257279447,
+          "skill": 0.48986884389901675,
+          "objective": 0.48986884389901675,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 3
+        },
+        {
+          "cell": "log_scesp@1",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.2503059994631479,
+          "baseline_rmse": 0.4423678644992573,
+          "mae": 0.1393034125770049,
+          "bias": -0.02054879131738567,
+          "nrmse": 0.10590832514285613,
+          "skill": 0.4341677604758106,
+          "objective": 0.4341677604758108,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 1
+        },
+        {
+          "cell": "log_scesp@2",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.24973645161496769,
+          "baseline_rmse": 0.4495131938413501,
+          "mae": 0.14583926487627094,
+          "bias": -0.010362216353672014,
+          "nrmse": 0.10566734067257232,
+          "skill": 0.4444290956605181,
+          "objective": 0.4444290956605181,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 2
+        },
+        {
+          "cell": "log_scesp@3",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.23367986082183292,
+          "baseline_rmse": 0.47086747705425164,
+          "mae": 0.13622104455087228,
+          "bias": 0.00686623957534523,
+          "nrmse": 0.09887354970450776,
+          "skill": 0.5037247798813058,
+          "objective": 0.5037247798813057,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 3
+        },
+        {
+          "cell": "log_chlvu@1",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.43943592262808756,
+          "baseline_rmse": 0.4928947412360252,
+          "mae": 0.24501637172651042,
+          "bias": -0.016180119158280534,
+          "nrmse": 0.23352496686757326,
+          "skill": 0.10845889423344168,
+          "objective": 0.10845889423344174,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 1
+        },
+        {
+          "cell": "log_chlvu@2",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.45202803737846853,
+          "baseline_rmse": 0.5731497468994998,
+          "mae": 0.26906664953689785,
+          "bias": -0.03870187166797856,
+          "nrmse": 0.24021666644982184,
+          "skill": 0.21132646429009005,
+          "objective": 0.21132646429008992,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 2
+        },
+        {
+          "cell": "log_chlvu@3",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.44566768274574087,
+          "baseline_rmse": 0.6292468996151926,
+          "mae": 0.24024275655959293,
+          "bias": -0.04568169126166304,
+          "nrmse": 0.2368366478205055,
+          "skill": 0.2917443327598708,
+          "objective": 0.29174433275987083,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 3
+        }
+      ],
+      "extra": {
+        "suite_script": "microcosm_cpu.py",
+        "mode": "mar1_gompertz",
+        "family": "ecological_dynamics",
+        "citation": "Ives et al. (2003)",
+        "seed": 0,
+        "exact_dilution_factor": 25.0,
+        "cv_alphas": {
+          "log_synwsp": 3.0,
+          "log_chlre": 30.0,
+          "log_scesp": 10.0,
+          "log_chlvu": 30.0
+        }
+      }
+    },
+    "microcosm.b2.community@1:B2_RB_N001": {
+      "task": "microcosm.b2.community@1:B2_RB_N001",
+      "dataset": "microcosm_algae_b2_2026",
+      "episode": "B2_RB_N001",
+      "split": "train",
+      "stage": "model_selection",
+      "method": "MAR1_Gompertz_Pulse",
+      "regime": "R2_static",
+      "status": "ok",
+      "error": null,
+      "score": 0.4670554002783555,
+      "coverage": 1.0,
+      "origins": 57,
+      "clipped": 0,
+      "fit_seconds": 0.2135,
+      "wall_seconds": 0.2975,
+      "horizons": {
+        "1": 0.38821020270175227,
+        "2": 0.4845589150803372,
+        "3": 0.5283970830529772
+      },
+      "targets": {
+        "log_synwsp": 0.5525529407609319,
+        "log_chlre": 0.5197669029674586,
+        "log_scesp": 0.5990913891876202,
+        "log_chlvu": 0.1968103681974114
+      },
+      "rmse": {
+        "log_synwsp": {
+          "1": 0.29328058184323574,
+          "2": 0.296376455606717,
+          "3": 0.2636549615079794
+        },
+        "log_chlre": {
+          "1": 0.27326747834164034,
+          "2": 0.2669650105240406,
+          "3": 0.281459140694206
+        },
+        "log_scesp": {
+          "1": 0.2724236907129536,
+          "2": 0.27368264001508025,
+          "3": 0.27659358766706404
+        },
+        "log_chlvu": {
+          "1": 0.540503176116698,
+          "2": 0.5547110031645168,
+          "3": 0.5573364878174383
+        }
+      },
+      "baseline_rmse": {
+        "log_synwsp": {
+          "1": 0.6554727830839526,
+          "2": 0.6098661754503424,
+          "3": 0.6447310994299342
+        },
+        "log_chlre": {
+          "1": 0.4756523888551384,
+          "2": 0.6008577638102645,
+          "3": 0.6671514991091843
+        },
+        "log_scesp": {
+          "1": 0.5573180700803524,
+          "2": 0.7428686411714144,
+          "3": 0.8005586395854659
+        },
+        "log_chlvu": {
+          "1": 0.577212278762163,
+          "2": 0.7269417055032416,
+          "3": 0.7848801727209473
+        }
+      },
+      "cells": [
+        {
+          "cell": "log_synwsp@1",
+          "n": 57,
+          "eligible": 57,
+          "rmse": 0.29328058184323574,
+          "baseline_rmse": 0.6554727830839526,
+          "mae": 0.11861001081121794,
+          "bias": -0.023961414980493843,
+          "nrmse": 0.132269747250397,
+          "skill": 0.5525663468994524,
+          "objective": 0.5525663468994524,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 1
+        },
+        {
+          "cell": "log_synwsp@2",
+          "n": 57,
+          "eligible": 57,
+          "rmse": 0.296376455606717,
+          "baseline_rmse": 0.6098661754503424,
+          "mae": 0.13168304657029484,
+          "bias": -0.011453353379305036,
+          "nrmse": 0.13366598848001132,
+          "skill": 0.514030343808026,
+          "objective": 0.5140303438080259,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 2
+        },
+        {
+          "cell": "log_synwsp@3",
+          "n": 57,
+          "eligible": 57,
+          "rmse": 0.2636549615079794,
+          "baseline_rmse": 0.6447310994299342,
+          "mae": 0.13714482717441678,
+          "bias": 0.004463906303984025,
+          "nrmse": 0.11890857178745712,
+          "skill": 0.5910621315753174,
+          "objective": 0.5910621315753174,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 3
+        },
+        {
+          "cell": "log_chlre@1",
+          "n": 57,
+          "eligible": 57,
+          "rmse": 0.27326747834164034,
+          "baseline_rmse": 0.4756523888551384,
+          "mae": 0.15178593869948767,
+          "bias": -0.03637452953261409,
+          "nrmse": 0.16468403861147105,
+          "skill": 0.4254891077087286,
+          "objective": 0.4254891077087286,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 1
+        },
+        {
+          "cell": "log_chlre@2",
+          "n": 57,
+          "eligible": 57,
+          "rmse": 0.2669650105240406,
+          "baseline_rmse": 0.6008577638102645,
+          "mae": 0.14949976837489493,
+          "bias": -0.06166081185301319,
+          "nrmse": 0.1608858703855267,
+          "skill": 0.5556934991883681,
+          "objective": 0.5556934991883682,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 2
+        },
+        {
+          "cell": "log_chlre@3",
+          "n": 57,
+          "eligible": 57,
+          "rmse": 0.281459140694206,
+          "baseline_rmse": 0.6671514991091843,
+          "mae": 0.15296650678887733,
+          "bias": -0.06283696424218449,
+          "nrmse": 0.1696207257260478,
+          "skill": 0.578118102005279,
+          "objective": 0.5781181020052791,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 3
+        },
+        {
+          "cell": "log_scesp@1",
+          "n": 57,
+          "eligible": 57,
+          "rmse": 0.2724236907129536,
+          "baseline_rmse": 0.5573180700803524,
+          "mae": 0.15830748853463786,
+          "bias": -0.07505675739994587,
+          "nrmse": 0.13836480884531133,
+          "skill": 0.5111881251693914,
+          "objective": 0.5111881251693912,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 1
+        },
+        {
+          "cell": "log_scesp@2",
+          "n": 57,
+          "eligible": 57,
+          "rmse": 0.27368264001508025,
+          "baseline_rmse": 0.7428686411714144,
+          "mae": 0.16162573599083055,
+          "bias": -0.0703082104525605,
+          "nrmse": 0.13900423296837058,
+          "skill": 0.6315867640024275,
+          "objective": 0.6315867640024275,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 2
+        },
+        {
+          "cell": "log_scesp@3",
+          "n": 57,
+          "eligible": 57,
+          "rmse": 0.27659358766706404,
+          "baseline_rmse": 0.8005586395854659,
+          "mae": 0.16078700907703916,
+          "bias": -0.03146379122184735,
+          "nrmse": 0.14048271200362394,
+          "skill": 0.6544992783910422,
+          "objective": 0.6544992783910422,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 3
+        },
+        {
+          "cell": "log_chlvu@1",
+          "n": 57,
+          "eligible": 57,
+          "rmse": 0.540503176116698,
+          "baseline_rmse": 0.577212278762163,
+          "mae": 0.25377540017569983,
+          "bias": 0.05279324982359857,
+          "nrmse": 0.3439061615297844,
+          "skill": 0.06359723102943689,
+          "objective": 0.06359723102943683,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 1
+        },
+        {
+          "cell": "log_chlvu@2",
+          "n": 57,
+          "eligible": 57,
+          "rmse": 0.5547110031645168,
+          "baseline_rmse": 0.7269417055032416,
+          "mae": 0.26286282093847513,
+          "bias": 0.08652728960682424,
+          "nrmse": 0.3529461810515929,
+          "skill": 0.2369250533225277,
+          "objective": 0.23692505332252764,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 2
+        },
+        {
+          "cell": "log_chlvu@3",
+          "n": 57,
+          "eligible": 57,
+          "rmse": 0.5573364878174383,
+          "baseline_rmse": 0.7848801727209473,
+          "mae": 0.2673652812399403,
+          "bias": 0.1294372903319394,
+          "nrmse": 0.3546166991707068,
+          "skill": 0.2899088202402698,
+          "objective": 0.2899088202402698,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 3
+        }
+      ],
+      "extra": {
+        "suite_script": "microcosm_cpu.py",
+        "mode": "mar1_gompertz",
+        "family": "ecological_dynamics",
+        "citation": "Ives et al. (2003)",
+        "seed": 0,
+        "exact_dilution_factor": 25.0,
+        "cv_alphas": {
+          "log_synwsp": 30.0,
+          "log_chlre": 100.0,
+          "log_scesp": 3.0,
+          "log_chlvu": 10.0
+        }
+      }
+    },
+    "microcosm.b2.community@1:B2_WT_L0_L3": {
+      "task": "microcosm.b2.community@1:B2_WT_L0_L3",
+      "dataset": "microcosm_algae_b2_2026",
+      "episode": "B2_WT_L0_L3",
+      "split": "train",
+      "stage": "model_selection",
+      "method": "MAR1_Gompertz_Pulse",
+      "regime": "R2_static",
+      "status": "ok",
+      "error": null,
+      "score": 0.5228642734702317,
+      "coverage": 1.0,
+      "origins": 59,
+      "clipped": 0,
+      "fit_seconds": 0.2132,
+      "wall_seconds": 0.3142,
+      "horizons": {
+        "1": 0.42416639482455587,
+        "2": 0.5762128175441674,
+        "3": 0.5682136080419717
+      },
+      "targets": {
+        "log_synwsp": 0.318514212668825,
+        "log_chlre": 0.5739760213651902,
+        "log_scesp": 0.5627931165221361,
+        "log_chlvu": 0.6361737433247754
+      },
+      "rmse": {
+        "log_synwsp": {
+          "1": 0.5599910841236814,
+          "2": 0.6055171762313244,
+          "3": 0.6927398002958259
+        },
+        "log_chlre": {
+          "1": 0.3330913941918289,
+          "2": 0.32566729429392316,
+          "3": 0.34852070998004564
+        },
+        "log_scesp": {
+          "1": 0.3278603626591695,
+          "2": 0.3190233741080079,
+          "3": 0.3138005230687674
+        },
+        "log_chlvu": {
+          "1": 0.16574366272920363,
+          "2": 0.2062593399921099,
+          "3": 0.2641083257240614
+        }
+      },
+      "baseline_rmse": {
+        "log_synwsp": {
+          "1": 0.7085794347047197,
+          "2": 0.995347359559112,
+          "3": 1.0726702902901448
+        },
+        "log_chlre": {
+          "1": 0.5953706823066033,
+          "2": 0.8841634643685401,
+          "3": 0.9950081340718494
+        },
+        "log_scesp": {
+          "1": 0.57762686486856,
+          "2": 0.8238197629888605,
+          "3": 0.879552883808053
+        },
+        "log_chlvu": {
+          "1": 0.42942605521077515,
+          "2": 0.6227292413884378,
+          "3": 0.7056156310368042
+        }
+      },
+      "cells": [
+        {
+          "cell": "log_synwsp@1",
+          "n": 59,
+          "eligible": 59,
+          "rmse": 0.5599910841236814,
+          "baseline_rmse": 0.7085794347047197,
+          "mae": 0.2616435500803345,
+          "bias": -0.046164802028413145,
+          "nrmse": 0.20759885270394723,
+          "skill": 0.2096989318395309,
+          "objective": 0.20969893183953106,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 1
+        },
+        {
+          "cell": "log_synwsp@2",
+          "n": 59,
+          "eligible": 59,
+          "rmse": 0.6055171762313244,
+          "baseline_rmse": 0.995347359559112,
+          "mae": 0.30676502860958194,
+          "bias": -0.0232822557320363,
+          "nrmse": 0.22447620085750014,
+          "skill": 0.39165240112804683,
+          "objective": 0.39165240112804695,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 2
+        },
+        {
+          "cell": "log_synwsp@3",
+          "n": 59,
+          "eligible": 59,
+          "rmse": 0.6927398002958259,
+          "baseline_rmse": 1.0726702902901448,
+          "mae": 0.3838868398899902,
+          "bias": 0.009399393312103562,
+          "nrmse": 0.25681120975135424,
+          "skill": 0.354191305038897,
+          "objective": 0.3541913050388971,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 3
+        },
+        {
+          "cell": "log_chlre@1",
+          "n": 59,
+          "eligible": 59,
+          "rmse": 0.3330913941918289,
+          "baseline_rmse": 0.5953706823066033,
+          "mae": 0.1931442701438552,
+          "bias": 0.04650306349105453,
+          "nrmse": 0.15373168733686296,
+          "skill": 0.4405310773762724,
+          "objective": 0.4405310773762724,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 1
+        },
+        {
+          "cell": "log_chlre@2",
+          "n": 59,
+          "eligible": 59,
+          "rmse": 0.32566729429392316,
+          "baseline_rmse": 0.8841634643685401,
+          "mae": 0.18514645089685616,
+          "bias": 0.07821855682916702,
+          "nrmse": 0.15030524215045507,
+          "skill": 0.6316661936189467,
+          "objective": 0.6316661936189466,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 2
+        },
+        {
+          "cell": "log_chlre@3",
+          "n": 59,
+          "eligible": 59,
+          "rmse": 0.34852070998004564,
+          "baseline_rmse": 0.9950081340718494,
+          "mae": 0.20501938325346375,
+          "bias": 0.12987105081170502,
+          "nrmse": 0.16085278020187355,
+          "skill": 0.6497307931003516,
+          "objective": 0.6497307931003516,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 3
+        },
+        {
+          "cell": "log_scesp@1",
+          "n": 59,
+          "eligible": 59,
+          "rmse": 0.3278603626591695,
+          "baseline_rmse": 0.57762686486856,
+          "mae": 0.1728964384937283,
+          "bias": -0.06033549119613488,
+          "nrmse": 0.12696531326309046,
+          "skill": 0.43240111809243026,
+          "objective": 0.4324011180924303,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 1
+        },
+        {
+          "cell": "log_scesp@2",
+          "n": 59,
+          "eligible": 59,
+          "rmse": 0.3190233741080079,
+          "baseline_rmse": 0.8238197629888605,
+          "mae": 0.18102731283127504,
+          "bias": -0.06972085590723555,
+          "nrmse": 0.12354315203993903,
+          "skill": 0.6127510064209013,
+          "objective": 0.6127510064209012,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 2
+        },
+        {
+          "cell": "log_scesp@3",
+          "n": 59,
+          "eligible": 59,
+          "rmse": 0.3138005230687674,
+          "baseline_rmse": 0.879552883808053,
+          "mae": 0.17937705880421326,
+          "bias": -0.07016741449368114,
+          "nrmse": 0.12152058086681743,
+          "skill": 0.6432272250530773,
+          "objective": 0.6432272250530772,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 3
+        },
+        {
+          "cell": "log_chlvu@1",
+          "n": 59,
+          "eligible": 59,
+          "rmse": 0.16574366272920363,
+          "baseline_rmse": 0.42942605521077515,
+          "mae": 0.0877869559559203,
+          "bias": -0.019087168220951876,
+          "nrmse": 0.07830870204535972,
+          "skill": 0.6140344519899901,
+          "objective": 0.6140344519899901,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 1
+        },
+        {
+          "cell": "log_chlvu@2",
+          "n": 59,
+          "eligible": 59,
+          "rmse": 0.2062593399921099,
+          "baseline_rmse": 0.6227292413884378,
+          "mae": 0.10616818337842784,
+          "bias": -0.04508223187027855,
+          "nrmse": 0.09745109365601559,
+          "skill": 0.6687816690087752,
+          "objective": 0.6687816690087752,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 2
+        },
+        {
+          "cell": "log_chlvu@3",
+          "n": 59,
+          "eligible": 59,
+          "rmse": 0.2641083257240614,
+          "baseline_rmse": 0.7056156310368042,
+          "mae": 0.13195431605622446,
+          "bias": -0.07989662933822934,
+          "nrmse": 0.12478293194603225,
+          "skill": 0.625705108975561,
+          "objective": 0.625705108975561,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 3
+        }
+      ],
+      "extra": {
+        "suite_script": "microcosm_cpu.py",
+        "mode": "mar1_gompertz",
+        "family": "ecological_dynamics",
+        "citation": "Ives et al. (2003)",
+        "seed": 0,
+        "exact_dilution_factor": 25.0,
+        "cv_alphas": {
+          "log_synwsp": 100.0,
+          "log_chlre": 3.0,
+          "log_scesp": 10.0,
+          "log_chlvu": 100.0
+        }
+      }
+    },
+    "microcosm.b2.community@1:B2_BU_N001": {
+      "task": "microcosm.b2.community@1:B2_BU_N001",
+      "dataset": "microcosm_algae_b2_2026",
+      "episode": "B2_BU_N001",
+      "split": "holdout",
+      "stage": "model_selection",
+      "method": "MAR1_Gompertz_Pulse",
+      "regime": "R2_static",
+      "status": "ok",
+      "error": null,
+      "score": 0.540390449467329,
+      "coverage": 1.0,
+      "origins": 38,
+      "clipped": 0,
+      "fit_seconds": 0.2135,
+      "wall_seconds": 0.2757,
+      "horizons": {
+        "1": 0.4924103182252359,
+        "2": 0.5657223651600499,
+        "3": 0.5630386650167009
+      },
+      "targets": {
+        "log_synwsp": 0.5610785555169888,
+        "log_chlre": 0.5156914873418504,
+        "log_scesp": 0.7406248482198337,
+        "log_chlvu": 0.3441669067906427
+      },
+      "rmse": {
+        "log_synwsp": {
+          "1": 0.16744903940565464,
+          "2": 0.18511644611000566,
+          "3": 0.23016009499029047
+        },
+        "log_chlre": {
+          "1": 0.19906878809307813,
+          "2": 0.20303096358779021,
+          "3": 0.21772133618138376
+        },
+        "log_scesp": {
+          "1": 0.13281774424189988,
+          "2": 0.13167790468095136,
+          "3": 0.12165565601637655
+        },
+        "log_chlvu": {
+          "1": 0.22638023572493265,
+          "2": 0.2608621595348914,
+          "3": 0.23982648056280487
+        }
+      },
+      "baseline_rmse": {
+        "log_synwsp": {
+          "1": 0.356272757404441,
+          "2": 0.4634708629071268,
+          "3": 0.5144982736388164
+        },
+        "log_chlre": {
+          "1": 0.37443501519274724,
+          "2": 0.436357185179059,
+          "3": 0.47747135644486843
+        },
+        "log_scesp": {
+          "1": 0.4081087971145336,
+          "2": 0.5062135069293254,
+          "3": 0.6317959428889662
+        },
+        "log_chlvu": {
+          "1": 0.32190194968031954,
+          "2": 0.4260450247555949,
+          "3": 0.3678584576431104
+        }
+      },
+      "cells": [
+        {
+          "cell": "log_synwsp@1",
+          "n": 38,
+          "eligible": 38,
+          "rmse": 0.16744903940565464,
+          "baseline_rmse": 0.356272757404441,
+          "mae": 0.07937984683286603,
+          "bias": 0.012977842203497425,
+          "nrmse": 0.07019209808093597,
+          "skill": 0.5299976326408633,
+          "objective": 0.5299976326408634,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 1
+        },
+        {
+          "cell": "log_synwsp@2",
+          "n": 38,
+          "eligible": 38,
+          "rmse": 0.18511644611000566,
+          "baseline_rmse": 0.4634708629071268,
+          "mae": 0.1022715107078846,
+          "bias": -0.00023399403984261218,
+          "nrmse": 0.07759800705855245,
+          "skill": 0.6005866583524573,
+          "objective": 0.6005866583524573,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 2
+        },
+        {
+          "cell": "log_synwsp@3",
+          "n": 38,
+          "eligible": 38,
+          "rmse": 0.23016009499029047,
+          "baseline_rmse": 0.5144982736388164,
+          "mae": 0.1307393337734858,
+          "bias": -0.019496648643335564,
+          "nrmse": 0.09647962161633308,
+          "skill": 0.5526513755576459,
+          "objective": 0.5526513755576458,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 3
+        },
+        {
+          "cell": "log_chlre@1",
+          "n": 38,
+          "eligible": 38,
+          "rmse": 0.19906878809307813,
+          "baseline_rmse": 0.37443501519274724,
+          "mae": 0.12295169872069418,
+          "bias": 0.017354020665610263,
+          "nrmse": 0.10947455009656658,
+          "skill": 0.4683488989655419,
+          "objective": 0.468348898965542,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 1
+        },
+        {
+          "cell": "log_chlre@2",
+          "n": 38,
+          "eligible": 38,
+          "rmse": 0.20303096358779021,
+          "baseline_rmse": 0.436357185179059,
+          "mae": 0.13282542069555275,
+          "bias": 0.05832807461591841,
+          "nrmse": 0.11165348223275076,
+          "skill": 0.5347138296703502,
+          "objective": 0.5347138296703502,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 2
+        },
+        {
+          "cell": "log_chlre@3",
+          "n": 38,
+          "eligible": 38,
+          "rmse": 0.21772133618138376,
+          "baseline_rmse": 0.47747135644486843,
+          "mae": 0.13640803426816617,
+          "bias": 0.08583973600497996,
+          "nrmse": 0.11973220690797524,
+          "skill": 0.5440117333896592,
+          "objective": 0.5440117333896594,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 3
+        },
+        {
+          "cell": "log_scesp@1",
+          "n": 38,
+          "eligible": 38,
+          "rmse": 0.13281774424189988,
+          "baseline_rmse": 0.4081087971145336,
+          "mae": 0.07964451720169144,
+          "bias": 0.016974197993179896,
+          "nrmse": 0.06543882333744168,
+          "skill": 0.6745530966718531,
+          "objective": 0.6745530966718531,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 1
+        },
+        {
+          "cell": "log_scesp@2",
+          "n": 38,
+          "eligible": 38,
+          "rmse": 0.13167790468095136,
+          "baseline_rmse": 0.5062135069293254,
+          "mae": 0.07953040763623356,
+          "bias": 0.05761462763333085,
+          "nrmse": 0.06487722849868212,
+          "skill": 0.7398767459214883,
+          "objective": 0.7398767459214882,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 2
+        },
+        {
+          "cell": "log_scesp@3",
+          "n": 38,
+          "eligible": 38,
+          "rmse": 0.12165565601637655,
+          "baseline_rmse": 0.6317959428889662,
+          "mae": 0.07216939923354669,
+          "bias": 0.04342357574290018,
+          "nrmse": 0.05993930274524862,
+          "skill": 0.8074447020661596,
+          "objective": 0.8074447020661596,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 3
+        },
+        {
+          "cell": "log_chlvu@1",
+          "n": 38,
+          "eligible": 38,
+          "rmse": 0.22638023572493265,
+          "baseline_rmse": 0.32190194968031954,
+          "mae": 0.13530633976617115,
+          "bias": 0.058700087159811426,
+          "nrmse": 0.14794770783921443,
+          "skill": 0.29674164462268526,
+          "objective": 0.2967416446226852,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 1
+        },
+        {
+          "cell": "log_chlvu@2",
+          "n": 38,
+          "eligible": 38,
+          "rmse": 0.2608621595348914,
+          "baseline_rmse": 0.4260450247555949,
+          "mae": 0.15800904221517578,
+          "bias": 0.05712782841204858,
+          "nrmse": 0.17048289768577207,
+          "skill": 0.38771222669590466,
+          "objective": 0.38771222669590455,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 2
+        },
+        {
+          "cell": "log_chlvu@3",
+          "n": 38,
+          "eligible": 38,
+          "rmse": 0.23982648056280487,
+          "baseline_rmse": 0.3678584576431104,
+          "mae": 0.14185221330427725,
+          "bias": 0.04514754696663185,
+          "nrmse": 0.15673531730714185,
+          "skill": 0.3480468490533385,
+          "objective": 0.3480468490533385,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 3
+        }
+      ],
+      "extra": {
+        "suite_script": "microcosm_cpu.py",
+        "mode": "mar1_gompertz",
+        "family": "ecological_dynamics",
+        "citation": "Ives et al. (2003)",
+        "seed": 0,
+        "exact_dilution_factor": 25.0,
+        "cv_alphas": {
+          "log_synwsp": 10.0,
+          "log_chlre": 100.0,
+          "log_scesp": 10.0,
+          "log_chlvu": 10.0
+        }
+      }
+    },
+    "microcosm.b2.community@1:B2_RB_N100": {
+      "task": "microcosm.b2.community@1:B2_RB_N100",
+      "dataset": "microcosm_algae_b2_2026",
+      "episode": "B2_RB_N100",
+      "split": "holdout",
+      "stage": "model_selection",
+      "method": "MAR1_Gompertz_Pulse",
+      "regime": "R2_static",
+      "status": "ok",
+      "error": null,
+      "score": 0.3866178720508383,
+      "coverage": 1.0,
+      "origins": 54,
+      "clipped": 0,
+      "fit_seconds": 0.208,
+      "wall_seconds": 0.2976,
+      "horizons": {
+        "1": 0.4431968359563817,
+        "2": 0.3716466923474995,
+        "3": 0.3450100878486339
+      },
+      "targets": {
+        "log_synwsp": 0.32384414137503215,
+        "log_chlre": 0.42061750746779936,
+        "log_scesp": 0.55802901739889,
+        "log_chlvu": 0.2439808219616319
+      },
+      "rmse": {
+        "log_synwsp": {
+          "1": 0.19497545269751518,
+          "2": 0.3715965392667537,
+          "3": 0.5055692437833302
+        },
+        "log_chlre": {
+          "1": 0.34419713842429106,
+          "2": 0.3610841533014506,
+          "3": 0.3932254272842603
+        },
+        "log_scesp": {
+          "1": 0.2939714209777323,
+          "2": 0.25176086834430206,
+          "3": 0.2688958085148501
+        },
+        "log_chlvu": {
+          "1": 0.2598987223995999,
+          "2": 0.3428524055704216,
+          "3": 0.37923320221119705
+        }
+      },
+      "baseline_rmse": {
+        "log_synwsp": {
+          "1": 0.3482011670227215,
+          "2": 0.5352131413839039,
+          "3": 0.6530041155036533
+        },
+        "log_chlre": {
+          "1": 0.5998618945427522,
+          "2": 0.6098800188370874,
+          "3": 0.6871016941059612
+        },
+        "log_scesp": {
+          "1": 0.6232701755426092,
+          "2": 0.544079427148333,
+          "3": 0.6867907284977849
+        },
+        "log_chlvu": {
+          "1": 0.417972363922156,
+          "2": 0.44856533964926754,
+          "3": 0.4300095365499033
+        }
+      },
+      "cells": [
+        {
+          "cell": "log_synwsp@1",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.19497545269751518,
+          "baseline_rmse": 0.3482011670227215,
+          "mae": 0.10486328408491372,
+          "bias": -0.060834110850048785,
+          "nrmse": 0.07485122000881206,
+          "skill": 0.4400493991314158,
+          "objective": 0.4400493991314157,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 1
+        },
+        {
+          "cell": "log_synwsp@2",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.3715965392667537,
+          "baseline_rmse": 0.5352131413839039,
+          "mae": 0.19865577561864617,
+          "bias": -0.1065987404061587,
+          "nrmse": 0.14265618533180316,
+          "skill": 0.3057036336852375,
+          "objective": 0.3057036336852375,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 2
+        },
+        {
+          "cell": "log_synwsp@3",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.5055692437833302,
+          "baseline_rmse": 0.6530041155036533,
+          "mae": 0.286815097057164,
+          "bias": -0.15978579600835177,
+          "nrmse": 0.19408840534825472,
+          "skill": 0.22577939130844307,
+          "objective": 0.22577939130844316,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 3
+        },
+        {
+          "cell": "log_chlre@1",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.34419713842429106,
+          "baseline_rmse": 0.5998618945427522,
+          "mae": 0.19053875948494609,
+          "bias": -0.026836659483980067,
+          "nrmse": 0.16773736764863806,
+          "skill": 0.4262060291616671,
+          "objective": 0.42620602916166717,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 1
+        },
+        {
+          "cell": "log_chlre@2",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.3610841533014506,
+          "baseline_rmse": 0.6098800188370874,
+          "mae": 0.22721689752116137,
+          "bias": -0.05918069915971511,
+          "nrmse": 0.1759669056276738,
+          "skill": 0.40794231299795336,
+          "objective": 0.4079423129979535,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 2
+        },
+        {
+          "cell": "log_chlre@3",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.3932254272842603,
+          "baseline_rmse": 0.6871016941059612,
+          "mae": 0.2607406712102567,
+          "bias": -0.08760353703647253,
+          "nrmse": 0.19163029177734112,
+          "skill": 0.42770418024377754,
+          "objective": 0.4277041802437776,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 3
+        },
+        {
+          "cell": "log_scesp@1",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.2939714209777323,
+          "baseline_rmse": 0.6232701755426092,
+          "mae": 0.13478034239460224,
+          "bias": 0.0030295053880209696,
+          "nrmse": 0.12502371520439054,
+          "skill": 0.5283403048737164,
+          "objective": 0.5283403048737163,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 1
+        },
+        {
+          "cell": "log_scesp@2",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.25176086834430206,
+          "baseline_rmse": 0.544079427148333,
+          "mae": 0.11200117004467958,
+          "bias": 0.011510180658526032,
+          "nrmse": 0.10707190174745704,
+          "skill": 0.5372718471201003,
+          "objective": 0.5372718471201003,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 2
+        },
+        {
+          "cell": "log_scesp@3",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.2688958085148501,
+          "baseline_rmse": 0.6867907284977849,
+          "mae": 0.12491745260372145,
+          "bias": 0.020266953427836774,
+          "nrmse": 0.11435925598346335,
+          "skill": 0.6084749002028536,
+          "objective": 0.6084749002028536,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 3
+        },
+        {
+          "cell": "log_chlvu@1",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.2598987223995999,
+          "baseline_rmse": 0.417972363922156,
+          "mae": 0.15759820662619306,
+          "bias": -0.02990140499652974,
+          "nrmse": 0.13173511382660666,
+          "skill": 0.3781916106587278,
+          "objective": 0.3781916106587278,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 1
+        },
+        {
+          "cell": "log_chlvu@2",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.3428524055704216,
+          "baseline_rmse": 0.44856533964926754,
+          "mae": 0.23484019894808983,
+          "bias": -0.060252992654434796,
+          "nrmse": 0.17378192650020868,
+          "skill": 0.23566897558670644,
+          "objective": 0.23566897558670663,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 2
+        },
+        {
+          "cell": "log_chlvu@3",
+          "n": 54,
+          "eligible": 54,
+          "rmse": 0.37923320221119705,
+          "baseline_rmse": 0.4300095365499033,
+          "mae": 0.24720620246231476,
+          "bias": -0.10421165642849467,
+          "nrmse": 0.19222229566526525,
+          "skill": 0.1180818796394614,
+          "objective": 0.11808187963946126,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 3
+        }
+      ],
+      "extra": {
+        "suite_script": "microcosm_cpu.py",
+        "mode": "mar1_gompertz",
+        "family": "ecological_dynamics",
+        "citation": "Ives et al. (2003)",
+        "seed": 0,
+        "exact_dilution_factor": 25.0,
+        "cv_alphas": {
+          "log_synwsp": 100.0,
+          "log_chlre": 30.0,
+          "log_scesp": 3.0,
+          "log_chlvu": 100.0
+        }
+      }
+    },
+    "microcosm.b2.community@1:B2_WT_L6_L9": {
+      "task": "microcosm.b2.community@1:B2_WT_L6_L9",
+      "dataset": "microcosm_algae_b2_2026",
+      "episode": "B2_WT_L6_L9",
+      "split": "holdout",
+      "stage": "model_selection",
+      "method": "MAR1_Gompertz_Pulse",
+      "regime": "R2_static",
+      "status": "ok",
+      "error": null,
+      "score": 0.43965388982989867,
+      "coverage": 1.0,
+      "origins": 42,
+      "clipped": 0,
+      "fit_seconds": 0.2124,
+      "wall_seconds": 0.2781,
+      "horizons": {
+        "1": 0.4376905035102463,
+        "2": 0.4359162451555555,
+        "3": 0.44535492082389455
+      },
+      "targets": {
+        "log_synwsp": 0.33318574831341147,
+        "log_chlre": 0.4567925557583211,
+        "log_scesp": 0.5216614913690228,
+        "log_chlvu": 0.4469757638788395
+      },
+      "rmse": {
+        "log_synwsp": {
+          "1": 0.7620276679684389,
+          "2": 0.7507993392409958,
+          "3": 0.7368353975443838
+        },
+        "log_chlre": {
+          "1": 0.2898601908805738,
+          "2": 0.5121698780453035,
+          "3": 0.6589857896048191
+        },
+        "log_scesp": {
+          "1": 0.2571861260140304,
+          "2": 0.3797005156748494,
+          "3": 0.41638311494656965
+        },
+        "log_chlvu": {
+          "1": 0.24960060830964192,
+          "2": 0.3516087137864384,
+          "3": 0.40770357317729655
+        }
+      },
+      "baseline_rmse": {
+        "log_synwsp": {
+          "1": 1.0306480235696918,
+          "2": 1.1457440939330716,
+          "3": 1.2163392730147355
+        },
+        "log_chlre": {
+          "1": 0.5903656796990522,
+          "2": 0.9449918363100207,
+          "3": 1.104467433304219
+        },
+        "log_scesp": {
+          "1": 0.5342318966458636,
+          "2": 0.7787456074274773,
+          "3": 0.8934819550586603
+        },
+        "log_chlvu": {
+          "1": 0.4643961869960825,
+          "2": 0.6152621593580428,
+          "3": 0.7411156309579027
+        }
+      },
+      "cells": [
+        {
+          "cell": "log_synwsp@1",
+          "n": 42,
+          "eligible": 42,
+          "rmse": 0.7620276679684389,
+          "baseline_rmse": 1.0306480235696918,
+          "mae": 0.29954175293865215,
+          "bias": -0.06298969472385203,
+          "nrmse": 0.2830763077475072,
+          "skill": 0.26063248505622244,
+          "objective": 0.26063248505622244,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 1
+        },
+        {
+          "cell": "log_synwsp@2",
+          "n": 42,
+          "eligible": 42,
+          "rmse": 0.7507993392409958,
+          "baseline_rmse": 1.1457440939330716,
+          "mae": 0.32796943304766435,
+          "bias": -0.13709773596287725,
+          "nrmse": 0.2789052336881969,
+          "skill": 0.3447059049078951,
+          "objective": 0.34470590490789504,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 2
+        },
+        {
+          "cell": "log_synwsp@3",
+          "n": 42,
+          "eligible": 42,
+          "rmse": 0.7368353975443838,
+          "baseline_rmse": 1.2163392730147355,
+          "mae": 0.3483245981082598,
+          "bias": -0.0955113403011425,
+          "nrmse": 0.27371794033490343,
+          "skill": 0.39421885497611714,
+          "objective": 0.39421885497611703,
+          "clipped": 0,
+          "target": "log_synwsp",
+          "horizon": 3
+        },
+        {
+          "cell": "log_chlre@1",
+          "n": 42,
+          "eligible": 42,
+          "rmse": 0.2898601908805738,
+          "baseline_rmse": 0.5903656796990522,
+          "mae": 0.1635875946484766,
+          "bias": -0.05928413972809333,
+          "nrmse": 0.15235396004127333,
+          "skill": 0.5090158509411753,
+          "objective": 0.5090158509411754,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 1
+        },
+        {
+          "cell": "log_chlre@2",
+          "n": 42,
+          "eligible": 42,
+          "rmse": 0.5121698780453035,
+          "baseline_rmse": 0.9449918363100207,
+          "mae": 0.2722990847234647,
+          "bias": -0.008875851168469355,
+          "nrmse": 0.2692025727886443,
+          "skill": 0.45801661097389906,
+          "objective": 0.4580166109738989,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 2
+        },
+        {
+          "cell": "log_chlre@3",
+          "n": 42,
+          "eligible": 42,
+          "rmse": 0.6589857896048191,
+          "baseline_rmse": 1.104467433304219,
+          "mae": 0.33818091813056717,
+          "bias": 0.05641966248033967,
+          "nrmse": 0.34637076016618407,
+          "skill": 0.40334520535988916,
+          "objective": 0.4033452053598891,
+          "clipped": 0,
+          "target": "log_chlre",
+          "horizon": 3
+        },
+        {
+          "cell": "log_scesp@1",
+          "n": 42,
+          "eligible": 42,
+          "rmse": 0.2571861260140304,
+          "baseline_rmse": 0.5342318966458636,
+          "mae": 0.14687469306473833,
+          "bias": -0.11902250878205158,
+          "nrmse": 0.11127915957948581,
+          "skill": 0.5185871011657017,
+          "objective": 0.5185871011657016,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 1
+        },
+        {
+          "cell": "log_scesp@2",
+          "n": 42,
+          "eligible": 42,
+          "rmse": 0.3797005156748494,
+          "baseline_rmse": 0.7787456074274773,
+          "mae": 0.2141354651989403,
+          "bias": -0.12035235054267251,
+          "nrmse": 0.16428862213932016,
+          "skill": 0.5124203436226638,
+          "objective": 0.5124203436226636,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 2
+        },
+        {
+          "cell": "log_scesp@3",
+          "n": 42,
+          "eligible": 42,
+          "rmse": 0.41638311494656965,
+          "baseline_rmse": 0.8934819550586603,
+          "mae": 0.23503347600672528,
+          "bias": -0.08624413169699044,
+          "nrmse": 0.18016043016183145,
+          "skill": 0.5339770293187034,
+          "objective": 0.5339770293187035,
+          "clipped": 0,
+          "target": "log_scesp",
+          "horizon": 3
+        },
+        {
+          "cell": "log_chlvu@1",
+          "n": 42,
+          "eligible": 42,
+          "rmse": 0.24960060830964192,
+          "baseline_rmse": 0.4643961869960825,
+          "mae": 0.1456489673638893,
+          "bias": -0.08116982664153324,
+          "nrmse": 0.12244990618383213,
+          "skill": 0.4625265768778858,
+          "objective": 0.4625265768778858,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 1
+        },
+        {
+          "cell": "log_chlvu@2",
+          "n": 42,
+          "eligible": 42,
+          "rmse": 0.3516087137864384,
+          "baseline_rmse": 0.6152621593580428,
+          "mae": 0.20713046193763635,
+          "bias": -0.11293696274653413,
+          "nrmse": 0.17249338576593562,
+          "skill": 0.42852212111776433,
+          "objective": 0.42852212111776433,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 2
+        },
+        {
+          "cell": "log_chlvu@3",
+          "n": 42,
+          "eligible": 42,
+          "rmse": 0.40770357317729655,
+          "baseline_rmse": 0.7411156309579027,
+          "mae": 0.2241014465357724,
+          "bias": -0.09829171668541749,
+          "nrmse": 0.2000125906121223,
+          "skill": 0.44987859364086846,
+          "objective": 0.4498785936408686,
+          "clipped": 0,
+          "target": "log_chlvu",
+          "horizon": 3
+        }
+      ],
+      "extra": {
+        "suite_script": "microcosm_cpu.py",
+        "mode": "mar1_gompertz",
+        "family": "ecological_dynamics",
+        "citation": "Ives et al. (2003)",
+        "seed": 0,
+        "exact_dilution_factor": 25.0,
+        "cv_alphas": {
+          "log_synwsp": 100.0,
+          "log_chlre": 100.0,
+          "log_scesp": 10.0,
+          "log_chlvu": 100.0
+        }
+      }
+    }
+  },
+  "extra": {
+    "suite_script": "microcosm_cpu.py",
+    "mode": "full",
+    "family": "ecological_dynamics",
+    "citation": "Ives et al. (2003)"
+  }
+}

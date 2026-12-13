@@ -1,23 +1,37 @@
 #!/usr/bin/env python3
-"""CPU external baseline suite for EcologyRSI-DSH greenhouse datasets.
+"""CPU external baseline suite for EcologyRSI-DSH greenhouse datasets (v2.1-Final).
 
 Covers both built-in greenhouse datasets strictly on ``stage == "model_selection"``:
 - ``agc_cucumber_2018`` (4 train + 1 holdout ``Sonoma``)
 - ``agc_tomato_2019`` (4 train + 1 holdout ``IUACAAS``)
 
+Four-Track taxonomy implemented here:
+- ``builtin``: ``naive``, ``recipe_seed``, ``recipe_seed_eq``, ``expert``, ``expert_equal_history``
+- ``track2_r2_scratch`` (``R2_static``, fit once strictly on ``t < stage_start``):
+  ``EWMA_Diurnal_StaticAR`` (frozen-weight AR + deterministic causal 4d EWMA filter),
+  ``Anomaly-Ridge``, ``DHR_TargetOnly``, ``DLinear_Proxy``,
+  ``StatsForecast_MSTL_ARIMA``, ``ExtraTrees_Anomaly``,
+  ``LightGBM_Anomaly``, ``XGBoost_Anomaly``, ``CatBoost_Anomaly``,
+  and optional ``AutoGluon_TimeSeries``.
+- ``track3_r3_online`` (``R3_online``, strictly causal ``causal_stream/2`` online refit):
+  ``Online_EW4d_AdaptiveAR`` (72h exp-weighted AR refit),
+  ``Online_EWMA_Anomaly_Ridge`` (24h exp-weighted Ridge refit),
+  and ``Online_ExtraTrees_Refit`` (168h weekly refit, ``--mode full``).
+
 Strict zero-leakage and greenhouse domain safeguards:
 1. Evaluation goes exclusively through ``benchmarks.external_baselines.core``
    (hard-enforces ``stage == "model_selection"``; never touches ``validation`` or
    ``final_test``).
-2. All lag lookups use exact integer-hour timestamp arithmetic (immune to 2019
-   European DST hour jumps), never blind row-offset slicing.
-3. Dead-column filtering (>50% NaN or near-constant in ``fit_df``), median
-   imputation, 1–99% Winsorization, and standardization are fitted STRICTLY on
-   ``t < stage_start``.
-4. ``humidity_deficit_setpoint`` (+19.7 sigma drift on ``IUACAAS``) and
-   monotonic ``cumulative_*`` columns are hard-excluded from exogenous features.
-5. Resumable CLI: writes each method's JSON atomically right after completion
-   and skips already-complete ``status == "ok"`` results unless ``--force``.
+2. All lag lookups use exact integer-hour Unix timestamp arithmetic (immune to
+   2019 European DST hour jumps and consistent across ``fit_df`` and ``CausalBatch``).
+3. Exogenous filtering uses ``core.select_safe_exog_columns`` strictly on
+   ``fit_df`` (drops sparse, near-constant, monotonic, and daily-resetting sawtooth
+   cumulative columns automatically without hardcoding any holdout column names).
+4. Shared causal 4-day EWMA diurnal anchor + same-hour innovation anomaly
+   ``a(t) = y(t) - P_pre[hod(t)]`` + exact ``t - 1`` diff ``da(t)`` is purely a
+   deterministic causal filter (zero future reads, zero parameter updates during test).
+5. GBDT early stopping enforces strict ``horizon + 24h`` temporal embargo inside
+   ``fit_df`` and refits on 100% of ``fit_df`` at the scaled optimal tree count.
 """
 
 from __future__ import annotations
@@ -46,15 +60,24 @@ for _candidate in (str(_REPO_ROOT), str(_REPO_ROOT / "src")):
 from benchmarks.external_baselines.core import (  # noqa: E402
     DEFAULT_RESULTS_DIR,
     GREENHOUSE_DATASETS,
+    TRACK_BUILTIN,
+    TRACK_R2_SCRATCH,
+    TRACK_R3_ONLINE,
     CausalBatch,
+    compute_causal_ewma_diurnal,
+    dataset_tasks,
     evaluate_dataset,
+    index_to_unix_steps,
     record_skipped_method,
+    select_safe_exog_columns,
+    task_episode,
 )
 
 # ---------------------------------------------------------------------------
 # Greenhouse domain constants & zero-leakage preprocessing helpers
 # ---------------------------------------------------------------------------
 
+# Standard greenhouse control setpoints (domain-generic physical actuators).
 SAFE_SETPOINTS: tuple[str, ...] = (
     "heating_setpoint",
     "ventilation_setpoint",
@@ -63,17 +86,16 @@ SAFE_SETPOINTS: tuple[str, ...] = (
     "lighting_setpoint",
 )
 
-# Hard-excluded exogenous columns:
-# - humidity_deficit_setpoint exhibits +19.73 sigma shift on holdout IUACAAS.
-EXCLUDED_EXOG: frozenset[str] = frozenset({"humidity_deficit_setpoint"})
+EWMA_DIURNAL_ALPHA: float = 0.25
+
 
 def _index_to_hour_steps(index: pd.DatetimeIndex) -> np.ndarray:
-    """Convert any pandas DatetimeIndex (pandas 2.x ns or 3.x s/us/h) into exact integer hours."""
-    return index.to_numpy(dtype="datetime64[h]").astype(np.int64)
+    """Convert any pandas DatetimeIndex (pandas 2.x or 3.x) into exact Unix integer hours."""
+    return index_to_unix_steps(index, step="1h")
 
 
 def _timestamp_to_hour_step(ts: pd.Timestamp) -> int:
-    """Convert a pandas Timestamp into exact integer hours since Unix epoch (pandas 2.x & 3.x safe)."""
+    """Convert a pandas Timestamp into exact integer hours since Unix epoch."""
     return int(np.datetime64(ts.to_datetime64(), "h").astype(np.int64))
 
 
@@ -83,10 +105,7 @@ def _lookup_steps_exact(
     query_steps: np.ndarray,
     max_allowed_steps: np.ndarray,
 ) -> np.ndarray:
-    """Vectorized strictly causal exact-timestamp lookup on sorted ``all_steps``.
-
-    Every element of ``query_steps`` MUST satisfy ``query_steps <= max_allowed_steps``.
-    """
+    """Vectorized strictly causal exact-timestamp lookup on sorted ``all_steps``."""
     if np.any(query_steps > max_allowed_steps):
         raise ValueError("Causal violation: attempted exact lookup after origin timestamp.")
     n = int(all_steps.size)
@@ -126,30 +145,21 @@ def filter_live_exog_columns(
     max_nan_frac: float = 0.5,
     min_std: float = 1e-8,
 ) -> list[str]:
-    """Fit-window-only dead-column & safety filter for greenhouse exogenous columns.
+    """Strictly ``fit_df``-only domain-general exogenous column filter.
 
-    Drops:
-    - target columns (handled explicitly),
-    - ``humidity_deficit_setpoint`` (+19.7 sigma drift trap on IUACAAS),
-    - ``cumulative_*`` columns (monotonic seasonal drift traps),
-    - columns with >50% NaN in ``fit_df``,
-    - constant / near-constant columns (std < 1e-8) in ``fit_df``.
+    Delegates to ``core.select_safe_exog_columns`` to drop sparse (>50% NaN),
+    near-constant, monotonic, and daily-resetting sawtooth cumulative columns
+    without hardcoding any holdout column names.
     """
     target_set = set(targets)
-    live: list[str] = []
-    for col in fit_df.columns:
-        if col in target_set or col in EXCLUDED_EXOG or col.startswith("cumulative_"):
-            continue
-        arr = fit_df[col].to_numpy(dtype=np.float64, copy=False)
-        if arr.size == 0:
-            continue
-        if float(np.isnan(arr).mean()) > max_nan_frac:
-            continue
-        finite = arr[np.isfinite(arr)]
-        if finite.size < 10 or float(np.std(finite)) < min_std:
-            continue
-        live.append(str(col))
-    return live
+    candidates = [str(col) for col in fit_df.columns if col not in target_set]
+    kept, _dropped = select_safe_exog_columns(
+        fit_df,
+        candidates,
+        min_finite_frac=max(0.05, 1.0 - float(max_nan_frac)),
+        min_std=float(min_std),
+    )
+    return kept
 
 
 def _causal_impute_1d_window(seq: np.ndarray, fallback: float) -> np.ndarray:
@@ -173,7 +183,7 @@ def _causal_impute_2d_windows(windows: np.ndarray, fallback: float) -> np.ndarra
     out = np.asarray(windows, dtype=np.float64).copy()
     if out.size == 0 or np.all(np.isfinite(out)):
         return out
-    n, length = out.shape
+    n, _length = out.shape
     for i in range(n):
         if not np.all(np.isfinite(out[i])):
             out[i] = _causal_impute_1d_window(out[i], fallback)
@@ -226,25 +236,62 @@ class FitOnlyPreprocessor:
         return imp
 
 
-class _FitCausalSource:
-    """Thin exact-timestamp causal view over ``fit_df`` matching ``CausalBatch`` methods."""
+class _SharedScalePreprocessor:
+    """Fit-only pooled Winsorization + single shared scalar standardization (for DLinear)."""
 
-    def __init__(self, fit_df: pd.DataFrame, origin_indices: np.ndarray) -> None:
-        self._steps = _index_to_hour_steps(fit_df.index)
+    def __init__(self, scale: float) -> None:
+        self.scale = max(float(scale), 1e-6)
+        self.lo_: float = -np.inf
+        self.hi_: float = np.inf
+
+    def fit_transform(self, x: np.ndarray) -> np.ndarray:
+        arr = np.asarray(x, dtype=np.float64)
+        fin = arr[np.isfinite(arr)]
+        if fin.size >= 20:
+            self.lo_ = float(np.percentile(fin, 0.5))
+            self.hi_ = float(np.percentile(fin, 99.5))
+        else:
+            self.lo_, self.hi_ = -1e6, 1e6
+        imp = np.where(np.isfinite(arr), arr, 0.0)
+        return np.clip(imp, self.lo_, self.hi_) / self.scale
+
+    def transform(self, x: np.ndarray) -> np.ndarray:
+        arr = np.asarray(x, dtype=np.float64)
+        imp = np.where(np.isfinite(arr), arr, 0.0)
+        return np.clip(imp, self.lo_, self.hi_) / self.scale
+
+
+class _BufferCausalSource:
+    """Fast array-backed exact-timestamp causal view matching ``CausalBatch`` methods."""
+
+    def __init__(
+        self,
+        steps: np.ndarray,
+        values: np.ndarray,
+        col_index: Mapping[str, int],
+        origin_indices: np.ndarray,
+        *,
+        ewma_store: Mapping[str, tuple[dict[int, np.ndarray], np.ndarray, np.ndarray]] | None = None,
+    ) -> None:
+        self._steps = np.asarray(steps, dtype=np.int64)
+        self._values = np.asarray(values, dtype=np.float64)
+        self._col_index = col_index
         self._origin_pos = np.asarray(origin_indices, dtype=np.int64)
         self.origin_steps = self._steps[self._origin_pos]
-        self._values = {
-            col: fit_df[col].to_numpy(dtype=np.float64, copy=False)
-            for col in fit_df.columns
-        }
+        self.origin_unix_steps = self.origin_steps
         self.n_origins = int(self._origin_pos.size)
+        self._ewma_store = ewma_store
+        self._ewma_cache: dict[
+            tuple[str, float, tuple[int, ...], float], tuple[dict[int, np.ndarray], np.ndarray, np.ndarray]
+        ] = {}
 
     def lag(self, column: str, k: int) -> np.ndarray:
         if k < 0:
             raise ValueError(f"Causal violation: lag k={k} < 0")
+        ci = self._col_index[column]
         return _lookup_steps_exact(
             self._steps,
-            self._values[column],
+            self._values[:, ci],
             self.origin_steps - int(k),
             self.origin_steps,
         )
@@ -265,40 +312,94 @@ class _FitCausalSource:
         valid = (idx < n_total) & (self._steps[clipped] == query) & (clipped <= self._origin_pos[:, None])
         rows, wpos = np.nonzero(valid)
         for ci, col in enumerate(columns):
-            arr = self._values[col]
+            arr = self._values[:, self._col_index[col]]
             out[rows, wpos, ci] = arr[clipped[rows, wpos]]
         return out
 
+    def causal_ewma_diurnal(
+        self,
+        column: str,
+        horizons: Sequence[int],
+        *,
+        alpha: float = EWMA_DIURNAL_ALPHA,
+        fallback_median: float = 0.0,
+    ) -> tuple[dict[int, np.ndarray], np.ndarray, np.ndarray]:
+        """Strictly causal 24-hour EWMA diurnal anchor + same-hour innovation ``(a, da)``."""
+        h_tuple = tuple(sorted({int(h) for h in horizons}))
+        if self._ewma_store is not None and column in self._ewma_store and abs(float(alpha) - EWMA_DIURNAL_ALPHA) < 1e-9:
+            anc_map, a_arr, da_arr = self._ewma_store[column]
+            if all(h in anc_map for h in h_tuple):
+                pos = self._origin_pos
+                return (
+                    {h: anc_map[h][pos].copy() for h in h_tuple},
+                    a_arr[pos].copy(),
+                    da_arr[pos].copy(),
+                )
 
-def _diurnal_anchor_vec(
-    src: CausalBatch | _FitCausalSource,
+        key = (column, round(float(alpha), 8), h_tuple, round(float(fallback_median), 8))
+        cached = self._ewma_cache.get(key)
+        if cached is None:
+            ci = self._col_index[column]
+            anc_all, anom_all, da_all = compute_causal_ewma_diurnal(
+                self._steps,
+                self._values[:, ci],
+                h_tuple,
+                alpha=alpha,
+                fallback_median=fallback_median,
+            )
+            pos = self._origin_pos
+            cached = (
+                {h: anc_all[h][pos].copy() for h in h_tuple},
+                anom_all[pos].copy(),
+                da_all[pos].copy(),
+            )
+            self._ewma_cache[key] = cached
+        return (
+            {h: cached[0][h].copy() for h in h_tuple},
+            cached[1].copy(),
+            cached[2].copy(),
+        )
+
+
+class _FitCausalSource(_BufferCausalSource):
+    """Thin exact-timestamp causal view over ``fit_df`` matching ``CausalBatch`` methods."""
+
+    def __init__(self, fit_df: pd.DataFrame, origin_indices: np.ndarray) -> None:
+        steps = _index_to_hour_steps(fit_df.index)
+        col_index = {str(col): i for i, col in enumerate(fit_df.columns)}
+        values = fit_df.to_numpy(dtype=np.float64, copy=False)
+        super().__init__(steps, values, col_index, origin_indices)
+
+
+def _src_unix_steps(src: CausalBatch | _BufferCausalSource) -> np.ndarray:
+    """Return consistent Unix hour steps across ``CausalBatch`` and ``_FitCausalSource``."""
+    unix = getattr(src, "origin_unix_steps", None)
+    return unix if unix is not None else src.origin_steps
+
+
+def _ewma_anchor_and_innovation(
+    src: CausalBatch | _BufferCausalSource,
     target: str,
     horizon: int,
     fallback_median: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Vectorized 2-day diurnal profile anchor using exact timestamps ``t+h-24`` and ``t+h-48``.
-
-    For greenhouse horizons ``h in {1, 6, 24}``, ``24 - h >= 0`` and ``48 - h >= 24``,
-    so every read is strictly ``<= t``.
-    """
-    if horizon > 24:
-        raise ValueError(f"Diurnal anchor requires horizon <= 24, got {horizon}")
-    y0 = src.lag(target, 0)
-    v1 = src.lag(target, 24 - horizon)
-    v2 = src.lag(target, 48 - horizon)
-    both = np.isfinite(v1) & np.isfinite(v2)
-    only1 = np.isfinite(v1) & ~np.isfinite(v2)
-    only2 = ~np.isfinite(v1) & np.isfinite(v2)
-    anchor = np.where(
-        both,
-        0.5 * (v1 + v2),
-        np.where(only1, v1, np.where(only2, v2, np.where(np.isfinite(y0), y0, fallback_median))),
+    *,
+    all_horizons: Sequence[int] | None = None,
+    alpha: float = EWMA_DIURNAL_ALPHA,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(ewma_anchor, a0, da, v1, v2, y0)`` using strictly causal 4-day EWMA diurnal filter."""
+    hs = tuple(all_horizons) if all_horizons is not None else (int(horizon),)
+    anc_map, a0, da = src.causal_ewma_diurnal(
+        target, hs, alpha=alpha, fallback_median=fallback_median
     )
-    return anchor, v1, v2, y0
+    anchor = anc_map[int(horizon)]
+    y0 = src.lag(target, 0)
+    v1 = src.lag(target, 24 - int(horizon)) if int(horizon) <= 24 else y0
+    v2 = src.lag(target, 48 - int(horizon)) if int(horizon) <= 48 else y0
+    return anchor, a0, da, v1, v2, y0
 
 
 def _rolling_stats_vec(
-    src: CausalBatch | _FitCausalSource,
+    src: CausalBatch | _BufferCausalSource,
     col: str,
     window: int,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -312,148 +413,113 @@ def _rolling_stats_vec(
 
 
 # ---------------------------------------------------------------------------
-# 1. Online_EW4d_Diurnal (R3_online — strictly causal streaming)
+# 1. EWMA_Diurnal_StaticAR (Track II / R2_static — frozen-AR + causal EWMA)
 # ---------------------------------------------------------------------------
 
 
-class OnlineEW4dDiurnalPredictor:
-    """20-line exponentially weighted 4-day diurnal profile + no-intercept AR anomaly (R3_online).
+class EWMADiurnalStaticARPredictor:
+    """Frozen-weight 2-param no-intercept AR anomaly + deterministic 4d EWMA diurnal profile (``R2_static``).
 
-    Strictly causal:
-    - During ``fit(fit_df)``: scans ``fit_df`` sequentially updating a 24-hour EWMA
-      profile ``P[hod]`` with ``alpha = 0.25`` (4-day time constant), recording
-      pre-update innovation anomalies ``a(t) = y(t) - P_pre[hod]`` and fitting a
-      no-intercept ridge AR(2-diff) model ``[a(t), a(t) - a(t-1)] -> y(t+h) - P_t[hod(t+h)]``
-      strictly on ``t + h < stage_start``.
-    - During ``model_selection``: ``forecast_step(ts, row)`` updates ``P[hod(t)]``
-      using ONLY ``y(t)`` (never future values) and forecasts ``P[hod(t+h)] + phi @ feat``.
+    Reclassified honestly into Track II (``R2_static``): the 24-hour EWMA profile
+    ``P[hod]`` is a purely deterministic causal recursive filter over ``<= t`` with
+    fixed decay ``alpha = 0.25``, while all learned AR coefficients ``phi`` are
+    fitted ONCE on ``fit_df`` (``t < stage_start``) and remain 100% frozen during
+    ``model_selection``.
     """
 
-    def __init__(self, spec: dict[str, Any], *, alpha: float = 0.25, ridge_lambda: float = 1.0) -> None:
+    def __init__(
+        self,
+        spec: dict[str, Any],
+        *,
+        alpha: float = EWMA_DIURNAL_ALPHA,
+        ridge_lambda: float = 1.0,
+    ) -> None:
         self.targets: list[str] = list(spec["targets"])
         self.horizons: list[int] = [int(h) for h in spec["horizons"]]
         self.alpha = float(alpha)
         self.ridge_lambda = float(ridge_lambda)
-        self.profiles_: dict[str, np.ndarray] = {}
+        self.target_medians_: dict[str, float] = {}
         self.phis_: dict[str, list[np.ndarray]] = {}
-        self.prev_anom_: dict[str, float] = {}
-        self.last_valid_: dict[str, float] = {}
+        self.runtime_meta: dict[str, Any] = {}
 
     def fit(self, fit_df: pd.DataFrame) -> None:
         steps = _index_to_hour_steps(fit_df.index)
         n_fit = int(steps.size)
-        step_to_i = {int(t): i for i, t in enumerate(steps)}
-
         for tname in self.targets:
             y_arr = fit_df[tname].to_numpy(dtype=np.float64, copy=False)
-            prof = np.full(24, np.nan, dtype=np.float64)
-            prof_at_h = np.full((n_fit, len(self.horizons)), np.nan, dtype=np.float64)
-            anom = np.full(n_fit, np.nan, dtype=np.float64)
-            anom_prev = np.full(n_fit, np.nan, dtype=np.float64)
-
-            prev_a = float("nan")
-            last_y = float(np.nanmedian(y_arr)) if np.any(np.isfinite(y_arr)) else 0.0
-            for i in range(n_fit):
-                t = int(steps[i])
-                hod = t % 24
-                y = float(y_arr[i])
-                if math.isfinite(y):
-                    if math.isfinite(prof[hod]):
-                        a = y - prof[hod]
-                        prof[hod] = (1.0 - self.alpha) * prof[hod] + self.alpha * y
-                    else:
-                        a = 0.0
-                        prof[hod] = y
-                    last_y = y
-                else:
-                    a = float("nan")
-                anom[i] = a
-                anom_prev[i] = prev_a
-                for hi, h in enumerate(self.horizons):
-                    prof_at_h[i, hi] = prof[(t + h) % 24]
-                prev_a = a
-
+            fin = y_arr[np.isfinite(y_arr)]
+            med = float(np.median(fin)) if fin.size else 0.0
+            self.target_medians_[tname] = med
+            anc_map, a_arr, da_arr = compute_causal_ewma_diurnal(
+                steps, y_arr, self.horizons, alpha=self.alpha, fallback_median=med
+            )
             phis: list[np.ndarray] = []
-            for hi, h in enumerate(self.horizons):
-                x_rows: list[list[float]] = []
-                y_rows: list[float] = []
-                for i in range(48, n_fit):
-                    j = step_to_i.get(int(steps[i]) + h)
-                    if j is None:
-                        continue
-                    y_fut = float(y_arr[j])
-                    p_fut = float(prof_at_h[i, hi])
-                    a0 = float(anom[i])
-                    if math.isfinite(y_fut) and math.isfinite(p_fut) and math.isfinite(a0):
-                        a1 = float(anom_prev[i]) if math.isfinite(anom_prev[i]) else a0
-                        x_rows.append([a0, a0 - a1])
-                        y_rows.append(y_fut - p_fut)
-                if len(x_rows) >= 10:
-                    xm = np.asarray(x_rows, dtype=np.float64)
-                    yv = np.asarray(y_rows, dtype=np.float64)
-                    gram = xm.T @ xm + self.ridge_lambda * np.eye(xm.shape[1])
+            start = min(48, n_fit)
+            orig_steps = steps[start:]
+            for h in self.horizons:
+                y_fut = _lookup_future_fit_labels(steps, y_arr, orig_steps, h)
+                p_fut = anc_map[h][start:]
+                a0 = a_arr[start:]
+                da = da_arr[start:]
+                y_now = y_arr[start:]
+                ok = np.isfinite(y_fut) & np.isfinite(p_fut) & np.isfinite(y_now) & np.isfinite(a0) & np.isfinite(da)
+                if int(np.sum(ok)) >= 10:
+                    xm = np.column_stack([a0[ok], da[ok]])
+                    yv = y_fut[ok] - p_fut[ok]
+                    gram = xm.T @ xm + self.ridge_lambda * np.eye(2)
                     w = np.linalg.solve(gram, xm.T @ yv)
                 else:
                     w = np.zeros(2, dtype=np.float64)
                 phis.append(w)
-
-            self.profiles_[tname] = prof
             self.phis_[tname] = phis
-            self.prev_anom_[tname] = prev_a if math.isfinite(prev_a) else 0.0
-            self.last_valid_[tname] = last_y
+        self.runtime_meta = {"alpha": self.alpha, "ridge_lambda": self.ridge_lambda, "frozen_ar": True}
 
-    def forecast_step(self, ts: pd.Timestamp, row: Mapping[str, float]) -> dict[str, list[float]]:
-        t_hour = _timestamp_to_hour_step(ts)
-        hod = t_hour % 24
-        out: dict[str, list[float]] = {}
+    def predict_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
+        out: dict[str, np.ndarray] = {}
         for tname in self.targets:
-            prof = self.profiles_[tname]
-            y = float(row.get(tname, float("nan")))
-            if math.isfinite(y):
-                if math.isfinite(prof[hod]):
-                    a = y - prof[hod]
-                    prof[hod] = (1.0 - self.alpha) * prof[hod] + self.alpha * y
-                else:
-                    a = 0.0
-                    prof[hod] = y
-                self.last_valid_[tname] = y
-            else:
-                a = 0.0
-            prev_a = self.prev_anom_[tname]
-            feat = np.array([a, a - prev_a], dtype=np.float64)
-            preds: list[float] = []
+            med = self.target_medians_[tname]
+            anc_map, a0, da = batch.causal_ewma_diurnal(
+                tname, self.horizons, alpha=self.alpha, fallback_median=med
+            )
+            feat = np.column_stack([a0, da])
+            preds = np.full((batch.n_origins, len(self.horizons)), np.nan, dtype=np.float64)
             for hi, h in enumerate(self.horizons):
-                p_fut = float(prof[(t_hour + h) % 24])
-                if not math.isfinite(p_fut):
-                    p_fut = self.last_valid_[tname]
-                preds.append(p_fut + float(self.phis_[tname][hi] @ feat))
-            self.prev_anom_[tname] = a
+                p_fut = anc_map[h]
+                r_hat = feat @ self.phis_[tname][hi]
+                preds[:, hi] = np.where(np.isfinite(r_hat), p_fut + r_hat, p_fut)
             out[tname] = preds
         return out
 
 
 # ---------------------------------------------------------------------------
-# 2. Safe Drift-Robust Linear & Decomposition Baselines (R2_static)
+# 2. Shared EWMA + Same-Hour Innovation Feature Builders (Track II & GPU)
 # ---------------------------------------------------------------------------
 
 
-def _build_anomaly_ridge_features(
-    src: CausalBatch | _FitCausalSource,
+def build_ewma_anomaly_ridge_features(
+    src: CausalBatch | _BufferCausalSource,
     target: str,
     horizon: int,
     safe_setpoints: Sequence[str],
     fallback_median: float,
+    *,
+    all_horizons: Sequence[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    anchor, v1, v2, y0 = _diurnal_anchor_vec(src, target, horizon, fallback_median)
+    """Shared strictly causal EWMA diurnal anchor + same-hour innovation features for Ridge baselines."""
+    anchor, a0, da, v1, v2, y0 = _ewma_anchor_and_innovation(
+        src, target, horizon, fallback_median, all_horizons=all_horizons
+    )
     y1 = src.lag(target, 1)
     y2 = src.lag(target, 2)
     y24 = src.lag(target, 24)
     m6, _ = _rolling_stats_vec(src, target, 6)
-    hod_fut = (src.origin_steps + int(horizon)) % 24
+    hod_fut = (_src_unix_steps(src) + int(horizon)) % 24
     ang1 = 2.0 * np.pi * hod_fut / 24.0
     ang2 = 4.0 * np.pi * hod_fut / 24.0
 
     cols = [
+        a0,
+        da,
         y0 - anchor,
         y0 - y1,
         y1 - y2,
@@ -477,17 +543,21 @@ def _build_anomaly_ridge_features(
 
 
 def _build_dhr_features(
-    src: CausalBatch | _FitCausalSource,
+    src: CausalBatch | _BufferCausalSource,
     target: str,
     horizon: int,
     fallback_median: float,
+    *,
+    all_horizons: Sequence[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    anchor, v1, v2, y0 = _diurnal_anchor_vec(src, target, horizon, fallback_median)
-    cols = [y0 - anchor]
+    anchor, a0, da, v1, v2, y0 = _ewma_anchor_and_innovation(
+        src, target, horizon, fallback_median, all_horizons=all_horizons
+    )
+    cols = [a0, da, y0 - anchor]
     for k in (1, 2, 3, 6, 12, 24, 48):
         cols.append(y0 - src.lag(target, k))
     cols.append(v1 - v2)
-    hod_fut = (src.origin_steps + int(horizon)) % 24
+    hod_fut = (_src_unix_steps(src) + int(horizon)) % 24
     for k in (1, 2, 3, 4):
         ang = 2.0 * np.pi * k * hod_fut / 24.0
         cols.append(np.sin(ang))
@@ -496,12 +566,13 @@ def _build_dhr_features(
 
 
 def _build_dlinear_proxy_features(
-    src: CausalBatch | _FitCausalSource,
+    src: CausalBatch | _BufferCausalSource,
     target: str,
     fallback_median: float,
     lookback: int = 48,
     kernel: int = 25,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Decomposition features matching canonical DLinear (Zeng et al., 2023)."""
     win = src.window_matrix([target], lookback=lookback)[:, :, 0]
     win = _causal_impute_2d_windows(win, fallback_median)
     base = win[:, -1].copy()
@@ -511,33 +582,37 @@ def _build_dlinear_proxy_features(
     cs = np.concatenate([np.zeros((seq_rel.shape[0], 1)), np.cumsum(padded, axis=1)], axis=1)
     trend = (cs[:, kernel:] - cs[:, :-kernel]) / float(kernel)
     seasonal = seq_rel - trend
-    return base, np.hstack([trend, seasonal])
+    return base, np.hstack([trend, seasonal[:, :-1]])
 
 
 class AnomalyLinearPredictor:
     """Unified R2_static wrapper for ``Anomaly-Ridge``, ``DHR_TargetOnly``, and ``DLinear_Proxy``."""
 
-    def __init__(self, spec: dict[str, Any], *, variant: str, alpha: float = 10.0) -> None:
+    def __init__(self, spec: dict[str, Any], *, variant: str, alpha: float = 50.0) -> None:
         self.targets: list[str] = list(spec["targets"])
         self.horizons: list[int] = [int(h) for h in spec["horizons"]]
         self.variant = variant
         self.alpha = float(alpha)
         self.safe_setpoints_: list[str] = []
         self.target_medians_: dict[str, float] = {}
-        self.preprocessors_: dict[tuple[str, int], FitOnlyPreprocessor] = {}
+        self.target_scales_: dict[str, float] = {}
+        self.preprocessors_: dict[tuple[str, int], FitOnlyPreprocessor | _SharedScalePreprocessor] = {}
         self.models_: dict[tuple[str, int], Ridge] = {}
+        self.runtime_meta: dict[str, Any] = {}
 
     def _extract(
         self,
-        src: CausalBatch | _FitCausalSource,
+        src: CausalBatch | _BufferCausalSource,
         target: str,
         horizon: int,
     ) -> tuple[np.ndarray, np.ndarray]:
         med = self.target_medians_[target]
         if self.variant == "Anomaly-Ridge":
-            return _build_anomaly_ridge_features(src, target, horizon, self.safe_setpoints_, med)
+            return build_ewma_anomaly_ridge_features(
+                src, target, horizon, self.safe_setpoints_, med, all_horizons=self.horizons
+            )
         if self.variant == "DHR_TargetOnly":
-            return _build_dhr_features(src, target, horizon, med)
+            return _build_dhr_features(src, target, horizon, med, all_horizons=self.horizons)
         if self.variant == "DLinear_Proxy":
             return _build_dlinear_proxy_features(src, target, med, lookback=48, kernel=25)
         raise ValueError(f"Unknown linear variant {self.variant!r}")
@@ -554,19 +629,32 @@ class AnomalyLinearPredictor:
             y_full = fit_df[tname].to_numpy(dtype=np.float64, copy=False)
             fin = y_full[np.isfinite(y_full)]
             self.target_medians_[tname] = float(np.median(fin)) if fin.size else 0.0
+            self.target_scales_[tname] = max(float(np.std(fin)), 1e-6) if fin.size >= 2 else 1.0
             y_now = src.current(tname)
 
             for h in self.horizons:
                 y_fut = _lookup_future_fit_labels(fit_steps, y_full, src.origin_steps, h)
                 anchor, x_raw = self._extract(src, tname, h)
                 ok = np.isfinite(y_fut) & np.isfinite(y_now) & np.isfinite(anchor)
-                prep = FitOnlyPreprocessor(standardize=True, winsorize=True)
+                if self.variant == "DLinear_Proxy":
+                    prep: FitOnlyPreprocessor | _SharedScalePreprocessor = _SharedScalePreprocessor(
+                        scale=self.target_scales_[tname]
+                    )
+                else:
+                    prep = FitOnlyPreprocessor(standardize=True, winsorize=True)
                 x_tr = prep.fit_transform(x_raw[ok])
                 r_tr = y_fut[ok] - anchor[ok]
                 model = Ridge(alpha=self.alpha)
                 model.fit(x_tr, r_tr)
                 self.preprocessors_[(tname, h)] = prep
                 self.models_[(tname, h)] = model
+
+        self.runtime_meta = {
+            "n_safe_setpoints": len(self.safe_setpoints_),
+            "ewma_anchor": self.variant != "DLinear_Proxy",
+            "shared_scale": self.variant == "DLinear_Proxy",
+            "alpha": self.alpha,
+        }
 
     def predict_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
         out: dict[str, np.ndarray] = {}
@@ -582,45 +670,53 @@ class AnomalyLinearPredictor:
 
 
 # ---------------------------------------------------------------------------
-# 3. GBDTs & Tree Ensembles on Diurnal-Anomaly Residuals (R2_static)
+# 3. GBDTs & Tree Ensembles on Causal EWMA Diurnal-Anomaly Residuals (Track II)
 # ---------------------------------------------------------------------------
 
 
 def build_anomaly_tree_features(
-    src: CausalBatch | _FitCausalSource,
+    src: CausalBatch | _BufferCausalSource,
     target: str,
     horizon: int,
     targets: Sequence[str],
     live_exog: Sequence[str],
     fallback_median: float,
+    *,
+    all_horizons: Sequence[int] | None = None,
+    target_medians: Mapping[str, float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Shared strictly causal diurnal-anomaly feature matrix for GBDTs, ExtraTrees, and TabM."""
-    anchor, v1, v2, y0 = _diurnal_anchor_vec(src, target, horizon, fallback_median)
-    cols: list[np.ndarray] = [y0 - anchor, v1 - v2]
+    """Shared strictly causal EWMA diurnal-anomaly feature matrix for GBDTs, ExtraTrees, TabICLv2, and TabM."""
+    anchor, a0, da, v1, v2, y0 = _ewma_anchor_and_innovation(
+        src, target, horizon, fallback_median, all_horizons=all_horizons
+    )
+    cols: list[np.ndarray] = [a0, da, y0 - anchor, v1 - v2]
     for k in (1, 2, 3, 6, 12, 24):
         cols.append(y0 - src.lag(target, k))
     m6, _ = _rolling_stats_vec(src, target, 6)
     m24, s24 = _rolling_stats_vec(src, target, 24)
     cols.extend([y0 - m6, y0 - m24, s24])
 
-    # Cross-target short/daily deltas (level-preserving)
+    # Cross-target same-hour innovation + short/daily deltas (level-preserving)
+    hs = tuple(all_horizons) if all_horizons is not None else (int(horizon),)
     for ot in targets:
         if ot == target:
             continue
         o0 = src.lag(ot, 0)
+        ot_med = float((target_medians or {}).get(ot, 0.0))
+        _, ot_a0, _ = src.causal_ewma_diurnal(ot, hs, alpha=EWMA_DIURNAL_ALPHA, fallback_median=ot_med)
+        cols.append(ot_a0)
         cols.append(o0 - src.lag(ot, 1))
         cols.append(o0 - src.lag(ot, 24))
 
-    # Target clock-hour harmonics
-    hod_fut = (src.origin_steps + int(horizon)) % 24
+    # Target clock-hour harmonics (consistent Unix epoch)
+    hod_fut = (_src_unix_steps(src) + int(horizon)) % 24
     for k in (1, 2):
         ang = 2.0 * np.pi * k * hod_fut / 24.0
         cols.append(np.sin(ang))
         cols.append(np.cos(ang))
 
-    # Live safe exogenous columns (dead-column filtered + humidity_deficit_setpoint excluded).
-    # Keep strictly stationary / level-preserving exogenous features (deltas, safe setpoint steps,
-    # and same-unit setpoint gaps) — drop raw drifting exogenous levels e0 that shift across seasons!
+    # Strictly stationary / level-preserving exogenous deltas (automatically invariant to
+    # seasonal level shifts without hardcoding any excluded holdout column names).
     for col in live_exog:
         e0 = src.lag(col, 0)
         e1 = src.lag(col, 1)
@@ -640,22 +736,24 @@ def build_anomaly_tree_features(
 def temporal_train_val_split(
     origin_steps: np.ndarray,
     *,
+    horizon: int = 24,
     val_fraction: float = 0.18,
     embargo_hours: int = 24,
     min_val: int = 24,
     min_train: int = 32,
 ) -> tuple[np.ndarray, np.ndarray] | None:
-    """Strict temporal train/val split inside ``fit_df`` separated by ``embargo_hours``.
+    """Strict non-overlapping temporal train/val split inside ``fit_df``.
 
-    Returns ``(train_idx, val_idx)`` (positions into ``origin_steps``), or ``None`` if
-    the fit window is too short to carve out an embargoed validation block.
+    Enforces ``last_tr_origin + horizon <= val_first_step - embargo_hours``, i.e.
+    ``origin_steps <= val_first_step - (horizon + embargo_hours)``.
     """
     n = int(origin_steps.size)
     if n < min_train + min_val + 8:
         return None
     val_start = max(min_train, n - max(min_val, int(round(val_fraction * n))))
     val_first_step = int(origin_steps[val_start])
-    tr_mask = origin_steps <= (val_first_step - int(embargo_hours))
+    gap = max(0, int(horizon)) + max(0, int(embargo_hours))
+    tr_mask = origin_steps <= (val_first_step - gap)
     tr_idx = np.flatnonzero(tr_mask)
     va_idx = np.arange(val_start, n, dtype=np.int64)
     if tr_idx.size < min_train or va_idx.size < min_val:
@@ -664,7 +762,7 @@ def temporal_train_val_split(
 
 
 class AnomalyTreePredictor:
-    """R2_static diurnal-anomaly residual predictor for LightGBM, CatBoost, XGBoost, and ExtraTrees."""
+    """R2_static EWMA diurnal-anomaly residual predictor for LightGBM, CatBoost, XGBoost, and ExtraTrees."""
 
     def __init__(
         self,
@@ -684,11 +782,17 @@ class AnomalyTreePredictor:
         self.target_medians_: dict[str, float] = {}
         self.preprocessors_: dict[tuple[str, int], FitOnlyPreprocessor] = {}
         self.models_: dict[tuple[str, int], Any] = {}
+        self.runtime_meta: dict[str, Any] = {}
 
-    def _make_estimator(self, *, use_early_stopping: bool = False) -> Any:
+    def _make_estimator(
+        self,
+        *,
+        use_early_stopping: bool = False,
+        n_estimators_override: int | None = None,
+    ) -> Any:
         if self.kind == "ExtraTrees_Anomaly":
             return ExtraTreesRegressor(
-                n_estimators=200,
+                n_estimators=int(n_estimators_override or 200),
                 min_samples_leaf=8,
                 max_features=0.7,
                 random_state=self.seed,
@@ -697,8 +801,11 @@ class AnomalyTreePredictor:
         if self.kind == "LightGBM_Anomaly":
             import lightgbm as lgb  # type: ignore[import-not-found]
 
+            n_est = int(n_estimators_override) if n_estimators_override is not None else (
+                400 if use_early_stopping else 120
+            )
             return lgb.LGBMRegressor(
-                n_estimators=400 if use_early_stopping else 120,
+                n_estimators=n_est,
                 learning_rate=0.03,
                 max_depth=3,
                 num_leaves=7,
@@ -715,8 +822,11 @@ class AnomalyTreePredictor:
         if self.kind == "CatBoost_Anomaly":
             from catboost import CatBoostRegressor  # type: ignore[import-not-found]
 
+            n_est = int(n_estimators_override) if n_estimators_override is not None else (
+                500 if use_early_stopping else 180
+            )
             return CatBoostRegressor(
-                iterations=500 if use_early_stopping else 180,
+                iterations=n_est,
                 depth=4,
                 learning_rate=0.03,
                 l2_leaf_reg=10.0,
@@ -729,11 +839,14 @@ class AnomalyTreePredictor:
         if self.kind == "XGBoost_Anomaly":
             import xgboost as xgb  # type: ignore[import-not-found]
 
+            n_est = int(n_estimators_override) if n_estimators_override is not None else (
+                400 if use_early_stopping else 120
+            )
             kw: dict[str, Any] = {}
             if use_early_stopping:
                 kw["early_stopping_rounds"] = 25
             return xgb.XGBRegressor(
-                n_estimators=400 if use_early_stopping else 120,
+                n_estimators=n_est,
                 max_depth=3,
                 learning_rate=0.03,
                 min_child_weight=20,
@@ -749,23 +862,51 @@ class AnomalyTreePredictor:
             )
         raise ValueError(f"Unknown tree kind {self.kind!r}")
 
+    def _extract_best_iteration(self, est: Any, default_trees: int = 120) -> int:
+        if self.kind == "LightGBM_Anomaly":
+            bi = getattr(est, "best_iteration_", None)
+            if isinstance(bi, (int, np.integer)) and int(bi) > 0:
+                return int(bi)
+        elif self.kind == "CatBoost_Anomaly":
+            get_bi = getattr(est, "get_best_iteration", None)
+            if callable(get_bi):
+                bi = get_bi()
+                if isinstance(bi, (int, np.integer)) and int(bi) >= 0:
+                    return int(bi) + 1
+        elif self.kind == "XGBoost_Anomaly":
+            bi = getattr(est, "best_iteration", None)
+            if isinstance(bi, (int, np.integer)) and int(bi) >= 0:
+                return int(bi) + 1
+        return int(default_trees)
+
     def fit(self, fit_df: pd.DataFrame) -> None:
         self.live_exog_ = filter_live_exog_columns(fit_df, self.targets)
         fit_steps = _index_to_hour_steps(fit_df.index)
         n_fit = int(fit_steps.size)
         origin_idx = np.arange(min(48, n_fit), n_fit, dtype=np.int64)
         src = _FitCausalSource(fit_df, origin_idx)
+        refit_counts: list[int] = []
 
         for tname in self.targets:
             y_full = fit_df[tname].to_numpy(dtype=np.float64, copy=False)
             fin = y_full[np.isfinite(y_full)]
             self.target_medians_[tname] = float(np.median(fin)) if fin.size else 0.0
+
+        for tname in self.targets:
+            y_full = fit_df[tname].to_numpy(dtype=np.float64, copy=False)
             y_now = src.current(tname)
 
             for h in self.horizons:
                 y_fut = _lookup_future_fit_labels(fit_steps, y_full, src.origin_steps, h)
                 anchor, x_raw = build_anomaly_tree_features(
-                    src, tname, h, self.targets, self.live_exog_, self.target_medians_[tname]
+                    src,
+                    tname,
+                    h,
+                    self.targets,
+                    self.live_exog_,
+                    self.target_medians_[tname],
+                    all_horizons=self.horizons,
+                    target_medians=self.target_medians_,
                 )
                 ok = np.isfinite(y_fut) & np.isfinite(y_now) & np.isfinite(anchor)
                 ok_steps = src.origin_steps[ok]
@@ -777,31 +918,29 @@ class AnomalyTreePredictor:
                     x_all = prep.fit_transform(x_raw[ok])
                     self.preprocessors_[(tname, h)] = prep
 
-                # For GBDTs, use a strict 24h-embargo temporal validation split inside fit_df
-                # for early stopping so boosting does not overfit noisy 6h/24h residuals.
                 split = (
-                    temporal_train_val_split(ok_steps, val_fraction=0.18, embargo_hours=24)
+                    temporal_train_val_split(ok_steps, horizon=h, val_fraction=0.18, embargo_hours=24)
                     if self.native_nan
                     else None
                 )
-                est = self._make_estimator(use_early_stopping=(split is not None))
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
                     if split is not None:
                         tr_idx, va_idx = split
                         x_tr, r_tr = x_all[tr_idx], r_all[tr_idx]
                         x_va, r_va = x_all[va_idx], r_all[va_idx]
+                        est_es = self._make_estimator(use_early_stopping=True)
                         if self.kind == "LightGBM_Anomaly":
                             import lightgbm as lgb  # type: ignore[import-not-found]
 
-                            est.fit(
+                            est_es.fit(
                                 x_tr,
                                 r_tr,
                                 eval_set=[(x_va, r_va)],
                                 callbacks=[lgb.early_stopping(25, verbose=False)],
                             )
                         elif self.kind == "CatBoost_Anomaly":
-                            est.fit(
+                            est_es.fit(
                                 x_tr,
                                 r_tr,
                                 eval_set=(x_va, r_va),
@@ -809,12 +948,28 @@ class AnomalyTreePredictor:
                                 use_best_model=True,
                             )
                         elif self.kind == "XGBoost_Anomaly":
-                            est.fit(x_tr, r_tr, eval_set=[(x_va, r_va)], verbose=False)
+                            est_es.fit(x_tr, r_tr, eval_set=[(x_va, r_va)], verbose=False)
                         else:
-                            est.fit(x_all, r_all)
+                            est_es.fit(x_all, r_all)
+
+                        best_iter = self._extract_best_iteration(est_es, default_trees=120)
+                        scale_ratio = float(r_all.size) / max(1.0, float(r_tr.size))
+                        max_cap = 500 if self.kind == "CatBoost_Anomaly" else 400
+                        n_refit = max(20, min(max_cap, int(round(best_iter * scale_ratio))))
+                        refit_counts.append(n_refit)
+                        est = self._make_estimator(use_early_stopping=False, n_estimators_override=n_refit)
+                        est.fit(x_all, r_all)
                     else:
+                        est = self._make_estimator(use_early_stopping=False)
                         est.fit(x_all, r_all)
                 self.models_[(tname, h)] = est
+
+        self.runtime_meta = {
+            "n_live_exog": len(self.live_exog_),
+            "ewma_anchor": True,
+            "full_fit_refit": bool(self.native_nan),
+            "mean_refit_trees": round(float(np.mean(refit_counts)), 2) if refit_counts else None,
+        }
 
     def predict_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
         out: dict[str, np.ndarray] = {}
@@ -822,7 +977,14 @@ class AnomalyTreePredictor:
             preds = np.full((batch.n_origins, len(self.horizons)), np.nan, dtype=np.float64)
             for hi, h in enumerate(self.horizons):
                 anchor, x_raw = build_anomaly_tree_features(
-                    batch, tname, h, self.targets, self.live_exog_, self.target_medians_[tname]
+                    batch,
+                    tname,
+                    h,
+                    self.targets,
+                    self.live_exog_,
+                    self.target_medians_[tname],
+                    all_horizons=self.horizons,
+                    target_medians=self.target_medians_,
                 )
                 x_te = x_raw if self.native_nan else self.preprocessors_[(tname, h)].transform(x_raw)
                 with warnings.catch_warnings():
@@ -834,24 +996,549 @@ class AnomalyTreePredictor:
 
 
 # ---------------------------------------------------------------------------
-# 4. Statistical Forecasting: StatsForecast MSTL + AutoETS (R2_static)
+# 4. Track III Online Refit Baselines (R3_online — strictly causal streaming)
 # ---------------------------------------------------------------------------
 
 
-class StatsForecastMSTLETSPredictor:
-    """Nixtla StatsForecast ``MSTL(24) + AutoETS`` over strictly causal sliding windows.
+class _OnlineCausalHistoryBuffer:
+    """Growable strictly causal numpy buffer with O(1) incremental EWMA diurnal state."""
 
-    At every eligible ``model_selection`` origin ``t``, passes ONLY the exact
-    causal past window ``[t - lookback + 1 .. t]`` (default 168h = 7 diurnal cycles)
-    as an independent series ID to ``StatsForecast.forecast(h=max_horizon)``.
-    Zero future rows are ever exposed.
+    def __init__(
+        self,
+        fit_df: pd.DataFrame,
+        *,
+        ewma_targets: Sequence[str] = (),
+        ewma_horizons: Sequence[int] = (),
+        alpha: float = EWMA_DIURNAL_ALPHA,
+        initial_extra: int = 2048,
+    ) -> None:
+        self.columns: tuple[str, ...] = tuple(str(c) for c in fit_df.columns)
+        self.col_index: dict[str, int] = {c: i for i, c in enumerate(self.columns)}
+        init_steps = _index_to_hour_steps(fit_df.index)
+        init_vals = fit_df.to_numpy(dtype=np.float64, copy=True)
+        n0 = int(init_steps.size)
+        cap = max(n0 + int(initial_extra), 256)
+        self._steps = np.empty(cap, dtype=np.int64)
+        self._vals = np.full((cap, len(self.columns)), np.nan, dtype=np.float64)
+        self._steps[:n0] = init_steps
+        self._vals[:n0, :] = init_vals
+        self.size = n0
+
+        self._alpha = float(alpha)
+        self._ewma_targets: tuple[str, ...] = tuple(ewma_targets)
+        self._ewma_horizons: tuple[int, ...] = tuple(sorted({int(h) for h in ewma_horizons}))
+        self._ewma_state: dict[str, dict[str, Any]] = {}
+        self._ewma_anc: dict[str, dict[int, np.ndarray]] = {}
+        self._ewma_a: dict[str, np.ndarray] = {}
+        self._ewma_da: dict[str, np.ndarray] = {}
+
+        for tname in self._ewma_targets:
+            ci = self.col_index[tname]
+            y0 = init_vals[:, ci]
+            fin = y0[np.isfinite(y0)]
+            med = float(np.median(fin)) if fin.size else 0.0
+            self._ewma_anc[tname] = {h: np.empty(cap, dtype=np.float64) for h in self._ewma_horizons}
+            self._ewma_a[tname] = np.empty(cap, dtype=np.float64)
+            self._ewma_da[tname] = np.empty(cap, dtype=np.float64)
+            self._ewma_state[tname] = {
+                "prof": np.full(24, np.nan, dtype=np.float64),
+                "last_y": med,
+                "prev_a": float("nan"),
+                "prev_t": None,
+            }
+            for i in range(n0):
+                self._step_ewma(tname, i, int(init_steps[i]), float(y0[i]))
+
+    def _step_ewma(self, tname: str, pos: int, t: int, y: float) -> None:
+        st = self._ewma_state[tname]
+        prof: np.ndarray = st["prof"]
+        prev_a: float = st["prev_a"]
+        prev_t: int | None = st["prev_t"]
+        is_adj = prev_t is not None and (t - prev_t) == 1
+        hod = t % 24
+        if math.isfinite(y):
+            p_cur = float(prof[hod])
+            if math.isfinite(p_cur):
+                a = y - p_cur
+                prof[hod] = (1.0 - self._alpha) * p_cur + self._alpha * y
+            else:
+                a = 0.0
+                prof[hod] = y
+            st["last_y"] = y
+            da = (a - prev_a) if (is_adj and math.isfinite(prev_a)) else 0.0
+            a_feat = a
+            next_prev_a = a
+        else:
+            a_feat = (0.5 * prev_a) if (is_adj and math.isfinite(prev_a)) else 0.0
+            da = 0.0
+            next_prev_a = float("nan")
+
+        self._ewma_a[tname][pos] = a_feat
+        self._ewma_da[tname][pos] = da
+        last_y = float(st["last_y"])
+        for h in self._ewma_horizons:
+            p_fut = float(prof[(t + h) % 24])
+            self._ewma_anc[tname][h][pos] = p_fut if math.isfinite(p_fut) else last_y
+        st["prev_a"] = next_prev_a
+        st["prev_t"] = t
+
+    def _grow(self) -> None:
+        new_cap = max(self._steps.size * 2, self.size + 1024)
+        new_steps = np.empty(new_cap, dtype=np.int64)
+        new_vals = np.full((new_cap, len(self.columns)), np.nan, dtype=np.float64)
+        new_steps[: self.size] = self._steps[: self.size]
+        new_vals[: self.size, :] = self._vals[: self.size, :]
+        self._steps = new_steps
+        self._vals = new_vals
+
+        for tname in self._ewma_targets:
+            na = np.empty(new_cap, dtype=np.float64)
+            nda = np.empty(new_cap, dtype=np.float64)
+            na[: self.size] = self._ewma_a[tname][: self.size]
+            nda[: self.size] = self._ewma_da[tname][: self.size]
+            self._ewma_a[tname] = na
+            self._ewma_da[tname] = nda
+            for h in self._ewma_horizons:
+                nanc = np.empty(new_cap, dtype=np.float64)
+                nanc[: self.size] = self._ewma_anc[tname][h][: self.size]
+                self._ewma_anc[tname][h] = nanc
+
+    def append(self, step: int, row: Mapping[str, float]) -> None:
+        row_arr = np.array([float(row.get(c, float("nan"))) for c in self.columns], dtype=np.float64)
+        if self.size > 0 and step == int(self._steps[self.size - 1]):
+            self._vals[self.size - 1, :] = row_arr
+            return
+        if self.size >= self._steps.size:
+            self._grow()
+        pos = self.size
+        self._steps[pos] = int(step)
+        self._vals[pos, :] = row_arr
+        self.size += 1
+        for tname in self._ewma_targets:
+            self._step_ewma(tname, pos, int(step), float(row_arr[self.col_index[tname]]))
+
+    @property
+    def steps(self) -> np.ndarray:
+        return self._steps[: self.size]
+
+    @property
+    def values(self) -> np.ndarray:
+        return self._vals[: self.size, :]
+
+    def ewma_arrays(self, tname: str) -> tuple[dict[int, np.ndarray], np.ndarray, np.ndarray]:
+        n = self.size
+        return (
+            {h: self._ewma_anc[tname][h][:n] for h in self._ewma_horizons},
+            self._ewma_a[tname][:n],
+            self._ewma_da[tname][:n],
+        )
+
+    def source(self, origin_indices: np.ndarray) -> _BufferCausalSource:
+        ewma_store = {tname: self.ewma_arrays(tname) for tname in self._ewma_targets} if self._ewma_targets else None
+        return _BufferCausalSource(self.steps, self.values, self.col_index, origin_indices, ewma_store=ewma_store)
+
+
+def _fast_extratrees_predict_one(est: ExtraTreesRegressor, x_row: np.ndarray) -> float:
+    """Exact single-row ExtraTrees prediction without sklearn/joblib dispatch overhead."""
+    x32 = np.ascontiguousarray(x_row, dtype=np.float32)
+    if x32.ndim == 1:
+        x32 = x32.reshape(1, -1)
+    estimators = getattr(est, "estimators_", None)
+    if not estimators:
+        return float(est.predict(x32)[0])
+    total = 0.0
+    for tree in estimators:
+        node_id = int(tree.tree_.apply(x32)[0])
+        total += float(tree.tree_.value[node_id, 0, 0])
+    return total / float(len(estimators))
+
+
+class OnlineEW4dAdaptiveARPredictor:
+    """Strictly causal ``R3_online`` 4-day EWMA diurnal profile + 72h exp-weighted 2-param AR refit (Track III).
+
+    Unlike static ``EWMA_Diurnal_StaticAR``, periodically refits the 2-parameter
+    no-intercept Ridge AR weights ``phi`` every ``refit_every=72`` hours strictly on
+    observed streaming pairs ``t_origin + h <= t_now`` with exponential recency decay
+    (``half_life_hours=336`` = 14 days). Ultra-fast (~0.2s per dataset).
     """
 
     def __init__(
         self,
         spec: dict[str, Any],
         *,
-        lookback: int = 168,
+        alpha: float = EWMA_DIURNAL_ALPHA,
+        ridge_lambda: float = 1.0,
+        refit_every: int = 72,
+        half_life_hours: float = 336.0,
+    ) -> None:
+        self.targets: list[str] = list(spec["targets"])
+        self.horizons: list[int] = [int(h) for h in spec["horizons"]]
+        self.alpha = float(alpha)
+        self.ridge_lambda = float(ridge_lambda)
+        self.refit_every = max(1, int(refit_every))
+        self.half_life_hours = float(half_life_hours)
+        self.buffer_: _OnlineCausalHistoryBuffer | None = None
+        self.phis_: dict[tuple[str, int], np.ndarray] = {}
+        self._steps_since_refit: int = 0
+        self._n_refits: int = 0
+        self.runtime_meta: dict[str, Any] = {}
+
+    def _refit_ar_weights(self) -> None:
+        assert self.buffer_ is not None
+        steps = self.buffer_.steps
+        vals = self.buffer_.values
+        n = int(steps.size)
+        if n <= 48:
+            return
+        start = min(48, n)
+        orig_steps = steps[start:]
+        t_now = int(steps[-1])
+
+        for tname in self.targets:
+            y_full = vals[:, self.buffer_.col_index[tname]]
+            y_now = y_full[start:]
+            anc_map, a_full, da_full = self.buffer_.ewma_arrays(tname)
+            a0 = a_full[start:]
+            da = da_full[start:]
+            for h in self.horizons:
+                # Strictly causal: returns NaN for any t_origin + h > t_now
+                y_fut = _lookup_future_fit_labels(steps, y_full, orig_steps, h)
+                p_fut = anc_map[h][start:]
+                ok = np.isfinite(y_fut) & np.isfinite(p_fut) & np.isfinite(y_now) & np.isfinite(a0) & np.isfinite(da)
+                if int(np.sum(ok)) >= 12:
+                    xm = np.column_stack([a0[ok], da[ok]])
+                    yv = y_fut[ok] - p_fut[ok]
+                    age = np.maximum(0.0, (t_now - (orig_steps[ok] + h)).astype(np.float64))
+                    sw = np.exp(-math.log(2.0) * age / max(self.half_life_hours, 1.0))
+                    sw = sw * (float(sw.size) / max(float(np.sum(sw)), 1e-12))
+                    xmw = xm * sw[:, None]
+                    gram = xmw.T @ xm + self.ridge_lambda * np.eye(2)
+                    w = np.linalg.solve(gram, xmw.T @ yv)
+                else:
+                    w = self.phis_.get((tname, h), np.zeros(2, dtype=np.float64))
+                self.phis_[(tname, h)] = w
+        self._n_refits += 1
+        self.runtime_meta["n_refits"] = self._n_refits
+
+    def fit(self, fit_df: pd.DataFrame) -> None:
+        self.buffer_ = _OnlineCausalHistoryBuffer(
+            fit_df, ewma_targets=self.targets, ewma_horizons=self.horizons, alpha=self.alpha
+        )
+        self._steps_since_refit = 0
+        self._n_refits = 0
+        self.phis_ = {(t, h): np.zeros(2, dtype=np.float64) for t in self.targets for h in self.horizons}
+        self.runtime_meta = {
+            "alpha": self.alpha,
+            "ridge_lambda": self.ridge_lambda,
+            "refit_every": self.refit_every,
+            "half_life_hours": self.half_life_hours,
+            "n_refits": 0,
+        }
+        self._refit_ar_weights()
+
+    def forecast_step(self, ts: pd.Timestamp, row: Mapping[str, float]) -> dict[str, list[float]]:
+        assert self.buffer_ is not None
+        t_hour = _timestamp_to_hour_step(ts)
+        self.buffer_.append(t_hour, row)
+        self._steps_since_refit += 1
+        if self._steps_since_refit >= self.refit_every:
+            self._refit_ar_weights()
+            self._steps_since_refit = 0
+
+        pos = self.buffer_.size - 1
+        out: dict[str, list[float]] = {}
+        for tname in self.targets:
+            anc_map, a_arr, da_arr = self.buffer_.ewma_arrays(tname)
+            feat = np.array([a_arr[pos], da_arr[pos]], dtype=np.float64)
+            preds: list[float] = []
+            for h in self.horizons:
+                p_fut = float(anc_map[h][pos])
+                r_hat = float(self.phis_[(tname, h)] @ feat)
+                preds.append(p_fut + r_hat if math.isfinite(r_hat) else p_fut)
+            out[tname] = preds
+        return out
+
+
+class OnlineEWMAAnomalyRidgePredictor:
+    """Strictly causal ``R3_online`` periodically refitted EWMA ``Anomaly-Ridge`` (Track III).
+
+    Uses causal 4-day EWMA diurnal anchor + same-hour innovation ``(a, da)`` + safe
+    setpoint features, refitting every ``refit_every=24`` hours strictly on observed
+    pairs ``t_origin + h <= t_now`` with 14-day exponential recency decay.
+    """
+
+    def __init__(
+        self,
+        spec: dict[str, Any],
+        *,
+        alpha: float = 50.0,
+        refit_every: int = 24,
+        half_life_hours: float = 336.0,
+    ) -> None:
+        self.targets: list[str] = list(spec["targets"])
+        self.horizons: list[int] = [int(h) for h in spec["horizons"]]
+        self.alpha = float(alpha)
+        self.refit_every = max(1, int(refit_every))
+        self.half_life_hours = float(half_life_hours)
+        self.safe_setpoints_: list[str] = []
+        self.buffer_: _OnlineCausalHistoryBuffer | None = None
+        self.target_medians_: dict[str, float] = {}
+        self.preprocessors_: dict[tuple[str, int], FitOnlyPreprocessor] = {}
+        self.weights_: dict[tuple[str, int], tuple[np.ndarray, float]] = {}
+        self._steps_since_refit: int = 0
+        self._n_refits: int = 0
+        self.runtime_meta: dict[str, Any] = {}
+
+    def _refit_from_buffer(self) -> None:
+        assert self.buffer_ is not None
+        steps = self.buffer_.steps
+        vals = self.buffer_.values
+        n = int(steps.size)
+        if n <= 48:
+            return
+        origin_idx = np.arange(min(48, n), n, dtype=np.int64)
+        src = self.buffer_.source(origin_idx)
+        t_now = int(steps[-1])
+
+        for tname in self.targets:
+            ci = self.buffer_.col_index[tname]
+            y_full = vals[:, ci]
+            fin = y_full[np.isfinite(y_full)]
+            self.target_medians_[tname] = float(np.median(fin)) if fin.size else 0.0
+            y_now = src.current(tname)
+
+            for h in self.horizons:
+                y_fut = _lookup_future_fit_labels(steps, y_full, src.origin_steps, h)
+                anchor, x_raw = build_ewma_anomaly_ridge_features(
+                    src, tname, h, self.safe_setpoints_, self.target_medians_[tname], all_horizons=self.horizons
+                )
+                ok = np.isfinite(y_fut) & np.isfinite(y_now) & np.isfinite(anchor)
+                if int(np.sum(ok)) < 16:
+                    continue
+                prep = FitOnlyPreprocessor(standardize=True, winsorize=True)
+                x_tr = prep.fit_transform(x_raw[ok])
+                r_tr = y_fut[ok] - anchor[ok]
+                age = np.maximum(0.0, (t_now - (src.origin_steps[ok] + h)).astype(np.float64))
+                sw = np.exp(-math.log(2.0) * age / max(self.half_life_hours, 1.0))
+                sw = sw * (float(sw.size) / max(float(np.sum(sw)), 1e-12))
+                model = Ridge(alpha=self.alpha)
+                model.fit(x_tr, r_tr, sample_weight=sw)
+                self.preprocessors_[(tname, h)] = prep
+                self.weights_[(tname, h)] = (
+                    np.asarray(model.coef_, dtype=np.float64),
+                    float(model.intercept_),
+                )
+        self._n_refits += 1
+        self.runtime_meta["n_refits"] = self._n_refits
+
+    def fit(self, fit_df: pd.DataFrame) -> None:
+        live_exog = set(filter_live_exog_columns(fit_df, self.targets))
+        self.safe_setpoints_ = [c for c in SAFE_SETPOINTS if c in live_exog]
+        self.buffer_ = _OnlineCausalHistoryBuffer(
+            fit_df, ewma_targets=self.targets, ewma_horizons=self.horizons, alpha=EWMA_DIURNAL_ALPHA
+        )
+        self._steps_since_refit = 0
+        self._n_refits = 0
+        self.runtime_meta = {
+            "alpha": self.alpha,
+            "refit_every": self.refit_every,
+            "half_life_hours": self.half_life_hours,
+            "n_safe_setpoints": len(self.safe_setpoints_),
+            "ewma_anchor": True,
+            "n_refits": 0,
+        }
+        self._refit_from_buffer()
+
+    def forecast_step(self, ts: pd.Timestamp, row: Mapping[str, float]) -> dict[str, list[float]]:
+        assert self.buffer_ is not None
+        t_hour = _timestamp_to_hour_step(ts)
+        self.buffer_.append(t_hour, row)
+        self._steps_since_refit += 1
+        if self._steps_since_refit >= self.refit_every:
+            self._refit_from_buffer()
+            self._steps_since_refit = 0
+
+        cur_src = self.buffer_.source(np.array([self.buffer_.size - 1], dtype=np.int64))
+        out: dict[str, list[float]] = {}
+        for tname in self.targets:
+            med = self.target_medians_.get(tname, 0.0)
+            preds: list[float] = []
+            for h in self.horizons:
+                anchor, x_raw = build_ewma_anomaly_ridge_features(
+                    cur_src, tname, h, self.safe_setpoints_, med, all_horizons=self.horizons
+                )
+                key = (tname, h)
+                if key in self.weights_:
+                    x_te = self.preprocessors_[key].transform(x_raw)
+                    coef, intercept = self.weights_[key]
+                    r_hat = float(x_te[0] @ coef + intercept)
+                    val = float(anchor[0] + r_hat) if math.isfinite(r_hat) else float(anchor[0])
+                else:
+                    val = float(anchor[0])
+                preds.append(val)
+            out[tname] = preds
+        return out
+
+
+class OnlineExtraTreesRefitPredictor:
+    """Strictly causal ``R3_online`` weekly-refitted EWMA ``ExtraTrees_Anomaly`` (Track III, ``--mode full``)."""
+
+    def __init__(
+        self,
+        spec: dict[str, Any],
+        *,
+        seed: int = 0,
+        n_jobs: int = 1,
+        n_estimators: int = 100,
+        refit_every: int = 168,
+        half_life_hours: float = 504.0,
+    ) -> None:
+        self.targets: list[str] = list(spec["targets"])
+        self.horizons: list[int] = [int(h) for h in spec["horizons"]]
+        self.seed = int(seed)
+        self.n_jobs = int(n_jobs)
+        self.n_estimators = int(n_estimators)
+        self.refit_every = max(1, int(refit_every))
+        self.half_life_hours = float(half_life_hours)
+        self.live_exog_: list[str] = []
+        self.buffer_: _OnlineCausalHistoryBuffer | None = None
+        self.target_medians_: dict[str, float] = {}
+        self.preprocessors_: dict[tuple[str, int], FitOnlyPreprocessor] = {}
+        self.models_: dict[tuple[str, int], ExtraTreesRegressor] = {}
+        self._steps_since_refit: int = 0
+        self._n_refits: int = 0
+        self.runtime_meta: dict[str, Any] = {}
+
+    def _refit_from_buffer(self) -> None:
+        assert self.buffer_ is not None
+        steps = self.buffer_.steps
+        vals = self.buffer_.values
+        n = int(steps.size)
+        if n <= 48:
+            return
+        origin_idx = np.arange(min(48, n), n, dtype=np.int64)
+        src = self.buffer_.source(origin_idx)
+        t_now = int(steps[-1])
+
+        for tname in self.targets:
+            ci = self.buffer_.col_index[tname]
+            y_full = vals[:, ci]
+            fin = y_full[np.isfinite(y_full)]
+            self.target_medians_[tname] = float(np.median(fin)) if fin.size else 0.0
+
+        for tname in self.targets:
+            ci = self.buffer_.col_index[tname]
+            y_full = vals[:, ci]
+            y_now = src.current(tname)
+
+            for h in self.horizons:
+                y_fut = _lookup_future_fit_labels(steps, y_full, src.origin_steps, h)
+                anchor, x_raw = build_anomaly_tree_features(
+                    src,
+                    tname,
+                    h,
+                    self.targets,
+                    self.live_exog_,
+                    self.target_medians_[tname],
+                    all_horizons=self.horizons,
+                    target_medians=self.target_medians_,
+                )
+                ok = np.isfinite(y_fut) & np.isfinite(y_now) & np.isfinite(anchor)
+                if int(np.sum(ok)) < 24:
+                    continue
+                prep = FitOnlyPreprocessor(standardize=False, winsorize=True)
+                x_tr = prep.fit_transform(x_raw[ok])
+                r_tr = y_fut[ok] - anchor[ok]
+                age = np.maximum(0.0, (t_now - (src.origin_steps[ok] + h)).astype(np.float64))
+                sw = np.exp(-math.log(2.0) * age / max(self.half_life_hours, 1.0))
+                sw = sw * (float(sw.size) / max(float(np.sum(sw)), 1e-12))
+                est = ExtraTreesRegressor(
+                    n_estimators=self.n_estimators,
+                    min_samples_leaf=8,
+                    max_features=0.7,
+                    random_state=self.seed + self._n_refits,
+                    n_jobs=self.n_jobs,
+                )
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    est.fit(x_tr, r_tr, sample_weight=sw)
+                self.preprocessors_[(tname, h)] = prep
+                self.models_[(tname, h)] = est
+        self._n_refits += 1
+        self.runtime_meta["n_refits"] = self._n_refits
+
+    def fit(self, fit_df: pd.DataFrame) -> None:
+        self.live_exog_ = filter_live_exog_columns(fit_df, self.targets)
+        self.buffer_ = _OnlineCausalHistoryBuffer(
+            fit_df, ewma_targets=self.targets, ewma_horizons=self.horizons, alpha=EWMA_DIURNAL_ALPHA
+        )
+        self._steps_since_refit = 0
+        self._n_refits = 0
+        self.runtime_meta = {
+            "refit_every": self.refit_every,
+            "half_life_hours": self.half_life_hours,
+            "n_estimators": self.n_estimators,
+            "n_live_exog": len(self.live_exog_),
+            "ewma_anchor": True,
+            "n_refits": 0,
+        }
+        self._refit_from_buffer()
+
+    def forecast_step(self, ts: pd.Timestamp, row: Mapping[str, float]) -> dict[str, list[float]]:
+        assert self.buffer_ is not None
+        t_hour = _timestamp_to_hour_step(ts)
+        self.buffer_.append(t_hour, row)
+        self._steps_since_refit += 1
+        if self._steps_since_refit >= self.refit_every:
+            self._refit_from_buffer()
+            self._steps_since_refit = 0
+
+        cur_src = self.buffer_.source(np.array([self.buffer_.size - 1], dtype=np.int64))
+        out: dict[str, list[float]] = {}
+        for tname in self.targets:
+            med = self.target_medians_.get(tname, 0.0)
+            preds: list[float] = []
+            for h in self.horizons:
+                anchor, x_raw = build_anomaly_tree_features(
+                    cur_src,
+                    tname,
+                    h,
+                    self.targets,
+                    self.live_exog_,
+                    med,
+                    all_horizons=self.horizons,
+                    target_medians=self.target_medians_,
+                )
+                key = (tname, h)
+                if key in self.models_:
+                    x_te = self.preprocessors_[key].transform(x_raw)
+                    r_hat = _fast_extratrees_predict_one(self.models_[key], x_te)
+                    val = float(anchor[0] + r_hat) if math.isfinite(r_hat) else float(anchor[0])
+                else:
+                    val = float(anchor[0])
+                preds.append(val)
+            out[tname] = preds
+        return out
+
+
+# ---------------------------------------------------------------------------
+# 5. Statistical Forecasting: StatsForecast MSTL + Stationary ARIMA (Track II)
+# ---------------------------------------------------------------------------
+
+
+class StatsForecastMSTLARIMAPredictor:
+    """Nixtla StatsForecast ``MSTL(24) + ARIMA(2,0,0)`` over strictly causal 336h windows.
+
+    Using a stationary AR(2) trend forecaster (with ``AutoARIMA(max_d=0, max_p=3, max_q=1)``
+    and ``SeasonalNaive(24)`` fallbacks) prevents the 24h linear trend blowup of ETS trend
+    extrapolation and improves all 10 greenhouse compartments decisively over DampedETS.
+    """
+
+    def __init__(
+        self,
+        spec: dict[str, Any],
+        *,
+        lookback: int = 336,
         n_jobs: int = -1,
     ) -> None:
         self.targets: list[str] = list(spec["targets"])
@@ -860,6 +1547,7 @@ class StatsForecastMSTLETSPredictor:
         self.lookback = int(lookback)
         self.n_jobs = int(n_jobs)
         self.target_medians_: dict[str, float] = {}
+        self.runtime_meta: dict[str, Any] = {}
 
     def fit(self, fit_df: pd.DataFrame) -> None:
         for tname in self.targets:
@@ -867,45 +1555,61 @@ class StatsForecastMSTLETSPredictor:
             fin = vals[np.isfinite(vals)]
             self.target_medians_[tname] = float(np.median(fin)) if fin.size else 0.0
 
-    def predict_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
+    def _run_mstl(self, df_long: pd.DataFrame) -> tuple[pd.DataFrame, str]:
         from statsforecast import StatsForecast  # type: ignore[import-not-found]
-        from statsforecast.models import AutoETS, MSTL, SeasonalNaive  # type: ignore[import-not-found]
+        from statsforecast.models import ARIMA, AutoARIMA, MSTL, SeasonalNaive  # type: ignore[import-not-found]
 
+        candidates = (
+            ("ARIMA(2,0,0)", lambda: ARIMA(order=(2, 0, 0), season_length=1)),
+            (
+                "AutoARIMA(max_d=0,max_p=3,max_q=1)",
+                lambda: AutoARIMA(season_length=1, max_d=0, max_p=3, max_q=1),
+            ),
+        )
+        last_exc: Exception | None = None
+        for label, mk_trend in candidates:
+            try:
+                model = MSTL(
+                    season_length=24,
+                    trend_forecaster=mk_trend(),
+                    alias="MSTL_ARIMA",
+                )
+                sf = StatsForecast(
+                    models=[model],
+                    freq="h",
+                    n_jobs=self.n_jobs,
+                    fallback_model=SeasonalNaive(season_length=24, alias="SeasonalNaive_fb"),
+                )
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    fc = sf.forecast(df=df_long, h=self.max_h)
+                return fc, label
+            except Exception as exc:
+                last_exc = exc
+        raise RuntimeError(f"StatsForecast MSTL ARIMA failed: {last_exc}") from last_exc
+
+    def predict_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
         n_origins = batch.n_origins
         lb = self.lookback
-        # Synthetic hourly grid ending at uniform anchor per origin (each origin is independent).
         base_ds = pd.date_range("2000-01-01", periods=lb, freq="h")
         out: dict[str, np.ndarray] = {}
+        used_label = ""
 
         for tname in self.targets:
             med = self.target_medians_[tname]
             win = batch.window_matrix([tname], lookback=lb)[:, :, 0]
             win = _causal_impute_2d_windows(win, med)
 
-            # Build long DataFrame with one unique_id per causal origin window.
             uid = np.repeat(np.arange(n_origins, dtype=np.int64), lb)
             ds = np.tile(base_ds.to_numpy(), n_origins)
             y = win.reshape(-1)
             df_long = pd.DataFrame({"unique_id": uid, "ds": ds, "y": y})
 
-            model = MSTL(
-                season_length=24,
-                trend_forecaster=AutoETS(season_length=1, model="ZZN"),
-                alias="MSTL_ETS",
-            )
-            sf = StatsForecast(
-                models=[model],
-                freq="h",
-                n_jobs=self.n_jobs,
-                fallback_model=SeasonalNaive(season_length=24, alias="SeasonalNaive_fb"),
-            )
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                fc = sf.forecast(df=df_long, h=self.max_h)
+            fc, used_label = self._run_mstl(df_long)
             if "unique_id" not in fc.columns:
                 fc = fc.reset_index()
             fc = fc.sort_values(["unique_id", "ds"], kind="mergesort")
-            vals = fc["MSTL_ETS"].to_numpy(dtype=np.float64).reshape(n_origins, self.max_h)
+            vals = fc["MSTL_ARIMA"].to_numpy(dtype=np.float64).reshape(n_origins, self.max_h)
 
             preds = np.full((n_origins, len(self.horizons)), np.nan, dtype=np.float64)
             for hi, h in enumerate(self.horizons):
@@ -913,21 +1617,25 @@ class StatsForecastMSTLETSPredictor:
                 fb = win[:, -(24 - h) - 1] if (h < 24 and lb >= 24) else win[:, -1]
                 preds[:, hi] = np.where(np.isfinite(col), col, fb)
             out[tname] = preds
+
+        self.runtime_meta = {"trend_forecaster": used_label, "lookback": self.lookback}
         return out
 
 
+# Backwards-compatible aliases
+StatsForecastMSTLDampedETSPredictor = StatsForecastMSTLARIMAPredictor
+StatsForecastMSTLETSPredictor = StatsForecastMSTLARIMAPredictor
+OnlineEW4dDiurnalPredictor = EWMADiurnalStaticARPredictor
+OnlineAnomalyRidgePredictor = OnlineEWMAAnomalyRidgePredictor
+
+
 # ---------------------------------------------------------------------------
-# 5. Optional AutoML: AutoGluon_TimeSeries (R2_static, gated by --include-automl)
+# 6. Optional AutoML: AutoGluon_TimeSeries (R2_static, gated by --include-automl)
 # ---------------------------------------------------------------------------
 
 
 class AutoGluonTimeSeriesPredictor:
-    """Zero-leakage R2_static wrapper around ``autogluon.timeseries.TimeSeriesPredictor``.
-
-    Fits ONCE strictly on ``fit_df`` (``t < stage_start``) and predicts all
-    ``model_selection`` origins in a single batched ``TimeSeriesDataFrame``
-    containing ONLY strictly causal ``[t - lookback + 1 .. t]`` windows.
-    """
+    """Zero-leakage R2_static wrapper around ``autogluon.timeseries.TimeSeriesPredictor``."""
 
     def __init__(
         self,
@@ -946,12 +1654,12 @@ class AutoGluonTimeSeriesPredictor:
         self.target_medians_: dict[str, float] = {}
         self.predictors_: dict[str, Any] = {}
         self._tmpdirs: list[tempfile.TemporaryDirectory[str]] = []
+        self.runtime_meta: dict[str, Any] = {}
 
     def fit(self, fit_df: pd.DataFrame) -> None:
         from autogluon.timeseries import TimeSeriesDataFrame, TimeSeriesPredictor  # type: ignore[import-not-found]
 
         fit_steps = _index_to_hour_steps(fit_df.index)
-        # Reindex onto a dense exact-hour grid strictly inside [fit_steps[0], fit_steps[-1]] (DST-safe).
         n_dense = int(fit_steps[-1] - fit_steps[0]) + 1
         offsets = (fit_steps - fit_steps[0]).astype(np.int64)
         reg_ds = pd.date_range("2000-01-01", periods=n_dense, freq="h")
@@ -1038,11 +1746,23 @@ def _pkg_available(module_name: str) -> tuple[bool, str]:
         return False, f"{type(exc).__name__}: {exc}"
 
 
+SMOKE_CPU_METHODS: tuple[str, ...] = (
+    "naive",
+    "expert_equal_history",
+    "EWMA_Diurnal_StaticAR",
+    "Anomaly-Ridge",
+    "DLinear_Proxy",
+    "ExtraTrees_Anomaly",
+    "LightGBM_Anomaly",
+    "Online_EW4d_AdaptiveAR",
+    "Online_EWMA_Anomaly_Ridge",
+)
+
 DEFAULT_CPU_METHODS: tuple[str, ...] = (
     "naive",
     "recipe_seed_eq",
     "expert_equal_history",
-    "Online_EW4d_Diurnal",
+    "EWMA_Diurnal_StaticAR",
     "Anomaly-Ridge",
     "DHR_TargetOnly",
     "DLinear_Proxy",
@@ -1050,10 +1770,33 @@ DEFAULT_CPU_METHODS: tuple[str, ...] = (
     "LightGBM_Anomaly",
     "CatBoost_Anomaly",
     "XGBoost_Anomaly",
-    "StatsForecast_MSTL_ETS",
+    "StatsForecast_MSTL_ARIMA",
+    "Online_EW4d_AdaptiveAR",
+    "Online_EWMA_Anomaly_Ridge",
 )
 
-ALL_CPU_METHODS: tuple[str, ...] = DEFAULT_CPU_METHODS + ("AutoGluon_TimeSeries",)
+FULL_CPU_METHODS: tuple[str, ...] = DEFAULT_CPU_METHODS + ("Online_ExtraTrees_Refit",)
+
+ALL_CPU_METHODS: tuple[str, ...] = (
+    "naive",
+    "recipe_seed",
+    "recipe_seed_eq",
+    "expert",
+    "expert_equal_history",
+    "EWMA_Diurnal_StaticAR",
+    "Anomaly-Ridge",
+    "DHR_TargetOnly",
+    "DLinear_Proxy",
+    "ExtraTrees_Anomaly",
+    "LightGBM_Anomaly",
+    "CatBoost_Anomaly",
+    "XGBoost_Anomaly",
+    "StatsForecast_MSTL_ARIMA",
+    "Online_EW4d_AdaptiveAR",
+    "Online_EWMA_Anomaly_Ridge",
+    "Online_ExtraTrees_Refit",
+    "AutoGluon_TimeSeries",
+)
 
 
 def _method_spec(
@@ -1062,81 +1805,178 @@ def _method_spec(
     seed: int,
     n_jobs: int,
     automl_time_limit: int,
-) -> tuple[str, Callable[[dict[str, Any]], Any] | str, str | None, dict[str, Any]]:
-    """Return ``(regime, make_predictor_or_builtin, optional_pkg_name, extra_meta)``."""
+) -> tuple[str, str, Callable[..., Any] | str, str | None, dict[str, Any]]:
+    """Return ``(regime, track, make_predictor_or_builtin, optional_pkg_name, extra_meta)``."""
     if method == "naive":
-        return "R1_cal_fit", "naive", None, {"family": "builtin"}
+        return "R1_cal_fit", TRACK_BUILTIN, "naive", None, {"family": "builtin"}
+    if method == "recipe_seed":
+        return "R1_cal_fit", TRACK_BUILTIN, "recipe_seed", None, {"family": "builtin"}
     if method == "recipe_seed_eq":
-        return "R2_static", "recipe_seed_eq", None, {"family": "builtin"}
+        return "R2_static", TRACK_BUILTIN, "recipe_seed_eq", None, {"family": "builtin"}
+    if method == "expert":
+        return "R1_cal_fit", TRACK_BUILTIN, "expert", None, {"family": "builtin"}
     if method == "expert_equal_history":
-        return "R2_static", "expert_equal_history", None, {"family": "builtin"}
-    if method == "Online_EW4d_Diurnal":
+        return "R2_static", TRACK_BUILTIN, "expert_equal_history", None, {"family": "builtin"}
+    if method == "EWMA_Diurnal_StaticAR":
+        return (
+            "R2_static",
+            TRACK_R2_SCRATCH,
+            lambda spec: EWMADiurnalStaticARPredictor(spec, alpha=EWMA_DIURNAL_ALPHA, ridge_lambda=1.0),
+            None,
+            {"family": "statistical_linear", "alpha": EWMA_DIURNAL_ALPHA, "ridge_lambda": 1.0, "frozen_ar": True},
+        )
+    if method == "Online_EW4d_AdaptiveAR":
         return (
             "R3_online",
-            lambda spec: OnlineEW4dDiurnalPredictor(spec, alpha=0.25, ridge_lambda=1.0),
+            TRACK_R3_ONLINE,
+            lambda spec: OnlineEW4dAdaptiveARPredictor(
+                spec, alpha=EWMA_DIURNAL_ALPHA, ridge_lambda=1.0, refit_every=72, half_life_hours=336.0
+            ),
             None,
-            {"family": "online_statistical", "alpha": 0.25, "ridge_lambda": 1.0},
+            {
+                "family": "online_statistical",
+                "alpha": EWMA_DIURNAL_ALPHA,
+                "ridge_lambda": 1.0,
+                "refit_every": 72,
+                "half_life_hours": 336.0,
+            },
+        )
+    if method == "Online_EWMA_Anomaly_Ridge":
+        return (
+            "R3_online",
+            TRACK_R3_ONLINE,
+            lambda spec: OnlineEWMAAnomalyRidgePredictor(spec, alpha=50.0, refit_every=24, half_life_hours=336.0),
+            None,
+            {
+                "family": "online_linear",
+                "alpha": 50.0,
+                "refit_every": 24,
+                "half_life_hours": 336.0,
+                "ewma_anchor": True,
+            },
+        )
+    if method == "Online_ExtraTrees_Refit":
+        return (
+            "R3_online",
+            TRACK_R3_ONLINE,
+            lambda spec, seed=seed: OnlineExtraTreesRefitPredictor(
+                spec, seed=seed, n_jobs=n_jobs, n_estimators=100, refit_every=168, half_life_hours=504.0
+            ),
+            None,
+            {
+                "family": "online_tree",
+                "n_estimators": 100,
+                "refit_every": 168,
+                "half_life_hours": 504.0,
+                "ewma_anchor": True,
+            },
         )
     if method == "Anomaly-Ridge":
         return (
             "R2_static",
-            lambda spec: AnomalyLinearPredictor(spec, variant="Anomaly-Ridge", alpha=10.0),
+            TRACK_R2_SCRATCH,
+            lambda spec: AnomalyLinearPredictor(spec, variant="Anomaly-Ridge", alpha=50.0),
             None,
-            {"family": "linear_anomaly", "alpha": 10.0, "excluded_exog": sorted(EXCLUDED_EXOG)},
+            {"family": "linear_anomaly", "alpha": 50.0, "ewma_anchor": True, "fit_only_safe_exog": True},
         )
     if method == "DHR_TargetOnly":
         return (
             "R2_static",
-            lambda spec: AnomalyLinearPredictor(spec, variant="DHR_TargetOnly", alpha=10.0),
+            TRACK_R2_SCRATCH,
+            lambda spec: AnomalyLinearPredictor(spec, variant="DHR_TargetOnly", alpha=50.0),
             None,
-            {"family": "statistical_linear", "alpha": 10.0},
+            {"family": "statistical_linear", "alpha": 50.0, "ewma_anchor": True},
         )
     if method == "DLinear_Proxy":
         return (
             "R2_static",
+            TRACK_R2_SCRATCH,
             lambda spec: AnomalyLinearPredictor(spec, variant="DLinear_Proxy", alpha=50.0),
             None,
-            {"family": "decomposition_linear", "alpha": 50.0, "lookback": 48, "kernel": 25},
+            {
+                "family": "decomposition_linear",
+                "alpha": 50.0,
+                "lookback": 48,
+                "kernel": 25,
+                "shared_scale": True,
+                "collinear_col_dropped": True,
+            },
         )
     if method == "ExtraTrees_Anomaly":
         return (
             "R2_static",
-            lambda spec: AnomalyTreePredictor(spec, kind="ExtraTrees_Anomaly", seed=seed, n_jobs=n_jobs),
+            TRACK_R2_SCRATCH,
+            lambda spec, seed=seed: AnomalyTreePredictor(spec, kind="ExtraTrees_Anomaly", seed=seed, n_jobs=n_jobs),
             None,
-            {"family": "tree_ensemble", "native_nan": False, "winsorize": "1-99%", "stationary_exog_only": True},
+            {
+                "family": "tree_ensemble",
+                "native_nan": False,
+                "winsorize": "1-99%",
+                "ewma_anchor": True,
+                "stationary_exog_only": True,
+            },
         )
     if method == "LightGBM_Anomaly":
         return (
             "R2_static",
-            lambda spec: AnomalyTreePredictor(spec, kind="LightGBM_Anomaly", seed=seed, n_jobs=n_jobs),
+            TRACK_R2_SCRATCH,
+            lambda spec, seed=seed: AnomalyTreePredictor(spec, kind="LightGBM_Anomaly", seed=seed, n_jobs=n_jobs),
             "lightgbm",
-            {"family": "gbdt", "native_nan": True, "temporal_early_stopping": True, "stationary_exog_only": True},
+            {
+                "family": "gbdt",
+                "native_nan": True,
+                "temporal_early_stopping": True,
+                "embargo": "horizon+24h",
+                "full_fit_refit": True,
+                "ewma_anchor": True,
+                "stationary_exog_only": True,
+            },
         )
     if method == "CatBoost_Anomaly":
         return (
             "R2_static",
-            lambda spec: AnomalyTreePredictor(spec, kind="CatBoost_Anomaly", seed=seed, n_jobs=n_jobs),
+            TRACK_R2_SCRATCH,
+            lambda spec, seed=seed: AnomalyTreePredictor(spec, kind="CatBoost_Anomaly", seed=seed, n_jobs=n_jobs),
             "catboost",
-            {"family": "gbdt", "native_nan": True, "temporal_early_stopping": True, "stationary_exog_only": True},
+            {
+                "family": "gbdt",
+                "native_nan": True,
+                "temporal_early_stopping": True,
+                "embargo": "horizon+24h",
+                "full_fit_refit": True,
+                "ewma_anchor": True,
+                "stationary_exog_only": True,
+            },
         )
     if method == "XGBoost_Anomaly":
         return (
             "R2_static",
-            lambda spec: AnomalyTreePredictor(spec, kind="XGBoost_Anomaly", seed=seed, n_jobs=n_jobs),
+            TRACK_R2_SCRATCH,
+            lambda spec, seed=seed: AnomalyTreePredictor(spec, kind="XGBoost_Anomaly", seed=seed, n_jobs=n_jobs),
             "xgboost",
-            {"family": "gbdt", "native_nan": True, "temporal_early_stopping": True, "stationary_exog_only": True},
+            {
+                "family": "gbdt",
+                "native_nan": True,
+                "temporal_early_stopping": True,
+                "embargo": "horizon+24h",
+                "full_fit_refit": True,
+                "ewma_anchor": True,
+                "stationary_exog_only": True,
+            },
         )
-    if method == "StatsForecast_MSTL_ETS":
+    if method == "StatsForecast_MSTL_ARIMA":
         sf_jobs = n_jobs if n_jobs > 0 else max(1, min(os.cpu_count() or 1, 4))
         return (
             "R2_static",
-            lambda spec: StatsForecastMSTLETSPredictor(spec, lookback=168, n_jobs=sf_jobs),
+            TRACK_R2_SCRATCH,
+            lambda spec: StatsForecastMSTLARIMAPredictor(spec, lookback=336, n_jobs=sf_jobs),
             "statsforecast",
-            {"family": "statistical_forecasting", "lookback": 168, "model": "MSTL(24)+AutoETS(ZZN)"},
+            {"family": "statistical_forecasting", "lookback": 336, "model": "MSTL(24)+ARIMA(2,0,0)"},
         )
     if method == "AutoGluon_TimeSeries":
         return (
             "R2_static",
+            TRACK_R2_SCRATCH,
             lambda spec: AutoGluonTimeSeriesPredictor(
                 spec, lookback=168, time_limit_per_target=automl_time_limit, presets="fast_training"
             ),
@@ -1158,6 +1998,13 @@ def _parse_csv_or_list(items: Sequence[str] | None) -> list[str]:
     return out
 
 
+def _parse_seed_list(seeds_arg: Sequence[str] | None, fallback_seed: int) -> list[int]:
+    tokens = _parse_csv_or_list(seeds_arg)
+    if not tokens:
+        return [int(fallback_seed)]
+    return [int(tok) for tok in tokens]
+
+
 def _fmt_score(val: float | None) -> str:
     return f"{val:+.4f}" if isinstance(val, (int, float)) and math.isfinite(val) else "   N/A"
 
@@ -1165,6 +2012,12 @@ def _fmt_score(val: float | None) -> str:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run zero-leakage CPU external baselines on EcologyRSI-DSH greenhouse datasets (model_selection)."
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("smoke", "standard", "full"),
+        default="standard",
+        help="Execution preset: smoke (1 ep, 96 origins), standard (default, fast), or full (+Online_ExtraTrees_Refit).",
     )
     parser.add_argument(
         "--datasets",
@@ -1176,7 +2029,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--methods",
         nargs="+",
         default=None,
-        help="Subset of methods to run (comma or space separated). Default: all standard CPU methods.",
+        help="Subset of methods to run (comma or space separated). Default depends on --mode.",
+    )
+    parser.add_argument(
+        "--tasks",
+        nargs="+",
+        default=None,
+        help="Optional episode names or full task refs to evaluate (comma or space separated).",
+    )
+    parser.add_argument(
+        "--max-origins",
+        type=int,
+        default=None,
+        help="Optional cap on eligible origins per task (smoke mode defaults to 96 when unset).",
     )
     parser.add_argument(
         "--include-automl",
@@ -1202,7 +2067,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Path to ECOGYM_DATA_ROOT containing greenhouse/agc_* folders.",
     )
     parser.add_argument("--force", action="store_true", help="Recompute methods even if complete JSON exists.")
-    parser.add_argument("--seed", type=int, default=0, help="Random seed (default: 0).")
+    parser.add_argument(
+        "--no-checkpoint",
+        action="store_true",
+        help="Disable atomic per-task checkpoints under <results_dir>/<dataset>/.tasks/.",
+    )
+    parser.add_argument("--seed", type=int, default=0, help="Primary random seed (default: 0).")
+    parser.add_argument(
+        "--seeds",
+        nargs="+",
+        default=None,
+        help="Optional multi-seed list (comma or space separated, e.g. 0,1,2).",
+    )
     parser.add_argument(
         "--n-jobs",
         type=int,
@@ -1232,24 +2108,47 @@ def main(argv: Sequence[str] | None = None) -> int:
         for m in methods:
             if m not in ALL_CPU_METHODS:
                 parser.error(f"Unknown method {m!r}; available: {', '.join(ALL_CPU_METHODS)}")
+    elif args.mode == "smoke":
+        methods = list(SMOKE_CPU_METHODS)
+    elif args.mode == "full":
+        methods = list(FULL_CPU_METHODS)
+        if args.include_automl and "AutoGluon_TimeSeries" not in methods:
+            methods.append("AutoGluon_TimeSeries")
     else:
         methods = list(DEFAULT_CPU_METHODS)
         if args.include_automl and "AutoGluon_TimeSeries" not in methods:
             methods.append("AutoGluon_TimeSeries")
 
+    requested_tasks = _parse_csv_or_list(args.tasks) if args.tasks else None
+    max_origins = args.max_origins
+    if args.mode == "smoke" and max_origins is None:
+        max_origins = 96
+
+    seeds = _parse_seed_list(args.seeds, args.seed)
+    primary_seed = seeds[0]
+    checkpoint_tasks = not args.no_checkpoint
+
     print(
-        f"[greenhouse-cpu] datasets={datasets} | methods={len(methods)} | "
-        f"results_dir={args.results_dir} | data_root={args.data_root or 'auto'} | n_jobs={args.n_jobs}",
+        f"[greenhouse-cpu] mode={args.mode} | datasets={datasets} | methods={len(methods)} | "
+        f"seeds={seeds} | max_origins={max_origins or 'all'} | results_dir={args.results_dir} | "
+        f"data_root={args.data_root or 'auto'} | n_jobs={args.n_jobs}",
         flush=True,
     )
 
     had_error = False
     for ds in datasets:
-        print(f"\n=== Dataset: {ds} (stage=model_selection) ===", flush=True)
+        ds_tasks = requested_tasks
+        if ds_tasks is None and args.mode == "smoke":
+            ds_tasks = [task_episode(dataset_tasks(ds, split="all")[0])]
+
+        print(
+            f"\n=== Dataset: {ds} (stage=model_selection, tasks={ds_tasks or 'all'}, max_origins={max_origins or 'all'}) ===",
+            flush=True,
+        )
         for method in methods:
-            regime, make_pred, opt_pkg, extra_meta = _method_spec(
+            regime, track, make_pred, opt_pkg, extra_meta = _method_spec(
                 method,
-                seed=args.seed,
+                seed=primary_seed,
                 n_jobs=args.n_jobs,
                 automl_time_limit=args.automl_time_limit,
             )
@@ -1257,11 +2156,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ok_pkg, err_pkg = _pkg_available(opt_pkg)
                 if not ok_pkg:
                     reason = f"Optional package {opt_pkg!r} unavailable ({err_pkg})"
-                    print(f"  [SKIP] {method:24s} ({regime}) -> {reason}", flush=True)
+                    print(f"  [SKIP] {method:28s} ({regime:9s} | {track:17s}) -> {reason}", flush=True)
                     record_skipped_method(
                         ds,
                         method=method,
                         regime=regime,
+                        track=track,
                         reason=reason,
                         hardware="cpu",
                         results_dir=args.results_dir,
@@ -1274,11 +2174,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 make_pred,
                 method=method,
                 regime=regime,
+                track=track,
                 hardware="cpu",
                 results_dir=args.results_dir,
                 data_root=args.data_root,
                 force=args.force,
-                seed=args.seed,
+                seed=primary_seed,
+                seeds=seeds if len(seeds) > 1 else None,
+                tasks=ds_tasks,
+                max_origins=max_origins,
+                checkpoint_tasks=checkpoint_tasks,
                 catch_errors=True,
                 extra_meta=extra_meta,
             )
@@ -1288,7 +2193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             h_all = (payload.get("horizon_means") or {}).get("all") or {}
             h_str = "/".join(_fmt_score(h_all.get(str(h))).strip() for h in (1, 6, 24))
             print(
-                f"  [{status.upper():7s}] {method:24s} ({regime:9s}) | "
+                f"  [{status.upper():7s}] {method:28s} ({regime:9s} | {track:17s}) | "
                 f"train={_fmt_score(payload.get('train_mean'))} "
                 f"holdout={_fmt_score(payload.get('holdout_mean'))} "
                 f"all={_fmt_score(payload.get('all_mean'))} | "

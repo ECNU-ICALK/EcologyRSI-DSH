@@ -1,38 +1,42 @@
 {
-  "schema": "ecogym.external_baseline/1",
+  "schema": "ecogym.external_baseline/2",
   "dataset": "agc_cucumber_2018",
   "domain": "greenhouse",
   "suite": "greenhouse.wide.climate@2",
   "stage": "model_selection",
   "method": "naive",
   "regime": "R1_cal_fit",
+  "track": "builtin",
   "status": "ok",
   "error": null,
-  "timestamp_utc": "2026-12-12T11:39:17Z",
+  "timestamp_utc": "2026-12-13T14:01:22Z",
   "seed": 0,
+  "seeds": [
+    0
+  ],
   "hardware": {
     "device": "cpu",
     "requested": "cpu",
     "accelerator": "none",
-    "gpu_name": null,
-    "gpu_vram_gb": null,
-    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
-    "cpu_count": 2,
-    "ram_gb": 12.67,
+    "gpu_name": "Tesla T4",
+    "gpu_vram_gb": 14.56,
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+    "cpu_count": 8,
+    "ram_gb": 50.99,
     "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
-    "python": "3.12.3",
-    "torch_version": null,
-    "cuda_version": null,
-    "label": "CPU (Intel(R) Xeon(R) CPU @ 2.20GHz, 2 cores)"
+    "python": "3.13.18",
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "label": "CPU (Intel(R) Xeon(R) CPU @ 2.00GHz, 8 cores)"
   },
-  "hardware_label": "CPU (Intel(R) Xeon(R) CPU @ 2.20GHz, 2 cores)",
+  "hardware_label": "CPU (Intel(R) Xeon(R) CPU @ 2.00GHz, 8 cores)",
   "train_mean": 0.0,
   "holdout_mean": 0.0,
   "all_mean": 0.0,
   "coverage_min": 1.0,
   "coverage_mean": 1.0,
-  "fit_seconds": 8.5987,
-  "wall_seconds": 8.5987,
+  "fit_seconds": 8.6828,
+  "wall_seconds": 8.6828,
   "horizon_means": {
     "train": {
       "1": 0.0,
@@ -82,8 +86,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 8.3663,
-      "wall_seconds": 8.3663,
+      "fit_seconds": 8.3039,
+      "wall_seconds": 8.3039,
       "horizons": {
         "1": 0.0,
         "6": 0.0,
@@ -265,7 +269,9 @@
           "horizon": 24
         }
       ],
-      "extra": {}
+      "extra": {
+        "family": "builtin"
+      }
     },
     "greenhouse.agc2018.cucumber.climate@1:DeepGreens": {
       "task": "greenhouse.agc2018.cucumber.climate@1:DeepGreens",
@@ -281,8 +287,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 0.0606,
-      "wall_seconds": 0.0606,
+      "fit_seconds": 0.0934,
+      "wall_seconds": 0.0934,
       "horizons": {
         "1": 0.0,
         "6": 0.0,
@@ -464,7 +470,9 @@
           "horizon": 24
         }
       ],
-      "extra": {}
+      "extra": {
+        "family": "builtin"
+      }
     },
     "greenhouse.agc2018.cucumber.climate@1:Croperators": {
       "task": "greenhouse.agc2018.cucumber.climate@1:Croperators",
@@ -480,8 +488,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 0.0579,
-      "wall_seconds": 0.0579,
+      "fit_seconds": 0.096,
+      "wall_seconds": 0.096,
       "horizons": {
         "1": 0.0,
         "6": 0.0,
@@ -663,7 +671,9 @@
           "horizon": 24
         }
       ],
-      "extra": {}
+      "extra": {
+        "family": "builtin"
+      }
     },
     "greenhouse.agc2018.cucumber.climate@1:iGrow": {
       "task": "greenhouse.agc2018.cucumber.climate@1:iGrow",
@@ -679,8 +689,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 0.057,
-      "wall_seconds": 0.057,
+      "fit_seconds": 0.0893,
+      "wall_seconds": 0.0893,
       "horizons": {
         "1": 0.0,
         "6": 0.0,
@@ -862,7 +872,9 @@
           "horizon": 24
         }
       ],
-      "extra": {}
+      "extra": {
+        "family": "builtin"
+      }
     },
     "greenhouse.agc2018.cucumber.climate@1:Sonoma": {
       "task": "greenhouse.agc2018.cucumber.climate@1:Sonoma",
@@ -878,8 +890,8 @@
       "coverage": 1.0,
       "origins": 683,
       "clipped": 0,
-      "fit_seconds": 0.0569,
-      "wall_seconds": 0.0569,
+      "fit_seconds": 0.1002,
+      "wall_seconds": 0.1002,
       "horizons": {
         "1": 0.0,
         "6": 0.0,
@@ -1061,7 +1073,9 @@
           "horizon": 24
         }
       ],
-      "extra": {}
+      "extra": {
+        "family": "builtin"
+      }
     }
   },
   "extra": {

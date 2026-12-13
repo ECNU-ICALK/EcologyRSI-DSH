@@ -1,0 +1,21 @@
+# EcologyRSI-DSH External Baselines — Google Colab GPU Core Requirements
+# Single source of truth for GPU external baselines (greenhouse_gpu.py, microcosm_gpu.py).
+#
+# Notes:
+# - Do NOT list `torch` here: Google Colab ships a CUDA-matched PyTorch wheel.
+#   `env_setup.py` pins the preinstalled `torch`/`torchvision`/`torchaudio`/`numpy`
+#   versions in a pip constraints file (`-c`) so pip never clobbers Colab's CUDA PyTorch.
+# - Best-effort optional TSFM/TabFM packages (`timesfm[torch,xreg]`, `tirex-2`, `tabpfn`)
+#   are installed individually by `env_setup.py --profile gpu --include-optional` so optional
+#   resolver conflicts never break the core GPU stack.
+# - `tabpfn` enables open-weights Apache-2.0 `TabPFNv2_Pooled` (zero HF_TOKEN needed) as well
+#   as optional HF-gated `TabPFN25_Pooled`; `autogluon.*` remains strictly opt-in via
+#   `--include-automl`.
+# - Dead dependency `torchdiffeq` is intentionally excluded (NSM_UDE_Pulse uses native RK4).
+
+-r requirements-colab-cpu.txt
+chronos-forecasting>=2.2
+tabicl>=0.1
+pytabkit>=1.4
+tabm>=0.0.2
+huggingface-hub>=0.24
