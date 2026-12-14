@@ -2451,11 +2451,6 @@ class Evolution:
 
         return local_evals, pre_evals
 
-    def _incumbent_local_evals(self, incumbent: Harness) -> dict[str, Evaluation]:
-        """Extract cached ``LOCAL_STAGE`` evaluations from ``StartCache`` and pre-seed ``_template_smoke_cache``."""
-
-        return self._incumbent_fold_evals(incumbent)[0]
-
     def _run_evolver_session(
         self,
         run_id: str,

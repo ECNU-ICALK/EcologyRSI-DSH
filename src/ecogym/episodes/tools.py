@@ -1782,21 +1782,7 @@ def find_tsfm_latency_kill_switch_in_files(sources: Mapping[str, str]) -> list[t
     return found
 
 
-def detect_tsfm_latency_kill_switch(
-    source: str,
-    rel: str = "predictor.py",
-    *,
-    extra_tsfm_names: Sequence[str] = (),
-) -> str | None:
-    """Static AST check detecting step-1-inclusive TSFM latency kill-switches (like V13 ``5d47f624``).
-
-    Returns a high-priority warning string when ``source`` calls ``forecast_tsfm`` and disables TSFM
-    based on elapsed/average latency that includes the uncached step-1 stage warmup; returns ``None``
-    for clean ``try/except`` fallbacks or checks that strictly exclude step 1 (``calls >= 2``).
-    """
-
-    if find_tsfm_latency_kill_switch_fn(source, rel=rel, extra_tsfm_names=extra_tsfm_names) is None:
-        return None
+def _tsfm_kill_switch_warning(rel: str) -> str:
     return (
         f"高危告警（TSFM 自杀式延迟熔断）：`{rel}` 在调用 `forecast_tsfm` 时用 "
         "`time.time()`/`monotonic()`/`perf_counter()` "
@@ -1812,48 +1798,110 @@ def detect_tsfm_latency_kill_switch(
     )
 
 
-def _is_single_row_reshape_in_loop(node: ast.AST) -> bool:
-    """True when a loop body builds a single-row 2D query (e.g. ``.reshape(1, -1)``, ``[None, :]``)."""
+def detect_tsfm_latency_kill_switch(
+    source: str,
+    rel: str = "predictor.py",
+    *,
+    extra_tsfm_names: Sequence[str] = (),
+) -> str | None:
+    """Static AST check detecting step-1-inclusive TSFM latency kill-switches (like V13 ``5d47f624``).
 
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Call):
-            cname = _call_name(sub)
-            if cname == "reshape" and sub.args:
-                first = sub.args[0]
-                if isinstance(first, ast.Constant) and first.value == 1:
-                    return True
-                if (
-                    isinstance(first, (ast.Tuple, ast.List))
-                    and first.elts
-                    and isinstance(first.elts[0], ast.Constant)
-                    and first.elts[0].value == 1
-                ):
-                    return True
-            if cname == "atleast_2d":
+    Returns a high-priority warning string when ``source`` calls ``forecast_tsfm`` and disables TSFM
+    based on elapsed/average latency that includes the uncached step-1 stage warmup; returns ``None``
+    for clean ``try/except`` fallbacks or checks that strictly exclude step 1 (``calls >= 2``).
+    """
+
+    if find_tsfm_latency_kill_switch_fn(source, rel=rel, extra_tsfm_names=extra_tsfm_names) is None:
+        return None
+    return _tsfm_kill_switch_warning(rel)
+
+
+_NON_TABULAR_MODEL_NAME_RE = re.compile(
+    r"(?:ridge|lasso|elastic|linear|ols|ar\d*|lgb|lightgbm|xgb|xgboost|catboost|gbdt|hgb|histgb|gbr|"
+    r"extra_?trees?|random_?forest|svr|mlp|knn|tree|sklearn|glm|sarima|ets|naive)",
+    re.IGNORECASE,
+)
+
+
+def _is_single_row_expr(node: ast.AST) -> bool:
+    """True when an expression directly constructs a single-row 2D query (e.g. ``x.reshape(1, -1)``)."""
+
+    if isinstance(node, ast.Call):
+        cname = _call_name(node)
+        if cname == "reshape" and node.args:
+            first = node.args[0]
+            if isinstance(first, ast.Constant) and first.value == 1:
                 return True
-        elif isinstance(sub, ast.Subscript) and isinstance(sub.slice, ast.Tuple) and sub.slice.elts:
-            first_el = sub.slice.elts[0]
-            if isinstance(first_el, ast.Constant) and first_el.value is None:
+            if (
+                isinstance(first, (ast.Tuple, ast.List))
+                and first.elts
+                and isinstance(first.elts[0], ast.Constant)
+                and first.elts[0].value == 1
+            ):
                 return True
-            if isinstance(first_el, ast.Attribute) and first_el.attr == "newaxis":
+        if cname == "atleast_2d":
+            return True
+        if cname in ("array", "asarray") and node.args:
+            arg0 = node.args[0]
+            if isinstance(arg0, (ast.List, ast.Tuple)) and len(arg0.elts) == 1:
                 return True
+            if _is_single_row_expr(arg0):
+                return True
+        if isinstance(node.func, ast.Attribute) and _is_single_row_expr(node.func.value):
+            return cname in ("astype", "copy")
+        return False
+    if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Tuple) and node.slice.elts:
+        first_el = node.slice.elts[0]
+        if isinstance(first_el, ast.Constant) and first_el.value is None:
+            return True
+        if isinstance(first_el, ast.Attribute) and first_el.attr == "newaxis":
+            return True
+    return isinstance(node, ast.List) and len(node.elts) == 1 and isinstance(node.elts[0], (ast.List, ast.Tuple))
+
+
+def _expr_uses_single_row(node: ast.AST, single_row_vars: set[str]) -> bool:
+    if _is_single_row_expr(node):
+        return True
+    if isinstance(node, ast.Name) and node.id in single_row_vars:
+        return True
+    if isinstance(node, ast.Call) and _call_name(node) in ("array", "asarray", "float32", "float64"):
+        return any(_expr_uses_single_row(a, single_row_vars) for a in node.args)
     return False
+
+
+def _self_attrs_in(node: ast.AST) -> set[str]:
+    attrs: set[str] = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id == "self":
+            attrs.add(sub.attr)
+    return attrs
+
+
+def _assigned_self_attr(target: ast.AST) -> str | None:
+    cur = target
+    while isinstance(cur, ast.Subscript):
+        cur = cur.value
+    if isinstance(cur, ast.Attribute) and isinstance(cur.value, ast.Name) and cur.value.id == "self":
+        return cur.attr
+    return None
 
 
 def find_unbatched_tabular_predict_in_files(sources: Mapping[str, str]) -> list[tuple[str, str]]:
     """Detect per-target/per-horizon unbatched ``ecogym_models.predict_tabular`` inside ``forecast()`` loops.
 
-    Catches the V14 short-panel ``3a58b63f50`` anti-pattern where ``forecast()`` loops over targets and horizons
-    calling ``predict_tabular(handle, x_1row)`` (directly or via a thin wrapper like ``_TabPFNWrap.predict`` ->
-    ``_blend_predict``), causing 12+ separate single-row GPU TabPFN forward passes per origin (~30x slowdown).
-    Clean batched predictors that stack rows and call ``predict_tabular`` / ``predict_tabular_batch`` outside
-    the inner loop return ``[]``.
+    Catches the V14 short-panel ``3a58b63f50`` anti-pattern where ``forecast()`` loops (including nested
+    comprehensions) over targets and horizons calling ``predict_tabular(handle, x_1row)`` directly or via
+    arbitrary N-hop wrappers (e.g. ``_outer -> _blend_predict -> _TabPFNWrap.predict -> predict_tabular``),
+    while avoiding false positives when a batched ``predict_tabular`` wrapper coexists with unrelated classical
+    ``.predict()`` calls (e.g. sklearn Ridge) or unrelated ``.reshape(1, -1)`` scaler calls.
     """
 
     parsed: dict[str, ast.Module] = {}
     uses_predict_tabular = False
-    direct_helpers: set[str] = {"predict_tabular"}
-    wrapper_method_names: set[str] = set()
+    direct_callees: set[str] = {"predict_tabular"}
+    wrapper_classes: set[str] = set()
+    wrapper_generic_methods: set[str] = set()
+    all_funcs: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
 
     for rel, src in sources.items():
         if not isinstance(src, str) or not src:
@@ -1863,37 +1911,157 @@ def find_unbatched_tabular_predict_in_files(sources: Mapping[str, str]) -> list[
         except SyntaxError:
             continue
         parsed[str(rel)] = tree
-        if "predict_tabular" not in _ast_calls(tree):
-            continue
-        uses_predict_tabular = True
+        if "predict_tabular" in _ast_calls(tree):
+            uses_predict_tabular = True
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
                 for item in node.body:
-                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
-                        "predict_tabular" in _ast_calls(item)
-                    ):
-                        wrapper_method_names.add(item.name)
-                        if item.name not in _TSFM_GENERIC_HELPER_NAMES:
-                            direct_helpers.add(item.name)
-            elif (
-                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and "predict_tabular" in _ast_calls(node)
-                and node.name not in _TSFM_GENERIC_HELPER_NAMES
-            ):
-                direct_helpers.add(node.name)
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        all_funcs.append(item)
+                        if "predict_tabular" in _ast_calls(item):
+                            wrapper_classes.add(node.name)
+                            if item.name in _TSFM_GENERIC_HELPER_NAMES:
+                                wrapper_generic_methods.add(item.name)
+                            else:
+                                direct_callees.add(item.name)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                all_funcs.append(node)
+                if "predict_tabular" in _ast_calls(node) and node.name not in _TSFM_GENERIC_HELPER_NAMES:
+                    direct_callees.add(node.name)
 
     if not uses_predict_tabular:
         return []
 
-    # 1-hop propagation: helpers (e.g. `_blend_predict`) that invoke a wrapper method (e.g. `m.predict(X)`)
-    # or a direct `predict_tabular` helper, excluding `forecast`/`fit`.
-    all_tab_callees: set[str] = set(direct_helpers)
+    # Identify functions producing wrapper instances and `self.<attr>` attributes holding them.
+    producer_funcs: set[str] = set(wrapper_classes)
+    changed = True
+    while changed:
+        changed = False
+        for fn in all_funcs:
+            if fn.name in producer_funcs or fn.name in ("forecast",):
+                continue
+            if _ast_calls(fn) & producer_funcs:
+                producer_funcs.add(fn.name)
+                changed = True
+
+    wrapper_attrs: set[str] = set()
     for tree in parsed.values():
         for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name not in ("forecast", "fit"):
-                calls = _ast_calls(node)
-                if calls & (direct_helpers | wrapper_method_names):
-                    all_tab_callees.add(node.name)
+            if isinstance(node, ast.Assign) and (_ast_calls(node.value) & producer_funcs):
+                for tgt in node.targets:
+                    attr = _assigned_self_attr(tgt)
+                    if attr:
+                        wrapper_attrs.add(attr)
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and node.value is not None
+                and (_ast_calls(node.value) & producer_funcs)
+            ):
+                attr = _assigned_self_attr(node.target)
+                if attr:
+                    wrapper_attrs.add(attr)
+
+    # Fixed-point N-hop propagation: direct tabular helpers vs generic `.predict()` helpers.
+    generic_callees: set[str] = set()
+    helper_self_attrs: dict[str, set[str]] = {}
+    for fn in all_funcs:
+        if fn.name not in ("forecast", "fit"):
+            helper_self_attrs.setdefault(fn.name, set()).update(_self_attrs_in(fn))
+
+    changed = True
+    while changed:
+        changed = False
+        for fn in all_funcs:
+            if fn.name in ("forecast", "fit") or fn.name in _TSFM_GENERIC_HELPER_NAMES:
+                continue
+            calls = _ast_calls(fn)
+            if fn.name not in direct_callees:
+                direct_hit = bool(calls & direct_callees)
+                if not direct_hit and wrapper_attrs and wrapper_generic_methods:
+                    for sub in ast.walk(fn):
+                        if (
+                            isinstance(sub, ast.Call)
+                            and _call_name(sub) in wrapper_generic_methods
+                            and (_self_attrs_in(sub.func) & wrapper_attrs)
+                        ):
+                            direct_hit = True
+                            break
+                if direct_hit:
+                    direct_callees.add(fn.name)
+                    changed = True
+            if (
+                fn.name not in direct_callees
+                and fn.name not in generic_callees
+                and wrapper_generic_methods
+                and (calls & (wrapper_generic_methods | generic_callees))
+            ):
+                generic_callees.add(fn.name)
+                changed = True
+
+    def _call_is_tabular(call: ast.Call, var_attrs: Mapping[str, set[str]]) -> bool:
+        cname = _call_name(call)
+        if cname in direct_callees:
+            return True
+        if cname in wrapper_generic_methods:
+            # Direct `obj.predict(...)` call inside `forecast()`
+            recv_attrs = _self_attrs_in(call.func)
+            if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+                recv_attrs |= set(var_attrs.get(call.func.value.id, ()))
+            if wrapper_attrs:
+                return bool(recv_attrs & wrapper_attrs)
+            if any(_NON_TABULAR_MODEL_NAME_RE.search(a) for a in recv_attrs):
+                return False
+            return bool(recv_attrs)
+        if cname in generic_callees:
+            # Helper (or N-hop chain) invoking a generic wrapper method like `.predict(X)`
+            arg_attrs: set[str] = set(helper_self_attrs.get(cname, ()))
+            for arg in list(call.args) + [kw.value for kw in call.keywords]:
+                arg_attrs |= _self_attrs_in(arg)
+                for sub in ast.walk(arg):
+                    if isinstance(sub, ast.Name) and sub.id in var_attrs:
+                        arg_attrs |= set(var_attrs[sub.id])
+            if wrapper_attrs:
+                return bool(arg_attrs & wrapper_attrs)
+            if _NON_TABULAR_MODEL_NAME_RE.search(cname):
+                return False
+            return not (arg_attrs and all(_NON_TABULAR_MODEL_NAME_RE.search(a) for a in arg_attrs))
+        return False
+
+    def _scan_expr(
+        expr: ast.AST,
+        depth: int,
+        single_row_vars: set[str],
+        var_attrs: Mapping[str, set[str]],
+    ) -> bool:
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            comp_depth = depth + len(expr.generators)
+            for gen in expr.generators:
+                if _scan_expr(gen.iter, depth, single_row_vars, var_attrs):
+                    return True
+                for cond in gen.ifs:
+                    if _scan_expr(cond, comp_depth, single_row_vars, var_attrs):
+                        return True
+            return _scan_expr(expr.elt, comp_depth, single_row_vars, var_attrs)
+        if isinstance(expr, ast.DictComp):
+            comp_depth = depth + len(expr.generators)
+            for gen in expr.generators:
+                if _scan_expr(gen.iter, depth, single_row_vars, var_attrs):
+                    return True
+                for cond in gen.ifs:
+                    if _scan_expr(cond, comp_depth, single_row_vars, var_attrs):
+                        return True
+            return _scan_expr(expr.key, comp_depth, single_row_vars, var_attrs) or _scan_expr(
+                expr.value, comp_depth, single_row_vars, var_attrs
+            )
+        if isinstance(expr, ast.Call) and _call_is_tabular(expr, var_attrs):
+            if depth >= 2:
+                return True
+            if depth >= 1 and any(
+                _expr_uses_single_row(a, single_row_vars)
+                for a in list(expr.args) + [kw.value for kw in expr.keywords]
+            ):
+                return True
+        return any(_scan_expr(child, depth, single_row_vars, var_attrs) for child in ast.iter_child_nodes(expr))
 
     found: list[tuple[str, str]] = []
     for rel, tree in parsed.items():
@@ -1902,20 +2070,65 @@ def find_unbatched_tabular_predict_in_files(sources: Mapping[str, str]) -> list[
             if not (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "forecast"):
                 continue
 
-            def _scan_loops(
+            def _scan_stmts(
                 stmts: Sequence[ast.stmt],
                 depth: int,
-                single_row_in_loop: bool,
+                single_row_vars: set[str],
+                var_attrs: dict[str, set[str]],
             ) -> bool:
+                sr_vars = set(single_row_vars)
+                v_attrs = {k: set(v) for k, v in var_attrs.items()}
                 for stmt in stmts:
-                    if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
-                        has_single = single_row_in_loop or _is_single_row_reshape_in_loop(stmt)
-                        if _scan_loops(stmt.body, depth + 1, has_single):
+                    if isinstance(stmt, ast.Assign):
+                        if _scan_expr(stmt.value, depth, sr_vars, v_attrs):
                             return True
-                        if stmt.orelse and _scan_loops(stmt.orelse, depth, single_row_in_loop):
+                        is_sr = _expr_uses_single_row(stmt.value, sr_vars)
+                        rhs_attrs = _self_attrs_in(stmt.value)
+                        for sub in ast.walk(stmt.value):
+                            if isinstance(sub, ast.Name) and sub.id in v_attrs:
+                                rhs_attrs |= v_attrs[sub.id]
+                        for tgt in stmt.targets:
+                            if isinstance(tgt, ast.Name):
+                                if is_sr:
+                                    sr_vars.add(tgt.id)
+                                else:
+                                    sr_vars.discard(tgt.id)
+                                if rhs_attrs:
+                                    v_attrs[tgt.id] = set(rhs_attrs)
+                                else:
+                                    v_attrs.pop(tgt.id, None)
+                        continue
+                    if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                        if _scan_expr(stmt.value, depth, sr_vars, v_attrs):
+                            return True
+                        if isinstance(stmt.target, ast.Name):
+                            if _expr_uses_single_row(stmt.value, sr_vars):
+                                sr_vars.add(stmt.target.id)
+                            else:
+                                sr_vars.discard(stmt.target.id)
+                            rhs_attrs = _self_attrs_in(stmt.value)
+                            if rhs_attrs:
+                                v_attrs[stmt.target.id] = set(rhs_attrs)
+                            else:
+                                v_attrs.pop(stmt.target.id, None)
+                        continue
+                    if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                        if _scan_expr(stmt.iter, depth, sr_vars, v_attrs):
+                            return True
+                        if _scan_stmts(stmt.body, depth + 1, sr_vars, v_attrs):
+                            return True
+                        if stmt.orelse and _scan_stmts(stmt.orelse, depth, sr_vars, v_attrs):
                             return True
                         continue
-                    # Recurse into non-loop control flow blocks inside loops
+                    if isinstance(stmt, ast.While):
+                        if _scan_expr(stmt.test, depth, sr_vars, v_attrs):
+                            return True
+                        if _scan_stmts(stmt.body, depth + 1, sr_vars, v_attrs):
+                            return True
+                        if stmt.orelse and _scan_stmts(stmt.orelse, depth, sr_vars, v_attrs):
+                            return True
+                        continue
+                    # Recurse into non-loop control flow blocks and expressions
                     nested_blocks: list[Sequence[ast.stmt]] = []
                     for attr in ("body", "orelse", "finalbody"):
                         blk = getattr(stmt, attr, None)
@@ -1925,16 +2138,21 @@ def find_unbatched_tabular_predict_in_files(sources: Mapping[str, str]) -> list[
                         for hdl in stmt.handlers:
                             nested_blocks.append(hdl.body)
                     if nested_blocks:
+                        if isinstance(stmt, ast.If) and _scan_expr(stmt.test, depth, sr_vars, v_attrs):
+                            return True
+                        if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                            for item in stmt.items:
+                                if _scan_expr(item.context_expr, depth, sr_vars, v_attrs):
+                                    return True
                         for blk in nested_blocks:
-                            if _scan_loops(blk, depth, single_row_in_loop):
+                            if _scan_stmts(blk, depth, sr_vars, v_attrs):
                                 return True
-                    if depth >= 2 or (depth >= 1 and single_row_in_loop):
-                        for sub in ast.walk(stmt):
-                            if isinstance(sub, ast.Call) and _call_name(sub) in all_tab_callees:
-                                return True
+                        continue
+                    if _scan_expr(stmt, depth, sr_vars, v_attrs):
+                        return True
                 return False
 
-            if _scan_loops(node.body, 0, False):
+            if _scan_stmts(node.body, 0, set(), {}):
                 found.append((rel, node.name))
                 flagged = True
                 break
@@ -1970,19 +2188,7 @@ def _audit_tsfm_latency_guardrails(
                 except OSError:
                     continue
     for rel, _fn_name in find_tsfm_latency_kill_switch_in_files(sources):
-        warnings.append(
-            f"高危告警（TSFM 自杀式延迟熔断）：`{rel}` 在调用 `forecast_tsfm` 时用 "
-            "`time.time()`/`monotonic()`/`perf_counter()` "
-            "将包含第 1 步预热的耗时纳入平均或单步延迟阈值以关闭 TSFM。"
-            "`forecast_tsfm(..., use_raw_history=True)` 在未缓存的隐藏 `model_selection` 阶段"
-            "第 1 步会在 GPU 上一次性批量预热整个阶段"
-            "（耗时 10–200 秒，宿主已独立延长看门狗且不计入 `forecast_seconds`），"
-            "第 2..N 步全部命中内存缓存（<1ms）；"
-            "包含第 1 步的平均/单步延迟开关（如 `total / calls > 2.5`）"
-            "会在未缓存的隐藏期预热后立即自我熔断，"
-            "导致后续全部起点丢失 TSFM 预测！请删除该延迟熔断，仅使用 `try/except Exception` 回退，"
-            "或严格仅统计第 2 步及以后（`calls >= 2`）的缓存读取耗时。"
-        )
+        warnings.append(_tsfm_kill_switch_warning(rel))
     for rel, _fn_name in find_unbatched_tabular_predict_in_files(sources):
         warnings.append(
             f"性能告警（表格基座未批量单行循环推理）：`{rel}` 的 `forecast()` 在逐目标/逐时距循环内逐行调用 "

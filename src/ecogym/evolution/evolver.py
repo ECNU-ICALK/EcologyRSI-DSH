@@ -3007,21 +3007,24 @@ class EvolverTools:
                 or (self._judge_cancel is not None and self._judge_cancel.is_set())
             )
 
+        def _budget_capped(reason: str) -> tuple[dict[str, Any], Any]:
+            return (
+                {
+                    "status": "budget_capped",
+                    "score": None,
+                    "coverage": 0.0,
+                    "fit_seconds": None,
+                    "seconds": 0.0,
+                    "errors": [reason],
+                    "stderr": "",
+                    "cells": [],
+                },
+                None,
+            )
+
         def one(index: int) -> tuple[dict[str, Any], Any]:
             if budget_event is not None and budget_event.is_set() and not _parent_cancelled():
-                return (
-                    {
-                        "status": "budget_capped",
-                        "score": None,
-                        "coverage": 0.0,
-                        "fit_seconds": None,
-                        "seconds": 0.0,
-                        "errors": ["probe budget expired before task started"],
-                        "stderr": "",
-                        "cells": [],
-                    },
-                    None,
-                )
+                return _budget_capped("probe budget expired before task started")
             program = folder / f"{prefix}-{index}"
             shutil.rmtree(program, ignore_errors=True)
             shutil.copytree(template, program)
@@ -3031,19 +3034,7 @@ class EvolverTools:
                 )
             except Cancelled:
                 if budget_event is not None and budget_event.is_set() and not _parent_cancelled():
-                    return (
-                        {
-                            "status": "budget_capped",
-                            "score": None,
-                            "coverage": 0.0,
-                            "fit_seconds": None,
-                            "seconds": 0.0,
-                            "errors": ["probe budget expired while evaluating task"],
-                            "stderr": "",
-                            "cells": [],
-                        },
-                        None,
-                    )
+                    return _budget_capped("probe budget expired while evaluating task")
                 raise
             if report.get("status") == "ok":
                 fd = _forecast_digest(evaluation)

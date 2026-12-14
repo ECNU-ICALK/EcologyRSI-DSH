@@ -1045,18 +1045,22 @@ def _run_tsfm_batch(
                 out_preds[:, ti, hi] = np.where(np.isfinite(col), col, fallback)
         return out_preds, guard_info
 
+    def _impute_target_windows(ti: int) -> tuple[np.ndarray, np.ndarray]:
+        y_win = windows[:, :, ti]
+        fit_m = float(fit_medians[ti]) if (fit_medians is not None and ti < fit_medians.size) else None
+        win_imp = np.empty((n_items, seq_len), dtype=np.float32)
+        fallback = np.empty(n_items, dtype=np.float64)
+        for i in range(n_items):
+            med_i = _per_window_causal_fallback(y_win[i], fit_m)
+            imp_i = _causal_impute_1d(y_win[i], med_i)
+            win_imp[i] = imp_i.astype(np.float32)
+            fallback[i] = float(imp_i[-1]) if imp_i.size else med_i
+        return win_imp, fallback
+
     if model_id == "timesfm25":
         model = _load_timesfm(device, max_context=seq_len, max_horizon=max_h)
         for ti in range(n_targets):
-            y_win = windows[:, :, ti]
-            fit_m = float(fit_medians[ti]) if (fit_medians is not None and ti < fit_medians.size) else None
-            win_imp = np.empty((n_items, seq_len), dtype=np.float32)
-            fallback = np.empty(n_items, dtype=np.float64)
-            for i in range(n_items):
-                med_i = _per_window_causal_fallback(y_win[i], fit_m)
-                imp_i = _causal_impute_1d(y_win[i], med_i)
-                win_imp[i] = imp_i.astype(np.float32)
-                fallback[i] = float(imp_i[-1]) if imp_i.size else med_i
+            win_imp, fallback = _impute_target_windows(ti)
             items_arr = [win_imp[i] for i in range(n_items)]
 
             def _run_chunk_tfm(chunk_arrs: Sequence[np.ndarray], _bs: int) -> np.ndarray:
@@ -1080,15 +1084,7 @@ def _run_tsfm_batch(
 
         model, ts_cls = _load_tirex2(device)
         for ti in range(n_targets):
-            y_win = windows[:, :, ti]
-            fit_m = float(fit_medians[ti]) if (fit_medians is not None and ti < fit_medians.size) else None
-            win_imp = np.empty((n_items, seq_len), dtype=np.float32)
-            fallback = np.empty(n_items, dtype=np.float64)
-            for i in range(n_items):
-                med_i = _per_window_causal_fallback(y_win[i], fit_m)
-                imp_i = _causal_impute_1d(y_win[i], med_i)
-                win_imp[i] = imp_i.astype(np.float32)
-                fallback[i] = float(imp_i[-1]) if imp_i.size else med_i
+            win_imp, fallback = _impute_target_windows(ti)
             n_past_ext = covariates.shape[2] if (covariates is not None and covariates.ndim == 3) else 0
             n_fut_ext = (
                 future_covariates.shape[2]
@@ -1390,7 +1386,7 @@ def _fit_tabular_estimator(
         # Precompute & cache training-set KV states during fit() for 5-10x faster streaming predict()
         # (falls back cleanly to fit_preprocessors -> CPU if OOM or unsupported by installed tabpfn).
         allow_kv_cache = (not explicit_fit_mode) and x.shape[0] <= 3000
-        used_kv = False
+        kv_cols = 0
         x32 = x.astype(np.float32)
         for col in range(y.shape[1]):
             y32 = y[:, col].astype(np.float32)
@@ -1427,7 +1423,7 @@ def _fit_tabular_estimator(
                     cand_reg.fit(x32, y32)
                     reg = cand_reg
                     if filt.get("fit_mode") == "fit_with_cache":
-                        used_kv = True
+                        kv_cols += 1
                     elif allow_kv_cache and att_kw.get("fit_mode") != "fit_with_cache":
                         allow_kv_cache = False
                     if str(att_kw.get("device") or "") == "cpu" and eff_dev != "cpu":
@@ -1448,7 +1444,7 @@ def _fit_tabular_estimator(
         return {
             "kind": "sk_multi", "models": models, "was_1d": was_1d,
             "dtype": "float32", "backend": f"{backend_prefix}:{used_dev}",
-            "kv_cache": used_kv,
+            "kv_cache": bool(models) and kv_cols == len(models),
         }
 
     def _embargo_val_split(n_rows: int) -> tuple[slice, slice] | None:
@@ -1558,52 +1554,31 @@ def _fit_tabular_estimator(
             models.append(reg)
         return {"kind": "catboost", "models": models, "was_1d": was_1d, "backend": "catboost"}
 
-    if model_id == "tabm":
+    if model_id in ("tabm", "realmlp"):
         try:
-            from pytabkit import TabM_D_Regressor  # type: ignore[import-not-found]
+            import pytabkit  # type: ignore[import-not-found]
 
+            cls_name = "TabM_D_Regressor" if model_id == "tabm" else "RealMLP_TD_Regressor"
+            reg_cls = getattr(pytabkit, cls_name)
             models = []
+            x32 = x.astype(np.float32)
             for col in range(y.shape[1]):
                 kw = _filter_init_kwargs(
-                    TabM_D_Regressor, {"device": device, "verbosity": 0, "random_state": seed + col, **config}
+                    reg_cls, {"device": device, "verbosity": 0, "random_state": seed + col, **config}
                 )
-                reg = TabM_D_Regressor(**kw)
+                reg = reg_cls(**kw)
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    reg.fit(x.astype(np.float32), y[:, col].astype(np.float32))
+                    reg.fit(x32, y[:, col].astype(np.float32))
                 models.append(reg)
             return {
                 "kind": "sk_multi", "models": models, "was_1d": was_1d,
-                "dtype": "float32", "backend": f"pytabkit_tabm:{device}",
+                "dtype": "float32", "backend": f"pytabkit_{model_id}:{device}",
             }
         except Exception:
-            entry = _fit_pytorch_tabm(x, y[:, 0] if was_1d else y, device=device, seed=seed, config=config)
-            entry["backend"] = f"pytorch_tabm:{device}"
-            return entry
-
-    if model_id == "realmlp":
-        try:
-            from pytabkit import RealMLP_TD_Regressor  # type: ignore[import-not-found]
-
-            models = []
-            for col in range(y.shape[1]):
-                kw = _filter_init_kwargs(
-                    RealMLP_TD_Regressor, {"device": device, "verbosity": 0, "random_state": seed + col, **config}
-                )
-                reg = RealMLP_TD_Regressor(**kw)
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    reg.fit(x.astype(np.float32), y[:, col].astype(np.float32))
-                models.append(reg)
-            return {
-                "kind": "sk_multi", "models": models, "was_1d": was_1d,
-                "dtype": "float32", "backend": f"pytabkit_realmlp:{device}",
-            }
-        except Exception:
-            entry = _fit_pytorch_tabm(
-                x, y[:, 0] if was_1d else y, device=device, seed=seed, config={"k_ensemble": 1, **config}
-            )
-            entry["backend"] = f"pytorch_realmlp:{device}"
+            fb_cfg = config if model_id == "tabm" else {"k_ensemble": 1, **config}
+            entry = _fit_pytorch_tabm(x, y[:, 0] if was_1d else y, device=device, seed=seed, config=fb_cfg)
+            entry["backend"] = f"pytorch_{model_id}:{device}"
             return entry
 
     raise ValueError(f"unsupported tabular model_id {model_id!r}")

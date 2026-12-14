@@ -237,7 +237,7 @@ class PlateauOptimizationsTests(unittest.TestCase):
                 self.assertTrue(evo._fast_track(2, [{"template_only": True}], view_high_keep))
                 self.assertFalse(evo._fast_track(4, [{"template_only": True}], view_high_keep))
 
-                # Pre-populate StartCache for incumbent's template and verify _incumbent_local_evals seeds smoke cache.
+                # Pre-populate StartCache for incumbent's template and verify _incumbent_fold_evals seeds smoke cache.
                 stg = bench.stage(LOCAL_STAGE)
                 ev = Evaluation(Genome("naive", {}), stg, stg.baseline.copy(), np.zeros(len(stg.cells), dtype=int))
                 prog_dig = submission_digest_of(inc.root / "template")
@@ -249,7 +249,7 @@ class PlateauOptimizationsTests(unittest.TestCase):
                 }
                 evo._start_cache.get_or_judge(bench, prog_dig, cfg.limits, lambda: (rep, ev))
 
-                local_map = evo._incumbent_local_evals(inc)
+                local_map, _pre_map = evo._incumbent_fold_evals(inc)
                 self.assertIn(bench.task.id, local_map)
                 shared_key = smoke_cache_key(
                     LOCAL_STAGE, template_digest(inc.root / "template"), (bench.digest,), cfg.limits

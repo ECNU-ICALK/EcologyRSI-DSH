@@ -1374,6 +1374,382 @@ class V14LiveAuditFollowupFixesTests(unittest.TestCase):
         ok_weak, _ = _auto_fast_track_status({"incumbent": "inc1", "rounds": [_round(2, 12, 16, 0.12, -0.002)]})
         self.assertFalse(ok_weak)
 
+    def test_sse_keepalive_and_empty_delta_pings_do_not_prevent_idle_timeout(self) -> None:
+        import contextlib
+        import http.client
+        import http.server
+        import threading
+        import time
+
+        from ecogym.episodes.gateway import Gateway
+
+        stop_evt = threading.Event()
+
+        class _KeepaliveOnlyHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:
+                return None
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                if length:
+                    self.rfile.read(length)
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                # Emit one real token, then stall while emitting only SSE keepalive comments & empty deltas.
+                first = b'data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n'
+                with contextlib.suppress(OSError):
+                    self.wfile.write(first)
+                    self.wfile.flush()
+                while not stop_evt.is_set():
+                    time.sleep(0.05)
+                    try:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.write(b'data: {"choices":[{"index":0,"delta":{}}]}\n\n')
+                        self.wfile.flush()
+                    except OSError:
+                        break
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _KeepaliveOnlyHandler)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.addCleanup(stop_evt.set)
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gw = Gateway(
+                key="k",
+                token="tok",
+                log_path=Path(tmp) / "llm.jsonl",
+                upstream=f"http://127.0.0.1:{upstream.server_address[1]}",
+                upstream_timeout=5.0,
+                stream_timeout=0.35,
+                call_timeout=5.0,
+                stream_call_timeout=10.0,
+            ).start()
+            self.addCleanup(gw.close)
+            t0 = time.monotonic()
+            conn = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=5)
+            try:
+                conn.request(
+                    "POST",
+                    "/deepseek/v1/chat/completions",
+                    body=json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True}),
+                    headers={"Authorization": "Bearer tok", "Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                with contextlib.suppress(http.client.IncompleteRead, OSError):
+                    resp.read()
+            finally:
+                conn.close()
+                stop_evt.set()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 2.5, "keepalive-only SSE stream must abort at stream_timeout, not hang")
+            self.assertEqual(gw.failed, 1)
+            self.assertIn("idle timeout", gw.last_failure or "")
+
+    def test_reused_keepalive_write_timeout_retries_once_on_fresh_socket(self) -> None:
+        import http.client
+        import http.server
+        import threading
+
+        from ecogym.episodes.gateway import Gateway
+
+        class _OkHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:
+                return None
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                if length:
+                    self.rfile.read(length)
+                payload = json.dumps({
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gw = Gateway(
+                key="k",
+                token="tok",
+                log_path=Path(tmp) / "llm.jsonl",
+                upstream=f"http://127.0.0.1:{upstream.server_address[1]}",
+            ).start()
+            self.addCleanup(gw.close)
+
+            # Inject a half-open pooled connection whose write (request) raises TimeoutError.
+            class _DeadWriteConn:
+                sock = None
+
+                def request(self, *args, **kwargs):
+                    raise TimeoutError("The write operation timed out")
+
+                def close(self) -> None:
+                    pass
+
+            pool_key = ("http", "127.0.0.1", upstream.server_address[1], "")
+            gw._pool.release(pool_key, _DeadWriteConn())  # type: ignore[arg-type]
+
+            conn = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=5)
+            try:
+                conn.request(
+                    "POST",
+                    "/deepseek/v1/chat/completions",
+                    body=json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}),
+                    headers={"Authorization": "Bearer tok", "Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(body["choices"][0]["message"]["content"], "ok")
+            self.assertEqual(gw.answered, 1)
+            self.assertEqual(gw.failed, 0)
+
+    def test_tool_loop_breaker_paginated_reads_allowed_but_identical_reads_caught(self) -> None:
+        from ecogym.episodes.gateway import _ToolLoopBreaker
+
+        def _read(offset: int) -> dict:
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {
+                                "name": "read",
+                                "arguments": json.dumps(
+                                    {"file_path": "/workspace/data/notes.md", "offset": offset, "limit": 100}
+                                ),
+                            },
+                        }
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+
+        breaker = _ToolLoopBreaker(repeat_threshold=10, noop_threshold=6)
+        for page in range(15):
+            self.assertIsNone(breaker.observe(_read(page * 100 + 1)))
+
+        hit = None
+        for _ in range(10):
+            hit = breaker.observe(_read(1))
+        self.assertIsNotNone(hit)
+
+    def test_unbatched_tabular_ast_guardrail_precision_and_recall_edge_cases(self) -> None:
+        from ecogym.episodes.tools import find_unbatched_tabular_predict_in_files
+
+        # FP guard 1: clean batched TabPFN wrapper outside loop + sklearn ridge helper inside nested loop
+        clean_coexist = (
+            "import numpy as np\n"
+            "import ecogym_models\n"
+            "class _TabPFNWrap:\n"
+            "    def predict(self, X): return ecogym_models.predict_tabular(self.h, X)\n"
+            "class Predictor:\n"
+            "    def _ridge_fallback(self, model, x): return model.predict(x)\n"
+            "    def forecast(self, history):\n"
+            "        tp = self.tab_wrap.predict(np.zeros((4, 8)))\n"
+            "        out = {}\n"
+            "        for ti, t in enumerate(self.targets):\n"
+            "            out[t] = [\n"
+            "                0.5 * tp[ti] + 0.5 * self._ridge_fallback(self.ridge[t][h], self._x(t, h))\n"
+            "                for h in self.horizons\n"
+            "            ]\n"
+            "        return out\n"
+        )
+        self.assertEqual(find_unbatched_tabular_predict_in_files({"predictor.py": clean_coexist}), [])
+
+        # FP guard 2: 1-level horizon loop with batched (n_targets, F) + unrelated scaler.reshape(1, -1)
+        clean_horizon = (
+            "import numpy as np\n"
+            "import ecogym_models\n"
+            "class Predictor:\n"
+            "    def forecast(self, history):\n"
+            "        out = {t: [] for t in self.targets}\n"
+            "        for h in self.horizons:\n"
+            "            x0 = self.scaler.transform(self._meta(h).reshape(1, -1))\n"
+            "            X_batch = np.vstack([self._feat(t, h, x0) for t in self.targets])\n"
+            "            preds = ecogym_models.predict_tabular(self.handles[h], X_batch)\n"
+            "            for i, t in enumerate(self.targets): out[t].append(float(preds[i]))\n"
+            "        return out\n"
+        )
+        self.assertEqual(find_unbatched_tabular_predict_in_files({"predictor.py": clean_horizon}), [])
+
+        # FN fix 1: nested dict/list comprehension calling predict_tabular per (t, h)
+        bad_comp = (
+            "import numpy as np\n"
+            "import ecogym_models\n"
+            "class Predictor:\n"
+            "    def forecast(self, history):\n"
+            "        return {\n"
+            "            t: [float(ecogym_models.predict_tabular(self.handles[h], np.array([self._feat(t, h)]))[0])\n"
+            "                for h in self.horizons]\n"
+            "            for t in self.targets\n"
+            "        }\n"
+        )
+        self.assertEqual(
+            find_unbatched_tabular_predict_in_files({"predictor.py": bad_comp}),
+            [("predictor.py", "forecast")],
+        )
+
+        # FN fix 2: 2-hop wrapper chain `_outer -> _mid -> _Wrap.predict -> predict_tabular`
+        bad_2hop = (
+            "import ecogym_models\n"
+            "class _Wrap:\n"
+            "    def predict(self, X): return ecogym_models.predict_tabular(self.h, X)\n"
+            "class Predictor:\n"
+            "    def _mid(self, w, X): return w.predict(X)\n"
+            "    def _outer(self, w, X): return self._mid(w, X)\n"
+            "    def forecast(self, history):\n"
+            "        out = {}\n"
+            "        for t in self.targets:\n"
+            "            out[t] = [float(self._outer(self.w[h], self._x(t, h))[0]) for h in self.horizons]\n"
+            "        return out\n"
+        )
+        self.assertEqual(
+            find_unbatched_tabular_predict_in_files({"predictor.py": bad_2hop}),
+            [("predictor.py", "forecast")],
+        )
+
+    def test_inline_ipc_validation_wire_cap_and_handle_judge_call_error_envelope(self) -> None:
+        import importlib.util
+
+        from ecogym.episodes.models.artifacts import ArtifactStore
+        from ecogym.episodes.models.broker import ModelBroker, _decode_inline_arrays
+        from ecogym.episodes.models.cache import ModelCache
+        from ecogym.episodes.models.client_shim import JUDGE_IPC_DIR_ENV, JUDGE_RPC_ENV, install_judge_shim
+
+        for bad_dtype in ("complex128", "complex64", "object", "not_a_dtype"):
+            with self.assertRaises(ValueError):
+                _decode_inline_arrays({"X_test": {"data": [1], "shape": [1], "dtype": bad_dtype}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            broker = ModelBroker(
+                device="cpu",
+                cache=ModelCache(root / "cache"),
+                artifacts=ArtifactStore(root / "arts"),
+                python_executable=sys.executable,
+            )
+            try:
+                # Malformed arrays_inline must return an error envelope (never raise uncaught out of handle_judge_call).
+                resp = broker.handle_judge_call(
+                    "predict_tabular",
+                    {"handle": "h1", "arrays_inline": {"X_test": {"data": [1], "shape": [1], "dtype": "complex128"}}},
+                    session_id="s1",
+                    ipc_dir=root / "ipc",
+                    stage="model_selection",
+                    columns=("t0",),
+                    fit_time=np.arange(4, dtype=np.int64),
+                    fit_values=np.zeros((4, 1)),
+                    stage_time=np.arange(4, 6, dtype=np.int64),
+                    stage_values=np.zeros((2, 1)),
+                    step="1h",
+                    spec={"targets": ["t0"], "horizons": [1]},
+                    position=0,
+                )
+                self.assertFalse(resp["ok"])
+                self.assertIn("unsupported inline array dtype", str(resp["error"]))
+            finally:
+                broker.close()
+
+            # Oversized metadata + small array falls back to .npz so wire JSON stays strictly < 2048 B.
+            shim_path = install_judge_shim(root)
+            seen: list[dict] = []
+
+            class _FakeRpc(types.ModuleType):
+                def call(self, method, payload):
+                    seen.append(payload)
+                    self.wire_len = len(json.dumps(payload, allow_nan=False).encode("utf-8"))
+                    return {"ok": True, "result": {"handle": "h_big"}}
+
+            spec = importlib.util.spec_from_file_location("_test_wire_cap_shim", shim_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            fake_rpc = _FakeRpc("_ecogym_judge_rpc")
+            env = {JUDGE_RPC_ENV: "1", JUDGE_IPC_DIR_ENV: str(root / "ipc_wire")}
+            big_cfg = {f"param_{i}": "v" * 40 for i in range(32)}
+            with patch.dict(sys.modules, {"_ecogym_judge_rpc": fake_rpc}), patch.dict(os.environ, env, clear=False):
+                h = mod.fit_tabular("builtin_ridge_mlp", np.ones((4, 4)), np.ones((4,)), config=big_cfg)
+            self.assertEqual(h, "h_big")
+            self.assertIn("ipc_file", seen[0])
+            self.assertNotIn("arrays_inline", seen[0])
+            self.assertLess(fake_rpc.wire_len, 2048)
+
+            # Exercise empty (0, 4), 0-d scalar, float32+NaN, int64, and bool inline round-trips.
+            for arr in (
+                np.zeros((0, 4), dtype=np.float64),
+                np.array(3.25, dtype=np.float64),
+                np.array([[1.5, np.nan]], dtype=np.float32),
+                np.array([[1, 2, 3]], dtype=np.int64),
+                np.array([[True, False]], dtype=np.bool_),
+            ):
+                enc = mod._try_encode_inline_arrays({"x": arr})
+                self.assertIsNotNone(enc)
+                dec = _decode_inline_arrays(enc)["x"]
+                self.assertEqual(dec.shape, arr.shape)
+                self.assertEqual(dec.dtype, arr.dtype)
+                self.assertTrue(np.array_equal(dec, arr, equal_nan=True))
+
+    def test_tabpfn_kv_cache_flag_false_on_partial_column_fallback(self) -> None:
+        from ecogym.episodes.models import worker_main
+
+        class _MV:
+            V2 = "v2"
+
+        class _PartialKVTabPFN:
+            fit_calls = 0
+
+            def __init__(self, device="cpu", random_state=0, ignore_pretraining_limits=False, fit_mode=None):
+                self.fit_mode = fit_mode
+
+            @classmethod
+            def create_default_for_version(cls, version, **kwargs):
+                return cls(**kwargs)
+
+            def fit(self, X, y):
+                type(self).fit_calls += 1
+                # Col 0 succeeds with fit_with_cache; col 1 OOMs with fit_with_cache and falls back.
+                if type(self).fit_calls == 2 and self.fit_mode == "fit_with_cache":
+                    raise RuntimeError("OOM on second target")
+                return self
+
+            def predict(self, X):
+                return np.zeros(X.shape[0], dtype=np.float32)
+
+        fake_mod = types.ModuleType("tabpfn")
+        fake_mod.TabPFNRegressor = _PartialKVTabPFN  # type: ignore[attr-defined]
+        fake_const = types.ModuleType("tabpfn.constants")
+        fake_const.ModelVersion = _MV  # type: ignore[attr-defined]
+
+        x = np.ones((12, 3), dtype=np.float64)
+        y = np.ones((12, 2), dtype=np.float64)
+        with patch.dict(sys.modules, {"tabpfn": fake_mod, "tabpfn.constants": fake_const}):
+            entry = worker_main._fit_tabular_estimator("tabpfn_v2", x, y, device="cuda", config={}, seed=0)
+        self.assertEqual(entry["backend"], "tabpfn_v2:cuda")
+        self.assertFalse(entry["kv_cache"])
+
 
 if __name__ == "__main__":
     unittest.main()

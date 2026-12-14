@@ -293,9 +293,16 @@ def _decode_inline_arrays(raw_map: Any) -> dict[str, np.ndarray]:
     for name, item in raw_map.items():
         if not isinstance(item, Mapping) or "data" not in item:
             raise ValueError(f"invalid inline array entry for {name!r}")
-        dt = np.dtype(str(item.get("dtype") or "float64"))
-        if dt.kind == "O" or dt.hasobject or not (
-            np.issubdtype(dt, np.number) or dt == np.bool_
+        raw_dt = str(item.get("dtype") or "float64")
+        try:
+            dt = np.dtype(raw_dt)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"unsupported inline array dtype {raw_dt!r} for {name!r}") from exc
+        if (
+            dt.kind == "O"
+            or dt.hasobject
+            or np.issubdtype(dt, np.complexfloating)
+            or not (np.issubdtype(dt, np.number) or dt == np.bool_)
         ):
             raise ValueError(f"unsupported inline array dtype {dt} for {name!r}")
         arr = np.asarray(item["data"], dtype=dt)
@@ -306,6 +313,24 @@ def _decode_inline_arrays(raw_map: Any) -> dict[str, np.ndarray]:
             arr = arr.reshape(tuple(int(d) for d in shape))
         out[str(name)] = arr
     return out
+
+
+def _extract_tabular_batch_requests(
+    payload: Mapping[str, Any],
+    arrays: Mapping[str, np.ndarray],
+) -> list[tuple[str, np.ndarray]]:
+    """Parse ``predict_tabular_batch`` ``handles`` + ``X_0..X_{k-1}`` arrays."""
+
+    raw_handles = payload.get("handles")
+    if not isinstance(raw_handles, list):
+        raise ValueError("predict_tabular_batch payload requires a 'handles' list")
+    reqs: list[tuple[str, np.ndarray]] = []
+    for idx, raw_h in enumerate(raw_handles):
+        key = f"X_{idx}"
+        if key not in arrays:
+            raise ValueError(f"predict_tabular_batch missing input array {key!r}")
+        reqs.append((str(raw_h), arrays[key]))
+    return reqs
 
 
 def _json_safe_inline_value(arr: np.ndarray) -> tuple[bool, Any]:
@@ -2163,17 +2188,6 @@ class ModelBroker:
         """Handle one reverse-RPC ``tool_call`` from a sandboxed predictor inside ``judge.py``."""
 
         ipc_path = Path(ipc_dir)
-        req_arrays: dict[str, np.ndarray] = {}
-        req_ipc_file = payload.get("ipc_file")
-        if req_ipc_file:
-            ipc_path.mkdir(parents=True, exist_ok=True)
-            src = _safe_ipc_file(ipc_path, str(req_ipc_file))
-            req_arrays = _load_npz_safe(src)
-            with contextlib.suppress(OSError):
-                src.unlink()
-        elif "arrays_inline" in payload and payload.get("arrays_inline") is not None:
-            req_arrays = _decode_inline_arrays(payload["arrays_inline"])
-
         eff_device = context.config.model_device if context is not None else None
         eff_cache = (
             context.cache
@@ -2192,6 +2206,17 @@ class ModelBroker:
                 raise PermissionError(f"model tool {model_id!r} is not enabled in this run configuration")
 
         try:
+            req_arrays: dict[str, np.ndarray] = {}
+            req_ipc_file = payload.get("ipc_file")
+            if req_ipc_file:
+                ipc_path.mkdir(parents=True, exist_ok=True)
+                src = _safe_ipc_file(ipc_path, str(req_ipc_file))
+                req_arrays = _load_npz_safe(src)
+                with contextlib.suppress(OSError):
+                    src.unlink()
+            elif "arrays_inline" in payload and payload.get("arrays_inline") is not None:
+                req_arrays = _decode_inline_arrays(payload["arrays_inline"])
+
             if method == "list_available":
                 return {
                     "ok": True,
@@ -2311,15 +2336,7 @@ class ModelBroker:
                 }
 
             if method == "predict_tabular_batch":
-                raw_handles = payload.get("handles")
-                if not isinstance(raw_handles, list):
-                    raise ValueError("predict_tabular_batch payload requires a 'handles' list")
-                reqs: list[tuple[str, np.ndarray]] = []
-                for idx, raw_h in enumerate(raw_handles):
-                    key = f"X_{idx}"
-                    if key not in req_arrays:
-                        raise ValueError(f"predict_tabular_batch missing input array {key!r}")
-                    reqs.append((str(raw_h), req_arrays[key]))
+                reqs = _extract_tabular_batch_requests(payload, req_arrays)
                 preds, hit = self.predict_tabular_batch(
                     reqs,
                     session_id=session_id,
@@ -2635,15 +2652,7 @@ class ModelBroker:
                 }
 
             if method == "predict_tabular_batch":
-                raw_handles = payload.get("handles")
-                if not isinstance(raw_handles, list):
-                    raise ValueError("predict_tabular_batch payload requires a 'handles' list")
-                reqs: list[tuple[str, np.ndarray]] = []
-                for idx, raw_h in enumerate(raw_handles):
-                    key = f"X_{idx}"
-                    if key not in arrays:
-                        raise ValueError(f"predict_tabular_batch missing input array {key!r}")
-                    reqs.append((str(raw_h), arrays[key]))
+                reqs = _extract_tabular_batch_requests(payload, arrays)
                 preds, hit = self.predict_tabular_batch(
                     reqs,
                     session_id=sess.session_id,

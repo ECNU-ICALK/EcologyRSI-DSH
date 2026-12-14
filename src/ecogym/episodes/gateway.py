@@ -347,6 +347,98 @@ class _StreamAbortedError(OSError):
     """Raised when the gateway cuts a degenerate or runaway upstream stream early."""
 
 
+class _SseProgressTracker:
+    """Distinguishes substantive SSE payload bytes from keepalive comments and empty delta pings.
+
+    Prevents hung upstream proxies that emit ``: keepalive`` comments or empty ``delta: {}`` heartbeats
+    from resetting ``stream_timeout`` and hanging a session until ``STREAM_CALL_TIMEOUT`` (1200s).
+    """
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._pending_data_counted = 0
+
+    @staticmethod
+    def _data_line_is_substantive(payload: str) -> bool:
+        if not payload:
+            return False
+        if payload == "[DONE]":
+            return True
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            return True  # non-JSON data payload (e.g. plain SSE text) counts as progress
+        if not isinstance(event, dict):
+            return True
+        if event.get("error"):
+            return True
+        if event.get("type") == "ping":
+            return False
+        choices = event.get("choices")
+        if isinstance(choices, list):
+            if event.get("usage"):
+                return True
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    continue
+                if choice.get("finish_reason"):
+                    return True
+                delta = choice.get("delta")
+                if isinstance(delta, dict):
+                    for key in ("content", *REASONING_FIELDS):
+                        val = delta.get(key)
+                        if isinstance(val, str) and val:
+                            return True
+                    if delta.get("tool_calls") or delta.get("function_call"):
+                        return True
+                msg = choice.get("message")
+                if isinstance(msg, dict) and (msg.get("content") or msg.get("tool_calls")):
+                    return True
+            return False
+        # Anthropic / Responses / other structured SSE events
+        for key in ("delta", "content_block", "message", "response", "item", "output", "usage"):
+            val = event.get(key)
+            if val:
+                return True
+        return bool(event.get("type") not in (None, "", "ping", "keepalive"))
+
+    def feed(self, chunk: bytes) -> int:
+        """Return count of substantive payload bytes added by ``chunk`` (0 for pure keepalive/empty pings)."""
+
+        text = chunk.decode("utf-8", "replace")
+        self._buf += text
+        added = 0
+        if "\n" in self._buf:
+            lines = self._buf.split("\n")
+            self._buf = lines.pop()
+            for idx, line in enumerate(lines):
+                stripped = line.strip()
+                if not stripped or stripped.startswith(":"):
+                    if idx == 0:
+                        self._pending_data_counted = 0
+                    continue
+                if stripped.startswith("data:"):
+                    payload = stripped[5:].strip()
+                    if self._data_line_is_substantive(payload):
+                        line_len = len(line.encode("utf-8", "replace")) + 1
+                        if idx == 0 and self._pending_data_counted:
+                            added += max(0, line_len - self._pending_data_counted)
+                        else:
+                            added += line_len
+                elif not stripped.startswith(("event:", "id:", "retry:")):
+                    added += len(line.encode("utf-8", "replace")) + 1
+                if idx == 0:
+                    self._pending_data_counted = 0
+        # Large multi-packet `data:` line in progress (>256B cannot be a keepalive ping)
+        rem_stripped = self._buf.lstrip()
+        if rem_stripped.startswith("data:") and len(self._buf) >= 256:
+            rem_bytes = len(self._buf.encode("utf-8", "replace"))
+            if rem_bytes > self._pending_data_counted:
+                added += rem_bytes - self._pending_data_counted
+                self._pending_data_counted = rem_bytes
+        return added
+
+
 class _RepetitionBreaker:
     """Detects degenerate repeating token loops (e.g. ``carecarecare...``) on SSE streams in O(1) memory."""
 
@@ -491,10 +583,12 @@ class _ToolLoopBreaker:
             except ValueError:
                 pass
         stripped = cmd_text.strip()
-        is_noop = short_name in _SHELL_TOOL_NAMES and bool(_NOOP_BASH_RE.match(stripped))
-        if not is_noop and ("\n" in stripped or len(stripped) > 160):
-            # Preserve the full body fingerprint for multi-line / long commands (e.g. Python EDA or
-            # backtest heredocs that share identical `import ...` headers across distinct experiments).
+        is_shell = short_name in _SHELL_TOOL_NAMES
+        is_noop = is_shell and bool(_NOOP_BASH_RE.match(stripped))
+        if not is_noop and (not is_shell or "\n" in stripped or len(stripped) > 160):
+            # Preserve exact normalized arguments for non-shell tools (e.g. paginated `read` with
+            # advancing offset/limit or distinct file paths) and multi-line / long shell scripts
+            # (e.g. Python EDA heredocs sharing identical import headers).
             norm_full = _WS_RUN_RE.sub(" ", stripped)
             body_hash = hashlib.sha256(norm_full.encode("utf-8", "replace")).hexdigest()[:12]
             return f"{short_name}:{norm_full[:120]}#{body_hash}", False, is_progress
@@ -1922,6 +2016,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 for attempt in range(2):
                     if not gateway._attach(ident, connection):  # the session ended before this call went upstream
                         raise ConnectionAbortedError("the session ended before the call went upstream")
+                    request_sent = False
                     try:
                         if not reused:
                             connection.connect()  # TCP, proxy tunnel and TLS handshake, within connect_timeout
@@ -1931,8 +2026,18 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                             entry["connect_seconds"] = 0.0
                         entry["reused_connection"] = reused
                         if connection.sock is not None:
-                            connection.sock.settimeout(gateway.upstream_timeout)
+                            # Use connect_timeout for writing on reused keep-alive sockets so half-open NAT/SSL
+                            # connections fail fast instead of hanging 180s on write().
+                            write_timeout = (
+                                min(gateway.connect_timeout, gateway.upstream_timeout)
+                                if reused
+                                else gateway.upstream_timeout
+                            )
+                            connection.sock.settimeout(write_timeout)
                         connection.request(method, path, body=body or None, headers=headers)
+                        request_sent = True
+                        if connection.sock is not None:
+                            connection.sock.settimeout(gateway.upstream_timeout)
                         response = connection.getresponse()
                         break
                     except socket.gaierror:
@@ -1945,9 +2050,17 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                             entry["dns_retried"] = True
                             continue
                         raise
-                    except _STALE_CONN_ERRORS:
-                        # Keep-alive socket closed while idle: retry transparently once on a fresh connection.
-                        if reused and attempt == 0 and not gateway._closed:
+                    except (*_STALE_CONN_ERRORS, TimeoutError) as exc:
+                        # Keep-alive socket closed or half-open while idle: retry transparently once on a fresh
+                        # connection (for TimeoutError, ONLY when the request write itself timed out on a reused
+                        # socket before the server received it; never retry a getresponse() read timeout).
+                        can_retry = (
+                            reused
+                            and attempt == 0
+                            and not gateway._closed
+                            and (not isinstance(exc, TimeoutError) or not request_sent)
+                        )
+                        if can_retry:
                             with contextlib.suppress(Exception):
                                 connection.close()
                             connection = gateway.connection(upstream)
@@ -1986,11 +2099,15 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 writing_downstream = False
                 is_active_sse = response.status == 200 and "event-stream" in content_type.lower()
                 breaker = _RepetitionBreaker() if "event-stream" in content_type.lower() else None
+                sse_progress = _SseProgressTracker() if is_active_sse else None
                 keepalive_interval = max(
                     0.01,
                     float(getattr(gateway, "sse_keepalive_interval", SSE_KEEPALIVE_INTERVAL) or SSE_KEEPALIVE_INTERVAL),
                 )
                 stream_bytes = 0
+                recent_window: collections.deque[tuple[float, int]] = collections.deque()
+                recent_bytes = 0
+                trickle_window_seconds = 60.0
                 while True:
                     now_mono = time.monotonic()
                     now_awake = clock.now()
@@ -2103,15 +2220,25 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                             raise _StreamAbortedError("the session has ended")
                         break
                     now_mono = time.monotonic()
-                    if stream_bytes == 0:
-                        first_chunk_at = now_mono
-                        entry["first_byte_seconds"] = round(now_mono - upstream_started, 3)
-                        if active_sock is not None:
-                            with contextlib.suppress(OSError, ValueError):
-                                if active_sock.fileno() >= 0:
-                                    active_sock.settimeout(gateway.stream_timeout)
-                    stream_bytes += len(chunk)
-                    last_chunk_at = now_mono
+                    added_bytes = sse_progress.feed(chunk) if sse_progress is not None else len(chunk)
+                    if added_bytes > 0:
+                        if stream_bytes == 0:
+                            first_chunk_at = now_mono
+                            entry["first_byte_seconds"] = round(now_mono - upstream_started, 3)
+                            if active_sock is not None:
+                                with contextlib.suppress(OSError, ValueError):
+                                    if active_sock.fileno() >= 0:
+                                        active_sock.settimeout(gateway.stream_timeout)
+                        stream_bytes += added_bytes
+                        last_chunk_at = now_mono
+                        if is_active_sse:
+                            recent_window.append((now_mono, added_bytes))
+                            recent_bytes += added_bytes
+                    if is_active_sse:
+                        cutoff = now_mono - trickle_window_seconds
+                        while recent_window and recent_window[0][0] < cutoff:
+                            _ts, old_b = recent_window.popleft()
+                            recent_bytes -= old_b
                     if len(captured) < CAPTURE_LIMIT:
                         captured.extend(chunk[: CAPTURE_LIMIT - len(captured)])
                     if breaker is not None:
@@ -2151,6 +2278,11 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         raise _StreamAbortedError(
                             f"single streaming LLM call exceeded {gateway.stream_call_timeout:.0f}s"
                         )
+                    if is_active_sse:
+                        idle_check_origin = last_chunk_at if last_chunk_at is not None else headers_at
+                        idle_check_budget = gateway.stream_timeout if stream_bytes > 0 else gateway.upstream_timeout
+                        if (now_mono - idle_check_origin) >= idle_check_budget:
+                            raise TimeoutError(f"upstream stream idle timeout after {idle_check_budget:.0f}s")
                     if gateway.call_timeout > 0 and elapsed > gateway.call_timeout:
                         if not is_active_sse:
                             raise _StreamAbortedError(f"single LLM call exceeded {gateway.call_timeout:.0f}s")
@@ -2158,6 +2290,14 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         if stream_elapsed >= 10.0 and (stream_bytes / stream_elapsed) < MIN_STREAM_BYTES_PER_SEC:
                             raise _StreamAbortedError(
                                 f"slow trickle stream ({stream_bytes}B in {stream_elapsed:.0f}s "
+                                f"< {MIN_STREAM_BYTES_PER_SEC:g}B/s)"
+                            )
+                        if (
+                            stream_elapsed >= trickle_window_seconds
+                            and (recent_bytes / trickle_window_seconds) < MIN_STREAM_BYTES_PER_SEC
+                        ):
+                            raise _StreamAbortedError(
+                                f"slow trickle stream ({recent_bytes}B in last {trickle_window_seconds:.0f}s "
                                 f"< {MIN_STREAM_BYTES_PER_SEC:g}B/s)"
                             )
                     writing_downstream = True

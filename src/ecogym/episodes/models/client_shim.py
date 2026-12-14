@@ -47,8 +47,9 @@ BROKER_URL_ENV = {BROKER_URL_ENV!r}
 BROKER_TOKEN_ENV = {BROKER_TOKEN_ENV!r}
 BROKER_AUTH_FILE_ENV = {BROKER_AUTH_FILE_ENV!r}
 IPC_DIRNAME = {IPC_DIRNAME!r}
-_INLINE_REQ_MAX_BYTES = 1024  # cap raw nbytes and JSON wire size so control pipe stays < 2 KB
+_INLINE_REQ_MAX_BYTES = 1024  # cap raw nbytes and total wire JSON so control pipe stays < 2 KB
 _INLINE_REQ_MAX_JSON_BYTES = 1600
+_INLINE_REQ_MAX_WIRE_BYTES = 1900
 
 
 class ModelToolError(RuntimeError):
@@ -186,9 +187,14 @@ def _call_judge_rpc(
     try:
         if arrays:
             inline_req = _try_encode_inline_arrays(arrays)
+            use_inline = False
             if inline_req is not None:
                 wire_payload["arrays_inline"] = inline_req
-            else:
+                if len(json.dumps(wire_payload, allow_nan=False).encode("utf-8")) <= _INLINE_REQ_MAX_WIRE_BYTES:
+                    use_inline = True
+                else:
+                    wire_payload.pop("arrays_inline", None)
+            if not use_inline:
                 ipc = _ipc_dir()
                 fname = f"req_{{uuid.uuid4().hex[:12]}}.npz"
                 req_path = ipc / fname
