@@ -53,7 +53,7 @@ from typing import Any
 
 from .. import __version__
 from ..evaluation.harness import Bench
-from ..harness import resolve
+from ..harness import EFFORTS, resolve
 from ..kernel import clock
 from ..kernel.canonical import digest
 from ..kernel.ledger import Ledger
@@ -62,9 +62,9 @@ from . import expert
 from .agent import AgentSpec, Cancelled, Session, make_gateway, run_agent
 from .gateway import STALL_COMPENSATION_SHARE, GatewayTimeouts
 from .judge import (
-    JUDGE_PROTOCOL,
     Limits,
     file_digest,
+    judge_protocol_for,
     judge_steady,
     missing,
     reference_scores,
@@ -144,22 +144,58 @@ def _deliberate_strong_template_keep(
     return bool(has_eval or has_notes or spent_meaningful_time)
 
 
-def _episode_prompt(start: dict[str, Any] | None) -> str:
-    """Initial prompt; adds fast-milestone guidance when starting from a naive/weak baseline."""
+def _episode_prompt(start: dict[str, Any] | None, *, model_context: Any | None = None) -> str:
+    """Initial prompt; adds fast-milestone and Mode B GPU/model_tools guidance when applicable."""
 
     weak_start = (
         start is None
         or not start.get("healthy")
         or float((start.get("local") or {}).get("score") or 0.0) < WEAK_START_THRESHOLD
     )
-    if not weak_start:
-        return PROMPT
-    return (
-        PROMPT
-        + " 当前起始模板为朴素/弱基线，请勿把大量时间花在重复探索或自建慢速全量回测上："
-        "在前 1/3 时间内先实现第一版干净有效模型并直接用 evaluate_local（walk_forward/1 已含更早拟合折前滚校验）确认，"
-        "通过后立刻 submit 锁定保底里程碑，再基于该里程碑逐步迭代。"
-    )
+    text = PROMPT
+    if weak_start:
+        text += (
+            " 当前起始模板为朴素/弱基线，请勿把大量时间花在重复探索或自建慢速全量回测上："
+            "在前 1/3 时间内先实现第一版干净有效模型并直接用 evaluate_local"
+            "（walk_forward/1 已含更早拟合折前滚校验）确认，"
+            "通过后立刻 submit 锁定保底里程碑，再基于该里程碑逐步迭代。"
+        )
+    if model_context is not None and getattr(model_context, "enabled", False):
+        cfg = getattr(model_context, "config", None)
+        dev = str(getattr(cfg, "model_device", "auto") or "auto")
+        hw_desc = f"设备 {dev}"
+        ready_preview: list[str] = []
+        try:
+            from .models.catalog import ALL_MODEL_TOOLS, probe_capabilities
+
+            caps = probe_capabilities(dev)
+            hw = caps.get("hardware") or {}
+            if hw.get("label"):
+                hw_desc = str(hw["label"])
+            models_meta = caps.get("models") or {}
+            runtime_ready = bool(caps.get("model_runtime_ready", False))
+            for mid in getattr(model_context, "allowed_models", ()) or ():
+                spec = ALL_MODEL_TOOLS.get(mid)
+                if spec is None or not spec.supported:
+                    continue
+                st = str((models_meta.get(mid) or {}).get("status") or "")
+                if st in ("gated", "unsupported", "cuda_only") or (runtime_ready and st == "missing_dep"):
+                    continue
+                ready_preview.append(mid)
+        except Exception:
+            ready_preview = list(getattr(model_context, "allowed_models", ()) or ())[:8]
+        preview_str = "、".join(ready_preview[:8]) + (" 等" if len(ready_preview) > 8 else "")
+        text += (
+            f" 【已启用 Mode B 模型工具 `ecogym_models`（宿主硬件：{hw_desc}）】"
+            f"宿主 ML/GPU Worker 已就绪（可用：{preview_str or '见 ecogym_models.list_available()'}），"
+            "可直接 `import ecogym_models` 调用预训练时序基座/表格 ICL/GBDT/深度模型（详见 TASK.md 底部）；"
+            "建议尽早试跑强基座并与特征工程、残差校准或在线适应结合验证，不要只局限于纯 sklearn/numpy。"
+            "【重要·TSFM 批量预热契约】`forecast_tsfm(..., use_raw_history=True)` 第 1 步会在 GPU 上一次性预热整个阶段"
+            "（耗时约 10–200 秒，宿主自动延长看门狗且不计入 `forecast_seconds`），第 2..N 步命中缓存 `<1ms`；"
+            "严禁编写包含第 1 步在内的平均/单步耗时熔断开关（如 `avg_seconds > 2.5`），"
+            "回退仅使用 `try/except Exception` 或仅统计第 2 步及以后（`calls >= 2`）。"
+        )
+    return text
 
 
 def _provider_starved(session: Session, tools: EpisodeTools, budget: float) -> str | None:
@@ -312,6 +348,38 @@ class EpisodeConfig:
     context: dict[str, Any] = field(default_factory=dict)  # who ran it: evolution run, round, role, candidate
     expert_until: int | None = None  # expert guidance recorded up to this ledger sequence number (None: all)
     local_selection: str = DEFAULT_LOCAL_SELECTION
+    model_tools_enabled: bool = False
+    model_pretrained_enabled: bool = True
+    model_training_enabled: bool = True
+    enabled_models: tuple[str, ...] = ()
+    model_device: str = "auto"
+    model_train_seconds: float = 300.0
+    model_max_trains_per_gen: int = 3
+    reasoning_effort: str | None = None
+
+    def __post_init__(self) -> None:
+        from .models import parse_id_tuple, validate_model_tools_config
+
+        object.__setattr__(self, "model_tools_enabled", bool(self.model_tools_enabled))
+        object.__setattr__(self, "model_pretrained_enabled", bool(self.model_pretrained_enabled))
+        object.__setattr__(self, "model_training_enabled", bool(self.model_training_enabled))
+        object.__setattr__(self, "enabled_models", parse_id_tuple(self.enabled_models))
+        device = str(self.model_device).strip().lower() if self.model_device is not None else ""
+        object.__setattr__(self, "model_device", device)
+        raw_effort = self.reasoning_effort
+        if raw_effort is not None:
+            if not isinstance(raw_effort, str):
+                raise ValueError(f"reasoning_effort must be one of {', '.join(EFFORTS)} or None")
+            cleaned_effort = raw_effort.strip().lower()
+            if not cleaned_effort:
+                object.__setattr__(self, "reasoning_effort", None)
+            elif cleaned_effort not in EFFORTS:
+                raise ValueError(
+                    f"invalid reasoning_effort {raw_effort!r}; must be one of {', '.join(EFFORTS)}"
+                )
+            else:
+                object.__setattr__(self, "reasoning_effort", cleaned_effort)
+        validate_model_tools_config(self)
 
 
 class Events:
@@ -355,7 +423,8 @@ def _final_program(tools: EpisodeTools, root: Path, programs: Path, *,
 
 
 def run_episode(config: EpisodeConfig, ledger_path: Path, *, bench: Bench | None = None,
-                cancel: threading.Event | None = None, start_cache: StartCache | None = None) -> dict[str, Any]:
+                cancel: threading.Event | None = None, start_cache: StartCache | None = None,
+                model_context: Any | None = None) -> dict[str, Any]:
     episode_id = f"ep:{uuid.uuid4().hex[:12]}"
     scratch = scratch_root()
     root = scratch / episode_id.replace(":", "-")
@@ -364,21 +433,83 @@ def run_episode(config: EpisodeConfig, ledger_path: Path, *, bench: Bench | None
         # from this sibling directory, which is outside the sandbox's allowed paths.
         with tempfile.TemporaryDirectory(prefix="episode-programs-", dir=scratch) as saved:
             return _run_episode(config, ledger_path, episode_id, root, Path(saved), bench=bench, cancel=cancel,
-                                start_cache=start_cache)
+                                start_cache=start_cache, model_context=model_context)
     finally:
         if not config.keep:
             shutil.rmtree(root, ignore_errors=True)
 
 
+class _CombinedCancel:
+    """Read-only cancel view triggered if either session teardown or run cancel fires."""
+
+    __slots__ = ("_first", "_second")
+
+    def __init__(self, first: threading.Event, second: threading.Event | None) -> None:
+        self._first = first
+        self._second = second
+
+    def is_set(self) -> bool:
+        return self._first.is_set() or (self._second is not None and self._second.is_set())
+
+
+def _prepare_episode_model_context(
+    config: EpisodeConfig,
+    episode_id: str,
+    base_context: Any | None,
+    http_cancel: Any,
+) -> Any | None:
+    if not config.model_tools_enabled:
+        return None
+    from .models import ModelToolsContext, preflight_model_tools
+
+    if base_context is not None and getattr(base_context, "enabled", False):
+        ep_ctx = ModelToolsContext(
+            config=base_context.config,
+            allowed_models=base_context.allowed_models,
+            broker=base_context.broker,
+            cache=base_context.cache,
+            artifacts=base_context.artifacts,
+            run_id=base_context.run_id or episode_id,
+            generation=base_context.generation,
+            train_budget_remaining=base_context.train_budget_remaining,
+            tool_call_seconds=base_context.tool_call_seconds,
+            warmup_call_seconds=getattr(base_context, "warmup_call_seconds", None),
+            allowed_train_tasks=getattr(base_context, "allowed_train_tasks", ()),
+            forbidden_tasks=getattr(base_context, "forbidden_tasks", ()),
+        )
+        ep_ctx.ensure_broker(start_http=True, cancel=http_cancel)
+        return ep_ctx
+    preflight_model_tools(config)
+    return ModelToolsContext.from_config(
+        config,
+        run_id=episode_id,
+        start_broker=True,
+        start_http=True,
+        cancel=http_cancel,
+    )
+
+
 def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root: Path, programs: Path, *,
                  bench: Bench | None, cancel: threading.Event | None,
-                 start_cache: StartCache | None = None) -> dict[str, Any]:
+                 start_cache: StartCache | None = None,
+                 model_context: Any | None = None) -> dict[str, Any]:
     bench = bench or Bench.open(task_spec(config.task))
     runtime = discover_runtime()
     if runtime.dsh is None or runtime.node_root is None:
         raise FileNotFoundError("dsh not found; install DeepSeek Harness or set ECOGYM_DSH_BIN")
     harness = resolve(config.harness)
-    agent = AgentSpec.of(harness.agent, config.model)
+    harness_root = getattr(harness, "root", None)
+    if not config.model_tools_enabled and isinstance(harness_root, Path) and harness_root.is_dir():
+        from .models import scan_harness_model_tools
+
+        scan = scan_harness_model_tools(harness_root)
+        if scan.get("has_manifest") or scan.get("imports_ecogym_models"):
+            raise ValueError(
+                f"Mode A (model_tools_enabled=False) cannot run harness {config.harness!r} "
+                "because it depends on ecogym_models / template/model_tools.json; "
+                "enable --model-tools or choose a pure-Harness baseline"
+            )
+    agent = AgentSpec.of(harness.agent, config.model, config.reasoning_effort)
     trajectory = ecogym_home() / "trajectories" / root.name
     started = time.time()
     base_budget = config.minutes * 60
@@ -394,168 +525,212 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
         path.mkdir(parents=True, exist_ok=True)
     events = Events(ledger_path, episode_id)
     harness.install(root)
-    start = starting_program(bench, root, runtime, config.limits, programs=programs, cache=start_cache)
-    with Ledger(ledger_path) as ledger:
-        advice = expert.guidance(ledger, bench.task, until=config.expert_until)
-    visible = export_visible(
-        bench, root / "work" / "data", expert=expert.render(advice) if advice else "",
-        start_report=start["report"] if start else None,
+    http_cancel = threading.Event()
+    if cancel is not None and cancel.is_set():
+        http_cancel.set()
+    ep_model_ctx = _prepare_episode_model_context(
+        config, episode_id, model_context, _CombinedCancel(http_cancel, cancel)
     )
-    deadline = clock.now() + base_budget  # the clock starts after starting program & visible data export finish
-    gateway.deadline = deadline
-    (root / "work" / "TASK.md").write_text(task_brief(bench, visible["boundaries"], minutes=config.minutes,
-                                                      tokens=config.tokens, deadline=deadline, limits=config.limits,
-                                                      selection_policy=config.local_selection,
-                                                      start_local=start["local"]["score"] if start else None),
-                                           encoding="utf-8")
-    (root / "work" / "notes").mkdir(exist_ok=True)
-    deadline_fn = getattr(gateway, "effective_deadline", None)
-    tools = EpisodeTools(bench=bench, root=root, runtime=runtime, limits=config.limits, deadline=deadline,
-                         usage=gateway.usage, event=events, start=start, programs=programs,
-                         selection_policy=config.local_selection, start_cache=start_cache,
-                         budget_minutes=config.minutes, deadline_fn=deadline_fn,
-                         grace_seconds=timeouts.wrap_up_grace)
-
-    logged = []
-
-    def started_event(facts: dict[str, Any]) -> None:
-        nonlocal deadline
-        # Refresh deadline right before DSH launches so shims/dsh_version/setup never eat the agent's budget.
-        deadline = clock.now() + base_budget
-        gateway.deadline = deadline
-        tools.deadline = deadline
-        logged.append(True)
-        events("episode_started", {
-            "task_id": bench.task.id, "label": config.label, "bench": bench.identity, "ecogym": __version__,
-            "judge_protocol": JUDGE_PROTOCOL,
-            "harness": {"digest": harness.digest, "name": harness.name, "parent": harness.parent},
-            "model": agent.model, "agent": asdict(agent), "minutes": config.minutes, "tokens": config.tokens,
-            "limits": asdict(config.limits), "timeouts": asdict(timeouts), "context": config.context, "root": str(root),
-            "dsh": facts["dsh"], "sandbox": digest(facts["profile"].replace(str(root), "<episode>")
-                                                   .replace(str(trajectory.resolve()), "<trajectory>")
-                                                   .replace(str(trajectory), "<trajectory>")),
-            "visible_rows": visible["rows"], "boundaries": visible["boundaries"], "expert_entries": len(advice),
-            "expert_until": config.expert_until, "replace_margin": REPLACE_MARGIN,
-            "local_selection": config.local_selection,
-            "start": None if start is None else {"digest": start["digest"], "local": start["local"]},
-        })
-
-    final = None
-    selection_error = None
-    pending_workspace: tuple[str, Path] | None = None
-
-    def close_tools() -> None:
-        nonlocal final, selection_error, pending_workspace
-        tools.close()
-        # Select (including the Auto-Ratchet safety net for any ended session with no accepted submission:
-        # 5 finished sessions in 0.4-0.5 passed locally by +0.03 to +0.24 from the naive template and were
-        # otherwise scored as 0.000) and, for an automatic fallback, snapshot before the archive is written.
-        try:
-            final = _final_program(tools, root, programs, allow_ratchet=True)
-            if tools.final() is None:
-                ws_dir = programs / "timeout-workspace" / "program"
-                ws_dir.mkdir(parents=True, exist_ok=True)
-                try:
-                    ws_digest = snapshot(root / "work" / "submission", ws_dir)
-                except ToolError:
-                    ws_digest = ""
-                if ws_digest and not tools.has_evaluated_digest(ws_digest):
-                    pending_workspace = (ws_digest, ws_dir)
-        except Exception as error:
-            selection_error = error
-
-    session: Session | None = None
-    finished_logged = False
     try:
-        session = run_agent(root=root, prompt=_episode_prompt(start), agent=agent, tools=tools.catalog(),
-                            gateway=gateway, deadline=deadline, trajectory=trajectory, runtime=runtime,
-                            on_start=started_event, cancel=cancel,
-                            follow_up=_follow_up(tools, deadline=deadline, minutes=config.minutes,
-                                                 deadline_fn=deadline_fn),
-                            on_close=close_tools, programs=programs)
-        if selection_error is not None:
-            raise selection_error
-        status = session.status
-        budget = base_budget
-        stalled_note = _provider_starved(session, tools, budget) if status != "infra_failed" else None
-        if stalled_note is not None:
-            status = "infra_failed"  # the provider, not the harness: stalls invalidated this episode
-        if status == "infra_failed":
-            # Do not burn hidden-stage judge CPU slots on provider-stalled episodes that loop.py will discard.
+        model_extra = {"model_context": ep_model_ctx} if ep_model_ctx is not None else {}
+        if ep_model_ctx is not None:
+            from .models import canonical_model_tools_conditions, install_pyshim
+
+            install_pyshim(root)
+            model_tools_cond = canonical_model_tools_conditions(config)
+        else:
+            model_tools_cond = None
+        start = starting_program(bench, root, runtime, config.limits, programs=programs, cache=start_cache,
+                                 **model_extra)
+        with Ledger(ledger_path) as ledger:
+            advice = expert.guidance(ledger, bench.task, until=config.expert_until)
+        visible = export_visible(
+            bench, root / "work" / "data", expert=expert.render(advice) if advice else "",
+            start_report=start["report"] if start else None,
+            **model_extra,
+        )
+        deadline = clock.now() + base_budget  # the clock starts after starting program & visible data export finish
+        gateway.deadline = deadline
+        (root / "work" / "TASK.md").write_text(task_brief(bench, visible["boundaries"], minutes=config.minutes,
+                                                          tokens=config.tokens, deadline=deadline, limits=config.limits,
+                                                          selection_policy=config.local_selection,
+                                                          start_local=start["local"]["score"] if start else None,
+                                                          **model_extra),
+                                               encoding="utf-8")
+        (root / "work" / "notes").mkdir(exist_ok=True)
+        deadline_fn = getattr(gateway, "effective_deadline", None)
+        tools = EpisodeTools(bench=bench, root=root, runtime=runtime, limits=config.limits, deadline=deadline,
+                             usage=gateway.usage, event=events, start=start, programs=programs,
+                             selection_policy=config.local_selection, start_cache=start_cache,
+                             budget_minutes=config.minutes, deadline_fn=deadline_fn,
+                             grace_seconds=timeouts.wrap_up_grace, **model_extra)
+
+        logged = []
+        protocol = judge_protocol_for(config.model_tools_enabled)
+
+        def started_event(facts: dict[str, Any]) -> None:
+            nonlocal deadline
+            # Refresh deadline right before DSH launches so shims/dsh_version/setup never eat the agent's budget.
+            deadline = clock.now() + base_budget
+            gateway.deadline = deadline
+            tools.deadline = deadline
+            logged.append(True)
+            body: dict[str, Any] = {
+                "task_id": bench.task.id, "label": config.label, "bench": bench.identity, "ecogym": __version__,
+                "judge_protocol": protocol,
+                "harness": {"digest": harness.digest, "name": harness.name, "parent": harness.parent},
+                "model": agent.model, "agent": asdict(agent), "minutes": config.minutes, "tokens": config.tokens,
+                "limits": asdict(config.limits), "timeouts": asdict(timeouts), "context": config.context,
+                "root": str(root),
+                "dsh": facts["dsh"], "sandbox": digest(facts["profile"].replace(str(root), "<episode>")
+                                                       .replace(str(trajectory.resolve()), "<trajectory>")
+                                                       .replace(str(trajectory), "<trajectory>")),
+                "visible_rows": visible["rows"], "boundaries": visible["boundaries"], "expert_entries": len(advice),
+                "expert_until": config.expert_until, "replace_margin": REPLACE_MARGIN,
+                "local_selection": config.local_selection,
+                "start": None if start is None else {"digest": start["digest"], "local": start["local"]},
+            }
+            if model_tools_cond is not None:
+                body["model_tools"] = model_tools_cond
+            events("episode_started", body)
+
+        final = None
+        selection_error = None
+        pending_workspace: tuple[str, Path] | None = None
+
+        def close_tools() -> None:
+            nonlocal final, selection_error, pending_workspace
+            http_cancel.set()
+            if ep_model_ctx is not None:
+                with contextlib.suppress(Exception):
+                    ep_model_ctx.release_http_session()
+            tools.close()
+            # Select (including the Auto-Ratchet safety net for any ended session with no accepted submission:
+            # 5 finished sessions in 0.4-0.5 passed locally by +0.03 to +0.24 from the naive template and were
+            # otherwise scored as 0.000) and, for an automatic fallback, snapshot before the archive is written.
+            try:
+                final = _final_program(tools, root, programs, allow_ratchet=True)
+                if tools.final() is None:
+                    ws_dir = programs / "timeout-workspace" / "program"
+                    ws_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        ws_digest = snapshot(root / "work" / "submission", ws_dir)
+                    except ToolError:
+                        ws_digest = ""
+                    if ws_digest and not tools.has_evaluated_digest(ws_digest):
+                        pending_workspace = (ws_digest, ws_dir)
+            except Exception as error:
+                selection_error = error
+
+        session: Session | None = None
+        finished_logged = False
+        try:
+            session = run_agent(root=root, prompt=_episode_prompt(start, model_context=ep_model_ctx), agent=agent,
+                                tools=tools.catalog(),
+                                gateway=gateway, deadline=deadline, trajectory=trajectory, runtime=runtime,
+                                on_start=started_event, cancel=cancel,
+                                follow_up=_follow_up(tools, deadline=deadline, minutes=config.minutes,
+                                                     deadline_fn=deadline_fn),
+                                on_close=close_tools, programs=programs, **model_extra)
+            if selection_error is not None:
+                raise selection_error
+            status = session.status
+            budget = base_budget
+            stalled_note = _provider_starved(session, tools, budget) if status != "infra_failed" else None
+            if stalled_note is not None:
+                status = "infra_failed"  # the provider, not the harness: stalls invalidated this episode
+            if status == "infra_failed":
+                # Do not burn hidden-stage judge CPU slots on provider-stalled episodes that loop.py will discard.
+                finished = {
+                    **session.to_dict(), "status": status, "local_evaluations": tools.evaluations,
+                    "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
+                    "score": None, "local_check": LOCAL_STAGE,
+                    "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
+                }
+                if stalled_note is not None:
+                    finished["stalled"] = stalled_note
+                events("episode_finished", finished)
+                finished_logged = True
+                return {"episode": episode_id, **finished, "scored": {}, "predictions": None}
+            if (
+                (status == "timeout" or session.exit_code not in (0, None))
+                and tools.final() is None
+                and pending_workspace is not None
+            ):
+                ws_digest, ws_dir = pending_workspace
+                try:
+                    ws_cand = tools.evaluate_ratchet_snapshot(ws_dir, ws_digest, cancel=cancel)
+                except Cancelled:
+                    raise
+                except Exception:
+                    ws_cand = None
+                if ws_cand is not None and (
+                    final is None
+                    or final.get("start")
+                    or final.get("auto")
+                    or tools._rank_key(ws_cand) > tools._rank_key(final)
+                ):
+                    final = ws_cand
+            if final is not None:
+                if not session.trajectory["files"].get("workspace.tar.gz"):
+                    raise RuntimeError("the selected program could not be archived")
+                report, evaluation = judge_steady(bench, Path(final["program"]), SCORED_STAGE, runtime,
+                                                  limits=config.limits, cancel=cancel, **model_extra)
+            else:
+                evaluation = missing(bench.stage(SCORED_STAGE))
+                report = report_of(bench, evaluation, None, protocol=protocol)
+            report["references"] = reference_scores(bench, SCORED_STAGE)
+            stored = save_predictions(trajectory / PREDICTIONS, bench, evaluation)
+            scored = {
+                key: report[key]
+                for key in ("stage", "judge_protocol", "status", "origins", "score", "interval",
+                            "coverage", "cells", "fit_seconds", "seconds", "errors", "references")
+            }
+            if ep_model_ctx is not None:
+                for extra_key in ("python_seconds", "model_tool_seconds", "model_cache_hits", "model_cache_misses"):
+                    if extra_key in report:
+                        scored[extra_key] = report[extra_key]
+            if "rejudged" in report:  # the first judging ended as the machine's load can make it end (``judge_steady``)
+                scored["rejudged"] = report["rejudged"]
+            scored.update({"n": final.get("n") if final else None, "digest": final["digest"] if final else None,
+                           "auto": bool(final.get("auto")) if final else False,
+                           "auto_ratchet": bool(final.get("auto_ratchet")) if final else False,
+                           "auto_workspace_ratchet": bool(final.get("auto_workspace_ratchet")) if final else False,
+                           "start": bool(final.get("start")) if final else False, "predictions": PREDICTIONS,
+                           "predictions_digest": file_digest(stored)})
+            events("episode_scored", scored)
             finished = {
-                **session.to_dict(), "status": status, "local_evaluations": tools.evaluations,
+                **session.to_dict(), "status": session.status, "local_evaluations": tools.evaluations,
                 "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
-                "score": None, "local_check": LOCAL_STAGE,
+                "score": scored["score"], "local_check": LOCAL_STAGE,
                 "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
             }
-            if stalled_note is not None:
-                finished["stalled"] = stalled_note
             events("episode_finished", finished)
             finished_logged = True
-            return {"episode": episode_id, **finished, "scored": {}, "predictions": None}
-        if status == "timeout" and tools.final() is None and pending_workspace is not None:
-            ws_digest, ws_dir = pending_workspace
-            try:
-                ws_cand = tools.evaluate_ratchet_snapshot(ws_dir, ws_digest, cancel=cancel)
-            except Cancelled:
-                raise
-            except Exception:
-                ws_cand = None
-            if ws_cand is not None and (
-                final is None
-                or final.get("start")
-                or final.get("auto")
-                or tools._rank_key(ws_cand) > tools._rank_key(final)
-            ):
-                final = ws_cand
-        if final is not None:
-            if not session.trajectory["files"].get("workspace.tar.gz"):
-                raise RuntimeError("the selected program could not be archived")
-            report, evaluation = judge_steady(bench, Path(final["program"]), SCORED_STAGE, runtime,
-                                              limits=config.limits, cancel=cancel)
-        else:
-            evaluation = missing(bench.stage(SCORED_STAGE))
-            report = report_of(bench, evaluation, None)
-        report["references"] = reference_scores(bench, SCORED_STAGE)
-        stored = save_predictions(trajectory / PREDICTIONS, bench, evaluation)
-        scored = {key: report[key] for key in ("stage", "judge_protocol", "status", "origins", "score", "interval",
-                                               "coverage", "cells", "fit_seconds", "seconds", "errors", "references")}
-        if "rejudged" in report:  # the first judging ended as the machine's load can make it end (``judge_steady``)
-            scored["rejudged"] = report["rejudged"]
-        scored.update({"n": final.get("n") if final else None, "digest": final["digest"] if final else None,
-                       "auto": bool(final.get("auto")) if final else False,
-                       "auto_ratchet": bool(final.get("auto_ratchet")) if final else False,
-                       "auto_workspace_ratchet": bool(final.get("auto_workspace_ratchet")) if final else False,
-                       "start": bool(final.get("start")) if final else False, "predictions": PREDICTIONS,
-                       "predictions_digest": file_digest(stored)})
-        events("episode_scored", scored)
-        finished = {
-            **session.to_dict(), "status": session.status, "local_evaluations": tools.evaluations,
-            "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
-            "score": scored["score"], "local_check": LOCAL_STAGE,
-            "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
-        }
-        events("episode_finished", finished)
-        finished_logged = True
-        return {"episode": episode_id, **finished, "scored": scored, "predictions": str(trajectory / PREDICTIONS)}
-    except BaseException as error:  # the agent, judge, or post-judge persistence stopped/broke: emit episode_finished
-        if logged and not finished_logged:
-            status = "interrupted" if isinstance(error, (Cancelled, KeyboardInterrupt)) else "error"
-            record = {"status": status, "error": f"{type(error).__name__}: {error}"[:2000],
-                      "seconds": round(time.time() - started, 1), "tokens": gateway.tokens,
-                      "metered_tokens": gateway.metered, "llm_calls": gateway.calls,
-                      "submissions": len(tools.submissions), "unsettled": gateway.unsettled,
-                      "trajectory": {"dir": str(trajectory)}}
-            err_session = getattr(error, "session", None)  # ``Cancelled`` and ``AgentCrashed`` carry the record
-            if not isinstance(err_session, Session):
-                err_session = session
-            if isinstance(err_session, Session):
-                record.update({"exit_code": err_session.exit_code, "trajectory": err_session.trajectory})
-            events("episode_finished", record)
-            # the caller's record of this attempt names the episode, whose page says what went wrong
-            with contextlib.suppress(AttributeError):
-                error.episode = episode_id
-        raise
+            return {"episode": episode_id, **finished, "scored": scored, "predictions": str(trajectory / PREDICTIONS)}
+        except BaseException as error:  # agent, judge, or post-judge persistence stopped: emit episode_finished
+            if logged and not finished_logged:
+                status = "interrupted" if isinstance(error, (Cancelled, KeyboardInterrupt)) else "error"
+                record = {"status": status, "error": f"{type(error).__name__}: {error}"[:2000],
+                          "seconds": round(time.time() - started, 1), "tokens": gateway.tokens,
+                          "metered_tokens": gateway.metered, "llm_calls": gateway.calls,
+                          "submissions": len(tools.submissions), "unsettled": gateway.unsettled,
+                          "trajectory": {"dir": str(trajectory)}}
+                err_session = getattr(error, "session", None)  # ``Cancelled`` and ``AgentCrashed`` carry the record
+                if not isinstance(err_session, Session):
+                    err_session = session
+                if isinstance(err_session, Session):
+                    record.update({"exit_code": err_session.exit_code, "trajectory": err_session.trajectory})
+                events("episode_finished", record)
+                # the caller's record of this attempt names the episode, whose page says what went wrong
+                with contextlib.suppress(AttributeError):
+                    error.episode = episode_id
+            raise
+    finally:
+        http_cancel.set()
+        if ep_model_ctx is not None:
+            with contextlib.suppress(Exception):
+                ep_model_ctx.release_http_session()
 
 
 __all__ = ["EVENT_KINDS", "NO_SUBMISSION_TIMEOUT_LOST_SHARE", "NO_SUBMISSION_TIMEOUT_STALL_SHARE",

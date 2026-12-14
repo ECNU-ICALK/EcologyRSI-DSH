@@ -53,6 +53,7 @@ import numpy as np
 
 from ..episodes.history import fold_episode
 from ..episodes.judge import score_usable
+from ..episodes.models.artifacts import ArtifactError, ArtifactStore, scan_harness_model_tools
 from ..episodes.tools import (
     DEFAULT_LOCAL_SELECTION,
     REPLACE_MARGIN,
@@ -1039,6 +1040,7 @@ def related_runs(ledger: Ledger, view: dict[str, Any]) -> list[dict[str, Any]]:
 
     train = set((view.get("suite") or {}).get("train") or [])
     mode = (view.get("config") or {}).get("method_research", "internal")
+    model_tools_enabled = bool((view.get("config") or {}).get("model_tools_enabled", False))
     found = []
     for run_id in reversed(ledger.runs(first="evolve_started")):
         if not train or run_id == view["run_id"]:
@@ -1047,6 +1049,9 @@ def related_runs(ledger: Ledger, view: dict[str, Any]) -> list[dict[str, Any]]:
             other = fold(ledger.events(run_id))
         except (ValueError, KeyError):
             continue
+        other_model_tools = bool((other.get("config") or {}).get("model_tools_enabled", False))
+        if not model_tools_enabled and other_model_tools:
+            continue  # one-way isolation: Mode A never reads or inherits from Mode B runs
         other_mode = (other.get("config") or {}).get("method_research", "internal")
         if other_mode != "internal" and (mode != other_mode or
                                          view.get("method_registry_digest") != other.get("method_registry_digest")):
@@ -2247,6 +2252,609 @@ def _harvest_prior_innovations(
     return harvested
 
 
+_CONFIG_PRIORITY_KEYS: tuple[str, ...] = (
+    "lr",
+    "learning_rate",
+    "epochs",
+    "max_epochs",
+    "batch_size",
+    "hidden_dim",
+    "d_model",
+    "n_layers",
+    "depth",
+    "dropout",
+    "weight_decay",
+    "l2",
+    "alpha",
+    "reg_lambda",
+    "lookback",
+    "context_length",
+    "patience",
+    "early_stop_patience",
+    "n_estimators",
+    "max_depth",
+    "num_leaves",
+    "loss",
+    "optimizer",
+    "seed",
+)
+_DIAG_PRIORITY_KEYS: tuple[str, ...] = (
+    "train_loss",
+    "val_loss",
+    "best_val_loss",
+    "train_rmse",
+    "val_rmse",
+    "best_val_rmse",
+    "custom_loss",
+    "best_epoch",
+    "epochs_run",
+    "epochs",
+    "early_stopped",
+    "stopped_early",
+    "early_stop_epoch",
+    "n_train_samples",
+    "n_val_samples",
+    "n_tasks",
+    "tasks",
+)
+_DIAG_SKIP_KEYS: frozenset[str] = frozenset({
+    "status",
+    "probe_status",
+    "calibration_pre_mean",
+    "calibration_uq_mean",
+    "pre_mean",
+    "mean",
+    "gain",
+    "pre_gain",
+    "walk_forward_gain",
+    "err_corr",
+    "blend_w",
+    "blend_pre_gain",
+    "blend_uq_gain",
+    "blend_wf_gain",
+})
+_HEX_TOKEN_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{8,64}(?![0-9a-fA-F])")
+MAX_MATERIALIZED_TRAINERS = 24
+
+
+def _compact_scalar_str(val: Any) -> str | None:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return f"{val:.4g}" if is_finite(val) else None
+    if isinstance(val, str):
+        clean = " ".join(val.split()).replace("|", "/")
+        return clean[:48] if clean else None
+    if isinstance(val, (list, tuple)) and 0 < len(val) <= 4:
+        parts = [_compact_scalar_str(x) for x in val]
+        if all(p is not None for p in parts):
+            return "[" + ",".join(str(p) for p in parts) + "]"
+    return None
+
+
+def _format_config_summary(config: Mapping[str, Any] | None, *, limit: int = 10) -> str:
+    if not isinstance(config, Mapping) or not config:
+        return ""
+    ordered_keys = [k for k in _CONFIG_PRIORITY_KEYS if k in config]
+    ordered_keys.extend(sorted(str(k) for k in config if k not in ordered_keys))
+    items: list[str] = []
+    valid_total = 0
+    for k in ordered_keys:
+        s = _compact_scalar_str(config.get(k))
+        if s is None:
+            continue
+        valid_total += 1
+        if len(items) < limit:
+            items.append(f"`{k}={s}`")
+    if not items:
+        return ""
+    extra = valid_total - len(items)
+    tail = f" (+{extra} more)" if extra > 0 else ""
+    return ", ".join(items) + tail
+
+
+def _format_training_diagnostics(metrics: Mapping[str, Any] | None) -> list[str]:
+    if not isinstance(metrics, Mapping) or not metrics:
+        return []
+    out: list[str] = []
+
+    oos_bits: list[str] = []
+    if is_finite(metrics.get("walk_forward_gain")):
+        oos_bits.append(f"wf={_signed(metrics.get('walk_forward_gain'), 4)}")
+    if is_finite(metrics.get("err_corr")):
+        oos_bits.append(f"err_corr={float(metrics['err_corr']):.3f}")
+    if is_finite(metrics.get("blend_wf_gain")):
+        oos_bits.append(f"blend_wf={_signed(metrics.get('blend_wf_gain'), 4)}")
+    if oos_bits:
+        out.append("样本外融合参考 = " + ", ".join(oos_bits))
+
+    ordered_keys = [k for k in _DIAG_PRIORITY_KEYS if k in metrics and k not in _DIAG_SKIP_KEYS]
+    ordered_keys.extend(
+        sorted(str(k) for k in metrics if k not in ordered_keys and k not in _DIAG_SKIP_KEYS)
+    )
+    scalar_bits: list[str] = []
+    nested_bits: list[str] = []
+    for k in ordered_keys:
+        val = metrics.get(k)
+        if isinstance(val, Mapping) and val:
+            if len(nested_bits) >= 3:
+                continue
+            sub_items: list[str] = []
+            valid_sub = 0
+            for sk in sorted(str(x) for x in val):
+                sv = _compact_scalar_str(val.get(sk))
+                if sv is None:
+                    continue
+                valid_sub += 1
+                if len(sub_items) < 8:
+                    sub_items.append(f"{sk}:{sv}")
+            if sub_items:
+                more = f",+{valid_sub - len(sub_items)}" if valid_sub > len(sub_items) else ""
+                nested_bits.append(f"`{k}`={{{', '.join(sub_items)}{more}}}")
+        elif len(scalar_bits) < 12:
+            sv = _compact_scalar_str(val)
+            if sv is not None:
+                scalar_bits.append(f"`{k}={sv}`")
+
+    if scalar_bits:
+        out.append("训练诊断 = " + ", ".join(scalar_bits))
+    if nested_bits:
+        out.append("分目标/分项误差 = " + "; ".join(nested_bits))
+    return out
+
+
+def _materialize_trainer_scripts(
+    target: Path,
+    view: Mapping[str, Any],
+    *,
+    tasks: Sequence[str],
+    artifact_store: ArtifactStore | None = None,
+    priority_digests: Iterable[str] = (),
+) -> dict[str, str]:
+    """Materialize verified custom ``trainer_source.py`` files into ``evidence/trainers/``.
+
+    Always preserves active incumbent trainer scripts in ``priority_digests`` even if a long
+    run accumulates more than ``MAX_MATERIALIZED_TRAINERS`` custom scripts.
+    """
+
+    artifacts = [item for item in (view.get("model_artifacts") or ()) if isinstance(item, Mapping)]
+    if not artifacts:
+        return {}
+    store = artifact_store if isinstance(artifact_store, ArtifactStore) else ArtifactStore()
+    allowed = list(tasks)
+    suite_info = view.get("suite") if isinstance(view.get("suite"), Mapping) else {}
+    raw_holdout = suite_info.get("holdout") if isinstance(suite_info, Mapping) else None
+    forbidden = [str(t) for t in raw_holdout] if isinstance(raw_holdout, (list, tuple)) and raw_holdout else None
+    prio_set = {str(d).strip().lower() for d in priority_digests if str(d).strip()}
+
+    def _collect(
+        items: Sequence[Mapping[str, Any]],
+        *,
+        only_priority: bool,
+        seen: set[str],
+        out: list[tuple[str, Mapping[str, Any], str]],
+    ) -> None:
+        for art in items:
+            if len(out) >= MAX_MATERIALIZED_TRAINERS:
+                break
+            dig = str(art.get("artifact_digest") or art.get("digest") or "").strip().lower()
+            if not dig or dig in seen:
+                continue
+            if only_priority and not any(dig == p or dig.startswith(p) for p in prio_set):
+                continue
+            seen.add(dig)
+            try:
+                source = store.read_trainer_source(
+                    dig,
+                    allowed_tasks=allowed,
+                    forbidden_tasks=forbidden,
+                    require_prefix_stage=True,
+                )
+            except (ArtifactError, OSError, UnicodeDecodeError):
+                continue
+            if not source:
+                continue
+            out.append((dig, art, source))
+
+    selected: list[tuple[str, Mapping[str, Any], str]] = []
+    seen: set[str] = set()
+    rev_artifacts = list(reversed(artifacts))
+    if prio_set:
+        _collect(rev_artifacts, only_priority=True, seen=seen, out=selected)
+    _collect(rev_artifacts, only_priority=False, seen=seen, out=selected)
+    selected.reverse()
+
+    trainer_paths: dict[str, str] = {}
+    trainers_dir = target / "trainers"
+    for dig, art, source in selected:
+        gen = int(art.get("generation") or 0)
+        safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", str(art.get("name") or "trainer")).strip("_")[:48] or "trainer"
+        filename = f"g{gen}_{safe_name}_{dig[:8]}.py"
+        trainers_dir.mkdir(parents=True, exist_ok=True)
+        (trainers_dir / filename).write_text(source, encoding="utf-8")
+        trainer_paths[dig] = f"evidence/trainers/{filename}"
+    return trainer_paths
+
+
+def _artifact_downstream_usage(
+    view: Mapping[str, Any],
+    artifacts: Sequence[Mapping[str, Any]],
+    *,
+    harnesses: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Cross-reference each trained artifact against downstream candidate templates and hidden comparisons."""
+
+    known_digests = list(
+        dict.fromkeys(
+            d
+            for item in artifacts
+            if (d := str(item.get("artifact_digest") or item.get("digest") or "").strip().lower())
+        )
+    )
+    if not known_digests:
+        return {}
+
+    def _match_refs(raw_refs: Iterable[str]) -> set[str]:
+        matched: set[str] = set()
+        for raw in raw_refs:
+            ref = str(raw or "").strip().lower()
+            if len(ref) < 8:
+                continue
+            for full in known_digests:
+                if full == ref or full.startswith(ref):
+                    matched.add(full)
+        return matched
+
+    scan_cache: dict[str, set[str]] = {}
+
+    def _scan_harness_digest(h_digest: str) -> set[str] | None:
+        if not h_digest or not harnesses or h_digest not in harnesses:
+            return None
+        if h_digest not in scan_cache:
+            h_obj = harnesses[h_digest]
+            h_root = getattr(h_obj, "root", None)
+            if isinstance(h_root, Path) and h_root.is_dir():
+                scan = scan_harness_model_tools(h_root)
+                scan_cache[h_digest] = _match_refs(scan.get("artifact_digests") or ())
+            else:
+                scan_cache[h_digest] = set()
+        return scan_cache[h_digest]
+
+    def _candidate_refs(cand: Mapping[str, Any]) -> set[str]:
+        explicit = cand.get("artifact_digests")
+        if isinstance(explicit, (list, tuple)):
+            return _match_refs(str(x) for x in explicit)
+        c_dig = str(cand.get("digest") or "")
+        scanned = _scan_harness_digest(c_dig)
+        if scanned is not None:
+            return scanned
+        # Fallback when harness files aren't on disk: inspect ONLY added (+) lines in template/ diffs
+        added_tokens: list[str] = []
+        for ch in cand.get("changes") or ():
+            if not isinstance(ch, Mapping):
+                continue
+            if not str(ch.get("path") or "").startswith("template/"):
+                continue
+            patch = str(ch.get("patch") or "")
+            for line in patch.splitlines():
+                if line.startswith("+") and not line.startswith("+++"):
+                    added_tokens.extend(_HEX_TOKEN_RE.findall(line[1:]))
+        return _match_refs(added_tokens)
+
+    adopted_harness_digests = {
+        str(a.get("digest") or "")
+        for a in (view.get("adoptions") or ())
+        if isinstance(a, Mapping) and a.get("digest")
+    }
+    inc_digest = str(view.get("incumbent") or "")
+    inc_active = _scan_harness_digest(inc_digest)
+    if inc_active is None and inc_digest:
+        for round_ in reversed(view.get("rounds") or ()):
+            if not isinstance(round_, Mapping):
+                continue
+            for cand in round_.get("candidates") or ():
+                if isinstance(cand, Mapping) and str(cand.get("digest") or "") == inc_digest:
+                    explicit_inc = cand.get("artifact_digests")
+                    if isinstance(explicit_inc, (list, tuple)):
+                        inc_active = _match_refs(str(x) for x in explicit_inc)
+                        break
+            if inc_active is not None:
+                break
+
+    per_art: dict[str, list[dict[str, Any]]] = {d: [] for d in known_digests}
+    for round_ in view.get("rounds") or ():
+        if not isinstance(round_, Mapping):
+            continue
+        gen = int(round_.get("generation") or 0)
+        seen_cands: set[str] = set()
+        for cand in round_.get("candidates") or ():
+            if not isinstance(cand, Mapping):
+                continue
+            cname = str(cand.get("name") or "")
+            c_dig = str(cand.get("digest") or "")
+            label = f"g{gen}{cname}" if cname else f"g{gen}"
+            dec = cand.get("decision") if isinstance(cand.get("decision"), Mapping) else None
+            delta = finite_float(dec.get("delta")) if dec else None
+            c_status = str(cand.get("status") or "")
+            is_adopted = (
+                c_status == "adopted"
+                or (bool(c_dig) and c_dig in adopted_harness_digests)
+            )
+            is_evaluated = is_adopted or (dec is not None) or (c_status in ("passed", "not_adopted"))
+            if not is_evaluated:
+                continue
+            refs = _candidate_refs(cand)
+            if c_dig:
+                seen_cands.add(c_dig)
+            for d in refs:
+                per_art[d].append({
+                    "label": label,
+                    "generation": gen,
+                    "status": "adopted" if is_adopted else (c_status or "not_adopted"),
+                    "adopted": is_adopted,
+                    "delta": delta,
+                })
+        for stage in round_.get("relay_stages") or ():
+            if not isinstance(stage, Mapping) or not stage.get("finished"):
+                continue
+            rankings = {
+                str(r.get("name") or ""): r
+                for r in (stage.get("ranking") or ())
+                if isinstance(r, Mapping)
+            }
+            for cand in stage.get("candidates") or ():
+                if not isinstance(cand, Mapping) or cand.get("carried_leader"):
+                    continue
+                cname = str(cand.get("name") or "")
+                if cname not in rankings:
+                    continue
+                c_dig = str(cand.get("digest") or "")
+                if c_dig and c_dig in seen_cands:
+                    continue
+                refs = _candidate_refs(cand)
+                if not refs:
+                    continue
+                if c_dig:
+                    seen_cands.add(c_dig)
+                rk = rankings[cname]
+                r_delta = finite_float(rk.get("mean_delta"))
+                if r_delta is None:
+                    r_delta = finite_float(rk.get("delta"))
+                label = str(cand.get("label") or f"g{gen}r{stage.get('stage', '')}{cname}")
+                for d in refs:
+                    per_art[d].append({
+                        "label": label,
+                        "generation": gen,
+                        "status": "relay_screened",
+                        "adopted": False,
+                        "delta": r_delta,
+                    })
+
+    summary: dict[str, dict[str, Any]] = {}
+    for d in known_digests:
+        entries = per_art[d]
+        in_incumbent = (d in inc_active) if inc_active is not None else None
+        deltas = [float(e["delta"]) for e in entries if e["delta"] is not None]
+        best_delta = max(deltas) if deltas else None
+        if any(e["adopted"] for e in entries) or bool(in_incumbent):
+            status = "adopted"
+        elif entries:
+            status = "tested_rejected"
+        else:
+            status = "unused"
+        summary[d] = {
+            "status": status,
+            "best_delta": best_delta,
+            "candidates": entries,
+            "in_incumbent": in_incumbent,
+        }
+    return summary
+
+
+def model_artifacts_summary(
+    view: Mapping[str, Any],
+    *,
+    harnesses: Mapping[str, Any] | None = None,
+    trainer_paths: Mapping[str, str] | None = None,
+) -> str:
+    """Summarize Mode B standalone model artifacts, lineage, diagnostics, failures, and downstream adoption."""
+
+    artifacts = [item for item in (view.get("model_artifacts") or ()) if isinstance(item, Mapping)]
+    failures = [item for item in (view.get("model_train_failures") or ()) if isinstance(item, Mapping)]
+    t_paths = {str(k).strip().lower(): str(v) for k, v in (trainer_paths or {}).items()}
+    usage_map = _artifact_downstream_usage(view, artifacts, harnesses=harnesses)
+    name_by_digest: dict[str, str] = {}
+    for art in artifacts:
+        dig = str(art.get("artifact_digest") or art.get("digest") or "").strip().lower()
+        if dig and art.get("name"):
+            name_by_digest[dig] = str(art["name"])
+
+    lines = [
+        "# 独立训练模型制品汇总（Mode B）",
+        "",
+        "以下制品均严格仅在训练任务的 `calibration_fit_prefix` 上训练（绝不接触 `calibration_pre`、`calibration_uq`、"
+        "封存期或留出任务），以无 pickle 安全格式存储；可在 `template/model_tools.json` 中通过 `artifacts` 声明，"
+        "并在 `predictor.py` 中调用 `ecogym_models.predict_artifact(digest, ...)` 或 "
+        "`ecogym_models.load_artifact_tensors(digest)` 复用。",
+        "",
+        "> **跨代自优化与消融指引**：迭代已有自定义制品时，先读取下方落盘的 `evidence/trainers/...` "
+        "脚本与诊断/失败记录，调用 `train_standalone_model` 时传入 `parent_artifact_digest` 与 "
+        "`optimization_note` 记录谱系；任何集成进模板的制品都须通过 `screen_templates` 与无制品基线消融，"
+        "未产生净增益则从 `template/model_tools.json` 移除。",
+        "",
+    ]
+    if not artifacts:
+        lines.append(
+            "（本运行尚未产出成功的独立训练模型制品；仅在经典/预训练/按任务现训工具仍存在跨任务结构性缺口时，"
+            "再自主调用 `train_standalone_model`。）"
+        )
+    else:
+        lines += [
+            "| 代 | 名称 | 类型 | 训练器 | 制品摘要 | 权重文件 | 训练任务数 | 样本外 pre | 样本外 uq | "
+            "状态 | 下游状态 | 最佳配对 Δ | 耗时(s) |",
+            "|---:|---|---|---|---|---|---:|---:|---:|---|---|---:|---:|",
+        ]
+        for art in artifacts:
+            dig = str(art.get("artifact_digest") or art.get("digest") or "")
+            dig_l = dig.strip().lower()
+            metrics = art.get("metrics") if isinstance(art.get("metrics"), Mapping) else {}
+            pre_s = _signed(metrics.get("calibration_pre_mean", art.get("pre_mean")), 4)
+            uq_s = _signed(metrics.get("calibration_uq_mean", art.get("uq_mean")), 4)
+            sec_v = finite_float(art.get("seconds"))
+            sec_s = f"{sec_v:.1f}" if sec_v is not None else "–"
+            train_tasks = art.get("train_tasks") or ()
+            wf = str(art.get("weights_file") or "–")
+            status_s = str(metrics.get("status") or art.get("status") or "ready")
+            usage = usage_map.get(dig_l) or {"status": "unused", "best_delta": None}
+            downstream_s = str(usage["status"])
+            best_d_s = _signed(usage.get("best_delta"), 4)
+            lines.append(
+                f"| g{int(art.get('generation') or 0)} | `{art.get('name', '')}` | `{art.get('kind', '')}` | "
+                f"`{art.get('trainer', '')}` | `{dig[:16]}` | `{wf}` | "
+                f"{len(train_tasks)} | {pre_s} | {uq_s} | `{status_s}` | `{downstream_s}` | {best_d_s} | {sec_s} |"
+            )
+        lines.append("")
+        recent_start = max(0, len(artifacts) - 12)
+        detail_indices = sorted(
+            set(range(recent_start, len(artifacts)))
+            | {
+                idx
+                for idx, art_item in enumerate(artifacts)
+                if (
+                    (d_key := str(art_item.get("artifact_digest") or art_item.get("digest") or "").strip().lower())
+                    and (usage_map.get(d_key) or {}).get("in_incumbent") is True
+                )
+            }
+        )
+        for idx in detail_indices:
+            art = artifacts[idx]
+            dig = str(art.get("artifact_digest") or art.get("digest") or "")
+            dig_l = dig.strip().lower()
+            if not dig:
+                continue
+            detail_bits = [f"完整 digest = `{dig}`"]
+            if art.get("weights_file"):
+                detail_bits.append(f"主权重 = `{art['weights_file']}`")
+            extra_files = art.get("extra_files")
+            if isinstance(extra_files, Mapping) and extra_files:
+                detail_bits.append("附加文件 = " + ", ".join(f"`{k}`" for k in sorted(extra_files)[:8]))
+            elif isinstance(extra_files, (list, tuple)) and extra_files:
+                detail_bits.append("附加文件 = " + ", ".join(f"`{k}`" for k in extra_files[:8]))
+            parent_dig = str(art.get("parent_artifact_digest") or "").strip().lower()
+            if parent_dig:
+                parent_name = name_by_digest.get(parent_dig) or next(
+                    (nm for d_full, nm in name_by_digest.items() if d_full.startswith(parent_dig)),
+                    "",
+                )
+                p_label = f"`{parent_dig[:16]}`" + (f" (`{parent_name}`)" if parent_name else "")
+                detail_bits.append(f"父制品 = {p_label}")
+            opt_note = " ".join(str(art.get("optimization_note") or "").split())
+            if opt_note:
+                detail_bits.append(f"优化说明 = {_clip(opt_note, 200)}")
+            if dig_l in t_paths:
+                detail_bits.append(f"训练脚本 = `{t_paths[dig_l]}`")
+            usage = usage_map.get(dig_l)
+            if usage is not None:
+                u_status = str(usage["status"])
+                cands = usage.get("candidates") or ()
+                in_inc = usage.get("in_incumbent")
+                if cands:
+                    cand_bits = []
+                    for c in cands[:6]:
+                        d_txt = f", Δ{_signed(c['delta'], 4)}" if c.get("delta") is not None else ""
+                        cand_bits.append(f"`{c['label']}`({c['status']}{d_txt})")
+                    more = f" 等 {len(cands)} 个候选" if len(cands) > 6 else ""
+                    inc_tag = (
+                        " [当前在任使用中]"
+                        if in_inc is True
+                        else (" [当前在任已移除]" if (u_status == "adopted" and in_inc is False) else "")
+                    )
+                    detail_bits.append(
+                        f"下游状态 = `{u_status}`{inc_tag}（引用候选：" + "、".join(cand_bits) + f"{more}）"
+                    )
+                elif in_inc is True:
+                    detail_bits.append(
+                        f"下游状态 = `{u_status}` [当前在任使用中]（继承自在任版本，本轮尚无新增候选引用）"
+                    )
+                else:
+                    detail_bits.append(f"下游状态 = `{u_status}`（尚无候选模板引用）")
+            cfg_txt = _format_config_summary(art.get("config"))
+            if cfg_txt:
+                detail_bits.append(f"关键超参 = {cfg_txt}")
+            diag_bits = _format_training_diagnostics(art.get("metrics"))
+            detail_bits.extend(diag_bits)
+            f_schema = art.get("feature_schema")
+            if isinstance(f_schema, Mapping) and f_schema:
+                fs_bits: list[str] = []
+                if "channel_independent" in f_schema:
+                    fs_bits.append(f"channel_independent={bool(f_schema['channel_independent'])}")
+                s_tgts = f_schema.get("shared_targets")
+                if isinstance(s_tgts, (list, tuple)) and s_tgts:
+                    fs_bits.append("shared_targets=" + ",".join(f"`{c}`" for c in s_tgts[:8]))
+                s_ex = f_schema.get("shared_exog")
+                if isinstance(s_ex, (list, tuple)) and s_ex:
+                    ex_tail = f"(+{len(s_ex) - 10})" if len(s_ex) > 10 else ""
+                    fs_bits.append("shared_exog=" + ",".join(f"`{c}`" for c in s_ex[:10]) + ex_tail)
+                if fs_bits:
+                    detail_bits.append("特征契约 = " + "; ".join(fs_bits))
+            tensor_schema = art.get("tensor_schema")
+            if isinstance(tensor_schema, Mapping) and tensor_schema:
+                t_desc = []
+                for tk in sorted(tensor_schema)[:16]:
+                    meta = tensor_schema[tk]
+                    if isinstance(meta, Mapping):
+                        sh = meta.get("shape")
+                        dt = meta.get("dtype") or ""
+                        t_desc.append(f"`{tk}`{sh}{(':' + str(dt)) if dt else ''}")
+                    else:
+                        t_desc.append(f"`{tk}`")
+                suffix = f" (+{len(tensor_schema) - 16} more)" if len(tensor_schema) > 16 else ""
+                detail_bits.append("张量键/shape = " + ", ".join(t_desc) + suffix)
+            lines.append(
+                f"- `{art.get('name', 'artifact')}` (`{art.get('trainer', '')}`, `{art.get('kind', '')}`): "
+                + "；".join(detail_bits)
+            )
+
+    if failures:
+        lines += [
+            "",
+            "## 近期失败/超时训练记录（避坑记忆）",
+            "",
+            "以下 `train_standalone_model` 尝试曾失败或超时（宿主已自动回滚训练配额）；"
+            "切勿在未修复根因的情况下重复相同脚本或超参配置。",
+            "",
+            "| 代 | 名称 | 类型 | 训练器 | 父制品 | 优化说明 | 耗时(s) | 失败/超时原因 |",
+            "|---:|---|---|---|---|---|---:|---|",
+        ]
+        for fail in failures[-12:]:
+            gen = int(fail.get("generation") or 0)
+            p_dig = str(fail.get("parent_artifact_digest") or "").strip().lower()
+            p_cell = f"`{p_dig[:12]}`" if p_dig else "–"
+            opt_raw = _clip(str(fail.get("optimization_note") or ""), 60).replace("|", "/").replace("\n", " ")
+            cfg_raw = _format_config_summary(fail.get("config"), limit=5)
+            if opt_raw and cfg_raw:
+                opt_cell = f"{opt_raw} ({cfg_raw})"
+            elif opt_raw:
+                opt_cell = opt_raw
+            elif cfg_raw:
+                opt_cell = cfg_raw
+            else:
+                opt_cell = "–"
+            sec_v = finite_float(fail.get("seconds"))
+            sec_s = f"{sec_v:.1f}" if sec_v is not None else "–"
+            err_txt = _clip(str(fail.get("error") or "unknown error"), 180).replace("|", "/").replace("\n", " ")
+            if fail.get("timed_out"):
+                err_txt = f"⏱ 超时：{err_txt}"
+            lines.append(
+                f"| g{gen} | `{fail.get('name', '')}` | `{fail.get('kind', '')}` | "
+                f"`{fail.get('trainer', '')}` | {p_cell} | {opt_cell} | {sec_s} | {err_txt} |"
+            )
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks: Sequence[str],
                    names: dict[str, str], expert_text: str = "",
                    ensembles: dict[str, dict[str, dict[str, Any]]] | None = None,
@@ -2259,7 +2867,8 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                    data_atlas_md: str = "",
                    diversity: Mapping[str, Any] | None = None,
                    task_groups: Mapping[str, str] | None = None,
-                   experience_artifacts: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                   experience_artifacts: Mapping[str, Any] | None = None,
+                   artifact_store: ArtifactStore | None = None) -> dict[str, Any]:
     """Write ``overview.md``, ``triage.md``, ``innovations.md``, ``archive.md``, ``lessons.md``, ``contrasts.md``,
     ``attribution_ledger.md``, ``lineage_chain.md``, ``trial_journal.md``, ``experience_bank.md``, ``expert.md``,
     ``prior_runs.md`` and one folder per episode."""
@@ -2496,6 +3105,27 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
         (target / "expert.md").write_text(expert_text, encoding="utf-8")
     if earlier := prior_runs(ledger, view, prior_list, archived):
         (target / "prior_runs.md").write_text(earlier, encoding="utf-8")
+    has_model_artifacts_file = bool(
+        (view.get("config") or {}).get("model_tools_enabled", False)
+        or view.get("model_artifacts")
+        or view.get("model_train_failures")
+    )
+    trainer_paths: dict[str, str] = {}
+    if has_model_artifacts_file:
+        raw_model_arts = [item for item in (view.get("model_artifacts") or ()) if isinstance(item, Mapping)]
+        inc_usage = _artifact_downstream_usage(view, raw_model_arts, harnesses=harness_map)
+        inc_priority = [d for d, info in inc_usage.items() if info.get("in_incumbent") is True]
+        trainer_paths = _materialize_trainer_scripts(
+            target,
+            view,
+            tasks=tasks,
+            artifact_store=artifact_store,
+            priority_digests=inc_priority,
+        )
+        (target / "model_artifacts.md").write_text(
+            model_artifacts_summary(view, harnesses=harness_map, trainer_paths=trainer_paths),
+            encoding="utf-8",
+        )
     widest = None  # the widest contrast whose two sessions are both on file (best first): a follow-up reads them
     for _, _, _, ordered in contrast_pairs(view, records):
         files = [f"episodes/{record['episode'].replace(':', '-')}/transcript.md"
@@ -2511,9 +3141,11 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
         "trial_journal": bool(exp.get("trial_journal_md")),
         "experience_bank": bool(exp.get("experience_bank_md")),
         "playbook_entries": len((exp.get("playbook") or {}).get("entries") or ()),
+        **({"model_artifacts": True} if has_model_artifacts_file else {}),
+        **({"model_trainers": len(trainer_paths)} if trainer_paths else {}),
     }
 
 
-__all__ = ["archive", "contrast_pairs", "contrasts", "episode_summary", "innovations", "lessons", "overview",
-           "prior_runs", "program_diff", "related_runs", "same_tasks", "transcript", "triage", "version_label",
-           "write_evidence"]
+__all__ = ["archive", "contrast_pairs", "contrasts", "episode_summary", "innovations", "lessons",
+           "model_artifacts_summary", "overview", "prior_runs", "program_diff", "related_runs", "same_tasks",
+           "transcript", "triage", "version_label", "write_evidence"]

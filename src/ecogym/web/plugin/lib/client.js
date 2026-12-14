@@ -349,6 +349,35 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
 .eg-call>summary small.eg-bad{color:var(--dsw-alias-state-error-primary)}
 .eg-call .eg-pre{max-height:360px}
 .eg-call-result{font-size:12px;color:var(--dsw-alias-label-tertiary);margin-top:6px}
+.eg-toggle-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:12px;background:var(--eg-fill);cursor:pointer}
+.eg-toggle-left{display:inline-flex;align-items:center;gap:10px;font-weight:500;font-size:13.5px;min-width:0}
+.eg-toggle-switch{position:relative;display:inline-flex;align-items:center;width:36px;height:20px;border-radius:10px;background:var(--dsw-alias-border-l3);transition:background .15s;flex:none}
+.eg-toggle-switch[data-on=true]{background:var(--dsw-alias-state-business-primary)}
+.eg-toggle-switch input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer}
+.eg-toggle-knob{width:16px;height:16px;border-radius:50%;background:#fff;transform:translateX(2px);transition:transform .15s;box-shadow:0 1px 2px rgba(0,0,0,.2)}
+.eg-toggle-switch[data-on=true] .eg-toggle-knob{transform:translateX(18px)}
+.eg-mt-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 12px;margin-top:12px;padding:10px 12px;border-radius:12px;background:var(--eg-fill);font-size:12.5px}
+.eg-mt-bar-info{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;min-width:0}
+.eg-mt-groups{display:flex;flex-direction:column;gap:12px;margin-top:12px}
+.eg-mt-group{border:.5px solid var(--dsw-alias-border-l3);border-radius:12px;padding:10px 12px}
+.eg-mt-group-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:13px;font-weight:600}
+.eg-mt-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px}
+.eg-mt-item{border:.5px solid var(--dsw-alias-border-l3);border-radius:10px;padding:9px 11px;background:transparent;display:flex;flex-direction:column;gap:4px}
+.eg-mt-item[data-checked=true]{border-color:var(--dsw-alias-state-business-primary);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 6%,transparent)}
+.eg-mt-item[data-dim=true]{opacity:.52}
+.eg-mt-item-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.eg-mt-item-check{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:500;cursor:pointer;min-width:0}
+.eg-mt-item-desc{font-size:12px;color:var(--dsw-alias-label-secondary);line-height:1.4;overflow-wrap:anywhere}
+.eg-mt-item-foot{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-top:4px;font-size:11.5px;color:var(--dsw-alias-label-tertiary)}
+.eg-mt-mini-btn{height:22px;padding:0 8px;border-radius:11px;border:.5px solid var(--dsw-alias-border-l4);background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:11.5px;cursor:pointer;white-space:nowrap}
+.eg-mt-mini-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
+.eg-mt-mini-btn:disabled{opacity:.5;cursor:default}
+.eg-artifact-chip{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px;max-width:100%;padding:4px 10px;border-radius:10px;border:.5px solid var(--dsw-alias-border-l3);background:var(--eg-fill);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;text-align:left;cursor:pointer}
+.eg-artifact-chip:hover{border-color:var(--dsw-alias-state-business-primary);background:var(--dsw-alias-interactive-bg-hover)}
+.eg-modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;z-index:40;padding:20px}
+.eg-modal{width:min(680px,100%);max-height:85vh;overflow:auto;border-radius:16px;background:var(--dsw-alias-bg-base);border:.5px solid var(--dsw-alias-border-l3);padding:18px 20px;box-shadow:0 12px 36px rgba(0,0,0,.28)}
+.eg-modal-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+.eg-modal-head h2{margin:0;font-size:16px;font-weight:600}
 @media (max-width:900px){.eg-page{padding:20px 18px 64px}.eg-bar{padding:0 12px}}
 `;
     const styleId = "@ecogym/dsh-plugin/client";
@@ -380,6 +409,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       roundEpisodes: (evolution, generation) => `episodes?evolution=${enc(evolution)}&generation=${enc(generation)}`,
       harness: (ref) => `harnesses/${enc(ref)}`, harnessDiff: (before, after) => `harnesses/${enc(before)}/diff/${enc(after)}`,
       modelCheck: "models/check", modelBenchmark: "models/benchmark",
+      modelTools: "models/tools", modelToolCheck: "models/tools/check",
+      modelArtifacts: "models/artifacts", modelArtifactDetail: (digest) => `models/artifacts/${enc(digest)}`,
       expert: "expert", expertAnswer: "expert/answer", expertNote: "expert/note",
       exports: "exports", exportDetail: (id) => `exports/${enc(id)}`,
     };
@@ -471,7 +502,13 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const [tick, setTick] = useState(0);
       const last = useRef({ path: null, text: "" });
       useEffect(() => {
-        if (!enabled || !path) return undefined;
+        if (!enabled || !path) {
+          if (last.current.path !== null) {
+            last.current = { path: null, text: "" };
+            setState({ data: undefined, error: null, path: null });
+          }
+          return undefined;
+        }
         if (last.current.path !== path) {
           last.current = { path, text: "" };
           setState({ data: undefined, error: null, path });
@@ -501,7 +538,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
               setState((old) => (old.error ? { ...old, error: null } : old));
             }
           } catch (error) {
-            if (alive) setState((old) => ({ ...old, error }));
+            if (alive) setState((old) => (old.path === path ? { ...old, error } : { data: undefined, error, path }));
           }
           schedule();
         };
@@ -533,7 +570,11 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         };
       }, [path, interval, enabled, tick]);
       const reload = useCallback(() => setTick((value) => value + 1), []);
-      return { data: state.path === path ? state.data : undefined, error: state.error, reload };
+      return {
+        data: state.path === path ? state.data : undefined,
+        error: state.path === path ? state.error : null,
+        reload,
+      };
     }
 
     /** Re-render every few seconds while something runs, so elapsed times keep moving. */
@@ -1336,6 +1377,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const [live, setLive] = useState(true);
       const [focus, setFocus] = useState(initialFocus || null);
       const [section, setSection] = useState(initialFocus ? "process" : "overview");
+      const [inspectedArtifact, setInspectedArtifact] = useState(null);
       const pick = useCallback((target) => {
         setFocus({ ...target, at: Date.now() });
         setSection("process");
@@ -1391,6 +1433,14 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 `停在第 ${view.result?.last_generation ?? "?"} 代之后（计划 ${view.result?.planned_generations ?? "?"} 代），最终版本是那时的在任版本。`),
               view.error ? h(Alert, { tone: "warning" }, view.error) : null)
               : view.error ? h(Alert, { tone: "warning" }, view.error) : null;
+      const artList = Array.isArray(view.model_artifacts) ? view.model_artifacts : [];
+      const failList = Array.isArray(view.model_train_failures) ? view.model_train_failures : [];
+      const artUsage = artList.length ? artifactUsageMap(view) : null;
+      const artCardTitle = artList.length && failList.length
+        ? `独立训练模型制品（${artList.length} · 失败/超时 ${failList.length}）`
+        : artList.length
+          ? `独立训练模型制品（${artList.length}）`
+          : `独立模型训练记录（失败/超时 ${failList.length}）`;
       return h(Fragment, null, confirmEl,
         h("button", { className: "eg-back", onClick: () => go({ page: null }) }, "← 全部进化运行"),
         h("div", { className: "eg-head" },
@@ -1420,14 +1470,36 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         h("div", { hidden: section !== "overview" },
           view.active ? h(LiveCard, { view, catalog, go, liveEpisodes, liveInfo }) : null,
           h(RunSummary, { view, go }),
+          (artList.length || failList.length) ? h(Card, {
+            title: artCardTitle,
+            hint: "在 Mode B 进化过程中严格基于 calibration_fit_prefix 独立训练的无 pickle 安全模型制品与避坑记录；点击徽章查看权重哈希、演进谱系、下游采纳/消融状态、训练脚本与样本外指标。",
+          },
+          artList.length ? h(ModelArtifactBadges, {
+            artifacts: artList,
+            usageMap: artUsage,
+            onInspect: setInspectedArtifact,
+          }) : null,
+          failList.length ? h(Fragment, null,
+            artList.length ? h("div", { className: "eg-label", style: { marginTop: "12px" } }, "失败/超时训练记录（避坑记忆，已退还配额）") : null,
+            h(ModelTrainFailures, {
+              failures: failList,
+              artifacts: artList,
+              onInspectArtifact: setInspectedArtifact,
+            })) : null) : null,
           h(ScoreCard, { view, catalog, onPick: pick, go, liveInfo }),
           h(Verification, { view, catalog, ask, act })),
-        h("div", { hidden: section !== "process" }, h(Process, { view, catalog, go, focus, liveInfo })),
+        h("div", { hidden: section !== "process" }, h(Process, { view, catalog, go, focus, liveInfo, onInspectArtifact: setInspectedArtifact })),
         h("div", { hidden: section !== "versions" },
           h(LineageCard, { view, catalog, onPick: pick }),
           h(Scoreboard, { view, catalog, liveInfo }),
           h(HarnessCard, { view })),
-        h("div", { hidden: section !== "settings" }, h(ConfigCard, { view, catalog, go })));
+        h("div", { hidden: section !== "settings" }, h(ConfigCard, { view, catalog, go })),
+        h(ArtifactDetailModal, {
+          target: inspectedArtifact,
+          view,
+          onInspect: setInspectedArtifact,
+          onClose: () => setInspectedArtifact(null),
+        }));
     }
 
     function filterRoundEpisodes(round, episodes) {
@@ -2143,16 +2215,20 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const epNotes = [reusedN ? `复用在任 ${reusedN}` : null, prunedN ? `早剪 ${prunedN}` : null].filter(Boolean);
       const epText = epNotes.length ? `${ranN} 个实跑回合（${epNotes.join("、")}）` : `${eps.length} 个回合`;
       const frontierN = Array.isArray(round.frontier) ? round.frontier.length : 0;
+      const artN = Array.isArray(round.model_artifacts) ? round.model_artifacts.length : 0;
+      const failN = Array.isArray(round.model_train_failures) ? round.model_train_failures.length : 0;
       parts.push(
         epText,
         frontierN > 1 ? `Top-${frontierN} 精英束` : null,
+        artN > 0 ? `独立模型 ${artN}` : null,
+        failN > 0 ? `训练失败 ${failN}` : null,
         round.evolver ? `评审 ${duration(round.evolver.seconds)}` : null,
       );
       if (tries > 1) parts.push(`跑了 ${tries} 次（前 ${tries - 1} 次被中断，不算数）`);
       return parts.filter(Boolean).join(" · ");
     }
 
-    function Process({ view, catalog, go, focus, liveInfo }) {
+    function Process({ view, catalog, go, focus, liveInfo, onInspectArtifact = null }) {
       const rounds = lastAttempts(view); // a generation run again after an interruption: the attempt that counts
       const [open, setOpen] = useState(() => new Set([rounds.length - 1]));
       useEffect(() => setOpen((old) => (old.has(rounds.length - 1) ? old : new Set([...old, rounds.length - 1]))), [rounds.length]);
@@ -2182,7 +2258,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       return h(Card, { title: "每一代的过程", hint: "每一行是一代，点开按顺序看：评审读了什么、找到什么问题；候选从哪里出发、改了什么、为什么；宿主的检查；候选和在任版本在各训练任务上的回合；比较和决定。" },
         rounds.map((round, index) => h(GenerationStory, { key: round.generation, view, round, index, catalog, go, tries: tries(round.generation),
           open: open.has(index), onToggle: toggle, focus: focus?.generation === round.generation ? focus : null,
-          liveInfo: liveInfo?.generation === round.generation ? liveInfo : null })));
+          liveInfo: liveInfo?.generation === round.generation ? liveInfo : null, onInspectArtifact })));
     }
 
     function RelayStagesStep({ view, round, index, catalog, go, back }) {
@@ -2248,7 +2324,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         }));
     }
 
-    function GenerationStory({ view, round, index, catalog, go, open, onToggle, focus, tries, liveInfo }) {
+    function GenerationStory({ view, round, index, catalog, go, open, onToggle, focus, tries, liveInfo, onInspectArtifact = null }) {
       const [text, tone] = roundOutcome(view, round);
       const line = roundLine(view, round, tries, catalog);
       const back = { page: "evolution", id: view.run_id, focus: { generation: round.generation } };
@@ -2258,7 +2334,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         ["结果", h(Outcome, { view, round })],
       ] : [
         ...(hasRelay ? [["代内小批接力：分层快筛与优胜接力", h(RelayStagesStep, { view, round, index, catalog, go, back })]] : []),
-        ["评审：读证据，找问题", h(EvolverStep, { view, round, go, back })],
+        ["评审：读证据，找问题", h(EvolverStep, { view, round, go, back, onInspectArtifact })],
         [hasRelay ? "终审候选：从接力中胜出的版本" : "候选：从哪里出发，改了什么，为什么", h(CandidatesStep, { view, round, index, catalog, focus })],
         [hasRelay ? "终审回合：胜出候选与在任版本在全部训练任务上正式配对" : "回合：候选和在任版本在每个训练任务上各跑几次", h(EpisodeGrid, { view, round, catalog, go, back, liveInfo })],
         ["比较（候选 − 在任）与结果", h(Fragment, null, h(DecisionStep, { view, round, catalog }),
@@ -2287,7 +2363,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           })) : null);
     }
 
-    function EvolverStep({ view, round, go, back }) {
+    function EvolverStep({ view, round, go, back, onInspectArtifact = null }) {
       const beamList = Array.isArray(round.beam_evolvers) && round.beam_evolvers.length > 1 ? round.beam_evolvers : null;
       const defaultBranch = beamList ? Number(beamList[beamList.length - 1]?.beam_branch || beamList.length) : null;
       const [selectedBranch, setSelectedBranch] = useState(defaultBranch);
@@ -2300,7 +2376,26 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const recorded = Boolean(evolver?.trajectory?.dir);
       const { data: session, error } = useResource(recorded ? Api.evolverSession(view.run_id, round.generation, false, null, activeBranch) : null);
       if (!evolver) {
-        return hint(view.active && !round.finished ? "评审智能体正在阅读证据、编写候选…" : "这一代没有评审记录。");
+        const hasRoundArts = Boolean((round.model_artifacts || []).length);
+        const hasRoundFails = Boolean((round.model_train_failures || []).length);
+        const waitingHint = hint(view.active && !round.finished ? "评审智能体正在阅读证据、编写候选…" : "这一代没有评审记录。");
+        if (!hasRoundArts && !hasRoundFails) return waitingHint;
+        return h(Fragment, null,
+          waitingHint,
+          hasRoundArts ? h(Fragment, null,
+            h("div", { className: "eg-label" }, "本代独立训练模型制品（点击查看详情、谱系与下游采纳状态）"),
+            h(ModelArtifactBadges, {
+              artifacts: round.model_artifacts,
+              usageMap: artifactUsageMap(view),
+              onInspect: onInspectArtifact,
+            })) : null,
+          hasRoundFails ? h(Fragment, null,
+            h("div", { className: "eg-label" }, "本代失败/超时训练记录（避坑记忆，已退还配额）"),
+            h(ModelTrainFailures, {
+              failures: round.model_train_failures,
+              artifacts: view?.model_artifacts || round.model_artifacts,
+              onInspectArtifact,
+            })) : null);
       }
       const page = () => go({ page: "evolver", id: activeBranch ? `${view.run_id}|${round.generation}||${activeBranch}` : `${view.run_id}|${round.generation}`, back });
       const trouble = sessionTrouble(evolver);
@@ -2346,6 +2441,20 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             : recorded && !error ? hint("正在读取评审会话…") : null,
         final ? h(Fragment, null, h("div", { className: "eg-label" }, "评审的判断（会话最后的回复）"),
           h(Clamp, { height: 280 }, h(Markdown, { text: final }))) : null,
+        (round.model_artifacts || []).length ? h(Fragment, null,
+          h("div", { className: "eg-label" }, "本代独立训练模型制品（点击查看详情、谱系与下游采纳状态）"),
+          h(ModelArtifactBadges, {
+            artifacts: round.model_artifacts,
+            usageMap: artifactUsageMap(view),
+            onInspect: onInspectArtifact,
+          })) : null,
+        (round.model_train_failures || []).length ? h(Fragment, null,
+          h("div", { className: "eg-label" }, "本代失败/超时训练记录（避坑记忆，已退还配额）"),
+          h(ModelTrainFailures, {
+            failures: round.model_train_failures,
+            artifacts: view?.model_artifacts || round.model_artifacts,
+            onInspectArtifact,
+          })) : null,
         (round.notes || []).length ? h(Fragment, null, h("div", { className: "eg-label" }, "评审记下的笔记（以后各代的证据里会出现）"),
           round.notes.map((note, i) => h("div", { key: i, className: "eg-note" }, h("span", { className: "eg-chip" }, NOTE_KIND[note.kind] || note.kind), " ", note.text))) : null);
     }
@@ -2356,13 +2465,17 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       "data_atlas.md": "全域数据图谱", "experience_bank.md": "经验库", "attribution_ledger.md": "四维归因账本",
       "trial_journal.md": "试验日志", "lineage_chain.md": "演化谱系", "innovations.md": "踏脚石池",
       "crossover_brief.md": "交叉简报", "lessons.md": "内循环笔记", "contrasts.md": "回合对照",
-      "prior_runs.md": "以往运行", "expert.md": "专家意见" };
+      "prior_runs.md": "以往运行", "expert.md": "专家意见", "model_artifacts.md": "独立模型制品与避坑记忆" };
     const whereText = (where) => (where[0] ? `线程 ${where[0] + 1} 第 ${where[1]} 步` : `第 ${where[1]} 步`);
 
     function readText(item) {
       if (item.kind === "brief") return "任务说明 EVOLVE.md";
       if (item.kind === "guide") return "评审指南 AGENTS.md";
-      if (item.kind === "evidence") return EVIDENCE_FILES[item.key] ? `${EVIDENCE_FILES[item.key]} ${item.key}` : item.key;
+      if (item.kind === "evidence") {
+        if (EVIDENCE_FILES[item.key]) return `${EVIDENCE_FILES[item.key]} ${item.key}`;
+        if (String(item.key || "").startsWith("trainers/")) return `训练脚本 ${item.key}`;
+        return item.key;
+      }
       if (["summary", "transcript", "program", "episode"].includes(item.kind)) return item.key === "*" ? "全部回合" : short(item.key.replace(/^ep:/, ""));
       if (item.kind === "archive" && item.key === "README.md") return "存档说明 README.md";
       if (item.kind === "candidate") return `候选 ${item.key}`;
@@ -4675,6 +4788,817 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       return Math.max(1, Math.min(wanted, Math.floor((Number(config?.evolver_minutes) || 0) / 15)));
     }
 
+    /** Dual-mode model-tool defaults, status tags, and fallback catalog when catalog.model_tools is absent. */
+    const MODEL_TOOL_DEFAULTS = {
+      model_tools_enabled: false,
+      model_pretrained_enabled: true,
+      model_training_enabled: true,
+      enabled_models: [],
+      model_device: "auto",
+      model_train_seconds: 300,
+      model_max_trains_per_gen: 3,
+    };
+    const MODEL_TOOL_STATUS = {
+      ready: ["就绪", "success"],
+      uncached: ["未缓存", "info"],
+      missing_dep: ["缺依赖", "warning"],
+      gated: ["需令牌", "warning"],
+      cuda_only: ["仅 CUDA", "danger"],
+      unsupported: ["暂不支持", "neutral"],
+      unknown: ["未知", "neutral"],
+      error: ["异常", "danger"],
+      timeout: ["超时", "warning"],
+    };
+    const FALLBACK_MODEL_TOOL_GROUPS = [
+      {
+        id: "tsfm",
+        label: "开源时序基座 (TSFM)",
+        category: "pretrained",
+        models: [
+          { id: "chronos3_cov", name: "Chronos-3 (协变量)", category: "pretrained", group: "tsfm", status: "missing_dep", description: "支持严格因果协变量的零样本时序基座模型。" },
+          { id: "chronos3_univar", name: "Chronos-3 (单变量)", category: "pretrained", group: "tsfm", status: "missing_dep", description: "零样本单变量 Chronos-3 时序基座模型。" },
+          { id: "chronos2_cov", name: "Chronos-2 (协变量)", category: "pretrained", group: "tsfm", status: "missing_dep", description: "支持协变量与原生 NaN 的零样本 Chronos-2 基座。" },
+          { id: "chronos2_univar", name: "Chronos-2 (单变量)", category: "pretrained", group: "tsfm", status: "missing_dep", description: "零样本单变量 Chronos-2 时序基座模型。" },
+          { id: "timesfm25", name: "TimesFM-2.5 (200M)", category: "pretrained", group: "tsfm", status: "missing_dep", description: "Google TimesFM-2.5 200M 开源零样本时序基座。" },
+          { id: "tirex2", name: "TiRex-2 (xLSTM)", category: "pretrained", group: "tsfm", status: "cuda_only", cuda_only: true, description: "基于 xLSTM 的零样本时序基座（仅 CUDA）。" },
+        ],
+      },
+      {
+        id: "tabfm",
+        label: "开源表格基座 (TabFM / ICL)",
+        category: "pretrained",
+        models: [
+          { id: "tabicl_v2", name: "TabICLv2", category: "pretrained", group: "tabfm", status: "missing_dep", description: "开源表格上下文学习回归基座，原生支持 NaN。" },
+          { id: "tabpfn_v2", name: "TabPFNv2", category: "pretrained", group: "tabfm", status: "missing_dep", gated: false, description: "开源 Apache-2.0 表格先验回归基座（ModelVersion.V2，免 HF_TOKEN），原生支持 NaN。" },
+          { id: "tabpfn_25", name: "TabPFN-2.5", category: "pretrained", group: "tabfm", status: "gated", gated: true, description: "预训练表格先验回归基座（需 HuggingFace 令牌）。" },
+        ],
+      },
+      {
+        id: "tabular_trainer",
+        label: "表格训练器 (GBDT & 深度表格)",
+        category: "trainer",
+        models: [
+          { id: "lightgbm", name: "LightGBM", category: "trainer", group: "tabular_trainer", status: "missing_dep", description: "梯度提升决策树表格因果现训 / 独立训练器。" },
+          { id: "xgboost", name: "XGBoost", category: "trainer", group: "tabular_trainer", status: "missing_dep", description: "直方图梯度提升树（原生 UBJ 无 pickle 保存）。" },
+          { id: "catboost", name: "CatBoost", category: "trainer", group: "tabular_trainer", status: "missing_dep", description: "对称树梯度提升器（原生 CBM 无 pickle 保存）。" },
+          { id: "tabm", name: "TabM (BatchEnsemble)", category: "trainer", group: "tabular_trainer", status: "missing_dep", description: "周期嵌入 BatchEnsemble 深度表格回归网络。" },
+          { id: "realmlp", name: "RealMLP", category: "trainer", group: "tabular_trainer", status: "missing_dep", description: "强调优深度表格 MLP 训练器（pytabkit）。" },
+          { id: "builtin_ridge_mlp", name: "Built-in Ridge / MLP (NumPy)", category: "trainer", group: "tabular_trainer", status: "ready", builtin: true, description: "零重依赖确定性 NumPy 轻量训练器。" },
+        ],
+      },
+      {
+        id: "sequence_trainer",
+        label: "深度时序与科学计算训练器 (DeepTS & SciML)",
+        category: "trainer",
+        models: [
+          { id: "patchtst_revin", name: "PatchTST-RevIN", category: "trainer", group: "sequence_trainer", status: "missing_dep", description: "通道独立分块 Transformer + RevIN 序列训练器。" },
+          { id: "dlinear_revin", name: "DLinear-RevIN", category: "trainer", group: "sequence_trainer", status: "missing_dep", description: "趋势/季节分解线性序列训练器 + RevIN。" },
+          { id: "itransformer_revin", name: "iTransformer-RevIN", category: "trainer", group: "sequence_trainer", status: "missing_dep", description: "跨变量注意力序列 Transformer 训练器。" },
+          { id: "timexer_revin", name: "TimeXer-RevIN", category: "trainer", group: "sequence_trainer", status: "missing_dep", description: "内生分块与外生交叉注意力序列训练器。" },
+          { id: "mirnn_masked", name: "MiRNN (Masked Recurrent)", category: "trainer", group: "sequence_trainer", status: "missing_dep", description: "缺失掩码感知门控循环神经序列模型。" },
+          { id: "nsm_ude_pulse", name: "NSM-UDE (Continuous Neural ODE)", category: "trainer", group: "sequence_trainer", status: "missing_dep", description: "连续时间神经微分方程状态转移模型。" },
+          { id: "chronos_lora", name: "Chronos-LoRA", category: "trainer", group: "sequence_trainer", status: "unsupported", supported: false, reason: "实验性训练器，当前版本尚未实现", description: "Chronos 序列基座的低秩微调适配器训练器（实验性，暂不支持）。" },
+        ],
+      },
+    ];
+
+    function normalizeIdList(raw) {
+      const parts = Array.isArray(raw) ? raw : String(raw || "").split(/[\s,;，]+/);
+      return [...new Set(parts.map((part) => String(part || "").trim()).filter(Boolean))];
+    }
+
+    function hardwareBadgeText(hw) {
+      if (!hw || typeof hw !== "object") return "🖥 未探测到硬件算力";
+      const label = hw.label || hw.cuda_device_name || "";
+      if (hw.effective_device === "cuda" || (!hw.effective_device && hw.cuda_available)) return `⚡ ${label || "NVIDIA CUDA"}`;
+      if (hw.effective_device === "mps" || (!hw.effective_device && hw.mps_available)) return `🍎 ${label || "Apple MPS"}`;
+      return `🖥 ${label || `CPU (${hw.cpu_count || 1} cores)`}`;
+    }
+
+    function modelToolsSummary(config) {
+      if (!config?.model_tools_enabled) return "纯 Harness 模式（不训练/不调用外部模型）";
+      const modes = [
+        config.model_pretrained_enabled !== false ? "开源预训练基座" : null,
+        config.model_training_enabled !== false ? "因果现训与独立训练" : null,
+      ].filter(Boolean);
+      const chosen = normalizeIdList(config.enabled_models);
+      const poolText = chosen.length ? chosen.join("、") : "后端全部已就绪模型工具";
+      const device = config.model_device || "auto";
+      const trainSec = isNum(Number(config.model_train_seconds)) ? Number(config.model_train_seconds) : 300;
+      const maxTrains = isNum(Number(config.model_max_trains_per_gen)) ? Number(config.model_max_trains_per_gen) : 3;
+      return `模型工具与独立训练模式（${modes.join(" + ") || "未选子模式"}）· 工具池：${poolText} · 设备 ${device}，单次训练 ≤ ${trainSec}s，每代 ≤ ${maxTrains} 次`;
+    }
+
+    function artifactDigestOf(item) {
+      return String(item?.digest || item?.artifact_digest || "").trim();
+    }
+
+    function metricNum(raw) {
+      if (isNum(raw)) return raw;
+      if (raw && typeof raw === "object") {
+        if (isNum(raw.score)) return raw.score;
+        if (isNum(raw.mean)) return raw.mean;
+      }
+      return null;
+    }
+
+    const ARTIFACT_PRE_METRIC_KEYS = ["calibration_pre", "calibration_pre_mean", "pre_mean"];
+    const ARTIFACT_UQ_METRIC_KEYS = ["calibration_uq", "calibration_uq_mean", "uq_mean", "mean"];
+    const ARTIFACT_PRIMARY_METRIC_KEYS = new Set([...ARTIFACT_PRE_METRIC_KEYS, ...ARTIFACT_UQ_METRIC_KEYS]);
+
+    function firstMetricNum(sources, keys) {
+      for (const src of sources) {
+        if (!src || typeof src !== "object") continue;
+        for (const key of keys) {
+          const val = metricNum(src[key]);
+          if (val !== null) return val;
+        }
+      }
+      return null;
+    }
+
+    function artifactMetricsOf(item) {
+      const m = (item?.metrics && typeof item.metrics === "object") ? item.metrics : {};
+      const pre = firstMetricNum([m, item], ARTIFACT_PRE_METRIC_KEYS);
+      const uq = firstMetricNum([m, item], ARTIFACT_UQ_METRIC_KEYS);
+      return { pre, uq, raw: m };
+    }
+
+    const HEX_TOKEN_RE = /\b[0-9a-fA-F]{8,64}\b/g;
+
+    /** Cross-reference trained artifacts against downstream candidates, relay stages, adoptions, and current incumbent. */
+    function artifactUsageMap(view) {
+      const out = new Map();
+      const rawArts = Array.isArray(view?.model_artifacts) ? view.model_artifacts : [];
+      const known = [];
+      const seenKnown = new Set();
+      for (const item of rawArts) {
+        const d = artifactDigestOf(item).toLowerCase();
+        if (d && !seenKnown.has(d)) {
+          seenKnown.add(d);
+          known.push(d);
+        }
+      }
+      if (!known.length) return out;
+
+      const matchRefs = (refs) => {
+        const matched = new Set();
+        for (const raw of (refs || [])) {
+          const ref = String(raw || "").trim().toLowerCase();
+          if (ref.length < 8) continue;
+          for (const full of known) {
+            if (full === ref || full.startsWith(ref)) matched.add(full);
+          }
+        }
+        return matched;
+      };
+
+      const candidateRefs = (cand) => {
+        if (Array.isArray(cand?.artifact_digests)) return matchRefs(cand.artifact_digests);
+        // Legacy fallback when artifact_digests is absent: inspect ONLY added (+) lines in template/ diffs
+        const addedTokens = [];
+        for (const ch of (cand?.changes || [])) {
+          if (!ch || typeof ch !== "object") continue;
+          if (!String(ch.path || "").startsWith("template/")) continue;
+          const lines = String(ch.patch || "").split("\n");
+          for (const line of lines) {
+            if (line.startsWith("+") && !line.startsWith("+++")) {
+              const hits = line.slice(1).match(HEX_TOKEN_RE);
+              if (hits) addedTokens.push(...hits);
+            }
+          }
+        }
+        return matchRefs(addedTokens);
+      };
+
+      const adoptedDigests = new Set(
+        (view?.adoptions || []).map((a) => String(a?.digest || "")).filter(Boolean),
+      );
+      const incDigest = String(view?.incumbent || "");
+      let incActive = null;
+      if (incDigest) {
+        const roundsRev = [...(view?.rounds || [])].reverse();
+        for (const r of roundsRev) {
+          for (const c of (r?.candidates || [])) {
+            if (String(c?.digest || "") === incDigest && Array.isArray(c?.artifact_digests)) {
+              incActive = matchRefs(c.artifact_digests);
+              break;
+            }
+          }
+          if (incActive !== null) break;
+        }
+      }
+
+      const perArt = new Map(known.map((d) => [d, []]));
+      for (const round of (view?.rounds || [])) {
+        if (!round || typeof round !== "object") continue;
+        const gen = Number(round.generation || 0);
+        const seenCands = new Set();
+        for (const cand of (round.candidates || [])) {
+          if (!cand || typeof cand !== "object") continue;
+          const cname = String(cand.name || "");
+          const cDig = String(cand.digest || "");
+          const label = cname ? `g${gen}${cname}` : `g${gen}`;
+          const dec = cand.decision && typeof cand.decision === "object" ? cand.decision : null;
+          const delta = isNum(dec?.delta) ? Number(dec.delta) : null;
+          const cStatus = String(cand.status || "");
+          const isAdopted = cStatus === "adopted" || (Boolean(cDig) && adoptedDigests.has(cDig));
+          const isEvaluated = isAdopted || Boolean(dec) || cStatus === "passed" || cStatus === "not_adopted";
+          if (!isEvaluated) continue;
+          const refs = candidateRefs(cand);
+          if (cDig) seenCands.add(cDig);
+          for (const d of refs) {
+            perArt.get(d).push({
+              label,
+              generation: gen,
+              status: isAdopted ? "adopted" : (cStatus || "not_adopted"),
+              adopted: isAdopted,
+              delta,
+            });
+          }
+        }
+        for (const stage of (round.relay_stages || [])) {
+          if (!stage || typeof stage !== "object" || !stage.finished) continue;
+          const rankings = new Map();
+          for (const rk of (stage.ranking || [])) {
+            if (rk && typeof rk === "object" && rk.name) rankings.set(String(rk.name), rk);
+          }
+          for (const cand of (stage.candidates || [])) {
+            if (!cand || typeof cand !== "object" || cand.carried_leader) continue;
+            const cname = String(cand.name || "");
+            if (!rankings.has(cname)) continue;
+            const cDig = String(cand.digest || "");
+            if (cDig && seenCands.has(cDig)) continue;
+            const refs = candidateRefs(cand);
+            if (!refs.size) continue;
+            if (cDig) seenCands.add(cDig);
+            const rk = rankings.get(cname);
+            const rDelta = isNum(rk?.mean_delta) ? Number(rk.mean_delta) : (isNum(rk?.delta) ? Number(rk.delta) : null);
+            const label = String(cand.label || `g${gen}r${stage.stage ?? ""}${cname}`);
+            for (const d of refs) {
+              perArt.get(d).push({
+                label,
+                generation: gen,
+                status: "relay_screened",
+                adopted: false,
+                delta: rDelta,
+              });
+            }
+          }
+        }
+      }
+
+      for (const d of known) {
+        const entries = perArt.get(d) || [];
+        const inIncumbent = incActive !== null ? incActive.has(d) : null;
+        const deltas = entries.map((e) => e.delta).filter((v) => isNum(v));
+        const bestDelta = deltas.length ? Math.max(...deltas) : null;
+        let status = "unused";
+        if (entries.some((e) => e.adopted) || inIncumbent === true) status = "adopted";
+        else if (entries.length) status = "tested_rejected";
+        out.set(d, { status, in_incumbent: inIncumbent, best_delta: bestDelta, candidates: entries });
+      }
+      return out;
+    }
+
+    function artifactUsageBadge(usage) {
+      if (!usage) return null;
+      if (usage.in_incumbent === true) return ["在任使用中", "success"];
+      if (usage.status === "adopted") return usage.in_incumbent === false ? ["已采纳·在任已移除", "info"] : ["已采纳", "success"];
+      if (usage.status === "tested_rejected") return ["已测未采纳", "warning"];
+      return ["未使用", "neutral"];
+    }
+
+    function lookupArtifactByDigest(artifacts, ref) {
+      const clean = String(ref || "").trim().toLowerCase();
+      if (!clean || !Array.isArray(artifacts)) return null;
+      return artifacts.find((a) => {
+        const d = artifactDigestOf(a).toLowerCase();
+        return d && (d === clean || d.startsWith(clean));
+      }) || null;
+    }
+
+    function formatCompactConfig(cfg, limit = 4) {
+      if (!cfg || typeof cfg !== "object") return "";
+      const entries = Object.entries(cfg)
+        .filter(([, v]) => v !== null && v !== undefined && (typeof v !== "object"))
+        .slice(0, limit)
+        .map(([k, v]) => `${k}=${v}`);
+      return entries.join(", ");
+    }
+
+    function ModelArtifactBadges({ artifacts, usageMap = null, onInspect }) {
+      const list = Array.isArray(artifacts) ? artifacts : [];
+      if (!list.length) return null;
+      return h("div", { className: "eg-chips", style: { marginTop: "6px" } }, list.map((item, idx) => {
+        const digest = artifactDigestOf(item);
+        const digKey = digest.toLowerCase();
+        const name = item?.name || item?.alias || short(digest) || `artifact-${idx + 1}`;
+        const trainer = item?.trainer || "";
+        const { pre, uq } = artifactMetricsOf(item);
+        const scoreBits = [
+          pre !== null ? `pre ${signed(pre, 3)}` : null,
+          uq !== null ? `uq ${signed(uq, 3)}` : null,
+        ].filter(Boolean).join(" / ");
+        const genLabel = isNum(item?.created_by_gen) ? `G${item.created_by_gen}` : isNum(item?.generation) ? `G${item.generation}` : "";
+        const usage = usageMap instanceof Map && digKey ? usageMap.get(digKey) : null;
+        const usageTag = artifactUsageBadge(usage);
+        const parentDig = String(item?.parent_artifact_digest || "").trim();
+        const hasScript = Boolean(item?.has_trainer_source || item?.trainer_source_file);
+        const optNote = String(item?.optimization_note || "").trim();
+        const titleBits = [`点击查看独立模型制品详情（${digest || name}）`];
+        if (parentDig) titleBits.push(`父制品：${short(parentDig)}`);
+        if (optNote) titleBits.push(`优化说明：${optNote}`);
+        return h("button", {
+          key: digest || `${name}-${idx}`,
+          type: "button",
+          className: "eg-artifact-chip",
+          "data-artifact-digest": digest,
+          title: titleBits.join("\n"),
+          onClick: onInspect ? () => onInspect(item) : undefined,
+        },
+        h("b", null, name),
+        trainer ? h(Tag, { tone: "info" }, trainer) : null,
+        genLabel ? h("span", { className: "eg-faint" }, genLabel) : null,
+        usageTag ? h(Tag, { tone: usageTag[1] }, usageTag[0]) : null,
+        usage && isNum(usage.best_delta) ? h("span", { className: toneClass(usage.best_delta, 4) }, `Δ ${signed(usage.best_delta, 4)}`) : null,
+        scoreBits ? h("span", { className: toneClass(uq ?? pre, 3) }, scoreBits) : null,
+        parentDig ? h("span", { className: "eg-faint", title: `衍生自父制品 ${parentDig}` }, `↳ ${parentDig.slice(0, 8)}`) : null,
+        hasScript ? h(Tag, { tone: "neutral" }, "脚本") : null,
+        digest ? h(Mono, null, short(digest)) : null);
+      }));
+    }
+
+    function ModelTrainFailures({ failures, artifacts = null, onInspectArtifact = null }) {
+      const list = Array.isArray(failures) ? failures : [];
+      if (!list.length) return null;
+      return h(Table, {
+        head: ["代", "名称", "训练器", "状态", "谱系 / 改动", ["耗时", "num"], "失败/超时原因"],
+        style: { marginTop: "6px" },
+      }, list.map((item, idx) => {
+        const gen = isNum(item?.generation) ? `G${item.generation}` : "–";
+        const name = item?.name || `attempt-${idx + 1}`;
+        const trainer = item?.trainer || "–";
+        const timedOut = Boolean(item?.timed_out);
+        const parentDig = String(item?.parent_artifact_digest || "").trim();
+        const parentObj = parentDig ? lookupArtifactByDigest(artifacts, parentDig) : null;
+        const optNote = String(item?.optimization_note || "").trim();
+        const cfgStr = formatCompactConfig(item?.config, 4);
+        const detailText = [optNote, cfgStr].filter(Boolean).join(" · ");
+        const sec = isNum(item?.seconds) ? `${plain(item.seconds, 1)}s` : "–";
+        const err = String(item?.error || "unknown error").trim();
+        return h("tr", { key: `${gen}-${name}-${idx}`, "data-train-failure": name },
+          h("td", null, gen),
+          h("td", null, h("b", null, name)),
+          h("td", null, h(Mono, null, trainer)),
+          h("td", null, timedOut ? h(Tag, { tone: "warning" }, "⏱ 超时") : h(Tag, { tone: "danger" }, "失败")),
+          h("td", { style: { overflowWrap: "anywhere" } },
+            parentDig ? h("div", null, "父：",
+              onInspectArtifact
+                ? h(Link, {
+                  onClick: () => onInspectArtifact(parentObj || { artifact_digest: parentDig, digest: parentDig, name: short(parentDig) }),
+                }, parentObj ? `${parentObj.name || short(parentDig)} (${parentDig.slice(0, 8)})` : short(parentDig))
+                : h(Mono, null, parentDig.slice(0, 12))) : null,
+            detailText ? h("div", { className: "eg-faint", title: detailText }, oneLine(detailText, 90)) : (!parentDig ? "–" : null)),
+          h("td", { className: "num" }, sec),
+          h("td", { title: err, style: { overflowWrap: "anywhere", maxWidth: "360px" } },
+            h("span", { className: timedOut ? "eg-warn" : "eg-bad" }, oneLine(err, 140))));
+      }));
+    }
+
+    function ArtifactDetailModal({ target, view = null, onInspect = null, onClose }) {
+      const digest = artifactDigestOf(target);
+      const { data: fetched, error } = useResource(digest ? Api.modelArtifactDetail(digest) : null);
+      if (!target) return null;
+      const mergedMetrics = {};
+      for (const src of [fetched?.metrics, target?.metrics]) {
+        if (src && typeof src === "object") {
+          for (const [k, v] of Object.entries(src)) {
+            if (v !== null && v !== undefined) mergedMetrics[k] = v;
+          }
+        }
+      }
+      const detail = (fetched && typeof fetched === "object")
+        ? { ...target, ...fetched, metrics: mergedMetrics }
+        : { ...target, metrics: mergedMetrics };
+      const { pre, uq, raw: rawMetrics } = artifactMetricsOf(detail);
+      const maxStage = detail.max_stage || "–";
+      const tasks = Array.isArray(detail.train_tasks) ? detail.train_tasks : [];
+      const extraMetrics = Object.entries(rawMetrics || {}).filter(([k]) => !ARTIFACT_PRIMARY_METRIC_KEYS.has(k));
+      const createdGen = isNum(detail.created_by_gen) ? detail.created_by_gen : isNum(detail.generation) ? detail.generation : null;
+      const usageMap = view ? artifactUsageMap(view) : null;
+      const usage = usageMap && digest ? usageMap.get(digest.toLowerCase()) : null;
+      const usageTag = artifactUsageBadge(usage);
+      const parentDig = String(detail.parent_artifact_digest || "").trim();
+      const parentObj = parentDig && view ? lookupArtifactByDigest(view.model_artifacts, parentDig) : null;
+      const optNote = String(detail.optimization_note || "").trim();
+      const extraFilesList = Array.isArray(detail.extra_files)
+        ? detail.extra_files
+        : (detail.extra_files && typeof detail.extra_files === "object" ? Object.keys(detail.extra_files) : []);
+      const hasTrainerSrc = Boolean(
+        detail.trainer_source_file || detail.has_trainer_source || detail.trainer_source_sha256 || detail.trainer_source,
+      );
+      const kvPairs = [
+        ["名称", detail.name || detail.alias || "–"],
+        ["制品摘要", h(Mono, null, digest || "–")],
+        ["训练器 / 类型", `${detail.trainer || "–"}${detail.kind ? ` · ${detail.kind}` : ""}`],
+        ...(usageTag ? [[
+          "下游采纳与消融",
+          h(Fragment, null,
+            h(Tag, { tone: usageTag[1] }, usageTag[0]),
+            isNum(usage.best_delta) ? h("span", { className: toneClass(usage.best_delta, 4), style: { marginLeft: "6px" } }, `最佳配对 Δ ${signed(usage.best_delta, 4)}`) : null,
+            (usage.candidates || []).length ? h("div", { className: "eg-faint", style: { marginTop: "4px" } },
+              "引用候选：",
+              usage.candidates.map((c) => `${c.label} (${c.status}${isNum(c.delta) ? `, Δ ${signed(c.delta, 4)}` : ""})`).join("、"))
+              : h("div", { className: "eg-faint", style: { marginTop: "4px" } },
+                usage.in_incumbent === true ? "继承自在任版本（本轮暂无新增候选引用）" : "尚无候选模板引用")),
+        ]] : []),
+        ...(parentDig ? [[
+          "父制品谱系",
+          onInspect
+            ? h(Fragment, null,
+              h(Link, {
+                onClick: () => onInspect(parentObj || { artifact_digest: parentDig, digest: parentDig, name: short(parentDig) }),
+              }, parentObj?.name || short(parentDig)),
+              " ",
+              h(Mono, null, short(parentDig)))
+            : h(Fragment, null,
+              h(Mono, null, parentDig),
+              parentObj?.name ? ` (${parentObj.name})` : ""),
+        ]] : []),
+        ...(optNote ? [["优化说明", optNote]] : []),
+        ["训练阶段上限 (max_stage)", h(Fragment, null,
+          h(Mono, null, maxStage),
+          maxStage === "calibration_fit_prefix" ? h(Fragment, null, " ", h(Tag, { tone: "success" }, "双折零泄漏前缀")) : null)],
+        ["训练任务 (train_tasks)", tasks.length ? tasks.join("、") : "–"],
+        ["权重文件", detail.weights_file ? h(Mono, null, detail.weights_file) : "–"],
+        ...(extraFilesList.length ? [["附加文件", extraFilesList.map((ef, i) => h(Fragment, { key: ef }, i ? "、" : "", h(Mono, null, ef)))]] : []),
+        ["权重 SHA-256", detail.weights_sha256 ? h(Mono, null, detail.weights_sha256) : "–"],
+        ...(hasTrainerSrc ? [[
+          "训练脚本存档",
+          h(Fragment, null,
+            h(Mono, null, detail.trainer_source_file || "trainer_source.py"),
+            " ",
+            h(Tag, { tone: "info" }, "只读存档 · 推理绝不执行"),
+            detail.trainer_source_sha256 ? h("div", { className: "eg-faint", style: { marginTop: "2px" } }, "SHA-256: ", h(Mono, null, short(detail.trainer_source_sha256))) : null),
+        ]] : []),
+        ["代码摘要", detail.code_digest ? h(Mono, null, detail.code_digest) : "–"],
+        ["样本外校准指标", h(Fragment, null,
+          h("span", null, "calibration_pre: ", h("b", { className: toneClass(pre, 3) }, pre !== null ? signed(pre, 4) : "–")),
+          " · ",
+          h("span", null, "calibration_uq: ", h("b", { className: toneClass(uq, 3) }, uq !== null ? signed(uq, 4) : "–")),
+          extraMetrics.length ? h("div", { className: "eg-faint", style: { marginTop: "4px" } },
+            extraMetrics.map(([k, v]) => `${k}: ${isNum(v) ? plain(v, 4) : JSON.stringify(v)}`).join(" · ")) : null)],
+        ["创建来源", [detail.created_by_run || null, createdGen !== null ? `第 ${createdGen} 代` : null, detail.created_at ? when(detail.created_at, true) : null].filter(Boolean).join(" · ") || "–"],
+      ];
+      const content = h(Fragment, null,
+        error ? h(Alert, { tone: "warning" }, `无法拉取完整制品清单（${error.message}），以下显示账本摘要：`) : null,
+        detail.trainer_source_error ? h(Alert, { tone: "danger" }, `只读训练脚本校验失败：${detail.trainer_source_error}`) : null,
+        h(KV, { pairs: kvPairs }),
+        detail.trainer_source ? h(Details, {
+          key: `trainer-src-${digest}`,
+          summary: `查看只读训练脚本 ${detail.trainer_source_file || "trainer_source.py"}${detail.trainer_source_truncated ? "（已截断）" : ""}`,
+        }, h("pre", { className: "eg-pre" }, detail.trainer_source)) : null,
+        detail.tensor_schema && Object.keys(detail.tensor_schema).length ? h(Fragment, null,
+          h("div", { className: "eg-label" }, "张量模式 (tensor_schema)"),
+          h("pre", { className: "eg-pre" }, JSON.stringify(detail.tensor_schema, null, 2))) : null,
+        detail.feature_schema && Object.keys(detail.feature_schema).length ? h(Fragment, null,
+          h("div", { className: "eg-label" }, "特征模式 (feature_schema)"),
+          h("pre", { className: "eg-pre" }, JSON.stringify(detail.feature_schema, null, 2))) : null,
+        detail.config && Object.keys(detail.config).length ? h(Fragment, null,
+          h("div", { className: "eg-label" }, "训练配置 (config)"),
+          h("pre", { className: "eg-pre" }, JSON.stringify(detail.config, null, 2))) : null);
+      if (typeof P.Modal === "function") {
+        return h(P.Modal, {
+          open: true,
+          onClose,
+          title: `独立模型制品：${detail.name || short(digest)}`,
+          closeLabel: "关闭",
+          footer: h(Button, { variant: "primary", onClick: onClose }, "关闭"),
+        }, content);
+      }
+      return h("div", { className: "eg-modal-backdrop", role: "dialog", "aria-modal": "true", onClick: (e) => { if (e.target === e.currentTarget) onClose(); } },
+        h("div", { className: "eg-modal" },
+          h("div", { className: "eg-modal-head" },
+            h("h2", null, `独立模型制品：${detail.name || short(digest)}`),
+            h(Button, { onClick: onClose }, "关闭")),
+          content));
+    }
+
+    function ModelToolsPanel({ catalog, values, setValues, probed: externalProbed = null, onProbed = null }) {
+      const [localProbed, setLocalProbed] = useState(null);
+      const [refreshing, setRefreshing] = useState(false);
+      const [refreshErr, setRefreshErr] = useState("");
+      const [checks, setChecks] = useState({});
+
+      const probed = externalProbed ?? localProbed;
+      const mt = probed || catalog?.model_tools || null;
+      const enabled = values.model_tools_enabled === true || values.model_tools_enabled === "true";
+      const pretrainedOn = values.model_pretrained_enabled === true || values.model_pretrained_enabled === "true";
+      const trainingOn = values.model_training_enabled === true || values.model_training_enabled === "true";
+      const selectedList = normalizeIdList(values.enabled_models);
+      const selectedSet = new Set(selectedList);
+      const groups = (Array.isArray(mt?.groups) && mt.groups.length) ? mt.groups : FALLBACK_MODEL_TOOL_GROUPS;
+      const modelCategory = new Map();
+      const modelInfo = new Map();
+      for (const g of groups) {
+        for (const m of (g.models || [])) {
+          modelCategory.set(m.id, g.category);
+          modelInfo.set(m.id, m);
+        }
+      }
+      const isSupported = (id) => {
+        const info = modelInfo.get(id);
+        return !(info && (info.supported === false || info.status === "unsupported"));
+      };
+      const isCategoryOn = (id) => {
+        const cat = modelCategory.get(id);
+        if (cat === "pretrained") return pretrainedOn;
+        if (cat === "trainer") return trainingOn;
+        return true;
+      };
+      const allReadyModels = Array.isArray(mt?.ready_models)
+        ? mt.ready_models
+        : groups.flatMap((g) => (g.models || []).filter((m) => m.status === "ready").map((m) => m.id));
+      const readyModels = allReadyModels.filter((id) => isCategoryOn(id) && isSupported(id));
+      const selectedUnknown = selectedList.filter((id) => !modelInfo.has(id));
+      const selectedUnsupported = selectedList.filter((id) => modelInfo.has(id) && !isSupported(id));
+      const selectedActive = selectedList.filter((id) => modelInfo.has(id) && isCategoryOn(id) && isSupported(id));
+      const selectedActiveCount = selectedActive.length;
+      const onlyBuiltinSelected = selectedUnsupported.length === 0
+        && selectedUnknown.length === 0
+        && selectedActive.length > 0
+        && selectedActive.every((id) => Boolean(modelInfo.get(id)?.builtin));
+      const builtinIds = groups.flatMap((g) => (g.models || [])
+        .filter((m) => Boolean(m.builtin) && isSupported(m.id))
+        .map((m) => m.id));
+
+      const refreshCapabilities = async () => {
+        if (refreshing) return;
+        setRefreshing(true);
+        setRefreshErr("");
+        try {
+          const fresh = await api(Api.modelTools);
+          if (typeof onProbed === "function") onProbed(fresh);
+          else setLocalProbed(fresh);
+          setChecks({});
+        } catch (failure) {
+          setRefreshErr(`探测失败：${failure.message}`);
+        } finally {
+          setRefreshing(false);
+        }
+      };
+
+      const checkOne = async (modelId) => {
+        setChecks((old) => ({ ...old, [modelId]: { pending: true } }));
+        try {
+          const out = await api(Api.modelToolCheck, {
+            body: { model_id: modelId, device: values.model_device || "auto" },
+          });
+          setChecks((old) => ({ ...old, [modelId]: out }));
+        } catch (failure) {
+          setChecks((old) => ({ ...old, [modelId]: { ok: false, status: "error", error: failure.message } }));
+        }
+      };
+
+      const toggleModel = (modelId, on) => {
+        setValues((old) => {
+          const next = new Set(normalizeIdList(old.enabled_models));
+          if (on) next.add(modelId);
+          else next.delete(modelId);
+          return { ...old, enabled_models: [...next] };
+        });
+      };
+
+      const applyPreset = (pre, train) => {
+        setValues((old) => ({ ...old, model_pretrained_enabled: pre, model_training_enabled: train }));
+      };
+
+      const applyBuiltinOnly = () => {
+        setValues((old) => ({
+          ...old,
+          model_pretrained_enabled: false,
+          model_training_enabled: true,
+          enabled_models: builtinIds.length ? builtinIds : ["builtin_ridge_mlp"],
+        }));
+      };
+
+      const presets = [
+        { key: "pretrained_only", label: "仅开源基座调用", pre: true, train: false },
+        { key: "both", label: "开源基座 + 自主训练", pre: true, train: true },
+        { key: "train_only", label: "仅自主训练", pre: false, train: true },
+      ];
+
+      return h(Card, {
+        title: "4. 预测模型工具与独立训练模式",
+        hint: "独立于上方「LLM 智能体模型」：决定预测程序与评审智能体是否可调用开源预训练基座，或按需因果现训与训练独立模型制品。",
+      },
+      h("label", { className: "eg-toggle-row" },
+        h("span", { className: "eg-toggle-left" },
+          h("span", { className: "eg-toggle-switch", "data-on": String(enabled) },
+            h("input", {
+              type: "checkbox",
+              role: "switch",
+              name: "model_tools_enabled",
+              checked: enabled,
+              onChange: (event) => setValues((old) => ({ ...old, model_tools_enabled: event.target.checked })),
+            }),
+            h("span", { className: "eg-toggle-knob" })),
+          "启用预测模型工具与独立训练（默认关闭）"),
+        h(Tag, { tone: enabled ? "info" : "neutral" }, enabled ? "Mode B · 模型工具已开启" : "Mode A · 纯 Harness")),
+      h("p", { className: "eg-hint", style: { marginBottom: enabled ? "8px" : 0 } },
+        "默认关闭，沿用现有不训练的纯 Harness 轻量 CPU 进化方案；开启后可调用开源预测模型与按需独立训练，且不耽误普通 Harness 进化。"),
+      enabled ? h(Fragment, null,
+        h("div", { className: "eg-mt-bar" },
+          h("div", { className: "eg-mt-bar-info" },
+            h("b", null, hardwareBadgeText(mt?.hardware)),
+            mt?.model_runtime_ready
+              ? h(Tag, { tone: "success" }, "model-python 已就绪")
+              : h(Tag, { tone: "warning" }, "model-python 未就绪"),
+            mt?.hardware?.torch_version
+              ? h("span", { className: "eg-faint" }, `PyTorch ${mt.hardware.torch_version}`)
+              : (mt?.model_runtime_ready ? h("span", { className: "eg-faint" }, "未安装 PyTorch（仅 CPU / GBDT）") : null),
+            isNum(mt?.artifact_count) && mt.artifact_count > 0
+              ? h("span", { className: "eg-faint" }, `已有 ${mt.artifact_count} 个独立模型制品`)
+              : null),
+          h(Button, {
+            variant: "outline",
+            disabled: refreshing,
+            onClick: refreshCapabilities,
+          }, refreshing ? "正在探测…" : "刷新探测")),
+        refreshErr ? h(Alert, { tone: "warning" }, refreshErr) : null,
+        !mt ? h(Alert, { tone: "info" }, "当前目录未携带模型工具能力探测结果，可点击「刷新探测」查询后端算力与依赖。")
+          : !mt.model_runtime_ready ? (onlyBuiltinSelected
+            ? h(Alert, { tone: "info" },
+              h("b", null, "零依赖内置训练器模式就绪："),
+              "后端尚未安装独立 model-python，但当前仅启用内置训练器（",
+              h(Mono, null, selectedActive.join(", ")),
+              "），可直接以 CPU 模式通过启动前检查。如需开源基座或外部训练器，请运行 ",
+              h(Mono, null, mt.recommended_setup || "ecogym setup --with-models"), "。")
+            : h(Alert, { tone: "warning" },
+              h("div", null,
+                h("b", null, "后端尚未安装独立 model-python 运行时："),
+                "请先在本机运行 ", h(Mono, null, mt.recommended_setup || "ecogym setup --with-models"),
+                "（支持 ", h(Mono, null, "--profile core|gbdt|tsfm|tabfm|all"), "），或通过 ",
+                h(Mono, null, "ecogym dsh remote"), " 切换至远程 GPU 后端（如 Colab L4）。",
+                "当前留空或包含外部模型时，启动前检查将拒绝运行；若仅做零依赖 CPU 试跑，可仅启用内置训练器 ",
+                h(Mono, null, "builtin_ridge_mlp"), "。"),
+              h("div", { className: "eg-actions", style: { marginTop: "8px" } },
+                h("button", {
+                  type: "button",
+                  className: "eg-mt-mini-btn",
+                  "data-use-builtin-only": "1",
+                  onClick: applyBuiltinOnly,
+                }, "仅用内置训练器试跑（builtin_ridge_mlp）")))) : null,
+        h("div", { className: "eg-field", style: { marginTop: "12px" } },
+          h("span", null, "能力组合预设与子开关"),
+          h("div", { className: "eg-actions" }, presets.map((p) => h(Button, {
+            key: p.key,
+            variant: pretrainedOn === p.pre && trainingOn === p.train ? "primary" : "outline",
+            onClick: () => applyPreset(p.pre, p.train),
+          }, p.label))),
+          h("div", { className: "eg-checks", style: { marginTop: "8px" } },
+            h("label", { className: "eg-check" },
+              h("input", {
+                type: "checkbox",
+                name: "model_pretrained_enabled",
+                checked: pretrainedOn,
+                onChange: (event) => setValues((old) => ({ ...old, model_pretrained_enabled: event.target.checked })),
+              }),
+              "允许调用开源预训练模型（TSFM 时序基座与 TabFM 表格上下文基座）"),
+            h("label", { className: "eg-check" },
+              h("input", {
+                type: "checkbox",
+                name: "model_training_enabled",
+                checked: trainingOn,
+                onChange: (event) => setValues((old) => ({ ...old, model_training_enabled: event.target.checked })),
+              }),
+              "允许因果现训与单独训练模型（按任务因果现训 + 独立模型制品训练）"))),
+        !pretrainedOn && !trainingOn ? h(Alert, { tone: "danger" },
+          "已开启预测模型工具模式，请至少勾选「允许调用开源预训练模型」或「允许因果现训与单独训练模型」之一。") : null,
+        selectedUnsupported.length > 0 ? h(Alert, { tone: "danger" },
+          `当前白名单包含当前版本暂不支持的实验性模型（${selectedUnsupported.join("、")}），请取消勾选后再启动。`) : null,
+        selectedUnknown.length > 0 ? h(Alert, { tone: "danger" },
+          `当前白名单包含未知模型 ID（${selectedUnknown.join("、")}），请点击「清空勾选」重置后再启动。`) : null,
+        (pretrainedOn || trainingOn) && selectedList.length > 0 && selectedUnsupported.length === 0 && selectedUnknown.length === 0 && selectedActiveCount === 0 ? h(Alert, { tone: "warning" },
+          "当前白名单勾选的模型均属于已关闭的子能力类别，实际生效的模型工具将为空；请取消勾选、点击「清空」或重新开启对应子开关。") : null,
+        h(Alert, { tone: "info" },
+          h("b", null, "不耽误普通 Harness 进化："),
+          "开源模型调用与独立训练只是候选工具进化分支之一，与纯 Harness 候选在同一配对统计门控下公平竞争；GPU 推理/训练与裁判 CPU 槽解耦，不会阻塞纯 CPU 回合。"),
+        h("div", { className: "eg-actions", style: { marginTop: "12px", justifyContent: "space-between" } },
+          h("span", { className: "eg-hint", style: { margin: 0 } },
+            selectedList.length
+              ? `已白名单勾选 ${selectedList.length} 项模型工具`
+              : (mt && !mt.model_runtime_ready
+                ? "未单独勾选（未安装 model-python 时留空将被启动前检查拒绝；可先安装或点右侧仅选内置训练器）"
+                : "未单独勾选（留空 = 自动开放后端所有已开启类别的可用模型工具）")),
+          h("div", { className: "eg-actions" },
+            h("button", {
+              type: "button",
+              className: "eg-mt-mini-btn",
+              disabled: readyModels.length === 0,
+              onClick: () => setValues((old) => ({ ...old, enabled_models: readyModels })),
+            }, `勾选已就绪（${readyModels.length}）`),
+            selectedList.length ? h("button", {
+              type: "button",
+              className: "eg-mt-mini-btn",
+              onClick: () => setValues((old) => ({ ...old, enabled_models: [] })),
+            }, mt && !mt.model_runtime_ready ? "清空勾选" : "清空（自动全部就绪）") : null)),
+        h("div", { className: "eg-mt-groups" }, groups.map((group) => {
+          const groupOff = (group.category === "pretrained" && !pretrainedOn)
+            || (group.category === "trainer" && !trainingOn);
+          return h("div", { key: group.id, className: "eg-mt-group" },
+            h("div", { className: "eg-mt-group-head" },
+              h("span", null, group.label),
+              h(Tag, { tone: groupOff ? "neutral" : "info" },
+                group.category === "pretrained" ? "开源预训练基座" : "因果现训 / 独立训练")),
+            h("div", { className: "eg-mt-grid" }, (group.models || []).map((item) => {
+              const isChecked = selectedSet.has(item.id);
+              const isUnsupported = item.supported === false || item.status === "unsupported";
+              const chk = checks[item.id];
+              const effectiveStatus = isUnsupported
+                ? "unsupported"
+                : (chk && !chk.pending ? (chk.ok ? "ready" : (chk.status || "error")) : (item.status || "missing_dep"));
+              const [statusLabel, statusTone] = MODEL_TOOL_STATUS[effectiveStatus] || [effectiveStatus, "neutral"];
+              return h("div", {
+                key: item.id,
+                className: "eg-mt-item",
+                "data-checked": String(isChecked),
+                "data-dim": String(groupOff || isUnsupported),
+              },
+              h("div", { className: "eg-mt-item-top" },
+                h("label", { className: "eg-mt-item-check" },
+                  h("input", {
+                    type: "checkbox",
+                    name: `model_tool_${item.id}`,
+                    "data-model-id": item.id,
+                    checked: isChecked,
+                    disabled: (groupOff || isUnsupported) && !isChecked,
+                    onChange: (event) => toggleModel(item.id, event.target.checked),
+                  }),
+                  h("span", null, item.name)),
+                h(Tag, { tone: statusTone, title: item.reason || "" }, statusLabel)),
+              item.description ? h("div", { className: "eg-mt-item-desc" }, item.description) : null,
+              isUnsupported && item.reason
+                ? h("div", { className: "eg-faint", style: { fontSize: "11.5px", marginTop: "2px" } }, item.reason)
+                : null,
+              h("div", { className: "eg-mt-item-foot" },
+                h("span", null, h(Mono, null, item.id), (!isUnsupported && effectiveStatus !== "cuda_only" && item.device) ? ` · ${item.device}` : ""),
+                h("button", {
+                  type: "button",
+                  className: "eg-mt-mini-btn",
+                  "data-check-model": item.id,
+                  disabled: Boolean(chk?.pending) || isUnsupported,
+                  title: isUnsupported ? (item.reason || "当前版本暂不支持") : "",
+                  onClick: () => checkOne(item.id),
+                }, isUnsupported ? "暂不支持" : (chk?.pending ? "检测中…" : "检测"))),
+              chk && !chk.pending ? h("div", {
+                className: chk.ok ? "eg-good" : "eg-bad",
+                style: { fontSize: "11.5px", marginTop: "2px", overflowWrap: "anywhere" },
+              }, chk.ok
+                ? `可用 · ${chk.device || values.model_device || "auto"}${isNum(chk.elapsed_ms) ? ` · ${chk.elapsed_ms}ms` : ""}${chk.cached ? "（缓存）" : ""}`
+                : (chk.error || `检测未通过（${chk.status || "error"}）`)) : null);
+            })));
+        })),
+        h(Details, { summary: "训练护栏与设备设置（设备选择、单次训练时限、每代最大训练次数）" },
+          h("div", { className: "eg-form", style: { marginTop: "10px" } },
+            h("label", { className: "eg-field" }, h("span", null, "算力设备 (model_device)"),
+              h("select", {
+                className: "eg-input",
+                name: "model_device",
+                value: values.model_device || "auto",
+                onChange: (event) => setValues((old) => ({ ...old, model_device: event.target.value })),
+              },
+              h("option", { value: "auto" }, "auto（自动：CUDA → MPS → CPU）"),
+              h("option", { value: "cuda" }, "cuda（NVIDIA GPU）"),
+              h("option", { value: "mps" }, "mps（Apple Silicon MPS）"),
+              h("option", { value: "cpu" }, "cpu（仅 CPU）")),
+              h("small", null, "控制宿主 ModelBroker 推理与训练的目标设备。")),
+            h("label", { className: "eg-field" }, h("span", null, "单次独立训练时限（秒）"),
+              h("input", {
+                className: "eg-input",
+                type: "number",
+                name: "model_train_seconds",
+                min: 10,
+                step: 30,
+                value: values.model_train_seconds ?? 300,
+                onChange: (event) => setValues((old) => ({ ...old, model_train_seconds: event.target.value })),
+              }),
+              h("small", null, "单次独立模型训练墙钟上限（默认 300 秒）。")),
+            h("label", { className: "eg-field" }, h("span", null, "每代最大独立训练次数"),
+              h("input", {
+                className: "eg-input",
+                type: "number",
+                name: "model_max_trains_per_gen",
+                min: 0,
+                max: 20,
+                step: 1,
+                value: values.model_max_trains_per_gen ?? 3,
+                onChange: (event) => setValues((old) => ({ ...old, model_max_trains_per_gen: event.target.value })),
+              }),
+              h("small", null, "限制每代发起独立训练的次数，防止挤占普通 Harness 进化预算（默认 3 次）。"))))) : null);
+    }
+
     /** The run's settings; advice for its agents is written on the 专家 page (one form for every run). */
     function ConfigCard({ view, catalog, go }) {
       const config = view.config || {};
@@ -4701,6 +5625,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           ["回合预算", `${config.minutes} 分钟，${Number(config.tokens || 0).toLocaleString()} 计费 token`],
           ["内循环模型", config.model || "由 Harness 决定"],
           ["评审智能体", `${config.evolver_model}${(config.evolver_models || []).length ? `（轮换：${config.evolver_models.join("、")}）` : ""}，${config.evolver_minutes} 分钟，${Number(config.evolver_tokens || 0).toLocaleString()} 计费 token`],
+          ["预测模型工具", modelToolsSummary(config)],
           ["方法调查", ({ autonomous: "由评审智能体自主调查", supplied: "提供已登记的外部方法" })[config.method_research] || "沿用内部证据与存档"],
           ["提交选择", ({ "walk_forward/1": "双折因果前滚检验", "best_local/1": "保留最高分合格提交", "rolling_blocks/1": "要求多窗口一致" })[config.local_selection] || "使用最后一次合格提交"],
           ["并发 / 重试", `${config.concurrency} / ${config.retries}`],
@@ -4788,7 +5713,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     function NewEvolutionForm({ go, catalog }) {
       const SAVED_SCHEMA = 6;
       const suites = catalog?.suites || [];
-      const defaults = catalog?.evolve_defaults || {};
+      const defaults = { ...MODEL_TOOL_DEFAULTS, ...(catalog?.evolve_defaults || {}) };
       const routes = useModelRoutes(catalog);
       const recommended = suites.find((item) => item.recommended) || suites[0];
       const buildInitialValues = (rawSaved = null) => {
@@ -4808,6 +5733,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         const start = { suite: chosen?.id || "", label: "",
           ...Object.fromEntries(fieldKeys.map((key) => {
             const raw = saved[key] ?? defaults[key] ?? "";
+            if (key === "enabled_models") return [key, normalizeIdList(raw)];
             return [key, Array.isArray(raw) ? raw.join(", ") : raw];
           })) };
         if (start.method_research === "supplied" && !catalog?.method_registry_available) {
@@ -4820,6 +5746,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const [values, setValues] = useState(() => buildInitialValues());
       const [busy, setBusy] = useState(false);
       const [problem, setProblem] = useState("");
+      const [probedModelTools, setProbedModelTools] = useState(null);
       const resetDefaults = () => {
         try { localStorage.removeItem(SAVED); } catch {}
         setValues((old) => buildInitialValues({
@@ -4937,8 +5864,18 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         if (busy) return;
         setProblem("");
         if (!values.suite) return setProblem("请选择任务组");
+        const mtEnabled = values.model_tools_enabled === true || values.model_tools_enabled === "true";
+        const mtPretrained = values.model_pretrained_enabled === true || values.model_pretrained_enabled === "true";
+        const mtTraining = values.model_training_enabled === true || values.model_training_enabled === "true";
+        if (mtEnabled && !mtPretrained && !mtTraining) {
+          return setProblem("已开启预测模型工具模式，请至少启用「允许调用开源预训练模型」或「允许因果现训与单独训练模型」之一");
+        }
         const body = { suite: values.suite, label: values.label.trim() };
         for (const key of new Set([...Object.keys(defaults), "evolver_models"])) {
+          if (key === "enabled_models") {
+            body[key] = normalizeIdList(values[key]);
+            continue;
+          }
           if (typeof defaults[key] === "boolean") {
             body[key] = values[key] === true || values[key] === "true";
             continue;
@@ -4953,6 +5890,50 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           }
           const value = String(values[key] ?? "").trim();
           if (value !== "") body[key] = typeof defaults[key] === "number" ? Number(value) : value;
+        }
+        if (mtEnabled) {
+          if (body.enabled_models.length > 0) {
+            const liveMt = probedModelTools || catalog?.model_tools || null;
+            const mtGroups = (Array.isArray(liveMt?.groups) && liveMt.groups.length)
+              ? liveMt.groups
+              : FALLBACK_MODEL_TOOL_GROUPS;
+            const catById = new Map();
+            const infoById = new Map();
+            for (const g of mtGroups) {
+              for (const m of (g.models || [])) {
+                catById.set(m.id, g.category);
+                infoById.set(m.id, m);
+              }
+            }
+            const unknownSelected = body.enabled_models.filter((id) => !infoById.has(id));
+            if (unknownSelected.length > 0) {
+              return setProblem(`已勾选包含未知模型 ID：${unknownSelected.join("、")}，请点击「清空勾选」后再启动`);
+            }
+            const unsupportedSelected = body.enabled_models.filter((id) => {
+              const info = infoById.get(id);
+              return info && (info.supported === false || info.status === "unsupported");
+            });
+            if (unsupportedSelected.length > 0) {
+              return setProblem(`已勾选包含当前版本暂不支持的模型：${unsupportedSelected.join("、")}，请取消勾选后再启动`);
+            }
+            const hasActive = body.enabled_models.some((id) => {
+              const info = infoById.get(id);
+              if (info && (info.supported === false || info.status === "unsupported")) return false;
+              const cat = catById.get(id);
+              if (cat === "pretrained") return mtPretrained;
+              if (cat === "trainer") return mtTraining;
+              return true;
+            });
+            if (!hasActive) {
+              return setProblem("已勾选的模型均属于当前关闭的类别，请调整模型勾选或重新开启对应类别开关");
+            }
+          }
+          if (!Number.isFinite(body.model_train_seconds) || body.model_train_seconds <= 0) {
+            return setProblem("单次独立训练时限必须是大于 0 的数字");
+          }
+          if (!Number.isInteger(body.model_max_trains_per_gen) || body.model_max_trains_per_gen < 0) {
+            return setProblem("每代最大独立训练次数必须是非负整数");
+          }
         }
         try { localStorage.setItem(SAVED, JSON.stringify({ ...body, label: undefined, _schema: SAVED_SCHEMA })); } catch {}
         setBusy(true);
@@ -5103,6 +6084,13 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h("div", { style: { marginTop: "12px" } },
             h(ModelBenchmarkBox, { routes, onApply: (picked) => setValues((old) => ({ ...old, model: picked, evolver_model: picked })) })),
           catalog?.models?.error ? h(Alert, { tone: "warning" }, `读取 DSH 的模型设置失败：${catalog.models.error}`) : null),
+        h(ModelToolsPanel, {
+          catalog,
+          values,
+          setValues,
+          probed: probedModelTools,
+          onProbed: setProbedModelTools,
+        }),
         h(Card, null, h(Details, { summary: "高级设置：Token 预算、并发、服务故障时怎么办、复核" },
           h("div", { className: "eg-form", style: { marginTop: "10px" } },
             field("repeats", "每个版本每个任务的回合数", { type: "number", min: 1, max: 5, step: 1 }, "多跑几次能看清回合间的随机差异"),
@@ -5311,7 +6299,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       ls: "列目录", skill: "技能", todo_write: "待办", job_output: "后台输出", job_kill: "停后台任务", task: "子智能体",
       web_search: "网页搜索", web_fetch: "读网页" };
     const ECOGYM_TOOLS = { check_candidate: "检查候选", screen_templates: "批量试模板", reset_candidate: "重置候选", task_info: "剩余预算", note: "记笔记",
-      ask_expert: "问专家", evaluate_local: "本地检验", submit: "提交" };
+      ask_expert: "问专家", evaluate_local: "本地检验", submit: "提交",
+      list_model_tools: "查看模型工具", probe_pretrained_model: "试测预训练模型", train_standalone_model: "训练独立模型" };
     const ECOGYM_PREFIX = "mcp__ecogym__";
     const WRITE_TOOLS = ["edit", "multi_edit", "write"];
 
@@ -5339,6 +6328,11 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       if (tool === "screen_templates") return `${(args.variants || []).length} 个变体：${(args.variants || []).join("、")}`;
       if (tool === "note") return `[${NOTE_KIND[args.kind] || args.kind}] ${args.text || ""}`;
       if (tool === "ask_expert") return args.question || "";
+      if (tool === "probe_pretrained_model") return `${args.model_id || ""}${args.scope ? ` (${args.scope})` : ""}`;
+      if (tool === "train_standalone_model") {
+        const parentTag = args.parent_artifact_digest ? ` ← ${String(args.parent_artifact_digest).slice(0, 8)}` : "";
+        return `${args.name || ""}${args.trainer_or_script ? ` · ${args.trainer_or_script}` : ""}${parentTag}`;
+      }
       if (args.name) return `候选 ${args.name}`;
       return Object.keys(args).length ? call.target : "";
     }
@@ -5362,6 +6356,12 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       if (tool === "evaluate_local") return `本地 ${signed(data.score, 3)} · ${data.status}`;
       if (tool === "submit") return `${data.accepted ? "已接受" : "未接受"} · 本地 ${signed(data.score, 3)}`;
       if (tool === "note" || tool === "ask_expert") return data.recorded ? "已记下" : "";
+      if (tool === "list_model_tools") {
+        const preList = data.pretrained_models || data.pretrained || [];
+        return `${preList.length} 基座 · ${(data.trainers || []).length} 训练器`;
+      }
+      if (tool === "probe_pretrained_model") return isNum(data.gain) ? `增益 ${signed(data.gain, 4)}` : "";
+      if (tool === "train_standalone_model") return data.artifact_digest ? `制品 ${short(data.artifact_digest)}` : "";
       return "";
     }
 
@@ -5469,6 +6469,14 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       }
       if (item.tool === "note") return h(Fragment, null, head, h("span", { className: "eg-chip" }, NOTE_KIND[args.kind] || args.kind), " ", args.text);
       if (item.tool === "ask_expert") return h(Fragment, null, head, args.question);
+      if (item.tool === "train_standalone_model") {
+        const digest = result.artifact_digest || result.digest;
+        return h(Fragment, null, head, `独立模型 ${args.name || result.name || ""}`,
+          args.trainer_or_script ? `（${args.trainer_or_script}）` : "",
+          args.parent_artifact_digest ? h(Fragment, null, " ← ", h(Mono, null, String(args.parent_artifact_digest).slice(0, 8))) : null,
+          digest ? h(Fragment, null, " → ", h(Mono, null, short(digest))) : null,
+          args.optimization_note ? h("div", { className: "eg-faint" }, `优化说明：${args.optimization_note}`) : null);
+      }
       return h(Fragment, null, head, h(Mono, null, JSON.stringify(args)));
     }
 

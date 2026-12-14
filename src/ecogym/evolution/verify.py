@@ -71,15 +71,24 @@ import numpy as np
 
 from ..episodes.agent import Cancelled
 from ..episodes.history import fold_episode
+from ..episodes.judge import JUDGE_PROTOCOL as JUDGE_PROTOCOL
 from ..episodes.judge import (
-    JUDGE_PROTOCOL,
     file_digest,
     judge_program,
+    judge_protocol_for,
     judge_steady,
     load_predictions,
     reference_scores,
     save_predictions,
     score_usable,
+)
+from ..episodes.models import (
+    ArtifactError,
+    ModelToolsContext,
+    canonical_model_tools_conditions,
+    get_artifact,
+    scan_harness_model_tools,
+    verify_artifact,
 )
 from ..episodes.providers import canonical
 from ..episodes.runner import EpisodeConfig, run_episode
@@ -138,8 +147,12 @@ def holdout_conditions(config: EvolveConfig) -> dict[str, Any]:
     seed's 4-minute deepseek-v4-flash episode on Sonoma, from the smoke run, stood in an 8-minute pjlab one)."""
 
     model = canonical(config.model) if config.model else None
-    return _selection_conditions({"model": model, "minutes": float(config.minutes), "tokens": int(config.tokens)},
+    cond = _selection_conditions({"model": model, "minutes": float(config.minutes), "tokens": int(config.tokens)},
                                  config.local_selection)
+    mt = canonical_model_tools_conditions(config)
+    if mt is not None:
+        cond["model_tools"] = mt
+    return cond
 
 
 def _selection_conditions(conditions: dict[str, Any], policy: str | None) -> dict[str, Any]:
@@ -156,8 +169,18 @@ def conditions_of(record: dict[str, Any]) -> dict[str, Any]:
     if model:
         with contextlib.suppress(ValueError):
             model = canonical(model)
-    return _selection_conditions({"model": model or None, "minutes": float(record.get("minutes") or 0.0),
+    cond = _selection_conditions({"model": model or None, "minutes": float(record.get("minutes") or 0.0),
                                   "tokens": int(record.get("tokens") or 0)}, record.get("local_selection"))
+    raw_mt = record.get("model_tools")
+    if raw_mt is not None:
+        mt = canonical_model_tools_conditions(raw_mt)
+        if mt is not None:
+            cond["model_tools"] = mt
+    return cond
+
+
+def _look_protocol(look: Look) -> str:
+    return judge_protocol_for(bool((look.conditions or {}).get("model_tools")))
 
 
 @dataclass(slots=True)
@@ -201,7 +224,8 @@ def latest_fast_track(view: dict[str, Any], harness: str, *, until: int | None =
     return found
 
 
-def _template_direct_look(label: str, harness: str, task: str, *, expected_digest: str | None = None) -> Look | None:
+def _template_direct_look(label: str, harness: str, task: str, *, expected_digest: str | None = None,
+                          model_tools: dict[str, Any] | None = None) -> Look | None:
     """Build a deterministic ``template_direct`` sealed look from a resolved harness's ``template/`` directory."""
 
     try:
@@ -219,7 +243,12 @@ def _template_direct_look(label: str, harness: str, task: str, *, expected_diges
     if expected_digest and actual != expected_digest:
         return None
     slot = f"{TEMPLATE_EPISODE_PREFIX}{harness}"
-    return Look(label=label, harness=harness, task=task, episodes=(slot,), conditions={"mode": TEMPLATE_DIRECT},
+    cond: dict[str, Any] = {"mode": TEMPLATE_DIRECT}
+    if model_tools is not None:
+        mt = canonical_model_tools_conditions(model_tools)
+        if mt is not None:
+            cond["model_tools"] = mt
+    return Look(label=label, harness=harness, task=task, episodes=(slot,), conditions=cond,
                 program_digests={slot: actual}, bench_identity=None, mode=TEMPLATE_DIRECT)
 
 
@@ -477,6 +506,52 @@ def _source_train_tasks(ledger: Ledger, source_run_id: str) -> tuple[str | None,
     return suite_id, train
 
 
+def _audit_version_artifacts(
+    version_list: Sequence[tuple[str, str]],
+    *,
+    forbidden_tasks: Sequence[str] | set[str] | frozenset[str] = (),
+) -> list[dict[str, Any]]:
+    """Audit standalone model artifacts referenced by ``version_list`` for manifest, integrity, stage, and leakage."""
+
+    forbidden_set = {str(t) for t in forbidden_tasks}
+    issues: list[dict[str, Any]] = []
+    for label, harness in version_list:
+        resolved = None
+        with contextlib.suppress(HarnessError):
+            resolved = resolve_harness(harness)
+        if resolved is None:
+            continue
+        scan = scan_harness_model_tools(resolved.root)
+        if scan.get("manifest_error"):
+            issues.append({
+                "version": label, "harness": harness,
+                "source_run": "model_tools.json", "source_suite": None,
+                "tasks": [], "artifact_digest": "manifest",
+                "reason": str(scan["manifest_error"]),
+            })
+        for art_digest in scan.get("artifact_digests") or ():
+            try:
+                verify_artifact(
+                    art_digest,
+                    forbidden_tasks=forbidden_set or None,
+                    require_prefix_stage=True,
+                )
+            except ArtifactError as exc:
+                manifest = get_artifact(art_digest)
+                art_tasks = set(manifest.get("train_tasks") or ()) if isinstance(manifest, dict) else set()
+                overlap = sorted(forbidden_set & art_tasks)
+                issues.append({
+                    "version": label,
+                    "harness": harness,
+                    "source_run": f"artifact:{art_digest[:12]}",
+                    "source_suite": None,
+                    "tasks": overlap,
+                    "artifact_digest": art_digest,
+                    "reason": str(exc),
+                })
+    return issues
+
+
 def holdout_leakage(ledger: Ledger, view: dict[str, Any], holdout_tasks: Sequence[str]) -> list[dict[str, Any]]:
     """Detect whether a run's seed/final harness inherited from a prior run whose training tasks overlap
     ``holdout_tasks``.
@@ -498,7 +573,8 @@ def holdout_leakage(ledger: Ledger, view: dict[str, Any], holdout_tasks: Sequenc
                     runs.append(event.run_id)
     leaks: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, str]] = set()
-    for label, harness in versions(view):
+    version_list = versions(view)
+    for label, harness in version_list:
         source_runs: list[str] = []
         if label == "seed":
             from_run = (view.get("seed") or {}).get("from_run")
@@ -519,6 +595,8 @@ def holdout_leakage(ledger: Ledger, view: dict[str, Any], holdout_tasks: Sequenc
                 seen_pairs.add((label, src))
                 leaks.append({"version": label, "harness": harness, "source_run": src,
                               "source_suite": src_suite, "tasks": overlap})
+    # Audit Mode B standalone model artifacts referenced by seed/final harnesses
+    leaks.extend(_audit_version_artifacts(version_list, forbidden_tasks=holdout_set))
     return leaks
 
 
@@ -551,6 +629,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
     if not tasks:
         raise ValueError(f"suite {suite.id} has no holdout tasks")
     conditions = holdout_conditions(config)
+    expected_protocol = judge_protocol_for(config.model_tools_enabled)
     recorded = view["verification"]["holdout"] or {}
     version_list = versions(view)
     results: dict[str, dict[str, dict[str, Any]]] = {label: {} for label, _ in version_list}
@@ -558,9 +637,14 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
         leaks = holdout_leakage(ledger, view, [task.id for task in tasks])
         if leaks:
             detail = "; ".join(
-                f"{item['version']} ({item['harness'][:12]}) inherited from {item['source_run']}"
-                + (f" [{item['source_suite']}]" if item.get("source_suite") else "")
-                + f" trained on holdout task(s): {', '.join(item['tasks'])}"
+                (
+                    f"{item['version']} ({item['harness'][:12]}) artifact {item['artifact_digest'][:12]} "
+                    f"failed audit: {item['reason']}"
+                    if item.get("artifact_digest")
+                    else f"{item['version']} ({item['harness'][:12]}) inherited from {item['source_run']}"
+                    + (f" [{item['source_suite']}]" if item.get("source_suite") else "")
+                    + f" trained on holdout task(s): {', '.join(item['tasks'])}"
+                )
                 for item in leaks
             )
             raise LeakageError(f"holdout isolation violated: {detail}")
@@ -573,7 +657,12 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                 if valid:
                     results[label][task.id] = _entry(valid, reused=True)
     protocols = {entry.get("judge_protocol") for side in results.values() for entry in side.values()}
-    if (complete(recorded) and recorded["tasks"] == [task.id for task in tasks] and len(protocols) == 1
+    protocol_ok = (
+        protocols == {expected_protocol}
+        if config.model_tools_enabled
+        else (len(protocols) == 1 and all(p in (None, expected_protocol) for p in protocols))
+    )
+    if (complete(recorded) and recorded["tasks"] == [task.id for task in tasks] and protocol_ok
             and {label: item.get("digest") for label, item in recorded["versions"].items()} == dict(version_list)
             and all(len(results[label]) == len(tasks) for label, _ in version_list)
             and all(_prediction_intact(entry) for side in results.values() for entry in side.values())):
@@ -606,6 +695,17 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
         with _stage_lock(ecogym_home() / "verifications" / "holdout-exposures" / f"{key}.lock", run_id, HOLDOUT):
             return run_claimed(job)
 
+    model_context = (
+        ModelToolsContext.from_config(
+            config,
+            run_id=run_id,
+            allowed_train_tasks=tuple(t.id for t in suite.tasks("train")),
+            forbidden_tasks=tuple(t.id for t in tasks),
+        )
+        if config.model_tools_enabled
+        else None
+    )
+
     def run_claimed(job: tuple[str, str, Any, str]) -> tuple[str, str, dict[str, Any]]:
         label, harness, task, key = job
         if cancel is not None and cancel.is_set():
@@ -631,14 +731,25 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
         entry: dict[str, Any] = {}
         for attempt in range(config.retries + 1):
             episode = EpisodeConfig(task=task.id, harness=harness, minutes=config.minutes, tokens=config.tokens,
-                                    model=config.model, label=f"{run_id} 留出验证 {label} {task.id}",
+                                    model=config.model, reasoning_effort=config.episode_reasoning_effort,
+                                    label=f"{run_id} 留出验证 {label} {task.id}",
                                     limits=config.limits, timeouts=config.timeouts,
                                     expert_until=expert_until,
                                     local_selection=config.local_selection,
+                                    model_tools_enabled=config.model_tools_enabled,
+                                    model_pretrained_enabled=config.model_pretrained_enabled,
+                                    model_training_enabled=config.model_training_enabled,
+                                    enabled_models=config.enabled_models,
+                                    model_device=config.model_device,
+                                    model_train_seconds=config.model_train_seconds,
+                                    model_max_trains_per_gen=config.model_max_trains_per_gen,
                                     context={"evolution": run_id, "role": HOLDOUT, "version": label,
                                              "exposure": key, "attempt": attempt})
             try:
-                result = run_episode(episode, ledger_path, bench=benches[task.id], cancel=cancel)
+                ep_kwargs: dict[str, Any] = {"bench": benches[task.id], "cancel": cancel}
+                if model_context is not None:
+                    ep_kwargs["model_context"] = model_context
+                result = run_episode(episode, ledger_path, **ep_kwargs)
             except (Cancelled, KeyboardInterrupt):
                 raise
             except Exception as error:
@@ -661,9 +772,13 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                 break
         return label, task.id, entry
 
-    with ThreadPoolExecutor(max_workers=concurrency or config.concurrency, thread_name_prefix="holdout") as pool:
-        for label, task_id, entry in pool.map(run, jobs):
-            results[label][task_id] = entry
+    try:
+        with ThreadPoolExecutor(max_workers=concurrency or config.concurrency, thread_name_prefix="holdout") as pool:
+            for label, task_id, entry in pool.map(run, jobs):
+                results[label][task_id] = entry
+    finally:
+        if model_context is not None:
+            model_context.release_http_session()
     evaluations: dict[str, dict[str, tuple[Evaluation, ...]]] = {}
     missing = []
     for label, by_task in results.items():
@@ -682,10 +797,14 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                 missing.append({"version": label, "task": task_id, "reason": "unscored_episode"})
     protocols = {results[label][task].get("judge_protocol") for label, tasks_ in evaluations.items()
                  for task in tasks_}
-    if len(protocols) > 1:
+    protocol_mismatch = len(protocols) > 1 or any(
+        p != expected_protocol and (config.model_tools_enabled or p is not None)
+        for p in protocols
+    )
+    if protocol_mismatch:
         missing.extend({"version": label, "task": task, "reason": "mixed_judge_protocols"}
                        for label, tasks_ in evaluations.items() for task in tasks_
-                       if results[label][task].get("judge_protocol") != JUDGE_PROTOCOL)
+                       if results[label][task].get("judge_protocol") != expected_protocol)
     body = {"tasks": [task.id for task in tasks],
             "versions": {label: {"digest": harness, "episodes": results[label]} for label, harness in version_list},
             "judge_protocol": next(iter(protocols)) if len(protocols) == 1 else None,
@@ -715,13 +834,14 @@ def _judged(ledger: Ledger) -> dict[str, dict[str, Any]]:
     return found
 
 
-def _frozen_validation(ledger: Ledger, run_id: str) -> dict[tuple[str, str], list[str]]:
+def _frozen_validation(ledger: Ledger, run_id: str, *, protocol: str | None = None) -> dict[tuple[str, str], list[str]]:
     """The first episode-backed plan this run opened for a harness and task, including plans waiting for programs."""
 
+    expected_protocol = protocol or judge_protocol_for(False)
     frozen = {}
     for event in ledger.events(run_id, "sealed_task"):
         body = event.body
-        if (body.get("stage") == "validation" and body.get("judge_protocol") == JUDGE_PROTOCOL
+        if (body.get("stage") == "validation" and body.get("judge_protocol") == expected_protocol
                 and (plan := body.get("plan")) and plan.get("mode", "episodes") != TEMPLATE_DIRECT):
             frozen.setdefault((body["harness"], body["task"]), plan["episodes"])
     return frozen
@@ -743,8 +863,10 @@ def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str
     validation = view["verification"]["sealed"].get("validation") or {}
     config = EvolveConfig.from_dict(view["config"])
     expected = holdout_conditions(config)
+    expected_protocol = judge_protocol_for(config.model_tools_enabled)
+    mt_cond = canonical_model_tools_conditions(config)
     train = [task.id for task in suite.tasks("train")]
-    frozen = _frozen_validation(ledger, view["run_id"]) if stage == "validation" else {}
+    frozen = _frozen_validation(ledger, view["run_id"], protocol=expected_protocol) if stage == "validation" else {}
     wanted, direct_looks, missing = [], [], []
     for label, harness in versions(view):
         trained = latest_programs(view, harness)
@@ -756,9 +878,12 @@ def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str
                 if result and (result.get("mode") == TEMPLATE_DIRECT or planned.get("mode") == TEMPLATE_DIRECT):
                     direct_eps = tuple(planned.get("episodes") or program_episodes(result))
                     if direct_eps:
+                        default_cond: dict[str, Any] = {"mode": TEMPLATE_DIRECT}
+                        if mt_cond is not None:
+                            default_cond["model_tools"] = mt_cond
                         direct_looks.append(Look(
                             label, harness, task, direct_eps,
-                            dict(planned.get("conditions") or {"mode": TEMPLATE_DIRECT}),
+                            dict(planned.get("conditions") or default_cond),
                             dict(planned.get("program_digests") or {}),
                             planned.get("bench_identity"),
                             mode=TEMPLATE_DIRECT,
@@ -769,7 +894,8 @@ def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str
                 episodes, reason = frozen.get((harness, task), trained.get(task, [])), "no_program"
                 if not episodes and task in fast_tracked:
                     direct = _template_direct_look(
-                        label, harness, task, expected_digest=fast_tracked[task].get("program_digest")
+                        label, harness, task, expected_digest=fast_tracked[task].get("program_digest"),
+                        model_tools=mt_cond,
                     )
                     if direct is not None:
                         direct_looks.append(direct)
@@ -821,6 +947,7 @@ def _ran_under(conditions: dict[str, Any], expected: dict[str, Any]) -> bool:
 
     return (conditions["minutes"] == expected["minutes"] and conditions["tokens"] == expected["tokens"]
             and conditions.get("local_selection") == expected.get("local_selection")
+            and conditions.get("model_tools") == expected.get("model_tools")
             and (expected["model"] is None or conditions["model"] == expected["model"]))
 
 
@@ -836,7 +963,8 @@ def _matches(result: dict[str, Any], look: Look) -> bool:
             and planned.get("bench_identity") == look.bench_identity)
 
 
-def gaps(ledger: Ledger, body: dict[str, Any] | None, looks: Sequence[Look]) -> list[Look]:
+def gaps(ledger: Ledger, body: dict[str, Any] | None, looks: Sequence[Look], *,
+         protocol: str | None = None) -> list[Look]:
     """The planned looks a recorded verification lacks or holds under other conditions."""
 
     del ledger
@@ -844,7 +972,8 @@ def gaps(ledger: Ledger, body: dict[str, Any] | None, looks: Sequence[Look]) -> 
             for task, result in (version.get("tasks") or {}).items() if result}
     return [look for look in looks
             if not (result := held.get((look.label, look.task))) or not _matches(result, look)
-            or result.get("judge_protocol") != JUDGE_PROTOCOL or set(program_episodes(result)) != set(look.episodes)
+            or result.get("judge_protocol") != (protocol or _look_protocol(look))
+            or set(program_episodes(result)) != set(look.episodes)
             or not all(_prediction_intact(entry) for entry in result.get("programs") or [result])]
 
 
@@ -859,58 +988,92 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
         raise ValueError(f"{stage} is not a sealed stage")
     view = _finished_view(ledger_path, run_id)
     config = EvolveConfig.from_dict(view["config"])
+    expected_protocol = judge_protocol_for(config.model_tools_enabled)
     suite = suite_spec(config.suite)
     if suite.digest != view["suite"]["digest"]:
         raise ValueError("the suite differs from the one this run used")
+    art_issues = _audit_version_artifacts(
+        versions(view),
+        forbidden_tasks=[task.id for task in suite.tasks("holdout")],
+    )
+    if art_issues:
+        detail = "; ".join(
+            f"{item['version']} ({item['harness'][:12]}) artifact {item['artifact_digest'][:12]} "
+            f"failed audit: {item['reason']}"
+            for item in art_issues
+        )
+        raise LeakageError(f"sealed verification artifact audit failed: {detail}")
     tag = run_id.partition(":")[2] or run_id
     base = ecogym_home() / "verifications" / tag
-    with _stage_lock(base / f"{stage}.lock", run_id, stage):
-        with Ledger(ledger_path) as ledger:
-            view = fold(ledger.events(run_id))
-            if stage == "final_test":
-                validation = view["verification"]["sealed"].get("validation")
-                ahead, missing = sealed_plan(ledger, view, suite, "validation")
-                if (validation is None or validation.get("complete") is False or missing
-                        or gaps(ledger, validation, ahead)):
-                    raise PermissionError("complete the full validation plan before final_test "
-                                          "(ecogym evolve verify RUN --sealed validation)")
-            looks, missing = sealed_plan(ledger, view, suite, stage)
-            recorded = view["verification"]["sealed"].get(stage)
-            if (recorded and recorded.get("complete") is not False and not missing
-                    and not gaps(ledger, recorded, looks)):
-                return recorded
-        results, evaluations, unavailable = _seal_locked(
-            ledger_path, run_id, stage, looks, limits=config.limits, store=base / stage,
-            filename=lambda look, index: f"{look.label}-{look.task.replace(':', '_')}-{index}.npz", cancel=cancel,
-            reuse_only=reuse_only(missing))
-        missing = [*missing, *unavailable]
-        results = {label: results.get(label, {}) for label, _ in versions(view)}
-        has_template_direct = any(look.mode == TEMPLATE_DIRECT for look in looks)
-        scope = TEMPLATE_DIRECT if has_template_direct else "fixed_programs"
-        with Ledger(ledger_path) as ledger:
-            body = {"stage": stage, "suite": suite.digest,
-                    "tasks": [task.id for task in [*suite.tasks("train"), *suite.tasks("holdout")]],
-                    "plan": [look.plan() for look in looks], "scope": scope,
-                    **({"mode": TEMPLATE_DIRECT} if has_template_direct else {}),
-                    "judge_protocol": JUDGE_PROTOCOL,
-                    "versions": {label: {"digest": harness, "tasks": results[label]}
-                                 for label, harness in versions(view)},
-                    "means": _means(results),
-                    "decision": None if missing else _compare(evaluations, suite.gates, {"sealed": run_id,
-                                                                                        "stage": stage}),
-                    "missing": missing, "complete": not missing,
-                    "status": verification_status(missing, complete=not missing),
-                    "methods_exposed_on_stage": len({item["method"] for item in ledger.exposures()
-                                                     if item["stage"] == stage})}
-            if recorded and body == {key: value for key, value in recorded.items() if key != "at"}:
-                return recorded
-            ledger.append(run_id, "sealed_verified", body)
-    return body
+    model_context = (
+        ModelToolsContext.from_config(
+            config,
+            run_id=run_id,
+            allowed_train_tasks=tuple(t.id for t in suite.tasks("train")),
+            forbidden_tasks=tuple(t.id for t in suite.tasks("holdout")),
+        )
+        if config.model_tools_enabled
+        else None
+    )
+    try:
+        with _stage_lock(base / f"{stage}.lock", run_id, stage):
+            with Ledger(ledger_path) as ledger:
+                view = fold(ledger.events(run_id))
+                if stage == "final_test":
+                    validation = view["verification"]["sealed"].get("validation")
+                    ahead, missing = sealed_plan(ledger, view, suite, "validation")
+                    if (validation is None or validation.get("complete") is False or missing
+                            or gaps(ledger, validation, ahead, protocol=expected_protocol)):
+                        raise PermissionError("complete the full validation plan before final_test "
+                                              "(ecogym evolve verify RUN --sealed validation)")
+                looks, missing = sealed_plan(ledger, view, suite, stage)
+                recorded = view["verification"]["sealed"].get(stage)
+                if (recorded and recorded.get("complete") is not False and not missing
+                        and not gaps(ledger, recorded, looks, protocol=expected_protocol)):
+                    return recorded
+            seal_kwargs: dict[str, Any] = {
+                "limits": config.limits,
+                "store": base / stage,
+                "filename": lambda look, index: f"{look.label}-{look.task.replace(':', '_')}-{index}.npz",
+                "cancel": cancel,
+                "reuse_only": reuse_only(missing),
+                "protocol": expected_protocol,
+            }
+            if model_context is not None:
+                seal_kwargs["model_context"] = model_context
+            results, evaluations, unavailable = _seal_locked(ledger_path, run_id, stage, looks, **seal_kwargs)
+            missing = [*missing, *unavailable]
+            results = {label: results.get(label, {}) for label, _ in versions(view)}
+            has_template_direct = any(look.mode == TEMPLATE_DIRECT for look in looks)
+            scope = TEMPLATE_DIRECT if has_template_direct else "fixed_programs"
+            with Ledger(ledger_path) as ledger:
+                body = {"stage": stage, "suite": suite.digest,
+                        "tasks": [task.id for task in [*suite.tasks("train"), *suite.tasks("holdout")]],
+                        "plan": [look.plan() for look in looks], "scope": scope,
+                        **({"mode": TEMPLATE_DIRECT} if has_template_direct else {}),
+                        "judge_protocol": expected_protocol,
+                        "versions": {label: {"digest": harness, "tasks": results[label]}
+                                     for label, harness in versions(view)},
+                        "means": _means(results),
+                        "decision": None if missing else _compare(evaluations, suite.gates, {"sealed": run_id,
+                                                                                            "stage": stage}),
+                        "missing": missing, "complete": not missing,
+                        "status": verification_status(missing, complete=not missing),
+                        "methods_exposed_on_stage": len({item["method"] for item in ledger.exposures()
+                                                         if item["stage"] == stage})}
+                if recorded and body == {key: value for key, value in recorded.items() if key != "at"}:
+                    return recorded
+                ledger.append(run_id, "sealed_verified", body)
+        return body
+    finally:
+        if model_context is not None:
+            model_context.release_http_session()
 
 
 def _seal(ledger_path: Path, run_id: str, stage: str, looks: Sequence[Look], *, limits: Any, store: Path,
           filename: Callable[[Look, int], str], cancel: threading.Event | None = None,
-          reuse_only: frozenset[tuple[str, str]] = frozenset()
+          reuse_only: frozenset[tuple[str, str]] = frozenset(),
+          protocol: str | None = None, model_context: Any = None
           ) -> tuple[dict[str, dict[str, dict[str, Any]]], dict[str, dict[str, tuple[Evaluation, ...]]],
                      list[dict[str, Any]]]:
     """Judge ``looks`` on a sealed stage, once per (version, conditions, task, stage) across all runs: a result
@@ -922,7 +1085,7 @@ def _seal(ledger_path: Path, run_id: str, stage: str, looks: Sequence[Look], *, 
     tag = run_id.partition(":")[2] or run_id
     with _stage_lock(ecogym_home() / "verifications" / tag / f"{stage}.lock", run_id, stage):
         return _seal_locked(ledger_path, run_id, stage, looks, limits=limits, store=store, filename=filename,
-                            cancel=cancel, reuse_only=reuse_only)
+                            cancel=cancel, reuse_only=reuse_only, protocol=protocol, model_context=model_context)
 
 
 @contextlib.contextmanager
@@ -1001,7 +1164,8 @@ def _extract(ledger_path: Path, look: Look, scratch: Path) -> tuple[list[tuple[s
 
 def _seal_locked(ledger_path: Path, run_id: str, stage: str, looks: Sequence[Look], *, limits: Any, store: Path,
                  filename: Callable[[Look, int], str], cancel: threading.Event | None = None,
-                 reuse_only: frozenset[tuple[str, str]] = frozenset()
+                 reuse_only: frozenset[tuple[str, str]] = frozenset(),
+                 protocol: str | None = None, model_context: Any = None
                  ) -> tuple[dict[str, dict[str, dict[str, Any]]], dict[str, dict[str, tuple[Evaluation, ...]]],
                             list[dict[str, Any]]]:
     results: dict[str, dict[str, dict[str, Any]]] = {look.label: {} for look in looks}
@@ -1017,6 +1181,7 @@ def _seal_locked(ledger_path: Path, run_id: str, stage: str, looks: Sequence[Loo
             raise Cancelled("the verification was cancelled")
         bench = _open(look.task, benches)
         cell = {"version": look.label, "task": look.task}
+        look_protocol = protocol or _look_protocol(look)
         if look.bench_identity and look.bench_identity != bench.digest:
             unavailable.append({**cell, "reason": "bench_identity_changed"})
             continue
@@ -1026,7 +1191,7 @@ def _seal_locked(ledger_path: Path, run_id: str, stage: str, looks: Sequence[Loo
             with Ledger(ledger_path) as ledger:
                 found = _reused(_judged(ledger), bench, look, stage)
                 matches = found is None or _matches(found, look)
-            if found is not None and found.get("judge_protocol") != JUDGE_PROTOCOL:
+            if found is not None and found.get("judge_protocol") != look_protocol:
                 unavailable.append({**cell, "reason": "prior_judge_protocol_differs", "source_run": found["run_id"],
                                     "judge_protocol": found.get("judge_protocol")})
                 continue
@@ -1071,10 +1236,17 @@ def _seal_locked(ledger_path: Path, run_id: str, stage: str, looks: Sequence[Loo
                                     )
                             if found is None:
                                 # Freeze the entire look before judging its first program.
-                                _record_look(ledger, run_id, stage, look, key, judged)
+                                _record_look(ledger, run_id, stage, look, key, judged, protocol=look_protocol)
                         for episode, program in programs:
-                            report, evaluation = judge_steady(bench, program, stage, runtime, limits=limits,
-                                                              sealed=access, cancel=cancel, judge=judge_program)
+                            judge_kwargs: dict[str, Any] = {
+                                "limits": limits,
+                                "sealed": access,
+                                "cancel": cancel,
+                                "judge": judge_program,
+                            }
+                            if model_context is not None:
+                                judge_kwargs["model_context"] = model_context
+                            report, evaluation = judge_steady(bench, program, stage, runtime, **judge_kwargs)
                             path = store / key / filename(look, look.episodes.index(episode))
                             path.parent.mkdir(parents=True, exist_ok=True)
                             save_predictions(path, bench, evaluation)
@@ -1085,13 +1257,13 @@ def _seal_locked(ledger_path: Path, run_id: str, stage: str, looks: Sequence[Loo
                                                "predictions": str(path), "predictions_digest": file_digest(path),
                                                **({"rejudged": report["rejudged"]} if "rejudged" in report else {})}
                             with Ledger(ledger_path) as ledger:
-                                _record_look(ledger, run_id, stage, look, key, judged)
+                                _record_look(ledger, run_id, stage, look, key, judged, protocol=look_protocol)
                 finally:
                     shutil.rmtree(scratch, ignore_errors=True)
             if not judged:
                 continue
             if remaining:
-                result = _look_result(look, key, judged)
+                result = _look_result(look, key, judged, protocol=look_protocol)
             else:
                 result = {name: value for name, value in found.items()
                           if name not in ("stage", "version", "harness", "task", "run_id")}
@@ -1109,9 +1281,11 @@ def _seal_locked(ledger_path: Path, run_id: str, stage: str, looks: Sequence[Loo
     return results, evaluations, unavailable
 
 
-def _look_result(look: Look, key: str, judged: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _look_result(look: Look, key: str, judged: dict[str, dict[str, Any]], *,
+                 protocol: str | None = None) -> dict[str, Any]:
     programs = [judged[episode] for episode in look.episodes if episode in judged]
-    result = {"plan": look.plan(), "exposure_key": key, "conditions": look.conditions, "judge_protocol": JUDGE_PROTOCOL,
+    used_protocol = protocol or _look_protocol(look)
+    result = {"plan": look.plan(), "exposure_key": key, "conditions": look.conditions, "judge_protocol": used_protocol,
               **({"mode": look.mode} if look.mode != "episodes" else {}),
               "episodes": [item["episode"] for item in programs], "programs": programs,
               "complete": len(programs) == len(look.episodes)}
@@ -1128,9 +1302,9 @@ def _look_result(look: Look, key: str, judged: dict[str, dict[str, Any]]) -> dic
 
 
 def _record_look(ledger: Ledger, run_id: str, stage: str, look: Look, key: str,
-                 judged: dict[str, dict[str, Any]]) -> None:
+                 judged: dict[str, dict[str, Any]], *, protocol: str | None = None) -> None:
     ledger.append(run_id, "sealed_task", {"stage": stage, "version": look.label, "harness": look.harness,
-                                         "task": look.task, **_look_result(look, key, judged)})
+                                         "task": look.task, **_look_result(look, key, judged, protocol=protocol)})
 
 
 ADOPTION_STAGE = "validation"  # final_test stays untouched until the run's own verification
@@ -1197,11 +1371,13 @@ def check_adoptions(ledger_path: Path, run_id: str, *, generations: list[int] | 
 
     with Ledger(ledger_path) as ledger:
         events = ledger.events(run_id)
-        frozen = _frozen_validation(ledger, run_id)
     if not events:
         raise KeyError(f"no evolution run {run_id}")
     view = fold(events)
     config = EvolveConfig.from_dict(view["config"])
+    expected_protocol = judge_protocol_for(config.model_tools_enabled)
+    with Ledger(ledger_path) as ledger:
+        frozen = _frozen_validation(ledger, run_id, protocol=expected_protocol)
     suite = suite_spec(config.suite)
     if suite.digest != view["suite"]["digest"]:
         raise ValueError("the suite differs from the one this run used")
@@ -1209,58 +1385,79 @@ def check_adoptions(ledger_path: Path, run_id: str, *, generations: list[int] | 
     train = [task.id for task in suite.tasks("train")]
     wanted = [generation for generation in unchecked(view) if generations is None or generation in generations]
     tag = run_id.partition(":")[2] or run_id
-    bodies = []
-    for generation in wanted:
-        found = adoption_sources(view, generation)
-        if found is None:
-            continue
-        parent, adopted, theirs, mine = found
-        for harness, side in ((parent, theirs), (adopted, mine)):
-            side.update({task: frozen[(harness, task)] for task in train if (harness, task) in frozen})
-        tasks = [task for task in train if theirs.get(task) and mine.get(task)]
-        missing = [{"version": label, "task": task, "reason": "no_program"} for task in train
-                   for label, side in (("parent", theirs), ("adopted", mine)) if not side.get(task)]
-        body: dict[str, Any] = {"generation": generation, "digest": adopted, "parent": parent,
-                                "stage": ADOPTION_STAGE, "tasks": tasks}
-        try:
-            with Ledger(ledger_path) as ledger:
-                looks, unresolved = _looks(ledger, [(label, harness, task, side[task]) for task in tasks
-                                                    for label, harness, side in (("parent", parent, theirs),
-                                                                                 ("adopted", adopted, mine))])
-                looks, replaced = _first_looks(ledger, looks, ADOPTION_STAGE)
-            short = _short(looks, set(train), config.repeats, replaced)
-            missing.extend(short)
-            results, evaluations, unavailable = _seal(
-                ledger_path, run_id, ADOPTION_STAGE, looks, limits=config.limits,
-                store=ecogym_home() / "verifications" / tag / ADOPTION_STAGE / "adoptions",
-                filename=lambda look, index: f"{look.harness[:12]}-{look.task.replace(':', '_')}-{index}.npz",
-                cancel=cancel, reuse_only=reuse_only(short))
-            missing = [*missing, *unresolved, *unavailable]
-            frozen.update({(look.harness, look.task): list(look.episodes) for look in looks
-                           if results.get(look.label, {}).get(look.task)})
-            body.update({"plan": [look.plan() for look in looks], "scope": "fixed_programs",
-                         "judge_protocol": JUDGE_PROTOCOL,
-                         "versions": {"parent": {"digest": parent, "tasks": results.get("parent", {})},
-                                      "adopted": {"digest": adopted, "tasks": results.get("adopted", {})}},
-                         "means": _means(results),
-                         "decision": None if missing else _compare(
-                             evaluations, gates, {"adoption": run_id, "generation": generation},
-                             labels=("adopted", "parent")),
-                         "missing": missing, "complete": not missing,
-                         "status": verification_status(missing, complete=not missing)})
-        except Cancelled:
-            raise
-        except Exception as error:  # recorded, and tried again by the next check of this run
-            body["error"] = f"{type(error).__name__}: {error}"[:1000]
-        prior_check = next(
-            (item for item in reversed(view.get("adoption_checks", [])) if item.get("generation") == generation),
-            None,
+    model_context = (
+        ModelToolsContext.from_config(
+            config,
+            run_id=run_id,
+            allowed_train_tasks=tuple(train),
+            forbidden_tasks=tuple(t.id for t in suite.tasks("holdout")),
         )
-        if prior_check != body:
-            with Ledger(ledger_path) as ledger:
-                ledger.append(run_id, "adoption_checked", body)
-        bodies.append(body)
-    return bodies
+        if config.model_tools_enabled
+        else None
+    )
+    bodies = []
+    try:
+        for generation in wanted:
+            found = adoption_sources(view, generation)
+            if found is None:
+                continue
+            parent, adopted, theirs, mine = found
+            for harness, side in ((parent, theirs), (adopted, mine)):
+                side.update({task: frozen[(harness, task)] for task in train if (harness, task) in frozen})
+            tasks = [task for task in train if theirs.get(task) and mine.get(task)]
+            missing = [{"version": label, "task": task, "reason": "no_program"} for task in train
+                       for label, side in (("parent", theirs), ("adopted", mine)) if not side.get(task)]
+            body: dict[str, Any] = {"generation": generation, "digest": adopted, "parent": parent,
+                                    "stage": ADOPTION_STAGE, "tasks": tasks}
+            try:
+                with Ledger(ledger_path) as ledger:
+                    looks, unresolved = _looks(ledger, [(label, harness, task, side[task]) for task in tasks
+                                                        for label, harness, side in (("parent", parent, theirs),
+                                                                                     ("adopted", adopted, mine))])
+                    looks, replaced = _first_looks(ledger, looks, ADOPTION_STAGE)
+                short = _short(looks, set(train), config.repeats, replaced)
+                missing.extend(short)
+                seal_kwargs: dict[str, Any] = {
+                    "limits": config.limits,
+                    "store": ecogym_home() / "verifications" / tag / ADOPTION_STAGE / "adoptions",
+                    "filename": lambda look, index: f"{look.harness[:12]}-{look.task.replace(':', '_')}-{index}.npz",
+                    "cancel": cancel,
+                    "reuse_only": reuse_only(short),
+                    "protocol": expected_protocol,
+                }
+                if model_context is not None:
+                    seal_kwargs["model_context"] = model_context
+                results, evaluations, unavailable = _seal(
+                    ledger_path, run_id, ADOPTION_STAGE, looks, **seal_kwargs)
+                missing = [*missing, *unresolved, *unavailable]
+                frozen.update({(look.harness, look.task): list(look.episodes) for look in looks
+                               if results.get(look.label, {}).get(look.task)})
+                body.update({"plan": [look.plan() for look in looks], "scope": "fixed_programs",
+                             "judge_protocol": expected_protocol,
+                             "versions": {"parent": {"digest": parent, "tasks": results.get("parent", {})},
+                                          "adopted": {"digest": adopted, "tasks": results.get("adopted", {})}},
+                             "means": _means(results),
+                             "decision": None if missing else _compare(
+                                 evaluations, gates, {"adoption": run_id, "generation": generation},
+                                 labels=("adopted", "parent")),
+                             "missing": missing, "complete": not missing,
+                             "status": verification_status(missing, complete=not missing)})
+            except Cancelled:
+                raise
+            except Exception as error:  # recorded, and tried again by the next check of this run
+                body["error"] = f"{type(error).__name__}: {error}"[:1000]
+            prior_check = next(
+                (item for item in reversed(view.get("adoption_checks", [])) if item.get("generation") == generation),
+                None,
+            )
+            if prior_check != body:
+                with Ledger(ledger_path) as ledger:
+                    ledger.append(run_id, "adoption_checked", body)
+            bodies.append(body)
+        return bodies
+    finally:
+        if model_context is not None:
+            model_context.release_http_session()
 
 
 __all__ = ["ADOPTION_STAGE", "HOLDOUT", "SEALED", "TEMPLATE_DIRECT", "Look", "adoption_sources", "check_adoptions",

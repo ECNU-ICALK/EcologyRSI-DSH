@@ -20,6 +20,7 @@ the latest accepted submission the session itself saw.
 from __future__ import annotations
 
 import ast
+import contextlib
 import copy
 import functools
 import hashlib
@@ -44,7 +45,15 @@ from ..kernel import clock
 from ..kernel.canonical import digest as canonical_digest
 from ..kernel.fs import CopyError, copy_regular_tree, hash_regular_tree
 from .classical import classical_reference_tool
-from .judge import JUDGE_PROTOCOL, PRE_LOCAL_STAGE, Limits, calibration_pre_stage, judge_program, judge_steady
+from .judge import (
+    JUDGE_PROTOCOL,
+    PRE_LOCAL_STAGE,
+    Limits,
+    calibration_pre_stage,
+    judge_program,
+    judge_protocol_for,
+    judge_steady,
+)
 from .mcp import Tool, ToolError
 from .sandbox import Runtime, SandboxUnavailable, confine_program, scratch_root, thread_limits
 from .workspace import LOCAL_STAGE
@@ -326,7 +335,7 @@ def snapshot(source: Path, target: Path) -> str:
 
 
 def _summary(report: dict[str, Any]) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "status": report["status"],
         "score": round(report["score"], 4),
         "interval": [round(value, 4) for value in report["interval"]],
@@ -339,6 +348,10 @@ def _summary(report: dict[str, Any]) -> dict[str, Any]:
         "errors": report["errors"][:3],
         "stderr_tail": report["stderr"][-1500:],
     }
+    for extra_key in ("python_seconds", "model_tool_seconds", "model_cache_hits", "model_cache_misses"):
+        if extra_key in report:
+            out[extra_key] = report[extra_key]
+    return out
 
 
 def submission_digest_of(source: Path) -> str | None:
@@ -359,26 +372,75 @@ def submission_digest_of(source: Path) -> str | None:
         return None
 
 
+def _active_model_context(model_context: Any | None) -> Any | None:
+    if model_context is not None and getattr(model_context, "enabled", False):
+        return model_context
+    return None
+
+
 class StartCache:
     """Thread-safe deterministic cache for starting-template local checks shared across replicates and rounds.
 
-    Keyed by ``(bench.digest, program_digest, limits_digest, JUDGE_PROTOCOL)``. Only healthy ``LOCAL_STAGE``
+    Keyed by ``(bench.digest, program_digest, limits_digest, protocol)`` in Mode A, and includes
+    ``model_tools_digest`` when Mode B / non-default protocol is active. Only healthy ``LOCAL_STAGE``
     judgements (and their optional ``PRE_LOCAL_STAGE`` walk-forward evaluations) are cached; unhealthy runs
     are never cached so retries can recover.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, protocol: str = JUDGE_PROTOCOL, model_tools_digest: str = "") -> None:
         self._guard = threading.Lock()
-        self._key_locks: dict[tuple[str, str, str, str], threading.Lock] = {}
-        self._entries: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        self._default_protocol = protocol
+        self._default_model_tools_digest = model_tools_digest
+        self._key_locks: dict[tuple[str, ...], threading.Lock] = {}
+        self._entries: dict[tuple[str, ...], dict[str, Any]] = {}
         self.hits = 0
         self.misses = 0
 
     @staticmethod
-    def key(bench: Bench, program_digest: str, limits: Limits) -> tuple[str, str, str, str]:
-        return (bench.digest, program_digest, canonical_digest(asdict(limits)), JUDGE_PROTOCOL)
+    def key(
+        bench: Bench,
+        program_digest: str,
+        limits: Limits,
+        *,
+        protocol: str = JUDGE_PROTOCOL,
+        model_tools_digest: str = "",
+    ) -> tuple[str, ...]:
+        if protocol == JUDGE_PROTOCOL and not model_tools_digest:
+            return (bench.digest, program_digest, canonical_digest(asdict(limits)), protocol)
+        return (bench.digest, program_digest, canonical_digest(asdict(limits)), protocol, model_tools_digest)
 
-    def _lock_for(self, key: tuple[str, str, str, str]) -> threading.Lock:
+    def _resolve_key(
+        self,
+        bench: Bench,
+        program_digest: str,
+        limits: Limits,
+        *,
+        protocol: str | None = None,
+        model_tools_digest: str | None = None,
+        model_context: Any | None = None,
+    ) -> tuple[str, ...]:
+        active = _active_model_context(model_context)
+        if active is not None:
+            resolved_protocol = protocol if protocol is not None else judge_protocol_for(True)
+            resolved_digest = (
+                model_tools_digest
+                if model_tools_digest is not None
+                else str(getattr(active, "digest", "") or "")
+            )
+        else:
+            resolved_protocol = protocol if protocol is not None else self._default_protocol
+            resolved_digest = (
+                model_tools_digest if model_tools_digest is not None else self._default_model_tools_digest
+            )
+        return self.key(
+            bench,
+            program_digest,
+            limits,
+            protocol=resolved_protocol,
+            model_tools_digest=resolved_digest,
+        )
+
+    def _lock_for(self, key: tuple[str, ...]) -> threading.Lock:
         with self._guard:
             lock = self._key_locks.get(key)
             if lock is None:
@@ -391,8 +453,19 @@ class StartCache:
         program_digest: str,
         limits: Limits,
         compute: Callable[[], tuple[dict[str, Any], Evaluation]],
+        *,
+        protocol: str | None = None,
+        model_tools_digest: str | None = None,
+        model_context: Any | None = None,
     ) -> tuple[dict[str, Any], Evaluation, dict[str, Any]]:
-        key = self.key(bench, program_digest, limits)
+        key = self._resolve_key(
+            bench,
+            program_digest,
+            limits,
+            protocol=protocol,
+            model_tools_digest=model_tools_digest,
+            model_context=model_context,
+        )
         with self._lock_for(key):
             cached = self._entries.get(key)
             if cached is not None:
@@ -407,24 +480,73 @@ class StartCache:
                     self._entries[key] = entry
             return report, evaluation, entry
 
-    def peek_local(self, bench: Bench, program_digest: str, limits: Limits) -> dict[str, Any] | None:
-        key = self.key(bench, program_digest, limits)
+    def peek_local(
+        self,
+        bench: Bench,
+        program_digest: str,
+        limits: Limits,
+        *,
+        protocol: str | None = None,
+        model_tools_digest: str | None = None,
+        model_context: Any | None = None,
+    ) -> dict[str, Any] | None:
+        key = self._resolve_key(
+            bench,
+            program_digest,
+            limits,
+            protocol=protocol,
+            model_tools_digest=model_tools_digest,
+            model_context=model_context,
+        )
         with self._guard:
             cached = self._entries.get(key)
             return dict(cached) if cached is not None else None
 
-    def get_pre(self, bench: Bench, program_digest: str, limits: Limits) -> tuple[bool, Evaluation | None]:
-        key = self.key(bench, program_digest, limits)
+    def get_pre(
+        self,
+        bench: Bench,
+        program_digest: str,
+        limits: Limits,
+        *,
+        protocol: str | None = None,
+        model_tools_digest: str | None = None,
+        model_context: Any | None = None,
+    ) -> tuple[bool, Evaluation | None]:
+        key = self._resolve_key(
+            bench,
+            program_digest,
+            limits,
+            protocol=protocol,
+            model_tools_digest=model_tools_digest,
+            model_context=model_context,
+        )
         with self._guard:
             cached = self._entries.get(key)
             if cached is not None and "pre_evaluation" in cached:
                 return True, cached["pre_evaluation"]
         return False, None
 
-    def set_pre(self, bench: Bench, program_digest: str, limits: Limits, evaluation: Evaluation | None) -> None:
+    def set_pre(
+        self,
+        bench: Bench,
+        program_digest: str,
+        limits: Limits,
+        evaluation: Evaluation | None,
+        *,
+        protocol: str | None = None,
+        model_tools_digest: str | None = None,
+        model_context: Any | None = None,
+    ) -> None:
         if evaluation is None:
             return
-        key = self.key(bench, program_digest, limits)
+        key = self._resolve_key(
+            bench,
+            program_digest,
+            limits,
+            protocol=protocol,
+            model_tools_digest=model_tools_digest,
+            model_context=model_context,
+        )
         with self._guard:
             cached = self._entries.get(key)
             if cached is not None and "pre_evaluation" not in cached:
@@ -432,7 +554,8 @@ class StartCache:
 
 
 def starting_program(bench: Bench, root: Path, runtime: Runtime, limits: Limits, *,
-                     programs: Path | None = None, cache: StartCache | None = None) -> dict[str, Any] | None:
+                     programs: Path | None = None, cache: StartCache | None = None,
+                     model_context: Any | None = None) -> dict[str, Any] | None:
     """Snapshot and judge ``submission/`` as the episode begins (``submissions/start``); None without a program."""
 
     program = (programs or root) / "submissions" / "start" / "program"
@@ -441,14 +564,21 @@ def starting_program(bench: Bench, root: Path, runtime: Runtime, limits: Limits,
         digest = snapshot(root / "work" / "submission", program)
     except ToolError:
         return None
+    active_ctx = _active_model_context(model_context)
+    judge_extra = {"model_context": active_ctx} if active_ctx is not None else {}
     if cache is not None:
+        cache_extra = {"model_context": active_ctx} if active_ctx is not None else {}
         report, evaluation, entry = cache.get_or_judge(
-            bench, digest, limits, lambda: judge_program(bench, program, LOCAL_STAGE, runtime, limits=limits)
+            bench,
+            digest,
+            limits,
+            lambda: judge_program(bench, program, LOCAL_STAGE, runtime, limits=limits, **judge_extra),
+            **cache_extra,
         )
         local = copy.deepcopy(entry["local"])
         extra = {"pre_evaluation": entry["pre_evaluation"]} if "pre_evaluation" in entry else {}
     else:
-        report, evaluation = judge_program(bench, program, LOCAL_STAGE, runtime, limits=limits)
+        report, evaluation = judge_program(bench, program, LOCAL_STAGE, runtime, limits=limits, **judge_extra)
         local = _summary(report)
         extra = {}
     return {"n": None, "digest": digest, "program": str(program), "start": True, "local": local,
@@ -509,6 +639,18 @@ def is_scalar_only_template_diff(baseline_template: Path, candidate_template: Pa
 
     if not baseline_template.is_dir() or not candidate_template.is_dir():
         return False
+    base_mt = baseline_template / "model_tools.json"
+    cand_mt = candidate_template / "model_tools.json"
+    base_mt_ok = base_mt.is_file() and not base_mt.is_symlink()
+    cand_mt_ok = cand_mt.is_file() and not cand_mt.is_symlink()
+    if base_mt_ok != cand_mt_ok:
+        return False
+    if base_mt_ok and cand_mt_ok:
+        try:
+            if base_mt.read_bytes() != cand_mt.read_bytes():
+                return False
+        except OSError:
+            return False
     base_py = {p.relative_to(baseline_template).as_posix(): p for p in baseline_template.rglob("*.py")
                if p.is_file() and not p.is_symlink()}
     cand_py = {p.relative_to(candidate_template).as_posix(): p for p in candidate_template.rglob("*.py")
@@ -1080,6 +1222,778 @@ def _backtest_windows_missing_causal_truncation(src: str) -> bool:
     return True
 
 
+_TSFM_CLOCK_FUNCS = frozenset({
+    "time", "monotonic", "perf_counter", "process_time",
+    "time_ns", "monotonic_ns", "perf_counter_ns",
+})
+_TSFM_DISABLE_TRUE_TOKENS = (
+    "disable", "skip", "kill", "off", "fail", "broken", "slow", "timeout",
+    "dead", "abort", "stop", "fallback", "drop", "ban", "mute", "bypass",
+)
+_TSFM_WARM_DONE_TOKENS = ("warm", "primed", "first_done", "after_first", "inited", "initialized")
+_TSFM_FIRST_STEP_TOKENS = ("is_first", "first_call", "first_step", "cold", "is_warmup")
+_TSFM_COUNTER_TOKENS = ("call", "count", "step", "iter", "idx", "hit", "num", "n_call", "n_step")
+_TSFM_SAFE_LATENCY_FLOOR = 600.0  # >= DEFAULT_TSFM_WARMUP_SECONDS: not a suicidal low-second kill-switch
+
+
+def _tsfm_expr_key(node: ast.AST, aliases: Mapping[str, str]) -> str | None:
+    if isinstance(node, ast.Name):
+        return aliases.get(node.id, node.id)
+    if isinstance(node, ast.Attribute):
+        base = _tsfm_expr_key(node.value, aliases)
+        return f"{base}.{node.attr}" if base else None
+    if isinstance(node, ast.Subscript):
+        base = _tsfm_expr_key(node.value, aliases)
+        if base and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, (str, int)):
+            return f"{base}[{node.slice.value!r}]"
+    return None
+
+
+def _tsfm_num_const(node: ast.AST) -> float | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.UAdd, ast.USub))
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, (int, float))
+        and not isinstance(node.operand.value, bool)
+    ):
+        val = float(node.operand.value)
+        return -val if isinstance(node.op, ast.USub) else val
+    return None
+
+
+def _tsfm_is_clock_call(node: ast.AST, time_mods: set[str], clock_funcs: set[str]) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    if isinstance(node.func, ast.Attribute):
+        return (
+            isinstance(node.func.value, ast.Name)
+            and node.func.value.id in time_mods
+            and node.func.attr in _TSFM_CLOCK_FUNCS
+        )
+    if isinstance(node.func, ast.Name):
+        return node.func.id in clock_funcs
+    return False
+
+
+def _tsfm_expr_refs(node: ast.AST, aliases: Mapping[str, str]) -> set[str]:
+    refs: set[str] = set()
+    for child in ast.walk(node):
+        key = _tsfm_expr_key(child, aliases)
+        if key:
+            refs.add(key)
+    return refs
+
+
+def _tsfm_is_elapsed_expr(
+    node: ast.AST,
+    *,
+    time_mods: set[str],
+    clock_funcs: set[str],
+    clock_vars: set[str],
+    elapsed_vars: set[str],
+    aliases: Mapping[str, str],
+) -> bool:
+    key = _tsfm_expr_key(node, aliases)
+    if key and key in elapsed_vars:
+        return True
+    for child in ast.walk(node):
+        ckey = _tsfm_expr_key(child, aliases)
+        if ckey and ckey in elapsed_vars:
+            return True
+        if isinstance(child, ast.BinOp) and isinstance(child.op, ast.Sub):
+            left_clock = _tsfm_is_clock_call(child.left, time_mods, clock_funcs) or (
+                (_tsfm_expr_key(child.left, aliases) or "") in clock_vars
+            )
+            right_clock = _tsfm_is_clock_call(child.right, time_mods, clock_funcs) or (
+                (_tsfm_expr_key(child.right, aliases) or "") in clock_vars
+            )
+            if left_clock and right_clock:
+                return True
+    return False
+
+
+def _tsfm_is_avg_expr(
+    node: ast.AST,
+    *,
+    accum_vars: set[str],
+    avg_vars: set[str],
+    aliases: Mapping[str, str],
+) -> bool:
+    key = _tsfm_expr_key(node, aliases)
+    if key and key in avg_vars:
+        return True
+    for child in ast.walk(node):
+        ckey = _tsfm_expr_key(child, aliases)
+        if ckey and ckey in avg_vars:
+            return True
+        if (
+            isinstance(child, ast.BinOp)
+            and isinstance(child.op, ast.Div)
+            and (_tsfm_expr_refs(child.left, aliases) & accum_vars)
+        ):
+            return True
+        if (
+            isinstance(child, ast.Call)
+            and _call_name(child) in ("mean", "nanmean", "fmean")
+            and any(_tsfm_expr_refs(arg, aliases) & accum_vars for arg in child.args)
+        ):
+            return True
+    return False
+
+
+def _tsfm_unpack_counter_compare(
+    test: ast.AST,
+    aliases: Mapping[str, str],
+) -> tuple[str, ast.cmpop, float] | None:
+    """Extract ``(raw_key, normalized_op, num)`` when ``test`` compares a step-counter expression to a number."""
+
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1):
+        return None
+    left, op, right = test.left, test.ops[0], test.comparators[0]
+    rnum = _tsfm_num_const(right)
+    lnum = _tsfm_num_const(left)
+    if rnum is not None and lnum is None:
+        expr, num = left, rnum
+    elif lnum is not None and rnum is None:
+        expr, num = right, lnum
+        flip = {ast.Gt: ast.Lt(), ast.GtE: ast.LtE(), ast.Lt: ast.Gt(), ast.LtE: ast.GtE()}
+        op = flip.get(type(op), op)
+    else:
+        return None
+    raw_key = _tsfm_expr_key(expr, aliases) or ""
+    ekey = raw_key.lower()
+    if not ekey or not any(tok in ekey for tok in _TSFM_COUNTER_TOKENS):
+        return None
+    return raw_key, op, num
+
+
+def _tsfm_is_step1_exclusion_test(
+    test: ast.AST,
+    *,
+    incremented_counters: set[str],
+    aliases: Mapping[str, str],
+) -> bool:
+    """True when ``test`` guarantees step 1 is excluded (e.g. ``calls >= 2``, ``calls > 1``, ``self._warmed``)."""
+
+    if isinstance(test, ast.BoolOp):
+        if isinstance(test.op, ast.And):
+            return any(
+                _tsfm_is_step1_exclusion_test(v, incremented_counters=incremented_counters, aliases=aliases)
+                for v in test.values
+            )
+        if isinstance(test.op, ast.Or):
+            return all(
+                _tsfm_is_step1_exclusion_test(v, incremented_counters=incremented_counters, aliases=aliases)
+                for v in test.values
+            )
+        return False
+    unpacked = _tsfm_unpack_counter_compare(test, aliases)
+    if unpacked is not None:
+        raw_key, op, num = unpacked
+        if isinstance(op, ast.GtE) and num >= 2.0:
+            return True
+        if isinstance(op, ast.Gt) and num >= 1.0:
+            return True
+        if isinstance(op, ast.NotEq) and num == 1.0:
+            return True
+        # 0-indexed counter checked BEFORE incrementing in the same function (e.g. `if calls > 0: ...; calls += 1`)
+        if raw_key not in incremented_counters:
+            if isinstance(op, ast.Gt) and num >= 0.0:
+                return True
+            if isinstance(op, ast.GtE) and num >= 1.0:
+                return True
+            if isinstance(op, ast.NotEq) and num == 0.0:
+                return True
+        return False
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        okey = (_tsfm_expr_key(test.operand, aliases) or "").lower()
+        return any(tok in okey for tok in _TSFM_FIRST_STEP_TOKENS)
+    tkey = (_tsfm_expr_key(test, aliases) or "").lower()
+    return any(tok in tkey for tok in _TSFM_WARM_DONE_TOKENS)
+
+
+def _tsfm_is_step1_only_test(
+    test: ast.AST,
+    *,
+    incremented_counters: set[str],
+    aliases: Mapping[str, str],
+) -> bool:
+    """True when ``test`` matches ONLY step 1 (so an early-return ``if`` excludes step 1 for following statements)."""
+
+    unpacked = _tsfm_unpack_counter_compare(test, aliases)
+    if unpacked is not None:
+        raw_key, op, num = unpacked
+        if isinstance(op, ast.Eq) and num == 1.0:
+            return True
+        if isinstance(op, ast.LtE) and num == 1.0:
+            return True
+        if isinstance(op, ast.Lt) and num == 2.0:
+            return True
+        return bool(
+            raw_key not in incremented_counters
+            and isinstance(op, (ast.Eq, ast.LtE))
+            and num == 0.0
+        )
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        okey = (_tsfm_expr_key(test.operand, aliases) or "").lower()
+        return any(tok in okey for tok in _TSFM_WARM_DONE_TOKENS)
+    tkey = (_tsfm_expr_key(test, aliases) or "").lower()
+    return any(tok in tkey for tok in _TSFM_FIRST_STEP_TOKENS)
+
+
+def _tsfm_body_exits(stmts: Sequence[ast.stmt]) -> bool:
+    return bool(stmts) and isinstance(stmts[-1], (ast.Return, ast.Continue, ast.Break))
+
+
+def _tsfm_body_disables(stmts: Sequence[ast.stmt], aliases: Mapping[str, str]) -> bool:
+    """True when a branch mutates state to disable TSFM or aborts returning ``None``."""
+
+    for stmt in stmts:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Assign):
+                val = node.value
+                targets = node.targets
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                val = node.value
+                targets = [node.target]
+            elif isinstance(node, ast.Return) and (
+                node.value is None or (isinstance(node.value, ast.Constant) and node.value.value is None)
+            ):
+                return True
+            else:
+                continue
+            if isinstance(val, ast.Constant):
+                if val.value is False or val.value is None or val.value == "" or (
+                    isinstance(val.value, (int, float)) and not isinstance(val.value, bool) and float(val.value) == 0.0
+                ):
+                    return True
+                if val.value is True:
+                    for tgt in targets:
+                        tkey = (_tsfm_expr_key(tgt, aliases) or "").lower()
+                        if any(tok in tkey for tok in _TSFM_DISABLE_TRUE_TOKENS):
+                            return True
+    return False
+
+
+def _tsfm_compare_kind(
+    node: ast.AST,
+    *,
+    time_mods: set[str],
+    clock_funcs: set[str],
+    clock_vars: set[str],
+    elapsed_vars: set[str],
+    accum_vars: set[str],
+    avg_vars: set[str],
+    flag_vars: set[str],
+    aliases: Mapping[str, str],
+) -> str | None:
+    """Return ``'avg'``, ``'total'``, ``'single'``, or ``None`` if ``node`` tests a latency threshold."""
+
+    for child in ast.walk(node):
+        ckey = _tsfm_expr_key(child, aliases)
+        if ckey and ckey in flag_vars:
+            return "single"
+        if not isinstance(child, ast.Compare) or len(child.ops) != 1 or len(child.comparators) != 1:
+            continue
+        left, op, right = child.left, child.ops[0], child.comparators[0]
+        if isinstance(op, (ast.Gt, ast.GtE)):
+            metric_expr, thresh_expr = left, right
+        elif isinstance(op, (ast.Lt, ast.LtE)):
+            metric_expr, thresh_expr = right, left
+        else:
+            continue
+        thresh_num = _tsfm_num_const(thresh_expr)
+        if thresh_num is not None and thresh_num >= _TSFM_SAFE_LATENCY_FLOOR:
+            continue
+        if _tsfm_is_avg_expr(metric_expr, accum_vars=accum_vars, avg_vars=avg_vars, aliases=aliases):
+            return "avg"
+        if _tsfm_expr_refs(metric_expr, aliases) & accum_vars:
+            return "total"
+        if _tsfm_is_elapsed_expr(
+            metric_expr,
+            time_mods=time_mods,
+            clock_funcs=clock_funcs,
+            clock_vars=clock_vars,
+            elapsed_vars=elapsed_vars,
+            aliases=aliases,
+        ):
+            return "single"
+    return None
+
+
+def _fn_has_tsfm_latency_kill_switch(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    time_mods: set[str],
+    clock_funcs: set[str],
+) -> bool:
+    if not any(_tsfm_is_clock_call(n, time_mods, clock_funcs) for n in ast.walk(fn)):
+        return False
+    aliases: dict[str, str] = {}
+    clock_vars: set[str] = set()
+    elapsed_vars: set[str] = set()
+    step1_accum_vars: set[str] = set()
+    step1_avg_vars: set[str] = set()
+    step1_flag_vars: set[str] = set()
+    incremented_counters: set[str] = set()
+    detected_kind: list[str] = []
+
+    def _walk_stmts(stmts: Sequence[ast.stmt], *, excludes_step1: bool) -> None:
+        local_excluded = excludes_step1
+        for stmt in stmts:
+            if detected_kind:
+                return
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                val = stmt.value
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                if val is None:
+                    continue
+                for tgt in targets:
+                    if isinstance(tgt, ast.Name):
+                        rhs_key = _tsfm_expr_key(val, aliases)
+                        if rhs_key and rhs_key != tgt.id:
+                            aliases[tgt.id] = rhs_key
+                    tkey = _tsfm_expr_key(tgt, aliases)
+                    if not tkey:
+                        continue
+                    if _tsfm_is_clock_call(val, time_mods, clock_funcs):
+                        clock_vars.add(tkey)
+                    elif _tsfm_is_elapsed_expr(
+                        val,
+                        time_mods=time_mods,
+                        clock_funcs=clock_funcs,
+                        clock_vars=clock_vars,
+                        elapsed_vars=elapsed_vars,
+                        aliases=aliases,
+                    ):
+                        is_self_accum = isinstance(val, ast.BinOp) and isinstance(val.op, ast.Add) and (
+                            tkey in _tsfm_expr_refs(val, aliases)
+                            or (
+                                isinstance(tgt, ast.Subscript)
+                                and isinstance(tgt.slice, ast.Constant)
+                                and any(
+                                    isinstance(c, ast.Call)
+                                    and isinstance(c.func, ast.Attribute)
+                                    and c.func.attr == "get"
+                                    and c.args
+                                    and isinstance(c.args[0], ast.Constant)
+                                    and c.args[0].value == tgt.slice.value
+                                    for c in ast.walk(val)
+                                )
+                            )
+                        )
+                        if is_self_accum:
+                            if not local_excluded:
+                                step1_accum_vars.add(tkey)
+                        else:
+                            elapsed_vars.add(tkey)
+                    elif _tsfm_is_avg_expr(
+                        val,
+                        accum_vars=step1_accum_vars,
+                        avg_vars=step1_avg_vars,
+                        aliases=aliases,
+                    ):
+                        step1_avg_vars.add(tkey)
+                    else:
+                        kind = _tsfm_compare_kind(
+                            val,
+                            time_mods=time_mods,
+                            clock_funcs=clock_funcs,
+                            clock_vars=clock_vars,
+                            elapsed_vars=elapsed_vars,
+                            accum_vars=step1_accum_vars,
+                            avg_vars=step1_avg_vars,
+                            flag_vars=step1_flag_vars,
+                            aliases=aliases,
+                        )
+                        if kind in ("avg", "total") or (kind == "single" and not local_excluded):
+                            step1_flag_vars.add(tkey)
+                    if (
+                        isinstance(val, ast.BinOp)
+                        and isinstance(val.op, ast.Add)
+                        and tkey in _tsfm_expr_refs(val, aliases)
+                        and (_tsfm_num_const(val.right) == 1.0 or _tsfm_num_const(val.left) == 1.0)
+                    ):
+                        incremented_counters.add(tkey)
+            elif isinstance(stmt, ast.AugAssign):
+                tkey = _tsfm_expr_key(stmt.target, aliases)
+                if tkey and isinstance(stmt.op, ast.Add):
+                    if _tsfm_is_elapsed_expr(
+                        stmt.value,
+                        time_mods=time_mods,
+                        clock_funcs=clock_funcs,
+                        clock_vars=clock_vars,
+                        elapsed_vars=elapsed_vars,
+                        aliases=aliases,
+                    ):
+                        if not local_excluded:
+                            step1_accum_vars.add(tkey)
+                    elif _tsfm_num_const(stmt.value) == 1.0:
+                        incremented_counters.add(tkey)
+            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                call = stmt.value
+                if (
+                    isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "append"
+                    and call.args
+                    and _tsfm_is_elapsed_expr(
+                        call.args[0],
+                        time_mods=time_mods,
+                        clock_funcs=clock_funcs,
+                        clock_vars=clock_vars,
+                        elapsed_vars=elapsed_vars,
+                        aliases=aliases,
+                    )
+                ):
+                    bkey = _tsfm_expr_key(call.func.value, aliases)
+                    if bkey and not local_excluded:
+                        step1_accum_vars.add(bkey)
+            elif isinstance(stmt, ast.If):
+                test_excludes = local_excluded or _tsfm_is_step1_exclusion_test(
+                    stmt.test, incremented_counters=incremented_counters, aliases=aliases
+                )
+                step1_only = _tsfm_is_step1_only_test(
+                    stmt.test, incremented_counters=incremented_counters, aliases=aliases
+                )
+                kind = _tsfm_compare_kind(
+                    stmt.test,
+                    time_mods=time_mods,
+                    clock_funcs=clock_funcs,
+                    clock_vars=clock_vars,
+                    elapsed_vars=elapsed_vars,
+                    accum_vars=step1_accum_vars,
+                    avg_vars=step1_avg_vars,
+                    flag_vars=step1_flag_vars,
+                    aliases=aliases,
+                )
+                if (
+                    kind is not None
+                    and _tsfm_body_disables(stmt.body, aliases)
+                    and (kind in ("avg", "total") or not test_excludes)
+                ):
+                    detected_kind.append(kind)
+                    return
+                _walk_stmts(stmt.body, excludes_step1=test_excludes)
+                orelse_excludes = local_excluded or step1_only
+                _walk_stmts(stmt.orelse, excludes_step1=orelse_excludes)
+                if _tsfm_body_exits(stmt.body) and step1_only:
+                    local_excluded = True
+            elif isinstance(stmt, ast.Try):
+                _walk_stmts(stmt.body, excludes_step1=local_excluded)
+                for handler in stmt.handlers:
+                    _walk_stmts(handler.body, excludes_step1=local_excluded)
+                _walk_stmts(stmt.orelse, excludes_step1=local_excluded)
+                _walk_stmts(stmt.finalbody, excludes_step1=local_excluded)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
+                _walk_stmts(stmt.body, excludes_step1=local_excluded)
+                orelse = getattr(stmt, "orelse", ())
+                if orelse:
+                    _walk_stmts(orelse, excludes_step1=local_excluded)
+
+    _walk_stmts(fn.body, excludes_step1=False)
+    return bool(detected_kind)
+
+
+_TSFM_GENERIC_HELPER_NAMES = frozenset({
+    "__init__", "__call__", "fit", "forecast", "predict", "run", "main", "update", "step", "call", "apply",
+})
+
+
+def find_tsfm_latency_kill_switch_fn(
+    source: str,
+    rel: str = "predictor.py",
+    *,
+    extra_tsfm_names: Sequence[str] = (),
+) -> str | None:
+    """Return the offending function name if ``source`` has a step-1-inclusive TSFM latency kill-switch."""
+
+    try:
+        tree = ast.parse(source, filename=rel)
+    except SyntaxError:
+        return None
+    target_calls = {"forecast_tsfm", *(str(n) for n in extra_tsfm_names if n)}
+    if not (_ast_calls(tree) & target_calls):
+        return None
+
+    time_mods: set[str] = {"time"}
+    clock_funcs: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "time":
+                    time_mods.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "time":
+            for alias in node.names:
+                if alias.name in _TSFM_CLOCK_FUNCS:
+                    clock_funcs.add(alias.asname or alias.name)
+
+    all_fns: list[ast.FunctionDef | ast.AsyncFunctionDef] = [
+        node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    direct_fns = [fn for fn in all_fns if bool(_ast_calls(fn) & target_calls)]
+    direct_names = {fn.name for fn in direct_fns}
+    tsfm_fns = [
+        fn for fn in all_fns
+        if fn in direct_fns or bool(_ast_calls(fn) & direct_names)
+    ]
+
+    for fn in tsfm_fns:
+        if _fn_has_tsfm_latency_kill_switch(fn, time_mods=time_mods, clock_funcs=clock_funcs):
+            return fn.name
+    return None
+
+
+def find_tsfm_latency_kill_switch_in_files(sources: Mapping[str, str]) -> list[tuple[str, str]]:
+    """Detect step-1-inclusive TSFM latency kill-switches across a multi-file Python submission/template.
+
+    Propagates non-generic helper function names that directly invoke ``forecast_tsfm`` across modules
+    (e.g. ``ecotk/tsfm.py:query_tsfm`` called from ``predictor.py``).
+    """
+
+    cross_helpers: set[str] = set()
+    for rel, src in sources.items():
+        if not isinstance(src, str) or not src:
+            continue
+        try:
+            tree = ast.parse(src, filename=str(rel))
+        except SyntaxError:
+            continue
+        if "forecast_tsfm" not in _ast_calls(tree):
+            continue
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name not in _TSFM_GENERIC_HELPER_NAMES
+                and "forecast_tsfm" in _ast_calls(node)
+            ):
+                cross_helpers.add(node.name)
+
+    extra = tuple(sorted(cross_helpers))
+    found: list[tuple[str, str]] = []
+    for rel, src in sources.items():
+        if not isinstance(src, str) or not src:
+            continue
+        fn_name = find_tsfm_latency_kill_switch_fn(src, rel=str(rel), extra_tsfm_names=extra)
+        if fn_name is not None:
+            found.append((str(rel), fn_name))
+    return found
+
+
+def detect_tsfm_latency_kill_switch(
+    source: str,
+    rel: str = "predictor.py",
+    *,
+    extra_tsfm_names: Sequence[str] = (),
+) -> str | None:
+    """Static AST check detecting step-1-inclusive TSFM latency kill-switches (like V13 ``5d47f624``).
+
+    Returns a high-priority warning string when ``source`` calls ``forecast_tsfm`` and disables TSFM
+    based on elapsed/average latency that includes the uncached step-1 stage warmup; returns ``None``
+    for clean ``try/except`` fallbacks or checks that strictly exclude step 1 (``calls >= 2``).
+    """
+
+    if find_tsfm_latency_kill_switch_fn(source, rel=rel, extra_tsfm_names=extra_tsfm_names) is None:
+        return None
+    return (
+        f"高危告警（TSFM 自杀式延迟熔断）：`{rel}` 在调用 `forecast_tsfm` 时用 "
+        "`time.time()`/`monotonic()`/`perf_counter()` "
+        "将包含第 1 步预热的耗时纳入平均或单步延迟阈值以关闭 TSFM。"
+        "`forecast_tsfm(..., use_raw_history=True)` 在未缓存的隐藏 `model_selection` 阶段"
+        "第 1 步会在 GPU 上一次性批量预热整个阶段"
+        "（耗时 10–200 秒，宿主已独立延长看门狗且不计入 `forecast_seconds`），"
+        "第 2..N 步全部命中内存缓存（<1ms）；"
+        "包含第 1 步的平均/单步延迟开关（如 `total / calls > 2.5`）"
+        "会在未缓存的隐藏期预热后立即自我熔断，"
+        "导致后续全部起点丢失 TSFM 预测！请删除该延迟熔断，仅使用 `try/except Exception` 回退，"
+        "或严格仅统计第 2 步及以后（`calls >= 2`）的缓存读取耗时。"
+    )
+
+
+def _is_single_row_reshape_in_loop(node: ast.AST) -> bool:
+    """True when a loop body builds a single-row 2D query (e.g. ``.reshape(1, -1)``, ``[None, :]``)."""
+
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            cname = _call_name(sub)
+            if cname == "reshape" and sub.args:
+                first = sub.args[0]
+                if isinstance(first, ast.Constant) and first.value == 1:
+                    return True
+                if (
+                    isinstance(first, (ast.Tuple, ast.List))
+                    and first.elts
+                    and isinstance(first.elts[0], ast.Constant)
+                    and first.elts[0].value == 1
+                ):
+                    return True
+            if cname == "atleast_2d":
+                return True
+        elif isinstance(sub, ast.Subscript) and isinstance(sub.slice, ast.Tuple) and sub.slice.elts:
+            first_el = sub.slice.elts[0]
+            if isinstance(first_el, ast.Constant) and first_el.value is None:
+                return True
+            if isinstance(first_el, ast.Attribute) and first_el.attr == "newaxis":
+                return True
+    return False
+
+
+def find_unbatched_tabular_predict_in_files(sources: Mapping[str, str]) -> list[tuple[str, str]]:
+    """Detect per-target/per-horizon unbatched ``ecogym_models.predict_tabular`` inside ``forecast()`` loops.
+
+    Catches the V14 short-panel ``3a58b63f50`` anti-pattern where ``forecast()`` loops over targets and horizons
+    calling ``predict_tabular(handle, x_1row)`` (directly or via a thin wrapper like ``_TabPFNWrap.predict`` ->
+    ``_blend_predict``), causing 12+ separate single-row GPU TabPFN forward passes per origin (~30x slowdown).
+    Clean batched predictors that stack rows and call ``predict_tabular`` / ``predict_tabular_batch`` outside
+    the inner loop return ``[]``.
+    """
+
+    parsed: dict[str, ast.Module] = {}
+    uses_predict_tabular = False
+    direct_helpers: set[str] = {"predict_tabular"}
+    wrapper_method_names: set[str] = set()
+
+    for rel, src in sources.items():
+        if not isinstance(src, str) or not src:
+            continue
+        try:
+            tree = ast.parse(src, filename=str(rel))
+        except SyntaxError:
+            continue
+        parsed[str(rel)] = tree
+        if "predict_tabular" not in _ast_calls(tree):
+            continue
+        uses_predict_tabular = True
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                        "predict_tabular" in _ast_calls(item)
+                    ):
+                        wrapper_method_names.add(item.name)
+                        if item.name not in _TSFM_GENERIC_HELPER_NAMES:
+                            direct_helpers.add(item.name)
+            elif (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and "predict_tabular" in _ast_calls(node)
+                and node.name not in _TSFM_GENERIC_HELPER_NAMES
+            ):
+                direct_helpers.add(node.name)
+
+    if not uses_predict_tabular:
+        return []
+
+    # 1-hop propagation: helpers (e.g. `_blend_predict`) that invoke a wrapper method (e.g. `m.predict(X)`)
+    # or a direct `predict_tabular` helper, excluding `forecast`/`fit`.
+    all_tab_callees: set[str] = set(direct_helpers)
+    for tree in parsed.values():
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name not in ("forecast", "fit"):
+                calls = _ast_calls(node)
+                if calls & (direct_helpers | wrapper_method_names):
+                    all_tab_callees.add(node.name)
+
+    found: list[tuple[str, str]] = []
+    for rel, tree in parsed.items():
+        flagged = False
+        for node in ast.walk(tree):
+            if not (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "forecast"):
+                continue
+
+            def _scan_loops(
+                stmts: Sequence[ast.stmt],
+                depth: int,
+                single_row_in_loop: bool,
+            ) -> bool:
+                for stmt in stmts:
+                    if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                        has_single = single_row_in_loop or _is_single_row_reshape_in_loop(stmt)
+                        if _scan_loops(stmt.body, depth + 1, has_single):
+                            return True
+                        if stmt.orelse and _scan_loops(stmt.orelse, depth, single_row_in_loop):
+                            return True
+                        continue
+                    # Recurse into non-loop control flow blocks inside loops
+                    nested_blocks: list[Sequence[ast.stmt]] = []
+                    for attr in ("body", "orelse", "finalbody"):
+                        blk = getattr(stmt, attr, None)
+                        if isinstance(blk, list) and blk and isinstance(blk[0], ast.stmt):
+                            nested_blocks.append(blk)
+                    if isinstance(stmt, ast.Try):
+                        for hdl in stmt.handlers:
+                            nested_blocks.append(hdl.body)
+                    if nested_blocks:
+                        for blk in nested_blocks:
+                            if _scan_loops(blk, depth, single_row_in_loop):
+                                return True
+                    if depth >= 2 or (depth >= 1 and single_row_in_loop):
+                        for sub in ast.walk(stmt):
+                            if isinstance(sub, ast.Call) and _call_name(sub) in all_tab_callees:
+                                return True
+                return False
+
+            if _scan_loops(node.body, 0, False):
+                found.append((rel, node.name))
+                flagged = True
+                break
+        if flagged:
+            continue
+    return found
+
+
+def _audit_tsfm_latency_guardrails(
+    program: Path | None = None,
+    files: Mapping[str, str] | None = None,
+) -> list[str]:
+    warnings: list[str] = []
+    sources: dict[str, str] = {}
+    if isinstance(files, Mapping):
+        for rel, src in files.items():
+            if isinstance(src, str) and src:
+                sources[str(rel)] = src[:300_000]
+    elif program is not None:
+        p = Path(program)
+        if p.is_file() and not p.is_symlink() and p.suffix == ".py":
+            with contextlib.suppress(OSError):
+                sources[p.name] = p.read_text(encoding="utf-8", errors="replace")[:300_000]
+        elif p.is_dir():
+            for path in sorted(p.rglob("*.py")):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                rel_path = path.relative_to(p)
+                if any(part in SKIP for part in rel_path.parts):
+                    continue
+                try:
+                    sources[rel_path.as_posix()] = path.read_text(encoding="utf-8", errors="replace")[:300_000]
+                except OSError:
+                    continue
+    for rel, _fn_name in find_tsfm_latency_kill_switch_in_files(sources):
+        warnings.append(
+            f"高危告警（TSFM 自杀式延迟熔断）：`{rel}` 在调用 `forecast_tsfm` 时用 "
+            "`time.time()`/`monotonic()`/`perf_counter()` "
+            "将包含第 1 步预热的耗时纳入平均或单步延迟阈值以关闭 TSFM。"
+            "`forecast_tsfm(..., use_raw_history=True)` 在未缓存的隐藏 `model_selection` 阶段"
+            "第 1 步会在 GPU 上一次性批量预热整个阶段"
+            "（耗时 10–200 秒，宿主已独立延长看门狗且不计入 `forecast_seconds`），"
+            "第 2..N 步全部命中内存缓存（<1ms）；"
+            "包含第 1 步的平均/单步延迟开关（如 `total / calls > 2.5`）"
+            "会在未缓存的隐藏期预热后立即自我熔断，"
+            "导致后续全部起点丢失 TSFM 预测！请删除该延迟熔断，仅使用 `try/except Exception` 回退，"
+            "或严格仅统计第 2 步及以后（`calls >= 2`）的缓存读取耗时。"
+        )
+    for rel, _fn_name in find_unbatched_tabular_predict_in_files(sources):
+        warnings.append(
+            f"性能告警（表格基座未批量单行循环推理）：`{rel}` 的 `forecast()` 在逐目标/逐时距循环内逐行调用 "
+            "`ecogym_models.predict_tabular`（如每次仅传 `(1, F)` 单行矩阵）。"
+            "对 `tabpfn_v2` / `tabicl_v2` 等表格基座，单行反复推理会将评测耗时放大 10–30 倍（实测单任务达 30 分钟）；"
+            "请先在循环外收集同一句柄的全部目标特征拼成 `(n_targets, F)` 批量矩阵，"
+            "跨多个句柄时优先调用一次 `ecogym_models.predict_tabular_batch([(h1, X1), (h2, X2), ...])`。"
+        )
+    return warnings
+
+
 def builtin_submission_audit(
     summary: dict[str, Any],
     selection: dict[str, Any],
@@ -1089,10 +2003,14 @@ def builtin_submission_audit(
     start_cells: Mapping[str, Any] | None = None,
     start_score: float | None = None,
     scalar_only: bool = False,
+    program: Path | None = None,
+    files: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Deterministic local-check warnings surfaced directly to the inner agent on evaluate_local/submit."""
 
     warnings: list[str] = []
+    if program is not None or files is not None:
+        warnings.extend(_audit_tsfm_latency_guardrails(program=program, files=files))
     if start_digest and digest and digest == start_digest:
         warnings.append(
             "当前 submission/ 与起始模板内容完全相同，未产生有效代码改动"
@@ -1231,7 +2149,8 @@ class EpisodeTools:
                  reuse_local: bool | None = None, start_cache: StartCache | None = None,
                  budget_minutes: float | None = None,
                  deadline_fn: Callable[[], float | None] | None = None,
-                 grace_seconds: float = 0.0) -> None:
+                 grace_seconds: float = 0.0,
+                 model_context: Any | None = None) -> None:
         """``start`` is the judged starting program (``starting_program``), if any."""
 
         if selection_policy not in LOCAL_SELECTION_POLICIES:
@@ -1250,6 +2169,7 @@ class EpisodeTools:
         self.event = event
         self.start = start
         self.start_cache = start_cache
+        self.model_context = _active_model_context(model_context)
         self.selection_policy = selection_policy
         self._reuse_local = (runtime is not None) if reuse_local is None else reuse_local
         self._local_cache: dict[tuple[str, str], tuple[dict[str, Any], Evaluation]] = {}
@@ -1340,8 +2260,9 @@ class EpisodeTools:
                 if cached is not None:
                     return cached[0], cached[1], True
             stop_event = (self.closing if check_open else None) if cancel is None else cancel
+            judge_extra = {"model_context": self.model_context} if self.model_context is not None else {}
             report, evaluation = judge_program(self.bench, program, stage, self.runtime, limits=self.limits,
-                                               cancel=stop_event)
+                                               cancel=stop_event, **judge_extra)
             if self._reuse_local and digest and _healthy(report):
                 with self._lock:
                     self._local_cache[(digest, stage)] = (report, evaluation)
@@ -1356,8 +2277,9 @@ class EpisodeTools:
             if cached is not None:
                 return cached
             start_digest = self.start.get("digest")
+            ctx_extra = {"model_context": self.model_context} if self.model_context is not None else {}
             if self.start_cache is not None and start_digest:
-                found, cached_pre = self.start_cache.get_pre(self.bench, start_digest, self.limits)
+                found, cached_pre = self.start_cache.get_pre(self.bench, start_digest, self.limits, **ctx_extra)
                 if found and cached_pre is not None:
                     self.start["pre_evaluation"] = cached_pre
                     return cached_pre
@@ -1370,13 +2292,13 @@ class EpisodeTools:
                     self._open()
                 report, evaluation = judge_steady(
                     self.bench, Path(start_program), PRE_LOCAL_STAGE, self.runtime,
-                    limits=self.limits, cancel=stop_event, judge=judge_program,
+                    limits=self.limits, cancel=stop_event, judge=judge_program, **ctx_extra,
                 )
             if not _healthy(report):
                 return None
             self.start["pre_evaluation"] = evaluation
             if self.start_cache is not None and start_digest:
-                self.start_cache.set_pre(self.bench, start_digest, self.limits, evaluation)
+                self.start_cache.set_pre(self.bench, start_digest, self.limits, evaluation, **ctx_extra)
             return evaluation
 
     def _unique_eval_count(self, digest: str | None, *, healthy: bool) -> int:
@@ -1647,7 +2569,7 @@ class EpisodeTools:
         warnings = builtin_submission_audit(
             summary, selection, start_digest=start_digest, digest=digest,
             start_cells=start_local.get("cells"), start_score=start_local.get("score"),
-            scalar_only=scalar_only,
+            scalar_only=scalar_only, program=program,
         )
         hook = self.root / "harness" / "hooks" / "audit_submission.py"
         hook_error: str | None = None
@@ -1829,7 +2751,9 @@ __all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "HEADROOM_MARGIN_S
            "WALK_FORWARD_HORIZON_CAP", "WALK_FORWARD_MEAN_MARGIN", "WALK_FORWARD_PRE_FLOOR",
            "WALK_FORWARD_PRE_NOISE_FLOOR", "WALK_FORWARD_SELECTION", "WALK_FORWARD_SMALL_WINDOW_LOSS_CAP",
            "WALK_FORWARD_WINDOW_LOSS_CAP", "EpisodeTools", "StartCache", "builtin_submission_audit",
-           "effective_replace_margin", "horizon_objectives", "instruction_warnings",
+           "detect_tsfm_latency_kill_switch", "effective_replace_margin", "find_tsfm_latency_kill_switch_fn",
+           "find_tsfm_latency_kill_switch_in_files",
+           "horizon_objectives", "instruction_warnings",
            "is_scalar_only_template_diff", "rolling_selection",
            "run_audit_hook", "selection_rule_text", "snapshot", "starting_program",
            "submission_digest_of", "template_structure_warnings", "walk_forward_selection"]

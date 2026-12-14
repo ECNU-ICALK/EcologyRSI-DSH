@@ -163,7 +163,8 @@ def data_profile(
 
 
 def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
-                   start_report: dict[str, Any] | None = None) -> dict[str, Any]:
+                   start_report: dict[str, Any] | None = None,
+                   model_context: Any | None = None) -> dict[str, Any]:
     """Write the visible data, its documentation, precomputed profile, and (if any) expert guidance."""
 
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -277,8 +278,148 @@ def _data_readme(bench: Bench, bounds: dict[str, Any], rows: int, coverage: dict
     return "\n".join(lines) + "\n"
 
 
+def _model_tools_section(model_context: Any) -> str:
+    """Concise Mode B appendix describing enabled model tools and ``ecogym_models`` usage."""
+
+    cfg = getattr(model_context, "config", None)
+    pretrained_on = bool(getattr(cfg, "model_pretrained_enabled", True))
+    training_on = bool(getattr(cfg, "model_training_enabled", True))
+    device = str(getattr(cfg, "model_device", "auto") or "auto")
+    allowed = tuple(getattr(model_context, "allowed_models", ()) or ())
+
+    hw_label = f"目标设备 `{device}`"
+    caps_models: dict[str, dict[str, Any]] = {}
+    runtime_ready = False
+    try:
+        from .models.catalog import probe_capabilities
+
+        caps = probe_capabilities(device)
+        hw = caps.get("hardware") or {}
+        label = str(hw.get("label") or "").strip()
+        eff_dev = str(hw.get("effective_device") or device).strip()
+        if label:
+            cuda_tag = "，CUDA 可用" if hw.get("cuda_available") and eff_dev == "cuda" else ""
+            hw_label = f"实际硬件 `{label}`（运行设备 `{eff_dev}`{cuda_tag}）"
+        caps_models = dict(caps.get("models") or {})
+        runtime_ready = bool(caps.get("model_runtime_ready", False))
+    except Exception:
+        pass
+
+    grouped_lines: list[str] = []
+    unavailable_notes: list[str] = []
+    try:
+        from .models.catalog import ALL_MODEL_TOOLS, GROUP_META
+
+        buckets: dict[str, list[str]] = {}
+        unknown: list[str] = []
+        for mid in allowed:
+            spec = ALL_MODEL_TOOLS.get(mid)
+            if spec is None:
+                unknown.append(mid)
+                continue
+            st = str((caps_models.get(mid) or {}).get("status") or "")
+            if not spec.supported or st == "unsupported":
+                unavailable_notes.append(f"`{mid}`（未支持）")
+                continue
+            if st == "gated":
+                unavailable_notes.append(f"`{mid}`（需 HF 权限）")
+                continue
+            if st == "cuda_only":
+                unavailable_notes.append(f"`{mid}`（仅 CUDA）")
+                continue
+            if runtime_ready and st == "missing_dep":
+                unavailable_notes.append(f"`{mid}`（缺依赖）")
+                continue
+            buckets.setdefault(spec.group, []).append(mid)
+        for gid, label, _category in GROUP_META:
+            items = buckets.get(gid)
+            if items:
+                grouped_lines.append(f"  - **{label}**：" + "、".join(f"`{item}`" for item in items))
+        if unknown:
+            grouped_lines.append("  - **其他启用项**：" + "、".join(f"`{item}`" for item in unknown))
+    except ImportError:
+        if allowed:
+            grouped_lines.append("  - **已启用标识**：" + "、".join(f"`{item}`" for item in allowed))
+    if not grouped_lines:
+        grouped_lines.append("  - （当前配置下无可用模型标识，请调用 `ecogym_models.list_available()` 实时查看）")
+
+    submodes = []
+    if pretrained_on:
+        submodes.append("开源预训练基座调用")
+    if training_on:
+        submodes.append("因果现训与制品推理")
+    submode_text = " + ".join(submodes) if submodes else "未启用子能力"
+
+    unavail_line = (
+        [f"- **当前不可用（请跳过，切勿调用）**：{'、'.join(unavailable_notes)}。"]
+        if unavailable_notes else []
+    )
+    lines = [
+        "## 预测模型工具（Mode B · `ecogym_models`）",
+        "",
+        (
+            f"- **重要**：当前回合已启用预测模型工具（{submode_text}；{hw_label}）。"
+            "尽管沙箱 Python 仅预装了 numpy/scipy/sklearn/statsmodels，"
+            "但**宿主常驻 ML/GPU Worker 已预装并缓存了全部以下模型**，"
+            "在工作区脚本与 `submission/predictor.py` 中直接 `import ecogym_models`"
+            " 即可跨进程调用，**无需在沙箱内安装任何包**。"
+        ),
+        (
+            "- **强烈建议尽早探索**：优先在早期实验中用 `ecogym_models` 与常规特征工程、残差校准或在线适应结合对比"
+            "（连续高频物理序列优先试 `chronos3_univar` / `chronos3_cov` / `tirex2` + 因果残差校准；"
+            "短历时/批次周期表格任务优先试 `catboost` / `realmlp` / `tabpfn_v2` / `tabicl_v2` 保留原生 `NaN` 批量推理，"
+            "并在 `Predictor.fit()` 中用全部可见历史重训）；"
+            "若某模型在本地双折校验上无正增益，请果断舍弃。"
+        ),
+        "- **当前就绪模型与训练器**：",
+        *grouped_lines,
+        *unavail_line,
+        "- **统一接口（在工作区经本机受控代理、在裁判期经无网络 `causal_stream/3` 协议自动路由）**：",
+        "  - `ecogym_models.list_available()`：查询当前可用的模型、训练器与已有制品列表。",
+        (
+            "  - `ecogym_models.forecast_tsfm(model_id, history, spec, use_raw_history=True, "
+            "covariates=None, context_length=512, max_covariates=10, **params)`：调用时序预训练基座；"
+            "`use_raw_history=True` 触发零拷贝与宿主全阶段因果预热缓存，"
+            "`max_covariates` 自动按拟合期相关性精选 Top-K 物理协变量。"
+            "**【重要·摊销预热契约】** 第 1 步会在 GPU 上一次性批量预热整个阶段（耗时约 10–200 秒，"
+            "宿主已独立延长看门狗且该耗时不计入 `forecast_seconds`），第 2..N 步全部命中内存缓存（`<1ms`）；"
+            "**严禁编写包含第 1 步在内的平均或单步耗时熔断开关**（如 `total / calls > 2.5` 或 `avg_seconds > 2.5`，"
+            "否则在未缓存的隐藏 `model_selection` 阶段第 1 步预热后会立即自我熔断并丢失后续全部 TSFM 预测）；"
+            "回退仅使用 `try/except Exception`，或仅统计第 2 步及以后（`calls >= 2`）的缓存读取耗时。"
+        ),
+        (
+            "  - `handle = ecogym_models.fit_tabular(model_id, X_train, y_train, config=None, seed=0)` + "
+            "`ecogym_models.predict_tabular(handle, X_test)` / `ecogym_models.predict_tabular_batch(requests)`："
+            "在拟合期构建特征并调用表格 ICL 基座或表格训练器。"
+            "**【轻量 CPU GBDT 优先沙箱直调】** 轻量 CPU GBDT（`lightgbm`、`xgboost`、`sklearn`）"
+            "已预装在沙箱 Python 中，直接 `import lightgbm` / `xgboost` / `sklearn` 进程内运行零 IPC 开销且最快；"
+            "请将 `ecogym_models.fit_tabular` / `predict_tabular` 保留给 GPU/基座/沙箱未装模型"
+            "（`tabpfn_v2`、`tabicl_v2`、`catboost`、`tabm`、`realmlp`；均支持原生 `NaN`）。"
+            "**【严禁单行嵌套循环推理】** 在 `forecast()` 内切勿于 `for target ... for horizon ...` "
+            "循环中逐行 `(1, F)` 调用 `predict_tabular`（会将 TabPFN/TabICL 推理放慢 10–30×）；"
+            "请先将同一句柄的全部目标特征拼成 `(n_targets, F)` 批量矩阵，"
+            "多句柄时一次调用 `predict_tabular_batch([(h1, X1), ...])` 合并往返。"
+        ),
+        (
+            "  - `handle = ecogym_models.fit_sequence(trainer_id, history, spec, config=None, seed=0)` + "
+            "`ecogym_models.predict_sequence(handle, history_tail)`：在拟合期严格因果现训序列模型。"
+        ),
+        (
+            "  - `ecogym_models.predict_artifact(digest, payload, spec=None)` / "
+            "`ecogym_models.load_artifact_tensors(digest)`：调用或加载已训练的不可变无 pickle 模型制品"
+            "（如使用制品，可在 `submission/model_tools.json` 声明领域无关别名）。"
+        ),
+        (
+            "- 严禁在 `submission/` 中保存大权重或 `.pkl`/`.pt` 文件；"
+            "大张量交换由 `ecogym_models` 自动走沙箱内 `_ecogym_ipc/` 完成。"
+        ),
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: int, deadline: float,
-               limits: Limits, start_local: float | None = None, selection_policy: str | None = None) -> str:
+               limits: Limits, start_local: float | None = None, selection_policy: str | None = None,
+               model_context: Any | None = None) -> str:
     """Describe the task, including the active submission policy and any starting score."""
 
     from .tools import (  # tools imports this module
@@ -320,7 +461,7 @@ def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: 
         rule_line = (f"- **评分用哪个程序**：`submission/` 里原有的程序是起始程序，"
                      f"其本地总分为 {start_local:+.4f}。{selection_rule_text(policy)}"
                      "本地检验期比隐藏期短得多，本地只高一点的改动常常不能在隐藏期上成立。\n")
-    return f"""# 任务：{task.title}
+    base = f"""# 任务：{task.title}
 
 ## 目标
 
@@ -370,6 +511,9 @@ def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: 
 
 用中文写：最终方法、本地成绩（总分与逐格）、有效与无效的尝试、给后续回合的经验。
 """  # noqa: E501 (the agents read this text as it is: its lines are not wrapped)
+    if model_context is not None and getattr(model_context, "enabled", False):
+        return base + "\n" + _model_tools_section(model_context)
+    return base
 
 
 __all__ = ["LOCAL_STAGE", "SCORED_STAGE", "boundaries", "data_profile", "export_visible", "task_brief"]

@@ -6,7 +6,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![macOS & Linux](https://img.shields.io/badge/sandbox-macOS%20%26%20Linux-555555)
 ![Domains: Greenhouse & Microcosm](https://img.shields.io/badge/domains-Greenhouse%20%26%20Microcosm-0e8a16)
-![Tests: 558 passed](https://img.shields.io/badge/tests-558%20passed-2ea44f)
+![Tests: 842 passed](https://img.shields.io/badge/tests-842%20passed-2ea44f)
 ![DeepSeek Harness 0.2.2-rc.5](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-4d6bfe)
 
 ecogym 是一个面向生态与农业时间序列预测的**自进化研究训练场**。给定一组生态预测任务（如温室室内气候 1/6/24 小时预报，或微宇宙藻类群落 1–3 天多种群丰度预报），框架会持续运转两层闭环：
@@ -684,7 +684,7 @@ ecogym seal <run> --stage validation
 ## 开发与验证
 
 ```bash
-make test                                              # 运行全部单元测试（当前宿主机实测 558 tests OK；缺外部 AGC 数据时自动跳过对应项）
+make test                                              # 运行全部单元测试（当前宿主机实测 842 tests OK；缺外部 AGC/torch 数据依赖时自动跳过对应项）
 make lint                                              # uvx ruff@0.16.7 check src tests（0 错误）
 node --check src/ecogym/web/plugin/lib/client.js       # 面板单文件语法检查（另含 Node.js 无头虚拟 DOM 回归测试）
 uv lock --check --offline                              # 校验依赖锁文件与包元数据一致

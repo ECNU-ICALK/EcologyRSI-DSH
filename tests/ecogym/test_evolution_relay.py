@@ -474,6 +474,169 @@ class RelayHelpersTests(unittest.TestCase):
         }]
         self.assertEqual([c["digest"] for c in select_finalists(stages_only_neg_rob, limit=2)], ["d_only"])
 
+    def test_select_finalists_v12_greenhouse_gen1_same_scale_h2h_and_unverified_gate(self):
+        # Exact replay of V12 evo:8ce8a128f481 Gen 1 greenhouse relay failure:
+        # Stage 1: g1r1c (+0.0249, 3/4, loc=+0.0297), g1r1a (+0.0215, 2/4, loc=+0.0261), g1r1b (+0.0069, 3/4).
+        # Stage 2: g1r2a (child of g1r1c, +0.0051, 3/4, loc=+0.0091, min=-0.0352) beat carried g1r1c
+        # (+0.0001, 2/4, loc=+0.0041, min=-0.0400, beats=False) head-to-head, while g1r2b (child of g1r1a)
+        # crashed -0.0143 (0/4).
+        # Must select ONLY [g1r2a] (same-scale calibration + active h2h_champion priority + ancestor dedup
+        # dropping g1r1c + tightened unverified earlier-stage gate dropping g1r1a & g1r1b).
+        d_r1c = "3155a44ab40ba8be696ad62332d086072a7055f7f73bb1bd40c743d72c947477"
+        d_r1a = "a37ddc4b6a598f70229cf42d27b5622a97ae87d8ae80d1e2ba77a4a67a65b5e0"
+        d_r1b = "6b97460f47b282b383554705501be860c5bb6fcdc1bd4a87c409b0901f4b7152"
+        d_r2a = "fffe1917bcbf6740fb43b3d17b19369716bc2d3b1e58d8ad2708aa4cfaa8a7f1"
+        d_r2b = "fad7cbb44c85e9827bf42608967386acf6656566a8f269ec7348c9cde3fce0d0"
+        stages_v12 = [
+            {
+                "stage": 1,
+                "candidates": [
+                    {"name": "r1a", "label": "g1r1a", "digest": d_r1a, "behavior": "b_r1a"},
+                    {"name": "r1b", "label": "g1r1b", "digest": d_r1b, "behavior": "b_r1b"},
+                    {"name": "r1c", "label": "g1r1c", "digest": d_r1c, "behavior": "b_r1c"},
+                ],
+                "ranking": [
+                    {
+                        "name": "r1c", "label": "g1r1c", "digest": d_r1c, "beats_incumbent": True,
+                        "paired": 4, "better": 3, "total_tasks": 4, "mean_delta": 0.024895, "win_rate": 0.75,
+                        "task_deltas": [
+                            {"task": "iGrow", "incumbent": 0.130195, "candidate": 0.162572, "delta": 0.032377},
+                            {"task": "Digilog", "incumbent": 0.176226, "candidate": 0.190476, "delta": 0.014250},
+                            {"task": "DeepGreens", "incumbent": 0.193180, "candidate": 0.191427, "delta": -0.001752},
+                            {"task": "TheAutomators", "incumbent": 0.176268, "candidate": 0.230974, "delta": 0.054706},
+                        ],
+                    },
+                    {
+                        "name": "r1a", "label": "g1r1a", "digest": d_r1a, "beats_incumbent": True,
+                        "paired": 4, "better": 2, "total_tasks": 4, "mean_delta": 0.021527, "win_rate": 0.50,
+                        "task_deltas": [
+                            {"task": "iGrow", "incumbent": 0.130195, "candidate": 0.128769, "delta": -0.001426},
+                            {"task": "Digilog", "incumbent": 0.176226, "candidate": 0.214940, "delta": 0.038714},
+                            {"task": "DeepGreens", "incumbent": 0.193180, "candidate": 0.185855, "delta": -0.007325},
+                            {"task": "TheAutomators", "incumbent": 0.176268, "candidate": 0.232412, "delta": 0.056144},
+                        ],
+                    },
+                    {
+                        "name": "r1b", "label": "g1r1b", "digest": d_r1b, "beats_incumbent": True,
+                        "paired": 4, "better": 3, "total_tasks": 4, "mean_delta": 0.006879, "win_rate": 0.75,
+                        "task_deltas": [
+                            {"task": "iGrow", "incumbent": 0.130195, "candidate": 0.124156, "delta": -0.006039},
+                            {"task": "Digilog", "incumbent": 0.176226, "candidate": 0.200835, "delta": 0.024609},
+                            {"task": "DeepGreens", "incumbent": 0.193180, "candidate": 0.201072, "delta": 0.007893},
+                            {"task": "TheAutomators", "incumbent": 0.176268, "candidate": 0.177320, "delta": 0.001052},
+                        ],
+                    },
+                ],
+            },
+            {
+                "stage": 2,
+                "candidates": [
+                    {"name": "r2a", "label": "g1r2a", "digest": d_r2a, "behavior": "b_r2a",
+                     "base": {"digest": d_r1c, "label": "g1r1c"}},
+                    {"name": "r2b", "label": "g1r2b", "digest": d_r2b, "behavior": "b_r2b",
+                     "base": {"digest": d_r1a, "label": "g1r1a"}},
+                    {"name": "r2_lead", "label": "g1r1c", "digest": d_r1c, "behavior": "b_r1c",
+                     "carried_leader": True},
+                ],
+                "ranking": [
+                    {
+                        "name": "r2a", "label": "g1r2a", "digest": d_r2a, "beats_incumbent": True,
+                        "paired": 4, "better": 3, "total_tasks": 4, "mean_delta": 0.005113, "win_rate": 0.75,
+                        "task_deltas": [
+                            {"task": "cuc", "incumbent": 0.154776, "candidate": 0.156547, "delta": 0.001771},
+                            {"task": "Automatoes", "incumbent": 0.173745, "candidate": 0.198466, "delta": 0.024721},
+                            {"task": "Croperators", "incumbent": 0.157550, "candidate": 0.122388, "delta": -0.035162},
+                            {"task": "tom", "incumbent": 0.184252, "candidate": 0.213374, "delta": 0.029121},
+                        ],
+                    },
+                    {
+                        "name": "r2_lead", "label": "g1r1c", "digest": d_r1c, "beats_incumbent": False,
+                        "paired": 4, "better": 2, "total_tasks": 4, "mean_delta": 0.000142, "win_rate": 0.50,
+                        "task_deltas": [
+                            {"task": "cuc", "incumbent": 0.154776, "candidate": 0.154656, "delta": -0.000120},
+                            {"task": "Automatoes", "incumbent": 0.173745, "candidate": 0.200770, "delta": 0.027025},
+                            {"task": "Croperators", "incumbent": 0.157550, "candidate": 0.117559, "delta": -0.039991},
+                            {"task": "tom", "incumbent": 0.184252, "candidate": 0.197908, "delta": 0.013655},
+                        ],
+                    },
+                    {
+                        "name": "r2b", "label": "g1r2b", "digest": d_r2b, "beats_incumbent": False,
+                        "paired": 4, "better": 0, "total_tasks": 4, "mean_delta": -0.014284, "win_rate": 0.0,
+                        "task_deltas": [
+                            {"task": "cuc", "incumbent": 0.154776, "candidate": 0.123826, "delta": -0.030950},
+                            {"task": "Automatoes", "incumbent": 0.173745, "candidate": 0.168586, "delta": -0.005158},
+                            {"task": "Croperators", "incumbent": 0.157550, "candidate": 0.140244, "delta": -0.017307},
+                            {"task": "tom", "incumbent": 0.184252, "candidate": 0.180533, "delta": -0.003720},
+                        ],
+                    },
+                ],
+            },
+        ]
+        chosen = select_finalists(stages_v12, limit=2)
+        self.assertEqual([c["digest"] for c in chosen], [d_r2a])
+        self.assertEqual(chosen[0]["relay_origin"]["label"], "g1r2a")
+        self.assertTrue(chosen[0]["relay_origin"]["h2h_champion"])
+        self.assertAlmostEqual(chosen[0]["relay_origin"]["calibrated_delta"], 0.009051, places=5)
+
+        # Verify each tightened unverified earlier-stage gate condition independently:
+        # (1) calibrated_delta >= 0.005 WITHOUT a failed Stage-2 child survives, while
+        # (2) calibrated_delta >= 0.005 WITH a failed Stage-2 child is rejected, and
+        # (3) calibrated_delta < 0.005 (e.g. +0.003) WITHOUT a Stage-2 child is rejected.
+        stages_gate = [
+            {
+                "stage": 1,
+                "candidates": [
+                    {"name": "r1_lead", "label": "g1r1l", "digest": "d_lead", "behavior": "b_lead"},
+                    {"name": "r1_good", "label": "g1r1g", "digest": "d_good", "behavior": "b_good"},
+                    {"name": "r1_badchild", "label": "g1r1bc", "digest": "d_bc", "behavior": "b_bc"},
+                    {"name": "r1_tiny", "label": "g1r1t", "digest": "d_tiny", "behavior": "b_tiny"},
+                ],
+                "ranking": [
+                    {"name": "r1_lead", "beats_incumbent": True, "paired": 4, "better": 4, "total_tasks": 4,
+                     "mean_delta": 0.030, "task_deltas": [
+                         {"task": f"t{i}", "incumbent": 0.0, "delta": 0.030} for i in range(4)]},
+                    {"name": "r1_good", "beats_incumbent": True, "paired": 4, "better": 4, "total_tasks": 4,
+                     "mean_delta": 0.025, "task_deltas": [
+                         {"task": f"t{i}", "incumbent": 0.0, "delta": 0.025} for i in range(4)]},
+                    {"name": "r1_badchild", "beats_incumbent": True, "paired": 4, "better": 4, "total_tasks": 4,
+                     "mean_delta": 0.028, "task_deltas": [
+                         {"task": f"t{i}", "incumbent": 0.0, "delta": 0.028} for i in range(4)]},
+                    {"name": "r1_tiny", "beats_incumbent": True, "paired": 4, "better": 4, "total_tasks": 4,
+                     "mean_delta": 0.013, "task_deltas": [
+                         {"task": f"t{i}", "incumbent": 0.0, "delta": 0.013} for i in range(4)]},
+                ],
+            },
+            {
+                "stage": 2,
+                "candidates": [
+                    {"name": "r2_win", "label": "g1r2w", "digest": "d_win", "behavior": "b_win",
+                     "base": {"digest": "d_lead"}},
+                    {"name": "r2_lead", "label": "g1r1l", "digest": "d_lead", "behavior": "b_lead",
+                     "carried_leader": True},
+                    {"name": "r2_fail", "label": "g1r2f", "digest": "d_fail", "behavior": "b_fail",
+                     "base": {"digest": "d_bc"}},
+                ],
+                "ranking": [
+                    # offset[1] = 0.020 - 0.030 = -0.010:
+                    # d_good cal = +0.015 (>= 0.005, no failed child -> KEEP)
+                    # d_bc   cal = +0.018 (>= 0.005, failed child d_fail -> REJECT)
+                    # d_tiny cal = +0.003 (< 0.005 -> REJECT)
+                    {"name": "r2_win", "beats_incumbent": True, "paired": 4, "better": 4, "total_tasks": 4,
+                     "mean_delta": 0.022, "task_deltas": [
+                         {"task": f"t{i+4}", "incumbent": 0.0, "delta": 0.022} for i in range(4)]},
+                    {"name": "r2_lead", "beats_incumbent": True, "paired": 4, "better": 4, "total_tasks": 4,
+                     "mean_delta": 0.020, "task_deltas": [
+                         {"task": f"t{i+4}", "incumbent": 0.0, "delta": 0.020} for i in range(4)]},
+                    {"name": "r2_fail", "beats_incumbent": False, "paired": 4, "better": 0, "total_tasks": 4,
+                     "mean_delta": -0.010, "task_deltas": [
+                         {"task": f"t{i+4}", "incumbent": 0.0, "delta": -0.010} for i in range(4)]},
+                ],
+            },
+        ]
+        chosen_gate = select_finalists(stages_gate, limit=4)
+        self.assertEqual([c["digest"] for c in chosen_gate], ["d_win", "d_good"])
+        self.assertTrue(chosen_gate[0]["relay_origin"]["h2h_champion"])
+
     def test_effective_relay_finalists_monotonic_and_avoids_bonferroni_cliff(self):
         # N=8 signed_rank at 95%: k=4 hits c=0 cliff -> monotonically capped to k<=2 (c>=2)
         self.assertEqual(

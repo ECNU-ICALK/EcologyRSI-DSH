@@ -23,8 +23,10 @@ import math
 import os
 import random
 import sys
+import threading
 import time
 import traceback
+import types
 
 import numpy as np
 import pandas as pd
@@ -35,11 +37,62 @@ _proto_fd = os.dup(1)
 os.dup2(2, 1)
 PROTOCOL = os.fdopen(_proto_fd, "w", encoding="utf-8", buffering=1)
 sys.stdout = sys.stderr
+_RPC_LOCK = threading.Lock()
+_RPC_SEQ = 0
 
 
 def send(message):
     PROTOCOL.write(json.dumps(message, allow_nan=False) + "\n")
     PROTOCOL.flush()
+
+
+def _rpc_call(method, payload=None):
+    """Synchronously issue a causal_stream/3 reverse RPC ``tool_call`` over the judge pipe."""
+
+    global _RPC_SEQ
+    with _RPC_LOCK:
+        _RPC_SEQ += 1
+        call_id = f"c{_RPC_SEQ}"
+        send({
+            "op": "tool_call",
+            "call_id": call_id,
+            "method": str(method),
+            "payload": {} if payload is None else payload,
+        })
+        while True:
+            raw = sys.stdin.readline()
+            if not raw:
+                raise RuntimeError("judge closed the protocol pipe while waiting for tool_result")
+            msg = json.loads(raw)
+            op = msg.get("op")
+            if op == "tool_result":
+                if msg.get("call_id") is not None and msg.get("call_id") != call_id:
+                    raise RuntimeError(
+                        f"mismatched tool_result call_id: expected {call_id}, got {msg.get('call_id')}"
+                    )
+                return msg
+            if op == "end":
+                raise RuntimeError("judge terminated session during tool_call")
+            raise RuntimeError(f"unexpected judge message {op!r} while waiting for tool_result")
+
+
+def _setup_judge_model_rpc():
+    """Install ``_ecogym_judge_rpc`` and preload ``ecogym_models`` when ``ECOGYM_JUDGE_MODEL_RPC=1``."""
+
+    if os.environ.get("ECOGYM_JUDGE_MODEL_RPC") != "1":
+        return
+    rpc_mod = types.ModuleType("_ecogym_judge_rpc")
+    rpc_mod.call = _rpc_call
+    rpc_mod.send = send
+    rpc_mod.ipc_dir = os.environ.get("ECOGYM_JUDGE_IPC_DIR") or os.path.join(os.getcwd(), "_ecogym_ipc")
+    sys.modules["_ecogym_judge_rpc"] = rpc_mod
+    shim_path = os.path.join(os.getcwd(), "_ecogym_models_shim.py")
+    if os.path.isfile(shim_path):
+        loaded = importlib.util.spec_from_file_location("ecogym_models", shim_path)
+        if loaded is not None and loaded.loader is not None:
+            mod = importlib.util.module_from_spec(loaded)
+            sys.modules["ecogym_models"] = mod
+            loaded.loader.exec_module(mod)
 
 
 def failure(error):
@@ -137,11 +190,15 @@ def main():
     random.seed(0)
     np.random.seed(0)
     sys.path.insert(0, os.getcwd())
+    _setup_judge_model_rpc()
     history = None
     predictor = None
     spec = None
     has_step = False
-    for line in sys.stdin:
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
         message = json.loads(line)
         op = message.get("op")
         if op == "start":

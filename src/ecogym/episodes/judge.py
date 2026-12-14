@@ -33,6 +33,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import resources
@@ -50,9 +51,12 @@ from ..protocol.views import SealedAccess, open_stage
 from ..solvers.base import Genome
 from .agent import Cancelled
 from .governor import SlotCancelled, judge_governor
-from .sandbox import Runtime, confine_program, scratch_root, thread_limits
+from .sandbox import Runtime, confine_program, prepare_workspace_tree, scratch_root, thread_limits
 
 JUDGE_PROTOCOL = "causal_stream/2"
+JUDGE_PROTOCOL_MODELS = "causal_stream/3"
+DEFAULT_TOOL_CALL_SECONDS = 300.0
+DEFAULT_TSFM_WARMUP_SECONDS = 600.0
 PRE_LOCAL_STAGE = "calibration_pre"
 PRE_FIT_SHARE = 0.55
 PRE_MIN_BLOCKS = 4
@@ -69,6 +73,12 @@ JUDGE_THREADS = 1
 EPOCH = np.datetime64("1899-12-30T00:00")
 STEP_UNITS = {"1h": "h", "1d": "D"}
 _PRE_STAGE_LOCK = threading.Lock()
+
+
+def judge_protocol_for(model_tools_enabled: bool) -> str:
+    """Return the active judge protocol string for Mode A (``False``) or Mode B (``True``)."""
+
+    return JUDGE_PROTOCOL_MODELS if model_tools_enabled else JUDGE_PROTOCOL
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +157,66 @@ def predictor_spec(bench: Bench) -> dict[str, Any]:
     }
 
 
+def _calibration_pre_split(
+    bench: Bench, rows: np.ndarray, times: np.ndarray, in_fit: np.ndarray,
+) -> tuple[int, int] | None:
+    """Compute ``(fit_last, pre_start)`` in ``calibration_fit``, snapping episodic wells to whole-well bounds."""
+
+    min_fit_rows = max(30, bench.task.history_steps + bench.task.max_horizon)
+    min_pre_rows = bench.task.max_horizon + max(12, bench.task.block_steps * PRE_MIN_BLOCKS)
+    embargo = int(bench.task.protocol.embargo)
+
+    # Detect episodic segment-structured series (e.g. short trajectories separated by all-NaN gaps)
+    # so calibration_fit_prefix and calibration_pre never slice through the middle of a contiguous segment.
+    target_names = [name for name in bench.task.target_names if name in bench.frame.columns]
+    if target_names and in_fit.size >= min_fit_rows + min_pre_rows:
+        target_mat = np.column_stack([bench.frame.columns[name][rows][in_fit] for name in target_names])
+        any_fin = np.any(np.isfinite(target_mat), axis=1)
+        runs: list[tuple[int, int]] = []
+        gaps: list[int] = []
+        r_start: int | None = None
+        for idx, ok in enumerate(any_fin):
+            if ok:
+                if r_start is None:
+                    if runs:
+                        gaps.append(idx - runs[-1][1] - 1)
+                    r_start = idx
+            elif r_start is not None:
+                runs.append((r_start, idx - 1))
+                r_start = None
+        if r_start is not None:
+            runs.append((r_start, int(any_fin.size) - 1))
+        if len(runs) >= 4 and len(gaps) >= 3:
+            run_lens = [b - a + 1 for a, b in runs]
+            if float(np.median(gaps)) >= 2.0 and float(np.median(run_lens)) <= 30.0:
+                target_k = max(1, min(len(runs) - 1, math.floor(len(runs) * PRE_FIT_SHARE + 0.5)))
+                candidates = sorted(
+                    range(1, len(runs)),
+                    key=lambda k: (abs(k - target_k), -k),
+                )
+                for k in candidates:
+                    end_idx = runs[k - 1][1]
+                    next_start_idx = runs[k][0]
+                    fit_last_c = int(times[in_fit[end_idx]])
+                    pre_start_c = int(times[in_fit[next_start_idx]])
+                    if pre_start_c < fit_last_c + embargo:
+                        continue
+                    prefix_rows = end_idx + 1
+                    pre_rows = int(np.count_nonzero(times[in_fit] >= pre_start_c))
+                    if prefix_rows >= min_fit_rows and pre_rows >= min_pre_rows:
+                        return fit_last_c, pre_start_c
+
+    cut = int(in_fit.size * PRE_FIT_SHARE)
+    if cut < min_fit_rows:
+        return None
+    fit_last = int(times[in_fit[cut - 1]])
+    pre_start = fit_last + embargo
+    in_pre = in_fit[times[in_fit] >= pre_start]
+    if in_pre.size < min_pre_rows:
+        return None
+    return fit_last, pre_start
+
+
 def calibration_pre_stage(bench: Bench) -> tuple[tuple[int, int], StageData] | None:
     """Causal pre-check fold carved from the second portion of calibration_fit, fitted on the earlier prefix.
 
@@ -159,12 +229,10 @@ def calibration_pre_stage(bench: Bench) -> tuple[tuple[int, int], StageData] | N
     rows = bench.frame.episode_rows(episode)
     times = bench.frame.time[rows]
     in_fit = np.flatnonzero((times >= fit_start) & (times < fit_end))
-    min_fit_rows = max(30, bench.task.history_steps + bench.task.max_horizon)
-    cut = int(in_fit.size * PRE_FIT_SHARE)
-    if cut < min_fit_rows:
+    split = _calibration_pre_split(bench, rows, times, in_fit)
+    if split is None:
         return None
-    fit_last = int(times[in_fit[cut - 1]])
-    pre_start = fit_last + bench.task.protocol.embargo
+    _fit_last, pre_start = split
     in_pre = in_fit[times[in_fit] >= pre_start]
     if in_pre.size < bench.task.max_horizon + max(12, bench.task.block_steps * PRE_MIN_BLOCKS):
         return None
@@ -198,6 +266,66 @@ def calibration_pre_stage(bench: Bench) -> tuple[tuple[int, int], StageData] | N
         )
         bench._stages[PRE_LOCAL_STAGE] = data
         return interval, data
+
+
+def calibration_fit_prefix_data(bench: Bench) -> dict[str, Any]:
+    """Extract the zero-leakage ``calibration_fit_prefix`` training data for standalone models.
+
+    Strictly limits rows to ``times <= fit_last`` (earlier than ``calibration_pre`` and its embargo gap),
+    falling back to full ``calibration_fit`` ONLY when ``calibration_pre_stage(bench)`` is ``None``.
+    Never exposes ``calibration_pre``, ``calibration_uq``, ``model_selection``, ``validation``, or ``final_test``.
+    """
+
+    episode = episode_of(bench)
+    fit_start, fit_end = bench.partitions.intervals["calibration_fit"][episode]
+    rows = bench.frame.episode_rows(episode)
+    times = bench.frame.time[rows]
+    in_fit = np.flatnonzero((times >= fit_start) & (times < fit_end))
+    pre_built = calibration_pre_stage(bench)
+    if pre_built is not None and in_fit.size > 0:
+        pre_interval, _ = pre_built
+        split = _calibration_pre_split(bench, rows, times, in_fit)
+        if split is not None:
+            fit_last = split[0]
+        else:
+            cut = max(1, int(in_fit.size * PRE_FIT_SHARE))
+            fit_last = int(times[in_fit[cut - 1]])
+        cutoff = min(fit_last, int(pre_interval[0]) - int(bench.task.protocol.embargo))
+        keep = (times >= fit_start) & (times <= cutoff)
+        pre_start: int | None = int(pre_interval[0])
+        has_pre = True
+    else:
+        keep = (times >= fit_start) & (times < fit_end)
+        pre_start = None
+        has_pre = False
+    for forbidden_stage in ("calibration_uq", "model_selection", "validation", "final_test"):
+        stage_intervals = bench.partitions.intervals.get(forbidden_stage)
+        if stage_intervals and episode in stage_intervals:
+            keep &= times < int(stage_intervals[episode][0])
+    columns = visible_columns(bench)
+    selected_times = times[keep]
+    if columns:
+        selected_values = np.column_stack(
+            [bench.frame.columns[name][rows][keep] for name in columns]
+        ).astype(float, copy=False)
+    else:
+        selected_values = np.empty((selected_times.size, 0), dtype=float)
+    return {
+        "task_id": bench.task.id,
+        "episode": episode,
+        "stage": "calibration_fit_prefix",
+        "step": bench.frame.step,
+        "columns": columns,
+        "time": selected_times.copy(),
+        "iso_time": iso(selected_times, bench.frame.step),
+        "values": selected_values.copy(),
+        "spec": predictor_spec(bench),
+        "fit_last": int(selected_times[-1]) if selected_times.size else None,
+        "pre_start": pre_start,
+        "embargo": int(bench.task.protocol.embargo),
+        "has_calibration_pre": has_pre,
+        "rows": int(selected_times.size),
+    }
 
 
 def stage_stream(bench: Bench, stage: str, *, sealed: SealedAccess | None = None) -> tuple[Stream, StageData]:
@@ -235,6 +363,15 @@ class Run:
     fit_seconds: float | None
     seconds: float
     stderr: str
+    protocol: str = JUDGE_PROTOCOL
+    model_tool_seconds: float = 0.0
+    python_seconds: float | None = None
+    model_cache_hits: int = 0
+    model_cache_misses: int = 0
+
+    def __post_init__(self) -> None:
+        if self.python_seconds is None:
+            self.python_seconds = max(0.0, float(self.seconds) - float(self.model_tool_seconds))
 
 
 class _Program:
@@ -367,8 +504,77 @@ def _fresh_copy(source: Path, target: Path) -> None:
                 shutil.copyfile(path, target / relative / name)
 
 
+def _prepare_ipc_file(ipc_dir: Path, filename: Any) -> Path | None:
+    """Prepare sandbox ownership/permissions on a single host-written IPC file without walking ``ipc_dir``."""
+
+    if not isinstance(filename, str):
+        return None
+    clean = filename.strip()
+    if not clean or "/" in clean or "\\" in clean or ".." in clean:
+        return None
+    base = ipc_dir.resolve()
+    target = (base / clean).resolve()
+    if target.parent != base or target.is_symlink() or not target.is_file():
+        return None
+    prepare_workspace_tree(target)
+    with contextlib.suppress(OSError):
+        mode = target.lstat().st_mode
+        if (mode & 0o644) != 0o644:
+            os.chmod(target, (mode & 0o777) | 0o644)
+    return target
+
+
+def _execute_judge_tool_call(
+    *,
+    broker: Any,
+    model_context: Any,
+    request: dict[str, Any],
+    session_id: str,
+    ipc_dir: Path,
+    stream: Stream,
+    step: str,
+    spec: dict[str, Any],
+    position: int | None,
+    timeout: float,
+    cancel: threading.Event | None,
+) -> dict[str, Any]:
+    if broker is None:
+        return {"ok": False, "error": "model broker is unavailable"}
+    method = str(request.get("method") or "").strip()
+    raw_payload = request.get("payload")
+    payload = raw_payload if isinstance(raw_payload, dict) else {}
+    if not method:
+        return {"ok": False, "error": "missing model tool method"}
+    try:
+        # Intentionally pass raw stage arrays WITHOUT stream.ask so the broker can never
+        # filter dense stage warmup by scored origins.
+        return broker.handle_judge_call(
+            method,
+            payload,
+            session_id=session_id,
+            ipc_dir=ipc_dir,
+            stage=stream.stage,
+            columns=stream.columns,
+            fit_time=stream.fit_time,
+            fit_values=stream.fit_values,
+            stage_time=stream.time,
+            stage_values=stream.values,
+            step=step,
+            spec=spec,
+            position=-1 if position is None else position,
+            context=model_context,
+            timeout=timeout,
+            cancel=cancel,
+        )
+    except (Cancelled, SlotCancelled):
+        raise
+    except Exception as error:
+        return {"ok": False, "error": f"{type(error).__name__}: {error}"[:2000]}
+
+
 def run_predictor(program_dir: Path, stream: Stream, spec: dict[str, Any], runtime: Runtime, *,
-                  limits: Limits | None = None, step: str = "1h", cancel: threading.Event | None = None) -> Run:
+                  limits: Limits | None = None, step: str = "1h", cancel: threading.Event | None = None,
+                  model_context: Any | None = None) -> Run:
     """Fit and stream one predictor; forecasts for origins it misses are NaN.
 
     The predictor runs in a fresh copy of ``program_dir``, removed afterwards; ``program_dir`` itself is never
@@ -384,7 +590,7 @@ def run_predictor(program_dir: Path, stream: Stream, spec: dict[str, Any], runti
                 run_dir = work / "program"
                 _fresh_copy(Path(program_dir).resolve(), run_dir)
                 return _run_in(run_dir, work / "program.sb", stream, spec, runtime, limits=limits, step=step,
-                               cancel=cancel)
+                               cancel=cancel, model_context=model_context)
             finally:
                 shutil.rmtree(work, ignore_errors=True)
     except SlotCancelled:
@@ -392,16 +598,51 @@ def run_predictor(program_dir: Path, stream: Stream, spec: dict[str, Any], runti
 
 
 def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], runtime: Runtime, *,
-            limits: Limits, step: str, cancel: threading.Event | None) -> Run:
+            limits: Limits, step: str, cancel: threading.Event | None,
+            model_context: Any | None = None) -> Run:
     shutil.copyfile(resources.files("ecogym.episodes").joinpath("predictor_runner.py"), run_dir / RUNNER)
     (run_dir / "tmp").mkdir(exist_ok=True)
-    # The allowlisted environment below sets PYTHONHASHSEED. -I would ignore it. Keep -I's safe import path
+    models_active = bool(model_context is not None and getattr(model_context, "enabled", False))
+    protocol = judge_protocol_for(models_active)
+    ipc_dir: Path | None = None
+    broker: Any = None
+    session_id: str | None = None
+    tool_call_limit = DEFAULT_TOOL_CALL_SECONDS
+    warmup_call_limit = DEFAULT_TSFM_WARMUP_SECONDS
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(run_dir), "TMPDIR": str(run_dir / "tmp"), "LANG": "en_US.UTF-8",
+           "PYTHONHASHSEED": "0", **thread_limits(JUDGE_THREADS)}
+    if models_active:
+        from .models import IPC_DIRNAME, JUDGE_IPC_DIR_ENV, JUDGE_RPC_ENV, install_judge_shim
+
+        install_judge_shim(run_dir)
+        ipc_dir = run_dir / IPC_DIRNAME
+        ipc_dir.mkdir(parents=True, exist_ok=True)
+        env[JUDGE_RPC_ENV] = "1"
+        env[JUDGE_IPC_DIR_ENV] = str(ipc_dir)
+        session_id = f"judge-{uuid.uuid4().hex[:12]}"
+        broker = getattr(model_context, "broker", None)
+        if broker is None and callable(getattr(model_context, "ensure_broker", None)):
+            broker = model_context.ensure_broker(start_http=False, cancel=cancel)
+        raw_tc = getattr(model_context, "tool_call_seconds", DEFAULT_TOOL_CALL_SECONDS)
+        if isinstance(raw_tc, (int, float)) and not isinstance(raw_tc, bool) and math.isfinite(raw_tc) and raw_tc > 0:
+            tool_call_limit = float(raw_tc)
+        raw_warmup = getattr(model_context, "warmup_call_seconds", None)
+        if (
+            isinstance(raw_warmup, (int, float))
+            and not isinstance(raw_warmup, bool)
+            and math.isfinite(raw_warmup)
+            and raw_warmup > 0
+        ):
+            warmup_call_limit = float(raw_warmup)
+        elif tool_call_limit >= 60.0:
+            warmup_call_limit = max(tool_call_limit, DEFAULT_TSFM_WARMUP_SECONDS)
+        else:
+            warmup_call_limit = tool_call_limit
+    # The allowlisted environment above sets PYTHONHASHSEED. -I would ignore it. Keep -I's safe import path
     # and disabled user site explicitly, without inheriting any other PYTHON* environment variables.
     stderr = profile.with_suffix(".stderr")  # outside the program's directory: it may stat it, never read it
     argv = confine_program(run_dir, runtime, profile, [str(runtime.python), "-P", "-s", "-B", RUNNER],
                            logs=(stderr,))
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(run_dir), "TMPDIR": str(run_dir / "tmp"), "LANG": "en_US.UTF-8",
-           "PYTHONHASHSEED": "0", **thread_limits(JUDGE_THREADS)}
     targets, horizons = spec["targets"], spec["horizons"]
     predicted = np.full((len(targets), len(horizons), stream.ask.size), np.nan)
     errors: list[str] = []
@@ -412,6 +653,15 @@ def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], 
     threading.Thread(target=_watch, args=(program, limit, cancel, stopped, over), daemon=True,
                      name="judge-watchdog").start()
     status, fit_seconds = "ok", None
+    model_tool_seconds = 0.0
+    model_cache_hits = 0
+    model_cache_misses = 0
+    tool_extension_used = 0.0
+    max_tool_extension = (
+        max(limits.total_seconds, warmup_call_limit * 2.0)
+        if limits.total_seconds >= 60.0
+        else max(limits.total_seconds, tool_call_limit)
+    )
 
     def stop_if_cancelled() -> None:
         nonlocal status
@@ -419,10 +669,112 @@ def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], 
             status = "cancelled"
             raise Cancelled("judging was cancelled")
 
+    def await_reply(py_budget: float, position: int | None) -> dict[str, Any] | None:
+        nonlocal status, deadline, model_tool_seconds, model_cache_hits, model_cache_misses, tool_extension_used
+        py_remaining = max(0.01, float(py_budget))
+        while True:
+            stop_if_cancelled()
+            total_remaining = deadline - time.monotonic()
+            if py_remaining <= 0 or total_remaining <= 0:
+                return {"op": "timeout"}
+            wait_started = time.monotonic()
+            msg = program.reply(min(py_remaining, total_remaining), cancel)
+            py_spent = max(0.0, time.monotonic() - wait_started)
+            stop_if_cancelled()
+            if msg is None or msg.get("op") != "tool_call":
+                return msg
+            py_remaining -= py_spent
+            if not models_active or ipc_dir is None or session_id is None:
+                if not program.send({
+                    "op": "tool_result",
+                    "call_id": msg.get("call_id"),
+                    "ok": False,
+                    "error": "model tools are disabled in this run",
+                }):
+                    return None
+                continue
+            tc_started = time.monotonic()
+            req_method = str(msg.get("method") or "").strip()
+            req_payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+            is_stage_warmup = (
+                req_method == "forecast_tsfm"
+                and req_payload.get("source") == "raw_history"
+                and position is not None
+                and position >= 0
+            )
+            per_call_cap = warmup_call_limit if is_stage_warmup else tool_call_limit
+            ext_remaining = max(0.0, max_tool_extension - tool_extension_used)
+            tc_remaining = (deadline - tc_started) + ext_remaining
+            if tc_remaining <= 0:
+                return {"op": "timeout"}
+            call_timeout = min(per_call_cap, tc_remaining)
+            # Extend watchdog deadline while host executes a legitimate broker tool_call (or waits on GPU slot).
+            limit[0] = max(limit[0], tc_started + call_timeout + WRITE_GRACE)
+            try:
+                with judge_governor().yield_slot(cancel=cancel):
+                    response = _execute_judge_tool_call(
+                        broker=broker,
+                        model_context=model_context,
+                        request=msg,
+                        session_id=session_id,
+                        ipc_dir=ipc_dir,
+                        stream=stream,
+                        step=step,
+                        spec=spec,
+                        position=position,
+                        timeout=call_timeout,
+                        cancel=cancel,
+                    )
+                    # Pause wall-clock watchdog while waiting to re-acquire the host judge CPU slot
+                    # in yield_slot.__exit__() (cancel is still polled every 0.2s; finally restores limit[0]).
+                    limit[0] = float("inf")
+            except SlotCancelled:
+                status = "cancelled"
+                raise Cancelled("judging was cancelled") from None
+            finally:
+                tc_elapsed = max(0.0, time.monotonic() - tc_started)
+                model_tool_seconds += tc_elapsed
+                granted = min(tc_elapsed, max(0.0, max_tool_extension - tool_extension_used))
+                tool_extension_used += granted
+                deadline += granted
+                limit[0] = deadline + WRITE_GRACE
+            stop_if_cancelled()
+            if isinstance(response, dict):
+                hit = response.get("cache_hit")
+                if hit is True:
+                    model_cache_hits += 1
+                elif hit is False:
+                    model_cache_misses += 1
+            ok = bool(isinstance(response, dict) and response.get("ok"))
+            if ok:
+                result_obj = response.get("result")
+                if isinstance(result_obj, dict):
+                    ipc_names = {
+                        name.strip()
+                        for name in (result_obj.get("result_ipc"), result_obj.get("ipc_file"))
+                        if isinstance(name, str) and name.strip()
+                    }
+                    for ipc_name in ipc_names:
+                        _prepare_ipc_file(ipc_dir, ipc_name)
+            wire: dict[str, Any] = {
+                "op": "tool_result",
+                "call_id": msg.get("call_id"),
+                "ok": ok,
+            }
+            if ok:
+                wire["result"] = response.get("result")
+            else:
+                wire["error"] = str(
+                    (response.get("error") if isinstance(response, dict) else None)
+                    or "model tool call failed"
+                )[:2000]
+            if not program.send(wire):
+                return None
+
     try:
         program.send({"op": "start", "spec": spec, "columns": list(stream.columns), "time": iso(stream.fit_time, step),
                       "rows": _rows(stream.fit_values), "stream": int(stream.time.size)})
-        reply = program.reply(min(limits.fit_seconds, deadline - time.monotonic()), cancel)
+        reply = await_reply(limits.fit_seconds, None)
         stop_if_cancelled()
         if not reply or reply.get("op") != "ready":
             status = "fit_failed" if reply and reply.get("op") == "error" else "fit_timeout" if reply else "crashed"
@@ -438,7 +790,7 @@ def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], 
                 if not program.send({"op": "step", "time": stamps[position], "values": row}):
                     status = "crashed"
                     break
-                reply = program.reply(min(limits.forecast_seconds, deadline - time.monotonic()), cancel)
+                reply = await_reply(limits.forecast_seconds, position)
                 if reply is None:
                     status = "crashed"
                     break
@@ -466,11 +818,28 @@ def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], 
         limit[0] = min(limit[0], time.monotonic() + CLOSE_SECONDS + WRITE_GRACE)  # closing is bounded too
         program.close()
         over.set()
+        if models_active and broker is not None and session_id is not None:
+            with contextlib.suppress(Exception):
+                broker.close_session(session_id)
     if stopped and status not in ("ok", "cancelled"):  # the watchdog ended it: say why, not "crashed"
         status = "cancelled" if stopped[0] == "cancelled" else "fit_timeout" if fit_seconds is None else "timeout"
     if status == "cancelled":
         raise Cancelled("judging was cancelled")
-    return Run(predicted, status, errors[:20], fit_seconds, time.monotonic() - started, _tail(stderr))
+    total_seconds = time.monotonic() - started
+    python_seconds = max(0.0, total_seconds - model_tool_seconds)
+    return Run(
+        predicted,
+        status,
+        errors[:20],
+        fit_seconds,
+        total_seconds,
+        _tail(stderr),
+        protocol=protocol,
+        model_tool_seconds=model_tool_seconds,
+        python_seconds=python_seconds,
+        model_cache_hits=model_cache_hits,
+        model_cache_misses=model_cache_misses,
+    )
 
 
 def _tail(path: Path, limit: int = 4000) -> str:
@@ -525,20 +894,34 @@ def average(evaluations: Sequence[Evaluation], label: str = "average") -> Evalua
                       np.zeros(len(data.cells), dtype=np.int64))
 
 
-def report_of(bench: Bench, evaluation: Evaluation, run: Run | None) -> dict[str, Any]:
+def report_of(bench: Bench, evaluation: Evaluation, run: Run | None, *,
+              protocol: str | None = None) -> dict[str, Any]:
     stage = evaluation.stage.name
     low, high = objective_interval(evaluation, None, bench.task.gates, {"judge": stage})
+    resolved_protocol = protocol if protocol is not None else (run.protocol if run is not None else JUDGE_PROTOCOL)
+    total_seconds = round(run.seconds, 3) if run is not None else 0.0
+    tool_seconds = round(run.model_tool_seconds, 3) if run is not None else 0.0
+    py_seconds = round(
+        run.python_seconds
+        if (run is not None and run.python_seconds is not None)
+        else max(0.0, (run.seconds - run.model_tool_seconds) if run is not None else 0.0),
+        3,
+    )
     return {
         "stage": stage,
-        "judge_protocol": JUDGE_PROTOCOL,
+        "judge_protocol": resolved_protocol,
         "status": run.status if run is not None else "no_program",
         "origins": int(evaluation.stage.size),
         "score": evaluation.score(),
         "interval": [low, high],
-        "coverage": float(np.isfinite(evaluation.predicted).mean()),
+        "coverage": float(np.isfinite(evaluation.predicted).mean()) if evaluation.predicted.size else 0.0,
         "cells": evaluation.cells(),
         "fit_seconds": run.fit_seconds if run is not None else None,
-        "seconds": round(run.seconds, 3) if run is not None else 0.0,
+        "seconds": total_seconds,
+        "python_seconds": py_seconds,
+        "model_tool_seconds": tool_seconds,
+        "model_cache_hits": int(run.model_cache_hits) if run is not None else 0,
+        "model_cache_misses": int(run.model_cache_misses) if run is not None else 0,
         "errors": run.errors if run is not None else [],
         "stderr": run.stderr if run is not None else "",
     }
@@ -546,13 +929,14 @@ def report_of(bench: Bench, evaluation: Evaluation, run: Run | None) -> dict[str
 
 def judge_program(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, *, limits: Limits | None = None,
                   sealed: SealedAccess | None = None,
-                  cancel: threading.Event | None = None) -> tuple[dict[str, Any], Evaluation]:
+                  cancel: threading.Event | None = None,
+                  model_context: Any | None = None) -> tuple[dict[str, Any], Evaluation]:
     """Fit and stream one program on ``stage``; the report and the evaluation behind it."""
 
     limits = limits or Limits()
     stream, data = stage_stream(bench, stage, sealed=sealed)
     run = run_predictor(program_dir, stream, predictor_spec(bench), runtime, limits=limits, step=bench.frame.step,
-                        cancel=cancel)
+                        cancel=cancel, model_context=model_context)
     evaluation = score(bench, data, run, str(program_dir))
     return report_of(bench, evaluation, run), evaluation
 
@@ -574,7 +958,8 @@ def score_usable(status: str | None, rejudged: Any = None) -> bool:
 def judge_steady(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, *, limits: Limits | None = None,
                  sealed: SealedAccess | None = None,
                  cancel: threading.Event | None = None,
-                 judge: Any = None) -> tuple[dict[str, Any], Evaluation]:
+                 judge: Any = None,
+                 model_context: Any | None = None) -> tuple[dict[str, Any], Evaluation]:
     """``judge_program``, run once more when its result is one the machine's load can cause (``HOST_SENSITIVE``).
 
     The second result stands, the first kept under ``rejudged``; still not ``ok``, the program is too slow or breaks
@@ -583,19 +968,22 @@ def judge_steady(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, 
     CPUs, scoring down to -0.74 where the same program on the same task scored +0.17 to +0.27 when judged later."""
 
     fn = judge_program if judge is None else judge
-    report, evaluation = fn(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel)
+    extra = {"model_context": model_context} if model_context is not None else {}
+    report, evaluation = fn(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel, **extra)
     if report["status"] not in HOST_SENSITIVE:
         return report, evaluation
     first = {key: report.get(key) for key in ("status", "coverage", "score", "fit_seconds", "seconds")}
-    report, evaluation = fn(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel)
+    report, evaluation = fn(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel, **extra)
     report["rejudged"] = first
     return report, evaluation
 
 
 def judge(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, *, limits: Limits | None = None,
           sealed: SealedAccess | None = None, references: bool = True,
-          cancel: threading.Event | None = None) -> dict[str, Any]:
-    report, _ = judge_program(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel)
+          cancel: threading.Event | None = None,
+          model_context: Any | None = None) -> dict[str, Any]:
+    extra = {"model_context": model_context} if model_context is not None else {}
+    report, _ = judge_program(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel, **extra)
     if references and sealed is None:
         report["references"] = reference_scores(bench, stage)
     return report
@@ -647,7 +1035,9 @@ def reference_scores(bench: Bench, stage: str) -> dict[str, float]:
     return scores
 
 
-__all__ = ["HOST_SENSITIVE", "JUDGE_PROTOCOL", "PRE_LOCAL_STAGE", "SUBMISSION", "Limits", "Run", "Stream", "average",
-           "calibration_pre_stage", "file_digest", "judge", "judge_program", "judge_steady", "load_predictions",
+__all__ = ["DEFAULT_TOOL_CALL_SECONDS", "HOST_SENSITIVE", "JUDGE_PROTOCOL", "JUDGE_PROTOCOL_MODELS",
+           "PRE_LOCAL_STAGE", "SUBMISSION", "Limits", "Run", "Stream", "average",
+           "calibration_fit_prefix_data", "calibration_pre_stage", "file_digest", "judge", "judge_program",
+           "judge_protocol_for", "judge_steady", "load_predictions",
            "missing", "predictor_spec", "reference_scores", "report_of", "run_predictor", "save_predictions",
            "score", "score_usable", "stage_stream", "timestamps", "visible_columns"]

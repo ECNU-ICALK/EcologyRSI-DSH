@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ..episodes.judge import score_usable
+from ..episodes.models import ALL_MODEL_TOOLS, extract_model_tools_families
 from ..kernel.canonical import finite_float
 from .fold import SCORED_STATUSES, round_episodes
 
@@ -40,6 +41,12 @@ _FAMILY_LABELS: dict[str, str] = {
     "state_space": "状态空间/经典时序 (SARIMAX/ETS/Kalman/VAR)",
     "spline_gam": "平滑样条/广义加性基 (Spline/GAM/Poly)",
     "quantile_robust": "分位数/强鲁棒回归 (Quantile/RANSAC/TheilSen)",
+    "tsfm_foundation": "开源时序预测基座 (Chronos/TimesFM/TiRex)",
+    "tabfm_foundation": "开源表格上下文基座 (TabPFNv2/TabICLv2)",
+    "deep_ts": "深度时序网络 (PatchTST/DLinear/iTransformer/TimeXer)",
+    "deep_tabular": "深度表格网络 (TabM/RealMLP)",
+    "sciml_neural": "科学计算神经动力学模型 (MiRNN/NSM-UDE)",
+    "standalone_artifact": "独立训练模型制品 (Standalone Artifact)",
 }
 
 _FAMILY_TOKENS: tuple[tuple[str, frozenset[str]], ...] = (
@@ -106,6 +113,545 @@ _FAMILY_TOKENS: tuple[tuple[str, frozenset[str]], ...] = (
 )
 
 _LINALG_SOLVERS = frozenset({"solve", "lstsq", "cho_solve", "pinv"})
+_ECOGYM_MODEL_CALLS = frozenset({"forecast_tsfm", "fit_tabular", "fit_sequence"})
+_ECOGYM_ARTIFACT_CALLS = frozenset({"predict_artifact", "load_artifact_tensors"})
+_MODE_B_RUNTIME_FAMILIES = frozenset({"tsfm_foundation", "tabfm_foundation", "standalone_artifact"})
+
+_UNKNOWN_CONST = object()
+_DICT_MUTATING_METHODS = frozenset({"update", "pop", "popitem", "clear", "setdefault"})
+_TERMINATING_STMTS = (ast.Return, ast.Raise, ast.Break, ast.Continue)
+
+
+def _eval_const_expr(node: ast.AST | None, env: Mapping[str, Any]) -> Any:
+    """Evaluate a pure static constant expression (scalars, dicts, tuples, comparisons, bool ops)."""
+
+    if node is None:
+        return _UNKNOWN_CONST
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (bool, int, float, str, bytes, type(None))):
+            return node.value
+        return _UNKNOWN_CONST
+    if isinstance(node, ast.Name):
+        return env.get(node.id, _UNKNOWN_CONST)
+    if isinstance(node, ast.UnaryOp):
+        operand = _eval_const_expr(node.operand, env)
+        if operand is _UNKNOWN_CONST:
+            return _UNKNOWN_CONST
+        if isinstance(node.op, ast.Not):
+            return not bool(operand)
+        if isinstance(node.op, ast.USub) and isinstance(operand, (int, float)) and not isinstance(operand, bool):
+            return -operand
+        if isinstance(node.op, ast.UAdd) and isinstance(operand, (int, float)) and not isinstance(operand, bool):
+            return +operand
+        return _UNKNOWN_CONST
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        items: list[Any] = []
+        for elt in node.elts:
+            val = _eval_const_expr(elt, env)
+            if val is _UNKNOWN_CONST:
+                return _UNKNOWN_CONST
+            items.append(val)
+        if isinstance(node, ast.Tuple):
+            return tuple(items)
+        if isinstance(node, ast.List):
+            return items
+        try:
+            return frozenset(items)
+        except TypeError:
+            return _UNKNOWN_CONST
+    if isinstance(node, ast.Dict):
+        out: dict[Any, Any] = {}
+        for k_node, v_node in zip(node.keys, node.values, strict=True):
+            if k_node is None:
+                return _UNKNOWN_CONST
+            k_val = _eval_const_expr(k_node, env)
+            if k_val is _UNKNOWN_CONST:
+                continue
+            v_val = _eval_const_expr(v_node, env)
+            if v_val is _UNKNOWN_CONST:
+                out[k_val] = _UNKNOWN_CONST
+            else:
+                try:
+                    out[k_val] = v_val
+                except TypeError:
+                    return _UNKNOWN_CONST
+        return out
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Name) and node.func.id == "dict" and not node.args:
+            out_kw: dict[str, Any] = {}
+            for kw in node.keywords:
+                if kw.arg is None:
+                    return _UNKNOWN_CONST
+                v_val = _eval_const_expr(kw.value, env)
+                out_kw[kw.arg] = v_val
+            return out_kw
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id in ("bool", "int", "float", "str", "len")
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            arg_val = _eval_const_expr(node.args[0], env)
+            if arg_val is _UNKNOWN_CONST:
+                return _UNKNOWN_CONST
+            try:
+                if node.func.id == "bool":
+                    return bool(arg_val)
+                if node.func.id == "int":
+                    return int(arg_val)
+                if node.func.id == "float":
+                    return float(arg_val)
+                if node.func.id == "str":
+                    return str(arg_val)
+                if node.func.id == "len" and isinstance(arg_val, (str, bytes, tuple, list, dict, set, frozenset)):
+                    return len(arg_val)
+            except (TypeError, ValueError):
+                return _UNKNOWN_CONST
+            return _UNKNOWN_CONST
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and 1 <= len(node.args) <= 2
+            and not node.keywords
+        ):
+            recv = _eval_const_expr(node.func.value, env)
+            if isinstance(recv, dict):
+                key_val = _eval_const_expr(node.args[0], env)
+                if key_val is _UNKNOWN_CONST:
+                    return _UNKNOWN_CONST
+                if key_val in recv:
+                    return recv[key_val]
+                if len(node.args) == 2:
+                    return _eval_const_expr(node.args[1], env)
+                return None
+        return _UNKNOWN_CONST
+    if isinstance(node, ast.Subscript):
+        container = _eval_const_expr(node.value, env)
+        key_val = _eval_const_expr(node.slice, env)
+        if isinstance(container, dict) and key_val is not _UNKNOWN_CONST:
+            return container.get(key_val, _UNKNOWN_CONST)
+        if isinstance(container, (tuple, list)) and isinstance(key_val, int) and not isinstance(key_val, bool):
+            try:
+                return container[key_val]
+            except IndexError:
+                return _UNKNOWN_CONST
+        return _UNKNOWN_CONST
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            last_val: Any = True
+            for val_node in node.values:
+                val = _eval_const_expr(val_node, env)
+                if val is _UNKNOWN_CONST:
+                    return _UNKNOWN_CONST
+                if not bool(val):
+                    return val
+                last_val = val
+            return last_val
+        if isinstance(node.op, ast.Or):
+            last_val = False
+            for val_node in node.values:
+                val = _eval_const_expr(val_node, env)
+                if val is _UNKNOWN_CONST:
+                    return _UNKNOWN_CONST
+                if bool(val):
+                    return val
+                last_val = val
+            return last_val
+        return _UNKNOWN_CONST
+    if isinstance(node, ast.Compare):
+        left = _eval_const_expr(node.left, env)
+        if left is _UNKNOWN_CONST:
+            return _UNKNOWN_CONST
+        cur = left
+        for op, comp_node in zip(node.ops, node.comparators, strict=True):
+            right = _eval_const_expr(comp_node, env)
+            if right is _UNKNOWN_CONST:
+                return _UNKNOWN_CONST
+            try:
+                if isinstance(op, ast.Eq):
+                    ok = cur == right
+                elif isinstance(op, ast.NotEq):
+                    ok = cur != right
+                elif isinstance(op, ast.Lt):
+                    ok = cur < right
+                elif isinstance(op, ast.LtE):
+                    ok = cur <= right
+                elif isinstance(op, ast.Gt):
+                    ok = cur > right
+                elif isinstance(op, ast.GtE):
+                    ok = cur >= right
+                elif isinstance(op, ast.Is):
+                    ok = cur is right
+                elif isinstance(op, ast.IsNot):
+                    ok = cur is not right
+                elif isinstance(op, ast.In):
+                    ok = cur in right
+                elif isinstance(op, ast.NotIn):
+                    ok = cur not in right
+                else:
+                    return _UNKNOWN_CONST
+            except TypeError:
+                return _UNKNOWN_CONST
+            if not ok:
+                return False
+            cur = right
+        return True
+    return _UNKNOWN_CONST
+
+
+def _eval_truthiness(node: ast.AST | None, env: Mapping[str, Any]) -> bool | None:
+    """Return ``True``/``False`` when ``node`` is statically truthy/falsy, else ``None``."""
+
+    if node is None:
+        return None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        inner = _eval_truthiness(node.operand, env)
+        return (not inner) if inner is not None else None
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            all_known_true = True
+            for val_node in node.values:
+                tv = _eval_truthiness(val_node, env)
+                if tv is False:
+                    return False
+                if tv is None:
+                    all_known_true = False
+            return True if all_known_true else None
+        if isinstance(node.op, ast.Or):
+            all_known_false = True
+            for val_node in node.values:
+                tv = _eval_truthiness(val_node, env)
+                if tv is True:
+                    return True
+                if tv is None:
+                    all_known_false = False
+            return False if all_known_false else None
+    val = _eval_const_expr(node, env)
+    if val is _UNKNOWN_CONST:
+        return None
+    return bool(val)
+
+
+def _extract_module_constants(tree: ast.Module) -> dict[str, Any]:
+    """Extract unambiguous, unmutated module-level scalar/dict constant bindings."""
+
+    top_assign_counts: dict[str, int] = {}
+    mutated_names: set[str] = set()
+    mutated_keys: dict[str, set[Any]] = {}
+
+    def _mark_target(tgt: ast.AST) -> None:
+        if isinstance(tgt, ast.Name):
+            mutated_names.add(tgt.id)
+        elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+            key_val = _eval_const_expr(tgt.slice, {})
+            if key_val is _UNKNOWN_CONST:
+                mutated_names.add(tgt.value.id)
+            else:
+                mutated_keys.setdefault(tgt.value.id, set()).add(key_val)
+        elif isinstance(tgt, (ast.Tuple, ast.List)):
+            for elt in tgt.elts:
+                _mark_target(elt)
+
+    # Identify top-level single assignments vs reassignments/mutations anywhere in module
+    top_stmts_set = set(tree.body)
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    top_assign_counts[tgt.id] = top_assign_counts.get(tgt.id, 0) + 1
+                else:
+                    _mark_target(tgt)
+        elif isinstance(stmt, ast.AnnAssign):
+            if isinstance(stmt.target, ast.Name):
+                top_assign_counts[stmt.target.id] = top_assign_counts.get(stmt.target.id, 0) + 1
+            else:
+                _mark_target(stmt.target)
+        elif isinstance(stmt, ast.AugAssign):
+            _mark_target(stmt.target)
+        elif isinstance(stmt, ast.Delete):
+            for tgt in stmt.targets:
+                _mark_target(tgt)
+
+    # Any global declaration, subscript/method mutation of a dict, or nested top-level assignment marks it mutable
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global):
+            mutated_names.update(node.names)
+        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            _mark_target(node)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in _DICT_MUTATING_METHODS
+            and isinstance(node.func.value, ast.Name)
+        ):
+            mutated_names.add(node.func.value.id)
+
+    def _scan_nested_module_writes(stmts: Sequence[ast.stmt]) -> None:
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if st not in top_stmts_set:
+                if isinstance(st, ast.Assign):
+                    for tgt in st.targets:
+                        _mark_target(tgt)
+                elif isinstance(st, (ast.AnnAssign, ast.AugAssign)):
+                    _mark_target(st.target)
+                elif isinstance(st, ast.Delete):
+                    for tgt in st.targets:
+                        _mark_target(tgt)
+            for attr in ("body", "orelse", "finalbody"):
+                sub = getattr(st, attr, None)
+                if isinstance(sub, list):
+                    _scan_nested_module_writes(sub)
+            for handler in getattr(st, "handlers", ()) or ():
+                if isinstance(handler, ast.ExceptHandler):
+                    _scan_nested_module_writes(handler.body)
+
+    _scan_nested_module_writes(tree.body)
+    for name, count in top_assign_counts.items():
+        if count > 1:
+            mutated_names.add(name)
+
+    const_env: dict[str, Any] = {}
+    for stmt in tree.body:
+        target: ast.AST | None = None
+        value: ast.AST | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target, value = stmt.targets[0], stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            target, value = stmt.target, stmt.value
+        if isinstance(target, ast.Name) and target.id not in mutated_names:
+            val = _eval_const_expr(value, const_env)
+            if val is not _UNKNOWN_CONST:
+                if isinstance(val, dict) and target.id in mutated_keys:
+                    val = {k: (_UNKNOWN_CONST if k in mutated_keys[target.id] else v) for k, v in val.items()}
+                const_env[target.id] = val
+    return const_env
+
+
+def _stmt_terminates(stmts: Sequence[ast.stmt]) -> bool:
+    return bool(stmts) and isinstance(stmts[-1], _TERMINATING_STMTS)
+
+
+def _is_private_name(name: str) -> bool:
+    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+
+
+def collect_live_ast_modules(
+    trees: Sequence[ast.Module],
+) -> list[tuple[ast.Module, dict[str, Any], list[ast.AST]]]:
+    """Prune statically false ``if``/``IfExp``/``while`` branches and unreachable helper definitions.
+
+    Across all provided module ASTs, evaluates unambiguous module-level scalar/dict constants (such as
+    ``CONFIG = {"use_trees": False, "tsfm_model": None}`` or ``TREE_BLEND = 0.0``), skips statically dead
+    branches, and performs cross-file fixed-point reachability over private helpers (``_helper``) and
+    non-protocol helper methods on Predictor classes (classes defining both ``fit`` and ``forecast``).
+    """
+
+    const_envs = [_extract_module_constants(tree) for tree in trees]
+    live_nodes_per_tree: list[list[ast.AST]] = [[] for _ in trees]
+    global_refs: set[str] = set()
+    # name -> list of (tree_index, def_node, is_class)
+    deferred: dict[str, list[tuple[int, ast.AST, bool]]] = {}
+
+    def _visit_expr_or_node(node: ast.AST, tree_idx: int) -> None:
+        env = const_envs[tree_idx]
+        out = live_nodes_per_tree[tree_idx]
+        if isinstance(node, ast.If):
+            out.append(node)
+            _visit_expr_or_node(node.test, tree_idx)
+            tv = _eval_truthiness(node.test, env)
+            if tv is False:
+                _visit_stmts(node.orelse, tree_idx)
+            elif tv is True:
+                _visit_stmts(node.body, tree_idx)
+            else:
+                _visit_stmts(node.body, tree_idx)
+                _visit_stmts(node.orelse, tree_idx)
+            return
+        if isinstance(node, ast.IfExp):
+            out.append(node)
+            _visit_expr_or_node(node.test, tree_idx)
+            tv = _eval_truthiness(node.test, env)
+            if tv is False:
+                _visit_expr_or_node(node.orelse, tree_idx)
+            elif tv is True:
+                _visit_expr_or_node(node.body, tree_idx)
+            else:
+                _visit_expr_or_node(node.body, tree_idx)
+                _visit_expr_or_node(node.orelse, tree_idx)
+            return
+        if isinstance(node, ast.While):
+            out.append(node)
+            _visit_expr_or_node(node.test, tree_idx)
+            tv = _eval_truthiness(node.test, env)
+            if tv is False:
+                _visit_stmts(node.orelse, tree_idx)
+            else:
+                _visit_stmts(node.body, tree_idx)
+                _visit_stmts(node.orelse, tree_idx)
+            return
+        if isinstance(node, ast.BoolOp):
+            out.append(node)
+            for val in node.values:
+                _visit_expr_or_node(val, tree_idx)
+                tv = _eval_truthiness(val, env)
+                if isinstance(node.op, ast.And) and tv is False:
+                    break
+                if isinstance(node.op, ast.Or) and tv is True:
+                    break
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # Nested inner functions inside live code are walked immediately
+            out.append(node)
+            for dec in node.decorator_list:
+                _visit_expr_or_node(dec, tree_idx)
+            for dft in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
+                _visit_expr_or_node(dft, tree_idx)
+            _visit_stmts(node.body, tree_idx)
+            return
+        if isinstance(node, ast.ClassDef):
+            _visit_class_def(node, tree_idx)
+            return
+        out.append(node)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            global_refs.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            global_refs.add(node.attr)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ("getattr", "hasattr")
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+        ):
+            global_refs.add(node.args[1].value)
+        for child in ast.iter_child_nodes(node):
+            _visit_expr_or_node(child, tree_idx)
+
+    def _visit_stmts(stmts: Sequence[ast.stmt], tree_idx: int) -> None:
+        env = const_envs[tree_idx]
+        for st in stmts:
+            if isinstance(st, ast.If):
+                tv = _eval_truthiness(st.test, env)
+                _visit_expr_or_node(st, tree_idx)
+                if tv is True and _stmt_terminates(st.body):
+                    break
+                if tv is False and _stmt_terminates(st.orelse):
+                    break
+                continue
+            _visit_expr_or_node(st, tree_idx)
+            if isinstance(st, _TERMINATING_STMTS):
+                break
+
+    def _visit_class_def(cls_node: ast.ClassDef, tree_idx: int) -> None:
+        out = live_nodes_per_tree[tree_idx]
+        out.append(cls_node)
+        for dec in cls_node.decorator_list:
+            _visit_expr_or_node(dec, tree_idx)
+        for base in cls_node.bases:
+            _visit_expr_or_node(base, tree_idx)
+        for kw in cls_node.keywords:
+            _visit_expr_or_node(kw.value, tree_idx)
+        method_names = {
+            st.name for st in cls_node.body if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        is_predictor_cls = "fit" in method_names and "forecast" in method_names
+        for st in cls_node.body:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                is_dunder = st.name.startswith("__") and st.name.endswith("__")
+                is_root = (
+                    (st.name in ("__init__", "fit", "forecast") or is_dunder)
+                    if is_predictor_cls
+                    else not _is_private_name(st.name)
+                )
+                if is_root:
+                    _visit_expr_or_node(st, tree_idx)
+                else:
+                    deferred.setdefault(st.name, []).append((tree_idx, st, False))
+            elif isinstance(st, ast.ClassDef) and _is_private_name(st.name):
+                deferred.setdefault(st.name, []).append((tree_idx, st, True))
+            else:
+                _visit_expr_or_node(st, tree_idx)
+
+    # Seed pass: module top-level statements + public/protocol roots
+    for tree_idx, tree in enumerate(trees):
+        live_nodes_per_tree[tree_idx].append(tree)
+        for st in tree.body:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)) and _is_private_name(st.name):
+                deferred.setdefault(st.name, []).append((tree_idx, st, False))
+            elif isinstance(st, ast.ClassDef) and _is_private_name(st.name):
+                deferred.setdefault(st.name, []).append((tree_idx, st, True))
+            elif isinstance(st, ast.ClassDef):
+                _visit_class_def(st, tree_idx)
+            elif isinstance(st, ast.If):
+                tv = _eval_truthiness(st.test, const_envs[tree_idx])
+                _visit_expr_or_node(st, tree_idx)
+                if tv is True and _stmt_terminates(st.body):
+                    break
+                if tv is False and _stmt_terminates(st.orelse):
+                    break
+            else:
+                _visit_expr_or_node(st, tree_idx)
+
+    # Fixed-point reachability over deferred private/helper functions, methods, and classes
+    changed = True
+    while changed:
+        changed = False
+        for ref_name in list(global_refs):
+            pending = deferred.pop(ref_name, None)
+            if not pending:
+                continue
+            changed = True
+            for tree_idx, def_node, is_cls in pending:
+                if is_cls and isinstance(def_node, ast.ClassDef):
+                    _visit_class_def(def_node, tree_idx)
+                else:
+                    _visit_expr_or_node(def_node, tree_idx)
+
+    return [
+        (tree, const_envs[idx], live_nodes_per_tree[idx])
+        for idx, tree in enumerate(trees)
+    ]
+
+
+def filter_families_by_runtime_telemetry(
+    families: Iterable[str],
+    reports: Mapping[str, Mapping[str, Any]] | None,
+) -> frozenset[str]:
+    """Strip Mode B foundation/artifact families when executed judge telemetry proves zero tool calls."""
+
+    base = frozenset(str(f) for f in families if f)
+    if not base or not isinstance(reports, Mapping) or not reports:
+        return base
+    if "status" in reports and isinstance(reports.get("status"), str):
+        rep_items: list[Mapping[str, Any]] = [reports]
+        if isinstance(reports.get("tasks"), Mapping):
+            task_items = [item for item in reports["tasks"].values() if isinstance(item, Mapping)]
+            if any(
+                any(k in rep for k in ("model_tool_seconds", "model_cache_hits", "model_cache_misses"))
+                for rep in task_items
+            ):
+                rep_items = task_items
+    elif isinstance(reports.get("tasks"), Mapping):
+        rep_items = [item for item in reports["tasks"].values() if isinstance(item, Mapping)]
+    else:
+        rep_items = [item for item in reports.values() if isinstance(item, Mapping)]
+    ok_with_telemetry = [
+        rep
+        for rep in rep_items
+        if rep.get("status") == "ok"
+        and any(k in rep for k in ("model_tool_seconds", "model_cache_hits", "model_cache_misses"))
+    ]
+    if not ok_with_telemetry:
+        return base
+    total_sec = sum(finite_float(rep.get("model_tool_seconds")) or 0.0 for rep in ok_with_telemetry)
+    total_hits = sum(int(rep.get("model_cache_hits") or 0) for rep in ok_with_telemetry)
+    total_misses = sum(int(rep.get("model_cache_misses") or 0) for rep in ok_with_telemetry)
+    if total_sec <= 0.0 and total_hits == 0 and total_misses == 0:
+        return base - _MODE_B_RUNTIME_FAMILIES
+    return base
 
 
 def format_families(families: Iterable[str]) -> str:
@@ -117,37 +663,149 @@ def format_families(families: Iterable[str]) -> str:
     return " + ".join(ordered)
 
 
-def extract_model_families(template_dir: Path | None, *, require_used: bool = False) -> frozenset[str]:
-    """Static AST extraction of canonical ML/time-series model families used by a template directory.
+def resolve_live_ecogym_model_calls(
+    live_nodes: Sequence[ast.AST],
+    const_env: Mapping[str, Any],
+    *,
+    em_aliases: set[str],
+    em_direct_fns: Mapping[str, str],
+    str_name_vals: Mapping[str, set[str]],
+    str_attr_vals: Mapping[str, set[str]],
+) -> tuple[bool, list[tuple[str, set[str]]]]:
+    """Resolve reachable ``ecogym_models`` calls on ``live_nodes``, filtering statically falsy model IDs.
 
-    When ``require_used=True``, imported module/symbol tokens are only counted if their local binding is
-    actually loaded in code (preventing unused-import spoofing of hard overlap/dead-end escape hatches).
+    Returns ``(had_em_call, active_calls)`` where each item in ``active_calls`` is ``(fn_name, resolved_ids)``.
+    """
+
+    had_em_call = False
+    active: list[tuple[str, set[str]]] = []
+    for node in live_nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        fn_name: str | None = None
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in em_aliases
+        ):
+            fn_name = node.func.attr
+        elif isinstance(node.func, ast.Name) and node.func.id in em_direct_fns:
+            fn_name = em_direct_fns[node.func.id]
+        if fn_name is None:
+            continue
+        had_em_call = True
+        if fn_name in _ECOGYM_MODEL_CALLS:
+            arg_nodes = [
+                *node.args[:1],
+                *(kw.value for kw in node.keywords if kw.arg in ("model_id", "trainer_id")),
+            ]
+            all_falsy = bool(arg_nodes)
+            resolved_ids: set[str] = set()
+            for arg_node in arg_nodes:
+                cval = _eval_const_expr(arg_node, const_env)
+                if cval is not _UNKNOWN_CONST:
+                    if isinstance(cval, str) and cval.strip():
+                        resolved_ids.add(cval.strip())
+                        all_falsy = False
+                    elif cval is not None and cval is not False and cval != "":
+                        all_falsy = False
+                else:
+                    all_falsy = False
+                    if isinstance(arg_node, ast.Name):
+                        resolved_ids.update(str_name_vals.get(arg_node.id, ()))
+                    elif isinstance(arg_node, ast.Attribute):
+                        resolved_ids.update(str_attr_vals.get(arg_node.attr, ()))
+            if all_falsy:
+                # e.g. forecast_tsfm(CONFIG["tsfm_model"], ...) where CONFIG["tsfm_model"] is None or ""
+                continue
+            active.append((fn_name, resolved_ids))
+        else:
+            active.append((fn_name, set()))
+    return had_em_call, active
+
+
+def extract_model_families(
+    template_dir: Path | None,
+    *,
+    require_used: bool = False,
+    runtime_reports: Mapping[str, Mapping[str, Any]] | None = None,
+) -> frozenset[str]:
+    """Static AST + ``template/model_tools.json`` extraction of canonical ML/time-series model families.
+
+    Accepts either a ``template/`` directory or a harness root containing ``template/``.
+    Prunes statically false constant branches (e.g. ``if CONFIG["use_trees"]:`` when ``False``,
+    ``if TREE_BLEND > 0:`` when ``0.0``, ``if CONFIG["tsfm_model"]:`` when ``None``) and unreachable
+    private/helper definitions. When ``require_used=True``, imported module/symbol tokens and
+    ``template/model_tools.json`` entries are only counted if actively used in live code. When
+    ``runtime_reports`` are provided with zero Mode B judge telemetry, Mode B foundation/artifact
+    families are stripped.
     """
 
     if template_dir is None or not template_dir.is_dir():
         return frozenset()
+    scan_dir = (template_dir / "template") if (template_dir / "template").is_dir() else template_dir
     py_files = sorted(
-        p for p in template_dir.rglob("*.py")
-        if p.is_file() and not p.is_symlink() and "ecotk" not in p.relative_to(template_dir).parts
+        p for p in scan_dir.rglob("*.py")
+        if p.is_file() and not p.is_symlink() and "ecotk" not in p.relative_to(scan_dir).parts
     )
-    if not py_files:
-        return frozenset()
 
-    seen_tokens: set[str] = set()
-    has_linalg_solve = False
+    families: set[str] = set()
+    manifest_families = extract_model_tools_families(template_dir)
+    if not require_used:
+        families.update(manifest_families)
+
+    parsed_trees: list[ast.Module] = []
     for path in py_files:
         try:
             src = path.read_text(encoding="utf-8", errors="replace")[:300_000]
-            tree = ast.parse(src, filename=path.name)
+            parsed_trees.append(ast.parse(src, filename=path.name))
         except (OSError, SyntaxError):
             continue
+
+    seen_tokens: set[str] = set()
+    has_linalg_solve = False
+    uses_ecogym_models = False
+    all_em_fns = _ECOGYM_MODEL_CALLS | _ECOGYM_ARTIFACT_CALLS | {
+        "list_available",
+        "predict_tabular",
+        "predict_tabular_batch",
+        "predict_sequence",
+    }
+
+    for _tree, const_env, live_nodes in collect_live_ast_modules(parsed_trees):
         file_imports: list[tuple[str, set[str]]] = []
         loaded_names: set[str] = set()
-        for node in ast.walk(tree):
+        em_aliases: set[str] = {"ecogym_models"}
+        em_direct_fns: dict[str, str] = {}
+        em_bound_names: set[str] = set()
+        str_name_vals: dict[str, set[str]] = {}
+        str_attr_vals: dict[str, set[str]] = {}
+
+        def _record_str_target(
+            target: ast.AST,
+            value: ast.AST | None,
+            names: dict[str, set[str]] = str_name_vals,
+            attrs: dict[str, set[str]] = str_attr_vals,
+        ) -> None:
+            if not (isinstance(value, ast.Constant) and isinstance(value.value, str)):
+                return
+            text = value.value.strip()
+            if not text:
+                return
+            if isinstance(target, ast.Name):
+                names.setdefault(target.id, set()).add(text)
+            elif isinstance(target, ast.Attribute):
+                attrs.setdefault(target.attr, set()).add(text)
+
+        # Pass 1: collect imports, loaded names, attribute tokens, and string-constant bindings on LIVE nodes
+        for node in live_nodes:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     top = alias.name.split(".")[0]
                     bound = alias.asname or top
+                    if top == "ecogym_models":
+                        em_aliases.add(bound)
+                        em_bound_names.add(bound)
                     if require_used:
                         file_imports.append((bound, {top}))
                     else:
@@ -157,6 +815,15 @@ def extract_model_families(template_dir: Path | None, *, require_used: bool = Fa
                 if not require_used and mod_top:
                     seen_tokens.add(mod_top)
                 for alias in node.names:
+                    if mod_top == "ecogym_models":
+                        if alias.name == "*":
+                            for fn in all_em_fns:
+                                em_direct_fns[fn] = fn
+                                em_bound_names.add(fn)
+                        else:
+                            bound_em = alias.asname or alias.name
+                            em_direct_fns[bound_em] = alias.name
+                            em_bound_names.add(bound_em)
                     if require_used:
                         if alias.name != "*":
                             bound = alias.asname or alias.name
@@ -166,6 +833,11 @@ def extract_model_families(template_dir: Path | None, *, require_used: bool = Fa
                             file_imports.append((bound, toks))
                     else:
                         seen_tokens.add(alias.name)
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    _record_str_target(tgt, node.value)
+            elif isinstance(node, ast.AnnAssign):
+                _record_str_target(node.target, node.value)
             elif isinstance(node, ast.Name):
                 if not require_used or isinstance(node.ctx, ast.Load):
                     seen_tokens.add(node.id)
@@ -177,18 +849,56 @@ def extract_model_families(template_dir: Path | None, *, require_used: bool = Fa
                     or (isinstance(node.value, ast.Name) and node.value.id == "linalg")
                 ):
                     has_linalg_solve = True
+
+        # Pass 2: resolve ecogym_models calls using complete import & constant tables (including Subscript)
+        had_em_call, active_em_calls = resolve_live_ecogym_model_calls(
+            live_nodes,
+            const_env,
+            em_aliases=em_aliases,
+            em_direct_fns=em_direct_fns,
+            str_name_vals=str_name_vals,
+            str_attr_vals=str_attr_vals,
+        )
+        had_active_em_call = False
+        for fn_name, resolved_vals in active_em_calls:
+            if fn_name in _ECOGYM_ARTIFACT_CALLS:
+                had_active_em_call = True
+                uses_ecogym_models = True
+                families.add("standalone_artifact")
+            elif fn_name in _ECOGYM_MODEL_CALLS:
+                matched_spec = False
+                for candidate_id in resolved_vals:
+                    spec = ALL_MODEL_TOOLS.get(candidate_id)
+                    if spec is not None:
+                        families.add(spec.family)
+                        matched_spec = True
+                had_active_em_call = True
+                uses_ecogym_models = True
+                if not matched_spec:
+                    if fn_name == "forecast_tsfm":
+                        families.add("tsfm_foundation")
+                    elif fn_name == "fit_sequence":
+                        families.add("deep_ts")
+            elif fn_name in ("predict_tabular", "predict_tabular_batch", "predict_sequence"):
+                had_active_em_call = True
+                uses_ecogym_models = True
+
         if require_used:
+            if (em_bound_names & loaded_names) and (had_active_em_call or not had_em_call):
+                uses_ecogym_models = True
             for bound, toks in file_imports:
                 if bound in loaded_names:
                     seen_tokens.update(toks)
 
-    families: set[str] = set()
+    if require_used and uses_ecogym_models:
+        families.update(manifest_families)
+
     for fam_id, tokens in _FAMILY_TOKENS:
         if seen_tokens & tokens:
             families.add(fam_id)
     if has_linalg_solve:
         families.add("linear_ridge")
-    return frozenset(families)
+    return filter_families_by_runtime_telemetry(families, runtime_reports)
 
 
 def installed_ml_packages(runtime: Any = None) -> frozenset[str]:
@@ -216,7 +926,12 @@ def installed_ml_packages(runtime: Any = None) -> frozenset[str]:
     return frozenset({"numpy", "pandas", "scipy", "scikit-learn", "statsmodels"})
 
 
-def unused_ml_families(used_families: Iterable[str], *, runtime: Any = None) -> list[str]:
+def unused_ml_families(
+    used_families: Iterable[str],
+    *,
+    runtime: Any = None,
+    model_context: Any = None,
+) -> list[str]:
     """Return concrete installed-but-unused heterogeneous ML model families available in the sandbox."""
 
     used = {str(f) for f in used_families if f}
@@ -226,6 +941,35 @@ def unused_ml_families(used_families: Iterable[str], *, runtime: Any = None) -> 
     has_scipy = "scipy" in pkgs
 
     hints: list[str] = []
+    if model_context is not None and getattr(model_context, "enabled", False):
+        by_fam: dict[str, list[str]] = {}
+        for mid, spec in ALL_MODEL_TOOLS.items():
+            if model_context.is_model_allowed(mid):
+                by_fam.setdefault(spec.family, []).append(mid)
+        mode_b_descriptions = (
+            ("tsfm_foundation", "Mode B 开源时序基座 TSFM，可用 `probe_pretrained_model` 探测并与经典残差因果融合"),
+            (
+                "tabfm_foundation",
+                "Mode B 开源表格上下文基座 TabFM（`tabpfn_v2` / `tabicl_v2`），"
+                "原生支持缺失值，短轨迹/多工况面板任务首选",
+            ),
+            ("deep_ts", "Mode B 深度时序架构，可通过 `ecogym_models.fit_sequence` 或独立制品训练"),
+            ("deep_tabular", "Mode B 现代深度表格模型，适合与树/线性模型异构融合"),
+            ("sciml_neural", "Mode B 连续时间/掩码神经动力学模型，误差结构与静态回归显著正交"),
+        )
+        for fam_id, desc in mode_b_descriptions:
+            mids = by_fam.get(fam_id)
+            if mids and fam_id not in used:
+                names = " / ".join(f"`{m}`" for m in mids[:4])
+                hints.append(f"{names}（{desc}）")
+        if (
+            getattr(getattr(model_context, "config", None), "model_training_enabled", False)
+            and "standalone_artifact" not in used
+        ):
+            hints.append(
+                "`train_standalone_model` + `ecogym_models.predict_artifact`"
+                "（Mode B 领域无关独立模型制品，严格基于 `calibration_fit_prefix` 训练）"
+            )
     if "random_forest" not in used and has_sklearn:
         hints.append(
             "`ExtraTreesRegressor` / `RandomForestRegressor`"
@@ -1264,12 +2008,35 @@ def operator_schedule_section(
     unused_ml_hints: Sequence[str] = (),
     structural_directives: Sequence[str] = (),
     fast_track_active: bool = False,
+    mode_b: bool = False,
+    mode_b_training: bool = True,
+    model_artifact_count: int | None = None,
+    stagnant_rounds: int = 0,
 ) -> str:
     """Explicit orthogonal mutation roles across parallel candidate slots in one generation."""
 
     if not names:
         return ""
     lines: list[str] = []
+    mode_b_slot_desc = (
+        "先调用 `list_model_tools()` 查清就绪 GPU/CPU 模型与训练器速度档位（`speed_tier`），"
+        "按数据形态**自主决策工具路线**（绝不强行炼丹）："
+        "① **长连续时序任务**（百步以上连续序列）：优先用 `probe_pretrained_model` 探测 "
+        "`chronos3_cov`（配 `max_covariates=8`）/ `chronos3_univar` / `timesfm25` 并结合在线因果残差校准；"
+        "② **短轨迹/多孔/多工况面板任务**（每单元仅 10–30 步或含 NaN 间隔）：TSFM 表现偏弱属预期物理规律，"
+        "**切勿因此放弃 Mode B**——应优先用 `probe_pretrained_model('tabpfn_v2')` 与 "
+        "`probe_pretrained_model('tabicl_v2')`（保留原生 NaN + 批量推理）以及 `ecogym_models.fit_tabular`"
+        "（`tabpfn_v2` / `tabicl_v2` / `catboost` / `realmlp` / `tabm`）；"
+        + (
+            "③ 仅当经典/预训练/按任务现训工具仍留有跨任务结构性缺口时，再自主调用 `train_standalone_model`"
+            "（内置或自定义 `.py` 训练脚本；迭代旧制品时先读 `evidence/model_artifacts.md` 与 `evidence/trainers/`"
+            " 并传 `parent_artifact_digest` + `optimization_note`），叠加严格因果分段块 OOF 门控与本地残差融合；"
+            "集成任何制品前须用 `screen_templates` 与无制品基线消融，未增益则从 `template/model_tools.json` 移除；"
+            if mode_b_training
+            else "并叠加严格因果分段块 OOF 门控与本地残差融合防止负迁移；"
+        )
+        + "务必正确写入 `template/model_tools.json` 与 `import ecogym_models`。"
+    )
     if len(names) >= 2:
         clean_slate = set(clean_slate_slots)
         dgm_pool = (
@@ -1297,12 +2064,18 @@ def operator_schedule_section(
                 "（如 `Ridge` / `HuberRegressor` + `SplineTransformer` / 跨目标因果滞后 + O(1) 尾部推理），"
                 "建立稳健、低方差的第一条进化谱系。"
             )
-            lines.append(
-                f"- **候选 `{names[1]}`（范式 B：异构非线性树 / 神经网络 / 状态门控路线）**："
-                "刻意与候选 `a` 采用**不同模型族与误差结构**（如 `ExtraTreesRegressor` / "
-                "`HistGradientBoostingRegressor` / `MLPRegressor` / 分相位状态门控非参数残差），"
-                "确保第 1 代即产出 `err_corr < 0.95` 的两条独立盆地供后续岛屿交叉。"
-            )
+            if mode_b and len(names) == 2:
+                lines.append(
+                    f"- **候选 `{names[1]}`（范式 B：Mode B 预测模型工具 / 领域模型探索槽）**："
+                    f"刻意与候选 `{names[0]}` 形成强异构盆地（`err_corr < 0.95`）：{mode_b_slot_desc}"
+                )
+            else:
+                lines.append(
+                    f"- **候选 `{names[1]}`（范式 B：异构非线性树 / 神经网络 / 状态门控路线）**："
+                    "刻意与候选 `a` 采用**不同模型族与误差结构**（如 `ExtraTreesRegressor` / "
+                    "`HistGradientBoostingRegressor` / `MLPRegressor` / 分相位状态门控非参数残差），"
+                    "确保第 1 代即产出 `err_corr < 0.95` 的两条独立盆地供后续岛屿交叉。"
+                )
         else:
             lines.append(
                 f"- **候选 `{names[0]}`（定向开发 / Exploit）**：基于当前起点，优先针对 `evidence/triage.md` "
@@ -1386,12 +2159,19 @@ def operator_schedule_section(
                     " 2 分钟快速通道），探索与前序候选不同模型族、外生驱动选择或分时距集成结构。"
                 )
             elif generation == 1 and is_seed_start:
-                lines.append(
-                    f"- **候选 `{extra}`（范式 C：异构混合集成与外生驱动 / Hybrid & Exogenous）**："
-                    "在 `seed` 朴素起点上**切勿保留 0 分模板只做文档护栏**；请直接构建强模板"
-                    "（如正则化岭回归 + 梯度提升树混合、多周期同相位廓线锚 + 外生特征选择 + 周期在线重拟合），"
-                    "与前序候选形成多路强基座竞争。"
-                )
+                if mode_b and extra_idx == 0:
+                    lines.append(
+                        f"- **候选 `{extra}`（范式 C：Mode B 预测模型工具 / 领域模型探索槽）**："
+                        "本代开启了 Mode B，请务必预留本槽位专项验证开源预训练模型与/或独立领域模型制品，"
+                        f"切勿将全部 3 个 Gen-1 槽位锁死在纯 sklearn 上：{mode_b_slot_desc}"
+                    )
+                else:
+                    lines.append(
+                        f"- **候选 `{extra}`（范式 C：异构混合集成与外生驱动 / Hybrid & Exogenous）**："
+                        "在 `seed` 朴素起点上**切勿保留 0 分模板只做文档护栏**；请直接构建强模板"
+                        "（如正则化岭回归 + 梯度提升树混合、多周期同相位廓线锚 + 外生特征选择 + 周期在线重拟合），"
+                        "与前序候选形成多路强基座竞争。"
+                    )
             elif extra_idx == 0:
                 lines.append(
                     f"- **候选 `{extra}`（精简消融或护栏加固 / Ablation & Guardrail）**：仅当 `evidence/triage.md` "
@@ -1407,12 +2187,39 @@ def operator_schedule_section(
     inc_fams = sorted({str(f) for f in incumbent_families if f})
     all_used = sorted({str(f) for f in used_families if f} | set(inc_fams))
     sat_fams = sorted({str(f) for f in saturated_families if f})
-    if inc_fams or sat_fams or unused_ml_hints:
+    mode_b_fams = frozenset({
+        "tsfm_foundation", "tabfm_foundation", "deep_ts", "deep_tabular", "sciml_neural", "standalone_artifact",
+    })
+    mode_b_unexplored = mode_b and not (set(all_used) & mode_b_fams)
+    need_standalone_ablation = (
+        mode_b
+        and mode_b_training
+        and model_artifact_count == 0
+        and (generation >= 2 or stagnant_rounds >= 1)
+    )
+    if inc_fams or sat_fams or unused_ml_hints or mode_b_unexplored or need_standalone_ablation:
         lines += ["", "### 模型族盘点与异构探索提示（AST 自动识别）", ""]
         lines.append(
             f"- **在任模板模型族**：`{format_families(inc_fams)}`；"
             f"**本次运行已试模型族**：`{format_families(all_used)}`。"
         )
+        if mode_b_unexplored and not (generation == 1 and is_seed_start and len(names) >= 2):
+            target_slot = names[-1] if len(names) >= 2 else names[0]
+            lines.append(
+                f"- **Mode B 尚未激活提醒**：本运行已开启 Mode B 模型工具，但截至目前尚未出现任何使用 "
+                f"`ecogym_models` 的候选模板；建议至少在候选 `{target_slot}` 上验证 Mode B 路线：{mode_b_slot_desc}"
+            )
+        if need_standalone_ablation:
+            ablation_slot = names[-1] if len(names) >= 2 else names[0]
+            lines.append(
+                f"- **第 {generation} 代独立制品轻量消融建议（`artifacts == 0`）**："
+                "截至目前本运行尚未产生任何独立训练模型制品，建议在候选 "
+                f"`{ablation_slot}`（1 个探索槽位）执行 **1 次快速跨任务独立制品消融**：先通过 `list_model_tools()` "
+                "查看各内置训练器的 `speed_tier`，优先选用轻量高速训练器（`dlinear_revin` / `lightgbm` / `tabm`，"
+                "`eval_scope='fast'`，约 20–120s）调用 `train_standalone_model`，让真实样本外实证写入 "
+                "`evidence/model_artifacts.md`；随后在 `variants/` 中用 `screen_templates` 与无制品基线成对消融，"
+                "有稳定净增益则保留，无增益则果断移除。"
+            )
         if sat_fams:
             sat_desc = "、".join(f"`{f}`（{_FAMILY_LABELS.get(f, f)}）" for f in sat_fams)
             slot_hint = f"探索槽位（`{names[1]}`）" if len(names) >= 2 else f"当前槽位（`{names[0]}`）"
@@ -1421,11 +2228,20 @@ def operator_schedule_section(
                 "请优先跳出上述模型族，或将新异构学习器作为独立残差成员与在任模型做因果 OOF 凸融合。"
             )
         if unused_ml_hints:
-            lines.append(
-                "- **当前沙箱已安装但尚未尝试的异构 ML 族**："
-                + "；".join(unused_ml_hints[:5])
-                + "。"
-            )
+            mode_b_hints = [h for h in unused_ml_hints if "Mode B" in h]
+            mode_a_hints = [h for h in unused_ml_hints if "Mode B" not in h]
+            if mode_b_hints:
+                lines.append(
+                    "- **尚未尝试的 Mode B 模型工具 / 独立制品族（全量保留，不截断）**："
+                    + "；".join(mode_b_hints)
+                    + "。"
+                )
+            if mode_a_hints:
+                lines.append(
+                    "- **当前沙箱已安装但尚未尝试的异构 ML 族**："
+                    + "；".join(mode_a_hints[:5])
+                    + "。"
+                )
 
     if structural_directives:
         lines += ["", "### 结构化算子指令（匹配模板体检与 `data_atlas.md`）", ""]
@@ -1540,11 +2356,13 @@ __all__ = [
     "build_island_table",
     "build_structural_directives",
     "clade_progress",
+    "collect_live_ast_modules",
     "crossover_pairs",
     "dgm_parent_weights",
     "extract_absolute_scores",
     "extract_model_families",
     "extract_points",
+    "filter_families_by_runtime_telemetry",
     "format_families",
     "installed_ml_packages",
     "niche_leaders",

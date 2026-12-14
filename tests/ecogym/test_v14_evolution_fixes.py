@@ -1,0 +1,1379 @@
+"""Regression tests for V14 evolution-core fixes (P0-4, P1-5, P1-7)."""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import hashlib
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+
+from ecogym.cli import build_parser, cmd_evolve_run
+from ecogym.episodes.judge import Limits
+from ecogym.episodes.models import ArtifactStore, ModelCache, ModelToolsConfig, ModelToolsContext
+from ecogym.episodes.models.broker import ModelBroker, _ResidentWorker
+from ecogym.episodes.tools import (
+    builtin_submission_audit,
+    detect_tsfm_latency_kill_switch,
+    find_tsfm_latency_kill_switch_fn,
+    find_tsfm_latency_kill_switch_in_files,
+)
+from ecogym.evolution.evolver import EvolverSettings, EvolverTools, run_evolver, template_warnings
+from ecogym.evolution.experience import _has_zero_model_tool_telemetry
+from ecogym.evolution.loop import Evolution, EvolveConfig, Snapshot
+from ecogym.evolution.pareto import extract_model_families, filter_families_by_runtime_telemetry
+from ecogym.evolution.relay import select_finalists
+from ecogym.evolution.verify import verify_holdout
+from ecogym.harness import EFFORTS, resolve
+from ecogym.kernel.ledger import Ledger
+from ecogym.service import ApiError, Service
+from ecogym.task.suite import SuiteGates
+
+from .helpers import synthetic_bench
+
+
+class EpisodeReasoningEffortTests(unittest.TestCase):
+    """P0-4: episode_reasoning_effort override across EvolveConfig, loop, CLI, and Service."""
+
+    def test_evolve_config_validation_and_roundtrip(self) -> None:
+        default_cfg = EvolveConfig(suite="s")
+        self.assertIsNone(default_cfg.episode_reasoning_effort)
+
+        for effort in EFFORTS:
+            cfg = EvolveConfig(suite="s", episode_reasoning_effort=f" {effort.upper()} ")
+            self.assertEqual(cfg.episode_reasoning_effort, effort)
+            restored = EvolveConfig.from_dict(cfg.to_dict())
+            self.assertEqual(restored.episode_reasoning_effort, effort)
+
+        # Empty string normalizes to None; missing key in legacy dict defaults to None
+        self.assertIsNone(EvolveConfig(suite="s", episode_reasoning_effort="  ").episode_reasoning_effort)
+        self.assertIsNone(EvolveConfig.from_dict({"suite": "s"}).episode_reasoning_effort)
+
+        # "medium" and unknown/non-string values MUST be rejected (DSH rejects "medium")
+        for bad in ("medium", "med", "ultra", 123, True):
+            with self.assertRaises(ValueError):
+                EvolveConfig(suite="s", episode_reasoning_effort=bad)  # type: ignore[arg-type]
+
+    def test_loop_threads_episode_reasoning_effort_without_changing_evolver(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bench = synthetic_bench()
+            suite = SimpleNamespace(
+                id="synthetic", train=[bench.task.id], digest="suite",
+                gates=SimpleNamespace(test="t", confidence=0.95), tasks=lambda _: [bench.task],
+            )
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo = Evolution(
+                    EvolveConfig(
+                        suite="synthetic", repeats=1, retries=1, concurrency=1,
+                        episode_reasoning_effort="low",
+                    ),
+                    Path(tmp) / "ledger.sqlite3",
+                )
+            evo.benches[bench.task.id] = bench
+            harness = SimpleNamespace(
+                digest="seed", name="seed", agent=SimpleNamespace(model=None, reasoning_effort="high")
+            )
+            captured_configs = []
+
+            def fake_run(config, *args, **kwargs):
+                captured_configs.append(config)
+                return {
+                    "episode": "ep:ok", "status": "finished", "score": 0.2, "predictions": None,
+                    "scored": {}, "submissions": 1, "local_evaluations": 1,
+                    "tokens": 500, "metered_tokens": 100, "seconds": 10.0,
+                }
+
+            with patch("ecogym.evolution.loop.run_episode", side_effect=fake_run), \
+                 patch.object(evo, "_gate", return_value=None):
+                evo._episode("evo:p04", 0, harness, "incumbent", None, bench.task, 0,
+                             Snapshot(0, {bench.task.id: None}), "plan", 0)
+            self.assertEqual(len(captured_configs), 1)
+            self.assertEqual(captured_configs[0].reasoning_effort, "low")
+            # Default EvolverSettings remains unaffected ("high")
+            self.assertEqual(EvolverSettings().reasoning_effort, "high")
+
+    def test_cli_flag_and_resume_preserve_episode_reasoning_effort(self) -> None:
+        parser = build_parser()
+        parsed = parser.parse_args(["evolve", "run", "--suite", "demo", "--episode-reasoning-effort", "low"])
+        self.assertEqual(parsed.episode_reasoning_effort, "low")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(["evolve", "run", "--suite", "demo", "--episode-reasoning-effort", "medium"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "ledger.sqlite3"
+            seen_configs: list[EvolveConfig] = []
+
+            class FakeEvolution:
+                def __init__(self, config: EvolveConfig, _ledger: Path, *, on_event=None) -> None:
+                    seen_configs.append(config)
+                    self.config = config
+                    self.tasks = [SimpleNamespace(id="t0")]
+                    self.suite = SimpleNamespace(gates=SimpleNamespace(test="t", confidence=0.95))
+
+                def start(self, *, label: str = "") -> str:
+                    with Ledger(ledger_path) as ledger:
+                        ledger.append("evo:cli1", "evolve_started", {
+                            "label": label,
+                            "config": self.config.to_dict(),
+                            "suite": {"id": "demo", "train": ["t0"], "digest": "sd"},
+                            "seed": {"digest": "seed12345678", "name": "seed"},
+                        })
+                    return "evo:cli1"
+
+                def view(self, _run_id: str) -> dict:
+                    return {"seed": {"digest": "seed12345678", "name": "seed"}}
+
+                def run(self, _run_id: str) -> dict:
+                    return {
+                        "seed": "seed12345678", "final": "seed12345678",
+                        "adoptions": 0, "episodes": 1, "tokens": 0,
+                    }
+
+            args = parser.parse_args([
+                "evolve", "run", "--suite", "demo", "--episode-reasoning-effort", "low",
+                "--ledger", str(ledger_path), "--json",
+            ])
+            fake_suite = SimpleNamespace(repeats=1)
+            with patch("ecogym.evolution.Evolution", FakeEvolution), \
+                 patch("ecogym.task.suite.suite_spec", return_value=fake_suite), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                rc = cmd_evolve_run(args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_configs[-1].episode_reasoning_effort, "low")
+
+            # Resume reads saved episode_reasoning_effort from evolve_started config
+            resume_args = parser.parse_args([
+                "evolve", "run", "--resume", "evo:cli1", "--ledger", str(ledger_path), "--json",
+            ])
+            with patch("ecogym.evolution.Evolution", FakeEvolution), \
+                 patch("ecogym.evolution.loop._preflight_model_tools"), \
+                 patch("ecogym.evolution.loop.claim_resume"), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                rc2 = cmd_evolve_run(resume_args)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(seen_configs[-1].episode_reasoning_effort, "low")
+
+    def test_service_accepts_valid_and_rejects_medium_episode_reasoning_effort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "ledger.sqlite3"
+            svc = Service(ledger_path)
+            defaults = svc.catalog()["evolve_defaults"]
+            self.assertIn("episode_reasoning_effort", defaults)
+            self.assertIsNone(defaults["episode_reasoning_effort"])
+
+            bench = synthetic_bench()
+            suite = SimpleNamespace(
+                id="synthetic", title="Synthetic", train=[bench.task.id], holdout=[], repeats=1,
+                digest="sd", gates=SuiteGates(test="t", confidence=0.95), tasks=lambda _: [bench.task],
+            )
+            fake_seed = SimpleNamespace(
+                digest="seed12345678", name="seed", summary="seed",
+                agent=SimpleNamespace(model="deepseek-chat", reasoning_effort="high"),
+                root=Path(tmp),
+            )
+
+            with patch("ecogym.task.suite.suite_spec", return_value=suite), \
+                 patch("ecogym.evolution.loop.suite_spec", return_value=suite), \
+                 patch("ecogym.evolution.loop.resolve", return_value=fake_seed), \
+                 patch("ecogym.evolution.loop.behavior_digest", return_value="beh:seed"), \
+                 patch("ecogym.evolution.loop.providers.check"), \
+                 patch("ecogym.evolution.loop.providers.probe"), \
+                 patch.object(svc, "_launch"):
+                started = svc.start_evolution({"suite": "synthetic", "episode_reasoning_effort": "low"})
+                with Ledger(ledger_path) as ledger:
+                    ev = ledger.events(started["run_id"])[0]
+                self.assertEqual(ev.body["config"]["episode_reasoning_effort"], "low")
+
+                with self.assertRaises(ApiError) as caught:
+                    svc.start_evolution({"suite": "synthetic", "episode_reasoning_effort": "medium"})
+                self.assertEqual(caught.exception.status, 400)
+
+
+class ZeroEvalTimeoutRetryTests(unittest.TestCase):
+    """P1-5: extend degenerate_zero to naive-start zero-eval/zero-sub timeout 0-score episodes with effort step-down."""
+
+    def _make_evo(self, tmp: str, *, episode_reasoning_effort: str | None = None, retries: int = 2):
+        bench = synthetic_bench()
+        suite = SimpleNamespace(
+            id="synthetic", train=[bench.task.id], digest="suite",
+            gates=SimpleNamespace(test="t", confidence=0.95), tasks=lambda _: [bench.task],
+        )
+        with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+            evo = Evolution(
+                EvolveConfig(
+                    suite="synthetic", repeats=1, retries=retries, concurrency=1,
+                    episode_reasoning_effort=episode_reasoning_effort,
+                ),
+                Path(tmp) / "ledger.sqlite3",
+            )
+        evo.benches[bench.task.id] = bench
+        return evo, bench
+
+    def test_v13_digilog_zero_eval_timeout_retries_once_with_stepped_down_effort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            evo, bench = self._make_evo(tmp)
+            harness = SimpleNamespace(
+                digest="f9e5523d34ec", name="seed",
+                agent=SimpleNamespace(model="token-plan/Sage-S2.1-Flash", reasoning_effort="high"),
+            )
+            seen: list[tuple[int, str | None]] = []
+
+            def fake_run(config, *args, **kwargs):
+                seen.append((config.context["attempt"], config.reasoning_effort))
+                if len(seen) == 1:
+                    # Exact V13 ep:ad9d1c9943e9 failure profile: timeout, exit_code=1, 0 evals, 0 subs, score=0.0
+                    return {
+                        "episode": "ep:ad9d1c9943e9", "status": "timeout", "exit_code": 1,
+                        "score": 0.0, "predictions": None,
+                        "scored": {"start": True, "auto_workspace_ratchet": False, "auto_ratchet": False},
+                        "local_evaluations": 0, "submissions": 0,
+                        "tool_loop_aborted": False, "token_budget_refused": False,
+                        "tokens": 2047253, "metered_tokens": 819566, "seconds": 4570.6,
+                    }
+                return {
+                    "episode": "ep:retry-ok", "status": "finished", "exit_code": 0,
+                    "score": 0.19, "predictions": None,
+                    "scored": {"start": False, "auto_workspace_ratchet": False, "auto_ratchet": False},
+                    "local_evaluations": 2, "submissions": 1,
+                    "tool_loop_aborted": False, "token_budget_refused": False,
+                    "tokens": 1100000, "metered_tokens": 400000, "seconds": 1800.0,
+                }
+
+            with patch("ecogym.evolution.loop.run_episode", side_effect=fake_run), \
+                 patch.object(evo, "_gate", return_value=None):
+                entry = evo._episode("evo:v13", 0, harness, "incumbent", None, bench.task, 0,
+                                     Snapshot(0, {bench.task.id: None}), "plan", 0)
+            self.assertEqual(seen, [(0, None), (1, "low")])
+            self.assertEqual(entry["status"], "finished")
+            self.assertEqual(entry["score"], 0.19)
+            self.assertEqual(entry["degenerate_reruns"], 1)
+
+    def test_zero_eval_timeout_step_down_from_max_and_bounded_to_one_rerun(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            evo, bench = self._make_evo(tmp, episode_reasoning_effort="max", retries=3)
+            harness = SimpleNamespace(
+                digest="seed", name="seed", agent=SimpleNamespace(model=None, reasoning_effort="high")
+            )
+            seen: list[tuple[int, str | None]] = []
+
+            def fake_run(config, *args, **kwargs):
+                seen.append((config.context["attempt"], config.reasoning_effort))
+                return {
+                    "episode": f"ep:{len(seen)}", "status": "timeout", "exit_code": 1,
+                    "score": 0.0, "predictions": None,
+                    "scored": {"start": True, "auto_workspace_ratchet": False, "auto_ratchet": False},
+                    "local_evaluations": 0, "submissions": 0,
+                    "tool_loop_aborted": False, "token_budget_refused": False,
+                    "tokens": 1000, "metered_tokens": 200, "seconds": 60.0,
+                }
+
+            with patch("ecogym.evolution.loop.run_episode", side_effect=fake_run), \
+                 patch.object(evo, "_gate", return_value=None):
+                entry = evo._episode("evo:v13", 0, harness, "incumbent", None, bench.task, 0,
+                                     Snapshot(0, {bench.task.id: None}), "plan", 0)
+            self.assertEqual(seen, [(0, "max"), (1, "high")])
+            self.assertEqual(entry["degenerate_reruns"], 1)
+
+    def test_zero_eval_timeout_does_not_retry_strong_template_or_nonzero_evals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            evo, bench = self._make_evo(tmp)
+            harness = SimpleNamespace(
+                digest="cand123", name="g1a", agent=SimpleNamespace(model=None, reasoning_effort="high")
+            )
+
+            cases = [
+                # Strong starting template scored +0.18 > 0
+                {"status": "timeout", "exit_code": 1, "local_evaluations": 0, "submissions": 0, "score": 0.18,
+                 "scored": {"start": True}},
+                # Agent actually performed 1 local evaluation before timing out
+                {"status": "timeout", "exit_code": 1, "local_evaluations": 1, "submissions": 0, "score": 0.0,
+                 "scored": {"start": True}},
+                # Clean finished exit_code=0
+                {"status": "finished", "exit_code": 0, "local_evaluations": 0, "submissions": 0, "score": 0.0,
+                 "scored": {"start": True}},
+                # Workspace ratchet already picked up an edit
+                {"status": "timeout", "exit_code": 1, "local_evaluations": 0, "submissions": 0, "score": 0.0,
+                 "scored": {"start": False, "auto_workspace_ratchet": True}},
+            ]
+            for idx, payload in enumerate(cases):
+                calls = []
+
+                def fake_run(config, *args, _idx=idx, _payload=payload, _calls=calls, **kwargs):
+                    _calls.append(config.context["attempt"])
+                    return {
+                        "episode": f"ep:case{_idx}", "predictions": None,
+                        "tool_loop_aborted": False, "token_budget_refused": False,
+                        "tokens": 100, "metered_tokens": 50, "seconds": 10.0,
+                        **_payload,
+                    }
+
+                with patch("ecogym.evolution.loop.run_episode", side_effect=fake_run), \
+                     patch.object(evo, "_gate", return_value=None):
+                    entry = evo._episode("evo:v13", 1, harness, "candidate", "a", bench.task, 0,
+                                         Snapshot(0, {bench.task.id: None}), "plan", 0)
+                self.assertEqual(calls, [0], f"case {idx} should not retry")
+                self.assertNotIn("degenerate_reruns", entry)
+
+
+class EvolverRetryLogPreservationTests(unittest.TestCase):
+    """P1-7: _run_evolver_session retry evolver_finished events preserve activity and final_text."""
+
+    def test_retry_evolver_finished_preserves_activity_and_truncated_final_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bench = synthetic_bench()
+            suite = SimpleNamespace(
+                id="synthetic", train=[bench.task.id], digest="suite",
+                gates=SimpleNamespace(test="t", confidence=0.95), tasks=lambda _: [bench.task],
+            )
+            ledger_path = Path(tmp) / "ledger.sqlite3"
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo = Evolution(EvolveConfig(suite="synthetic", repeats=1, concurrency=1), ledger_path)
+            evo.benches[bench.task.id] = bench
+
+            rich_activity = {"sessions": 1, "tool_calls": {"read": 5, "bash": 3}, "skills": {}}
+            long_text = "A" * 4500 + "END_MARKER"
+            outcomes = [
+                {
+                    "session": {
+                        "status": "timeout", "seconds": 900.0, "tokens": 50000, "metered_tokens": 25000,
+                        "llm_calls": 10, "answered_calls": 10, "failed_calls": 0, "stalled_seconds": 0.0,
+                        "trajectory": {"dir": "/tmp/traj1"}, "activity": rich_activity,
+                        "final_text": long_text, "upstream_error": "",
+                    },
+                    "candidates": [],
+                },
+                {
+                    "session": {
+                        "status": "finished", "seconds": 300.0, "tokens": 20000, "metered_tokens": 10000,
+                        "llm_calls": 4, "answered_calls": 4, "failed_calls": 0, "stalled_seconds": 0.0,
+                        "trajectory": {"dir": "/tmp/traj2"}, "activity": {"sessions": 1},
+                        "final_text": "proposed ok", "upstream_error": "",
+                    },
+                    "candidates": [{"name": "a", "status": "proposed"}],
+                },
+            ]
+
+            with patch("ecogym.evolution.loop.run_evolver", side_effect=lambda **_: outcomes.pop(0)), \
+                 patch.object(evo, "_gate", return_value=None):
+                out = evo._run_evolver_session(
+                    "evo:p17", 1, SimpleNamespace(digest="seed"), {"rounds": []}, Snapshot(0, {}),
+                    settings=EvolverSettings(model="deepseek-v4-pro", reasoning_effort="high", minutes=15.0),
+                )
+            self.assertEqual(out["session"]["status"], "finished")
+            with Ledger(ledger_path) as ledger:
+                retry_events = [ev.body for ev in ledger.events("evo:p17") if ev.kind == "evolver_finished"]
+            self.assertEqual(len(retry_events), 1)
+            self.assertTrue(retry_events[0].get("rerun"))
+            self.assertEqual(retry_events[0]["activity"], rich_activity)
+            self.assertEqual(len(retry_events[0]["final_text"]), 4000)
+            self.assertTrue(retry_events[0]["final_text"].endswith("END_MARKER"))
+
+
+class V14FinalDeliveryAuditTests(unittest.TestCase):
+    """Regression tests for final V14 delivery audit fixes across broker, worker, AST, relay, pareto, verify, UI."""
+
+    def test_resident_worker_lock_acquisition_respects_cancel_and_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = _ResidentWorker(Path(sys.executable), "cpu", Path(tmp))
+            worker._lock.acquire()
+            try:
+                cancel = threading.Event()
+                threading.Timer(0.15, cancel.set).start()
+                t0 = time.monotonic()
+                with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                    worker.call({"op": "ping"}, timeout=30.0, cancel=cancel)
+                self.assertLess(time.monotonic() - t0, 2.0)
+
+                t1 = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    worker.call({"op": "ping"}, timeout=1.0)
+                self.assertLess(time.monotonic() - t1, 2.5)
+            finally:
+                worker._lock.release()
+
+    def test_tabpfn_v2_and_25_default_ignore_pretraining_limits_and_allow_override(self) -> None:
+        from ecogym.episodes.models import worker_main
+
+        seen: list[dict] = []
+
+        class _FakeModelVersion:
+            V2 = "v2"
+
+        class _FakeTabPFN:
+            def __init__(
+                self,
+                *,
+                device: str = "cpu",
+                random_state: int = 0,
+                ignore_pretraining_limits: bool = False,
+            ) -> None:
+                self.device = device
+                self.random_state = random_state
+                self.ignore_pretraining_limits = ignore_pretraining_limits
+                seen.append({
+                    "device": device,
+                    "random_state": random_state,
+                    "ignore_pretraining_limits": ignore_pretraining_limits,
+                })
+
+            @classmethod
+            def create_default_for_version(cls, version, **overrides):
+                del version
+                return cls(**overrides)
+
+            def fit(self, x, y):
+                del x, y
+                return self
+
+            def predict(self, x):
+                return np.zeros(len(x), dtype=np.float32)
+
+        rng = np.random.default_rng(7)
+        x_tr = rng.normal(size=(10, 3))
+        y_tr = rng.normal(size=10)
+        fake_mod = types.SimpleNamespace(TabPFNRegressor=_FakeTabPFN)
+        fake_const = types.SimpleNamespace(ModelVersion=_FakeModelVersion)
+        with patch.dict(sys.modules, {"tabpfn": fake_mod, "tabpfn.constants": fake_const}):
+            worker_main._fit_tabular_estimator("tabpfn_v2", x_tr, y_tr, device="cpu", config={}, seed=1)
+            worker_main._fit_tabular_estimator(
+                "tabpfn_v2", x_tr, y_tr, device="cpu", config={"ignore_pretraining_limits": False}, seed=2
+            )
+            worker_main._fit_tabular_estimator("tabpfn_25", x_tr, y_tr, device="cpu", config={}, seed=3)
+
+        self.assertTrue(seen[0]["ignore_pretraining_limits"])
+        self.assertFalse(seen[1]["ignore_pretraining_limits"])
+        self.assertTrue(seen[2]["ignore_pretraining_limits"])
+
+    def test_unified_tsfm_kill_switch_ast_handles_else_nested_avg_and_post_increment(self) -> None:
+        safe_else = """
+import time
+import ecogym_models
+
+class Predictor:
+    def __init__(self, spec):
+        self.spec = spec
+        self._calls = 0
+        self._use_tsfm = True
+        self._post = 0.0
+
+    def forecast(self, history):
+        t0 = time.monotonic()
+        res = ecogym_models.forecast_tsfm("chronos3_cov", history, self.spec, use_raw_history=True)
+        dt = time.monotonic() - t0
+        self._calls += 1
+        if self._calls == 1:
+            self._warmed = True
+        else:
+            self._post += dt
+            if dt > 2.0:
+                self._use_tsfm = False
+        return res
+"""
+        safe_nested = """
+import time
+import ecogym_models
+
+class Predictor:
+    def __init__(self, spec):
+        self.spec = spec
+        self._calls = 0
+        self._use_tsfm = True
+
+    def forecast(self, history):
+        t0 = time.monotonic()
+        res = ecogym_models.forecast_tsfm("chronos3_cov", history, self.spec, use_raw_history=True)
+        dt = time.monotonic() - t0
+        self._calls += 1
+        if self._calls >= 2:
+            if dt > 2.0:
+                self._use_tsfm = False
+        return res
+"""
+        bad_avg_var = """
+import time
+import ecogym_models
+
+class Predictor:
+    def __init__(self, spec):
+        self.spec = spec
+        self._calls = 0
+        self._total = 0.0
+        self._use_tsfm = True
+
+    def forecast(self, history):
+        t0 = time.monotonic()
+        res = ecogym_models.forecast_tsfm("chronos3_cov", history, self.spec, use_raw_history=True)
+        self._total += time.monotonic() - t0
+        self._calls += 1
+        avg = self._total / self._calls
+        if avg > 2.5:
+            self._use_tsfm = False
+        return res
+"""
+        bad_post_inc_ge1 = """
+import time
+import ecogym_models
+
+class Predictor:
+    def __init__(self, spec):
+        self.spec = spec
+        self._calls = 0
+        self._use_tsfm = True
+
+    def forecast(self, history):
+        t0 = time.monotonic()
+        res = ecogym_models.forecast_tsfm("chronos3_cov", history, self.spec, use_raw_history=True)
+        dt = time.monotonic() - t0
+        self._calls += 1
+        if self._calls >= 1 and dt > 2.5:
+            self._use_tsfm = False
+        return res
+"""
+        self.assertIsNone(detect_tsfm_latency_kill_switch(safe_else))
+        self.assertIsNone(detect_tsfm_latency_kill_switch(safe_nested))
+        self.assertEqual(find_tsfm_latency_kill_switch_fn(bad_avg_var), "forecast")
+        self.assertEqual(find_tsfm_latency_kill_switch_fn(bad_post_inc_ge1), "forecast")
+
+        rep = {"t0": {"status": "ok", "score": 0.2, "coverage": 1.0, "seconds": 1.0, "cells": []}}
+        ref = {"t0": {"status": "ok", "score": 0.1}}
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, src, expect_warn in (
+                ("safe_else", safe_else, False),
+                ("safe_nested", safe_nested, False),
+                ("bad_avg_var", bad_avg_var, True),
+                ("bad_post_inc_ge1", bad_post_inc_ge1, True),
+            ):
+                td = Path(tmp) / name
+                td.mkdir()
+                (td / "predictor.py").write_text(src, encoding="utf-8")
+                warns = template_warnings(rep, ref, main="t0", template_dir=td, mode_b=True)
+                has_ks = any("TSFM 预热熔断" in w for w in warns)
+                self.assertEqual(has_ks, expect_warn, f"{name}: warns={warns}")
+
+    def test_judge_template_stage_propagates_total_seconds_cap_to_model_context_warmup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench = synthetic_bench()
+            tpl = root / "tpl"
+            tpl.mkdir()
+            (tpl / "predictor.py").write_text("class Predictor:\n    pass\n", encoding="utf-8")
+            mctx = ModelToolsContext(
+                config=ModelToolsConfig(model_tools_enabled=True),
+                allowed_models=("chronos3_cov",),
+                tool_call_seconds=300.0,
+                warmup_call_seconds=600.0,
+            )
+            tools = EvolverTools.__new__(EvolverTools)
+            tools.limits = Limits(fit_seconds=600.0, forecast_seconds=180.0, total_seconds=900.0)
+            tools.runtime = SimpleNamespace()
+            tools.workers = 1
+            tools.cancel = None
+            tools._judge_cancel = None
+            tools._lock = threading.Lock()
+            tools._shared_judged = {}
+            tools._shared_evals = {}
+            tools._partial_evals = {}
+            tools._local_evals = {}
+            tools.model_context = mctx
+            tools.benches = [bench]
+            tools.smoke = bench
+            tools.others = []
+
+            captured: list[tuple[Limits, ModelToolsContext]] = []
+
+            def fake_judge(_bench, _program, _stage, _runtime, *, limits, cancel=None, model_context=None):
+                del cancel
+                captured.append((limits, model_context))
+                return (
+                    {"status": "ok", "score": 0.1, "coverage": 1.0, "seconds": 1.0, "errors": [], "stderr": "",
+                     "cells": []},
+                    None,
+                )
+
+            with patch("ecogym.evolution.evolver.judge_program", side_effect=fake_judge):
+                tools._judge_template_stage(
+                    tpl,
+                    root / "out",
+                    stage="calibration_uq",
+                    benches=[bench],
+                    cache={},
+                    prefix="p",
+                    total_seconds_cap=240.0,
+                )
+
+            self.assertEqual(len(captured), 1)
+            lim_got, ctx_got = captured[0]
+            self.assertEqual(lim_got.total_seconds, 240.0)
+            self.assertEqual(ctx_got.tool_call_seconds, 240.0)
+            self.assertEqual(ctx_got.warmup_call_seconds, 240.0)
+            # Parent context must remain untouched
+            self.assertEqual(mctx.tool_call_seconds, 300.0)
+            self.assertEqual(mctx.warmup_call_seconds, 600.0)
+
+    def test_select_finalists_blocks_partial_coverage_crash_candidate(self) -> None:
+        stages = [
+            {
+                "stage": 1,
+                "tasks": ["t0", "t1", "t2", "t3"],
+                "candidates": [
+                    {"name": "r1_partial", "label": "g1r1a", "digest": "d_partial", "behavior": "b_partial"},
+                    {"name": "r1_solid", "label": "g1r1b", "digest": "d_solid", "behavior": "b_solid"},
+                ],
+                "ranking": [
+                    {
+                        "name": "r1_partial", "label": "g1r1a", "digest": "d_partial",
+                        "beats_incumbent": False, "paired": 1, "better": 1, "total_tasks": 4,
+                        "mean_delta": 0.080, "win_rate": 1.0,
+                        "task_deltas": [{"task": "t0", "incumbent": 0.10, "candidate": 0.18, "delta": 0.080}],
+                    },
+                    {
+                        "name": "r1_solid", "label": "g1r1b", "digest": "d_solid",
+                        "beats_incumbent": True, "paired": 4, "better": 4, "total_tasks": 4,
+                        "mean_delta": 0.015, "win_rate": 1.0,
+                        "task_deltas": [
+                            {"task": f"t{i}", "incumbent": 0.10, "candidate": 0.115, "delta": 0.015}
+                            for i in range(4)
+                        ],
+                    },
+                ],
+            }
+        ]
+        chosen = select_finalists(stages, limit=2)
+        self.assertEqual([c["digest"] for c in chosen], ["d_solid"])
+
+    def test_pareto_telemetry_unwraps_smoke_tasks_and_folds_scalar_casts(self) -> None:
+        smoke_nested = {
+            "seconds": 5.0,
+            "tasks": {
+                "t0": {"status": "ok", "score": 0.2, "model_tool_seconds": 0.0,
+                       "model_cache_hits": 0, "model_cache_misses": 0},
+                "t1": {"status": "ok", "score": 0.3, "model_tool_seconds": 0.0,
+                       "model_cache_hits": 0, "model_cache_misses": 0},
+            },
+        }
+        filtered = filter_families_by_runtime_telemetry(
+            {"linear_ridge", "tsfm_foundation", "tabfm_foundation", "standalone_artifact"},
+            smoke_nested,
+        )
+        self.assertEqual(filtered, frozenset({"linear_ridge"}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            (td / "predictor.py").write_text(
+                'CONFIG = {"use_trees": False, "tree_weight": 0.0, "tsfm_model": ""}\n'
+                "class Predictor:\n"
+                "    def fit(self, history):\n"
+                '        if bool(CONFIG["use_trees"]) or float(CONFIG["tree_weight"]) > 0.0:\n'
+                "            import lightgbm\n"
+                "            self.m = lightgbm.LGBMRegressor()\n"
+                '        if len(str(CONFIG["tsfm_model"])) > 0:\n'
+                "            import ecogym_models\n"
+                '            ecogym_models.forecast_tsfm("chronos3_cov", history, {})\n'
+                "    def forecast(self, history):\n"
+                "        import numpy as np\n"
+                "        return np.linalg.solve([[1.0]], [1.0])\n",
+                encoding="utf-8",
+            )
+            fams = extract_model_families(td, require_used=True)
+            self.assertEqual(fams, frozenset({"linear_ridge"}))
+
+    def test_verify_holdout_and_episode_cli_preserve_reasoning_effort(self) -> None:
+        parser = build_parser()
+        ep_args = parser.parse_args(["episode", "run", "demo.task", "--reasoning-effort", "low"])
+        self.assertEqual(ep_args.reasoning_effort, "low")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(["episode", "run", "demo.task", "--reasoning-effort", "medium"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "ledger.sqlite3"
+            bench = synthetic_bench()
+            cfg = EvolveConfig(suite="synthetic", repeats=1, retries=0, concurrency=1, episode_reasoning_effort="low")
+            with Ledger(ledger_path) as ledger:
+                ledger.append("evo:vh1", "evolve_started", {
+                    "label": "vh",
+                    "config": cfg.to_dict(),
+                    "suite": {"id": "synthetic", "train": [bench.task.id], "holdout": [bench.task.id], "digest": "sd"},
+                    "seed": {"digest": "seed1234", "name": "seed"},
+                })
+                ledger.append("evo:vh1", "evolve_finished", {
+                    "seed": "seed1234", "final": "final5678", "adoptions": 1, "episodes": 1, "tokens": 0,
+                })
+            suite = SimpleNamespace(
+                id="synthetic",
+                digest="sd",
+                train=[bench.task.id],
+                holdout=[bench.task.id],
+                gates=SuiteGates(test="t", confidence=0.95),
+                tasks=lambda kind: [bench.task],
+            )
+            seen_efforts: list[str | None] = []
+
+            def fake_run(ep_cfg, *_args, **_kwargs):
+                seen_efforts.append(ep_cfg.reasoning_effort)
+                return {
+                    "episode": f"ep:vh:{len(seen_efforts)}",
+                    "status": "finished",
+                    "score": 0.15,
+                    "predictions": None,
+                    "scored": {"interval": [0.1, 0.2], "status": "ok"},
+                }
+
+            with patch.dict(os.environ, {"ECOGYM_HOME": tmp}), \
+                 patch("ecogym.evolution.verify.suite_spec", return_value=suite), \
+                 patch("ecogym.evolution.verify.task_spec", return_value=bench.task), \
+                 patch("ecogym.evolution.verify.Bench.open", return_value=bench), \
+                 patch("ecogym.evolution.verify._audit_version_artifacts", return_value=[]), \
+                 patch("ecogym.evolution.verify.run_episode", side_effect=fake_run), \
+                 patch("ecogym.evolution.verify._compare", return_value={"delta": 0.0, "reason": "ok"}):
+                verify_holdout(ledger_path, "evo:vh1")
+            self.assertEqual(seen_efforts, ["low", "low"])
+
+    def test_client_js_fallback_includes_tabpfn_v2(self) -> None:
+        client_js = Path(__file__).resolve().parents[2] / "src" / "ecogym" / "web" / "plugin" / "lib" / "client.js"
+        text = client_js.read_text(encoding="utf-8")
+        self.assertIn('id: "tabpfn_v2"', text)
+
+    def test_colab_v14_notebook_contracts_ast_and_tarball_sha(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        nb_path = repo_root / "colab" / "EcologyRSI_Colab_V14_Final_L4.ipynb"
+        if not nb_path.is_file():
+            self.skipTest("Colab V14 notebook absent")
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        cells = nb["cells"]
+        self.assertGreaterEqual(len(cells), 5)
+        for idx, cell in enumerate(cells):
+            if cell["cell_type"] == "code":
+                ast.parse("".join(cell["source"]), filename=f"colab_cell_{idx}.py")
+
+        c2 = "".join(cells[2]["source"])
+        c3 = "".join(cells[3]["source"])
+        c4 = "".join(cells[4]["source"])
+        # Cell 2 uses valid probe_capabilities(device='auto', refresh=True)
+        self.assertIn("probe_capabilities(device='auto', refresh=True)", c2)
+        self.assertNotIn("probe_capabilities(device='auto', force=True)", c2)
+        # Cell 3 uses word-boundary 429 check and clears stale URLs on tunnel failure
+        self.assertNotIn('"429" in txt', c3)
+        self.assertIn("Too Many Requests", c3)
+        self.assertIn('globals()["_CURRENT_WEB_URL"] = ""', c3)
+        # Cell 4 force-resumes non-active "running" runs across Colab VM hostname changes & tracks active/verifying
+        self.assertIn('latest.get("stale")', c4)
+        self.assertIn('latest_status == "running"', c4)
+        self.assertIn('"stopped"', c4)
+        self.assertIn('if item.get("active") or item.get("verifying"):', c4)
+        self.assertNotIn('not item.get("stale")', c4)
+        self.assertIn("rounds_finished", c4)
+
+        tar_path = repo_root / "dist" / "ecogym-src-v14-final.tar.gz"
+        if tar_path.is_file():
+            m = re.search(r'EXPECTED_SRC_SHA\s*=\s*"([0-9a-f]{64})"', c2)
+            self.assertIsNotNone(m, "EXPECTED_SRC_SHA missing in Cell 2")
+            assert m is not None
+            actual_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+            self.assertEqual(m.group(1), actual_sha)
+
+    def test_broker_warmup_circuit_breaker_respects_timeout_scale_and_lock_waits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = ModelBroker(
+                device="cpu",
+                cache=ModelCache(Path(tmp) / "cache"),
+                artifacts=ArtifactStore(Path(tmp) / "arts"),
+            )
+            try:
+                spec = {"targets": ["y"], "horizons": [1]}
+                common = {
+                    "stage": "calibration_uq",
+                    "columns": ["y"],
+                    "fit_time": np.arange(10),
+                    "fit_values": np.ones((10, 1)),
+                    "stage_time": np.arange(10, 12),
+                    "stage_values": np.ones((2, 1)),
+                    "step": "1h",
+                    "spec": spec,
+                }
+                mode = {"kind": "lock_timeout"}
+
+                def fake_wcall(_op, _meta, _in_arrays=None, **kw):
+                    if mode["kind"] == "lock_timeout":
+                        raise TimeoutError(
+                            "model worker op 'forecast_tsfm' timed out waiting for worker lock after 2.0s"
+                        )
+                    if float(kw.get("timeout", 600.0)) <= 240.0:
+                        raise TimeoutError("model worker op 'forecast_tsfm' timed out after 240.0s")
+                    return {"guard": {}}, {"forecasts": np.ones((2, 1, 1))}
+
+                broker._worker_call_with_arrays = fake_wcall  # type: ignore[method-assign]
+
+                # 1. Lock-wait timeout MUST NOT poison circuit breaker even for the same timeout.
+                with self.assertRaises(TimeoutError):
+                    broker.warmup_stage_tsfm("chronos3_univar", timeout=240.0, **common)
+                self.assertEqual(broker._warmup_failures, {})
+
+                # 2. Short-cap probe timeout trips circuit breaker ONLY for <=240s, never 600s.
+                mode["kind"] = "cap_timeout"
+                with self.assertRaises(TimeoutError):
+                    broker.warmup_stage_tsfm("chronos3_univar", timeout=240.0, **common)
+                with self.assertRaises(RuntimeError) as ctx:
+                    broker.warmup_stage_tsfm("chronos3_univar", timeout=200.0, **common)
+                self.assertIn("circuit breaker", str(ctx.exception))
+
+                # Full 600s warmup bypasses shorter 240s probe failure and clears failure record on success.
+                res = broker.warmup_stage_tsfm("chronos3_univar", timeout=600.0, **common)
+                self.assertFalse(res["cache_hit"])
+                self.assertEqual(res["forecasts"].shape, (2, 1, 1))
+                self.assertEqual(broker._warmup_failures, {})
+
+                # 3. _warmup_key_lock honors deadline instead of blocking indefinitely.
+                held = threading.Event()
+                release = threading.Event()
+
+                def holder() -> None:
+                    with broker._warmup_key_lock(("root", "key_wait")):
+                        held.set()
+                        release.wait(timeout=5.0)
+
+                t = threading.Thread(target=holder, daemon=True)
+                t.start()
+                self.assertTrue(held.wait(timeout=2.0))
+                t0 = time.monotonic()
+                try:
+                    with (
+                        self.assertRaises(TimeoutError),
+                        broker._warmup_key_lock(("root", "key_wait"), deadline=time.monotonic() + 0.35),
+                    ):
+                        pass
+                    self.assertLess(time.monotonic() - t0, 2.0)
+                finally:
+                    release.set()
+                    t.join(timeout=2.0)
+            finally:
+                broker.close()
+
+    def test_evolver_disables_discovery_when_web_search_disabled_even_for_deepseek(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            ledger_path = td / "ledger.sqlite3"
+            Ledger(ledger_path).close()
+            bench = synthetic_bench()
+            suite = SimpleNamespace(
+                id="synthetic",
+                digest="sd",
+                train=[bench.task.id],
+                holdout=[],
+                gates=SuiteGates(test="t", confidence=0.95),
+                tasks=lambda _kind: [bench.task],
+            )
+            discover_called = {"n": 0}
+
+            def fake_discover(*_a, **_kw):
+                discover_called["n"] += 1
+                raise AssertionError("_discover_methods must not run when ECOGYM_DISABLE_WEB_SEARCH=1")
+
+            fake_session = SimpleNamespace(
+                status="finished", seconds=1.0, tokens=10, metered_tokens=10,
+                llm_calls=1, answered_calls=1, failed_calls=0, refused_calls=0,
+                final_text="done", trajectory={"dir": str(td / "traj")}, activity={},
+                upstream_error="", continuations=0, asleep_seconds=0.0, stalled_seconds=0.0,
+                queued_seconds=0.0, lost_seconds=0.0, extended_seconds=0.0, unsettled=0,
+                degenerate_aborts=0, token_budget_refused=False, tool_loop_aborted=False,
+                exit_code=0, killed=False, to_dict=lambda: {"status": "finished", "activity": {}},
+            )
+            fake_runtime = SimpleNamespace(
+                python=Path(sys.executable), python_roots=(), dsh=Path("/bin/true"),
+                node_root=Path("/usr"), model_python=None, model_python_roots=(),
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "ECOGYM_HOME": str(td / "home"),
+                    "ECOGYM_SCRATCH": str(td / "scratch"),
+                    "ECOGYM_DISABLE_WEB_SEARCH": "1",
+                    "DEEPSEEK_API_KEY": "sk-test-12345678901234567890",
+                },
+            ), patch("ecogym.evolution.evolver.discover_runtime", return_value=fake_runtime), \
+                 patch("ecogym.evolution.evolver._warm_incumbent_evals", return_value=({}, {}, False)), \
+                 patch("ecogym.evolution.evolver.build_data_atlas", return_value=SimpleNamespace(
+                     discovery_bullets=(), markdown="", summary_lines=(),
+                 )), \
+                 patch("ecogym.evolution.evolver._discover_methods", side_effect=fake_discover), \
+                 patch("ecogym.evolution.evolver.run_agent", return_value=fake_session):
+                incumbent = resolve("seed")
+                view = {
+                    "run_id": "evo:ds1",
+                    "config": {"method_research": "autonomous", "use_prior_runs": False},
+                    "suite": {"id": "synthetic", "train": [bench.task.id]},
+                    "seed": {"digest": incumbent.digest, "name": "seed"},
+                    "incumbent": incumbent.digest,
+                    "rounds": [],
+                    "adoptions": [],
+                    "screens": [],
+                    "notes": [],
+                }
+                out = run_evolver(
+                    run_id="evo:ds1",
+                    generation=1,
+                    incumbent=incumbent,  # type: ignore[arg-type]
+                    suite=suite,  # type: ignore[arg-type]
+                    tasks=[bench.task],
+                    benches={bench.task.id: bench},
+                    view=view,
+                    ledger_path=ledger_path,
+                    settings=EvolverSettings(model="deepseek-chat", minutes=10.0, tokens=100_000, candidates=1),
+                    repeats=1,
+                    episode_minutes=10.0,
+                    episode_tokens=100_000,
+                    model="deepseek-chat",
+                    limits=Limits(),
+                    method_research="autonomous",
+                )
+            self.assertEqual(discover_called["n"], 0)
+            mr = out.get("method_research") or {}
+            self.assertFalse(mr.get("web_search"))
+            self.assertEqual((mr.get("discovery") or {}).get("status"), "search_unavailable")
+
+    def test_tsfm_guard_handles_zero_indexed_step1_and_cross_module_helpers(self) -> None:
+        safe_early_ret = (
+            "import time, ecogym_models\n"
+            "class Predictor:\n"
+            "    def forecast(self, history):\n"
+            "        t0 = time.monotonic()\n"
+            '        res = ecogym_models.forecast_tsfm("chronos3_cov", history, self.spec)\n'
+            "        dt = time.monotonic() - t0\n"
+            "        if self._tsfm_calls == 0:\n"
+            "            self._tsfm_calls += 1\n"
+            "            return res\n"
+            "        if dt > 5.0:\n"
+            "            self._use_tsfm = False\n"
+            "        return res\n"
+        )
+        safe_elif = (
+            "import time, ecogym_models\n"
+            "class Predictor:\n"
+            "    def forecast(self, history):\n"
+            "        t0 = time.monotonic()\n"
+            '        res = ecogym_models.forecast_tsfm("chronos3_cov", history, self.spec)\n'
+            "        dt = time.monotonic() - t0\n"
+            "        if self._tsfm_calls == 0:\n"
+            "            self._tsfm_calls += 1\n"
+            "        elif dt > 5.0:\n"
+            "            self._use_tsfm = False\n"
+            "        return res\n"
+        )
+        self.assertIsNone(find_tsfm_latency_kill_switch_fn(safe_early_ret))
+        self.assertIsNone(find_tsfm_latency_kill_switch_fn(safe_elif))
+
+        cross_files = {
+            "ecotk/tsfm.py": (
+                "import ecogym_models\n"
+                "def query_tsfm(history, spec):\n"
+                '    return ecogym_models.forecast_tsfm("chronos3_cov", history, spec)\n'
+            ),
+            "predictor.py": (
+                "import time\n"
+                "from ecotk.tsfm import query_tsfm\n"
+                "class Predictor:\n"
+                "    def forecast(self, history):\n"
+                "        t0 = time.monotonic()\n"
+                "        res = query_tsfm(history, self.spec)\n"
+                "        dt = time.monotonic() - t0\n"
+                "        self._tot += dt\n"
+                "        self._calls += 1\n"
+                "        if self._tot / self._calls > 2.5:\n"
+                "            self._use_tsfm = False\n"
+                "        return res\n"
+            ),
+        }
+        self.assertEqual(find_tsfm_latency_kill_switch_in_files(cross_files), [("predictor.py", "forecast")])
+        audit_warns = builtin_submission_audit({"status": "ok", "cells": {}}, {}, files=cross_files)
+        self.assertTrue(any("自杀式延迟熔断" in w for w in audit_warns))
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            (td / "ecotk").mkdir()
+            (td / "ecotk" / "tsfm.py").write_text(cross_files["ecotk/tsfm.py"], encoding="utf-8")
+            (td / "predictor.py").write_text(cross_files["predictor.py"], encoding="utf-8")
+            tpl_warns = template_warnings(
+                {"t0": {"status": "ok", "coverage": 1.0, "score": 0.2, "seconds": 1.0,
+                        "cells": [{"cell": "c0", "skill": 0.2}]}},
+                {"t0": {"status": "ok", "coverage": 1.0, "score": 0.1, "seconds": 1.0}},
+                main="t0",
+                template_dir=td,
+                mode_b=True,
+            )
+            self.assertTrue(any("TSFM 预热熔断反模式" in w for w in tpl_warns))
+
+    def test_experience_zero_telemetry_unwraps_nested_tasks_and_pareto_folds_not_boolop(self) -> None:
+        nested_with_status = {
+            "status": "ok",
+            "tasks": {
+                "t0": {"status": "ok", "model_tool_seconds": 0.0, "model_cache_hits": 0, "model_cache_misses": 0},
+            },
+        }
+        self.assertTrue(_has_zero_model_tool_telemetry(nested_with_status))
+        self.assertEqual(
+            filter_families_by_runtime_telemetry({"linear_ridge", "tsfm_foundation"}, nested_with_status),
+            frozenset({"linear_ridge"}),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            (td / "predictor.py").write_text(
+                'CONFIG = {"use_trees": False}\n'
+                "class Predictor:\n"
+                "    def fit(self, history):\n"
+                '        if not (len(history) > 10 and CONFIG["use_trees"]):\n'
+                "            return None\n"
+                "        import lightgbm\n"
+                "        self.m = lightgbm.LGBMRegressor()\n"
+                "    def forecast(self, history):\n"
+                "        import numpy as np\n"
+                "        return np.linalg.solve([[1.0]], [1.0])\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(extract_model_families(td, require_used=True), frozenset({"linear_ridge"}))
+
+    def test_select_finalists_overlapping_stages_without_explicit_stage_tasks(self) -> None:
+        # Overlapping stages without explicit stage_rec["tasks"] must not double-count total_tasks.
+        stages_overlap = [
+            {
+                "stage": 1,
+                "candidates": [{"name": "a", "label": "g1r1a", "digest": "da", "behavior": "ba"}],
+                "ranking": [{
+                    "name": "a", "beats_incumbent": True, "paired": 4, "better": 4, "total_tasks": 4,
+                    "mean_delta": 0.02,
+                    "task_deltas": [{"task": f"t{i}", "incumbent": 0.1, "delta": 0.02} for i in range(4)],
+                }],
+            },
+            {
+                "stage": 2,
+                "candidates": [{"name": "a2", "label": "g1r1a", "digest": "da", "behavior": "ba",
+                                "carried_leader": True}],
+                "ranking": [{
+                    "name": "a2", "beats_incumbent": True, "paired": 4, "better": 4, "total_tasks": 4,
+                    "mean_delta": 0.02,
+                    "task_deltas": [{"task": f"t{i}", "incumbent": 0.1, "delta": 0.02} for i in range(4)],
+                }],
+            },
+        ]
+        chosen = select_finalists(stages_overlap, limit=2)
+        self.assertEqual([c["digest"] for c in chosen], ["da"])
+
+        # Partial 1/4 crash candidate without explicit stage_rec["tasks"] is STILL rejected.
+        stages_partial = [{
+            "stage": 1,
+            "candidates": [{"name": "p", "label": "g1r1p", "digest": "dp", "behavior": "bp"}],
+            "ranking": [{
+                "name": "p", "beats_incumbent": False, "paired": 1, "better": 1, "total_tasks": 4,
+                "mean_delta": 0.08,
+                "task_deltas": [{"task": "t0", "incumbent": 0.1, "delta": 0.08}],
+            }],
+        }]
+        self.assertEqual(select_finalists(stages_partial, limit=2), [])
+
+    def test_tabpfn_25_cpu_fallback_updates_backend_and_reuses_cpu_for_remaining_columns(self) -> None:
+        from ecogym.episodes.models import worker_main
+
+        seen_devices: list[str] = []
+
+        class FakeTabPFNRegressor:
+            def __init__(self, device="auto", random_state=0, ignore_pretraining_limits=False):
+                self.device = device
+                self.random_state = random_state
+                self.ignore_pretraining_limits = ignore_pretraining_limits
+                seen_devices.append(device)
+
+            def fit(self, X, y):
+                del X, y
+                if self.device == "cuda":
+                    raise RuntimeError("CUDA OOM")
+                return self
+
+            def predict(self, X):
+                return np.zeros(X.shape[0], dtype=np.float32)
+
+        fake_mod = types.ModuleType("tabpfn")
+        fake_mod.TabPFNRegressor = FakeTabPFNRegressor  # type: ignore[attr-defined]
+
+        x = np.ones((12, 3), dtype=np.float64)
+        y = np.ones((12, 2), dtype=np.float64)
+        with patch.dict(sys.modules, {"tabpfn": fake_mod}):
+            entry = worker_main._fit_tabular_estimator("tabpfn_25", x, y, device="cuda", config={}, seed=0)
+        self.assertEqual(entry["backend"], "tabpfn:cpu")
+        # Col 0 fails on cuda -> falls back to cpu; col 1 goes straight to cpu without failing on cuda again.
+        self.assertEqual(seen_devices, ["cuda", "cpu", "cpu"])
+
+
+class V14LiveAuditFollowupFixesTests(unittest.TestCase):
+    """Regression tests for fixes derived from the V9-V14 day-by-day & live V14 audit."""
+
+    def test_tabpfn_v2_default_kv_cache_and_graceful_fallback(self) -> None:
+        from ecogym.episodes.models import worker_main
+
+        attempts: list[tuple[str, str | None]] = []
+
+        class _MV:
+            V2 = "v2"
+
+        class _FakeTabPFN:
+            def __init__(self, device="cpu", random_state=0, ignore_pretraining_limits=False, fit_mode=None):
+                self.device = device
+                self.fit_mode = fit_mode
+                self.ignore_pretraining_limits = ignore_pretraining_limits
+                attempts.append((device, fit_mode))
+
+            @classmethod
+            def create_default_for_version(cls, version, **kwargs):
+                assert version == "v2"
+                return cls(**kwargs)
+
+            def fit(self, X, y):
+                del X, y
+                if self.device == "cuda" and self.fit_mode == "fit_with_cache":
+                    raise RuntimeError("KV cache OOM")
+                return self
+
+            def predict(self, X):
+                return np.zeros(X.shape[0], dtype=np.float32)
+
+        fake_mod = types.ModuleType("tabpfn")
+        fake_mod.TabPFNRegressor = _FakeTabPFN  # type: ignore[attr-defined]
+        fake_const = types.ModuleType("tabpfn.constants")
+        fake_const.ModelVersion = _MV  # type: ignore[attr-defined]
+
+        x = np.ones((16, 4), dtype=np.float64)
+        y = np.ones((16, 2), dtype=np.float64)
+        # 1) When fit_with_cache succeeds (on CPU here), kv_cache=True is reported.
+        with patch.dict(sys.modules, {"tabpfn": fake_mod, "tabpfn.constants": fake_const}):
+            entry_ok = worker_main._fit_tabular_estimator("tabpfn_v2", x, y, device="cpu", config={}, seed=0)
+        self.assertEqual(entry_ok["backend"], "tabpfn_v2:cpu")
+        self.assertTrue(entry_ok["kv_cache"])
+        self.assertEqual(attempts, [("cpu", "fit_with_cache"), ("cpu", "fit_with_cache")])
+
+        # 2) When fit_with_cache OOMs on cuda, falls back to default fit_mode on cuda (NOT cpu),
+        # and remaining columns skip repeating the failed fit_with_cache attempt.
+        attempts.clear()
+        with patch.dict(sys.modules, {"tabpfn": fake_mod, "tabpfn.constants": fake_const}):
+            entry_fb = worker_main._fit_tabular_estimator("tabpfn_v2", x, y, device="cuda", config={}, seed=0)
+        self.assertEqual(entry_fb["backend"], "tabpfn_v2:cuda")
+        self.assertFalse(entry_fb["kv_cache"])
+        self.assertEqual(attempts, [("cuda", "fit_with_cache"), ("cuda", None), ("cuda", None)])
+
+        # 3) Explicit caller fit_mode override is respected.
+        attempts.clear()
+        with patch.dict(sys.modules, {"tabpfn": fake_mod, "tabpfn.constants": fake_const}):
+            entry_ov = worker_main._fit_tabular_estimator(
+                "tabpfn_v2", x, y[:, :1], device="cuda", config={"fit_mode": "low_memory"}, seed=0
+            )
+        self.assertEqual(attempts, [("cuda", "low_memory")])
+        self.assertFalse(entry_ov["kv_cache"])
+
+    def test_judge_shim_request_inline_arrays_zero_disk_and_nan_safe(self) -> None:
+        import importlib.util
+
+        from ecogym.episodes.models.broker import _decode_inline_arrays
+        from ecogym.episodes.models.client_shim import JUDGE_IPC_DIR_ENV, JUDGE_RPC_ENV, install_judge_shim
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shim_path = install_judge_shim(root)
+            ipc_dir = root / "fresh_ipc"
+            seen_payloads: list[dict] = []
+
+            class _FakeRpc(types.ModuleType):
+                def call(self, method, payload):
+                    seen_payloads.append({"method": method, "payload": payload})
+                    # Validate strict RFC JSON serialization (allow_nan=False) as predictor_runner.py does
+                    wire = json.dumps(payload, allow_nan=False).encode("utf-8")
+                    assert len(wire) < 2048
+                    if "arrays_inline" in payload:
+                        decoded = _decode_inline_arrays(payload["arrays_inline"])
+                        x_arr = decoded["X_test"]
+                        assert np.isnan(x_arr[0, 1]) and x_arr[0, 0] == 1.5
+                        return {
+                            "ok": True,
+                            "result": {
+                                "predictions_inline": [0.25],
+                                "shape": [1],
+                                "dtype": "float64",
+                            },
+                        }
+                    # Fallback .npz path for ±inf
+                    assert "ipc_file" in payload
+                    return {
+                        "ok": True,
+                        "result": {"predictions_inline": [0.5], "shape": [1], "dtype": "float64"},
+                    }
+
+            spec = importlib.util.spec_from_file_location("_test_inline_req_shim", shim_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            fake_rpc = _FakeRpc("_ecogym_judge_rpc")
+            env = {JUDGE_RPC_ENV: "1", JUDGE_IPC_DIR_ENV: str(ipc_dir)}
+            with patch.dict(sys.modules, {"_ecogym_judge_rpc": fake_rpc}), patch.dict(os.environ, env, clear=False):
+                out_nan = mod.predict_tabular("h1", np.array([[1.5, np.nan, -2.0]], dtype=np.float64))
+                self.assertEqual(out_nan.tolist(), [0.25])
+                self.assertIn("arrays_inline", seen_payloads[0]["payload"])
+                self.assertNotIn("ipc_file", seen_payloads[0]["payload"])
+                # Zero disk I/O: ipc_dir was not even created for inline request + inline response!
+                self.assertFalse(ipc_dir.exists())
+
+                # ±inf falls back cleanly to .npz ipc_file
+                out_inf = mod.predict_tabular("h1", np.array([[1.5, np.inf, -2.0]], dtype=np.float64))
+                self.assertEqual(out_inf.tolist(), [0.5])
+                self.assertIn("ipc_file", seen_payloads[1]["payload"])
+
+            # Broker rejects forbidden object dtype in arrays_inline
+            with self.assertRaises(ValueError):
+                _decode_inline_arrays({"X_test": {"data": ["a"], "shape": [1], "dtype": "object"}})
+
+    def test_unbatched_tabular_predict_ast_guardrail(self) -> None:
+        from ecogym.episodes.tools import builtin_submission_audit, find_unbatched_tabular_predict_in_files
+        from ecogym.evolution.evolver import _template_ast_guardrail_warnings
+
+        bad_wrapped = (
+            "import numpy as np\n"
+            "import ecogym_models\n"
+            "class _Wrap:\n"
+            "    def predict(self, X):\n"
+            "        return ecogym_models.predict_tabular(self.h, X)\n"
+            "class Predictor:\n"
+            "    def _blend(self, ms, X):\n"
+            "        return [m.predict(X) for m in ms]\n"
+            "    def forecast(self, history):\n"
+            "        out = {}\n"
+            "        for t in self.targets:\n"
+            "            for h in self.horizons:\n"
+            "                x = np.zeros((1, 4)).reshape(1, -1)\n"
+            "                self._blend(self.ms[h], x)\n"
+            "        return out\n"
+        )
+        good_batched = (
+            "import numpy as np\n"
+            "import ecogym_models\n"
+            "class Predictor:\n"
+            "    def forecast(self, history):\n"
+            "        rows = []\n"
+            "        for t in self.targets:\n"
+            "            for h in self.horizons:\n"
+            "                rows.append([0.0, 1.0])\n"
+            "        preds = ecogym_models.predict_tabular(self.handle, np.asarray(rows))\n"
+            "        return {'t0': preds.tolist()}\n"
+        )
+        self.assertEqual(
+            find_unbatched_tabular_predict_in_files({"predictor.py": bad_wrapped}),
+            [("predictor.py", "forecast")],
+        )
+        self.assertEqual(find_unbatched_tabular_predict_in_files({"predictor.py": good_batched}), [])
+
+        audit_warns = builtin_submission_audit({"status": "ok", "cells": {}}, {}, files={"predictor.py": bad_wrapped})
+        self.assertTrue(any("未批量单行" in w for w in audit_warns))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tpl = Path(tmp)
+            (tpl / "predictor.py").write_text(bad_wrapped, encoding="utf-8")
+            ev_warns = _template_ast_guardrail_warnings(tpl)
+            self.assertTrue(any("predict_tabular_batch" in w for w in ev_warns))
+
+    def test_tool_loop_breaker_distinct_multiline_python_scripts_not_aborted(self) -> None:
+        from ecogym.episodes.gateway import _ToolLoopBreaker
+
+        def _bash(cmd: str) -> dict:
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {"name": "bash", "arguments": json.dumps({"command": cmd})},
+                        }
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+
+        header = (
+            "python3 - <<'PY'\n"
+            "import json, math, pathlib\n"
+            "import numpy as np\n"
+            "import pandas as pd\n"
+            "from sklearn.linear_model import Ridge\n"
+            "df = pd.read_parquet('data/visible.parquet')\n"
+        )
+        self.assertGreater(len(header), 160)
+        breaker = _ToolLoopBreaker(repeat_threshold=10, noop_threshold=6)
+        # 15 distinct Python EDA/ablation heredocs sharing an identical >160-char header must NOT trip.
+        for idx in range(15):
+            script = f"{header}print('exp_{idx}', float(df.iloc[:, {idx % 3}].mean() + {idx * 0.1}))\nPY"
+            self.assertIsNone(breaker.observe(_bash(script)))
+
+        # Repeating the exact same long script 10 times STILL trips Rule 1.
+        same_script = f"{header}print('stuck')\nPY"
+        hit = None
+        for _ in range(10):
+            hit = breaker.observe(_bash(same_script))
+        self.assertIsNotNone(hit)
+
+    def test_auto_fast_track_saturated_floor_covers_mid_score_strong_templates(self) -> None:
+        from ecogym.evolution.loop import AUTO_FAST_TRACK_SATURATED_TEMPLATE_MIN, _auto_fast_track_status
+
+        self.assertEqual(AUTO_FAST_TRACK_SATURATED_TEMPLATE_MIN, 0.15)
+
+        def _round(gen: int, kept: int, total: int, tpl: float, over: float) -> dict:
+            eps = [
+                {
+                    "episode": f"ep:g{gen}-{i}",
+                    "harness": "inc1",
+                    "role": "incumbent",
+                    "task": f"t{i % 4}",
+                    "status": "finished",
+                    "score": tpl + over,
+                    "predictions": f"/tmp/g{gen}-{i}.npz",
+                    "score_status": "ok",
+                    "scored_start": i < kept,
+                    "fast_track": False,
+                }
+                for i in range(total)
+            ]
+            tasks = {
+                f"t{i}": {"template": {"status": "ok", "score": tpl}, "episode_over_template": over}
+                for i in range(4)
+            }
+            return {
+                "generation": gen,
+                "finished": True,
+                "incumbent": "inc1",
+                "incumbent_after": "inc1",
+                "plan": {"fast_track": False},
+                "episodes": eps,
+                "template_attribution": {"arms": {"incumbent": {"harness": "inc1", "tasks": tasks}}},
+            }
+
+        # Mirrors V11 Greenhouse G5: 11/16 (69%) kept, tpl=0.1872, over=+0.0003 -> now triggers fast-track!
+        ok_mid, reason_mid = _auto_fast_track_status(
+            {"incumbent": "inc1", "rounds": [_round(5, 11, 16, 0.1872, 0.0003)]}
+        )
+        self.assertTrue(ok_mid)
+        self.assertIn("内循环已饱和", reason_mid)
+
+        # Weak template (0.12 < 0.15) must still NOT trigger saturation fast-track.
+        ok_weak, _ = _auto_fast_track_status({"incumbent": "inc1", "rounds": [_round(2, 12, 16, 0.12, -0.002)]})
+        self.assertFalse(ok_weak)
+
+
+if __name__ == "__main__":
+    unittest.main()

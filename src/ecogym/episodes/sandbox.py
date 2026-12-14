@@ -63,6 +63,8 @@ class Runtime:
     dsh: Path | None
     links: tuple[Path, ...] = ()  # symlinks met while resolving the interpreters (readable as literals)
     dsh_root: Path | None = None  # resolved package root when dsh lives outside node_root
+    model_python: Path | None = None  # optional isolated model-runtime python (Mode B)
+    model_python_roots: tuple[Path, ...] = ()  # model venv prefix and base interpreter prefix
 
     @property
     def read_roots(self) -> tuple[Path, ...]:
@@ -129,15 +131,46 @@ def runtime_python() -> Path:
     return Path(configured).expanduser() if configured else ecogym_home() / "runtime" / "python" / "bin" / "python"
 
 
+def _resolve_model_python() -> Path | None:
+    try:
+        from .models import resolve_model_python
+
+        resolved = resolve_model_python()
+        if resolved is not None:
+            return resolved
+    except ImportError:
+        configured = os.environ.get("ECOGYM_MODEL_RUNTIME_PYTHON", "").strip()
+        candidate = Path(configured).expanduser() if configured else (
+            ecogym_home() / "runtime" / "model-python" / "bin" / "python"
+        )
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _probe_python_roots(python: Path) -> tuple[Path, ...]:
+    probe = subprocess.run(
+        [str(python), "-I", "-c", "import json, sys; print(json.dumps([sys.prefix, sys.base_prefix]))"],
+        capture_output=True, text=True, check=True, timeout=15,
+    )
+    return tuple(dict.fromkeys(Path(item).resolve() for item in json.loads(probe.stdout)))
+
+
 @lru_cache(maxsize=1)
 def discover_runtime() -> Runtime:
     python = runtime_python()
     if not python.exists():
         raise SandboxUnavailable(f"agent runtime not found at {python}; run `ecogym setup`")
-    probe = subprocess.run(
-        [str(python), "-I", "-c", "import json, sys; print(json.dumps([sys.prefix, sys.base_prefix]))"],
-        capture_output=True, text=True, check=True)
-    roots = tuple(dict.fromkeys(Path(item).resolve() for item in json.loads(probe.stdout)))
+    roots = _probe_python_roots(python)
+    model_python = _resolve_model_python()
+    model_roots: tuple[Path, ...] = ()
+    if model_python is not None and model_python.exists():
+        try:
+            model_roots = _probe_python_roots(model_python)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            model_roots = (model_python.resolve().parent.parent,)
+    else:
+        model_python = None
     dsh = os.environ.get("ECOGYM_DSH_BIN") or shutil.which("dsh")
     node_root = None
     dsh_root = None
@@ -155,7 +188,61 @@ def discover_runtime() -> Runtime:
             node_root = Path(node).resolve().parent.parent
             links += symlinks(Path(node)) + symlinks(dsh_path)
     return Runtime(python=python, python_roots=roots, node_root=node_root, dsh=dsh_path,
-                   links=tuple(dict.fromkeys(links)), dsh_root=dsh_root)
+                   links=tuple(dict.fromkeys(links)), dsh_root=dsh_root,
+                   model_python=model_python, model_python_roots=model_roots)
+
+
+def _env_prefix(assignments: Sequence[str], argv: list[str]) -> list[str]:
+    if not assignments:
+        return list(argv)
+    env_bin = shutil.which("env") or "/usr/bin/env"
+    return [env_bin, *assignments, *argv]
+
+
+def _nvidia_device_nodes(dev_root: Path = Path("/dev")) -> list[Path]:
+    if not dev_root.is_dir():
+        return []
+    gpus: list[Path] = []
+    try:
+        for entry in sorted(dev_root.iterdir()):
+            name = entry.name
+            if name.startswith("nvidia") and name[6:].isdigit():
+                gpus.append(entry)
+    except OSError:
+        return []
+    if not gpus:
+        return []
+    nodes = list(gpus)
+    for extra in ("nvidiactl", "nvidia-uvm", "nvidia-uvm-tools"):
+        candidate = dev_root / extra
+        if _path_exists(candidate):
+            nodes.append(candidate)
+    return nodes
+
+
+def _mode_allows_rw(st: os.stat_result, uid: int, gid: int) -> bool:
+    return (_mode_allows(st, uid, gid, 0o400, 0o040, 0o004)
+            and _mode_allows(st, uid, gid, 0o200, 0o020, 0o002))
+
+
+def nvidia_devices_accessible(uid: int | None = None, gid: int | None = None, *,
+                              dev_root: Path = Path("/dev")) -> bool:
+    """Return True iff Linux NVIDIA device nodes exist and are read/write accessible to ``(uid, gid)``."""
+
+    nodes = _nvidia_device_nodes(dev_root)
+    if not nodes:
+        return False
+    for node in nodes:
+        try:
+            st = node.stat()
+        except OSError:
+            return False
+        if uid is not None and gid is not None:
+            if not _mode_allows_rw(st, uid, gid):
+                return False
+        elif not os.access(node, os.R_OK | os.W_OK):
+            return False
+    return True
 
 
 class SandboxBackend(Protocol):
@@ -187,6 +274,13 @@ class SeatbeltBackend:
                       argv: list[str], logs: Sequence[Path] = ()) -> list[str]:
         profile = agent_profile(episode_dir, ports, runtime, logs)
         return confine(profile, profile_path, argv)
+
+    def confine_custom_trainer(self, work_dir: Path, runtime: Runtime, profile_path: Path, argv: list[str],
+                               logs: Sequence[Path] = (), *, allow_gpu: bool = True) -> list[str]:
+        del allow_gpu
+        profile = custom_trainer_profile(work_dir, runtime, logs)
+        wrapped = _env_prefix(("MTL_SHADER_CACHE_DISABLE=1",), argv)
+        return confine(profile, profile_path, wrapped)
 
 
 def _path_exists(path: Path) -> bool:
@@ -267,6 +361,22 @@ class BubblewrapBackend:
         if not self.available():
             raise SandboxUnavailable("bubblewrap (bwrap) is not available on this Linux host")
         cmd = [*self._base_args(list(runtime.read_roots), [episode_dir], unshare_net=False), "--", *argv]
+        profile_path.write_text(" ".join(cmd) + "\n", encoding="utf-8")
+        return cmd
+
+    def confine_custom_trainer(self, work_dir: Path, runtime: Runtime, profile_path: Path, argv: list[str],
+                               logs: Sequence[Path] = (), *, allow_gpu: bool = True) -> list[str]:
+        if not self.available():
+            raise SandboxUnavailable("bubblewrap (bwrap) is not available on this Linux host")
+        reads = list(dict.fromkeys([*runtime.python_roots, *runtime.model_python_roots]))
+        base = self._base_args(reads, [work_dir], unshare_net=True)
+        if allow_gpu and nvidia_devices_accessible():
+            for node in _nvidia_device_nodes():
+                base += ["--dev-bind", str(node), str(node)]
+            wrapped = list(argv)
+        else:
+            wrapped = _env_prefix(("CUDA_VISIBLE_DEVICES=",), argv)
+        cmd = [*base, "--", *wrapped]
         profile_path.write_text(" ".join(cmd) + "\n", encoding="utf-8")
         return cmd
 
@@ -385,7 +495,7 @@ def _harden_protected_roots(runtime: Runtime) -> None:
     """Lock down host-owned sensitive directories so the unprivileged sandbox user cannot read them."""
 
     euid = os.geteuid() if hasattr(os, "geteuid") else -1
-    keep_open = tuple(p.resolve() for p in runtime.read_roots)
+    keep_open = tuple(dict.fromkeys(p.resolve() for p in (*runtime.read_roots, *runtime.model_python_roots)))
     for raw in (ecogym_home(), data_root(), cache_dir()):
         if raw.is_symlink() or not _path_exists(raw):
             continue
@@ -488,6 +598,19 @@ class UserIsolationBackend:
             if node.exists():
                 bins.append(node)
         return self._confine(episode_dir, runtime, bins, profile_path, argv)
+
+    def confine_custom_trainer(self, work_dir: Path, runtime: Runtime, profile_path: Path, argv: list[str],
+                               logs: Sequence[Path] = (), *, allow_gpu: bool = True) -> list[str]:
+        identity = _sandbox_identity()
+        wrapped = list(argv)
+        if not allow_gpu:
+            wrapped = _env_prefix(("CUDA_VISIBLE_DEVICES=",), wrapped)
+        elif identity is not None:
+            _, uid, gid = identity
+            if not nvidia_devices_accessible(uid, gid):
+                wrapped = _env_prefix(("CUDA_VISIBLE_DEVICES=",), wrapped)
+        bins = [runtime.model_python] if runtime.model_python is not None else [runtime.python]
+        return self._confine(work_dir, runtime, bins, profile_path, wrapped)
 
 
 _SEATBELT = SeatbeltBackend()
@@ -603,6 +726,44 @@ def program_profile(program_dir: Path, runtime: Runtime, logs: Sequence[Path] = 
     return _profile(list(runtime.python_roots), [program_dir], runtime.links, "(deny network*)", metadata=logs)
 
 
+def custom_trainer_profile(work_dir: Path, runtime: Runtime, logs: Sequence[Path] = ()) -> str:
+    """No-network Seatbelt profile for sandboxed custom training scripts with read access to ``model_python_roots``."""
+
+    reads = list(dict.fromkeys([*runtime.python_roots, *runtime.model_python_roots]))
+    extra_links = tuple(symlinks(runtime.model_python)) if runtime.model_python is not None else ()
+    links = tuple(dict.fromkeys([*runtime.links, *extra_links]))
+    return _profile(reads, [work_dir], links, "(deny network*)", metadata=logs)
+
+
+def custom_trainer_env(work_dir: Path, *, allow_gpu: bool = False, threads: int | None = None) -> dict[str, str]:
+    """Minimal environment for a sandboxed no-network custom training script."""
+
+    tmp_dir = work_dir / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(work_dir),
+        "TMPDIR": str(tmp_dir),
+        "LANG": "en_US.UTF-8",
+        "PYTHONHASHSEED": "0",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        **thread_limits(threads),
+    }
+    if sys.platform == "darwin":
+        env["MTL_SHADER_CACHE_DISABLE"] = "1"
+    elif sys.platform.startswith("linux"):
+        identity = _sandbox_identity() if isinstance(active_backend(), UserIsolationBackend) else None
+        gpu_ok = allow_gpu and (
+            nvidia_devices_accessible(identity[1], identity[2]) if identity is not None
+            else nvidia_devices_accessible()
+        )
+        if not gpu_ok:
+            env["CUDA_VISIBLE_DEVICES"] = ""
+        elif "CUDA_VISIBLE_DEVICES" in os.environ:
+            env["CUDA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"]
+    return env
+
+
 def confine(profile: str, profile_path: Path, argv: list[str]) -> list[str]:
     """Write a Seatbelt profile and return the confined command line (macOS)."""
 
@@ -640,6 +801,32 @@ def confine_agent(episode_dir: Path, ports: list[int], runtime: Runtime, profile
     return backend.confine_agent(episode_dir, ports, runtime, profile_path, argv, logs)
 
 
+def confine_custom_trainer(work_dir: Path, runtime: Runtime, profile: Path, argv: list[str], *,
+                           logs: Sequence[Path] = (), allow_gpu: bool = True) -> list[str]:
+    """Confine a no-network custom model training script under the active platform backend.
+
+    Grants read-only access to ``runtime.model_python_roots`` (and ``runtime.python_roots``), write access only
+    to ``work_dir``, and no network access. On macOS, sets ``MTL_SHADER_CACHE_DISABLE=1`` so Metal shader cache
+    writes outside ``work_dir`` do not fail under Seatbelt; on Linux, verifies ``/dev/nvidia*`` device permissions
+    and hides inaccessible GPU devices cleanly so scripts fall back to CPU instead of crashing.
+    """
+
+    backend = active_backend()
+    if backend is None:
+        raise SandboxUnavailable(
+            "no supported process confinement backend (needs macOS sandbox-exec, Linux bwrap, "
+            "or Linux root + setpriv + unprivileged ECOGYM_SANDBOX_USER)"
+        )
+    confine_fn = getattr(backend, "confine_custom_trainer", None)
+    if callable(confine_fn):
+        try:
+            return confine_fn(work_dir, runtime, profile, argv, logs, allow_gpu=allow_gpu)
+        except TypeError:
+            return confine_fn(work_dir, runtime, profile, argv, logs)
+    wrapped = _env_prefix(("MTL_SHADER_CACHE_DISABLE=1",), argv) if sys.platform == "darwin" else list(argv)
+    return backend.confine_program(work_dir, runtime, profile, wrapped, logs)
+
+
 __all__ = [
     "DEFAULT_SANDBOX_USER",
     "BubblewrapBackend",
@@ -654,9 +841,13 @@ __all__ = [
     "check_workers",
     "confine",
     "confine_agent",
+    "confine_custom_trainer",
     "confine_program",
+    "custom_trainer_env",
+    "custom_trainer_profile",
     "discover_runtime",
     "ecogym_home",
+    "nvidia_devices_accessible",
     "prepare_workspace_tree",
     "program_profile",
     "protected_roots",

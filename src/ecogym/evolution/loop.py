@@ -87,13 +87,13 @@ from ..episodes.gateway import GatewayTimeouts
 from ..episodes.governor import configure_judge_limit
 from ..episodes.history import fold_episode
 from ..episodes.judge import (
-    JUDGE_PROTOCOL,
     PRE_LOCAL_STAGE,
     Limits,
     Run,
     calibration_pre_stage,
     file_digest,
     judge_program,
+    judge_protocol_for,
     judge_steady,
     load_predictions,
     reference_scores,
@@ -102,6 +102,17 @@ from ..episodes.judge import (
     score_usable,
 )
 from ..episodes.mcp import ToolError
+from ..episodes.models import (
+    ModelToolsContext,
+    has_active_model_broker_sessions,
+    model_tools_digest,
+    parse_id_tuple,
+    preflight_model_tools,
+    resolve_model_python,
+    scan_harness_model_tools,
+    shutdown_model_broker,
+    validate_model_tools_config,
+)
 from ..episodes.runner import STALL_SHARE, EpisodeConfig, run_episode
 from ..episodes.sandbox import discover_runtime, ecogym_home, scratch_root
 from ..episodes.tools import (
@@ -123,7 +134,7 @@ from ..evaluation.suite import (
     compare_suite,
     report_horizon_scores,
 )
-from ..harness import Harness, HarnessError, behavior_digest, resolve
+from ..harness import EFFORTS, Harness, HarnessError, behavior_digest, resolve
 from ..kernel import clock
 from ..kernel.canonical import digest, finite_float, is_finite
 from ..kernel.ledger import Ledger
@@ -192,13 +203,16 @@ PUBLIC_REFERENCE_SECONDS = 120.0  # shared by all tasks in this optional develop
 # 120 s gave each replay less than the median once three were pending. Most rounds need few replays (an episode that
 # kept its template already scored it), and the budget is a cap, not a wait
 TEMPLATE_ATTRIBUTION_SECONDS = 600.0
+TEMPLATE_ATTRIBUTION_SECONDS_MODELS = 1200.0
+_MODEL_BROKER_REF_LOCK = threading.Lock()
+_ACTIVE_MODEL_RUNS = 0
 # ``auto_fast_track``: the share of the last agent round's episodes scored on their start template from which a
 # round of template-only candidates judges the templates instead. On 8-task × 2-repeat suites (16 incumbent episodes),
 # 0.85 triggers cleanly once >= 14/16 (87.5%) episodes keep the strong starting template (avoiding 40+ min/episode
 # no-op agent loops while keeping genuinely active templates like 10/16 = 62.5% in full agent mode).
 AUTO_FAST_TRACK_KEEP = 0.85
 AUTO_FAST_TRACK_SATURATED_KEEP = 0.65
-AUTO_FAST_TRACK_SATURATED_TEMPLATE_MIN = 0.25
+AUTO_FAST_TRACK_SATURATED_TEMPLATE_MIN = 0.15
 AUTO_FAST_TRACK_SATURATED_GAIN_CAP = 0.001
 FAST_TRACK_STALL_RESET = 3  # pause auto_fast_track for 1 agent round after N unadopted fast-track gens
 RELAY_AUTO_FAST_TRACK_KEEP = 0.75  # relay preliminary screening fast-track threshold when template retention is high
@@ -370,6 +384,7 @@ class EvolveConfig:
     minutes: float = 45.0
     tokens: int = 5_000_000
     model: str | None = None  # pin the inner agents' model (<provider>/<model>); None lets each harness choose
+    episode_reasoning_effort: str | None = None  # override inner-loop reasoning_effort (off/low/high/max); None=harness
     evolver_minutes: float = 60.0
     evolver_tokens: int = 6_000_000
     evolver_model: str = "deepseek-v4-pro"
@@ -393,20 +408,36 @@ class EvolveConfig:
     relay_stages: int = 1  # 1: standard single-stage round; 2-3: intra-generation mini-batch relay stages
     relay_batch: int = 0  # tasks per relay stage (0: auto stratified ceil(tasks / relay_stages))
     relay_candidates: int = 0  # candidates explored per relay stage (0: auto >= max(2, beam_width+1 if >1))
+    model_tools_enabled: bool = False  # Mode A (False, default): pure Harness; Mode B (True): pretrained + training
+    model_pretrained_enabled: bool = True  # Mode B: allow pretrained TSFM / TabFM model tools
+    model_training_enabled: bool = True  # Mode B: allow per-task causal training & standalone model training
+    enabled_models: tuple[str, ...] = ()  # Mode B allowlist of model/trainer IDs (empty = all allowed)
+    model_device: str = "auto"  # "auto" | "cuda" | "mps" | "cpu"
+    model_train_seconds: float = 300.0  # per-standalone-training timeout budget in seconds
+    model_max_trains_per_gen: int = 3  # max standalone trainings per generation
 
     def __post_init__(self) -> None:
         int_fields = (
             self.generations, self.repeats, self.concurrency, self.retries,
             self.candidates, self.beam_width, self.relay_stages, self.relay_batch, self.relay_candidates,
-            self.tokens, self.evolver_tokens,
+            self.tokens, self.evolver_tokens, self.model_max_trains_per_gen,
         )
         if any(isinstance(v, bool) or not isinstance(v, int) for v in int_fields):
             raise ValueError("integer config fields must be integers, not booleans")
-        if not isinstance(self.reuse_incumbent, bool) or not isinstance(self.early_prune, bool):
-            raise ValueError("reuse_incumbent and early_prune must be booleans")
-        float_fields = (self.minutes, self.evolver_minutes, self.outage_minutes)
+        if any(
+            not isinstance(v, bool)
+            for v in (
+                self.reuse_incumbent,
+                self.early_prune,
+                self.model_tools_enabled,
+                self.model_pretrained_enabled,
+                self.model_training_enabled,
+            )
+        ):
+            raise ValueError("boolean config fields must be booleans")
+        float_fields = (self.minutes, self.evolver_minutes, self.outage_minutes, self.model_train_seconds)
         if any(not is_finite(v) for v in float_fields):
-            raise ValueError("minute budgets must be finite numbers")
+            raise ValueError("minute and timing budgets must be finite numbers")
         if self.generations < 1 or self.repeats < 1 or self.concurrency < 1 or self.retries < 0:
             raise ValueError("generations, repeats and concurrency must be positive, retries non-negative")
         if not 1 <= self.candidates <= 6:
@@ -432,6 +463,23 @@ class EvolveConfig:
         if self.method_registry:
             object.__setattr__(self, "method_registry", str(Path(self.method_registry).expanduser().resolve()))
         object.__setattr__(self, "evolver_models", parse_model_ring(self.evolver_models))
+        object.__setattr__(self, "enabled_models", parse_id_tuple(self.enabled_models))
+        if isinstance(self.model_device, str):
+            object.__setattr__(self, "model_device", self.model_device.strip().lower())
+        validate_model_tools_config(self)
+        if self.episode_reasoning_effort is not None:
+            if not isinstance(self.episode_reasoning_effort, str):
+                raise ValueError(f"episode_reasoning_effort must be one of {', '.join(EFFORTS)} or None")
+            eff = self.episode_reasoning_effort.strip().lower()
+            if not eff:
+                object.__setattr__(self, "episode_reasoning_effort", None)
+            elif eff not in EFFORTS:
+                raise ValueError(
+                    f"episode_reasoning_effort must be one of {', '.join(EFFORTS)}, "
+                    f"got {self.episode_reasoning_effort!r}"
+                )
+            else:
+                object.__setattr__(self, "episode_reasoning_effort", eff)
         for ref in (self.model, self.evolver_model, *self.evolver_models):
             if ref:
                 providers.split(ref)  # <provider>/<model> or a DeepSeek id; ModelError is a ValueError
@@ -817,17 +865,26 @@ def _require_replies(entries: list[dict[str, Any]]) -> None:
 
 
 def latest_version(ledger: Ledger, train: Sequence[str], *, method_research: str,
-                   method_registry_digest: str | None = None) -> tuple[Harness, str] | None:
+                   method_registry_digest: str | None = None,
+                   model_tools_enabled: bool = False) -> tuple[Harness, str] | None:
     """The final version of the newest run that adopted one and its run id, for ``harness = "latest"``; None when
     no run qualifies. Every run that evolved it, back to a version no run adopted, trained on tasks all among
     ``train``: a version evolved with another task in view may have learned from one of this suite's holdout
     tasks (``evidence.related_runs`` applies the same rule to what the evolver reads). As there, a version from a
     run with method research reaches only runs with the same mode and registry (an ``internal`` run never starts
-    from one found with web research); one from an ``internal`` run reaches every mode. The version must
-    resolve here."""
+    from one found with web research); one from an ``internal`` run reaches every mode. Enforces one-way
+    cross-mode isolation: Mode A (``model_tools_enabled=False``) never inherits from Mode B runs or harnesses
+    requiring ``ecogym_models``; Mode B may inherit from either Mode A or Mode B runs. The version must resolve here."""
 
-    probe = {"run_id": "", "suite": {"train": list(train)}, "config": {"method_research": method_research},
-             "method_registry_digest": method_registry_digest}
+    probe = {
+        "run_id": "",
+        "suite": {"train": list(train)},
+        "config": {
+            "method_research": method_research,
+            "model_tools_enabled": bool(model_tools_enabled),
+        },
+        "method_registry_digest": method_registry_digest,
+    }
     allowed = {other["run_id"]: other for other in related_runs(ledger, probe)}
     for run_id, other in allowed.items():  # newest first
         if not other["adoptions"]:
@@ -836,8 +893,22 @@ def latest_version(ledger: Ledger, train: Sequence[str], *, method_research: str
         if not chain or any(step["run_id"] not in allowed for step in chain):
             continue  # every run in its history must qualify
         with contextlib.suppress(HarnessError):
-            return resolve(other["incumbent"]), run_id
+            resolved = resolve(other["incumbent"])
+            resolved_root = getattr(resolved, "root", None)
+            if (
+                not model_tools_enabled
+                and isinstance(resolved_root, Path)
+                and scan_harness_model_tools(resolved_root).get("uses_model_tools")
+            ):
+                continue  # defense-in-depth: Mode A must never inherit a harness requiring ecogym_models
+            return resolved, run_id
     return None
+
+
+def _preflight_model_tools(config: EvolveConfig) -> None:
+    """Verify isolated ``model-python`` readiness when Mode B is enabled."""
+
+    preflight_model_tools(config, resolve_python=resolve_model_python)
 
 
 def _step_down_reasoning_effort(effort: str) -> str:
@@ -870,12 +941,18 @@ class Evolution:
         self.stop_reason: str | None = None  # why it is asked to stop (user, shutdown); set by whoever stops it
         self.on_event = on_event
         self._evaluations: dict[str, Evaluation] = {}
-        self._start_cache = StartCache()
+        mt_enabled = bool(getattr(config, "model_tools_enabled", False))
+        self._start_cache = StartCache(
+            protocol=judge_protocol_for(mt_enabled),
+            model_tools_digest=model_tools_digest(config) if mt_enabled else "",
+        )
         self._template_smoke_cache: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = {}
         self._template_eval_cache: dict[tuple[Any, ...], dict[str, Evaluation]] = {}
         self._cache_lock = threading.Lock()
         self._notify_lock = threading.Lock()
         self._gates: dict[str, ServiceGate] = {}  # model -> its gate, for the models the run was started with
+        self._run_model_context: ModelToolsContext | None = None
+        self._active_run_id: str = ""
         self.method_registry = None
         if config.method_registry and config.method_research != "internal":
             from .methods import MethodRegistry
@@ -923,20 +1000,82 @@ class Evolution:
                 Path(entry["predictions"]), bench, bench.stage(SCORED_STAGE), expect=entry.get("predictions_digest"))
         return self._evaluations[entry["episode"]]
 
+    def _model_tools_enabled(self) -> bool:
+        return bool(getattr(self.config, "model_tools_enabled", False))
+
+    def _judge_protocol(self) -> str:
+        return judge_protocol_for(self._model_tools_enabled())
+
+    def _model_tools_digest(self) -> str:
+        return model_tools_digest(self.config) if self._model_tools_enabled() else ""
+
+    def _ensure_model_context(self, run_id: str = "", generation: int | None = None) -> ModelToolsContext | None:
+        if not self._model_tools_enabled():
+            return None
+        rid = run_id or self._active_run_id
+        with self._cache_lock:
+            if self._run_model_context is None:
+                train_ids = tuple(t.id for t in self.tasks)
+                holdout_ids = tuple(t.id for t in self.suite.tasks("holdout")) if hasattr(self.suite, "tasks") else ()
+                self._run_model_context = ModelToolsContext.from_config(
+                    self.config,
+                    run_id=rid,
+                    generation=int(generation or 0),
+                    allowed_train_tasks=train_ids,
+                    forbidden_tasks=holdout_ids,
+                )
+            else:
+                if rid and not self._run_model_context.run_id:
+                    self._run_model_context.run_id = rid
+                if generation is not None and int(generation) != self._run_model_context.generation:
+                    self._run_model_context.reset_generation(int(generation))
+            return self._run_model_context
+
+    def _release_model_context(self, *, last_active_run: bool) -> None:
+        with self._cache_lock:
+            ctx = self._run_model_context
+            self._run_model_context = None
+        broker = getattr(ctx, "broker", None) if ctx is not None else None
+        if ctx is not None:
+            with contextlib.suppress(Exception):
+                ctx.release_http_session()
+        if last_active_run:
+            # Only shut down the shared resident worker when no other active run or live HTTP session uses it.
+            other_http = (
+                (bool(getattr(broker, "_http_sessions", None)) if broker is not None else False)
+                or has_active_model_broker_sessions()
+            )
+            if not other_http:
+                with contextlib.suppress(Exception):
+                    shutdown_model_broker()
+
     # ---- the run ----------------------------------------------------------------------------------------------
 
     def start(self, *, label: str = "", run_id: str | None = None) -> str:
+        _preflight_model_tools(self.config)
         run_id = run_id or f"evo:{uuid.uuid4().hex[:12]}"
         origin: dict[str, Any] = {}
         if self.config.harness == LATEST:
             with Ledger(self.ledger_path) as ledger:
                 found = latest_version(ledger, self.suite.train, method_research=self.config.method_research,
                                        method_registry_digest=self.method_registry.identity()
-                                       if self.method_registry is not None else None)
+                                       if self.method_registry is not None else None,
+                                       model_tools_enabled=self._model_tools_enabled())
             seed, origin = (found[0], {"requested": LATEST, "from_run": found[1]}) if found else (
                 resolve("seed"), {"requested": LATEST, "from_run": None})
         else:
             seed = resolve(self.config.harness)
+            seed_root = getattr(seed, "root", None)
+            if (
+                not self._model_tools_enabled()
+                and isinstance(seed_root, Path)
+                and scan_harness_model_tools(seed_root).get("uses_model_tools")
+            ):
+                raise ValueError(
+                    f"harness {seed.digest[:12]} requires Mode B model tools "
+                    "(ecogym_models / template/model_tools.json), which are disabled in Mode A "
+                    "(model_tools_enabled=False)"
+                )
         probed_refs = (
             self.config.model or seed.agent.model,
             self.config.evolver_model,
@@ -962,35 +1101,50 @@ class Evolution:
     def run(self, run_id: str, *, stop: Callable[[], bool] | None = None) -> dict[str, Any]:
         """Run, or continue, every remaining round; ``stop`` is polled between rounds."""
 
+        global _ACTIVE_MODEL_RUNS
         started = time.monotonic()
         configure_judge_limit(self.config.concurrency)
+        self._active_run_id = run_id
+        tracked_model_run = False
+        if self._model_tools_enabled():
+            with _MODEL_BROKER_REF_LOCK:
+                _ACTIVE_MODEL_RUNS += 1
+                tracked_model_run = True
+            self._ensure_model_context(run_id, generation=0)
         try:
-            with clock.awake():  # judging and the gaps between sessions too, not only the agents
-                result = self._rounds(run_id, stop)
-            if result is not None:
-                return result
-        except (RunStopped, Cancelled, KeyboardInterrupt) as error:  # asked to stop (Ctrl-C included): resumable
-            self.cancel.set()
-            self._log(run_id, "evolve_failed", {"error": str(error) or "interrupted (Ctrl-C)", "stopped": True,
-                                                "reason": self.stop_reason or "user"})
-            raise
-        except ServiceDown as error:  # the model service stayed down: resumable, by the service once it answers
-            self.cancel.set()
-            self._log(run_id, "evolve_failed", {"error": f"ServiceDown: {error}"[:2000],
-                                                "reason": "service_down" if error.outage else None})
-            raise
-        except BaseException as error:
-            self.cancel.set()
-            self._log(run_id, "evolve_failed", {"error": f"{type(error).__name__}: {error}"[:2000]})
-            raise
-        with Ledger(self.ledger_path) as ledger:
-            events = ledger.events(run_id)
-            view = fold(events)
-            spent = spent_by(ledger, view)
-        durations = run_durations(view, events, current_seconds=round(time.monotonic() - started, 1))
-        result = {**result_of(view, spent), **durations}
-        self._log(run_id, "evolve_finished", result)
-        return result
+            try:
+                with clock.awake():  # judging and the gaps between sessions too, not only the agents
+                    result = self._rounds(run_id, stop)
+                if result is not None:
+                    return result
+            except (RunStopped, Cancelled, KeyboardInterrupt) as error:  # asked to stop (Ctrl-C included): resumable
+                self.cancel.set()
+                self._log(run_id, "evolve_failed", {"error": str(error) or "interrupted (Ctrl-C)", "stopped": True,
+                                                    "reason": self.stop_reason or "user"})
+                raise
+            except ServiceDown as error:  # the model service stayed down: resumable, by the service once it answers
+                self.cancel.set()
+                self._log(run_id, "evolve_failed", {"error": f"ServiceDown: {error}"[:2000],
+                                                    "reason": "service_down" if error.outage else None})
+                raise
+            except BaseException as error:
+                self.cancel.set()
+                self._log(run_id, "evolve_failed", {"error": f"{type(error).__name__}: {error}"[:2000]})
+                raise
+            with Ledger(self.ledger_path) as ledger:
+                events = ledger.events(run_id)
+                view = fold(events)
+                spent = spent_by(ledger, view)
+            durations = run_durations(view, events, current_seconds=round(time.monotonic() - started, 1))
+            result = {**result_of(view, spent), **durations}
+            self._log(run_id, "evolve_finished", result)
+            return result
+        finally:
+            if tracked_model_run:
+                with _MODEL_BROKER_REF_LOCK:
+                    _ACTIVE_MODEL_RUNS = max(0, _ACTIVE_MODEL_RUNS - 1)
+                    is_last = _ACTIVE_MODEL_RUNS == 0
+                self._release_model_context(last_active_run=is_last)
 
     def _rounds(self, run_id: str, stop: Callable[[], bool] | None) -> dict[str, Any] | None:
         """Every remaining round; the recorded result when the run had already finished, else None."""
@@ -1060,12 +1214,34 @@ class Evolution:
         libraries = sorted(str(path.relative_to(root)) for root in runtime.python_roots
                            for path in root.glob("lib/python*/site-packages/*.dist-info"))
         registry_identity = self.method_registry.identity() if self.method_registry is not None else None
-        return digest({"config": self.config.to_dict(), "suite": self.suite.digest, "version": __version__,
-                       "method_registry": registry_identity,
-                       "bench": {task.id: self.benches[task.id].identity for task in self.tasks},
-                       "sources": {str(path.relative_to(package)): hashlib.sha256(path.read_bytes()).hexdigest()
-                                   for path in sources},
-                       "interpreters": interpreters, "libraries": libraries})
+        payload: dict[str, Any] = {
+            "config": self.config.to_dict(), "suite": self.suite.digest, "version": __version__,
+            "method_registry": registry_identity,
+            "bench": {task.id: self.benches[task.id].identity for task in self.tasks},
+            "sources": {str(path.relative_to(package)): hashlib.sha256(path.read_bytes()).hexdigest()
+                        for path in sources},
+            "interpreters": interpreters, "libraries": libraries,
+        }
+        if self._model_tools_enabled():
+            model_py = getattr(runtime, "model_python", None) or resolve_model_python()
+            model_py_info: dict[str, Any] | None = None
+            if model_py is not None:
+                with contextlib.suppress(OSError):
+                    target = Path(model_py).resolve()
+                    stat = target.stat()
+                    model_py_info = {"path": str(target), "stat": [stat.st_size, stat.st_mtime_ns]}
+            model_roots = tuple(getattr(runtime, "model_python_roots", ()) or ())
+            if not model_roots and model_py is not None:
+                with contextlib.suppress(OSError):
+                    model_roots = (Path(model_py).resolve().parent.parent,)
+            model_libraries = sorted(
+                str(path.relative_to(root))
+                for root in model_roots
+                for path in root.glob("lib/python*/site-packages/*.dist-info")
+            )
+            payload["model_python"] = model_py_info
+            payload["model_libraries"] = model_libraries
+        return digest(payload)
 
     def _fast_track_regime(self, generation: int, view: dict[str, Any]) -> bool:
         """Whether this generation operates in the high-template-retention fast-track regime, where splitting the
@@ -1195,7 +1371,7 @@ class Evolution:
                         or not usable(entry)
                         or entry.get("score_limits_match") is False
                         or entry.get("score_stage") not in (None, SCORED_STAGE)
-                        or entry.get("judge_protocol") not in (None, JUDGE_PROTOCOL)
+                        or entry.get("judge_protocol") not in (None, self._judge_protocol())
                         or not _episode_healthy_for_reuse(entry, ledger=ledger)
                     ):
                         continue
@@ -1293,6 +1469,8 @@ class Evolution:
 
     def _round(self, run_id: str, view: dict[str, Any], state: State) -> None:
         generation = state.generation
+        self._active_run_id = run_id
+        self._ensure_model_context(run_id, generation=generation)
         incumbent = resolve(state.incumbent)
         last = view["rounds"][-1] if view["rounds"] else {}
         unfinished_same = last if last.get("generation") == generation and not last["finished"] else {}
@@ -1678,7 +1856,7 @@ class Evolution:
             result = {"status": "error", "error": f"{type(error).__name__}: {error}"[:1000]}
         self._log(run_id, "template_attribution_checked", {
             "schema": "ecogym.template-attribution/1", "generation": generation, "round_plan": plan["id"],
-            "stage": SCORED_STAGE, "judge_protocol": JUDGE_PROTOCOL, **result})
+            "stage": SCORED_STAGE, "judge_protocol": self._judge_protocol(), **result})
 
     def _template_attribution(self, jobs: list[tuple[Harness, str, str | None]], entries: list[dict[str, Any]],
                               measurement: str, rounds: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -1713,7 +1891,7 @@ class Evolution:
                 rows = {}
                 for task in self.tasks:
                     bench = self.benches[task.id]
-                    key = digest([measurement, bench.digest, SCORED_STAGE, JUDGE_PROTOCOL, program])
+                    key = digest([measurement, bench.digest, SCORED_STAGE, self._judge_protocol(), program])
                     case = groups.get((label, task.id), [])
                     row, starts = self._episode_attribution(case, program)
                     reference = {"key": key, "program_digest": program, "bench": bench.digest}
@@ -1759,9 +1937,14 @@ class Evolution:
         matched = sum(row["episode_over_template"] is not None
                       for arm in arms.values() for row in arm["tasks"].values())
         expected = len(arms) * len(self.tasks)
+        attr_budget = (
+            TEMPLATE_ATTRIBUTION_SECONDS_MODELS
+            if self._model_tools_enabled()
+            else TEMPLATE_ATTRIBUTION_SECONDS
+        )
         return {"status": "complete" if matched == expected else "partial" if matched else "unavailable",
                 "matched_arm_tasks": matched, "expected_arm_tasks": expected, "expected_episodes": self.config.repeats,
-                "replay_budget_seconds": TEMPLATE_ATTRIBUTION_SECONDS, "seconds": round(clock.now() - started, 3),
+                "replay_budget_seconds": attr_budget, "seconds": round(clock.now() - started, 3),
                 "arms": arms, "comparisons": _attribution_summary(arms, self.tasks)}
 
     def _episode_attribution(self, case: Sequence[dict[str, Any]], program: str | None
@@ -1772,7 +1955,7 @@ class Evolution:
         failed = 0
         for entry in case:
             if (not usable(entry) or not entry.get("predictions_digest") or entry.get("score_stage") != SCORED_STAGE
-                    or entry.get("judge_protocol") != JUDGE_PROTOCOL or entry["replicate"] in available):
+                    or entry.get("judge_protocol") != self._judge_protocol() or entry["replicate"] in available):
                 continue
             try:
                 evaluation = self._evaluation(entry)
@@ -1812,8 +1995,14 @@ class Evolution:
         runtime = discover_runtime()
         limits = self.config.limits
         workers = min(2, self.config.concurrency, len(pending))
-        deadline = started + TEMPLATE_ATTRIBUTION_SECONDS
-        per_job = TEMPLATE_ATTRIBUTION_SECONDS / math.ceil(len(pending) / workers)
+        attr_budget = (
+            TEMPLATE_ATTRIBUTION_SECONDS_MODELS
+            if self._model_tools_enabled()
+            else TEMPLATE_ATTRIBUTION_SECONDS
+        )
+        deadline = started + attr_budget
+        per_job = attr_budget / math.ceil(len(pending) / workers)
+        model_context = self._ensure_model_context()
 
         def replay(bench: Bench, template: Path) -> dict[str, Any]:
             seconds = min(limits.total_seconds, per_job, deadline - clock.now())
@@ -1822,8 +2011,10 @@ class Evolution:
             capped = replace(limits, total_seconds=seconds, fit_seconds=min(limits.fit_seconds, seconds),
                              forecast_seconds=min(limits.forecast_seconds, seconds))
             try:
-                report, evaluation = judge_program(bench, template, SCORED_STAGE, runtime,
-                                                   limits=capped, cancel=self.cancel)
+                judge_kwargs: dict[str, Any] = {"limits": capped, "cancel": self.cancel}
+                if model_context is not None:
+                    judge_kwargs["model_context"] = model_context
+                report, evaluation = judge_program(bench, template, SCORED_STAGE, runtime, **judge_kwargs)
             except Cancelled:
                 raise
             except (OSError, ValueError, RuntimeError) as error:
@@ -1966,7 +2157,7 @@ class Evolution:
                         and not entry.get("reused")
                         and entry.get("score_limits_match") is not False
                         and entry.get("score_stage") in (None, SCORED_STAGE)
-                        and entry.get("judge_protocol") in (None, JUDGE_PROTOCOL)
+                        and entry.get("judge_protocol") in (None, self._judge_protocol())
                         and _episode_healthy_for_reuse(entry, ledger=ledger)
                         and (score := finite_float(entry.get("score"))) is not None
                         and (entry.get("guidance") or None) == snapshot.guidance.get(entry["task"])
@@ -2201,9 +2392,11 @@ class Evolution:
             if found_pre and cached_pre is not None:
                 pre_evals[task.id] = cached_pre
 
+        mt_digest = self._model_tools_digest()
         if all(t.id in self.benches for t in self.tasks) and self.tasks:
             local_key = smoke_cache_key(
-                LOCAL_STAGE, tpl_digest, tuple(self.benches[t.id].digest for t in self.tasks), self.config.limits
+                LOCAL_STAGE, tpl_digest, tuple(self.benches[t.id].digest for t in self.tasks), self.config.limits,
+                model_tools_digest=mt_digest,
             )
             if all_ok and len(smoke_reports) == len(self.tasks):
                 if local_key not in self._template_smoke_cache:
@@ -2228,7 +2421,8 @@ class Evolution:
             ]
             if pre_benches:
                 pre_key = smoke_cache_key(
-                    PRE_LOCAL_STAGE, tpl_digest, tuple(b.digest for b in pre_benches), self.config.limits
+                    PRE_LOCAL_STAGE, tpl_digest, tuple(b.digest for b in pre_benches), self.config.limits,
+                    model_tools_digest=mt_digest,
                 )
                 if len(pre_evals) == len(pre_benches):
                     if pre_key not in self._template_eval_cache:
@@ -2284,6 +2478,7 @@ class Evolution:
         beam_parent: str | None = None,
         isolated_caches: bool = False,
         workers: int | None = None,
+        branch_model_context: ModelToolsContext | None = None,
     ) -> dict[str, Any]:
         config = self.config
         with Ledger(self.ledger_path) as ledger:  # the training tasks' guidance only: never a holdout task's
@@ -2311,6 +2506,14 @@ class Evolution:
                 ),
             }
             try:
+                model_context = (
+                    branch_model_context
+                    if branch_model_context is not None
+                    else self._ensure_model_context(run_id, generation=generation)
+                )
+                ev_extra: dict[str, Any] = (
+                    {"model_context": model_context} if model_context is not None else {}
+                )
                 outcome = run_evolver(
                     run_id=run_id, generation=generation, incumbent=incumbent, suite=self.suite,
                     tasks=self.tasks, benches=self.benches, view=view, ledger_path=self.ledger_path,
@@ -2329,6 +2532,7 @@ class Evolution:
                     local_evals=inc_local_evals or None,
                     pre_evals=inc_pre_evals or None,
                     use_prior_runs=config.use_prior_runs,
+                    **ev_extra,
                 )
             except (Cancelled, KeyboardInterrupt) as error:
                 stopped = getattr(error, "session", None)
@@ -2407,8 +2611,8 @@ class Evolution:
                 return outcome
             body = {"generation": generation, **session_meta, **{key: session.get(key) for key in (
                 "status", "seconds", "tokens", "metered_tokens", "llm_calls", "answered_calls", "failed_calls",
-                "trajectory", "upstream_error", "stalled_seconds", "queued_seconds", "lost_seconds",
-                "extended_seconds")}, "candidates": []}
+                "trajectory", "activity", "upstream_error", "stalled_seconds", "queued_seconds", "lost_seconds",
+                "extended_seconds")}, "final_text": str(session.get("final_text") or "")[-4000:], "candidates": []}
             if early_abort and session["status"] != "infra_failed" and not crippled:
                 body["early_abort"] = (
                     f"evolver ended early ({session.get('seconds', 0):.1f}s) with 0 candidates after upstream error; "
@@ -2514,6 +2718,8 @@ class Evolution:
             body["hypothesis"] = candidate["hypothesis"]
         if candidate.get("origin_label"):
             body["origin_label"] = candidate["origin_label"]
+        if "artifact_digests" in candidate and isinstance(candidate["artifact_digests"], (list, tuple)):
+            body["artifact_digests"] = list(candidate["artifact_digests"])
         if tpl_dig:
             body["template_digest"] = tpl_dig
         if shell_dig:
@@ -2614,6 +2820,25 @@ class Evolution:
 
         fast_track_active = bool(self._fast_track_note(generation, view))
 
+        # Partition generation standalone-training budget across parallel beam branches so one branch
+        # cannot starve sibling branches while strictly respecting model_max_trains_per_gen.
+        parent_mctx = self._ensure_model_context(run_id, generation=generation)
+        branch_mctxs: list[ModelToolsContext | None] = [None] * n_branches
+        partitioned_budget = False
+        if (
+            parent_mctx is not None
+            and n_branches > 1
+            and parent_mctx.config.model_training_enabled
+        ):
+            total_b = int(parent_mctx.train_budget_remaining or 0)
+            if total_b >= n_branches:
+                base_q, rem_q = divmod(total_b, n_branches)
+                parent_mctx.consume_train_budget(total_b)
+                partitioned_budget = True
+                for bi in range(n_branches):
+                    bq = base_q + (1 if bi < rem_q else 0)
+                    branch_mctxs[bi] = parent_mctx.fork_branch_context(bq)
+
         def _run_one(
             idx: int, parent_info: dict[str, Any], quota: int
         ) -> tuple[int, dict[str, Any], Harness, dict[str, Any]]:
@@ -2664,6 +2889,7 @@ class Evolution:
                 beam_parent=parent_harness.digest,
                 isolated_caches=parallel,
                 workers=branch_workers,
+                branch_model_context=branch_mctxs[idx],
             )
             return idx, parent_info, parent_harness, outcome
 
@@ -2677,16 +2903,22 @@ class Evolution:
             except Exception as error:
                 return None, error
 
-        if parallel:
-            with ThreadPoolExecutor(max_workers=min(n_branches, self.config.concurrency),
-                                    thread_name_prefix="beam-evolver") as pool:
-                futures = [
-                    pool.submit(_run_safe, idx, p_info, quota)
-                    for idx, (p_info, quota) in enumerate(branch_plan)
-                ]
-                outcomes = [future.result() for future in futures]
-        else:
-            outcomes = [_run_safe(idx, p_info, quota) for idx, (p_info, quota) in enumerate(branch_plan)]
+        try:
+            if parallel:
+                with ThreadPoolExecutor(max_workers=min(n_branches, self.config.concurrency),
+                                        thread_name_prefix="beam-evolver") as pool:
+                    futures = [
+                        pool.submit(_run_safe, idx, p_info, quota)
+                        for idx, (p_info, quota) in enumerate(branch_plan)
+                    ]
+                    outcomes = [future.result() for future in futures]
+            else:
+                outcomes = [_run_safe(idx, p_info, quota) for idx, (p_info, quota) in enumerate(branch_plan)]
+        finally:
+            if partitioned_budget and parent_mctx is not None:
+                unused = sum(int(bm.train_budget_remaining or 0) for bm in branch_mctxs if bm is not None)
+                if unused > 0:
+                    parent_mctx.refund_train_budget(unused)
         results = [item for item, err in outcomes if item is not None and err is None]
         errors = [err for _, err in outcomes if err is not None]
         if not results and errors:
@@ -3287,6 +3519,14 @@ class Evolution:
                 "relay_origin": origin,
                 "origin_label": str(item.get("origin_label") or origin_label),
             }
+            if "artifact_digests" in item and isinstance(item["artifact_digests"], (list, tuple)):
+                body["artifact_digests"] = list(item["artifact_digests"])
+            else:
+                h_root = getattr(harness_obj, "root", None)
+                if isinstance(h_root, Path) and h_root.is_dir():
+                    scan_arts = scan_harness_model_tools(h_root).get("artifact_digests")
+                    if scan_arts or self._model_tools_enabled():
+                        body["artifact_digests"] = list(scan_arts or [])
             if tpl_dig := (item.get("template_digest") or _safe_template_digest(harness_obj)):
                 body["template_digest"] = tpl_dig
             if shell_dig := (item.get("non_template_shell_digest") or _safe_shell_digest(harness_obj)):
@@ -3635,6 +3875,8 @@ class Evolution:
         out_dir.mkdir(parents=True, exist_ok=True)
         chosen_tasks = list(tasks) if tasks is not None else self.tasks
         work_items = [(harness, role, name, task) for task in chosen_tasks for harness, role, name in jobs]
+        model_context = self._ensure_model_context(run_id, generation=generation)
+        expected_protocol = self._judge_protocol()
 
         def run_one(item: tuple[Harness, str, str | None, TaskSpec]) -> dict[str, Any]:
             harness, role, name, task = item
@@ -3652,9 +3894,13 @@ class Evolution:
                 program_dir.mkdir()
                 try:
                     prog_digest = snapshot_program(harness.root / "template", program_dir)
+                    judge_kwargs: dict[str, Any] = {
+                        "limits": self.config.limits, "cancel": self.cancel, "judge": judge_program,
+                    }
+                    if model_context is not None:
+                        judge_kwargs["model_context"] = model_context
                     report, evaluation = judge_steady(
-                        bench, program_dir, SCORED_STAGE, runtime, limits=self.config.limits, cancel=self.cancel,
-                        judge=judge_program,
+                        bench, program_dir, SCORED_STAGE, runtime, **judge_kwargs,
                     )
                 except Cancelled:
                     raise
@@ -3673,7 +3919,7 @@ class Evolution:
                 "program_digest": prog_digest,
                 "scored_start": True,
                 "score_stage": SCORED_STAGE,
-                "judge_protocol": JUDGE_PROTOCOL,
+                "judge_protocol": expected_protocol,
                 "score_status": report["status"],
                 "score_rejudged": "rejudged" in report,
                 "score_limits_match": True,
@@ -3791,33 +4037,48 @@ class Evolution:
                                  **({"relay_stage": relay_stage} if relay_stage is not None else {})}
         gate = self._gate(self.config.model or harness.agent.model)
         # attempts that count against ``retries``; reruns after a confirmed outage; reruns after a service failure
-        # that no outage explains
-        failures = outages = unstable = 0
+        # that no outage explains; bounded single rerun when a degenerate loop/budget abort left zero submission
+        failures = outages = unstable = degenerate_reruns = 0
+        active_effort: str | None = self.config.episode_reasoning_effort
         while True:
             if self.cancel.is_set():
                 raise Cancelled("the run was cancelled")
             if gate is not None:
                 gate.wait(self.cancel)  # no episode starts while the service is down
-            attempt = first_attempt + failures + outages + unstable
+            attempt = first_attempt + failures + outages + unstable + degenerate_reruns
             stage_text = f"接力{relay_stage}" if relay_stage is not None else ""
             who = "在任" if role == "incumbent" else f"候选{name}"
             label = f"{run_id} 第{generation}代{stage_text} {who} {task.id}"
             config = EpisodeConfig(
                 task=task.id, harness=harness.digest, minutes=self.config.minutes, tokens=self.config.tokens,
-                model=self.config.model, label=label, limits=self.config.limits, timeouts=self.config.timeouts,
-                expert_until=snapshot.until, local_selection=self.config.local_selection,
+                model=self.config.model, reasoning_effort=active_effort, label=label, limits=self.config.limits,
+                timeouts=self.config.timeouts, expert_until=snapshot.until, local_selection=self.config.local_selection,
+                model_tools_enabled=self._model_tools_enabled(),
+                model_pretrained_enabled=bool(getattr(self.config, "model_pretrained_enabled", True)),
+                model_training_enabled=bool(getattr(self.config, "model_training_enabled", True)),
+                enabled_models=tuple(getattr(self.config, "enabled_models", ())),
+                model_device=str(getattr(self.config, "model_device", "auto")),
+                model_train_seconds=float(getattr(self.config, "model_train_seconds", 300.0)),
+                model_max_trains_per_gen=int(getattr(self.config, "model_max_trains_per_gen", 3)),
                 context={"evolution": run_id, "generation": generation, "role": role, "candidate": name,
                          "replicate": replicate, "attempt": attempt, "round_plan": plan_id,
                          **({"relay_stage": relay_stage} if relay_stage is not None else {})},
             )
+            model_context = self._ensure_model_context(run_id, generation=generation)
             recheck_down = False
             try:
                 with _global_episode_slot(self.cancel, run_id=run_id):
                     if gate is not None and getattr(gate, "is_down", False):
                         recheck_down = True
                     else:
-                        result = run_episode(config, self.ledger_path, bench=self.benches[task.id], cancel=self.cancel,
-                                             start_cache=self._start_cache)
+                        ep_kwargs: dict[str, Any] = {
+                            "bench": self.benches[task.id],
+                            "cancel": self.cancel,
+                            "start_cache": self._start_cache,
+                        }
+                        if model_context is not None:
+                            ep_kwargs["model_context"] = model_context
+                        result = run_episode(config, self.ledger_path, **ep_kwargs)
             except (Cancelled, KeyboardInterrupt):
                 raise
             except Exception as error:  # a broken episode is recorded and retried, never fatal to the run
@@ -3841,6 +4102,47 @@ class Evolution:
             entry.pop("error", None)
             if result["status"] != "infra_failed":
                 entry.pop("upstream_error", None)
+                raw_score = result.get("score")
+                score_nonpositive = raw_score is None or (is_finite(raw_score) and float(raw_score) <= 0.0)
+                no_ratchet = (
+                    not bool(scored.get("auto_workspace_ratchet"))
+                    and not bool(scored.get("auto_ratchet"))
+                )
+                no_submissions = int(result.get("submissions") or 0) == 0
+                raw_evals = result.get("local_evaluations")
+                no_local_evals = isinstance(raw_evals, int) and not isinstance(raw_evals, bool) and raw_evals == 0
+                start_used = bool(scored.get("start"))
+                harness_is_seed = (
+                    generation == 0
+                    or getattr(harness, "name", None) == SEED
+                    or getattr(harness, "digest", None) == SEED
+                )
+                zero_eval_timeout = (
+                    (harness_is_seed or not start_used or score_nonpositive)
+                    and result["status"] == "timeout"
+                    and result.get("exit_code") not in (0, None)
+                    and no_local_evals
+                )
+                degenerate_zero = (
+                    (
+                        bool(result.get("tool_loop_aborted"))
+                        or bool(result.get("token_budget_refused"))
+                        or zero_eval_timeout
+                    )
+                    and no_submissions
+                    and no_ratchet
+                    and score_nonpositive
+                )
+                if degenerate_zero and degenerate_reruns < 1 and self.config.retries > 0:
+                    degenerate_reruns += 1
+                    entry["degenerate_reruns"] = degenerate_reruns
+                    cur_effort = active_effort or str(
+                        getattr(getattr(harness, "agent", None), "reasoning_effort", "") or ""
+                    )
+                    stepped = _step_down_reasoning_effort(cur_effort) if cur_effort else ""
+                    if stepped and stepped != cur_effort:
+                        active_effort = stepped
+                    continue
                 break
             entry["upstream_error"] = (result.get("upstream_error") or "")[:500]
             if gate is not None and outages < OUTAGE_RERUNS and gate.confirm(entry["upstream_error"]):

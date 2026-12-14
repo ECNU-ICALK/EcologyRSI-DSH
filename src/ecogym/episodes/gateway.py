@@ -36,12 +36,14 @@ from __future__ import annotations
 import collections
 import contextlib
 import email.utils
+import hashlib
 import http.client
 import json
 import math
 import os
 import posixpath
 import random
+import re
 import select
 import selectors
 import socket
@@ -57,6 +59,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from ..kernel import clock
+from .search import execute_hybrid_search
 
 PREFIX = "/deepseek"
 ROUTE_PREFIX = "/route/"
@@ -406,6 +409,146 @@ class _RepetitionBreaker:
             window = tail[-span:]
             if window == unit * need:
                 return f"degenerate repetition loop ({unit!r} repeated {need}+ times)"
+        return None
+
+
+_NOOP_BASH_RE = re.compile(
+    r"^\s*(?:echo|printf|true|:|pwd|date|whoami|id)\b(?:\s+[^|&;<>`$\n]{0,80})?\s*$",
+    re.IGNORECASE,
+)
+_DIGIT_RUN_RE = re.compile(r"\d+")
+_WS_RUN_RE = re.compile(r"\s+")
+_SHELL_TOOL_NAMES = frozenset({"bash", "shell", "sh", "exec", "run_command", "run_shell"})
+_WRITE_OR_PROGRESS_TOOLS = frozenset({
+    "write", "edit", "write_file", "edit_file", "create_file", "patch", "apply_patch",
+    "submit", "evaluate_local", "note", "ask_expert",
+})
+
+
+def _extract_reply_tool_calls(reply: Any) -> list[tuple[str, str]]:
+    """Extract normalized ``(tool_name, raw_args)`` pairs from an assembled gateway reply."""
+
+    if not isinstance(reply, dict):
+        return []
+    msg = reply.get("message")
+    if not isinstance(msg, dict):
+        choices = reply.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message")
+    out: list[tuple[str, str]] = []
+    if isinstance(msg, dict):
+        for tc in msg.get("tool_calls") or ():
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            if isinstance(fn, dict):
+                name = str(fn.get("name") or tc.get("name") or "").strip()
+                args = fn.get("arguments")
+                arg_str = args if isinstance(args, str) else json.dumps(args, sort_keys=True, ensure_ascii=False)
+                if name:
+                    out.append((name, arg_str or ""))
+        content = msg.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") in ("tool_use", "server_tool_use"):
+                    name = str(item.get("name") or "").strip()
+                    inp = item.get("input")
+                    arg_str = inp if isinstance(inp, str) else json.dumps(inp, sort_keys=True, ensure_ascii=False)
+                    if name:
+                        out.append((name, arg_str or ""))
+    return out
+
+
+class _ToolLoopBreaker:
+    """Detects runaway repetitive / no-op tool-call loops across consecutive turns.
+
+    Catches degeneracies like repeating ``bash: echo m1``, ``echo m2``, ..., ``echo m730``
+    that otherwise burn through the entire session token budget without making progress.
+    """
+
+    def __init__(self, *, repeat_threshold: int = 10, noop_threshold: int = 6) -> None:
+        self.repeat_threshold = max(3, int(repeat_threshold))
+        self.noop_threshold = max(3, int(noop_threshold))
+        self._history: collections.deque[tuple[str, bool]] = collections.deque(
+            maxlen=max(self.repeat_threshold, 16)
+        )
+
+    @staticmethod
+    def _normalize_call(name: str, raw_args: str) -> tuple[str, bool, bool]:
+        lname = name.lower()
+        short_name = lname.split("__")[-1].split(":")[-1]
+        is_progress = short_name in _WRITE_OR_PROGRESS_TOOLS or "submit" in short_name or "evaluate" in short_name
+        cmd_text = raw_args
+        if raw_args:
+            try:
+                parsed = json.loads(raw_args)
+                if isinstance(parsed, dict):
+                    for key in ("command", "cmd", "CommandLine", "script"):
+                        val = parsed.get(key)
+                        if isinstance(val, str):
+                            cmd_text = val
+                            break
+            except ValueError:
+                pass
+        stripped = cmd_text.strip()
+        is_noop = short_name in _SHELL_TOOL_NAMES and bool(_NOOP_BASH_RE.match(stripped))
+        if not is_noop and ("\n" in stripped or len(stripped) > 160):
+            # Preserve the full body fingerprint for multi-line / long commands (e.g. Python EDA or
+            # backtest heredocs that share identical `import ...` headers across distinct experiments).
+            norm_full = _WS_RUN_RE.sub(" ", stripped)
+            body_hash = hashlib.sha256(norm_full.encode("utf-8", "replace")).hexdigest()[:12]
+            return f"{short_name}:{norm_full[:120]}#{body_hash}", False, is_progress
+        skeleton = _WS_RUN_RE.sub(" ", _DIGIT_RUN_RE.sub("#", stripped))[:160]
+        return f"{short_name}:{skeleton}", is_noop, is_progress
+
+    def observe(self, reply: Any) -> str | None:
+        calls = _extract_reply_tool_calls(reply)
+        if not calls:
+            self._history.clear()
+            return None
+        sigs: list[str] = []
+        all_noop = True
+        any_progress = False
+        for name, raw_args in calls:
+            sig, is_noop, is_progress = self._normalize_call(name, raw_args)
+            sigs.append(sig)
+            all_noop = all_noop and is_noop
+            any_progress = any_progress or is_progress
+        if any_progress:
+            self._history.clear()
+            return None
+        turn_sig = "|".join(sigs)
+        self._history.append((turn_sig, all_noop))
+
+        # Rule 1: consecutive identical structural tool-call turns (stricter for pure no-op shell commands).
+        streak = 0
+        for sig, _noop in reversed(self._history):
+            if sig == turn_sig:
+                streak += 1
+            else:
+                break
+        limit = self.noop_threshold if all_noop else self.repeat_threshold
+        if streak >= limit:
+            kind = "no-op tool-call loop" if all_noop else "repetitive tool-call loop"
+            return f"degenerate {kind} ({turn_sig[:80]!r} repeated {streak} consecutive turns)"
+
+        # Rule 2: pure no-op streak even if commands vary (e.g., echo/pwd/true cycling).
+        noop_streak = 0
+        for _sig, is_noop in reversed(self._history):
+            if is_noop:
+                noop_streak += 1
+            else:
+                break
+        if noop_streak >= self.noop_threshold:
+            return f"degenerate no-op tool-call loop ({noop_streak} consecutive no-op shell turns)"
+
+        # Rule 3: tight 2-command cycle without progress across >= max(repeat_threshold + 2, 12) turns.
+        cycle_win = max(self.repeat_threshold + 2, 12)
+        if len(self._history) >= cycle_win:
+            recent = [sig for sig, _ in list(self._history)[-cycle_win:]]
+            distinct = set(recent)
+            if len(distinct) <= 2:
+                return f"degenerate cyclic tool-call loop ({len(distinct)} repeating signatures over {cycle_win} turns)"
         return None
 
 
@@ -1009,10 +1152,15 @@ class Gateway:
                  upstream_timeout: float = UPSTREAM_TIMEOUT, stream_timeout: float = STREAM_TIMEOUT,
                  connect_timeout: float = CONNECT_TIMEOUT, call_timeout: float = CALL_TIMEOUT,
                  stream_call_timeout: float = STREAM_CALL_TIMEOUT,
-                 stall_compensation_cap: float = 0.0, grace_seconds: float = 0.0) -> None:
+                 stall_compensation_cap: float = 0.0, grace_seconds: float = 0.0,
+                 tool_loop_threshold: int = 10, noop_loop_threshold: int = 6,
+                 search_mode: str | None = None,
+                 free_search_backends: dict[str, Any] | None = None) -> None:
         self.token = token
         self.chat = chat
-        self.search_enabled = True
+        self.search_mode = search_mode
+        self.search_enabled = search_mode != "off"
+        self._free_search_backends = free_search_backends
         self.log_path = log_path
         self._upstreams: dict[str, tuple[Any, str, dict[str, str]]] = {}
         if key:
@@ -1038,6 +1186,13 @@ class Gateway:
         self.failed = 0  # upstream error status, no response, or an empty 200 (a provider in trouble)
         self.refused = 0
         self.deadline_refused = False  # True once any call was refused/aborted due to session deadline
+        self.token_budget_refused = False  # True once any call was refused due to token budget exhaustion
+        self.tool_loop_aborted = False  # True once the cross-turn tool-call loop circuit breaker tripped
+        self.tool_loop_reason = ""
+        self._tool_loop_breaker = _ToolLoopBreaker(
+            repeat_threshold=tool_loop_threshold,
+            noop_threshold=noop_loop_threshold,
+        )
         self.last_failure = ""  # status and provider message of the latest failed call, for the session record
         self._outcomes: list[tuple[float, bool]] = []  # (awake start, answered) for chronological stall accounting
         # bounded awake intervals [start, end] spent queued or waiting unanswered when a call was cut off at close
@@ -1050,6 +1205,7 @@ class Gateway:
         self._server: ThreadingHTTPServer | None = None
         self.on_call: Callable[[dict[str, Any]], None] | None = None
         self._closed = False  # set by close: no new call is taken
+        self._close_event = threading.Event()  # wakes in-flight host-side hybrid search immediately on close
         self._stopping = False  # set while agent subprocesses are torn down (prevents false failing flips)
         self._sealed = False  # set once close returns: nothing more is written to the log
         self._active: dict[int, Any] = {}  # calls in progress -> their upstream connection (None before it opens)
@@ -1074,6 +1230,18 @@ class Gateway:
     @property
     def has_deepseek(self) -> bool:
         return PREFIX in self._upstreams
+
+    @property
+    def has_free_search(self) -> bool:
+        return bool(self.search_enabled and self.search_mode in ("hybrid", "free"))
+
+    @property
+    def has_search(self) -> bool:
+        if not self.search_enabled or self.search_mode == "off":
+            return False
+        if self.search_mode in ("hybrid", "free"):
+            return True
+        return self.has_deepseek
 
     def route_url(self, provider: str) -> str:
         return f"http://127.0.0.1:{self.port}{ROUTE_PREFIX}{provider}"
@@ -1144,6 +1312,7 @@ class Gateway:
 
         with self._lock:
             self._closed = True
+        self._close_event.set()
         self._pool.close_all()
         end = time.monotonic() + timeout
         while True:
@@ -1292,6 +1461,8 @@ class Gateway:
             return self._search_http_200 == 0 and self._search_auth_failed >= 2
 
     def refusal(self) -> str | None:
+        if self.tool_loop_aborted:
+            return self.tool_loop_reason or "degenerate tool-call loop detected"
         now_awake = clock.now()
         eff = self.effective_deadline(now_awake)
         if eff is not None and now_awake > eff:  # awake time: a sleep or bounded provider stall spends no budget
@@ -1361,6 +1532,12 @@ class Gateway:
                 if valid_reply:
                     self.answered += 1
                     self._outcomes.append((began, True))
+                    loop_hit = self._tool_loop_breaker.observe(entry.get("reply"))
+                    if loop_hit is not None and not self.tool_loop_aborted:
+                        self.tool_loop_aborted = True
+                        self.tool_loop_reason = loop_hit
+                        self.degenerate_aborts += 1
+                        entry["tool_loop_aborted"] = loop_hit
                     queued = float(entry.get("queued_seconds") or 0.0)
                     if queued >= 0.5:
                         q_stop = (min(ended, began + queued) if (ended is not None and ended > began)
@@ -1454,6 +1631,30 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:
             self._forward("POST")
 
+        def _enter_admitted(self) -> int | None:
+            reason = gateway.refusal()
+            if reason:
+                with gateway._lock:
+                    gateway.refused += 1
+                    if "deadline" in reason:
+                        gateway.deadline_refused = True
+                    if "token budget" in reason:
+                        gateway.token_budget_refused = True
+                # "quota exhausted" is what DSH classifies as QUOTA, which it does not retry: waiting changes
+                # nothing here, and the session's retry policy would otherwise keep it for minutes
+                self._json(429, f"session quota exhausted: {reason}")
+                return None
+            ident = gateway._enter()
+            if ident is None:
+                now_awake = clock.now()
+                eff = gateway.effective_deadline(now_awake)
+                if eff is not None and now_awake >= eff:
+                    with gateway._lock:
+                        gateway.deadline_refused = True
+                self._json(429, "session quota exhausted: the session has ended")
+                return None
+            return ident
+
         def _forward(self, method: str) -> None:
             try:
                 body = _read_request_body(self.rfile, self.headers, MAX_REQUEST_BYTES) if method == "POST" else b""
@@ -1465,6 +1666,26 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 return self._json(400, f"malformed request body: {error}")
             if self._token() != gateway.token:
                 return self._json(401, "unauthorized")
+            raw_prefix_sub = self.path[len(PREFIX):].split("?", 1)[0] if self.path.startswith(PREFIX + "/") else ""
+            norm_prefix_sub = posixpath.normpath(unquote(raw_prefix_sub)) if raw_prefix_sub.startswith("/") else ""
+            use_hybrid_search = bool(
+                gateway.search_mode in ("hybrid", "free")
+                and (norm_prefix_sub == SEARCH_PATH.rstrip("/") or norm_prefix_sub.startswith(SEARCH_PATH))
+            )
+            if use_hybrid_search:
+                if not gateway.permits(method, PREFIX, raw_prefix_sub):
+                    with gateway._lock:
+                        gateway.refused += 1
+                    return self._json(403, f"{method} {self.path} is not open in this session: only chat completions "
+                                           "on the session's own route, and web search")
+                ident = self._enter_admitted()
+                if ident is None:
+                    return
+                try:
+                    self._handle_hybrid_search(method, body, norm_prefix_sub)
+                finally:
+                    gateway._leave(ident)
+                return
             found = gateway.upstream_for(self.path)
             if found is None:
                 return self._json(404, f"unknown route {self.path}")
@@ -1482,27 +1703,77 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     "web search authentication already failed repeatedly in this session; "
                     "skipping further upstream search calls",
                 )
-            reason = gateway.refusal()
-            if reason:
-                with gateway._lock:
-                    gateway.refused += 1
-                    if "deadline" in reason:
-                        gateway.deadline_refused = True
-                # "quota exhausted" is what DSH classifies as QUOTA, which it does not retry: waiting changes
-                # nothing here, and the session's retry policy would otherwise keep it for minutes
-                return self._json(429, f"session quota exhausted: {reason}")
-            ident = gateway._enter()
+            ident = self._enter_admitted()
             if ident is None:
-                now_awake = clock.now()
-                eff = gateway.effective_deadline(now_awake)
-                if eff is not None and now_awake >= eff:
-                    with gateway._lock:
-                        gateway.deadline_refused = True
-                return self._json(429, "session quota exhausted: the session has ended")
+                return
             try:
                 self._relay(method, body, found, ident)
             finally:
                 gateway._leave(ident)
+
+        def _handle_hybrid_search(self, method: str, body: bytes, subpath: str) -> None:
+            started, awake = time.monotonic(), clock.now()
+            req_obj: Any = None
+            try:
+                req_obj = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                req_obj = {}
+            entry: dict[str, Any] = {
+                "at": time.time(),
+                "path": subpath,
+                "method": method,
+                "route": "deepseek",
+                "request": req_obj,
+            }
+            if isinstance(req_obj, dict):
+                entry["model"] = req_obj.get("model")
+            ds_up = gateway._upstreams.get(PREFIX)
+            ds_url = ds_up[0].geturl() if ds_up is not None else None
+            ds_key = ds_up[1] if ds_up is not None else None
+            eff_dl = gateway.effective_deadline(awake)
+            remaining = (eff_dl - awake) if eff_dl is not None else float(gateway.upstream_timeout)
+            search_timeout = max(3.0, min(15.0, float(remaining)))
+            outcome = execute_hybrid_search(
+                request_body=req_obj if isinstance(req_obj, dict) else {},
+                request_bytes=body,
+                subpath=subpath,
+                mode=gateway.search_mode or "hybrid",
+                deepseek_upstream=ds_url,
+                deepseek_key=ds_key,
+                deepseek_headers={k: v for k, v in self.headers.items()},
+                proxy=gateway.proxy.geturl() if gateway.proxy is not None else None,
+                timeout=search_timeout,
+                free_backends=gateway._free_search_backends,
+                cancel=gateway._close_event,
+            )
+            entry["status"] = outcome.status
+            entry["seconds"] = round(time.monotonic() - started, 3)
+            entry["reply"] = outcome.body
+            entry["search_mode"] = outcome.mode
+            entry["search_backends"] = outcome.backends_succeeded
+            entry["search_backend_counts"] = outcome.backend_counts
+            if outcome.backends_failed:
+                entry["search_backends_failed"] = outcome.backends_failed
+            if outcome.cached:
+                entry["search_cached"] = True
+            if outcome.deepseek_status is not None:
+                entry["deepseek_search_status"] = outcome.deepseek_status
+            if outcome.deepseek_auth_failed:
+                entry["deepseek_search_auth_failed"] = True
+            if outcome.deepseek_skipped_cooldown:
+                entry["deepseek_search_skipped_cooldown"] = True
+            if outcome.usage:
+                entry["usage"] = outcome.usage
+            if outcome.status != 200:
+                entry["error"] = f"hybrid search returned HTTP {outcome.status}"
+            gateway.record(entry, started=awake, ended=clock.now(), content_type="application/json")
+            data = json.dumps(outcome.body, ensure_ascii=False).encode("utf-8")
+            with contextlib.suppress(OSError):
+                self.send_response(outcome.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
 
         def _relay(self, method: str, body: bytes, found: tuple[str, tuple[Any, str, dict[str, str]]],
                    ident: int) -> None:

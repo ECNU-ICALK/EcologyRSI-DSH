@@ -70,7 +70,10 @@ VALIDATION_ROLES = frozenset({"holdout"})
 # tool server); they die with the session, but credentials never belong in training data.
 REDACT = (
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}"), r"\1<redacted>"),
-    (re.compile(r"((?:API_KEY|API_TOKEN|SECRET)[A-Z_]*\s*[=:]\s*\\?[\"']?)[A-Za-z0-9._~+/=-]{12,}"), r"\1<redacted>"),
+    (
+        re.compile(r"((?:API_KEY|API_TOKEN|SECRET)[A-Z_]*\\?[\"']?\s*[=:]\s*\\?[\"']?)[A-Za-z0-9._~+/=-]{12,}"),
+        r"\1<redacted>",
+    ),
     (re.compile(r"\bsk-[A-Za-z0-9]{20,}"), "<redacted-key>"),
 )
 MESSAGE_KEYS = ("role", "content", "reasoning_content", "tool_calls", "tool_call_id", "name")
@@ -271,6 +274,12 @@ def _episode_meta(record: dict[str, Any]) -> dict[str, Any]:
     usable_score = score_usable(scored.get("status"), scored.get("rejudged"))
     finite_score = isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score)
     ratchet = bool(scored.get("auto_ratchet"))
+    model_tools = record.get("model_tools")
+    extra_model = (
+        {"model_tools_enabled": bool(model_tools.get("enabled", True))}
+        if isinstance(model_tools, dict)
+        else {}
+    )
     return {
         "kind": "episode", "session": record["episode"], "task": record["task_id"],
         "harness": (record.get("harness") or {}).get("digest"), "model": record.get("model"),
@@ -292,6 +301,7 @@ def _episode_meta(record: dict[str, Any]) -> dict[str, Any]:
         "auto": bool(scored.get("auto")),
         "auto_ratchet": ratchet,
         "start": bool(scored.get("start")),
+        **extra_model,
     }
 
 

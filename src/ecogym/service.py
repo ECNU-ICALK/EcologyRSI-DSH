@@ -108,16 +108,26 @@ def _str_tuple(value: Any) -> tuple[str, ...]:
     return parse_model_ring(value)
 
 
+def _id_tuple(value: Any) -> tuple[str, ...]:
+    from .episodes.models import parse_id_tuple
+
+    return parse_id_tuple(value)
+
+
 _HARNESS_REF = re.compile(r"^(?:seed|[0-9a-f]{4,64})$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]", "::1"})
 
 EVOLVE_FIELDS = {"harness": str, "generations": _int, "candidates": _int, "repeats": _int, "minutes": _float,
-                 "tokens": _int, "model": str, "evolver_minutes": _float, "evolver_tokens": _int, "evolver_model": str,
+                 "tokens": _int, "model": str, "episode_reasoning_effort": str, "evolver_minutes": _float,
+                 "evolver_tokens": _int, "evolver_model": str,
                  "evolver_models": _str_tuple, "concurrency": _int, "retries": _int, "outage_minutes": _float,
                  "auto_resume": _flag, "check_adoptions": _flag, "method_research": str, "local_selection": str,
                  "template_fast_track": _flag, "auto_fast_track": _flag, "early_prune": _flag,
                  "beam_width": _int, "reuse_incumbent": _flag,
-                 "use_prior_runs": _flag, "relay_stages": _int, "relay_batch": _int, "relay_candidates": _int}
+                 "use_prior_runs": _flag, "relay_stages": _int, "relay_batch": _int, "relay_candidates": _int,
+                 "model_tools_enabled": _flag, "model_pretrained_enabled": _flag, "model_training_enabled": _flag,
+                 "enabled_models": _id_tuple, "model_device": str, "model_train_seconds": _float,
+                 "model_max_trains_per_gen": _int}
 LIMIT_FIELDS = {"fit_seconds": _float, "forecast_seconds": _float, "total_seconds": _float}
 TIMEOUT_FIELDS = {"connect_timeout": _float, "upstream_timeout": _float, "stream_timeout": _float,
                   "call_timeout": _float, "stream_call_timeout": _float, "wrap_up_grace": _float,
@@ -200,6 +210,14 @@ ROUTES = (
           body=True),
     Route("POST", "models/benchmark", "model_benchmark", "模型",
           "{models, probes, concurrency}：串行与并发实测多路模型的流式工具调用稳定性与延迟", body=True),
+    Route("GET", "models/tools", "model_tools", "模型",
+          "探测预测模型工具运行时、后端算力设备与开源模型/训练器就绪状态"),
+    Route("POST", "models/tools/check", "model_tool_check", "模型",
+          "{model_id, device?}：检测单个预测模型工具或训练器能否运行（结果缓存十分钟）", body=True),
+    Route("GET", "models/artifacts", "model_artifacts", "模型",
+          "已保存的不可变独立模型制品列表（无 pickle）"),
+    Route("GET", "models/artifacts/{digest}", "model_artifact_detail", "模型",
+          "单个独立模型制品的完整清单、训练任务、权重哈希与样本外指标"),
     Route("GET", "expert", "expert", "专家", "智能体提给专家的问题、回答和主动提示"),
     Route("POST", "expert/answer", "expert_answer", "专家", "回答一个问题 {question, text, by}", status=201, body=True),
     Route("POST", "expert/note", "expert_note", "专家", "写一条主动提示 {scope, text, by}", status=201, body=True),
@@ -482,6 +500,7 @@ class Service:
         self._cancels: dict[str, threading.Event] = {}  # holdout verifications
         self._exporting: dict[str, threading.Thread] = {}
         self._model_checks: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._model_tool_checks: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
         self._closing = threading.Event()  # set by close: background loops end
         self._resume_notes: dict[str, dict[str, Any]] = {}  # run id -> what the last automatic-resume look found
         # Incremental (file, seq, hash)-verified read model cache: avoids O(N) refolding on polls while
@@ -522,6 +541,9 @@ class Service:
         with self._state_lock:
             for key in [k for k, (stamp, _) in list(self._model_checks.items()) if now - stamp >= MODEL_CHECK_SECONDS]:
                 self._model_checks.pop(key, None)
+            for key in [k for k, (stamp, _) in list(self._model_tool_checks.items())
+                        if now - stamp >= MODEL_CHECK_SECONDS]:
+                self._model_tool_checks.pop(key, None)
             for store in (self._errors, self._resume_notes):
                 while len(store) > MAX_TRACKED_ERRORS:
                     store.pop(next(iter(store)), None)
@@ -643,6 +665,7 @@ class Service:
 
     def catalog(self) -> dict[str, Any]:
         from .episodes import providers
+        from .episodes.models import probe_capabilities
         from .evolution import EvolveConfig
         from .evolution.methods import MethodRegistry
         from .harness import HarnessError, resolve
@@ -663,6 +686,7 @@ class Service:
             "ledger": str(self.ledger_path),
             "harness_model": harness_model,
             "models": providers.describe(),  # model routes for the pickers: DeepSeek and DSH's providers
+            "model_tools": probe_capabilities(),
             "tasks": [_task_entry(task) for task in task_specs()],
             "suites": [_suite_entry(suite) for suite in suite_specs()],
             "evolve_defaults": {
@@ -935,7 +959,7 @@ class Service:
         too. ``expect``: only if the run's newest event is still that one (the automatic resume decided on it)."""
 
         from .evolution import Evolution, EvolveConfig, fold
-        from .evolution.loop import RunBusy, claim_resume
+        from .evolution.loop import RunBusy, _preflight_model_tools, claim_resume
 
         with self._jobs:
             if self._closing.is_set():  # close() takes its snapshot of the runs under _jobs after setting this
@@ -951,6 +975,7 @@ class Service:
                 if concurrency is not None:
                     cfg_dict["concurrency"] = concurrency
                 evolution = Evolution(EvolveConfig.from_dict(cfg_dict), self.ledger_path)
+                _preflight_model_tools(evolution.config)
             except (KeyError, TypeError, ValueError, OSError) as error:
                 raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
             try:  # the run reads as running in this process from here on, for every other process too
@@ -1450,6 +1475,82 @@ class Service:
         )
         return {"probes": probes, "concurrency": concurrency, "results": rows, "recommended": recommended}
 
+    def model_tools(self) -> dict[str, Any]:
+        """Refresh hardware, ``model-python`` runtime, and open-source predictive model capabilities."""
+
+        from .episodes.models import invalidate_capability_cache, probe_capabilities
+
+        with self._state_lock:
+            self._model_tool_checks.clear()
+        invalidate_capability_cache()
+        return probe_capabilities(refresh=True)
+
+    def model_tool_check(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Smoke-check one predictive model tool or trainer (successful checks cached 10 min)."""
+
+        from .episodes.models import VALID_MODEL_DEVICES, check_model_tool
+
+        model_id = str(body.get("model_id") or "").strip()
+        if not model_id:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "model_id is required")
+        raw_device = body.get("device")
+        device = str(raw_device).strip().lower() if raw_device not in (None, "") else "auto"
+        if device not in VALID_MODEL_DEVICES:
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"device must be one of {', '.join(VALID_MODEL_DEVICES)}")
+        refresh = _flag(body.get("refresh")) if body.get("refresh") not in (None, "") else False
+        cache_key = (model_id, device)
+        if not refresh:
+            with self._state_lock:
+                cached = self._model_tool_checks.get(cache_key)
+            if cached is not None and time.monotonic() - cached[0] < MODEL_CHECK_SECONDS:
+                return {**cached[1], "cached": True}
+        result = check_model_tool(model_id, device=device, use_cache=not refresh)
+        if result.get("ok"):
+            with self._state_lock:
+                self._model_tool_checks[cache_key] = (time.monotonic(), dict(result))
+        return result
+
+    def model_artifacts(self) -> list[dict[str, Any]]:
+        """List stored standalone model artifact manifests (newest first)."""
+
+        from .episodes.models import list_artifacts
+
+        return list_artifacts()
+
+    def model_artifact_detail(self, digest: str) -> dict[str, Any]:
+        """Return one standalone model artifact manifest (with verified read-only trainer source), or 404."""
+
+        from .episodes.models import TRAINER_SOURCE_FILENAME, ArtifactError, ArtifactStore
+
+        store = ArtifactStore()
+        manifest = store.get(digest)
+        if manifest is None:
+            raise ApiError(HTTPStatus.NOT_FOUND, f"no model artifact {digest}")
+        out = dict(manifest)
+        art_dir: Path | None = None
+        with contextlib.suppress(ArtifactError):
+            art_dir = store.artifact_dir(digest)
+        has_ts_meta = out.get("trainer_source_file") is not None or out.get("trainer_source_sha256") is not None
+        ts_path = (art_dir / TRAINER_SOURCE_FILENAME) if art_dir is not None else None
+        has_ts_file = bool(ts_path is not None and (ts_path.exists() or ts_path.is_symlink()))
+        if has_ts_meta or has_ts_file:
+            try:
+                src = store.read_trainer_source(digest, require_prefix_stage=False)
+                if src is not None:
+                    max_chars = 200_000
+                    if len(src) > max_chars:
+                        out["trainer_source"] = src[:max_chars]
+                        out["trainer_source_truncated"] = True
+                    else:
+                        out["trainer_source"] = src
+                elif has_ts_file:
+                    out["trainer_source_error"] = (
+                        f"artifact {digest[:12]}: unexpected {TRAINER_SOURCE_FILENAME} not declared in manifest"
+                    )
+            except (ArtifactError, OSError) as exc:
+                out["trainer_source_error"] = str(exc)
+        return out
+
     def expert(self) -> dict[str, Any]:
         from .episodes import expert
 
@@ -1628,6 +1729,12 @@ class Service:
                     ledger.append(run_id, "evolve_failed", {"error": "the service stopped while a step was still "
                                                                      "running", "stopped": True,
                                                             "reason": evolutions[run_id].stop_reason})
+        try:
+            from .episodes.models import shutdown_model_broker
+
+            shutdown_model_broker()
+        except Exception:
+            pass
         return not busy
 
     def _run_view(self, ledger: Ledger, run_id: str) -> dict[str, Any]:

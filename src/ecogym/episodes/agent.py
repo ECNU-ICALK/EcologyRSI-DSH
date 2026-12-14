@@ -15,11 +15,13 @@ The DSH kernel is never modified: a harness only chooses the options in
 fixed by this module. The model may be any runnable route of the user's DSH
 (``ecogym.episodes.providers``): the session's DSH then knows that one route,
 pointed at the gateway, and the real endpoint and key stay on the host. Web
-search uses DeepSeek's API and is switched off when no DeepSeek key exists.
+search runs through the host gateway (hybrid DeepSeek + free multi-source by
+default) and can be disabled via ``ECOGYM_DISABLE_WEB_SEARCH=1``.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -43,6 +45,7 @@ from . import providers
 from .gateway import PREFIX, ROUTE_PREFIX, Gateway, GatewayTimeouts
 from .mcp import McpServer, Tool
 from .sandbox import Runtime, agent_profile, confine_agent, thread_limits
+from .search import DISABLE_WEB_SEARCH_ENV, SEARCH_MODE_ENV, resolve_search_mode, web_search_disabled
 from .trajectory import store
 
 ROUTE_KEY = "ECOGYM_ROUTE_API_KEY"  # the session's token for a provider route (never a real key)
@@ -64,8 +67,15 @@ class AgentSpec:
     parallel_tool_calls: int = 10
 
     @classmethod
-    def of(cls, options: AgentOptions, model: str | None = None) -> AgentSpec:
-        return cls(model or options.model, options.reasoning_effort, options.web_search, options.subagent_depth,
+    def of(
+        cls,
+        options: AgentOptions,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> AgentSpec:
+        effort = reasoning_effort if reasoning_effort is not None else options.reasoning_effort
+        web_search = False if web_search_disabled() else options.web_search
+        return cls(model or options.model, effort, web_search, options.subagent_depth,
                    options.parallel_tool_calls)
 
 
@@ -101,7 +111,9 @@ class Session:
     # tool and model calls still running when the session was sealed: they record nothing more, so its numbers
     # may miss what they did (0 normally; see run_agent)
     unsettled: int = 0
-    degenerate_aborts: int = 0  # SSE streams terminated due to degenerate model repetition loops
+    degenerate_aborts: int = 0  # SSE streams or tool-call loops terminated due to degenerate model repetition
+    token_budget_refused: bool = False  # True when gateway refused calls due to session token budget exhaustion
+    tool_loop_aborted: bool = False  # True when cross-turn repetitive/no-op tool-call breaker tripped
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -120,16 +132,24 @@ def make_gateway(trajectory: Path, *, tokens: int, deadline: float, model: str,
     extra = {}
     if route.provider != providers.DEEPSEEK:
         extra[route.provider] = (route.base_url, resolve_secret(route.key_env), route.headers)
-    needs_deepseek = route.provider == providers.DEEPSEEK or has_secret(providers.DEEPSEEK_KEY)
+    search_mode = resolve_search_mode()
+    search_disabled = search_mode == "off"
+    needs_deepseek = route.provider == providers.DEEPSEEK or (
+        search_mode in ("hybrid", "deepseek") and has_secret(providers.DEEPSEEK_KEY)
+    )
     chat = PREFIX if route.provider == providers.DEEPSEEK else ROUTE_PREFIX + route.provider
     to = timeouts or GatewayTimeouts()
-    return Gateway(key=resolve_secret(providers.DEEPSEEK_KEY) if needs_deepseek else None,
-                   token=secrets.token_urlsafe(24), log_path=trajectory / "llm_calls.jsonl", token_budget=tokens,
-                   deadline=deadline, proxy=os.environ.get("ECOGYM_UPSTREAM_PROXY") or None, routes=extra, chat=chat,
-                   connect_timeout=to.connect_timeout, upstream_timeout=to.upstream_timeout,
-                   stream_timeout=to.stream_timeout, call_timeout=to.call_timeout,
-                   stream_call_timeout=to.stream_call_timeout,
-                   stall_compensation_cap=stall_compensation_cap, grace_seconds=grace_seconds)
+    gateway = Gateway(key=resolve_secret(providers.DEEPSEEK_KEY) if needs_deepseek else None,
+                      token=secrets.token_urlsafe(24), log_path=trajectory / "llm_calls.jsonl", token_budget=tokens,
+                      deadline=deadline, proxy=os.environ.get("ECOGYM_UPSTREAM_PROXY") or None, routes=extra, chat=chat,
+                      connect_timeout=to.connect_timeout, upstream_timeout=to.upstream_timeout,
+                      stream_timeout=to.stream_timeout, call_timeout=to.call_timeout,
+                      stream_call_timeout=to.stream_call_timeout,
+                      stall_compensation_cap=stall_compensation_cap, grace_seconds=grace_seconds,
+                      search_mode=search_mode)
+    if search_disabled:
+        gateway.search_enabled = False
+    return gateway
 
 
 # DSH's default retries a failed model call 5 times over about 15 s, which gives up inside a provider's error
@@ -157,7 +177,10 @@ def _model_rows(agent: AgentSpec, gateway: Gateway) -> str:
 def dsh_patch(agent: AgentSpec, *, home: Path, skills: Path, gateway: Gateway, mcp: McpServer,
               tool_call_timeout_ms: int = 2_400_000, search_timeout_ms: int = 180_000) -> str:
     thinking = "disabled" if agent.reasoning_effort == "off" else "enabled"
-    search = agent.web_search and gateway.has_deepseek  # web search runs on DeepSeek's API
+    # Web search runs through the host gateway (hybrid DeepSeek + free multi-source by default)
+    # and can be disabled via ECOGYM_DISABLE_WEB_SEARCH or ECOGYM_SEARCH_MODE=off.
+    has_search = bool(getattr(gateway, "has_search", gateway.has_deepseek))
+    search = agent.web_search and has_search and not web_search_disabled()
     rows = f"""- id: credentials
   config:
     path: {json.dumps(str(home / '.credentials.yaml'))}
@@ -508,7 +531,8 @@ def install_shims(root: Path, runtime: Runtime, system_path: str) -> Path | None
     return shims_dir
 
 
-def session_env(root: Path, runtime: Runtime, gateway: Gateway) -> dict[str, str]:
+def session_env(root: Path, runtime: Runtime, gateway: Gateway, *,
+                model_context: Any | None = None) -> dict[str, str]:
     assert runtime.dsh is not None
     parts = [str(runtime.dsh.parent), str(runtime.python.parent), "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
     shims = root / "shims"
@@ -517,14 +541,35 @@ def session_env(root: Path, runtime: Runtime, gateway: Gateway) -> dict[str, str
     env = {"PATH": os.pathsep.join(parts), "HOME": str(root / "home"), "DSH_HOME": str(root / "home"),
            "TMPDIR": str(root / "tmp"), "LANG": "en_US.UTF-8", "DSH_PERMISSION_MODE": "danger-full-access",
            "DEEPSEEK_API_KEY": gateway.token, ROUTE_KEY: gateway.token,
-           "DEEPSEEK_BASE_URL": gateway.base_url, "DEEPSEEK_SEARCH_BASE_URL": gateway.base_url + "/anthropic/v1",
+           "DEEPSEEK_BASE_URL": gateway.base_url,
            "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost", "PYTHONDONTWRITEBYTECODE": "1",
            **thread_limits()}
+    if not web_search_disabled():
+        env["DEEPSEEK_SEARCH_BASE_URL"] = gateway.base_url + "/anthropic/v1"
     # Let episode probe/backtest scripts import ``predictor`` and ``ecotk`` from any cwd inside ``work/``
     # (Python searches cwd/script dir before PYTHONPATH, and the judge uses -P -s -B with its own clean env).
+    # In Mode B, ``root/pyshims`` (hosting ``ecogym_models.py``) is prepended before ``work/submission``.
+    py_paths: list[str] = []
+    pyshims = root / "pyshims"
+    if pyshims.is_dir():
+        py_paths.append(str(pyshims))
     submission = root / "work" / "submission"
     if submission.is_dir():
-        env["PYTHONPATH"] = str(submission)
+        py_paths.append(str(submission))
+    if py_paths:
+        env["PYTHONPATH"] = os.pathsep.join(py_paths)
+    if model_context is not None and getattr(model_context, "enabled", False):
+        from .models import BROKER_AUTH_FILE_ENV, BROKER_URL_ENV, write_broker_auth_file
+
+        broker_url = getattr(model_context, "broker_url", None)
+        broker_token = getattr(model_context, "broker_token", None)
+        if broker_url:
+            env[BROKER_URL_ENV] = str(broker_url)
+        if broker_token:
+            # Write session-private 0600 auth file outside work/ so DSH subprocess env scrubbing
+            # (which strips *KEY|PASSWORD|SECRET|TOKEN*) never breaks ecogym_models in bash.
+            auth_path = write_broker_auth_file(root, url=str(broker_url or ""), token=str(broker_token))
+            env[BROKER_AUTH_FILE_ENV] = str(auth_path)
     return env
 
 
@@ -611,7 +656,8 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
               cancel: threading.Event | None = None,
               follow_up: Callable[[int, str], str | None] | None = None,
               on_close: Callable[[], None] | None = None, programs: Path | None = None,
-              tool_call_timeout_ms: int | None = None) -> Session:
+              tool_call_timeout_ms: int | None = None,
+              model_context: Any | None = None) -> Session:
     """Run one session to completion or the deadline; ``on_start`` gets the DSH version and sandbox profile.
 
     ``deadline`` is on the awake clock (``ecogym.kernel.clock.now()``), like the gateway's and the tools'.
@@ -645,7 +691,7 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
             mcp_log.write(json.dumps({"at": time.time(), **entry}, ensure_ascii=False) + "\n")
             mcp_log.flush()
 
-    gateway.search_enabled = agent.web_search
+    gateway.search_enabled = agent.web_search and not web_search_disabled()
     gateway.start()
     mcp = McpServer(tools, token=secrets.token_urlsafe(24), log=log_call).start()
     exit_code, killed, continuations = None, False, 0
@@ -678,8 +724,14 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
             os.pathsep.join([str(runtime.dsh.parent), str(runtime.python.parent), "/usr/bin", "/bin", "/usr/sbin",
                              "/sbin"]),
         )
-        env = session_env(root, runtime, gateway)
-        profile = agent_profile(root, [gateway.port, mcp.port], runtime, (stdout_path, stderr_path))
+        env = (session_env(root, runtime, gateway, model_context=model_context)
+               if model_context is not None else session_env(root, runtime, gateway))
+        ports = [gateway.port, mcp.port]
+        if model_context is not None and getattr(model_context, "enabled", False):
+            broker_port = getattr(model_context, "broker_port", None)
+            if isinstance(broker_port, int) and broker_port > 0 and broker_port not in ports:
+                ports.append(broker_port)
+        profile = agent_profile(root, ports, runtime, (stdout_path, stderr_path))
         if on_start is not None:
             on_start({"dsh": dsh_version(runtime.dsh, env), "profile": profile})
         for path in (stdout_path, stderr_path):
@@ -690,7 +742,7 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
             while text is not None:
                 gateway.mark_stopping(False)
                 offset = stdout_path.stat().st_size  # this session's reply starts here
-                argv = confine_agent(root, [gateway.port, mcp.port], runtime, root / "agent.sb",
+                argv = confine_agent(root, ports, runtime, root / "agent.sb",
                                      [str(runtime.dsh), "--profile", "headless", "--patch", str(patch), text],
                                      logs=(stdout_path, stderr_path))
                 process = subprocess.Popen(argv, cwd=root / "work", env=env, stdin=subprocess.DEVNULL,
@@ -714,7 +766,9 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                     exit_code = process.returncode if exit_code is None else exit_code
                 text = None
                 if (follow_up is not None and not killed and exit_code == 0 and gateway.answered
-                        and not getattr(gateway, "deadline_refused", False)):
+                        and not getattr(gateway, "deadline_refused", False)
+                        and not getattr(gateway, "token_budget_refused", False)
+                        and not getattr(gateway, "tool_loop_aborted", False)):
                     stdout.flush()
                     reply = _tail(stdout_path, offset)  # this session's reply, at most its last TAIL_BYTES
                     text = follow_up(continuations + 1, reply[-3000:])
@@ -741,6 +795,8 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                 _bound(path)
             except OSError:
                 traceback.print_exc()
+        with contextlib.suppress(OSError):
+            (root / ".ecogym_broker_auth").unlink(missing_ok=True)
         try:
             stored = store(root, trajectory, runtime.node_root / "bin" / "node", programs=programs)
         except Exception as error:  # a broken trajectory must not hide the session's own outcome
@@ -755,9 +811,13 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
     queued_seconds = round(float(queued_fn(ended)), 1) if callable(queued_fn) else 0.0
     lost_fn = getattr(gateway, "lost_seconds", None)
     lost_seconds = round(float(lost_fn(stalled_until)), 1) if callable(lost_fn) else stalled_seconds
+    budget_refused = bool(getattr(gateway, "token_budget_refused", False))
+    tool_loop_aborted = bool(getattr(gateway, "tool_loop_aborted", False))
     timed_out = (
         killed
         or bool(getattr(gateway, "deadline_refused", False))
+        or budget_refused
+        or tool_loop_aborted
         or (gateway.refused > 0 and ended >= final_deadline)
     )
     # not one call entered the gateway (``calls_started`` counts those still unrecorded when it closed), and none
@@ -780,7 +840,9 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                       lost_seconds=lost_seconds,
                       extended_seconds=extended_seconds,
                       unsettled=unsettled,
-                      degenerate_aborts=gateway.degenerate_aborts)
+                      degenerate_aborts=gateway.degenerate_aborts,
+                      token_budget_refused=budget_refused,
+                      tool_loop_aborted=tool_loop_aborted)
     if cancelled is not None:
         cancelled.session = session
         raise cancelled
@@ -789,5 +851,6 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
     return session
 
 
-__all__ = ["AgentCrashed", "AgentSpec", "Cancelled", "Session", "dsh_patch", "dsh_version", "install_shims",
-           "make_gateway", "run_agent", "session_env"]
+__all__ = ["DISABLE_WEB_SEARCH_ENV", "SEARCH_MODE_ENV", "AgentCrashed", "AgentSpec", "Cancelled", "Session",
+           "dsh_patch", "dsh_version", "install_shims", "make_gateway", "resolve_search_mode", "run_agent",
+           "session_env", "web_search_disabled"]

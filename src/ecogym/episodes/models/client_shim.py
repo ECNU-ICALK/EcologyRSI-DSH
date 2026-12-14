@@ -1,0 +1,565 @@
+"""Generator and installer for the self-contained numpy-only ``ecogym_models`` client shim.
+
+The generated module works transparently inside both execution sandboxes:
+1. Judge sandbox (``ECOGYM_JUDGE_MODEL_RPC=1``): speaks ``causal_stream/3`` reverse RPC via
+   ``_ecogym_judge_rpc`` and exchanges large tensors through ``run_dir/_ecogym_ipc/<id>.npz``.
+2. Agent sandbox (``ECOGYM_MODEL_BROKER_URL`` + ``ECOGYM_MODEL_BROKER_API_TOKEN``): communicates
+   with the host loopback HTTP broker submitting explicit visible arrays only.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from .broker import BROKER_AUTH_FILE_ENV, BROKER_TOKEN_ENV, BROKER_URL_ENV, IPC_DIRNAME
+
+JUDGE_RPC_ENV = "ECOGYM_JUDGE_MODEL_RPC"
+JUDGE_IPC_DIR_ENV = "ECOGYM_JUDGE_IPC_DIR"
+JUDGE_SHIM_FILENAME = "_ecogym_models_shim.py"
+
+_CLIENT_SHIM_SOURCE = f'''"""Unified Model-as-Tool client for EcologyRSI-DSH predictors and agent experiments.
+
+Zero heavy dependencies (stdlib + numpy only). Automatically routes calls through:
+- Judge reverse-RPC pipe + ``_ecogym_ipc/*.npz`` during sandboxed evaluation (Mode B).
+- Authenticated loopback HTTP broker during interactive agent workspace experiments (Mode B).
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import io
+import json
+import math
+import os
+import sys
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+JUDGE_RPC_ENV = {JUDGE_RPC_ENV!r}
+JUDGE_IPC_DIR_ENV = {JUDGE_IPC_DIR_ENV!r}
+BROKER_URL_ENV = {BROKER_URL_ENV!r}
+BROKER_TOKEN_ENV = {BROKER_TOKEN_ENV!r}
+BROKER_AUTH_FILE_ENV = {BROKER_AUTH_FILE_ENV!r}
+IPC_DIRNAME = {IPC_DIRNAME!r}
+_INLINE_REQ_MAX_BYTES = 1024  # cap raw nbytes and JSON wire size so control pipe stays < 2 KB
+_INLINE_REQ_MAX_JSON_BYTES = 1600
+
+
+class ModelToolError(RuntimeError):
+    """Raised when a model-tool call fails or model tools are disabled."""
+
+
+def _is_judge_mode() -> bool:
+    return os.environ.get(JUDGE_RPC_ENV) == "1"
+
+
+def _to_numeric_matrix(obj: Any, spec: dict[str, Any] | None = None) -> np.ndarray:
+    if isinstance(obj, np.ndarray):
+        arr = obj.astype(np.float64, copy=False)
+        return arr[:, None] if arr.ndim == 1 else arr
+    if hasattr(obj, "columns") and hasattr(obj, "to_numpy"):
+        cols = list(obj.columns)
+        numeric_cols = cols
+        if hasattr(obj, "select_dtypes"):
+            try:
+                selected = list(obj.select_dtypes(include=[np.number, "bool"]).columns)
+                if selected:
+                    numeric_cols = selected
+            except Exception:
+                numeric_cols = cols
+        if spec and isinstance(spec.get("targets"), (list, tuple)):
+            targets = [t for t in spec["targets"] if t in cols]
+            rest = [c for c in numeric_cols if c not in targets]
+            ordered = targets + rest
+            return np.asarray(obj[ordered].to_numpy(dtype=np.float64, copy=False), dtype=np.float64)
+        return np.asarray(obj[numeric_cols].to_numpy(dtype=np.float64, copy=False), dtype=np.float64)
+    if isinstance(obj, dict):
+        keys = list(obj.keys())
+        if spec and isinstance(spec.get("targets"), (list, tuple)):
+            targets = [t for t in spec["targets"] if t in keys]
+            rest = [k for k in keys if k not in targets]
+            keys = targets + rest
+        cols_arr = [np.asarray(obj[k], dtype=np.float64).reshape(-1) for k in keys]
+        return np.column_stack(cols_arr)
+    arr = np.asarray(obj, dtype=np.float64)
+    return arr[:, None] if arr.ndim == 1 else arr
+
+
+def _to_array(obj: Any) -> np.ndarray:
+    if isinstance(obj, np.ndarray):
+        return obj.astype(np.float64, copy=False)
+    if hasattr(obj, "to_numpy"):
+        return np.asarray(obj.to_numpy(dtype=np.float64, copy=False), dtype=np.float64)
+    return np.asarray(obj, dtype=np.float64)
+
+
+def _encode_npz_b64(arrays: dict[str, np.ndarray]) -> str:
+    buf = io.BytesIO()
+    clean = {{}}
+    for k, v in arrays.items():
+        arr = np.asarray(v)
+        if arr.dtype == object:
+            raise ModelToolError(f"object dtype array {{k!r}} is forbidden")
+        clean[str(k)] = arr
+    np.savez(buf, **clean)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _decode_npz_b64(encoded: str) -> dict[str, np.ndarray]:
+    buf = io.BytesIO(base64.b64decode(encoded.encode("ascii")))
+    out: dict[str, np.ndarray] = {{}}
+    with np.load(buf, allow_pickle=False) as loaded:
+        for name in loaded.files:
+            out[name] = loaded[name].copy()
+    return out
+
+
+def _decode_inline_array(raw: Any, shape: Any = None, dtype: Any = None) -> np.ndarray:
+    dt = np.dtype(str(dtype)) if dtype else np.float64
+    arr = np.asarray(raw, dtype=dt)
+    if shape is not None:
+        arr = arr.reshape(tuple(int(d) for d in shape))
+    return arr
+
+
+def _try_encode_inline_arrays(arrays: dict[str, np.ndarray]) -> dict[str, dict[str, Any]] | None:
+    """Encode small numeric arrays directly into RFC JSON (NaN -> None) to avoid per-call .npz disk I/O."""
+
+    total_bytes = 0
+    encoded: dict[str, dict[str, Any]] = {{}}
+    for k, v in arrays.items():
+        arr = np.asarray(v)
+        if arr.dtype == object:
+            raise ModelToolError(f"object dtype array {{k!r}} is forbidden")
+        total_bytes += int(arr.nbytes)
+        if total_bytes >= _INLINE_REQ_MAX_BYTES or np.issubdtype(arr.dtype, np.complexfloating):
+            return None
+        if np.issubdtype(arr.dtype, np.floating):
+            if np.isinf(arr).any():
+                return None
+            if np.isnan(arr).any():
+                def _clean(obj: Any) -> Any:
+                    if isinstance(obj, list):
+                        return [_clean(x) for x in obj]
+                    if isinstance(obj, float) and math.isnan(obj):
+                        return None
+                    return obj
+
+                data = _clean(arr.tolist())
+            else:
+                data = arr.tolist()
+        elif np.issubdtype(arr.dtype, np.integer) or arr.dtype == np.bool_:
+            data = arr.tolist()
+        else:
+            return None
+        encoded[str(k)] = {{"data": data, "shape": list(arr.shape), "dtype": str(arr.dtype)}}
+    if len(json.dumps(encoded, allow_nan=False).encode("utf-8")) > _INLINE_REQ_MAX_JSON_BYTES:
+        return None
+    return encoded
+
+
+def _ipc_dir() -> Path:
+    configured = os.environ.get(JUDGE_IPC_DIR_ENV, "").strip()
+    path = Path(configured) if configured else Path.cwd() / IPC_DIRNAME
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _call_judge_rpc(
+    method: str,
+    payload: dict[str, Any],
+    arrays: dict[str, np.ndarray] | None = None,
+) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    rpc = sys.modules.get("_ecogym_judge_rpc")
+    if rpc is None or not callable(getattr(rpc, "call", None)):
+        raise ModelToolError("judge reverse-RPC bridge (_ecogym_judge_rpc) is unavailable")
+
+    ipc: Path | None = None
+    req_path: Path | None = None
+    wire_payload = dict(payload)
+    try:
+        if arrays:
+            inline_req = _try_encode_inline_arrays(arrays)
+            if inline_req is not None:
+                wire_payload["arrays_inline"] = inline_req
+            else:
+                ipc = _ipc_dir()
+                fname = f"req_{{uuid.uuid4().hex[:12]}}.npz"
+                req_path = ipc / fname
+                clean = {{}}
+                for k, v in arrays.items():
+                    arr = np.asarray(v)
+                    if arr.dtype == object:
+                        raise ModelToolError(f"object dtype array {{k!r}} is forbidden")
+                    clean[str(k)] = arr
+                with req_path.open("wb") as stream:
+                    np.savez(stream, **clean)
+                wire_payload["ipc_file"] = fname
+
+        resp = rpc.call(method, wire_payload)
+        if not isinstance(resp, dict) or not resp.get("ok"):
+            raise ModelToolError(str((resp or {{}}).get("error") or f"judge tool_call {{method!r}} failed"))
+
+        result = dict(resp.get("result") or {{}})
+        out_arrays: dict[str, np.ndarray] = {{}}
+        resp_ipc_name = result.pop("result_ipc", None)
+        if resp_ipc_name:
+            if ipc is None:
+                ipc = _ipc_dir()
+            resp_path = ipc / str(resp_ipc_name)
+            try:
+                with np.load(resp_path, allow_pickle=False) as loaded:
+                    for name in loaded.files:
+                        out_arrays[name] = loaded[name].copy()
+            finally:
+                with contextlib.suppress(OSError):
+                    resp_path.unlink()
+        if "predictions_inline" in result and "predictions" not in out_arrays:
+            out_arrays["predictions"] = _decode_inline_array(
+                result.pop("predictions_inline"),
+                result.pop("shape", None),
+                result.pop("dtype", None),
+            )
+        return result, out_arrays
+    finally:
+        if req_path is not None and req_path.exists():
+            with contextlib.suppress(OSError):
+                req_path.unlink()
+
+
+def _resolve_broker_credentials() -> tuple[str, str]:
+    url = os.environ.get(BROKER_URL_ENV, "").strip().rstrip("/")
+    token = os.environ.get(BROKER_TOKEN_ENV, "").strip()
+    auth_file = os.environ.get(BROKER_AUTH_FILE_ENV, "").strip()
+    if auth_file:
+        try:
+            raw = Path(auth_file).read_text(encoding="utf-8").strip()
+            if raw:
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    file_tok = str(parsed.get(BROKER_TOKEN_ENV) or parsed.get("token") or "").strip()
+                    file_url = str(parsed.get(BROKER_URL_ENV) or parsed.get("url") or "").strip().rstrip("/")
+                    if file_tok:
+                        token = file_tok
+                    if file_url and not url:
+                        url = file_url
+                elif not token:
+                    token = raw
+        except OSError:
+            pass
+    return url, token
+
+
+def _call_http_broker(
+    method: str,
+    payload: dict[str, Any],
+    arrays: dict[str, np.ndarray] | None = None,
+) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    url, token = _resolve_broker_credentials()
+    if not url or not token:
+        raise ModelToolError(
+            "ecogym_models is disabled (Mode A) or broker credentials are missing; "
+            "enable model_tools_enabled=True to use model tools"
+        )
+    body: dict[str, Any] = {{"method": method, "payload": payload}}
+    if arrays:
+        body["arrays_npz_b64"] = _encode_npz_b64(arrays)
+    raw = json.dumps(body, allow_nan=False).encode("utf-8")
+    req = urllib.request.Request(
+        f"{{url}}/v1/rpc",
+        data=raw,
+        method="POST",
+        headers={{
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {{token}}",
+        }},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            parsed = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")
+        try:
+            err_msg = json.loads(detail).get("error", detail)
+        except ValueError:
+            err_msg = detail
+        raise ModelToolError(f"broker HTTP {{exc.code}}: {{err_msg}}") from None
+    except Exception as exc:
+        raise ModelToolError(f"broker HTTP call failed: {{type(exc).__name__}}: {{exc}}") from None
+
+    if not parsed.get("ok"):
+        raise ModelToolError(str(parsed.get("error") or f"broker call {{method!r}} failed"))
+    result = dict(parsed.get("result") or {{}})
+    out_arrays = _decode_npz_b64(parsed["arrays_npz_b64"]) if parsed.get("arrays_npz_b64") else {{}}
+    if "predictions_inline" in result and "predictions" not in out_arrays:
+        out_arrays["predictions"] = _decode_inline_array(
+            result.pop("predictions_inline"),
+            result.pop("shape", None),
+            result.pop("dtype", None),
+        )
+    return result, out_arrays
+
+
+def _dispatch(
+    method: str,
+    payload: dict[str, Any],
+    arrays: dict[str, np.ndarray] | None = None,
+) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    if _is_judge_mode():
+        return _call_judge_rpc(method, payload, arrays)
+    return _call_http_broker(method, payload, arrays)
+
+
+def _restore_forecasts(raw: dict[str, Any]) -> dict[str, list[float]]:
+    out: dict[str, list[float]] = {{}}
+    for k, vals in raw.items():
+        out[str(k)] = [float("nan") if v is None else float(v) for v in vals]
+    return out
+
+
+def forecast_tsfm(
+    model_id: str,
+    history: Any,
+    spec: dict[str, Any],
+    *,
+    use_raw_history: bool = True,
+    covariates: Any = None,
+    future_covariates: Any = None,
+    context_length: int = 512,
+    max_covariates: int | None = None,
+    **params: Any,
+) -> dict[str, list[float]]:
+    """Forecast targets using a pretrained Time Series Foundation Model."""
+
+    wire_params = dict(params)
+    if max_covariates is not None:
+        wire_params["max_covariates"] = int(max_covariates)
+    if _is_judge_mode() and use_raw_history and covariates is None and future_covariates is None:
+        raw_payload: dict[str, Any] = {{
+            "model_id": str(model_id),
+            "source": "raw_history",
+            "context_length": int(context_length),
+            "params": wire_params,
+        }}
+        if isinstance(spec, dict) and spec:
+            raw_payload["spec"] = dict(spec)
+        result, _ = _dispatch("forecast_tsfm", raw_payload, None)
+        return _restore_forecasts(result["forecasts"])
+
+    arrays: dict[str, np.ndarray] = {{"history": _to_numeric_matrix(history, spec)}}
+    if covariates is not None:
+        arrays["covariates"] = _to_numeric_matrix(covariates)
+    if future_covariates is not None:
+        arrays["future_covariates"] = _to_numeric_matrix(future_covariates)
+    result, _ = _dispatch(
+        "forecast_tsfm",
+        {{
+            "model_id": str(model_id),
+            "source": "array",
+            "spec": dict(spec),
+            "context_length": int(context_length),
+            "params": wire_params,
+        }},
+        arrays,
+    )
+    return _restore_forecasts(result["forecasts"])
+
+
+def fit_tabular(
+    model_id: str,
+    X_train: Any,
+    y_train: Any,
+    *,
+    config: dict[str, Any] | None = None,
+    seed: int = 0,
+) -> str:
+    """Fit a tabular foundation model or tabular trainer in the host broker; returns an opaque handle."""
+
+    result, _ = _dispatch(
+        "fit_tabular",
+        {{"model_id": str(model_id), "config": dict(config or {{}}), "seed": int(seed)}},
+        {{"X_train": _to_array(X_train), "y_train": _to_array(y_train)}},
+    )
+    return str(result["handle"])
+
+
+def predict_tabular(handle: str, X_test: Any) -> np.ndarray:
+    """Predict with a previously fitted tabular model handle."""
+
+    _res, out = _dispatch("predict_tabular", {{"handle": str(handle)}}, {{"X_test": _to_array(X_test)}})
+    return out["predictions"]
+
+
+def predict_tabular_batch(requests: Any) -> list[np.ndarray]:
+    """Predict with multiple fitted tabular handles in one IPC round-trip.
+
+    Accepts a sequence of ``(handle, X_test)`` pairs or ``{{"handle": ..., "X_test": ...}}`` dicts.
+    Returns a list of prediction arrays matching the input order.
+    """
+
+    items: list[tuple[str, np.ndarray]] = []
+    for item in requests:
+        if isinstance(item, dict):
+            if "handle" not in item or "X_test" not in item:
+                raise ModelToolError("predict_tabular_batch dict item must contain 'handle' and 'X_test'")
+            items.append((str(item["handle"]), _to_array(item["X_test"])))
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            items.append((str(item[0]), _to_array(item[1])))
+        else:
+            raise ModelToolError("predict_tabular_batch items must be (handle, X_test) pairs")
+    if not items:
+        return []
+    if len(items) == 1:
+        return [predict_tabular(items[0][0], items[0][1])]
+    handles = [h for h, _ in items]
+    arrays = {{f"X_{{i}}": x for i, (_, x) in enumerate(items)}}
+    res, out = _dispatch("predict_tabular_batch", {{"handles": handles}}, arrays)
+    inline_batch = res.get("predictions_inline_batch")
+    if isinstance(inline_batch, list):
+        return [
+            _decode_inline_array(entry.get("data"), entry.get("shape"), entry.get("dtype"))
+            for entry in inline_batch
+        ]
+    count = int(res.get("count", len(items)))
+    return [out[f"pred_{{i}}"] for i in range(count)]
+
+
+def fit_sequence(
+    trainer_id: str,
+    history: Any,
+    spec: dict[str, Any],
+    *,
+    config: dict[str, Any] | None = None,
+    seed: int = 0,
+) -> str:
+    """Fit a sequence/SciML trainer strictly on causal history; returns an opaque handle."""
+
+    result, _ = _dispatch(
+        "fit_sequence",
+        {{
+            "trainer_id": str(trainer_id),
+            "spec": dict(spec),
+            "config": dict(config or {{}}),
+            "seed": int(seed),
+        }},
+        {{"history": _to_numeric_matrix(history, spec)}},
+    )
+    return str(result["handle"])
+
+
+def predict_sequence(handle: str, history_tail: Any, *, spec: dict[str, Any] | None = None) -> dict[str, list[float]]:
+    """Predict multi-horizon target forecasts from a fitted sequence handle."""
+
+    payload: dict[str, Any] = {{"handle": str(handle)}}
+    if spec is not None:
+        payload["spec"] = dict(spec)
+    result, _ = _dispatch("predict_sequence", payload, {{"history_tail": _to_numeric_matrix(history_tail, spec)}})
+    return _restore_forecasts(result["forecasts"])
+
+
+def predict_artifact(
+    digest: str,
+    payload: Any,
+    *,
+    spec: dict[str, Any] | None = None,
+) -> np.ndarray | dict[str, list[float]]:
+    """Run inference against an immutable verified standalone model artifact."""
+
+    _explicit_keys = ("X_test", "history_tail", "payload")
+    if isinstance(payload, dict):
+        if not payload:
+            raise ModelToolError("predict_artifact payload dict must not be empty")
+        if any(k in payload for k in _explicit_keys):
+            arrays = {{str(k): _to_array(v) for k, v in payload.items()}}
+        elif spec is not None:
+            arrays = {{"history_tail": _to_numeric_matrix(payload, spec)}}
+        else:
+            arrays = {{str(k): _to_array(v) for k, v in payload.items()}}
+    elif spec is not None and hasattr(payload, "columns"):
+        arrays = {{"history_tail": _to_numeric_matrix(payload, spec)}}
+    else:
+        arr = _to_array(payload)
+        arrays = {{"payload": arr}}
+    wire: dict[str, Any] = {{"digest": str(digest)}}
+    if spec is not None:
+        wire["spec"] = dict(spec)
+    result, out = _dispatch("predict_artifact", wire, arrays)
+    if result.get("output_kind") == "forecasts" or "forecasts" in result:
+        return _restore_forecasts(result["forecasts"])
+    return out["predictions"]
+
+
+def load_artifact_tensors(digest: str, *, filename: str | None = None) -> dict[str, np.ndarray]:
+    """Load verified pickle-free weight tensors from a standalone model artifact."""
+
+    payload: dict[str, Any] = {{"digest": str(digest)}}
+    if filename is not None:
+        payload["filename"] = str(filename)
+    _res, out = _dispatch("load_artifact_tensors", payload, None)
+    return out
+
+
+def list_available() -> dict[str, Any]:
+    """Return allowed pretrained models, trainers, and verified artifacts for this session."""
+
+    result, _ = _dispatch("list_available", {{}}, None)
+    return result
+
+
+__all__ = [
+    "ModelToolError",
+    "fit_sequence",
+    "fit_tabular",
+    "forecast_tsfm",
+    "list_available",
+    "load_artifact_tensors",
+    "predict_artifact",
+    "predict_sequence",
+    "predict_tabular",
+    "predict_tabular_batch",
+]
+'''
+
+
+def generate_client_shim_source() -> str:
+    """Return the complete Python source of the self-contained ``ecogym_models.py`` client."""
+
+    return _CLIENT_SHIM_SOURCE
+
+
+def install_pyshim(root: Path | str) -> Path:
+    """Write ``<root>/pyshims/ecogym_models.py`` for Agent workspace PYTHONPATH injection."""
+
+    target = Path(root) / "pyshims" / "ecogym_models.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(_CLIENT_SHIM_SOURCE, encoding="utf-8")
+    return target
+
+
+def install_judge_shim(run_dir: Path | str) -> Path:
+    """Write ``<run_dir>/_ecogym_models_shim.py`` and create ``<run_dir>/_ecogym_ipc/``."""
+
+    run_path = Path(run_dir)
+    (run_path / IPC_DIRNAME).mkdir(parents=True, exist_ok=True)
+    target = run_path / JUDGE_SHIM_FILENAME
+    target.write_text(_CLIENT_SHIM_SOURCE, encoding="utf-8")
+    return target
+
+
+__all__ = [
+    "JUDGE_IPC_DIR_ENV",
+    "JUDGE_RPC_ENV",
+    "JUDGE_SHIM_FILENAME",
+    "generate_client_shim_source",
+    "install_judge_shim",
+    "install_pyshim",
+]

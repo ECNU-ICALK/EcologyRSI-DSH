@@ -26,6 +26,21 @@ def _default_limit() -> int:
     return max(2, min(4, cpus))
 
 
+def _default_gpu_limit() -> int:
+    raw = os.environ.get("ECOGYM_MAX_GPU_JOBS", "").strip()
+    if raw.isascii() and raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return 1
+
+
+def _default_cpu_model_limit() -> int:
+    raw = os.environ.get("ECOGYM_MAX_CPU_MODEL_JOBS", "").strip()
+    if raw.isascii() and raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    cpus = os.cpu_count() or 2
+    return max(2, min(4, cpus))
+
+
 class ComputeGovernor:
     """Reconfigurable, cancel-aware host concurrency gate for judge subprocesses."""
 
@@ -35,6 +50,7 @@ class ComputeGovernor:
         self._configured = False
         self._in_use = 0
         self._peak = 0
+        self._held: dict[int, list[list[bool]]] = {}
 
     @property
     def capacity(self) -> int:
@@ -45,6 +61,11 @@ class ComputeGovernor:
     def peak(self) -> int:
         with self._cond:
             return self._peak
+
+    @property
+    def in_use(self) -> int:
+        with self._cond:
+            return self._in_use
 
     def configure(self, limit: int) -> None:
         """Update the concurrent slot cap dynamically (never blocks active holders)."""
@@ -72,6 +93,8 @@ class ComputeGovernor:
 
     @contextmanager
     def slot(self, cancel: threading.Event | None = None) -> Iterator[None]:
+        tid = threading.get_ident()
+        token = [True]
         with self._cond:
             while self._in_use >= self._capacity:
                 if cancel is not None and cancel.is_set():
@@ -80,23 +103,110 @@ class ComputeGovernor:
             if cancel is not None and cancel.is_set():
                 raise SlotCancelled("cancelled while acquiring a judge slot")
             self._in_use += 1
+            self._held.setdefault(tid, []).append(token)
             if self._in_use > self._peak:
                 self._peak = self._in_use
         try:
             yield
         finally:
             with self._cond:
-                self._in_use -= 1
+                stack = self._held.get(tid)
+                if stack and token in stack:
+                    stack.remove(token)
+                    if not stack:
+                        self._held.pop(tid, None)
+                if token[0]:
+                    token[0] = False
+                    self._in_use = max(0, self._in_use - 1)
+                    self._cond.notify()
+
+    @contextmanager
+    def yield_slot(self, cancel: threading.Event | None = None) -> Iterator[None]:
+        """Temporarily release a slot held by the current thread and re-acquire it on exit.
+
+        Used by a judge waiting on an external GPU/model broker call so sleeping predictor
+        subprocesses never starve other CPU judges. Safe no-op if the current thread does
+        not currently hold a slot (e.g. direct test invocations).
+        """
+
+        tid = threading.get_ident()
+        token: list[bool] | None = None
+        with self._cond:
+            stack = self._held.get(tid)
+            if stack:
+                for entry in reversed(stack):
+                    if entry[0]:
+                        token = entry
+                        break
+            if token is not None:
+                token[0] = False
+                self._in_use = max(0, self._in_use - 1)
                 self._cond.notify()
+        if token is None:
+            yield
+            return
+        body_exc = False
+        try:
+            yield
+        except BaseException:
+            body_exc = True
+            raise
+        finally:
+            with self._cond:
+                if cancel is not None and cancel.is_set():
+                    if not body_exc:
+                        raise SlotCancelled("cancelled while reacquiring a judge slot")
+                else:
+                    reacquire = True
+                    while self._in_use >= self._capacity:
+                        if cancel is not None and cancel.is_set():
+                            reacquire = False
+                            if not body_exc:
+                                raise SlotCancelled("cancelled while reacquiring a judge slot")
+                            break
+                        self._cond.wait(timeout=0.2)
+                    if reacquire and cancel is not None and cancel.is_set():
+                        reacquire = False
+                        if not body_exc:
+                            raise SlotCancelled("cancelled while reacquiring a judge slot")
+                    if reacquire:
+                        self._in_use += 1
+                        token[0] = True
+                        if self._in_use > self._peak:
+                            self._peak = self._in_use
 
 
 _GOVERNOR = ComputeGovernor()
+_GPU_GOVERNOR = ComputeGovernor(limit=_default_gpu_limit())
+_CPU_MODEL_GOVERNOR = ComputeGovernor(limit=_default_cpu_model_limit())
 
 
 def judge_governor() -> ComputeGovernor:
     """Return the process-wide judge concurrency governor."""
 
     return _GOVERNOR
+
+
+def gpu_governor() -> ComputeGovernor:
+    """Return the process-wide GPU/accelerator concurrency governor (default capacity 1)."""
+
+    return _GPU_GOVERNOR
+
+
+def cpu_model_governor() -> ComputeGovernor:
+    """Return the process-wide lightweight CPU model-tool concurrency governor."""
+
+    return _CPU_MODEL_GOVERNOR
+
+
+def configure_gpu_limit(limit: int) -> None:
+    """Set the host-wide GPU job cap unless pinned by ``ECOGYM_MAX_GPU_JOBS``."""
+
+    raw = os.environ.get("ECOGYM_MAX_GPU_JOBS", "").strip()
+    if raw.isascii() and raw.isdigit() and int(raw) > 0:
+        _GPU_GOVERNOR.configure(int(raw))
+        return
+    _GPU_GOVERNOR.configure(max(1, int(limit)))
 
 
 def configure_judge_limit(limit: int) -> None:
@@ -120,4 +230,12 @@ def configure_judge_limit(limit: int) -> None:
     _GOVERNOR.configure_min(min(int(limit), cpus), ceiling=cpus)
 
 
-__all__ = ["ComputeGovernor", "SlotCancelled", "configure_judge_limit", "judge_governor"]
+__all__ = [
+    "ComputeGovernor",
+    "SlotCancelled",
+    "configure_gpu_limit",
+    "configure_judge_limit",
+    "cpu_model_governor",
+    "gpu_governor",
+    "judge_governor",
+]

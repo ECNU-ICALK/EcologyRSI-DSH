@@ -1,0 +1,2853 @@
+#!/usr/bin/env python3
+"""Resident model-tool worker executed inside ``model-python`` (or host Python for built-in CPU trainers).
+
+Strictly self-contained (zero imports from ``ecogym.*``) so it runs cleanly inside any isolated
+``model-python`` virtualenv. Speaks newline-delimited JSON on stdin/stdout (with OS fd 1 detached
+to stderr so third-party native logs never corrupt the protocol) and exchanges tensors via
+pickle-free ``.npz`` (``allow_pickle=False``) and SafeTensors files.
+
+Domain-agnostic by construction: contains zero domain-specific identifiers or column assumptions.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import contextlib
+import copy
+import gc
+import inspect
+import json
+import math
+import os
+import random
+import struct
+import sys
+import traceback
+import uuid
+import warnings
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+# Headless worker: override notebook backends (e.g. Colab's matplotlib_inline) before third-party imports.
+os.environ["MPLBACKEND"] = "Agg"
+
+ALLOWED_WEIGHT_SUFFIXES = frozenset({".safetensors", ".cbm", ".ubj", ".lgb", ".onnx", ".npz"})
+_DTYPE_TO_ST: dict[str, tuple[str, str]] = {
+    "float64": ("F64", "<f8"),
+    "float32": ("F32", "<f4"),
+    "float16": ("F16", "<f2"),
+    "int64": ("I64", "<i8"),
+    "int32": ("I32", "<i4"),
+    "int16": ("I16", "<i2"),
+    "int8": ("I8", "|i1"),
+    "uint64": ("U64", "<u8"),
+    "uint32": ("U32", "<u4"),
+    "uint16": ("U16", "<u2"),
+    "uint8": ("U8", "|u1"),
+    "bool": ("BOOL", "|b1"),
+}
+_ST_TO_DTYPE: dict[str, str] = {st: np_dt for (_, (st, np_dt)) in _DTYPE_TO_ST.items()}
+
+_MODEL_CACHE: dict[str, Any] = {}
+_SESSIONS: dict[str, dict[str, Any]] = {}
+_ARTIFACT_MODEL_LRU: collections.OrderedDict[tuple[str, int, int, int, str], dict[str, Any]] = collections.OrderedDict()
+_ARTIFACT_LRU_MAX = 16
+
+
+def _save_safetensors(path: Path, tensors: Mapping[str, np.ndarray], metadata: Mapping[str, str] | None = None) -> None:
+    header: dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
+    chunks: list[bytes] = []
+    offset = 0
+    for name in sorted(tensors):
+        arr = np.asarray(tensors[name])
+        if arr.dtype == object:
+            raise ValueError(f"object dtype tensor {name!r} is forbidden")
+        dtype_name = arr.dtype.name
+        if dtype_name not in _DTYPE_TO_ST:
+            raise ValueError(f"unsupported SafeTensors dtype {dtype_name!r}")
+        st_code, le_dt = _DTYPE_TO_ST[dtype_name]
+        raw = np.ascontiguousarray(arr, dtype=le_dt).tobytes()
+        end = offset + len(raw)
+        header[str(name)] = {"dtype": st_code, "shape": list(arr.shape), "data_offsets": [offset, end]}
+        chunks.append(raw)
+        offset = end
+    header_bytes = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    pad = (8 - (len(header_bytes) % 8)) % 8
+    header_bytes += b" " * pad
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        with tmp.open("wb") as stream:
+            stream.write(struct.pack("<Q", len(header_bytes)))
+            stream.write(header_bytes)
+            for chunk in chunks:
+                stream.write(chunk)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+
+
+def _load_safetensors(path: Path) -> tuple[dict[str, np.ndarray], dict[str, str]]:
+    data = path.read_bytes()
+    if len(data) < 8:
+        raise ValueError(f"{path.name}: truncated SafeTensors file")
+    header_len = struct.unpack("<Q", data[:8])[0]
+    if header_len == 0 or 8 + header_len > len(data):
+        raise ValueError(f"{path.name}: invalid SafeTensors header length")
+    header = json.loads(data[8 : 8 + header_len].decode("utf-8"))
+    meta = dict(header.get("__metadata__") or {})
+    payload_start = 8 + header_len
+    payload_len = len(data) - payload_start
+    tensors: dict[str, np.ndarray] = {}
+    for name, info in header.items():
+        if name == "__metadata__":
+            continue
+        np_dt = np.dtype(_ST_TO_DTYPE[info["dtype"]])
+        lo, hi = info["data_offsets"]
+        if lo < 0 or hi < lo or hi > payload_len:
+            raise ValueError(f"{path.name}: invalid offsets for {name!r}")
+        buf = memoryview(data)[payload_start + lo : payload_start + hi]
+        tensors[name] = np.frombuffer(buf, dtype=np_dt).reshape(tuple(info["shape"])).copy()
+    return tensors, meta
+
+
+def _load_npz(path: str | Path) -> dict[str, np.ndarray]:
+    out: dict[str, np.ndarray] = {}
+    with np.load(Path(path), allow_pickle=False) as loaded:
+        for key in loaded.files:
+            arr = loaded[key].copy()
+            if arr.dtype == object:
+                raise ValueError(f"object dtype array {key!r} is forbidden")
+            out[key] = arr
+    return out
+
+
+def _save_npz(path: str | Path, arrays: Mapping[str, np.ndarray]) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    clean = {}
+    for k, v in arrays.items():
+        arr = np.asarray(v)
+        if arr.dtype == object:
+            raise ValueError(f"object dtype array {k!r} is forbidden")
+        clean[str(k)] = arr
+    try:
+        with tmp.open("wb") as stream:
+            np.savez(stream, **clean)
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+
+
+def _resolve_device(requested: str = "auto") -> str:
+    req = str(requested or "auto").strip().lower()
+    if req == "cpu":
+        return "cpu"
+    try:
+        import torch  # type: ignore[import-not-found]
+    except Exception:
+        return "cpu"
+    if req in ("cuda", "gpu"):
+        if torch.cuda.is_available():
+            return "cuda"
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return "mps"
+        return "cpu"
+    if req == "mps":
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return "mps"
+        return "cpu"
+    if torch.cuda.is_available():
+        return "cuda"
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def _clear_accelerator_cache() -> None:
+    gc.collect()
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        elif hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+            torch.mps.empty_cache()
+    except Exception:
+        pass
+
+
+def _release_model_cache(keep_prefix: str | None = None) -> None:
+    for key in list(_MODEL_CACHE.keys()):
+        if keep_prefix is None or not key.startswith(keep_prefix):
+            _MODEL_CACHE.pop(key, None)
+    if keep_prefix is None:
+        _ARTIFACT_MODEL_LRU.clear()
+    _clear_accelerator_cache()
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    if "out of memory" in msg or "cuda error: out of memory" in msg or "mps backend out of memory" in msg:
+        return True
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        oom_cls = getattr(torch.cuda, "OutOfMemoryError", None)
+        if oom_cls is not None and isinstance(exc, oom_cls):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_gated_hf_error(exc: BaseException) -> bool:
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    keywords = (
+        "gated", "401", "403", "unauthorized", "forbidden", "hf_token",
+        "authentication", "accept the license", "token is required", "cannot access gated repo",
+    )
+    return any(k in msg for k in keywords)
+
+
+def _seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+    except Exception:
+        pass
+
+
+def _filter_callable_kwargs(fn: Any, desired: Mapping[str, Any]) -> dict[str, Any]:
+    try:
+        params = inspect.signature(fn).parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return dict(desired)
+        return {k: v for k, v in desired.items() if k in params}
+    except Exception:
+        return dict(desired)
+
+
+def _filter_init_kwargs(cls: Any, desired: Mapping[str, Any]) -> dict[str, Any]:
+    return _filter_callable_kwargs(getattr(cls, "__init__", cls), desired)
+
+
+def _filter_factory_kwargs(factory: Any, cls: Any, desired: Mapping[str, Any]) -> dict[str, Any]:
+    try:
+        params = inspect.signature(factory).parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            init_fn = getattr(cls, "__init__", None)
+            if init_fn is not None and init_fn is not object.__init__:
+                return _filter_callable_kwargs(init_fn, desired)
+            return dict(desired)
+        return {k: v for k, v in desired.items() if k in params}
+    except Exception:
+        return dict(desired)
+
+
+def _disable_cross_learning_kwargs(pipe: Any, fn: Any) -> dict[str, Any]:
+    candidates = ("cross_learning", "predict_batches_jointly", "joint_prediction", "use_cross_learning")
+    found: set[str] = set()
+    accepts_var_kw = False
+    for target in (fn, getattr(pipe, "predict", None)):
+        if target is None:
+            continue
+        try:
+            params = inspect.signature(target).parameters
+        except (TypeError, ValueError):
+            continue
+        for param in params.values():
+            if target is fn and param.kind == inspect.Parameter.VAR_KEYWORD:
+                accepts_var_kw = True
+        for name in candidates:
+            if name in params:
+                found.add(name)
+    if not found and accepts_var_kw:
+        found.add("cross_learning")
+    return {name: False for name in sorted(found)}
+
+
+def _perturb_tsfm_item(item: Any, delta: float = 1000.0) -> Any:
+    if isinstance(item, dict):
+        out = {}
+        for k, v in item.items():
+            if k == "target":
+                arr = np.asarray(v, dtype=np.float32).copy()
+                out[k] = np.where(np.isfinite(arr), arr + delta, arr)
+            elif isinstance(v, np.ndarray):
+                arr = v.astype(np.float32, copy=True)
+                out[k] = np.where(np.isfinite(arr), arr + delta, arr).astype(np.float32)
+            elif isinstance(v, dict):
+                out[k] = {
+                    ck: np.where(np.isfinite(cv), np.asarray(cv, dtype=np.float32) + delta, cv).astype(np.float32)
+                    for ck, cv in v.items()
+                }
+            else:
+                out[k] = copy.deepcopy(v)
+        return out
+    if isinstance(item, np.ndarray):
+        arr = item.copy()
+        return np.where(np.isfinite(arr), arr + delta, arr)
+    return copy.deepcopy(item)
+
+
+def _enforce_cross_batch_independence(
+    items: Sequence[Any],
+    run_chunk: Callable[[Sequence[Any], int], np.ndarray],
+    requested_batch_size: int,
+    *,
+    tol: float = 1e-5,
+) -> tuple[int, float]:
+    """Adversarial 2-sample batch-perturbation check guaranteeing zero cross-origin coupling."""
+
+    bs = max(1, int(requested_batch_size))
+    if bs <= 1 or len(items) < 2:
+        return 1, 0.0
+    out_a = np.asarray(run_chunk([items[0], items[1]], 2), dtype=np.float64)
+    out_b = np.asarray(run_chunk([items[0], _perturb_tsfm_item(items[1])], 2), dtype=np.float64)
+    diff = np.abs(out_a[0] - out_b[0])
+    max_diff = float(np.nanmax(diff)) if np.any(np.isfinite(diff)) else float("inf")
+    scale = max(1.0, float(np.nanmax(np.abs(out_a[0])))) if np.any(np.isfinite(out_a[0])) else 1.0
+    if not math.isfinite(max_diff) or max_diff > tol * scale:
+        return 1, max_diff
+    return bs, max_diff
+
+
+def _run_batched_with_oom_backoff(
+    items: Sequence[Any],
+    run_chunk: Callable[[Sequence[Any], int], list[np.ndarray] | np.ndarray],
+    initial_batch_size: int,
+) -> list[np.ndarray]:
+    n = len(items)
+    bs = max(1, int(initial_batch_size))
+    results: list[np.ndarray] = []
+    pos = 0
+    while pos < n:
+        end = min(n, pos + bs)
+        chunk = items[pos:end]
+        try:
+            out = run_chunk(chunk, bs)
+            if isinstance(out, np.ndarray):
+                results.extend([out[i] for i in range(out.shape[0])])
+            else:
+                results.extend(list(out))
+            pos = end
+        except RuntimeError as exc:
+            if _is_oom_error(exc) and bs > 1:
+                _clear_accelerator_cache()
+                bs = max(1, bs // 2)
+                continue
+            raise
+    return results
+
+
+def _causal_impute_1d(seq: np.ndarray, fallback: float) -> np.ndarray:
+    out = np.asarray(seq, dtype=np.float64).copy()
+    if out.size == 0 or np.all(np.isfinite(out)):
+        return out
+    fin = np.flatnonzero(np.isfinite(out))
+    if fin.size == 0:
+        out[:] = fallback
+        return out
+    first_val = float(out[fin[0]])
+    for i in range(out.size):
+        if not np.isfinite(out[i]):
+            out[i] = out[i - 1] if i > 0 and np.isfinite(out[i - 1]) else first_val
+    return out
+
+
+def _clock_harmonics(steps: np.ndarray, season_steps: int = 24) -> np.ndarray:
+    period = max(2.0, float(season_steps))
+    phase = np.asarray(steps, dtype=np.float64) % period
+    ang1 = 2.0 * np.pi * phase / period
+    ang2 = 4.0 * np.pi * phase / period
+    return np.stack([np.sin(ang1), np.cos(ang1), np.sin(ang2), np.cos(ang2)], axis=-1)
+
+
+def _fit_tabular_scaler(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    x = np.asarray(x, dtype=np.float64)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        med = np.nanmedian(x, axis=0)
+    med = np.where(np.isfinite(med), med, 0.0)
+    imp = np.where(np.isfinite(x), x, med[None, :])
+    mean = np.mean(imp, axis=0)
+    std = np.std(imp, axis=0)
+    std = np.where(std > 1e-8, std, 1.0)
+    return med, mean, std
+
+
+def _apply_tabular_scaler(x: np.ndarray, med: np.ndarray, mean: np.ndarray, std: np.ndarray) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float64)
+    imp = np.where(np.isfinite(x), x, med[None, :])
+    return np.clip((imp - mean[None, :]) / std[None, :], -20.0, 20.0)
+
+
+class BuiltinRidgeMLPModel:
+    """Pure-NumPy regularized Ridge + single-hidden-layer tanh residual MLP regressor."""
+
+    def __init__(
+        self,
+        *,
+        l2: float = 1.0,
+        hidden_dim: int = 24,
+        steps: int = 80,
+        lr: float = 0.03,
+        seed: int = 0,
+    ) -> None:
+        self.l2 = float(max(1e-6, l2))
+        self.hidden_dim = int(max(4, min(128, hidden_dim)))
+        self.steps = int(max(0, min(500, steps)))
+        self.lr = float(max(1e-4, lr))
+        self.seed = int(seed)
+        self.tensors: dict[str, np.ndarray] = {}
+
+    def fit(self, x_raw: np.ndarray, y_raw: np.ndarray) -> dict[str, float]:
+        x = np.asarray(x_raw, dtype=np.float64)
+        if x.ndim == 1:
+            x = x[:, None]
+        y = np.asarray(y_raw, dtype=np.float64)
+        was_1d = y.ndim == 1
+        if was_1d:
+            y = y[:, None]
+
+        valid_rows = np.all(np.isfinite(y), axis=1)
+        if not np.any(valid_rows):
+            raise ValueError("y_train has no finite target rows")
+        x = x[valid_rows]
+        y = y[valid_rows]
+
+        n, f = x.shape
+        o = y.shape[1]
+        med, mean, std = _fit_tabular_scaler(x)
+        z = _apply_tabular_scaler(x, med, mean, std)
+
+        y_mean = np.mean(y, axis=0)
+        y_std = np.std(y, axis=0)
+        y_std = np.where(y_std > 1e-8, y_std, 1.0)
+        yn = (y - y_mean[None, :]) / y_std[None, :]
+
+        z_aug = np.hstack([z, np.ones((n, 1), dtype=np.float64)])
+        reg = np.eye(f + 1, dtype=np.float64) * self.l2
+        reg[-1, -1] = 1e-8
+        wb = np.linalg.solve(z_aug.T @ z_aug + reg, z_aug.T @ yn)
+        ridge_w = wb[:f, :]
+        ridge_b = wb[f, :]
+        ridge_pred = z @ ridge_w + ridge_b[None, :]
+        resid = yn - ridge_pred
+
+        rng = np.random.default_rng(self.seed)
+        h = self.hidden_dim
+        w1 = rng.normal(0.0, 1.0 / math.sqrt(max(f, 1)), size=(f, h)).astype(np.float64)
+        b1 = np.zeros(h, dtype=np.float64)
+        w2 = np.zeros((h, o), dtype=np.float64)
+        b2 = np.zeros(o, dtype=np.float64)
+        alpha = np.array([0.0], dtype=np.float64)
+
+        if self.steps > 0 and n >= 8:
+            wd = 1e-2
+            for _ in range(self.steps):
+                act = np.tanh(z @ w1 + b1[None, :])
+                out = act @ w2 + b2[None, :]
+                err = out - resid
+                scale = 2.0 / float(n * o)
+                g_out = err * scale
+                g_w2 = act.T @ g_out + wd * w2
+                g_b2 = np.sum(g_out, axis=0)
+                g_act = g_out @ w2.T
+                g_pre = g_act * (1.0 - act * act)
+                g_w1 = z.T @ g_pre + wd * w1
+                g_b1 = np.sum(g_pre, axis=0)
+                w2 -= self.lr * np.clip(g_w2, -5.0, 5.0)
+                b2 -= self.lr * np.clip(g_b2, -5.0, 5.0)
+                w1 -= self.lr * np.clip(g_w1, -5.0, 5.0)
+                b1 -= self.lr * np.clip(g_b1, -5.0, 5.0)
+            mlp_out = np.tanh(z @ w1 + b1[None, :]) @ w2 + b2[None, :]
+            mse_ridge = float(np.mean((yn - ridge_pred) ** 2))
+            mse_comb = float(np.mean((yn - (ridge_pred + 0.5 * mlp_out)) ** 2))
+            alpha[0] = 0.5 if mse_comb < mse_ridge else 0.0
+
+        self.tensors = {
+            "feat_median": med.astype(np.float64),
+            "feat_mean": mean.astype(np.float64),
+            "feat_std": std.astype(np.float64),
+            "y_mean": y_mean.astype(np.float64),
+            "y_std": y_std.astype(np.float64),
+            "ridge_w": ridge_w.astype(np.float64),
+            "ridge_b": ridge_b.astype(np.float64),
+            "mlp_w1": w1.astype(np.float64),
+            "mlp_b1": b1.astype(np.float64),
+            "mlp_w2": w2.astype(np.float64),
+            "mlp_b2": b2.astype(np.float64),
+            "mlp_alpha": alpha.astype(np.float64),
+            "is_1d": np.array([1 if was_1d else 0], dtype=np.int64),
+        }
+        pred_train = self.predict(x)
+        y_cmp = y[:, 0] if was_1d else y
+        rmse = float(np.sqrt(np.mean((pred_train - y_cmp) ** 2)))
+        return {"train_rmse": rmse, "n_samples": float(n), "n_features": float(f)}
+
+    @classmethod
+    def from_tensors(cls, tensors: Mapping[str, np.ndarray]) -> BuiltinRidgeMLPModel:
+        obj = cls()
+        obj.tensors = {k: np.asarray(v) for k, v in tensors.items()}
+        return obj
+
+    def predict(self, x_raw: np.ndarray) -> np.ndarray:
+        t = self.tensors
+        x = np.asarray(x_raw, dtype=np.float64)
+        if x.ndim == 1:
+            x = x[None, :]
+        z = _apply_tabular_scaler(x, t["feat_median"], t["feat_mean"], t["feat_std"])
+        pred_n = z @ t["ridge_w"] + t["ridge_b"][None, :]
+        alpha = float(t["mlp_alpha"][0])
+        if alpha != 0.0:
+            mlp_out = np.tanh(z @ t["mlp_w1"] + t["mlp_b1"][None, :]) @ t["mlp_w2"] + t["mlp_b2"][None, :]
+            pred_n = pred_n + alpha * mlp_out
+        pred = pred_n * t["y_std"][None, :] + t["y_mean"][None, :]
+        if int(t["is_1d"][0]) == 1:
+            return pred[:, 0]
+        return pred
+
+
+def _build_sequence_samples(
+    history: np.ndarray,
+    n_targets: int,
+    horizons: Sequence[int],
+    lookback: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    arr = np.asarray(history, dtype=np.float64)
+    t_len, _n_cols = arr.shape
+    max_h = max(int(h) for h in horizons)
+    eff_lb = max(2, min(int(lookback), max(2, t_len - max_h - 2)))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        col_med = np.nanmedian(arr, axis=0)
+    col_med = np.where(np.isfinite(col_med), col_med, 0.0)
+
+    lag_offsets = sorted({0, 1, 2, 3, min(6, eff_lb - 1), min(12, eff_lb - 1), min(24, eff_lb - 1), eff_lb - 1})
+    xs: list[np.ndarray] = []
+    ys: list[np.ndarray] = []
+    for idx in range(eff_lb - 1, t_len - max_h):
+        win = arr[idx - eff_lb + 1 : idx + 1]
+        y_fut = np.array([arr[idx + int(h), :n_targets] for h in horizons], dtype=np.float64)
+        if not np.all(np.isfinite(y_fut)):
+            continue
+        xs.append(_window_to_seq_features(win, col_med, lag_offsets))
+        ys.append(y_fut.reshape(-1))
+    if not xs:
+        return np.zeros((0, 1), dtype=np.float64), np.zeros((0, len(horizons) * n_targets), dtype=np.float64), col_med
+    return np.vstack(xs), np.vstack(ys), col_med
+
+
+def _window_to_seq_features(win: np.ndarray, col_med: np.ndarray, lag_offsets: Sequence[int]) -> np.ndarray:
+    imputed = np.where(np.isfinite(win), win, col_med[None, :])
+    l_len = imputed.shape[0]
+    parts: list[np.ndarray] = [imputed[max(0, l_len - 1 - int(off))] for off in lag_offsets]
+    parts.append(np.mean(imputed, axis=0))
+    parts.append(np.std(imputed, axis=0))
+    parts.append(imputed[-1] - imputed[0])
+    return np.concatenate(parts, axis=0).astype(np.float64)
+
+
+class BuiltinSequenceModel:
+    """Pure-NumPy causal lag-window sequence forecaster serializable to SafeTensors."""
+
+    def __init__(self, targets: Sequence[str], horizons: Sequence[int], lookback: int = 24, seed: int = 0) -> None:
+        self.targets = list(targets)
+        self.horizons = [int(h) for h in horizons]
+        self.lookback = int(lookback)
+        self.seed = int(seed)
+        self.col_med: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.lag_offsets: list[int] = [0]
+        self.inner = BuiltinRidgeMLPModel(seed=seed)
+
+    def fit(self, history: np.ndarray, *, extra_histories: Sequence[np.ndarray] | None = None) -> dict[str, float]:
+        def _as_2d(raw: np.ndarray) -> np.ndarray:
+            arr = np.asarray(raw, dtype=np.float64)
+            return arr[:, None] if arr.ndim == 1 else arr
+
+        histories = [_as_2d(history)]
+        if extra_histories:
+            histories.extend(_as_2d(h) for h in extra_histories)
+        n_targets = len(self.targets)
+        max_h = max(self.horizons)
+        min_len = min(h.shape[0] for h in histories)
+        eff_lb = max(2, min(self.lookback, max(2, min_len - max_h - 2)))
+        self.lookback = eff_lb
+        self.lag_offsets = sorted({
+            0, 1, 2, 3, min(6, eff_lb - 1), min(12, eff_lb - 1), min(24, eff_lb - 1), eff_lb - 1,
+        })
+
+        all_x, all_y, meds = [], [], []
+        for hist in histories:
+            x, y, med = _build_sequence_samples(hist, n_targets, self.horizons, eff_lb)
+            meds.append(med)
+            if x.shape[0] > 0:
+                all_x.append(x)
+                all_y.append(y)
+        self.col_med = np.mean(np.vstack(meds), axis=0)
+        if not all_x:
+            raise ValueError("insufficient causal sequence history to train sequence model")
+        return self.inner.fit(np.vstack(all_x), np.vstack(all_y))
+
+    def predict(self, history_tail: np.ndarray) -> np.ndarray:
+        arr = np.asarray(history_tail, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr[:, None]
+        if arr.shape[0] > self.lookback:
+            arr = arr[-self.lookback :]
+        feats = _window_to_seq_features(arr, self.col_med, self.lag_offsets)
+        pred_flat = self.inner.predict(feats[None, :]).reshape(len(self.horizons), len(self.targets))
+        return pred_flat.T
+
+    def to_tensors(self) -> dict[str, np.ndarray]:
+        out = dict(self.inner.tensors)
+        out["seq_col_med"] = self.col_med.astype(np.float64)
+        out["seq_lag_offsets"] = np.asarray(self.lag_offsets, dtype=np.int64)
+        out["seq_meta"] = np.asarray([self.lookback, len(self.targets), len(self.horizons)], dtype=np.int64)
+        out["seq_horizons"] = np.asarray(self.horizons, dtype=np.int64)
+        return out
+
+    @classmethod
+    def from_tensors(
+        cls, tensors: Mapping[str, np.ndarray], targets: Sequence[str] | None = None
+    ) -> BuiltinSequenceModel:
+        meta = tensors["seq_meta"]
+        lookback, n_targets, _n_h = int(meta[0]), int(meta[1]), int(meta[2])
+        horizons = [int(h) for h in tensors["seq_horizons"].tolist()]
+        tgt_names = list(targets) if targets is not None else [f"target_{i}" for i in range(n_targets)]
+        obj = cls(tgt_names, horizons, lookback=lookback)
+        obj.col_med = np.asarray(tensors["seq_col_med"], dtype=np.float64)
+        obj.lag_offsets = [int(v) for v in tensors["seq_lag_offsets"].tolist()]
+        inner_tensors = {k: v for k, v in tensors.items() if not k.startswith("seq_")}
+        obj.inner = BuiltinRidgeMLPModel.from_tensors(inner_tensors)
+        return obj
+
+
+def _load_chronos(repo_id: str, device: str) -> Any:
+    key = f"chronos::{repo_id}::{device}"
+    if key in _MODEL_CACHE:
+        return _MODEL_CACHE[key]
+    _release_model_cache(keep_prefix="chronos::")
+    import torch  # type: ignore[import-not-found]
+    from chronos import BaseChronosPipeline  # type: ignore[import-not-found]
+
+    dtype = torch.bfloat16 if (device == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+    try:
+        pipe = BaseChronosPipeline.from_pretrained(repo_id, device_map=device, dtype=dtype)
+    except TypeError:
+        pipe = BaseChronosPipeline.from_pretrained(repo_id, device_map=device, torch_dtype=dtype)
+    _MODEL_CACHE[key] = pipe
+    return pipe
+
+
+def _extract_chronos_point(quantiles: Any, mean: Any, n_items: int, pred_len: int) -> np.ndarray:
+    src = mean if mean is not None else quantiles
+    out = np.full((n_items, pred_len), np.nan, dtype=np.float64)
+    if isinstance(src, (list, tuple)):
+        for i in range(min(n_items, len(src))):
+            item = src[i]
+            arr = item.detach().float().cpu().numpy() if hasattr(item, "detach") else np.asarray(item, dtype=np.float64)
+            if arr.ndim == 3:
+                arr = arr[0, :, arr.shape[-1] // 2]
+            elif arr.ndim == 2:
+                arr = arr[0, :] if arr.shape[1] == pred_len else arr[:, arr.shape[1] // 2]
+            out[i, : min(pred_len, arr.size)] = arr.reshape(-1)[:pred_len]
+        return out
+    arr = src.detach().float().cpu().numpy() if hasattr(src, "detach") else np.asarray(src, dtype=np.float64)
+    if arr.ndim == 4:
+        arr = arr[:, 0, :, arr.shape[-1] // 2]
+    elif arr.ndim == 3:
+        arr = arr[:, :, arr.shape[-1] // 2] if arr.shape[1] == pred_len else arr[:, 0, :]
+    elif arr.ndim == 1:
+        arr = arr[None, :]
+    out[: min(n_items, arr.shape[0]), : min(pred_len, arr.shape[1])] = arr[:n_items, :pred_len]
+    return out
+
+
+def _load_timesfm(device: str, *, max_context: int = 512, max_horizon: int = 32) -> Any:
+    ctx_cap = max(512, ((int(max_context) + 255) // 256) * 256)
+    hor_cap = max(32, ((int(max_horizon) + 31) // 32) * 32)
+    key = f"timesfm25::{device}::{ctx_cap}::{hor_cap}"
+    if key in _MODEL_CACHE:
+        return _MODEL_CACHE[key]
+    _release_model_cache(keep_prefix="timesfm25::")
+    import timesfm  # type: ignore[import-not-found]
+    import torch  # type: ignore[import-not-found]
+
+    if not hasattr(timesfm, "TimesFM_2p5_200M_torch"):
+        raise RuntimeError("timesfm package does not expose TimesFM_2p5_200M_torch")
+    if hasattr(torch, "set_float32_matmul_precision"):
+        torch.set_float32_matmul_precision("high")
+    try:
+        model = timesfm.TimesFM_2p5_200M_torch.from_pretrained("google/timesfm-2.5-200m-pytorch", device=device)
+    except TypeError:
+        model = timesfm.TimesFM_2p5_200M_torch.from_pretrained("google/timesfm-2.5-200m-pytorch")
+        if hasattr(model, "model") and hasattr(model.model, "to"):
+            model.model.to(device)
+        elif hasattr(model, "to"):
+            model.to(device)
+    cfg_kw = {
+        "max_context": ctx_cap, "max_horizon": hor_cap, "normalize_inputs": True,
+        "use_continuous_quantile_head": True, "force_flip_invariance": True,
+        "infer_is_positive": False, "fix_quantile_crossing": True, "per_core_batch_size": 32,
+    }
+    try:
+        valid_p = inspect.signature(timesfm.ForecastConfig).parameters
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in valid_p.values()):
+            cfg_kw = {k: v for k, v in cfg_kw.items() if k in valid_p}
+    except (TypeError, ValueError):
+        pass
+    model.compile(timesfm.ForecastConfig(**cfg_kw))
+    _MODEL_CACHE[key] = model
+    return model
+
+
+def _load_tirex2(device: str) -> tuple[Any, Any]:
+    key = f"tirex2::{device}"
+    if key in _MODEL_CACHE:
+        return _MODEL_CACHE[key]
+    if device == "cuda":
+        sm_cap: tuple[int, int] | None = None
+        with contextlib.suppress(Exception):
+            import torch  # type: ignore[import-not-found]
+
+            if torch.cuda.is_available():
+                sm_maj, sm_min = torch.cuda.get_device_capability(0)
+                sm_cap = (int(sm_maj), int(sm_min))
+        if sm_cap is not None and sm_cap < (8, 0):
+            raise RuntimeError(f"TiRex-2 requires CUDA sm>=8.0, got sm_{sm_cap[0]}{sm_cap[1]}")
+    _release_model_cache(keep_prefix="tirex2::")
+    from tirex2 import TimeseriesType, load_model  # type: ignore[import-not-found]
+
+    for dev in ([device, "cpu"] if device != "cpu" else ["cpu"]):
+        try:
+            model = load_model("NX-AI/TiRex-2", device=dev)
+            res = (model, TimeseriesType)
+            _MODEL_CACHE[key] = res
+            return res
+        except Exception:
+            if dev == "cpu":
+                raise
+    raise RuntimeError("failed to load NX-AI/TiRex-2")
+
+
+def _extract_tirex2_median(raw_item: Any, max_h: int) -> np.ndarray:
+    arr = (
+        raw_item.detach().float().cpu().numpy()
+        if hasattr(raw_item, "detach")
+        else np.asarray(raw_item, dtype=np.float64)
+    )
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.ndim == 2:
+        if arr.shape[1] == max_h:
+            out = arr[arr.shape[0] // 2, :]
+        elif arr.shape[0] == max_h:
+            out = arr[:, arr.shape[1] // 2]
+        else:
+            raise ValueError(
+                f"unexpected TiRex-2 2D forecast shape {arr.shape}, expected an axis of length {max_h}"
+            )
+    elif arr.ndim == 1:
+        out = arr
+    else:
+        raise ValueError(f"unexpected TiRex-2 forecast shape {arr.shape}")
+    out_arr = np.asarray(out, dtype=np.float64).reshape(-1)
+    if out_arr.size < max_h:
+        raise ValueError(f"extracted TiRex-2 forecast length {out_arr.size} < expected max_h={max_h}")
+    return out_arr[:max_h]
+
+
+def _per_window_causal_fallback(y_row: np.ndarray, fit_med: float | None = None) -> float:
+    """Strictly per-item fallback value using only fit_med or finite values inside y_row itself."""
+
+    if fit_med is not None and math.isfinite(float(fit_med)):
+        return float(fit_med)
+    fin = y_row[np.isfinite(y_row)]
+    return float(np.median(fin)) if fin.size else 0.0
+
+
+def _clean_exog_window_col(
+    col_seq: np.ndarray,
+    *,
+    lo: float | None = None,
+    hi: float | None = None,
+) -> np.ndarray:
+    arr = np.asarray(col_seq, dtype=np.float64)
+    if lo is not None and hi is not None and math.isfinite(lo) and math.isfinite(hi) and hi > lo:
+        arr = np.where(np.isfinite(arr), np.clip(arr, lo, hi), np.nan)
+    return arr.astype(np.float32, copy=False)
+
+
+def _safe_abs_corr_1d(a: np.ndarray, b: np.ndarray, min_overlap: int = 8) -> float:
+    mask = np.isfinite(a) & np.isfinite(b)
+    if int(np.count_nonzero(mask)) < min_overlap:
+        return 0.0
+    xa = a[mask]
+    xb = b[mask]
+    sa = float(np.std(xa))
+    sb = float(np.std(xb))
+    if not math.isfinite(sa) or not math.isfinite(sb) or sa <= 1e-12 or sb <= 1e-12:
+        return 0.0
+    c = float(np.mean((xa - np.mean(xa)) * (xb - np.mean(xb))) / (sa * sb))
+    return abs(c) if math.isfinite(c) else 0.0
+
+
+def _resolve_target_cov_indices(
+    ti: int,
+    n_cols: int,
+    windows: np.ndarray,
+    *,
+    live_exog_mask: np.ndarray | None,
+    selected_cov_indices: np.ndarray | None,
+    max_covariates: int,
+) -> list[int]:
+    """Resolve up to ``max_covariates`` causal covariate column indices for target ``ti``."""
+
+    if selected_cov_indices is not None and selected_cov_indices.ndim == 2 and ti < selected_cov_indices.shape[0]:
+        chosen = [
+            int(c)
+            for c in selected_cov_indices[ti].tolist()
+            if 0 <= int(c) < n_cols and int(c) != ti
+        ]
+        return chosen
+    cands = [
+        ci
+        for ci in range(n_cols)
+        if ci != ti and (live_exog_mask is None or ci >= live_exog_mask.size or int(live_exog_mask[ci]) != 0)
+    ]
+    if max_covariates <= 0 or len(cands) <= max_covariates:
+        return cands
+    # Strictly causal single-window fallback selection using windows[0] (only past history).
+    ref = windows[0]
+    n_rows = ref.shape[0]
+    min_ov = max(6, min(24, int(0.08 * n_rows)))
+    y_col = ref[:, ti]
+    scored: list[tuple[float, int]] = []
+    for ci in cands:
+        x_col = ref[:, ci]
+        cov = float(np.count_nonzero(np.isfinite(x_col))) / float(max(1, n_rows))
+        if cov < 0.05:
+            continue
+        r0 = _safe_abs_corr_1d(x_col, y_col, min_overlap=min_ov)
+        r1 = _safe_abs_corr_1d(x_col[:-1], y_col[1:], min_overlap=min_ov) if n_rows > min_ov + 1 else 0.0
+        scored.append((max(r0, r1) * math.sqrt(max(0.0, cov)), ci))
+    if not scored:
+        return cands[:max_covariates]
+    scored.sort(key=lambda pair: (-pair[0], pair[1]))
+    chosen_list: list[int] = []
+    deferred: list[int] = []
+    for _sc, ci in scored:
+        if len(chosen_list) >= max_covariates:
+            break
+        col_c = ref[:, ci]
+        if any(_safe_abs_corr_1d(col_c, ref[:, prev], min_overlap=min_ov) > 0.985 for prev in chosen_list):
+            deferred.append(ci)
+        else:
+            chosen_list.append(ci)
+    for ci in deferred:
+        if len(chosen_list) >= max_covariates:
+            break
+        chosen_list.append(ci)
+    return chosen_list
+
+
+def _run_tsfm_batch(
+    model_id: str,
+    windows: np.ndarray,
+    spec: Mapping[str, Any],
+    *,
+    device: str,
+    params: Mapping[str, Any],
+    origin_steps: np.ndarray | None = None,
+    covariates: np.ndarray | None = None,
+    future_covariates: np.ndarray | None = None,
+    fit_medians: np.ndarray | None = None,
+    fit_lo: np.ndarray | None = None,
+    fit_hi: np.ndarray | None = None,
+    live_exog_mask: np.ndarray | None = None,
+    selected_cov_indices: np.ndarray | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    targets = list(spec.get("targets") or [])
+    horizons = [int(h) for h in (spec.get("horizons") or [1])]
+    n_targets = len(targets) if targets else windows.shape[2]
+    max_h = max(horizons)
+    n_items, seq_len, n_cols = windows.shape
+    season_steps = int(spec.get("season_steps") or 24)
+    batch_size = int(params.get("batch_size", 32))
+    raw_max_cov = params.get("max_covariates")
+    max_covariates = int(raw_max_cov) if raw_max_cov is not None else 0
+
+    if covariates is not None:
+        cov_arr = np.asarray(covariates, dtype=np.float64)
+        if cov_arr.ndim == 1 and n_items == 1:
+            cov_arr = cov_arr[None, :, None]
+        elif cov_arr.ndim == 2:
+            cov_arr = cov_arr[None, :, :] if n_items == 1 else cov_arr[:, :, None]
+        if cov_arr.ndim != 3 or cov_arr.shape[0] != n_items:
+            raise ValueError(
+                f"covariates shape {cov_arr.shape} is incompatible with batch size {n_items}"
+            )
+        if cov_arr.shape[1] > seq_len:
+            cov_arr = cov_arr[:, -seq_len:, :]
+        elif cov_arr.shape[1] < seq_len:
+            pad = np.full((n_items, seq_len - cov_arr.shape[1], cov_arr.shape[2]), np.nan, dtype=np.float64)
+            cov_arr = np.concatenate([pad, cov_arr], axis=1)
+        covariates = cov_arr
+
+    if future_covariates is not None:
+        fcov_arr = np.asarray(future_covariates, dtype=np.float64)
+        if fcov_arr.ndim == 1 and n_items == 1:
+            fcov_arr = fcov_arr[None, :, None]
+        elif fcov_arr.ndim == 2:
+            fcov_arr = fcov_arr[None, :, :] if n_items == 1 else fcov_arr[:, :, None]
+        if fcov_arr.ndim != 3 or fcov_arr.shape[0] != n_items:
+            raise ValueError(
+                f"future_covariates shape {fcov_arr.shape} is incompatible with batch size {n_items}"
+            )
+        if fcov_arr.shape[1] < max_h:
+            raise ValueError(
+                f"future_covariates length {fcov_arr.shape[1]} is shorter than max horizon {max_h}"
+            )
+        future_covariates = fcov_arr[:, :max_h, :]
+
+    past_clock = None
+    fut_clock = None
+    if origin_steps is not None and origin_steps.size == n_items:
+        p_off = np.arange(seq_len - 1, -1, -1, dtype=np.int64)
+        f_off = np.arange(1, max_h + 1, dtype=np.int64)
+        past_clock = _clock_harmonics(origin_steps[:, None] - p_off[None, :], season_steps)
+        fut_clock = _clock_harmonics(origin_steps[:, None] + f_off[None, :], season_steps)
+
+    out_preds = np.full((n_items, n_targets, len(horizons)), np.nan, dtype=np.float64)
+    guard_info: dict[str, Any] = {"batch_size_used": batch_size, "cross_batch_max_diff": 0.0}
+
+    if model_id in ("chronos2_univar", "chronos2_cov", "chronos3_univar", "chronos3_cov"):
+        repo_id = "amazon/chronos-3-small" if model_id.startswith("chronos3") else "amazon/chronos-2"
+        use_cov = model_id.endswith("_cov")
+        pipe = _load_chronos(repo_id, device)
+
+        for ti in range(n_targets):
+            y_win = windows[:, :, ti]
+            fit_m = float(fit_medians[ti]) if (fit_medians is not None and ti < fit_medians.size) else None
+            fallback = np.empty(n_items, dtype=np.float64)
+            target_cov_cols = (
+                _resolve_target_cov_indices(
+                    ti,
+                    n_cols,
+                    windows,
+                    live_exog_mask=live_exog_mask,
+                    selected_cov_indices=selected_cov_indices,
+                    max_covariates=max_covariates,
+                )
+                if use_cov
+                else []
+            )
+            if use_cov:
+                guard_info["covariates_selected"] = max(
+                    int(guard_info.get("covariates_selected", 0)), len(target_cov_cols)
+                )
+
+            items: list[dict[str, Any]] = []
+            for i in range(n_items):
+                med_i = _per_window_causal_fallback(y_win[i], fit_m)
+                imp_i = _causal_impute_1d(y_win[i], med_i)
+                fallback[i] = float(imp_i[-1]) if imp_i.size else med_i
+                y_seq = y_win[i].astype(np.float32, copy=True)
+                if not np.any(np.isfinite(y_seq)):
+                    y_seq[:] = float(med_i)
+                if not use_cov:
+                    items.append({"target": y_seq})
+                else:
+                    past_cov: dict[str, np.ndarray] = {}
+                    for ci in target_cov_cols:
+                        col_vals = windows[i, :, ci]
+                        if live_exog_mask is None and selected_cov_indices is None:
+                            fin_c = col_vals[np.isfinite(col_vals)]
+                            if fin_c.size < max(2, int(0.05 * seq_len)) or float(np.std(fin_c)) <= 1e-8:
+                                continue
+                        c_lo = float(fit_lo[ci]) if (fit_lo is not None and ci < fit_lo.size) else None
+                        c_hi = float(fit_hi[ci]) if (fit_hi is not None and ci < fit_hi.size) else None
+                        past_cov[f"col_{ci}"] = _clean_exog_window_col(col_vals, lo=c_lo, hi=c_hi)
+                    n_past_ext = covariates.shape[2] if (covariates is not None and covariates.ndim == 3) else 0
+                    if covariates is not None and covariates.ndim == 3:
+                        for ci in range(n_past_ext):
+                            past_cov[f"ext_{ci}"] = covariates[i, :, ci].astype(np.float32, copy=False)
+                    fut_cov: dict[str, np.ndarray] = {}
+                    if past_clock is not None and fut_clock is not None:
+                        for ki in range(past_clock.shape[2]):
+                            past_cov[f"clk_{ki}"] = past_clock[i, :, ki].astype(np.float32, copy=False)
+                            fut_cov[f"clk_{ki}"] = fut_clock[i, :, ki].astype(np.float32, copy=False)
+                    if future_covariates is not None and future_covariates.ndim == 3:
+                        for ci in range(future_covariates.shape[2]):
+                            if ci < n_past_ext:
+                                fut_cov[f"ext_{ci}"] = future_covariates[i, :, ci].astype(np.float32, copy=False)
+                            else:
+                                # Chronos-2/3 requires set(future_covariates) <= set(past_covariates).
+                                key_f = f"fext_{ci}"
+                                past_cov[key_f] = np.full(seq_len, np.nan, dtype=np.float32)
+                                fut_cov[key_f] = future_covariates[i, :, ci].astype(np.float32, copy=False)
+                    item_dict: dict[str, Any] = {"target": y_seq}
+                    if past_cov:
+                        item_dict["past_covariates"] = past_cov
+                    if fut_cov:
+                        item_dict["future_covariates"] = fut_cov
+                    items.append(item_dict)
+
+            def _run_chunk(chunk: Sequence[dict[str, Any]], bs: int) -> np.ndarray:
+                if hasattr(pipe, "predict_quantiles"):
+                    extra_kw = _disable_cross_learning_kwargs(pipe, pipe.predict_quantiles)
+                    try:
+                        q, m = pipe.predict_quantiles(
+                            inputs=list(chunk), prediction_length=max_h, quantile_levels=[0.5],
+                            batch_size=bs, **extra_kw,
+                        )
+                    except TypeError:
+                        try:
+                            q, m = pipe.predict_quantiles(
+                                list(chunk), prediction_length=max_h, quantile_levels=[0.5], **extra_kw,
+                            )
+                        except TypeError:
+                            q, m = pipe.predict_quantiles(list(chunk), prediction_length=max_h, quantile_levels=[0.5])
+                    return _extract_chronos_point(q, m, len(chunk), max_h)
+                extra_kw = _disable_cross_learning_kwargs(pipe, pipe.predict)
+                try:
+                    fc = pipe.predict(list(chunk), prediction_length=max_h, **extra_kw)
+                except TypeError:
+                    fc = pipe.predict(list(chunk), prediction_length=max_h)
+                return _extract_chronos_point(fc, None, len(chunk), max_h)
+
+            req_bs = max(4, batch_size // 2) if use_cov else batch_size
+            safe_bs, max_diff = _enforce_cross_batch_independence(items, _run_chunk, req_bs)
+            guard_info["batch_size_used"] = safe_bs
+            guard_info["cross_batch_max_diff"] = max(guard_info["cross_batch_max_diff"], max_diff)
+            fc_mat = np.vstack(_run_batched_with_oom_backoff(items, _run_chunk, safe_bs))
+            for hi, h in enumerate(horizons):
+                col = fc_mat[:, h - 1]
+                out_preds[:, ti, hi] = np.where(np.isfinite(col), col, fallback)
+        return out_preds, guard_info
+
+    if model_id == "timesfm25":
+        model = _load_timesfm(device, max_context=seq_len, max_horizon=max_h)
+        for ti in range(n_targets):
+            y_win = windows[:, :, ti]
+            fit_m = float(fit_medians[ti]) if (fit_medians is not None and ti < fit_medians.size) else None
+            win_imp = np.empty((n_items, seq_len), dtype=np.float32)
+            fallback = np.empty(n_items, dtype=np.float64)
+            for i in range(n_items):
+                med_i = _per_window_causal_fallback(y_win[i], fit_m)
+                imp_i = _causal_impute_1d(y_win[i], med_i)
+                win_imp[i] = imp_i.astype(np.float32)
+                fallback[i] = float(imp_i[-1]) if imp_i.size else med_i
+            items_arr = [win_imp[i] for i in range(n_items)]
+
+            def _run_chunk_tfm(chunk_arrs: Sequence[np.ndarray], _bs: int) -> np.ndarray:
+                pt, _ = model.forecast(horizon=max_h, inputs=[np.asarray(a, dtype=np.float32) for a in chunk_arrs])
+                arr = pt.detach().float().cpu().numpy() if hasattr(pt, "detach") else np.asarray(pt, dtype=np.float64)
+                if arr.ndim == 1:
+                    arr = arr[None, :]
+                return arr[:, :max_h].astype(np.float64)
+
+            safe_bs, max_diff = _enforce_cross_batch_independence(items_arr, _run_chunk_tfm, batch_size)
+            guard_info["batch_size_used"] = safe_bs
+            guard_info["cross_batch_max_diff"] = max(guard_info["cross_batch_max_diff"], max_diff)
+            fc_mat = np.vstack(_run_batched_with_oom_backoff(items_arr, _run_chunk_tfm, safe_bs))
+            for hi, h in enumerate(horizons):
+                col = fc_mat[:, h - 1]
+                out_preds[:, ti, hi] = np.where(np.isfinite(col), col, fallback)
+        return out_preds, guard_info
+
+    if model_id == "tirex2":
+        import torch  # type: ignore[import-not-found]
+
+        model, ts_cls = _load_tirex2(device)
+        for ti in range(n_targets):
+            y_win = windows[:, :, ti]
+            fit_m = float(fit_medians[ti]) if (fit_medians is not None and ti < fit_medians.size) else None
+            win_imp = np.empty((n_items, seq_len), dtype=np.float32)
+            fallback = np.empty(n_items, dtype=np.float64)
+            for i in range(n_items):
+                med_i = _per_window_causal_fallback(y_win[i], fit_m)
+                imp_i = _causal_impute_1d(y_win[i], med_i)
+                win_imp[i] = imp_i.astype(np.float32)
+                fallback[i] = float(imp_i[-1]) if imp_i.size else med_i
+            n_past_ext = covariates.shape[2] if (covariates is not None and covariates.ndim == 3) else 0
+            n_fut_ext = (
+                future_covariates.shape[2]
+                if (future_covariates is not None and future_covariates.ndim == 3)
+                else 0
+            )
+            target_cov_cols = _resolve_target_cov_indices(
+                ti,
+                n_cols,
+                windows,
+                live_exog_mask=live_exog_mask,
+                selected_cov_indices=selected_cov_indices,
+                max_covariates=max_covariates,
+            )
+            guard_info["covariates_selected"] = max(
+                int(guard_info.get("covariates_selected", 0)), len(target_cov_cols)
+            )
+            items_tx: list[dict[str, np.ndarray]] = []
+            for i in range(n_items):
+                entry: dict[str, np.ndarray] = {"target": win_imp[i][None, :]}
+                other_cols: list[np.ndarray] = []
+                for ci in target_cov_cols:
+                    c_lo = float(fit_lo[ci]) if (fit_lo is not None and ci < fit_lo.size) else None
+                    c_hi = float(fit_hi[ci]) if (fit_hi is not None and ci < fit_hi.size) else None
+                    c_med = float(fit_medians[ci]) if (fit_medians is not None and ci < fit_medians.size) else 0.0
+                    cleaned = _clean_exog_window_col(windows[i, :, ci], lo=c_lo, hi=c_hi)
+                    other_cols.append(_causal_impute_1d(cleaned, c_med).astype(np.float32))
+                if covariates is not None and covariates.ndim == 3:
+                    for ci in range(n_fut_ext, n_past_ext):
+                        other_cols.append(_causal_impute_1d(covariates[i, :, ci], 0.0).astype(np.float32))
+                if other_cols:
+                    entry["past_covariates"] = np.ascontiguousarray(np.vstack(other_cols), dtype=np.float32)
+                fut_cols: list[np.ndarray] = []
+                if past_clock is not None and fut_clock is not None:
+                    for ki in range(past_clock.shape[2]):
+                        fut_cols.append(
+                            np.concatenate([past_clock[i, :, ki], fut_clock[i, :, ki]]).astype(np.float32)
+                        )
+                if future_covariates is not None and future_covariates.ndim == 3:
+                    for ci in range(n_fut_ext):
+                        if covariates is not None and ci < n_past_ext:
+                            p_ch = _causal_impute_1d(covariates[i, :, ci], 0.0)
+                        else:
+                            p_ch = np.zeros(seq_len, dtype=np.float64)
+                        fill_f = float(p_ch[-1]) if p_ch.size else 0.0
+                        f_ch = _causal_impute_1d(future_covariates[i, :, ci], fill_f)
+                        fut_cols.append(np.concatenate([p_ch, f_ch]).astype(np.float32))
+                if fut_cols:
+                    entry["future_covariates"] = np.ascontiguousarray(np.vstack(fut_cols), dtype=np.float32)
+                items_tx.append(entry)
+
+            def _run_chunk_tx(chunk_items: Sequence[dict[str, np.ndarray]], _bs: int) -> np.ndarray:
+                ts_items = []
+                for it in chunk_items:
+                    kw: dict[str, Any] = {
+                        "target": torch.from_numpy(it["target"]),
+                        "past_covariates": (
+                            torch.from_numpy(it["past_covariates"]) if "past_covariates" in it else None
+                        ),
+                        "future_covariates": (
+                            torch.from_numpy(it["future_covariates"]) if "future_covariates" in it else None
+                        ),
+                    }
+                    ts_items.append(ts_cls(**kw))
+                fc = model.forecast(ts_items, prediction_length=max_h, output_type="numpy")
+                return np.vstack([_extract_tirex2_median(item, max_h) for item in fc])
+
+            safe_bs, max_diff = _enforce_cross_batch_independence(items_tx, _run_chunk_tx, batch_size)
+            guard_info["batch_size_used"] = safe_bs
+            guard_info["cross_batch_max_diff"] = max(guard_info["cross_batch_max_diff"], max_diff)
+            fc_mat = np.vstack(_run_batched_with_oom_backoff(items_tx, _run_chunk_tx, safe_bs))
+            for hi, h in enumerate(horizons):
+                col = fc_mat[:, h - 1]
+                out_preds[:, ti, hi] = np.where(np.isfinite(col), col, fallback)
+        return out_preds, guard_info
+
+    raise ValueError(f"unsupported TSFM model_id {model_id!r}")
+
+
+def _build_pytorch_tabm_net(
+    in_features: int, out_dim: int, k_ensemble: int = 8, hidden_dim: int = 96, n_blocks: int = 2
+) -> Any:
+    import torch  # type: ignore[import-not-found]
+    import torch.nn as nn  # type: ignore[import-not-found]
+
+    class PeriodicEmbedding(nn.Module):
+        def __init__(self, d_in: int, n_freq: int = 6) -> None:
+            super().__init__()
+            self.freq = nn.Parameter(torch.randn(d_in, n_freq) * 0.5)
+            self.proj = nn.Linear(d_in * (1 + 2 * n_freq), hidden_dim)
+
+        def forward(self, x: Any) -> Any:
+            angles = 2.0 * math.pi * x.unsqueeze(-1) * self.freq.unsqueeze(0)
+            emb = torch.cat([x.unsqueeze(-1), torch.sin(angles), torch.cos(angles)], dim=-1)
+            return self.proj(emb.flatten(1))
+
+    class BatchEnsembleLinear(nn.Module):
+        def __init__(self, d_in: int, d_out: int, k: int) -> None:
+            super().__init__()
+            self.linear = nn.Linear(d_in, d_out)
+            self.r = nn.Parameter(torch.ones(k, d_in) + 0.05 * torch.randn(k, d_in))
+            self.s = nn.Parameter(torch.ones(k, d_out) + 0.05 * torch.randn(k, d_out))
+
+        def forward(self, x: Any) -> Any:
+            return self.linear(x * self.r.unsqueeze(0)) * self.s.unsqueeze(0)
+
+    class TabMNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.k = k_ensemble
+            self.out_dim = out_dim
+            self.in_embed = PeriodicEmbedding(in_features, n_freq=6)
+            self.blocks = nn.ModuleList(
+                [
+                    nn.ModuleDict({
+                        "fc": BatchEnsembleLinear(hidden_dim, hidden_dim, k_ensemble),
+                        "norm": nn.LayerNorm(hidden_dim),
+                        "act": nn.SiLU(),
+                        "drop": nn.Dropout(0.1),
+                    })
+                    for _ in range(n_blocks)
+                ]
+            )
+            self.head = nn.Linear(hidden_dim, out_dim)
+
+        def forward(self, x: Any) -> Any:
+            h = self.in_embed(x).unsqueeze(1).expand(-1, self.k, -1)
+            for blk in self.blocks:
+                res = h
+                h = blk["drop"](blk["act"](blk["norm"](blk["fc"](h)))) + 0.5 * res
+            return self.head(h)
+
+    return TabMNet()
+
+
+def _fit_pytorch_tabm(
+    x_train: np.ndarray, y_train: np.ndarray, *, device: str, seed: int, config: Mapping[str, Any]
+) -> dict[str, Any]:
+    _seed_everything(seed)
+    x = np.asarray(x_train, dtype=np.float64)
+    if x.ndim == 1:
+        x = x[:, None]
+    y = np.asarray(y_train, dtype=np.float64)
+    was_1d = y.ndim == 1
+    if was_1d:
+        y = y[:, None]
+
+    valid = np.all(np.isfinite(y), axis=1)
+    x = x[valid]
+    y = y[valid]
+    if x.shape[0] < 2:
+        raise ValueError("fit_tabular requires at least 2 finite training rows")
+
+    import torch  # type: ignore[import-not-found]
+    import torch.nn as nn  # type: ignore[import-not-found]
+
+    med, mean, std = _fit_tabular_scaler(x)
+    z = _apply_tabular_scaler(x, med, mean, std).astype(np.float32)
+    y_mean = np.mean(y, axis=0)
+    y_std = np.where(np.std(y, axis=0) > 1e-8, np.std(y, axis=0), 1.0)
+    yn = ((y - y_mean[None, :]) / y_std[None, :]).astype(np.float32)
+
+    k_ens = int(config.get("k_ensemble", 8))
+    hidden_dim = int(config.get("hidden_dim", 96))
+    n_blocks = int(config.get("n_blocks", 2))
+    epochs = int(config.get("epochs", config.get("n_epochs", 80)))
+    lr = float(config.get("lr", 2.5e-3))
+
+    dev = torch.device(device)
+    net = _build_pytorch_tabm_net(x.shape[1], y.shape[1], k_ens, hidden_dim, n_blocks).to(dev)
+    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=2e-3)
+    loss_fn = nn.SmoothL1Loss(beta=0.5)
+
+    xt = torch.tensor(z, dtype=torch.float32, device=dev)
+    yt = torch.tensor(yn, dtype=torch.float32, device=dev)
+    bs = min(64, max(16, len(z) // 4))
+    for _ in range(epochs):
+        net.train()
+        perm = torch.randperm(xt.shape[0], device=dev)
+        for s in range(0, xt.shape[0], bs):
+            idx = perm[s : s + bs]
+            pred_k = net(xt[idx])
+            tgt_k = yt[idx].unsqueeze(1).expand_as(pred_k)
+            loss = loss_fn(pred_k, tgt_k)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
+            opt.step()
+    net.eval()
+    return {
+        "kind": "pytorch_tabm", "net": net, "device": device,
+        "med": med, "mean": mean, "std": std, "y_mean": y_mean, "y_std": y_std, "was_1d": was_1d,
+        "arch_cfg": {
+            "in_features": x.shape[1], "out_dim": y.shape[1],
+            "k_ensemble": k_ens, "hidden_dim": hidden_dim, "n_blocks": n_blocks,
+        },
+    }
+
+
+def _fit_tabular_estimator(
+    model_id: str,
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    *,
+    device: str,
+    config: Mapping[str, Any],
+    seed: int,
+) -> dict[str, Any]:
+    _seed_everything(seed)
+    x = np.asarray(x_train, dtype=np.float64)
+    if x.ndim == 1:
+        x = x[:, None]
+    y = np.asarray(y_train, dtype=np.float64)
+    was_1d = y.ndim == 1
+    if was_1d:
+        y = y[:, None]
+
+    valid = np.all(np.isfinite(y), axis=1)
+    x = x[valid]
+    y = y[valid]
+    if x.shape[0] < 2:
+        raise ValueError("fit_tabular requires at least 2 finite training rows")
+
+    if model_id == "builtin_ridge_mlp":
+        model = BuiltinRidgeMLPModel(
+            l2=float(config.get("l2", 1.0)),
+            hidden_dim=int(config.get("hidden_dim", 24)),
+            steps=int(config.get("steps", 80)),
+            lr=float(config.get("lr", 0.03)),
+            seed=seed,
+        )
+        metrics = model.fit(x, y[:, 0] if was_1d else y)
+        return {"kind": "builtin_ridge_mlp", "model": model, "metrics": metrics, "backend": "numpy_ridge_mlp"}
+
+    if model_id == "tabicl_v2":
+        from tabicl import TabICLRegressor  # type: ignore[import-not-found]
+
+        models = []
+        used_kv = False
+        want_kv = config.get("kv_cache", True)
+        for col in range(y.shape[1]):
+            base_kw = {"device": device, "random_state": seed + col, "verbose": False, "kv_cache": want_kv, **config}
+            kw = _filter_init_kwargs(TabICLRegressor, base_kw)
+            reg = None
+            fitted = False
+            for attempt_kw in (
+                kw,
+                _filter_init_kwargs(TabICLRegressor, {**base_kw, "kv_cache": False}),
+                _filter_init_kwargs(TabICLRegressor, {**base_kw, "device": "cpu", "kv_cache": False}),
+            ):
+                try:
+                    reg = TabICLRegressor(**attempt_kw)
+                    reg.fit(x.astype(np.float32), y[:, col].astype(np.float32))
+                    if bool(attempt_kw.get("kv_cache")):
+                        used_kv = True
+                    fitted = True
+                    break
+                except Exception:
+                    _clear_accelerator_cache()
+                    continue
+            if not fitted or reg is None:
+                raise RuntimeError("TabICLRegressor failed to fit on both accelerator and CPU")
+            models.append(reg)
+        return {
+            "kind": "sk_multi", "models": models, "was_1d": was_1d,
+            "dtype": "float32", "backend": f"tabicl:{device}{':kv' if used_kv else ''}",
+        }
+
+    if model_id in ("tabpfn_v2", "tabpfn_25"):
+        from tabpfn import TabPFNRegressor  # type: ignore[import-not-found]
+
+        factory: Any = None
+        v2_sentinel: Any = None
+        if model_id == "tabpfn_v2":
+            try:
+                from tabpfn.constants import ModelVersion  # type: ignore[import-not-found]
+            except Exception:
+                from tabpfn import ModelVersion  # type: ignore[import-not-found]
+            factory = getattr(TabPFNRegressor, "create_default_for_version", None)
+            if factory is None:
+                raise RuntimeError("Installed 'tabpfn' does not expose TabPFNRegressor.create_default_for_version.")
+            v2_sentinel = ModelVersion.V2
+
+        def _filter_kw(raw_kw: Mapping[str, Any]) -> dict[str, Any]:
+            if factory is not None:
+                return _filter_factory_kwargs(factory, TabPFNRegressor, raw_kw)
+            return _filter_init_kwargs(TabPFNRegressor, raw_kw)
+
+        def _instantiate(filt: Mapping[str, Any]) -> Any:
+            if factory is not None:
+                return factory(v2_sentinel, **filt)
+            return TabPFNRegressor(**filt)
+
+        if device == "mps":
+            os.environ.setdefault("TABPFN_MPS_MEMORY_FRACTION", "0.7")
+        models = []
+        used_dev = str(config.get("device") or device)
+        explicit_fit_mode = "fit_mode" in config
+        # Precompute & cache training-set KV states during fit() for 5-10x faster streaming predict()
+        # (falls back cleanly to fit_preprocessors -> CPU if OOM or unsupported by installed tabpfn).
+        allow_kv_cache = (not explicit_fit_mode) and x.shape[0] <= 3000
+        used_kv = False
+        x32 = x.astype(np.float32)
+        for col in range(y.shape[1]):
+            y32 = y[:, col].astype(np.float32)
+            base_kw: dict[str, Any] = {
+                "device": used_dev,
+                "random_state": seed + col,
+                "ignore_pretraining_limits": True,
+                **config,
+            }
+            if used_dev == "cpu" and str(config.get("device") or "") != "cpu":
+                base_kw["device"] = "cpu"
+            eff_dev = str(base_kw.get("device") or used_dev)
+            attempts: list[dict[str, Any]] = []
+            if allow_kv_cache:
+                attempts.append({**base_kw, "fit_mode": "fit_with_cache"})
+            attempts.append(dict(base_kw))
+            if eff_dev != "cpu":
+                cpu_kw = {**base_kw, "device": "cpu"}
+                if not explicit_fit_mode:
+                    cpu_kw.pop("fit_mode", None)
+                attempts.append(cpu_kw)
+
+            reg = None
+            last_exc: Exception | None = None
+            seen_filtered: set[tuple[tuple[str, Any], ...]] = set()
+            for att_kw in attempts:
+                filt = _filter_kw(att_kw)
+                sig = tuple(sorted((k, repr(v)) for k, v in filt.items()))
+                if sig in seen_filtered:
+                    continue
+                seen_filtered.add(sig)
+                try:
+                    cand_reg = _instantiate(filt)
+                    cand_reg.fit(x32, y32)
+                    reg = cand_reg
+                    if filt.get("fit_mode") == "fit_with_cache":
+                        used_kv = True
+                    elif allow_kv_cache and att_kw.get("fit_mode") != "fit_with_cache":
+                        allow_kv_cache = False
+                    if str(att_kw.get("device") or "") == "cpu" and eff_dev != "cpu":
+                        used_dev = "cpu"
+                        allow_kv_cache = False
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    _clear_accelerator_cache()
+                    if filt.get("fit_mode") == "fit_with_cache":
+                        allow_kv_cache = False
+            if reg is None:
+                if last_exc is not None:
+                    raise last_exc
+                raise RuntimeError(f"{model_id} failed to fit")
+            models.append(reg)
+        backend_prefix = "tabpfn_v2" if model_id == "tabpfn_v2" else "tabpfn"
+        return {
+            "kind": "sk_multi", "models": models, "was_1d": was_1d,
+            "dtype": "float32", "backend": f"{backend_prefix}:{used_dev}",
+            "kv_cache": used_kv,
+        }
+
+    def _embargo_val_split(n_rows: int) -> tuple[slice, slice] | None:
+        if n_rows < 60 or not bool(config.get("early_stopping", True)):
+            return None
+        val_n = max(12, round(n_rows * 0.15))
+        embargo = min(24, max(3, int(config.get("embargo", n_rows // 20))))
+        tr_end = n_rows - val_n - embargo
+        if tr_end < 24:
+            return None
+        return slice(0, tr_end), slice(n_rows - val_n, n_rows)
+
+    if model_id == "lightgbm":
+        import lightgbm as lgb  # type: ignore[import-not-found]
+
+        models = []
+        base_kw = {
+            "n_estimators": 300, "learning_rate": 0.04, "num_leaves": 15,
+            "min_child_samples": max(5, min(15, x.shape[0] // 20)),
+            "subsample": 0.8, "subsample_freq": 1, "colsample_bytree": 0.8,
+            "reg_lambda": 2.0, "random_state": seed, "verbosity": -1, "n_jobs": 1,
+        }
+        user_kw = {k: v for k, v in config.items() if k not in ("early_stopping", "embargo")}
+        base_kw.update(user_kw)
+        split = _embargo_val_split(x.shape[0])
+        for col in range(y.shape[1]):
+            col_kw = {**base_kw, "random_state": seed + col}
+            if split is not None and int(col_kw.get("n_estimators", 0)) >= 30:
+                tr_sl, va_sl = split
+                probe_reg = lgb.LGBMRegressor(**_filter_init_kwargs(lgb.LGBMRegressor, col_kw))
+                try:
+                    probe_reg.fit(
+                        x[tr_sl], y[tr_sl, col],
+                        eval_set=[(x[va_sl], y[va_sl, col])],
+                        callbacks=[lgb.early_stopping(25, verbose=False)],
+                    )
+                    best_it = int(getattr(probe_reg, "best_iteration_", 0) or 0)
+                    if best_it >= 10:
+                        col_kw["n_estimators"] = min(int(col_kw["n_estimators"]), max(10, round(best_it * 1.1)))
+                except Exception:
+                    pass
+            reg = lgb.LGBMRegressor(**_filter_init_kwargs(lgb.LGBMRegressor, col_kw))
+            reg.fit(x, y[:, col])
+            models.append(reg)
+        return {"kind": "lightgbm", "models": models, "was_1d": was_1d, "backend": "lightgbm"}
+
+    if model_id == "xgboost":
+        import xgboost as xgb  # type: ignore[import-not-found]
+
+        models = []
+        base_kw = {
+            "n_estimators": 300, "learning_rate": 0.04, "max_depth": 4,
+            "min_child_weight": 5.0, "subsample": 0.8, "colsample_bytree": 0.8,
+            "reg_lambda": 3.0, "random_state": seed, "n_jobs": 1, "verbosity": 0,
+        }
+        user_kw = {k: v for k, v in config.items() if k not in ("early_stopping", "embargo")}
+        base_kw.update(user_kw)
+        split = _embargo_val_split(x.shape[0])
+        for col in range(y.shape[1]):
+            col_kw = {**base_kw, "random_state": seed + col}
+            if split is not None and int(col_kw.get("n_estimators", 0)) >= 30:
+                tr_sl, va_sl = split
+                try:
+                    probe_reg = xgb.XGBRegressor(
+                        **_filter_init_kwargs(xgb.XGBRegressor, {**col_kw, "early_stopping_rounds": 25})
+                    )
+                    probe_reg.fit(x[tr_sl], y[tr_sl, col], eval_set=[(x[va_sl], y[va_sl, col])], verbose=False)
+                    best_it = int(getattr(probe_reg, "best_iteration", -1)) + 1
+                    if best_it >= 10:
+                        col_kw["n_estimators"] = min(int(col_kw["n_estimators"]), max(10, round(best_it * 1.1)))
+                except Exception:
+                    pass
+            reg = xgb.XGBRegressor(**_filter_init_kwargs(xgb.XGBRegressor, col_kw))
+            reg.fit(x, y[:, col])
+            models.append(reg)
+        return {"kind": "xgboost", "models": models, "was_1d": was_1d, "backend": "xgboost"}
+
+    if model_id == "catboost":
+        from catboost import CatBoostRegressor  # type: ignore[import-not-found]
+
+        models = []
+        base_kw = {
+            "iterations": 400, "learning_rate": 0.04, "depth": 5,
+            "l2_leaf_reg": 5.0, "random_seed": seed, "verbose": 0, "thread_count": 1,
+        }
+        user_kw = {k: v for k, v in config.items() if k not in ("early_stopping", "embargo")}
+        base_kw.update(user_kw)
+        split = _embargo_val_split(x.shape[0])
+        for col in range(y.shape[1]):
+            col_kw = {**base_kw, "random_seed": seed + col}
+            if split is not None and int(col_kw.get("iterations", 0)) >= 30:
+                tr_sl, va_sl = split
+                try:
+                    probe_reg = CatBoostRegressor(**_filter_init_kwargs(CatBoostRegressor, col_kw))
+                    probe_reg.fit(
+                        x[tr_sl], y[tr_sl, col],
+                        eval_set=(x[va_sl], y[va_sl, col]),
+                        early_stopping_rounds=25, verbose=False,
+                    )
+                    best_it = int(probe_reg.get_best_iteration() or 0) + 1
+                    if best_it >= 10:
+                        col_kw["iterations"] = min(int(col_kw["iterations"]), max(10, round(best_it * 1.1)))
+                except Exception:
+                    pass
+            reg = CatBoostRegressor(**_filter_init_kwargs(CatBoostRegressor, col_kw))
+            reg.fit(x, y[:, col])
+            models.append(reg)
+        return {"kind": "catboost", "models": models, "was_1d": was_1d, "backend": "catboost"}
+
+    if model_id == "tabm":
+        try:
+            from pytabkit import TabM_D_Regressor  # type: ignore[import-not-found]
+
+            models = []
+            for col in range(y.shape[1]):
+                kw = _filter_init_kwargs(
+                    TabM_D_Regressor, {"device": device, "verbosity": 0, "random_state": seed + col, **config}
+                )
+                reg = TabM_D_Regressor(**kw)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    reg.fit(x.astype(np.float32), y[:, col].astype(np.float32))
+                models.append(reg)
+            return {
+                "kind": "sk_multi", "models": models, "was_1d": was_1d,
+                "dtype": "float32", "backend": f"pytabkit_tabm:{device}",
+            }
+        except Exception:
+            entry = _fit_pytorch_tabm(x, y[:, 0] if was_1d else y, device=device, seed=seed, config=config)
+            entry["backend"] = f"pytorch_tabm:{device}"
+            return entry
+
+    if model_id == "realmlp":
+        try:
+            from pytabkit import RealMLP_TD_Regressor  # type: ignore[import-not-found]
+
+            models = []
+            for col in range(y.shape[1]):
+                kw = _filter_init_kwargs(
+                    RealMLP_TD_Regressor, {"device": device, "verbosity": 0, "random_state": seed + col, **config}
+                )
+                reg = RealMLP_TD_Regressor(**kw)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    reg.fit(x.astype(np.float32), y[:, col].astype(np.float32))
+                models.append(reg)
+            return {
+                "kind": "sk_multi", "models": models, "was_1d": was_1d,
+                "dtype": "float32", "backend": f"pytabkit_realmlp:{device}",
+            }
+        except Exception:
+            entry = _fit_pytorch_tabm(
+                x, y[:, 0] if was_1d else y, device=device, seed=seed, config={"k_ensemble": 1, **config}
+            )
+            entry["backend"] = f"pytorch_realmlp:{device}"
+            return entry
+
+    raise ValueError(f"unsupported tabular model_id {model_id!r}")
+
+
+def _predict_tabular_entry(entry: Mapping[str, Any], x_test: np.ndarray) -> np.ndarray:
+    x = np.asarray(x_test, dtype=np.float64)
+    if x.ndim == 1:
+        x = x[None, :]
+    kind = entry["kind"]
+    if kind == "builtin_ridge_mlp":
+        return entry["model"].predict(x)
+    if kind in ("sk_multi", "lightgbm", "xgboost", "catboost"):
+        x_in = x.astype(np.float32) if entry.get("dtype") == "float32" else x
+        preds = [np.asarray(m.predict(x_in), dtype=np.float64).reshape(-1) for m in entry["models"]]
+        mat = np.column_stack(preds)
+        return mat[:, 0] if entry.get("was_1d") else mat
+    if kind == "pytorch_tabm":
+        import torch  # type: ignore[import-not-found]
+
+        z = _apply_tabular_scaler(x, entry["med"], entry["mean"], entry["std"]).astype(np.float32)
+        dev = torch.device(entry["device"])
+        net = entry["net"]
+        net.eval()
+        with torch.no_grad():
+            out = net(torch.tensor(z, dtype=torch.float32, device=dev)).mean(dim=1).cpu().numpy()
+        pred = out.astype(np.float64) * entry["y_std"][None, :] + entry["y_mean"][None, :]
+        return pred[:, 0] if entry.get("was_1d") else pred
+    raise ValueError(f"unknown tabular handle kind {kind!r}")
+
+
+def _build_torch_sequence_net(
+    arch: str,
+    seq_len: int,
+    n_targets: int,
+    n_exog: int,
+    n_horizons: int,
+    cfg: Mapping[str, Any],
+    *,
+    horizons: Sequence[int] | None = None,
+) -> Any:
+    import torch  # type: ignore[import-not-found]
+    import torch.nn as nn  # type: ignore[import-not-found]
+
+    d_model = int(cfg.get("d_model", 48))
+    nhead = int(cfg.get("nhead", 4))
+    num_layers = int(cfg.get("num_layers", 2))
+    dropout = float(cfg.get("dropout", 0.1))
+    if d_model <= 0 or nhead <= 0:
+        raise ValueError(f"d_model ({d_model}) and nhead ({nhead}) must be positive integers")
+    if arch in ("patchtst_revin", "itransformer_revin", "timexer_revin") and d_model % nhead != 0:
+        raise ValueError(f"d_model ({d_model}) must be divisible by nhead ({nhead}) for {arch!r}")
+
+    class RevIN(nn.Module):
+        def __init__(self, c: int, eps: float = 1e-5) -> None:
+            super().__init__()
+            self.eps = eps
+            self.weight = nn.Parameter(torch.ones(1, 1, c))
+            self.bias = nn.Parameter(torch.zeros(1, 1, c))
+
+        def normalize(self, x: Any) -> tuple[Any, Any, Any]:
+            mean = x.mean(dim=1, keepdim=True)
+            std = torch.sqrt(x.var(dim=1, keepdim=True, unbiased=False) + self.eps)
+            return ((x - mean) / std) * self.weight + self.bias, mean, std
+
+        def denormalize(self, y: Any, mean: Any, std: Any) -> Any:
+            return ((y - self.bias) / (self.weight + self.eps * self.eps)) * std + mean
+
+    if arch == "dlinear_revin":
+        max_odd = max(1, (seq_len // 2) * 2 + 1)
+        kernel = min(int(cfg.get("kernel_size", 15)), max_odd)
+        if kernel % 2 == 0:
+            kernel = max(1, kernel - 1)
+
+        class DLinearNet(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.revin = RevIN(n_targets)
+                self.kernel = kernel
+                self.avg = nn.AvgPool1d(kernel_size=kernel, stride=1, padding=0)
+                self.trend = nn.ModuleList([nn.Linear(seq_len, n_horizons) for _ in range(n_targets)])
+                self.seas = nn.ModuleList([nn.Linear(seq_len, n_horizons) for _ in range(n_targets)])
+
+            def forward(self, y_h: Any, ex_h: Any = None) -> Any:
+                del ex_h
+                yn, mean, std = self.revin.normalize(y_h)
+                pad = (self.kernel - 1) // 2
+                padded = torch.cat([yn[:, :1, :].repeat(1, pad, 1), yn, yn[:, -1:, :].repeat(1, pad, 1)], dim=1)
+                tr = self.avg(padded.transpose(1, 2)).transpose(1, 2)
+                se = yn - tr
+                out = torch.stack(
+                    [self.trend[c](tr[:, :, c]) + self.seas[c](se[:, :, c]) for c in range(n_targets)], dim=-1
+                )
+                return self.revin.denormalize(out, mean, std)
+
+        return DLinearNet()
+
+    if arch == "patchtst_revin":
+        patch_len = max(2, min(int(cfg.get("patch_len", 8)), seq_len))
+        stride = max(1, min(int(cfg.get("stride", max(1, patch_len // 2))), patch_len))
+        n_patches = (seq_len - patch_len) // stride + 1
+
+        class PatchTSTNet(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.revin = RevIN(n_targets)
+                self.patch_len = patch_len
+                self.stride = stride
+                self.proj = nn.Linear(patch_len, d_model)
+                self.pos = nn.Parameter(torch.randn(1, n_patches, d_model) * 0.02)
+                layer = nn.TransformerEncoderLayer(
+                    d_model, nhead, d_model * 2, dropout, activation="gelu", batch_first=True, norm_first=True
+                )
+                self.enc = nn.TransformerEncoder(layer, num_layers=num_layers)
+                self.norm = nn.LayerNorm(d_model)
+                self.head = nn.Linear(n_patches * d_model, n_horizons)
+
+            def forward(self, y_h: Any, ex_h: Any = None) -> Any:
+                del ex_h
+                b, _l, c = y_h.shape
+                yn, mean, std = self.revin.normalize(y_h)
+                patches = yn.transpose(1, 2).reshape(b * c, -1).unfold(1, self.patch_len, self.stride)
+                h = self.norm(self.enc(self.proj(patches) + self.pos))
+                pred = self.head(h.reshape(b * c, -1)).reshape(b, c, -1).transpose(1, 2)
+                return self.revin.denormalize(pred, mean, std)
+
+        return PatchTSTNet()
+
+    if arch == "itransformer_revin":
+        class InvertedVarNet(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.revin = RevIN(n_targets)
+                self.n_targets = n_targets
+                self.embed = nn.Linear(seq_len, d_model)
+                self.var_pos = nn.Parameter(torch.randn(1, n_targets + n_exog, d_model) * 0.02)
+                layer = nn.TransformerEncoderLayer(
+                    d_model, nhead, d_model * 2, dropout, activation="gelu", batch_first=True, norm_first=True
+                )
+                self.enc = nn.TransformerEncoder(layer, num_layers=num_layers)
+                self.norm = nn.LayerNorm(d_model)
+                self.head = nn.Linear(d_model, n_horizons)
+
+            def forward(self, y_h: Any, ex_h: Any = None) -> Any:
+                yn, mean, std = self.revin.normalize(y_h)
+                cat = torch.cat([yn, ex_h], dim=2) if (ex_h is not None and ex_h.shape[2] > 0) else yn
+                tok = self.embed(cat.transpose(1, 2)) + self.var_pos
+                h = self.norm(self.enc(tok))
+                pred = self.head(h[:, : self.n_targets, :]).transpose(1, 2)
+                return self.revin.denormalize(pred, mean, std)
+
+        return InvertedVarNet()
+
+    if arch == "timexer_revin":
+        patch_len = max(2, min(int(cfg.get("patch_len", 8)), seq_len))
+        stride = max(1, min(int(cfg.get("stride", max(1, patch_len // 2))), patch_len))
+        n_patches = (seq_len - patch_len) // stride + 1
+
+        class TimeXerNet(nn.Module):
+            """TimeXer: endogenous patch tokens + [CLS] token cross-attending to exogenous variate tokens."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.revin = RevIN(n_targets)
+                self.n_targets = n_targets
+                self.n_exog = n_exog
+                self.patch_len = patch_len
+                self.stride = stride
+                self.n_patches = n_patches
+                self.patch_proj = nn.Linear(patch_len, d_model)
+                self.cls_tok = nn.Parameter(torch.randn(1, n_targets, 1, d_model) * 0.02)
+                self.patch_pos = nn.Parameter(torch.randn(1, n_patches + 1, d_model) * 0.02)
+                enc_layer = nn.TransformerEncoderLayer(
+                    d_model, nhead, d_model * 2, dropout, activation="gelu", batch_first=True, norm_first=True
+                )
+                self.endo_enc = nn.TransformerEncoder(enc_layer, num_layers=num_layers)
+                if n_exog > 0:
+                    self.exog_embed = nn.Linear(seq_len, d_model)
+                    self.exog_pos = nn.Parameter(torch.randn(1, n_exog, d_model) * 0.02)
+                    self.cross_norm_q = nn.LayerNorm(d_model)
+                    self.cross_norm_kv = nn.LayerNorm(d_model)
+                    self.cross_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout, batch_first=True)
+                    self.cross_ffn = nn.Sequential(
+                        nn.LayerNorm(d_model),
+                        nn.Linear(d_model, d_model * 2),
+                        nn.GELU(),
+                        nn.Dropout(dropout),
+                        nn.Linear(d_model * 2, d_model),
+                    )
+                self.out_norm = nn.LayerNorm(d_model)
+                self.head = nn.Linear((n_patches + 1) * d_model, n_horizons)
+
+            def forward(self, y_h: Any, ex_h: Any = None) -> Any:
+                b, _l, c = y_h.shape
+                yn, mean, std = self.revin.normalize(y_h)
+                patches = yn.transpose(1, 2).reshape(b * c, -1).unfold(1, self.patch_len, self.stride)
+                p_tok = self.patch_proj(patches)
+                cls = self.cls_tok.expand(b, -1, -1, -1).reshape(b * c, 1, d_model)
+                seq_tok = torch.cat([p_tok, cls], dim=1) + self.patch_pos
+                h_endo = self.endo_enc(seq_tok)  # (b*c, n_patches + 1, d_model)
+                if self.n_exog > 0 and ex_h is not None and ex_h.shape[2] > 0:
+                    ex_tok = self.exog_embed(ex_h.transpose(1, 2)) + self.exog_pos  # (b, n_exog, d_model)
+                    cls_q = h_endo[:, -1, :].reshape(b, c, d_model)
+                    attn_out, _ = self.cross_attn(
+                        self.cross_norm_q(cls_q), self.cross_norm_kv(ex_tok), self.cross_norm_kv(ex_tok),
+                        need_weights=False,
+                    )
+                    cls_fused = cls_q + attn_out
+                    cls_fused = cls_fused + self.cross_ffn(cls_fused)
+                    h_endo = torch.cat(
+                        [h_endo[:, :-1, :], cls_fused.reshape(b * c, 1, d_model)], dim=1
+                    )
+                h_endo = self.out_norm(h_endo)
+                pred = self.head(h_endo.reshape(b * c, -1)).reshape(b, c, -1).transpose(1, 2)
+                return self.revin.denormalize(pred, mean, std)
+
+        return TimeXerNet()
+
+    if arch == "mirnn_masked":
+        hid = int(cfg.get("hidden_dim", 32))
+
+        class MaskedRNNNet(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.revin = RevIN(n_targets)
+                self.gru = nn.GRU(n_targets + n_exog, hid, num_layers=1, batch_first=True)
+                self.head = nn.Sequential(nn.Linear(hid, hid), nn.SiLU(), nn.Linear(hid, n_horizons * n_targets))
+
+            def forward(self, y_h: Any, ex_h: Any = None) -> Any:
+                yn, mean, std = self.revin.normalize(y_h)
+                cat = torch.cat([yn, ex_h], dim=2) if (ex_h is not None and ex_h.shape[2] > 0) else yn
+                out, _ = self.gru(cat)
+                pred = self.head(out[:, -1, :]).reshape(y_h.shape[0], n_horizons, n_targets)
+                return self.revin.denormalize(pred, mean, std)
+
+        return MaskedRNNNet()
+
+    if arch == "nsm_ude_pulse":
+        hid = int(cfg.get("hidden_dim", 32))
+        h_vals = [int(h) for h in (horizons or list(range(1, n_horizons + 1)))]
+        if len(h_vals) != n_horizons:
+            h_vals = list(range(1, n_horizons + 1))
+        max_h_f = float(max(1, max(h_vals)))
+        # Compute normalized cumulative time deltas between consecutive requested horizons.
+        h_deltas: list[float] = []
+        prev_t = 0.0
+        for hv in h_vals:
+            cur_t = float(hv) / max_h_f
+            h_deltas.append(max(1e-3, cur_t - prev_t))
+            prev_t = cur_t
+
+        class ContinuousUDENet(nn.Module):
+            """Sequence-encoded neural UDE integrating along actual normalized horizon intervals via sub-stepped RK2."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.revin = RevIN(n_targets)
+                self.seq_enc = nn.GRU(n_targets + n_exog, hid, num_layers=1, batch_first=True)
+                self.drift = nn.Sequential(nn.Linear(hid, hid), nn.Tanh(), nn.Linear(hid, hid))
+                self.dec = nn.Linear(hid, n_targets)
+                self.h_deltas = tuple(h_deltas)
+
+            def forward(self, y_h: Any, ex_h: Any = None) -> Any:
+                yn, mean, std = self.revin.normalize(y_h)
+                cat = torch.cat([yn, ex_h], dim=2) if (ex_h is not None and ex_h.shape[2] > 0) else yn
+                enc_out, _ = self.seq_enc(cat)
+                z = torch.tanh(enc_out[:, -1, :])
+                steps_out = []
+                for delta_t in self.h_deltas:
+                    n_sub = max(1, min(4, math.ceil(delta_t / 0.25)))
+                    dt = delta_t / float(n_sub)
+                    for _ in range(n_sub):
+                        k1 = self.drift(z)
+                        k2 = self.drift(z + 0.5 * dt * k1)
+                        z = z + dt * k2
+                    steps_out.append(self.dec(z))
+                pred = torch.stack(steps_out, dim=1)
+                return self.revin.denormalize(pred, mean, std)
+
+        return ContinuousUDENet()
+
+    raise ValueError(f"unsupported sequence architecture {arch!r}")
+
+
+def _fit_sequence_estimator(
+    trainer_id: str,
+    history: np.ndarray,
+    spec: Mapping[str, Any],
+    *,
+    device: str,
+    config: Mapping[str, Any],
+    seed: int,
+    extra_histories: Sequence[np.ndarray] | None = None,
+) -> dict[str, Any]:
+    _seed_everything(seed)
+    targets = list(spec.get("targets") or [])
+    horizons = [int(h) for h in (spec.get("horizons") or [1])]
+    n_targets = len(targets) if targets else 1
+    lookback = int(config.get("lookback", 24))
+
+    if trainer_id == "builtin_ridge_mlp":
+        tgt_list = targets or [f"t{i}" for i in range(n_targets)]
+        model = BuiltinSequenceModel(tgt_list, horizons, lookback=lookback, seed=seed)
+        metrics = model.fit(history, extra_histories=extra_histories)
+        return {"kind": "builtin_seq", "model": model, "metrics": metrics, "backend": "numpy_seq_ridge_mlp"}
+
+    if trainer_id == "chronos_lora":
+        raise NotImplementedError("chronos_lora is experimental and not yet implemented in this version")
+
+    import torch  # type: ignore[import-not-found]
+
+    def _as_2d_hist(raw: np.ndarray) -> np.ndarray:
+        arr = np.asarray(raw, dtype=np.float64)
+        return arr[:, None] if arr.ndim == 1 else arr
+
+    histories = [_as_2d_hist(history)]
+    if extra_histories:
+        histories.extend(_as_2d_hist(h) for h in extra_histories)
+
+    max_h = max(horizons)
+    min_len = min(h.shape[0] for h in histories)
+
+    # Detect periodic multi-step NaN gaps (e.g., episodic short-trajectory panels) so lookback never spans across gaps.
+    run_lengths: list[int] = []
+    gap_lengths: list[int] = []
+    hist_runs: list[list[tuple[int, int]]] = []
+    for h_arr in histories:
+        fin_mask = np.all(np.isfinite(h_arr[:, :n_targets]), axis=1)
+        runs_here: list[tuple[int, int]] = []
+        r_start: int | None = None
+        for idx_r, ok in enumerate(fin_mask):
+            if ok:
+                if r_start is None:
+                    if runs_here:
+                        gap_lengths.append(idx_r - runs_here[-1][1] - 1)
+                    r_start = idx_r
+            elif r_start is not None:
+                runs_here.append((r_start, idx_r - 1))
+                run_lengths.append(idx_r - r_start)
+                r_start = None
+        if r_start is not None:
+            runs_here.append((r_start, int(fin_mask.size) - 1))
+            run_lengths.append(int(fin_mask.size) - r_start)
+        hist_runs.append(runs_here)
+    episodic_wells = (
+        len(run_lengths) >= 2
+        and len(gap_lengths) >= 1
+        and float(np.median(gap_lengths)) >= 2.0
+        and float(np.median(run_lengths)) <= 30.0
+    )
+    if episodic_wells and "lookback" not in config:
+        med_run = round(float(np.median(run_lengths)))
+        lookback = min(lookback, max(2, min(4, med_run // 3)))
+    min_lb = 2 if episodic_wells else 4
+    eff_lb = max(min_lb, min(lookback, max(min_lb, min_len - max_h - 1)))
+    n_cols = histories[0].shape[1]
+    n_exog = max(0, n_cols - n_targets)
+
+    cat_all = np.vstack(histories)
+    col_med, col_mean, col_std = _fit_tabular_scaler(cat_all)
+
+    y_wins: list[np.ndarray] = []
+    ex_wins: list[np.ndarray] = []
+    y_futs: list[np.ndarray] = []
+    win_scales: list[np.ndarray] = []
+    hist_slices: list[tuple[int, int]] = []
+
+    for h_idx, hist in enumerate(histories):
+        slice_start = len(y_wins)
+        h_yw_local: list[np.ndarray] = []
+        h_ew_local: list[np.ndarray] = []
+        h_yf_local: list[np.ndarray] = []
+
+        if episodic_wells:
+            # Split strictly at NaN gaps; left-pad early positions within each contiguous segment using ONLY
+            # that segment's own initial observation (zero cross-gap leakage, matching inference-time padding).
+            for r_start, r_end in hist_runs[h_idx]:
+                seg = hist[r_start : r_end + 1]
+                seg_len = seg.shape[0]
+                if seg_len <= max_h:
+                    continue
+                seg_ex_imp = (
+                    np.column_stack(
+                        [_causal_impute_1d(seg[:, ci], float(col_med[ci])) for ci in range(n_targets, n_cols)]
+                    )
+                    if n_exog > 0
+                    else None
+                )
+                for pos in range(0, seg_len - max_h):
+                    fut = np.array([seg[pos + h, :n_targets] for h in horizons], dtype=np.float64)
+                    if not np.all(np.isfinite(fut)):
+                        continue
+                    tail_start = max(0, pos - eff_lb + 1)
+                    raw_y = seg[tail_start : pos + 1, :n_targets]
+                    if raw_y.shape[0] < eff_lb:
+                        pad_y = np.repeat(raw_y[:1], eff_lb - raw_y.shape[0], axis=0)
+                        raw_y = np.vstack([pad_y, raw_y])
+                    h_yw_local.append(raw_y)
+                    if n_exog > 0 and seg_ex_imp is not None:
+                        raw_ex = seg_ex_imp[tail_start : pos + 1]
+                        if raw_ex.shape[0] < eff_lb:
+                            pad_ex = np.repeat(raw_ex[:1], eff_lb - raw_ex.shape[0], axis=0)
+                            raw_ex = np.vstack([pad_ex, raw_ex])
+                        h_ew_local.append((raw_ex - col_mean[n_targets:]) / col_std[n_targets:])
+                    h_yf_local.append(fut)
+        else:
+            imp = np.column_stack([_causal_impute_1d(hist[:, ci], float(col_med[ci])) for ci in range(n_cols)])
+            for idx in range(eff_lb - 1, hist.shape[0] - max_h):
+                fut = np.array([hist[idx + h, :n_targets] for h in horizons], dtype=np.float64)
+                if not np.all(np.isfinite(fut)):
+                    continue
+                h_yw_local.append(imp[idx - eff_lb + 1 : idx + 1, :n_targets])
+                if n_exog > 0:
+                    ex_raw = imp[idx - eff_lb + 1 : idx + 1, n_targets:]
+                    h_ew_local.append((ex_raw - col_mean[n_targets:]) / col_std[n_targets:])
+                h_yf_local.append(fut)
+
+        if h_yw_local:
+            arr_yw = np.asarray(h_yw_local, dtype=np.float32)
+            arr_yf = np.asarray(h_yf_local, dtype=np.float32)
+            # Per-series baseline-aligned scale so heterogeneous targets in channel-independent pooling
+            # (e.g. magnitude ~ 600 vs magnitude ~ 20) receive strictly equal normalized gradient weight.
+            h_last = arr_yw[:, -1:, :]
+            h_persist = np.sqrt(np.mean((arr_yf - h_last) ** 2, axis=0))
+            h_tstd = np.std(arr_yf, axis=(0, 1))[None, :]
+            h_scale = np.maximum(h_persist, np.maximum(0.1 * h_tstd, 1e-4)).astype(np.float32)
+            y_wins.extend(h_yw_local)
+            if n_exog > 0:
+                ex_wins.extend(h_ew_local)
+            y_futs.extend(h_yf_local)
+            win_scales.append(np.broadcast_to(h_scale[None, :, :], arr_yf.shape).copy())
+            hist_slices.append((slice_start, len(y_wins)))
+
+    if len(y_wins) < 4:
+        raise ValueError("insufficient causal windows for sequence training")
+
+    yw = np.asarray(y_wins, dtype=np.float32)
+    ew = np.asarray(ex_wins, dtype=np.float32) if n_exog > 0 else np.zeros((len(y_wins), eff_lb, 0), dtype=np.float32)
+    yf = np.asarray(y_futs, dtype=np.float32)
+    sw = np.concatenate(win_scales, axis=0).astype(np.float32)
+
+    dev = torch.device(device)
+    net = _build_torch_sequence_net(
+        trainer_id, eff_lb, n_targets, n_exog, len(horizons), config, horizons=horizons
+    ).to(dev)
+    epochs = int(config.get("epochs", 60))
+    lr = float(config.get("lr", 1e-3))
+    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-3)
+
+    def _norm_mse(pred_t: Any, target_t: Any, scale_t: Any) -> Any:
+        diff = (pred_t - target_t) / scale_t
+        return torch.mean(diff * diff)
+
+    # Per-task / per-series tail 15% + temporal embargo split so early stopping validates fairly across all tasks.
+    tr_idx_list: list[int] = []
+    va_idx_list: list[int] = []
+    if bool(config.get("early_stopping", True)) and len(yw) >= 24 and epochs >= 8:
+        for s_idx, e_idx in hist_slices:
+            hn = e_idx - s_idx
+            if hn >= 8:
+                v_n = max(1, round(hn * 0.15))
+                # Prefer full max_h embargo so zero training target horizons overlap validation origins;
+                # fall back to proportional embargo only when a short series cannot spare max_h rows.
+                emb = max_h if (hn - v_n - max_h) >= 4 else min(max_h, max(1, hn // 10))
+                tr_n = hn - v_n - emb
+                if tr_n >= 4:
+                    tr_idx_list.extend(range(s_idx, s_idx + tr_n))
+                    va_idx_list.extend(range(e_idx - v_n, e_idx))
+                    continue
+            tr_idx_list.extend(range(s_idx, e_idx))
+    use_es = len(tr_idx_list) >= 12 and len(va_idx_list) >= 4
+    if use_es:
+        tr_sel = np.asarray(tr_idx_list, dtype=np.int64)
+        va_sel = np.asarray(va_idx_list, dtype=np.int64)
+        yt_w = torch.tensor(yw[tr_sel], dtype=torch.float32, device=dev)
+        et_w = torch.tensor(ew[tr_sel], dtype=torch.float32, device=dev)
+        yt_f = torch.tensor(yf[tr_sel], dtype=torch.float32, device=dev)
+        yt_s = torch.tensor(sw[tr_sel], dtype=torch.float32, device=dev)
+        yv_w = torch.tensor(yw[va_sel], dtype=torch.float32, device=dev)
+        ev_w = torch.tensor(ew[va_sel], dtype=torch.float32, device=dev)
+        yv_f = torch.tensor(yf[va_sel], dtype=torch.float32, device=dev)
+        yv_s = torch.tensor(sw[va_sel], dtype=torch.float32, device=dev)
+    else:
+        yt_w = torch.tensor(yw, dtype=torch.float32, device=dev)
+        et_w = torch.tensor(ew, dtype=torch.float32, device=dev)
+        yt_f = torch.tensor(yf, dtype=torch.float32, device=dev)
+        yt_s = torch.tensor(sw, dtype=torch.float32, device=dev)
+        yv_w = ev_w = yv_f = yv_s = None
+
+    bs = min(64, max(8, yt_w.shape[0] // 4))
+    last_loss = 0.0
+    best_val = float("inf")
+    best_state: dict[str, Any] | None = None
+    patience = max(4, int(config.get("patience", 8)))
+    bad_epochs = 0
+    for _ in range(epochs):
+        net.train()
+        perm = torch.randperm(yt_w.shape[0], device=dev)
+        for s in range(0, yt_w.shape[0], bs):
+            idx = perm[s : s + bs]
+            pred = net(yt_w[idx], et_w[idx])
+            loss = _norm_mse(pred, yt_f[idx], yt_s[idx])
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
+            opt.step()
+            last_loss = float(loss.item())
+        if yv_w is not None and ev_w is not None and yv_f is not None and yv_s is not None:
+            net.eval()
+            with torch.no_grad():
+                val_loss = float(_norm_mse(net(yv_w, ev_w), yv_f, yv_s).item())
+            if val_loss + 1e-6 < best_val:
+                best_val = val_loss
+                best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+                bad_epochs = 0
+            else:
+                bad_epochs += 1
+                if bad_epochs >= patience:
+                    break
+    if best_state is not None:
+        net.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
+    net.eval()
+    return {
+        "kind": "torch_seq", "arch": trainer_id, "net": net, "device": device,
+        "targets": targets or [f"t{i}" for i in range(n_targets)], "horizons": horizons,
+        "lookback": eff_lb, "n_targets": n_targets, "n_exog": n_exog,
+        "episodic_wells": bool(episodic_wells),
+        "col_med": col_med, "col_mean": col_mean, "col_std": col_std, "arch_cfg": dict(config),
+        "metrics": {
+            "train_mse": last_loss,
+            "n_windows": float(len(yw)),
+            **({"val_norm_mse": best_val} if math.isfinite(best_val) else {}),
+        },
+        "backend": f"{trainer_id}:{device}",
+    }
+
+
+def _predict_sequence_entry(entry: Mapping[str, Any], history_tail: np.ndarray) -> np.ndarray:
+    kind = entry["kind"]
+    if kind == "builtin_seq":
+        return entry["model"].predict(history_tail)
+    if kind == "torch_seq":
+        import torch  # type: ignore[import-not-found]
+
+        arr = np.asarray(history_tail, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr[:, None]
+        if arr.ndim != 2 or arr.shape[0] == 0:
+            raise ValueError(f"history_tail must be a non-empty 2D array, got shape {arr.shape}")
+        lb = int(entry["lookback"])
+        n_targets = int(entry["n_targets"])
+        n_exog = int(entry["n_exog"])
+        col_med = entry["col_med"]
+        if arr.shape[1] != col_med.shape[0]:
+            raise ValueError(
+                f"history_tail has {arr.shape[1]} columns, expected {col_med.shape[0]}"
+            )
+        # Respect episodic well boundaries ONLY for episodic-well models so continuous series
+        # retain their full lookback window across brief sensor dropouts (matching training).
+        if bool(entry.get("episodic_wells", False)):
+            fin_tgt = np.all(np.isfinite(arr[:, :n_targets]), axis=1)
+            if not np.all(fin_tgt) and np.any(fin_tgt):
+                last_fin = int(np.flatnonzero(fin_tgt)[-1])
+                first_fin = int(np.flatnonzero(fin_tgt)[0])
+                cut = first_fin
+                run_nan = 0
+                for ri in range(first_fin, last_fin + 1):
+                    if not fin_tgt[ri]:
+                        run_nan += 1
+                    else:
+                        if run_nan >= 2:
+                            cut = ri
+                        run_nan = 0
+                if cut > 0:
+                    arr = arr[cut:]
+        if arr.shape[0] < lb:
+            pad = np.repeat(arr[:1], lb - arr.shape[0], axis=0)
+            arr = np.vstack([pad, arr])
+        else:
+            arr = arr[-lb:]
+        imp = np.column_stack(
+            [_causal_impute_1d(arr[:, ci], float(col_med[ci])) for ci in range(arr.shape[1])]
+        )
+        yw = imp[:, :n_targets].astype(np.float32)[None, :, :]
+        if n_exog > 0:
+            ex_norm = (imp[:, n_targets:] - entry["col_mean"][n_targets:]) / entry["col_std"][n_targets:]
+            ex = ex_norm.astype(np.float32)[None, :, :]
+        else:
+            ex = np.zeros((1, lb, 0), dtype=np.float32)
+        dev = torch.device(entry["device"])
+        net = entry["net"]
+        net.eval()
+        with torch.no_grad():
+            pred = net(torch.tensor(yw, device=dev), torch.tensor(ex, device=dev)).cpu().numpy()[0]
+        return pred.T.astype(np.float64)
+    raise ValueError(f"unknown sequence handle kind {kind!r}")
+
+
+def _save_standalone_artifact(
+    trainer: str,
+    kind: str,
+    arrays: Mapping[str, np.ndarray],
+    output_dir: Path,
+    *,
+    device: str,
+    config: Mapping[str, Any],
+    seed: int,
+    spec: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if trainer == "chronos_lora":
+        raise NotImplementedError("chronos_lora is experimental and not yet implemented in this version")
+    is_sequence = kind.startswith("sequence") or trainer in (
+        "patchtst_revin", "dlinear_revin", "itransformer_revin",
+        "timexer_revin", "mirnn_masked", "nsm_ude_pulse",
+    )
+
+    if is_sequence:
+        def _hist_sort_key(k: str) -> tuple[int, int, str]:
+            if k == "history":
+                return (0, 0, k)
+            suffix = k.removeprefix("history_")
+            return (1, int(suffix), k) if suffix.isdigit() else (2, 0, k)
+
+        hist_keys = sorted(
+            (k for k in arrays if k == "history" or k.startswith("history_")),
+            key=_hist_sort_key,
+        )
+        if not hist_keys:
+            raise ValueError("sequence standalone training requires 'history' (or 'history_0', ...) arrays")
+        primary = arrays[hist_keys[0]]
+        extras = [arrays[k] for k in hist_keys[1:]]
+        entry = _fit_sequence_estimator(
+            trainer, primary, dict(spec or {}), device=device, config=config, seed=seed, extra_histories=extras,
+        )
+        wpath = output_dir / "weights.safetensors"
+        if entry["kind"] == "builtin_seq":
+            _save_safetensors(wpath, entry["model"].to_tensors(), metadata={"trainer": trainer, "kind": "builtin_seq"})
+            saved_cfg = {
+                **config,
+                "lookback": entry["model"].lookback,
+                "targets": entry["model"].targets,
+                "horizons": entry["model"].horizons,
+            }
+        else:
+            tensors = {f"state.{k}": v.detach().cpu().numpy() for k, v in entry["net"].state_dict().items()}
+            tensors["col_med"] = entry["col_med"].astype(np.float64)
+            tensors["col_mean"] = entry["col_mean"].astype(np.float64)
+            tensors["col_std"] = entry["col_std"].astype(np.float64)
+            _save_safetensors(wpath, tensors, metadata={"trainer": trainer, "kind": "torch_seq"})
+            saved_cfg = {
+                **config, "lookback": entry["lookback"], "n_targets": entry["n_targets"], "n_exog": entry["n_exog"],
+                "targets": entry["targets"], "horizons": entry["horizons"],
+                "episodic_wells": bool(entry.get("episodic_wells", False)),
+            }
+        return {
+            "weights_path": str(wpath), "weights_filename": wpath.name,
+            "config": saved_cfg, "metrics": entry.get("metrics") or {}, "backend": entry.get("backend", trainer),
+        }
+
+    if "X_train" not in arrays or "y_train" not in arrays:
+        raise ValueError("tabular standalone training requires 'X_train' and 'y_train' arrays")
+    if trainer in ("tabm", "realmlp"):
+        # Always use the pickle-free PyTorch SafeTensors backend for standalone artifacts even when pytabkit is present.
+        pt_cfg = {"k_ensemble": 1, **config} if trainer == "realmlp" else dict(config)
+        entry = _fit_pytorch_tabm(arrays["X_train"], arrays["y_train"], device=device, seed=seed, config=pt_cfg)
+        entry["backend"] = f"pytorch_{trainer}:{device}"
+    else:
+        entry = _fit_tabular_estimator(
+            trainer, arrays["X_train"], arrays["y_train"], device=device, config=config, seed=seed
+        )
+    ekind = entry["kind"]
+    if ekind == "builtin_ridge_mlp":
+        wpath = output_dir / "weights.safetensors"
+        _save_safetensors(wpath, entry["model"].tensors, metadata={"trainer": trainer, "kind": "builtin_ridge_mlp"})
+        return {
+            "weights_path": str(wpath), "weights_filename": wpath.name,
+            "config": dict(config), "metrics": entry.get("metrics") or {}, "backend": entry["backend"],
+        }
+    if ekind == "pytorch_tabm":
+        wpath = output_dir / "weights.safetensors"
+        tensors = {f"state.{k}": v.detach().cpu().numpy() for k, v in entry["net"].state_dict().items()}
+        tensors["med"] = entry["med"].astype(np.float64)
+        tensors["mean"] = entry["mean"].astype(np.float64)
+        tensors["std"] = entry["std"].astype(np.float64)
+        tensors["y_mean"] = entry["y_mean"].astype(np.float64)
+        tensors["y_std"] = entry["y_std"].astype(np.float64)
+        tensors["was_1d"] = np.array([1 if entry["was_1d"] else 0], dtype=np.int64)
+        _save_safetensors(wpath, tensors, metadata={"trainer": trainer, "kind": "pytorch_tabm"})
+        return {
+            "weights_path": str(wpath), "weights_filename": wpath.name,
+            "config": {**config, "arch_cfg": entry["arch_cfg"]}, "metrics": {}, "backend": entry["backend"],
+        }
+    if ekind == "lightgbm" and len(entry["models"]) == 1:
+        wpath = output_dir / "model.lgb"
+        entry["models"][0].booster_.save_model(str(wpath))
+        return {
+            "weights_path": str(wpath), "weights_filename": wpath.name,
+            "config": dict(config), "metrics": {}, "backend": "lightgbm",
+        }
+    if ekind == "xgboost" and len(entry["models"]) == 1:
+        wpath = output_dir / "model.ubj"
+        entry["models"][0].save_model(str(wpath))
+        return {
+            "weights_path": str(wpath), "weights_filename": wpath.name,
+            "config": dict(config), "metrics": {}, "backend": "xgboost",
+        }
+    if ekind == "catboost" and len(entry["models"]) == 1:
+        wpath = output_dir / "model.cbm"
+        entry["models"][0].save_model(str(wpath), format="cbm")
+        return {
+            "weights_path": str(wpath), "weights_filename": wpath.name,
+            "config": dict(config), "metrics": {}, "backend": "catboost",
+        }
+
+    raise ValueError(
+        f"trainer {trainer!r} ({ekind}) cannot be saved to a pickle-free standalone format for "
+        f"{len(entry.get('models', []))} outputs; use single-target GBDT, tabm, builtin_ridge_mlp, or sequence trainer"
+    )
+
+
+def _select_artifact_forecasts(
+    fc: np.ndarray,
+    trained_targets: Sequence[str],
+    trained_horizons: Sequence[int],
+    spec: Mapping[str, Any] | None,
+) -> tuple[np.ndarray, list[str], list[int]]:
+    arr = np.asarray(fc, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    t_trained = [str(t) for t in trained_targets]
+    h_trained = [int(h) for h in trained_horizons]
+
+    req_h_raw = (spec or {}).get("horizons")
+    if req_h_raw:
+        req_h = [int(h) for h in req_h_raw]
+        h_index = {h: idx for idx, h in enumerate(h_trained)}
+        missing_h = [h for h in req_h if h not in h_index]
+        if missing_h:
+            raise ValueError(
+                f"requested horizon(s) {missing_h} are not present in trained artifact horizons {h_trained}"
+            )
+        arr = arr[:, [h_index[h] for h in req_h]]
+        out_horizons = req_h
+    else:
+        out_horizons = list(h_trained)
+
+    req_t_raw = (spec or {}).get("targets")
+    if req_t_raw:
+        req_t = [str(t) for t in req_t_raw]
+        t_index = {t: idx for idx, t in enumerate(t_trained)}
+        if t_trained and all(t in t_index for t in req_t):
+            arr = arr[[t_index[t] for t in req_t], :]
+            out_targets = req_t
+        elif len(req_t) <= arr.shape[0]:
+            arr = arr[: len(req_t), :]
+            out_targets = req_t
+        else:
+            out_targets = t_trained or [f"target_{i}" for i in range(arr.shape[0])]
+    else:
+        out_targets = t_trained or [f"target_{i}" for i in range(arr.shape[0])]
+    return arr, out_targets, out_horizons
+
+
+def _as_2d_predict_x(raw: np.ndarray) -> np.ndarray:
+    arr = np.asarray(raw, dtype=np.float64)
+    return arr[None, :] if arr.ndim == 1 else arr
+
+
+def _load_artifact_model_cached(
+    weights_path: Path,
+    manifest: Mapping[str, Any],
+    device: str,
+) -> dict[str, Any]:
+    """Load an immutable artifact model once and keep it in an in-memory LRU cache inside the worker."""
+
+    st = weights_path.stat()
+    cache_key = (str(weights_path), int(st.st_mtime_ns), int(st.st_size), int(st.st_ino), str(device))
+    cached = _ARTIFACT_MODEL_LRU.get(cache_key)
+    if cached is not None:
+        _ARTIFACT_MODEL_LRU.move_to_end(cache_key)
+        return cached
+
+    suffix = weights_path.suffix.lower()
+    if suffix not in ALLOWED_WEIGHT_SUFFIXES:
+        raise ValueError(f"forbidden artifact weight suffix {suffix!r}")
+    trainer = str(manifest.get("trainer", ""))
+    cfg = dict(manifest.get("config") or {})
+
+    loaded: dict[str, Any]
+    if suffix == ".safetensors":
+        tensors, meta = _load_safetensors(weights_path)
+        mkind = meta.get("kind", "")
+        if mkind == "builtin_ridge_mlp" or ("ridge_w" in tensors and "seq_meta" not in tensors):
+            loaded = {"kind": "builtin_ridge_mlp", "model": BuiltinRidgeMLPModel.from_tensors(tensors)}
+        elif mkind == "builtin_seq" or "seq_meta" in tensors:
+            trained_targets = list(cfg.get("targets") or [])
+            seq_model = BuiltinSequenceModel.from_tensors(tensors, targets=trained_targets or None)
+            loaded = {"kind": "builtin_seq", "model": seq_model}
+        elif mkind == "pytorch_tabm":
+            import torch  # type: ignore[import-not-found]
+
+            acfg = cfg["arch_cfg"]
+            dev = torch.device(device)
+            net = _build_pytorch_tabm_net(
+                int(acfg["in_features"]), int(acfg["out_dim"]),
+                int(acfg["k_ensemble"]), int(acfg["hidden_dim"]), int(acfg["n_blocks"]),
+            ).to(dev)
+            state = {
+                k[len("state.") :]: torch.from_numpy(v.copy())
+                for k, v in tensors.items()
+                if k.startswith("state.")
+            }
+            net.load_state_dict(state)
+            net.eval()
+            loaded = {
+                "kind": "pytorch_tabm",
+                "uses_torch": True,
+                "entry": {
+                    "kind": "pytorch_tabm", "net": net, "device": device,
+                    "med": tensors["med"], "mean": tensors["mean"], "std": tensors["std"],
+                    "y_mean": tensors["y_mean"], "y_std": tensors["y_std"],
+                    "was_1d": bool(int(tensors["was_1d"][0])),
+                },
+            }
+        elif mkind == "torch_seq":
+            import torch  # type: ignore[import-not-found]
+
+            dev = torch.device(device)
+            trained_targets = list(cfg.get("targets") or [])
+            trained_horizons = [int(h) for h in (cfg.get("horizons") or [1])]
+            net = _build_torch_sequence_net(
+                trainer, int(cfg["lookback"]), int(cfg["n_targets"]), int(cfg["n_exog"]),
+                len(trained_horizons), cfg, horizons=trained_horizons,
+            ).to(dev)
+            state = {
+                k[len("state.") :]: torch.from_numpy(v.copy())
+                for k, v in tensors.items()
+                if k.startswith("state.")
+            }
+            net.load_state_dict(state)
+            net.eval()
+            loaded = {
+                "kind": "torch_seq",
+                "uses_torch": True,
+                "trained_targets": trained_targets,
+                "trained_horizons": trained_horizons,
+                "entry": {
+                    "kind": "torch_seq", "net": net, "device": device,
+                    "targets": trained_targets, "horizons": trained_horizons,
+                    "lookback": int(cfg["lookback"]), "n_targets": int(cfg["n_targets"]), "n_exog": int(cfg["n_exog"]),
+                    "episodic_wells": bool(cfg.get("episodic_wells", False)),
+                    "col_med": tensors["col_med"], "col_mean": tensors["col_mean"], "col_std": tensors["col_std"],
+                },
+            }
+        else:
+            raise ValueError(f"unrecognized SafeTensors artifact metadata kind={mkind!r}")
+    elif suffix == ".lgb":
+        import lightgbm as lgb  # type: ignore[import-not-found]
+
+        loaded = {"kind": "lgb", "model": lgb.Booster(model_file=str(weights_path))}
+    elif suffix == ".ubj":
+        import xgboost as xgb  # type: ignore[import-not-found]
+
+        reg = xgb.XGBRegressor()
+        reg.load_model(str(weights_path))
+        loaded = {"kind": "ubj", "model": reg}
+    elif suffix == ".cbm":
+        from catboost import CatBoostRegressor  # type: ignore[import-not-found]
+
+        reg = CatBoostRegressor()
+        reg.load_model(str(weights_path), format="cbm")
+        loaded = {"kind": "cbm", "model": reg}
+    elif suffix == ".npz":
+        tensors = _load_npz(weights_path)
+        if "ridge_w" in tensors:
+            loaded = {"kind": "builtin_ridge_mlp", "model": BuiltinRidgeMLPModel.from_tensors(tensors)}
+        else:
+            raise ValueError("npz artifact missing recognized model tensors")
+    else:
+        raise ValueError(f"unsupported artifact inference format {suffix!r}")
+
+    _ARTIFACT_MODEL_LRU[cache_key] = loaded
+    _ARTIFACT_MODEL_LRU.move_to_end(cache_key)
+    evicted_torch = False
+    while len(_ARTIFACT_MODEL_LRU) > _ARTIFACT_LRU_MAX:
+        _, old_val = _ARTIFACT_MODEL_LRU.popitem(last=False)
+        if old_val.get("uses_torch"):
+            evicted_torch = True
+    if evicted_torch:
+        _clear_accelerator_cache()
+    return loaded
+
+
+def _predict_from_artifact(
+    weights_path: Path,
+    manifest: Mapping[str, Any],
+    arrays: Mapping[str, np.ndarray],
+    *,
+    device: str,
+    spec: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    loaded = _load_artifact_model_cached(weights_path, manifest, device)
+    kind = loaded["kind"]
+
+    if kind == "builtin_ridge_mlp":
+        x_in = arrays.get("X_test") if "X_test" in arrays else arrays.get("payload", next(iter(arrays.values())))
+        pred = loaded["model"].predict(x_in)
+        return {"predictions": pred}, {"output_kind": "array"}
+
+    if kind == "builtin_seq":
+        hist = (
+            arrays["history_tail"]
+            if "history_tail" in arrays
+            else arrays.get("payload", next(iter(arrays.values())))
+        )
+        seq_model = loaded["model"]
+        fc_raw = seq_model.predict(hist)
+        fc, out_targets, out_horizons = _select_artifact_forecasts(
+            fc_raw, seq_model.targets, seq_model.horizons, spec
+        )
+        return {"forecasts": fc}, {
+            "output_kind": "forecasts", "targets": out_targets, "horizons": out_horizons,
+        }
+
+    if kind == "pytorch_tabm":
+        x_in = arrays.get("X_test") if "X_test" in arrays else arrays.get("payload", next(iter(arrays.values())))
+        return {"predictions": _predict_tabular_entry(loaded["entry"], x_in)}, {"output_kind": "array"}
+
+    if kind == "torch_seq":
+        hist = (
+            arrays["history_tail"]
+            if "history_tail" in arrays
+            else arrays.get("payload", next(iter(arrays.values())))
+        )
+        fc_raw = _predict_sequence_entry(loaded["entry"], hist)
+        fc, out_targets, out_horizons = _select_artifact_forecasts(
+            fc_raw, loaded["trained_targets"], loaded["trained_horizons"], spec
+        )
+        return {"forecasts": fc}, {
+            "output_kind": "forecasts", "targets": out_targets, "horizons": out_horizons,
+        }
+
+    if kind in ("lgb", "ubj", "cbm"):
+        x_in = arrays.get("X_test") if "X_test" in arrays else arrays.get("payload", next(iter(arrays.values())))
+        pred = np.asarray(loaded["model"].predict(_as_2d_predict_x(x_in)), dtype=np.float64)
+        return {"predictions": pred}, {"output_kind": "array"}
+
+    raise ValueError(f"unsupported cached artifact kind {kind!r}")
+
+
+def _run_smoke_probe(model_id: str, requested_device: str) -> dict[str, Any]:
+    dev = _resolve_device(requested_device)
+    rng = np.random.default_rng(0)
+    try:
+        if model_id == "builtin_ridge_mlp":
+            x = rng.normal(size=(24, 4))
+            y = x[:, 0] * 1.5 - 0.3 * x[:, 1]
+            m = BuiltinRidgeMLPModel(steps=20, seed=0)
+            m.fit(x, y)
+            out = m.predict(x[:4])
+            assert out.shape == (4,) and np.all(np.isfinite(out))
+            return {
+                "ok": True, "status": "ready", "device": "cpu",
+                "detail": "NumPy Ridge+MLP smoke passed", "error": None,
+            }
+
+        if model_id == "tirex2":
+            if dev != "cuda":
+                return {
+                    "ok": False,
+                    "status": "cuda_only",
+                    "device": dev,
+                    "detail": "",
+                    "error": "Requires CUDA GPU (sLSTM kernel unavailable on non-CUDA backend)",
+                }
+            with contextlib.suppress(Exception):
+                import torch  # type: ignore[import-not-found]
+
+                if torch.cuda.is_available():
+                    sm_maj, sm_min = torch.cuda.get_device_capability(0)
+                    if (int(sm_maj), int(sm_min)) < (8, 0):
+                        return {
+                            "ok": False,
+                            "status": "unsupported",
+                            "device": dev,
+                            "detail": "",
+                            "error": f"requires CUDA sm>=8.0, got sm_{int(sm_maj)}{int(sm_min)}",
+                        }
+
+        if model_id in ("chronos2_univar", "chronos2_cov", "chronos3_univar", "chronos3_cov", "timesfm25", "tirex2"):
+            win = rng.normal(size=(2, 32, 2)).astype(np.float64)
+            spec = {"targets": ["t0"], "horizons": [1, 2], "season_steps": 24}
+            fc, ginfo = _run_tsfm_batch(model_id, win, spec, device=dev, params={"batch_size": 2})
+            assert fc.shape == (2, 1, 2) and np.all(np.isfinite(fc))
+            return {
+                "ok": True, "status": "ready", "device": dev,
+                "detail": f"TSFM smoke passed (batch_size={ginfo['batch_size_used']})", "error": None,
+            }
+
+        if model_id in ("tabicl_v2", "tabpfn_v2", "tabpfn_25", "lightgbm", "xgboost", "catboost", "tabm", "realmlp"):
+            x = rng.normal(size=(20, 4))
+            y = x[:, 0] + 0.2 * rng.normal(size=20)
+            smoke_cfg_map: dict[str, dict[str, Any]] = {
+                "lightgbm": {"n_estimators": 10},
+                "xgboost": {"n_estimators": 10},
+                "catboost": {"iterations": 10},
+                "tabm": {"epochs": 5, "n_epochs": 5},
+                "realmlp": {"epochs": 5, "n_epochs": 5},
+                "tabicl_v2": {},
+                "tabpfn_v2": {},
+                "tabpfn_25": {},
+            }
+            entry = _fit_tabular_estimator(model_id, x, y, device=dev, config=smoke_cfg_map[model_id], seed=0)
+            pred = _predict_tabular_entry(entry, x[:4])
+            assert pred.shape == (4,) and np.all(np.isfinite(pred))
+            reported_dev = "cpu" if model_id in ("lightgbm", "xgboost", "catboost") else dev
+            return {
+                "ok": True, "status": "ready", "device": reported_dev,
+                "detail": f"Tabular smoke passed ({entry['backend']})", "error": None,
+            }
+
+        seq_ids = (
+            "patchtst_revin", "dlinear_revin", "itransformer_revin",
+            "timexer_revin", "mirnn_masked", "nsm_ude_pulse",
+        )
+        if model_id in seq_ids:
+            hist = rng.normal(size=(40, 3))
+            spec = {"targets": ["t0"], "horizons": [1, 2]}
+            entry = _fit_sequence_estimator(
+                model_id, hist, spec, device=dev, config={"lookback": 12, "epochs": 3}, seed=0
+            )
+            pred = _predict_sequence_entry(entry, hist[-12:])
+            assert pred.shape == (1, 2) and np.all(np.isfinite(pred))
+            return {
+                "ok": True, "status": "ready", "device": dev,
+                "detail": f"Sequence smoke passed ({entry['backend']})", "error": None,
+            }
+
+        if model_id == "chronos_lora":
+            return {
+                "ok": False,
+                "status": "unsupported",
+                "device": dev,
+                "detail": "",
+                "error": "chronos_lora is experimental and not yet implemented in this version",
+            }
+
+        return {
+            "ok": False, "status": "unknown", "device": dev,
+            "detail": "", "error": f"unknown model_id {model_id!r}",
+        }
+    except ImportError as exc:
+        return {
+            "ok": False, "status": "missing_dep", "device": dev,
+            "detail": "", "error": f"{type(exc).__name__}: {exc}",
+        }
+    except Exception as exc:
+        err_text = f"{type(exc).__name__}: {str(exc)[:300]}"
+        if _is_gated_hf_error(exc):
+            return {"ok": False, "status": "gated", "device": dev, "detail": "", "error": err_text}
+        return {"ok": False, "status": "error", "device": dev, "detail": "", "error": err_text}
+
+
+def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, Any]:
+    op = msg.get("op")
+    req_dev = _resolve_device(str(msg.get("device") or default_device))
+
+    if op == "ping":
+        return {"device": req_dev, "pid": os.getpid()}
+
+    if op == "close_session":
+        raw_sids = msg.get("session_ids")
+        if isinstance(raw_sids, list):
+            sids = [str(s) for s in raw_sids if str(s)]
+        else:
+            sid = str(msg.get("session_id") or "")
+            sids = [sid] if sid else []
+        removed = sum(len(_SESSIONS.pop(s, {})) for s in sids)
+        if removed:
+            _clear_accelerator_cache()
+        return {"closed": removed}
+
+    if op == "forecast_tsfm":
+        arrays = _load_npz(msg["req_ipc"])
+        if "batch_windows" in arrays:
+            windows = np.asarray(arrays["batch_windows"], dtype=np.float64)
+            if windows.ndim == 2:
+                windows = windows[None, :, :]
+            single = False
+        else:
+            hist_arr = np.asarray(arrays["history"], dtype=np.float64)
+            if hist_arr.ndim == 1:
+                hist_arr = hist_arr[:, None]
+            windows = hist_arr[None, :, :]
+            single = True
+        fc, ginfo = _run_tsfm_batch(
+            str(msg["model_id"]),
+            windows,
+            msg.get("spec") or {},
+            device=req_dev,
+            params=msg.get("params") or {},
+            origin_steps=arrays.get("origin_steps"),
+            covariates=arrays.get("covariates"),
+            future_covariates=arrays.get("future_covariates"),
+            fit_medians=arrays.get("fit_medians"),
+            fit_lo=arrays.get("fit_lo"),
+            fit_hi=arrays.get("fit_hi"),
+            live_exog_mask=arrays.get("live_exog_mask"),
+            selected_cov_indices=arrays.get("selected_cov_indices"),
+        )
+        out_arr = fc[0] if single else fc
+        _save_npz(msg["resp_ipc"], {"forecasts": out_arr})
+        return {"shape": list(out_arr.shape), "guard": ginfo}
+
+    if op == "fit_tabular":
+        arrays = _load_npz(msg["req_ipc"])
+        sid = str(msg.get("session_id") or "default")
+        entry = _fit_tabular_estimator(
+            str(msg["model_id"]), arrays["X_train"], arrays["y_train"],
+            device=req_dev, config=msg.get("config") or {}, seed=int(msg.get("seed", 0)),
+        )
+        handle = f"tab_{uuid.uuid4().hex[:16]}"
+        _SESSIONS.setdefault(sid, {})[handle] = entry
+        return {"handle": handle, "backend": entry.get("backend", str(msg["model_id"]))}
+
+    if op == "predict_tabular":
+        sid = str(msg.get("session_id") or "default")
+        handle = str(msg["handle"])
+        entry = _SESSIONS.get(sid, {}).get(handle)
+        if entry is None:
+            raise KeyError(f"unknown or expired tabular handle {handle!r}")
+        arrays = _load_npz(msg["req_ipc"])
+        pred = _predict_tabular_entry(entry, arrays["X_test"])
+        _save_npz(msg["resp_ipc"], {"predictions": pred})
+        return {"shape": list(pred.shape)}
+
+    if op == "predict_tabular_batch":
+        sid = str(msg.get("session_id") or "default")
+        handles = [str(h) for h in (msg.get("handles") or [])]
+        sess = _SESSIONS.get(sid, {})
+        arrays = _load_npz(msg["req_ipc"]) if msg.get("req_ipc") else {}
+        out_arrays: dict[str, np.ndarray] = {}
+        shapes: list[list[int]] = []
+        for idx, handle in enumerate(handles):
+            entry = sess.get(handle)
+            if entry is None:
+                raise KeyError(f"unknown or expired tabular handle {handle!r}")
+            pred = _predict_tabular_entry(entry, arrays[f"X_{idx}"])
+            out_arrays[f"pred_{idx}"] = pred
+            shapes.append(list(pred.shape))
+        _save_npz(msg["resp_ipc"], out_arrays)
+        return {"count": len(handles), "shapes": shapes}
+
+    if op == "fit_sequence":
+        arrays = _load_npz(msg["req_ipc"])
+        sid = str(msg.get("session_id") or "default")
+        entry = _fit_sequence_estimator(
+            str(msg["trainer_id"]), arrays["history"], msg.get("spec") or {},
+            device=req_dev, config=msg.get("config") or {}, seed=int(msg.get("seed", 0)),
+        )
+        handle = f"seq_{uuid.uuid4().hex[:16]}"
+        _SESSIONS.setdefault(sid, {})[handle] = entry
+        return {"handle": handle, "backend": entry.get("backend", str(msg["trainer_id"]))}
+
+    if op == "predict_sequence":
+        sid = str(msg.get("session_id") or "default")
+        handle = str(msg["handle"])
+        entry = _SESSIONS.get(sid, {}).get(handle)
+        if entry is None:
+            raise KeyError(f"unknown or expired sequence handle {handle!r}")
+        arrays = _load_npz(msg["req_ipc"])
+        fc = _predict_sequence_entry(entry, arrays["history_tail"])
+        _save_npz(msg["resp_ipc"], {"forecasts": fc})
+        targets = entry["model"].targets if entry["kind"] == "builtin_seq" else list(entry.get("targets") or [])
+        horizons = entry["model"].horizons if entry["kind"] == "builtin_seq" else list(entry.get("horizons") or [])
+        return {"shape": list(fc.shape), "targets": targets, "horizons": horizons}
+
+    if op == "train_standalone":
+        arrays = _load_npz(msg["req_ipc"])
+        return _save_standalone_artifact(
+            str(msg["trainer"]), str(msg.get("kind") or "tabular_regressor"), arrays,
+            Path(msg["output_dir"]), device=req_dev, config=msg.get("config") or {},
+            seed=int(msg.get("seed", 0)), spec=msg.get("spec"),
+        )
+
+    if op == "predict_artifact":
+        arrays = _load_npz(msg["req_ipc"])
+        out_arrays, meta = _predict_from_artifact(
+            Path(msg["weights_path"]), msg.get("manifest") or {}, arrays,
+            device=req_dev, spec=msg.get("spec"),
+        )
+        _save_npz(msg["resp_ipc"], out_arrays)
+        return meta
+
+    raise ValueError(f"unknown worker op {op!r}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Resident model-tool worker")
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--smoke", default=None, help="Run a one-shot smoke check for model_id and exit")
+    args = parser.parse_args(argv)
+
+    if args.smoke:
+        result = _run_smoke_probe(str(args.smoke), str(args.device))
+        sys.stdout.write(json.dumps(result) + "\n")
+        sys.stdout.flush()
+        return 0 if result.get("ok") else 1
+
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    proto = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr
+
+    def send(obj: Mapping[str, Any]) -> None:
+        proto.write(json.dumps(obj, allow_nan=False) + "\n")
+        proto.flush()
+
+    send({"op": "ready", "pid": os.getpid(), "device": _resolve_device(args.device)})
+
+    for line in sys.stdin:
+        text = line.strip()
+        if not text:
+            continue
+        req_id = None
+        try:
+            msg = json.loads(text)
+            req_id = msg.get("id")
+            if msg.get("op") == "shutdown":
+                _SESSIONS.clear()
+                _release_model_cache()
+                send({"id": req_id, "ok": True, "result": {"shutdown": True}})
+                return 0
+            res = _handle_request(msg, str(args.device))
+            send({"id": req_id, "ok": True, "result": res})
+        except Exception as exc:
+            send({
+                "id": req_id, "ok": False,
+                "error": f"{type(exc).__name__}: {exc}"[:2000],
+                "trace": traceback.format_exc()[-3000:],
+            })
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

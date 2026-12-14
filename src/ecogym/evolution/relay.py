@@ -570,12 +570,21 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
     stage_task_deltas: dict[tuple[str, int], dict[str, list[float]]] = {}
     stage_task_norm_deltas: dict[tuple[str, int], dict[str, list[float]]] = {}
     stage_fallback_signals: dict[tuple[str, int], list[float]] = {}
+    stage_fallback_paired: dict[tuple[str, int], int] = {}
+    stage_fallback_means: dict[tuple[str, int], list[float]] = {}
+    stage_total_tasks: dict[tuple[str, int], int] = {}
+    stage_task_sets: dict[int, set[str]] = {}
+    stage_inferred_tasks: dict[int, set[str]] = {}
     stage_beats: dict[tuple[str, int], bool] = {}
+    final_stage_outcomes: dict[str, tuple[int, bool, float | None]] = {}
     stage_carried_keys: set[tuple[int, str]] = set()
     parent_by_digest: dict[str, str] = {}
     timeout_digests: set[str] = set()
     for stage_rec in stage_records:
         stage_num = int(stage_rec.get("stage") or 0)
+        rec_tasks = [str(t) for t in (stage_rec.get("tasks") or ()) if t]
+        if rec_tasks:
+            stage_task_sets.setdefault(stage_num, set()).update(rec_tasks)
         by_name = {str(item["name"]): item for item in stage_rec.get("candidates") or [] if item.get("digest")}
         for item in by_name.values():
             dig = str(item.get("digest") or "")
@@ -629,6 +638,7 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
                 tid = str(td.get("task") or "")
                 if not tid:
                     continue
+                stage_inferred_tasks.setdefault(stage_num, set()).add(tid)
                 if is_finite(td.get("delta")):
                     row_has_tasks = True
                     d_val = float(td["delta"])
@@ -648,7 +658,17 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
                 raw_sig = row.get("robust_delta") if is_finite(row.get("robust_delta")) else row.get("mean_delta")
                 if is_finite(raw_sig):
                     stage_fallback_signals.setdefault((key, stage_num), []).append(float(raw_sig))
+                fb_paired = int(row.get("paired") or 0)
+                if fb_paired > 0:
+                    stage_fallback_paired[(key, stage_num)] = max(
+                        stage_fallback_paired.get((key, stage_num), 0), fb_paired
+                    )
+                if is_finite(row.get("mean_delta")):
+                    stage_fallback_means.setdefault((key, stage_num), []).append(float(row["mean_delta"]))
             stage_beats[(key, stage_num)] = stage_beats.get((key, stage_num), False) or bool(row.get("beats_incumbent"))
+            row_total = max(int(row.get("total_tasks") or 0), len(rec_tasks))
+            if row_total > 0:
+                stage_total_tasks[(key, stage_num)] = max(stage_total_tasks.get((key, stage_num), 0), row_total)
             if stage_num == final_stage and cand.get("carried_leader"):
                 final_carried_keys.add(key)
 
@@ -668,12 +688,18 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
                 mean_delta=st_mean,
                 hl_delta=st_hl,
                 robust_delta=row_signal,
+                total_tasks=stage_total_tasks.get((key, stage_num), 0),
             )
         else:
             fbs = stage_fallback_signals.get((key, stage_num))
             row_signal = (sum(fbs) / len(fbs)) if fbs else None
             loc_signal = row_signal
+            st_paired = stage_fallback_paired.get((key, stage_num), 0)
+            fb_means = stage_fallback_means.get((key, stage_num))
+            st_mean = (sum(fb_means) / len(fb_means)) if fb_means else None
             st_beats = stage_beats.get((key, stage_num), False)
+        if stage_num == final_stage:
+            final_stage_outcomes[key] = (st_paired, st_beats, st_mean)
         if row_signal is not None:
             stage_scores.setdefault(key, {})[stage_num] = row_signal
             if loc_signal is not None:
@@ -683,8 +709,9 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
 
     # Calibrate additive stage difficulty offsets onto the final stage's scale using symmetric Hodges-Lehmann
     # location shifts (without single-task asymmetric crash tail_penalty, so one anchor's single-task crash cannot
-    # inject a -0.20 bias onto unrelated earlier-stage model families; the anchor's own calibrated_delta still uses
-    # its tail-penalized stage_scores).
+    # inject a -0.20 bias onto unrelated earlier-stage model families). Candidate calibrated_delta uses the exact
+    # same tail-penalty-free stage_loc_scores scale so earlier-stage candidates do not escape final-stage tail
+    # penalties while robust_norm_delta remains the tail-penalized tie-breaker and positive-robust gate.
     stage_offsets: dict[int, float] = {}
     if final_stage > 0:
         stage_offsets[final_stage] = 0.0
@@ -720,8 +747,45 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
         if beating_final:
             best_k, best_d = max(beating_final, key=lambda pair: pair[1])
             carried_deltas = [final_stage_deltas[k][1] for k in final_carried_keys if k in final_stage_deltas]
-            if best_k in final_carried_keys or (carried_deltas and best_d > max(carried_deltas) + 1e-9):
+            carried_beats = any(final_stage_deltas[k][0] for k in final_carried_keys if k in final_stage_deltas)
+            carried_locs = [
+                stage_loc_scores[k][final_stage]
+                for k in final_carried_keys
+                if k in stage_loc_scores and final_stage in stage_loc_scores[k]
+            ]
+            best_loc = (stage_loc_scores.get(best_k) or {}).get(final_stage)
+            if (
+                best_k in final_carried_keys
+                or (carried_deltas and best_d > max(carried_deltas) + 1e-9)
+                or (
+                    not carried_beats
+                    and best_loc is not None
+                    and carried_locs
+                    and best_loc > max(carried_locs) + 1e-9
+                )
+            ):
                 h2h_champion_key = best_k
+
+    # Track earlier-stage parents whose direct descendant was actually tested on final_stage and failed.
+    parents_with_failed_final_child: set[str] = set()
+    if final_stage > 1:
+        for stage_rec in stage_records:
+            if int(stage_rec.get("stage") or 0) != final_stage:
+                continue
+            for cand in stage_rec.get("candidates") or ():
+                if not isinstance(cand, Mapping) or not cand.get("digest") or cand.get("carried_leader"):
+                    continue
+                dig = str(cand["digest"])
+                parent_dig = str((cand.get("base") or {}).get("digest") or "") or parent_by_digest.get(dig, "")
+                if not parent_dig or parent_dig == dig:
+                    continue
+                ckey = str(cand.get("behavior") or dig)
+                outcome = final_stage_outcomes.get(ckey)
+                if outcome is None:
+                    continue
+                f_paired, f_beats, f_mean = outcome
+                if f_paired > 0 and (not f_beats or f_mean is None or f_mean <= 0.0):
+                    parents_with_failed_final_child.add(parent_dig)
 
     scored: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     for key, bucket in merged.items():
@@ -739,14 +803,31 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
                 robust_norm_delta = norm_mean_delta
             win_rate = better / paired
             hl_merged = _hodges_lehmann(per_task)
+            seen_stages = bucket["stages_seen"]
+            if seen_stages and all(s in stage_task_sets for s in seen_stages):
+                union_tasks: set[str] = set()
+                for s in seen_stages:
+                    union_tasks.update(stage_task_sets[s])
+                expected_total = len(union_tasks)
+            elif seen_stages:
+                union_tasks = set()
+                missing_extra = 0
+                for s in seen_stages:
+                    known_s = stage_task_sets.get(s) or stage_inferred_tasks.get(s) or set()
+                    union_tasks.update(known_s)
+                    missing_extra += max(0, stage_total_tasks.get((key, s), 0) - len(known_s))
+                expected_total = len(union_tasks) + missing_extra
+            else:
+                expected_total = 0
             beats = _relay_beats_incumbent(
                 paired=paired,
                 better=better,
                 mean_delta=mean_delta,
                 hl_delta=hl_merged,
                 robust_delta=robust_norm_delta,
+                total_tasks=expected_total,
             )
-            total_tasks = max(paired, int(fb.get("total_tasks") or paired))
+            total_tasks = max(paired, expected_total, int(fb.get("total_tasks") or paired))
         else:
             paired = int(fb.get("paired") or 0)
             better = int(fb.get("better") or 0)
@@ -761,16 +842,17 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             mean_score: float | None = sum(raw_means) / len(raw_means)
         else:
             mean_score = float(fb["mean_score"]) if is_finite(fb.get("mean_score")) else None
-        cand_stage_map = stage_scores.get(key) or {}
-        if cand_stage_map:
-            cal_vals = [val + stage_offsets.get(s, 0.0) for s, val in cand_stage_map.items()]
+        cand_loc_map = stage_loc_scores.get(key) or stage_scores.get(key) or {}
+        if cand_loc_map:
+            cal_vals = [val + stage_offsets.get(s, 0.0) for s, val in cand_loc_map.items()]
             calibrated_delta: float | None = round(sum(cal_vals) / len(cal_vals), 6)
         else:
             calibrated_delta = robust_norm_delta
-        is_h2h_champ = bool(beats and key == h2h_champion_key)
+        is_h2h_champ = bool(beats and key == h2h_champion_key and mean_delta is not None and mean_delta > 0.0)
         score_key = (
             beats,
             paired > 0,
+            is_h2h_champ,
             calibrated_delta if calibrated_delta is not None else -math.inf,
             robust_norm_delta if robust_norm_delta is not None else -math.inf,
             norm_mean_delta if norm_mean_delta is not None else -math.inf,
@@ -855,6 +937,7 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
     chosen_ancestors: set[str] = set()
     chosen_has_fast = False
     chosen_has_positive_robust = False
+    chosen_has_final_stage_winner = False
     for item in viable:
         if len(chosen) >= limit:
             break
@@ -863,6 +946,15 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
         ro = item["relay_origin"]
         rob = ro.get("robust_norm_delta")
         cal = ro.get("calibrated_delta")
+        stages_tested = ro.get("stages_tested") or ()
+        unverified_earlier = final_stage > 1 and final_stage not in stages_tested
+        is_final_stage_winner = (
+            final_stage > 0
+            and final_stage in stages_tested
+            and bool(ro.get("beats_incumbent"))
+            and ro.get("mean_delta") is not None
+            and float(ro["mean_delta"]) > 0.0
+        )
         is_positive_robust = (
             bool(ro.get("beats_incumbent"))
             and (rob is None or float(rob) > 0.0)
@@ -880,6 +972,14 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             # anchor-calibrated delta turned <= 0 from wasting final-gate episodes & Bonferroni power)
             if chosen_has_positive_robust and ro.get("paired", 0) > 0 and not is_positive_robust:
                 continue
+            # Once a final-stage verified winner is already chosen, tighten the gate for unverified earlier-stage
+            # runners-up: drop any with sub-threshold calibrated gain (< RELAY_TAIL_CRASH_MIN_DELTA) or whose direct
+            # descendant was tested on final_stage and failed.
+            if chosen_has_final_stage_winner and unverified_earlier and ro.get("paired", 0) > 0:
+                if cal is not None and float(cal) < RELAY_TAIL_CRASH_MIN_DELTA:
+                    continue
+                if dig and dig in parents_with_failed_final_child:
+                    continue
         chosen.append(item)
         if dig:
             chosen_ancestors.update(_ancestors_of(dig))
@@ -891,6 +991,8 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             chosen_has_fast = True
         if is_positive_robust:
             chosen_has_positive_robust = True
+        if is_final_stage_winner:
+            chosen_has_final_stage_winner = True
     return chosen
 
 

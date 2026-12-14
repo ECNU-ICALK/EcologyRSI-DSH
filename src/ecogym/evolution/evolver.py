@@ -53,12 +53,14 @@ import math
 import os
 import re
 import shutil
+import signal
+import subprocess
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -66,15 +68,42 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from ..episodes import providers
-from ..episodes.agent import AgentCrashed, AgentSpec, Cancelled, make_gateway, run_agent
+from ..episodes.agent import AgentCrashed, AgentSpec, Cancelled, make_gateway, run_agent, web_search_disabled
 from ..episodes.classical import classical_reference_tool
 from ..episodes.gateway import STALL_COMPENSATION_SHARE, GatewayTimeouts
-from ..episodes.judge import PRE_LOCAL_STAGE, Limits, calibration_pre_stage, judge_program, reference_scores
+from ..episodes.judge import (
+    DEFAULT_TOOL_CALL_SECONDS,
+    DEFAULT_TSFM_WARMUP_SECONDS,
+    PRE_LOCAL_STAGE,
+    Limits,
+    calibration_fit_prefix_data,
+    calibration_pre_stage,
+    judge_program,
+    reference_scores,
+)
 from ..episodes.mcp import Tool, ToolError
+from ..episodes.models import (
+    ALL_MODEL_TOOLS,
+    ALLOWED_WEIGHT_SUFFIXES,
+    FORBIDDEN_WEIGHT_SUFFIXES,
+    MAX_STAGE_STANDALONE,
+    MAX_TRAINER_SOURCE_BYTES,
+    MODEL_CATALOG,
+    MODEL_TOOLS_MANIFEST_SCHEMA,
+    TRAINER_CATALOG,
+    ArtifactError,
+    ArtifactStore,
+    ModelToolsContext,
+    scan_harness_model_tools,
+    validate_model_tools_manifest,
+)
 from ..episodes.runner import Events
 from ..episodes.sandbox import (
     Runtime,
     check_workers,
+    confine_custom_trainer,
+    custom_trainer_env,
+    custom_trainer_profile,
     discover_runtime,
     ecogym_home,
     prepare_workspace_tree,
@@ -85,6 +114,8 @@ from ..episodes.tools import (
     _NO_START_GUARD,
     DEFAULT_LOCAL_SELECTION,
     SINGLE_WINDOW_SELECTION,
+    find_tsfm_latency_kill_switch_in_files,
+    find_unbatched_tabular_predict_in_files,
     instruction_warnings,
     is_scalar_only_template_diff,
     run_audit_hook,
@@ -110,7 +141,7 @@ from ..harness import (
     write_meta,
 )
 from ..kernel import clock
-from ..kernel.canonical import finite_float
+from ..kernel.canonical import finite_float, jsonable
 from ..kernel.fs import CopyError, copy_regular_tree
 from ..kernel.ledger import Ledger
 from ..task.spec import TaskSpec, base_id
@@ -148,6 +179,7 @@ from .pareto import (
     extract_absolute_scores,
     extract_model_families,
     extract_points,
+    filter_families_by_runtime_telemetry,
     format_families,
     operator_schedule_section,
     render_pareto_section,
@@ -168,6 +200,43 @@ SCREEN_RESERVE = 180.0  # session seconds a screen leaves for writing and checki
 SCREEN_TASK_TOTAL_SECONDS = 120.0
 SCREEN_TASK_FIT_SECONDS = 90.0
 SCREEN_TASK_FORECAST_SECONDS = 30.0
+SCREEN_TASK_TOTAL_SECONDS_MODELS = 480.0
+SCREEN_TASK_FIT_SECONDS_MODELS = 240.0
+SCREEN_TASK_FORECAST_SECONDS_MODELS = 120.0
+PROBE_MIN_SESSION_REMAINING_SECONDS = 300.0
+PROBE_FAST_BUDGET_CAP_SECONDS = 360.0
+PROBE_FULL_BUDGET_CAP_SECONDS = 600.0
+PROBE_MIN_BUDGET_SECONDS = 60.0
+PROBE_SESSION_BUDGET_SHARE = 0.35
+PROBE_LOW_SM_WARMUP_CAP_SECONDS = 240.0
+PROBE_DEFAULT_MAX_COVARIATES = 8
+
+
+class _CompositeCancel:
+    """Thread-safe OR-composition of a parent cancel event and a local budget-expiry event."""
+
+    def __init__(self, parent: Any, child: threading.Event) -> None:
+        self._parent = parent
+        self._child = child
+
+    def is_set(self) -> bool:
+        return bool(self._child.is_set() or (self._parent is not None and self._parent.is_set()))
+
+    def set(self) -> None:
+        self._child.set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if self._parent is None:
+            return self._child.wait(timeout)
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        while not self.is_set():
+            step = 0.05 if deadline is None else min(0.05, max(0.0, deadline - time.monotonic()))
+            if step <= 0.0 and deadline is not None:
+                return self.is_set()
+            self._child.wait(step)
+        return True
 BLEND_WEIGHT_GRID: tuple[float, ...] = (0.10, 0.20, 0.35, 0.50)  # fixed grid fitted strictly on calibration_pre
 ORTHOGONAL_ERR_CORR_MAX = 0.985  # max err_corr vs incumbent to qualify for orthogonal pre-screen track
 ORTHOGONAL_MIN_SOLO_GAIN = -0.05  # solo gain floor for orthogonal blend candidates
@@ -214,15 +283,20 @@ def smoke_cache_key(
     template_id: str,
     bench_digests: tuple[str, ...],
     limits: Limits,
+    *,
+    model_tools_digest: str = "",
 ) -> tuple[Any, ...]:
-    """Canonical cache key for ``shared_judged`` including judge limits so mismatched limits never collide."""
+    """Canonical cache key for ``shared_judged`` including judge limits and Mode B model-tool digest."""
 
-    return (
+    base = (
         stage,
         template_id,
         bench_digests,
         (limits.fit_seconds, limits.forecast_seconds, limits.total_seconds, limits.max_error_share),
     )
+    if model_tools_digest:
+        return (*base, model_tools_digest)
+    return base
 
 
 @dataclass(frozen=True, slots=True)
@@ -1181,6 +1255,7 @@ class EvolverTools:
                  playbook_dead_ends: Sequence[Mapping[str, Any]] = (),
                  relay_stage: int | None = None,
                  fast_track_active: bool = False,
+                 model_context: Any | None = None,
                  ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
@@ -1257,9 +1332,30 @@ class EvolverTools:
         self.method_registry = method_registry
         self.method_records: list[dict[str, Any]] = []
         self.method_probes: list[dict[str, Any]] = []
+        self.model_context = model_context
         # set when the session ends: the tools refuse, and template checks still running stop
         self.closing = threading.Event()
         self._judge_cancel: threading.Event | None = self.closing  # the run's cancel once the session is over
+
+    def _model_tools_enabled(self) -> bool:
+        return bool(self.model_context is not None and getattr(self.model_context, "enabled", False))
+
+    def _model_tools_digest(self) -> str:
+        if not self._model_tools_enabled():
+            return ""
+        return str(getattr(self.model_context, "digest", "") or "")
+
+    def _artifact_store(self) -> ArtifactStore:
+        store_obj = getattr(self.model_context, "artifacts", None) if self.model_context is not None else None
+        return store_obj if isinstance(store_obj, ArtifactStore) else ArtifactStore()
+
+    def _allowed_model_ids(self) -> set[str]:
+        if not self._model_tools_enabled():
+            return set()
+        return {
+            mid for mid in ALL_MODEL_TOOLS
+            if self.model_context.is_model_allowed(mid)
+        }
 
     def close(self) -> None:
         """The session has ended: every tool refuses from now on and running template checks stop. The host's own
@@ -1358,6 +1454,109 @@ class EvolverTools:
                                   {"type": "object", "required": ["source"], "properties": {
                                       "source": {"type": "string"}, "digest": {"type": "string"},
                                       "variant": {"type": "string"}}}, self.probe_method))
+        if self._model_tools_enabled():
+            tools.extend([
+                Tool(
+                    "list_model_tools",
+                    "列出本轮 Mode B 已启用的开源预训练预测模型（TSFM/TabFM）、因果/独立训练器、"
+                    "制品库中已有独立模型制品，以及本代剩余的独立模型训练次数预算。",
+                    {"type": "object", "properties": {}},
+                    self.list_model_tools,
+                ),
+                Tool(
+                    "probe_pretrained_model",
+                    "在训练任务的本地双折（calibration_pre + calibration_uq）上快速探测一个已启用的开源预训练模型"
+                    "（同时预热全行因果缓存），返回单模型平均增益、各任务摘要、与在任模板的误差相关性 err_corr，"
+                    "以及严格在 calibration_pre 拟合权重并在 calibration_uq 评估的因果凸融合增益 blend_wf_gain。",
+                    {
+                        "type": "object",
+                        "required": ["model_id"],
+                        "properties": {
+                            "model_id": {"type": "string", "description": "已启用的开源预训练模型 ID"},
+                            "params": {"type": "object", "description": "可选模型推理参数字典"},
+                            "scope": {
+                                "type": "string",
+                                "enum": ["fast", "full"],
+                                "description": "fast=每组1代表任务快筛（默认）；full=全部训练任务",
+                            },
+                        },
+                    },
+                    self.probe_pretrained_model,
+                ),
+                Tool(
+                    "train_standalone_model",
+                    "严格仅使用各训练任务的 calibration_fit_prefix（绝不接触 calibration_pre/uq/封存/留出任务）"
+                    "独立训练一个模型制品（内置训练器或工作区内自定义无网 .py 脚本），以无 pickle 安全格式写入制品库"
+                    "（自定义 .py 脚本源码自动以只读 trainer_source.py 归档并于下代落盘至 evidence/trainers/），"
+                    "成功时发射 evolver_model_trained 并在 calibration_pre/calibration_uq 上严格样本外评测，"
+                    "失败/超时时发射 evolver_model_train_failed 避坑记录并自动回滚训练配额。"
+                    "受 model_training_enabled、model_max_trains_per_gen 与 model_train_seconds 护栏管控。\n"
+                    "【自定义 .py 训练脚本契约】：宿主通过隔离环境 `model-python -I -B trainer.py "
+                    "--data-dir <dir> --output-dir <dir> --config <path>` 启动（同时设置环境变量 "
+                    "`ECOGYM_TRAIN_DATA_DIR`/`ECOGYM_TRAIN_OUTPUT_DIR`/`ECOGYM_TRAIN_CONFIG`）；"
+                    "**无网络且禁止 `import ecogym`**"
+                    "（仅可用标准库、numpy/scipy/torch/lightgbm/xgboost/catboost/safetensors 等）。"
+                    "`<data-dir>/manifest.json` 格式为 "
+                    "`{\"schema\":\"ecogym.prefix-data/1\",\"tasks\":[{\"task_id\",\"stage\","
+                    "\"step\",\"columns\",\"spec\",\"rows\",\"npz\"}]}`；每个 `task_XXX.npz` 含 "
+                    "`time`（1D int64）与 `values`（2D float64，列顺序与 `columns` 一致）。"
+                    "`<config>` 为 JSON 对象含 `name`/`kind`/`feature_schema`/`config`/`train_tasks`/"
+                    "`max_stage`（以及可选的 `parent_artifact_digest`/`optimization_note`）。"
+                    "脚本须向 `<output-dir>` 写入至少一个无 pickle 权重文件"
+                    "（`.safetensors`/`.npz`/`.cbm`/`.ubj`/`.lgb`，禁止 `.pkl`/`.pt`/`.pth`/`.joblib`），"
+                    "可选写入多个安全权重文件与 `metrics.json`（推荐含 `train_loss`/`val_loss`/`best_epoch`/"
+                    "`early_stopped`/`per_target_rmse` 等诊断字段以便跨代优化）。",
+                    {
+                        "type": "object",
+                        "required": ["name", "kind", "trainer_or_script"],
+                        "properties": {
+                            "name": {"type": "string", "description": "领域无关的制品名称（禁止含任务/领域词）"},
+                            "kind": {
+                                "type": "string",
+                                "description": (
+                                    "制品类型（如 tabular_regressor / sequence_forecaster / residual_forecaster）"
+                                ),
+                            },
+                            "trainer_or_script": {
+                                "type": "string",
+                                "description": (
+                                    "内置训练器 ID（如 lightgbm / catboost / tabm / realmlp / patchtst_revin / "
+                                    "dlinear_revin / builtin_ridge_mlp）或工作区相对 .py 脚本路径"
+                                    "（接收 --data-dir / --output-dir / --config，禁止 import ecogym）"
+                                ),
+                            },
+                            "feature_schema": {
+                                "type": "object",
+                                "description": (
+                                    "可选特征契约（内置训练器支持 channel_independent=False 走共享列交集、"
+                                    "exog_columns 指定外生列子集、univariate_only=True 仅单变量滞后）"
+                                ),
+                            },
+                            "config": {"type": "object", "description": "可选训练超参数字典"},
+                            "eval_scope": {
+                                "type": "string",
+                                "enum": ["fast", "full"],
+                                "description": "fast=每组1代表任务样本外评测（默认）；full=全训练任务",
+                            },
+                            "parent_artifact_digest": {
+                                "type": "string",
+                                "description": (
+                                    "可选：基于历史制品（如 evidence/trainers/ 中旧训练脚本或旧超参）迭代优化时，"
+                                    "传入父制品的完整或前缀 digest 以记录跨代训练谱系"
+                                ),
+                            },
+                            "optimization_note": {
+                                "type": "string",
+                                "description": (
+                                    "可选：简述本次训练或迭代优化的核心假设/改动"
+                                    "（特征/损失/正则/结构/超参），记录于清单与 evidence/model_artifacts.md"
+                                ),
+                            },
+                        },
+                    },
+                    self.train_standalone_model,
+                ),
+            ])
         return tools
 
     def _current_deadline(self) -> float:
@@ -1466,7 +1665,10 @@ class EvolverTools:
         if not tpl_digest or not benches:
             return None
         store_map = self._evals_store()
-        exact_key = smoke_cache_key(stage, tpl_digest, tuple(b.digest for b in benches), self.limits)
+        mt_dig = self._model_tools_digest()
+        exact_key = smoke_cache_key(
+            stage, tpl_digest, tuple(b.digest for b in benches), self.limits, model_tools_digest=mt_dig
+        )
         with self._lock:
             found = store_map.get(exact_key)
             if found is not None:
@@ -1474,7 +1676,9 @@ class EvolverTools:
                 return dict(found)
             full_benches = self._stage_benches(stage)
             if full_benches and len(full_benches) != len(benches):
-                full_key = smoke_cache_key(stage, tpl_digest, tuple(b.digest for b in full_benches), self.limits)
+                full_key = smoke_cache_key(
+                    stage, tpl_digest, tuple(b.digest for b in full_benches), self.limits, model_tools_digest=mt_dig
+                )
                 full_found = store_map.get(full_key)
                 if full_found is not None:
                     store_map[full_key] = store_map.pop(full_key)
@@ -1493,15 +1697,17 @@ class EvolverTools:
                     self.limits.total_seconds,
                     self.limits.max_error_share,
                 )
+                expected_len = 5 if mt_dig else 4
                 merged: dict[str, Any] = {}
                 for mapping in (store_map, self._partial_evals):
                     for key, val in mapping.items():
                         if (
                             isinstance(key, tuple)
-                            and len(key) == 4
+                            and len(key) == expected_len
                             and key[0] == stage
                             and key[1] == tpl_digest
                             and key[3] == lim_key
+                            and (not mt_dig or key[4] == mt_dig)
                             and set(key[2]).issubset(target_digs)
                         ):
                             for tid, ev in val.items():
@@ -1897,8 +2103,20 @@ class EvolverTools:
                 other_dig = template_digest(other_tpl) if (other_tpl / "predictor.py").is_file() else None
             except (OSError, ValueError):
                 return False, None, False
-            my_fams = extract_model_families(my_tpl, require_used=True) if my_dig else frozenset()
-            other_fams = extract_model_families(other_tpl, require_used=True) if other_dig else frozenset()
+            my_fams = (
+                extract_model_families(
+                    my_tpl, require_used=True, runtime_reports=self._any_cached_template_reports(my_dig)
+                )
+                if my_dig
+                else frozenset()
+            )
+            other_fams = (
+                extract_model_families(
+                    other_tpl, require_used=True, runtime_reports=self._any_cached_template_reports(other_dig)
+                )
+                if other_dig
+                else frozenset()
+            )
         if not my_dig or not other_dig or my_dig == other_dig:
             return False, None, False
         diff_fams = bool(my_fams and other_fams and my_fams != other_fams)
@@ -1944,12 +2162,38 @@ class EvolverTools:
         if not all_benches:
             return None
         bench_digs = tuple(b.digest for b in all_benches)
-        shared_key = smoke_cache_key(LOCAL_STAGE, tpl_digest, bench_digs, self.limits)
+        shared_key = smoke_cache_key(
+            LOCAL_STAGE, tpl_digest, bench_digs, self.limits, model_tools_digest=self._model_tools_digest()
+        )
         with self._lock:
             reports = self._judged.get((tpl_digest, bench_digs))
             if reports is None and self._shared_judged is not None:
                 reports = self._shared_judged.get(shared_key)
         return reports
+
+    def _any_cached_template_reports(self, tpl_digest: str | None) -> dict[str, dict[str, Any]] | None:
+        """Return cached local-stage reports for ``tpl_digest`` across full or fast-screen bench subsets."""
+
+        reports = self._cached_template_reports(tpl_digest)
+        if reports is not None or not tpl_digest:
+            return reports
+        fast_benches = self._fast_benches()
+        if fast_benches:
+            fast_digs = tuple(b.digest for b in fast_benches)
+            fast_shared = smoke_cache_key(
+                LOCAL_STAGE, tpl_digest, fast_digs, self.limits, model_tools_digest=self._model_tools_digest()
+            )
+            with self._lock:
+                reports = self._judged.get((tpl_digest, fast_digs))
+                if reports is None and self._shared_judged is not None:
+                    reports = self._shared_judged.get(fast_shared)
+            if reports is not None:
+                return reports
+        with self._lock:
+            for (dig, _bdigs), reps in self._judged.items():
+                if dig == tpl_digest and reps:
+                    return reps
+        return None
 
     def _cached_template_sig(self, tpl_digest: str | None) -> tuple[str, ...] | None:
         reports = self._cached_template_reports(tpl_digest)
@@ -2218,6 +2462,71 @@ class EvolverTools:
             return err_res, None, epoch, "", None, None
         problems = term_problems(staging, self.forbidden)
         problems.extend(hook_problems(staging, self.runtime))
+        model_tools_warnings: list[str] = []
+        mt_scan = scan_harness_model_tools(staging)
+        if not self._model_tools_enabled():
+            if mt_scan.get("has_manifest") or mt_scan.get("imports_ecogym_models"):
+                problems.append(
+                    "当前为纯 Harness 模式（Mode A，model_tools_enabled=False），"
+                    "禁止在候选 Harness 中包含 template/model_tools.json 或导入 ecogym_models；"
+                    "请移除模型工具依赖或开启模型工具模式后再提交。"
+                )
+        else:
+            allowed_models = self._allowed_model_ids()
+            train_task_ids = [b.task.id for b in self._all_benches()]
+            art_store = self._artifact_store()
+            if mt_scan.get("has_manifest"):
+                if mt_scan.get("manifest_error"):
+                    problems.append(f"template/model_tools.json 格式错误：{mt_scan['manifest_error']}")
+                else:
+                    manifest_probs = validate_model_tools_manifest(
+                        mt_scan["manifest"],
+                        allowed_models=allowed_models,
+                        require_artifacts=True,
+                        allowed_tasks=train_task_ids,
+                        require_prefix_stage=True,
+                        store=art_store,
+                    )
+                    problems.extend(f"template/model_tools.json 校验失败：{p}" for p in manifest_probs)
+                    for art_entry in (mt_scan["manifest"] or {}).get("artifacts") or ():
+                        if not isinstance(art_entry, Mapping):
+                            continue
+                        art_dig = str(art_entry.get("digest") or "").strip()
+                        if not art_dig:
+                            continue
+                        art_meta = art_store.get(art_dig)
+                        fs = (art_meta or {}).get("feature_schema") if isinstance(art_meta, Mapping) else None
+                        if isinstance(fs, Mapping) and (
+                            bool(fs.get("column_specific"))
+                            or (
+                                isinstance(fs.get("columns"), list)
+                                and len(fs["columns"]) > 0
+                                and not bool(fs.get("channel_independent"))
+                                and not bool(fs.get("column_agnostic"))
+                            )
+                            or (
+                                isinstance(fs.get("feature_names"), list)
+                                and len(fs["feature_names"]) > 0
+                                and not bool(fs.get("channel_independent"))
+                                and not bool(fs.get("column_agnostic"))
+                            )
+                        ):
+                            model_tools_warnings.append(
+                                f"跨任务泛化提醒：制品 `{art_dig[:12]}` 的 feature_schema 包含特定列结构，"
+                                "若留出任务列集合不同可能无法直接复用；跨任务独立训练模型建议改用列无关/角色投影特征或"
+                                "通道独立时序输入，依赖特定列集的模型请优先使用 ecogym_models.fit_tabular / "
+                                "fit_sequence 按任务因果现训。"
+                            )
+            for mid in mt_scan.get("code_referenced_models") or ():
+                if mid not in allowed_models:
+                    problems.append(
+                        f"模板代码直接调用了未启用的模型工具 `{mid}`（请检查 enabled_models 白名单及预训练/训练开关）。"
+                    )
+            for art_dig in mt_scan.get("code_referenced_artifacts") or ():
+                try:
+                    art_store.verify(art_dig, allowed_tasks=train_task_ids, require_prefix_stage=True)
+                except ArtifactError as exc:
+                    problems.append(f"模板代码引用的模型制品 `{art_dig[:12]}` 校验失败：{exc}")
         if (not self.pinned and harness.agent.model != self.incumbent.agent.model
                 and (problem := self.model_problem(harness.agent.model))):
             problems.append(problem)
@@ -2242,6 +2551,7 @@ class EvolverTools:
         smoke, warnings = None, [
             *bloat_warnings(staging),
             *instruction_warnings(staging, local_selection=self.local_selection),
+            *model_tools_warnings,
         ]
         template_changed = any(item["path"].startswith("template/") for item in changes)
         non_template_changed = any(
@@ -2265,8 +2575,13 @@ class EvolverTools:
             and not non_template_changed
             and is_scalar_only_template_diff(ref_template, staging / "template")
         )
+        cand_tpl_digest_full = template_digest(staging / "template") if (staging / "template").is_dir() else None
         cand_tpl_families = (
-            extract_model_families(staging / "template", require_used=True)
+            extract_model_families(
+                staging / "template",
+                require_used=True,
+                runtime_reports=self._any_cached_template_reports(cand_tpl_digest_full),
+            )
             if (template_changed and (staging / "template").is_dir())
             else frozenset()
         )
@@ -2291,14 +2606,23 @@ class EvolverTools:
         checked_tpl_digest: str | None = None
         checked_tpl_families: frozenset[str] = frozenset()
         checked_tpl_sig: tuple[str, ...] | None = None
-        cand_tpl_digest_full = template_digest(staging / "template") if (staging / "template").is_dir() else None
+        executed_reports: dict[str, dict[str, Any]] | None = None
         shell_digest = non_template_shell_digest(harness)
         origin_label = f"g{self.generation}{self.stage_prefix}{name}"
         if template_changed and not untouched_seeded:
             cand_tpl_digest = cand_tpl_digest_full or template_digest(staging / "template")
             reports = self._judge_template(staging / "template", folder)
+            executed_reports = reports
             report = reports[self.smoke.task.id]
             smoke = {key: report[key] for key in ("status", "score", "coverage", "fit_seconds", "seconds")}
+            if self._model_tools_enabled() and any(
+                k in report for k in ("model_tool_seconds", "model_cache_hits", "model_cache_misses")
+            ):
+                smoke["model_tool_seconds"] = round(
+                    sum(finite_float(r.get("model_tool_seconds")) or 0.0 for r in reports.values()), 3
+                )
+                smoke["model_cache_hits"] = sum(int(r.get("model_cache_hits") or 0) for r in reports.values())
+                smoke["model_cache_misses"] = sum(int(r.get("model_cache_misses") or 0) for r in reports.values())
             smoke["template_digest"] = cand_tpl_digest[:16]
             smoke["errors"] = report["errors"][:3]
             smoke["stderr_tail"] = report["stderr"][-1200:]
@@ -2307,8 +2631,12 @@ class EvolverTools:
                 msg = (f"模板程序没有在本地检验期上正常完成：状态 {report['status']}，"
                        f"覆盖率 {report['coverage']:.0%}，错误 {report['errors'][:1]}")
                 if report["status"] in ("timeout", "fit_timeout"):
-                    local_total = min(float(self.limits.total_seconds), SCREEN_TASK_TOTAL_SECONDS)
-                    local_fit = min(float(self.limits.fit_seconds), SCREEN_TASK_FIT_SECONDS)
+                    if self._model_tools_enabled():
+                        local_total = min(float(self.limits.total_seconds), SCREEN_TASK_TOTAL_SECONDS_MODELS)
+                        local_fit = min(float(self.limits.fit_seconds), SCREEN_TASK_FIT_SECONDS_MODELS)
+                    else:
+                        local_total = min(float(self.limits.total_seconds), SCREEN_TASK_TOTAL_SECONDS)
+                        local_fit = min(float(self.limits.fit_seconds), SCREEN_TASK_FIT_SECONDS)
                     msg += (
                         f"（本地快筛单任务硬超时上限：总计 {local_total:.0f}s / fit {local_fit:.0f}s；"
                         "请先消除 O(T²) 逐起点全量重算或降低重拟合频率后再提交）"
@@ -2316,7 +2644,7 @@ class EvolverTools:
                 problems.append(msg)
             else:
                 checked_tpl_digest = cand_tpl_digest
-                checked_tpl_families = cand_tpl_families
+                checked_tpl_families = filter_families_by_runtime_telemetry(cand_tpl_families, reports)
                 predictor_changed = any(item["path"] == "template/predictor.py" for item in changes)
                 predictor_code_changed = any(
                     item["path"].startswith("template/") and item["path"] != "template/ecotk/backtest.py"
@@ -2325,26 +2653,41 @@ class EvolverTools:
                 if predictor_code_changed:
                     slowest_task, slowest_sec = "", 0.0
                     timeout_tasks: list[str] = []
+                    mode_b = self._model_tools_enabled()
                     for t_id, t_rep in reports.items():
-                        sec = t_rep.get("seconds")
-                        if isinstance(sec, (int, float)) and float(sec) > slowest_sec:
-                            slowest_sec = float(sec)
+                        if mode_b:
+                            py_sec = finite_float(t_rep.get("python_seconds"))
+                            if py_sec is None:
+                                tot_sec = finite_float(t_rep.get("seconds")) or 0.0
+                                mt_sec = finite_float(t_rep.get("model_tool_seconds")) or 0.0
+                                py_sec = max(0.0, tot_sec - mt_sec)
+                            sec_val: float | None = py_sec
+                        else:
+                            raw_sec = t_rep.get("seconds")
+                            sec_val = float(raw_sec) if isinstance(raw_sec, (int, float)) else None
+                        if sec_val is not None and sec_val > slowest_sec:
+                            slowest_sec = sec_val
                             slowest_task = t_id
                         if t_id != self.smoke.task.id and str(t_rep.get("status") or "") in ("timeout", "fit_timeout"):
                             timeout_tasks.append(t_id)
-                    effective_local_total = min(float(self.limits.total_seconds), SCREEN_TASK_TOTAL_SECONDS)
-                    hard_cap = (
-                        min(
-                            TEMPLATE_HARD_MAX_LOCAL_SECONDS,
-                            effective_local_total,
-                            0.50 * float(self.limits.total_seconds),
+                    if mode_b:
+                        effective_local_total = min(float(self.limits.total_seconds), SCREEN_TASK_TOTAL_SECONDS_MODELS)
+                        hard_cap = min(TEMPLATE_HARD_MAX_LOCAL_SECONDS, effective_local_total)
+                    else:
+                        effective_local_total = min(float(self.limits.total_seconds), SCREEN_TASK_TOTAL_SECONDS)
+                        hard_cap = (
+                            min(
+                                TEMPLATE_HARD_MAX_LOCAL_SECONDS,
+                                effective_local_total,
+                                0.50 * float(self.limits.total_seconds),
+                            )
+                            if float(self.limits.total_seconds) >= 60.0
+                            else min(TEMPLATE_HARD_MAX_LOCAL_SECONDS, effective_local_total)
                         )
-                        if float(self.limits.total_seconds) >= 60.0
-                        else min(TEMPLATE_HARD_MAX_LOCAL_SECONDS, effective_local_total)
-                    )
                     if slowest_sec >= hard_cap:
+                        metric_name = "纯 Python 耗时（扣除模型工具耗时）" if mode_b else "耗时"
                         problems.append(
-                            f"模板本地检验耗时严重超限：单任务 `{slowest_task}` 耗时 {slowest_sec:.1f}s"
+                            f"模板本地检验耗时严重超限：单任务 `{slowest_task}` {metric_name} {slowest_sec:.1f}s"
                             f"（≥ 硬上限 {hard_cap:.0f}s），在更长的隐藏期和高并发下极易触发裁判超时扣分并拖慢内循环。"
                             "请先消除 O(T²) 逐起点全量重算（改为增量更新）或降低重拟合频率后再提交。"
                         )
@@ -2384,6 +2727,7 @@ class EvolverTools:
                     runtime_changed=predictor_code_changed,
                     template_dir=staging / "template",
                     target_count=len(getattr(self.smoke.task, "targets", ())),
+                    mode_b=self._model_tools_enabled(),
                 ))
                 task_ids = [bench.task.id for bench in all_benches]
                 sig = _template_signature(reports, task_ids)
@@ -2490,7 +2834,12 @@ class EvolverTools:
         hyp_spec = parse_hypothesis(raw_proposal) if not is_placeholder_prop else parse_hypothesis("")
         if changes and not is_placeholder_prop:
             cand_profile = extract_change_profile(
-                changes, summary=harness.summary, proposal=raw_proposal, hypothesis=hyp_spec
+                changes,
+                summary=harness.summary,
+                proposal=raw_proposal,
+                hypothesis=hyp_spec,
+                template_dir=(staging / "template" if (staging / "template").is_dir() else None),
+                runtime_reports=executed_reports,
             )
             warnings.extend(hypothesis_warnings(
                 raw_proposal,
@@ -2516,6 +2865,15 @@ class EvolverTools:
                   "scalar_only": scalar_only, "template_only": template_only,
                   "origin_label": origin_label,
                   "non_template_shell_digest": shell_digest,
+                  **(
+                      {"artifact_digests": list(mt_scan.get("artifact_digests") or [])}
+                      if (
+                          self._model_tools_enabled()
+                          or mt_scan.get("uses_model_tools")
+                          or mt_scan.get("artifact_digests")
+                      )
+                      else {}
+                  ),
                   **({"template_digest": cand_tpl_digest_full} if cand_tpl_digest_full else {}),
                   **({"template_sig": list(checked_tpl_sig)} if checked_tpl_sig is not None else {}),
                   **({"hypothesis": hyp_spec.to_dict()} if hyp_spec.has_frontmatter else {}),
@@ -2563,6 +2921,9 @@ class EvolverTools:
         cache: dict[tuple[str, tuple[str, ...]], dict[str, dict[str, Any]]],
         prefix: str,
         max_workers: int | None = None,
+        cancel_override: Any = None,
+        budget_event: threading.Event | None = None,
+        total_seconds_cap: float | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Judge ``template`` on ``stage`` across ``benches`` in parallel with content-digest caching."""
 
@@ -2570,8 +2931,9 @@ class EvolverTools:
             return {}
         key = template_digest(template)
         bench_digs = tuple(b.digest for b in benches)
+        mt_dig = self._model_tools_digest()
         cache_key = (key, bench_digs)
-        shared_key = smoke_cache_key(stage, key, bench_digs, self.limits)
+        shared_key = smoke_cache_key(stage, key, bench_digs, self.limits, model_tools_digest=mt_dig)
         evals_store = self._evals_store()
         with self._lock:
             known = cache.get(cache_key)
@@ -2586,7 +2948,9 @@ class EvolverTools:
                 if full_benches and len(full_benches) != len(benches):
                     full_digs = tuple(b.digest for b in full_benches)
                     full_cache_key = (key, full_digs)
-                    full_shared_key = smoke_cache_key(stage, key, full_digs, self.limits)
+                    full_shared_key = smoke_cache_key(
+                        stage, key, full_digs, self.limits, model_tools_digest=mt_dig
+                    )
                     full_known = cache.get(full_cache_key)
                     if full_known is None and self._shared_judged is not None:
                         full_known = self._shared_judged.get(full_shared_key)
@@ -2599,21 +2963,88 @@ class EvolverTools:
                 evals_store[shared_key] = evals_store.pop(shared_key)
         if known is not None:
             return copy.deepcopy(known)
-        cancel = self._judge_cancel
-        local_limits = replace(
-            self.limits,
-            total_seconds=min(self.limits.total_seconds, SCREEN_TASK_TOTAL_SECONDS),
-            fit_seconds=min(self.limits.fit_seconds, SCREEN_TASK_FIT_SECONDS),
-            forecast_seconds=min(self.limits.forecast_seconds, SCREEN_TASK_FORECAST_SECONDS),
+        cancel = cancel_override if cancel_override is not None else self._judge_cancel
+        if self._model_tools_enabled():
+            local_limits = replace(
+                self.limits,
+                total_seconds=min(self.limits.total_seconds, SCREEN_TASK_TOTAL_SECONDS_MODELS),
+                fit_seconds=min(self.limits.fit_seconds, SCREEN_TASK_FIT_SECONDS_MODELS),
+                forecast_seconds=min(self.limits.forecast_seconds, SCREEN_TASK_FORECAST_SECONDS_MODELS),
+            )
+        else:
+            local_limits = replace(
+                self.limits,
+                total_seconds=min(self.limits.total_seconds, SCREEN_TASK_TOTAL_SECONDS),
+                fit_seconds=min(self.limits.fit_seconds, SCREEN_TASK_FIT_SECONDS),
+                forecast_seconds=min(self.limits.forecast_seconds, SCREEN_TASK_FORECAST_SECONDS),
+            )
+        capped_total: float | None = None
+        if total_seconds_cap is not None and total_seconds_cap > 0:
+            capped_total = min(local_limits.total_seconds, float(total_seconds_cap))
+            local_limits = replace(
+                local_limits,
+                total_seconds=capped_total,
+                fit_seconds=min(local_limits.fit_seconds, capped_total),
+                forecast_seconds=min(local_limits.forecast_seconds, capped_total),
+            )
+        judge_model_ctx = self.model_context
+        if self._model_tools_enabled() and capped_total is not None and is_dataclass(judge_model_ctx):
+            cur_tc = float(getattr(judge_model_ctx, "tool_call_seconds", DEFAULT_TOOL_CALL_SECONDS))
+            raw_wu = getattr(judge_model_ctx, "warmup_call_seconds", None)
+            cur_wu = float(raw_wu) if isinstance(raw_wu, (int, float)) and raw_wu > 0 else DEFAULT_TSFM_WARMUP_SECONDS
+            judge_model_ctx = replace(
+                judge_model_ctx,
+                tool_call_seconds=min(cur_tc, capped_total),
+                warmup_call_seconds=min(cur_wu, capped_total),
+            )
+        judge_extra: dict[str, Any] = (
+            {"model_context": judge_model_ctx} if self._model_tools_enabled() else {}
         )
 
+        def _parent_cancelled() -> bool:
+            return bool(
+                (self.cancel is not None and self.cancel.is_set())
+                or (self._judge_cancel is not None and self._judge_cancel.is_set())
+            )
+
         def one(index: int) -> tuple[dict[str, Any], Any]:
+            if budget_event is not None and budget_event.is_set() and not _parent_cancelled():
+                return (
+                    {
+                        "status": "budget_capped",
+                        "score": None,
+                        "coverage": 0.0,
+                        "fit_seconds": None,
+                        "seconds": 0.0,
+                        "errors": ["probe budget expired before task started"],
+                        "stderr": "",
+                        "cells": [],
+                    },
+                    None,
+                )
             program = folder / f"{prefix}-{index}"
             shutil.rmtree(program, ignore_errors=True)
             shutil.copytree(template, program)
-            report, evaluation = judge_program(
-                benches[index], program, stage, self.runtime, limits=local_limits, cancel=cancel
-            )
+            try:
+                report, evaluation = judge_program(
+                    benches[index], program, stage, self.runtime, limits=local_limits, cancel=cancel, **judge_extra
+                )
+            except Cancelled:
+                if budget_event is not None and budget_event.is_set() and not _parent_cancelled():
+                    return (
+                        {
+                            "status": "budget_capped",
+                            "score": None,
+                            "coverage": 0.0,
+                            "fit_seconds": None,
+                            "seconds": 0.0,
+                            "errors": ["probe budget expired while evaluating task"],
+                            "stderr": "",
+                            "cells": [],
+                        },
+                        None,
+                    )
+                raise
             if report.get("status") == "ok":
                 fd = _forecast_digest(evaluation)
                 if fd is not None:
@@ -2656,6 +3087,9 @@ class EvolverTools:
     def _judge_template(
         self, template: Path, folder: Path, *, benches: Sequence[Bench] | None = None,
         max_workers: int | None = None,
+        cancel_override: Any = None,
+        budget_event: threading.Event | None = None,
+        total_seconds_cap: float | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Judge reports of a template on local check across ``benches`` (all check tasks by default)."""
 
@@ -2663,11 +3097,16 @@ class EvolverTools:
         return self._judge_template_stage(
             template, folder, stage=LOCAL_STAGE, benches=target,
             cache=self._judged, prefix="program", max_workers=max_workers,
+            cancel_override=cancel_override, budget_event=budget_event,
+            total_seconds_cap=total_seconds_cap,
         )
 
     def _judge_template_pre(
         self, template: Path, folder: Path, *, benches: Sequence[Bench] | None = None,
         max_workers: int | None = None,
+        cancel_override: Any = None,
+        budget_event: threading.Event | None = None,
+        total_seconds_cap: float | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Judge a template on ``calibration_pre`` for tasks supporting the earlier walk-forward fold."""
 
@@ -2676,6 +3115,8 @@ class EvolverTools:
         return self._judge_template_stage(
             template, folder, stage=PRE_LOCAL_STAGE, benches=eligible,
             cache=self._judged_pre, prefix="pre-program", max_workers=max_workers,
+            cancel_override=cancel_override, budget_event=budget_event,
+            total_seconds_cap=total_seconds_cap,
         )
 
     @staticmethod
@@ -3283,77 +3724,14 @@ class EvolverTools:
             if pre_benches is not None
             else [b for b in uq_target if calibration_pre_stage(b) is not None]
         )
-        inc_dig = self._incumbent_template_digest()
-        inc_pre_evals = self._get_cached_evals(PRE_LOCAL_STAGE, inc_dig, pre_target)
-        cand_pre_evals = self._get_cached_evals(PRE_LOCAL_STAGE, cand_dig, pre_target)
-        inc_uq_evals = self._get_cached_evals(LOCAL_STAGE, inc_dig, uq_target)
-        cand_uq_evals = self._get_cached_evals(LOCAL_STAGE, cand_dig, uq_target)
-        if not (inc_pre_evals and cand_pre_evals and inc_uq_evals and cand_uq_evals):
-            return
-        shared_pre = [
-            tid
-            for tid in sorted(set(inc_pre_evals) & set(cand_pre_evals))
-            if np.isfinite(inc_pre_evals[tid].predicted).all() and np.isfinite(cand_pre_evals[tid].predicted).all()
-        ]
-        shared_uq = [
-            tid
-            for tid in sorted(set(inc_uq_evals) & set(cand_uq_evals))
-            if np.isfinite(inc_uq_evals[tid].predicted).all() and np.isfinite(cand_uq_evals[tid].predicted).all()
-        ]
-        if not shared_pre or not shared_uq:
-            return
-
-        best_w: float | None = None
-        best_pre_gain = -1e18
-        for w in BLEND_WEIGHT_GRID:
-            deltas_w: list[float] = []
-            for tid in shared_pre:
-                try:
-                    blended = convex_blend_evaluation(inc_pre_evals[tid], cand_pre_evals[tid], w)
-                    s_bl = blended.score()
-                    s_inc = inc_pre_evals[tid].score()
-                except ValueError:
-                    continue
-                if np.isfinite(s_bl) and np.isfinite(s_inc):
-                    deltas_w.append(float(s_bl - s_inc))
-            if deltas_w:
-                mean_w = float(sum(deltas_w) / len(deltas_w))
-                if mean_w > best_pre_gain + 1e-12:
-                    best_pre_gain = mean_w
-                    best_w = w
-        if best_w is None:
-            return
-
-        uq_deltas: dict[str, float] = {}
-        for tid in shared_uq:
-            try:
-                blended_uq = convex_blend_evaluation(inc_uq_evals[tid], cand_uq_evals[tid], best_w)
-                s_bl = blended_uq.score()
-                s_inc = inc_uq_evals[tid].score()
-            except ValueError:
-                continue
-            if np.isfinite(s_bl) and np.isfinite(s_inc):
-                uq_deltas[tid] = float(s_bl - s_inc)
-        if not uq_deltas:
-            return
-        blend_uq_gain = float(sum(uq_deltas.values()) / len(uq_deltas))
-        blend_wf_gain = 0.5 * (best_pre_gain + blend_uq_gain)
-        item["blend_w"] = best_w
-        item["blend_pre_gain"] = round(best_pre_gain, 4)
-        item["blend_uq_gain"] = round(blend_uq_gain, 4)
-        item["blend_wf_gain"] = round(blend_wf_gain, 4)
-        if task_groups:
-            bg_vals: dict[str, list[float]] = {}
-            for tid, d_val in uq_deltas.items():
-                grp = task_groups.get(tid)
-                if grp:
-                    bg_vals.setdefault(grp, []).append(d_val)
-            if len(bg_vals) >= 2:
-                bg_means = {g: round(float(sum(vs) / len(vs)), 4) for g, vs in sorted(bg_vals.items()) if vs}
-                item["blend_group_gains"] = bg_means
-                item["blend_group_split"] = bool(
-                    max(bg_means.values()) > SCREEN_TIE and min(bg_means.values()) < -SCREEN_TIE
-                )
+        blend = self._compute_causal_blend(
+            cand_dig,
+            active_benches=uq_target,
+            pre_benches=pre_target,
+            task_groups=task_groups,
+        )
+        if blend:
+            item.update(blend)
 
     def _is_stage_cached(
         self,
@@ -3369,8 +3747,9 @@ class EvolverTools:
             return False
         target_cache = cache if cache is not None else (self._judged if stage == LOCAL_STAGE else self._judged_pre)
         bench_digs = tuple(b.digest for b in benches)
+        mt_dig = self._model_tools_digest()
         cache_key = (tpl_digest, bench_digs)
-        shared_key = smoke_cache_key(stage, tpl_digest, bench_digs, self.limits)
+        shared_key = smoke_cache_key(stage, tpl_digest, bench_digs, self.limits, model_tools_digest=mt_dig)
         with self._lock:
             if cache_key in target_cache:
                 return True
@@ -3381,7 +3760,9 @@ class EvolverTools:
                 full_digs = tuple(b.digest for b in full_benches)
                 full_known = target_cache.get((tpl_digest, full_digs))
                 if full_known is None and self._shared_judged is not None:
-                    full_known = self._shared_judged.get(smoke_cache_key(stage, tpl_digest, full_digs, self.limits))
+                    full_known = self._shared_judged.get(
+                        smoke_cache_key(stage, tpl_digest, full_digs, self.limits, model_tools_digest=mt_dig)
+                    )
                 if full_known is not None and all(b.task.id in full_known for b in benches):
                     return True
         return False
@@ -3582,6 +3963,1714 @@ class EvolverTools:
             self.method_records.append(item)
         ignored = {"note": "未配置 probe_method，已自动忽略非哈希 digest 参数"} if ignored_digest else {}
         return {"recorded": True, **self._clock_hint(), **ignored}
+
+    def _compute_causal_blend(
+        self,
+        cand_dig: str,
+        *,
+        active_benches: Sequence[Bench],
+        pre_benches: Sequence[Bench],
+        task_groups: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Fit convex blend weight strictly on ``calibration_pre`` and evaluate out-of-sample on ``calibration_uq``."""
+
+        inc_dig = self._incumbent_template_digest()
+        inc_pre_evals = self._get_cached_evals(PRE_LOCAL_STAGE, inc_dig, pre_benches)
+        cand_pre_evals = self._get_cached_evals(PRE_LOCAL_STAGE, cand_dig, pre_benches)
+        inc_uq_evals = self._get_cached_evals(LOCAL_STAGE, inc_dig, active_benches)
+        cand_uq_evals = self._get_cached_evals(LOCAL_STAGE, cand_dig, active_benches)
+        if not (inc_pre_evals and cand_pre_evals and inc_uq_evals and cand_uq_evals):
+            return {}
+        shared_pre = [
+            tid
+            for tid in sorted(set(inc_pre_evals) & set(cand_pre_evals))
+            if np.isfinite(inc_pre_evals[tid].predicted).all() and np.isfinite(cand_pre_evals[tid].predicted).all()
+        ]
+        shared_uq = [
+            tid
+            for tid in sorted(set(inc_uq_evals) & set(cand_uq_evals))
+            if np.isfinite(inc_uq_evals[tid].predicted).all() and np.isfinite(cand_uq_evals[tid].predicted).all()
+        ]
+        if not shared_pre or not shared_uq:
+            return {}
+        best_w: float | None = None
+        best_pre_gain = -1e18
+        for w in BLEND_WEIGHT_GRID:
+            deltas_w: list[float] = []
+            for tid in shared_pre:
+                try:
+                    blended = convex_blend_evaluation(inc_pre_evals[tid], cand_pre_evals[tid], w)
+                    s_bl = blended.score()
+                    s_inc = inc_pre_evals[tid].score()
+                except ValueError:
+                    continue
+                if np.isfinite(s_bl) and np.isfinite(s_inc):
+                    deltas_w.append(float(s_bl - s_inc))
+            if deltas_w:
+                mean_w = float(sum(deltas_w) / len(deltas_w))
+                if mean_w > best_pre_gain + 1e-12:
+                    best_pre_gain = mean_w
+                    best_w = w
+        if best_w is None:
+            return {}
+        uq_deltas: dict[str, float] = {}
+        for tid in shared_uq:
+            try:
+                blended_uq = convex_blend_evaluation(inc_uq_evals[tid], cand_uq_evals[tid], best_w)
+                s_bl = blended_uq.score()
+                s_inc = inc_uq_evals[tid].score()
+            except ValueError:
+                continue
+            if np.isfinite(s_bl) and np.isfinite(s_inc):
+                uq_deltas[tid] = float(s_bl - s_inc)
+        if not uq_deltas:
+            return {}
+        blend_uq_gain = float(sum(uq_deltas.values()) / len(uq_deltas))
+        blend_wf_gain = 0.5 * (best_pre_gain + blend_uq_gain)
+        out: dict[str, Any] = {
+            "blend_w": best_w,
+            "blend_pre_gain": round(best_pre_gain, 4),
+            "blend_uq_gain": round(blend_uq_gain, 4),
+            "blend_wf_gain": round(blend_wf_gain, 4),
+        }
+        if task_groups:
+            bg_vals: dict[str, list[float]] = {}
+            for tid, d_val in uq_deltas.items():
+                grp = task_groups.get(tid)
+                if grp:
+                    bg_vals.setdefault(grp, []).append(d_val)
+            if len(bg_vals) >= 2:
+                bg_means = {g: round(float(sum(vs) / len(vs)), 4) for g, vs in sorted(bg_vals.items()) if vs}
+                out["blend_group_gains"] = bg_means
+                out["blend_group_split"] = bool(
+                    max(bg_means.values()) > SCREEN_TIE and min(bg_means.values()) < -SCREEN_TIE
+                )
+        return out
+
+    @staticmethod
+    def _safe_alias(raw: str, prefix: str = "model_tool") -> str:
+        cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(raw or "").strip()).strip("._-")
+        if not cleaned or not (cleaned[0].isalpha() or cleaned[0] == "_"):
+            cleaned = f"{prefix}_{cleaned}" if cleaned else prefix
+        return cleaned[:48]
+
+    @staticmethod
+    def _render_pretrained_probe_template(template_dir: Path, model_id: str, params: Mapping[str, Any]) -> None:
+        spec = MODEL_CATALOG[model_id]
+        template_dir.mkdir(parents=True, exist_ok=True)
+        alias = EvolverTools._safe_alias(f"probe_{model_id}", prefix="probe")
+        manifest: dict[str, Any] = {"schema": MODEL_TOOLS_MANIFEST_SCHEMA}
+        if spec.interface == "tsfm":
+            manifest["pretrained"] = [{"alias": alias, "model_id": model_id, "params": dict(params)}]
+            code = (
+                "from __future__ import annotations\n"
+                "import ecogym_models\n\n"
+                f"MODEL_ID = {model_id!r}\n"
+                f"PARAMS = {dict(params)!r}\n\n"
+                "class Predictor:\n"
+                "    def __init__(self, spec):\n"
+                "        self.spec = spec\n\n"
+                "    def fit(self, history):\n"
+                "        return None\n\n"
+                "    def forecast(self, history):\n"
+                "        return ecogym_models.forecast_tsfm(\n"
+                "            MODEL_ID, history, self.spec, use_raw_history=True, **PARAMS\n"
+                "        )\n"
+            )
+        else:
+            manifest["trainers"] = [{"alias": alias, "model_id": model_id, "params": dict(params)}]
+            code = (
+                "from __future__ import annotations\n"
+                "import math\n"
+                "import numpy as np\n"
+                "import ecogym_models\n\n"
+                f"MODEL_ID = {model_id!r}\n"
+                f"PARAMS = {dict(params)!r}\n\n"
+                "def _clean_inf(arr):\n"
+                "    out = np.asarray(arr, dtype=np.float64).copy()\n"
+                "    out[~np.isfinite(out)] = np.nan\n"
+                "    return out\n\n"
+                "def _lag_features(vals, idx, ti, target_scale, bounds_lo):\n"
+                "    cur = vals[idx]\n"
+                "    prev1 = vals[idx - 1] if idx >= 1 else np.full_like(cur, np.nan)\n"
+                "    prev2 = vals[idx - 2] if idx >= 2 else np.full_like(cur, np.nan)\n"
+                "    prev6 = vals[idx - 6] if idx >= 6 else np.full_like(cur, np.nan)\n"
+                "    t0 = cur[ti]\n"
+                "    t1 = prev1[ti]\n"
+                "    t2 = prev2[ti]\n"
+                "    t6 = prev6[ti]\n"
+                "    # Preserve native NaNs (periodic dilution gaps; TabPFN/TabICL/GBDT native NaNs)\n"
+                "    d1 = t0 - t1 if (np.isfinite(t0) and np.isfinite(t1)) else np.nan\n"
+                "    d2 = t0 - t2 if (np.isfinite(t0) and np.isfinite(t2)) else np.nan\n"
+                "    d6 = t0 - t6 if (np.isfinite(t0) and np.isfinite(t6)) else np.nan\n"
+                "    # Local contiguous valid run length (captures well/batch day index without leaking future)\n"
+                "    run_len = 0\n"
+                "    k = idx\n"
+                "    while k >= 0 and run_len < 32 and np.isfinite(vals[k, ti]):\n"
+                "        run_len += 1\n"
+                "        k -= 1\n"
+                "    scale = target_scale if target_scale > 1e-6 else 1.0\n"
+                "    summary = np.array([\n"
+                "        t0 / scale if np.isfinite(t0) else np.nan,\n"
+                "        d1 / scale if np.isfinite(d1) else np.nan,\n"
+                "        d2 / scale if np.isfinite(d2) else np.nan,\n"
+                "        d6 / scale if np.isfinite(d6) else np.nan,\n"
+                "        float(run_len),\n"
+                "        1.0 if (bounds_lo is not None and bounds_lo >= 0.0\n"
+                "                and np.isfinite(t0) and t0 <= 0.0) else 0.0,\n"
+                "    ], dtype=np.float64)\n"
+                "    return np.concatenate([cur, cur - prev1, summary], axis=0)\n\n"
+                "class Predictor:\n"
+                "    def __init__(self, spec):\n"
+                "        self.spec = spec\n"
+                "        self.handle = None\n"
+                "        self.scales = {}\n"
+                "        self.keep_cols = None\n"
+                "        self.target_ids = {}\n"
+                "        self.last_finite = {}\n\n"
+                "    def _bounds_lo(self, t_name):\n"
+                "        b = (self.spec.get('bounds') or {}).get(t_name)\n"
+                "        if isinstance(b, (list, tuple)) and len(b) >= 1 and b[0] is not None:\n"
+                "            try:\n"
+                "                return float(b[0])\n"
+                "            except (TypeError, ValueError):\n"
+                "                return None\n"
+                "        return None\n\n"
+                "    def fit(self, history):\n"
+                "        self.handle = None\n"
+                "        self.scales = {}\n"
+                "        self.keep_cols = None\n"
+                "        self.target_ids = {}\n"
+                "        self.last_finite = {}\n"
+                "        cols = list(history.columns)\n"
+                "        vals = _clean_inf(history.to_numpy(dtype=np.float64, copy=False))\n"
+                "        if vals.ndim != 2 or vals.shape[0] < 8:\n"
+                "            return\n"
+                "        col_idx = {c: i for i, c in enumerate(cols)}\n"
+                "        targets = list(self.spec.get('targets') or [])\n"
+                "        horizons = [int(h) for h in (self.spec.get('horizons') or [])]\n"
+                "        n = vals.shape[0]\n"
+                "        rows_x, rows_y = [], []\n"
+                "        max_per_pair = max(64, min(320, 1800 // max(1, len(targets) * max(1, len(horizons)))))\n"
+                "        for t_ord, t_name in enumerate(targets):\n"
+                "            if t_name not in col_idx:\n"
+                "                continue\n"
+                "            self.target_ids[t_name] = float(t_ord)\n"
+                "            ti = col_idx[t_name]\n"
+                "            fin = vals[np.isfinite(vals[:, ti]), ti]\n"
+                "            scale = float(np.std(fin)) if fin.size >= 4 else 1.0\n"
+                "            if not np.isfinite(scale) or scale <= 1e-6:\n"
+                "                scale = 1.0\n"
+                "            self.scales[t_name] = scale\n"
+                "            self.last_finite[t_name] = float(fin[-1]) if fin.size else 0.0\n"
+                "            blo = self._bounds_lo(t_name)\n"
+                "            for h in horizons:\n"
+                "                if n <= h + 4:\n"
+                "                    continue\n"
+                "                valid_indices = [\n"
+                "                    idx for idx in range(1, n - h)\n"
+                "                    if np.isfinite(vals[idx, ti]) and np.isfinite(vals[idx + h, ti])\n"
+                "                    and not (blo is not None and blo >= 0.0\n"
+                "                             and vals[idx, ti] <= 0.0 and vals[idx + h, ti] <= 0.0)\n"
+                "                ]\n"
+                "                if len(valid_indices) > max_per_pair:\n"
+                "                    valid_indices = valid_indices[-max_per_pair:]\n"
+                "                h_meta = np.array([float(t_ord), float(h), math.log1p(float(h))], dtype=np.float64)\n"
+                "                for idx in valid_indices:\n"
+                "                    base_f = _lag_features(vals, idx, ti, scale, blo)\n"
+                "                    rows_x.append(np.concatenate([h_meta, base_f], axis=0))\n"
+                "                    # Predict scale-normalized delta so one pooled handle serves all pairs\n"
+                "                    rows_y.append(float((vals[idx + h, ti] - vals[idx, ti]) / scale))\n"
+                "        if len(rows_y) >= 8:\n"
+                "            X = _clean_inf(np.asarray(rows_x, dtype=np.float64))\n"
+                "            keep = np.any(np.isfinite(X), axis=0)\n"
+                "            if np.any(keep):\n"
+                "                self.keep_cols = keep\n"
+                "                X = X[:, keep]\n"
+                "                y = np.asarray(rows_y, dtype=np.float64)\n"
+                "                self.handle = ecogym_models.fit_tabular(\n"
+                "                    MODEL_ID, X, y, config=PARAMS, seed=0\n"
+                "                )\n\n"
+                "    def forecast(self, history):\n"
+                "        cols = list(history.columns)\n"
+                "        tail_df = (\n"
+                "            history.iloc[-33:]\n"
+                "            if hasattr(history, 'iloc') and hasattr(history, '__len__') and len(history) > 33\n"
+                "            else history\n"
+                "        )\n"
+                "        vals = _clean_inf(tail_df.to_numpy(dtype=np.float64, copy=False))\n"
+                "        col_idx = {c: i for i, c in enumerate(cols)}\n"
+                "        targets = list(self.spec.get('targets') or [])\n"
+                "        horizons = [int(h) for h in (self.spec.get('horizons') or [])]\n"
+                "        last_idx = vals.shape[0] - 1\n"
+                "        out = {}\n"
+                "        batch_rows = []\n"
+                "        batch_slots = []\n"
+                "        for t_name in targets:\n"
+                "            ti = col_idx.get(t_name)\n"
+                "            raw_last = float(vals[last_idx, ti]) if (ti is not None and last_idx >= 0) else np.nan\n"
+                "            if np.isfinite(raw_last):\n"
+                "                self.last_finite[t_name] = raw_last\n"
+                "                last_v = raw_last\n"
+                "            else:\n"
+                "                last_v = float(self.last_finite.get(t_name, 0.0))\n"
+                "            out[t_name] = [last_v for _ in horizons]\n"
+                "            blo = self._bounds_lo(t_name)\n"
+                "            # Skip model pass on non-finite gap rows or zero-gated extinct species\n"
+                "            if (\n"
+                "                self.handle is None\n"
+                "                or ti is None\n"
+                "                or not np.isfinite(raw_last)\n"
+                "                or (blo is not None and blo >= 0.0 and raw_last <= 0.0)\n"
+                "                or t_name not in self.target_ids\n"
+                "            ):\n"
+                "                if blo is not None and blo >= 0.0 and np.isfinite(raw_last) and raw_last <= 0.0:\n"
+                "                    out[t_name] = [0.0 for _ in horizons]\n"
+                "                continue\n"
+                "            scale = float(self.scales.get(t_name, 1.0))\n"
+                "            base_f = _lag_features(vals, last_idx, ti, scale, blo)\n"
+                "            t_ord = self.target_ids[t_name]\n"
+                "            for hi, h in enumerate(horizons):\n"
+                "                h_meta = np.array([t_ord, float(h), math.log1p(float(h))], dtype=np.float64)\n"
+                "                row = np.concatenate([h_meta, base_f], axis=0)\n"
+                "                if self.keep_cols is not None:\n"
+                "                    row = row[self.keep_cols]\n"
+                "                batch_rows.append(row)\n"
+                "                batch_slots.append((t_name, hi, last_v, scale, blo))\n"
+                "        if batch_rows and self.handle is not None:\n"
+                "            X_batch = _clean_inf(np.asarray(batch_rows, dtype=np.float64))\n"
+                "            raw_p = ecogym_models.predict_tabular(self.handle, X_batch)\n"
+                "            p_arr = np.asarray(raw_p, dtype=np.float64).ravel()\n"
+                "            for idx, (t_name, hi, last_v, scale, blo) in enumerate(batch_slots):\n"
+                "                if idx < p_arr.size and np.isfinite(p_arr[idx]):\n"
+                "                    val = last_v + float(p_arr[idx]) * scale\n"
+                "                    if blo is not None and blo >= 0.0:\n"
+                "                        val = max(blo, val)\n"
+                "                    out[t_name][hi] = val\n"
+                "        return out\n"
+            )
+        (template_dir / "model_tools.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        (template_dir / "predictor.py").write_text(code, encoding="utf-8")
+
+    @staticmethod
+    def _channel_lag_features(series: np.ndarray, idx: int, horizon: int) -> tuple[np.ndarray, float, float] | None:
+        """Build scale-invariant, column-independent lag features strictly up to ``idx``.
+
+        Respects episodic panel boundaries: stops looking back past any ``>= 2``-step NaN gap so
+        short-trajectory segments never bleed statistics or lags from earlier segments, while
+        allowing isolated single-step missing values in continuous series.
+        """
+
+        last = float(series[idx])
+        if not math.isfinite(last):
+            return None
+        w_floor = max(0, idx - 23)
+        seg_start = w_floor
+        nan_run = 0
+        for pos in range(idx - 1, w_floor - 1, -1):
+            if not math.isfinite(float(series[pos])):
+                nan_run += 1
+                if nan_run >= 2:
+                    seg_start = pos + nan_run
+                    break
+            else:
+                nan_run = 0
+        win = series[seg_start : idx + 1]
+        finite_win = win[np.isfinite(win)]
+        if finite_win.size == 0:
+            return None
+        w_mean = float(np.mean(finite_win))
+        w_std = float(np.std(finite_win))
+        scale = w_std if w_std > 1e-6 else 1.0
+
+        def _val(offset: int) -> float:
+            pos = idx - offset
+            if pos < seg_start:
+                return last
+            v = float(series[pos])
+            return v if math.isfinite(v) else last
+
+        p1, p2, p6, p12 = _val(1), _val(2), _val(6), _val(12)
+        run_len = 0
+        k = idx
+        while k >= 0 and run_len < 32 and math.isfinite(float(series[k])):
+            run_len += 1
+            k -= 1
+        feat = np.array(
+            [
+                (last - w_mean) / scale,
+                (last - p1) / scale,
+                (last - p2) / scale,
+                (last - p6) / scale,
+                (last - p12) / scale,
+                (p1 - p2) / scale,
+                float(run_len) / 16.0,
+                math.log1p(float(horizon)),
+                float(horizon) / 24.0,
+            ],
+            dtype=np.float64,
+        )
+        return feat, last, scale
+
+    @staticmethod
+    def _shared_column_intersection(
+        prefix_items: Sequence[Mapping[str, Any]],
+        feature_schema: Mapping[str, Any],
+        *,
+        max_exog: int = 24,
+    ) -> tuple[list[str], list[str]]:
+        """Compute strictly shared target and exogenous columns across all prefix tasks."""
+
+        if not prefix_items:
+            return [], []
+        first_spec = dict(prefix_items[0].get("spec") or {})
+        first_targets = [str(t) for t in (first_spec.get("targets") or ())]
+        target_sets = [
+            {str(t) for t in ((it.get("spec") or {}).get("targets") or ()) if str(t) in (it.get("columns") or ())}
+            for it in prefix_items
+        ]
+        shared_targets = [t for t in first_targets if all(t in ts for ts in target_sets)]
+
+        exog_sets: list[set[str]] = []
+        for it in prefix_items:
+            cols = [str(c) for c in (it.get("columns") or ())]
+            t_set = {str(t) for t in ((it.get("spec") or {}).get("targets") or ())}
+            exog_sets.append({c for c in cols if c not in t_set})
+        common_exog = sorted(set.intersection(*exog_sets)) if exog_sets else []
+
+        requested = feature_schema.get("exog_columns")
+        if isinstance(requested, (list, tuple)):
+            req_order = [str(c) for c in requested if str(c) in common_exog]
+            common_exog = req_order
+
+        if feature_schema.get("univariate_only") is True:
+            common_exog = []
+        elif len(common_exog) > max_exog:
+            common_exog = common_exog[:max_exog]
+        return shared_targets, common_exog
+
+    @classmethod
+    def _prepare_standalone_train_data(
+        cls,
+        prefix_items: Sequence[Mapping[str, Any]],
+        *,
+        is_sequence: bool,
+        feature_schema: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], bool, dict[str, Any]]:
+        """Convert zero-leakage ``calibration_fit_prefix`` items into ``ModelBroker.train_standalone`` payload.
+
+        Uses shared column intersection across heterogeneous multi-task suites instead of silent
+        column-count downgrades or 8-lag-only truncation. Returns
+        ``(payload_dict, channel_independent, resolved_schema)``.
+        """
+
+        for item in prefix_items:
+            if item.get("stage") != MAX_STAGE_STANDALONE:
+                raise ToolError("internal leakage firewall violation: non-prefix stage detected")
+
+        shared_targets, shared_exog = cls._shared_column_intersection(prefix_items, feature_schema)
+        resolved_schema: dict[str, Any] = dict(feature_schema)
+
+        if is_sequence:
+            force_multi = feature_schema.get("channel_independent") is False
+            horizons_union: set[int] = set()
+            for it in prefix_items:
+                for h in (it.get("spec") or {}).get("horizons") or (1,):
+                    horizons_union.add(int(h))
+            horizons_sorted = sorted(horizons_union) or [1]
+
+            if force_multi and shared_targets:
+                # Multivariate sequence training over the exact shared (targets + exog) intersection
+                tasks_map: dict[str, dict[str, Any]] = {}
+                shared_cols = [*shared_targets, *shared_exog]
+                primary_spec = {
+                    **dict(prefix_items[0].get("spec") or {}),
+                    "targets": list(shared_targets),
+                    "horizons": horizons_sorted,
+                }
+                for it in prefix_items:
+                    cols = [str(c) for c in (it.get("columns") or ())]
+                    vals = np.asarray(it["values"], dtype=np.float64)
+                    if vals.ndim != 2 or vals.shape[0] < 6:
+                        continue
+                    col_idx = {c: i for i, c in enumerate(cols)}
+                    order = [col_idx[c] for c in shared_cols if c in col_idx]
+                    if len(order) != len(shared_cols):
+                        continue
+                    tasks_map[str(it["task_id"])] = {
+                        "values": vals[:, order].copy(),
+                        "spec": primary_spec,
+                        "stage": MAX_STAGE_STANDALONE,
+                    }
+                if tasks_map:
+                    resolved_schema["channel_independent"] = False
+                    resolved_schema["shared_targets"] = list(shared_targets)
+                    resolved_schema["shared_exog"] = list(shared_exog)
+                    return (
+                        {"tasks": tasks_map, "spec": primary_spec, "stage": MAX_STAGE_STANDALONE},
+                        False,
+                        resolved_schema,
+                    )
+
+            # Channel-independent sequence training; include shared exogenous intersection when available
+            use_exog = bool(shared_exog) and (force_multi or feature_schema.get("use_shared_exog", True))
+            active_exog = list(shared_exog) if use_exog else []
+            histories: list[np.ndarray] = []
+            for it in prefix_items:
+                cols = [str(c) for c in (it.get("columns") or ())]
+                vals = np.asarray(it["values"], dtype=np.float64)
+                spec = dict(it.get("spec") or {})
+                if vals.ndim != 2 or vals.shape[0] < 6:
+                    continue
+                col_idx = {c: i for i, c in enumerate(cols)}
+                ex_order = [col_idx[c] for c in active_exog if c in col_idx]
+                if len(ex_order) != len(active_exog):
+                    continue
+                for t_name in spec.get("targets") or ():
+                    if t_name in col_idx:
+                        sel = [col_idx[t_name], *ex_order]
+                        histories.append(vals[:, sel].copy())
+            if not histories:
+                raise ToolError("insufficient calibration_fit_prefix history for sequence standalone training")
+            resolved_schema["channel_independent"] = True
+            resolved_schema["shared_exog"] = active_exog
+            return {
+                "histories": histories,
+                "spec": {"targets": ["y"], "horizons": horizons_sorted},
+                "stage": MAX_STAGE_STANDALONE,
+            }, True, resolved_schema
+
+        # Tabular standalone trainer: scale-invariant lag features + standardized shared exogenous intersection
+        active_exog = list(shared_exog)
+        exog_med: list[float] = []
+        exog_std: list[float] = []
+        if active_exog:
+            pooled_cols: list[list[np.ndarray]] = [[] for _ in active_exog]
+            for it in prefix_items:
+                cols = [str(c) for c in (it.get("columns") or ())]
+                vals = np.asarray(it["values"], dtype=np.float64)
+                if vals.ndim != 2 or vals.shape[0] == 0:
+                    continue
+                col_idx = {c: i for i, c in enumerate(cols)}
+                for ei, ec in enumerate(active_exog):
+                    if ec in col_idx:
+                        v = vals[:, col_idx[ec]]
+                        fin = v[np.isfinite(v)]
+                        if fin.size:
+                            pooled_cols[ei].append(fin)
+            live_exog: list[str] = []
+            for ei, ec in enumerate(active_exog):
+                if not pooled_cols[ei]:
+                    continue
+                cat_v = np.concatenate(pooled_cols[ei])
+                med_v = float(np.median(cat_v))
+                std_v = float(np.std(cat_v))
+                if not math.isfinite(std_v) or std_v <= 1e-8:
+                    continue
+                live_exog.append(ec)
+                exog_med.append(med_v)
+                exog_std.append(std_v)
+            active_exog = live_exog
+
+        exog_med_arr = np.asarray(exog_med, dtype=np.float64)
+        exog_std_arr = np.asarray(exog_std, dtype=np.float64)
+        x_rows: list[np.ndarray] = []
+        y_rows: list[float] = []
+        max_samples_per_series = 512
+        for it in prefix_items:
+            cols = [str(c) for c in (it.get("columns") or ())]
+            vals = np.asarray(it["values"], dtype=np.float64)
+            spec = dict(it.get("spec") or {})
+            if vals.ndim != 2 or vals.shape[0] < 8:
+                continue
+            col_idx = {c: i for i, c in enumerate(cols)}
+            ex_indices = [col_idx[c] for c in active_exog] if active_exog else []
+            horizons = [int(h) for h in (spec.get("horizons") or (1,))]
+            for t_name in spec.get("targets") or ():
+                if t_name not in col_idx:
+                    continue
+                series = vals[:, col_idx[t_name]]
+                n = series.shape[0]
+                for h in horizons:
+                    if n <= h + 4:
+                        continue
+                    start = max(2, n - h - max_samples_per_series)
+                    for idx in range(start, n - h):
+                        y_fut = float(series[idx + h])
+                        if not math.isfinite(y_fut):
+                            continue
+                        built = cls._channel_lag_features(series, idx, h)
+                        if built is None:
+                            continue
+                        feat, last, scale = built
+                        if ex_indices:
+                            cur_ex = vals[idx, ex_indices]
+                            prev_ex = vals[max(0, idx - 1), ex_indices]
+                            cur_imp = np.where(np.isfinite(cur_ex), cur_ex, exog_med_arr)
+                            prev_imp = np.where(np.isfinite(prev_ex), prev_ex, cur_imp)
+                            ex_z = np.clip((cur_imp - exog_med_arr) / exog_std_arr, -10.0, 10.0)
+                            ex_dz = np.clip((cur_imp - prev_imp) / exog_std_arr, -10.0, 10.0)
+                            feat = np.concatenate([feat, ex_z, ex_dz], axis=0)
+                        x_rows.append(feat)
+                        y_rows.append((y_fut - last) / scale)
+        if len(y_rows) < 8:
+            raise ToolError("insufficient calibration_fit_prefix samples for tabular standalone training")
+        resolved_schema["shared_exog"] = active_exog
+        if active_exog:
+            resolved_schema["exog_med"] = exog_med
+            resolved_schema["exog_std"] = exog_std
+        return {
+            "X_train": np.asarray(x_rows, dtype=np.float64),
+            "y_train": np.asarray(y_rows, dtype=np.float64),
+            "stage": MAX_STAGE_STANDALONE,
+            "prefix_tasks": [str(it["task_id"]) for it in prefix_items],
+        }, True, resolved_schema
+
+    @staticmethod
+    def _render_artifact_probe_template(
+        template_dir: Path,
+        artifact_digest: str,
+        kind: str,
+        alias: str,
+        *,
+        is_sequence: bool = False,
+        channel_independent: bool = True,
+        feature_schema: Mapping[str, Any] | None = None,
+    ) -> None:
+        template_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "schema": MODEL_TOOLS_MANIFEST_SCHEMA,
+            "artifacts": [{"alias": alias, "digest": artifact_digest, "kind": kind}],
+        }
+        fs = dict(feature_schema or {})
+        shared_targets = [str(c) for c in (fs.get("shared_targets") or ())]
+        shared_exog = [str(c) for c in (fs.get("shared_exog") or ())]
+        exog_med = [float(v) for v in (fs.get("exog_med") or ())]
+        exog_std = [float(v) for v in (fs.get("exog_std") or ())]
+
+        if is_sequence and not channel_independent:
+            code = (
+                "from __future__ import annotations\n"
+                "import numpy as np\n"
+                "import ecogym_models\n\n"
+                f"ARTIFACT_DIGEST = {artifact_digest!r}\n"
+                f"SHARED_TARGETS = {shared_targets!r}\n"
+                f"SHARED_EXOG = {shared_exog!r}\n\n"
+                "class Predictor:\n"
+                "    def __init__(self, spec):\n"
+                "        self.spec = spec\n\n"
+                "    def fit(self, history):\n"
+                "        return None\n\n"
+                "    def forecast(self, history):\n"
+                "        if SHARED_TARGETS:\n"
+                "            n = len(history)\n"
+                "            cols_out = []\n"
+                "            for col in [*SHARED_TARGETS, *SHARED_EXOG]:\n"
+                "                if col in history.columns:\n"
+                "                    cols_out.append(history[col].to_numpy(dtype=np.float64, copy=False))\n"
+                "                else:\n"
+                "                    cols_out.append(np.full(n, np.nan, dtype=np.float64))\n"
+                "            mat = np.column_stack(cols_out)\n"
+                "            return ecogym_models.predict_artifact(\n"
+                "                ARTIFACT_DIGEST, {'history_tail': mat}, spec=self.spec\n"
+                "            )\n"
+                "        return ecogym_models.predict_artifact(ARTIFACT_DIGEST, history, spec=self.spec)\n"
+            )
+        elif is_sequence:
+            code = (
+                "from __future__ import annotations\n"
+                "import numpy as np\n"
+                "import ecogym_models\n\n"
+                f"ARTIFACT_DIGEST = {artifact_digest!r}\n"
+                f"SHARED_EXOG = {shared_exog!r}\n\n"
+                "class Predictor:\n"
+                "    def __init__(self, spec):\n"
+                "        self.spec = spec\n\n"
+                "    def fit(self, history):\n"
+                "        return None\n\n"
+                "    def forecast(self, history):\n"
+                "        horizons = [int(h) for h in (self.spec.get('horizons') or [1])]\n"
+                "        n = len(history)\n"
+                "        ex_cols = [\n"
+                "            history[c].to_numpy(dtype=np.float64, copy=False) if c in history.columns\n"
+                "            else np.full(n, np.nan, dtype=np.float64)\n"
+                "            for c in SHARED_EXOG\n"
+                "        ]\n"
+                "        out = {}\n"
+                "        for t_name in (self.spec.get('targets') or []):\n"
+                "            t_arr = history[t_name].to_numpy(dtype=np.float64, copy=False)\n"
+                "            arr = np.column_stack([t_arr, *ex_cols]) if ex_cols else t_arr[:, None]\n"
+                "            res = ecogym_models.predict_artifact(\n"
+                "                ARTIFACT_DIGEST,\n"
+                "                {'history_tail': arr},\n"
+                "                spec={'targets': ['y'], 'horizons': horizons},\n"
+                "            )\n"
+                "            out[t_name] = list(res['y'])\n"
+                "        return out\n"
+            )
+        else:
+            code = (
+                "from __future__ import annotations\n"
+                "import math\n"
+                "import numpy as np\n"
+                "import ecogym_models\n\n"
+                f"ARTIFACT_DIGEST = {artifact_digest!r}\n"
+                f"SHARED_EXOG = {shared_exog!r}\n"
+                f"EXOG_MED = np.asarray({exog_med!r}, dtype=np.float64)\n"
+                f"EXOG_STD = np.asarray({exog_std!r}, dtype=np.float64)\n\n"
+                "def _feat(series, horizon):\n"
+                "    idx = series.shape[0] - 1\n"
+                "    last = float(series[idx]) if idx >= 0 and math.isfinite(float(series[idx])) else 0.0\n"
+                "    w_floor = max(0, idx - 23)\n"
+                "    seg_start = w_floor\n"
+                "    nan_run = 0\n"
+                "    for pos in range(idx - 1, w_floor - 1, -1):\n"
+                "        if not math.isfinite(float(series[pos])):\n"
+                "            nan_run += 1\n"
+                "            if nan_run >= 2:\n"
+                "                seg_start = pos + nan_run\n"
+                "                break\n"
+                "        else:\n"
+                "            nan_run = 0\n"
+                "    win = series[seg_start : idx + 1]\n"
+                "    fin = win[np.isfinite(win)]\n"
+                "    w_mean = float(np.mean(fin)) if fin.size else last\n"
+                "    w_std = float(np.std(fin)) if fin.size else 1.0\n"
+                "    scale = w_std if w_std > 1e-6 else 1.0\n"
+                "    def _v(off):\n"
+                "        pos = idx - off\n"
+                "        if pos < seg_start:\n"
+                "            return last\n"
+                "        v = float(series[pos])\n"
+                "        return v if math.isfinite(v) else last\n"
+                "    p1, p2, p6, p12 = _v(1), _v(2), _v(6), _v(12)\n"
+                "    run_len = 0\n"
+                "    k = idx\n"
+                "    while k >= 0 and run_len < 32 and math.isfinite(float(series[k])):\n"
+                "        run_len += 1\n"
+                "        k -= 1\n"
+                "    return np.array([\n"
+                "        (last - w_mean) / scale, (last - p1) / scale, (last - p2) / scale,\n"
+                "        (last - p6) / scale, (last - p12) / scale, (p1 - p2) / scale,\n"
+                "        float(run_len) / 16.0, math.log1p(float(horizon)), float(horizon) / 24.0,\n"
+                "    ], dtype=np.float64), last, scale\n\n"
+                "class Predictor:\n"
+                "    def __init__(self, spec):\n"
+                "        self.spec = spec\n\n"
+                "    def fit(self, history):\n"
+                "        return None\n\n"
+                "    def forecast(self, history):\n"
+                "        targets = list(self.spec.get('targets') or [])\n"
+                "        horizons = [int(h) for h in (self.spec.get('horizons') or [1])]\n"
+                "        ex_tail = None\n"
+                "        if SHARED_EXOG:\n"
+                "            cur_v, prev_v = [], []\n"
+                "            n = len(history)\n"
+                "            for ei, col in enumerate(SHARED_EXOG):\n"
+                "                if col in history.columns and n > 0:\n"
+                "                    arr_c = history[col].to_numpy(dtype=np.float64, copy=False)\n"
+                "                    c0 = float(arr_c[-1])\n"
+                "                    c1 = float(arr_c[-2]) if n >= 2 else c0\n"
+                "                else:\n"
+                "                    c0 = float(EXOG_MED[ei])\n"
+                "                    c1 = c0\n"
+                "                c0 = c0 if math.isfinite(c0) else float(EXOG_MED[ei])\n"
+                "                c1 = c1 if math.isfinite(c1) else c0\n"
+                "                cur_v.append(c0)\n"
+                "                prev_v.append(c1)\n"
+                "            cur_a = np.asarray(cur_v, dtype=np.float64)\n"
+                "            prev_a = np.asarray(prev_v, dtype=np.float64)\n"
+                "            ex_z = np.clip((cur_a - EXOG_MED) / EXOG_STD, -10.0, 10.0)\n"
+                "            ex_dz = np.clip((cur_a - prev_a) / EXOG_STD, -10.0, 10.0)\n"
+                "            ex_tail = np.concatenate([ex_z, ex_dz], axis=0)\n"
+                "        rows, meta = [], []\n"
+                "        for t_name in targets:\n"
+                "            series = history[t_name].to_numpy(dtype=np.float64, copy=False)\n"
+                "            for h in horizons:\n"
+                "                f, last, scale = _feat(series, h)\n"
+                "                if ex_tail is not None:\n"
+                "                    f = np.concatenate([f, ex_tail], axis=0)\n"
+                "                rows.append(f)\n"
+                "                meta.append((t_name, last, scale))\n"
+                "        X = np.asarray(rows, dtype=np.float64)\n"
+                "        raw_p = ecogym_models.predict_artifact(ARTIFACT_DIGEST, {'X_test': X})\n"
+                "        preds = np.asarray(raw_p, dtype=np.float64).ravel()\n"
+                "        out = {t_name: [] for t_name in targets}\n"
+                "        for i, (t_name, last, scale) in enumerate(meta):\n"
+                "            dz = float(preds[i]) if i < preds.size and math.isfinite(float(preds[i])) else 0.0\n"
+                "            out[t_name].append(last + dz * scale)\n"
+                "        return out\n"
+            )
+        (template_dir / "model_tools.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        (template_dir / "predictor.py").write_text(code, encoding="utf-8")
+
+    def _evaluate_probe_template(
+        self,
+        template_dir: Path,
+        *,
+        label: str,
+        scope: str,
+        cancel_override: Any = None,
+        budget_event: threading.Event | None = None,
+        task_total_cap: float | None = None,
+        budget_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate a temporary probe template on ``calibration_uq`` + ``calibration_pre`` with causal blend."""
+
+        all_benches = self._all_benches()
+        active_benches = self._fast_benches() if scope == "fast" else all_benches
+        pre_benches = [b for b in active_benches if calibration_pre_stage(b) is not None]
+        task_groups = self._task_group_map(active_benches)
+        reference = self.incumbent_smoke(active_benches if scope == "fast" else None)
+        inc_tpl_dig = self._incumbent_template_digest()
+        inc_uq_evals = self._get_cached_evals(LOCAL_STAGE, inc_tpl_dig, active_benches)
+        folder = self.root / "checks" / f"probe-{self._next():03d}-{self._safe_alias(label, 'p')[:24]}"
+        try:
+            cand_dig = template_digest(template_dir)
+            uq_reports = self._judge_template(
+                template_dir,
+                folder,
+                benches=active_benches,
+                cancel_override=cancel_override,
+                budget_event=budget_event,
+                total_seconds_cap=task_total_cap,
+            )
+            res = self._screen_result(label, uq_reports, reference, task_groups=task_groups)
+            completed_uq = [
+                tid
+                for tid, rep in uq_reports.items()
+                if rep.get("status") == "ok" and float(rep.get("coverage") or 0.0) >= 0.999
+            ]
+            incomplete_uq = [tid for tid in uq_reports if tid not in completed_uq]
+            timed_out_uq = bool(
+                budget_event is not None and budget_event.is_set()
+            ) or any(rep.get("status") == "budget_capped" for rep in uq_reports.values())
+            if res.get("status") == "ok" and inc_uq_evals:
+                cand_uq_evals = self._get_cached_evals(LOCAL_STAGE, cand_dig, active_benches)
+                ec = multi_task_error_correlation(cand_uq_evals, inc_uq_evals)
+                if ec is not None:
+                    res["err_corr"] = round(ec, 4)
+            elif completed_uq and inc_uq_evals:
+                cand_uq_evals = self._get_cached_evals(LOCAL_STAGE, cand_dig, active_benches, allow_subset=True)
+                if cand_uq_evals:
+                    ec = multi_task_error_correlation(cand_uq_evals, inc_uq_evals)
+                    if ec is not None:
+                        res["err_corr"] = round(ec, 4)
+            if (
+                res.get("status") == "ok"
+                and pre_benches
+                and not (budget_event is not None and budget_event.is_set())
+            ):
+                pre_ref = self.incumbent_pre_smoke(pre_benches if scope == "fast" else None)
+                pre_reports = self._judge_template_pre(
+                    template_dir,
+                    folder,
+                    benches=pre_benches,
+                    cancel_override=cancel_override,
+                    budget_event=budget_event,
+                    total_seconds_cap=task_total_cap,
+                )
+                pre_scores: list[float] = []
+                pre_deltas: list[float] = []
+                for tid, rep in pre_reports.items():
+                    if (
+                        rep.get("status") == "ok"
+                        and rep.get("coverage", 0) >= 0.999
+                        and isinstance(rep.get("score"), float)
+                    ):
+                        pre_scores.append(float(rep["score"]))
+                        ref_sc = (pre_ref.get(tid) or {}).get("score")
+                        if isinstance(ref_sc, float):
+                            pre_deltas.append(float(rep["score"]) - ref_sc)
+                if pre_scores:
+                    res["pre_mean"] = round(float(sum(pre_scores) / len(pre_scores)), 4)
+                if pre_deltas:
+                    pre_gain = float(sum(pre_deltas) / len(pre_deltas))
+                    res["pre_gain"] = round(pre_gain, 4)
+                    res["pre_worse"] = sum(1 for d in pre_deltas if d < -SCREEN_TIE)
+                    if isinstance(res.get("gain"), (int, float)):
+                        res["walk_forward_gain"] = round(0.5 * (float(res["gain"]) + pre_gain), 4)
+                if not (budget_event is not None and budget_event.is_set()):
+                    blend_info = self._compute_causal_blend(
+                        cand_dig, active_benches=active_benches, pre_benches=pre_benches, task_groups=task_groups
+                    )
+                    res.update(blend_info)
+            if timed_out_uq or (budget_event is not None and budget_event.is_set()):
+                if completed_uq and "mean" not in res:
+                    task_map = res.get("tasks") or {}
+                    ok_vals = [
+                        float(task_map[t]["score"])
+                        for t in completed_uq
+                        if isinstance((task_map.get(t) or {}).get("score"), (int, float))
+                    ]
+                    ok_deltas = [
+                        float(task_map[t]["delta"])
+                        for t in completed_uq
+                        if isinstance((task_map.get(t) or {}).get("delta"), (int, float))
+                    ]
+                    if ok_vals:
+                        res["mean"] = round(float(sum(ok_vals) / len(ok_vals)), 4)
+                    if ok_deltas:
+                        res["gain"] = round(float(sum(ok_deltas) / len(ok_deltas)), 4)
+                res["status"] = "budget_capped"
+                res["budget_capped"] = True
+                if budget_seconds is not None:
+                    res["probe_budget_seconds"] = round(float(budget_seconds), 1)
+                res["tasks_completed"] = completed_uq
+                res["tasks_incomplete"] = incomplete_uq
+                res["fallback_suggestions"] = [
+                    "Switch to chronos3_univar (univariate TSFM with much faster warmup)",
+                    "Retry with max_covariates=6 (or context_length=256) to reduce covariate warmup latency",
+                    "On short-trajectory/panel tasks, prefer probe_pretrained_model('tabpfn_v2') or 'tabicl_v2'",
+                ]
+                res["note"] = (
+                    f"probe 触发会话剩余时间硬上限（完成 {len(completed_uq)}/{len(uq_reports)} 个任务），"
+                    "已返回已完成任务的局部结果；建议改用 `chronos3_univar` 或降低 `max_covariates=6` 重试。"
+                )
+            res["scope"] = scope
+            res["tasks_evaluated"] = [b.task.id for b in active_benches]
+            return res
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def _run_custom_trainer_script(
+        self,
+        *,
+        script_rel: str,
+        name: str,
+        kind: str,
+        train_data: Sequence[Mapping[str, Any]],
+        train_task_ids: Sequence[str],
+        feature_schema: Mapping[str, Any],
+        config: Mapping[str, Any],
+        timeout: float,
+        parent_artifact_digest: str = "",
+        optimization_note: str = "",
+    ) -> dict[str, Any]:
+        """Run a custom workspace training script in a no-network sandbox over ``calibration_fit_prefix`` only."""
+
+        raw = str(script_rel or "").strip()
+        if not raw or Path(raw).is_absolute() or ".." in Path(raw).parts or not raw.endswith(".py"):
+            raise ToolError("custom trainer script must be a workspace-relative .py path without '..'")
+        work_resolved = self.work.resolve()
+        candidate_path = (self.work / raw).resolve()
+        if not candidate_path.is_relative_to(work_resolved):
+            raise ToolError("custom trainer script escapes the workspace directory")
+        orig_path = self.work / raw
+        if orig_path.is_symlink() or not orig_path.is_file():
+            raise ToolError(f"custom trainer script not found: {raw}")
+
+        script_bytes = orig_path.read_bytes()
+        code_digest = hashlib.sha256(script_bytes).hexdigest()
+        train_dir = Path(tempfile.mkdtemp(prefix=f"ecogym-custom-train-{self._next():03d}-", dir=scratch_root()))
+        profile = train_dir.parent / f"{train_dir.name}.sb"
+        data_dir = train_dir / "train_data"
+        out_dir = train_dir / "output"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            script_copy = train_dir / "trainer.py"
+            script_copy.write_bytes(script_bytes)
+            manifest_rows: list[dict[str, Any]] = []
+            for idx, item in enumerate(train_data):
+                assert item.get("stage") == MAX_STAGE_STANDALONE
+                npz_path = data_dir / f"task_{idx:03d}.npz"
+                np.savez_compressed(
+                    npz_path,
+                    time=np.asarray(item["time"]),
+                    values=np.asarray(item["values"], dtype=np.float64),
+                )
+                manifest_rows.append({
+                    "task_id": str(item["task_id"]),
+                    "stage": MAX_STAGE_STANDALONE,
+                    "step": item.get("step"),
+                    "columns": list(item.get("columns") or ()),
+                    "spec": dict(item.get("spec") or {}),
+                    "rows": int(item.get("rows") or 0),
+                    "npz": npz_path.name,
+                })
+            (data_dir / "manifest.json").write_text(
+                json.dumps({"schema": "ecogym.prefix-data/1", "tasks": manifest_rows}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            cfg_path = train_dir / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "name": name,
+                        "kind": kind,
+                        "feature_schema": dict(feature_schema),
+                        "config": dict(config),
+                        "train_tasks": list(train_task_ids),
+                        "max_stage": MAX_STAGE_STANDALONE,
+                        **({"parent_artifact_digest": parent_artifact_digest} if parent_artifact_digest else {}),
+                        **({"optimization_note": optimization_note} if optimization_note else {}),
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            py_exe = getattr(self.runtime, "model_python", None) or self.runtime.python
+            argv = [
+                str(py_exe),
+                "-I",
+                "-B",
+                str(script_copy),
+                "--data-dir",
+                str(data_dir),
+                "--output-dir",
+                str(out_dir),
+                "--config",
+                str(cfg_path),
+            ]
+            allow_gpu = str(getattr(self.model_context.config, "model_device", "auto")) != "cpu"
+            # Prepare env & TMPDIR BEFORE confining so UserIsolationBackend chowns tmp/ too.
+            env = custom_trainer_env(train_dir, allow_gpu=allow_gpu)
+            env.update({
+                "ECOGYM_TRAIN_DATA_DIR": str(data_dir),
+                "ECOGYM_TRAIN_OUTPUT_DIR": str(out_dir),
+                "ECOGYM_TRAIN_CONFIG": str(cfg_path),
+            })
+            profile.write_text(custom_trainer_profile(train_dir, self.runtime), encoding="utf-8")
+            cmd = confine_custom_trainer(train_dir, self.runtime, profile, argv, allow_gpu=allow_gpu)
+
+            eff_timeout = max(1.0, float(timeout))
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(train_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            stdout_chunks: list[bytes] = []
+            stderr_chunks: list[bytes] = []
+
+            def _drain(stream: Any, sink: list[bytes], limit_bytes: int = 200_000) -> None:
+                total = 0
+                try:
+                    while True:
+                        chunk = stream.read(4096)
+                        if not chunk:
+                            break
+                        if total < limit_bytes:
+                            sink.append(chunk[: max(0, limit_bytes - total)])
+                            total += len(chunk)
+                except Exception:
+                    return
+                finally:
+                    with contextlib.suppress(OSError):
+                        stream.close()
+
+            t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
+            t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+            t_out.start()
+            t_err.start()
+
+            def _kill_tree() -> None:
+                if proc.poll() is None:
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=3.0)
+
+            deadline_t = time.monotonic() + eff_timeout
+            cancelled = False
+            timed_out = False
+            while proc.poll() is None:
+                if (self._judge_cancel is not None and self._judge_cancel.is_set()) or (
+                    self.cancel is not None and self.cancel.is_set()
+                ):
+                    cancelled = True
+                    _kill_tree()
+                    break
+                rem = deadline_t - time.monotonic()
+                if rem <= 0.0:
+                    timed_out = True
+                    _kill_tree()
+                    break
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=min(0.2, rem))
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
+            if cancelled:
+                raise Cancelled("custom trainer cancelled")
+            if timed_out:
+                raise TimeoutError(f"custom trainer timed out after {timeout:.0f}s")
+            if proc.returncode != 0:
+                stderr_txt = b"".join(stderr_chunks).decode("utf-8", "replace")
+                stdout_txt = b"".join(stdout_chunks).decode("utf-8", "replace")
+                tail = (stderr_txt or stdout_txt).strip()[-1200:]
+                raise ToolError(f"custom trainer exited with code {proc.returncode}: {tail}")
+
+            out_files = sorted(p for p in out_dir.iterdir() if p.is_file() and not p.is_symlink())
+            for cand_f in out_files:
+                if cand_f.suffix.lower() in FORBIDDEN_WEIGHT_SUFFIXES:
+                    raise ToolError(
+                        f"custom trainer wrote forbidden pickle/unsafe weight format {cand_f.name!r}; "
+                        f"only {sorted(ALLOWED_WEIGHT_SUFFIXES)} are allowed"
+                    )
+            weight_files = [p for p in out_files if p.suffix.lower() in ALLOWED_WEIGHT_SUFFIXES]
+            if not weight_files:
+                raise ToolError(
+                    f"custom trainer produced no safe weights file in output/ "
+                    f"(expected one of {sorted(ALLOWED_WEIGHT_SUFFIXES)})"
+                )
+            def _primary_weight_rank(p: Path) -> tuple[int, int, str]:
+                stem_pri = 0 if p.stem.lower() in ("weights", "model") else 1
+                ext_pri = 0 if p.suffix.lower() == ".safetensors" else 1
+                return (stem_pri, ext_pri, p.name)
+
+            weight_file = min(weight_files, key=_primary_weight_rank)
+            custom_metrics: dict[str, Any] = {}
+            metrics_path = out_dir / "metrics.json"
+            if metrics_path.is_file() and not metrics_path.is_symlink():
+                try:
+                    m_size = metrics_path.lstat().st_size
+                    if m_size > 512 * 1024:
+                        custom_metrics = {"metrics_truncated": True, "metrics_bytes": int(m_size)}
+                    else:
+                        parsed_m = json.loads(metrics_path.read_text(encoding="utf-8"))
+                        if isinstance(parsed_m, dict):
+                            custom_metrics = jsonable(parsed_m)
+                except (OSError, ValueError):
+                    pass
+            extra_allowed = ALLOWED_WEIGHT_SUFFIXES | {".json"}
+            extra_files = [
+                p
+                for p in out_files
+                if p != weight_file
+                and p.name != "metrics.json"
+                and p.suffix.lower() in extra_allowed
+            ]
+            saved_manifest = self._artifact_store().save(
+                name=name,
+                kind=kind,
+                trainer=f"custom:{raw}",
+                weights=weight_file,
+                weights_filename=weight_file.name,
+                extra_files=extra_files or None,
+                config=config,
+                train_tasks=train_task_ids,
+                max_stage=MAX_STAGE_STANDALONE,
+                feature_schema=feature_schema,
+                code_digest=code_digest,
+                metrics=custom_metrics,
+                trainer_source=script_bytes,
+                parent_artifact_digest=parent_artifact_digest,
+                optimization_note=optimization_note,
+                created_by_run=str(getattr(self.model_context, "run_id", "")),
+                created_by_gen=self.generation,
+            )
+            return {"artifact_digest": saved_manifest["digest"], "manifest": saved_manifest}
+        finally:
+            shutil.rmtree(train_dir, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                profile.unlink()
+
+    def list_model_tools(self) -> dict[str, Any]:
+        """List enabled Mode B pretrained models, trainers, stored artifacts, and remaining train budget."""
+
+        self._open()
+        if not self._model_tools_enabled():
+            raise ToolError("model tools are disabled in Mode A (model_tools_enabled=False)")
+        ctx = self.model_context
+        cfg = ctx.config
+        caps_hw: dict[str, Any] = {}
+        caps_models: dict[str, dict[str, Any]] = {}
+        runtime_ready = False
+        try:
+            from ..episodes.models.catalog import probe_capabilities
+
+            caps = probe_capabilities(cfg.model_device)
+            caps_hw = dict(caps.get("hardware") or {})
+            caps_models = dict(caps.get("models") or {})
+            runtime_ready = bool(caps.get("model_runtime_ready", False))
+        except Exception:
+            pass
+
+        unavailable: list[dict[str, Any]] = []
+        pretrained = []
+        for spec in MODEL_CATALOG.values():
+            if not ctx.is_model_allowed(spec.id, category="pretrained"):
+                continue
+            meta = caps_models.get(spec.id) or {}
+            st = str(meta.get("status") or ("ready" if spec.builtin else "unknown"))
+            if st in ("gated", "unsupported", "cuda_only") or (runtime_ready and st == "missing_dep"):
+                unavailable.append({"id": spec.id, "status": st, "reason": meta.get("reason") or st})
+                continue
+            pretrained.append({
+                "id": spec.id,
+                "name": spec.name,
+                "group": spec.group,
+                "interface": spec.interface,
+                "family": spec.family,
+                "description": spec.description,
+                "default_params": dict(spec.default_params),
+                "status": st,
+                "runtime_device": meta.get("device"),
+            })
+        trainers = []
+        for spec in TRAINER_CATALOG.values():
+            if not ctx.is_model_allowed(spec.id, category="trainer"):
+                continue
+            meta = caps_models.get(spec.id) or {}
+            st = str(meta.get("status") or ("ready" if spec.builtin else "unknown"))
+            if st in ("gated", "unsupported", "cuda_only") or (runtime_ready and st == "missing_dep"):
+                unavailable.append({"id": spec.id, "status": st, "reason": meta.get("reason") or st})
+                continue
+            speed_tier = str(meta.get("speed_tier") or getattr(spec, "speed_tier", "") or "")
+            trainers.append({
+                "id": spec.id,
+                "name": spec.name,
+                "group": spec.group,
+                "interface": spec.interface,
+                "family": spec.family,
+                "description": spec.description,
+                "builtin": spec.builtin,
+                "status": st,
+                "runtime_device": meta.get("device"),
+                **({"speed_tier": speed_tier} if speed_tier else {}),
+            })
+        art_store = self._artifact_store()
+        train_task_ids = [b.task.id for b in self._all_benches()]
+        ctx_allowed = getattr(ctx, "allowed_train_tasks", ()) or ()
+        ctx_forbidden = getattr(ctx, "forbidden_tasks", ()) or ()
+        eff_allowed = list(ctx_allowed) if ctx_allowed else (train_task_ids if train_task_ids else None)
+        eff_forbidden = list(ctx_forbidden) if ctx_forbidden else None
+        artifacts = []
+        for item in art_store.list():
+            dig = str(item.get("digest") or "")
+            if not dig:
+                continue
+            try:
+                art_store.verify(
+                    dig,
+                    allowed_tasks=eff_allowed,
+                    forbidden_tasks=eff_forbidden,
+                    require_prefix_stage=True,
+                )
+            except ArtifactError:
+                continue
+            artifacts.append({
+                "digest": item.get("digest"),
+                "name": item.get("name"),
+                "kind": item.get("kind"),
+                "trainer": item.get("trainer"),
+                "weights_file": item.get("weights_file"),
+                **(
+                    {"extra_files": sorted(item["extra_files"].keys())}
+                    if isinstance(item.get("extra_files"), Mapping)
+                    else {}
+                ),
+                **(
+                    {"tensor_schema": item["tensor_schema"]}
+                    if isinstance(item.get("tensor_schema"), Mapping)
+                    else {}
+                ),
+                "max_stage": item.get("max_stage"),
+                "train_tasks": item.get("train_tasks") or [],
+                "config": item.get("config") or {},
+                "feature_schema": item.get("feature_schema") or {},
+                "metrics": item.get("metrics") or {},
+                **(
+                    {"parent_artifact_digest": item["parent_artifact_digest"]}
+                    if item.get("parent_artifact_digest")
+                    else {}
+                ),
+                **(
+                    {"optimization_note": item["optimization_note"]}
+                    if item.get("optimization_note")
+                    else {}
+                ),
+                **({"has_trainer_source": True} if item.get("trainer_source_file") else {}),
+                "created_by_run": item.get("created_by_run"),
+                "created_by_gen": item.get("created_by_gen"),
+            })
+        return {
+            "enabled": True,
+            "pretrained_enabled": bool(cfg.model_pretrained_enabled),
+            "training_enabled": bool(cfg.model_training_enabled),
+            "device": cfg.model_device,
+            "effective_device": caps_hw.get("effective_device") or cfg.model_device,
+            "hardware": caps_hw,
+            "train_seconds_limit": float(cfg.model_train_seconds),
+            "max_trains_per_gen": int(cfg.model_max_trains_per_gen),
+            "train_budget_remaining": int(ctx.train_budget_remaining),
+            "pretrained_models": pretrained,
+            "trainers": trainers,
+            "unavailable_models": unavailable,
+            "artifacts": artifacts,
+            **self._clock_hint(with_reminders=True),
+        }
+
+    def probe_pretrained_model(
+        self,
+        model_id: str,
+        params: dict[str, Any] | None = None,
+        scope: str = "fast",
+    ) -> dict[str, Any]:
+        """Evaluate an enabled pretrained model on training tasks' ``calibration_pre`` + ``calibration_uq``."""
+
+        self._open()
+        if not self._model_tools_enabled():
+            raise ToolError("model tools are disabled in Mode A (model_tools_enabled=False)")
+        mid = str(model_id or "").strip()
+        if mid not in MODEL_CATALOG:
+            raise ToolError(f"unknown pretrained model_id {mid!r}; call list_model_tools() to see enabled models")
+        if not MODEL_CATALOG[mid].supported:
+            raise ToolError(
+                MODEL_CATALOG[mid].unsupported_reason
+                or f"pretrained model {mid!r} is experimental and not supported"
+            )
+        if not self.model_context.is_model_allowed(mid, category="pretrained"):
+            raise ToolError(f"pretrained model {mid!r} is not enabled in this run's configuration")
+        scope_norm = str(scope or "fast").strip().lower()
+        if scope_norm not in ("fast", "full"):
+            raise ToolError("scope must be 'fast' or 'full'")
+        if params is not None and not isinstance(params, dict):
+            raise ToolError("params must be a JSON object")
+
+        rem = self._current_deadline() - clock.now()
+        if rem < PROBE_MIN_SESSION_REMAINING_SECONDS:
+            raise ToolError(
+                f"remaining session budget ({max(0.0, rem):.0f}s < {PROBE_MIN_SESSION_REMAINING_SECONDS:.0f}s) "
+                f"is insufficient to run probe_pretrained_model({mid!r}); preserve remaining time to finalize "
+                "candidates, write proposals, and run check_candidate (or reuse already-screened variants)."
+            )
+
+        spec = MODEL_CATALOG[mid]
+        clean_params = dict(params or {})
+        default_p = dict(spec.default_params)
+        is_cov_tsfm = spec.interface == "tsfm" and (
+            "cov" in mid or bool(default_p.get("use_covariates")) or bool(clean_params.get("use_covariates"))
+        )
+        if is_cov_tsfm:
+            clean_params.setdefault("max_covariates", PROBE_DEFAULT_MAX_COVARIATES)
+
+        budget_ceiling = PROBE_FAST_BUDGET_CAP_SECONDS if scope_norm == "fast" else PROBE_FULL_BUDGET_CAP_SECONDS
+        probe_budget = min(budget_ceiling, max(PROBE_MIN_BUDGET_SECONDS, PROBE_SESSION_BUDGET_SHARE * rem))
+
+        probe_task_cap = probe_budget
+        try:
+            from ..episodes.models.catalog import probe_capabilities
+
+            caps = probe_capabilities(self.model_context.config.model_device)
+            hw = caps.get("hardware") or {}
+            sm_major = hw.get("cuda_sm_major")
+            sm_minor = hw.get("cuda_sm_minor")
+            if (
+                isinstance(sm_major, int)
+                and not isinstance(sm_major, bool)
+                and isinstance(sm_minor, int)
+                and not isinstance(sm_minor, bool)
+                and (sm_major, sm_minor) < (8, 0)
+            ):
+                probe_task_cap = min(probe_task_cap, PROBE_LOW_SM_WARMUP_CAP_SECONDS)
+        except Exception:
+            pass
+
+        probe_timed_out = threading.Event()
+        composite_cancel = _CompositeCancel(self._judge_cancel, probe_timed_out)
+        timer = threading.Timer(probe_budget, probe_timed_out.set)
+        timer.daemon = True
+
+        started = time.monotonic()
+        with self._screen_lock:
+            self._open()
+            folder = self.root / "checks" / f"probe-tpl-{self._next():03d}"
+            tpl_dir = folder / "template"
+            timer.start()
+            try:
+                self._render_pretrained_probe_template(tpl_dir, mid, clean_params)
+                result = self._evaluate_probe_template(
+                    tpl_dir,
+                    label=f"pretrained:{mid}",
+                    scope=scope_norm,
+                    cancel_override=composite_cancel,
+                    budget_event=probe_timed_out,
+                    task_total_cap=probe_task_cap,
+                    budget_seconds=probe_budget,
+                )
+            finally:
+                timer.cancel()
+                shutil.rmtree(folder, ignore_errors=True)
+        elapsed = round(time.monotonic() - started, 1)
+        alias = self._safe_alias(f"{spec.interface}_{mid}", prefix="tool")
+        section = "pretrained" if spec.interface == "tsfm" else "trainers"
+        snippet = {
+            "schema": MODEL_TOOLS_MANIFEST_SCHEMA,
+            section: [{"alias": alias, "model_id": mid, "params": clean_params}],
+        }
+        return {
+            "model_id": mid,
+            "interface": spec.interface,
+            "family": spec.family,
+            "params": clean_params,
+            "probe_budget_seconds": round(probe_budget, 1),
+            "seconds": elapsed,
+            **result,
+            "model_tools_snippet": snippet,
+            **self._clock_hint(with_reminders=True),
+        }
+
+    def train_standalone_model(
+        self,
+        name: str,
+        kind: str,
+        trainer_or_script: str,
+        feature_schema: dict[str, Any] | None = None,
+        config: dict[str, Any] | None = None,
+        eval_scope: str = "fast",
+        parent_artifact_digest: str = "",
+        optimization_note: str = "",
+    ) -> dict[str, Any]:
+        """Train a standalone pickle-free model artifact strictly on ``calibration_fit_prefix``."""
+
+        self._open()
+        if not self._model_tools_enabled():
+            raise ToolError("model tools are disabled in Mode A (model_tools_enabled=False)")
+        if not self.model_context.config.model_training_enabled:
+            raise ToolError("model_training_enabled is False: standalone model training is disabled")
+        clean_name = str(name or "").strip()
+        if not clean_name or not re.match(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$", clean_name):
+            raise ToolError("name must be a clean domain-agnostic identifier (letters, digits, _, ., -)")
+        low_name = clean_name.lower()
+        for bad_term in self.forbidden:
+            if bad_term and bad_term.lower() in low_name:
+                raise ToolError(
+                    f"artifact name {clean_name!r} contains forbidden training-task/domain term {bad_term!r}; "
+                    "use a domain-agnostic identifier (e.g. 'channel_indep_v1')"
+                )
+        clean_kind = str(kind or "").strip()
+        if not clean_kind or not re.match(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$", clean_kind):
+            raise ToolError("kind must be a non-empty identifier (e.g. 'tabular_regressor' or 'sequence_forecaster')")
+        eval_scope_norm = str(eval_scope or "fast").strip().lower()
+        if eval_scope_norm not in ("fast", "full"):
+            raise ToolError("eval_scope must be 'fast' or 'full'")
+        if feature_schema is not None and not isinstance(feature_schema, dict):
+            raise ToolError("feature_schema must be a JSON object")
+        if config is not None and not isinstance(config, dict):
+            raise ToolError("config must be a JSON object")
+        f_schema = dict(feature_schema or {})
+        cfg_dict = dict(config or {})
+        raw_seed = cfg_dict.get("seed", 0)
+        if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+            raise ToolError(f"config.seed must be an integer, got {raw_seed!r}")
+        clean_parent = str(parent_artifact_digest or "").strip().lower()
+        if clean_parent and not re.match(r"^[0-9a-f]{8,64}$", clean_parent):
+            raise ToolError(f"invalid parent_artifact_digest {parent_artifact_digest!r}")
+        if clean_parent and len(clean_parent) < 64:
+            art_store_pre = self._artifact_store()
+            train_ids_pre = [b.task.id for b in self._all_benches()]
+            ctx_allowed_pre = getattr(self.model_context, "allowed_train_tasks", ()) or ()
+            ctx_forbidden_pre = getattr(self.model_context, "forbidden_tasks", ()) or ()
+            eff_allowed_pre = list(ctx_allowed_pre) if ctx_allowed_pre else (train_ids_pre if train_ids_pre else None)
+            eff_forbidden_pre = list(ctx_forbidden_pre) if ctx_forbidden_pre else None
+            with contextlib.suppress(ArtifactError):
+                p_info = art_store_pre.verify(
+                    clean_parent,
+                    allowed_tasks=eff_allowed_pre,
+                    forbidden_tasks=eff_forbidden_pre,
+                    require_prefix_stage=True,
+                )
+                clean_parent = str(p_info["digest"])
+        clean_opt_note = " ".join(str(optimization_note or "").split())[:500]
+
+        trainer_ref = str(trainer_or_script or "").strip()
+        is_builtin_trainer = trainer_ref in TRAINER_CATALOG
+        if is_builtin_trainer:
+            if not TRAINER_CATALOG[trainer_ref].supported:
+                raise ToolError(
+                    TRAINER_CATALOG[trainer_ref].unsupported_reason
+                    or f"trainer {trainer_ref!r} is experimental and not supported"
+                )
+            if not self.model_context.is_model_allowed(trainer_ref, category="trainer"):
+                raise ToolError(f"trainer {trainer_ref!r} is not enabled in this run's configuration")
+        elif not trainer_ref.endswith(".py"):
+            raise ToolError(
+                f"unknown trainer {trainer_ref!r}; supply an enabled trainer ID from list_model_tools() "
+                "or a workspace-relative .py custom training script path"
+            )
+        else:
+            if Path(trainer_ref).is_absolute() or ".." in Path(trainer_ref).parts:
+                raise ToolError("custom trainer script must be a workspace-relative .py path without '..'")
+            work_resolved = self.work.resolve()
+            cand_script = (self.work / trainer_ref).resolve()
+            if not cand_script.is_relative_to(work_resolved):
+                raise ToolError("custom trainer script escapes the workspace directory")
+            raw_script = self.work / trainer_ref
+            if raw_script.is_symlink() or not raw_script.is_file():
+                raise ToolError(f"custom trainer script not found: {trainer_ref}")
+            script_size = raw_script.lstat().st_size
+            if script_size > MAX_TRAINER_SOURCE_BYTES:
+                raise ToolError(
+                    f"custom trainer script exceeds {MAX_TRAINER_SOURCE_BYTES} bytes ({script_size})"
+                )
+            try:
+                raw_script.read_bytes().decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ToolError(f"custom trainer script must be valid UTF-8 text: {exc}") from None
+
+        try:
+            remaining_budget = self.model_context.consume_train_budget(1)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from None
+
+        started = time.monotonic()
+        train_succeeded = False
+        train_timed_out = False
+        trainer_label = trainer_ref if is_builtin_trainer else f"custom:{trainer_ref}"
+        try:
+            # Strict dual-fold anti-leakage firewall: export ONLY calibration_fit_prefix for training tasks.
+            all_benches = self._all_benches()
+            train_data = [calibration_fit_prefix_data(bench) for bench in all_benches]
+            for item in train_data:
+                if item.get("stage") != MAX_STAGE_STANDALONE:
+                    raise ToolError("internal leakage firewall violation: non-prefix stage detected")
+            train_task_ids = [bench.task.id for bench in all_benches]
+            train_timeout = float(self.model_context.config.model_train_seconds)
+
+            is_sequence = clean_kind.startswith("sequence") or (
+                is_builtin_trainer and TRAINER_CATALOG[trainer_ref].interface == "sequence"
+            )
+            channel_independent = bool(f_schema.get("channel_independent", True))
+            resolved_schema = dict(f_schema)
+            if is_builtin_trainer:
+                broker_train_data, channel_independent, resolved_schema = self._prepare_standalone_train_data(
+                    train_data, is_sequence=is_sequence, feature_schema=f_schema
+                )
+                broker = self.model_context.ensure_broker(cancel=self._judge_cancel)
+                try:
+                    train_out = broker.train_standalone(
+                        name=clean_name,
+                        kind=clean_kind,
+                        trainer=trainer_ref,
+                        train_data=broker_train_data,
+                        feature_schema=resolved_schema,
+                        config=cfg_dict,
+                        seed=raw_seed,
+                        train_tasks=train_task_ids,
+                        max_stage=MAX_STAGE_STANDALONE,
+                        created_by_run=str(getattr(self.model_context, "run_id", "")),
+                        created_by_gen=self.generation,
+                        device=self.model_context.config.model_device,
+                        cache=self.model_context.cache,
+                        artifacts=self._artifact_store(),
+                        timeout=train_timeout,
+                        cancel=self._judge_cancel,
+                        **({"parent_artifact_digest": clean_parent} if clean_parent else {}),
+                        **({"optimization_note": clean_opt_note} if clean_opt_note else {}),
+                    )
+                except (ArtifactError, ValueError, RuntimeError, TimeoutError) as exc:
+                    if (self._judge_cancel is not None and self._judge_cancel.is_set()) or (
+                        self.cancel is not None and self.cancel.is_set()
+                    ):
+                        raise Cancelled("standalone model training cancelled") from None
+                    if isinstance(exc, TimeoutError):
+                        train_timed_out = True
+                    raise ToolError(f"standalone model training failed: {exc}") from None
+                artifact_digest = str(train_out.get("artifact_digest") or train_out.get("digest") or "")
+                manifest = train_out.get("manifest") if isinstance(train_out.get("manifest"), dict) else train_out
+                trainer_label = trainer_ref
+            else:
+                try:
+                    train_out = self._run_custom_trainer_script(
+                        script_rel=trainer_ref,
+                        name=clean_name,
+                        kind=clean_kind,
+                        train_data=train_data,
+                        train_task_ids=train_task_ids,
+                        feature_schema=f_schema,
+                        config=cfg_dict,
+                        timeout=train_timeout,
+                        parent_artifact_digest=clean_parent,
+                        optimization_note=clean_opt_note,
+                    )
+                except TimeoutError as exc:
+                    train_timed_out = True
+                    raise ToolError(str(exc)) from None
+                except ArtifactError as exc:
+                    raise ToolError(f"standalone model artifact rejected: {exc}") from None
+                artifact_digest = str(train_out["artifact_digest"])
+                manifest = train_out["manifest"]
+                trainer_label = f"custom:{trainer_ref}"
+
+            art_store = self._artifact_store()
+            try:
+                verified = art_store.verify(
+                    artifact_digest,
+                    allowed_tasks=train_task_ids,
+                    require_prefix_stage=True,
+                )
+            except ArtifactError as exc:
+                raise ToolError(f"trained artifact failed verification: {exc}") from None
+            manifest = verified["manifest"]
+            train_succeeded = True
+        except Cancelled:
+            raise
+        except Exception as exc:
+            err_summary = " ".join(str(exc).split())[:600]
+            is_timeout = train_timed_out or isinstance(exc, TimeoutError)
+            fail_body: dict[str, Any] = {
+                "generation": self.generation,
+                "name": clean_name,
+                "kind": clean_kind,
+                "trainer": trainer_label,
+                "error": err_summary,
+                "timed_out": is_timeout,
+                "seconds": round(time.monotonic() - started, 2),
+                **({"parent_artifact_digest": clean_parent} if clean_parent else {}),
+                **({"optimization_note": clean_opt_note} if clean_opt_note else {}),
+                **({"config": cfg_dict} if cfg_dict else {}),
+                **({"relay_stage": self.relay_stage} if self.relay_stage is not None else {}),
+            }
+            with contextlib.suppress(Exception):
+                self.event("evolver_model_train_failed", fail_body)
+            raise
+        finally:
+            if not train_succeeded:
+                with contextlib.suppress(Exception):
+                    self.model_context.refund_train_budget(1)
+
+        # Evaluate strictly out-of-sample on calibration_pre and calibration_uq.
+        # Custom scripts typically define their own feature/tensor contract for load_artifact_tensors()
+        # or custom predict_artifact(), so skip the mismatched built-in lag probe unless explicitly opted in
+        # and NEVER poison a verified custom artifact's manifest with status="failed".
+        alias = self._safe_alias(clean_name, prefix="artifact")
+        run_generic_probe = is_builtin_trainer or bool(f_schema.get("generic_probe", False))
+        eval_result: dict[str, Any]
+        if run_generic_probe:
+            with self._screen_lock:
+                folder = self.root / "checks" / f"art-eval-{self._next():03d}"
+                tpl_dir = folder / "template"
+                try:
+                    self._render_artifact_probe_template(
+                        tpl_dir,
+                        artifact_digest,
+                        clean_kind,
+                        alias,
+                        is_sequence=is_sequence,
+                        channel_independent=channel_independent,
+                        feature_schema=resolved_schema,
+                    )
+                    eval_result = self._evaluate_probe_template(
+                        tpl_dir, label=f"artifact:{clean_name}", scope=eval_scope_norm
+                    )
+                except Exception as exc:
+                    eval_result = {
+                        "status": "eval_unavailable",
+                        "scope": eval_scope_norm,
+                        "note": f"制品已保存，通用探测模板未能直接推理（可用 load_artifact_tensors 自定义推理）：{exc}",
+                    }
+                finally:
+                    shutil.rmtree(folder, ignore_errors=True)
+        else:
+            eval_result = {
+                "status": "custom_artifact_ready",
+                "scope": eval_scope_norm,
+                "note": (
+                    "自定义领域制品已通过无 pickle / SHA-256 校验并入库；"
+                    "请在候选 template/predictor.py 中按你的特征契约调用 ecogym_models.load_artifact_tensors(digest) "
+                    "或 ecogym_models.predict_artifact(digest, ...)，并用 screen_templates 评估严格样本外得分。"
+                ),
+            }
+
+        elapsed = round(time.monotonic() - started, 2)
+        eval_metrics: dict[str, Any] = {
+            k: eval_result[k]
+            for k in (
+                "mean", "gain", "pre_mean", "pre_gain",
+                "walk_forward_gain", "err_corr", "blend_w", "blend_pre_gain",
+                "blend_uq_gain", "blend_wf_gain",
+            )
+            if k in eval_result
+        }
+        probe_status = str(eval_result.get("status") or "")
+        if probe_status == "ok":
+            eval_metrics["status"] = "ok"
+        elif probe_status == "custom_artifact_ready":
+            eval_metrics["status"] = "ready"
+            eval_metrics["probe_status"] = "custom_artifact_ready"
+        elif not is_builtin_trainer:
+            # Never poison a verified custom artifact's manifest with status="failed" when the generic probe mismatches.
+            eval_metrics["status"] = "ready"
+            eval_metrics["probe_status"] = "eval_unavailable"
+        elif probe_status:
+            eval_metrics["status"] = probe_status
+        if "mean" in eval_result:
+            eval_metrics["calibration_uq_mean"] = eval_result["mean"]
+        if "pre_mean" in eval_result:
+            eval_metrics["calibration_pre_mean"] = eval_result["pre_mean"]
+        if eval_metrics:
+            with contextlib.suppress(ArtifactError, OSError):
+                manifest = art_store.update_metrics(artifact_digest, eval_metrics)
+
+        event_body = {
+            "generation": self.generation,
+            "name": clean_name,
+            "kind": clean_kind,
+            "trainer": trainer_label,
+            "artifact_digest": artifact_digest,
+            "digest": artifact_digest,
+            "weights_file": manifest.get("weights_file"),
+            **(
+                {"extra_files": sorted(manifest["extra_files"].keys())}
+                if isinstance(manifest.get("extra_files"), Mapping) and manifest.get("extra_files")
+                else {}
+            ),
+            **(
+                {"tensor_schema": manifest["tensor_schema"]}
+                if isinstance(manifest.get("tensor_schema"), Mapping) and manifest.get("tensor_schema")
+                else {}
+            ),
+            "max_stage": MAX_STAGE_STANDALONE,
+            "train_tasks": train_task_ids,
+            "config": dict(manifest.get("config") or cfg_dict),
+            "feature_schema": resolved_schema,
+            **({"parent_artifact_digest": clean_parent} if clean_parent else {}),
+            **({"optimization_note": clean_opt_note} if clean_opt_note else {}),
+            **(
+                {
+                    "has_trainer_source": True,
+                    "trainer_source_sha256": manifest["trainer_source_sha256"],
+                }
+                if manifest.get("trainer_source_file") and manifest.get("trainer_source_sha256")
+                else {}
+            ),
+            "seconds": elapsed,
+            "eval_scope": eval_scope_norm,
+            "metrics": dict(manifest.get("metrics") or eval_metrics),
+            "train_budget_remaining": int(remaining_budget),
+            **({"relay_stage": self.relay_stage} if self.relay_stage is not None else {}),
+        }
+        with contextlib.suppress(Exception):
+            self.event("evolver_model_trained", event_body)
+
+        snippet = {
+            "schema": MODEL_TOOLS_MANIFEST_SCHEMA,
+            "artifacts": [{"alias": alias, "digest": artifact_digest, "kind": clean_kind}],
+        }
+        return {
+            "ok": True,
+            "artifact_digest": artifact_digest,
+            "manifest": manifest,
+            "max_stage": MAX_STAGE_STANDALONE,
+            "train_tasks": train_task_ids,
+            "seconds": elapsed,
+            "train_budget_remaining": int(remaining_budget),
+            "evaluation": eval_result,
+            "model_tools_snippet": snippet,
+            "naming_reminder": (
+                "请在 template/model_tools.json 中始终使用领域无关的 alias 标识符（满足 term_problems 校验）；"
+                "跨任务独立制品应基于列无关/角色投影特征或通道独立时序输入，以泛化到未见留出任务。"
+            ),
+            **self._clock_hint(with_reminders=True),
+        }
 
     def note(self, kind: str, text: str) -> dict[str, Any]:
         self._open()
@@ -3815,9 +5904,162 @@ def _dead_horizons(reports: Mapping[str, Mapping[str, Any]], *, eps: float = DEA
     return dead
 
 
+def _template_ast_guardrail_warnings(template_dir: Path) -> list[str]:
+    """Static AST guardrails for V13 failure modes:
+    1) Step-1-inclusive TSFM average/call-latency kill switches (self-killing during uncached warmup).
+    2) Per-step O(T^2) full-history feature/panel object rebuild inside ``forecast()`` (e.g.
+       ``if self.feat is None or self.feat.n != n: self.feat = _Features(history, ...)``).
+    """
+
+    if not template_dir.is_dir():
+        return []
+    warnings: list[str] = []
+    py_files = sorted(
+        p for p in template_dir.rglob("*.py")
+        if p.is_file()
+        and not p.is_symlink()
+        and "__pycache__" not in p.relative_to(template_dir).parts
+        and p.relative_to(template_dir).as_posix() != "ecotk/backtest.py"
+    )
+
+    def _call_attr_or_name(call: ast.Call) -> str:
+        if isinstance(call.func, ast.Attribute):
+            return call.func.attr
+        if isinstance(call.func, ast.Name):
+            return call.func.id
+        return ""
+
+    def _is_unsliced_history_arg(arg: ast.AST, hist_param: str) -> bool:
+        return isinstance(arg, ast.Name) and arg.id == hist_param
+
+    def _expr_is_len_history(node: ast.AST, hist_param: str, len_aliases: set[str]) -> bool:
+        if isinstance(node, ast.Name) and node.id in len_aliases:
+            return True
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "len"
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == hist_param
+        ):
+            return True
+        return (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Attribute)
+            and node.value.attr == "shape"
+            and isinstance(node.value.value, ast.Name)
+            and node.value.value.id == hist_param
+            and isinstance(node.slice, ast.Constant)
+            and node.slice.value == 0
+        )
+
+    def _detect_per_step_feature_rebuild(
+        tree: ast.Module,
+        fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> str | None:
+        args = fn.args.args
+        if not args:
+            return None
+        hist_param = args[1].arg if (len(args) >= 2 and args[0].arg == "self") else args[0].arg
+        defined_classes = {n.name for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
+        len_aliases: set[str] = set()
+        for stmt in fn.body:
+            if isinstance(stmt, ast.Assign) and _expr_is_len_history(stmt.value, hist_param, len_aliases):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        len_aliases.add(tgt.id)
+
+        skip_callees = {
+            "forecast_tsfm", "fit_sequence", "predict_sequence", "predict_artifact",
+            "fit", "_fit", "len", "isinstance", "type", "getattr", "hasattr", "dict", "list",
+        }
+        for stmt in fn.body:
+            if isinstance(stmt, ast.If):
+                tests_len_change = False
+                for cmp in (n for n in ast.walk(stmt.test) if isinstance(n, ast.Compare)):
+                    if any(isinstance(op, (ast.NotEq, ast.Lt)) for op in cmp.ops):
+                        operands = [cmp.left, *cmp.comparators]
+                        if any(_expr_is_len_history(opnd, hist_param, len_aliases) for opnd in operands):
+                            has_stride_sub = any(
+                                isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.Sub, ast.Mod))
+                                for sub in ast.walk(cmp)
+                            )
+                            if not has_stride_sub:
+                                tests_len_change = True
+                                break
+                if tests_len_change:
+                    for sub in ast.walk(ast.Module(body=stmt.body, type_ignores=[])):
+                        if isinstance(sub, ast.Call):
+                            cname = _call_attr_or_name(sub)
+                            if cname in skip_callees:
+                                continue
+                            call_args = [*sub.args, *(kw.value for kw in sub.keywords)]
+                            if any(_is_unsliced_history_arg(a, hist_param) for a in call_args):
+                                return cname or "feature_builder"
+            elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                val = stmt.value
+                if isinstance(val, ast.Call):
+                    cname = _call_attr_or_name(val)
+                    if cname in defined_classes and cname not in skip_callees:
+                        call_args = [*val.args, *(kw.value for kw in val.keywords)]
+                        if any(_is_unsliced_history_arg(a, hist_param) for a in call_args):
+                            return cname
+        return None
+
+    sources_by_rel: dict[str, str] = {}
+    parsed_by_rel: dict[str, ast.Module] = {}
+    for path in py_files:
+        rel = path.relative_to(template_dir).as_posix()
+        try:
+            src = path.read_text(encoding="utf-8", errors="replace")[:300_000]
+            tree = ast.parse(src, filename=rel)
+        except (OSError, SyntaxError):
+            continue
+        sources_by_rel[rel] = src
+        parsed_by_rel[rel] = tree
+
+    for rel, ks_fn in find_tsfm_latency_kill_switch_in_files(sources_by_rel):
+        warnings.append(
+            f"TSFM 预热熔断反模式告警：`template/{rel}` 的 `{ks_fn}()` 在调用 `forecast_tsfm` 后"
+            "将包含第 1 步在内的累计均时/单步耗时与阈值比较并将 TSFM 开关置为关闭。"
+            "`forecast_tsfm(..., use_raw_history=True)` 在第 1 步执行全阶段批预热（可耗时 10–200s，"
+            "裁判 watchdog 已独立延长），第 2..N 步命中内存缓存 `<1ms`；含第 1 步的均时熔断"
+            "（如 `total / calls > 2.5`）会在未预热的隐藏期 `model_selection` 上触发自我熔断导致 TSFM 失活。"
+            "请移除含第 1 步的熔断逻辑（如确需监控，须跳过第 1 步预热后再统计后续缓存步耗时）。"
+        )
+
+    for rel, tab_fn in find_unbatched_tabular_predict_in_files(sources_by_rel):
+        warnings.append(
+            f"表格基座未批量单行推理告警：`template/{rel}` 的 `{tab_fn}()` 在逐目标/逐时距循环内逐行调用 "
+            "`ecogym_models.predict_tabular`（如每次仅传 `(1, F)`）。对 `tabpfn_v2` / `tabicl_v2`，"
+            "单行反复调用会把评测耗时放大 10–30 倍；请先收集同句柄全部目标拼成 `(n_targets, F)` 批量矩阵，"
+            "多句柄时一次调用 `ecogym_models.predict_tabular_batch([(h1, X1), ...])`。"
+        )
+
+    for rel, tree in parsed_by_rel.items():
+        flagged_rebuild = False
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if not flagged_rebuild and node.name == "forecast":
+                rebuilt = _detect_per_step_feature_rebuild(tree, node)
+                if rebuilt:
+                    warnings.append(
+                        f"性能瓶颈告警（O(T²) 全量特征重建）：`template/{rel}` 的 `forecast()` "
+                        f"在每个预测起点对完整 `history` 重建 `{rebuilt}(history, ...)`"
+                        "（例如 `if self.feat is None or self.feat.n != n:` 在每步 `n` 递增时必然触发全量重算），"
+                        "在长隐藏期上复杂度达 O(T²) 极易超时；请改为增量追加单行特征或仅截取尾部窗口"
+                        "（如 `history.iloc[-W:]`）做 O(1) 单步推理。"
+                    )
+                    flagged_rebuild = True
+    return warnings
+
+
 def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, dict[str, Any]], *, main: str,
                       predictor_changed: bool = True, runtime_changed: bool = False,
-                      template_dir: Path | None = None, target_count: int = 0) -> list[str]:
+                      template_dir: Path | None = None, target_count: int = 0,
+                      mode_b: bool = False) -> list[str]:
     """What a changed template's check runs (judge reports by task, ``main`` first) suggest is wrong, without
     blocking the candidate; ``reference`` holds the incumbent template's status and score by task."""
 
@@ -3838,6 +6080,7 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
             )
     if template_dir is not None:
         found.extend(template_structure_warnings(template_dir, target_count=target_count))
+        found.extend(_template_ast_guardrail_warnings(template_dir))
     if predictor_changed and template_dir is not None and (template_dir / "predictor.py").is_file():
         pred_src = _read_text(template_dir / "predictor.py", 200_000)
         lines = pred_src.splitlines()
@@ -3869,7 +6112,11 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
     slowest_task = ""
     slowest_sec = 0.0
     for task, report in reports.items():
-        sec = report.get("seconds")
+        sec = (
+            report.get("python_seconds")
+            if mode_b and isinstance(report.get("python_seconds"), (int, float))
+            else report.get("seconds")
+        )
         if isinstance(sec, (int, float)) and float(sec) > slowest_sec:
             slowest_sec = float(sec)
             slowest_task = task
@@ -4195,11 +6442,20 @@ def _discovery_bottleneck_hint(
             f"{', '.join(clean_sat)}。"
         )
     if clean_unused:
-        bullets.append(
-            "当前运行沙箱已安装但尚未探索的异构 ML 模型族可作为落地候选："
-            + "；".join(clean_unused[:4])
-            + "。"
-        )
+        mb_unused = [h for h in clean_unused if "Mode B" in h]
+        ma_unused = [h for h in clean_unused if "Mode B" not in h]
+        if mb_unused:
+            bullets.append(
+                "当前运行已启用但尚未探索的 Mode B 模型工具 / 独立制品族（全量保留）："
+                + "；".join(mb_unused)
+                + "。"
+            )
+        if ma_unused:
+            bullets.append(
+                "当前运行沙箱已安装但尚未探索的异构 ML 模型族可作为落地候选："
+                + "；".join(ma_unused[:4])
+                + "。"
+            )
     local_failed = dead_ends((dict(view),), min_delta, current=str(view.get("run_id") or ""))
     sat = saturated_mechanisms(local_failed)
     avoid_names = list(dict.fromkeys([
@@ -4240,7 +6496,10 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
           has_crossover_brief: bool = False, seeded_bases: Mapping[str, str] | None = None,
           has_data_atlas: bool = False, has_experience_bank: bool = False,
           has_attribution_ledger: bool = False, has_lineage_chain: bool = False,
-          has_trial_journal: bool = False) -> str:
+          has_trial_journal: bool = False,
+          model_context: Any | None = None, has_model_artifacts: bool = False,
+          has_model_trainers: bool = False, model_artifact_count: int | None = None,
+          stagnant_rounds: int = 0) -> str:
     gates = suite.gates
     confidence = adjusted_confidence(gates.confidence, len(names))
     critical = signed_rank_critical(len(tasks), (1 - confidence) / 2) if gates.test == "signed_rank" else -1
@@ -4286,6 +6545,128 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
             else f"，每个都已是{start_desc}的完整副本"
         )
     )
+    mode_b = bool(model_context is not None and getattr(model_context, "enabled", False))
+    mode_b_section: list[str] = []
+    if mode_b:
+        cfg = model_context.config
+        hw_label = f"设备 `{cfg.model_device}`"
+        caps_models: dict[str, dict[str, Any]] = {}
+        runtime_ready = False
+        try:
+            from ..episodes.models.catalog import probe_capabilities
+
+            caps = probe_capabilities(cfg.model_device)
+            hw = caps.get("hardware") or {}
+            if hw.get("label"):
+                hw_label = f"`{hw['label']}`（运行设备 `{hw.get('effective_device', cfg.model_device)}`）"
+            caps_models = dict(caps.get("models") or {})
+            runtime_ready = bool(caps.get("model_runtime_ready", False))
+        except Exception:
+            pass
+
+        def _is_usable(mid: str) -> bool:
+            st = str((caps_models.get(mid) or {}).get("status") or "")
+            if st in ("gated", "unsupported", "cuda_only"):
+                return False
+            return not (runtime_ready and st == "missing_dep")
+
+        enabled_pre = [
+            mid for mid in MODEL_CATALOG
+            if model_context.is_model_allowed(mid, category="pretrained") and _is_usable(mid)
+        ]
+        enabled_tr = [
+            mid for mid in TRAINER_CATALOG
+            if model_context.is_model_allowed(mid, category="trainer") and _is_usable(mid)
+        ]
+        eff_art_count = (
+            int(model_artifact_count)
+            if model_artifact_count is not None
+            else (1 if has_model_artifacts else 0)
+        )
+        gen2_ablation_lines = (
+            [
+                f"- **第 {generation} 代轻量独立制品消融指令（当前 `artifacts == 0`）**："
+                "若本轮尚无任何独立训练模型制品，请为 **1 个候选槽位** 安排 1 次快速跨任务独立制品消融——"
+                "先查看 `list_model_tools()` 中的训练器速度档位（`speed_tier`），优先选用轻量内置训练器"
+                "（`dlinear_revin` / `lightgbm` / `tabm`，配 `eval_scope='fast'`，约 20–120s）调用 "
+                "`train_standalone_model`，将真实样本外实证写入 `evidence/model_artifacts.md`，"
+                "再经 `screen_templates` 与无制品基线成对消融决定保留或移除。",
+            ]
+            if (cfg.model_training_enabled and eff_art_count == 0 and (generation >= 2 or stagnant_rounds >= 1))
+            else []
+        )
+        mode_b_section = [
+            "## 预测模型工具与独立训练（Mode B）",
+            "",
+            f"本轮已启用 **Model-as-Tool 模式**（宿主硬件：{hw_label}；"
+            "裁判协议 `causal_stream/3`，仍保持零网络沙箱隔离）："
+            "**开源预训练模型调用与独立模型训练只是候选工具分支之一，绝不耽误普通 Harness 的进化**"
+            "（`instructions.md`、`skills/`、`memory/`、`hooks/`、外生特征工程与在线残差融合照常演化，并在同一统计门控下配对竞争）。",
+            "",
+            f"- 预训练基座开关：`{'开启' if cfg.model_pretrained_enabled else '关闭'}`"
+            + (
+                f"（已启用：`{', '.join(enabled_pre[:8])}`{'…' if len(enabled_pre) > 8 else ''}）"
+                if enabled_pre else ""
+            )
+            + f"；因果现训/独立训练开关：`{'开启' if cfg.model_training_enabled else '关闭'}`"
+            + (
+                f"（已启用：`{', '.join(enabled_tr[:8])}`{'…' if len(enabled_tr) > 8 else ''}）"
+                if enabled_tr else ""
+            )
+            + f"；独立训练护栏：单次 ≤ `{cfg.model_train_seconds:.0f}s`，"
+            f"每代最多 `{cfg.model_max_trains_per_gen}` 次。",
+            "- **3 个专用 MCP 工具**：",
+            "  - `list_model_tools()`：查看本轮启用的预训练基座、训练器（含预估速度档位 `speed_tier`）、"
+            "制品库已有制品与本代剩余训练次数；",
+            "  - `probe_pretrained_model(model_id, params={}, scope='fast'|'full')`："
+            "在本地 `calibration_pre` + `calibration_uq` 上快速探测预训练模型并预热全行因果缓存，"
+            "返回单跑增益、`err_corr` 与严格样本外 `blend_wf_gain`"
+            "（受会话剩余时间硬预算保护，协变量 TSFM 默认 `max_covariates=8`）；",
+            "  - `train_standalone_model(name, kind, trainer_or_script, feature_schema={}, config={}, "
+            "eval_scope='fast', parent_artifact_digest='', optimization_note='')`：严格仅在训练任务 "
+            "`calibration_fit_prefix` 上独立训练无 pickle 模型制品（支持内置训练器或工作区自定义无网 `.py` 脚本，"
+            "自定义脚本源码自动归档并于下代落盘至 `evidence/trainers/`），保存后在 `calibration_pre`/`calibration_uq` "
+            "严格样本外评测并返回 `artifact_digest` 与 `template/model_tools.json` 片段。",
+            "- **自主协同进化三步闭环（不强行炼丹）**：",
+            "  1. **自主决策是否训练**：仅当经典方法、开源预训练基座（`forecast_tsfm` / `tabpfn_v2` / `tabicl_v2`）"
+            "与按任务因果现训（`fit_tabular` / `fit_sequence`）仍存在跨任务结构性缺口（如极短前缀冷启动或共性残差）时，"
+            "才启动 `train_standalone_model`；否则优先调用合适工具并协同演化 Harness 主体。",
+            "  2. **跨代迭代优化训练过程**：准备改进已有独立制品时，先读 `evidence/model_artifacts.md`"
+            "（查看 `metrics.json` 诊断、关键超参、失败/超时避坑记录及下游采纳/拒收状态）与 `evidence/trainers/` "
+            "中的历史自定义脚本，针对特征、损失、正则、早停或超参做定向改进，并传入 `parent_artifact_digest` 与 "
+            "`optimization_note` 记录训练谱系。",
+            "  3. **工具采纳前必须消融**：任何写入 `template/model_tools.json` 的独立制品，都须在 `variants/` 中用 "
+            "`screen_templates` 与**无该制品的基线模板**成对消融（可结合因果分段块 OOF 融合对照）；"
+            "若未能带来稳定净增益，果断从 `template/model_tools.json` 移除，切勿强行保留。",
+            *gen2_ablation_lines,
+            "- **数据形态分工（长连续序列 TSFM vs 短轨迹面板 TabFM）**：",
+            "  - **长连续时序任务**（连续数百步以上）：优先探测 `chronos3_cov`（配 `max_covariates=8`）/"
+            "`chronos3_univar` / `timesfm25` 并结合在线因果残差校准；",
+            "  - **短轨迹/多孔/多工况面板任务**（每单元仅 10–30 步、含 NaN 间隔或周期稀释）："
+            "TSFM 表现偏弱属预期物理规律，**绝不可因此跳过 Mode B**！应优先调用 "
+            "`probe_pretrained_model('tabpfn_v2')` 与 `probe_pretrained_model('tabicl_v2')`"
+            "（保留原生 NaN + 跨目标/时距批量推理），并与经典模型做因果 OOF 融合。",
+            "- **模板内 `ecogym_models` 4 类统一 API**（在 `template/predictor.py` 中直接 `import ecogym_models`）：",
+            "  1. `forecast_tsfm(model_id, history, spec, *, use_raw_history=True, covariates=None, "
+            "context_length=512, max_covariates=8, **params)`：**批预热契约**——`use_raw_history=True` 会在第 1 步"
+            "一次性批量预热整段评测期（可耗时 10–200s，裁判 watchdog 独立延长不计入纯 Python 预算），"
+            "随后第 2..N 步直接命中内存缓存 `<1ms` 返回；**严禁编写包含第 1 步预热耗时的均时熔断开关**"
+            "（如 `total / calls > 2.5` 关闭 TSFM），否则在未预热的隐藏期 `model_selection` 上必然自我熔断失活！",
+            "  2. `fit_tabular(model_id, X_train, y_train, *, config=None, seed=0) -> handle` / "
+            "`predict_tabular(handle, X_test)` / `predict_tabular_batch(requests)`"
+            "（支持 `tabpfn_v2` / `tabicl_v2` / GBDT / `tabm` / `realmlp`；**批量推理要求**："
+            "在 `forecast()` 内严禁在 `for target ... for horizon ...` 嵌套循环中逐行 `(1, F)` 调用 `predict_tabular`，"
+            "须将同一句柄的全部目标拼为 `(n_targets, F)` 并跨句柄一次调用 `predict_tabular_batch`）；",
+            "  3. `fit_sequence(trainer_id, history, spec, *, config=None, seed=0) -> handle` / "
+            "`predict_sequence(handle, history_tail)`；",
+            "  4. `predict_artifact(digest, payload, *, spec=None)` / `load_artifact_tensors(digest)`。",
+            "- **`template/model_tools.json` 声明规范**：使用 `\"schema\": \"ecogym.model-tools/1\"` 声明 "
+            "`pretrained` / `trainers` / `artifacts`。"
+            "**所有 `alias` 必须为领域无关标识符**（满足 `term_problems` 校验，禁止出现任务/领域专有词）。"
+            "跨任务独立训练制品应基于列无关/角色投影特征或通道独立时序输入；"
+            "依赖特定列结构的模型请优先使用接口 ②/③ 按任务因果现训。",
+            "",
+        ]
     return "\n".join([
         f"# 第 {generation} 代：改进 Harness",
         "",
@@ -4301,6 +6682,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         selection_rule_text(local_selection) +
         "本地检验期比隐藏期短得多，智能体在本地的小幅提升常常不能在隐藏期上成立。"
         "所以模板的好坏直接决定回合成绩的下限，智能体只在本地明显好过模板时才会改变它。"
+        "当模板已是强基线时，请保持 `instructions.md` 简洁克制，明确提醒内循环智能体："
+        "若前 2 次本地实验均无净增益，应及早停止并直接保留起始模板，切勿空耗 40+ 分钟预算。"
         "回合摘要里写明了每个回合评的是哪个程序。",
         "",
         "## 训练任务",
@@ -4385,11 +6768,14 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "## 限制",
         "",
         "- 文件类型 .md .py .toml .txt .json .yaml .yml .csv；最多 300 个文件、4 MB；不能有符号链接。",
-        "- 预测程序在裁判的沙箱里运行：只有 Python 标准库和 numpy、pandas、scipy、scikit-learn、statsmodels，不能联网；"
+        "- 预测程序在裁判的沙箱里运行：只有 Python 标准库和 numpy、pandas、scipy、scikit-learn、statsmodels"
+        + (" 以及宿主注入的 `ecogym_models` 工具客户端" if mode_b else "")
+        + "，不能联网；"
         f"fit ≤ {limits.fit_seconds:.0f} 秒，单次 forecast ≤ {limits.forecast_seconds:.0f} 秒，"
         f"拟合加全部预报 ≤ {limits.total_seconds:.0f} 秒。",
         f"- 不能出现训练任务的专有名称：{'、'.join(f'`{term}`' for term in forbidden)}。",
         "",
+        *mode_b_section,
         "## 证据（`evidence/`）",
         "",
         "- `triage.md`：零 LLM 自动分诊报告（模板结构复杂度与衰减诊断、本地检验期分相位 MSE 占比/因果工况残差剖析、"
@@ -4443,6 +6829,16 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
             if has_crossover_brief
             else []
         ),
+        *(
+            [
+                "- `model_artifacts.md`：本运行独立训练模型制品汇总"
+                "（训练器、关键超参、`metrics.json` 诊断、跨代谱系、近期失败/超时避坑记录、"
+                "严格样本外 `pre`/`uq` 参考分及下游候选采纳/拒收/消融状态）"
+                + ("；历史自定义训练脚本已落盘于 `evidence/trainers/` 可直接读取迭代；" if has_model_trainers else "；")
+            ]
+            if has_model_artifacts
+            else []
+        ),
         "- `innovations.md`："
         "内循环踏脚石代码 Diff 池（自动提取未跨过单回合替换门槛但多窗口一致为正的物理特征与模型改动，"
         "含完整代码路径与 diff；平台期请优先浏览并移植到 `variants/` 做跨任务 `screen_templates` 验证）；",
@@ -4481,6 +6877,7 @@ def _warm_incumbent_evals(
     shared_evals: dict[tuple[Any, ...], dict[str, Any]],
     local_evals: Mapping[str, Any] | None,
     pre_evals: Mapping[str, Any] | None,
+    model_context: Any | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], bool]:
     """Reuse or pre-warm incumbent ``LOCAL_STAGE`` and ``PRE_LOCAL_STAGE`` evaluations so both ``data_atlas.md``
     and ``EvolverTools.incumbent_smoke()`` / ``incumbent_pre_smoke()`` hit cache with ~0s net overhead."""
@@ -4499,14 +6896,23 @@ def _warm_incumbent_evals(
     except OSError:
         return resolved_local, resolved_pre, False
 
-    local_key = smoke_cache_key(LOCAL_STAGE, tpl_dig, tuple(b.digest for b in real_benches), limits)
+    mt_dig = (
+        str(getattr(model_context, "digest", "") or "")
+        if (model_context is not None and getattr(model_context, "enabled", False))
+        else ""
+    )
+    local_key = smoke_cache_key(
+        LOCAL_STAGE, tpl_dig, tuple(b.digest for b in real_benches), limits, model_tools_digest=mt_dig
+    )
     if local_key in shared_evals:
         shared_evals[local_key] = shared_evals.pop(local_key)
         if len(resolved_local) < len(real_benches):
             resolved_local = dict(shared_evals[local_key])
     pre_benches = [b for b in real_benches if calibration_pre_stage(b) is not None]
     pre_key = (
-        smoke_cache_key(PRE_LOCAL_STAGE, tpl_dig, tuple(b.digest for b in pre_benches), limits)
+        smoke_cache_key(
+            PRE_LOCAL_STAGE, tpl_dig, tuple(b.digest for b in pre_benches), limits, model_tools_digest=mt_dig
+        )
         if pre_benches
         else None
     )
@@ -4544,8 +6950,13 @@ def _warm_incumbent_evals(
                 prog_dir = tmp_root / f"{_stage}-{index}"
                 shutil.rmtree(prog_dir, ignore_errors=True)
                 shutil.copytree(template, prog_dir)
+                judge_extra = (
+                    {"model_context": model_context}
+                    if (model_context is not None and getattr(model_context, "enabled", False))
+                    else {}
+                )
                 report, evaluation = judge_program(
-                    _benches[index], prog_dir, _stage, runtime, limits=limits, cancel=cancel
+                    _benches[index], prog_dir, _stage, runtime, limits=limits, cancel=cancel, **judge_extra
                 )
                 if report.get("status") == "ok":
                     fd = _forecast_digest(evaluation)
@@ -4598,6 +7009,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 local_evals: Mapping[str, Any] | None = None,
                 pre_evals: Mapping[str, Any] | None = None,
                 use_prior_runs: bool | None = None,
+                model_context: Any | None = None,
                 ) -> dict[str, Any]:
     """One evolver session. ``inherited_discovery``: the research an earlier relay stage of this generation
     handed over (``fold.round_discovery``); a session that runs no discovery of its own reads it as its handoff,
@@ -4629,7 +7041,22 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         2_400_000, int(limits.total_seconds * 1500), int(timeouts.stream_call_timeout * 1500)
     )
     search_broken, search_skip_reason = prior_search_broken(view)
-    search_available = method_research != "supplied" and gateway.has_deepseek and not search_broken
+    search_env_off = web_search_disabled()
+    has_free_search = bool(getattr(gateway, "has_free_search", False))
+    if has_free_search and search_broken and "鉴权失败" in search_skip_reason:
+        # Prior DeepSeek-only auth failure does not block hybrid/free multi-source search.
+        search_broken = False
+        search_skip_reason = ""
+    if search_env_off and not search_skip_reason:
+        search_skip_reason = "已通过 ECOGYM_DISABLE_WEB_SEARCH 关闭网页检索。"
+    has_search = bool(getattr(gateway, "has_search", gateway.has_deepseek))
+    search_available = (
+        method_research != "supplied"
+        and has_search
+        and bool(getattr(gateway, "search_enabled", True))
+        and not search_env_off
+        and not search_broken
+    )
     search_responses = {"attempted": 0, "http_200": 0, "auth_failed": 0}
     search_lock = threading.Lock()
 
@@ -4644,10 +7071,12 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         method_registry.check_agent_isolation(root, runtime)
     session_shared_judged = shared_judged if shared_judged is not None else {}
     session_shared_evals = shared_evals if shared_evals is not None else {}
+    mode_b = bool(model_context is not None and getattr(model_context, "enabled", False))
+    warm_extra = {"model_context": model_context} if mode_b else {}
     resolved_local_evals, resolved_pre_evals, warmed_inc = _warm_incumbent_evals(
         incumbent=incumbent, tasks=tasks, benches=benches, runtime=runtime, limits=limits, workers=workers,
         cancel=cancel, shared_judged=session_shared_judged, shared_evals=session_shared_evals,
-        local_evals=local_evals, pre_evals=pre_evals,
+        local_evals=local_evals, pre_evals=pre_evals, **warm_extra,
     )
     if warmed_inc:
         started = clock.now()
@@ -4699,7 +7128,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     saturated_families: set[str] = {fam for fam, digs in fam_fail_counts.items() if len(digs) >= 2}
     if collapsed_985:
         saturated_families |= set(inc_families)
-    unused_ml_hints = unused_ml_families(run_used_families, runtime=runtime)
+    unused_ml_hints = unused_ml_families(
+        run_used_families, runtime=runtime, model_context=(model_context if mode_b else None)
+    )
 
     read_prior = (
         bool((view.get("config") or {}).get("use_prior_runs", False))
@@ -4794,7 +7225,89 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         (work / "METHOD_RESEARCH.md").write_text(guidance, encoding="utf-8")
         if discovery is not None:
             discovery["handoff_sha256"] = hashlib.sha256(guidance.encode("utf-8")).hexdigest()
+    if mode_b:
+        base += (
+            "\n\n## 模型即工具与独立训练（Mode B）\n\n"
+            "- 本轮开启了预测模型工具模式：可调用 `list_model_tools` 查看可用预训练模型与训练器，"
+            "用 `probe_pretrained_model` 快速探测开源基座的误差相关性与因果融合潜力，"
+            "或用 `train_standalone_model` 严格基于 `calibration_fit_prefix` 独立训练无 pickle 模型制品"
+            "（失败训练自动回滚配额）。\n"
+            "- **独立训练只是工具进化分支之一（自主协同进化三步闭环，绝不强行炼丹）**："
+            "切勿把全部名额与时间耗在单次炼丹上而忽略普通 Harness 进化"
+            "（`instructions.md`、`skills/`、`memory/`、`hooks/`、外生特征工程与在线残差融合）。\n"
+            "  1. **自主决策要不要训练**：仅当经典方法、预训练基座（`forecast_tsfm`）或按任务因果现训"
+            "（`fit_tabular` / `fit_sequence`）仍存在跨任务结构性缺口时，才决定调用 `train_standalone_model`；"
+            "单任务前缀已足够独立拟合强模型时，优先使用按任务现训或预训练基座。\n"
+            "  2. **跨代优化训练过程**：需要改进已有制品时，先读取 `evidence/model_artifacts.md`"
+            "（查看 `metrics.json` 诊断、超参、失败/超时避坑记录和下游采纳/拒收状态）与 `evidence/trainers/` "
+            "中的往代自定义训练脚本，定向迭代特征、损失函数、正则化、早停或架构，并在调用 "
+            "`train_standalone_model` 时传入 `parent_artifact_digest` 与 `optimization_note` 记录演进谱系。\n"
+            "  3. **严格消融决定是否留作工具**：任何集成进候选模板的制品，都必须在 `variants/` 中用 "
+            "`screen_templates` 与**不含该制品的基线模板**做配对消融；若不能带来稳定净正增益，"
+            "务必果断从 `template/model_tools.json` 中移除。\n"
+            "- **分工况与性能守则**：\n"
+            "  - **TSFM 批预热契约（严禁含第 1 步的均时熔断）**：`forecast_tsfm(..., use_raw_history=True)` "
+            "在第 1 步一次性批量预热整个阶段（可耗时 10–200s，裁判 watchdog 独立延长），后续第 2..N 步直接命中内存缓存 "
+            "`<1ms`；**绝不可编写包含第 1 步在内的平均耗时熔断开关**（如 `avg > 2.5s` 置 `ok = False`），"
+            "否则在未预热的隐藏期 `model_selection` 上会触发自我熔断导致 TSFM 全程失活。\n"
+            "  - 高维多列连续序列使用 `chronos3_cov` / `chronos2_cov` 时请配合 `max_covariates=8`（探测默认 8）"
+            "精选 Top-K 因果协变量，避免 30+ 列预热超时；存在明显季节/工况漂移时优先采用滚动窗 TSFM + "
+            "近期在线残差校准，切勿在早期短前缀上冻结静态权重硬套后期。\n"
+            "  - **短轨迹/多孔面板任务（每单元 10–30 步）切勿因 TSFM 偏弱而放弃 Mode B**："
+            "TSFM 在极短轨迹上偏弱属预期物理规律，此类任务应优先调用 `probe_pretrained_model('tabpfn_v2')` 与 "
+            "`probe_pretrained_model('tabicl_v2')`（保留原生 NaN + 跨目标/时距批量推理），"
+            "或使用 `fit_tabular` + `predict_tabular_batch` 批量推理。\n"
+            "  - 跨任务/多工况独立制品用于下游预测时，务必搭配**严格因果分段块 OOF 门控**与任务本地残差融合"
+            "以防外推工况负迁移。\n"
+            "  - `tabpfn_v2` / `tabicl_v2` 适合小样本/短面板/低频或批量推理任务；对 500+ 起点流式任务切勿逐起点"
+            "单行无批调用，优先选用 `predict_tabular_batch` 或 `catboost` / `lightgbm` / `tabm` / `realmlp`。\n"
+            "- 模板中通过 `template/model_tools.json`（`schema: \"ecogym.model-tools/1\"`）与 `import ecogym_models` "
+            "调用模型工具；所有 `alias` 与制品名称必须保持领域无关以通过 `term_problems` 校验。\n"
+            "- **自定义 `.py` 独立训练脚本完整契约**"
+            "（传给 `train_standalone_model(..., trainer_or_script='train_my_model.py')`）：\n"
+            "  - 宿主在无网沙箱内以 `model-python -I -B trainer.py --data-dir <dir> --output-dir <dir> "
+            "--config <path>` 运行（同时注入 `ECOGYM_TRAIN_DATA_DIR` / `ECOGYM_TRAIN_OUTPUT_DIR` / "
+            "`ECOGYM_TRAIN_CONFIG`）；**严禁 `import ecogym`**（不在 `sys.path` 中），仅可使用标准库与 "
+            "`numpy`/`scipy`/`torch`/`lightgbm`/`xgboost`/`catboost`/`safetensors`。\n"
+            "  - `<data-dir>/manifest.json` 结构：`{\"schema\": \"ecogym.prefix-data/1\", \"tasks\": "
+            "[{\"task_id\", \"stage\", \"step\", \"columns\", \"spec\", \"rows\", \"npz\"}]}`；各 "
+            "`task_XXX.npz` 含 `time`（1D int64）与 `values`（2D float64，列与 `columns` 对齐）。\n"
+            "  - `<output-dir>` 须至少写入一个无 pickle 权重文件"
+            "（`.safetensors` / `.npz` / `.cbm` / `.ubj` / `.lgb`，禁止 `.pkl`/`.pt`/`.pth`/`.joblib`），"
+            "可同时写入多个安全辅助权重文件及可选 `metrics.json`；制品入库后可在 `predictor.py` 中用 "
+            "`ecogym_models.load_artifact_tensors(DIGEST)`"
+            "（张量键与 shape 自动记录于 `evidence/model_artifacts.md`）或 "
+            "`ecogym_models.predict_artifact(DIGEST, ...)` 调用。\n"
+            "  - 最小可运行自定义训练脚本模板（纯 NumPy 零额外依赖；在 `model-python` 下亦可用 "
+            "`safetensors.numpy.save_file` 保存 `.safetensors`）：\n"
+            "```python\n"
+            "import argparse, json\n"
+            "from pathlib import Path\n"
+            "import numpy as np\n\n"
+            "ap = argparse.ArgumentParser()\n"
+            "ap.add_argument('--data-dir', required=True)\n"
+            "ap.add_argument('--output-dir', required=True)\n"
+            "ap.add_argument('--config', required=True)\n"
+            "args = ap.parse_args()\n"
+            "manifest = json.loads((Path(args.data_dir) / 'manifest.json').read_text())\n"
+            "cfg = json.loads(Path(args.config).read_text())\n"
+            "# 遍历 manifest['tasks'] 读取 np.load(Path(args.data_dir) / t['npz'], allow_pickle=False)['values'] 训练\n"
+            "weights = {'w': np.zeros((4, 1), dtype=np.float32), 'b': np.zeros((1,), dtype=np.float32)}\n"
+            "np.savez(Path(args.output_dir) / 'weights.npz', **weights)\n"
+            "diag = {'tasks': len(manifest['tasks']), 'train_loss': 0.0, 'val_loss': 0.0}\n"
+            "(Path(args.output_dir) / 'metrics.json').write_text(json.dumps(diag))\n"
+            "```\n"
+        )
+        prompt += (
+            " 本轮已开启 Mode B 模型工具模式，请自主决定是否调用 list_model_tools / probe_pretrained_model / "
+            "train_standalone_model（迭代历史制品时先看 evidence/model_artifacts.md 与 evidence/trainers/，"
+            "集成制品前务必与无制品基线做 screen_templates 消融），并与普通 Harness 进化协同推进。"
+        )
     (work / "AGENTS.md").write_text(base, encoding="utf-8")
+    if mode_b:
+        from ..episodes.models import install_pyshim
+
+        install_pyshim(root)
     fork(incumbent, work / "incumbent")
     archived = archive_versions(view, incumbent, prior)
     if extra_archived:
@@ -5013,6 +7526,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             incumbent=incumbent, target_count=max_targets, local_evals=resolved_local_evals or None,
             season_by_task=season_map, data_atlas_md=atlas.markdown,
             diversity=diversity, task_groups=task_groups, experience_artifacts=exp_artifacts,
+            artifact_store=(model_context.artifacts if mode_b and model_context is not None else None),
         )
     if relay_note.strip():
         (work / "evidence" / "relay.md").write_text(relay_note, encoding="utf-8")
@@ -5043,17 +7557,27 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         if real_benches:
             with contextlib.suppress(OSError):
                 inc_key = smoke_cache_key(
-                    LOCAL_STAGE, template_digest(active_tpl), tuple(b.digest for b in real_benches), limits
+                    LOCAL_STAGE, template_digest(active_tpl), tuple(b.digest for b in real_benches), limits,
+                    model_tools_digest=(str(getattr(model_context, "digest", "") or "") if mode_b else ""),
                 )
                 cached_reps = session_shared_judged.get(inc_key) or {}
                 max_inc_local_sec = max(
-                    (float(rep.get("seconds") or 0.0) for rep in cached_reps.values() if isinstance(rep, Mapping)),
+                    (
+                        float(
+                            rep.get("python_seconds")
+                            if mode_b and isinstance(rep.get("python_seconds"), (int, float))
+                            else (rep.get("seconds") or 0.0)
+                        )
+                        for rep in cached_reps.values()
+                        if isinstance(rep, Mapping)
+                    ),
                     default=0.0,
                 )
     struct_directives = build_structural_directives(
         inc_struct_warnings, max_local_seconds=max_inc_local_sec, atlas=atlas,
     )
     is_seed_start = str((view.get("seed") or {}).get("digest") or "") == incumbent.digest
+    artifact_count = len(view.get("model_artifacts") or ())
     op_guide = operator_schedule_section(
         names, points=all_points, children_counts=children, pairs=pairs,
         seeded_bases=custom_seeded_bases, has_crossover_brief=bool(crossover_md),
@@ -5063,6 +7587,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         saturated_families=saturated_families, unused_ml_hints=unused_ml_hints,
         structural_directives=struct_directives,
         fast_track_active=bool(fast_track_note),
+        mode_b=mode_b,
+        mode_b_training=bool(mode_b and model_context is not None and model_context.config.model_training_enabled),
+        model_artifact_count=artifact_count,
+        stagnant_rounds=stagnant,
     )
     if sat:
         sat_lines = [
@@ -5094,8 +7622,19 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         has_attribution_ledger=bool(evidence.get("attribution")),
         has_lineage_chain=bool(evidence.get("lineage_chain")),
         has_trial_journal=bool(evidence.get("trial_journal")),
+        model_context=model_context if mode_b else None,
+        has_model_artifacts=bool(evidence.get("model_artifacts")),
+        has_model_trainers=bool(evidence.get("model_trainers")),
+        model_artifact_count=artifact_count,
+        stagnant_rounds=stagnant,
     ), encoding="utf-8")
-    events = Events(ledger_path, run_id, frozenset({"evolver_note", "expert_question", "evolver_screen"}))
+    events = Events(
+        ledger_path, run_id,
+        frozenset({
+            "evolver_note", "expert_question", "evolver_screen",
+            "evolver_model_trained", "evolver_model_train_failed",
+        }),
+    )
     known = known_versions(view, incumbent, prior)
     if extra_known:
         known.update(extra_known)
@@ -5114,7 +7653,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          deadline_fn=deadline_fn,
                          playbook_dead_ends=exp_artifacts["playbook_dead_ends"],
                          relay_stage=relay_stage_num,
-                         fast_track_active=bool(fast_track_note))
+                         fast_track_active=bool(fast_track_note),
+                         model_context=model_context if mode_b else None)
     for candidate, base_lbl in seeded_bases.items():
         tools.bases[candidate] = base_lbl
         if candidate in seeded_scopes:
@@ -5128,13 +7668,58 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                       subagent_depth=1, parallel_tool_calls=10)
     follow_up = evolver_follow_up(deadline=deadline, minutes=settings.minutes, widest=evidence.get("widest"),
                                   deadline_fn=deadline_fn)
+    ev_http_cancel = threading.Event()
+    if cancel is not None and cancel.is_set():
+        ev_http_cancel.set()
+
+    class _EvHttpCancel:
+        __slots__ = ("_local", "_outer")
+
+        def __init__(self, local: threading.Event, outer: threading.Event | None) -> None:
+            self._local = local
+            self._outer = outer
+
+        def is_set(self) -> bool:
+            return self._local.is_set() or (self._outer is not None and self._outer.is_set())
+
+    ev_agent_model_ctx: ModelToolsContext | None = None
+    if mode_b and model_context is not None:
+        ev_agent_model_ctx = ModelToolsContext(
+            config=model_context.config,
+            allowed_models=model_context.allowed_models,
+            broker=model_context.broker,
+            cache=model_context.cache,
+            artifacts=model_context.artifacts,
+            run_id=model_context.run_id or run_id,
+            generation=model_context.generation,
+            train_budget_remaining=model_context.train_budget_remaining,
+            tool_call_seconds=model_context.tool_call_seconds,
+            warmup_call_seconds=getattr(model_context, "warmup_call_seconds", None),
+            allowed_train_tasks=getattr(model_context, "allowed_train_tasks", ()),
+            forbidden_tasks=getattr(model_context, "forbidden_tasks", ()),
+        )
+        if ev_agent_model_ctx.broker is None or callable(
+            getattr(ev_agent_model_ctx.broker, "register_http_session", None)
+        ):
+            ev_agent_model_ctx.ensure_broker(
+                start_http=True, cancel=_EvHttpCancel(ev_http_cancel, cancel)
+            )
+
+    def _close_evolver_session() -> None:
+        ev_http_cancel.set()
+        if ev_agent_model_ctx is not None:
+            with contextlib.suppress(Exception):
+                ev_agent_model_ctx.release_http_session()
+        tools.close()
+
     session = None
     try:
         if discovery is not None:
             discovery["builder_started_at"] = time.time()
+        agent_extra: dict[str, Any] = {"model_context": ev_agent_model_ctx} if ev_agent_model_ctx is not None else {}
         session = run_agent(root=root, prompt=prompt, agent=agent, tools=tools.catalog(), gateway=gateway,
                             deadline=deadline, trajectory=trajectory, runtime=runtime, cancel=cancel,
-                            follow_up=follow_up, on_close=tools.close)
+                            follow_up=follow_up, on_close=_close_evolver_session, **agent_extra)
         candidates = tools.collect()
     except Cancelled as error:
         if discovery_session is not None:
@@ -5150,6 +7735,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             include_discovery(error.session, discovery_session)
         raise
     finally:
+        ev_http_cancel.set()
+        if ev_agent_model_ctx is not None:
+            with contextlib.suppress(Exception):
+                ev_agent_model_ctx.release_http_session()
         shutil.rmtree(root, ignore_errors=True)
     # the builder's own searches, counted before the discovery session's activity is merged into the round's record
     # (the merged count read as the builder searching while its search was off)

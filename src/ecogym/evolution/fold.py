@@ -42,6 +42,8 @@ EVENT_KINDS = frozenset({
     "evolver_finished",
     "evolver_note",
     "evolver_screen",  # compact screen_templates local trial batch recorded for cross-generation trial journal
+    "evolver_model_trained",  # Mode B standalone model artifact trained strictly on calibration_fit_prefix
+    "evolver_model_train_failed",  # Mode B standalone model training failure / timeout memory for future generations
     "expert_question",
     "candidate_proposed",
     "candidate_rejected",
@@ -92,6 +94,8 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
         "rounds": [],
         "notes": [],
         "screens": [],
+        "model_artifacts": [],
+        "model_train_failures": [],
         "playbook_deltas": [],
         "questions": [],
         "incumbent": start.body["seed"]["digest"],
@@ -196,7 +200,9 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                 pending = None
                 continue
             current = {"generation": body["generation"], "incumbent": body["incumbent"], "started_at": event.at,
-                       "evolver": None, "notes": [], "screens": [], "candidates": {}, "episodes": [], "adopted": None,
+                       "evolver": None, "notes": [], "screens": [], "model_artifacts": [],
+                       "model_train_failures": [],
+                       "candidates": {}, "episodes": [], "adopted": None,
                        "finished": False, "guidance": body.get("guidance"),
                        "expert_until": body.get("expert_until"), "relay_stages": []}
             pending = None
@@ -210,6 +216,16 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             view["screens"].append(entry)
             if current is not None:
                 current["screens"].append(entry)
+        elif event.kind == "evolver_model_trained":
+            entry = {"at": event.at, **body}
+            view["model_artifacts"].append(entry)
+            if current is not None:
+                current.setdefault("model_artifacts", []).append(entry)
+        elif event.kind == "evolver_model_train_failed":
+            entry = {"at": event.at, **body}
+            view["model_train_failures"].append(entry)
+            if current is not None:
+                current.setdefault("model_train_failures", []).append(entry)
         elif event.kind == "expert_question":
             view["questions"].append({"id": f"{event.run_id}#{event.seq}", "at": event.at, **body})
         elif current is None:

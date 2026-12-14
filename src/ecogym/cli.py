@@ -7,7 +7,7 @@ DeepSeek Harness plugin (the user interface):
 
 Agent harnesses (inner and outer loop):
 
-    ecogym setup                                agent runtime (Python with the scientific stack)
+    ecogym setup [--with-models]                agent runtime (and optional model-tool runtime)
     ecogym suites                               task suites: training and holdout tasks
     ecogym models                               model routes: DeepSeek and the providers in DSH's settings
     ecogym episode run TASK [--harness H]       one sandboxed agent episode, judged on the hidden stage
@@ -18,6 +18,7 @@ Agent harnesses (inner and outer loop):
     ecogym evolve verify EVO --holdout          one-time check on the holdout tasks
     ecogym evolve verify EVO --sealed validation   one-time check on a sealed period
     ecogym harness show H | diff A B            inspect harness versions
+    ecogym harness bundle H -o FILE | import FILE  export/import a harness with its model artifacts
     ecogym export --out DIR                     SFT threads, preference pairs, notes, episode index
     ecogym expert list | answer Q TEXT | note SCOPE TEXT   expert participation
 
@@ -338,8 +339,10 @@ def cmd_setup(args: argparse.Namespace) -> int:
 
     python = runtime_python()
     venv = python.parent.parent
+    rebuilt = False
     if python.exists() and not args.force:
-        print(f"agent runtime already at {venv} (use --force to rebuild)")
+        if not args.json:
+            print(f"agent runtime already at {venv} (use --force to rebuild)")
     else:
         uv = shutil.which("uv")
         if uv:
@@ -349,9 +352,39 @@ def cmd_setup(args: argparse.Namespace) -> int:
         else:
             subprocess.run([sys.executable, "-m", "venv", *(["--clear"] if args.force else []), str(venv)], check=True)
             subprocess.run([str(python), "-m", "pip", "install", "-q", *RUNTIME_PACKAGES], check=True)
-        print(f"agent runtime ready at {venv}")
+        rebuilt = True
+        if not args.json:
+            print(f"agent runtime ready at {venv}")
     dsh = shutil.which("dsh")
-    print(f"dsh: {dsh or 'not found (install DeepSeek Harness, or set ECOGYM_DSH_BIN)'}")
+    if not args.json:
+        print(f"dsh: {dsh or 'not found (install DeepSeek Harness, or set ECOGYM_DSH_BIN)'}")
+    model_result: dict[str, Any] | None = None
+    if getattr(args, "with_models", False) or getattr(args, "prefetch_weights", False):
+        from .episodes.models import setup_model_runtime
+
+        model_result = setup_model_runtime(
+            profile=args.profile,
+            prefetch_weights=bool(args.prefetch_weights),
+            force=bool(args.force),
+        )
+        if not args.json:
+            print(f"model runtime ready at {model_result['venv']} (profile {model_result['profile']})")
+            if model_result.get("optional_installed"):
+                print(f"  optional packages installed: {', '.join(model_result['optional_installed'])}")
+            for pkg, err in (model_result.get("optional_errors") or {}).items():
+                print(f"  optional package skipped ({pkg}): {err}", file=sys.stderr)
+            if model_result.get("prefetched"):
+                print(f"  prefetched weights: {', '.join(model_result['prefetched'])}")
+            for repo, err in (model_result.get("prefetch_errors") or {}).items():
+                print(f"  prefetch warning ({repo}): {err}", file=sys.stderr)
+    if args.json:
+        _print_json({
+            "agent_runtime": str(venv),
+            "agent_python": str(python),
+            "rebuilt": rebuilt,
+            "dsh": dsh,
+            **({"model_runtime": model_result} if model_result is not None else {}),
+        })
     return 0
 
 
@@ -548,13 +581,74 @@ def _add_timeout_args(parser: argparse.ArgumentParser) -> None:
                              f"(0 disables, default {to.stall_compensation_seconds:g})")
 
 
+def _add_model_tool_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--model-tools",
+        action="store_true",
+        default=False,
+        help="enable open-source predictive model tools and standalone model training (default off)",
+    )
+    parser.add_argument(
+        "--no-pretrained-models",
+        dest="model_pretrained_enabled",
+        action="store_false",
+        default=True,
+        help="disable open-source pretrained foundation models when --model-tools is enabled",
+    )
+    parser.add_argument(
+        "--no-model-training",
+        dest="model_training_enabled",
+        action="store_false",
+        default=True,
+        help="disable causal on-the-fly and standalone model training when --model-tools is enabled",
+    )
+    parser.add_argument(
+        "--enabled-models",
+        default="",
+        help="comma-separated whitelist of enabled model/trainer IDs when --model-tools is enabled",
+    )
+    parser.add_argument(
+        "--model-device",
+        choices=("auto", "cuda", "mps", "cpu"),
+        default="auto",
+        help="compute device for predictive model tools (default auto)",
+    )
+    parser.add_argument(
+        "--model-train-seconds",
+        type=float,
+        default=300.0,
+        help="per-run standalone model training wall-time limit in seconds (default 300)",
+    )
+    parser.add_argument(
+        "--model-max-trains-per-gen",
+        type=int,
+        default=3,
+        help="maximum standalone model training runs per generation (default 3)",
+    )
+
+
+def _model_tool_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    from .episodes.models import parse_id_tuple
+
+    return {
+        "model_tools_enabled": bool(getattr(args, "model_tools", False)),
+        "model_pretrained_enabled": bool(getattr(args, "model_pretrained_enabled", True)),
+        "model_training_enabled": bool(getattr(args, "model_training_enabled", True)),
+        "enabled_models": parse_id_tuple(getattr(args, "enabled_models", "")),
+        "model_device": str(getattr(args, "model_device", "auto")),
+        "model_train_seconds": float(getattr(args, "model_train_seconds", 300.0)),
+        "model_max_trains_per_gen": int(getattr(args, "model_max_trains_per_gen", 3)),
+    }
+
+
 def cmd_episode_run(args: argparse.Namespace) -> int:
     from .episodes.runner import EpisodeConfig, run_episode
 
     config = EpisodeConfig(task=args.task, harness=args.harness, minutes=args.minutes, tokens=args.tokens,
-                           model=args.model, label=args.label, keep=args.keep,
+                           model=args.model, reasoning_effort=getattr(args, "reasoning_effort", None),
+                           label=args.label, keep=args.keep,
                            limits=_limits_from_args(args), timeouts=_timeouts_from_args(args),
-                           local_selection=args.local_selection)
+                           local_selection=args.local_selection, **_model_tool_kwargs(args))
     print(f"episode on {args.task} with harness {args.harness}, {args.minutes:g} min; this runs the agent end to end")
     result = run_episode(config, args.ledger)
     if args.json:
@@ -735,6 +829,16 @@ def _progress(kind: str, body: dict[str, Any]) -> None:
     elif kind == "outage_ended":
         print(f"{stamp}   {body['model']} {'answers again' if body.get('recovered') else 'still gives no reply'} "
               f"after {body.get('seconds', 0) / 60:.0f} min", flush=True)
+    elif kind == "evolver_model_trained":
+        name = body.get("name") or body.get("alias") or "artifact"
+        trainer = body.get("trainer") or ""
+        digest = str(body.get("digest") or body.get("artifact_digest") or "")[:12]
+        print(f"{stamp}   trained model artifact {name} ({trainer}) {digest}", flush=True)
+    elif kind == "evolver_model_train_failed":
+        name = body.get("name") or "artifact"
+        trainer = body.get("trainer") or ""
+        err = " ".join(str(body.get("error") or "").split())[:140]
+        print(f"{stamp}   model train failed {name} ({trainer}): {err}", flush=True)
 
 
 def cmd_evolve_run(args: argparse.Namespace) -> int:
@@ -743,7 +847,7 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
     run_id = None
     resume_concurrency: int | None = None
     if args.resume:
-        from .evolution.loop import RunBusy, claim_resume
+        from .evolution.loop import RunBusy, _preflight_model_tools, claim_resume
         from .kernel.ledger import LedgerConflict
 
         with Ledger(args.ledger) as ledger:
@@ -761,7 +865,9 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
         repeats = args.repeats if args.repeats is not None else suite_spec(args.suite).repeats
         config = EvolveConfig(suite=args.suite, harness=args.harness, generations=args.generations,
                               candidates=args.candidates, repeats=repeats, minutes=args.minutes,
-                              tokens=args.tokens, model=args.model, evolver_minutes=args.evolver_minutes,
+                              tokens=args.tokens, model=args.model,
+                              episode_reasoning_effort=getattr(args, "episode_reasoning_effort", None),
+                              evolver_minutes=args.evolver_minutes,
                               evolver_tokens=args.evolver_tokens, evolver_model=args.evolver_model,
                               evolver_models=getattr(args, "evolver_models", ""),
                               concurrency=3 if args.concurrency is None else args.concurrency, retries=args.retries,
@@ -778,10 +884,12 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
                               use_prior_runs=args.use_prior_runs,
                               relay_stages=args.relay_stages,
                               relay_batch=args.relay_batch,
-                              relay_candidates=args.relay_candidates)
+                              relay_candidates=args.relay_candidates,
+                              **_model_tool_kwargs(args))
     evolution = Evolution(config, args.ledger, on_event=None if args.json else _progress)
     if run_id is not None:
         try:  # claim only after checking the environment that will resume it
+            _preflight_model_tools(config)
             claim_resume(args.ledger, run_id, by="cli", force=args.force, concurrency=resume_concurrency)
         except (ValueError, RunBusy, LedgerConflict) as error:
             raise SystemExit(f"{error}" + ("; pass --force if it is not" if isinstance(error, RunBusy)
@@ -1065,6 +1173,30 @@ def cmd_harness_diff(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_harness_bundle(args: argparse.Namespace) -> int:
+    from .episodes.models import bundle_harness_with_artifacts
+
+    result = bundle_harness_with_artifacts(args.harness, args.out)
+    if args.json:
+        _print_json(result)
+        return 0
+    print(f"bundled {result['harness_name']} {result['harness_digest'][:12]} "
+          f"({len(result['artifacts'])} artifact(s)) -> {result['output']}")
+    return 0
+
+
+def cmd_harness_import(args: argparse.Namespace) -> int:
+    from .episodes.models import import_harness_bundle
+
+    result = import_harness_bundle(args.archive)
+    if args.json:
+        _print_json(result)
+        return 0
+    print(f"imported {result['harness_name']} {result['harness_digest'][:12]} "
+          f"({len(result['artifacts_imported'])} artifact(s))")
+    return 0
+
+
 def cmd_export(args: argparse.Namespace) -> int:
     from .episodes.export import export
 
@@ -1165,6 +1297,8 @@ def _add_dsh_commands(commands) -> None:
 
 
 def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]) -> None:
+    from .harness import EFFORTS
+
     evolve = commands.add_parser("evolve", help="evolve an agent harness on a suite's training tasks")
     evolves = evolve.add_subparsers(dest="evolve_command", required=True)
     start = _add_subcommand(evolves, "run", cmd_evolve_run, "start (or --resume) an evolution run", ledger=True)
@@ -1183,6 +1317,8 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
     start.add_argument("--tokens", type=int, default=5_000_000, help="cost-weighted token budget of one episode")
     start.add_argument("--model", default=None,
                        help="pin the inner agents' model, <provider>/<model> (default: each harness's own)")
+    start.add_argument("--episode-reasoning-effort", choices=EFFORTS, default=None,
+                       help="override inner-loop episode reasoning_effort (off/low/high/max; default: harness's own)")
     start.add_argument("--evolver-minutes", type=float, default=60.0)
     start.add_argument("--evolver-tokens", type=int, default=6_000_000)
     start.add_argument("--evolver-model", default="deepseek-v4-pro", help="the evolver's model, <provider>/<model>")
@@ -1227,6 +1363,7 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
                             "beam_width > 1 so Stage 2+ keeps all beam branches active)")
     start.add_argument("--force", action="store_true", help="--resume even though the ledger says it is running")
     start.add_argument("--label", default="")
+    _add_model_tool_args(start)
     _add_timeout_args(start)
     _add_subcommand(evolves, "list", cmd_evolve_list, "evolution runs in the ledger", ledger=True)
     _add_subcommand(evolves, "show", cmd_evolve_show, "rounds, candidates and decisions of a run",
@@ -1308,10 +1445,18 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--exit-with-stdin", action="store_true", help="shut down when stdin reaches end of file")
     serve.add_argument("--no-auto-resume", action="store_true",
                        help="never resume runs by itself")
-    command("setup", cmd_setup, "create the agent runtime (Python with the scientific stack)").add_argument(
-        "--force", action="store_true", help="rebuild it")
+    setup = command("setup", cmd_setup, "create the agent runtime (Python with the scientific stack)")
+    setup.add_argument("--force", action="store_true", help="rebuild it")
+    setup.add_argument("--with-models", action="store_true",
+                       help="also create/update the isolated model-python runtime for predictive model tools")
+    setup.add_argument("--profile", choices=("core", "gbdt", "tsfm", "tabfm", "all"), default="core",
+                       help="model-python dependency profile when --with-models is set (default core)")
+    setup.add_argument("--prefetch-weights", action="store_true",
+                       help="pre-download selected open-source model checkpoints into the HuggingFace cache")
 
     _add_dsh_commands(commands)
+
+    from .harness import EFFORTS
 
     episode = commands.add_parser("episode", help="agent episodes: a DSH agent solves a task, the judge scores it")
     episodes = episode.add_subparsers(dest="episode_command", required=True)
@@ -1323,9 +1468,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="token budget (cost-weighted: cached prompt tokens count a tenth)")
     run_ep.add_argument("--model", default=None,
                         help="override the harness model: <provider>/<model> or a DeepSeek model id")
+    run_ep.add_argument("--reasoning-effort", choices=EFFORTS, default=None,
+                        help="override episode reasoning_effort (off/low/high/max; default: harness's own)")
     run_ep.add_argument("--label", default="")
     run_ep.add_argument("--local-selection", choices=LOCAL_SELECTION_POLICIES, default=DEFAULT_LOCAL_SELECTION)
     run_ep.add_argument("--keep", action="store_true", help="keep the scratch workspace after the episode")
+    _add_model_tool_args(run_ep)
     _add_timeout_args(run_ep)
     _add_subcommand(episodes, "list", cmd_episode_list, "episodes in the ledger", ledger=True)
     _add_subcommand(episodes, "show", cmd_episode_show, "an episode's events", ledger=True).add_argument("episode")
@@ -1341,6 +1489,13 @@ def build_parser() -> argparse.ArgumentParser:
     compare = _add_subcommand(harnesses, "diff", cmd_harness_diff, "unified diff between two harness versions")
     compare.add_argument("before")
     compare.add_argument("after")
+    bundle = _add_subcommand(harnesses, "bundle", cmd_harness_bundle,
+                             "bundle a harness version with its referenced model artifacts into a portable tar.gz")
+    bundle.add_argument("harness", help="seed, a directory or a stored digest prefix")
+    bundle.add_argument("-o", "--out", required=True, type=Path, help="output archive path (.tar.gz)")
+    imp = _add_subcommand(harnesses, "import", cmd_harness_import,
+                          "import a bundled harness archive and its verified model artifacts")
+    imp.add_argument("archive", type=Path, help="bundle archive path (.tar.gz)")
 
     export = command("export", cmd_export, "training data: SFT threads, preference pairs, notes", ledger=True)
     export.add_argument("--out", required=True, help="output directory")

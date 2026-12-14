@@ -26,13 +26,17 @@ never read.
 
 from __future__ import annotations
 
+import ast
 import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
+from ..episodes.models import ALL_MODEL_TOOLS
 from ..kernel.canonical import finite_float
+from .pareto import collect_live_ast_modules, resolve_live_ecogym_model_calls
 from .playbook import (
     ALL_VERDICTS,
     DIMENSION_LABELS,
@@ -237,6 +241,41 @@ MECHANISM_TAXONOMY: tuple[tuple[str, str, str, re.Pattern[str]], ...] = (
         "residual_dynamics",
         re.compile(
             r"(?<![A-Za-z0-9])(zero_cell|disable_cell|cell_gate|mute_cell)|逐格置零|屏蔽弱格",
+            re.I,
+        ),
+    ),
+    (
+        "pretrained_model_tool",
+        "开源预训练预测模型工具（TSFM/TabFM）",
+        "nonlinear_model",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(forecast_tsfm|chronos2_univar|chronos2_cov|chronos3_univar|"
+            r"chronos3_cov|timesfm25|tirex2|tabicl_v2|tabpfn_v2|tabpfn_25|tsfm_foundation|tabfm_foundation|"
+            r"probe_pretrained_model|pretrained_model_tool)(?![A-Za-z0-9_])"
+            r"|预训练预测模型|开源时序基座|开源表格基座|时序基座工具|表格基座工具",
+            re.I,
+        ),
+    ),
+    (
+        "causal_model_training",
+        "按任务因果现训模型工具（GBDT/深度表格/深度时序/SciML）",
+        "nonlinear_model",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(fit_tabular|predict_tabular|fit_sequence|predict_sequence|"
+            r"patchtst_revin|dlinear_revin|itransformer_revin|timexer_revin|mirnn_masked|"
+            r"nsm_ude_pulse|chronos_lora|tabm|realmlp|causal_model_training)(?![A-Za-z0-9_])"
+            r"|因果现训|按任务现训|序列训练器|表格训练器",
+            re.I,
+        ),
+    ),
+    (
+        "standalone_model_artifact",
+        "独立训练模型制品工具（predict_artifact/load_artifact_tensors）",
+        "nonlinear_model",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(predict_artifact|load_artifact_tensors|train_standalone_model|"
+            r"standalone_artifact|standalone_model_artifact)(?![A-Za-z0-9_])"
+            r"|独立训练模型|模型制品工具|独立模型制品",
             re.I,
         ),
     ),
@@ -630,7 +669,9 @@ def extract_diff_symbols(changes: Sequence[Mapping[str, Any]]) -> tuple[list[str
         path = str(ch.get("path") or "")
         if not path or path == "harness.toml":
             continue
-        if path.startswith("template/ecotk/"):
+        if path == "template/model_tools.json":
+            _add_scope("template_model_tools")
+        elif path.startswith("template/ecotk/"):
             _add_scope("template_ecotk")
         elif path.startswith("template/"):
             _add_scope("template_code")
@@ -646,6 +687,13 @@ def extract_diff_symbols(changes: Sequence[Mapping[str, Any]]) -> tuple[list[str
             _add_scope(path.split("/", 1)[0])
 
         patch = str(ch.get("patch") or "")
+        if path == "template/model_tools.json" and patch:
+            for line in patch.splitlines():
+                if line.startswith("+++") or not line.startswith("+"):
+                    continue
+                for m_tok in re.finditer(r'"(?:model_id|trainer|alias)"\s*:\s*"([A-Za-z0-9_.-]{2,48})"', line):
+                    _add_sym(m_tok.group(1))
+            continue
         if not path.endswith(".py") or not patch:
             continue
         for line in patch.splitlines():
@@ -712,6 +760,311 @@ def _strip_unchanged_clauses(text: str) -> str:
     return _UNCHANGED_CLAUSE_RE.sub("", text or "")
 
 
+_PRETRAINED_TOOL_IDS = frozenset({
+    "chronos2_univar", "chronos2_cov", "chronos3_univar", "chronos3_cov",
+    "timesfm25", "tirex2", "tabicl_v2", "tabpfn_v2", "tabpfn_25",
+})
+_TRAINER_TOOL_IDS = frozenset({
+    "lightgbm", "xgboost", "catboost", "tabm", "realmlp",
+    "patchtst_revin", "dlinear_revin", "itransformer_revin", "timexer_revin",
+    "mirnn_masked", "nsm_ude_pulse", "chronos_lora", "builtin_ridge_mlp",
+})
+_MODE_B_MECH_TAGS = frozenset({
+    "pretrained_model_tool",
+    "causal_model_training",
+    "standalone_model_artifact",
+})
+_DOCSTRING_OPEN_RE = re.compile(r'^[rRuUfFbB]{0,2}("""|\'\'\')')
+_DEAD_TSFM_CFG_RE = re.compile(
+    r"""(?:["']tsfm_model["']\s*:\s*|TSFM_MODEL\s*=\s*|USE_TSFM\s*=\s*|["']use_tsfm["']\s*:\s*)(?:None|False|""|'')\b"""
+)
+_PRETRAINED_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(chronos2_univar|chronos2_cov|chronos3_univar|chronos3_cov|"
+    r"timesfm25|tirex2|tabicl_v2|tabpfn_v2|tabpfn_25)(?![A-Za-z0-9_])",
+    re.I,
+)
+
+
+def _strip_python_comments_and_docstrings(lines: Sequence[str]) -> list[str]:
+    """Strip Python ``# ...`` comments and standalone triple-quoted docstrings from code or diff lines."""
+
+    cleaned: list[str] = []
+    in_docstring: str | None = None
+    in_multiline_str: str | None = None
+    for raw_line in lines:
+        line = str(raw_line or "")
+        stripped = line.lstrip()
+        if in_docstring is not None:
+            end_pos = line.find(in_docstring)
+            if end_pos != -1:
+                in_docstring = None
+            continue
+        if in_multiline_str is None:
+            if not stripped or stripped.startswith("#"):
+                continue
+            m_doc = _DOCSTRING_OPEN_RE.match(stripped)
+            if m_doc:
+                quote = m_doc.group(1)
+                rest = stripped[m_doc.end():]
+                if quote not in rest:
+                    in_docstring = quote
+                continue
+        out_chars: list[str] = []
+        i = 0
+        n = len(line)
+        in_quote: str | None = in_multiline_str
+        while i < n:
+            ch = line[i]
+            if in_quote is not None:
+                if ch == "\\" and i + 1 < n:
+                    out_chars.append(line[i : i + 2])
+                    i += 2
+                    continue
+                if len(in_quote) == 3 and line[i : i + 3] == in_quote:
+                    out_chars.append(in_quote)
+                    in_quote = None
+                    i += 3
+                    continue
+                if len(in_quote) == 1 and ch == in_quote:
+                    out_chars.append(ch)
+                    in_quote = None
+                    i += 1
+                    continue
+                out_chars.append(ch)
+                i += 1
+                continue
+            if ch == "#":
+                break
+            if line[i : i + 3] in ('"""', "'''"):
+                q3 = line[i : i + 3]
+                out_chars.append(q3)
+                in_quote = q3
+                i += 3
+                continue
+            if ch in ('"', "'"):
+                out_chars.append(ch)
+                in_quote = ch
+                i += 1
+                continue
+            out_chars.append(ch)
+            i += 1
+        in_multiline_str = in_quote if (in_quote is not None and len(in_quote) == 3) else None
+        text = "".join(out_chars).strip()
+        if text:
+            cleaned.append(text)
+    return cleaned
+
+
+def _has_zero_model_tool_telemetry(runtime_reports: Mapping[str, Any] | None) -> bool:
+    """True when executed judge telemetry explicitly records zero Mode B tool usage."""
+
+    if not isinstance(runtime_reports, Mapping) or not runtime_reports:
+        return False
+    tel_keys = ("model_tool_seconds", "model_cache_hits", "model_cache_misses")
+    if "status" in runtime_reports and isinstance(runtime_reports.get("status"), str):
+        items: list[Mapping[str, Any]] = [runtime_reports]
+        if not any(k in runtime_reports for k in tel_keys) and isinstance(runtime_reports.get("tasks"), Mapping):
+            task_items = [v for v in runtime_reports["tasks"].values() if isinstance(v, Mapping)]
+            if any(any(k in rep for k in tel_keys) for rep in task_items):
+                items = task_items
+    elif isinstance(runtime_reports.get("tasks"), Mapping):
+        items = [v for v in runtime_reports["tasks"].values() if isinstance(v, Mapping)]
+        if not any(any(k in rep for k in tel_keys) for rep in items):
+            items = [runtime_reports]
+    else:
+        items = [v for v in runtime_reports.values() if isinstance(v, Mapping)]
+    ok_with_tel = [
+        rep
+        for rep in items
+        if rep.get("status") == "ok" and any(k in rep for k in tel_keys)
+    ]
+    if not ok_with_tel:
+        return False
+    tot_sec = sum(finite_float(rep.get("model_tool_seconds")) or 0.0 for rep in ok_with_tel)
+    tot_hits = sum(int(rep.get("model_cache_hits") or 0) for rep in ok_with_tel)
+    tot_misses = sum(int(rep.get("model_cache_misses") or 0) for rep in ok_with_tel)
+    return tot_sec <= 0.0 and tot_hits == 0 and tot_misses == 0
+
+
+def _active_ast_lines_and_mode_b_tags(
+    parsed_sources: Sequence[tuple[str, ast.Module]],
+) -> tuple[list[str], set[str]]:
+    """Extract live-branch code lines (comments/docstrings stripped) and active Mode B mechanism tags."""
+
+    trees = [tree for _src, tree in parsed_sources]
+    sources = [src for src, _tree in parsed_sources]
+    live_modules = collect_live_ast_modules(trees)
+    active_lines: list[str] = []
+    mode_b_tags: set[str] = set()
+    all_em_fns = {
+        "forecast_tsfm", "fit_tabular", "predict_tabular", "predict_tabular_batch",
+        "fit_sequence", "predict_sequence", "predict_artifact", "load_artifact_tensors", "list_available",
+    }
+    simple_stmt_types = (
+        ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Expr, ast.Return,
+        ast.Import, ast.ImportFrom, ast.Raise, ast.Assert, ast.Delete,
+    )
+
+    for idx, (_tree, const_env, live_nodes) in enumerate(live_modules):
+        src_lines = sources[idx].splitlines()
+        docstring_expr_ids: set[int] = set()
+        for node in live_nodes:
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                body = getattr(node, "body", None) or ()
+                if (
+                    body
+                    and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)
+                ):
+                    docstring_expr_ids.add(id(body[0]))
+
+        em_aliases: set[str] = {"ecogym_models"}
+        em_direct_fns: dict[str, str] = {}
+        str_name_vals: dict[str, set[str]] = {}
+        str_attr_vals: dict[str, set[str]] = {}
+        live_line_nos: set[int] = set()
+
+        for node in live_nodes:
+            if id(node) in docstring_expr_ids:
+                continue
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    if top == "ecogym_models":
+                        em_aliases.add(alias.asname or top)
+            elif isinstance(node, ast.ImportFrom):
+                mod_top = node.module.split(".")[0] if node.module else ""
+                if mod_top == "ecogym_models":
+                    for alias in node.names:
+                        if alias.name == "*":
+                            for fn in all_em_fns:
+                                em_direct_fns[fn] = fn
+                        else:
+                            em_direct_fns[alias.asname or alias.name] = alias.name
+            elif isinstance(node, ast.Assign):
+                if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    txt = node.value.value.strip()
+                    if txt:
+                        for tgt in node.targets:
+                            if isinstance(tgt, ast.Name):
+                                str_name_vals.setdefault(tgt.id, set()).add(txt)
+                            elif isinstance(tgt, ast.Attribute):
+                                str_attr_vals.setdefault(tgt.attr, set()).add(txt)
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                txt = node.value.value.strip()
+                if txt:
+                    if isinstance(node.target, ast.Name):
+                        str_name_vals.setdefault(node.target.id, set()).add(txt)
+                    elif isinstance(node.target, ast.Attribute):
+                        str_attr_vals.setdefault(node.target.attr, set()).add(txt)
+
+            if isinstance(node, simple_stmt_types):
+                start_ln = getattr(node, "lineno", None)
+                end_ln = getattr(node, "end_lineno", start_ln)
+                if isinstance(start_ln, int) and isinstance(end_ln, int):
+                    for ln in range(start_ln, end_ln + 1):
+                        live_line_nos.add(ln)
+            elif isinstance(node, (ast.Call, ast.Name, ast.Attribute, ast.Compare, ast.BoolOp)):
+                ln = getattr(node, "lineno", None)
+                if isinstance(ln, int):
+                    live_line_nos.add(ln)
+
+        selected_raw = [
+            src_lines[ln - 1]
+            for ln in sorted(live_line_nos)
+            if 1 <= ln <= len(src_lines)
+        ]
+        active_lines.extend(_strip_python_comments_and_docstrings(selected_raw))
+
+        _had_em, active_em_calls = resolve_live_ecogym_model_calls(
+            live_nodes,
+            const_env,
+            em_aliases=em_aliases,
+            em_direct_fns=em_direct_fns,
+            str_name_vals=str_name_vals,
+            str_attr_vals=str_attr_vals,
+        )
+        for fn_name, raw_ids in active_em_calls:
+            if fn_name in ("predict_artifact", "load_artifact_tensors"):
+                mode_b_tags.add("standalone_model_artifact")
+            elif fn_name == "forecast_tsfm":
+                mode_b_tags.add("pretrained_model_tool")
+            elif fn_name in ("fit_sequence", "predict_sequence"):
+                mode_b_tags.add("causal_model_training")
+            elif fn_name == "fit_tabular":
+                matched_pre = False
+                matched_tr = False
+                for rid in (v.lower() for v in raw_ids):
+                    spec = ALL_MODEL_TOOLS.get(rid)
+                    if (spec is not None and spec.category == "pretrained") or rid in _PRETRAINED_TOOL_IDS:
+                        matched_pre = True
+                    else:
+                        matched_tr = True
+                if matched_pre:
+                    mode_b_tags.add("pretrained_model_tool")
+                if matched_tr or not matched_pre:
+                    mode_b_tags.add("causal_model_training")
+    return active_lines, mode_b_tags
+
+
+def _extract_model_tools_tags(
+    changes: Sequence[Mapping[str, Any]],
+    *,
+    blob: str = "",
+    model_artifacts: Sequence[Mapping[str, Any]] = (),
+) -> list[str]:
+    """Detect Mode B model-tool mechanisms from ``template/model_tools.json`` diffs and trained artifact digests."""
+
+    tags: list[str] = []
+    for ch in changes or ():
+        if not isinstance(ch, Mapping) or str(ch.get("path") or "") != "template/model_tools.json":
+            continue
+        patch = str(ch.get("patch") or "")
+        added_lines = [
+            line[1:].strip()
+            for line in patch.splitlines()
+            if line.startswith("+") and not line.startswith("+++") and line[1:].strip()
+        ]
+        if not added_lines:
+            continue
+        section = ""
+        for raw_line in added_lines:
+            if '"pretrained"' in raw_line:
+                section = "pretrained"
+            elif '"trainers"' in raw_line:
+                section = "trainers"
+            elif '"artifacts"' in raw_line:
+                section = "artifacts"
+            m_mid = re.search(r'"model_id"\s*:\s*"([^"]+)"', raw_line)
+            if m_mid:
+                mid = m_mid.group(1).strip().lower()
+                if mid in _PRETRAINED_TOOL_IDS or section == "pretrained":
+                    if "pretrained_model_tool" not in tags:
+                        tags.append("pretrained_model_tool")
+                elif (mid in _TRAINER_TOOL_IDS or section == "trainers") and "causal_model_training" not in tags:
+                    tags.append("causal_model_training")
+            if (
+                re.search(r'"digest"\s*:\s*"[0-9a-f]{8,}"', raw_line, re.I)
+                or (section == "artifacts" and '"alias"' in raw_line)
+            ) and "standalone_model_artifact" not in tags:
+                tags.append("standalone_model_artifact")
+
+    if blob and model_artifacts and "standalone_model_artifact" not in tags:
+        for art in model_artifacts:
+            if not isinstance(art, Mapping):
+                continue
+            dig = str(art.get("artifact_digest") or art.get("digest") or "").strip()
+            if dig and (dig in blob or dig[:12] in blob):
+                tags.append("standalone_model_artifact")
+                break
+    return tags
+
+
 def extract_change_profile(
     changes: Sequence[Mapping[str, Any]] = (),
     *,
@@ -720,6 +1073,9 @@ def extract_change_profile(
     hypothesis: HypothesisSpec | Mapping[str, Any] | None = None,
     added_lines: Iterable[str] | None = None,
     screened_variants: Iterable[str] | None = None,
+    model_artifacts: Sequence[Mapping[str, Any]] = (),
+    template_dir: Path | None = None,
+    runtime_reports: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Classify a candidate or screened variant into canonical mechanism tags, symbols, and 7 dimensions."""
 
@@ -758,34 +1114,111 @@ def extract_change_profile(
 
     # Only scan template/ diff lines (or explicit added_lines) for code mechanisms so instructions/lessons prose
     # discussing modeling ideas never falsely tags a prose-only candidate with template mechanisms.
+    # Strip Python comments & docstrings and prune statically false branches on parseable Python files so
+    # dead CONFIG branches or comment examples (e.g. `# e.g. "chronos3_cov"`) never mislabel mechanisms.
     code_parts: list[str] = []
+    parsed_py_sources: list[tuple[str, ast.Module]] = []
+    has_unparsed_py_hunk = False
+
+    if template_dir is not None and template_dir.is_dir():
+        scan_dir = (template_dir / "template") if (template_dir / "template").is_dir() else template_dir
+        for py_path in sorted(
+            p for p in scan_dir.rglob("*.py")
+            if p.is_file() and not p.is_symlink() and "ecotk" not in p.relative_to(scan_dir).parts
+        ):
+            try:
+                src_txt = py_path.read_text(encoding="utf-8", errors="replace")[:300_000]
+                parsed_py_sources.append((src_txt, ast.parse(src_txt, filename=py_path.name)))
+            except (OSError, SyntaxError):
+                continue
+
     if added_lines is not None:
+        raw_py_added: list[str] = []
         for line in added_lines:
             prefix, sep, rest = line.partition(":")
-            if not sep or prefix.startswith("template/"):
-                code_parts.append(rest if sep else line)
+            if not sep:
+                raw_py_added.append(line)
+            elif prefix.startswith("template/"):
+                if prefix.endswith(".py"):
+                    raw_py_added.append(rest)
+                else:
+                    s_rest = rest.strip()
+                    if s_rest:
+                        code_parts.append(s_rest)
+        if raw_py_added:
+            code_parts.extend(_strip_python_comments_and_docstrings(raw_py_added))
+            has_unparsed_py_hunk = True
+
     for ch in changes or ():
         if not isinstance(ch, Mapping) or ch.get("path") == "harness.toml":
             continue
         path = str(ch.get("path") or "")
         if not path.startswith("template/"):
             continue
-        for line in str(ch.get("patch") or "").splitlines():
-            if line.startswith("+") and not line.startswith("+++"):
-                stripped = line[1:].strip()
-                if stripped:
-                    code_parts.append(stripped)
+        raw_added = [
+            line[1:]
+            for line in str(ch.get("patch") or "").splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        ]
+        if not raw_added:
+            continue
+        if path.endswith(".py"):
+            candidate_src = "\n".join(raw_added)
+            parsed_tree: ast.Module | None = None
+            try:
+                parsed_tree = ast.parse(candidate_src, filename=path)
+            except SyntaxError:
+                parsed_tree = None
+            if parsed_tree is not None:
+                parsed_py_sources.append((candidate_src, parsed_tree))
+            else:
+                has_unparsed_py_hunk = True
+                code_parts.extend(_strip_python_comments_and_docstrings(raw_added))
+        else:
+            for item in raw_added:
+                s_item = item.strip()
+                if s_item:
+                    code_parts.append(s_item)
+
+    ast_mode_b_tags: set[str] = set()
+    if parsed_py_sources:
+        ast_live_lines, ast_mode_b_tags = _active_ast_lines_and_mode_b_tags(parsed_py_sources)
+        code_parts.extend(ast_live_lines)
 
     clean_summary = _strip_unchanged_clauses(summary)
-    blob = "\n".join(part for part in (clean_summary, "\n".join(code_parts[:200])) if part)
+    code_blob = "\n".join(code_parts[:400])
+    blob = "\n".join(part for part in (clean_summary, code_blob) if part)
+    zero_runtime_mt = _has_zero_model_tool_telemetry(runtime_reports)
 
     inferred: list[str] = []
     if not is_prose_only:
+        mt_tags = set(_extract_model_tools_tags(changes, blob=blob, model_artifacts=model_artifacts))
+        summary_matches: set[str] = set()
         for mid, _label, _dim, pattern in MECHANISM_TAXONOMY:
             if mid == "harness_workflow_prose":
                 continue
+            if clean_summary and pattern.search(clean_summary):
+                summary_matches.add(mid)
             if blob and pattern.search(blob):
                 inferred.append(mid)
+        for mt_tag in sorted(mt_tags):
+            if mt_tag not in inferred:
+                inferred.append(mt_tag)
+
+        # Gate Mode B tool mechanisms so dead config branches or zero-telemetry runs do not misattribute them
+        if zero_runtime_mt:
+            inferred = [m for m in inferred if m not in _MODE_B_MECH_TAGS]
+        elif parsed_py_sources and not has_unparsed_py_hunk:
+            allowed_mode_b = mt_tags | ast_mode_b_tags | (summary_matches & _MODE_B_MECH_TAGS)
+            inferred = [m for m in inferred if (m not in _MODE_B_MECH_TAGS or m in allowed_mode_b)]
+        elif (
+            "pretrained_model_tool" in inferred
+            and "pretrained_model_tool" not in mt_tags
+            and "pretrained_model_tool" not in summary_matches
+            and _DEAD_TSFM_CFG_RE.search(code_blob)
+            and not _PRETRAINED_ID_RE.search(code_blob)
+        ):
+            inferred = [m for m in inferred if m != "pretrained_model_tool"]
 
     if is_prose_only or (not inferred and blob and MECHANISM_TAXONOMY[-1][3].search(blob)):
         inferred.append("harness_workflow_prose")
@@ -802,7 +1235,12 @@ def extract_change_profile(
                 dim = "cross_target"
             elif any(k in low for k in ("anchor", "profile", "season", "base", "diurnal")):
                 dim = "anchor_baseline"
-            elif any(k in low for k in ("tree", "gbdt", "mlp", "neural", "svr", "knn", "spline", "forest", "model")):
+            elif any(k in low for k in (
+                "tree", "gbdt", "mlp", "neural", "svr", "knn", "spline", "forest", "model",
+                "tsfm", "tabfm", "pretrained", "artifact", "chronos", "timesfm", "tirex",
+                "tabicl", "tabpfn", "patchtst", "dlinear", "itransformer", "timexer",
+                "mirnn", "nsm_ude", "trainer",
+            )):
                 dim = "nonlinear_model"
             elif any(k in low for k in ("blend", "stack", "oof", "ensemble", "combine", "mix")):
                 dim = "oof_stacking"
@@ -1306,6 +1744,9 @@ def build_attribution_records(
             pairwise_corr[(min(da, db), max(da, db))] = cv
     view_inc = str(view.get("incumbent") or "")
     screens = view.get("screens") or ()
+    all_model_artifacts = tuple(
+        item for item in (view.get("model_artifacts") or ()) if isinstance(item, Mapping)
+    )
     records: list[dict[str, Any]] = []
 
     for round_ in view.get("rounds") or ():
@@ -1376,12 +1817,17 @@ def build_attribution_records(
                 falsification=str(hyp_raw.get("falsification") or ""),
                 ablation_variants=tuple(str(x) for x in (hyp_raw.get("ablation_variants") or ())),
             )
+            round_artifacts = tuple(
+                item for item in (round_.get("model_artifacts") or ()) if isinstance(item, Mapping)
+            )
             profile = extract_change_profile(
                 changes,
                 summary=summary,
                 proposal=proposal,
                 hypothesis=spec,
                 screened_variants=gen_screened_variants,
+                model_artifacts=(*all_model_artifacts, *round_artifacts),
+                runtime_reports=cand.get("smoke") if isinstance(cand.get("smoke"), Mapping) else None,
             )
 
             tasks_list = decision.get("tasks") or ()
@@ -2159,6 +2605,33 @@ def analyze_screen_ablations(
     return found
 
 
+def _render_model_artifacts_section(view: Mapping[str, Any]) -> list[str]:
+    model_artifacts = [
+        item for item in (view.get("model_artifacts") or ()) if isinstance(item, Mapping)
+    ]
+    if not model_artifacts:
+        return []
+    out = [
+        "",
+        "## 4. 独立训练模型制品记录（`evolver_model_trained`）",
+        "",
+        "| 代 | 名称 | 类型 | 训练器 | 制品摘要 | 样本外 pre | 样本外 uq | 耗时(s) |",
+        "|---:|---|---|---|---|---:|---:|---:|",
+    ]
+    for art in model_artifacts[-12:]:
+        dig = str(art.get("artifact_digest") or art.get("digest") or "")[:12]
+        metrics = art.get("metrics") if isinstance(art.get("metrics"), Mapping) else {}
+        pre_s = _signed(metrics.get("calibration_pre_mean", art.get("pre_mean")), 4)
+        uq_s = _signed(metrics.get("calibration_uq_mean", art.get("uq_mean")), 4)
+        sec_v = finite_float(art.get("seconds"))
+        sec_s = f"{sec_v:.1f}" if sec_v is not None else "–"
+        out.append(
+            f"| g{int(art.get('generation') or 0)} | `{art.get('name', '')}` | `{art.get('kind', '')}` | "
+            f"`{art.get('trainer', '')}` | `{dig}` | {pre_s} | {uq_s} | {sec_s} |"
+        )
+    return out
+
+
 def render_trial_journal(
     view: Mapping[str, Any],
     attribution_records: Sequence[Mapping[str, Any]] = (),
@@ -2166,6 +2639,7 @@ def render_trial_journal(
     """Render ``evidence/trial_journal.md``: cross-generation persistence of ``screen_templates`` trials & ablations."""
 
     screens = view.get("screens") or ()
+    art_lines = _render_model_artifacts_section(view)
     lines = [
         "# 本地试错账本与单因子消融记录（`screen_templates` 跨代持久化）",
         "",
@@ -2175,7 +2649,9 @@ def render_trial_journal(
     ]
     if not screens:
         lines.append("（本次运行尚未记录 `screen_templates` 本地筛选事件。）")
-        return "\n".join(lines) + "\n"
+        if art_lines:
+            lines.extend(art_lines)
+        return "\n".join(lines).rstrip() + "\n"
 
     # Flatten variants (newest generation first, deduplicate by (gen, relay_stage, name, scope))
     all_vars: list[dict[str, Any]] = []
@@ -2322,6 +2798,8 @@ def render_trial_journal(
 
     if not promising and not falsified and not ablations:
         lines.append(f"（已记录 {len(all_vars)} 个本地筛选变体，结果均在噪声区间 ±0.002 内。）")
+    if art_lines:
+        lines.extend(art_lines)
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -2444,13 +2922,14 @@ def build_experience_artifacts(
     )
     has_rounds = any(int(r.get("generation") or 0) > 0 for r in (view.get("rounds") or ()))
     has_screens = bool(view.get("screens"))
+    has_artifacts = bool(view.get("model_artifacts"))
     return {
         "attribution_records": records,
         "playbook": playbook,
         "playbook_dead_ends": playbook_dead_ends(playbook),
         "attribution_md": render_attribution_ledger(records) if records else "",
         "lineage_md": render_lineage_chain(view, records) if (records or has_rounds) else "",
-        "trial_journal_md": render_trial_journal(view, records) if has_screens else "",
+        "trial_journal_md": render_trial_journal(view, records) if (has_screens or has_artifacts) else "",
         "experience_bank_md": (
             render_experience_bank(playbook)
             if (playbook["entries"] or records or has_screens)
