@@ -22,6 +22,7 @@ from ..kernel.config import ConfigError, Fields, load_toml
 
 HISTORY_SCOPES = ("partition", "causal")
 BASELINE_KINDS = ("persistence", "seasonal")
+STRATA_MODES = ("target", "origin", "interval_any")
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +98,12 @@ class TaskSpec:
     notes: str = ""
     knowledge: str = ""  # domain knowledge for research agents; does not affect scores
     digest: str = ""
+    known_future_roles: tuple[str, ...] = ()
+    future_pairings: dict[str, str] = field(default_factory=dict)
+    strata_column: str = ""
+    diagnostics: dict[str, Any] = field(default_factory=dict)
+    probes: tuple[dict[str, Any], ...] = ()
+    strata_mode: str = "target"
 
     @property
     def target_names(self) -> tuple[str, ...]:
@@ -124,7 +131,7 @@ class TaskSpec:
     def identity(self) -> dict[str, Any]:
         """Everything that changes what a score means (presets excluded)."""
 
-        return {
+        body: dict[str, Any] = {
             "schema": "ecogym.task/1",
             "id": self.id,
             "dataset": self.dataset,
@@ -144,6 +151,19 @@ class TaskSpec:
             "protocol": self.protocol,
             "gates": self.gates,
         }
+        if self.known_future_roles:
+            body["known_future_roles"] = list(self.known_future_roles)
+        if self.future_pairings:
+            body["future_pairings"] = dict(self.future_pairings)
+        if self.strata_column:
+            body["strata_column"] = self.strata_column
+        if self.strata_mode != "target":
+            body["strata_mode"] = self.strata_mode
+        if self.diagnostics:
+            body["diagnostics"] = self.diagnostics
+        if self.probes:
+            body["probes"] = list(self.probes)
+        return body
 
 
 def _protocol(fields: Fields, horizon: int) -> ProtocolSpec:
@@ -210,6 +230,57 @@ def load_task_spec(path: str | Path) -> TaskSpec:
     roles = exogenous.strs("roles", ())
     min_coverage = exogenous.float("min_coverage", 0.2, lo=0.0, hi=1.0)
     exogenous.done()
+    future_table = fields.table("future")
+    known_future_roles = future_table.strs("roles", ())
+    pairings_table = future_table.table("pairings")
+    future_pairings = {key: pairings_table.str(key) for key in pairings_table}
+    pairings_table.done()
+    future_table.done()
+    strata_column = fields.raw("strata_column", "")
+    if not isinstance(strata_column, str):
+        raise ConfigError(f"{fields.where}.strata_column must be a string")
+    strata_mode = fields.str("strata_mode", "target", choices=STRATA_MODES)
+    diagnostics_table = fields.table("diagnostics")
+    diagnostics = {key: diagnostics_table.raw(key) for key in diagnostics_table}
+    diagnostics_table.done()
+    probes: list[dict[str, Any]] = []
+    for item in fields.tables("probes", []):
+        probe = {key: item.raw(key) for key in item}
+        item.done()
+        if "name" in probe and (not isinstance(probe["name"], str) or not probe["name"].strip()):
+            raise ConfigError(f"{item.where}.name must be a non-empty string")
+        if "column" in probe and (not isinstance(probe["column"], str) or not probe["column"].strip()):
+            raise ConfigError(f"{item.where}.column must be a non-empty string")
+        if "target" in probe and (not isinstance(probe["target"], str) or not probe["target"].strip()):
+            raise ConfigError(f"{item.where}.target must be a non-empty string")
+        if "delta" in probe and (isinstance(probe["delta"], bool) or not isinstance(probe["delta"], (int, float))):
+            raise ConfigError(f"{item.where}.delta must be a number")
+        if "expected_sign" in probe and (
+            isinstance(probe["expected_sign"], bool) or probe["expected_sign"] not in (-1, 0, 1)
+        ):
+            raise ConfigError(f"{item.where}.expected_sign must be -1, 0, or 1")
+        if "horizons" in probe:
+            hz = probe["horizons"]
+            if not isinstance(hz, list) or any(isinstance(x, bool) or not isinstance(x, int) or x < 1 for x in hz):
+                raise ConfigError(f"{item.where}.horizons must be a list of positive integers")
+        if "clip" in probe and probe["clip"] is not None:
+            clip = probe["clip"]
+            if (
+                not isinstance(clip, list)
+                or len(clip) != 2
+                or any(isinstance(v, bool) or (v is not None and not isinstance(v, (int, float))) for v in clip)
+            ):
+                raise ConfigError(f"{item.where}.clip must be [lo, hi]")
+        if "perturb_mode" in probe and probe["perturb_mode"] not in ("all", "step_1"):
+            raise ConfigError(f"{item.where}.perturb_mode must be 'all' or 'step_1'")
+        if "condition_column" in probe and (
+            not isinstance(probe["condition_column"], str) or not probe["condition_column"].strip()
+        ):
+            raise ConfigError(f"{item.where}.condition_column must be a non-empty string")
+        for ckey in ("condition_gt", "condition_lt", "condition_eq"):
+            if ckey in probe and (isinstance(probe[ckey], bool) or not isinstance(probe[ckey], (int, float))):
+                raise ConfigError(f"{item.where}.{ckey} must be a number")
+        probes.append(probe)
     baseline = fields.table("baselines")
     baselines = baseline.strs("menu", BASELINE_KINDS)
     if not baselines or baselines[0] != "persistence" or not set(baselines) <= set(BASELINE_KINDS):
@@ -242,11 +313,21 @@ def load_task_spec(path: str | Path) -> TaskSpec:
         presets=presets,
         notes=fields.raw("notes", ""),
         knowledge=_knowledge(Path(path), fields.strs("knowledge_files", ())),
+        known_future_roles=known_future_roles,
+        future_pairings=future_pairings,
+        strata_column=strata_column,
+        diagnostics=diagnostics,
+        probes=tuple(probes),
+        strata_mode=strata_mode,
     )
     fields.done()
     missing_ages = sorted(set(spec.exogenous_roles) - set(spec.fill_age))
     if missing_ages:
         raise ConfigError(f"{spec.id}: exogenous.max_fill_age lacks roles {missing_ages}")
+    if "audit" in spec.exogenous_roles or "audit" in spec.known_future_roles:
+        raise ConfigError(f"{spec.id}: role 'audit' cannot appear in exogenous_roles or known_future_roles")
+    if "outcome" in spec.known_future_roles:
+        raise ConfigError(f"{spec.id}: role 'outcome' cannot appear in known_future_roles")
     return _with_digest(spec)
 
 
@@ -279,6 +360,61 @@ def check_task(spec: TaskSpec, dataset: DatasetSpec) -> None:
     unknown = sorted(set(spec.exogenous_roles) - roles)
     if unknown:
         raise ConfigError(f"task {spec.id}: dataset {dataset.id} has no roles {unknown}")
+    unknown_future = sorted(set(spec.known_future_roles) - roles)
+    if unknown_future:
+        raise ConfigError(f"task {spec.id}: dataset {dataset.id} has no known_future_roles {unknown_future}")
+    for target in spec.targets:
+        if names[target.name].role in spec.known_future_roles:
+            raise ConfigError(
+                f"task {spec.id}: target {target.name} has role {names[target.name].role!r} in known_future_roles"
+            )
+    for fut_col, past_col in spec.future_pairings.items():
+        if fut_col not in names:
+            raise ConfigError(f"task {spec.id}: future pairing column {fut_col!r} is not a column of {dataset.id}")
+        if past_col not in names:
+            raise ConfigError(f"task {spec.id}: future pairing target {past_col!r} is not a column of {dataset.id}")
+        if fut_col in spec.target_names:
+            raise ConfigError(f"task {spec.id}: future pairing column {fut_col!r} cannot be a target")
+        if names[fut_col].role not in spec.known_future_roles:
+            raise ConfigError(
+                f"task {spec.id}: future pairing column {fut_col!r} role {names[fut_col].role!r} "
+                "is not in known_future_roles"
+            )
+        if names[past_col].max_horizon is not None:
+            raise ConfigError(
+                f"task {spec.id}: future pairing historical column {past_col!r} cannot be a vintage column"
+            )
+    if spec.strata_mode not in STRATA_MODES:
+        raise ConfigError(f"task {spec.id}: strata_mode must be one of {', '.join(STRATA_MODES)}")
+    if spec.strata_column:
+        if spec.strata_column not in names:
+            raise ConfigError(f"task {spec.id}: strata_column {spec.strata_column!r} is not a column of {dataset.id}")
+        if spec.strata_column in spec.target_names:
+            raise ConfigError(f"task {spec.id}: strata_column {spec.strata_column!r} cannot be a target")
+        strata_role = names[spec.strata_column].role
+        if strata_role in spec.exogenous_roles or strata_role in spec.known_future_roles:
+            raise ConfigError(
+                f"task {spec.id}: strata_column {spec.strata_column!r} (role {strata_role!r}) "
+                "must not be exposed in exogenous_roles or known_future_roles"
+            )
+    for probe in spec.probes:
+        p_target = probe.get("target")
+        if p_target is not None and p_target not in spec.target_names:
+            raise ConfigError(f"task {spec.id}: probe target {p_target!r} is not a target of {spec.id}")
+        p_col = probe.get("column")
+        if p_col is not None:
+            if p_col not in names:
+                raise ConfigError(f"task {spec.id}: probe column {p_col!r} is not a column of {dataset.id}")
+            if names[p_col].role not in spec.known_future_roles:
+                raise ConfigError(
+                    f"task {spec.id}: probe column {p_col!r} role {names[p_col].role!r} is not in known_future_roles"
+                )
+        c_col = probe.get("condition_column")
+        if c_col is not None:
+            if c_col not in names:
+                raise ConfigError(f"task {spec.id}: probe condition_column {c_col!r} is not a column of {dataset.id}")
+            if names[c_col].role == "audit" or (spec.strata_column and c_col == spec.strata_column):
+                raise ConfigError(f"task {spec.id}: probe condition_column {c_col!r} cannot be an audit column")
     if spec.history_steps <= 0 or spec.season_steps > spec.history_steps:
         raise ConfigError(f"task {spec.id}: history_steps must cover one season ({spec.season_steps})")
     if any(dataset.is_external(name) for name in spec.episodes):
@@ -334,6 +470,7 @@ def task_specs() -> list[TaskSpec]:
 __all__ = [
     "BASELINE_KINDS",
     "HISTORY_SCOPES",
+    "STRATA_MODES",
     "Cell",
     "GateSpec",
     "ProtocolSpec",

@@ -880,6 +880,7 @@ def _run_tsfm_batch(
     origin_steps: np.ndarray | None = None,
     covariates: np.ndarray | None = None,
     future_covariates: np.ndarray | None = None,
+    future_to_past_col_map: np.ndarray | Sequence[int] | None = None,
     fit_medians: np.ndarray | None = None,
     fit_lo: np.ndarray | None = None,
     fit_hi: np.ndarray | None = None,
@@ -929,6 +930,16 @@ def _run_tsfm_batch(
             )
         future_covariates = fcov_arr[:, :max_h, :]
 
+    f2p_map: list[int] | None = None
+    if future_covariates is not None and future_to_past_col_map is not None:
+        raw_f2p = np.asarray(future_to_past_col_map, dtype=np.int64).reshape(-1)
+        if raw_f2p.size != future_covariates.shape[2]:
+            raise ValueError(
+                f"future_to_past_col_map length {raw_f2p.size} does not match "
+                f"future_covariates channels {future_covariates.shape[2]}"
+            )
+        f2p_map = [int(v) for v in raw_f2p.tolist()]
+
     past_clock = None
     fut_clock = None
     if origin_steps is not None and origin_steps.size == n_items:
@@ -966,6 +977,11 @@ def _run_tsfm_batch(
                     int(guard_info.get("covariates_selected", 0)), len(target_cov_cols)
                 )
 
+            paired_past_set = (
+                {p_idx for p_idx in f2p_map if 0 <= p_idx < n_cols and p_idx != ti}
+                if (use_cov and f2p_map is not None)
+                else set()
+            )
             items: list[dict[str, Any]] = []
             for i in range(n_items):
                 med_i = _per_window_causal_fallback(y_win[i], fit_m)
@@ -980,12 +996,22 @@ def _run_tsfm_batch(
                     past_cov: dict[str, np.ndarray] = {}
                     for ci in target_cov_cols:
                         col_vals = windows[i, :, ci]
-                        if live_exog_mask is None and selected_cov_indices is None:
+                        is_paired = ci in paired_past_set
+                        if not is_paired and live_exog_mask is None and selected_cov_indices is None:
                             fin_c = col_vals[np.isfinite(col_vals)]
                             if fin_c.size < max(2, int(0.05 * seq_len)) or float(np.std(fin_c)) <= 1e-8:
                                 continue
-                        c_lo = float(fit_lo[ci]) if (fit_lo is not None and ci < fit_lo.size) else None
-                        c_hi = float(fit_hi[ci]) if (fit_hi is not None and ci < fit_hi.size) else None
+                        # Avoid tight fit-quantile Winsor cliffs between past_cov and unclipped fut_cov.
+                        c_lo = (
+                            None
+                            if is_paired
+                            else (float(fit_lo[ci]) if (fit_lo is not None and ci < fit_lo.size) else None)
+                        )
+                        c_hi = (
+                            None
+                            if is_paired
+                            else (float(fit_hi[ci]) if (fit_hi is not None and ci < fit_hi.size) else None)
+                        )
                         past_cov[f"col_{ci}"] = _clean_exog_window_col(col_vals, lo=c_lo, hi=c_hi)
                     n_past_ext = covariates.shape[2] if (covariates is not None and covariates.ndim == 3) else 0
                     if covariates is not None and covariates.ndim == 3:
@@ -998,7 +1024,19 @@ def _run_tsfm_batch(
                             fut_cov[f"clk_{ki}"] = fut_clock[i, :, ki].astype(np.float32, copy=False)
                     if future_covariates is not None and future_covariates.ndim == 3:
                         for ci in range(future_covariates.shape[2]):
-                            if ci < n_past_ext:
+                            p_idx = f2p_map[ci] if f2p_map is not None else -1
+                            if 0 <= p_idx < n_cols and p_idx != ti:
+                                key_p = f"col_{p_idx}"
+                                if key_p not in past_cov:
+                                    # Keep paired past channel (unclipped to match fut_cov physical scale).
+                                    past_cov[key_p] = _clean_exog_window_col(windows[i, :, p_idx], lo=None, hi=None)
+                                if key_p not in fut_cov:
+                                    fut_cov[key_p] = future_covariates[i, :, ci].astype(np.float32, copy=False)
+                                else:
+                                    key_dup = f"fcol_{p_idx}_{ci}"
+                                    past_cov[key_dup] = past_cov[key_p]
+                                    fut_cov[key_dup] = future_covariates[i, :, ci].astype(np.float32, copy=False)
+                            elif ci < n_past_ext:
                                 fut_cov[f"ext_{ci}"] = future_covariates[i, :, ci].astype(np.float32, copy=False)
                             else:
                                 # Chronos-2/3 requires set(future_covariates) <= set(past_covariates).
@@ -1102,11 +1140,18 @@ def _run_tsfm_batch(
             guard_info["covariates_selected"] = max(
                 int(guard_info.get("covariates_selected", 0)), len(target_cov_cols)
             )
+            paired_past_set = (
+                {p_idx for p_idx in f2p_map if 0 <= p_idx < n_cols and p_idx != ti}
+                if f2p_map is not None
+                else set()
+            )
             items_tx: list[dict[str, np.ndarray]] = []
             for i in range(n_items):
                 entry: dict[str, np.ndarray] = {"target": win_imp[i][None, :]}
                 other_cols: list[np.ndarray] = []
                 for ci in target_cov_cols:
+                    if ci in paired_past_set:
+                        continue
                     c_lo = float(fit_lo[ci]) if (fit_lo is not None and ci < fit_lo.size) else None
                     c_hi = float(fit_hi[ci]) if (fit_hi is not None and ci < fit_hi.size) else None
                     c_med = float(fit_medians[ci]) if (fit_medians is not None and ci < fit_medians.size) else 0.0
@@ -1125,7 +1170,17 @@ def _run_tsfm_batch(
                         )
                 if future_covariates is not None and future_covariates.ndim == 3:
                     for ci in range(n_fut_ext):
-                        if covariates is not None and ci < n_past_ext:
+                        p_idx = f2p_map[ci] if f2p_map is not None else -1
+                        if 0 <= p_idx < n_cols and p_idx != ti:
+                            c_med = (
+                                float(fit_medians[p_idx])
+                                if (fit_medians is not None and p_idx < fit_medians.size)
+                                else 0.0
+                            )
+                            # Keep paired past channel unclipped to match fut_cov physical scale.
+                            cleaned = _clean_exog_window_col(windows[i, :, p_idx], lo=None, hi=None)
+                            p_ch = _causal_impute_1d(cleaned, c_med)
+                        elif covariates is not None and ci < n_past_ext:
                             p_ch = _causal_impute_1d(covariates[i, :, ci], 0.0)
                         else:
                             p_ch = np.zeros(seq_len, dtype=np.float64)
@@ -2669,6 +2724,7 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
             origin_steps=arrays.get("origin_steps"),
             covariates=arrays.get("covariates"),
             future_covariates=arrays.get("future_covariates"),
+            future_to_past_col_map=arrays.get("future_to_past_col_map"),
             fit_medians=arrays.get("fit_medians"),
             fit_lo=arrays.get("fit_lo"),
             fit_hi=arrays.get("fit_hi"),

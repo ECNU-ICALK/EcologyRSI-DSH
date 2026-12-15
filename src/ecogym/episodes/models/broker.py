@@ -428,6 +428,104 @@ def _forecasts_matrix_to_dict(
     return result
 
 
+def _column_alignment(
+    columns: Sequence[str] | None,
+    spec: Mapping[str, Any],
+    n_cols: int,
+) -> tuple[list[str], list[int] | None]:
+    """Return ``(aligned_column_names, orig_to_aligned_index)`` matching ``_align_target_columns``."""
+
+    if not columns:
+        return [], None
+    col_list = [str(c) for c in columns]
+    if len(col_list) != n_cols:
+        return col_list, None
+    targets = [str(t) for t in (spec.get("targets") or [])]
+    if not targets:
+        return col_list, None
+    col_idx = {c: i for i, c in enumerate(col_list)}
+    if not all(t in col_idx for t in targets):
+        return col_list, None
+    target_indices = [col_idx[t] for t in targets]
+    if target_indices == list(range(len(targets))):
+        return col_list, None
+    target_set = set(target_indices)
+    order = target_indices + [i for i in range(len(col_list)) if i not in target_set]
+    aligned = [col_list[i] for i in order]
+    inv = [0] * len(order)
+    for new_i, old_i in enumerate(order):
+        inv[old_i] = new_i
+    return aligned, inv
+
+
+def _resolve_future_to_past_col_map(
+    *,
+    n_future_cols: int,
+    n_past_cols: int,
+    columns: Sequence[str] | None,
+    future_columns: Sequence[str] = (),
+    future_to_past_col_map: Sequence[int] | None = None,
+    spec: Mapping[str, Any] | None = None,
+) -> np.ndarray:
+    """Resolve each future covariate channel to its aligned past column index (or ``-1`` if unpaired)."""
+
+    aligned_names, orig_to_aligned = _column_alignment(columns, spec or {}, n_past_cols)
+    if future_to_past_col_map is not None:
+        raw = [int(v) for v in future_to_past_col_map]
+        if len(raw) != n_future_cols:
+            raise ValueError(
+                f"future_to_past_col_map length {len(raw)} does not match future covariate channels {n_future_cols}"
+            )
+        mapped: list[int] = []
+        for idx in raw:
+            if idx < 0:
+                mapped.append(-1)
+            elif orig_to_aligned is not None and idx < len(orig_to_aligned):
+                mapped.append(orig_to_aligned[idx])
+            elif idx < n_past_cols:
+                mapped.append(idx)
+            else:
+                mapped.append(-1)
+        return np.asarray(mapped, dtype=np.int32)
+    if future_columns and aligned_names:
+        if len(future_columns) != n_future_cols:
+            raise ValueError(
+                f"future_columns length {len(future_columns)} does not match future covariate channels {n_future_cols}"
+            )
+        pairings_raw = (spec or {}).get("future_pairings") if isinstance(spec, Mapping) else None
+        pairings = {str(k): str(v) for k, v in pairings_raw.items()} if isinstance(pairings_raw, Mapping) else {}
+        name_to_idx = {name: i for i, name in enumerate(aligned_names)}
+        return np.asarray(
+            [name_to_idx.get(pairings.get(str(fc), str(fc)), -1) for fc in future_columns],
+            dtype=np.int32,
+        )
+    return np.full(n_future_cols, -1, dtype=np.int32)
+
+
+def _live_future_channel_indices(
+    fit_aligned: np.ndarray,
+    col_map: np.ndarray,
+    *,
+    min_coverage: float = 0.20,
+) -> list[int]:
+    """Filter paired future channels using strictly fit-only coverage (>= ``min_coverage``) and variance."""
+
+    n_fit_rows = fit_aligned.shape[0]
+    n_past_cols = fit_aligned.shape[1] if fit_aligned.ndim == 2 else 1
+    keep: list[int] = []
+    for ci in range(col_map.size):
+        p_idx = int(col_map[ci])
+        if n_fit_rows > 0 and 0 <= p_idx < n_past_cols:
+            col_fit = fit_aligned[:, p_idx]
+            fin = col_fit[np.isfinite(col_fit)]
+            cov = float(fin.size) / float(n_fit_rows)
+            std = float(np.std(fin)) if fin.size > 0 else 0.0
+            if cov < min_coverage or not math.isfinite(std) or std <= 1e-8:
+                continue
+        keep.append(ci)
+    return keep
+
+
 def _align_target_columns(
     values: np.ndarray,
     columns: Sequence[str] | None,
@@ -1281,6 +1379,7 @@ class ModelBroker:
         *,
         covariates: np.ndarray | None = None,
         future_covariates: np.ndarray | None = None,
+        future_to_past_col_map: Sequence[int] | None = None,
         context_length: int = 512,
         params: Mapping[str, Any] | None = None,
         cache_meta: Mapping[str, Any] | None = None,
@@ -1314,6 +1413,10 @@ class ModelBroker:
             if fcov_arr.ndim == 1:
                 fcov_arr = fcov_arr[:, None]
             in_arrays["future_covariates"] = fcov_arr
+            if future_to_past_col_map is not None:
+                in_arrays["future_to_past_col_map"] = np.asarray(
+                    future_to_past_col_map, dtype=np.int32
+                ).reshape(-1)
 
         key_meta = {
             "op": "forecast_tsfm",
@@ -1355,6 +1458,9 @@ class ModelBroker:
         stage_values: np.ndarray,
         step: str,
         spec: Mapping[str, Any],
+        stage_future: np.ndarray | None = None,
+        future_columns: Sequence[str] = (),
+        future_to_past_col_map: Sequence[int] | None = None,
         context_length: int = 512,
         params: Mapping[str, Any] | None = None,
         device: str | None = None,
@@ -1370,9 +1476,32 @@ class ModelBroker:
         fit_aligned = _align_target_columns(fit_values, columns, spec)
         stage_aligned = _align_target_columns(stage_values, columns, spec)
         eff_params, uses_cov, eff_max_cov = self._prepare_tsfm_params(model_id, context_length, params)
-        key_meta = {
+
+        stage_fut_arr: np.ndarray | None = None
+        col_map_arr: np.ndarray | None = None
+        if stage_future is not None:
+            raw_fut = np.asarray(stage_future, dtype=np.float64)
+            if raw_fut.ndim == 2:
+                raw_fut = raw_fut[:, :, None]
+            if raw_fut.ndim != 3 or raw_fut.shape[0] != stage_aligned.shape[0]:
+                raise ValueError(
+                    f"stage_future shape {raw_fut.shape} is incompatible with stage rows {stage_aligned.shape[0]}"
+                )
+            if raw_fut.shape[1] > 0 and raw_fut.shape[2] > 0:
+                stage_fut_arr = raw_fut
+                n_past_cols = stage_aligned.shape[1] if stage_aligned.ndim == 2 else 1
+                col_map_arr = _resolve_future_to_past_col_map(
+                    n_future_cols=stage_fut_arr.shape[2],
+                    n_past_cols=n_past_cols,
+                    columns=columns,
+                    future_columns=future_columns,
+                    future_to_past_col_map=future_to_past_col_map,
+                    spec=spec,
+                )
+
+        key_meta: dict[str, Any] = {
             "op": "warmup_stage_tsfm",
-            "tsfm_prep_version": 3,
+            "tsfm_prep_version": 4 if stage_fut_arr is not None else 3,
             "model_id": model_id,
             "device": eff_device,
             "stage": str(stage),
@@ -1382,12 +1511,16 @@ class ModelBroker:
             "horizons": [int(h) for h in (spec.get("horizons") or [1])],
             "params": eff_params,
         }
-        key_arrays = {
+        key_arrays: dict[str, np.ndarray] = {
             "fit_time": np.asarray(fit_time),
             "fit_values": fit_aligned,
             "stage_time": np.asarray(stage_time),
             "stage_values": stage_aligned,
         }
+        if stage_fut_arr is not None and col_map_arr is not None:
+            key_meta["future_columns"] = [str(c) for c in future_columns]
+            key_meta["future_to_past_col_map"] = col_map_arr.tolist()
+            key_arrays["stage_future"] = stage_fut_arr
         stage_key = eff_cache.make_key("infer", key_meta, key_arrays)
         lru_key = (str(eff_cache.root.resolve()), stage_key)
         eff_timeout = max(1.0, float(timeout))
@@ -1442,6 +1575,18 @@ class ModelBroker:
                 "origin_steps": np.asarray(stage_time, dtype=np.int64),
                 **fit_stats,
             }
+            if stage_fut_arr is not None and col_map_arr is not None:
+                # Strictly fit-only live filter for paired future channels (>= min_coverage, default 0.20)
+                # so sparse/regime-shifting columns are dropped rather than emitted as all-NaN fext_*.
+                min_fut_cov = float(spec.get("min_coverage", 0.20))
+                keep_ch = _live_future_channel_indices(fit_aligned, col_map_arr, min_coverage=min_fut_cov)
+                if keep_ch:
+                    in_arrays["future_covariates"] = np.ascontiguousarray(
+                        stage_fut_arr[:, :, keep_ch], dtype=np.float64
+                    )
+                    in_arrays["future_to_past_col_map"] = np.asarray(
+                        col_map_arr[keep_ch], dtype=np.int32
+                    )
             call_rem = warmup_deadline - time.monotonic()
             if call_rem <= 0.0:
                 raise TimeoutError(f"warmup_stage_tsfm timed out after {eff_timeout:.1f}s")
@@ -2304,6 +2449,10 @@ class ModelBroker:
         step: str,
         spec: Mapping[str, Any],
         position: int | None,
+        fit_future: np.ndarray | None = None,
+        stage_future: np.ndarray | None = None,
+        future_columns: Sequence[str] = (),
+        future_to_past_col_map: Sequence[int] | None = None,
         context: ModelToolsContext | None = None,
         timeout: float = 300.0,
         cancel: threading.Event | None = None,
@@ -2334,6 +2483,7 @@ class ModelBroker:
                 _check_allowed(model_id, category="pretrained")
                 context_length = int(payload.get("context_length", 512))
                 params = dict(payload.get("params") or {})
+                use_known_future = bool(payload.get("use_known_future") or params.pop("use_known_future", False))
                 if payload.get("source") == "raw_history":
                     req_spec = (
                         payload.get("spec")
@@ -2341,10 +2491,32 @@ class ModelBroker:
                         else spec
                     )
                     if position is None or position < 0:
+                        fit_aligned = _align_target_columns(fit_values, columns, req_spec)
+                        fit_fut_last: np.ndarray | None = None
+                        fit_f2p: np.ndarray | None = None
+                        if use_known_future and fit_future is not None:
+                            ff_arr = np.asarray(fit_future, dtype=np.float64)
+                            if ff_arr.ndim == 3 and ff_arr.shape[0] > 0 and ff_arr.shape[1] > 0 and ff_arr.shape[2] > 0:
+                                raw_f2p = _resolve_future_to_past_col_map(
+                                    n_future_cols=ff_arr.shape[2],
+                                    n_past_cols=fit_aligned.shape[1] if fit_aligned.ndim == 2 else 1,
+                                    columns=columns,
+                                    future_columns=future_columns,
+                                    future_to_past_col_map=future_to_past_col_map,
+                                    spec=req_spec,
+                                )
+                                keep_ch = _live_future_channel_indices(
+                                    fit_aligned, raw_f2p, min_coverage=float(req_spec.get("min_coverage", 0.20))
+                                )
+                                if keep_ch:
+                                    fit_fut_last = np.ascontiguousarray(ff_arr[-1][:, keep_ch], dtype=np.float64)
+                                    fit_f2p = np.asarray(raw_f2p[keep_ch], dtype=np.int32)
                         fc, hit = self.forecast_tsfm(
                             model_id,
-                            _align_target_columns(fit_values, columns, req_spec),
+                            fit_aligned,
                             req_spec,
+                            future_covariates=fit_fut_last,
+                            future_to_past_col_map=fit_f2p,
                             context_length=context_length,
                             params=params,
                             device=eff_device,
@@ -2372,6 +2544,9 @@ class ModelBroker:
                             stage_values=stage_values,
                             step=step,
                             spec=warmup_spec,
+                            stage_future=(stage_future if use_known_future else None),
+                            future_columns=(future_columns if use_known_future else ()),
+                            future_to_past_col_map=(future_to_past_col_map if use_known_future else None),
                             context_length=context_length,
                             params=params,
                             device=eff_device,
@@ -2396,6 +2571,7 @@ class ModelBroker:
                         payload.get("spec") or spec,
                         covariates=req_arrays.get("covariates"),
                         future_covariates=req_arrays.get("future_covariates"),
+                        future_to_past_col_map=req_arrays.get("future_to_past_col_map"),
                         context_length=context_length,
                         params=params,
                         device=eff_device,
@@ -2614,6 +2790,7 @@ class ModelBroker:
                     payload.get("spec") or {},
                     covariates=arrays.get("covariates"),
                     future_covariates=arrays.get("future_covariates"),
+                    future_to_past_col_map=arrays.get("future_to_past_col_map"),
                     context_length=int(payload.get("context_length", 512)),
                     params=payload.get("params") or {},
                     device=eff_device,

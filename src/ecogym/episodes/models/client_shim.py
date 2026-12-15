@@ -60,16 +60,16 @@ def _is_judge_mode() -> bool:
     return os.environ.get(JUDGE_RPC_ENV) == "1"
 
 
-def _to_numeric_matrix(obj: Any, spec: dict[str, Any] | None = None) -> np.ndarray:
+def _to_numeric_matrix_with_cols(obj: Any, spec: dict[str, Any] | None = None) -> tuple[np.ndarray, list[str]]:
     if isinstance(obj, np.ndarray):
         arr = obj.astype(np.float64, copy=False)
-        return arr[:, None] if arr.ndim == 1 else arr
+        return (arr[:, None] if arr.ndim == 1 else arr), []
     if hasattr(obj, "columns") and hasattr(obj, "to_numpy"):
-        cols = list(obj.columns)
+        cols = [str(c) for c in obj.columns]
         numeric_cols = cols
         if hasattr(obj, "select_dtypes"):
             try:
-                selected = list(obj.select_dtypes(include=[np.number, "bool"]).columns)
+                selected = [str(c) for c in obj.select_dtypes(include=[np.number, "bool"]).columns]
                 if selected:
                     numeric_cols = selected
             except Exception:
@@ -78,18 +78,23 @@ def _to_numeric_matrix(obj: Any, spec: dict[str, Any] | None = None) -> np.ndarr
             targets = [t for t in spec["targets"] if t in cols]
             rest = [c for c in numeric_cols if c not in targets]
             ordered = targets + rest
-            return np.asarray(obj[ordered].to_numpy(dtype=np.float64, copy=False), dtype=np.float64)
-        return np.asarray(obj[numeric_cols].to_numpy(dtype=np.float64, copy=False), dtype=np.float64)
+            return np.asarray(obj[ordered].to_numpy(dtype=np.float64, copy=False), dtype=np.float64), ordered
+        return np.asarray(obj[numeric_cols].to_numpy(dtype=np.float64, copy=False), dtype=np.float64), numeric_cols
     if isinstance(obj, dict):
-        keys = list(obj.keys())
+        keys = [str(k) for k in obj.keys()]
         if spec and isinstance(spec.get("targets"), (list, tuple)):
             targets = [t for t in spec["targets"] if t in keys]
             rest = [k for k in keys if k not in targets]
             keys = targets + rest
         cols_arr = [np.asarray(obj[k], dtype=np.float64).reshape(-1) for k in keys]
-        return np.column_stack(cols_arr)
+        return np.column_stack(cols_arr), keys
     arr = np.asarray(obj, dtype=np.float64)
-    return arr[:, None] if arr.ndim == 1 else arr
+    return (arr[:, None] if arr.ndim == 1 else arr), []
+
+
+def _to_numeric_matrix(obj: Any, spec: dict[str, Any] | None = None) -> np.ndarray:
+    mat, _ = _to_numeric_matrix_with_cols(obj, spec)
+    return mat
 
 
 def _to_array(obj: Any) -> np.ndarray:
@@ -338,8 +343,10 @@ def forecast_tsfm(
     spec: dict[str, Any],
     *,
     use_raw_history: bool = True,
+    use_known_future: bool = False,
     covariates: Any = None,
     future_covariates: Any = None,
+    future_to_past_col_map: Any = None,
     context_length: int = 512,
     max_covariates: int | None = None,
     **params: Any,
@@ -356,16 +363,28 @@ def forecast_tsfm(
             "context_length": int(context_length),
             "params": wire_params,
         }}
+        if use_known_future:
+            raw_payload["use_known_future"] = True
         if isinstance(spec, dict) and spec:
             raw_payload["spec"] = dict(spec)
         result, _ = _dispatch("forecast_tsfm", raw_payload, None)
         return _restore_forecasts(result["forecasts"])
 
-    arrays: dict[str, np.ndarray] = {{"history": _to_numeric_matrix(history, spec)}}
+    hist_mat, hist_cols = _to_numeric_matrix_with_cols(history, spec)
+    arrays: dict[str, np.ndarray] = {{"history": hist_mat}}
     if covariates is not None:
         arrays["covariates"] = _to_numeric_matrix(covariates)
     if future_covariates is not None:
-        arrays["future_covariates"] = _to_numeric_matrix(future_covariates)
+        fcov_mat, fcov_cols = _to_numeric_matrix_with_cols(future_covariates)
+        arrays["future_covariates"] = fcov_mat
+        if future_to_past_col_map is not None:
+            arrays["future_to_past_col_map"] = np.asarray(future_to_past_col_map, dtype=np.int32).reshape(-1)
+        elif covariates is None and hist_cols and fcov_cols:
+            pairings = (spec.get("future_pairings") or {{}}) if isinstance(spec, dict) else {{}}
+            h_idx = {{str(c): i for i, c in enumerate(hist_cols)}}
+            inferred = [h_idx.get(str(pairings.get(c, c)), -1) for c in fcov_cols]
+            if any(idx >= 0 for idx in inferred):
+                arrays["future_to_past_col_map"] = np.asarray(inferred, dtype=np.int32)
     result, _ = _dispatch(
         "forecast_tsfm",
         {{

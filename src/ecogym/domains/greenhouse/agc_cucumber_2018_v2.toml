@@ -1,0 +1,441 @@
+# Autonomous Greenhouse Challenge 2018 (cucumber) — v2 Control World Model schema.
+# Five teams and a grower reference each ran one greenhouse compartment for
+# about four months; climate and setpoints are logged every five minutes and
+# pre-cleaned at the 5-minute row level before hourly aggregation by greenhouse_tables.
+id = "agc_cucumber_2018_v2"
+title = "Autonomous Greenhouse Challenge 2018, cucumber (v2 control world model)"
+source = "https://doi.org/10.4121/uuid:e4987a7b-04dd-4c89-9b18-883aad30ba9a"
+path = "greenhouse/agc_cucumber_2018"
+loader = "greenhouse_tables"
+step = "1h"
+episodes = "*/Greenhouse_climate.csv"
+external_episodes = ["reference"]
+
+# ---- indoor physical climate states (historical-only; targets are a subset) ----
+[[columns]]
+name = "air_temperature"
+role = "state"
+unit = "degC"
+label = "室内气温"
+aliases = ["Tair"]
+required = true
+valid = [-10.0, 60.0]
+
+[[columns]]
+name = "relative_humidity"
+role = "state"
+unit = "percent"
+label = "室内相对湿度"
+aliases = ["RHair", "Rhair"]
+required = true
+valid = [0.0, 100.0]
+
+[[columns]]
+name = "co2_concentration"
+role = "state"
+unit = "ppm"
+label = "室内 CO2 浓度"
+aliases = ["CO2air"]
+required = true
+valid = [0.0, 5000.0]
+
+[[columns]]
+name = "humidity_deficit"
+role = "state"
+unit = "g_m3"
+label = "湿度亏缺"
+aliases = ["HumDef"]
+valid = [0.0, 80.0]
+
+[[columns]]
+name = "vpd_kpa"
+role = "state"
+unit = "kPa"
+label = "饱和水汽压差 (VPD)"
+required = true
+valid = [0.0, 6.0]
+
+[[columns]]
+name = "absolute_humidity"
+role = "state"
+unit = "g_m3"
+label = "绝对湿度"
+required = true
+valid = [0.0, 80.0]
+
+[[columns]]
+name = "dew_point"
+role = "state"
+unit = "degC"
+label = "露点温度"
+valid = [-40.0, 60.0]
+
+# ---- atomic controller setpoints (known_future cross-crop control inputs) ------
+[[columns]]
+name = "heating_setpoint"
+role = "action"
+unit = "degC"
+label = "加热设定值"
+aliases = ["HeatTemp_Vip"]
+valid = [5.0, 40.0]
+
+[[columns]]
+name = "ventilation_setpoint"
+role = "action"
+unit = "degC"
+label = "通风设定值"
+aliases = ["VentLeew_Vip", "VentWind_Vip"]
+valid = [5.0, 45.0]
+
+[[columns]]
+name = "humidity_deficit_setpoint"
+role = "action"
+unit = "g_m3"
+label = "湿差设定值 (g/m³)"
+aliases = ["HumDef_Vip"]
+valid = [0.0, 30.0]
+
+[[columns]]
+name = "co2_setpoint_effective"
+role = "action"
+unit = "ppm"
+label = "有效 CO2 设定值"
+aliases = ["CO2_Vip"]
+valid = [400.0, 5000.0]
+
+# ---- derived / reactive action summaries (historical-only, never known_future) -
+[[columns]]
+name = "co2_dosing_duty_cycle"
+role = "reactive_action"
+unit = "fraction"
+label = "CO2 补气占空比"
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "temp_deadband"
+role = "reactive_action"
+unit = "degC"
+label = "温控死区 (通风-加热)"
+valid = [-10.0, 40.0]
+
+[[columns]]
+name = "temp_target_mid"
+role = "reactive_action"
+unit = "degC"
+label = "目标温度中值"
+valid = [5.0, 45.0]
+
+[[columns]]
+name = "irrigation_interval"
+role = "reactive_action"
+unit = "minutes"
+label = "灌溉间隔"
+aliases = ["WaterSupInt_Vip"]
+valid = [0.0, 1440.0]
+
+# ---- realized physical actuators (historical-only, never known_future) ---------
+[[columns]]
+name = "supplemental_light"
+role = "actuator"
+unit = "percent"
+label = "补光比例"
+aliases = ["AssimLight"]
+valid = [0.0, 100.0]
+
+[[columns]]
+name = "heating_pipe_temperature_effective"
+role = "actuator"
+unit = "degC"
+label = "有效加热管温度"
+aliases = ["PipeLow"]
+valid = [0.0, 100.0]
+
+[[columns]]
+name = "heating_pipe_duty_cycle"
+role = "actuator"
+unit = "fraction"
+label = "加热管开启占空比"
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "heating_pipe_excess"
+role = "actuator"
+unit = "degC"
+label = "加热管温升 (PipeLow-Tair)+"
+valid = [0.0, 100.0]
+
+[[columns]]
+name = "ventilation_leeward"
+role = "actuator"
+unit = "percent"
+label = "背风侧通风开度"
+aliases = ["VentLee"]
+valid = [0.0, 100.0]
+
+[[columns]]
+name = "ventilation_windward"
+role = "actuator"
+unit = "percent"
+label = "迎风侧通风开度"
+aliases = ["Ventwind"]
+valid = [0.0, 100.0]
+
+# ---- outside weather station (historical-only) ---------------------------------
+[[columns]]
+name = "outside_temperature"
+role = "outside_weather"
+unit = "degC"
+label = "室外气温"
+aliases = ["Tout"]
+
+[[columns]]
+name = "outside_relative_humidity"
+role = "outside_weather"
+unit = "percent"
+label = "室外相对湿度"
+aliases = ["Rhout"]
+valid = [0.0, 100.0]
+
+[[columns]]
+name = "outside_radiation"
+role = "outside_weather"
+unit = "W_m2"
+label = "室外辐射"
+aliases = ["Iglob"]
+valid = [0.0, 1500.0]
+
+[[columns]]
+name = "outside_wind_speed"
+role = "outside_weather"
+unit = "m_s"
+label = "室外风速"
+aliases = ["Windsp"]
+valid = [0.0, 60.0]
+
+# ---- 3D NWP weather forecast vintages (known_future, Wageningen 6h synoptic) ---
+[[columns]]
+name = "nwp_outside_temperature"
+role = "weather_forecast"
+unit = "degC"
+label = "NWP 室外气温预报"
+max_horizon = 24
+
+[[columns]]
+name = "nwp_outside_relative_humidity"
+role = "weather_forecast"
+unit = "percent"
+label = "NWP 室外相对湿度预报"
+valid = [0.0, 100.0]
+max_horizon = 24
+
+[[columns]]
+name = "nwp_outside_radiation"
+role = "weather_forecast"
+unit = "W_m2"
+label = "NWP 室外辐射预报"
+valid = [0.0, 1500.0]
+max_horizon = 24
+
+[[columns]]
+name = "nwp_outside_wind_speed"
+role = "weather_forecast"
+unit = "m_s"
+label = "NWP 室外风速预报"
+valid = [0.0, 60.0]
+max_horizon = 24
+
+# ---- irrigation and root zone (daily, historical-only) -------------------------
+[[columns]]
+name = "irrigation_water"
+role = "resource"
+unit = "L_m2_day"
+label = "灌溉水量"
+aliases = ["Water", "water"]
+
+[[columns]]
+name = "drain_water"
+role = "root_zone"
+unit = "L_m2_day"
+label = "排水量"
+aliases = ["drain"]
+
+[[columns]]
+name = "drain_ph"
+role = "root_zone"
+unit = "pH"
+label = "排液 pH"
+aliases = ["pH_Drain"]
+valid = [2.0, 14.0]
+
+[[columns]]
+name = "drain_ec"
+role = "root_zone"
+unit = "dS_m"
+label = "排液电导率"
+aliases = ["EC_Drain"]
+valid = [0.0, 30.0]
+
+# ---- production and resources (daily outcomes, NEVER model inputs) -------------
+[[columns]]
+name = "marketable_yield"
+role = "outcome"
+unit = "kg_m2_cumulative"
+label = "一级果累计产量"
+aliases = ["ProdA_cum"]
+
+[[columns]]
+name = "class_b_yield"
+role = "outcome"
+unit = "kg_m2_cumulative"
+label = "二级果累计产量"
+aliases = ["ProdB_cum"]
+
+[[columns]]
+name = "total_yield"
+role = "outcome"
+unit = "kg_m2_cumulative"
+label = "累计总产量"
+aliases = ["Total_Prod_cum"]
+
+[[columns]]
+name = "production_value"
+role = "outcome"
+unit = "EUR_cumulative"
+label = "累计产值"
+aliases = ["Prod_value_cum"]
+
+[[columns]]
+name = "water_use"
+role = "outcome"
+unit = "L_m2_day"
+label = "净用水量"
+aliases = ["net_water"]
+
+[[columns]]
+name = "co2_use"
+role = "outcome"
+unit = "kg_m2_day"
+label = "CO2 用量"
+aliases = ["CO2_dosage"]
+
+[[columns]]
+name = "heating_energy_use"
+role = "outcome"
+unit = "MJ_m2_day"
+label = "供热能耗 (MJ/m²/天)"
+aliases = ["Heating_Energy", "Heating_Eenrgy"]
+
+[[columns]]
+name = "electricity_use"
+role = "outcome"
+unit = "kWh_m2_day"
+label = "照明用电"
+aliases = ["Electricity_Lamp", "Electricity_Lamps"]
+
+[[columns]]
+name = "labour_use"
+role = "outcome"
+unit = "hours_day"
+label = "人工投入"
+aliases = ["Labour"]
+
+# ---- crop records (weekly: stable rates in crop, cumulative/step in crop_state) -
+[[columns]]
+name = "fruit_development_time"
+role = "crop"
+unit = "days"
+label = "果实发育时间"
+aliases = ["FruitGrw"]
+
+[[columns]]
+name = "leaf_formation_rate"
+role = "crop"
+unit = "leaves_stem_week"
+label = "叶片形成速率"
+aliases = ["LeafFormRate"]
+
+[[columns]]
+name = "cumulative_leaves"
+role = "crop_state"
+unit = "leaves_stem"
+label = "累计叶片数"
+aliases = ["N_leaves"]
+
+[[columns]]
+name = "pruning_fraction"
+role = "crop_state"
+unit = "percent"
+label = "修剪比例"
+aliases = ["Pruning"]
+
+[[columns]]
+name = "stem_elongation"
+role = "crop_state"
+unit = "cm_week"
+label = "茎伸长量"
+aliases = ["Stem_elong"]
+
+# ---- evaluation-only audit stratification marker (NEVER an input) --------------
+[[columns]]
+name = "override_flag"
+role = "audit"
+unit = "flag"
+label = "设定值覆写标志"
+valid = [0.0, 1.0]
+
+# ---- source tables -------------------------------------------------------------
+[[tables]]
+file = "Greenhouse_climate.csv"
+time = ["GHtime", "time"]
+interval_minutes = 5
+columns = [
+    "air_temperature", "relative_humidity", "co2_concentration", "humidity_deficit",
+    "supplemental_light", "heating_pipe_temperature_effective", "ventilation_leeward", "ventilation_windward",
+]
+
+[[tables]]
+file = "meteo.csv"
+scope = "dataset"
+time = ["time"]
+interval_minutes = 5
+columns = ["outside_temperature", "outside_relative_humidity", "outside_radiation", "outside_wind_speed"]
+
+[[tables]]
+file = "vip.csv"
+time = ["time"]
+interval_minutes = 5
+allow_suffix = true
+columns = [
+    "co2_setpoint_effective", "heating_setpoint", "humidity_deficit_setpoint",
+    "ventilation_setpoint", "irrigation_interval",
+]
+
+[[tables]]
+file = "Irrigation.csv"
+time = ["time"]
+interval_minutes = 1440
+delay = 24
+columns = ["irrigation_water", "drain_water", "drain_ph", "drain_ec"]
+
+[[tables]]
+file = "Production.csv"
+time = ["time"]
+interval_minutes = 1440
+delay = 24
+columns = ["marketable_yield", "class_b_yield", "total_yield", "production_value"]
+
+[[tables]]
+file = "ResourceCalculations.csv"
+time = ["time"]
+interval_minutes = 1440
+delay = 24
+columns = ["water_use", "co2_use", "heating_energy_use", "electricity_use", "labour_use"]
+
+[[tables]]
+file = "CropManagement.csv"
+time = ["weeks"]
+time_format = "iso_week"
+week_year = 2018
+interval_minutes = 10080
+delay = 168
+columns = ["fruit_development_time", "leaf_formation_rate", "cumulative_leaves", "pruning_fraction", "stem_elongation"]

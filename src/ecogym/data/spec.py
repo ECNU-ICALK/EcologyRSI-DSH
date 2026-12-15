@@ -27,6 +27,7 @@ class ColumnSpec:
     required: bool = False
     valid_min: float | None = None
     valid_max: float | None = None
+    max_horizon: int | None = None
 
     def admits(self, value: float) -> bool:
         return not (
@@ -75,6 +76,10 @@ class DatasetSpec:
     def steps_per_day(self) -> int:
         return STEPS[self.step]
 
+    @property
+    def vintage_columns(self) -> tuple[ColumnSpec, ...]:
+        return tuple(column for column in self.columns if column.max_horizon is not None)
+
     def column(self, name: str) -> ColumnSpec:
         for column in self.columns:
             if column.name == name:
@@ -92,6 +97,7 @@ def _column(fields: Fields) -> ColumnSpec:
         not isinstance(valid, list) or len(valid) != 2 or not all(isinstance(v, (int, float)) for v in valid)
     ):
         raise ConfigError(f"{fields.where}.valid must be [min, max]")
+    max_horizon = fields.int("max_horizon", lo=1) if "max_horizon" in fields else None
     column = ColumnSpec(
         name=fields.str("name"),
         role=fields.str("role"),
@@ -101,6 +107,7 @@ def _column(fields: Fields) -> ColumnSpec:
         required=fields.bool("required", False),
         valid_min=float(valid[0]) if valid else None,
         valid_max=float(valid[1]) if valid else None,
+        max_horizon=max_horizon,
     )
     fields.done()
     return column

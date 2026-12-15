@@ -11,6 +11,7 @@ development-stage evaluations are cached by genome digest.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,7 @@ class StageData:
     blocks: np.ndarray
     scales: np.ndarray
     weights: np.ndarray
+    strata: np.ndarray | None = None
 
     @property
     def size(self) -> int:
@@ -60,6 +62,7 @@ class Evaluation:
     predicted: np.ndarray
     clipped: np.ndarray
     fit: dict[str, Any] = field(default_factory=dict)
+    raw_predicted: np.ndarray | None = None
 
     @property
     def errors(self) -> np.ndarray:
@@ -176,6 +179,12 @@ class Bench:
         cells = self.task.cells
         observed = np.stack([origins.label(cell.target, cell.horizon) for cell in cells])
         naive = baseline_values(origins, self.task, self.baselines)
+        strata: np.ndarray | None = None
+        if self.task.strata_column and self.task.strata_column in self.frame.columns:
+            strata = np.stack([
+                origins.audit(self.task.strata_column, h=cell.horizon, mode=self.task.strata_mode)
+                for cell in cells
+            ])
         data = StageData(
             name=name,
             origins=origins,
@@ -185,6 +194,7 @@ class Bench:
             blocks=blocks(origins.time, self.task.block_steps),
             scales=np.array([self.scales[cell.target] for cell in cells]),
             weights=np.array([self.task.cell_weight(cell) for cell in cells]),
+            strata=strata,
         )
         if name not in SEALED_STAGES:
             self._stages[name] = data
@@ -199,7 +209,17 @@ class Bench:
         for episode, (start, _end) in self.partitions.intervals[stage].items():
             code = self.frame.episode_code(episode)
             mask |= (self.frame.episode == code) & (self.frame.time < start)
-        return Origins(self.frame, np.flatnonzero(mask), stage=f"before:{stage}", history=mask, labels=mask)
+        return Origins(
+            self.frame,
+            np.flatnonzero(mask),
+            stage=f"before:{stage}",
+            history=mask,
+            labels=mask,
+            future_region=mask,
+            known_future_roles=self.task.known_future_roles,
+            target_names=self.task.target_names,
+            strata_column=self.task.strata_column,
+        )
 
     def fitted(self, genome: Genome) -> Any:
         if genome.digest not in self._fits:
@@ -236,6 +256,7 @@ class Bench:
         state = self.fitted_before(genome, stage) if equal_history else self.fitted(genome)
         forecasts = spec.predict(state, data.origins.without_labels(), self.context)
         rows = []
+        raw_rows = []
         clipped = []
         for cell in data.cells:
             values = np.asarray(forecasts.get(cell.key, np.full(data.size, np.nan)), dtype=np.float64)
@@ -248,9 +269,12 @@ class Bench:
             high = np.inf if target.hi is None else target.hi
             bounded = np.clip(values, low, high)
             clipped.append(int(np.sum(np.isfinite(values) & (bounded != values))))
+            raw_rows.append(values)
             rows.append(bounded)
         describe = spec.describe_fit(state) if spec.describe_fit else {}
-        evaluation = Evaluation(genome, data, np.stack(rows), np.array(clipped), describe)
+        evaluation = Evaluation(
+            genome, data, np.stack(rows), np.array(clipped), describe, raw_predicted=np.stack(raw_rows)
+        )
         if stage not in SEALED_STAGES:
             cache[key] = evaluation
         return evaluation
@@ -267,6 +291,152 @@ class Bench:
                 self.preset("expert"), stage, sealed=sealed, equal_history=True
             ).score()
         return scores
+
+    def evaluate_strata(
+        self,
+        evaluation: Evaluation,
+        *,
+        strata: np.ndarray | Mapping[str, np.ndarray] | None = None,
+        labels: Mapping[Any, str] | None = None,
+    ) -> dict[str, Any]:
+        """Score ``evaluation`` per stratum (defaulting to ``evaluation.stage.strata``)."""
+
+        from .probes import evaluate_strata as _evaluate_strata
+
+        return _evaluate_strata(evaluation, strata=strata, labels=labels)
+
+    def evaluate_diagnostics(
+        self,
+        evaluation: Evaluation,
+        *,
+        specs: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+        subset: np.ndarray | None = None,
+    ) -> dict[str, Any]:
+        """Run registered post-prediction diagnostics declared on the task or ``specs``."""
+
+        from .probes import evaluate_diagnostics as _evaluate_diagnostics
+
+        eff_specs = self.task.diagnostics if specs is None else specs
+        return _evaluate_diagnostics(evaluation, eff_specs, subset=subset)
+
+    def run_counterfactual_probe(
+        self,
+        target: Genome | Any,
+        stage: str,
+        *,
+        probes: Sequence[Mapping[str, Any]] | None = None,
+        equal_history: bool = False,
+        sealed: SealedAccess | None = None,
+        sample_size: int | None = 64,
+        clip_predictions: bool = True,
+    ) -> dict[str, Any]:
+        """Run counterfactual monotonicity probes on a ``Genome``, solver pair, callable, or ``Predictor``."""
+
+        from .probes import run_counterfactual_probe as _run_probe
+
+        data = self.stage(stage, sealed=sealed)
+        fit_origins = self.fit_data_before(stage) if equal_history else self.fit_data
+        if isinstance(target, Genome):
+            spec = get_solver(target.solver)
+            state = self.fitted_before(target, stage) if equal_history else self.fitted(target)
+            predictor: Any = (spec, state)
+        else:
+            predictor = target
+        return _run_probe(
+            predictor,
+            data.origins.without_labels(),
+            self.context,
+            probes=probes,
+            fit_origins=fit_origins,
+            sample_size=sample_size,
+            clip_predictions=clip_predictions,
+        )
+
+    def evaluate_stale_future(
+        self,
+        target: Genome | Any,
+        stage: str,
+        *,
+        full_evaluation: Evaluation | None = None,
+        baseline_evaluation: Evaluation | None = None,
+        stale_roles: Sequence[str] = ("action",),
+        stale_columns: Sequence[str] | None = None,
+        strata: np.ndarray | Mapping[str, np.ndarray] | None = None,
+        labels: Mapping[Any, str] | None = None,
+        equal_history: bool = False,
+        sealed: SealedAccess | None = None,
+    ) -> dict[str, Any]:
+        """Run the stale-future stress test on a ``Genome``, solver pair, callable, or ``Predictor``."""
+
+        from .probes import evaluate_stale_future as _evaluate_stale
+
+        data = self.stage(stage, sealed=sealed)
+        eff_full = full_evaluation
+        genome: Genome | None = None
+        if isinstance(target, Genome):
+            genome = target
+            spec = get_solver(target.solver)
+            state = self.fitted_before(target, stage) if equal_history else self.fitted(target)
+            predictor: Any = (spec, state)
+            if eff_full is None:
+                eff_full = self.evaluate(target, stage, sealed=sealed, equal_history=equal_history)
+        else:
+            predictor = target
+        return _evaluate_stale(
+            predictor,
+            data,
+            self.context,
+            full_evaluation=eff_full,
+            baseline_evaluation=baseline_evaluation,
+            stale_roles=stale_roles,
+            stale_columns=stale_columns,
+            strata=strata,
+            labels=labels,
+            genome=genome,
+        )
+
+    def evaluate_future_ablation(
+        self,
+        target: Genome | Any,
+        stage: str,
+        override: Any,
+        *,
+        full_evaluation: Evaluation | None = None,
+        baseline_evaluation: Evaluation | None = None,
+        strata: np.ndarray | Mapping[str, np.ndarray] | None = None,
+        labels: Mapping[Any, str] | None = None,
+        ablation_name: str = "ablated",
+        equal_history: bool = False,
+        sealed: SealedAccess | None = None,
+    ) -> dict[str, Any]:
+        """Run a generic known-future ablation stress test via ``Origins.with_future_override``."""
+
+        from .probes import evaluate_future_ablation as _evaluate_ablation
+
+        data = self.stage(stage, sealed=sealed)
+        eff_full = full_evaluation
+        genome: Genome | None = None
+        if isinstance(target, Genome):
+            genome = target
+            spec = get_solver(target.solver)
+            state = self.fitted_before(target, stage) if equal_history else self.fitted(target)
+            predictor: Any = (spec, state)
+            if eff_full is None:
+                eff_full = self.evaluate(target, stage, sealed=sealed, equal_history=equal_history)
+        else:
+            predictor = target
+        return _evaluate_ablation(
+            predictor,
+            data,
+            self.context,
+            override,
+            full_evaluation=eff_full,
+            baseline_evaluation=baseline_evaluation,
+            strata=strata,
+            labels=labels,
+            genome=genome,
+            ablation_name=ablation_name,
+        )
 
 
 def reference_scores(bench: Bench, stage: str, *, sealed: SealedAccess | None = None) -> dict[str, float]:

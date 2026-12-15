@@ -1,0 +1,229 @@
+# Conditioned Control World Model task card: AGC 2019 tomato (v2).
+# Forecast indoor air_temperature, vpd_kpa, and co2_concentration at 1, 6, and 24 h
+# conditioned on atomic future setpoints (*_sp action) and 6h synoptic NWP vintages.
+id = "greenhouse.agc2019.tomato.control_climate@1"
+title = "AGC 2019 tomato (v2 control), team AICU: T, VPD, CO2 at 1, 6 and 24 h"
+dataset = "agc_tomato_2019_v2"
+episodes = ["AICU"]
+horizons = [1, 6, 24]
+history_steps = 48
+history_scope = "partition"
+block_steps = 24
+season_steps = 24
+periods = [24, 168]
+strata_column = "override_flag"
+knowledge_files = ["../knowledge_control.md"]
+notes = """
+Conditioned Control World Model (1A + 2A) for lit winter-to-spring tomato compartments:
+predicts air_temperature, vpd_kpa, and co2_concentration conditioned on atomic *_sp setpoints
+(action) and Wageningen 6h synoptic NWP vintages (weather_forecast). Realized *_vip controller
+targets (controller_vip) and radiation-coupled lighting_setpoint (reactive_action) are strictly
+historical-only.
+"""
+
+[[targets]]
+name = "air_temperature"
+weight = 0.3333333333333333
+bounds = [-10.0, 60.0]
+
+[[targets]]
+name = "vpd_kpa"
+weight = 0.3333333333333333
+bounds = [0.0, 6.0]
+
+[[targets]]
+name = "co2_concentration"
+weight = 0.3333333333333333
+bounds = [0.0, 5000.0]
+
+[exogenous]
+roles = [
+    "state", "action", "reactive_action", "controller_vip", "actuator",
+    "outside_weather", "crop", "root_zone", "resource",
+]
+min_coverage = 0.2
+
+[exogenous.max_fill_age]
+state = 6
+action = 6
+reactive_action = 6
+controller_vip = 6
+actuator = 6
+outside_weather = 6
+crop = 168
+root_zone = 168
+resource = 168
+
+[future]
+roles = ["action", "weather_forecast"]
+
+[future.pairings]
+nwp_outside_temperature = "outside_temperature"
+nwp_outside_relative_humidity = "outside_relative_humidity"
+nwp_outside_radiation = "outside_radiation"
+nwp_outside_wind_speed = "outside_wind_speed"
+
+[diagnostics]
+[[diagnostics.transforms]]
+id = "greenhouse.psychrometrics@1"
+temp_target = "air_temperature"
+vpd_target = "vpd_kpa"
+rh_column = "relative_humidity"
+ah_column = "absolute_humidity"
+
+[[probes]]
+name = "heating_to_temp"
+column = "heating_setpoint"
+delta = 2.0
+target = "air_temperature"
+expected_sign = 1
+min_compliance = 0.85
+clip = [5.0, 40.0]
+
+[[probes]]
+name = "heating_to_vpd"
+column = "heating_setpoint"
+delta = 2.0
+target = "vpd_kpa"
+expected_sign = 1
+min_compliance = 0.85
+clip = [5.0, 40.0]
+
+[[probes]]
+name = "ventilation_to_temp"
+column = "ventilation_setpoint"
+delta = 2.0
+target = "air_temperature"
+expected_sign = 1
+min_abs_delta = 0.0
+min_compliance = 0.85
+clip = [5.0, 45.0]
+
+[[probes]]
+name = "co2_to_co2"
+column = "co2_setpoint_effective"
+delta = 200.0
+target = "co2_concentration"
+expected_sign = 1
+min_compliance = 0.85
+clip = [400.0, 5000.0]
+
+[[probes]]
+name = "co2_to_temp_neutral"
+column = "co2_setpoint_effective"
+delta = 200.0
+target = "air_temperature"
+expected_sign = 0
+max_abs_delta = 0.25
+min_compliance = 0.95
+clip = [400.0, 5000.0]
+
+[baselines]
+menu = ["persistence", "seasonal"]
+tie_tolerance = 1e-12
+
+[protocol]
+kind = "four_stage"
+train_fraction = 0.6
+feedback_fraction = 0.5
+development_fraction = 0.2
+feedback_gap = 1
+embargo = 24
+calibration_percent = 70
+
+[gates]
+min_delta = 0.005
+confidence = 0.95
+resamples = 1000
+min_blocks = 8
+moving_block = 3
+min_starts = 4
+cell_alpha = 0.05
+cell_cap = 0.03
+
+# ---- seed methods -----------------------------------------------------------
+[presets.expert]
+solver = "greenhouse.control_profile@1"
+note = "conditioned diurnal-profile + sign-guarded future action/NWP deltas (handles sparse ventilation_setpoint safely)"
+
+[presets.expert.params]
+alpha = 1.0
+ensemble_weight = 0.65
+scale = 1.0
+profile_days = [1, 2]
+thermodynamic_clip = "on"
+
+[presets.expert.params.terms]
+air_temperature = [
+    { op = "trend" },
+    { op = "future_action_step", col = "heating_setpoint", sign = 1, clamp = 10.0, prior_min = 0.02 },
+    { op = "future_action_override", col = "heating_setpoint", sign = 1, clamp = 10.0 },
+    { op = "future_action_step", col = "ventilation_setpoint", sign = 1, clamp = 10.0 },
+    { op = "future_action_override", col = "ventilation_setpoint", sign = 1, clamp = 10.0 },
+    { op = "future_nwp_step", col = "nwp_outside_radiation", past_col = "outside_radiation", sign = 1, clamp = 1000.0 },
+    { op = "future_nwp_override", col = "nwp_outside_radiation", past_col = "outside_radiation", sign = 1, clamp = 1000.0 },
+    { op = "future_nwp_override", col = "nwp_outside_temperature", past_col = "outside_temperature", sign = 1, clamp = 15.0 },
+]
+vpd_kpa = [
+    { op = "trend" },
+    { op = "future_action_step", col = "heating_setpoint", sign = 1, clamp = 10.0, prior_min = 0.003 },
+    { op = "future_action_override", col = "heating_setpoint", sign = 1, clamp = 10.0 },
+    { op = "future_action_override", col = "humidity_deficit_setpoint", sign = 1, clamp = 10.0 },
+    { op = "future_nwp_override", col = "nwp_outside_radiation", past_col = "outside_radiation", sign = 1, clamp = 1000.0 },
+    { op = "future_nwp_override", col = "nwp_outside_relative_humidity", past_col = "outside_relative_humidity", sign = -1, clamp = 60.0 },
+]
+co2_concentration = [
+    { op = "exchange", col = "ventilation_leeward", reference = 400.0 },
+    { op = "exchange", col = "ventilation_windward", reference = 400.0 },
+    { op = "now", col = "outside_radiation" },
+    { op = "now", col = "supplemental_light" },
+    { op = "gap", col = "co2_setpoint_effective" },
+    { op = "future_action_step", col = "co2_setpoint_effective", sign = 1, clamp = 600.0, prior_min = 0.03 },
+    { op = "future_action_override", col = "co2_setpoint_effective", sign = 1, clamp = 600.0 },
+    { op = "future_nwp_override", col = "nwp_outside_radiation", past_col = "outside_radiation", sign = -1, clamp = 1000.0 },
+]
+
+[presets.past_only_expert]
+solver = "greenhouse.diurnal_profile@1"
+note = "past-only diurnal-profile reference (omits sparse ventilation_setpoint for compatibility across all 2019 teams)"
+
+[presets.past_only_expert.params]
+alpha = 0.5
+ensemble_weight = 0.5
+scale = 1.0
+profile_days = [1, 2]
+
+[presets.past_only_expert.params.terms]
+air_temperature = [
+    { op = "trend" },
+    { op = "schedule_step", col = "heating_setpoint" },
+]
+vpd_kpa = [{ op = "trend" }]
+co2_concentration = [
+    { op = "exchange", col = "ventilation_leeward", reference = 400.0 },
+    { op = "exchange", col = "ventilation_windward", reference = 400.0 },
+    { op = "now", col = "outside_radiation" },
+    { op = "now", col = "supplemental_light" },
+    { op = "gap", col = "co2_setpoint_effective" },
+    { op = "schedule_step", col = "co2_setpoint_effective" },
+]
+
+[presets.recipe_seed]
+solver = "recipe_ridge@1"
+note = "target lags, seasonal reference and delta, diurnal phase, 6 h mean"
+
+[presets.recipe_seed.params]
+alpha = 0.1
+anchor = "baseline"
+scale = 0.5
+terms = [
+    { op = "target_lag", k = 0 },
+    { op = "target_lag", k = 1 },
+    { op = "target_lag", k = 2 },
+    { op = "target_lag", k = 3 },
+    { op = "target_lag", k = 24 },
+    { op = "seasonal_reference", period = 24 },
+    { op = "seasonal_delta", period = 24 },
+    { op = "diurnal_sin_cos", period = 24 },
+    { op = "rolling_mean", w = 6 },
+]

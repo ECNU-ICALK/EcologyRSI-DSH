@@ -16,6 +16,7 @@ like the judge counts it (coverage q: objective = q * skill - (1 - q)).
     print(backtest.rolling(Predictor, spec, history, count=3))
 """
 
+import inspect
 import json
 import math
 import re
@@ -145,8 +146,162 @@ def _prepare_history(history: pd.DataFrame) -> pd.DataFrame:
     return history
 
 
-def run(predictor_class, spec, history: pd.DataFrame, start, end) -> dict:
-    """Score one causal window [start, end) of ``history`` using the streaming protocol."""
+def _future_dispatch_mode(fn, base_positional: int) -> str:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return "none"
+    params = list(sig.parameters.values())
+    for param in params:
+        if param.name == "future":
+            if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                return "pos"
+            return "kw"
+    pos_params = [
+        param for param in params
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if len(pos_params) > base_positional or any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in params):
+        return "pos"
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params):
+        return "kw_if_present"
+    return "none"
+
+
+def _invoke_with_future(fn, mode: str, base_args: tuple, future_val):
+    if mode == "kw":
+        return fn(*base_args, future=future_val)
+    if mode == "pos":
+        return fn(*base_args, future_val)
+    if mode == "kw_if_present" and future_val is not None:
+        return fn(*base_args, future=future_val)
+    return fn(*base_args)
+
+
+def load_future(path=None) -> dict | None:
+    """Load ``future_known.npz`` into ``{"time", "columns", "horizons", "values"}``."""
+
+    candidates = [Path(path)] if path is not None else [Path("data/future_known.npz"), Path("../data/future_known.npz")]
+    for candidate in candidates:
+        if candidate.is_file():
+            with np.load(candidate, allow_pickle=False) as stored:
+                times = pd.DatetimeIndex(pd.to_datetime([str(t) for t in stored["time"]]), name="time")
+                cols = [str(c) for c in stored["columns"]]
+                horizons = np.asarray(stored["horizons"], dtype=np.int64)
+                values = np.asarray(stored["values"], dtype=np.float64)
+                return {"time": times, "columns": cols, "horizons": horizons, "values": values}
+    return None
+
+
+def _future_role_map(spec: dict) -> dict[str, str]:
+    roles: dict[str, str] = {}
+    for entry in spec.get("columns") or ():
+        if isinstance(entry, dict) and entry.get("name") and entry.get("role"):
+            roles[str(entry["name"])] = str(entry["role"])
+    for entry in spec.get("known_future_specs") or ():
+        if isinstance(entry, dict) and entry.get("name") and entry.get("role"):
+            roles[str(entry["name"])] = str(entry["role"])
+    return roles
+
+
+def _align_index(values, target_index: pd.Index) -> pd.DatetimeIndex:
+    idx = pd.DatetimeIndex(pd.to_datetime(values))
+    tz = getattr(target_index, "tz", None)
+    if tz is not None and idx.tz is None:
+        return idx.tz_localize(tz)
+    if tz is None and idx.tz is not None:
+        return idx.tz_convert("UTC").tz_localize(None)
+    if tz is not None and idx.tz != tz:
+        return idx.tz_convert(tz)
+    return idx
+
+
+def _align_future_tensor(
+    spec: dict,
+    history: pd.DataFrame,
+    future,
+    step,
+    use_ts_lookup: bool,
+    ts_to_pos: dict | None,
+) -> tuple[list[str], int, np.ndarray | None]:
+    if isinstance(future, (str, Path)):
+        future = load_future(future)
+    if future is None and spec.get("known_future_columns"):
+        loaded = load_future(None)
+        if (
+            loaded is not None
+            and len(loaded["time"]) > 0
+            and set(spec["known_future_columns"]).issubset(set(loaded["columns"]))
+        ):
+            aligned_idx = _align_index(loaded["time"], history.index)
+            if aligned_idx.isin(history.index).any():
+                future = {**loaded, "time": aligned_idx}
+    if isinstance(future, dict) and "values" in future and "columns" in future:
+        fcols = [str(c) for c in future["columns"]]
+        raw_vals = np.asarray(future["values"], dtype=np.float64)
+        if raw_vals.ndim != 3 or not fcols:
+            return [], 0, None
+        max_h = int(raw_vals.shape[1])
+        aligned = np.full((len(history), max_h, len(fcols)), np.nan, dtype=np.float64)
+        ftimes = future.get("time")
+        if ftimes is not None:
+            src_index = _align_index(ftimes, history.index)
+            pos_map = {ts: idx for idx, ts in enumerate(history.index)}
+            for src_i, ts in enumerate(src_index):
+                dst_i = pos_map.get(ts)
+                if dst_i is not None and src_i < raw_vals.shape[0]:
+                    aligned[dst_i] = raw_vals[src_i]
+        elif raw_vals.shape[0] == len(history):
+            aligned[:] = raw_vals
+        return fcols, max_h, aligned
+
+    spec_fcols = [str(c) for c in (spec.get("known_future_columns") or ())]
+    if not spec_fcols:
+        return [], 0, None
+    max_h = max((int(h) for h in (spec.get("horizons") or (1,))), default=1)
+    aligned = np.full((len(history), max_h, len(spec_fcols)), np.nan, dtype=np.float64)
+    col_arrays = {
+        col: history[col].to_numpy(dtype=np.float64)
+        for col in spec_fcols
+        if col in history.columns
+    }
+    if not col_arrays:
+        return spec_fcols, max_h, aligned
+    n = len(history)
+    for pos in range(n):
+        ts = history.index[pos]
+        for h in range(1, max_h + 1):
+            if use_ts_lookup and ts_to_pos is not None:
+                tgt_pos = ts_to_pos.get(ts + step * h)
+            else:
+                tgt_pos = pos + h if pos + h < n else None
+            if tgt_pos is None:
+                continue
+            for c_idx, col in enumerate(spec_fcols):
+                arr = col_arrays.get(col)
+                if arr is not None:
+                    aligned[pos, h - 1, c_idx] = arr[tgt_pos]
+    return spec_fcols, max_h, aligned
+
+
+def run(
+    predictor_class,
+    spec,
+    history: pd.DataFrame,
+    start,
+    end,
+    *,
+    future=None,
+    stale_future: bool = False,
+    stale_roles: tuple[str, ...] = ("action",),
+) -> dict:
+    """Score one causal window [start, end) of ``history`` using the streaming protocol.
+
+    When ``spec`` declares ``known_future_columns`` (or ``future`` is supplied as a path/dict from
+    ``data/future_known.npz``), known-future arrays are strictly masked at ``fit_cutoff`` (during ``fit``)
+    and at ``end`` (during streaming). Set ``stale_future=True`` to replace ``stale_roles`` future columns
+    with yesterday's causal schedule ``x(t + h - season_steps)`` during streaming.
+    """
 
     history = _prepare_history(history)
     start = _align_timestamp(start, history.index)
@@ -157,7 +312,8 @@ def run(predictor_class, spec, history: pd.DataFrame, start, end) -> dict:
     step = pd.Timedelta(spec["step"]) if spec.get("step") else pd.Series(history.index).diff().median()
     use_ts_lookup = pd.notna(step) and step > pd.Timedelta(0)
     fit_cutoff = start - step * embargo_steps if embargo_steps and use_ts_lookup else start
-    fit_part = history[history.index < fit_cutoff]
+    fit_mask = history.index < fit_cutoff
+    fit_part = history[fit_mask]
     embargo_mask = (
         (history.index >= fit_cutoff) & (history.index < start) if (embargo_steps and use_ts_lookup) else None
     )
@@ -166,27 +322,98 @@ def run(predictor_class, spec, history: pd.DataFrame, start, end) -> dict:
         history.mask(pd.Series(embargo_mask, index=history.index)) if has_embargo_gap else history
     )
     window = np.flatnonzero((history.index >= start) & (history.index < end))
+    ts_to_pos = {ts: idx for idx, ts in enumerate(history.index)} if use_ts_lookup else None
+    fcols, max_h, future_aligned = _align_future_tensor(spec, history, future, step, use_ts_lookup, ts_to_pos)
+    fit_future_dict: dict[str, np.ndarray] | None = None
+    if future_aligned is not None and fcols:
+        fit_indices = np.flatnonzero(fit_mask)
+        fit_tensor = future_aligned[fit_indices].copy()
+        fit_end_pos = int(fit_indices[-1]) + 1 if fit_indices.size else 0
+        if use_ts_lookup:
+            fit_times = history.index[fit_indices]
+            for h in range(1, max_h + 1):
+                over = (fit_times + step * h) >= fit_cutoff
+                if np.any(over):
+                    fit_tensor[over, h - 1, :] = np.nan
+        else:
+            for h in range(1, max_h + 1):
+                over = (fit_indices + h) >= fit_end_pos
+                if np.any(over):
+                    fit_tensor[over, h - 1, :] = np.nan
+        fit_future_dict = {col: fit_tensor[:, :, idx].copy() for idx, col in enumerate(fcols)}
+
     predictor = predictor_class(spec)
-    predictor.fit(fit_part.copy())
+    fit_mode = _future_dispatch_mode(predictor.fit, 1)
+    _invoke_with_future(predictor.fit, fit_mode, (fit_part.copy(),), fit_future_dict)
     horizons, targets = spec["horizons"], spec["targets"]
     bounds = spec.get("bounds") or {}
     target_weights = spec.get("target_weights") or {}
     history_steps = max(1, int(spec.get("history_steps", 1)))
     history_scope = str(spec.get("history_scope") or "partition")
+    season_steps = max(1, int(spec.get("season_steps", 24)))
+    role_map = _future_role_map(spec)
+    stale_role_set = set(stale_roles)
+    stale_col_arrays = (
+        {
+            col: stream_history[col].to_numpy(dtype=np.float64)
+            for col in fcols
+            if col in stream_history.columns and role_map.get(col) in stale_role_set
+        }
+        if stale_future and fcols
+        else {}
+    )
     errors = {(t, h): [] for t in targets for h in horizons}
     base = {(t, h): [] for t in targets for h in horizons}
     asked = {(t, h): 0 for t in targets for h in horizons}
     columns = {t: stream_history[t].to_numpy(dtype=float) for t in targets}
-    ts_to_pos = {ts: idx for idx, ts in enumerate(history.index)} if use_ts_lookup else None
     has_step = callable(getattr(predictor, "forecast_step", None))
+    forecast_mode = (
+        _future_dispatch_mode(predictor.forecast_step, 2)
+        if has_step
+        else _future_dispatch_mode(predictor.forecast, 1)
+    )
     first = int(window[0]) if window.size else 0
     last = int(window[-1]) if window.size else -1
+    step_for_idx = step if use_ts_lookup else pd.Timedelta(hours=1)
     for position in window:
         ts = history.index[position]
+        fut_df: pd.DataFrame | None = None
+        if future_aligned is not None and fcols:
+            step_vals = future_aligned[position].copy()
+            for h in range(1, max_h + 1):
+                if (use_ts_lookup and ts + step * h >= end) or (not use_ts_lookup and position + h > last):
+                    step_vals[h - 1, :] = np.nan
+                    continue
+                if stale_col_arrays:
+                    for c_idx, col in enumerate(fcols):
+                        col_arr = stale_col_arrays.get(col)
+                        if col_arr is None:
+                            continue
+                        if h > season_steps:
+                            step_vals[h - 1, c_idx] = np.nan
+                            continue
+                        lag = season_steps - h
+                        if use_ts_lookup and ts_to_pos is not None:
+                            prev_ts = ts - step * lag
+                            if history_scope == "partition" and prev_ts < start:
+                                step_vals[h - 1, c_idx] = np.nan
+                            else:
+                                prev_pos = ts_to_pos.get(prev_ts)
+                                step_vals[h - 1, c_idx] = col_arr[prev_pos] if prev_pos is not None else np.nan
+                        else:
+                            min_p = first if history_scope == "partition" else 0
+                            prev_pos = position - lag
+                            step_vals[h - 1, c_idx] = col_arr[prev_pos] if prev_pos >= min_p else np.nan
+            fut_index = pd.DatetimeIndex([ts + step_for_idx * h for h in range(1, max_h + 1)], name="time")
+            fut_df = pd.DataFrame(step_vals, index=fut_index, columns=fcols)
         if has_step:
-            forecast = predictor.forecast_step(ts, stream_history.iloc[position].to_dict())
+            forecast = _invoke_with_future(
+                predictor.forecast_step, forecast_mode, (ts, stream_history.iloc[position].to_dict()), fut_df
+            )
         else:
-            forecast = predictor.forecast(stream_history.iloc[: position + 1].copy())
+            forecast = _invoke_with_future(
+                predictor.forecast, forecast_mode, (stream_history.iloc[: position + 1].copy(),), fut_df
+            )
         if use_ts_lookup and ts_to_pos is not None:
             hist_positions = []
             hist_ok = True
@@ -368,9 +595,24 @@ def rolling(
     *,
     before=None,
     fit_only: bool = True,
+    future=None,
+    stale_future: bool = False,
+    stale_roles: tuple[str, ...] = ("action",),
 ) -> dict:
     spans = windows(history, count, days, spec.get("step"), before=before, fit_only=fit_only, spec=spec)
-    results = [run(predictor_class, spec, history, start, end) for start, end in spans]
+    results = [
+        run(
+            predictor_class,
+            spec,
+            history,
+            start,
+            end,
+            future=future,
+            stale_future=stale_future,
+            stale_roles=stale_roles,
+        )
+        for start, end in spans
+    ]
     scores = [item["score"] for item in results if item["score"] is not None]
     horizons: dict[str, list[float]] = {}
     for item in results:

@@ -17,7 +17,9 @@ Any failure is answered with {"op": "error", "message": ..., "trace": ...}.
 The predictor's own prints go to stderr so they cannot corrupt the protocol.
 """
 
+import contextlib
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -160,6 +162,99 @@ class History:
         return pd.DataFrame(self.values[: self.size].copy(), index=index, columns=self.columns)
 
 
+def _future_dispatch_mode(fn, base_positional):
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return "none"
+    params = list(sig.parameters.values())
+    for param in params:
+        if param.name == "future":
+            if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                return "pos"
+            return "kw"
+    pos_params = [
+        param for param in params
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if len(pos_params) > base_positional or any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in params):
+        return "pos"
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params):
+        return "kw_if_present"
+    return "none"
+
+
+def _invoke_with_future(fn, mode, base_args, future_val):
+    if mode == "kw":
+        return fn(*base_args, future=future_val)
+    if mode == "pos":
+        return fn(*base_args, future_val)
+    if mode == "kw_if_present" and future_val is not None:
+        return fn(*base_args, future=future_val)
+    return fn(*base_args)
+
+
+def _step_delta(spec, history):
+    raw = spec.get("step") if isinstance(spec, dict) else None
+    if raw:
+        with contextlib.suppress(ValueError):
+            delta = pd.Timedelta(raw)
+            if pd.notna(delta) and delta > pd.Timedelta(0):
+                return delta
+    if history is not None and history.size >= 2:
+        diffs = np.diff(history.times[: history.size])
+        pos = diffs[diffs > np.timedelta64(0, "ns")]
+        if pos.size > 0:
+            return pd.Timedelta(int(np.median(pos.astype(np.int64))), unit="ns")
+    return pd.Timedelta(hours=1)
+
+
+def _load_fit_future(message, future_columns):
+    if not future_columns:
+        return None
+    arr = None
+    fname = message.get("fit_future_file")
+    if isinstance(fname, str) and fname and "/" not in fname and "\\" not in fname and ".." not in fname:
+        path = os.path.join(os.getcwd(), fname)
+        if os.path.isfile(path):
+            with np.load(path, allow_pickle=False) as loaded:
+                arr = np.array(loaded["values"], dtype=float)
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+    elif message.get("fit_future") is not None:
+        raw = message["fit_future"]
+        if raw:
+            arr = np.array(
+                [[[np.nan if v is None else float(v) for v in row] for row in slice_2d] for slice_2d in raw],
+                dtype=float,
+            )
+        else:
+            horizons = message.get("spec", {}).get("horizons") or [1]
+            max_h = max((int(h) for h in horizons), default=1)
+            arr = np.empty((0, max_h, len(future_columns)), dtype=float)
+    if arr is None:
+        return None
+    return {col: arr[:, :, idx].copy() for idx, col in enumerate(future_columns)}
+
+
+def _build_future_frame(when, raw_rows, future_columns, step_delta, tz=None):
+    if raw_rows is None or not future_columns:
+        return None
+    max_h = len(raw_rows)
+    if max_h:
+        arr = np.array(
+            [[np.nan if item is None else float(item) for item in row] for row in raw_rows],
+            dtype=float,
+        )
+    else:
+        arr = np.empty((0, len(future_columns)), dtype=float)
+    origin_ts = pd.Timestamp(when)
+    if tz is not None and origin_ts.tzinfo is None:
+        origin_ts = origin_ts.tz_localize(tz)
+    index = pd.DatetimeIndex([origin_ts + step_delta * h for h in range(1, max_h + 1)], name="time")
+    return pd.DataFrame(arr, index=index, columns=list(future_columns))
+
+
 def _forecast_items(raw):
     if isinstance(raw, (list, tuple)):
         return list(raw)
@@ -168,14 +263,16 @@ def _forecast_items(raw):
     return []
 
 
-def _run_forecast(predictor, history, spec, *, use_step=False):
+def _run_forecast(predictor, history, spec, *, use_step=False, forecast_mode="none", future_frame=None):
     started = time.monotonic()
     try:
         if use_step and history.last_values is not None:
             row_map = dict(zip(history.columns, history.last_values, strict=True))
-            result = predictor.forecast_step(pd.Timestamp(history.last_time), row_map)
+            result = _invoke_with_future(
+                predictor.forecast_step, forecast_mode, (pd.Timestamp(history.last_time), row_map), future_frame
+            )
         else:
-            result = predictor.forecast(history.frame())
+            result = _invoke_with_future(predictor.forecast, forecast_mode, (history.frame(),), future_frame)
         values = {}
         width = len(spec["horizons"])
         for target in spec["targets"]:
@@ -195,6 +292,10 @@ def main():
     predictor = None
     spec = None
     has_step = False
+    forecast_mode = "none"
+    future_columns = []
+    step_delta = pd.Timedelta(hours=1)
+    last_future = None
     while True:
         line = sys.stdin.readline()
         if not line:
@@ -209,20 +310,41 @@ def main():
                 module = importlib.util.module_from_spec(loaded)
                 loaded.loader.exec_module(module)
                 history = History(message["columns"], message["time"], message["rows"], int(message["stream"]))
+                future_columns = list(message.get("future_columns") or spec.get("known_future_columns") or [])
+                step_delta = _step_delta(spec, history)
+                fit_future = _load_fit_future(message, future_columns)
                 predictor = module.Predictor(spec)
                 has_step = callable(getattr(predictor, "forecast_step", None))
-                predictor.fit(history.frame())
+                fit_mode = _future_dispatch_mode(predictor.fit, 1)
+                forecast_mode = (
+                    _future_dispatch_mode(predictor.forecast_step, 2)
+                    if has_step
+                    else _future_dispatch_mode(predictor.forecast, 1)
+                )
+                _invoke_with_future(predictor.fit, fit_mode, (history.frame(),), fit_future)
                 send({"op": "ready", "seconds": round(time.monotonic() - started, 3)})
             except Exception as error:  # every failure is reported to the judge, never raised
                 send(failure(error))
                 return
         elif op == "step":
             history.append(message["time"], message["values"])
-            _run_forecast(predictor, history, spec, use_step=has_step)
+            fut_frame = _build_future_frame(
+                message["time"], message.get("future"), future_columns, step_delta, tz=history.tz
+            )
+            last_future = None
+            _run_forecast(
+                predictor, history, spec, use_step=has_step, forecast_mode=forecast_mode, future_frame=fut_frame
+            )
         elif op == "row":
             history.append(message["time"], message["values"])
+            last_future = _build_future_frame(
+                message["time"], message.get("future"), future_columns, step_delta, tz=history.tz
+            )
         elif op == "forecast":
-            _run_forecast(predictor, history, spec, use_step=has_step)
+            _run_forecast(
+                predictor, history, spec, use_step=has_step, forecast_mode=forecast_mode, future_frame=last_future
+            )
+            last_future = None
         elif op == "end":
             return
 

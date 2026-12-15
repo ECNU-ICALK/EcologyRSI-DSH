@@ -114,6 +114,9 @@ class Stream:
     time: np.ndarray
     values: np.ndarray
     ask: np.ndarray  # stream positions scored by the host, never sent to the predictor
+    future_columns: tuple[str, ...] = ()
+    fit_future: np.ndarray | None = None  # (T_fit, max_h, C_fut), NaN when t + h >= fit_end
+    stage_future: np.ndarray | None = None  # (T_stage, max_h, C_fut), NaN when t + h >= stage_end
 
 
 def episode_of(bench: Bench) -> str:
@@ -126,9 +129,69 @@ def visible_columns(bench: Bench) -> tuple[str, ...]:
     """Targets first, then every column whose role the task admits as an input."""
 
     task, frame = bench.task, bench.frame
-    inputs = sorted(name for name, spec in frame.specs.items()
-                    if spec.role in task.exogenous_roles and name not in task.target_names)
+    excluded = {task.strata_column} if task.strata_column else set()
+    inputs = sorted(
+        name for name, spec in frame.specs.items()
+        if spec.role in task.exogenous_roles
+        and spec.role != "audit"
+        and name not in excluded
+        and name not in task.target_names
+    )
     return (*task.target_names, *inputs)
+
+
+def future_columns(bench: Bench) -> tuple[str, ...]:
+    """Sorted 1D and 3D vintage columns admitted by ``task.known_future_roles`` (never targets/audit/outcome)."""
+
+    task, frame = bench.task, bench.frame
+    if not task.known_future_roles:
+        return ()
+    allowed = set(task.known_future_roles) - {"audit", "outcome"}
+    excluded = set(task.target_names)
+    if task.strata_column:
+        excluded.add(task.strata_column)
+    found: set[str] = set()
+    for name, spec in frame.specs.items():
+        if spec.role in allowed and name not in excluded:
+            found.add(name)
+    for name, spec in frame.vintage_specs.items():
+        if spec.role in allowed and name not in excluded:
+            found.add(name)
+    return tuple(sorted(found))
+
+
+def extract_future_tensor(
+    bench: Bench,
+    episode: str,
+    origin_mask: np.ndarray,
+    boundary_end: int,
+    fcols: Sequence[str],
+) -> np.ndarray:
+    """Build ``(T_origins, max_h, C_fut)`` known-future array, strictly NaN whenever ``t + h >= boundary_end``."""
+
+    frame = bench.frame
+    max_h = bench.task.max_horizon
+    rows = frame.episode_rows(episode)
+    times = frame.time[rows]
+    ep_len = int(times.shape[0])
+    origin_idx = np.flatnonzero(origin_mask)
+    out = np.full((origin_idx.size, max_h, len(fcols)), np.nan, dtype=np.float64)
+    if origin_idx.size == 0 or not fcols:
+        return out
+    origin_times = times[origin_idx]
+    for h in range(1, max_h + 1):
+        target_idx = origin_idx + h
+        ok = (target_idx < ep_len) & ((origin_times + h) < boundary_end)
+        if not np.any(ok):
+            continue
+        for c_idx, col in enumerate(fcols):
+            if col in frame.vintages:
+                vintage = frame.vintages[col][rows]
+                if h <= vintage.shape[1]:
+                    out[ok, h - 1, c_idx] = vintage[origin_idx[ok], h - 1]
+            else:
+                out[ok, h - 1, c_idx] = frame.columns[col][rows][target_idx[ok]]
+    return out
 
 
 def timestamps(steps: np.ndarray, step: str) -> np.ndarray:
@@ -141,7 +204,7 @@ def iso(steps: np.ndarray, step: str) -> list[str]:
 
 def predictor_spec(bench: Bench) -> dict[str, Any]:
     task, frame = bench.task, bench.frame
-    return {
+    out: dict[str, Any] = {
         "task": task.id,
         "title": task.title,
         "targets": list(task.target_names),
@@ -155,6 +218,22 @@ def predictor_spec(bench: Bench) -> dict[str, Any]:
                      "label": frame.specs[name].label, "target": name in task.target_names}
                     for name in visible_columns(bench)],
     }
+    fcols = future_columns(bench)
+    if fcols:
+        out["known_future_columns"] = list(fcols)
+        out["known_future_specs"] = [
+            {
+                "name": name,
+                "role": (frame.specs[name] if name in frame.specs else frame.vintage_specs[name]).role,
+                "unit": (frame.specs[name] if name in frame.specs else frame.vintage_specs[name]).unit,
+                "label": (frame.specs[name] if name in frame.specs else frame.vintage_specs[name]).label,
+                "vintage": name in frame.vintages,
+            }
+            for name in fcols
+        ]
+    if task.future_pairings:
+        out["future_pairings"] = dict(task.future_pairings)
+    return out
 
 
 def _calibration_pre_split(
@@ -254,6 +333,14 @@ def calibration_pre_stage(bench: Bench) -> tuple[tuple[int, int], StageData] | N
         cells = bench.task.cells
         observed = np.stack([origins.label(cell.target, cell.horizon) for cell in cells])
         naive = baseline_values(origins, bench.task, bench.baselines)
+        strata: np.ndarray | None = None
+        if bench.task.strata_column and bench.task.strata_column in bench.frame.columns:
+            strata = np.stack(
+                [
+                    origins.audit(bench.task.strata_column, h=cell.horizon, mode=bench.task.strata_mode)
+                    for cell in cells
+                ]
+            )
         data = StageData(
             name=PRE_LOCAL_STAGE,
             origins=origins,
@@ -263,6 +350,7 @@ def calibration_pre_stage(bench: Bench) -> tuple[tuple[int, int], StageData] | N
             blocks=stage_blocks,
             scales=np.array([bench.scales[cell.target] for cell in cells]),
             weights=np.array([bench.task.cell_weight(cell) for cell in cells]),
+            strata=strata,
         )
         bench._stages[PRE_LOCAL_STAGE] = data
         return interval, data
@@ -310,7 +398,7 @@ def calibration_fit_prefix_data(bench: Bench) -> dict[str, Any]:
         ).astype(float, copy=False)
     else:
         selected_values = np.empty((selected_times.size, 0), dtype=float)
-    return {
+    result = {
         "task_id": bench.task.id,
         "episode": episode,
         "stage": "calibration_fit_prefix",
@@ -326,6 +414,12 @@ def calibration_fit_prefix_data(bench: Bench) -> dict[str, Any]:
         "has_calibration_pre": has_pre,
         "rows": int(selected_times.size),
     }
+    fcols = future_columns(bench)
+    if fcols:
+        boundary_end = int(selected_times[-1]) + 1 if selected_times.size else int(fit_start)
+        result["future_columns"] = fcols
+        result["fit_future"] = extract_future_tensor(bench, episode, keep, boundary_end, fcols)
+    return result
 
 
 def stage_stream(bench: Bench, stage: str, *, sealed: SealedAccess | None = None) -> tuple[Stream, StageData]:
@@ -348,7 +442,24 @@ def stage_stream(bench: Bench, stage: str, *, sealed: SealedAccess | None = None
     ask = np.searchsorted(stream_time, data.time)
     if ask.size and (ask.max() >= stream_time.size or np.any(stream_time[ask] != data.time)):
         raise ValueError(f"{stage}: eligible origins are not rows of the stage")
-    return Stream(stage, columns, times[before], values[before], stream_time, values[inside], ask), data
+    fcols = future_columns(bench)
+    fit_future: np.ndarray | None = None
+    stage_future: np.ndarray | None = None
+    if fcols:
+        fit_future = extract_future_tensor(bench, episode, before, start, fcols)
+        stage_future = extract_future_tensor(bench, episode, inside, end, fcols)
+    return Stream(
+        stage,
+        columns,
+        times[before],
+        values[before],
+        stream_time,
+        values[inside],
+        ask,
+        future_columns=fcols,
+        fit_future=fit_future,
+        stage_future=stage_future,
+    ), data
 
 
 def _rows(values: np.ndarray) -> list[list[float | None]]:
@@ -548,6 +659,11 @@ def _execute_judge_tool_call(
     try:
         # Intentionally pass raw stage arrays WITHOUT stream.ask so the broker can never
         # filter dense stage warmup by scored origins.
+        extra_future: dict[str, Any] = {}
+        if stream.future_columns or stream.stage_future is not None or stream.fit_future is not None:
+            extra_future["future_columns"] = stream.future_columns
+            extra_future["fit_future"] = stream.fit_future
+            extra_future["stage_future"] = stream.stage_future
         return broker.handle_judge_call(
             method,
             payload,
@@ -565,6 +681,7 @@ def _execute_judge_tool_call(
             context=model_context,
             timeout=timeout,
             cancel=cancel,
+            **extra_future,
         )
     except (Cancelled, SlotCancelled):
         raise
@@ -602,6 +719,11 @@ def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], 
             model_context: Any | None = None) -> Run:
     shutil.copyfile(resources.files("ecogym.episodes").joinpath("predictor_runner.py"), run_dir / RUNNER)
     (run_dir / "tmp").mkdir(exist_ok=True)
+    fit_future_file: str | None = None
+    if stream.future_columns and stream.fit_future is not None and stream.fit_future.size > 50_000:
+        fit_future_file = "_ecogym_fit_future.npz"
+        with (run_dir / fit_future_file).open("wb") as fstream:
+            np.savez(fstream, values=np.ascontiguousarray(stream.fit_future, dtype=np.float64))
     models_active = bool(model_context is not None and getattr(model_context, "enabled", False))
     protocol = judge_protocol_for(models_active)
     ipc_dir: Path | None = None
@@ -772,8 +894,21 @@ def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], 
                 return None
 
     try:
-        program.send({"op": "start", "spec": spec, "columns": list(stream.columns), "time": iso(stream.fit_time, step),
-                      "rows": _rows(stream.fit_values), "stream": int(stream.time.size)})
+        start_msg: dict[str, Any] = {
+            "op": "start",
+            "spec": spec,
+            "columns": list(stream.columns),
+            "time": iso(stream.fit_time, step),
+            "rows": _rows(stream.fit_values),
+            "stream": int(stream.time.size),
+        }
+        if stream.future_columns:
+            start_msg["future_columns"] = list(stream.future_columns)
+            if fit_future_file is not None:
+                start_msg["fit_future_file"] = fit_future_file
+            elif stream.fit_future is not None:
+                start_msg["fit_future"] = [_rows(slice_2d) for slice_2d in stream.fit_future]
+        program.send(start_msg)
         reply = await_reply(limits.fit_seconds, None)
         stop_if_cancelled()
         if not reply or reply.get("op") != "ready":
@@ -785,9 +920,14 @@ def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], 
             asked = {int(position): index for index, position in enumerate(stream.ask)}
             stamps = iso(stream.time, step)
             rows = _rows(stream.values)
+            has_stage_future = bool(stream.future_columns and stream.stage_future is not None)
             for position, row in enumerate(rows):
                 stop_if_cancelled()
-                if not program.send({"op": "step", "time": stamps[position], "values": row}):
+                step_msg: dict[str, Any] = {"op": "step", "time": stamps[position], "values": row}
+                if has_stage_future:
+                    assert stream.stage_future is not None
+                    step_msg["future"] = _rows(stream.stage_future[position])
+                if not program.send(step_msg):
                     status = "crashed"
                     break
                 reply = await_reply(limits.forecast_seconds, position)
@@ -858,16 +998,26 @@ def score(bench: Bench, data: StageData, run: Run, label: str) -> Evaluation:
     """An ``Evaluation`` of the run's forecasts, clipped like any solver's."""
 
     task = bench.task
-    rows, clipped = [], []
+    rows, raw_rows, clipped = [], [], []
     for cell in data.cells:
-        values = run.predicted[task.target_names.index(cell.target), task.horizons.index(cell.horizon)]
+        values = np.asarray(
+            run.predicted[task.target_names.index(cell.target), task.horizons.index(cell.horizon)],
+            dtype=np.float64,
+        )
         target = task.target(cell.target)
         lo = -np.inf if target.lo is None else target.lo
         hi = np.inf if target.hi is None else target.hi
         bounded = np.clip(values, lo, hi)
         clipped.append(int(np.sum(np.isfinite(values) & (bounded != values))))
+        raw_rows.append(values.copy())
         rows.append(bounded)
-    return Evaluation(Genome(SUBMISSION, {"label": label}), data, np.stack(rows), np.array(clipped))
+    return Evaluation(
+        Genome(SUBMISSION, {"label": label}),
+        data,
+        np.stack(rows),
+        np.array(clipped),
+        raw_predicted=np.stack(raw_rows),
+    )
 
 
 def missing(data: StageData, label: str = "missing") -> Evaluation:
@@ -1037,7 +1187,8 @@ def reference_scores(bench: Bench, stage: str) -> dict[str, float]:
 
 __all__ = ["DEFAULT_TOOL_CALL_SECONDS", "HOST_SENSITIVE", "JUDGE_PROTOCOL", "JUDGE_PROTOCOL_MODELS",
            "PRE_LOCAL_STAGE", "SUBMISSION", "Limits", "Run", "Stream", "average",
-           "calibration_fit_prefix_data", "calibration_pre_stage", "file_digest", "judge", "judge_program",
+           "calibration_fit_prefix_data", "calibration_pre_stage", "extract_future_tensor", "file_digest",
+           "future_columns", "judge", "judge_program",
            "judge_protocol_for", "judge_steady", "load_predictions",
            "missing", "predictor_spec", "reference_scores", "report_of", "run_predictor", "save_predictions",
            "score", "score_usable", "stage_stream", "timestamps", "visible_columns"]

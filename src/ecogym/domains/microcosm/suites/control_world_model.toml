@@ -1,0 +1,34 @@
+# Standalone Microcosm v2 Control World Model suite: 4 training tasks + 2 complementary OOD holdouts.
+#
+# Combines cross-treatment pooled community generalization (B1_POOLED, B2_POOLED) with
+# orthogonal out-of-distribution treatment generalization (B1_OOD_A, B2_OOD_A), holding out
+# the complementary OOD treatment folds (B1_OOD_B, B2_OOD_B) whose model_selection wells
+# are 100% treatment-disjoint from the training OOD folds.
+id = "microcosm.control.world_model@1"
+title = "微宇宙控制世界模型（跨处理池化 + 正交 OOD 泛化）：两批次、六任务"
+repeats = 2
+notes = """
+Microcosm v2 Control World Model standalone suite (state + known_future daily control -> future species state).
+Training (4): B1_POOLED (unseen communities across all 8 T x L x P treatments), B1_OOD_A (Resolution III
+half-fraction E_seen={1,4,6,7} -> unseen E_unseen={2,3,5,8}), B2_POOLED (unseen communities across all 16
+Light Color x N x P & Light Intensity treatments), B2_OOD_A (unseen Color x N x P + interior 3ND/6ND).
+Holdout (2): complementary OOD treatment folds B1_OOD_B (E_seen={2,3,5,8} -> {1,4,6,7}) and B2_OOD_B
+(9ND extrapolation + complementary Color x N x P).
+"""
+train = [
+    "microcosm.b1.control@1",
+    "microcosm.b1.control@1:B1_OOD_A",
+    "microcosm.b2.control@1",
+    "microcosm.b2.control@1:B2_OOD_A",
+]
+holdout = [
+    "microcosm.b1.control@1:B1_OOD_B",
+    "microcosm.b2.control@1:B2_OOD_B",
+]
+
+[gates]
+test = "t"
+min_delta = 0.005
+confidence = 0.95
+resamples = 2000
+task_cap = 0.03

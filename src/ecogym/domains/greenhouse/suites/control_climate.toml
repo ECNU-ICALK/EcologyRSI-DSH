@@ -1,0 +1,38 @@
+# Greenhouse v2 Control World Model suite: 8 training compartments + 2 high-dynamic holdouts.
+#
+# Uses the signed-rank gate over eight training compartments (four AGC 2018 cucumber +
+# four AGC 2019 tomato) and holds out two high-dynamic override compartments:
+# - Sonoma (AGC 2018 cucumber): frequent schedule overrides (50%+ override share, low weather R² = 0.042).
+# - Automatoes (AGC 2019 tomato): high-dynamic heating/CO2 overrides + severe ventilation_setpoint
+#   missingness regime shift (92% missing in calibration_fit -> 0% in model_selection), with low
+#   4-atomic-action weather reactivity (R² = 0.134) once lighting_setpoint is kept historical-only.
+id = "greenhouse.control.climate@1"
+title = "温室控制世界模型（八个训练隔间、高动态留出、符号秩检验）：两季作物、十个隔间"
+repeats = 2
+notes = """
+Training: cucumber 2018 AiCU, DeepGreens, Croperators and iGrow; tomato 2019 AICU, Digilog, IUACAAS and TheAutomators.
+Holdout (high-dynamic): cucumber 2018 Sonoma; tomato 2019 Automatoes.
+Note: TheAutomators exhibits residual weather reactivity in *_sp (4-action R² = 0.446); pair skill
+with Routine/Override stratification, Stale-Future stress testing, and Counterfactual Monotonicity Probes.
+"""
+train = [
+    "greenhouse.agc2018.cucumber.control_climate@1",
+    "greenhouse.agc2018.cucumber.control_climate@1:DeepGreens",
+    "greenhouse.agc2018.cucumber.control_climate@1:Croperators",
+    "greenhouse.agc2018.cucumber.control_climate@1:iGrow",
+    "greenhouse.agc2019.tomato.control_climate@1",
+    "greenhouse.agc2019.tomato.control_climate@1:Digilog",
+    "greenhouse.agc2019.tomato.control_climate@1:IUACAAS",
+    "greenhouse.agc2019.tomato.control_climate@1:TheAutomators",
+]
+holdout = [
+    "greenhouse.agc2018.cucumber.control_climate@1:Sonoma",
+    "greenhouse.agc2019.tomato.control_climate@1:Automatoes",
+]
+
+[gates]
+test = "signed_rank"
+min_delta = 0.005
+confidence = 0.95
+resamples = 2000
+task_cap = 0.03

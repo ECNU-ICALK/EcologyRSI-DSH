@@ -1,0 +1,40 @@
+# Cross-domain Control World Model (v2) suite: 4 Greenhouse v2 + 4 Microcosm v2 training tasks, 4 holdouts.
+#
+# Unifies the two EcologyRSI-DSH domains under one conditioned world-model contract:
+#   state(<=t) + known_future_control(t+1..t+h) -> state(t+h)
+# Eight training tasks split 50/50 across hourly greenhouse climate control (setpoints + 6h synoptic NWP)
+# and daily microcosm ecological dynamics (atomic dilution events + factorial environmental controls),
+# providing exact Wilcoxon signed-rank statistical power alongside four challenging holdouts.
+id = "ecology.control.cross_domain@1"
+title = "跨领域控制世界模型（4 温室 v2 + 4 微宇宙 v2、符号秩检验）：四数据集、十二任务"
+repeats = 2
+notes = """
+Balanced cross-domain Control World Model v2 benchmark (50% Greenhouse v2 + 50% Microcosm v2).
+Training (8): Greenhouse cucumber 2018 (AiCU, DeepGreens) + tomato 2019 (AICU, Digilog);
+Microcosm Block 1 (B1_POOLED, B1_OOD_A) + Block 2 (B2_POOLED, B2_OOD_A).
+Holdout (4): High-dynamic greenhouse compartments (Sonoma, Automatoes) + complementary microcosm
+OOD treatment folds (B1_OOD_B, B2_OOD_B).
+"""
+train = [
+    "greenhouse.agc2018.cucumber.control_climate@1",
+    "greenhouse.agc2018.cucumber.control_climate@1:DeepGreens",
+    "greenhouse.agc2019.tomato.control_climate@1",
+    "greenhouse.agc2019.tomato.control_climate@1:Digilog",
+    "microcosm.b1.control@1",
+    "microcosm.b1.control@1:B1_OOD_A",
+    "microcosm.b2.control@1",
+    "microcosm.b2.control@1:B2_OOD_A",
+]
+holdout = [
+    "greenhouse.agc2018.cucumber.control_climate@1:Sonoma",
+    "greenhouse.agc2019.tomato.control_climate@1:Automatoes",
+    "microcosm.b1.control@1:B1_OOD_B",
+    "microcosm.b2.control@1:B2_OOD_B",
+]
+
+[gates]
+test = "signed_rank"
+min_delta = 0.005
+confidence = 0.95
+resamples = 2000
+task_cap = 0.03

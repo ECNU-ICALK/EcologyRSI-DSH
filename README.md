@@ -6,7 +6,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![macOS & Linux](https://img.shields.io/badge/sandbox-macOS%20%26%20Linux-555555)
 ![Domains: Greenhouse & Microcosm](https://img.shields.io/badge/domains-Greenhouse%20%26%20Microcosm-0e8a16)
-![Tests: 842 passed](https://img.shields.io/badge/tests-842%20passed-2ea44f)
+![Tests: 842+ passed](https://img.shields.io/badge/tests-842%2B%20passed-2ea44f)
 ![DeepSeek Harness 0.2.2-rc.5](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-4d6bfe)
 
 ecogym 是一个面向生态与农业时间序列预测的**自进化研究训练场**。给定一组生态预测任务（如温室室内气候 1/6/24 小时预报，或微宇宙藻类群落 1–3 天多种群丰度预报），框架会持续运转两层闭环：
@@ -29,6 +29,7 @@ ecogym 是一个面向生态与农业时间序列预测的**自进化研究训�
 - **有限宽度 Top-K 束进化 × 代内小批接力**：`--beam-width 2..4` 将固定候选预算均分给 Top-K 互异精英父代并行推进而不膨胀回合数；`--relay-stages 2|3` 在互补小批任务上快筛并支持中间阶段踏脚石跨批复核，两者联用时自动预留携带槽位保活束宽。
 - **可验证进化经验闭环（VEEL）**：每代自动生成分组数据图谱（`data_atlas.md`）、四维归因账本（`attribution_ledger.md`）、演化谱系（`lineage_chain.md`）、试验日志（`trial_journal.md`）与防幻觉经验库（`experience_bank.md`），内置冷启动基线错配检测（`local_baseline_mismatch`）防止误证伪核心机制。
 - **双内置生态领域（微宇宙开箱即跑）**：框架代码严格零领域硬编码，内置**温室气候**（AGC 2018 黄瓜 + 2019 番茄）与**微宇宙藻类群落**（内嵌实验 CSV，零额外下载开箱即跑）两个领域及跨领域套件。
+- **v2 可控生态世界模型（双域统一 `known_future` 范式，v1 零破坏）**：完整保留全部 v1 数据集与 `@1` 基准（`ecogym.frame/1` 与 `tests/ecogym/golden/*.json` SHA-256 金标准逐位锁定），新增统一世界模型范式（`当前状态 + 未来控制序列 known_future -> 未来状态`），支持 3D `vintages` 天气预报账本、零泄漏边界掩码、目标时刻与 `interval_any` 跨时距分层、反事实单调性探针、失效/未通知控制突袭压测、非共线热力学/生态不变量诊断，以及内置 TSFM 工具层（Chronos-2/3）`col_{ci}` 历史↔未来配对协变量键对齐。
 - **跨平台隔离沙箱与 Colab 远程代理**：支持 macOS `sandbox-exec` 与 Linux `bwrap` 隔离沙箱；所有模型调用经本机网关转发（支持 FIFO 排队、AIMD 429 退避、精确 `lost_seconds` 卡顿记账与超时重跑），真实密钥绝不进入沙箱；支持 `ecogym dsh remote` 直连远程 Colab/Linux `ecogym serve`。
 - **哈希链账本与可视化诊断面板**：全部事件写入只追加、带哈希链的 SQLite 账本（`ecogym verify` 同时检测哈希篡改与序号空缺），支持随时中断与冻结计划续跑；DSH 面板提供按代曲线、逐任务热图、回合轨迹、代内接力表、版本谱系与实时进度视图。
 
@@ -36,8 +37,8 @@ ecogym 是一个面向生态与农业时间序列预测的**自进化研究训�
 
 ## 目录
 
-- [数据集、划分与评测指标](#数据集划分与评测指标)：用到的 4 份数据集、时间 × 任务双重训练/验证/测试划分、三层评测指标与判定标准
-- [实测结果](#实测结果)：双域自主进化实测、温室长期封存期验证与双域外部 SOTA 基线横向对比
+- [数据集、划分与评测指标](#数据集划分与评测指标)：4 份 v1 预测数据集 + 4 份 v2 可控世界模型数据集、时间 × 任务双重训练/验证/测试划分、三层评测指标与判定标准
+- [实测结果](#实测结果)：双域自主进化实测、双域外部 SOTA 基线横向对比与 v2 可控世界模型开发期基线验证
 - [面板预览](#面板预览dsh生态进化插件)
 - [快速开始](#快速开始)
 - [核心概念](#核心概念)
@@ -58,7 +59,9 @@ ecogym 是一个面向生态与农业时间序列预测的**自进化研究训�
 
 一句话概括任务：**给智能体生态系统的历史观测，让它写出严格因果的预测程序预测未来若干步指标；再在「时间 × 任务」双重防泄漏划分上，用相对朴素基线的误差降幅（`skill`）与统计检验评判每一代 Harness 的真实泛化能力。**
 
-### 1. 内置数据集（2 大领域、4 份真实数据）
+### 1. 内置数据集（2 大领域、v1 预测 + v2 可控世界模型）
+
+#### 1.1 v1 生态时间序列预测数据集（SHA-256 金标准逐位锁定，零破坏）
 
 | 数据集 ID（领域） | 获取与步长 / 规模 | 实例（Episode） | 预测目标 × 时距（计分格） | 核心机制与难点 |
 | --- | --- | --- | --- | --- |
@@ -67,7 +70,19 @@ ecogym 是一个面向生态与农业时间序列预测的**自进化研究训�
 | **`microcosm_algae_b1_2026`**<br>微宇宙藻类群落 | **已内嵌，开箱即跑**<br>`1d`，每工况 42 孔 × 12 天（`504` 有效行） | 温 × 光 × 磷配对 **4 工况**（`B1_T25/T35_L0/L9`） | **5 × 3 = 15 格**：5 种微藻 `log₁₀(1+计数)`；`h = 1, 2, 3d` | Day 6→7 已知 25× 脉冲稀释、未接种结构零、种间竞争；孔间插 3 天 `NaN` 防穿越 |
 | **`microcosm_algae_b2_2026`**<br>微宇宙藻类群落 | **已内嵌，开箱即跑**<br>`1d`，每工况 40 活跃孔 × 12 天（`480` 有效行） | 光色 × N/P 与光强梯度 **8 工况**（`B2_RD/BU/RB_*`、`WT_*`） | **4 × 3 = 12 格**：Block 2 为 4 种活跃微藻（排除 S3）；`h = 1, 2, 3d` | 同上 + 约 `3.4%` 采图缺失记为 `NaN` |
 
-> 加载温室低频表时自动叠加可用性延迟（`24h`/`168h`），杜绝提前读取汇总列；微宇宙每孔 12 天后插 3 天 `NaN` 隔离带，保证五段切分严格落在完整孔边界上。
+> 加载温室低频表时自动叠加可用性延迟（`24h`/`168h`），杜绝提前读取汇总列；微宇宙每孔 12 天后插 3 天 `NaN` 隔离带，保证五段切分严格落在完整孔边界上。全部 v1 数据集、`@1` 基准与 `ecogym.frame/1` 缓存格式保持零破坏，由 `tests/ecogym/golden/*.json` SHA-256 金标准逐位锁定。
+
+#### 1.2 v2 可控生态世界模型数据集（`当前状态 + 未来控制序列 known_future -> 未来状态`）
+
+| 数据集 ID（领域） | 获取与步长 / 规模 | 实例（Episode） | 预测目标 × 时距（计分格） | `known_future` 控制序列与核心机制 |
+| --- | --- | --- | --- | --- |
+| **`agc_cucumber_2018_v2`**<br>温室控制世界模型 | [AGC 2018](https://doi.org/10.4121/uuid:e4987a7b-04dd-4c89-9b18-883aad30ba9a)（需下载）<br>`1h`（5 分钟预聚合清洗），115 天 | **5 隔间**（`AiCU`/`DeepGreens`/`Croperators`/`Sonoma`/`iGrow`） | **3 × 3 = 9 格**：`air_temperature`、`vpd_kpa`、`co2_concentration`；`h = 1, 6, 24h` | 4 原子设定值 `action` + 4 通道 6h 周期 3D `vintages` NWP；`HumDef_Vip` 单位对齐与 `Routine/Override` 目标时刻分层 |
+| **`agc_tomato_2019_v2`**<br>温室控制世界模型 | [AGC 2019](https://doi.org/10.4121/uuid:88d22c60-21b3-4ea8-90db-20249a5be2a7)（需下载）<br>`1h`（5 分钟预聚合清洗），166 天 | **5 隔间**（`AICU`/`Automatoes`/`Digilog`/`IUACAAS`/`TheAutomators`） | **3 × 3 = 9 格**：同上；`h = 1, 6, 24h` | 同上 4 原子 `*_sp` + 3D NWP；严格隔离 `*_vip`（`controller_vip`）与辐射联锁 `lighting_setpoint`（`reactive_action`）仅作历史输入 |
+| **`microcosm_algae_b1_2026_v2`**<br>微宇宙控制世界模型 | **已内嵌，开箱即跑**<br>`1d`，每实例 168 孔（21 群落 × 8 处理，零切孔 `48/32/32/32/24`） | **3 等长实例**：`B1_POOLED` + 互补正交 `B1_OOD_A` / `B1_OOD_B` | **5 × 3 = 15 格**：5 种微藻 `log₁₀(1+计数)`；`h = 1, 2, 3d` | 统一原子逐日 `dilution_event`（Day 7 为 1）+ 未来温×光×磷 `environment`；`B1_OOD_A/B` 测 100% 未知控制组合外推 |
+| **`microcosm_algae_b2_2026_v2`**<br>微宇宙控制世界模型 | **已内嵌，开箱即跑**<br>`1d`，每实例 320 孔（20 活跃群落 × 16 处理，零切孔 `96/64/48/64/48`） | **3 等长实例**：`B2_POOLED` + 互补正交 `B2_OOD_A` / `B2_OOD_B` | **4 × 3 = 12 格**：4 活跃微藻 `log₁₀(1+cells/mL)`（排除 S3）；`h = 1, 2, 3d` | 同上原子逐日 `dilution_event` + 光色×N/P×光强未来控制；`B2_OOD_A/B` 测未知组合与 `3ND/6ND` 插值 / `9ND` 外推 |
+
+- **温室 v2 世界模型机制**：`greenhouse_tables` 加载器在小时聚合前完成 **5 分钟预聚合清洗**（`CO₂` `0/300 ppm` 关闭哨兵、`PipeLow=0°C` 关闭管温、2019 `Cum_irr` 午夜归零与跨作物单位对齐）；Wageningen 6 小时同化周期（`00/06/12/18 Europe/Amsterdam`）+ **晴空指数 $k_t$ 物理有界**（夜间严零、周期内逐位一致防滑动均值作弊、1/6/24h RMSE 单调退化）的 3D NWP `vintages`；跨作物统一 **4 个原子设定值动作**（`heating_setpoint`/`ventilation_setpoint`/`humidity_deficit_setpoint`/`co2_setpoint_effective`，`reactive_action`/`controller_vip`/`crop_state`/`outcome`/`audit` 严格隔离）；主目标 `T / VPD / CO₂` 配套 `greenhouse.psychrometrics@1` **非共线重构 `RH` / 守恒 `AH` 与裁剪前热力学违约（$0 \le \text{VPD} \le e_s(T)$）诊断**；`override_flag` 目标时刻 **`Routine/Override` 分层**、5 项**反事实物理单调性探针**与 **`Stale-Schedule`（昨日设定值替换）突袭压测**；内置 TSFM 工具层（Chronos-2/3）通过 **`col_{ci}` 历史↔未来协变量键对齐**保留配对通道并规避冬季分位缩尾断崖。详见 [温室 v2 领域说明](src/ecogym/domains/greenhouse/knowledge_control.md)。
+- **微宇宙 v2 世界模型机制**：移除 v1 时距硬编码前瞻列，统一为单列原子逐日 **`dilution_event`**（`role="action"`）+ 未来实验环境控制（`role="environment"`）；采用社区外层、处理内层的 15 天孔槽（12 天有效 + 3 天 `NaN` 隔离带），提供**零切孔跨工况联合**（`B1_POOLED`/`B2_POOLED`）与 **100% 未知控制组合外推**（Resolution III $2^{3-1}$ 互补半因子 `B1_OOD_A/B` 与满秩 8-vs-8 `B2_OOD_A/B`），完整保持 v1 封存群落隔离且五段均覆盖全部物种；启用 **`strata_mode="interval_any"` 跨时距稀释冲击分层**（`h=1` Day 6、`h=2` Days 5–6、`h=3` Days 4–6）；配套 **`perturb_mode="step_1"` 单步稀释脉冲与 `condition_gt`/`condition_eq` 接种条件过滤**的生态反事实探针（B1 16 项 / B2 14 项）、`microcosm.ecology@1` **裁剪前越界/未接种严零与群落总密度重构诊断**，以及 `Bench.evaluate_future_ablation` **未通知稀释（Unannounced-Dilution）压测**。详见 [微宇宙 v2 领域说明](src/ecogym/domains/microcosm/knowledge_control.md)。
 
 ### 2. 训练 / 验证 / 测试双重防泄漏划分
 
@@ -97,6 +112,9 @@ flowchart LR
 | `microcosm.community@1`（推荐·内嵌） | **8 训练 / 4 留出** | B1 `T25_L0/T35_L0/T25_L9` + B2 `RD_N100/RD_N001/BU_N100/RB_N001/WT_L0_L3` | B1 `T35_L9`、B2 `BU_N001/RB_N100/WT_L6_L9` | `repeats=2`，符号秩 95% |
 | `ecology.cross_domain@1` | **8 训练（4 温室 + 4 微宇宙）/ 6 留出** | 两域各 4 核心任务 | 两域共 6 留出任务 | `repeats=2`，符号秩 95% |
 | `ecology.all@1` / `greenhouse.climate@1` | `16 / 6`（全领域）与 `4 / 6`（轻量温室） | 合并全部训练任务 / 4 核心温室隔间 | 全部 6 留出 / 其余 6 隔间 | 符号秩 / 配对 t 95% |
+| `greenhouse.control.climate@1`（v2 温室控制） | **8 训练 / 2 高动态留出** | 2018 `AiCU/DeepGreens/Croperators/iGrow` + 2019 `AICU/Digilog/IUACAAS/TheAutomators` | 2018 `Sonoma`、2019 `Automatoes` | `repeats=2`，符号秩 95% |
+| `microcosm.control.world_model@1`（v2 微宇宙控制·内嵌） | **4 训练 / 2 OOD 留出** | `B1_POOLED`、`B1_OOD_A`、`B2_POOLED`、`B2_OOD_A` | `B1_OOD_B`、`B2_OOD_B` | `repeats=2`，配对 t 95% |
+| `ecology.control.cross_domain@1`（v2 跨领域控制） | **8 训练（4 温室 v2 + 4 微宇宙 v2）/ 4 留出** | 2018 `AiCU/DeepGreens` + 2019 `AICU/Digilog` + `B1/B2_POOLED` + `B1/B2_OOD_A` | `Sonoma`、`Automatoes`、`B1_OOD_B`、`B2_OOD_B` | `repeats=2`，符号秩 95% |
 
 ### 3. 评测指标与三层门控
 
@@ -337,6 +355,47 @@ flowchart LR
 
 </details>
 
+### 3. v2 可控生态世界模型开发期基线验证（仅 `model_selection`，未触碰封存期）
+
+> **声明**：以下全部为**开发期 `model_selection` 隐藏期**的确定性内置基线验证结果（温室 v2 基于本机缓存 dev-split 升级验证，微宇宙 v2 基于内嵌真实实验数据），**全程未触碰 `validation` / `final_test` 封存期**。
+
+| 领域 / v2 套件 | 内置条件专家 vs 纯历史参照 | 控制条件增益（相对 `past_only_expert`） | 反事实探针通过率 | 非共线 / 生态违约 | 压测退化验证 |
+| --- | --- | --- | --- | --- | --- |
+| **温室 v2（10 隔间）**<br>`greenhouse.control.climate@1` | `greenhouse.control_profile@1`<br>vs `past_only_expert` | **10/10 隔间全胜**<br>8 训均分 **`+0.2307`** vs `+0.1465`（**`+0.0841`**）；2 留出 **`+0.2280`** vs `+0.1353`（**`+0.0928`**）；单隔间增益 `+0.0195 ~ +0.1895` | **10/10 隔间 0 失败**<br>（9 隔间 `5/5`；`Automatoes` `4/5`，高缺失 `ventilation_to_temp` 规范 `skipped_inactive`） | **0 次热力学违约**<br>（10/10 隔间重构 `RH` `+0.068 ~ +0.269`、守恒 `AH` `+0.062 ~ +0.252`） | `Stale-Schedule` 突袭在 Override 层显著掉分（最高 `2019 AICU` `+0.2764`、`TheAutomators` `+0.1662`） |
+| **微宇宙 v2（6 实例）**<br>`microcosm.control.world_model@1` | `microcosm.control_growth@1`<br>vs `past_only_expert` | **6/6 实例全胜（含 100% 未知 OOD 折）**<br>4 训均分 **`+0.3023`** vs `+0.1599`（套件采纳 `delta = +0.1423`）；2 OOD 留出 **`+0.2897`** vs `+0.1483`（**`+0.1414`**） | **6/6 实例 100% 通过**<br>（B1 全部 `16/16`，B2 全部 `14/14`；对抗错符号/泄漏假模型 `16/16` 全拦截） | **0 次越界 / 未接种零泄漏违约**<br>（6/6 实例重构 `log_total_density` 技能 `+0.223 ~ +0.453`） | 未通知稀释压测在 `dilution_shock` 层掉分 **`+0.3300 ~ +0.5222`**，`growth` 层精确为 **`0.0000`** |
+| **跨领域 v2 联合套件**<br>`ecology.control.cross_domain@1` | 4 温室 v2 + 4 微宇宙 v2 联合（8 训 / 4 留出） | **95% 符号秩（Hodges-Lehmann）采纳**：平均控制条件增益 **`+0.1117`** | 覆盖双域全部物理与生态反事实探针 | 双域裁剪前物理/生态不变量 **0 违约** | 双域分别对应 `Stale-Schedule` 与未通知稀释压测 |
+
+<details>
+<summary><strong>展开查看 v2 开发期基线逐隔间 / 逐实例验证明细（仅 model_selection）</strong></summary>
+
+#### 温室 v2（10 隔间，`greenhouse.control_profile@1` vs `past_only_expert`）
+
+| 隔间（角色） | `Expert` | `PastOnly` | 控制增益 | `Routine` | `Override`（n） | `Stale` Override 掉分 | 反事实探针 | `RH` 技能 | `AH` 技能 | 热力学违约 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2018 `AiCU`（训） | `+0.2098` | `+0.1315` | `+0.0783` | `+0.1959` | `+0.2124`（1710） | `-0.0004` | `5/5` | `+0.116` | `+0.062` | `0` |
+| 2018 `DeepGreens`（训） | `+0.1962` | `+0.1604` | `+0.0358` | `+0.1236` | `+0.2068`（3786） | `+0.1274` | `5/5` | `+0.174` | `+0.193` | `0` |
+| 2018 `Croperators`（训） | `+0.2521` | `+0.1435` | `+0.1086` | `+0.2354` | `+0.2795`（888） | `+0.0785` | `5/5` | `+0.180` | `+0.119` | `0` |
+| 2018 `iGrow`（训） | `+0.1289` | `+0.0980` | `+0.0308` | `+0.1315` | `+0.0965`（891） | `+0.0283` | `5/5` | `+0.137` | `+0.093` | `0` |
+| 2019 `AICU`（训） | `+0.2826` | `+0.1547` | `+0.1279` | `+0.2252` | `+0.3549`（1596） | `+0.2764` | `5/5` | `+0.236` | `+0.179` | `0` |
+| 2019 `Digilog`（训） | `+0.2163` | `+0.1337` | `+0.0825` | `+0.2253` | `+0.0404`（378） | `+0.0607` | `5/5` | `+0.105` | `+0.104` | `0` |
+| 2019 `IUACAAS`（训） | `+0.2077` | `+0.1882` | `+0.0195` | `+0.2082` | `+0.1501`（312） | `+0.0322` | `5/5` | `+0.114` | `+0.252` | `0` |
+| 2019 `TheAutomators`（训） | `+0.3518` | `+0.1623` | `+0.1895` | `+0.2952` | `+0.3861`（2721） | `+0.1662` | `5/5` | `+0.269` | `+0.169` | `0` |
+| 2018 `Sonoma`（留出） | `+0.2382` | `+0.1208` | `+0.1174` | `+0.1027` | `+0.2583`（3342） | `+0.0518` | `5/5` | `+0.197` | `+0.098` | `0` |
+| 2019 `Automatoes`（留出） | `+0.2178` | `+0.1497` | `+0.0681` | `+0.1886` | `+0.2553`（2670） | `+0.0896` | `4/5`（1 跳过） | `+0.068` | `+0.191` | `0` |
+
+#### 微宇宙 v2（6 实例，`microcosm.control_growth@1` vs `past_only_expert`）
+
+| 实例（角色） | `Expert` | `PastOnly` | 控制增益 | `dilution_shock` 技能 | 未通知稀释 Shock 掉分（Growth 掉分） | 反事实探针 | `log_total_density` 技能 | 生态违约 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `B1_POOLED`（训） | `+0.2636` | `+0.1442` | `+0.1194` | `+0.4956` | `+0.4212`（`0.0000`） | `16/16` | `+0.223` | `0` |
+| `B1_OOD_A`（训） | `+0.2841` | `+0.1851` | `+0.0990` | `+0.5093` | `+0.4818`（`0.0000`） | `16/16` | `+0.453` | `0` |
+| `B1_OOD_B`（OOD 留出） | `+0.2949` | `+0.1698` | `+0.1251` | `+0.5027` | `+0.4133`（`0.0000`） | `16/16` | `+0.362` | `0` |
+| `B2_POOLED`（训） | `+0.3701` | `+0.1770` | `+0.1930` | `+0.5653` | `+0.5038`（`0.0000`） | `14/14` | `+0.413` | `0` |
+| `B2_OOD_A`（训） | `+0.2913` | `+0.1334` | `+0.1579` | `+0.4733` | `+0.5222`（`0.0000`） | `14/14` | `+0.332` | `0` |
+| `B2_OOD_B`（OOD 留出） | `+0.2845` | `+0.1268` | `+0.1577` | `+0.4458` | `+0.3300`（`0.0000`） | `14/14` | `+0.278` | `0` |
+
+</details>
+
 ---
 
 ## 面板预览（DSH「生态进化」插件）
@@ -531,15 +590,15 @@ src/ecogym/
   task/         任务卡、<任务卡>:<实例> 引用、任务组
   protocol/     五段因果时间分区、隔离带、计分起点、朴素基线
   solvers/      求解器注册、岭回归、特征配方
-  evaluation/   评分、块自助法、符号秩/t 多任务配对门控、Bench
+  evaluation/   评分、块自助法、符号秩/t 多任务配对门控、Bench、分层/反事实探针/压测与诊断注册（probes.py）
   harness/      内容寻址 Harness 库、差异比较与检查；起点种子 seed/
-  episodes/     内循环：macOS/Linux 沙箱、FIFO/AIMD 网关、MCP 工具、续跑、裁判与导出
+  episodes/     内循环：macOS/Linux 沙箱、FIFO/AIMD 网关、MCP 工具、TSFM 协变量键对齐、续跑、裁判与导出
   evolution/    外循环：loop · evolver · relay · beam · atlas · experience · playbook · pareto · discovery · verify · ensemble · evidence · fold
   arena/        参数级方法竞技：基线搜索、封存评测、确定性重放
   agents/       方法竞技 LLM 提案者
   domains/
-    greenhouse/ 温室领域：AGC 2018/2019 规格、任务卡/套件、专家模型与领域知识
-    microcosm/  微宇宙藻类群落领域：内嵌实验 CSV、15 天孔槽加载器、套件（含跨领域套件）、专家模型与知识
+    greenhouse/ 温室领域：AGC 2018/2019 v1/v2 规格、5 分钟清洗加载器、6h NWP vintages、控制专家、热力学诊断与领域知识
+    microcosm/  微宇宙藻类群落领域：内嵌实验 CSV、v1/v2 15 天孔槽与 OOD 加载器、控制专家、生态诊断与双域套件
   web/          DSH 插件安装与远程代理配置；plugin/（宿主端 index.js + 单文件 React 面板 client.js）
   cli.py · service.py · report.py
 ```
@@ -583,8 +642,11 @@ ecogym dsh uninstall                        # 移除插件与配置
 ### 命令行
 
 ```bash
-ecogym suites                                       # 查看全部内置及跨领域任务组
+ecogym suites                                       # 查看全部内置 v1 预测与 v2 控制世界模型任务组
 ecogym models                                       # 检查可用模型路由与鉴权状态
+ecogym evaluate microcosm.b1.control@1 --preset expert                       # 内嵌开箱即跑：微宇宙 v2 条件控制专家（对比 --preset past_only_expert）
+ecogym evaluate microcosm.b2.control@1:B2_OOD_A --preset expert              # 微宇宙 v2 正交未知控制组合外推验证（开发期 model_selection）
+ecogym evaluate greenhouse.agc2018.cucumber.control_climate@1 --preset expert # 温室 v2 条件控制专家（需 AGC 数据）
 ecogym episode run <任务>                           # 单独运行一个沙箱回合
 ecogym evolve run --suite <任务组> [选项]           # 启动进化；--resume evo:<id> 中断续跑
 ecogym evolve list | show evo:<id>                  # 运行列表与逐代详情
@@ -644,6 +706,8 @@ ecogym verify                                       # 校验账本哈希链与�
 ```bash
 ecogym describe greenhouse.agc2018.cucumber.climate@1
 ecogym evaluate greenhouse.agc2018.cucumber.climate@1 --preset expert
+ecogym evaluate microcosm.b1.control@1 --preset expert          # v2 微宇宙控制世界模型（对比 --preset past_only_expert）
+ecogym evaluate greenhouse.agc2018.cucumber.control_climate@1 --preset expert
 ecogym run greenhouse.agc2018.cucumber.climate@1 --preset expert --proposer sweep
 ecogym seal <run> --stage validation
 ```
@@ -677,6 +741,8 @@ ecogym seal <run> --stage validation
 | [新增领域指南](docs/new-domain.md) | 数据集规格、任务卡、任务组与领域求解器接入 |
 | [AI for AI 与 RSI 文献调研](docs/rsi-survey-2026-11.md) | Harness 自进化、经验记忆、评测统计与轨迹训练文献逐条对照 |
 | [温室专家模型研究](docs/greenhouse-forecasting-study-2026-10-28.md) | 内置温室专家基线模型来历 |
+| [温室 v2 控制世界模型说明](src/ecogym/domains/greenhouse/knowledge_control.md) | 温室 v2 原子设定值、6h NWP、非共线湿空气诊断、闭环天气相关性与缺失率迁移披露 |
+| [微宇宙 v2 控制世界模型说明](src/ecogym/domains/microcosm/knowledge_control.md) | 微宇宙 v2 统一逐日稀释控制、零切孔池化/OOD 切分、生态不变量与反事实探针方向 |
 | [变更记录](CHANGELOG.md) | 每个版本与可交付里程碑的详细改动记录 |
 
 ---
@@ -684,7 +750,8 @@ ecogym seal <run> --stage validation
 ## 开发与验证
 
 ```bash
-make test                                              # 运行全部单元测试（当前宿主机实测 842 tests OK；缺外部 AGC/torch 数据依赖时自动跳过对应项）
+make test                                              # 运行全部单元测试（宿主机基线 842 tests OK；新增 v2 控制测试见下；缺外部 AGC/torch 数据依赖时自动跳过对应项）
+PYTHONPATH=src .venv/bin/python -m unittest discover -s tests/ecogym -t . -p "test_*_v2_control.py" -v  # 运行新增 v2 控制世界模型测试（test_greenhouse_v2_control.py 18 项 + test_microcosm_v2_control.py 7 项，25/25 通过）
 make lint                                              # uvx ruff@0.16.7 check src tests（0 错误）
 node --check src/ecogym/web/plugin/lib/client.js       # 面板单文件语法检查（另含 Node.js 无头虚拟 DOM 回归测试）
 uv lock --check --offline                              # 校验依赖锁文件与包元数据一致

@@ -1,0 +1,184 @@
+# Freshwater Microalgae Microcosm 2026 — Block 2 v2 Control World Model schema.
+# Sixteen treatments (12 Light Color x N x P + 4 White Light L0/3ND/6ND/9ND), 20 active communities
+# (community 3 S3 monoculture excluded because S3 GOLLO did not grow in Block 2), 12 days,
+# with a scheduled ~25x serial dilution transfer between Day 6 and Day 7.
+# Densities are log10(1 + cells_per_ml) (volume-converted, 4-class YOLO model: S1, S2, S4, S5).
+# Builds three equal-length 320-well pooled/OOD episodes (B2_POOLED, B2_OOD_A, B2_OOD_B) with ONE
+# atomic daily action column (dilution_event) and known-future experimental treatments (environment).
+id = "microcosm_algae_b2_2026_v2"
+title = "Microalgae microcosm 2026, Block 2 (v2 control world model: Light Color x N x P & Light Intensity)"
+source = "微宇宙实验数据20261204 (block2_data.csv, initial_environment.csv, initial_community.csv)"
+path = "microcosm/algae_2026"
+bundled = "data"
+loader = "microcosm_control_panel"
+step = "1d"
+episodes = "block2_data.csv"
+
+# ---- species population log-densities (targets; 4 active species) -----------
+[[columns]]
+name = "log_synwsp"
+role = "population"
+unit = "log10_cells_ml"
+label = "聚球藻 SYNWSP 对数密度"
+required = true
+valid = [0.0, 8.0]
+
+[[columns]]
+name = "log_chlre"
+role = "population"
+unit = "log10_cells_ml"
+label = "莱茵衣藻 CHLRE 对数密度"
+required = true
+valid = [0.0, 8.0]
+
+[[columns]]
+name = "log_scesp"
+role = "population"
+unit = "log10_cells_ml"
+label = "栅藻 SCESP 对数密度"
+required = true
+valid = [0.0, 8.0]
+
+[[columns]]
+name = "log_chlvu"
+role = "population"
+unit = "log10_cells_ml"
+label = "普通小球藻 CHLVU 对数密度"
+required = true
+valid = [0.0, 8.0]
+
+# ---- historical community state (never known_future) ------------------------
+[[columns]]
+name = "log_total_density"
+role = "community_state"
+unit = "log10_cells_ml"
+label = "群落总对数密度"
+required = true
+valid = [0.0, 9.0]
+
+[[columns]]
+name = "culture_day"
+role = "community_state"
+unit = "days"
+label = "培养天数"
+required = true
+valid = [1.0, 12.0]
+
+# ---- atomic daily scheduled control action (known_future) -------------------
+[[columns]]
+name = "dilution_event"
+role = "action"
+unit = "flag"
+label = "当日执行 25x 稀释传代事件（第 7 天为 1，其余为 0）"
+required = true
+valid = [0.0, 1.0]
+
+# ---- experimental environmental controls (known_future) ---------------------
+[[columns]]
+name = "temperature_c"
+role = "environment"
+unit = "degC"
+label = "培养温度"
+required = true
+valid = [0.0, 60.0]
+
+[[columns]]
+name = "nd_filter_level"
+role = "environment"
+unit = "nd_level"
+label = "中性减光片等级 (0/3/6/9)"
+required = true
+valid = [0.0, 12.0]
+
+[[columns]]
+name = "light_white"
+role = "environment"
+unit = "flag"
+label = "白光处理"
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "light_red"
+role = "environment"
+unit = "flag"
+label = "红光处理"
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "light_blue"
+role = "environment"
+unit = "flag"
+label = "蓝光处理"
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "light_red_blue"
+role = "environment"
+unit = "flag"
+label = "红蓝复合光处理"
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "nitrogen_wc_pct"
+role = "environment"
+unit = "percent"
+label = "氮浓度 (% WC)"
+required = true
+valid = [0.0, 200.0]
+
+[[columns]]
+name = "phosphorus_wc_pct"
+role = "environment"
+unit = "percent"
+label = "磷浓度 (% WC)"
+required = true
+valid = [0.0, 200.0]
+
+# ---- initial community composition (historical metadata, Day 0) -------------
+[[columns]]
+name = "richness"
+role = "community"
+unit = "species"
+label = "接种活跃物种丰富度"
+required = true
+valid = [1.0, 4.0]
+
+[[columns]]
+name = "inoc_synwsp_frac"
+role = "community"
+unit = "fraction"
+label = "聚球藻初始接种占比"
+required = true
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "inoc_chlre_frac"
+role = "community"
+unit = "fraction"
+label = "莱茵衣藻初始接种占比"
+required = true
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "inoc_scesp_frac"
+role = "community"
+unit = "fraction"
+label = "栅藻初始接种占比"
+required = true
+valid = [0.0, 1.0]
+
+[[columns]]
+name = "inoc_chlvu_frac"
+role = "community"
+unit = "fraction"
+label = "普通小球藻初始接种占比"
+required = true
+valid = [0.0, 1.0]
+
+# ---- evaluation-only audit stratification marker (NEVER a model input) ------
+[[columns]]
+name = "dilution_shock_flag"
+role = "audit"
+unit = "flag"
+label = "稀释冲击审计标志（配合 interval_any 分层）"
+valid = [0.0, 1.0]

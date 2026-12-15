@@ -21,7 +21,16 @@ import numpy as np
 from ..evaluation.harness import Bench
 from ..kernel import clock
 from ..kernel.canonical import finite_float
-from .judge import Limits, episode_of, iso, predictor_spec, reference_scores, visible_columns
+from .judge import (
+    Limits,
+    episode_of,
+    extract_future_tensor,
+    future_columns,
+    iso,
+    predictor_spec,
+    reference_scores,
+    visible_columns,
+)
 
 SCORED_STAGE = "model_selection"
 LOCAL_STAGE = "calibration_uq"
@@ -193,6 +202,18 @@ def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
                              "" if spec.valid_min is None else spec.valid_min,
                              "" if spec.valid_max is None else spec.valid_max,
                              task.fill_age.get(spec.role, "")])
+    fcols = future_columns(bench)
+    if fcols:
+        future_values = extract_future_tensor(bench, bounds["episode"], keep, bounds["visible_end_step"], fcols)
+        with (data_dir / "future_known.npz").open("wb") as fstream:
+            np.savez_compressed(
+                fstream,
+                time=np.array(stamps, dtype=str),
+                step_time=times[keep].astype(np.int64),
+                columns=np.array(fcols, dtype=str),
+                horizons=np.arange(1, task.max_horizon + 1, dtype=np.int64),
+                values=future_values,
+            )
     # ``data/spec.json`` embeds the exact ``predictor_spec(bench)`` dict passed by the judge to
     # ``Predictor(spec)``, plus 3 workspace-only reference metadata keys (``local_fit_end``,
     # ``history_scope``, ``target_weights``) that are NOT supplied to ``Predictor(spec)`` at judge time.
@@ -208,7 +229,7 @@ def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
         background.append(task.knowledge.strip())
     (data_dir / "background.md").write_text("\n\n".join(background) + "\n", encoding="utf-8")
     coverage = {name: round(float(np.isfinite(column).mean()), 3) for name, column in zip(columns, values, strict=True)}
-    readme = _data_readme(bench, bounds, int(keep.sum()), coverage, expert=bool(expert.strip()))
+    readme = _data_readme(bench, bounds, int(keep.sum()), coverage, expert=bool(expert.strip()), future_cols=fcols)
     (data_dir / "README.md").write_text(readme, encoding="utf-8")
     profile_text = data_profile(bench, bounds, list(columns), values, start_report=start_report)
     (data_dir / "profile.md").write_text(profile_text, encoding="utf-8")
@@ -239,18 +260,36 @@ def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
             json.dumps(start_eval, ensure_ascii=False, indent=2, allow_nan=False),
             encoding="utf-8",
         )
-    return {"rows": int(keep.sum()), "columns": list(columns), "boundaries": bounds, "expert": bool(expert.strip())}
+    summary: dict[str, Any] = {
+        "rows": int(keep.sum()),
+        "columns": list(columns),
+        "boundaries": bounds,
+        "expert": bool(expert.strip()),
+    }
+    if fcols:
+        summary["future_columns"] = list(fcols)
+    return summary
 
 
 def _data_readme(bench: Bench, bounds: dict[str, Any], rows: int, coverage: dict[str, float], *,
-                 expert: bool = False) -> str:
+                 expert: bool = False, future_cols: tuple[str, ...] = ()) -> str:
     frame = bench.frame
+    future_line = (
+        [
+            f"- `future_known.npz`：可见期已知未来协变量张量 `(T={rows}, max_h={bench.task.max_horizon}, "
+            f"C={len(future_cols)})`（列：{', '.join(f'`{c}`' for c in future_cols)}）；"
+            "任何 `t + h` 触及或超过可见期边界的条目均严格掩蔽为 `NaN`。"
+        ]
+        if future_cols
+        else []
+    )
     lines = [
         "# 可见数据",
         "",
         f"- `history.csv`：{rows} 行，时间步长 {frame.step}，"
         f"从 {bounds['visible'][0]} 到 {bounds['visible'][1]}（不含）。"
         "每个时间步一行，缺失值为空。",
+        *future_line,
         "- `columns.csv`：每列的含义、角色、单位、有效范围，以及读数保持可用的最长步数（用于前向填充）。",
         "- `spec.json`：包含裁判传给 `Predictor(spec)` 的全部字段，另附 3 个仅限工作区参考的元信息键"
         "（`local_fit_end`、`history_scope`、`target_weights`；裁判运行时传给 `Predictor(spec)` 的字典不含这 3 个键，"
@@ -429,8 +468,17 @@ def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: 
     )
 
     task = bench.task
-    known_now = ("`action` 角色的列（控制设定值等）在起点已知；其余输入列也只用到起点为止。"
-                 if "action" in task.exogenous_roles else "输入列只用到起点为止。")
+    if task.known_future_roles:
+        kf_roles = "、".join(f"`{role}`" for role in task.known_future_roles)
+        known_now = (
+            f"已知未来协变量（角色 {kf_roles}）在 `fit(history, future=...)`、"
+            "`forecast(history, future=...)` / `forecast_step(ts, row, future=...)` 中按时距提供"
+            "（可见期文件 `data/future_known.npz`，超出阶段边界的条目严格掩蔽为 NaN）；其余输入列只用到起点为止。"
+        )
+    elif "action" in task.exogenous_roles:
+        known_now = "`action` 角色的列（控制设定值等）在起点已知；其余输入列也只用到起点为止。"
+    else:
+        known_now = "输入列只用到起点为止。"
     targets = "、".join(f"`{target}`（{bench.frame.specs[target].label}，"
                         f"{UNIT_LABELS.get(bench.frame.specs[target].unit, bench.frame.specs[target].unit)}）"
                         for target in task.target_names)

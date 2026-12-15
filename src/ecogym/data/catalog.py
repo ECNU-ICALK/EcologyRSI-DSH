@@ -18,7 +18,7 @@ import numpy as np
 from ..kernel.canonical import digest
 from .frame import Frame, _frame_digest, _readonly
 from .loaders import LOADERS, source_files
-from .spec import DatasetSpec, load_dataset_spec
+from .spec import ColumnSpec, DatasetSpec, load_dataset_spec
 
 LOADER_VERSION = "ecogym.loaders/2"
 _SPECS: dict[str, DatasetSpec] = {}
@@ -88,16 +88,22 @@ def _save(frame: Frame, path: Path) -> None:
         descriptor, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp.npz", dir=path.parent)
         temporary = Path(name)
         with os.fdopen(descriptor, "wb") as stream:
-            np.savez_compressed(
-                stream,
-                time=frame.time,
-                episode=frame.episode,
-                present=frame.present,
-                episode_ids=np.array(frame.episode_ids, dtype=str),
-                names=np.array(names, dtype=str),
-                values=values,
-                digest=np.array(frame.digest),
-            )
+            payload: dict[str, np.ndarray] = {
+                "time": frame.time,
+                "episode": frame.episode,
+                "present": frame.present,
+                "episode_ids": np.array(frame.episode_ids, dtype=str),
+                "names": np.array(names, dtype=str),
+                "values": values,
+                "digest": np.array(frame.digest),
+            }
+            if frame.vintages:
+                vnames = sorted(frame.vintages)
+                payload["format"] = np.array("ecogym.frame/2")
+                payload["vintage_names"] = np.array(vnames, dtype=str)
+                for idx, vname in enumerate(vnames):
+                    payload[f"vintage_{idx}"] = np.ascontiguousarray(frame.vintages[vname], dtype=np.float64)
+            np.savez_compressed(stream, **payload)
         temporary.replace(path)
         temporary = None
     except OSError:
@@ -118,13 +124,54 @@ def _load(path: Path, spec: DatasetSpec) -> Frame | None:
             present = _readonly(stored["present"].astype(bool))
             episode_ids = tuple(str(name) for name in stored["episode_ids"])
             expected = str(stored["digest"])
+            vintages: dict[str, np.ndarray] = {}
+            if "vintage_names" in stored.files or "format" in stored.files:
+                fmt = str(stored["format"]) if "format" in stored.files else ""
+                if fmt != "ecogym.frame/2" or "vintage_names" not in stored.files:
+                    return None
+                vnames = [str(name) for name in stored["vintage_names"]]
+                for idx, vname in enumerate(vnames):
+                    key = f"vintage_{idx}"
+                    if key not in stored.files:
+                        return None
+                    arr = np.ascontiguousarray(stored[key], dtype=np.float64)
+                    if arr.ndim != 2 or arr.shape[0] != time.shape[0] or arr.shape[1] < 1:
+                        return None
+                    vintages[vname] = _readonly(arr)
     except (OSError, KeyError, ValueError):
         return None
-    specs = {name: spec.column(name) for name in names}
-    actual = _frame_digest(spec.id, spec.step, episode_ids, time, episode, present, columns, specs)
+    try:
+        specs = {name: spec.column(name) for name in names}
+        vintage_specs: dict[str, ColumnSpec] = {name: spec.column(name) for name in vintages}
+    except KeyError:
+        return None
+    actual = _frame_digest(
+        spec.id,
+        spec.step,
+        episode_ids,
+        time,
+        episode,
+        present,
+        columns,
+        specs,
+        vintages=vintages,
+        vintage_specs=vintage_specs,
+    )
     if actual != expected:
         return None
-    return Frame(spec.id, spec.step, time, episode, episode_ids, present, columns, specs, actual)
+    return Frame(
+        spec.id,
+        spec.step,
+        time,
+        episode,
+        episode_ids,
+        present,
+        columns,
+        specs,
+        actual,
+        vintages=vintages,
+        vintage_specs=vintage_specs,
+    )
 
 
 def load_frame(dataset: str | DatasetSpec, *, root: Path | None = None, cache: bool = True) -> Frame:

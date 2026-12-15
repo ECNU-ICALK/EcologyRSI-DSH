@@ -1,0 +1,1478 @@
+"""Domain-agnostic evaluation diagnostics, stratification, counterfactual probes, and stress tests.
+
+Provides four composable evaluation tools built strictly over ``Evaluation``, ``StageData``,
+``Origins``, and ``SolverContext`` without any domain-specific assumptions:
+
+* ``evaluate_strata``: scores an ``Evaluation`` across boolean/categorical strata (supporting both
+  target-time aligned 2D ``(cells, origins)`` masks and 1D ``(origins,)`` masks).
+* ``run_counterfactual_probe``: perturbs a single ``future_known`` column on sampled eligible
+  origins while holding all past and other future covariates fixed, reporting response quantiles
+  and physical sign-compliance rates for both built-in ``SolverSpec`` solvers and streaming
+  ``Predictor`` programs.
+* ``evaluate_stale_future``: replaces selected known-future roles (default ``("action",)``) with
+  yesterday's causal schedule ``x(t + h - season_steps)`` while keeping other known-future roles
+  intact, quantifying overall and per-stratum degradation relative to full known-future and a
+  past-only baseline.
+* ``evaluate_diagnostics`` & ``register_diagnostic``: declarative post-prediction diagnostic
+  registry allowing domain packs to attach derived state reconstructions and consistency checks.
+"""
+
+from __future__ import annotations
+
+import copy
+import inspect
+import math
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from ..protocol.views import LeakageError, Origins
+from ..solvers.base import Genome, SolverContext, SolverError, SolverSpec, get_solver
+from ..task.spec import Cell, TaskSpec
+from .harness import Evaluation, StageData
+from .scoring import skill
+
+_EPOCH = np.datetime64("1899-12-30T00:00")
+_STEP_UNITS = {"1h": "h", "1d": "D"}
+_SIGN_EPS = 1e-9
+
+DiagnosticFn = Callable[[Evaluation, Mapping[str, Any], np.ndarray | None], dict[str, Any]]
+
+
+@dataclass(frozen=True, slots=True)
+class DiagnosticSpec:
+    """Registered declarative post-prediction diagnostic transform."""
+
+    id: str
+    title: str
+    compute: DiagnosticFn
+    doc: str = ""
+
+
+_DIAGNOSTICS: dict[str, DiagnosticSpec] = {}
+
+
+def register_diagnostic(spec: DiagnosticSpec) -> DiagnosticSpec:
+    existing = _DIAGNOSTICS.get(spec.id)
+    if existing is not None and existing is not spec:
+        raise ValueError(f"diagnostic {spec.id!r} is already registered")
+    _DIAGNOSTICS[spec.id] = spec
+    return spec
+
+
+def get_diagnostic(diag_id: str) -> DiagnosticSpec:
+    try:
+        return _DIAGNOSTICS[diag_id]
+    except KeyError:
+        known = ", ".join(sorted(_DIAGNOSTICS)) or "none"
+        raise KeyError(f"unknown diagnostic {diag_id!r}; known: {known}") from None
+
+
+def diagnostic_specs() -> list[DiagnosticSpec]:
+    return [_DIAGNOSTICS[key] for key in sorted(_DIAGNOSTICS)]
+
+
+def _empty_cell_row(cell: Cell) -> dict[str, Any]:
+    nan = float("nan")
+    return {
+        "cell": cell.key,
+        "n": 0,
+        "eligible": 0,
+        "rmse": nan,
+        "baseline_rmse": nan,
+        "mae": nan,
+        "bias": nan,
+        "nrmse": nan,
+        "skill": nan,
+        "objective": nan,
+        "clipped": 0,
+    }
+
+
+def _aggregate_cell_rows(stage: StageData, rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    active_weights = [
+        float(w) for w, row in zip(stage.weights, rows, strict=True) if int(row["eligible"]) > 0
+    ]
+    active_objs = [
+        float(row["objective"])
+        for row in rows
+        if int(row["eligible"]) > 0 and math.isfinite(float(row["objective"]))
+    ]
+    total_w = sum(active_weights)
+    if total_w > 0.0 and len(active_objs) == len(active_weights):
+        agg_score = sum(
+            float(w) * float(row["objective"])
+            for w, row in zip(stage.weights, rows, strict=True)
+            if int(row["eligible"]) > 0
+        ) / total_w
+    else:
+        agg_score = float("nan")
+
+    rmses = [float(r["rmse"]) for r in rows if math.isfinite(float(r["rmse"]))]
+    base_rmses = [float(r["baseline_rmse"]) for r in rows if math.isfinite(float(r["baseline_rmse"]))]
+    skills = [float(r["skill"]) for r in rows if math.isfinite(float(r["skill"]))]
+
+    h_sums: dict[int, tuple[float, float]] = {}
+    for cell, row, weight in zip(stage.cells, rows, stage.weights, strict=True):
+        if int(row["eligible"]) <= 0 or not math.isfinite(float(row["objective"])):
+            continue
+        tot, tw = h_sums.get(cell.horizon, (0.0, 0.0))
+        h_sums[cell.horizon] = (tot + float(weight) * float(row["objective"]), tw + float(weight))
+
+    return {
+        "score": float(agg_score),
+        "n": int(sum(int(r["n"]) for r in rows)),
+        "eligible": int(sum(int(r["eligible"]) for r in rows)),
+        "mean_rmse": float(np.mean(rmses)) if rmses else float("nan"),
+        "mean_baseline_rmse": float(np.mean(base_rmses)) if base_rmses else float("nan"),
+        "mean_skill": float(np.mean(skills)) if skills else float("nan"),
+        "horizon_scores": {h: tot / tw for h, (tot, tw) in sorted(h_sums.items()) if tw > 0.0},
+        "cells": [dict(r) for r in rows],
+    }
+
+
+def _normalize_strata_masks(
+    strata: np.ndarray | Mapping[str, np.ndarray],
+    n_cells: int,
+    n_origins: int,
+    labels: Mapping[Any, str] | None = None,
+) -> tuple[dict[str, np.ndarray], int]:
+    """Normalize 1D/2D categorical, boolean, or mapping strata into named boolean masks."""
+
+    label_map = dict(labels or {})
+
+    def _validate_shape(arr: np.ndarray, name: str) -> np.ndarray:
+        if arr.ndim == 1:
+            if arr.shape[0] != n_origins:
+                raise ValueError(f"stratum {name!r} has length {arr.shape[0]}, expected {n_origins}")
+            return arr
+        if arr.ndim == 2:
+            if arr.shape != (n_cells, n_origins):
+                raise ValueError(f"stratum {name!r} has shape {arr.shape}, expected {(n_cells, n_origins)}")
+            return arr
+        raise ValueError(f"stratum {name!r} must be 1D or 2D, got {arr.ndim}D")
+
+    if isinstance(strata, Mapping):
+        masks: dict[str, np.ndarray] = {}
+        for name, raw in strata.items():
+            masks[str(name)] = _validate_shape(np.asarray(raw, dtype=bool), str(name))
+        return masks, 0
+
+    arr = _validate_shape(np.asarray(strata), "strata")
+    if arr.dtype == np.bool_:
+        low_name = str(label_map.get(False, label_map.get(0, "routine")))
+        high_name = str(label_map.get(True, label_map.get(1, "override")))
+        return {low_name: ~arr, high_name: arr}, 0
+
+    if np.issubdtype(arr.dtype, np.number):
+        vals = arr.astype(np.float64, copy=False)
+        finite = np.isfinite(vals)
+        unknown_count = int(np.count_nonzero(~finite))
+        uniq = np.unique(vals[finite]) if np.any(finite) else np.array([], dtype=np.float64)
+        is_binary = uniq.size > 0 and all(v in (0.0, 1.0) for v in uniq.tolist())
+        if is_binary and not label_map:
+            return {
+                "routine": finite & (vals == 0.0),
+                "override": finite & (vals == 1.0),
+            }, unknown_count
+        if uniq.size == 0 and not label_map:
+            return {
+                "routine": np.zeros_like(finite, dtype=bool),
+                "override": np.zeros_like(finite, dtype=bool),
+            }, unknown_count
+        masks = {}
+        for v in uniq.tolist():
+            key_int = int(v) if float(v).is_integer() else v
+            if v in label_map:
+                name = str(label_map[v])
+            elif key_int in label_map:
+                name = str(label_map[key_int])
+            elif bool(v) in label_map and is_binary:
+                name = str(label_map[bool(v)])
+            else:
+                name = str(key_int)
+            masks[name] = finite & (vals == v)
+        return masks, unknown_count
+
+    # String / object categorical strata
+    flat = arr.reshape(-1)
+    cats = sorted({str(v) for v in flat.tolist() if v is not None and str(v) != ""})
+    unknown_count = int(sum(1 for v in flat.tolist() if v is None or str(v) == ""))
+    masks = {}
+    for cat in cats:
+        label = str(label_map.get(cat, cat))
+        masks[label] = np.asarray(arr == cat, dtype=bool)
+    return masks, unknown_count
+
+
+def _score_stratum_mask(evaluation: Evaluation, mask: np.ndarray) -> dict[str, Any]:
+    """Score one boolean mask (1D ``(n_origins,)`` or 2D ``(n_cells, n_origins)``) via ``Evaluation``."""
+
+    stage = evaluation.stage
+    if mask.ndim == 1 or (mask.ndim == 2 and mask.shape[0] > 0 and np.all(mask == mask[0:1])):
+        m1 = mask if mask.ndim == 1 else mask[0]
+        if int(np.count_nonzero(m1)) == 0:
+            rows = [_empty_cell_row(cell) for cell in stage.cells]
+            summary = _aggregate_cell_rows(stage, rows)
+            summary["origins"] = 0
+            return summary
+        rows = evaluation.cells(subset=m1)
+        summary = _aggregate_cell_rows(stage, rows)
+        summary["score"] = float(evaluation.score(subset=m1))
+        summary["origins"] = int(np.count_nonzero(m1))
+        return summary
+
+    # 2D target-time aligned mask: reuse evaluation.cells(subset=row_mask) cached by unique row masks.
+    cache: dict[bytes, list[dict[str, Any]]] = {}
+    rows = []
+    for pos, cell in enumerate(stage.cells):
+        row_mask = mask[pos]
+        if int(np.count_nonzero(row_mask)) == 0:
+            rows.append(_empty_cell_row(cell))
+            continue
+        key = row_mask.tobytes()
+        if key not in cache:
+            cache[key] = evaluation.cells(subset=row_mask)
+        rows.append(cache[key][pos])
+    summary = _aggregate_cell_rows(stage, rows)
+    summary["origins"] = int(np.count_nonzero(np.any(mask, axis=0)))
+    return summary
+
+
+def evaluate_strata(
+    evaluation: Evaluation,
+    strata: np.ndarray | Mapping[str, np.ndarray] | None = None,
+    *,
+    labels: Mapping[Any, str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate per-stratum physical RMSE, baseline RMSE, skill, and sample counts.
+
+    Reuses ``Evaluation.score(subset=...)`` and ``Evaluation.cells(subset=...)``. Supports both
+    target-time aligned 2D ``(n_cells, n_origins)`` stratum arrays (e.g. ``StageData.strata``
+    evaluated at ``t + h``) and 1D ``(n_origins,)`` boolean/categorical masks or dicts of masks.
+    """
+
+    stage = evaluation.stage
+    overall = _aggregate_cell_rows(stage, evaluation.cells())
+    overall["score"] = float(evaluation.score())
+    overall["origins"] = int(stage.size)
+
+    raw_strata = strata if strata is not None else stage.strata
+    if raw_strata is None:
+        return {
+            "has_strata": False,
+            "unknown_entries": 0,
+            "overall": overall,
+            "strata": {},
+        }
+
+    masks, unknown_entries = _normalize_strata_masks(
+        raw_strata,
+        len(stage.cells),
+        stage.size,
+        labels=labels,
+    )
+    per_stratum: dict[str, dict[str, Any]] = {}
+    for name, mask in masks.items():
+        per_stratum[name] = _score_stratum_mask(evaluation, mask)
+    return {
+        "has_strata": True,
+        "unknown_entries": int(unknown_entries),
+        "overall": overall,
+        "strata": per_stratum,
+    }
+
+
+def _known_future_columns_of(origins: Origins, task: TaskSpec) -> tuple[str, ...]:
+    """Sorted 1D + 3D known-future columns admissible on ``origins`` for ``task``."""
+
+    allowed = frozenset(task.known_future_roles)
+    if not allowed:
+        return ()
+    targets = frozenset(task.target_names)
+    found: list[str] = []
+    for name in origins.columns:
+        if name in targets:
+            continue
+        spec = origins.spec(name)
+        if spec.role in allowed and spec.role not in ("audit", "outcome"):
+            found.append(name)
+    for name in origins.vintage_columns:
+        if name in targets:
+            continue
+        spec = origins.spec(name)
+        if spec.role in allowed and spec.role not in ("audit", "outcome"):
+            found.append(name)
+    return tuple(sorted(set(found)))
+
+
+def _visible_columns_of(origins: Origins, task: TaskSpec) -> tuple[str, ...]:
+    """Targets first, then sorted exogenous input columns (never audit/strata)."""
+
+    targets = tuple(task.target_names)
+    target_set = frozenset(targets)
+    exog = sorted(
+        name
+        for name in origins.columns
+        if name not in target_set and origins.spec(name).role in task.exogenous_roles
+    )
+    return (*targets, *exog)
+
+
+def _accepts_future_arg(fn: Any, base_positional: int) -> bool:
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    for param in params:
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "future":
+            return True
+    pos_count = sum(
+        1
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    return pos_count > base_positional
+
+
+def _steps_to_datetimes(steps: np.ndarray, step: str) -> np.ndarray:
+    unit = _STEP_UNITS.get(step, "h")
+    return _EPOCH + np.asarray(steps, dtype=np.int64).astype(f"timedelta64[{unit}]")
+
+
+def _predict_streaming_predictor(
+    predictor: Any,
+    origins: Origins,
+    ctx: SolverContext,
+) -> dict[str, np.ndarray]:
+    """Run an in-process streaming ``Predictor`` (``.forecast`` / ``.forecast_step``) on ``origins``."""
+
+    try:
+        import pandas as pd  # type: ignore[import-not-found]
+    except ImportError:
+        pd = None
+
+    task = ctx.task
+    frame = origins._frame
+    n_origins = origins.size
+    max_h = task.max_horizon
+    visible_cols = _visible_columns_of(origins, task)
+    future_cols = _known_future_columns_of(origins, task)
+
+    has_forecast = callable(getattr(predictor, "forecast", None))
+    has_step = callable(getattr(predictor, "forecast_step", None))
+    if not has_forecast and not has_step:
+        raise TypeError(
+            "predictor must be a (SolverSpec, state) pair, callable, or Predictor with forecast/forecast_step"
+        )
+
+    forecast_takes_future = has_forecast and _accepts_future_arg(predictor.forecast, 1)
+    step_takes_future = has_step and _accepts_future_arg(predictor.forecast_step, 2)
+    use_step = has_step and ((not has_forecast) or (step_takes_future and not forecast_takes_future))
+    pass_future = (step_takes_future if use_step else forecast_takes_future) and bool(future_cols)
+
+    # Precompute future tensors via origins.future_known so perturbations and stale overrides apply identically.
+    fut_tensor: np.ndarray | None = None
+    if pass_future:
+        fut_tensor = np.full((n_origins, max_h, len(future_cols)), np.nan, dtype=np.float64)
+        for ci, fcol in enumerate(future_cols):
+            for h in range(1, max_h + 1):
+                fut_tensor[:, h - 1, ci] = origins.future_known(fcol, h)
+
+    out = {cell.key: np.full(n_origins, np.nan, dtype=np.float64) for cell in task.cells}
+    if n_origins == 0:
+        return out
+
+    col_arrays = [frame.columns[c] for c in visible_cols]
+    all_times = frame.time
+    all_ep = frame.episode
+    hist_mask = origins._history
+
+    for i in range(n_origins):
+        t_i = int(origins.time[i])
+        ep_i = int(origins.episode[i])
+
+        future_arg: Any = None
+        if pass_future and fut_tensor is not None:
+            f_steps = np.arange(t_i + 1, t_i + max_h + 1, dtype=np.int64)
+            f_mat = fut_tensor[i]
+            if pd is not None:
+                f_idx = pd.DatetimeIndex(_steps_to_datetimes(f_steps, frame.step), name="time")
+                future_arg = pd.DataFrame(f_mat.copy(), index=f_idx, columns=list(future_cols))
+            else:
+                future_arg = {col: f_mat[:, ci].copy() for ci, col in enumerate(future_cols)}
+
+        if use_step:
+            row_idx = int(origins._rows[i])
+            row_map = {col: float(col_arrays[ci][row_idx]) for ci, col in enumerate(visible_cols)}
+            ts_val: Any = (
+                pd.Timestamp(_steps_to_datetimes(np.array([t_i]), frame.step)[0])
+                if pd is not None
+                else int(t_i)
+            )
+            try:
+                runner = copy.deepcopy(predictor)
+            except Exception:
+                runner = predictor
+            raw = runner.forecast_step(ts_val, row_map, future=future_arg) if pass_future else runner.forecast_step(
+                ts_val, row_map
+            )
+        else:
+            sel = (all_ep == ep_i) & (all_times <= t_i) & hist_mask
+            sel_times = all_times[sel]
+            mat = (
+                np.column_stack([arr[sel] for arr in col_arrays])
+                if col_arrays
+                else np.empty((sel_times.size, 0), dtype=np.float64)
+            )
+            if pd is not None:
+                h_idx = pd.DatetimeIndex(_steps_to_datetimes(sel_times, frame.step), name="time")
+                hist_arg: Any = pd.DataFrame(mat.copy(), index=h_idx, columns=list(visible_cols))
+            else:
+                hist_arg = {col: mat[:, ci].copy() for ci, col in enumerate(visible_cols)}
+            raw = predictor.forecast(hist_arg, future=future_arg) if pass_future else predictor.forecast(hist_arg)
+
+        if not isinstance(raw, Mapping):
+            continue
+        for target in task.target_names:
+            seq = raw.get(target)
+            if seq is None:
+                continue
+            vals = list(seq) if isinstance(seq, (list, tuple, np.ndarray)) else []
+            for hi, h in enumerate(task.horizons):
+                if hi < len(vals):
+                    try:
+                        fv = float(vals[hi])
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(fv):
+                        out[f"{target}@{h}"][i] = fv
+    return out
+
+
+def _predict_cells(
+    predictor: Any,
+    origins: Origins,
+    ctx: SolverContext,
+    *,
+    clip: bool = True,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Invoke any supported predictor interface and return ``(clipped_preds, raw_preds)``."""
+
+    safe_origins = origins.without_labels() if origins.has_labels else origins
+
+    if isinstance(predictor, tuple) and len(predictor) == 2:
+        spec_or_ref, state = predictor
+        spec = spec_or_ref if isinstance(spec_or_ref, SolverSpec) else get_solver(str(spec_or_ref))
+        raw_map = spec.predict(state, safe_origins, ctx)
+    elif callable(predictor):
+        raw_map = predictor(safe_origins, ctx)
+    elif callable(getattr(predictor, "predict", None)) and not callable(getattr(predictor, "forecast", None)):
+        raw_map = predictor.predict(safe_origins, ctx)
+    else:
+        raw_map = _predict_streaming_predictor(predictor, safe_origins, ctx)
+
+    clipped_out: dict[str, np.ndarray] = {}
+    raw_out: dict[str, np.ndarray] = {}
+    for cell in ctx.task.cells:
+        vals = np.asarray(raw_map.get(cell.key, np.full(safe_origins.size, np.nan)), dtype=np.float64)
+        if vals.shape != (safe_origins.size,):
+            raise SolverError(
+                f"predictor returned shape {vals.shape} for {cell.key}, expected {(safe_origins.size,)}"
+            )
+        raw_out[cell.key] = vals
+        if clip:
+            tgt = ctx.task.target(cell.target)
+            lo = -np.inf if tgt.lo is None else tgt.lo
+            hi = np.inf if tgt.hi is None else tgt.hi
+            clipped_out[cell.key] = np.clip(vals, lo, hi)
+        else:
+            clipped_out[cell.key] = vals
+    return clipped_out, raw_out
+
+
+def _fit_column_coverage(
+    fit_origins: Origins,
+    column: str,
+    task: TaskSpec,
+) -> tuple[float, float] | None:
+    """Return ``(finite_coverage, finite_std)`` of ``column`` (or its paired past column) on ``fit_origins``."""
+
+    fit_col = task.future_pairings.get(column, column)
+    if fit_col not in fit_origins._frame.columns:
+        return None
+    try:
+        vals = fit_origins.past(fit_col, 0)
+    except (KeyError, LeakageError):
+        return None
+    if vals.size == 0:
+        return 0.0, 0.0
+    fin = vals[np.isfinite(vals)]
+    cov = float(fin.size) / float(vals.size)
+    std = float(np.std(fin)) if fin.size > 0 else 0.0
+    return cov, std
+
+
+def _deterministic_sample_indices(n: int, sample_size: int | None) -> np.ndarray:
+    if sample_size is None or sample_size <= 0 or n <= sample_size:
+        return np.arange(n, dtype=np.int64)
+    return np.unique(np.linspace(0, n - 1, int(sample_size), dtype=np.int64))
+
+
+def _make_perturb_fn(
+    target_col: str,
+    step_delta: float,
+    clip_bounds: Any,
+    horizons_filter: frozenset[int] | None,
+) -> Callable[[str, int, np.ndarray], np.ndarray]:
+    def _perturb(col: str, horizon: int, base_vals: np.ndarray) -> np.ndarray:
+        if col != target_col:
+            return base_vals
+        if horizons_filter is not None and horizon not in horizons_filter:
+            return base_vals
+        out = np.where(np.isfinite(base_vals), base_vals + step_delta, np.nan)
+        if clip_bounds is not None and len(clip_bounds) == 2:
+            lo_c = -np.inf if clip_bounds[0] is None else float(clip_bounds[0])
+            hi_c = np.inf if clip_bounds[1] is None else float(clip_bounds[1])
+            out = np.where(np.isfinite(out), np.clip(out, lo_c, hi_c), np.nan)
+        return out
+
+    return _perturb
+
+
+def _probe_condition_mask(origins: Origins, raw_spec: Mapping[str, Any]) -> np.ndarray | None:
+    """Evaluate optional ``condition_column`` origin filter (``gt``/``ge``/``lt``/``le``/``eq``)."""
+
+    cond_col = raw_spec.get("condition_column")
+    if not cond_col:
+        return None
+    vals = origins.past(str(cond_col), 0)
+    mask = np.isfinite(vals)
+    if raw_spec.get("condition_gt") is not None:
+        mask &= vals > float(raw_spec["condition_gt"])
+    if raw_spec.get("condition_ge") is not None:
+        mask &= vals >= float(raw_spec["condition_ge"])
+    if raw_spec.get("condition_lt") is not None:
+        mask &= vals < float(raw_spec["condition_lt"])
+    if raw_spec.get("condition_le") is not None:
+        mask &= vals <= float(raw_spec["condition_le"])
+    if raw_spec.get("condition_eq") is not None:
+        mask &= np.abs(vals - float(raw_spec["condition_eq"])) <= 1e-12
+    return mask
+
+
+def _probe_horizon_valid_mask(
+    base_origins: Origins,
+    perturbed_origins: Origins,
+    column: str,
+    horizon: int,
+    delta: float,
+    *,
+    interval_check: bool,
+) -> np.ndarray:
+    """Origins with finite future target horizon and non-zero applied perturbation."""
+
+    fk_base_h = base_origins.future_known(column, horizon)
+    fk_pert_h = perturbed_origins.future_known(column, horizon)
+    valid = np.isfinite(fk_base_h) & np.isfinite(fk_pert_h)
+    if abs(delta) <= 0.0:
+        return valid
+    if not interval_check:
+        return valid & (np.abs(fk_pert_h - fk_base_h) > 1e-12)
+    changed = np.zeros(base_origins.size, dtype=bool)
+    for k in range(1, horizon + 1):
+        fk_b = base_origins.future_known(column, k)
+        fk_p = perturbed_origins.future_known(column, k)
+        changed |= np.isfinite(fk_b) & np.isfinite(fk_p) & (np.abs(fk_p - fk_b) > 1e-12)
+    return valid & changed
+
+
+def _evaluate_probe_deltas(
+    dy: np.ndarray,
+    *,
+    expected_sign: int,
+    min_compliance: float,
+    min_abs_delta: float | None,
+    max_abs_delta: float | None,
+    eligible_count: int,
+) -> dict[str, Any]:
+    n = int(dy.size)
+    if n == 0:
+        nan = float("nan")
+        return {
+            "n": 0,
+            "eligible": int(eligible_count),
+            "mean_delta": nan,
+            "median_delta": nan,
+            "p10_delta": nan,
+            "p90_delta": nan,
+            "mean_abs_delta": nan,
+            "compliance_rate": nan,
+            "strict_sign_rate": nan,
+            "non_violating_rate": nan,
+            "passed": False,
+            "reason": "no_valid_origins",
+        }
+
+    mean_d = float(np.mean(dy))
+    med_d = float(np.median(dy))
+    p10_d = float(np.quantile(dy, 0.10))
+    p90_d = float(np.quantile(dy, 0.90))
+    mean_abs = float(np.mean(np.abs(dy)))
+
+    if expected_sign == 1:
+        strict_mask = dy > _SIGN_EPS
+        non_viol_mask = dy >= -_SIGN_EPS
+        if min_abs_delta is None:
+            ok_mask = strict_mask
+        elif min_abs_delta <= 0.0:
+            ok_mask = non_viol_mask
+        else:
+            ok_mask = dy >= float(min_abs_delta)
+    elif expected_sign == -1:
+        strict_mask = dy < -_SIGN_EPS
+        non_viol_mask = dy <= _SIGN_EPS
+        if min_abs_delta is None:
+            ok_mask = strict_mask
+        elif min_abs_delta <= 0.0:
+            ok_mask = non_viol_mask
+        else:
+            ok_mask = dy <= -float(min_abs_delta)
+    elif expected_sign == 0:
+        cap = float(max_abs_delta) if max_abs_delta is not None else 0.1
+        ok_mask = np.abs(dy) <= cap
+        strict_mask = ok_mask
+        non_viol_mask = ok_mask
+    else:
+        raise ValueError(f"expected_sign must be -1, 0, or 1, got {expected_sign}")
+
+    compliance = float(np.mean(ok_mask))
+    passed = compliance >= min_compliance
+    return {
+        "n": n,
+        "eligible": int(eligible_count),
+        "mean_delta": mean_d,
+        "median_delta": med_d,
+        "p10_delta": p10_d,
+        "p90_delta": p90_d,
+        "mean_abs_delta": mean_abs,
+        "compliance_rate": compliance,
+        "strict_sign_rate": float(np.mean(strict_mask)),
+        "non_violating_rate": float(np.mean(non_viol_mask)),
+        "passed": bool(passed),
+        "reason": "ok" if passed else "below_min_compliance",
+    }
+
+
+def run_counterfactual_probe(
+    predictor: Any,
+    origins: Origins,
+    ctx: SolverContext,
+    probes: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    fit_origins: Origins | None = None,
+    sample_size: int | None = 64,
+    clip_predictions: bool = True,
+) -> dict[str, Any]:
+    """Run declarative counterfactual monotonicity probes on a fitted solver or streaming predictor.
+
+    Each probe spec in ``probes`` (defaulting to ``ctx.task.probes``) has fields:
+    ``name``, ``column``, ``delta``, ``target``, ``expected_sign`` (``+1 | -1 | 0``),
+    optional ``horizons``, ``min_compliance`` (default ``0.8``), ``min_abs_delta``,
+    ``max_abs_delta`` (for ``expected_sign == 0``), ``clip`` (``[lo, hi]``),
+    ``min_fit_coverage``, and ``skip_if_inactive`` (default ``True``).
+
+    Perturbs ONLY ``future_known(column, h)`` by ``+delta`` (holding all past and other
+    future covariates fixed) and reports response quantiles, physical sign compliance rate,
+    and pass/fail verdicts.
+    """
+
+    task = ctx.task
+    probe_list = tuple(probes) if probes is not None else tuple(task.probes)
+    if not probe_list:
+        return {
+            "probes": [],
+            "summary": {
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "skipped": 0,
+                "all_passed": True,
+                "failed_probes": [],
+            },
+        }
+
+    base_origins = origins.without_labels() if origins.has_labels else origins
+    shared_idx = _deterministic_sample_indices(base_origins.size, sample_size)
+    sampled_origins = base_origins.take(shared_idx)
+    shared_base_preds: dict[str, np.ndarray] | None = None
+
+    results: list[dict[str, Any]] = []
+    passed_count = 0
+    failed_count = 0
+    skipped_count = 0
+    failed_names: list[str] = []
+
+    for idx_probe, raw_spec in enumerate(probe_list):
+        name = str(raw_spec.get("name") or f"probe_{idx_probe}")
+        column = str(raw_spec["column"])
+        delta = float(raw_spec["delta"])
+        target = str(raw_spec["target"])
+        expected_sign = int(raw_spec.get("expected_sign", 0))
+        if expected_sign not in (-1, 0, 1):
+            raise ValueError(f"probe {name!r}: expected_sign must be -1, 0, or 1, got {expected_sign}")
+        probe_horizons = tuple(int(h) for h in (raw_spec.get("horizons") or task.horizons))
+        min_compliance = float(raw_spec.get("min_compliance", 0.8))
+        raw_min_abs = raw_spec.get("min_abs_delta")
+        min_abs_delta = float(raw_min_abs) if raw_min_abs is not None else None
+        raw_max_abs = raw_spec.get("max_abs_delta")
+        max_abs_delta = float(raw_max_abs) if raw_max_abs is not None else None
+        probe_clip = raw_spec.get("clip")
+        skip_if_inactive = bool(raw_spec.get("skip_if_inactive", True))
+        probe_sample = raw_spec.get("sample_size")
+        eff_sample = int(probe_sample) if probe_sample is not None else sample_size
+        perturb_mode = str(raw_spec.get("perturb_mode") or "all").strip().lower()
+        if perturb_mode not in ("all", "step_1"):
+            raise ValueError(f"probe {name!r}: perturb_mode must be 'all' or 'step_1', got {perturb_mode!r}")
+        if perturb_mode == "step_1":
+            allowed_h: frozenset[int] | None = frozenset({1})
+        elif raw_spec.get("perturb_horizons") is not None:
+            allowed_h = frozenset(int(h) for h in raw_spec["perturb_horizons"])
+        elif not bool(raw_spec.get("perturb_all_horizons", True)):
+            allowed_h = frozenset(probe_horizons)
+        else:
+            allowed_h = None
+        interval_check = allowed_h is not None
+        cond_col = raw_spec.get("condition_column")
+
+        base_entry: dict[str, Any] = {
+            "name": name,
+            "column": column,
+            "target": target,
+            "delta": delta,
+            "expected_sign": expected_sign,
+            "perturb_mode": perturb_mode,
+            "min_compliance": min_compliance,
+            "min_abs_delta": min_abs_delta,
+            "max_abs_delta": max_abs_delta,
+        }
+        if cond_col:
+            base_entry["condition_column"] = str(cond_col)
+
+        if target not in task.target_names:
+            skipped_count += 1
+            results.append({
+                **base_entry,
+                "status": "skipped_unknown_target",
+                "passed": None,
+                "reason": f"target {target!r} not in task targets",
+                "horizons": {},
+                "n_total": 0,
+            })
+            continue
+
+        # Validate future_known readability of column on base_origins.
+        try:
+            _ = base_origins.future_known(column, probe_horizons[0])
+        except (KeyError, LeakageError) as exc:
+            skipped_count += 1
+            results.append({
+                **base_entry,
+                "status": "skipped_unavailable",
+                "passed": None,
+                "reason": str(exc),
+                "horizons": {},
+                "n_total": 0,
+            })
+            continue
+
+        # Skip inactive sparse columns if fit coverage falls below threshold.
+        if fit_origins is not None and skip_if_inactive:
+            fit_stats = _fit_column_coverage(fit_origins, column, task)
+            if fit_stats is not None:
+                fit_cov, fit_std = fit_stats
+                min_fit_cov = float(raw_spec.get("min_fit_coverage", task.min_coverage))
+                if fit_cov < min_fit_cov or not math.isfinite(fit_std) or fit_std <= 1e-8:
+                    skipped_count += 1
+                    results.append({
+                        **base_entry,
+                        "status": "skipped_inactive",
+                        "passed": None,
+                        "reason": f"fit_coverage={fit_cov:.4f} < {min_fit_cov:.4f} or zero variance",
+                        "fit_coverage": fit_cov,
+                        "horizons": {},
+                        "n_total": 0,
+                    })
+                    continue
+
+        # Evaluate optional origin condition filter before sampling.
+        try:
+            cond_mask = _probe_condition_mask(base_origins, raw_spec)
+        except (KeyError, LeakageError) as exc:
+            skipped_count += 1
+            results.append({
+                **base_entry,
+                "status": "skipped_unavailable",
+                "passed": None,
+                "reason": str(exc),
+                "horizons": {},
+                "n_total": 0,
+            })
+            continue
+
+        perturb_fn = _make_perturb_fn(column, delta, probe_clip, allowed_h)
+
+        # Reuse shared sample when unconditional and it already contains perturbable origins;
+        # otherwise sample deterministically from condition-matching perturbable origins.
+        sampled_pert = sampled_origins.with_future_override(perturb_fn)
+        can_reuse_shared = (
+            cond_mask is None
+            and eff_sample == sample_size
+            and any(
+                np.any(
+                    _probe_horizon_valid_mask(
+                        sampled_origins, sampled_pert, column, h, delta, interval_check=interval_check
+                    )
+                )
+                for h in probe_horizons
+            )
+        )
+        if can_reuse_shared:
+            work_origins = sampled_origins
+            perturbed_origins = sampled_pert
+            if shared_base_preds is None:
+                shared_base_preds, _ = _predict_cells(predictor, sampled_origins, ctx, clip=clip_predictions)
+            base_preds = shared_base_preds
+        else:
+            full_pert = base_origins.with_future_override(perturb_fn)
+            valid_any = np.zeros(base_origins.size, dtype=bool)
+            for h in probe_horizons:
+                valid_any |= _probe_horizon_valid_mask(
+                    base_origins, full_pert, column, h, delta, interval_check=interval_check
+                )
+            if cond_mask is not None:
+                valid_any &= cond_mask
+            valid_pos = np.flatnonzero(valid_any)
+            if valid_pos.size == 0:
+                skipped_count += 1
+                results.append({
+                    **base_entry,
+                    "status": "skipped_no_valid_origins",
+                    "passed": None,
+                    "reason": "no valid perturbable origins matching condition on stage",
+                    "horizons": {},
+                    "n_total": 0,
+                })
+                continue
+            pick = valid_pos[_deterministic_sample_indices(valid_pos.size, eff_sample)]
+            work_origins = base_origins.take(pick)
+            perturbed_origins = work_origins.with_future_override(perturb_fn)
+            base_preds, _ = _predict_cells(predictor, work_origins, ctx, clip=clip_predictions)
+
+        pert_preds, _ = _predict_cells(predictor, perturbed_origins, ctx, clip=clip_predictions)
+
+        horizon_reports: dict[int, dict[str, Any]] = {}
+        all_dy: list[np.ndarray] = []
+        active_verdicts: list[bool] = []
+        for h in probe_horizons:
+            cell_key = f"{target}@{h}"
+            if cell_key not in base_preds:
+                continue
+            y_base = base_preds[cell_key]
+            y_pert = pert_preds[cell_key]
+            valid = (
+                _probe_horizon_valid_mask(
+                    work_origins, perturbed_origins, column, h, delta, interval_check=interval_check
+                )
+                & np.isfinite(y_base)
+                & np.isfinite(y_pert)
+            )
+            dy = y_pert[valid] - y_base[valid]
+            h_rep = _evaluate_probe_deltas(
+                dy,
+                expected_sign=expected_sign,
+                min_compliance=min_compliance,
+                min_abs_delta=min_abs_delta,
+                max_abs_delta=max_abs_delta,
+                eligible_count=work_origins.size,
+            )
+            horizon_reports[h] = h_rep
+            if dy.size > 0:
+                all_dy.append(dy)
+                active_verdicts.append(bool(h_rep["passed"]))
+
+        combined_dy = np.concatenate(all_dy) if all_dy else np.empty(0, dtype=np.float64)
+        overall_stats = _evaluate_probe_deltas(
+            combined_dy,
+            expected_sign=expected_sign,
+            min_compliance=min_compliance,
+            min_abs_delta=min_abs_delta,
+            max_abs_delta=max_abs_delta,
+            eligible_count=work_origins.size * len(horizon_reports),
+        )
+        if not active_verdicts:
+            skipped_count += 1
+            results.append({
+                **base_entry,
+                **overall_stats,
+                "n_total": 0,
+                "status": "skipped_no_valid_origins",
+                "passed": None,
+                "reason": "no valid origins across probed horizons",
+                "horizons": horizon_reports,
+            })
+            continue
+
+        probe_passed = all(active_verdicts)
+        if probe_passed:
+            passed_count += 1
+            status = "passed"
+            reason = "ok"
+        else:
+            failed_count += 1
+            failed_names.append(name)
+            status = "failed"
+            bad_h = [str(h) for h, rep in sorted(horizon_reports.items()) if rep["n"] > 0 and not rep["passed"]]
+            reason = "failed_horizons:" + ",".join(bad_h)
+
+        results.append({
+            **base_entry,
+            **overall_stats,
+            "n_total": int(combined_dy.size),
+            "status": status,
+            "passed": bool(probe_passed),
+            "reason": reason,
+            "horizons": horizon_reports,
+        })
+
+    return {
+        "probes": results,
+        "summary": {
+            "total": len(results),
+            "passed": passed_count,
+            "failed": failed_count,
+            "skipped": skipped_count,
+            "all_passed": failed_count == 0,
+            "failed_probes": failed_names,
+        },
+    }
+
+
+def _evaluation_from_predictions(
+    stage: StageData,
+    clipped_preds: Mapping[str, np.ndarray],
+    raw_preds: Mapping[str, np.ndarray],
+    *,
+    genome: Genome,
+) -> Evaluation:
+    rows = []
+    raw_rows = []
+    clipped_counts = []
+    for cell in stage.cells:
+        raw = raw_preds[cell.key]
+        bounded = clipped_preds[cell.key]
+        raw_rows.append(raw)
+        rows.append(bounded)
+        clipped_counts.append(int(np.sum(np.isfinite(raw) & (bounded != raw))))
+    return Evaluation(
+        genome,
+        stage,
+        np.stack(rows),
+        np.array(clipped_counts, dtype=np.int64),
+        raw_predicted=np.stack(raw_rows),
+    )
+
+
+def _compare_cell_lists(
+    full_cells: Sequence[Mapping[str, Any]],
+    stale_cells: Sequence[Mapping[str, Any]],
+    base_cells: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    rows = []
+    for f_row, s_row, b_row in zip(full_cells, stale_cells, base_cells, strict=True):
+        f_rmse = float(f_row["rmse"])
+        s_rmse = float(s_row["rmse"])
+        b_rmse = float(b_row["rmse"])
+        f_skill = float(f_row["skill"])
+        s_skill = float(s_row["skill"])
+        rmse_inc = s_rmse - f_rmse if (math.isfinite(f_rmse) and math.isfinite(s_rmse)) else float("nan")
+        rel_inc = (rmse_inc / f_rmse) if (math.isfinite(rmse_inc) and f_rmse > 1e-12) else float("nan")
+        skill_drop = f_skill - s_skill if (math.isfinite(f_skill) and math.isfinite(s_skill)) else float("nan")
+        rows.append({
+            "cell": f_row["cell"],
+            "n": int(f_row["n"]),
+            "eligible": int(f_row["eligible"]),
+            "full_rmse": f_rmse,
+            "stale_rmse": s_rmse,
+            "baseline_rmse": b_rmse,
+            "rmse_increase": float(rmse_inc),
+            "relative_rmse_increase": float(rel_inc),
+            "full_skill": f_skill,
+            "stale_skill": s_skill,
+            "skill_drop": float(skill_drop),
+            "baseline_eval_rmse": float(b_row["rmse"]),
+            "baseline_eval_skill": float(b_row["skill"]),
+        })
+    return rows
+
+
+def evaluate_stale_future(
+    predictor: Any,
+    stage: StageData,
+    ctx: SolverContext,
+    *,
+    full_evaluation: Evaluation | None = None,
+    baseline_evaluation: Evaluation | None = None,
+    stale_roles: Sequence[str] = ("action",),
+    stale_columns: Sequence[str] | None = None,
+    strata: np.ndarray | Mapping[str, np.ndarray] | None = None,
+    labels: Mapping[Any, str] | None = None,
+    genome: Genome | None = None,
+) -> dict[str, Any]:
+    """Re-evaluate a solver/predictor with selected known-future roles replaced by yesterday's schedule.
+
+    Replaces ``future_known(col, h)`` for ``stale_roles`` (default ``("action",)``) with
+    ``x(t + h - season_steps)`` while keeping other known-future roles intact. Reports
+    overall and per-stratum (e.g. ``override`` vs ``routine``) degradation relative to
+    full known-future and comparison against a past-only baseline.
+    """
+
+    eff_genome = (
+        full_evaluation.genome
+        if full_evaluation is not None
+        else (genome if genome is not None else Genome("probe_predictor@1", {}))
+    )
+    if full_evaluation is None:
+        full_clip, full_raw = _predict_cells(predictor, stage.origins.without_labels(), ctx, clip=True)
+        full_eval = _evaluation_from_predictions(stage, full_clip, full_raw, genome=eff_genome)
+    else:
+        full_eval = full_evaluation
+
+    stale_origins = stage.origins.without_labels().with_stale_future(
+        ctx.task.season_steps,
+        roles=stale_roles,
+        columns=stale_columns,
+    )
+    stale_clip, stale_raw = _predict_cells(predictor, stale_origins, ctx, clip=True)
+    stale_eval = _evaluation_from_predictions(stage, stale_clip, stale_raw, genome=eff_genome)
+
+    if baseline_evaluation is None:
+        base_eval = Evaluation(
+            Genome("naive_baseline@1", {}),
+            stage,
+            stage.baseline.copy(),
+            np.zeros(len(stage.cells), dtype=np.int64),
+        )
+    else:
+        base_eval = baseline_evaluation
+
+    full_score = float(full_eval.score())
+    stale_score = float(stale_eval.score())
+    base_score = float(base_eval.score())
+    overall_cells = _compare_cell_lists(full_eval.cells(), stale_eval.cells(), base_eval.cells())
+
+    full_strata = evaluate_strata(full_eval, strata=strata, labels=labels)
+    stale_strata = evaluate_strata(stale_eval, strata=strata, labels=labels)
+    base_strata = evaluate_strata(base_eval, strata=strata, labels=labels)
+
+    strata_summary: dict[str, dict[str, Any]] = {}
+    for name, f_st in full_strata["strata"].items():
+        s_st = stale_strata["strata"][name]
+        b_st = base_strata["strata"][name]
+        f_sc = float(f_st["score"])
+        s_sc = float(s_st["score"])
+        b_sc = float(b_st["score"])
+        strata_summary[name] = {
+            "origins": int(f_st["origins"]),
+            "n": int(f_st["n"]),
+            "eligible": int(f_st["eligible"]),
+            "full_score": f_sc,
+            "stale_score": s_sc,
+            "baseline_score": b_sc,
+            "score_drop": float(f_sc - s_sc) if (math.isfinite(f_sc) and math.isfinite(s_sc)) else float("nan"),
+            "full_vs_baseline": float(f_sc - b_sc) if (math.isfinite(f_sc) and math.isfinite(b_sc)) else float("nan"),
+            "stale_vs_baseline": float(s_sc - b_sc) if (math.isfinite(s_sc) and math.isfinite(b_sc)) else float("nan"),
+            "cells": _compare_cell_lists(f_st["cells"], s_st["cells"], b_st["cells"]),
+        }
+
+    return {
+        "stale_roles": list(stale_roles),
+        "stale_columns": list(stale_columns) if stale_columns is not None else None,
+        "season_steps": int(ctx.task.season_steps),
+        "full": {"score": full_score, "cells": full_eval.cells()},
+        "stale": {"score": stale_score, "cells": stale_eval.cells()},
+        "baseline": {"score": base_score, "cells": base_eval.cells()},
+        "degradation": {
+            "score_drop": float(full_score - stale_score),
+            "cells": overall_cells,
+        },
+        "vs_baseline": {
+            "full_minus_baseline": float(full_score - base_score),
+            "stale_minus_baseline": float(stale_score - base_score),
+        },
+        "has_strata": bool(full_strata["has_strata"]),
+        "strata": strata_summary,
+    }
+
+
+def evaluate_future_ablation(
+    predictor: Any,
+    stage: StageData,
+    ctx: SolverContext,
+    override: Callable[[str, int, np.ndarray], np.ndarray] | Mapping[str, Any],
+    *,
+    full_evaluation: Evaluation | None = None,
+    baseline_evaluation: Evaluation | None = None,
+    strata: np.ndarray | Mapping[str, np.ndarray] | None = None,
+    labels: Mapping[Any, str] | None = None,
+    genome: Genome | None = None,
+    ablation_name: str = "ablated",
+) -> dict[str, Any]:
+    """Re-evaluate a solver/predictor under a declarative ``Origins.with_future_override`` ablation.
+
+    Reports overall and per-stratum score degradation relative to full known-future and comparison
+    against a past-only baseline.
+    """
+
+    eff_genome = (
+        full_evaluation.genome
+        if full_evaluation is not None
+        else (genome if genome is not None else Genome("probe_predictor@1", {}))
+    )
+    if full_evaluation is None:
+        full_clip, full_raw = _predict_cells(predictor, stage.origins.without_labels(), ctx, clip=True)
+        full_eval = _evaluation_from_predictions(stage, full_clip, full_raw, genome=eff_genome)
+    else:
+        full_eval = full_evaluation
+
+    ablated_origins = stage.origins.without_labels().with_future_override(override)
+    ablated_clip, ablated_raw = _predict_cells(predictor, ablated_origins, ctx, clip=True)
+    ablated_eval = _evaluation_from_predictions(stage, ablated_clip, ablated_raw, genome=eff_genome)
+
+    if baseline_evaluation is None:
+        base_eval = Evaluation(
+            Genome("naive_baseline@1", {}),
+            stage,
+            stage.baseline.copy(),
+            np.zeros(len(stage.cells), dtype=np.int64),
+        )
+    else:
+        base_eval = baseline_evaluation
+
+    full_score = float(full_eval.score())
+    ablated_score = float(ablated_eval.score())
+    base_score = float(base_eval.score())
+    overall_cells = _compare_cell_lists(full_eval.cells(), ablated_eval.cells(), base_eval.cells())
+
+    full_strata = evaluate_strata(full_eval, strata=strata, labels=labels)
+    ablated_strata = evaluate_strata(ablated_eval, strata=strata, labels=labels)
+    base_strata = evaluate_strata(base_eval, strata=strata, labels=labels)
+
+    strata_summary: dict[str, dict[str, Any]] = {}
+    for name, f_st in full_strata["strata"].items():
+        a_st = ablated_strata["strata"][name]
+        b_st = base_strata["strata"][name]
+        f_sc = float(f_st["score"])
+        a_sc = float(a_st["score"])
+        b_sc = float(b_st["score"])
+        strata_summary[name] = {
+            "origins": int(f_st["origins"]),
+            "n": int(f_st["n"]),
+            "eligible": int(f_st["eligible"]),
+            "full_score": f_sc,
+            "ablated_score": a_sc,
+            "baseline_score": b_sc,
+            "score_drop": float(f_sc - a_sc) if (math.isfinite(f_sc) and math.isfinite(a_sc)) else float("nan"),
+            "full_vs_baseline": float(f_sc - b_sc) if (math.isfinite(f_sc) and math.isfinite(b_sc)) else float("nan"),
+            "ablated_vs_baseline": (
+                float(a_sc - b_sc) if (math.isfinite(a_sc) and math.isfinite(b_sc)) else float("nan")
+            ),
+            "cells": _compare_cell_lists(f_st["cells"], a_st["cells"], b_st["cells"]),
+        }
+
+    return {
+        "ablation": str(ablation_name),
+        "full": {"score": full_score, "cells": full_eval.cells()},
+        "ablated": {"score": ablated_score, "cells": ablated_eval.cells()},
+        "baseline": {"score": base_score, "cells": base_eval.cells()},
+        "degradation": {
+            "score_drop": float(full_score - ablated_score),
+            "cells": overall_cells,
+        },
+        "vs_baseline": {
+            "full_minus_baseline": float(full_score - base_score),
+            "ablated_minus_baseline": float(ablated_score - base_score),
+        },
+        "has_strata": bool(full_strata["has_strata"]),
+        "strata": strata_summary,
+    }
+
+
+def evaluation_horizon_slices(
+    evaluation: Evaluation,
+    *,
+    extra_columns: Sequence[str] = (),
+    subset: np.ndarray | None = None,
+) -> dict[int, dict[str, dict[str, np.ndarray]]]:
+    """Slice ``evaluation`` by horizon, exposing clipped/raw predictions, labels, and baselines.
+
+    ``extra_columns`` reads additional non-target observed series at ``t + h`` via
+    ``evaluation.stage.origins.label(col, h)`` (for reconstructing and scoring secondary states).
+    """
+
+    stage = evaluation.stage
+    raw_pred = evaluation.raw_predicted if evaluation.raw_predicted is not None else evaluation.predicted
+    horizons = sorted({cell.horizon for cell in stage.cells})
+    cell_index = {cell.key: pos for pos, cell in enumerate(stage.cells)}
+    targets = list(dict.fromkeys(cell.target for cell in stage.cells))
+
+    out: dict[int, dict[str, dict[str, np.ndarray]]] = {}
+    for h in horizons:
+        if subset is None:
+            sel: slice | np.ndarray = slice(None)
+        elif subset.ndim == 1:
+            sel = subset
+        elif subset.ndim == 2:
+            # All targets at horizon h share the same target-time stratum row.
+            first_pos = cell_index[f"{targets[0]}@{h}"]
+            sel = subset[first_pos]
+        else:
+            raise ValueError(f"subset must be 1D or 2D, got {subset.ndim}D")
+
+        pred_h: dict[str, np.ndarray] = {}
+        raw_h: dict[str, np.ndarray] = {}
+        obs_h: dict[str, np.ndarray] = {}
+        base_h: dict[str, np.ndarray] = {}
+        for t in targets:
+            pos = cell_index.get(f"{t}@{h}")
+            if pos is None:
+                continue
+            pred_h[t] = evaluation.predicted[pos, sel]
+            raw_h[t] = raw_pred[pos, sel]
+            obs_h[t] = stage.observed[pos, sel]
+            base_h[t] = stage.baseline[pos, sel]
+
+        for col in extra_columns:
+            col_name = str(col)
+            if col_name in obs_h:
+                continue
+            if stage.origins.has_labels and col_name in stage.origins._frame.columns:
+                obs_h[col_name] = stage.origins.label(col_name, h)[sel]
+
+        out[h] = {
+            "predicted": pred_h,
+            "raw_predicted": raw_h,
+            "observed": obs_h,
+            "baseline": base_h,
+        }
+    return out
+
+
+def score_derived_series(
+    predicted: np.ndarray,
+    observed: np.ndarray,
+    *,
+    baseline: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Compute physical RMSE, MAE, bias, and optional skill against ``baseline`` on finite pairs."""
+
+    pred = np.asarray(predicted, dtype=np.float64)
+    obs = np.asarray(observed, dtype=np.float64)
+    if pred.shape != obs.shape:
+        raise ValueError(f"predicted shape {pred.shape} != observed shape {obs.shape}")
+    eligible = int(np.count_nonzero(np.isfinite(obs)))
+    valid = np.isfinite(pred) & np.isfinite(obs)
+    n = int(np.count_nonzero(valid))
+    if n == 0:
+        nan = float("nan")
+        res: dict[str, Any] = {"n": 0, "eligible": eligible, "rmse": nan, "mae": nan, "bias": nan}
+        if baseline is not None:
+            res["baseline_rmse"] = nan
+            res["skill"] = nan
+        return res
+    err = pred[valid] - obs[valid]
+    rmse = float(np.sqrt(np.mean(err ** 2)))
+    res = {
+        "n": n,
+        "eligible": eligible,
+        "rmse": rmse,
+        "mae": float(np.mean(np.abs(err))),
+        "bias": float(np.mean(err)),
+    }
+    if baseline is not None:
+        base = np.asarray(baseline, dtype=np.float64)
+        b_valid = valid & np.isfinite(base)
+        if np.any(b_valid):
+            b_err = base[b_valid] - obs[b_valid]
+            m_err = pred[b_valid] - obs[b_valid]
+            b_rmse = float(np.sqrt(np.mean(b_err ** 2)))
+            m_rmse = float(np.sqrt(np.mean(m_err ** 2)))
+            res["baseline_rmse"] = b_rmse
+            res["skill"] = float(skill(np.array(m_rmse), np.array(b_rmse)))
+        else:
+            res["baseline_rmse"] = float("nan")
+            res["skill"] = float("nan")
+    return res
+
+
+def check_bounds(
+    values: np.ndarray,
+    *,
+    lo: float | None = None,
+    hi: float | None = None,
+) -> dict[str, Any]:
+    """Check finite prediction values against optional ``[lo, hi]`` physical bounds."""
+
+    arr = np.asarray(values, dtype=np.float64)
+    fin = arr[np.isfinite(arr)]
+    n = int(fin.size)
+    if n == 0:
+        nan = float("nan")
+        return {
+            "n": 0,
+            "below_lo_count": 0,
+            "above_hi_count": 0,
+            "violation_count": 0,
+            "violation_rate": nan,
+            "min": nan,
+            "max": nan,
+            "passed": True,
+        }
+    below = int(np.count_nonzero(fin < float(lo))) if lo is not None else 0
+    above = int(np.count_nonzero(fin > float(hi))) if hi is not None else 0
+    viol = below + above
+    return {
+        "n": n,
+        "below_lo_count": below,
+        "above_hi_count": above,
+        "violation_count": viol,
+        "violation_rate": float(viol) / float(n),
+        "min": float(np.min(fin)),
+        "max": float(np.max(fin)),
+        "passed": viol == 0,
+    }
+
+
+def _compute_bounds_diagnostic(
+    evaluation: Evaluation,
+    params: Mapping[str, Any],
+    subset: np.ndarray | None,
+) -> dict[str, Any]:
+    """Generic declarative bound-consistency check on raw & clipped predictions."""
+
+    targets_cfg = params.get("targets") or {}
+    if not isinstance(targets_cfg, Mapping):
+        raise ValueError("bounds@1 requires a 'targets' mapping of {target_name: [lo, hi]}")
+    slices = evaluation_horizon_slices(evaluation, subset=subset)
+    per_target: dict[str, dict[str, Any]] = {}
+    all_passed = True
+    for tname, bounds in targets_cfg.items():
+        if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+            raise ValueError(f"bounds@1 target {tname!r} bounds must be [lo, hi]")
+        lo = None if bounds[0] is None else float(bounds[0])
+        hi = None if bounds[1] is None else float(bounds[1])
+        by_h: dict[int, dict[str, Any]] = {}
+        raw_all: list[np.ndarray] = []
+        clip_all: list[np.ndarray] = []
+        for h, data in sorted(slices.items()):
+            if tname not in data["predicted"]:
+                continue
+            raw_vals = data["raw_predicted"][tname]
+            clip_vals = data["predicted"][tname]
+            raw_chk = check_bounds(raw_vals, lo=lo, hi=hi)
+            clip_chk = check_bounds(clip_vals, lo=lo, hi=hi)
+            by_h[h] = {"raw": raw_chk, "clipped": clip_chk}
+            raw_all.append(raw_vals)
+            clip_all.append(clip_vals)
+            if not raw_chk["passed"]:
+                all_passed = False
+        per_target[str(tname)] = {
+            "bounds": [lo, hi],
+            "raw": check_bounds(np.concatenate(raw_all) if raw_all else np.empty(0), lo=lo, hi=hi),
+            "clipped": check_bounds(np.concatenate(clip_all) if clip_all else np.empty(0), lo=lo, hi=hi),
+            "horizons": by_h,
+        }
+    return {"targets": per_target, "passed": all_passed}
+
+
+BOUNDS_DIAGNOSTIC = register_diagnostic(
+    DiagnosticSpec(
+        id="bounds@1",
+        title="Declarative target bound consistency diagnostic",
+        doc="Checks pre-clipping and post-clipping predictions against declared [lo, hi] bounds.",
+        compute=_compute_bounds_diagnostic,
+    )
+)
+
+
+def _normalize_diagnostic_entries(
+    specs: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+) -> list[tuple[str, str, dict[str, Any]]]:
+    if not specs:
+        return []
+    entries: list[tuple[str, str, dict[str, Any]]] = []
+    if isinstance(specs, Mapping):
+        if "transforms" in specs and isinstance(specs["transforms"], (list, tuple)):
+            items = specs["transforms"]
+        elif "id" in specs:
+            items = [specs]
+        else:
+            for key, val in specs.items():
+                if isinstance(val, Mapping) and "id" in val:
+                    params = {k: v for k, v in val.items() if k not in ("id", "name")}
+                    entries.append((str(val.get("name") or key), str(val["id"]), params))
+            return entries
+    else:
+        items = list(specs)
+
+    for idx, item in enumerate(items):
+        if not isinstance(item, Mapping) or "id" not in item:
+            raise ValueError(f"diagnostic transform entry #{idx} must be a mapping with an 'id' field")
+        diag_id = str(item["id"])
+        name = str(item.get("name") or diag_id)
+        params = {k: v for k, v in item.items() if k not in ("id", "name")}
+        entries.append((name, diag_id, params))
+    return entries
+
+
+def evaluate_diagnostics(
+    evaluation: Evaluation,
+    specs: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+    *,
+    subset: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Execute registered declarative post-prediction diagnostics against ``evaluation``."""
+
+    entries = _normalize_diagnostic_entries(specs)
+    results: dict[str, Any] = {}
+    for name, diag_id, params in entries:
+        spec = get_diagnostic(diag_id)
+        results[name] = {
+            "id": diag_id,
+            "title": spec.title,
+            **spec.compute(evaluation, params, subset),
+        }
+    return {
+        "count": len(results),
+        "diagnostics": results,
+    }
+
+
+__all__ = [
+    "BOUNDS_DIAGNOSTIC",
+    "DiagnosticFn",
+    "DiagnosticSpec",
+    "check_bounds",
+    "diagnostic_specs",
+    "evaluate_diagnostics",
+    "evaluate_future_ablation",
+    "evaluate_stale_future",
+    "evaluate_strata",
+    "evaluation_horizon_slices",
+    "get_diagnostic",
+    "register_diagnostic",
+    "run_counterfactual_probe",
+    "score_derived_series",
+]
