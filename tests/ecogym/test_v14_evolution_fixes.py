@@ -2152,8 +2152,523 @@ class TestV14OvernightAuditFixes(unittest.TestCase):
                 self.assertFalse(j_unk["ok"])
                 self.assertEqual(code_u, 400)
                 self.assertFalse(h_unk["ok"])
+
+                # 5. Missing array key, ArtifactError, and cancelled session parity across transports
+                code_mk, h_mk = broker._dispatch_http_rpc(
+                    {"method": "predict_tabular", "payload": {"handle": hh}}, sess
+                )
+                self.assertEqual(code_mk, 400)
+                self.assertFalse(h_mk["ok"])
+                code_ae, h_ae = broker._dispatch_http_rpc(
+                    {"method": "load_artifact_tensors", "payload": {"digest": "0" * 64}}, sess
+                )
+                self.assertEqual(code_ae, 400)
+                self.assertFalse(h_ae["ok"])
+                j_ae = broker.handle_judge_call(
+                    "load_artifact_tensors", {"digest": "0" * 64}, session_id="s_j", ipc_dir=root / "ipc",
+                    stage="calibration_uq", columns=("y",), fit_time=np.arange(4),
+                    fit_values=np.ones((4, 1)), stage_time=np.arange(4, 6), stage_values=np.ones((2, 1)),
+                    step="1h", spec={"targets": ["y"], "horizons": [1]}, position=0, context=ctx,
+                )
+                self.assertFalse(j_ae["ok"])
+                cancel_ev = threading.Event()
+                cancel_ev.set()
+                sess_c = _HttpSession(context=ctx, cancel=cancel_ev, session_id="s_hc")
+                code_c, h_c = broker._dispatch_http_rpc(
+                    {
+                        "method": "fit_tabular",
+                        "payload": {"model_id": "builtin_ridge_mlp"},
+                        "arrays_npz_b64": _encode_npz_b64({"X_train": x_tr, "y_train": y_tr}),
+                    },
+                    sess_c,
+                )
+                self.assertEqual(code_c, 503)
+                self.assertFalse(h_c["ok"])
             finally:
                 broker.close()
+
+    def test_standalone_tabular_affine_invariance_1step_nan_tail_and_diurnal_seasonality(self) -> None:
+        import importlib.util
+        import math
+
+        from ecogym.episodes.models.worker_main import BuiltinRidgeMLPModel
+        from ecogym.evolution.evolver import EvolverTools
+
+        # 1. Exact shift invariance under +1000 additive offset
+        rng = np.random.default_rng(0)
+        t_raw = np.sin(np.linspace(0.0, 20.0, 80)) * 2.0 + rng.normal(0.0, 0.2, 80)
+        t_shift = t_raw + 1000.0
+        base_item = {
+            "task_id": "shift_t",
+            "stage": "calibration_fit_prefix",
+            "columns": ("y",),
+            "spec": {"targets": ["y"], "horizons": [1, 6]},
+        }
+        p_raw, _, _ = EvolverTools._prepare_standalone_train_data(
+            [{**base_item, "values": t_raw[:, None]}], is_sequence=False, feature_schema={}
+        )
+        p_sh, _, s_sh = EvolverTools._prepare_standalone_train_data(
+            [{**base_item, "values": t_shift[:, None]}], is_sequence=False, feature_schema={}
+        )
+        np.testing.assert_allclose(p_raw["X_train"], p_sh["X_train"], atol=1e-9)
+        np.testing.assert_allclose(p_raw["y_train"], p_sh["y_train"], atol=1e-9)
+
+        # 2. Isolated 1-step NaNs in continuous h=24 series do not wipe out training data,
+        #    while >=2-step NaN gaps still strictly block cross-segment samples.
+        n_c = 400
+        t_cont = 20.0 + 5.0 * np.sin(2.0 * np.pi * np.arange(n_c) / 24.0)
+        t_cont[np.arange(15, n_c, 20)] = np.nan
+        p_cont, _, _ = EvolverTools._prepare_standalone_train_data(
+            [{
+                "task_id": "cont_h24",
+                "stage": "calibration_fit_prefix",
+                "columns": ("y",),
+                "values": t_cont[:, None],
+                "spec": {"targets": ["y"], "horizons": [24], "season_steps": 24},
+            }],
+            is_sequence=False,
+            feature_schema={},
+        )
+        self.assertGreater(len(p_cont["y_train"]), 300)
+
+        # 3. Probe template handles trailing NaN without collapsing anchor to 0.0,
+        #    and diurnal seasonal series (season_steps=24) flips to positive skill vs baseline.
+        n_d = 1440
+        t_idx = np.arange(n_d, dtype=np.float64)
+        hr = t_idx % 24.0
+        rad = np.clip(
+            np.maximum(0.0, np.sin((hr - 6.0) * np.pi / 12.0)) * 400.0 + rng.normal(0.0, 15.0, n_d), 0.0, None
+        )
+        ex1 = 12.0 + 4.0 * np.sin(2.0 * np.pi * (hr - 9.0) / 24.0) + rng.normal(0.0, 0.5, n_d)
+        c0 = np.full(n_d, 20.0)
+        c1 = np.full(n_d, 78.0)
+        c2 = np.full(n_d, 650.0)
+        for i in range(1, n_d):
+            c0[i] = (
+                0.78 * c0[i - 1]
+                + 0.22 * (18.0 + 0.015 * rad[i - 1] + 0.25 * ex1[i - 1])
+                + rng.normal(0.0, 0.35)
+            )
+            c1[i] = np.clip(
+                0.80 * c1[i - 1]
+                + 0.20 * (85.0 - 0.03 * rad[i - 1] - 0.6 * (c0[i - 1] - 20.0))
+                + rng.normal(0.0, 1.2),
+                30.0,
+                99.0,
+            )
+            c2[i] = np.clip(
+                0.82 * c2[i - 1] + 0.18 * (750.0 - 0.45 * rad[i - 1]) + rng.normal(0.0, 18.0),
+                350.0,
+                1500.0,
+            )
+        vals = np.column_stack([c0, c1, c2, rad, ex1])
+        cols = ("c0", "c1", "c2", "rad", "ex1")
+        split = 900
+        d_payload, _, d_schema = EvolverTools._prepare_standalone_train_data(
+            [{
+                "task_id": "diurnal",
+                "stage": "calibration_fit_prefix",
+                "columns": cols,
+                "values": vals[:split],
+                "spec": {"targets": ["c0", "c1", "c2"], "horizons": [1, 6, 24], "season_steps": 24},
+            }],
+            is_sequence=False,
+            feature_schema={},
+        )
+        self.assertEqual(d_schema["season_steps"], 24)
+        self.assertIn(6, d_schema["seasonal_horizons"])
+        # 13 seasonal lag features + 3 target one-hot + 2*2 shared exog = 20
+        self.assertEqual(d_payload["X_train"].shape[1], 13 + 3 + 4)
+        mdl = BuiltinRidgeMLPModel(seed=0)
+        mdl.fit(d_payload["X_train"], d_payload["y_train"])
+
+        class _Col:
+            def __init__(self, arr):
+                self._a = np.asarray(arr, dtype=np.float64)
+
+            def to_numpy(self, dtype=np.float64, copy=False):
+                return np.asarray(self._a, dtype=dtype)
+
+        class _Frame:
+            def __init__(self, data):
+                self._d = {k: _Col(v) for k, v in data.items()}
+                self.columns = list(data)
+
+            def __len__(self):
+                return len(next(iter(self._d.values()))._a)
+
+            def __getitem__(self, k):
+                return self._d[k]
+
+        with tempfile.TemporaryDirectory() as td:
+            tpl_nan = Path(td) / "tpl_nan"
+            EvolverTools._render_artifact_probe_template(
+                tpl_nan, "a" * 64, "tabular_regressor", "art_nan", feature_schema=s_sh
+            )
+            fake_zero = types.ModuleType("ecogym_models")
+            fake_zero.predict_artifact = lambda _d, data: np.zeros(len(data["X_test"]), dtype=np.float64)  # type: ignore[attr-defined]
+            sm = importlib.util.spec_from_file_location("_probe_nan_reg", tpl_nan / "predictor.py")
+            assert sm is not None and sm.loader is not None
+            mod = importlib.util.module_from_spec(sm)
+            with patch.dict(sys.modules, {"ecogym_models": fake_zero}):
+                sm.loader.exec_module(mod)
+                out_nan = mod.Predictor({"targets": ["y"], "horizons": [1]}).forecast(
+                    _Frame({"y": np.array([1000.0, 1001.0, 1002.0, np.nan])})
+                )
+            self.assertAlmostEqual(out_nan["y"][0], 1002.0, places=6)
+
+            tpl_d = Path(td) / "tpl_d"
+            EvolverTools._render_artifact_probe_template(
+                tpl_d, "b" * 64, "tabular_regressor", "art_d", feature_schema=d_schema
+            )
+            fake_d = types.ModuleType("ecogym_models")
+            fake_d.predict_artifact = lambda _d, data: mdl.predict(data["X_test"])  # type: ignore[attr-defined]
+            sm2 = importlib.util.spec_from_file_location("_probe_diurnal_reg", tpl_d / "predictor.py")
+            assert sm2 is not None and sm2.loader is not None
+            mod2 = importlib.util.module_from_spec(sm2)
+            with patch.dict(sys.modules, {"ecogym_models": fake_d}):
+                sm2.loader.exec_module(mod2)
+                pred2 = mod2.Predictor({"targets": ["c0", "c1", "c2"], "horizons": [1, 6, 24]})
+                se_m = {(tn, h): 0.0 for tn in ("c0", "c1", "c2") for h in (1, 6, 24)}
+                se_b = {(tn, h): 0.0 for tn in ("c0", "c1", "c2") for h in (1, 6, 24)}
+                for o in range(split, n_d - 24, 3):
+                    out = pred2.forecast(_Frame({c: vals[: o + 1, i] for i, c in enumerate(cols)}))
+                    for ti, tn in enumerate(("c0", "c1", "c2")):
+                        for hi, h in enumerate((1, 6, 24)):
+                            y_t = vals[o + h, ti]
+                            ref = vals[o + h - 24, ti] if h in d_schema["seasonal_horizons"] else vals[o, ti]
+                            se_m[(tn, h)] += (out[tn][hi] - y_t) ** 2
+                            se_b[(tn, h)] += (ref - y_t) ** 2
+            skills = [1.0 - math.sqrt(se_m[k] / se_b[k]) for k in se_m]
+            self.assertGreater(sum(skills) / len(skills), 0.02)
+
+    def test_recent_fast_track_median_seconds_handles_all_timeout_and_avoids_stale_harness_leak(self) -> None:
+        from ecogym.evolution.loop import (
+            FAST_TRACK_STALL_RESET,
+            _auto_fast_track_status,
+            _recent_fast_track_median_seconds,
+        )
+
+        # 1. 100%-timeout slow incumbent (usable=False) alongside fast candidate (15s, usable=True):
+        #    MUST report incumbent's 2100s timeout duration (NOT candidate's 15s!) and block stall reset.
+        agent_r1 = {
+            "generation": 1,
+            "finished": True,
+            "incumbent": "slow_h",
+            "incumbent_after": "slow_h",
+            "episodes": [
+                {
+                    "role": "incumbent", "harness": "slow_h", "task": f"t{i % 8}", "status": "finished",
+                    "score": 0.45, "scored_start": True, "fast_track": False,
+                    "predictions": f"p{i}.npz", "score_status": "ok",
+                }
+                for i in range(16)
+            ],
+        }
+        timeout_ft_rounds = [
+            {
+                "generation": g,
+                "finished": True,
+                "incumbent": "slow_h",
+                "incumbent_after": "slow_h",
+                "adopted": None,
+                "plan": {"fast_track": True},
+                "episodes": [
+                    *[
+                        {
+                            "role": "incumbent", "harness": "slow_h", "task": f"t{i}",
+                            "status": "timeout", "budget_seconds": 2100.0, "fast_track": True,
+                        }
+                        for i in range(8)
+                    ],
+                    *[
+                        {
+                            "role": "candidate", "harness": "fast_c", "task": f"t{i}",
+                            "status": "finished", "seconds": 15.0, "score": 0.44,
+                            "fast_track": True, "predictions": f"c{i}.npz", "score_status": "ok",
+                        }
+                        for i in range(8)
+                    ],
+                ],
+            }
+            for g in range(2, 2 + FAST_TRACK_STALL_RESET)
+        ]
+        view_to = {"incumbent": "slow_h", "rounds": [agent_r1, *timeout_ft_rounds]}
+        self.assertAlmostEqual(_recent_fast_track_median_seconds(view_to) or 0.0, 2100.0)
+        ok_to, note_to = _auto_fast_track_status(view_to, max_episode_seconds=2100.0)
+        self.assertTrue(ok_to)
+        self.assertIn("优先优化模板推理速度", note_to)
+
+        # 2. Incumbent switched to new_fast_h (no fast-track timing records yet):
+        #    MUST NOT inherit old_slow_h's 1800s from an earlier fast-track round!
+        old_slow_ft = {
+            "generation": 2,
+            "finished": True,
+            "incumbent": "old_slow_h",
+            "incumbent_after": "old_slow_h",
+            "adopted": None,
+            "plan": {"fast_track": True},
+            "episodes": [
+                {
+                    "role": "incumbent", "harness": "old_slow_h", "task": f"t{i}", "status": "finished",
+                    "seconds": 1800.0, "score": 0.4, "fast_track": True,
+                    "predictions": f"o{i}.npz", "score_status": "ok",
+                }
+                for i in range(8)
+            ],
+        }
+        new_fast_agent = {
+            "generation": 3,
+            "finished": True,
+            "incumbent": "old_slow_h",
+            "incumbent_after": "new_fast_h",
+            "adopted": "a",
+            "episodes": [
+                {
+                    "role": "candidate", "harness": "new_fast_h", "task": f"t{i % 8}", "status": "finished",
+                    "score": 0.46, "scored_start": True, "fast_track": False,
+                    "predictions": f"n{i}.npz", "score_status": "ok",
+                }
+                for i in range(16)
+            ],
+        }
+        new_notime_ft = [
+            {
+                "generation": g,
+                "finished": True,
+                "incumbent": "new_fast_h",
+                "incumbent_after": "new_fast_h",
+                "adopted": None,
+                "plan": {"fast_track": True},
+                "episodes": [
+                    {
+                        "role": "incumbent", "harness": "new_fast_h", "task": f"t{i}", "status": "finished",
+                        "score": 0.46, "fast_track": True, "predictions": f"f{i}.npz", "score_status": "ok",
+                    }
+                    for i in range(8)
+                ],
+            }
+            for g in range(4, 4 + FAST_TRACK_STALL_RESET)
+        ]
+        view_sw = {"incumbent": "new_fast_h", "rounds": [old_slow_ft, new_fast_agent, *new_notime_ft]}
+        self.assertIsNone(_recent_fast_track_median_seconds(view_sw))
+        self.assertFalse(_auto_fast_track_status(view_sw, max_episode_seconds=2100.0)[0])
+
+    def test_worker_main_gbdt_fit_save_load_predict_roundtrip_and_multitarget_rejection(self) -> None:
+        from ecogym.episodes.models import worker_main
+
+        saved_calls: list[tuple[str, str, str | None]] = []
+
+        class _FakeBooster:
+            def __init__(self, bias: float) -> None:
+                self.bias = bias
+
+            def save_model(self, path: str) -> None:
+                saved_calls.append(("lgb", Path(path).name, None))
+                Path(path).write_text(json.dumps({"bias": self.bias}), encoding="utf-8")
+
+        class _FakeLGBReg:
+            def __init__(self, n_estimators: int = 300, **kwargs: object) -> None:
+                self.n_estimators = n_estimators
+                self.best_iteration_ = 20
+                self.bias = 0.0
+                self.booster_ = _FakeBooster(0.0)
+
+            def fit(self, X: np.ndarray, y: np.ndarray, eval_set: object = None, callbacks: object = None) -> None:
+                self.bias = float(np.mean(y))
+                self.booster_ = _FakeBooster(self.bias)
+
+            def predict(self, X: np.ndarray) -> np.ndarray:
+                return np.full(X.shape[0], self.bias, dtype=np.float64)
+
+        class _FakeLGBBooster:
+            def __init__(self, model_file: str) -> None:
+                self.bias = float(json.loads(Path(model_file).read_text(encoding="utf-8"))["bias"])
+
+            def predict(self, X: np.ndarray) -> np.ndarray:
+                return np.full(X.shape[0], self.bias, dtype=np.float64)
+
+        class _FakeXGBReg:
+            def __init__(self, n_estimators: int = 300, early_stopping_rounds: int | None = None, **kw: object) -> None:
+                self.n_estimators = n_estimators
+                self.best_iteration = 19
+                self.bias = 0.0
+
+            def fit(self, X: np.ndarray, y: np.ndarray, eval_set: object = None, verbose: bool = False) -> None:
+                self.bias = float(np.mean(y))
+
+            def save_model(self, path: str) -> None:
+                saved_calls.append(("xgb", Path(path).name, None))
+                Path(path).write_text(json.dumps({"bias": self.bias}), encoding="utf-8")
+
+            def load_model(self, path: str) -> None:
+                self.bias = float(json.loads(Path(path).read_text(encoding="utf-8"))["bias"])
+
+            def predict(self, X: np.ndarray) -> np.ndarray:
+                return np.full(X.shape[0], self.bias, dtype=np.float64)
+
+        class _FakeCBReg:
+            def __init__(self, iterations: int = 400, **kw: object) -> None:
+                self.iterations = iterations
+                self.bias = 0.0
+
+            def fit(
+                self, X: np.ndarray, y: np.ndarray, eval_set: object = None,
+                early_stopping_rounds: int | None = None, verbose: bool = False,
+            ) -> None:
+                self.bias = float(np.mean(y))
+
+            def get_best_iteration(self) -> int:
+                return 24
+
+            def save_model(self, path: str, format: str = "cbm") -> None:
+                saved_calls.append(("cb", Path(path).name, format))
+                Path(path).write_text(json.dumps({"bias": self.bias}), encoding="utf-8")
+
+            def load_model(self, path: str, format: str = "cbm") -> None:
+                self.bias = float(json.loads(Path(path).read_text(encoding="utf-8"))["bias"])
+
+            def predict(self, X: np.ndarray) -> np.ndarray:
+                return np.full(X.shape[0], self.bias, dtype=np.float64)
+
+        fake_lgb = types.ModuleType("lightgbm")
+        fake_lgb.LGBMRegressor = _FakeLGBReg  # type: ignore[attr-defined]
+        fake_lgb.Booster = _FakeLGBBooster  # type: ignore[attr-defined]
+        fake_lgb.early_stopping = lambda n, verbose=False: ("es", n)  # type: ignore[attr-defined]
+        fake_xgb = types.ModuleType("xgboost")
+        fake_xgb.XGBRegressor = _FakeXGBReg  # type: ignore[attr-defined]
+        fake_cb = types.ModuleType("catboost")
+        fake_cb.CatBoostRegressor = _FakeCBReg  # type: ignore[attr-defined]
+
+        rng = np.random.default_rng(7)
+        X = rng.normal(size=(80, 4))
+        y1 = np.full(80, 2.5, dtype=np.float64)
+        y2 = np.column_stack([y1, y1 + 1.0])
+        X_te = rng.normal(size=(5, 4))
+
+        with (
+            patch.dict(sys.modules, {"lightgbm": fake_lgb, "xgboost": fake_xgb, "catboost": fake_cb}),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            for trainer, ext in (("lightgbm", "model.lgb"), ("xgboost", "model.ubj"), ("catboost", "model.cbm")):
+                out_dir = Path(td) / trainer
+                res = worker_main._save_standalone_artifact(
+                    trainer, "tabular_regressor", {"X_train": X, "y_train": y1},
+                    output_dir=out_dir, device="cpu", config={}, seed=0,
+                )
+                self.assertEqual(res["weights_filename"], ext)
+                self.assertEqual(res["backend"], trainer)
+                loaded = worker_main._load_artifact_model_cached(
+                    Path(res["weights_path"]), {"trainer": trainer, "config": res["config"]}, "cpu"
+                )
+                pred = np.asarray(loaded["model"].predict(X_te), dtype=np.float64)
+                np.testing.assert_allclose(pred, np.full(5, 2.5), atol=1e-9)
+                # Multi-target 2D GBDT standalone save must raise ValueError cleanly
+                with self.assertRaises(ValueError):
+                    worker_main._save_standalone_artifact(
+                        trainer, "tabular_regressor", {"X_train": X, "y_train": y2},
+                        output_dir=Path(td) / f"{trainer}_2d", device="cpu", config={}, seed=0,
+                    )
+        self.assertEqual(
+            saved_calls,
+            [("lgb", "model.lgb", None), ("xgb", "model.ubj", None), ("cb", "model.cbm", "cbm")],
+        )
+
+    def test_search_searxng_and_cooldown_helpers_unified(self) -> None:
+        from ecogym.episodes import search
+
+        search.clear_search_state()
+        self.assertFalse(search.is_backend_cooled_down("searxng", now=10.0))
+        search.mark_backend_rate_limited("searxng", cooldown=60.0, now=10.0)
+        self.assertTrue(search.is_backend_cooled_down("searxng", now=50.0))
+        self.assertFalse(search.is_backend_cooled_down("searxng", now=71.0))
+
+        fake_payload = json.dumps({
+            "results": [
+                {
+                    "url": "https://example.org/paper1",
+                    "title": "Seasonal Forecasting",
+                    "content": "Causal diurnal residual model",
+                    "publishedDate": "2026-01-15T12:00:00Z",
+                }
+            ]
+        }).encode("utf-8")
+        with patch.object(search, "_http_fetch", return_value=(200, fake_payload)):
+            res = search._search_searxng("seasonal", "https://sx.local", timeout=5.0)
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0].backend, "searxng")
+        self.assertEqual(res[0].page_age, "2026-01-15")
+        self.assertTrue(res[0].snippet.startswith("[SearXNG]"))
+
+    def test_screen_templates_passes_late_session_total_seconds_cap_to_judge(self) -> None:
+        from ecogym.evolution.evolver import SCREEN_RESERVE, EvolverTools
+        from ecogym.kernel import clock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            var_dir = work / "variants" / "v1"
+            var_dir.mkdir(parents=True)
+            (var_dir / "predictor.py").write_text("class Predictor:\n    pass\n", encoding="utf-8")
+
+            tools = EvolverTools.__new__(EvolverTools)
+            tools.root = root
+            tools.work = work
+            tools.workers = 1
+            tools.cancel = None
+            tools._lock = threading.Lock()
+            tools._screen_lock = threading.Lock()
+            tools._counter = 0
+            tools._screened = 0.0
+            tools._variant_seconds = []
+            tools._judged = {}
+            tools._judged_pre = {}
+            tools._shared_judged = None
+            tools.incumbent = None
+            tools.generation = 1
+            tools.relay_stage = None
+            tools.event = lambda *a, **kw: None  # type: ignore[method-assign]
+            tools.stagnant_rounds = 0
+            tools.paradigm_switch_slots = set()
+            tools.opened = clock.now()
+            tools.deadline = tools.opened + SCREEN_RESERVE + 120.0
+            tools._deadline_fn = None
+
+            seen_caps: list[float | None] = []
+
+            class _FakeTask:
+                id = "t0"
+
+            class _FakeBench:
+                task = _FakeTask()
+                digest = "d0"
+
+            fake_benches = [_FakeBench()]
+            tools._open = lambda: None  # type: ignore[method-assign]
+            tools._all_benches = lambda: fake_benches  # type: ignore[method-assign]
+            tools._fast_benches = lambda: fake_benches  # type: ignore[method-assign]
+            tools._task_group_map = lambda benches=None: {}  # type: ignore[method-assign]
+            tools._incumbent_template_digest = lambda: "inc0"  # type: ignore[method-assign]
+            tools._record_screen = lambda *a, **kw: None  # type: ignore[method-assign]
+            tools.incumbent_smoke = lambda benches=None: {"t0": {"score": 0.1, "status": "ok", "coverage": 1.0}}  # type: ignore[method-assign]
+            tools.incumbent_pre_smoke = lambda benches=None: {}  # type: ignore[method-assign]
+            tools._get_cached_evals = lambda *a, **kw: {}  # type: ignore[method-assign]
+            tools._is_stage_cached = lambda *a, **kw: False  # type: ignore[method-assign]
+            tools._clock_hint = lambda **kw: {"minutes_left": 5.0}  # type: ignore[method-assign]
+
+            def _fake_judge(template, folder, *, benches=None, max_workers=None, total_seconds_cap=None, **kw):
+                seen_caps.append(total_seconds_cap)
+                return {"t0": {"status": "ok", "score": 0.12, "coverage": 1.0, "cells": {}}}
+
+            tools._judge_template = _fake_judge  # type: ignore[method-assign]
+            with patch("ecogym.evolution.evolver.calibration_pre_stage", return_value=None):
+                out = tools.screen_templates(["v1"], scope="full")
+            self.assertEqual(len(seen_caps), 1)
+            self.assertIsNotNone(seen_caps[0])
+            assert seen_caps[0] is not None
+            self.assertGreaterEqual(seen_caps[0], 30.0)
+            self.assertLessEqual(seen_caps[0], 125.0)
+            self.assertEqual(out["variants"][0]["status"], "ok")
 
 
 if __name__ == "__main__":

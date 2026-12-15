@@ -44,21 +44,23 @@
 
 > 注：运行中的 Colab VM 尚未部署 `2026-12-15 01:43` 提交（`199865f`）中的 TabPFN KV-cache、双向内联 IPC、SSE 保活追踪与 `AUTO_FAST_TRACK_SATURATED_TEMPLATE_MIN=0.15`。本轮审计重点定位了**即使在 `199865f` 之上依然存在**的 3 项新增 P0 系统级缺陷并完成闭环修复：
 
-### 3.1 【P0】`train_standalone_model` 内置表格训练管线严重数值爆炸与跨井拼接污染（双域首训均为大幅负分！）
+### 3.1 【P0】`train_standalone_model` 内置表格训练管线数值爆炸、跨井污染与周期锚点缺失（双域首训均为大幅负分！）
 - **隔夜实跑证据**：V14 隔夜首次在双域均触发了 `train_standalone_model(trainer="lightgbm")` 并产出真实 `.lgb` 制品，但**两者严格样本外评测均严重负分（远不如 0.0 朴素基线）**：
-  - `V14_GH_L4` G2 `cross_task_residual_lgbm`（`d8c7a2e6`, `seq=525`）：`calibration_pre_mean = -0.1142`、`calibration_uq_mean = -0.0956`、`blend_wf_gain = -0.0054`；
+  - `V14_GH_L4` G2 `cross_task_residual_lgbm`（`d8c7a2e6`, `seq=525`）：`calibration_pre_mean = -0.1142`、`calibration_uq_mean = -0.0956`、`blend_wf_gain = -0.0054`；实查 `model.lgb` 树叶区间正常（`[-1.41, +2.10]`），并未发生数值爆炸，真正根因在于**多目标混池缺身份编码 + 缺少昼夜季节滞后/季节锚点（仅用短滞后对 `last` 回归，在 `h=6/24` 被季节朴素基线碾压）**；
   - `V14_MC_L4` G6 `pooled_delta_lgbm`（`c8ddb551`, `seq=358`）：`pre_mean = -0.2486`、`walk_forward_gain = -0.5243`（树叶值高达 `+5.82 × w_std`！）。
-- **三重根因（已在真实 `microcosm.community@1` 复现证实）**：
-  1. **跨井 NaN 边界拼接污染**：`evolver.py` `_prepare_standalone_train_data` 仅检查 `series[idx]` 与 `series[idx + h]` 有限，未校验 `series[idx : idx + h + 1]` 全段有限，导致微宇宙 `128 / 5,306`（2.4%）个训练样本直接跨越不同培养孔（well）的 NaN 分隔带（`y_cross` 低至 **`-546.58`**、`std = 48.58`）；
-  2. **24 步局部 `w_std` 地板过小且目标/特征未截断**：`_channel_lag_features` 使用 `scale = w_std if w_std > 1e-6 else 1.0`，当序列处于短暂平稳段（如夜间 CO2 或低密度微宇宙）后发生跃变时，`(y_fut - last) / scale` 在真实微宇宙数据上爆炸至 **`[-546.6, +1338.5]`（`std = 24.74`，205 条 `|y| > 5`、74 条 `|y| > 10`）**，单个 `+1338` 离群点的 L2 损失即压垮全部 5,000 条正常样本；
-  3. **多目标混池缺少目标身份编码**：温室（温度/湿度/CO2）与微宇宙（4–5 物种）对同一外生变量（如太阳辐射、稀释）响应方向截然相反，单 1D 模型缺少 `shared_targets` one-hot 身份特征，只能学习冲突均值。
+- **四重根因（已在真实 `microcosm.community@1` 与仿真昼夜三目标数据集复现证实）**：
+  1. **跨井 NaN 边界拼接污染**：`evolver.py` `_prepare_standalone_train_data` 仅检查 `series[idx]` 与 `series[idx + h]` 有限，未校验区间内是否跨越 `>= 2` 步非有限分隔带，导致微宇宙 `128 / 5,306`（2.4%）个训练样本直接跨越不同培养孔（well）的 3 步 NaN 分隔带（`y_cross` 低至 **`-546.58`**、`std = 48.58`）；而若一刀切禁用单步孤立 NaN 则会误杀连续传感器序列 `h=24` 长时距样本（5% 单步缺失率下 400 步归零崩溃）；
+  2. **24 步局部 `w_std` 地板过小且需保持严格仿射不变性**：`_channel_lag_features` 原始 `scale = w_std if w_std > 1e-6 else 1.0` 在平稳段跃变时于微宇宙爆炸至 **`[-546.6, +1338.5]`（`std = 24.74`）**；而引入 `0.05 * abs(w_mean)` 会破坏平移不变性（`y + 1000` 尺度被压缩 45×）；
+  3. **多目标混池缺少目标身份编码，且周期任务缺少季节锚点与滞后**：温室（`season_steps=24`：温度/湿度/CO2）与微宇宙（4–5 物种）对同一外生变量响应方向相反，且温室 `h=6/24` 强依赖同相位季节锚点 `y(t+h-S)`；无季节特征时仿真昼夜三目标均分仅 **`-0.1678`**；
+  4. **探针模板尾值缺失退化**：`_render_artifact_probe_template` 在 `series[-1]` 为 `NaN` 时直接回落 `last = 0.0`（导致 `1002.0` 序列预测跌至 `0.0`）。
 - **已落地修复**（`src/ecogym/evolution/evolver.py`）：
-  - `_prepare_standalone_train_data` 新增严格段内连续有限校验 `np.isfinite(series[idx : idx + h + 1]).all()`（零跨井样本）；
-  - 严格仅基于 `calibration_fit_prefix` 计算单位无关（unit-invariant）的逐目标前缀尺度 `target_scales` 与全局中位尺度 `global_target_scale`，`_channel_lag_features` 采用 `scale = max(w_std, 0.20 * target_scale, 0.05 * abs(w_mean), 1e-6)`，并对特征裁剪至 `[-10, 10]`、训练目标 `y` 与探针预测 `dz` 裁剪至 `[-5, 5]`；
-  - 当 `len(shared_targets) > 1` 时追加确定性目标 one-hot 编码（对未见目标优雅退化为全 0），并在 `_render_artifact_probe_template` 中保持 100% 特征与截断契约对齐。
-- **真实微宇宙数据前后对比实测（`BuiltinRidgeMLPModel`，零泄露 `calibration_fit_prefix → calibration_pre/uq`）**：
-  - 修复前：`y ∈ [-546.6, +1338.5]`（`std=24.74`），`calibration_pre = -6.5225`、`calibration_uq = -6.5795`；
-  - 修复后：`y ∈ [-5.00, +5.00]`（`std=1.10`），`calibration_pre = +0.1298`、`calibration_uq = +0.1361`（**净扭转 `+6.71` 技能分！**）。
+  - 新增 `O(1)` 段边界前缀和 `_segment_gap_prefix`，严格要求端点有限且 `[idx, idx+h]` 内无 `>= 2` 步连续 NaN 分隔带（零跨井样本，同时完整保留连续序列与孔内孤立 1 步缺失样本）；
+  - 严格仅基于 `calibration_fit_prefix` 计算逐目标尺度 `target_scales` 与 `global_target_scale`，`_channel_lag_features` 采用严格平移+单位仿射不变地板 `scale = max(w_std, 0.20 * target_scale, 1e-6)`（验证 `y` 与 `y+1000` 特征/目标最大误差 `< 1e-12`），并对特征裁剪至 `[-10, 10]`、训练目标 `y` 与探针预测 `dz` 裁剪至 `[-5, 5]`；
+  - 当 `len(shared_targets) > 1` 时追加确定性目标 one-hot 编码；当协议 `season_steps > 1` 时仅基于前缀筛选 `seasonal_horizons`，追加 4 维因果季节滞后/锚点特征并按季节锚点预测残差；`_render_artifact_probe_template` 100% 对齐特征/锚点/截断契约并在尾值缺失时回溯最近有限值；
+  - 同步在 `screen_templates` 的主筛与前折筛各波次中向 `_judge_template` / `_judge_template_pre` 透传尾段会话上限 `total_seconds_cap = max(30, left - SCREEN_RESERVE)`，避免慢变体越过 `SCREEN_RESERVE` 拖垮整次评审超时。
+- **实测前后对比（`BuiltinRidgeMLPModel`，严格零泄露 `calibration_fit_prefix → 样本外`）**：
+  - 真实 `microcosm.community@1`：修复前 `y ∈ [-546.6, +1338.5]`、`calibration_uq = -6.5795` → 修复后 `y ∈ [-5.00, +5.00]`（`std=1.10`，5,302 有效行）、`calibration_uq = +0.1451`（**净扭转 `+6.72` 技能分！**）；
+  - 仿真昼夜三目标周期序列（`season_steps=24`, `h=[1, 6, 24]`，经真实 `_render_artifact_probe_template`）：修复前均分 **`-0.1678`** → 修复后 **`+0.0374`**（**净扭转 `+0.2052` 技能分！**）。
 
 ### 3.2 【P0】强模板饱和净增上限 `0.001` 过紧 + 复用在任偶然好运噪声，错杀温室 G3（`0.2519`）与 G4（`0.2529`）两次 8/8 全胜突破
 - **隔夜实跑证据**：`V14_GH_L4` G1 采纳 `6a4f39b385`（模板固定分 `0.2455`）后，G3 与 G4 均产出大幅突破候选：
@@ -73,6 +75,7 @@
   - 结果 **33/40（82.5%）回合超时**，单回合最终隐藏评测耗时飙升至 **`3,139.8s`（52.3 分钟）**，整整耗时 4 小时（`00:30 → 04:25 UTC`）且 0 采纳（甚至因强行在超时边缘触发 `auto_workspace_ratchet`，在任版本 `ep:9ca9faa782df` 于 `B2_RD_N001` 跌至 `0.3853`）。
 - **已落地修复**（`src/ecogym/evolution/loop.py`）：
   - 新增 `FAST_TRACK_STALL_RESET_MAX_RUNTIME_SHARE = 0.50`、`_recent_fast_track_median_seconds(view)` 与 `_fast_track_stall_reset_blocked(view, max_episode_seconds=...)`；
+  - `_recent_fast_track_median_seconds` 严格按当前在任 `incumbent` 摘要匹配（绝不将旧版本或快候选耗时错配给当前在任），并同时纳入 `status == "timeout"` 超时快通记录（缺失 `seconds` 时回落 `budget_seconds`），防止 100% 超时慢模板反向绕过保护；
   - 当连续 3 代快通未采纳、但当前在任模板近期快通单任务中位耗时已占单回合预算 `>= 50%` 时，暂缓自杀式全回合探针，保持快通并在评审简报中明确提示优先优化模板推理速度或切换方向（快速模板完全不受影响，仍正常触发停滞重置探针）。
 
 ---
@@ -81,9 +84,10 @@
 
 在 `e52e00d` / `199865f` 已清理 8 处死函数与 11 处重复块的基础上，经全仓类方法可达性扫描、AST 结构相似度聚类与字段使用审计，进一步删除与重构以下冗余/重复代码：
 
-1. **`src/ecogym/episodes/models/broker.py`（净减 ~56 行，消除 ~170 行重复逻辑）**：
+1. **`src/ecogym/episodes/models/broker.py`（消除 ~200 行重复逻辑）**：
    - 将完全一致的 `_gpu_slot` 与 `_cpu_model_slot` 合并为统一 `_governor_slot`；
-   - 抽取 `_resolve_rpc_context` 与 `_dispatch_shared_rpc_method`，统一 `handle_judge_call`（266 行）与 `_dispatch_http_rpc`（187 行）中 8 个完全重复的 RPC 分发分支（`list_available`、`fit_tabular`、`predict_tabular`、`predict_tabular_batch`、`fit_sequence`、`predict_sequence`、`predict_artifact`、`load_artifact_tensors`），彻底消除双份维护漂移风险。
+   - 抽取 `_resolve_rpc_context`（同步复用于 `do_GET /v1/models`）与 `_dispatch_shared_rpc_method`，统一 `handle_judge_call`（266 行）与 `_dispatch_http_rpc`（187 行）中 8 个完全重复的 RPC 分发分支（`list_available`、`fit_tabular`、`predict_tabular`、`predict_tabular_batch`、`fit_sequence`、`predict_sequence`、`predict_artifact`、`load_artifact_tensors`）；
+   - 抽取 `_read_npz_source` / `_validate_npz_arrays` 合并 `.npz` 编解码校验，抽取 `_prepare_tsfm_params` 消除 `forecast_tsfm` 与 `warmup_stage_tsfm` 重复参数归一化。
 2. **`src/ecogym/episodes/tools.py`（净减 ~59 行）**：
    - 删除零外部引用的 1 行死包装函数 `horizon_objectives`（含 `__all__` 清理），直接调用 `evaluation.horizon_scores()`；
    - 将 `StartCache.get_or_judge` / `peek_local` / `get_pre` / `set_pre` 中 4 处重复的 9 行 `_resolve_key(...)` 参数透传合并为 `**key_opts`。
@@ -92,23 +96,26 @@
    - 抽取 `_BASE_MODEL_PACKAGES` / `_GBDT_MODEL_PACKAGES` / `_TSFM_MODEL_PACKAGES` / `_TABFM_MODEL_PACKAGES` 组合定义 `MODEL_PROFILES`，消除 5 套 profile 间重复列举的 40 余行依赖清单。
 4. **`src/ecogym/episodes/models/artifacts.py`（净减 ~18 行）**：
    - 合并 `ArtifactStore.save` 中 `identity_payload` 与 `manifest` 重复罗列的 15 个键与 4 处条件字段（改为 `manifest = {..., **identity_payload, ...}`，零漂移风险）。
-5. **`src/ecogym/episodes/models/worker_main.py`（净减 ~9 行，消除 3 处重复块）**：
+5. **`src/ecogym/episodes/models/worker_main.py`（消除 4 处重复块）**：
    - 抽取 `_prepare_tabular_xy` 合并 `_fit_pytorch_tabm` 与 `_fit_tabular_estimator` 中重复的 16 行 `x`/`y` 校验与有限过滤；
+   - 抽取 `_fit_gbdt_columns` 合并 `lightgbm` / `xgboost` / `catboost` 三段 95 行早停与逐列拟合循环；
    - 抽取 `_load_torch_state_dict` 合并 `pytorch_tabm` 与 `torch_seq` 制品权重加载；
    - 将 `_save_standalone_artifact` 中 `lightgbm` / `xgboost` / `catboost` 三段重复单目标保存分支合并为表驱动实现。
 6. **`src/ecogym/episodes/search.py`**：
-   - 抽取 `_collect_web_results` 合并 `_search_tavily` / `_search_brave` / `_search_serper` 高度同构（AST 相似度 0.98）的 JSON 结果解析；
-   - 在 `execute_hybrid_search` 中抽取 `_make_outcome` 消除 4 处 12 行重复的 `HybridSearchOutcome(...)` 构造。
-7. **`src/ecogym/episodes/models/config.py`**：
+   - 抽取 `_collect_web_results` 与 `_fetch_json`，合并 `_search_tavily` / `_search_brave` / `_search_serper` / `_search_searxng` 等 9 处 JSON 拉取与结果解析；
+   - 抽取 `_is_cooled_down` / `_set_cooldown` 合并重复冷却状态读写，并在 `execute_hybrid_search` 中抽取 `_make_outcome` 消除 4 处 12 行重复的 `HybridSearchOutcome(...)` 构造。
+7. **`src/ecogym/evolution/loop.py`**：
+   - 抽取 `_round_agent_episodes` 消除 `_round_target_agent_episodes` 与 `_recent_template_attribution_saturated` 的重复智能体回合提取，并合并 `inc_eps` / `round_inc_eps` 重复分支。
+8. **`src/ecogym/episodes/models/config.py`**：
    - 删除零引用的死字段 `ModelToolsContext.owns_broker: bool = False`。
-8. **`src/ecogym/episodes/classical.py`**：
+9. **`src/ecogym/episodes/classical.py`**：
    - 删除与 `evaluation/harness.py` 重复的 `reference_scores` 包装函数与多余 `SealedAccess` 导入，直接重导出 `evaluation.harness.reference_scores`。
-9. **`src/ecogym/domains/microcosm/expert.py`（净减 12 行）**：
-   - 以 `dataclasses.replace(template, rows=count)` 消除重复构造的 13 行 `baseline_only` `_CellGrowthModel`。
+10. **`src/ecogym/domains/microcosm/expert.py`（净减 12 行）**：
+    - 以 `dataclasses.replace(template, rows=count)` 消除重复构造的 13 行 `baseline_only` `_CellGrowthModel`。
 
 ---
 
 ## 5. 全量验证记录
 
-- 新增回归测试（`tests/ecogym/test_v14_evolution_fixes.py::TestV14OvernightAuditFixes`）：覆盖真实微宇宙独立训练零跨井/稳健尺度/正向技能回归、生成探针模板维度与未见目标回退、V14 温室 G3/G4 饱和阈值与 V9 微宇宙 G6 边界、V14 微宇宙 G6 慢模板停滞重置防护，以及 `ModelBroker` 统一 Judge/HTTP RPC 契约一致性。
-- 同步重打包 `dist/ecogym-src-v14-final.tar.gz` 并更新两份 Colab V14 Notebook（`colab/EcologyRSI_Colab_V14_Final_L4.ipynb`、`colab/EcologyRSI_Colab_V14_HarnessOnly_CPU.ipynb`）的 `EXPECTED_SRC_SHA` 与测试统计。
+- 新增回归测试（`tests/ecogym/test_v14_evolution_fixes.py::TestV14OvernightAuditFixes`，共 8 项回归用例）：覆盖真实微宇宙独立训练零跨井/仿射不变/正向技能（`+0.1451`）、连续 `h=24` 单步 NaN 保留、探针尾值 NaN 回退、昼夜三目标周期序列正向技能（`-0.1678 → +0.0374`）、`screen_templates` 尾段会话 `total_seconds_cap` 限流、V14 温室 G3/G4 饱和阈值与 V9 微宇宙 G6 边界、V14 微宇宙 G6 慢模板停滞重置防护（含 100% 超时快通与换任无旧耗时泄漏）、`worker_main` 三大 GBDT 保存/加载/预测闭环与 2D 拒绝、`search` SearXNG/冷却统一助手，以及 `ModelBroker` 统一 Judge/HTTP RPC 契约一致性（含错误码与取消态）。
+- 同步重打包 `dist/ecogym-src-v14-final.tar.gz` 并更新两份 Colab V14 Notebook（`colab/EcologyRSI_Colab_V14_Final_L4.ipynb`、`colab/EcologyRSI_Colab_V14_HarnessOnly_CPU.ipynb`）的 `EXPECTED_SRC_SHA` 与测试统计（**872 tests**）。

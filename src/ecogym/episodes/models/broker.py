@@ -219,9 +219,9 @@ def _safe_ipc_file(ipc_dir: Path, filename: str) -> Path:
     return target
 
 
-def _load_npz_safe(path: Path) -> dict[str, np.ndarray]:
+def _read_npz_source(source: Path | io.BytesIO) -> dict[str, np.ndarray]:
     out: dict[str, np.ndarray] = {}
-    with np.load(path, allow_pickle=False) as loaded:
+    with np.load(source, allow_pickle=False) as loaded:
         for name in loaded.files:
             arr = loaded[name].copy()
             if arr.dtype == object:
@@ -230,14 +230,23 @@ def _load_npz_safe(path: Path) -> dict[str, np.ndarray]:
     return out
 
 
-def _save_npz_safe(path: Path, arrays: Mapping[str, np.ndarray]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _validate_npz_arrays(arrays: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
     clean: dict[str, np.ndarray] = {}
     for name, value in arrays.items():
         arr = np.asarray(value)
         if arr.dtype == object:
             raise ValueError(f"object dtype array {name!r} is forbidden")
         clean[str(name)] = arr
+    return clean
+
+
+def _load_npz_safe(path: Path) -> dict[str, np.ndarray]:
+    return _read_npz_source(path)
+
+
+def _save_npz_safe(path: Path, arrays: Mapping[str, np.ndarray]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    clean = _validate_npz_arrays(arrays)
     tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
     try:
         with tmp.open("wb") as stream:
@@ -252,27 +261,12 @@ def _save_npz_safe(path: Path, arrays: Mapping[str, np.ndarray]) -> Path:
 
 def _encode_npz_b64(arrays: Mapping[str, np.ndarray]) -> str:
     buf = io.BytesIO()
-    clean = {}
-    for k, v in arrays.items():
-        arr = np.asarray(v)
-        if arr.dtype == object:
-            raise ValueError(f"object dtype array {k!r} is forbidden")
-        clean[str(k)] = arr
-    np.savez(buf, **clean)
+    np.savez(buf, **_validate_npz_arrays(arrays))
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def _decode_npz_b64(encoded: str) -> dict[str, np.ndarray]:
-    raw = base64.b64decode(encoded.encode("ascii"))
-    buf = io.BytesIO(raw)
-    out: dict[str, np.ndarray] = {}
-    with np.load(buf, allow_pickle=False) as loaded:
-        for name in loaded.files:
-            arr = loaded[name].copy()
-            if arr.dtype == object:
-                raise ValueError(f"object dtype array {name!r} is forbidden")
-            out[name] = arr
-    return out
+    return _read_npz_source(io.BytesIO(base64.b64decode(encoded.encode("ascii"))))
 
 
 def _decode_inline_arrays(raw_map: Any) -> dict[str, np.ndarray]:
@@ -1263,6 +1257,22 @@ class ModelBroker:
         with contextlib.suppress(ArtifactError):
             _safe_rmtree_child(self._ipc_root, self._ipc_parent)
 
+    @staticmethod
+    def _prepare_tsfm_params(
+        model_id: str, context_length: int, params: Mapping[str, Any] | None
+    ) -> tuple[dict[str, Any], bool, int]:
+        eff_params = dict(params or {})
+        eff_params["context_length"] = int(context_length)
+        uses_cov = model_id in ("chronos3_cov", "chronos2_cov", "tirex2")
+        if not uses_cov:
+            return eff_params, False, 0
+        raw_mc = eff_params.get("max_covariates")
+        eff_max_cov = DEFAULT_MAX_TSFM_COVARIATES if raw_mc is None else int(raw_mc)
+        if eff_max_cov < 0:
+            raise ValueError(f"max_covariates must be >= 0, got {eff_max_cov}")
+        eff_params["max_covariates"] = eff_max_cov
+        return eff_params, True, eff_max_cov
+
     def forecast_tsfm(
         self,
         model_id: str,
@@ -1285,18 +1295,9 @@ class ModelBroker:
         hist = np.asarray(history, dtype=np.float64)
         if hist.ndim == 1:
             hist = hist[:, None]
-        orig_len = hist.shape[0]
-        if orig_len > context_length:
+        if hist.shape[0] > context_length:
             hist = hist[-int(context_length) :]
-        eff_params = dict(params or {})
-        eff_params["context_length"] = int(context_length)
-        uses_cov = model_id in ("chronos3_cov", "chronos2_cov", "tirex2")
-        if uses_cov:
-            raw_mc = eff_params.get("max_covariates")
-            eff_max_cov = DEFAULT_MAX_TSFM_COVARIATES if raw_mc is None else int(raw_mc)
-            if eff_max_cov < 0:
-                raise ValueError(f"max_covariates must be >= 0, got {eff_max_cov}")
-            eff_params["max_covariates"] = eff_max_cov
+        eff_params, _, _ = self._prepare_tsfm_params(model_id, context_length, params)
 
         in_arrays: dict[str, np.ndarray] = {"history": hist}
         if covariates is not None:
@@ -1368,17 +1369,7 @@ class ModelBroker:
         self._validate_model_interface(str(model_id), "forecast_tsfm")
         fit_aligned = _align_target_columns(fit_values, columns, spec)
         stage_aligned = _align_target_columns(stage_values, columns, spec)
-        eff_params = dict(params or {})
-        eff_params["context_length"] = int(context_length)
-        uses_cov = model_id in ("chronos3_cov", "chronos2_cov", "tirex2")
-        if uses_cov:
-            raw_mc = eff_params.get("max_covariates")
-            eff_max_cov = DEFAULT_MAX_TSFM_COVARIATES if raw_mc is None else int(raw_mc)
-            if eff_max_cov < 0:
-                raise ValueError(f"max_covariates must be >= 0, got {eff_max_cov}")
-            eff_params["max_covariates"] = eff_max_cov
-        else:
-            eff_max_cov = 0
+        eff_params, uses_cov, eff_max_cov = self._prepare_tsfm_params(model_id, context_length, params)
         key_meta = {
             "op": "warmup_stage_tsfm",
             "tsfm_prep_version": 3,
@@ -2510,14 +2501,7 @@ class ModelBroker:
                     self._send_json(200, {"ok": True, "device": broker.device})
                     return
                 if self.path == "/v1/models":
-                    art_store = (
-                        sess.context.artifacts
-                        if (
-                            sess.context is not None
-                            and isinstance(getattr(sess.context, "artifacts", None), ArtifactStore)
-                        )
-                        else broker.artifacts
-                    )
+                    _, _, _, art_store = broker._resolve_rpc_context(sess.context)
                     self._send_json(200, {
                         "ok": True,
                         "result": broker._list_available_payload(sess.context, art_store),

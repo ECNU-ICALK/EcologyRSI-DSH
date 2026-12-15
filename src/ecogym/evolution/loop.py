@@ -4209,6 +4209,17 @@ def _all_scored_on_fixed_start(
     return True
 
 
+def _round_agent_episodes(round_: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    agents = [e for e in (round_.get("episodes") or ()) if not e.get("fast_track")]
+    if agents:
+        return agents
+    return [
+        e for stage in (round_.get("relay_stages") or ())
+        for e in (stage.get("episodes") or ())
+        if not e.get("fast_track")
+    ]
+
+
 def _round_target_agent_episodes(
     round_: Mapping[str, Any],
     incumbent: str | None,
@@ -4225,33 +4236,21 @@ def _round_target_agent_episodes(
       the target arm so callers skip it via ``continue``.
     """
 
-    agents = [e for e in (round_.get("episodes") or ()) if not e.get("fast_track")]
-    if not agents:
-        agents = [
-            e for stage in (round_.get("relay_stages") or ())
-            for e in (stage.get("episodes") or ())
-            if not e.get("fast_track")
-        ]
+    agents = _round_agent_episodes(round_)
     if not agents:
         return None
     eps = [e for e in agents if usable(e)]
     if not eps:
         return None
     if incumbent:
-        inc_eps = [e for e in eps if e.get("harness") == incumbent]
-        if inc_eps:
-            if len(inc_eps) >= min_episodes:
-                return inc_eps
-            if (sum(1 for e in inc_eps if e.get("scored_start")) / len(inc_eps)) < AUTO_FAST_TRACK_KEEP:
-                return []
-            return None
-        round_inc = round_.get("incumbent_after")
-        if round_inc:
-            round_inc_eps = [e for e in eps if e.get("harness") == round_inc]
-            if round_inc_eps:
-                if len(round_inc_eps) >= min_episodes:
-                    return round_inc_eps
-                if (sum(1 for e in round_inc_eps if e.get("scored_start")) / len(round_inc_eps)) < AUTO_FAST_TRACK_KEEP:
+        for wanted in (incumbent, round_.get("incumbent_after")):
+            if not wanted:
+                continue
+            arm_eps = [e for e in eps if e.get("harness") == wanted]
+            if arm_eps:
+                if len(arm_eps) >= min_episodes:
+                    return arm_eps
+                if (sum(1 for e in arm_eps if e.get("scored_start")) / len(arm_eps)) < AUTO_FAST_TRACK_KEEP:
                     return []
                 return None
         if any(e.get("harness") for e in eps):
@@ -4331,14 +4330,7 @@ def _recent_template_attribution_saturated(
     for round_ in reversed(view.get("rounds") or ()):
         if not round_.get("finished"):
             continue
-        agents = [e for e in (round_.get("episodes") or ()) if not e.get("fast_track")]
-        if not agents:
-            agents = [
-                e for stage in (round_.get("relay_stages") or ())
-                for e in (stage.get("episodes") or ())
-                if not e.get("fast_track")
-            ]
-        if not agents:
+        if not _round_agent_episodes(round_):
             continue
         tattr = round_.get("template_attribution")
         arms = (tattr or {}).get("arms") if isinstance(tattr, Mapping) else None
@@ -4393,28 +4385,47 @@ def _recent_template_attribution_saturated(
 
 def _recent_fast_track_median_seconds(view: Mapping[str, Any]) -> float | None:
     """Median single-task template evaluation duration (seconds) of the current incumbent in the latest finished
-    fast-track round, or ``None`` if unavailable."""
+    fast-track round, or ``None`` if unavailable.
+
+    Strictly matches the current ``incumbent`` harness (never leaking another harness's runtime) and includes
+    timed-out incumbent fast-track episodes so a 100%-timeout slow template still triggers the runtime guard.
+    """
 
     incumbent = view.get("incumbent")
     for round_ in reversed(view.get("rounds") or ()):
         if not round_.get("finished") or int(round_.get("generation") or 0) <= 0:
             continue
-        ft_eps = [e for e in (round_.get("episodes") or ()) if usable(e) and e.get("fast_track")]
-        if not ft_eps:
+        raw_ft = [
+            e for e in (round_.get("episodes") or ())
+            if e.get("fast_track") and (usable(e) or e.get("status") == "timeout")
+        ]
+        if not raw_ft:
             continue
-        inc_ft = [
-            e for e in ft_eps
-            if incumbent and e.get("harness") == incumbent
-        ] or [e for e in ft_eps if e.get("role") == "incumbent"] or ft_eps
-        secs = sorted(
-            float(e["seconds"])
-            for e in inc_ft
-            if isinstance(e.get("seconds"), (int, float))
-            and not isinstance(e.get("seconds"), bool)
-            and math.isfinite(float(e["seconds"]))
-            and float(e["seconds"]) > 0.0
-        )
+        if incumbent:
+            inc_ft = [e for e in raw_ft if e.get("harness") == incumbent]
+            if not inc_ft:
+                continue
+        else:
+            inc_ft = [e for e in raw_ft if e.get("role") == "incumbent"] or raw_ft
+        secs: list[float] = []
+        for e in inc_ft:
+            raw_s = e.get("seconds")
+            if (
+                isinstance(raw_s, bool)
+                or not isinstance(raw_s, (int, float))
+                or not math.isfinite(float(raw_s))
+                or float(raw_s) <= 0.0
+            ):
+                raw_s = e.get("budget_seconds") if e.get("status") == "timeout" else None
+            if (
+                isinstance(raw_s, (int, float))
+                and not isinstance(raw_s, bool)
+                and math.isfinite(float(raw_s))
+                and float(raw_s) > 0.0
+            ):
+                secs.append(float(raw_s))
         if secs:
+            secs.sort()
             mid = len(secs) // 2
             return secs[mid] if len(secs) % 2 == 1 else 0.5 * (secs[mid - 1] + secs[mid])
     return None

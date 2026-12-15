@@ -151,17 +151,26 @@ def _ds_cred_fingerprint(upstream_url: str, key: str) -> str:
     return hashlib.sha256(f"{upstream_url}|{key}".encode()).hexdigest()[:16]
 
 
-def is_deepseek_search_cooled_down(upstream_url: str, key: str, *, now: float | None = None) -> bool:
-    fp = _ds_cred_fingerprint(upstream_url, key)
+def _is_cooled_down(table: dict[str, float], key: str, *, now: float | None = None) -> bool:
     ts = time.monotonic() if now is None else now
     with _DS_COOLDOWN_LOCK:
-        until = _DS_AUTH_BROKEN_UNTIL.get(fp)
+        until = table.get(key)
         if until is None:
             return False
         if ts >= until:
-            _DS_AUTH_BROKEN_UNTIL.pop(fp, None)
+            table.pop(key, None)
             return False
         return True
+
+
+def _set_cooldown(table: dict[str, float], key: str, cooldown: float, *, now: float | None = None) -> None:
+    ts = time.monotonic() if now is None else now
+    with _DS_COOLDOWN_LOCK:
+        table[key] = ts + max(1.0, float(cooldown))
+
+
+def is_deepseek_search_cooled_down(upstream_url: str, key: str, *, now: float | None = None) -> bool:
+    return _is_cooled_down(_DS_AUTH_BROKEN_UNTIL, _ds_cred_fingerprint(upstream_url, key), now=now)
 
 
 def mark_deepseek_search_auth_broken(
@@ -171,22 +180,11 @@ def mark_deepseek_search_auth_broken(
     cooldown: float = DEEPSEEK_AUTH_COOLDOWN_SECONDS,
     now: float | None = None,
 ) -> None:
-    fp = _ds_cred_fingerprint(upstream_url, key)
-    ts = time.monotonic() if now is None else now
-    with _DS_COOLDOWN_LOCK:
-        _DS_AUTH_BROKEN_UNTIL[fp] = ts + max(1.0, float(cooldown))
+    _set_cooldown(_DS_AUTH_BROKEN_UNTIL, _ds_cred_fingerprint(upstream_url, key), cooldown, now=now)
 
 
 def is_backend_cooled_down(backend: str, *, now: float | None = None) -> bool:
-    ts = time.monotonic() if now is None else now
-    with _DS_COOLDOWN_LOCK:
-        until = _BACKEND_COOLDOWN_UNTIL.get(backend)
-        if until is None:
-            return False
-        if ts >= until:
-            _BACKEND_COOLDOWN_UNTIL.pop(backend, None)
-            return False
-        return True
+    return _is_cooled_down(_BACKEND_COOLDOWN_UNTIL, backend, now=now)
 
 
 def mark_backend_rate_limited(
@@ -195,9 +193,7 @@ def mark_backend_rate_limited(
     cooldown: float = BACKEND_RATE_LIMIT_COOLDOWN_SECONDS,
     now: float | None = None,
 ) -> None:
-    ts = time.monotonic() if now is None else now
-    with _DS_COOLDOWN_LOCK:
-        _BACKEND_COOLDOWN_UNTIL[backend] = ts + max(1.0, float(cooldown))
+    _set_cooldown(_BACKEND_COOLDOWN_UNTIL, backend, cooldown, now=now)
 
 
 def clear_search_state() -> None:
@@ -337,10 +333,7 @@ def _search_openalex(query: str, *, timeout: float, proxy: str | None = None) ->
     if oa_key:
         q_params["api_key"] = oa_key
     params = urllib.parse.urlencode(q_params)
-    status, raw = _http_fetch(f"https://api.openalex.org/works?{params}", timeout=timeout, proxy=proxy)
-    if status != 200:
-        raise RuntimeError(f"openalex HTTP {status}")
-    payload = json.loads(raw.decode("utf-8", "replace"))
+    payload = _fetch_json("openalex", f"https://api.openalex.org/works?{params}", timeout=timeout, proxy=proxy)
     out: list[SearchResult] = []
     for item in payload.get("results") or ():
         if not isinstance(item, Mapping):
@@ -442,10 +435,7 @@ def _search_crossref(query: str, *, timeout: float, proxy: str | None = None) ->
             ),
         }
     )
-    status, raw = _http_fetch(f"https://api.crossref.org/works?{params}", timeout=timeout, proxy=proxy)
-    if status != 200:
-        raise RuntimeError(f"crossref HTTP {status}")
-    payload = json.loads(raw.decode("utf-8", "replace"))
+    payload = _fetch_json("crossref", f"https://api.crossref.org/works?{params}", timeout=timeout, proxy=proxy)
     items = (payload.get("message") or {}).get("items") or ()
     out: list[SearchResult] = []
     for item in items:
@@ -557,15 +547,13 @@ def _search_github(query: str, *, timeout: float, proxy: str | None = None) -> l
     gh_tok = (os.environ.get("GITHUB_TOKEN") or "").strip()
     if gh_tok:
         headers["Authorization"] = f"Bearer {gh_tok}"
-    status, raw = _http_fetch(
+    payload = _fetch_json(
+        "github",
         f"https://api.github.com/search/repositories?{params}",
         headers=headers,
         timeout=min(timeout, 7.0),
         proxy=proxy,
     )
-    if status != 200:
-        raise RuntimeError(f"github HTTP {status}")
-    payload = json.loads(raw.decode("utf-8", "replace"))
     out: list[SearchResult] = []
     for item in payload.get("items") or ():
         if not isinstance(item, Mapping):
@@ -598,14 +586,12 @@ def _search_europepmc(query: str, *, timeout: float, proxy: str | None = None) -
             "resultType": "lite",
         }
     )
-    status, raw = _http_fetch(
+    payload = _fetch_json(
+        "europepmc",
         f"https://www.ebi.ac.uk/europepmc/webservices/rest/search?{params}",
         timeout=timeout,
         proxy=proxy,
     )
-    if status != 200:
-        raise RuntimeError(f"europepmc HTTP {status}")
-    payload = json.loads(raw.decode("utf-8", "replace"))
     results = (payload.get("resultList") or {}).get("result") or ()
     out: list[SearchResult] = []
     for item in results:
@@ -762,11 +748,28 @@ def _collect_web_results(
     return out
 
 
+def _fetch_json(
+    label: str,
+    url: str,
+    *,
+    method: str = "GET",
+    headers: Mapping[str, str] | None = None,
+    data: bytes | None = None,
+    timeout: float = PER_BACKEND_TIMEOUT,
+    proxy: str | None = None,
+) -> Any:
+    status, raw = _http_fetch(url, method=method, headers=headers, data=data, timeout=timeout, proxy=proxy)
+    if status != 200:
+        raise RuntimeError(f"{label} HTTP {status}")
+    return json.loads(raw.decode("utf-8", "replace"))
+
+
 def _search_tavily(query: str, api_key: str, *, timeout: float, proxy: str | None = None) -> list[SearchResult]:
     body = json.dumps(
         {"api_key": api_key, "query": query, "max_results": 6, "search_depth": "basic", "include_answer": False}
     ).encode("utf-8")
-    status, raw = _http_fetch(
+    payload = _fetch_json(
+        "tavily",
         "https://api.tavily.com/search",
         method="POST",
         headers={"Content-Type": "application/json"},
@@ -774,9 +777,6 @@ def _search_tavily(query: str, api_key: str, *, timeout: float, proxy: str | Non
         timeout=timeout,
         proxy=proxy,
     )
-    if status != 200:
-        raise RuntimeError(f"tavily HTTP {status}")
-    payload = json.loads(raw.decode("utf-8", "replace"))
     return _collect_web_results(
         payload.get("results") or (),
         backend="tavily",
@@ -790,15 +790,13 @@ def _search_tavily(query: str, api_key: str, *, timeout: float, proxy: str | Non
 
 def _search_brave(query: str, api_key: str, *, timeout: float, proxy: str | None = None) -> list[SearchResult]:
     params = urllib.parse.urlencode({"q": query, "count": "6"})
-    status, raw = _http_fetch(
+    payload = _fetch_json(
+        "brave",
         f"https://api.search.brave.com/res/v1/web/search?{params}",
         headers={"X-Subscription-Token": api_key, "Accept": "application/json"},
         timeout=timeout,
         proxy=proxy,
     )
-    if status != 200:
-        raise RuntimeError(f"brave HTTP {status}")
-    payload = json.loads(raw.decode("utf-8", "replace"))
     return _collect_web_results(
         (payload.get("web") or {}).get("results") or (),
         backend="brave",
@@ -811,7 +809,8 @@ def _search_brave(query: str, api_key: str, *, timeout: float, proxy: str | None
 
 def _search_serper(query: str, api_key: str, *, timeout: float, proxy: str | None = None) -> list[SearchResult]:
     body = json.dumps({"q": query, "num": 6}).encode("utf-8")
-    status, raw = _http_fetch(
+    payload = _fetch_json(
+        "serper",
         "https://google.serper.dev/search",
         method="POST",
         headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
@@ -819,9 +818,6 @@ def _search_serper(query: str, api_key: str, *, timeout: float, proxy: str | Non
         timeout=timeout,
         proxy=proxy,
     )
-    if status != 200:
-        raise RuntimeError(f"serper HTTP {status}")
-    payload = json.loads(raw.decode("utf-8", "replace"))
     return _collect_web_results(
         payload.get("organic") or (),
         backend="serper",
@@ -1039,15 +1035,13 @@ def _search_semanticscholar(query: str, *, timeout: float, proxy: str | None = N
     s2_key = (os.environ.get("SEMANTIC_SCHOLAR_API_KEY") or "").strip()
     if s2_key:
         headers["x-api-key"] = s2_key
-    status, raw = _http_fetch(
+    payload = _fetch_json(
+        "semanticscholar",
         f"https://api.semanticscholar.org/graph/v1/paper/search?{params}",
         headers=headers,
         timeout=timeout,
         proxy=proxy,
     )
-    if status != 200:
-        raise RuntimeError(f"semanticscholar HTTP {status}")
-    payload = json.loads(raw.decode("utf-8", "replace"))
     out: list[SearchResult] = []
     for item in payload.get("data") or ():
         if not isinstance(item, Mapping):
@@ -1089,23 +1083,16 @@ def _search_searxng(query: str, base_url: str, *, timeout: float, proxy: str | N
     if not endpoint.endswith("/search"):
         endpoint = f"{endpoint}/search"
     params = urllib.parse.urlencode({"q": query, "format": "json", "language": "en"})
-    status, raw = _http_fetch(f"{endpoint}?{params}", timeout=timeout, proxy=proxy)
-    if status != 200:
-        raise RuntimeError(f"searxng HTTP {status}")
-    payload = json.loads(raw.decode("utf-8", "replace"))
-    out: list[SearchResult] = []
-    for item in (payload.get("results") or ())[:6]:
-        if not isinstance(item, Mapping):
-            continue
-        url = str(item.get("url") or "").strip()
-        title = _clean_text(item.get("title"), limit=220)
-        if not title or not url.startswith(("http://", "https://")):
-            continue
-        snip = _clean_text(item.get("content"), limit=360)
-        pub = str(item.get("publishedDate") or "")[:10]
-        snippet = f"[SearXNG] {snip}".strip() if snip else "[SearXNG]"
-        out.append(SearchResult(url=url, title=title, snippet=snippet, page_age=pub, backend="searxng"))
-    return out
+    payload = _fetch_json("searxng", f"{endpoint}?{params}", timeout=timeout, proxy=proxy)
+    return _collect_web_results(
+        (payload.get("results") or ())[:6],
+        backend="searxng",
+        tag="SearXNG",
+        url_key="url",
+        snippet_key="content",
+        age_keys=("publishedDate",),
+        age_limit=10,
+    )
 
 
 def _optional_api_backends(timeout: float, proxy: str | None) -> list[tuple[str, Callable[[str], list[SearchResult]]]]:

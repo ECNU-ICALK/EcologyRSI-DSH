@@ -1450,101 +1450,95 @@ def _fit_tabular_estimator(
             return None
         return slice(0, tr_end), slice(n_rows - val_n, n_rows)
 
+    def _fit_gbdt_columns(
+        reg_cls: Any,
+        defaults: Mapping[str, Any],
+        *,
+        seed_key: str,
+        iter_key: str,
+        probe_fit: Callable[[Any, slice, slice, int, dict[str, Any]], int],
+    ) -> list[Any]:
+        base_kw = {**defaults, **{k: v for k, v in config.items() if k not in ("early_stopping", "embargo")}}
+        split = _embargo_val_split(x.shape[0])
+        models: list[Any] = []
+        for col in range(y.shape[1]):
+            col_kw = {**base_kw, seed_key: seed + col}
+            if split is not None and int(col_kw.get(iter_key, 0)) >= 30:
+                tr_sl, va_sl = split
+                try:
+                    best_it = probe_fit(reg_cls, tr_sl, va_sl, col, col_kw)
+                    if best_it >= 10:
+                        col_kw[iter_key] = min(int(col_kw[iter_key]), max(10, round(best_it * 1.1)))
+                except Exception:
+                    pass
+            reg = reg_cls(**_filter_init_kwargs(reg_cls, col_kw))
+            reg.fit(x, y[:, col])
+            models.append(reg)
+        return models
+
     if model_id == "lightgbm":
         import lightgbm as lgb  # type: ignore[import-not-found]
 
-        models = []
-        base_kw = {
-            "n_estimators": 300, "learning_rate": 0.04, "num_leaves": 15,
-            "min_child_samples": max(5, min(15, x.shape[0] // 20)),
-            "subsample": 0.8, "subsample_freq": 1, "colsample_bytree": 0.8,
-            "reg_lambda": 2.0, "random_state": seed, "verbosity": -1, "n_jobs": 1,
-        }
-        user_kw = {k: v for k, v in config.items() if k not in ("early_stopping", "embargo")}
-        base_kw.update(user_kw)
-        split = _embargo_val_split(x.shape[0])
-        for col in range(y.shape[1]):
-            col_kw = {**base_kw, "random_state": seed + col}
-            if split is not None and int(col_kw.get("n_estimators", 0)) >= 30:
-                tr_sl, va_sl = split
-                probe_reg = lgb.LGBMRegressor(**_filter_init_kwargs(lgb.LGBMRegressor, col_kw))
-                try:
-                    probe_reg.fit(
-                        x[tr_sl], y[tr_sl, col],
-                        eval_set=[(x[va_sl], y[va_sl, col])],
-                        callbacks=[lgb.early_stopping(25, verbose=False)],
-                    )
-                    best_it = int(getattr(probe_reg, "best_iteration_", 0) or 0)
-                    if best_it >= 10:
-                        col_kw["n_estimators"] = min(int(col_kw["n_estimators"]), max(10, round(best_it * 1.1)))
-                except Exception:
-                    pass
-            reg = lgb.LGBMRegressor(**_filter_init_kwargs(lgb.LGBMRegressor, col_kw))
-            reg.fit(x, y[:, col])
-            models.append(reg)
+        def _lgb_probe(cls: Any, tr: slice, va: slice, col: int, kw: dict[str, Any]) -> int:
+            probe = cls(**_filter_init_kwargs(cls, kw))
+            probe.fit(
+                x[tr], y[tr, col], eval_set=[(x[va], y[va, col])], callbacks=[lgb.early_stopping(25, verbose=False)]
+            )
+            return int(getattr(probe, "best_iteration_", 0) or 0)
+
+        models = _fit_gbdt_columns(
+            lgb.LGBMRegressor,
+            {
+                "n_estimators": 300, "learning_rate": 0.04, "num_leaves": 15,
+                "min_child_samples": max(5, min(15, x.shape[0] // 20)),
+                "subsample": 0.8, "subsample_freq": 1, "colsample_bytree": 0.8,
+                "reg_lambda": 2.0, "random_state": seed, "verbosity": -1, "n_jobs": 1,
+            },
+            seed_key="random_state",
+            iter_key="n_estimators",
+            probe_fit=_lgb_probe,
+        )
         return {"kind": "lightgbm", "models": models, "was_1d": was_1d, "backend": "lightgbm"}
 
     if model_id == "xgboost":
         import xgboost as xgb  # type: ignore[import-not-found]
 
-        models = []
-        base_kw = {
-            "n_estimators": 300, "learning_rate": 0.04, "max_depth": 4,
-            "min_child_weight": 5.0, "subsample": 0.8, "colsample_bytree": 0.8,
-            "reg_lambda": 3.0, "random_state": seed, "n_jobs": 1, "verbosity": 0,
-        }
-        user_kw = {k: v for k, v in config.items() if k not in ("early_stopping", "embargo")}
-        base_kw.update(user_kw)
-        split = _embargo_val_split(x.shape[0])
-        for col in range(y.shape[1]):
-            col_kw = {**base_kw, "random_state": seed + col}
-            if split is not None and int(col_kw.get("n_estimators", 0)) >= 30:
-                tr_sl, va_sl = split
-                try:
-                    probe_reg = xgb.XGBRegressor(
-                        **_filter_init_kwargs(xgb.XGBRegressor, {**col_kw, "early_stopping_rounds": 25})
-                    )
-                    probe_reg.fit(x[tr_sl], y[tr_sl, col], eval_set=[(x[va_sl], y[va_sl, col])], verbose=False)
-                    best_it = int(getattr(probe_reg, "best_iteration", -1)) + 1
-                    if best_it >= 10:
-                        col_kw["n_estimators"] = min(int(col_kw["n_estimators"]), max(10, round(best_it * 1.1)))
-                except Exception:
-                    pass
-            reg = xgb.XGBRegressor(**_filter_init_kwargs(xgb.XGBRegressor, col_kw))
-            reg.fit(x, y[:, col])
-            models.append(reg)
+        def _xgb_probe(cls: Any, tr: slice, va: slice, col: int, kw: dict[str, Any]) -> int:
+            probe = cls(**_filter_init_kwargs(cls, {**kw, "early_stopping_rounds": 25}))
+            probe.fit(x[tr], y[tr, col], eval_set=[(x[va], y[va, col])], verbose=False)
+            return int(getattr(probe, "best_iteration", -1)) + 1
+
+        models = _fit_gbdt_columns(
+            xgb.XGBRegressor,
+            {
+                "n_estimators": 300, "learning_rate": 0.04, "max_depth": 4,
+                "min_child_weight": 5.0, "subsample": 0.8, "colsample_bytree": 0.8,
+                "reg_lambda": 3.0, "random_state": seed, "n_jobs": 1, "verbosity": 0,
+            },
+            seed_key="random_state",
+            iter_key="n_estimators",
+            probe_fit=_xgb_probe,
+        )
         return {"kind": "xgboost", "models": models, "was_1d": was_1d, "backend": "xgboost"}
 
     if model_id == "catboost":
         from catboost import CatBoostRegressor  # type: ignore[import-not-found]
 
-        models = []
-        base_kw = {
-            "iterations": 400, "learning_rate": 0.04, "depth": 5,
-            "l2_leaf_reg": 5.0, "random_seed": seed, "verbose": 0, "thread_count": 1,
-        }
-        user_kw = {k: v for k, v in config.items() if k not in ("early_stopping", "embargo")}
-        base_kw.update(user_kw)
-        split = _embargo_val_split(x.shape[0])
-        for col in range(y.shape[1]):
-            col_kw = {**base_kw, "random_seed": seed + col}
-            if split is not None and int(col_kw.get("iterations", 0)) >= 30:
-                tr_sl, va_sl = split
-                try:
-                    probe_reg = CatBoostRegressor(**_filter_init_kwargs(CatBoostRegressor, col_kw))
-                    probe_reg.fit(
-                        x[tr_sl], y[tr_sl, col],
-                        eval_set=(x[va_sl], y[va_sl, col]),
-                        early_stopping_rounds=25, verbose=False,
-                    )
-                    best_it = int(probe_reg.get_best_iteration() or 0) + 1
-                    if best_it >= 10:
-                        col_kw["iterations"] = min(int(col_kw["iterations"]), max(10, round(best_it * 1.1)))
-                except Exception:
-                    pass
-            reg = CatBoostRegressor(**_filter_init_kwargs(CatBoostRegressor, col_kw))
-            reg.fit(x, y[:, col])
-            models.append(reg)
+        def _cb_probe(cls: Any, tr: slice, va: slice, col: int, kw: dict[str, Any]) -> int:
+            probe = cls(**_filter_init_kwargs(cls, kw))
+            probe.fit(x[tr], y[tr, col], eval_set=(x[va], y[va, col]), early_stopping_rounds=25, verbose=False)
+            return int(probe.get_best_iteration() or 0) + 1
+
+        models = _fit_gbdt_columns(
+            CatBoostRegressor,
+            {
+                "iterations": 400, "learning_rate": 0.04, "depth": 5,
+                "l2_leaf_reg": 5.0, "random_seed": seed, "verbose": 0, "thread_count": 1,
+            },
+            seed_key="random_seed",
+            iter_key="iterations",
+            probe_fit=_cb_probe,
+        )
         return {"kind": "catboost", "models": models, "was_1d": was_1d, "backend": "catboost"}
 
     if model_id in ("tabm", "realmlp"):
