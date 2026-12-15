@@ -1751,5 +1751,410 @@ class V14LiveAuditFollowupFixesTests(unittest.TestCase):
         self.assertFalse(entry["kv_cache"])
 
 
+class TestV14OvernightAuditFixes(unittest.TestCase):
+    """Regression tests for P0/P1 bottlenecks uncovered in the 2026-12-15 overnight V14 live audit."""
+
+    def test_standalone_tabular_no_nan_bridge_robust_scale_and_probe_parity(self) -> None:
+        import importlib.util
+        import math
+
+        from ecogym.domains import load_domains
+        from ecogym.episodes.models.worker_main import BuiltinRidgeMLPModel
+        from ecogym.evaluation.harness import Bench
+        from ecogym.evolution.evolver import EvolverTools, calibration_fit_prefix_data
+        from ecogym.task.spec import task_spec
+        from ecogym.task.suite import suite_spec
+
+        # 1. Synthetic episodic NaN-gap + flat plateau jump: zero cross-gap samples, bounded y in [-5, 5],
+        #    and shared-target one-hot distinguishes targets cleanly.
+        t0 = np.concatenate([
+            np.full(10, 100.0),
+            np.array([100.0, 105.0, 110.0, 120.0]),
+            np.array([np.nan, np.nan]),
+            np.array([1.0, 1.5, 2.0, 2.5, 3.0, 3.5]),
+        ])
+        t1 = np.concatenate([
+            np.full(10, 5.0),
+            np.array([5.0, 4.5, 4.0, 3.5]),
+            np.array([np.nan, np.nan]),
+            np.array([50.0, 49.0, 48.0, 47.0, 46.0, 45.0]),
+        ])
+        ex0 = np.linspace(0.0, 1.0, len(t0))
+        vals = np.column_stack([t0, t1, ex0])
+        item = {
+            "task_id": "synth_ep",
+            "stage": "calibration_fit_prefix",
+            "columns": ("t0", "t1", "ex0"),
+            "values": vals,
+            "spec": {"targets": ["t0", "t1"], "horizons": [1, 2]},
+        }
+        payload, ci, schema = EvolverTools._prepare_standalone_train_data(
+            [item], is_sequence=False, feature_schema={}
+        )
+        self.assertTrue(ci)
+        X, y = payload["X_train"], payload["y_train"]
+        self.assertEqual(schema["shared_targets"], ["t0", "t1"])
+        self.assertEqual(schema["shared_exog"], ["ex0"])
+        self.assertIn("target_scales", schema)
+        self.assertGreater(schema["global_target_scale"], 0.0)
+        # 9 base lag features + 2 target one-hot + 2 * 1 shared_exog = 13
+        self.assertEqual(X.shape[1], 9 + 2 + 2)
+        self.assertTrue(np.all(np.isfinite(X)))
+        self.assertTrue(np.all(np.isfinite(y)))
+        self.assertLessEqual(float(np.max(np.abs(y))), 5.0)
+        self.assertLessEqual(float(np.max(np.abs(X))), 10.0)
+
+        # Verify generated probe template aligns feature shapes for both known and unseen targets & clips dz.
+        with tempfile.TemporaryDirectory() as td:
+            tpl_dir = Path(td) / "tpl"
+            EvolverTools._render_artifact_probe_template(
+                tpl_dir,
+                "a" * 64,
+                "tabular_regressor",
+                "art_test",
+                is_sequence=False,
+                channel_independent=True,
+                feature_schema=schema,
+            )
+            seen_shapes: list[tuple[int, ...]] = []
+            fake_em = types.ModuleType("ecogym_models")
+
+            def _fake_pred(digest, data):
+                arr = np.asarray(data["X_test"], dtype=np.float64)
+                seen_shapes.append(arr.shape)
+                # Return huge +999 to verify probe clips dz to [-5, 5]
+                return np.full(arr.shape[0], 999.0, dtype=np.float64)
+
+            fake_em.predict_artifact = _fake_pred  # type: ignore[attr-defined]
+            spec_mod = importlib.util.spec_from_file_location("_test_probe_tpl", tpl_dir / "predictor.py")
+            assert spec_mod is not None and spec_mod.loader is not None
+            mod = importlib.util.module_from_spec(spec_mod)
+
+            class _FakeCol:
+                def __init__(self, arr):
+                    self._arr = np.asarray(arr, dtype=np.float64)
+
+                def to_numpy(self, dtype=np.float64, copy=False):
+                    return np.asarray(self._arr, dtype=dtype)
+
+            class _FakeFrame:
+                def __init__(self, data):
+                    self._d = {k: _FakeCol(v) for k, v in data.items()}
+                    self.columns = list(data.keys())
+
+                def __len__(self):
+                    return len(next(iter(self._d.values()))._arr)
+
+                def __getitem__(self, key):
+                    return self._d[key]
+
+            with patch.dict(sys.modules, {"ecogym_models": fake_em}):
+                spec_mod.loader.exec_module(mod)
+                pred = mod.Predictor({"targets": ["t0", "unseen_target"], "horizons": [1, 2]})
+                hist = _FakeFrame({"t0": t0[-5:], "unseen_target": t1[-5:], "ex0": ex0[-5:]})
+                out = pred.forecast(hist)
+            self.assertEqual(seen_shapes, [(4, X.shape[1])])
+            self.assertEqual(len(out["t0"]), 2)
+            self.assertEqual(len(out["unseen_target"]), 2)
+            # Clipped dz <= 5.0 * scale, nowhere near +999 * scale
+            self.assertLess(out["t0"][0] - float(t0[-1]), 100.0)
+
+        # 2. Real microcosm.community@1 prefix: y stays bounded [-5, 5] and BuiltinRidgeMLP achieves positive skill.
+        load_domains()
+        suite = suite_spec("microcosm.community@1")
+        benches = [Bench.open(task_spec(tid)) for tid in suite.train]
+        prefix_items = [calibration_fit_prefix_data(b) for b in benches]
+        mc_payload, _, mc_schema = EvolverTools._prepare_standalone_train_data(
+            prefix_items, is_sequence=False, feature_schema={}
+        )
+        mc_x, mc_y = mc_payload["X_train"], mc_payload["y_train"]
+        self.assertLessEqual(float(np.max(np.abs(mc_y))), 5.0)
+        self.assertLess(float(np.std(mc_y)), 2.5)
+        self.assertEqual(len(mc_schema["shared_targets"]), 4)
+        mdl = BuiltinRidgeMLPModel(seed=0)
+        mdl.fit(mc_x, mc_y)
+        # Spot-check calibration_uq on the first microcosm task for positive skill (was -6.58 before fix).
+        b0 = benches[0]
+        st = b0.stage("calibration_uq")
+        cols = list(b0.frame.columns.keys())
+        col_idx = {c: i for i, c in enumerate(cols)}
+        vals0 = np.column_stack([b0.frame.columns[c] for c in cols])
+        sh_ex = mc_schema["shared_exog"]
+        sh_t = mc_schema["shared_targets"]
+        t_scales = mc_schema["target_scales"]
+        g_scale = mc_schema["global_target_scale"]
+        ex_med = np.asarray(mc_schema["exog_med"], dtype=np.float64)
+        ex_std = np.asarray(mc_schema["exog_std"], dtype=np.float64)
+        ex_idx = [col_idx[c] for c in sh_ex]
+        se_model, se_base = 0.0, 0.0
+        for o in np.searchsorted(b0.frame.time, st.origins.time):
+            o = int(o)
+            cur = np.where(np.isfinite(vals0[o, ex_idx]), vals0[o, ex_idx], ex_med)
+            prv = np.where(np.isfinite(vals0[max(0, o - 1), ex_idx]), vals0[max(0, o - 1), ex_idx], cur)
+            ex_tail = np.concatenate([
+                np.clip((cur - ex_med) / ex_std, -10.0, 10.0),
+                np.clip((cur - prv) / ex_std, -10.0, 10.0),
+            ])
+            for t_name in b0.task.target_names:
+                ser = vals0[: o + 1, col_idx[t_name]]
+                sf = 0.20 * float(t_scales.get(t_name, g_scale))
+                for h in b0.task.horizons:
+                    if o + h >= len(vals0) or not np.isfinite(vals0[o : o + h + 1, col_idx[t_name]]).all():
+                        continue
+                    built = EvolverTools._channel_lag_features(ser, o, h, scale_floor=sf)
+                    assert built is not None
+                    f, last, sc = built
+                    oh = np.zeros(len(sh_t), dtype=np.float64)
+                    if t_name in sh_t:
+                        oh[sh_t.index(t_name)] = 1.0
+                    row = np.concatenate([f, oh, ex_tail])[None, :]
+                    dz = max(-5.0, min(5.0, float(np.asarray(mdl.predict(row)).ravel()[0])))
+                    y_true = float(vals0[o + h, col_idx[t_name]])
+                    se_model += (last + dz * sc - y_true) ** 2
+                    se_base += (last - y_true) ** 2
+        self.assertGreater(1.0 - math.sqrt(se_model / se_base), 0.05)
+
+    def test_auto_fast_track_saturated_gain_cap_and_slow_template_stall_guard(self) -> None:
+        from ecogym.evolution.loop import (
+            AUTO_FAST_TRACK_SATURATED_GAIN_CAP,
+            FAST_TRACK_STALL_RESET,
+            Evolution,
+            EvolveConfig,
+            _auto_fast_track_status,
+            _recent_fast_track_median_seconds,
+        )
+
+        self.assertEqual(AUTO_FAST_TRACK_SATURATED_GAIN_CAP, 0.0025)
+
+        def _agent_round(gen: int, inc: str, kept: int, total: int, tpl: float, over: float) -> dict:
+            eps = [
+                {
+                    "role": "incumbent", "harness": inc, "task": f"t{i % 8}", "status": "finished",
+                    "score": tpl + over, "scored_start": i < kept, "fast_track": False,
+                    "predictions": f"p{i}.npz", "score_status": "ok",
+                }
+                for i in range(total)
+            ]
+            tattr = {
+                "arms": {
+                    "incumbent": {
+                        "harness": inc,
+                        "tasks": {
+                            f"t{i}": {"template": {"status": "ok", "score": tpl}, "episode_over_template": over}
+                            for i in range(8)
+                        },
+                    }
+                }
+            }
+            return {
+                "generation": gen, "finished": True, "incumbent": inc, "incumbent_after": inc,
+                "episodes": eps, "template_attribution": tattr,
+            }
+
+        def _ft_round(gen: int, inc: str, seconds: float | None) -> dict:
+            eps = [
+                {
+                    "role": "incumbent", "harness": inc, "task": f"t{i}", "status": "finished",
+                    "score": 0.4573, "fast_track": True, "predictions": f"ft{i}.npz", "score_status": "ok",
+                    **({"seconds": seconds} if seconds is not None else {}),
+                }
+                for i in range(8)
+            ]
+            return {
+                "generation": gen, "finished": True, "incumbent": inc, "incumbent_after": inc,
+                "adopted": None, "plan": {"fast_track": True}, "episodes": eps,
+            }
+
+        # V14_GH_L4 G3/G4 saturation (+0.0023 on 0.2455 template, 69% kept) now enters fast-track!
+        gh_view = {"incumbent": "gh_g1a", "rounds": [_agent_round(3, "gh_g1a", 11, 16, 0.2455, 0.0023)]}
+        ok_gh, note_gh = _auto_fast_track_status(gh_view)
+        self.assertTrue(ok_gh)
+        self.assertIn("内循环已饱和", note_gh)
+
+        # V9 Microcosm G6 (+0.0037 over template) still stays in agent mode.
+        mc_g6 = {"incumbent": "mc_g5a", "rounds": [_agent_round(6, "mc_g5a", 12, 16, 0.4153, 0.0037)]}
+        self.assertFalse(_auto_fast_track_status(mc_g6)[0])
+
+        # V14_MC_L4 G6: 3 unadopted fast-track rounds on a slow template (1873s vs 2100s episode budget)
+        # MUST suppress suicidal full-episode stall-reset probe!
+        slow_rounds = [_agent_round(1, "mc_g2a", 16, 16, 0.4573, 0.0)] + [
+            _ft_round(g, "mc_g2a", 1873.0) for g in range(3, 3 + FAST_TRACK_STALL_RESET)
+        ]
+        slow_view = {"incumbent": "mc_g2a", "rounds": slow_rounds}
+        self.assertAlmostEqual(_recent_fast_track_median_seconds(slow_view) or 0.0, 1873.0)
+        ok_slow, note_slow = _auto_fast_track_status(slow_view, max_episode_seconds=2100.0)
+        self.assertTrue(ok_slow)
+        self.assertIn("优先优化模板推理速度", note_slow)
+
+        evo = Evolution.__new__(Evolution)
+        evo.config = EvolveConfig(suite="s", generations=12, minutes=35.0, auto_fast_track=True)
+        self.assertTrue(evo._fast_track_regime(6, slow_view))
+        self.assertTrue(evo._fast_track(6, [{"template_only": True}], slow_view))
+
+        # Fast template (18s vs 2100s budget) still honors FAST_TRACK_STALL_RESET normally!
+        fast_rounds = [_agent_round(1, "mc_g2a", 16, 16, 0.4573, 0.0)] + [
+            _ft_round(g, "mc_g2a", 18.0) for g in range(3, 3 + FAST_TRACK_STALL_RESET)
+        ]
+        fast_view = {"incumbent": "mc_g2a", "rounds": fast_rounds}
+        self.assertFalse(_auto_fast_track_status(fast_view, max_episode_seconds=2100.0)[0])
+        self.assertFalse(evo._fast_track_regime(6, fast_view))
+
+        # Missing timing records never block normal FAST_TRACK_STALL_RESET.
+        notime_rounds = [_agent_round(1, "mc_g2a", 16, 16, 0.4573, 0.0)] + [
+            _ft_round(g, "mc_g2a", None) for g in range(3, 3 + FAST_TRACK_STALL_RESET)
+        ]
+        self.assertIsNone(_recent_fast_track_median_seconds({"incumbent": "mc_g2a", "rounds": notime_rounds}))
+        self.assertFalse(
+            _auto_fast_track_status({"incumbent": "mc_g2a", "rounds": notime_rounds}, max_episode_seconds=2100.0)[0]
+        )
+
+    def test_broker_unified_rpc_dispatch_judge_and_http_parity(self) -> None:
+        from ecogym.episodes.models.artifacts import ArtifactStore
+        from ecogym.episodes.models.broker import ModelBroker, _encode_npz_b64, _HttpSession
+        from ecogym.episodes.models.cache import ModelCache
+        from ecogym.episodes.models.config import ModelToolsConfig, ModelToolsContext
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            broker = ModelBroker(
+                device="cpu",
+                cache=ModelCache(root / "cache"),
+                artifacts=ArtifactStore(root / "arts"),
+                python_executable=sys.executable,
+            )
+            ctx = ModelToolsContext(
+                config=ModelToolsConfig(model_tools_enabled=True, model_training_enabled=True),
+                allowed_models=("builtin_ridge_mlp",),
+                cache=broker.cache,
+                artifacts=broker.artifacts,
+            )
+            try:
+                # 1. list_available parity
+                j_res = broker.handle_judge_call(
+                    "list_available", {}, session_id="s_j", ipc_dir=root / "ipc",
+                    stage="calibration_uq", columns=("y",), fit_time=np.arange(4),
+                    fit_values=np.ones((4, 1)), stage_time=np.arange(4, 6), stage_values=np.ones((2, 1)),
+                    step="1h", spec={"targets": ["y"], "horizons": [1]}, position=0, context=ctx,
+                )
+                sess = _HttpSession(context=ctx, cancel=None, session_id="s_h")
+                code, h_res = broker._dispatch_http_rpc({"method": "list_available", "payload": {}}, sess)
+                self.assertTrue(j_res["ok"])
+                self.assertEqual(code, 200)
+                self.assertEqual(j_res["result"], h_res["result"])
+
+                # 2. PermissionError parity on disallowed model
+                j_deny = broker.handle_judge_call(
+                    "fit_tabular",
+                    {"model_id": "lightgbm", "arrays_inline": {
+                        "X_train": {"shape": [2, 2], "dtype": "float64", "data": [[1.0, 2.0], [3.0, 4.0]]},
+                        "y_train": {"shape": [2], "dtype": "float64", "data": [1.0, 2.0]},
+                    }},
+                    session_id="s_j", ipc_dir=root / "ipc", stage="calibration_uq", columns=("y",),
+                    fit_time=np.arange(4), fit_values=np.ones((4, 1)), stage_time=np.arange(4, 6),
+                    stage_values=np.ones((2, 1)), step="1h", spec={"targets": ["y"], "horizons": [1]},
+                    position=0, context=ctx,
+                )
+                b64 = _encode_npz_b64({"X_train": np.ones((2, 2)), "y_train": np.ones((2,))})
+                code_d, h_deny = broker._dispatch_http_rpc(
+                    {"method": "fit_tabular", "payload": {"model_id": "lightgbm"}, "arrays_npz_b64": b64}, sess
+                )
+                self.assertFalse(j_deny["ok"])
+                self.assertIn("PermissionError", j_deny["error"])
+                self.assertEqual(code_d, 403)
+                self.assertFalse(h_deny["ok"])
+
+                # 3. Happy-path fit_tabular + predict_tabular + predict_tabular_batch parity
+                x_tr = np.array([[0.0, 1.0], [1.0, 2.0], [2.0, 3.0], [3.0, 4.0]], dtype=np.float64)
+                y_tr = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+                x_te = np.array([[1.5, 2.5], [2.5, 3.5]], dtype=np.float64)
+                j_fit = broker.handle_judge_call(
+                    "fit_tabular",
+                    {"model_id": "builtin_ridge_mlp", "arrays_inline": {
+                        "X_train": {"shape": list(x_tr.shape), "dtype": "float64", "data": x_tr.tolist()},
+                        "y_train": {"shape": list(y_tr.shape), "dtype": "float64", "data": y_tr.tolist()},
+                    }},
+                    session_id="s_j", ipc_dir=root / "ipc", stage="calibration_uq", columns=("y",),
+                    fit_time=np.arange(4), fit_values=np.ones((4, 1)), stage_time=np.arange(4, 6),
+                    stage_values=np.ones((2, 1)), step="1h", spec={"targets": ["y"], "horizons": [1]},
+                    position=0, context=ctx,
+                )
+                self.assertTrue(j_fit["ok"])
+                jh = j_fit["result"]["handle"]
+                j_pred = broker.handle_judge_call(
+                    "predict_tabular",
+                    {"handle": jh, "arrays_inline": {
+                        "X_test": {"shape": list(x_te.shape), "dtype": "float64", "data": x_te.tolist()},
+                    }},
+                    session_id="s_j", ipc_dir=root / "ipc", stage="calibration_uq", columns=("y",),
+                    fit_time=np.arange(4), fit_values=np.ones((4, 1)), stage_time=np.arange(4, 6),
+                    stage_values=np.ones((2, 1)), step="1h", spec={"targets": ["y"], "horizons": [1]},
+                    position=0, context=ctx,
+                )
+                self.assertTrue(j_pred["ok"])
+                j_batch = broker.handle_judge_call(
+                    "predict_tabular_batch",
+                    {"handles": [jh], "arrays_inline": {
+                        "X_0": {"shape": list(x_te.shape), "dtype": "float64", "data": x_te.tolist()},
+                    }},
+                    session_id="s_j", ipc_dir=root / "ipc", stage="calibration_uq", columns=("y",),
+                    fit_time=np.arange(4), fit_values=np.ones((4, 1)), stage_time=np.arange(4, 6),
+                    stage_values=np.ones((2, 1)), step="1h", spec={"targets": ["y"], "horizons": [1]},
+                    position=0, context=ctx,
+                )
+                self.assertTrue(j_batch["ok"])
+                code_f, h_fit = broker._dispatch_http_rpc(
+                    {
+                        "method": "fit_tabular",
+                        "payload": {"model_id": "builtin_ridge_mlp"},
+                        "arrays_npz_b64": _encode_npz_b64({"X_train": x_tr, "y_train": y_tr}),
+                    },
+                    sess,
+                )
+                self.assertEqual(code_f, 200)
+                hh = h_fit["result"]["handle"]
+                code_p, h_pred = broker._dispatch_http_rpc(
+                    {
+                        "method": "predict_tabular",
+                        "payload": {"handle": hh},
+                        "arrays_npz_b64": _encode_npz_b64({"X_test": x_te}),
+                    },
+                    sess,
+                )
+                self.assertEqual(code_p, 200)
+                self.assertIn("arrays_npz_b64", h_pred)
+                code_b, h_batch = broker._dispatch_http_rpc(
+                    {
+                        "method": "predict_tabular_batch",
+                        "payload": {"handles": [hh]},
+                        "arrays_npz_b64": _encode_npz_b64({"X_0": x_te}),
+                    },
+                    sess,
+                )
+                self.assertEqual(code_b, 200)
+                self.assertEqual(h_batch["result"]["count"], 1)
+                from ecogym.episodes.models.broker import _decode_npz_b64
+                h_p_arr = _decode_npz_b64(h_pred["arrays_npz_b64"])["predictions"]
+                h_b_arr = _decode_npz_b64(h_batch["arrays_npz_b64"])["pred_0"]
+                j_p_arr = np.asarray(j_pred["result"]["predictions_inline"], dtype=np.float64)
+                j_b_arr = np.asarray(j_batch["result"]["predictions_inline_batch"][0]["data"], dtype=np.float64)
+                np.testing.assert_allclose(j_p_arr, h_p_arr, atol=1e-9)
+                np.testing.assert_allclose(j_b_arr, h_b_arr, atol=1e-9)
+                np.testing.assert_allclose(j_p_arr, j_b_arr, atol=1e-9)
+
+                # 4. Unknown method parity
+                j_unk = broker.handle_judge_call(
+                    "no_such_rpc", {}, session_id="s_j", ipc_dir=root / "ipc",
+                    stage="calibration_uq", columns=("y",), fit_time=np.arange(4),
+                    fit_values=np.ones((4, 1)), stage_time=np.arange(4, 6), stage_values=np.ones((2, 1)),
+                    step="1h", spec={"targets": ["y"], "horizons": [1]}, position=0, context=ctx,
+                )
+                code_u, h_unk = broker._dispatch_http_rpc({"method": "no_such_rpc", "payload": {}}, sess)
+                self.assertFalse(j_unk["ok"])
+                self.assertEqual(code_u, 400)
+                self.assertFalse(h_unk["ok"])
+            finally:
+                broker.close()
+
+
 if __name__ == "__main__":
     unittest.main()

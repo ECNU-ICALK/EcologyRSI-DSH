@@ -187,12 +187,6 @@ def rolling_selection(candidate: Evaluation, start: Evaluation, *, margin: float
     return {**result, "passed": True, "reason": "passed"}
 
 
-def horizon_objectives(evaluation: Evaluation) -> dict[int, float]:
-    """Weighted mean cell objective per forecast horizon on ``evaluation``."""
-
-    return evaluation.horizon_scores()
-
-
 def _effective_window_loss_cap(windows: Sequence[Mapping[str, Any]]) -> float:
     """Scale sub-window loss cap by 1/sqrt(n) when sub-windows have very few scored origins."""
 
@@ -226,8 +220,8 @@ def walk_forward_selection(
     eff_mean_margin = round(0.75 * eff_margin, 6)
     diagnostic = rolling_selection(candidate, start, margin=eff_margin)
     uq_delta = diagnostic["delta"]
-    cand_h = horizon_objectives(candidate)
-    start_h = horizon_objectives(start)
+    cand_h = candidate.horizon_scores()
+    start_h = start.horizon_scores()
     uq_h_raw = [cand_h[h] - start_h[h] for h in start_h if h in cand_h]
     uq_h_deltas = {str(h): round(cand_h[h] - start_h[h], 4) for h in start_h if h in cand_h}
     min_uq_h = min(uq_h_raw, default=0.0) if all(math.isfinite(v) for v in uq_h_raw) else math.nan
@@ -264,8 +258,8 @@ def walk_forward_selection(
     pre_score = candidate_pre.score()
     pre_base = start_pre.score()
     pre_delta = pre_score - pre_base
-    cand_pre_h = horizon_objectives(candidate_pre)
-    start_pre_h = horizon_objectives(start_pre)
+    cand_pre_h = candidate_pre.horizon_scores()
+    start_pre_h = start_pre.horizon_scores()
     pre_h_raw = [cand_pre_h[h] - start_pre_h[h] for h in start_pre_h if h in cand_pre_h]
     pre_h_deltas = {str(h): round(cand_pre_h[h] - start_pre_h[h], 4) for h in start_pre_h if h in cand_pre_h}
     min_pre_h = min(pre_h_raw, default=0.0) if all(math.isfinite(v) for v in pre_h_raw) else math.nan
@@ -453,19 +447,9 @@ class StartCache:
         program_digest: str,
         limits: Limits,
         compute: Callable[[], tuple[dict[str, Any], Evaluation]],
-        *,
-        protocol: str | None = None,
-        model_tools_digest: str | None = None,
-        model_context: Any | None = None,
+        **key_opts: Any,
     ) -> tuple[dict[str, Any], Evaluation, dict[str, Any]]:
-        key = self._resolve_key(
-            bench,
-            program_digest,
-            limits,
-            protocol=protocol,
-            model_tools_digest=model_tools_digest,
-            model_context=model_context,
-        )
+        key = self._resolve_key(bench, program_digest, limits, **key_opts)
         with self._lock_for(key):
             cached = self._entries.get(key)
             if cached is not None:
@@ -481,45 +465,17 @@ class StartCache:
             return report, evaluation, entry
 
     def peek_local(
-        self,
-        bench: Bench,
-        program_digest: str,
-        limits: Limits,
-        *,
-        protocol: str | None = None,
-        model_tools_digest: str | None = None,
-        model_context: Any | None = None,
+        self, bench: Bench, program_digest: str, limits: Limits, **key_opts: Any
     ) -> dict[str, Any] | None:
-        key = self._resolve_key(
-            bench,
-            program_digest,
-            limits,
-            protocol=protocol,
-            model_tools_digest=model_tools_digest,
-            model_context=model_context,
-        )
+        key = self._resolve_key(bench, program_digest, limits, **key_opts)
         with self._guard:
             cached = self._entries.get(key)
             return dict(cached) if cached is not None else None
 
     def get_pre(
-        self,
-        bench: Bench,
-        program_digest: str,
-        limits: Limits,
-        *,
-        protocol: str | None = None,
-        model_tools_digest: str | None = None,
-        model_context: Any | None = None,
+        self, bench: Bench, program_digest: str, limits: Limits, **key_opts: Any
     ) -> tuple[bool, Evaluation | None]:
-        key = self._resolve_key(
-            bench,
-            program_digest,
-            limits,
-            protocol=protocol,
-            model_tools_digest=model_tools_digest,
-            model_context=model_context,
-        )
+        key = self._resolve_key(bench, program_digest, limits, **key_opts)
         with self._guard:
             cached = self._entries.get(key)
             if cached is not None and "pre_evaluation" in cached:
@@ -527,26 +483,11 @@ class StartCache:
         return False, None
 
     def set_pre(
-        self,
-        bench: Bench,
-        program_digest: str,
-        limits: Limits,
-        evaluation: Evaluation | None,
-        *,
-        protocol: str | None = None,
-        model_tools_digest: str | None = None,
-        model_context: Any | None = None,
+        self, bench: Bench, program_digest: str, limits: Limits, evaluation: Evaluation | None, **key_opts: Any
     ) -> None:
         if evaluation is None:
             return
-        key = self._resolve_key(
-            bench,
-            program_digest,
-            limits,
-            protocol=protocol,
-            model_tools_digest=model_tools_digest,
-            model_context=model_context,
-        )
+        key = self._resolve_key(bench, program_digest, limits, **key_opts)
         with self._guard:
             cached = self._entries.get(key)
             if cached is not None and "pre_evaluation" not in cached:
@@ -2959,7 +2900,7 @@ __all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "HEADROOM_MARGIN_S
            "WALK_FORWARD_WINDOW_LOSS_CAP", "EpisodeTools", "StartCache", "builtin_submission_audit",
            "detect_tsfm_latency_kill_switch", "effective_replace_margin", "find_tsfm_latency_kill_switch_fn",
            "find_tsfm_latency_kill_switch_in_files",
-           "horizon_objectives", "instruction_warnings",
+           "instruction_warnings",
            "is_scalar_only_template_diff", "rolling_selection",
            "run_audit_hook", "selection_rule_text", "snapshot", "starting_program",
            "submission_digest_of", "template_structure_warnings", "walk_forward_selection"]

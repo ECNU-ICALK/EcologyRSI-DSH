@@ -1220,9 +1220,9 @@ def _build_pytorch_tabm_net(
     return TabMNet()
 
 
-def _fit_pytorch_tabm(
-    x_train: np.ndarray, y_train: np.ndarray, *, device: str, seed: int, config: Mapping[str, Any]
-) -> dict[str, Any]:
+def _prepare_tabular_xy(
+    x_train: np.ndarray, y_train: np.ndarray, seed: int
+) -> tuple[np.ndarray, np.ndarray, bool]:
     _seed_everything(seed)
     x = np.asarray(x_train, dtype=np.float64)
     if x.ndim == 1:
@@ -1231,12 +1231,18 @@ def _fit_pytorch_tabm(
     was_1d = y.ndim == 1
     if was_1d:
         y = y[:, None]
-
     valid = np.all(np.isfinite(y), axis=1)
     x = x[valid]
     y = y[valid]
     if x.shape[0] < 2:
         raise ValueError("fit_tabular requires at least 2 finite training rows")
+    return x, y, was_1d
+
+
+def _fit_pytorch_tabm(
+    x_train: np.ndarray, y_train: np.ndarray, *, device: str, seed: int, config: Mapping[str, Any]
+) -> dict[str, Any]:
+    x, y, was_1d = _prepare_tabular_xy(x_train, y_train, seed)
 
     import torch  # type: ignore[import-not-found]
     import torch.nn as nn  # type: ignore[import-not-found]
@@ -1293,20 +1299,7 @@ def _fit_tabular_estimator(
     config: Mapping[str, Any],
     seed: int,
 ) -> dict[str, Any]:
-    _seed_everything(seed)
-    x = np.asarray(x_train, dtype=np.float64)
-    if x.ndim == 1:
-        x = x[:, None]
-    y = np.asarray(y_train, dtype=np.float64)
-    was_1d = y.ndim == 1
-    if was_1d:
-        y = y[:, None]
-
-    valid = np.all(np.isfinite(y), axis=1)
-    x = x[valid]
-    y = y[valid]
-    if x.shape[0] < 2:
-        raise ValueError("fit_tabular requires at least 2 finite training rows")
+    x, y, was_1d = _prepare_tabular_xy(x_train, y_train, seed)
 
     if model_id == "builtin_ridge_mlp":
         model = BuiltinRidgeMLPModel(
@@ -2272,26 +2265,19 @@ def _save_standalone_artifact(
             "weights_path": str(wpath), "weights_filename": wpath.name,
             "config": {**config, "arch_cfg": entry["arch_cfg"]}, "metrics": {}, "backend": entry["backend"],
         }
-    if ekind == "lightgbm" and len(entry["models"]) == 1:
-        wpath = output_dir / "model.lgb"
-        entry["models"][0].booster_.save_model(str(wpath))
+    if len(entry.get("models") or ()) == 1 and ekind in ("lightgbm", "xgboost", "catboost"):
+        ext = {"lightgbm": "model.lgb", "xgboost": "model.ubj", "catboost": "model.cbm"}[ekind]
+        wpath = output_dir / ext
+        mdl = entry["models"][0]
+        if ekind == "lightgbm":
+            mdl.booster_.save_model(str(wpath))
+        elif ekind == "catboost":
+            mdl.save_model(str(wpath), format="cbm")
+        else:
+            mdl.save_model(str(wpath))
         return {
             "weights_path": str(wpath), "weights_filename": wpath.name,
-            "config": dict(config), "metrics": {}, "backend": "lightgbm",
-        }
-    if ekind == "xgboost" and len(entry["models"]) == 1:
-        wpath = output_dir / "model.ubj"
-        entry["models"][0].save_model(str(wpath))
-        return {
-            "weights_path": str(wpath), "weights_filename": wpath.name,
-            "config": dict(config), "metrics": {}, "backend": "xgboost",
-        }
-    if ekind == "catboost" and len(entry["models"]) == 1:
-        wpath = output_dir / "model.cbm"
-        entry["models"][0].save_model(str(wpath), format="cbm")
-        return {
-            "weights_path": str(wpath), "weights_filename": wpath.name,
-            "config": dict(config), "metrics": {}, "backend": "catboost",
+            "config": dict(config), "metrics": {}, "backend": ekind,
         }
 
     raise ValueError(
@@ -2348,6 +2334,19 @@ def _as_2d_predict_x(raw: np.ndarray) -> np.ndarray:
     return arr[None, :] if arr.ndim == 1 else arr
 
 
+def _load_torch_state_dict(net: Any, tensors: Mapping[str, np.ndarray]) -> Any:
+    import torch  # type: ignore[import-not-found]
+
+    state = {
+        k[len("state.") :]: torch.from_numpy(v.copy())
+        for k, v in tensors.items()
+        if k.startswith("state.")
+    }
+    net.load_state_dict(state)
+    net.eval()
+    return net
+
+
 def _load_artifact_model_cached(
     weights_path: Path,
     manifest: Mapping[str, Any],
@@ -2383,17 +2382,13 @@ def _load_artifact_model_cached(
 
             acfg = cfg["arch_cfg"]
             dev = torch.device(device)
-            net = _build_pytorch_tabm_net(
-                int(acfg["in_features"]), int(acfg["out_dim"]),
-                int(acfg["k_ensemble"]), int(acfg["hidden_dim"]), int(acfg["n_blocks"]),
-            ).to(dev)
-            state = {
-                k[len("state.") :]: torch.from_numpy(v.copy())
-                for k, v in tensors.items()
-                if k.startswith("state.")
-            }
-            net.load_state_dict(state)
-            net.eval()
+            net = _load_torch_state_dict(
+                _build_pytorch_tabm_net(
+                    int(acfg["in_features"]), int(acfg["out_dim"]),
+                    int(acfg["k_ensemble"]), int(acfg["hidden_dim"]), int(acfg["n_blocks"]),
+                ).to(dev),
+                tensors,
+            )
             loaded = {
                 "kind": "pytorch_tabm",
                 "uses_torch": True,
@@ -2410,17 +2405,13 @@ def _load_artifact_model_cached(
             dev = torch.device(device)
             trained_targets = list(cfg.get("targets") or [])
             trained_horizons = [int(h) for h in (cfg.get("horizons") or [1])]
-            net = _build_torch_sequence_net(
-                trainer, int(cfg["lookback"]), int(cfg["n_targets"]), int(cfg["n_exog"]),
-                len(trained_horizons), cfg, horizons=trained_horizons,
-            ).to(dev)
-            state = {
-                k[len("state.") :]: torch.from_numpy(v.copy())
-                for k, v in tensors.items()
-                if k.startswith("state.")
-            }
-            net.load_state_dict(state)
-            net.eval()
+            net = _load_torch_state_dict(
+                _build_torch_sequence_net(
+                    trainer, int(cfg["lookback"]), int(cfg["n_targets"]), int(cfg["n_exog"]),
+                    len(trained_horizons), cfg, horizons=trained_horizons,
+                ).to(dev),
+                tensors,
+            )
             loaded = {
                 "kind": "torch_seq",
                 "uses_torch": True,

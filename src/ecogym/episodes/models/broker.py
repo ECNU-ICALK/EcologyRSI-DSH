@@ -100,53 +100,44 @@ def write_broker_auth_file(
 
 
 @contextlib.contextmanager
+def _governor_slot(
+    governor_attr: str,
+    fallback_lock: threading.Lock,
+    cancel: threading.Event | None = None,
+):
+    """Acquire the process-wide compute governor ``governor_attr`` if available, else ``fallback_lock``."""
+
+    gov_fn = None
+    try:
+        from .. import governor as _gov_mod
+
+        gov_fn = getattr(_gov_mod, governor_attr, None)
+    except Exception:
+        gov_fn = None
+
+    if callable(gov_fn):
+        with gov_fn().slot(cancel=cancel):
+            yield
+        return
+
+    if cancel is not None and cancel.is_set():
+        raise RuntimeError("model broker call cancelled")
+    with fallback_lock:
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("model broker call cancelled")
+        yield
+
+
 def _gpu_slot(cancel: threading.Event | None = None):
     """Acquire the process-wide ``gpu_governor()`` if available, else a local fallback lock."""
 
-    gov_fn = None
-    try:
-        from .. import governor as _gov_mod
-
-        gov_fn = getattr(_gov_mod, "gpu_governor", None)
-    except Exception:
-        gov_fn = None
-
-    if callable(gov_fn):
-        with gov_fn().slot(cancel=cancel):
-            yield
-        return
-
-    if cancel is not None and cancel.is_set():
-        raise RuntimeError("model broker call cancelled")
-    with _FALLBACK_GPU_LOCK:
-        if cancel is not None and cancel.is_set():
-            raise RuntimeError("model broker call cancelled")
-        yield
+    return _governor_slot("gpu_governor", _FALLBACK_GPU_LOCK, cancel=cancel)
 
 
-@contextlib.contextmanager
 def _cpu_model_slot(cancel: threading.Event | None = None):
     """Acquire the process-wide ``cpu_model_governor()`` for lightweight CPU model-tool work."""
 
-    gov_fn = None
-    try:
-        from .. import governor as _gov_mod
-
-        gov_fn = getattr(_gov_mod, "cpu_model_governor", None)
-    except Exception:
-        gov_fn = None
-
-    if callable(gov_fn):
-        with gov_fn().slot(cancel=cancel):
-            yield
-        return
-
-    if cancel is not None and cancel.is_set():
-        raise RuntimeError("model broker call cancelled")
-    with _FALLBACK_CPU_MODEL_LOCK:
-        if cancel is not None and cancel.is_set():
-            raise RuntimeError("model broker call cancelled")
-        yield
+    return _governor_slot("cpu_model_governor", _FALLBACK_CPU_MODEL_LOCK, cancel=cancel)
 
 
 def _classify_worker_lane(op: str, meta: Mapping[str, Any]) -> str:
@@ -2165,6 +2156,147 @@ class ModelBroker:
             "artifacts": self._list_compliant_artifacts(art_store, context),
         }
 
+    def _resolve_rpc_context(
+        self, context: ModelToolsContext | None
+    ) -> tuple[str | None, ModelCache | None, ArtifactStore | None, ArtifactStore]:
+        eff_device = context.config.model_device if context is not None else None
+        eff_cache = (
+            context.cache
+            if (context is not None and isinstance(getattr(context, "cache", None), ModelCache))
+            else None
+        )
+        eff_artifacts = (
+            context.artifacts
+            if (context is not None and isinstance(getattr(context, "artifacts", None), ArtifactStore))
+            else None
+        )
+        return eff_device, eff_cache, eff_artifacts, (eff_artifacts if eff_artifacts is not None else self.artifacts)
+
+    def _dispatch_shared_rpc_method(
+        self,
+        method: str,
+        payload: Mapping[str, Any],
+        arrays: Mapping[str, np.ndarray],
+        *,
+        session_id: str,
+        context: ModelToolsContext | None,
+        default_spec: Mapping[str, Any] | None,
+        timeout: float | None,
+        cancel: threading.Event | None,
+        check_allowed: Callable[[str, str | None], None],
+    ) -> tuple[str, Any, bool | None] | None:
+        """Execute RPC methods shared identically between judge reverse-RPC and agent HTTP RPC.
+
+        Returns ``(kind, value, cache_hit)`` where ``kind`` is one of
+        ``'json' | 'pred_array' | 'pred_batch' | 'artifact_out' | 'tensors'``, or ``None`` if unhandled.
+        """
+
+        eff_device, eff_cache, eff_artifacts, art_store = self._resolve_rpc_context(context)
+        to_kw: dict[str, Any] = {"timeout": timeout} if timeout is not None else {}
+        eff_spec = payload.get("spec") or default_spec
+
+        if method == "list_available":
+            return "json", self._list_available_payload(context, art_store), None
+
+        if method == "fit_tabular":
+            model_id = str(payload["model_id"])
+            check_allowed(model_id, None)
+            handle, hit = self.fit_tabular(
+                model_id,
+                arrays["X_train"],
+                arrays["y_train"],
+                session_id=session_id,
+                config=payload.get("config") or {},
+                seed=int(payload.get("seed", 0)),
+                device=eff_device,
+                cache=eff_cache,
+                cancel=cancel,
+                **to_kw,
+            )
+            return "json", {"handle": handle}, hit
+
+        if method == "predict_tabular":
+            pred, hit = self.predict_tabular(
+                str(payload["handle"]),
+                arrays["X_test"],
+                session_id=session_id,
+                cache=eff_cache,
+                cancel=cancel,
+                **to_kw,
+            )
+            return "pred_array", pred, hit
+
+        if method == "predict_tabular_batch":
+            reqs = _extract_tabular_batch_requests(payload, arrays)
+            preds, hit = self.predict_tabular_batch(
+                reqs,
+                session_id=session_id,
+                cache=eff_cache,
+                cancel=cancel,
+                **to_kw,
+            )
+            return "pred_batch", preds, hit
+
+        if method == "fit_sequence":
+            trainer_id = str(payload["trainer_id"])
+            check_allowed(trainer_id, "trainer")
+            handle, hit = self.fit_sequence(
+                trainer_id,
+                arrays["history"],
+                eff_spec or {},
+                session_id=session_id,
+                config=payload.get("config") or {},
+                seed=int(payload.get("seed", 0)),
+                device=eff_device,
+                cache=eff_cache,
+                cancel=cancel,
+                **to_kw,
+            )
+            return "json", {"handle": handle}, hit
+
+        if method == "predict_sequence":
+            fc, hit = self.predict_sequence(
+                str(payload["handle"]),
+                arrays["history_tail"],
+                eff_spec,
+                session_id=session_id,
+                cache=eff_cache,
+                cancel=cancel,
+                **to_kw,
+            )
+            return "json", {"forecasts": _json_safe_forecasts(fc)}, hit
+
+        if method == "predict_artifact":
+            req_prefix, allowed_tasks, forbidden_tasks = self._artifact_policy(context)
+            out, hit = self.predict_artifact(
+                str(payload["digest"]),
+                arrays,
+                spec=eff_spec,
+                device=eff_device,
+                cache=eff_cache,
+                artifacts=eff_artifacts,
+                require_prefix_stage=req_prefix,
+                allowed_tasks=allowed_tasks,
+                forbidden_tasks=forbidden_tasks,
+                cancel=cancel,
+                **to_kw,
+            )
+            return "artifact_out", out, hit
+
+        if method == "load_artifact_tensors":
+            req_prefix, allowed_tasks, forbidden_tasks = self._artifact_policy(context)
+            tensors = self.load_artifact_tensors(
+                str(payload["digest"]),
+                filename=(str(payload["filename"]) if payload.get("filename") else None),
+                artifacts=eff_artifacts,
+                require_prefix_stage=req_prefix,
+                allowed_tasks=allowed_tasks,
+                forbidden_tasks=forbidden_tasks,
+            )
+            return "tensors", tensors, True
+
+        return None
+
     def handle_judge_call(
         self,
         method: str,
@@ -2188,18 +2320,7 @@ class ModelBroker:
         """Handle one reverse-RPC ``tool_call`` from a sandboxed predictor inside ``judge.py``."""
 
         ipc_path = Path(ipc_dir)
-        eff_device = context.config.model_device if context is not None else None
-        eff_cache = (
-            context.cache
-            if (context is not None and isinstance(getattr(context, "cache", None), ModelCache))
-            else None
-        )
-        eff_artifacts = (
-            context.artifacts
-            if (context is not None and isinstance(getattr(context, "artifacts", None), ArtifactStore))
-            else None
-        )
-        art_store = eff_artifacts if eff_artifacts is not None else self.artifacts
+        eff_device, eff_cache, _, _ = self._resolve_rpc_context(context)
 
         def _check_allowed(model_id: str, category: str | None = None) -> None:
             if context is not None and not context.is_model_allowed(model_id, category=category):
@@ -2216,14 +2337,6 @@ class ModelBroker:
                     src.unlink()
             elif "arrays_inline" in payload and payload.get("arrays_inline") is not None:
                 req_arrays = _decode_inline_arrays(payload["arrays_inline"])
-
-            if method == "list_available":
-                return {
-                    "ok": True,
-                    "result": self._list_available_payload(context, art_store),
-                    "error": None,
-                    "cache_hit": None,
-                }
 
             if method == "forecast_tsfm":
                 model_id = str(payload["model_id"])
@@ -2301,134 +2414,56 @@ class ModelBroker:
                     )
                 return {"ok": True, "result": {"forecasts": _json_safe_forecasts(fc)}, "error": None, "cache_hit": hit}
 
-            if method == "fit_tabular":
-                model_id = str(payload["model_id"])
-                _check_allowed(model_id)
-                handle, hit = self.fit_tabular(
-                    model_id,
-                    req_arrays["X_train"],
-                    req_arrays["y_train"],
-                    session_id=session_id,
-                    config=payload.get("config") or {},
-                    seed=int(payload.get("seed", 0)),
-                    device=eff_device,
-                    cache=eff_cache,
-                    timeout=timeout,
-                    cancel=cancel,
-                )
-                return {"ok": True, "result": {"handle": handle}, "error": None, "cache_hit": hit}
-
-            if method == "predict_tabular":
-                handle = str(payload["handle"])
-                pred, hit = self.predict_tabular(
-                    handle,
-                    req_arrays["X_test"],
-                    session_id=session_id,
-                    cache=eff_cache,
-                    timeout=timeout,
-                    cancel=cancel,
-                )
+            shared = self._dispatch_shared_rpc_method(
+                method,
+                payload,
+                req_arrays,
+                session_id=session_id,
+                context=context,
+                default_spec=spec,
+                timeout=timeout,
+                cancel=cancel,
+                check_allowed=_check_allowed,
+            )
+            if shared is None:
+                return {"ok": False, "result": None, "error": f"unknown judge RPC method {method!r}", "cache_hit": None}
+            rkind, val, hit = shared
+            if rkind == "json":
+                return {"ok": True, "result": val, "error": None, "cache_hit": hit}
+            if rkind == "pred_array":
                 return {
                     "ok": True,
-                    "result": _serialize_judge_prediction(pred, ipc_path),
+                    "result": _serialize_judge_prediction(val, ipc_path),
                     "error": None,
                     "cache_hit": hit,
                 }
-
-            if method == "predict_tabular_batch":
-                reqs = _extract_tabular_batch_requests(payload, req_arrays)
-                preds, hit = self.predict_tabular_batch(
-                    reqs,
-                    session_id=session_id,
-                    cache=eff_cache,
-                    timeout=timeout,
-                    cancel=cancel,
-                )
+            if rkind == "pred_batch":
                 return {
                     "ok": True,
-                    "result": _serialize_judge_prediction_batch(preds, ipc_path),
+                    "result": _serialize_judge_prediction_batch(val, ipc_path),
                     "error": None,
                     "cache_hit": hit,
                 }
-
-            if method == "fit_sequence":
-                trainer_id = str(payload["trainer_id"])
-                _check_allowed(trainer_id, category="trainer")
-                handle, hit = self.fit_sequence(
-                    trainer_id,
-                    req_arrays["history"],
-                    payload.get("spec") or spec,
-                    session_id=session_id,
-                    config=payload.get("config") or {},
-                    seed=int(payload.get("seed", 0)),
-                    device=eff_device,
-                    cache=eff_cache,
-                    timeout=timeout,
-                    cancel=cancel,
-                )
-                return {"ok": True, "result": {"handle": handle}, "error": None, "cache_hit": hit}
-
-            if method == "predict_sequence":
-                handle = str(payload["handle"])
-                fc, hit = self.predict_sequence(
-                    handle,
-                    req_arrays["history_tail"],
-                    payload.get("spec") or spec,
-                    session_id=session_id,
-                    cache=eff_cache,
-                    timeout=timeout,
-                    cancel=cancel,
-                )
-                return {"ok": True, "result": {"forecasts": _json_safe_forecasts(fc)}, "error": None, "cache_hit": hit}
-
-            if method == "predict_artifact":
-                digest = str(payload["digest"])
-                req_prefix, allowed_tasks, forbidden_tasks = self._artifact_policy(context)
-                out, hit = self.predict_artifact(
-                    digest,
-                    req_arrays,
-                    spec=payload.get("spec") or spec,
-                    device=eff_device,
-                    cache=eff_cache,
-                    artifacts=eff_artifacts,
-                    require_prefix_stage=req_prefix,
-                    allowed_tasks=allowed_tasks,
-                    forbidden_tasks=forbidden_tasks,
-                    timeout=timeout,
-                    cancel=cancel,
-                )
-                if isinstance(out, dict):
+            if rkind == "artifact_out":
+                if isinstance(val, dict):
                     return {
                         "ok": True,
-                        "result": {"forecasts": _json_safe_forecasts(out), "output_kind": "forecasts"},
+                        "result": {"forecasts": _json_safe_forecasts(val), "output_kind": "forecasts"},
                         "error": None,
                         "cache_hit": hit,
                     }
                 return {
                     "ok": True,
                     "result": _serialize_judge_prediction(
-                        np.asarray(out), ipc_path, extra={"output_kind": "array"}
+                        np.asarray(val), ipc_path, extra={"output_kind": "array"}
                     ),
                     "error": None,
                     "cache_hit": hit,
                 }
-
-            if method == "load_artifact_tensors":
-                digest = str(payload["digest"])
-                req_prefix, allowed_tasks, forbidden_tasks = self._artifact_policy(context)
-                tensors = self.load_artifact_tensors(
-                    digest,
-                    filename=(str(payload["filename"]) if payload.get("filename") else None),
-                    artifacts=eff_artifacts,
-                    require_prefix_stage=req_prefix,
-                    allowed_tasks=allowed_tasks,
-                    forbidden_tasks=forbidden_tasks,
-                )
-                resp_name = f"resp_{uuid.uuid4().hex[:12]}.npz"
-                _save_npz_safe(ipc_path / resp_name, tensors)
-                return {"ok": True, "result": {"result_ipc": resp_name}, "error": None, "cache_hit": True}
-
-            return {"ok": False, "result": None, "error": f"unknown judge RPC method {method!r}", "cache_hit": None}
+            # rkind == "tensors"
+            resp_name = f"resp_{uuid.uuid4().hex[:12]}.npz"
+            _save_npz_safe(ipc_path / resp_name, val)
+            return {"ok": True, "result": {"result_ipc": resp_name}, "error": None, "cache_hit": True}
         except Exception as exc:
             return {"ok": False, "result": None, "error": f"{type(exc).__name__}: {exc}", "cache_hit": None}
 
@@ -2561,18 +2596,7 @@ class ModelBroker:
 
         ctx = sess.context
         cancel = sess.cancel
-        eff_device = ctx.config.model_device if ctx is not None else None
-        eff_cache = (
-            ctx.cache
-            if (ctx is not None and isinstance(getattr(ctx, "cache", None), ModelCache))
-            else None
-        )
-        eff_artifacts = (
-            ctx.artifacts
-            if (ctx is not None and isinstance(getattr(ctx, "artifacts", None), ArtifactStore))
-            else None
-        )
-        art_store = eff_artifacts if eff_artifacts is not None else self.artifacts
+        eff_device, eff_cache, _, _ = self._resolve_rpc_context(ctx)
 
         def _check_allowed(model_id: str, category: str | None = None) -> None:
             if ctx is not None and not ctx.is_model_allowed(model_id, category=category):
@@ -2591,12 +2615,6 @@ class ModelBroker:
             if raw_b64 is not None and not isinstance(raw_b64, str):
                 raise ValueError("arrays_npz_b64 must be a base64 string")
             arrays = _decode_npz_b64(raw_b64) if raw_b64 else {}
-
-            if method == "list_available":
-                return 200, {
-                    "ok": True,
-                    "result": self._list_available_payload(ctx, art_store),
-                }
 
             if method == "forecast_tsfm":
                 if payload.get("source") == "raw_history" or "history" not in arrays:
@@ -2620,121 +2638,52 @@ class ModelBroker:
                 )
                 return 200, {"ok": True, "result": {"forecasts": _json_safe_forecasts(fc)}, "cache_hit": hit}
 
-            if method == "fit_tabular":
-                model_id = str(payload["model_id"])
-                _check_allowed(model_id)
-                handle, hit = self.fit_tabular(
-                    model_id,
-                    arrays["X_train"],
-                    arrays["y_train"],
-                    session_id=sess.session_id,
-                    config=payload.get("config") or {},
-                    seed=int(payload.get("seed", 0)),
-                    device=eff_device,
-                    cache=eff_cache,
-                    cancel=cancel,
-                )
-                return 200, {"ok": True, "result": {"handle": handle}, "cache_hit": hit}
-
-            if method == "predict_tabular":
-                pred, hit = self.predict_tabular(
-                    str(payload["handle"]),
-                    arrays["X_test"],
-                    session_id=sess.session_id,
-                    cache=eff_cache,
-                    cancel=cancel,
-                )
+            shared = self._dispatch_shared_rpc_method(
+                method,
+                payload,
+                arrays,
+                session_id=sess.session_id,
+                context=ctx,
+                default_spec=None,
+                timeout=None,
+                cancel=cancel,
+                check_allowed=_check_allowed,
+            )
+            if shared is None:
+                return 400, {"ok": False, "error": f"unsupported RPC method {method!r}"}
+            rkind, val, hit = shared
+            if rkind == "json":
+                body: dict[str, Any] = {"ok": True, "result": val}
+                if hit is not None:
+                    body["cache_hit"] = hit
+                return 200, body
+            if rkind == "pred_array":
                 return 200, {
                     "ok": True,
                     "result": {},
-                    "arrays_npz_b64": _encode_npz_b64({"predictions": pred}),
+                    "arrays_npz_b64": _encode_npz_b64({"predictions": val}),
                     "cache_hit": hit,
                 }
-
-            if method == "predict_tabular_batch":
-                reqs = _extract_tabular_batch_requests(payload, arrays)
-                preds, hit = self.predict_tabular_batch(
-                    reqs,
-                    session_id=sess.session_id,
-                    cache=eff_cache,
-                    cancel=cancel,
-                )
-                body: dict[str, Any] = {
-                    "ok": True,
-                    "result": {"count": len(preds)},
-                    "cache_hit": hit,
-                }
-                if preds:
-                    body["arrays_npz_b64"] = _encode_npz_b64({f"pred_{i}": p for i, p in enumerate(preds)})
+            if rkind == "pred_batch":
+                body = {"ok": True, "result": {"count": len(val)}, "cache_hit": hit}
+                if val:
+                    body["arrays_npz_b64"] = _encode_npz_b64({f"pred_{i}": p for i, p in enumerate(val)})
                 return 200, body
-
-            if method == "fit_sequence":
-                trainer_id = str(payload["trainer_id"])
-                _check_allowed(trainer_id, category="trainer")
-                handle, hit = self.fit_sequence(
-                    trainer_id,
-                    arrays["history"],
-                    payload.get("spec") or {},
-                    session_id=sess.session_id,
-                    config=payload.get("config") or {},
-                    seed=int(payload.get("seed", 0)),
-                    device=eff_device,
-                    cache=eff_cache,
-                    cancel=cancel,
-                )
-                return 200, {"ok": True, "result": {"handle": handle}, "cache_hit": hit}
-
-            if method == "predict_sequence":
-                fc, hit = self.predict_sequence(
-                    str(payload["handle"]),
-                    arrays["history_tail"],
-                    payload.get("spec"),
-                    session_id=sess.session_id,
-                    cache=eff_cache,
-                    cancel=cancel,
-                )
-                return 200, {"ok": True, "result": {"forecasts": _json_safe_forecasts(fc)}, "cache_hit": hit}
-
-            if method == "predict_artifact":
-                req_prefix, allowed_tasks, forbidden_tasks = self._artifact_policy(ctx)
-                out, hit = self.predict_artifact(
-                    str(payload["digest"]),
-                    arrays,
-                    spec=payload.get("spec"),
-                    device=eff_device,
-                    cache=eff_cache,
-                    artifacts=eff_artifacts,
-                    require_prefix_stage=req_prefix,
-                    allowed_tasks=allowed_tasks,
-                    forbidden_tasks=forbidden_tasks,
-                    cancel=cancel,
-                )
-                if isinstance(out, dict):
+            if rkind == "artifact_out":
+                if isinstance(val, dict):
                     return 200, {
                         "ok": True,
-                        "result": {"forecasts": _json_safe_forecasts(out), "output_kind": "forecasts"},
+                        "result": {"forecasts": _json_safe_forecasts(val), "output_kind": "forecasts"},
                         "cache_hit": hit,
                     }
                 return 200, {
                     "ok": True,
                     "result": {"output_kind": "array"},
-                    "arrays_npz_b64": _encode_npz_b64({"predictions": np.asarray(out)}),
+                    "arrays_npz_b64": _encode_npz_b64({"predictions": np.asarray(val)}),
                     "cache_hit": hit,
                 }
-
-            if method == "load_artifact_tensors":
-                req_prefix, allowed_tasks, forbidden_tasks = self._artifact_policy(ctx)
-                tensors = self.load_artifact_tensors(
-                    str(payload["digest"]),
-                    filename=(str(payload["filename"]) if payload.get("filename") else None),
-                    artifacts=eff_artifacts,
-                    require_prefix_stage=req_prefix,
-                    allowed_tasks=allowed_tasks,
-                    forbidden_tasks=forbidden_tasks,
-                )
-                return 200, {"ok": True, "result": {}, "arrays_npz_b64": _encode_npz_b64(tensors), "cache_hit": True}
-
-            return 400, {"ok": False, "error": f"unsupported RPC method {method!r}"}
+            # rkind == "tensors"
+            return 200, {"ok": True, "result": {}, "arrays_npz_b64": _encode_npz_b64(val), "cache_hit": True}
         except PermissionError as exc:
             return 403, {"ok": False, "error": str(exc)}
         except (ArtifactError, KeyError, ValueError, zipfile.BadZipFile, EOFError) as exc:

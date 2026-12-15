@@ -541,30 +541,12 @@ class ArtifactStore:
             manifest: dict[str, Any] = {
                 "schema": ARTIFACT_SCHEMA,
                 "digest": digest,
-                "name": clean_name,
-                "kind": clean_kind,
-                "trainer": clean_trainer,
-                "config": cfg_dict,
-                "train_tasks": tasks_list,
-                "max_stage": clean_stage,
-                "feature_schema": schema_dict,
-                "weights_file": wf,
-                "weights_sha256": weights_sha,
-                "code_digest": str(code_digest),
+                **identity_payload,
                 "metrics": metrics_dict,
                 "created_by_run": str(created_by_run),
                 "created_by_gen": int(created_by_gen),
                 "created_at": created_ts,
             }
-            if extra_sha_map:
-                manifest["extra_files"] = extra_sha_map
-            if trainer_source_sha:
-                manifest["trainer_source_file"] = TRAINER_SOURCE_FILENAME
-                manifest["trainer_source_sha256"] = trainer_source_sha
-            if clean_parent:
-                manifest["parent_artifact_digest"] = clean_parent
-            if clean_opt_note:
-                manifest["optimization_note"] = clean_opt_note
             if tensor_schema:
                 manifest["tensor_schema"] = tensor_schema
             (staging / "manifest.json").write_text(

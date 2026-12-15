@@ -22,6 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ..sandbox import ecogym_home
 from .config import VALID_MODEL_DEVICES
 
 CAPABILITY_CACHE_TTL = 60.0
@@ -360,66 +361,17 @@ TRAINER_CATALOG: dict[str, ModelToolSpec] = {
 
 ALL_MODEL_TOOLS: dict[str, ModelToolSpec] = {**MODEL_CATALOG, **TRAINER_CATALOG}
 
+_BASE_MODEL_PACKAGES: tuple[str, ...] = ("numpy>=1.26", "pandas", "scipy", "scikit-learn", "safetensors")
+_GBDT_MODEL_PACKAGES: tuple[str, ...] = ("lightgbm", "xgboost", "catboost")
+_TSFM_MODEL_PACKAGES: tuple[str, ...] = ("torch", "chronos-forecasting>=2.2", "huggingface_hub")
+_TABFM_MODEL_PACKAGES: tuple[str, ...] = ("torch", "huggingface_hub", "tabicl", "tabpfn", "pytabkit")
+
 MODEL_PROFILES: dict[str, tuple[str, ...]] = {
-    "core": (
-        "numpy>=1.26",
-        "pandas",
-        "scipy",
-        "scikit-learn",
-        "safetensors",
-        "lightgbm",
-        "xgboost",
-        "catboost",
-        "torch",
-    ),
-    "gbdt": (
-        "numpy>=1.26",
-        "pandas",
-        "scipy",
-        "scikit-learn",
-        "safetensors",
-        "lightgbm",
-        "xgboost",
-        "catboost",
-    ),
-    "tsfm": (
-        "numpy>=1.26",
-        "pandas",
-        "scipy",
-        "scikit-learn",
-        "safetensors",
-        "torch",
-        "chronos-forecasting>=2.2",
-        "huggingface_hub",
-    ),
-    "tabfm": (
-        "numpy>=1.26",
-        "pandas",
-        "scipy",
-        "scikit-learn",
-        "safetensors",
-        "torch",
-        "huggingface_hub",
-        "tabicl",
-        "tabpfn",
-        "pytabkit",
-    ),
-    "all": (
-        "numpy>=1.26",
-        "pandas",
-        "scipy",
-        "scikit-learn",
-        "safetensors",
-        "lightgbm",
-        "xgboost",
-        "catboost",
-        "torch",
-        "chronos-forecasting>=2.2",
-        "huggingface_hub",
-        "tabicl",
-        "tabpfn",
-        "pytabkit",
-    ),
+    "core": (*_BASE_MODEL_PACKAGES, *_GBDT_MODEL_PACKAGES, "torch"),
+    "gbdt": (*_BASE_MODEL_PACKAGES, *_GBDT_MODEL_PACKAGES),
+    "tsfm": (*_BASE_MODEL_PACKAGES, *_TSFM_MODEL_PACKAGES),
+    "tabfm": (*_BASE_MODEL_PACKAGES, *_TABFM_MODEL_PACKAGES),
+    "all": (*_BASE_MODEL_PACKAGES, *_GBDT_MODEL_PACKAGES, *_TSFM_MODEL_PACKAGES, "tabicl", "tabpfn", "pytabkit"),
 }
 
 # Best-effort optional packages installed individually after core profile packages so
@@ -447,15 +399,11 @@ _IMPORT_NAME_TO_PIP: dict[str, str] = {
 }
 
 
-def _ecogym_home() -> Path:
-    return Path(os.environ.get("ECOGYM_HOME") or Path.home() / ".ecogym").expanduser()
-
-
 def default_model_python_path() -> Path:
     configured = os.environ.get("ECOGYM_MODEL_RUNTIME_PYTHON", "").strip()
     if configured:
         return Path(configured).expanduser()
-    return _ecogym_home() / "runtime" / "model-python" / "bin" / "python"
+    return ecogym_home() / "runtime" / "model-python" / "bin" / "python"
 
 
 def resolve_model_python() -> Path | None:

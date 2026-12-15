@@ -733,6 +733,35 @@ def _search_duckduckgo(query: str, *, timeout: float, proxy: str | None = None) 
     return out
 
 
+def _collect_web_results(
+    items: Sequence[Any],
+    *,
+    backend: str,
+    tag: str,
+    url_key: str,
+    snippet_key: str,
+    age_keys: Sequence[str],
+    age_limit: int = 20,
+) -> list[SearchResult]:
+    out: list[SearchResult] = []
+    for item in items or ():
+        if not isinstance(item, Mapping):
+            continue
+        url = str(item.get(url_key) or "").strip()
+        title = _clean_text(item.get("title"), limit=220)
+        if not title or not url.startswith(("http://", "https://")):
+            continue
+        snip = _clean_text(item.get(snippet_key), limit=360)
+        age = ""
+        for ak in age_keys:
+            if item.get(ak):
+                age = str(item.get(ak))[:age_limit]
+                break
+        snippet = f"[{tag}] {snip}".strip() if snip else f"[{tag}]"
+        out.append(SearchResult(url=url, title=title, snippet=snippet, page_age=age, backend=backend))
+    return out
+
+
 def _search_tavily(query: str, api_key: str, *, timeout: float, proxy: str | None = None) -> list[SearchResult]:
     body = json.dumps(
         {"api_key": api_key, "query": query, "max_results": 6, "search_depth": "basic", "include_answer": False}
@@ -748,19 +777,15 @@ def _search_tavily(query: str, api_key: str, *, timeout: float, proxy: str | Non
     if status != 200:
         raise RuntimeError(f"tavily HTTP {status}")
     payload = json.loads(raw.decode("utf-8", "replace"))
-    out: list[SearchResult] = []
-    for item in payload.get("results") or ():
-        if not isinstance(item, Mapping):
-            continue
-        url = str(item.get("url") or "").strip()
-        title = _clean_text(item.get("title"), limit=220)
-        if not title or not url.startswith(("http://", "https://")):
-            continue
-        snip = _clean_text(item.get("content"), limit=360)
-        pub = str(item.get("published_date") or "")[:10]
-        snippet = f"[Tavily] {snip}".strip() if snip else "[Tavily]"
-        out.append(SearchResult(url=url, title=title, snippet=snippet, page_age=pub, backend="tavily"))
-    return out
+    return _collect_web_results(
+        payload.get("results") or (),
+        backend="tavily",
+        tag="Tavily",
+        url_key="url",
+        snippet_key="content",
+        age_keys=("published_date",),
+        age_limit=10,
+    )
 
 
 def _search_brave(query: str, api_key: str, *, timeout: float, proxy: str | None = None) -> list[SearchResult]:
@@ -774,20 +799,14 @@ def _search_brave(query: str, api_key: str, *, timeout: float, proxy: str | None
     if status != 200:
         raise RuntimeError(f"brave HTTP {status}")
     payload = json.loads(raw.decode("utf-8", "replace"))
-    items = (payload.get("web") or {}).get("results") or ()
-    out: list[SearchResult] = []
-    for item in items:
-        if not isinstance(item, Mapping):
-            continue
-        url = str(item.get("url") or "").strip()
-        title = _clean_text(item.get("title"), limit=220)
-        if not title or not url.startswith(("http://", "https://")):
-            continue
-        snip = _clean_text(item.get("description"), limit=360)
-        age = str(item.get("age") or item.get("page_age") or "")[:20]
-        snippet = f"[Brave] {snip}".strip() if snip else "[Brave]"
-        out.append(SearchResult(url=url, title=title, snippet=snippet, page_age=age, backend="brave"))
-    return out
+    return _collect_web_results(
+        (payload.get("web") or {}).get("results") or (),
+        backend="brave",
+        tag="Brave",
+        url_key="url",
+        snippet_key="description",
+        age_keys=("age", "page_age"),
+    )
 
 
 def _search_serper(query: str, api_key: str, *, timeout: float, proxy: str | None = None) -> list[SearchResult]:
@@ -803,19 +822,14 @@ def _search_serper(query: str, api_key: str, *, timeout: float, proxy: str | Non
     if status != 200:
         raise RuntimeError(f"serper HTTP {status}")
     payload = json.loads(raw.decode("utf-8", "replace"))
-    out: list[SearchResult] = []
-    for item in payload.get("organic") or ():
-        if not isinstance(item, Mapping):
-            continue
-        url = str(item.get("link") or "").strip()
-        title = _clean_text(item.get("title"), limit=220)
-        if not title or not url.startswith(("http://", "https://")):
-            continue
-        snip = _clean_text(item.get("snippet"), limit=360)
-        date = str(item.get("date") or "")[:20]
-        snippet = f"[Serper] {snip}".strip() if snip else "[Serper]"
-        out.append(SearchResult(url=url, title=title, snippet=snippet, page_age=date, backend="serper"))
-    return out
+    return _collect_web_results(
+        payload.get("organic") or (),
+        backend="serper",
+        tag="Serper",
+        url_key="link",
+        snippet_key="snippet",
+        age_keys=("date",),
+    )
 
 
 def extract_results_from_anthropic_body(body: Mapping[str, Any], *, backend: str = "deepseek") -> list[SearchResult]:
@@ -1312,18 +1326,39 @@ def execute_hybrid_search(
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
+    def _make_outcome(
+        status: int,
+        body: dict[str, Any],
+        *,
+        succeeded: list[str],
+        counts: dict[str, int],
+        deepseek_status_val: int | None = None,
+        usage: dict[str, Any] | None = None,
+        include_ds_flags: bool = False,
+    ) -> HybridSearchOutcome:
+        return HybridSearchOutcome(
+            status=status,
+            body=body,
+            query=query,
+            mode=eff_mode,
+            backends_succeeded=succeeded,
+            backends_failed=backends_failed,
+            backend_counts=counts,
+            deepseek_status=ds_status if deepseek_status_val is None else deepseek_status_val,
+            deepseek_auth_failed=ds_auth_failed if include_ds_flags else False,
+            deepseek_skipped_cooldown=ds_cooled if include_ds_flags else False,
+            usage=usage,
+        )
+
     # Pure deepseek mode propagates upstream error faithfully.
     if eff_mode == "deepseek":
         if ds_status == 200 and isinstance(ds_raw_body, dict):
-            return HybridSearchOutcome(
-                status=200,
-                body=ds_raw_body,
-                query=query,
-                mode=eff_mode,
-                backends_succeeded=["deepseek"],
-                backends_failed=backends_failed,
-                backend_counts={"deepseek": len(results_by_backend.get("deepseek", ()))},
-                deepseek_status=200,
+            return _make_outcome(
+                200,
+                ds_raw_body,
+                succeeded=["deepseek"],
+                counts={"deepseek": len(results_by_backend.get("deepseek", ()))},
+                deepseek_status_val=200,
                 usage=ds_usage,
             )
         err_status = ds_status if ds_status and ds_status >= 400 else (403 if ds_cooled else 502)
@@ -1338,18 +1373,7 @@ def execute_hybrid_search(
                 }
             }
         )
-        return HybridSearchOutcome(
-            status=err_status,
-            body=err_body,
-            query=query,
-            mode=eff_mode,
-            backends_succeeded=[],
-            backends_failed=backends_failed,
-            backend_counts={},
-            deepseek_status=ds_status,
-            deepseek_auth_failed=ds_auth_failed,
-            deepseek_skipped_cooldown=ds_cooled,
-        )
+        return _make_outcome(err_status, err_body, succeeded=[], counts={}, include_ds_flags=True)
 
     # Hybrid / Free mode: interleave DeepSeek (if succeeded) + optional web APIs + free academic & web sources
     priority_order = (
@@ -1372,22 +1396,17 @@ def execute_hybrid_search(
     backend_counts = {k: len(v) for k, v in results_by_backend.items() if v}
 
     if not backends_succeeded and backends_failed and query:
-        return HybridSearchOutcome(
-            status=503,
-            body={
+        return _make_outcome(
+            503,
+            {
                 "error": {
                     "message": f"ecogym gateway: all search backends failed ({backends_failed})",
                     "type": "ecogym_gateway",
                 }
             },
-            query=query,
-            mode=eff_mode,
-            backends_succeeded=[],
-            backends_failed=backends_failed,
-            backend_counts={},
-            deepseek_status=ds_status,
-            deepseek_auth_failed=ds_auth_failed,
-            deepseek_skipped_cooldown=ds_cooled,
+            succeeded=[],
+            counts={},
+            include_ds_flags=True,
         )
 
     ordered_succeeded = [b for b in priority_order if b in backends_succeeded] + [
@@ -1400,18 +1419,13 @@ def execute_hybrid_search(
         backends_succeeded=ordered_succeeded,
         usage=ds_usage,
     )
-    outcome = HybridSearchOutcome(
-        status=200,
-        body=response_body,
-        query=query,
-        mode=eff_mode,
-        backends_succeeded=ordered_succeeded,
-        backends_failed=backends_failed,
-        backend_counts=backend_counts,
-        deepseek_status=ds_status,
-        deepseek_auth_failed=ds_auth_failed,
-        deepseek_skipped_cooldown=ds_cooled,
+    outcome = _make_outcome(
+        200,
+        response_body,
+        succeeded=ordered_succeeded,
+        counts=backend_counts,
         usage=ds_usage,
+        include_ds_flags=True,
     )
     if query and merged:
         with _CACHE_LOCK:

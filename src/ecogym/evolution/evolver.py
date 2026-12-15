@@ -4244,12 +4244,19 @@ class EvolverTools:
         (template_dir / "predictor.py").write_text(code, encoding="utf-8")
 
     @staticmethod
-    def _channel_lag_features(series: np.ndarray, idx: int, horizon: int) -> tuple[np.ndarray, float, float] | None:
+    def _channel_lag_features(
+        series: np.ndarray,
+        idx: int,
+        horizon: int,
+        *,
+        scale_floor: float = 0.0,
+    ) -> tuple[np.ndarray, float, float] | None:
         """Build scale-invariant, column-independent lag features strictly up to ``idx``.
 
         Respects episodic panel boundaries: stops looking back past any ``>= 2``-step NaN gap so
         short-trajectory segments never bleed statistics or lags from earlier segments, while
-        allowing isolated single-step missing values in continuous series.
+        allowing isolated single-step missing values in continuous series. Uses a unit-invariant
+        scale floor + feature clipping so near-constant plateaus never explode normalized deltas.
         """
 
         last = float(series[idx])
@@ -4272,7 +4279,8 @@ class EvolverTools:
             return None
         w_mean = float(np.mean(finite_win))
         w_std = float(np.std(finite_win))
-        scale = w_std if w_std > 1e-6 else 1.0
+        floor_v = float(scale_floor) if math.isfinite(scale_floor) and scale_floor > 0.0 else 0.0
+        scale = max(w_std, floor_v, 0.05 * abs(w_mean), 1e-6)
 
         def _val(offset: int) -> float:
             pos = idx - offset
@@ -4287,19 +4295,23 @@ class EvolverTools:
         while k >= 0 and run_len < 32 and math.isfinite(float(series[k])):
             run_len += 1
             k -= 1
-        feat = np.array(
-            [
-                (last - w_mean) / scale,
-                (last - p1) / scale,
-                (last - p2) / scale,
-                (last - p6) / scale,
-                (last - p12) / scale,
-                (p1 - p2) / scale,
-                float(run_len) / 16.0,
-                math.log1p(float(horizon)),
-                float(horizon) / 24.0,
-            ],
-            dtype=np.float64,
+        feat = np.clip(
+            np.array(
+                [
+                    (last - w_mean) / scale,
+                    (last - p1) / scale,
+                    (last - p2) / scale,
+                    (last - p6) / scale,
+                    (last - p12) / scale,
+                    (p1 - p2) / scale,
+                    float(run_len) / 16.0,
+                    math.log1p(float(horizon)),
+                    float(horizon) / 24.0,
+                ],
+                dtype=np.float64,
+            ),
+            -10.0,
+            10.0,
         )
         return feat, last, scale
 
@@ -4463,6 +4475,30 @@ class EvolverTools:
                 exog_std.append(std_v)
             active_exog = live_exog
 
+        # Prefix-only per-target robust scales so flat local windows never explode (y_fut - last)/scale.
+        pooled_targets: dict[str, list[np.ndarray]] = {}
+        for it in prefix_items:
+            cols = [str(c) for c in (it.get("columns") or ())]
+            vals = np.asarray(it["values"], dtype=np.float64)
+            spec = dict(it.get("spec") or {})
+            if vals.ndim != 2 or vals.shape[0] == 0:
+                continue
+            col_idx = {c: i for i, c in enumerate(cols)}
+            for t_name in spec.get("targets") or ():
+                if t_name in col_idx:
+                    v = vals[:, col_idx[t_name]]
+                    fin = v[np.isfinite(v)]
+                    if fin.size:
+                        pooled_targets.setdefault(str(t_name), []).append(fin)
+        target_scales: dict[str, float] = {}
+        for t_name, chunks in pooled_targets.items():
+            std_t = float(np.std(np.concatenate(chunks)))
+            if math.isfinite(std_t) and std_t > 1e-8:
+                target_scales[t_name] = std_t
+        global_target_scale = float(np.median(list(target_scales.values()))) if target_scales else 0.0
+        target_onehot_names = list(shared_targets) if len(shared_targets) > 1 else []
+        target_onehot_idx = {t: i for i, t in enumerate(target_onehot_names)}
+
         exog_med_arr = np.asarray(exog_med, dtype=np.float64)
         exog_std_arr = np.asarray(exog_std, dtype=np.float64)
         x_rows: list[np.ndarray] = []
@@ -4482,18 +4518,26 @@ class EvolverTools:
                     continue
                 series = vals[:, col_idx[t_name]]
                 n = series.shape[0]
+                t_scale = target_scales.get(str(t_name), global_target_scale)
+                s_floor = 0.20 * t_scale if t_scale > 0.0 else 0.0
                 for h in horizons:
                     if n <= h + 4:
                         continue
                     start = max(2, n - h - max_samples_per_series)
                     for idx in range(start, n - h):
-                        y_fut = float(series[idx + h])
-                        if not math.isfinite(y_fut):
+                        # Strict segment-boundary guard: never train across NaN/episodic well gaps.
+                        if not np.isfinite(series[idx : idx + h + 1]).all():
                             continue
-                        built = cls._channel_lag_features(series, idx, h)
+                        y_fut = float(series[idx + h])
+                        built = cls._channel_lag_features(series, idx, h, scale_floor=s_floor)
                         if built is None:
                             continue
                         feat, last, scale = built
+                        if target_onehot_names:
+                            oh = np.zeros(len(target_onehot_names), dtype=np.float64)
+                            if str(t_name) in target_onehot_idx:
+                                oh[target_onehot_idx[str(t_name)]] = 1.0
+                            feat = np.concatenate([feat, oh], axis=0)
                         if ex_indices:
                             cur_ex = vals[idx, ex_indices]
                             prev_ex = vals[max(0, idx - 1), ex_indices]
@@ -4503,10 +4547,16 @@ class EvolverTools:
                             ex_dz = np.clip((cur_imp - prev_imp) / exog_std_arr, -10.0, 10.0)
                             feat = np.concatenate([feat, ex_z, ex_dz], axis=0)
                         x_rows.append(feat)
-                        y_rows.append((y_fut - last) / scale)
+                        y_rows.append(max(-5.0, min(5.0, (y_fut - last) / scale)))
         if len(y_rows) < 8:
             raise ToolError("insufficient calibration_fit_prefix samples for tabular standalone training")
         resolved_schema["shared_exog"] = active_exog
+        if target_onehot_names:
+            resolved_schema["shared_targets"] = target_onehot_names
+        if target_scales:
+            resolved_schema["target_scales"] = target_scales
+        if global_target_scale > 0.0:
+            resolved_schema["global_target_scale"] = global_target_scale
         if active_exog:
             resolved_schema["exog_med"] = exog_med
             resolved_schema["exog_std"] = exog_std
@@ -4538,6 +4588,20 @@ class EvolverTools:
         shared_exog = [str(c) for c in (fs.get("shared_exog") or ())]
         exog_med = [float(v) for v in (fs.get("exog_med") or ())]
         exog_std = [float(v) for v in (fs.get("exog_std") or ())]
+        target_scales = {
+            str(k): float(v)
+            for k, v in (fs.get("target_scales") or {}).items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) > 0.0
+        }
+        raw_gscale = fs.get("global_target_scale", 0.0)
+        global_target_scale = (
+            float(raw_gscale)
+            if isinstance(raw_gscale, (int, float))
+            and not isinstance(raw_gscale, bool)
+            and math.isfinite(float(raw_gscale))
+            and float(raw_gscale) > 0.0
+            else 0.0
+        )
 
         if is_sequence and not channel_independent:
             code = (
@@ -4600,16 +4664,20 @@ class EvolverTools:
                 "        return out\n"
             )
         else:
+            target_onehot = shared_targets if len(shared_targets) > 1 else []
             code = (
                 "from __future__ import annotations\n"
                 "import math\n"
                 "import numpy as np\n"
                 "import ecogym_models\n\n"
                 f"ARTIFACT_DIGEST = {artifact_digest!r}\n"
+                f"SHARED_TARGETS = {target_onehot!r}\n"
+                f"TARGET_SCALES = {target_scales!r}\n"
+                f"GLOBAL_TARGET_SCALE = {global_target_scale!r}\n"
                 f"SHARED_EXOG = {shared_exog!r}\n"
                 f"EXOG_MED = np.asarray({exog_med!r}, dtype=np.float64)\n"
                 f"EXOG_STD = np.asarray({exog_std!r}, dtype=np.float64)\n\n"
-                "def _feat(series, horizon):\n"
+                "def _feat(series, horizon, t_name):\n"
                 "    idx = series.shape[0] - 1\n"
                 "    last = float(series[idx]) if idx >= 0 and math.isfinite(float(series[idx])) else 0.0\n"
                 "    w_floor = max(0, idx - 23)\n"
@@ -4627,7 +4695,9 @@ class EvolverTools:
                 "    fin = win[np.isfinite(win)]\n"
                 "    w_mean = float(np.mean(fin)) if fin.size else last\n"
                 "    w_std = float(np.std(fin)) if fin.size else 1.0\n"
-                "    scale = w_std if w_std > 1e-6 else 1.0\n"
+                "    t_scale = float(TARGET_SCALES.get(t_name, GLOBAL_TARGET_SCALE))\n"
+                "    s_floor = 0.20 * t_scale if t_scale > 0.0 else 0.0\n"
+                "    scale = max(w_std, s_floor, 0.05 * abs(w_mean), 1e-6)\n"
                 "    def _v(off):\n"
                 "        pos = idx - off\n"
                 "        if pos < seg_start:\n"
@@ -4640,11 +4710,17 @@ class EvolverTools:
                 "    while k >= 0 and run_len < 32 and math.isfinite(float(series[k])):\n"
                 "        run_len += 1\n"
                 "        k -= 1\n"
-                "    return np.array([\n"
+                "    base_f = np.clip(np.array([\n"
                 "        (last - w_mean) / scale, (last - p1) / scale, (last - p2) / scale,\n"
                 "        (last - p6) / scale, (last - p12) / scale, (p1 - p2) / scale,\n"
                 "        float(run_len) / 16.0, math.log1p(float(horizon)), float(horizon) / 24.0,\n"
-                "    ], dtype=np.float64), last, scale\n\n"
+                "    ], dtype=np.float64), -10.0, 10.0)\n"
+                "    if SHARED_TARGETS:\n"
+                "        oh = np.zeros(len(SHARED_TARGETS), dtype=np.float64)\n"
+                "        if t_name in SHARED_TARGETS:\n"
+                "            oh[SHARED_TARGETS.index(t_name)] = 1.0\n"
+                "        base_f = np.concatenate([base_f, oh], axis=0)\n"
+                "    return base_f, last, scale\n\n"
                 "class Predictor:\n"
                 "    def __init__(self, spec):\n"
                 "        self.spec = spec\n\n"
@@ -4678,7 +4754,7 @@ class EvolverTools:
                 "        for t_name in targets:\n"
                 "            series = history[t_name].to_numpy(dtype=np.float64, copy=False)\n"
                 "            for h in horizons:\n"
-                "                f, last, scale = _feat(series, h)\n"
+                "                f, last, scale = _feat(series, h, t_name)\n"
                 "                if ex_tail is not None:\n"
                 "                    f = np.concatenate([f, ex_tail], axis=0)\n"
                 "                rows.append(f)\n"
@@ -4689,6 +4765,7 @@ class EvolverTools:
                 "        out = {t_name: [] for t_name in targets}\n"
                 "        for i, (t_name, last, scale) in enumerate(meta):\n"
                 "            dz = float(preds[i]) if i < preds.size and math.isfinite(float(preds[i])) else 0.0\n"
+                "            dz = max(-5.0, min(5.0, dz))\n"
                 "            out[t_name].append(last + dz * scale)\n"
                 "        return out\n"
             )

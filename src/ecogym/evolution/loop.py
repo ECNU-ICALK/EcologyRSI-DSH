@@ -213,8 +213,9 @@ _ACTIVE_MODEL_RUNS = 0
 AUTO_FAST_TRACK_KEEP = 0.85
 AUTO_FAST_TRACK_SATURATED_KEEP = 0.65
 AUTO_FAST_TRACK_SATURATED_TEMPLATE_MIN = 0.15
-AUTO_FAST_TRACK_SATURATED_GAIN_CAP = 0.001
+AUTO_FAST_TRACK_SATURATED_GAIN_CAP = 0.0025  # half of PRACTICAL_DELTA; covers GH G3/G4 (+0.0023) < MC G6 (+0.0037)
 FAST_TRACK_STALL_RESET = 3  # pause auto_fast_track for 1 agent round after N unadopted fast-track gens
+FAST_TRACK_STALL_RESET_MAX_RUNTIME_SHARE = 0.50  # skip full-ep stall probe if template alone eats >=50% budget
 RELAY_AUTO_FAST_TRACK_KEEP = 0.75  # relay preliminary screening fast-track threshold when template retention is high
 
 class _SlotWaiter:
@@ -1243,6 +1244,9 @@ class Evolution:
             payload["model_libraries"] = model_libraries
         return digest(payload)
 
+    def _auto_fast_track_state(self, view: Mapping[str, Any]) -> tuple[bool, str]:
+        return _auto_fast_track_status(view, max_episode_seconds=self.config.minutes * 60.0)
+
     def _fast_track_regime(self, generation: int, view: dict[str, Any]) -> bool:
         """Whether this generation operates in the high-template-retention fast-track regime, where splitting the
         evolver's budget into small mini-batch relay stages wastes LLM context-reading overhead and risks sub-batch
@@ -1254,7 +1258,7 @@ class Evolution:
             return True
         if not self.config.auto_fast_track:
             return False
-        eligible, _ = _auto_fast_track_status(view)
+        eligible, _ = self._auto_fast_track_state(view)
         return eligible
 
     def _fast_track(self, generation: int, candidates: Sequence[dict[str, Any]], view: dict[str, Any]) -> bool:
@@ -1270,7 +1274,7 @@ class Evolution:
             return True
         if not (self.config.auto_fast_track and generation < self.config.generations):
             return False
-        eligible, _ = _auto_fast_track_status(view)
+        eligible, _ = self._auto_fast_track_state(view)
         return eligible
 
     def _fast_track_note(self, generation: int, view: dict[str, Any]) -> str:
@@ -1279,7 +1283,7 @@ class Evolution:
         if self.config.template_fast_track:
             when = "本次运行设了快速通道"
         elif self.config.auto_fast_track and generation < self.config.generations:
-            eligible, when = _auto_fast_track_status(view)
+            eligible, when = self._auto_fast_track_state(view)
             if not eligible:
                 return ""
         else:
@@ -1505,6 +1509,7 @@ class Evolution:
             and self.config.auto_fast_track
             and not self.config.template_fast_track
             and _trailing_unadopted_fast_track_rounds(view) >= FAST_TRACK_STALL_RESET
+            and not _fast_track_stall_reset_blocked(view, max_episode_seconds=self.config.minutes * 60.0)[0]
         )
         same_plan_resume = bool(plan and plan["measurement"] == measurement)
         if same_plan_resume and not bool(plan.get("fast_track")) and plan.get("candidates") and not stall_reset_probe:
@@ -1573,7 +1578,7 @@ class Evolution:
                 and self.config.auto_fast_track
                 and candidates
                 and all(item.get("template_only") for item in candidates)
-                and _auto_fast_track_status(view)[0]
+                and self._auto_fast_track_state(view)[0]
                 and self._incumbent_has_complete_agent_episodes(view, incumbent.digest)
             ):
                 probe_plan = {
@@ -3965,7 +3970,7 @@ class Evolution:
             return True, True
         if not self.config.auto_fast_track:
             return False, False
-        if _auto_fast_track_status(view)[0]:
+        if self._auto_fast_track_state(view)[0]:
             return True, True
         has_full_baseline = bool(
             incumbent_baseline is not None
@@ -4386,21 +4391,79 @@ def _recent_template_attribution_saturated(
     return False, 0.0, 0.0
 
 
-def _auto_fast_track_status(view: Mapping[str, Any], *, min_episodes: int = 8) -> tuple[bool, str]:
-    """Unified auto-fast-track decision: high keep-rate OR strong-template saturation, with stall reset."""
+def _recent_fast_track_median_seconds(view: Mapping[str, Any]) -> float | None:
+    """Median single-task template evaluation duration (seconds) of the current incumbent in the latest finished
+    fast-track round, or ``None`` if unavailable."""
 
-    if _trailing_unadopted_fast_track_rounds(view) >= FAST_TRACK_STALL_RESET:
-        return False, ""
+    incumbent = view.get("incumbent")
+    for round_ in reversed(view.get("rounds") or ()):
+        if not round_.get("finished") or int(round_.get("generation") or 0) <= 0:
+            continue
+        ft_eps = [e for e in (round_.get("episodes") or ()) if usable(e) and e.get("fast_track")]
+        if not ft_eps:
+            continue
+        inc_ft = [
+            e for e in ft_eps
+            if incumbent and e.get("harness") == incumbent
+        ] or [e for e in ft_eps if e.get("role") == "incumbent"] or ft_eps
+        secs = sorted(
+            float(e["seconds"])
+            for e in inc_ft
+            if isinstance(e.get("seconds"), (int, float))
+            and not isinstance(e.get("seconds"), bool)
+            and math.isfinite(float(e["seconds"]))
+            and float(e["seconds"]) > 0.0
+        )
+        if secs:
+            mid = len(secs) // 2
+            return secs[mid] if len(secs) % 2 == 1 else 0.5 * (secs[mid - 1] + secs[mid])
+    return None
+
+
+def _fast_track_stall_reset_blocked(
+    view: Mapping[str, Any], *, max_episode_seconds: float | None = None
+) -> tuple[bool, float | None]:
+    """Suppress a full-episode stall-reset probe when the incumbent template alone consumes >=50% of the episode
+    wall budget, preventing an unbatched/slow template from causing widespread full-episode timeouts."""
+
+    if max_episode_seconds is None or max_episode_seconds <= 0.0:
+        return False, None
+    med_s = _recent_fast_track_median_seconds(view)
+    if med_s is not None and med_s >= FAST_TRACK_STALL_RESET_MAX_RUNTIME_SHARE * float(max_episode_seconds):
+        return True, med_s
+    return False, med_s
+
+
+def _auto_fast_track_status(
+    view: Mapping[str, Any],
+    *,
+    min_episodes: int = 8,
+    max_episode_seconds: float | None = None,
+) -> tuple[bool, str]:
+    """Unified auto-fast-track gate: high keep-rate OR strong-template saturation, with runtime-guarded stall reset."""
+
+    stalled = _trailing_unadopted_fast_track_rounds(view) >= FAST_TRACK_STALL_RESET
+    runtime_guard = ""
+    if stalled:
+        blocked, med_s = _fast_track_stall_reset_blocked(view, max_episode_seconds=max_episode_seconds)
+        if not blocked:
+            return False, ""
+        assert med_s is not None and max_episode_seconds is not None
+        runtime_guard = (
+            f"（且当前在任模板单任务耗时中位数 {med_s:.0f}s，已占单回合预算 {max_episode_seconds:.0f}s 的 "
+            f"{med_s / max_episode_seconds:.0%}，为避免全回合探针大面积超时，保持快速通道并优先优化模板推理速度）"
+        )
     keep = _recent_template_keep_rate(dict(view), min_episodes=min_episodes)
     if keep >= AUTO_FAST_TRACK_KEEP:
-        return True, f"上一代 {keep:.0%} 的回合按起始模板评分"
+        return True, f"上一代 {keep:.0%} 的回合按起始模板评分{runtime_guard}"
     if keep >= AUTO_FAST_TRACK_SATURATED_KEEP:
         saturated, mean_tpl, mean_over = _recent_template_attribution_saturated(view)
         if saturated:
             return (
                 True,
                 f"上一代 {keep:.0%} 的回合按起始模板评分，且在任模板固定分已达 {mean_tpl:+.4f}、"
-                f"智能体相对模板净增仅 {mean_over:+.4f}（≤ +{AUTO_FAST_TRACK_SATURATED_GAIN_CAP:g}），内循环已饱和",
+                f"智能体相对模板净增仅 {mean_over:+.4f}（≤ +{AUTO_FAST_TRACK_SATURATED_GAIN_CAP:g}），"
+                f"内循环已饱和{runtime_guard}",
             )
     return False, ""
 

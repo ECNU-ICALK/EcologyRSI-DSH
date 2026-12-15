@@ -317,7 +317,6 @@ class ModelToolsContext:
     warmup_call_seconds: float | None = None
     allowed_train_tasks: tuple[str, ...] = ()
     forbidden_tasks: tuple[str, ...] = ()
-    owns_broker: bool = False
     http_url: str | None = None
     http_port: int | None = None
     http_token: str | None = None

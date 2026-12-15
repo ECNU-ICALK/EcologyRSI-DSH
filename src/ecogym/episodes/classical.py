@@ -7,9 +7,8 @@ from typing import Any
 
 import numpy as np
 
-from ..evaluation.harness import Bench, Evaluation
+from ..evaluation.harness import Bench, Evaluation, reference_scores
 from ..protocol.baselines import BaselineProfile, baseline_values
-from ..protocol.views import SealedAccess
 from ..solvers import Genome
 from .mcp import Tool, ToolError
 from .workspace import LOCAL_STAGE
@@ -17,12 +16,6 @@ from .workspace import LOCAL_STAGE
 BASELINES = ("selected_naive", "persistence", "seasonal_naive")
 EXPERT_EQUAL_HISTORY = "expert_equal_history"
 PRESET_EXPERT_EQUAL_HISTORY = f"preset:{EXPERT_EQUAL_HISTORY}"
-
-
-def reference_scores(bench: Bench, stage: str, *, sealed: SealedAccess | None = None) -> dict[str, float]:
-    """Built-in reference scores on ``stage``, including ``expert_equal_history`` alongside ``expert``."""
-
-    return bench.reference_scores(stage, sealed=sealed)
 
 
 def _reference(bench: Bench, name: str, *, stage: str = LOCAL_STAGE) -> Evaluation | None:

@@ -23,7 +23,7 @@ on active inoculated rows of ``calibration_fit`` predicting ``y(t+h) - baseline(
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -173,19 +173,7 @@ def _fit(data: Origins, ctx: SolverContext, params: Mapping[str, Any]) -> dict[s
         ok = active & np.all(np.isfinite(design), axis=1) & np.isfinite(observed) & np.isfinite(anchor)
         count = int(ok.sum())
         if count < 5 or cell_scale == 0.0:
-            models[cell.key] = _CellGrowthModel(
-                status="baseline_only",
-                scale=cell_scale,
-                inoc_column=inoc_col,
-                dilution_column=dil_col,
-                drivers=drivers,
-                names=tuple(names),
-                exogenous=exog,
-                standardizer=None,
-                intercept=0.0,
-                coefficients=np.zeros(len(names), dtype=np.float64),
-                rows=count,
-            )
+            models[cell.key] = replace(template, rows=count)
             continue
         std = Standardizer.fit(design[ok])
         intercept, coef = ridge(std.transform(design[ok]), observed[ok] - anchor[ok], alpha)
