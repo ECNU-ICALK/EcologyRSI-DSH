@@ -1,0 +1,199 @@
+# Conditioned Control World Model task card: Jena WWTP Activated Sludge Aeration.
+#
+# Forecast dissolved oxygen (DO), ammonium-N (NH4-N), and nitrate-N (NO3-N) at 1, 6, and 24 h
+# conditioned on known-future atomic aeration airflow (`aeration_airflow`, role = "action").
+# Historical-only influent wastewater flow/load is strictly NOT known in advance.
+# Prime Leave-One-Domain-Out (LODO) zero-shot holdout domain for multi-domain world models.
+id = "bioreactor.jena.aeration@1"
+title = "Jena 污水处理厂活性污泥曝气控制世界模型（WWTP_JENA_MAIN）：DO/NH4-N/NO3-N 1/6/24 h 预测"
+dataset = "jena_wwtp_hourly"
+episodes = ["WWTP_JENA_MAIN"]
+horizons = [1, 6, 24]
+history_steps = 48
+history_scope = "partition"
+block_steps = 24
+season_steps = 24
+periods = [24, 168]
+strata_column = "aeration_override_flag"
+strata_mode = "target"
+knowledge_files = ["../knowledge.md"]
+notes = """
+Activated Sludge Bioreactor Control World Model (Jena WWTP, Engelke & Gamboa 2025, CC-BY-4.0):
+Forecasts dissolved_oxygen, ammonium_n, and nitrate_n (equal weight 1/3) at h = 1, 6, 24 h
+conditioned on known-future atomic aeration_airflow (role = "action"). Wastewater influent_flow
+is strictly historical-only. Evaluated with target-time aeration_override_flag stratification,
+bioreactor.nitrification@1 pre-clip concentration bounds + DIN (NH4+NO3) sum skill diagnostics,
+and aerobic nitrification counterfactual probes (airflow -> DO +1, NH4 -1, NO3 +1).
+"""
+
+[[targets]]
+name = "dissolved_oxygen"
+weight = 0.3333333333333333
+bounds = [0.0, 15.0]
+
+[[targets]]
+name = "ammonium_n"
+weight = 0.3333333333333333
+bounds = [0.0, 100.0]
+
+[[targets]]
+name = "nitrate_n"
+weight = 0.3333333333333333
+bounds = [0.0, 100.0]
+
+[exogenous]
+roles = ["state", "action", "exogenous", "actuator", "calendar"]
+min_coverage = 0.2
+
+[exogenous.max_fill_age]
+state = 4
+action = 4
+exogenous = 4
+actuator = 4
+calendar = 0
+
+[future]
+roles = ["action"]
+
+[diagnostics]
+[[diagnostics.transforms]]
+id = "bioreactor.nitrification@1"
+do_target = "dissolved_oxygen"
+nh4_target = "ammonium_n"
+no3_target = "nitrate_n"
+din_column = "total_inorganic_n"
+do_hi = 15.0
+nitrogen_hi = 100.0
+
+# ---- Aerobic nitrification stoichiometry counterfactual probes ---------------
+[[probes]]
+name = "aeration_to_do"
+column = "aeration_airflow"
+delta = 1000.0
+target = "dissolved_oxygen"
+expected_sign = 1
+min_compliance = 0.85
+clip = [0.0, 100000.0]
+
+[[probes]]
+name = "aeration_to_nh4"
+column = "aeration_airflow"
+delta = 1000.0
+target = "ammonium_n"
+expected_sign = -1
+min_compliance = 0.85
+clip = [0.0, 100000.0]
+
+[[probes]]
+name = "aeration_to_no3"
+column = "aeration_airflow"
+delta = 1000.0
+target = "nitrate_n"
+expected_sign = 1
+min_compliance = 0.85
+clip = [0.0, 100000.0]
+
+[baselines]
+menu = ["persistence", "seasonal"]
+tie_tolerance = 1e-12
+
+[protocol]
+kind = "four_stage"
+train_fraction = 0.6
+feedback_fraction = 0.5
+development_fraction = 0.2
+feedback_gap = 1
+embargo = 24
+calibration_percent = 70
+min_fit_origins = 80
+min_fit_blocks = 14
+min_uq_rows = 40
+min_uq_blocks = 8
+
+[gates]
+min_delta = 0.005
+confidence = 0.95
+resamples = 1000
+min_blocks = 8
+moving_block = 3
+min_starts = 4
+cell_alpha = 0.05
+cell_cap = 0.03
+
+# ---- seed methods ------------------------------------------------------------
+[presets.expert]
+solver = "bioreactor.aeration_control@1"
+note = "conditioned diurnal bioreactor nitrification world model with aerobic stoichiometry sign guards"
+
+[presets.expert.params]
+alpha = 10.0
+scale = 1.0
+airflow_column = "aeration_airflow"
+airflow_clamp = 25000.0
+use_known_future = "on"
+non_negative_clip = "on"
+past_drivers = [
+    "aeration_airflow",
+    "influent_flow",
+    "water_temperature",
+    "return_sludge_flow",
+    "blower_power_kw",
+    "valve_opening_pct",
+    "aeration_duty_cycle",
+    "total_inorganic_n",
+    "hour_sin",
+    "hour_cos",
+]
+
+[presets.expert.params.airflow_signs]
+dissolved_oxygen = { sign = 1, prior_min = 0.0001 }
+ammonium_n = { sign = -1, prior_min = 0.0001 }
+nitrate_n = { sign = 1, prior_min = 0.0001 }
+
+[presets.past_only_expert]
+solver = "bioreactor.aeration_control@1"
+note = "past-only bioreactor diurnal reference (no known_future aeration airflow)"
+
+[presets.past_only_expert.params]
+alpha = 10.0
+scale = 1.0
+airflow_column = "aeration_airflow"
+airflow_clamp = 25000.0
+use_known_future = "off"
+non_negative_clip = "on"
+past_drivers = [
+    "aeration_airflow",
+    "influent_flow",
+    "water_temperature",
+    "return_sludge_flow",
+    "blower_power_kw",
+    "valve_opening_pct",
+    "aeration_duty_cycle",
+    "total_inorganic_n",
+    "hour_sin",
+    "hour_cos",
+]
+
+[presets.past_only_expert.params.airflow_signs]
+dissolved_oxygen = { sign = 0, prior_min = 0.0 }
+ammonium_n = { sign = 0, prior_min = 0.0 }
+nitrate_n = { sign = 0, prior_min = 0.0 }
+
+[presets.recipe_seed]
+solver = "recipe_ridge@1"
+note = "historical-only target lags, 24h seasonal reference, diurnal phase, and 6h rolling mean"
+
+[presets.recipe_seed.params]
+alpha = 0.5
+anchor = "baseline"
+scale = 0.5
+terms = [
+    { op = "target_lag", k = 0 },
+    { op = "target_lag", k = 1 },
+    { op = "target_lag", k = 2 },
+    { op = "target_lag", k = 24 },
+    { op = "seasonal_reference", period = 24 },
+    { op = "seasonal_delta", period = 24 },
+    { op = "diurnal_sin_cos", period = 24 },
+    { op = "rolling_mean", w = 6 },
+]

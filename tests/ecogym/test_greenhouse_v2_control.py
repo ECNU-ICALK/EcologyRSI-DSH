@@ -334,6 +334,7 @@ class V1ParityAndLayerIntegrityTests(unittest.TestCase):
             "episodes": list(frame.episode_ids),
             "columns": {name: [frame.specs[name].role, frame.specs[name].unit] for name in sorted(frame.columns)},
         }
+        from ecogym.data.frame import _canonical_float_bytes
         from ecogym.kernel.canonical import canonical_json
 
         sha.update(canonical_json(header).encode("utf-8"))
@@ -342,7 +343,7 @@ class V1ParityAndLayerIntegrityTests(unittest.TestCase):
         sha.update(frame.present.astype("u1").tobytes())
         for name in sorted(frame.columns):
             sha.update(name.encode("utf-8"))
-            sha.update(frame.columns[name].astype("<f8").tobytes())
+            sha.update(_canonical_float_bytes(frame.columns[name]))
         self.assertEqual(frame.digest, sha.hexdigest())
 
         # Empty-vintages cache file keeps exact 7 v1 keys (no format / vintage_names)
@@ -1684,7 +1685,11 @@ def _find_cached_v1_npz(dataset_id: str) -> Path | None:
     spec = dataset_spec(dataset_id)
     for candidate in sorted(_CACHE_ROOT.glob(f"{dataset_id}-*.npz"), key=lambda p: p.stat().st_size, reverse=True):
         loaded = catalog_mod._load(candidate, spec)
-        if loaded is not None and len(loaded.episode_ids) >= 5:
+        if (
+            loaded is not None
+            and len(loaded.episode_ids) >= 6
+            and any(spec.is_external(ep) for ep in loaded.episode_ids)
+        ):
             return candidate
     return None
 

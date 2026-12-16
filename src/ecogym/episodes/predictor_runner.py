@@ -18,6 +18,7 @@ The predictor's own prints go to stderr so they cannot corrupt the protocol.
 """
 
 import contextlib
+import copy
 import importlib.util
 import inspect
 import json
@@ -145,14 +146,52 @@ class History:
         self.size = len(times)
         self.last_time = times[-1] if times else None
         self.last_values = None
+        self._fit_size = self.size
+        self._fit_last_time = self.last_time
 
     def append(self, when, values):
         row = [np.nan if item is None else float(item) for item in values]
+        if self.size >= self.values.shape[0]:
+            new_cap = max(self.size + 1, self.values.shape[0] * 2)
+            new_vals = np.full((new_cap, len(self.columns)), np.nan, dtype=float)
+            new_vals[: self.size] = self.values[: self.size]
+            self.values = new_vals
+            new_times = np.empty(new_cap, dtype="datetime64[ns]")
+            new_times[: self.size] = self.times[: self.size]
+            self.times = new_times
         self.values[self.size] = row
         self.times[self.size] = _to_ns(when)
         self.size += 1
         self.last_time = when
         self.last_values = row
+
+    def append_many(self, times_list, rows_list):
+        if not times_list:
+            return
+        k = len(times_list)
+        end = self.size + k
+        if end > self.values.shape[0]:
+            new_cap = max(end, self.values.shape[0] * 2)
+            new_vals = np.full((new_cap, len(self.columns)), np.nan, dtype=float)
+            new_vals[: self.size] = self.values[: self.size]
+            self.values = new_vals
+            new_times = np.empty(new_cap, dtype="datetime64[ns]")
+            new_times[: self.size] = self.times[: self.size]
+            self.times = new_times
+        block = np.array(
+            [[np.nan if item is None else float(item) for item in row] for row in rows_list],
+            dtype=float,
+        )
+        self.values[self.size : end] = block
+        self.times[self.size : end] = [_to_ns(w) for w in times_list]
+        self.size = end
+        self.last_time = times_list[-1]
+        self.last_values = block[-1].tolist()
+
+    def reset_to_fit(self):
+        self.size = self._fit_size
+        self.last_time = self._fit_last_time
+        self.last_values = None
 
     def frame(self):
         # Contiguous datetime64[ns] avoids O(N) Python Timestamp conversion on every streaming step.
@@ -263,13 +302,29 @@ def _forecast_items(raw):
     return []
 
 
-def _run_forecast(predictor, history, spec, *, use_step=False, forecast_mode="none", future_frame=None):
-    started = time.monotonic()
+def _run_forecast(
+    predictor,
+    history,
+    spec,
+    *,
+    use_step=False,
+    forecast_mode="none",
+    future_frame=None,
+    step_time=None,
+    step_row=None,
+    started=None,
+):
+    started = time.monotonic() if started is None else started
     try:
-        if use_step and history.last_values is not None:
-            row_map = dict(zip(history.columns, history.last_values, strict=True))
+        if use_step and (step_row is not None or history.last_values is not None):
+            row_map = (
+                step_row
+                if step_row is not None
+                else dict(zip(history.columns, history.last_values, strict=True))
+            )
+            when = step_time if step_time is not None else history.last_time
             result = _invoke_with_future(
-                predictor.forecast_step, forecast_mode, (pd.Timestamp(history.last_time), row_map), future_frame
+                predictor.forecast_step, forecast_mode, (pd.Timestamp(when), row_map), future_frame
             )
         else:
             result = _invoke_with_future(predictor.forecast, forecast_mode, (history.frame(),), future_frame)
@@ -290,12 +345,16 @@ def main():
     _setup_judge_model_rpc()
     history = None
     predictor = None
+    module = None
     spec = None
     has_step = False
+    fit_mode = "none"
     forecast_mode = "none"
     future_columns = []
     step_delta = pd.Timedelta(hours=1)
     last_future = None
+    fitted_snapshot = None
+    fit_future_cache = None
     while True:
         line = sys.stdin.readline()
         if not line:
@@ -322,7 +381,18 @@ def main():
                     else _future_dispatch_mode(predictor.forecast, 1)
                 )
                 _invoke_with_future(predictor.fit, fit_mode, (history.frame(),), fit_future)
-                send({"op": "ready", "seconds": round(time.monotonic() - started, 3)})
+                if message.get("keep_fit_snapshot"):
+                    try:
+                        fitted_snapshot = copy.deepcopy(predictor)
+                        fit_future_cache = None
+                    except Exception:
+                        fitted_snapshot = None
+                        fit_future_cache = fit_future
+                send({
+                    "op": "ready",
+                    "seconds": round(time.monotonic() - started, 3),
+                    "has_step": bool(has_step),
+                })
             except Exception as error:  # every failure is reported to the judge, never raised
                 send(failure(error))
                 return
@@ -340,6 +410,72 @@ def main():
             last_future = _build_future_frame(
                 message["time"], message.get("future"), future_columns, step_delta, tz=history.tz
             )
+        elif op == "rows":
+            history.append_many(message.get("times") or [], message.get("rows") or [])
+            last_future = None
+        elif op == "reset":
+            started = time.monotonic()
+            try:
+                random.seed(0)
+                np.random.seed(0)
+                history.reset_to_fit()
+                last_future = None
+                if fitted_snapshot is not None:
+                    if message.get("final_scenario"):
+                        predictor = fitted_snapshot
+                        fitted_snapshot = None
+                    else:
+                        predictor = copy.deepcopy(fitted_snapshot)
+                else:
+                    predictor = module.Predictor(spec)
+                    _invoke_with_future(predictor.fit, fit_mode, (history.frame(),), fit_future_cache)
+                send({"op": "reset_ok", "seconds": round(time.monotonic() - started, 4)})
+            except Exception as error:
+                send(failure(error))
+                return
+        elif op == "probe_at":
+            started = time.monotonic()
+            try:
+                tmp_pred = copy.deepcopy(predictor)
+            except Exception as error:
+                send({"op": "deepcopy_failed", "message": f"{type(error).__name__}: {error}"[:500]})
+                continue
+            fut_frame = _build_future_frame(
+                message["time"], message.get("future"), future_columns, step_delta, tz=history.tz
+            )
+            if has_step:
+                row_vals = [np.nan if item is None else float(item) for item in message["values"]]
+                row_map = dict(zip(history.columns, row_vals, strict=True))
+                _run_forecast(
+                    tmp_pred,
+                    history,
+                    spec,
+                    use_step=True,
+                    forecast_mode=forecast_mode,
+                    future_frame=fut_frame,
+                    step_time=message["time"],
+                    step_row=row_map,
+                    started=started,
+                )
+            else:
+                saved_size = history.size
+                saved_time = history.last_time
+                saved_vals = history.last_values
+                history.append(message["time"], message["values"])
+                try:
+                    _run_forecast(
+                        tmp_pred,
+                        history,
+                        spec,
+                        use_step=False,
+                        forecast_mode=forecast_mode,
+                        future_frame=fut_frame,
+                        started=started,
+                    )
+                finally:
+                    history.size = saved_size
+                    history.last_time = saved_time
+                    history.last_values = saved_vals
         elif op == "forecast":
             _run_forecast(
                 predictor, history, spec, use_step=has_step, forecast_mode=forecast_mode, future_frame=last_future

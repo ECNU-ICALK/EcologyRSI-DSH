@@ -60,6 +60,7 @@ from benchmarks.external_baselines.core import (  # noqa: E402
     ALLOWED_STAGE,
     DEFAULT_RESULTS_DIR,
     GREENHOUSE_DATASETS,
+    GREENHOUSE_DATASETS_V2,
     TRACK_FOUNDATION,
     TRACK_R2_SCRATCH,
     TRACK_R3_ONLINE,
@@ -67,6 +68,8 @@ from benchmarks.external_baselines.core import (  # noqa: E402
     clear_accelerator_cache,
     cuda_compute_capability,
     dataset_tasks,
+    datasets_for_protocol,
+    default_results_dir,
     detect_hardware,
     evaluate_dataset,
     load_result_json,
@@ -91,6 +94,7 @@ from benchmarks.external_baselines.greenhouse_cpu import (  # noqa: E402
     _src_unix_steps,
     build_anomaly_tree_features,
     filter_live_exog_columns,
+    select_live_future_columns,
     temporal_train_val_split,
 )
 
@@ -237,6 +241,112 @@ def _apply_exog_transform(
     if preserve_nan:
         out = np.where(nan_mask, np.nan, out)
     return out
+
+
+def _fit_future_stats(
+    fit_df: pd.DataFrame,
+    future_dict: Mapping[str, np.ndarray] | None,
+    cols: Sequence[str],
+    future_pairings: Mapping[str, str] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute fit-only ``(median, lo_guard, hi_guard, mean, std)`` for known-future columns."""
+    if not cols:
+        empty = np.zeros(0, dtype=np.float64)
+        return empty, empty, empty, empty, np.ones(0, dtype=np.float64)
+    pairings = future_pairings or {}
+    n_c = len(cols)
+    med = np.zeros(n_c, dtype=np.float64)
+    lo_guard = np.full(n_c, -1e9, dtype=np.float64)
+    hi_guard = np.full(n_c, 1e9, dtype=np.float64)
+    mean = np.zeros(n_c, dtype=np.float64)
+    std = np.ones(n_c, dtype=np.float64)
+
+    for ci, fcol in enumerate(cols):
+        samples: list[np.ndarray] = []
+        pcol = str(pairings.get(fcol, fcol))
+        if pcol in fit_df.columns:
+            p_vals = fit_df[pcol].to_numpy(dtype=np.float64, copy=False).reshape(-1)
+            p_fin = p_vals[np.isfinite(p_vals)]
+            if p_fin.size:
+                samples.append(p_fin)
+        if future_dict is not None and fcol in future_dict:
+            f_vals = np.asarray(future_dict[fcol], dtype=np.float64).reshape(-1)
+            f_fin = f_vals[np.isfinite(f_vals)]
+            if f_fin.size:
+                samples.append(f_fin)
+        if not samples:
+            continue
+        vec = np.concatenate(samples)
+        m = float(np.median(vec))
+        p01, q25, q75, p99 = np.percentile(vec, [1.0, 25.0, 75.0, 99.0])
+        raw_sd = float(np.std(vec))
+        raw_sd = raw_sd if raw_sd > 1e-8 else 1.0
+        iqr = max(float(q75 - q25), 0.0)
+        span = max(float(p99 - p01), 0.0)
+        margin = max(3.0 * iqr, 6.0 * raw_sd, 2.0 * span, 1.0)
+        lo = float(p01 - margin)
+        hi = float(p99 + margin)
+        guarded = np.clip(vec, lo, hi)
+        sd = float(np.std(guarded))
+        med[ci] = m
+        lo_guard[ci] = lo
+        hi_guard[ci] = hi
+        mean[ci] = float(np.mean(guarded))
+        std[ci] = sd if sd > 1e-8 else 1.0
+    return med, lo_guard, hi_guard, mean, std
+
+
+def _extract_past_and_future_series(
+    src: CausalBatch | _FitCausalSource,
+    lookback: int,
+    max_h: int,
+    known_future_cols: Sequence[str],
+    future_pairings: Mapping[str, str],
+    fut_stats: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    *,
+    standardize: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return causally imputed ``(past_3d, fut_3d)`` of shapes ``(N, L, C_f)`` and ``(N, max_h, C_f)``."""
+    n = src.n_origins
+    c_f = len(known_future_cols)
+    if c_f == 0:
+        return (
+            np.zeros((n, lookback, 0), dtype=np.float64),
+            np.zeros((n, max_h, 0), dtype=np.float64),
+        )
+    med, lo_g, hi_g, mean, std = fut_stats
+    past_out = np.empty((n, lookback, c_f), dtype=np.float64)
+    fut_raw = src.future_trajectory(known_future_cols, max_h=max_h)
+    fut_out = np.empty((n, max_h, c_f), dtype=np.float64)
+    avail_past = set(getattr(src, "columns", ()))
+    if not avail_past and hasattr(src, "col_index"):
+        avail_past = set(src.col_index.keys())
+
+    for ci, fcol in enumerate(known_future_cols):
+        pcol = str(future_pairings.get(fcol, fcol))
+        if pcol in avail_past:
+            p_raw = src.window_matrix([pcol], lookback=lookback)[:, :, 0]
+            p_imp = _causal_impute_2d_windows(p_raw, float(med[ci]))
+        else:
+            p_imp = np.full((n, lookback), float(med[ci]), dtype=np.float64)
+        past_out[:, :, ci] = p_imp
+
+        f_slice = fut_raw[:, :, ci].copy()
+        last_past = p_imp[:, -1]
+        for h_idx in range(max_h):
+            bad = ~np.isfinite(f_slice[:, h_idx])
+            if np.any(bad):
+                prev = last_past if h_idx == 0 else f_slice[:, h_idx - 1]
+                f_slice[bad, h_idx] = prev[bad]
+        fut_out[:, :, ci] = f_slice
+
+    past_out = _apply_exog_transform(
+        past_out, med, lo_g, hi_g, mean, std, preserve_nan=False, standardize=standardize
+    )
+    fut_out = _apply_exog_transform(
+        fut_out, med, lo_g, hi_g, mean, std, preserve_nan=False, standardize=standardize
+    )
+    return past_out, fut_out
 
 
 def _select_top_exog_by_fit_corr(
@@ -417,7 +527,7 @@ def _extract_chronos_point_forecast(quantiles: Any, mean: Any, n_items: int, pre
 
 
 class ChronosTSFMPredictor:
-    """Zero-shot Chronos-2 / Chronos-Bolt / Chronos-3 predictor (strictly ``<= t``, 9-quantile mean)."""
+    """Zero-shot Chronos-2 / Chronos-Bolt / Chronos-3 predictor (strictly ``<= t``, 9-quantile mean, optional known-future)."""
 
     def __init__(
         self,
@@ -425,24 +535,30 @@ class ChronosTSFMPredictor:
         *,
         model_id: str = "amazon/chronos-2",
         use_covariates: bool = False,
+        use_future_covariates: bool = False,
         context_length: int = 512,
         device: str = "cuda",
         batch_size: int = 32,
     ) -> None:
+        self.spec: dict[str, Any] = dict(spec)
         self.targets: list[str] = list(spec["targets"])
         self.horizons: list[int] = [int(h) for h in spec["horizons"]]
         self.max_h = max(self.horizons)
         self.model_id = model_id
-        self.use_covariates = bool(use_covariates)
+        self.use_covariates = bool(use_covariates or use_future_covariates)
+        self.use_future_covariates = bool(use_future_covariates)
+        self.future_pairings: dict[str, str] = dict(spec.get("future_pairings") or {})
         self.context_length = int(context_length)
         self.device = device
         self.batch_size = max(1, int(batch_size))
         self.live_exog_: list[str] = []
         self.exog_stats_: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        self.known_future_cols_: list[str] = []
+        self.fut_stats_: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
         self.target_medians_: dict[str, float] = {}
         self.runtime_meta: dict[str, Any] = {}
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         for tname in self.targets:
             vals = fit_df[tname].to_numpy(dtype=np.float64, copy=False)
             fin = vals[np.isfinite(vals)]
@@ -450,6 +566,12 @@ class ChronosTSFMPredictor:
         if self.use_covariates:
             self.live_exog_ = filter_live_exog_columns(fit_df, self.targets)
             self.exog_stats_ = _fit_exog_stats(fit_df, self.live_exog_)
+        if self.use_future_covariates and future:
+            self.known_future_cols_ = select_live_future_columns(self.spec, future)
+            self.fut_stats_ = _fit_future_stats(fit_df, future, self.known_future_cols_, self.future_pairings)
+        else:
+            self.known_future_cols_ = []
+            self.fut_stats_ = None
 
     def _predict_chunk(
         self,
@@ -515,14 +637,17 @@ class ChronosTSFMPredictor:
         return arr, extra_kw, pmode
 
     def predict_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
+        use_kf = bool(self.use_future_covariates and self.known_future_cols_ and batch.has_known_future)
         cache_key = (
             self.model_id,
             self.use_covariates,
+            use_kf,
             self.context_length,
             batch.task_ref,
             batch.n_origins,
             int(batch.origin_steps[0]) if batch.n_origins else -1,
             int(batch.origin_steps[-1]) if batch.n_origins else -1,
+            batch.future_fingerprint if use_kf else "",
         )
         cached = _CHRONOS_RAW_CACHE.get(cache_key)
         if cached is not None:
@@ -542,6 +667,19 @@ class ChronosTSFMPredictor:
             assert self.exog_stats_ is not None
             exog_mat = _apply_exog_transform(
                 raw_exog, *self.exog_stats_, preserve_nan=True, standardize=False
+            )
+
+        kf_past_mat: np.ndarray | None = None
+        kf_fut_mat: np.ndarray | None = None
+        if use_kf and self.fut_stats_ is not None:
+            kf_past_mat, kf_fut_mat = _extract_past_and_future_series(
+                batch,
+                lb,
+                self.max_h,
+                self.known_future_cols_,
+                self.future_pairings,
+                self.fut_stats_,
+                standardize=False,
             )
 
         unix_steps = _src_unix_steps(batch)
@@ -583,6 +721,11 @@ class ChronosTSFMPredictor:
                     for ki, kname in enumerate(clock_names):
                         past_cov[kname] = past_clock[i, :, ki].astype(np.float32, copy=False)
                         fut_cov[kname] = fut_clock[i, :, ki].astype(np.float32, copy=False)
+                    # Chronos-2/3 API rule: set(future_covariates) <= set(past_covariates)
+                    if kf_past_mat is not None and kf_fut_mat is not None:
+                        for fi, fcol in enumerate(self.known_future_cols_):
+                            past_cov[fcol] = kf_past_mat[i, :, fi].astype(np.float32, copy=False)
+                            fut_cov[fcol] = kf_fut_mat[i, :, fi].astype(np.float32, copy=False)
                     inputs.append(
                         {
                             "target": y_seq,
@@ -644,6 +787,8 @@ class ChronosTSFMPredictor:
             "point_extract_mode": point_mode,
             "quantile_grid_len": len(QUANTILE_GRID),
             "n_live_exog": len(self.live_exog_),
+            "use_future_covariates": use_kf,
+            "n_known_future": len(self.known_future_cols_) if use_kf else 0,
         }
         _CHRONOS_RAW_CACHE[cache_key] = ({k: v.copy() for k, v in out.items()}, dict(self.runtime_meta))
         return out
@@ -729,34 +874,46 @@ def _load_timesfm_model(device: str, *, return_backcast: bool = False) -> tuple[
 
 
 class TimesFM25Predictor:
-    """Zero-shot TimesFM 2.5 (200M PyTorch): ``TimesFM25_Univar`` or causal ``TimesFM25_XReg``."""
+    """Zero-shot TimesFM 2.5 (200M PyTorch): ``TimesFM25_Univar``, ``TimesFM25_XReg``, or ``TimesFM25_XReg_Future``."""
 
     def __init__(
         self,
         spec: dict[str, Any],
         *,
         use_xreg: bool = False,
+        use_future_covariates: bool = False,
         allow_slow_bs1: bool = False,
         context_length: int = 512,
         device: str = "cuda",
         batch_size: int = 32,
     ) -> None:
+        self.spec: dict[str, Any] = dict(spec)
         self.targets: list[str] = list(spec["targets"])
         self.horizons: list[int] = [int(h) for h in spec["horizons"]]
         self.max_h = max(self.horizons)
-        self.use_xreg = bool(use_xreg)
+        self.use_xreg = bool(use_xreg or use_future_covariates)
+        self.use_future_covariates = bool(use_future_covariates)
+        self.future_pairings: dict[str, str] = dict(spec.get("future_pairings") or {})
         self.allow_slow_bs1 = bool(allow_slow_bs1)
         self.context_length = int(context_length)
         self.device = device
         self.batch_size = max(1, int(batch_size))
+        self.known_future_cols_: list[str] = []
+        self.fut_stats_: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
         self.target_medians_: dict[str, float] = {}
         self.runtime_meta: dict[str, Any] = {}
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         for tname in self.targets:
             vals = fit_df[tname].to_numpy(dtype=np.float64, copy=False)
             fin = vals[np.isfinite(vals)]
             self.target_medians_[tname] = float(np.median(fin)) if fin.size else 0.0
+        if self.use_xreg and self.use_future_covariates and future:
+            self.known_future_cols_ = select_live_future_columns(self.spec, future)
+            self.fut_stats_ = _fit_future_stats(fit_df, future, self.known_future_cols_, self.future_pairings)
+        else:
+            self.known_future_cols_ = []
+            self.fut_stats_ = None
 
     def predict_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
         model, api_kind = _load_timesfm_model(self.device, return_backcast=self.use_xreg)
@@ -770,7 +927,23 @@ class TimesFM25Predictor:
         unix_steps = _src_unix_steps(batch)
         full_offsets = np.arange(-(lb - 1), self.max_h + 1, dtype=np.int64)
         clock_all = _clock_harmonics_for_steps(unix_steps[:, None] + full_offsets[None, :]).astype(np.float32)
-        clock_names = ("sin_24", "cos_24", "sin_12", "cos_12")
+        cov_names: list[str] = ["sin_24", "cos_24", "sin_12", "cos_12"]
+        cov_all = clock_all
+
+        use_kf = bool(self.use_xreg and self.use_future_covariates and self.known_future_cols_ and batch.has_known_future)
+        if use_kf and self.fut_stats_ is not None:
+            kf_past, kf_fut = _extract_past_and_future_series(
+                batch,
+                lb,
+                self.max_h,
+                self.known_future_cols_,
+                self.future_pairings,
+                self.fut_stats_,
+                standardize=True,
+            )
+            kf_full = np.concatenate([kf_past, kf_fut], axis=1).astype(np.float32)  # (N, L+H, C_f)
+            cov_all = np.concatenate([clock_all, kf_full], axis=2)
+            cov_names.extend(self.known_future_cols_)
 
         worst_max_diff = 0.0
         all_passed = True
@@ -794,7 +967,7 @@ class TimesFM25Predictor:
                         arr = arr[None, :]
                     return arr[:, : self.max_h].astype(np.float64)
             else:
-                items = [{"target": win[i], "clock": clock_all[i]} for i in range(n_origins)]
+                items = [{"target": win[i], "cov": cov_all[i]} for i in range(n_origins)]
                 xreg_params = set()
                 try:
                     xreg_params = set(inspect.signature(model.forecast_with_covariates).parameters)
@@ -804,8 +977,8 @@ class TimesFM25Predictor:
                 def _run_chunk(chunk_items: Sequence[dict[str, np.ndarray]], _bs: int) -> np.ndarray:
                     arrs = [np.asarray(it["target"], dtype=np.float32) for it in chunk_items]
                     dyn_cov = {
-                        cname: [np.asarray(it["clock"][:, ki], dtype=np.float32) for it in chunk_items]
-                        for ki, cname in enumerate(clock_names)
+                        cname: [np.asarray(it["cov"][:, ki], dtype=np.float32) for it in chunk_items]
+                        for ki, cname in enumerate(cov_names)
                     }
                     kw: dict[str, Any] = {
                         "inputs": arrs,
@@ -862,11 +1035,13 @@ class TimesFM25Predictor:
             out[tname] = preds
 
         self.runtime_meta = {
-            "runtime_mode": f"{api_kind}_{'xreg' if self.use_xreg else 'raw_univar'}",
+            "runtime_mode": f"{api_kind}_{'xreg_future' if use_kf else ('xreg' if self.use_xreg else 'raw_univar')}",
             "point_extract_mode": "point_head",
             "batch_independence_max_diff": worst_max_diff,
             "batch_independence_passed": all_passed,
             "effective_batch_size": min_eff_bs,
+            "use_future_covariates": use_kf,
+            "n_known_future": len(self.known_future_cols_) if use_kf else 0,
         }
         return out
 
@@ -946,7 +1121,7 @@ def _extract_tirex2_mean_forecast(raw_item: Any, n_targets: int, max_h: int) -> 
 
 
 class TiRex2Predictor:
-    """Zero-shot NX-AI TiRex-2 (xLSTM): pure ``TiRex2_Univar`` or joint ``TiRex2_Multivar``."""
+    """Zero-shot NX-AI TiRex-2 (xLSTM): pure ``TiRex2_Univar`` or joint ``TiRex2_Multivar`` (+ known-future on v2)."""
 
     def __init__(
         self,
@@ -958,22 +1133,26 @@ class TiRex2Predictor:
         batch_size: int = 16,
         allow_cpu_fallback: bool = False,
     ) -> None:
+        self.spec: dict[str, Any] = dict(spec)
         self.targets: list[str] = list(spec["targets"])
         self.horizons: list[int] = [int(h) for h in spec["horizons"]]
         self.max_h = max(self.horizons)
         self.use_covariates = bool(use_covariates)
+        self.future_pairings: dict[str, str] = dict(spec.get("future_pairings") or {})
         self.context_length = int(context_length)
         self.device = device
         self.batch_size = max(1, int(batch_size))
         self.allow_cpu_fallback = bool(allow_cpu_fallback)
         self.live_exog_: list[str] = []
         self.exog_stats_: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        self.known_future_cols_: list[str] = []
+        self.fut_stats_: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
         self.target_medians_: dict[str, float] = {}
         self.target_means_: dict[str, float] = {}
         self.target_stds_: dict[str, float] = {}
         self.runtime_meta: dict[str, Any] = {}
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         for tname in self.targets:
             vals = fit_df[tname].to_numpy(dtype=np.float64, copy=False)
             fin = vals[np.isfinite(vals)]
@@ -983,6 +1162,12 @@ class TiRex2Predictor:
         if self.use_covariates:
             self.live_exog_ = filter_live_exog_columns(fit_df, self.targets)
             self.exog_stats_ = _fit_exog_stats(fit_df, self.live_exog_)
+            if future:
+                self.known_future_cols_ = select_live_future_columns(self.spec, future)
+                self.fut_stats_ = _fit_future_stats(fit_df, future, self.known_future_cols_, self.future_pairings)
+            else:
+                self.known_future_cols_ = []
+                self.fut_stats_ = None
 
     def predict_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
         torch = _import_torch()
@@ -999,11 +1184,11 @@ class TiRex2Predictor:
             )
 
         def _make_ts(it: dict[str, Any]) -> Any:
-            kw: dict[str, Any] = {"target": torch.from_numpy(it["target"])}
-            if "past_covariates" in it:
-                kw["past_covariates"] = torch.from_numpy(it["past_covariates"])
-            if "future_covariates" in it:
-                kw["future_covariates"] = torch.from_numpy(it["future_covariates"])
+            kw: dict[str, Any] = {
+                "target": torch.from_numpy(it["target"]),
+                "past_covariates": torch.from_numpy(it["past_covariates"]) if "past_covariates" in it else None,
+                "future_covariates": torch.from_numpy(it["future_covariates"]) if "future_covariates" in it else None,
+            }
             return ts_cls(**kw)
 
         # Pure univariate mode (TiRex2_Univar)
@@ -1064,12 +1249,26 @@ class TiRex2Predictor:
         unix_steps = _src_unix_steps(batch)
         full_offsets = np.arange(-(lb - 1), self.max_h + 1, dtype=np.int64)
         clock_all = _clock_harmonics_for_steps(unix_steps[:, None] + full_offsets[None, :]).astype(np.float32)
+        fut_cov_all = clock_all
+        use_kf = bool(self.known_future_cols_ and self.fut_stats_ is not None and batch.has_known_future)
+        if use_kf and self.fut_stats_ is not None:
+            kf_past, kf_fut = _extract_past_and_future_series(
+                batch,
+                lb,
+                self.max_h,
+                self.known_future_cols_,
+                self.future_pairings,
+                self.fut_stats_,
+                standardize=True,
+            )
+            kf_full = np.concatenate([kf_past, kf_fut], axis=1).astype(np.float32)
+            fut_cov_all = np.concatenate([clock_all, kf_full], axis=2)
 
         items: list[dict[str, Any]] = []
         for i in range(n_origins):
             entry: dict[str, Any] = {
                 "target": np.ascontiguousarray(target_mat[i].T, dtype=np.float32),  # (C_t, L)
-                "future_covariates": np.ascontiguousarray(clock_all[i].T, dtype=np.float32),  # (4, L+H)
+                "future_covariates": np.ascontiguousarray(fut_cov_all[i].T, dtype=np.float32),  # (4+C_f, L+H)
             }
             if exog_mat is not None and exog_mat.shape[-1] > 0:
                 entry["past_covariates"] = np.ascontiguousarray(exog_mat[i].T, dtype=np.float32)
@@ -1105,6 +1304,7 @@ class TiRex2Predictor:
                 "batch_independence_passed": bool(guard["passed"]),
                 "effective_batch_size": eff_bs,
                 "n_live_exog": len(self.live_exog_),
+                "n_known_future": len(self.known_future_cols_) if use_kf else 0,
             }
             return out
         except Exception as exc:
@@ -1138,7 +1338,7 @@ class TiRex2Predictor:
                     {
                         "target": np.ascontiguousarray(target_mat[i, :, ti].reshape(1, lb), dtype=np.float32),
                         "past_covariates": np.ascontiguousarray(past_arr.T, dtype=np.float32),
-                        "future_covariates": np.ascontiguousarray(clock_all[i].T, dtype=np.float32),
+                        "future_covariates": np.ascontiguousarray(fut_cov_all[i].T, dtype=np.float32),
                     }
                 )
 
@@ -1204,6 +1404,7 @@ class OnlineChronos2BiasCalPredictor:
         *,
         model_id: str = "amazon/chronos-2",
         use_covariates: bool = True,
+        use_future_covariates: bool = False,
         context_length: int = 512,
         device: str = "cuda",
         batch_size: int = 32,
@@ -1216,7 +1417,8 @@ class OnlineChronos2BiasCalPredictor:
         self.horizons: list[int] = [int(h) for h in spec["horizons"]]
         self.max_h = max(self.horizons)
         self.model_id = model_id
-        self.use_covariates = bool(use_covariates)
+        self.use_covariates = bool(use_covariates or use_future_covariates)
+        self.use_future_covariates = bool(use_future_covariates)
         self.context_length = int(context_length)
         self.device = device
         self.batch_size = max(1, int(batch_size))
@@ -1227,25 +1429,29 @@ class OnlineChronos2BiasCalPredictor:
         self.base_predictor_: ChronosTSFMPredictor = ChronosTSFMPredictor(
             spec,
             model_id=model_id,
-            use_covariates=use_covariates,
+            use_covariates=self.use_covariates,
+            use_future_covariates=self.use_future_covariates,
             context_length=context_length,
             device=device,
             batch_size=batch_size,
         )
         self.target_stds_: dict[str, float] = {}
+        self.final_adj_: dict[str, np.ndarray] = {}
         self.runtime_meta: dict[str, Any] = {}
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
-        self.base_predictor_.fit(fit_df)
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
+        self.base_predictor_.fit(fit_df, future=future)
         for tname in self.targets:
             vals = fit_df[tname].to_numpy(dtype=np.float64, copy=False)
             fin = vals[np.isfinite(vals)]
             self.target_stds_[tname] = max(float(np.std(fin)), 1e-3) if fin.size >= 2 else 1.0
+            self.final_adj_[tname] = np.zeros(len(self.horizons), dtype=np.float64)
         self.runtime_meta = {
             "alpha_bias": self.alpha_bias,
             "shrink_k": self.shrink_k,
             "min_eff_blocks": self.min_eff_blocks,
             "use_covariates": self.use_covariates,
+            "use_future_covariates": self.use_future_covariates,
             "total_bias_updates": 0,
         }
 
@@ -1312,6 +1518,18 @@ class OnlineChronos2BiasCalPredictor:
                         shrink = 0.0
                     cal_mat[i, hi] = rv + shrink * bias[hi]
 
+            # Save final online shrunk bias adjustment for non-mutating counterfactual probes
+            final_adj = np.zeros(len(self.horizons), dtype=np.float64)
+            for hi, h in enumerate(self.horizons):
+                n_eff = min(float(n_upd[hi]), ewma_n_cap) / float(max(h, 1))
+                if n_eff >= self.min_eff_blocks:
+                    ramp = n_eff / (n_eff + max(self.shrink_k, 0.0))
+                    var_err = max(m2[hi] - bias[hi] * bias[hi], 1e-8)
+                    se2 = var_err / max(n_eff, 1.0)
+                    b2 = bias[hi] * bias[hi]
+                    js_gate = max(0.0, (b2 - 4.0 * se2) / max(b2 + 4.0 * se2, 1e-12))
+                    final_adj[hi] = ramp * js_gate * bias[hi]
+            self.final_adj_[tname] = final_adj
             out[tname] = cal_mat
 
         self.runtime_meta = {
@@ -1320,10 +1538,19 @@ class OnlineChronos2BiasCalPredictor:
             "shrink_k": self.shrink_k,
             "min_eff_blocks": self.min_eff_blocks,
             "use_covariates": self.use_covariates,
+            "use_future_covariates": self.use_future_covariates,
             "online_calibration_mode": "batched_frozen_base_causal_ewma",
             "shrinkage_policy": "james_stein_2sigma_overlap_adjusted",
             "total_bias_updates": total_updates,
         }
+        return out
+
+    def predict_probe_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
+        raw_out = self.base_predictor_.predict_causal(batch)
+        out: dict[str, np.ndarray] = {}
+        for tname in self.targets:
+            adj = self.final_adj_.get(tname, np.zeros(len(self.horizons), dtype=np.float64))
+            out[tname] = raw_out[tname] + adj[None, :]
         return out
 
 
@@ -1378,13 +1605,64 @@ def _build_revin_modules() -> dict[str, Any]:
                 nn.init.constant_(head.weight, init_val)
                 nn.init.zeros_(head.bias)
 
-        def forward(self, y_hist: Any, anchor: Any, exog_hist: Any = None, clock_hist: Any = None) -> Any:
-            del exog_hist, clock_hist
+        def forward(
+            self, y_hist: Any, anchor: Any, exog_hist: Any = None, clock_hist: Any = None, fut_traj: Any = None
+        ) -> Any:
+            del exog_hist, clock_hist, fut_traj
             yn, _mean, std = self.revin.normalize(y_hist)
             trend, seas = self.decomp(yn)
             outs = []
             for c in range(y_hist.shape[2]):
                 outs.append(self.trend_heads[c](trend[:, :, c]) + self.seas_heads[c](seas[:, :, c]))
+            delta_norm = torch.stack(outs, dim=-1)
+            return anchor + std * delta_norm
+
+    class DLinearRevINExogNet(nn.Module):
+        """DLinear + known-future linear projection head for control & NWP conditioning."""
+
+        def __init__(
+            self,
+            seq_len: int,
+            n_targets: int,
+            n_horizons: int,
+            n_fut: int = 0,
+            max_h: int = 24,
+            kernel: int = 25,
+        ) -> None:
+            super().__init__()
+            self.revin = RevIN()
+            self.decomp = MovingAvgDecomp(kernel_size=kernel)
+            self.trend_heads = nn.ModuleList([nn.Linear(seq_len, n_horizons) for _ in range(n_targets)])
+            self.seas_heads = nn.ModuleList([nn.Linear(seq_len, n_horizons) for _ in range(n_targets)])
+            init_val = 1.0 / float(seq_len)
+            for head in list(self.trend_heads) + list(self.seas_heads):
+                nn.init.constant_(head.weight, init_val)
+                nn.init.zeros_(head.bias)
+            self.n_fut = int(n_fut)
+            self.max_h = int(max_h)
+            if self.n_fut > 0:
+                self.fut_heads = nn.ModuleList(
+                    [nn.Linear(self.max_h * self.n_fut, n_horizons) for _ in range(n_targets)]
+                )
+                for fh in self.fut_heads:
+                    nn.init.zeros_(fh.weight)
+                    nn.init.zeros_(fh.bias)
+            else:
+                self.fut_heads = nn.ModuleList()
+
+        def forward(
+            self, y_hist: Any, anchor: Any, exog_hist: Any = None, clock_hist: Any = None, fut_traj: Any = None
+        ) -> Any:
+            del exog_hist, clock_hist
+            yn, _mean, std = self.revin.normalize(y_hist)
+            trend, seas = self.decomp(yn)
+            fut_flat = fut_traj.reshape(y_hist.shape[0], -1) if (self.n_fut > 0 and fut_traj is not None) else None
+            outs = []
+            for c in range(y_hist.shape[2]):
+                o = self.trend_heads[c](trend[:, :, c]) + self.seas_heads[c](seas[:, :, c])
+                if fut_flat is not None:
+                    o = o + self.fut_heads[c](fut_flat)
+                outs.append(o)
             delta_norm = torch.stack(outs, dim=-1)
             return anchor + std * delta_norm
 
@@ -1427,8 +1705,10 @@ def _build_revin_modules() -> dict[str, Any]:
             nn.init.normal_(self.head.weight, mean=0.0, std=0.01)
             nn.init.zeros_(self.head.bias)
 
-        def forward(self, y_hist: Any, anchor: Any, exog_hist: Any = None, clock_hist: Any = None) -> Any:
-            del exog_hist, clock_hist
+        def forward(
+            self, y_hist: Any, anchor: Any, exog_hist: Any = None, clock_hist: Any = None, fut_traj: Any = None
+        ) -> Any:
+            del exog_hist, clock_hist, fut_traj
             b, _l, c = y_hist.shape
             yn, _mean, std = self.revin.normalize(y_hist)
             xc = self.pad_end(yn.transpose(1, 2)).reshape(b * c, -1)
@@ -1475,7 +1755,10 @@ def _build_revin_modules() -> dict[str, Any]:
             nn.init.normal_(self.head.weight, mean=0.0, std=0.01)
             nn.init.zeros_(self.head.bias)
 
-        def forward(self, y_hist: Any, anchor: Any, exog_hist: Any = None, clock_hist: Any = None) -> Any:
+        def forward(
+            self, y_hist: Any, anchor: Any, exog_hist: Any = None, clock_hist: Any = None, fut_traj: Any = None
+        ) -> Any:
+            del fut_traj
             yn, _mean, std = self.revin_y.normalize(y_hist)
             parts = [yn]
             if exog_hist is not None and exog_hist.shape[2] > 0:
@@ -1529,6 +1812,8 @@ def _build_revin_modules() -> dict[str, Any]:
             n_exog: int,
             n_clock: int,
             n_horizons: int,
+            n_fut: int = 0,
+            max_h: int = 24,
             patch_len: int = 12,
             stride: int = 6,
             d_model: int = 32,
@@ -1539,6 +1824,7 @@ def _build_revin_modules() -> dict[str, Any]:
             super().__init__()
             del n_exog, n_clock
             self.n_targets = n_targets
+            self.n_fut = int(n_fut)
             self.patch_len = patch_len
             self.stride = stride
             self.pad_end = nn.ReplicationPad1d((0, stride))
@@ -1549,6 +1835,7 @@ def _build_revin_modules() -> dict[str, Any]:
             self.pos_emb = nn.Parameter(torch.randn(1, self.n_patches, d_model) * 0.02)
             self.glb_tokens = nn.Parameter(torch.randn(n_targets, 1, 1, d_model) * 0.02)
             self.exo_proj = nn.Linear(seq_len, d_model)
+            self.fut_proj = nn.Linear(max_h, d_model) if self.n_fut > 0 else None
             self.drop = nn.Dropout(dropout)
             self.blocks = nn.ModuleList([TimeXerBlock(d_model, nhead, dropout) for _ in range(num_layers)])
             self.norm = nn.LayerNorm(d_model)
@@ -1559,7 +1846,9 @@ def _build_revin_modules() -> dict[str, Any]:
                 nn.init.normal_(head.weight, mean=0.0, std=0.01)
                 nn.init.zeros_(head.bias)
 
-        def forward(self, y_hist: Any, anchor: Any, exog_hist: Any = None, clock_hist: Any = None) -> Any:
+        def forward(
+            self, y_hist: Any, anchor: Any, exog_hist: Any = None, clock_hist: Any = None, fut_traj: Any = None
+        ) -> Any:
             b = y_hist.shape[0]
             yn, _mean, std = self.revin_y.normalize(y_hist)
             aux_parts = []
@@ -1569,6 +1858,11 @@ def _build_revin_modules() -> dict[str, Any]:
             if clock_hist is not None and clock_hist.shape[2] > 0:
                 aux_parts.append(clock_hist)
             aux_bank = torch.cat(aux_parts, dim=2) if aux_parts else None
+            fut_tok = (
+                self.drop(self.fut_proj(fut_traj.transpose(1, 2)))
+                if (self.fut_proj is not None and fut_traj is not None and fut_traj.shape[2] > 0)
+                else None
+            )
 
             outs = []
             for c in range(self.n_targets):
@@ -1578,6 +1872,8 @@ def _build_revin_modules() -> dict[str, Any]:
                     exo_parts.append(aux_bank)
                 exo_bank = torch.cat(exo_parts, dim=2) if exo_parts else yn
                 exo_tok = self.drop(self.exo_proj(exo_bank.transpose(1, 2)))
+                if fut_tok is not None:
+                    exo_tok = torch.cat([exo_tok, fut_tok], dim=1)
 
                 yc_pad = self.pad_end(yn[:, :, c : c + 1].transpose(1, 2)).squeeze(1)
                 patches = yc_pad.unfold(dimension=1, size=self.patch_len, step=self.stride)
@@ -1625,7 +1921,10 @@ def _build_revin_modules() -> dict[str, Any]:
             nn.init.normal_(self.head.weight, mean=0.0, std=0.01)
             nn.init.zeros_(self.head.bias)
 
-        def forward(self, y_hist: Any, anchor: Any, exog_hist: Any = None, clock_hist: Any = None) -> Any:
+        def forward(
+            self, y_hist: Any, anchor: Any, exog_hist: Any = None, clock_hist: Any = None, fut_traj: Any = None
+        ) -> Any:
+            del fut_traj
             b = y_hist.shape[0]
             yn, _mean, std = self.revin_y.normalize(y_hist)
             parts = [yn]
@@ -1642,15 +1941,17 @@ def _build_revin_modules() -> dict[str, Any]:
 
     return {
         "DLinear_RevIN": DLinearRevINNet,
+        "DLinear_RevIN_Exog": DLinearRevINExogNet,
         "PatchTST_RevIN": PatchTSTRevINNet,
         "iTransformer_RevIN": iTransformerRevINNet,
         "TimeXer_RevIN": TimeXerRevINNet,
+        "TimeXer_RevIN_Future": TimeXerRevINNet,
         "GRU_Residual": GRUResidualNet,
     }
 
 
 class DeepRevINTimeSeriesPredictor:
-    """Per-episode ``R2_static`` PyTorch RevIN/GRU predictor with baseline-RMSE loss & full-fit refit."""
+    """Per-episode ``R2_static`` PyTorch RevIN/GRU predictor with baseline-RMSE loss, optional known-future & full-fit refit."""
 
     def __init__(
         self,
@@ -1669,6 +1970,7 @@ class DeepRevINTimeSeriesPredictor:
         self.spec: dict[str, Any] = dict(spec)
         self.targets: list[str] = list(spec["targets"])
         self.horizons: list[int] = [int(h) for h in spec["horizons"]]
+        self.max_h = max(self.horizons)
         self.arch = arch
         self.lookback = int(lookback)
         self.device = device
@@ -1678,10 +1980,14 @@ class DeepRevINTimeSeriesPredictor:
         self.lr = float(lr)
         self.weight_decay = float(weight_decay)
         self.seed = int(seed)
-        self.uses_exog = arch in ("TimeXer_RevIN", "iTransformer_RevIN", "GRU_Residual")
+        self.uses_known_future = arch in ("DLinear_RevIN_Exog", "TimeXer_RevIN_Future")
+        self.uses_exog = arch in ("TimeXer_RevIN", "TimeXer_RevIN_Future", "iTransformer_RevIN", "GRU_Residual")
+        self.future_pairings: dict[str, str] = dict(spec.get("future_pairings") or {})
 
         self.live_exog_: list[str] = []
         self.exog_stats_: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        self.known_future_cols_: list[str] = []
+        self.fut_stats_: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
         self.target_medians_: np.ndarray | None = None
         self.target_scales_: np.ndarray | None = None
         self.model_: Any = None
@@ -1709,7 +2015,9 @@ class DeepRevINTimeSeriesPredictor:
         target_medians: np.ndarray,
         live_exog: Sequence[str],
         exog_stats: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        known_future_cols: Sequence[str] = (),
+        fut_stats: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         lb = self.lookback
         y_raw = src.window_matrix(self.targets, lookback=lb)
         y_win = np.empty_like(y_raw, dtype=np.float32)
@@ -1720,9 +2028,28 @@ class DeepRevINTimeSeriesPredictor:
             np.float32
         )
 
+        if (
+            self.uses_known_future
+            and known_future_cols
+            and fut_stats is not None
+            and getattr(src, "has_known_future", False)
+        ):
+            kf_past, kf_fut = _extract_past_and_future_series(
+                src,
+                lb,
+                self.max_h,
+                known_future_cols,
+                self.future_pairings,
+                fut_stats,
+                standardize=True,
+            )
+            fut_win = (kf_fut - kf_past[:, -1:, :]).astype(np.float32)
+        else:
+            fut_win = np.zeros((src.n_origins, self.max_h, 0), dtype=np.float32)
+
         if not self.uses_exog:
             empty = np.zeros((src.n_origins, lb, 0), dtype=np.float32)
-            return y_win, anchor, empty, empty
+            return y_win, anchor, empty, empty, fut_win
 
         unix_steps = _src_unix_steps(src)
         offsets = np.arange(lb - 1, -1, -1, dtype=np.int64)
@@ -1735,15 +2062,19 @@ class DeepRevINTimeSeriesPredictor:
             ).astype(np.float32)
         else:
             exog_win = np.zeros((src.n_origins, lb, 0), dtype=np.float32)
-        return y_win, anchor, exog_win, clock_win
+        return y_win, anchor, exog_win, clock_win, fut_win
 
-    def _make_model(self, n_exog: int, n_clock: int) -> Any:
+    def _make_model(self, n_exog: int, n_clock: int, n_fut: int = 0) -> Any:
         nets = _build_revin_modules()
         cls = nets[self.arch]
         n_targets = len(self.targets)
         n_horizons = len(self.horizons)
         if self.arch in ("DLinear_RevIN", "PatchTST_RevIN"):
             return cls(self.lookback, n_targets, n_horizons)
+        if self.arch == "DLinear_RevIN_Exog":
+            return cls(self.lookback, n_targets, n_horizons, n_fut=n_fut, max_h=self.max_h)
+        if self.arch == "TimeXer_RevIN_Future":
+            return cls(self.lookback, n_targets, n_exog, n_clock, n_horizons, n_fut=n_fut, max_h=self.max_h)
         return cls(self.lookback, n_targets, n_exog, n_clock, n_horizons)
 
     def _cell_base_rmse(self, anchor: np.ndarray, y_fut: np.ndarray, target_scales: np.ndarray) -> np.ndarray:
@@ -1758,17 +2089,18 @@ class DeepRevINTimeSeriesPredictor:
         tr_anc: np.ndarray,
         tr_e: np.ndarray,
         tr_c: np.ndarray,
+        tr_f: np.ndarray,
         tr_lbl: np.ndarray,
         cell_rmse: np.ndarray,
         *,
-        va_bundle: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
+        va_bundle: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
         epochs: int,
         seed: int,
     ) -> tuple[Any, int]:
         torch = _import_torch()
         set_global_seed(seed)
         n_tr = int(tr_y.shape[0])
-        model = self._make_model(int(tr_e.shape[2]), int(tr_c.shape[2])).to(self.device)
+        model = self._make_model(int(tr_e.shape[2]), int(tr_c.shape[2]), int(tr_f.shape[2])).to(self.device)
         rmse_t = torch.tensor(cell_rmse, dtype=torch.float32, device=self.device).unsqueeze(0)
         optimizer = torch.optim.AdamW(model.parameters(), lr=self.lr, weight_decay=self.weight_decay)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=1e-5)
@@ -1777,6 +2109,7 @@ class DeepRevINTimeSeriesPredictor:
         t_tr_a = torch.from_numpy(tr_anc)
         t_tr_e = torch.from_numpy(tr_e)
         t_tr_c = torch.from_numpy(tr_c)
+        t_tr_f = torch.from_numpy(tr_f)
         t_tr_l = torch.from_numpy(tr_lbl)
 
         if va_bundle is not None:
@@ -1784,7 +2117,8 @@ class DeepRevINTimeSeriesPredictor:
             t_va_a = torch.from_numpy(va_bundle[1]).to(self.device)
             t_va_e = torch.from_numpy(va_bundle[2]).to(self.device)
             t_va_c = torch.from_numpy(va_bundle[3]).to(self.device)
-            t_va_l = torch.from_numpy(va_bundle[4]).to(self.device)
+            t_va_f = torch.from_numpy(va_bundle[4]).to(self.device)
+            t_va_l = torch.from_numpy(va_bundle[5]).to(self.device)
 
         rng = np.random.default_rng(seed)
         best_val = float("inf")
@@ -1802,9 +2136,10 @@ class DeepRevINTimeSeriesPredictor:
                 ba = t_tr_a[idx].to(self.device)
                 be = t_tr_e[idx].to(self.device)
                 bc = t_tr_c[idx].to(self.device)
+                bf = t_tr_f[idx].to(self.device)
                 bl = t_tr_l[idx].to(self.device)
                 optimizer.zero_grad(set_to_none=True)
-                pred = model(by, ba, be, bc)
+                pred = model(by, ba, be, bc, bf)
                 loss = torch.mean(((pred - bl) / rmse_t) ** 2)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -1814,7 +2149,7 @@ class DeepRevINTimeSeriesPredictor:
             if va_bundle is not None:
                 model.eval()
                 with torch.no_grad():
-                    vpred = model(t_va_y, t_va_a, t_va_e, t_va_c)
+                    vpred = model(t_va_y, t_va_a, t_va_e, t_va_c, t_va_f)
                     vloss = float(torch.mean(((vpred - t_va_l) / rmse_t) ** 2).item())
                 if math.isfinite(vloss) and vloss < best_val - 1e-6:
                     best_val = vloss
@@ -1831,15 +2166,23 @@ class DeepRevINTimeSeriesPredictor:
         model.eval()
         return model, best_epoch
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         _release_model_cache()
         set_global_seed(self.seed)
 
+        self.known_future_cols_ = (
+            select_live_future_columns(self.spec, future) if (self.uses_known_future and future) else []
+        )
         fit_steps = _index_to_hour_steps(fit_df.index)
         n_fit = int(fit_steps.size)
         min_start = min(self.lookback, max(0, n_fit - 1))
         origin_idx = np.arange(min_start, n_fit, dtype=np.int64)
-        src = _FitCausalSource(fit_df, origin_idx)
+        src = _FitCausalSource(
+            fit_df,
+            origin_idx,
+            future_dict=future if self.known_future_cols_ else None,
+            future_pairings=self.future_pairings,
+        )
 
         y_fut_all = np.full((src.n_origins, len(self.horizons), len(self.targets)), np.nan, dtype=np.float64)
         for ti, tname in enumerate(self.targets):
@@ -1857,6 +2200,11 @@ class DeepRevINTimeSeriesPredictor:
             self.target_medians_, self.target_scales_, self.exog_stats_ = self._compute_fit_stats(
                 fit_df, self.live_exog_
             )
+            self.fut_stats_ = (
+                _fit_future_stats(fit_df, future, self.known_future_cols_, self.future_pairings)
+                if self.known_future_cols_
+                else None
+            )
             self.model_ = None
             return
 
@@ -1865,13 +2213,36 @@ class DeepRevINTimeSeriesPredictor:
         if split is not None:
             tr_idx, va_idx = split
             tr_cutoff_step = int(valid_steps[tr_idx[-1]]) + max_h
-            tr_df = fit_df.loc[fit_steps <= tr_cutoff_step]
+            tr_mask = fit_steps <= tr_cutoff_step
+            tr_df = fit_df.loc[tr_mask]
             tr_live = filter_live_exog_columns(tr_df, self.targets) if self.uses_exog else []
             tr_exog = _select_top_exog_by_fit_corr(tr_df, tr_live, self.targets, max_exog=8)
             tr_meds, tr_scales, tr_exog_stats = self._compute_fit_stats(tr_df, tr_exog)
+            tr_fut_dict = (
+                {
+                    c: np.asarray(future[c], dtype=np.float64)[tr_mask]
+                    for c in self.known_future_cols_
+                    if future and c in future
+                }
+                if self.known_future_cols_
+                else None
+            )
+            tr_fut_stats = (
+                _fit_future_stats(tr_df, tr_fut_dict, self.known_future_cols_, self.future_pairings)
+                if self.known_future_cols_
+                else None
+            )
 
-            y_all_p, anc_all_p, e_all_p, c_all_p = self._build_tensors(src, tr_meds, tr_exog, tr_exog_stats)
-            y_v, anc_v, e_v, c_v = y_all_p[valid], anc_all_p[valid], e_all_p[valid], c_all_p[valid]
+            y_all_p, anc_all_p, e_all_p, c_all_p, f_all_p = self._build_tensors(
+                src, tr_meds, tr_exog, tr_exog_stats, self.known_future_cols_, tr_fut_stats
+            )
+            y_v, anc_v, e_v, c_v, f_v = (
+                y_all_p[valid],
+                anc_all_p[valid],
+                e_all_p[valid],
+                c_all_p[valid],
+                f_all_p[valid],
+            )
             lbl_v = y_fut_all[valid].astype(np.float32)
 
             cell_rmse_tr = self._cell_base_rmse(anc_v[tr_idx], lbl_v[tr_idx], tr_scales)
@@ -1880,9 +2251,10 @@ class DeepRevINTimeSeriesPredictor:
                 anc_v[tr_idx],
                 e_v[tr_idx],
                 c_v[tr_idx],
+                f_v[tr_idx],
                 lbl_v[tr_idx],
                 cell_rmse_tr,
-                va_bundle=(y_v[va_idx], anc_v[va_idx], e_v[va_idx], c_v[va_idx], lbl_v[va_idx]),
+                va_bundle=(y_v[va_idx], anc_v[va_idx], e_v[va_idx], c_v[va_idx], f_v[va_idx], lbl_v[va_idx]),
                 epochs=self.max_epochs,
                 seed=self.seed,
             )
@@ -1895,10 +2267,20 @@ class DeepRevINTimeSeriesPredictor:
         self.target_medians_, self.target_scales_, self.exog_stats_ = self._compute_fit_stats(
             fit_df, self.live_exog_
         )
-        y_full, anc_full, e_full, c_full = self._build_tensors(
-            src, self.target_medians_, self.live_exog_, self.exog_stats_
+        self.fut_stats_ = (
+            _fit_future_stats(fit_df, future, self.known_future_cols_, self.future_pairings)
+            if self.known_future_cols_
+            else None
         )
-        y_v, anc_v, e_v, c_v = y_full[valid], anc_full[valid], e_full[valid], c_full[valid]
+        y_full, anc_full, e_full, c_full, f_full = self._build_tensors(
+            src,
+            self.target_medians_,
+            self.live_exog_,
+            self.exog_stats_,
+            self.known_future_cols_,
+            self.fut_stats_,
+        )
+        y_v, anc_v, e_v, c_v, f_v = y_full[valid], anc_full[valid], e_full[valid], c_full[valid], f_full[valid]
         lbl_v = y_fut_all[valid].astype(np.float32)
         cell_rmse_full = self._cell_base_rmse(anc_v, lbl_v, self.target_scales_)
         refit_epochs = max(5, min(self.max_epochs, int(best_epoch)))
@@ -1908,6 +2290,7 @@ class DeepRevINTimeSeriesPredictor:
             anc_v,
             e_v,
             c_v,
+            f_v,
             lbl_v,
             cell_rmse_full,
             va_bundle=None,
@@ -1918,6 +2301,8 @@ class DeepRevINTimeSeriesPredictor:
             "mean_best_epoch": int(best_epoch),
             "refit_epochs": int(refit_epochs),
             "n_exog_used": len(self.live_exog_),
+            "n_known_future": len(self.known_future_cols_),
+            "use_known_future": bool(self.known_future_cols_),
             "autocast_dtype": select_autocast_dtype(self.device),
             "full_fit_refit": True,
         }
@@ -1925,8 +2310,13 @@ class DeepRevINTimeSeriesPredictor:
     def predict_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
         torch = _import_torch()
         assert self.target_medians_ is not None
-        y_win, anc_win, exog_win, clock_win = self._build_tensors(
-            batch, self.target_medians_, self.live_exog_, self.exog_stats_
+        y_win, anc_win, exog_win, clock_win, fut_win = self._build_tensors(
+            batch,
+            self.target_medians_,
+            self.live_exog_,
+            self.exog_stats_,
+            self.known_future_cols_,
+            self.fut_stats_,
         )
         n_origins = batch.n_origins
 
@@ -1941,8 +2331,9 @@ class DeepRevINTimeSeriesPredictor:
             ba = torch.from_numpy(anc_win[idx_l]).to(self.device)
             be = torch.from_numpy(exog_win[idx_l]).to(self.device)
             bc = torch.from_numpy(clock_win[idx_l]).to(self.device)
+            bf = torch.from_numpy(fut_win[idx_l]).to(self.device)
             with torch.no_grad():
-                pred = self.model_(by, ba, be, bc)
+                pred = self.model_(by, ba, be, bc, bf)
             return pred.detach().float().cpu().numpy().astype(np.float64)
 
         chunks, eff_bs = run_batched_with_oom_backoff(_run_chunk, indices, max(32, self.batch_size * 2))
@@ -1953,10 +2344,13 @@ class DeepRevINTimeSeriesPredictor:
             fb = anc_win[:, :, ti].astype(np.float64)
             mat = all_preds[:, :, ti]
             out[tname] = np.where(np.isfinite(mat), mat, fb)
-
-        self.model_ = self.model_.to("cpu")
-        clear_accelerator_cache()
         return out
+
+    def close(self) -> None:
+        if self.model_ is not None:
+            self.model_ = self.model_.to("cpu")
+            self.model_ = None
+        clear_accelerator_cache()
 
 
 # ---------------------------------------------------------------------------
@@ -1965,7 +2359,7 @@ class DeepRevINTimeSeriesPredictor:
 
 
 class TabICLv2AnomalyPredictor:
-    """In-context tabular foundation model ``TabICLRegressor`` on EWMA diurnal-anomaly features (Track I)."""
+    """In-context tabular foundation model ``TabICLRegressor`` on EWMA diurnal-anomaly (+ optional known-future) features."""
 
     def __init__(
         self,
@@ -1975,13 +2369,18 @@ class TabICLv2AnomalyPredictor:
         batch_size: int = 256,
         n_estimators: int = 8,
         seed: int = 0,
+        use_known_future: bool = False,
     ) -> None:
+        self.spec: dict[str, Any] = dict(spec)
         self.targets: list[str] = list(spec["targets"])
         self.horizons: list[int] = [int(h) for h in spec["horizons"]]
         self.device = device
         self.batch_size = max(16, int(batch_size))
         self.n_estimators = int(n_estimators)
         self.seed = int(seed)
+        self.use_known_future = bool(use_known_future)
+        self.future_pairings: dict[str, str] = dict(spec.get("future_pairings") or {})
+        self.known_future_cols_: list[str] = []
         self.live_exog_: list[str] = []
         self.target_medians_: dict[str, float] = {}
         self.keep_cols_: dict[tuple[str, int], np.ndarray] = {}
@@ -2036,14 +2435,22 @@ class TabICLv2AnomalyPredictor:
                 continue
         return removed
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         _release_model_cache()
         set_global_seed(self.seed)
         self.live_exog_ = filter_live_exog_columns(fit_df, self.targets)
+        self.known_future_cols_ = (
+            select_live_future_columns(self.spec, future) if (self.use_known_future and future) else []
+        )
         fit_steps = _index_to_hour_steps(fit_df.index)
         n_fit = int(fit_steps.size)
         origin_idx = np.arange(min(48, n_fit), n_fit, dtype=np.int64)
-        src = _FitCausalSource(fit_df, origin_idx)
+        src = _FitCausalSource(
+            fit_df,
+            origin_idx,
+            future_dict=future if self.known_future_cols_ else None,
+            future_pairings=self.future_pairings,
+        )
         healed_cache = False
 
         for tname in self.targets:
@@ -2066,6 +2473,9 @@ class TabICLv2AnomalyPredictor:
                     self.target_medians_[tname],
                     all_horizons=self.horizons,
                     target_medians=self.target_medians_,
+                    use_known_future=self.use_known_future,
+                    known_future_cols=self.known_future_cols_,
+                    future_pairings=self.future_pairings,
                 )
                 ok = np.isfinite(y_fut) & np.isfinite(y_now) & np.isfinite(anchor)
                 x_ok = x_raw[ok]
@@ -2094,7 +2504,7 @@ class TabICLv2AnomalyPredictor:
                         removed = self._purge_corrupt_tabicl_cache(reg)
                         healed_cache = True
                         print(
-                            f"    [CACHE-HEAL] TabICLv2_Anomaly: corrupt checkpoint ({type(exc).__name__}: {exc}); "
+                            f"    [CACHE-HEAL] TabICLv2: corrupt checkpoint ({type(exc).__name__}: {exc}); "
                             f"purged {removed} cached file(s) and retrying.",
                             flush=True,
                         )
@@ -2106,6 +2516,8 @@ class TabICLv2AnomalyPredictor:
             "backend_used": f"tabicl.TabICLRegressor(n_estimators={self.n_estimators})",
             "ewma_anchor": True,
             "n_live_exog": len(self.live_exog_),
+            "n_known_future": len(self.known_future_cols_),
+            "use_known_future": bool(self.known_future_cols_),
             "cache_healed": healed_cache,
         }
 
@@ -2124,6 +2536,9 @@ class TabICLv2AnomalyPredictor:
                     self.target_medians_[tname],
                     all_horizons=self.horizons,
                     target_medians=self.target_medians_,
+                    use_known_future=self.use_known_future,
+                    known_future_cols=self.known_future_cols_,
+                    future_pairings=self.future_pairings,
                 )
                 reg = self.models_[(tname, h)]
                 keep = self.keep_cols_[(tname, h)]
@@ -2142,9 +2557,11 @@ class TabICLv2AnomalyPredictor:
                 preds[:, hi] = np.where(np.isfinite(r_hat), anchor + r_hat, anchor)
             out[tname] = preds
         self.runtime_meta["effective_batch_size"] = min_eff_bs
+        return out
+
+    def close(self) -> None:
         self.models_.clear()
         clear_accelerator_cache()
-        return out
 
 
 # ---------------------------------------------------------------------------
@@ -2320,7 +2737,7 @@ class _NativeTabMWrapper:
 
 
 class TabMAnomalyPredictor:
-    """R2_static TabM with 3-fold ``max(48, horizon + 24)``-embargoed CV bagging on EWMA anomaly features."""
+    """R2_static TabM with 3-fold ``max(48, horizon + 24)``-embargoed CV bagging on EWMA anomaly (+ known-future) features."""
 
     def __init__(
         self,
@@ -2329,12 +2746,17 @@ class TabMAnomalyPredictor:
         device: str = "cuda",
         seed: int = 0,
         max_epochs: int = 80,
+        use_known_future: bool = False,
     ) -> None:
+        self.spec: dict[str, Any] = dict(spec)
         self.targets: list[str] = list(spec["targets"])
         self.horizons: list[int] = [int(h) for h in spec["horizons"]]
         self.device = device
         self.seed = int(seed)
         self.max_epochs = int(max_epochs)
+        self.use_known_future = bool(use_known_future)
+        self.future_pairings: dict[str, str] = dict(spec.get("future_pairings") or {})
+        self.known_future_cols_: list[str] = []
         self.live_exog_: list[str] = []
         self.target_medians_: dict[str, float] = {}
         self.ensembles_: dict[tuple[str, int], list[tuple[FitOnlyPreprocessor, Any]]] = {}
@@ -2382,14 +2804,22 @@ class TabMAnomalyPredictor:
             self.backend_used_ = "native_pytorch_tabm_3fold_embargo_bag"
             return est
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         _release_model_cache()
         set_global_seed(self.seed)
         self.live_exog_ = filter_live_exog_columns(fit_df, self.targets)
+        self.known_future_cols_ = (
+            select_live_future_columns(self.spec, future) if (self.use_known_future and future) else []
+        )
         fit_steps = _index_to_hour_steps(fit_df.index)
         n_fit = int(fit_steps.size)
         origin_idx = np.arange(min(48, n_fit), n_fit, dtype=np.int64)
-        src = _FitCausalSource(fit_df, origin_idx)
+        src = _FitCausalSource(
+            fit_df,
+            origin_idx,
+            future_dict=future if self.known_future_cols_ else None,
+            future_pairings=self.future_pairings,
+        )
         fold_counts: list[int] = []
 
         for tname in self.targets:
@@ -2412,6 +2842,9 @@ class TabMAnomalyPredictor:
                     self.target_medians_[tname],
                     all_horizons=self.horizons,
                     target_medians=self.target_medians_,
+                    use_known_future=self.use_known_future,
+                    known_future_cols=self.known_future_cols_,
+                    future_pairings=self.future_pairings,
                 )
                 ok = np.isfinite(y_fut) & np.isfinite(y_now) & np.isfinite(anchor)
                 x_ok = x_raw[ok]
@@ -2439,6 +2872,8 @@ class TabMAnomalyPredictor:
             "backend_used": self.backend_used_,
             "n_folds_mean": round(float(np.mean(fold_counts)), 2) if fold_counts else 0.0,
             "n_live_exog": len(self.live_exog_),
+            "n_known_future": len(self.known_future_cols_),
+            "use_known_future": bool(self.known_future_cols_),
             "ewma_anchor": True,
             "embargo_min_hours": 48,
             "tr_only_preprocessing": True,
@@ -2458,6 +2893,9 @@ class TabMAnomalyPredictor:
                     self.target_medians_[tname],
                     all_horizons=self.horizons,
                     target_medians=self.target_medians_,
+                    use_known_future=self.use_known_future,
+                    known_future_cols=self.known_future_cols_,
+                    future_pairings=self.future_pairings,
                 )
                 bag = self.ensembles_[(tname, h)]
                 fold_preds = []
@@ -2470,14 +2908,15 @@ class TabMAnomalyPredictor:
                 r_hat = np.nanmean(np.vstack(fold_preds), axis=0)
                 preds[:, hi] = np.where(np.isfinite(r_hat), anchor + r_hat, anchor)
             out[tname] = preds
+        return out
 
+    def close(self) -> None:
         for bag in self.ensembles_.values():
             for _prep, est in bag:
                 if hasattr(est, "to_cpu"):
                     est.to_cpu()
         self.ensembles_.clear()
         clear_accelerator_cache()
-        return out
 
 
 # ---------------------------------------------------------------------------
@@ -2511,27 +2950,36 @@ def _check_gpu_method_availability(
     except Exception as exc:
         return False, f"PyTorch unavailable ({type(exc).__name__}: {exc})"
 
-    if method in ("Chronos2_Univar", "Chronos2_Covariates", "ChronosBolt_Base", "Online_Chronos2_BiasCal"):
+    if method in (
+        "Chronos2_Univar",
+        "Chronos2_Covariates",
+        "Chronos2_FutureCov",
+        "ChronosBolt_Base",
+        "Online_Chronos2_BiasCal",
+        "Online_Chronos2_Future_BiasCal",
+    ):
         try:
             __import__("chronos")
             return True, ""
         except Exception as exc:
             return False, f"chronos-forecasting unavailable ({type(exc).__name__}: {exc})"
 
-    if method in ("Chronos3_Small_Univar", "Chronos3_Small_Covariates"):
+    if method in ("Chronos3_Small_Univar", "Chronos3_Small_Covariates", "Chronos3_Small_FutureCov"):
         ver = _chronos_version_tuple()
         if ver is None or (len(ver) > 0 and ver[0] < 3):
             return False, f"chronos-forecasting>=3.0 required for {method} (installed: {ver})"
         return True, ""
 
-    if method in ("TimesFM25_Univar", "TimesFM25_XReg"):
+    if method in ("TimesFM25_Univar", "TimesFM25_XReg", "TimesFM25_XReg_Future"):
         try:
             import timesfm  # type: ignore[import-not-found]
 
             if not hasattr(timesfm, "TimesFM_2p5_200M_torch"):
                 return False, "Installed `timesfm` lacks `TimesFM_2p5_200M_torch` (install `timesfm[torch]`)."
-            if method == "TimesFM25_XReg" and not hasattr(timesfm.TimesFM_2p5_200M_torch, "forecast_with_covariates"):
-                return False, "Installed `timesfm` lacks `forecast_with_covariates` for TimesFM25_XReg."
+            if method in ("TimesFM25_XReg", "TimesFM25_XReg_Future") and not hasattr(
+                timesfm.TimesFM_2p5_200M_torch, "forecast_with_covariates"
+            ):
+                return False, f"Installed `timesfm` lacks `forecast_with_covariates` for {method}."
             return True, ""
         except Exception as exc:
             return False, f"timesfm unavailable ({type(exc).__name__}: {exc})"
@@ -2553,7 +3001,7 @@ def _check_gpu_method_availability(
             )
         return True, ""
 
-    if method == "TabICLv2_Anomaly":
+    if method in ("TabICLv2_Anomaly", "TabICLv2_Control"):
         try:
             from tabicl import TabICLRegressor  # type: ignore[import-not-found]  # noqa: F401
 
@@ -2589,24 +3037,70 @@ DEFAULT_GPU_METHODS: tuple[str, ...] = (
     "TabM_Anomaly",
 )
 
+FULL_GPU_METHODS: tuple[str, ...] = DEFAULT_GPU_METHODS + (
+    "Chronos3_Small_Univar",
+    "Chronos3_Small_Covariates",
+    "TimesFM25_XReg",
+)
+
+SMOKE_GPU_METHODS_V2: tuple[str, ...] = (
+    "Chronos2_Univar",
+    "Chronos2_FutureCov",
+    "TiRex2_Multivar",
+    "DLinear_RevIN_Exog",
+    "TimeXer_RevIN_Future",
+    "TabICLv2_Control",
+)
+
+DEFAULT_GPU_METHODS_V2: tuple[str, ...] = (
+    "Chronos2_Univar",
+    "Chronos2_FutureCov",
+    "Online_Chronos2_Future_BiasCal",
+    "Chronos3_Small_Univar",
+    "Chronos3_Small_FutureCov",
+    "TimesFM25_Univar",
+    "TimesFM25_XReg_Future",
+    "TiRex2_Univar",
+    "TiRex2_Multivar",
+    "TabICLv2_Control",
+    "DLinear_RevIN_Exog",
+    "TimeXer_RevIN_Future",
+    "TabM_Control",
+)
+
+FULL_GPU_METHODS_V2: tuple[str, ...] = DEFAULT_GPU_METHODS_V2 + (
+    "ChronosBolt_Base",
+    "PatchTST_RevIN",
+    "iTransformer_RevIN",
+    "GRU_Residual",
+)
+
 ALL_GPU_METHODS: tuple[str, ...] = (
     "Chronos2_Univar",
     "Chronos2_Covariates",
+    "Chronos2_FutureCov",
     "Online_Chronos2_BiasCal",
+    "Online_Chronos2_Future_BiasCal",
     "ChronosBolt_Base",
     "Chronos3_Small_Univar",
     "Chronos3_Small_Covariates",
+    "Chronos3_Small_FutureCov",
     "TimesFM25_Univar",
     "TimesFM25_XReg",
+    "TimesFM25_XReg_Future",
     "TiRex2_Univar",
     "TiRex2_Multivar",
     "TabICLv2_Anomaly",
+    "TabICLv2_Control",
     "DLinear_RevIN",
+    "DLinear_RevIN_Exog",
     "PatchTST_RevIN",
     "iTransformer_RevIN",
     "TimeXer_RevIN",
+    "TimeXer_RevIN_Future",
     "GRU_Residual",
     "TabM_Anomaly",
+    "TabM_Control",
 )
 
 
@@ -2639,14 +3133,36 @@ def _method_spec(
             ),
             {"family": "tsfm", "checkpoint": "amazon/chronos-2", "covariates": True, "context_length": 512},
         )
-    if method == "Online_Chronos2_BiasCal":
+    if method == "Chronos2_FutureCov":
         return (
-            "R3_online",
-            TRACK_R3_ONLINE,
-            lambda spec: OnlineChronos2BiasCalPredictor(
+            "R2_static",
+            TRACK_FOUNDATION,
+            lambda spec: ChronosTSFMPredictor(
                 spec,
                 model_id="amazon/chronos-2",
                 use_covariates=True,
+                use_future_covariates=True,
+                device=device,
+                batch_size=batch_size,
+            ),
+            {
+                "family": "tsfm",
+                "checkpoint": "amazon/chronos-2",
+                "covariates": True,
+                "use_known_future": True,
+                "context_length": 512,
+            },
+        )
+    if method in ("Online_Chronos2_BiasCal", "Online_Chronos2_Future_BiasCal"):
+        use_kf = method == "Online_Chronos2_Future_BiasCal"
+        return (
+            "R3_online",
+            TRACK_R3_ONLINE,
+            lambda spec, kf=use_kf: OnlineChronos2BiasCalPredictor(
+                spec,
+                model_id="amazon/chronos-2",
+                use_covariates=True,
+                use_future_covariates=kf,
                 context_length=512,
                 device=device,
                 batch_size=batch_size,
@@ -2658,6 +3174,7 @@ def _method_spec(
                 "family": "tsfm_online",
                 "checkpoint": "amazon/chronos-2",
                 "covariates": True,
+                "use_known_future": use_kf,
                 "context_length": 512,
                 "alpha_bias": 0.02,
                 "shrink_k": 8.0,
@@ -2691,6 +3208,26 @@ def _method_spec(
             ),
             {"family": "tsfm", "checkpoint": "amazon/chronos-3-small", "covariates": True, "context_length": 512},
         )
+    if method == "Chronos3_Small_FutureCov":
+        return (
+            "R2_static",
+            TRACK_FOUNDATION,
+            lambda spec: ChronosTSFMPredictor(
+                spec,
+                model_id="amazon/chronos-3-small",
+                use_covariates=True,
+                use_future_covariates=True,
+                device=device,
+                batch_size=batch_size,
+            ),
+            {
+                "family": "tsfm",
+                "checkpoint": "amazon/chronos-3-small",
+                "covariates": True,
+                "use_known_future": True,
+                "context_length": 512,
+            },
+        )
     if method == "TimesFM25_Univar":
         return (
             "R2_static",
@@ -2706,13 +3243,15 @@ def _method_spec(
                 "force_flip_invariance": True,
             },
         )
-    if method == "TimesFM25_XReg":
+    if method in ("TimesFM25_XReg", "TimesFM25_XReg_Future"):
+        use_kf = method == "TimesFM25_XReg_Future"
         return (
             "R2_static",
             TRACK_FOUNDATION,
-            lambda spec: TimesFM25Predictor(
+            lambda spec, kf=use_kf: TimesFM25Predictor(
                 spec,
                 use_xreg=True,
+                use_future_covariates=kf,
                 allow_slow_bs1=allow_slow_xreg_bs1,
                 context_length=512,
                 device=device,
@@ -2722,6 +3261,7 @@ def _method_spec(
                 "family": "tsfm",
                 "checkpoint": "google/timesfm-2.5-200m-pytorch",
                 "covariates": True,
+                "use_known_future": use_kf,
                 "context_length": 512,
                 "force_flip_invariance": True,
             },
@@ -2766,22 +3306,38 @@ def _method_spec(
                 "context_length": 512,
             },
         )
-    if method == "TabICLv2_Anomaly":
+    if method in ("TabICLv2_Anomaly", "TabICLv2_Control"):
+        use_kf = method == "TabICLv2_Control"
         return (
             "R2_static",
             TRACK_FOUNDATION,
-            lambda spec, seed=seed: TabICLv2AnomalyPredictor(
-                spec, device=device, batch_size=max(64, batch_size * 2), seed=seed
+            lambda spec, seed=seed, kf=use_kf: TabICLv2AnomalyPredictor(
+                spec, device=device, batch_size=max(64, batch_size * 2), seed=seed, use_known_future=kf
             ),
-            {"family": "tabfm", "native_nan": True, "ewma_anchor": True, "stationary_exog_only": True},
+            {
+                "family": "tabfm",
+                "native_nan": True,
+                "ewma_anchor": True,
+                "stationary_exog_only": True,
+                "use_known_future": use_kf,
+            },
         )
-    if method in ("DLinear_RevIN", "PatchTST_RevIN", "iTransformer_RevIN", "TimeXer_RevIN", "GRU_Residual"):
+    if method in (
+        "DLinear_RevIN",
+        "DLinear_RevIN_Exog",
+        "PatchTST_RevIN",
+        "iTransformer_RevIN",
+        "TimeXer_RevIN",
+        "TimeXer_RevIN_Future",
+        "GRU_Residual",
+    ):
+        use_kf = method in ("DLinear_RevIN_Exog", "TimeXer_RevIN_Future")
         return (
             "R2_static",
             TRACK_R2_SCRATCH,
-            lambda spec, seed=seed: DeepRevINTimeSeriesPredictor(
+            lambda spec, seed=seed, m=method: DeepRevINTimeSeriesPredictor(
                 spec,
-                arch=method,
+                arch=m,
                 lookback=96,
                 device=device,
                 batch_size=batch_size,
@@ -2790,7 +3346,7 @@ def _method_spec(
             ),
             {
                 "family": "deep_revin_ts",
-                "implementation": "native_pytorch_revin_v2.1",
+                "implementation": "native_pytorch_revin_v3",
                 "lookback": 96,
                 "max_epochs": max_epochs,
                 "revin": True,
@@ -2798,13 +3354,17 @@ def _method_spec(
                 "loss": "baseline_rmse_weighted_mse",
                 "anchor_residual": True,
                 "full_fit_refit": True,
+                "use_known_future": use_kf,
             },
         )
-    if method == "TabM_Anomaly":
+    if method in ("TabM_Anomaly", "TabM_Control"):
+        use_kf = method == "TabM_Control"
         return (
             "R2_static",
             TRACK_R2_SCRATCH,
-            lambda spec, seed=seed: TabMAnomalyPredictor(spec, device=device, seed=seed, max_epochs=max_epochs),
+            lambda spec, seed=seed, kf=use_kf: TabMAnomalyPredictor(
+                spec, device=device, seed=seed, max_epochs=max_epochs, use_known_future=kf
+            ),
             {
                 "family": "tabular_dl",
                 "winsorize": "1-99%",
@@ -2813,6 +3373,7 @@ def _method_spec(
                 "ewma_anchor": True,
                 "tr_only_preprocessing": True,
                 "stationary_exog_only": True,
+                "use_known_future": use_kf,
             },
         )
     raise ValueError(f"Unknown greenhouse GPU method {method!r}; choices: {', '.join(ALL_GPU_METHODS)}")
@@ -2827,22 +3388,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Run zero-leakage GPU external baselines on EcologyRSI-DSH greenhouse datasets (model_selection)."
     )
     parser.add_argument(
+        "--protocol",
+        choices=("v1", "v2"),
+        default="v1",
+        help="Benchmark protocol: v1 (legacy archive) or v2 (Control World Model, known-future + audits).",
+    )
+    parser.add_argument(
         "--mode",
         choices=("smoke", "standard", "full"),
         default="standard",
-        help="Execution preset: smoke (1 ep, 96 origins, 15 epochs), standard (default), or full (+Chronos-3, +TimesFM25_XReg).",
+        help="Execution preset: smoke (1 ep, 96 origins, 15 epochs), standard (default), or full.",
     )
     parser.add_argument(
         "--datasets",
         nargs="+",
-        default=list(GREENHOUSE_DATASETS),
-        help=f"Greenhouse datasets to run (comma or space separated). Default: {','.join(GREENHOUSE_DATASETS)}",
+        default=None,
+        help="Greenhouse datasets to run (comma or space separated). Default depends on --protocol.",
     )
     parser.add_argument(
         "--methods",
         nargs="+",
         default=None,
-        help="Subset of GPU methods to run (comma or space separated). Default depends on --mode.",
+        help="Subset of GPU methods to run (comma or space separated). Default depends on --protocol and --mode.",
     )
     parser.add_argument(
         "--tasks",
@@ -2857,9 +3424,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional cap on eligible origins per task (smoke mode defaults to 96 when unset).",
     )
     parser.add_argument(
+        "--probe-sample-size",
+        type=int,
+        default=64,
+        help="Origin subsample size for v2 counterfactual probes (default: 64).",
+    )
+    parser.add_argument(
         "--include-chronos3",
         action="store_true",
-        help="Include Chronos3_Small_Univar and Chronos3_Small_Covariates when chronos-forecasting>=3.0 is installed.",
+        help="Include Chronos-3 Small variants when chronos-forecasting>=3.0 is installed.",
     )
     parser.add_argument(
         "--allow-cpu-fallback",
@@ -2869,8 +3442,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--results-dir",
         type=Path,
-        default=DEFAULT_RESULTS_DIR,
-        help=f"Output directory for result JSONs (default: {DEFAULT_RESULTS_DIR}).",
+        default=None,
+        help=f"Output directory for result JSONs (default: {DEFAULT_RESULTS_DIR} for v1, results_v2_control for v2).",
     )
     parser.add_argument(
         "--data-root",
@@ -2951,15 +3524,22 @@ def _is_already_complete(
 def _preflight_tsfm_load(method: str, device: str, *, allow_cpu_fallback: bool = False) -> tuple[bool, str]:
     """Pre-load optional TSFM checkpoint once so load/arch errors downgrade cleanly to skipped."""
     try:
-        if method in ("Chronos2_Univar", "Chronos2_Covariates", "Online_Chronos2_BiasCal"):
+        if method in (
+            "Chronos2_Univar",
+            "Chronos2_Covariates",
+            "Chronos2_FutureCov",
+            "Online_Chronos2_BiasCal",
+            "Online_Chronos2_Future_BiasCal",
+        ):
             _load_chronos_pipeline("amazon/chronos-2", device)
         elif method == "ChronosBolt_Base":
             _load_chronos_pipeline("amazon/chronos-bolt-base", device)
-        elif method in ("Chronos3_Small_Univar", "Chronos3_Small_Covariates"):
+        elif method in ("Chronos3_Small_Univar", "Chronos3_Small_Covariates", "Chronos3_Small_FutureCov"):
             _load_chronos_pipeline("amazon/chronos-3-small", device)
-        elif method in ("TimesFM25_Univar", "TimesFM25_XReg"):
-            model, _ = _load_timesfm_model(device, return_backcast=(method == "TimesFM25_XReg"))
-            if method == "TimesFM25_XReg" and not hasattr(model, "forecast_with_covariates"):
+        elif method in ("TimesFM25_Univar", "TimesFM25_XReg", "TimesFM25_XReg_Future"):
+            use_bc = method in ("TimesFM25_XReg", "TimesFM25_XReg_Future")
+            model, _ = _load_timesfm_model(device, return_backcast=use_bc)
+            if use_bc and not hasattr(model, "forecast_with_covariates"):
                 return False, "TimesFM 2.5 instance does not expose `forecast_with_covariates`."
         elif method in ("TiRex2_Univar", "TiRex2_Multivar"):
             _load_tirex2_model(device, allow_cpu_fallback=allow_cpu_fallback)
@@ -2977,10 +3557,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(m)
         return 0
 
-    datasets = _parse_csv_or_list(args.datasets)
+    protocol = str(args.protocol)
+    valid_ds = GREENHOUSE_DATASETS + GREENHOUSE_DATASETS_V2
+    datasets = (
+        _parse_csv_or_list(args.datasets)
+        if args.datasets
+        else list(datasets_for_protocol(protocol, domain="greenhouse"))
+    )
     for ds in datasets:
-        if ds not in GREENHOUSE_DATASETS:
-            parser.error(f"Unknown greenhouse dataset {ds!r}; expected subset of {GREENHOUSE_DATASETS}")
+        if ds not in valid_ds:
+            parser.error(f"Unknown greenhouse dataset {ds!r}; expected subset of {valid_ds}")
+
+    results_dir = args.results_dir if args.results_dir is not None else default_results_dir(protocol)
 
     explicit_methods = bool(args.methods)
     if args.methods:
@@ -2988,10 +3576,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         for m in methods:
             if m not in ALL_GPU_METHODS:
                 parser.error(f"Unknown method {m!r}; available: {', '.join(ALL_GPU_METHODS)}")
+    elif protocol == "v2":
+        if args.mode == "smoke":
+            methods = list(SMOKE_GPU_METHODS_V2)
+        elif args.mode == "full":
+            methods = list(FULL_GPU_METHODS_V2)
+        else:
+            methods = list(DEFAULT_GPU_METHODS_V2)
     elif args.mode == "smoke":
         methods = list(SMOKE_GPU_METHODS)
     elif args.mode == "full":
-        methods = list(ALL_GPU_METHODS)
+        methods = list(FULL_GPU_METHODS)
     else:
         methods = list(DEFAULT_GPU_METHODS)
         if args.include_chronos3:
@@ -2999,7 +3594,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if c3 not in methods:
                     methods.append(c3)
 
-    allow_slow_xreg_bs1 = bool(args.mode == "full" or explicit_methods)
+    allow_slow_xreg_bs1 = bool(args.mode == "full" or explicit_methods or protocol == "v2")
     requested_tasks = _parse_csv_or_list(args.tasks) if args.tasks else None
     max_origins = args.max_origins
     if args.mode == "smoke" and max_origins is None:
@@ -3018,8 +3613,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     eff_batch_size = int(args.batch_size) if int(args.batch_size) > 0 else recommended_batch_size(device)
     hw = detect_hardware(device)
     print(
-        f"[greenhouse-gpu] mode={args.mode} | device={device} | prec={select_autocast_dtype(device)} | "
-        f"hardware={hw.get('label')} | datasets={datasets} | methods={len(methods)} | "
+        f"[greenhouse-gpu] protocol={protocol} | mode={args.mode} | device={device} | prec={select_autocast_dtype(device)} | "
+        f"hardware={hw.get('label')} | datasets={datasets} | methods={len(methods)} | results_dir={results_dir} | "
         f"batch_size={eff_batch_size} | max_epochs={max_epochs} | max_origins={max_origins or 'all'} | seeds={seeds}",
         flush=True,
     )
@@ -3049,7 +3644,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if not ok_avail:
             for ds in datasets:
-                print(f"  [SKIP] {ds:18s} | {method:26s} ({track:17s}) -> {reason}", flush=True)
+                print(f"  [SKIP] {ds:22s} | {method:30s} ({track:17s}) -> {reason}", flush=True)
                 record_skipped_method(
                     ds,
                     method=method,
@@ -3057,7 +3652,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     track=track,
                     reason=reason,
                     hardware=hw,
-                    results_dir=args.results_dir,
+                    results_dir=results_dir,
                     extra_meta=extra_meta,
                 )
             continue
@@ -3066,7 +3661,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             not _is_already_complete(
                 ds,
                 method,
-                args.results_dir,
+                results_dir,
                 regime=regime,
                 req_refs=(
                     dataset_tasks(ds, split="all")
@@ -3089,7 +3684,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             if not ok_load:
                 for ds in datasets:
-                    print(f"  [SKIP] {ds:18s} | {method:26s} ({track:17s}) -> {load_reason}", flush=True)
+                    print(f"  [SKIP] {ds:22s} | {method:30s} ({track:17s}) -> {load_reason}", flush=True)
                     record_skipped_method(
                         ds,
                         method=method,
@@ -3097,7 +3692,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         track=track,
                         reason=load_reason,
                         hardware=hw,
-                        results_dir=args.results_dir,
+                        results_dir=results_dir,
                         extra_meta=extra_meta,
                     )
                 continue
@@ -3110,13 +3705,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 regime=regime,
                 track=track,
                 hardware=hw,
-                results_dir=args.results_dir,
+                results_dir=results_dir,
                 data_root=args.data_root,
                 force=args.force,
                 seed=primary_seed,
                 seeds=seeds if len(seeds) > 1 else None,
                 tasks=ds_task_map[ds],
                 max_origins=max_origins,
+                probe_sample_size=args.probe_sample_size,
                 checkpoint_tasks=checkpoint_tasks,
                 catch_errors=True,
                 extra_meta=extra_meta,
@@ -3126,12 +3722,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 had_error = True
             h_all = (payload.get("horizon_means") or {}).get("all") or {}
             h_str = "/".join(_fmt_score(h_all.get(str(h))).strip() for h in (1, 6, 24))
+            probe_sum = payload.get("probe_summary") or {}
+            probe_tag = ""
+            if isinstance(probe_sum, Mapping) and probe_sum.get("pass_rate") is not None:
+                probe_tag = f" | probe={100.0 * float(probe_sum['pass_rate']):4.0f}%"
             print(
-                f"  [{status.upper():7s}] {ds:18s} | {method:26s} ({regime:9s} | {track:17s}) | "
+                f"  [{status.upper():7s}] {ds:22s} | {method:30s} ({regime:9s} | {track:17s}) | "
                 f"train={_fmt_score(payload.get('train_mean'))} "
                 f"holdout={_fmt_score(payload.get('holdout_mean'))} "
                 f"all={_fmt_score(payload.get('all_mean'))} | "
-                f"1/6/24h={h_str} | cov={payload.get('coverage_min', 0.0):.3f} | "
+                f"1/6/24h={h_str}{probe_tag} | cov={payload.get('coverage_min', 0.0):.3f} | "
                 f"{payload.get('wall_seconds', 0.0):.2f}s",
                 flush=True,
             )
@@ -3142,7 +3742,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if method not in (
             "Chronos2_Univar",
             "Chronos2_Covariates",
+            "Chronos2_FutureCov",
             "Chronos3_Small_Univar",
+            "Chronos3_Small_Covariates",
             "TimesFM25_Univar",
             "TiRex2_Univar",
         ):

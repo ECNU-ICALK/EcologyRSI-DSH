@@ -34,7 +34,7 @@ import shutil
 import sys
 import tempfile
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -57,11 +57,14 @@ from sklearn.svm import SVR
 from benchmarks.external_baselines.core import (
     DEFAULT_RESULTS_DIR,
     MICROCOSM_DATASETS,
+    MICROCOSM_DATASETS_V2,
     TRACK_BUILTIN,
     TRACK_R2_SCRATCH,
     TRACK_R3_ONLINE,
     CausalBatch,
     dataset_tasks,
+    datasets_for_protocol,
+    default_results_dir,
     detect_hardware,
     evaluate_dataset,
     record_skipped_method,
@@ -150,11 +153,13 @@ def safe_clip(values: np.ndarray) -> np.ndarray:
 
 
 def assign_well_and_community_groups(fit_df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    """Assign contiguous ``well_id`` and community-pair ``group_id = well_id // 2`` strictly inside ``fit_df``.
+    """Assign contiguous ``well_id`` and community ``group_id`` strictly inside ``fit_df``.
 
-    Consecutive wells in microcosm episodes pair the two environmental treatments of the
-    same community (slots ``2k`` and ``2k+1``), so grouping by ``well_id // 2`` keeps both
-    replicates of a community in the same CV fold (zero same-well / same-community leakage).
+    - On v1 episodes (which expose ``post_dilution`` and pair 2 treatments per community),
+      uses ``group_id = well_id // 2``.
+    - On v2 Control World Model episodes (4/8/16 treatments per community), groups wells
+      by exact inoculation signature ``inoc_*_frac`` so every environmental replicate of
+      a community stays strictly in the same CV fold.
     """
     steps = df_day_steps(fit_df)
     cd_arr = fit_df["culture_day"].to_numpy(dtype=np.float64)
@@ -171,8 +176,228 @@ def assign_well_and_community_groups(fit_df: pd.DataFrame) -> tuple[np.ndarray, 
             cur_well += 1
         row_well[i] = cur_well
         prev_i = i
+
+    if "post_dilution" not in fit_df.columns:
+        inoc_cols = [c for c in fit_df.columns if str(c).startswith("inoc_") and str(c).endswith("_frac")]
+        if inoc_cols:
+            inoc_mat = np.column_stack([fit_df[c].to_numpy(dtype=np.float64) for c in inoc_cols])
+            sig_to_gid: dict[tuple[float, ...], int] = {}
+            well_to_gid: dict[int, int] = {}
+            for i in range(n):
+                wid = int(row_well[i])
+                if wid < 0 or wid in well_to_gid:
+                    continue
+                row_v = inoc_mat[i]
+                if not np.all(np.isfinite(row_v)):
+                    continue
+                sig = tuple(round(float(v), 4) for v in row_v)
+                if sig not in sig_to_gid:
+                    sig_to_gid[sig] = len(sig_to_gid)
+                well_to_gid[wid] = sig_to_gid[sig]
+            if len(sig_to_gid) >= 2:
+                row_group = np.array(
+                    [well_to_gid.get(int(w), int(w // 2)) if int(w) >= 0 else -1 for w in row_well],
+                    dtype=np.int64,
+                )
+                return row_well, row_group
+
     row_group = np.where(row_well >= 0, row_well // 2, -1)
     return row_well, row_group
+
+
+def extract_fit_microcosm_schedule(
+    fit_df: pd.DataFrame,
+    horizons: Sequence[int],
+    future: Mapping[str, np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray, dict[int, np.ndarray], np.ndarray]:
+    """Extract strictly causal ``(post_dilution, days_since_dilution, dil_by_h, step_dil_next)`` for v1 or v2 ``fit_df``."""
+    n = len(fit_df)
+    steps = df_day_steps(fit_df)
+    cd_arr = fit_df["culture_day"].to_numpy(dtype=np.float64)
+
+    if "post_dilution" in fit_df.columns and "days_since_dilution" in fit_df.columns:
+        pd_arr = fit_df["post_dilution"].to_numpy(dtype=np.float64)
+        dsd_arr = fit_df["days_since_dilution"].to_numpy(dtype=np.float64)
+    else:
+        pd_arr = np.full(n, np.nan, dtype=np.float64)
+        dsd_arr = np.full(n, np.nan, dtype=np.float64)
+        dil_ev = (
+            fit_df["dilution_event"].to_numpy(dtype=np.float64)
+            if "dilution_event" in fit_df.columns
+            else np.zeros(n, dtype=np.float64)
+        )
+        in_post = False
+        dsd_val = 0.0
+        prev_i = -1
+        for i in range(n):
+            cd = cd_arr[i]
+            if not np.isfinite(cd):
+                in_post = False
+                dsd_val = 0.0
+                prev_i = -1
+                continue
+            if prev_i < 0 or (steps[i] - steps[prev_i] != 1) or (cd <= cd_arr[prev_i]):
+                in_post = False
+                dsd_val = 0.0
+            if np.isfinite(dil_ev[i]) and dil_ev[i] > 0.5:
+                in_post = True
+                dsd_val = 1.0
+            elif in_post:
+                dsd_val += 1.0
+            elif "dilution_event" not in fit_df.columns and cd >= 7.0:
+                in_post = True
+                dsd_val = max(1.0, cd - 6.0)
+            pd_arr[i] = 1.0 if in_post else 0.0
+            dsd_arr[i] = dsd_val
+            prev_i = i
+
+    dil_arrays: dict[int, np.ndarray] = {}
+    has_fut_dil = future is not None and "dilution_event" in future
+    fut_dil = np.asarray(future["dilution_event"], dtype=np.float64) if has_fut_dil and future is not None else None
+
+    for h in horizons:
+        if fut_dil is not None and fut_dil.ndim == 2 and fut_dil.shape[0] == n and fut_dil.shape[1] >= int(h):
+            sl = fut_dil[:, : int(h)]
+            any_fin = np.any(np.isfinite(sl), axis=1)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                mx = np.nanmax(sl, axis=1)
+            dil_arrays[int(h)] = np.where(any_fin, (mx > 0.5).astype(np.float64), np.nan)
+        elif dilution_col_for(int(h)) in fit_df.columns:
+            dil_arrays[int(h)] = fit_df[dilution_col_for(int(h))].to_numpy(dtype=np.float64)
+        else:
+            arr = np.full(n, np.nan, dtype=np.float64)
+            ok = np.isfinite(cd_arr)
+            arr[ok] = ((cd_arr[ok] < 7.0) & (cd_arr[ok] + float(h) >= 7.0)).astype(np.float64)
+            dil_arrays[int(h)] = arr
+
+    if fut_dil is not None and fut_dil.ndim == 2 and fut_dil.shape[0] == n and fut_dil.shape[1] >= 1:
+        step_dil_next = np.where(np.isfinite(fut_dil[:, 0]), (fut_dil[:, 0] > 0.5).astype(np.float64), 0.0)
+    elif "dilution_event" in fit_df.columns:
+        dil_ev = fit_df["dilution_event"].to_numpy(dtype=np.float64)
+        step_dil_next = np.zeros(n, dtype=np.float64)
+        for i in range(n - 1):
+            if (
+                np.isfinite(cd_arr[i])
+                and np.isfinite(cd_arr[i + 1])
+                and (steps[i + 1] - steps[i] == 1)
+                and (cd_arr[i + 1] - cd_arr[i] == 1.0)
+                and np.isfinite(dil_ev[i + 1])
+                and dil_ev[i + 1] > 0.5
+            ):
+                step_dil_next[i] = 1.0
+    else:
+        step_dil_next = np.where(np.isfinite(cd_arr) & (cd_arr == 6.0), 1.0, 0.0)
+
+    return pd_arr, dsd_arr, dil_arrays, step_dil_next
+
+
+def extract_batch_microcosm_schedule(
+    batch: CausalBatch,
+    horizons: Sequence[int],
+) -> tuple[np.ndarray, np.ndarray, dict[int, np.ndarray]]:
+    """Extract strictly causal ``(post_dilution, days_since_dilution, dil_by_h)`` for v1 or v2 ``CausalBatch``."""
+    n_orig = batch.n_origins
+    avail_cols = set(batch.columns)
+    avail_fut = set(batch.future_columns)
+    cd0 = batch.current("culture_day")
+
+    if "post_dilution" in avail_cols and "days_since_dilution" in avail_cols:
+        pd0 = batch.current("post_dilution")
+        dsd0 = batch.current("days_since_dilution")
+    else:
+        pd0 = np.full(n_orig, np.nan, dtype=np.float64)
+        dsd0 = np.full(n_orig, np.nan, dtype=np.float64)
+        if "dilution_event" in avail_cols:
+            win_cd = batch.window_matrix(["culture_day"], lookback=12)[:, :, 0]
+            win_de = batch.window_matrix(["dilution_event"], lookback=12)[:, :, 0]
+            for i in range(n_orig):
+                c0 = cd0[i]
+                if not np.isfinite(c0):
+                    continue
+                dsd_val = 0.0
+                in_post = False
+                # Scan backwards inside the same well (culture_day decreases by 1 per lag)
+                for lag_k in range(12):
+                    idx_w = 11 - lag_k
+                    ck = win_cd[i, idx_w]
+                    if not np.isfinite(ck) or abs((c0 - float(lag_k)) - ck) > 1e-6:
+                        break
+                    dk = win_de[i, idx_w]
+                    if np.isfinite(dk) and dk > 0.5:
+                        in_post = True
+                        dsd_val = float(lag_k + 1)
+                        break
+                pd0[i] = 1.0 if in_post else 0.0
+                dsd0[i] = dsd_val
+        else:
+            ok = np.isfinite(cd0)
+            pd0[ok] = (cd0[ok] >= 7.0).astype(np.float64)
+            dsd0[ok] = np.maximum(0.0, cd0[ok] - 6.0)
+
+    dil_map: dict[int, np.ndarray] = {}
+    for h in horizons:
+        if batch.has_known_future and "dilution_event" in avail_fut:
+            traj = batch.future_trajectory(["dilution_event"], max_h=int(h))[:, :, 0]
+            any_fin = np.any(np.isfinite(traj), axis=1)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                mx = np.nanmax(traj, axis=1)
+            dil_map[int(h)] = np.where(any_fin, (mx > 0.5).astype(np.float64), np.nan)
+        elif dilution_col_for(int(h)) in avail_cols:
+            dil_map[int(h)] = batch.current(dilution_col_for(int(h)))
+        else:
+            arr = np.full(n_orig, np.nan, dtype=np.float64)
+            ok = np.isfinite(cd0)
+            arr[ok] = ((cd0[ok] < 7.0) & (cd0[ok] + float(h) >= 7.0)).astype(np.float64)
+            dil_map[int(h)] = arr
+
+    return pd0, dsd0, dil_map
+
+
+def extract_batch_env_matrix_for_horizon(
+    batch: CausalBatch,
+    vary_env: Sequence[str],
+    horizon: int,
+) -> np.ndarray:
+    """Return ``(n_origins, len(vary_env))`` env matrix reading known-future at ``horizon`` when available."""
+    n_orig = batch.n_origins
+    if not vary_env:
+        return np.zeros((n_orig, 0), dtype=np.float64)
+    avail_fut = set(batch.future_columns)
+    cols: list[np.ndarray] = []
+    for c in vary_env:
+        cur = batch.current(c)
+        if batch.has_known_future and c in avail_fut:
+            fv = batch.future_known(c, int(horizon))
+            cols.append(np.where(np.isfinite(fv), fv, cur))
+        else:
+            cols.append(cur)
+    return np.column_stack(cols)
+
+
+def extract_fit_env_matrix_for_horizon(
+    fit_df: pd.DataFrame,
+    vary_env: Sequence[str],
+    horizon: int,
+    future: Mapping[str, np.ndarray] | None = None,
+) -> np.ndarray:
+    """Return ``(n_fit, len(vary_env))`` env matrix reading fit known-future at ``horizon`` when available."""
+    n = len(fit_df)
+    if not vary_env:
+        return np.zeros((n, 0), dtype=np.float64)
+    cols: list[np.ndarray] = []
+    h_idx = int(horizon) - 1
+    for c in vary_env:
+        cur = fit_df[c].to_numpy(dtype=np.float64)
+        if future is not None and c in future:
+            farr = np.asarray(future[c], dtype=np.float64)
+            if farr.ndim == 2 and farr.shape[0] == n and farr.shape[1] > h_idx:
+                fv = farr[:, h_idx]
+                cols.append(np.where(np.isfinite(fv), fv, cur))
+                continue
+        cols.append(cur)
+    return np.column_stack(cols)
 
 
 def make_group_val_folds(groups: np.ndarray, n_folds: int = 5) -> list[np.ndarray]:
@@ -299,13 +524,14 @@ def build_pooled_train_arrays_with_groups(
     *,
     native_nan: bool = False,
     include_y_vec: bool = True,
+    future: Mapping[str, np.ndarray] | None = None,
 ) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
     """Build cross-species pooled training tables ``(X, y_direct, y_anchor, groups)`` per horizon.
 
     Strictly uses rows within ``fit_df`` (``t < stage_start``), enforces
     ``culture_day >= 2`` (never injecting Day 1 ``dy1=0`` rows), never crosses
     well boundaries, trains only on inoculated active species rows, and attaches
-    community-pair ``group_id = well_id // 2`` aligned 1-to-1 with every row.
+    community ``group_id`` aligned 1-to-1 with every row.
     """
     steps = df_day_steps(fit_df)
     _, row_group = assign_well_and_community_groups(fit_df)
@@ -315,22 +541,16 @@ def build_pooled_train_arrays_with_groups(
     y_mat = np.column_stack([fit_df[t].to_numpy(dtype=np.float64) for t in targets])
     inoc_mat = np.column_stack([fit_df[inoc_col_for(t)].to_numpy(dtype=np.float64) for t in targets])
     cd_arr = fit_df["culture_day"].to_numpy(dtype=np.float64)
-    pd_arr = fit_df["post_dilution"].to_numpy(dtype=np.float64)
-    dsd_arr = fit_df["days_since_dilution"].to_numpy(dtype=np.float64)
+    pd_arr, dsd_arr, dil_arrays, _ = extract_fit_microcosm_schedule(fit_df, horizons, future=future)
     tot_arr = fit_df["log_total_density"].to_numpy(dtype=np.float64)
     rich_arr = fit_df["richness"].to_numpy(dtype=np.float64)
-    env_mat = (
-        np.column_stack([fit_df[c].to_numpy(dtype=np.float64) for c in vary_env])
-        if vary_env
-        else np.zeros((n, 0), dtype=np.float64)
-    )
-    dil_arrays = {h: fit_df[dilution_col_for(h)].to_numpy(dtype=np.float64) for h in horizons}
 
     out: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
     n_feat = len(pooled_feature_names(targets, vary_env, include_y_vec=include_y_vec))
 
     for h in horizons:
-        dil_arr = dil_arrays[h]
+        dil_arr = dil_arrays[int(h)]
+        env_mat = extract_fit_env_matrix_for_horizon(fit_df, vary_env, int(h), future=future)
         xs: list[list[float]] = []
         y_direct: list[float] = []
         y_anchor: list[float] = []
@@ -385,7 +605,7 @@ def build_pooled_train_arrays_with_groups(
                 continue
 
             y_sum = float(np.sum(y_vec))
-            target_post_dil = 1.0 if (cd + h >= 7.0) else 0.0
+            target_post_dil = 1.0 if (post_d > 0.5 or dil_h > 0.5) else 0.0
             y_vec_list = y_vec.tolist() if include_y_vec else []
             gid = int(max(row_group[i], 0))
 
@@ -463,6 +683,7 @@ def build_pooled_train_arrays(
     *,
     native_nan: bool = False,
     include_y_vec: bool = True,
+    future: Mapping[str, np.ndarray] | None = None,
 ) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """Backward-compatible wrapper returning ``{h: (X, y_direct, y_anchor)}``."""
     grouped = build_pooled_train_arrays_with_groups(
@@ -472,6 +693,7 @@ def build_pooled_train_arrays(
         vary_env,
         native_nan=native_nan,
         include_y_vec=include_y_vec,
+        future=future,
     )
     return {h: (x, yd, ya) for h, (x, yd, ya, _g) in grouped.items()}
 
@@ -505,22 +727,16 @@ def build_pooled_test_arrays(
     same_well_1 = np.isfinite(cd0) & np.isfinite(cd1) & ((cd0 - cd1) == 1.0)
     same_well_2 = np.isfinite(cd0) & np.isfinite(cd2) & ((cd0 - cd2) == 2.0)
 
-    pd0 = batch.current("post_dilution")
-    dsd0 = batch.current("days_since_dilution")
+    pd0, dsd0, dil_map = extract_batch_microcosm_schedule(batch, horizons)
     tot0 = batch.current("log_total_density")
     tot1 = batch.lag("log_total_density", 1)
     tot2 = batch.lag("log_total_density", 2)
     rich0 = batch.current("richness")
-    env_mat = (
-        np.column_stack([batch.current(c) for c in vary_env])
-        if vary_env
-        else np.zeros((n_orig, 0), dtype=np.float64)
-    )
-    dil_map = {h: batch.current(dilution_col_for(h)) for h in horizons}
 
     out: dict[int, tuple[np.ndarray, np.ndarray, list[tuple[int, int]]]] = {}
     for h in horizons:
-        dil_arr = dil_map[h]
+        dil_arr = dil_map[int(h)]
+        env_mat = extract_batch_env_matrix_for_horizon(batch, vary_env, int(h))
         xs: list[list[float]] = []
         anchors: list[float] = []
         metas: list[tuple[int, int]] = []
@@ -550,7 +766,7 @@ def build_pooled_test_arrays(
                 continue
 
             y_sum = float(np.sum(y_vec))
-            target_post_dil = 1.0 if (cd + h >= 7.0) else 0.0
+            target_post_dil = 1.0 if (pd0[i] > 0.5 or dil_h > 0.5) else 0.0
             y_vec_list = y_vec.tolist() if include_y_vec else []
 
             for s in range(n_sp):
@@ -615,8 +831,10 @@ def build_species_train_xy_with_groups(
     sp_idx: int,
     horizon: int,
     vary_env: Sequence[str],
+    *,
+    future: Mapping[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Per-(species, horizon) ecological features + community-pair group IDs.
+    """Per-(species, horizon) ecological features + community group IDs.
 
     Feature order:
         0: y0
@@ -640,16 +858,11 @@ def build_species_train_xy_with_groups(
     y_mat = np.column_stack([fit_df[t].to_numpy(dtype=np.float64) for t in targets])
     inoc_arr = fit_df[inoc_col_for(targets[sp_idx])].to_numpy(dtype=np.float64)
     cd_arr = fit_df["culture_day"].to_numpy(dtype=np.float64)
-    pd_arr = fit_df["post_dilution"].to_numpy(dtype=np.float64)
-    dsd_arr = fit_df["days_since_dilution"].to_numpy(dtype=np.float64)
+    pd_arr, dsd_arr, dil_arrays, _ = extract_fit_microcosm_schedule(fit_df, [int(horizon)], future=future)
     tot_arr = fit_df["log_total_density"].to_numpy(dtype=np.float64)
     rich_arr = fit_df["richness"].to_numpy(dtype=np.float64)
-    dil_arr = fit_df[dilution_col_for(horizon)].to_numpy(dtype=np.float64)
-    env_mat = (
-        np.column_stack([fit_df[c].to_numpy(dtype=np.float64) for c in vary_env])
-        if vary_env
-        else np.zeros((n, 0), dtype=np.float64)
-    )
+    dil_arr = dil_arrays[int(horizon)]
+    env_mat = extract_fit_env_matrix_for_horizon(fit_df, vary_env, int(horizon), future=future)
 
     n_feat = 10 + len(vary_env) + (n_sp - 1)
     xs: list[list[float]] = []
@@ -741,9 +954,13 @@ def build_species_train_xy(
     sp_idx: int,
     horizon: int,
     vary_env: Sequence[str],
+    *,
+    future: Mapping[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Backward-compatible wrapper returning ``(X, y_direct, y_anchor)``."""
-    x, yd, ya, _g = build_species_train_xy_with_groups(fit_df, targets, sp_idx, horizon, vary_env)
+    x, yd, ya, _g = build_species_train_xy_with_groups(
+        fit_df, targets, sp_idx, horizon, vary_env, future=future
+    )
     return x, yd, ya
 
 
@@ -769,16 +986,11 @@ def build_species_test_xy(
     same_well_1 = np.isfinite(cd0) & np.isfinite(cd1) & ((cd0 - cd1) == 1.0)
     same_well_2 = np.isfinite(cd0) & np.isfinite(cd2) & ((cd0 - cd2) == 2.0)
 
-    pd0 = batch.current("post_dilution")
-    dsd0 = batch.current("days_since_dilution")
+    pd0, dsd0, dil_map = extract_batch_microcosm_schedule(batch, [int(horizon)])
     tot0 = batch.current("log_total_density")
     rich0 = batch.current("richness")
-    dil0 = batch.current(dilution_col_for(horizon))
-    env_mat = (
-        np.column_stack([batch.current(c) for c in vary_env])
-        if vary_env
-        else np.zeros((n_orig, 0), dtype=np.float64)
-    )
+    dil0 = dil_map[int(horizon)]
+    env_mat = extract_batch_env_matrix_for_horizon(batch, vary_env, int(horizon))
 
     xs: list[list[float]] = []
     anchors: list[float] = []
@@ -925,10 +1137,10 @@ class PooledRidgePredictor:
         inter = (one_hot[:, :, None] * rest[:, None, :]).reshape(x.shape[0], n_sp * rest.shape[1])
         return np.hstack([x, inter])
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         self.vary_env = detect_varying_env_cols(fit_df)
         train_tables = build_pooled_train_arrays_with_groups(
-            fit_df, self.targets, self.horizons, self.vary_env, native_nan=False, include_y_vec=True
+            fit_df, self.targets, self.horizons, self.vary_env, native_nan=False, include_y_vec=True, future=future
         )
         chosen: dict[str, float] = {}
         for h in self.horizons:
@@ -1008,7 +1220,7 @@ class PooledTabularPredictor:
             return pd.DataFrame(x, columns=self.feat_names)
         return x
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         self.vary_env = detect_varying_env_cols(fit_df)
         self.feat_names = pooled_feature_names(self.targets, self.vary_env, include_y_vec=self.include_y_vec)
         train_tables = build_pooled_train_arrays(
@@ -1018,6 +1230,7 @@ class PooledTabularPredictor:
             self.vary_env,
             native_nan=self.native_nan,
             include_y_vec=self.include_y_vec,
+            future=future,
         )
         for h in self.horizons:
             x_tr, y_dir, y_anc = train_tables[h]
@@ -1205,11 +1418,11 @@ class PooledGroupCVGBDTPredictor:
                 est.fit(x_tr, y_tr)
         return est
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         self.vary_env = detect_varying_env_cols(fit_df)
         self.feat_names = pooled_feature_names(self.targets, self.vary_env, include_y_vec=True)
         train_tables = build_pooled_train_arrays_with_groups(
-            fit_df, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True
+            fit_df, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True, future=future
         )
         best_iters: list[int] = []
         for h in self.horizons:
@@ -1277,18 +1490,51 @@ class _OnlineWellBufferMixin:
     _day_steps: list[int]
     _rows: list[list[float]]
     _col_idx: dict[str, int]
+    _future_cols: tuple[str, ...]
+    _future_rows: list[np.ndarray]
+    _future_max_h: int
     _well_dirty: bool
+    _wells_since_refit: int
+    _refit_every_wells: int
     _refit_count: int
     runtime_meta: dict[str, Any]
 
-    def _init_buffer_from_fit(self, fit_df: pd.DataFrame) -> None:
+    def _init_buffer_from_fit(
+        self,
+        fit_df: pd.DataFrame,
+        future: Mapping[str, np.ndarray] | None = None,
+    ) -> None:
         self.columns = list(fit_df.columns)
         self._col_idx = {c: i for i, c in enumerate(self.columns)}
         self._times = list(fit_df.index)
         self._day_steps = df_day_steps(fit_df).tolist()
         self._rows = fit_df.to_numpy(dtype=np.float64).tolist()
         self._well_dirty = False
+        self._wells_since_refit = 0
         self._refit_count = 0
+
+        row_well, _ = assign_well_and_community_groups(fit_df)
+        n_fit_wells = int(row_well.max() + 1) if row_well.size and int(row_well.max()) >= 0 else 0
+        self._refit_every_wells = max(8, n_fit_wells // 8) if n_fit_wells >= 40 else 1
+
+        self._future_max_h = max(int(h) for h in self.horizons)
+        if future:
+            self._future_cols = tuple(str(c) for c in future.keys())
+            first = np.asarray(next(iter(future.values())), dtype=np.float64)
+            if first.ndim == 2:
+                self._future_max_h = max(self._future_max_h, int(first.shape[1]))
+            n0 = len(fit_df)
+            tensor = np.full((n0, self._future_max_h, len(self._future_cols)), np.nan, dtype=np.float64)
+            for ci, fcol in enumerate(self._future_cols):
+                arr = np.asarray(future[fcol], dtype=np.float64)
+                if arr.ndim == 2:
+                    r = min(n0, int(arr.shape[0]))
+                    w = min(self._future_max_h, int(arr.shape[1]))
+                    tensor[:r, :w, ci] = arr[:r, :w]
+            self._future_rows = [tensor[i].copy() for i in range(n0)]
+        else:
+            self._future_cols = ()
+            self._future_rows = []
 
     def _buffer_dataframe(self) -> pd.DataFrame:
         return pd.DataFrame(
@@ -1297,23 +1543,90 @@ class _OnlineWellBufferMixin:
             columns=self.columns,
         )
 
-    def _append_step_and_check_refit(self, ts: pd.Timestamp, row: dict[str, float]) -> tuple[list[float], int, bool, bool]:
-        """Append ``(ts, row)`` causally; return ``(vec, cur_idx, is_barrier, should_refit)``."""
+    def _buffer_future_dict(self) -> dict[str, np.ndarray] | None:
+        if not self._future_cols or not self._future_rows:
+            return None
+        stacked = np.stack(self._future_rows, axis=0)  # (T, max_h, C_f)
+        return {fcol: stacked[:, :, ci] for ci, fcol in enumerate(self._future_cols)}
+
+    def _encode_future_step(self, future: pd.DataFrame | Mapping[str, Any] | None) -> np.ndarray:
+        mat = np.full((self._future_max_h, len(self._future_cols)), np.nan, dtype=np.float64)
+        if not self._future_cols or future is None:
+            return mat
+        if isinstance(future, pd.DataFrame):
+            for ci, fcol in enumerate(self._future_cols):
+                if fcol in future.columns:
+                    arr = future[fcol].to_numpy(dtype=np.float64, copy=False)
+                    w = min(self._future_max_h, int(arr.size))
+                    if w > 0:
+                        mat[:w, ci] = arr[:w]
+        elif isinstance(future, Mapping):
+            for ci, fcol in enumerate(self._future_cols):
+                if fcol in future:
+                    arr = np.asarray(future[fcol], dtype=np.float64).reshape(-1)
+                    w = min(self._future_max_h, int(arr.size))
+                    if w > 0:
+                        mat[:w, ci] = arr[:w]
+        return mat
+
+    def _append_step_and_check_refit(
+        self,
+        ts: pd.Timestamp,
+        row: dict[str, float],
+        future: pd.DataFrame | Mapping[str, Any] | None = None,
+    ) -> tuple[list[float], int, bool, bool]:
+        """Append ``(ts, row[, future])`` causally; return ``(vec, cur_idx, is_barrier, should_refit)``."""
         vec = [float(row.get(c, np.nan)) for c in self.columns]
         self._times.append(ts)
         self._day_steps.append(ts_day_step(ts))
         self._rows.append(vec)
+        if self._future_cols:
+            self._future_rows.append(self._encode_future_step(future))
         cur_idx = len(self._rows) - 1
 
         cd = vec[self._col_idx["culture_day"]]
         if not np.isfinite(cd):
-            should_refit = self._well_dirty
-            self._well_dirty = False
+            should_refit = False
+            if self._well_dirty:
+                self._wells_since_refit += 1
+                self._well_dirty = False
+                if self._wells_since_refit >= self._refit_every_wells:
+                    should_refit = True
+                    self._wells_since_refit = 0
             return vec, cur_idx, True, should_refit
 
-        should_refit = (cd == 1.0) and self._well_dirty
+        should_refit = False
+        if (cd == 1.0) and self._well_dirty:
+            self._wells_since_refit += 1
+            if self._wells_since_refit >= self._refit_every_wells:
+                should_refit = True
+                self._wells_since_refit = 0
         self._well_dirty = True
         return vec, cur_idx, False, should_refit
+
+    def _causal_post_dilution_at(self, vec: list[float], cur_idx: int, cd: float) -> tuple[float, float]:
+        if "post_dilution" in self._col_idx and "days_since_dilution" in self._col_idx:
+            return vec[self._col_idx["post_dilution"]], vec[self._col_idx["days_since_dilution"]]
+        if "dilution_event" in self._col_idx:
+            de_i = self._col_idx["dilution_event"]
+            cd_i = self._col_idx["culture_day"]
+            cur_day = self._day_steps[cur_idx]
+            for lag_k in range(12):
+                pos = cur_idx - lag_k
+                if pos < 0:
+                    break
+                if (cur_day - self._day_steps[pos]) != lag_k:
+                    break
+                ck = self._rows[pos][cd_i]
+                if not np.isfinite(ck) or abs((cd - float(lag_k)) - ck) > 1e-6:
+                    break
+                dk = self._rows[pos][de_i]
+                if np.isfinite(dk) and dk > 0.5:
+                    return 1.0, float(lag_k + 1)
+            return 0.0, 0.0
+        post_d = 1.0 if cd >= 7.0 else 0.0
+        dsd = max(0.0, cd - 6.0)
+        return post_d, dsd
 
     def _build_step_features(
         self,
@@ -1321,6 +1634,7 @@ class _OnlineWellBufferMixin:
         cur_idx: int,
         *,
         native_nan: bool,
+        future: pd.DataFrame | Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, list[float]], dict[int, tuple[np.ndarray, list[int]]]]:
         """Build default persistence outputs + strictly causal single-origin pooled features per horizon."""
         t_idx = [self._col_idx[t] for t in self.targets]
@@ -1342,8 +1656,7 @@ class _OnlineWellBufferMixin:
         cd = vec[self._col_idx["culture_day"]]
         tot = vec[self._col_idx["log_total_density"]]
         rich = vec[self._col_idx["richness"]]
-        post_d = vec[self._col_idx["post_dilution"]]
-        dsd = vec[self._col_idx["days_since_dilution"]]
+        post_d, dsd = self._causal_post_dilution_at(vec, cur_idx, cd)
         if not (np.isfinite(tot) and np.isfinite(rich)):
             return out, {}
 
@@ -1373,20 +1686,49 @@ class _OnlineWellBufferMixin:
         else:
             dtot = 0.0
 
-        env_vals = [vec[self._col_idx[c]] for c in self.vary_env]
-        if env_vals and not all(np.isfinite(v) for v in env_vals):
-            return out, {}
+        base_env_vals = [vec[self._col_idx[c]] for c in self.vary_env]
 
+        def _fut_col_vec(col: str) -> np.ndarray | None:
+            if future is None:
+                return None
+            if isinstance(future, pd.DataFrame) and col in future.columns:
+                return future[col].to_numpy(dtype=np.float64, copy=False)
+            if isinstance(future, Mapping) and col in future:
+                return np.asarray(future[col], dtype=np.float64).reshape(-1)
+            return None
+
+        fut_de_vec = _fut_col_vec("dilution_event")
         n_sp = len(self.targets)
         y_sum = float(np.sum(y_vec))
         y_vec_list = y_vec.tolist()
         per_h: dict[int, tuple[np.ndarray, list[int]]] = {}
 
         for h in self.horizons:
-            dil_h = vec[self._col_idx[dilution_col_for(h)]]
+            h_int = int(h)
+            if fut_de_vec is not None and fut_de_vec.size >= h_int:
+                sl = fut_de_vec[:h_int]
+                if np.any(np.isfinite(sl)):
+                    dil_h = 1.0 if float(np.nanmax(sl)) > 0.5 else 0.0
+                else:
+                    dil_h = float("nan")
+            elif dilution_col_for(h_int) in self._col_idx:
+                dil_h = vec[self._col_idx[dilution_col_for(h_int)]]
+            else:
+                dil_h = 1.0 if (cd < 7.0 and cd + h_int >= 7.0) else 0.0
             if not np.isfinite(dil_h):
                 continue
-            target_post_dil = 1.0 if (cd + h >= 7.0) else 0.0
+
+            env_vals: list[float] = []
+            for ci, c in enumerate(self.vary_env):
+                fv = _fut_col_vec(c)
+                if fv is not None and fv.size >= h_int and np.isfinite(fv[h_int - 1]):
+                    env_vals.append(float(fv[h_int - 1]))
+                else:
+                    env_vals.append(float(base_env_vals[ci]))
+            if env_vals and not all(np.isfinite(v) for v in env_vals):
+                continue
+
+            target_post_dil = 1.0 if (post_d > 0.5 or dil_h > 0.5) else 0.0
             rows_x: list[list[float]] = []
             active_sp: list[int] = []
             for s in range(n_sp):
@@ -1430,7 +1772,7 @@ class _OnlineWellBufferMixin:
                 rows_x.append(feat)
                 active_sp.append(s)
             if rows_x:
-                per_h[h] = (np.asarray(rows_x, dtype=np.float64), active_sp)
+                per_h[h_int] = (np.asarray(rows_x, dtype=np.float64), active_sp)
         return out, per_h
 
 
@@ -1459,12 +1801,18 @@ class ExtraTreesOnlinePredictor(_OnlineWellBufferMixin):
         self._day_steps: list[int] = []
         self._rows: list[list[float]] = []
         self._col_idx: dict[str, int] = {}
+        self._future_cols: tuple[str, ...] = ()
+        self._future_rows: list[np.ndarray] = []
+        self._future_max_h: int = max(int(h) for h in self.horizons)
         self._well_dirty: bool = False
+        self._wells_since_refit: int = 0
+        self._refit_every_wells: int = 1
         self._refit_count: int = 0
         self.runtime_meta: dict[str, Any] = {}
 
     def _fit_from_buffer(self) -> None:
         df = self._buffer_dataframe()
+        fut = self._buffer_future_dict()
         self.vary_env = detect_varying_env_cols(df)
         train_tables = build_pooled_train_arrays(
             df,
@@ -1473,6 +1821,7 @@ class ExtraTreesOnlinePredictor(_OnlineWellBufferMixin):
             self.vary_env,
             native_nan=False,
             include_y_vec=True,
+            future=fut,
         )
         new_models: dict[int, ExtraTreesRegressor] = {}
         for h in self.horizons:
@@ -1491,9 +1840,10 @@ class ExtraTreesOnlinePredictor(_OnlineWellBufferMixin):
             self.models = new_models
             self._refit_count += 1
             self.runtime_meta["online_refits"] = self._refit_count
+            self.runtime_meta["refit_every_wells"] = self._refit_every_wells
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
-        self._init_buffer_from_fit(fit_df)
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
+        self._init_buffer_from_fit(fit_df, future=future)
         self._fit_from_buffer()
 
     @staticmethod
@@ -1506,14 +1856,19 @@ class ExtraTreesOnlinePredictor(_OnlineWellBufferMixin):
         acc /= float(len(model.estimators_))
         return acc
 
-    def forecast_step(self, ts: pd.Timestamp, row: dict[str, float]) -> dict[str, list[float]]:
-        vec, cur_idx, is_barrier, should_refit = self._append_step_and_check_refit(ts, row)
+    def forecast_step(
+        self,
+        ts: pd.Timestamp,
+        row: dict[str, float],
+        future: pd.DataFrame | None = None,
+    ) -> dict[str, list[float]]:
+        vec, cur_idx, is_barrier, should_refit = self._append_step_and_check_refit(ts, row, future=future)
         if should_refit:
             self._fit_from_buffer()
         if is_barrier:
             return {t: [0.0 for _ in self.horizons] for t in self.targets}
 
-        out, per_h = self._build_step_features(vec, cur_idx, native_nan=False)
+        out, per_h = self._build_step_features(vec, cur_idx, native_nan=False, future=future)
         for hi, h in enumerate(self.horizons):
             model = self.models.get(h)
             entry = per_h.get(h)
@@ -1526,12 +1881,27 @@ class ExtraTreesOnlinePredictor(_OnlineWellBufferMixin):
                     out[self.targets[s]][hi] = float(np.clip(pv, TARGET_BOUNDS[0], TARGET_BOUNDS[1]))
         return out
 
+    def predict_probe_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
+        preds = default_persistence_matrix(batch, self.targets, self.horizons)
+        test_tables = build_pooled_test_arrays(
+            batch, self.targets, self.horizons, self.vary_env, native_nan=False, include_y_vec=True
+        )
+        for hi, h in enumerate(self.horizons):
+            model = self.models.get(h)
+            x_te, _, metas = test_tables[h]
+            if model is None or x_te.shape[0] == 0:
+                continue
+            y_hat = self._fast_et_predict(model, x_te)
+            for k, (origin_i, sp_i) in enumerate(metas):
+                preds[self.targets[sp_i]][origin_i, hi] = float(y_hat[k])
+        return enforce_zero_gating_batch(preds, batch, self.targets)
+
 
 class CatBoostOnlinePredictor(_OnlineWellBufferMixin):
     """Regime 3 strict causal well-boundary online CatBoost refit (Track III).
 
-    Selects optimal Huber boosting iteration count strictly on ``fit_df`` via community-pair-
-    grouped CV, then refits on expanding causal well history at each well boundary during
+    Selects optimal Huber boosting iteration count strictly on ``fit_df`` via community-
+    grouped CV, then refits on expanding causal well history at well boundaries during
     ``model_selection`` (native NaN handling preserved).
     """
 
@@ -1556,7 +1926,12 @@ class CatBoostOnlinePredictor(_OnlineWellBufferMixin):
         self._day_steps: list[int] = []
         self._rows: list[list[float]] = []
         self._col_idx: dict[str, int] = {}
+        self._future_cols: tuple[str, ...] = ()
+        self._future_rows: list[np.ndarray] = []
+        self._future_max_h: int = max(int(h) for h in self.horizons)
         self._well_dirty: bool = False
+        self._wells_since_refit: int = 0
+        self._refit_every_wells: int = 1
         self._refit_count: int = 0
         self.runtime_meta: dict[str, Any] = {}
 
@@ -1579,9 +1954,10 @@ class CatBoostOnlinePredictor(_OnlineWellBufferMixin):
 
     def _fit_from_buffer(self, *, calibrate_iters: bool = False) -> None:
         df = self._buffer_dataframe()
+        fut = self._buffer_future_dict()
         self.vary_env = detect_varying_env_cols(df)
         train_tables = build_pooled_train_arrays_with_groups(
-            df, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True
+            df, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True, future=fut
         )
         new_models: dict[int, _TargetCenteredRegressor] = {}
         for h in self.horizons:
@@ -1621,20 +1997,26 @@ class CatBoostOnlinePredictor(_OnlineWellBufferMixin):
             self.models = new_models
             self._refit_count += 1
             self.runtime_meta["online_refits"] = self._refit_count
+            self.runtime_meta["refit_every_wells"] = self._refit_every_wells
             self.runtime_meta["calibrated_iters"] = {str(k): v for k, v in self.best_iters.items()}
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
-        self._init_buffer_from_fit(fit_df)
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
+        self._init_buffer_from_fit(fit_df, future=future)
         self._fit_from_buffer(calibrate_iters=True)
 
-    def forecast_step(self, ts: pd.Timestamp, row: dict[str, float]) -> dict[str, list[float]]:
-        vec, cur_idx, is_barrier, should_refit = self._append_step_and_check_refit(ts, row)
+    def forecast_step(
+        self,
+        ts: pd.Timestamp,
+        row: dict[str, float],
+        future: pd.DataFrame | None = None,
+    ) -> dict[str, list[float]]:
+        vec, cur_idx, is_barrier, should_refit = self._append_step_and_check_refit(ts, row, future=future)
         if should_refit:
             self._fit_from_buffer(calibrate_iters=False)
         if is_barrier:
             return {t: [0.0 for _ in self.horizons] for t in self.targets}
 
-        out, per_h = self._build_step_features(vec, cur_idx, native_nan=True)
+        out, per_h = self._build_step_features(vec, cur_idx, native_nan=True, future=future)
         for hi, h in enumerate(self.horizons):
             model = self.models.get(h)
             entry = per_h.get(h)
@@ -1646,6 +2028,21 @@ class CatBoostOnlinePredictor(_OnlineWellBufferMixin):
                 if np.isfinite(pv):
                     out[self.targets[s]][hi] = float(np.clip(pv, TARGET_BOUNDS[0], TARGET_BOUNDS[1]))
         return out
+
+    def predict_probe_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
+        preds = default_persistence_matrix(batch, self.targets, self.horizons)
+        test_tables = build_pooled_test_arrays(
+            batch, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True
+        )
+        for hi, h in enumerate(self.horizons):
+            model = self.models.get(h)
+            x_te, _, metas = test_tables[h]
+            if model is None or x_te.shape[0] == 0:
+                continue
+            y_hat = model.predict(x_te)
+            for k, (origin_i, sp_i) in enumerate(metas):
+                preds[self.targets[sp_i]][origin_i, hi] = float(y_hat[k])
+        return enforce_zero_gating_batch(preds, batch, self.targets)
 
 
 class PerSpeciesSklearnPredictor:
@@ -1672,12 +2069,12 @@ class PerSpeciesSklearnPredictor:
         self.models: dict[tuple[int, int], tuple[StandardScaler, Any, list[int] | None]] = {}
         self.runtime_meta: dict[str, Any] = {}
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         self.vary_env = detect_varying_env_cols(fit_df)
         for si in range(len(self.targets)):
             for h in self.horizons:
                 x_tr, y_dir, y_anc, groups = build_species_train_xy_with_groups(
-                    fit_df, self.targets, si, h, self.vary_env
+                    fit_df, self.targets, si, h, self.vary_env, future=future
                 )
                 if x_tr.shape[0] < 6:
                     continue
@@ -1859,13 +2256,13 @@ class SMapPredictor:
         coef = np.linalg.solve(a_mat.T @ a_mat + reg, a_mat.T @ b_vec)
         return float(coef[0] + z0 @ coef[1:])
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         self.vary_env = detect_varying_env_cols(fit_df)
         chosen_thetas: list[float] = []
         for si in range(len(self.targets)):
             for h in self.horizons:
                 x_tr, y_dir, _, groups = build_species_train_xy_with_groups(
-                    fit_df, self.targets, si, h, self.vary_env
+                    fit_df, self.targets, si, h, self.vary_env, future=future
                 )
                 if x_tr.shape[0] < 8:
                     continue
@@ -2069,20 +2466,17 @@ class _OneStepEcologicalPulsePredictor:
         # Low-DoF post-25x-dilution 24h regrowth features starting from exact y(6+)
         return [float(y_phys[si]), inoc_s] + env_vals
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         self.vary_env = detect_varying_env_cols(fit_df)
         steps = df_day_steps(fit_df)
         _, row_group = assign_well_and_community_groups(fit_df)
+        pd_arr, dsd_arr, _, step_dil_next = extract_fit_microcosm_schedule(fit_df, self.horizons, future=future)
         n = len(fit_df)
 
         y_mat = np.column_stack([fit_df[t].to_numpy(dtype=np.float64) for t in self.targets])
         inoc_mat = np.column_stack([fit_df[inoc_col_for(t)].to_numpy(dtype=np.float64) for t in self.targets])
         cd_arr = fit_df["culture_day"].to_numpy(dtype=np.float64)
-        env_mat = (
-            np.column_stack([fit_df[c].to_numpy(dtype=np.float64) for c in self.vary_env])
-            if self.vary_env
-            else np.zeros((n, 0), dtype=np.float64)
-        )
+        env_mat = extract_fit_env_matrix_for_horizon(fit_df, self.vary_env, 1, future=future)
 
         # Fit-only robust carrying-capacity abundance scale (75th pct of linear density)
         scales: list[float] = []
@@ -2115,13 +2509,13 @@ class _OneStepEcologicalPulsePredictor:
                 if env_vals and not all(np.isfinite(v) for v in env_vals):
                     continue
                 act = (np.isfinite(inoc_mat[i]) & (inoc_mat[i] > 0.0)).astype(np.float64)
-                if cd == 6.0:
+                if step_dil_next[i] > 0.5:
                     y_phys = apply_physical_dilution(y_vec) * act
                     dxs.append(self._dil_features(y_phys, si, float(inoc_s), env_vals))
                     dys.append(float(y_next - y_phys[si]))
                 else:
-                    post_d = 1.0 if cd >= 7.0 else 0.0
-                    dsd = max(0.0, cd - 6.0)
+                    post_d = float(pd_arr[i]) if np.isfinite(pd_arr[i]) else (1.0 if cd >= 7.0 else 0.0)
+                    dsd = float(dsd_arr[i]) if np.isfinite(dsd_arr[i]) else max(0.0, cd - 6.0)
                     xs.append(self._grow_features(y_vec * act, si, float(inoc_s), float(cd), post_d, dsd, env_vals))
                     ys.append(float(y_next - y_vec[si]))
                     gs.append(int(max(row_group[i], 0)))
@@ -2173,28 +2567,41 @@ class _OneStepEcologicalPulsePredictor:
         y0_mat = np.column_stack([batch.current(t) for t in self.targets])
         inoc_mat = np.column_stack([batch.current(inoc_col_for(t)) for t in self.targets])
         cd0 = batch.current("culture_day")
-        env_mat = (
-            np.column_stack([batch.current(c) for c in self.vary_env])
-            if self.vary_env
-            else np.zeros((n_orig, 0), dtype=np.float64)
-        )
+        pd0, dsd0, _ = extract_batch_microcosm_schedule(batch, self.horizons)
         max_h = max(self.horizons)
         h_to_idx = {h: hi for hi, h in enumerate(self.horizons)}
+        has_fut_dil = batch.has_known_future and ("dilution_event" in set(batch.future_columns))
+        fut_dil_traj = (
+            batch.future_trajectory(["dilution_event"], max_h=max_h)[:, :, 0]
+            if has_fut_dil
+            else None
+        )
+        env_by_step = {
+            step: extract_batch_env_matrix_for_horizon(batch, self.vary_env, step)
+            for step in range(1, max_h + 1)
+        }
 
         for i in range(n_orig):
             if not (np.isfinite(cd0[i]) and np.all(np.isfinite(y0_mat[i]))):
                 continue
-            env_vals = env_mat[i].tolist() if self.vary_env else []
-            if env_vals and not all(np.isfinite(v) for v in env_vals):
-                continue
             inoc_v = inoc_mat[i]
             act = (np.isfinite(inoc_v) & (inoc_v > 0.0)).astype(np.float64)
             y_cur = safe_clip(y0_mat[i]) * act
+            post_d_cur = float(pd0[i]) if np.isfinite(pd0[i]) else (1.0 if cd0[i] >= 7.0 else 0.0)
+            dsd_cur = float(dsd0[i]) if np.isfinite(dsd0[i]) else max(0.0, float(cd0[i]) - 6.0)
 
             for step in range(1, max_h + 1):
+                env_vals = env_by_step[step][i].tolist() if self.vary_env else []
+                if env_vals and not all(np.isfinite(v) for v in env_vals):
+                    break
                 cd_step = float(cd0[i]) + float(step - 1)
+                if fut_dil_traj is not None and np.isfinite(fut_dil_traj[i, step - 1]):
+                    is_dil = bool(fut_dil_traj[i, step - 1] > 0.5)
+                else:
+                    is_dil = bool(cd_step == 6.0)
+
                 y_next = np.zeros(n_sp, dtype=np.float64)
-                if cd_step == 6.0:
+                if is_dil:
                     y_phys = apply_physical_dilution(y_cur) * act
                     for si in range(n_sp):
                         if act[si] < 0.5:
@@ -2209,9 +2616,9 @@ class _OneStepEcologicalPulsePredictor:
                             feat_d = self._dil_features(y_phys, si, float(inoc_v[si]), env_vals)
                             dy = float(rg_d.predict(sc_d.transform([feat_d]))[0])
                         y_next[si] = float(np.clip(y_phys[si] + dy, TARGET_BOUNDS[0], TARGET_BOUNDS[1]))
+                    post_d_cur = 1.0
+                    dsd_cur = 1.0
                 else:
-                    post_d = 1.0 if cd_step >= 7.0 else 0.0
-                    dsd = max(0.0, cd_step - 6.0)
                     for si in range(n_sp):
                         if act[si] < 0.5:
                             continue
@@ -2220,9 +2627,11 @@ class _OneStepEcologicalPulsePredictor:
                             y_next[si] = y_cur[si]
                             continue
                         sc, rg = entry
-                        feat = self._grow_features(y_cur, si, float(inoc_v[si]), cd_step, post_d, dsd, env_vals)
+                        feat = self._grow_features(y_cur, si, float(inoc_v[si]), cd_step, post_d_cur, dsd_cur, env_vals)
                         dy = float(rg.predict(sc.transform([feat]))[0])
                         y_next[si] = float(np.clip(y_cur[si] + dy, TARGET_BOUNDS[0], TARGET_BOUNDS[1]))
+                    if post_d_cur > 0.5:
+                        dsd_cur += 1.0
                 y_cur = y_next
                 if step in h_to_idx:
                     hi = h_to_idx[step]
@@ -2323,20 +2732,17 @@ class PySINDyDiscretePulsePredictor:
     def _dil_features(y_phys: np.ndarray, si: int, inoc_s: float, env_vals: list[float]) -> list[float]:
         return [float(y_phys[si]), inoc_s] + env_vals
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         self.vary_env = detect_varying_env_cols(fit_df)
         steps = df_day_steps(fit_df)
         _, row_group = assign_well_and_community_groups(fit_df)
+        pd_arr, _, _, step_dil_next = extract_fit_microcosm_schedule(fit_df, self.horizons, future=future)
         n = len(fit_df)
 
         y_mat = np.column_stack([fit_df[t].to_numpy(dtype=np.float64) for t in self.targets])
         inoc_mat = np.column_stack([fit_df[inoc_col_for(t)].to_numpy(dtype=np.float64) for t in self.targets])
         cd_arr = fit_df["culture_day"].to_numpy(dtype=np.float64)
-        env_mat = (
-            np.column_stack([fit_df[c].to_numpy(dtype=np.float64) for c in self.vary_env])
-            if self.vary_env
-            else np.zeros((n, 0), dtype=np.float64)
-        )
+        env_mat = extract_fit_env_matrix_for_horizon(fit_df, self.vary_env, 1, future=future)
 
         ps_mod = None
         try:
@@ -2372,12 +2778,12 @@ class PySINDyDiscretePulsePredictor:
                 if env_vals and not all(np.isfinite(v) for v in env_vals):
                     continue
                 act = (np.isfinite(inoc_mat[i]) & (inoc_mat[i] > 0.0)).astype(np.float64)
-                if cd == 6.0:
+                if step_dil_next[i] > 0.5:
                     y_phys = apply_physical_dilution(y_vec) * act
                     dxs.append(self._dil_features(y_phys, si, float(inoc_s), env_vals))
                     dys.append(float(y_next - y_phys[si]))
                 else:
-                    post_d = 1.0 if cd >= 7.0 else 0.0
+                    post_d = float(pd_arr[i]) if np.isfinite(pd_arr[i]) else (1.0 if cd >= 7.0 else 0.0)
                     st_v, ctrl_v = self._state_control(y_vec * act, float(inoc_s), float(cd), post_d, env_vals)
                     xs_state.append(st_v)
                     us_ctrl.append(ctrl_v)
@@ -2489,28 +2895,39 @@ class PySINDyDiscretePulsePredictor:
         y0_mat = np.column_stack([batch.current(t) for t in self.targets])
         inoc_mat = np.column_stack([batch.current(inoc_col_for(t)) for t in self.targets])
         cd0 = batch.current("culture_day")
-        env_mat = (
-            np.column_stack([batch.current(c) for c in self.vary_env])
-            if self.vary_env
-            else np.zeros((n_orig, 0), dtype=np.float64)
-        )
+        pd0, _, _ = extract_batch_microcosm_schedule(batch, self.horizons)
         max_h = max(self.horizons)
         h_to_idx = {h: hi for hi, h in enumerate(self.horizons)}
+        has_fut_dil = batch.has_known_future and ("dilution_event" in set(batch.future_columns))
+        fut_dil_traj = (
+            batch.future_trajectory(["dilution_event"], max_h=max_h)[:, :, 0]
+            if has_fut_dil
+            else None
+        )
+        env_by_step = {
+            step: extract_batch_env_matrix_for_horizon(batch, self.vary_env, step)
+            for step in range(1, max_h + 1)
+        }
 
         for i in range(n_orig):
             if not (np.isfinite(cd0[i]) and np.all(np.isfinite(y0_mat[i]))):
                 continue
-            env_vals = env_mat[i].tolist() if self.vary_env else []
-            if env_vals and not all(np.isfinite(v) for v in env_vals):
-                continue
             inoc_v = inoc_mat[i]
             act = (np.isfinite(inoc_v) & (inoc_v > 0.0)).astype(np.float64)
             y_cur = safe_clip(y0_mat[i]) * act
+            post_d_cur = float(pd0[i]) if np.isfinite(pd0[i]) else (1.0 if cd0[i] >= 7.0 else 0.0)
 
             for step in range(1, max_h + 1):
+                env_vals = env_by_step[step][i].tolist() if self.vary_env else []
+                if env_vals and not all(np.isfinite(v) for v in env_vals):
+                    break
                 cd_step = float(cd0[i]) + float(step - 1)
+                if fut_dil_traj is not None and np.isfinite(fut_dil_traj[i, step - 1]):
+                    is_dil = bool(fut_dil_traj[i, step - 1] > 0.5)
+                else:
+                    is_dil = bool(cd_step == 6.0)
                 y_next = np.zeros(n_sp, dtype=np.float64)
-                if cd_step == 6.0:
+                if is_dil:
                     y_phys = apply_physical_dilution(y_cur) * act
                     for si in range(n_sp):
                         if act[si] < 0.5:
@@ -2525,8 +2942,8 @@ class PySINDyDiscretePulsePredictor:
                             feat_d = self._dil_features(y_phys, si, float(inoc_v[si]), env_vals)
                             dy = float(rg_d.predict(sc_d.transform([feat_d]))[0])
                         y_next[si] = float(np.clip(y_phys[si] + dy, TARGET_BOUNDS[0], TARGET_BOUNDS[1]))
+                    post_d_cur = 1.0
                 else:
-                    post_d = 1.0 if cd_step >= 7.0 else 0.0
                     for si in range(n_sp):
                         if act[si] < 0.5:
                             continue
@@ -2535,7 +2952,7 @@ class PySINDyDiscretePulsePredictor:
                             y_next[si] = y_cur[si]
                             continue
                         kind, obj, sc, payload = entry
-                        st_v, ctrl_v = self._state_control(y_cur, float(inoc_v[si]), cd_step, post_d, env_vals)
+                        st_v, ctrl_v = self._state_control(y_cur, float(inoc_v[si]), cd_step, post_d_cur, env_vals)
                         z_row = sc.transform(np.asarray([st_v + ctrl_v], dtype=np.float64))
                         if kind == "pysindy_sindy":
                             sp_col, y_mean = payload
@@ -2577,13 +2994,13 @@ class AutoGluonTabularPooledPredictor:
         self._tmp_root: Path | None = None
         self.runtime_meta: dict[str, Any] = {}
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         from autogluon.tabular import TabularPredictor  # type: ignore[import-not-found]
 
         self.vary_env = detect_varying_env_cols(fit_df)
         self.feat_names = pooled_feature_names(self.targets, self.vary_env, include_y_vec=True)
         train_tables = build_pooled_train_arrays(
-            fit_df, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True
+            fit_df, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True, future=future
         )
         self._tmp_root = Path(tempfile.mkdtemp(prefix="ecogym_ag_micro_"))
         cpus = self.n_jobs if self.n_jobs > 0 else max(1, min(4, os.cpu_count() or 1))
@@ -2615,21 +3032,22 @@ class AutoGluonTabularPooledPredictor:
         test_tables = build_pooled_test_arrays(
             batch, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True
         )
-        try:
-            for hi, h in enumerate(self.horizons):
-                model = self.models.get(h)
-                x_te, _, metas = test_tables[h]
-                if model is None or x_te.shape[0] == 0:
-                    continue
-                df_te = pd.DataFrame(x_te, columns=self.feat_names)
-                y_hat = np.asarray(model.predict(df_te), dtype=np.float64).reshape(-1)
-                for k, (origin_i, sp_i) in enumerate(metas):
-                    preds[self.targets[sp_i]][origin_i, hi] = float(y_hat[k])
-        finally:
-            if self._tmp_root is not None:
-                shutil.rmtree(self._tmp_root, ignore_errors=True)
-                self._tmp_root = None
+        for hi, h in enumerate(self.horizons):
+            model = self.models.get(h)
+            x_te, _, metas = test_tables[h]
+            if model is None or x_te.shape[0] == 0:
+                continue
+            df_te = pd.DataFrame(x_te, columns=self.feat_names)
+            y_hat = np.asarray(model.predict(df_te), dtype=np.float64).reshape(-1)
+            for k, (origin_i, sp_i) in enumerate(metas):
+                preds[self.targets[sp_i]][origin_i, hi] = float(y_hat[k])
         return enforce_zero_gating_batch(preds, batch, self.targets)
+
+    def close(self) -> None:
+        self.models.clear()
+        if self._tmp_root is not None:
+            shutil.rmtree(self._tmp_root, ignore_errors=True)
+            self._tmp_root = None
 
 
 # ---------------------------------------------------------------------------
@@ -2692,6 +3110,20 @@ def _method_registry(
             "builder": "expert_equal_history",
             "requires": None,
             "meta": {"family": "builtin"},
+        },
+        "past_only_expert": {
+            "regime": "R1_cal_fit",
+            "track": TRACK_BUILTIN,
+            "builder": "past_only_expert",
+            "requires": None,
+            "meta": {"family": "builtin", "past_only": True},
+        },
+        "past_only_expert_equal_history": {
+            "regime": "R2_static",
+            "track": TRACK_BUILTIN,
+            "builder": "past_only_expert_equal_history",
+            "requires": None,
+            "meta": {"family": "builtin", "past_only": True},
         },
         # Track II: Univariate lower bound & pooled linear
         "Univar_AR1": {
@@ -2925,12 +3357,58 @@ SMOKE_CPU_METHODS: tuple[str, ...] = (
     "ExtraTrees_Online",
 )
 
-ALL_CPU_METHODS: tuple[str, ...] = DEFAULT_CPU_METHODS + ("AutoGluon_Tabular_Pooled",)
+SMOKE_CPU_METHODS_V2: tuple[str, ...] = (
+    "naive",
+    "past_only_expert_equal_history",
+    "expert_equal_history",
+    "Pooled_Ridge",
+    "Pooled_ET_Direct",
+    "CatBoost_Pooled_Huber",
+    "LightGBM_Pooled",
+    "MAR1_Gompertz_Pulse",
+    "ExtraTrees_Online",
+)
+
+DEFAULT_CPU_METHODS_V2: tuple[str, ...] = (
+    "naive",
+    "recipe_seed_eq",
+    "past_only_expert_equal_history",
+    "expert_equal_history",
+    "Univar_AR1",
+    "Pooled_Ridge",
+    "Pooled_ET_Direct",
+    "Pooled_ET_Residual",
+    "CatBoost_Pooled_RMSE",
+    "CatBoost_Pooled_Huber",
+    "LightGBM_Pooled",
+    "XGBoost_Pooled",
+    "SVR_RBF",
+    "GPR_Matern_White",
+    "Huber_a10",
+    "EDM_SMap",
+    "MDR_SMap_EN",
+    "MAR1_Gompertz_Pulse",
+    "gLV_Abundance_Pulse",
+    "PySINDy_Discrete_Pulse",
+    "ExtraTrees_Online",
+    "CatBoost_Online",
+)
+
+ALL_CPU_METHODS: tuple[str, ...] = (
+    DEFAULT_CPU_METHODS
+    + ("past_only_expert", "past_only_expert_equal_history", "AutoGluon_Tabular_Pooled")
+)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run CPU external baselines for microcosm_algae_b1_2026 and microcosm_algae_b2_2026 (model_selection ONLY)."
+        description="Run CPU external baselines for microcosm algae datasets (model_selection ONLY)."
+    )
+    parser.add_argument(
+        "--protocol",
+        choices=("v1", "v2"),
+        default="v1",
+        help="Benchmark protocol: v1 (legacy archive) or v2 (Control World Model, known-future + audits).",
     )
     parser.add_argument(
         "--mode",
@@ -2941,8 +3419,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--datasets",
         nargs="+",
-        default=list(MICROCOSM_DATASETS),
-        help=f"Microcosm dataset(s) to evaluate (space or comma separated). Default: {','.join(MICROCOSM_DATASETS)}",
+        default=None,
+        help="Microcosm dataset(s) to evaluate (space or comma separated). Default depends on --protocol.",
     )
     parser.add_argument(
         "--methods",
@@ -2963,6 +3441,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional cap on scored origins per task (for smoke tests).",
     )
     parser.add_argument(
+        "--probe-sample-size",
+        type=int,
+        default=64,
+        help="Origin subsample size for v2 counterfactual probes (default: 64).",
+    )
+    parser.add_argument(
         "--n-folds",
         type=int,
         default=None,
@@ -2977,8 +3461,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--results-dir",
         type=Path,
-        default=DEFAULT_RESULTS_DIR,
-        help="Output directory for standardized per-method JSON files.",
+        default=None,
+        help=f"Output directory for standardized per-method JSON files (default: {DEFAULT_RESULTS_DIR} for v1, results_v2_control for v2).",
     )
     parser.add_argument(
         "--data-root",
@@ -3034,15 +3518,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(m)
         return 0
 
-    datasets = _parse_csv_or_list(args.datasets)
+    protocol = str(args.protocol)
+    valid_ds = MICROCOSM_DATASETS + MICROCOSM_DATASETS_V2
+    datasets = (
+        _parse_csv_or_list(args.datasets)
+        if args.datasets
+        else list(datasets_for_protocol(protocol, domain="microcosm"))
+    )
     for ds in datasets:
-        if ds not in MICROCOSM_DATASETS:
+        if ds not in valid_ds:
             print(
-                f"ERROR: unknown dataset {ds!r}; expected subset of {MICROCOSM_DATASETS}",
+                f"ERROR: unknown dataset {ds!r}; expected subset of {valid_ds}",
                 file=sys.stderr,
             )
             return 2
 
+    results_dir = args.results_dir if args.results_dir is not None else default_results_dir(protocol)
     n_folds = int(args.n_folds) if args.n_folds is not None else (2 if args.mode == "smoke" else 5)
     registry = _method_registry(
         automl_time_limit=args.automl_time_limit,
@@ -3052,6 +3543,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.methods is not None:
         methods = _parse_csv_or_list(args.methods)
+    elif protocol == "v2":
+        if args.mode == "smoke":
+            methods = list(SMOKE_CPU_METHODS_V2)
+        else:
+            methods = list(DEFAULT_CPU_METHODS_V2)
+            if args.include_automl and "AutoGluon_Tabular_Pooled" not in methods:
+                methods.append("AutoGluon_Tabular_Pooled")
     elif args.mode == "smoke":
         methods = list(SMOKE_CPU_METHODS)
     else:
@@ -3068,9 +3566,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     seeds = _parse_seeds(args.seed, args.seeds)
     hw = detect_hardware("cpu")
     print(
-        f"[microcosm_cpu] mode={args.mode} | Hardware={hw['label']} | datasets={datasets} | "
+        f"[microcosm_cpu] protocol={protocol} | mode={args.mode} | Hardware={hw['label']} | datasets={datasets} | "
         f"methods={len(methods)} | n_folds={n_folds} | n_jobs={args.n_jobs} | seeds={seeds} | "
-        f"results_dir={args.results_dir}",
+        f"results_dir={results_dir}",
         flush=True,
     )
 
@@ -3099,10 +3597,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     track=track,
                     reason=reason,
                     hardware=hw,
-                    results_dir=args.results_dir,
+                    results_dir=results_dir,
                     extra_meta={**base_meta, "missing_package": req},
                 )
-                print(f"  [SKIP] {method:24s} ({regime:9s}, {track}) -> {reason}", flush=True)
+                print(f"  [SKIP] {method:30s} ({regime:9s}, {track}) -> {reason}", flush=True)
                 continue
 
             payload = evaluate_dataset(
@@ -3112,13 +3610,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 regime=regime,
                 track=track,
                 hardware=hw,
-                results_dir=args.results_dir,
+                results_dir=results_dir,
                 data_root=args.data_root,
                 force=args.force,
                 seed=seeds[0],
                 seeds=seeds if len(seeds) > 1 else None,
                 tasks=ds_tasks,
                 max_origins=args.max_origins,
+                probe_sample_size=args.probe_sample_size,
                 checkpoint_tasks=not args.no_checkpoint,
                 extra_meta=base_meta,
             )
@@ -3133,9 +3632,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             tr_s = f"{tr:+.4f}" if isinstance(tr, (int, float)) else "  None"
             ho_s = f"{ho:+.4f}" if isinstance(ho, (int, float)) else "  None"
             al_s = f"{al:+.4f}" if isinstance(al, (int, float)) else "  None"
+            probe_sum = payload.get("probe_summary") or {}
+            probe_tag = ""
+            if isinstance(probe_sum, Mapping) and probe_sum.get("pass_rate") is not None:
+                probe_tag = f" | probe={100.0 * float(probe_sum['pass_rate']):4.0f}%"
             print(
-                f"  [{st.upper():4s}] {method:24s} ({regime:9s}) | "
-                f"train={tr_s} holdout={ho_s} all={al_s} | cov_min={cov:.3f} | {sec:.2f}s",
+                f"  [{st.upper():4s}] {method:30s} ({regime:9s}) | "
+                f"train={tr_s} holdout={ho_s} all={al_s}{probe_tag} | cov_min={cov:.3f} | {sec:.2f}s",
                 flush=True,
             )
             if st != "ok" and payload.get("error"):

@@ -1,0 +1,37 @@
+# USGS Continuous Hourly River Suite: 8 training gauges + 2 geographically distinct holdout basins.
+# Breaks the "only greenhouse is 1h" confound with full signed-rank statistical power (N=8).
+id = "aquatics.usgs.hourly@1"
+title = "USGS 小时河流水质与径流套件（8 训练站 + 2 留出流域，符号秩 + 物理探针门控）"
+repeats = 2
+notes = """
+Training (8 geographically diverse low-ice US river gauges verified for 2023-2024 00010/00300/00060):
+  USGS_01463500 (Delaware, NJ), USGS_01646500 (Potomac, DC), USGS_02110500 (Waccamaw, SC),
+  USGS_02301500 (Alafia, FL), USGS_02336300 (Peachtree Creek, GA), USGS_03378500 (Wabash, IN),
+  USGS_08062500 (Trinity nr Rosser, TX), USGS_11447650 (Sacramento, CA).
+Holdout (2 distinct continental / maritime basins):
+  USGS_06934500 (Missouri at Hermann, MO), USGS_14211720 (Willamette at Portland, OR).
+Enforces physical counterfactual probes and <= 5% pre-clip water-physics violation rate.
+"""
+train = [
+    "aquatics.usgs.river@1",
+    "aquatics.usgs.river@1:USGS_01646500",
+    "aquatics.usgs.river@1:USGS_02110500",
+    "aquatics.usgs.river@1:USGS_02301500",
+    "aquatics.usgs.river@1:USGS_02336300",
+    "aquatics.usgs.river@1:USGS_03378500",
+    "aquatics.usgs.river@1:USGS_08062500",
+    "aquatics.usgs.river@1:USGS_11447650",
+]
+holdout = [
+    "aquatics.usgs.river@1:USGS_06934500",
+    "aquatics.usgs.river@1:USGS_14211720",
+]
+
+[gates]
+test = "signed_rank"
+min_delta = 0.005
+confidence = 0.95
+resamples = 2000
+task_cap = 0.03
+require_probes = true
+max_diagnostic_violation_rate = 0.05

@@ -46,7 +46,7 @@ from ..evaluation.gates import objective_interval
 from ..evaluation.harness import Bench, Evaluation, StageData
 from ..protocol.baselines import baseline_values
 from ..protocol.origins import blocks, eligible
-from ..protocol.partitions import Partitions
+from ..protocol.partitions import SEALED_STAGES, Partitions
 from ..protocol.views import SealedAccess, open_stage
 from ..solvers.base import Genome
 from .agent import Cancelled
@@ -117,6 +117,14 @@ class Stream:
     future_columns: tuple[str, ...] = ()
     fit_future: np.ndarray | None = None  # (T_fit, max_h, C_fut), NaN when t + h >= fit_end
     stage_future: np.ndarray | None = None  # (T_stage, max_h, C_fut), NaN when t + h >= stage_end
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ProbeScenario:
+    """One counterfactual probe perturbation group evaluated inside ``run_predictor_scenarios``."""
+
+    ask: np.ndarray  # sorted indices into base_stream.time
+    stage_future: np.ndarray | None = None  # (T_stage, max_h, C_fut), same length as base_stream.time
 
 
 def episode_of(bench: Bench) -> str:
@@ -648,6 +656,8 @@ def _execute_judge_tool_call(
     position: int | None,
     timeout: float,
     cancel: threading.Event | None,
+    stage_future_override: np.ndarray | None = None,
+    probe_positions: np.ndarray | None = None,
 ) -> dict[str, Any]:
     if broker is None:
         return {"ok": False, "error": "model broker is unavailable"}
@@ -657,13 +667,19 @@ def _execute_judge_tool_call(
     if not method:
         return {"ok": False, "error": "missing model tool method"}
     try:
-        # Intentionally pass raw stage arrays WITHOUT stream.ask so the broker can never
-        # filter dense stage warmup by scored origins.
+        # Normal judging intentionally passes raw stage arrays WITHOUT stream.ask so the broker can
+        # never filter dense stage warmup by scored origins. Only non-sealed probe scenarios supply
+        # explicit probe_positions.
         extra_future: dict[str, Any] = {}
-        if stream.future_columns or stream.stage_future is not None or stream.fit_future is not None:
+        eff_stage_future = stage_future_override if stage_future_override is not None else stream.stage_future
+        if stream.future_columns or eff_stage_future is not None or stream.fit_future is not None:
             extra_future["future_columns"] = stream.future_columns
             extra_future["fit_future"] = stream.fit_future
-            extra_future["stage_future"] = stream.stage_future
+            extra_future["stage_future"] = eff_stage_future
+        if probe_positions is not None:
+            if stream.stage in SEALED_STAGES:
+                raise PermissionError(f"probe_positions cannot be used on sealed stage {stream.stage}")
+            extra_future["probe_positions"] = probe_positions
         return broker.handle_judge_call(
             method,
             payload,
@@ -982,6 +998,556 @@ def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], 
     )
 
 
+def _extract_reply_matrix(reply: dict[str, Any], targets: Sequence[str], horizons: Sequence[int]) -> np.ndarray:
+    mat = np.full((len(targets), len(horizons)), np.nan, dtype=np.float64)
+    values = reply.get("values") if isinstance(reply.get("values"), dict) else {}
+    for t, target in enumerate(targets):
+        found = values.get(target)
+        for h, value in enumerate(found[: len(horizons)] if isinstance(found, list) else []):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                mat[t, h] = float(value)
+    return mat
+
+
+def run_predictor_scenarios(
+    program_dir: Path,
+    base_stream: Stream,
+    scenarios: Sequence[ProbeScenario],
+    spec: dict[str, Any],
+    runtime: Runtime,
+    *,
+    limits: Limits | None = None,
+    step: str = "1h",
+    cancel: threading.Event | None = None,
+    model_context: Any | None = None,
+    base_predicted: dict[int, np.ndarray] | None = None,
+) -> list[Run]:
+    """Fit ONE predictor in ONE sandbox subprocess and evaluate multiple counterfactual probe scenarios.
+
+    - Strictly prohibited on ``SEALED_STAGES``.
+    - Runs ``fit()`` once and clones the fitted predictor across scenarios (with automatic re-fit fallback
+      for un-deepcopyable custom predictors).
+    - For stateless ``forecast()`` predictors (verified via a 1-point check against ``base_predicted`` when
+      available), skips unasked steps via batch ``rows`` append and evaluates ONLY the asked probe origins.
+    - For stateful ``forecast()`` or ``forecast_step()`` predictors, streams the unperturbed stage once and
+      evaluates each scenario via non-mutating ``probe_at`` clones at asked origins.
+    - Passes explicit ``probe_positions`` to ``ModelBroker`` so TSFM GPU inference computes ONLY the asked
+      probe origins instead of full 683-1,101 step dense stage warmups per perturbation.
+    """
+
+    if base_stream.stage in SEALED_STAGES:
+        raise PermissionError(f"run_predictor_scenarios cannot access sealed stage {base_stream.stage}")
+    if not scenarios:
+        return []
+    limits = limits or Limits()
+    try:
+        with judge_governor().slot(cancel=cancel):
+            work = Path(tempfile.mkdtemp(prefix="judge-probes-", dir=scratch_root()))
+            try:
+                run_dir = work / "program"
+                _fresh_copy(Path(program_dir).resolve(), run_dir)
+                return _run_scenarios_in(
+                    run_dir,
+                    work / "program.sb",
+                    base_stream,
+                    scenarios,
+                    spec,
+                    runtime,
+                    limits=limits,
+                    step=step,
+                    cancel=cancel,
+                    model_context=model_context,
+                    base_predicted=base_predicted,
+                )
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+    except SlotCancelled:
+        raise Cancelled("judging was cancelled") from None
+
+
+def _run_scenarios_in(
+    run_dir: Path,
+    profile: Path,
+    base_stream: Stream,
+    scenarios: Sequence[ProbeScenario],
+    spec: dict[str, Any],
+    runtime: Runtime,
+    *,
+    limits: Limits,
+    step: str,
+    cancel: threading.Event | None,
+    model_context: Any | None = None,
+    base_predicted: dict[int, np.ndarray] | None = None,
+) -> list[Run]:
+    shutil.copyfile(resources.files("ecogym.episodes").joinpath("predictor_runner.py"), run_dir / RUNNER)
+    (run_dir / "tmp").mkdir(exist_ok=True)
+    fit_future_file: str | None = None
+    if base_stream.future_columns and base_stream.fit_future is not None and base_stream.fit_future.size > 50_000:
+        fit_future_file = "_ecogym_fit_future.npz"
+        with (run_dir / fit_future_file).open("wb") as fstream:
+            np.savez(fstream, values=np.ascontiguousarray(base_stream.fit_future, dtype=np.float64))
+    models_active = bool(model_context is not None and getattr(model_context, "enabled", False))
+    protocol = judge_protocol_for(models_active)
+    ipc_dir: Path | None = None
+    broker: Any = None
+    session_id: str | None = None
+    tool_call_limit = DEFAULT_TOOL_CALL_SECONDS
+    warmup_call_limit = DEFAULT_TSFM_WARMUP_SECONDS
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(run_dir),
+        "TMPDIR": str(run_dir / "tmp"),
+        "LANG": "en_US.UTF-8",
+        "PYTHONHASHSEED": "0",
+        **thread_limits(JUDGE_THREADS),
+    }
+    if models_active:
+        from .models import IPC_DIRNAME, JUDGE_IPC_DIR_ENV, JUDGE_RPC_ENV, install_judge_shim
+
+        install_judge_shim(run_dir)
+        ipc_dir = run_dir / IPC_DIRNAME
+        ipc_dir.mkdir(parents=True, exist_ok=True)
+        env[JUDGE_RPC_ENV] = "1"
+        env[JUDGE_IPC_DIR_ENV] = str(ipc_dir)
+        session_id = f"judge-probe-{uuid.uuid4().hex[:12]}"
+        broker = getattr(model_context, "broker", None)
+        if broker is None and callable(getattr(model_context, "ensure_broker", None)):
+            broker = model_context.ensure_broker(start_http=False, cancel=cancel)
+        raw_tc = getattr(model_context, "tool_call_seconds", DEFAULT_TOOL_CALL_SECONDS)
+        if isinstance(raw_tc, (int, float)) and not isinstance(raw_tc, bool) and math.isfinite(raw_tc) and raw_tc > 0:
+            tool_call_limit = float(raw_tc)
+        raw_warmup = getattr(model_context, "warmup_call_seconds", None)
+        if (
+            isinstance(raw_warmup, (int, float))
+            and not isinstance(raw_warmup, bool)
+            and math.isfinite(raw_warmup)
+            and raw_warmup > 0
+        ):
+            warmup_call_limit = float(raw_warmup)
+        elif tool_call_limit >= 60.0:
+            warmup_call_limit = max(tool_call_limit, DEFAULT_TSFM_WARMUP_SECONDS)
+        else:
+            warmup_call_limit = tool_call_limit
+
+    stderr = profile.with_suffix(".stderr")
+    argv = confine_program(run_dir, runtime, profile, [str(runtime.python), "-P", "-s", "-B", RUNNER], logs=(stderr,))
+    targets, horizons = spec["targets"], spec["horizons"]
+    predicted_list = [
+        np.full((len(targets), len(horizons), int(scen.ask.size)), np.nan, dtype=np.float64)
+        for scen in scenarios
+    ]
+    errors: list[str] = []
+    started = time.monotonic()
+    deadline = started + limits.total_seconds
+    program = _Program(argv, run_dir, env, stderr)
+    limit, stopped, over = [deadline + WRITE_GRACE], [], threading.Event()
+    threading.Thread(
+        target=_watch, args=(program, limit, cancel, stopped, over), daemon=True, name="judge-probe-watchdog"
+    ).start()
+
+    status, fit_seconds = "ok", None
+    model_tool_seconds = 0.0
+    model_cache_hits = 0
+    model_cache_misses = 0
+    tool_extension_used = 0.0
+    max_tool_extension = (
+        max(limits.total_seconds, warmup_call_limit * 2.0)
+        if limits.total_seconds >= 60.0
+        else max(limits.total_seconds, tool_call_limit)
+    )
+    active_stage_future: np.ndarray | None = base_stream.stage_future
+    active_probe_positions: np.ndarray | None = None
+
+    def stop_if_cancelled() -> None:
+        nonlocal status
+        if cancel is not None and cancel.is_set():
+            status = "cancelled"
+            raise Cancelled("judging was cancelled")
+
+    def await_reply(py_budget: float, position: int | None) -> dict[str, Any] | None:
+        nonlocal status, deadline, model_tool_seconds, model_cache_hits, model_cache_misses, tool_extension_used
+        py_remaining = max(0.01, float(py_budget))
+        while True:
+            stop_if_cancelled()
+            total_remaining = deadline - time.monotonic()
+            if py_remaining <= 0 or total_remaining <= 0:
+                return {"op": "timeout"}
+            wait_started = time.monotonic()
+            msg = program.reply(min(py_remaining, total_remaining), cancel)
+            py_spent = max(0.0, time.monotonic() - wait_started)
+            stop_if_cancelled()
+            if msg is None or msg.get("op") != "tool_call":
+                return msg
+            py_remaining -= py_spent
+            if not models_active or ipc_dir is None or session_id is None:
+                if not program.send({
+                    "op": "tool_result",
+                    "call_id": msg.get("call_id"),
+                    "ok": False,
+                    "error": "model tools are disabled in this run",
+                }):
+                    return None
+                continue
+            tc_started = time.monotonic()
+            req_method = str(msg.get("method") or "").strip()
+            req_payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+            is_stage_warmup = (
+                req_method == "forecast_tsfm"
+                and req_payload.get("source") == "raw_history"
+                and position is not None
+                and position >= 0
+            )
+            per_call_cap = warmup_call_limit if is_stage_warmup else tool_call_limit
+            ext_remaining = max(0.0, max_tool_extension - tool_extension_used)
+            tc_remaining = (deadline - tc_started) + ext_remaining
+            if tc_remaining <= 0:
+                return {"op": "timeout"}
+            call_timeout = min(per_call_cap, tc_remaining)
+            limit[0] = max(limit[0], tc_started + call_timeout + WRITE_GRACE)
+            try:
+                with judge_governor().yield_slot(cancel=cancel):
+                    response = _execute_judge_tool_call(
+                        broker=broker,
+                        model_context=model_context,
+                        request=msg,
+                        session_id=session_id,
+                        ipc_dir=ipc_dir,
+                        stream=base_stream,
+                        step=step,
+                        spec=spec,
+                        position=position,
+                        timeout=call_timeout,
+                        cancel=cancel,
+                        stage_future_override=active_stage_future,
+                        probe_positions=active_probe_positions,
+                    )
+                    limit[0] = float("inf")
+            except SlotCancelled:
+                status = "cancelled"
+                raise Cancelled("judging was cancelled") from None
+            finally:
+                tc_elapsed = max(0.0, time.monotonic() - tc_started)
+                model_tool_seconds += tc_elapsed
+                granted = min(tc_elapsed, max(0.0, max_tool_extension - tool_extension_used))
+                tool_extension_used += granted
+                deadline += granted
+                limit[0] = deadline + WRITE_GRACE
+            stop_if_cancelled()
+            if isinstance(response, dict):
+                hit = response.get("cache_hit")
+                if hit is True:
+                    model_cache_hits += 1
+                elif hit is False:
+                    model_cache_misses += 1
+            ok = bool(isinstance(response, dict) and response.get("ok"))
+            if ok:
+                result_obj = response.get("result")
+                if isinstance(result_obj, dict):
+                    ipc_names = {
+                        name.strip()
+                        for name in (result_obj.get("result_ipc"), result_obj.get("ipc_file"))
+                        if isinstance(name, str) and name.strip()
+                    }
+                    for ipc_name in ipc_names:
+                        _prepare_ipc_file(ipc_dir, ipc_name)
+            wire: dict[str, Any] = {
+                "op": "tool_result",
+                "call_id": msg.get("call_id"),
+                "ok": ok,
+            }
+            if ok:
+                wire["result"] = response.get("result")
+            else:
+                wire["error"] = str(
+                    (response.get("error") if isinstance(response, dict) else None)
+                    or "model tool call failed"
+                )[:2000]
+            if not program.send(wire):
+                return None
+
+    def _reset_runner(*, final_scenario: bool = False) -> bool:
+        nonlocal status, active_stage_future, active_probe_positions
+        active_stage_future = base_stream.stage_future
+        active_probe_positions = None
+        if not program.send({"op": "reset", "final_scenario": bool(final_scenario)}):
+            status = "crashed"
+            return False
+        rep = await_reply(limits.fit_seconds, None)
+        if rep is None:
+            status = "crashed"
+            return False
+        if rep.get("op") == "timeout":
+            status = "timeout"
+            return False
+        if rep.get("op") != "reset_ok":
+            status = "fit_failed" if rep.get("op") == "error" else "crashed"
+            if rep.get("op") == "error":
+                errors.append(str(rep.get("message")))
+            return False
+        return True
+
+    try:
+        start_msg: dict[str, Any] = {
+            "op": "start",
+            "spec": spec,
+            "columns": list(base_stream.columns),
+            "time": iso(base_stream.fit_time, step),
+            "rows": _rows(base_stream.fit_values),
+            "stream": int(base_stream.time.size),
+            "keep_fit_snapshot": True,
+        }
+        if base_stream.future_columns:
+            start_msg["future_columns"] = list(base_stream.future_columns)
+            if fit_future_file is not None:
+                start_msg["fit_future_file"] = fit_future_file
+            elif base_stream.fit_future is not None:
+                start_msg["fit_future"] = [_rows(slice_2d) for slice_2d in base_stream.fit_future]
+        program.send(start_msg)
+        reply = await_reply(limits.fit_seconds, None)
+        stop_if_cancelled()
+        if not reply or reply.get("op") != "ready":
+            status = "fit_failed" if reply and reply.get("op") == "error" else "fit_timeout" if reply else "crashed"
+            if reply and reply.get("op") == "error":
+                errors.append(str(reply.get("message")))
+        else:
+            fit_seconds = float(reply.get("seconds", 0.0))
+            has_step = bool(reply.get("has_step"))
+            stamps = iso(base_stream.time, step)
+            rows = _rows(base_stream.values)
+            has_base_fut = bool(base_stream.future_columns and base_stream.stage_future is not None)
+            all_ask_lists = [scen.ask for scen in scenarios if scen.ask.size > 0]
+            union_ask = np.unique(np.concatenate(all_ask_lists)) if all_ask_lists else np.empty(0, dtype=np.int64)
+            max_err = max(1, int(limits.max_error_share * max(1, int(union_ask.size) * max(1, len(scenarios)))))
+
+            if union_ask.size > 0:
+                use_sparse = not has_step
+                did_check = False
+                if use_sparse and base_predicted is not None:
+                    check_pos = int(union_ask[-1])
+                    if check_pos > 0 and check_pos in base_predicted:
+                        did_check = True
+                        if not program.send({"op": "rows", "times": stamps[:check_pos], "rows": rows[:check_pos]}):
+                            status = "crashed"
+                        if status == "ok":
+                            active_stage_future = base_stream.stage_future
+                            active_probe_positions = np.array([check_pos], dtype=np.int64)
+                            check_msg: dict[str, Any] = {
+                                "op": "step",
+                                "time": stamps[check_pos],
+                                "values": rows[check_pos],
+                            }
+                            if has_base_fut:
+                                assert base_stream.stage_future is not None
+                                check_msg["future"] = _rows(base_stream.stage_future[check_pos])
+                            if not program.send(check_msg):
+                                status = "crashed"
+                            else:
+                                chk_reply = await_reply(limits.forecast_seconds, check_pos)
+                                if chk_reply is None:
+                                    status = "crashed"
+                                elif chk_reply.get("op") == "timeout":
+                                    status = "timeout"
+                                elif chk_reply.get("op") == "error":
+                                    errors.append(str(chk_reply.get("message")))
+                                    use_sparse = False
+                                else:
+                                    got_mat = _extract_reply_matrix(chk_reply, targets, horizons)
+                                    exp_mat = np.asarray(base_predicted[check_pos], dtype=np.float64)
+                                    use_sparse = bool(
+                                        np.allclose(got_mat, exp_mat, atol=1e-5, rtol=1e-4, equal_nan=True)
+                                    )
+                        if status == "ok":
+                            _reset_runner(final_scenario=False)
+
+                if status == "ok" and use_sparse:
+                    for g_idx, scen in enumerate(scenarios):
+                        if status != "ok":
+                            break
+                        if g_idx > 0 and not _reset_runner(final_scenario=(g_idx == len(scenarios) - 1)):
+                            break
+                        if scen.ask.size == 0:
+                            continue
+                        active_stage_future = (
+                            scen.stage_future if scen.stage_future is not None else base_stream.stage_future
+                        )
+                        active_probe_positions = scen.ask
+                        has_scen_fut = bool(base_stream.future_columns and active_stage_future is not None)
+                        prev_pos = -1
+                        for ask_idx, raw_pos in enumerate(scen.ask):
+                            pos = int(raw_pos)
+                            stop_if_cancelled()
+                            if pos > prev_pos + 1 and not program.send({
+                                "op": "rows",
+                                "times": stamps[prev_pos + 1 : pos],
+                                "rows": rows[prev_pos + 1 : pos],
+                            }):
+                                status = "crashed"
+                                break
+                            step_msg: dict[str, Any] = {"op": "step", "time": stamps[pos], "values": rows[pos]}
+                            if has_scen_fut:
+                                assert active_stage_future is not None
+                                step_msg["future"] = _rows(active_stage_future[pos])
+                            if not program.send(step_msg):
+                                status = "crashed"
+                                break
+                            rep = await_reply(limits.forecast_seconds, pos)
+                            if rep is None:
+                                status = "crashed"
+                                break
+                            if rep.get("op") == "timeout":
+                                status = "timeout"
+                                break
+                            if rep.get("op") == "error":
+                                errors.append(str(rep.get("message")))
+                                if len(errors) > max_err:
+                                    status = "too_many_errors"
+                                    break
+                                prev_pos = pos
+                                continue
+                            predicted_list[g_idx][:, :, ask_idx] = _extract_reply_matrix(rep, targets, horizons)
+                            prev_pos = pos
+                elif status == "ok":
+                    # Single-pass streaming for stateful forecast() or forecast_step() predictors.
+                    ask_maps = [{int(p): i for i, p in enumerate(scen.ask)} for scen in scenarios]
+                    max_pos = int(union_ask[-1])
+                    deepcopy_failed = False
+                    for pos in range(max_pos + 1):
+                        stop_if_cancelled()
+                        wanting = [g_idx for g_idx, am in enumerate(ask_maps) if pos in am]
+                        for g_idx in wanting:
+                            scen = scenarios[g_idx]
+                            active_stage_future = (
+                                scen.stage_future if scen.stage_future is not None else base_stream.stage_future
+                            )
+                            active_probe_positions = scen.ask
+                            p_msg: dict[str, Any] = {"op": "probe_at", "time": stamps[pos], "values": rows[pos]}
+                            if base_stream.future_columns and active_stage_future is not None:
+                                p_msg["future"] = _rows(active_stage_future[pos])
+                            if not program.send(p_msg):
+                                status = "crashed"
+                                break
+                            rep = await_reply(limits.forecast_seconds, pos)
+                            if rep is None:
+                                status = "crashed"
+                                break
+                            if rep.get("op") == "timeout":
+                                status = "timeout"
+                                break
+                            if rep.get("op") == "deepcopy_failed":
+                                deepcopy_failed = True
+                                break
+                            if rep.get("op") == "error":
+                                errors.append(str(rep.get("message")))
+                                if len(errors) > max_err:
+                                    status = "too_many_errors"
+                                    break
+                                continue
+                            predicted_list[g_idx][:, :, ask_maps[g_idx][pos]] = _extract_reply_matrix(
+                                rep, targets, horizons
+                            )
+                        if status != "ok" or deepcopy_failed:
+                            break
+                        if pos < max_pos:
+                            active_stage_future = base_stream.stage_future
+                            active_probe_positions = None
+                            adv_msg: dict[str, Any] = {"op": "step", "time": stamps[pos], "values": rows[pos]}
+                            if has_base_fut:
+                                assert base_stream.stage_future is not None
+                                adv_msg["future"] = _rows(base_stream.stage_future[pos])
+                            if not program.send(adv_msg):
+                                status = "crashed"
+                                break
+                            adv_rep = await_reply(limits.forecast_seconds, pos)
+                            if adv_rep is None:
+                                status = "crashed"
+                                break
+                            if adv_rep.get("op") == "timeout":
+                                status = "timeout"
+                                break
+                            if adv_rep.get("op") == "error":
+                                errors.append(str(adv_rep.get("message")))
+                                if len(errors) > max_err:
+                                    status = "too_many_errors"
+                                    break
+
+                    if status == "ok" and deepcopy_failed:
+                        # Fallback when a stateful predictor cannot be deep-copied: reset & stream each scenario.
+                        for g_idx, scen in enumerate(scenarios):
+                            if status != "ok":
+                                break
+                            if not _reset_runner(final_scenario=(g_idx == len(scenarios) - 1)):
+                                break
+                            if scen.ask.size == 0:
+                                continue
+                            ask_map = {int(p): i for i, p in enumerate(scen.ask)}
+                            scen_max = int(scen.ask[-1])
+                            scen_fut = scen.stage_future if scen.stage_future is not None else base_stream.stage_future
+                            has_sf = bool(base_stream.future_columns and scen_fut is not None)
+                            for pos in range(scen_max + 1):
+                                stop_if_cancelled()
+                                active_stage_future = scen_fut if pos in ask_map else base_stream.stage_future
+                                active_probe_positions = scen.ask if pos in ask_map else None
+                                s_msg: dict[str, Any] = {"op": "step", "time": stamps[pos], "values": rows[pos]}
+                                if has_sf:
+                                    assert active_stage_future is not None
+                                    s_msg["future"] = _rows(active_stage_future[pos])
+                                if not program.send(s_msg):
+                                    status = "crashed"
+                                    break
+                                rep = await_reply(limits.forecast_seconds, pos)
+                                if rep is None:
+                                    status = "crashed"
+                                    break
+                                if rep.get("op") == "timeout":
+                                    status = "timeout"
+                                    break
+                                if rep.get("op") == "error":
+                                    errors.append(str(rep.get("message")))
+                                    if len(errors) > max_err:
+                                        status = "too_many_errors"
+                                        break
+                                    continue
+                                if pos in ask_map:
+                                    predicted_list[g_idx][:, :, ask_map[pos]] = _extract_reply_matrix(
+                                        rep, targets, horizons
+                                    )
+            del did_check
+            stop_if_cancelled()
+    finally:
+        if program.process.poll() is None and status in ("timeout", "too_many_errors", "fit_timeout", "cancelled"):
+            program.kill()
+        limit[0] = min(limit[0], time.monotonic() + CLOSE_SECONDS + WRITE_GRACE)
+        program.close()
+        over.set()
+        if models_active and broker is not None and session_id is not None:
+            with contextlib.suppress(Exception):
+                broker.close_session(session_id)
+
+    if stopped and status not in ("ok", "cancelled"):
+        status = "cancelled" if stopped[0] == "cancelled" else "fit_timeout" if fit_seconds is None else "timeout"
+    if status == "cancelled":
+        raise Cancelled("judging was cancelled")
+    total_seconds = time.monotonic() - started
+    python_seconds = max(0.0, total_seconds - model_tool_seconds)
+    stderr_tail = _tail(stderr)
+    return [
+        Run(
+            pred_arr,
+            status,
+            errors[:20],
+            fit_seconds,
+            total_seconds,
+            stderr_tail,
+            protocol=protocol,
+            model_tool_seconds=model_tool_seconds,
+            python_seconds=python_seconds,
+            model_cache_hits=model_cache_hits,
+            model_cache_misses=model_cache_misses,
+        )
+        for pred_arr in predicted_list
+    ]
+
+
 def _tail(path: Path, limit: int = 4000) -> str:
     try:
         with path.open("rb") as stream:
@@ -1186,9 +1752,10 @@ def reference_scores(bench: Bench, stage: str) -> dict[str, float]:
 
 
 __all__ = ["DEFAULT_TOOL_CALL_SECONDS", "HOST_SENSITIVE", "JUDGE_PROTOCOL", "JUDGE_PROTOCOL_MODELS",
-           "PRE_LOCAL_STAGE", "SUBMISSION", "Limits", "Run", "Stream", "average",
+           "PRE_LOCAL_STAGE", "SUBMISSION", "Limits", "ProbeScenario", "Run", "Stream", "average",
            "calibration_fit_prefix_data", "calibration_pre_stage", "extract_future_tensor", "file_digest",
            "future_columns", "judge", "judge_program",
            "judge_protocol_for", "judge_steady", "load_predictions",
-           "missing", "predictor_spec", "reference_scores", "report_of", "run_predictor", "save_predictions",
+           "missing", "predictor_spec", "reference_scores", "report_of", "run_predictor",
+           "run_predictor_scenarios", "save_predictions",
            "score", "score_usable", "stage_stream", "timestamps", "visible_columns"]

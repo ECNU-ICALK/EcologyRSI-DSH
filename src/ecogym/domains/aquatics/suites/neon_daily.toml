@@ -1,0 +1,38 @@
+# NEON EFI Daily Aquatics Suite: 8 training sites + 2 holdout lakes (strictly chla-monitored).
+# Includes ONLY the 10 verified NEON chla-monitored waterbodies (7 lakes + 3 non-wadeable rivers),
+# prioritizing southern ice-free sites in training and holding out Prairie Lake (ND) & Toolik Lake (AK).
+id = "aquatics.neon.daily@1"
+title = "NEON EFI 日尺度湖泊与非涉水河流套件（8 训练站 + 2 留出湖泊，符号秩 + 物理探针门控）"
+repeats = 2
+notes = """
+Training (8 verified NEON chla-monitored waterbodies, southern ice-free prioritized):
+  NEON_BARC (Lake Barco, FL), NEON_SUGG (Lake Suggs, FL), NEON_BLWA (Black Warrior River, AL),
+  NEON_FLNT (Flint River, GA), NEON_TOMB (Lower Tombigbee River, AL), NEON_CRAM (Crampton Lake, WI),
+  NEON_LIRO (Little Rock Lake, WI), NEON_PRPO (Prairie Pothole, ND).
+Holdout (2 unseen cold-climate lakes):
+  NEON_PRLA (Prairie Lake, ND), NEON_TOOK (Toolik Lake, AK).
+Zero wadeable streams (which lack chlorophyll_a sensors in NEON EFI) are included in this 3-target suite.
+"""
+train = [
+    "aquatics.neon.lakes@1",
+    "aquatics.neon.lakes@1:NEON_SUGG",
+    "aquatics.neon.lakes@1:NEON_BLWA",
+    "aquatics.neon.lakes@1:NEON_FLNT",
+    "aquatics.neon.lakes@1:NEON_TOMB",
+    "aquatics.neon.lakes@1:NEON_CRAM",
+    "aquatics.neon.lakes@1:NEON_LIRO",
+    "aquatics.neon.lakes@1:NEON_PRPO",
+]
+holdout = [
+    "aquatics.neon.lakes@1:NEON_PRLA",
+    "aquatics.neon.lakes@1:NEON_TOOK",
+]
+
+[gates]
+test = "signed_rank"
+min_delta = 0.005
+confidence = 0.95
+resamples = 2000
+task_cap = 0.03
+require_probes = true
+max_diagnostic_violation_rate = 0.05

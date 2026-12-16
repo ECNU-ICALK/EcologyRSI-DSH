@@ -52,12 +52,17 @@ if __package__ in (None, ""):
     from benchmarks.external_baselines import core as _core  # type: ignore[no-redef]
     from benchmarks.external_baselines.core import (
         ALL_DATASETS,
+        ALL_DATASETS_V2,
+        ALL_DATASET_TASKS,
         ALLOWED_STAGE,
         DATASET_TASKS,
         DEFAULT_RESULTS_DIR,
+        DEFAULT_RESULTS_DIR_V2,
         GREENHOUSE_DATASETS,
         MICROCOSM_DATASETS,
+        RESULT_SCHEMA_VERSION_V3,
         SUITES,
+        SUITES_V2,
         dataset_tasks,
         load_result_json,
         paired_task_comparison,
@@ -67,12 +72,17 @@ else:
     from . import core as _core
     from .core import (
         ALL_DATASETS,
+        ALL_DATASETS_V2,
+        ALL_DATASET_TASKS,
         ALLOWED_STAGE,
         DATASET_TASKS,
         DEFAULT_RESULTS_DIR,
+        DEFAULT_RESULTS_DIR_V2,
         GREENHOUSE_DATASETS,
         MICROCOSM_DATASETS,
+        RESULT_SCHEMA_VERSION_V3,
         SUITES,
+        SUITES_V2,
         dataset_tasks,
         load_result_json,
         paired_task_comparison,
@@ -155,8 +165,44 @@ _V8_MICROCOSM_G3A_TASKS: dict[str, float] = {
     "microcosm.b2.community@1:B2_WT_L0_L3": 0.5647,
 }
 
-_BUILTIN_NAMES = frozenset({"naive", "recipe_seed", "recipe_seed_eq", "expert", "expert_equal_history"})
+_BUILTIN_NAMES = frozenset(
+    {
+        "naive",
+        "recipe_seed",
+        "recipe_seed_eq",
+        "past_only_expert",
+        "past_only_expert_equal_history",
+        "expert",
+        "expert_equal_history",
+    }
+)
 _FOUNDATION_PREFIXES = ("Chronos", "TimesFM", "TiRex", "TabICL", "TabPFN", "Moirai")
+
+
+def detect_protocol(results_dir: str | Path, protocol: str = "auto") -> str:
+    """Resolve ``'v1'`` or ``'v2'`` from explicit flag or directory contents."""
+    if protocol in ("v1", "v2"):
+        return protocol
+    root = Path(results_dir)
+    if any((root / ds).is_dir() and any((root / ds).glob("*.json")) for ds in ALL_DATASETS_V2):
+        return "v2"
+    if any((root / ds).is_dir() and any((root / ds).glob("*.json")) for ds in ALL_DATASETS):
+        return "v1"
+    # Check if any json under results_dir declares v3 schema
+    if root.is_dir():
+        for jf in root.glob("*/*.json"):
+            if jf.name.startswith("_"):
+                continue
+            try:
+                head = json.loads(jf.read_text(encoding="utf-8"))
+                if head.get("protocol") == "v2" or head.get("schema") == RESULT_SCHEMA_VERSION_V3:
+                    return "v2"
+            except Exception:
+                continue
+    low_name = root.name.lower()
+    if "v2" in low_name or "control" in low_name:
+        return "v2"
+    return "v1"
 
 
 def infer_track(method: str, regime: str, payload: Mapping[str, Any] | None = None) -> str:
@@ -263,7 +309,7 @@ def _extract_seed_stats(payload: Mapping[str, Any], split: str) -> tuple[float |
     # Fallback 2: aggregate from `seed_task_scores` or per-task `seed_scores`
     tasks = payload.get("tasks") or {}
     ds = str(payload.get("dataset") or "")
-    refs = dataset_tasks(ds, split) if ds in DATASET_TASKS else tuple(tasks.keys())
+    refs = dataset_tasks(ds, split) if ds in ALL_DATASET_TASKS else tuple(tasks.keys())
     per_seed_map = _extract_per_seed_task_map(payload)
     if len(per_seed_map) >= 2 and refs:
         seed_means = [
@@ -276,6 +322,65 @@ def _extract_seed_stats(payload: Mapping[str, Any], split: str) -> tuple[float |
     return None, n_seeds
 
 
+def _compute_multi_dataset_paired_seed_std(
+    payloads: Sequence[Mapping[str, Any]],
+    ds_tuple: Sequence[str],
+    split: str,
+    split_refs: Sequence[str],
+) -> tuple[float | None, int]:
+    """Compute exact paired multi-seed suite std across 2+ datasets: ``std(seed_suite_means, ddof=1)``."""
+    if not payloads:
+        return None, 1
+    maps = [_extract_per_seed_task_map(p) for p in payloads]
+    common_task_seeds = sorted(set.intersection(*(set(m) for m in maps))) if maps else []
+    if len(common_task_seeds) >= 2 and split_refs:
+        suite_means: list[float] = []
+        for s_key in common_task_seeds:
+            merged: dict[str, float] = {}
+            for m in maps:
+                merged.update(m[s_key])
+            if all(r in merged for r in split_refs):
+                suite_means.append(float(np.mean([merged[r] for r in split_refs])))
+        if len(suite_means) >= 2:
+            return float(np.std(suite_means, ddof=1)), len(suite_means)
+
+    # Priority 2: exact task-count-weighted paired dataset means when split_refs covers exact full dataset splits
+    expected_full_refs: set[str] = set()
+    ds_counts: list[int] = []
+    for ds in ds_tuple:
+        ds_refs = dataset_tasks(ds, split)
+        expected_full_refs.update(ds_refs)
+        ds_counts.append(len(ds_refs))
+    if set(split_refs) == expected_full_refs and sum(ds_counts) > 0:
+        ss_list = [p.get("seed_scores") or (p.get("extra") or {}).get("seed_scores") for p in payloads]
+        if all(isinstance(ss, Mapping) for ss in ss_list):
+            common_seeds = sorted(set.intersection(*(set(ss) for ss in ss_list)))
+            total_tasks = sum(ds_counts)
+            split_mean_key = f"{split}_mean"
+            if len(common_seeds) >= 2:
+                suite_means = []
+                for s_key in common_seeds:
+                    weighted = 0.0
+                    ok = True
+                    for ss, n_t in zip(ss_list, ds_counts, strict=True):
+                        entry = ss.get(s_key)
+                        if not isinstance(entry, Mapping):
+                            ok = False
+                            break
+                        v = entry.get(split_mean_key) if entry.get(split_mean_key) is not None else entry.get(split)
+                        if not (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))):
+                            ok = False
+                            break
+                        weighted += n_t * float(v)
+                    if ok:
+                        suite_means.append(weighted / total_tasks)
+                if len(suite_means) >= 2:
+                    return float(np.std(suite_means, ddof=1)), len(suite_means)
+
+    n_seeds_list = [_extract_seed_stats(p, split)[1] for p in payloads]
+    return None, min(n_seeds_list) if n_seeds_list else 1
+
+
 def _compute_suite_paired_seed_std(
     p0: Mapping[str, Any],
     p1: Mapping[str, Any],
@@ -283,58 +388,8 @@ def _compute_suite_paired_seed_std(
     split: str,
     split_refs: Sequence[str],
 ) -> tuple[float | None, int]:
-    """Compute exact paired multi-seed suite std: ``std(seed_suite_means, ddof=1)``.
-
-    Uses exact per-seed task scores across both datasets (``seed_task_scores`` / task extras),
-    or exact task-count-weighted dataset means from ``seed_scores`` across common seeds.
-    Never approximates with ``sqrt(0.5 * (s0^2 + s1^2))``.
-    """
-    # Priority 1: exact per-seed task score maps across all split_refs
-    m0 = _extract_per_seed_task_map(p0)
-    m1 = _extract_per_seed_task_map(p1)
-    common_task_seeds = sorted(set(m0).intersection(m1))
-    if len(common_task_seeds) >= 2 and split_refs:
-        suite_means: list[float] = []
-        for s_key in common_task_seeds:
-            merged = {**m0[s_key], **m1[s_key]}
-            if all(r in merged for r in split_refs):
-                suite_means.append(float(np.mean([merged[r] for r in split_refs])))
-        if len(suite_means) >= 2:
-            return float(np.std(suite_means, ddof=1)), len(suite_means)
-
-    # Priority 2: exact task-count-weighted paired dataset means per common seed
-    ss0 = p0.get("seed_scores") or (p0.get("extra") or {}).get("seed_scores")
-    ss1 = p1.get("seed_scores") or (p1.get("extra") or {}).get("seed_scores")
-    if isinstance(ss0, Mapping) and isinstance(ss1, Mapping):
-        common_seeds = sorted(set(ss0).intersection(ss1))
-        n0_tasks = len(dataset_tasks(ds_pair[0], split))
-        n1_tasks = len(dataset_tasks(ds_pair[1], split))
-        total_tasks = n0_tasks + n1_tasks
-        split_mean_key = f"{split}_mean"
-        if len(common_seeds) >= 2 and total_tasks > 0:
-            suite_means = []
-            for s_key in common_seeds:
-                e0 = ss0.get(s_key)
-                e1 = ss1.get(s_key)
-                if not (isinstance(e0, Mapping) and isinstance(e1, Mapping)):
-                    continue
-                v0 = e0.get(split_mean_key) if e0.get(split_mean_key) is not None else e0.get(split)
-                v1 = e1.get(split_mean_key) if e1.get(split_mean_key) is not None else e1.get(split)
-                if (
-                    isinstance(v0, (int, float))
-                    and not isinstance(v0, bool)
-                    and math.isfinite(float(v0))
-                    and isinstance(v1, (int, float))
-                    and not isinstance(v1, bool)
-                    and math.isfinite(float(v1))
-                ):
-                    suite_means.append((n0_tasks * float(v0) + n1_tasks * float(v1)) / total_tasks)
-            if len(suite_means) >= 2:
-                return float(np.std(suite_means, ddof=1)), len(suite_means)
-
-    _, n0 = _extract_seed_stats(p0, split)
-    _, n1 = _extract_seed_stats(p1, split)
-    return None, min(n0, n1)
+    """Backward-compatible 2-dataset wrapper around ``_compute_multi_dataset_paired_seed_std``."""
+    return _compute_multi_dataset_paired_seed_std((p0, p1), ds_pair, split, split_refs)
 
 
 @dataclass(slots=True)
@@ -663,11 +718,21 @@ def load_evolution_milestones(
     }
 
 
-def load_all_results(results_dir: str | Path = DEFAULT_RESULTS_DIR) -> dict[str, dict[str, dict[str, Any]]]:
-    """Load all ``<results_dir>/<dataset>/<method>.json`` files across the 4 datasets."""
+def load_all_results(
+    results_dir: str | Path = DEFAULT_RESULTS_DIR,
+    *,
+    datasets: Sequence[str] | None = None,
+    protocol: str = "auto",
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Load all ``<results_dir>/<dataset>/<method>.json`` files across target datasets."""
     root = Path(results_dir)
-    loaded: dict[str, dict[str, dict[str, Any]]] = {ds: {} for ds in ALL_DATASETS}
-    for ds in ALL_DATASETS:
+    if datasets is None:
+        eff_proto = detect_protocol(root, protocol)
+        target_datasets: tuple[str, ...] = ALL_DATASETS_V2 if eff_proto == "v2" else ALL_DATASETS
+    else:
+        target_datasets = tuple(datasets)
+    loaded: dict[str, dict[str, dict[str, Any]]] = {ds: {} for ds in target_datasets}
+    for ds in target_datasets:
         ds_dir = root / ds
         if not ds_dir.is_dir():
             continue
@@ -804,9 +869,132 @@ def _fmt_sec(val: float | None) -> str:
     return f"{val:.1f}s"
 
 
+def _task_dicts_for_refs(
+    payloads: Sequence[Mapping[str, Any]],
+    refs: Sequence[str],
+) -> list[Mapping[str, Any]]:
+    merged: dict[str, Mapping[str, Any]] = {}
+    for p in payloads:
+        for ref, td in (p.get("tasks") or {}).items():
+            if isinstance(td, Mapping):
+                merged[str(ref)] = td
+    return [merged[r] for r in refs if r in merged]
+
+
+def _aggregate_strata_from_tasks(task_items: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+    buckets: dict[str, list[float]] = {}
+    for td in task_items:
+        st = td.get("strata")
+        if not isinstance(st, Mapping) or not st.get("has_strata"):
+            continue
+        for s_name, blk in (st.get("strata") or {}).items():
+            if not isinstance(blk, Mapping):
+                continue
+            sc = blk.get("score")
+            if isinstance(sc, (int, float)) and not isinstance(sc, bool) and math.isfinite(float(sc)):
+                buckets.setdefault(str(s_name), []).append(float(sc))
+    return {k: round(float(np.mean(v)), 6) for k, v in sorted(buckets.items()) if v}
+
+
+def _aggregate_probes_from_tasks(task_items: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    evaluated_total = 0
+    passed_total = 0
+    failed_total = 0
+    skipped_total = 0
+    tasks_evaluated = 0
+    tasks_all_passed = 0
+    failed_names: list[str] = []
+    for td in task_items:
+        pr = td.get("probes")
+        if not isinstance(pr, Mapping):
+            continue
+        sm = pr.get("summary")
+        if not isinstance(sm, Mapping):
+            continue
+        tasks_evaluated += 1
+        ev = int(sm.get("evaluated") or 0)
+        pa = int(sm.get("passed_count") or 0)
+        fa = int(sm.get("failed_count") or 0)
+        sk = int(sm.get("skipped_count") or 0)
+        evaluated_total += ev
+        passed_total += pa
+        failed_total += fa
+        skipped_total += sk
+        if sm.get("probe_passed") is True or (ev == 0 and fa == 0):
+            tasks_all_passed += 1
+        for fn in sm.get("failed_probes") or ():
+            s_fn = str(fn)
+            if s_fn and s_fn not in failed_names:
+                failed_names.append(s_fn)
+    if tasks_evaluated == 0:
+        return None
+    return {
+        "tasks_evaluated": tasks_evaluated,
+        "tasks_all_passed": tasks_all_passed,
+        "evaluated": evaluated_total,
+        "passed": passed_total,
+        "failed": failed_total,
+        "skipped": skipped_total,
+        "pass_rate": round(float(passed_total) / float(evaluated_total), 4) if evaluated_total > 0 else None,
+        "all_passed": failed_total == 0 and evaluated_total > 0,
+        "failed_probes": failed_names,
+    }
+
+
+def _aggregate_diagnostics_from_tasks(task_items: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    rates: list[float] = []
+    tasks_evaluated = 0
+    tasks_passed = 0
+    for td in task_items:
+        dg = td.get("diagnostics")
+        if not isinstance(dg, Mapping):
+            continue
+        tasks_evaluated += 1
+        if dg.get("passed") is True:
+            tasks_passed += 1
+        vr = dg.get("violation_rate")
+        if isinstance(vr, (int, float)) and not isinstance(vr, bool) and math.isfinite(float(vr)):
+            rates.append(float(vr))
+    if tasks_evaluated == 0:
+        return None
+    return {
+        "tasks_evaluated": tasks_evaluated,
+        "tasks_passed": tasks_passed,
+        "mean_violation_rate": round(float(np.mean(rates)), 6) if rates else None,
+        "max_violation_rate": round(float(np.max(rates)), 6) if rates else None,
+    }
+
+
+def _fmt_pct(val: float | None, *, missing: str = "—") -> str:
+    if val is None or not math.isfinite(val):
+        return missing
+    return f"{100.0 * val:.1f}%"
+
+
+def _fmt_probe_cell(probe_obj: Mapping[str, Any] | None) -> str:
+    if not isinstance(probe_obj, Mapping):
+        return "—"
+    ev = int(probe_obj.get("evaluated") or 0)
+    pa = int(probe_obj.get("passed") or 0)
+    rate = probe_obj.get("pass_rate")
+    if ev <= 0 or not isinstance(rate, (int, float)) or not math.isfinite(float(rate)):
+        return "—"
+    return f"{100.0 * float(rate):.0f}% ({pa}/{ev})"
+
+
+def _fmt_viol_cell(diag_obj: Mapping[str, Any] | None) -> str:
+    if not isinstance(diag_obj, Mapping):
+        return "—"
+    vr = diag_obj.get("mean_violation_rate")
+    if not isinstance(vr, (int, float)) or not math.isfinite(float(vr)):
+        return "—"
+    return f"{100.0 * float(vr):.2f}%"
+
+
 def build_summary(
     results_dir: str | Path = DEFAULT_RESULTS_DIR,
     *,
+    protocol: str = "auto",
     backup_dir: Path = DEFAULT_BACKUP_DIR,
     v9_greenhouse_archive: Path | None = None,
     v9_microcosm_archive: Path | None = None,
@@ -814,23 +1002,31 @@ def build_summary(
 ) -> dict[str, Any]:
     """Compute complete dataset, suite, Four-Track, partial/smoke, and paired statistical summaries."""
     res_dir = Path(results_dir)
-    raw = load_all_results(res_dir)
-    milestones = load_evolution_milestones(
-        backup_dir=backup_dir,
-        results_dir=res_dir,
-        v9_greenhouse_archive=v9_greenhouse_archive,
-        v9_microcosm_archive=v9_microcosm_archive,
+    eff_protocol = detect_protocol(res_dir, protocol)
+    active_datasets: tuple[str, ...] = ALL_DATASETS_V2 if eff_protocol == "v2" else ALL_DATASETS
+    active_suites: dict[str, dict[str, Any]] = SUITES_V2 if eff_protocol == "v2" else SUITES
+
+    raw = load_all_results(res_dir, datasets=active_datasets, protocol=eff_protocol)
+    milestones = (
+        load_evolution_milestones(
+            backup_dir=backup_dir,
+            results_dir=res_dir,
+            v9_greenhouse_archive=v9_greenhouse_archive,
+            v9_microcosm_archive=v9_microcosm_archive,
+        )
+        if eff_protocol == "v1"
+        else {}
     )
 
-    valid_by_ds: dict[str, dict[str, dict[str, Any]]] = {ds: {} for ds in ALL_DATASETS}
-    partial_by_ds: dict[str, dict[str, dict[str, Any]]] = {ds: {} for ds in ALL_DATASETS}
+    valid_by_ds: dict[str, dict[str, dict[str, Any]]] = {ds: {} for ds in active_datasets}
+    partial_by_ds: dict[str, dict[str, dict[str, Any]]] = {ds: {} for ds in active_datasets}
     issues: list[dict[str, Any]] = []
     hardware_seen: set[str] = set()
     stage_violations: list[str] = []
     regime_mismatches: list[str] = []
     synthetic_smoke_detected = (res_dir / ".synthetic_smoke_run.json").is_file()
 
-    for ds in ALL_DATASETS:
+    for ds in active_datasets:
         for method, payload in sorted(raw[ds].items()):
             extra = payload.get("extra") or {}
             if payload.get("synthetic_smoke") or extra.get("synthetic_smoke"):
@@ -871,26 +1067,28 @@ def build_summary(
                     }
                 )
 
-    # Suite-level aggregations (methods valid across BOTH datasets of the suite with identical regime)
+    # Suite-level aggregations (methods valid across ALL datasets of the suite with identical regime)
     suite_summaries: dict[str, dict[str, Any]] = {}
-    for suite_id, sinfo in SUITES.items():
-        ds_pair = tuple(sinfo["datasets"])
+    for suite_id, sinfo in active_suites.items():
+        ds_tuple = tuple(sinfo["datasets"])
         train_refs = tuple(sinfo["train"])
         holdout_refs = tuple(sinfo["holdout"])
         all_refs = train_refs + holdout_refs
 
-        common_methods = sorted(set(valid_by_ds[ds_pair[0]]).intersection(valid_by_ds[ds_pair[1]]))
+        common_methods = (
+            sorted(set.intersection(*(set(valid_by_ds[ds]) for ds in ds_tuple))) if ds_tuple else []
+        )
         rows: list[dict[str, Any]] = []
         method_all_tasks: dict[str, dict[str, float]] = {}
         method_train_tasks: dict[str, dict[str, float]] = {}
+        method_holdout_tasks: dict[str, dict[str, float]] = {}
 
         for method in common_methods:
-            p0 = valid_by_ds[ds_pair[0]][method]
-            p1 = valid_by_ds[ds_pair[1]][method]
-            r0 = str(p0.get("regime") or "unknown")
-            r1 = str(p1.get("regime") or "unknown")
-            if r0 != r1:
-                msg = f"{suite_id}/{method}: regime mismatch ({ds_pair[0]}={r0!r} vs {ds_pair[1]}={r1!r})"
+            payloads = [valid_by_ds[ds][method] for ds in ds_tuple]
+            regimes = [str(p.get("regime") or "unknown") for p in payloads]
+            if len(set(regimes)) > 1:
+                reg_detail = ", ".join(f"{ds}={r!r}" for ds, r in zip(ds_tuple, regimes, strict=True))
+                msg = f"{suite_id}/{method}: regime mismatch ({reg_detail})"
                 regime_mismatches.append(msg)
                 if strict_regime:
                     raise ValueError(msg)
@@ -898,65 +1096,118 @@ def build_summary(
                     {
                         "dataset": suite_id,
                         "method": method,
-                        "regime": f"{r0} != {r1}",
-                        "track": infer_track(method, r0, p0),
-                        "hardware_label": str(p0.get("hardware_label") or "unknown"),
+                        "regime": " != ".join(sorted(set(regimes))),
+                        "track": infer_track(method, regimes[0], payloads[0]),
+                        "hardware_label": str(payloads[0].get("hardware_label") or "unknown"),
                         "status": "error",
-                        "coverage_min": min(float(p0.get("coverage_min") or 0.0), float(p1.get("coverage_min") or 0.0)),
+                        "coverage_min": min(float(p.get("coverage_min") or 0.0) for p in payloads),
                         "error": msg,
                     }
                 )
                 continue
 
-            per_task = {
-                **_task_scores(p0, dataset_tasks(ds_pair[0], "all")),
-                **_task_scores(p1, dataset_tasks(ds_pair[1], "all")),
-            }
+            r0 = regimes[0]
+            per_task_all_avail: dict[str, float] = {}
+            for ds, p in zip(ds_tuple, payloads, strict=True):
+                per_task_all_avail.update(_task_scores(p, dataset_tasks(ds, "all")))
+            per_task = {r: per_task_all_avail[r] for r in all_refs if r in per_task_all_avail}
             tr_scores = {r: per_task[r] for r in train_refs if r in per_task}
             ho_scores = {r: per_task[r] for r in holdout_refs if r in per_task}
             method_all_tasks[method] = per_task
             method_train_tasks[method] = tr_scores
-            hw0 = str(p0.get("hardware_label") or "unknown")
-            hw1 = str(p1.get("hardware_label") or "unknown")
-            hw_combined = hw0 if hw0 == hw1 else f"{hw0} / {hw1}"
-            track = infer_track(method, r0, p0)
+            method_holdout_tasks[method] = ho_scores
 
-            train_std, n_seeds_tr = _compute_suite_paired_seed_std(p0, p1, ds_pair, "train", train_refs)
-            holdout_std, n_seeds_ho = _compute_suite_paired_seed_std(p0, p1, ds_pair, "holdout", holdout_refs)
-            all_std, _ = _compute_suite_paired_seed_std(p0, p1, ds_pair, "all", all_refs)
+            hws = []
+            for p in payloads:
+                h = str(p.get("hardware_label") or "unknown")
+                if h not in hws:
+                    hws.append(h)
+            hw_combined = " / ".join(hws) if hws else "unknown"
+            track = infer_track(method, r0, payloads[0])
+
+            train_std, n_seeds_tr = _compute_multi_dataset_paired_seed_std(payloads, ds_tuple, "train", train_refs)
+            holdout_std, n_seeds_ho = _compute_multi_dataset_paired_seed_std(
+                payloads, ds_tuple, "holdout", holdout_refs
+            )
+            all_std, _ = _compute_multi_dataset_paired_seed_std(payloads, ds_tuple, "all", all_refs)
             n_seeds_eff = max(1, min(n_seeds_tr, n_seeds_ho))
 
-            rows.append(
-                {
-                    "method": method,
-                    "regime": r0,
-                    "track": track,
-                    "track_label": TRACK_SHORT.get(track, track),
-                    "hardware_label": hw_combined,
-                    "train_mean": float(np.mean(list(tr_scores.values()))) if len(tr_scores) == len(train_refs) else None,
-                    "train_std": train_std,
-                    "holdout_mean": float(np.mean(list(ho_scores.values()))) if len(ho_scores) == len(holdout_refs) else None,
-                    "holdout_std": holdout_std,
-                    "all_mean": float(np.mean(list(per_task.values()))) if len(per_task) == len(all_refs) else None,
-                    "all_std": all_std,
-                    "n_seeds": n_seeds_eff,
-                    "dataset_train_means": {
-                        ds_pair[0]: p0.get("train_mean"),
-                        ds_pair[1]: p1.get("train_mean"),
-                    },
-                    "dataset_holdout_means": {
-                        ds_pair[0]: p0.get("holdout_mean"),
-                        ds_pair[1]: p1.get("holdout_mean"),
-                    },
-                    "dataset_all_means": {
-                        ds_pair[0]: p0.get("all_mean"),
-                        ds_pair[1]: p1.get("all_mean"),
-                    },
-                    "wall_seconds": round(float(p0.get("wall_seconds") or 0.0) + float(p1.get("wall_seconds") or 0.0), 4),
-                    "coverage_min": min(float(p0.get("coverage_min") or 0.0), float(p1.get("coverage_min") or 0.0)),
-                }
-            )
+            # Dataset-level means restricted to this suite's refs (important for compact / cross-domain suites)
+            ds_tr_means: dict[str, float | None] = {}
+            ds_ho_means: dict[str, float | None] = {}
+            ds_all_means: dict[str, float | None] = {}
+            for ds, p in zip(ds_tuple, payloads, strict=True):
+                ds_tr_refs = [r for r in train_refs if r in set(dataset_tasks(ds, "all"))]
+                ds_ho_refs = [r for r in holdout_refs if r in set(dataset_tasks(ds, "all"))]
+                ds_all_refs_suite = ds_tr_refs + ds_ho_refs
+                ds_tr_vals = [per_task[r] for r in ds_tr_refs if r in per_task]
+                ds_ho_vals = [per_task[r] for r in ds_ho_refs if r in per_task]
+                ds_all_vals = [per_task[r] for r in ds_all_refs_suite if r in per_task]
+                ds_tr_means[ds] = float(np.mean(ds_tr_vals)) if ds_tr_vals else p.get("train_mean")
+                ds_ho_means[ds] = float(np.mean(ds_ho_vals)) if ds_ho_vals else p.get("holdout_mean")
+                ds_all_means[ds] = float(np.mean(ds_all_vals)) if ds_all_vals else p.get("all_mean")
+
+            # Wall seconds summed over tasks included in this suite (exact for compact/cross-domain)
+            suite_task_dicts = _task_dicts_for_refs(payloads, all_refs)
+            if len(suite_task_dicts) == len(all_refs):
+                wall_sec = round(sum(float(td.get("wall_seconds") or 0.0) for td in suite_task_dicts), 4)
+            else:
+                wall_sec = round(sum(float(p.get("wall_seconds") or 0.0) for p in payloads), 4)
+
+            row_obj: dict[str, Any] = {
+                "method": method,
+                "regime": r0,
+                "track": track,
+                "track_label": TRACK_SHORT.get(track, track),
+                "hardware_label": hw_combined,
+                "train_mean": float(np.mean(list(tr_scores.values()))) if len(tr_scores) == len(train_refs) else None,
+                "train_std": train_std,
+                "holdout_mean": float(np.mean(list(ho_scores.values())))
+                if len(ho_scores) == len(holdout_refs)
+                else None,
+                "holdout_std": holdout_std,
+                "all_mean": float(np.mean(list(per_task.values()))) if len(per_task) == len(all_refs) else None,
+                "all_std": all_std,
+                "n_seeds": n_seeds_eff,
+                "dataset_train_means": ds_tr_means,
+                "dataset_holdout_means": ds_ho_means,
+                "dataset_all_means": ds_all_means,
+                "wall_seconds": wall_sec,
+                "coverage_min": min(float(p.get("coverage_min") or 0.0) for p in payloads),
+            }
+            if eff_protocol == "v2":
+                tr_tds = _task_dicts_for_refs(payloads, train_refs)
+                ho_tds = _task_dicts_for_refs(payloads, holdout_refs)
+                pr_all = _aggregate_probes_from_tasks(suite_task_dicts)
+                dg_all = _aggregate_diagnostics_from_tasks(suite_task_dicts)
+                row_obj["strata_train"] = _aggregate_strata_from_tasks(tr_tds)
+                row_obj["strata_holdout"] = _aggregate_strata_from_tasks(ho_tds)
+                row_obj["strata_all"] = _aggregate_strata_from_tasks(suite_task_dicts)
+                row_obj["probes_all"] = pr_all
+                row_obj["probe_pass_rate"] = pr_all.get("pass_rate") if isinstance(pr_all, Mapping) else None
+                row_obj["diagnostics_all"] = dg_all
+                row_obj["diagnostic_violation_rate"] = (
+                    dg_all.get("mean_violation_rate") if isinstance(dg_all, Mapping) else None
+                )
+            rows.append(row_obj)
+
         rows.sort(key=lambda r: (r["train_mean"] if r["train_mean"] is not None else -999.0), reverse=True)
+
+        # Attach conditioning lift vs past_only_expert_equal_history and delta vs expert_equal_history
+        past_ref = next((r for r in rows if r["method"] == "past_only_expert_equal_history"), None)
+        exp_ref = next((r for r in rows if r["method"] == "expert_equal_history"), None)
+        if eff_protocol == "v2":
+            for r in rows:
+                for split_k in ("train", "holdout", "all"):
+                    mv = r.get(f"{split_k}_mean")
+                    pv = past_ref.get(f"{split_k}_mean") if past_ref else None
+                    ev = exp_ref.get(f"{split_k}_mean") if exp_ref else None
+                    r[f"delta_vs_past_only_{split_k}"] = (
+                        round(float(mv) - float(pv), 6) if mv is not None and pv is not None else None
+                    )
+                    r[f"delta_vs_expert_{split_k}"] = (
+                        round(float(mv) - float(ev), 6) if mv is not None and ev is not None else None
+                    )
 
         # Group by Four-Track taxonomy
         tracks_breakdown: dict[str, list[dict[str, Any]]] = {t: [] for t in TRACK_ORDER}
@@ -965,8 +1216,12 @@ def build_summary(
 
         exp_all = method_all_tasks.get("expert_equal_history")
         exp_train = method_train_tasks.get("expert_equal_history")
+        past_all = method_all_tasks.get("past_only_expert_equal_history")
+        past_train = method_train_tasks.get("past_only_expert_equal_history")
         vs_expert_all: dict[str, dict[str, Any]] = {}
         vs_expert_train: dict[str, dict[str, Any]] = {}
+        vs_past_only_all: dict[str, dict[str, Any]] = {}
+        vs_past_only_train: dict[str, dict[str, Any]] = {}
         vs_milestones: dict[str, dict[str, dict[str, Any]]] = {}
 
         for row in rows:
@@ -975,6 +1230,10 @@ def build_summary(
                 vs_expert_all[m] = paired_task_comparison(method_all_tasks[m], exp_all)
             if exp_train and m != "expert_equal_history":
                 vs_expert_train[m] = paired_task_comparison(method_train_tasks[m], exp_train)
+            if past_all and m != "past_only_expert_equal_history":
+                vs_past_only_all[m] = paired_task_comparison(method_all_tasks[m], past_all)
+            if past_train and m != "past_only_expert_equal_history":
+                vs_past_only_train[m] = paired_task_comparison(method_train_tasks[m], past_train)
 
         for ms in milestones.get(suite_id, []):
             if ms.per_task:
@@ -984,10 +1243,10 @@ def build_summary(
                     comp_map[m] = paired_task_comparison(method_train_tasks[m], ms.per_task)
                 vs_milestones[ms.name] = comp_map
 
-        suite_summaries[suite_id] = {
+        suite_blk: dict[str, Any] = {
             "suite": suite_id,
             "domain": sinfo["domain"],
-            "datasets": list(ds_pair),
+            "datasets": list(ds_tuple),
             "n_train": len(train_refs),
             "n_holdout": len(holdout_refs),
             "methods": rows,
@@ -997,14 +1256,20 @@ def build_summary(
             "vs_expert_train": vs_expert_train,
             "vs_milestones": vs_milestones,
         }
+        if eff_protocol == "v2":
+            suite_blk["vs_past_only_all"] = vs_past_only_all
+            suite_blk["vs_past_only_train"] = vs_past_only_train
+        suite_summaries[suite_id] = suite_blk
 
     # Per-dataset tables (full complete + partial/smoke subset rows)
     dataset_summaries: dict[str, dict[str, Any]] = {}
-    for ds in ALL_DATASETS:
-        dinfo = DATASET_TASKS[ds]
+    for ds in active_datasets:
+        dinfo = ALL_DATASET_TASKS[ds]
         exp_payload = valid_by_ds[ds].get("expert_equal_history")
         exp_all_mean = exp_payload.get("all_mean") if exp_payload else None
         exp_train_mean = exp_payload.get("train_mean") if exp_payload else None
+        past_payload = valid_by_ds[ds].get("past_only_expert_equal_history")
+        past_all_mean = past_payload.get("all_mean") if past_payload else None
 
         def _row_from_payload(method: str, payload: Mapping[str, Any], *, partial: bool) -> dict[str, Any]:
             all_refs = dataset_tasks(ds, "all")
@@ -1022,7 +1287,7 @@ def build_summary(
             tr_std, n_seeds = _extract_seed_stats(payload, "train")
             ho_std, _ = _extract_seed_stats(payload, "holdout")
             all_std, _ = _extract_seed_stats(payload, "all")
-            return {
+            row_dict: dict[str, Any] = {
                 "method": method,
                 "regime": reg,
                 "track": infer_track(method, reg, payload),
@@ -1054,6 +1319,27 @@ def build_summary(
                 "wall_seconds": payload.get("wall_seconds"),
                 "task_scores": ts,
             }
+            if eff_protocol == "v2":
+                tds_all = _task_dicts_for_refs([payload], list(ts.keys()))
+                pr_all = (payload.get("probe_summary") or {}).get("all") or _aggregate_probes_from_tasks(tds_all)
+                dg_all = (payload.get("diagnostic_summary") or {}).get("all") or _aggregate_diagnostics_from_tasks(
+                    tds_all
+                )
+                row_dict["strata_all"] = (payload.get("strata_means") or {}).get("all") or _aggregate_strata_from_tasks(
+                    tds_all
+                )
+                row_dict["probes_all"] = pr_all
+                row_dict["probe_pass_rate"] = pr_all.get("pass_rate") if isinstance(pr_all, Mapping) else None
+                row_dict["diagnostics_all"] = dg_all
+                row_dict["diagnostic_violation_rate"] = (
+                    dg_all.get("mean_violation_rate") if isinstance(dg_all, Mapping) else None
+                )
+                row_dict["delta_vs_past_only_all"] = (
+                    float(all_mean) - float(past_all_mean)
+                    if all_mean is not None and past_all_mean is not None
+                    else None
+                )
+            return row_dict
 
         rows = [_row_from_payload(m, p, partial=False) for m, p in valid_by_ds[ds].items()]
         rows.sort(key=lambda r: (r["all_mean"] if r["all_mean"] is not None else -999.0), reverse=True)
@@ -1076,6 +1362,8 @@ def build_summary(
 
     return {
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "protocol": eff_protocol,
+        "schema": RESULT_SCHEMA_VERSION_V3 if eff_protocol == "v2" else "ecogym.external_baseline/2",
         "stage": ALLOWED_STAGE,
         "results_dir": _display_path(res_dir),
         "synthetic_smoke": synthetic_smoke_detected,
@@ -1089,7 +1377,7 @@ def build_summary(
                 "partial_ok": len(partial_by_ds[ds]),
                 "non_ok": max(0, len(raw[ds]) - len(valid_by_ds[ds]) - len(partial_by_ds[ds])),
             }
-            for ds in ALL_DATASETS
+            for ds in active_datasets
         },
         "suites": suite_summaries,
         "datasets": dataset_summaries,
@@ -1105,12 +1393,304 @@ def _short_ep(task_ref: str) -> str:
         "greenhouse.agc2019.tomato.climate@1": "AICU",
         "microcosm.b1.community@1": "B1_T25_L0",
         "microcosm.b2.community@1": "B2_RD_N100",
+        "greenhouse.agc2018.cucumber.control_climate@1": "AiCU",
+        "greenhouse.agc2019.tomato.control_climate@1": "AICU",
+        "microcosm.b1.control@1": "B1_MIXED",
+        "microcosm.b2.control@1": "B2_MIXED",
     }
     return defaults.get(task_ref, task_ref)
 
 
+def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
+    """Render Phase 1 Control World Model (``ecogym.external_baseline/3``) summary."""
+    lines: list[str] = []
+    lines.append("# EcologyRSI-DSH External Baselines — Control World Model (v2 / Schema v3) Summary")
+    lines.append("")
+    lines.append(
+        f"> **Generated (UTC)**: `{summary['generated_utc']}` | "
+        f"**Protocol**: `v2` (`{summary.get('schema', RESULT_SCHEMA_VERSION_V3)}`) | "
+        f"**Stage**: `{summary['stage']}` (strict zero-leakage; sealed `validation` / `final_test` untouched) | "
+        f"**Hardware observed**: {', '.join(summary.get('hardware_seen') or ['none'])}"
+    )
+    lines.append("")
+
+    if summary.get("synthetic_smoke"):
+        lines.append("> [!WARNING]")
+        lines.append(
+            "> **SYNTHETIC SMOKE DATA DETECTED**: Results in this directory include Tier-3 synthetic smoke fixtures for pipeline verification ONLY."
+        )
+        lines.append("")
+
+    if summary.get("stage_violations"):
+        lines.append("> [!CAUTION]")
+        lines.append(f"> Stage violations detected: {', '.join(summary['stage_violations'])}")
+        lines.append("")
+
+    if summary.get("regime_mismatches"):
+        lines.append("> [!CAUTION]")
+        lines.append(
+            f"> Cross-dataset regime mismatches excluded from suite tables: {'; '.join(summary['regime_mismatches'])}"
+        )
+        lines.append("")
+
+    # Section 1: Inventory
+    lines.append("## 1. Result Inventory & Coverage Audit (Phase 1 Control World Model)")
+    lines.append("")
+    lines.append(
+        "| Dataset | Primary Suite | Full Valid (`ok`, 100% cov) | Smoke / Partial (`ok` subset) | Skipped / Error | Total JSONs |"
+    )
+    lines.append("|---|---|---:|---:|---:|---:|")
+    for ds in ALL_DATASETS_V2:
+        c = summary["counts"][ds]
+        err_skip = max(0, c["total"] - c["valid_ok"] - c.get("partial_ok", 0))
+        lines.append(
+            f"| `{ds}` | `{ALL_DATASET_TASKS[ds]['suite']}` | {c['valid_ok']} | {c.get('partial_ok', 0)} | {err_skip} | {c['total']} |"
+        )
+    lines.append("")
+
+    # Section 2: Control World Model Suite Leaderboards
+    lines.append("## 2. Control World Model Suite Leaderboards (Accuracy, Strata, Counterfactual Probes & Physics)")
+    lines.append("")
+    lines.append(
+        "> **Evaluation Axes**: "
+        "**Bounded Symmetric RMSE Skill** (Train / Holdout / All) · "
+        "**Δ vs `past_only_eq`** (Known-Future Conditioning Lift over past-only expert) · "
+        "**Strata** (`routine` vs `override` on Greenhouse; `routine` vs `override` dilution-shock on Microcosm) · "
+        "**Counterfactual Probe Pass Rate** (causal intervention fidelity) · "
+        "**Pre-Clip Diagnostic Violation Rate** (lower is better; 0.00% = zero physical violations)."
+    )
+    lines.append("")
+
+    suite_order = (
+        "greenhouse.control.climate@1",
+        "greenhouse.control.compact@1",
+        "microcosm.control.world_model@1",
+        "ecology.control.cross_domain@1",
+    )
+    for idx_num, suite_id in enumerate(suite_order, start=1):
+        s = (summary.get("suites") or {}).get(suite_id)
+        if not s:
+            continue
+        lines.append(f"### 2.{idx_num} Suite `{suite_id}` ({s['n_train']} train + {s['n_holdout']} holdout)")
+        lines.append("")
+        if not s["methods"]:
+            lines.append("*No complete cross-dataset methods yet for this suite (see Section 4 for per-dataset results).*")
+            lines.append("")
+            continue
+
+        is_gh = "greenhouse" in suite_id
+        is_mc = "microcosm" in suite_id
+        sorted_all = sorted(
+            s["methods"],
+            key=lambda r: (r["all_mean"] if r.get("all_mean") is not None else -999.0),
+            reverse=True,
+        )
+
+        if is_gh:
+            stratum_hdr = "Routine / Override"
+            s_keys = ("routine", "override")
+        elif is_mc:
+            stratum_hdr = "Routine / Dilution Shock"
+            s_keys = ("routine", "override")
+        else:
+            stratum_hdr = "Routine / Override-Shock"
+            s_keys = ("routine", "override")
+
+        lines.append(
+            f"| # | Method | Track | Regime | Train ({s['n_train']}) | Holdout ({s['n_holdout']}) | All | "
+            f"Δ vs `past_only_eq` | {stratum_hdr} | Probes | Pre-Clip Viol | Wall |"
+        )
+        lines.append("|---:|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|")
+        for rank, row in enumerate(sorted_all, start=1):
+            st_all = row.get("strata_all") or {}
+            st_txt = f"{_fmt_score(st_all.get(s_keys[0]))} / {_fmt_score(st_all.get(s_keys[1]))}"
+            lines.append(
+                f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | `{row['regime']}` | "
+                f"{_fmt_score_pm(row.get('train_mean'), row.get('train_std'))} | "
+                f"{_fmt_score_pm(row.get('holdout_mean'), row.get('holdout_std'))} | "
+                f"{_fmt_score_pm(row.get('all_mean'), row.get('all_std'))} | "
+                f"{_fmt_score(row.get('delta_vs_past_only_all'), signed=True)} | "
+                f"{st_txt} | {_fmt_probe_cell(row.get('probes_all'))} | "
+                f"{_fmt_viol_cell(row.get('diagnostics_all'))} | {_fmt_sec(row.get('wall_seconds'))} |"
+            )
+        lines.append("")
+
+        # Holdout-only ranking
+        ho_rows = sorted(
+            [r for r in s["methods"] if r.get("holdout_mean") is not None],
+            key=lambda r: float(r["holdout_mean"]),
+            reverse=True,
+        )
+        if ho_rows:
+            lines.append(f"#### 2.{idx_num}.A Unseen Holdout Ranking ({s['n_holdout']} holdout tasks)")
+            lines.append("")
+            lines.append(
+                "| Rank | Method | Track | Holdout | Δ vs `past_only_eq` (ho) | Δ vs `expert_eq` (ho) | Probes | Pre-Clip Viol |"
+            )
+            lines.append("|---:|---|---|---:|---:|---:|---:|---:|")
+            for rank, row in enumerate(ho_rows, start=1):
+                lines.append(
+                    f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | "
+                    f"{_fmt_score_pm(row.get('holdout_mean'), row.get('holdout_std'))} | "
+                    f"{_fmt_score(row.get('delta_vs_past_only_holdout'), signed=True)} | "
+                    f"{_fmt_score(row.get('delta_vs_expert_holdout'), signed=True)} | "
+                    f"{_fmt_probe_cell(row.get('probes_all'))} | {_fmt_viol_cell(row.get('diagnostics_all'))} |"
+                )
+            lines.append("")
+
+        # Track champions
+        lines.append(f"#### 2.{idx_num}.B Best Method per Evaluation Track")
+        lines.append("")
+        lines.append("| Evaluation Track | Best on All | Best on Holdout | Best Probe Pass Rate |")
+        lines.append("|---|---|---|---|")
+        for t_id in (TRACK_FOUNDATION, TRACK_R2_SCRATCH, TRACK_R3_ONLINE, TRACK_BUILTIN):
+            t_rows = list((s.get("tracks") or {}).get(t_id) or [])
+            if not t_rows:
+                lines.append(f"| {TRACK_LABELS[t_id]} | — | — | — |")
+                continue
+            b_all = max(t_rows, key=lambda r: float(r["all_mean"]) if r.get("all_mean") is not None else -999.0)
+            b_ho = max(t_rows, key=lambda r: float(r["holdout_mean"]) if r.get("holdout_mean") is not None else -999.0)
+            pr_candidates = [r for r in t_rows if isinstance(r.get("probe_pass_rate"), (int, float))]
+            b_pr = (
+                max(
+                    pr_candidates,
+                    key=lambda r: (float(r["probe_pass_rate"]), float(r.get("all_mean") or -999.0)),
+                )
+                if pr_candidates
+                else None
+            )
+            pr_txt = f"`{b_pr['method']}` ({_fmt_probe_cell(b_pr.get('probes_all'))})" if b_pr else "—"
+            lines.append(
+                f"| {TRACK_LABELS[t_id]} | `{b_all['method']}` (`{_fmt_score_pm(b_all.get('all_mean'), b_all.get('all_std'))}`) | "
+                f"`{b_ho['method']}` (`{_fmt_score_pm(b_ho.get('holdout_mean'), b_ho.get('holdout_std'))}`) | {pr_txt} |"
+            )
+        lines.append("")
+
+    # Section 3: Paired Statistical Comparisons
+    lines.append("## 3. Paired Statistical Comparisons (Known-Future Lift & Expert Comparison)")
+    lines.append("")
+    for idx_num, suite_id in enumerate(
+        ("greenhouse.control.climate@1", "microcosm.control.world_model@1", "ecology.control.cross_domain@1"),
+        start=1,
+    ):
+        s = (summary.get("suites") or {}).get(suite_id)
+        if not s or not s["methods"]:
+            continue
+        lines.append(f"### 3.{idx_num} `{suite_id}`")
+        lines.append("")
+        for ref_label, key in (
+            ("`past_only_expert_equal_history` (Known-Future Conditioning Lift)", "vs_past_only_all"),
+            ("`expert_equal_history` (Control-Aware Expert Reference)", "vs_expert_all"),
+        ):
+            comp = s.get(key) or {}
+            if not comp:
+                continue
+            lines.append(f"#### Paired vs {ref_label} (all {s['n_train'] + s['n_holdout']} tasks)")
+            lines.append("")
+            lines.append("| Method | Track | n | Mean Δ | HL Δ | Wilcoxon 95% CI | Paired-t 95% CI | Exact Wilcoxon p | W/L/T |")
+            lines.append("|---|---|---:|---:|---:|---|---|---:|---:|")
+            for row in sorted(
+                s["methods"],
+                key=lambda r: (r["all_mean"] if r.get("all_mean") is not None else -999.0),
+                reverse=True,
+            ):
+                m = row["method"]
+                if m not in comp:
+                    continue
+                st = comp[m]
+                lines.append(
+                    f"| `{m}` | {row.get('track_label', '—')} | {st['n']} | {_fmt_score(st['mean_delta'], signed=True)} | "
+                    f"{_fmt_score(st['hl_delta'], signed=True)} | {_fmt_ci(st.get('signed_rank_ci'))} | "
+                    f"{_fmt_ci(st.get('t_ci'))} | {_fmt_p(st.get('wilcoxon_p'))} | "
+                    f"{st['wins']}/{st['losses']}/{st['ties']} |"
+                )
+            lines.append("")
+
+    # Section 4: Per-Dataset Detailed Leaderboards
+    lines.append("## 4. Per-Dataset Detailed Leaderboards (v2 Control Datasets)")
+    lines.append("")
+    for idx, ds in enumerate(ALL_DATASETS_V2, start=1):
+        d = summary["datasets"][ds]
+        horizons = d["horizons"]
+        unit = "h" if d["step"] == "1h" else "d"
+        h_label = "/".join(f"{h}{unit}" for h in horizons)
+        lines.append(f"### 4.{idx} `{ds}` ({len(d['train_tasks'])} train + {len(d['holdout_tasks'])} holdout)")
+        lines.append("")
+        if d["methods"]:
+            s_keys = ("routine", "override")
+            s_hdr = "Routine / Override" if d["domain"] == "greenhouse" else "Routine / Dilution"
+            lines.append(
+                f"| # | Method | Track | Regime | Train | Holdout | All | Δ vs `past_only_eq` | {s_hdr} | Probes | Pre-Clip Viol | Horizons ({h_label}) | Wall |"
+            )
+            lines.append("|---:|---|---|---|---:|---:|---:|---:|---|---:|---:|---|---:|")
+            for rank, row in enumerate(d["methods"], start=1):
+                st_all = row.get("strata_all") or {}
+                st_txt = f"{_fmt_score(st_all.get(s_keys[0]))} / {_fmt_score(st_all.get(s_keys[1]))}"
+                lines.append(
+                    f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | `{row['regime']}` | "
+                    f"{_fmt_score_pm(row['train_mean'], row.get('train_std'))} | "
+                    f"{_fmt_score_pm(row['holdout_mean'], row.get('holdout_std'))} | "
+                    f"{_fmt_score_pm(row['all_mean'], row.get('all_std'))} | "
+                    f"{_fmt_score(row.get('delta_vs_past_only_all'), signed=True)} | "
+                    f"{st_txt} | {_fmt_probe_cell(row.get('probes_all'))} | "
+                    f"{_fmt_viol_cell(row.get('diagnostics_all'))} | "
+                    f"{_fmt_horizons(row['horizons_all'], horizons)} | {_fmt_sec(row['wall_seconds'])} |"
+                )
+            lines.append("")
+
+            all_refs = d["train_tasks"] + d["holdout_tasks"]
+            ep_headers = [f"{_short_ep(r)}*" if r in d["holdout_tasks"] else _short_ep(r) for r in all_refs]
+            lines.append("#### Per-Episode Scores (`*` = holdout)")
+            lines.append("")
+            lines.append("| Method | " + " | ".join(ep_headers) + " |")
+            lines.append("|---|" + "|".join(["---:"] * len(ep_headers)) + "|")
+            for row in d["methods"]:
+                ts = row["task_scores"]
+                vals = [_fmt_score(ts.get(r)) for r in all_refs]
+                lines.append(f"| `{row['method']}` | " + " | ".join(vals) + " |")
+            lines.append("")
+        elif d.get("partial_methods"):
+            lines.append("#### Smoke / Subset Evaluation Results (partial task coverage)")
+            lines.append("")
+            lines.append("| # | Method | Track | Regime | Tasks OK | Mean Score | Probes | Pre-Clip Viol | Cov | Wall |")
+            lines.append("|---:|---|---|---|---:|---:|---:|---:|---:|---:|")
+            for rank, row in enumerate(d["partial_methods"], start=1):
+                lines.append(
+                    f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | `{row['regime']}` | "
+                    f"{row['n_tasks_ok']}/{row['n_tasks_total']} | {_fmt_score_pm(row['all_mean'], row.get('all_std'))} | "
+                    f"{_fmt_probe_cell(row.get('probes_all'))} | {_fmt_viol_cell(row.get('diagnostics_all'))} | "
+                    f"{row['coverage_min']:.3f} | {_fmt_sec(row['wall_seconds'])} |"
+                )
+            lines.append("")
+        else:
+            lines.append('*No complete or partial valid (`status == "ok"`, 100% coverage) method results yet.*')
+            lines.append("")
+
+    # Section 5: Audit
+    lines.append("## 5. Skipped, Partial, or Failed Methods Audit")
+    lines.append("")
+    issues = summary.get("issues") or []
+    if not issues:
+        lines.append('All recorded result JSONs completed with `status == "ok"` and `100%` coverage.')
+    else:
+        lines.append("| Dataset | Method | Track | Regime | Hardware | Status | Min Cov | Reason / Error |")
+        lines.append("|---|---|---|---|---|---|---:|---|")
+        for item in issues:
+            cov = item.get("coverage_min")
+            cov_str = f"{cov:.3f}" if isinstance(cov, (int, float)) else "—"
+            err = str(item.get("error") or "").replace("\n", " ").replace("|", "\\|")[:220]
+            lines.append(
+                f"| `{item['dataset']}` | `{item['method']}` | {TRACK_SHORT.get(item.get('track', ''), '—')} | "
+                f"`{item['regime']}` | {item['hardware_label']} | `{item['status']}` | {cov_str} | {err} |"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
 def render_markdown(summary: Mapping[str, Any]) -> str:
     """Render ``BENCHMARK_SUMMARY.md`` with Four-Track taxonomy and strict Train/Holdout separation."""
+    if summary.get("protocol") == "v2":
+        return _render_markdown_v2(summary)
     lines: list[str] = []
     lines.append("# EcologyRSI-DSH External Baselines Benchmark Summary")
     lines.append("")
@@ -1440,6 +2020,7 @@ def _atomic_write_text(path: Path, text: str) -> Path:
 def aggregate_and_write(
     results_dir: str | Path = DEFAULT_RESULTS_DIR,
     *,
+    protocol: str = "auto",
     output_md: str | Path | None = None,
     output_json: str | Path | None = None,
     backup_dir: Path = DEFAULT_BACKUP_DIR,
@@ -1450,6 +2031,7 @@ def aggregate_and_write(
     res_dir = Path(results_dir)
     summary = build_summary(
         res_dir,
+        protocol=protocol,
         backup_dir=backup_dir,
         v9_greenhouse_archive=v9_greenhouse_archive,
         v9_microcosm_archive=v9_microcosm_archive,
@@ -1465,7 +2047,13 @@ def aggregate_and_write(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Aggregate external baseline JSONs into Four-Track BENCHMARK_SUMMARY.md.")
-    parser.add_argument("--results-dir", type=Path, default=DEFAULT_RESULTS_DIR)
+    parser.add_argument(
+        "--protocol",
+        choices=("auto", "v1", "v2"),
+        default="auto",
+        help="auto (detect from results dir), v1 (historical), or v2 (Control World Model schema v3).",
+    )
+    parser.add_argument("--results-dir", type=Path, default=None)
     parser.add_argument("--output-md", type=Path, default=None)
     parser.add_argument("--output-json", type=Path, default=None)
     parser.add_argument("--backup-dir", type=Path, default=DEFAULT_BACKUP_DIR)
@@ -1474,8 +2062,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--strict-regime", action="store_true", help="Raise error on cross-dataset regime mismatch.")
     args = parser.parse_args(argv)
 
+    res_dir = args.results_dir
+    if res_dir is None:
+        res_dir = DEFAULT_RESULTS_DIR_V2 if args.protocol == "v2" else DEFAULT_RESULTS_DIR
+
     summary = aggregate_and_write(
-        args.results_dir,
+        res_dir,
+        protocol=args.protocol,
         output_md=args.output_md,
         output_json=args.output_json,
         backup_dir=args.backup_dir,
@@ -1483,8 +2076,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         v9_microcosm_archive=args.v9_microcosm_archive,
         strict_regime=args.strict_regime,
     )
-    md_path = args.output_md or (args.results_dir / "BENCHMARK_SUMMARY.md")
-    print(f"Wrote {md_path} ({json.dumps(summary['counts'])})")
+    md_path = args.output_md or (res_dir / "BENCHMARK_SUMMARY.md")
+    print(f"Wrote {md_path} [protocol={summary.get('protocol')}] ({json.dumps(summary['counts'])})")
     return 0
 
 

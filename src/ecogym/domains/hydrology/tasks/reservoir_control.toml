@@ -1,0 +1,213 @@
+# Conditioned Control World Model task card: ResOpsUS + Caravan/CARS Reservoir Operations.
+#
+# Forecast BOTH catchment runoff response (`inflow_m3s`) and controlled reservoir volume
+# (`storage_mcm`) at 1, 3, and 7 days ahead conditioned on human release decisions
+# (`outflow_m3s`, role = "action") and 7-day 3D NWP meteorological forecast vintages
+# (`nwp_precipitation_mm`, `nwp_air_temperature_c`, `nwp_pet_mm`).
+#
+# CRITICAL: Future `inflow_m3s` is NEVER in known_future; forecasting both runoff and
+# storage prevents trivial mass-balance accounting.
+id = "hydrology.resopsus.reservoir@1"
+title = "ResOpsUS + Caravan 水库控制世界模型（RES_SHASTA）：入库流量与蓄水量 1/3/7 天条件预测"
+dataset = "resopsus_reservoir_daily"
+episodes = ["RES_SHASTA"]
+horizons = [1, 3, 7]
+history_steps = 14
+history_scope = "partition"
+block_steps = 7
+season_steps = 1
+periods = [7, 365]
+strata_column = "high_release_flag"
+strata_mode = "interval_any"
+knowledge_files = ["../knowledge.md"]
+notes = """
+Daily Reservoir Control World Model (ResOpsUS + Caravan/CARS): jointly forecasts catchment runoff
+(inflow_m3s, weight 0.5) and reservoir storage (storage_mcm, weight 0.5) at h = 1, 3, 7 days
+conditioned on known-future human release decisions (outflow_m3s) and 7-day 3D NWP weather
+vintages. Future inflow is strictly excluded from known_future. Evaluated with interval_any
+high-release/flood stratification, hydrology.water_balance@1 mass-balance diagnostics, and
+causal counterfactual probes (outflow -> storage -1, outflow -> inflow 0, NWP precip -> inflow +1).
+"""
+
+[[targets]]
+name = "inflow_m3s"
+weight = 0.5
+bounds = [0.0, 100000.0]
+
+[[targets]]
+name = "storage_mcm"
+weight = 0.5
+bounds = [0.0, 100000.0]
+
+[exogenous]
+roles = ["state", "action", "weather", "calendar"]
+min_coverage = 0.2
+
+[exogenous.max_fill_age]
+state = 2
+action = 2
+weather = 2
+calendar = 0
+
+[future]
+roles = ["action", "weather_forecast"]
+
+[future.pairings]
+nwp_precipitation_mm = "precipitation_mm"
+nwp_air_temperature_c = "air_temperature_c"
+nwp_pet_mm = "pet_mm"
+
+[diagnostics]
+[[diagnostics.transforms]]
+id = "hydrology.water_balance@1"
+inflow_target = "inflow_m3s"
+storage_target = "storage_mcm"
+outflow_column = "outflow_m3s"
+evap_column = "evaporation_mcm"
+inflow_hi = 100000.0
+storage_hi = 100000.0
+
+# ---- Counterfactual hydrological causality probes ----------------------------
+[[probes]]
+name = "outflow_to_storage"
+column = "outflow_m3s"
+delta = 25.0
+target = "storage_mcm"
+expected_sign = -1
+min_compliance = 0.85
+clip = [0.0, 100000.0]
+
+[[probes]]
+name = "outflow_to_inflow_neutral"
+column = "outflow_m3s"
+delta = 25.0
+target = "inflow_m3s"
+expected_sign = 0
+max_abs_delta = 0.25
+min_compliance = 0.95
+clip = [0.0, 100000.0]
+
+[[probes]]
+name = "nwp_precip_to_inflow"
+column = "nwp_precipitation_mm"
+delta = 20.0
+target = "inflow_m3s"
+expected_sign = 1
+min_compliance = 0.85
+clip = [0.0, 1000.0]
+
+[baselines]
+menu = ["persistence"]
+tie_tolerance = 1e-12
+
+[protocol]
+kind = "four_stage"
+train_fraction = 0.6
+feedback_fraction = 0.5
+development_fraction = 0.2
+feedback_gap = 1
+embargo = 7
+calibration_percent = 70
+min_fit_origins = 80
+min_fit_blocks = 14
+min_uq_rows = 40
+min_uq_blocks = 8
+
+[gates]
+min_delta = 0.005
+confidence = 0.95
+resamples = 1000
+min_blocks = 8
+moving_block = 3
+min_starts = 4
+cell_alpha = 0.05
+cell_cap = 0.03
+
+# ---- seed methods ------------------------------------------------------------
+[presets.expert]
+solver = "hydrology.reservoir_balance@1"
+note = "coupled catchment runoff + sign-constrained reservoir mass-balance conditioned on future outflow & NWP"
+
+[presets.expert.params]
+alpha = 25.0
+scale = 1.0
+inflow_target = "inflow_m3s"
+storage_target = "storage_mcm"
+outflow_column = "outflow_m3s"
+evap_column = "evaporation_mcm"
+nwp_precip_column = "nwp_precipitation_mm"
+nwp_temp_column = "nwp_air_temperature_c"
+nwp_pet_column = "nwp_pet_mm"
+outflow_prior_min = 0.25
+precip_prior_min = 0.02
+use_known_future = "on"
+non_negative_clip = "on"
+inflow_past_drivers = [
+    "precipitation_mm",
+    "air_temperature_c",
+    "pet_mm",
+    "snow_water_eq_mm",
+    "soil_moisture_frac",
+    "doy_sin",
+    "doy_cos",
+]
+storage_past_drivers = [
+    "inflow_m3s",
+    "outflow_m3s",
+    "evaporation_mcm",
+    "doy_sin",
+    "doy_cos",
+]
+
+[presets.past_only_expert]
+solver = "hydrology.reservoir_balance@1"
+note = "past-only hydrology reference (no known_future outflow or NWP; measures control & forecast lift)"
+
+[presets.past_only_expert.params]
+alpha = 25.0
+scale = 1.0
+inflow_target = "inflow_m3s"
+storage_target = "storage_mcm"
+outflow_column = "outflow_m3s"
+evap_column = "evaporation_mcm"
+nwp_precip_column = "nwp_precipitation_mm"
+nwp_temp_column = "nwp_air_temperature_c"
+nwp_pet_column = "nwp_pet_mm"
+outflow_prior_min = 0.0
+precip_prior_min = 0.0
+use_known_future = "off"
+non_negative_clip = "on"
+inflow_past_drivers = [
+    "precipitation_mm",
+    "air_temperature_c",
+    "pet_mm",
+    "snow_water_eq_mm",
+    "soil_moisture_frac",
+    "doy_sin",
+    "doy_cos",
+]
+storage_past_drivers = [
+    "inflow_m3s",
+    "outflow_m3s",
+    "evaporation_mcm",
+    "doy_sin",
+    "doy_cos",
+]
+
+[presets.recipe_seed]
+solver = "recipe_ridge@1"
+note = "historical-only target lags, 7-day rolling mean, and antecedent catchment meteorology"
+
+[presets.recipe_seed.params]
+alpha = 1.0
+anchor = "baseline"
+scale = 0.6
+terms = [
+    { op = "target_lag", k = 0 },
+    { op = "target_lag", k = 1 },
+    { op = "target_lag", k = 2 },
+    { op = "rolling_mean", w = 7 },
+    { op = "exogenous", col = "outflow_m3s", lag = 0 },
+    { op = "exogenous", col = "doy_sin", lag = 0 },
+    { op = "exogenous", col = "doy_cos", lag = 0 },
+]

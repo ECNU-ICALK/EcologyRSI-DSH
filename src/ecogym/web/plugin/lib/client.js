@@ -378,6 +378,15 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
 .eg-modal{width:min(680px,100%);max-height:85vh;overflow:auto;border-radius:16px;background:var(--dsw-alias-bg-base);border:.5px solid var(--dsw-alias-border-l3);padding:18px 20px;box-shadow:0 12px 36px rgba(0,0,0,.28)}
 .eg-modal-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
 .eg-modal-head h2{margin:0;font-size:16px;font-weight:600}
+.eg-suite-box{border-radius:12px;background:var(--eg-fill);padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+.eg-suite-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px}
+.eg-suite-name{font-size:13.5px;font-weight:600;color:var(--dsw-alias-label-primary)}
+.eg-suite-facts{display:grid;grid-template-columns:max-content 1fr;gap:4px 12px;margin:0;font-size:12.5px}
+.eg-suite-facts dt{color:var(--dsw-alias-label-tertiary);white-space:nowrap}
+.eg-suite-facts dd{margin:0;min-width:0;overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary)}
+.eg-suite-fetch{border-radius:9px;padding:8px 10px;background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 12%,transparent);font-size:12.5px;line-height:1.5;color:var(--dsw-alias-label-primary)}
+.eg-suite-fetch-cmds{display:flex;flex-direction:column;gap:4px;margin-top:4px}
+.eg-suite-fetch code{display:inline-block;padding:2px 6px;border-radius:6px;background:var(--dsw-alias-bg-layer-2);font-family:var(--ds-font-family-code,ui-monospace,monospace);font-size:11.5px;overflow-wrap:anywhere}
 @media (max-width:900px){.eg-page{padding:20px 18px 64px}.eg-bar{padding:0 12px}}
 `;
     const styleId = "@ecogym/dsh-plugin/client";
@@ -5705,6 +5714,255 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       return `${head}${c1 !== null && c1 < 0 ? "训练任务数不足以运行符号秩检验，自动回退为" : "采纳看"}各训练任务增益的 t 区间：区间下限大于 0、平均增益也超过门槛，才算可信。在一个已经不错的版本附近，`
         + "各任务增益的差别主要来自任务本身，所以训练任务越多，越小的增益也能确认；同一任务多跑几次帮助不大。";
     }
+    const DOMAIN_LABELS = {
+      greenhouse: "温室气候",
+      microcosm: "微宇宙藻类群落",
+      aquatics: "水体生态",
+      hydrology: "水库水文",
+      bioreactor: "污水生物反应器",
+    };
+    const domainLabel = (key) => DOMAIN_LABELS[key] || key;
+    const SUITE_DISPLAY = {
+      "ecology.control.cross_domain@1": "双域综合 · 温室 + 微宇宙",
+      "ecology.world_model.4domain@1": "4 域综合 · 跨生态世界模型",
+      "ecology.world_model.5domain@1": "5 域旗舰综合 · 跨生态世界模型",
+      "greenhouse.control.climate@1": "温室气候 · 可控世界模型",
+      "microcosm.control.world_model@1": "微宇宙藻类群落 · 可控世界模型",
+      "aquatics.usgs.hourly@1": "USGS 河流水质 · 小时级",
+      "aquatics.neon.daily@1": "NEON 湖泊生态 · 日级+GEFS",
+      "hydrology.resopsus.control@1": "ResOpsUS 水库调度 · 可控世界模型",
+      "greenhouse.control.compact@1": "温室气候 · 可控世界模型 · 精简变体",
+      "greenhouse.wide.climate@2": "温室气候 · 旧版纯历史 v1 · 符号秩",
+      "microcosm.community@1": "微宇宙藻类群落 · 旧版纯历史 v1",
+      "ecology.cross_domain@1": "双域综合 · 旧版纯历史 v1",
+      "ecology.all@1": "全量双域 · 旧版纯历史 v1",
+      "greenhouse.climate@1": "温室气候 · 旧版纯历史 v1 · 早期小集",
+      "greenhouse.wide.climate@1": "温室气候 · 旧版纯历史 v1 · 早期 t 区间",
+    };
+    const SUITE_ORDER = [
+      "ecology.control.cross_domain@1",
+      "ecology.world_model.4domain@1",
+      "ecology.world_model.5domain@1",
+      "greenhouse.control.climate@1",
+      "microcosm.control.world_model@1",
+      "aquatics.usgs.hourly@1",
+      "aquatics.neon.daily@1",
+      "hydrology.resopsus.control@1",
+      "greenhouse.control.compact@1",
+      "greenhouse.wide.climate@2",
+      "microcosm.community@1",
+      "ecology.cross_domain@1",
+      "ecology.all@1",
+      "greenhouse.climate@1",
+      "greenhouse.wide.climate@1",
+    ];
+    const isCompactSuite = (suite) => /(?:^|\.)compact(?:@|$)/i.test(String(suite?.id || ""));
+    const isLegacyOrVariantSuite = (suite) => {
+      if (!suite) return false;
+      if (suite.is_legacy === true || suite.known_future === false) return true;
+      return isCompactSuite(suite);
+    };
+    const isMultiDomainSuite = (suite) => {
+      if (typeof suite?.is_multi_domain === "boolean") return suite.is_multi_domain;
+      if (Array.isArray(suite?.domains)) return suite.domains.length > 1;
+      return false;
+    };
+    const suiteDisplayName = (suite) => (suite ? (SUITE_DISPLAY[suite.id] || suite.title || suite.id) : "");
+    function suiteOptionLabel(suite) {
+      const name = suiteDisplayName(suite);
+      const trainN = (suite?.train || []).length;
+      const holdN = suite?.holdout_tasks ?? 0;
+      const readyText = suite?.data_ready === true ? "· 已就绪" : suite?.data_ready === false ? "· 需拉取数据" : "";
+      return `${name}（${trainN} 训 / ${holdN} 留）${readyText}`;
+    }
+    function groupSuites(suites) {
+      const sortItems = (items) => [...items].sort((a, b) => {
+        const ra = a?.data_ready === true ? 0 : 1;
+        const rb = b?.data_ready === true ? 0 : 1;
+        if (ra !== rb) return ra - rb;
+        const oa = SUITE_ORDER.indexOf(a?.id);
+        const ob = SUITE_ORDER.indexOf(b?.id);
+        const ka = oa === -1 ? 999 : oa;
+        const kb = ob === -1 ? 999 : ob;
+        if (ka !== kb) return ka - kb;
+        return String(a?.id || "").localeCompare(String(b?.id || ""));
+      });
+      const multi = [];
+      const single = [];
+      const legacy = [];
+      for (const item of (suites || [])) {
+        if (isLegacyOrVariantSuite(item)) legacy.push(item);
+        else if (isMultiDomainSuite(item)) multi.push(item);
+        else single.push(item);
+      }
+      return { multi: sortItems(multi), single: sortItems(single), legacy: sortItems(legacy) };
+    }
+    function pickDefaultSuite(suites) {
+      const list = Array.isArray(suites) ? suites : [];
+      if (!list.length) return null;
+      const cross = list.find((item) => item.id === "ecology.control.cross_domain@1" && item.data_ready === true);
+      if (cross) return cross;
+      const { multi, single } = groupSuites(list);
+      const readyModern = [...multi, ...single].find((item) => item.data_ready === true && item.known_future === true)
+        || list.find((item) => item.data_ready === true && item.known_future === true);
+      if (readyModern) return readyModern;
+      return list.find((item) => item.recommended) || list[0];
+    }
+    function fetchHintsForDatasets(missing) {
+      const list = Array.isArray(missing) ? missing : [];
+      if (!list.length) return [];
+      const cmds = [];
+      const add = (text) => { if (text && !cmds.includes(text)) cmds.push(text); };
+      const hasUsgs = list.some((id) => String(id).includes("usgs"));
+      const hasNeon = list.some((id) => String(id).includes("neon"));
+      if (hasUsgs && hasNeon) {
+        add("python -m ecogym.domains.aquatics.fetch --dataset all --include-gefs");
+      } else if (hasUsgs) {
+        add("python -m ecogym.domains.aquatics.fetch --dataset usgs");
+      } else if (hasNeon) {
+        add("python -m ecogym.domains.aquatics.fetch --dataset neon --include-gefs");
+      }
+      if (list.some((id) => String(id).includes("resopsus"))) {
+        add("python -m ecogym.domains.hydrology.fetch");
+      }
+      if (list.some((id) => String(id).includes("jena"))) {
+        add("python -m ecogym.domains.bioreactor.fetch");
+      }
+      if (list.some((id) => String(id).startsWith("agc_"))) {
+        add("将 AGC 温室数据解压至 $ECOGYM_DATA_ROOT/greenhouse/（默认 ~/.ecogym/data/greenhouse/）");
+      }
+      if (!cmds.length) {
+        add("请将缺失数据集放置到 $ECOGYM_DATA_ROOT（默认 ~/.ecogym/data）对应目录");
+      }
+      return cmds;
+    }
+    function cleanTargetLabel(raw) {
+      return String(raw || "")
+        .replace(/\s*[（(]仅\s*[^）)]+[）)]/g, "")
+        .replace(/\s*[（(]百万立方米[）)]/g, "")
+        .replace(/\s*log1p\([^)]*\)/gi, "")
+        .trim();
+    }
+    function summarizeTargets(suite, catalog) {
+      let raw = Array.isArray(suite?.target_labels) && suite.target_labels.length ? suite.target_labels : [];
+      if (!raw.length) {
+        const seen = new Set();
+        const collected = [];
+        for (const ref of (suite?.train || [])) {
+          const task = taskInfo(catalog, ref);
+          for (const tg of (task?.targets || [])) {
+            const lbl = tg.label || tg.name;
+            if (lbl && !seen.has(lbl)) { seen.add(lbl); collected.push(lbl); }
+          }
+        }
+        raw = collected;
+      }
+      if (!raw.length) return "";
+      const cleaned = [...new Set(raw.map(cleanTargetLabel).filter(Boolean))];
+      if (cleaned.length <= 6) return cleaned.join("、");
+      const species = cleaned.filter((lbl) => lbl.includes("对数密度"));
+      if (species.length >= 3) {
+        const out = [];
+        let inserted = false;
+        for (const lbl of cleaned) {
+          if (lbl.includes("对数密度")) {
+            if (!inserted) {
+              out.push(`${species.length} 种微藻群落对数密度`);
+              inserted = true;
+            }
+          } else {
+            out.push(lbl);
+          }
+        }
+        return out.join("、");
+      }
+      return cleaned.join("、");
+    }
+    function formatStepsHorizons(suite, catalog) {
+      const byStep = new Map();
+      for (const ref of (suite?.train || [])) {
+        const task = taskInfo(catalog, ref);
+        if (!task?.step) continue;
+        if (!byStep.has(task.step)) byStep.set(task.step, new Set());
+        for (const hz of (task.horizons || [])) byStep.get(task.step).add(hz);
+      }
+      if (byStep.size > 0) {
+        const order = ["1h", "1d"];
+        const keys = [...byStep.keys()].sort((a, b) => {
+          const ia = order.indexOf(a);
+          const ib = order.indexOf(b);
+          return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || a.localeCompare(b);
+        });
+        return keys.map((step) => {
+          const hzs = [...byStep.get(step)].sort((a, b) => a - b);
+          const unit = step === "1d" ? " 天" : step === "1h" ? "h" : " 步";
+          return hzs.length ? `${step}（${hzs.join(" / ")}${unit}）` : step;
+        }).join(" + ");
+      }
+      const steps = Array.isArray(suite?.steps) ? suite.steps : [];
+      const horizons = Array.isArray(suite?.horizons) ? suite.horizons : [];
+      if (steps.length === 1 && horizons.length) {
+        const step = steps[0];
+        const unit = step === "1d" ? " 天" : step === "1h" ? "h" : " 步";
+        return `${step}（${horizons.join(" / ")}${unit}）`;
+      }
+      const parts = [];
+      if (steps.length) parts.push(steps.join(" / "));
+      if (horizons.length) parts.push(`时距 ${horizons.join(" / ")} 步`);
+      return parts.join(" · ");
+    }
+    function SuiteFetchHint({ missing, trainMissing, holdoutMissing }) {
+      const list = Array.isArray(missing) ? missing : [];
+      if (!list.length) return null;
+      const cmds = fetchHintsForDatasets(list);
+      const onlyHoldout = Array.isArray(trainMissing) && trainMissing.length === 0
+        && Array.isArray(holdoutMissing) && holdoutMissing.length > 0;
+      const heading = onlyHoldout ? "需先拉取留出 / LODO 验证数据：" : "需先拉取数据：";
+      return h("div", { className: "eg-suite-fetch" },
+        h("div", null, h("b", null, heading), list.join("、")),
+        cmds.length ? h("div", { className: "eg-suite-fetch-cmds" },
+          cmds.map((cmd) => h("div", { key: cmd }, h("code", null, cmd)))) : null);
+    }
+    function SuiteSummaryBox({ suite, catalog, style }) {
+      if (!suite) return null;
+      const trainN = (suite.train || []).length;
+      const holdN = suite.holdout_tasks ?? 0;
+      const domainNames = Array.isArray(suite.domains) && suite.domains.length
+        ? suite.domains.map(domainLabel).join("、")
+        : "";
+      const lodoNames = Array.isArray(suite.lodo_domains) && suite.lodo_domains.length
+        ? suite.lodo_domains.map(domainLabel).join("、")
+        : "";
+      const stepHorizonText = formatStepsHorizons(suite, catalog);
+      const targetText = summarizeTargets(suite, catalog);
+      const facts = [];
+      if (domainNames) {
+        facts.push([
+          "覆盖领域",
+          lodoNames ? `${domainNames}（留出含 LODO 零样本未见域：${lodoNames}）` : domainNames,
+        ]);
+      }
+      facts.push(["任务规模", `训练 ${trainN} 个 / 留出 ${holdN} 个（留出只在最后验证时运行）`]);
+      if (stepHorizonText) facts.push(["步长与时距", stepHorizonText]);
+      if (targetText) facts.push(["预测目标", targetText]);
+      return h("div", { className: "eg-suite-box", style },
+        h("div", { className: "eg-suite-head" },
+          h("span", { className: "eg-suite-name" }, suiteDisplayName(suite)),
+          suite.known_future === true ? h(Tag, { tone: "info" }, "可控世界模型（含未来控制/预报）")
+            : suite.known_future === false ? h(Tag, { tone: "neutral" }, "旧版纯历史观测（v1）") : null,
+          isCompactSuite(suite) ? h(Tag, { tone: "neutral" }, "精简变体") : null,
+          suite.has_probes === true ? h(Tag, { tone: "neutral" }, "含物理探针") : null,
+          suite.data_ready === true ? h(Tag, { tone: "success" }, "数据已就绪，可直接启动")
+            : suite.data_ready === false ? h(Tag, { tone: "warning" }, "需先拉取数据") : null,
+          h("span", { className: "eg-faint" }, h(Mono, null, suite.id))),
+        h("dl", { className: "eg-suite-facts" },
+          facts.flatMap(([k, v]) => [h("dt", { key: `k-${k}` }, k), h("dd", { key: `v-${k}` }, v)])),
+        suite.data_ready === false ? h(SuiteFetchHint, {
+          missing: suite.missing_datasets,
+          trainMissing: suite.train_missing_datasets,
+          holdoutMissing: suite.holdout_missing_datasets,
+        }) : null);
+    }
     function NewEvolution({ go, catalog, catalogError }) {
       if (!catalog) return h(CatalogPending, { error: catalogError, text: "正在读取任务组…" });
       return h(NewEvolutionForm, { go, catalog });
@@ -5715,7 +5973,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const suites = catalog?.suites || [];
       const defaults = { ...MODEL_TOOL_DEFAULTS, ...(catalog?.evolve_defaults || {}) };
       const routes = useModelRoutes(catalog);
-      const recommended = suites.find((item) => item.recommended) || suites[0];
+      const recommended = pickDefaultSuite(suites);
       const buildInitialValues = (rawSaved = null) => {
         let saved = rawSaved;
         if (saved === null) {
@@ -5747,8 +6005,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const [busy, setBusy] = useState(false);
       const [problem, setProblem] = useState("");
       const [probedModelTools, setProbedModelTools] = useState(null);
+      const [showLegacySuites, setShowLegacySuites] = useState(false);
       const resetDefaults = () => {
         try { localStorage.removeItem(SAVED); } catch {}
+        setShowLegacySuites(false);
         setValues((old) => buildInitialValues({
           _schema: SAVED_SCHEMA, model: old.model, evolver_model: old.evolver_model, evolver_models: old.evolver_models,
         }));
@@ -5859,11 +6119,19 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const field = (key, label, attrs = {}, note = "") => h("label", { className: "eg-field", key },
         h("span", null, label), h("input", { className: "eg-input", value: values[key] ?? "", onChange: set(key), ...attrs }),
         note ? h("small", null, note) : null);
+      const suiteNotReady = suite?.data_ready === false;
+      const suiteMissing = Array.isArray(suite?.missing_datasets) ? suite.missing_datasets : [];
+      const suiteFetchCmds = suiteNotReady ? fetchHintsForDatasets(suiteMissing) : [];
       const submit = async (event) => {
         event?.preventDefault?.();
         if (busy) return;
         setProblem("");
         if (!values.suite) return setProblem("请选择任务组");
+        if (suiteNotReady) {
+          const missText = suiteMissing.length ? `（缺失：${suiteMissing.join("、")}）` : "";
+          const cmdText = suiteFetchCmds.length ? ` 请先运行：${suiteFetchCmds.join(" ; ")}` : "";
+          return setProblem(`当前任务组本地数据尚未就绪${missText}。${cmdText}`);
+        }
         const mtEnabled = values.model_tools_enabled === true || values.model_tools_enabled === "true";
         const mtPretrained = values.model_pretrained_enabled === true || values.model_pretrained_enabled === "true";
         const mtTraining = values.model_training_enabled === true || values.model_training_enabled === "true";
@@ -5953,20 +6221,39 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const harnessHint = String(values.harness || "").trim() === "latest"
         ? "⚠ 当前填为 latest（将继承以往运行的最新采纳版本，非独立实验）；常规独立实验建议保持默认 seed"
         : "seed（默认：每次独立从最原始自带版本开始进化）；如需续跑也可填 latest 或以往采纳版本的摘要前缀";
+      const { multi: multiSuites, single: singleSuites, legacy: legacySuites } = groupSuites(suites);
+      const showLegacyGroup = legacySuites.length > 0 && (showLegacySuites || isLegacyOrVariantSuite(suite));
       return h("form", { onSubmit: submit },
         h("button", { type: "button", className: "eg-back", onClick: () => go({ page: null }) }, "← 全部进化运行"),
         h(PageHead, { title: "新建 Harness 进化", text: "第 0 代先让起点 Harness 在每个训练任务上跑一遍，作为基线。之后每一代，评审智能体读完成绩和过程，改出几个候选；候选和在任版本在每个训练任务上同时跑，只有可信地更好才换上。运行在后台进行，关闭页面不影响。" },
           h(Button, { type: "button", onClick: resetDefaults }, "恢复推荐默认")),
-        h(Card, { title: "1. 进化什么", hint: suite ? `训练任务 ${n} 个：${suite.train.map((task) => taskShort(catalog, task)).join("、")}；留出任务 ${suite.holdout_tasks} 个，只在最后验证时运行。` : "没有可用的任务组。" },
+        h(Card, { title: "1. 进化什么", hint: suite ? "按单领域或跨领域综合选择任务组，已就绪的数据集排在前面。" : "没有可用的任务组。" },
           h("div", { className: "eg-form" },
-            h("label", { className: "eg-field", style: { gridColumn: "span 2" } }, h("span", null, "任务组"),
-              h("select", { className: "eg-input", value: values.suite, onChange: set("suite") }, suites.map((item) => h("option", { key: item.id, value: item.id },
-                `${item.title}（${item.id}）${item.recommended ? " · 推荐" : ""}`)))),
+            h("div", { style: { gridColumn: "span 2", display: "flex", flexDirection: "column", gap: "6px", minWidth: 0 } },
+              h("label", { className: "eg-field" }, h("span", null, "任务组"),
+                h("select", { className: "eg-input", name: "suite", value: values.suite, onChange: set("suite") },
+                  multiSuites.length ? h("optgroup", { label: "综合总任务组（多领域联合进化）" },
+                    multiSuites.map((item) => h("option", { key: item.id, value: item.id }, suiteOptionLabel(item)))) : null,
+                  singleSuites.length ? h("optgroup", { label: "单领域任务组（一域一组）" },
+                    singleSuites.map((item) => h("option", { key: item.id, value: item.id }, suiteOptionLabel(item)))) : null,
+                  showLegacyGroup ? h("optgroup", { label: "历史旧版 v1 与精简变体（对照用）" },
+                    legacySuites.map((item) => h("option", { key: item.id, value: item.id }, suiteOptionLabel(item)))) : null)),
+              legacySuites.length ? h("label", { className: "eg-check", style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } },
+                h("input", {
+                  type: "checkbox",
+                  name: "show_legacy_suites",
+                  checked: showLegacySuites,
+                  onChange: (event) => setShowLegacySuites(event.target.checked),
+                }),
+                `显示历史旧版（v1 纯历史）与精简变体（+${legacySuites.length}）`) : null),
             field("harness", "起点 Harness", { autoComplete: "off" }, harnessHint),
+            suite ? h(SuiteSummaryBox, { suite, catalog, style: { gridColumn: "1 / -1" } }) : null,
             h("label", { className: "eg-field", style: { gridColumn: "1 / -1" } }, h("span", null, "标签（可选）"),
-              h("input", { className: "eg-input", maxLength: 200, value: values.label, onChange: set("label"), placeholder: "说明这次运行，例如：温室任务组，10 代 × 2 个候选，低负载" }))),
+              h("input", { className: "eg-input", maxLength: 200, value: values.label, onChange: set("label"), placeholder: "说明这次运行，例如：双域综合，10 代 × 2 个候选，低负载" }))),
           suite ? h(Details, { summary: "这个任务组怎样决定采纳" }, hint(designText(suite, srCritRaw !== null && srCritRaw < 0 ? k : finalK, r)),
-            suite.notes ? h("p", { className: "eg-hint", style: { whiteSpace: "pre-wrap" } }, suite.notes) : null) : null),
+            suite.notes ? h("p", { className: "eg-hint", style: { whiteSpace: "pre-wrap" } }, suite.notes) : null) : null,
+          suite && n > 0 ? h(Details, { summary: `包含的训练任务明细（${n} 个）` },
+            h("p", { className: "eg-hint", style: { marginTop: "6px" } }, suite.train.map((task) => taskShort(catalog, task)).join("、"))) : null),
         h(Card, { title: "2. 进化多久、多快" },
           h("div", { className: "eg-form" },
             field("generations", "代数", { type: "number", min: 1, max: 30, step: 1 }, "代数越多，找到改进的机会越多"),
@@ -6134,9 +6421,23 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             field("fit_seconds", "预测程序 fit 超时（秒）", { type: "number", min: 10, step: 60 }, "单次裁判拟合 fit(history) 允许的最长时间（高并发建议 ≥ 600）"),
             field("forecast_seconds", "单次 forecast 超时（秒）", { type: "number", min: 5, step: 10 }, "单个预测起点调用 forecast 的最长耗时（默认 60）"),
             field("total_seconds", "单任务评分总时限（秒）", { type: "number", min: 30, step: 120 }, "单任务 fit 加全部 forecast 评测的总时限（默认 1800）")))),
+        suiteNotReady ? h(Alert, { tone: "warning" },
+          h("div", null,
+            h("b", null,
+              suite?.train_data_ready === true && (suite?.holdout_missing_datasets || []).length
+                ? "当前任务组缺少留出 / LODO 验证数据，暂不可启动："
+                : "当前任务组本地数据尚未就绪，暂不可启动："),
+            suiteMissing.length ? suiteMissing.join("、") : "请先准备对应数据集"),
+          suiteFetchCmds.length ? h("div", { className: "eg-suite-fetch-cmds", style: { marginTop: "6px" } },
+            suiteFetchCmds.map((cmd) => h("div", { key: cmd }, h("code", { className: "eg-mono" }, cmd)))) : null) : null,
         problem ? h(Alert, { tone: "danger" }, problem) : null,
         h("div", { className: "eg-actions", style: { marginTop: "16px" } },
-          h(Button, { variant: "primary", disabled: busy, onClick: () => submit() }, busy ? "正在启动…" : "开始进化"),
+          h(Button, {
+            variant: "primary",
+            disabled: busy || suiteNotReady,
+            title: suiteNotReady ? "请先拉取缺失数据集后再启动进化" : undefined,
+            onClick: () => submit(),
+          }, busy ? "正在启动…" : suiteNotReady ? "需先拉取数据" : "开始进化"),
           h(Button, { onClick: () => go({ page: null }) }, "取消"),
           h("span", { className: "eg-hint" }, `${estimate}${checked("auto_resume") ? "停下后会自动继续。" : ""}`)));
     }
@@ -6756,23 +7057,78 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       return `平均增益大于 ${gates.min_delta}；区间下限大于 0（3 个及以上训练任务时是${interval}，置信度 ${Math.round((gates.confidence || 0) * 100)}%，多个候选时按 Bonferroni 调整）；没有任务的损失超过 ${gates.task_cap} 且它自己的区间整体低于 0（两个版本在这个任务上都至少有 2 个回合时才判断）。`;
     }
 
+    function SuiteCard({ suite, catalog }) {
+      const domainNames = Array.isArray(suite.domains) && suite.domains.length
+        ? suite.domains.map(domainLabel).join("、")
+        : "";
+      const lodoNames = Array.isArray(suite.lodo_domains) && suite.lodo_domains.length
+        ? suite.lodo_domains.map(domainLabel).join("、")
+        : "";
+      const stepHorizon = formatStepsHorizons(suite, catalog);
+      const targets = summarizeTargets(suite, catalog);
+      const pairs = [];
+      if (domainNames) {
+        pairs.push([
+          "覆盖领域",
+          lodoNames ? `${domainNames}（留出含 LODO 零样本未见域：${lodoNames}）` : domainNames,
+        ]);
+      }
+      if (stepHorizon) pairs.push(["步长与时距", stepHorizon]);
+      if (targets) pairs.push(["预测目标", targets]);
+      pairs.push(["任务规模", `训练 ${suite.train.length} 个 / 留出 ${suite.holdout_tasks} 个`]);
+      pairs.push(["采纳门槛", gateText(suite.gates)]);
+      const actions = h(Fragment, null,
+        suite.known_future === true ? h(Tag, { tone: "info" }, "可控世界模型")
+          : suite.known_future === false ? h(Tag, { tone: "neutral" }, "旧版纯历史 v1") : null,
+        isCompactSuite(suite) ? h(Tag, { tone: "neutral" }, "精简变体") : null,
+        suite.has_probes === true ? h(Tag, { tone: "neutral" }, "物理探针") : null,
+        suite.data_ready === true ? h(Tag, { tone: "success" }, "已就绪")
+          : suite.data_ready === false ? h(Tag, { tone: "warning" }, "需拉取数据") : null);
+      return h(Card, { key: suite.id, title: suiteDisplayName(suite), hint: suite.id, actions },
+        h(KV, { pairs }),
+        suite.data_ready === false ? h("div", { style: { marginTop: "8px" } }, h(SuiteFetchHint, {
+          missing: suite.missing_datasets,
+          trainMissing: suite.train_missing_datasets,
+          holdoutMissing: suite.holdout_missing_datasets,
+        })) : null,
+        h(Details, { summary: `训练任务明细（${suite.train.length} 个）${suite.notes ? "与详细说明" : ""}` },
+          h("p", { className: "eg-hint", style: { marginTop: "6px" } }, suite.train.map((task) => taskShort(catalog, task)).join("、")),
+          suite.notes ? h("p", { className: "eg-hint", style: { whiteSpace: "pre-wrap" } }, suite.notes) : null));
+    }
+
     function TasksPage({ catalog, catalogError }) {
       if (!catalog) return h(CatalogPending, { error: catalogError });
+      const { multi, single, legacy } = groupSuites(catalog.suites || []);
+      const tasks = catalog.tasks || [];
       return h(Fragment, null,
-        h(PageHead, { title: "任务", text: "任务组把同一类预测任务分成训练任务（进化时使用）和留出任务（只在验证时运行）。每个任务给定数据集、预测目标和时距；宿主保管隐藏时期和封存时期，按逐时刻预报打分。新领域的接入方法见 docs/new-domain.md。" }),
-        (catalog.suites || []).map((suite) => h(Card, { key: suite.id, title: suite.title, hint: suite.id },
-          h(KV, { pairs: [
-            ["训练任务", suite.train.map((task) => taskShort(catalog, task)).join("、")],
-            ["留出任务", `${suite.holdout_tasks} 个`],
-            ["采纳门槛", gateText(suite.gates)],
-          ] }), suite.notes ? h("p", { className: "eg-hint", style: { whiteSpace: "pre-wrap" } }, suite.notes) : null)),
-        (catalog.tasks || []).map((task) => h(Card, { key: task.id, title: task.title, hint: task.id },
+        h(PageHead, { title: "任务", text: "任务组按「多领域综合」与「单领域」组织，每个任务组分为训练任务（进化时使用）和留出任务（仅在最终验证时运行）。已就绪的数据集排在前面；新领域接入方法见 docs/new-domain.md。" }),
+        multi.length ? h(Fragment, null,
+          h("h2", { className: "eg-section-title" }, `综合总任务组（多领域联合进化 · ${multi.length} 个）`),
+          multi.map((suite) => h(SuiteCard, { key: suite.id, suite, catalog }))) : null,
+        single.length ? h(Fragment, null,
+          h("h2", { className: "eg-section-title" }, `单领域任务组（一域一组 · ${single.length} 个）`),
+          single.map((suite) => h(SuiteCard, { key: suite.id, suite, catalog }))) : null,
+        legacy.length ? h("div", { style: { marginTop: "18px" } },
+          h(Details, { summary: `历史旧版 v1 与精简变体（对照用 · ${legacy.length} 个）` },
+            legacy.map((suite) => h(SuiteCard, { key: suite.id, suite, catalog })))) : null,
+        tasks.length ? h(Fragment, null,
+          h("h2", { className: "eg-section-title" }, `底层任务卡明细（${tasks.length} 个）`),
+          tasks.map((task) => h(Card, {
+            key: task.id,
+            title: task.title,
+            hint: task.id,
+            actions: h(Fragment, null,
+              task.known_future === true ? h(Tag, { tone: "info" }, "可控世界模型")
+                : task.known_future === false ? h(Tag, { tone: "neutral" }, "旧版纯历史 v1") : null,
+              task.data_ready === true ? h(Tag, { tone: "success" }, "已就绪")
+                : task.data_ready === false ? h(Tag, { tone: "warning" }, "需拉取数据") : null),
+          },
           h(KV, { pairs: [
             ["数据集", `${task.dataset}（步长 ${task.step}）`],
             ["预测目标", task.targets.map((target) => `${target.label || target.name}（${UNITS[target.unit] || target.unit || "–"}）`).join("、")],
             ["时距", task.horizons.map((hz) => horizonText(task, hz)).join("、")],
             ["默认 episode", (task.episodes || []).join("、") || "–"],
-          ] }))),
+          ] })))) : null,
         h("p", { className: "eg-hint", style: { marginTop: "16px" } }, `ecogym ${catalog.version} · 账本 `, h(Mono, null, catalog.ledger)));
     }
 

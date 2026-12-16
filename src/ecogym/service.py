@@ -45,6 +45,7 @@ from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
+from importlib import util as importlib_util
 from os import environ
 from pathlib import Path
 from typing import Any
@@ -57,14 +58,16 @@ from . import agents as _agents  # noqa: F401  (registers the llm proposer)
 from .arena import Arena, RunConfig, RunStopped, fold, make_proposer, seal
 from .arena.proposers import PROPOSERS
 from .arena.sealed import exposure_key
-from .data.catalog import dataset_spec
+from .data.catalog import cache_dir, dataset_dir, dataset_spec
+from .data.loaders import source_files
+from .data.spec import DatasetSpec
 from .evaluation.harness import Bench
 from .kernel.canonical import jsonable
 from .kernel.ledger import Ledger, LedgerConflict
 from .protocol.partitions import SEALED_STAGES, STAGES
 from .report import render_run
 from .solvers.base import solver_specs
-from .task.spec import TaskSpec, task_specs
+from .task.spec import TaskSpec, task_spec, task_specs
 
 MAX_BODY = 1_000_000
 MODEL_CHECK_SECONDS = 600
@@ -236,7 +239,239 @@ ROUTES = (
 )
 
 
-def _suite_entry(suite: Any) -> dict[str, Any]:
+def _domain_prefix(ref: str) -> str:
+    """Extract the leading domain namespace from a task reference (``<domain>.<rest>[:<episode>]``)."""
+
+    card = ref.split(":", 1)[0]
+    return card.split(".", 1)[0]
+
+
+def _suite_version(suite_id: str) -> tuple[str, int] | None:
+    """Split ``<base>@<positive int>``; return None when ``suite_id`` has no numeric version suffix."""
+
+    base, sep, raw = suite_id.rpartition("@")
+    if sep and base and raw.isascii() and raw.isdigit():
+        return base, int(raw)
+    return None
+
+
+_EPISODE_NORM = re.compile(r"[^a-z0-9]+")
+_AUXILIARY_FILE_STEMS = frozenset({"weather", "gefs", "forecast", "forecasts", "nwp", "forcing", "meteo"})
+
+
+def _norm_token(value: str) -> str:
+    return _EPISODE_NORM.sub("_", value.strip().lower()).strip("_")
+
+
+def _episode_matches(required: str, available_cf: set[str], available_norm: set[str]) -> bool:
+    """True when ``required`` matches an available episode/directory name (exact, casefold, or prefixed suffix)."""
+
+    req_cf = required.casefold()
+    if req_cf in available_cf:
+        return True
+    req_norm = _norm_token(required)
+    if not req_norm:
+        return False
+    if req_norm in available_norm:
+        return True
+    if "_" in req_norm:
+        _, suffix = req_norm.split("_", 1)
+        if suffix and suffix in available_norm:
+            return True
+    return False
+
+
+def _raw_dataset_ready(spec: DatasetSpec, directory: Path, required_episodes: Sequence[str] = ()) -> bool:
+    """Fast filesystem check that ``directory`` holds primary source files (and required episodes when applicable)."""
+
+    if not directory.is_dir():
+        return False
+    try:
+        files = source_files(spec, directory)
+    except OSError:
+        return False
+    if not files:
+        return False
+
+    if "/" in spec.episodes:
+        patterns = [spec.episodes]
+        tail = spec.episodes.rsplit("/", 1)[-1]
+        if not tail.endswith(".gz") and "*" not in tail:
+            patterns.append(f"{spec.episodes}.gz")
+        present_dirs: set[str] = set()
+        try:
+            for pattern in patterns:
+                for match in directory.glob(pattern):
+                    if match.is_file():
+                        present_dirs.add(match.parent.name)
+        except OSError:
+            return False
+        if not present_dirs:
+            return False
+        needed = [ep for ep in required_episodes if ep]
+        if needed:
+            avail_cf = {name.casefold() for name in present_dirs}
+            avail_norm = {_norm_token(name) for name in present_dirs}
+            return all(_episode_matches(ep, avail_cf, avail_norm) for ep in needed)
+        return True
+
+    root_patterns = [spec.episodes]
+    if not spec.episodes.endswith(("*", ".gz")):
+        root_patterns.append(f"{spec.episodes}.gz")
+    try:
+        if any(match.is_file() for pattern in root_patterns for match in directory.glob(pattern)):
+            return True
+    except OSError:
+        return False
+
+    # Panel dataset without root archive: accept per-episode subdirectories only when non-auxiliary target files
+    # exist and cover every required episode.
+    subdir_names: set[str] = set()
+    for path in files:
+        if path.parent != directory and path.parent.parent == directory:
+            dir_low = path.parent.name.lower()
+            if dir_low in _AUXILIARY_FILE_STEMS:
+                continue
+            base = path.name.lower().split(".", 1)[0]
+            if base not in _AUXILIARY_FILE_STEMS and not any(
+                base.startswith(f"{aux}_") or base.endswith(f"_{aux}") for aux in _AUXILIARY_FILE_STEMS
+            ):
+                subdir_names.add(path.parent.name)
+    if not subdir_names:
+        return False
+    needed = [ep for ep in required_episodes if ep]
+    if needed:
+        avail_cf = {name.casefold() for name in subdir_names}
+        avail_norm = {_norm_token(name) for name in subdir_names}
+        return all(_episode_matches(ep, avail_cf, avail_norm) for ep in needed)
+    return True
+
+
+def _cached_dataset_ready(spec: DatasetSpec, required_episodes: Sequence[str] = ()) -> bool:
+    """Check whether ``cache_dir()`` holds a cached ``.npz`` frame for ``spec`` covering ``required_episodes``."""
+
+    try:
+        cached_root = cache_dir()
+        if not cached_root.is_dir():
+            return False
+        candidates = sorted(cached_root.glob(f"{spec.id}-*.npz"))
+    except OSError:
+        return False
+    if not candidates:
+        return False
+    needed = [ep for ep in required_episodes if ep]
+    if not needed:
+        return True
+    for path in candidates:
+        try:
+            with np.load(path, allow_pickle=False) as stored:
+                if "episode_ids" not in stored.files:
+                    continue
+                avail = [str(ep) for ep in stored["episode_ids"]]
+        except (OSError, ValueError, KeyError):
+            continue
+        avail_cf = {ep.casefold() for ep in avail}
+        avail_norm = {_norm_token(ep) for ep in avail}
+        if all(_episode_matches(ep, avail_cf, avail_norm) for ep in needed):
+            return True
+    return False
+
+
+def _dataset_ready(
+    dataset_id: str,
+    ready_cache: dict[Any, bool] | None = None,
+    *,
+    required_episodes: Sequence[str] = (),
+) -> bool:
+    """Fast filesystem check for whether ``dataset_id`` is available locally without loading CSVs."""
+
+    norm_eps = tuple(sorted({ep.casefold() for ep in required_episodes if ep}))
+    cache_key: Any = (dataset_id, norm_eps) if norm_eps else dataset_id
+    if ready_cache is not None and cache_key in ready_cache:
+        return ready_cache[cache_key]
+    ready = False
+    try:
+        spec = dataset_spec(dataset_id)
+    except KeyError:
+        spec = None
+    if spec is not None:
+        directory = dataset_dir(spec)
+        if spec.bundled_dir is not None and directory == spec.bundled_dir and directory.is_dir():
+            ready = True
+        elif directory.is_dir():
+            ready = _raw_dataset_ready(spec, directory, required_episodes)
+        if not ready:
+            ready = _cached_dataset_ready(spec, required_episodes)
+    if ready_cache is not None:
+        ready_cache[cache_key] = ready
+    return ready
+
+
+def _dataset_fetch_hint(dataset_id: str) -> str:
+    """Build a domain-agnostic fetch command or data-root hint from ``DatasetSpec.path``."""
+
+    try:
+        spec = dataset_spec(dataset_id)
+    except KeyError:
+        return f"place {dataset_id} under $ECOGYM_DATA_ROOT (default ~/.ecogym/data)"
+    domain = spec.path.split("/", 1)[0].strip()
+    if domain and domain.isidentifier():
+        try:
+            if importlib_util.find_spec(f"ecogym.domains.{domain}.fetch") is not None:
+                return f"python -m ecogym.domains.{domain}.fetch"
+        except (ImportError, ValueError, ModuleNotFoundError):
+            pass
+    return f"place {dataset_id} under $ECOGYM_DATA_ROOT/{spec.path} (default ~/.ecogym/data/{spec.path})"
+
+
+def _suite_readiness(
+    suite: Any,
+    *,
+    ready_cache: dict[Any, bool] | None = None,
+) -> dict[str, Any]:
+    """Check train and holdout/LODO dataset readiness for ``suite`` without loading CSVs."""
+
+    train_refs = getattr(suite, "train", None)
+    holdout_refs = getattr(suite, "holdout", None)
+    train_by_ds: dict[str, list[str]] = {}
+    holdout_by_ds: dict[str, list[str]] = {}
+
+    if isinstance(train_refs, (list, tuple)):
+        for ref in train_refs:
+            with contextlib.suppress(KeyError):
+                spec = task_spec(str(ref))
+                train_by_ds.setdefault(spec.dataset, []).extend(spec.episodes)
+    if isinstance(holdout_refs, (list, tuple)):
+        for ref in holdout_refs:
+            with contextlib.suppress(KeyError):
+                spec = task_spec(str(ref))
+                holdout_by_ds.setdefault(spec.dataset, []).extend(spec.episodes)
+
+    train_missing = sorted(
+        ds for ds, eps in train_by_ds.items()
+        if not _dataset_ready(ds, ready_cache, required_episodes=eps)
+    )
+    holdout_missing = sorted(
+        ds for ds, eps in holdout_by_ds.items()
+        if not _dataset_ready(ds, ready_cache, required_episodes=eps)
+    )
+    missing = sorted(set(train_missing) | set(holdout_missing))
+    return {
+        "train_data_ready": not train_missing,
+        "holdout_data_ready": not holdout_missing,
+        "data_ready": not missing,
+        "train_missing_datasets": train_missing,
+        "holdout_missing_datasets": holdout_missing,
+        "missing_datasets": missing,
+    }
+
+
+def _suite_entry(
+    suite: Any,
+    *,
+    ready_cache: dict[Any, bool] | None = None,
+    latest_versions: dict[str, int] | None = None,
+) -> dict[str, Any]:
     from .evaluation.suite import signed_rank_critical
 
     # the signed-rank gate's critical count by candidates per round (Bonferroni): adopt when at most this many
@@ -244,12 +479,77 @@ def _suite_entry(suite: Any) -> dict[str, Any]:
     tasks = len(suite.train)
     critical = {str(k): signed_rank_critical(tasks, (1 - suite.gates.confidence) / (2 * k)) for k in range(1, 7)} \
         if suite.gates.test == "signed_rank" and tasks >= 3 else None
-    return {"id": suite.id, "title": suite.title, "train": list(suite.train), "holdout_tasks": len(suite.holdout),
-            "gates": asdict(suite.gates), "notes": suite.notes.strip(), "repeats": suite.repeats,
-            "recommended": suite.recommended, "signed_rank_critical": critical}
+
+    domains = sorted({_domain_prefix(ref) for ref in suite.train if ref})
+    holdout_domains = sorted({_domain_prefix(ref) for ref in suite.holdout if ref})
+    lodo_domains = sorted(set(holdout_domains) - set(domains))
+
+    train_specs: list[TaskSpec] = []
+    for ref in suite.train:
+        with contextlib.suppress(KeyError):
+            train_specs.append(task_spec(ref))
+
+    known_future = any(bool(spec.known_future_roles) for spec in train_specs)
+    has_probes = any(bool(spec.probes) for spec in train_specs)
+    readiness = _suite_readiness(suite, ready_cache=ready_cache)
+
+    steps_set: set[str] = set()
+    horizons_set: set[int] = set()
+    target_labels: list[str] = []
+    seen_targets: set[str] = set()
+    for spec in train_specs:
+        horizons_set.update(int(h) for h in spec.horizons)
+        try:
+            ds = dataset_spec(spec.dataset)
+            steps_set.add(ds.step)
+            columns = {column.name: column for column in ds.columns}
+        except KeyError:
+            columns = {}
+        for target in spec.targets:
+            column = columns.get(target.name)
+            label = (column.label if column is not None and column.label else target.name).strip()
+            if label and label not in seen_targets:
+                seen_targets.add(label)
+                target_labels.append(label)
+
+    parsed_ver = _suite_version(suite.id)
+    superseded = bool(
+        parsed_ver is not None
+        and latest_versions is not None
+        and latest_versions.get(parsed_ver[0], parsed_ver[1]) > parsed_ver[1]
+    )
+    is_legacy = bool((not known_future) or superseded)
+
+    return {
+        "id": suite.id,
+        "title": suite.title,
+        "train": list(suite.train),
+        "holdout_tasks": len(suite.holdout),
+        "gates": asdict(suite.gates),
+        "notes": suite.notes.strip(),
+        "repeats": suite.repeats,
+        "recommended": suite.recommended,
+        "signed_rank_critical": critical,
+        "domains": domains,
+        "holdout_domains": holdout_domains,
+        "lodo_domains": lodo_domains,
+        "is_multi_domain": len(domains) > 1,
+        "known_future": known_future,
+        "has_probes": has_probes,
+        "data_ready": readiness["data_ready"],
+        "train_data_ready": readiness["train_data_ready"],
+        "holdout_data_ready": readiness["holdout_data_ready"],
+        "missing_datasets": readiness["missing_datasets"],
+        "train_missing_datasets": readiness["train_missing_datasets"],
+        "holdout_missing_datasets": readiness["holdout_missing_datasets"],
+        "steps": sorted(steps_set),
+        "target_labels": target_labels,
+        "horizons": sorted(horizons_set),
+        "is_legacy": is_legacy,
+    }
 
 
-def _task_entry(task: TaskSpec) -> dict[str, Any]:
+def _task_entry(task: TaskSpec, *, ready_cache: dict[Any, bool] | None = None) -> dict[str, Any]:
     """What the workbench needs to label a task's cells and explain its gates."""
 
     dataset = dataset_spec(task.dataset)
@@ -267,6 +567,9 @@ def _task_entry(task: TaskSpec) -> dict[str, Any]:
                   "cell_cap": task.gates.cell_cap, "cell_alpha": task.gates.cell_alpha},
         "presets": {name: body.get("note", "") for name, body in task.presets.items()},
         "episodes": list(task.episodes),
+        "known_future": bool(task.known_future_roles),
+        "has_probes": bool(task.probes),
+        "data_ready": _dataset_ready(task.dataset, ready_cache, required_episodes=task.episodes),
     }
 
 
@@ -681,21 +984,34 @@ class Service:
         if registry:
             with contextlib.suppress(OSError, ValueError):  # launching a run reports configuration errors
                 registry_available = MethodRegistry(Path(registry)).available()
+        all_tasks = task_specs()
+        all_suites = suite_specs()
+        ready_cache: dict[Any, bool] = {}
+        latest_versions: dict[str, int] = {}
+        for suite in all_suites:
+            parsed = _suite_version(suite.id)
+            if parsed is not None:
+                base, ver = parsed
+                if ver > latest_versions.get(base, -1):
+                    latest_versions[base] = ver
         return {
             "version": __version__,
             "ledger": str(self.ledger_path),
             "harness_model": harness_model,
             "models": providers.describe(),  # model routes for the pickers: DeepSeek and DSH's providers
             "model_tools": probe_capabilities(),
-            "tasks": [_task_entry(task) for task in task_specs()],
-            "suites": [_suite_entry(suite) for suite in suite_specs()],
+            "tasks": [_task_entry(task, ready_cache=ready_cache) for task in all_tasks],
+            "suites": [
+                _suite_entry(suite, ready_cache=ready_cache, latest_versions=latest_versions)
+                for suite in all_suites
+            ],
             "evolve_defaults": {
                 **{key: defaults[key] for key in EVOLVE_FIELDS},
                 **{key: defaults["limits"][key] for key in LIMIT_FIELDS},
                 **{key: defaults["timeouts"][key] for key in TIMEOUT_FIELDS},
             },
             "method_registry_available": registry_available,
-            "datasets": sorted({task.dataset for task in task_specs()}),
+            "datasets": sorted({task.dataset for task in all_tasks}),
             "solvers": [s.describe() for s in solver_specs()],
             "proposers": sorted(PROPOSERS),
         }
@@ -891,7 +1207,17 @@ class Service:
                         timeout_vals[key] = kind(body[key])
                 if timeout_vals:
                     values["timeouts"] = GatewayTimeouts(**timeout_vals)
-                values.setdefault("repeats", suite_spec(str(body["suite"])).repeats)  # the suite's design
+                suite = suite_spec(str(body["suite"]))
+                readiness = _suite_readiness(suite)
+                if not readiness["train_data_ready"]:
+                    missing = readiness["train_missing_datasets"]
+                    hints = list(dict.fromkeys(_dataset_fetch_hint(ds) for ds in missing))
+                    raise ApiError(
+                        HTTPStatus.BAD_REQUEST,
+                        f"任务组 {suite.id} 缺少本地训练数据（missing training datasets: {', '.join(missing)}）。"
+                        f"请先拉取或放置数据后再启动 / Fetch or place data before starting: {'; '.join(hints)}",
+                    )
+                values.setdefault("repeats", suite.repeats)  # the suite's design
                 config = EvolveConfig(suite=str(body["suite"]), method_registry=environ.get("ECOGYM_METHOD_REGISTRY"),
                                       **values)
                 evolution = Evolution(config, self.ledger_path)

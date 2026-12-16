@@ -32,3 +32,5 @@ min_delta = 0.005
 confidence = 0.95
 resamples = 2000
 task_cap = 0.03
+require_probes = true
+max_diagnostic_violation_rate = 0.05

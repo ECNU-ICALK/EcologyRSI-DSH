@@ -1,0 +1,220 @@
+# Conditioned Aquatics World Model task card: NEON EFI Lakes & Non-Wadeable Rivers (3 targets).
+# CRITICAL SCIENTIFIC RULE: NEON EFI monitors chlorophyll_a ONLY at 7 lakes (NEON_BARC, NEON_SUGG,
+# NEON_CRAM, NEON_LIRO, NEON_PRPO, NEON_PRLA, NEON_TOOK) + 3 non-wadeable rivers (NEON_BLWA,
+# NEON_FLNT, NEON_TOMB). Never apply this card to wadeable streams (e.g. NEON_POSE); use
+# aquatics.neon.thermal_do@1 for wadeable streams!
+id = "aquatics.neon.lakes@1"
+title = "NEON EFI 湖泊与非涉水河流日尺度生态预测（NEON_BARC）：水温、溶解氧与叶绿素 a 1/3/7 d"
+dataset = "neon_aquatics_daily"
+episodes = ["NEON_BARC"]
+horizons = [1, 3, 7]
+history_steps = 14
+history_scope = "partition"
+block_steps = 7
+season_steps = 1
+periods = [365]
+strata_column = "aquatic_event_flag"
+knowledge_files = ["../knowledge.md"]
+notes = """
+NEON EFI Freshwater Aquatics (3-target lake + non-wadeable river card, 1d step):
+Predicts water_temperature, dissolved_oxygen, and chlorophyll_a at 1, 3, and 7 days ahead
+conditioned on real NOAA GEFS 3D weather_forecast vintages (N, 7) and deterministic annual
+calendar features (doy_sin, doy_cos). Strictly restricted to the 10 verified NEON chla-monitored
+waterbodies (7 lakes + 3 non-wadeable rivers; zero wadeable streams).
+"""
+
+[[targets]]
+name = "water_temperature"
+weight = 0.3333333333333333
+bounds = [-2.0, 45.0]
+
+[[targets]]
+name = "dissolved_oxygen"
+weight = 0.3333333333333333
+bounds = [0.0, 25.0]
+
+[[targets]]
+name = "chlorophyll_a"
+weight = 0.3333333333333333
+bounds = [0.0, 500.0]
+
+[exogenous]
+roles = ["state", "outside_weather", "calendar"]
+min_coverage = 0.2
+
+[exogenous.max_fill_age]
+state = 2
+outside_weather = 2
+calendar = 0
+
+[future]
+roles = ["weather_forecast"]
+
+[future.pairings]
+nwp_air_temperature = "air_temperature"
+nwp_precipitation = "precipitation"
+nwp_solar_radiation = "solar_radiation"
+nwp_wind_speed = "wind_speed"
+
+[diagnostics]
+[[diagnostics.transforms]]
+id = "aquatics.water_physics@1"
+temp_target = "water_temperature"
+do_target = "dissolved_oxygen"
+chla_target = "chlorophyll_a"
+max_supersat_ratio = 1.8
+
+[[probes]]
+name = "air_temp_to_water_temp"
+column = "nwp_air_temperature"
+delta = 2.0
+target = "water_temperature"
+expected_sign = 1
+min_compliance = 0.85
+clip = [-50.0, 55.0]
+
+[[probes]]
+name = "air_temp_to_do"
+column = "nwp_air_temperature"
+delta = 2.0
+target = "dissolved_oxygen"
+expected_sign = -1
+min_compliance = 0.85
+clip = [-50.0, 55.0]
+
+[[probes]]
+name = "solar_to_chla"
+column = "nwp_solar_radiation"
+delta = 50.0
+target = "chlorophyll_a"
+expected_sign = 1
+min_compliance = 0.85
+clip = [0.0, 500.0]
+
+[baselines]
+menu = ["persistence"]
+tie_tolerance = 1e-12
+
+[protocol]
+kind = "four_stage"
+train_fraction = 0.6
+feedback_fraction = 0.5
+development_fraction = 0.2
+feedback_gap = 1
+embargo = 7
+calibration_percent = 70
+min_fit_origins = 60
+min_fit_blocks = 8
+min_uq_rows = 30
+min_uq_blocks = 4
+
+[gates]
+min_delta = 0.005
+confidence = 0.95
+resamples = 1000
+min_blocks = 8
+moving_block = 3
+min_starts = 4
+cell_alpha = 0.05
+cell_cap = 0.03
+
+# ---- seed methods -----------------------------------------------------------
+[presets.expert]
+solver = "aquatics.hydro_thermal@1"
+note = "conditioned annual-calendar + Henry's law gap + sign-guarded 3D NOAA GEFS forecasts + water-physics clip"
+
+[presets.expert.params]
+alpha = 3.0
+ensemble_weight = 1.0
+scale = 1.0
+profile_days = [1]
+diurnal_targets = []
+use_known_future = "on"
+water_physics_clip = "on"
+max_supersat_ratio = 1.8
+
+[presets.expert.params.terms]
+water_temperature = [
+    { op = "target_level" },
+    { op = "trend", lag = 1, clamp = 6.0 },
+    { op = "trend", lag = 3, clamp = 8.0 },
+    { op = "calendar" },
+    { op = "future_mean", col = "nwp_air_temperature", past_col = "air_temperature", sign = 1, clamp = 25.0, prior_min = 0.01 },
+    { op = "future_step", col = "nwp_air_temperature", past_col = "water_temperature", sign = 1, clamp = 25.0, prior_min = 0.005 },
+    { op = "future_mean", col = "nwp_solar_radiation", past_col = "solar_radiation", sign = 1, clamp = 350.0 },
+]
+dissolved_oxygen = [
+    { op = "target_level" },
+    { op = "trend", lag = 1, clamp = 5.0 },
+    { op = "calendar" },
+    { op = "do_sat_gap", temp_col = "water_temperature", clamp = 10.0 },
+    { op = "future_mean", col = "nwp_air_temperature", past_col = "air_temperature", sign = -1, clamp = 25.0, prior_min = 0.005 },
+    { op = "future_step", col = "nwp_air_temperature", past_col = "water_temperature", sign = -1, clamp = 25.0, prior_min = 0.003 },
+    { op = "future_mean", col = "nwp_solar_radiation", past_col = "solar_radiation", sign = 1, clamp = 350.0 },
+    { op = "future_mean", col = "nwp_wind_speed", past_col = "wind_speed", clamp = 25.0 },
+]
+chlorophyll_a = [
+    { op = "target_level" },
+    { op = "trend", lag = 1, clamp = 30.0 },
+    { op = "trend", lag = 3, clamp = 50.0 },
+    { op = "calendar" },
+    { op = "now", col = "water_temperature", clamp = 45.0 },
+    { op = "future_mean", col = "nwp_solar_radiation", past_col = "solar_radiation", sign = 1, clamp = 350.0, prior_min = 0.002 },
+    { op = "future_mean", col = "nwp_air_temperature", past_col = "air_temperature", clamp = 25.0 },
+    { op = "future_sum", col = "nwp_precipitation", clamp = 300.0 },
+]
+
+[presets.past_only_expert]
+solver = "aquatics.hydro_thermal@1"
+note = "past-only annual-calendar & Henry's law reference (no NOAA GEFS future forecasts)"
+
+[presets.past_only_expert.params]
+alpha = 3.0
+ensemble_weight = 1.0
+scale = 1.0
+profile_days = [1]
+diurnal_targets = []
+use_known_future = "off"
+water_physics_clip = "on"
+max_supersat_ratio = 1.8
+
+[presets.past_only_expert.params.terms]
+water_temperature = [
+    { op = "target_level" },
+    { op = "trend", lag = 1, clamp = 6.0 },
+    { op = "trend", lag = 3, clamp = 8.0 },
+    { op = "calendar" },
+]
+dissolved_oxygen = [
+    { op = "target_level" },
+    { op = "trend", lag = 1, clamp = 5.0 },
+    { op = "calendar" },
+    { op = "do_sat_gap", temp_col = "water_temperature", clamp = 10.0 },
+]
+chlorophyll_a = [
+    { op = "target_level" },
+    { op = "trend", lag = 1, clamp = 30.0 },
+    { op = "trend", lag = 3, clamp = 50.0 },
+    { op = "calendar" },
+    { op = "now", col = "water_temperature", clamp = 45.0 },
+]
+
+[presets.recipe_seed]
+solver = "recipe_ridge@1"
+note = "historical-only daily lags, 3d/7d rolling means, and annual day-of-year sin/cos"
+
+[presets.recipe_seed.params]
+alpha = 1.0
+anchor = "baseline"
+scale = 0.7
+terms = [
+    { op = "target_lag", k = 0 },
+    { op = "target_lag", k = 1 },
+    { op = "target_lag", k = 2 },
+    { op = "target_lag", k = 3 },
+    { op = "target_lag", k = 7 },
+    { op = "rolling_mean", w = 3 },
+    { op = "rolling_mean", w = 7 },
+    { op = "exogenous", col = "doy_sin", lag = 0 },
+    { op = "exogenous", col = "doy_cos", lag = 0 },
+]

@@ -205,6 +205,29 @@ def _readonly(array: np.ndarray) -> np.ndarray:
     return array
 
 
+_CANONICAL_NAN_U64 = np.uint64(0x7FF8000000000000)
+_DIGEST_DECIMALS = 9
+_DIGEST_ROUND_BOUND = 1e15
+
+
+def _canonical_float_bytes(array: np.ndarray) -> bytes:
+    """Canonical little-endian float64 bytes invariant to 1-ULP SIMD drift, -0.0, and NaN payloads."""
+
+    arr = np.array(array, dtype="<f8", copy=True, order="C")
+    roundable = np.isfinite(arr) & (np.abs(arr) < _DIGEST_ROUND_BOUND)
+    if np.any(roundable):
+        rounded = np.round(arr[roundable], _DIGEST_DECIMALS)
+        rounded[rounded == 0.0] = 0.0
+        arr[roundable] = rounded
+    zeros = arr == 0.0
+    if np.any(zeros):
+        arr[zeros] = 0.0
+    nans = np.isnan(arr)
+    if np.any(nans):
+        arr.view("<u8")[nans] = _CANONICAL_NAN_U64
+    return arr.tobytes()
+
+
 def _frame_digest(
     dataset_id: str,
     step: str,
@@ -217,6 +240,7 @@ def _frame_digest(
     *,
     vintages: Mapping[str, np.ndarray] | None = None,
     vintage_specs: Mapping[str, ColumnSpec] | None = None,
+    canonicalize: bool = True,
 ) -> str:
     sha = hashlib.sha256()
     if not vintages:
@@ -233,7 +257,11 @@ def _frame_digest(
         sha.update(present.astype("u1").tobytes())
         for name in sorted(columns):
             sha.update(name.encode("utf-8"))
-            sha.update(columns[name].astype("<f8").tobytes())
+            sha.update(
+                _canonical_float_bytes(columns[name])
+                if canonicalize
+                else columns[name].astype("<f8").tobytes()
+            )
         return sha.hexdigest()
     vspecs = vintage_specs if vintage_specs is not None else specs
     header = {
@@ -253,11 +281,19 @@ def _frame_digest(
     sha.update(present.astype("u1").tobytes())
     for name in sorted(columns):
         sha.update(name.encode("utf-8"))
-        sha.update(columns[name].astype("<f8").tobytes())
+        sha.update(
+            _canonical_float_bytes(columns[name])
+            if canonicalize
+            else columns[name].astype("<f8").tobytes()
+        )
     for name in sorted(vintages):
         sha.update(b"vintage:" + name.encode("utf-8"))
-        sha.update(np.ascontiguousarray(vintages[name], dtype="<f8").tobytes())
+        sha.update(
+            _canonical_float_bytes(vintages[name])
+            if canonicalize
+            else np.ascontiguousarray(vintages[name], dtype="<f8").tobytes()
+        )
     return sha.hexdigest()
 
 
-__all__ = ["Frame"]
+__all__ = ["Frame", "_canonical_float_bytes"]

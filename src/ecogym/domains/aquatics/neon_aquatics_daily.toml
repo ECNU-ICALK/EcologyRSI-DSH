@@ -1,0 +1,138 @@
+# NEON EFI Freshwater Aquatics Daily Water Quality + Real NOAA GEFS 3D Vintages.
+# CRITICAL SCIENTIFIC RULE: NEON EFI monitors chlorophyll_a ONLY at 7 lakes
+# (BARC, SUGG, CRAM, LIRO, PRPO, PRLA, TOOK) and 3 non-wadeable rivers
+# (BLWA, FLNT, TOMB). Wadeable streams (e.g. POSE) have NO chlorophyll_a sensor;
+# therefore chlorophyll_a is declared optional (required = false) at the dataset
+# level, and the 3-target card aquatics.neon.lakes@1 restricts exclusively to the
+# 10 verified chla-monitored waterbodies while aquatics.neon.thermal_do@1 covers all sites.
+id = "neon_aquatics_daily"
+title = "NEON EFI Freshwater Aquatics Daily Water Quality & NOAA GEFS Forecasts (1d)"
+source = "https://sdsc.osn.xsede.org/bio230014-bucket01/challenges/targets/project_id=neon4cast/duration=P1D/aquatics-targets.csv.gz"
+path = "aquatics/neon_aquatics_daily"
+loader = "neon_aquatics_panel"
+step = "1d"
+episodes = "aquatics-targets.csv*"
+
+# ---- aquatic biogeochemical & thermal states ----
+[[columns]]
+name = "water_temperature"
+role = "state"
+unit = "degC"
+label = "日均水温"
+aliases = ["water_temperature", "temperature"]
+required = true
+valid = [-2.0, 45.0]
+
+[[columns]]
+name = "dissolved_oxygen"
+role = "state"
+unit = "mg_L"
+label = "日均溶解氧"
+aliases = ["dissolved_oxygen", "oxygen"]
+required = true
+valid = [0.0, 25.0]
+
+[[columns]]
+name = "chlorophyll_a"
+role = "state"
+unit = "ug_L"
+label = "叶绿素 a (仅 7 湖泊 + 3 非涉水河流)"
+aliases = ["chlorophyll_a", "chla"]
+required = false
+valid = [0.0, 500.0]
+
+[[columns]]
+name = "do_saturation"
+role = "state"
+unit = "mg_L"
+label = "亨利定律饱和溶解氧"
+valid = [5.0, 16.0]
+
+# ---- optional observed daily meteorology (historical-only) ----
+[[columns]]
+name = "air_temperature"
+role = "outside_weather"
+unit = "degC"
+label = "日均气温"
+aliases = ["air_temperature", "tair"]
+valid = [-50.0, 55.0]
+
+[[columns]]
+name = "precipitation"
+role = "outside_weather"
+unit = "mm_d"
+label = "日降水量"
+aliases = ["precipitation", "precipitation_mm", "precipitation_flux"]
+valid = [0.0, 500.0]
+
+[[columns]]
+name = "solar_radiation"
+role = "outside_weather"
+unit = "W_m2"
+label = "日均太阳短波辐射"
+aliases = ["solar_radiation", "surface_downwelling_shortwave_flux_in_air"]
+valid = [0.0, 500.0]
+
+[[columns]]
+name = "wind_speed"
+role = "outside_weather"
+unit = "m_s"
+label = "日均风速"
+aliases = ["wind_speed"]
+valid = [0.0, 50.0]
+
+# ---- real NOAA GEFS 3D weather forecast vintages (known_future, shape (N, 7)) ----
+[[columns]]
+name = "nwp_air_temperature"
+role = "weather_forecast"
+unit = "degC"
+label = "NOAA GEFS 气温预报 (1..7d)"
+valid = [-50.0, 55.0]
+max_horizon = 7
+
+[[columns]]
+name = "nwp_precipitation"
+role = "weather_forecast"
+unit = "mm_d"
+label = "NOAA GEFS 降水预报 (1..7d)"
+valid = [0.0, 500.0]
+max_horizon = 7
+
+[[columns]]
+name = "nwp_solar_radiation"
+role = "weather_forecast"
+unit = "W_m2"
+label = "NOAA GEFS 短波辐射预报 (1..7d)"
+valid = [0.0, 500.0]
+max_horizon = 7
+
+[[columns]]
+name = "nwp_wind_speed"
+role = "weather_forecast"
+unit = "m_s"
+label = "NOAA GEFS 风速预报 (1..7d)"
+valid = [0.0, 50.0]
+max_horizon = 7
+
+# ---- deterministic UTC annual calendar features ----
+[[columns]]
+name = "doy_sin"
+role = "calendar"
+unit = "unitless"
+label = "年内日序正弦"
+valid = [-1.0, 1.0]
+
+[[columns]]
+name = "doy_cos"
+role = "calendar"
+unit = "unitless"
+label = "年内日序余弦"
+valid = [-1.0, 1.0]
+
+# ---- evaluation-only audit stratification marker (NEVER an input) ----
+[[columns]]
+name = "aquatic_event_flag"
+role = "audit"
+unit = "flag"
+label = "水体热力/缺氧/藻华事件标志"
+valid = [0.0, 1.0]

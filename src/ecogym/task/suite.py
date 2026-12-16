@@ -43,16 +43,22 @@ class SuiteGates:
     task_cap: float = 0.03  # a task may not lose more than this with its own interval below zero
     test: str = "t"  # the interval over the task gains with three or more tasks: t | signed_rank
     max_horizon_loss: tuple[tuple[int, float], ...] = ()  # predeclared skill loss tolerances, in task steps
+    require_probes: bool = False  # reject candidates failing declared task counterfactual probes
+    max_diagnostic_violation_rate: float | None = None  # optional cap on pre-clip diagnostic violation rate
 
 
 def gates_body(gates: SuiteGates) -> dict[str, Any]:
-    """The gates as they enter a suite's digest: without ``test`` when it is the default t interval."""
+    """The gates as they enter a suite's digest: omitting optional fields at their defaults."""
 
     body = asdict(gates)
     if body["test"] == "t":
         del body["test"]
     if not body["max_horizon_loss"]:
         del body["max_horizon_loss"]
+    if not body["require_probes"]:
+        del body["require_probes"]
+    if body["max_diagnostic_violation_rate"] is None:
+        del body["max_diagnostic_violation_rate"]
     return body
 
 
@@ -90,6 +96,9 @@ def load_suite_spec(path: str | Path) -> SuiteSpec:
         if not horizon.isascii() or not horizon.isdigit() or int(horizon) <= 0 or str(int(horizon)) != horizon:
             raise ConfigError(f"{horizon_table.where}: use positive integer forecast steps as keys")
         losses.append((int(horizon), horizon_table.float(horizon, lo=0.0, hi=2.0)))
+    max_diag_rate: float | None = None
+    if "max_diagnostic_violation_rate" in table:
+        max_diag_rate = table.float("max_diagnostic_violation_rate", lo=0.0, hi=1.0)
     gates = SuiteGates(
         min_delta=table.float("min_delta", default.min_delta, lo=0.0),
         confidence=table.float("confidence", default.confidence, lo=0.5, hi=0.999),
@@ -97,6 +106,8 @@ def load_suite_spec(path: str | Path) -> SuiteSpec:
         task_cap=table.float("task_cap", default.task_cap, lo=0.0),
         test=table.str("test", default.test, choices=GATE_TESTS),
         max_horizon_loss=tuple(sorted(losses)),
+        require_probes=table.bool("require_probes", default.require_probes),
+        max_diagnostic_violation_rate=max_diag_rate,
     )
     table.done()
     spec = SuiteSpec(

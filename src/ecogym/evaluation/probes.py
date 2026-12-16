@@ -452,6 +452,32 @@ def _predict_streaming_predictor(
     return out
 
 
+def _clip_prediction_map(
+    raw_map: Mapping[str, Any],
+    size: int,
+    ctx: SolverContext,
+    *,
+    clip: bool = True,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    clipped_out: dict[str, np.ndarray] = {}
+    raw_out: dict[str, np.ndarray] = {}
+    for cell in ctx.task.cells:
+        vals = np.asarray(raw_map.get(cell.key, np.full(size, np.nan)), dtype=np.float64)
+        if vals.shape != (size,):
+            raise SolverError(
+                f"predictor returned shape {vals.shape} for {cell.key}, expected {(size,)}"
+            )
+        raw_out[cell.key] = vals
+        if clip:
+            tgt = ctx.task.target(cell.target)
+            lo = -np.inf if tgt.lo is None else tgt.lo
+            hi = np.inf if tgt.hi is None else tgt.hi
+            clipped_out[cell.key] = np.clip(vals, lo, hi)
+        else:
+            clipped_out[cell.key] = vals
+    return clipped_out, raw_out
+
+
 def _predict_cells(
     predictor: Any,
     origins: Origins,
@@ -474,23 +500,40 @@ def _predict_cells(
     else:
         raw_map = _predict_streaming_predictor(predictor, safe_origins, ctx)
 
-    clipped_out: dict[str, np.ndarray] = {}
-    raw_out: dict[str, np.ndarray] = {}
-    for cell in ctx.task.cells:
-        vals = np.asarray(raw_map.get(cell.key, np.full(safe_origins.size, np.nan)), dtype=np.float64)
-        if vals.shape != (safe_origins.size,):
+    return _clip_prediction_map(raw_map, safe_origins.size, ctx, clip=clip)
+
+
+def _predict_cells_many(
+    predictor: Any,
+    origins_list: Sequence[Origins],
+    ctx: SolverContext,
+    *,
+    clip: bool = True,
+) -> list[dict[str, np.ndarray]]:
+    """Batch-evaluate multiple ``Origins`` views, using ``predictor.predict_many`` when provided."""
+
+    if not origins_list:
+        return []
+    if not isinstance(predictor, tuple) and callable(getattr(predictor, "predict_many", None)):
+        safe_list = [orig.without_labels() if orig.has_labels else orig for orig in origins_list]
+        raw_maps = predictor.predict_many(safe_list, ctx)
+        if len(raw_maps) != len(safe_list):
             raise SolverError(
-                f"predictor returned shape {vals.shape} for {cell.key}, expected {(safe_origins.size,)}"
+                f"predictor.predict_many returned {len(raw_maps)} maps, expected {len(safe_list)}"
             )
-        raw_out[cell.key] = vals
-        if clip:
-            tgt = ctx.task.target(cell.target)
-            lo = -np.inf if tgt.lo is None else tgt.lo
-            hi = np.inf if tgt.hi is None else tgt.hi
-            clipped_out[cell.key] = np.clip(vals, lo, hi)
-        else:
-            clipped_out[cell.key] = vals
-    return clipped_out, raw_out
+        return [
+            _clip_prediction_map(raw_map, safe_orig.size, ctx, clip=clip)[0]
+            for raw_map, safe_orig in zip(raw_maps, safe_list, strict=True)
+        ]
+    return [_predict_cells(predictor, orig, ctx, clip=clip)[0] for orig in origins_list]
+
+
+def _normalize_clip_key(probe_clip: Any) -> tuple[float | None, float | None] | None:
+    if probe_clip is not None and len(probe_clip) == 2:
+        lo_c = None if probe_clip[0] is None else float(probe_clip[0])
+        hi_c = None if probe_clip[1] is None else float(probe_clip[1])
+        return (lo_c, hi_c)
+    return None
 
 
 def _fit_column_coverage(
@@ -707,13 +750,12 @@ def run_counterfactual_probe(
     base_origins = origins.without_labels() if origins.has_labels else origins
     shared_idx = _deterministic_sample_indices(base_origins.size, sample_size)
     sampled_origins = base_origins.take(shared_idx)
-    shared_base_preds: dict[str, np.ndarray] | None = None
 
-    results: list[dict[str, Any]] = []
-    passed_count = 0
-    failed_count = 0
-    skipped_count = 0
-    failed_names: list[str] = []
+    # Pass 1: validate probes, resolve skips, and group active probes that share the exact same
+    # perturbation signature (column, delta, clip, allowed_h) so one forward pass scores all targets.
+    planned: list[dict[str, Any]] = []
+    pert_groups: dict[tuple[Any, ...], dict[str, Any]] = {}
+    all_active_picks: list[np.ndarray] = []
 
     for idx_probe, raw_spec in enumerate(probe_list):
         name = str(raw_spec.get("name") or f"probe_{idx_probe}")
@@ -762,14 +804,15 @@ def run_counterfactual_probe(
             base_entry["condition_column"] = str(cond_col)
 
         if target not in task.target_names:
-            skipped_count += 1
-            results.append({
-                **base_entry,
-                "status": "skipped_unknown_target",
-                "passed": None,
-                "reason": f"target {target!r} not in task targets",
-                "horizons": {},
-                "n_total": 0,
+            planned.append({
+                "skipped": {
+                    **base_entry,
+                    "status": "skipped_unknown_target",
+                    "passed": None,
+                    "reason": f"target {target!r} not in task targets",
+                    "horizons": {},
+                    "n_total": 0,
+                }
             })
             continue
 
@@ -777,14 +820,15 @@ def run_counterfactual_probe(
         try:
             _ = base_origins.future_known(column, probe_horizons[0])
         except (KeyError, LeakageError) as exc:
-            skipped_count += 1
-            results.append({
-                **base_entry,
-                "status": "skipped_unavailable",
-                "passed": None,
-                "reason": str(exc),
-                "horizons": {},
-                "n_total": 0,
+            planned.append({
+                "skipped": {
+                    **base_entry,
+                    "status": "skipped_unavailable",
+                    "passed": None,
+                    "reason": str(exc),
+                    "horizons": {},
+                    "n_total": 0,
+                }
             })
             continue
 
@@ -795,15 +839,16 @@ def run_counterfactual_probe(
                 fit_cov, fit_std = fit_stats
                 min_fit_cov = float(raw_spec.get("min_fit_coverage", task.min_coverage))
                 if fit_cov < min_fit_cov or not math.isfinite(fit_std) or fit_std <= 1e-8:
-                    skipped_count += 1
-                    results.append({
-                        **base_entry,
-                        "status": "skipped_inactive",
-                        "passed": None,
-                        "reason": f"fit_coverage={fit_cov:.4f} < {min_fit_cov:.4f} or zero variance",
-                        "fit_coverage": fit_cov,
-                        "horizons": {},
-                        "n_total": 0,
+                    planned.append({
+                        "skipped": {
+                            **base_entry,
+                            "status": "skipped_inactive",
+                            "passed": None,
+                            "reason": f"fit_coverage={fit_cov:.4f} < {min_fit_cov:.4f} or zero variance",
+                            "fit_coverage": fit_cov,
+                            "horizons": {},
+                            "n_total": 0,
+                        }
                     })
                     continue
 
@@ -811,18 +856,20 @@ def run_counterfactual_probe(
         try:
             cond_mask = _probe_condition_mask(base_origins, raw_spec)
         except (KeyError, LeakageError) as exc:
-            skipped_count += 1
-            results.append({
-                **base_entry,
-                "status": "skipped_unavailable",
-                "passed": None,
-                "reason": str(exc),
-                "horizons": {},
-                "n_total": 0,
+            planned.append({
+                "skipped": {
+                    **base_entry,
+                    "status": "skipped_unavailable",
+                    "passed": None,
+                    "reason": str(exc),
+                    "horizons": {},
+                    "n_total": 0,
+                }
             })
             continue
 
         perturb_fn = _make_perturb_fn(column, delta, probe_clip, allowed_h)
+        clip_key = _normalize_clip_key(probe_clip)
 
         # Reuse shared sample when unconditional and it already contains perturbable origins;
         # otherwise sample deterministically from condition-matching perturbable origins.
@@ -840,11 +887,9 @@ def run_counterfactual_probe(
             )
         )
         if can_reuse_shared:
+            work_idx = shared_idx
             work_origins = sampled_origins
             perturbed_origins = sampled_pert
-            if shared_base_preds is None:
-                shared_base_preds, _ = _predict_cells(predictor, sampled_origins, ctx, clip=clip_predictions)
-            base_preds = shared_base_preds
         else:
             full_pert = base_origins.with_future_override(perturb_fn)
             valid_any = np.zeros(base_origins.size, dtype=bool)
@@ -856,22 +901,101 @@ def run_counterfactual_probe(
                 valid_any &= cond_mask
             valid_pos = np.flatnonzero(valid_any)
             if valid_pos.size == 0:
-                skipped_count += 1
-                results.append({
-                    **base_entry,
-                    "status": "skipped_no_valid_origins",
-                    "passed": None,
-                    "reason": "no valid perturbable origins matching condition on stage",
-                    "horizons": {},
-                    "n_total": 0,
+                planned.append({
+                    "skipped": {
+                        **base_entry,
+                        "status": "skipped_no_valid_origins",
+                        "passed": None,
+                        "reason": "no valid perturbable origins matching condition on stage",
+                        "horizons": {},
+                        "n_total": 0,
+                    }
                 })
                 continue
-            pick = valid_pos[_deterministic_sample_indices(valid_pos.size, eff_sample)]
-            work_origins = base_origins.take(pick)
+            work_idx = valid_pos[_deterministic_sample_indices(valid_pos.size, eff_sample)]
+            work_origins = base_origins.take(work_idx)
             perturbed_origins = work_origins.with_future_override(perturb_fn)
-            base_preds, _ = _predict_cells(predictor, work_origins, ctx, clip=clip_predictions)
 
-        pert_preds, _ = _predict_cells(predictor, perturbed_origins, ctx, clip=clip_predictions)
+        pert_key = (column, delta, clip_key, allowed_h)
+        grp = pert_groups.get(pert_key)
+        if grp is None:
+            grp = {"perturb_fn": perturb_fn, "picks": []}
+            pert_groups[pert_key] = grp
+        grp["picks"].append(work_idx)
+        all_active_picks.append(work_idx)
+
+        planned.append({
+            "name": name,
+            "column": column,
+            "target": target,
+            "delta": delta,
+            "expected_sign": expected_sign,
+            "probe_horizons": probe_horizons,
+            "min_compliance": min_compliance,
+            "min_abs_delta": min_abs_delta,
+            "max_abs_delta": max_abs_delta,
+            "interval_check": interval_check,
+            "base_entry": base_entry,
+            "work_idx": work_idx,
+            "work_origins": work_origins,
+            "perturbed_origins": perturbed_origins,
+            "pert_key": pert_key,
+        })
+
+    # Pass 2: evaluate unioned base origins once + each unique perturbation group once.
+    base_union_idx: np.ndarray = np.empty(0, dtype=np.int64)
+    base_union_preds: dict[str, np.ndarray] = {}
+    pert_group_idx: dict[tuple[Any, ...], np.ndarray] = {}
+    pert_group_preds: dict[tuple[Any, ...], dict[str, np.ndarray]] = {}
+
+    if all_active_picks:
+        base_union_idx = np.unique(np.concatenate(all_active_picks))
+        eval_origins: list[Origins] = [base_origins.take(base_union_idx)]
+        pert_keys_order = list(pert_groups.keys())
+        for pkey in pert_keys_order:
+            grp = pert_groups[pkey]
+            u_idx = np.unique(np.concatenate(grp["picks"]))
+            pert_group_idx[pkey] = u_idx
+            eval_origins.append(base_origins.take(u_idx).with_future_override(grp["perturb_fn"]))
+
+        eval_results = _predict_cells_many(predictor, eval_origins, ctx, clip=clip_predictions)
+        base_union_preds = eval_results[0]
+        for pkey, preds_map in zip(pert_keys_order, eval_results[1:], strict=True):
+            pert_group_preds[pkey] = preds_map
+
+    # Pass 3: score every probe in original order with identical output schema.
+    results: list[dict[str, Any]] = []
+    passed_count = 0
+    failed_count = 0
+    skipped_count = 0
+    failed_names: list[str] = []
+
+    for plan in planned:
+        if "skipped" in plan:
+            skipped_count += 1
+            results.append(plan["skipped"])
+            continue
+
+        name = plan["name"]
+        column = plan["column"]
+        target = plan["target"]
+        delta = plan["delta"]
+        expected_sign = plan["expected_sign"]
+        probe_horizons = plan["probe_horizons"]
+        min_compliance = plan["min_compliance"]
+        min_abs_delta = plan["min_abs_delta"]
+        max_abs_delta = plan["max_abs_delta"]
+        interval_check = plan["interval_check"]
+        base_entry = plan["base_entry"]
+        work_idx = plan["work_idx"]
+        work_origins = plan["work_origins"]
+        perturbed_origins = plan["perturbed_origins"]
+        pert_key = plan["pert_key"]
+
+        base_pos = np.searchsorted(base_union_idx, work_idx)
+        pert_pos = np.searchsorted(pert_group_idx[pert_key], work_idx)
+        base_preds = {k: v[base_pos] for k, v in base_union_preds.items()}
+        pert_preds = {k: v[pert_pos] for k, v in pert_group_preds[pert_key].items()}
 
         horizon_reports: dict[int, dict[str, Any]] = {}
         all_dy: list[np.ndarray] = []

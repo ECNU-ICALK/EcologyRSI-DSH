@@ -30,10 +30,13 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BENCH_DIR = REPO_ROOT / "benchmarks" / "external_baselines"
 DEFAULT_RESULTS_DIR = BENCH_DIR / "results"
+DEFAULT_RESULTS_DIR_V2 = BENCH_DIR / "results_v2_control"
+DEFAULT_SMOKE_RESULTS_DIR_V2 = BENCH_DIR / "smoke_results_v2"
 DEFAULT_LOCAL_DATA_ROOT = Path.home() / ".ecologyrsi-dsh" / "data"
 REMOTE_WORK_ROOT = "/content/ecogym_bench"
 REMOTE_DATA_ROOT = "/content/ecogym_data"
 REMOTE_RESULTS_DIR = "/content/ecogym_results"
+REMOTE_RESULTS_DIR_V2 = "/content/ecogym_results_v2"
 
 CPU_BASE_PACKAGES = [
     "pandas>=2.0",
@@ -57,7 +60,7 @@ GPU_CORE_PACKAGES = [
     "statsforecast>=1.7",
     "pysindy>=1.7",
     "matplotlib>=3.8",
-    "chronos-forecasting>=2.2",
+    "chronos-forecasting>=3.0",
     "tabicl>=0.1",
     "pytabkit>=1.4",
     "tabm>=0.0.2",
@@ -153,7 +156,9 @@ def build_code_tarball(out_path: Path) -> Path:
         ".pytest_cache",
         ".ruff_cache",
         "results",
+        "results_v2_control",
         "smoke_results",
+        "smoke_results_v2",
         ".tasks",
         "_synthetic_greenhouse_data",
         ".DS_Store",
@@ -598,13 +603,14 @@ def cmd_pull(args: argparse.Namespace) -> int:
     env = _build_env(args.proxy)
     local_results = Path(args.results_dir)
     local_results.mkdir(parents=True, exist_ok=True)
+    remote_results = getattr(args, "remote_dir", None) or REMOTE_RESULTS_DIR
 
     pack_code = textwrap.dedent(
         f"""
         import tarfile
         from pathlib import Path
 
-        src = Path("{REMOTE_RESULTS_DIR}")
+        src = Path("{remote_results}")
         out = Path("/content/ecogym_results_pull.tar.gz")
         files = sorted(p for p in src.rglob("*") if p.is_file())
         with tarfile.open(out, "w:gz") as tf:
@@ -1017,7 +1023,7 @@ def cmd_run_audited_refresh(args: argparse.Namespace) -> int:
             "statsforecast>=1.7",
             "pysindy>=1.7",
             "matplotlib>=3.8",
-            "chronos-forecasting>=2.2",
+            "chronos-forecasting>=3.0",
             "tabicl>=0.1",
             "pytabkit>=1.4",
             "tabm>=0.0.2",
@@ -1120,7 +1126,7 @@ def cmd_run_audited_refresh(args: argparse.Namespace) -> int:
                 "statsforecast>=1.7",
                 "pysindy>=1.7",
                 "matplotlib>=3.8",
-                "chronos-forecasting>=2.2",
+                "chronos-forecasting>=3.0",
                 "tabicl>=0.1",
                 "pytabkit>=1.4",
                 "tabm>=0.0.2",
@@ -1358,7 +1364,7 @@ def cmd_finish_greenhouse_gpu(args: argparse.Namespace) -> int:
                 "xgboost>=2.0",
                 "catboost>=1.2",
                 "matplotlib>=3.8",
-                "chronos-forecasting>=2.2",
+                "chronos-forecasting>=3.0",
                 "tabicl>=0.1",
                 "pytabkit>=1.4",
                 "tabm>=0.0.2",
@@ -1508,6 +1514,287 @@ def cmd_finish_greenhouse_gpu(args: argparse.Namespace) -> int:
     return rc
 
 
+def cmd_run_v2(args: argparse.Namespace) -> int:
+    """End-to-end Phase 1 Control World Model (protocol v2 / ecogym.external_baseline/3) runner on Colab GPU.
+
+    Stages code + AGC data, runs `env_setup.py --profile gpu --include-optional` preserving Colab's
+    preinstalled CUDA PyTorch, runs `benchmarks.external_baselines.runner --protocol v2`, pulls all
+    result JSONs into `benchmarks/external_baselines/results_v2_control/` (or `--results-dir`),
+    releases the Colab VM cleanly in `finally:` unless `--keep-alive`, and optionally re-aggregates.
+    """
+    mode = str(args.mode)
+    domain = str(args.domain)
+    remote_results = getattr(args, "remote_results_dir", None) or (
+        "/content/ecogym_smoke_v2" if mode == "smoke" else REMOTE_RESULTS_DIR_V2
+    )
+    local_results = Path(
+        args.results_dir
+        if args.results_dir
+        else (DEFAULT_SMOKE_RESULTS_DIR_V2 if mode == "smoke" else DEFAULT_RESULTS_DIR_V2)
+    )
+
+    runner_cmd = [
+        "__PYTHON__",
+        "-u",
+        "-m",
+        "benchmarks.external_baselines.runner",
+        "--protocol",
+        "v2",
+        "--mode",
+        mode,
+        "--domain",
+        domain,
+        "--device",
+        "cuda" if str(args.gpu).lower() != "none" else "cpu",
+        "--results-dir",
+        remote_results,
+        "--data-root",
+        REMOTE_DATA_ROOT,
+        "--n-jobs",
+        str(args.n_jobs),
+        "--plot-lang",
+        "en",
+        "--skip-plots",
+    ]
+    if args.seeds:
+        seed_tokens = [tok.strip() for tok in str(args.seeds).replace(",", " ").split() if tok.strip()]
+        if seed_tokens:
+            runner_cmd.extend(["--seeds", *seed_tokens])
+    if args.all_methods_multiseed:
+        runner_cmd.append("--all-methods-multiseed")
+    else:
+        runner_cmd.append("--smart-seeds")
+    if args.methods:
+        runner_cmd.extend(["--methods", *args.methods])
+    if args.probe_sample_size is not None:
+        runner_cmd.extend(["--probe-sample-size", str(args.probe_sample_size)])
+    if args.include_chronos3:
+        runner_cmd.append("--include-chronos3")
+    if args.skip_cpu:
+        runner_cmd.append("--skip-cpu")
+    if args.skip_gpu:
+        runner_cmd.append("--skip-gpu")
+    if args.force:
+        runner_cmd.append("--force")
+
+    plan = {
+        "session": args.session,
+        "gpu": args.gpu,
+        "protocol": "v2",
+        "mode": mode,
+        "domain": domain,
+        "remote_results_dir": remote_results,
+        "local_results_dir": str(local_results),
+        "runner_cmd": runner_cmd,
+        "auto_stop_vm": not args.keep_alive,
+        "auto_aggregate": bool(args.aggregate),
+    }
+    if args.dry_run:
+        print(json.dumps(plan, indent=2))
+        return 0
+
+    env = _build_env(args.proxy)
+    if not args.skip_provision:
+        prov_ns = argparse.Namespace(
+            session=args.session,
+            gpu=args.gpu,
+            high_mem=False,
+            proxy=args.proxy,
+            config=args.config,
+            auth=args.auth,
+        )
+        if cmd_provision(prov_ns) != 0:
+            return 1
+
+    rc = 0
+    tmp_dir_ctx = tempfile.TemporaryDirectory(prefix="ecogym_v2_bundle_")
+    try:
+        tmp_dir = Path(tmp_dir_ctx.name)
+        code_tgz = Path(args.code_tarball) if args.code_tarball else build_code_tarball(tmp_dir / "ecogym_code.tar.gz")
+        if not code_tgz.is_file():
+            raise FileNotFoundError(f"Code bundle not found: {code_tgz}")
+
+        data_tgz: Path | None = None
+        if domain in ("all", "greenhouse"):
+            data_tgz = (
+                Path(args.data_tarball)
+                if args.data_tarball
+                else build_agc_data_tarball(Path(args.data_root), tmp_dir / "ecogym_agc_data.tar.gz")
+            )
+            if not data_tgz.is_file():
+                raise FileNotFoundError(f"AGC data bundle not found: {data_tgz}")
+
+        hw_path = local_results / f"_hardware_{args.session}.json"
+        hw = capture_hardware(
+            args.session,
+            env=env,
+            config_path=args.config,
+            auth=args.auth,
+            out_local=hw_path,
+        )
+        print(
+            f"[colab-ops] Verified VM {args.session}: "
+            f"CPUs={hw.get('cpu_count')} GPU={hw.get('cuda_device_name') or hw.get('nvidia_smi') or 'CPU-only'}",
+            flush=True,
+        )
+
+        if not args.skip_setup:
+            print(f"[colab-ops] Uploading {code_tgz} ({code_tgz.stat().st_size / 1e6:.2f} MB)...", flush=True)
+            _run(
+                _colab_cmd(
+                    "upload",
+                    "-s",
+                    args.session,
+                    str(code_tgz),
+                    "/content/ecogym_code.tar.gz",
+                    config_path=args.config,
+                    auth=args.auth,
+                ),
+                env=env,
+            )
+            if data_tgz is not None:
+                print(f"[colab-ops] Uploading {data_tgz} ({data_tgz.stat().st_size / 1e6:.2f} MB)...", flush=True)
+                _run(
+                    _colab_cmd(
+                        "upload",
+                        "-s",
+                        args.session,
+                        str(data_tgz),
+                        "/content/agc_data.tar.gz",
+                        config_path=args.config,
+                        auth=args.auth,
+                    ),
+                    env=env,
+                )
+
+            profile = "gpu" if str(args.gpu).lower() != "none" else "cpu"
+            setup_code = textwrap.dedent(
+                f"""
+                import os, subprocess, sys, tarfile
+                from pathlib import Path
+
+                work = Path("{REMOTE_WORK_ROOT}")
+                data = Path("{REMOTE_DATA_ROOT}")
+                results = Path("{remote_results}")
+                hf_cache = Path("/content/hf_cache")
+                for d in (work, data, results, hf_cache):
+                    d.mkdir(parents=True, exist_ok=True)
+
+                with tarfile.open("/content/ecogym_code.tar.gz", "r:gz") as tf:
+                    tf.extractall(work)
+                agc_tgz = Path("/content/agc_data.tar.gz")
+                if agc_tgz.is_file():
+                    with tarfile.open(agc_tgz, "r:gz") as tf:
+                        tf.extractall(data)
+
+                env = os.environ.copy()
+                env["MPLBACKEND"] = "Agg"
+                env["HF_HOME"] = str(hf_cache)
+                env["HUGGINGFACE_HUB_CACHE"] = str(hf_cache / "hub")
+                env_cmd = [
+                    sys.executable,
+                    str(work / "benchmarks" / "external_baselines" / "env_setup.py"),
+                    "--profile", "{profile}",
+                    "--repo-root", str(work),
+                    "--include-optional",
+                    "--include-tabpfn",
+                    "--quiet",
+                ]
+                print("[remote] Running env_setup:", " ".join(env_cmd), flush=True)
+                subprocess.run(env_cmd, env=env, check=True)
+                """
+            )
+            colab_exec_python(
+                args.session,
+                setup_code,
+                env=env,
+                config_path=args.config,
+                auth=args.auth,
+                timeout_idle=0.0,
+                capture=False,
+                check=True,
+            )
+
+        run_code = textwrap.dedent(
+            f"""
+            import os, subprocess, sys, time
+            from pathlib import Path
+
+            os.chdir("{REMOTE_WORK_ROOT}")
+            env = os.environ.copy()
+            env["MPLBACKEND"] = "Agg"
+            env["PYTHONUNBUFFERED"] = "1"
+            env["TOKENIZERS_PARALLELISM"] = "false"
+            env["HF_HOME"] = "/content/hf_cache"
+            env["HUGGINGFACE_HUB_CACHE"] = "/content/hf_cache/hub"
+            env["ECOGYM_DATA_ROOT"] = "{REMOTE_DATA_ROOT}"
+            env["PYTHONPATH"] = "{REMOTE_WORK_ROOT}:{REMOTE_WORK_ROOT}/src:" + env.get("PYTHONPATH", "")
+            cmd = {json.dumps(runner_cmd)}
+            cmd[0] = sys.executable
+            print("[remote] Running v2 runner:", " ".join(cmd), flush=True)
+            t0 = time.time()
+            proc = subprocess.run(cmd, env=env)
+            print(f"[remote] v2 runner finished rc={{proc.returncode}} in {{time.time() - t0:.1f}}s", flush=True)
+            if proc.returncode != 0:
+                raise SystemExit(proc.returncode)
+            """
+        )
+        try:
+            colab_exec_python(
+                args.session,
+                run_code,
+                env=env,
+                config_path=args.config,
+                auth=args.auth,
+                timeout_idle=0.0,
+                capture=False,
+                check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            print(f"[colab-ops] run-v2 exited with rc={exc.returncode}; pulling partial JSONs...", file=sys.stderr)
+            rc = exc.returncode
+
+        pull_ns = argparse.Namespace(
+            session=args.session,
+            results_dir=str(local_results),
+            remote_dir=remote_results,
+            overwrite=True,
+            proxy=args.proxy,
+            config=args.config,
+            auth=args.auth,
+        )
+        cmd_pull(pull_ns)
+    finally:
+        tmp_dir_ctx.cleanup()
+        if not args.keep_alive:
+            print(f"[colab-ops] Releasing Colab VM session={args.session}...", flush=True)
+            _run(
+                _colab_cmd("stop", "-s", args.session, config_path=args.config, auth=args.auth),
+                env=env,
+                check=False,
+            )
+
+    if args.aggregate and mode != "smoke":
+        print("[colab-ops] Re-running benchmarks.external_baselines.aggregate --protocol v2 locally...", flush=True)
+        agg_env = os.environ.copy()
+        agg_env["PYTHONPATH"] = f"{REPO_ROOT / 'src'}:{REPO_ROOT}"
+        agg_env.setdefault("ECOGYM_DATA_ROOT", str(DEFAULT_LOCAL_DATA_ROOT))
+        _run(
+            [
+                sys.executable,
+                "-m",
+                "benchmarks.external_baselines.aggregate",
+                "--protocol",
+                "v2",
+                "--results-dir",
+                str(local_results),
+            ],
+            env=agg_env,
+            check=False,
+        )
+    return rc
+
+
 def cmd_run_all(args: argparse.Namespace) -> int:
     """Provision -> stage -> capture hardware -> run suite(s) -> pull -> stop (with guaranteed cleanup)."""
     env = _build_env(args.proxy)
@@ -1595,6 +1882,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pull = sub.add_parser("pull", help="Pull result JSONs from Colab session back to local repo")
     sp_pull.add_argument("-s", "--session", required=True)
     sp_pull.add_argument("--results-dir", default=str(DEFAULT_RESULTS_DIR))
+    sp_pull.add_argument("--remote-dir", default=REMOTE_RESULTS_DIR)
     sp_pull.add_argument("--overwrite", action="store_true")
     sp_pull.set_defaults(func=cmd_pull)
 
@@ -1655,6 +1943,35 @@ def build_parser() -> argparse.ArgumentParser:
     sp_fin.add_argument("--no-aggregate", dest="aggregate", action="store_false", default=True)
     sp_fin.add_argument("--dry-run", action="store_true", help="Print resolved execution plan without provisioning a VM")
     sp_fin.set_defaults(func=cmd_finish_greenhouse_gpu)
+
+    sp_v2 = sub.add_parser(
+        "run-v2",
+        help="End-to-end Phase 1 Control World Model (protocol v2 / schema v3) run on Colab L4/A100",
+    )
+    sp_v2.add_argument("-s", "--session", default="ecogym-l4-v2")
+    sp_v2.add_argument("--gpu", default="L4", help="L4 | A100 | auto | T4 | none")
+    sp_v2.add_argument("--mode", choices=["smoke", "standard", "full"], default="standard")
+    sp_v2.add_argument("--domain", choices=["all", "greenhouse", "microcosm"], default="all")
+    sp_v2.add_argument("--seeds", default="0,1,2", help="Multi-seed list (default: 0,1,2)")
+    sp_v2.add_argument("--all-methods-multiseed", action="store_true")
+    sp_v2.add_argument("--methods", nargs="+", default=None)
+    sp_v2.add_argument("--probe-sample-size", type=int, default=None)
+    sp_v2.add_argument("--include-chronos3", action="store_true")
+    sp_v2.add_argument("--skip-cpu", action="store_true")
+    sp_v2.add_argument("--skip-gpu", action="store_true")
+    sp_v2.add_argument("--n-jobs", type=int, default=4)
+    sp_v2.add_argument("--code-tarball", default=None)
+    sp_v2.add_argument("--data-tarball", default=None)
+    sp_v2.add_argument("--data-root", default=str(DEFAULT_LOCAL_DATA_ROOT))
+    sp_v2.add_argument("--results-dir", default=None)
+    sp_v2.add_argument("--remote-results-dir", default=None)
+    sp_v2.add_argument("--skip-provision", action="store_true")
+    sp_v2.add_argument("--skip-setup", action="store_true")
+    sp_v2.add_argument("--force", action="store_true")
+    sp_v2.add_argument("--keep-alive", action="store_true")
+    sp_v2.add_argument("--no-aggregate", dest="aggregate", action="store_false", default=True)
+    sp_v2.add_argument("--dry-run", action="store_true")
+    sp_v2.set_defaults(func=cmd_run_v2)
 
     sp_all = sub.add_parser("run-all", help="End-to-end provision -> stage -> run -> pull -> stop")
     sp_all.add_argument("-s", "--session", required=True)

@@ -52,7 +52,9 @@ from ecogym.data.loaders import source_files  # noqa: E402
 from ecogym.domains import load_domains  # noqa: E402
 
 GREENHOUSE_DATASETS: tuple[str, ...] = ("agc_cucumber_2018", "agc_tomato_2019")
+GREENHOUSE_DATASETS_V2: tuple[str, ...] = ("agc_cucumber_2018_v2", "agc_tomato_2019_v2")
 MICROCOSM_DATASETS: tuple[str, ...] = ("microcosm_algae_b1_2026", "microcosm_algae_b2_2026")
+MICROCOSM_DATASETS_V2: tuple[str, ...] = ("microcosm_algae_b1_2026_v2", "microcosm_algae_b2_2026_v2")
 SYNTHETIC_MARKER_NAME = ".synthetic_smoke_marker.json"
 
 # Official WUR Autonomous Greenhouse Challenge 4TU.ResearchData identifiers (from domain TOMLs).
@@ -132,11 +134,13 @@ def validate_dataset(dataset: str, data_root: Path | None = None) -> dict[str, A
     }
 
 
-def verify_microcosm_data() -> dict[str, Any]:
+def verify_microcosm_data(protocol: str = "v1") -> dict[str, Any]:
     """Tier 1: Verify bundled microcosm CSVs inside ``src/ecogym/domains/microcosm/data/``."""
-    results = {ds: validate_dataset(ds, data_root=None) for ds in MICROCOSM_DATASETS}
+    ds_list = MICROCOSM_DATASETS_V2 if protocol == "v2" else MICROCOSM_DATASETS
+    results = {ds: validate_dataset(ds, data_root=None) for ds in ds_list}
     return {
         "tier": "tier1_bundled_microcosm",
+        "protocol": protocol,
         "ok": all(r["ok"] for r in results.values()),
         "datasets": results,
     }
@@ -274,9 +278,10 @@ def _normalize_extracted_dataset_dir(extract_dir: Path, target_dir: Path, episod
 
 def download_agc_dataset(dataset: str, target_data_root: Path) -> dict[str, Any]:
     """Download and extract one AGC greenhouse dataset directly from 4TU.ResearchData."""
-    if dataset not in AGC_4TU_SOURCES:
+    base_ds = dataset[:-3] if dataset.endswith("_v2") else dataset
+    if base_ds not in AGC_4TU_SOURCES:
         raise KeyError(f"Unknown AGC dataset {dataset!r}; expected one of {tuple(AGC_4TU_SOURCES)}")
-    meta = AGC_4TU_SOURCES[dataset]
+    meta = AGC_4TU_SOURCES[base_ds]
     load_domains()
     spec = dataset_spec(dataset)
     ds_dir = target_data_root / spec.path
@@ -399,7 +404,7 @@ def create_synthetic_greenhouse_fixture(
             "cum_irr": cum_irr,
         }
 
-    if "agc_cucumber_2018" in datasets:
+    if any(ds in ("agc_cucumber_2018", "agc_cucumber_2018_v2") for ds in datasets):
         ds_dir = out_root / "greenhouse" / "agc_cucumber_2018"
         ds_dir.mkdir(parents=True, exist_ok=True)
         stamps, tout, rhout, rad, wind = _gen_weather(datetime(2018, 8, 15, 0, 0), base_temp=16.0)
@@ -430,7 +435,7 @@ def create_synthetic_greenhouse_fixture(
                         f"{sim['humdef_sp'][i]:.3f}", f"{sim['vent_sp'][i]:.3f}", f"{sim['irr_int'][i]:.1f}",
                     ])
 
-    if "agc_tomato_2019" in datasets:
+    if any(ds in ("agc_tomato_2019", "agc_tomato_2019_v2") for ds in datasets):
         ds_dir = out_root / "greenhouse" / "agc_tomato_2019"
         (ds_dir / "Weather").mkdir(parents=True, exist_ok=True)
         stamps, tout, rhout, rad, wind = _gen_weather(datetime(2019, 12, 16, 0, 0), base_temp=8.0)

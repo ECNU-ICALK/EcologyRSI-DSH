@@ -63,7 +63,7 @@ from ecogym.evaluation.probes import (
     evaluate_diagnostics,
     run_counterfactual_probe,
 )
-from ecogym.evaluation.suite import TaskPair, compare_suite
+from ecogym.evaluation.suite import TaskPair, compare_suite, summarize_diagnostics, summarize_probes
 from ecogym.evolution.evolver import forbidden_terms
 from ecogym.protocol.partitions import DEVELOPMENT_STAGES, STAGES
 from ecogym.protocol.views import LeakageError, open_stage
@@ -462,10 +462,6 @@ class MicrocosmV2ControlSolverProbesAndEcologyTests(unittest.TestCase):
                 self.assertGreater(ev_exp.score(), ev_past.score() + 0.05)
                 self.assertGreater(ev_exp.score(), ev_seed.score() + 0.05)
 
-                if ref in suite.train:
-                    train_pairs_vs_past.append(TaskPair(ref, (ev_exp,), (ev_past,), group=card.dataset))
-                    train_pairs_vs_seed.append(TaskPair(ref, (ev_exp,), (ev_seed,), group=card.dataset))
-
                 # 1. Exact interval_any dilution-crossing strata: h=1 (Day 6), h=2 (Days 5,6), h=3 (Days 4,5,6)
                 stage = bench.stage("model_selection")
                 self.assertIsNotNone(stage.strata)
@@ -507,11 +503,28 @@ class MicrocosmV2ControlSolverProbesAndEcologyTests(unittest.TestCase):
                 self.assertTrue(probes["summary"]["all_passed"])
 
                 # 4. Ecological diagnostics (microcosm.ecology@1): 0 pre-clip bounds/zero-inoc violations & +total skill
-                diag = bench.evaluate_diagnostics(ev_exp)["diagnostics"]["microcosm.ecology@1"]
+                diag_rep = bench.evaluate_diagnostics(ev_exp)
+                diag = diag_rep["diagnostics"]["microcosm.ecology@1"]
                 self.assertTrue(diag["passed"], diag)
                 self.assertEqual(diag["pre_clip_bounds"]["violation_count"], 0)
                 self.assertEqual(diag["pre_clip_zero_inoculation"]["violation_count"], 0)
                 self.assertGreater(diag["log_total_density"]["skill"], 0.15)
+
+                if ref in suite.train:
+                    ps = summarize_probes(probes)
+                    ds = summarize_diagnostics(diag_rep)
+                    assert ps is not None and ds is not None
+                    pair_kw = {
+                        "group": card.dataset,
+                        "probe_passed": ps["probe_passed"],
+                        "probe_pass_rate": ps["probe_pass_rate"],
+                        "probe_status": ps["probe_status"],
+                        "diagnostic_violation_rate": ds["violation_rate"],
+                        "diagnostic_status": "ok",
+                        "failed_probes": tuple(ps["failed_probes"]),
+                    }
+                    train_pairs_vs_past.append(TaskPair(ref, (ev_exp,), (ev_past,), **pair_kw))
+                    train_pairs_vs_seed.append(TaskPair(ref, (ev_exp,), (ev_seed,), **pair_kw))
 
         # 5. Suite-level adoption: expert credibly beats past_only_expert & recipe_seed
         dec_past = compare_suite(train_pairs_vs_past, suite.gates, seed="mc-v2-verify", deterministic=True)

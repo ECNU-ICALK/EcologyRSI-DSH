@@ -114,7 +114,7 @@ from ..episodes.models import (
     validate_model_tools_config,
 )
 from ..episodes.runner import STALL_SHARE, EpisodeConfig, run_episode
-from ..episodes.sandbox import discover_runtime, ecogym_home, scratch_root
+from ..episodes.sandbox import SandboxUnavailable, discover_runtime, ecogym_home, scratch_root
 from ..episodes.tools import (
     DEFAULT_LOCAL_SELECTION,
     LOCAL_SELECTION_POLICIES,
@@ -122,6 +122,7 @@ from ..episodes.tools import (
     submission_digest_of,
 )
 from ..episodes.tools import snapshot as snapshot_program
+from ..episodes.trajectory import extract_submission
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
 from ..evaluation.harness import Bench, Evaluation
 from ..evaluation.suite import (
@@ -157,8 +158,11 @@ from .evolver import (
     NAMES,
     EvolverSettings,
     _forecast_digest,
+    evaluate_program_diagnostics,
     non_template_shell_digest,
+    probe_failure_summary,
     run_evolver,
+    run_program_counterfactual_probes,
     smoke_cache_key,
     template_digest,
 )
@@ -1425,6 +1429,297 @@ class Evolution:
                     return reused, src_gen
         return None
 
+    def _episode_scored_meta(self, episode_id: str | None) -> dict[str, Any] | None:
+        if not episode_id:
+            return None
+        try:
+            with Ledger(self.ledger_path) as ledger:
+                for ev in reversed(ledger.events(str(episode_id))):
+                    if ev.kind == "episode_scored" and isinstance(ev.body, Mapping):
+                        return dict(ev.body)
+        except Exception:
+            return None
+        return None
+
+    def _task_pair_v2_metadata(
+        self,
+        task: TaskSpec,
+        own_entries: Sequence[dict[str, Any]],
+        own_evals: Sequence[Evaluation],
+        candidate_harness: Harness | None,
+        *,
+        run_id: str,
+        generation: int,
+    ) -> dict[str, Any]:
+        """Collect or evaluate v2 counterfactual probes & pre-clip diagnostics on ``SCORED_STAGE``."""
+
+        has_probes = bool(getattr(task, "probes", None))
+        has_diags = bool(getattr(task, "diagnostics", None))
+        suite_obj = getattr(self, "suite", None)
+        gates_obj = getattr(suite_obj, "gates", None)
+        require_probes = (
+            bool(getattr(gates_obj, "require_probes", False)) if gates_obj is not None else True
+        )
+        require_diags = (
+            getattr(gates_obj, "max_diagnostic_violation_rate", None) is not None
+            if gates_obj is not None
+            else True
+        )
+        if not has_probes and not has_diags:
+            return {
+                "probe_passed": None,
+                "probe_pass_rate": None,
+                "probe_status": "not_declared",
+                "diagnostic_violation_rate": None,
+                "diagnostic_status": "not_declared",
+                "failed_probes": (),
+            }
+
+        bench = self.benches[task.id]
+        runtime: Any = None
+        model_context: Any = None
+        need_runtime = False
+        if has_probes and require_probes and any(not isinstance(e.get("probes"), Mapping) for e in own_entries):
+            need_runtime = True
+        if has_diags and any(
+            not isinstance(e.get("diagnostics"), Mapping)
+            and ev.raw_predicted is None
+            and int(np.sum(ev.clipped)) > 0
+            for e, ev in zip(own_entries, own_evals, strict=True)
+        ):
+            need_runtime = True
+        if need_runtime:
+            with contextlib.suppress(SandboxUnavailable, OSError):
+                runtime = discover_runtime()
+            model_context = self._ensure_model_context(run_id, generation=generation)
+
+        diag_rates: list[float] = []
+        diag_errors: list[str] = []
+        probe_evals: list[dict[str, Any]] = []
+        skipped_inactive_count = 0
+        prog_probe_cache: dict[str, dict[str, Any] | None] = {}
+
+        for entry, ev in zip(own_entries, own_evals, strict=True):
+            need_prog_for_diag = (
+                has_diags
+                and not isinstance(entry.get("diagnostics"), Mapping)
+                and ev.raw_predicted is None
+                and int(np.sum(ev.clipped)) > 0
+            )
+            prog_dig = str(entry.get("program_digest") or "")
+            need_prog_for_probe = (
+                has_probes
+                and require_probes
+                and not isinstance(entry.get("probes"), Mapping)
+                and not (prog_dig and prog_dig in prog_probe_cache)
+            )
+            temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
+            resolved_prog: Path | None = None
+            if need_prog_for_diag or need_prog_for_probe:
+                if (
+                    entry.get("scored_start")
+                    and candidate_harness is not None
+                    and (candidate_harness.root / "template" / "predictor.py").is_file()
+                ):
+                    resolved_prog = candidate_harness.root / "template"
+                elif entry.get("predictions"):
+                    traj_dir = Path(str(entry["predictions"])).parent
+                    scored_meta = self._episode_scored_meta(entry.get("episode"))
+                    if scored_meta is not None and (traj_dir / "workspace.tar.gz").is_file():
+                        temp_dir_obj = tempfile.TemporaryDirectory(prefix="v2-probe-", dir=scratch_root())
+                        try:
+                            resolved_prog = extract_submission(
+                                traj_dir, scored_meta, Path(temp_dir_obj.name) / "program"
+                            )
+                        except Exception:
+                            resolved_prog = None
+            try:
+                if has_diags:
+                    dsum = entry.get("diagnostics") if isinstance(entry.get("diagnostics"), Mapping) else None
+                    if dsum is None:
+                        eval_for_diag: Evaluation | None = ev
+                        rejudge_error: str | None = None
+                        if need_prog_for_diag:
+                            if runtime is None:
+                                rejudge_error = "diagnostic_sandbox_unavailable"
+                            elif resolved_prog is None:
+                                rejudge_error = "diagnostic_program_unavailable"
+                            else:
+                                try:
+                                    extra = {"model_context": model_context} if model_context is not None else {}
+                                    _, fresh_ev = judge_program(
+                                        bench,
+                                        resolved_prog,
+                                        SCORED_STAGE,
+                                        runtime,
+                                        limits=self.config.limits,
+                                        cancel=self.cancel,
+                                        **extra,
+                                    )
+                                    eval_for_diag = fresh_ev
+                                except Cancelled:
+                                    raise
+                                except Exception as exc:
+                                    rejudge_error = f"diagnostic_rejudge_{type(exc).__name__}"
+                        if rejudge_error is not None and require_diags:
+                            dsum = {
+                                "count": len(getattr(task, "diagnostics", ()) or ()),
+                                "passed": False,
+                                "violation_rate": None,
+                                "diagnostic_status": "error",
+                                "error": rejudge_error,
+                            }
+                        else:
+                            dsum = evaluate_program_diagnostics(bench, eval_for_diag)
+                        if dsum is not None:
+                            entry["diagnostics"] = dsum
+                    if isinstance(dsum, Mapping):
+                        if dsum.get("diagnostic_status") in ("error", "missing") or dsum.get("error"):
+                            diag_errors.append(str(dsum.get("error") or dsum.get("diagnostic_status") or "error"))
+                        else:
+                            vr = dsum.get("violation_rate")
+                            if isinstance(vr, (int, float)) and not isinstance(vr, bool) and math.isfinite(float(vr)):
+                                diag_rates.append(float(vr))
+                            else:
+                                diag_errors.append("diagnostic_missing_rate")
+                    else:
+                        diag_errors.append("diagnostic_missing")
+
+                if has_probes:
+                    psum = entry.get("probes") if isinstance(entry.get("probes"), Mapping) else None
+                    if psum is None and require_probes:
+                        if prog_dig and prog_dig in prog_probe_cache:
+                            psum = prog_probe_cache[prog_dig]
+                        elif runtime is None:
+                            psum = probe_failure_summary(bench, "probe_sandbox_unavailable")
+                        elif resolved_prog is None:
+                            psum = probe_failure_summary(bench, "probe_program_unavailable")
+                        else:
+                            try:
+                                psum = run_program_counterfactual_probes(
+                                    bench,
+                                    resolved_prog,
+                                    SCORED_STAGE,
+                                    runtime,
+                                    limits=self.config.limits,
+                                    base_evaluation=ev,
+                                    sample_size=32,
+                                    cancel=self.cancel,
+                                    model_context=model_context,
+                                )
+                            except Cancelled:
+                                raise
+                            except SandboxUnavailable:
+                                psum = probe_failure_summary(bench, "probe_sandbox_unavailable")
+                            except Exception as exc:
+                                psum = probe_failure_summary(bench, f"probe_error_{type(exc).__name__}")
+                            if psum is None:
+                                psum = probe_failure_summary(bench, "probe_missing_result")
+                        if prog_dig and psum is not None:
+                            prog_probe_cache[prog_dig] = psum
+                        if psum is not None:
+                            entry["probes"] = psum
+                    if isinstance(psum, Mapping):
+                        if psum.get("probe_passed") is not None:
+                            probe_evals.append(dict(psum))
+                        else:
+                            is_skipped_inactive = (
+                                psum.get("probe_status") == "skipped_inactive"
+                                or (
+                                    int(psum.get("total") or 0) > 0
+                                    and int(psum.get("evaluated") or 0) == 0
+                                    and int(psum.get("skipped_count") or 0) > 0
+                                    and not psum.get("failed_probes")
+                                )
+                            )
+                            if is_skipped_inactive:
+                                skipped_inactive_count += 1
+                            elif require_probes:
+                                probe_evals.append(probe_failure_summary(bench, "probe_missing_result"))
+                    elif require_probes:
+                        probe_evals.append(probe_failure_summary(bench, "probe_missing_result"))
+            finally:
+                if temp_dir_obj is not None:
+                    temp_dir_obj.cleanup()
+
+        if not has_diags:
+            diag_rate: float | None = None
+            diag_status = "not_declared"
+        elif diag_errors:
+            diag_rate = max(diag_rates) if diag_rates else None
+            diag_status = "error"
+        elif diag_rates:
+            diag_rate = float(sum(diag_rates) / len(diag_rates))
+            diag_status = "ok"
+        else:
+            diag_rate = None
+            diag_status = "missing"
+
+        if not has_probes:
+            return {
+                "probe_passed": None,
+                "probe_pass_rate": None,
+                "probe_status": "not_declared",
+                "diagnostic_violation_rate": diag_rate,
+                "diagnostic_status": diag_status,
+                "failed_probes": (),
+            }
+        if not probe_evals:
+            if skipped_inactive_count > 0 and skipped_inactive_count == len(own_entries):
+                return {
+                    "probe_passed": None,
+                    "probe_pass_rate": None,
+                    "probe_status": "skipped_inactive",
+                    "diagnostic_violation_rate": diag_rate,
+                    "diagnostic_status": diag_status,
+                    "failed_probes": (),
+                }
+            if require_probes:
+                return {
+                    "probe_passed": False,
+                    "probe_pass_rate": 0.0,
+                    "probe_status": "missing",
+                    "diagnostic_violation_rate": diag_rate,
+                    "diagnostic_status": diag_status,
+                    "failed_probes": ("probe_missing",),
+                }
+            return {
+                "probe_passed": None,
+                "probe_pass_rate": None,
+                "probe_status": "missing",
+                "diagnostic_violation_rate": diag_rate,
+                "diagnostic_status": diag_status,
+                "failed_probes": (),
+            }
+        probe_passed = all(bool(item["probe_passed"]) for item in probe_evals)
+        rates = [
+            float(item["probe_pass_rate"])
+            for item in probe_evals
+            if isinstance(item.get("probe_pass_rate"), (int, float))
+            and not isinstance(item.get("probe_pass_rate"), bool)
+            and math.isfinite(float(item["probe_pass_rate"]))
+        ]
+        probe_pass_rate = round(float(sum(rates) / len(rates)), 4) if rates else None
+        failed_probes = tuple(sorted({
+            str(fn)
+            for item in probe_evals
+            for fn in (item.get("failed_probes") or ())
+            if str(fn)
+        }))
+        probe_status = (
+            "passed"
+            if probe_passed
+            else ("error" if any(item.get("probe_status") == "error" for item in probe_evals) else "failed")
+        )
+        return {
+            "probe_passed": probe_passed,
+            "probe_pass_rate": probe_pass_rate,
+            "probe_status": probe_status,
+            "diagnostic_violation_rate": diag_rate,
+            "diagnostic_status": diag_status,
+            "failed_probes": failed_probes,
+        }
+
     def _any_fast_track_passes(
         self,
         run_id: str,
@@ -1452,11 +1747,21 @@ class Evolution:
                 if not own or not theirs:
                     missing = True
                     break
+                own_evals = tuple(self._evaluation(entry) for entry in own)
+                v2_meta = self._task_pair_v2_metadata(
+                    task, own, own_evals, candidate.get("harness"), run_id=run_id, generation=generation
+                )
                 pairs.append(TaskPair(
                     task.id,
-                    tuple(self._evaluation(entry) for entry in own),
+                    own_evals,
                     tuple(self._evaluation(entry) for entry in theirs),
                     group=task.dataset,
+                    probe_passed=v2_meta["probe_passed"],
+                    probe_pass_rate=v2_meta["probe_pass_rate"],
+                    diagnostic_violation_rate=v2_meta["diagnostic_violation_rate"],
+                    failed_probes=v2_meta["failed_probes"],
+                    probe_status=v2_meta["probe_status"],
+                    diagnostic_status=v2_meta["diagnostic_status"],
                 ))
             if missing or not pairs:
                 continue
@@ -1718,8 +2023,22 @@ class Evolution:
                     continue
                 if have < needed:
                     under_replicated.append(task.id)
-                pairs.append(TaskPair(task.id, tuple(self._evaluation(entry) for entry in own),
-                                      tuple(self._evaluation(entry) for entry in theirs), group=task.dataset))
+                own_evals = tuple(self._evaluation(entry) for entry in own)
+                v2_meta = self._task_pair_v2_metadata(
+                    task, own, own_evals, candidate.get("harness"), run_id=run_id, generation=generation
+                )
+                pairs.append(TaskPair(
+                    task.id,
+                    own_evals,
+                    tuple(self._evaluation(entry) for entry in theirs),
+                    group=task.dataset,
+                    probe_passed=v2_meta["probe_passed"],
+                    probe_pass_rate=v2_meta["probe_pass_rate"],
+                    diagnostic_violation_rate=v2_meta["diagnostic_violation_rate"],
+                    failed_probes=v2_meta["failed_probes"],
+                    probe_status=v2_meta["probe_status"],
+                    diagnostic_status=v2_meta["diagnostic_status"],
+                ))
             too_few_replicates = not pruned and len(under_replicated) > max_under_replicated
             blocking_missing = [*missing, *(under_replicated if too_few_replicates else [])]
             body: dict[str, Any] = {"generation": generation, "name": candidate["name"], "digest": candidate["digest"],
@@ -3889,6 +4208,8 @@ class Evolution:
                 **({"relay_stage": relay_stage} if relay_stage is not None else {}),
             }
             bench = self.benches[task.id]
+            diag_sum: dict[str, Any] | None = None
+            probe_sum: dict[str, Any] | None = None
             with tempfile.TemporaryDirectory(prefix="fast-template-", dir=scratch_root()) as tmp:
                 program_dir = Path(tmp) / "template"
                 program_dir.mkdir()
@@ -3902,6 +4223,43 @@ class Evolution:
                     report, evaluation = judge_steady(
                         bench, program_dir, SCORED_STAGE, runtime, **judge_kwargs,
                     )
+                    gates_obj = getattr(getattr(self, "suite", None), "gates", None)
+                    req_probes = bool(getattr(gates_obj, "require_probes", False))
+                    req_diags = getattr(gates_obj, "max_diagnostic_violation_rate", None) is not None
+                    if report.get("status") == "ok":
+                        diag_sum = evaluate_program_diagnostics(bench, evaluation)
+                        if role == "candidate" and req_probes and getattr(bench.task, "probes", None):
+                            try:
+                                probe_sum = run_program_counterfactual_probes(
+                                    bench,
+                                    program_dir,
+                                    SCORED_STAGE,
+                                    runtime,
+                                    limits=self.config.limits,
+                                    base_evaluation=evaluation,
+                                    sample_size=32,
+                                    cancel=self.cancel,
+                                    model_context=model_context,
+                                )
+                            except Cancelled:
+                                raise
+                            except SandboxUnavailable:
+                                probe_sum = probe_failure_summary(bench, "probe_sandbox_unavailable")
+                            except Exception as exc:
+                                probe_sum = probe_failure_summary(bench, f"probe_error_{type(exc).__name__}")
+                            if probe_sum is None:
+                                probe_sum = probe_failure_summary(bench, "probe_missing_result")
+                    elif role == "candidate":
+                        if req_probes and getattr(bench.task, "probes", None):
+                            probe_sum = probe_failure_summary(bench, f"probe_score_{report.get('status')}")
+                        if req_diags and getattr(bench.task, "diagnostics", None):
+                            diag_sum = {
+                                "count": len(bench.task.diagnostics),
+                                "passed": False,
+                                "violation_rate": None,
+                                "diagnostic_status": "error",
+                                "error": f"diagnostic_score_{report.get('status')}",
+                            }
                 except Cancelled:
                     raise
                 except (OSError, ToolError, ValueError, RuntimeError) as error:
@@ -3934,6 +4292,8 @@ class Evolution:
                     for cell in (report.get("cells") or ())
                     if isinstance(cell, Mapping) and cell.get("cell") and is_finite(cell.get("skill"))
                 ],
+                **({"diagnostics": diag_sum} if diag_sum is not None else {}),
+                **({"probes": probe_sum} if probe_sum is not None else {}),
             })
             self._evaluations[ep_id] = evaluation
             if notify:

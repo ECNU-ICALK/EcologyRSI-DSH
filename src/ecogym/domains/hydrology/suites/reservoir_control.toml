@@ -1,0 +1,38 @@
+# Standalone Hydrology Control World Model suite: 8 cross-climate US reservoirs + 2 holdouts.
+#
+# Spans Mediterranean rain-on-snow, humid Appalachian/Southeast rainfall, Pacific NW snowmelt,
+# continental Northern Plains, Colorado Plateau semi-arid, and Southwest arid regimes.
+# Uses exact Wilcoxon signed-rank adoption gates with counterfactual probe & water-balance
+# pre-clip violation enforcement.
+id = "hydrology.resopsus.control@1"
+title = "ResOpsUS 水库控制世界模型（八座跨气候水库、符号秩检验）：十座美国水库"
+repeats = 2
+notes = """
+Standalone ResOpsUS + Caravan/CARS Reservoir Control World Model benchmark (8 train + 2 holdout).
+Training (8): RES_SHASTA (CA), RES_FONTANA (NC), RES_GRAND_COULEE (WA), RES_GLEN_CANYON (AZ),
+RES_GARRISON (ND), RES_BUFORD (GA), RES_OROVILLE (CA), RES_ELEPHANT_BUTTE (NM).
+Holdout (2): RES_FOLSOM (CA fast snowmelt/flood) and RES_HOOVER (NV/AZ arid multi-year storage).
+"""
+train = [
+    "hydrology.resopsus.reservoir@1",
+    "hydrology.resopsus.reservoir@1:RES_FONTANA",
+    "hydrology.resopsus.reservoir@1:RES_GRAND_COULEE",
+    "hydrology.resopsus.reservoir@1:RES_GLEN_CANYON",
+    "hydrology.resopsus.reservoir@1:RES_GARRISON",
+    "hydrology.resopsus.reservoir@1:RES_BUFORD",
+    "hydrology.resopsus.reservoir@1:RES_OROVILLE",
+    "hydrology.resopsus.reservoir@1:RES_ELEPHANT_BUTTE",
+]
+holdout = [
+    "hydrology.resopsus.reservoir@1:RES_FOLSOM",
+    "hydrology.resopsus.reservoir@1:RES_HOOVER",
+]
+
+[gates]
+test = "signed_rank"
+min_delta = 0.005
+confidence = 0.95
+resamples = 2000
+task_cap = 0.03
+require_probes = true
+max_diagnostic_violation_rate = 0.05

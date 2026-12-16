@@ -1,0 +1,154 @@
+# Jena Municipal Wastewater Treatment Plant (WWTP) Activated Sludge Aeration World Model.
+#
+# Based on Engelke & Gamboa (2025), "Aeration-system signals of a municipal WWTP:
+# cleaned 15-minute dataset (48 signals, 2025)", Zenodo 10.5281/zenodo.24832738 (CC-BY-4.0),
+# pre-cleaned at the 15-minute level and aggregated onto clean UTC hourly steps (`1h`).
+#
+# Serves as a prime Leave-One-Domain-Out (LODO) zero-shot holdout domain:
+#   - Atomic known_future control: `aeration_airflow` (role = "action").
+#   - Historical-only wastewater inflow/hydraulic load: `influent_flow` (role = "exogenous"),
+#     NEVER exposed in known_future because municipal influent load is uncontrolled.
+id = "jena_wwtp_hourly"
+title = "Jena Municipal WWTP Activated Sludge Aeration Control World Model (Hourly)"
+source = "https://doi.org/10.5281/zenodo.24832738"
+path = "bioreactor/jena_wwtp_hourly"
+loader = "jena_wwtp_tables"
+step = "1h"
+episodes = "*/aeration.csv"
+external_episodes = []
+
+# ---- primary biochemical reactor states (historical-only; targets are DO, NH4-N, NO3-N) ----
+[[columns]]
+name = "dissolved_oxygen"
+role = "state"
+unit = "mg_L"
+label = "溶解氧 (DO)"
+aliases = ["dissolved_oxygen", "do", "do_mg_l", "o2", "o2_mg_l", "oxygen"]
+required = true
+valid = [0.0, 15.0]
+
+[[columns]]
+name = "ammonium_n"
+role = "state"
+unit = "mg_L"
+label = "氨氮 (NH4-N)"
+aliases = ["ammonium_n", "nh4_n", "nh4", "ammonium", "nh4_mg_l"]
+required = true
+valid = [0.0, 100.0]
+
+[[columns]]
+name = "nitrate_n"
+role = "state"
+unit = "mg_L"
+label = "硝态氮 (NO3-N)"
+aliases = ["nitrate_n", "no3_n", "no3", "nitrate", "no3_mg_l"]
+required = true
+valid = [0.0, 100.0]
+
+[[columns]]
+name = "total_inorganic_n"
+role = "state"
+unit = "mg_L"
+label = "溶解无机氮总和 (NH4-N + NO3-N)"
+valid = [0.0, 200.0]
+
+[[columns]]
+name = "water_temperature"
+role = "state"
+unit = "degC"
+label = "污水水温"
+aliases = ["water_temperature", "temperature", "temp_c", "ww_temp", "t_water"]
+valid = [0.0, 45.0]
+
+# ---- atomic aeration control input (known_future control trajectory) ----------------------
+[[columns]]
+name = "aeration_airflow"
+role = "action"
+unit = "m3_h"
+label = "曝气供气量"
+aliases = ["aeration_airflow", "air_volume", "airflow", "air_flow", "q_air", "airflow_m3_h"]
+required = true
+valid = [0.0, 100000.0]
+
+# ---- historical-only wastewater hydraulic load (NEVER known_future) -----------------------
+[[columns]]
+name = "influent_flow"
+role = "exogenous"
+unit = "m3_h"
+label = "进水/处理流量"
+aliases = ["influent_flow", "effluent_flow", "q_in", "flow_m3_h", "ww_flow"]
+valid = [0.0, 50000.0]
+
+# ---- historical-only mechanical & sludge actuators (NEVER known_future) -------------------
+[[columns]]
+name = "return_sludge_flow"
+role = "actuator"
+unit = "m3_h"
+label = "回流污泥流量 (RAS)"
+aliases = ["return_sludge_flow", "ras_flow", "q_ras"]
+valid = [0.0, 50000.0]
+
+[[columns]]
+name = "blower_power_kw"
+role = "actuator"
+unit = "kW"
+label = "鼓风机功率/电流代理"
+aliases = ["blower_power_kw", "blower_current", "blower_freq", "power_kw"]
+valid = [0.0, 5000.0]
+
+[[columns]]
+name = "air_header_pressure_mbar"
+role = "actuator"
+unit = "mbar"
+label = "曝气总管压力"
+aliases = ["air_header_pressure_mbar", "header_pressure", "pressure_mbar"]
+valid = [0.0, 2000.0]
+
+[[columns]]
+name = "valve_opening_pct"
+role = "actuator"
+unit = "percent"
+label = "曝气调节阀开度"
+aliases = ["valve_opening_pct", "valve_opening", "valve_pos"]
+valid = [0.0, 100.0]
+
+[[columns]]
+name = "aeration_duty_cycle"
+role = "actuator"
+unit = "fraction"
+label = "15分钟曝气开启占空比"
+valid = [0.0, 1.0]
+
+# ---- deterministic diurnal harmonics (historical-only) ------------------------------------
+[[columns]]
+name = "hour_sin"
+role = "calendar"
+unit = "unitless"
+label = "日周期正弦"
+valid = [-1.0, 1.0]
+
+[[columns]]
+name = "hour_cos"
+role = "calendar"
+unit = "unitless"
+label = "日周期余弦"
+valid = [-1.0, 1.0]
+
+# ---- evaluation-only audit stratification marker (NEVER a model input) --------------------
+[[columns]]
+name = "aeration_override_flag"
+role = "audit"
+unit = "flag"
+label = "曝气跃变/高负荷覆写标志"
+valid = [0.0, 1.0]
+
+# ---- source table (15-minute raw rows pre-cleaned and aggregated to 1h UTC) ---------------
+[[tables]]
+file = "aeration.csv"
+time = ["timestamp", "time", "datetime", "date"]
+interval_minutes = 15
+columns = [
+    "dissolved_oxygen", "ammonium_n", "nitrate_n", "water_temperature",
+    "aeration_airflow", "influent_flow", "return_sludge_flow",
+    "blower_power_kw", "air_header_pressure_mbar", "valve_opening_pct",
+]

@@ -1,0 +1,239 @@
+{
+  "ok": true,
+  "protocol": "v2",
+  "mode": "standard",
+  "domain": "all",
+  "device": "cpu",
+  "smart_seeds_active": true,
+  "hardware_probe": {
+    "cuda": false,
+    "mps": false,
+    "device": "cpu",
+    "name": null,
+    "vram_gb": null,
+    "sm": null
+  },
+  "synthetic_smoke": false,
+  "results_dir": "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/results_v2_control",
+  "summary_md": "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/results_v2_control/BENCHMARK_SUMMARY.md",
+  "summary_json": "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/results_v2_control/benchmark_summary.json",
+  "plots_dir": "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/results_v2_control/plots",
+  "data_report": {
+    "microcosm": {
+      "tier": "tier1_bundled_microcosm",
+      "protocol": "v2",
+      "ok": true,
+      "datasets": {
+        "microcosm_algae_b1_2026_v2": {
+          "dataset": "microcosm_algae_b1_2026_v2",
+          "ok": true,
+          "path": "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/src/ecogym/domains/microcosm/data",
+          "file_count": 3,
+          "episodes_found": [
+            "data"
+          ],
+          "synthetic_smoke": false
+        },
+        "microcosm_algae_b2_2026_v2": {
+          "dataset": "microcosm_algae_b2_2026_v2",
+          "ok": true,
+          "path": "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/src/ecogym/domains/microcosm/data",
+          "file_count": 3,
+          "episodes_found": [
+            "data"
+          ],
+          "synthetic_smoke": false
+        }
+      }
+    },
+    "greenhouse": {
+      "tier": "tier2_real_agc_staged",
+      "ok": true,
+      "data_root": "/Users/jiezhou/.ecologyrsi-dsh/data",
+      "synthetic_smoke": false,
+      "datasets": {
+        "agc_cucumber_2018": {
+          "dataset": "agc_cucumber_2018",
+          "ok": true,
+          "path": "/Users/jiezhou/.ecologyrsi-dsh/data/greenhouse/agc_cucumber_2018",
+          "file_count": 37,
+          "episodes_found": [
+            "AiCU",
+            "Croperators",
+            "DeepGreens",
+            "Reference(Growers)",
+            "Sonoma",
+            "iGrow"
+          ],
+          "synthetic_smoke": false
+        },
+        "agc_tomato_2019": {
+          "dataset": "agc_tomato_2019",
+          "ok": true,
+          "path": "/Users/jiezhou/.ecologyrsi-dsh/data/greenhouse/agc_tomato_2019",
+          "file_count": 43,
+          "episodes_found": [
+            "AICU",
+            "Automatoes",
+            "Digilog",
+            "IUACAAS",
+            "Reference",
+            "TheAutomators"
+          ],
+          "synthetic_smoke": false
+        }
+      }
+    }
+  },
+  "total_wall_seconds": 2778.17,
+  "timestamp_utc": "2026-12-15T21:32:07Z",
+  "steps": [
+    {
+      "label": "Suite: microcosm_cpu (standard, deterministic 1-seed)",
+      "cmd": [
+        "/Users/jiezhou/.cache/uv/builds-v0/.tmpbhJhDh/bin/python",
+        "-u",
+        "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/microcosm_cpu.py",
+        "--results-dir",
+        "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/results_v2_control",
+        "--protocol",
+        "v2",
+        "--probe-sample-size",
+        "64",
+        "--mode",
+        "standard",
+        "--n-jobs",
+        "6",
+        "--seed",
+        "0",
+        "--methods",
+        "naive",
+        "recipe_seed_eq",
+        "past_only_expert_equal_history",
+        "expert_equal_history",
+        "Univar_AR1",
+        "Pooled_Ridge",
+        "SVR_RBF",
+        "Huber_a10",
+        "EDM_SMap",
+        "MDR_SMap_EN",
+        "MAR1_Gompertz_Pulse",
+        "gLV_Abundance_Pulse",
+        "PySINDy_Discrete_Pulse"
+      ],
+      "status": "ok",
+      "rc": 0,
+      "wall_seconds": 231.84
+    },
+    {
+      "label": "Suite: microcosm_cpu (standard, stochastic 3-seed)",
+      "cmd": [
+        "/Users/jiezhou/.cache/uv/builds-v0/.tmpbhJhDh/bin/python",
+        "-u",
+        "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/microcosm_cpu.py",
+        "--results-dir",
+        "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/results_v2_control",
+        "--protocol",
+        "v2",
+        "--probe-sample-size",
+        "64",
+        "--mode",
+        "standard",
+        "--n-jobs",
+        "6",
+        "--seed",
+        "0",
+        "--seeds",
+        "0",
+        "1",
+        "2",
+        "--methods",
+        "Pooled_ET_Direct",
+        "Pooled_ET_Residual",
+        "CatBoost_Pooled_RMSE",
+        "CatBoost_Pooled_Huber",
+        "LightGBM_Pooled",
+        "XGBoost_Pooled",
+        "GPR_Matern_White",
+        "ExtraTrees_Online",
+        "CatBoost_Online"
+      ],
+      "status": "ok",
+      "rc": 0,
+      "wall_seconds": 467.69
+    },
+    {
+      "label": "Suite: greenhouse_cpu (standard, deterministic 1-seed)",
+      "cmd": [
+        "/Users/jiezhou/.cache/uv/builds-v0/.tmpbhJhDh/bin/python",
+        "-u",
+        "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/greenhouse_cpu.py",
+        "--results-dir",
+        "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/results_v2_control",
+        "--protocol",
+        "v2",
+        "--probe-sample-size",
+        "64",
+        "--mode",
+        "standard",
+        "--data-root",
+        "/Users/jiezhou/.ecologyrsi-dsh/data",
+        "--n-jobs",
+        "6",
+        "--seed",
+        "0",
+        "--methods",
+        "naive",
+        "recipe_seed_eq",
+        "past_only_expert_equal_history",
+        "expert_equal_history",
+        "EWMA_Diurnal_StaticAR",
+        "Anomaly-Ridge",
+        "Control_Ridge",
+        "DLinear_Proxy",
+        "StatsForecast_MSTL_ARIMA",
+        "Online_EW4d_AdaptiveAR",
+        "Online_Control_Ridge"
+      ],
+      "status": "ok",
+      "rc": 0,
+      "wall_seconds": 495.74
+    },
+    {
+      "label": "Suite: greenhouse_cpu (standard, stochastic 3-seed)",
+      "cmd": [
+        "/Users/jiezhou/.cache/uv/builds-v0/.tmpbhJhDh/bin/python",
+        "-u",
+        "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/greenhouse_cpu.py",
+        "--results-dir",
+        "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/results_v2_control",
+        "--protocol",
+        "v2",
+        "--probe-sample-size",
+        "64",
+        "--mode",
+        "standard",
+        "--data-root",
+        "/Users/jiezhou/.ecologyrsi-dsh/data",
+        "--n-jobs",
+        "6",
+        "--seed",
+        "0",
+        "--seeds",
+        "0",
+        "1",
+        "2",
+        "--methods",
+        "ExtraTrees_Control",
+        "LightGBM_Control",
+        "CatBoost_Control",
+        "XGBoost_Control",
+        "Online_ExtraTrees_Refit",
+        "Online_CatBoost"
+      ],
+      "status": "ok",
+      "rc": 0,
+      "wall_seconds": 1530.94
+    }
+  ]
+}

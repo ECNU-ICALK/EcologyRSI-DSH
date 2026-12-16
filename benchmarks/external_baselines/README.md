@@ -1,12 +1,77 @@
-# EcologyRSI-DSH (`ecogym`) — Final External Baselines Suite (v2.1-Final)
+# EcologyRSI-DSH (`ecogym`) — External Baselines Suite (v3 Control World Model & v2.1-Final Archive)
 
 Zero-leakage, Colab-ready external baseline benchmark covering both built-in ecological forecasting domains strictly on `stage == "model_selection"` (hard-blocking sealed `validation` and `final_test`).
 
-Full promoted Gate 3 archive: [`results/BENCHMARK_SUMMARY.md`](results/BENCHMARK_SUMMARY.md) · [`results/benchmark_summary.json`](results/benchmark_summary.json) · [`results/_run_manifest.json`](results/_run_manifest.json) · Charts: [`../../docs/images/benchmark-dual-domain-overview.png`](../../docs/images/benchmark-dual-domain-overview.png), [`../../docs/images/benchmark-greenhouse-fair.png`](../../docs/images/benchmark-greenhouse-fair.png), [`../../docs/images/benchmark-microcosm-fair.png`](../../docs/images/benchmark-microcosm-fair.png).
+- **Phase 1 Control World Model (`--protocol v2`, schema `ecogym.external_baseline/3`, primary)**:
+  - Summary & JSON: [`results_v2_control/BENCHMARK_SUMMARY.md`](results_v2_control/BENCHMARK_SUMMARY.md) · [`results_v2_control/benchmark_summary.json`](results_v2_control/benchmark_summary.json)
+  - Colab Notebook: [`notebooks/ecogym_baselines_v2_colab.ipynb`](notebooks/ecogym_baselines_v2_colab.ipynb)
+  - Charts: [`../../docs/images/benchmark-control-v2-overview.png`](../../docs/images/benchmark-control-v2-overview.png) · [`../../docs/images/benchmark-control-v2-greenhouse.png`](../../docs/images/benchmark-control-v2-greenhouse.png) · [`../../docs/images/benchmark-control-v2-microcosm.png`](../../docs/images/benchmark-control-v2-microcosm.png) · [`../../docs/images/benchmark-control-v2-cross-domain.png`](../../docs/images/benchmark-control-v2-cross-domain.png)
+- **v2.1-Final Historical Archive (`--protocol v1`, schema `ecogym.external_baseline/2`, immutable)**:
+  - Summary & JSON: [`results/BENCHMARK_SUMMARY.md`](results/BENCHMARK_SUMMARY.md) · [`results/benchmark_summary.json`](results/benchmark_summary.json) · [`results/_run_manifest.json`](results/_run_manifest.json)
+  - Charts: [`../../docs/images/benchmark-dual-domain-overview.png`](../../docs/images/benchmark-dual-domain-overview.png) · [`../../docs/images/benchmark-greenhouse-fair.png`](../../docs/images/benchmark-greenhouse-fair.png) · [`../../docs/images/benchmark-microcosm-fair.png`](../../docs/images/benchmark-microcosm-fair.png)
 
 ---
 
-## 1. Verified Gate 3 (`v2.1-Final`) Results Summary
+## 1. Phase 1 Control World Model (`--protocol v2` / `ecogym.external_baseline/3`) Verified Results
+
+Evaluates models as **action-conditioned ecological control world models** using strictly causal known-future control schedules & NWP forecasts (`stage_stream(bench, "model_selection")`), measuring four orthogonal axes:
+1. **Bounded Symmetric RMSE Skill** (Train / Unseen Holdout / All) and **Known-Future Lift (`Δ vs past_only_expert_equal_history`)**
+2. **Regime Strata Skill** (`routine` vs `override` on Greenhouse; `routine` vs 25× `dilution_shock` override on Microcosm)
+3. **Counterfactual Intervention Probe Pass Rate** (`bench.run_counterfactual_probe`: heating/vent/CO2/lighting & 25× dilution/temp/light/phosphorus directional causality)
+4. **Pre-Clip Physical Violation Rate** (`bench.evaluate_diagnostics`: lower is better; `0.00%` = zero physical constraint violations)
+
+- **Execution Hardware & Protocol**: Google Colab **NVIDIA L4** (`22.0 GB` VRAM, `sm_89`, native `bf16` + native `TiRex2` sLSTM kernels) + Apple M2 Max / Colab Xeon Linux CPU (`--protocol v2 --mode full --domain all --seeds 0 1 2 --smart-seeds`).
+- **Completeness**: **`118 / 118 valid_ok`** (`coverage_min = 1.000`, **`0 errors`**, `0` stage violations, `0` regime mismatches) across all 4 v2 datasets (`agc_cucumber_2018_v2` 30/30, `agc_tomato_2019_v2` 30/30, `microcosm_algae_b1_2026_v2` 29/29 + 1 expected HF-gated `TabPFN25_Pooled` skip, `microcosm_algae_b2_2026_v2` 29/29).
+- **Live Cross-Batch Leakage Guard**: Shape-altering `verify_batch_independence` passed with `max_diff = 0.0` on `Chronos-2`, `Chronos-3`, `TiRex2`, and `TimesFM25_Univar`, and caught live cross-batch ridge coupling in `TimesFM25_XReg_Future`, automatically forcing `batch_size = 1` for 100% zero cross-origin leakage.
+
+### Track Champions (`results_v2_control/benchmark_summary.json`)
+
+| Domain / Suite | Track | Best on All (Train / Holdout) | Δ vs `past_only_eq` | Best Counterfactual Probes |
+|---|---|---|---|---|
+| **Greenhouse**<br>`greenhouse.control.climate@1`<br>(8 train + 2 holdout:<br>`Sonoma`, `Automatoes`) | **Track I (Foundation)** | **`Chronos3_Small_FutureCov`** (`0.4239`: `0.4154` / **`0.4581`**)<br>#2 `Chronos2_FutureCov` (`0.3726`: `0.3678` / `0.3918`)<br>#5 `TiRex2_Multivar` (`0.3135`: `0.3007` / `0.3646`) | **`+0.2724`** (`p=0.0020`, 10/10)<br>`+0.2211` (`p=0.0020`)<br>`+0.1620` (`p=0.0020`) | `TimesFM25_XReg_Future` (`53%`, 26/49)<br>`TiRex2_Multivar` (`51%`, 25/49)<br>`Chronos3_Small_FutureCov` (`47%`, 23/49) |
+| | **Track II (`R2_static`)** | `TabM_Control` (`0.2549 ± 0.0009`: `0.2498` / `0.2750`)<br>`Control_Ridge` (`0.2535`: `0.2505` / `0.2655`) | `+0.1034` (`p=0.0020`)<br>`+0.1020` (`p=0.0039`) | **`Control_Ridge` (`67%`, 33/49)**<br>`TabM_Control` (`65%`, 32/49) |
+| | **Track III (`R3_online`)** | `Online_Chronos2_Future_BiasCal` (`0.3726`: `0.3678` / `0.3915`)<br>CPU: `Online_Control_Ridge` (`0.3226`: `0.3172` / `0.3444`) | `+0.2211` (`p=0.0020`)<br>`+0.1711` (`p=0.0020`) | **`Online_Control_Ridge` (`67%`, 33/49)**<br>`Online_CatBoost` (`53%`, 26/49) |
+| | **Built-in Reference** | `expert_equal_history` (`0.2359`: `0.2321` / `0.2512`)<br>`past_only_expert_equal_history` (`0.1515`: `0.1524` / `0.1479`) | `+0.0844` (`p=0.0020`)<br>`+0.0000` (ref) | **`expert_equal_history` (`100%`, 49/49)**<br>`past_only_eq` (`39%`, 19/49) |
+| **Greenhouse Compact**<br>`greenhouse.control.compact@1`<br>(4 train + 2 holdout) | **Best Overall** | `Chronos3_Small_FutureCov` (`0.4321`: `0.4192` / `0.4581`)<br>`Online_Chronos2_Future_BiasCal` (`0.3781`) · `TiRex2_Multivar` (`0.3271`) | `+0.2798` (`p=0.0312`) | `expert_equal_history` (`100%`, 29/29)<br>`Online_Control_Ridge` (`66%`, 19/29) |
+| **Microcosm**<br>`microcosm.control.world_model@1`<br>(4 train + 2 holdout:<br>`B1_OOD_B`, `B2_OOD_B`) | **Track I (Foundation)** | **`TabPFNv2_Pooled`** (`0.4725 ± 0.0007`: **`0.4857`** / **`0.4459`**)<br>`TabICLv2_Pooled` (`0.4443 ± 0.0004`: `0.4454` / `0.4423`) | **`+0.2629`** (`p=0.0312`, 6/6)<br>`+0.2348` (`p=0.0312`, 6/6) | `TabICLv2_Pooled` (`63%`, 57/90)<br>`TabPFNv2_Pooled` (`58%`, 52/90) |
+| | **Track II (`R2_static`)** | `Pooled_ET_Residual` (`0.4530 ± 0.0001`: `0.4620` / `0.4349`)<br>`RealMLP_Pooled` (`0.4404`) · `TabM_Pooled` (`0.4295`)<br>Mechanistic: `NSM_UDE_Pulse` (`0.3452`) · `MiRNN_Masked` (`0.3394`) | `+0.2434` (`p=0.0312`)<br>`+0.2309` / `+0.2200`<br>`+0.1357` / `+0.1298` | **`NSM_UDE_Pulse` (`98%`, 88/90)**<br>`gLV_Abundance_Pulse` (`91%`, 82/90)<br>`MAR1_Gompertz_Pulse` (`90%`, 81/90)<br>`MiRNN_Masked` (`89%`, 80/90) |
+| | **Track III (`R3_online`)** | `ExtraTrees_Online` (`0.4461 ± 0.0002`: `0.4569` / `0.4247`)<br>`CatBoost_Online` (`0.4075 ± 0.0010`: `0.4129` / `0.3966`) | `+0.2366` (`p=0.0312`)<br>`+0.1980` (`p=0.0312`) | `CatBoost_Online` (`64%`, 58/90)<br>`ExtraTrees_Online` (`42%`, 38/90) |
+| | **Built-in Reference** | `expert_equal_history` (`0.3443`: `0.3484` / `0.3361`)<br>`past_only_expert_equal_history` (`0.2095`: `0.2120` / `0.2046`) | `+0.1348` (`p=0.0312`)<br>`+0.0000` (ref) | **`expert_equal_history` (`100%`, 90/90)**<br>`past_only_eq` (`30%`, 27/90) |
+| **Cross-Domain**<br>`ecology.control.cross_domain@1`<br>(8 train + 4 holdout) | **Built-in Reference** | `expert_equal_history` (`0.2898`: `0.2878` / `0.2936`)<br>`past_only_expert_equal_history` (`0.1809`: `0.1833` / `0.1762`) | `+0.1088` (12/12 wins)<br>`+0.0000` (ref) | **`expert_equal_history` (`100%`, 119/119)**<br>`past_only_eq` (`32%`, 38/119) |
+
+### Key Scientific Finding: The Observational Accuracy vs. Counterfactual Causality Gap
+- **Massive Known-Future Passive Skill Lift**: Conditioning on known-future control schedules & NWP forecasts yields dramatic RMSE skill gains over `past_only_expert_equal_history` across both domains — up to **`+0.2724`** (`Chronos3_Small_FutureCov`, 10/10 wins, `p=0.0020`) and **`+0.1620`** (`TiRex2_Multivar`, `+0.0891` over `TiRex2_Univar` on native L4 `sm_89`) on Greenhouse, and **`+0.2629`** (`TabPFNv2_Pooled`, 6/6 wins, `p=0.0312`, zero `HF_TOKEN`) on Microcosm.
+- **Severe Causal Intervention Deficit in Purely Observational Models**: Despite dominating passive RMSE skill, zero-shot TSFMs, TabFMs, and GBDTs pass only **34%–67%** of counterfactual intervention probes (`Chronos3_Small_FutureCov` `47%`, `Chronos2_FutureCov` `41%`, `TiRex2_Multivar` `51%`, `TabPFNv2_Pooled` `58%`, `Pooled_ET_Residual` `34%`) because observational actuator-state confounding breaks directional interventions (e.g., `heating_to_temp` & `co2_to_temp_neutral`).
+- **Physics-Informed & Mechanistic Dominance on Causal Probes**: Structured mechanistic/SciML models on Microcosm achieve near-perfect counterfactual intervention fidelity while maintaining zero physical violations (`0.00%` pre-clip viol): **`NSM_UDE_Pulse` `98% (88/90)`** (and beats `expert_equal_history` on RMSE skill `0.3452` vs `0.3443`), **`gLV_Abundance_Pulse` `91% (82/90)`**, **`MAR1_Gompertz_Pulse` `90% (81/90)`**, and **`MiRNN_Masked` `89% (80/90)`**, compared with **`expert_equal_history` `100%`** across all 119 cross-domain probes.
+
+### Phase 1 v2 Quickstart (`--protocol v2`)
+```bash
+# 0. Install Colab-safe GPU stack (incl. chronos-forecasting>=3.0, timesfm[torch,xreg], tirex-2, tabpfn, tabicl)
+python benchmarks/external_baselines/env_setup.py --profile gpu --include-optional
+python benchmarks/external_baselines/data_fetch.py --domain all --protocol v2
+
+# Gate 1: Fast v2 smoke check (isolated into smoke_results_v2/)
+python -m benchmarks.external_baselines.runner --protocol v2 --mode smoke --domain all --device auto
+
+# Gate 2: Full Phase 1 Control World Model suite (resumable per-task checkpoints)
+python -m benchmarks.external_baselines.runner --protocol v2 --mode full --domain all --device auto \
+  --seeds 0 1 2 --smart-seeds --results-dir benchmarks/external_baselines/results_v2_control
+
+# Headless Colab L4 dispatch helper
+python benchmarks/external_baselines/colab_dispatch.py run-v2 --mode full --domain all --seeds 0 1 2
+
+# Aggregate v2/v3 summary & regenerate benchmark-control-v2-*.png charts
+python -m benchmarks.external_baselines.aggregate --protocol v2 \
+  --results-dir benchmarks/external_baselines/results_v2_control
+python benchmarks/external_baselines/plot_benchmarks.py \
+  --summary-json benchmarks/external_baselines/results_v2_control/benchmark_summary.json --out-dir docs/images
+```
+
+---
+
+## 2. Historical Archive: Gate 3 (`v2.1-Final`, `--protocol v1`) Results Summary
+
+> Preserved intact in [`results/`](results/) (schema `ecogym.external_baseline/2`) for backward comparison with past-only forecasting (`greenhouse.wide.climate@2` and `microcosm.community@1`).
 
 - **Execution Hardware & Protocol**: Google Colab **Tesla T4 High-RAM** (`14.6 GB` VRAM `sm_75` + `8` vCPU Xeon), `--mode full --domain all --seeds 0 1 2 --smart-seeds` (deterministic/zero-shot models run 1 seed; stochastic/seeded models run 3 seeds `0, 1, 2` reporting exact paired `mean ± std`).
 - **Completeness**: **`118 / 124 valid_ok`** (`coverage_min = 1.000`, **`0 errors`**, `0` stage violations, `0` regime mismatches) + **`6` expected skips**:
@@ -35,13 +100,13 @@ Full promoted Gate 3 archive: [`results/BENCHMARK_SUMMARY.md`](results/BENCHMARK
 
 ---
 
-## 2. Four-Track Evaluation Taxonomy
+## 3. Four-Track Evaluation Taxonomy
 
-Every baseline is evaluated via `ecogym.evaluation.harness.Bench` + `ecogym.episodes.judge.score` (bit-for-bit identical physical clipping, fit-selected naive baselines, `-1.0` coverage penalty, bounded symmetric RMSE skill) and grouped into four distinct tracks with **strict Train vs Holdout separation**:
+Every baseline is evaluated via `ecogym.evaluation.harness.Bench` + `ecogym.episodes.judge.score` (bit-for-bit identical physical clipping, fit-selected naive baselines, `-1.0` coverage penalty, bounded symmetric RMSE skill; plus `bench.evaluate_strata`, `bench.run_counterfactual_probe`, and `bench.evaluate_diagnostics` under `--protocol v2`) and grouped into four distinct tracks with **strict Train vs Holdout separation**:
 
 | Track | ID | Description |
 |---|---|---|
-| **Built-in** | `builtin` | `ecogym` references (`naive`, `recipe_seed_eq`, `expert_equal_history`) |
+| **Built-in** | `builtin` | `ecogym` references (`naive`, `recipe_seed_eq`, `expert_equal_history`, plus v2 `past_only_expert_equal_history`) |
 | **Track I** | `track1_foundation` | Pretrained zero-shot / ICL foundation models (TSFMs & TabFMs, frozen weights) |
 | **Track II** | `track2_r2_scratch` | Single-task `R2_static` from-scratch models fitted once strictly on `t < stage_start` |
 | **Track III** | `track3_r3_online` | Causal streaming `R3_online` competitors updating online during `model_selection` |
@@ -49,7 +114,21 @@ Every baseline is evaluated via `ecogym.evaluation.harness.Bench` + `ecogym.epis
 
 ---
 
-## 3. Final Baseline Roster (v2.1-Final)
+## 4. Baseline Roster (`v2` Control World Model & `v1` Historical)
+
+### Phase 1 Control World Model (`--protocol v2`)
+- **Greenhouse (`agc_cucumber_2018_v2` + `agc_tomato_2019_v2`: 8 train + 2 holdout `Sonoma`, `Automatoes`, 30 models)**:
+  - **Built-in**: `naive`, `recipe_seed_eq`, `past_only_expert_equal_history`, `expert_equal_history`
+  - **Track I (GPU Foundation)**: `Chronos2_Univar`, `Chronos2_FutureCov`, `Chronos3_Small_Univar`, `Chronos3_Small_FutureCov`, `TimesFM25_Univar`, `TimesFM25_XReg_Future`, `TiRex2_Univar`, `TiRex2_Multivar` (native L4 `sm_89`), `TabICLv2_Control`
+  - **Track II (`R2_static`)**: `EWMA_Diurnal_StaticAR`, `Anomaly-Ridge`, `DLinear_Proxy`, `StatsForecast_MSTL_ARIMA`, `Control_Ridge`, `ExtraTrees_Control`, `LightGBM_Control`, `XGBoost_Control`, `CatBoost_Control` (CPU); `DLinear_RevIN_Exog`, `TimeXer_RevIN_Future`, `TabM_Control` (GPU)
+  - **Track III (`R3_online`)**: `Online_EW4d_AdaptiveAR`, `Online_Control_Ridge`, `Online_ExtraTrees_Refit`, `Online_CatBoost` (CPU); `Online_Chronos2_Future_BiasCal` (GPU)
+- **Microcosm (`microcosm_algae_b1_2026_v2` + `microcosm_algae_b2_2026_v2`: 4 train + 2 holdout `B1_OOD_B`, `B2_OOD_B`, 29 active models + optional HF-gated `TabPFN25_Pooled`)**:
+  - **Built-in**: `naive`, `recipe_seed_eq`, `past_only_expert_equal_history`, `expert_equal_history`
+  - **Track I (GPU Foundation)**: `TabPFNv2_Pooled` (Apache-2.0, zero `HF_TOKEN`), `TabICLv2_Pooled`, `Chronos2_ShortSeq_Control` (+ optional `TabPFN25_Pooled`)
+  - **Track II (`R2_static` CPU & GPU/SciML)**: `Univar_AR1`, `Pooled_Ridge`, `Pooled_ET_Direct`, `Pooled_ET_Residual`, `CatBoost_Pooled_RMSE`, `CatBoost_Pooled_Huber`, `LightGBM_Pooled`, `XGBoost_Pooled`, `SVR_RBF`, `GPR_Matern_White`, `Huber_a10`, `EDM_SMap`, `MDR_SMap_EN`, `MAR1_Gompertz_Pulse`, `gLV_Abundance_Pulse`, `PySINDy_Discrete_Pulse`, `TabM_Pooled`, `RealMLP_Pooled`, `MiRNN_Masked`, `NSM_UDE_Pulse`
+  - **Track III (`R3_online`)**: `ExtraTrees_Online`, `CatBoost_Online` (CPU) (+ optional `TabICLv2_Online`)
+
+### Historical v1 Roster (`v2.1-Final`, `--protocol v1`)
 
 ### Greenhouse (`agc_cucumber_2018` + `agc_tomato_2019`: 8 train + 2 holdout `Sonoma`, `IUACAAS`)
 - **Built-in**: `naive`, `recipe_seed`, `recipe_seed_eq`, `expert`, `expert_equal_history`
@@ -67,7 +146,7 @@ Every baseline is evaluated via `ecogym.evaluation.harness.Bench` + `ecogym.epis
 
 ---
 
-## 4. Summary of v2.1-Final Methodological & Colab Engineering Fixes
+## 5. Summary of v2.1-Final & v3 Control World Model Engineering Fixes
 
 1. **Zero-Leakage & Audit Hardening (`core.py`, `aggregate.py`)**:
    - Replaced constant-shift TSFM perturbation with **shape-altering** `verify_batch_independence` (sign-flip + non-symmetric wave) so instance-normalized models cannot produce false negatives; persists `batch_independence_max_diff` into JSONs.
@@ -85,10 +164,11 @@ Every baseline is evaluated via `ecogym.evaluation.harness.Bench` + `ecogym.epis
 
 ---
 
-## 5. Quickstart — Google Colab Verification Gates (`Gate 1` -> `Gate 2` -> `Gate 3`)
+## 6. Quickstart — Google Colab Verification Gates (`Gate 1` -> `Gate 2` -> `Gate 3`)
 
 Open one of the notebooks under `benchmarks/external_baselines/notebooks/` in Google Colab:
-- **`ecogym_baselines_colab.ipynb`** (recommended unified notebook for both domains)
+- **`ecogym_baselines_v2_colab.ipynb`** (recommended Phase 1 Control World Model `--protocol v2` unified notebook for L4/A100)
+- **`ecogym_baselines_colab.ipynb`** (historical `--protocol v1` unified notebook for both domains)
 - **`microcosm_colab.ipynb`** (microcosm only — zero external data needed)
 - **`greenhouse_colab.ipynb`** (greenhouse only)
 

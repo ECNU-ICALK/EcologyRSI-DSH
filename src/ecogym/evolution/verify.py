@@ -62,7 +62,7 @@ import uuid
 import zipfile
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, is_dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -482,7 +482,14 @@ def _compare(evaluations: dict[str, dict[str, tuple[Evaluation, ...]]], gates: A
         return None
     pairs = [TaskPair(task, tuple(evaluations[after][task]), tuple(evaluations[before][task]),
                       group=task_spec(task).dataset) for task in tasks]
-    return compare_suite(pairs, gates, seed).to_dict()
+    # Sealed and holdout verifications compare stored score evaluations only (counterfactual probes are
+    # strictly forbidden on sealed stages and stored .npz files hold post-clip predictions).
+    eff_gates = (
+        replace(gates, require_probes=False, max_diagnostic_violation_rate=None)
+        if is_dataclass(gates) and hasattr(gates, "require_probes")
+        else gates
+    )
+    return compare_suite(pairs, eff_gates, seed).to_dict()
 
 
 def _means(results: dict[str, dict[str, dict[str, Any]]]) -> dict[str, float | None]:

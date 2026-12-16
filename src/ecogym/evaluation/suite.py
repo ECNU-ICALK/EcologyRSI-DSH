@@ -82,6 +82,12 @@ class TaskPair:
     candidate: tuple[Evaluation, ...]  # replicates
     incumbent: tuple[Evaluation, ...]
     group: str = ""  # tasks of one group (their dataset) share day draws; empty: the task alone
+    probe_passed: bool | None = None
+    probe_pass_rate: float | None = None
+    diagnostic_violation_rate: float | None = None
+    failed_probes: tuple[str, ...] = ()
+    probe_status: str | None = None  # "passed" | "failed" | "skipped_inactive" | "not_declared" | "missing" | "error"
+    diagnostic_status: str | None = None  # "ok" | "not_declared" | "missing" | "error"
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +100,12 @@ class TaskVerdict:
     replicates: tuple[int, int]  # candidate, incumbent
     passed: bool
     reason: str  # better | within_uncertainty | credible_regression | unconfirmed_regression
+    probe_passed: bool | None = None
+    probe_pass_rate: float | None = None
+    diagnostic_violation_rate: float | None = None
+    failed_probes: tuple[str, ...] = ()
+    probe_status: str | None = None
+    diagnostic_status: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,9 +123,107 @@ class SuiteDecision:
     scope: str = "observed_task_suite"
     groups: dict[str, dict[str, float | int]] = field(default_factory=dict)
     horizons: dict[int | str, float] = field(default_factory=dict)
+    probe_failures: dict[str, list[str]] = field(default_factory=dict)
+    diagnostic_violations: dict[str, float] = field(default_factory=dict)
+    diagnostic_errors: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def summarize_probes(report: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Distill a ``run_counterfactual_probe`` report into compact gate metadata."""
+
+    if not isinstance(report, Mapping):
+        return None
+    summary = report.get("summary")
+    if not isinstance(summary, Mapping):
+        return None
+    total = int(summary.get("total") or 0)
+    if total <= 0:
+        return None
+    passed = int(summary.get("passed") or 0)
+    failed = int(summary.get("failed") or 0)
+    skipped = int(summary.get("skipped") or 0)
+    evaluated = passed + failed
+    failed_names = [str(name) for name in (summary.get("failed_probes") or ()) if str(name)]
+    return {
+        "total": total,
+        "evaluated": evaluated,
+        "passed_count": passed,
+        "failed_count": failed,
+        "skipped_count": skipped,
+        "probe_passed": None if evaluated == 0 else (failed == 0),
+        "probe_pass_rate": None if evaluated == 0 else round(float(passed) / float(evaluated), 4),
+        "probe_status": "skipped_inactive" if evaluated == 0 else ("passed" if failed == 0 else "failed"),
+        "failed_probes": failed_names,
+    }
+
+
+def _collect_pre_clip_violation_rates(node: Any, rates: list[float]) -> None:
+    if not isinstance(node, Mapping):
+        return
+    # Skip empty check blocks (e.g. n == 0 or n_uninoculated == 0 where violation_rate is NaN/undefined).
+    for count_key in ("n", "n_uninoculated"):
+        if count_key in node:
+            raw_n = node.get(count_key)
+            if isinstance(raw_n, (int, float)) and not isinstance(raw_n, bool) and raw_n <= 0:
+                return
+    raw_rate = node.get("violation_rate")
+    if isinstance(raw_rate, (int, float)) and not isinstance(raw_rate, bool) and math.isfinite(float(raw_rate)):
+        rates.append(float(raw_rate))
+    for key, value in node.items():
+        skey = str(key)
+        if skey in ("horizons", "clipped", "post_clip") or skey.startswith("post_clip"):
+            continue
+        if isinstance(value, Mapping):
+            _collect_pre_clip_violation_rates(value, rates)
+
+
+def extract_diagnostic_violation_rate(report: Mapping[str, Any] | None) -> float | None:
+    """Extract the worst pre-clip ``violation_rate`` across all declared diagnostics in ``report``."""
+
+    if not isinstance(report, Mapping):
+        return None
+    diags = report.get("diagnostics")
+    entries = diags.values() if isinstance(diags, Mapping) else (report,)
+    rates: list[float] = []
+    for entry in entries:
+        _collect_pre_clip_violation_rates(entry, rates)
+    return max(rates) if rates else None
+
+
+def summarize_diagnostics(report: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Distill an ``evaluate_diagnostics`` report into compact gate metadata."""
+
+    if not isinstance(report, Mapping):
+        return None
+    diags = report.get("diagnostics")
+    if not isinstance(diags, Mapping) or not diags:
+        return None
+    by_diag: dict[str, dict[str, Any]] = {}
+    all_passed = True
+    rates: list[float] = []
+    for name, body in diags.items():
+        if not isinstance(body, Mapping):
+            continue
+        d_rates: list[float] = []
+        _collect_pre_clip_violation_rates(body, d_rates)
+        d_rate = max(d_rates) if d_rates else None
+        if d_rate is not None:
+            rates.append(d_rate)
+        d_passed = bool(body.get("passed", True))
+        if not d_passed:
+            all_passed = False
+        by_diag[str(name)] = {"passed": d_passed, "violation_rate": d_rate}
+    if not by_diag:
+        return None
+    return {
+        "count": len(by_diag),
+        "passed": all_passed,
+        "violation_rate": max(rates) if rates else None,
+        "by_diagnostic": by_diag,
+    }
 
 
 def adjusted_confidence(confidence: float, comparisons: int) -> float:
@@ -257,6 +367,9 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     horizon_gains: dict[int, list[float]] = {}
     unit_horizon_gains: dict[tuple[str, int], list[float]] = {}
     step_units: set[str] = set()
+    probe_failures: dict[str, list[str]] = {}
+    diagnostic_violations: dict[str, float] = {}
+    diagnostic_errors: dict[str, str] = {}
     for pair in pairs:
         _check(pair)
         blocks = pair.candidate[0].sums().blocks
@@ -282,8 +395,53 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             passed, reason = (False, "credible_regression") if confirmed else (True, "unconfirmed_regression")
         else:
             passed, reason = True, "better" if delta > 0 else "within_uncertainty"
-        verdicts.append(TaskVerdict(pair.task, point_c, point_i, delta, (low, high),
-                                    (len(pair.candidate), len(pair.incumbent)), passed, reason))
+        failed_probes = tuple(str(name) for name in pair.failed_probes if str(name))
+        p_passed = pair.probe_passed
+        p_rate = (
+            float(pair.probe_pass_rate)
+            if isinstance(pair.probe_pass_rate, (int, float))
+            and not isinstance(pair.probe_pass_rate, bool)
+            and math.isfinite(float(pair.probe_pass_rate))
+            else None
+        )
+        d_rate = (
+            float(pair.diagnostic_violation_rate)
+            if isinstance(pair.diagnostic_violation_rate, (int, float))
+            and not isinstance(pair.diagnostic_violation_rate, bool)
+            and math.isfinite(float(pair.diagnostic_violation_rate))
+            else None
+        )
+        p_status = str(pair.probe_status).strip().lower() if pair.probe_status else None
+        d_status = str(pair.diagnostic_status).strip().lower() if pair.diagnostic_status else None
+        req_probes = bool(getattr(gates, "require_probes", False))
+        max_diag_vr = getattr(gates, "max_diagnostic_violation_rate", None)
+        if p_passed is False:
+            probe_failures[pair.task] = list(failed_probes) or ["probe_failed"]
+        elif p_status in ("missing", "error"):
+            probe_failures[pair.task] = list(failed_probes) or [f"probe_{p_status}"]
+        elif (
+            req_probes
+            and p_passed is None
+            and p_status not in ("skipped_inactive", "not_declared")
+        ):
+            # Fail closed on missing/unexecuted probes when require_probes=True; only explicit
+            # skipped_inactive or not_declared tasks may pass with probe_passed=None.
+            probe_failures[pair.task] = list(failed_probes) or ["probe_missing"]
+        if max_diag_vr is not None:
+            if d_rate is not None and d_rate > max_diag_vr:
+                diagnostic_violations[pair.task] = d_rate
+            elif d_status in ("missing", "error"):
+                diagnostic_errors[pair.task] = d_status
+            elif d_rate is None and d_status != "not_declared":
+                # Fail closed when diagnostic computation failed or was omitted on a gated suite.
+                diagnostic_errors[pair.task] = "missing"
+        verdicts.append(TaskVerdict(
+            pair.task, point_c, point_i, delta, (low, high),
+            (len(pair.candidate), len(pair.incumbent)), passed, reason,
+            probe_passed=p_passed, probe_pass_rate=p_rate,
+            diagnostic_violation_rate=d_rate, failed_probes=failed_probes,
+            probe_status=p_status, diagnostic_status=d_status,
+        ))
         before, after = _cells(pair.incumbent), _cells(pair.candidate)
         stage = pair.candidate[0].stage
         unit = _pair_step_unit(pair)
@@ -330,8 +488,20 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         horizons = {horizon: float(np.mean(values)) for horizon, values in sorted(horizon_gains.items())}
         degraded = [str(horizon) for horizon, cap in gates.max_horizon_loss
                     if horizon not in horizons or horizons[horizon] < -cap]
+    req_probes = bool(getattr(gates, "require_probes", False))
+    max_diag_vr = getattr(gates, "max_diagnostic_violation_rate", None)
+    probe_blocked = bool(req_probes and probe_failures)
+    diag_blocked = bool(max_diag_vr is not None and (diagnostic_violations or diagnostic_errors))
     if not (math.isfinite(delta) and math.isfinite(interval[0]) and math.isfinite(interval[1])):
         adopted, reason = False, "nonfinite_score"
+    elif probe_blocked:
+        adopted, reason = False, "probe_gate_failed:" + ",".join(sorted(probe_failures))
+    elif diag_blocked:
+        if diagnostic_violations:
+            bad_diag = sorted(set(diagnostic_violations) | set(diagnostic_errors))
+            adopted, reason = False, "diagnostic_violation_above_cap:" + ",".join(bad_diag)
+        else:
+            adopted, reason = False, "diagnostic_gate_failed:" + ",".join(sorted(diagnostic_errors))
     elif delta <= gates.min_delta:
         pareto_floor = max(PARETO_MIN_DELTA, PARETO_DELTA_SHARE * gates.min_delta) if gates.min_delta > 0 else 0.0
         if (deterministic and not failed and not degraded and interval[0] > 0.0 and delta > pareto_floor
@@ -356,9 +526,16 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     groups = {key: {"tasks": len(values), "delta": float(np.mean(values))}
               for key, values in sorted(group_gains.items())}
     interval_target = "hodges_lehmann_task_gain" if basis == "tasks_signed_rank" else "mean_task_gain"
-    return SuiteDecision(adopted, reason, delta, interval, level, tuple(verdicts), cells, basis, gates.confidence,
-                         interval_target=interval_target, groups=groups, horizons=horizons)
+    return SuiteDecision(
+        adopted, reason, delta, interval, level, tuple(verdicts), cells, basis, gates.confidence,
+        interval_target=interval_target, groups=groups, horizons=horizons,
+        probe_failures=probe_failures, diagnostic_violations=diagnostic_violations,
+        diagnostic_errors=diagnostic_errors,
+    )
 
 
-__all__ = ["SuiteDecision", "TaskPair", "TaskVerdict", "adjusted_confidence", "compare_suite",
-           "report_horizon_scores", "signed_rank_critical", "signed_rank_interval", "t_quantile"]
+__all__ = [
+    "SuiteDecision", "TaskPair", "TaskVerdict", "adjusted_confidence", "compare_suite",
+    "extract_diagnostic_violation_rate", "report_horizon_scores", "signed_rank_critical",
+    "signed_rank_interval", "summarize_diagnostics", "summarize_probes", "t_quantile",
+]

@@ -398,17 +398,20 @@ def _model_tools_section(model_context: Any) -> str:
         "",
         (
             f"- **重要**：当前回合已启用预测模型工具（{submode_text}；{hw_label}）。"
-            "尽管沙箱 Python 仅预装了 numpy/scipy/sklearn/statsmodels，"
-            "但**宿主常驻 ML/GPU Worker 已预装并缓存了全部以下模型**，"
+            "沙箱 Python 已预装 `numpy`/`pandas`/`scipy`/`scikit-learn`/`statsmodels`/`lightgbm`/`xgboost`，"
+            "同时**宿主常驻 ML/GPU Worker 已预装并缓存了全部以下基座模型与附加训练器**，"
             "在工作区脚本与 `submission/predictor.py` 中直接 `import ecogym_models`"
             " 即可跨进程调用，**无需在沙箱内安装任何包**。"
         ),
         (
-            "- **强烈建议尽早探索**：优先在早期实验中用 `ecogym_models` 与常规特征工程、残差校准或在线适应结合对比"
-            "（连续高频物理序列优先试 `chronos3_univar` / `chronos3_cov` / `tirex2` + 因果残差校准；"
-            "短历时/批次周期表格任务优先试 `catboost` / `realmlp` / `tabpfn_v2` / `tabicl_v2` 保留原生 `NaN` 批量推理，"
-            "并在 `Predictor.fit()` 中用全部可见历史重训）；"
-            "若某模型在本地双折校验上无正增益，请果断舍弃。"
+            "- **强烈建议尽早基准评测 GPU 基座模型（切勿仅停留在纯 CPU 树模型）**："
+            "在早期实验中应尽快实测并对比 GPU 基座模型与本地特征工程/残差校准/融合效果——"
+            "连续高频物理序列优先试 `chronos3_cov`（已知未来任务务必开 `use_known_future=True`）、"
+            "`tirex2` 与 `chronos3_univar` + 因果残差校准；"
+            "表格/批次周期及多协变量控制任务优先试 `tabpfn_v2` / `tabicl_v2`"
+            "（批量推理，保留原生 `NaN` 并注入已知未来特征）及 `catboost` / `realmlp`，"
+            "并在 `Predictor.fit()` 中用全部可见历史重训；"
+            "若某基座模型在本地双折校验上无正增益，请果断舍弃或改为与轻量模型加权集成。"
         ),
         "- **当前就绪模型与训练器**：",
         *grouped_lines,
@@ -417,9 +420,15 @@ def _model_tools_section(model_context: Any) -> str:
         "  - `ecogym_models.list_available()`：查询当前可用的模型、训练器与已有制品列表。",
         (
             "  - `ecogym_models.forecast_tsfm(model_id, history, spec, use_raw_history=True, "
-            "covariates=None, context_length=512, max_covariates=10, **params)`：调用时序预训练基座；"
+            "use_known_future=False, covariates=None, future_covariates=None, "
+            "future_to_past_col_map=None, context_length=512, max_covariates=10, **params)`：调用时序预训练基座；"
             "`use_raw_history=True` 触发零拷贝与宿主全阶段因果预热缓存，"
             "`max_covariates` 自动按拟合期相关性精选 Top-K 物理协变量。"
+            "**【已知未来协变量调用方式】** 含 `known_future_columns` 的任务在裁判期可直接设 "
+            "`use_raw_history=True, use_known_future=True`（宿主自动按当前起点注入对应未来协变量并保持预热缓存）；"
+            "在工作区脚本或自定义输入（`use_raw_history=False`）时，"
+            "将当前起点 `future` DataFrame（形状 `(max_h, C_fut)`）"
+            "传给 `future_covariates=future`（必要时辅以 `future_to_past_col_map`）。"
             "**【重要·摊销预热契约】** 第 1 步会在 GPU 上一次性批量预热整个阶段（耗时约 10–200 秒，"
             "宿主已独立延长看门狗且该耗时不计入 `forecast_seconds`），第 2..N 步全部命中内存缓存（`<1ms`）；"
             "**严禁编写包含第 1 步在内的平均或单步耗时熔断开关**（如 `total / calls > 2.5` 或 `avg_seconds > 2.5`，"
@@ -471,9 +480,15 @@ def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: 
     if task.known_future_roles:
         kf_roles = "、".join(f"`{role}`" for role in task.known_future_roles)
         known_now = (
-            f"已知未来协变量（角色 {kf_roles}）在 `fit(history, future=...)`、"
-            "`forecast(history, future=...)` / `forecast_step(ts, row, future=...)` 中按时距提供"
-            "（可见期文件 `data/future_known.npz`，超出阶段边界的条目严格掩蔽为 NaN）；其余输入列只用到起点为止。"
+            f"已知未来协变量（角色 {kf_roles}）在 `fit(history, future=None)`、"
+            "`forecast(history, future=None)` / `forecast_step(ts, row, future=None)` 中按时距提供"
+            "（可见期文件 `data/future_known.npz`，超出阶段边界的条目严格掩蔽为 NaN；"
+            "**注意 `fit` 与 `forecast` 的 `future` 形状不同**：`fit(history, future)` 传入 "
+            "`dict[str, np.ndarray]`，每列为 `(len(history), max_h)` 二维数组，列索引 `h-1` 对应 `t+h`；"
+            "`forecast(history, future)` / `forecast_step(ts, row, future)` 传入当前起点的 "
+            "`pandas.DataFrame`，形状为 `(max_h, C_fut)`，"
+            "行 `iloc[h-1]` 对应 `t+h`，列为 `spec['known_future_columns']`）；"
+            "其余输入列只用到起点为止。"
         )
     elif "action" in task.exogenous_roles:
         known_now = "`action` 角色的列（控制设定值等）在起点已知；其余输入列也只用到起点为止。"
@@ -532,7 +547,7 @@ def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: 
 
 {submit_line}
 {rule_line}- **规则优先级**：若 `AGENTS.md`（可能继承自早期 Harness 版本）中关于评分选择规则、门槛、是否先空跑 `evaluate_local` 或未提交保底的说明与本文件（`TASK.md`）或工具返回不一致，**一律以 `TASK.md` 和工具返回为准**。
-- 运行环境：Python 3.12，已装 numpy、pandas、scipy、scikit-learn、statsmodels；不能安装其他包，不能联网。
+- 运行环境：Python 3.12，已装 numpy、pandas、scipy、scikit-learn、statsmodels、lightgbm、xgboost；不能安装其他包，不能联网。
 {limit_line}
 - `submission/` 最多 20 MB、300 个文件，不能有符号链接。
 

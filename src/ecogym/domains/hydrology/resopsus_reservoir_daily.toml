@@ -1,0 +1,171 @@
+# ResOpsUS + Caravan/CARS Daily Reservoir Operations & Catchment Runoff Control World Model.
+#
+# Combines historical daily reservoir storage, inflow, outflow (human release decision),
+# elevation, and evaporation from ResOpsUS (Steyaert et al., 2022, Scientific Data) with
+# catchment meteorological forcing from Caravan/CARS (Kratzert et al., 2023) and 7-day
+# 3D NWP weather forecast vintages.
+#
+# CRITICAL SCIENTIFIC RULE:
+#   - `inflow_m3s` has role = "state" (target) and MUST NEVER appear in known_future.
+#   - `outflow_m3s` has role = "action" (real human reservoir release decision).
+#   - 3D `nwp_*` columns have role = "weather_forecast" (`max_horizon = 7`).
+id = "resopsus_reservoir_daily"
+title = "ResOpsUS + Caravan/CARS Daily Reservoir Operations & Runoff Control World Model"
+source = "https://doi.org/10.5281/zenodo.5893641 ; https://doi.org/10.5281/zenodo.6578598"
+path = "hydrology/resopsus_reservoir_daily"
+loader = "resopsus_reservoir_tables"
+step = "1d"
+episodes = "*/reservoir.csv"
+external_episodes = []
+
+# ---- reservoir physical states (historical-only; inflow & storage are dual targets) ----
+[[columns]]
+name = "inflow_m3s"
+role = "state"
+unit = "m3_s"
+label = "入库流量"
+aliases = ["inflow", "inflow_m3s", "q_in", "inflow_cms"]
+required = true
+valid = [0.0, 100000.0]
+
+[[columns]]
+name = "storage_mcm"
+role = "state"
+unit = "mcm"
+label = "水库蓄水量 (百万立方米)"
+aliases = ["storage", "storage_mcm", "vol_mcm"]
+required = true
+valid = [0.0, 100000.0]
+
+[[columns]]
+name = "elevation_m"
+role = "state"
+unit = "m"
+label = "库水位"
+aliases = ["elevation", "elevation_m", "wl_m"]
+valid = [-100.0, 5000.0]
+
+[[columns]]
+name = "evaporation_mcm"
+role = "state"
+unit = "mcm_day"
+label = "日水面蒸发量"
+aliases = ["evaporation", "evaporation_mcm", "evap_mcm", "evap"]
+valid = [0.0, 500.0]
+
+# ---- atomic human reservoir release decision (known_future control input) --------------
+[[columns]]
+name = "outflow_m3s"
+role = "action"
+unit = "m3_s"
+label = "下泄流量控制决策"
+aliases = ["outflow", "outflow_m3s", "release", "release_m3s", "q_out"]
+required = true
+valid = [0.0, 100000.0]
+
+# ---- historical catchment meteorology from Caravan/CARS (historical-only) --------------
+[[columns]]
+name = "precipitation_mm"
+role = "weather"
+unit = "mm_day"
+label = "流域日降水量"
+aliases = ["precipitation_mm", "total_precipitation_sum", "precip_mm", "prcp", "precip"]
+valid = [0.0, 1000.0]
+
+[[columns]]
+name = "air_temperature_c"
+role = "weather"
+unit = "degC"
+label = "流域日均气温"
+aliases = ["air_temperature_c", "temperature_2m_mean", "tmean_c", "temp_c", "t2m"]
+valid = [-60.0, 60.0]
+
+[[columns]]
+name = "pet_mm"
+role = "weather"
+unit = "mm_day"
+label = "流域潜在蒸散发"
+aliases = ["pet_mm", "potential_evaporation_sum", "pet", "et0_mm"]
+valid = [0.0, 50.0]
+
+[[columns]]
+name = "snow_water_eq_mm"
+role = "weather"
+unit = "mm"
+label = "流域雪水当量"
+aliases = ["snow_water_eq_mm", "snow_depth_water_equivalent_mean", "swe_mm", "swe"]
+valid = [0.0, 5000.0]
+
+[[columns]]
+name = "soil_moisture_frac"
+role = "weather"
+unit = "m3_m3"
+label = "表层土壤含水量"
+aliases = ["soil_moisture_frac", "volumetric_soil_water_layer_1_mean", "sm_layer1", "soil_moisture"]
+valid = [0.0, 1.0]
+
+# ---- deterministic annual calendar harmonics (historical-only) -------------------------
+[[columns]]
+name = "doy_sin"
+role = "calendar"
+unit = "unitless"
+label = "年日序正弦"
+valid = [-1.0, 1.0]
+
+[[columns]]
+name = "doy_cos"
+role = "calendar"
+unit = "unitless"
+label = "年日序余弦"
+valid = [-1.0, 1.0]
+
+# ---- 3D NWP weather forecast vintages (known_future, daily 7-day lead) -----------------
+[[columns]]
+name = "nwp_precipitation_mm"
+role = "weather_forecast"
+unit = "mm_day"
+label = "NWP 降水预报"
+valid = [0.0, 1000.0]
+max_horizon = 7
+
+[[columns]]
+name = "nwp_air_temperature_c"
+role = "weather_forecast"
+unit = "degC"
+label = "NWP 气温预报"
+valid = [-60.0, 60.0]
+max_horizon = 7
+
+[[columns]]
+name = "nwp_pet_mm"
+role = "weather_forecast"
+unit = "mm_day"
+label = "NWP 潜在蒸散发预报"
+valid = [0.0, 50.0]
+max_horizon = 7
+
+# ---- evaluation-only audit stratification marker (NEVER a model input) -----------------
+[[columns]]
+name = "high_release_flag"
+role = "audit"
+unit = "flag"
+label = "泄洪/高入流事件标志"
+valid = [0.0, 1.0]
+
+# ---- source tables ---------------------------------------------------------------------
+[[tables]]
+file = "reservoir.csv"
+time = ["date", "time", "timestamp"]
+interval_minutes = 1440
+columns = [
+    "inflow_m3s", "storage_mcm", "outflow_m3s", "elevation_m", "evaporation_mcm",
+    "precipitation_mm", "air_temperature_c", "pet_mm", "snow_water_eq_mm", "soil_moisture_frac",
+]
+
+[[tables]]
+file = "forcing.csv"
+time = ["date", "time", "timestamp"]
+interval_minutes = 1440
+columns = [
+    "precipitation_mm", "air_temperature_c", "pet_mm", "snow_water_eq_mm", "soil_moisture_frac",
+]

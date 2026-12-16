@@ -76,10 +76,16 @@ from ..episodes.judge import (
     DEFAULT_TSFM_WARMUP_SECONDS,
     PRE_LOCAL_STAGE,
     Limits,
+    ProbeScenario,
+    Stream,
     calibration_fit_prefix_data,
     calibration_pre_stage,
     judge_program,
+    predictor_spec,
     reference_scores,
+    run_predictor,
+    run_predictor_scenarios,
+    stage_stream,
 )
 from ..episodes.mcp import Tool, ToolError
 from ..episodes.models import (
@@ -100,6 +106,7 @@ from ..episodes.models import (
 from ..episodes.runner import Events
 from ..episodes.sandbox import (
     Runtime,
+    SandboxUnavailable,
     check_workers,
     confine_custom_trainer,
     custom_trainer_env,
@@ -124,7 +131,13 @@ from ..episodes.tools import (
 )
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
 from ..evaluation.harness import Bench, Evaluation
-from ..evaluation.suite import adjusted_confidence, report_horizon_scores, signed_rank_critical
+from ..evaluation.suite import (
+    adjusted_confidence,
+    report_horizon_scores,
+    signed_rank_critical,
+    summarize_diagnostics,
+    summarize_probes,
+)
 from ..harness import (
     MAX_BYTES,
     MAX_FILES,
@@ -144,8 +157,9 @@ from ..kernel import clock
 from ..kernel.canonical import finite_float, jsonable
 from ..kernel.fs import CopyError, copy_regular_tree
 from ..kernel.ledger import Ledger
+from ..protocol.partitions import SEALED_STAGES
 from ..task.spec import TaskSpec, base_id
-from ..task.suite import SuiteSpec
+from ..task.suite import SuiteGates, SuiteSpec
 from .atlas import build_data_atlas, sanitize_discovery_text
 from .discovery import (
     discover_methods,
@@ -1237,6 +1251,600 @@ def _transplant_template(
     return upgraded_backtest
 
 
+_ROLE_BUCKETS: tuple[str, ...] = ("action", "environment", "state", "other")
+
+
+def _canonical_role_bucket(role: Any) -> str:
+    """Map an arbitrary column role string into a canonical domain-agnostic bucket."""
+
+    r = str(role or "").strip().lower()
+    if any(tok in r for tok in ("action", "actuator", "control", "setpoint")):
+        return "action"
+    if any(tok in r for tok in ("env", "weather", "forcing", "climate", "meteo")):
+        return "environment"
+    if any(tok in r for tok in ("state", "community", "population", "crop", "root", "bio", "stock")):
+        return "state"
+    return "other"
+
+
+def _task_column_roles(spec: Mapping[str, Any]) -> dict[str, str]:
+    roles: dict[str, str] = {}
+    for entry in spec.get("columns") or ():
+        if isinstance(entry, Mapping) and entry.get("name"):
+            roles[str(entry["name"])] = str(entry.get("role") or "")
+    return roles
+
+
+def _task_future_roles(spec: Mapping[str, Any]) -> dict[str, str]:
+    roles = _task_column_roles(spec)
+    for entry in spec.get("known_future_specs") or ():
+        if isinstance(entry, Mapping) and entry.get("name"):
+            roles[str(entry["name"])] = str(entry.get("role") or "")
+    return roles
+
+
+def _fit_task_exog_stats(
+    cols: Sequence[str],
+    vals: np.ndarray,
+    target_set: set[str] | frozenset[str],
+    col_roles: Mapping[str, str],
+) -> tuple[dict[str, list[tuple[int, float, float]]], dict[str, tuple[int, float, float]]]:
+    """Per-task causal fit statistics for exogenous columns grouped by canonical role bucket."""
+
+    buckets: dict[str, list[tuple[int, float, float]]] = {b: [] for b in _ROLE_BUCKETS}
+    col_stats: dict[str, tuple[int, float, float]] = {}
+    if vals.ndim != 2 or vals.shape[0] == 0:
+        return buckets, col_stats
+    for ci, col in enumerate(cols):
+        if col in target_set or ci >= vals.shape[1]:
+            continue
+        arr = vals[:, ci]
+        fin = arr[np.isfinite(arr)]
+        if fin.size == 0:
+            continue
+        med_v = float(np.median(fin))
+        std_v = float(np.std(fin))
+        if not math.isfinite(std_v) or std_v <= 1e-8:
+            continue
+        bucket = _canonical_role_bucket(col_roles.get(col, ""))
+        buckets[bucket].append((ci, med_v, std_v))
+        col_stats[col] = (ci, med_v, std_v)
+    return buckets, col_stats
+
+
+def _role_exog_vector(
+    vals: np.ndarray,
+    idx: int,
+    buckets: Mapping[str, Sequence[tuple[int, float, float]]],
+) -> np.ndarray:
+    """Fixed-width (16,) domain-agnostic exogenous role summary at ``idx``: [mean(z), std(z), mean(dz), max|dz|] x 4."""
+
+    prev = max(0, idx - 1)
+    out = np.zeros(len(_ROLE_BUCKETS) * 4, dtype=np.float64)
+    for bi, b in enumerate(_ROLE_BUCKETS):
+        entries = buckets.get(b) or ()
+        if not entries:
+            continue
+        zs: list[float] = []
+        dzs: list[float] = []
+        for ci, med_v, std_v in entries:
+            c0 = float(vals[idx, ci])
+            if not math.isfinite(c0):
+                continue
+            z = max(-10.0, min(10.0, (c0 - med_v) / std_v))
+            zs.append(z)
+            c1 = float(vals[prev, ci])
+            dz = max(-10.0, min(10.0, (c0 - c1) / std_v)) if math.isfinite(c1) else 0.0
+            dzs.append(dz)
+        if zs:
+            base = bi * 4
+            out[base] = float(np.mean(zs))
+            out[base + 1] = float(np.std(zs)) if len(zs) >= 2 else 0.0
+            out[base + 2] = float(np.mean(dzs)) if dzs else 0.0
+            out[base + 3] = float(max(abs(v) for v in dzs)) if dzs else 0.0
+    return out
+
+
+def _role_exog_series(
+    vals: np.ndarray,
+    buckets: Mapping[str, Sequence[tuple[int, float, float]]],
+) -> np.ndarray:
+    """Fixed-width ``(T, 4)`` standardized exogenous role-mean time series for sequence models."""
+
+    t_len = vals.shape[0]
+    out = np.zeros((t_len, len(_ROLE_BUCKETS)), dtype=np.float64)
+    for bi, b in enumerate(_ROLE_BUCKETS):
+        entries = buckets.get(b) or ()
+        if not entries:
+            continue
+        acc = np.zeros(t_len, dtype=np.float64)
+        cnt = np.zeros(t_len, dtype=np.float64)
+        for ci, med_v, std_v in entries:
+            col = vals[:, ci]
+            fin = np.isfinite(col)
+            if np.any(fin):
+                z = np.clip((np.where(fin, col, med_v) - med_v) / std_v, -10.0, 10.0)
+                acc += np.where(fin, z, 0.0)
+                cnt += fin.astype(np.float64)
+        ok = cnt > 0
+        out[ok, bi] = acc[ok] / cnt[ok]
+    return out
+
+
+def _fit_task_future_stats(
+    fcols: Sequence[str],
+    fit_future: np.ndarray | None,
+    future_roles: Mapping[str, str],
+    pairings: Mapping[str, str],
+    past_col_stats: Mapping[str, tuple[int, float, float]],
+) -> dict[str, list[tuple[int, int | None, float, float]]]:
+    """Per-task causal fit statistics for known-future columns grouped by canonical role bucket."""
+
+    buckets: dict[str, list[tuple[int, int | None, float, float]]] = {b: [] for b in _ROLE_BUCKETS}
+    if not fcols or fit_future is None:
+        return buckets
+    arr = np.asarray(fit_future, dtype=np.float64)
+    if arr.ndim != 3 or arr.shape[2] == 0:
+        return buckets
+    for fci, fcol in enumerate(fcols):
+        if fci >= arr.shape[2]:
+            continue
+        bucket = _canonical_role_bucket(future_roles.get(fcol, ""))
+        past_name = pairings.get(fcol, fcol)
+        p_stat = past_col_stats.get(past_name)
+        if p_stat is not None:
+            past_ci, med_v, std_v = p_stat
+            buckets[bucket].append((fci, past_ci, med_v, std_v))
+            continue
+        sl = arr[:, :, fci]
+        fin = sl[np.isfinite(sl)]
+        if fin.size == 0:
+            continue
+        med_v = float(np.median(fin))
+        std_v = float(np.std(fin))
+        if not math.isfinite(std_v) or std_v <= 1e-8:
+            continue
+        buckets[bucket].append((fci, None, med_v, std_v))
+    return buckets
+
+
+def _role_future_vector(
+    vals: np.ndarray,
+    idx: int,
+    horizon: int,
+    fit_future: np.ndarray | None,
+    future_buckets: Mapping[str, Sequence[tuple[int, int | None, float, float]]],
+) -> np.ndarray:
+    """Fixed-width (12,) aligned known-future summary: [mean(fz), mean(fdz), mean(path_dz)] x 4 buckets."""
+
+    out = np.zeros(len(_ROLE_BUCKETS) * 3, dtype=np.float64)
+    if (
+        fit_future is None
+        or fit_future.ndim != 3
+        or idx < 0
+        or idx >= fit_future.shape[0]
+        or horizon < 1
+        or horizon > fit_future.shape[1]
+    ):
+        return out
+    for bi, b in enumerate(_ROLE_BUCKETS):
+        entries = future_buckets.get(b) or ()
+        if not entries:
+            continue
+        fzs: list[float] = []
+        fdzs: list[float] = []
+        pdzs: list[float] = []
+        for fci, past_ci, med_v, std_v in entries:
+            if fci >= fit_future.shape[2]:
+                continue
+            fv = float(fit_future[idx, horizon - 1, fci])
+            if not math.isfinite(fv):
+                continue
+            fz = max(-10.0, min(10.0, (fv - med_v) / std_v))
+            pv: float | None = None
+            if past_ci is not None and past_ci < vals.shape[1]:
+                raw_pv = float(vals[idx, past_ci])
+                if math.isfinite(raw_pv):
+                    pv = raw_pv
+            if pv is not None:
+                fdz = max(-10.0, min(10.0, (fv - pv) / std_v))
+            elif horizon > 1 and math.isfinite(float(fit_future[idx, 0, fci])):
+                fdz = max(-10.0, min(10.0, (fv - float(fit_future[idx, 0, fci])) / std_v))
+            else:
+                fdz = fz
+            path_sl = fit_future[idx, :horizon, fci]
+            fin_p = path_sl[np.isfinite(path_sl)]
+            p_mean = float(np.mean(fin_p)) if fin_p.size else fv
+            ref = pv if pv is not None else med_v
+            pdz = max(-10.0, min(10.0, (p_mean - ref) / std_v))
+            fzs.append(fz)
+            fdzs.append(fdz)
+            pdzs.append(pdz)
+        if fzs:
+            base = bi * 3
+            out[base] = float(np.mean(fzs))
+            out[base + 1] = float(np.mean(fdzs))
+            out[base + 2] = float(np.mean(pdzs))
+    return out
+
+
+def _role_future_series(
+    vals: np.ndarray,
+    fit_future: np.ndarray | None,
+    future_buckets: Mapping[str, Sequence[tuple[int, int | None, float, float]]],
+) -> np.ndarray:
+    """Fixed-width ``(T, 12)`` multi-horizon known-future delta series: [h1_dz, path_mean_dz, far_dz] x 4 buckets."""
+
+    t_len = vals.shape[0]
+    out = np.zeros((t_len, len(_ROLE_BUCKETS) * 3), dtype=np.float64)
+    if fit_future is None or fit_future.ndim != 3 or fit_future.shape[0] != t_len or fit_future.shape[1] < 1:
+        return out
+    row_idx = np.arange(t_len, dtype=np.int64)
+    for bi, b in enumerate(_ROLE_BUCKETS):
+        entries = future_buckets.get(b) or ()
+        if not entries:
+            continue
+        acc_near = np.zeros(t_len, dtype=np.float64)
+        cnt_near = np.zeros(t_len, dtype=np.float64)
+        acc_mean = np.zeros(t_len, dtype=np.float64)
+        cnt_mean = np.zeros(t_len, dtype=np.float64)
+        acc_far = np.zeros(t_len, dtype=np.float64)
+        cnt_far = np.zeros(t_len, dtype=np.float64)
+        for fci, past_ci, med_v, std_v in entries:
+            if fci >= fit_future.shape[2]:
+                continue
+            fa = fit_future[:, :, fci]
+            ok_all = np.isfinite(fa)
+            cnt_all = ok_all.sum(axis=1)
+            has_any = cnt_all > 0
+            if not np.any(has_any):
+                continue
+            if past_ci is not None and past_ci < vals.shape[1]:
+                pv = vals[:, past_ci]
+                ref = np.where(np.isfinite(pv), pv, med_v)
+            else:
+                ref = np.full(t_len, med_v, dtype=np.float64)
+
+            f_near = fa[:, 0]
+            ok_near = np.isfinite(f_near)
+            if np.any(ok_near):
+                dz_n = np.clip((np.where(ok_near, f_near, ref) - ref) / std_v, -10.0, 10.0)
+                acc_near += np.where(ok_near, dz_n, 0.0)
+                cnt_near += ok_near.astype(np.float64)
+
+            f_mean = np.where(has_any, np.where(ok_all, fa, 0.0).sum(axis=1) / np.maximum(cnt_all, 1), ref)
+            dz_m = np.clip((f_mean - ref) / std_v, -10.0, 10.0)
+            acc_mean += np.where(has_any, dz_m, 0.0)
+            cnt_mean += has_any.astype(np.float64)
+
+            rev_idx = fa.shape[1] - 1 - np.argmax(ok_all[:, ::-1], axis=1)
+            f_far = np.where(has_any, fa[row_idx, rev_idx], ref)
+            dz_f = np.clip((f_far - ref) / std_v, -10.0, 10.0)
+            acc_far += np.where(has_any, dz_f, 0.0)
+            cnt_far += has_any.astype(np.float64)
+
+        base = bi * 3
+        good_n = cnt_near > 0
+        if np.any(good_n):
+            out[good_n, base] = acc_near[good_n] / cnt_near[good_n]
+        good_m = cnt_mean > 0
+        if np.any(good_m):
+            out[good_m, base + 1] = acc_mean[good_m] / cnt_mean[good_m]
+        good_f = cnt_far > 0
+        if np.any(good_f):
+            out[good_f, base + 2] = acc_far[good_f] / cnt_far[good_f]
+    return out
+
+
+def evaluate_program_diagnostics(bench: Bench, evaluation: Evaluation | None) -> dict[str, Any] | None:
+    """Run declared task diagnostics on ``evaluation`` (zero overhead when ``task.diagnostics`` is empty)."""
+
+    declared = getattr(bench.task, "diagnostics", None)
+    if not declared:
+        return None
+    if evaluation is None:
+        return {
+            "count": len(declared),
+            "passed": False,
+            "violation_rate": None,
+            "diagnostic_status": "missing",
+            "error": "diagnostic_missing_evaluation",
+        }
+    try:
+        dsum = summarize_diagnostics(bench.evaluate_diagnostics(evaluation))
+    except Exception as exc:
+        return {
+            "count": len(declared),
+            "passed": False,
+            "violation_rate": None,
+            "diagnostic_status": "error",
+            "error": f"diagnostic_error_{type(exc).__name__}",
+        }
+    if dsum is None:
+        return {
+            "count": len(declared),
+            "passed": False,
+            "violation_rate": None,
+            "diagnostic_status": "missing",
+            "error": "diagnostic_empty_summary",
+        }
+    return {**dsum, "diagnostic_status": "ok"}
+
+
+_REAL_RUN_PREDICTOR = run_predictor
+
+
+def probe_failure_summary(bench: Bench, reason: str) -> dict[str, Any]:
+    """Fail-closed probe summary when sandboxed counterfactual probe execution crashes or errors."""
+
+    total = max(1, len(getattr(bench.task, "probes", ()) or ()))
+    return {
+        "total": total,
+        "evaluated": total,
+        "passed_count": 0,
+        "failed_count": total,
+        "skipped_count": 0,
+        "probe_passed": False,
+        "probe_pass_rate": 0.0,
+        "probe_status": "error",
+        "failed_probes": [reason],
+    }
+
+
+def run_program_counterfactual_probes(
+    bench: Bench,
+    program_dir: Path,
+    stage: str,
+    runtime: Runtime,
+    *,
+    limits: Limits | None = None,
+    base_evaluation: Evaluation | None = None,
+    sample_size: int = 32,
+    cancel: threading.Event | None = None,
+    model_context: Any | None = None,
+) -> dict[str, Any] | None:
+    """Run declared task counterfactual probes on a sandboxed ``predictor.py`` directory (never touches sealed)."""
+
+    if not getattr(bench.task, "probes", None):
+        return None
+    if stage in SEALED_STAGES:
+        raise PermissionError(f"counterfactual probes cannot access sealed stage {stage}")
+    if not (program_dir / "predictor.py").is_file():
+        return probe_failure_summary(bench, "probe_missing_predictor")
+    eff_limits = limits or Limits()
+    base_stream, _stage_data = stage_stream(bench, stage)
+    spec = predictor_spec(bench)
+    max_h = bench.task.max_horizon
+    targets = bench.task.target_names
+    horizons = bench.task.horizons
+    run_failures: list[str] = []
+
+    base_predicted_by_pos: dict[int, np.ndarray] | None = None
+    if base_evaluation is not None and base_evaluation.stage.name == stage and base_evaluation.stage.size > 0:
+        bpos = np.searchsorted(base_stream.time, base_evaluation.stage.time)
+        if (
+            bpos.size == base_evaluation.stage.size
+            and int(bpos.max()) < base_stream.time.size
+            and np.array_equal(base_stream.time[bpos], base_evaluation.stage.time)
+        ):
+            src_arr = (
+                base_evaluation.raw_predicted
+                if base_evaluation.raw_predicted is not None
+                else base_evaluation.predicted
+            )
+            cell_lookup = {cell.key: ci for ci, cell in enumerate(base_evaluation.stage.cells)}
+            base_predicted_by_pos = {}
+            for eval_i, stream_p in enumerate(bpos):
+                mat = np.full((len(targets), len(horizons)), np.nan, dtype=np.float64)
+                for ti, tgt in enumerate(targets):
+                    for hi, h in enumerate(horizons):
+                        ci = cell_lookup.get(f"{tgt}@{h}")
+                        if ci is not None:
+                            mat[ti, hi] = float(src_arr[ci, eval_i])
+                base_predicted_by_pos[int(stream_p)] = mat
+
+    class _SandboxedProbeRunner:
+        def _reuse_base(self, safe_origins: Any) -> dict[str, np.ndarray] | None:
+            n_orig = safe_origins.size
+            if (
+                getattr(safe_origins, "_future_override", None) is not None
+                or base_evaluation is None
+                or base_evaluation.stage.name != stage
+            ):
+                return None
+            pos = np.searchsorted(base_evaluation.stage.time, safe_origins.time)
+            if (
+                pos.size == n_orig
+                and int(pos.max()) < base_evaluation.stage.size
+                and np.array_equal(base_evaluation.stage.time[pos], safe_origins.time)
+            ):
+                src = (
+                    base_evaluation.raw_predicted
+                    if base_evaluation.raw_predicted is not None
+                    else base_evaluation.predicted
+                )
+                return {
+                    cell.key: np.asarray(src[ci, pos], dtype=np.float64).copy()
+                    for ci, cell in enumerate(base_evaluation.stage.cells)
+                }
+            return None
+
+        def _build_scenario(self, safe_origins: Any) -> ProbeScenario:
+            n_orig = safe_origins.size
+            ask = np.searchsorted(base_stream.time, safe_origins.time)
+            if ask.size != n_orig or int(ask.max()) >= base_stream.time.size or not np.array_equal(
+                base_stream.time[ask], safe_origins.time
+            ):
+                raise ValueError(f"{stage}: sampled probe origins do not align with stage stream")
+            pert_future: np.ndarray | None = None
+            if base_stream.stage_future is not None and base_stream.future_columns:
+                pert_future = base_stream.stage_future.copy()
+                for ci, fcol in enumerate(base_stream.future_columns):
+                    for h in range(1, max_h + 1):
+                        pert_future[ask, h - 1, ci] = safe_origins.future_known(fcol, h)
+            return ProbeScenario(ask=ask, stage_future=pert_future)
+
+        def _run_to_dict(self, run: Any) -> dict[str, np.ndarray]:
+            if run.status != "ok":
+                run_failures.append(f"probe_run_{run.status}")
+            out: dict[str, np.ndarray] = {}
+            for ti, tgt in enumerate(targets):
+                for hi, h in enumerate(horizons):
+                    out[f"{tgt}@{h}"] = np.asarray(run.predicted[ti, hi], dtype=np.float64).copy()
+            return out
+
+        def predict_many(self, origins_list: Sequence[Any], ctx: Any) -> list[dict[str, np.ndarray]]:
+            results: list[dict[str, np.ndarray] | None] = [None] * len(origins_list)
+            pending: list[tuple[int, ProbeScenario]] = []
+            for idx, safe_origins in enumerate(origins_list):
+                if safe_origins.size == 0:
+                    results[idx] = {cell.key: np.empty(0, dtype=np.float64) for cell in ctx.task.cells}
+                    continue
+                reused = self._reuse_base(safe_origins)
+                if reused is not None:
+                    results[idx] = reused
+                    continue
+                pending.append((idx, self._build_scenario(safe_origins)))
+
+            if pending:
+                if run_predictor is _REAL_RUN_PREDICTOR:
+                    runs = run_predictor_scenarios(
+                        program_dir,
+                        base_stream,
+                        [sc for _, sc in pending],
+                        spec,
+                        runtime,
+                        limits=eff_limits,
+                        step=bench.frame.step,
+                        cancel=cancel,
+                        model_context=model_context,
+                        base_predicted=base_predicted_by_pos,
+                    )
+                else:
+                    runs = []
+                    for _, sc in pending:
+                        end_pos = int(sc.ask.max()) + 1
+                        pert_stream = Stream(
+                            stage=base_stream.stage,
+                            columns=base_stream.columns,
+                            fit_time=base_stream.fit_time,
+                            fit_values=base_stream.fit_values,
+                            time=base_stream.time[:end_pos],
+                            values=base_stream.values[:end_pos],
+                            ask=sc.ask,
+                            future_columns=base_stream.future_columns,
+                            fit_future=base_stream.fit_future,
+                            stage_future=(sc.stage_future[:end_pos] if sc.stage_future is not None else None),
+                        )
+                        runs.append(
+                            run_predictor(
+                                program_dir,
+                                pert_stream,
+                                spec,
+                                runtime,
+                                limits=eff_limits,
+                                step=bench.frame.step,
+                                cancel=cancel,
+                                model_context=model_context,
+                            )
+                        )
+                for (orig_idx, _sc), run in zip(pending, runs, strict=True):
+                    results[orig_idx] = self._run_to_dict(run)
+
+            return [item for item in results if item is not None]
+
+        def __call__(self, safe_origins: Any, ctx: Any) -> dict[str, np.ndarray]:
+            return self.predict_many([safe_origins], ctx)[0]
+
+    raw_report = bench.run_counterfactual_probe(
+        _SandboxedProbeRunner(),
+        stage,
+        equal_history=True,
+        sample_size=sample_size,
+    )
+    summary = summarize_probes(raw_report)
+    if run_failures:
+        fail_tags = sorted(set(run_failures))
+        if summary is None:
+            total = len(bench.task.probes)
+            return {
+                "total": total,
+                "evaluated": total,
+                "passed_count": 0,
+                "failed_count": total,
+                "skipped_count": 0,
+                "probe_passed": False,
+                "probe_pass_rate": 0.0,
+                "probe_status": "error",
+                "failed_probes": fail_tags,
+            }
+        existing_failed = [str(x) for x in (summary.get("failed_probes") or ()) if str(x)]
+        merged_failed = sorted(set(existing_failed) | set(fail_tags))
+        total = int(summary.get("total") or len(bench.task.probes))
+        passed_cnt = int(summary.get("passed_count") or 0)
+        failed_cnt = max(1, int(summary.get("failed_count") or 0), total - passed_cnt)
+        return {
+            **summary,
+            "evaluated": max(int(summary.get("evaluated") or 0), passed_cnt + failed_cnt),
+            "failed_count": failed_cnt,
+            "probe_passed": False,
+            "probe_pass_rate": 0.0 if passed_cnt == 0 else round(float(passed_cnt) / float(passed_cnt + failed_cnt), 4),
+            "probe_status": "error",
+            "failed_probes": merged_failed,
+        }
+    if summary is None:
+        return probe_failure_summary(bench, "probe_empty_summary")
+    return summary
+
+
+def _aggregate_probe_summaries(by_task: Mapping[str, Mapping[str, Any]]) -> dict[str, Any] | None:
+    if not by_task:
+        return None
+    evaluated_tasks = 0
+    failed_tasks: dict[str, list[str]] = {}
+    rates: list[float] = []
+    for tid, psum in sorted(by_task.items()):
+        pp = psum.get("probe_passed")
+        if pp is None:
+            continue
+        evaluated_tasks += 1
+        pr = psum.get("probe_pass_rate")
+        if isinstance(pr, (int, float)) and not isinstance(pr, bool) and math.isfinite(float(pr)):
+            rates.append(float(pr))
+        if pp is False:
+            failed_tasks[tid] = list(psum.get("failed_probes") or ())
+    return {
+        "tasks": len(by_task),
+        "evaluated_tasks": evaluated_tasks,
+        "passed": None if evaluated_tasks == 0 else (len(failed_tasks) == 0),
+        "pass_rate": round(float(sum(rates) / len(rates)), 4) if rates else None,
+        "failed_tasks": failed_tasks,
+    }
+
+
+def _aggregate_diagnostic_summaries(by_task: Mapping[str, Mapping[str, Any]]) -> dict[str, Any] | None:
+    if not by_task:
+        return None
+    rates: list[float] = []
+    per_task_rate: dict[str, float] = {}
+    all_passed = True
+    for tid, dsum in sorted(by_task.items()):
+        if dsum.get("passed") is False:
+            all_passed = False
+        vr = dsum.get("violation_rate")
+        if isinstance(vr, (int, float)) and not isinstance(vr, bool) and math.isfinite(float(vr)):
+            fv = float(vr)
+            rates.append(fv)
+            if fv > 0.0:
+                per_task_rate[tid] = round(fv, 6)
+    return {
+        "tasks": len(by_task),
+        "passed": all_passed,
+        "max_violation_rate": round(max(rates), 6) if rates else None,
+        **({"nonzero_tasks": per_task_rate} if per_task_rate else {}),
+    }
+
+
 class EvolverTools:
     def __init__(self, *, root: Path, incumbent: Harness, names: Sequence[str], tag: str, smoke: Bench,
                  runtime: Runtime, limits: Limits, forbidden: Sequence[str], deadline: float,
@@ -1256,6 +1864,7 @@ class EvolverTools:
                  relay_stage: int | None = None,
                  fast_track_active: bool = False,
                  model_context: Any | None = None,
+                 suite_gates: SuiteGates | None = None,
                  ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
@@ -1271,6 +1880,7 @@ class EvolverTools:
         self.playbook_dead_ends = tuple(playbook_dead_ends)
         self.relay_stage = relay_stage
         self.fast_track_active = bool(fast_track_active)
+        self.suite_gates = suite_gates
         self.workers = check_workers(workers)
         self.cancel = cancel
         self.pinned = pinned
@@ -2700,9 +3310,50 @@ class EvolverTools:
                         )
                 reference = self.incumbent_smoke()
                 smoke["incumbent_score"] = reference[self.smoke.task.id].get("score")
-                smoke["tasks"] = {task: {"status": item["status"], "score": item["score"],
-                                         "coverage": item["coverage"], "incumbent_score": reference[task].get("score")}
-                                  for task, item in reports.items()}
+                smoke["tasks"] = {
+                    task: {
+                        "status": item["status"],
+                        "score": item["score"],
+                        "coverage": item["coverage"],
+                        "incumbent_score": reference[task].get("score"),
+                        **({"probes": item["probes"]} if item.get("probes") else {}),
+                        **({"diagnostics": item["diagnostics"]} if item.get("diagnostics") else {}),
+                    }
+                    for task, item in reports.items()
+                }
+                probe_agg = _aggregate_probe_summaries(
+                    {tid: rep["probes"] for tid, rep in reports.items() if rep.get("probes")}
+                )
+                if probe_agg is not None:
+                    smoke["probes"] = probe_agg
+                    if probe_agg.get("passed") is False:
+                        bad_tasks = ", ".join(
+                            f"{tid}({','.join(names) or 'failed'})"
+                            for tid, names in sorted((probe_agg.get("failed_tasks") or {}).items())
+                        )
+                        gate_note = (
+                            "（本套件启用了 require_probes=true，反事实探针未通过将在外循环采纳门控被拒收）"
+                            if bool(getattr(getattr(self, "suite_gates", None), "require_probes", False))
+                            else ""
+                        )
+                        warnings.append(f"反事实物理单调性探针未通过：{bad_tasks}{gate_note}")
+                diag_agg = _aggregate_diagnostic_summaries(
+                    {tid: rep["diagnostics"] for tid, rep in reports.items() if rep.get("diagnostics")}
+                )
+                if diag_agg is not None:
+                    smoke["diagnostics"] = diag_agg
+                    max_vr = diag_agg.get("max_violation_rate")
+                    cap_vr = getattr(getattr(self, "suite_gates", None), "max_diagnostic_violation_rate", None)
+                    if isinstance(max_vr, (int, float)) and (
+                        (cap_vr is not None and float(max_vr) > float(cap_vr))
+                        or (cap_vr is None and float(max_vr) > 0.0)
+                    ):
+                        cap_note = (
+                            f"（超过套件上限 {cap_vr:.2%}，将在外循环采纳门控被拒收）"
+                            if (cap_vr is not None and float(max_vr) > float(cap_vr))
+                            else ""
+                        )
+                        warnings.append(f"诊断检查发现裁剪前物理/约束违例率最高 {float(max_vr):.2%}{cap_note}")
                 all_benches = self._all_benches()
                 cand_evals = self._get_cached_evals(LOCAL_STAGE, cand_tpl_digest, all_benches)
                 inc_evals = self._get_cached_evals(LOCAL_STAGE, self._incumbent_template_digest(), all_benches)
@@ -2924,11 +3575,17 @@ class EvolverTools:
         cancel_override: Any = None,
         budget_event: threading.Event | None = None,
         total_seconds_cap: float | None = None,
+        run_probes: bool | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Judge ``template`` on ``stage`` across ``benches`` in parallel with content-digest caching."""
 
         if not benches:
             return {}
+        want_probes = (
+            bool(run_probes)
+            if run_probes is not None
+            else bool(getattr(getattr(self, "suite_gates", None), "require_probes", False))
+        )
         key = template_digest(template)
         bench_digs = tuple(b.digest for b in benches)
         mt_dig = self._model_tools_digest()
@@ -2961,8 +3618,6 @@ class EvolverTools:
                             cache[cache_key] = copy.deepcopy(sliced)
             if known is not None and shared_key in evals_store:
                 evals_store[shared_key] = evals_store.pop(shared_key)
-        if known is not None:
-            return copy.deepcopy(known)
         cancel = cancel_override if cancel_override is not None else self._judge_cancel
         if self._model_tools_enabled():
             local_limits = replace(
@@ -2997,6 +3652,50 @@ class EvolverTools:
                 tool_call_seconds=min(cur_tc, capped_total),
                 warmup_call_seconds=min(cur_wu, capped_total),
             )
+        if known is not None:
+            result_known = copy.deepcopy(known)
+            if stage == LOCAL_STAGE and want_probes:
+                missing_probe_benches = [
+                    b for b in benches
+                    if getattr(b.task, "probes", None)
+                    and result_known.get(b.task.id, {}).get("status") == "ok"
+                    and "probes" not in result_known[b.task.id]
+                ]
+                if missing_probe_benches:
+                    cached_ev_map = self._get_cached_evals(stage, key, benches, allow_subset=True) or {}
+
+                    def _fill_probe(bench_i: Bench) -> tuple[str, dict[str, Any] | None]:
+                        try:
+                            psum = run_program_counterfactual_probes(
+                                bench_i,
+                                template,
+                                stage,
+                                self.runtime,
+                                limits=local_limits,
+                                base_evaluation=cached_ev_map.get(bench_i.task.id),
+                                sample_size=32,
+                                cancel=cancel,
+                                model_context=judge_model_ctx if self._model_tools_enabled() else None,
+                            )
+                        except Cancelled:
+                            raise
+                        except SandboxUnavailable:
+                            psum = probe_failure_summary(bench_i, "probe_sandbox_unavailable")
+                        except Exception as exc:
+                            psum = probe_failure_summary(bench_i, f"probe_error_{type(exc).__name__}")
+                        return bench_i.task.id, psum
+
+                    w_cap = self.workers if max_workers is None else max(1, min(self.workers, int(max_workers)))
+                    p_workers = min(len(missing_probe_benches), w_cap)
+                    with ThreadPoolExecutor(max_workers=p_workers, thread_name_prefix="template-probe") as pool:
+                        for tid, psum in pool.map(_fill_probe, missing_probe_benches):
+                            if psum is not None:
+                                result_known[tid] = {**result_known[tid], "probes": psum}
+                    with self._lock:
+                        cache[cache_key] = copy.deepcopy(result_known)
+                        if self._shared_judged is not None:
+                            self._shared_judged[shared_key] = copy.deepcopy(result_known)
+            return result_known
         judge_extra: dict[str, Any] = (
             {"model_context": judge_model_ctx} if self._model_tools_enabled() else {}
         )
@@ -3040,6 +3739,32 @@ class EvolverTools:
                 fd = _forecast_digest(evaluation)
                 if fd is not None:
                     report = {**report, "forecast_digest": fd}
+                bench_i = benches[index]
+                if stage == LOCAL_STAGE:
+                    diag_sum = evaluate_program_diagnostics(bench_i, evaluation)
+                    if diag_sum is not None:
+                        report = {**report, "diagnostics": diag_sum}
+                    if want_probes and getattr(bench_i.task, "probes", None):
+                        try:
+                            probe_sum = run_program_counterfactual_probes(
+                                bench_i,
+                                program,
+                                stage,
+                                self.runtime,
+                                limits=local_limits,
+                                base_evaluation=evaluation,
+                                sample_size=32,
+                                cancel=cancel,
+                                model_context=judge_model_ctx if self._model_tools_enabled() else None,
+                            )
+                        except Cancelled:
+                            raise
+                        except SandboxUnavailable:
+                            probe_sum = probe_failure_summary(bench_i, "probe_sandbox_unavailable")
+                        except Exception as exc:
+                            probe_sum = probe_failure_summary(bench_i, f"probe_error_{type(exc).__name__}")
+                        if probe_sum is not None:
+                            report = {**report, "probes": probe_sum}
             return report, evaluation
 
         worker_cap = self.workers if max_workers is None else max(1, min(self.workers, int(max_workers)))
@@ -3081,6 +3806,7 @@ class EvolverTools:
         cancel_override: Any = None,
         budget_event: threading.Event | None = None,
         total_seconds_cap: float | None = None,
+        run_probes: bool | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Judge reports of a template on local check across ``benches`` (all check tasks by default)."""
 
@@ -3090,6 +3816,7 @@ class EvolverTools:
             cache=self._judged, prefix="program", max_workers=max_workers,
             cancel_override=cancel_override, budget_event=budget_event,
             total_seconds_cap=total_seconds_cap,
+            run_probes=run_probes,
         )
 
     def _judge_template_pre(
@@ -3156,7 +3883,7 @@ class EvolverTools:
     def _smoke_summary(self, template: Path | None, check_dir: Path) -> dict[str, dict[str, Any]]:
         if template is None or not (template / "predictor.py").is_file():
             return {bench.task.id: {"status": "no_template", "score": None} for bench in (self.smoke, *self.others)}
-        return self._smoke_entries(self._judge_template(template, check_dir))
+        return self._smoke_entries(self._judge_template(template, check_dir, run_probes=False))
 
     def incumbent_smoke(self, benches: Sequence[Bench] | None = None) -> dict[str, dict[str, Any]]:
         """The incumbent's own template on the same local checks, by task (judged once per session; concurrent
@@ -3170,7 +3897,9 @@ class EvolverTools:
                 template = self.incumbent.root / "template"
                 if not (template / "predictor.py").is_file():
                     return {b.task.id: {"status": "no_template", "score": None} for b in benches}
-                reports = self._judge_template(template, self.root / "checks" / "incumbent-sub", benches=benches)
+                reports = self._judge_template(
+                    template, self.root / "checks" / "incumbent-sub", benches=benches, run_probes=False
+                )
                 return self._smoke_entries(reports)
             if self._incumbent_smoke is None:
                 self._incumbent_smoke = self._smoke_summary(
@@ -3435,21 +4164,27 @@ class EvolverTools:
                 wave_cap = max(30.0, left - SCREEN_RESERVE) if math.isfinite(left) else None
                 wave = names[index:index + variant_workers]
                 index += len(wave)
+                screen_run_probes = bool(
+                    scope_norm == "full"
+                    and getattr(getattr(self, "suite_gates", None), "require_probes", False)
+                )
                 if len(wave) == 1:
                     began = clock.now()
                     item_res, cand_dig = self._screen_one(
                         wave[0], reference, benches=active_benches, task_groups=task_groups,
                         inc_evals=inc_uq_evals, max_workers=task_workers, total_seconds_cap=wave_cap,
+                        run_probes=screen_run_probes,
                     )
                     wave_out = [(wave[0], item_res, cand_dig, clock.now() - began)]
                 else:
                     def _run_screen_variant(
-                        vname: str, _cap: float | None = wave_cap
+                        vname: str, _cap: float | None = wave_cap, _rp: bool = screen_run_probes
                     ) -> tuple[str, dict[str, Any], str | None, float]:
                         t0 = clock.now()
                         res_i, dig_i = self._screen_one(
                             vname, reference, benches=active_benches, task_groups=task_groups,
                             inc_evals=inc_uq_evals, max_workers=task_workers, total_seconds_cap=_cap,
+                            run_probes=_rp,
                         )
                         return vname, res_i, dig_i, clock.now() - t0
 
@@ -3779,6 +4514,7 @@ class EvolverTools:
         inc_evals: Mapping[str, Any] | None = None,
         max_workers: int | None = None,
         total_seconds_cap: float | None = None,
+        run_probes: bool | None = None,
     ) -> tuple[dict[str, Any], str | None]:
         source = self.work / "variants" / name
         if source.is_symlink() or not source.is_dir():
@@ -3802,6 +4538,7 @@ class EvolverTools:
             reports = self._judge_template(
                 template, folder, benches=active, max_workers=max_workers,
                 total_seconds_cap=total_seconds_cap,
+                run_probes=run_probes,
             )
         finally:
             shutil.rmtree(folder, ignore_errors=True)
@@ -3850,6 +4587,10 @@ class EvolverTools:
             }
             if task_h_delta:
                 entry["horizons"] = task_h_delta
+            if report.get("probes"):
+                entry["probes"] = report["probes"]
+            if report.get("diagnostics"):
+                entry["diagnostics"] = report["diagnostics"]
             tasks[task] = entry
             if not ok:
                 failed.append(f"{task}：状态 {report['status']}，覆盖率 {report['coverage']:.0%}，"
@@ -3886,6 +4627,16 @@ class EvolverTools:
             out["group_split"] = bool(
                 len(g_means) >= 2 and max(g_means.values()) > SCREEN_TIE and min(g_means.values()) < -SCREEN_TIE
             )
+        probe_agg = _aggregate_probe_summaries(
+            {tid: rep["probes"] for tid, rep in reports.items() if rep.get("probes")}
+        )
+        if probe_agg is not None:
+            out["probes"] = probe_agg
+        diag_agg = _aggregate_diagnostic_summaries(
+            {tid: rep["diagnostics"] for tid, rep in reports.items() if rep.get("diagnostics")}
+        )
+        if diag_agg is not None:
+            out["diagnostics"] = diag_agg
         return out
 
     def probe_method(self, source: str, digest: str = "", variant: str = "") -> dict[str, Any]:
@@ -3920,7 +4671,7 @@ class EvolverTools:
                 template_id = template_digest(template)
                 started = clock.now()
                 reference = self.incumbent_smoke()
-                reports = self._judge_template(template, folder)
+                reports = self._judge_template(template, folder, run_probes=False)
                 self._screened += 1
                 self._variant_seconds.append(clock.now() - started)
                 result = {"source": source, "status": "evaluated", "method": method.describe(),
@@ -4278,6 +5029,7 @@ class EvolverTools:
         scale_floor: float = 0.0,
         season_steps: int = 0,
         use_seasonal_anchor: bool = False,
+        include_seasonal_slots: bool = False,
     ) -> tuple[np.ndarray, float, float] | None:
         """Build affine-invariant (shift- and unit-invariant) causal lag features strictly up to ``idx``.
 
@@ -4285,7 +5037,9 @@ class EvolverTools:
         short-trajectory segments never bleed statistics or lags from earlier segments, while
         allowing isolated single-step missing values in continuous series. When ``season_steps > 1``,
         appends causal seasonal anchor/lag features and anchors residual targets on the seasonal
-        reference when ``use_seasonal_anchor=True``.
+        reference when ``use_seasonal_anchor=True``. When ``season_steps <= 1`` and
+        ``include_seasonal_slots=True`` (mixed-season multi-domain suites), keeps persistence
+        anchoring and zero-pads the 4 seasonal feature slots without looking back past 23 steps.
         """
 
         last = float(series[idx])
@@ -4349,6 +5103,8 @@ class EvolverTools:
                 (s_anc - w_mean) / scale,
                 1.0 if use_seasonal_anchor else 0.0,
             ])
+        elif include_seasonal_slots:
+            raw_feats.extend([0.0, 0.0, 0.0, 0.0])
         feat = np.clip(np.asarray(raw_feats, dtype=np.float64), -10.0, 10.0)
         return feat, anchor, scale
 
@@ -4410,6 +5166,33 @@ class EvolverTools:
 
         shared_targets, shared_exog = cls._shared_column_intersection(prefix_items, feature_schema)
         resolved_schema: dict[str, Any] = dict(feature_schema)
+        univariate_only = feature_schema.get("univariate_only") is True
+        explicit_empty_exog = (
+            isinstance(feature_schema.get("exog_columns"), (list, tuple))
+            and len(feature_schema["exog_columns"]) == 0
+        )
+        has_any_exog = any(
+            any(
+                str(c) not in {str(t) for t in ((it.get("spec") or {}).get("targets") or ())}
+                for c in (it.get("columns") or ())
+            )
+            for it in prefix_items
+        )
+        use_role_exog = (
+            not univariate_only
+            and not explicit_empty_exog
+            and (
+                (not shared_exog and has_any_exog)
+                or feature_schema.get("role_semantic_exog") is True
+            )
+        )
+        use_role_future = (
+            not univariate_only
+            and any(
+                it.get("fit_future") is not None and bool(it.get("future_columns"))
+                for it in prefix_items
+            )
+        )
 
         if is_sequence:
             force_multi = feature_schema.get("channel_independent") is False
@@ -4419,7 +5202,7 @@ class EvolverTools:
                     horizons_union.add(int(h))
             horizons_sorted = sorted(horizons_union) or [1]
 
-            if force_multi and shared_targets:
+            if force_multi and shared_targets and not use_role_exog:
                 # Multivariate sequence training over the exact shared (targets + exog) intersection
                 tasks_map: dict[str, dict[str, Any]] = {}
                 shared_cols = [*shared_targets, *shared_exog]
@@ -4452,8 +5235,13 @@ class EvolverTools:
                         resolved_schema,
                     )
 
-            # Channel-independent sequence training; include shared exogenous intersection when available
-            use_exog = bool(shared_exog) and (force_multi or feature_schema.get("use_shared_exog", True))
+            # Channel-independent sequence training: shared exogenous intersection when available,
+            # or domain-agnostic role-semantic channels + known-future deltas on heterogeneous suites.
+            use_exog = (
+                not use_role_exog
+                and bool(shared_exog)
+                and (force_multi or feature_schema.get("use_shared_exog", True))
+            )
             active_exog = list(shared_exog) if use_exog else []
             histories: list[np.ndarray] = []
             for it in prefix_items:
@@ -4466,22 +5254,55 @@ class EvolverTools:
                 ex_order = [col_idx[c] for c in active_exog if c in col_idx]
                 if len(ex_order) != len(active_exog):
                     continue
+                extra_blocks: list[np.ndarray] = []
+                if use_role_exog or use_role_future:
+                    t_set = {str(t) for t in (spec.get("targets") or ())}
+                    buckets, past_stats = _fit_task_exog_stats(cols, vals, t_set, _task_column_roles(spec))
+                    if use_role_exog:
+                        extra_blocks.append(_role_exog_series(vals, buckets))
+                    if use_role_future:
+                        fcols = [str(c) for c in (it.get("future_columns") or ())]
+                        fit_fut = (
+                            np.asarray(it["fit_future"], dtype=np.float64)
+                            if it.get("fit_future") is not None
+                            else None
+                        )
+                        fut_buckets = _fit_task_future_stats(
+                            fcols,
+                            fit_fut,
+                            _task_future_roles(spec),
+                            dict(spec.get("future_pairings") or {}),
+                            past_stats,
+                        )
+                        extra_blocks.append(_role_future_series(vals, fit_fut, fut_buckets))
                 for t_name in spec.get("targets") or ():
                     if t_name in col_idx:
-                        sel = [col_idx[t_name], *ex_order]
-                        histories.append(vals[:, sel].copy())
+                        parts = [vals[:, [col_idx[t_name]]].copy()]
+                        if ex_order:
+                            parts.append(vals[:, ex_order].copy())
+                        parts.extend(extra_blocks)
+                        histories.append(np.concatenate(parts, axis=1))
             if not histories:
                 raise ToolError("insufficient calibration_fit_prefix history for sequence standalone training")
             resolved_schema["channel_independent"] = True
             resolved_schema["shared_exog"] = active_exog
+            if use_role_exog:
+                resolved_schema["role_semantic_exog"] = True
+                resolved_schema["role_buckets"] = list(_ROLE_BUCKETS)
+                resolved_schema["column_agnostic"] = True
+            if use_role_future:
+                resolved_schema["role_semantic_future"] = True
+                resolved_schema["role_buckets"] = list(_ROLE_BUCKETS)
+                resolved_schema["column_agnostic"] = True
             return {
                 "histories": histories,
                 "spec": {"targets": ["y"], "horizons": horizons_sorted},
                 "stage": MAX_STAGE_STANDALONE,
             }, True, resolved_schema
 
-        # Tabular standalone trainer: scale-invariant lag features + standardized shared exogenous intersection
-        active_exog = list(shared_exog)
+        # Tabular standalone trainer: scale-invariant lag features + per-task season +
+        # shared exogenous intersection (or domain-agnostic role-semantic exog) + known-future role deltas.
+        active_exog = [] if use_role_exog else list(shared_exog)
         exog_med: list[float] = []
         exog_std: list[float] = []
         if active_exog:
@@ -4536,53 +5357,95 @@ class EvolverTools:
         target_onehot_names = list(shared_targets) if len(shared_targets) > 1 else []
         target_onehot_idx = {t: i for i, t in enumerate(target_onehot_names)}
 
-        # Prefix-only season detection & seasonal anchor selection (strictly zero-leakage).
-        season_vals = [
-            int((it.get("spec") or {}).get("season_steps") or 1)
-            for it in prefix_items
-            if int((it.get("spec") or {}).get("season_steps") or 1) > 1
-        ]
-        season_steps = max(set(season_vals), key=season_vals.count) if season_vals else 1
-        seasonal_horizons: list[int] = []
-        if season_steps > 1:
-            h_sq_err: dict[int, list[tuple[float, float]]] = {}
-            for it in prefix_items:
-                cols = [str(c) for c in (it.get("columns") or ())]
-                vals = np.asarray(it["values"], dtype=np.float64)
-                spec = dict(it.get("spec") or {})
-                if vals.ndim != 2 or vals.shape[0] <= season_steps + 2:
+        # Prefix-only PER-TASK & PER-REGIME season detection (strictly zero-leakage; never leaks S=24 to S=1 tasks!).
+        task_season_map: dict[str, int] = {}
+        task_seasonal_horizons_map: dict[str, list[int]] = {}
+        regime_h_sq_err: dict[int, dict[int, list[tuple[float, float]]]] = {}
+        task_h_sq_err_map: dict[str, dict[int, list[tuple[float, float]]]] = {}
+        for it in prefix_items:
+            tid = str(it.get("task_id") or "")
+            spec = dict(it.get("spec") or {})
+            raw_s = spec.get("season_steps")
+            task_s = (
+                int(raw_s)
+                if isinstance(raw_s, (int, float)) and not isinstance(raw_s, bool) and int(raw_s) > 1
+                else 1
+            )
+            task_season_map[tid] = task_s
+            if task_s <= 1:
+                task_seasonal_horizons_map[tid] = []
+                continue
+            cols = [str(c) for c in (it.get("columns") or ())]
+            vals = np.asarray(it["values"], dtype=np.float64)
+            if vals.ndim != 2 or vals.shape[0] <= task_s + 2:
+                task_seasonal_horizons_map[tid] = []
+                continue
+            col_idx = {c: i for i, c in enumerate(cols)}
+            t_err: dict[int, list[tuple[float, float]]] = {}
+            r_err = regime_h_sq_err.setdefault(task_s, {})
+            for t_name in spec.get("targets") or ():
+                if t_name not in col_idx:
                     continue
-                col_idx = {c: i for i, c in enumerate(cols)}
-                for t_name in spec.get("targets") or ():
-                    if t_name not in col_idx:
+                series = vals[:, col_idx[t_name]]
+                fin, gap_prefix = cls._segment_gap_prefix(series)
+                t_sc = target_scales.get(str(t_name), global_target_scale)
+                inv_sc = 1.0 / max(t_sc, 1e-6)
+                for h in (int(x) for x in (spec.get("horizons") or (1,))):
+                    if not (0 < h < task_s) or series.shape[0] <= h + task_s:
                         continue
-                    series = vals[:, col_idx[t_name]]
-                    fin, gap_prefix = cls._segment_gap_prefix(series)
-                    t_sc = target_scales.get(str(t_name), global_target_scale)
-                    inv_sc = 1.0 / max(t_sc, 1e-6)
-                    for h in (int(x) for x in (spec.get("horizons") or (1,))):
-                        if not (0 < h < season_steps) or series.shape[0] <= h + season_steps:
+                    t_pairs = t_err.setdefault(h, [])
+                    r_pairs = r_err.setdefault(h, [])
+                    start_s = max(task_s - h, series.shape[0] - h - 512)
+                    for idx in range(start_s, series.shape[0] - h):
+                        s_pos = idx + h - task_s
+                        if not (fin[idx] and fin[idx + h] and fin[s_pos]):
                             continue
-                        pairs = h_sq_err.setdefault(h, [])
-                        start_s = max(season_steps - h, series.shape[0] - h - 512)
-                        for idx in range(start_s, series.shape[0] - h):
-                            s_pos = idx + h - season_steps
-                            if not (fin[idx] and fin[idx + h] and fin[s_pos]):
-                                continue
-                            if gap_prefix[idx + h] != gap_prefix[s_pos]:
-                                continue
-                            yf = float(series[idx + h])
-                            pairs.append((
-                                ((float(series[idx]) - yf) * inv_sc) ** 2,
-                                ((float(series[s_pos]) - yf) * inv_sc) ** 2,
-                            ))
-            for h, pairs in sorted(h_sq_err.items()):
+                        if gap_prefix[idx + h] != gap_prefix[s_pos]:
+                            continue
+                        yf = float(series[idx + h])
+                        pair_v = (
+                            ((float(series[idx]) - yf) * inv_sc) ** 2,
+                            ((float(series[s_pos]) - yf) * inv_sc) ** 2,
+                        )
+                        t_pairs.append(pair_v)
+                        r_pairs.append(pair_v)
+            task_h_sq_err_map[tid] = t_err
+
+        seasonal_horizons_by_season: dict[str, list[int]] = {}
+        for s_val in sorted(set(task_season_map.values())):
+            if s_val <= 1:
+                seasonal_horizons_by_season["1"] = []
+                continue
+            sh_list: list[int] = []
+            for h, pairs in sorted((regime_h_sq_err.get(s_val) or {}).items()):
                 if len(pairs) >= 16:
                     p_mse = sum(p for p, _ in pairs) / len(pairs)
                     s_mse = sum(s for _, s in pairs) / len(pairs)
                     if s_mse < p_mse:
-                        seasonal_horizons.append(h)
-        seasonal_horizons_set = set(seasonal_horizons)
+                        sh_list.append(h)
+            seasonal_horizons_by_season[str(s_val)] = sh_list
+
+        for tid, task_s in task_season_map.items():
+            if task_s <= 1:
+                task_seasonal_horizons_map[tid] = []
+                continue
+            t_err = task_h_sq_err_map.get(tid) or {}
+            regime_sh = set(seasonal_horizons_by_season.get(str(task_s), ()))
+            chosen_sh: list[int] = []
+            for h in sorted(set(t_err) | regime_sh):
+                pairs = t_err.get(h) or ()
+                if len(pairs) >= 16:
+                    p_mse = sum(p for p, _ in pairs) / len(pairs)
+                    s_mse = sum(s for _, s in pairs) / len(pairs)
+                    if s_mse < p_mse:
+                        chosen_sh.append(h)
+                elif h in regime_sh:
+                    chosen_sh.append(h)
+            task_seasonal_horizons_map[tid] = chosen_sh
+
+        distinct_seasons = sorted(set(task_season_map.values()))
+        has_any_season = any(s > 1 for s in distinct_seasons)
+        single_season = distinct_seasons[0] if len(distinct_seasons) == 1 else None
 
         exog_med_arr = np.asarray(exog_med, dtype=np.float64)
         exog_std_arr = np.asarray(exog_std, dtype=np.float64)
@@ -4590,6 +5453,7 @@ class EvolverTools:
         y_rows: list[float] = []
         max_samples_per_series = 512
         for it in prefix_items:
+            tid = str(it.get("task_id") or "")
             cols = [str(c) for c in (it.get("columns") or ())]
             vals = np.asarray(it["values"], dtype=np.float64)
             spec = dict(it.get("spec") or {})
@@ -4597,6 +5461,25 @@ class EvolverTools:
                 continue
             col_idx = {c: i for i, c in enumerate(cols)}
             ex_indices = [col_idx[c] for c in active_exog] if active_exog else []
+            role_buckets_t: dict[str, list[tuple[int, float, float]]] = {}
+            future_buckets_t: dict[str, list[tuple[int, int | None, float, float]]] = {}
+            fit_fut_t: np.ndarray | None = None
+            if use_role_exog or use_role_future:
+                t_set = {str(t) for t in (spec.get("targets") or ())}
+                role_buckets_t, past_stats_t = _fit_task_exog_stats(cols, vals, t_set, _task_column_roles(spec))
+                if use_role_future:
+                    fcols_t = [str(c) for c in (it.get("future_columns") or ())]
+                    if it.get("fit_future") is not None and fcols_t:
+                        fit_fut_t = np.asarray(it["fit_future"], dtype=np.float64)
+                        future_buckets_t = _fit_task_future_stats(
+                            fcols_t,
+                            fit_fut_t,
+                            _task_future_roles(spec),
+                            dict(spec.get("future_pairings") or {}),
+                            past_stats_t,
+                        )
+            task_s = task_season_map.get(tid, 1)
+            task_sh_set = set(task_seasonal_horizons_map.get(tid, ()))
             horizons = [int(h) for h in (spec.get("horizons") or (1,))]
             for t_name in spec.get("targets") or ():
                 if t_name not in col_idx:
@@ -4610,7 +5493,7 @@ class EvolverTools:
                     if n <= h + 4:
                         continue
                     start = max(2, n - h - max_samples_per_series)
-                    use_s_anchor = season_steps > 1 and h in seasonal_horizons_set
+                    use_s_anchor = task_s > 1 and h in task_sh_set
                     for idx in range(start, n - h):
                         # Segment-boundary guard: require finite endpoints and zero >=2-step NaN gaps
                         # (blocks cross-well jumps while keeping isolated 1-step missing sensor readings).
@@ -4622,8 +5505,9 @@ class EvolverTools:
                             idx,
                             h,
                             scale_floor=s_floor,
-                            season_steps=season_steps,
+                            season_steps=task_s,
                             use_seasonal_anchor=use_s_anchor,
+                            include_seasonal_slots=has_any_season,
                         )
                         if built is None:
                             continue
@@ -4633,7 +5517,9 @@ class EvolverTools:
                             if str(t_name) in target_onehot_idx:
                                 oh[target_onehot_idx[str(t_name)]] = 1.0
                             feat = np.concatenate([feat, oh], axis=0)
-                        if ex_indices:
+                        if use_role_exog:
+                            feat = np.concatenate([feat, _role_exog_vector(vals, idx, role_buckets_t)], axis=0)
+                        elif ex_indices:
                             cur_ex = vals[idx, ex_indices]
                             prev_ex = vals[max(0, idx - 1), ex_indices]
                             cur_imp = np.where(np.isfinite(cur_ex), cur_ex, exog_med_arr)
@@ -4641,6 +5527,11 @@ class EvolverTools:
                             ex_z = np.clip((cur_imp - exog_med_arr) / exog_std_arr, -10.0, 10.0)
                             ex_dz = np.clip((cur_imp - prev_imp) / exog_std_arr, -10.0, 10.0)
                             feat = np.concatenate([feat, ex_z, ex_dz], axis=0)
+                        if use_role_future:
+                            feat = np.concatenate(
+                                [feat, _role_future_vector(vals, idx, h, fit_fut_t, future_buckets_t)],
+                                axis=0,
+                            )
                         x_rows.append(feat)
                         y_rows.append(max(-5.0, min(5.0, (y_fut - anchor) / scale)))
         if len(y_rows) < 8:
@@ -4652,12 +5543,27 @@ class EvolverTools:
             resolved_schema["target_scales"] = target_scales
         if global_target_scale > 0.0:
             resolved_schema["global_target_scale"] = global_target_scale
-        if season_steps > 1:
-            resolved_schema["season_steps"] = season_steps
-            resolved_schema["seasonal_horizons"] = seasonal_horizons
-        if active_exog:
+        if has_any_season:
+            resolved_schema["has_seasonal_features"] = True
+            resolved_schema["season_steps_by_task"] = task_season_map
+            resolved_schema["seasonal_horizons_by_task"] = task_seasonal_horizons_map
+            resolved_schema["seasonal_horizons_by_season"] = seasonal_horizons_by_season
+            if single_season is not None and single_season > 1:
+                resolved_schema["season_steps"] = single_season
+                resolved_schema["seasonal_horizons"] = seasonal_horizons_by_season.get(str(single_season), [])
+            else:
+                resolved_schema["per_task_season"] = True
+        if use_role_exog:
+            resolved_schema["role_semantic_exog"] = True
+            resolved_schema["role_buckets"] = list(_ROLE_BUCKETS)
+            resolved_schema["column_agnostic"] = True
+        elif active_exog:
             resolved_schema["exog_med"] = exog_med
             resolved_schema["exog_std"] = exog_std
+        if use_role_future:
+            resolved_schema["role_semantic_future"] = True
+            resolved_schema["role_buckets"] = list(_ROLE_BUCKETS)
+            resolved_schema["column_agnostic"] = True
         return {
             "X_train": np.asarray(x_rows, dtype=np.float64),
             "y_train": np.asarray(y_rows, dtype=np.float64),
@@ -4710,6 +5616,26 @@ class EvolverTools:
             int(h) for h in (fs.get("seasonal_horizons") or ())
             if isinstance(h, int) and not isinstance(h, bool) and h > 0
         }) if season_steps > 1 else []
+        has_seasonal_features = bool(fs.get("has_seasonal_features") or season_steps > 1)
+        seasonal_horizons_by_task = {
+            str(k): sorted({
+                int(h) for h in (v or ())
+                if isinstance(h, int) and not isinstance(h, bool) and h > 0
+            })
+            for k, v in (fs.get("seasonal_horizons_by_task") or {}).items()
+            if isinstance(v, (list, tuple))
+        }
+        seasonal_horizons_by_season = {
+            str(k): sorted({
+                int(h) for h in (v or ())
+                if isinstance(h, int) and not isinstance(h, bool) and h > 0
+            })
+            for k, v in (fs.get("seasonal_horizons_by_season") or {}).items()
+            if isinstance(v, (list, tuple))
+        }
+        role_semantic_exog = bool(fs.get("role_semantic_exog", False))
+        role_semantic_future = bool(fs.get("role_semantic_future", False))
+        role_buckets = list(fs.get("role_buckets") or _ROLE_BUCKETS)
 
         if is_sequence and not channel_independent:
             code = (
@@ -4722,9 +5648,9 @@ class EvolverTools:
                 "class Predictor:\n"
                 "    def __init__(self, spec):\n"
                 "        self.spec = spec\n\n"
-                "    def fit(self, history):\n"
+                "    def fit(self, history, future=None):\n"
                 "        return None\n\n"
-                "    def forecast(self, history):\n"
+                "    def forecast(self, history, future=None):\n"
                 "        if SHARED_TARGETS:\n"
                 "            n = len(history)\n"
                 "            cols_out = []\n"
@@ -4742,27 +5668,284 @@ class EvolverTools:
         elif is_sequence:
             code = (
                 "from __future__ import annotations\n"
+                "import math\n"
                 "import numpy as np\n"
                 "import ecogym_models\n\n"
                 f"ARTIFACT_DIGEST = {artifact_digest!r}\n"
-                f"SHARED_EXOG = {shared_exog!r}\n\n"
+                f"SHARED_EXOG = {shared_exog!r}\n"
+                f"ROLE_SEMANTIC_EXOG = {role_semantic_exog!r}\n"
+                f"ROLE_SEMANTIC_FUTURE = {role_semantic_future!r}\n"
+                f"ROLE_BUCKETS = {role_buckets!r}\n\n"
+                "def _bucket(role):\n"
+                "    r = str(role or '').strip().lower()\n"
+                "    if any(k in r for k in ('action', 'actuator', 'control', 'setpoint')):\n"
+                "        return 'action'\n"
+                "    if any(k in r for k in ('env', 'weather', 'forcing', 'climate', 'meteo')):\n"
+                "        return 'environment'\n"
+                "    if any(k in r for k in ('state', 'community', 'population', 'crop', 'root', 'bio', 'stock')):\n"
+                "        return 'state'\n"
+                "    return 'other'\n\n"
                 "class Predictor:\n"
                 "    def __init__(self, spec):\n"
-                "        self.spec = spec\n\n"
-                "    def fit(self, history):\n"
-                "        return None\n\n"
-                "    def forecast(self, history):\n"
+                "        self.spec = spec\n"
+                "        self._fitted = False\n"
+                "        self._exog_buckets = {b: [] for b in ROLE_BUCKETS}\n"
+                "        self._past_stats = {}\n"
+                "        self._fut_buckets = {b: [] for b in ROLE_BUCKETS}\n"
+                "        self._fut_by_ts = {}\n"
+                "        self._fut_dim = len(ROLE_BUCKETS) * 3\n"
+                "        self._fut_buf = np.zeros((0, self._fut_dim), dtype=np.float64)\n"
+                "        self._fut_len = 0\n"
+                "        self._fut_first_ts = None\n"
+                "        self._fut_last_ts = None\n\n"
+                "    def _ensure_fut_cap(self, needed):\n"
+                "        if needed <= self._fut_buf.shape[0]:\n"
+                "            return\n"
+                "        new_cap = max(needed, max(64, self._fut_buf.shape[0] * 2))\n"
+                "        new_buf = np.zeros((new_cap, self._fut_dim), dtype=np.float64)\n"
+                "        if self._fut_len > 0:\n"
+                "            new_buf[: self._fut_len] = self._fut_buf[: self._fut_len]\n"
+                "        self._fut_buf = new_buf\n\n"
+                "    def _ensure_fit(self, history, future=None):\n"
+                "        if self._fitted or not (ROLE_SEMANTIC_EXOG or ROLE_SEMANTIC_FUTURE):\n"
+                "            return\n"
+                "        self._fitted = True\n"
+                "        t_set = set(self.spec.get('targets') or [])\n"
+                "        col_roles = {\n"
+                "            str(c.get('name')): str(c.get('role') or '')\n"
+                "            for c in (self.spec.get('columns') or [])\n"
+                "            if isinstance(c, dict) and c.get('name')\n"
+                "        }\n"
+                "        for col in history.columns:\n"
+                "            if col in t_set:\n"
+                "                continue\n"
+                "            arr = history[col].to_numpy(dtype=np.float64, copy=False)\n"
+                "            fin = arr[np.isfinite(arr)]\n"
+                "            if fin.size == 0:\n"
+                "                continue\n"
+                "            sd = float(np.std(fin))\n"
+                "            if not math.isfinite(sd) or sd <= 1e-8:\n"
+                "                continue\n"
+                "            med = float(np.median(fin))\n"
+                "            self._past_stats[col] = (med, sd)\n"
+                "            self._exog_buckets[_bucket(col_roles.get(col, ''))].append((col, med, sd))\n"
+                "        if ROLE_SEMANTIC_FUTURE:\n"
+                "            fut_roles = dict(col_roles)\n"
+                "            for c in (self.spec.get('known_future_specs') or []):\n"
+                "                if isinstance(c, dict) and c.get('name'):\n"
+                "                    fut_roles[str(c['name'])] = str(c.get('role') or '')\n"
+                "            pairings = dict(self.spec.get('future_pairings') or {})\n"
+                "            fcols = list(self.spec.get('known_future_columns') or [])\n"
+                "            for fc in fcols:\n"
+                "                pcol = pairings.get(fc, fc)\n"
+                "                if pcol in self._past_stats:\n"
+                "                    med, sd = self._past_stats[pcol]\n"
+                "                    self._fut_buckets[_bucket(fut_roles.get(fc, ''))].append((fc, pcol, med, sd))\n"
+                "                elif isinstance(future, dict) and fc in future:\n"
+                "                    fa = np.asarray(future[fc], dtype=np.float64)\n"
+                "                    fin = fa[np.isfinite(fa)]\n"
+                "                    if fin.size:\n"
+                "                        sd = float(np.std(fin))\n"
+                "                        if math.isfinite(sd) and sd > 1e-8:\n"
+                "                            b_key = _bucket(fut_roles.get(fc, ''))\n"
+                "                            self._fut_buckets[b_key].append((fc, None, float(np.median(fin)), sd))\n"
+                "            if isinstance(future, dict) and len(history) > 0:\n"
+                "                idx_vals = list(history.index)\n"
+                "                n = len(idx_vals)\n"
+                "                row_idx = np.arange(n, dtype=np.int64)\n"
+                "                mat = np.zeros((n, self._fut_dim), dtype=np.float64)\n"
+                "                for bi, b in enumerate(ROLE_BUCKETS):\n"
+                "                    acc_n = np.zeros(n, dtype=np.float64)\n"
+                "                    cnt_n = np.zeros(n, dtype=np.float64)\n"
+                "                    acc_m = np.zeros(n, dtype=np.float64)\n"
+                "                    cnt_m = np.zeros(n, dtype=np.float64)\n"
+                "                    acc_f = np.zeros(n, dtype=np.float64)\n"
+                "                    cnt_f = np.zeros(n, dtype=np.float64)\n"
+                "                    for fc, pcol, med, sd in self._fut_buckets[b]:\n"
+                "                        if fc not in future:\n"
+                "                            continue\n"
+                "                        fa = np.asarray(future[fc], dtype=np.float64)\n"
+                "                        if fa.ndim != 2 or fa.shape[0] != n or fa.shape[1] < 1:\n"
+                "                            continue\n"
+                "                        ok_all = np.isfinite(fa)\n"
+                "                        cnt_all = ok_all.sum(axis=1)\n"
+                "                        has_any = cnt_all > 0\n"
+                "                        if not np.any(has_any):\n"
+                "                            continue\n"
+                "                        if pcol and pcol in history.columns:\n"
+                "                            pv = history[pcol].to_numpy(dtype=np.float64, copy=False)\n"
+                "                            ref = np.where(np.isfinite(pv), pv, med)\n"
+                "                        else:\n"
+                "                            ref = np.full(n, med, dtype=np.float64)\n"
+                "                        fv0 = fa[:, 0]\n"
+                "                        ok0 = np.isfinite(fv0)\n"
+                "                        if np.any(ok0):\n"
+                "                            dz0 = np.clip((np.where(ok0, fv0, ref) - ref) / sd, -10.0, 10.0)\n"
+                "                            acc_n += np.where(ok0, dz0, 0.0)\n"
+                "                            cnt_n += ok0.astype(np.float64)\n"
+                "                        s_all = np.where(ok_all, fa, 0.0).sum(axis=1)\n"
+                "                        fm = np.where(has_any, s_all / np.maximum(cnt_all, 1), ref)\n"
+                "                        dzm = np.clip((fm - ref) / sd, -10.0, 10.0)\n"
+                "                        acc_m += np.where(has_any, dzm, 0.0)\n"
+                "                        cnt_m += has_any.astype(np.float64)\n"
+                "                        rev_i = fa.shape[1] - 1 - np.argmax(ok_all[:, ::-1], axis=1)\n"
+                "                        ff = np.where(has_any, fa[row_idx, rev_i], ref)\n"
+                "                        dzf = np.clip((ff - ref) / sd, -10.0, 10.0)\n"
+                "                        acc_f += np.where(has_any, dzf, 0.0)\n"
+                "                        cnt_f += has_any.astype(np.float64)\n"
+                "                    base = bi * 3\n"
+                "                    gn = cnt_n > 0\n"
+                "                    if np.any(gn):\n"
+                "                        mat[gn, base] = acc_n[gn] / cnt_n[gn]\n"
+                "                    gm = cnt_m > 0\n"
+                "                    if np.any(gm):\n"
+                "                        mat[gm, base + 1] = acc_m[gm] / cnt_m[gm]\n"
+                "                    gf = cnt_f > 0\n"
+                "                    if np.any(gf):\n"
+                "                        mat[gf, base + 2] = acc_f[gf] / cnt_f[gf]\n"
+                "                self._fut_buf = mat.copy()\n"
+                "                self._fut_len = n\n"
+                "                self._fut_first_ts = idx_vals[0]\n"
+                "                self._fut_last_ts = idx_vals[-1]\n"
+                "                for i, ts in enumerate(idx_vals):\n"
+                "                    self._fut_by_ts[ts] = mat[i].copy()\n\n"
+                "    def fit(self, history, future=None):\n"
+                "        self._fitted = False\n"
+                "        self._exog_buckets = {b: [] for b in ROLE_BUCKETS}\n"
+                "        self._past_stats = {}\n"
+                "        self._fut_buckets = {b: [] for b in ROLE_BUCKETS}\n"
+                "        self._fut_by_ts = {}\n"
+                "        self._fut_buf = np.zeros((0, self._fut_dim), dtype=np.float64)\n"
+                "        self._fut_len = 0\n"
+                "        self._fut_first_ts = None\n"
+                "        self._fut_last_ts = None\n"
+                "        self._ensure_fit(history, future)\n\n"
+                "    def _step_fut_vec(self, history, future):\n"
+                "        vec = np.zeros(self._fut_dim, dtype=np.float64)\n"
+                "        if future is None:\n"
+                "            return vec\n"
+                "        n = len(history)\n"
+                "        for bi, b in enumerate(ROLE_BUCKETS):\n"
+                "            near_v, mean_v, far_v = [], [], []\n"
+                "            for fc, pcol, med, sd in self._fut_buckets[b]:\n"
+                "                farr = None\n"
+                "                if hasattr(future, 'columns') and fc in future.columns and len(future) >= 1:\n"
+                "                    farr = future[fc].to_numpy(dtype=np.float64, copy=False).reshape(-1)\n"
+                "                elif isinstance(future, dict) and fc in future and len(future[fc]) >= 1:\n"
+                "                    farr = np.asarray(future[fc], dtype=np.float64).reshape(-1)\n"
+                "                if farr is None or farr.size == 0:\n"
+                "                    continue\n"
+                "                ok = np.isfinite(farr)\n"
+                "                if not np.any(ok):\n"
+                "                    continue\n"
+                "                ref = med\n"
+                "                if pcol and pcol in history.columns and n > 0:\n"
+                "                    pv = float(history[pcol].iloc[-1])\n"
+                "                    if math.isfinite(pv):\n"
+                "                        ref = pv\n"
+                "                if ok[0]:\n"
+                "                    near_v.append(max(-10.0, min(10.0, (float(farr[0]) - ref) / sd)))\n"
+                "                fin_vals = farr[ok]\n"
+                "                mean_v.append(max(-10.0, min(10.0, (float(np.mean(fin_vals)) - ref) / sd)))\n"
+                "                far_v.append(max(-10.0, min(10.0, (float(fin_vals[-1]) - ref) / sd)))\n"
+                "            base = bi * 3\n"
+                "            if near_v:\n"
+                "                vec[base] = float(np.mean(near_v))\n"
+                "            if mean_v:\n"
+                "                vec[base + 1] = float(np.mean(mean_v))\n"
+                "            if far_v:\n"
+                "                vec[base + 2] = float(np.mean(far_v))\n"
+                "        return vec\n\n"
+                "    def forecast(self, history, future=None):\n"
+                "        self._ensure_fit(history, None)\n"
                 "        horizons = [int(h) for h in (self.spec.get('horizons') or [1])]\n"
                 "        n = len(history)\n"
-                "        ex_cols = [\n"
-                "            history[c].to_numpy(dtype=np.float64, copy=False) if c in history.columns\n"
-                "            else np.full(n, np.nan, dtype=np.float64)\n"
-                "            for c in SHARED_EXOG\n"
-                "        ]\n"
+                "        extra = []\n"
+                "        if ROLE_SEMANTIC_EXOG:\n"
+                "            mat = np.zeros((n, len(ROLE_BUCKETS)), dtype=np.float64)\n"
+                "            for bi, b in enumerate(ROLE_BUCKETS):\n"
+                "                acc = np.zeros(n, dtype=np.float64)\n"
+                "                cnt = np.zeros(n, dtype=np.float64)\n"
+                "                for col, med, sd in self._exog_buckets[b]:\n"
+                "                    if col not in history.columns:\n"
+                "                        continue\n"
+                "                    c_arr = history[col].to_numpy(dtype=np.float64, copy=False)\n"
+                "                    ok = np.isfinite(c_arr)\n"
+                "                    if np.any(ok):\n"
+                "                        z = np.clip((np.where(ok, c_arr, med) - med) / sd, -10.0, 10.0)\n"
+                "                        acc += np.where(ok, z, 0.0)\n"
+                "                        cnt += ok.astype(np.float64)\n"
+                "                good = cnt > 0\n"
+                "                mat[good, bi] = acc[good] / cnt[good]\n"
+                "            extra.append(mat)\n"
+                "        elif SHARED_EXOG:\n"
+                "            ex_cols = [\n"
+                "                history[c].to_numpy(dtype=np.float64, copy=False) if c in history.columns\n"
+                "                else np.full(n, np.nan, dtype=np.float64)\n"
+                "                for c in SHARED_EXOG\n"
+                "            ]\n"
+                "            extra.append(np.column_stack(ex_cols))\n"
+                "        if ROLE_SEMANTIC_FUTURE:\n"
+                "            if n == 0:\n"
+                "                fmat = np.zeros((0, self._fut_dim), dtype=np.float64)\n"
+                "            else:\n"
+                "                idx = history.index\n"
+                "                first_ts = idx[0]\n"
+                "                last_ts = idx[-1]\n"
+                "                cur_f = self._step_fut_vec(history, future)\n"
+                "                if (\n"
+                "                    self._fut_len == n\n"
+                "                    and first_ts == self._fut_first_ts\n"
+                "                    and last_ts == self._fut_last_ts\n"
+                "                ):\n"
+                "                    fmat = self._fut_buf[:n].copy()\n"
+                "                    fmat[-1] = cur_f\n"
+                "                elif (\n"
+                "                    self._fut_len > 0\n"
+                "                    and n == self._fut_len + 1\n"
+                "                    and first_ts == self._fut_first_ts\n"
+                "                    and idx[n - 2] == self._fut_last_ts\n"
+                "                ):\n"
+                "                    self._ensure_fut_cap(n)\n"
+                "                    self._fut_buf[n - 1] = cur_f\n"
+                "                    self._fut_len = n\n"
+                "                    self._fut_last_ts = last_ts\n"
+                "                    self._fut_by_ts[last_ts] = cur_f\n"
+                "                    fmat = self._fut_buf[:n]\n"
+                "                elif (\n"
+                "                    self._fut_len > 0\n"
+                "                    and n > self._fut_len + 1\n"
+                "                    and first_ts == self._fut_first_ts\n"
+                "                    and idx[self._fut_len - 1] == self._fut_last_ts\n"
+                "                ):\n"
+                "                    self._ensure_fut_cap(n)\n"
+                "                    self._fut_buf[self._fut_len : n] = 0.0\n"
+                "                    for i in range(self._fut_len, n - 1):\n"
+                "                        prev = self._fut_by_ts.get(idx[i])\n"
+                "                        if prev is not None:\n"
+                "                            self._fut_buf[i] = prev\n"
+                "                    self._fut_buf[n - 1] = cur_f\n"
+                "                    self._fut_len = n\n"
+                "                    self._fut_last_ts = last_ts\n"
+                "                    self._fut_by_ts[last_ts] = cur_f\n"
+                "                    fmat = self._fut_buf[:n]\n"
+                "                else:\n"
+                "                    self._fut_buf = np.zeros((n, self._fut_dim), dtype=np.float64)\n"
+                "                    for i, ts in enumerate(idx):\n"
+                "                        prev = self._fut_by_ts.get(ts)\n"
+                "                        if prev is not None:\n"
+                "                            self._fut_buf[i] = prev\n"
+                "                    self._fut_buf[n - 1] = cur_f\n"
+                "                    self._fut_len = n\n"
+                "                    self._fut_first_ts = first_ts\n"
+                "                    self._fut_last_ts = last_ts\n"
+                "                    self._fut_by_ts[last_ts] = cur_f\n"
+                "                    fmat = self._fut_buf[:n]\n"
+                "            extra.append(fmat)\n"
                 "        out = {}\n"
                 "        for t_name in (self.spec.get('targets') or []):\n"
-                "            t_arr = history[t_name].to_numpy(dtype=np.float64, copy=False)\n"
-                "            arr = np.column_stack([t_arr, *ex_cols]) if ex_cols else t_arr[:, None]\n"
+                "            t_arr = history[t_name].to_numpy(dtype=np.float64, copy=False)[:, None]\n"
+                "            arr = np.concatenate([t_arr, *extra], axis=1) if extra else t_arr\n"
                 "            res = ecogym_models.predict_artifact(\n"
                 "                ARTIFACT_DIGEST,\n"
                 "                {'history_tail': arr},\n"
@@ -4784,21 +5967,52 @@ class EvolverTools:
                 f"GLOBAL_TARGET_SCALE = {global_target_scale!r}\n"
                 f"SEASON_STEPS = {season_steps!r}\n"
                 f"SEASONAL_HORIZONS = {seasonal_horizons!r}\n"
+                f"HAS_SEASONAL_FEATURES = {has_seasonal_features!r}\n"
+                f"SEASONAL_HORIZONS_BY_TASK = {seasonal_horizons_by_task!r}\n"
+                f"SEASONAL_HORIZONS_BY_SEASON = {seasonal_horizons_by_season!r}\n"
                 f"SHARED_EXOG = {shared_exog!r}\n"
                 f"EXOG_MED = np.asarray({exog_med!r}, dtype=np.float64)\n"
-                f"EXOG_STD = np.asarray({exog_std!r}, dtype=np.float64)\n\n"
-                "def _feat(series, horizon, t_name):\n"
+                f"EXOG_STD = np.asarray({exog_std!r}, dtype=np.float64)\n"
+                f"ROLE_SEMANTIC_EXOG = {role_semantic_exog!r}\n"
+                f"ROLE_SEMANTIC_FUTURE = {role_semantic_future!r}\n"
+                f"ROLE_BUCKETS = {role_buckets!r}\n\n"
+                "def _bucket(role):\n"
+                "    r = str(role or '').strip().lower()\n"
+                "    if any(k in r for k in ('action', 'actuator', 'control', 'setpoint')):\n"
+                "        return 'action'\n"
+                "    if any(k in r for k in ('env', 'weather', 'forcing', 'climate', 'meteo')):\n"
+                "        return 'environment'\n"
+                "    if any(k in r for k in ('state', 'community', 'population', 'crop', 'root', 'bio', 'stock')):\n"
+                "        return 'state'\n"
+                "    return 'other'\n\n"
+                "def _task_season_cfg(spec):\n"
+                "    raw_s = spec.get('season_steps')\n"
+                "    if isinstance(raw_s, (int, float)) and not isinstance(raw_s, bool):\n"
+                "        task_s = int(raw_s) if int(raw_s) > 1 else 1\n"
+                "    else:\n"
+                "        task_s = SEASON_STEPS if SEASON_STEPS > 1 else 1\n"
+                "    if task_s <= 1:\n"
+                "        return 1, ()\n"
+                "    tid = str(spec.get('task') or '')\n"
+                "    if tid and tid in SEASONAL_HORIZONS_BY_TASK:\n"
+                "        return task_s, tuple(SEASONAL_HORIZONS_BY_TASK[tid])\n"
+                "    if str(task_s) in SEASONAL_HORIZONS_BY_SEASON:\n"
+                "        return task_s, tuple(SEASONAL_HORIZONS_BY_SEASON[str(task_s)])\n"
+                "    if task_s == SEASON_STEPS:\n"
+                "        return task_s, tuple(SEASONAL_HORIZONS)\n"
+                "    return task_s, ()\n\n"
+                "def _feat(series, horizon, t_name, task_s, task_sh):\n"
                 "    idx = series.shape[0] - 1\n"
                 "    while idx >= 0 and not math.isfinite(float(series[idx])):\n"
                 "        idx -= 1\n"
-                "    base_len = 13 if SEASON_STEPS > 1 else 9\n"
+                "    base_len = 13 if HAS_SEASONAL_FEATURES else 9\n"
                 "    if idx < 0:\n"
                 "        base_f = np.zeros(base_len + len(SHARED_TARGETS), dtype=np.float64)\n"
                 "        if SHARED_TARGETS and t_name in SHARED_TARGETS:\n"
                 "            base_f[base_len + SHARED_TARGETS.index(t_name)] = 1.0\n"
                 "        return base_f, 0.0, 1.0\n"
                 "    last = float(series[idx])\n"
-                "    lookback_span = max(23, SEASON_STEPS) if SEASON_STEPS > 1 else 23\n"
+                "    lookback_span = max(23, task_s) if task_s > 1 else 23\n"
                 "    scan_floor = max(0, idx - lookback_span)\n"
                 "    seg_start = scan_floor\n"
                 "    nan_run = 0\n"
@@ -4835,16 +6049,18 @@ class EvolverTools:
                 "        float(run_len) / 16.0, math.log1p(float(horizon)), float(horizon) / 24.0,\n"
                 "    ]\n"
                 "    anchor = last\n"
-                "    if SEASON_STEPS > 1:\n"
-                "        s_anc = _v(SEASON_STEPS - horizon) if 0 < horizon <= SEASON_STEPS else last\n"
-                "        s_prev = _v(SEASON_STEPS)\n"
-                "        use_s = horizon in SEASONAL_HORIZONS\n"
+                "    if task_s > 1:\n"
+                "        s_anc = _v(task_s - horizon) if 0 < horizon <= task_s else last\n"
+                "        s_prev = _v(task_s)\n"
+                "        use_s = horizon in task_sh\n"
                 "        if use_s:\n"
                 "            anchor = s_anc\n"
                 "        raw.extend([\n"
                 "            (s_anc - last) / scale, (last - s_prev) / scale,\n"
                 "            (s_anc - w_mean) / scale, 1.0 if use_s else 0.0,\n"
                 "        ])\n"
+                "    elif HAS_SEASONAL_FEATURES:\n"
+                "        raw.extend([0.0, 0.0, 0.0, 0.0])\n"
                 "    base_f = np.clip(np.asarray(raw, dtype=np.float64), -10.0, 10.0)\n"
                 "    if SHARED_TARGETS:\n"
                 "        oh = np.zeros(len(SHARED_TARGETS), dtype=np.float64)\n"
@@ -4854,14 +6070,137 @@ class EvolverTools:
                 "    return base_f, anchor, scale\n\n"
                 "class Predictor:\n"
                 "    def __init__(self, spec):\n"
-                "        self.spec = spec\n\n"
-                "    def fit(self, history):\n"
-                "        return None\n\n"
-                "    def forecast(self, history):\n"
+                "        self.spec = spec\n"
+                "        self._fitted = False\n"
+                "        self._exog_buckets = {b: [] for b in ROLE_BUCKETS}\n"
+                "        self._past_stats = {}\n"
+                "        self._fut_buckets = {b: [] for b in ROLE_BUCKETS}\n\n"
+                "    def _ensure_fit(self, history, future=None):\n"
+                "        if self._fitted or not (ROLE_SEMANTIC_EXOG or ROLE_SEMANTIC_FUTURE):\n"
+                "            return\n"
+                "        self._fitted = True\n"
+                "        t_set = set(self.spec.get('targets') or [])\n"
+                "        col_roles = {\n"
+                "            str(c.get('name')): str(c.get('role') or '')\n"
+                "            for c in (self.spec.get('columns') or [])\n"
+                "            if isinstance(c, dict) and c.get('name')\n"
+                "        }\n"
+                "        for col in history.columns:\n"
+                "            if col in t_set:\n"
+                "                continue\n"
+                "            arr = history[col].to_numpy(dtype=np.float64, copy=False)\n"
+                "            fin = arr[np.isfinite(arr)]\n"
+                "            if fin.size == 0:\n"
+                "                continue\n"
+                "            sd = float(np.std(fin))\n"
+                "            if not math.isfinite(sd) or sd <= 1e-8:\n"
+                "                continue\n"
+                "            med = float(np.median(fin))\n"
+                "            self._past_stats[col] = (med, sd)\n"
+                "            self._exog_buckets[_bucket(col_roles.get(col, ''))].append((col, med, sd))\n"
+                "        if ROLE_SEMANTIC_FUTURE:\n"
+                "            fut_roles = dict(col_roles)\n"
+                "            for c in (self.spec.get('known_future_specs') or []):\n"
+                "                if isinstance(c, dict) and c.get('name'):\n"
+                "                    fut_roles[str(c['name'])] = str(c.get('role') or '')\n"
+                "            pairings = dict(self.spec.get('future_pairings') or {})\n"
+                "            fcols = list(self.spec.get('known_future_columns') or [])\n"
+                "            for fc in fcols:\n"
+                "                pcol = pairings.get(fc, fc)\n"
+                "                if pcol in self._past_stats:\n"
+                "                    med, sd = self._past_stats[pcol]\n"
+                "                    self._fut_buckets[_bucket(fut_roles.get(fc, ''))].append((fc, pcol, med, sd))\n"
+                "                elif isinstance(future, dict) and fc in future:\n"
+                "                    fa = np.asarray(future[fc], dtype=np.float64)\n"
+                "                    fin = fa[np.isfinite(fa)]\n"
+                "                    if fin.size:\n"
+                "                        sd = float(np.std(fin))\n"
+                "                        if math.isfinite(sd) and sd > 1e-8:\n"
+                "                            b_key = _bucket(fut_roles.get(fc, ''))\n"
+                "                            self._fut_buckets[b_key].append((fc, None, float(np.median(fin)), sd))\n\n"
+                "    def fit(self, history, future=None):\n"
+                "        self._fitted = False\n"
+                "        self._exog_buckets = {b: [] for b in ROLE_BUCKETS}\n"
+                "        self._past_stats = {}\n"
+                "        self._fut_buckets = {b: [] for b in ROLE_BUCKETS}\n"
+                "        self._ensure_fit(history, future)\n\n"
+                "    def _role_exog_tail(self, history):\n"
+                "        out = np.zeros(len(ROLE_BUCKETS) * 4, dtype=np.float64)\n"
+                "        n = len(history)\n"
+                "        if n == 0:\n"
+                "            return out\n"
+                "        for bi, b in enumerate(ROLE_BUCKETS):\n"
+                "            zs, dzs = [], []\n"
+                "            for col, med, sd in self._exog_buckets[b]:\n"
+                "                if col not in history.columns:\n"
+                "                    continue\n"
+                "                arr = history[col].to_numpy(dtype=np.float64, copy=False)\n"
+                "                c0 = float(arr[-1])\n"
+                "                if not math.isfinite(c0):\n"
+                "                    continue\n"
+                "                c1 = float(arr[-2]) if n >= 2 else c0\n"
+                "                zs.append(max(-10.0, min(10.0, (c0 - med) / sd)))\n"
+                "                dzs.append(max(-10.0, min(10.0, (c0 - c1) / sd)) if math.isfinite(c1) else 0.0)\n"
+                "            if zs:\n"
+                "                base = bi * 4\n"
+                "                out[base] = float(np.mean(zs))\n"
+                "                out[base + 1] = float(np.std(zs)) if len(zs) >= 2 else 0.0\n"
+                "                out[base + 2] = float(np.mean(dzs)) if dzs else 0.0\n"
+                "                out[base + 3] = float(max(abs(v) for v in dzs)) if dzs else 0.0\n"
+                "        return out\n\n"
+                "    def _role_future_tail(self, history, future, h):\n"
+                "        out = np.zeros(len(ROLE_BUCKETS) * 3, dtype=np.float64)\n"
+                "        if future is None or h < 1:\n"
+                "            return out\n"
+                "        n = len(history)\n"
+                "        for bi, b in enumerate(ROLE_BUCKETS):\n"
+                "            fzs, fdzs, pdzs = [], [], []\n"
+                "            for fc, pcol, med, sd in self._fut_buckets[b]:\n"
+                "                col_vals = None\n"
+                "                if hasattr(future, 'columns') and fc in future.columns:\n"
+                "                    col_vals = future[fc].to_numpy(dtype=np.float64, copy=False)\n"
+                "                elif isinstance(future, dict) and fc in future:\n"
+                "                    col_vals = np.asarray(future[fc], dtype=np.float64)\n"
+                "                if col_vals is None or col_vals.size < h:\n"
+                "                    continue\n"
+                "                fv = float(col_vals[h - 1])\n"
+                "                if not math.isfinite(fv):\n"
+                "                    continue\n"
+                "                fz = max(-10.0, min(10.0, (fv - med) / sd))\n"
+                "                pv = None\n"
+                "                if pcol and pcol in history.columns and n > 0:\n"
+                "                    raw_pv = float(history[pcol].iloc[-1])\n"
+                "                    if math.isfinite(raw_pv):\n"
+                "                        pv = raw_pv\n"
+                "                if pv is not None:\n"
+                "                    fdz = max(-10.0, min(10.0, (fv - pv) / sd))\n"
+                "                elif h > 1 and math.isfinite(float(col_vals[0])):\n"
+                "                    fdz = max(-10.0, min(10.0, (fv - float(col_vals[0])) / sd))\n"
+                "                else:\n"
+                "                    fdz = fz\n"
+                "                p_sl = col_vals[:h]\n"
+                "                fin_p = p_sl[np.isfinite(p_sl)]\n"
+                "                p_mean = float(np.mean(fin_p)) if fin_p.size else fv\n"
+                "                ref = pv if pv is not None else med\n"
+                "                pdz = max(-10.0, min(10.0, (p_mean - ref) / sd))\n"
+                "                fzs.append(fz)\n"
+                "                fdzs.append(fdz)\n"
+                "                pdzs.append(pdz)\n"
+                "            if fzs:\n"
+                "                base = bi * 3\n"
+                "                out[base] = float(np.mean(fzs))\n"
+                "                out[base + 1] = float(np.mean(fdzs))\n"
+                "                out[base + 2] = float(np.mean(pdzs))\n"
+                "        return out\n\n"
+                "    def forecast(self, history, future=None):\n"
+                "        self._ensure_fit(history, None)\n"
                 "        targets = list(self.spec.get('targets') or [])\n"
                 "        horizons = [int(h) for h in (self.spec.get('horizons') or [1])]\n"
+                "        task_s, task_sh = _task_season_cfg(self.spec)\n"
                 "        ex_tail = None\n"
-                "        if SHARED_EXOG:\n"
+                "        if ROLE_SEMANTIC_EXOG:\n"
+                "            ex_tail = self._role_exog_tail(history)\n"
+                "        elif SHARED_EXOG:\n"
                 "            cur_v, prev_v = [], []\n"
                 "            n = len(history)\n"
                 "            for ei, col in enumerate(SHARED_EXOG):\n"
@@ -4881,13 +6220,20 @@ class EvolverTools:
                 "            ex_z = np.clip((cur_a - EXOG_MED) / EXOG_STD, -10.0, 10.0)\n"
                 "            ex_dz = np.clip((cur_a - prev_a) / EXOG_STD, -10.0, 10.0)\n"
                 "            ex_tail = np.concatenate([ex_z, ex_dz], axis=0)\n"
+                "        fut_by_h = (\n"
+                "            {h: self._role_future_tail(history, future, h) for h in horizons}\n"
+                "            if ROLE_SEMANTIC_FUTURE\n"
+                "            else {}\n"
+                "        )\n"
                 "        rows, meta = [], []\n"
                 "        for t_name in targets:\n"
                 "            series = history[t_name].to_numpy(dtype=np.float64, copy=False)\n"
                 "            for h in horizons:\n"
-                "                f, last, scale = _feat(series, h, t_name)\n"
+                "                f, last, scale = _feat(series, h, t_name, task_s, task_sh)\n"
                 "                if ex_tail is not None:\n"
                 "                    f = np.concatenate([f, ex_tail], axis=0)\n"
+                "                if ROLE_SEMANTIC_FUTURE:\n"
+                "                    f = np.concatenate([f, fut_by_h[h]], axis=0)\n"
                 "                rows.append(f)\n"
                 "                meta.append((t_name, last, scale))\n"
                 "        X = np.asarray(rows, dtype=np.float64)\n"
@@ -4933,6 +6279,10 @@ class EvolverTools:
                 cancel_override=cancel_override,
                 budget_event=budget_event,
                 total_seconds_cap=task_total_cap,
+                run_probes=bool(
+                    scope == "full"
+                    and getattr(getattr(self, "suite_gates", None), "require_probes", False)
+                ),
             )
             res = self._screen_result(label, uq_reports, reference, task_groups=task_groups)
             completed_uq = [
@@ -6912,6 +8262,19 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
             if gates.max_horizon_loss
             else []
         ),
+        *(
+            ["- 所有声明了反事实物理探针的任务必须通过探针检查（`require_probes = true`）；"]
+            if getattr(gates, "require_probes", False)
+            else []
+        ),
+        *(
+            [
+                f"- 所有声明了诊断检查的任务，裁剪前物理/约束违例率不得超过 "
+                f"{gates.max_diagnostic_violation_rate:.2%}（`max_diagnostic_violation_rate`）。"
+            ]
+            if getattr(gates, "max_diagnostic_violation_rate", None) is not None
+            else []
+        ),
         "",
         *([fast_track_note.strip(), ""] if fast_track_note.strip() else []),
         "通过的候选中增益最大的一个成为新的在任版本。在任版本在以后的每一代都会重新运行，它的成绩估计会越来越准。"
@@ -7853,7 +9216,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          playbook_dead_ends=exp_artifacts["playbook_dead_ends"],
                          relay_stage=relay_stage_num,
                          fast_track_active=bool(fast_track_note),
-                         model_context=model_context if mode_b else None)
+                         model_context=model_context if mode_b else None,
+                         suite_gates=suite.gates if suite is not None else None)
     for candidate, base_lbl in seeded_bases.items():
         tools.bases[candidate] = base_lbl
         if candidate in seeded_scopes:
@@ -8029,6 +9393,8 @@ def _names(view: dict[str, Any], incumbent: Harness) -> dict[str, str]:
 __all__ = ["COLD_START_NAIVE_LOCAL_SCORE", "HARD_OVERLAP_EDITS", "METHOD_RESEARCH_MODES", "NAMES",
            "EvolverSettings", "EvolverTools",
            "archive_readme", "archive_versions", "bloat_warnings", "brief", "copy_tree", "dead_ends",
-           "edit_lines", "edit_overlap", "evolver_follow_up", "forbidden_terms", "hook_problems",
+           "edit_lines", "edit_overlap", "evaluate_program_diagnostics", "evolver_follow_up",
+           "forbidden_terms", "hook_problems",
            "instruction_warnings", "is_scalar_only_template_diff", "known_versions", "non_template_shell_digest",
-           "patch_lines", "placeholder_proposal", "run_evolver"]
+           "patch_lines", "placeholder_proposal", "probe_failure_summary", "run_evolver",
+           "run_program_counterfactual_probes"]

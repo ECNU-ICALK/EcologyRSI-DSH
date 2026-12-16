@@ -30,4 +30,5 @@ SUITES = (
     HERE / "suites" / "climate_wide.toml",
     HERE / "suites" / "climate_wide_2.toml",
     HERE / "suites" / "control_climate.toml",
+    HERE / "suites" / "control_climate_compact.toml",
 )

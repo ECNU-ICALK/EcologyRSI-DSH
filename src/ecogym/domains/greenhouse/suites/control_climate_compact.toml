@@ -1,0 +1,33 @@
+# Trimmed Greenhouse v2 Control World Model suite: 4 full-spectrum train + 2 high-dynamic holdouts.
+#
+# Compact fast-iteration greenhouse control suite retaining full cross-crop diversity
+# (2 AGC 2018 cucumber + 2 AGC 2019 tomato) and both high-dynamic holdout compartments
+# (Sonoma, Automatoes), with counterfactual probe and psychrometric diagnostic gating enabled.
+id = "greenhouse.control.compact@1"
+title = "温室控制世界模型精简套件（四训练隔间、双高动态留出、探针门控）：两季作物、六隔间"
+repeats = 2
+notes = """
+Compact Greenhouse v2 Control World Model suite for fast evolution cycles.
+Training (4): cucumber 2018 AiCU & DeepGreens; tomato 2019 AICU & Digilog.
+Holdout (2, high-dynamic): cucumber 2018 Sonoma; tomato 2019 Automatoes.
+Enforces counterfactual monotonicity probes and pre-clip psychrometric violation caps.
+"""
+train = [
+    "greenhouse.agc2018.cucumber.control_climate@1",
+    "greenhouse.agc2018.cucumber.control_climate@1:DeepGreens",
+    "greenhouse.agc2019.tomato.control_climate@1",
+    "greenhouse.agc2019.tomato.control_climate@1:Digilog",
+]
+holdout = [
+    "greenhouse.agc2018.cucumber.control_climate@1:Sonoma",
+    "greenhouse.agc2019.tomato.control_climate@1:Automatoes",
+]
+
+[gates]
+test = "t"
+min_delta = 0.005
+confidence = 0.95
+resamples = 2000
+task_cap = 0.03
+require_probes = true
+max_diagnostic_violation_rate = 0.05

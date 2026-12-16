@@ -1,0 +1,54 @@
+# Flagship 5-Domain Ecological Control World Model suite (Config B, N=10 train + native LODO Bioreactor).
+#
+# Adds USGS Continuous Hourly River (1h x 2) to Config A's 4 domains -> N=10 training tasks:
+#   - Breaks the "only greenhouse is 1h" frequency confound (4 hourly tasks across Greenhouse + USGS,
+#     6 daily tasks across Microcosm + NEON + ResOpsUS).
+#   - Provides full Bonferroni-adjusted signed-rank statistical power up to k=4 candidates (2^-10 < 0.025/4).
+#   - Holdout evaluates 2 unseen OOD sites/folds from EVERY training domain (10 in-domain OOD) PLUS
+#     native Leave-One-Domain-Out (LODO) zero-shot generalization on Jena WWTP Bioreactor (1h).
+id = "ecology.world_model.5domain@1"
+title = "五领域旗舰生态控制世界模型（Config B，10 训练 + 生物反应器 LODO 留出、符号秩检验）"
+repeats = 2
+notes = """
+Config B flagship 5-domain Ecological Control World Model (N=10 train, breaks 1h frequency confound):
+Train (10 = 2 per domain): Greenhouse v2 (AiCU, Digilog, 1h), Microcosm v2 (B1_OOD_A, B2_OOD_A, 1d),
+NEON Lakes (NEON_BARC, NEON_CRAM, 1d), ResOpsUS Reservoirs (RES_SHASTA, RES_FONTANA, 1d),
+USGS Hourly Rivers (USGS_01463500, USGS_02301500, 1h).
+Holdout (11 = 10 in-domain OOD + 1 native LODO unseen domain):
+Sonoma, Automatoes, B1_OOD_B, B2_OOD_B, NEON_PRLA, NEON_TOOK, RES_FOLSOM, RES_HOOVER,
+USGS_06934500, USGS_14211720, plus LODO bioreactor.jena.aeration@1 (WWTP_JENA_MAIN, 1h).
+"""
+train = [
+    "greenhouse.agc2018.cucumber.control_climate@1",
+    "greenhouse.agc2019.tomato.control_climate@1:Digilog",
+    "microcosm.b1.control@1:B1_OOD_A",
+    "microcosm.b2.control@1:B2_OOD_A",
+    "aquatics.neon.lakes@1",
+    "aquatics.neon.lakes@1:NEON_CRAM",
+    "hydrology.resopsus.reservoir@1",
+    "hydrology.resopsus.reservoir@1:RES_FONTANA",
+    "aquatics.usgs.river@1",
+    "aquatics.usgs.river@1:USGS_02301500",
+]
+holdout = [
+    "greenhouse.agc2018.cucumber.control_climate@1:Sonoma",
+    "greenhouse.agc2019.tomato.control_climate@1:Automatoes",
+    "microcosm.b1.control@1:B1_OOD_B",
+    "microcosm.b2.control@1:B2_OOD_B",
+    "aquatics.neon.lakes@1:NEON_PRLA",
+    "aquatics.neon.lakes@1:NEON_TOOK",
+    "hydrology.resopsus.reservoir@1:RES_FOLSOM",
+    "hydrology.resopsus.reservoir@1:RES_HOOVER",
+    "aquatics.usgs.river@1:USGS_06934500",
+    "aquatics.usgs.river@1:USGS_14211720",
+    "bioreactor.jena.aeration@1",
+]
+
+[gates]
+test = "signed_rank"
+min_delta = 0.005
+confidence = 0.95
+resamples = 2000
+task_cap = 0.03
+require_probes = true
+max_diagnostic_violation_rate = 0.05

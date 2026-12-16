@@ -5,8 +5,8 @@
 ![ecogym 0.6.0](https://img.shields.io/badge/ecogym-0.6.0-2ea44f)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![macOS & Linux](https://img.shields.io/badge/sandbox-macOS%20%26%20Linux-555555)
-![Domains: Greenhouse & Microcosm](https://img.shields.io/badge/domains-Greenhouse%20%26%20Microcosm-0e8a16)
-![Tests: 842+ passed](https://img.shields.io/badge/tests-842%2B%20passed-2ea44f)
+![Domains: 5 Ecological Domains](https://img.shields.io/badge/domains-5%20Ecological%20Domains-0e8a16)
+![Tests: 900+ passed](https://img.shields.io/badge/tests-900%2B%20passed-2ea44f)
 ![DeepSeek Harness 0.2.2-rc.5](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-4d6bfe)
 
 ecogym 是一个面向生态与农业时间序列预测的**自进化研究训练场**。给定一组生态预测任务（如温室室内气候 1/6/24 小时预报，或微宇宙藻类群落 1–3 天多种群丰度预报），框架会持续运转两层闭环：
@@ -28,8 +28,8 @@ ecogym 是一个面向生态与农业时间序列预测的**自进化研究训�
 - **统计严谨的采纳与 Bonferroni 检验力保护**：支持小样本 N=8 符号秩检验的 `effective_relay_finalists` 自动终审名额收紧、负校准未复核亚军过滤、本地可见预筛（`select_local_finalists`）与单任务否决，防止多候选稀释检验力。
 - **有限宽度 Top-K 束进化 × 代内小批接力**：`--beam-width 2..4` 将固定候选预算均分给 Top-K 互异精英父代并行推进而不膨胀回合数；`--relay-stages 2|3` 在互补小批任务上快筛并支持中间阶段踏脚石跨批复核，两者联用时自动预留携带槽位保活束宽。
 - **可验证进化经验闭环（VEEL）**：每代自动生成分组数据图谱（`data_atlas.md`）、四维归因账本（`attribution_ledger.md`）、演化谱系（`lineage_chain.md`）、试验日志（`trial_journal.md`）与防幻觉经验库（`experience_bank.md`），内置冷启动基线错配检测（`local_baseline_mismatch`）防止误证伪核心机制。
-- **双内置生态领域（微宇宙开箱即跑）**：框架代码严格零领域硬编码，内置**温室气候**（AGC 2018 黄瓜 + 2019 番茄）与**微宇宙藻类群落**（内嵌实验 CSV，零额外下载开箱即跑）两个领域及跨领域套件。
-- **v2 可控生态世界模型（双域统一 `known_future` 范式，v1 零破坏）**：完整保留全部 v1 数据集与 `@1` 基准（`ecogym.frame/1` 与 `tests/ecogym/golden/*.json` SHA-256 金标准逐位锁定），新增统一世界模型范式（`当前状态 + 未来控制序列 known_future -> 未来状态`），支持 3D `vintages` 天气预报账本、零泄漏边界掩码、目标时刻与 `interval_any` 跨时距分层、反事实单调性探针、失效/未通知控制突袭压测、非共线热力学/生态不变量诊断，以及内置 TSFM 工具层（Chronos-2/3）`col_{ci}` 历史↔未来配对协变量键对齐。
+- **五大内置生态领域（微宇宙开箱即跑，15 个任务套件）**：框架代码严格零领域硬编码，内置**温室气候**（AGC 2018/2019）、**微宇宙藻类群落**（内嵌 CSV 零下载开箱即跑）、**淡水水域 Aquatics**（USGS 连续小时河流 + NEON EFI 湖河/NOAA GEFS）、**水文水库 Hydrology**（ResOpsUS + Caravan/CARS）与**污水处理生物反应器 Bioreactor**（Jena WWTP 曝气控制，原生 LODO 零样本留出域）五大领域及多域 LODO 联合套件。
+- **v2 可控生态世界模型与多域进化门控（v1 零破坏）**：完整保留全部 v1 数据集与 `@1` 基准（`ecogym.frame/1` 与 `tests/ecogym/golden/*.json` SHA-256 金标准逐位锁定），新增统一世界模型范式（`当前状态 + 未来控制序列 known_future -> 未来状态`），支持 3D `vintages` 预报账本、零泄漏边界掩码、目标时刻/`interval_any` 分层、反事实探针、失效/未通知控制压测、物理/生态不变量诊断与 TSFM `col_{ci}` 协变量键对齐；外循环同步接入 **`SuiteGates` 探针与诊断违约硬门控**（`require_probes` / `max_diagnostic_violation_rate`）、**多域动态 `data_atlas.md`（含可见集 `known_future` 探查）**，以及 **Mode B 跨领域独立模型每任务 `season_steps` 与角色语义 + `fit_future` 特征表示**。
 - **跨平台隔离沙箱与 Colab 远程代理**：支持 macOS `sandbox-exec` 与 Linux `bwrap` 隔离沙箱；所有模型调用经本机网关转发（支持 FIFO 排队、AIMD 429 退避、精确 `lost_seconds` 卡顿记账与超时重跑），真实密钥绝不进入沙箱；支持 `ecogym dsh remote` 直连远程 Colab/Linux `ecogym serve`。
 - **哈希链账本与可视化诊断面板**：全部事件写入只追加、带哈希链的 SQLite 账本（`ecogym verify` 同时检测哈希篡改与序号空缺），支持随时中断与冻结计划续跑；DSH 面板提供按代曲线、逐任务热图、回合轨迹、代内接力表、版本谱系与实时进度视图。
 
@@ -37,8 +37,8 @@ ecogym 是一个面向生态与农业时间序列预测的**自进化研究训�
 
 ## 目录
 
-- [数据集、划分与评测指标](#数据集划分与评测指标)：4 份 v1 预测数据集 + 4 份 v2 可控世界模型数据集、时间 × 任务双重训练/验证/测试划分、三层评测指标与判定标准
-- [实测结果](#实测结果)：双域自主进化实测、双域外部 SOTA 基线横向对比与 v2 可控世界模型开发期基线验证
+- [数据集、划分与评测指标](#数据集划分与评测指标)：5 大领域 12 份数据集（4 份 v1 预测 + 8 份 v2 可控世界模型）、15 个任务套件、双重防泄漏划分与三层门控
+- [实测结果](#实测结果)：双域自主进化实测、v1 外部基线（124 项）与 v2 可控世界模型 L4 外部基线（118 项）及反事实探针实证
 - [面板预览](#面板预览dsh生态进化插件)
 - [快速开始](#快速开始)
 - [核心概念](#核心概念)
@@ -59,7 +59,7 @@ ecogym 是一个面向生态与农业时间序列预测的**自进化研究训�
 
 一句话概括任务：**给智能体生态系统的历史观测，让它写出严格因果的预测程序预测未来若干步指标；再在「时间 × 任务」双重防泄漏划分上，用相对朴素基线的误差降幅（`skill`）与统计检验评判每一代 Harness 的真实泛化能力。**
 
-### 1. 内置数据集（2 大领域、v1 预测 + v2 可控世界模型）
+### 1. 内置数据集（5 大领域、v1 预测 + v2 可控世界模型，共 12 份）
 
 #### 1.1 v1 生态时间序列预测数据集（SHA-256 金标准逐位锁定，零破坏）
 
@@ -80,9 +80,14 @@ ecogym 是一个面向生态与农业时间序列预测的**自进化研究训�
 | **`agc_tomato_2019_v2`**<br>温室控制世界模型 | [AGC 2019](https://doi.org/10.4121/uuid:88d22c60-21b3-4ea8-90db-20249a5be2a7)（需下载）<br>`1h`（5 分钟预聚合清洗），166 天 | **5 隔间**（`AICU`/`Automatoes`/`Digilog`/`IUACAAS`/`TheAutomators`） | **3 × 3 = 9 格**：同上；`h = 1, 6, 24h` | 同上 4 原子 `*_sp` + 3D NWP；严格隔离 `*_vip`（`controller_vip`）与辐射联锁 `lighting_setpoint`（`reactive_action`）仅作历史输入 |
 | **`microcosm_algae_b1_2026_v2`**<br>微宇宙控制世界模型 | **已内嵌，开箱即跑**<br>`1d`，每实例 168 孔（21 群落 × 8 处理，零切孔 `48/32/32/32/24`） | **3 等长实例**：`B1_POOLED` + 互补正交 `B1_OOD_A` / `B1_OOD_B` | **5 × 3 = 15 格**：5 种微藻 `log₁₀(1+计数)`；`h = 1, 2, 3d` | 统一原子逐日 `dilution_event`（Day 7 为 1）+ 未来温×光×磷 `environment`；`B1_OOD_A/B` 测 100% 未知控制组合外推 |
 | **`microcosm_algae_b2_2026_v2`**<br>微宇宙控制世界模型 | **已内嵌，开箱即跑**<br>`1d`，每实例 320 孔（20 活跃群落 × 16 处理，零切孔 `96/64/48/64/48`） | **3 等长实例**：`B2_POOLED` + 互补正交 `B2_OOD_A` / `B2_OOD_B` | **4 × 3 = 12 格**：4 活跃微藻 `log₁₀(1+cells/mL)`（排除 S3）；`h = 1, 2, 3d` | 同上原子逐日 `dilution_event` + 光色×N/P×光强未来控制；`B2_OOD_A/B` 测未知组合与 `3ND/6ND` 插值 / `9ND` 外推 |
+| **`usgs_river_hourly`**<br>淡水水域 · USGS 河流 | [USGS OGC API](https://api.waterdata.usgs.gov/ogcapi/v0/)（`fetch.py`）<br>`1h` UTC（15m 预清洗、零 DST 跳表） | **10 独立实测低冰流域站**（`01463500`/`01646500`/`02110500`/`02301500`/`02336300`/`03378500`/`08062500`/`11447650` + 留出 `06934500`/`14211720`） | **3 × 3 = 9 格**：`water_temperature`、`dissolved_oxygen`、`log1p_discharge`；`h = 1, 6, 24h` | 3D NWP `(N, 24)` + 可选上游大坝下泄 `upstream_release_log1p`（自流站自动跳过）；`storm_flow_flag` 分层与亨利定律 `water_physics@1` 诊断 |
+| **`neon_aquatics_daily`**<br>淡水水域 · NEON 湖河 | [NEON EFI + NOAA GEFS](https://sdsc.osn.xsede.org/bio230014-bucket01/challenges/targets/project_id=neon4cast/duration=P1D/aquatics-targets.csv.gz)（`fetch.py`）<br>`1d` | **10 实测 `chla` 站点**（7 湖泊 + 3 非涉水河流；涉水溪流 `NEON_POSE` 仅 2 目标，绝不伪造 `chla`） | **3 × 3 = 9 格**（`lakes@1`：`T/DO/chla`）或 **2 × 3 = 6 格**（`thermal_do@1`）；`h = 1, 3, 7d` | 真实 NOAA GEFS 3D `(N, 7)` 预报（自动 `K→°C` 与降水通量换算）+ 年周期日历；`aquatic_event_flag` 分层与 `water_physics@1` 诊断 |
+| **`resopsus_reservoir_daily`**<br>水文水库 · ResOpsUS | [ResOpsUS](https://doi.org/10.5281/zenodo.5893641) + [Caravan/CARS](https://doi.org/10.5281/zenodo.6578598)（`fetch.py`）<br>`1d` | **10 座跨气候美国水库**（`RES_SHASTA`..`RES_HOOVER`） | **2 × 3 = 6 格**：`inflow_m3s` + `storage_mcm`（入库流量严禁进未来）；`h = 1, 3, 7d` | 人工下泄决策 `outflow_m3s`（`action`）+ 7 天 3D NWP `(N, 7)`；`interval_any` `high_release_flag` 分层与 `water_balance@1` 诊断 |
+| **`jena_wwtp_hourly`**<br>生物反应器 · Jena WWTP | [Jena WWTP](https://doi.org/10.5281/zenodo.24832738)（CC-BY-4.0，`fetch.py`）<br>`1h` UTC（15m 预清洗、零 DST） | **原生 LODO 零样本留出域**（`WWTP_JENA_MAIN`） | **3 × 3 = 9 格**：`dissolved_oxygen`、`ammonium_n`、`nitrate_n`；`h = 1, 6, 24h` | 原子曝气供气 `aeration_airflow`（`action`；进水流量 `influent_flow` 严禁进未来）；`aeration_override_flag` 目标时刻分层与 `nitrification@1` 诊断 |
 
 - **温室 v2 世界模型机制**：`greenhouse_tables` 加载器在小时聚合前完成 **5 分钟预聚合清洗**（`CO₂` `0/300 ppm` 关闭哨兵、`PipeLow=0°C` 关闭管温、2019 `Cum_irr` 午夜归零与跨作物单位对齐）；Wageningen 6 小时同化周期（`00/06/12/18 Europe/Amsterdam`）+ **晴空指数 $k_t$ 物理有界**（夜间严零、周期内逐位一致防滑动均值作弊、1/6/24h RMSE 单调退化）的 3D NWP `vintages`；跨作物统一 **4 个原子设定值动作**（`heating_setpoint`/`ventilation_setpoint`/`humidity_deficit_setpoint`/`co2_setpoint_effective`，`reactive_action`/`controller_vip`/`crop_state`/`outcome`/`audit` 严格隔离）；主目标 `T / VPD / CO₂` 配套 `greenhouse.psychrometrics@1` **非共线重构 `RH` / 守恒 `AH` 与裁剪前热力学违约（$0 \le \text{VPD} \le e_s(T)$）诊断**；`override_flag` 目标时刻 **`Routine/Override` 分层**、5 项**反事实物理单调性探针**与 **`Stale-Schedule`（昨日设定值替换）突袭压测**；内置 TSFM 工具层（Chronos-2/3）通过 **`col_{ci}` 历史↔未来协变量键对齐**保留配对通道并规避冬季分位缩尾断崖。详见 [温室 v2 领域说明](src/ecogym/domains/greenhouse/knowledge_control.md)。
 - **微宇宙 v2 世界模型机制**：移除 v1 时距硬编码前瞻列，统一为单列原子逐日 **`dilution_event`**（`role="action"`）+ 未来实验环境控制（`role="environment"`）；采用社区外层、处理内层的 15 天孔槽（12 天有效 + 3 天 `NaN` 隔离带），提供**零切孔跨工况联合**（`B1_POOLED`/`B2_POOLED`）与 **100% 未知控制组合外推**（Resolution III $2^{3-1}$ 互补半因子 `B1_OOD_A/B` 与满秩 8-vs-8 `B2_OOD_A/B`），完整保持 v1 封存群落隔离且五段均覆盖全部物种；启用 **`strata_mode="interval_any"` 跨时距稀释冲击分层**（`h=1` Day 6、`h=2` Days 5–6、`h=3` Days 4–6）；配套 **`perturb_mode="step_1"` 单步稀释脉冲与 `condition_gt`/`condition_eq` 接种条件过滤**的生态反事实探针（B1 16 项 / B2 14 项）、`microcosm.ecology@1` **裁剪前越界/未接种严零与群落总密度重构诊断**，以及 `Bench.evaluate_future_ablation` **未通知稀释（Unannounced-Dilution）压测**。详见 [微宇宙 v2 领域说明](src/ecogym/domains/microcosm/knowledge_control.md)。
+- **水域 / 水文 / 生物反应器三新域机制**：全部共享同一零泄漏 `known_future` 契约与物理探针体系——**Aquatics**（`aquatics.hydro_thermal@1` + `aquatics.water_physics@1`）打通小时级 USGS 河流（打破“仅温室为 1h”频域混淆）与日尺度 NEON 真实 NOAA GEFS 3D 预报；**Hydrology**（`hydrology.reservoir_balance@1` + `hydrology.water_balance@1`）将入库径流与库容联合建模且严格隔离未来入库流量，检验防洪混杂下的真实下泄因果方向（`outflow → storage -1`、`outflow → inflow 0`、`precip → inflow +1`）；**Bioreactor**（`bioreactor.aeration_control@1` + `bioreactor.nitrification@1`）以市政污水处理厂活性污泥曝气过程作为跨领域 **LODO 零样本留出域**，校验 PID 闭环混杂下的硝化化学计量单调性（`airflow → DO +1 / NH4 -1 / NO3 +1`）与 DIN 守恒。详见 [水域](src/ecogym/domains/aquatics/knowledge.md)、[水文](src/ecogym/domains/hydrology/knowledge.md) 与 [生物反应器](src/ecogym/domains/bioreactor/knowledge.md) 领域说明。
 
 ### 2. 训练 / 验证 / 测试双重防泄漏划分
 
@@ -104,17 +109,23 @@ flowchart LR
 | **`validation`**（封存测试 1 · 验收前不可见） | `527h`（`406` 起点） | `772h`（`651` 起点） | 8 孔 / 4 群落（`64` 起点） | 8 孔 / 4 群落（`44–64` 起点） |
 | **`final_test`**（封存终测 · `val` 后开启） | `528h`（`407` 起点） | `773h`（`702` 起点） | 6 孔 / 3 群落（`48` 起点） | 6 孔 / 3 群落（`34–48` 起点） |
 
-**维度 B（任务套件训练 / 留出划分）**：进化只在 `train` 上迭代，结束后在未见过的 `holdout` 与封存期上做一次性配对验证（账本自动阻断跨套件留出泄漏）：
+**维度 B（任务套件训练 / 留出划分，共 15 个内置套件）**：进化只在 `train` 上迭代，结束后在未见过的 `holdout`（含跨领域原生 LODO 零样本未见域）与封存期上做一次性配对验证（账本自动阻断跨套件留出泄漏）：
 
-| 任务套件 ID | 划分规模 | 训练任务（`train`） | 留出任务（`holdout`） | 采纳检验 |
+| 任务套件 ID | 划分规模 | 训练任务（`train`） | 留出任务（`holdout`） | 采纳检验与门控 |
 | --- | --- | --- | --- | --- |
-| `greenhouse.wide.climate@2`（推荐） | **8 训练 / 2 留出** | 2018 `AiCU/DeepGreens/Croperators/iGrow` + 2019 `AICU/Automatoes/Digilog/TheAutomators` | 2018 `Sonoma`、2019 `IUACAAS` | `repeats=2`，符号秩 95% |
-| `microcosm.community@1`（推荐·内嵌） | **8 训练 / 4 留出** | B1 `T25_L0/T35_L0/T25_L9` + B2 `RD_N100/RD_N001/BU_N100/RB_N001/WT_L0_L3` | B1 `T35_L9`、B2 `BU_N001/RB_N100/WT_L6_L9` | `repeats=2`，符号秩 95% |
-| `ecology.cross_domain@1` | **8 训练（4 温室 + 4 微宇宙）/ 6 留出** | 两域各 4 核心任务 | 两域共 6 留出任务 | `repeats=2`，符号秩 95% |
-| `ecology.all@1` / `greenhouse.climate@1` | `16 / 6`（全领域）与 `4 / 6`（轻量温室） | 合并全部训练任务 / 4 核心温室隔间 | 全部 6 留出 / 其余 6 隔间 | 符号秩 / 配对 t 95% |
-| `greenhouse.control.climate@1`（v2 温室控制） | **8 训练 / 2 高动态留出** | 2018 `AiCU/DeepGreens/Croperators/iGrow` + 2019 `AICU/Digilog/IUACAAS/TheAutomators` | 2018 `Sonoma`、2019 `Automatoes` | `repeats=2`，符号秩 95% |
-| `microcosm.control.world_model@1`（v2 微宇宙控制·内嵌） | **4 训练 / 2 OOD 留出** | `B1_POOLED`、`B1_OOD_A`、`B2_POOLED`、`B2_OOD_A` | `B1_OOD_B`、`B2_OOD_B` | `repeats=2`，配对 t 95% |
-| `ecology.control.cross_domain@1`（v2 跨领域控制） | **8 训练（4 温室 v2 + 4 微宇宙 v2）/ 4 留出** | 2018 `AiCU/DeepGreens` + 2019 `AICU/Digilog` + `B1/B2_POOLED` + `B1/B2_OOD_A` | `Sonoma`、`Automatoes`、`B1_OOD_B`、`B2_OOD_B` | `repeats=2`，符号秩 95% |
+| `greenhouse.wide.climate@2`（v1 推荐） | **8 训练 / 2 留出** | 2018 `AiCU/DeepGreens/Croperators/iGrow` + 2019 `AICU/Automatoes/Digilog/TheAutomators` | 2018 `Sonoma`、2019 `IUACAAS` | `repeats=2`，符号秩 95% |
+| `microcosm.community@1`（v1 推荐·内嵌） | **8 训练 / 4 留出** | B1 `T25_L0/T35_L0/T25_L9` + B2 `RD_N100/RD_N001/BU_N100/RB_N001/WT_L0_L3` | B1 `T35_L9`、B2 `BU_N001/RB_N100/WT_L6_L9` | `repeats=2`，符号秩 95% |
+| `ecology.cross_domain@1`（v1 双域） | **8 训练（4 温室 + 4 微宇宙）/ 6 留出** | 两域各 4 核心任务 | 两域共 6 留出任务 | `repeats=2`，符号秩 95% |
+| `ecology.all@1` / `greenhouse.wide.climate@1` / `greenhouse.climate@1`（v1 其余） | `16/6`、`8/2`、`4/6` | 全领域合并 / 8 隔间 t 版 / 4 隔间轻量版 | 6 留出 / 2 留出 / 6 留出 | 符号秩 / 配对 t 95% |
+| `greenhouse.control.climate@1`（v2 温室） | **8 训练 / 2 高动态留出** | 2018 `AiCU/DeepGreens/Croperators/iGrow` + 2019 `AICU/Digilog/IUACAAS/TheAutomators` | 2018 `Sonoma`、2019 `Automatoes` | 符号秩 95% + 探针 + 诊断≤5% |
+| `greenhouse.control.compact@1`（v2 温室精简） | **4 训练 / 2 高动态留出** | 2018 `AiCU/DeepGreens` + 2019 `AICU/Digilog` | 2018 `Sonoma`、2019 `Automatoes` | 配对 t 95% + 探针 + 诊断≤5% |
+| `microcosm.control.world_model@1`（v2 微宇宙·内嵌） | **4 训练 / 2 OOD 留出** | `B1_POOLED`、`B1_OOD_A`、`B2_POOLED`、`B2_OOD_A` | `B1_OOD_B`、`B2_OOD_B` | 配对 t 95% + 探针 + 诊断≤5% |
+| `aquatics.usgs.hourly@1`（v2 水域·小时河流） | **8 训练 / 2 留出流域** | 8 座实测 2023–2024 连续水文站（`01463500`/`01646500`/`02110500`/`02301500`/`02336300`/`03378500`/`08062500`/`11447650`） | `USGS_06934500`、`USGS_14211720` | 符号秩 95% + 探针 + 诊断≤5% |
+| `aquatics.neon.daily@1`（v2 水域·日尺度湖河） | **8 训练 / 2 寒带湖留出** | 8 座实测 `chla` 站点（`BARC/SUGG/BLWA/FLNT/TOMB/CRAM/LIRO/PRPO`） | `NEON_PRLA`、`NEON_TOOK` | 符号秩 95% + 探针 + 诊断≤5% |
+| `hydrology.resopsus.control@1`（v2 水文水库） | **8 训练 / 2 水库留出** | 8 座跨气候水库（`RES_SHASTA`..`RES_ELEPHANT_BUTTE`） | `RES_FOLSOM`、`RES_HOOVER` | 符号秩 95% + 探针 + 诊断≤5% |
+| `ecology.control.cross_domain@1`（v2 双域） | **8 训练（4 温室 + 4 微宇宙）/ 4 留出** | 温室 4 隔间 + 微宇宙 4 池化/OOD 折 | `Sonoma`、`Automatoes`、`B1_OOD_B`、`B2_OOD_B` | 符号秩 95% + 探针 + 诊断≤5% |
+| `ecology.world_model.4domain@1`（Config A·4 域 LODO） | **8 训练（4 域×2）/ 10 留出** | 温室×2 + 微宇宙 OOD×2 + NEON 湖×2 + ResOpsUS×2 | 8 域内 OOD + **2 原生 LODO 未见域**（`bioreactor.jena.aeration@1`、`aquatics.usgs.river@1`） | 符号秩 95% + 探针 + 诊断≤5% |
+| `ecology.world_model.5domain@1`（Config B 旗舰·5 域 LODO） | **10 训练（5 域×2）/ 11 留出** | Config A + **USGS 1h 河流×2**（`USGS_01463500`/`USGS_02301500`，4 个 1h + 6 个 1d） | 10 域内 OOD（含 `USGS_06934500`/`14211720`）+ **原生 LODO 域** `bioreactor.jena.aeration@1` | 符号秩 95%（支持 `k≤4`）+ 探针 + 诊断≤5% |
 
 ### 3. 评测指标与三层门控
 
@@ -124,7 +135,7 @@ flowchart LR
   ```
   直观读数：**`0.00`** 等同朴素基线，**`+0.20` / `+0.40`** 表示 RMSE 较基线降低约 **20% / 40%**，**`-1.00`** 为缺失/崩溃。核心参照线 `expert_equal_history`（与智能体完全等历史的人工专家）：温室 8 训 **`0.1464`**，微宇宙 8 训 **`0.4055`**。
 - **内循环防过拟合（`walk_forward/1`）**：提交须满足 100% 覆盖、通过 `calibration_uq` 有效替换门槛（前 3 次健康检验免费，超出递增 Ladder 惩罚）、3 子窗无严重退化，并在更早折 `calibration_pre` 上保持一致正向增益。
-- **外循环采纳与独立验收（`compare_suite`）**：常规采纳须同时满足平均增益 `delta > 0.005`、95% 符号秩/t 区间下限 `> 0`（多候选按 Bonferroni 校正）且无任一训练任务可信退化 `> 0.03`；确定性快通模式支持全任务零退化 `pareto_improvement`；结束后在 `--holdout` 与 `--sealed`（`validation → final_test`）一次性配对验证。
+- **外循环采纳与独立验收（`compare_suite`）**：常规采纳须同时满足平均增益 `delta > 0.005`、95% 符号秩/t 区间下限 `> 0`（多候选按 Bonferroni 校正）且无任一训练任务可信退化 `> 0.03`；确定性快通模式支持全任务零退化 `pareto_improvement`；当套件启用 v2 硬门控 `require_probes = true` 或 `max_diagnostic_violation_rate`（如 `0.05`）时，任一任务反事实探针失败/崩溃（strict fail-closed）或裁剪前诊断违约率超限均直接拒收（并阻断帕累托绕过）；结束后在 `--holdout` 与 `--sealed`（`validation → final_test`）一次性配对验证。
 
 ---
 
@@ -355,15 +366,62 @@ flowchart LR
 
 </details>
 
-### 3. v2 可控生态世界模型开发期基线验证（仅 `model_selection`，未触碰封存期）
+### 3. v2 可控生态世界模型实测与四轨外部基线对比（Phase 1，Colab L4 GPU，118 项零泄漏实测）
 
-> **声明**：以下全部为**开发期 `model_selection` 隐藏期**的确定性内置基线验证结果（温室 v2 基于本机缓存 dev-split 升级验证，微宇宙 v2 基于内嵌真实实验数据），**全程未触碰 `validation` / `final_test` 封存期**。
+> **零泄漏声明**：以下全部实测均严格限定在**开发期 `model_selection` 隐藏期**（`ecogym.external_baseline/3` 协议，`118/118 valid_ok`、`coverage = 1.000`、`0 errors` + 1 项预期 HF 受限 `TabPFN25_Pooled` 跳过），**全程未触碰 `validation` / `final_test` 封存期**。完整 118 项明细、配对 Wilcoxon 检验与一键 Colab L4 复现见 [`results_v2_control/BENCHMARK_SUMMARY.md`](benchmarks/external_baselines/results_v2_control/BENCHMARK_SUMMARY.md) 与 [`ecogym_baselines_v2_colab.ipynb`](benchmarks/external_baselines/notebooks/ecogym_baselines_v2_colab.ipynb)。
+
+![v2 可控生态世界模型四轨外部基线总览：被动预测技能 vs 反事实探针通过率（model_selection）](docs/images/benchmark-control-v2-overview.png)
+
+- **核心实证发现（被动技能 vs 反事实干预保真度断层）**：引入已知未来控制序列与 NWP 后，被动预测 RMSE 技能在双域均大幅跃升（温室最高 **`+0.2724`**、微宇宙最高 **`+0.2629`**）；但**纯观测训练的 ML 与基础模型在反事实物理/生态干预探针上仅通过 `34%–67%`**，而**物理/机理约束模型达到 `89%–100%`**（`NSM_UDE_Pulse` **`98%`**、`gLV_Abundance_Pulse` **`91%`**、`MAR1_Gompertz_Pulse` **`90%`**、`expert_equal_history` **`100%`**）——直接印证了 v2 套件启用 `require_probes = true` 与 `max_diagnostic_violation_rate = 0.05` 硬采纳门控的必要性。
+
+#### 3.1 温室 v2 可控世界模型（`greenhouse.control.climate@1`：8 训练 + 2 高动态留出 `Sonoma`/`Automatoes`，30/30 `ok`）
+
+![温室 v2 可控世界模型四轨外部基线对比（8 训练隔间与 2 高动态留出隔间）](docs/images/benchmark-control-v2-greenhouse.png)
+
+| 方法 | 轨道 · 口径 | 8 训练隔间 | 2 留出隔间<br>（`Sonoma`/`Automatoes`） | 10 隔间均分 | Δ vs `past_only_eq` | 反事实探针 | 裁剪前违约 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`Chronos3_Small_FutureCov`** | Track I · TSFM · L4 GPU | **`0.4154`** | **`0.4581`** | **`0.4239`** | **`+0.2724`**（10/10, `p=0.0020`） | `47%`（23/49） | `0.00%` |
+| **`Chronos2_FutureCov`** | Track I · TSFM · L4 GPU | `0.3678` | `0.3918` | `0.3726` | `+0.2211`（10/10, `p=0.0020`） | `41%`（20/49） | `0.00%` |
+| **`Online_Chronos2_Future_BiasCal`** | Track III · 在线 TSFM · L4 | `0.3678` | `0.3915` | `0.3726` | `+0.2211`（10/10, `p=0.0020`） | `41%`（20/49） | `0.00%` |
+| **`Online_Control_Ridge`** | Track III · 在线岭回归 · CPU | `0.3172` | `0.3444` | `0.3226` | `+0.1711`（10/10, `p=0.0020`） | **`67%`**（33/49） | `0.05%` |
+| **`TiRex2_Multivar`** | Track I · xLSTM · L4 `sm_89` | `0.3007` | `0.3646` | `0.3135` | `+0.1620`（较 `Univar` `+0.0891`） | `51%`（25/49） | `0.00%` |
+| **`TimesFM25_XReg_Future`** | Track I · TSFM（`bs=1` 守卫） | `0.3123` | `0.2509` | `0.3000` | `+0.1485`（10/10, `p=0.0020`） | `53%`（26/49） | `0.14%` |
+| **`Online_ExtraTrees_Refit` / `Online_CatBoost`** | Track III · 在线树 · CPU | `0.2876` / `0.2814` | `0.2904` / `0.3046` | `0.2882` / `0.2860` | `+0.1367` / `+0.1345` | `41%` / `53%` | `0.00%` |
+| **`TabM_Control` / `Control_Ridge`** | Track II · 表格 DL / 岭回归 | `0.2498` / `0.2505` | `0.2750` / `0.2655` | `0.2549±0.0009` / `0.2535` | `+0.1034` / `+0.1020` | `65%` / **`67%`** | `0.00%` / `0.09%` |
+| **`TabICLv2_Control`** | Track I · 开源 TabFM · L4 | `0.2310±0.0012` | `0.2820±0.0012` | `0.2412±0.0008` | `+0.0897`（9/1, `p=0.0039`） | `49%`（24/49） | `0.00%` |
+| **`Chronos3_Small_Univar` / `TiRex2_Univar`** | Track I · 无协变量 TSFM | `0.2417` / `0.2279` | `0.2207` / `0.2103` | `0.2375` / `0.2244` | `+0.0860` / `+0.0729` | `39%`（19/49） | `0.00%` |
+| **`expert_equal_history`**（`control_profile@1`） | Built-in · 物理符号约束专家 | `0.2321` | `0.2512` | `0.2359` | `+0.0844`（10/10, `p=0.0020`） | **`100%`（49/49）** | **`0.00%`** |
+| **`past_only_expert_equal_history`** | Built-in · 纯历史对照 | `0.1524` | `0.1479` | `0.1515` | `0.0000` | `39%`（19/49） | `0.01%` |
+
+> 精简套件 `greenhouse.control.compact@1`（4 训 + 2 高动态留出）：`Chronos3_Small_FutureCov` **`0.4321`**（留出 `0.4581`）、`TiRex2_Multivar` `0.3271`、`Online_Control_Ridge` `0.3208`、`expert_equal_history` `0.2352`（**100% 29/29 探针**）vs `past_only_eq` `0.1523`。
+
+#### 3.2 微宇宙 v2 可控世界模型（`microcosm.control.world_model@1`：4 训 + 2 OOD 留出 `B1_OOD_B`/`B2_OOD_B`，29/29 `ok` + 1 跳过）
+
+![微宇宙 v2 可控世界模型四轨外部基线对比（跨处理池化与 100% 未知控制组合 OOD 留出）](docs/images/benchmark-control-v2-microcosm.png)
+
+| 方法 | 轨道 · 口径 | 4 训练实例 | 2 OOD 留出<br>（`B1/B2_OOD_B`） | 6 实例均分 | Δ vs `past_only_eq` | 反事实探针 | 裁剪前违约 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`TabPFNv2_Pooled`** | Track I · 开源 TabFM · L4 | **`0.4857±0.0010`** | **`0.4459±0.0010`** | **`0.4725±0.0007`** | **`+0.2629`**（6/6, `p=0.0312`） | `58%`（52/90） | `0.00%` |
+| **`Pooled_ET_Residual`** | Track II · 池化残差树 · CPU | `0.4620±0.0002` | `0.4349±0.0007` | `0.4530±0.0001` | `+0.2434`（6/6, `p=0.0312`） | `34%`（31/90） | `0.00%` |
+| **`ExtraTrees_Online`** | Track III · 在线树 · CPU | `0.4569±0.0003` | `0.4247±0.0004` | `0.4461±0.0002` | `+0.2366`（6/6, `p=0.0312`） | `42%`（38/90） | `0.00%` |
+| **`TabICLv2_Pooled`** | Track I · 开源 TabFM · L4 | `0.4454±0.0009` | **`0.4423±0.0008`** | `0.4443±0.0004` | `+0.2348`（6/6, `p=0.0312`） | `63%`（57/90） | `0.00%` |
+| **`RealMLP_Pooled` / `TabM_Pooled`** | Track II · 表格 DL · L4 | `0.4533` / `0.4369` | `0.4147` / `0.4148` | `0.4404` / `0.4295` | `+0.2309` / `+0.2200` | `58%` / `66%` | `0.00%` |
+| **`EDM_SMap` / `CatBoost_Online`** | Track II 生态 / Track III 在线 | `0.4219` / `0.4129` | `0.3916` / `0.3966` | `0.4118` / `0.4075` | `+0.2023` / `+0.1980` | `68%` / `64%` | `0.00%` |
+| **`NSM_UDE_Pulse`**（SciML 探针冠军） | Track II · 机理神经 ODE | `0.3528` | `0.3300` | `0.3452` | `+0.1357`（超越 `expert_eq`） | **`98%`（88/90）** | **`0.00%`** |
+| **`expert_equal_history`**（`control_growth@1`） | Built-in · 生态符号约束专家 | `0.3484` | `0.3361` | `0.3443` | `+0.1348`（6/6, `p=0.0312`） | **`100%`（90/90）** | **`0.00%`** |
+| **`MiRNN_Masked` / `MAR1_Gompertz_Pulse` / `gLV`** | Track II · 机理生态模型 | `0.3423`/`0.3417`/`0.3237` | `0.3336`/`0.3322`/`0.3119` | `0.3394`/`0.3386`/`0.3198` | `+0.1298` ~ `+0.1102` | **`89%`/`90%`/`91%`** | **`0.00%`** |
+| **`past_only_expert_equal_history`** | Built-in · 纯历史对照 | `0.2120` | `0.2046` | `0.2095` | `0.0000` | `30%`（27/90） | `0.00%` |
+| **`Chronos2_ShortSeq_Control` / `TabPFN25_Pooled`** | Track I · 短序列反证 / HF 受限 | `-0.0874` / `SKIP` | `-0.1004` / `SKIP` | `-0.0917` / `SKIP` | `-0.3013` / — | `30%` / — | `0.00%` / — |
+
+#### 3.3 跨领域 v2 联合套件与内置条件专家验证（`ecology.control.cross_domain@1`）
+
+![跨领域 v2 可控世界模型对比总览（ecology.control.cross_domain@1）](docs/images/benchmark-control-v2-cross-domain.png)
 
 | 领域 / v2 套件 | 内置条件专家 vs 纯历史参照 | 控制条件增益（相对 `past_only_expert`） | 反事实探针通过率 | 非共线 / 生态违约 | 压测退化验证 |
 | --- | --- | --- | --- | --- | --- |
-| **温室 v2（10 隔间）**<br>`greenhouse.control.climate@1` | `greenhouse.control_profile@1`<br>vs `past_only_expert` | **10/10 隔间全胜**<br>8 训均分 **`+0.2307`** vs `+0.1465`（**`+0.0841`**）；2 留出 **`+0.2280`** vs `+0.1353`（**`+0.0928`**）；单隔间增益 `+0.0195 ~ +0.1895` | **10/10 隔间 0 失败**<br>（9 隔间 `5/5`；`Automatoes` `4/5`，高缺失 `ventilation_to_temp` 规范 `skipped_inactive`） | **0 次热力学违约**<br>（10/10 隔间重构 `RH` `+0.068 ~ +0.269`、守恒 `AH` `+0.062 ~ +0.252`） | `Stale-Schedule` 突袭在 Override 层显著掉分（最高 `2019 AICU` `+0.2764`、`TheAutomators` `+0.1662`） |
-| **微宇宙 v2（6 实例）**<br>`microcosm.control.world_model@1` | `microcosm.control_growth@1`<br>vs `past_only_expert` | **6/6 实例全胜（含 100% 未知 OOD 折）**<br>4 训均分 **`+0.3023`** vs `+0.1599`（套件采纳 `delta = +0.1423`）；2 OOD 留出 **`+0.2897`** vs `+0.1483`（**`+0.1414`**） | **6/6 实例 100% 通过**<br>（B1 全部 `16/16`，B2 全部 `14/14`；对抗错符号/泄漏假模型 `16/16` 全拦截） | **0 次越界 / 未接种零泄漏违约**<br>（6/6 实例重构 `log_total_density` 技能 `+0.223 ~ +0.453`） | 未通知稀释压测在 `dilution_shock` 层掉分 **`+0.3300 ~ +0.5222`**，`growth` 层精确为 **`0.0000`** |
-| **跨领域 v2 联合套件**<br>`ecology.control.cross_domain@1` | 4 温室 v2 + 4 微宇宙 v2 联合（8 训 / 4 留出） | **95% 符号秩（Hodges-Lehmann）采纳**：平均控制条件增益 **`+0.1117`** | 覆盖双域全部物理与生态反事实探针 | 双域裁剪前物理/生态不变量 **0 违约** | 双域分别对应 `Stale-Schedule` 与未通知稀释压测 |
+| **温室 v2（10 隔间）**<br>`greenhouse.control.climate@1` | `greenhouse.control_profile@1`<br>vs `past_only_expert` | **10/10 隔间全胜**<br>离线缓存 8 训 **`+0.2307`** vs `+0.1465`（`+0.0841`）；原表 `expert_eq` 10 隔间 **`0.2359`** vs `0.1515`（`+0.0844`） | **10/10 隔间 0 失败**<br>（`100%` 49/49，`Automatoes` `ventilation_to_temp` 规范跳过） | **0 次热力学违约**<br>（重构 `RH` `+0.068 ~ +0.269`、守恒 `AH` `+0.062 ~ +0.252`） | `Stale-Schedule` 突袭在 Override 层显著掉分（最高 `2019 AICU` `+0.2764`） |
+| **微宇宙 v2（6 实例）**<br>`microcosm.control.world_model@1` | `microcosm.control_growth@1`<br>vs `past_only_expert` | **6/6 实例全胜（含 100% 未知 OOD 折）**<br>4 训 **`+0.3023`** vs `+0.1599`（套件采纳 `+0.1423`）；等历史 6 实例 **`0.3443`** vs `0.2095`（`+0.1348`） | **6/6 实例 100% 通过**<br>（`100%` 90/90：B1 `16/16`、B2 `14/14`） | **0 次越界 / 未接种零泄漏违约**<br>（重构 `log_total_density` 技能 `+0.223 ~ +0.453`） | 未通知稀释在 `dilution_shock` 层掉分 **`+0.3300 ~ +0.5222`**，`growth` 层精确 `0.0000` |
+| **跨领域 v2 联合套件**<br>`ecology.control.cross_domain@1` | 4 温室 v2 + 4 微宇宙 v2 联合（8 训 / 4 留出） | 8 训 95% 符号秩采纳 **`+0.1117`**；等历史全 12 任务 `expert_eq` **`0.2898`**（留出 `0.2936`）vs `past_only_eq` `0.1809`（`+0.1088`, `p=0.0005`） | **`100%`（119/119）** | **`0.00%` 裁剪前违约**<br>（`recipe_seed_eq` 违约 `50.00%`） | 双域分别对应 `Stale-Schedule` 与未通知稀释压测 |
 
 <details>
 <summary><strong>展开查看 v2 开发期基线逐隔间 / 逐实例验证明细（仅 model_selection）</strong></summary>
@@ -426,7 +484,7 @@ flowchart LR
 | Python 3.11+ | 运行 ecogym 宿主与服务 |
 | DeepSeek Harness（`dsh`） | 已在 `0.2.2-rc.5` 上验证；内循环与评审均通过 DSH 无头会话驱动 |
 | 模型提供方 | DeepSeek 官方接口（`DEEPSEEK_API_KEY`），或 DSH 设置里任一 `openai-completions` 提供方 |
-| 领域数据 | **微宇宙领域零下载开箱即跑**；温室领域需下载 Autonomous Greenhouse Challenge [2018 黄瓜](https://doi.org/10.4121/uuid:e4987a7b-04dd-4c89-9b18-883aad30ba9a)与 [2019 番茄](https://doi.org/10.4121/uuid:88d22c60-21b3-4ea8-90db-20249a5be2a7) |
+| 领域数据 | **微宇宙领域零下载开箱即跑**；温室需下载 AGC [2018 黄瓜](https://doi.org/10.4121/uuid:e4987a7b-04dd-4c89-9b18-883aad30ba9a)与 [2019 番茄](https://doi.org/10.4121/uuid:88d22c60-21b3-4ea8-90db-20249a5be2a7)；水域/水文/生物反应器提供纯标准库一键下载脚本 `fetch.py` |
 
 ### 安装
 
@@ -438,7 +496,13 @@ ecogym setup          # 安装智能体用的 Python 3.12 科学计算环境（n
 ecogym dsh install    # 将「生态进化」插件安装到 DSH 的 web profile
 ```
 
-如需运行温室领域，将两份 AGC 数据解压到 `$ECOGYM_DATA_ROOT`（默认 `~/.ecogym/data`）下的 `greenhouse/agc_cucumber_2018/` 和 `greenhouse/agc_tomato_2019/`（每个团队一个子目录）。
+如需运行温室领域，将两份 AGC 数据解压到 `$ECOGYM_DATA_ROOT`（默认 `~/.ecogym/data`）下的 `greenhouse/agc_cucumber_2018/` 和 `greenhouse/agc_tomato_2019/`（每个团队一个子目录）。如需获取**淡水水域（USGS / NEON + NOAA GEFS）**、**水文水库（ResOpsUS + Caravan）**或**生物反应器（Jena WWTP）**真实公开数据，直接运行内置纯标准库下载命令：
+
+```bash
+python -m ecogym.domains.aquatics.fetch --dataset all --include-gefs   # 下载 USGS 河流 + NEON 湖河 + NOAA GEFS（支持 --dry-run）
+python -m ecogym.domains.hydrology.fetch                               # 下载 ResOpsUS 水库（支持 --archive / --caravan-dir）
+python -m ecogym.domains.bioreactor.fetch                              # 下载 Jena WWTP 15m 曝气数据（支持 --source-csv）
+```
 
 ### 第一次运行
 
@@ -535,10 +599,10 @@ flowchart TB
 
 ### 一代（外循环：VEEL · 接力 · Top-K 束进化 · 快速通道）
 
-1. **证据包与 VEEL 闭环**：每代评审前宿主自动生成分层证据——必读层 `triage.md`（零 LLM 诊断）、`overview.md`、`data_atlas.md`（Stage 0–1 分组异质性/漂移与 Thresholdout 残差筛选），以及防踩坑层 `experience_bank.md`（严格区分已确认机制、边界分化、过拟合陷阱、已证伪死路、冷启动待复核信号与已合入主干）、`trial_journal.md`、`attribution_ledger.md`、`lineage_chain.md` 与 `innovations.md`（内循环踏脚石 Diff 池）。
-2. **评审工具与硬门控**：
-   - `screen_templates`：支持 `fast`（分组抽样）/ `full`（全任务）两级并行本地双折快筛，返回 `walk_forward_gain`、`horizons`、`group_gains`、`err_corr`、`blend_wf_gain`、内容摘要 `template_digest`/`cached` 透明度标记、死时距 `dead_horizons` 与变体间高相关对 `high_corr_pairs`。
-   - `check_candidate`：验证加载、禁词/钩子/规则一致性，对除 `backtest.py` 外的全部 `template/` 运行时代码强制执行 `90s` 本地耗时硬上限、全零/死时距告警、AST `sort_index()` `O(T² log T)` 诊断，以及功能正交放行（`err_corr < 0.95` 或异族 `< 0.985`）与朴素冷启动非克隆成对放行。
+1. **证据包与 VEEL 闭环**：每代评审前宿主自动生成分层证据——必读层 `triage.md`（零 LLM 诊断）、`overview.md`、`data_atlas.md`（Stage 0–1 分组异质性/漂移、Thresholdout 残差筛选、按数据集组数动态扩展的 `atlas_max_lines` `90–240` 行预算，以及仅限可见集的 `known_future` 目标相关性探查），以及防踩坑层 `experience_bank.md`（严格区分已确认机制、边界分化、过拟合陷阱、已证伪死路、冷启动待复核信号与已合入主干）、`trial_journal.md`、`attribution_ledger.md`、`lineage_chain.md` 与 `innovations.md`（内循环踏脚石 Diff 池）。
+2. **评审工具、V15 探针加速/硬门控与跨领域 Mode B 训练**：
+   - `screen_templates` / `check_candidate`：并行本地双折快筛、90s 本地耗时上限、死时距/AST 诊断与功能正交放行；对启用探针/诊断的 v2 任务采用**同扰动签名分组 + 单次 `fit()` 子进程批执行**（`run_predictor_scenarios` 将反事实调用次数缩减 3–4×）与**稀疏探针起点 GPU TSFM 推理**（`warmup_probe_tsfm`，严禁触碰封存期），并在外循环 `compare_suite` 中执行 strict fail-closed 探针与裁剪前诊断违约率门控（明确区分合法 `skipped_inactive` 与执行/提取异常；v1 任务零开销）。
+   - `train_standalone_model`（Mode B 跨领域加固）：按任务独立计算并持久化 `season_steps` 与季节时距（零填充对齐 `S=1` 日尺度任务，消除 `S=24` 跨任务污染）；单域沿用共享列特征，异构跨领域自动切换为领域无关的**角色语义统计**（`action`/`environment`/`state`/`other`）+ 多时距（`step1`/`path_mean`/`far`）**`fit_future` 已知未来增量**与均摊 `O(1)` 推理缓存，直接支持多域 LODO 推理；同步提供跨 CPU/平台（AVX-512 / AVX2 / Apple arm64）确定性 `_canonical_float_bytes` `Frame.digest` 量化校验。
    - 独立方法调研：第 1 代及连续停滞后自动开启独立预算（+30% 时间与 token，不扣减评审时间）的方法调研会话，遇搜索 401/403 自动跨代熔断并精确钳制卡顿计时。
 3. **代内小批接力（`--relay-stages 2|3`）与 Top-K 束进化（`--beam-width 2..4`）**：
    - 接力模式在互补任务子批上快筛多个候选，中间阶段 0 严胜时允许最多 1 个正向踏脚石晋级下段跨批复核；全部阶段结束后经 `effective_relay_finalists` 按 N=8 符号秩检验力收紧名额，并过滤 `calibrated_delta ≤ 0` 的未复核早期亚军，保障终审 Bonferroni 满检验力。
@@ -597,8 +661,11 @@ src/ecogym/
   arena/        参数级方法竞技：基线搜索、封存评测、确定性重放
   agents/       方法竞技 LLM 提案者
   domains/
-    greenhouse/ 温室领域：AGC 2018/2019 v1/v2 规格、5 分钟清洗加载器、6h NWP vintages、控制专家、热力学诊断与领域知识
+    greenhouse/ 温室领域：AGC 2018/2019 v1/v2 规格、5 分钟清洗加载器、6h NWP vintages、控制专家、热力学诊断与套件（含精简套件）
     microcosm/  微宇宙藻类群落领域：内嵌实验 CSV、v1/v2 15 天孔槽与 OOD 加载器、控制专家、生态诊断与双域套件
+    aquatics/   淡水水域领域：USGS 小时河流 + NEON 湖河/NOAA GEFS 加载器、水热物理专家与诊断、fetch.py 与套件
+    hydrology/  水文水库领域：ResOpsUS + Caravan/CARS 加载器、水量平衡专家与诊断、fetch.py、独立及 4/5 域 LODO 套件
+    bioreactor/ 生物反应器领域：Jena WWTP 15m UTC 清洗加载器、曝气硝化专家与诊断、fetch.py（原生 LODO 留出域）
   web/          DSH 插件安装与远程代理配置；plugin/（宿主端 index.js + 单文件 React 面板 client.js）
   cli.py · service.py · report.py
 ```
@@ -622,7 +689,7 @@ src/ecogym/
 | **回合** | 隐藏期逐格技能矩阵、本地双折检验与提交时间线、笔记、最终回复与完整多轮会话记录 |
 | **专家** | 回复智能体留下的问题，或主动注入领域提示供后续回合与评审阅读 |
 | **训练数据** | 后台一键导出多轮 SFT 线程、偏好对与经验笔记，在线预览统计与样本 |
-| **任务 / 介绍** | 全部任务组、采纳门槛、领域任务切分时间线与工作流说明 |
+| **任务 / 介绍** | 按「综合总任务组 / 单领域任务组 / 可选历史旧版 v1 与变体」分组展示全部 15 个套件与本地数据就绪状态（含缺失数据 `fetch.py` 拉取提示及新建进化前 HTTP 400 预检拦截）、采纳门槛与工作流说明 |
 
 <details>
 <summary>插件安装、远程代理（Colab/Linux）与卸载</summary>
@@ -675,7 +742,7 @@ ecogym verify                                       # 校验账本哈希链与�
 | 环境变量 | 作用 | 默认值 |
 | --- | --- | --- |
 | `ECOGYM_HOME` | 账本、Harness 库、轨迹与导出根目录 | `~/.ecogym` |
-| `ECOGYM_DATA_ROOT` | 外部领域数据根目录（AGC 温室 CSV） | `~/.ecogym/data` |
+| `ECOGYM_DATA_ROOT` | 外部领域数据根目录（AGC 温室 / Aquatics / Hydrology / Bioreactor） | `~/.ecogym/data` |
 | `ECOGYM_RUNTIME_PYTHON` | 智能体与被评分程序使用的 Python | `$ECOGYM_HOME/runtime/python/bin/python` |
 | `DEEPSEEK_API_KEY` | DeepSeek 官方接口密钥（也可配在 `$ECOGYM_CREDENTIALS_FILE` 或 DSH 凭据） | — |
 | `ECOGYM_DSH_BIN` | `dsh` 可执行文件路径 | `PATH` 上的 `dsh` |
@@ -743,6 +810,10 @@ ecogym seal <run> --stage validation
 | [温室专家模型研究](docs/greenhouse-forecasting-study-2026-10-28.md) | 内置温室专家基线模型来历 |
 | [温室 v2 控制世界模型说明](src/ecogym/domains/greenhouse/knowledge_control.md) | 温室 v2 原子设定值、6h NWP、非共线湿空气诊断、闭环天气相关性与缺失率迁移披露 |
 | [微宇宙 v2 控制世界模型说明](src/ecogym/domains/microcosm/knowledge_control.md) | 微宇宙 v2 统一逐日稀释控制、零切孔池化/OOD 切分、生态不变量与反事实探针方向 |
+| [淡水水域领域说明（Aquatics）](src/ecogym/domains/aquatics/knowledge.md) | USGS 小时河流、NEON 10 站点实测 `chla` 约束、NOAA GEFS 3D 预报与水物理诊断 |
+| [水文水库领域说明（Hydrology）](src/ecogym/domains/hydrology/knowledge.md) | ResOpsUS + Caravan 入库径流与库容联合建模、水量平衡诊断与防洪混杂因果探针 |
+| [生物反应器领域说明（Bioreactor）](src/ecogym/domains/bioreactor/knowledge.md) | Jena WWTP 曝气控制、PID 闭环混杂下的硝化化学计量单调性与 LODO 留出设定 |
+| [v2 控制世界模型四轨外部基线总账（118 项）](benchmarks/external_baselines/results_v2_control/BENCHMARK_SUMMARY.md) | Phase 1 Colab L4 四轨外部基线精度、分层、反事实探针通过率、裁剪前违约率与配对 Wilcoxon 检验明细 |
 | [变更记录](CHANGELOG.md) | 每个版本与可交付里程碑的详细改动记录 |
 
 ---
@@ -750,8 +821,8 @@ ecogym seal <run> --stage validation
 ## 开发与验证
 
 ```bash
-make test                                              # 运行全部单元测试（宿主机基线 842 tests OK；新增 v2 控制测试见下；缺外部 AGC/torch 数据依赖时自动跳过对应项）
-PYTHONPATH=src .venv/bin/python -m unittest discover -s tests/ecogym -t . -p "test_*_v2_control.py" -v  # 运行新增 v2 控制世界模型测试（test_greenhouse_v2_control.py 18 项 + test_microcosm_v2_control.py 7 项，25/25 通过）
+make test                                              # 运行全部单元测试（核心 src/ecogym/ 全量测试套件 936+ 项 OK；缺外部 AGC/torch 数据依赖时自动跳过对应项）
+PYTHONPATH=src .venv/bin/python -m unittest tests/ecogym/test_layers.py tests/ecogym/test_domains.py tests/ecogym/test_greenhouse_v2_control.py tests/ecogym/test_microcosm_v2_control.py tests/ecogym/test_evolution_v2_multidomain.py tests/ecogym/test_p0_evo_fixes.py tests/ecogym/test_domain_fetchers_real_schemas.py tests/ecogym/test_service_ui_readiness.py  # 运行分层、5 域注册、v2 控制、多域进化、V15 P0/P1 加固、真实 Schema 下载器与 UI 就绪预检测试
 make lint                                              # uvx ruff@0.16.7 check src tests（0 错误）
 node --check src/ecogym/web/plugin/lib/client.js       # 面板单文件语法检查（另含 Node.js 无头虚拟 DOM 回归测试）
 uv lock --check --offline                              # 校验依赖锁文件与包元数据一致

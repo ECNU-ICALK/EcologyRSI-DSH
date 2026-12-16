@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import gc
+import hashlib
 import inspect
 import json
 import math
@@ -53,10 +54,19 @@ from ecogym.episodes.judge import (
     visible_columns,
 )
 from ecogym.evaluation.harness import Bench, Evaluation, StageData
-from ecogym.evaluation.suite import signed_rank_critical, signed_rank_interval, t_quantile
+from ecogym.evaluation.suite import (
+    extract_diagnostic_violation_rate,
+    signed_rank_critical,
+    signed_rank_interval,
+    summarize_diagnostics,
+    summarize_probes,
+    t_quantile,
+)
+from ecogym.protocol.baselines import baseline_values
 from ecogym.protocol.views import forward_fill
 from ecogym.solvers.base import Genome
 from ecogym.task.spec import task_spec
+from ecogym.task.suite import suite_spec, suite_specs
 
 ALLOWED_STAGE = "model_selection"
 FORBIDDEN_STAGES = frozenset({"validation", "final_test"})
@@ -73,16 +83,29 @@ VALID_TRACKS = (
     TRACK_R3_ONLINE,
     TRACK_EVO,
 )
-BUILTIN_METHODS = ("naive", "recipe_seed", "recipe_seed_eq", "expert", "expert_equal_history")
+BUILTIN_METHODS = (
+    "naive",
+    "recipe_seed",
+    "recipe_seed_eq",
+    "past_only_expert",
+    "past_only_expert_equal_history",
+    "expert",
+    "expert_equal_history",
+)
 BUILTIN_REGIMES: dict[str, str] = {
     "naive": "R1_cal_fit",
     "recipe_seed": "R1_cal_fit",
     "recipe_seed_eq": "R2_static",
+    "past_only_expert": "R1_cal_fit",
+    "past_only_expert_equal_history": "R2_static",
     "expert": "R1_cal_fit",
     "expert_equal_history": "R2_static",
 }
 RESULT_SCHEMA_VERSION = "ecogym.external_baseline/2"
+RESULT_SCHEMA_VERSION_V3 = "ecogym.external_baseline/3"
+VALID_PROTOCOLS = ("v1", "v2")
 DEFAULT_RESULTS_DIR = Path(__file__).resolve().parent / "results"
+DEFAULT_RESULTS_DIR_V2 = Path(__file__).resolve().parent / "results_v2_control"
 
 DATASET_TASKS: dict[str, dict[str, Any]] = {
     "agc_cucumber_2018": {
@@ -175,8 +198,142 @@ SUITES: dict[str, dict[str, Any]] = {
     },
 }
 
+# Phase 1 Control World Model (v2 / ecogym.external_baseline/3) datasets & suites.
+DATASET_TASKS_V2: dict[str, dict[str, Any]] = {
+    "agc_cucumber_2018_v2": {
+        "domain": "greenhouse",
+        "suite": "greenhouse.control.climate@1",
+        "protocol": "v2",
+        "step": "1h",
+        "horizons": (1, 6, 24),
+        "targets": ("air_temperature", "vpd_kpa", "co2_concentration"),
+        "train": (
+            "greenhouse.agc2018.cucumber.control_climate@1",
+            "greenhouse.agc2018.cucumber.control_climate@1:DeepGreens",
+            "greenhouse.agc2018.cucumber.control_climate@1:Croperators",
+            "greenhouse.agc2018.cucumber.control_climate@1:iGrow",
+        ),
+        "holdout": (
+            "greenhouse.agc2018.cucumber.control_climate@1:Sonoma",
+        ),
+    },
+    "agc_tomato_2019_v2": {
+        "domain": "greenhouse",
+        "suite": "greenhouse.control.climate@1",
+        "protocol": "v2",
+        "step": "1h",
+        "horizons": (1, 6, 24),
+        "targets": ("air_temperature", "vpd_kpa", "co2_concentration"),
+        "train": (
+            "greenhouse.agc2019.tomato.control_climate@1",
+            "greenhouse.agc2019.tomato.control_climate@1:Digilog",
+            "greenhouse.agc2019.tomato.control_climate@1:IUACAAS",
+            "greenhouse.agc2019.tomato.control_climate@1:TheAutomators",
+        ),
+        "holdout": (
+            "greenhouse.agc2019.tomato.control_climate@1:Automatoes",
+        ),
+    },
+    "microcosm_algae_b1_2026_v2": {
+        "domain": "microcosm",
+        "suite": "microcosm.control.world_model@1",
+        "protocol": "v2",
+        "step": "1d",
+        "horizons": (1, 2, 3),
+        "targets": ("log_synwsp", "log_chlre", "log_gollo", "log_scesp", "log_chlvu"),
+        "train": (
+            "microcosm.b1.control@1",
+            "microcosm.b1.control@1:B1_OOD_A",
+        ),
+        "holdout": (
+            "microcosm.b1.control@1:B1_OOD_B",
+        ),
+    },
+    "microcosm_algae_b2_2026_v2": {
+        "domain": "microcosm",
+        "suite": "microcosm.control.world_model@1",
+        "protocol": "v2",
+        "step": "1d",
+        "horizons": (1, 2, 3),
+        "targets": ("log_synwsp", "log_chlre", "log_scesp", "log_chlvu"),
+        "train": (
+            "microcosm.b2.control@1",
+            "microcosm.b2.control@1:B2_OOD_A",
+        ),
+        "holdout": (
+            "microcosm.b2.control@1:B2_OOD_B",
+        ),
+    },
+}
+
+GREENHOUSE_DATASETS_V2: tuple[str, ...] = ("agc_cucumber_2018_v2", "agc_tomato_2019_v2")
+MICROCOSM_DATASETS_V2: tuple[str, ...] = ("microcosm_algae_b1_2026_v2", "microcosm_algae_b2_2026_v2")
+ALL_DATASETS_V2: tuple[str, ...] = GREENHOUSE_DATASETS_V2 + MICROCOSM_DATASETS_V2
+ALL_DATASET_TASKS: dict[str, dict[str, Any]] = {**DATASET_TASKS, **DATASET_TASKS_V2}
+
+SUITES_V2: dict[str, dict[str, Any]] = {
+    "greenhouse.control.climate@1": {
+        "domain": "greenhouse",
+        "protocol": "v2",
+        "datasets": GREENHOUSE_DATASETS_V2,
+        "train": DATASET_TASKS_V2["agc_cucumber_2018_v2"]["train"] + DATASET_TASKS_V2["agc_tomato_2019_v2"]["train"],
+        "holdout": (
+            DATASET_TASKS_V2["agc_cucumber_2018_v2"]["holdout"] + DATASET_TASKS_V2["agc_tomato_2019_v2"]["holdout"]
+        ),
+    },
+    "greenhouse.control.compact@1": {
+        "domain": "greenhouse",
+        "protocol": "v2",
+        "datasets": GREENHOUSE_DATASETS_V2,
+        "train": (
+            "greenhouse.agc2018.cucumber.control_climate@1",
+            "greenhouse.agc2018.cucumber.control_climate@1:DeepGreens",
+            "greenhouse.agc2019.tomato.control_climate@1",
+            "greenhouse.agc2019.tomato.control_climate@1:Digilog",
+        ),
+        "holdout": (
+            "greenhouse.agc2018.cucumber.control_climate@1:Sonoma",
+            "greenhouse.agc2019.tomato.control_climate@1:Automatoes",
+        ),
+    },
+    "microcosm.control.world_model@1": {
+        "domain": "microcosm",
+        "protocol": "v2",
+        "datasets": MICROCOSM_DATASETS_V2,
+        "train": (
+            DATASET_TASKS_V2["microcosm_algae_b1_2026_v2"]["train"]
+            + DATASET_TASKS_V2["microcosm_algae_b2_2026_v2"]["train"]
+        ),
+        "holdout": (
+            DATASET_TASKS_V2["microcosm_algae_b1_2026_v2"]["holdout"]
+            + DATASET_TASKS_V2["microcosm_algae_b2_2026_v2"]["holdout"]
+        ),
+    },
+    "ecology.control.cross_domain@1": {
+        "domain": "cross_domain",
+        "protocol": "v2",
+        "datasets": ALL_DATASETS_V2,
+        "train": (
+            "greenhouse.agc2018.cucumber.control_climate@1",
+            "greenhouse.agc2018.cucumber.control_climate@1:DeepGreens",
+            "greenhouse.agc2019.tomato.control_climate@1",
+            "greenhouse.agc2019.tomato.control_climate@1:Digilog",
+            "microcosm.b1.control@1",
+            "microcosm.b1.control@1:B1_OOD_A",
+            "microcosm.b2.control@1",
+            "microcosm.b2.control@1:B2_OOD_A",
+        ),
+        "holdout": (
+            "greenhouse.agc2018.cucumber.control_climate@1:Sonoma",
+            "greenhouse.agc2019.tomato.control_climate@1:Automatoes",
+            "microcosm.b1.control@1:B1_OOD_B",
+            "microcosm.b2.control@1:B2_OOD_B",
+        ),
+    },
+}
+
 _TASK_TO_META: dict[str, tuple[str, str]] = {}
-for _ds, _info in DATASET_TASKS.items():
+for _ds, _info in ALL_DATASET_TASKS.items():
     for _ref in _info["train"]:
         _TASK_TO_META[_ref] = (_ds, "train")
     for _ref in _info["holdout"]:
@@ -615,11 +772,126 @@ def select_safe_exog_columns(
     return kept, dropped
 
 
+def assert_valid_protocol(protocol: str) -> str:
+    if protocol not in VALID_PROTOCOLS:
+        raise ValueError(f"Invalid protocol {protocol!r}; expected one of {VALID_PROTOCOLS}")
+    return protocol
+
+
+def default_results_dir(protocol: str = "v1") -> Path:
+    assert_valid_protocol(protocol)
+    return DEFAULT_RESULTS_DIR_V2 if protocol == "v2" else DEFAULT_RESULTS_DIR
+
+
+def schema_version_for(protocol: str = "v1") -> str:
+    assert_valid_protocol(protocol)
+    return RESULT_SCHEMA_VERSION_V3 if protocol == "v2" else RESULT_SCHEMA_VERSION
+
+
+def datasets_for_protocol(protocol: str = "v1", domain: str = "all") -> tuple[str, ...]:
+    assert_valid_protocol(protocol)
+    if protocol == "v2":
+        if domain == "greenhouse":
+            return GREENHOUSE_DATASETS_V2
+        if domain == "microcosm":
+            return MICROCOSM_DATASETS_V2
+        return ALL_DATASETS_V2
+    if domain == "greenhouse":
+        return GREENHOUSE_DATASETS
+    if domain == "microcosm":
+        return MICROCOSM_DATASETS
+    return ALL_DATASETS
+
+
+def suites_for_protocol(protocol: str = "v1") -> dict[str, dict[str, Any]]:
+    assert_valid_protocol(protocol)
+    return dict(SUITES_V2) if protocol == "v2" else dict(SUITES)
+
+
+def is_v2_dataset(dataset: str) -> bool:
+    if dataset in DATASET_TASKS_V2:
+        return True
+    if dataset in DATASET_TASKS:
+        return False
+    info = dataset_info(dataset)
+    return str(info.get("protocol") or "v1") == "v2"
+
+
+def suite_info(suite_id: str) -> dict[str, Any]:
+    """Resolve static (v1/v2) or dynamic ``ecogym.task.suite.suite_spec`` metadata."""
+    if suite_id in SUITES:
+        return dict(SUITES[suite_id])
+    if suite_id in SUITES_V2:
+        return dict(SUITES_V2[suite_id])
+    load_domains()
+    spec = suite_spec(suite_id)
+    tr_tasks = [task_spec(r) for r in spec.train]
+    ho_tasks = [task_spec(r) for r in spec.holdout]
+    all_tasks = tr_tasks + ho_tasks
+    ds_list: list[str] = []
+    domains: list[str] = []
+    has_future = False
+    for t in all_tasks:
+        if t.dataset not in ds_list:
+            ds_list.append(t.dataset)
+        dom = t.id.split(".", 1)[0]
+        if dom not in domains:
+            domains.append(dom)
+        if t.known_future_roles:
+            has_future = True
+    return {
+        "domain": domains[0] if len(domains) == 1 else "cross_domain",
+        "protocol": "v2" if has_future else "v1",
+        "datasets": tuple(ds_list),
+        "train": tuple(spec.train),
+        "holdout": tuple(spec.holdout),
+    }
+
+
+def dataset_info(dataset: str) -> dict[str, Any]:
+    """Resolve static (v1/v2) or dynamic ``ecogym`` dataset task metadata (supports Phase 2 domains)."""
+    if dataset in ALL_DATASET_TASKS:
+        return ALL_DATASET_TASKS[dataset]
+    load_domains()
+    dspec = dataset_spec(dataset)
+    # Dynamically infer train/holdout tasks from registered ecogym suites referencing this dataset.
+    train_refs: list[str] = []
+    holdout_refs: list[str] = []
+    matched_suite = ""
+    sample_task = None
+    for s in suite_specs():
+        s_tr = [r for r in s.train if task_spec(r).dataset == dataset]
+        s_ho = [r for r in s.holdout if task_spec(r).dataset == dataset]
+        if s_tr or s_ho:
+            # Prefer a single-domain suite for the dataset when multiple suites include it.
+            s_domains = {r.split(".", 1)[0] for r in (*s.train, *s.holdout)}
+            is_single_domain = len(s_domains) == 1
+            if not matched_suite or (is_single_domain and len(s_tr) + len(s_ho) >= len(train_refs) + len(holdout_refs)):
+                matched_suite = s.id
+                train_refs = list(s_tr)
+                holdout_refs = list(s_ho)
+                sample_task = task_spec((s_tr or s_ho)[0])
+    if sample_task is None:
+        raise KeyError(
+            f"Unknown dataset {dataset!r}; known static: {', '.join(ALL_DATASET_TASKS)} "
+            "(and no registered ecogym suite references this dataset)"
+        )
+    protocol = "v2" if sample_task.known_future_roles else "v1"
+    return {
+        "domain": sample_task.id.split(".", 1)[0],
+        "suite": matched_suite,
+        "protocol": protocol,
+        "step": dspec.step,
+        "horizons": tuple(int(h) for h in sample_task.horizons),
+        "targets": tuple(sample_task.target_names),
+        "train": tuple(train_refs),
+        "holdout": tuple(holdout_refs),
+    }
+
+
 def dataset_tasks(dataset: str, split: str = "all") -> tuple[str, ...]:
     """Return canonical task refs for ``dataset`` (split: ``'train'``, ``'holdout'``, or ``'all'``)."""
-    if dataset not in DATASET_TASKS:
-        raise KeyError(f"Unknown dataset {dataset!r}; known: {', '.join(ALL_DATASETS)}")
-    info = DATASET_TASKS[dataset]
+    info = dataset_info(dataset)
     if split == "train":
         return tuple(info["train"])
     if split == "holdout":
@@ -639,6 +911,15 @@ def dataset_of_task(task_ref: str) -> str:
 def split_of_task(task_ref: str) -> str:
     if task_ref in _TASK_TO_META:
         return _TASK_TO_META[task_ref][1]
+    try:
+        ds = dataset_of_task(task_ref)
+        info = dataset_info(ds)
+        if task_ref in info["train"]:
+            return "train"
+        if task_ref in info["holdout"]:
+            return "holdout"
+    except Exception:
+        pass
     return "unknown"
 
 
@@ -996,6 +1277,7 @@ class CausalBatch:
         spec: dict[str, Any],
         *,
         regime: str = "R2_static",
+        origin_future_override: np.ndarray | None = None,
     ) -> None:
         assert_allowed_stage(stream.stage)
         assert_valid_regime(regime)
@@ -1009,6 +1291,10 @@ class CausalBatch:
         self._col_index: dict[str, int] = {name: i for i, name in enumerate(self.columns)}
         self.targets: tuple[str, ...] = tuple(bench.task.target_names)
         self.horizons: tuple[int, ...] = tuple(bench.task.horizons)
+        self.max_horizon: int = max(self.horizons)
+        self.future_columns: tuple[str, ...] = tuple(getattr(stream, "future_columns", ()) or ())
+        self._fut_col_index: dict[str, int] = {name: i for i, name in enumerate(self.future_columns)}
+        self.future_pairings: dict[str, str] = dict(spec.get("future_pairings") or {})
 
         fit_len = int(stream.fit_time.size)
         all_steps = np.concatenate([stream.fit_time, stream.time]).astype(np.int64, copy=True)
@@ -1036,14 +1322,55 @@ class CausalBatch:
         origin_unix.setflags(write=False)
         self.origin_unix_steps: np.ndarray = origin_unix
 
+        raw_fit_future = getattr(stream, "fit_future", None)
+        raw_stage_future = getattr(stream, "stage_future", None)
+
         if regime == "R1_cal_fit":
             cal_start, cal_end = bench.partitions.intervals["calibration_fit"][self.episode]
             cal_mask = (stream.fit_time >= cal_start) & (stream.fit_time < cal_end)
             fit_steps_arr = stream.fit_time[cal_mask].astype(np.int64, copy=True)
             fit_values_arr = stream.fit_values[cal_mask].astype(np.float64, copy=True)
+            if raw_fit_future is not None and self.future_columns:
+                ff = raw_fit_future[cal_mask].astype(np.float64, copy=True)
+                # Strict zero leakage across calibration_fit boundary: NaN whenever t + h >= cal_end
+                h_grid = np.arange(1, ff.shape[1] + 1, dtype=np.int64)[None, :]
+                oob = (fit_steps_arr[:, None] + h_grid) >= int(cal_end)
+                ff[oob, :] = np.nan
+                ff.setflags(write=False)
+                self._fit_future: np.ndarray | None = ff
+            else:
+                self._fit_future = None
         else:
             fit_steps_arr = all_steps[:fit_len].copy()
             fit_values_arr = all_values[:fit_len].copy()
+            if raw_fit_future is not None and self.future_columns:
+                ff = np.asarray(raw_fit_future, dtype=np.float64).copy()
+                ff.setflags(write=False)
+                self._fit_future = ff
+            else:
+                self._fit_future = None
+
+        if origin_future_override is not None and self.future_columns:
+            of = np.asarray(origin_future_override, dtype=np.float64).copy()
+            expected_shape = (self.n_origins, self.max_horizon, len(self.future_columns))
+            if of.shape != expected_shape:
+                raise ValueError(f"origin_future_override shape {of.shape} != expected {expected_shape}")
+            of.setflags(write=False)
+            self._origin_future: np.ndarray | None = of
+        elif raw_stage_future is not None and self.future_columns:
+            of = np.asarray(raw_stage_future[stream.ask], dtype=np.float64).copy()
+            of.setflags(write=False)
+            self._origin_future = of
+        else:
+            self._origin_future = None
+
+        self.has_known_future: bool = bool(self.future_columns and self._origin_future is not None)
+        if self._origin_future is not None:
+            fp_arr = np.where(np.isfinite(self._origin_future), self._origin_future, -9.87654321e15)
+            self.future_fingerprint: str = hashlib.sha256(fp_arr.tobytes()).hexdigest()[:16]
+        else:
+            self.future_fingerprint = "none"
+
         fit_steps_arr.setflags(write=False)
         fit_values_arr.setflags(write=False)
         self._fit_values: np.ndarray = fit_values_arr
@@ -1214,10 +1541,59 @@ class CausalBatch:
             cached[2].copy(),
         )
 
+    def future_known(self, column: str, h: int) -> np.ndarray:
+        """Known-future values of ``column`` at horizon ``1 <= h <= max_horizon`` for each origin."""
+        if not self.has_known_future or self._origin_future is None:
+            raise KeyError(f"Task {self.task_ref} exposes no known-future columns")
+        if column not in self._fut_col_index:
+            raise KeyError(f"Unknown known-future column {column!r}; available: {self.future_columns}")
+        if isinstance(h, bool) or int(h) < 1 or int(h) > self.max_horizon:
+            raise ValueError(f"Horizon h must be in [1, {self.max_horizon}], got {h!r}")
+        return self._origin_future[:, int(h) - 1, self._fut_col_index[column]].copy()
+
+    def future_trajectory(
+        self,
+        columns: Sequence[str] | None = None,
+        max_h: int | None = None,
+    ) -> np.ndarray:
+        """Strictly causal known-future tensor of shape ``(n_origins, H, C)``."""
+        h_eff = self.max_horizon if max_h is None else int(max_h)
+        if h_eff < 1 or h_eff > self.max_horizon:
+            raise ValueError(f"max_h must be in [1, {self.max_horizon}], got {max_h!r}")
+        cols = self.future_columns if columns is None else tuple(columns)
+        if not cols or self._origin_future is None:
+            return np.full((self.n_origins, h_eff, len(cols)), np.nan, dtype=np.float64)
+        idx = [self._fut_col_index[c] for c in cols]
+        return self._origin_future[:, :h_eff, idx].copy()
+
+    def future_frame(self, origin_idx: int) -> pd.DataFrame | None:
+        """Known-future ``DataFrame(max_h, C_fut)`` for a single origin, or ``None`` if unavailable."""
+        if not self.has_known_future or self._origin_future is None:
+            return None
+        if origin_idx < 0 or origin_idx >= self.n_origins:
+            raise IndexError(f"origin_idx {origin_idx} out of range [0, {self.n_origins})")
+        t_i = int(self.origin_steps[origin_idx])
+        f_steps = np.arange(t_i + 1, t_i + self.max_horizon + 1, dtype=np.int64)
+        return _build_dataframe(f_steps, self._origin_future[origin_idx], self.future_columns, self.step)
+
+    def fit_future_tensor(self) -> np.ndarray | None:
+        """Read-only copy of fit-window known-future tensor ``(T_fit, max_h, C_fut)``."""
+        return None if self._fit_future is None else self._fit_future.copy()
+
+    def fit_future_dict(self) -> dict[str, np.ndarray] | None:
+        """Mapping ``{col: ndarray(T_fit, max_h)}`` matching the ``ecogym`` Mode B ``fit(..., future)`` contract."""
+        if self._fit_future is None or not self.future_columns:
+            return None
+        return {col: self._fit_future[:, :, ci].copy() for ci, col in enumerate(self.future_columns)}
+
     def iter_origins(self, lookback: int | None = None) -> Iterator[tuple[int, pd.Timestamp, pd.DataFrame]]:
         """Yield ``(origin_idx, origin_timestamp, causal_history_df)`` strictly causally."""
         for i in range(self.n_origins):
             yield i, self.origin_times[i], self.window(i, lookback=lookback)
+
+
+# Alias requested by v3 Control World Model protocol docs
+CausalWindowView = CausalBatch
 
 
 @dataclass(slots=True)
@@ -1242,10 +1618,113 @@ class TaskResult:
     rmse: dict[str, dict[str, float | None]] = field(default_factory=dict)
     baseline_rmse: dict[str, dict[str, float | None]] = field(default_factory=dict)
     cells: list[dict[str, Any]] = field(default_factory=list)
+    strata: dict[str, Any] | None = None
+    probes: dict[str, Any] | None = None
+    diagnostics: dict[str, Any] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return _sanitize_json(asdict(self))
+        raw = asdict(self)
+        # Keep v1 payloads lean when v2 audits are absent
+        for opt_key in ("strata", "probes", "diagnostics"):
+            if raw.get(opt_key) is None:
+                raw.pop(opt_key, None)
+        return _sanitize_json(raw)
+
+
+def _compact_strata_report(raw: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping) or not raw.get("has_strata"):
+        return None
+    out_strata: dict[str, Any] = {}
+    for name, blk in (raw.get("strata") or {}).items():
+        if not isinstance(blk, Mapping):
+            continue
+        out_strata[str(name)] = {
+            "score": blk.get("score"),
+            "origins": int(blk.get("origins") or 0),
+            "n": int(blk.get("n") or 0),
+            "eligible": int(blk.get("eligible") or 0),
+            "mean_rmse": blk.get("mean_rmse"),
+            "mean_baseline_rmse": blk.get("mean_baseline_rmse"),
+            "mean_skill": blk.get("mean_skill"),
+            "horizon_scores": {str(k): v for k, v in (blk.get("horizon_scores") or {}).items()},
+        }
+    overall = raw.get("overall") or {}
+    return _sanitize_json(
+        {
+            "has_strata": True,
+            "unknown_entries": int(raw.get("unknown_entries") or 0),
+            "overall": {
+                "score": overall.get("score"),
+                "origins": int(overall.get("origins") or 0),
+                "n": int(overall.get("n") or 0),
+                "mean_rmse": overall.get("mean_rmse"),
+                "mean_skill": overall.get("mean_skill"),
+            },
+            "strata": out_strata,
+        }
+    )
+
+
+def _compact_probes_report(raw: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    gate_summary = summarize_probes(raw)
+    if gate_summary is None:
+        return None
+    compact_items: list[dict[str, Any]] = []
+    for item in raw.get("probes") or []:
+        if not isinstance(item, Mapping):
+            continue
+        compact_items.append(
+            {
+                "name": item.get("name"),
+                "column": item.get("column"),
+                "target": item.get("target"),
+                "delta": item.get("delta"),
+                "expected_sign": item.get("expected_sign"),
+                "status": item.get("status"),
+                "passed": item.get("passed"),
+                "compliance_rate": item.get("compliance_rate"),
+                "strict_sign_rate": item.get("strict_sign_rate"),
+                "mean_delta": item.get("mean_delta"),
+                "median_delta": item.get("median_delta"),
+                "p10_delta": item.get("p10_delta"),
+                "p90_delta": item.get("p90_delta"),
+                "n_total": int(item.get("n_total") or 0),
+                "reason": item.get("reason"),
+            }
+        )
+    return _sanitize_json({"summary": gate_summary, "probes": compact_items})
+
+
+def _compact_diagnostics_report(raw: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    gate_summary = summarize_diagnostics(raw)
+    if gate_summary is None:
+        return None
+    viol_rate = extract_diagnostic_violation_rate(raw)
+    compact_diags: dict[str, Any] = {}
+    for name, body in (raw.get("diagnostics") or {}).items():
+        if not isinstance(body, Mapping):
+            continue
+        # Strip verbose per-horizon nested blocks while keeping top-level metrics and violation rates
+        cleaned = {
+            str(k): v
+            for k, v in body.items()
+            if str(k) not in ("horizons",)
+        }
+        compact_diags[str(name)] = cleaned
+    return _sanitize_json(
+        {
+            "count": int(raw.get("count") or len(compact_diags)),
+            "passed": bool(gate_summary["passed"]),
+            "violation_rate": viol_rate,
+            "summary": gate_summary,
+            "diagnostics": compact_diags,
+        }
+    )
 
 
 def _evaluation_to_task_result(
@@ -1258,6 +1737,9 @@ def _evaluation_to_task_result(
     wall_seconds: float,
     status: str = "ok",
     error: str | None = None,
+    strata: Mapping[str, Any] | None = None,
+    probes: Mapping[str, Any] | None = None,
+    diagnostics: Mapping[str, Any] | None = None,
     extra: Mapping[str, Any] | None = None,
 ) -> TaskResult:
     task_ref = bench.task.id
@@ -1312,8 +1794,50 @@ def _evaluation_to_task_result(
         rmse=rmse_map,
         baseline_rmse=base_rmse_map,
         cells=enriched_cells,
+        strata=_compact_strata_report(strata),
+        probes=_compact_probes_report(probes),
+        diagnostics=_compact_diagnostics_report(diagnostics),
         extra=dict(extra or {}),
     )
+
+
+def _accepts_future_arg(fn: Any, base_positional: int) -> bool:
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    for param in params:
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "future":
+            return True
+    pos_count = sum(
+        1
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    return pos_count > base_positional
+
+
+def _fit_future_for_regime(
+    bench: Bench,
+    stream: Stream,
+    regime: str,
+) -> dict[str, np.ndarray] | None:
+    """Return ``{col: (T_fit, max_h)}`` known-future arrays strictly masked to the regime's fit boundary."""
+    fcols = tuple(getattr(stream, "future_columns", ()) or ())
+    raw_ff = getattr(stream, "fit_future", None)
+    if not fcols or raw_ff is None:
+        return None
+    if regime == "R1_cal_fit":
+        episode = episode_of(bench)
+        fit_start, fit_end = bench.partitions.intervals["calibration_fit"][episode]
+        cal_mask = (stream.fit_time >= fit_start) & (stream.fit_time < fit_end)
+        fit_steps = stream.fit_time[cal_mask]
+        ff = raw_ff[cal_mask].astype(np.float64, copy=True)
+        h_grid = np.arange(1, ff.shape[1] + 1, dtype=np.int64)[None, :]
+        ff[(fit_steps[:, None] + h_grid) >= int(fit_end), :] = np.nan
+    else:
+        ff = np.asarray(raw_ff, dtype=np.float64).copy()
+    return {col: ff[:, :, ci].copy() for ci, col in enumerate(fcols)}
 
 
 def _fit_frame_for_regime(bench: Bench, stream: Stream, regime: str) -> pd.DataFrame:
@@ -1402,6 +1926,7 @@ def _slice_stage_data(data: StageData, max_origins: int | None) -> StageData:
         blocks=data.blocks[:k].copy(),
         scales=data.scales,
         weights=data.weights,
+        strata=data.strata[:, :k].copy() if data.strata is not None else None,
     )
 
 
@@ -1413,6 +1938,7 @@ def _slice_stream_and_stage(stream: Stream, data: StageData, max_origins: int | 
     sliced_data = _slice_stage_data(data, k)
     ask_sub = stream.ask[:k].copy()
     last_pos = int(ask_sub[-1]) + 1 if ask_sub.size else 0
+    raw_sf = getattr(stream, "stage_future", None)
     sliced_stream = Stream(
         stage=stream.stage,
         columns=stream.columns,
@@ -1421,8 +1947,99 @@ def _slice_stream_and_stage(stream: Stream, data: StageData, max_origins: int | 
         time=stream.time[:last_pos].copy(),
         values=stream.values[:last_pos].copy(),
         ask=ask_sub,
+        future_columns=tuple(getattr(stream, "future_columns", ()) or ()),
+        fit_future=getattr(stream, "fit_future", None),
+        stage_future=raw_sf[:last_pos].copy() if raw_sf is not None else None,
     )
     return sliced_stream, sliced_data
+
+
+def _should_run_v2_audits(bench: Bench, explicit: bool | None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    t = bench.task
+    return bool(t.known_future_roles or t.strata_column or t.probes or t.diagnostics)
+
+
+def _make_probe_callable(
+    predictor: Any,
+    bench: Bench,
+    stream: Stream,
+    data: StageData,
+    spec: dict[str, Any],
+    regime: str,
+) -> Callable[[Any, Any], dict[str, np.ndarray]]:
+    """Build a zero-leakage ``Origins -> {cell.key: ndarray}`` adapter for counterfactual probes."""
+    targets = tuple(bench.task.target_names)
+    horizons = tuple(bench.task.horizons)
+    max_h = max(horizons)
+    fcols = tuple(getattr(stream, "future_columns", ()) or ())
+    has_probe_causal = callable(getattr(predictor, "predict_probe_causal", None))
+    has_causal = callable(getattr(predictor, "predict_causal", None))
+    has_online_causal = callable(getattr(predictor, "predict_online_causal", None))
+
+    def _predict_probe(probe_origins: Any, ctx: Any) -> dict[str, np.ndarray]:
+        n_p = int(probe_origins.size)
+        if n_p == 0:
+            return {cell.key: np.empty(0, dtype=np.float64) for cell in ctx.task.cells}
+
+        # Map probe origin steps into stream.time (strict subset of model_selection stage)
+        ask_sub = np.searchsorted(stream.time, probe_origins.time).astype(np.int64)
+        if ask_sub.max() >= stream.time.size or np.any(stream.time[ask_sub] != probe_origins.time):
+            raise ValueError(f"{bench.task.id}: probe origins not aligned with stage stream timestamps")
+
+        pert_future: np.ndarray | None = None
+        if fcols:
+            pert_future = np.full((n_p, max_h, len(fcols)), np.nan, dtype=np.float64)
+            for ci, fcol in enumerate(fcols):
+                for h in range(1, max_h + 1):
+                    pert_future[:, h - 1, ci] = probe_origins.future_known(fcol, h)
+
+        probe_stream = Stream(
+            stage=stream.stage,
+            columns=stream.columns,
+            fit_time=stream.fit_time,
+            fit_values=stream.fit_values,
+            time=stream.time,
+            values=stream.values,
+            ask=ask_sub,
+            future_columns=fcols,
+            fit_future=getattr(stream, "fit_future", None),
+            stage_future=getattr(stream, "stage_future", None),
+        )
+        probe_batch = CausalBatch(
+            bench,
+            probe_stream,
+            data,
+            spec,
+            regime=regime,
+            origin_future_override=pert_future,
+        )
+
+        if has_probe_causal:
+            raw = predictor.predict_probe_causal(probe_batch)
+            pred_3d = _extract_batch_forecast(raw, targets, horizons, n_p)
+        elif has_causal and regime != "R3_online":
+            raw = predictor.predict_causal(probe_batch)
+            pred_3d = _extract_batch_forecast(raw, targets, horizons, n_p)
+        elif has_online_causal:
+            raw = predictor.predict_online_causal(probe_batch)
+            pred_3d = _extract_batch_forecast(raw, targets, horizons, n_p)
+        elif has_causal:
+            raw = predictor.predict_causal(probe_batch)
+            pred_3d = _extract_batch_forecast(raw, targets, horizons, n_p)
+        else:
+            from ecogym.evaluation.probes import _predict_streaming_predictor
+
+            return _predict_streaming_predictor(predictor, probe_origins, ctx)
+
+        out: dict[str, np.ndarray] = {}
+        for ti, tname in enumerate(targets):
+            for hi, h in enumerate(horizons):
+                out[f"{tname}@{h}"] = pred_3d[ti, hi, :].copy()
+        return out
+
+    return _predict_probe
 
 
 def evaluate_builtin(
@@ -1434,6 +2051,8 @@ def evaluate_builtin(
     data_root: str | Path | None = None,
     stage: str = ALLOWED_STAGE,
     max_origins: int | None = None,
+    run_v2_audits: bool | None = None,
+    probe_sample_size: int = 64,
     extra_meta: Mapping[str, Any] | None = None,
 ) -> TaskResult:
     """Evaluate a built-in ``ecogym`` reference method with bit-for-bit parity."""
@@ -1445,6 +2064,8 @@ def evaluate_builtin(
     t0 = time.monotonic()
     bench = open_bench(task_ref, data_root=data_root)
     data = bench.stage(stage)
+    probe_target: Any = None
+    probe_eq_hist = False
     if builtin_name == "naive":
         regime = "R1_cal_fit"
         evaluation = Evaluation(
@@ -1453,18 +2074,34 @@ def evaluate_builtin(
             data.baseline.copy(),
             np.zeros(len(data.cells), dtype=np.int64),
         )
+        probe_target = lambda origins, ctx: baseline_values(origins, ctx.task, bench.baselines)  # noqa: E731
     elif builtin_name == "recipe_seed":
         regime = "R1_cal_fit"
-        evaluation = bench.evaluate(bench.preset("recipe_seed"), stage, equal_history=False)
+        probe_target = bench.preset("recipe_seed")
+        evaluation = bench.evaluate(probe_target, stage, equal_history=False)
     elif builtin_name == "recipe_seed_eq":
         regime = "R2_static"
-        evaluation = bench.evaluate(bench.preset("recipe_seed"), stage, equal_history=True)
+        probe_target = bench.preset("recipe_seed")
+        probe_eq_hist = True
+        evaluation = bench.evaluate(probe_target, stage, equal_history=True)
+    elif builtin_name == "past_only_expert":
+        regime = "R1_cal_fit"
+        probe_target = bench.preset("past_only_expert")
+        evaluation = bench.evaluate(probe_target, stage, equal_history=False)
+    elif builtin_name == "past_only_expert_equal_history":
+        regime = "R2_static"
+        probe_target = bench.preset("past_only_expert")
+        probe_eq_hist = True
+        evaluation = bench.evaluate(probe_target, stage, equal_history=True)
     elif builtin_name == "expert":
         regime = "R1_cal_fit"
-        evaluation = bench.evaluate(bench.preset("expert"), stage, equal_history=False)
+        probe_target = bench.preset("expert")
+        evaluation = bench.evaluate(probe_target, stage, equal_history=False)
     elif builtin_name == "expert_equal_history":
         regime = "R2_static"
-        evaluation = bench.evaluate(bench.preset("expert"), stage, equal_history=True)
+        probe_target = bench.preset("expert")
+        probe_eq_hist = True
+        evaluation = bench.evaluate(probe_target, stage, equal_history=True)
     else:
         raise ValueError(f"Unhandled builtin {builtin_name!r}")
 
@@ -1478,9 +2115,27 @@ def evaluate_builtin(
             evaluation.predicted[:, :k].copy(),
             evaluation.clipped.copy(),
             evaluation.fit,
+            raw_predicted=evaluation.raw_predicted[:, :k].copy() if evaluation.raw_predicted is not None else None,
         )
         task_extra["max_origins"] = k
         task_extra["smoke_truncated"] = True
+
+    strata_rep: dict[str, Any] | None = None
+    diag_rep: dict[str, Any] | None = None
+    probe_rep: dict[str, Any] | None = None
+    if _should_run_v2_audits(bench, run_v2_audits):
+        if bench.task.strata_column:
+            strata_rep = bench.evaluate_strata(evaluation)
+        if bench.task.diagnostics:
+            diag_rep = bench.evaluate_diagnostics(evaluation)
+        if bench.task.probes and probe_target is not None:
+            eff_sample = min(int(probe_sample_size), int(evaluation.stage.size))
+            probe_rep = bench.run_counterfactual_probe(
+                probe_target,
+                stage,
+                equal_history=probe_eq_hist,
+                sample_size=eff_sample,
+            )
 
     wall = time.monotonic() - t0
     return _evaluation_to_task_result(
@@ -1490,6 +2145,9 @@ def evaluate_builtin(
         regime=regime,
         fit_seconds=wall,
         wall_seconds=wall,
+        strata=strata_rep,
+        probes=probe_rep,
+        diagnostics=diag_rep,
         extra=task_extra,
     )
 
@@ -1506,6 +2164,8 @@ def evaluate_method(
     stage: str = ALLOWED_STAGE,
     seed: int = 0,
     max_origins: int | None = None,
+    run_v2_audits: bool | None = None,
+    probe_sample_size: int = 64,
     extra_meta: Mapping[str, Any] | None = None,
 ) -> TaskResult:
     """Evaluate a predictor on one ``ecogym`` task strictly on ``model_selection``.
@@ -1513,16 +2173,19 @@ def evaluate_method(
     Predictor contract:
     - Constructed via ``predictor = make_predictor(spec)`` where ``spec`` is
       ``ecogym.episodes.judge.predictor_spec(bench)``.
-    - Fitted once via ``predictor.fit(fit_df)`` where ``fit_df`` contains ONLY
-      rows strictly before ``model_selection`` starts (or ``calibration_fit`` for
-      ``R1_cal_fit``).
+    - Fitted once via ``predictor.fit(fit_df)`` (or ``predictor.fit(fit_df, future=fit_future_dict)``
+      when the task exposes ``known_future`` covariates and ``fit`` accepts ``future``), where
+      ``fit_df`` contains ONLY rows strictly before ``model_selection`` starts (or
+      ``calibration_fit`` for ``R1_cal_fit``).
     - May populate ``predictor.runtime_meta`` (dict) during ``fit`` / prediction;
       it is copied per task (never mutating caller's shared ``extra_meta``).
     - Evaluated according to ``regime``:
       * ``R2_static`` (or ``R1_cal_fit``): supports ``predict_causal(batch: CausalBatch)``,
-        ``forecast_step(ts, row)``, or ``forecast(history_df)``.
+        ``forecast_step(ts, row[, future=...])``, or ``forecast(history_df[, future=...])``.
       * ``R3_online``: exact ``causal_stream/2`` step-by-step streaming over every row
-        of ``model_selection`` via ``forecast_step(ts, row)`` or ``forecast(history_df)``.
+        of ``model_selection`` via ``forecast_step(ts, row[, future=...])``,
+        ``forecast(history_df[, future=...])``, or ``predict_online_causal(batch)``.
+    - Optional ``predictor.close()`` is called after evaluation and counterfactual probes finish.
     """
     assert_allowed_stage(stage)
     if isinstance(make_predictor, str):
@@ -1540,6 +2203,8 @@ def evaluate_method(
             data_root=data_root,
             stage=stage,
             max_origins=max_origins,
+            run_v2_audits=run_v2_audits,
+            probe_sample_size=probe_sample_size,
             extra_meta=extra_meta,
         )
 
@@ -1553,6 +2218,7 @@ def evaluate_method(
     targets = tuple(bench.task.target_names)
     horizons = tuple(bench.task.horizons)
     fit_df = _fit_frame_for_regime(bench, stream, regime)
+    fit_future_dict = _fit_future_for_regime(bench, stream, regime)
 
     task_extra = copy.deepcopy(dict(extra_meta or {}))
     task_extra["seed"] = int(seed)
@@ -1573,81 +2239,112 @@ def evaluate_method(
     # Isolate predictor.runtime_meta if the predictor didn't create its own fresh dict
     if isinstance(getattr(predictor, "runtime_meta", None), dict) and predictor.runtime_meta is extra_meta:
         predictor.runtime_meta = {}
-    t_fit_start = time.monotonic()
-    predictor.fit(fit_df.copy())
-    fit_seconds = time.monotonic() - t_fit_start
 
-    has_causal_batch = callable(getattr(predictor, "predict_causal", None))
-    has_online_causal = callable(getattr(predictor, "predict_online_causal", None))
-    has_step = callable(getattr(predictor, "forecast_step", None))
-    has_forecast = callable(getattr(predictor, "forecast", None))
-
-    if regime == "R3_online":
-        if has_online_causal:
-            batch = CausalBatch(bench, stream, data, spec, regime=regime)
-            raw = predictor.predict_online_causal(batch)
-            predicted = _extract_batch_forecast(raw, targets, horizons, data.size)
-        elif has_step or has_forecast:
-            predicted = _run_stream(
-                predictor,
-                stream,
-                bench.frame.step,
-                targets,
-                horizons,
-                use_step=has_step,
-                only_asked=False,
-            )
+    try:
+        t_fit_start = time.monotonic()
+        if fit_future_dict is not None and _accepts_future_arg(predictor.fit, 1):
+            predictor.fit(fit_df.copy(), future={k: v.copy() for k, v in fit_future_dict.items()})
         else:
-            raise TypeError(
-                f"Method {method!r} in R3_online must implement forecast_step(ts, row), "
-                "forecast(history_df), or predict_online_causal(batch)."
-            )
-    else:
-        if has_causal_batch:
-            batch = CausalBatch(bench, stream, data, spec, regime=regime)
-            raw = predictor.predict_causal(batch)
-            predicted = _extract_batch_forecast(raw, targets, horizons, data.size)
-        elif has_step:
-            predicted = _run_stream(
-                predictor,
-                stream,
-                bench.frame.step,
-                targets,
-                horizons,
-                use_step=True,
-                only_asked=False,
-            )
-        elif has_forecast:
-            predicted = _run_stream(
-                predictor,
-                stream,
-                bench.frame.step,
-                targets,
-                horizons,
-                use_step=False,
-                only_asked=True,
-            )
+            predictor.fit(fit_df.copy())
+        fit_seconds = time.monotonic() - t_fit_start
+
+        has_causal_batch = callable(getattr(predictor, "predict_causal", None))
+        has_online_causal = callable(getattr(predictor, "predict_online_causal", None))
+        has_step = callable(getattr(predictor, "forecast_step", None))
+        has_forecast = callable(getattr(predictor, "forecast", None))
+
+        if regime == "R3_online":
+            if has_online_causal:
+                batch = CausalBatch(bench, stream, data, spec, regime=regime)
+                raw = predictor.predict_online_causal(batch)
+                predicted = _extract_batch_forecast(raw, targets, horizons, data.size)
+            elif has_step or has_forecast:
+                predicted = _run_stream(
+                    predictor,
+                    stream,
+                    bench.frame.step,
+                    targets,
+                    horizons,
+                    use_step=has_step,
+                    only_asked=False,
+                )
+            else:
+                raise TypeError(
+                    f"Method {method!r} in R3_online must implement forecast_step(ts, row), "
+                    "forecast(history_df), or predict_online_causal(batch)."
+                )
         else:
-            raise TypeError(
-                f"Method {method!r} must implement predict_causal(batch), forecast_step(ts, row), "
-                "or forecast(history_df)."
-            )
+            if has_causal_batch:
+                batch = CausalBatch(bench, stream, data, spec, regime=regime)
+                raw = predictor.predict_causal(batch)
+                predicted = _extract_batch_forecast(raw, targets, horizons, data.size)
+            elif has_step:
+                predicted = _run_stream(
+                    predictor,
+                    stream,
+                    bench.frame.step,
+                    targets,
+                    horizons,
+                    use_step=True,
+                    only_asked=False,
+                )
+            elif has_forecast:
+                predicted = _run_stream(
+                    predictor,
+                    stream,
+                    bench.frame.step,
+                    targets,
+                    horizons,
+                    use_step=False,
+                    only_asked=True,
+                )
+            else:
+                raise TypeError(
+                    f"Method {method!r} must implement predict_causal(batch), forecast_step(ts, row), "
+                    "or forecast(history_df)."
+                )
 
-    wall_seconds = time.monotonic() - t_start
-    pred_meta = getattr(predictor, "runtime_meta", None)
-    if isinstance(pred_meta, Mapping):
-        for mk, mv in pred_meta.items():
-            task_extra[str(mk)] = copy.deepcopy(mv)
+        run = Run(
+            predicted=predicted,
+            status="ok",
+            errors=[],
+            fit_seconds=fit_seconds,
+            seconds=time.monotonic() - t_start,
+            stderr="",
+        )
+        evaluation = ecogym_score(bench, data, run, label=f"{method}:{regime}")
 
-    run = Run(
-        predicted=predicted,
-        status="ok",
-        errors=[],
-        fit_seconds=fit_seconds,
-        seconds=wall_seconds,
-        stderr="",
-    )
-    evaluation = ecogym_score(bench, data, run, label=f"{method}:{regime}")
+        strata_rep: dict[str, Any] | None = None
+        diag_rep: dict[str, Any] | None = None
+        probe_rep: dict[str, Any] | None = None
+        if _should_run_v2_audits(bench, run_v2_audits):
+            if bench.task.strata_column:
+                strata_rep = bench.evaluate_strata(evaluation)
+            if bench.task.diagnostics:
+                diag_rep = bench.evaluate_diagnostics(evaluation)
+            if bench.task.probes:
+                eff_sample = min(int(probe_sample_size), int(data.size))
+                probe_fn = _make_probe_callable(predictor, bench, raw_stream, raw_data, spec, regime)
+                probe_rep = bench.run_counterfactual_probe(
+                    probe_fn,
+                    stage,
+                    equal_history=(regime != "R1_cal_fit"),
+                    sample_size=eff_sample,
+                )
+
+        wall_seconds = time.monotonic() - t_start
+        pred_meta = getattr(predictor, "runtime_meta", None)
+        if isinstance(pred_meta, Mapping):
+            for mk, mv in pred_meta.items():
+                task_extra[str(mk)] = copy.deepcopy(mv)
+    finally:
+        close_fn = getattr(predictor, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
     return _evaluation_to_task_result(
         bench,
         evaluation,
@@ -1655,6 +2352,9 @@ def evaluate_method(
         regime=regime,
         fit_seconds=fit_seconds,
         wall_seconds=wall_seconds,
+        strata=strata_rep,
+        probes=probe_rep,
+        diagnostics=diag_rep,
         extra=task_extra,
     )
 
@@ -1674,18 +2374,33 @@ def _run_stream(
     asked = {int(pos): idx for idx, pos in enumerate(stream.ask)}
     columns = list(stream.columns)
     stream_times = _steps_to_datetime_index(stream.time, step)
+    fcols = tuple(getattr(stream, "future_columns", ()) or ())
+    stage_future = getattr(stream, "stage_future", None)
+    max_h = max(int(h) for h in horizons)
+
+    def _future_df_at(pos: int) -> pd.DataFrame | None:
+        if not fcols or stage_future is None:
+            return None
+        t_pos = int(stream.time[pos])
+        f_steps = np.arange(t_pos + 1, t_pos + max_h + 1, dtype=np.int64)
+        return _build_dataframe(f_steps, stage_future[pos], fcols, step)
 
     if use_step:
+        takes_future = bool(fcols and stage_future is not None) and _accepts_future_arg(predictor.forecast_step, 2)
         for pos in range(stream.time.size):
             ts = stream_times[pos]
             row_vals = stream.values[pos]
             row_map = {col: float(val) for col, val in zip(columns, row_vals, strict=True)}
-            result = predictor.forecast_step(ts, row_map)
+            if takes_future:
+                result = predictor.forecast_step(ts, row_map, future=_future_df_at(pos))
+            else:
+                result = predictor.forecast_step(ts, row_map)
             if pos in asked:
                 _extract_step_forecast(result, targets, horizons, predicted, asked[pos])
         return predicted
 
-    # Preallocated history buffer for forecast(history_df)
+    # Preallocated history buffer for forecast(history_df[, future=...])
+    takes_future = bool(fcols and stage_future is not None) and _accepts_future_arg(predictor.forecast, 1)
     n_fit = int(stream.fit_time.size)
     n_stream = int(stream.time.size)
     all_steps = np.concatenate([stream.fit_time, stream.time]).astype(np.int64)
@@ -1696,7 +2411,10 @@ def _run_stream(
     for pos in positions:
         end = n_fit + int(pos) + 1
         hist_df = pd.DataFrame(all_values[:end].copy(), index=all_times[:end], columns=columns)
-        result = predictor.forecast(hist_df)
+        if takes_future:
+            result = predictor.forecast(hist_df, future=_future_df_at(int(pos)))
+        else:
+            result = predictor.forecast(hist_df)
         if int(pos) in asked:
             _extract_step_forecast(result, targets, horizons, predicted, asked[int(pos)])
     return predicted
@@ -1783,6 +2501,95 @@ def _aggregate_task_extras(
     return merged
 
 
+def _aggregate_strata_means(task_items: Sequence[Mapping[str, Any]]) -> dict[str, float | None]:
+    buckets: dict[str, list[float]] = {}
+    for td in task_items:
+        st = td.get("strata")
+        if not isinstance(st, Mapping) or not st.get("has_strata"):
+            continue
+        for s_name, blk in (st.get("strata") or {}).items():
+            if not isinstance(blk, Mapping):
+                continue
+            sc = blk.get("score")
+            if isinstance(sc, (int, float)) and not isinstance(sc, bool) and math.isfinite(float(sc)):
+                buckets.setdefault(str(s_name), []).append(float(sc))
+    return {k: float(np.mean(v)) for k, v in sorted(buckets.items()) if v}
+
+
+def _aggregate_probe_summary(task_items: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    evaluated_total = 0
+    passed_total = 0
+    failed_total = 0
+    skipped_total = 0
+    tasks_with_probes = 0
+    tasks_all_passed = 0
+    per_task_rates: list[float] = []
+    failed_names: list[str] = []
+    for td in task_items:
+        pr = td.get("probes")
+        if not isinstance(pr, Mapping):
+            continue
+        sm = pr.get("summary")
+        if not isinstance(sm, Mapping):
+            continue
+        tasks_with_probes += 1
+        ev = int(sm.get("evaluated") or 0)
+        pa = int(sm.get("passed_count") or 0)
+        fa = int(sm.get("failed_count") or 0)
+        sk = int(sm.get("skipped_count") or 0)
+        evaluated_total += ev
+        passed_total += pa
+        failed_total += fa
+        skipped_total += sk
+        if sm.get("probe_passed") is True or (ev == 0 and fa == 0):
+            tasks_all_passed += 1
+        rate = sm.get("probe_pass_rate")
+        if isinstance(rate, (int, float)) and math.isfinite(float(rate)):
+            per_task_rates.append(float(rate))
+        for fn in sm.get("failed_probes") or ():
+            s_fn = str(fn)
+            if s_fn and s_fn not in failed_names:
+                failed_names.append(s_fn)
+    if tasks_with_probes == 0:
+        return None
+    return {
+        "tasks_evaluated": tasks_with_probes,
+        "tasks_all_passed": tasks_all_passed,
+        "evaluated": evaluated_total,
+        "passed": passed_total,
+        "failed": failed_total,
+        "skipped": skipped_total,
+        "pass_rate": round(float(passed_total) / float(evaluated_total), 4) if evaluated_total > 0 else None,
+        "mean_task_pass_rate": round(float(np.mean(per_task_rates)), 4) if per_task_rates else None,
+        "all_passed": failed_total == 0 and evaluated_total > 0,
+        "failed_probes": failed_names,
+    }
+
+
+def _aggregate_diagnostic_summary(task_items: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    rates: list[float] = []
+    tasks_with_diag = 0
+    tasks_passed = 0
+    for td in task_items:
+        dg = td.get("diagnostics")
+        if not isinstance(dg, Mapping):
+            continue
+        tasks_with_diag += 1
+        if dg.get("passed") is True:
+            tasks_passed += 1
+        vr = dg.get("violation_rate")
+        if isinstance(vr, (int, float)) and not isinstance(vr, bool) and math.isfinite(float(vr)):
+            rates.append(float(vr))
+    if tasks_with_diag == 0:
+        return None
+    return {
+        "tasks_evaluated": tasks_with_diag,
+        "tasks_passed": tasks_passed,
+        "mean_violation_rate": round(float(np.mean(rates)), 6) if rates else None,
+        "max_violation_rate": round(float(np.max(rates)), 6) if rates else None,
+    }
+
+
 def summarize_dataset_results(
     dataset: str,
     task_results: Mapping[str, Mapping[str, Any]],
@@ -1798,13 +2605,13 @@ def summarize_dataset_results(
     seed_scores: Mapping[str, Mapping[str, float | None]] | None = None,
     seed_task_scores: Mapping[str, Mapping[str, float | None]] | None = None,
     score_std: Mapping[str, float | None] | None = None,
+    protocol: str | None = None,
     extra_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble standardized dataset-level result JSON payload from per-task result dicts."""
-    if dataset not in DATASET_TASKS:
-        raise KeyError(f"Unknown dataset {dataset!r}; known: {', '.join(ALL_DATASETS)}")
+    info = dataset_info(dataset)
     assert_valid_track(track)
-    info = DATASET_TASKS[dataset]
+    eff_protocol = assert_valid_protocol(protocol) if protocol is not None else str(info.get("protocol") or "v1")
     hw = detect_hardware(hardware)
     full_train_refs = tuple(info["train"])
     full_holdout_refs = tuple(info["holdout"])
@@ -1860,8 +2667,10 @@ def summarize_dataset_results(
         merged_extra["max_origins"] = int(max_origins)
         merged_extra["smoke_truncated"] = True
 
+    schema_ver = RESULT_SCHEMA_VERSION_V3 if eff_protocol == "v2" else RESULT_SCHEMA_VERSION
     payload: dict[str, Any] = {
-        "schema": RESULT_SCHEMA_VERSION,
+        "schema": schema_ver,
+        "protocol": eff_protocol,
         "dataset": dataset,
         "domain": info["domain"],
         "suite": info["suite"],
@@ -1896,6 +2705,22 @@ def summarize_dataset_results(
         "tasks": {r: dict(task_results[r]) for r in req_refs if r in task_results},
         "extra": merged_extra,
     }
+    if eff_protocol == "v2":
+        payload["strata_means"] = {
+            "train": _aggregate_strata_means(train_items),
+            "holdout": _aggregate_strata_means(holdout_items),
+            "all": _aggregate_strata_means(all_items),
+        }
+        payload["probe_summary"] = {
+            "train": _aggregate_probe_summary(train_items),
+            "holdout": _aggregate_probe_summary(holdout_items),
+            "all": _aggregate_probe_summary(all_items),
+        }
+        payload["diagnostic_summary"] = {
+            "train": _aggregate_diagnostic_summary(train_items),
+            "holdout": _aggregate_diagnostic_summary(holdout_items),
+            "all": _aggregate_diagnostic_summary(all_items),
+        }
     if seed_scores is not None:
         payload["seed_scores"] = dict(seed_scores)
     if seed_task_scores is not None:
@@ -1914,19 +2739,20 @@ def record_skipped_method(
     hardware: str | Mapping[str, Any] | None = None,
     results_dir: str | Path = DEFAULT_RESULTS_DIR,
     track: str | None = None,
+    protocol: str | None = None,
     extra_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Persist a transparent ``status='skipped'`` record (e.g. gated HF weights or missing optional pkg)."""
-    if dataset not in DATASET_TASKS:
-        raise KeyError(f"Unknown dataset {dataset!r}")
+    info = dataset_info(dataset)
+    eff_protocol = assert_valid_protocol(protocol) if protocol is not None else str(info.get("protocol") or "v1")
     assert_valid_regime(regime)
     assert_valid_track(track)
-    info = DATASET_TASKS[dataset]
     hw = detect_hardware(hardware)
     resolved_track = track if track is not None else default_track_for(method, regime, extra_meta)
     payload = _sanitize_json(
         {
-            "schema": RESULT_SCHEMA_VERSION,
+            "schema": RESULT_SCHEMA_VERSION_V3 if eff_protocol == "v2" else RESULT_SCHEMA_VERSION,
+            "protocol": eff_protocol,
             "dataset": dataset,
             "domain": info["domain"],
             "suite": info["suite"],
@@ -1965,6 +2791,7 @@ def _load_valid_task_checkpoint(
     regime: str,
     seed: int,
     max_origins: int | None,
+    require_v2_audits: bool = False,
 ) -> dict[str, Any] | None:
     if not ckpt_path.is_file():
         return None
@@ -1981,6 +2808,8 @@ def _load_valid_task_checkpoint(
         return None
     cov = data.get("coverage")
     if not isinstance(cov, (int, float)) or float(cov) < 1.0 - 1e-12:
+        return None
+    if require_v2_audits and data.get("probes") is None and data.get("strata") is None:
         return None
     extra = data.get("extra") or {}
     if extra.get("seed") is not None and int(extra["seed"]) != int(seed):
@@ -2057,6 +2886,54 @@ def _merge_multiseed_task_results(per_seed: Mapping[int, dict[str, Any]]) -> dic
         merged_cells.append(mcell)
     base["cells"] = merged_cells
 
+    # Merge v2 strata, probes, and diagnostics cleanly across seeds
+    if isinstance(base.get("strata"), Mapping) and base["strata"].get("has_strata"):
+        merged_strata = copy.deepcopy(dict(base["strata"]))
+        st_map = merged_strata.get("strata") or {}
+        for s_name, s_blk in st_map.items():
+            if not isinstance(s_blk, Mapping):
+                continue
+            for num_k in ("score", "mean_rmse", "mean_skill"):
+                vals = [
+                    float(v)
+                    for it in items
+                    for v in [(((it.get("strata") or {}).get("strata") or {}).get(s_name) or {}).get(num_k)]
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                ]
+                if vals:
+                    s_blk[num_k] = float(np.mean(vals))
+        base["strata"] = merged_strata
+
+    if isinstance(base.get("probes"), Mapping):
+        pr_items = [it["probes"] for it in items if isinstance(it.get("probes"), Mapping)]
+        if pr_items:
+            merged_pr = copy.deepcopy(dict(pr_items[0]))
+            rates = [
+                float(p["summary"]["probe_pass_rate"])
+                for p in pr_items
+                if isinstance((p.get("summary") or {}).get("probe_pass_rate"), (int, float))
+            ]
+            if rates and isinstance(merged_pr.get("summary"), dict):
+                merged_pr["summary"]["probe_pass_rate"] = round(float(np.mean(rates)), 4)
+                merged_pr["summary"]["probe_passed"] = all(
+                    bool((p.get("summary") or {}).get("probe_passed")) for p in pr_items
+                )
+            base["probes"] = merged_pr
+
+    if isinstance(base.get("diagnostics"), Mapping):
+        dg_items = [it["diagnostics"] for it in items if isinstance(it.get("diagnostics"), Mapping)]
+        if dg_items:
+            merged_dg = copy.deepcopy(dict(dg_items[0]))
+            vrs = [
+                float(d["violation_rate"])
+                for d in dg_items
+                if isinstance(d.get("violation_rate"), (int, float)) and math.isfinite(float(d["violation_rate"]))
+            ]
+            if vrs:
+                merged_dg["violation_rate"] = round(float(np.mean(vrs)), 6)
+                merged_dg["passed"] = all(bool(d.get("passed")) for d in dg_items)
+            base["diagnostics"] = merged_dg
+
     extra = copy.deepcopy(base.get("extra") or {})
     extra["seeds"] = seed_list
     extra["seed_scores"] = {str(s): per_seed[s].get("score") for s in seed_list}
@@ -2107,6 +2984,9 @@ def evaluate_dataset(
     checkpoint_tasks: bool = True,
     track: str | None = None,
     seeds: Sequence[int] | None = None,
+    protocol: str | None = None,
+    run_v2_audits: bool | None = None,
+    probe_sample_size: int = 64,
 ) -> dict[str, Any]:
     """Run ``method`` across train + holdout tasks (or a subset) of ``dataset`` and atomically save JSON.
 
@@ -2121,6 +3001,9 @@ def evaluate_dataset(
         regime = BUILTIN_REGIMES[make_predictor]
     assert_valid_regime(regime)
     assert_valid_track(track)
+    ds_info = dataset_info(dataset)
+    eff_protocol = assert_valid_protocol(protocol) if protocol is not None else str(ds_info.get("protocol") or "v1")
+    eff_v2_audits = (eff_protocol == "v2") if run_v2_audits is None else bool(run_v2_audits)
 
     req_refs = _resolve_requested_tasks(dataset, tasks)
     seed_list = [int(s) for s in seeds] if (seeds is not None and len(seeds) > 0) else [int(seed)]
@@ -2139,10 +3022,13 @@ def evaluate_dataset(
             ex_seeds = existing.get("seeds") or ([existing.get("seed")] if existing.get("seed") is not None else [])
             is_builtin = isinstance(make_predictor, str)
             seeds_match = (is_builtin and existing.get("seed") is None) or ([int(s) for s in ex_seeds] == seed_list)
+            expected_schema = RESULT_SCHEMA_VERSION_V3 if eff_protocol == "v2" else RESULT_SCHEMA_VERSION
+            schema_match = (existing.get("schema") == expected_schema) or (eff_protocol == "v1")
             if (
                 existing.get("status") == "ok"
                 and existing.get("stage") == ALLOWED_STAGE
                 and existing.get("regime") == regime
+                and schema_match
                 and mo_match
                 and seeds_match
                 and set(req_refs) == set((existing.get("tasks") or {}).keys())
@@ -2173,6 +3059,7 @@ def evaluate_dataset(
                     regime=regime,
                     seed=cur_seed,
                     max_origins=max_origins,
+                    require_v2_audits=eff_v2_audits,
                 )
                 if cached is not None:
                     per_seed_task_results[cur_seed][task_ref] = cached
@@ -2191,6 +3078,8 @@ def evaluate_dataset(
                     stage=stage,
                     seed=cur_seed,
                     max_origins=max_origins,
+                    run_v2_audits=eff_v2_audits,
+                    probe_sample_size=probe_sample_size,
                     extra_meta=base_extra,
                 )
                 task_dict = res.to_dict()
@@ -2247,6 +3136,7 @@ def evaluate_dataset(
                 track=track,
                 tasks_requested=req_refs,
                 max_origins=max_origins,
+                protocol=eff_protocol,
                 extra_meta=base_extra,
             )
             seed_scores_map[str(s)] = {
@@ -2278,6 +3168,7 @@ def evaluate_dataset(
         seed_scores=seed_scores_map,
         seed_task_scores=seed_task_scores_map,
         score_std=score_std_map,
+        protocol=eff_protocol,
         extra_meta=base_extra,
     )
     save_result_json(out_file, payload)
@@ -2362,32 +3253,46 @@ def paired_task_comparison(
 
 __all__ = [
     "ALL_DATASETS",
+    "ALL_DATASETS_V2",
+    "ALL_DATASET_TASKS",
     "ALLOWED_STAGE",
     "BUILTIN_METHODS",
     "BUILTIN_REGIMES",
     "DATASET_TASKS",
+    "DATASET_TASKS_V2",
     "DEFAULT_RESULTS_DIR",
+    "DEFAULT_RESULTS_DIR_V2",
     "FORBIDDEN_STAGES",
     "GREENHOUSE_DATASETS",
+    "GREENHOUSE_DATASETS_V2",
     "MICROCOSM_DATASETS",
+    "MICROCOSM_DATASETS_V2",
     "RESULT_SCHEMA_VERSION",
+    "RESULT_SCHEMA_VERSION_V3",
     "SUITES",
+    "SUITES_V2",
     "TRACK_BUILTIN",
     "TRACK_EVO",
     "TRACK_FOUNDATION",
     "TRACK_R2_SCRATCH",
     "TRACK_R3_ONLINE",
+    "VALID_PROTOCOLS",
     "VALID_REGIMES",
     "VALID_TRACKS",
     "CausalBatch",
+    "CausalWindowView",
     "TaskResult",
     "assert_allowed_stage",
+    "assert_valid_protocol",
     "assert_valid_regime",
     "assert_valid_track",
     "clear_accelerator_cache",
     "cuda_compute_capability",
+    "dataset_info",
     "dataset_of_task",
     "dataset_tasks",
+    "datasets_for_protocol",
+    "default_results_dir",
     "default_track_for",
     "detect_hardware",
     "evaluate_builtin",
@@ -2396,6 +3301,7 @@ __all__ = [
     "get_reference_scores",
     "index_to_unix_steps",
     "is_oom_error",
+    "is_v2_dataset",
     "load_result_json",
     "open_bench",
     "paired_task_comparison",
@@ -2408,11 +3314,14 @@ __all__ = [
     "run_batched_with_oom_backoff",
     "safe_method_filename",
     "save_result_json",
+    "schema_version_for",
     "select_autocast_dtype",
     "select_safe_exog_columns",
     "set_global_seed",
     "split_of_task",
     "steps_to_unix_steps",
+    "suite_info",
+    "suites_for_protocol",
     "summarize_dataset_results",
     "task_checkpoint_path",
     "task_episode",

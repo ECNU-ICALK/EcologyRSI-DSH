@@ -37,7 +37,7 @@ import math
 import os
 import sys
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -56,12 +56,15 @@ from sklearn.preprocessing import StandardScaler
 from benchmarks.external_baselines.core import (
     DEFAULT_RESULTS_DIR,
     MICROCOSM_DATASETS,
+    MICROCOSM_DATASETS_V2,
     TRACK_FOUNDATION,
     TRACK_R2_SCRATCH,
     TRACK_R3_ONLINE,
     CausalBatch,
     clear_accelerator_cache,
     dataset_tasks,
+    datasets_for_protocol,
+    default_results_dir,
     detect_hardware,
     evaluate_dataset,
     is_oom_error,
@@ -84,6 +87,7 @@ from benchmarks.external_baselines.microcosm_cpu import (
     detect_varying_env_cols,
     df_day_steps,
     enforce_zero_gating_batch,
+    extract_batch_env_matrix_for_horizon,
     inoc_col_for,
     make_group_val_folds,
 )
@@ -241,11 +245,11 @@ class TabICLv2PooledPredictor:
             kwargs["device"] = "cpu"
             return TabICLRegressor(**_filter_init_kwargs(TabICLRegressor, kwargs)), "cpu"
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         set_global_seed(self.seed)
         self.vary_env = detect_varying_env_cols(fit_df)
         train_tables = build_pooled_train_arrays(
-            fit_df, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True
+            fit_df, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True, future=future
         )
         used_dev = self.device
         for h in self.horizons:
@@ -268,7 +272,15 @@ class TabICLv2PooledPredictor:
             x_te, _, metas = test_tables[h]
             if model is None or x_te.shape[0] == 0:
                 continue
-            y_hat = np.asarray(model.predict(x_te.astype(np.float32)), dtype=np.float64).reshape(-1)
+            x32 = x_te.astype(np.float32)
+            if x32.shape[0] > 2048:
+                parts = [
+                    np.asarray(model.predict(x32[s : s + 2048]), dtype=np.float64).reshape(-1)
+                    for s in range(0, x32.shape[0], 2048)
+                ]
+                y_hat = np.concatenate(parts, axis=0)
+            else:
+                y_hat = np.asarray(model.predict(x32), dtype=np.float64).reshape(-1)
             for k, (origin_i, sp_i) in enumerate(metas):
                 if np.isfinite(y_hat[k]):
                     preds[self.targets[sp_i]][origin_i, hi] = float(y_hat[k])
@@ -304,7 +316,12 @@ class TabICLv2OnlinePredictor(_OnlineWellBufferMixin):
         self._day_steps: list[int] = []
         self._rows: list[list[float]] = []
         self._col_idx: dict[str, int] = {}
+        self._future_cols: tuple[str, ...] = ()
+        self._future_rows: list[np.ndarray] = []
+        self._future_max_h: int = max(int(h) for h in self.horizons)
         self._well_dirty: bool = False
+        self._wells_since_refit: int = 0
+        self._refit_every_wells: int = 1
         self._refit_count: int = 0
         self.runtime_meta: dict[str, Any] = {}
 
@@ -326,9 +343,10 @@ class TabICLv2OnlinePredictor(_OnlineWellBufferMixin):
 
     def _fit_from_buffer(self) -> None:
         df = self._buffer_dataframe()
+        fut = self._buffer_future_dict()
         self.vary_env = detect_varying_env_cols(df)
         train_tables = build_pooled_train_arrays(
-            df, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True
+            df, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True, future=fut
         )
         new_models: dict[int, Any] = {}
         used_dev = self.device
@@ -355,22 +373,28 @@ class TabICLv2OnlinePredictor(_OnlineWellBufferMixin):
             self.models = new_models
             self._refit_count += 1
             self.runtime_meta["online_refits"] = self._refit_count
+            self.runtime_meta["refit_every_wells"] = self._refit_every_wells
             self.runtime_meta["device_used"] = used_dev
             self.runtime_meta["backend_used"] = f"tabicl.TabICLRegressor_online(n_estimators={self.n_estimators})"
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         set_global_seed(self.seed)
-        self._init_buffer_from_fit(fit_df)
+        self._init_buffer_from_fit(fit_df, future=future)
         self._fit_from_buffer()
 
-    def forecast_step(self, ts: pd.Timestamp, row: dict[str, float]) -> dict[str, list[float]]:
-        vec, cur_idx, is_barrier, should_refit = self._append_step_and_check_refit(ts, row)
+    def forecast_step(
+        self,
+        ts: pd.Timestamp,
+        row: dict[str, float],
+        future: pd.DataFrame | None = None,
+    ) -> dict[str, list[float]]:
+        vec, cur_idx, is_barrier, should_refit = self._append_step_and_check_refit(ts, row, future=future)
         if should_refit:
             self._fit_from_buffer()
         if is_barrier:
             return {t: [0.0 for _ in self.horizons] for t in self.targets}
 
-        out, per_h = self._build_step_features(vec, cur_idx, native_nan=True)
+        out, per_h = self._build_step_features(vec, cur_idx, native_nan=True, future=future)
         for hi, h in enumerate(self.horizons):
             model = self.models.get(h)
             entry = per_h.get(h)
@@ -382,6 +406,22 @@ class TabICLv2OnlinePredictor(_OnlineWellBufferMixin):
                 if np.isfinite(pv):
                     out[self.targets[s]][hi] = float(np.clip(pv, TARGET_BOUNDS[0], TARGET_BOUNDS[1]))
         return out
+
+    def predict_probe_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
+        preds = default_persistence_matrix(batch, self.targets, self.horizons)
+        test_tables = build_pooled_test_arrays(
+            batch, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True
+        )
+        for hi, h in enumerate(self.horizons):
+            model = self.models.get(h)
+            x_te, _, metas = test_tables[h]
+            if model is None or x_te.shape[0] == 0:
+                continue
+            y_hat = np.asarray(model.predict(x_te.astype(np.float32)), dtype=np.float64).reshape(-1)
+            for k, (origin_i, sp_i) in enumerate(metas):
+                if np.isfinite(y_hat[k]):
+                    preds[self.targets[sp_i]][origin_i, hi] = float(y_hat[k])
+        return enforce_zero_gating_batch(preds, batch, self.targets)
 
 
 def _make_tabpfn_v2_regressor(device: str, seed: int) -> tuple[Any, str]:
@@ -444,17 +484,22 @@ class TabPFNv2PooledPredictor:
         if device == "mps":
             os.environ.setdefault("TABPFN_MPS_MEMORY_FRACTION", "0.7")
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         set_global_seed(self.seed)
         self.vary_env = detect_varying_env_cols(fit_df)
         train_tables = build_pooled_train_arrays(
-            fit_df, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True
+            fit_df, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True, future=future
         )
         used_dev = self.device
         for h in self.horizons:
             x_tr, y_dir, _ = train_tables[h]
             if x_tr.shape[0] < 8:
                 continue
+            if x_tr.shape[0] > 9500:
+                rng = np.random.default_rng(self.seed + int(h))
+                keep_idx = np.sort(rng.choice(x_tr.shape[0], size=9500, replace=False))
+                x_tr = x_tr[keep_idx]
+                y_dir = y_dir[keep_idx]
             model, used_dev = _make_tabpfn_v2_regressor(self.device, seed=self.seed + h)
             model.fit(x_tr.astype(np.float32), y_dir.astype(np.float32))
             self.models[h] = model
@@ -471,7 +516,15 @@ class TabPFNv2PooledPredictor:
             x_te, _, metas = test_tables[h]
             if model is None or x_te.shape[0] == 0:
                 continue
-            y_hat = np.asarray(model.predict(x_te.astype(np.float32)), dtype=np.float64).reshape(-1)
+            x32 = x_te.astype(np.float32)
+            if x32.shape[0] > 1024:
+                parts = [
+                    np.asarray(model.predict(x32[s : s + 1024]), dtype=np.float64).reshape(-1)
+                    for s in range(0, x32.shape[0], 1024)
+                ]
+                y_hat = np.concatenate(parts, axis=0)
+            else:
+                y_hat = np.asarray(model.predict(x32), dtype=np.float64).reshape(-1)
             for k, (origin_i, sp_i) in enumerate(metas):
                 if np.isfinite(y_hat[k]):
                     preds[self.targets[sp_i]][origin_i, hi] = float(y_hat[k])
@@ -539,17 +592,22 @@ class TabPFN25PooledPredictor:
             kwargs["device"] = "cpu"
             return TabPFNRegressor(**_filter_init_kwargs(TabPFNRegressor, kwargs)), "cpu"
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         set_global_seed(self.seed)
         self.vary_env = detect_varying_env_cols(fit_df)
         train_tables = build_pooled_train_arrays(
-            fit_df, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True
+            fit_df, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True, future=future
         )
         used_dev = self.device
         for h in self.horizons:
             x_tr, y_dir, _ = train_tables[h]
             if x_tr.shape[0] < 8:
                 continue
+            if x_tr.shape[0] > 9500:
+                rng = np.random.default_rng(self.seed + int(h))
+                keep_idx = np.sort(rng.choice(x_tr.shape[0], size=9500, replace=False))
+                x_tr = x_tr[keep_idx]
+                y_dir = y_dir[keep_idx]
             model, used_dev = self._make_model(seed_offset=h)
             model.fit(x_tr.astype(np.float32), y_dir.astype(np.float32))
             self.models[h] = model
@@ -825,10 +883,10 @@ class TabMPooledPredictor:
         self.backend_used = f"pytabkit_TabM_D_ncv{k}"
         return ("pytabkit_bag", [model])
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         self.vary_env = detect_varying_env_cols(fit_df)
         train_tables = build_pooled_train_arrays_with_groups(
-            fit_df, self.targets, self.horizons, self.vary_env, native_nan=False, include_y_vec=True
+            fit_df, self.targets, self.horizons, self.vary_env, native_nan=False, include_y_vec=True, future=future
         )
         can_pytabkit, _ = probe_pytabkit_model("TabM_D_Regressor", self.device)
         for h in self.horizons:
@@ -930,12 +988,12 @@ class RealMLPPooledPredictor:
         self.models: dict[int, list[Any]] = {}
         self.runtime_meta: dict[str, Any] = {}
 
-    def fit(self, fit_df: pd.DataFrame) -> None:
+    def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         from pytabkit import RealMLP_TD_Regressor  # type: ignore[import-not-found]
 
         self.vary_env = detect_varying_env_cols(fit_df)
         train_tables = build_pooled_train_arrays_with_groups(
-            fit_df, self.targets, self.horizons, self.vary_env, native_nan=False, include_y_vec=True
+            fit_df, self.targets, self.horizons, self.vary_env, native_nan=False, include_y_vec=True, future=future
         )
         fit_sig = inspect.signature(RealMLP_TD_Regressor.fit)
         accepts_val_idxs = "val_idxs" in fit_sig.parameters or any(
@@ -1257,9 +1315,24 @@ def _compute_well_baseline_weights(
     return inv_var.astype(np.float32)
 
 
-def _well_community_folds(n_wells: int, max_folds: int = 5) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Split wells into community-pair-grouped CV folds (both env replicates stay in same fold)."""
-    pair_ids = np.arange(n_wells, dtype=np.int64) // 2
+def _well_community_folds(
+    n_wells: int,
+    max_folds: int = 5,
+    *,
+    wells: Sequence[WellTrajectory] | None = None,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Split wells into community-grouped CV folds (all env replicates of a community stay in the same fold)."""
+    if wells is not None and len(wells) == n_wells:
+        sig_to_gid: dict[tuple[float, ...], int] = {}
+        gids: list[int] = []
+        for w in wells:
+            sig = tuple(round(float(v), 4) for v in w.inoc.reshape(-1))
+            if sig not in sig_to_gid:
+                sig_to_gid[sig] = len(sig_to_gid)
+            gids.append(sig_to_gid[sig])
+        pair_ids = np.asarray(gids, dtype=np.int64) if len(sig_to_gid) >= 2 else (np.arange(n_wells, dtype=np.int64) // 2)
+    else:
+        pair_ids = np.arange(n_wells, dtype=np.int64) // 2
     unique_pairs = np.unique(pair_ids)
     k = min(int(max_folds), int(unique_pairs.size))
     if k < 2:
@@ -1309,10 +1382,17 @@ def _build_mirnn_module(n_sp: int, n_env: int, hidden_dim: int = 20, y_scale: fl
             # Small learnable post-dilution 24h regrowth / sampling offset (exact -1.40 drop is analytical!)
             self.dil_regrowth = nn.Parameter(torch.zeros(n_sp))
 
-        def step_protocol_tensor(self, day_t: torch.Tensor) -> torch.Tensor:
+        def step_protocol_tensor(
+            self,
+            day_t: torch.Tensor,
+            dil_override: torch.Tensor | None = None,
+        ) -> torch.Tensor:
             d_norm = day_t / 12.0
             post_d = (day_t >= 6.5).to(day_t.dtype)
-            dil_next = (torch.abs(day_t - 6.0) < 0.25).to(day_t.dtype)
+            if dil_override is not None:
+                dil_next = (dil_override > 0.5).to(day_t.dtype)
+            else:
+                dil_next = (torch.abs(day_t - 6.0) < 0.25).to(day_t.dtype)
             dsd = torch.clamp(day_t - 6.0, min=0.0) / 6.0
             return torch.cat([d_norm, post_d, dil_next, dsd], dim=-1)
 
@@ -1327,13 +1407,14 @@ def _build_mirnn_module(n_sp: int, n_env: int, hidden_dim: int = 20, y_scale: fl
             env: torch.Tensor,
             rich: torch.Tensor,
             day_1based: int | torch.Tensor,
+            dil_override: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor]:
             bsz = y_in.shape[0]
             if isinstance(day_1based, int):
                 day_t = torch.full((bsz, 1), float(day_1based), dtype=y_in.dtype, device=y_in.device)
             else:
                 day_t = day_1based
-            proto = self.step_protocol_tensor(day_t)
+            proto = self.step_protocol_tensor(day_t, dil_override=dil_override)
             y_norm = y_in / self.y_scale
             gru_in = torch.cat(
                 [y_norm, obs_flag, dt_obs / 3.0, inoc, active, env, rich / float(max(self.n_sp, 1)), proto],
@@ -1341,13 +1422,16 @@ def _build_mirnn_module(n_sp: int, n_env: int, hidden_dim: int = 20, y_scale: fl
             )
             h_next = self.gru(gru_in, h)
 
-            # Exact physical 25x dilution at Day 6 -> 7 BEFORE learned 24h regrowth delta
-            is_day6 = (torch.abs(day_t - 6.0) < 0.25).to(y_in.dtype)
+            # Exact physical 25x dilution triggered by known-future dilution_event (or Day 6 -> 7 on v1)
+            if dil_override is not None:
+                is_dil = (dil_override > 0.5).to(y_in.dtype)
+            else:
+                is_dil = (torch.abs(day_t - 6.0) < 0.25).to(y_in.dtype)
             y_dil = _torch_physical_dilution(y_in) * active
-            y_base = torch.where(is_day6 > 0.5, y_dil, y_in)
+            y_base = torch.where(is_dil > 0.5, y_dil, y_in)
 
             head_in = torch.cat([h_next, y_base / self.y_scale, env, proto], dim=-1)
-            delta = self.delta_head(head_in) + is_day6 * self.dil_regrowth.unsqueeze(0)
+            delta = self.delta_head(head_in) + is_dil * self.dil_regrowth.unsqueeze(0)
             y_next = torch.clamp(y_base + delta, TARGET_BOUNDS[0], TARGET_BOUNDS[1]) * active
             return h_next, y_next
 
@@ -1369,6 +1453,9 @@ def _build_mirnn_module(n_sp: int, n_env: int, hidden_dim: int = 20, y_scale: fl
             rich: torch.Tensor,
             start_day_1based: int | torch.Tensor,
             max_h: int,
+            *,
+            dil_overrides: torch.Tensor | None = None,
+            env_steps: torch.Tensor | None = None,
         ) -> list[torch.Tensor]:
             # Assimilate current observation at start_day_1based preserving true dt_obs (e.g. 2.0 on Day 9),
             # then roll open-loop with obs_flag=0 and incrementing dt_roll.
@@ -1389,7 +1476,11 @@ def _build_mirnn_module(n_sp: int, n_env: int, hidden_dim: int = 20, y_scale: fl
                 else:
                     obs_f = torch.zeros_like(dt_roll)
                     dt_use = dt_roll
-                h_roll, y_roll = self.forward_step(h_roll, y_roll, obs_f, dt_use, inoc, active, env, rich, cur_d)
+                dil_ov = dil_overrides[:, step : step + 1] if dil_overrides is not None else None
+                env_step = env_steps[:, step, :] if env_steps is not None else env
+                h_roll, y_roll = self.forward_step(
+                    h_roll, y_roll, obs_f, dt_use, inoc, active, env_step, rich, cur_d, dil_override=dil_ov
+                )
                 preds.append(y_roll)
                 if step == 0:
                     dt_roll = torch.where(obs_f > 0.5, torch.ones_like(dt_roll), dt_roll + 1.0)
@@ -1544,7 +1635,7 @@ class MiRNNMaskedPredictor:
         env_all = torch.tensor(np.stack([w.env for w in wells]), dtype=torch.float32, device=dev)
         rich_all = torch.tensor([[w.richness] for w in wells], dtype=torch.float32, device=dev)
 
-        folds = _well_community_folds(len(wells), max_folds=self.n_folds)
+        folds = _well_community_folds(len(wells), max_folds=self.n_folds, wells=wells)
         self.models = []
         best_epochs: list[int] = []
 
@@ -1640,6 +1731,24 @@ class MiRNNMaskedPredictor:
         dev = torch.device(self.run_device)
         max_h = max(self.horizons)
         h_to_idx = {h: hi for hi, h in enumerate(self.horizons)}
+        has_fut_dil = batch.has_known_future and ("dilution_event" in set(batch.future_columns))
+        fut_dil_all = (
+            batch.future_trajectory(["dilution_event"], max_h=max_h)[:, :, 0]
+            if has_fut_dil
+            else None
+        )
+        n_env = len(self.vary_env)
+        env_steps_all: np.ndarray | None = None
+        if n_env > 0 and batch.has_known_future:
+            raw_steps = np.stack(
+                [extract_batch_env_matrix_for_horizon(batch, self.vary_env, step) for step in range(1, max_h + 1)],
+                axis=1,
+            )  # (N, max_h, E)
+            env_steps_all = np.where(
+                np.isfinite(raw_steps),
+                (raw_steps - self.env_mean[None, None, :]) / self.env_std[None, None, :],
+                0.0,
+            ).astype(np.float32)
 
         groups: dict[int, list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]]] = {}
         for i in range(batch.n_origins):
@@ -1661,6 +1770,26 @@ class MiRNNMaskedPredictor:
                 env_t = torch.tensor(np.stack([it[5] for it in items]), dtype=torch.float32, device=dev)
                 rich_t = torch.tensor([[it[6]] for it in items], dtype=torch.float32, device=dev)
 
+                dil_ov_t: Any = None
+                if fut_dil_all is not None:
+                    dil_mat = np.zeros((n_g, max_h), dtype=np.float32)
+                    for k, it in enumerate(items):
+                        row_d = fut_dil_all[it[0]]
+                        for st in range(max_h):
+                            if np.isfinite(row_d[st]):
+                                dil_mat[k, st] = 1.0 if row_d[st] > 0.5 else 0.0
+                            else:
+                                dil_mat[k, st] = 1.0 if (d_cur + st == 6) else 0.0
+                    dil_ov_t = torch.tensor(dil_mat, dtype=torch.float32, device=dev)
+
+                env_step_t: Any = None
+                if env_steps_all is not None:
+                    env_step_t = torch.tensor(
+                        np.stack([env_steps_all[it[0]] for it in items], axis=0),
+                        dtype=torch.float32,
+                        device=dev,
+                    )
+
                 acc = np.zeros((n_g, len(self.targets), len(self.horizons)), dtype=np.float64)
                 for net in self.models:
                     h = net.initial_hidden(inoc_t, act_t, env_t, rich_t)
@@ -1679,7 +1808,18 @@ class MiRNNMaskedPredictor:
                     m_now = obs_t[:, d_cur - 1 : d_cur]
                     y_now = torch.where(m_now > 0.5, y_t[:, d_cur - 1, :], y_hat_prev) * act_t
                     roll_out = net.rollout_from_state(
-                        h, y_now, dt_since, m_now, inoc_t, act_t, env_t, rich_t, d_cur, max_h
+                        h,
+                        y_now,
+                        dt_since,
+                        m_now,
+                        inoc_t,
+                        act_t,
+                        env_t,
+                        rich_t,
+                        d_cur,
+                        max_h,
+                        dil_overrides=dil_ov_t,
+                        env_steps=env_step_t,
                     )
                     for step, y_pred in enumerate(roll_out, start=1):
                         if step in h_to_idx:
@@ -1854,15 +1994,24 @@ def _build_nsm_ude_module(n_sp: int, n_env: int, n_med: int = 3, y_scale: float 
             rich: torch.Tensor,
             from_day_t: torch.Tensor,
             substeps: int = 2,
+            *,
+            dil_override: torch.Tensor | None = None,
+            post_dil_override: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            is_dil = torch.abs(from_day_t - 6.0) < 0.25
+            if dil_override is not None:
+                is_dil = dil_override > 0.5
+            else:
+                is_dil = torch.abs(from_day_t - 6.0) < 0.25
             y_j, m_j = self.apply_dilution_jump(y, m, active, env, rich)
             y = torch.where(is_dil, y_j, y)
             m = torch.where(is_dil, m_j, m)
 
             # Clean [from_day_t, from_day_t + 1.0] RK4 integration (NO +0.5 time-overlap shift!)
             # Post-transfer regrowth on [6.0+, 7.0] uses post_dil_t = 1.0 matching Days 7..12.
-            post_dil_t = (from_day_t >= 5.75).to(from_day_t.dtype)
+            if post_dil_override is not None:
+                post_dil_t = post_dil_override.to(from_day_t.dtype)
+            else:
+                post_dil_t = (from_day_t >= 5.75).to(from_day_t.dtype)
             dt = 1.0 / float(substeps)
             for s in range(substeps):
                 ts = from_day_t + (s * dt)
@@ -2041,7 +2190,7 @@ class NSMUDEPulsePredictor:
         max_h = max(self.horizons)
         y_scale = _fit_well_y_scale(wells)
 
-        folds = _well_community_folds(len(wells), max_folds=self.n_folds)
+        folds = _well_community_folds(len(wells), max_folds=self.n_folds, wells=wells)
         self.models = []
         best_epochs: list[int] = []
         neural_param_count = 0
@@ -2158,15 +2307,61 @@ class NSMUDEPulsePredictor:
         rich_t = torch.tensor(rich_list, dtype=torch.float32, device=dev)
         day0_t = torch.tensor(day0_list, dtype=torch.float32, device=dev)
 
+        has_fut_dil = batch.has_known_future and ("dilution_event" in set(batch.future_columns))
+        fut_dil_all = (
+            batch.future_trajectory(["dilution_event"], max_h=max_h)[:, :, 0]
+            if has_fut_dil
+            else None
+        )
+        dil_ov_steps: list[Any] = []
+        if fut_dil_all is not None:
+            for step in range(1, max_h + 1):
+                d_vec = np.zeros((len(orig_idxs), 1), dtype=np.float32)
+                for k, orig_i in enumerate(orig_idxs):
+                    dv = fut_dil_all[orig_i, step - 1]
+                    if np.isfinite(dv):
+                        d_vec[k, 0] = 1.0 if dv > 0.5 else 0.0
+                    else:
+                        d_vec[k, 0] = 1.0 if abs((day0_list[k][0] + float(step - 1)) - 6.0) < 0.25 else 0.0
+                dil_ov_steps.append(torch.tensor(d_vec, dtype=torch.float32, device=dev))
+
+        env_step_tensors: list[Any] = []
+        if len(self.vary_env) > 0 and batch.has_known_future:
+            for step in range(1, max_h + 1):
+                raw_e = extract_batch_env_matrix_for_horizon(batch, self.vary_env, step)[orig_idxs]
+                std_e = np.where(
+                    np.isfinite(raw_e),
+                    (raw_e - self.env_mean[None, :]) / self.env_std[None, :],
+                    0.0,
+                ).astype(np.float32)
+                env_step_tensors.append(torch.tensor(std_e, dtype=torch.float32, device=dev))
+
         acc = np.zeros((len(orig_idxs), len(self.targets), len(self.horizons)), dtype=np.float64)
         with torch.no_grad():
             for net in self.models:
                 m_state = net.encode_mediator(y_t, yinit_t, dy_t, ycum_t, env_t, day0_t, rich_t)
                 y_state = y_t * act_t
+                post_dil_state = (day0_t >= 6.5).to(day0_t.dtype)
                 for step in range(1, max_h + 1):
-                    y_state, m_state = net.integrate_one_day(
-                        y_state, m_state, act_t, env_t, rich_t, day0_t + float(step - 1), substeps=2
-                    )
+                    env_s = env_step_tensors[step - 1] if env_step_tensors else env_t
+                    if dil_ov_steps:
+                        dil_s = dil_ov_steps[step - 1]
+                        post_dil_state = torch.maximum(post_dil_state, (dil_s > 0.5).to(day0_t.dtype))
+                        y_state, m_state = net.integrate_one_day(
+                            y_state,
+                            m_state,
+                            act_t,
+                            env_s,
+                            rich_t,
+                            day0_t + float(step - 1),
+                            substeps=2,
+                            dil_override=dil_s,
+                            post_dil_override=post_dil_state,
+                        )
+                    else:
+                        y_state, m_state = net.integrate_one_day(
+                            y_state, m_state, act_t, env_s, rich_t, day0_t + float(step - 1), substeps=2
+                        )
                     if step in h_to_idx:
                         acc[:, :, h_to_idx[step]] += y_state.cpu().numpy().astype(np.float64)
 
@@ -2264,14 +2459,28 @@ class Chronos2ShortSeqControlPredictor:
 
     def _collect_well_items(
         self, batch: CausalBatch
-    ) -> list[tuple[int, int, np.ndarray, int, dict[str, float]]]:
-        """Collect strictly causal well prefixes for every active inoculated (origin, species)."""
-        items: list[tuple[int, int, np.ndarray, int, dict[str, float]]] = []
+    ) -> list[tuple[int, int, np.ndarray, int, dict[str, float], dict[str, np.ndarray], np.ndarray | None]]:
+        """Collect strictly causal well prefixes (+ known-future env & dilution vectors on v2)."""
+        items: list[tuple[int, int, np.ndarray, int, dict[str, float], dict[str, np.ndarray], np.ndarray | None]] = []
         n_sp = len(self.targets)
+        max_h = max(self.horizons)
         inoc_cols = [inoc_col_for(t) for t in self.targets]
         cols = list(self.targets) + inoc_cols + ["culture_day"] + list(self.vary_env)
         cd_pos = 2 * n_sp
         env_start = 2 * n_sp + 1
+
+        has_fut_dil = batch.has_known_future and ("dilution_event" in set(batch.future_columns))
+        fut_dil_all = (
+            batch.future_trajectory(["dilution_event"], max_h=max_h)[:, :, 0]
+            if has_fut_dil
+            else None
+        )
+        fut_env_by_col: dict[str, np.ndarray] = {}
+        avail_fut = set(batch.future_columns)
+        if batch.has_known_future:
+            for c in self.vary_env:
+                if c in avail_fut:
+                    fut_env_by_col[c] = batch.future_trajectory([c], max_h=max_h)[:, :, 0]
 
         for i in range(batch.n_origins):
             steps, vals = batch.window_array(i, columns=cols, lookback=12)
@@ -2302,6 +2511,14 @@ class Chronos2ShortSeqControlPredictor:
                 c: (float(sub[-1, env_start + ei]) if np.isfinite(sub[-1, env_start + ei]) else 0.0)
                 for ei, c in enumerate(self.vary_env)
             }
+            fut_env_map: dict[str, np.ndarray] = {}
+            for c, val in env_map.items():
+                if c in fut_env_by_col:
+                    fv = fut_env_by_col[c][i]
+                    fut_env_map[c] = np.where(np.isfinite(fv), fv, float(val)).astype(np.float32)
+                else:
+                    fut_env_map[c] = np.full(max_h, float(val), dtype=np.float32)
+            fut_dil_vec = fut_dil_all[i].copy() if fut_dil_all is not None else None
             for s in range(n_sp):
                 inoc_s = sub[-1, n_sp + s]
                 if not np.isfinite(inoc_s) or inoc_s <= 0.0:
@@ -2311,30 +2528,54 @@ class Chronos2ShortSeqControlPredictor:
                     d = int(round(float(row[cd_pos])))
                     if 1 <= d <= d_cur and np.isfinite(row[s]):
                         series[d - 1] = float(np.clip(row[s], TARGET_BOUNDS[0], TARGET_BOUNDS[1]))
-                items.append((i, s, series, d_cur, env_map))
+                items.append((i, s, series, d_cur, env_map, fut_env_map, fut_dil_vec))
         return items
 
     @staticmethod
     def _build_dict_input(
-        series: np.ndarray, d_cur: int, env_map: dict[str, float], max_h: int
+        series: np.ndarray,
+        d_cur: int,
+        env_map: dict[str, float],
+        max_h: int,
+        fut_env_map: dict[str, np.ndarray] | None = None,
+        fut_dil_vec: np.ndarray | None = None,
     ) -> dict[str, Any]:
         past_days = np.arange(1, d_cur + 1, dtype=np.float32)
         fut_days = np.arange(d_cur + 1, d_cur + max_h + 1, dtype=np.float32)
+        past_dil_ev = (past_days == 7.0).astype(np.float32)
+        if fut_dil_vec is not None and fut_dil_vec.size >= max_h:
+            fut_dil_ev = np.where(
+                np.isfinite(fut_dil_vec[:max_h]),
+                (fut_dil_vec[:max_h] > 0.5).astype(np.float32),
+                (fut_days == 7.0).astype(np.float32),
+            ).astype(np.float32)
+        else:
+            fut_dil_ev = (fut_days == 7.0).astype(np.float32)
+
+        past_post = (past_days >= 7.0).astype(np.float32)
+        fut_post = np.maximum(
+            float(past_post[-1]) if past_post.size else 0.0,
+            np.maximum.accumulate(fut_dil_ev),
+        ).astype(np.float32)
+
         past_cov: dict[str, np.ndarray] = {
             "culture_day": past_days,
-            "post_dilution": (past_days >= 7.0).astype(np.float32),
-            "dilution_next_1d": (past_days == 6.0).astype(np.float32),
+            "dilution_event": past_dil_ev,
+            "post_dilution": past_post,
             "days_since_dilution": np.maximum(0.0, past_days - 6.0).astype(np.float32),
         }
         fut_cov: dict[str, np.ndarray] = {
             "culture_day": fut_days,
-            "post_dilution": (fut_days >= 7.0).astype(np.float32),
-            "dilution_next_1d": (fut_days == 6.0).astype(np.float32),
+            "dilution_event": fut_dil_ev,
+            "post_dilution": fut_post,
             "days_since_dilution": np.maximum(0.0, fut_days - 6.0).astype(np.float32),
         }
         for col, val in env_map.items():
             past_cov[col] = np.full(d_cur, float(val), dtype=np.float32)
-            fut_cov[col] = np.full(max_h, float(val), dtype=np.float32)
+            if fut_env_map is not None and col in fut_env_map:
+                fut_cov[col] = np.asarray(fut_env_map[col][:max_h], dtype=np.float32)
+            else:
+                fut_cov[col] = np.full(max_h, float(val), dtype=np.float32)
         return {
             "target": np.asarray(series, dtype=np.float32),
             "past_covariates": past_cov,
@@ -2456,8 +2697,8 @@ class Chronos2ShortSeqControlPredictor:
         h_to_idx = {h: hi for hi, h in enumerate(self.horizons)}
 
         dict_inputs = [
-            self._build_dict_input(series, d_cur, env_map, max_h)
-            for (_orig_i, _sp_i, series, d_cur, env_map) in items
+            self._build_dict_input(series, d_cur, env_map, max_h, fut_env_map=fut_env_map, fut_dil_vec=fut_dil_vec)
+            for (_orig_i, _sp_i, series, d_cur, env_map, fut_env_map, fut_dil_vec) in items
         ]
         try:
             mapped = self._predict_with_guard_and_backoff(pipe, items, dict_inputs, max_h, extra_kwargs)
@@ -2573,7 +2814,13 @@ def _pkg_available(module_name: str) -> bool:
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run GPU external baselines for microcosm_algae_b1_2026 and microcosm_algae_b2_2026 (model_selection ONLY)."
+        description="Run GPU external baselines for microcosm algae datasets (model_selection ONLY)."
+    )
+    parser.add_argument(
+        "--protocol",
+        choices=("v1", "v2"),
+        default="v1",
+        help="Benchmark protocol: v1 (legacy archive) or v2 (Control World Model, known-future + audits).",
     )
     parser.add_argument(
         "--mode",
@@ -2584,8 +2831,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--datasets",
         nargs="+",
-        default=list(MICROCOSM_DATASETS),
-        help=f"Microcosm dataset(s) to evaluate (space or comma separated). Default: {','.join(MICROCOSM_DATASETS)}",
+        default=None,
+        help="Microcosm dataset(s) to evaluate (space or comma separated). Default depends on --protocol.",
     )
     parser.add_argument(
         "--methods",
@@ -2606,6 +2853,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional cap on scored origins per task (for smoke tests).",
     )
     parser.add_argument(
+        "--probe-sample-size",
+        type=int,
+        default=64,
+        help="Origin subsample size for v2 counterfactual probes (default: 64).",
+    )
+    parser.add_argument(
         "--max-epochs",
         type=int,
         default=None,
@@ -2615,7 +2868,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--n-folds",
         type=int,
         default=None,
-        help="Number of community-pair-grouped CV folds (default: 2 in smoke, 5 in standard/full).",
+        help="Number of community-grouped CV folds (default: 2 in smoke, 5 in standard/full).",
     )
     parser.add_argument(
         "--device",
@@ -2631,8 +2884,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--results-dir",
         type=Path,
-        default=DEFAULT_RESULTS_DIR,
-        help="Output directory for standardized per-method JSON files.",
+        default=None,
+        help=f"Output directory for standardized per-method JSON files (default: {DEFAULT_RESULTS_DIR} for v1, results_v2_control for v2).",
     )
     parser.add_argument(
         "--data-root",
@@ -2677,14 +2930,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(m)
         return 0
 
-    datasets = _parse_csv_or_list(args.datasets)
+    protocol = str(args.protocol)
+    valid_ds = MICROCOSM_DATASETS + MICROCOSM_DATASETS_V2
+    datasets = (
+        _parse_csv_or_list(args.datasets)
+        if args.datasets
+        else list(datasets_for_protocol(protocol, domain="microcosm"))
+    )
     for ds in datasets:
-        if ds not in MICROCOSM_DATASETS:
+        if ds not in valid_ds:
             print(
-                f"ERROR: unknown dataset {ds!r}; expected subset of {MICROCOSM_DATASETS}",
+                f"ERROR: unknown dataset {ds!r}; expected subset of {valid_ds}",
                 file=sys.stderr,
             )
             return 2
+
+    results_dir = args.results_dir if args.results_dir is not None else default_results_dir(protocol)
 
     if args.methods is not None:
         methods = _parse_csv_or_list(args.methods)
@@ -2709,10 +2970,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     device = resolve_torch_device(args.device)
     hw = detect_hardware(device)
     print(
-        f"[microcosm_gpu] mode={args.mode} | Device={device} | Hardware={hw['label']} | "
+        f"[microcosm_gpu] protocol={protocol} | mode={args.mode} | Device={device} | Hardware={hw['label']} | "
         f"datasets={datasets} | methods={len(methods)} | n_folds={n_folds} | "
         f"tabdl_epochs={tabdl_epochs} | sciml_epochs={sciml_epochs} (patience={sciml_patience}) | "
-        f"seeds={seeds} | results_dir={args.results_dir}",
+        f"seeds={seeds} | results_dir={results_dir}",
         flush=True,
     )
 
@@ -2846,7 +3107,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     track=track,
                     reason=reason,
                     hardware=hw,
-                    results_dir=args.results_dir,
+                    results_dir=results_dir,
                     extra_meta=meta,
                 )
                 print(f"  [SKIP] {method:26s} ({regime:9s}, {track}) -> {reason}", flush=True)
@@ -2859,13 +3120,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 regime=regime,
                 track=track,
                 hardware=hw,
-                results_dir=args.results_dir,
+                results_dir=results_dir,
                 data_root=args.data_root,
                 force=args.force,
                 seed=seeds[0],
                 seeds=seeds if len(seeds) > 1 else None,
                 tasks=ds_tasks,
                 max_origins=args.max_origins,
+                probe_sample_size=args.probe_sample_size,
                 checkpoint_tasks=not args.no_checkpoint,
                 extra_meta=meta,
             )
@@ -2882,9 +3144,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             tr_s = f"{tr:+.4f}" if isinstance(tr, (int, float)) else "  None"
             ho_s = f"{ho:+.4f}" if isinstance(ho, (int, float)) else "  None"
             al_s = f"{al:+.4f}" if isinstance(al, (int, float)) else "  None"
+            probe_sum = payload.get("probe_summary") or {}
+            probe_tag = ""
+            if isinstance(probe_sum, Mapping) and probe_sum.get("pass_rate") is not None:
+                probe_tag = f" | probe={100.0 * float(probe_sum['pass_rate']):4.0f}%"
             print(
                 f"  [{st.upper():4s}] {method:26s} ({regime:9s}) | "
-                f"train={tr_s} holdout={ho_s} all={al_s} | cov_min={cov:.3f} | {sec:.2f}s",
+                f"train={tr_s} holdout={ho_s} all={al_s}{probe_tag} | cov_min={cov:.3f} | {sec:.2f}s",
                 flush=True,
             )
             if st != "ok" and payload.get("error"):

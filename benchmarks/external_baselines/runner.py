@@ -45,6 +45,8 @@ from benchmarks.external_baselines.data_fetch import (  # noqa: E402
 
 DEFAULT_FULL_RESULTS_DIR = BENCH_DIR / "results"
 DEFAULT_SMOKE_RESULTS_DIR = BENCH_DIR / "smoke_results"
+DEFAULT_V2_RESULTS_DIR = BENCH_DIR / "results_v2_control"
+DEFAULT_SMOKE_V2_RESULTS_DIR = BENCH_DIR / "smoke_results_v2"
 SYNTHETIC_RUN_MARKER = ".synthetic_smoke_run.json"
 
 SUITE_SCRIPTS: dict[str, Path] = {
@@ -61,16 +63,20 @@ DETERMINISTIC_METHODS: frozenset[str] = frozenset(
         "naive",
         "recipe_seed",
         "recipe_seed_eq",
+        "past_only_expert",
+        "past_only_expert_equal_history",
         "expert",
         "expert_equal_history",
         # Greenhouse CPU deterministic / linear / statistical / EWMA
         "Anomaly-Ridge",
+        "Control_Ridge",
         "DHR_TargetOnly",
         "DLinear_Proxy",
         "EWMA_Diurnal_StaticAR",
         "StatsForecast_MSTL_ARIMA",
         "Online_EW4d_AdaptiveAR",
         "Online_EWMA_Anomaly_Ridge",
+        "Online_Control_Ridge",
         # Microcosm CPU deterministic / linear / kernel / EDM / mechanistic
         "Univar_AR1",
         "Pooled_Ridge",
@@ -84,14 +90,18 @@ DETERMINISTIC_METHODS: frozenset[str] = frozenset(
         # Zero-shot frozen-weight TSFMs (deterministic forecasts)
         "Chronos2_Univar",
         "Chronos2_Covariates",
+        "Chronos2_FutureCov",
         "ChronosBolt_Base",
         "Chronos3_Small_Univar",
         "Chronos3_Small_Covariates",
+        "Chronos3_Small_FutureCov",
         "TimesFM25_Univar",
         "TimesFM25_XReg",
+        "TimesFM25_XReg_Future",
         "TiRex2_Univar",
         "TiRex2_Multivar",
         "Online_Chronos2_BiasCal",
+        "Online_Chronos2_Future_BiasCal",
         "Chronos2_ShortSeq_Control",
     }
 )
@@ -132,7 +142,7 @@ def _extract_script_method_tuples(script_path: Path) -> dict[str, tuple[str, ...
             target_name, val_node = stmt.target.id, stmt.value
         elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
             target_name, val_node = stmt.targets[0].id, stmt.value
-        if target_name and target_name.endswith("_METHODS") and val_node is not None:
+        if target_name and target_name.endswith(("_METHODS", "_METHODS_V2")) and val_node is not None:
             resolved = _eval_node(val_node)
             if resolved is not None:
                 env_tuples[target_name] = resolved
@@ -143,27 +153,48 @@ def resolve_suite_mode_methods(
     suite_name: str,
     *,
     mode: str,
+    protocol: str = "v1",
     include_chronos3: bool = False,
     include_automl: bool = False,
 ) -> list[str]:
-    """Resolve the exact default method list a suite script runs for ``mode``."""
+    """Resolve the exact default method list a suite script runs for ``mode`` and ``protocol``."""
     tuples = _extract_script_method_tuples(SUITE_SCRIPTS[suite_name])
+    is_v2 = str(protocol) == "v2"
     if suite_name == "greenhouse_cpu":
-        if mode == "smoke":
-            base = list(tuples.get("SMOKE_CPU_METHODS", ()))
-        elif mode == "full":
-            base = list(tuples.get("FULL_CPU_METHODS", tuples.get("DEFAULT_CPU_METHODS", ())))
+        if is_v2:
+            if mode == "smoke":
+                base = list(tuples.get("SMOKE_CPU_METHODS_V2", tuples.get("SMOKE_CPU_METHODS", ())))
+            elif mode == "full":
+                base = list(tuples.get("FULL_CPU_METHODS_V2", tuples.get("DEFAULT_CPU_METHODS_V2", ())))
+            else:
+                base = list(tuples.get("DEFAULT_CPU_METHODS_V2", ()))
         else:
-            base = list(tuples.get("DEFAULT_CPU_METHODS", ()))
+            if mode == "smoke":
+                base = list(tuples.get("SMOKE_CPU_METHODS", ()))
+            elif mode == "full":
+                base = list(tuples.get("FULL_CPU_METHODS", tuples.get("DEFAULT_CPU_METHODS", ())))
+            else:
+                base = list(tuples.get("DEFAULT_CPU_METHODS", ()))
         if mode != "smoke" and include_automl and "AutoGluon_TimeSeries" not in base:
             base.append("AutoGluon_TimeSeries")
         return base
 
     if suite_name == "greenhouse_gpu":
+        if is_v2:
+            if mode == "smoke":
+                return list(tuples.get("SMOKE_GPU_METHODS_V2", tuples.get("SMOKE_GPU_METHODS", ())))
+            if mode == "full":
+                return list(tuples.get("FULL_GPU_METHODS_V2", tuples.get("DEFAULT_GPU_METHODS_V2", ())))
+            base = list(tuples.get("DEFAULT_GPU_METHODS_V2", ()))
+            if include_chronos3:
+                for c3 in ("Chronos3_Small_Univar", "Chronos3_Small_FutureCov"):
+                    if c3 not in base:
+                        base.append(c3)
+            return base
         if mode == "smoke":
             return list(tuples.get("SMOKE_GPU_METHODS", ()))
         if mode == "full":
-            return list(tuples.get("ALL_GPU_METHODS", tuples.get("DEFAULT_GPU_METHODS", ())))
+            return list(tuples.get("FULL_GPU_METHODS", tuples.get("ALL_GPU_METHODS", tuples.get("DEFAULT_GPU_METHODS", ()))))
         base = list(tuples.get("DEFAULT_GPU_METHODS", ()))
         if include_chronos3:
             for c3 in ("Chronos3_Small_Univar", "Chronos3_Small_Covariates"):
@@ -172,12 +203,21 @@ def resolve_suite_mode_methods(
         return base
 
     if suite_name == "microcosm_cpu":
-        base = list(tuples.get("SMOKE_CPU_METHODS" if mode == "smoke" else "DEFAULT_CPU_METHODS", ()))
+        if is_v2:
+            key = "SMOKE_CPU_METHODS_V2" if mode == "smoke" else "DEFAULT_CPU_METHODS_V2"
+            fallback = "SMOKE_CPU_METHODS" if mode == "smoke" else "DEFAULT_CPU_METHODS"
+            base = list(tuples.get(key, tuples.get(fallback, ())))
+        else:
+            base = list(tuples.get("SMOKE_CPU_METHODS" if mode == "smoke" else "DEFAULT_CPU_METHODS", ()))
         if mode != "smoke" and include_automl and "AutoGluon_Tabular_Pooled" not in base:
             base.append("AutoGluon_Tabular_Pooled")
         return base
 
     if suite_name == "microcosm_gpu":
+        if is_v2:
+            key = "SMOKE_GPU_METHODS_V2" if mode == "smoke" else "DEFAULT_GPU_METHODS_V2"
+            fallback = "SMOKE_GPU_METHODS" if mode == "smoke" else "DEFAULT_GPU_METHODS"
+            return list(tuples.get(key, tuples.get(fallback, ())))
         return list(tuples.get("SMOKE_GPU_METHODS" if mode == "smoke" else "DEFAULT_GPU_METHODS", ()))
 
     return []
@@ -343,11 +383,17 @@ def _build_suite_command(
     n_folds: int | None,
     force_gpu_sciml: bool,
     force: bool,
+    protocol: str = "v1",
+    probe_sample_size: int | None = None,
 ) -> list[str]:
     script = SUITE_SCRIPTS[suite_name]
     supported = _script_supported_flags(script, python_exe)
     cmd = [python_exe, "-u", str(script), "--results-dir", str(results_dir)]
 
+    if "--protocol" in supported:
+        cmd.extend(["--protocol", str(protocol)])
+    if probe_sample_size is not None and "--probe-sample-size" in supported:
+        cmd.extend(["--probe-sample-size", str(int(probe_sample_size))])
     if "--mode" in supported:
         cmd.extend(["--mode", mode])
     if data_root is not None and "--data-root" in supported:
@@ -399,17 +445,21 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     python_exe = args.python_exe or sys.executable
     mode = str(args.mode)
     domain = str(args.domain)
+    protocol = str(getattr(args, "protocol", "v1"))
+    probe_sample_size = getattr(args, "probe_sample_size", None)
 
-    # Isolate smoke outputs strictly away from canonical results/
+    # Isolate smoke outputs strictly away from canonical results/ and results_v2_control/
     if args.results_dir is not None:
         results_dir = args.results_dir.expanduser().resolve()
+    elif protocol == "v2":
+        results_dir = (DEFAULT_SMOKE_V2_RESULTS_DIR if mode == "smoke" else DEFAULT_V2_RESULTS_DIR).resolve()
     else:
         results_dir = (DEFAULT_SMOKE_RESULTS_DIR if mode == "smoke" else DEFAULT_FULL_RESULTS_DIR).resolve()
 
-    if mode == "smoke" and results_dir == DEFAULT_FULL_RESULTS_DIR.resolve():
+    if mode == "smoke" and results_dir in (DEFAULT_FULL_RESULTS_DIR.resolve(), DEFAULT_V2_RESULTS_DIR.resolve()):
         raise ValueError(
-            "Refusing to run --mode smoke into canonical benchmarks/external_baselines/results/. "
-            "Use the default smoke_results/ directory or pass an explicit separate --results-dir."
+            "Refusing to run --mode smoke into canonical results/ or results_v2_control/. "
+            "Use the default smoke_results[_v2]/ directory or pass an explicit separate --results-dir."
         )
 
     plots_dir = (args.plots_dir.expanduser().resolve() if args.plots_dir else results_dir / "plots")
@@ -431,7 +481,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
     run_cpu = not args.skip_cpu
     print(
-        f"[runner] mode={mode} | domain={domain} | device={eff_device} "
+        f"[runner] protocol={protocol} | mode={mode} | domain={domain} | device={eff_device} "
         f"(gpu={hw_probe.get('name') or 'none'}, vram={hw_probe.get('vram_gb')}GB) | "
         f"run_cpu={run_cpu} run_gpu={run_gpu} | results_dir={results_dir}",
         flush=True,
@@ -449,7 +499,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     used_synthetic_smoke = False
 
     if domain in ("all", "microcosm"):
-        mc_info = verify_microcosm_data()
+        mc_info = verify_microcosm_data(protocol=protocol)
         data_report["microcosm"] = mc_info
         if not mc_info["ok"]:
             raise FileNotFoundError(f"Bundled microcosm data check failed: {mc_info}")
@@ -564,6 +614,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 else resolve_suite_mode_methods(
                     suite_name,
                     mode=mode,
+                    protocol=protocol,
                     include_chronos3=args.include_chronos3,
                     include_automl=args.include_automl,
                 )
@@ -594,6 +645,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     n_folds=args.n_folds,
                     force_gpu_sciml=args.force_gpu_sciml,
                     force=args.force,
+                    protocol=protocol,
+                    probe_sample_size=probe_sample_size,
                 )
                 res = _run_step(f"Suite: {suite_name} ({pass_desc})", cmd, env=env, dry_run=args.dry_run)
                 steps.append(res)
@@ -616,6 +669,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 n_folds=args.n_folds,
                 force_gpu_sciml=args.force_gpu_sciml,
                 force=args.force,
+                protocol=protocol,
+                probe_sample_size=probe_sample_size,
             )
             res = _run_step(f"Suite: {suite_name} ({mode})", cmd, env=env, dry_run=args.dry_run)
             steps.append(res)
@@ -631,6 +686,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "-u",
             "-m",
             "benchmarks.external_baselines.aggregate",
+            "--protocol",
+            protocol,
             "--results-dir",
             str(results_dir),
             "--output-md",
@@ -662,6 +719,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
     manifest = {
         "ok": not had_error,
+        "protocol": protocol,
         "mode": mode,
         "domain": domain,
         "device": eff_device,
@@ -690,6 +748,18 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Unified EcologyRSI-DSH external baseline runner (Colab & local).")
+    p.add_argument(
+        "--protocol",
+        choices=("v1", "v2"),
+        default="v1",
+        help="v1 (historical ecogym.external_baseline/2 -> results/) or v2 (Control World Model ecogym.external_baseline/3 -> results_v2_control/).",
+    )
+    p.add_argument(
+        "--probe-sample-size",
+        type=int,
+        default=None,
+        help="Optional counterfactual probe origin sample size override for v2 protocol.",
+    )
     p.add_argument(
         "--mode",
         choices=("smoke", "standard", "full"),

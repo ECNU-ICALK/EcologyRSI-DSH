@@ -64,6 +64,7 @@ _EXCLUDED_DIR_NAMES = frozenset(
         ".ipynb_checkpoints",
         ".tasks",
         "smoke_results",
+        "smoke_results_v2",
         "_synthetic_greenhouse_data",
     }
 )
@@ -83,9 +84,15 @@ def _should_skip_code_path(path: Path, rel: Path, *, include_results: bool) -> b
     parts = rel.parts
     if any(p in _EXCLUDED_DIR_NAMES or p.endswith(".egg-info") for p in parts):
         return True
-    if len(parts) >= 3 and parts[:3] == ("benchmarks", "external_baselines", "smoke_results"):
+    if len(parts) >= 3 and parts[:2] == ("benchmarks", "external_baselines") and parts[2] in (
+        "smoke_results",
+        "smoke_results_v2",
+    ):
         return True
-    if not include_results and len(parts) >= 3 and parts[:3] == ("benchmarks", "external_baselines", "results"):
+    if not include_results and len(parts) >= 3 and parts[:2] == ("benchmarks", "external_baselines") and parts[2] in (
+        "results",
+        "results_v2_control",
+    ):
         return True
     if path.name in _EXCLUDED_FILE_NAMES:
         return True

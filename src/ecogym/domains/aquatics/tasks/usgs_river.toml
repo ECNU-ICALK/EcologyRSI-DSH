@@ -1,0 +1,221 @@
+# Conditioned Aquatics World Model task card: USGS Continuous Hourly River Water Quality & Discharge.
+# Forecasts water_temperature, dissolved_oxygen, and log1p_discharge at 1, 6, and 24 h UTC
+# conditioned on 3D NWP weather_forecast vintages and optional upstream dam releases (action).
+id = "aquatics.usgs.river@1"
+title = "USGS 连续小时河流水质与径流（USGS_01463500）：水温、溶解氧与对数流量 1/6/24 h 预测"
+dataset = "usgs_river_hourly"
+episodes = ["USGS_01463500"]
+horizons = [1, 6, 24]
+history_steps = 48
+history_scope = "partition"
+block_steps = 24
+season_steps = 24
+periods = [24, 168]
+strata_column = "storm_flow_flag"
+knowledge_files = ["../knowledge.md"]
+notes = """
+USGS Continuous Hourly River Water Quality & Discharge (1h UTC, zero DST jumps):
+Superposition of 24h aquatic photosynthesis/respiration diel cycle, storm-runoff pulses,
+and annual thermal cycle across 10 geographically independent low-ice US river gauges.
+Conditioned on 3D NWP weather_forecast vintages (nwp_air_temperature, nwp_precipitation,
+nwp_solar_radiation) and optional upstream dam release (upstream_release_log1p, cleanly
+skipped on free-flowing stations). Stratified by storm_flow_flag and audited by
+aquatics.water_physics@1 and physical monotonicity counterfactual probes.
+"""
+
+[[targets]]
+name = "water_temperature"
+weight = 0.3333333333333333
+bounds = [0.0, 45.0]
+
+[[targets]]
+name = "dissolved_oxygen"
+weight = 0.3333333333333333
+bounds = [0.0, 25.0]
+
+[[targets]]
+name = "log1p_discharge"
+weight = 0.3333333333333333
+bounds = [0.0, 14.0]
+
+[exogenous]
+roles = ["state", "action", "outside_weather", "calendar"]
+min_coverage = 0.2
+
+[exogenous.max_fill_age]
+state = 6
+action = 6
+outside_weather = 6
+calendar = 0
+
+[future]
+roles = ["action", "weather_forecast"]
+
+[future.pairings]
+nwp_air_temperature = "air_temperature"
+nwp_precipitation = "precipitation"
+nwp_solar_radiation = "solar_radiation"
+
+[diagnostics]
+[[diagnostics.transforms]]
+id = "aquatics.water_physics@1"
+temp_target = "water_temperature"
+do_target = "dissolved_oxygen"
+discharge_target = "log1p_discharge"
+max_supersat_ratio = 1.8
+
+[[probes]]
+name = "air_temp_to_water_temp"
+column = "nwp_air_temperature"
+delta = 2.0
+target = "water_temperature"
+expected_sign = 1
+min_compliance = 0.85
+clip = [-45.0, 55.0]
+
+[[probes]]
+name = "air_temp_to_do"
+column = "nwp_air_temperature"
+delta = 2.0
+target = "dissolved_oxygen"
+expected_sign = -1
+min_compliance = 0.85
+clip = [-45.0, 55.0]
+
+[[probes]]
+name = "precip_to_discharge"
+column = "nwp_precipitation"
+delta = 10.0
+target = "log1p_discharge"
+expected_sign = 1
+min_compliance = 0.85
+clip = [0.0, 200.0]
+
+[[probes]]
+name = "release_to_discharge"
+column = "upstream_release_log1p"
+delta = 0.5
+target = "log1p_discharge"
+expected_sign = 1
+min_compliance = 0.85
+clip = [0.0, 14.0]
+
+[baselines]
+menu = ["persistence", "seasonal"]
+tie_tolerance = 1e-12
+
+[protocol]
+kind = "four_stage"
+train_fraction = 0.6
+feedback_fraction = 0.5
+development_fraction = 0.2
+feedback_gap = 1
+embargo = 24
+calibration_percent = 70
+min_fit_origins = 80
+min_fit_blocks = 14
+min_uq_rows = 40
+min_uq_blocks = 8
+
+[gates]
+min_delta = 0.005
+confidence = 0.95
+resamples = 1000
+min_blocks = 8
+moving_block = 3
+min_starts = 4
+cell_alpha = 0.05
+cell_cap = 0.03
+
+# ---- seed methods -----------------------------------------------------------
+[presets.expert]
+solver = "aquatics.hydro_thermal@1"
+note = "conditioned diurnal-anomaly + storm-recession + sign-guarded 3D NWP/release + water-physics clip"
+
+[presets.expert.params]
+alpha = 2.0
+ensemble_weight = 0.65
+scale = 1.0
+profile_days = [1, 2]
+diurnal_targets = ["water_temperature", "dissolved_oxygen"]
+use_known_future = "on"
+water_physics_clip = "on"
+max_supersat_ratio = 1.8
+
+[presets.expert.params.terms]
+water_temperature = [
+    { op = "trend", lag = 1, clamp = 5.0 },
+    { op = "calendar" },
+    { op = "future_mean", col = "nwp_air_temperature", past_col = "air_temperature", sign = 1, clamp = 20.0, prior_min = 0.01 },
+    { op = "future_override", col = "nwp_air_temperature", past_col = "air_temperature", sign = 1, clamp = 20.0 },
+    { op = "future_mean", col = "nwp_solar_radiation", past_col = "solar_radiation", sign = 1, clamp = 1000.0 },
+]
+dissolved_oxygen = [
+    { op = "trend", lag = 1, clamp = 4.0 },
+    { op = "calendar" },
+    { op = "do_sat_gap", temp_col = "water_temperature", clamp = 10.0 },
+    { op = "future_mean", col = "nwp_air_temperature", past_col = "air_temperature", sign = -1, clamp = 20.0, prior_min = 0.005 },
+    { op = "future_override", col = "nwp_air_temperature", past_col = "air_temperature", sign = -1, clamp = 20.0 },
+    { op = "future_mean", col = "nwp_solar_radiation", past_col = "solar_radiation", sign = 1, clamp = 1000.0 },
+    { op = "future_sum", col = "nwp_precipitation", clamp = 200.0 },
+]
+log1p_discharge = [
+    { op = "target_level" },
+    { op = "trend", lag = 1, clamp = 3.0 },
+    { op = "trend", lag = 6, clamp = 4.0 },
+    { op = "calendar" },
+    { op = "future_sum", col = "nwp_precipitation", sign = 1, clamp = 250.0, prior_min = 0.002 },
+    { op = "future_mean", col = "upstream_release_log1p", sign = 1, clamp = 14.0, prior_min = 0.02 },
+    { op = "future_step", col = "upstream_release_log1p", past_col = "upstream_release_log1p", sign = 1, clamp = 6.0 },
+]
+
+[presets.past_only_expert]
+solver = "aquatics.hydro_thermal@1"
+note = "past-only diurnal-anomaly & recession reference (no known_future NWP or release; measures conditioning lift)"
+
+[presets.past_only_expert.params]
+alpha = 2.0
+ensemble_weight = 0.65
+scale = 1.0
+profile_days = [1, 2]
+diurnal_targets = ["water_temperature", "dissolved_oxygen"]
+use_known_future = "off"
+water_physics_clip = "on"
+max_supersat_ratio = 1.8
+
+[presets.past_only_expert.params.terms]
+water_temperature = [
+    { op = "trend", lag = 1, clamp = 5.0 },
+    { op = "calendar" },
+]
+dissolved_oxygen = [
+    { op = "trend", lag = 1, clamp = 4.0 },
+    { op = "calendar" },
+    { op = "do_sat_gap", temp_col = "water_temperature", clamp = 10.0 },
+]
+log1p_discharge = [
+    { op = "target_level" },
+    { op = "trend", lag = 1, clamp = 3.0 },
+    { op = "trend", lag = 6, clamp = 4.0 },
+    { op = "calendar" },
+]
+
+[presets.recipe_seed]
+solver = "recipe_ridge@1"
+note = "historical-only target lags, 24h seasonal reference/delta, diurnal phase and 6h mean"
+
+[presets.recipe_seed.params]
+alpha = 0.5
+anchor = "baseline"
+scale = 0.6
+terms = [
+    { op = "target_lag", k = 0 },
+    { op = "target_lag", k = 1 },
+    { op = "target_lag", k = 2 },
+    { op = "target_lag", k = 6 },
+    { op = "target_lag", k = 24 },
+    { op = "seasonal_reference", period = 24 },
+    { op = "seasonal_delta", period = 24 },
+    { op = "diurnal_sin_cos", period = 24 },
+    { op = "rolling_mean", w = 6 },
+]

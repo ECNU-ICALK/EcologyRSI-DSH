@@ -92,7 +92,15 @@ def classify_paradigm(method: str, row: Mapping[str, Any] | None = None) -> str:
     regime = str((row or {}).get("regime") or "")
     low = method.lower()
 
-    if track == "builtin" or low in ("naive", "recipe_seed", "recipe_seed_eq", "expert", "expert_equal_history"):
+    if track == "builtin" or low in (
+        "naive",
+        "recipe_seed",
+        "recipe_seed_eq",
+        "past_only_expert",
+        "past_only_expert_equal_history",
+        "expert",
+        "expert_equal_history",
+    ):
         return "builtin"
     if track == "track4_evo":
         return "evo_best"
@@ -169,7 +177,7 @@ def _auto_xlim(rows: Sequence[Mapping[str, Any]], extra_vals: Sequence[float] = 
         if isinstance(v, (int, float)) and math.isfinite(v):
             err = float(r.get("err") or 0.0)
             vals.extend([float(v) - err, float(v) + err])
-        for k in ("ds18", "ds19", "b1", "b2"):
+        for k in ("ds18", "ds19", "b1", "b2", "routine", "override", "dilution_shock"):
             dv = r.get(k)
             if isinstance(dv, (int, float)) and math.isfinite(dv):
                 vals.append(float(dv))
@@ -179,8 +187,8 @@ def _auto_xlim(rows: Sequence[Mapping[str, Any]], extra_vals: Sequence[float] = 
     lo = min(vals)
     hi = max(vals)
     span = max(hi - lo, 0.15)
-    left = lo - 0.16 * span if lo < 0 else min(-0.02, lo - 0.05 * span)
-    right = hi + 0.24 * span
+    left = lo - 0.30 * span if lo < 0 else min(-0.02, lo - 0.05 * span)
+    right = hi + 0.28 * span
     return (left, right)
 
 
@@ -675,6 +683,458 @@ def plot_microcosm_fair(summary: Mapping[str, Any], out_path: Path, *, lang: str
     return out_path
 
 
+def _collect_v2_domain_rows(
+    summary: Mapping[str, Any],
+    suite_id: str,
+    *,
+    split: str = "all",
+    max_methods: int | None = None,
+) -> tuple[list[dict[str, Any]], float | None, float | None, bool]:
+    """Collect ranked v2 Control World Model rows with strata, probe pass rate, and past-only reference."""
+    suite = (summary.get("suites") or {}).get(suite_id) or {}
+    methods = list(suite.get("methods") or [])
+    ds_tuple = tuple(suite.get("datasets") or ())
+    is_partial = False
+
+    rows: list[dict[str, Any]] = []
+    expert_val: float | None = None
+    past_only_val: float | None = None
+
+    if methods:
+        val_key = {"train": "train_mean", "holdout": "holdout_mean", "all": "all_mean"}[split]
+        err_key = {"train": "train_std", "holdout": "holdout_std", "all": "all_std"}[split]
+        strata_key = {"train": "strata_train", "holdout": "strata_holdout", "all": "strata_all"}[split]
+        ds_means_key = {
+            "train": "dataset_train_means",
+            "holdout": "dataset_holdout_means",
+            "all": "dataset_all_means",
+        }[split]
+        for m_obj in methods:
+            val = m_obj.get(val_key)
+            if not isinstance(val, (int, float)) or not math.isfinite(val):
+                continue
+            m = str(m_obj["method"])
+            if m == "expert_equal_history":
+                expert_val = float(val)
+            elif m == "past_only_expert_equal_history":
+                past_only_val = float(val)
+            st = m_obj.get(strata_key) or m_obj.get("strata_all") or {}
+            d_means = m_obj.get(ds_means_key) or {}
+            pr_rate = m_obj.get("probe_pass_rate")
+            viol_rate = m_obj.get("diagnostic_violation_rate")
+            row: dict[str, Any] = {
+                "method": m,
+                "label": f"{m} ({_regime_tag(str(m_obj.get('regime', 'R2_static')))})",
+                "value": float(val),
+                "err": m_obj.get(err_key),
+                "category": classify_paradigm(m, m_obj),
+                "routine": st.get("routine"),
+                "override": st.get("override"),
+                "dilution_shock": st.get("dilution_shock") if st.get("dilution_shock") is not None else st.get("override"),
+                "probe_pass_rate": pr_rate,
+                "diagnostic_violation_rate": viol_rate,
+                "delta_vs_past_only": m_obj.get(f"delta_vs_past_only_{split}"),
+            }
+            if len(ds_tuple) == 2:
+                k0 = "ds18" if "cucumber" in ds_tuple[0] else "b1"
+                k1 = "ds19" if "tomato" in ds_tuple[1] else "b2"
+                row[k0] = d_means.get(ds_tuple[0])
+                row[k1] = d_means.get(ds_tuple[1])
+            rows.append(row)
+    else:
+        is_partial = True
+        by_method: dict[str, list[tuple[float, dict[str, Any]]]] = {}
+        for ds in ds_tuple:
+            ds_blk = (summary.get("datasets") or {}).get(ds) or {}
+            pool = list(ds_blk.get("methods") or []) + list(ds_blk.get("partial_methods") or [])
+            for m_obj in pool:
+                val = m_obj.get("train_mean") if split == "train" else (
+                    m_obj.get("holdout_mean") if split == "holdout" else m_obj.get("all_mean")
+                )
+                if val is None:
+                    val = m_obj.get("all_mean")
+                if isinstance(val, (int, float)) and math.isfinite(val):
+                    by_method.setdefault(str(m_obj["method"]), []).append((float(val), m_obj))
+        for m, entries in by_method.items():
+            mean_v = float(np.mean([e[0] for e in entries]))
+            ref_obj = entries[0][1]
+            if m == "expert_equal_history":
+                expert_val = mean_v
+            elif m == "past_only_expert_equal_history":
+                past_only_val = mean_v
+            n_ok = sum(int(e[1].get("n_tasks_ok", 0)) for e in entries)
+            pr_vals = [float(e[1]["probe_pass_rate"]) for e in entries if isinstance(e[1].get("probe_pass_rate"), (int, float))]
+            vr_vals = [
+                float(e[1]["diagnostic_violation_rate"])
+                for e in entries
+                if isinstance(e[1].get("diagnostic_violation_rate"), (int, float))
+            ]
+            rows.append(
+                {
+                    "method": m,
+                    "label": f"{m} ({_regime_tag(str(ref_obj.get('regime', 'R2_static')))}, n={n_ok})",
+                    "value": mean_v,
+                    "category": classify_paradigm(m, ref_obj),
+                    "probe_pass_rate": float(np.mean(pr_vals)) if pr_vals else None,
+                    "diagnostic_violation_rate": float(np.mean(vr_vals)) if vr_vals else None,
+                }
+            )
+
+    rows.sort(key=lambda r: float(r["value"]), reverse=True)
+    # Also check nested `if` lint cleanliness
+    if max_methods is not None and len(rows) > max_methods:
+        keep = list(rows[: max_methods - 3])
+        seen = {r["label"] for r in keep}
+        for r in rows[max_methods - 3 :]:
+            if r["method"] in ("expert_equal_history", "past_only_expert_equal_history", "naive") and r["label"] not in seen:
+                keep.append(r)
+                seen.add(r["label"])
+        keep.sort(key=lambda r: float(r["value"]), reverse=True)
+        rows = keep
+
+    return rows, expert_val, past_only_val, is_partial
+
+
+def _draw_secondary_ref(ax: plt.Axes, ref_val: float | None, label: str, *, color: str = "#DC2626") -> None:
+    if ref_val is None or not math.isfinite(ref_val):
+        return
+    ax.axvline(ref_val, color=color, linewidth=1.2, linestyle=":", zorder=2)
+    xlim = ax.get_xlim()
+    ax.text(
+        ref_val - 0.008 * (xlim[1] - xlim[0]),
+        -0.55,
+        label,
+        va="center",
+        ha="right",
+        fontsize=7.8,
+        color=color,
+        style="italic",
+        bbox={"boxstyle": "round,pad=0.16", "facecolor": "#FEF2F2", "edgecolor": "#FECACA", "linewidth": 0.6},
+        zorder=6,
+    )
+
+
+def plot_control_v2_overview(summary: Mapping[str, Any], out_path: Path, *, lang: str = "en") -> Path | None:
+    gh_rows, gh_exp, gh_past, gh_partial = _collect_v2_domain_rows(
+        summary, "greenhouse.control.climate@1", split="all", max_methods=22
+    )
+    mc_rows, mc_exp, mc_past, mc_partial = _collect_v2_domain_rows(
+        summary, "microcosm.control.world_model@1", split="all", max_methods=22
+    )
+    if not gh_rows and not mc_rows:
+        return None
+
+    fig_h = max(7.2, 0.36 * max(len(gh_rows), len(mc_rows), 10) + 2.7)
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(19.6, fig_h), dpi=220)
+
+    syn_tag = " [SYNTHETIC SMOKE]" if summary.get("synthetic_smoke") else ""
+    fig.suptitle(
+        f"EcologyRSI-DSH (ecogym) Control World Model (v2 / Schema v3) Overview{syn_tag}",
+        fontsize=14.4,
+        fontweight="bold",
+        y=0.974,
+    )
+    fig.text(
+        0.5,
+        0.938,
+        "Zero-leakage evaluation on model_selection with known-future controls & NWP | Dashed = expert_eq, Dotted red = past_only_eq",
+        ha="center",
+        va="center",
+        fontsize=9.8,
+        color="#475569",
+    )
+
+    _draw_bars(
+        ax_l,
+        gh_rows,
+        expert_val=gh_exp,
+        expert_label=(f"expert_eq ({gh_exp:+.4f})" if gh_exp is not None else None),
+    )
+    _draw_secondary_ref(ax_l, gh_past, f"past_only_eq ({gh_past:+.4f})" if gh_past is not None else "")
+    ax_l.set_title(
+        "A. Greenhouse Control (greenhouse.control.climate@1)" + (" [Subset]" if gh_partial else " · All 10 Compartments"),
+        fontsize=11.2,
+        fontweight="bold",
+        pad=11,
+        loc="left",
+    )
+    ax_l.set_xlabel("Bounded Symmetric RMSE Skill (All Tasks Mean)", fontsize=9.4, labelpad=7)
+
+    _draw_bars(
+        ax_r,
+        mc_rows,
+        expert_val=mc_exp,
+        expert_label=(f"expert_eq ({mc_exp:+.4f})" if mc_exp is not None else None),
+    )
+    _draw_secondary_ref(ax_r, mc_past, f"past_only_eq ({mc_past:+.4f})" if mc_past is not None else "")
+    ax_r.set_title(
+        "B. Microcosm Control (microcosm.control.world_model@1)" + (" [Subset]" if mc_partial else " · All 6 Tasks"),
+        fontsize=11.2,
+        fontweight="bold",
+        pad=11,
+        loc="left",
+    )
+    ax_r.set_xlabel("Bounded Symmetric RMSE Skill (All Tasks Mean)", fontsize=9.4, labelpad=7)
+
+    _add_shared_legend(fig, lang="en", y=0.012)
+    plt.subplots_adjust(left=0.185, right=0.985, top=0.888, bottom=0.125, wspace=0.46)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=220)
+    plt.close(fig)
+    return out_path
+
+
+def plot_control_v2_greenhouse(summary: Mapping[str, Any], out_path: Path, *, lang: str = "en") -> Path | None:
+    left_rows, exp_tr, past_tr, is_partial = _collect_v2_domain_rows(
+        summary, "greenhouse.control.climate@1", split="train"
+    )
+    right_rows, exp_ho, past_ho, _ = _collect_v2_domain_rows(
+        summary, "greenhouse.control.climate@1", split="holdout"
+    )
+    if not left_rows and not right_rows:
+        return None
+
+    n_max = max(len(left_rows), len(right_rows), 8)
+    fig_h = max(7.2, 0.36 * n_max + 2.8)
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(19.8, fig_h), dpi=220, gridspec_kw={"width_ratios": [1.08, 1.0]})
+
+    syn_tag = " [SYNTHETIC SMOKE]" if summary.get("synthetic_smoke") else ""
+    fig.suptitle(
+        f"Greenhouse Control World Model (greenhouse.control.climate@1) — Train, Holdout & Strata{syn_tag}",
+        fontsize=14.2,
+        fontweight="bold",
+        y=0.974,
+    )
+    fig.text(
+        0.5,
+        0.94,
+        "Markers show strata skill: circles = routine regime, diamonds = control override regime (known-future setpoints & NWP)",
+        ha="center",
+        va="center",
+        fontsize=9.6,
+        color="#475569",
+    )
+
+    dot_specs = (("routine", "o", "#0F172A", "Routine stratum"), ("override", "D", "#DC2626", "Override stratum"))
+    _draw_bars(
+        ax_l,
+        left_rows,
+        expert_val=exp_tr,
+        expert_label=(f"expert_eq ({exp_tr:+.4f})" if exp_tr is not None else None),
+        show_dots=not is_partial,
+        dot_specs=dot_specs,
+    )
+    _draw_secondary_ref(ax_l, past_tr, f"past_only_eq ({past_tr:+.4f})" if past_tr is not None else "")
+    ax_l.set_title(
+        "A. Train Split Mean" + (" [Subset]" if is_partial else " (8 Train Compartments)"),
+        fontsize=11.2,
+        fontweight="bold",
+        pad=10,
+        loc="left",
+    )
+    ax_l.set_xlabel("Bounded Symmetric RMSE Skill (circle: routine, diamond: override)", fontsize=9.2, labelpad=7)
+
+    _draw_bars(
+        ax_r,
+        right_rows,
+        expert_val=exp_ho,
+        expert_label=(f"expert_eq ({exp_ho:+.4f})" if exp_ho is not None else None),
+        show_dots=not is_partial,
+        dot_specs=dot_specs,
+    )
+    _draw_secondary_ref(ax_r, past_ho, f"past_only_eq ({past_ho:+.4f})" if past_ho is not None else "")
+    ax_r.set_title("B. Unseen Holdout Split (Sonoma + Automatoes)", fontsize=11.2, fontweight="bold", pad=10, loc="left")
+    ax_r.set_xlabel("Bounded Symmetric RMSE Skill (circle: routine, diamond: override)", fontsize=9.2, labelpad=7)
+
+    dot_handles = [
+        mlines.Line2D([], [], color="none", marker="o", markersize=6.2, markerfacecolor="#0F172A", markeredgecolor="#FFFFFF", label="Routine stratum"),
+        mlines.Line2D([], [], color="none", marker="D", markersize=5.8, markerfacecolor="#DC2626", markeredgecolor="#FFFFFF", label="Override stratum"),
+    ]
+    _add_shared_legend(fig, lang="en", extra_handles=dot_handles, y=0.012)
+    plt.subplots_adjust(left=0.185, right=0.985, top=0.892, bottom=0.125, wspace=0.44)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=220)
+    plt.close(fig)
+    return out_path
+
+
+def plot_control_v2_microcosm(summary: Mapping[str, Any], out_path: Path, *, lang: str = "en") -> Path | None:
+    left_rows, exp_tr, past_tr, is_partial = _collect_v2_domain_rows(
+        summary, "microcosm.control.world_model@1", split="train"
+    )
+    right_rows, exp_ho, past_ho, _ = _collect_v2_domain_rows(
+        summary, "microcosm.control.world_model@1", split="holdout"
+    )
+    if not left_rows and not right_rows:
+        return None
+
+    n_max = max(len(left_rows), len(right_rows), 10)
+    fig_h = max(7.2, 0.35 * n_max + 2.8)
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(19.8, fig_h), dpi=220, gridspec_kw={"width_ratios": [1.08, 1.0]})
+
+    fig.suptitle(
+        "Microcosm Control World Model (microcosm.control.world_model@1) — Train, Holdout & Dilution Shock",
+        fontsize=14.2,
+        fontweight="bold",
+        y=0.974,
+    )
+    fig.text(
+        0.5,
+        0.94,
+        "Markers show strata skill: circles = routine days, diamonds = 25x dilution shock stratum (known-future dilution_event & env schedule)",
+        ha="center",
+        va="center",
+        fontsize=9.6,
+        color="#475569",
+    )
+
+    dot_specs = (("routine", "o", "#1D4ED8", "Routine stratum"), ("dilution_shock", "D", "#EA580C", "Dilution shock stratum"))
+    _draw_bars(
+        ax_l,
+        left_rows,
+        expert_val=exp_tr,
+        expert_label=(f"expert_eq ({exp_tr:+.4f})" if exp_tr is not None else None),
+        show_dots=not is_partial,
+        dot_specs=dot_specs,
+    )
+    _draw_secondary_ref(ax_l, past_tr, f"past_only_eq ({past_tr:+.4f})" if past_tr is not None else "")
+    ax_l.set_title(
+        "A. Train Split Mean" + (" [Subset]" if is_partial else " (B1+B2 Mixed & OOD-A, 4 Tasks)"),
+        fontsize=11.2,
+        fontweight="bold",
+        pad=10,
+        loc="left",
+    )
+    ax_l.set_xlabel("Bounded Symmetric RMSE Skill (circle: routine, diamond: dilution shock)", fontsize=9.2, labelpad=7)
+
+    _draw_bars(
+        ax_r,
+        right_rows,
+        expert_val=exp_ho,
+        expert_label=(f"expert_eq ({exp_ho:+.4f})" if exp_ho is not None else None),
+        show_dots=not is_partial,
+        dot_specs=dot_specs,
+    )
+    _draw_secondary_ref(ax_r, past_ho, f"past_only_eq ({past_ho:+.4f})" if past_ho is not None else "")
+    ax_r.set_title("B. Unseen OOD Holdout Split (B1_OOD_B + B2_OOD_B)", fontsize=11.2, fontweight="bold", pad=10, loc="left")
+    ax_r.set_xlabel("Bounded Symmetric RMSE Skill (circle: routine, diamond: dilution shock)", fontsize=9.2, labelpad=7)
+
+    dot_handles = [
+        mlines.Line2D([], [], color="none", marker="o", markersize=6.2, markerfacecolor="#1D4ED8", markeredgecolor="#FFFFFF", label="Routine stratum"),
+        mlines.Line2D([], [], color="none", marker="D", markersize=5.8, markerfacecolor="#EA580C", markeredgecolor="#FFFFFF", label="Dilution shock stratum"),
+    ]
+    _add_shared_legend(fig, lang="en", extra_handles=dot_handles, y=0.012)
+    plt.subplots_adjust(left=0.185, right=0.985, top=0.892, bottom=0.125, wspace=0.44)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=220)
+    plt.close(fig)
+    return out_path
+
+
+def plot_control_v2_cross_domain(summary: Mapping[str, Any], out_path: Path, *, lang: str = "en") -> Path | None:
+    """Plot Counterfactual Probe Pass Rate & Known-Future Conditioning Lift across Greenhouse and Microcosm."""
+    gh_rows, _, _, _ = _collect_v2_domain_rows(summary, "greenhouse.control.climate@1", split="all", max_methods=None)
+    mc_rows, _, _, _ = _collect_v2_domain_rows(summary, "microcosm.control.world_model@1", split="all", max_methods=None)
+
+    def _to_probe_rows(src: list[dict[str, Any]], max_keep: int = 24) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for r in src:
+            pr = r.get("probe_pass_rate")
+            if not isinstance(pr, (int, float)) or not math.isfinite(pr):
+                continue
+            vr = r.get("diagnostic_violation_rate")
+            lift = r.get("delta_vs_past_only")
+            parts = [f"{100.0 * pr:.0f}%"]
+            if isinstance(lift, (int, float)) and math.isfinite(lift):
+                parts.append(f"Δ{lift:+.3f}")
+            if isinstance(vr, (int, float)) and math.isfinite(vr) and vr >= 0.0005:
+                parts.append(f"V:{100.0 * vr:.1f}%")
+            out.append(
+                {
+                    "method": r["method"],
+                    "label": r["label"],
+                    "value": 100.0 * float(pr),
+                    "category": r["category"],
+                    "val_text": " | ".join(parts),
+                    "_sort_skill": float(r["value"]),
+                }
+            )
+        out.sort(key=lambda x: (float(x["value"]), float(x["_sort_skill"])), reverse=True)
+        if len(out) > max_keep:
+            keep = list(out[: max_keep - 2])
+            seen = {r["label"] for r in keep}
+            for r in out[max_keep - 2 :]:
+                if r["method"] in ("past_only_expert_equal_history", "naive") and r["label"] not in seen:
+                    keep.append(r)
+                    seen.add(r["label"])
+            keep.sort(key=lambda x: (float(x["value"]), float(x["_sort_skill"])), reverse=True)
+            out = keep
+        return out
+
+    gh_pr = _to_probe_rows(gh_rows)
+    mc_pr = _to_probe_rows(mc_rows)
+    if not gh_pr and not mc_pr:
+        return None
+
+    fig_h = max(7.4, 0.36 * max(len(gh_pr), len(mc_pr), 10) + 2.7)
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(20.2, fig_h), dpi=220)
+
+    fig.suptitle(
+        "Control World Model (v2) — Counterfactual Intervention Probe Pass Rate & Known-Future Lift",
+        fontsize=14.2,
+        fontweight="bold",
+        y=0.974,
+    )
+    fig.text(
+        0.5,
+        0.938,
+        "Bar length = Counterfactual Probe Pass Rate (%) | Labels show Pass%, Δ skill vs past_only_eq, and Pre-Clip Violation Rate (>=0.05%)",
+        ha="center",
+        va="center",
+        fontsize=9.6,
+        color="#475569",
+    )
+
+    _draw_bars(
+        ax_l,
+        gh_pr,
+        expert_val=100.0,
+        expert_label="100% probe gate",
+        xlim=(-4.0, 148.0),
+    )
+    ax_l.set_title(
+        "A. Greenhouse Control Probes (heating / vent / CO2 / lighting)",
+        fontsize=10.8,
+        fontweight="bold",
+        pad=11,
+        loc="left",
+    )
+    ax_l.set_xlabel("Counterfactual Probe Pass Rate (%)", fontsize=9.4, labelpad=7)
+
+    _draw_bars(
+        ax_r,
+        mc_pr,
+        expert_val=100.0,
+        expert_label="100% probe gate",
+        xlim=(-4.0, 148.0),
+    )
+    ax_r.set_title(
+        "B. Microcosm Control Probes (25x dilution / temp / light / P)",
+        fontsize=10.8,
+        fontweight="bold",
+        pad=11,
+        loc="left",
+    )
+    ax_r.set_xlabel("Counterfactual Probe Pass Rate (%)", fontsize=9.4, labelpad=7)
+
+    _add_shared_legend(fig, lang="en", y=0.012)
+    plt.subplots_adjust(left=0.185, right=0.985, top=0.888, bottom=0.125, wspace=0.46)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=220)
+    plt.close(fig)
+    return out_path
+
+
 def generate_all_plots(
     summary_json: str | Path,
     out_dir: str | Path,
@@ -687,17 +1147,32 @@ def generate_all_plots(
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
+    is_v2 = (
+        summary.get("protocol") == "v2"
+        or "greenhouse.control.climate@1" in (summary.get("suites") or {})
+        or "microcosm.control.world_model@1" in (summary.get("suites") or {})
+    )
     written: list[str] = []
-    for fn, fname in (
-        (plot_dual_domain_overview, "benchmark-dual-domain-overview.png"),
-        (plot_greenhouse_fair, "benchmark-greenhouse-fair.png"),
-        (plot_microcosm_fair, "benchmark-microcosm-fair.png"),
-    ):
+    if is_v2:
+        specs = (
+            (plot_control_v2_overview, "benchmark-control-v2-overview.png"),
+            (plot_control_v2_greenhouse, "benchmark-control-v2-greenhouse.png"),
+            (plot_control_v2_microcosm, "benchmark-control-v2-microcosm.png"),
+            (plot_control_v2_cross_domain, "benchmark-control-v2-cross-domain.png"),
+        )
+    else:
+        specs = (
+            (plot_dual_domain_overview, "benchmark-dual-domain-overview.png"),
+            (plot_greenhouse_fair, "benchmark-greenhouse-fair.png"),
+            (plot_microcosm_fair, "benchmark-microcosm-fair.png"),
+        )
+
+    for fn, fname in specs:
         res = fn(summary, out_root / fname, lang=eff_lang)
         if res is not None:
             written.append(str(res))
 
-    return {"font": font_used, "lang": eff_lang, "plots": written}
+    return {"font": font_used, "lang": eff_lang, "protocol": "v2" if is_v2 else "v1", "plots": written}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

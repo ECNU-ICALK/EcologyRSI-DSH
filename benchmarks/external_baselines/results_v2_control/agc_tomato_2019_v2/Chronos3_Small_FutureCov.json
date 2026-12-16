@@ -1,0 +1,2325 @@
+{
+  "schema": "ecogym.external_baseline/3",
+  "protocol": "v2",
+  "dataset": "agc_tomato_2019_v2",
+  "domain": "greenhouse",
+  "suite": "greenhouse.control.climate@1",
+  "stage": "model_selection",
+  "method": "Chronos3_Small_FutureCov",
+  "regime": "R2_static",
+  "track": "track1_foundation",
+  "status": "ok",
+  "error": null,
+  "timestamp_utc": "2026-12-16T01:41:20Z",
+  "seed": 0,
+  "seeds": [
+    0
+  ],
+  "hardware": {
+    "device": "cuda",
+    "requested": "cuda",
+    "accelerator": "NVIDIA L4",
+    "gpu_name": "NVIDIA L4",
+    "gpu_vram_gb": 22.03,
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "cpu_count": 12,
+    "ram_gb": 52.96,
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "python": "3.13.18",
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "label": "GPU (NVIDIA L4 (22.0GB))"
+  },
+  "hardware_label": "GPU (NVIDIA L4 (22.0GB))",
+  "train_mean": 0.4730491896781044,
+  "holdout_mean": 0.3889202300586311,
+  "all_mean": 0.4562233977542097,
+  "coverage_min": 1.0,
+  "coverage_mean": 1.0,
+  "fit_seconds": 0.14,
+  "wall_seconds": 2181.9336,
+  "horizon_means": {
+    "train": {
+      "1": 0.5764451230050816,
+      "6": 0.4682601207750513,
+      "24": 0.3744423252541802
+    },
+    "holdout": {
+      "1": 0.39850006631564866,
+      "6": 0.40952872182238925,
+      "24": 0.35873190203785527
+    },
+    "all": {
+      "1": 0.540856111667195,
+      "6": 0.4565138409845189,
+      "24": 0.3713002406109152
+    }
+  },
+  "target_means": {
+    "train": {
+      "air_temperature": 0.47328114434346213,
+      "co2_concentration": 0.4811589204124556,
+      "vpd_kpa": 0.46470750427839536
+    },
+    "holdout": {
+      "air_temperature": 0.41968792733715915,
+      "co2_concentration": 0.3177111338034261,
+      "vpd_kpa": 0.4293616290353079
+    },
+    "all": {
+      "air_temperature": 0.4625625009422015,
+      "co2_concentration": 0.44846936309064966,
+      "vpd_kpa": 0.4576383292297779
+    }
+  },
+  "tasks": {
+    "greenhouse.agc2019.tomato.control_climate@1": {
+      "task": "greenhouse.agc2019.tomato.control_climate@1",
+      "dataset": "agc_tomato_2019_v2",
+      "episode": "AICU",
+      "split": "train",
+      "stage": "model_selection",
+      "method": "Chronos3_Small_FutureCov",
+      "regime": "R2_static",
+      "status": "ok",
+      "error": null,
+      "score": 0.39121073983982585,
+      "coverage": 1.0,
+      "origins": 1101,
+      "clipped": 0,
+      "fit_seconds": 0.0228,
+      "wall_seconds": 420.6467,
+      "horizons": {
+        "1": 0.46628672998854653,
+        "6": 0.40068684310356895,
+        "24": 0.30665864642736224
+      },
+      "targets": {
+        "air_temperature": 0.4083369864264812,
+        "vpd_kpa": 0.4287645980668404,
+        "co2_concentration": 0.3365306350261561
+      },
+      "rmse": {
+        "air_temperature": {
+          "1": 0.46158513349657615,
+          "6": 0.7656720837591314,
+          "24": 0.849389948318935
+        },
+        "vpd_kpa": {
+          "1": 0.03844062343948611,
+          "6": 0.06361543701370223,
+          "24": 0.07786178819594189
+        },
+        "co2_concentration": {
+          "1": 59.95404637483462,
+          "6": 86.0815588789802,
+          "24": 98.06754431344359
+        }
+      },
+      "baseline_rmse": {
+        "air_temperature": {
+          "1": 0.972525966326716,
+          "6": 1.2419651629639388,
+          "24": 1.2420458664188
+        },
+        "vpd_kpa": {
+          "1": 0.07685746156132837,
+          "6": 0.11680035884445167,
+          "24": 0.11640265858439713
+        },
+        "co2_concentration": {
+          "1": 95.71817967231858,
+          "6": 135.18087936481055,
+          "24": 134.84522585175728
+        }
+      },
+      "cells": [
+        {
+          "cell": "air_temperature@1",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.46158513349657615,
+          "baseline_rmse": 0.972525966326716,
+          "mae": 0.2989026499952201,
+          "bias": 0.021526985279183904,
+          "nrmse": 0.18858417478041956,
+          "skill": 0.5253750033636546,
+          "objective": 0.5253750033636546,
+          "clipped": 0,
+          "target": "air_temperature",
+          "horizon": 1
+        },
+        {
+          "cell": "air_temperature@6",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.7656720837591314,
+          "baseline_rmse": 1.2419651629639388,
+          "mae": 0.47054693503236367,
+          "bias": 0.05993486155711596,
+          "nrmse": 0.31282124919040777,
+          "skill": 0.3834995484640955,
+          "objective": 0.3834995484640956,
+          "clipped": 0,
+          "target": "air_temperature",
+          "horizon": 6
+        },
+        {
+          "cell": "air_temperature@24",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.849389948318935,
+          "baseline_rmse": 1.2420458664188,
+          "mae": 0.5268040413728285,
+          "bias": 0.1063826410080731,
+          "nrmse": 0.34702482997472395,
+          "skill": 0.3161364074516932,
+          "objective": 0.3161364074516933,
+          "clipped": 0,
+          "target": "air_temperature",
+          "horizon": 24
+        },
+        {
+          "cell": "vpd_kpa@1",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.03844062343948611,
+          "baseline_rmse": 0.07685746156132837,
+          "mae": 0.026098934529946095,
+          "bias": 0.000251105963577012,
+          "nrmse": 0.16806654834071133,
+          "skill": 0.4998452634450797,
+          "objective": 0.4998452634450798,
+          "clipped": 0,
+          "target": "vpd_kpa",
+          "horizon": 1
+        },
+        {
+          "cell": "vpd_kpa@6",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.06361543701370223,
+          "baseline_rmse": 0.11680035884445167,
+          "mae": 0.041899683971969644,
+          "bias": 0.004865199928522887,
+          "nrmse": 0.27813354632267623,
+          "skill": 0.455348959172105,
+          "objective": 0.45534895917210505,
+          "clipped": 0,
+          "target": "vpd_kpa",
+          "horizon": 6
+        },
+        {
+          "cell": "vpd_kpa@24",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.07786178819594189,
+          "baseline_rmse": 0.11640265858439713,
+          "mae": 0.051679249008428886,
+          "bias": 0.01311129923582831,
+          "nrmse": 0.34042012899004204,
+          "skill": 0.3310995715833362,
+          "objective": 0.3310995715833364,
+          "clipped": 0,
+          "target": "vpd_kpa",
+          "horizon": 24
+        },
+        {
+          "cell": "co2_concentration@1",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 59.95404637483462,
+          "baseline_rmse": 95.71817967231858,
+          "mae": 27.585436482736796,
+          "bias": -0.7198176135569703,
+          "nrmse": 0.3414286502585041,
+          "skill": 0.37363992315690525,
+          "objective": 0.37363992315690514,
+          "clipped": 0,
+          "target": "co2_concentration",
+          "horizon": 1
+        },
+        {
+          "cell": "co2_concentration@6",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 86.0815588789802,
+          "baseline_rmse": 135.18087936481055,
+          "mae": 46.35355861888155,
+          "bias": -2.724250356632768,
+          "nrmse": 0.49022063125558696,
+          "skill": 0.36321202167450595,
+          "objective": 0.36321202167450617,
+          "clipped": 0,
+          "target": "co2_concentration",
+          "horizon": 6
+        },
+        {
+          "cell": "co2_concentration@24",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 98.06754431344359,
+          "baseline_rmse": 134.84522585175728,
+          "mae": 51.32393177035273,
+          "bias": -3.0317479543600157,
+          "nrmse": 0.558478890311554,
+          "skill": 0.2727399602470569,
+          "objective": 0.272739960247057,
+          "clipped": 0,
+          "target": "co2_concentration",
+          "horizon": 24
+        }
+      ],
+      "strata": {
+        "has_strata": true,
+        "unknown_entries": 0,
+        "overall": {
+          "score": 0.39121073983982585,
+          "origins": 1101,
+          "n": 9909,
+          "mean_rmse": 27.37330162016469,
+          "mean_skill": 0.39121073983982585
+        },
+        "strata": {
+          "routine": {
+            "score": 0.389266173888956,
+            "origins": 1098,
+            "n": 9255,
+            "eligible": 9255,
+            "mean_rmse": 27.16443313628682,
+            "mean_baseline_rmse": 40.78692809641973,
+            "mean_skill": 0.38926617388895596,
+            "horizon_scores": {
+              "1": 0.4671322413318495,
+              "6": 0.39820178189682753,
+              "24": 0.30246449843819084
+            }
+          },
+          "override": {
+            "score": 0.40251920942385083,
+            "origins": 185,
+            "n": 654,
+            "eligible": 654,
+            "mean_rmse": 30.144067542088344,
+            "mean_baseline_rmse": 44.591129720751155,
+            "mean_skill": 0.4025192094238509,
+            "horizon_scores": {
+              "1": 0.46404707912615506,
+              "6": 0.41150202678863584,
+              "24": 0.33200852235676165
+            }
+          }
+        }
+      },
+      "probes": {
+        "summary": {
+          "total": 5,
+          "evaluated": 5,
+          "passed_count": 3,
+          "failed_count": 2,
+          "skipped_count": 0,
+          "probe_passed": false,
+          "probe_pass_rate": 0.6,
+          "probe_status": "failed",
+          "failed_probes": [
+            "heating_to_vpd",
+            "co2_to_temp_neutral"
+          ]
+        },
+        "probes": [
+          {
+            "name": "heating_to_temp",
+            "column": "heating_setpoint",
+            "target": "air_temperature",
+            "delta": 2.0,
+            "expected_sign": 1,
+            "status": "passed",
+            "passed": true,
+            "compliance_rate": 0.9594594594594594,
+            "strict_sign_rate": 0.9594594594594594,
+            "mean_delta": 0.33041451428387614,
+            "median_delta": 0.3094167709350586,
+            "p10_delta": 0.05946750640869141,
+            "p90_delta": 0.685126304626465,
+            "n_total": 74,
+            "reason": "ok"
+          },
+          {
+            "name": "heating_to_vpd",
+            "column": "heating_setpoint",
+            "target": "vpd_kpa",
+            "delta": 2.0,
+            "expected_sign": 1,
+            "status": "failed",
+            "passed": false,
+            "compliance_rate": 0.8648648648648649,
+            "strict_sign_rate": 0.8648648648648649,
+            "mean_delta": 0.010954605465805208,
+            "median_delta": 0.009562499821186066,
+            "p10_delta": -0.0007307618856430052,
+            "p90_delta": 0.02572010457515717,
+            "n_total": 74,
+            "reason": "failed_horizons:1,6"
+          },
+          {
+            "name": "ventilation_to_temp",
+            "column": "ventilation_setpoint",
+            "target": "air_temperature",
+            "delta": 2.0,
+            "expected_sign": 1,
+            "status": "passed",
+            "passed": true,
+            "compliance_rate": 0.9504950495049505,
+            "strict_sign_rate": 0.9504950495049505,
+            "mean_delta": 0.3732504891877127,
+            "median_delta": 0.3338184356689453,
+            "p10_delta": 0.054744720458984375,
+            "p90_delta": 0.6735973358154297,
+            "n_total": 101,
+            "reason": "ok"
+          },
+          {
+            "name": "co2_to_co2",
+            "column": "co2_setpoint_effective",
+            "target": "co2_concentration",
+            "delta": 200.0,
+            "expected_sign": 1,
+            "status": "passed",
+            "passed": true,
+            "compliance_rate": 0.98,
+            "strict_sign_rate": 0.98,
+            "mean_delta": 53.07036376953125,
+            "median_delta": 44.182586669921875,
+            "p10_delta": 5.018695068359375,
+            "p90_delta": 113.74452514648438,
+            "n_total": 50,
+            "reason": "ok"
+          },
+          {
+            "name": "co2_to_temp_neutral",
+            "column": "co2_setpoint_effective",
+            "target": "air_temperature",
+            "delta": 200.0,
+            "expected_sign": 0,
+            "status": "failed",
+            "passed": false,
+            "compliance_rate": 0.98,
+            "strict_sign_rate": 0.98,
+            "mean_delta": 0.05344440460205078,
+            "median_delta": 0.03628063201904297,
+            "p10_delta": -0.01532440185546875,
+            "p90_delta": 0.10987415313720707,
+            "n_total": 50,
+            "reason": "failed_horizons:24"
+          }
+        ]
+      },
+      "diagnostics": {
+        "count": 1,
+        "passed": true,
+        "violation_rate": 0.0,
+        "summary": {
+          "count": 1,
+          "passed": true,
+          "violation_rate": 0.0,
+          "by_diagnostic": {
+            "greenhouse.psychrometrics@1": {
+              "passed": true,
+              "violation_rate": 0.0
+            }
+          }
+        },
+        "diagnostics": {
+          "greenhouse.psychrometrics@1": {
+            "id": "greenhouse.psychrometrics@1",
+            "title": "Greenhouse psychrometric reconstruction (RH, conserved AH) & pre-clip thermodynamic consistency",
+            "pre_clip_thermodynamics": {
+              "n": 3303,
+              "vpd_below_zero_count": 0,
+              "vpd_below_zero_rate": 0.0,
+              "vpd_above_es_count": 0,
+              "vpd_above_es_rate": 0.0,
+              "rh_out_of_bounds_count": 0,
+              "rh_out_of_bounds_rate": 0.0,
+              "violation_count": 0,
+              "violation_rate": 0.0,
+              "valid_rate": 1.0,
+              "passed": true
+            },
+            "post_clip_thermodynamics": {
+              "n": 3303,
+              "vpd_below_zero_count": 0,
+              "vpd_below_zero_rate": 0.0,
+              "vpd_above_es_count": 0,
+              "vpd_above_es_rate": 0.0,
+              "rh_out_of_bounds_count": 0,
+              "rh_out_of_bounds_rate": 0.0,
+              "violation_count": 0,
+              "violation_rate": 0.0,
+              "valid_rate": 1.0,
+              "passed": true
+            },
+            "relative_humidity": {
+              "n": 3303,
+              "eligible": 3303,
+              "rmse": 1.9228478685318027,
+              "mae": 1.3140407868763917,
+              "bias": -0.20378261477914392,
+              "baseline_rmse": 3.0177297651167345,
+              "skill": 0.36281641558536926
+            },
+            "absolute_humidity": {
+              "n": 3303,
+              "eligible": 3303,
+              "rmse": 0.6286227653789132,
+              "mae": 0.4113156330750756,
+              "bias": 0.018729802785044738,
+              "baseline_rmse": 0.8863727956642596,
+              "skill": 0.29079190104450936
+            },
+            "passed": true
+          }
+        }
+      },
+      "extra": {
+        "family": "tsfm",
+        "checkpoint": "amazon/chronos-3-small",
+        "covariates": true,
+        "use_known_future": true,
+        "context_length": 512,
+        "seed": 0,
+        "batch_independence_max_diff": 0.0,
+        "batch_independence_passed": true,
+        "effective_batch_size": 16,
+        "cross_learning_kwargs": {
+          "cross_learning": false
+        },
+        "autocast_dtype": "bf16",
+        "point_extract_mode": "quantile_grid_mean_9",
+        "quantile_grid_len": 9,
+        "n_live_exog": 22,
+        "use_future_covariates": true,
+        "n_known_future": 8
+      }
+    },
+    "greenhouse.agc2019.tomato.control_climate@1:Digilog": {
+      "task": "greenhouse.agc2019.tomato.control_climate@1:Digilog",
+      "dataset": "agc_tomato_2019_v2",
+      "episode": "Digilog",
+      "split": "train",
+      "stage": "model_selection",
+      "method": "Chronos3_Small_FutureCov",
+      "regime": "R2_static",
+      "status": "ok",
+      "error": null,
+      "score": 0.48726209966911394,
+      "coverage": 1.0,
+      "origins": 1101,
+      "clipped": 0,
+      "fit_seconds": 0.0293,
+      "wall_seconds": 441.5626,
+      "horizons": {
+        "1": 0.6021868089441896,
+        "6": 0.49003631802274167,
+        "24": 0.36956317204041045
+      },
+      "targets": {
+        "air_temperature": 0.43376342207978447,
+        "vpd_kpa": 0.5238642679963975,
+        "co2_concentration": 0.5041586089311598
+      },
+      "rmse": {
+        "air_temperature": {
+          "1": 0.3859048454213238,
+          "6": 0.49722507526591986,
+          "24": 0.5955308252747761
+        },
+        "vpd_kpa": {
+          "1": 0.04336694155469707,
+          "6": 0.06251129040324793,
+          "24": 0.08404197039812505
+        },
+        "co2_concentration": {
+          "1": 24.667433203753617,
+          "6": 30.459523271431973,
+          "24": 36.37466088073755
+        }
+      },
+      "baseline_rmse": {
+        "air_temperature": {
+          "1": 1.1639904422119804,
+          "6": 0.7987659111103401,
+          "24": 0.7997115537067137
+        },
+        "vpd_kpa": {
+          "1": 0.09176089874158977,
+          "6": 0.15341212856863545,
+          "24": 0.15327002865440054
+        },
+        "co2_concentration": {
+          "1": 63.364306052744176,
+          "6": 60.92800251351206,
+          "24": 60.796462008904044
+        }
+      },
+      "cells": [
+        {
+          "cell": "air_temperature@1",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.3859048454213238,
+          "baseline_rmse": 1.1639904422119804,
+          "mae": 0.24866733253145135,
+          "bias": 0.018581165998523018,
+          "nrmse": 0.1439331750139568,
+          "skill": 0.6684639053496243,
+          "objective": 0.6684639053496243,
+          "clipped": 0,
+          "target": "air_temperature",
+          "horizon": 1
+        },
+        {
+          "cell": "air_temperature@6",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.49722507526591986,
+          "baseline_rmse": 0.7987659111103401,
+          "mae": 0.34658516515889287,
+          "bias": 0.03021902124623335,
+          "nrmse": 0.18545292869137664,
+          "skill": 0.37750839344816,
+          "objective": 0.37750839344815995,
+          "clipped": 0,
+          "target": "air_temperature",
+          "horizon": 6
+        },
+        {
+          "cell": "air_temperature@24",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.5955308252747761,
+          "baseline_rmse": 0.7997115537067137,
+          "mae": 0.41963093205454977,
+          "bias": 0.04035653969263746,
+          "nrmse": 0.22211859611893867,
+          "skill": 0.25531796744156937,
+          "objective": 0.2553179674415692,
+          "clipped": 0,
+          "target": "air_temperature",
+          "horizon": 24
+        },
+        {
+          "cell": "vpd_kpa@1",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.04336694155469707,
+          "baseline_rmse": 0.09176089874158977,
+          "mae": 0.029906490680443452,
+          "bias": -0.0013799399587318627,
+          "nrmse": 0.204296362345807,
+          "skill": 0.5273919267418704,
+          "objective": 0.5273919267418703,
+          "clipped": 0,
+          "target": "vpd_kpa",
+          "horizon": 1
+        },
+        {
+          "cell": "vpd_kpa@6",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.06251129040324793,
+          "baseline_rmse": 0.15341212856863545,
+          "mae": 0.04470950652369759,
+          "bias": 0.00018743287477217198,
+          "nrmse": 0.29448305038570793,
+          "skill": 0.5925270642778362,
+          "objective": 0.5925270642778362,
+          "clipped": 0,
+          "target": "vpd_kpa",
+          "horizon": 6
+        },
+        {
+          "cell": "vpd_kpa@24",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.08404197039812505,
+          "baseline_rmse": 0.15327002865440054,
+          "mae": 0.05733730932247855,
+          "bias": 0.010926915581497292,
+          "nrmse": 0.3959114528529928,
+          "skill": 0.4516738129694861,
+          "objective": 0.4516738129694861,
+          "clipped": 0,
+          "target": "vpd_kpa",
+          "horizon": 24
+        },
+        {
+          "cell": "co2_concentration@1",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 24.667433203753617,
+          "baseline_rmse": 63.364306052744176,
+          "mae": 15.68048781584771,
+          "bias": 0.03218272710089399,
+          "nrmse": 0.27329619472751093,
+          "skill": 0.6107045947410747,
+          "objective": 0.6107045947410745,
+          "clipped": 0,
+          "target": "co2_concentration",
+          "horizon": 1
+        },
+        {
+          "cell": "co2_concentration@6",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 30.459523271431973,
+          "baseline_rmse": 60.92800251351206,
+          "mae": 19.842149984743777,
+          "bias": -0.46154268241021945,
+          "nrmse": 0.3374680995195599,
+          "skill": 0.500073496342229,
+          "objective": 0.500073496342229,
+          "clipped": 0,
+          "target": "co2_concentration",
+          "horizon": 6
+        },
+        {
+          "cell": "co2_concentration@24",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 36.37466088073755,
+          "baseline_rmse": 60.796462008904044,
+          "mae": 22.749402861756895,
+          "bias": -3.0953747539623997,
+          "nrmse": 0.40300327646966133,
+          "skill": 0.40169773571017603,
+          "objective": 0.40169773571017603,
+          "clipped": 0,
+          "target": "co2_concentration",
+          "horizon": 24
+        }
+      ],
+      "strata": {
+        "has_strata": true,
+        "unknown_entries": 0,
+        "overall": {
+          "score": 0.48726209966911394,
+          "origins": 1101,
+          "n": 9909,
+          "mean_rmse": 10.352244256026804,
+          "mean_skill": 0.48726209966911405
+        },
+        "strata": {
+          "routine": {
+            "score": 0.49084178945153323,
+            "origins": 1101,
+            "n": 9531,
+            "eligible": 9531,
+            "mean_rmse": 10.273272491786184,
+            "mean_baseline_rmse": 20.954589487649898,
+            "mean_skill": 0.49084178945153323,
+            "horizon_scores": {
+              "1": 0.6046800448808475,
+              "6": 0.4974478844886227,
+              "24": 0.3703974389851296
+            }
+          },
+          "override": {
+            "score": 0.41456429972609726,
+            "origins": 113,
+            "n": 378,
+            "eligible": 378,
+            "mean_rmse": 12.166047434656665,
+            "mean_baseline_rmse": 19.8820004455115,
+            "mean_skill": 0.41456429972609715,
+            "horizon_scores": {
+              "1": 0.5422459824634858,
+              "6": 0.3479177657857491,
+              "24": 0.3535291509290569
+            }
+          }
+        }
+      },
+      "probes": {
+        "summary": {
+          "total": 5,
+          "evaluated": 5,
+          "passed_count": 1,
+          "failed_count": 4,
+          "skipped_count": 0,
+          "probe_passed": false,
+          "probe_pass_rate": 0.2,
+          "probe_status": "failed",
+          "failed_probes": [
+            "heating_to_temp",
+            "heating_to_vpd",
+            "co2_to_co2",
+            "co2_to_temp_neutral"
+          ]
+        },
+        "probes": [
+          {
+            "name": "heating_to_temp",
+            "column": "heating_setpoint",
+            "target": "air_temperature",
+            "delta": 2.0,
+            "expected_sign": 1,
+            "status": "failed",
+            "passed": false,
+            "compliance_rate": 0.6458333333333334,
+            "strict_sign_rate": 0.6458333333333334,
+            "mean_delta": 0.12069699168205261,
+            "median_delta": 0.030371665954589844,
+            "p10_delta": -0.0645669937133789,
+            "p90_delta": 0.3092243194580078,
+            "n_total": 192,
+            "reason": "failed_horizons:1,6,24"
+          },
+          {
+            "name": "heating_to_vpd",
+            "column": "heating_setpoint",
+            "target": "vpd_kpa",
+            "delta": 2.0,
+            "expected_sign": 1,
+            "status": "failed",
+            "passed": false,
+            "compliance_rate": 0.6145833333333334,
+            "strict_sign_rate": 0.6145833333333334,
+            "mean_delta": 0.002955010704075297,
+            "median_delta": 0.0014680176973342896,
+            "p10_delta": -0.004475435614585876,
+            "p90_delta": 0.012033939361572269,
+            "n_total": 192,
+            "reason": "failed_horizons:1,6,24"
+          },
+          {
+            "name": "ventilation_to_temp",
+            "column": "ventilation_setpoint",
+            "target": "air_temperature",
+            "delta": 2.0,
+            "expected_sign": 1,
+            "status": "passed",
+            "passed": true,
+            "compliance_rate": 0.9895833333333334,
+            "strict_sign_rate": 0.9895833333333334,
+            "mean_delta": 0.6812908152739207,
+            "median_delta": 0.5645074844360352,
+            "p10_delta": 0.14783000946044922,
+            "p90_delta": 1.4070980072021486,
+            "n_total": 192,
+            "reason": "ok"
+          },
+          {
+            "name": "co2_to_co2",
+            "column": "co2_setpoint_effective",
+            "target": "co2_concentration",
+            "delta": 200.0,
+            "expected_sign": 1,
+            "status": "failed",
+            "passed": false,
+            "compliance_rate": 0.8177083333333334,
+            "strict_sign_rate": 0.8177083333333334,
+            "mean_delta": 74.86598046620686,
+            "median_delta": 3.3861083984375,
+            "p10_delta": -0.3860107421875,
+            "p90_delta": 195.5884521484375,
+            "n_total": 192,
+            "reason": "failed_horizons:1,6,24"
+          },
+          {
+            "name": "co2_to_temp_neutral",
+            "column": "co2_setpoint_effective",
+            "target": "air_temperature",
+            "delta": 200.0,
+            "expected_sign": 0,
+            "status": "failed",
+            "passed": false,
+            "compliance_rate": 0.9427083333333334,
+            "strict_sign_rate": 0.9427083333333334,
+            "mean_delta": 0.06996734937032063,
+            "median_delta": 0.029303550720214844,
+            "p10_delta": -0.02266273498535156,
+            "p90_delta": 0.20078201293945314,
+            "n_total": 192,
+            "reason": "failed_horizons:1"
+          }
+        ]
+      },
+      "diagnostics": {
+        "count": 1,
+        "passed": true,
+        "violation_rate": 0.0,
+        "summary": {
+          "count": 1,
+          "passed": true,
+          "violation_rate": 0.0,
+          "by_diagnostic": {
+            "greenhouse.psychrometrics@1": {
+              "passed": true,
+              "violation_rate": 0.0
+            }
+          }
+        },
+        "diagnostics": {
+          "greenhouse.psychrometrics@1": {
+            "id": "greenhouse.psychrometrics@1",
+            "title": "Greenhouse psychrometric reconstruction (RH, conserved AH) & pre-clip thermodynamic consistency",
+            "pre_clip_thermodynamics": {
+              "n": 3303,
+              "vpd_below_zero_count": 0,
+              "vpd_below_zero_rate": 0.0,
+              "vpd_above_es_count": 0,
+              "vpd_above_es_rate": 0.0,
+              "rh_out_of_bounds_count": 0,
+              "rh_out_of_bounds_rate": 0.0,
+              "violation_count": 0,
+              "violation_rate": 0.0,
+              "valid_rate": 1.0,
+              "passed": true
+            },
+            "post_clip_thermodynamics": {
+              "n": 3303,
+              "vpd_below_zero_count": 0,
+              "vpd_below_zero_rate": 0.0,
+              "vpd_above_es_count": 0,
+              "vpd_above_es_rate": 0.0,
+              "rh_out_of_bounds_count": 0,
+              "rh_out_of_bounds_rate": 0.0,
+              "violation_count": 0,
+              "violation_rate": 0.0,
+              "valid_rate": 1.0,
+              "passed": true
+            },
+            "relative_humidity": {
+              "n": 3303,
+              "eligible": 3303,
+              "rmse": 2.4724448897904217,
+              "mae": 1.7420303248412259,
+              "bias": -0.11004979042524121,
+              "baseline_rmse": 4.677822635880357,
+              "skill": 0.47145390446700586
+            },
+            "absolute_humidity": {
+              "n": 3303,
+              "eligible": 3303,
+              "rmse": 0.5776665214076633,
+              "mae": 0.40326388127690127,
+              "bias": 0.005073487556873406,
+              "baseline_rmse": 1.033149918086907,
+              "skill": 0.44086863746034693
+            },
+            "passed": true
+          }
+        }
+      },
+      "extra": {
+        "family": "tsfm",
+        "checkpoint": "amazon/chronos-3-small",
+        "covariates": true,
+        "use_known_future": true,
+        "context_length": 512,
+        "seed": 0,
+        "batch_independence_max_diff": 0.0,
+        "batch_independence_passed": true,
+        "effective_batch_size": 16,
+        "cross_learning_kwargs": {
+          "cross_learning": false
+        },
+        "autocast_dtype": "bf16",
+        "point_extract_mode": "quantile_grid_mean_9",
+        "quantile_grid_len": 9,
+        "n_live_exog": 29,
+        "use_future_covariates": true,
+        "n_known_future": 8
+      }
+    },
+    "greenhouse.agc2019.tomato.control_climate@1:IUACAAS": {
+      "task": "greenhouse.agc2019.tomato.control_climate@1:IUACAAS",
+      "dataset": "agc_tomato_2019_v2",
+      "episode": "IUACAAS",
+      "split": "train",
+      "stage": "model_selection",
+      "method": "Chronos3_Small_FutureCov",
+      "regime": "R2_static",
+      "status": "ok",
+      "error": null,
+      "score": 0.4388709050106256,
+      "coverage": 1.0,
+      "origins": 1101,
+      "clipped": 0,
+      "fit_seconds": 0.0317,
+      "wall_seconds": 447.9394,
+      "horizons": {
+        "1": 0.6106745673462729,
+        "6": 0.38657783157521847,
+        "24": 0.3193603161103854
+      },
+      "targets": {
+        "air_temperature": 0.47838633644992273,
+        "vpd_kpa": 0.3476025992799528,
+        "co2_concentration": 0.49062377930200124
+      },
+      "rmse": {
+        "air_temperature": {
+          "1": 0.48141968011845543,
+          "6": 0.6541738850245093,
+          "24": 0.7496229512751201
+        },
+        "vpd_kpa": {
+          "1": 0.05031102532820105,
+          "6": 0.07955752728406838,
+          "24": 0.08389057368019802
+        },
+        "co2_concentration": {
+          "1": 24.655115699428645,
+          "6": 30.802205487719736,
+          "24": 33.969019794018536
+        }
+      },
+      "baseline_rmse": {
+        "air_temperature": {
+          "1": 1.5298577124731787,
+          "6": 1.1246287430624375,
+          "24": 1.1213868044428374
+        },
+        "vpd_kpa": {
+          "1": 0.09945268857920748,
+          "6": 0.11259220598000319,
+          "24": 0.11264799176505244
+        },
+        "co2_concentration": {
+          "1": 70.96740149536367,
+          "6": 55.80233386650757,
+          "24": 54.028315911958835
+        }
+      },
+      "cells": [
+        {
+          "cell": "air_temperature@1",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.48141968011845543,
+          "baseline_rmse": 1.5298577124731787,
+          "mae": 0.33736590974068104,
+          "bias": 0.023518819162548606,
+          "nrmse": 0.14523338338027686,
+          "skill": 0.6853173493238212,
+          "objective": 0.6853173493238212,
+          "clipped": 0,
+          "target": "air_temperature",
+          "horizon": 1
+        },
+        {
+          "cell": "air_temperature@6",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.6541738850245093,
+          "baseline_rmse": 1.1246287430624375,
+          "mae": 0.48728598151760183,
+          "bias": 0.041515199394052675,
+          "nrmse": 0.197349403368289,
+          "skill": 0.4183201442609842,
+          "objective": 0.4183201442609842,
+          "clipped": 0,
+          "target": "air_temperature",
+          "horizon": 6
+        },
+        {
+          "cell": "air_temperature@24",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.7496229512751201,
+          "baseline_rmse": 1.1213868044428374,
+          "mae": 0.536754905847011,
+          "bias": 0.04191216585770806,
+          "nrmse": 0.22614421879555507,
+          "skill": 0.33152151576496275,
+          "objective": 0.33152151576496286,
+          "clipped": 0,
+          "target": "air_temperature",
+          "horizon": 24
+        },
+        {
+          "cell": "vpd_kpa@1",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.05031102532820105,
+          "baseline_rmse": 0.09945268857920748,
+          "mae": 0.03284865650829423,
+          "bias": -0.0014324910145493326,
+          "nrmse": 0.20240035808825982,
+          "skill": 0.4941210132481069,
+          "objective": 0.49412101324810703,
+          "clipped": 0,
+          "target": "vpd_kpa",
+          "horizon": 1
+        },
+        {
+          "cell": "vpd_kpa@6",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.07955752728406838,
+          "baseline_rmse": 0.11259220598000319,
+          "mae": 0.054873046089546844,
+          "bias": -0.0035496263754630514,
+          "nrmse": 0.32005851413022096,
+          "skill": 0.29340111429917176,
+          "objective": 0.29340111429917165,
+          "clipped": 0,
+          "target": "vpd_kpa",
+          "horizon": 6
+        },
+        {
+          "cell": "vpd_kpa@24",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.08389057368019802,
+          "baseline_rmse": 0.11264799176505244,
+          "mae": 0.05856388118011925,
+          "bias": -0.007088344156173326,
+          "nrmse": 0.3374902825441731,
+          "skill": 0.2552856702925798,
+          "objective": 0.25528567029257976,
+          "clipped": 0,
+          "target": "vpd_kpa",
+          "horizon": 24
+        },
+        {
+          "cell": "co2_concentration@1",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 24.655115699428645,
+          "baseline_rmse": 70.96740149536367,
+          "mae": 13.502121982290298,
+          "bias": 1.1047342204544646,
+          "nrmse": 0.18227114532631902,
+          "skill": 0.6525853394668907,
+          "objective": 0.6525853394668907,
+          "clipped": 0,
+          "target": "co2_concentration",
+          "horizon": 1
+        },
+        {
+          "cell": "co2_concentration@6",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 30.802205487719736,
+          "baseline_rmse": 55.80233386650757,
+          "mae": 18.833294464117984,
+          "bias": 2.334736425521979,
+          "nrmse": 0.22771555166351992,
+          "skill": 0.44801223616549934,
+          "objective": 0.44801223616549946,
+          "clipped": 0,
+          "target": "co2_concentration",
+          "horizon": 6
+        },
+        {
+          "cell": "co2_concentration@24",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 33.969019794018536,
+          "baseline_rmse": 54.028315911958835,
+          "mae": 21.857135575666216,
+          "bias": 3.0057383149427483,
+          "nrmse": 0.25112727999129375,
+          "skill": 0.3712737622736136,
+          "objective": 0.37127376227361353,
+          "clipped": 0,
+          "target": "co2_concentration",
+          "horizon": 24
+        }
+      ],
+      "strata": {
+        "has_strata": true,
+        "unknown_entries": 0,
+        "overall": {
+          "score": 0.4388709050106256,
+          "origins": 1101,
+          "n": 9909,
+          "mean_rmse": 10.169479624875274,
+          "mean_skill": 0.4388709050106256
+        },
+        "strata": {
+          "routine": {
+            "score": 0.43742416075482976,
+            "origins": 1101,
+            "n": 9588,
+            "eligible": 9588,
+            "mean_rmse": 9.703492000152456,
+            "mean_baseline_rmse": 19.825620075055912,
+            "mean_skill": 0.4374241607548298,
+            "horizon_scores": {
+              "1": 0.6146832562375772,
+              "6": 0.38420611959613943,
+              "24": 0.3133831064307726
+            }
+          },
+          "override": {
+            "score": 0.42688199090807893,
+            "origins": 102,
+            "n": 321,
+            "eligible": 321,
+            "mean_rmse": 19.452551222710298,
+            "mean_baseline_rmse": 35.810286681172734,
+            "mean_skill": 0.42688199090807893,
+            "horizon_scores": {
+              "1": 0.45197295376389296,
+              "6": 0.42218115090286384,
+              "24": 0.40649186805748
+            }
+          }
+        }
+      },
+      "probes": {
+        "summary": {
+          "total": 5,
+          "evaluated": 5,
+          "passed_count": 2,
+          "failed_count": 3,
+          "skipped_count": 0,
+          "probe_passed": false,
+          "probe_pass_rate": 0.4,
+          "probe_status": "failed",
+          "failed_probes": [
+            "heating_to_temp",
+            "heating_to_vpd",
+            "ventilation_to_temp"
+          ]
+        },
+        "probes": [
+          {
+            "name": "heating_to_temp",
+            "column": "heating_setpoint",
+            "target": "air_temperature",
+            "delta": 2.0,
+            "expected_sign": 1,
+            "status": "failed",
+            "passed": false,
+            "compliance_rate": 0.6927083333333334,
+            "strict_sign_rate": 0.6927083333333334,
+            "mean_delta": 0.03232991695404053,
+            "median_delta": 0.029600143432617188,
+            "p10_delta": -0.04692630767822266,
+            "p90_delta": 0.11772365570068362,
+            "n_total": 192,
+            "reason": "failed_horizons:1,6,24"
+          },
+          {
+            "name": "heating_to_vpd",
+            "column": "heating_setpoint",
+            "target": "vpd_kpa",
+            "delta": 2.0,
+            "expected_sign": 1,
+            "status": "failed",
+            "passed": false,
+            "compliance_rate": 0.6979166666666666,
+            "strict_sign_rate": 0.6979166666666666,
+            "mean_delta": 0.0033633276082885764,
+            "median_delta": 0.0015160813927650452,
+            "p10_delta": -0.0026216506958007812,
+            "p90_delta": 0.011504751443862916,
+            "n_total": 192,
+            "reason": "failed_horizons:1,6,24"
+          },
+          {
+            "name": "ventilation_to_temp",
+            "column": "ventilation_setpoint",
+            "target": "air_temperature",
+            "delta": 2.0,
+            "expected_sign": 1,
+            "status": "failed",
+            "passed": false,
+            "compliance_rate": 0.859375,
+            "strict_sign_rate": 0.859375,
+            "mean_delta": 0.15189153949419656,
+            "median_delta": 0.07822322845458984,
+            "p10_delta": -0.03769340515136718,
+            "p90_delta": 0.3851783752441407,
+            "n_total": 192,
+            "reason": "failed_horizons:24"
+          },
+          {
+            "name": "co2_to_co2",
+            "column": "co2_setpoint_effective",
+            "target": "co2_concentration",
+            "delta": 200.0,
+            "expected_sign": 1,
+            "status": "passed",
+            "passed": true,
+            "compliance_rate": 0.875,
+            "strict_sign_rate": 0.875,
+            "mean_delta": 31.020835240681965,
+            "median_delta": 11.976715087890625,
+            "p10_delta": -0.112200927734375,
+            "p90_delta": 94.06989135742188,
+            "n_total": 192,
+            "reason": "ok"
+          },
+          {
+            "name": "co2_to_temp_neutral",
+            "column": "co2_setpoint_effective",
+            "target": "air_temperature",
+            "delta": 200.0,
+            "expected_sign": 0,
+            "status": "passed",
+            "passed": true,
+            "compliance_rate": 0.984375,
+            "strict_sign_rate": 0.984375,
+            "mean_delta": 0.01439244548479716,
+            "median_delta": 0.004180908203125,
+            "p10_delta": -0.038532257080078125,
+            "p90_delta": 0.06717414855957032,
+            "n_total": 192,
+            "reason": "ok"
+          }
+        ]
+      },
+      "diagnostics": {
+        "count": 1,
+        "passed": true,
+        "violation_rate": 0.0,
+        "summary": {
+          "count": 1,
+          "passed": true,
+          "violation_rate": 0.0,
+          "by_diagnostic": {
+            "greenhouse.psychrometrics@1": {
+              "passed": true,
+              "violation_rate": 0.0
+            }
+          }
+        },
+        "diagnostics": {
+          "greenhouse.psychrometrics@1": {
+            "id": "greenhouse.psychrometrics@1",
+            "title": "Greenhouse psychrometric reconstruction (RH, conserved AH) & pre-clip thermodynamic consistency",
+            "pre_clip_thermodynamics": {
+              "n": 3303,
+              "vpd_below_zero_count": 0,
+              "vpd_below_zero_rate": 0.0,
+              "vpd_above_es_count": 0,
+              "vpd_above_es_rate": 0.0,
+              "rh_out_of_bounds_count": 0,
+              "rh_out_of_bounds_rate": 0.0,
+              "violation_count": 0,
+              "violation_rate": 0.0,
+              "valid_rate": 1.0,
+              "passed": true
+            },
+            "post_clip_thermodynamics": {
+              "n": 3303,
+              "vpd_below_zero_count": 0,
+              "vpd_below_zero_rate": 0.0,
+              "vpd_above_es_count": 0,
+              "vpd_above_es_rate": 0.0,
+              "rh_out_of_bounds_count": 0,
+              "rh_out_of_bounds_rate": 0.0,
+              "violation_count": 0,
+              "violation_rate": 0.0,
+              "valid_rate": 1.0,
+              "passed": true
+            },
+            "relative_humidity": {
+              "n": 3303,
+              "eligible": 3303,
+              "rmse": 2.418012868957752,
+              "mae": 1.7344439682741126,
+              "bias": 0.1398826775009687,
+              "baseline_rmse": 3.416684472507974,
+              "skill": 0.2922926045954603
+            },
+            "absolute_humidity": {
+              "n": 3303,
+              "eligible": 3303,
+              "rmse": 0.9156569644872449,
+              "mae": 0.5929581663361798,
+              "bias": 0.05969098936488336,
+              "baseline_rmse": 1.4889145913076391,
+              "skill": 0.38501713272682137
+            },
+            "passed": true
+          }
+        }
+      },
+      "extra": {
+        "family": "tsfm",
+        "checkpoint": "amazon/chronos-3-small",
+        "covariates": true,
+        "use_known_future": true,
+        "context_length": 512,
+        "seed": 0,
+        "batch_independence_max_diff": 0.0,
+        "batch_independence_passed": true,
+        "effective_batch_size": 16,
+        "cross_learning_kwargs": {
+          "cross_learning": false
+        },
+        "autocast_dtype": "bf16",
+        "point_extract_mode": "quantile_grid_mean_9",
+        "quantile_grid_len": 9,
+        "n_live_exog": 30,
+        "use_future_covariates": true,
+        "n_known_future": 8
+      }
+    },
+    "greenhouse.agc2019.tomato.control_climate@1:TheAutomators": {
+      "task": "greenhouse.agc2019.tomato.control_climate@1:TheAutomators",
+      "dataset": "agc_tomato_2019_v2",
+      "episode": "TheAutomators",
+      "split": "train",
+      "stage": "model_selection",
+      "method": "Chronos3_Small_FutureCov",
+      "regime": "R2_static",
+      "status": "ok",
+      "error": null,
+      "score": 0.5748530141928521,
+      "coverage": 1.0,
+      "origins": 1101,
+      "clipped": 0,
+      "fit_seconds": 0.0294,
+      "wall_seconds": 452.7616,
+      "horizons": {
+        "1": 0.6266323857413171,
+        "6": 0.595739490398676,
+        "24": 0.5021871664385628
+      },
+      "targets": {
+        "air_temperature": 0.5726378324176602,
+        "vpd_kpa": 0.5585985517703905,
+        "co2_concentration": 0.5933226583905054
+      },
+      "rmse": {
+        "air_temperature": {
+          "1": 0.30461990371708886,
+          "6": 0.3927462423935352,
+          "24": 0.5142754708703189
+        },
+        "vpd_kpa": {
+          "1": 0.04259514803974241,
+          "6": 0.05917146421133034,
+          "24": 0.07166210298270916
+        },
+        "co2_concentration": {
+          "1": 25.98333052462338,
+          "6": 34.49065578576595,
+          "24": 40.03018704772156
+        }
+      },
+      "baseline_rmse": {
+        "air_temperature": {
+          "1": 0.980615760583737,
+          "6": 0.9347133577772087,
+          "24": 0.9328976270694856
+        },
+        "vpd_kpa": {
+          "1": 0.09477399238392513,
+          "6": 0.1497428757902967,
+          "24": 0.1494170284732147
+        },
+        "co2_concentration": {
+          "1": 72.17147092518304,
+          "6": 86.77997624712499,
+          "24": 86.54045983831612
+        }
+      },
+      "cells": [
+        {
+          "cell": "air_temperature@1",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.30461990371708886,
+          "baseline_rmse": 0.980615760583737,
+          "mae": 0.21936742147746752,
+          "bias": 0.011376053263202927,
+          "nrmse": 0.12952892893583096,
+          "skill": 0.6893585480048211,
+          "objective": 0.689358548004821,
+          "clipped": 0,
+          "target": "air_temperature",
+          "horizon": 1
+        },
+        {
+          "cell": "air_temperature@6",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.3927462423935352,
+          "baseline_rmse": 0.9347133577772087,
+          "mae": 0.3022322771384261,
+          "bias": 0.031931140300933684,
+          "nrmse": 0.16700156325981072,
+          "skill": 0.5798217291689252,
+          "objective": 0.5798217291689253,
+          "clipped": 0,
+          "target": "air_temperature",
+          "horizon": 6
+        },
+        {
+          "cell": "air_temperature@24",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.5142754708703189,
+          "baseline_rmse": 0.9328976270694856,
+          "mae": 0.385448965556555,
+          "bias": 0.03062487919774005,
+          "nrmse": 0.21867760480178233,
+          "skill": 0.4487332200792341,
+          "objective": 0.44873322007923416,
+          "clipped": 0,
+          "target": "air_temperature",
+          "horizon": 24
+        },
+        {
+          "cell": "vpd_kpa@1",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.04259514803974241,
+          "baseline_rmse": 0.09477399238392513,
+          "mae": 0.027522627486625588,
+          "bias": -0.00020030176612219637,
+          "nrmse": 0.17918448244259993,
+          "skill": 0.5505607923828786,
+          "objective": 0.5505607923828786,
+          "clipped": 0,
+          "target": "vpd_kpa",
+          "horizon": 1
+        },
+        {
+          "cell": "vpd_kpa@6",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.05917146421133034,
+          "baseline_rmse": 0.1497428757902967,
+          "mae": 0.03749508149449603,
+          "bias": 0.0003435665004465319,
+          "nrmse": 0.2489158666659765,
+          "skill": 0.6048462145591794,
+          "objective": 0.6048462145591793,
+          "clipped": 0,
+          "target": "vpd_kpa",
+          "horizon": 6
+        },
+        {
+          "cell": "vpd_kpa@24",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.07166210298270916,
+          "baseline_rmse": 0.1494170284732147,
+          "mae": 0.046031918322392,
+          "bias": 0.004409919672077504,
+          "nrmse": 0.3014600823014933,
+          "skill": 0.5203886483691135,
+          "objective": 0.5203886483691135,
+          "clipped": 0,
+          "target": "vpd_kpa",
+          "horizon": 24
+        },
+        {
+          "cell": "co2_concentration@1",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 25.98333052462338,
+          "baseline_rmse": 72.17147092518304,
+          "mae": 18.705065138632676,
+          "bias": -0.6063417262920402,
+          "nrmse": 0.14233849993163178,
+          "skill": 0.6399778168362518,
+          "objective": 0.6399778168362518,
+          "clipped": 0,
+          "target": "co2_concentration",
+          "horizon": 1
+        },
+        {
+          "cell": "co2_concentration@6",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 34.49065578576595,
+          "baseline_rmse": 86.77997624712499,
+          "mae": 23.481348456920575,
+          "bias": -1.2375565841794112,
+          "nrmse": 0.18894222207394798,
+          "skill": 0.6025505274679236,
+          "objective": 0.6025505274679236,
+          "clipped": 0,
+          "target": "co2_concentration",
+          "horizon": 6
+        },
+        {
+          "cell": "co2_concentration@24",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 40.03018704772156,
+          "baseline_rmse": 86.54045983831612,
+          "mae": 27.182744516580026,
+          "bias": -0.7892866952944015,
+          "nrmse": 0.21928816134466314,
+          "skill": 0.5374396308673409,
+          "objective": 0.5374396308673409,
+          "clipped": 0,
+          "target": "co2_concentration",
+          "horizon": 24
+        }
+      ],
+      "strata": {
+        "has_strata": true,
+        "unknown_entries": 0,
+        "overall": {
+          "score": 0.5748530141928521,
+          "origins": 1101,
+          "n": 9909,
+          "mean_rmse": 11.321027076702848,
+          "mean_skill": 0.574853014192852
+        },
+        "strata": {
+          "routine": {
+            "score": 0.5317349824003705,
+            "origins": 1057,
+            "n": 7206,
+            "eligible": 7206,
+            "mean_rmse": 9.644192758091455,
+            "mean_baseline_rmse": 22.982506753334437,
+            "mean_skill": 0.5317349824003705,
+            "horizon_scores": {
+              "1": 0.6423739005898866,
+              "6": 0.5377616348741577,
+              "24": 0.4150694117370673
+            }
+          },
+          "override": {
+            "score": 0.6011759505455379,
+            "origins": 601,
+            "n": 2703,
+            "eligible": 2703,
+            "mean_rmse": 14.88985345827404,
+            "mean_baseline_rmse": 37.060192106898086,
+            "mean_skill": 0.6011759505455377,
+            "horizon_scores": {
+              "1": 0.601786482586141,
+              "6": 0.6363983155231111,
+              "24": 0.5653430535273616
+            }
+          }
+        }
+      },
+      "probes": {
+        "summary": {
+          "total": 5,
+          "evaluated": 5,
+          "passed_count": 3,
+          "failed_count": 2,
+          "skipped_count": 0,
+          "probe_passed": false,
+          "probe_pass_rate": 0.6,
+          "probe_status": "failed",
+          "failed_probes": [
+            "heating_to_vpd",
+            "co2_to_temp_neutral"
+          ]
+        },
+        "probes": [
+          {
+            "name": "heating_to_temp",
+            "column": "heating_setpoint",
+            "target": "air_temperature",
+            "delta": 2.0,
+            "expected_sign": 1,
+            "status": "passed",
+            "passed": true,
+            "compliance_rate": 0.9427083333333334,
+            "strict_sign_rate": 0.9427083333333334,
+            "mean_delta": 0.3260749975840251,
+            "median_delta": 0.29024410247802734,
+            "p10_delta": 0.05283813476562502,
+            "p90_delta": 0.7059732437133791,
+            "n_total": 192,
+            "reason": "ok"
+          },
+          {
+            "name": "heating_to_vpd",
+            "column": "heating_setpoint",
+            "target": "vpd_kpa",
+            "delta": 2.0,
+            "expected_sign": 1,
+            "status": "failed",
+            "passed": false,
+            "compliance_rate": 0.71875,
+            "strict_sign_rate": 0.71875,
+            "mean_delta": 0.0052720081876032054,
+            "median_delta": 0.004989050328731537,
+            "p10_delta": -0.010470372438430785,
+            "p90_delta": 0.020467707514762883,
+            "n_total": 192,
+            "reason": "failed_horizons:1,6,24"
+          },
+          {
+            "name": "ventilation_to_temp",
+            "column": "ventilation_setpoint",
+            "target": "air_temperature",
+            "delta": 2.0,
+            "expected_sign": 1,
+            "status": "passed",
+            "passed": true,
+            "compliance_rate": 0.9895833333333334,
+            "strict_sign_rate": 0.9895833333333334,
+            "mean_delta": 0.5971276958783468,
+            "median_delta": 0.5564966201782227,
+            "p10_delta": 0.23733558654785158,
+            "p90_delta": 1.013789749145508,
+            "n_total": 192,
+            "reason": "ok"
+          },
+          {
+            "name": "co2_to_co2",
+            "column": "co2_setpoint_effective",
+            "target": "co2_concentration",
+            "delta": 200.0,
+            "expected_sign": 1,
+            "status": "passed",
+            "passed": true,
+            "compliance_rate": 1.0,
+            "strict_sign_rate": 1.0,
+            "mean_delta": 177.9700926144918,
+            "median_delta": 180.6571044921875,
+            "p10_delta": 135.13793334960937,
+            "p90_delta": 218.23522338867187,
+            "n_total": 192,
+            "reason": "ok"
+          },
+          {
+            "name": "co2_to_temp_neutral",
+            "column": "co2_setpoint_effective",
+            "target": "air_temperature",
+            "delta": 200.0,
+            "expected_sign": 0,
+            "status": "failed",
+            "passed": false,
+            "compliance_rate": 0.9322916666666666,
+            "strict_sign_rate": 0.9322916666666666,
+            "mean_delta": 0.08439290523529053,
+            "median_delta": 0.070587158203125,
+            "p10_delta": -0.018198966979980465,
+            "p90_delta": 0.20535488128662113,
+            "n_total": 192,
+            "reason": "failed_horizons:6,24"
+          }
+        ]
+      },
+      "diagnostics": {
+        "count": 1,
+        "passed": true,
+        "violation_rate": 0.0,
+        "summary": {
+          "count": 1,
+          "passed": true,
+          "violation_rate": 0.0,
+          "by_diagnostic": {
+            "greenhouse.psychrometrics@1": {
+              "passed": true,
+              "violation_rate": 0.0
+            }
+          }
+        },
+        "diagnostics": {
+          "greenhouse.psychrometrics@1": {
+            "id": "greenhouse.psychrometrics@1",
+            "title": "Greenhouse psychrometric reconstruction (RH, conserved AH) & pre-clip thermodynamic consistency",
+            "pre_clip_thermodynamics": {
+              "n": 3303,
+              "vpd_below_zero_count": 0,
+              "vpd_below_zero_rate": 0.0,
+              "vpd_above_es_count": 0,
+              "vpd_above_es_rate": 0.0,
+              "rh_out_of_bounds_count": 0,
+              "rh_out_of_bounds_rate": 0.0,
+              "violation_count": 0,
+              "violation_rate": 0.0,
+              "valid_rate": 1.0,
+              "passed": true
+            },
+            "post_clip_thermodynamics": {
+              "n": 3303,
+              "vpd_below_zero_count": 0,
+              "vpd_below_zero_rate": 0.0,
+              "vpd_above_es_count": 0,
+              "vpd_above_es_rate": 0.0,
+              "rh_out_of_bounds_count": 0,
+              "rh_out_of_bounds_rate": 0.0,
+              "violation_count": 0,
+              "violation_rate": 0.0,
+              "valid_rate": 1.0,
+              "passed": true
+            },
+            "relative_humidity": {
+              "n": 3303,
+              "eligible": 3303,
+              "rmse": 2.008217262417101,
+              "mae": 1.3601514241758768,
+              "bias": -0.0560551760178438,
+              "baseline_rmse": 4.140234934910543,
+              "skill": 0.514950891920704
+            },
+            "absolute_humidity": {
+              "n": 3303,
+              "eligible": 3303,
+              "rmse": 0.5592514491489894,
+              "mae": 0.3975968953007155,
+              "bias": 0.013837318265744662,
+              "baseline_rmse": 0.905667633195827,
+              "skill": 0.3824981387757446
+            },
+            "passed": true
+          }
+        }
+      },
+      "extra": {
+        "family": "tsfm",
+        "checkpoint": "amazon/chronos-3-small",
+        "covariates": true,
+        "use_known_future": true,
+        "context_length": 512,
+        "seed": 0,
+        "batch_independence_max_diff": 0.0,
+        "batch_independence_passed": true,
+        "effective_batch_size": 16,
+        "cross_learning_kwargs": {
+          "cross_learning": false
+        },
+        "autocast_dtype": "bf16",
+        "point_extract_mode": "quantile_grid_mean_9",
+        "quantile_grid_len": 9,
+        "n_live_exog": 31,
+        "use_future_covariates": true,
+        "n_known_future": 8
+      }
+    },
+    "greenhouse.agc2019.tomato.control_climate@1:Automatoes": {
+      "task": "greenhouse.agc2019.tomato.control_climate@1:Automatoes",
+      "dataset": "agc_tomato_2019_v2",
+      "episode": "Automatoes",
+      "split": "holdout",
+      "stage": "model_selection",
+      "method": "Chronos3_Small_FutureCov",
+      "regime": "R2_static",
+      "status": "ok",
+      "error": null,
+      "score": 0.3889202300586311,
+      "coverage": 1.0,
+      "origins": 1101,
+      "clipped": 0,
+      "fit_seconds": 0.0268,
+      "wall_seconds": 419.0233,
+      "horizons": {
+        "1": 0.39850006631564866,
+        "6": 0.40952872182238925,
+        "24": 0.35873190203785527
+      },
+      "targets": {
+        "air_temperature": 0.41968792733715915,
+        "vpd_kpa": 0.4293616290353079,
+        "co2_concentration": 0.3177111338034261
+      },
+      "rmse": {
+        "air_temperature": {
+          "1": 0.6596327389300339,
+          "6": 0.9366055402412389,
+          "24": 1.0664852399395206
+        },
+        "vpd_kpa": {
+          "1": 0.042667234178443196,
+          "6": 0.0594794332522057,
+          "24": 0.06462615932780073
+        },
+        "co2_concentration": {
+          "1": 67.98109877519992,
+          "6": 74.42500239608283,
+          "24": 75.70637321746338
+        }
+      },
+      "baseline_rmse": {
+        "air_temperature": {
+          "1": 1.4392578529272537,
+          "6": 1.5663056536110211,
+          "24": 1.5577072929368139
+        },
+        "vpd_kpa": {
+          "1": 0.0733107692654024,
+          "6": 0.11027892441348289,
+          "24": 0.10943280684668955
+        },
+        "co2_concentration": {
+          "1": 88.9595011920409,
+          "6": 117.3732602499812,
+          "24": 116.72309409025031
+        }
+      },
+      "cells": [
+        {
+          "cell": "air_temperature@1",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.6596327389300339,
+          "baseline_rmse": 1.4392578529272537,
+          "mae": 0.47088868866647143,
+          "bias": 0.01970562084562379,
+          "nrmse": 0.20149369309358642,
+          "skill": 0.5416855029913986,
+          "objective": 0.5416855029913986,
+          "clipped": 0,
+          "target": "air_temperature",
+          "horizon": 1
+        },
+        {
+          "cell": "air_temperature@6",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.9366055402412389,
+          "baseline_rmse": 1.5663056536110211,
+          "mae": 0.6550006217149957,
+          "bias": 0.07695230561343938,
+          "nrmse": 0.286098760927538,
+          "skill": 0.40202888364607986,
+          "objective": 0.4020288836460798,
+          "clipped": 0,
+          "target": "air_temperature",
+          "horizon": 6
+        },
+        {
+          "cell": "air_temperature@24",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 1.0664852399395206,
+          "baseline_rmse": 1.5577072929368139,
+          "mae": 0.7283247632935059,
+          "bias": 0.13888781367809097,
+          "nrmse": 0.3257722622648762,
+          "skill": 0.3153493953739992,
+          "objective": 0.3153493953739991,
+          "clipped": 0,
+          "target": "air_temperature",
+          "horizon": 24
+        },
+        {
+          "cell": "vpd_kpa@1",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.042667234178443196,
+          "baseline_rmse": 0.0733107692654024,
+          "mae": 0.02842763254738443,
+          "bias": 0.0015753909184299433,
+          "nrmse": 0.19178183957631761,
+          "skill": 0.41799500119855965,
+          "objective": 0.4179950011985596,
+          "clipped": 0,
+          "target": "vpd_kpa",
+          "horizon": 1
+        },
+        {
+          "cell": "vpd_kpa@6",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.0594794332522057,
+          "baseline_rmse": 0.11027892441348289,
+          "mae": 0.039314553964029574,
+          "bias": 0.006230276950779305,
+          "nrmse": 0.2673497672325808,
+          "skill": 0.46064550802842574,
+          "objective": 0.4606455080284258,
+          "clipped": 0,
+          "target": "vpd_kpa",
+          "horizon": 6
+        },
+        {
+          "cell": "vpd_kpa@24",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 0.06462615932780073,
+          "baseline_rmse": 0.10943280684668955,
+          "mae": 0.043372628670677725,
+          "bias": 0.01147246794752906,
+          "nrmse": 0.2904834109659659,
+          "skill": 0.4094443778789382,
+          "objective": 0.40944437787893834,
+          "clipped": 0,
+          "target": "vpd_kpa",
+          "horizon": 24
+        },
+        {
+          "cell": "co2_concentration@1",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 67.98109877519992,
+          "baseline_rmse": 88.9595011920409,
+          "mae": 37.829287254095554,
+          "bias": -5.765434689607386,
+          "nrmse": 0.5856867135365653,
+          "skill": 0.2358196947569878,
+          "objective": 0.23581969475698772,
+          "clipped": 0,
+          "target": "co2_concentration",
+          "horizon": 1
+        },
+        {
+          "cell": "co2_concentration@6",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 74.42500239608283,
+          "baseline_rmse": 117.3732602499812,
+          "mae": 43.68897295535791,
+          "bias": -6.688554028221224,
+          "nrmse": 0.6412037440356091,
+          "skill": 0.365911773792662,
+          "objective": 0.36591177379266215,
+          "clipped": 0,
+          "target": "co2_concentration",
+          "horizon": 6
+        },
+        {
+          "cell": "co2_concentration@24",
+          "n": 1101,
+          "eligible": 1101,
+          "rmse": 75.70637321746338,
+          "baseline_rmse": 116.72309409025031,
+          "mae": 43.85339971588769,
+          "bias": -6.436471514890031,
+          "nrmse": 0.652243310602159,
+          "skill": 0.35140193286062826,
+          "objective": 0.3514019328606284,
+          "clipped": 0,
+          "target": "co2_concentration",
+          "horizon": 24
+        }
+      ],
+      "strata": {
+        "has_strata": true,
+        "unknown_entries": 0,
+        "overall": {
+          "score": 0.3889202300586311,
+          "origins": 1101,
+          "n": 9909,
+          "mean_rmse": 24.54910785940171,
+          "mean_skill": 0.3889202300586311
+        },
+        "strata": {
+          "routine": {
+            "score": 0.3542697085718485,
+            "origins": 1045,
+            "n": 7296,
+            "eligible": 7296,
+            "mean_rmse": 23.59645353818316,
+            "mean_baseline_rmse": 32.26056465057455,
+            "mean_skill": 0.3542697085718485,
+            "horizon_scores": {
+              "1": 0.40690018330519484,
+              "6": 0.35813305756423364,
+              "24": 0.29777588484611694
+            }
+          },
+          "override": {
+            "score": 0.4366870716848252,
+            "origins": 566,
+            "n": 2613,
+            "eligible": 2613,
+            "mean_rmse": 27.035479430163313,
+            "mean_baseline_rmse": 45.888271452984355,
+            "mean_skill": 0.4366870716848251,
+            "horizon_scores": {
+              "1": 0.3743463175491222,
+              "6": 0.4849607148739283,
+              "24": 0.450754182631425
+            }
+          }
+        }
+      },
+      "probes": {
+        "summary": {
+          "total": 5,
+          "evaluated": 4,
+          "passed_count": 3,
+          "failed_count": 1,
+          "skipped_count": 1,
+          "probe_passed": false,
+          "probe_pass_rate": 0.75,
+          "probe_status": "failed",
+          "failed_probes": [
+            "co2_to_temp_neutral"
+          ]
+        },
+        "probes": [
+          {
+            "name": "heating_to_temp",
+            "column": "heating_setpoint",
+            "target": "air_temperature",
+            "delta": 2.0,
+            "expected_sign": 1,
+            "status": "passed",
+            "passed": true,
+            "compliance_rate": 1.0,
+            "strict_sign_rate": 1.0,
+            "mean_delta": 1.05114051202933,
+            "median_delta": 1.0553474426269531,
+            "p10_delta": 0.6147760391235352,
+            "p90_delta": 1.4561820030212402,
+            "n_total": 192,
+            "reason": "ok"
+          },
+          {
+            "name": "heating_to_vpd",
+            "column": "heating_setpoint",
+            "target": "vpd_kpa",
+            "delta": 2.0,
+            "expected_sign": 1,
+            "status": "passed",
+            "passed": true,
+            "compliance_rate": 0.9322916666666666,
+            "strict_sign_rate": 0.9322916666666666,
+            "mean_delta": 0.013662900232399503,
+            "median_delta": 0.011796779930591583,
+            "p10_delta": 0.0026865214109420775,
+            "p90_delta": 0.028778351843357093,
+            "n_total": 192,
+            "reason": "ok"
+          },
+          {
+            "name": "ventilation_to_temp",
+            "column": "ventilation_setpoint",
+            "target": "air_temperature",
+            "delta": 2.0,
+            "expected_sign": 1,
+            "status": "skipped_inactive",
+            "passed": null,
+            "compliance_rate": null,
+            "strict_sign_rate": null,
+            "mean_delta": null,
+            "median_delta": null,
+            "p10_delta": null,
+            "p90_delta": null,
+            "n_total": 0,
+            "reason": "fit_coverage=0.1560 < 0.2000 or zero variance"
+          },
+          {
+            "name": "co2_to_co2",
+            "column": "co2_setpoint_effective",
+            "target": "co2_concentration",
+            "delta": 200.0,
+            "expected_sign": 1,
+            "status": "passed",
+            "passed": true,
+            "compliance_rate": 1.0,
+            "strict_sign_rate": 1.0,
+            "mean_delta": 208.3237740198771,
+            "median_delta": 212.24871826171875,
+            "p10_delta": 154.812548828125,
+            "p90_delta": 250.98394165039062,
+            "n_total": 192,
+            "reason": "ok"
+          },
+          {
+            "name": "co2_to_temp_neutral",
+            "column": "co2_setpoint_effective",
+            "target": "air_temperature",
+            "delta": 200.0,
+            "expected_sign": 0,
+            "status": "failed",
+            "passed": false,
+            "compliance_rate": 0.796875,
+            "strict_sign_rate": 0.796875,
+            "mean_delta": 0.12646698455015817,
+            "median_delta": 0.03916168212890625,
+            "p10_delta": -0.06866874694824218,
+            "p90_delta": 0.4419784545898438,
+            "n_total": 192,
+            "reason": "failed_horizons:1,6,24"
+          }
+        ]
+      },
+      "diagnostics": {
+        "count": 1,
+        "passed": true,
+        "violation_rate": 0.0,
+        "summary": {
+          "count": 1,
+          "passed": true,
+          "violation_rate": 0.0,
+          "by_diagnostic": {
+            "greenhouse.psychrometrics@1": {
+              "passed": true,
+              "violation_rate": 0.0
+            }
+          }
+        },
+        "diagnostics": {
+          "greenhouse.psychrometrics@1": {
+            "id": "greenhouse.psychrometrics@1",
+            "title": "Greenhouse psychrometric reconstruction (RH, conserved AH) & pre-clip thermodynamic consistency",
+            "pre_clip_thermodynamics": {
+              "n": 3303,
+              "vpd_below_zero_count": 0,
+              "vpd_below_zero_rate": 0.0,
+              "vpd_above_es_count": 0,
+              "vpd_above_es_rate": 0.0,
+              "rh_out_of_bounds_count": 0,
+              "rh_out_of_bounds_rate": 0.0,
+              "violation_count": 0,
+              "violation_rate": 0.0,
+              "valid_rate": 1.0,
+              "passed": true
+            },
+            "post_clip_thermodynamics": {
+              "n": 3303,
+              "vpd_below_zero_count": 0,
+              "vpd_below_zero_rate": 0.0,
+              "vpd_above_es_count": 0,
+              "vpd_above_es_rate": 0.0,
+              "rh_out_of_bounds_count": 0,
+              "rh_out_of_bounds_rate": 0.0,
+              "violation_count": 0,
+              "violation_rate": 0.0,
+              "valid_rate": 1.0,
+              "passed": true
+            },
+            "relative_humidity": {
+              "n": 3303,
+              "eligible": 3303,
+              "rmse": 1.7271579898369875,
+              "mae": 1.2344110612466663,
+              "bias": -0.1659826938842452,
+              "baseline_rmse": 2.5987343014196327,
+              "skill": 0.33538492607979264
+            },
+            "absolute_humidity": {
+              "n": 3303,
+              "eligible": 3303,
+              "rmse": 1.058619034085176,
+              "mae": 0.7003700697735433,
+              "bias": 0.03861303862959209,
+              "baseline_rmse": 1.5383240923507133,
+              "skill": 0.3118361473052794
+            },
+            "passed": true
+          }
+        }
+      },
+      "extra": {
+        "family": "tsfm",
+        "checkpoint": "amazon/chronos-3-small",
+        "covariates": true,
+        "use_known_future": true,
+        "context_length": 512,
+        "seed": 0,
+        "batch_independence_max_diff": 0.0,
+        "batch_independence_passed": true,
+        "effective_batch_size": 16,
+        "cross_learning_kwargs": {
+          "cross_learning": false
+        },
+        "autocast_dtype": "bf16",
+        "point_extract_mode": "quantile_grid_mean_9",
+        "quantile_grid_len": 9,
+        "n_live_exog": 28,
+        "use_future_covariates": true,
+        "n_known_future": 8
+      }
+    }
+  },
+  "extra": {
+    "family": "tsfm",
+    "checkpoint": "amazon/chronos-3-small",
+    "covariates": true,
+    "use_known_future": true,
+    "context_length": 512,
+    "batch_independence_max_diff": 0.0,
+    "batch_independence_passed": true,
+    "effective_batch_size_min": 16,
+    "effective_batch_size_max": 16,
+    "autocast_dtype": "bf16",
+    "cross_learning_kwargs": {
+      "cross_learning": false
+    }
+  },
+  "strata_means": {
+    "train": {
+      "override": 0.4612853626508912,
+      "routine": 0.4623167766239224
+    },
+    "holdout": {
+      "override": 0.4366870716848252,
+      "routine": 0.3542697085718485
+    },
+    "all": {
+      "override": 0.456365704457678,
+      "routine": 0.4407073630135076
+    }
+  },
+  "probe_summary": {
+    "train": {
+      "tasks_evaluated": 4,
+      "tasks_all_passed": 0,
+      "evaluated": 20,
+      "passed": 9,
+      "failed": 11,
+      "skipped": 0,
+      "pass_rate": 0.45,
+      "mean_task_pass_rate": 0.45,
+      "all_passed": false,
+      "failed_probes": [
+        "heating_to_vpd",
+        "co2_to_temp_neutral",
+        "heating_to_temp",
+        "co2_to_co2",
+        "ventilation_to_temp"
+      ]
+    },
+    "holdout": {
+      "tasks_evaluated": 1,
+      "tasks_all_passed": 0,
+      "evaluated": 4,
+      "passed": 3,
+      "failed": 1,
+      "skipped": 1,
+      "pass_rate": 0.75,
+      "mean_task_pass_rate": 0.75,
+      "all_passed": false,
+      "failed_probes": [
+        "co2_to_temp_neutral"
+      ]
+    },
+    "all": {
+      "tasks_evaluated": 5,
+      "tasks_all_passed": 0,
+      "evaluated": 24,
+      "passed": 12,
+      "failed": 12,
+      "skipped": 1,
+      "pass_rate": 0.5,
+      "mean_task_pass_rate": 0.51,
+      "all_passed": false,
+      "failed_probes": [
+        "heating_to_vpd",
+        "co2_to_temp_neutral",
+        "heating_to_temp",
+        "co2_to_co2",
+        "ventilation_to_temp"
+      ]
+    }
+  },
+  "diagnostic_summary": {
+    "train": {
+      "tasks_evaluated": 4,
+      "tasks_passed": 4,
+      "mean_violation_rate": 0.0,
+      "max_violation_rate": 0.0
+    },
+    "holdout": {
+      "tasks_evaluated": 1,
+      "tasks_passed": 1,
+      "mean_violation_rate": 0.0,
+      "max_violation_rate": 0.0
+    },
+    "all": {
+      "tasks_evaluated": 5,
+      "tasks_passed": 5,
+      "mean_violation_rate": 0.0,
+      "max_violation_rate": 0.0
+    }
+  }
+}

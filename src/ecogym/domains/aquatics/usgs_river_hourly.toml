@@ -1,0 +1,163 @@
+# USGS Continuous Hourly River Water Quality & Discharge dataset schema.
+# Ten geographically independent, low-ice US river gauges verified for continuous 2023-2024
+# water temperature (00010), dissolved oxygen (00300), and discharge (00060) in USGS Water Data
+# OGC API (USGS_01463500, USGS_01646500, USGS_02110500, USGS_02301500, USGS_02336300,
+# USGS_03378500, USGS_08062500, USGS_11447650, USGS_06934500, USGS_14211720), pre-aggregated
+# from 15-minute / hourly UTC records into strict UTC 1h frames paired with optional upstream
+# dam releases (action) and 3D NWP weather_forecast vintages.
+id = "usgs_river_hourly"
+title = "USGS Continuous Hourly River Water Quality & Discharge (1h UTC)"
+source = "https://api.waterdata.usgs.gov/ogcapi/v0/"
+path = "aquatics/usgs_river_hourly"
+loader = "usgs_hourly_tables"
+step = "1h"
+episodes = "*/water_quality.csv"
+
+# ---- aquatic physical/biogeochemical states (historical-only; targets are a subset) ----
+[[columns]]
+name = "water_temperature"
+role = "state"
+unit = "degC"
+label = "河流水温"
+aliases = ["water_temperature", "00010", "temp_c", "twater"]
+required = true
+valid = [0.0, 45.0]
+
+[[columns]]
+name = "dissolved_oxygen"
+role = "state"
+unit = "mg_L"
+label = "溶解氧浓度"
+aliases = ["dissolved_oxygen", "00300", "do_mg_l", "oxygen"]
+required = true
+valid = [0.0, 25.0]
+
+[[columns]]
+name = "log1p_discharge"
+role = "state"
+unit = "log1p_m3_s"
+label = "对数流量 log1p(m³/s)"
+aliases = ["log1p_discharge", "discharge_m3s", "discharge_cms", "00060", "discharge_cfs"]
+required = true
+valid = [0.0, 14.0]
+
+[[columns]]
+name = "do_saturation"
+role = "state"
+unit = "mg_L"
+label = "亨利定律饱和溶解氧"
+valid = [5.0, 16.0]
+
+[[columns]]
+name = "specific_conductance"
+role = "state"
+unit = "uS_cm"
+label = "比电导率"
+aliases = ["specific_conductance", "00095", "sc_us_cm"]
+valid = [0.0, 100000.0]
+
+[[columns]]
+name = "turbidity_fnu"
+role = "state"
+unit = "FNU"
+label = "浊度 (FNU)"
+aliases = ["turbidity_fnu", "63680", "turbidity"]
+valid = [0.0, 5000.0]
+
+[[columns]]
+name = "ph"
+role = "state"
+unit = "pH"
+label = "水体 pH"
+aliases = ["ph", "00400"]
+valid = [3.0, 11.0]
+
+[[columns]]
+name = "gage_height_m"
+role = "state"
+unit = "m"
+label = "水位高度"
+aliases = ["gage_height_m", "gage_height_ft", "00065"]
+valid = [-5.0, 50.0]
+
+# ---- optional known-future human river control (dam release, absent on free-flowing gauges) ----
+[[columns]]
+name = "upstream_release_log1p"
+role = "action"
+unit = "log1p_m3_s"
+label = "上游水库计划下泄流量 log1p(m³/s)"
+aliases = ["upstream_release_log1p", "upstream_release_m3s", "upstream_release_cfs", "dam_release_m3s"]
+valid = [0.0, 14.0]
+
+# ---- observed meteorological drivers (historical-only) ----
+[[columns]]
+name = "air_temperature"
+role = "outside_weather"
+unit = "degC"
+label = "流域气温"
+aliases = ["air_temperature", "tair", "temp_air_c"]
+valid = [-45.0, 55.0]
+
+[[columns]]
+name = "precipitation"
+role = "outside_weather"
+unit = "mm_h"
+label = "小时降水量"
+aliases = ["precipitation", "precipitation_mm_h", "precip_mm", "00045"]
+valid = [0.0, 200.0]
+
+[[columns]]
+name = "solar_radiation"
+role = "outside_weather"
+unit = "W_m2"
+label = "地表太阳辐射"
+aliases = ["solar_radiation", "shortwave_radiation", "ghi_w_m2"]
+valid = [0.0, 1400.0]
+
+# ---- 3D NWP weather forecast vintages (known_future, shape (N, 24)) ----
+[[columns]]
+name = "nwp_air_temperature"
+role = "weather_forecast"
+unit = "degC"
+label = "NWP 气温预报 (1..24h)"
+valid = [-45.0, 55.0]
+max_horizon = 24
+
+[[columns]]
+name = "nwp_precipitation"
+role = "weather_forecast"
+unit = "mm_h"
+label = "NWP 降水预报 (1..24h)"
+valid = [0.0, 200.0]
+max_horizon = 24
+
+[[columns]]
+name = "nwp_solar_radiation"
+role = "weather_forecast"
+unit = "W_m2"
+label = "NWP 短波辐射预报 (1..24h)"
+valid = [0.0, 1400.0]
+max_horizon = 24
+
+# ---- deterministic UTC calendar features ----
+[[columns]]
+name = "doy_sin"
+role = "calendar"
+unit = "unitless"
+label = "年内日序正弦"
+valid = [-1.0, 1.0]
+
+[[columns]]
+name = "doy_cos"
+role = "calendar"
+unit = "unitless"
+label = "年内日序余弦"
+valid = [-1.0, 1.0]
+
+# ---- evaluation-only audit stratification marker (NEVER an input) ----
+[[columns]]
+name = "storm_flow_flag"
+role = "audit"
+unit = "flag"
+label = "暴雨洪峰状态标志"
+valid = [0.0, 1.0]

@@ -23,19 +23,27 @@ from typing import Any
 
 import numpy as np
 
-from ..episodes.judge import PRE_LOCAL_STAGE, calibration_pre_stage, episode_of, visible_columns
+from ..episodes.judge import PRE_LOCAL_STAGE, calibration_pre_stage, episode_of, future_columns, visible_columns
 from ..episodes.tools import _tree_uses_cross_target
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
 from ..evaluation.harness import Bench, Evaluation
+from ..protocol.views import LeakageError
 from ..task.spec import base_id
 
 ATLAS_MAX_LINES = 90
+ATLAS_MAX_LINES_CAP = 240
 MAX_UQ_QUERIES = 24
 MAX_CONFIRMED_SIGNALS = 8
 MAX_SIGNALS_PER_CELL = 2
 MIN_PROBE_SAMPLES = 20
 MIN_ACF_PAIRS = 16
 COHEN_D_DRIFT_WARN = 0.40
+
+
+def atlas_max_lines(n_groups: int) -> int:
+    """Dynamic line budget scaled by dataset-group count so 4-6+ domain suites are not truncated at 90 lines."""
+
+    return min(ATLAS_MAX_LINES_CAP, max(ATLAS_MAX_LINES, 30 + 18 * max(1, int(n_groups))))
 
 # Standard scientific / ML uppercase abbreviations that must never be stripped by discovery sanitization.
 _SAFE_DISCOVERY_ACRONYMS = frozenset({
@@ -431,10 +439,33 @@ def _build_probe_map(
                 probes[(ckey, f"{col}:same_phase")] = cs
                 meta[(ckey, f"{col}:same_phase")] = (col, "exog_same_phase")
 
+        # 4) Admissible known-future probes (strictly via Origins.future_known on this visible stage)
+        fcols = future_columns(bench)
+        if fcols:
+            pairings = getattr(task, "future_pairings", {}) or {}
+            avail_past = set(origins.columns)
+            for fcol in fcols:
+                try:
+                    fk = origins.future_known(fcol, h)
+                except (KeyError, LeakageError):
+                    continue
+                if fcol not in cumulative_cols:
+                    probes[(ckey, f"future:{fcol}(t+{h})")] = fk
+                    meta[(ckey, f"future:{fcol}(t+{h})")] = (fcol, "future_level")
+                past_col = pairings.get(fcol, fcol)
+                if past_col in avail_past:
+                    p0 = _past(past_col, 0)
+                    probes[(ckey, f"future:{fcol}:delta")] = fk - p0
+                    meta[(ckey, f"future:{fcol}:delta")] = (fcol, "future_delta")
+
     return probes, meta
 
 
 def _signal_implication(kind: str, sign: int, horizon: int) -> str:
+    if kind == "future_delta":
+        return "已知未来驱动相对当前阶跃 future(t+h)-past(t) 尚未充分吸收"
+    if kind == "future_level":
+        return "已知未来计划/预报特征 future(t+h) 尚未充分建模"
     if kind == "self_level" and sign < 0 and horizon > 1:
         return "长时距均值回归欠阻尼（极端态偏保守拉回）"
     if kind == "self_level":
@@ -454,6 +485,110 @@ def _signal_implication(kind: str, sign: int, horizon: int) -> str:
     if kind == "exog_diff1":
         return "外生驱动/动作近期突变响应不足"
     return "外生驱动当前水平未充分吸收"
+
+
+def _profile_known_future_targets(
+    valid_tasks: Sequence[Any],
+    bench_map: Mapping[str, Bench],
+    task_group: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    """Compute strictly visible ``calibration_fit`` known-future correlations with target values & changes."""
+
+    # (gid, cell_key, fcol, mode) -> list of r values across tasks in group
+    grouped_r: dict[tuple[str, str, str, str], list[float]] = {}
+    fcol_role: dict[tuple[str, str], str] = {}
+    for task in valid_tasks:
+        bench = bench_map[task.id]
+        fcols = future_columns(bench)
+        if not fcols:
+            continue
+        gid = task_group[task.id]
+        fit_orig = bench.fit_data
+        if fit_orig.size < MIN_PROBE_SAMPLES:
+            continue
+        avail_past = set(fit_orig.columns)
+        pairings = getattr(task, "future_pairings", {}) or {}
+        past_cache: dict[str, np.ndarray] = {}
+        for fcol in fcols:
+            spec = bench.frame.specs.get(fcol) or bench.frame.vintage_specs.get(fcol)
+            role = spec.role if spec is not None else "future"
+            if fcol in bench.frame.vintages:
+                role = f"{role}/3D"
+            fcol_role[(gid, fcol)] = role
+        for cell in task.cells:
+            tgt = cell.target
+            h = int(cell.horizon)
+            try:
+                y_fut = fit_orig.label(tgt, h)
+                y_cur = past_cache.get(tgt)
+                if y_cur is None:
+                    y_cur = fit_orig.past(tgt, 0)
+                    past_cache[tgt] = y_cur
+            except (KeyError, LeakageError):
+                continue
+            y_chg = y_fut - y_cur
+            for fcol in fcols:
+                try:
+                    fk = fit_orig.future_known(fcol, h)
+                except (KeyError, LeakageError):
+                    continue
+                r_lvl = _pearson(y_fut, fk, min_n=MIN_PROBE_SAMPLES)
+                if r_lvl is not None:
+                    grouped_r.setdefault((gid, cell.key, fcol, "level"), []).append(r_lvl)
+                past_col = pairings.get(fcol, fcol)
+                if past_col in avail_past:
+                    p0 = past_cache.get(past_col)
+                    if p0 is None:
+                        try:
+                            p0 = fit_orig.past(past_col, 0)
+                        except (KeyError, LeakageError):
+                            p0 = None
+                        if p0 is not None:
+                            past_cache[past_col] = p0
+                    if p0 is not None:
+                        r_del = _pearson(y_chg, fk - p0, min_n=MIN_PROBE_SAMPLES)
+                        if r_del is not None:
+                            grouped_r.setdefault((gid, cell.key, fcol, "delta"), []).append(r_del)
+                else:
+                    r_chg = _pearson(y_chg, fk, min_n=MIN_PROBE_SAMPLES)
+                    if r_chg is not None:
+                        grouped_r.setdefault((gid, cell.key, fcol, "change"), []).append(r_chg)
+
+    rows: list[dict[str, Any]] = []
+    # Keep strongest mode per (gid, cell_key, fcol)
+    best_per_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for (gid, ckey, fcol, mode), vals in grouped_r.items():
+        if not vals:
+            continue
+        med_r = float(np.median(vals))
+        if abs(med_r) < 0.15:
+            continue
+        sign = 1 if med_r > 0 else -1
+        agree = sum(1 for v in vals if v * sign > 0)
+        if len(vals) >= 2 and agree < math.ceil(0.65 * len(vals)):
+            continue
+        item = {
+            "group": gid,
+            "cell": ckey,
+            "column": fcol,
+            "role": fcol_role.get((gid, fcol), "future"),
+            "mode": mode,
+            "fit_med_r": round(med_r, 3),
+            "tasks": len(vals),
+            "agree": agree,
+        }
+        dedup = (gid, ckey, fcol)
+        prev = best_per_key.get(dedup)
+        # Prefer delta/change correlation when comparable so causal step-response signals surface clearly
+        item_rank = abs(med_r) + (0.05 if mode == "delta" else 0.0)
+        prev_rank = (abs(prev["fit_med_r"]) + (0.05 if prev["mode"] == "delta" else 0.0)) if prev else -1.0
+        if prev is None or item_rank > prev_rank:
+            best_per_key[dedup] = item
+    rows = sorted(
+        best_per_key.values(),
+        key=lambda x: (-abs(x["fit_med_r"]), x["group"], x["cell"], x["column"]),
+    )
+    return rows
 
 
 def _aggregate_fold_residuals(
@@ -898,16 +1033,20 @@ def build_data_atlas(
     }
     pre_agg = _aggregate_fold_residuals(valid_pre, season_by_task) if valid_pre else {}
     uq_agg = _aggregate_fold_residuals(valid_uq, season_by_task) if valid_uq else {}
-    residual_stats = {"pre": pre_agg, "uq": uq_agg}
+    kf_target_corrs = _profile_known_future_targets(valid_tasks, bench_map, task_group)
+    residual_stats: dict[str, Any] = {"pre": pre_agg, "uq": uq_agg}
+    if kf_target_corrs:
+        residual_stats["known_future"] = kf_target_corrs
 
     # 4) Thresholdout dual-fold signal screening (pre proposal + uq 1-bit sign gate)
     confirmed_signals, pre_proposal_count = _thresholdout_signal_screen(
         bench_map, task_group, valid_pre, valid_uq, all_cumulative_cols
     )
 
-    # 5) Render compact Markdown (strictly <= ATLAS_MAX_LINES)
+    # 5) Render compact Markdown (strictly <= dynamic atlas_max_lines(n_groups))
     n_tasks = len(valid_tasks)
     n_groups = len(groups)
+    max_lines = atlas_max_lines(n_groups)
     neff_note = (
         f"共 **{n_tasks}** 个训练任务，归属 **{n_groups}** 个独立数据集组（**有效独立样本 `N_eff ≈ {n_groups}`**，"
         "切勿将同组多轨迹/隔间当作独立样本）。"
@@ -997,6 +1136,40 @@ def build_data_atlas(
     if ultra_sparse_count:
         lines.append(f"- 另有 {ultra_sparse_count} 个组·列为低频稀疏日志（全组覆盖率 <10%，已被常规覆盖门槛忽略）。")
 
+    if kf_target_corrs:
+        group_tag = {gid: f"G{g_idx + 1}" for g_idx, gid in enumerate(groups)}
+        # Balance across groups so every domain with known_future gets represented.
+        kf_shown: list[dict[str, Any]] = []
+        per_g_kf: dict[str, int] = {}
+        kf_cap = min(10, max(4, 2 * n_groups))
+        for item in kf_target_corrs:
+            g = item["group"]
+            if per_g_kf.get(g, 0) >= 2:
+                continue
+            per_g_kf[g] = per_g_kf.get(g, 0) + 1
+            kf_shown.append(item)
+            if len(kf_shown) >= kf_cap:
+                break
+        if kf_shown:
+            lines += [
+                "",
+                "### 已知未来协变量与目标相关（仅 `calibration_fit` 可见期）",
+                "",
+                "| 组 | 格 | 已知未来列 (角色) | 关联方式 | fit 中位 r | 任务一致 |",
+                "|---|---|---|---|---:|---:|",
+            ]
+            mode_label = {
+                "delta": "r(Δy, fut−past)",
+                "change": "r(Δy, fut)",
+                "level": "r(y, fut)",
+            }
+            for item in kf_shown:
+                lines.append(
+                    f"| {group_tag.get(item['group'], item['group'])} | `{item['cell']}` | "
+                    f"`{item['column']}` ({item['role']}) | {mode_label.get(item['mode'], item['mode'])} | "
+                    f"{item['fit_med_r']:+.3f} | {item['agree']}/{item['tasks']} |"
+                )
+
     lines += ["", "## 2. 在任模板选列审计（A_data）", ""]
     if audit_findings:
         for finding in audit_findings[:5]:
@@ -1085,9 +1258,9 @@ def build_data_atlas(
                 f"{gate_txt} | {sig['implication']} |"
             )
 
-    # Hard <= ATLAS_MAX_LINES guard
-    if len(lines) > ATLAS_MAX_LINES:
-        lines = [*lines[: ATLAS_MAX_LINES - 1], "…（图谱已按 90 行上限截断）"]
+    # Hard <= dynamic atlas_max_lines(n_groups) guard
+    if len(lines) > max_lines:
+        lines = [*lines[: max_lines - 1], f"…（图谱已按 {max_lines} 行上限截断）"]
     markdown = "\n".join(lines) + "\n"
 
     # 6) Strictly sanitized methodological bottleneck bullets for discovery.py
@@ -1149,6 +1322,11 @@ def build_data_atlas(
             "短时距残差对昨日同时段步间跃变（seasonal first-difference / diurnal ramp）存在跨组一致漏捕信号："
             "优先检索融合季节差分斜率特征的轻量线性-树混合残差模型。"
         )
+    if sig_kinds & {"future_level", "future_delta"}:
+        disc_bullets.append(
+            "残差与已知未来控制/预报协变量存在跨折一致未捕获相关："
+            "优先检索带已知未来协变量（known-future ARX / step-response delta / covariate-conditioned）多步预测结构。"
+        )
     if sig_kinds & {"exog_level", "exog_same_phase", "exog_diff1"}:
         disc_bullets.append(
             "中长时距残差与外生环境/控制变量仍存在跨组一致未捕获相关："
@@ -1186,7 +1364,9 @@ def build_data_atlas(
 
 __all__ = [
     "ATLAS_MAX_LINES",
+    "ATLAS_MAX_LINES_CAP",
     "DataAtlas",
+    "atlas_max_lines",
     "build_data_atlas",
     "discovery_forbidden_terms",
     "sanitize_discovery_text",
