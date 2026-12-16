@@ -28,6 +28,7 @@ from typing import Any
 
 import numpy as np
 
+from ..data.frame import Frame
 from ..protocol.views import LeakageError, Origins
 from ..solvers.base import Genome, SolverContext, SolverError, SolverSpec, get_solver
 from ..task.spec import Cell, TaskSpec
@@ -585,6 +586,128 @@ def _make_perturb_fn(
     return _perturb
 
 
+def _segment_constant_stats(origins: Origins, column: str) -> tuple[bool, float]:
+    """Return ``(is_constant_within_segments, cross_segment_std)`` for a 1D column."""
+
+    if column not in origins._frame.columns:
+        return False, 0.0
+    try:
+        p0 = origins.past(column, 0)
+        p1 = origins.past(column, 1)
+    except (KeyError, LeakageError):
+        return False, 0.0
+    try:
+        f1 = origins.future_known(column, 1)
+    except (KeyError, LeakageError):
+        f1 = None
+    has_pairs = False
+    if f1 is not None:
+        m_pf = np.isfinite(p0) & np.isfinite(f1)
+        if np.any(m_pf):
+            has_pairs = True
+            if not bool(np.all(np.abs(f1[m_pf] - p0[m_pf]) <= 1e-12)):
+                return False, 0.0
+    m_pp = np.isfinite(p0) & np.isfinite(p1)
+    if np.any(m_pp):
+        has_pairs = True
+        if not bool(np.all(np.abs(p1[m_pp] - p0[m_pp]) <= 1e-12)):
+            return False, 0.0
+    if not has_pairs:
+        return False, 0.0
+    fin = p0[np.isfinite(p0)]
+    std = float(np.std(fin)) if fin.size >= 2 else 0.0
+    return True, std
+
+
+def _is_episodic_constant_treatment(
+    base_origins: Origins,
+    column: str,
+    fit_origins: Origins | None,
+    allowed_h: frozenset[int] | None,
+) -> bool:
+    """Detect episodic/segment-constant treatment columns (e.g. factorial experimental treatments).
+
+    Such columns are identical across past and future within every segment (``future_known(col, h) == past(col, 0)``
+    with zero within-segment variance) while varying across segments/episodes. Perturbing only ``future_known``
+    creates an impossible contradictory segment and leaves models reading historical or difference features blind.
+    """
+
+    if allowed_h is not None or column not in base_origins._frame.columns:
+        return False
+    base_const, base_std = _segment_constant_stats(base_origins, column)
+    if not base_const:
+        return False
+    fit_std = 0.0
+    if fit_origins is not None:
+        fit_const, fit_std = _segment_constant_stats(fit_origins, column)
+        if not fit_const:
+            return False
+    return max(base_std, fit_std) > 1e-8
+
+
+def _identity_future_override(_col: str, _horizon: int, vals: np.ndarray) -> np.ndarray:
+    return vals
+
+
+def _make_perturbed_frame(
+    frame: Frame,
+    column: str,
+    step_delta: float,
+    clip_bounds: Any,
+) -> Frame:
+    orig_arr = frame.columns[column]
+    pert_arr = np.where(np.isfinite(orig_arr), orig_arr + step_delta, np.nan)
+    if clip_bounds is not None and len(clip_bounds) == 2:
+        lo_c = -np.inf if clip_bounds[0] is None else float(clip_bounds[0])
+        hi_c = np.inf if clip_bounds[1] is None else float(clip_bounds[1])
+        pert_arr = np.where(np.isfinite(pert_arr), np.clip(pert_arr, lo_c, hi_c), np.nan)
+    pert_arr.setflags(write=False)
+    return Frame(
+        dataset_id=frame.dataset_id,
+        step=frame.step,
+        time=frame.time,
+        episode=frame.episode,
+        episode_ids=frame.episode_ids,
+        present=frame.present,
+        columns={**frame.columns, column: pert_arr},
+        specs=frame.specs,
+        digest=frame.digest,
+        vintages=frame.vintages,
+        vintage_specs=frame.vintage_specs,
+    )
+
+
+def _apply_probe_perturbation(
+    origins: Origins,
+    perturb_fn: Callable[[str, int, np.ndarray], np.ndarray],
+    *,
+    pert_frame: Frame | None = None,
+) -> Origins:
+    """Apply a counterfactual perturbation without mutating ``origins`` or its underlying ``Frame``.
+
+    When ``pert_frame`` is provided (episodic constant treatments), both ``past`` and ``future_known``
+    read the consistently perturbed column once (with a fresh fill cache and non-None future override
+    marker so base-prediction caches never confuse perturbed views with the unperturbed base).
+    """
+
+    if pert_frame is None:
+        return origins.with_future_override(perturb_fn)
+    shifted = Origins(
+        pert_frame,
+        origins._rows,
+        stage=origins.stage,
+        history=origins._history,
+        labels=origins._labels,
+        future_region=origins._future_region,
+        known_future_roles=origins._known_future_roles,
+        target_names=origins._target_names,
+        strata_column=origins._strata_column,
+        _future_override=origins._future_override,
+        _fill_cache={},
+    )
+    return shifted.with_future_override(_identity_future_override)
+
+
 def _probe_condition_mask(origins: Origins, raw_spec: Mapping[str, Any]) -> np.ndarray | None:
     """Evaluate optional ``condition_column`` origin filter (``gt``/``ge``/``lt``/``le``/``eq``)."""
 
@@ -727,9 +850,12 @@ def run_counterfactual_probe(
     ``max_abs_delta`` (for ``expected_sign == 0``), ``clip`` (``[lo, hi]``),
     ``min_fit_coverage``, and ``skip_if_inactive`` (default ``True``).
 
-    Perturbs ONLY ``future_known(column, h)`` by ``+delta`` (holding all past and other
-    future covariates fixed) and reports response quantiles, physical sign compliance rate,
-    and pass/fail verdicts.
+    Perturbs ``future_known(column, h)`` by ``+delta`` (holding all past and other future
+    covariates fixed for time-varying controls; for episodic constant-in-segment treatments where
+    ``future_known(col, h) == past(col, 0)`` within every well/segment and ``perturb_mode == "all"``,
+    consistently perturbs both the segment's historical and future treatment column in a non-mutating
+    view unless ``perturb_history=False`` is explicitly set) and reports response quantiles, physical
+    sign compliance rate, and pass/fail verdicts.
     """
 
     task = ctx.task
@@ -755,6 +881,7 @@ def run_counterfactual_probe(
     # perturbation signature (column, delta, clip, allowed_h) so one forward pass scores all targets.
     planned: list[dict[str, Any]] = []
     pert_groups: dict[tuple[Any, ...], dict[str, Any]] = {}
+    pert_frame_cache: dict[tuple[str, float, tuple[float | None, float | None] | None], Frame] = {}
     all_active_picks: list[np.ndarray] = []
 
     for idx_probe, raw_spec in enumerate(probe_list):
@@ -870,10 +997,23 @@ def run_counterfactual_probe(
 
         perturb_fn = _make_perturb_fn(column, delta, probe_clip, allowed_h)
         clip_key = _normalize_clip_key(probe_clip)
+        raw_pert_hist = raw_spec.get("perturb_history")
+        if raw_pert_hist is None:
+            perturb_history = _is_episodic_constant_treatment(base_origins, column, fit_origins, allowed_h)
+        else:
+            perturb_history = bool(raw_pert_hist) and (column in base_origins._frame.columns) and (allowed_h is None)
+        base_entry["perturb_history"] = perturb_history
+        pert_frame: Frame | None = None
+        if perturb_history:
+            pf_key = (column, delta, clip_key)
+            pert_frame = pert_frame_cache.get(pf_key)
+            if pert_frame is None:
+                pert_frame = _make_perturbed_frame(base_origins._frame, column, delta, probe_clip)
+                pert_frame_cache[pf_key] = pert_frame
 
         # Reuse shared sample when unconditional and it already contains perturbable origins;
         # otherwise sample deterministically from condition-matching perturbable origins.
-        sampled_pert = sampled_origins.with_future_override(perturb_fn)
+        sampled_pert = _apply_probe_perturbation(sampled_origins, perturb_fn, pert_frame=pert_frame)
         can_reuse_shared = (
             cond_mask is None
             and eff_sample == sample_size
@@ -891,7 +1031,7 @@ def run_counterfactual_probe(
             work_origins = sampled_origins
             perturbed_origins = sampled_pert
         else:
-            full_pert = base_origins.with_future_override(perturb_fn)
+            full_pert = _apply_probe_perturbation(base_origins, perturb_fn, pert_frame=pert_frame)
             valid_any = np.zeros(base_origins.size, dtype=bool)
             for h in probe_horizons:
                 valid_any |= _probe_horizon_valid_mask(
@@ -914,12 +1054,12 @@ def run_counterfactual_probe(
                 continue
             work_idx = valid_pos[_deterministic_sample_indices(valid_pos.size, eff_sample)]
             work_origins = base_origins.take(work_idx)
-            perturbed_origins = work_origins.with_future_override(perturb_fn)
+            perturbed_origins = _apply_probe_perturbation(work_origins, perturb_fn, pert_frame=pert_frame)
 
-        pert_key = (column, delta, clip_key, allowed_h)
+        pert_key = (column, delta, clip_key, allowed_h, perturb_history)
         grp = pert_groups.get(pert_key)
         if grp is None:
-            grp = {"perturb_fn": perturb_fn, "picks": []}
+            grp = {"perturb_fn": perturb_fn, "pert_frame": pert_frame, "picks": []}
             pert_groups[pert_key] = grp
         grp["picks"].append(work_idx)
         all_active_picks.append(work_idx)
@@ -956,7 +1096,11 @@ def run_counterfactual_probe(
             grp = pert_groups[pkey]
             u_idx = np.unique(np.concatenate(grp["picks"]))
             pert_group_idx[pkey] = u_idx
-            eval_origins.append(base_origins.take(u_idx).with_future_override(grp["perturb_fn"]))
+            eval_origins.append(
+                _apply_probe_perturbation(
+                    base_origins.take(u_idx), grp["perturb_fn"], pert_frame=grp["pert_frame"]
+                )
+            )
 
         eval_results = _predict_cells_many(predictor, eval_origins, ctx, clip=clip_predictions)
         base_union_preds = eval_results[0]

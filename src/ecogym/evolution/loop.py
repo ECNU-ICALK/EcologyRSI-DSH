@@ -73,7 +73,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
@@ -84,7 +84,7 @@ from .. import __version__
 from ..episodes import expert, providers
 from ..episodes.agent import AgentCrashed, Cancelled
 from ..episodes.gateway import GatewayTimeouts
-from ..episodes.governor import configure_judge_limit
+from ..episodes.governor import configure_judge_limit, judge_governor
 from ..episodes.history import fold_episode
 from ..episodes.judge import (
     PRE_LOCAL_STAGE,
@@ -413,8 +413,8 @@ class EvolveConfig:
     relay_stages: int = 1  # 1: standard single-stage round; 2-3: intra-generation mini-batch relay stages
     relay_batch: int = 0  # tasks per relay stage (0: auto stratified ceil(tasks / relay_stages))
     relay_candidates: int = 0  # candidates explored per relay stage (0: auto >= max(2, beam_width+1 if >1))
-    model_tools_enabled: bool = False  # Mode A (False, default): pure Harness; Mode B (True): pretrained + training
-    model_pretrained_enabled: bool = True  # Mode B: allow pretrained TSFM / TabFM model tools
+    model_tools_enabled: bool = False  # Mode A (False, default): pure Harness; Mode B (True): autonomous training
+    model_pretrained_enabled: bool = False  # Mode B: opt-in external pretrained TSFM / TabFM ablation
     model_training_enabled: bool = True  # Mode B: allow per-task causal training & standalone model training
     enabled_models: tuple[str, ...] = ()  # Mode B allowlist of model/trainer IDs (empty = all allowed)
     model_device: str = "auto"  # "auto" | "cuda" | "mps" | "cpu"
@@ -1441,6 +1441,407 @@ class Evolution:
             return None
         return None
 
+    def _v2_probe_workers(self, n_items: int) -> int:
+        if n_items <= 1:
+            return 1
+        conc = max(1, int(getattr(self.config, "concurrency", 4) or 4))
+        gov_cap = max(1, int(judge_governor().capacity))
+        return max(1, min(n_items, conc, gov_cap))
+
+    @staticmethod
+    def _incumbent_probe_pass_rate(incumbent_entries: Sequence[Mapping[str, Any]]) -> float | None:
+        rates: list[float] = []
+        for entry in incumbent_entries:
+            psum = entry.get("probes")
+            if not isinstance(psum, Mapping):
+                continue
+            status = str(psum.get("probe_status") or "").strip().lower()
+            if status in ("error", "missing", "skipped_inactive", "not_declared", "skipped_early_exit"):
+                continue
+            rate = psum.get("probe_pass_rate")
+            if isinstance(rate, (int, float)) and not isinstance(rate, bool) and math.isfinite(float(rate)):
+                rates.append(max(0.0, min(1.0, float(rate))))
+        if not rates:
+            return None
+        return round(float(sum(rates) / len(rates)), 4)
+
+    @staticmethod
+    def _probe_triggers_early_exit(psum: Mapping[str, Any] | None, *, strict_mode: bool) -> bool:
+        if not isinstance(psum, Mapping):
+            return False
+        status = str(psum.get("probe_status") or "").strip().lower()
+        if status in ("error", "missing"):
+            return True
+        return bool(strict_mode and (psum.get("probe_passed") is False or status == "failed"))
+
+    def _resolve_entry_program(
+        self,
+        entry: Mapping[str, Any],
+        harness: Harness | None,
+    ) -> tuple[Path | None, tempfile.TemporaryDirectory[str] | None]:
+        if (
+            entry.get("scored_start")
+            and harness is not None
+            and (harness.root / "template" / "predictor.py").is_file()
+        ):
+            return harness.root / "template", None
+        if entry.get("predictions"):
+            traj_dir = Path(str(entry["predictions"])).parent
+            scored_meta = self._episode_scored_meta(entry.get("episode"))
+            if scored_meta is not None and (traj_dir / "workspace.tar.gz").is_file():
+                temp_dir_obj = tempfile.TemporaryDirectory(prefix="v2-probe-", dir=scratch_root())
+                try:
+                    resolved = extract_submission(
+                        traj_dir, scored_meta, Path(temp_dir_obj.name) / "program"
+                    )
+                    return resolved, temp_dir_obj
+                except Exception:
+                    temp_dir_obj.cleanup()
+                    return None, None
+        return None, None
+
+    def _run_entry_v2_probe_and_diag(
+        self,
+        task: TaskSpec,
+        entry: dict[str, Any],
+        ev: Evaluation,
+        harness: Harness | None,
+        *,
+        runtime: Any,
+        model_context: Any,
+        need_diag: bool,
+        need_probe: bool,
+        require_diags: bool,
+        non_fatal_probe: bool = False,
+        should_skip_probe: Callable[[], bool] | None = None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        bench = self.benches[task.id]
+        need_prog_for_diag = (
+            need_diag
+            and ev.raw_predicted is None
+            and int(np.sum(ev.clipped)) > 0
+        )
+        skip_probe = bool(need_probe and should_skip_probe is not None and should_skip_probe())
+        effective_need_probe = bool(need_probe and not skip_probe)
+        resolved_prog: Path | None = None
+        temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
+        if need_prog_for_diag or effective_need_probe:
+            resolved_prog, temp_dir_obj = self._resolve_entry_program(entry, harness)
+        dsum: dict[str, Any] | None = None
+        psum: dict[str, Any] | None = None
+        try:
+            if need_diag:
+                eval_for_diag: Evaluation = ev
+                rejudge_error: str | None = None
+                if need_prog_for_diag:
+                    if runtime is None:
+                        rejudge_error = "diagnostic_sandbox_unavailable"
+                    elif resolved_prog is None:
+                        rejudge_error = "diagnostic_program_unavailable"
+                    else:
+                        try:
+                            extra = {"model_context": model_context} if model_context is not None else {}
+                            _, fresh_ev = judge_program(
+                                bench,
+                                resolved_prog,
+                                SCORED_STAGE,
+                                runtime,
+                                limits=self.config.limits,
+                                cancel=self.cancel,
+                                **extra,
+                            )
+                            eval_for_diag = fresh_ev
+                        except Cancelled:
+                            raise
+                        except Exception as exc:
+                            rejudge_error = f"diagnostic_rejudge_{type(exc).__name__}"
+                if rejudge_error is not None and require_diags:
+                    dsum = {
+                        "count": len(getattr(task, "diagnostics", ()) or ()),
+                        "passed": False,
+                        "violation_rate": None,
+                        "diagnostic_status": "error",
+                        "error": rejudge_error,
+                    }
+                else:
+                    dsum = evaluate_program_diagnostics(bench, eval_for_diag)
+            if skip_probe:
+                psum = {
+                    "total": len(getattr(task, "probes", ()) or ()),
+                    "evaluated": 0,
+                    "passed_count": 0,
+                    "failed_count": 0,
+                    "skipped_count": 0,
+                    "probe_passed": None,
+                    "probe_pass_rate": None,
+                    "probe_status": "skipped_early_exit",
+                    "failed_probes": [],
+                }
+            elif effective_need_probe:
+                if runtime is None:
+                    psum = None if non_fatal_probe else probe_failure_summary(bench, "probe_sandbox_unavailable")
+                elif resolved_prog is None:
+                    psum = None if non_fatal_probe else probe_failure_summary(bench, "probe_program_unavailable")
+                else:
+                    try:
+                        psum = run_program_counterfactual_probes(
+                            bench,
+                            resolved_prog,
+                            SCORED_STAGE,
+                            runtime,
+                            limits=self.config.limits,
+                            base_evaluation=ev,
+                            sample_size=32,
+                            cancel=self.cancel,
+                            model_context=model_context,
+                        )
+                    except Cancelled:
+                        raise
+                    except SandboxUnavailable:
+                        psum = None if non_fatal_probe else probe_failure_summary(bench, "probe_sandbox_unavailable")
+                    except Exception as exc:
+                        psum = (
+                            None
+                            if non_fatal_probe
+                            else probe_failure_summary(bench, f"probe_error_{type(exc).__name__}")
+                        )
+                    if psum is None and not non_fatal_probe:
+                        psum = probe_failure_summary(bench, "probe_missing_result")
+        finally:
+            if temp_dir_obj is not None:
+                temp_dir_obj.cleanup()
+        return dsum, psum
+
+    def _prefetch_round_v2_metadata(
+        self,
+        run_id: str,
+        generation: int,
+        candidates: Sequence[dict[str, Any]],
+        entries: Sequence[dict[str, Any]],
+        incumbent_harness: Harness | None = None,
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        """Run missing post-round counterfactual probes & clipped diagnostics concurrently across all candidates.
+
+        Deduplicates probe executions by ``(task_id, program_digest)`` across candidates and replicates,
+        caps worker concurrency via ``min(concurrency, judge_governor().capacity)``, and early-exits
+        remaining probe jobs for any candidate already guaranteed to fail (strict failure or probe error).
+        """
+
+        suite_obj = getattr(self, "suite", None)
+        gates_obj = getattr(suite_obj, "gates", None)
+        require_probes = bool(getattr(gates_obj, "require_probes", False)) if gates_obj is not None else False
+        min_probe_rate = getattr(gates_obj, "min_probe_pass_rate", None)
+        strict_mode = require_probes and (min_probe_rate is None)
+        require_diags = (
+            getattr(gates_obj, "max_diagnostic_violation_rate", None) is not None
+            if gates_obj is not None
+            else False
+        )
+        shared_probe_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        tasks_by_id = {t.id: t for t in self.tasks}
+        cand_by_name = {c["name"]: c for c in candidates}
+        pruned_cands = {
+            str(e.get("candidate") or "")
+            for e in entries
+            if e.get("status") == "pruned" and e.get("candidate")
+        }
+
+        # Seed cache from entries that already carry probe summaries (e.g. fast-track or prior cached runs).
+        doomed_candidates: set[str] = set()
+        for entry in entries:
+            tid = str(entry.get("task") or "")
+            psum = entry.get("probes")
+            if isinstance(psum, Mapping):
+                prog_dig = str(entry.get("program_digest") or "")
+                if tid and prog_dig:
+                    shared_probe_cache.setdefault((tid, prog_dig), dict(psum))
+                if (
+                    entry.get("role") == "candidate"
+                    and entry.get("candidate")
+                    and self._probe_triggers_early_exit(psum, strict_mode=strict_mode)
+                ):
+                    doomed_candidates.add(str(entry["candidate"]))
+
+        # Deduplicate probe jobs by (task_id, program_digest); track diagnostic-only jobs separately.
+        probe_jobs: dict[tuple[str, str], dict[str, Any]] = {}
+        diag_only_jobs: list[dict[str, Any]] = []
+        need_runtime = False
+        unique_counter = 0
+
+        for entry in entries:
+            if not usable(entry):
+                continue
+            tid = str(entry.get("task") or "")
+            task = tasks_by_id.get(tid)
+            if task is None:
+                continue
+            role = entry.get("role")
+            cname = str(entry.get("candidate") or "") if role == "candidate" else ""
+            if role == "candidate":
+                if cname not in cand_by_name or cname in pruned_cands:
+                    continue
+                harness = cand_by_name[cname].get("harness")
+            elif role == "incumbent":
+                # Collect incumbent probes only in calibrated mode so incumbent_probe_pass_rate is available.
+                if not (require_probes and min_probe_rate is not None):
+                    continue
+                harness = incumbent_harness
+            else:
+                continue
+
+            has_probes = bool(getattr(task, "probes", None))
+            has_diags = bool(getattr(task, "diagnostics", None))
+            if not has_probes and not has_diags:
+                continue
+            ev = self._evaluation(entry)
+            prog_dig = str(entry.get("program_digest") or "")
+            need_diag = bool(role == "candidate" and has_diags and not isinstance(entry.get("diagnostics"), Mapping))
+            need_probe = bool(
+                has_probes
+                and require_probes
+                and not isinstance(entry.get("probes"), Mapping)
+                and not (prog_dig and (tid, prog_dig) in shared_probe_cache)
+            )
+            if not need_diag and not need_probe:
+                if prog_dig and (tid, prog_dig) in shared_probe_cache and not isinstance(entry.get("probes"), Mapping):
+                    entry["probes"] = dict(shared_probe_cache[(tid, prog_dig)])
+                continue
+            if need_probe or (need_diag and ev.raw_predicted is None and int(np.sum(ev.clipped)) > 0):
+                need_runtime = True
+            if need_probe:
+                if prog_dig:
+                    job_key = (tid, prog_dig)
+                else:
+                    unique_counter += 1
+                    job_key = (tid, f"__anon_{unique_counter}")
+                job = probe_jobs.get(job_key)
+                if job is None:
+                    job = {
+                        "task": task,
+                        "key": (tid, prog_dig) if prog_dig else None,
+                        "primary_entry": entry,
+                        "primary_ev": ev,
+                        "primary_harness": harness,
+                        "primary_need_diag": need_diag,
+                        "entries": [entry],
+                        "owner_candidates": {cname} if cname else set(),
+                        "has_candidate": role == "candidate",
+                        "has_incumbent": role == "incumbent",
+                    }
+                    probe_jobs[job_key] = job
+                else:
+                    job["entries"].append(entry)
+                    if cname:
+                        job["owner_candidates"].add(cname)
+                    if role == "candidate":
+                        job["has_candidate"] = True
+                        if job["primary_harness"] is None and harness is not None:
+                            job["primary_harness"] = harness
+                            job["primary_entry"] = entry
+                            job["primary_ev"] = ev
+                    if role == "incumbent":
+                        job["has_incumbent"] = True
+                    if need_diag:
+                        diag_only_jobs.append({
+                            "task": task,
+                            "entry": entry,
+                            "ev": ev,
+                            "harness": harness,
+                        })
+            elif need_diag:
+                diag_only_jobs.append({
+                    "task": task,
+                    "entry": entry,
+                    "ev": ev,
+                    "harness": harness,
+                })
+
+        if not probe_jobs and not diag_only_jobs:
+            return shared_probe_cache
+
+        runtime: Any = None
+        model_context: Any = None
+        if need_runtime:
+            with contextlib.suppress(SandboxUnavailable, OSError):
+                runtime = discover_runtime()
+            model_context = self._ensure_model_context(run_id, generation=generation)
+
+        state_lock = threading.Lock()
+        all_probe_jobs = list(probe_jobs.values())
+        workers = self._v2_probe_workers(len(all_probe_jobs) + len(diag_only_jobs))
+
+        def _run_probe_job(job: dict[str, Any]) -> None:
+            owners: set[str] = job["owner_candidates"]
+            need_for_inc = bool(job["has_incumbent"])
+            non_fatal = not job["has_candidate"]
+
+            def _should_skip() -> bool:
+                if non_fatal or need_for_inc or not owners:
+                    return False
+                with state_lock:
+                    return owners.issubset(doomed_candidates)
+
+            dsum, psum = self._run_entry_v2_probe_and_diag(
+                job["task"],
+                job["primary_entry"],
+                job["primary_ev"],
+                job["primary_harness"],
+                runtime=runtime,
+                model_context=model_context,
+                need_diag=bool(job["primary_need_diag"]),
+                need_probe=True,
+                require_diags=require_diags,
+                non_fatal_probe=non_fatal,
+                should_skip_probe=_should_skip,
+            )
+            with state_lock:
+                if dsum is not None:
+                    job["primary_entry"]["diagnostics"] = dsum
+                if psum is not None:
+                    if job["key"] is not None and psum.get("probe_status") != "skipped_early_exit":
+                        shared_probe_cache[job["key"]] = dict(psum)
+                    for target_entry in job["entries"]:
+                        target_entry["probes"] = dict(psum)
+                    if job["has_candidate"] and self._probe_triggers_early_exit(psum, strict_mode=strict_mode):
+                        doomed_candidates.update(owners)
+
+        def _run_diag_job(djob: dict[str, Any]) -> None:
+            dsum, _ = self._run_entry_v2_probe_and_diag(
+                djob["task"],
+                djob["entry"],
+                djob["ev"],
+                djob["harness"],
+                runtime=runtime,
+                model_context=model_context,
+                need_diag=True,
+                need_probe=False,
+                require_diags=require_diags,
+            )
+            if dsum is not None:
+                with state_lock:
+                    djob["entry"]["diagnostics"] = dsum
+
+        if workers <= 1:
+            for job in all_probe_jobs:
+                _run_probe_job(job)
+            for djob in diag_only_jobs:
+                _run_diag_job(djob)
+        else:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="v2-probes") as pool:
+                futures = [
+                    *[pool.submit(_run_probe_job, job) for job in all_probe_jobs],
+                    *[pool.submit(_run_diag_job, djob) for djob in diag_only_jobs],
+                ]
+                try:
+                    for fut in as_completed(futures):
+                        fut.result()
+                except Cancelled:
+                    for fut in futures:
+                        fut.cancel()
+                    raise
+
+        return shared_probe_cache
+
     def _task_pair_v2_metadata(
         self,
         task: TaskSpec,
@@ -1450,6 +1851,8 @@ class Evolution:
         *,
         run_id: str,
         generation: int,
+        incumbent_entries: Sequence[Mapping[str, Any]] = (),
+        shared_probe_cache: dict[tuple[str, str], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Collect or evaluate v2 counterfactual probes & pre-clip diagnostics on ``SCORED_STAGE``."""
 
@@ -1460,187 +1863,192 @@ class Evolution:
         require_probes = (
             bool(getattr(gates_obj, "require_probes", False)) if gates_obj is not None else True
         )
+        min_probe_rate = getattr(gates_obj, "min_probe_pass_rate", None)
+        strict_mode = require_probes and (min_probe_rate is None)
         require_diags = (
             getattr(gates_obj, "max_diagnostic_violation_rate", None) is not None
             if gates_obj is not None
             else True
         )
+        inc_probe_rate = self._incumbent_probe_pass_rate(incumbent_entries) if has_probes else None
         if not has_probes and not has_diags:
             return {
                 "probe_passed": None,
                 "probe_pass_rate": None,
                 "probe_status": "not_declared",
+                "incumbent_probe_pass_rate": None,
                 "diagnostic_violation_rate": None,
                 "diagnostic_status": "not_declared",
                 "failed_probes": (),
             }
 
-        bench = self.benches[task.id]
-        runtime: Any = None
-        model_context: Any = None
-        need_runtime = False
-        if has_probes and require_probes and any(not isinstance(e.get("probes"), Mapping) for e in own_entries):
-            need_runtime = True
-        if has_diags and any(
-            not isinstance(e.get("diagnostics"), Mapping)
-            and ev.raw_predicted is None
-            and int(np.sum(ev.clipped)) > 0
-            for e, ev in zip(own_entries, own_evals, strict=True)
-        ):
-            need_runtime = True
-        if need_runtime:
-            with contextlib.suppress(SandboxUnavailable, OSError):
-                runtime = discover_runtime()
-            model_context = self._ensure_model_context(run_id, generation=generation)
+        probe_cache: dict[tuple[str, str], dict[str, Any]] = (
+            shared_probe_cache if shared_probe_cache is not None else {}
+        )
+        for entry in own_entries:
+            psum_existing = entry.get("probes")
+            prog_dig = str(entry.get("program_digest") or "")
+            if isinstance(psum_existing, Mapping) and prog_dig:
+                probe_cache.setdefault((task.id, prog_dig), dict(psum_existing))
 
+        # Identify work items that still need diagnostics and/or probes, deduplicating probes by (task_id, digest).
+        work_jobs: list[dict[str, Any]] = []
+        probe_group_by_dig: dict[str, dict[str, Any]] = {}
+        need_runtime = False
+
+        for entry, ev in zip(own_entries, own_evals, strict=True):
+            need_diag = bool(has_diags and not isinstance(entry.get("diagnostics"), Mapping))
+            prog_dig = str(entry.get("program_digest") or "")
+            if has_probes and not isinstance(entry.get("probes"), Mapping) and prog_dig:
+                cached_p = probe_cache.get((task.id, prog_dig))
+                if cached_p is not None:
+                    entry["probes"] = dict(cached_p)
+            need_probe = bool(
+                has_probes
+                and require_probes
+                and not isinstance(entry.get("probes"), Mapping)
+            )
+            if not need_diag and not need_probe:
+                continue
+            if need_probe or (need_diag and ev.raw_predicted is None and int(np.sum(ev.clipped)) > 0):
+                need_runtime = True
+            if need_probe and prog_dig:
+                existing_grp = probe_group_by_dig.get(prog_dig)
+                if existing_grp is not None:
+                    existing_grp["probe_targets"].append(entry)
+                    if need_diag:
+                        work_jobs.append({
+                            "entry": entry,
+                            "ev": ev,
+                            "need_diag": True,
+                            "need_probe": False,
+                            "prog_dig": "",
+                            "probe_targets": [],
+                        })
+                    continue
+                job = {
+                    "entry": entry,
+                    "ev": ev,
+                    "need_diag": need_diag,
+                    "need_probe": True,
+                    "prog_dig": prog_dig,
+                    "probe_targets": [entry],
+                }
+                probe_group_by_dig[prog_dig] = job
+                work_jobs.append(job)
+            else:
+                work_jobs.append({
+                    "entry": entry,
+                    "ev": ev,
+                    "need_diag": need_diag,
+                    "need_probe": need_probe,
+                    "prog_dig": prog_dig,
+                    "probe_targets": [entry] if need_probe else [],
+                })
+
+        if work_jobs:
+            runtime: Any = None
+            model_context: Any = None
+            if need_runtime:
+                with contextlib.suppress(SandboxUnavailable, OSError):
+                    runtime = discover_runtime()
+                model_context = self._ensure_model_context(run_id, generation=generation)
+
+            early_stop = threading.Event()
+            if any(
+                self._probe_triggers_early_exit(e.get("probes"), strict_mode=strict_mode)
+                for e in own_entries
+            ):
+                early_stop.set()
+            job_lock = threading.Lock()
+
+            def _exec_job(job: dict[str, Any]) -> None:
+                dsum, psum = self._run_entry_v2_probe_and_diag(
+                    task,
+                    job["entry"],
+                    job["ev"],
+                    candidate_harness,
+                    runtime=runtime,
+                    model_context=model_context,
+                    need_diag=bool(job["need_diag"]),
+                    need_probe=bool(job["need_probe"]),
+                    require_diags=require_diags,
+                    should_skip_probe=early_stop.is_set,
+                )
+                with job_lock:
+                    if dsum is not None:
+                        job["entry"]["diagnostics"] = dsum
+                    if psum is not None:
+                        if job["prog_dig"] and psum.get("probe_status") != "skipped_early_exit":
+                            probe_cache[(task.id, job["prog_dig"])] = dict(psum)
+                        for tgt in job["probe_targets"]:
+                            tgt["probes"] = dict(psum)
+                        if self._probe_triggers_early_exit(psum, strict_mode=strict_mode):
+                            early_stop.set()
+
+            workers = self._v2_probe_workers(len(work_jobs))
+            if workers <= 1:
+                for job in work_jobs:
+                    _exec_job(job)
+            else:
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="v2-task-probes") as pool:
+                    futures = [pool.submit(_exec_job, job) for job in work_jobs]
+                    try:
+                        for fut in as_completed(futures):
+                            fut.result()
+                            if early_stop.is_set():
+                                for pending_fut in futures:
+                                    pending_fut.cancel()
+                    except Cancelled:
+                        for pending_fut in futures:
+                            pending_fut.cancel()
+                        raise
+
+        bench = self.benches[task.id]
         diag_rates: list[float] = []
         diag_errors: list[str] = []
         probe_evals: list[dict[str, Any]] = []
         skipped_inactive_count = 0
-        prog_probe_cache: dict[str, dict[str, Any] | None] = {}
+        skipped_early_exit_count = 0
 
-        for entry, ev in zip(own_entries, own_evals, strict=True):
-            need_prog_for_diag = (
-                has_diags
-                and not isinstance(entry.get("diagnostics"), Mapping)
-                and ev.raw_predicted is None
-                and int(np.sum(ev.clipped)) > 0
-            )
-            prog_dig = str(entry.get("program_digest") or "")
-            need_prog_for_probe = (
-                has_probes
-                and require_probes
-                and not isinstance(entry.get("probes"), Mapping)
-                and not (prog_dig and prog_dig in prog_probe_cache)
-            )
-            temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
-            resolved_prog: Path | None = None
-            if need_prog_for_diag or need_prog_for_probe:
-                if (
-                    entry.get("scored_start")
-                    and candidate_harness is not None
-                    and (candidate_harness.root / "template" / "predictor.py").is_file()
-                ):
-                    resolved_prog = candidate_harness.root / "template"
-                elif entry.get("predictions"):
-                    traj_dir = Path(str(entry["predictions"])).parent
-                    scored_meta = self._episode_scored_meta(entry.get("episode"))
-                    if scored_meta is not None and (traj_dir / "workspace.tar.gz").is_file():
-                        temp_dir_obj = tempfile.TemporaryDirectory(prefix="v2-probe-", dir=scratch_root())
-                        try:
-                            resolved_prog = extract_submission(
-                                traj_dir, scored_meta, Path(temp_dir_obj.name) / "program"
-                            )
-                        except Exception:
-                            resolved_prog = None
-            try:
-                if has_diags:
-                    dsum = entry.get("diagnostics") if isinstance(entry.get("diagnostics"), Mapping) else None
-                    if dsum is None:
-                        eval_for_diag: Evaluation | None = ev
-                        rejudge_error: str | None = None
-                        if need_prog_for_diag:
-                            if runtime is None:
-                                rejudge_error = "diagnostic_sandbox_unavailable"
-                            elif resolved_prog is None:
-                                rejudge_error = "diagnostic_program_unavailable"
-                            else:
-                                try:
-                                    extra = {"model_context": model_context} if model_context is not None else {}
-                                    _, fresh_ev = judge_program(
-                                        bench,
-                                        resolved_prog,
-                                        SCORED_STAGE,
-                                        runtime,
-                                        limits=self.config.limits,
-                                        cancel=self.cancel,
-                                        **extra,
-                                    )
-                                    eval_for_diag = fresh_ev
-                                except Cancelled:
-                                    raise
-                                except Exception as exc:
-                                    rejudge_error = f"diagnostic_rejudge_{type(exc).__name__}"
-                        if rejudge_error is not None and require_diags:
-                            dsum = {
-                                "count": len(getattr(task, "diagnostics", ()) or ()),
-                                "passed": False,
-                                "violation_rate": None,
-                                "diagnostic_status": "error",
-                                "error": rejudge_error,
-                            }
-                        else:
-                            dsum = evaluate_program_diagnostics(bench, eval_for_diag)
-                        if dsum is not None:
-                            entry["diagnostics"] = dsum
-                    if isinstance(dsum, Mapping):
-                        if dsum.get("diagnostic_status") in ("error", "missing") or dsum.get("error"):
-                            diag_errors.append(str(dsum.get("error") or dsum.get("diagnostic_status") or "error"))
-                        else:
-                            vr = dsum.get("violation_rate")
-                            if isinstance(vr, (int, float)) and not isinstance(vr, bool) and math.isfinite(float(vr)):
-                                diag_rates.append(float(vr))
-                            else:
-                                diag_errors.append("diagnostic_missing_rate")
+        for entry in own_entries:
+            if has_diags:
+                dsum = entry.get("diagnostics") if isinstance(entry.get("diagnostics"), Mapping) else None
+                if isinstance(dsum, Mapping):
+                    if dsum.get("diagnostic_status") in ("error", "missing") or dsum.get("error"):
+                        diag_errors.append(str(dsum.get("error") or dsum.get("diagnostic_status") or "error"))
                     else:
-                        diag_errors.append("diagnostic_missing")
+                        vr = dsum.get("violation_rate")
+                        if isinstance(vr, (int, float)) and not isinstance(vr, bool) and math.isfinite(float(vr)):
+                            diag_rates.append(float(vr))
+                        else:
+                            diag_errors.append("diagnostic_missing_rate")
+                else:
+                    diag_errors.append("diagnostic_missing")
 
-                if has_probes:
-                    psum = entry.get("probes") if isinstance(entry.get("probes"), Mapping) else None
-                    if psum is None and require_probes:
-                        if prog_dig and prog_dig in prog_probe_cache:
-                            psum = prog_probe_cache[prog_dig]
-                        elif runtime is None:
-                            psum = probe_failure_summary(bench, "probe_sandbox_unavailable")
-                        elif resolved_prog is None:
-                            psum = probe_failure_summary(bench, "probe_program_unavailable")
-                        else:
-                            try:
-                                psum = run_program_counterfactual_probes(
-                                    bench,
-                                    resolved_prog,
-                                    SCORED_STAGE,
-                                    runtime,
-                                    limits=self.config.limits,
-                                    base_evaluation=ev,
-                                    sample_size=32,
-                                    cancel=self.cancel,
-                                    model_context=model_context,
-                                )
-                            except Cancelled:
-                                raise
-                            except SandboxUnavailable:
-                                psum = probe_failure_summary(bench, "probe_sandbox_unavailable")
-                            except Exception as exc:
-                                psum = probe_failure_summary(bench, f"probe_error_{type(exc).__name__}")
-                            if psum is None:
-                                psum = probe_failure_summary(bench, "probe_missing_result")
-                        if prog_dig and psum is not None:
-                            prog_probe_cache[prog_dig] = psum
-                        if psum is not None:
-                            entry["probes"] = psum
-                    if isinstance(psum, Mapping):
-                        if psum.get("probe_passed") is not None:
-                            probe_evals.append(dict(psum))
-                        else:
-                            is_skipped_inactive = (
-                                psum.get("probe_status") == "skipped_inactive"
-                                or (
-                                    int(psum.get("total") or 0) > 0
-                                    and int(psum.get("evaluated") or 0) == 0
-                                    and int(psum.get("skipped_count") or 0) > 0
-                                    and not psum.get("failed_probes")
-                                )
+            if has_probes:
+                psum = entry.get("probes") if isinstance(entry.get("probes"), Mapping) else None
+                if isinstance(psum, Mapping):
+                    if psum.get("probe_status") == "skipped_early_exit":
+                        skipped_early_exit_count += 1
+                    elif psum.get("probe_passed") is not None:
+                        probe_evals.append(dict(psum))
+                    else:
+                        is_skipped_inactive = (
+                            psum.get("probe_status") == "skipped_inactive"
+                            or (
+                                int(psum.get("total") or 0) > 0
+                                and int(psum.get("evaluated") or 0) == 0
+                                and int(psum.get("skipped_count") or 0) > 0
+                                and not psum.get("failed_probes")
                             )
-                            if is_skipped_inactive:
-                                skipped_inactive_count += 1
-                            elif require_probes:
-                                probe_evals.append(probe_failure_summary(bench, "probe_missing_result"))
-                    elif require_probes:
-                        probe_evals.append(probe_failure_summary(bench, "probe_missing_result"))
-            finally:
-                if temp_dir_obj is not None:
-                    temp_dir_obj.cleanup()
+                        )
+                        if is_skipped_inactive:
+                            skipped_inactive_count += 1
+                        elif require_probes:
+                            probe_evals.append(probe_failure_summary(bench, "probe_missing_result"))
+                elif require_probes:
+                    probe_evals.append(probe_failure_summary(bench, "probe_missing_result"))
 
         if not has_diags:
             diag_rate: float | None = None
@@ -1660,16 +2068,28 @@ class Evolution:
                 "probe_passed": None,
                 "probe_pass_rate": None,
                 "probe_status": "not_declared",
+                "incumbent_probe_pass_rate": None,
                 "diagnostic_violation_rate": diag_rate,
                 "diagnostic_status": diag_status,
                 "failed_probes": (),
             }
         if not probe_evals:
+            if skipped_early_exit_count > 0 and skipped_early_exit_count + skipped_inactive_count == len(own_entries):
+                return {
+                    "probe_passed": None,
+                    "probe_pass_rate": None,
+                    "probe_status": "skipped_early_exit",
+                    "incumbent_probe_pass_rate": inc_probe_rate,
+                    "diagnostic_violation_rate": diag_rate,
+                    "diagnostic_status": diag_status,
+                    "failed_probes": (),
+                }
             if skipped_inactive_count > 0 and skipped_inactive_count == len(own_entries):
                 return {
                     "probe_passed": None,
                     "probe_pass_rate": None,
                     "probe_status": "skipped_inactive",
+                    "incumbent_probe_pass_rate": inc_probe_rate,
                     "diagnostic_violation_rate": diag_rate,
                     "diagnostic_status": diag_status,
                     "failed_probes": (),
@@ -1679,6 +2099,7 @@ class Evolution:
                     "probe_passed": False,
                     "probe_pass_rate": 0.0,
                     "probe_status": "missing",
+                    "incumbent_probe_pass_rate": inc_probe_rate,
                     "diagnostic_violation_rate": diag_rate,
                     "diagnostic_status": diag_status,
                     "failed_probes": ("probe_missing",),
@@ -1687,6 +2108,7 @@ class Evolution:
                 "probe_passed": None,
                 "probe_pass_rate": None,
                 "probe_status": "missing",
+                "incumbent_probe_pass_rate": inc_probe_rate,
                 "diagnostic_violation_rate": diag_rate,
                 "diagnostic_status": diag_status,
                 "failed_probes": (),
@@ -1715,6 +2137,7 @@ class Evolution:
             "probe_passed": probe_passed,
             "probe_pass_rate": probe_pass_rate,
             "probe_status": probe_status,
+            "incumbent_probe_pass_rate": inc_probe_rate,
             "diagnostic_violation_rate": diag_rate,
             "diagnostic_status": diag_status,
             "failed_probes": failed_probes,
@@ -1733,6 +2156,7 @@ class Evolution:
         for entry in entries:
             if entry["role"] == "incumbent" and usable(entry):
                 pool.setdefault(entry["task"], []).append(entry)
+        shared_probe_cache = self._prefetch_round_v2_metadata(run_id, generation, candidates, entries)
         confidence = adjusted_confidence(self.suite.gates.confidence, len(candidates))
         for candidate in candidates:
             pairs = []
@@ -1749,7 +2173,8 @@ class Evolution:
                     break
                 own_evals = tuple(self._evaluation(entry) for entry in own)
                 v2_meta = self._task_pair_v2_metadata(
-                    task, own, own_evals, candidate.get("harness"), run_id=run_id, generation=generation
+                    task, own, own_evals, candidate.get("harness"), run_id=run_id, generation=generation,
+                    incumbent_entries=theirs, shared_probe_cache=shared_probe_cache,
                 )
                 pairs.append(TaskPair(
                     task.id,
@@ -1762,6 +2187,7 @@ class Evolution:
                     failed_probes=v2_meta["failed_probes"],
                     probe_status=v2_meta["probe_status"],
                     diagnostic_status=v2_meta["diagnostic_status"],
+                    incumbent_probe_pass_rate=v2_meta.get("incumbent_probe_pass_rate"),
                 ))
             if missing or not pairs:
                 continue
@@ -2006,6 +2432,9 @@ class Evolution:
         confidence = adjusted_confidence(self.suite.gates.confidence, len(candidates))
         required_replicates = 1 if fast_tracked else self.config.repeats
         max_under_replicated = max(1, len(self.tasks) // 4) if required_replicates >= 2 else 0
+        shared_probe_cache = self._prefetch_round_v2_metadata(
+            run_id, generation, candidates, entries, incumbent_harness=incumbent
+        )
         passing = []
         compared_records: list[dict[str, Any]] = []
         for candidate in candidates:
@@ -2025,7 +2454,8 @@ class Evolution:
                     under_replicated.append(task.id)
                 own_evals = tuple(self._evaluation(entry) for entry in own)
                 v2_meta = self._task_pair_v2_metadata(
-                    task, own, own_evals, candidate.get("harness"), run_id=run_id, generation=generation
+                    task, own, own_evals, candidate.get("harness"), run_id=run_id, generation=generation,
+                    incumbent_entries=theirs, shared_probe_cache=shared_probe_cache,
                 )
                 pairs.append(TaskPair(
                     task.id,
@@ -2038,6 +2468,7 @@ class Evolution:
                     failed_probes=v2_meta["failed_probes"],
                     probe_status=v2_meta["probe_status"],
                     diagnostic_status=v2_meta["diagnostic_status"],
+                    incumbent_probe_pass_rate=v2_meta.get("incumbent_probe_pass_rate"),
                 ))
             too_few_replicates = not pruned and len(under_replicated) > max_under_replicated
             blocking_missing = [*missing, *(under_replicated if too_few_replicates else [])]
@@ -4196,6 +4627,8 @@ class Evolution:
         work_items = [(harness, role, name, task) for task in chosen_tasks for harness, role, name in jobs]
         model_context = self._ensure_model_context(run_id, generation=generation)
         expected_protocol = self._judge_protocol()
+        ft_probe_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        ft_probe_lock = threading.Lock()
 
         def run_one(item: tuple[Harness, str, str | None, TaskSpec]) -> dict[str, Any]:
             harness, role, name, task = item
@@ -4225,30 +4658,52 @@ class Evolution:
                     )
                     gates_obj = getattr(getattr(self, "suite", None), "gates", None)
                     req_probes = bool(getattr(gates_obj, "require_probes", False))
+                    min_probe_rate = getattr(gates_obj, "min_probe_pass_rate", None)
                     req_diags = getattr(gates_obj, "max_diagnostic_violation_rate", None) is not None
+                    want_role_probes = (
+                        role == "candidate"
+                        or (role == "incumbent" and min_probe_rate is not None)
+                    )
                     if report.get("status") == "ok":
                         diag_sum = evaluate_program_diagnostics(bench, evaluation)
-                        if role == "candidate" and req_probes and getattr(bench.task, "probes", None):
-                            try:
-                                probe_sum = run_program_counterfactual_probes(
-                                    bench,
-                                    program_dir,
-                                    SCORED_STAGE,
-                                    runtime,
-                                    limits=self.config.limits,
-                                    base_evaluation=evaluation,
-                                    sample_size=32,
-                                    cancel=self.cancel,
-                                    model_context=model_context,
-                                )
-                            except Cancelled:
-                                raise
-                            except SandboxUnavailable:
-                                probe_sum = probe_failure_summary(bench, "probe_sandbox_unavailable")
-                            except Exception as exc:
-                                probe_sum = probe_failure_summary(bench, f"probe_error_{type(exc).__name__}")
-                            if probe_sum is None:
-                                probe_sum = probe_failure_summary(bench, "probe_missing_result")
+                        if want_role_probes and req_probes and getattr(bench.task, "probes", None):
+                            cache_key = (task.id, prog_digest)
+                            with ft_probe_lock:
+                                cached_ft_probe = ft_probe_cache.get(cache_key)
+                            if cached_ft_probe is not None:
+                                probe_sum = dict(cached_ft_probe)
+                            else:
+                                try:
+                                    probe_sum = run_program_counterfactual_probes(
+                                        bench,
+                                        program_dir,
+                                        SCORED_STAGE,
+                                        runtime,
+                                        limits=self.config.limits,
+                                        base_evaluation=evaluation,
+                                        sample_size=32,
+                                        cancel=self.cancel,
+                                        model_context=model_context,
+                                    )
+                                except Cancelled:
+                                    raise
+                                except SandboxUnavailable:
+                                    probe_sum = (
+                                        None
+                                        if role == "incumbent"
+                                        else probe_failure_summary(bench, "probe_sandbox_unavailable")
+                                    )
+                                except Exception as exc:
+                                    probe_sum = (
+                                        None
+                                        if role == "incumbent"
+                                        else probe_failure_summary(bench, f"probe_error_{type(exc).__name__}")
+                                    )
+                                if probe_sum is None and role == "candidate":
+                                    probe_sum = probe_failure_summary(bench, "probe_missing_result")
+                                if probe_sum is not None:
+                                    with ft_probe_lock:
+                                        ft_probe_cache[cache_key] = dict(probe_sum)
                     elif role == "candidate":
                         if req_probes and getattr(bench.task, "probes", None):
                             probe_sum = probe_failure_summary(bench, f"probe_score_{report.get('status')}")
@@ -4414,7 +4869,7 @@ class Evolution:
                 model=self.config.model, reasoning_effort=active_effort, label=label, limits=self.config.limits,
                 timeouts=self.config.timeouts, expert_until=snapshot.until, local_selection=self.config.local_selection,
                 model_tools_enabled=self._model_tools_enabled(),
-                model_pretrained_enabled=bool(getattr(self.config, "model_pretrained_enabled", True)),
+                model_pretrained_enabled=bool(getattr(self.config, "model_pretrained_enabled", False)),
                 model_training_enabled=bool(getattr(self.config, "model_training_enabled", True)),
                 enabled_models=tuple(getattr(self.config, "enabled_models", ())),
                 model_device=str(getattr(self.config, "model_device", "auto")),

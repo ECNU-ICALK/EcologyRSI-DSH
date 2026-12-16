@@ -42,6 +42,9 @@ def effective_relay_candidates(
 MIN_STAGE_MINUTES = 15.0  # evolver minutes each relay stage needs at least; fewer stages run otherwise
 TAIL_TOLERANCE = 0.0005  # single-task dip below this noise floor does not incur tail penalty (matches PARETO_TIE)
 RELAY_SPLIT_MIN_DELTA = 0.002  # minimum mean_delta for a 50%-split (e.g. 2/4) relay batch to count as beating incumbent
+RELAY_SPLIT_STRONG_MEAN = 0.015  # strong mean_delta (3x suite min_delta) exempting mild single-task noise on 50% splits
+RELAY_SPLIT_STRONG_HL = 0.010  # strong Hodges-Lehmann median confirming broad lift on 50% splits
+RELAY_SPLIT_SOFT_ROBUST_FLOOR = -0.020  # max robust_delta dip tolerated under strong 50%-split signal
 RELAY_TAIL_CRASH_MIN_DELTA = 0.005  # minimum mean_delta when a single-task crash drives robust_delta <= 0 on >= 4 tasks
 RELAY_STEPPING_STONE_MAX_LOSS = 0.06  # max tolerable single-task dip for an intermediate-stage stepping-stone leader
 SEVERE_SLOW_RUNTIME_SECONDS = 75.0  # local runtime above which a runner-up risks hidden judge timeout
@@ -184,13 +187,17 @@ def _relay_beats_incumbent(
     hl_delta: float | None,
     robust_delta: float | None,
     total_tasks: int = 0,
+    min_delta: float | None = None,
 ) -> bool:
     """Whether a relay screening candidate shows credible net improvement over incumbent.
 
     Blocks four observed failure modes from hijacking relay leadership and wasting final-gate episodes:
     1) Sparse partial coverage (e.g. 1/4 or 2/4 paired tasks due to failed/missing episodes) claiming a win.
     2) A single-task outlier pulling ``mean_delta > 0`` while the Hodges-Lehmann median ``hl_delta <= 0``.
-    3) Exact 50%-split noise on >= 4 tasks (e.g. 2/4 wins with ``+0.001`` mean and negative ``robust_delta``).
+    3) Exact 50%-split noise on >= 4 tasks (e.g. 2/4 wins with ``+0.001`` mean and negative ``robust_delta``),
+       while allowing genuinely strong positive 50%-split candidates (``mean_delta >= 0.015`` and
+       ``hl_delta >= 0.010``) that suffer only a mild single-task noise dip (``robust_delta >= -0.020`` and
+       ``min_delta >= -0.06``) instead of discarding them to ``relay_no_viable_candidate``.
     4) Sub-threshold tail-crashing candidates on >= 4 tasks (e.g. 3/4 with ``mean_delta < 0.005`` AND a single-task
        regression deep enough to drive ``robust_delta <= 0`` — such as ``g1r1b``'s ``+0.0046`` mean / ``-0.0411`` dip).
     """
@@ -205,7 +212,15 @@ def _relay_beats_incumbent(
             if mean_delta < RELAY_SPLIT_MIN_DELTA:
                 return False
             if robust_delta is not None and robust_delta <= 0.0:
-                return False
+                strong_split = (
+                    mean_delta >= RELAY_SPLIT_STRONG_MEAN
+                    and hl_delta is not None
+                    and hl_delta >= RELAY_SPLIT_STRONG_HL
+                    and robust_delta >= RELAY_SPLIT_SOFT_ROBUST_FLOOR
+                    and (min_delta is None or min_delta >= -RELAY_STEPPING_STONE_MAX_LOSS)
+                )
+                if not strong_split:
+                    return False
         elif mean_delta < RELAY_TAIL_CRASH_MIN_DELTA and robust_delta is not None and robust_delta <= 0.0:
             return False
     return True
@@ -297,6 +312,7 @@ def rank_stage_candidates(
             hl_delta=hl_delta,
             robust_delta=robust_delta,
             total_tasks=len(task_ids),
+            min_delta=min_delta,
         )
         ranked.append({
             "name": name,
@@ -682,13 +698,20 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             st_better = sum(1 for d in stage_per_task if d > 0.0)
             st_mean = sum(stage_per_task) / st_paired if st_paired else None
             st_hl = _hodges_lehmann(stage_per_task)
+            st_min = min(stage_per_task) if stage_per_task else None
+            st_raw_robust = (
+                (st_hl - max(0.0, -st_min - TAIL_TOLERANCE))
+                if (st_hl is not None and st_min is not None)
+                else row_signal
+            )
             st_beats = _relay_beats_incumbent(
                 paired=st_paired,
                 better=st_better,
                 mean_delta=st_mean,
                 hl_delta=st_hl,
-                robust_delta=row_signal,
+                robust_delta=st_raw_robust,
                 total_tasks=stage_total_tasks.get((key, stage_num), 0),
+                min_delta=st_min,
             )
         else:
             fbs = stage_fallback_signals.get((key, stage_num))
@@ -803,6 +826,12 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
                 robust_norm_delta = norm_mean_delta
             win_rate = better / paired
             hl_merged = _hodges_lehmann(per_task)
+            min_merged = min(per_task) if per_task else None
+            raw_robust_merged = (
+                (hl_merged - max(0.0, -min_merged - TAIL_TOLERANCE))
+                if (hl_merged is not None and min_merged is not None)
+                else robust_norm_delta
+            )
             seen_stages = bucket["stages_seen"]
             if seen_stages and all(s in stage_task_sets for s in seen_stages):
                 union_tasks: set[str] = set()
@@ -824,8 +853,9 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
                 better=better,
                 mean_delta=mean_delta,
                 hl_delta=hl_merged,
-                robust_delta=robust_norm_delta,
+                robust_delta=raw_robust_merged,
                 total_tasks=expected_total,
+                min_delta=min_merged,
             )
             total_tasks = max(paired, expected_total, int(fb.get("total_tasks") or paired))
         else:
@@ -849,10 +879,17 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
         else:
             calibrated_delta = robust_norm_delta
         is_h2h_champ = bool(beats and key == h2h_champion_key and mean_delta is not None and mean_delta > 0.0)
+        unverified_earlier = final_stage > 1 and final_stage not in bucket["stages_seen"]
+        # Prevent unverified earlier-stage candidates with sub-threshold or negative anchor-calibrated gains
+        # from outranking a Stage-2-verified carried leader that was actually cross-checked across both batches.
+        verified_tier = (not unverified_earlier) or (
+            calibrated_delta is not None and float(calibrated_delta) >= RELAY_TAIL_CRASH_MIN_DELTA
+        )
         score_key = (
             beats,
             paired > 0,
             is_h2h_champ,
+            verified_tier,
             calibrated_delta if calibrated_delta is not None else -math.inf,
             robust_norm_delta if robust_norm_delta is not None else -math.inf,
             norm_mean_delta if norm_mean_delta is not None else -math.inf,
@@ -891,20 +928,12 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             continue
         if not (ro["beats_incumbent"] and ro["mean_delta"] is not None and ro["mean_delta"] > 0.0):
             continue
-        # Reject an unverified earlier-stage runner-up when cross-stage anchor calibration turns <= 0
-        # AND its own stage screening was already tail-negative (robust_norm_delta <= 0) or sub-threshold.
+        # Reject an unverified earlier-stage candidate when cross-stage anchor calibration turns <= 0:
+        # escaping Stage-2 cross-checking must never let an unverified Stage-1 runner-up with non-positive
+        # calibrated gain steal final-gate slots over a candidate actually verified across stages.
         unverified_earlier = final_stage > 1 and final_stage not in (ro.get("stages_tested") or ())
         cal = ro.get("calibrated_delta")
-        rob = ro.get("robust_norm_delta")
-        if (
-            unverified_earlier
-            and cal is not None
-            and float(cal) <= 0.0
-            and (
-                (rob is not None and float(rob) <= 0.0)
-                or float(ro["mean_delta"]) < RELAY_TAIL_CRASH_MIN_DELTA
-            )
-        ):
+        if unverified_earlier and cal is not None and float(cal) <= 0.0:
             continue
         viable.append(item)
     if limit <= 1 or len(viable) <= 1:
@@ -969,8 +998,14 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
                 continue
             # Skip a negative-robust or negative-calibrated runner-up once a genuinely positive-robust and
             # positive-calibrated finalist is chosen (prevents noisy or unverified earlier-stage runners-up whose
-            # anchor-calibrated delta turned <= 0 from wasting final-gate episodes & Bonferroni power)
-            if chosen_has_positive_robust and ro.get("paired", 0) > 0 and not is_positive_robust:
+            # anchor-calibrated delta turned <= 0 from wasting final-gate episodes & Bonferroni power), while
+            # never letting an unverified earlier-stage candidate evict a final-stage-verified candidate.
+            if (
+                chosen_has_positive_robust
+                and ro.get("paired", 0) > 0
+                and not is_positive_robust
+                and not (is_final_stage_winner and not chosen_has_final_stage_winner)
+            ):
                 continue
             # Once a final-stage verified winner is already chosen, tighten the gate for unverified earlier-stage
             # runners-up: drop any with sub-threshold calibrated gain (< RELAY_TAIL_CRASH_MIN_DELTA) or whose direct

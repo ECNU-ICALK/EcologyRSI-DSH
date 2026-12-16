@@ -45,6 +45,8 @@ class SuiteGates:
     max_horizon_loss: tuple[tuple[int, float], ...] = ()  # predeclared skill loss tolerances, in task steps
     require_probes: bool = False  # reject candidates failing declared task counterfactual probes
     max_diagnostic_violation_rate: float | None = None  # optional cap on pre-clip diagnostic violation rate
+    min_probe_pass_rate: float | None = None  # calibrated pass-rate threshold (None => strict legacy failed == 0)
+    probe_regression_tol: float = 0.02  # allowed probe pass-rate slack relative to incumbent when calibrated
 
 
 def gates_body(gates: SuiteGates) -> dict[str, Any]:
@@ -59,6 +61,10 @@ def gates_body(gates: SuiteGates) -> dict[str, Any]:
         del body["require_probes"]
     if body["max_diagnostic_violation_rate"] is None:
         del body["max_diagnostic_violation_rate"]
+    if body["min_probe_pass_rate"] is None:
+        del body["min_probe_pass_rate"]
+    if body["probe_regression_tol"] == 0.02:
+        del body["probe_regression_tol"]
     return body
 
 
@@ -99,6 +105,10 @@ def load_suite_spec(path: str | Path) -> SuiteSpec:
     max_diag_rate: float | None = None
     if "max_diagnostic_violation_rate" in table:
         max_diag_rate = table.float("max_diagnostic_violation_rate", lo=0.0, hi=1.0)
+    min_probe_rate: float | None = None
+    if "min_probe_pass_rate" in table:
+        min_probe_rate = table.float("min_probe_pass_rate", lo=0.0, hi=1.0)
+    probe_reg_tol = table.float("probe_regression_tol", default.probe_regression_tol, lo=0.0, hi=1.0)
     gates = SuiteGates(
         min_delta=table.float("min_delta", default.min_delta, lo=0.0),
         confidence=table.float("confidence", default.confidence, lo=0.5, hi=0.999),
@@ -108,6 +118,8 @@ def load_suite_spec(path: str | Path) -> SuiteSpec:
         max_horizon_loss=tuple(sorted(losses)),
         require_probes=table.bool("require_probes", default.require_probes),
         max_diagnostic_violation_rate=max_diag_rate,
+        min_probe_pass_rate=min_probe_rate,
+        probe_regression_tol=probe_reg_tol,
     )
     table.done()
     spec = SuiteSpec(

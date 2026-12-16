@@ -33,7 +33,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -44,15 +44,20 @@ from ..evaluation.harness import Bench, Evaluation
 from ..kernel import clock
 from ..kernel.canonical import digest as canonical_digest
 from ..kernel.fs import CopyError, copy_regular_tree, hash_regular_tree
+from .agent import Cancelled
 from .classical import classical_reference_tool
 from .judge import (
     JUDGE_PROTOCOL,
     PRE_LOCAL_STAGE,
     Limits,
+    ProbeScenario,
     calibration_pre_stage,
     judge_program,
     judge_protocol_for,
     judge_steady,
+    predictor_spec,
+    run_predictor_scenarios,
+    stage_stream,
 )
 from .mcp import Tool, ToolError
 from .sandbox import Runtime, SandboxUnavailable, confine_program, scratch_root, thread_limits
@@ -91,6 +96,245 @@ WALK_FORWARD_WINDOW_LOSS_CAP = 0.025
 SMALL_WINDOW_ORIGINS_REF = 35  # sub-windows below this origin count have elevated sampling SE
 WALK_FORWARD_SMALL_WINDOW_LOSS_CAP = 0.045  # cap for 1/sqrt(n) small-window loss scaling
 SCORE_TOLERANCE = 1e-12
+LOCAL_PROBE_SAMPLE_SIZE = 8
+LOCAL_PROBE_MAX_SECONDS = 60.0
+LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS = 15.0
+LOCAL_PROBE_WARN_THRESHOLD = 0.70
+_PROBE_SIGN_EPS = 1e-9
+
+
+def _observed_sign_from_probe(entry: Mapping[str, Any]) -> int | None:
+    raw = entry.get("median_delta")
+    if not (isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw))):
+        raw = entry.get("mean_delta")
+    if not (isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw))):
+        return None
+    val = float(raw)
+    if abs(val) <= _PROBE_SIGN_EPS:
+        return 0
+    return 1 if val > 0.0 else -1
+
+
+def summarize_local_probes(
+    raw_report: Mapping[str, Any] | None,
+    *,
+    sample_size: int = LOCAL_PROBE_SAMPLE_SIZE,
+) -> dict[str, Any] | None:
+    """Distill a local counterfactual probe report into a compact inner-loop diagnostic summary."""
+
+    if not isinstance(raw_report, Mapping):
+        return None
+    summary = raw_report.get("summary")
+    if not isinstance(summary, Mapping):
+        return None
+    total = int(summary.get("total") or 0)
+    if total <= 0:
+        return None
+    passed = int(summary.get("passed") or 0)
+    failed = int(summary.get("failed") or 0)
+    skipped = int(summary.get("skipped") or 0)
+    evaluated = passed + failed
+    failed_items: list[dict[str, Any]] = []
+    for item in raw_report.get("probes") or ():
+        if not isinstance(item, Mapping) or item.get("status") != "failed":
+            continue
+        col = str(item.get("column") or "")
+        target = str(item.get("target") or "")
+        med = item.get("median_delta")
+        comp = item.get("compliance_rate")
+        failed_items.append({
+            "name": str(item.get("name") or f"{col}->{target}"),
+            "relation": f"{col} -> {target}",
+            "control": col,
+            "target": target,
+            "expected_sign": int(item.get("expected_sign", 0)),
+            "observed_sign": _observed_sign_from_probe(item),
+            "median_delta": (
+                round(float(med), 5)
+                if isinstance(med, (int, float)) and not isinstance(med, bool) and math.isfinite(float(med))
+                else None
+            ),
+            "compliance_rate": (
+                round(float(comp), 4)
+                if isinstance(comp, (int, float)) and not isinstance(comp, bool) and math.isfinite(float(comp))
+                else None
+            ),
+        })
+    return {
+        "passed": passed,
+        "failed": failed,
+        "skipped": skipped,
+        "evaluated": evaluated,
+        "total": total,
+        "pass_rate": None if evaluated == 0 else round(float(passed) / float(evaluated), 4),
+        "all_passed": None if evaluated == 0 else (failed == 0),
+        "status": "skipped_inactive" if evaluated == 0 else ("passed" if failed == 0 else "failed"),
+        "sample_size": int(sample_size),
+        "failed_probes": failed_items[:12],
+    }
+
+
+def run_local_counterfactual_probes(
+    bench: Bench,
+    program_dir: Path,
+    runtime: Runtime,
+    *,
+    base_evaluation: Evaluation | None = None,
+    limits: Limits | None = None,
+    sample_size: int = LOCAL_PROBE_SAMPLE_SIZE,
+    cancel: threading.Event | None = None,
+    model_context: Any | None = None,
+) -> dict[str, Any] | None:
+    """Run lightweight counterfactual probes on ``LOCAL_STAGE`` for inner-loop ``evaluate_local`` feedback."""
+
+    if not getattr(bench.task, "probes", None):
+        return None
+    if not (program_dir / "predictor.py").is_file():
+        return None
+    eff_limits = limits or Limits()
+    base_stream, _ = stage_stream(bench, LOCAL_STAGE)
+    spec = predictor_spec(bench)
+    max_h = bench.task.max_horizon
+    targets = bench.task.target_names
+    horizons = bench.task.horizons
+    run_failures: list[str] = []
+
+    base_predicted_by_pos: dict[int, np.ndarray] | None = None
+    if (
+        base_evaluation is not None
+        and base_evaluation.stage.name == LOCAL_STAGE
+        and base_evaluation.stage.size > 0
+    ):
+        bpos = np.searchsorted(base_stream.time, base_evaluation.stage.time)
+        if (
+            bpos.size == base_evaluation.stage.size
+            and int(bpos.max()) < base_stream.time.size
+            and np.array_equal(base_stream.time[bpos], base_evaluation.stage.time)
+        ):
+            src_arr = (
+                base_evaluation.raw_predicted
+                if base_evaluation.raw_predicted is not None
+                else base_evaluation.predicted
+            )
+            cell_lookup = {cell.key: ci for ci, cell in enumerate(base_evaluation.stage.cells)}
+            base_predicted_by_pos = {}
+            for eval_i, stream_p in enumerate(bpos):
+                mat = np.full((len(targets), len(horizons)), np.nan, dtype=np.float64)
+                for ti, tgt in enumerate(targets):
+                    for hi, h in enumerate(horizons):
+                        ci = cell_lookup.get(f"{tgt}@{h}")
+                        if ci is not None:
+                            mat[ti, hi] = float(src_arr[ci, eval_i])
+                base_predicted_by_pos[int(stream_p)] = mat
+
+    class _LocalProbeRunner:
+        def _reuse_base(self, safe_origins: Any) -> dict[str, np.ndarray] | None:
+            n_orig = safe_origins.size
+            if (
+                getattr(safe_origins, "_future_override", None) is not None
+                or base_evaluation is None
+                or base_evaluation.stage.name != LOCAL_STAGE
+            ):
+                return None
+            pos = np.searchsorted(base_evaluation.stage.time, safe_origins.time)
+            if (
+                pos.size == n_orig
+                and int(pos.max()) < base_evaluation.stage.size
+                and np.array_equal(base_evaluation.stage.time[pos], safe_origins.time)
+            ):
+                src = (
+                    base_evaluation.raw_predicted
+                    if base_evaluation.raw_predicted is not None
+                    else base_evaluation.predicted
+                )
+                return {
+                    cell.key: np.asarray(src[ci, pos], dtype=np.float64).copy()
+                    for ci, cell in enumerate(base_evaluation.stage.cells)
+                }
+            return None
+
+        def _build_scenario(self, safe_origins: Any) -> ProbeScenario:
+            n_orig = safe_origins.size
+            ask = np.searchsorted(base_stream.time, safe_origins.time)
+            if (
+                ask.size != n_orig
+                or int(ask.max()) >= base_stream.time.size
+                or not np.array_equal(base_stream.time[ask], safe_origins.time)
+            ):
+                raise ValueError(f"{LOCAL_STAGE}: sampled probe origins do not align with stage stream")
+            pert_future: np.ndarray | None = None
+            if base_stream.stage_future is not None and base_stream.future_columns:
+                pert_future = base_stream.stage_future.copy()
+                for ci, fcol in enumerate(base_stream.future_columns):
+                    for h in range(1, max_h + 1):
+                        pert_future[ask, h - 1, ci] = safe_origins.future_known(fcol, h)
+            return ProbeScenario(ask=ask, stage_future=pert_future)
+
+        def predict_many(self, origins_list: Sequence[Any], ctx: Any) -> list[dict[str, np.ndarray]]:
+            results: list[dict[str, np.ndarray] | None] = [None] * len(origins_list)
+            pending: list[tuple[int, ProbeScenario]] = []
+            for idx, safe_origins in enumerate(origins_list):
+                if safe_origins.size == 0:
+                    results[idx] = {cell.key: np.empty(0, dtype=np.float64) for cell in ctx.task.cells}
+                    continue
+                reused = self._reuse_base(safe_origins)
+                if reused is not None:
+                    results[idx] = reused
+                    continue
+                pending.append((idx, self._build_scenario(safe_origins)))
+
+            if pending:
+                runs = run_predictor_scenarios(
+                    program_dir,
+                    base_stream,
+                    [sc for _, sc in pending],
+                    spec,
+                    runtime,
+                    limits=eff_limits,
+                    step=bench.frame.step,
+                    cancel=cancel,
+                    model_context=model_context,
+                    base_predicted=base_predicted_by_pos,
+                )
+                for (orig_idx, _sc), run in zip(pending, runs, strict=True):
+                    if run.status != "ok":
+                        run_failures.append(f"probe_run_{run.status}")
+                    out: dict[str, np.ndarray] = {}
+                    for ti, tgt in enumerate(targets):
+                        for hi, h in enumerate(horizons):
+                            out[f"{tgt}@{h}"] = np.asarray(run.predicted[ti, hi], dtype=np.float64).copy()
+                    results[orig_idx] = out
+            return [item for item in results if item is not None]
+
+        def __call__(self, safe_origins: Any, ctx: Any) -> dict[str, np.ndarray]:
+            return self.predict_many([safe_origins], ctx)[0]
+
+    raw_report = bench.run_counterfactual_probe(
+        _LocalProbeRunner(),
+        LOCAL_STAGE,
+        equal_history=True,
+        sample_size=sample_size,
+    )
+    compact = summarize_local_probes(raw_report, sample_size=sample_size)
+    if run_failures:
+        err_tag = ",".join(sorted(set(run_failures)))
+        if compact is None:
+            total = len(bench.task.probes)
+            return {
+                "passed": 0,
+                "failed": total,
+                "skipped": 0,
+                "evaluated": total,
+                "total": total,
+                "pass_rate": 0.0,
+                "all_passed": False,
+                "status": "error",
+                "error": err_tag,
+                "sample_size": int(sample_size),
+                "failed_probes": [],
+            }
+        return {**compact, "status": "error", "error": err_tag, "all_passed": False}
+    return compact
 
 
 def effective_replace_margin(start_score: float | None, unique_evals: int = 0) -> float:
@@ -2320,6 +2564,7 @@ class EpisodeTools:
         self.selection_policy = selection_policy
         self._reuse_local = (runtime is not None) if reuse_local is None else reuse_local
         self._local_cache: dict[tuple[str, str], tuple[dict[str, Any], Evaluation]] = {}
+        self._local_probe_cache: dict[str, dict[str, Any]] = {}
         if (self._reuse_local and start and start.get("healthy")
                 and "digest" in start and "report" in start and "evaluation" in start):
             self._local_cache[(start["digest"], LOCAL_STAGE)] = (start["report"], start["evaluation"])
@@ -2365,7 +2610,8 @@ class EpisodeTools:
                                      extra=lambda: {"minutes_left": self._minutes_left()}),
             Tool("evaluate_local",
                  "按裁判协议在本地检验期上运行当前的 submission/ 目录（快照），返回总分、95% 区间、逐格技能、覆盖率、"
-                 "替换条件、用时和错误信息。不会提交。",
+                 + ("反事实物理探针摘要（probes）、" if getattr(self.bench.task, "probes", None) else "")
+                 + "替换条件、用时和错误信息。不会提交。",
                  {"type": "object", "properties": {}}, self.evaluate_local),
             Tool("submit",
                  "提交当前 submission/ 目录的快照：先在本地检验期上运行，成功则被接受。"
@@ -2470,6 +2716,12 @@ class EpisodeTools:
         return effective_replace_margin(start_score, unique_evals)
 
     def _run_local(self, kind: str) -> tuple[int, str, Path, dict[str, Any], bool, dict[str, Any]]:
+        number, digest, program, summary, accepted, selection, _evaluation = self._run_local_with_eval(kind)
+        return number, digest, program, summary, accepted, selection
+
+    def _run_local_with_eval(
+        self, kind: str
+    ) -> tuple[int, str, Path, dict[str, Any], bool, dict[str, Any], Evaluation]:
         self._open()
         cutoff = self._current_deadline() + (self.grace_seconds if kind == "submissions" else 0.0)
         if clock.now() > cutoff:
@@ -2488,7 +2740,81 @@ class EpisodeTools:
         selection["unique_evaluations"] = unique_evals
         if reused:
             selection["reused_local"] = True
-        return number, digest, program, summary, accepted, selection
+        return number, digest, program, summary, accepted, selection, evaluation
+
+    def _run_local_probes(
+        self,
+        program: Path,
+        digest: str,
+        evaluation: Evaluation | None,
+        summary: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        if not getattr(self.bench.task, "probes", None):
+            return None
+        if summary.get("status") != "ok" or self.runtime is None:
+            return None
+        with self._lock:
+            cached = self._local_probe_cache.get(digest)
+        if cached is not None:
+            return copy.deepcopy(cached)
+        left = self._current_deadline() - clock.now()
+        if left < LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS:
+            return {
+                "passed": None,
+                "failed": None,
+                "skipped": None,
+                "evaluated": 0,
+                "total": len(self.bench.task.probes),
+                "pass_rate": None,
+                "all_passed": None,
+                "status": "skipped_low_budget",
+                "sample_size": LOCAL_PROBE_SAMPLE_SIZE,
+                "failed_probes": [],
+            }
+        cap_s = min(LOCAL_PROBE_MAX_SECONDS, max(10.0, left - 5.0))
+        probe_limits = replace(
+            self.limits,
+            total_seconds=min(self.limits.total_seconds, cap_s),
+            fit_seconds=min(self.limits.fit_seconds, max(5.0, cap_s * 0.5)),
+            forecast_seconds=min(self.limits.forecast_seconds, max(5.0, cap_s * 0.5)),
+        )
+        try:
+            with self._slots:
+                self._open()
+                with self._lock:
+                    cached = self._local_probe_cache.get(digest)
+                if cached is not None:
+                    return copy.deepcopy(cached)
+                probe_res = run_local_counterfactual_probes(
+                    self.bench,
+                    program,
+                    self.runtime,
+                    base_evaluation=evaluation,
+                    limits=probe_limits,
+                    sample_size=LOCAL_PROBE_SAMPLE_SIZE,
+                    cancel=self.closing,
+                    model_context=self.model_context,
+                )
+        except Cancelled:
+            raise
+        except (SandboxUnavailable, Exception) as exc:
+            probe_res = {
+                "passed": 0,
+                "failed": len(self.bench.task.probes),
+                "skipped": 0,
+                "evaluated": len(self.bench.task.probes),
+                "total": len(self.bench.task.probes),
+                "pass_rate": 0.0,
+                "all_passed": False,
+                "status": "error",
+                "error": f"{type(exc).__name__}: {exc}"[:200],
+                "sample_size": LOCAL_PROBE_SAMPLE_SIZE,
+                "failed_probes": [],
+            }
+        if probe_res is not None:
+            with self._lock:
+                self._local_probe_cache[digest] = copy.deepcopy(probe_res)
+        return probe_res
 
     def has_evaluated_digest(self, digest: str) -> bool:
         if self.start is not None and digest == self.start.get("digest"):
@@ -2761,7 +3087,8 @@ class EpisodeTools:
         }
 
     def evaluate_local(self) -> dict[str, Any]:
-        number, digest, program, summary, accepted, selection = self._run_local("evals")
+        number, digest, program, summary, accepted, selection, evaluation = self._run_local_with_eval("evals")
+        local_probes = self._run_local_probes(program, digest, evaluation, summary)
         with self._lock:
             self._open()
             self.evaluations += 1
@@ -2781,6 +3108,19 @@ class EpisodeTools:
                     self._best_passing_eval = cand
             unique_evals = len(self._unique_eval_digests)
         audit_warnings, hook_error = self._audit_submission(program, digest, summary, selection)
+        if isinstance(local_probes, Mapping) and local_probes.get("failed_probes"):
+            pr = local_probes.get("pass_rate")
+            pr_txt = f"{float(pr):.1%}" if isinstance(pr, (int, float)) else "?"
+            details = "；".join(
+                f"{fp['relation']}（期望 {fp['expected_sign']:+d}，实测 "
+                + (f"{fp['observed_sign']:+d}）" if isinstance(fp.get("observed_sign"), int) else "NaN）")
+                for fp in (local_probes.get("failed_probes") or ())[:3]
+            )
+            audit_warnings = [
+                *audit_warnings,
+                f"本地反事实探针通过 {local_probes.get('passed')}/{local_probes.get('evaluated')} ({pr_txt})，"
+                f"失败项：{details}。请检查已知未来控制特征与符号方向。",
+            ][:HOOK_MAX_WARNINGS]
         if unique_evals >= LADDER_FREE_EVALS and self.selection_policy != SINGLE_WINDOW_SELECTION:
             next_margin = self._effective_margin(unique_evals + 1)
             audit_warnings = [
@@ -2793,17 +3133,22 @@ class EpisodeTools:
         wrap_up = self._wrap_up_notice()
         self.event("episode_evaluated", {"n": number, "digest": digest, "local": summary,
                                          "local_selection": selection,
+                                         **({"probes": local_probes} if local_probes is not None else {}),
                                          **({"audit_warnings": audit_warnings} if audit_warnings else {}),
                                          **({"hook_error": hook_error} if hook_error else {})})
         return {"digest": digest[:12], "minutes_left": self._minutes_left(), "local_selection": selection, **summary,
+                **({"probes": local_probes} if local_probes is not None else {}),
                 **({"audit_warnings": audit_warnings} if audit_warnings else {}),
                 **({"budget_rescue": rescue} if rescue else {}),
                 **({"wrap_up_notice": wrap_up} if wrap_up else {})}
 
     def submit(self, note: str = "") -> dict[str, Any]:
         number, digest, program, summary, accepted, selection = self._run_local("submissions")
+        with self._lock:
+            cached_probes = copy.deepcopy(self._local_probe_cache.get(digest))
         record = {"n": number, "digest": digest, "program": str(program), "accepted": accepted,
-                  "note": str(note)[:4000], "at": time.time(), "local": summary, "local_selection": selection}
+                  "note": str(note)[:4000], "at": time.time(), "local": summary, "local_selection": selection,
+                  **({"probes": cached_probes} if cached_probes is not None else {})}
         self._record(self.submissions, record)
         replaces = self.replaces_start(record)
         audit_warnings, hook_error = self._audit_submission(program, digest, summary, selection)
@@ -2812,6 +3157,7 @@ class EpisodeTools:
         self.event("episode_submitted", {**{key: record[key] for key in ("n", "digest", "accepted", "note", "local",
                                                                         "local_selection")},
                                          "replaces_start": replaces,
+                                         **({"probes": cached_probes} if cached_probes is not None else {}),
                                          **({"audit_warnings": audit_warnings} if audit_warnings else {}),
                                          **({"hook_error": hook_error} if hook_error else {})})
         eff_margin = selection.get("effective_margin", REPLACE_MARGIN)
@@ -2851,6 +3197,7 @@ class EpisodeTools:
             verdict = f"已接受，未达到本地替换条件{detail}。现在评分用{self.scored_text()}。{caution}"
         return {"n": number, "digest": digest[:12], "minutes_left": self._minutes_left(), "accepted": accepted,
                 "replaces_start": replaces, "verdict": verdict, "local_selection": selection, **summary,
+                **({"probes": cached_probes} if cached_probes is not None else {}),
                 **({"audit_warnings": audit_warnings} if audit_warnings else {}),
                 **({"budget_rescue": rescue} if rescue else {}),
                 **({"wrap_up_notice": wrap_up} if wrap_up else {})}
@@ -2902,5 +3249,6 @@ __all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "HEADROOM_MARGIN_S
            "find_tsfm_latency_kill_switch_in_files",
            "instruction_warnings",
            "is_scalar_only_template_diff", "rolling_selection",
-           "run_audit_hook", "selection_rule_text", "snapshot", "starting_program",
-           "submission_digest_of", "template_structure_warnings", "walk_forward_selection"]
+           "run_audit_hook", "run_local_counterfactual_probes", "selection_rule_text", "snapshot",
+           "starting_program", "submission_digest_of", "summarize_local_probes",
+           "template_structure_warnings", "walk_forward_selection"]

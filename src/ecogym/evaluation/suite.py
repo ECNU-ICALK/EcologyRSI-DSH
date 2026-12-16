@@ -74,6 +74,7 @@ PARETO_TIE = 0.0005  # a deterministic task loss this small counts as no loss (`
 PARETO_MIN_DELTA = 0.001  # minimum mean gain for a strict plateau Pareto improvement below min_delta
 PARETO_DELTA_SHARE = 0.2  # plateau Pareto improvement needs at least 20 % of min_delta when interval[0] > 0
 PLATEAU_TASK_TOLERANCE = 0.002  # max single-task dip tolerated when interval[0] > 0 confirms suite-wide gain
+CALIBRATED_PROBE_FLOOR = 0.50  # minimum pass-rate floor when incumbent is below threshold or unavailable
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +89,7 @@ class TaskPair:
     failed_probes: tuple[str, ...] = ()
     probe_status: str | None = None  # "passed" | "failed" | "skipped_inactive" | "not_declared" | "missing" | "error"
     diagnostic_status: str | None = None  # "ok" | "not_declared" | "missing" | "error"
+    incumbent_probe_pass_rate: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +108,24 @@ class TaskVerdict:
     failed_probes: tuple[str, ...] = ()
     probe_status: str | None = None
     diagnostic_status: str | None = None
+    incumbent_probe_pass_rate: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeGateVerdict:
+    """Reusable verdict for counterfactual probe adoption & candidate screening gates."""
+
+    passed: bool
+    reason: str  # "not_required" | "ok" | "skipped_all" | "probe_gate_failed:<tasks>"
+    mode: str  # "disabled" | "strict" | "calibrated"
+    candidate_pass_rate: float | None = None
+    incumbent_pass_rate: float | None = None
+    required_pass_rate: float | None = None
+    probe_errors: dict[str, list[str]] = field(default_factory=dict)
+    probe_failures: dict[str, list[str]] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +146,9 @@ class SuiteDecision:
     probe_failures: dict[str, list[str]] = field(default_factory=dict)
     diagnostic_violations: dict[str, float] = field(default_factory=dict)
     diagnostic_errors: dict[str, str] = field(default_factory=dict)
+    probe_pass_rate: float | None = None
+    incumbent_probe_pass_rate: float | None = None
+    required_probe_pass_rate: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -158,6 +181,253 @@ def summarize_probes(report: Mapping[str, Any] | None) -> dict[str, Any] | None:
         "probe_status": "skipped_inactive" if evaluated == 0 else ("passed" if failed == 0 else "failed"),
         "failed_probes": failed_names,
     }
+
+
+def _finite_rate(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+        return max(0.0, min(1.0, float(value)))
+    return None
+
+
+def _extract_incumbent_rate(entry: Any) -> float | None:
+    if entry is None:
+        return None
+    direct = _finite_rate(entry)
+    if direct is not None:
+        return direct
+    if isinstance(entry, Mapping):
+        status = str(entry.get("probe_status") or "").strip().lower()
+        if status in ("error", "missing", "skipped_inactive", "not_declared", "skipped_early_exit"):
+            return None
+        rate = _finite_rate(entry.get("probe_pass_rate"))
+        if rate is not None:
+            return rate
+        evaluated = entry.get("evaluated")
+        passed_cnt = entry.get("passed_count")
+        if (
+            isinstance(evaluated, (int, float))
+            and not isinstance(evaluated, bool)
+            and isinstance(passed_cnt, (int, float))
+            and not isinstance(passed_cnt, bool)
+            and float(evaluated) > 0.0
+        ):
+            return max(0.0, min(1.0, float(passed_cnt) / float(evaluated)))
+    return None
+
+
+def evaluate_probe_gate(
+    task_probes: Mapping[str, Mapping[str, Any] | None] | Sequence[TaskPair],
+    gates: SuiteGates,
+    *,
+    incumbent_probes: Mapping[str, Mapping[str, Any] | float | None] | None = None,
+    incumbent_pass_rate: float | None = None,
+) -> ProbeGateVerdict:
+    """Evaluate counterfactual probe gate semantics for both suite adoption and candidate screening.
+
+    Semantics when ``gates.require_probes`` is True:
+    - Always fail-closed if any task probe errored, crashed, or went missing (``probe_errors``).
+    - When ``gates.min_probe_pass_rate is None``: preserve strict legacy ``failed == 0`` behavior.
+    - When ``gates.min_probe_pass_rate is not None``: require aggregate candidate probe pass rate
+      to meet the calibrated threshold:
+      * if ``incumbent_pass_rate >= min_probe_pass_rate``: ``required = min_probe_pass_rate``;
+      * otherwise (incumbent below threshold or unavailable):
+        ``required = min(min_probe_pass_rate, max(0.50, (incumbent_pass_rate - tol) if available else 0.0))``.
+    """
+
+    req_probes = bool(getattr(gates, "require_probes", False))
+    raw_min_rate = getattr(gates, "min_probe_pass_rate", None)
+    min_rate = _finite_rate(raw_min_rate)
+    raw_tol = getattr(gates, "probe_regression_tol", 0.02)
+    tol = _finite_rate(raw_tol) if raw_tol is not None else 0.02
+    if tol is None:
+        tol = 0.02
+
+    rows: list[tuple[str, bool | None, float | None, str | None, list[str], float | None]] = []
+    if isinstance(task_probes, Mapping):
+        for tid, raw in task_probes.items():
+            task_id = str(tid)
+            inc_r = _extract_incumbent_rate(incumbent_probes.get(task_id)) if incumbent_probes else None
+            if not isinstance(raw, Mapping):
+                rows.append((task_id, None, None, None, [], inc_r))
+                continue
+            p_passed = raw.get("probe_passed")
+            if p_passed is not None:
+                p_passed = bool(p_passed)
+            p_rate = _finite_rate(raw.get("probe_pass_rate"))
+            if p_rate is None:
+                ev_n = raw.get("evaluated")
+                pass_n = raw.get("passed_count")
+                if (
+                    isinstance(ev_n, (int, float))
+                    and not isinstance(ev_n, bool)
+                    and isinstance(pass_n, (int, float))
+                    and not isinstance(pass_n, bool)
+                    and float(ev_n) > 0.0
+                ):
+                    p_rate = max(0.0, min(1.0, float(pass_n) / float(ev_n)))
+            p_status_raw = raw.get("probe_status")
+            p_status = str(p_status_raw).strip().lower() if p_status_raw else None
+            failed_names = [str(name) for name in (raw.get("failed_probes") or ()) if str(name)]
+            rows.append((task_id, p_passed, p_rate, p_status, failed_names, inc_r))
+    else:
+        for pair in task_probes:
+            task_id = str(pair.task)
+            p_passed = pair.probe_passed
+            p_rate = _finite_rate(pair.probe_pass_rate)
+            p_status = str(pair.probe_status).strip().lower() if pair.probe_status else None
+            failed_names = [str(name) for name in (pair.failed_probes or ()) if str(name)]
+            inc_r = _finite_rate(getattr(pair, "incumbent_probe_pass_rate", None))
+            if inc_r is None and incumbent_probes:
+                inc_r = _extract_incumbent_rate(incumbent_probes.get(task_id))
+            rows.append((task_id, p_passed, p_rate, p_status, failed_names, inc_r))
+
+    probe_errors: dict[str, list[str]] = {}
+    strict_failures: dict[str, list[str]] = {}
+    active_rates: dict[str, float] = {}
+    active_failed_names: dict[str, list[str]] = {}
+    inc_rates_for_active: list[float] = []
+    early_exit_tasks: list[str] = []
+
+    for task_id, p_passed, p_rate, p_status, failed_names, inc_r in rows:
+        if p_status in ("skipped_inactive", "not_declared"):
+            continue
+        if p_status == "skipped_early_exit":
+            early_exit_tasks.append(task_id)
+            continue
+        if p_status in ("missing", "error"):
+            probe_errors[task_id] = failed_names or [f"probe_{p_status}"]
+            continue
+        if p_passed is None and p_rate is None:
+            if req_probes:
+                probe_errors[task_id] = failed_names or ["probe_missing"]
+            continue
+        eff_rate = p_rate
+        if eff_rate is None:
+            eff_rate = 1.0 if p_passed is True else 0.0
+        active_rates[task_id] = eff_rate
+        if failed_names:
+            active_failed_names[task_id] = failed_names
+        if inc_r is not None:
+            inc_rates_for_active.append(inc_r)
+        if p_passed is False or p_status == "failed":
+            strict_failures[task_id] = failed_names or ["probe_failed"]
+
+    # Guard against spoofed/stray skipped_early_exit when no real error or strict failure exists.
+    if early_exit_tasks and req_probes and not probe_errors and not strict_failures:
+        for task_id in early_exit_tasks:
+            probe_errors[task_id] = ["probe_missing"]
+
+    cand_agg = round(sum(active_rates.values()) / len(active_rates), 4) if active_rates else None
+    explicit_inc = _finite_rate(incumbent_pass_rate)
+    if explicit_inc is not None:
+        inc_agg: float | None = round(explicit_inc, 4)
+    elif inc_rates_for_active:
+        inc_agg = round(sum(inc_rates_for_active) / len(inc_rates_for_active), 4)
+    else:
+        inc_agg = None
+
+    if not req_probes:
+        info_failures = {**strict_failures, **probe_errors}
+        return ProbeGateVerdict(
+            passed=True,
+            reason="not_required",
+            mode="disabled",
+            candidate_pass_rate=cand_agg,
+            incumbent_pass_rate=inc_agg,
+            required_pass_rate=None,
+            probe_errors=probe_errors,
+            probe_failures=info_failures,
+        )
+
+    if min_rate is None:
+        all_failures = {**strict_failures, **probe_errors}
+        if all_failures:
+            return ProbeGateVerdict(
+                passed=False,
+                reason="probe_gate_failed:" + ",".join(sorted(all_failures)),
+                mode="strict",
+                candidate_pass_rate=cand_agg,
+                incumbent_pass_rate=inc_agg,
+                required_pass_rate=1.0,
+                probe_errors=probe_errors,
+                probe_failures=all_failures,
+            )
+        return ProbeGateVerdict(
+            passed=True,
+            reason="ok" if active_rates else "skipped_all",
+            mode="strict",
+            candidate_pass_rate=cand_agg,
+            incumbent_pass_rate=inc_agg,
+            required_pass_rate=1.0,
+            probe_errors={},
+            probe_failures={},
+        )
+
+    # Calibrated mode (min_probe_pass_rate is not None)
+    if inc_agg is not None and inc_agg >= min_rate:
+        required_rate = round(min_rate, 4)
+    else:
+        inc_floor = (inc_agg - tol) if inc_agg is not None else 0.0
+        required_rate = round(max(0.0, min(min_rate, max(CALIBRATED_PROBE_FLOOR, inc_floor))), 4)
+
+    if probe_errors:
+        combined = {**strict_failures, **probe_errors}
+        return ProbeGateVerdict(
+            passed=False,
+            reason="probe_gate_failed:" + ",".join(sorted(probe_errors)),
+            mode="calibrated",
+            candidate_pass_rate=cand_agg,
+            incumbent_pass_rate=inc_agg,
+            required_pass_rate=required_rate,
+            probe_errors=probe_errors,
+            probe_failures=combined,
+        )
+
+    if cand_agg is None:
+        return ProbeGateVerdict(
+            passed=True,
+            reason="skipped_all",
+            mode="calibrated",
+            candidate_pass_rate=None,
+            incumbent_pass_rate=inc_agg,
+            required_pass_rate=required_rate,
+            probe_errors={},
+            probe_failures={},
+        )
+
+    if cand_agg + 1e-9 >= required_rate:
+        return ProbeGateVerdict(
+            passed=True,
+            reason="ok",
+            mode="calibrated",
+            candidate_pass_rate=cand_agg,
+            incumbent_pass_rate=inc_agg,
+            required_pass_rate=required_rate,
+            probe_errors={},
+            probe_failures={},
+        )
+
+    below_failures: dict[str, list[str]] = {}
+    for task_id, rate in active_rates.items():
+        if rate + 1e-9 < required_rate:
+            below_failures[task_id] = active_failed_names.get(task_id) or [
+                f"probe_pass_rate={rate:.2f}<{required_rate:.2f}"
+            ]
+    if not below_failures:
+        below_failures = dict(strict_failures) or {
+            task_id: [f"probe_pass_rate={rate:.2f}<{required_rate:.2f}"]
+            for task_id, rate in active_rates.items()
+        }
+    return ProbeGateVerdict(
+        passed=False,
+        reason="probe_gate_failed:" + ",".join(sorted(below_failures)),
+        mode="calibrated",
+        candidate_pass_rate=cand_agg,
+        incumbent_pass_rate=inc_agg,
+        required_pass_rate=required_rate,
+        probe_errors={},
+        probe_failures=below_failures,
+    )
 
 
 def _collect_pre_clip_violation_rates(node: Any, rates: list[float]) -> None:
@@ -367,7 +637,6 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     horizon_gains: dict[int, list[float]] = {}
     unit_horizon_gains: dict[tuple[str, int], list[float]] = {}
     step_units: set[str] = set()
-    probe_failures: dict[str, list[str]] = {}
     diagnostic_violations: dict[str, float] = {}
     diagnostic_errors: dict[str, str] = {}
     for pair in pairs:
@@ -397,13 +666,8 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             passed, reason = True, "better" if delta > 0 else "within_uncertainty"
         failed_probes = tuple(str(name) for name in pair.failed_probes if str(name))
         p_passed = pair.probe_passed
-        p_rate = (
-            float(pair.probe_pass_rate)
-            if isinstance(pair.probe_pass_rate, (int, float))
-            and not isinstance(pair.probe_pass_rate, bool)
-            and math.isfinite(float(pair.probe_pass_rate))
-            else None
-        )
+        p_rate = _finite_rate(pair.probe_pass_rate)
+        inc_p_rate = _finite_rate(pair.incumbent_probe_pass_rate)
         d_rate = (
             float(pair.diagnostic_violation_rate)
             if isinstance(pair.diagnostic_violation_rate, (int, float))
@@ -413,20 +677,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         )
         p_status = str(pair.probe_status).strip().lower() if pair.probe_status else None
         d_status = str(pair.diagnostic_status).strip().lower() if pair.diagnostic_status else None
-        req_probes = bool(getattr(gates, "require_probes", False))
         max_diag_vr = getattr(gates, "max_diagnostic_violation_rate", None)
-        if p_passed is False:
-            probe_failures[pair.task] = list(failed_probes) or ["probe_failed"]
-        elif p_status in ("missing", "error"):
-            probe_failures[pair.task] = list(failed_probes) or [f"probe_{p_status}"]
-        elif (
-            req_probes
-            and p_passed is None
-            and p_status not in ("skipped_inactive", "not_declared")
-        ):
-            # Fail closed on missing/unexecuted probes when require_probes=True; only explicit
-            # skipped_inactive or not_declared tasks may pass with probe_passed=None.
-            probe_failures[pair.task] = list(failed_probes) or ["probe_missing"]
         if max_diag_vr is not None:
             if d_rate is not None and d_rate > max_diag_vr:
                 diagnostic_violations[pair.task] = d_rate
@@ -441,6 +692,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             probe_passed=p_passed, probe_pass_rate=p_rate,
             diagnostic_violation_rate=d_rate, failed_probes=failed_probes,
             probe_status=p_status, diagnostic_status=d_status,
+            incumbent_probe_pass_rate=inc_p_rate,
         ))
         before, after = _cells(pair.incumbent), _cells(pair.candidate)
         stage = pair.candidate[0].stage
@@ -488,14 +740,15 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         horizons = {horizon: float(np.mean(values)) for horizon, values in sorted(horizon_gains.items())}
         degraded = [str(horizon) for horizon, cap in gates.max_horizon_loss
                     if horizon not in horizons or horizons[horizon] < -cap]
-    req_probes = bool(getattr(gates, "require_probes", False))
+    probe_verdict = evaluate_probe_gate(pairs, gates)
+    probe_failures = dict(probe_verdict.probe_failures)
     max_diag_vr = getattr(gates, "max_diagnostic_violation_rate", None)
-    probe_blocked = bool(req_probes and probe_failures)
+    probe_blocked = not probe_verdict.passed
     diag_blocked = bool(max_diag_vr is not None and (diagnostic_violations or diagnostic_errors))
     if not (math.isfinite(delta) and math.isfinite(interval[0]) and math.isfinite(interval[1])):
         adopted, reason = False, "nonfinite_score"
     elif probe_blocked:
-        adopted, reason = False, "probe_gate_failed:" + ",".join(sorted(probe_failures))
+        adopted, reason = False, probe_verdict.reason
     elif diag_blocked:
         if diagnostic_violations:
             bad_diag = sorted(set(diagnostic_violations) | set(diagnostic_errors))
@@ -531,11 +784,15 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         interval_target=interval_target, groups=groups, horizons=horizons,
         probe_failures=probe_failures, diagnostic_violations=diagnostic_violations,
         diagnostic_errors=diagnostic_errors,
+        probe_pass_rate=probe_verdict.candidate_pass_rate,
+        incumbent_probe_pass_rate=probe_verdict.incumbent_pass_rate,
+        required_probe_pass_rate=probe_verdict.required_pass_rate,
     )
 
 
 __all__ = [
-    "SuiteDecision", "TaskPair", "TaskVerdict", "adjusted_confidence", "compare_suite",
+    "CALIBRATED_PROBE_FLOOR", "ProbeGateVerdict", "SuiteDecision", "TaskPair", "TaskVerdict",
+    "adjusted_confidence", "compare_suite", "evaluate_probe_gate",
     "extract_diagnostic_violation_rate", "report_horizon_scores", "signed_rank_critical",
     "signed_rank_interval", "summarize_diagnostics", "summarize_probes", "t_quantile",
 ]
