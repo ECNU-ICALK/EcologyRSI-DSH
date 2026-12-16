@@ -1124,10 +1124,13 @@ class _ResidentWorker:
             self._lock.release()
 
     def recycle(self) -> bool:
-        """Stop an idle worker immediately so fresh ``site-packages`` are picked up, or defer if busy."""
+        """Stop an idle worker immediately so fresh ``site-packages`` are picked up, or defer if busy/active."""
 
         if self._lock.acquire(blocking=False):
             try:
+                if self._can_recycle is not None and not self._can_recycle():
+                    self._pending_recycle = True
+                    return False
                 self._pending_recycle = False
                 was_alive = self.is_alive()
                 self._kill_locked()
@@ -2569,6 +2572,8 @@ class ModelBroker:
             if w.recycle():
                 recycled_resident += 1
             elif w._pending_recycle:
+                with self._handles_lock:
+                    self._pending_recycle_lanes.add(lane)
                 deferred_resident += 1
         with self._sandbox_infer_lock:
             sb_workers = list(self._sandbox_infer_lru.values())
@@ -2636,8 +2641,9 @@ class ModelBroker:
             for ln, w in workers_to_recycle:
                 if w is None:
                     continue
-                if not self._lane_has_active_handles(ln):
-                    w.recycle()
+                if self._lane_has_active_handles(ln) or (not w.recycle() and w._pending_recycle):
+                    with self._handles_lock:
+                        self._pending_recycle_lanes.add(ln)
         return closed_n
 
     def close(self) -> None:

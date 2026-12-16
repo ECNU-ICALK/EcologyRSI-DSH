@@ -855,8 +855,18 @@ def install_model_package(
         cmd += ["--", *validated_specs]
 
         rem = max(1.0, deadline - time.monotonic())
+        install_env = (
+            {**os.environ, "UV_LINK_MODE": os.environ.get("UV_LINK_MODE") or "copy"}
+            if uv_bin
+            else None
+        )
         try:
-            proc, timed_out, was_cancelled = _run_subprocess_bounded(cmd, timeout=rem, cancel=cancel)
+            proc, timed_out, was_cancelled = _run_subprocess_bounded(
+                cmd,
+                timeout=rem,
+                cancel=cancel,
+                env=install_env,
+            )
         except OSError as exc:
             return {
                 "ok": False,

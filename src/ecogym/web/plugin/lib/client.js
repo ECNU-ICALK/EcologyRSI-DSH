@@ -6292,7 +6292,15 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         } else {
           body.model_acquire_enabled = false;
         }
-        try { localStorage.setItem(SAVED, JSON.stringify({ ...body, label: undefined, _schema: SAVED_SCHEMA })); } catch {}
+        const savedDraft = {
+          ...body,
+          ...(mtEnabled
+            ? {}
+            : { model_acquire_enabled: values.model_acquire_enabled === true || values.model_acquire_enabled === "true" }),
+          label: undefined,
+          _schema: SAVED_SCHEMA,
+        };
+        try { localStorage.setItem(SAVED, JSON.stringify(savedDraft)); } catch {}
         setBusy(true);
         try {
           const started = await api(Api.evolutions, { body });

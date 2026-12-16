@@ -7552,17 +7552,17 @@ class EvolverTools:
             "model_python": Path(py_exe),
             "reason": clean_reason,
         }
-        if self.cancel is not None:
-            sig_target = getattr(inst_fn, "side_effect", None)
-            sig_fn = sig_target if callable(sig_target) else inst_fn
-            with contextlib.suppress(TypeError, ValueError):
-                params = inspect.signature(sig_fn).parameters
-                if "cancel" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                    inst_kwargs["cancel"] = (
-                        _CompositeCancel(self.closing, self.cancel)
-                        if self.closing is not self.cancel
-                        else self.cancel
-                    )
+        eff_inst_cancel: Any = (
+            _CompositeCancel(self.closing, self.cancel)
+            if (self.cancel is not None and self.closing is not self.cancel)
+            else self.closing
+        )
+        sig_target = getattr(inst_fn, "side_effect", None)
+        sig_fn = sig_target if callable(sig_target) else inst_fn
+        with contextlib.suppress(TypeError, ValueError):
+            params = inspect.signature(sig_fn).parameters
+            if "cancel" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                inst_kwargs["cancel"] = eff_inst_cancel
         try:
             raw_res = inst_fn(clean_pkgs, **inst_kwargs)
         except ValueError as exc:
@@ -7648,17 +7648,17 @@ class EvolverTools:
             "reason": clean_reason,
             "model_python": Path(py_exe) if py_exe is not None else None,
         }
-        if self.cancel is not None:
-            sig_target = getattr(dl_fn, "side_effect", None)
-            sig_fn = sig_target if callable(sig_target) else dl_fn
-            with contextlib.suppress(TypeError, ValueError):
-                params = inspect.signature(sig_fn).parameters
-                if "cancel" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                    dl_kwargs["cancel"] = (
-                        _CompositeCancel(self.closing, self.cancel)
-                        if self.closing is not self.cancel
-                        else self.cancel
-                    )
+        eff_dl_cancel: Any = (
+            _CompositeCancel(self.closing, self.cancel)
+            if (self.cancel is not None and self.closing is not self.cancel)
+            else self.closing
+        )
+        sig_target = getattr(dl_fn, "side_effect", None)
+        sig_fn = sig_target if callable(sig_target) else dl_fn
+        with contextlib.suppress(TypeError, ValueError):
+            params = inspect.signature(sig_fn).parameters
+            if "cancel" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                dl_kwargs["cancel"] = eff_dl_cancel
         try:
             raw_res = dl_fn(clean_repo, **dl_kwargs)
         except ValueError as exc:

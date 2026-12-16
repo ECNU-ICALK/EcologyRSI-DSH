@@ -281,6 +281,59 @@ class BrokerLruPipeAndRecycleTests(unittest.TestCase):
             self.assertIsNone(w_cpu._proc, "Deferred worker should recycle once active session handles close")
             b.close()
 
+    def test_resident_worker_recycle_respects_can_recycle_and_tracks_inflight_fit_deferral(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ipc_root = Path(tmp)
+            b = ModelBroker()
+            try:
+                w_cpu = _ResidentWorker(
+                    Path(sys.executable),
+                    "cpu",
+                    ipc_root,
+                    on_reset=lambda: b._clear_lane_session_handles("cpu"),
+                    can_recycle=lambda: not b._lane_has_active_handles("cpu"),
+                )
+                fake_proc = MagicMock()
+                fake_proc.poll.return_value = None
+                fake_proc.stdin = MagicMock()
+                fake_proc.stdout = MagicMock()
+                fake_proc.stderr = MagicMock()
+                w_cpu._proc = fake_proc
+                b._worker = w_cpu
+
+                # 1) Direct w_cpu.recycle() MUST defer when can_recycle() is False (TOCTOU handle protection)
+                with b._handles_lock:
+                    b._session_handles["sess-live"] = {"h0": {"kind": "tabular", "lane": "cpu"}}
+                self.assertFalse(w_cpu.recycle())
+                self.assertTrue(w_cpu._pending_recycle)
+                self.assertIsNotNone(
+                    w_cpu._proc,
+                    "_ResidentWorker.recycle() must not kill while can_recycle() is False",
+                )
+                with b._handles_lock:
+                    b._session_handles.clear()
+                w_cpu._pending_recycle = False
+
+                # 2) recycle_workers_after_package_install() while fit_tabular holds w_cpu._lock (before handle
+                #    registration) MUST track the lane in _pending_recycle_lanes so close_session() recycles it!
+                w_cpu._lock.acquire()
+                try:
+                    stats = b.recycle_workers_after_package_install()
+                finally:
+                    w_cpu._lock.release()
+                self.assertEqual(stats["resident_recycled"], 0)
+                self.assertEqual(stats["resident_deferred"], 1)
+                self.assertTrue(w_cpu._pending_recycle)
+                with b._handles_lock:
+                    self.assertIn("cpu", b._pending_recycle_lanes)
+                    b._session_handles["sess-inflight"] = {"h1": {"kind": "tabular", "lane": "cpu"}}
+
+                with patch.object(b, "_flush_pending_closes", return_value=0):
+                    b.close_session("sess-inflight")
+                self.assertIsNone(w_cpu._proc, "In-flight fit deferral must recycle once final session closes")
+            finally:
+                b.close()
+
 
 class DynamicAcquisitionHardeningTests(unittest.TestCase):
     """P0-4 & P1-11: process-wide locks, bounded subprocess, core ABI pinning, (repo, rev) keying & quota."""
@@ -628,6 +681,76 @@ class DynamicAcquisitionHardeningTests(unittest.TestCase):
                 except ProcessLookupError:
                     alive = False
                 self.assertFalse(alive, f"Grandchild pid {gc_pid} leaked after _run_subprocess_bounded timeout")
+
+    def test_install_model_package_sets_uv_link_mode_copy_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            py = root / "venv" / "bin" / "python"
+            py.parent.mkdir(parents=True)
+            py.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(py, 0o755)
+            reg_dir = root / "acquired"
+            reg_dir.mkdir()
+            seen_envs: list[dict[str, str] | None] = []
+
+            def fake_subproc(cmd: list[str], **kwargs: Any):
+                seen_envs.append(kwargs.get("env"))
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr=""), False, False
+
+            clean_env = {k: v for k, v in os.environ.items() if k != "UV_LINK_MODE"}
+            with (
+                patch.dict(os.environ, clean_env, clear=True),
+                patch.object(acquire.shutil, "which", return_value="/usr/local/bin/uv"),
+                patch.object(acquire, "_probe_dist_versions", return_value={"einops": "0.8.0"}),
+                patch.object(acquire, "_run_subprocess_bounded", side_effect=fake_subproc),
+                patch("ecogym.episodes.models.broker.recycle_global_broker_workers"),
+            ):
+                res = install_model_package(["einops"], model_python=py, root=reg_dir, protect_torch=False)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(len(seen_envs), 1)
+            self.assertIsInstance(seen_envs[0], dict)
+            self.assertEqual((seen_envs[0] or {}).get("UV_LINK_MODE"), "copy")
+
+    def test_evolver_acquire_tools_forward_closing_cancel_even_when_external_cancel_is_none(self) -> None:
+        tools = evolver.EvolverTools.__new__(evolver.EvolverTools)
+        tools.closing = threading.Event()
+        tools.cancel = None
+        tools.generation = 1
+        tools.relay_stage = None
+        tools.runtime = MagicMock(model_python=Path(sys.executable))
+        tools.event = MagicMock()
+        tools._acquire_md_lock = threading.Lock()
+        tools._open = lambda: None  # type: ignore[method-assign]
+        tools._model_tools_enabled = lambda: True  # type: ignore[method-assign]
+        tools._model_acquire_enabled = lambda: True  # type: ignore[method-assign]
+        tools._refresh_acquired_resources_md = lambda: None  # type: ignore[method-assign]
+        tools._clock_hint = lambda **kw: {}  # type: ignore[method-assign]
+
+        seen: dict[str, Any] = {}
+
+        def fake_inst(pkgs: Any, *, model_python: Any = None, reason: str = "", cancel: Any = None) -> dict[str, Any]:
+            seen["inst_cancel"] = cancel
+            return {"ok": True, "packages": list(pkgs)}
+
+        def fake_dl(
+            repo: str,
+            *,
+            revision: Any = None,
+            allow_patterns: Any = None,
+            ignore_patterns: Any = None,
+            reason: str = "",
+            model_python: Any = None,
+            cancel: Any = None,
+        ) -> dict[str, Any]:
+            seen["dl_cancel"] = cancel
+            return {"ok": True, "repo_id": repo}
+
+        fake_mod = MagicMock(install_model_package=fake_inst, download_model_weights=fake_dl)
+        with patch.object(evolver, "_import_acquire_module", return_value=fake_mod):
+            tools.install_model_package(["einops"])
+            tools.download_model_weights("org/demo")
+        self.assertIs(seen.get("inst_cancel"), tools.closing)
+        self.assertIs(seen.get("dl_cancel"), tools.closing)
 
 
 class CustomTrainerGovernorTests(unittest.TestCase):
@@ -1383,6 +1506,127 @@ const ptxt = renderText(panel);
 assert(ptxt.includes("einops"), ptxt);
 assert(ptxt.includes("org/eco-ts"), ptxt);
 process.exit(0);
+"""
+        proc = subprocess.run([node, "-e", script, str(CLIENT_JS)], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+
+    def test_client_js_mode_a_submit_preserves_mode_b_acquire_default_in_local_storage(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available on PATH")
+
+        script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const src = fs.readFileSync(process.argv[1], "utf8");
+
+let hookIdx = 0;
+let states = [];
+const resetHooks = () => { hookIdx = 0; states = []; };
+const rerender = () => { hookIdx = 0; };
+const React = {
+  Component: class {},
+  Fragment: Symbol("Fragment"),
+  createElement(type, props, ...children) {
+    return { type, props: props || {}, children: children.flat(Infinity) };
+  },
+  useState(init) {
+    const i = hookIdx++;
+    if (!(i in states)) states[i] = typeof init === "function" ? init() : init;
+    return [states[i], (v) => { states[i] = typeof v === "function" ? v(states[i]) : v; }];
+  },
+  useEffect() {},
+  useRef(v) { return { current: v }; },
+  useMemo(fn) { return fn(); },
+  useCallback(fn) { return fn; },
+};
+
+let loadedDef = null;
+const storage = new Map();
+const sentBodies = [];
+const sandbox = {
+  window: { __ModuleLoader__: { load(def) { loadedDef = def; } }, location: { hash: "" } },
+  document: { hidden: false, querySelector: () => ({}), addEventListener() {}, removeEventListener() {} },
+  localStorage: {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  },
+  fetch: async (url, init) => {
+    sentBodies.push(JSON.parse(init.body));
+    return {
+      ok: true,
+      status: 201,
+      headers: { get: () => "application/json" },
+      text: async () => '{"run_id":"evo:m1"}',
+    };
+  },
+  console, setTimeout, clearTimeout, setInterval, clearInterval,
+  Date, Math, Number, String, Boolean, Object, Array, Set, Map, JSON, RegExp, Promise, Error, Intl, Symbol,
+};
+sandbox.globalThis = sandbox;
+sandbox.self = sandbox.window;
+const instrumented = src.replace(
+  "return module.exports;",
+  "exports.__test = { NewEvolutionForm, SAVED }; return module.exports;"
+);
+vm.runInNewContext(instrumented, sandbox);
+const exp = loadedDef.factory((id) => (id === "react" ? React : {})).__test;
+
+const expand = (node) => {
+  if (node == null || typeof node !== "object") return node;
+  if (Array.isArray(node)) return node.map(expand);
+  if (typeof node.type === "function") return expand(node.type({ ...(node.props || {}), children: node.children }));
+  return { ...node, children: (node.children || []).map(expand) };
+};
+const findAll = (node, pred, out = []) => {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) { node.forEach((n) => findAll(n, pred, out)); return out; }
+  if (pred(node)) out.push(node);
+  (node.children || []).forEach((c) => findAll(c, pred, out));
+  return out;
+};
+
+const catalog = {
+  suites: [{
+    id: "microcosm.control.world_model@1", title: "Microcosm", recommended: true, repeats: 2,
+    data_ready: true, train_data_ready: true, holdout_data_ready: true,
+    train: ["t1"], holdout_tasks: 1,
+    gates: { test: "t", min_delta: 0.005, confidence: 0.95, task_cap: 0.03 },
+  }],
+  evolve_defaults: {
+    harness: "seed", generations: 3, candidates: 1, repeats: 2, minutes: 30,
+    tokens: 5000000, model: "", evolver_minutes: 45, evolver_tokens: 6000000,
+    evolver_model: "deepseek-v4-pro", concurrency: 4, retries: 1, outage_minutes: 120,
+    auto_resume: true, check_adoptions: false, method_research: "autonomous",
+    local_selection: "walk_forward/1", template_fast_track: false,
+    auto_fast_track: true, early_prune: true, beam_width: 1, reuse_incumbent: false,
+    use_prior_runs: false, relay_stages: 1, relay_batch: 0, relay_candidates: 0,
+  },
+  models: { routes: [] },
+};
+
+(async () => {
+  // 1) Submitting Mode A gates API payload model_acquire_enabled=false while preserving draft default=true
+  resetHooks();
+  let t1 = expand(exp.NewEvolutionForm({ go: () => {}, catalog }));
+  await t1.props.onSubmit({ preventDefault: () => {} });
+  assert.strictEqual(sentBodies[0].model_tools_enabled, false);
+  assert.strictEqual(sentBodies[0].model_acquire_enabled, false);
+  assert.strictEqual(JSON.parse(storage.get(exp.SAVED)).model_acquire_enabled, true);
+
+  // 2) Reopening form and toggling Mode B ON keeps model_acquire_enabled=true
+  resetHooks();
+  let t2 = expand(exp.NewEvolutionForm({ go: () => {}, catalog }));
+  const toggle = findAll(t2, (n) => n.type === "input" && n.props?.name === "model_tools_enabled")[0];
+  toggle.props.onChange({ target: { checked: true } });
+  rerender();
+  t2 = expand(exp.NewEvolutionForm({ go: () => {}, catalog }));
+  const acqChk = findAll(t2, (n) => n.type === "input" && n.props?.name === "model_acquire_enabled")[0];
+  assert.strictEqual(acqChk.props.checked, true);
+  process.exit(0);
+})();
 """
         proc = subprocess.run([node, "-e", script, str(CLIENT_JS)], capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
