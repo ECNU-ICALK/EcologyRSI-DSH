@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -47,6 +48,22 @@ from ..data.catalog import cache_dir, data_root
 DENIED_ROOTS = ("/Users", "/Volumes", "/private/var/folders")
 LINUX_DENIED_ROOTS = ("/home", "/root", "/mnt", "/media")
 DEFAULT_SANDBOX_USER = "ecogym-agent"
+_NVIDIA_LIB_DIRS: tuple[str, ...] = (
+    "/usr/lib64-nvidia",
+    "/usr/local/nvidia/lib",
+    "/usr/local/nvidia/lib64",
+    "/usr/local/cuda/lib64",
+)
+_SAFE_NVIDIA_DIR_RE = re.compile(
+    r"^(/usr/lib64-nvidia(?:/[A-Za-z0-9._+-]+)*"
+    r"|/usr/local/nvidia/lib(?:64)?(?:/[A-Za-z0-9._+-]+)*"
+    r"|/usr/local/cuda(?:-[0-9]+(?:\.[0-9]+)*)?/(?:lib64|targets/[A-Za-z0-9._+-]+/lib))$"
+)
+_NVIDIA_PASSTHROUGH_ENV_VARS: tuple[str, ...] = (
+    "CUDA_VISIBLE_DEVICES",
+    "NVIDIA_VISIBLE_DEVICES",
+    "NVIDIA_DRIVER_CAPABILITIES",
+)
 
 
 class SandboxUnavailable(RuntimeError):
@@ -225,24 +242,89 @@ def _mode_allows_rw(st: os.stat_result, uid: int, gid: int) -> bool:
             and _mode_allows(st, uid, gid, 0o200, 0o020, 0o002))
 
 
+def _is_safe_nvidia_lib_dir(raw: str) -> bool:
+    text = str(raw or "").strip()
+    if not text or not text.startswith("/") or ".." in text.split("/"):
+        return False
+    normalized = text.rstrip("/")
+    return bool(_SAFE_NVIDIA_DIR_RE.match(normalized))
+
+
+def _safe_nvidia_ld_library_path(raw_ld_path: str | None = None) -> str:
+    """Collect safe NVIDIA/CUDA library directories from ``LD_LIBRARY_PATH`` and standard host locations."""
+
+    source = os.environ.get("LD_LIBRARY_PATH", "") if raw_ld_path is None else str(raw_ld_path)
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for part in source.split(":"):
+        cleaned = part.strip().rstrip("/")
+        if cleaned and cleaned not in seen and _is_safe_nvidia_lib_dir(cleaned):
+            seen.add(cleaned)
+            ordered.append(cleaned)
+    for default_dir in _NVIDIA_LIB_DIRS:
+        if default_dir not in seen and _path_exists(Path(default_dir)):
+            seen.add(default_dir)
+            ordered.append(default_dir)
+    return ":".join(ordered)
+
+
+def _linux_gpu_env_vars(gpu_ok: bool) -> dict[str, str]:
+    """Return safe Linux GPU environment variables when ``gpu_ok`` is True, else mask CUDA devices."""
+
+    if not gpu_ok:
+        return {"CUDA_VISIBLE_DEVICES": ""}
+    out: dict[str, str] = {}
+    ld_path = _safe_nvidia_ld_library_path()
+    if ld_path:
+        out["LD_LIBRARY_PATH"] = ld_path
+    for key in _NVIDIA_PASSTHROUGH_ENV_VARS:
+        val = os.environ.get(key)
+        if val is not None and val.strip():
+            out[key] = val
+    return out
+
+
+def _linux_gpu_env_assignments(gpu_ok: bool) -> tuple[str, ...]:
+    env_map = _linux_gpu_env_vars(gpu_ok)
+    return tuple(f"{k}={v}" for k, v in env_map.items())
+
+
+def nvidia_devices_diagnostic(uid: int | None = None, gid: int | None = None, *,
+                              dev_root: Path = Path("/dev")) -> tuple[bool, str]:
+    """Check Linux NVIDIA device node rw accessibility for ``(uid, gid)`` and return ``(ok, reason)``."""
+
+    nodes = _nvidia_device_nodes(dev_root)
+    if not nodes:
+        return False, f"no NVIDIA GPU device nodes (/dev/nvidia[0-9]*) found under {dev_root}"
+    inaccessible: list[str] = []
+    for node in nodes:
+        try:
+            st = node.stat()
+        except OSError as exc:
+            inaccessible.append(f"{node} (stat failed: {exc})")
+            continue
+        if uid is not None and gid is not None:
+            if not _mode_allows_rw(st, uid, gid):
+                inaccessible.append(f"{node} (mode=0o{stat.S_IMODE(st.st_mode):o}, uid={st.st_uid}, gid={st.st_gid})")
+        elif not os.access(node, os.R_OK | os.W_OK):
+            inaccessible.append(f"{node} (mode=0o{stat.S_IMODE(st.st_mode):o})")
+    if inaccessible:
+        actor = f"sandbox user (uid={uid}, gid={gid})" if (uid is not None and gid is not None) else "current process"
+        return (
+            False,
+            f"{actor} lacks rw access to {', '.join(inaccessible)}; "
+            "fix permissions with `chmod a+rw /dev/nvidia* /dev/nvidiactl /dev/nvidia-uvm*` "
+            "(or grant the sandbox user video/render device access)",
+        )
+    return True, f"NVIDIA devices accessible ({', '.join(n.name for n in nodes)})"
+
+
 def nvidia_devices_accessible(uid: int | None = None, gid: int | None = None, *,
                               dev_root: Path = Path("/dev")) -> bool:
     """Return True iff Linux NVIDIA device nodes exist and are read/write accessible to ``(uid, gid)``."""
 
-    nodes = _nvidia_device_nodes(dev_root)
-    if not nodes:
-        return False
-    for node in nodes:
-        try:
-            st = node.stat()
-        except OSError:
-            return False
-        if uid is not None and gid is not None:
-            if not _mode_allows_rw(st, uid, gid):
-                return False
-        elif not os.access(node, os.R_OK | os.W_OK):
-            return False
-    return True
+    ok, _reason = nvidia_devices_diagnostic(uid=uid, gid=gid, dev_root=dev_root)
+    return ok
 
 
 class SandboxBackend(Protocol):
@@ -279,6 +361,22 @@ class SeatbeltBackend:
                                logs: Sequence[Path] = (), *, allow_gpu: bool = True) -> list[str]:
         del allow_gpu
         profile = custom_trainer_profile(work_dir, runtime, logs)
+        wrapped = _env_prefix(("MTL_SHADER_CACHE_DISABLE=1",), argv)
+        return confine(profile, profile_path, wrapped)
+
+    def confine_model_inference(
+        self,
+        work_dir: Path,
+        artifact_dir: Path | None,
+        runtime: Runtime,
+        profile_path: Path,
+        argv: list[str],
+        logs: Sequence[Path] = (),
+        *,
+        allow_gpu: bool = True,
+    ) -> list[str]:
+        del allow_gpu
+        profile = model_inference_profile(work_dir, artifact_dir, runtime, logs)
         wrapped = _env_prefix(("MTL_SHADER_CACHE_DISABLE=1",), argv)
         return confine(profile, profile_path, wrapped)
 
@@ -370,12 +468,39 @@ class BubblewrapBackend:
             raise SandboxUnavailable("bubblewrap (bwrap) is not available on this Linux host")
         reads = list(dict.fromkeys([*runtime.python_roots, *runtime.model_python_roots]))
         base = self._base_args(reads, [work_dir], unshare_net=True)
-        if allow_gpu and nvidia_devices_accessible():
+        gpu_ok = bool(allow_gpu and nvidia_devices_accessible())
+        if gpu_ok:
             for node in _nvidia_device_nodes():
                 base += ["--dev-bind", str(node), str(node)]
-            wrapped = list(argv)
-        else:
-            wrapped = _env_prefix(("CUDA_VISIBLE_DEVICES=",), argv)
+        wrapped = _env_prefix(_linux_gpu_env_assignments(gpu_ok), argv)
+        cmd = [*base, "--", *wrapped]
+        profile_path.write_text(" ".join(cmd) + "\n", encoding="utf-8")
+        return cmd
+
+    def confine_model_inference(
+        self,
+        work_dir: Path,
+        artifact_dir: Path | None,
+        runtime: Runtime,
+        profile_path: Path,
+        argv: list[str],
+        logs: Sequence[Path] = (),
+        *,
+        allow_gpu: bool = True,
+    ) -> list[str]:
+        if not self.available():
+            raise SandboxUnavailable("bubblewrap (bwrap) is not available on this Linux host")
+        reads = list(dict.fromkeys([
+            *runtime.python_roots,
+            *runtime.model_python_roots,
+            *([artifact_dir] if artifact_dir is not None else []),
+        ]))
+        base = self._base_args(reads, [work_dir], unshare_net=True)
+        gpu_ok = bool(allow_gpu and nvidia_devices_accessible())
+        if gpu_ok:
+            for node in _nvidia_device_nodes():
+                base += ["--dev-bind", str(node), str(node)]
+        wrapped = _env_prefix(_linux_gpu_env_assignments(gpu_ok), argv)
         cmd = [*base, "--", *wrapped]
         profile_path.write_text(" ".join(cmd) + "\n", encoding="utf-8")
         return cmd
@@ -599,16 +724,41 @@ class UserIsolationBackend:
                 bins.append(node)
         return self._confine(episode_dir, runtime, bins, profile_path, argv)
 
-    def confine_custom_trainer(self, work_dir: Path, runtime: Runtime, profile_path: Path, argv: list[str],
-                               logs: Sequence[Path] = (), *, allow_gpu: bool = True) -> list[str]:
+    def _resolve_gpu_wrapped(self, argv: list[str], *, allow_gpu: bool) -> list[str]:
         identity = _sandbox_identity()
-        wrapped = list(argv)
         if not allow_gpu:
-            wrapped = _env_prefix(("CUDA_VISIBLE_DEVICES=",), wrapped)
+            gpu_ok = False
         elif identity is not None:
             _, uid, gid = identity
-            if not nvidia_devices_accessible(uid, gid):
-                wrapped = _env_prefix(("CUDA_VISIBLE_DEVICES=",), wrapped)
+            gpu_ok = nvidia_devices_accessible(uid, gid)
+        else:
+            gpu_ok = nvidia_devices_accessible()
+        return _env_prefix(_linux_gpu_env_assignments(gpu_ok), argv)
+
+    def confine_custom_trainer(self, work_dir: Path, runtime: Runtime, profile_path: Path, argv: list[str],
+                               logs: Sequence[Path] = (), *, allow_gpu: bool = True) -> list[str]:
+        wrapped = self._resolve_gpu_wrapped(argv, allow_gpu=allow_gpu)
+        bins = [runtime.model_python] if runtime.model_python is not None else [runtime.python]
+        return self._confine(work_dir, runtime, bins, profile_path, wrapped)
+
+    def confine_model_inference(
+        self,
+        work_dir: Path,
+        artifact_dir: Path | None,
+        runtime: Runtime,
+        profile_path: Path,
+        argv: list[str],
+        logs: Sequence[Path] = (),
+        *,
+        allow_gpu: bool = True,
+    ) -> list[str]:
+        del logs
+        if artifact_dir is not None:
+            resolved_art = artifact_dir.resolve()
+            resolved_scratch = scratch_root()
+            if resolved_art == resolved_scratch or resolved_scratch in resolved_art.parents:
+                _ensure_scratch_parents_traversable(resolved_art, resolved_scratch)
+        wrapped = self._resolve_gpu_wrapped(argv, allow_gpu=allow_gpu)
         bins = [runtime.model_python] if runtime.model_python is not None else [runtime.python]
         return self._confine(work_dir, runtime, bins, profile_path, wrapped)
 
@@ -735,8 +885,32 @@ def custom_trainer_profile(work_dir: Path, runtime: Runtime, logs: Sequence[Path
     return _profile(reads, [work_dir], links, "(deny network*)", metadata=logs)
 
 
+def model_inference_profile(
+    work_dir: Path,
+    artifact_dir: Path | None,
+    runtime: Runtime,
+    logs: Sequence[Path] = (),
+) -> str:
+    """No-network Seatbelt profile for sandboxed custom model inference / causal training.
+
+    Grants read-only access to ``runtime.model_python_roots`` / ``runtime.python_roots`` and optional
+    ``artifact_dir``, write access ONLY to ``work_dir``, and denies all network access and protected roots.
+    """
+
+    reads = list(dict.fromkeys([
+        *runtime.python_roots,
+        *runtime.model_python_roots,
+        *([artifact_dir] if artifact_dir is not None else []),
+    ]))
+    extra_links = tuple(symlinks(runtime.model_python)) if runtime.model_python is not None else ()
+    if artifact_dir is not None:
+        extra_links = (*extra_links, *symlinks(artifact_dir))
+    links = tuple(dict.fromkeys([*runtime.links, *extra_links]))
+    return _profile(reads, [work_dir], links, "(deny network*)", metadata=logs)
+
+
 def custom_trainer_env(work_dir: Path, *, allow_gpu: bool = False, threads: int | None = None) -> dict[str, str]:
-    """Minimal environment for a sandboxed no-network custom training script."""
+    """Minimal environment for a sandboxed no-network custom training or inference script."""
 
     tmp_dir = work_dir / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -757,10 +931,7 @@ def custom_trainer_env(work_dir: Path, *, allow_gpu: bool = False, threads: int 
             nvidia_devices_accessible(identity[1], identity[2]) if identity is not None
             else nvidia_devices_accessible()
         )
-        if not gpu_ok:
-            env["CUDA_VISIBLE_DEVICES"] = ""
-        elif "CUDA_VISIBLE_DEVICES" in os.environ:
-            env["CUDA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"]
+        env.update(_linux_gpu_env_vars(gpu_ok))
     return env
 
 
@@ -827,6 +998,34 @@ def confine_custom_trainer(work_dir: Path, runtime: Runtime, profile: Path, argv
     return backend.confine_program(work_dir, runtime, profile, wrapped, logs)
 
 
+def confine_model_inference(
+    work_dir: Path,
+    artifact_dir: Path | None,
+    runtime: Runtime,
+    profile_path: Path,
+    argv: list[str],
+    *,
+    logs: Sequence[Path] = (),
+    allow_gpu: bool = True,
+) -> list[str]:
+    """Confine a no-network custom model inference or single-task causal training process.
+
+    Grants read-only access to ``runtime.model_python_roots`` (and ``runtime.python_roots``) and optional
+    ``artifact_dir``, write access ONLY to ``work_dir``, and zero access to protected roots or network.
+    """
+
+    backend = active_backend()
+    if backend is None:
+        raise SandboxUnavailable(
+            "no supported process confinement backend (needs macOS sandbox-exec, Linux bwrap, "
+            "or Linux root + setpriv + unprivileged ECOGYM_SANDBOX_USER)"
+        )
+    confine_fn = getattr(backend, "confine_model_inference", None)
+    if callable(confine_fn):
+        return confine_fn(work_dir, artifact_dir, runtime, profile_path, argv, logs, allow_gpu=allow_gpu)
+    raise SandboxUnavailable(f"sandbox backend {getattr(backend, 'name', backend)!r} does not support model inference")
+
+
 __all__ = [
     "DEFAULT_SANDBOX_USER",
     "BubblewrapBackend",
@@ -842,12 +1041,15 @@ __all__ = [
     "confine",
     "confine_agent",
     "confine_custom_trainer",
+    "confine_model_inference",
     "confine_program",
     "custom_trainer_env",
     "custom_trainer_profile",
     "discover_runtime",
     "ecogym_home",
+    "model_inference_profile",
     "nvidia_devices_accessible",
+    "nvidia_devices_diagnostic",
     "prepare_workspace_tree",
     "program_profile",
     "protected_roots",

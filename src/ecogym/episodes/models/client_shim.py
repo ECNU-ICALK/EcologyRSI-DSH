@@ -55,6 +55,10 @@ _INLINE_REQ_MAX_WIRE_BYTES = 1900
 class ModelToolError(RuntimeError):
     """Raised when a model-tool call fails or model tools are disabled."""
 
+    def __init__(self, message: str, *, circuit_breaker: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.circuit_breaker = circuit_breaker
+
 
 def _is_judge_mode() -> bool:
     return os.environ.get(JUDGE_RPC_ENV) == "1"
@@ -103,6 +107,16 @@ def _to_array(obj: Any) -> np.ndarray:
     if hasattr(obj, "to_numpy"):
         return np.asarray(obj.to_numpy(dtype=np.float64, copy=False), dtype=np.float64)
     return np.asarray(obj, dtype=np.float64)
+
+
+def _to_future_array_with_cols(obj: Any) -> tuple[np.ndarray, list[str]]:
+    if isinstance(obj, np.ndarray):
+        return obj.astype(np.float64, copy=False), []
+    if hasattr(obj, "columns") and hasattr(obj, "to_numpy"):
+        return _to_numeric_matrix_with_cols(obj)
+    if isinstance(obj, dict):
+        return _to_numeric_matrix_with_cols(obj)
+    return np.asarray(obj, dtype=np.float64), []
 
 
 def _encode_npz_b64(arrays: dict[str, np.ndarray]) -> str:
@@ -215,7 +229,15 @@ def _call_judge_rpc(
 
         resp = rpc.call(method, wire_payload)
         if not isinstance(resp, dict) or not resp.get("ok"):
-            raise ModelToolError(str((resp or {{}}).get("error") or f"judge tool_call {{method!r}} failed"))
+            cb_meta = (
+                resp.get("circuit_breaker")
+                if isinstance(resp, dict) and resp.get("circuit_breaker_open")
+                else None
+            )
+            err_text = str((resp or {{}}).get("error") or f"judge tool_call {{method!r}} failed")
+            if cb_meta is not None and "[circuit_breaker_open]" not in err_text:
+                err_text = f"[circuit_breaker_open] {{err_text}}"
+            raise ModelToolError(err_text, circuit_breaker=cb_meta)
 
         result = dict(resp.get("result") or {{}})
         out_arrays: dict[str, np.ndarray] = {{}}
@@ -343,7 +365,7 @@ def forecast_tsfm(
     spec: dict[str, Any],
     *,
     use_raw_history: bool = True,
-    use_known_future: bool = False,
+    use_known_future: bool | None = None,
     covariates: Any = None,
     future_covariates: Any = None,
     future_to_past_col_map: Any = None,
@@ -351,7 +373,12 @@ def forecast_tsfm(
     max_covariates: int | None = None,
     **params: Any,
 ) -> dict[str, list[float]]:
-    """Forecast targets using a pretrained Time Series Foundation Model."""
+    """Forecast targets using a pretrained Time Series Foundation Model.
+
+    When ``use_known_future`` is ``None`` (the default), the broker automatically enables
+    known-future covariates on tasks whose spec declares ``known_future_columns``. Pass
+    ``use_known_future=False`` explicitly to force a past-only ablation.
+    """
 
     wire_params = dict(params)
     if max_covariates is not None:
@@ -363,8 +390,8 @@ def forecast_tsfm(
             "context_length": int(context_length),
             "params": wire_params,
         }}
-        if use_known_future:
-            raw_payload["use_known_future"] = True
+        if use_known_future is not None:
+            raw_payload["use_known_future"] = bool(use_known_future)
         if isinstance(spec, dict) and spec:
             raw_payload["spec"] = dict(spec)
         result, _ = _dispatch("forecast_tsfm", raw_payload, None)
@@ -463,48 +490,139 @@ def fit_sequence(
     history: Any,
     spec: dict[str, Any],
     *,
+    future: Any = None,
+    future_columns: list[str] | tuple[str, ...] | None = None,
     config: dict[str, Any] | None = None,
     seed: int = 0,
 ) -> str:
-    """Fit a sequence/SciML trainer strictly on causal history; returns an opaque handle."""
+    """Fit a sequence/SciML trainer strictly on causal history (and optional known future); returns a handle."""
 
-    result, _ = _dispatch(
-        "fit_sequence",
-        {{
-            "trainer_id": str(trainer_id),
-            "spec": dict(spec),
-            "config": dict(config or {{}}),
-            "seed": int(seed),
-        }},
-        {{"history": _to_numeric_matrix(history, spec)}},
-    )
+    hist_mat, hist_cols = _to_numeric_matrix_with_cols(history, spec)
+    arrays: dict[str, np.ndarray] = {{"history": hist_mat}}
+    payload: dict[str, Any] = {{
+        "trainer_id": str(trainer_id),
+        "spec": dict(spec),
+        "config": dict(config or {{}}),
+        "seed": int(seed),
+    }}
+    if hist_cols:
+        payload["history_columns"] = hist_cols
+    if future is not None:
+        fut_arr, inferred_fut_cols = _to_future_array_with_cols(future)
+        arrays["future"] = fut_arr
+        eff_fut_cols = [str(c) for c in (future_columns or inferred_fut_cols)]
+        if eff_fut_cols:
+            payload["future_columns"] = eff_fut_cols
+    elif future_columns:
+        payload["future_columns"] = [str(c) for c in future_columns]
+    result, _ = _dispatch("fit_sequence", payload, arrays)
     return str(result["handle"])
 
 
-def predict_sequence(handle: str, history_tail: Any, *, spec: dict[str, Any] | None = None) -> dict[str, list[float]]:
+def predict_sequence(
+    handle: str,
+    history_tail: Any,
+    *,
+    future: Any = None,
+    future_columns: list[str] | tuple[str, ...] | None = None,
+    spec: dict[str, Any] | None = None,
+) -> dict[str, list[float]]:
     """Predict multi-horizon target forecasts from a fitted sequence handle."""
 
     payload: dict[str, Any] = {{"handle": str(handle)}}
     if spec is not None:
         payload["spec"] = dict(spec)
-    result, _ = _dispatch("predict_sequence", payload, {{"history_tail": _to_numeric_matrix(history_tail, spec)}})
+    arrays: dict[str, np.ndarray] = {{"history_tail": _to_numeric_matrix(history_tail, spec)}}
+    if future is not None:
+        fut_arr, inferred_fut_cols = _to_future_array_with_cols(future)
+        arrays["future"] = fut_arr
+        eff_fut_cols = [str(c) for c in (future_columns or inferred_fut_cols)]
+        if eff_fut_cols:
+            payload["future_columns"] = eff_fut_cols
+    elif future_columns:
+        payload["future_columns"] = [str(c) for c in future_columns]
+    result, _ = _dispatch("predict_sequence", payload, arrays)
     return _restore_forecasts(result["forecasts"])
+
+
+def fit_custom_model(
+    script_source: str,
+    history: Any,
+    spec: dict[str, Any],
+    *,
+    future: Any = None,
+    config: dict[str, Any] | None = None,
+    timeout: float = 180.0,
+) -> str:
+    """Train an agent-designed model strictly on causal history/future in a no-network GPU sandbox."""
+
+    hist_mat, hist_cols = _to_numeric_matrix_with_cols(history, spec)
+    arrays: dict[str, np.ndarray] = {{"history": hist_mat}}
+    payload: dict[str, Any] = {{
+        "script_source": str(script_source),
+        "spec": dict(spec),
+        "config": dict(config or {{}}),
+        "timeout": float(timeout),
+    }}
+    if hist_cols:
+        payload["history_columns"] = hist_cols
+    if future is not None:
+        fut_arr, fut_cols = _to_future_array_with_cols(future)
+        arrays["future"] = fut_arr
+        if fut_cols:
+            payload["future_columns"] = fut_cols
+    result, _ = _dispatch("fit_custom_model", payload, arrays)
+    return str(result["handle"])
+
+
+def predict_custom_model(
+    handle: str,
+    history: Any,
+    spec: dict[str, Any],
+    *,
+    future: Any = None,
+) -> dict[str, list[float]] | np.ndarray:
+    """Run sandboxed inference against a handle produced by ``fit_custom_model``."""
+
+    hist_mat, hist_cols = _to_numeric_matrix_with_cols(history, spec)
+    arrays: dict[str, np.ndarray] = {{"history": hist_mat}}
+    payload: dict[str, Any] = {{"handle": str(handle), "spec": dict(spec)}}
+    if hist_cols:
+        payload["history_columns"] = hist_cols
+    if future is not None:
+        fut_arr, fut_cols = _to_future_array_with_cols(future)
+        arrays["future"] = fut_arr
+        if fut_cols:
+            payload["future_columns"] = fut_cols
+    result, out = _dispatch("predict_custom_model", payload, arrays)
+    if result.get("output_kind") == "forecasts" or "forecasts" in result:
+        return _restore_forecasts(result["forecasts"])
+    return out["predictions"]
 
 
 def predict_artifact(
     digest: str,
     payload: Any,
     *,
+    future: Any = None,
     spec: dict[str, Any] | None = None,
 ) -> np.ndarray | dict[str, list[float]]:
     """Run inference against an immutable verified standalone model artifact."""
 
-    _explicit_keys = ("X_test", "history_tail", "payload")
+    _explicit_keys = ("X_test", "history_tail", "history", "future", "future_covariates", "payload")
     if isinstance(payload, dict):
         if not payload:
             raise ModelToolError("predict_artifact payload dict must not be empty")
         if any(k in payload for k in _explicit_keys):
-            arrays = {{str(k): _to_array(v) for k, v in payload.items()}}
+            arrays = {{}}
+            for k, v in payload.items():
+                sk = str(k)
+                if sk in ("history", "history_tail") and hasattr(v, "columns"):
+                    arrays[sk] = _to_numeric_matrix(v, spec)
+                elif sk in ("future", "future_covariates"):
+                    arrays[sk] = _to_future_array_with_cols(v)[0]
+                else:
+                    arrays[sk] = _to_array(v)
         elif spec is not None:
             arrays = {{"history_tail": _to_numeric_matrix(payload, spec)}}
         else:
@@ -514,6 +632,8 @@ def predict_artifact(
     else:
         arr = _to_array(payload)
         arrays = {{"payload": arr}}
+    if future is not None and "future" not in arrays:
+        arrays["future"] = _to_future_array_with_cols(future)[0]
     wire: dict[str, Any] = {{"digest": str(digest)}}
     if spec is not None:
         wire["spec"] = dict(spec)
@@ -542,12 +662,14 @@ def list_available() -> dict[str, Any]:
 
 __all__ = [
     "ModelToolError",
+    "fit_custom_model",
     "fit_sequence",
     "fit_tabular",
     "forecast_tsfm",
     "list_available",
     "load_artifact_tensors",
     "predict_artifact",
+    "predict_custom_model",
     "predict_sequence",
     "predict_tabular",
     "predict_tabular_batch",

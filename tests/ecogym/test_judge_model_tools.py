@@ -469,7 +469,11 @@ class Predictor:
 """
         broker = _FakeJudgeBroker(step_delay=0.55, large_reply_size=200_000)
         ctx = ModelToolsContext(
-            config=ModelToolsConfig(model_tools_enabled=True, enabled_models=("chronos3_cov", "lightgbm")),
+            config=ModelToolsConfig(
+                model_tools_enabled=True,
+                model_pretrained_enabled=True,
+                enabled_models=("chronos3_cov", "lightgbm"),
+            ),
             allowed_models=("chronos3_cov", "lightgbm"),
             broker=broker,
             tool_call_seconds=30.0,
@@ -513,7 +517,11 @@ class Predictor:
 
         broker = _FakeJudgeBroker(on_call=on_call)
         ctx = ModelToolsContext(
-            config=ModelToolsConfig(model_tools_enabled=True, enabled_models=("chronos3_cov",)),
+            config=ModelToolsConfig(
+                model_tools_enabled=True,
+                model_pretrained_enabled=True,
+                enabled_models=("chronos3_cov",),
+            ),
             allowed_models=("chronos3_cov",),
             broker=broker,
             tool_call_seconds=30.0,
@@ -890,7 +898,11 @@ class AgentWorkspaceToolsRunnerTests(unittest.TestCase):
         self.assertNotIn("ecogym_models", mode_a_none)
 
         mode_b_ctx = ModelToolsContext(
-            config=ModelToolsConfig(model_tools_enabled=True, enabled_models=("chronos3_cov", "lightgbm")),
+            config=ModelToolsConfig(
+                model_tools_enabled=True,
+                model_pretrained_enabled=True,
+                enabled_models=("chronos3_cov", "lightgbm"),
+            ),
             allowed_models=("chronos3_cov", "lightgbm"),
         )
         mode_b_text = task_brief(
@@ -912,7 +924,11 @@ class AgentWorkspaceToolsRunnerTests(unittest.TestCase):
         self.assertEqual(len(key_a), 4)
         self.assertEqual(key_a[3], JUDGE_PROTOCOL)
 
-        cfg_b = ModelToolsConfig(model_tools_enabled=True, enabled_models=("chronos3_cov",))
+        cfg_b = ModelToolsConfig(
+            model_tools_enabled=True,
+            model_pretrained_enabled=True,
+            enabled_models=("chronos3_cov",),
+        )
         digest_b = model_tools_digest(cfg_b)
         key_b = StartCache.key(bench, "prog1", limits, protocol=JUDGE_PROTOCOL_MODELS, model_tools_digest=digest_b)
         self.assertEqual(len(key_b), 5)
@@ -1039,7 +1055,11 @@ class AgentWorkspaceToolsRunnerTests(unittest.TestCase):
                     released.append(token)
 
             base_ctx = ModelToolsContext(
-                config=ModelToolsConfig(model_tools_enabled=True, enabled_models=("chronos3_cov",)),
+                config=ModelToolsConfig(
+                    model_tools_enabled=True,
+                    model_pretrained_enabled=True,
+                    enabled_models=("chronos3_cov",),
+                ),
                 allowed_models=("chronos3_cov",),
                 broker=_FakeHttpBroker(),
             )
@@ -1048,6 +1068,7 @@ class AgentWorkspaceToolsRunnerTests(unittest.TestCase):
                 minutes=1,
                 tokens=1000,
                 model_tools_enabled=True,
+                model_pretrained_enabled=True,
                 enabled_models=("chronos3_cov",),
             )
             with (
@@ -1137,7 +1158,11 @@ class HistoryAndExportModelTests(unittest.TestCase):
                     return_value={"forecasts": dense, "cache_hit": True, "stage_key": "k"},
                 ):
                     ctx = ModelToolsContext.from_config(
-                        ModelToolsConfig(model_tools_enabled=True, enabled_models=("chronos3_cov",)),
+                        ModelToolsConfig(
+                            model_tools_enabled=True,
+                            model_pretrained_enabled=True,
+                            enabled_models=("chronos3_cov",),
+                        ),
                         cache=broker.cache,
                     )
                     res = broker.handle_judge_call(
@@ -1626,6 +1651,7 @@ class Predictor:
         ctx = ModelToolsContext(
             config=ModelToolsConfig(
                 model_tools_enabled=True,
+                model_pretrained_enabled=True,
                 enabled_models=("chronos3_cov", "tabpfn_v2", "lightgbm"),
             ),
             allowed_models=("chronos3_cov", "tabpfn_v2", "lightgbm"),

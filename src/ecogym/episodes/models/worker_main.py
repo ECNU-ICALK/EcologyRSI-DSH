@@ -526,12 +526,110 @@ class BuiltinRidgeMLPModel:
         return pred
 
 
+def _extract_future_window(
+    future_arr: np.ndarray,
+    origin_idx: int,
+    horizons: Sequence[int],
+) -> np.ndarray:
+    """Extract a ``(len(horizons), n_fut)`` known-future matrix at ``origin_idx``."""
+
+    h_list = [int(h) for h in horizons]
+    n_h = len(h_list)
+    max_h = max(h_list)
+    if future_arr.ndim == 3:
+        row = future_arr[origin_idx]  # (H_fut, F)
+        h_fut = row.shape[0]
+        if h_fut == n_h:
+            return np.asarray(row, dtype=np.float64)
+        if h_fut >= max_h:
+            return np.asarray(np.stack([row[h - 1] for h in h_list], axis=0), dtype=np.float64)
+        return np.asarray(np.stack([row[min(h - 1, h_fut - 1)] for h in h_list], axis=0), dtype=np.float64)
+    if future_arr.ndim == 2:
+        return np.asarray(np.stack([future_arr[origin_idx + h] for h in h_list], axis=0), dtype=np.float64)
+    raise ValueError(f"future array must be 2D (T, F) or 3D (T, H, F), got shape {future_arr.shape}")
+
+
+def _align_future_columns(
+    arr: np.ndarray,
+    trained_cols: Sequence[str],
+    req_cols: Sequence[str],
+) -> np.ndarray:
+    if not trained_cols or not req_cols:
+        return arr
+    t_cols = [str(c) for c in trained_cols]
+    r_cols = [str(c) for c in req_cols]
+    if r_cols == t_cols:
+        return arr
+    if len(r_cols) != arr.shape[-1]:
+        return arr
+    idx_map = {name: idx for idx, name in enumerate(r_cols)}
+    if all(name in idx_map for name in t_cols):
+        order = [idx_map[name] for name in t_cols]
+        return np.take(arr, order, axis=-1)
+    return arr
+
+
+def _normalize_predict_future(
+    future: np.ndarray | None,
+    horizons: Sequence[int],
+    n_fut: int,
+    fut_med: np.ndarray,
+    fut_mean: np.ndarray,
+    fut_std: np.ndarray,
+    *,
+    trained_cols: Sequence[str] = (),
+    req_cols: Sequence[str] = (),
+) -> np.ndarray:
+    h_list = [int(h) for h in horizons]
+    n_h = len(h_list)
+    if n_fut <= 0:
+        return np.zeros((n_h, 0), dtype=np.float64)
+    if future is None:
+        return np.zeros((n_h, n_fut), dtype=np.float64)
+    arr = np.asarray(future, dtype=np.float64)
+    if arr.ndim == 3:
+        if arr.shape[0] == 0:
+            return np.zeros((n_h, n_fut), dtype=np.float64)
+        arr = arr[-1]
+    elif arr.ndim == 1:
+        if arr.shape[0] == n_fut:
+            arr = np.repeat(arr[None, :], n_h, axis=0)
+        elif n_fut == 1:
+            arr = arr[:, None]
+        else:
+            raise ValueError(f"1D future length {arr.shape[0]} incompatible with expected {n_fut} future columns")
+    elif arr.ndim != 2:
+        raise ValueError(f"predict future must be 1D, 2D, or 3D, got shape {arr.shape}")
+
+    arr = _align_future_columns(arr, trained_cols, req_cols)
+    if arr.shape[1] != n_fut:
+        raise ValueError(f"future has {arr.shape[1]} columns, expected {n_fut}")
+    h_fut = arr.shape[0]
+    max_h = max(h_list)
+    if h_fut == n_h:
+        mat = arr
+    elif h_fut >= max_h:
+        mat = np.stack([arr[h - 1] for h in h_list], axis=0)
+    elif h_fut > 0:
+        mat = np.stack([arr[min(h - 1, h_fut - 1)] for h in h_list], axis=0)
+    else:
+        return np.zeros((n_h, n_fut), dtype=np.float64)
+    imp = np.where(np.isfinite(mat), mat, fut_med[None, :])
+    return np.clip((imp - fut_mean[None, :]) / fut_std[None, :], -20.0, 20.0)
+
+
+def _fit_future_scaler(fut_windows: Sequence[np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    flat = np.vstack([w.reshape(-1, w.shape[-1]) for w in fut_windows])
+    return _fit_tabular_scaler(flat)
+
+
 def _build_sequence_samples(
     history: np.ndarray,
     n_targets: int,
     horizons: Sequence[int],
     lookback: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    future: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[np.ndarray]]:
     arr = np.asarray(history, dtype=np.float64)
     t_len, _n_cols = arr.shape
     max_h = max(int(h) for h in horizons)
@@ -541,9 +639,18 @@ def _build_sequence_samples(
         col_med = np.nanmedian(arr, axis=0)
     col_med = np.where(np.isfinite(col_med), col_med, 0.0)
 
+    fut_arr: np.ndarray | None = None
+    if future is not None:
+        raw_f = np.asarray(future, dtype=np.float64)
+        if raw_f.ndim == 1:
+            raw_f = raw_f[:, None]
+        if raw_f.shape[0] == t_len and raw_f.shape[-1] > 0:
+            fut_arr = raw_f
+
     lag_offsets = sorted({0, 1, 2, 3, min(6, eff_lb - 1), min(12, eff_lb - 1), min(24, eff_lb - 1), eff_lb - 1})
     xs: list[np.ndarray] = []
     ys: list[np.ndarray] = []
+    fws: list[np.ndarray] = []
     for idx in range(eff_lb - 1, t_len - max_h):
         win = arr[idx - eff_lb + 1 : idx + 1]
         y_fut = np.array([arr[idx + int(h), :n_targets] for h in horizons], dtype=np.float64)
@@ -551,9 +658,16 @@ def _build_sequence_samples(
             continue
         xs.append(_window_to_seq_features(win, col_med, lag_offsets))
         ys.append(y_fut.reshape(-1))
+        if fut_arr is not None:
+            fws.append(_extract_future_window(fut_arr, idx, horizons))
     if not xs:
-        return np.zeros((0, 1), dtype=np.float64), np.zeros((0, len(horizons) * n_targets), dtype=np.float64), col_med
-    return np.vstack(xs), np.vstack(ys), col_med
+        return (
+            np.zeros((0, 1), dtype=np.float64),
+            np.zeros((0, len(horizons) * n_targets), dtype=np.float64),
+            col_med,
+            [],
+        )
+    return np.vstack(xs), np.vstack(ys), col_med, fws
 
 
 def _window_to_seq_features(win: np.ndarray, col_med: np.ndarray, lag_offsets: Sequence[int]) -> np.ndarray:
@@ -576,9 +690,21 @@ class BuiltinSequenceModel:
         self.seed = int(seed)
         self.col_med: np.ndarray = np.zeros(0, dtype=np.float64)
         self.lag_offsets: list[int] = [0]
+        self.n_fut: int = 0
+        self.future_columns: list[str] = []
+        self.fut_med: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.fut_mean: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.fut_std: np.ndarray = np.ones(0, dtype=np.float64)
         self.inner = BuiltinRidgeMLPModel(seed=seed)
 
-    def fit(self, history: np.ndarray, *, extra_histories: Sequence[np.ndarray] | None = None) -> dict[str, float]:
+    def fit(
+        self,
+        history: np.ndarray,
+        *,
+        extra_histories: Sequence[np.ndarray] | None = None,
+        future: np.ndarray | None = None,
+        future_columns: Sequence[str] | None = None,
+    ) -> dict[str, float]:
         def _as_2d(raw: np.ndarray) -> np.ndarray:
             arr = np.asarray(raw, dtype=np.float64)
             return arr[:, None] if arr.ndim == 1 else arr
@@ -595,25 +721,72 @@ class BuiltinSequenceModel:
             0, 1, 2, 3, min(6, eff_lb - 1), min(12, eff_lb - 1), min(24, eff_lb - 1), eff_lb - 1,
         })
 
-        all_x, all_y, meds = [], [], []
-        for hist in histories:
-            x, y, med = _build_sequence_samples(hist, n_targets, self.horizons, eff_lb)
+        all_x, all_y, meds, all_fws = [], [], [], []
+        use_fut = future is not None and len(histories) == 1
+        for h_idx, hist in enumerate(histories):
+            x, y, med, fws = _build_sequence_samples(
+                hist, n_targets, self.horizons, eff_lb, future=(future if (use_fut and h_idx == 0) else None)
+            )
             meds.append(med)
             if x.shape[0] > 0:
                 all_x.append(x)
                 all_y.append(y)
+                if fws:
+                    all_fws.extend(fws)
         self.col_med = np.mean(np.vstack(meds), axis=0)
         if not all_x:
             raise ValueError("insufficient causal sequence history to train sequence model")
-        return self.inner.fit(np.vstack(all_x), np.vstack(all_y))
+        x_mat = np.vstack(all_x)
+        y_mat = np.vstack(all_y)
+        if all_fws and len(all_fws) == x_mat.shape[0]:
+            f_med, f_mean, f_std = _fit_future_scaler(all_fws)
+            self.n_fut = int(all_fws[0].shape[-1])
+            self.fut_med = f_med
+            self.fut_mean = f_mean
+            self.fut_std = f_std
+            self.future_columns = [str(c) for c in (future_columns or ())]
+            fut_feats = np.vstack([
+                np.clip(
+                    (np.where(np.isfinite(fw), fw, f_med[None, :]) - f_mean[None, :]) / f_std[None, :],
+                    -20.0,
+                    20.0,
+                ).reshape(-1)
+                for fw in all_fws
+            ])
+            x_mat = np.hstack([x_mat, fut_feats])
+        else:
+            self.n_fut = 0
+            self.future_columns = []
+            self.fut_med = np.zeros(0, dtype=np.float64)
+            self.fut_mean = np.zeros(0, dtype=np.float64)
+            self.fut_std = np.ones(0, dtype=np.float64)
+        return self.inner.fit(x_mat, y_mat)
 
-    def predict(self, history_tail: np.ndarray) -> np.ndarray:
+    def predict(
+        self,
+        history_tail: np.ndarray,
+        *,
+        future: np.ndarray | None = None,
+        future_columns: Sequence[str] | None = None,
+    ) -> np.ndarray:
         arr = np.asarray(history_tail, dtype=np.float64)
         if arr.ndim == 1:
             arr = arr[:, None]
         if arr.shape[0] > self.lookback:
             arr = arr[-self.lookback :]
         feats = _window_to_seq_features(arr, self.col_med, self.lag_offsets)
+        if self.n_fut > 0:
+            fut_norm = _normalize_predict_future(
+                future,
+                self.horizons,
+                self.n_fut,
+                self.fut_med,
+                self.fut_mean,
+                self.fut_std,
+                trained_cols=self.future_columns,
+                req_cols=future_columns or (),
+            )
+            feats = np.concatenate([feats, fut_norm.reshape(-1)], axis=0)
         pred_flat = self.inner.predict(feats[None, :]).reshape(len(self.horizons), len(self.targets))
         return pred_flat.T
 
@@ -623,11 +796,18 @@ class BuiltinSequenceModel:
         out["seq_lag_offsets"] = np.asarray(self.lag_offsets, dtype=np.int64)
         out["seq_meta"] = np.asarray([self.lookback, len(self.targets), len(self.horizons)], dtype=np.int64)
         out["seq_horizons"] = np.asarray(self.horizons, dtype=np.int64)
+        if self.n_fut > 0:
+            out["seq_fut_med"] = self.fut_med.astype(np.float64)
+            out["seq_fut_mean"] = self.fut_mean.astype(np.float64)
+            out["seq_fut_std"] = self.fut_std.astype(np.float64)
         return out
 
     @classmethod
     def from_tensors(
-        cls, tensors: Mapping[str, np.ndarray], targets: Sequence[str] | None = None
+        cls,
+        tensors: Mapping[str, np.ndarray],
+        targets: Sequence[str] | None = None,
+        future_columns: Sequence[str] | None = None,
     ) -> BuiltinSequenceModel:
         meta = tensors["seq_meta"]
         lookback, n_targets, _n_h = int(meta[0]), int(meta[1]), int(meta[2])
@@ -636,6 +816,12 @@ class BuiltinSequenceModel:
         obj = cls(tgt_names, horizons, lookback=lookback)
         obj.col_med = np.asarray(tensors["seq_col_med"], dtype=np.float64)
         obj.lag_offsets = [int(v) for v in tensors["seq_lag_offsets"].tolist()]
+        if "seq_fut_med" in tensors:
+            obj.fut_med = np.asarray(tensors["seq_fut_med"], dtype=np.float64)
+            obj.fut_mean = np.asarray(tensors["seq_fut_mean"], dtype=np.float64)
+            obj.fut_std = np.asarray(tensors["seq_fut_std"], dtype=np.float64)
+            obj.n_fut = int(obj.fut_med.size)
+            obj.future_columns = [str(c) for c in (future_columns or ())]
         inner_tensors = {k: v for k, v in tensors.items() if not k.startswith("seq_")}
         obj.inner = BuiltinRidgeMLPModel.from_tensors(inner_tensors)
         return obj
@@ -1905,6 +2091,40 @@ def _build_torch_sequence_net(
     raise ValueError(f"unsupported sequence architecture {arch!r}")
 
 
+def _wrap_torch_future_net(
+    base_net: Any,
+    n_targets: int,
+    n_fut: int,
+    cfg: Mapping[str, Any],
+) -> Any:
+    import torch  # type: ignore[import-not-found]
+    import torch.nn as nn  # type: ignore[import-not-found]
+
+    hid = max(16, int(cfg.get("future_hidden_dim", 32)))
+
+    class _FutureConditionedSeqNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.base = base_net
+            self.fut_head = nn.Sequential(
+                nn.Linear(n_fut * 2, hid),
+                nn.SiLU(),
+                nn.Linear(hid, n_targets),
+            )
+            self.fut_scale = nn.Parameter(torch.full((1, 1, n_targets), 0.1))
+
+        def forward(self, y_h: Any, ex_h: Any = None, fut_w: Any = None) -> Any:
+            base_out = self.base(y_h, ex_h)
+            if fut_w is None or fut_w.shape[-1] == 0:
+                return base_out
+            fut_mean = fut_w.mean(dim=1, keepdim=True).expand_as(fut_w)
+            fut_in = torch.cat([fut_w, fut_mean], dim=-1)
+            y_std = torch.sqrt(y_h.var(dim=1, keepdim=True, unbiased=False) + 1e-4)
+            return base_out + self.fut_head(fut_in) * self.fut_scale * y_std
+
+    return _FutureConditionedSeqNet()
+
+
 def _fit_sequence_estimator(
     trainer_id: str,
     history: np.ndarray,
@@ -1914,6 +2134,8 @@ def _fit_sequence_estimator(
     config: Mapping[str, Any],
     seed: int,
     extra_histories: Sequence[np.ndarray] | None = None,
+    future: np.ndarray | None = None,
+    future_columns: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     _seed_everything(seed)
     targets = list(spec.get("targets") or [])
@@ -1924,7 +2146,12 @@ def _fit_sequence_estimator(
     if trainer_id == "builtin_ridge_mlp":
         tgt_list = targets or [f"t{i}" for i in range(n_targets)]
         model = BuiltinSequenceModel(tgt_list, horizons, lookback=lookback, seed=seed)
-        metrics = model.fit(history, extra_histories=extra_histories)
+        metrics = model.fit(
+            history,
+            extra_histories=extra_histories,
+            future=future,
+            future_columns=future_columns,
+        )
         return {"kind": "builtin_seq", "model": model, "metrics": metrics, "backend": "numpy_seq_ridge_mlp"}
 
     if trainer_id == "chronos_lora":
@@ -1984,15 +2211,26 @@ def _fit_sequence_estimator(
 
     y_wins: list[np.ndarray] = []
     ex_wins: list[np.ndarray] = []
+    fut_wins: list[np.ndarray] = []
     y_futs: list[np.ndarray] = []
     win_scales: list[np.ndarray] = []
     hist_slices: list[tuple[int, int]] = []
+
+    fut_arr_primary: np.ndarray | None = None
+    if future is not None and len(histories) == 1:
+        raw_f = np.asarray(future, dtype=np.float64)
+        if raw_f.ndim == 1:
+            raw_f = raw_f[:, None]
+        if raw_f.shape[0] == histories[0].shape[0] and raw_f.shape[-1] > 0:
+            fut_arr_primary = raw_f
 
     for h_idx, hist in enumerate(histories):
         slice_start = len(y_wins)
         h_yw_local: list[np.ndarray] = []
         h_ew_local: list[np.ndarray] = []
+        h_fw_local: list[np.ndarray] = []
         h_yf_local: list[np.ndarray] = []
+        h_fut_arr = fut_arr_primary if h_idx == 0 else None
 
         if episodic_wells:
             # Split strictly at NaN gaps; left-pad early positions within each contiguous segment using ONLY
@@ -2025,6 +2263,8 @@ def _fit_sequence_estimator(
                             pad_ex = np.repeat(raw_ex[:1], eff_lb - raw_ex.shape[0], axis=0)
                             raw_ex = np.vstack([pad_ex, raw_ex])
                         h_ew_local.append((raw_ex - col_mean[n_targets:]) / col_std[n_targets:])
+                    if h_fut_arr is not None:
+                        h_fw_local.append(_extract_future_window(h_fut_arr, r_start + pos, horizons))
                     h_yf_local.append(fut)
         else:
             imp = np.column_stack([_causal_impute_1d(hist[:, ci], float(col_med[ci])) for ci in range(n_cols)])
@@ -2036,6 +2276,8 @@ def _fit_sequence_estimator(
                 if n_exog > 0:
                     ex_raw = imp[idx - eff_lb + 1 : idx + 1, n_targets:]
                     h_ew_local.append((ex_raw - col_mean[n_targets:]) / col_std[n_targets:])
+                if h_fut_arr is not None:
+                    h_fw_local.append(_extract_future_window(h_fut_arr, idx, horizons))
                 h_yf_local.append(fut)
 
         if h_yw_local:
@@ -2050,6 +2292,8 @@ def _fit_sequence_estimator(
             y_wins.extend(h_yw_local)
             if n_exog > 0:
                 ex_wins.extend(h_ew_local)
+            if h_fw_local:
+                fut_wins.extend(h_fw_local)
             y_futs.extend(h_yf_local)
             win_scales.append(np.broadcast_to(h_scale[None, :, :], arr_yf.shape).copy())
             hist_slices.append((slice_start, len(y_wins)))
@@ -2062,10 +2306,35 @@ def _fit_sequence_estimator(
     yf = np.asarray(y_futs, dtype=np.float32)
     sw = np.concatenate(win_scales, axis=0).astype(np.float32)
 
+    has_future = len(fut_wins) == len(y_wins) and len(fut_wins) > 0
+    if has_future:
+        fut_med, fut_mean, fut_std = _fit_future_scaler(fut_wins)
+        n_fut = int(fut_wins[0].shape[-1])
+        fw = np.asarray(
+            [
+                np.clip(
+                    (np.where(np.isfinite(w), w, fut_med[None, :]) - fut_mean[None, :]) / fut_std[None, :],
+                    -20.0,
+                    20.0,
+                )
+                for w in fut_wins
+            ],
+            dtype=np.float32,
+        )
+        eff_fut_cols = [str(c) for c in (future_columns or ())]
+    else:
+        n_fut = 0
+        fut_med = np.zeros(0, dtype=np.float64)
+        fut_mean = np.zeros(0, dtype=np.float64)
+        fut_std = np.ones(0, dtype=np.float64)
+        fw = np.zeros((len(y_wins), len(horizons), 0), dtype=np.float32)
+        eff_fut_cols = []
+
     dev = torch.device(device)
-    net = _build_torch_sequence_net(
+    base_net = _build_torch_sequence_net(
         trainer_id, eff_lb, n_targets, n_exog, len(horizons), config, horizons=horizons
-    ).to(dev)
+    )
+    net = (_wrap_torch_future_net(base_net, n_targets, n_fut, config) if n_fut > 0 else base_net).to(dev)
     epochs = int(config.get("epochs", 60))
     lr = float(config.get("lr", 1e-3))
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-3)
@@ -2097,18 +2366,21 @@ def _fit_sequence_estimator(
         va_sel = np.asarray(va_idx_list, dtype=np.int64)
         yt_w = torch.tensor(yw[tr_sel], dtype=torch.float32, device=dev)
         et_w = torch.tensor(ew[tr_sel], dtype=torch.float32, device=dev)
+        ft_w = torch.tensor(fw[tr_sel], dtype=torch.float32, device=dev) if n_fut > 0 else None
         yt_f = torch.tensor(yf[tr_sel], dtype=torch.float32, device=dev)
         yt_s = torch.tensor(sw[tr_sel], dtype=torch.float32, device=dev)
         yv_w = torch.tensor(yw[va_sel], dtype=torch.float32, device=dev)
         ev_w = torch.tensor(ew[va_sel], dtype=torch.float32, device=dev)
+        fv_w = torch.tensor(fw[va_sel], dtype=torch.float32, device=dev) if n_fut > 0 else None
         yv_f = torch.tensor(yf[va_sel], dtype=torch.float32, device=dev)
         yv_s = torch.tensor(sw[va_sel], dtype=torch.float32, device=dev)
     else:
         yt_w = torch.tensor(yw, dtype=torch.float32, device=dev)
         et_w = torch.tensor(ew, dtype=torch.float32, device=dev)
+        ft_w = torch.tensor(fw, dtype=torch.float32, device=dev) if n_fut > 0 else None
         yt_f = torch.tensor(yf, dtype=torch.float32, device=dev)
         yt_s = torch.tensor(sw, dtype=torch.float32, device=dev)
-        yv_w = ev_w = yv_f = yv_s = None
+        yv_w = ev_w = fv_w = yv_f = yv_s = None
 
     bs = min(64, max(8, yt_w.shape[0] // 4))
     last_loss = 0.0
@@ -2121,7 +2393,7 @@ def _fit_sequence_estimator(
         perm = torch.randperm(yt_w.shape[0], device=dev)
         for s in range(0, yt_w.shape[0], bs):
             idx = perm[s : s + bs]
-            pred = net(yt_w[idx], et_w[idx])
+            pred = net(yt_w[idx], et_w[idx], ft_w[idx]) if ft_w is not None else net(yt_w[idx], et_w[idx])
             loss = _norm_mse(pred, yt_f[idx], yt_s[idx])
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -2131,7 +2403,8 @@ def _fit_sequence_estimator(
         if yv_w is not None and ev_w is not None and yv_f is not None and yv_s is not None:
             net.eval()
             with torch.no_grad():
-                val_loss = float(_norm_mse(net(yv_w, ev_w), yv_f, yv_s).item())
+                val_pred = net(yv_w, ev_w, fv_w) if fv_w is not None else net(yv_w, ev_w)
+                val_loss = float(_norm_mse(val_pred, yv_f, yv_s).item())
             if val_loss + 1e-6 < best_val:
                 best_val = val_loss
                 best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
@@ -2146,7 +2419,9 @@ def _fit_sequence_estimator(
     return {
         "kind": "torch_seq", "arch": trainer_id, "net": net, "device": device,
         "targets": targets or [f"t{i}" for i in range(n_targets)], "horizons": horizons,
-        "lookback": eff_lb, "n_targets": n_targets, "n_exog": n_exog,
+        "lookback": eff_lb, "n_targets": n_targets, "n_exog": n_exog, "n_fut": n_fut,
+        "future_columns": eff_fut_cols,
+        "fut_med": fut_med, "fut_mean": fut_mean, "fut_std": fut_std,
         "episodic_wells": bool(episodic_wells),
         "col_med": col_med, "col_mean": col_mean, "col_std": col_std, "arch_cfg": dict(config),
         "metrics": {
@@ -2158,10 +2433,16 @@ def _fit_sequence_estimator(
     }
 
 
-def _predict_sequence_entry(entry: Mapping[str, Any], history_tail: np.ndarray) -> np.ndarray:
+def _predict_sequence_entry(
+    entry: Mapping[str, Any],
+    history_tail: np.ndarray,
+    *,
+    future: np.ndarray | None = None,
+    future_columns: Sequence[str] | None = None,
+) -> np.ndarray:
     kind = entry["kind"]
     if kind == "builtin_seq":
-        return entry["model"].predict(history_tail)
+        return entry["model"].predict(history_tail, future=future, future_columns=future_columns)
     if kind == "torch_seq":
         import torch  # type: ignore[import-not-found]
 
@@ -2173,6 +2454,7 @@ def _predict_sequence_entry(entry: Mapping[str, Any], history_tail: np.ndarray) 
         lb = int(entry["lookback"])
         n_targets = int(entry["n_targets"])
         n_exog = int(entry["n_exog"])
+        n_fut = int(entry.get("n_fut", 0))
         col_med = entry["col_med"]
         if arr.shape[1] != col_med.shape[0]:
             raise ValueError(
@@ -2214,7 +2496,24 @@ def _predict_sequence_entry(entry: Mapping[str, Any], history_tail: np.ndarray) 
         net = entry["net"]
         net.eval()
         with torch.no_grad():
-            pred = net(torch.tensor(yw, device=dev), torch.tensor(ex, device=dev)).cpu().numpy()[0]
+            if n_fut > 0:
+                fut_norm = _normalize_predict_future(
+                    future,
+                    entry["horizons"],
+                    n_fut,
+                    entry["fut_med"],
+                    entry["fut_mean"],
+                    entry["fut_std"],
+                    trained_cols=entry.get("future_columns") or (),
+                    req_cols=future_columns or (),
+                ).astype(np.float32)[None, :, :]
+                pred = net(
+                    torch.tensor(yw, device=dev),
+                    torch.tensor(ex, device=dev),
+                    torch.tensor(fut_norm, device=dev),
+                ).cpu().numpy()[0]
+            else:
+                pred = net(torch.tensor(yw, device=dev), torch.tensor(ex, device=dev)).cpu().numpy()[0]
         return pred.T.astype(np.float64)
     raise ValueError(f"unknown sequence handle kind {kind!r}")
 
@@ -2253,8 +2552,18 @@ def _save_standalone_artifact(
             raise ValueError("sequence standalone training requires 'history' (or 'history_0', ...) arrays")
         primary = arrays[hist_keys[0]]
         extras = [arrays[k] for k in hist_keys[1:]]
+        fut_in = arrays.get("future") if not extras else None
+        fut_cols_in = list((spec or {}).get("known_future_columns") or ()) if fut_in is not None else None
         entry = _fit_sequence_estimator(
-            trainer, primary, dict(spec or {}), device=device, config=config, seed=seed, extra_histories=extras,
+            trainer,
+            primary,
+            dict(spec or {}),
+            device=device,
+            config=config,
+            seed=seed,
+            extra_histories=extras,
+            future=fut_in,
+            future_columns=fut_cols_in,
         )
         wpath = output_dir / "weights.safetensors"
         if entry["kind"] == "builtin_seq":
@@ -2264,15 +2573,22 @@ def _save_standalone_artifact(
                 "lookback": entry["model"].lookback,
                 "targets": entry["model"].targets,
                 "horizons": entry["model"].horizons,
+                **({"future_columns": entry["model"].future_columns} if entry["model"].future_columns else {}),
             }
         else:
             tensors = {f"state.{k}": v.detach().cpu().numpy() for k, v in entry["net"].state_dict().items()}
             tensors["col_med"] = entry["col_med"].astype(np.float64)
             tensors["col_mean"] = entry["col_mean"].astype(np.float64)
             tensors["col_std"] = entry["col_std"].astype(np.float64)
+            if int(entry.get("n_fut", 0)) > 0:
+                tensors["fut_med"] = entry["fut_med"].astype(np.float64)
+                tensors["fut_mean"] = entry["fut_mean"].astype(np.float64)
+                tensors["fut_std"] = entry["fut_std"].astype(np.float64)
             _save_safetensors(wpath, tensors, metadata={"trainer": trainer, "kind": "torch_seq"})
             saved_cfg = {
                 **config, "lookback": entry["lookback"], "n_targets": entry["n_targets"], "n_exog": entry["n_exog"],
+                "n_fut": int(entry.get("n_fut", 0)),
+                "future_columns": list(entry.get("future_columns") or ()),
                 "targets": entry["targets"], "horizons": entry["horizons"],
                 "episodic_wells": bool(entry.get("episodic_wells", False)),
             }
@@ -2396,12 +2712,85 @@ def _load_torch_state_dict(net: Any, tensors: Mapping[str, np.ndarray]) -> Any:
     return net
 
 
+_ONNX_TYPE_TO_NP: dict[str, Any] = {
+    "tensor(float)": np.float32,
+    "tensor(double)": np.float64,
+    "tensor(float16)": np.float16,
+    "tensor(int64)": np.int64,
+    "tensor(int32)": np.int32,
+    "tensor(int16)": np.int16,
+    "tensor(int8)": np.int8,
+    "tensor(uint8)": np.uint8,
+    "tensor(bool)": np.bool_,
+}
+
+
+def _resolve_onnx_feed(
+    input_specs: Sequence[tuple[str, str, list[Any]]],
+    arrays: Mapping[str, np.ndarray],
+) -> tuple[dict[str, np.ndarray], bool]:
+    if not input_specs:
+        return {}, False
+    if not arrays:
+        raise ValueError("ONNX inference requires at least one input array")
+    past_aliases = ("X_test", "history_tail", "history", "x", "x_past", "past", "input", "inputs", "payload")
+    future_aliases = ("future", "future_known", "future_covariates", "x_future", "known_future")
+    used_keys: set[str] = set()
+    feed: dict[str, np.ndarray] = {}
+    added_batch = False
+
+    def _pick_key(inp_name: str, is_single: bool) -> str | None:
+        if inp_name in arrays and inp_name not in used_keys:
+            return inp_name
+        if is_single:
+            for cand in past_aliases:
+                if cand in arrays:
+                    return cand
+            return next(iter(arrays))
+        lowered = inp_name.lower()
+        if "fut" in lowered:
+            for cand in future_aliases:
+                if cand in arrays and cand not in used_keys:
+                    return cand
+        else:
+            for cand in past_aliases:
+                if cand in arrays and cand not in used_keys:
+                    return cand
+        for k in arrays:
+            if k not in used_keys:
+                return k
+        return None
+
+    is_single = len(input_specs) == 1
+    for inp_name, inp_type, inp_shape in input_specs:
+        chosen = _pick_key(inp_name, is_single)
+        if chosen is None:
+            raise ValueError(
+                f"ONNX model requires input {inp_name!r}; provided array keys: {sorted(arrays)}"
+            )
+        used_keys.add(chosen)
+        np_dt = _ONNX_TYPE_TO_NP.get(inp_type, np.float32)
+        arr = np.asarray(arrays[chosen], dtype=np_dt)
+        expected_rank = len(inp_shape)
+        if expected_rank > 0 and arr.ndim == expected_rank - 1:
+            arr = arr[None, ...]
+            added_batch = True
+        feed[inp_name] = np.ascontiguousarray(arr)
+    return feed, added_batch
+
+
 def _load_artifact_model_cached(
     weights_path: Path,
     manifest: Mapping[str, Any],
     device: str,
 ) -> dict[str, Any]:
     """Load an immutable artifact model once and keep it in an in-memory LRU cache inside the worker."""
+
+    if manifest.get("model_def_file") or str(manifest.get("inference_track") or "").strip().lower() == "sandbox_py":
+        raise PermissionError(
+            "sandbox_py artifacts with model_def.py must execute in sandbox.confine_model_inference, "
+            "never inside resident worker_main.py"
+        )
 
     st = weights_path.stat()
     cache_key = (str(weights_path), int(st.st_mtime_ns), int(st.st_size), int(st.st_ino), str(device))
@@ -2424,7 +2813,11 @@ def _load_artifact_model_cached(
             loaded = {"kind": "builtin_ridge_mlp", "model": BuiltinRidgeMLPModel.from_tensors(tensors)}
         elif mkind == "builtin_seq" or "seq_meta" in tensors:
             trained_targets = list(cfg.get("targets") or [])
-            seq_model = BuiltinSequenceModel.from_tensors(tensors, targets=trained_targets or None)
+            seq_model = BuiltinSequenceModel.from_tensors(
+                tensors,
+                targets=trained_targets or None,
+                future_columns=cfg.get("future_columns") or None,
+            )
             loaded = {"kind": "builtin_seq", "model": seq_model}
         elif mkind == "pytorch_tabm":
             import torch  # type: ignore[import-not-found]
@@ -2454,13 +2847,13 @@ def _load_artifact_model_cached(
             dev = torch.device(device)
             trained_targets = list(cfg.get("targets") or [])
             trained_horizons = [int(h) for h in (cfg.get("horizons") or [1])]
-            net = _load_torch_state_dict(
-                _build_torch_sequence_net(
-                    trainer, int(cfg["lookback"]), int(cfg["n_targets"]), int(cfg["n_exog"]),
-                    len(trained_horizons), cfg, horizons=trained_horizons,
-                ).to(dev),
-                tensors,
+            n_fut = int(cfg.get("n_fut", 0))
+            base_net = _build_torch_sequence_net(
+                trainer, int(cfg["lookback"]), int(cfg["n_targets"]), int(cfg["n_exog"]),
+                len(trained_horizons), cfg, horizons=trained_horizons,
             )
+            seq_net = _wrap_torch_future_net(base_net, int(cfg["n_targets"]), n_fut, cfg) if n_fut > 0 else base_net
+            net = _load_torch_state_dict(seq_net.to(dev), tensors)
             loaded = {
                 "kind": "torch_seq",
                 "uses_torch": True,
@@ -2470,12 +2863,61 @@ def _load_artifact_model_cached(
                     "kind": "torch_seq", "net": net, "device": device,
                     "targets": trained_targets, "horizons": trained_horizons,
                     "lookback": int(cfg["lookback"]), "n_targets": int(cfg["n_targets"]), "n_exog": int(cfg["n_exog"]),
+                    "n_fut": n_fut,
+                    "future_columns": list(cfg.get("future_columns") or ()),
+                    "fut_med": tensors.get("fut_med", np.zeros(0, dtype=np.float64)),
+                    "fut_mean": tensors.get("fut_mean", np.zeros(0, dtype=np.float64)),
+                    "fut_std": tensors.get("fut_std", np.ones(0, dtype=np.float64)),
                     "episodic_wells": bool(cfg.get("episodic_wells", False)),
                     "col_med": tensors["col_med"], "col_mean": tensors["col_mean"], "col_std": tensors["col_std"],
                 },
             }
         else:
             raise ValueError(f"unrecognized SafeTensors artifact metadata kind={mkind!r}")
+    elif suffix == ".onnx":
+        import onnxruntime as ort  # type: ignore[import-not-found]
+
+        sess_opts = ort.SessionOptions()
+        raw_threads = os.environ.get("OMP_NUM_THREADS", "1").strip()
+        n_threads = int(raw_threads) if raw_threads.isdigit() and int(raw_threads) > 0 else 1
+        with contextlib.suppress(Exception):
+            sess_opts.intra_op_num_threads = n_threads
+            sess_opts.inter_op_num_threads = 1
+        providers = ["CPUExecutionProvider"]
+        if (
+            device == "cuda"
+            and bool(cfg.get("onnx_use_cuda", False))
+            and "CUDAExecutionProvider" in (ort.get_available_providers() or [])
+        ):
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        try:
+            sess = ort.InferenceSession(str(weights_path), sess_options=sess_opts, providers=providers)
+        except Exception:
+            if providers != ["CPUExecutionProvider"]:
+                sess = ort.InferenceSession(
+                    str(weights_path), sess_options=sess_opts, providers=["CPUExecutionProvider"]
+                )
+            else:
+                raise
+        input_specs = [
+            (str(inp.name), str(getattr(inp, "type", "tensor(float)")), list(getattr(inp, "shape", ()) or ()))
+            for inp in sess.get_inputs()
+        ]
+        output_names = [str(out.name) for out in sess.get_outputs()]
+        fschema = dict(manifest.get("feature_schema") or {})
+        trained_targets = list(cfg.get("targets") or fschema.get("targets") or [])
+        trained_horizons = [int(h) for h in (cfg.get("horizons") or fschema.get("horizons") or [])]
+        loaded = {
+            "kind": "onnx",
+            "session": sess,
+            "inputs": input_specs,
+            "outputs": output_names,
+            "trained_targets": trained_targets,
+            "trained_horizons": trained_horizons,
+            "output_kind": str(cfg.get("output_kind") or ""),
+            "output_layout": str(cfg.get("output_layout") or ""),
+            "manifest_kind": str(manifest.get("kind") or ""),
+        }
     elif suffix == ".lgb":
         import lightgbm as lgb  # type: ignore[import-not-found]
 
@@ -2536,7 +2978,11 @@ def _predict_from_artifact(
             else arrays.get("payload", next(iter(arrays.values())))
         )
         seq_model = loaded["model"]
-        fc_raw = seq_model.predict(hist)
+        fc_raw = seq_model.predict(
+            hist,
+            future=arrays.get("future"),
+            future_columns=(spec or {}).get("known_future_columns") if isinstance(spec, Mapping) else None,
+        )
         fc, out_targets, out_horizons = _select_artifact_forecasts(
             fc_raw, seq_model.targets, seq_model.horizons, spec
         )
@@ -2554,13 +3000,59 @@ def _predict_from_artifact(
             if "history_tail" in arrays
             else arrays.get("payload", next(iter(arrays.values())))
         )
-        fc_raw = _predict_sequence_entry(loaded["entry"], hist)
+        fc_raw = _predict_sequence_entry(
+            loaded["entry"],
+            hist,
+            future=arrays.get("future"),
+            future_columns=(spec or {}).get("known_future_columns") if isinstance(spec, Mapping) else None,
+        )
         fc, out_targets, out_horizons = _select_artifact_forecasts(
             fc_raw, loaded["trained_targets"], loaded["trained_horizons"], spec
         )
         return {"forecasts": fc}, {
             "output_kind": "forecasts", "targets": out_targets, "horizons": out_horizons,
         }
+
+    if kind == "onnx":
+        feed, added_batch = _resolve_onnx_feed(loaded["inputs"], arrays)
+        raw_outs = loaded["session"].run(None, feed)
+        pred = np.asarray(raw_outs[0], dtype=np.float64)
+        explicit_kind = loaded["output_kind"].lower()
+        tr_targets = list(loaded["trained_targets"])
+        tr_horizons = list(loaded["trained_horizons"])
+        is_seq_forecast = explicit_kind == "forecasts" or (
+            explicit_kind != "array"
+            and (
+                loaded["manifest_kind"].startswith("sequence")
+                or (
+                    bool(tr_targets)
+                    and bool(tr_horizons)
+                    and spec is not None
+                    and bool(spec.get("targets"))
+                )
+            )
+        )
+        if is_seq_forecast:
+            fc_mat = pred[0] if (pred.ndim == 3 and pred.shape[0] == 1) else pred
+            eff_targets = tr_targets or list((spec or {}).get("targets") or [])
+            eff_horizons = tr_horizons or [int(h) for h in ((spec or {}).get("horizons") or [])]
+            if fc_mat.ndim == 2 and (
+                loaded["output_layout"] == "horizons_first"
+                or (
+                    len(eff_horizons) > 0
+                    and len(eff_targets) > 0
+                    and len(eff_horizons) != len(eff_targets)
+                    and fc_mat.shape == (len(eff_horizons), len(eff_targets))
+                )
+            ):
+                fc_mat = fc_mat.T
+            fc, out_targets, out_horizons = _select_artifact_forecasts(fc_mat, eff_targets, eff_horizons, spec)
+            return {"forecasts": fc}, {
+                "output_kind": "forecasts", "targets": out_targets, "horizons": out_horizons,
+            }
+        if added_batch and pred.ndim >= 2 and pred.shape[0] == 1:
+            pred = pred.reshape(1) if (pred.ndim == 2 and pred.shape[1] == 1) else pred[0]
+        return {"predictions": pred}, {"output_kind": "array"}
 
     if kind in ("lgb", "ubj", "cbm"):
         x_in = arrays.get("X_test") if "X_test" in arrays else arrays.get("payload", next(iter(arrays.values())))
@@ -2778,8 +3270,14 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
         arrays = _load_npz(msg["req_ipc"])
         sid = str(msg.get("session_id") or "default")
         entry = _fit_sequence_estimator(
-            str(msg["trainer_id"]), arrays["history"], msg.get("spec") or {},
-            device=req_dev, config=msg.get("config") or {}, seed=int(msg.get("seed", 0)),
+            str(msg["trainer_id"]),
+            arrays["history"],
+            msg.get("spec") or {},
+            device=req_dev,
+            config=msg.get("config") or {},
+            seed=int(msg.get("seed", 0)),
+            future=arrays.get("future"),
+            future_columns=msg.get("future_columns"),
         )
         handle = f"seq_{uuid.uuid4().hex[:16]}"
         _SESSIONS.setdefault(sid, {})[handle] = entry
@@ -2792,7 +3290,12 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
         if entry is None:
             raise KeyError(f"unknown or expired sequence handle {handle!r}")
         arrays = _load_npz(msg["req_ipc"])
-        fc = _predict_sequence_entry(entry, arrays["history_tail"])
+        fc = _predict_sequence_entry(
+            entry,
+            arrays["history_tail"],
+            future=arrays.get("future"),
+            future_columns=msg.get("future_columns"),
+        )
         _save_npz(msg["resp_ipc"], {"forecasts": fc})
         targets = entry["model"].targets if entry["kind"] == "builtin_seq" else list(entry.get("targets") or [])
         horizons = entry["model"].horizons if entry["kind"] == "builtin_seq" else list(entry.get("horizons") or [])

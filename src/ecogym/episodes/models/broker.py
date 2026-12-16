@@ -12,16 +12,19 @@ Security & anti-leakage invariants:
 
 from __future__ import annotations
 
+import ast
 import atexit
 import base64
 import collections
 import contextlib
+import hashlib
 import hmac
 import io
 import json
 import math
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -39,7 +42,18 @@ import numpy as np
 
 from ...kernel.canonical import jsonable
 from ...protocol.partitions import SEALED_STAGES
-from .artifacts import MAX_STAGE_STANDALONE, ArtifactError, ArtifactStore, _safe_rmtree_child
+from .. import sandbox as _sandbox
+from .artifacts import (
+    ALLOWED_WEIGHT_SUFFIXES,
+    FORBIDDEN_WEIGHT_SUFFIXES,
+    MAX_MODEL_DEF_BYTES,
+    MAX_STAGE_STANDALONE,
+    MODEL_DEF_FILENAME,
+    ArtifactError,
+    ArtifactStore,
+    _safe_rmtree_child,
+    load_weight_tensors,
+)
 from .cache import ModelCache, canonical_hash
 from .catalog import ALL_MODEL_TOOLS, resolve_model_python
 from .config import ModelToolsContext
@@ -51,12 +65,50 @@ IPC_DIRNAME = "_ecogym_ipc"
 INLINE_IPC_MAX_BYTES = 65536  # 64 KB: inline small prediction arrays in JSON (no .npz write/chmod)
 MAX_HTTP_BODY_BYTES = 64 * 1024 * 1024  # 64 MB cap for loopback Agent HTTP
 DEFAULT_MAX_TSFM_COVARIATES = 10
-WARMUP_FAILURE_TTL = 1800.0
+WARMUP_FAILURE_TTL = 300.0
+WARMUP_TIMEOUT_FAILURE_TTL = 120.0
 _STAGE_LRU_MAX = 64
 _ARTIFACT_PRED_LRU_MAX = 4096
+_SANDBOX_INFER_LRU_MAX = 4
 
 _CPU_ONLY_MODELS: frozenset[str] = frozenset({"builtin_ridge_mlp", "lightgbm", "xgboost", "catboost"})
 _CPU_ARTIFACT_SUFFIXES: frozenset[str] = frozenset({".lgb", ".ubj", ".cbm", ".npz"})
+
+
+class WarmupCircuitBreakerOpen(RuntimeError):
+    """Raised when a TSFM stage warmup is blocked by an open negative-cache circuit breaker."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        model_id: str,
+        stage: str,
+        stage_key: str,
+        retry_after_seconds: float,
+        original_error: str,
+        failed_timeout: float | None = None,
+        is_timeout: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.model_id = str(model_id)
+        self.stage = str(stage)
+        self.stage_key = str(stage_key)
+        self.retry_after_seconds = max(0.0, float(retry_after_seconds))
+        self.original_error = str(original_error)
+        self.failed_timeout = failed_timeout
+        self.is_timeout = bool(is_timeout)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model_id": self.model_id,
+            "stage": self.stage,
+            "stage_key": self.stage_key,
+            "retry_after_seconds": round(self.retry_after_seconds, 2),
+            "original_error": self.original_error,
+            "failed_timeout": self.failed_timeout,
+            "is_timeout": self.is_timeout,
+        }
 
 _FALLBACK_GPU_LOCK = threading.Lock()
 _FALLBACK_CPU_MODEL_LOCK = threading.Lock()
@@ -160,6 +212,9 @@ def _classify_worker_lane(op: str, meta: Mapping[str, Any]) -> str:
         suffix = Path(wpath).suffix.lower() if wpath else ""
         manifest = meta.get("manifest") if isinstance(meta.get("manifest"), Mapping) else {}
         trainer = str(manifest.get("trainer") or "")
+        cfg = manifest.get("config") if isinstance(manifest.get("config"), Mapping) else {}
+        if suffix == ".onnx" and not bool(cfg.get("onnx_use_cuda", False)):
+            return "cpu"
         if suffix in _CPU_ARTIFACT_SUFFIXES or trainer == "builtin_ridge_mlp":
             return "cpu"
         return "gpu"
@@ -1045,6 +1100,847 @@ class _ResidentWorker:
             self._kill_locked()
 
 
+_SANDBOX_RUNTIME_CACHE_LOCK = threading.Lock()
+_SANDBOX_RUNTIME_CACHE: dict[str, _sandbox.Runtime] = {}
+
+
+def _sandbox_runtime_for(python_exe: Path) -> _sandbox.Runtime:
+    key = str(Path(python_exe).expanduser())
+    with _SANDBOX_RUNTIME_CACHE_LOCK:
+        cached = _SANDBOX_RUNTIME_CACHE.get(key)
+        if cached is not None:
+            return cached
+    py_path = Path(python_exe).expanduser()
+    try:
+        roots = _sandbox._probe_python_roots(py_path)
+    except Exception:
+        roots = (py_path.resolve().parent.parent,)
+    links = tuple(dict.fromkeys(_sandbox.symlinks(py_path)))
+    rt = _sandbox.Runtime(
+        python=py_path,
+        python_roots=roots,
+        node_root=None,
+        dsh=None,
+        links=links,
+        model_python=py_path,
+        model_python_roots=roots,
+    )
+    with _SANDBOX_RUNTIME_CACHE_LOCK:
+        _SANDBOX_RUNTIME_CACHE[key] = rt
+    return rt
+
+
+def _stage_readonly_dir(dest: Path, files: Mapping[str, Path | bytes]) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    os.chmod(dest, 0o755)
+    for rel_name, src in sorted(files.items()):
+        clean = str(rel_name).strip()
+        if not clean or "/" in clean or "\\" in clean or ".." in clean:
+            raise ValueError(f"invalid staged filename {rel_name!r}")
+        target = dest / clean
+        if isinstance(src, (bytes, bytearray)):
+            target.write_bytes(bytes(src))
+        else:
+            shutil.copyfile(Path(src), target)
+        os.chmod(target, 0o444)
+    os.chmod(dest, 0o555)
+    return dest
+
+
+def _cleanup_readonly_tree(path: Path | None, parent: Path) -> None:
+    if path is None or not path.exists():
+        return
+    resolved_parent = parent.resolve()
+    resolved_path = path.resolve()
+    if resolved_path == resolved_parent or not resolved_path.is_relative_to(resolved_parent):
+        return
+    for dirpath, _dirnames, _filenames in os.walk(resolved_path, followlinks=False):
+        with contextlib.suppress(OSError):
+            os.chmod(dirpath, 0o700)
+    with contextlib.suppress(ArtifactError, OSError):
+        _safe_rmtree_child(resolved_path, resolved_parent)
+
+
+_SANDBOX_MODEL_DEF_RUNNER = r'''#!/usr/bin/env python3
+"""Self-contained no-network Track-2 model_def.py inference runner."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib.util
+import inspect
+import json
+import math
+import os
+import sys
+import traceback
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+os.environ["MPLBACKEND"] = "Agg"
+
+
+def _load_npz(path: Path) -> dict[str, np.ndarray]:
+    out: dict[str, np.ndarray] = {}
+    with np.load(path, allow_pickle=False) as loaded:
+        for k in loaded.files:
+            arr = loaded[k].copy()
+            if arr.dtype == object:
+                raise ValueError(f"object dtype array {k!r} is forbidden")
+            out[k] = arr
+    return out
+
+
+def _save_npz(path: Path, arrays: Mapping[str, np.ndarray]) -> None:
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    clean = {}
+    for k, v in arrays.items():
+        arr = np.asarray(v)
+        if arr.dtype == object:
+            raise ValueError(f"object dtype array {k!r} is forbidden")
+        clean[str(k)] = arr
+    try:
+        with tmp.open("wb") as stream:
+            np.savez(stream, **clean)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+
+
+def _json_safe_forecasts(raw: Mapping[str, Any]) -> dict[str, list[float | None]]:
+    out: dict[str, list[float | None]] = {}
+    for k, vals in raw.items():
+        arr = np.asarray(vals, dtype=np.float64).reshape(-1)
+        out[str(k)] = [float(v) if math.isfinite(float(v)) else None for v in arr.tolist()]
+    return out
+
+
+def _call_predict(
+    fn: Any, weights_path: str, arrays: dict[str, np.ndarray], manifest: dict[str, Any], spec: Any
+) -> Any:
+    sig = inspect.signature(fn)
+    params = list(sig.parameters.values())
+    has_var = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    pos_count = sum(
+        1 for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    if has_var or pos_count >= 4:
+        return fn(weights_path, arrays, manifest, spec)
+    if pos_count == 3:
+        return fn(weights_path, arrays, manifest)
+    if pos_count == 2:
+        return fn(weights_path, arrays)
+    return fn(weights_path, arrays, manifest, spec)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--artifact-dir", required=True)
+    args = parser.parse_args()
+
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    proto = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr
+
+    def send(obj: Mapping[str, Any]) -> None:
+        proto.write(json.dumps(obj, allow_nan=False) + "\n")
+        proto.flush()
+
+    art_dir = Path(args.artifact_dir).resolve()
+    manifest = json.loads((art_dir / "manifest.json").read_text(encoding="utf-8"))
+    weights_path = str((art_dir / manifest["weights_file"]).resolve())
+    md_path = art_dir / "model_def.py"
+    if not md_path.is_file():
+        raise FileNotFoundError(f"missing model_def.py in {art_dir}")
+    mod_spec = importlib.util.spec_from_file_location("_ecogym_model_def", str(md_path))
+    if mod_spec is None or mod_spec.loader is None:
+        raise RuntimeError(f"failed to load module spec from {md_path}")
+    mod = importlib.util.module_from_spec(mod_spec)
+    mod_spec.loader.exec_module(mod)
+    predict_fn = getattr(mod, "predict", None)
+    if not callable(predict_fn):
+        raise AttributeError("model_def.py must define a callable predict(weights_path, arrays, manifest, spec)")
+
+    send({"op": "ready", "pid": os.getpid()})
+    for line in sys.stdin:
+        text = line.strip()
+        if not text:
+            continue
+        req_id = None
+        try:
+            msg = json.loads(text)
+            req_id = msg.get("id")
+            op = msg.get("op")
+            if op == "shutdown":
+                send({"id": req_id, "ok": True, "result": {"shutdown": True}})
+                return 0
+            if op != "predict":
+                raise ValueError(f"unknown op {op!r}")
+            arrays = _load_npz(Path(msg["req_ipc"]))
+            out = _call_predict(predict_fn, weights_path, arrays, manifest, msg.get("spec"))
+            if isinstance(out, Mapping):
+                send({
+                    "id": req_id,
+                    "ok": True,
+                    "result": {"output_kind": "forecasts", "forecasts": _json_safe_forecasts(out)},
+                })
+            else:
+                arr = np.asarray(out, dtype=np.float64)
+                if arr.dtype == object:
+                    raise ValueError("model_def.predict returned forbidden object array")
+                _save_npz(Path(msg["resp_ipc"]), {"predictions": arr})
+                send({
+                    "id": req_id,
+                    "ok": True,
+                    "result": {"output_kind": "array", "shape": list(arr.shape)},
+                })
+        except Exception as exc:
+            send({
+                "id": req_id,
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}"[:2000],
+                "trace": traceback.format_exc()[-2000:],
+            })
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+_SANDBOX_CUSTOM_FIT_RUNNER = r'''#!/usr/bin/env python3
+"""Self-contained no-network single-task causal fit_custom_model runner."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib.util
+import inspect
+import json
+import os
+import shutil
+import struct
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+os.environ["MPLBACKEND"] = "Agg"
+
+_ALLOWED_SUFFIXES = frozenset({".safetensors", ".npz", ".onnx"})
+_DTYPE_TO_ST = {
+    "float64": ("F64", "<f8"),
+    "float32": ("F32", "<f4"),
+    "float16": ("F16", "<f2"),
+    "int64": ("I64", "<i8"),
+    "int32": ("I32", "<i4"),
+    "int16": ("I16", "<i2"),
+    "int8": ("I8", "|i1"),
+    "uint64": ("U64", "<u8"),
+    "uint32": ("U32", "<u4"),
+    "uint16": ("U16", "<u2"),
+    "uint8": ("U8", "|u1"),
+    "bool": ("BOOL", "|b1"),
+}
+
+
+def _to_numpy(val: Any) -> np.ndarray:
+    if hasattr(val, "detach") and hasattr(val, "cpu") and hasattr(val, "numpy"):
+        arr = val.detach().cpu().numpy()
+    else:
+        arr = np.asarray(val)
+    if arr.dtype == object:
+        raise ValueError("object dtype tensor is forbidden in pickle-free custom model weights")
+    return arr
+
+
+def _save_safetensors(path: Path, tensors: Mapping[str, Any]) -> None:
+    header: dict[str, Any] = {}
+    chunks: list[bytes] = []
+    offset = 0
+    for name in sorted(tensors):
+        arr = _to_numpy(tensors[name])
+        dt_name = arr.dtype.name
+        if dt_name not in _DTYPE_TO_ST:
+            raise ValueError(f"unsupported SafeTensors dtype {dt_name!r} for tensor {name!r}")
+        st_code, le_dt = _DTYPE_TO_ST[dt_name]
+        raw = np.ascontiguousarray(arr, dtype=le_dt).tobytes()
+        end = offset + len(raw)
+        header[str(name)] = {"dtype": st_code, "shape": list(arr.shape), "data_offsets": [offset, end]}
+        chunks.append(raw)
+        offset = end
+    header_bytes = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    header_bytes += b" " * ((8 - (len(header_bytes) % 8)) % 8)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as stream:
+        stream.write(struct.pack("<Q", len(header_bytes)))
+        stream.write(header_bytes)
+        for chunk in chunks:
+            stream.write(chunk)
+
+
+def _detect_device() -> str:
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            return "cuda"
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return "mps"
+    except Exception:
+        pass
+    return "cpu"
+
+
+def _call_fit(fn: Any, history: np.ndarray, spec: dict[str, Any], future: Any, config: dict[str, Any]) -> Any:
+    sig = inspect.signature(fn)
+    params = list(sig.parameters.values())
+    has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    param_names = {p.name for p in params}
+    pos_count = sum(
+        1 for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    if has_var_pos or pos_count >= 4:
+        return fn(history, spec, future, config)
+    kwargs: dict[str, Any] = {}
+    if pos_count == 3:
+        if "config" in param_names or has_var_kw:
+            kwargs["config"] = config
+        if "future" in param_names:
+            return fn(history, spec, future=future, **kwargs)
+        if "config" in param_names:
+            return fn(history, spec, config)
+        return fn(history, spec, future)
+    if pos_count == 2:
+        if "future" in param_names or has_var_kw:
+            kwargs["future"] = future
+        if "config" in param_names or has_var_kw:
+            kwargs["config"] = config
+        return fn(history, spec, **kwargs)
+    return fn(history, spec, future, config)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--script", required=True)
+    parser.add_argument("--input-npz", required=True)
+    parser.add_argument("--meta-json", required=True)
+    parser.add_argument("--output-dir", required=True)
+    args = parser.parse_args()
+
+    out_dir = Path(args.output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    work_root = out_dir.parent.resolve()
+
+    mod_spec = importlib.util.spec_from_file_location("_ecogym_custom_model", str(args.script))
+    if mod_spec is None or mod_spec.loader is None:
+        raise RuntimeError(f"failed to load custom script {args.script}")
+    mod = importlib.util.module_from_spec(mod_spec)
+    mod_spec.loader.exec_module(mod)
+    fit_fn = getattr(mod, "fit", None) or getattr(mod, "train", None)
+    if not callable(fit_fn):
+        raise AttributeError(
+            "fit_custom_model script must define callable fit(history, spec, future=None, config=None)"
+        )
+    if not callable(getattr(mod, "predict", None)):
+        raise AttributeError(
+            "fit_custom_model script must define callable predict(weights, history, spec, future=None)"
+        )
+
+    with np.load(Path(args.input_npz), allow_pickle=False) as loaded:
+        arrays = {k: loaded[k].copy() for k in loaded.files}
+    req_meta = json.loads(Path(args.meta_json).read_text(encoding="utf-8"))
+    spec = dict(req_meta.get("spec") or {})
+    config = dict(req_meta.get("config") or {})
+    device_used = _detect_device()
+    config.setdefault("device", device_used)
+    history = arrays["history"]
+    future = arrays.get("future")
+
+    res = _call_fit(fit_fn, history, spec, future, config)
+    extra_meta: dict[str, Any] = {}
+    weights_obj = res
+    if isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], Mapping):
+        weights_obj, extra_meta = res[0], dict(res[1])
+
+    if isinstance(weights_obj, Mapping):
+        w_name = "weights.safetensors"
+        _save_safetensors(out_dir / w_name, weights_obj)
+    elif isinstance(weights_obj, (str, Path)):
+        src = Path(weights_obj).resolve()
+        if not src.is_file() or src.is_symlink() or not src.is_relative_to(work_root):
+            raise ValueError("returned weights path must be a regular file inside work_dir")
+        if src.suffix.lower() not in _ALLOWED_SUFFIXES:
+            raise ValueError(f"forbidden weights format {src.suffix!r}; allowed {sorted(_ALLOWED_SUFFIXES)}")
+        w_name = src.name
+        if src != (out_dir / w_name).resolve():
+            shutil.copyfile(src, out_dir / w_name)
+    else:
+        raise TypeError(
+            "fit() must return dict[str, np.ndarray], (dict[str, np.ndarray], meta_dict), "
+            f"or a path to .safetensors/.npz/.onnx, got {type(weights_obj).__name__}"
+        )
+
+    (out_dir / "meta.json").write_text(json.dumps(extra_meta, sort_keys=True) + "\n", encoding="utf-8")
+    (out_dir / "fit_result.json").write_text(
+        json.dumps({"ok": True, "weights_file": w_name, "device_used": device_used}) + "\n",
+        encoding="utf-8",
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+_SANDBOX_CUSTOM_PREDICT_RUNNER = r'''#!/usr/bin/env python3
+"""Self-contained no-network single-task causal predict_custom_model runner."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib.util
+import inspect
+import json
+import math
+import os
+import struct
+import sys
+import traceback
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+os.environ["MPLBACKEND"] = "Agg"
+
+_ST_TO_DTYPE = {
+    "F64": "<f8", "F32": "<f4", "F16": "<f2",
+    "I64": "<i8", "I32": "<i4", "I16": "<i2", "I8": "|i1",
+    "U64": "<u8", "U32": "<u4", "U16": "<u2", "U8": "|u1",
+    "BOOL": "|b1",
+}
+
+
+def _load_safetensors(path: Path) -> dict[str, np.ndarray]:
+    data = path.read_bytes()
+    header_len = struct.unpack("<Q", data[:8])[0]
+    header = json.loads(data[8 : 8 + header_len].decode("utf-8"))
+    payload_start = 8 + header_len
+    tensors: dict[str, np.ndarray] = {}
+    for name, info in header.items():
+        if name == "__metadata__":
+            continue
+        np_dt = np.dtype(_ST_TO_DTYPE[info["dtype"]])
+        lo, hi = info["data_offsets"]
+        buf = memoryview(data)[payload_start + lo : payload_start + hi]
+        tensors[name] = np.frombuffer(buf, dtype=np_dt).reshape(tuple(info["shape"])).copy()
+    return tensors
+
+
+def _load_npz(path: Path) -> dict[str, np.ndarray]:
+    out: dict[str, np.ndarray] = {}
+    with np.load(path, allow_pickle=False) as loaded:
+        for k in loaded.files:
+            arr = loaded[k].copy()
+            if arr.dtype == object:
+                raise ValueError(f"object dtype array {k!r} is forbidden")
+            out[k] = arr
+    return out
+
+
+def _save_npz(path: Path, arrays: Mapping[str, np.ndarray]) -> None:
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    clean = {}
+    for k, v in arrays.items():
+        arr = np.asarray(v)
+        if arr.dtype == object:
+            raise ValueError(f"object dtype array {k!r} is forbidden")
+        clean[str(k)] = arr
+    try:
+        with tmp.open("wb") as stream:
+            np.savez(stream, **clean)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+
+
+def _json_safe_forecasts(raw: Mapping[str, Any]) -> dict[str, list[float | None]]:
+    out: dict[str, list[float | None]] = {}
+    for k, vals in raw.items():
+        arr = np.asarray(vals, dtype=np.float64).reshape(-1)
+        out[str(k)] = [float(v) if math.isfinite(float(v)) else None for v in arr.tolist()]
+    return out
+
+
+def _call_predict(fn: Any, weights_arg: Any, history: np.ndarray, spec: Any, future: Any, meta: dict[str, Any]) -> Any:
+    sig = inspect.signature(fn)
+    params = list(sig.parameters.values())
+    has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    param_names = {p.name for p in params}
+    pos_count = sum(
+        1 for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    if has_var_pos or pos_count >= 5:
+        return fn(weights_arg, history, spec, future, meta)
+    kwargs: dict[str, Any] = {}
+    if pos_count == 4:
+        if "meta" in param_names or has_var_kw:
+            kwargs["meta"] = meta
+        return fn(weights_arg, history, spec, future, **kwargs)
+    if pos_count == 3:
+        if "future" in param_names or has_var_kw:
+            kwargs["future"] = future
+        if "meta" in param_names or has_var_kw:
+            kwargs["meta"] = meta
+        return fn(weights_arg, history, spec, **kwargs)
+    return fn(weights_arg, history, spec, future)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--artifact-dir", required=True)
+    parser.add_argument("--weights-file", required=True)
+    args = parser.parse_args()
+
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    proto = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr
+
+    def send(obj: Mapping[str, Any]) -> None:
+        proto.write(json.dumps(obj, allow_nan=False) + "\n")
+        proto.flush()
+
+    art_dir = Path(args.artifact_dir).resolve()
+    weights_path = (art_dir / args.weights_file).resolve()
+    meta_path = art_dir / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    script_path = art_dir / "custom_model.py"
+    mod_spec = importlib.util.spec_from_file_location("_ecogym_custom_model", str(script_path))
+    if mod_spec is None or mod_spec.loader is None:
+        raise RuntimeError(f"failed to load custom script from {script_path}")
+    mod = importlib.util.module_from_spec(mod_spec)
+    mod_spec.loader.exec_module(mod)
+    predict_fn = getattr(mod, "predict", None)
+    if not callable(predict_fn):
+        raise AttributeError("custom model script must define callable predict(...)")
+
+    sig_params = list(inspect.signature(predict_fn).parameters.values())
+    first_param_name = sig_params[0].name if sig_params else "weights"
+    if first_param_name == "weights_path" or weights_path.suffix.lower() == ".onnx":
+        weights_arg: Any = str(weights_path)
+    elif weights_path.suffix.lower() == ".safetensors":
+        weights_arg = _load_safetensors(weights_path)
+    elif weights_path.suffix.lower() == ".npz":
+        weights_arg = _load_npz(weights_path)
+    else:
+        weights_arg = str(weights_path)
+
+    send({"op": "ready", "pid": os.getpid()})
+    for line in sys.stdin:
+        text = line.strip()
+        if not text:
+            continue
+        req_id = None
+        try:
+            msg = json.loads(text)
+            req_id = msg.get("id")
+            op = msg.get("op")
+            if op == "shutdown":
+                send({"id": req_id, "ok": True, "result": {"shutdown": True}})
+                return 0
+            if op != "predict":
+                raise ValueError(f"unknown op {op!r}")
+            arrays = _load_npz(Path(msg["req_ipc"]))
+            out = _call_predict(
+                predict_fn,
+                weights_arg,
+                arrays["history"],
+                msg.get("spec") or {},
+                arrays.get("future"),
+                meta,
+            )
+            if isinstance(out, Mapping):
+                send({
+                    "id": req_id,
+                    "ok": True,
+                    "result": {"output_kind": "forecasts", "forecasts": _json_safe_forecasts(out)},
+                })
+            else:
+                arr = np.asarray(out, dtype=np.float64)
+                if arr.dtype == object:
+                    raise ValueError("custom predict returned forbidden object array")
+                _save_npz(Path(msg["resp_ipc"]), {"predictions": arr})
+                send({
+                    "id": req_id,
+                    "ok": True,
+                    "result": {"output_kind": "array", "shape": list(arr.shape)},
+                })
+        except Exception as exc:
+            send({
+                "id": req_id,
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}"[:2000],
+                "trace": traceback.format_exc()[-2000:],
+            })
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+class _SandboxedInferenceWorker:
+    """Resident no-network sandboxed subprocess confined via ``sandbox.confine_model_inference``."""
+
+    def __init__(
+        self,
+        *,
+        python_exe: Path,
+        ro_files: Mapping[str, Path | bytes],
+        runner_filename: str,
+        extra_args: Sequence[str],
+        allow_gpu: bool,
+        prefix: str = "ecogym-sbox-infer-",
+    ) -> None:
+        self._python_exe = Path(python_exe)
+        self._runner_filename = runner_filename
+        self._extra_args = list(extra_args)
+        self._allow_gpu = bool(allow_gpu)
+        self._scratch_parent = _sandbox.scratch_root()
+        self._base_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=self._scratch_parent))
+        self._ro_dir = _stage_readonly_dir(self._base_dir / "ro_artifact", ro_files)
+        self._work_dir = self._base_dir / "work"
+        self._work_dir.mkdir(parents=True, exist_ok=True)
+        self._profile_path = self._base_dir / "infer.sb"
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stderr_lock = threading.Lock()
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=64)
+        self._stderr_thread: threading.Thread | None = None
+        self._closed = False
+
+    def _drain_stderr(self, stream: Any) -> None:
+        try:
+            for raw in iter(stream.readline, b""):
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if line:
+                    with self._stderr_lock:
+                        self._stderr_tail.append(line[:500])
+        except Exception:
+            return
+        finally:
+            with contextlib.suppress(OSError):
+                stream.close()
+
+    def _recent_stderr(self, max_chars: int = 800) -> str:
+        with self._stderr_lock:
+            text = "\n".join(self._stderr_tail)
+        return text[-max_chars:] if text else ""
+
+    def _read_line_bounded(
+        self, stream: Any, *, timeout: float, cancel: threading.Event | None = None
+    ) -> tuple[bool, bytes | Exception | None]:
+        box: list[bytes | Exception] = []
+
+        def _reader() -> None:
+            try:
+                box.append(stream.readline())
+            except Exception as exc:
+                box.append(exc)
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        deadline = time.monotonic() + max(0.5, float(timeout))
+        while t.is_alive():
+            if cancel is not None and cancel.is_set():
+                self._kill_locked(force=True)
+                raise RuntimeError("sandboxed inference call cancelled")
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            t.join(timeout=min(0.1, rem))
+        if t.is_alive():
+            return False, None
+        return True, (box[0] if box else b"")
+
+    def _kill_locked(self, *, force: bool = False) -> None:
+        proc = self._proc
+        self._proc = None
+        st_thread = self._stderr_thread
+        self._stderr_thread = None
+        if proc is None:
+            return
+        try:
+            if not force and proc.poll() is None and proc.stdin is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdin.write((json.dumps({"id": "shutdown", "op": "shutdown"}) + "\n").encode("utf-8"))
+                    proc.stdin.flush()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=2.0)
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=2.0)
+        finally:
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    with contextlib.suppress(OSError):
+                        pipe.close()
+            if st_thread is not None:
+                st_thread.join(timeout=0.2)
+            elif proc.stderr is not None:
+                with contextlib.suppress(OSError):
+                    proc.stderr.close()
+
+    def _start_locked(self, *, timeout: float, cancel: threading.Event | None) -> None:
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                return
+            self._kill_locked()
+        with self._stderr_lock:
+            self._stderr_tail.clear()
+        rt = _sandbox_runtime_for(self._python_exe)
+        env = _sandbox.custom_trainer_env(self._work_dir, allow_gpu=self._allow_gpu)
+        argv = [
+            str(self._python_exe),
+            "-I",
+            "-B",
+            str(self._ro_dir / self._runner_filename),
+            "--artifact-dir",
+            str(self._ro_dir),
+            *self._extra_args,
+        ]
+        cmd = _sandbox.confine_model_inference(
+            self._work_dir,
+            self._ro_dir,
+            rt,
+            self._profile_path,
+            argv,
+            allow_gpu=self._allow_gpu,
+        )
+        self._proc = subprocess.Popen(
+            cmd,
+            cwd=str(self._work_dir),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        assert self._proc.stdout is not None
+        if self._proc.stderr is not None:
+            self._stderr_thread = threading.Thread(
+                target=self._drain_stderr,
+                args=(self._proc.stderr,),
+                daemon=True,
+                name="ecogym-sbox-infer-stderr",
+            )
+            self._stderr_thread.start()
+        done, ready = self._read_line_bounded(self._proc.stdout, timeout=min(max(1.0, timeout), 60.0), cancel=cancel)
+        if not done:
+            err = self._recent_stderr(500)
+            self._kill_locked(force=True)
+            raise TimeoutError(f"sandboxed inference worker startup timed out{f': {err}' if err else ''}")
+        if not ready or isinstance(ready, Exception):
+            if self._stderr_thread is not None:
+                self._stderr_thread.join(timeout=0.5)
+            err = self._recent_stderr(600)
+            self._kill_locked()
+            raise RuntimeError(f"sandboxed inference worker failed to start: {err}")
+        parsed = json.loads(ready.decode("utf-8"))
+        if parsed.get("op") != "ready":
+            self._kill_locked()
+            raise RuntimeError(f"unexpected sandboxed inference handshake: {parsed!r}")
+
+    def predict(
+        self,
+        arrays: Mapping[str, np.ndarray],
+        *,
+        spec: Mapping[str, Any] | None = None,
+        timeout: float = 120.0,
+        cancel: threading.Event | None = None,
+    ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+        eff_timeout = max(1.0, float(timeout))
+        deadline = time.monotonic() + eff_timeout
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("sandboxed inference worker is closed")
+            call_id = uuid.uuid4().hex[:12]
+            req_path = self._work_dir / f"req_{call_id}.npz"
+            resp_path = self._work_dir / f"resp_{call_id}.npz"
+            try:
+                _save_npz_safe(req_path, arrays)
+                _sandbox.prepare_workspace_tree(req_path)
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise TimeoutError(f"sandboxed inference timed out after {eff_timeout:.1f}s")
+                self._start_locked(timeout=rem, cancel=cancel)
+                assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+                envelope = {
+                    "id": call_id,
+                    "op": "predict",
+                    "req_ipc": str(req_path),
+                    "resp_ipc": str(resp_path),
+                    "spec": jsonable(dict(spec)) if spec else None,
+                }
+                self._proc.stdin.write((json.dumps(envelope, allow_nan=False) + "\n").encode("utf-8"))
+                self._proc.stdin.flush()
+                read_rem = deadline - time.monotonic()
+                if read_rem <= 0.0:
+                    self._kill_locked(force=True)
+                    raise TimeoutError(f"sandboxed inference timed out after {eff_timeout:.1f}s")
+                done, raw = self._read_line_bounded(self._proc.stdout, timeout=max(0.5, read_rem), cancel=cancel)
+                if not done:
+                    self._kill_locked(force=True)
+                    raise TimeoutError(f"sandboxed inference timed out after {eff_timeout:.1f}s")
+                if not raw or isinstance(raw, Exception):
+                    err = self._recent_stderr(600)
+                    self._kill_locked()
+                    raise RuntimeError(f"sandboxed inference worker crashed{f': {err}' if err else ''}")
+                parsed = json.loads(raw.decode("utf-8"))
+                if not parsed.get("ok"):
+                    raise RuntimeError(str(parsed.get("error") or "sandboxed inference failed"))
+                res = dict(parsed.get("result") or {})
+                out_arrays: dict[str, np.ndarray] = {}
+                if res.get("output_kind") == "array" and resp_path.exists():
+                    if resp_path.is_symlink() or not resp_path.is_file():
+                        raise PermissionError("sandboxed inference produced non-regular or symlink resp_ipc")
+                    out_arrays = _load_npz_safe(resp_path)
+                return res, out_arrays
+            finally:
+                for p in (req_path, resp_path):
+                    if p.exists():
+                        with contextlib.suppress(OSError):
+                            p.unlink()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._kill_locked()
+        _cleanup_readonly_tree(self._base_dir, self._scratch_parent)
+
+
 class _HttpSession:
     __slots__ = ("cancel", "context", "session_id")
 
@@ -1082,10 +1978,15 @@ class ModelBroker:
 
         self._warmup_lock = threading.Lock()
         self._stage_warmup_lru: collections.OrderedDict[tuple[str, str], np.ndarray] = collections.OrderedDict()
-        # lru_key -> (expires_at, error_msg, failed_timeout_or_None_for_non_timeout)
-        self._warmup_failures: dict[tuple[str, str], tuple[float, str, float | None]] = {}
+        # lru_key -> (expires_at, error_msg, failed_timeout, model_id, stage, stage_key, is_timeout)
+        self._warmup_failures: dict[tuple[str, str], tuple[Any, ...]] = {}
         self._warmup_inflight_lock = threading.Lock()
         self._warmup_inflight: dict[tuple[str, str], list[Any]] = {}
+
+        self._sandbox_infer_lock = threading.Lock()
+        self._sandbox_infer_lru: collections.OrderedDict[
+            tuple[str, str, str, str], _SandboxedInferenceWorker
+        ] = collections.OrderedDict()
 
         self._artifact_pred_lock = threading.Lock()
         self._artifact_pred_lru: collections.OrderedDict[
@@ -1186,6 +2087,8 @@ class ModelBroker:
                 "name": item["name"],
                 "kind": item["kind"],
                 "trainer": item["trainer"],
+                "inference_track": item.get("inference_track", "builtin"),
+                **({"device_used": item["device_used"]} if item.get("device_used") else {}),
             })
         return out
 
@@ -1346,15 +2249,37 @@ class ModelBroker:
         for worker in workers:
             worker.stop()
 
+    def _cleanup_custom_handle_records(self, records: Sequence[Mapping[str, Any]]) -> None:
+        scratch_parent = _sandbox.scratch_root()
+        for rec in records:
+            if rec.get("kind") != "custom":
+                continue
+            worker = rec.get("worker")
+            if isinstance(worker, _SandboxedInferenceWorker):
+                with contextlib.suppress(Exception):
+                    worker.stop()
+            h_dir = rec.get("handle_dir")
+            if h_dir:
+                with contextlib.suppress(Exception):
+                    _cleanup_readonly_tree(Path(str(h_dir)), scratch_parent)
+
     def close_session(self, session_id: str) -> int:
         sid = str(session_id)
+        custom_records: list[dict[str, Any]] = []
         with self._handles_lock:
             removed = self._session_handles.pop(sid, None)
             if not removed:
                 return 0
-            lanes = {str(rec.get("lane") or "cpu") for rec in removed.values()}
+            lanes = set()
+            for rec in removed.values():
+                if rec.get("kind") == "custom":
+                    custom_records.append(rec)
+                else:
+                    lanes.add(str(rec.get("lane") or "cpu"))
             for ln in lanes:
                 self._pending_close_sessions.setdefault(ln, set()).add(sid)
+        if custom_records:
+            self._cleanup_custom_handle_records(custom_records)
         return self._flush_pending_closes(blocking=False)
 
     def close(self) -> None:
@@ -1371,6 +2296,22 @@ class ModelBroker:
             with contextlib.suppress(Exception):
                 server.server_close()
         self.stop_worker()
+        with self._sandbox_infer_lock:
+            sb_workers = list(self._sandbox_infer_lru.values())
+            self._sandbox_infer_lru.clear()
+        for sb_w in sb_workers:
+            with contextlib.suppress(Exception):
+                sb_w.stop()
+        with self._handles_lock:
+            all_custom = [
+                rec
+                for handles in self._session_handles.values()
+                for rec in handles.values()
+                if rec.get("kind") == "custom"
+            ]
+            self._session_handles.clear()
+        if all_custom:
+            self._cleanup_custom_handle_records(all_custom)
         with self._warmup_lock:
             self._stage_warmup_lru.clear()
             self._warmup_failures.clear()
@@ -1472,6 +2413,50 @@ class ModelBroker:
         eff_cache.put("infer", cache_key, {"forecasts": fc_mat}, meta=key_meta)
         return _forecasts_matrix_to_dict(fc_mat, spec), False
 
+    def clear_warmup_failures(self, *, model_id: str | None = None, stage: str | None = None) -> int:
+        """Clear open TSFM warmup circuit-breaker records (all, or filtered by ``model_id`` / ``stage``)."""
+
+        removed = 0
+        with self._warmup_lock:
+            if model_id is None and stage is None:
+                removed = len(self._warmup_failures)
+                self._warmup_failures.clear()
+                return removed
+            for key in list(self._warmup_failures):
+                rec = self._warmup_failures[key]
+                rec_mid = rec[3] if len(rec) > 3 else None
+                rec_stage = rec[4] if len(rec) > 4 else None
+                if model_id is not None and rec_mid != model_id:
+                    continue
+                if stage is not None and rec_stage != stage:
+                    continue
+                self._warmup_failures.pop(key, None)
+                removed += 1
+        return removed
+
+    def warmup_circuit_breaker_status(self) -> list[dict[str, Any]]:
+        """Return currently active (unexpired) warmup circuit-breaker entries with diagnostics."""
+
+        now = time.monotonic()
+        active: list[dict[str, Any]] = []
+        with self._warmup_lock:
+            for key in list(self._warmup_failures):
+                rec = self._warmup_failures[key]
+                expires_at = float(rec[0])
+                if now >= expires_at:
+                    self._warmup_failures.pop(key, None)
+                    continue
+                active.append({
+                    "model_id": str(rec[3]) if len(rec) > 3 else "",
+                    "stage": str(rec[4]) if len(rec) > 4 else "",
+                    "stage_key": str(rec[5]) if len(rec) > 5 else key[1],
+                    "retry_after_seconds": round(max(0.0, expires_at - now), 2),
+                    "original_error": str(rec[1]),
+                    "failed_timeout": rec[2],
+                    "is_timeout": bool(rec[6]) if len(rec) > 6 else (rec[2] is not None),
+                })
+        return active
+
     def warmup_stage_tsfm(
         self,
         model_id: str,
@@ -1493,6 +2478,7 @@ class ModelBroker:
         cache: ModelCache | None = None,
         timeout: float = 600.0,
         cancel: threading.Event | None = None,
+        bypass_circuit_breaker: bool = False,
     ) -> dict[str, Any]:
         """Dense causal warmup over ALL ``0..len(stage_time)-1`` rows (never filtering by ``stream.ask``)."""
 
@@ -1553,15 +2539,35 @@ class ModelBroker:
         warmup_deadline = time.monotonic() + eff_timeout
 
         def _check_warmup_circuit_locked() -> None:
+            if bypass_circuit_breaker:
+                return
             fail_rec = self._warmup_failures.get(lru_key)
             if fail_rec is None:
                 return
-            expires_at, err_msg, failed_timeout = fail_rec
-            if time.monotonic() >= expires_at:
+            expires_at = float(fail_rec[0])
+            err_msg = str(fail_rec[1])
+            failed_timeout = fail_rec[2]
+            rec_mid = str(fail_rec[3]) if len(fail_rec) > 3 else model_id
+            rec_stage = str(fail_rec[4]) if len(fail_rec) > 4 else str(stage)
+            rec_skey = str(fail_rec[5]) if len(fail_rec) > 5 else stage_key
+            rec_is_timeout = bool(fail_rec[6]) if len(fail_rec) > 6 else (failed_timeout is not None)
+            now_t = time.monotonic()
+            if now_t >= expires_at:
                 self._warmup_failures.pop(lru_key, None)
                 return
-            if failed_timeout is None or eff_timeout <= failed_timeout + 1e-6:
-                raise RuntimeError(f"warmup_stage_tsfm circuit breaker open (prior failure): {err_msg}")
+            if failed_timeout is None or eff_timeout <= float(failed_timeout) + 1e-6:
+                rem_s = max(0.0, expires_at - now_t)
+                raise WarmupCircuitBreakerOpen(
+                    f"warmup_stage_tsfm circuit breaker open (model={rec_mid}, stage={rec_stage}, "
+                    f"retry_after={rem_s:.0f}s, prior failure): {err_msg}",
+                    model_id=rec_mid,
+                    stage=rec_stage,
+                    stage_key=rec_skey,
+                    retry_after_seconds=rem_s,
+                    original_error=err_msg,
+                    failed_timeout=failed_timeout,
+                    is_timeout=rec_is_timeout,
+                )
 
         with self._warmup_lock:
             if lru_key in self._stage_warmup_lru:
@@ -1633,20 +2639,26 @@ class ModelBroker:
                     and "lock" in str(exc).lower()
                 )
                 if (cancel is None or not cancel.is_set()) and not is_lock_wait_timeout:
-                    recorded_timeout: float | None = eff_timeout if isinstance(exc, TimeoutError) else None
+                    is_timeout_err = isinstance(exc, TimeoutError)
+                    recorded_timeout: float | None = eff_timeout if is_timeout_err else None
+                    ttl = WARMUP_TIMEOUT_FAILURE_TTL if is_timeout_err else WARMUP_FAILURE_TTL
                     with self._warmup_lock:
                         prev = self._warmup_failures.get(lru_key)
                         if (
                             prev is not None
-                            and time.monotonic() < prev[0]
+                            and time.monotonic() < float(prev[0])
                             and prev[2] is not None
                             and recorded_timeout is not None
                         ):
-                            recorded_timeout = max(prev[2], recorded_timeout)
+                            recorded_timeout = max(float(prev[2]), recorded_timeout)
                         self._warmup_failures[lru_key] = (
-                            time.monotonic() + WARMUP_FAILURE_TTL,
+                            time.monotonic() + ttl,
                             f"{type(exc).__name__}: {exc}"[:400],
                             recorded_timeout,
+                            model_id,
+                            str(stage),
+                            stage_key,
+                            is_timeout_err,
                         )
                 raise
             dense = out_arrays["forecasts"]
@@ -2117,6 +3129,8 @@ class ModelBroker:
         history: np.ndarray,
         spec: Mapping[str, Any],
         *,
+        future: np.ndarray | None = None,
+        future_columns: Sequence[str] | None = None,
         columns: Sequence[str] | None = None,
         session_id: str = "default",
         config: Mapping[str, Any] | None = None,
@@ -2132,6 +3146,10 @@ class ModelBroker:
         hist_arr = _align_target_columns(np.asarray(history, dtype=np.float64), columns, spec)
         cfg_dict = dict(config or {})
         spec_dict = dict(spec)
+        fut_cols = [str(c) for c in (future_columns or ())]
+        in_arrays: dict[str, np.ndarray] = {"history": hist_arr}
+        if future is not None:
+            in_arrays["future"] = np.asarray(future, dtype=np.float64)
         seq_lane = _classify_worker_lane("fit_sequence", {"trainer_id": trainer_id})
         res, _ = self._worker_call_with_arrays(
             "fit_sequence",
@@ -2141,8 +3159,9 @@ class ModelBroker:
                 "spec": spec_dict,
                 "config": cfg_dict,
                 "seed": int(seed),
+                **({"future_columns": fut_cols} if fut_cols else {}),
             },
-            {"history": hist_arr},
+            in_arrays,
             expect_out_arrays=False,
             device=eff_device,
             lane=seq_lane,
@@ -2159,8 +3178,9 @@ class ModelBroker:
                 "spec": spec_dict,
                 "config": cfg_dict,
                 "seed": int(seed),
+                "future_columns": fut_cols,
             },
-            {"history": hist_arr},
+            in_arrays,
         )
         self._remember_handle(
             str(session_id),
@@ -2171,6 +3191,7 @@ class ModelBroker:
                 "lane": seq_lane,
                 "targets": list(spec_dict.get("targets") or []),
                 "horizons": [int(h) for h in (spec_dict.get("horizons") or [])],
+                "future_columns": fut_cols,
             },
         )
         return handle, False
@@ -2181,6 +3202,8 @@ class ModelBroker:
         history_tail: np.ndarray,
         spec: Mapping[str, Any] | None = None,
         *,
+        future: np.ndarray | None = None,
+        future_columns: Sequence[str] | None = None,
         session_id: str = "default",
         cache: ModelCache | None = None,
         timeout: float = 120.0,
@@ -2191,14 +3214,19 @@ class ModelBroker:
         if rec is None:
             raise KeyError(f"unknown or expired sequence handle {handle!r}")
         arr = np.asarray(history_tail, dtype=np.float64)
+        fut_cols = [str(c) for c in (future_columns or ())]
+        in_arrays: dict[str, np.ndarray] = {"history_tail": arr}
+        if future is not None:
+            in_arrays["future"] = np.asarray(future, dtype=np.float64)
         mem_key = eff_cache.make_key(
             "infer",
             {
                 "op": "predict_sequence",
                 "cache_root": str(eff_cache.root.resolve()),
                 "fit_fp": rec["fp"],
+                "future_columns": fut_cols,
             },
-            {"history_tail": arr},
+            in_arrays,
         )
         with self._handle_pred_lock:
             cached = self._handle_pred_lru.get(mem_key)
@@ -2220,8 +3248,12 @@ class ModelBroker:
             )
         res, out = self._worker_call_with_arrays(
             "predict_sequence",
-            {"handle": str(handle), "session_id": str(session_id)},
-            {"history_tail": arr},
+            {
+                "handle": str(handle),
+                "session_id": str(session_id),
+                **({"future_columns": fut_cols} if fut_cols else {}),
+            },
+            in_arrays,
             expect_out_arrays=True,
             lane=str(rec.get("lane") or "cpu"),
             timeout=timeout,
@@ -2248,6 +3280,329 @@ class ModelBroker:
             ),
             False,
         )
+
+    def fit_custom_model(
+        self,
+        script_source: str,
+        history: np.ndarray,
+        spec: Mapping[str, Any],
+        *,
+        future: np.ndarray | None = None,
+        columns: Sequence[str] | None = None,
+        future_columns: Sequence[str] | None = None,
+        session_id: str = "default",
+        config: Mapping[str, Any] | None = None,
+        device: str | None = None,
+        cache: ModelCache | None = None,
+        timeout: float = 180.0,
+        cancel: threading.Event | None = None,
+    ) -> tuple[str, bool]:
+        """Train an agent-designed model strictly on causal ``history``/``future`` in a no-network sandbox."""
+
+        if not isinstance(script_source, str) or not script_source.strip():
+            raise ValueError("script_source must be a non-empty Python source string")
+        script_bytes = script_source.encode("utf-8")
+        if len(script_bytes) > MAX_MODEL_DEF_BYTES:
+            raise ValueError(f"script_source exceeds {MAX_MODEL_DEF_BYTES} bytes")
+        try:
+            ast.parse(script_source, filename="custom_model.py")
+        except SyntaxError as exc:
+            raise ValueError(f"script_source has invalid Python syntax: {exc}") from None
+
+        eff_cache = cache if cache is not None else self.cache
+        eff_device = str(device or self.device).strip().lower()
+        allow_gpu = eff_device != "cpu"
+        hist_arr = _align_target_columns(np.asarray(history, dtype=np.float64), columns, spec)
+        spec_dict = jsonable(dict(spec or {}))
+        if columns:
+            spec_dict.setdefault("_history_columns", [str(c) for c in columns])
+        if future_columns:
+            spec_dict.setdefault("_future_columns", [str(c) for c in future_columns])
+        cfg_dict = jsonable(dict(config or {}))
+
+        in_arrays: dict[str, np.ndarray] = {"history": hist_arr}
+        if future is not None:
+            in_arrays["future"] = np.asarray(future, dtype=np.float64)
+
+        eff_timeout = max(1.0, float(timeout))
+        scratch_parent = _sandbox.scratch_root()
+        fit_base = Path(tempfile.mkdtemp(prefix="ecogym-custom-fit-", dir=scratch_parent))
+        handle_dir: Path | None = None
+        try:
+            ro_dir = _stage_readonly_dir(
+                fit_base / "ro",
+                {
+                    "custom_model.py": script_bytes,
+                    "_ecogym_custom_fit_runner.py": _SANDBOX_CUSTOM_FIT_RUNNER.encode("utf-8"),
+                },
+            )
+            work_dir = fit_base / "work"
+            out_dir = work_dir / "output"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            in_npz = work_dir / "fit_input.npz"
+            meta_json = work_dir / "fit_meta.json"
+            _save_npz_safe(in_npz, in_arrays)
+            meta_json.write_text(json.dumps({"spec": spec_dict, "config": cfg_dict}) + "\n", encoding="utf-8")
+            profile_path = fit_base / "fit.sb"
+
+            py_exe = self._resolve_worker_python()
+            rt = _sandbox_runtime_for(py_exe)
+            env = _sandbox.custom_trainer_env(work_dir, allow_gpu=allow_gpu)
+            argv = [
+                str(py_exe),
+                "-I",
+                "-B",
+                str(ro_dir / "_ecogym_custom_fit_runner.py"),
+                "--script",
+                str(ro_dir / "custom_model.py"),
+                "--input-npz",
+                str(in_npz),
+                "--meta-json",
+                str(meta_json),
+                "--output-dir",
+                str(out_dir),
+            ]
+            cmd = _sandbox.confine_model_inference(
+                work_dir, ro_dir, rt, profile_path, argv, allow_gpu=allow_gpu
+            )
+            slot_cm = _gpu_slot(cancel=cancel) if allow_gpu else _cpu_model_slot(cancel=cancel)
+            with slot_cm:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(work_dir),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+                stdout_chunks: list[bytes] = []
+                stderr_chunks: list[bytes] = []
+
+                def _drain(stream: Any, sink: list[bytes], limit_bytes: int = 100_000) -> None:
+                    total = 0
+                    try:
+                        while True:
+                            chunk = stream.read(4096)
+                            if not chunk:
+                                break
+                            if total < limit_bytes:
+                                sink.append(chunk[: max(0, limit_bytes - total)])
+                                total += len(chunk)
+                    except Exception:
+                        return
+                    finally:
+                        with contextlib.suppress(OSError):
+                            stream.close()
+
+                t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
+                t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+                t_out.start()
+                t_err.start()
+
+                def _kill_proc() -> None:
+                    if proc.poll() is None:
+                        with contextlib.suppress(OSError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        with contextlib.suppress(OSError):
+                            proc.kill()
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            proc.wait(timeout=3.0)
+
+                deadline = time.monotonic() + eff_timeout
+                cancelled = False
+                timed_out = False
+                while proc.poll() is None:
+                    if cancel is not None and cancel.is_set():
+                        cancelled = True
+                        _kill_proc()
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        timed_out = True
+                        _kill_proc()
+                        break
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=min(0.15, rem))
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+                if cancelled:
+                    raise RuntimeError("fit_custom_model cancelled")
+                if timed_out:
+                    raise TimeoutError(f"fit_custom_model timed out after {eff_timeout:.1f}s")
+                if proc.returncode != 0:
+                    err_txt = b"".join(stderr_chunks).decode("utf-8", "replace")
+                    out_txt = b"".join(stdout_chunks).decode("utf-8", "replace")
+                    tail = (err_txt or out_txt).strip()[-1200:]
+                    raise RuntimeError(f"fit_custom_model exited with code {proc.returncode}: {tail}")
+
+            res_path = out_dir / "fit_result.json"
+            if not res_path.is_file() or res_path.is_symlink():
+                raise RuntimeError("fit_custom_model produced no fit_result.json")
+            fit_meta = json.loads(res_path.read_text(encoding="utf-8"))
+            wf = str(fit_meta.get("weights_file") or "")
+            wpath = out_dir / wf
+            if (
+                not wf
+                or "/" in wf
+                or "\\" in wf
+                or ".." in wf
+                or not wpath.is_file()
+                or wpath.is_symlink()
+                or wpath.suffix.lower() in FORBIDDEN_WEIGHT_SUFFIXES
+                or wpath.suffix.lower() not in ALLOWED_WEIGHT_SUFFIXES
+            ):
+                raise ValueError(f"fit_custom_model produced invalid/forbidden weights file {wf!r}")
+            if wpath.suffix.lower() in (".safetensors", ".npz"):
+                load_weight_tensors(wpath)
+
+            meta_out_path = out_dir / "meta.json"
+            if meta_out_path.is_symlink():
+                raise ValueError("fit_custom_model produced forbidden symlink meta.json")
+            meta_bytes = meta_out_path.read_bytes() if meta_out_path.is_file() else b"{}\n"
+            handle = f"cust_{uuid.uuid4().hex[:16]}"
+            handle_dir = Path(tempfile.mkdtemp(prefix=f"ecogym-{handle}-", dir=scratch_parent))
+            staged_files: dict[str, Path | bytes] = {
+                "custom_model.py": script_bytes,
+                wf: wpath,
+                "meta.json": meta_bytes,
+                "_ecogym_custom_pred_runner.py": _SANDBOX_CUSTOM_PREDICT_RUNNER.encode("utf-8"),
+            }
+            ro_handle_dir = _stage_readonly_dir(handle_dir / "ro", staged_files)
+            fit_fp = eff_cache.make_key(
+                "infer",
+                {
+                    "op": "fit_custom_model",
+                    "script_sha256": hashlib.sha256(script_bytes).hexdigest(),
+                    "device": eff_device,
+                    "spec": spec_dict,
+                    "config": cfg_dict,
+                },
+                in_arrays,
+            )
+            self._remember_handle(
+                str(session_id),
+                handle,
+                {
+                    "kind": "custom",
+                    "lane": "sandbox",
+                    "fp": fit_fp,
+                    "handle_dir": str(handle_dir),
+                    "ro_dir": str(ro_handle_dir),
+                    "weights_file": wf,
+                    "device_used": str(fit_meta.get("device_used") or "cpu"),
+                    "allow_gpu": allow_gpu,
+                    "worker": None,
+                },
+            )
+            handle_dir = None  # ownership transferred to session handle table
+            return handle, False
+        finally:
+            _cleanup_readonly_tree(fit_base, scratch_parent)
+            if handle_dir is not None:
+                _cleanup_readonly_tree(handle_dir, scratch_parent)
+
+    def predict_custom_model(
+        self,
+        handle: str,
+        history: np.ndarray,
+        spec: Mapping[str, Any] | None = None,
+        *,
+        future: np.ndarray | None = None,
+        columns: Sequence[str] | None = None,
+        future_columns: Sequence[str] | None = None,
+        session_id: str = "default",
+        cache: ModelCache | None = None,
+        timeout: float = 120.0,
+        cancel: threading.Event | None = None,
+    ) -> tuple[Any, bool]:
+        """Run sandboxed no-network inference on a handle produced by ``fit_custom_model``."""
+
+        eff_cache = cache if cache is not None else self.cache
+        sid = str(session_id)
+        hid = str(handle)
+        with self._handles_lock:
+            live_rec = self._session_handles.get(sid, {}).get(hid)
+            if live_rec is None or live_rec.get("kind") != "custom":
+                raise KeyError(f"unknown or expired custom model handle {handle!r}")
+            fit_fp = str(live_rec["fp"])
+            ro_dir = Path(str(live_rec["ro_dir"]))
+            weights_file = str(live_rec["weights_file"])
+            allow_gpu = bool(live_rec.get("allow_gpu", False))
+
+        hist_arr = _align_target_columns(np.asarray(history, dtype=np.float64), columns, spec or {})
+        spec_dict = jsonable(dict(spec or {}))
+        if columns:
+            spec_dict.setdefault("_history_columns", [str(c) for c in columns])
+        if future_columns:
+            spec_dict.setdefault("_future_columns", [str(c) for c in future_columns])
+        in_arrays: dict[str, np.ndarray] = {"history": hist_arr}
+        if future is not None:
+            in_arrays["future"] = np.asarray(future, dtype=np.float64)
+
+        mem_key = eff_cache.make_key(
+            "infer",
+            {
+                "op": "predict_custom_model",
+                "cache_root": str(eff_cache.root.resolve()),
+                "fit_fp": fit_fp,
+                "spec": spec_dict,
+            },
+            in_arrays,
+        )
+        with self._handle_pred_lock:
+            cached = self._handle_pred_lru.get(mem_key)
+            if cached is not None:
+                self._handle_pred_lru.move_to_end(mem_key)
+        if cached is not None:
+            c_arrays, c_meta = cached
+            if c_meta.get("output_kind") == "forecasts":
+                return {k: list(v) for k, v in c_meta["forecasts"].items()}, True
+            return c_arrays["predictions"].copy(), True
+
+        worker: _SandboxedInferenceWorker
+        with self._handles_lock:
+            live_rec = self._session_handles.get(sid, {}).get(hid)
+            if live_rec is None or live_rec.get("kind") != "custom":
+                raise KeyError(f"unknown or expired custom model handle {handle!r}")
+            existing = live_rec.get("worker")
+            if isinstance(existing, _SandboxedInferenceWorker) and not existing._closed:
+                worker = existing
+            else:
+                ro_files = {p.name: p for p in ro_dir.iterdir() if p.is_file() and not p.is_symlink()}
+                worker = _SandboxedInferenceWorker(
+                    python_exe=self._resolve_worker_python(),
+                    ro_files=ro_files,
+                    runner_filename="_ecogym_custom_pred_runner.py",
+                    extra_args=["--weights-file", weights_file],
+                    allow_gpu=allow_gpu,
+                    prefix=f"ecogym-sbox-cust-{hid[-8:]}-",
+                )
+                live_rec["worker"] = worker
+
+        slot_cm = _gpu_slot(cancel=cancel) if allow_gpu else _cpu_model_slot(cancel=cancel)
+        with slot_cm:
+            res, out_arrays = worker.predict(in_arrays, spec=spec_dict, timeout=timeout, cancel=cancel)
+
+        if res.get("output_kind") == "forecasts":
+            restored = {
+                str(k): [float("nan") if v is None else float(v) for v in vals]
+                for k, vals in (res.get("forecasts") or {}).items()
+            }
+            with self._handle_pred_lock:
+                self._handle_pred_lru[mem_key] = ({}, {"output_kind": "forecasts", "forecasts": restored})
+                self._handle_pred_lru.move_to_end(mem_key)
+                while len(self._handle_pred_lru) > _ARTIFACT_PRED_LRU_MAX:
+                    self._handle_pred_lru.popitem(last=False)
+            return {k: list(v) for k, v in restored.items()}, False
+
+        pred = out_arrays["predictions"]
+        with self._handle_pred_lock:
+            self._handle_pred_lru[mem_key] = ({"predictions": np.array(pred, copy=True)}, {"output_kind": "array"})
+            self._handle_pred_lru.move_to_end(mem_key)
+            while len(self._handle_pred_lru) > _ARTIFACT_PRED_LRU_MAX:
+                self._handle_pred_lru.popitem(last=False)
+        return pred, False
 
     def train_standalone(
         self,
@@ -2392,6 +3747,55 @@ class ModelBroker:
         finally:
             _safe_rmtree_child(out_dir, self._ipc_root)
 
+    def _get_sandbox_model_def_worker(
+        self,
+        *,
+        digest: str,
+        weights_path: Path,
+        manifest: Mapping[str, Any],
+        device: str,
+    ) -> _SandboxedInferenceWorker:
+        key = (
+            str(digest),
+            str(manifest.get("weights_sha256") or ""),
+            str(manifest.get("model_def_sha256") or ""),
+            str(device),
+        )
+        evicted: list[_SandboxedInferenceWorker] = []
+        with self._sandbox_infer_lock:
+            existing = self._sandbox_infer_lru.get(key)
+            if existing is not None and not existing._closed:
+                self._sandbox_infer_lru.move_to_end(key)
+                return existing
+            art_dir = weights_path.parent
+            ro_files: dict[str, Path | bytes] = {
+                "manifest.json": art_dir / "manifest.json",
+                str(manifest["weights_file"]): weights_path,
+                MODEL_DEF_FILENAME: art_dir / MODEL_DEF_FILENAME,
+                "_ecogym_infer_runner.py": _SANDBOX_MODEL_DEF_RUNNER.encode("utf-8"),
+            }
+            for ef_name in sorted((manifest.get("extra_files") or {}).keys()):
+                ef_path = art_dir / str(ef_name)
+                if ef_path.is_file() and not ef_path.is_symlink():
+                    ro_files[str(ef_name)] = ef_path
+            worker = _SandboxedInferenceWorker(
+                python_exe=self._resolve_worker_python(),
+                ro_files=ro_files,
+                runner_filename="_ecogym_infer_runner.py",
+                extra_args=(),
+                allow_gpu=(str(device).lower() != "cpu"),
+                prefix=f"ecogym-sbox-art-{digest[:10]}-",
+            )
+            self._sandbox_infer_lru[key] = worker
+            self._sandbox_infer_lru.move_to_end(key)
+            while len(self._sandbox_infer_lru) > _SANDBOX_INFER_LRU_MAX:
+                _, old_w = self._sandbox_infer_lru.popitem(last=False)
+                evicted.append(old_w)
+        for old_w in evicted:
+            with contextlib.suppress(Exception):
+                old_w.stop()
+        return worker
+
     def predict_artifact(
         self,
         digest: str,
@@ -2418,6 +3822,10 @@ class ModelBroker:
         )
         manifest = info["manifest"]
         weights_path = info["weights_path"]
+        is_sandbox_py = bool(
+            manifest.get("model_def_file")
+            or str(manifest.get("inference_track") or "").strip().lower() == "sandbox_py"
+        )
 
         if isinstance(payload, Mapping):
             in_arrays = {str(k): np.asarray(v, dtype=np.float64) for k, v in payload.items()}
@@ -2435,6 +3843,7 @@ class ModelBroker:
                 "cache_root": str(eff_cache.root.resolve()),
                 "digest": info["digest"],
                 "weights_sha256": manifest["weights_sha256"],
+                "model_def_sha256": manifest.get("model_def_sha256") or "",
                 "device": eff_device,
                 "spec_targets": spec_targets,
                 "spec_horizons": spec_horizons,
@@ -2450,6 +3859,8 @@ class ModelBroker:
         if cached is not None:
             c_arrays, c_meta = cached
             if c_meta.get("output_kind") == "forecasts":
+                if "forecasts_dict" in c_meta:
+                    return {k: list(v) for k, v in c_meta["forecasts_dict"].items()}, True
                 return (
                     _forecasts_matrix_to_dict(
                         c_arrays["forecasts"],
@@ -2460,6 +3871,48 @@ class ModelBroker:
                     True,
                 )
             return c_arrays["predictions"].copy(), True
+
+        if is_sandbox_py:
+            if not manifest.get("model_def_file") or not info.get("model_def_path"):
+                raise ArtifactError(f"artifact {info['digest']}: sandbox_py inference requires verified model_def.py")
+            sb_worker = self._get_sandbox_model_def_worker(
+                digest=info["digest"],
+                weights_path=Path(weights_path),
+                manifest=manifest,
+                device=eff_device,
+            )
+            slot_cm = _gpu_slot(cancel=cancel) if eff_device != "cpu" else _cpu_model_slot(cancel=cancel)
+            with slot_cm:
+                res, out_arrays = sb_worker.predict(
+                    in_arrays,
+                    spec=(dict(spec) if spec else None),
+                    timeout=timeout,
+                    cancel=cancel,
+                )
+            if res.get("output_kind") == "forecasts":
+                restored = {
+                    str(k): [float("nan") if v is None else float(v) for v in vals]
+                    for k, vals in (res.get("forecasts") or {}).items()
+                }
+                with self._artifact_pred_lock:
+                    self._artifact_pred_lru[mem_key] = (
+                        {},
+                        {"output_kind": "forecasts", "forecasts_dict": restored},
+                    )
+                    self._artifact_pred_lru.move_to_end(mem_key)
+                    while len(self._artifact_pred_lru) > _ARTIFACT_PRED_LRU_MAX:
+                        self._artifact_pred_lru.popitem(last=False)
+                return {k: list(v) for k, v in restored.items()}, False
+            pred = out_arrays["predictions"]
+            with self._artifact_pred_lock:
+                self._artifact_pred_lru[mem_key] = (
+                    {"predictions": np.array(pred, copy=True)},
+                    {"output_kind": "array"},
+                )
+                self._artifact_pred_lru.move_to_end(mem_key)
+                while len(self._artifact_pred_lru) > _ARTIFACT_PRED_LRU_MAX:
+                    self._artifact_pred_lru.popitem(last=False)
+            return pred, False
 
         res, out_arrays = self._worker_call_with_arrays(
             "predict_artifact",
@@ -2623,6 +4076,9 @@ class ModelBroker:
                 trainer_id,
                 arrays["history"],
                 eff_spec or {},
+                future=arrays.get("future"),
+                future_columns=payload.get("future_columns"),
+                columns=payload.get("history_columns"),
                 session_id=session_id,
                 config=payload.get("config") or {},
                 seed=int(payload.get("seed", 0)),
@@ -2638,12 +4094,50 @@ class ModelBroker:
                 str(payload["handle"]),
                 arrays["history_tail"],
                 eff_spec,
+                future=arrays.get("future"),
+                future_columns=payload.get("future_columns"),
                 session_id=session_id,
                 cache=eff_cache,
                 cancel=cancel,
                 **to_kw,
             )
             return "json", {"forecasts": _json_safe_forecasts(fc)}, hit
+
+        if method == "fit_custom_model":
+            if context is not None and (not context.enabled or not context.config.model_training_enabled):
+                raise PermissionError("custom model training is disabled in this run configuration")
+            req_timeout = float(payload.get("timeout", 180.0))
+            eff_custom_to = min(req_timeout, float(timeout)) if timeout is not None else req_timeout
+            handle, hit = self.fit_custom_model(
+                str(payload["script_source"]),
+                arrays["history"],
+                eff_spec or {},
+                future=arrays.get("future"),
+                columns=payload.get("history_columns"),
+                future_columns=payload.get("future_columns"),
+                session_id=session_id,
+                config=payload.get("config") or {},
+                device=eff_device,
+                cache=eff_cache,
+                timeout=max(1.0, eff_custom_to),
+                cancel=cancel,
+            )
+            return "json", {"handle": handle}, hit
+
+        if method == "predict_custom_model":
+            out, hit = self.predict_custom_model(
+                str(payload["handle"]),
+                arrays["history"],
+                eff_spec,
+                future=arrays.get("future"),
+                columns=payload.get("history_columns"),
+                future_columns=payload.get("future_columns"),
+                session_id=session_id,
+                cache=eff_cache,
+                cancel=cancel,
+                **to_kw,
+            )
+            return "artifact_out", out, hit
 
         if method == "predict_artifact":
             req_prefix, allowed_tasks, forbidden_tasks = self._artifact_policy(context)
@@ -2727,7 +4221,27 @@ class ModelBroker:
                 _check_allowed(model_id, category="pretrained")
                 context_length = int(payload.get("context_length", 512))
                 params = dict(payload.get("params") or {})
-                use_known_future = bool(payload.get("use_known_future") or params.pop("use_known_future", False))
+                raw_ukf = payload.get("use_known_future")
+                if raw_ukf is None and "use_known_future" in params:
+                    raw_ukf = params.pop("use_known_future")
+                else:
+                    params.pop("use_known_future", None)
+                if raw_ukf is None:
+                    req_spec_ukf = (
+                        payload.get("spec")
+                        if isinstance(payload.get("spec"), Mapping) and payload.get("spec")
+                        else spec
+                    )
+                    has_known_future_cols = bool(
+                        (req_spec_ukf.get("known_future_columns") if isinstance(req_spec_ukf, Mapping) else None)
+                        or (spec.get("known_future_columns") if isinstance(spec, Mapping) else None)
+                        or future_columns
+                    )
+                    use_known_future = bool(
+                        has_known_future_cols and (stage_future is not None or fit_future is not None)
+                    )
+                else:
+                    use_known_future = bool(raw_ukf)
                 if payload.get("source") == "raw_history":
                     req_spec = (
                         payload.get("spec")
@@ -2915,6 +4429,15 @@ class ModelBroker:
             resp_name = f"resp_{uuid.uuid4().hex[:12]}.npz"
             _save_npz_safe(ipc_path / resp_name, val)
             return {"ok": True, "result": {"result_ipc": resp_name}, "error": None, "cache_hit": True}
+        except WarmupCircuitBreakerOpen as exc:
+            return {
+                "ok": False,
+                "result": None,
+                "error": f"{type(exc).__name__}: {exc}",
+                "cache_hit": None,
+                "circuit_breaker_open": True,
+                "circuit_breaker": exc.to_dict(),
+            }
         except Exception as exc:
             return {"ok": False, "result": None, "error": f"{type(exc).__name__}: {exc}", "cache_hit": None}
 
@@ -3193,7 +4716,9 @@ __all__ = [
     "IPC_DIRNAME",
     "MAX_HTTP_BODY_BYTES",
     "WARMUP_FAILURE_TTL",
+    "WARMUP_TIMEOUT_FAILURE_TTL",
     "ModelBroker",
+    "WarmupCircuitBreakerOpen",
     "get_model_broker",
     "has_active_model_broker_sessions",
     "shutdown_model_broker",

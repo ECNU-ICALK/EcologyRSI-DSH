@@ -109,7 +109,7 @@ class ConfigTests(unittest.TestCase):
     def test_defaults_and_mode_a_byte_compatibility(self) -> None:
         cfg = ModelToolsConfig()
         self.assertFalse(cfg.model_tools_enabled)
-        self.assertTrue(cfg.model_pretrained_enabled)
+        self.assertFalse(cfg.model_pretrained_enabled)
         self.assertTrue(cfg.model_training_enabled)
         self.assertEqual(cfg.enabled_models, ())
         self.assertEqual(cfg.model_device, "auto")
@@ -134,11 +134,13 @@ class ConfigTests(unittest.TestCase):
     def test_canonical_conditions_and_digest_mode_b(self) -> None:
         cfg1 = ModelToolsConfig(
             model_tools_enabled=True,
+            model_pretrained_enabled=True,
             enabled_models=("tabicl_v2", "chronos3_cov"),
             model_device="CPU",
         )
         cfg2 = ModelToolsConfig(
             model_tools_enabled=True,
+            model_pretrained_enabled=True,
             enabled_models=("chronos3_cov", "tabicl_v2"),
             model_device="cpu",
         )
@@ -1270,7 +1272,11 @@ class BrokerAndShimTests(unittest.TestCase):
                     return {"guard": {"batch_size_used": 1}}, {"forecasts": fc}
 
                 ctx = ModelToolsContext.from_config(
-                    ModelToolsConfig(model_tools_enabled=True, enabled_models=("chronos3_cov",)),
+                    ModelToolsConfig(
+                        model_tools_enabled=True,
+                        model_pretrained_enabled=True,
+                        enabled_models=("chronos3_cov",),
+                    ),
                     cache=broker.cache,
                     artifacts=broker.artifacts,
                     broker=broker,
@@ -1937,9 +1943,22 @@ class BrokerAndShimTests(unittest.TestCase):
         self.assertEqual(MODEL_CATALOG["tabicl_v2"].repo_id, "jingang/TabICL")
         self.assertEqual(MODEL_CATALOG["tabpfn_25"].repo_id, "Prior-Labs/tabpfn_2_5")
 
-        with self.assertRaisesRegex(ValueError, "unknown model_id"):
+        # Autonomous custom model IDs are accepted when training is enabled, rejected when training is off.
+        validate_model_tools_config(
+            ModelToolsConfig(
+                model_tools_enabled=True,
+                model_training_enabled=True,
+                enabled_models=("custom_tide_v1",),
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "no active models"):
             validate_model_tools_config(
-                ModelToolsConfig(model_tools_enabled=True, enabled_models=("typo_model_xyz",))
+                ModelToolsConfig(
+                    model_tools_enabled=True,
+                    model_pretrained_enabled=True,
+                    model_training_enabled=False,
+                    enabled_models=("custom_tide_v1",),
+                )
             )
         with self.assertRaisesRegex(ValueError, "no active models"):
             validate_model_tools_config(
