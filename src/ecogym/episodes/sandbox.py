@@ -115,6 +115,54 @@ def ecogym_home() -> Path:
     return Path(os.environ.get("ECOGYM_HOME") or Path.home() / ".ecogym").expanduser()
 
 
+def acquired_models_dir() -> Path:
+    """Resolve the acquired models directory (``ECOGYM_ACQUIRED_MODELS_DIR`` or ``$ECOGYM_HOME/acquired_models``)."""
+
+    configured = os.environ.get("ECOGYM_ACQUIRED_MODELS_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return ecogym_home() / "acquired_models"
+
+
+def _safe_acquired_models_dir(*, must_exist: bool = True) -> Path | None:
+    """Return a validated, non-sensitive acquired models directory path, or ``None`` if unsafe/absent.
+
+    Strictly refuses to expose ``ECOGYM_HOME`` root, ``data_root()``, ``cache_dir()``, ``scratch_root()``,
+    ``trajectories``, ``ledger.sqlite3``, ``/``, or any ancestor of those sensitive roots.
+    """
+
+    raw = acquired_models_dir()
+    if must_exist:
+        if raw.is_symlink() or not _path_exists(raw):
+            return None
+    elif raw.is_symlink():
+        return None
+    try:
+        resolved = Path(os.path.abspath(raw)).resolve()
+    except OSError:
+        return None
+    if must_exist and (not resolved.is_dir() or not os.access(resolved, os.R_OK | os.X_OK)):
+        return None
+
+    home_res = ecogym_home().resolve()
+    data_res = data_root().resolve()
+    cache_res = cache_dir().resolve()
+    default_scratch = "/private/tmp/ecogym" if sys.platform == "darwin" else "/tmp/ecogym"
+    scratch_res = Path(os.path.abspath(os.environ.get("ECOGYM_SCRATCH") or default_scratch)).resolve()
+    traj_res = (home_res / "trajectories").resolve()
+    ledger_res = (home_res / "ledger.sqlite3").resolve()
+
+    for sens in (Path("/"), home_res, data_res, cache_res, scratch_res, traj_res, ledger_res):
+        if resolved == sens or resolved in sens.parents:
+            return None
+    if resolved in {Path(p).resolve() for p in (*DENIED_ROOTS, *LINUX_DENIED_ROOTS, "/etc")}:
+        return None
+    for strictly_private in (data_res, cache_res, traj_res):
+        if strictly_private in resolved.parents:
+            return None
+    return resolved
+
+
 THREAD_VARIABLES = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
                     "NUMEXPR_NUM_THREADS", "LOKY_MAX_CPU_COUNT")
 
@@ -466,7 +514,12 @@ class BubblewrapBackend:
                                logs: Sequence[Path] = (), *, allow_gpu: bool = True) -> list[str]:
         if not self.available():
             raise SandboxUnavailable("bubblewrap (bwrap) is not available on this Linux host")
-        reads = list(dict.fromkeys([*runtime.python_roots, *runtime.model_python_roots]))
+        acq_dir = _safe_acquired_models_dir(must_exist=True)
+        reads = list(dict.fromkeys([
+            *runtime.python_roots,
+            *runtime.model_python_roots,
+            *([acq_dir] if acq_dir is not None else []),
+        ]))
         base = self._base_args(reads, [work_dir], unshare_net=True)
         gpu_ok = bool(allow_gpu and nvidia_devices_accessible())
         if gpu_ok:
@@ -490,10 +543,12 @@ class BubblewrapBackend:
     ) -> list[str]:
         if not self.available():
             raise SandboxUnavailable("bubblewrap (bwrap) is not available on this Linux host")
+        acq_dir = _safe_acquired_models_dir(must_exist=True)
         reads = list(dict.fromkeys([
             *runtime.python_roots,
             *runtime.model_python_roots,
             *([artifact_dir] if artifact_dir is not None else []),
+            *([acq_dir] if acq_dir is not None else []),
         ]))
         base = self._base_args(reads, [work_dir], unshare_net=True)
         gpu_ok = bool(allow_gpu and nvidia_devices_accessible())
@@ -620,7 +675,13 @@ def _harden_protected_roots(runtime: Runtime) -> None:
     """Lock down host-owned sensitive directories so the unprivileged sandbox user cannot read them."""
 
     euid = os.geteuid() if hasattr(os, "geteuid") else -1
-    keep_open = tuple(dict.fromkeys(p.resolve() for p in (*runtime.read_roots, *runtime.model_python_roots)))
+    acq_dir = _safe_acquired_models_dir(must_exist=True)
+    keep_open = tuple(
+        dict.fromkeys(
+            p.resolve()
+            for p in (*runtime.read_roots, *runtime.model_python_roots, *([acq_dir] if acq_dir is not None else []))
+        )
+    )
     for raw in (ecogym_home(), data_root(), cache_dir()):
         if raw.is_symlink() or not _path_exists(raw):
             continue
@@ -737,6 +798,11 @@ class UserIsolationBackend:
 
     def confine_custom_trainer(self, work_dir: Path, runtime: Runtime, profile_path: Path, argv: list[str],
                                logs: Sequence[Path] = (), *, allow_gpu: bool = True) -> list[str]:
+        acq_dir = _safe_acquired_models_dir(must_exist=True)
+        if acq_dir is not None:
+            resolved_scratch = scratch_root()
+            if acq_dir == resolved_scratch or resolved_scratch in acq_dir.parents:
+                _ensure_scratch_parents_traversable(acq_dir, resolved_scratch)
         wrapped = self._resolve_gpu_wrapped(argv, allow_gpu=allow_gpu)
         bins = [runtime.model_python] if runtime.model_python is not None else [runtime.python]
         return self._confine(work_dir, runtime, bins, profile_path, wrapped)
@@ -753,11 +819,14 @@ class UserIsolationBackend:
         allow_gpu: bool = True,
     ) -> list[str]:
         del logs
+        resolved_scratch = scratch_root()
         if artifact_dir is not None:
             resolved_art = artifact_dir.resolve()
-            resolved_scratch = scratch_root()
             if resolved_art == resolved_scratch or resolved_scratch in resolved_art.parents:
                 _ensure_scratch_parents_traversable(resolved_art, resolved_scratch)
+        acq_dir = _safe_acquired_models_dir(must_exist=True)
+        if acq_dir is not None and (acq_dir == resolved_scratch or resolved_scratch in acq_dir.parents):
+            _ensure_scratch_parents_traversable(acq_dir, resolved_scratch)
         wrapped = self._resolve_gpu_wrapped(argv, allow_gpu=allow_gpu)
         bins = [runtime.model_python] if runtime.model_python is not None else [runtime.python]
         return self._confine(work_dir, runtime, bins, profile_path, wrapped)
@@ -879,8 +948,15 @@ def program_profile(program_dir: Path, runtime: Runtime, logs: Sequence[Path] = 
 def custom_trainer_profile(work_dir: Path, runtime: Runtime, logs: Sequence[Path] = ()) -> str:
     """No-network Seatbelt profile for sandboxed custom training scripts with read access to ``model_python_roots``."""
 
-    reads = list(dict.fromkeys([*runtime.python_roots, *runtime.model_python_roots]))
+    acq_dir = _safe_acquired_models_dir(must_exist=True)
+    reads = list(dict.fromkeys([
+        *runtime.python_roots,
+        *runtime.model_python_roots,
+        *([acq_dir] if acq_dir is not None else []),
+    ]))
     extra_links = tuple(symlinks(runtime.model_python)) if runtime.model_python is not None else ()
+    if acq_dir is not None:
+        extra_links = (*extra_links, *symlinks(acq_dir))
     links = tuple(dict.fromkeys([*runtime.links, *extra_links]))
     return _profile(reads, [work_dir], links, "(deny network*)", metadata=logs)
 
@@ -893,24 +969,34 @@ def model_inference_profile(
 ) -> str:
     """No-network Seatbelt profile for sandboxed custom model inference / causal training.
 
-    Grants read-only access to ``runtime.model_python_roots`` / ``runtime.python_roots`` and optional
-    ``artifact_dir``, write access ONLY to ``work_dir``, and denies all network access and protected roots.
+    Grants read-only access to ``runtime.model_python_roots`` / ``runtime.python_roots``, optional
+    ``artifact_dir``, and read-only ``acquired_models_dir()`` (when present & safe), write access ONLY
+    to ``work_dir``, and denies all network access and protected roots.
     """
 
+    acq_dir = _safe_acquired_models_dir(must_exist=True)
     reads = list(dict.fromkeys([
         *runtime.python_roots,
         *runtime.model_python_roots,
         *([artifact_dir] if artifact_dir is not None else []),
+        *([acq_dir] if acq_dir is not None else []),
     ]))
     extra_links = tuple(symlinks(runtime.model_python)) if runtime.model_python is not None else ()
     if artifact_dir is not None:
         extra_links = (*extra_links, *symlinks(artifact_dir))
+    if acq_dir is not None:
+        extra_links = (*extra_links, *symlinks(acq_dir))
     links = tuple(dict.fromkeys([*runtime.links, *extra_links]))
     return _profile(reads, [work_dir], links, "(deny network*)", metadata=logs)
 
 
 def custom_trainer_env(work_dir: Path, *, allow_gpu: bool = False, threads: int | None = None) -> dict[str, str]:
-    """Minimal environment for a sandboxed no-network custom training or inference script."""
+    """Minimal environment for a sandboxed no-network custom training or inference script.
+
+    Enforces strict offline HuggingFace/Transformers mode (``HF_HUB_OFFLINE=1``, ``TRANSFORMERS_OFFLINE=1``,
+    ``HF_HUB_DISABLE_TELEMETRY=1``), exports safe ``ECOGYM_ACQUIRED_MODELS_DIR``, and NEVER forwards
+    host credentials such as ``HF_TOKEN``.
+    """
 
     tmp_dir = work_dir / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -921,8 +1007,14 @@ def custom_trainer_env(work_dir: Path, *, allow_gpu: bool = False, threads: int 
         "LANG": "en_US.UTF-8",
         "PYTHONHASHSEED": "0",
         "PYTHONDONTWRITEBYTECODE": "1",
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1",
         **thread_limits(threads),
     }
+    acq_dir = _safe_acquired_models_dir(must_exist=False)
+    if acq_dir is not None:
+        env["ECOGYM_ACQUIRED_MODELS_DIR"] = str(acq_dir)
     if sys.platform == "darwin":
         env["MTL_SHADER_CACHE_DISABLE"] = "1"
     elif sys.platform.startswith("linux"):
@@ -1034,6 +1126,7 @@ __all__ = [
     "SandboxUnavailable",
     "SeatbeltBackend",
     "UserIsolationBackend",
+    "acquired_models_dir",
     "active_backend",
     "agent_profile",
     "available",

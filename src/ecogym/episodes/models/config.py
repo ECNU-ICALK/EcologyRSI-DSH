@@ -60,11 +60,12 @@ def parse_id_tuple(value: Any) -> tuple[str, ...]:
 
 @dataclass(frozen=True, slots=True)
 class ModelToolsConfig:
-    """Dual-mode configuration for pretrained model tools and standalone/causal training."""
+    """Dual-mode configuration for pretrained model tools, dynamic acquisition, and standalone/causal training."""
 
     model_tools_enabled: bool = False
     model_pretrained_enabled: bool = False
     model_training_enabled: bool = True
+    model_acquire_enabled: bool = True
     enabled_models: tuple[str, ...] = ()
     model_device: str = "auto"
     model_train_seconds: float = 300.0
@@ -77,14 +78,36 @@ class ModelToolsConfig:
             object.__setattr__(self, "model_pretrained_enabled", bool(self.model_pretrained_enabled))
         if not isinstance(self.model_training_enabled, bool):
             object.__setattr__(self, "model_training_enabled", bool(self.model_training_enabled))
+        if not isinstance(self.model_acquire_enabled, bool):
+            object.__setattr__(self, "model_acquire_enabled", bool(self.model_acquire_enabled))
         parsed = parse_id_tuple(self.enabled_models)
         object.__setattr__(self, "enabled_models", parsed)
         device = str(self.model_device).strip().lower() if self.model_device is not None else ""
         object.__setattr__(self, "model_device", device)
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize model-tool settings into a JSON-compatible dictionary."""
+
+        return {
+            "model_tools_enabled": bool(self.model_tools_enabled),
+            "model_pretrained_enabled": bool(self.model_pretrained_enabled),
+            "model_training_enabled": bool(self.model_training_enabled),
+            "model_acquire_enabled": bool(self.model_acquire_enabled),
+            "enabled_models": list(self.enabled_models),
+            "model_device": self.model_device,
+            "model_train_seconds": float(self.model_train_seconds),
+            "model_max_trains_per_gen": int(self.model_max_trains_per_gen),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> ModelToolsConfig:
+        """Deserialize a ``ModelToolsConfig`` from a dictionary or canonical condition mapping."""
+
+        return cls.from_obj(data)
+
     @classmethod
     def from_obj(cls, obj: Any) -> ModelToolsConfig:
-        """Extract the 7 model-tool fields from a config dataclass, mapping, or canonical dict."""
+        """Extract the model-tool fields from a config dataclass, mapping, or canonical dict."""
 
         if isinstance(obj, cls):
             return obj
@@ -95,6 +118,7 @@ class ModelToolsConfig:
                 enabled = obj.get("model_tools_enabled", False)
                 pretrained = obj.get("model_pretrained_enabled", False)
                 training = obj.get("model_training_enabled", True)
+                acquire = obj.get("model_acquire_enabled", True)
                 models = obj.get("enabled_models", ())
                 device = obj.get("model_device", "auto")
                 train_s = obj.get("model_train_seconds", 300.0)
@@ -103,6 +127,7 @@ class ModelToolsConfig:
                 enabled = obj.get("enabled", False)
                 pretrained = obj.get("pretrained_enabled", False)
                 training = obj.get("training_enabled", True)
+                acquire = obj.get("acquire_enabled", True)
                 models = obj.get("enabled_models", ())
                 device = obj.get("device", "auto")
                 train_s = obj.get("train_seconds", 300.0)
@@ -115,6 +140,7 @@ class ModelToolsConfig:
                 model_tools_enabled=bool(enabled),
                 model_pretrained_enabled=bool(pretrained),
                 model_training_enabled=bool(training),
+                model_acquire_enabled=bool(acquire),
                 enabled_models=parse_id_tuple(models),
                 model_device=str(device),
                 model_train_seconds=train_s,  # type: ignore[arg-type]
@@ -124,6 +150,7 @@ class ModelToolsConfig:
             model_tools_enabled=bool(getattr(obj, "model_tools_enabled", False)),
             model_pretrained_enabled=bool(getattr(obj, "model_pretrained_enabled", False)),
             model_training_enabled=bool(getattr(obj, "model_training_enabled", True)),
+            model_acquire_enabled=bool(getattr(obj, "model_acquire_enabled", True)),
             enabled_models=parse_id_tuple(getattr(obj, "enabled_models", ())),
             model_device=str(getattr(obj, "model_device", "auto")),
             model_train_seconds=getattr(obj, "model_train_seconds", 300.0),
@@ -266,6 +293,7 @@ def canonical_model_tools_conditions(config_or_dict: Any) -> dict[str, Any] | No
         "enabled": True,
         "pretrained_enabled": bool(cfg.model_pretrained_enabled),
         "training_enabled": bool(cfg.model_training_enabled),
+        "acquire_enabled": bool(cfg.model_acquire_enabled),
         "enabled_models": sorted(set(cfg.enabled_models)),
         "device": cfg.model_device,
         "train_seconds": float(cfg.model_train_seconds),
@@ -341,6 +369,10 @@ class ModelToolsContext:
     @property
     def enabled(self) -> bool:
         return bool(self.config.model_tools_enabled)
+
+    @property
+    def acquire_enabled(self) -> bool:
+        return bool(self.enabled and self.config.model_acquire_enabled)
 
     @property
     def digest(self) -> str:

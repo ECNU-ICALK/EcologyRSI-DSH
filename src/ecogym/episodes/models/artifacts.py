@@ -49,6 +49,7 @@ MAX_TRAINER_SOURCE_BYTES = 1_048_576  # 1 MiB cap for archived read-only trainer
 MAX_MODEL_DEF_BYTES = 1_048_576  # 1 MiB cap for archived read-only Track-2 model_def.py
 _MAX_TRAINER_SOURCE_BYTES = MAX_TRAINER_SOURCE_BYTES
 _MAX_OPTIMIZATION_NOTE_CHARS = 1000
+_MAX_ACQUIRED_PROVENANCE_ITEMS = 64
 VALID_INFERENCE_TRACKS: frozenset[str] = frozenset({"onnx", "sandbox_py", "builtin"})
 VALID_DEVICES_USED: frozenset[str] = frozenset({"cuda", "mps", "cpu"})
 
@@ -404,6 +405,52 @@ def _normalize_device_used(device_used: str | None) -> str:
     return clean
 
 
+def _normalize_acquired_models(items: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
+    """Validate and canonicalize optional acquired pretrained model provenance records."""
+
+    if items is None:
+        return []
+    if isinstance(items, (str, bytes, bytearray, Mapping)) or not isinstance(items, Sequence):
+        raise ArtifactError("acquired_models must be a sequence of JSON-object mappings or None")
+    raw_list = list(items)
+    if len(raw_list) > _MAX_ACQUIRED_PROVENANCE_ITEMS:
+        raise ArtifactError(f"acquired_models exceeds maximum entries ({_MAX_ACQUIRED_PROVENANCE_ITEMS})")
+    cleaned: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for entry in raw_list:
+        if not isinstance(entry, Mapping):
+            raise ArtifactError(f"acquired_models entry must be a mapping, got {type(entry).__name__}")
+        obj = jsonable(dict(entry))
+        if not isinstance(obj, dict) or not obj:
+            raise ArtifactError("acquired_models entry must be a non-empty JSON object")
+        canon = json.dumps(obj, sort_keys=True, separators=(",", ":"))
+        if canon not in seen_keys:
+            seen_keys.add(canon)
+            cleaned.append(obj)
+    cleaned.sort(key=lambda d: (str(d.get("repo_id", "")), str(d.get("revision", "")), json.dumps(d, sort_keys=True)))
+    return cleaned
+
+
+def _normalize_acquired_packages(items: Sequence[str] | None) -> list[str]:
+    """Validate and canonicalize optional acquired PyPI package provenance strings."""
+
+    if items is None:
+        return []
+    if isinstance(items, (str, bytes, bytearray)) or not isinstance(items, Sequence):
+        raise ArtifactError("acquired_packages must be a sequence of strings or None")
+    raw_list = list(items)
+    if len(raw_list) > _MAX_ACQUIRED_PROVENANCE_ITEMS:
+        raise ArtifactError(f"acquired_packages exceeds maximum entries ({_MAX_ACQUIRED_PROVENANCE_ITEMS})")
+    cleaned: set[str] = set()
+    for item in raw_list:
+        if not isinstance(item, str):
+            raise ArtifactError(f"acquired_packages entry must be a string, got {type(item).__name__}")
+        text = item.strip()
+        if text:
+            cleaned.add(text)
+    return sorted(cleaned)
+
+
 class ArtifactStore:
     """Content-addressed, immutable, pickle-free store for trained standalone model artifacts."""
 
@@ -473,6 +520,8 @@ class ArtifactStore:
         device_used: str = "",
         parent_artifact_digest: str = "",
         optimization_note: str = "",
+        acquired_models: Sequence[Mapping[str, Any]] | None = None,
+        acquired_packages: Sequence[str] | None = None,
         created_by_run: str = "",
         created_by_gen: int = 0,
         created_at: str | None = None,
@@ -498,6 +547,8 @@ class ArtifactStore:
         trainer_src_bytes = _normalize_trainer_source(trainer_source)
         model_def_bytes = _normalize_model_def(model_def)
         clean_device_used = _normalize_device_used(device_used)
+        norm_acquired_models = _normalize_acquired_models(acquired_models)
+        norm_acquired_packages = _normalize_acquired_packages(acquired_packages)
 
         self.root.mkdir(parents=True, exist_ok=True)
         staging: Path | None = Path(tempfile.mkdtemp(prefix="artifact-", suffix=".tmp", dir=self.root))
@@ -618,6 +669,10 @@ class ArtifactStore:
                 identity_payload["parent_artifact_digest"] = clean_parent
             if clean_opt_note:
                 identity_payload["optimization_note"] = clean_opt_note
+            if norm_acquired_models:
+                identity_payload["acquired_models"] = norm_acquired_models
+            if norm_acquired_packages:
+                identity_payload["acquired_packages"] = norm_acquired_packages
             digest = hashlib.sha256(
                 b"ecogym.model-artifact/1\n"
                 + json.dumps(identity_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -928,6 +983,20 @@ class ArtifactStore:
                     raise ArtifactError(f"artifact {target.name}: optimization_note must be a string")
                 verified_opt_note = opt_note_raw
 
+            acq_models_raw = manifest.get("acquired_models")
+            verified_acq_models: list[dict[str, Any]] = []
+            if acq_models_raw is not None:
+                if not isinstance(acq_models_raw, list) or not all(isinstance(x, dict) for x in acq_models_raw):
+                    raise ArtifactError(f"artifact {target.name}: acquired_models must be a list of JSON objects")
+                verified_acq_models = acq_models_raw
+
+            acq_pkgs_raw = manifest.get("acquired_packages")
+            verified_acq_pkgs: list[str] = []
+            if acq_pkgs_raw is not None:
+                if not isinstance(acq_pkgs_raw, list) or not all(isinstance(x, str) for x in acq_pkgs_raw):
+                    raise ArtifactError(f"artifact {target.name}: acquired_packages must be a list of strings")
+                verified_acq_pkgs = acq_pkgs_raw
+
             identity_payload: dict[str, Any] = {
                 "schema": manifest.get("schema"),
                 "name": manifest.get("name"),
@@ -953,6 +1022,10 @@ class ArtifactStore:
                 identity_payload["parent_artifact_digest"] = verified_parent_dig
             if verified_opt_note:
                 identity_payload["optimization_note"] = verified_opt_note
+            if verified_acq_models:
+                identity_payload["acquired_models"] = verified_acq_models
+            if verified_acq_pkgs:
+                identity_payload["acquired_packages"] = verified_acq_pkgs
             recomputed_digest = hashlib.sha256(
                 b"ecogym.model-artifact/1\n"
                 + json.dumps(identity_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -1175,7 +1248,10 @@ def _scan_python_model_calls(template_dir: Path) -> tuple[bool, list[str], list[
     model_call_names = {"forecast_tsfm", "fit_tabular", "fit_sequence"}
     artifact_call_names = {"predict_artifact", "load_artifact_tensors"}
     all_call_names = model_call_names | artifact_call_names | {
+        "acquired_model_path",
         "fit_custom_model",
+        "list_acquired_models",
+        "list_acquired_packages",
         "list_available",
         "predict_custom_model",
         "predict_tabular",
@@ -1703,6 +1779,18 @@ def import_harness_bundle(
                     not isinstance(raw_tasks, list) or not all(isinstance(t, str) for t in raw_tasks)
                 ):
                     raise ArtifactError(f"bundled artifact {entry.name} train_tasks must be a list of task ids")
+                raw_acq_models = am.get("acquired_models")
+                if raw_acq_models is not None and (
+                    not isinstance(raw_acq_models, list) or not all(isinstance(m, dict) for m in raw_acq_models)
+                ):
+                    raise ArtifactError(
+                        f"bundled artifact {entry.name} acquired_models must be a list of JSON objects"
+                    )
+                raw_acq_pkgs = am.get("acquired_packages")
+                if raw_acq_pkgs is not None and (
+                    not isinstance(raw_acq_pkgs, list) or not all(isinstance(p, str) for p in raw_acq_pkgs)
+                ):
+                    raise ArtifactError(f"bundled artifact {entry.name} acquired_packages must be a list of strings")
                 for str_key in (
                     "max_stage",
                     "code_digest",
@@ -1735,6 +1823,8 @@ def import_harness_bundle(
                     "device_used": am.get("device_used") or "",
                     "parent_artifact_digest": am.get("parent_artifact_digest") or "",
                     "optimization_note": am.get("optimization_note") or "",
+                    "acquired_models": raw_acq_models,
+                    "acquired_packages": raw_acq_pkgs,
                     "created_by_run": am.get("created_by_run") or "",
                     "created_by_gen": raw_gen,
                     "created_at": am.get("created_at"),

@@ -1130,6 +1130,28 @@ def _sandbox_runtime_for(python_exe: Path) -> _sandbox.Runtime:
     return rt
 
 
+def _ensure_offline_acquired_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Guarantee offline HF flags, safe ``ECOGYM_ACQUIRED_MODELS_DIR``, and zero ``HF_TOKEN`` in sandbox envs."""
+
+    out = dict(env)
+    out["HF_HUB_OFFLINE"] = "1"
+    out["TRANSFORMERS_OFFLINE"] = "1"
+    out["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    out.pop("HF_TOKEN", None)
+    out.pop("HUGGING_FACE_HUB_TOKEN", None)
+    if not out.get("ECOGYM_ACQUIRED_MODELS_DIR"):
+        safe_acq = _sandbox._safe_acquired_models_dir(must_exist=False)
+        if safe_acq is not None:
+            out["ECOGYM_ACQUIRED_MODELS_DIR"] = str(safe_acq)
+    return out
+
+
+def _client_shim_bytes() -> bytes:
+    from .client_shim import generate_client_shim_source
+
+    return generate_client_shim_source().encode("utf-8")
+
+
 def _stage_readonly_dir(dest: Path, files: Mapping[str, Path | bytes]) -> Path:
     dest.mkdir(parents=True, exist_ok=True)
     os.chmod(dest, 0o755)
@@ -1253,6 +1275,13 @@ def main() -> int:
         proto.flush()
 
     art_dir = Path(args.artifact_dir).resolve()
+    shim_path = art_dir / "_ecogym_models_shim.py"
+    if "ecogym_models" not in sys.modules and shim_path.is_file():
+        shim_spec = importlib.util.spec_from_file_location("ecogym_models", str(shim_path))
+        if shim_spec is not None and shim_spec.loader is not None:
+            shim_mod = importlib.util.module_from_spec(shim_spec)
+            sys.modules["ecogym_models"] = shim_mod
+            shim_spec.loader.exec_module(shim_mod)
     manifest = json.loads((art_dir / "manifest.json").read_text(encoding="utf-8"))
     weights_path = str((art_dir / manifest["weights_file"]).resolve())
     md_path = art_dir / "model_def.py"
@@ -1442,6 +1471,14 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     work_root = out_dir.parent.resolve()
 
+    shim_path = Path(args.script).resolve().parent / "_ecogym_models_shim.py"
+    if "ecogym_models" not in sys.modules and shim_path.is_file():
+        shim_spec = importlib.util.spec_from_file_location("ecogym_models", str(shim_path))
+        if shim_spec is not None and shim_spec.loader is not None:
+            shim_mod = importlib.util.module_from_spec(shim_spec)
+            sys.modules["ecogym_models"] = shim_mod
+            shim_spec.loader.exec_module(shim_mod)
+
     mod_spec = importlib.util.spec_from_file_location("_ecogym_custom_model", str(args.script))
     if mod_spec is None or mod_spec.loader is None:
         raise RuntimeError(f"failed to load custom script {args.script}")
@@ -1628,6 +1665,13 @@ def main() -> int:
         proto.flush()
 
     art_dir = Path(args.artifact_dir).resolve()
+    shim_path = art_dir / "_ecogym_models_shim.py"
+    if "ecogym_models" not in sys.modules and shim_path.is_file():
+        shim_spec = importlib.util.spec_from_file_location("ecogym_models", str(shim_path))
+        if shim_spec is not None and shim_spec.loader is not None:
+            shim_mod = importlib.util.module_from_spec(shim_spec)
+            sys.modules["ecogym_models"] = shim_mod
+            shim_spec.loader.exec_module(shim_mod)
     weights_path = (art_dir / args.weights_file).resolve()
     meta_path = art_dir / "meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
@@ -1821,7 +1865,7 @@ class _SandboxedInferenceWorker:
         with self._stderr_lock:
             self._stderr_tail.clear()
         rt = _sandbox_runtime_for(self._python_exe)
-        env = _sandbox.custom_trainer_env(self._work_dir, allow_gpu=self._allow_gpu)
+        env = _ensure_offline_acquired_env(_sandbox.custom_trainer_env(self._work_dir, allow_gpu=self._allow_gpu))
         argv = [
             str(self._python_exe),
             "-I",
@@ -3334,6 +3378,7 @@ class ModelBroker:
                 {
                     "custom_model.py": script_bytes,
                     "_ecogym_custom_fit_runner.py": _SANDBOX_CUSTOM_FIT_RUNNER.encode("utf-8"),
+                    "_ecogym_models_shim.py": _client_shim_bytes(),
                 },
             )
             work_dir = fit_base / "work"
@@ -3347,7 +3392,7 @@ class ModelBroker:
 
             py_exe = self._resolve_worker_python()
             rt = _sandbox_runtime_for(py_exe)
-            env = _sandbox.custom_trainer_env(work_dir, allow_gpu=allow_gpu)
+            env = _ensure_offline_acquired_env(_sandbox.custom_trainer_env(work_dir, allow_gpu=allow_gpu))
             argv = [
                 str(py_exe),
                 "-I",
@@ -3481,6 +3526,7 @@ class ModelBroker:
                 wf: wpath,
                 "meta.json": meta_bytes,
                 "_ecogym_custom_pred_runner.py": _SANDBOX_CUSTOM_PREDICT_RUNNER.encode("utf-8"),
+                "_ecogym_models_shim.py": _client_shim_bytes(),
             }
             ro_handle_dir = _stage_readonly_dir(handle_dir / "ro", staged_files)
             fit_fp = eff_cache.make_key(
@@ -3787,6 +3833,7 @@ class ModelBroker:
                 str(manifest["weights_file"]): weights_path,
                 MODEL_DEF_FILENAME: art_dir / MODEL_DEF_FILENAME,
                 "_ecogym_infer_runner.py": _SANDBOX_MODEL_DEF_RUNNER.encode("utf-8"),
+                "_ecogym_models_shim.py": _client_shim_bytes(),
             }
             for ef_name in sorted((manifest.get("extra_files") or {}).keys()):
                 ef_path = art_dir / str(ef_name)
@@ -4002,6 +4049,23 @@ class ModelBroker:
             "artifacts": self._list_compliant_artifacts(art_store, context),
         }
 
+    def _list_acquired_payload(self) -> dict[str, Any]:
+        from .acquire import AcquiredResourceRegistry
+
+        safe_root = _sandbox._safe_acquired_models_dir(must_exist=False)
+        if safe_root is None:
+            return {
+                "acquired_models_dir": "",
+                "models": [],
+                "packages": [],
+            }
+        reg = AcquiredResourceRegistry(safe_root)
+        return {
+            "acquired_models_dir": str(safe_root),
+            "models": reg.list_models(),
+            "packages": reg.list_packages(),
+        }
+
     def _resolve_rpc_context(
         self, context: ModelToolsContext | None
     ) -> tuple[str | None, ModelCache | None, ArtifactStore | None, ArtifactStore]:
@@ -4043,6 +4107,9 @@ class ModelBroker:
 
         if method == "list_available":
             return "json", self._list_available_payload(context, art_store), None
+
+        if method == "list_acquired":
+            return "json", self._list_acquired_payload(), None
 
         if method == "fit_tabular":
             model_id = str(payload["model_id"])
@@ -4502,6 +4569,12 @@ class ModelBroker:
                     self._send_json(200, {
                         "ok": True,
                         "result": broker._list_available_payload(sess.context, art_store),
+                    })
+                    return
+                if self.path == "/v1/acquired":
+                    self._send_json(200, {
+                        "ok": True,
+                        "result": broker._list_acquired_payload(),
                     })
                     return
                 self._send_json(404, {"ok": False, "error": "not found"})

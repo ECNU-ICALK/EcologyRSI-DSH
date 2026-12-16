@@ -46,6 +46,7 @@ JUDGE_IPC_DIR_ENV = {JUDGE_IPC_DIR_ENV!r}
 BROKER_URL_ENV = {BROKER_URL_ENV!r}
 BROKER_TOKEN_ENV = {BROKER_TOKEN_ENV!r}
 BROKER_AUTH_FILE_ENV = {BROKER_AUTH_FILE_ENV!r}
+ACQUIRED_MODELS_DIR_ENV = "ECOGYM_ACQUIRED_MODELS_DIR"
 IPC_DIRNAME = {IPC_DIRNAME!r}
 _INLINE_REQ_MAX_BYTES = 1024  # cap raw nbytes and total wire JSON so control pipe stays < 2 KB
 _INLINE_REQ_MAX_JSON_BYTES = 1600
@@ -660,12 +661,117 @@ def list_available() -> dict[str, Any]:
     return result
 
 
+def _read_local_acquired_registry() -> dict[str, Any]:
+    raw_dir = os.environ.get(ACQUIRED_MODELS_DIR_ENV, "").strip()
+    if not raw_dir:
+        return {{"acquired_models_dir": "", "models": [], "packages": []}}
+    root = Path(raw_dir).expanduser().resolve()
+    reg_path = root / "registry.json"
+    models: list[dict[str, Any]] = []
+    packages: list[dict[str, Any]] = []
+    if reg_path.is_file() and not reg_path.is_symlink():
+        try:
+            data = json.loads(reg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {{}}
+        if isinstance(data, dict):
+            raw_models = data.get("models")
+            if isinstance(raw_models, dict):
+                for key in sorted(raw_models):
+                    entry = raw_models[key]
+                    if isinstance(entry, dict):
+                        models.append(dict(entry))
+            elif isinstance(raw_models, list):
+                models = [dict(x) for x in raw_models if isinstance(x, dict)]
+            raw_pkgs = data.get("packages")
+            if isinstance(raw_pkgs, dict):
+                for key in sorted(raw_pkgs):
+                    entry = raw_pkgs[key]
+                    if isinstance(entry, dict):
+                        packages.append(dict(entry))
+            elif isinstance(raw_pkgs, list):
+                packages = [dict(x) for x in raw_pkgs if isinstance(x, dict)]
+    return {{"acquired_models_dir": str(root), "models": models, "packages": packages}}
+
+
+def _fetch_acquired_state() -> dict[str, Any]:
+    if _is_judge_mode():
+        result, _ = _dispatch("list_acquired", {{}}, None)
+        return result
+    url, token = _resolve_broker_credentials()
+    if url and token:
+        result, _ = _dispatch("list_acquired", {{}}, None)
+        return result
+    if os.environ.get(ACQUIRED_MODELS_DIR_ENV, "").strip():
+        return _read_local_acquired_registry()
+    raise ModelToolError(
+        "ecogym_models acquired-resource lookup unavailable: neither broker credentials "
+        "nor ECOGYM_ACQUIRED_MODELS_DIR is configured"
+    )
+
+
+def list_acquired_models() -> list[dict[str, Any]]:
+    """Return locally acquired pretrained model weight records (read-only, offline)."""
+
+    state = _fetch_acquired_state()
+    raw = state.get("models") or []
+    return [dict(item) for item in raw if isinstance(item, dict)]
+
+
+def list_acquired_packages() -> list[dict[str, Any]]:
+    """Return dynamically acquired PyPI package records installed in model-python."""
+
+    state = _fetch_acquired_state()
+    raw = state.get("packages") or []
+    return [dict(item) for item in raw if isinstance(item, dict)]
+
+
+def acquired_model_path(repo_id: str, *, revision: str | None = None) -> str:
+    """Resolve the read-only local directory path for an acquired HuggingFace model repo."""
+
+    clean_repo = str(repo_id or "").strip()
+    if not clean_repo or "/" not in clean_repo or ".." in clean_repo or "\\\\" in clean_repo:
+        raise ModelToolError(f"invalid repo_id {{repo_id!r}}")
+    clean_rev = str(revision).strip() if revision is not None else ""
+    state = _fetch_acquired_state()
+    acq_dir_str = str(state.get("acquired_models_dir") or os.environ.get(ACQUIRED_MODELS_DIR_ENV, "")).strip()
+    acq_root = Path(acq_dir_str).expanduser().resolve() if acq_dir_str else None
+    for entry in state.get("models") or []:
+        if not isinstance(entry, dict) or entry.get("repo_id") != clean_repo:
+            continue
+        if clean_rev and entry.get("revision") != clean_rev and entry.get("resolved_revision") != clean_rev:
+            continue
+        local_path = str(entry.get("local_path") or "").strip()
+        if local_path:
+            if acq_root is not None:
+                resolved_lp = Path(local_path).expanduser().resolve()
+                if not resolved_lp.is_relative_to(acq_root):
+                    raise ModelToolError(f"acquired model path for {{clean_repo!r}} escapes acquired_models_dir")
+            return local_path
+    if acq_root is not None and not _is_judge_mode():
+        owner, repo = clean_repo.split("/", 1)
+        base_name = f"{{owner}}__{{repo}}"
+        if clean_rev:
+            safe_rev = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in clean_rev)[:24]
+            cand = acq_root / f"{{base_name}}@{{safe_rev}}"
+        else:
+            cand = acq_root / base_name
+        if cand.is_dir() and not cand.is_symlink() and cand.resolve().is_relative_to(acq_root):
+            return str(cand.resolve())
+    raise ModelToolError(
+        f"acquired model {{clean_repo!r}} not found locally; download it on the host via download_model_weights first"
+    )
+
+
 __all__ = [
     "ModelToolError",
+    "acquired_model_path",
     "fit_custom_model",
     "fit_sequence",
     "fit_tabular",
     "forecast_tsfm",
+    "list_acquired_models",
+    "list_acquired_packages",
     "list_available",
     "load_artifact_tensors",
     "predict_artifact",
