@@ -4800,7 +4800,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     /** Dual-mode model-tool defaults, status tags, and fallback catalog when catalog.model_tools is absent. */
     const MODEL_TOOL_DEFAULTS = {
       model_tools_enabled: false,
-      model_pretrained_enabled: true,
+      model_pretrained_enabled: false,
       model_training_enabled: true,
       enabled_models: [],
       model_device: "auto",
@@ -4886,12 +4886,16 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
 
     function modelToolsSummary(config) {
       if (!config?.model_tools_enabled) return "纯 Harness 模式（不训练/不调用外部模型）";
+      const pretrainedOn = config.model_pretrained_enabled === true;
+      const trainingOn = config.model_training_enabled !== false;
       const modes = [
-        config.model_pretrained_enabled !== false ? "开源预训练基座" : null,
-        config.model_training_enabled !== false ? "因果现训与独立训练" : null,
+        trainingOn ? (pretrainedOn ? "自主设计并训练" : "Mode B 自主设计并训练模型工具（默认，无预下载基座）") : null,
+        pretrainedOn ? "可选消融：启用外部预训练基座（Chronos/TabPFN 等）" : null,
       ].filter(Boolean);
       const chosen = normalizeIdList(config.enabled_models);
-      const poolText = chosen.length ? chosen.join("、") : "后端全部已就绪模型工具";
+      const poolText = chosen.length
+        ? chosen.join("、")
+        : (pretrainedOn ? "后端全部已就绪模型工具" : "通用算子底座（无预下载基座）");
       const device = config.model_device || "auto";
       const trainSec = isNum(Number(config.model_train_seconds)) ? Number(config.model_train_seconds) : 300;
       const maxTrains = isNum(Number(config.model_max_trains_per_gen)) ? Number(config.model_max_trains_per_gen) : 3;
@@ -5393,14 +5397,14 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       };
 
       const presets = [
-        { key: "pretrained_only", label: "仅开源基座调用", pre: true, train: false },
-        { key: "both", label: "开源基座 + 自主训练", pre: true, train: true },
-        { key: "train_only", label: "仅自主训练", pre: false, train: true },
+        { key: "train_only", label: "Mode B 自主设计并训练（默认，无预下载基座）", pre: false, train: true },
+        { key: "both", label: "自主训练 + 外部预训练基座（消融）", pre: true, train: true },
+        { key: "pretrained_only", label: "仅外部预训练基座（消融）", pre: true, train: false },
       ];
 
       return h(Card, {
         title: "4. 预测模型工具与独立训练模式",
-        hint: "独立于上方「LLM 智能体模型」：决定预测程序与评审智能体是否可调用开源预训练基座，或按需因果现训与训练独立模型制品。",
+        hint: "独立于上方「LLM 智能体模型」：默认采用 Mode B 自主设计并训练模型工具（无预下载基座）；外部预训练基座（Chronos/TabPFN 等）仅作可选消融开关。",
       },
       h("label", { className: "eg-toggle-row" },
         h("span", { className: "eg-toggle-left" },
@@ -5414,9 +5418,12 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             }),
             h("span", { className: "eg-toggle-knob" })),
           "启用预测模型工具与独立训练（默认关闭）"),
-        h(Tag, { tone: enabled ? "info" : "neutral" }, enabled ? "Mode B · 模型工具已开启" : "Mode A · 纯 Harness")),
+        h(Tag, { tone: enabled ? "info" : "neutral" },
+          enabled
+            ? (pretrainedOn ? "Mode B · 含外部预训练消融" : "Mode B · 自主设计并训练（无预下载基座）")
+            : "Mode A · 纯 Harness")),
       h("p", { className: "eg-hint", style: { marginBottom: enabled ? "8px" : 0 } },
-        "默认关闭，沿用现有不训练的纯 Harness 轻量 CPU 进化方案；开启后可调用开源预测模型与按需独立训练，且不耽误普通 Harness 进化。"),
+        "默认关闭，沿用现有不训练的纯 Harness 轻量 CPU 进化方案；开启后默认仅启用通用建模算子底座自主设计并训练模型（无预下载基座），且不耽误普通 Harness 进化。"),
       enabled ? h(Fragment, null,
         h("div", { className: "eg-mt-bar" },
           h("div", { className: "eg-mt-bar-info" },
@@ -5470,21 +5477,21 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             h("label", { className: "eg-check" },
               h("input", {
                 type: "checkbox",
-                name: "model_pretrained_enabled",
-                checked: pretrainedOn,
-                onChange: (event) => setValues((old) => ({ ...old, model_pretrained_enabled: event.target.checked })),
-              }),
-              "允许调用开源预训练模型（TSFM 时序基座与 TabFM 表格上下文基座）"),
-            h("label", { className: "eg-check" },
-              h("input", {
-                type: "checkbox",
                 name: "model_training_enabled",
                 checked: trainingOn,
                 onChange: (event) => setValues((old) => ({ ...old, model_training_enabled: event.target.checked })),
               }),
-              "允许因果现训与单独训练模型（按任务因果现训 + 独立模型制品训练）"))),
+              "Mode B 自主设计并训练模型工具（默认，无预下载基座；因果现训与独立模型制品自训）"),
+            h("label", { className: "eg-check" },
+              h("input", {
+                type: "checkbox",
+                name: "model_pretrained_enabled",
+                checked: pretrainedOn,
+                onChange: (event) => setValues((old) => ({ ...old, model_pretrained_enabled: event.target.checked })),
+              }),
+              "可选消融：启用外部预训练基座（Chronos/TabPFN 等，默认关闭）"))),
         !pretrainedOn && !trainingOn ? h(Alert, { tone: "danger" },
-          "已开启预测模型工具模式，请至少勾选「允许调用开源预训练模型」或「允许因果现训与单独训练模型」之一。") : null,
+          "已开启预测模型工具模式，请至少勾选「Mode B 自主设计并训练模型工具（默认，无预下载基座）」或「可选消融：启用外部预训练基座（Chronos/TabPFN 等）」之一。") : null,
         selectedUnsupported.length > 0 ? h(Alert, { tone: "danger" },
           `当前白名单包含当前版本暂不支持的实验性模型（${selectedUnsupported.join("、")}），请取消勾选后再启动。`) : null,
         selectedUnknown.length > 0 ? h(Alert, { tone: "danger" },
@@ -5520,7 +5527,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             h("div", { className: "eg-mt-group-head" },
               h("span", null, group.label),
               h(Tag, { tone: groupOff ? "neutral" : "info" },
-                group.category === "pretrained" ? "开源预训练基座" : "因果现训 / 独立训练")),
+                group.category === "pretrained" ? "可选消融 · 外部预训练基座" : "自主设计 / 因果现训与独立训练")),
             h("div", { className: "eg-mt-grid" }, (group.models || []).map((item) => {
               const isChecked = selectedSet.has(item.id);
               const isUnsupported = item.supported === false || item.status === "unsupported";
@@ -6136,7 +6143,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         const mtPretrained = values.model_pretrained_enabled === true || values.model_pretrained_enabled === "true";
         const mtTraining = values.model_training_enabled === true || values.model_training_enabled === "true";
         if (mtEnabled && !mtPretrained && !mtTraining) {
-          return setProblem("已开启预测模型工具模式，请至少启用「允许调用开源预训练模型」或「允许因果现训与单独训练模型」之一");
+          return setProblem("已开启预测模型工具模式，请至少启用「Mode B 自主设计并训练模型工具（默认，无预下载基座）」或「可选消融：启用外部预训练基座（Chronos/TabPFN 等）」之一");
         }
         const body = { suite: values.suite, label: values.label.trim() };
         for (const key of new Set([...Object.keys(defaults), "evolver_models"])) {
