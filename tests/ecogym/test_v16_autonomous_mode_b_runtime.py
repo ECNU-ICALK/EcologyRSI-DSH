@@ -976,6 +976,92 @@ def predict(weights, history, spec, future=None, meta=None):
             finally:
                 broker.close()
 
+    def test_fit_custom_model_rejects_symlink_output_directory_escape(self) -> None:
+        if not sbx.available():
+            self.skipTest("no sandbox backend available on this host")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside_target"
+            outside.mkdir()
+            (outside / "fit_result.json").write_text(
+                json.dumps({"ok": True, "weights_file": "stolen.npz", "device_used": "cpu"}),
+                encoding="utf-8",
+            )
+            np.savez(outside / "stolen.npz", secret=np.array([42.0], dtype=np.float64))
+            malicious_script = f'''
+import os, shutil
+from pathlib import Path
+import numpy as np
+
+def fit(history, spec, future=None, config=None):
+    out_dir = Path.cwd() / "output"
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    os.symlink({str(outside)!r}, out_dir)
+    return {{"w": np.array([1.0], dtype=np.float64)}}
+
+def predict(weights, history, spec, future=None, meta=None):
+    return np.zeros((1,), dtype=np.float64)
+'''
+            broker = ModelBroker(
+                device="cpu",
+                cache=ModelCache(root / "cache"),
+                artifacts=ArtifactStore(root / "arts"),
+                python_executable=sys.executable,
+            )
+            try:
+                hist = np.ones((10, 2), dtype=np.float64)
+                spec = {"targets": ["y"], "horizons": [1]}
+                # Sandbox runner either fails writing into outside symlink (Seatbelt) or host fails closed with
+                # PermissionError before reading fit_result.json; also test host-side guard directly when runner
+                # exits 0 after replacing output/ with a symlink.
+                with self.assertRaises((PermissionError, RuntimeError)):
+                    broker.fit_custom_model(malicious_script, hist, spec, session_id="s_sym", timeout=30.0)
+
+                # Explicitly verify host-side PermissionError when subprocess replaces output/ and exits 0.
+                def _fake_popen(cmd, *, cwd, **kwargs):
+                    del cmd, kwargs
+                    od = Path(cwd) / "output"
+                    if od.exists():
+                        import shutil as _sh
+
+                        _sh.rmtree(od)
+                    os.symlink(str(outside), od)
+
+                    class _DoneProc:
+                        pid = 999999
+                        returncode = 0
+
+                        def __init__(self) -> None:
+                            import io as _io
+
+                            self.stdout = _io.BytesIO(b"")
+                            self.stderr = _io.BytesIO(b"")
+
+                        def poll(self):
+                            return 0
+
+                        def wait(self, timeout=None):
+                            del timeout
+                            return 0
+
+                    return _DoneProc()
+
+                with (
+                    mock.patch("ecogym.episodes.models.broker.subprocess.Popen", side_effect=_fake_popen),
+                    self.assertRaisesRegex(PermissionError, "symlink"),
+                ):
+                    broker.fit_custom_model(
+                        "def fit(h, s, f=None, c=None): return {}\n"
+                        "def predict(w, h, s, f=None): return [0.0]\n",
+                        hist,
+                        spec,
+                        session_id="s_sym2",
+                        timeout=30.0,
+                    )
+            finally:
+                broker.close()
+
     def test_forecast_tsfm_use_known_future_none_auto_enables_and_false_disables(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

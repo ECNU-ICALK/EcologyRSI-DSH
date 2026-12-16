@@ -3436,8 +3436,19 @@ class ModelBroker:
                     tail = (err_txt or out_txt).strip()[-1200:]
                     raise RuntimeError(f"fit_custom_model exited with code {proc.returncode}: {tail}")
 
+            resolved_work = work_dir.resolve()
+            if out_dir.is_symlink() or not out_dir.is_dir():
+                raise PermissionError("fit_custom_model output directory was replaced with symlink or non-directory")
+            resolved_out = out_dir.resolve()
+            if not resolved_out.is_relative_to(resolved_work):
+                raise PermissionError("fit_custom_model output directory escaped sandbox work_dir")
+
             res_path = out_dir / "fit_result.json"
-            if not res_path.is_file() or res_path.is_symlink():
+            if (
+                res_path.is_symlink()
+                or not res_path.is_file()
+                or not res_path.resolve().is_relative_to(resolved_out)
+            ):
                 raise RuntimeError("fit_custom_model produced no fit_result.json")
             fit_meta = json.loads(res_path.read_text(encoding="utf-8"))
             wf = str(fit_meta.get("weights_file") or "")
@@ -3447,8 +3458,9 @@ class ModelBroker:
                 or "/" in wf
                 or "\\" in wf
                 or ".." in wf
-                or not wpath.is_file()
                 or wpath.is_symlink()
+                or not wpath.is_file()
+                or not wpath.resolve().is_relative_to(resolved_out)
                 or wpath.suffix.lower() in FORBIDDEN_WEIGHT_SUFFIXES
                 or wpath.suffix.lower() not in ALLOWED_WEIGHT_SUFFIXES
             ):
@@ -3457,7 +3469,9 @@ class ModelBroker:
                 load_weight_tensors(wpath)
 
             meta_out_path = out_dir / "meta.json"
-            if meta_out_path.is_symlink():
+            if meta_out_path.is_symlink() or (
+                meta_out_path.exists() and not meta_out_path.resolve().is_relative_to(resolved_out)
+            ):
                 raise ValueError("fit_custom_model produced forbidden symlink meta.json")
             meta_bytes = meta_out_path.read_bytes() if meta_out_path.is_file() else b"{}\n"
             handle = f"cust_{uuid.uuid4().hex[:16]}"

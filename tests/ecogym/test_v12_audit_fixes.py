@@ -149,6 +149,7 @@ class ModeBActivationAndProbeTests(unittest.TestCase):
         ctx = ModelToolsContext(
             config=ModelToolsConfig(
                 model_tools_enabled=True,
+                model_pretrained_enabled=True,
                 enabled_models=("chronos3_univar", "tabicl_v2", "tabpfn_25"),
             ),
             allowed_models=("chronos3_univar", "tabicl_v2", "tabpfn_25"),
