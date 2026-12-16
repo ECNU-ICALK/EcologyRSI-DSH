@@ -771,7 +771,11 @@ class AutonomousCoEvolutionPromptCalibrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=sbx.scratch_root()) as tmp:
             root = Path(tmp)
             ctx = ModelToolsContext(
-                config=ModelToolsConfig(model_tools_enabled=True, model_training_enabled=True),
+                config=ModelToolsConfig(
+                    model_tools_enabled=True,
+                    model_pretrained_enabled=True,
+                    model_training_enabled=True,
+                ),
                 artifacts=ArtifactStore(root / "arts"),
             )
             h_seed = store_harness(Harness.load(Path("src/ecogym/harness/seed")))
@@ -2030,7 +2034,11 @@ class AutonomousCoEvolutionPromptCalibrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=sbx.scratch_root()) as tmp:
             root = Path(tmp)
             ctx = ModelToolsContext(
-                config=ModelToolsConfig(model_tools_enabled=True, model_training_enabled=True),
+                config=ModelToolsConfig(
+                    model_tools_enabled=True,
+                    model_pretrained_enabled=True,
+                    model_training_enabled=True,
+                ),
                 artifacts=ArtifactStore(root / "arts"),
             )
             h_seed = store_harness(Harness.load(Path("src/ecogym/harness/seed")))
