@@ -512,23 +512,9 @@ class BubblewrapBackend:
 
     def confine_custom_trainer(self, work_dir: Path, runtime: Runtime, profile_path: Path, argv: list[str],
                                logs: Sequence[Path] = (), *, allow_gpu: bool = True) -> list[str]:
-        if not self.available():
-            raise SandboxUnavailable("bubblewrap (bwrap) is not available on this Linux host")
-        acq_dir = _safe_acquired_models_dir(must_exist=True)
-        reads = list(dict.fromkeys([
-            *runtime.python_roots,
-            *runtime.model_python_roots,
-            *([acq_dir] if acq_dir is not None else []),
-        ]))
-        base = self._base_args(reads, [work_dir], unshare_net=True)
-        gpu_ok = bool(allow_gpu and nvidia_devices_accessible())
-        if gpu_ok:
-            for node in _nvidia_device_nodes():
-                base += ["--dev-bind", str(node), str(node)]
-        wrapped = _env_prefix(_linux_gpu_env_assignments(gpu_ok), argv)
-        cmd = [*base, "--", *wrapped]
-        profile_path.write_text(" ".join(cmd) + "\n", encoding="utf-8")
-        return cmd
+        return self.confine_model_inference(
+            work_dir, None, runtime, profile_path, argv, logs=logs, allow_gpu=allow_gpu
+        )
 
     def confine_model_inference(
         self,

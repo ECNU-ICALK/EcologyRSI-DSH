@@ -352,6 +352,29 @@ class Bench:
             clip_predictions=clip_predictions,
         )
 
+    def _resolve_perturbed_future_target(
+        self,
+        target: Genome | Any,
+        stage: str,
+        *,
+        full_evaluation: Evaluation | None,
+        equal_history: bool,
+        sealed: SealedAccess | None,
+    ) -> tuple[StageData, Any, Evaluation | None, Genome | None]:
+        data = self.stage(stage, sealed=sealed)
+        eff_full = full_evaluation
+        genome: Genome | None = None
+        if isinstance(target, Genome):
+            genome = target
+            spec = get_solver(target.solver)
+            state = self.fitted_before(target, stage) if equal_history else self.fitted(target)
+            predictor: Any = (spec, state)
+            if eff_full is None:
+                eff_full = self.evaluate(target, stage, sealed=sealed, equal_history=equal_history)
+        else:
+            predictor = target
+        return data, predictor, eff_full, genome
+
     def evaluate_stale_future(
         self,
         target: Genome | Any,
@@ -370,18 +393,9 @@ class Bench:
 
         from .probes import evaluate_stale_future as _evaluate_stale
 
-        data = self.stage(stage, sealed=sealed)
-        eff_full = full_evaluation
-        genome: Genome | None = None
-        if isinstance(target, Genome):
-            genome = target
-            spec = get_solver(target.solver)
-            state = self.fitted_before(target, stage) if equal_history else self.fitted(target)
-            predictor: Any = (spec, state)
-            if eff_full is None:
-                eff_full = self.evaluate(target, stage, sealed=sealed, equal_history=equal_history)
-        else:
-            predictor = target
+        data, predictor, eff_full, genome = self._resolve_perturbed_future_target(
+            target, stage, full_evaluation=full_evaluation, equal_history=equal_history, sealed=sealed
+        )
         return _evaluate_stale(
             predictor,
             data,
@@ -413,18 +427,9 @@ class Bench:
 
         from .probes import evaluate_future_ablation as _evaluate_ablation
 
-        data = self.stage(stage, sealed=sealed)
-        eff_full = full_evaluation
-        genome: Genome | None = None
-        if isinstance(target, Genome):
-            genome = target
-            spec = get_solver(target.solver)
-            state = self.fitted_before(target, stage) if equal_history else self.fitted(target)
-            predictor: Any = (spec, state)
-            if eff_full is None:
-                eff_full = self.evaluate(target, stage, sealed=sealed, equal_history=equal_history)
-        else:
-            predictor = target
+        data, predictor, eff_full, genome = self._resolve_perturbed_future_target(
+            target, stage, full_evaluation=full_evaluation, equal_history=equal_history, sealed=sealed
+        )
         return _evaluate_ablation(
             predictor,
             data,

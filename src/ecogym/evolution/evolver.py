@@ -54,7 +54,6 @@ import math
 import os
 import re
 import shutil
-import signal
 import subprocess
 import tempfile
 import threading
@@ -105,6 +104,7 @@ from ..episodes.models import (
     scan_harness_model_tools,
     validate_model_tools_manifest,
 )
+from ..episodes.models.broker import drain_stream_bounded, kill_process_tree
 from ..episodes.runner import Events
 from ..episodes.sandbox import (
     Runtime,
@@ -122,10 +122,12 @@ from ..episodes.tools import (
     _NO_START_GUARD,
     DEFAULT_LOCAL_SELECTION,
     SINGLE_WINDOW_SELECTION,
+    build_probe_scenario,
     find_tsfm_latency_kill_switch_in_files,
     find_unbatched_tabular_predict_in_files,
     instruction_warnings,
     is_scalar_only_template_diff,
+    reuse_base_predictions,
     run_audit_hook,
     selection_rule_text,
     template_structure_warnings,
@@ -1470,22 +1472,38 @@ def _role_future_vector(
     return out
 
 
+MAX_ACTION_FUTURE_SLOTS = 6
+
+
 def _role_future_series(
     vals: np.ndarray,
     fit_future: np.ndarray | None,
     future_buckets: Mapping[str, Sequence[tuple[int, int | None, float, float]]],
+    *,
+    action_slots: int | None = None,
 ) -> np.ndarray:
-    """Fixed-width ``(T, 12)`` multi-horizon known-future delta series: [h1_dz, path_mean_dz, far_dz] x 4 buckets."""
+    """Fixed-width multi-horizon known-future delta series: [h1_dz, path_mean_dz, far_dz] per slot.
+
+    Preserves distinct unpooled action-control slots (up to ``MAX_ACTION_FUTURE_SLOTS``) whenever
+    multiple action controls exist, avoiding opposite-sign cancellation inside a single averaged
+    ``action`` bucket while remaining 12 columns wide for single-action tasks.
+    """
 
     t_len = vals.shape[0]
-    out = np.zeros((t_len, len(_ROLE_BUCKETS) * 3), dtype=np.float64)
+    action_entries = list(future_buckets.get("action") or ())
+    if action_slots is None:
+        eff_action_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, len(action_entries)))
+    else:
+        eff_action_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, int(action_slots)))
+    total_slots = eff_action_slots + len(_ROLE_BUCKETS) - 1
+    out = np.zeros((t_len, total_slots * 3), dtype=np.float64)
     if fit_future is None or fit_future.ndim != 3 or fit_future.shape[0] != t_len or fit_future.shape[1] < 1:
         return out
     row_idx = np.arange(t_len, dtype=np.int64)
-    for bi, b in enumerate(_ROLE_BUCKETS):
-        entries = future_buckets.get(b) or ()
+
+    def _fill_slot(slot_idx: int, entries: Sequence[tuple[int, int | None, float, float]]) -> None:
         if not entries:
-            continue
+            return
         acc_near = np.zeros(t_len, dtype=np.float64)
         cnt_near = np.zeros(t_len, dtype=np.float64)
         acc_mean = np.zeros(t_len, dtype=np.float64)
@@ -1525,7 +1543,7 @@ def _role_future_series(
             acc_far += np.where(has_any, dz_f, 0.0)
             cnt_far += has_any.astype(np.float64)
 
-        base = bi * 3
+        base = slot_idx * 3
         good_n = cnt_near > 0
         if np.any(good_n):
             out[good_n, base] = acc_near[good_n] / cnt_near[good_n]
@@ -1535,6 +1553,14 @@ def _role_future_series(
         good_f = cnt_far > 0
         if np.any(good_f):
             out[good_f, base + 2] = acc_far[good_f] / cnt_far[good_f]
+
+    if eff_action_slots == 1:
+        _fill_slot(0, action_entries)
+    else:
+        for si, entry in enumerate(action_entries[:eff_action_slots]):
+            _fill_slot(si, (entry,))
+    for slot_idx, b in enumerate(_ROLE_BUCKETS[1:], start=eff_action_slots):
+        _fill_slot(slot_idx, future_buckets.get(b) or ())
     return out
 
 
@@ -1647,44 +1673,10 @@ def run_program_counterfactual_probes(
 
     class _SandboxedProbeRunner:
         def _reuse_base(self, safe_origins: Any) -> dict[str, np.ndarray] | None:
-            n_orig = safe_origins.size
-            if (
-                getattr(safe_origins, "_future_override", None) is not None
-                or base_evaluation is None
-                or base_evaluation.stage.name != stage
-            ):
-                return None
-            pos = np.searchsorted(base_evaluation.stage.time, safe_origins.time)
-            if (
-                pos.size == n_orig
-                and int(pos.max()) < base_evaluation.stage.size
-                and np.array_equal(base_evaluation.stage.time[pos], safe_origins.time)
-            ):
-                src = (
-                    base_evaluation.raw_predicted
-                    if base_evaluation.raw_predicted is not None
-                    else base_evaluation.predicted
-                )
-                return {
-                    cell.key: np.asarray(src[ci, pos], dtype=np.float64).copy()
-                    for ci, cell in enumerate(base_evaluation.stage.cells)
-                }
-            return None
+            return reuse_base_predictions(safe_origins, base_evaluation, stage)
 
         def _build_scenario(self, safe_origins: Any) -> ProbeScenario:
-            n_orig = safe_origins.size
-            ask = np.searchsorted(base_stream.time, safe_origins.time)
-            if ask.size != n_orig or int(ask.max()) >= base_stream.time.size or not np.array_equal(
-                base_stream.time[ask], safe_origins.time
-            ):
-                raise ValueError(f"{stage}: sampled probe origins do not align with stage stream")
-            pert_future: np.ndarray | None = None
-            if base_stream.stage_future is not None and base_stream.future_columns:
-                pert_future = base_stream.stage_future.copy()
-                for ci, fcol in enumerate(base_stream.future_columns):
-                    for h in range(1, max_h + 1):
-                        pert_future[ask, h - 1, ci] = safe_origins.future_known(fcol, h)
-            return ProbeScenario(ask=ask, stage_future=pert_future)
+            return build_probe_scenario(safe_origins, base_stream, stage=stage, max_h=max_h)
 
         def _run_to_dict(self, run: Any) -> dict[str, np.ndarray]:
             if run.status != "ok":
@@ -3770,12 +3762,26 @@ class EvolverTools:
                         )
                         cand_r = probe_verdict.candidate_pass_rate
                         req_r = probe_verdict.required_pass_rate
-                        warnings.append(
-                            f"反事实探针存在局部未通过项（{bad_tasks}），但已满足校准探针门控"
-                            f"（通过率 {cand_r:.1%} ≥ {req_r:.1%}）"
-                            if isinstance(cand_r, (int, float)) and isinstance(req_r, (int, float))
-                            else f"反事实探针存在局部未通过项（{bad_tasks}），但已满足探针门控。"
-                        )
+                        target_min_r = getattr(self.suite_gates, "min_probe_pass_rate", None)
+                        if (
+                            isinstance(cand_r, (int, float))
+                            and isinstance(target_min_r, (int, float))
+                            and float(cand_r) < float(target_min_r) - 1e-9
+                        ):
+                            req_txt = f"{float(req_r):.1%}" if isinstance(req_r, (int, float)) else "降低筛查下限"
+                            warnings.append(
+                                f"⚠ 模板反事实探针通过率 {float(cand_r):.1%} 低于套件目标门控 "
+                                f"min_probe_pass_rate={float(target_min_r):.1%}（当前仅通过校准筛查下限 {req_txt}；"
+                                f"未通过项：{bad_tasks}）；建议先补强已知未来控制符号响应与 1..h 累计路径特征，"
+                                "以免后续回合或外循环采纳阶段因探针不达标受阻。"
+                            )
+                        else:
+                            warnings.append(
+                                f"反事实探针存在局部未通过项（{bad_tasks}），但已满足校准探针门控"
+                                f"（通过率 {cand_r:.1%} ≥ {req_r:.1%}）"
+                                if isinstance(cand_r, (int, float)) and isinstance(req_r, (int, float))
+                                else f"反事实探针存在局部未通过项（{bad_tasks}），但已满足探针门控。"
+                            )
                 elif probe_agg is not None and probe_agg.get("passed") is False:
                     bad_tasks = ", ".join(
                         f"{tid}({','.join(names) or 'failed'})"
@@ -5715,7 +5721,18 @@ class EvolverTools:
                 and (force_multi or feature_schema.get("use_shared_exog", True))
             )
             active_exog = list(shared_exog) if use_exog else []
-            histories: list[np.ndarray] = []
+            seq_prepared: list[
+                tuple[
+                    dict[str, Any],
+                    np.ndarray,
+                    dict[str, int],
+                    list[int],
+                    dict[str, list[tuple[int, float, float]]] | None,
+                    np.ndarray | None,
+                    dict[str, list[tuple[int, int | None, float, float]]] | None,
+                ]
+            ] = []
+            max_action_cols = 1
             for it in prefix_items:
                 cols = [str(c) for c in (it.get("columns") or ())]
                 vals = np.asarray(it["values"], dtype=np.float64)
@@ -5726,27 +5743,39 @@ class EvolverTools:
                 ex_order = [col_idx[c] for c in active_exog if c in col_idx]
                 if len(ex_order) != len(active_exog):
                     continue
-                extra_blocks: list[np.ndarray] = []
+                buckets_i: dict[str, list[tuple[int, float, float]]] | None = None
+                fit_fut_i: np.ndarray | None = None
+                fut_buckets_i: dict[str, list[tuple[int, int | None, float, float]]] | None = None
                 if use_role_exog or use_role_future:
                     t_set = {str(t) for t in (spec.get("targets") or ())}
-                    buckets, past_stats = _fit_task_exog_stats(cols, vals, t_set, _task_column_roles(spec))
-                    if use_role_exog:
-                        extra_blocks.append(_role_exog_series(vals, buckets))
+                    buckets_i, past_stats = _fit_task_exog_stats(cols, vals, t_set, _task_column_roles(spec))
                     if use_role_future:
                         fcols = [str(c) for c in (it.get("future_columns") or ())]
-                        fit_fut = (
+                        fit_fut_i = (
                             np.asarray(it["fit_future"], dtype=np.float64)
                             if it.get("fit_future") is not None
                             else None
                         )
-                        fut_buckets = _fit_task_future_stats(
+                        fut_buckets_i = _fit_task_future_stats(
                             fcols,
-                            fit_fut,
+                            fit_fut_i,
                             _task_future_roles(spec),
                             dict(spec.get("future_pairings") or {}),
                             past_stats,
                         )
-                        extra_blocks.append(_role_future_series(vals, fit_fut, fut_buckets))
+                        max_action_cols = max(max_action_cols, len(fut_buckets_i.get("action") or ()))
+                seq_prepared.append((spec, vals, col_idx, ex_order, buckets_i, fit_fut_i, fut_buckets_i))
+
+            action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, max_action_cols)) if use_role_future else 1
+            histories: list[np.ndarray] = []
+            for spec, vals, col_idx, ex_order, buckets_i, fit_fut_i, fut_buckets_i in seq_prepared:
+                extra_blocks: list[np.ndarray] = []
+                if use_role_exog and buckets_i is not None:
+                    extra_blocks.append(_role_exog_series(vals, buckets_i))
+                if use_role_future and fut_buckets_i is not None:
+                    extra_blocks.append(
+                        _role_future_series(vals, fit_fut_i, fut_buckets_i, action_slots=action_future_slots)
+                    )
                 for t_name in spec.get("targets") or ():
                     if t_name in col_idx:
                         parts = [vals[:, [col_idx[t_name]]].copy()]
@@ -5765,6 +5794,7 @@ class EvolverTools:
             if use_role_future:
                 resolved_schema["role_semantic_future"] = True
                 resolved_schema["role_buckets"] = list(_ROLE_BUCKETS)
+                resolved_schema["action_future_slots"] = action_future_slots
                 resolved_schema["column_agnostic"] = True
             return {
                 "histories": histories,
@@ -6108,6 +6138,61 @@ class EvolverTools:
         role_semantic_exog = bool(fs.get("role_semantic_exog", False))
         role_semantic_future = bool(fs.get("role_semantic_future", False))
         role_buckets = list(fs.get("role_buckets") or _ROLE_BUCKETS)
+        action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, int(fs.get("action_future_slots", 1))))
+
+        role_bucket_fn_src = (
+            "def _bucket(role):\n"
+            "    r = str(role or '').strip().lower()\n"
+            "    if any(k in r for k in ('action', 'actuator', 'control', 'setpoint')):\n"
+            "        return 'action'\n"
+            "    if any(k in r for k in ('env', 'weather', 'forcing', 'climate', 'meteo')):\n"
+            "        return 'environment'\n"
+            "    if any(k in r for k in ('state', 'community', 'population', 'crop', 'root', 'bio', 'stock')):\n"
+            "        return 'state'\n"
+            "    return 'other'\n\n"
+        )
+        role_fit_helper_src = (
+            "    def _fit_role_buckets(self, history, future=None):\n"
+            "        t_set = set(self.spec.get('targets') or [])\n"
+            "        col_roles = {\n"
+            "            str(c.get('name')): str(c.get('role') or '')\n"
+            "            for c in (self.spec.get('columns') or [])\n"
+            "            if isinstance(c, dict) and c.get('name')\n"
+            "        }\n"
+            "        for col in history.columns:\n"
+            "            if col in t_set:\n"
+            "                continue\n"
+            "            arr = history[col].to_numpy(dtype=np.float64, copy=False)\n"
+            "            fin = arr[np.isfinite(arr)]\n"
+            "            if fin.size == 0:\n"
+            "                continue\n"
+            "            sd = float(np.std(fin))\n"
+            "            if not math.isfinite(sd) or sd <= 1e-8:\n"
+            "                continue\n"
+            "            med = float(np.median(fin))\n"
+            "            self._past_stats[col] = (med, sd)\n"
+            "            self._exog_buckets[_bucket(col_roles.get(col, ''))].append((col, med, sd))\n"
+            "        if ROLE_SEMANTIC_FUTURE:\n"
+            "            fut_roles = dict(col_roles)\n"
+            "            for c in (self.spec.get('known_future_specs') or []):\n"
+            "                if isinstance(c, dict) and c.get('name'):\n"
+            "                    fut_roles[str(c['name'])] = str(c.get('role') or '')\n"
+            "            pairings = dict(self.spec.get('future_pairings') or {})\n"
+            "            fcols = list(self.spec.get('known_future_columns') or [])\n"
+            "            for fc in fcols:\n"
+            "                pcol = pairings.get(fc, fc)\n"
+            "                if pcol in self._past_stats:\n"
+            "                    med, sd = self._past_stats[pcol]\n"
+            "                    self._fut_buckets[_bucket(fut_roles.get(fc, ''))].append((fc, pcol, med, sd))\n"
+            "                elif isinstance(future, dict) and fc in future:\n"
+            "                    fa = np.asarray(future[fc], dtype=np.float64)\n"
+            "                    fin = fa[np.isfinite(fa)]\n"
+            "                    if fin.size:\n"
+            "                        sd = float(np.std(fin))\n"
+            "                        if math.isfinite(sd) and sd > 1e-8:\n"
+            "                            b_key = _bucket(fut_roles.get(fc, ''))\n"
+            "                            self._fut_buckets[b_key].append((fc, None, float(np.median(fin)), sd))\n\n"
+        )
 
         if is_sequence and not channel_independent:
             code = (
@@ -6147,17 +6232,10 @@ class EvolverTools:
                 f"SHARED_EXOG = {shared_exog!r}\n"
                 f"ROLE_SEMANTIC_EXOG = {role_semantic_exog!r}\n"
                 f"ROLE_SEMANTIC_FUTURE = {role_semantic_future!r}\n"
-                f"ROLE_BUCKETS = {role_buckets!r}\n\n"
-                "def _bucket(role):\n"
-                "    r = str(role or '').strip().lower()\n"
-                "    if any(k in r for k in ('action', 'actuator', 'control', 'setpoint')):\n"
-                "        return 'action'\n"
-                "    if any(k in r for k in ('env', 'weather', 'forcing', 'climate', 'meteo')):\n"
-                "        return 'environment'\n"
-                "    if any(k in r for k in ('state', 'community', 'population', 'crop', 'root', 'bio', 'stock')):\n"
-                "        return 'state'\n"
-                "    return 'other'\n\n"
-                "class Predictor:\n"
+                f"ROLE_BUCKETS = {role_buckets!r}\n"
+                f"ACTION_FUTURE_SLOTS = {action_future_slots!r}\n\n"
+                + role_bucket_fn_src
+                + "class Predictor:\n"
                 "    def __init__(self, spec):\n"
                 "        self.spec = spec\n"
                 "        self._fitted = False\n"
@@ -6165,11 +6243,22 @@ class EvolverTools:
                 "        self._past_stats = {}\n"
                 "        self._fut_buckets = {b: [] for b in ROLE_BUCKETS}\n"
                 "        self._fut_by_ts = {}\n"
-                "        self._fut_dim = len(ROLE_BUCKETS) * 3\n"
+                "        self._fut_dim = (ACTION_FUTURE_SLOTS + len(ROLE_BUCKETS) - 1) * 3\n"
                 "        self._fut_buf = np.zeros((0, self._fut_dim), dtype=np.float64)\n"
                 "        self._fut_len = 0\n"
                 "        self._fut_first_ts = None\n"
                 "        self._fut_last_ts = None\n\n"
+                "    def _fut_slot_groups(self):\n"
+                "        act = list(self._fut_buckets.get('action') or [])\n"
+                "        if ACTION_FUTURE_SLOTS == 1:\n"
+                "            groups = [act]\n"
+                "        else:\n"
+                "            groups = [(e,) for e in act[:ACTION_FUTURE_SLOTS]]\n"
+                "            while len(groups) < ACTION_FUTURE_SLOTS:\n"
+                "                groups.append(())\n"
+                "        for b in ROLE_BUCKETS[1:]:\n"
+                "            groups.append(self._fut_buckets.get(b) or ())\n"
+                "        return groups\n\n"
                 "    def _ensure_fut_cap(self, needed):\n"
                 "        if needed <= self._fut_buf.shape[0]:\n"
                 "            return\n"
@@ -6178,62 +6267,26 @@ class EvolverTools:
                 "        if self._fut_len > 0:\n"
                 "            new_buf[: self._fut_len] = self._fut_buf[: self._fut_len]\n"
                 "        self._fut_buf = new_buf\n\n"
-                "    def _ensure_fit(self, history, future=None):\n"
+                + role_fit_helper_src
+                + "    def _ensure_fit(self, history, future=None):\n"
                 "        if self._fitted or not (ROLE_SEMANTIC_EXOG or ROLE_SEMANTIC_FUTURE):\n"
                 "            return\n"
                 "        self._fitted = True\n"
-                "        t_set = set(self.spec.get('targets') or [])\n"
-                "        col_roles = {\n"
-                "            str(c.get('name')): str(c.get('role') or '')\n"
-                "            for c in (self.spec.get('columns') or [])\n"
-                "            if isinstance(c, dict) and c.get('name')\n"
-                "        }\n"
-                "        for col in history.columns:\n"
-                "            if col in t_set:\n"
-                "                continue\n"
-                "            arr = history[col].to_numpy(dtype=np.float64, copy=False)\n"
-                "            fin = arr[np.isfinite(arr)]\n"
-                "            if fin.size == 0:\n"
-                "                continue\n"
-                "            sd = float(np.std(fin))\n"
-                "            if not math.isfinite(sd) or sd <= 1e-8:\n"
-                "                continue\n"
-                "            med = float(np.median(fin))\n"
-                "            self._past_stats[col] = (med, sd)\n"
-                "            self._exog_buckets[_bucket(col_roles.get(col, ''))].append((col, med, sd))\n"
+                "        self._fit_role_buckets(history, future)\n"
                 "        if ROLE_SEMANTIC_FUTURE:\n"
-                "            fut_roles = dict(col_roles)\n"
-                "            for c in (self.spec.get('known_future_specs') or []):\n"
-                "                if isinstance(c, dict) and c.get('name'):\n"
-                "                    fut_roles[str(c['name'])] = str(c.get('role') or '')\n"
-                "            pairings = dict(self.spec.get('future_pairings') or {})\n"
-                "            fcols = list(self.spec.get('known_future_columns') or [])\n"
-                "            for fc in fcols:\n"
-                "                pcol = pairings.get(fc, fc)\n"
-                "                if pcol in self._past_stats:\n"
-                "                    med, sd = self._past_stats[pcol]\n"
-                "                    self._fut_buckets[_bucket(fut_roles.get(fc, ''))].append((fc, pcol, med, sd))\n"
-                "                elif isinstance(future, dict) and fc in future:\n"
-                "                    fa = np.asarray(future[fc], dtype=np.float64)\n"
-                "                    fin = fa[np.isfinite(fa)]\n"
-                "                    if fin.size:\n"
-                "                        sd = float(np.std(fin))\n"
-                "                        if math.isfinite(sd) and sd > 1e-8:\n"
-                "                            b_key = _bucket(fut_roles.get(fc, ''))\n"
-                "                            self._fut_buckets[b_key].append((fc, None, float(np.median(fin)), sd))\n"
                 "            if isinstance(future, dict) and len(history) > 0:\n"
                 "                idx_vals = list(history.index)\n"
                 "                n = len(idx_vals)\n"
                 "                row_idx = np.arange(n, dtype=np.int64)\n"
                 "                mat = np.zeros((n, self._fut_dim), dtype=np.float64)\n"
-                "                for bi, b in enumerate(ROLE_BUCKETS):\n"
+                "                for bi, entries in enumerate(self._fut_slot_groups()):\n"
                 "                    acc_n = np.zeros(n, dtype=np.float64)\n"
                 "                    cnt_n = np.zeros(n, dtype=np.float64)\n"
                 "                    acc_m = np.zeros(n, dtype=np.float64)\n"
                 "                    cnt_m = np.zeros(n, dtype=np.float64)\n"
                 "                    acc_f = np.zeros(n, dtype=np.float64)\n"
                 "                    cnt_f = np.zeros(n, dtype=np.float64)\n"
-                "                    for fc, pcol, med, sd in self._fut_buckets[b]:\n"
+                "                    for fc, pcol, med, sd in entries:\n"
                 "                        if fc not in future:\n"
                 "                            continue\n"
                 "                        fa = np.asarray(future[fc], dtype=np.float64)\n"
@@ -6297,9 +6350,9 @@ class EvolverTools:
                 "        if future is None:\n"
                 "            return vec\n"
                 "        n = len(history)\n"
-                "        for bi, b in enumerate(ROLE_BUCKETS):\n"
+                "        for bi, entries in enumerate(self._fut_slot_groups()):\n"
                 "            near_v, mean_v, far_v = [], [], []\n"
-                "            for fc, pcol, med, sd in self._fut_buckets[b]:\n"
+                "            for fc, pcol, med, sd in entries:\n"
                 "                farr = None\n"
                 "                if hasattr(future, 'columns') and fc in future.columns and len(future) >= 1:\n"
                 "                    farr = future[fc].to_numpy(dtype=np.float64, copy=False).reshape(-1)\n"
@@ -6448,16 +6501,8 @@ class EvolverTools:
                 f"ROLE_SEMANTIC_EXOG = {role_semantic_exog!r}\n"
                 f"ROLE_SEMANTIC_FUTURE = {role_semantic_future!r}\n"
                 f"ROLE_BUCKETS = {role_buckets!r}\n\n"
-                "def _bucket(role):\n"
-                "    r = str(role or '').strip().lower()\n"
-                "    if any(k in r for k in ('action', 'actuator', 'control', 'setpoint')):\n"
-                "        return 'action'\n"
-                "    if any(k in r for k in ('env', 'weather', 'forcing', 'climate', 'meteo')):\n"
-                "        return 'environment'\n"
-                "    if any(k in r for k in ('state', 'community', 'population', 'crop', 'root', 'bio', 'stock')):\n"
-                "        return 'state'\n"
-                "    return 'other'\n\n"
-                "def _task_season_cfg(spec):\n"
+                + role_bucket_fn_src
+                + "def _task_season_cfg(spec):\n"
                 "    raw_s = spec.get('season_steps')\n"
                 "    if isinstance(raw_s, (int, float)) and not isinstance(raw_s, bool):\n"
                 "        task_s = int(raw_s) if int(raw_s) > 1 else 1\n"
@@ -6547,49 +6592,12 @@ class EvolverTools:
                 "        self._exog_buckets = {b: [] for b in ROLE_BUCKETS}\n"
                 "        self._past_stats = {}\n"
                 "        self._fut_buckets = {b: [] for b in ROLE_BUCKETS}\n\n"
-                "    def _ensure_fit(self, history, future=None):\n"
+                + role_fit_helper_src
+                + "    def _ensure_fit(self, history, future=None):\n"
                 "        if self._fitted or not (ROLE_SEMANTIC_EXOG or ROLE_SEMANTIC_FUTURE):\n"
                 "            return\n"
                 "        self._fitted = True\n"
-                "        t_set = set(self.spec.get('targets') or [])\n"
-                "        col_roles = {\n"
-                "            str(c.get('name')): str(c.get('role') or '')\n"
-                "            for c in (self.spec.get('columns') or [])\n"
-                "            if isinstance(c, dict) and c.get('name')\n"
-                "        }\n"
-                "        for col in history.columns:\n"
-                "            if col in t_set:\n"
-                "                continue\n"
-                "            arr = history[col].to_numpy(dtype=np.float64, copy=False)\n"
-                "            fin = arr[np.isfinite(arr)]\n"
-                "            if fin.size == 0:\n"
-                "                continue\n"
-                "            sd = float(np.std(fin))\n"
-                "            if not math.isfinite(sd) or sd <= 1e-8:\n"
-                "                continue\n"
-                "            med = float(np.median(fin))\n"
-                "            self._past_stats[col] = (med, sd)\n"
-                "            self._exog_buckets[_bucket(col_roles.get(col, ''))].append((col, med, sd))\n"
-                "        if ROLE_SEMANTIC_FUTURE:\n"
-                "            fut_roles = dict(col_roles)\n"
-                "            for c in (self.spec.get('known_future_specs') or []):\n"
-                "                if isinstance(c, dict) and c.get('name'):\n"
-                "                    fut_roles[str(c['name'])] = str(c.get('role') or '')\n"
-                "            pairings = dict(self.spec.get('future_pairings') or {})\n"
-                "            fcols = list(self.spec.get('known_future_columns') or [])\n"
-                "            for fc in fcols:\n"
-                "                pcol = pairings.get(fc, fc)\n"
-                "                if pcol in self._past_stats:\n"
-                "                    med, sd = self._past_stats[pcol]\n"
-                "                    self._fut_buckets[_bucket(fut_roles.get(fc, ''))].append((fc, pcol, med, sd))\n"
-                "                elif isinstance(future, dict) and fc in future:\n"
-                "                    fa = np.asarray(future[fc], dtype=np.float64)\n"
-                "                    fin = fa[np.isfinite(fa)]\n"
-                "                    if fin.size:\n"
-                "                        sd = float(np.std(fin))\n"
-                "                        if math.isfinite(sd) and sd > 1e-8:\n"
-                "                            b_key = _bucket(fut_roles.get(fc, ''))\n"
-                "                            self._fut_buckets[b_key].append((fc, None, float(np.median(fin)), sd))\n\n"
+                "        self._fit_role_buckets(history, future)\n\n"
                 "    def fit(self, history, future=None):\n"
                 "        self._fitted = False\n"
                 "        self._exog_buckets = {b: [] for b in ROLE_BUCKETS}\n"
@@ -7127,36 +7135,14 @@ class EvolverTools:
                     )
                     stdout_chunks: list[bytes] = []
                     stderr_chunks: list[bytes] = []
-
-                    def _drain(stream: Any, sink: list[bytes], limit_bytes: int = 200_000) -> None:
-                        total = 0
-                        try:
-                            while True:
-                                chunk = stream.read(4096)
-                                if not chunk:
-                                    break
-                                if total < limit_bytes:
-                                    sink.append(chunk[: max(0, limit_bytes - total)])
-                                    total += len(chunk)
-                        except Exception:
-                            return
-                        finally:
-                            with contextlib.suppress(OSError):
-                                stream.close()
-
-                    t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
-                    t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+                    t_out = threading.Thread(
+                        target=drain_stream_bounded, args=(proc.stdout, stdout_chunks, 200_000), daemon=True
+                    )
+                    t_err = threading.Thread(
+                        target=drain_stream_bounded, args=(proc.stderr, stderr_chunks, 200_000), daemon=True
+                    )
                     t_out.start()
                     t_err.start()
-
-                    def _kill_tree() -> None:
-                        if proc.poll() is None:
-                            with contextlib.suppress(OSError):
-                                os.killpg(proc.pid, signal.SIGKILL)
-                            with contextlib.suppress(OSError):
-                                proc.kill()
-                            with contextlib.suppress(subprocess.TimeoutExpired):
-                                proc.wait(timeout=3.0)
 
                     deadline_t = time.monotonic() + eff_timeout
                     cancelled = False
@@ -7166,12 +7152,12 @@ class EvolverTools:
                             self.cancel is not None and self.cancel.is_set()
                         ):
                             cancelled = True
-                            _kill_tree()
+                            kill_process_tree(proc, timeout=3.0)
                             break
                         rem = deadline_t - time.monotonic()
                         if rem <= 0.0:
                             timed_out = True
-                            _kill_tree()
+                            kill_process_tree(proc, timeout=3.0)
                             break
                         with contextlib.suppress(subprocess.TimeoutExpired):
                             proc.wait(timeout=min(0.2, rem))
@@ -7515,6 +7501,64 @@ class EvolverTools:
             **self._clock_hint(with_reminders=True),
         }
 
+    def _run_acquire_call(
+        self,
+        tool_name: str,
+        acquire_fn: Callable[..., Any],
+        primary_arg: Any,
+        call_kwargs: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Shared cancel-wiring, error-translation, and result normalization for dynamic acquire tools."""
+
+        self._open()
+        eff_cancel: Any = (
+            _CompositeCancel(self.closing, self.cancel)
+            if (self.cancel is not None and self.closing is not self.cancel)
+            else self.closing
+        )
+        sig_target = getattr(acquire_fn, "side_effect", None)
+        sig_fn = sig_target if callable(sig_target) else acquire_fn
+        with contextlib.suppress(TypeError, ValueError):
+            params = inspect.signature(sig_fn).parameters
+            if "cancel" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                call_kwargs["cancel"] = eff_cancel
+        try:
+            raw_res = acquire_fn(primary_arg, **call_kwargs)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from None
+        except (RuntimeError, OSError, TimeoutError) as exc:
+            raise ToolError(f"{tool_name} failed: {exc}") from None
+        return dict(raw_res) if isinstance(raw_res, Mapping) else {"ok": False, "error": "invalid acquire result"}
+
+    def _finalize_acquire_result(
+        self,
+        kind: str,
+        res: dict[str, Any],
+        event_fields: dict[str, Any],
+        clean_reason: str,
+    ) -> dict[str, Any]:
+        """Emit ``evolver_resource_acquired``, refresh ``acquired_resources.md``, and attach clock hint."""
+
+        event_body: dict[str, Any] = {
+            "generation": self.generation,
+            "kind": kind,
+            "ok": bool(res.get("ok", False)),
+            **event_fields,
+            "reason": clean_reason,
+            "at_unix": time.time(),
+            **({"error": str(res["error"])[:600]} if res.get("error") else {}),
+            **({"relay_stage": self.relay_stage} if self.relay_stage is not None else {}),
+        }
+        with contextlib.suppress(Exception):
+            self.event("evolver_resource_acquired", event_body)
+        with self._acquire_md_lock:
+            self._refresh_acquired_resources_md()
+        return {
+            **res,
+            "kind": kind,
+            **self._clock_hint(with_reminders=True),
+        }
+
     def install_model_package(
         self,
         packages: Sequence[str],
@@ -7546,56 +7590,26 @@ class EvolverTools:
                 "isolated model-python runtime was not found; cannot install packages into host Python"
             )
         acquire_mod = _import_acquire_module()
-        self._open()
-        inst_fn = acquire_mod.install_model_package
-        inst_kwargs: dict[str, Any] = {
-            "model_python": Path(py_exe),
-            "reason": clean_reason,
-        }
-        eff_inst_cancel: Any = (
-            _CompositeCancel(self.closing, self.cancel)
-            if (self.cancel is not None and self.closing is not self.cancel)
-            else self.closing
+        res = self._run_acquire_call(
+            "install_model_package",
+            acquire_mod.install_model_package,
+            clean_pkgs,
+            {"model_python": Path(py_exe), "reason": clean_reason},
         )
-        sig_target = getattr(inst_fn, "side_effect", None)
-        sig_fn = sig_target if callable(sig_target) else inst_fn
-        with contextlib.suppress(TypeError, ValueError):
-            params = inspect.signature(sig_fn).parameters
-            if "cancel" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                inst_kwargs["cancel"] = eff_inst_cancel
-        try:
-            raw_res = inst_fn(clean_pkgs, **inst_kwargs)
-        except ValueError as exc:
-            raise ToolError(str(exc)) from None
-        except (RuntimeError, OSError, TimeoutError) as exc:
-            raise ToolError(f"install_model_package failed: {exc}") from None
-        res = dict(raw_res) if isinstance(raw_res, Mapping) else {"ok": False, "error": "invalid acquire result"}
-        ok = bool(res.get("ok", False))
-        if ok:
+        if bool(res.get("ok", False)):
             with contextlib.suppress(Exception):
                 invalidate_capability_cache()
-        event_body: dict[str, Any] = {
-            "generation": self.generation,
-            "kind": "package",
-            "ok": ok,
-            "packages": list(res.get("packages") or clean_pkgs),
-            "installed_versions": dict(res.get("installed_versions") or {}),
-            "protected_torch": res.get("protected_torch"),
-            "elapsed_seconds": res.get("elapsed_seconds"),
-            "reason": clean_reason,
-            "at_unix": time.time(),
-            **({"error": str(res["error"])[:600]} if res.get("error") else {}),
-            **({"relay_stage": self.relay_stage} if self.relay_stage is not None else {}),
-        }
-        with contextlib.suppress(Exception):
-            self.event("evolver_resource_acquired", event_body)
-        with self._acquire_md_lock:
-            self._refresh_acquired_resources_md()
-        return {
-            **res,
-            "kind": "package",
-            **self._clock_hint(with_reminders=True),
-        }
+        return self._finalize_acquire_result(
+            "package",
+            res,
+            {
+                "packages": list(res.get("packages") or clean_pkgs),
+                "installed_versions": dict(res.get("installed_versions") or {}),
+                "protected_torch": res.get("protected_torch"),
+                "elapsed_seconds": res.get("elapsed_seconds"),
+            },
+            clean_reason,
+        )
 
     def download_model_weights(
         self,
@@ -7639,65 +7653,38 @@ class EvolverTools:
 
         py_exe = getattr(self.runtime, "model_python", None) or resolve_model_python()
         acquire_mod = _import_acquire_module()
-        self._open()
-        dl_fn = acquire_mod.download_model_weights
-        dl_kwargs: dict[str, Any] = {
-            "revision": clean_rev or None,
-            "allow_patterns": clean_allow,
-            "ignore_patterns": clean_ignore,
-            "reason": clean_reason,
-            "model_python": Path(py_exe) if py_exe is not None else None,
-        }
-        eff_dl_cancel: Any = (
-            _CompositeCancel(self.closing, self.cancel)
-            if (self.cancel is not None and self.closing is not self.cancel)
-            else self.closing
+        res = self._run_acquire_call(
+            "download_model_weights",
+            acquire_mod.download_model_weights,
+            clean_repo,
+            {
+                "revision": clean_rev or None,
+                "allow_patterns": clean_allow,
+                "ignore_patterns": clean_ignore,
+                "reason": clean_reason,
+                "model_python": Path(py_exe) if py_exe is not None else None,
+            },
         )
-        sig_target = getattr(dl_fn, "side_effect", None)
-        sig_fn = sig_target if callable(sig_target) else dl_fn
-        with contextlib.suppress(TypeError, ValueError):
-            params = inspect.signature(sig_fn).parameters
-            if "cancel" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                dl_kwargs["cancel"] = eff_dl_cancel
-        try:
-            raw_res = dl_fn(clean_repo, **dl_kwargs)
-        except ValueError as exc:
-            raise ToolError(str(exc)) from None
-        except (RuntimeError, OSError, TimeoutError) as exc:
-            raise ToolError(f"download_model_weights failed: {exc}") from None
-        res = dict(raw_res) if isinstance(raw_res, Mapping) else {"ok": False, "error": "invalid acquire result"}
-        ok = bool(res.get("ok", False))
         size_bytes = res.get("size_bytes")
         size_mb = res.get("size_mb")
         if size_mb is None and isinstance(size_bytes, (int, float)) and not isinstance(size_bytes, bool):
             size_mb = round(float(size_bytes) / (1024.0 * 1024.0), 2)
             res["size_mb"] = size_mb
-        event_body: dict[str, Any] = {
-            "generation": self.generation,
-            "kind": "weights",
-            "ok": ok,
-            "repo_id": str(res.get("repo_id") or clean_repo),
-            "revision": res.get("revision") or clean_rev or "",
-            "resolved_revision": res.get("resolved_revision") or "",
-            "local_path": str(res.get("local_path") or ""),
-            **({"size_bytes": int(size_bytes)} if isinstance(size_bytes, int) else {}),
-            **({"size_mb": float(size_mb)} if isinstance(size_mb, (int, float)) else {}),
-            **({"files_count": int(res["files_count"])} if isinstance(res.get("files_count"), int) else {}),
-            "cached": bool(res.get("cached", False)),
-            "reason": clean_reason,
-            "at_unix": time.time(),
-            **({"error": str(res["error"])[:600]} if res.get("error") else {}),
-            **({"relay_stage": self.relay_stage} if self.relay_stage is not None else {}),
-        }
-        with contextlib.suppress(Exception):
-            self.event("evolver_resource_acquired", event_body)
-        with self._acquire_md_lock:
-            self._refresh_acquired_resources_md()
-        return {
-            **res,
-            "kind": "weights",
-            **self._clock_hint(with_reminders=True),
-        }
+        return self._finalize_acquire_result(
+            "weights",
+            res,
+            {
+                "repo_id": str(res.get("repo_id") or clean_repo),
+                "revision": res.get("revision") or clean_rev or "",
+                "resolved_revision": res.get("resolved_revision") or "",
+                "local_path": str(res.get("local_path") or ""),
+                **({"size_bytes": int(size_bytes)} if isinstance(size_bytes, int) else {}),
+                **({"size_mb": float(size_mb)} if isinstance(size_mb, (int, float)) else {}),
+                **({"files_count": int(res["files_count"])} if isinstance(res.get("files_count"), int) else {}),
+                "cached": bool(res.get("cached", False)),
+            },
+            clean_reason,
+        )
 
     def probe_pretrained_model(
         self,
@@ -7973,10 +7960,18 @@ class EvolverTools:
                 artifact_digest = str(train_out.get("artifact_digest") or train_out.get("digest") or "")
                 manifest = train_out.get("manifest") if isinstance(train_out.get("manifest"), dict) else train_out
                 trainer_label = trainer_ref
+                backend_str = str(
+                    train_out.get("backend")
+                    or manifest.get("backend")
+                    or (manifest.get("metrics") or {}).get("backend")
+                    or ""
+                )
+                backend_dev = backend_str.split(":")[-1] if ":" in backend_str else ""
                 device_used = _normalize_device_used(
                     manifest.get("device_used")
                     or (manifest.get("metrics") or {}).get("device_used")
                     or train_out.get("device_used")
+                    or backend_dev
                     or self.model_context.config.model_device
                 ) or "cpu"
                 inference_track = str(manifest.get("inference_track") or "builtin")
@@ -10113,6 +10108,12 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             "`train_loss`/`val_loss` 等诊断；"
             "评测后的 `wf`/`err_corr`/`blend_wf`/`probe_pass_rate`/`device_used`/`inference_track` 会自动持久化至 "
             "`evidence/model_artifacts.md`。\n"
+            "  - **自研神经架构设计守则（防止过拟合与反事实探针符号反转）**：\n"
+            "    - 优先预测**相对朴素基线的残差**（`y(t+h) - baseline(t, h)`）而非直接拟合原始目标绝对值；\n"
+            "    - 若任务存在实体/物种初始存在或激活指示列（值为 0 代表结构性缺席），务必在输出端施加**结构零门控**；\n"
+            "    - 采用**紧凑已知未来控制头**（显式提取未来控制相对当前的增量及 `1..h` 累计路径特征，"
+            "如 `sum(future[:h])` / `mean(future[:h])`，避免把整段历史展平喂给宽 MLP 直接拟合原始目标"
+            "导致记住噪声或控制符号反转）。\n"
             "  - 最小可运行自定义训练脚本模板（含 `fit_future` 读取、GPU 设备检测与 Track-2 `model_def.py` + "
             "`.npz` 导出；在 `model-python` 下亦可用 `safetensors.numpy.save_file` 保存 `.safetensors`）：\n"
             "```python\n"

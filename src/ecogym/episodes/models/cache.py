@@ -80,10 +80,6 @@ class ModelCache:
             raise ValueError(f"cache kind must be one of {sorted(CACHE_KINDS)}, got {kind!r}")
         return canonical_hash(kind, meta, arrays)
 
-    def has(self, kind: str, key: str) -> bool:
-        npz_path, meta_path = self._validate(kind, key)
-        return npz_path.is_file() and meta_path.is_file()
-
     def get(self, kind: str, key: str) -> tuple[dict[str, np.ndarray], dict[str, Any]] | None:
         """Load cached arrays and metadata; returns ``None`` on miss or corrupted entry."""
 
@@ -149,18 +145,6 @@ class ModelCache:
         with self._lock:
             self._writes += 1
         return npz_path
-
-    def delete(self, kind: str, key: str) -> bool:
-        npz_path, meta_path = self._validate(kind, key)
-        removed = False
-        for path in (npz_path, meta_path):
-            if path.exists():
-                try:
-                    path.unlink()
-                    removed = True
-                except OSError:
-                    pass
-        return removed
 
     def clear(self, kind: str | None = None) -> int:
         kinds = [kind] if kind is not None else sorted(CACHE_KINDS)

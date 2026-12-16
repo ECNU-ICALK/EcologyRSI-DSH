@@ -13,7 +13,9 @@ from __future__ import annotations
 import csv
 import math
 from collections import defaultdict
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -174,8 +176,15 @@ def microcosm_source_files(spec: DatasetSpec, root: Path) -> list[Path]:
     return [path for path in files if path.is_file()]
 
 
-def load_microcosm_panel(spec: DatasetSpec, root: Path) -> Frame:
-    config = _block_config(spec)
+def _assemble_microcosm_frame(
+    spec: DatasetSpec,
+    root: Path,
+    config: dict[str, Any],
+    episode_trajectories: Sequence[tuple[str, Sequence[tuple[int, int]]]],
+    day_fields: Callable[[int], dict[str, float]],
+) -> Frame:
+    """Shared panel-trajectory Frame builder for v1 and v2 microcosm loaders."""
+
     env_path = root / "initial_environment.csv"
     comm_path = root / "initial_community.csv"
     data_path = root / spec.episodes
@@ -194,10 +203,8 @@ def load_microcosm_panel(spec: DatasetSpec, root: Path) -> Frame:
     column_names = tuple(column.name for column in spec.columns)
     specs = {column.name: column for column in spec.columns}
 
-    community_order: tuple[int, ...] = config["communities"]
     episodes: list[tuple[str, np.ndarray, dict[str, np.ndarray]]] = []
-    for episode_name, env_ids in config["episodes"]:
-        trajectories = _order_trajectories(env_ids, exclude, community_order)
+    for episode_name, trajectories in episode_trajectories:
         times: list[int] = []
         buffers: dict[str, list[float]] = {name: [] for name in column_names}
 
@@ -229,11 +236,7 @@ def load_microcosm_panel(spec: DatasetSpec, root: Path) -> Frame:
                 total_density = 0.0
                 row_values: dict[str, float] = {
                     "culture_day": float(day),
-                    "post_dilution": 1.0 if day >= 7 else 0.0,
-                    "dilution_next_1d": 1.0 if day == 6 else 0.0,
-                    "dilution_within_2d": 1.0 if day in (5, 6) else 0.0,
-                    "dilution_within_3d": 1.0 if day in (4, 5, 6) else 0.0,
-                    "days_since_dilution": float(day - 6) if day >= 7 else 0.0,
+                    **day_fields(day),
                     "temperature_c": temp_c,
                     "nd_filter_level": nd_level,
                     "light_white": l_white,
@@ -267,6 +270,29 @@ def load_microcosm_panel(spec: DatasetSpec, root: Path) -> Frame:
         episodes.append((episode_name, np.asarray(times, dtype=np.int64), arrays))
 
     return Frame.build(spec.id, spec.step, episodes, specs)
+
+
+def load_microcosm_panel(spec: DatasetSpec, root: Path) -> Frame:
+    config = _block_config(spec)
+    exclude: frozenset[int] = config["exclude_communities"]
+    community_order: tuple[int, ...] = config["communities"]
+    ep_trajs = [
+        (episode_name, _order_trajectories(env_ids, exclude, community_order))
+        for episode_name, env_ids in config["episodes"]
+    ]
+    return _assemble_microcosm_frame(
+        spec,
+        root,
+        config,
+        ep_trajs,
+        lambda day: {
+            "post_dilution": 1.0 if day >= 7 else 0.0,
+            "dilution_next_1d": 1.0 if day == 6 else 0.0,
+            "dilution_within_2d": 1.0 if day in (5, 6) else 0.0,
+            "dilution_within_3d": 1.0 if day in (4, 5, 6) else 0.0,
+            "days_since_dilution": float(day - 6) if day >= 7 else 0.0,
+        },
+    )
 
 
 register_loader("microcosm_panel", load_microcosm_panel, files=microcosm_source_files)

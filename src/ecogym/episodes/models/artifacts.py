@@ -1109,6 +1109,38 @@ class ArtifactStore:
             raise ArtifactError(f"artifact {info['digest']}: extra file {ef_name!r} not in manifest")
         return load_weight_tensors(wpath.parent / ef_name)
 
+    def _read_verified_text_asset(
+        self,
+        digest: str,
+        *,
+        filename: str,
+        manifest_key: str | None = None,
+        info_path_key: str | None = None,
+        allowed_tasks: Iterable[str] | None = None,
+        forbidden_tasks: Iterable[str] | None = None,
+        require_prefix_stage: bool = False,
+    ) -> str | None:
+        info = self.verify(
+            digest,
+            allowed_tasks=allowed_tasks,
+            forbidden_tasks=forbidden_tasks,
+            require_prefix_stage=require_prefix_stage,
+        )
+        if manifest_key is not None:
+            if info["manifest"].get(manifest_key) != filename:
+                return None
+            target_path = Path(info["weights_path"]).parent / filename
+        else:
+            assert info_path_key is not None
+            raw_path = info.get(info_path_key)
+            if not raw_path:
+                return None
+            target_path = Path(raw_path)
+        try:
+            return target_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ArtifactError(f"artifact {info['digest']}: unreadable {filename} ({exc})") from None
+
     def read_trainer_source(
         self,
         digest: str,
@@ -1119,20 +1151,14 @@ class ArtifactStore:
     ) -> str | None:
         """Read verified read-only ``trainer_source.py`` provenance text if archived with this artifact."""
 
-        info = self.verify(
+        return self._read_verified_text_asset(
             digest,
+            filename=TRAINER_SOURCE_FILENAME,
+            manifest_key="trainer_source_file",
             allowed_tasks=allowed_tasks,
             forbidden_tasks=forbidden_tasks,
             require_prefix_stage=require_prefix_stage,
         )
-        manifest = info["manifest"]
-        if manifest.get("trainer_source_file") != TRAINER_SOURCE_FILENAME:
-            return None
-        ts_path = Path(info["weights_path"]).parent / TRAINER_SOURCE_FILENAME
-        try:
-            return ts_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise ArtifactError(f"artifact {info['digest']}: unreadable trainer_source.py ({exc})") from None
 
     def read_model_def(
         self,
@@ -1144,19 +1170,14 @@ class ArtifactStore:
     ) -> str | None:
         """Read verified read-only ``model_def.py`` source if archived with this artifact."""
 
-        info = self.verify(
+        return self._read_verified_text_asset(
             digest,
+            filename=MODEL_DEF_FILENAME,
+            info_path_key="model_def_path",
             allowed_tasks=allowed_tasks,
             forbidden_tasks=forbidden_tasks,
             require_prefix_stage=require_prefix_stage,
         )
-        md_path_str = info.get("model_def_path")
-        if not md_path_str:
-            return None
-        try:
-            return Path(md_path_str).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise ArtifactError(f"artifact {info['digest']}: unreadable model_def.py ({exc})") from None
 
 
 def save_artifact(*, store: ArtifactStore | None = None, **kwargs: Any) -> dict[str, Any]:

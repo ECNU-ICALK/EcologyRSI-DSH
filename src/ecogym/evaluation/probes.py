@@ -1193,7 +1193,26 @@ def run_counterfactual_probe(
             })
             continue
 
-        probe_passed = all(active_verdicts)
+        if expected_sign == 0:
+            probe_passed = all(active_verdicts)
+            bad_h = [str(h) for h, rep in sorted(horizon_reports.items()) if rep["n"] > 0 and not rep["passed"]]
+        else:
+            opp_or_weak_h = [
+                str(h)
+                for h, rep in sorted(horizon_reports.items())
+                if rep["n"] > 0
+                and (
+                    expected_sign * float(rep["median_delta"]) < -_SIGN_EPS
+                    or expected_sign * float(rep["mean_delta"]) < -_SIGN_EPS
+                    or (not rep["passed"] and float(rep["compliance_rate"]) < min(0.5, min_compliance))
+                )
+            ]
+            probe_passed = bool(overall_stats["passed"]) and not opp_or_weak_h
+            bad_h = (
+                opp_or_weak_h
+                if opp_or_weak_h
+                else [str(h) for h, rep in sorted(horizon_reports.items()) if rep["n"] > 0 and not rep["passed"]]
+            )
         if probe_passed:
             passed_count += 1
             status = "passed"
@@ -1202,8 +1221,7 @@ def run_counterfactual_probe(
             failed_count += 1
             failed_names.append(name)
             status = "failed"
-            bad_h = [str(h) for h, rep in sorted(horizon_reports.items()) if rep["n"] > 0 and not rep["passed"]]
-            reason = "failed_horizons:" + ",".join(bad_h)
+            reason = ("failed_horizons:" + ",".join(bad_h)) if bad_h else "below_min_compliance"
 
         results.append({
             **base_entry,

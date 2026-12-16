@@ -705,6 +705,295 @@ def _execute_judge_tool_call(
         return {"ok": False, "error": f"{type(error).__name__}: {error}"[:2000]}
 
 
+class _JudgeSession:
+    """Shared sandboxed predictor process lifecycle and tool-call reply loop."""
+
+    def __init__(
+        self,
+        run_dir: Path,
+        profile: Path,
+        stream: Stream,
+        spec: dict[str, Any],
+        runtime: Runtime,
+        *,
+        limits: Limits,
+        step: str,
+        cancel: threading.Event | None,
+        model_context: Any | None = None,
+        session_prefix: str = "judge",
+        watchdog_name: str = "judge-watchdog",
+    ) -> None:
+        self.stream = stream
+        self.spec = spec
+        self.step = step
+        self.cancel = cancel
+        self.model_context = model_context
+
+        shutil.copyfile(resources.files("ecogym.episodes").joinpath("predictor_runner.py"), run_dir / RUNNER)
+        (run_dir / "tmp").mkdir(exist_ok=True)
+        self.fit_future_file: str | None = None
+        if stream.future_columns and stream.fit_future is not None and stream.fit_future.size > 50_000:
+            self.fit_future_file = "_ecogym_fit_future.npz"
+            with (run_dir / self.fit_future_file).open("wb") as fstream:
+                np.savez(fstream, values=np.ascontiguousarray(stream.fit_future, dtype=np.float64))
+
+        self.models_active = bool(model_context is not None and getattr(model_context, "enabled", False))
+        self.protocol = judge_protocol_for(self.models_active)
+        self.ipc_dir: Path | None = None
+        self.broker: Any = None
+        self.session_id: str | None = None
+        self.tool_call_limit = DEFAULT_TOOL_CALL_SECONDS
+        self.warmup_call_limit = DEFAULT_TSFM_WARMUP_SECONDS
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(run_dir),
+            "TMPDIR": str(run_dir / "tmp"),
+            "LANG": "en_US.UTF-8",
+            "PYTHONHASHSEED": "0",
+            **thread_limits(JUDGE_THREADS),
+        }
+        if self.models_active:
+            from .models import IPC_DIRNAME, JUDGE_IPC_DIR_ENV, JUDGE_RPC_ENV, install_judge_shim
+
+            install_judge_shim(run_dir)
+            self.ipc_dir = run_dir / IPC_DIRNAME
+            self.ipc_dir.mkdir(parents=True, exist_ok=True)
+            env[JUDGE_RPC_ENV] = "1"
+            env[JUDGE_IPC_DIR_ENV] = str(self.ipc_dir)
+            self.session_id = f"{session_prefix}-{uuid.uuid4().hex[:12]}"
+            self.broker = getattr(model_context, "broker", None)
+            if self.broker is None and callable(getattr(model_context, "ensure_broker", None)):
+                self.broker = model_context.ensure_broker(start_http=False, cancel=cancel)
+            raw_tc = getattr(model_context, "tool_call_seconds", DEFAULT_TOOL_CALL_SECONDS)
+            if (
+                isinstance(raw_tc, (int, float))
+                and not isinstance(raw_tc, bool)
+                and math.isfinite(raw_tc)
+                and raw_tc > 0
+            ):
+                self.tool_call_limit = float(raw_tc)
+            raw_warmup = getattr(model_context, "warmup_call_seconds", None)
+            if (
+                isinstance(raw_warmup, (int, float))
+                and not isinstance(raw_warmup, bool)
+                and math.isfinite(raw_warmup)
+                and raw_warmup > 0
+            ):
+                self.warmup_call_limit = float(raw_warmup)
+            elif self.tool_call_limit >= 60.0:
+                self.warmup_call_limit = max(self.tool_call_limit, DEFAULT_TSFM_WARMUP_SECONDS)
+            else:
+                self.warmup_call_limit = self.tool_call_limit
+
+        # The allowlisted environment above sets PYTHONHASHSEED. -I would ignore it. Keep -I's safe import path
+        # and disabled user site explicitly, without inheriting any other PYTHON* environment variables.
+        self.stderr = profile.with_suffix(".stderr")  # outside the program's directory: it may stat it, never read it
+        argv = confine_program(
+            run_dir, runtime, profile, [str(runtime.python), "-P", "-s", "-B", RUNNER], logs=(self.stderr,)
+        )
+        self.started = time.monotonic()
+        self.deadline = self.started + limits.total_seconds
+        self.program = _Program(argv, run_dir, env, self.stderr)
+        self.limit = [self.deadline + WRITE_GRACE]
+        self.stopped: list[str] = []
+        self.over = threading.Event()
+        threading.Thread(
+            target=_watch,
+            args=(self.program, self.limit, cancel, self.stopped, self.over),
+            daemon=True,
+            name=watchdog_name,
+        ).start()
+
+        self.status = "ok"
+        self.model_tool_seconds = 0.0
+        self.model_cache_hits = 0
+        self.model_cache_misses = 0
+        self.tool_extension_used = 0.0
+        self.max_tool_extension = (
+            max(limits.total_seconds, self.warmup_call_limit * 2.0)
+            if limits.total_seconds >= 60.0
+            else max(limits.total_seconds, self.tool_call_limit)
+        )
+        self.active_stage_future: np.ndarray | None = stream.stage_future
+        self.active_probe_positions: np.ndarray | None = None
+
+    def stop_if_cancelled(self) -> None:
+        if self.cancel is not None and self.cancel.is_set():
+            self.status = "cancelled"
+            raise Cancelled("judging was cancelled")
+
+    def build_start_msg(self, *, keep_fit_snapshot: bool = False) -> dict[str, Any]:
+        msg: dict[str, Any] = {
+            "op": "start",
+            "spec": self.spec,
+            "columns": list(self.stream.columns),
+            "time": iso(self.stream.fit_time, self.step),
+            "rows": _rows(self.stream.fit_values),
+            "stream": int(self.stream.time.size),
+        }
+        if keep_fit_snapshot:
+            msg["keep_fit_snapshot"] = True
+        if self.stream.future_columns:
+            msg["future_columns"] = list(self.stream.future_columns)
+            if self.fit_future_file is not None:
+                msg["fit_future_file"] = self.fit_future_file
+            elif self.stream.fit_future is not None:
+                msg["fit_future"] = [_rows(slice_2d) for slice_2d in self.stream.fit_future]
+        return msg
+
+    def await_reply(
+        self,
+        py_budget: float,
+        position: int | None,
+        *,
+        use_probe_overrides: bool = False,
+    ) -> dict[str, Any] | None:
+        return _await_predictor_reply(self, py_budget, position, use_probe_overrides=use_probe_overrides)
+
+    def close(self) -> None:
+        if self.program.process.poll() is None and self.status in (
+            "timeout",
+            "too_many_errors",
+            "fit_timeout",
+            "cancelled",
+        ):
+            self.program.kill()
+        self.limit[0] = min(self.limit[0], time.monotonic() + CLOSE_SECONDS + WRITE_GRACE)  # closing is bounded too
+        self.program.close()
+        self.over.set()
+        if self.models_active and self.broker is not None and self.session_id is not None:
+            with contextlib.suppress(Exception):
+                self.broker.close_session(self.session_id)
+
+    def finalize_status(self, fit_seconds: float | None) -> tuple[float, float, str]:
+        if self.stopped and self.status not in ("ok", "cancelled"):  # the watchdog ended it: say why, not "crashed"
+            self.status = (
+                "cancelled"
+                if self.stopped[0] == "cancelled"
+                else "fit_timeout"
+                if fit_seconds is None
+                else "timeout"
+            )
+        if self.status == "cancelled":
+            raise Cancelled("judging was cancelled")
+        total_seconds = time.monotonic() - self.started
+        python_seconds = max(0.0, total_seconds - self.model_tool_seconds)
+        return total_seconds, python_seconds, _tail(self.stderr)
+
+
+def _await_predictor_reply(
+    session: _JudgeSession,
+    py_budget: float,
+    position: int | None,
+    *,
+    use_probe_overrides: bool = False,
+) -> dict[str, Any] | None:
+    py_remaining = max(0.01, float(py_budget))
+    while True:
+        session.stop_if_cancelled()
+        total_remaining = session.deadline - time.monotonic()
+        if py_remaining <= 0 or total_remaining <= 0:
+            return {"op": "timeout"}
+        wait_started = time.monotonic()
+        msg = session.program.reply(min(py_remaining, total_remaining), session.cancel)
+        py_spent = max(0.0, time.monotonic() - wait_started)
+        session.stop_if_cancelled()
+        if msg is None or msg.get("op") != "tool_call":
+            return msg
+        py_remaining -= py_spent
+        if not session.models_active or session.ipc_dir is None or session.session_id is None:
+            if not session.program.send({
+                "op": "tool_result",
+                "call_id": msg.get("call_id"),
+                "ok": False,
+                "error": "model tools are disabled in this run",
+            }):
+                return None
+            continue
+        tc_started = time.monotonic()
+        req_method = str(msg.get("method") or "").strip()
+        req_payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+        is_stage_warmup = (
+            req_method == "forecast_tsfm"
+            and req_payload.get("source") == "raw_history"
+            and position is not None
+            and position >= 0
+        )
+        per_call_cap = session.warmup_call_limit if is_stage_warmup else session.tool_call_limit
+        ext_remaining = max(0.0, session.max_tool_extension - session.tool_extension_used)
+        tc_remaining = (session.deadline - tc_started) + ext_remaining
+        if tc_remaining <= 0:
+            return {"op": "timeout"}
+        call_timeout = min(per_call_cap, tc_remaining)
+        # Extend watchdog deadline while host executes a legitimate broker tool_call (or waits on GPU slot).
+        session.limit[0] = max(session.limit[0], tc_started + call_timeout + WRITE_GRACE)
+        extra_kwargs: dict[str, Any] = {}
+        if use_probe_overrides:
+            extra_kwargs["stage_future_override"] = session.active_stage_future
+            extra_kwargs["probe_positions"] = session.active_probe_positions
+        try:
+            with judge_governor().yield_slot(cancel=session.cancel):
+                response = _execute_judge_tool_call(
+                    broker=session.broker,
+                    model_context=session.model_context,
+                    request=msg,
+                    session_id=session.session_id,
+                    ipc_dir=session.ipc_dir,
+                    stream=session.stream,
+                    step=session.step,
+                    spec=session.spec,
+                    position=position,
+                    timeout=call_timeout,
+                    cancel=session.cancel,
+                    **extra_kwargs,
+                )
+                # Pause wall-clock watchdog while waiting to re-acquire the host judge CPU slot
+                # in yield_slot.__exit__() (cancel is still polled every 0.2s; finally restores limit[0]).
+                session.limit[0] = float("inf")
+        except SlotCancelled:
+            session.status = "cancelled"
+            raise Cancelled("judging was cancelled") from None
+        finally:
+            tc_elapsed = max(0.0, time.monotonic() - tc_started)
+            session.model_tool_seconds += tc_elapsed
+            granted = min(tc_elapsed, max(0.0, session.max_tool_extension - session.tool_extension_used))
+            session.tool_extension_used += granted
+            session.deadline += granted
+            session.limit[0] = session.deadline + WRITE_GRACE
+        session.stop_if_cancelled()
+        if isinstance(response, dict):
+            hit = response.get("cache_hit")
+            if hit is True:
+                session.model_cache_hits += 1
+            elif hit is False:
+                session.model_cache_misses += 1
+        ok = bool(isinstance(response, dict) and response.get("ok"))
+        if ok:
+            result_obj = response.get("result")
+            if isinstance(result_obj, dict):
+                ipc_names = {
+                    name.strip()
+                    for name in (result_obj.get("result_ipc"), result_obj.get("ipc_file"))
+                    if isinstance(name, str) and name.strip()
+                }
+                for ipc_name in ipc_names:
+                    _prepare_ipc_file(session.ipc_dir, ipc_name)
+        wire: dict[str, Any] = {
+            "op": "tool_result",
+            "call_id": msg.get("call_id"),
+            "ok": ok,
+        }
+        if ok:
+            wire["result"] = response.get("result")
+        else:
+            wire["error"] = str(
+                (response.get("error") if isinstance(response, dict) else None)
+                or "model tool call failed"
+            )[:2000]
+        if not session.program.send(wire):
+            return None
+
+
 def run_predictor(program_dir: Path, stream: Stream, spec: dict[str, Any], runtime: Runtime, *,
                   limits: Limits | None = None, step: str = "1h", cancel: threading.Event | None = None,
                   model_context: Any | None = None) -> Run:
@@ -733,202 +1022,32 @@ def run_predictor(program_dir: Path, stream: Stream, spec: dict[str, Any], runti
 def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], runtime: Runtime, *,
             limits: Limits, step: str, cancel: threading.Event | None,
             model_context: Any | None = None) -> Run:
-    shutil.copyfile(resources.files("ecogym.episodes").joinpath("predictor_runner.py"), run_dir / RUNNER)
-    (run_dir / "tmp").mkdir(exist_ok=True)
-    fit_future_file: str | None = None
-    if stream.future_columns and stream.fit_future is not None and stream.fit_future.size > 50_000:
-        fit_future_file = "_ecogym_fit_future.npz"
-        with (run_dir / fit_future_file).open("wb") as fstream:
-            np.savez(fstream, values=np.ascontiguousarray(stream.fit_future, dtype=np.float64))
-    models_active = bool(model_context is not None and getattr(model_context, "enabled", False))
-    protocol = judge_protocol_for(models_active)
-    ipc_dir: Path | None = None
-    broker: Any = None
-    session_id: str | None = None
-    tool_call_limit = DEFAULT_TOOL_CALL_SECONDS
-    warmup_call_limit = DEFAULT_TSFM_WARMUP_SECONDS
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(run_dir), "TMPDIR": str(run_dir / "tmp"), "LANG": "en_US.UTF-8",
-           "PYTHONHASHSEED": "0", **thread_limits(JUDGE_THREADS)}
-    if models_active:
-        from .models import IPC_DIRNAME, JUDGE_IPC_DIR_ENV, JUDGE_RPC_ENV, install_judge_shim
-
-        install_judge_shim(run_dir)
-        ipc_dir = run_dir / IPC_DIRNAME
-        ipc_dir.mkdir(parents=True, exist_ok=True)
-        env[JUDGE_RPC_ENV] = "1"
-        env[JUDGE_IPC_DIR_ENV] = str(ipc_dir)
-        session_id = f"judge-{uuid.uuid4().hex[:12]}"
-        broker = getattr(model_context, "broker", None)
-        if broker is None and callable(getattr(model_context, "ensure_broker", None)):
-            broker = model_context.ensure_broker(start_http=False, cancel=cancel)
-        raw_tc = getattr(model_context, "tool_call_seconds", DEFAULT_TOOL_CALL_SECONDS)
-        if isinstance(raw_tc, (int, float)) and not isinstance(raw_tc, bool) and math.isfinite(raw_tc) and raw_tc > 0:
-            tool_call_limit = float(raw_tc)
-        raw_warmup = getattr(model_context, "warmup_call_seconds", None)
-        if (
-            isinstance(raw_warmup, (int, float))
-            and not isinstance(raw_warmup, bool)
-            and math.isfinite(raw_warmup)
-            and raw_warmup > 0
-        ):
-            warmup_call_limit = float(raw_warmup)
-        elif tool_call_limit >= 60.0:
-            warmup_call_limit = max(tool_call_limit, DEFAULT_TSFM_WARMUP_SECONDS)
-        else:
-            warmup_call_limit = tool_call_limit
-    # The allowlisted environment above sets PYTHONHASHSEED. -I would ignore it. Keep -I's safe import path
-    # and disabled user site explicitly, without inheriting any other PYTHON* environment variables.
-    stderr = profile.with_suffix(".stderr")  # outside the program's directory: it may stat it, never read it
-    argv = confine_program(run_dir, runtime, profile, [str(runtime.python), "-P", "-s", "-B", RUNNER],
-                           logs=(stderr,))
+    session = _JudgeSession(
+        run_dir,
+        profile,
+        stream,
+        spec,
+        runtime,
+        limits=limits,
+        step=step,
+        cancel=cancel,
+        model_context=model_context,
+        session_prefix="judge",
+        watchdog_name="judge-watchdog",
+    )
     targets, horizons = spec["targets"], spec["horizons"]
     predicted = np.full((len(targets), len(horizons), stream.ask.size), np.nan)
     errors: list[str] = []
-    started = time.monotonic()
-    deadline = started + limits.total_seconds
-    program = _Program(argv, run_dir, env, stderr)
-    limit, stopped, over = [deadline + WRITE_GRACE], [], threading.Event()
-    threading.Thread(target=_watch, args=(program, limit, cancel, stopped, over), daemon=True,
-                     name="judge-watchdog").start()
-    status, fit_seconds = "ok", None
-    model_tool_seconds = 0.0
-    model_cache_hits = 0
-    model_cache_misses = 0
-    tool_extension_used = 0.0
-    max_tool_extension = (
-        max(limits.total_seconds, warmup_call_limit * 2.0)
-        if limits.total_seconds >= 60.0
-        else max(limits.total_seconds, tool_call_limit)
-    )
-
-    def stop_if_cancelled() -> None:
-        nonlocal status
-        if cancel is not None and cancel.is_set():
-            status = "cancelled"
-            raise Cancelled("judging was cancelled")
-
-    def await_reply(py_budget: float, position: int | None) -> dict[str, Any] | None:
-        nonlocal status, deadline, model_tool_seconds, model_cache_hits, model_cache_misses, tool_extension_used
-        py_remaining = max(0.01, float(py_budget))
-        while True:
-            stop_if_cancelled()
-            total_remaining = deadline - time.monotonic()
-            if py_remaining <= 0 or total_remaining <= 0:
-                return {"op": "timeout"}
-            wait_started = time.monotonic()
-            msg = program.reply(min(py_remaining, total_remaining), cancel)
-            py_spent = max(0.0, time.monotonic() - wait_started)
-            stop_if_cancelled()
-            if msg is None or msg.get("op") != "tool_call":
-                return msg
-            py_remaining -= py_spent
-            if not models_active or ipc_dir is None or session_id is None:
-                if not program.send({
-                    "op": "tool_result",
-                    "call_id": msg.get("call_id"),
-                    "ok": False,
-                    "error": "model tools are disabled in this run",
-                }):
-                    return None
-                continue
-            tc_started = time.monotonic()
-            req_method = str(msg.get("method") or "").strip()
-            req_payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
-            is_stage_warmup = (
-                req_method == "forecast_tsfm"
-                and req_payload.get("source") == "raw_history"
-                and position is not None
-                and position >= 0
-            )
-            per_call_cap = warmup_call_limit if is_stage_warmup else tool_call_limit
-            ext_remaining = max(0.0, max_tool_extension - tool_extension_used)
-            tc_remaining = (deadline - tc_started) + ext_remaining
-            if tc_remaining <= 0:
-                return {"op": "timeout"}
-            call_timeout = min(per_call_cap, tc_remaining)
-            # Extend watchdog deadline while host executes a legitimate broker tool_call (or waits on GPU slot).
-            limit[0] = max(limit[0], tc_started + call_timeout + WRITE_GRACE)
-            try:
-                with judge_governor().yield_slot(cancel=cancel):
-                    response = _execute_judge_tool_call(
-                        broker=broker,
-                        model_context=model_context,
-                        request=msg,
-                        session_id=session_id,
-                        ipc_dir=ipc_dir,
-                        stream=stream,
-                        step=step,
-                        spec=spec,
-                        position=position,
-                        timeout=call_timeout,
-                        cancel=cancel,
-                    )
-                    # Pause wall-clock watchdog while waiting to re-acquire the host judge CPU slot
-                    # in yield_slot.__exit__() (cancel is still polled every 0.2s; finally restores limit[0]).
-                    limit[0] = float("inf")
-            except SlotCancelled:
-                status = "cancelled"
-                raise Cancelled("judging was cancelled") from None
-            finally:
-                tc_elapsed = max(0.0, time.monotonic() - tc_started)
-                model_tool_seconds += tc_elapsed
-                granted = min(tc_elapsed, max(0.0, max_tool_extension - tool_extension_used))
-                tool_extension_used += granted
-                deadline += granted
-                limit[0] = deadline + WRITE_GRACE
-            stop_if_cancelled()
-            if isinstance(response, dict):
-                hit = response.get("cache_hit")
-                if hit is True:
-                    model_cache_hits += 1
-                elif hit is False:
-                    model_cache_misses += 1
-            ok = bool(isinstance(response, dict) and response.get("ok"))
-            if ok:
-                result_obj = response.get("result")
-                if isinstance(result_obj, dict):
-                    ipc_names = {
-                        name.strip()
-                        for name in (result_obj.get("result_ipc"), result_obj.get("ipc_file"))
-                        if isinstance(name, str) and name.strip()
-                    }
-                    for ipc_name in ipc_names:
-                        _prepare_ipc_file(ipc_dir, ipc_name)
-            wire: dict[str, Any] = {
-                "op": "tool_result",
-                "call_id": msg.get("call_id"),
-                "ok": ok,
-            }
-            if ok:
-                wire["result"] = response.get("result")
-            else:
-                wire["error"] = str(
-                    (response.get("error") if isinstance(response, dict) else None)
-                    or "model tool call failed"
-                )[:2000]
-            if not program.send(wire):
-                return None
+    fit_seconds: float | None = None
 
     try:
-        start_msg: dict[str, Any] = {
-            "op": "start",
-            "spec": spec,
-            "columns": list(stream.columns),
-            "time": iso(stream.fit_time, step),
-            "rows": _rows(stream.fit_values),
-            "stream": int(stream.time.size),
-        }
-        if stream.future_columns:
-            start_msg["future_columns"] = list(stream.future_columns)
-            if fit_future_file is not None:
-                start_msg["fit_future_file"] = fit_future_file
-            elif stream.fit_future is not None:
-                start_msg["fit_future"] = [_rows(slice_2d) for slice_2d in stream.fit_future]
-        program.send(start_msg)
-        reply = await_reply(limits.fit_seconds, None)
-        stop_if_cancelled()
+        session.program.send(session.build_start_msg())
+        reply = session.await_reply(limits.fit_seconds, None)
+        session.stop_if_cancelled()
         if not reply or reply.get("op") != "ready":
-            status = "fit_failed" if reply and reply.get("op") == "error" else "fit_timeout" if reply else "crashed"
+            session.status = (
+                "fit_failed" if reply and reply.get("op") == "error" else "fit_timeout" if reply else "crashed"
+            )
             if reply and reply.get("op") == "error":
                 errors.append(str(reply.get("message")))
         else:
@@ -938,63 +1057,46 @@ def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], 
             rows = _rows(stream.values)
             has_stage_future = bool(stream.future_columns and stream.stage_future is not None)
             for position, row in enumerate(rows):
-                stop_if_cancelled()
+                session.stop_if_cancelled()
                 step_msg: dict[str, Any] = {"op": "step", "time": stamps[position], "values": row}
                 if has_stage_future:
                     assert stream.stage_future is not None
                     step_msg["future"] = _rows(stream.stage_future[position])
-                if not program.send(step_msg):
-                    status = "crashed"
+                if not session.program.send(step_msg):
+                    session.status = "crashed"
                     break
-                reply = await_reply(limits.forecast_seconds, position)
+                reply = session.await_reply(limits.forecast_seconds, position)
                 if reply is None:
-                    status = "crashed"
+                    session.status = "crashed"
                     break
                 if reply.get("op") == "timeout":
-                    status = "timeout"
+                    session.status = "timeout"
                     break
                 if reply.get("op") == "error":
                     errors.append(str(reply.get("message")))
                     if len(errors) > limits.max_error_share * stream.time.size:
-                        status = "too_many_errors"
+                        session.status = "too_many_errors"
                         break
                     continue
                 if position not in asked:
                     continue
-                values = reply.get("values") if isinstance(reply.get("values"), dict) else {}
-                for t, target in enumerate(targets):
-                    found = values.get(target)
-                    for h, value in enumerate(found[: len(horizons)] if isinstance(found, list) else []):
-                        if isinstance(value, (int, float)) and not isinstance(value, bool):
-                            predicted[t, h, asked[position]] = float(value)
-            stop_if_cancelled()  # a cancel during the last forecast leaves it missing: not a result either
+                predicted[:, :, asked[position]] = _extract_reply_matrix(reply, targets, horizons)
+            session.stop_if_cancelled()  # a cancel during the last forecast leaves it missing: not a result either
     finally:
-        if program.process.poll() is None and status in ("timeout", "too_many_errors", "fit_timeout", "cancelled"):
-            program.kill()
-        limit[0] = min(limit[0], time.monotonic() + CLOSE_SECONDS + WRITE_GRACE)  # closing is bounded too
-        program.close()
-        over.set()
-        if models_active and broker is not None and session_id is not None:
-            with contextlib.suppress(Exception):
-                broker.close_session(session_id)
-    if stopped and status not in ("ok", "cancelled"):  # the watchdog ended it: say why, not "crashed"
-        status = "cancelled" if stopped[0] == "cancelled" else "fit_timeout" if fit_seconds is None else "timeout"
-    if status == "cancelled":
-        raise Cancelled("judging was cancelled")
-    total_seconds = time.monotonic() - started
-    python_seconds = max(0.0, total_seconds - model_tool_seconds)
+        session.close()
+    total_seconds, python_seconds, stderr_tail = session.finalize_status(fit_seconds)
     return Run(
         predicted,
-        status,
+        session.status,
         errors[:20],
         fit_seconds,
         total_seconds,
-        _tail(stderr),
-        protocol=protocol,
-        model_tool_seconds=model_tool_seconds,
+        stderr_tail,
+        protocol=session.protocol,
+        model_tool_seconds=session.model_tool_seconds,
         python_seconds=python_seconds,
-        model_cache_hits=model_cache_hits,
-        model_cache_misses=model_cache_misses,
+        model_cache_hits=session.model_cache_hits,
+        model_cache_misses=session.model_cache_misses,
     )
 
 
@@ -1079,234 +1181,58 @@ def _run_scenarios_in(
     model_context: Any | None = None,
     base_predicted: dict[int, np.ndarray] | None = None,
 ) -> list[Run]:
-    shutil.copyfile(resources.files("ecogym.episodes").joinpath("predictor_runner.py"), run_dir / RUNNER)
-    (run_dir / "tmp").mkdir(exist_ok=True)
-    fit_future_file: str | None = None
-    if base_stream.future_columns and base_stream.fit_future is not None and base_stream.fit_future.size > 50_000:
-        fit_future_file = "_ecogym_fit_future.npz"
-        with (run_dir / fit_future_file).open("wb") as fstream:
-            np.savez(fstream, values=np.ascontiguousarray(base_stream.fit_future, dtype=np.float64))
-    models_active = bool(model_context is not None and getattr(model_context, "enabled", False))
-    protocol = judge_protocol_for(models_active)
-    ipc_dir: Path | None = None
-    broker: Any = None
-    session_id: str | None = None
-    tool_call_limit = DEFAULT_TOOL_CALL_SECONDS
-    warmup_call_limit = DEFAULT_TSFM_WARMUP_SECONDS
-    env = {
-        "PATH": "/usr/bin:/bin",
-        "HOME": str(run_dir),
-        "TMPDIR": str(run_dir / "tmp"),
-        "LANG": "en_US.UTF-8",
-        "PYTHONHASHSEED": "0",
-        **thread_limits(JUDGE_THREADS),
-    }
-    if models_active:
-        from .models import IPC_DIRNAME, JUDGE_IPC_DIR_ENV, JUDGE_RPC_ENV, install_judge_shim
-
-        install_judge_shim(run_dir)
-        ipc_dir = run_dir / IPC_DIRNAME
-        ipc_dir.mkdir(parents=True, exist_ok=True)
-        env[JUDGE_RPC_ENV] = "1"
-        env[JUDGE_IPC_DIR_ENV] = str(ipc_dir)
-        session_id = f"judge-probe-{uuid.uuid4().hex[:12]}"
-        broker = getattr(model_context, "broker", None)
-        if broker is None and callable(getattr(model_context, "ensure_broker", None)):
-            broker = model_context.ensure_broker(start_http=False, cancel=cancel)
-        raw_tc = getattr(model_context, "tool_call_seconds", DEFAULT_TOOL_CALL_SECONDS)
-        if isinstance(raw_tc, (int, float)) and not isinstance(raw_tc, bool) and math.isfinite(raw_tc) and raw_tc > 0:
-            tool_call_limit = float(raw_tc)
-        raw_warmup = getattr(model_context, "warmup_call_seconds", None)
-        if (
-            isinstance(raw_warmup, (int, float))
-            and not isinstance(raw_warmup, bool)
-            and math.isfinite(raw_warmup)
-            and raw_warmup > 0
-        ):
-            warmup_call_limit = float(raw_warmup)
-        elif tool_call_limit >= 60.0:
-            warmup_call_limit = max(tool_call_limit, DEFAULT_TSFM_WARMUP_SECONDS)
-        else:
-            warmup_call_limit = tool_call_limit
-
-    stderr = profile.with_suffix(".stderr")
-    argv = confine_program(run_dir, runtime, profile, [str(runtime.python), "-P", "-s", "-B", RUNNER], logs=(stderr,))
+    session = _JudgeSession(
+        run_dir,
+        profile,
+        base_stream,
+        spec,
+        runtime,
+        limits=limits,
+        step=step,
+        cancel=cancel,
+        model_context=model_context,
+        session_prefix="judge-probe",
+        watchdog_name="judge-probe-watchdog",
+    )
     targets, horizons = spec["targets"], spec["horizons"]
     predicted_list = [
         np.full((len(targets), len(horizons), int(scen.ask.size)), np.nan, dtype=np.float64)
         for scen in scenarios
     ]
     errors: list[str] = []
-    started = time.monotonic()
-    deadline = started + limits.total_seconds
-    program = _Program(argv, run_dir, env, stderr)
-    limit, stopped, over = [deadline + WRITE_GRACE], [], threading.Event()
-    threading.Thread(
-        target=_watch, args=(program, limit, cancel, stopped, over), daemon=True, name="judge-probe-watchdog"
-    ).start()
-
-    status, fit_seconds = "ok", None
-    model_tool_seconds = 0.0
-    model_cache_hits = 0
-    model_cache_misses = 0
-    tool_extension_used = 0.0
-    max_tool_extension = (
-        max(limits.total_seconds, warmup_call_limit * 2.0)
-        if limits.total_seconds >= 60.0
-        else max(limits.total_seconds, tool_call_limit)
-    )
-    active_stage_future: np.ndarray | None = base_stream.stage_future
-    active_probe_positions: np.ndarray | None = None
-
-    def stop_if_cancelled() -> None:
-        nonlocal status
-        if cancel is not None and cancel.is_set():
-            status = "cancelled"
-            raise Cancelled("judging was cancelled")
+    fit_seconds: float | None = None
 
     def await_reply(py_budget: float, position: int | None) -> dict[str, Any] | None:
-        nonlocal status, deadline, model_tool_seconds, model_cache_hits, model_cache_misses, tool_extension_used
-        py_remaining = max(0.01, float(py_budget))
-        while True:
-            stop_if_cancelled()
-            total_remaining = deadline - time.monotonic()
-            if py_remaining <= 0 or total_remaining <= 0:
-                return {"op": "timeout"}
-            wait_started = time.monotonic()
-            msg = program.reply(min(py_remaining, total_remaining), cancel)
-            py_spent = max(0.0, time.monotonic() - wait_started)
-            stop_if_cancelled()
-            if msg is None or msg.get("op") != "tool_call":
-                return msg
-            py_remaining -= py_spent
-            if not models_active or ipc_dir is None or session_id is None:
-                if not program.send({
-                    "op": "tool_result",
-                    "call_id": msg.get("call_id"),
-                    "ok": False,
-                    "error": "model tools are disabled in this run",
-                }):
-                    return None
-                continue
-            tc_started = time.monotonic()
-            req_method = str(msg.get("method") or "").strip()
-            req_payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
-            is_stage_warmup = (
-                req_method == "forecast_tsfm"
-                and req_payload.get("source") == "raw_history"
-                and position is not None
-                and position >= 0
-            )
-            per_call_cap = warmup_call_limit if is_stage_warmup else tool_call_limit
-            ext_remaining = max(0.0, max_tool_extension - tool_extension_used)
-            tc_remaining = (deadline - tc_started) + ext_remaining
-            if tc_remaining <= 0:
-                return {"op": "timeout"}
-            call_timeout = min(per_call_cap, tc_remaining)
-            limit[0] = max(limit[0], tc_started + call_timeout + WRITE_GRACE)
-            try:
-                with judge_governor().yield_slot(cancel=cancel):
-                    response = _execute_judge_tool_call(
-                        broker=broker,
-                        model_context=model_context,
-                        request=msg,
-                        session_id=session_id,
-                        ipc_dir=ipc_dir,
-                        stream=base_stream,
-                        step=step,
-                        spec=spec,
-                        position=position,
-                        timeout=call_timeout,
-                        cancel=cancel,
-                        stage_future_override=active_stage_future,
-                        probe_positions=active_probe_positions,
-                    )
-                    limit[0] = float("inf")
-            except SlotCancelled:
-                status = "cancelled"
-                raise Cancelled("judging was cancelled") from None
-            finally:
-                tc_elapsed = max(0.0, time.monotonic() - tc_started)
-                model_tool_seconds += tc_elapsed
-                granted = min(tc_elapsed, max(0.0, max_tool_extension - tool_extension_used))
-                tool_extension_used += granted
-                deadline += granted
-                limit[0] = deadline + WRITE_GRACE
-            stop_if_cancelled()
-            if isinstance(response, dict):
-                hit = response.get("cache_hit")
-                if hit is True:
-                    model_cache_hits += 1
-                elif hit is False:
-                    model_cache_misses += 1
-            ok = bool(isinstance(response, dict) and response.get("ok"))
-            if ok:
-                result_obj = response.get("result")
-                if isinstance(result_obj, dict):
-                    ipc_names = {
-                        name.strip()
-                        for name in (result_obj.get("result_ipc"), result_obj.get("ipc_file"))
-                        if isinstance(name, str) and name.strip()
-                    }
-                    for ipc_name in ipc_names:
-                        _prepare_ipc_file(ipc_dir, ipc_name)
-            wire: dict[str, Any] = {
-                "op": "tool_result",
-                "call_id": msg.get("call_id"),
-                "ok": ok,
-            }
-            if ok:
-                wire["result"] = response.get("result")
-            else:
-                wire["error"] = str(
-                    (response.get("error") if isinstance(response, dict) else None)
-                    or "model tool call failed"
-                )[:2000]
-            if not program.send(wire):
-                return None
+        return session.await_reply(py_budget, position, use_probe_overrides=True)
 
     def _reset_runner(*, final_scenario: bool = False) -> bool:
-        nonlocal status, active_stage_future, active_probe_positions
-        active_stage_future = base_stream.stage_future
-        active_probe_positions = None
-        if not program.send({"op": "reset", "final_scenario": bool(final_scenario)}):
-            status = "crashed"
+        session.active_stage_future = base_stream.stage_future
+        session.active_probe_positions = None
+        if not session.program.send({"op": "reset", "final_scenario": bool(final_scenario)}):
+            session.status = "crashed"
             return False
         rep = await_reply(limits.fit_seconds, None)
         if rep is None:
-            status = "crashed"
+            session.status = "crashed"
             return False
         if rep.get("op") == "timeout":
-            status = "timeout"
+            session.status = "timeout"
             return False
         if rep.get("op") != "reset_ok":
-            status = "fit_failed" if rep.get("op") == "error" else "crashed"
+            session.status = "fit_failed" if rep.get("op") == "error" else "crashed"
             if rep.get("op") == "error":
                 errors.append(str(rep.get("message")))
             return False
         return True
 
     try:
-        start_msg: dict[str, Any] = {
-            "op": "start",
-            "spec": spec,
-            "columns": list(base_stream.columns),
-            "time": iso(base_stream.fit_time, step),
-            "rows": _rows(base_stream.fit_values),
-            "stream": int(base_stream.time.size),
-            "keep_fit_snapshot": True,
-        }
-        if base_stream.future_columns:
-            start_msg["future_columns"] = list(base_stream.future_columns)
-            if fit_future_file is not None:
-                start_msg["fit_future_file"] = fit_future_file
-            elif base_stream.fit_future is not None:
-                start_msg["fit_future"] = [_rows(slice_2d) for slice_2d in base_stream.fit_future]
-        program.send(start_msg)
+        session.program.send(session.build_start_msg(keep_fit_snapshot=True))
         reply = await_reply(limits.fit_seconds, None)
-        stop_if_cancelled()
+        session.stop_if_cancelled()
         if not reply or reply.get("op") != "ready":
-            status = "fit_failed" if reply and reply.get("op") == "error" else "fit_timeout" if reply else "crashed"
+            session.status = (
+                "fit_failed" if reply and reply.get("op") == "error" else "fit_timeout" if reply else "crashed"
+            )
             if reply and reply.get("op") == "error":
                 errors.append(str(reply.get("message")))
         else:
@@ -1326,11 +1252,12 @@ def _run_scenarios_in(
                     check_pos = int(union_ask[-1])
                     if check_pos > 0 and check_pos in base_predicted:
                         did_check = True
-                        if not program.send({"op": "rows", "times": stamps[:check_pos], "rows": rows[:check_pos]}):
-                            status = "crashed"
-                        if status == "ok":
-                            active_stage_future = base_stream.stage_future
-                            active_probe_positions = np.array([check_pos], dtype=np.int64)
+                        rows_msg = {"op": "rows", "times": stamps[:check_pos], "rows": rows[:check_pos]}
+                        if not session.program.send(rows_msg):
+                            session.status = "crashed"
+                        if session.status == "ok":
+                            session.active_stage_future = base_stream.stage_future
+                            session.active_probe_positions = np.array([check_pos], dtype=np.int64)
                             check_msg: dict[str, Any] = {
                                 "op": "step",
                                 "time": stamps[check_pos],
@@ -1339,14 +1266,14 @@ def _run_scenarios_in(
                             if has_base_fut:
                                 assert base_stream.stage_future is not None
                                 check_msg["future"] = _rows(base_stream.stage_future[check_pos])
-                            if not program.send(check_msg):
-                                status = "crashed"
+                            if not session.program.send(check_msg):
+                                session.status = "crashed"
                             else:
                                 chk_reply = await_reply(limits.forecast_seconds, check_pos)
                                 if chk_reply is None:
-                                    status = "crashed"
+                                    session.status = "crashed"
                                 elif chk_reply.get("op") == "timeout":
-                                    status = "timeout"
+                                    session.status = "timeout"
                                 elif chk_reply.get("op") == "error":
                                     errors.append(str(chk_reply.get("message")))
                                     use_sparse = False
@@ -1356,82 +1283,82 @@ def _run_scenarios_in(
                                     use_sparse = bool(
                                         np.allclose(got_mat, exp_mat, atol=1e-5, rtol=1e-4, equal_nan=True)
                                     )
-                        if status == "ok":
+                        if session.status == "ok":
                             _reset_runner(final_scenario=False)
 
-                if status == "ok" and use_sparse:
+                if session.status == "ok" and use_sparse:
                     for g_idx, scen in enumerate(scenarios):
-                        if status != "ok":
+                        if session.status != "ok":
                             break
                         if g_idx > 0 and not _reset_runner(final_scenario=(g_idx == len(scenarios) - 1)):
                             break
                         if scen.ask.size == 0:
                             continue
-                        active_stage_future = (
+                        session.active_stage_future = (
                             scen.stage_future if scen.stage_future is not None else base_stream.stage_future
                         )
-                        active_probe_positions = scen.ask
-                        has_scen_fut = bool(base_stream.future_columns and active_stage_future is not None)
+                        session.active_probe_positions = scen.ask
+                        has_scen_fut = bool(base_stream.future_columns and session.active_stage_future is not None)
                         prev_pos = -1
                         for ask_idx, raw_pos in enumerate(scen.ask):
                             pos = int(raw_pos)
-                            stop_if_cancelled()
-                            if pos > prev_pos + 1 and not program.send({
+                            session.stop_if_cancelled()
+                            if pos > prev_pos + 1 and not session.program.send({
                                 "op": "rows",
                                 "times": stamps[prev_pos + 1 : pos],
                                 "rows": rows[prev_pos + 1 : pos],
                             }):
-                                status = "crashed"
+                                session.status = "crashed"
                                 break
                             step_msg: dict[str, Any] = {"op": "step", "time": stamps[pos], "values": rows[pos]}
                             if has_scen_fut:
-                                assert active_stage_future is not None
-                                step_msg["future"] = _rows(active_stage_future[pos])
-                            if not program.send(step_msg):
-                                status = "crashed"
+                                assert session.active_stage_future is not None
+                                step_msg["future"] = _rows(session.active_stage_future[pos])
+                            if not session.program.send(step_msg):
+                                session.status = "crashed"
                                 break
                             rep = await_reply(limits.forecast_seconds, pos)
                             if rep is None:
-                                status = "crashed"
+                                session.status = "crashed"
                                 break
                             if rep.get("op") == "timeout":
-                                status = "timeout"
+                                session.status = "timeout"
                                 break
                             if rep.get("op") == "error":
                                 errors.append(str(rep.get("message")))
                                 if len(errors) > max_err:
-                                    status = "too_many_errors"
+                                    session.status = "too_many_errors"
                                     break
                                 prev_pos = pos
                                 continue
                             predicted_list[g_idx][:, :, ask_idx] = _extract_reply_matrix(rep, targets, horizons)
                             prev_pos = pos
-                elif status == "ok":
+                elif session.status == "ok":
                     # Single-pass streaming for stateful forecast() or forecast_step() predictors.
                     ask_maps = [{int(p): i for i, p in enumerate(scen.ask)} for scen in scenarios]
                     max_pos = int(union_ask[-1])
                     deepcopy_failed = False
                     for pos in range(max_pos + 1):
-                        stop_if_cancelled()
+                        session.stop_if_cancelled()
                         wanting = [g_idx for g_idx, am in enumerate(ask_maps) if pos in am]
                         for g_idx in wanting:
                             scen = scenarios[g_idx]
-                            active_stage_future = (
+                            session.active_stage_future = (
                                 scen.stage_future if scen.stage_future is not None else base_stream.stage_future
                             )
-                            active_probe_positions = scen.ask
+                            session.active_probe_positions = scen.ask
                             p_msg: dict[str, Any] = {"op": "probe_at", "time": stamps[pos], "values": rows[pos]}
-                            if base_stream.future_columns and active_stage_future is not None:
-                                p_msg["future"] = _rows(active_stage_future[pos])
-                            if not program.send(p_msg):
-                                status = "crashed"
+                            if base_stream.future_columns and session.active_stage_future is not None:
+                                p_msg["future"] = _rows(session.active_stage_future[pos])
+                            if not session.program.send(p_msg):
+                                session.status = "crashed"
                                 break
                             rep = await_reply(limits.forecast_seconds, pos)
                             if rep is None:
-                                status = "crashed"
+                                session.status = "crashed"
                                 break
                             if rep.get("op") == "timeout":
-                                status = "timeout"
+                                session.status = "timeout"
                                 break
                             if rep.get("op") == "deepcopy_failed":
                                 deepcopy_failed = True
@@ -1439,41 +1366,41 @@ def _run_scenarios_in(
                             if rep.get("op") == "error":
                                 errors.append(str(rep.get("message")))
                                 if len(errors) > max_err:
-                                    status = "too_many_errors"
+                                    session.status = "too_many_errors"
                                     break
                                 continue
                             predicted_list[g_idx][:, :, ask_maps[g_idx][pos]] = _extract_reply_matrix(
                                 rep, targets, horizons
                             )
-                        if status != "ok" or deepcopy_failed:
+                        if session.status != "ok" or deepcopy_failed:
                             break
                         if pos < max_pos:
-                            active_stage_future = base_stream.stage_future
-                            active_probe_positions = None
+                            session.active_stage_future = base_stream.stage_future
+                            session.active_probe_positions = None
                             adv_msg: dict[str, Any] = {"op": "step", "time": stamps[pos], "values": rows[pos]}
                             if has_base_fut:
                                 assert base_stream.stage_future is not None
                                 adv_msg["future"] = _rows(base_stream.stage_future[pos])
-                            if not program.send(adv_msg):
-                                status = "crashed"
+                            if not session.program.send(adv_msg):
+                                session.status = "crashed"
                                 break
                             adv_rep = await_reply(limits.forecast_seconds, pos)
                             if adv_rep is None:
-                                status = "crashed"
+                                session.status = "crashed"
                                 break
                             if adv_rep.get("op") == "timeout":
-                                status = "timeout"
+                                session.status = "timeout"
                                 break
                             if adv_rep.get("op") == "error":
                                 errors.append(str(adv_rep.get("message")))
                                 if len(errors) > max_err:
-                                    status = "too_many_errors"
+                                    session.status = "too_many_errors"
                                     break
 
-                    if status == "ok" and deepcopy_failed:
+                    if session.status == "ok" and deepcopy_failed:
                         # Fallback when a stateful predictor cannot be deep-copied: reset & stream each scenario.
                         for g_idx, scen in enumerate(scenarios):
-                            if status != "ok":
+                            if session.status != "ok":
                                 break
                             if not _reset_runner(final_scenario=(g_idx == len(scenarios) - 1)):
                                 break
@@ -1484,27 +1411,27 @@ def _run_scenarios_in(
                             scen_fut = scen.stage_future if scen.stage_future is not None else base_stream.stage_future
                             has_sf = bool(base_stream.future_columns and scen_fut is not None)
                             for pos in range(scen_max + 1):
-                                stop_if_cancelled()
-                                active_stage_future = scen_fut if pos in ask_map else base_stream.stage_future
-                                active_probe_positions = scen.ask if pos in ask_map else None
+                                session.stop_if_cancelled()
+                                session.active_stage_future = scen_fut if pos in ask_map else base_stream.stage_future
+                                session.active_probe_positions = scen.ask if pos in ask_map else None
                                 s_msg: dict[str, Any] = {"op": "step", "time": stamps[pos], "values": rows[pos]}
                                 if has_sf:
-                                    assert active_stage_future is not None
-                                    s_msg["future"] = _rows(active_stage_future[pos])
-                                if not program.send(s_msg):
-                                    status = "crashed"
+                                    assert session.active_stage_future is not None
+                                    s_msg["future"] = _rows(session.active_stage_future[pos])
+                                if not session.program.send(s_msg):
+                                    session.status = "crashed"
                                     break
                                 rep = await_reply(limits.forecast_seconds, pos)
                                 if rep is None:
-                                    status = "crashed"
+                                    session.status = "crashed"
                                     break
                                 if rep.get("op") == "timeout":
-                                    status = "timeout"
+                                    session.status = "timeout"
                                     break
                                 if rep.get("op") == "error":
                                     errors.append(str(rep.get("message")))
                                     if len(errors) > max_err:
-                                        status = "too_many_errors"
+                                        session.status = "too_many_errors"
                                         break
                                     continue
                                 if pos in ask_map:
@@ -1512,37 +1439,24 @@ def _run_scenarios_in(
                                         rep, targets, horizons
                                     )
             del did_check
-            stop_if_cancelled()
+            session.stop_if_cancelled()
     finally:
-        if program.process.poll() is None and status in ("timeout", "too_many_errors", "fit_timeout", "cancelled"):
-            program.kill()
-        limit[0] = min(limit[0], time.monotonic() + CLOSE_SECONDS + WRITE_GRACE)
-        program.close()
-        over.set()
-        if models_active and broker is not None and session_id is not None:
-            with contextlib.suppress(Exception):
-                broker.close_session(session_id)
+        session.close()
 
-    if stopped and status not in ("ok", "cancelled"):
-        status = "cancelled" if stopped[0] == "cancelled" else "fit_timeout" if fit_seconds is None else "timeout"
-    if status == "cancelled":
-        raise Cancelled("judging was cancelled")
-    total_seconds = time.monotonic() - started
-    python_seconds = max(0.0, total_seconds - model_tool_seconds)
-    stderr_tail = _tail(stderr)
+    total_seconds, python_seconds, stderr_tail = session.finalize_status(fit_seconds)
     return [
         Run(
             pred_arr,
-            status,
+            session.status,
             errors[:20],
             fit_seconds,
             total_seconds,
             stderr_tail,
-            protocol=protocol,
-            model_tool_seconds=model_tool_seconds,
+            protocol=session.protocol,
+            model_tool_seconds=session.model_tool_seconds,
             python_seconds=python_seconds,
-            model_cache_hits=model_cache_hits,
-            model_cache_misses=model_cache_misses,
+            model_cache_hits=session.model_cache_hits,
+            model_cache_misses=session.model_cache_misses,
         )
         for pred_arr in predicted_list
     ]

@@ -4,7 +4,7 @@
 
 ## 工作流程
 
-1. **读任务。** 先读 `TASK.md`（目标、评分、提交接口、时限、预算；与本文件冲突时以 `TASK.md` 为准），再读 `data/profile.md`（已预置起始模板基准与数据画像）、`data/README.md`、`data/columns.csv` 和 `data/background.md`；如果有 `data/expert.md`（领域专家的提示和对以往问题的回答），也要读。
+1. **读任务与按需调用技能。** 先读 `TASK.md`（目标、评分、提交接口、时限、预算；与本文件冲突时以 `TASK.md` 为准），再读 `data/profile.md`（已预置起始模板基准与数据画像）、`data/README.md`、`data/columns.csv` 和 `data/background.md`；如果有 `data/expert.md`（领域专家的提示和对以往问题的回答），也要读。工作区挂载了 `skills/` 技能库，在设计特征、规划多窗实验或转化外部文献方法前，优先用 `skill` 工具加载对应技能（如 `time-series-features`、`forecast-experiments`、`research-to-method`）复用已沉淀套路。
 2. **确认起点状态。** 起始模板的完整逐格本地成绩已预置在 `data/start_eval.json` 与 `data/profile.md` 中；也可调用 `task_info` 查看 `start_local_score`、`scored_now` 和 `minutes_left`。若已有有效的起始程序（`scored_now` 为 `"start"` 且 `start_local_score` 非空），宿主已为你完成保底评分，**不要**在未修改前重复调用 `evaluate_local` 或 `submit`；只有起始程序缺失或无效时，才先修复并提交保底基线。
 3. **看数据。** 用 Python 和 pandas 读 `data/history.csv`，看目标的周期变化、缺失、与输入列的关系，以及可见时期前后的分布漂移。结论用 `note` 记录（kind=finding）。
 4. **查资料。** 机理不清楚或卡住时，用 `web_search` 查文献和教科书知识，把它转化成具体的特征、物理约束或正则结构，并在 `note` 里写明来源。

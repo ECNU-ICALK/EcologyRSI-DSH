@@ -924,31 +924,49 @@ def _read_pipe_line_bounded(
     return True, (reply_box[0] if reply_box else b"")
 
 
-class _ResidentWorker:
-    """Manages one persistent ``worker_main.py`` subprocess with JSON-line control + ``.npz`` IPC."""
+def drain_stream_bounded(stream: Any, sink: list[bytes], limit_bytes: int = 100_000) -> None:
+    """Drain a subprocess byte stream to EOF while capping retained bytes in ``sink``."""
 
-    def __init__(
-        self,
-        python_exe: Path,
-        device: str,
-        ipc_root: Path,
-        *,
-        on_reset: Callable[[], None] | None = None,
-        can_recycle: Callable[[], bool] | None = None,
-    ) -> None:
-        self.python_exe = Path(python_exe)
-        self.device = device
-        self.ipc_root = ipc_root
-        self._on_reset = on_reset
-        self._can_recycle = can_recycle
+    total = 0
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            if total < limit_bytes:
+                sink.append(chunk[: max(0, limit_bytes - total)])
+                total += len(chunk)
+    except Exception:
+        return
+    finally:
+        with contextlib.suppress(OSError):
+            stream.close()
+
+
+def kill_process_tree(proc: subprocess.Popen[Any], *, timeout: float = 3.0) -> None:
+    """Force-terminate a subprocess started in its own session and wait up to ``timeout`` seconds."""
+
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=timeout)
+
+
+class _SubprocessWorkerMixin:
+    """Shared stderr draining and graceful/forced teardown for resident worker subprocesses."""
+
+    _shutdown_wait_seconds: float = 3.0
+
+    def _init_subprocess_state(self, *, stderr_maxlen: int = 128) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._stdout_buf = bytearray()
-        self._pending_recycle = False
         self._stderr_lock = threading.Lock()
-        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=128)
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=stderr_maxlen)
         self._stderr_thread: threading.Thread | None = None
-        self._worker_script = Path(__file__).resolve().with_name("worker_main.py")
 
     def _drain_stderr(self, stream: Any) -> None:
         try:
@@ -967,6 +985,62 @@ class _ResidentWorker:
         with self._stderr_lock:
             text = "\n".join(self._stderr_tail)
         return text[-max_chars:] if text else ""
+
+    def _kill_locked(self, *, force: bool = False) -> None:
+        proc = self._proc
+        self._proc = None
+        self._stdout_buf.clear()
+        stderr_thread = self._stderr_thread
+        self._stderr_thread = None
+        if proc is None:
+            return
+        wait_s = float(self._shutdown_wait_seconds)
+        try:
+            if not force and proc.poll() is None and proc.stdin is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdin.write((json.dumps({"id": "shutdown", "op": "shutdown"}) + "\n").encode("utf-8"))
+                    proc.stdin.flush()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=wait_s)
+            kill_process_tree(proc, timeout=wait_s)
+        finally:
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    with contextlib.suppress(OSError):
+                        pipe.close()
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=0.2)
+            elif proc.stderr is not None:
+                with contextlib.suppress(OSError):
+                    proc.stderr.close()
+            on_reset = getattr(self, "_on_reset", None)
+            if on_reset is not None:
+                with contextlib.suppress(Exception):
+                    on_reset()
+
+
+class _ResidentWorker(_SubprocessWorkerMixin):
+    """Manages one persistent ``worker_main.py`` subprocess with JSON-line control + ``.npz`` IPC."""
+
+    _shutdown_wait_seconds = 3.0
+
+    def __init__(
+        self,
+        python_exe: Path,
+        device: str,
+        ipc_root: Path,
+        *,
+        on_reset: Callable[[], None] | None = None,
+        can_recycle: Callable[[], bool] | None = None,
+    ) -> None:
+        self.python_exe = Path(python_exe)
+        self.device = device
+        self.ipc_root = ipc_root
+        self._on_reset = on_reset
+        self._can_recycle = can_recycle
+        self._init_subprocess_state(stderr_maxlen=128)
+        self._pending_recycle = False
+        self._worker_script = Path(__file__).resolve().with_name("worker_main.py")
 
     def _read_line_bounded(
         self,
@@ -1043,42 +1117,6 @@ class _ResidentWorker:
         if parsed.get("op") != "ready":
             self._kill_locked()
             raise RuntimeError(f"unexpected worker handshake: {parsed!r}")
-
-    def _kill_locked(self, *, force: bool = False) -> None:
-        proc = self._proc
-        self._proc = None
-        self._stdout_buf.clear()
-        stderr_thread = self._stderr_thread
-        self._stderr_thread = None
-        if proc is None:
-            return
-        try:
-            if not force and proc.poll() is None and proc.stdin is not None:
-                with contextlib.suppress(OSError):
-                    proc.stdin.write((json.dumps({"id": "shutdown", "op": "shutdown"}) + "\n").encode("utf-8"))
-                    proc.stdin.flush()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=3.0)
-            if proc.poll() is None:
-                with contextlib.suppress(OSError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                with contextlib.suppress(OSError):
-                    proc.kill()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=3.0)
-        finally:
-            for pipe in (proc.stdin, proc.stdout):
-                if pipe is not None:
-                    with contextlib.suppress(OSError):
-                        pipe.close()
-            if stderr_thread is not None:
-                stderr_thread.join(timeout=0.2)
-            elif proc.stderr is not None:
-                with contextlib.suppress(OSError):
-                    proc.stderr.close()
-            if self._on_reset is not None:
-                with contextlib.suppress(Exception):
-                    self._on_reset()
 
     def is_alive(self) -> bool:
         proc = self._proc
@@ -1316,27 +1354,18 @@ def _cleanup_readonly_tree(path: Path | None, parent: Path) -> None:
         _safe_rmtree_child(resolved_path, resolved_parent)
 
 
-_SANDBOX_MODEL_DEF_RUNNER = r'''#!/usr/bin/env python3
-"""Self-contained no-network Track-2 model_def.py inference runner."""
-from __future__ import annotations
+_SANDBOX_SHIM_LOADER_SNIPPET = r'''
+def _load_models_shim(base_dir: Path) -> None:
+    shim_path = base_dir / "_ecogym_models_shim.py"
+    if "ecogym_models" not in sys.modules and shim_path.is_file():
+        shim_spec = importlib.util.spec_from_file_location("ecogym_models", str(shim_path))
+        if shim_spec is not None and shim_spec.loader is not None:
+            shim_mod = importlib.util.module_from_spec(shim_spec)
+            sys.modules["ecogym_models"] = shim_mod
+            shim_spec.loader.exec_module(shim_mod)
+'''
 
-import argparse
-import contextlib
-import importlib.util
-import inspect
-import json
-import math
-import os
-import sys
-import traceback
-from collections.abc import Mapping
-from pathlib import Path
-from typing import Any
-
-import numpy as np
-
-os.environ["MPLBACKEND"] = "Agg"
-
+_SANDBOX_NPZ_RPC_SNIPPET = _SANDBOX_SHIM_LOADER_SNIPPET + r'''
 
 def _load_npz(path: Path) -> dict[str, np.ndarray]:
     out: dict[str, np.ndarray] = {}
@@ -1375,6 +1404,89 @@ def _json_safe_forecasts(raw: Mapping[str, Any]) -> dict[str, list[float | None]
     return out
 
 
+def _open_rpc_sender() -> Any:
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    proto = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr
+
+    def send(obj: Mapping[str, Any]) -> None:
+        proto.write(json.dumps(obj, allow_nan=False) + "\n")
+        proto.flush()
+
+    return send
+
+
+def _run_predict_rpc_loop(send: Any, handler: Any, *, array_error_label: str) -> int:
+    send({"op": "ready", "pid": os.getpid()})
+    for line in sys.stdin:
+        text = line.strip()
+        if not text:
+            continue
+        req_id = None
+        try:
+            msg = json.loads(text)
+            req_id = msg.get("id")
+            op = msg.get("op")
+            if op == "shutdown":
+                send({"id": req_id, "ok": True, "result": {"shutdown": True}})
+                return 0
+            if op != "predict":
+                raise ValueError(f"unknown op {op!r}")
+            arrays = _load_npz(Path(msg["req_ipc"]))
+            out = handler(arrays, msg)
+            if isinstance(out, Mapping):
+                send({
+                    "id": req_id,
+                    "ok": True,
+                    "result": {"output_kind": "forecasts", "forecasts": _json_safe_forecasts(out)},
+                })
+            else:
+                arr = np.asarray(out, dtype=np.float64)
+                if arr.dtype == object:
+                    raise ValueError(f"{array_error_label} returned forbidden object array")
+                _save_npz(Path(msg["resp_ipc"]), {"predictions": arr})
+                send({
+                    "id": req_id,
+                    "ok": True,
+                    "result": {"output_kind": "array", "shape": list(arr.shape)},
+                })
+        except Exception as exc:
+            send({
+                "id": req_id,
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}"[:2000],
+                "trace": traceback.format_exc()[-2000:],
+            })
+    return 0
+'''
+
+
+_SANDBOX_MODEL_DEF_RUNNER = (
+    r'''#!/usr/bin/env python3
+"""Self-contained no-network Track-2 model_def.py inference runner."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib.util
+import inspect
+import json
+import math
+import os
+import sys
+import traceback
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+os.environ["MPLBACKEND"] = "Agg"
+'''
+    + _SANDBOX_NPZ_RPC_SNIPPET
+    + r'''
+
 def _call_predict(
     fn: Any, weights_path: str, arrays: dict[str, np.ndarray], manifest: dict[str, Any], spec: Any
 ) -> Any:
@@ -1398,23 +1510,9 @@ def main() -> int:
     parser.add_argument("--artifact-dir", required=True)
     args = parser.parse_args()
 
-    proto_fd = os.dup(1)
-    os.dup2(2, 1)
-    proto = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
-    sys.stdout = sys.stderr
-
-    def send(obj: Mapping[str, Any]) -> None:
-        proto.write(json.dumps(obj, allow_nan=False) + "\n")
-        proto.flush()
-
+    send = _open_rpc_sender()
     art_dir = Path(args.artifact_dir).resolve()
-    shim_path = art_dir / "_ecogym_models_shim.py"
-    if "ecogym_models" not in sys.modules and shim_path.is_file():
-        shim_spec = importlib.util.spec_from_file_location("ecogym_models", str(shim_path))
-        if shim_spec is not None and shim_spec.loader is not None:
-            shim_mod = importlib.util.module_from_spec(shim_spec)
-            sys.modules["ecogym_models"] = shim_mod
-            shim_spec.loader.exec_module(shim_mod)
+    _load_models_shim(art_dir)
     manifest = json.loads((art_dir / "manifest.json").read_text(encoding="utf-8"))
     weights_path = str((art_dir / manifest["weights_file"]).resolve())
     md_path = art_dir / "model_def.py"
@@ -1429,55 +1527,21 @@ def main() -> int:
     if not callable(predict_fn):
         raise AttributeError("model_def.py must define a callable predict(weights_path, arrays, manifest, spec)")
 
-    send({"op": "ready", "pid": os.getpid()})
-    for line in sys.stdin:
-        text = line.strip()
-        if not text:
-            continue
-        req_id = None
-        try:
-            msg = json.loads(text)
-            req_id = msg.get("id")
-            op = msg.get("op")
-            if op == "shutdown":
-                send({"id": req_id, "ok": True, "result": {"shutdown": True}})
-                return 0
-            if op != "predict":
-                raise ValueError(f"unknown op {op!r}")
-            arrays = _load_npz(Path(msg["req_ipc"]))
-            out = _call_predict(predict_fn, weights_path, arrays, manifest, msg.get("spec"))
-            if isinstance(out, Mapping):
-                send({
-                    "id": req_id,
-                    "ok": True,
-                    "result": {"output_kind": "forecasts", "forecasts": _json_safe_forecasts(out)},
-                })
-            else:
-                arr = np.asarray(out, dtype=np.float64)
-                if arr.dtype == object:
-                    raise ValueError("model_def.predict returned forbidden object array")
-                _save_npz(Path(msg["resp_ipc"]), {"predictions": arr})
-                send({
-                    "id": req_id,
-                    "ok": True,
-                    "result": {"output_kind": "array", "shape": list(arr.shape)},
-                })
-        except Exception as exc:
-            send({
-                "id": req_id,
-                "ok": False,
-                "error": f"{type(exc).__name__}: {exc}"[:2000],
-                "trace": traceback.format_exc()[-2000:],
-            })
-    return 0
+    return _run_predict_rpc_loop(
+        send,
+        lambda arrays, msg: _call_predict(predict_fn, weights_path, arrays, manifest, msg.get("spec")),
+        array_error_label="model_def.predict",
+    )
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
 '''
+)
 
 
-_SANDBOX_CUSTOM_FIT_RUNNER = r'''#!/usr/bin/env python3
+_SANDBOX_CUSTOM_FIT_RUNNER = (
+    r'''#!/usr/bin/env python3
 """Self-contained no-network single-task causal fit_custom_model runner."""
 from __future__ import annotations
 
@@ -1513,7 +1577,9 @@ _DTYPE_TO_ST = {
     "uint8": ("U8", "|u1"),
     "bool": ("BOOL", "|b1"),
 }
-
+'''
+    + _SANDBOX_SHIM_LOADER_SNIPPET
+    + r'''
 
 def _to_numpy(val: Any) -> np.ndarray:
     if hasattr(val, "detach") and hasattr(val, "cpu") and hasattr(val, "numpy"):
@@ -1604,13 +1670,7 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     work_root = out_dir.parent.resolve()
 
-    shim_path = Path(args.script).resolve().parent / "_ecogym_models_shim.py"
-    if "ecogym_models" not in sys.modules and shim_path.is_file():
-        shim_spec = importlib.util.spec_from_file_location("ecogym_models", str(shim_path))
-        if shim_spec is not None and shim_spec.loader is not None:
-            shim_mod = importlib.util.module_from_spec(shim_spec)
-            sys.modules["ecogym_models"] = shim_mod
-            shim_spec.loader.exec_module(shim_mod)
+    _load_models_shim(Path(args.script).resolve().parent)
 
     mod_spec = importlib.util.spec_from_file_location("_ecogym_custom_model", str(args.script))
     if mod_spec is None or mod_spec.loader is None:
@@ -1672,9 +1732,11 @@ def main() -> int:
 if __name__ == "__main__":
     raise SystemExit(main())
 '''
+)
 
 
-_SANDBOX_CUSTOM_PREDICT_RUNNER = r'''#!/usr/bin/env python3
+_SANDBOX_CUSTOM_PREDICT_RUNNER = (
+    r'''#!/usr/bin/env python3
 """Self-contained no-network single-task causal predict_custom_model runner."""
 from __future__ import annotations
 
@@ -1702,7 +1764,9 @@ _ST_TO_DTYPE = {
     "U64": "<u8", "U32": "<u4", "U16": "<u2", "U8": "|u1",
     "BOOL": "|b1",
 }
-
+'''
+    + _SANDBOX_NPZ_RPC_SNIPPET
+    + r'''
 
 def _load_safetensors(path: Path) -> dict[str, np.ndarray]:
     data = path.read_bytes()
@@ -1718,43 +1782,6 @@ def _load_safetensors(path: Path) -> dict[str, np.ndarray]:
         buf = memoryview(data)[payload_start + lo : payload_start + hi]
         tensors[name] = np.frombuffer(buf, dtype=np_dt).reshape(tuple(info["shape"])).copy()
     return tensors
-
-
-def _load_npz(path: Path) -> dict[str, np.ndarray]:
-    out: dict[str, np.ndarray] = {}
-    with np.load(path, allow_pickle=False) as loaded:
-        for k in loaded.files:
-            arr = loaded[k].copy()
-            if arr.dtype == object:
-                raise ValueError(f"object dtype array {k!r} is forbidden")
-            out[k] = arr
-    return out
-
-
-def _save_npz(path: Path, arrays: Mapping[str, np.ndarray]) -> None:
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    clean = {}
-    for k, v in arrays.items():
-        arr = np.asarray(v)
-        if arr.dtype == object:
-            raise ValueError(f"object dtype array {k!r} is forbidden")
-        clean[str(k)] = arr
-    try:
-        with tmp.open("wb") as stream:
-            np.savez(stream, **clean)
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            with contextlib.suppress(OSError):
-                tmp.unlink()
-
-
-def _json_safe_forecasts(raw: Mapping[str, Any]) -> dict[str, list[float | None]]:
-    out: dict[str, list[float | None]] = {}
-    for k, vals in raw.items():
-        arr = np.asarray(vals, dtype=np.float64).reshape(-1)
-        out[str(k)] = [float(v) if math.isfinite(float(v)) else None for v in arr.tolist()]
-    return out
 
 
 def _call_predict(fn: Any, weights_arg: Any, history: np.ndarray, spec: Any, future: Any, meta: dict[str, Any]) -> Any:
@@ -1788,23 +1815,9 @@ def main() -> int:
     parser.add_argument("--weights-file", required=True)
     args = parser.parse_args()
 
-    proto_fd = os.dup(1)
-    os.dup2(2, 1)
-    proto = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
-    sys.stdout = sys.stderr
-
-    def send(obj: Mapping[str, Any]) -> None:
-        proto.write(json.dumps(obj, allow_nan=False) + "\n")
-        proto.flush()
-
+    send = _open_rpc_sender()
     art_dir = Path(args.artifact_dir).resolve()
-    shim_path = art_dir / "_ecogym_models_shim.py"
-    if "ecogym_models" not in sys.modules and shim_path.is_file():
-        shim_spec = importlib.util.spec_from_file_location("ecogym_models", str(shim_path))
-        if shim_spec is not None and shim_spec.loader is not None:
-            shim_mod = importlib.util.module_from_spec(shim_spec)
-            sys.modules["ecogym_models"] = shim_mod
-            shim_spec.loader.exec_module(shim_mod)
+    _load_models_shim(art_dir)
     weights_path = (art_dir / args.weights_file).resolve()
     meta_path = art_dir / "meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
@@ -1829,63 +1842,30 @@ def main() -> int:
     else:
         weights_arg = str(weights_path)
 
-    send({"op": "ready", "pid": os.getpid()})
-    for line in sys.stdin:
-        text = line.strip()
-        if not text:
-            continue
-        req_id = None
-        try:
-            msg = json.loads(text)
-            req_id = msg.get("id")
-            op = msg.get("op")
-            if op == "shutdown":
-                send({"id": req_id, "ok": True, "result": {"shutdown": True}})
-                return 0
-            if op != "predict":
-                raise ValueError(f"unknown op {op!r}")
-            arrays = _load_npz(Path(msg["req_ipc"]))
-            out = _call_predict(
-                predict_fn,
-                weights_arg,
-                arrays["history"],
-                msg.get("spec") or {},
-                arrays.get("future"),
-                meta,
-            )
-            if isinstance(out, Mapping):
-                send({
-                    "id": req_id,
-                    "ok": True,
-                    "result": {"output_kind": "forecasts", "forecasts": _json_safe_forecasts(out)},
-                })
-            else:
-                arr = np.asarray(out, dtype=np.float64)
-                if arr.dtype == object:
-                    raise ValueError("custom predict returned forbidden object array")
-                _save_npz(Path(msg["resp_ipc"]), {"predictions": arr})
-                send({
-                    "id": req_id,
-                    "ok": True,
-                    "result": {"output_kind": "array", "shape": list(arr.shape)},
-                })
-        except Exception as exc:
-            send({
-                "id": req_id,
-                "ok": False,
-                "error": f"{type(exc).__name__}: {exc}"[:2000],
-                "trace": traceback.format_exc()[-2000:],
-            })
-    return 0
+    return _run_predict_rpc_loop(
+        send,
+        lambda arrays, msg: _call_predict(
+            predict_fn,
+            weights_arg,
+            arrays["history"],
+            msg.get("spec") or {},
+            arrays.get("future"),
+            meta,
+        ),
+        array_error_label="custom predict",
+    )
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
 '''
+)
 
 
-class _SandboxedInferenceWorker:
+class _SandboxedInferenceWorker(_SubprocessWorkerMixin):
     """Resident no-network sandboxed subprocess confined via ``sandbox.confine_model_inference``."""
+
+    _shutdown_wait_seconds = 2.0
 
     def __init__(
         self,
@@ -1907,31 +1887,8 @@ class _SandboxedInferenceWorker:
         self._work_dir = self._base_dir / "work"
         self._work_dir.mkdir(parents=True, exist_ok=True)
         self._profile_path = self._base_dir / "infer.sb"
-        self._lock = threading.Lock()
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._stdout_buf = bytearray()
-        self._stderr_lock = threading.Lock()
-        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=64)
-        self._stderr_thread: threading.Thread | None = None
+        self._init_subprocess_state(stderr_maxlen=64)
         self._closed = False
-
-    def _drain_stderr(self, stream: Any) -> None:
-        try:
-            for raw in iter(stream.readline, b""):
-                line = raw.decode("utf-8", "replace").rstrip("\r\n")
-                if line:
-                    with self._stderr_lock:
-                        self._stderr_tail.append(line[:500])
-        except Exception:
-            return
-        finally:
-            with contextlib.suppress(OSError):
-                stream.close()
-
-    def _recent_stderr(self, max_chars: int = 800) -> str:
-        with self._stderr_lock:
-            text = "\n".join(self._stderr_tail)
-        return text[-max_chars:] if text else ""
 
     def _read_line_bounded(
         self, stream: Any, *, timeout: float, cancel: threading.Event | None = None
@@ -1945,39 +1902,6 @@ class _SandboxedInferenceWorker:
             cancel_msg="sandboxed inference call cancelled",
             poll_interval=0.1,
         )
-
-    def _kill_locked(self, *, force: bool = False) -> None:
-        proc = self._proc
-        self._proc = None
-        self._stdout_buf.clear()
-        st_thread = self._stderr_thread
-        self._stderr_thread = None
-        if proc is None:
-            return
-        try:
-            if not force and proc.poll() is None and proc.stdin is not None:
-                with contextlib.suppress(OSError):
-                    proc.stdin.write((json.dumps({"id": "shutdown", "op": "shutdown"}) + "\n").encode("utf-8"))
-                    proc.stdin.flush()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=2.0)
-            if proc.poll() is None:
-                with contextlib.suppress(OSError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                with contextlib.suppress(OSError):
-                    proc.kill()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=2.0)
-        finally:
-            for pipe in (proc.stdin, proc.stdout):
-                if pipe is not None:
-                    with contextlib.suppress(OSError):
-                        pipe.close()
-            if st_thread is not None:
-                st_thread.join(timeout=0.2)
-            elif proc.stderr is not None:
-                with contextlib.suppress(OSError):
-                    proc.stderr.close()
 
     def _start_locked(self, *, timeout: float, cancel: threading.Event | None) -> None:
         if self._proc is not None:
@@ -2827,7 +2751,7 @@ class ModelBroker:
                 })
         return active
 
-    def warmup_stage_tsfm(
+    def _prepare_tsfm_warmup_inputs(
         self,
         model_id: str,
         *,
@@ -2839,21 +2763,24 @@ class ModelBroker:
         stage_values: np.ndarray,
         step: str,
         spec: Mapping[str, Any],
-        stage_future: np.ndarray | None = None,
-        future_columns: Sequence[str] = (),
-        future_to_past_col_map: Sequence[int] | None = None,
-        context_length: int = 512,
-        params: Mapping[str, Any] | None = None,
-        device: str | None = None,
-        cache: ModelCache | None = None,
-        timeout: float = 600.0,
-        cancel: threading.Event | None = None,
-        bypass_circuit_breaker: bool = False,
-    ) -> dict[str, Any]:
-        """Dense causal warmup over ALL ``0..len(stage_time)-1`` rows (never filtering by ``stream.ask``)."""
-
-        eff_cache = cache if cache is not None else self.cache
-        eff_device = str(device or self.device).strip().lower()
+        stage_future: np.ndarray | None,
+        future_columns: Sequence[str],
+        future_to_past_col_map: Sequence[int] | None,
+        context_length: int,
+        params: Mapping[str, Any] | None,
+        eff_device: str,
+        eff_cache: ModelCache,
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        dict[str, Any],
+        bool,
+        int,
+        np.ndarray | None,
+        np.ndarray | None,
+        dict[str, Any],
+        str,
+    ]:
         self._validate_model_interface(str(model_id), "forecast_tsfm")
         fit_aligned = _align_target_columns(fit_values, columns, spec)
         stage_aligned = _align_target_columns(stage_values, columns, spec)
@@ -2881,7 +2808,7 @@ class ModelBroker:
                     spec=spec,
                 )
 
-        key_meta: dict[str, Any] = {
+        dense_meta: dict[str, Any] = {
             "op": "warmup_stage_tsfm",
             "tsfm_prep_version": 4 if stage_fut_arr is not None else 3,
             "model_id": model_id,
@@ -2893,17 +2820,127 @@ class ModelBroker:
             "horizons": [int(h) for h in (spec.get("horizons") or [1])],
             "params": eff_params,
         }
-        key_arrays: dict[str, np.ndarray] = {
+        dense_arrays: dict[str, np.ndarray] = {
             "fit_time": np.asarray(fit_time),
             "fit_values": fit_aligned,
             "stage_time": np.asarray(stage_time),
             "stage_values": stage_aligned,
         }
         if stage_fut_arr is not None and col_map_arr is not None:
-            key_meta["future_columns"] = [str(c) for c in future_columns]
-            key_meta["future_to_past_col_map"] = col_map_arr.tolist()
-            key_arrays["stage_future"] = stage_fut_arr
-        stage_key = eff_cache.make_key("infer", key_meta, key_arrays)
+            dense_meta["future_columns"] = [str(c) for c in future_columns]
+            dense_meta["future_to_past_col_map"] = col_map_arr.tolist()
+            dense_arrays["stage_future"] = stage_fut_arr
+        dense_key = eff_cache.make_key("infer", dense_meta, dense_arrays)
+        return (
+            fit_aligned,
+            stage_aligned,
+            eff_params,
+            uses_cov,
+            eff_max_cov,
+            stage_fut_arr,
+            col_map_arr,
+            dense_meta,
+            dense_key,
+        )
+
+    @staticmethod
+    def _build_tsfm_warmup_arrays(
+        *,
+        windows: np.ndarray,
+        origin_steps: np.ndarray,
+        fit_aligned: np.ndarray,
+        columns: Sequence[str],
+        spec: Mapping[str, Any],
+        uses_cov: bool,
+        eff_max_cov: int,
+        stage_fut_slice: np.ndarray | None,
+        col_map_arr: np.ndarray | None,
+    ) -> dict[str, np.ndarray]:
+        n_targets = len(spec.get("targets") or []) or (fit_aligned.shape[1] if fit_aligned.ndim == 2 else 1)
+        fit_stats = _fit_tsfm_stats(fit_aligned, n_targets) if fit_aligned.shape[0] > 0 else {}
+        if uses_cov and eff_max_cov > 0 and fit_aligned.shape[0] > 0 and "live_exog_mask" in fit_stats:
+            sel_cov = _select_tsfm_covariates(
+                fit_aligned,
+                n_targets,
+                fit_stats["live_exog_mask"],
+                max_covariates=eff_max_cov,
+                columns=columns,
+                spec=spec,
+            )
+            if sel_cov is not None:
+                fit_stats["selected_cov_indices"] = sel_cov
+        in_arrays: dict[str, np.ndarray] = {
+            "batch_windows": windows,
+            "origin_steps": origin_steps,
+            **fit_stats,
+        }
+        if stage_fut_slice is not None and col_map_arr is not None:
+            # Strictly fit-only live filter for paired future channels (>= min_coverage, default 0.20)
+            # so sparse/regime-shifting columns are dropped rather than emitted as all-NaN fext_*.
+            min_fut_cov = float(spec.get("min_coverage", 0.20))
+            keep_ch = _live_future_channel_indices(fit_aligned, col_map_arr, min_coverage=min_fut_cov)
+            if keep_ch:
+                in_arrays["future_covariates"] = np.ascontiguousarray(
+                    stage_fut_slice[:, :, keep_ch], dtype=np.float64
+                )
+                in_arrays["future_to_past_col_map"] = np.asarray(col_map_arr[keep_ch], dtype=np.int32)
+        return in_arrays
+
+    def warmup_stage_tsfm(
+        self,
+        model_id: str,
+        *,
+        stage: str,
+        columns: Sequence[str],
+        fit_time: np.ndarray,
+        fit_values: np.ndarray,
+        stage_time: np.ndarray,
+        stage_values: np.ndarray,
+        step: str,
+        spec: Mapping[str, Any],
+        stage_future: np.ndarray | None = None,
+        future_columns: Sequence[str] = (),
+        future_to_past_col_map: Sequence[int] | None = None,
+        context_length: int = 512,
+        params: Mapping[str, Any] | None = None,
+        device: str | None = None,
+        cache: ModelCache | None = None,
+        timeout: float = 600.0,
+        cancel: threading.Event | None = None,
+        bypass_circuit_breaker: bool = False,
+    ) -> dict[str, Any]:
+        """Dense causal warmup over ALL ``0..len(stage_time)-1`` rows (never filtering by ``stream.ask``)."""
+
+        eff_cache = cache if cache is not None else self.cache
+        eff_device = str(device or self.device).strip().lower()
+        (
+            fit_aligned,
+            stage_aligned,
+            eff_params,
+            uses_cov,
+            eff_max_cov,
+            stage_fut_arr,
+            col_map_arr,
+            key_meta,
+            stage_key,
+        ) = self._prepare_tsfm_warmup_inputs(
+            model_id,
+            stage=stage,
+            columns=columns,
+            fit_time=fit_time,
+            fit_values=fit_values,
+            stage_time=stage_time,
+            stage_values=stage_values,
+            step=step,
+            spec=spec,
+            stage_future=stage_future,
+            future_columns=future_columns,
+            future_to_past_col_map=future_to_past_col_map,
+            context_length=context_length,
+            params=params,
+            eff_device=eff_device,
+            eff_cache=eff_cache,
+        )
         lru_key = (str(eff_cache.root.resolve()), stage_key)
         eff_timeout = max(1.0, float(timeout))
         warmup_deadline = time.monotonic() + eff_timeout
@@ -2959,36 +2996,17 @@ class ModelBroker:
                 return {"forecasts": dense, "cache_hit": True, "stage_key": stage_key}
 
             windows = _build_dense_causal_windows(fit_aligned, stage_aligned, int(context_length))
-            n_targets = len(spec.get("targets") or []) or (fit_aligned.shape[1] if fit_aligned.ndim == 2 else 1)
-            fit_stats = _fit_tsfm_stats(fit_aligned, n_targets) if fit_aligned.shape[0] > 0 else {}
-            if uses_cov and eff_max_cov > 0 and fit_aligned.shape[0] > 0 and "live_exog_mask" in fit_stats:
-                sel_cov = _select_tsfm_covariates(
-                    fit_aligned,
-                    n_targets,
-                    fit_stats["live_exog_mask"],
-                    max_covariates=eff_max_cov,
-                    columns=columns,
-                    spec=spec,
-                )
-                if sel_cov is not None:
-                    fit_stats["selected_cov_indices"] = sel_cov
-            in_arrays: dict[str, np.ndarray] = {
-                "batch_windows": windows,
-                "origin_steps": np.asarray(stage_time, dtype=np.int64),
-                **fit_stats,
-            }
-            if stage_fut_arr is not None and col_map_arr is not None:
-                # Strictly fit-only live filter for paired future channels (>= min_coverage, default 0.20)
-                # so sparse/regime-shifting columns are dropped rather than emitted as all-NaN fext_*.
-                min_fut_cov = float(spec.get("min_coverage", 0.20))
-                keep_ch = _live_future_channel_indices(fit_aligned, col_map_arr, min_coverage=min_fut_cov)
-                if keep_ch:
-                    in_arrays["future_covariates"] = np.ascontiguousarray(
-                        stage_fut_arr[:, :, keep_ch], dtype=np.float64
-                    )
-                    in_arrays["future_to_past_col_map"] = np.asarray(
-                        col_map_arr[keep_ch], dtype=np.int32
-                    )
+            in_arrays = self._build_tsfm_warmup_arrays(
+                windows=windows,
+                origin_steps=np.asarray(stage_time, dtype=np.int64),
+                fit_aligned=fit_aligned,
+                columns=columns,
+                spec=spec,
+                uses_cov=uses_cov,
+                eff_max_cov=eff_max_cov,
+                stage_fut_slice=stage_fut_arr,
+                col_map_arr=col_map_arr,
+            )
             call_rem = warmup_deadline - time.monotonic()
             if call_rem <= 0.0:
                 raise TimeoutError(f"warmup_stage_tsfm timed out after {eff_timeout:.1f}s")
@@ -3072,12 +3090,9 @@ class ModelBroker:
             raise PermissionError(f"warmup_probe_tsfm cannot run on sealed stage {stage!r}")
         eff_cache = cache if cache is not None else self.cache
         eff_device = str(device or self.device).strip().lower()
-        self._validate_model_interface(str(model_id), "forecast_tsfm")
-        fit_aligned = _align_target_columns(fit_values, columns, spec)
-        stage_aligned = _align_target_columns(stage_values, columns, spec)
-        n_stage = int(stage_aligned.shape[0])
         pos_arr = np.unique(np.asarray(probe_positions, dtype=np.int64).reshape(-1))
         if pos_arr.size == 0:
+            self._validate_model_interface(str(model_id), "forecast_tsfm")
             n_t = len(spec.get("targets") or []) or 1
             n_h = len(spec.get("horizons") or [1])
             return {
@@ -3086,57 +3101,40 @@ class ModelBroker:
                 "cache_hit": True,
                 "stage_key": "",
             }
+        (
+            fit_aligned,
+            stage_aligned,
+            eff_params,
+            uses_cov,
+            eff_max_cov,
+            stage_fut_arr,
+            col_map_arr,
+            dense_meta,
+            dense_key,
+        ) = self._prepare_tsfm_warmup_inputs(
+            model_id,
+            stage=stage,
+            columns=columns,
+            fit_time=fit_time,
+            fit_values=fit_values,
+            stage_time=stage_time,
+            stage_values=stage_values,
+            step=step,
+            spec=spec,
+            stage_future=stage_future,
+            future_columns=future_columns,
+            future_to_past_col_map=future_to_past_col_map,
+            context_length=context_length,
+            params=params,
+            eff_device=eff_device,
+            eff_cache=eff_cache,
+        )
+        n_stage = int(stage_aligned.shape[0])
         if int(pos_arr[0]) < 0 or int(pos_arr[-1]) >= n_stage:
             raise ValueError(f"probe_positions out of range [0, {n_stage}): {pos_arr[:4].tolist()}..{pos_arr[-1]}")
-        eff_params, uses_cov, eff_max_cov = self._prepare_tsfm_params(model_id, context_length, params)
-
-        stage_fut_arr: np.ndarray | None = None
-        col_map_arr: np.ndarray | None = None
-        if stage_future is not None:
-            raw_fut = np.asarray(stage_future, dtype=np.float64)
-            if raw_fut.ndim == 2:
-                raw_fut = raw_fut[:, :, None]
-            if raw_fut.ndim != 3 or raw_fut.shape[0] != n_stage:
-                raise ValueError(
-                    f"stage_future shape {raw_fut.shape} is incompatible with stage rows {n_stage}"
-                )
-            if raw_fut.shape[1] > 0 and raw_fut.shape[2] > 0:
-                stage_fut_arr = raw_fut
-                n_past_cols = stage_aligned.shape[1] if stage_aligned.ndim == 2 else 1
-                col_map_arr = _resolve_future_to_past_col_map(
-                    n_future_cols=stage_fut_arr.shape[2],
-                    n_past_cols=n_past_cols,
-                    columns=columns,
-                    future_columns=future_columns,
-                    future_to_past_col_map=future_to_past_col_map,
-                    spec=spec,
-                )
 
         # Fast-path reuse: if an identical full dense stage warmup is ALREADY cached (e.g. unperturbed
         # univariate/past-only TSFM, or unperturbed base check), slice pos_arr directly with 0 GPU work!
-        dense_meta: dict[str, Any] = {
-            "op": "warmup_stage_tsfm",
-            "tsfm_prep_version": 4 if stage_fut_arr is not None else 3,
-            "model_id": model_id,
-            "device": eff_device,
-            "stage": str(stage),
-            "step": str(step),
-            "columns": list(columns),
-            "targets": list(spec.get("targets") or []),
-            "horizons": [int(h) for h in (spec.get("horizons") or [1])],
-            "params": eff_params,
-        }
-        dense_arrays: dict[str, np.ndarray] = {
-            "fit_time": np.asarray(fit_time),
-            "fit_values": fit_aligned,
-            "stage_time": np.asarray(stage_time),
-            "stage_values": stage_aligned,
-        }
-        if stage_fut_arr is not None and col_map_arr is not None:
-            dense_meta["future_columns"] = [str(c) for c in future_columns]
-            dense_meta["future_to_past_col_map"] = col_map_arr.tolist()
-            dense_arrays["stage_future"] = stage_fut_arr
-        dense_key = eff_cache.make_key("infer", dense_meta, dense_arrays)
         dense_lru_key = (str(eff_cache.root.resolve()), dense_key)
         with self._warmup_lock:
             cached_dense = self._stage_warmup_lru.get(dense_lru_key)
@@ -3155,19 +3153,7 @@ class ModelBroker:
                 "stage_key": dense_key,
             }
 
-        probe_meta: dict[str, Any] = {
-            "op": "warmup_probe_tsfm",
-            "tsfm_prep_version": 4 if stage_fut_arr is not None else 3,
-            "model_id": model_id,
-            "device": eff_device,
-            "stage": str(stage),
-            "step": str(step),
-            "columns": list(columns),
-            "targets": list(spec.get("targets") or []),
-            "horizons": [int(h) for h in (spec.get("horizons") or [1])],
-            "params": eff_params,
-            "probe_positions": pos_arr.tolist(),
-        }
+        probe_meta: dict[str, Any] = {**dense_meta, "op": "warmup_probe_tsfm", "probe_positions": pos_arr.tolist()}
         probe_arrays: dict[str, np.ndarray] = {
             "fit_time": np.asarray(fit_time),
             "fit_values": fit_aligned,
@@ -3175,8 +3161,6 @@ class ModelBroker:
             "stage_values": stage_aligned,
         }
         if stage_fut_arr is not None and col_map_arr is not None:
-            probe_meta["future_columns"] = [str(c) for c in future_columns]
-            probe_meta["future_to_past_col_map"] = col_map_arr.tolist()
             probe_arrays["stage_future_probe"] = np.ascontiguousarray(stage_fut_arr[pos_arr])
         probe_key = eff_cache.make_key("infer", probe_meta, probe_arrays)
         lru_key = (str(eff_cache.root.resolve()), probe_key)
@@ -3205,34 +3189,17 @@ class ModelBroker:
                     }
 
             windows = _build_sparse_causal_windows(fit_aligned, stage_aligned, pos_arr, int(context_length))
-            n_targets = len(spec.get("targets") or []) or (fit_aligned.shape[1] if fit_aligned.ndim == 2 else 1)
-            fit_stats = _fit_tsfm_stats(fit_aligned, n_targets) if fit_aligned.shape[0] > 0 else {}
-            if uses_cov and eff_max_cov > 0 and fit_aligned.shape[0] > 0 and "live_exog_mask" in fit_stats:
-                sel_cov = _select_tsfm_covariates(
-                    fit_aligned,
-                    n_targets,
-                    fit_stats["live_exog_mask"],
-                    max_covariates=eff_max_cov,
-                    columns=columns,
-                    spec=spec,
-                )
-                if sel_cov is not None:
-                    fit_stats["selected_cov_indices"] = sel_cov
-            in_arrays: dict[str, np.ndarray] = {
-                "batch_windows": windows,
-                "origin_steps": np.asarray(stage_time, dtype=np.int64)[pos_arr],
-                **fit_stats,
-            }
-            if stage_fut_arr is not None and col_map_arr is not None:
-                min_fut_cov = float(spec.get("min_coverage", 0.20))
-                keep_ch = _live_future_channel_indices(fit_aligned, col_map_arr, min_coverage=min_fut_cov)
-                if keep_ch:
-                    in_arrays["future_covariates"] = np.ascontiguousarray(
-                        stage_fut_arr[pos_arr][:, :, keep_ch], dtype=np.float64
-                    )
-                    in_arrays["future_to_past_col_map"] = np.asarray(
-                        col_map_arr[keep_ch], dtype=np.int32
-                    )
+            in_arrays = self._build_tsfm_warmup_arrays(
+                windows=windows,
+                origin_steps=np.asarray(stage_time, dtype=np.int64)[pos_arr],
+                fit_aligned=fit_aligned,
+                columns=columns,
+                spec=spec,
+                uses_cov=uses_cov,
+                eff_max_cov=eff_max_cov,
+                stage_fut_slice=stage_fut_arr[pos_arr] if stage_fut_arr is not None else None,
+                col_map_arr=col_map_arr,
+            )
             call_rem = warmup_deadline - time.monotonic()
             if call_rem <= 0.0:
                 raise TimeoutError(f"warmup_probe_tsfm timed out after {eff_timeout:.1f}s")
@@ -3749,36 +3716,14 @@ class ModelBroker:
                 )
                 stdout_chunks: list[bytes] = []
                 stderr_chunks: list[bytes] = []
-
-                def _drain(stream: Any, sink: list[bytes], limit_bytes: int = 100_000) -> None:
-                    total = 0
-                    try:
-                        while True:
-                            chunk = stream.read(4096)
-                            if not chunk:
-                                break
-                            if total < limit_bytes:
-                                sink.append(chunk[: max(0, limit_bytes - total)])
-                                total += len(chunk)
-                    except Exception:
-                        return
-                    finally:
-                        with contextlib.suppress(OSError):
-                            stream.close()
-
-                t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
-                t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+                t_out = threading.Thread(
+                    target=drain_stream_bounded, args=(proc.stdout, stdout_chunks, 100_000), daemon=True
+                )
+                t_err = threading.Thread(
+                    target=drain_stream_bounded, args=(proc.stderr, stderr_chunks, 100_000), daemon=True
+                )
                 t_out.start()
                 t_err.start()
-
-                def _kill_proc() -> None:
-                    if proc.poll() is None:
-                        with contextlib.suppress(OSError):
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        with contextlib.suppress(OSError):
-                            proc.kill()
-                        with contextlib.suppress(subprocess.TimeoutExpired):
-                            proc.wait(timeout=3.0)
 
                 deadline = time.monotonic() + eff_timeout
                 cancelled = False
@@ -3786,12 +3731,12 @@ class ModelBroker:
                 while proc.poll() is None:
                     if cancel is not None and cancel.is_set():
                         cancelled = True
-                        _kill_proc()
+                        kill_process_tree(proc, timeout=3.0)
                         break
                     rem = deadline - time.monotonic()
                     if rem <= 0.0:
                         timed_out = True
-                        _kill_proc()
+                        kill_process_tree(proc, timeout=3.0)
                         break
                     with contextlib.suppress(subprocess.TimeoutExpired):
                         proc.wait(timeout=min(0.15, rem))
@@ -4022,6 +3967,25 @@ class ModelBroker:
         eff_artifacts = artifacts if artifacts is not None else self.artifacts
         eff_device = str(device or self.device).strip().lower()
 
+        def _extract_device_used(meta_obj: Mapping[str, Any]) -> str:
+            metrics_obj = meta_obj.get("metrics")
+            candidates = [
+                meta_obj.get("device_used"),
+                metrics_obj.get("device_used") if isinstance(metrics_obj, Mapping) else None,
+            ]
+            backend_str = str(meta_obj.get("backend") or "")
+            if ":" in backend_str:
+                candidates.append(backend_str.split(":")[-1])
+            for raw in candidates:
+                txt = str(raw or "").strip().lower()
+                if txt.startswith("cuda") or txt == "gpu":
+                    return "cuda"
+                if txt.startswith("mps"):
+                    return "mps"
+                if txt == "cpu":
+                    return "cpu"
+            return ""
+
         in_arrays: dict[str, np.ndarray] = {}
         spec = train_data.get("spec")
         if "X_train" in train_data and "y_train" in train_data:
@@ -4029,13 +3993,25 @@ class ModelBroker:
             in_arrays["y_train"] = np.asarray(train_data["y_train"], dtype=np.float64)
         elif "history" in train_data:
             in_arrays["history"] = np.asarray(train_data["history"], dtype=np.float64)
+            if train_data.get("future") is not None:
+                in_arrays["future"] = np.asarray(train_data["future"], dtype=np.float64)
         elif "histories" in train_data:
             for idx, item in enumerate(train_data["histories"]):
                 in_arrays[f"history_{idx}"] = np.asarray(item, dtype=np.float64)
+            futures_seq = train_data.get("futures")
+            if isinstance(futures_seq, Sequence) and not isinstance(futures_seq, (str, bytes)):
+                for idx, f_item in enumerate(futures_seq):
+                    if f_item is not None:
+                        in_arrays[f"future_{idx}"] = np.asarray(f_item, dtype=np.float64)
         elif "tasks" in train_data and isinstance(train_data["tasks"], Mapping):
             for idx, (_tid, tdata) in enumerate(sorted(train_data["tasks"].items())):
                 if isinstance(tdata, Mapping) and "values" in tdata:
                     in_arrays[f"history_{idx}"] = np.asarray(tdata["values"], dtype=np.float64)
+                    fut_val = tdata.get("future")
+                    if fut_val is None:
+                        fut_val = tdata.get("fit_future")
+                    if fut_val is not None:
+                        in_arrays[f"future_{idx}"] = np.asarray(fut_val, dtype=np.float64)
                     if spec is None and "spec" in tdata:
                         spec = tdata["spec"]
         else:
@@ -4061,6 +4037,10 @@ class ModelBroker:
             c_arrays, c_meta = cached_train
             weights_bytes = c_arrays["weights_bytes"].tobytes()
             wf = str(c_meta.get("weights_filename") or "weights.safetensors")
+            cached_dev = _extract_device_used(c_meta)
+            cached_metrics = dict(c_meta.get("metrics") or {})
+            if cached_dev:
+                cached_metrics.setdefault("device_used", cached_dev)
             manifest = eff_artifacts.save(
                 name=name,
                 kind=kind,
@@ -4072,7 +4052,8 @@ class ModelBroker:
                 max_stage=max_stage,
                 feature_schema=feature_schema or {},
                 code_digest=canonical_hash("trainer", {"trainer": trainer, "config": dict(config or {})}),
-                metrics=c_meta.get("metrics") or {},
+                metrics=cached_metrics,
+                device_used=cached_dev,
                 parent_artifact_digest=parent_artifact_digest,
                 optimization_note=optimization_note,
                 created_by_run=created_by_run,
@@ -4102,13 +4083,22 @@ class ModelBroker:
             weights_path = Path(res["weights_path"])
             wf = res.get("weights_filename") or weights_path.name
             saved_cfg = res.get("config") or dict(config or {})
-            saved_metrics = res.get("metrics") or {}
+            saved_metrics = dict(res.get("metrics") or {})
+            resolved_dev = _extract_device_used(res)
+            if resolved_dev:
+                saved_metrics.setdefault("device_used", resolved_dev)
             raw_bytes = weights_path.read_bytes()
             eff_cache.put(
                 "trained",
                 train_cache_key,
                 {"weights_bytes": np.frombuffer(raw_bytes, dtype=np.uint8).copy()},
-                meta={"weights_filename": wf, "config": saved_cfg, "metrics": saved_metrics},
+                meta={
+                    "weights_filename": wf,
+                    "config": saved_cfg,
+                    "metrics": saved_metrics,
+                    "backend": str(res.get("backend") or ""),
+                    **({"device_used": resolved_dev} if resolved_dev else {}),
+                },
             )
             manifest = eff_artifacts.save(
                 name=name,
@@ -4122,6 +4112,7 @@ class ModelBroker:
                 feature_schema=feature_schema or {},
                 code_digest=canonical_hash("trainer", {"trainer": trainer, "config": dict(config or {})}),
                 metrics=saved_metrics,
+                device_used=resolved_dev,
                 parent_artifact_digest=parent_artifact_digest,
                 optimization_note=optimization_note,
                 created_by_run=created_by_run,
@@ -5135,8 +5126,10 @@ __all__ = [
     "WARMUP_TIMEOUT_FAILURE_TTL",
     "ModelBroker",
     "WarmupCircuitBreakerOpen",
+    "drain_stream_bounded",
     "get_model_broker",
     "has_active_model_broker_sessions",
+    "kill_process_tree",
     "recycle_global_broker_workers",
     "shutdown_model_broker",
     "verify_cross_batch_independence",

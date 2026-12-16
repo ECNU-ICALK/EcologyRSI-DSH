@@ -623,6 +623,78 @@ def _fit_future_scaler(fut_windows: Sequence[np.ndarray]) -> tuple[np.ndarray, n
     return _fit_tabular_scaler(flat)
 
 
+def _align_series_futures(
+    histories: Sequence[np.ndarray],
+    future: np.ndarray | None,
+    extra_futures: Sequence[np.ndarray | None] | None,
+) -> list[np.ndarray | None]:
+    """Align per-series future arrays to ``histories`` with consistent trailing feature width."""
+
+    n_hist = len(histories)
+    if n_hist == 0:
+        return []
+    raw_list: list[np.ndarray | None] = [future]
+    if extra_futures is not None:
+        raw_list.extend(list(extra_futures)[: max(0, n_hist - 1)])
+    while len(raw_list) < n_hist:
+        raw_list.append(None)
+
+    parsed: list[np.ndarray | None] = []
+    widths: set[int] = set()
+    for hist, raw in zip(histories, raw_list, strict=True):
+        if raw is None:
+            parsed.append(None)
+            continue
+        arr = np.asarray(raw, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr[:, None]
+        if arr.ndim in (2, 3) and arr.shape[0] == hist.shape[0] and arr.shape[-1] > 0:
+            parsed.append(arr)
+            widths.add(int(arr.shape[-1]))
+        else:
+            parsed.append(None)
+
+    if len(widths) != 1:
+        return [None] * n_hist
+    # Only activate multi-series future conditioning when every history has a compatible future array
+    # (or when extra_futures was explicitly provided with intentional None gaps for future-less tasks).
+    if n_hist > 1 and extra_futures is None:
+        return [None] * n_hist
+    return parsed
+
+
+def _detect_series_runs(
+    arr: np.ndarray, n_targets: int
+) -> tuple[list[tuple[int, int]], list[int], list[int], bool]:
+    """Return ``(runs, run_lengths, gap_lengths, is_episodic_wells)`` for one 2D series."""
+
+    fin_mask = np.all(np.isfinite(arr[:, :n_targets]), axis=1)
+    runs_here: list[tuple[int, int]] = []
+    run_lens: list[int] = []
+    gap_lens: list[int] = []
+    r_start: int | None = None
+    for idx_r, ok in enumerate(fin_mask):
+        if ok:
+            if r_start is None:
+                if runs_here:
+                    gap_lens.append(idx_r - runs_here[-1][1] - 1)
+                r_start = idx_r
+        elif r_start is not None:
+            runs_here.append((r_start, idx_r - 1))
+            run_lens.append(idx_r - r_start)
+            r_start = None
+    if r_start is not None:
+        runs_here.append((r_start, int(fin_mask.size) - 1))
+        run_lens.append(int(fin_mask.size) - r_start)
+    is_episodic = (
+        len(run_lens) >= 2
+        and len(gap_lens) >= 1
+        and float(np.median(gap_lens)) >= 2.0
+        and float(np.median(run_lens)) <= 30.0
+    )
+    return runs_here, run_lens, gap_lens, is_episodic
+
+
 def _build_sequence_samples(
     history: np.ndarray,
     n_targets: int,
@@ -703,6 +775,7 @@ class BuiltinSequenceModel:
         *,
         extra_histories: Sequence[np.ndarray] | None = None,
         future: np.ndarray | None = None,
+        extra_futures: Sequence[np.ndarray | None] | None = None,
         future_columns: Sequence[str] | None = None,
     ) -> dict[str, float]:
         def _as_2d(raw: np.ndarray) -> np.ndarray:
@@ -721,11 +794,12 @@ class BuiltinSequenceModel:
             0, 1, 2, 3, min(6, eff_lb - 1), min(12, eff_lb - 1), min(24, eff_lb - 1), eff_lb - 1,
         })
 
+        aligned_futures = _align_series_futures(histories, future, extra_futures)
+        fut_width = next((int(f.shape[-1]) for f in aligned_futures if f is not None), 0)
         all_x, all_y, meds, all_fws = [], [], [], []
-        use_fut = future is not None and len(histories) == 1
         for h_idx, hist in enumerate(histories):
             x, y, med, fws = _build_sequence_samples(
-                hist, n_targets, self.horizons, eff_lb, future=(future if (use_fut and h_idx == 0) else None)
+                hist, n_targets, self.horizons, eff_lb, future=aligned_futures[h_idx]
             )
             meds.append(med)
             if x.shape[0] > 0:
@@ -733,6 +807,9 @@ class BuiltinSequenceModel:
                 all_y.append(y)
                 if fws:
                     all_fws.extend(fws)
+                elif fut_width > 0:
+                    nan_fw = np.full((len(self.horizons), fut_width), np.nan, dtype=np.float64)
+                    all_fws.extend(nan_fw.copy() for _ in range(x.shape[0]))
         self.col_med = np.mean(np.vstack(meds), axis=0)
         if not all_x:
             raise ValueError("insufficient causal sequence history to train sequence model")
@@ -1886,12 +1963,15 @@ def _build_torch_sequence_net(
                 super().__init__()
                 self.revin = RevIN(n_targets)
                 self.kernel = kernel
+                self.n_exog = n_exog
                 self.avg = nn.AvgPool1d(kernel_size=kernel, stride=1, padding=0)
                 self.trend = nn.ModuleList([nn.Linear(seq_len, n_horizons) for _ in range(n_targets)])
                 self.seas = nn.ModuleList([nn.Linear(seq_len, n_horizons) for _ in range(n_targets)])
+                if n_exog > 0:
+                    self.exog_proj = nn.Linear(n_exog * 2, n_horizons * n_targets)
+                    self.exog_scale = nn.Parameter(torch.full((1, 1, n_targets), 0.1))
 
             def forward(self, y_h: Any, ex_h: Any = None) -> Any:
-                del ex_h
                 yn, mean, std = self.revin.normalize(y_h)
                 pad = (self.kernel - 1) // 2
                 padded = torch.cat([yn[:, :1, :].repeat(1, pad, 1), yn, yn[:, -1:, :].repeat(1, pad, 1)], dim=1)
@@ -1900,6 +1980,10 @@ def _build_torch_sequence_net(
                 out = torch.stack(
                     [self.trend[c](tr[:, :, c]) + self.seas[c](se[:, :, c]) for c in range(n_targets)], dim=-1
                 )
+                if self.n_exog > 0 and ex_h is not None and ex_h.shape[2] > 0:
+                    ex_feat = torch.cat([ex_h[:, -1, :], ex_h.mean(dim=1)], dim=-1)
+                    ex_delta = self.exog_proj(ex_feat).reshape(y_h.shape[0], n_horizons, n_targets)
+                    out = out + ex_delta * self.exog_scale
                 return self.revin.denormalize(out, mean, std)
 
         return DLinearNet()
@@ -1913,6 +1997,7 @@ def _build_torch_sequence_net(
             def __init__(self) -> None:
                 super().__init__()
                 self.revin = RevIN(n_targets)
+                self.n_exog = n_exog
                 self.patch_len = patch_len
                 self.stride = stride
                 self.proj = nn.Linear(patch_len, d_model)
@@ -1923,14 +2008,24 @@ def _build_torch_sequence_net(
                 self.enc = nn.TransformerEncoder(layer, num_layers=num_layers)
                 self.norm = nn.LayerNorm(d_model)
                 self.head = nn.Linear(n_patches * d_model, n_horizons)
+                if n_exog > 0:
+                    self.exog_proj = nn.Sequential(
+                        nn.Linear(n_exog * 2, d_model),
+                        nn.GELU(),
+                        nn.Linear(d_model, n_horizons * n_targets),
+                    )
+                    self.exog_scale = nn.Parameter(torch.full((1, 1, n_targets), 0.1))
 
             def forward(self, y_h: Any, ex_h: Any = None) -> Any:
-                del ex_h
                 b, _l, c = y_h.shape
                 yn, mean, std = self.revin.normalize(y_h)
                 patches = yn.transpose(1, 2).reshape(b * c, -1).unfold(1, self.patch_len, self.stride)
                 h = self.norm(self.enc(self.proj(patches) + self.pos))
                 pred = self.head(h.reshape(b * c, -1)).reshape(b, c, -1).transpose(1, 2)
+                if self.n_exog > 0 and ex_h is not None and ex_h.shape[2] > 0:
+                    ex_feat = torch.cat([ex_h[:, -1, :], ex_h.mean(dim=1)], dim=-1)
+                    ex_delta = self.exog_proj(ex_feat).reshape(b, n_horizons, n_targets)
+                    pred = pred + ex_delta * self.exog_scale
                 return self.revin.denormalize(pred, mean, std)
 
         return PatchTSTNet()
@@ -2125,39 +2220,18 @@ def _wrap_torch_future_net(
     return _FutureConditionedSeqNet()
 
 
-def _fit_sequence_estimator(
-    trainer_id: str,
+def _prepare_torch_sequence_dataset(
     history: np.ndarray,
-    spec: Mapping[str, Any],
-    *,
-    device: str,
+    n_targets: int,
+    horizons: Sequence[int],
     config: Mapping[str, Any],
-    seed: int,
+    *,
     extra_histories: Sequence[np.ndarray] | None = None,
     future: np.ndarray | None = None,
+    extra_futures: Sequence[np.ndarray | None] | None = None,
     future_columns: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    _seed_everything(seed)
-    targets = list(spec.get("targets") or [])
-    horizons = [int(h) for h in (spec.get("horizons") or [1])]
-    n_targets = len(targets) if targets else 1
-    lookback = int(config.get("lookback", 24))
-
-    if trainer_id == "builtin_ridge_mlp":
-        tgt_list = targets or [f"t{i}" for i in range(n_targets)]
-        model = BuiltinSequenceModel(tgt_list, horizons, lookback=lookback, seed=seed)
-        metrics = model.fit(
-            history,
-            extra_histories=extra_histories,
-            future=future,
-            future_columns=future_columns,
-        )
-        return {"kind": "builtin_seq", "model": model, "metrics": metrics, "backend": "numpy_seq_ridge_mlp"}
-
-    if trainer_id == "chronos_lora":
-        raise NotImplementedError("chronos_lora is experimental and not yet implemented in this version")
-
-    import torch  # type: ignore[import-not-found]
+    """Pure-NumPy causal window builder with per-history episodic-well handling and multi-series futures."""
 
     def _as_2d_hist(raw: np.ndarray) -> np.ndarray:
         arr = np.asarray(raw, dtype=np.float64)
@@ -2167,42 +2241,30 @@ def _fit_sequence_estimator(
     if extra_histories:
         histories.extend(_as_2d_hist(h) for h in extra_histories)
 
+    lookback = int(config.get("lookback", 24))
     max_h = max(horizons)
     min_len = min(h.shape[0] for h in histories)
 
-    # Detect periodic multi-step NaN gaps (e.g., episodic short-trajectory panels) so lookback never spans across gaps.
-    run_lengths: list[int] = []
-    gap_lengths: list[int] = []
+    # Detect periodic multi-step NaN gaps PER HISTORY so episodic panels never poison continuous-domain lookbacks.
     hist_runs: list[list[tuple[int, int]]] = []
+    hist_run_lengths: list[list[int]] = []
+    hist_episodic: list[bool] = []
     for h_arr in histories:
-        fin_mask = np.all(np.isfinite(h_arr[:, :n_targets]), axis=1)
-        runs_here: list[tuple[int, int]] = []
-        r_start: int | None = None
-        for idx_r, ok in enumerate(fin_mask):
-            if ok:
-                if r_start is None:
-                    if runs_here:
-                        gap_lengths.append(idx_r - runs_here[-1][1] - 1)
-                    r_start = idx_r
-            elif r_start is not None:
-                runs_here.append((r_start, idx_r - 1))
-                run_lengths.append(idx_r - r_start)
-                r_start = None
-        if r_start is not None:
-            runs_here.append((r_start, int(fin_mask.size) - 1))
-            run_lengths.append(int(fin_mask.size) - r_start)
+        runs_here, run_lens_here, _gap_lens_here, is_ep = _detect_series_runs(h_arr, n_targets)
         hist_runs.append(runs_here)
-    episodic_wells = (
-        len(run_lengths) >= 2
-        and len(gap_lengths) >= 1
-        and float(np.median(gap_lengths)) >= 2.0
-        and float(np.median(run_lengths)) <= 30.0
-    )
-    if episodic_wells and "lookback" not in config:
-        med_run = round(float(np.median(run_lengths)))
+        hist_run_lengths.append(run_lens_here)
+        hist_episodic.append(is_ep)
+
+    all_episodic = bool(hist_episodic) and all(hist_episodic)
+    any_episodic = any(hist_episodic)
+    if all_episodic and "lookback" not in config:
+        ep_runs = [rl for rls in hist_run_lengths for rl in rls]
+        med_run = round(float(np.median(ep_runs)))
         lookback = min(lookback, max(2, min(4, med_run // 3)))
-    min_lb = 2 if episodic_wells else 4
-    eff_lb = max(min_lb, min(lookback, max(min_lb, min_len - max_h - 1)))
+    min_lb = 2 if all_episodic else 4
+    cont_lens = [h.shape[0] for h, is_ep in zip(histories, hist_episodic, strict=True) if not is_ep]
+    ref_len = min(cont_lens) if cont_lens else min_len
+    eff_lb = max(min_lb, min(lookback, max(min_lb, ref_len - max_h - 1)))
     n_cols = histories[0].shape[1]
     n_exog = max(0, n_cols - n_targets)
 
@@ -2216,13 +2278,8 @@ def _fit_sequence_estimator(
     win_scales: list[np.ndarray] = []
     hist_slices: list[tuple[int, int]] = []
 
-    fut_arr_primary: np.ndarray | None = None
-    if future is not None and len(histories) == 1:
-        raw_f = np.asarray(future, dtype=np.float64)
-        if raw_f.ndim == 1:
-            raw_f = raw_f[:, None]
-        if raw_f.shape[0] == histories[0].shape[0] and raw_f.shape[-1] > 0:
-            fut_arr_primary = raw_f
+    aligned_futures = _align_series_futures(histories, future, extra_futures)
+    fut_width = next((int(f.shape[-1]) for f in aligned_futures if f is not None), 0)
 
     for h_idx, hist in enumerate(histories):
         slice_start = len(y_wins)
@@ -2230,9 +2287,10 @@ def _fit_sequence_estimator(
         h_ew_local: list[np.ndarray] = []
         h_fw_local: list[np.ndarray] = []
         h_yf_local: list[np.ndarray] = []
-        h_fut_arr = fut_arr_primary if h_idx == 0 else None
+        h_fut_arr = aligned_futures[h_idx]
+        nan_fut_win = np.full((len(horizons), fut_width), np.nan, dtype=np.float64) if fut_width > 0 else None
 
-        if episodic_wells:
+        if hist_episodic[h_idx]:
             # Split strictly at NaN gaps; left-pad early positions within each contiguous segment using ONLY
             # that segment's own initial observation (zero cross-gap leakage, matching inference-time padding).
             for r_start, r_end in hist_runs[h_idx]:
@@ -2265,6 +2323,8 @@ def _fit_sequence_estimator(
                         h_ew_local.append((raw_ex - col_mean[n_targets:]) / col_std[n_targets:])
                     if h_fut_arr is not None:
                         h_fw_local.append(_extract_future_window(h_fut_arr, r_start + pos, horizons))
+                    elif nan_fut_win is not None:
+                        h_fw_local.append(nan_fut_win)
                     h_yf_local.append(fut)
         else:
             imp = np.column_stack([_causal_impute_1d(hist[:, ci], float(col_med[ci])) for ci in range(n_cols)])
@@ -2278,6 +2338,8 @@ def _fit_sequence_estimator(
                     h_ew_local.append((ex_raw - col_mean[n_targets:]) / col_std[n_targets:])
                 if h_fut_arr is not None:
                     h_fw_local.append(_extract_future_window(h_fut_arr, idx, horizons))
+                elif nan_fut_win is not None:
+                    h_fw_local.append(nan_fut_win)
                 h_yf_local.append(fut)
 
         if h_yw_local:
@@ -2329,6 +2391,134 @@ def _fit_sequence_estimator(
         fut_std = np.ones(0, dtype=np.float64)
         fw = np.zeros((len(y_wins), len(horizons), 0), dtype=np.float32)
         eff_fut_cols = []
+
+    return {
+        "eff_lb": eff_lb,
+        "n_exog": n_exog,
+        "n_fut": n_fut,
+        "all_episodic": all_episodic,
+        "any_episodic": any_episodic,
+        "hist_episodic": hist_episodic,
+        "hist_slices": hist_slices,
+        "col_med": col_med,
+        "col_mean": col_mean,
+        "col_std": col_std,
+        "fut_med": fut_med,
+        "fut_mean": fut_mean,
+        "fut_std": fut_std,
+        "future_columns": eff_fut_cols,
+        "yw": yw,
+        "ew": ew,
+        "fw": fw,
+        "yf": yf,
+        "sw": sw,
+    }
+
+
+def _slice_episodic_history_tail(
+    arr: np.ndarray,
+    n_targets: int,
+    *,
+    episodic_wells: bool,
+    has_episodic_histories: bool,
+) -> np.ndarray:
+    """Trim ``arr`` at the most recent episodic well NaN barrier when appropriate."""
+
+    should_cut_episodic = bool(episodic_wells)
+    if not should_cut_episodic and bool(has_episodic_histories):
+        _runs_t, _rl_t, gl_t, is_ep_tail = _detect_series_runs(arr, n_targets)
+        should_cut_episodic = is_ep_tail or any(g >= 3 for g in gl_t)
+    if not should_cut_episodic:
+        return arr
+    fin_tgt = np.all(np.isfinite(arr[:, :n_targets]), axis=1)
+    if not np.all(fin_tgt) and np.any(fin_tgt):
+        last_fin = int(np.flatnonzero(fin_tgt)[-1])
+        first_fin = int(np.flatnonzero(fin_tgt)[0])
+        cut = first_fin
+        run_nan = 0
+        for ri in range(first_fin, last_fin + 1):
+            if not fin_tgt[ri]:
+                run_nan += 1
+            else:
+                if run_nan >= 2:
+                    cut = ri
+                run_nan = 0
+        if cut > 0:
+            return arr[cut:]
+    return arr
+
+
+def _fit_sequence_estimator(
+    trainer_id: str,
+    history: np.ndarray,
+    spec: Mapping[str, Any],
+    *,
+    device: str,
+    config: Mapping[str, Any],
+    seed: int,
+    extra_histories: Sequence[np.ndarray] | None = None,
+    future: np.ndarray | None = None,
+    extra_futures: Sequence[np.ndarray | None] | None = None,
+    future_columns: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    _seed_everything(seed)
+    targets = list(spec.get("targets") or [])
+    horizons = [int(h) for h in (spec.get("horizons") or [1])]
+    n_targets = len(targets) if targets else 1
+    lookback = int(config.get("lookback", 24))
+
+    if trainer_id == "builtin_ridge_mlp":
+        tgt_list = targets or [f"t{i}" for i in range(n_targets)]
+        model = BuiltinSequenceModel(tgt_list, horizons, lookback=lookback, seed=seed)
+        metrics = model.fit(
+            history,
+            extra_histories=extra_histories,
+            future=future,
+            extra_futures=extra_futures,
+            future_columns=future_columns,
+        )
+        return {
+            "kind": "builtin_seq",
+            "model": model,
+            "device": "cpu",
+            "metrics": metrics,
+            "backend": "numpy_seq_ridge_mlp",
+        }
+
+    if trainer_id == "chronos_lora":
+        raise NotImplementedError("chronos_lora is experimental and not yet implemented in this version")
+
+    import torch  # type: ignore[import-not-found]
+
+    ds = _prepare_torch_sequence_dataset(
+        history,
+        n_targets,
+        horizons,
+        config,
+        extra_histories=extra_histories,
+        future=future,
+        extra_futures=extra_futures,
+        future_columns=future_columns,
+    )
+    max_h = max(horizons)
+    eff_lb = int(ds["eff_lb"])
+    n_exog = int(ds["n_exog"])
+    n_fut = int(ds["n_fut"])
+    all_episodic = bool(ds["all_episodic"])
+    any_episodic = bool(ds["any_episodic"])
+    hist_slices = ds["hist_slices"]
+    col_med = ds["col_med"]
+    col_mean = ds["col_mean"]
+    col_std = ds["col_std"]
+    fut_med = ds["fut_med"]
+    fut_mean = ds["fut_mean"]
+    fut_std = ds["fut_std"]
+    eff_fut_cols = ds["future_columns"]
+    yw = ds["yw"]
+    ew = ds["ew"]
+    fw = ds["fw"]
+    yf = ds["yf"]
+    sw = ds["sw"]
 
     dev = torch.device(device)
     base_net = _build_torch_sequence_net(
@@ -2422,7 +2612,8 @@ def _fit_sequence_estimator(
         "lookback": eff_lb, "n_targets": n_targets, "n_exog": n_exog, "n_fut": n_fut,
         "future_columns": eff_fut_cols,
         "fut_med": fut_med, "fut_mean": fut_mean, "fut_std": fut_std,
-        "episodic_wells": bool(episodic_wells),
+        "episodic_wells": bool(all_episodic),
+        "has_episodic_histories": bool(any_episodic),
         "col_med": col_med, "col_mean": col_mean, "col_std": col_std, "arch_cfg": dict(config),
         "metrics": {
             "train_mse": last_loss,
@@ -2460,24 +2651,14 @@ def _predict_sequence_entry(
             raise ValueError(
                 f"history_tail has {arr.shape[1]} columns, expected {col_med.shape[0]}"
             )
-        # Respect episodic well boundaries ONLY for episodic-well models so continuous series
-        # retain their full lookback window across brief sensor dropouts (matching training).
-        if bool(entry.get("episodic_wells", False)):
-            fin_tgt = np.all(np.isfinite(arr[:, :n_targets]), axis=1)
-            if not np.all(fin_tgt) and np.any(fin_tgt):
-                last_fin = int(np.flatnonzero(fin_tgt)[-1])
-                first_fin = int(np.flatnonzero(fin_tgt)[0])
-                cut = first_fin
-                run_nan = 0
-                for ri in range(first_fin, last_fin + 1):
-                    if not fin_tgt[ri]:
-                        run_nan += 1
-                    else:
-                        if run_nan >= 2:
-                            cut = ri
-                        run_nan = 0
-                if cut > 0:
-                    arr = arr[cut:]
+        # Respect episodic well boundaries for pure episodic-well models, or for mixed models when the
+        # incoming history tail itself shows episodic-well NaN barriers (preserving full lookback on continuous series).
+        arr = _slice_episodic_history_tail(
+            arr,
+            n_targets,
+            episodic_wells=bool(entry.get("episodic_wells", False)),
+            has_episodic_histories=bool(entry.get("has_episodic_histories", False)),
+        )
         if arr.shape[0] < lb:
             pad = np.repeat(arr[:1], lb - arr.shape[0], axis=0)
             arr = np.vstack([pad, arr])
@@ -2552,8 +2733,22 @@ def _save_standalone_artifact(
             raise ValueError("sequence standalone training requires 'history' (or 'history_0', ...) arrays")
         primary = arrays[hist_keys[0]]
         extras = [arrays[k] for k in hist_keys[1:]]
-        fut_in = arrays.get("future") if not extras else None
-        fut_cols_in = list((spec or {}).get("known_future_columns") or ()) if fut_in is not None else None
+        aligned_futs: list[np.ndarray | None] = []
+        for hk in hist_keys:
+            if hk == "history":
+                f_arr = arrays.get("future")
+                if f_arr is None:
+                    f_arr = arrays.get("future_0")
+            else:
+                suffix = hk.removeprefix("history_")
+                f_arr = arrays.get(f"future_{suffix}")
+                if f_arr is None and len(hist_keys) == 1:
+                    f_arr = arrays.get("future")
+            aligned_futs.append(f_arr)
+        has_any_fut = any(f is not None for f in aligned_futs)
+        fut_in = aligned_futs[0] if has_any_fut else None
+        extra_futs_in = aligned_futs[1:] if (has_any_fut and extras) else None
+        fut_cols_in = list((spec or {}).get("known_future_columns") or ()) if has_any_fut else None
         entry = _fit_sequence_estimator(
             trainer,
             primary,
@@ -2563,6 +2758,7 @@ def _save_standalone_artifact(
             seed=seed,
             extra_histories=extras,
             future=fut_in,
+            extra_futures=extra_futs_in,
             future_columns=fut_cols_in,
         )
         wpath = output_dir / "weights.safetensors"
@@ -2591,10 +2787,15 @@ def _save_standalone_artifact(
                 "future_columns": list(entry.get("future_columns") or ()),
                 "targets": entry["targets"], "horizons": entry["horizons"],
                 "episodic_wells": bool(entry.get("episodic_wells", False)),
+                "has_episodic_histories": bool(entry.get("has_episodic_histories", False)),
             }
+        actual_dev = str(entry.get("device") or ("cpu" if entry["kind"] == "builtin_seq" else device))
+        saved_metrics = dict(entry.get("metrics") or {})
+        saved_metrics.setdefault("device_used", actual_dev)
         return {
             "weights_path": str(wpath), "weights_filename": wpath.name,
-            "config": saved_cfg, "metrics": entry.get("metrics") or {}, "backend": entry.get("backend", trainer),
+            "config": saved_cfg, "metrics": saved_metrics,
+            "backend": entry.get("backend", trainer), "device_used": actual_dev,
         }
 
     if "X_train" not in arrays or "y_train" not in arrays:
@@ -2612,9 +2813,10 @@ def _save_standalone_artifact(
     if ekind == "builtin_ridge_mlp":
         wpath = output_dir / "weights.safetensors"
         _save_safetensors(wpath, entry["model"].tensors, metadata={"trainer": trainer, "kind": "builtin_ridge_mlp"})
+        saved_metrics = {**dict(entry.get("metrics") or {}), "device_used": "cpu"}
         return {
             "weights_path": str(wpath), "weights_filename": wpath.name,
-            "config": dict(config), "metrics": entry.get("metrics") or {}, "backend": entry["backend"],
+            "config": dict(config), "metrics": saved_metrics, "backend": entry["backend"], "device_used": "cpu",
         }
     if ekind == "pytorch_tabm":
         wpath = output_dir / "weights.safetensors"
@@ -2626,9 +2828,12 @@ def _save_standalone_artifact(
         tensors["y_std"] = entry["y_std"].astype(np.float64)
         tensors["was_1d"] = np.array([1 if entry["was_1d"] else 0], dtype=np.int64)
         _save_safetensors(wpath, tensors, metadata={"trainer": trainer, "kind": "pytorch_tabm"})
+        actual_dev = str(entry.get("device") or device)
+        saved_metrics = {**dict(entry.get("metrics") or {}), "device_used": actual_dev}
         return {
             "weights_path": str(wpath), "weights_filename": wpath.name,
-            "config": {**config, "arch_cfg": entry["arch_cfg"]}, "metrics": {}, "backend": entry["backend"],
+            "config": {**config, "arch_cfg": entry["arch_cfg"]}, "metrics": saved_metrics,
+            "backend": entry["backend"], "device_used": actual_dev,
         }
     if len(entry.get("models") or ()) == 1 and ekind in ("lightgbm", "xgboost", "catboost"):
         ext = {"lightgbm": "model.lgb", "xgboost": "model.ubj", "catboost": "model.cbm"}[ekind]
@@ -2642,7 +2847,7 @@ def _save_standalone_artifact(
             mdl.save_model(str(wpath))
         return {
             "weights_path": str(wpath), "weights_filename": wpath.name,
-            "config": dict(config), "metrics": {}, "backend": ekind,
+            "config": dict(config), "metrics": {"device_used": "cpu"}, "backend": ekind, "device_used": "cpu",
         }
 
     raise ValueError(
@@ -2707,7 +2912,21 @@ def _load_torch_state_dict(net: Any, tensors: Mapping[str, np.ndarray]) -> Any:
         for k, v in tensors.items()
         if k.startswith("state.")
     }
-    net.load_state_dict(state)
+    expected_keys = set(net.state_dict().keys())
+    missing = expected_keys - set(state.keys())
+    unexpected = set(state.keys()) - expected_keys
+    # Backward-compatible loading for legacy DLinearNet/PatchTSTNet checkpoints saved before exog_proj existed.
+    if missing and not unexpected and all(
+        k.startswith(("exog_proj.", "base.exog_proj.")) or k in ("exog_scale", "base.exog_scale")
+        for k in missing
+    ):
+        net.load_state_dict(state, strict=False)
+        with torch.no_grad():
+            for name, param in net.named_parameters():
+                if name in missing:
+                    param.zero_()
+    else:
+        net.load_state_dict(state)
     net.eval()
     return net
 
@@ -2869,6 +3088,7 @@ def _load_artifact_model_cached(
                     "fut_mean": tensors.get("fut_mean", np.zeros(0, dtype=np.float64)),
                     "fut_std": tensors.get("fut_std", np.ones(0, dtype=np.float64)),
                     "episodic_wells": bool(cfg.get("episodic_wells", False)),
+                    "has_episodic_histories": bool(cfg.get("has_episodic_histories", False)),
                     "col_med": tensors["col_med"], "col_mean": tensors["col_mean"], "col_std": tensors["col_std"],
                 },
             }

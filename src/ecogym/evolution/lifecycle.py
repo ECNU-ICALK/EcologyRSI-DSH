@@ -229,10 +229,6 @@ class ServiceGate:
         self._gave_up: tuple[str, bool] | None = None
 
     @property
-    def health(self) -> ModelHealth:
-        return self._health
-
-    @property
     def is_down(self) -> bool:
         """Fast non-blocking check: True if this gate has given up or the shared model health is currently down."""
 

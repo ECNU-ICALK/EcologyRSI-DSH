@@ -99,7 +99,8 @@ SCORE_TOLERANCE = 1e-12
 LOCAL_PROBE_SAMPLE_SIZE = 8
 LOCAL_PROBE_MAX_SECONDS = 60.0
 LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS = 15.0
-LOCAL_PROBE_WARN_THRESHOLD = 0.70
+WALK_FORWARD_PROBE_DROP_CAP = 0.15
+WALK_FORWARD_PROBE_WARN_DROP = 0.05
 _PROBE_SIGN_EPS = 1e-9
 
 
@@ -174,6 +175,64 @@ def summarize_local_probes(
     }
 
 
+def reuse_base_predictions(
+    safe_origins: Any,
+    base_evaluation: Evaluation | None,
+    stage: str,
+) -> dict[str, np.ndarray] | None:
+    """Reuse unperturbed predictions from ``base_evaluation`` when origins align with ``stage``."""
+
+    n_orig = safe_origins.size
+    if (
+        getattr(safe_origins, "_future_override", None) is not None
+        or base_evaluation is None
+        or base_evaluation.stage.name != stage
+    ):
+        return None
+    pos = np.searchsorted(base_evaluation.stage.time, safe_origins.time)
+    if (
+        pos.size == n_orig
+        and int(pos.max()) < base_evaluation.stage.size
+        and np.array_equal(base_evaluation.stage.time[pos], safe_origins.time)
+    ):
+        src = (
+            base_evaluation.raw_predicted
+            if base_evaluation.raw_predicted is not None
+            else base_evaluation.predicted
+        )
+        return {
+            cell.key: np.asarray(src[ci, pos], dtype=np.float64).copy()
+            for ci, cell in enumerate(base_evaluation.stage.cells)
+        }
+    return None
+
+
+def build_probe_scenario(
+    safe_origins: Any,
+    base_stream: Any,
+    *,
+    stage: str,
+    max_h: int,
+) -> ProbeScenario:
+    """Build a ``ProbeScenario`` with counterfactual ``stage_future`` overrides aligned to ``base_stream``."""
+
+    n_orig = safe_origins.size
+    ask = np.searchsorted(base_stream.time, safe_origins.time)
+    if (
+        ask.size != n_orig
+        or int(ask.max()) >= base_stream.time.size
+        or not np.array_equal(base_stream.time[ask], safe_origins.time)
+    ):
+        raise ValueError(f"{stage}: sampled probe origins do not align with stage stream")
+    pert_future: np.ndarray | None = None
+    if base_stream.stage_future is not None and base_stream.future_columns:
+        pert_future = base_stream.stage_future.copy()
+        for ci, fcol in enumerate(base_stream.future_columns):
+            for h in range(1, max_h + 1):
+                pert_future[ask, h - 1, ci] = safe_origins.future_known(fcol, h)
+    return ProbeScenario(ask=ask, stage_future=pert_future)
+
+
 def run_local_counterfactual_probes(
     bench: Bench,
     program_dir: Path,
@@ -228,48 +287,6 @@ def run_local_counterfactual_probes(
                 base_predicted_by_pos[int(stream_p)] = mat
 
     class _LocalProbeRunner:
-        def _reuse_base(self, safe_origins: Any) -> dict[str, np.ndarray] | None:
-            n_orig = safe_origins.size
-            if (
-                getattr(safe_origins, "_future_override", None) is not None
-                or base_evaluation is None
-                or base_evaluation.stage.name != LOCAL_STAGE
-            ):
-                return None
-            pos = np.searchsorted(base_evaluation.stage.time, safe_origins.time)
-            if (
-                pos.size == n_orig
-                and int(pos.max()) < base_evaluation.stage.size
-                and np.array_equal(base_evaluation.stage.time[pos], safe_origins.time)
-            ):
-                src = (
-                    base_evaluation.raw_predicted
-                    if base_evaluation.raw_predicted is not None
-                    else base_evaluation.predicted
-                )
-                return {
-                    cell.key: np.asarray(src[ci, pos], dtype=np.float64).copy()
-                    for ci, cell in enumerate(base_evaluation.stage.cells)
-                }
-            return None
-
-        def _build_scenario(self, safe_origins: Any) -> ProbeScenario:
-            n_orig = safe_origins.size
-            ask = np.searchsorted(base_stream.time, safe_origins.time)
-            if (
-                ask.size != n_orig
-                or int(ask.max()) >= base_stream.time.size
-                or not np.array_equal(base_stream.time[ask], safe_origins.time)
-            ):
-                raise ValueError(f"{LOCAL_STAGE}: sampled probe origins do not align with stage stream")
-            pert_future: np.ndarray | None = None
-            if base_stream.stage_future is not None and base_stream.future_columns:
-                pert_future = base_stream.stage_future.copy()
-                for ci, fcol in enumerate(base_stream.future_columns):
-                    for h in range(1, max_h + 1):
-                        pert_future[ask, h - 1, ci] = safe_origins.future_known(fcol, h)
-            return ProbeScenario(ask=ask, stage_future=pert_future)
-
         def predict_many(self, origins_list: Sequence[Any], ctx: Any) -> list[dict[str, np.ndarray]]:
             results: list[dict[str, np.ndarray] | None] = [None] * len(origins_list)
             pending: list[tuple[int, ProbeScenario]] = []
@@ -277,11 +294,13 @@ def run_local_counterfactual_probes(
                 if safe_origins.size == 0:
                     results[idx] = {cell.key: np.empty(0, dtype=np.float64) for cell in ctx.task.cells}
                     continue
-                reused = self._reuse_base(safe_origins)
+                reused = reuse_base_predictions(safe_origins, base_evaluation, LOCAL_STAGE)
                 if reused is not None:
                     results[idx] = reused
                     continue
-                pending.append((idx, self._build_scenario(safe_origins)))
+                pending.append(
+                    (idx, build_probe_scenario(safe_origins, base_stream, stage=LOCAL_STAGE, max_h=max_h))
+                )
 
             if pending:
                 runs = run_predictor_scenarios(
@@ -448,6 +467,59 @@ def _effective_window_loss_cap(windows: Sequence[Mapping[str, Any]]) -> float:
     return round(min(WALK_FORWARD_SMALL_WINDOW_LOSS_CAP, max(WALK_FORWARD_WINDOW_LOSS_CAP, scaled)), 4)
 
 
+def _probe_pass_rate(summary: Mapping[str, Any] | None) -> float | None:
+    if not isinstance(summary, Mapping):
+        return None
+    if summary.get("status") in ("skipped_low_budget", "skipped_inactive"):
+        return None
+    evaluated = summary.get("evaluated")
+    if isinstance(evaluated, int) and evaluated <= 0:
+        return None
+    raw = summary.get("pass_rate")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+        return float(raw)
+    return None
+
+
+def apply_probe_non_regression_guard(
+    selection: dict[str, Any],
+    candidate_probes: Mapping[str, Any] | None,
+    start_probes: Mapping[str, Any] | None,
+    *,
+    require_probes: bool = False,
+    drop_cap: float = WALK_FORWARD_PROBE_DROP_CAP,
+) -> tuple[dict[str, Any], str | None]:
+    """Attach probe non-regression diagnostics to ``walk_forward/1`` selection and guard sharp drops."""
+
+    cand_pr = _probe_pass_rate(candidate_probes)
+    start_pr = _probe_pass_rate(start_probes)
+    if cand_pr is None or start_pr is None or start_pr <= 0.0:
+        return selection, None
+    drop = start_pr - cand_pr
+    updated = {
+        **selection,
+        "probe_pass_rate": round(cand_pr, 4),
+        "start_probe_pass_rate": round(start_pr, 4),
+        "probe_delta": round(cand_pr - start_pr, 4),
+    }
+    if require_probes and updated.get("passed") and drop > float(drop_cap) + SCORE_TOLERANCE:
+        updated["passed"] = False
+        updated["reason"] = "probe_regression_above_cap"
+        warn = (
+            f"本地反事实探针较起始模板大幅退步（{start_pr:.1%} -> {cand_pr:.1%}，下降 {drop:.1%} > "
+            f"{drop_cap:.0%} 阈值），已按 require_probes 非退步门控拦截替换；"
+            "请先修复已知未来控制变量符号响应与 1..h 累计路径特征后再提交。"
+        )
+        return updated, warn
+    if drop > WALK_FORWARD_PROBE_WARN_DROP + SCORE_TOLERANCE:
+        warn = (
+            f"⚠ 本地反事实探针较起始模板下降（{start_pr:.1%} -> {cand_pr:.1%}，Δ={cand_pr - start_pr:+.1%}）；"
+            "外循环采纳门控会校验探针不退步，请核查未来控制特征与符号方向。"
+        )
+        return updated, warn
+    return updated, None
+
+
 def walk_forward_selection(
     candidate: Evaluation,
     start: Evaluation,
@@ -457,8 +529,26 @@ def walk_forward_selection(
     pre_available: bool = True,
     pre_invalid: bool = False,
     margin: float | None = None,
+    candidate_probes: Mapping[str, Any] | None = None,
+    start_probes: Mapping[str, Any] | None = None,
+    require_probes: bool = False,
+    probe_drop_cap: float = WALK_FORWARD_PROBE_DROP_CAP,
 ) -> dict[str, Any]:
     """Two-fold causal walk-forward selection across ``calibration_pre`` and ``calibration_uq``."""
+
+    def _finalize(res: dict[str, Any]) -> dict[str, Any]:
+        if candidate_probes is not None and start_probes is not None:
+            guarded, warn = apply_probe_non_regression_guard(
+                res,
+                candidate_probes,
+                start_probes,
+                require_probes=require_probes,
+                drop_cap=probe_drop_cap,
+            )
+            if warn:
+                guarded = {**guarded, "probe_warning": warn}
+            return guarded
+        return res
 
     eff_margin = REPLACE_MARGIN if margin is None else float(margin)
     eff_mean_margin = round(0.75 * eff_margin, 6)
@@ -496,7 +586,9 @@ def walk_forward_selection(
     if min_uq_h < -WALK_FORWARD_HORIZON_CAP - SCORE_TOLERANCE:
         return {**base, "reason": "horizon_loss_above_cap"}
     if not pre_available:
-        return {**base, "passed": True, "reason": "passed_single_fold", "walk_forward_score": candidate.score()}
+        return _finalize(
+            {**base, "passed": True, "reason": "passed_single_fold", "walk_forward_score": candidate.score()}
+        )
     if pre_invalid or candidate_pre is None or start_pre is None:
         return {**base, "reason": "pre_fold_invalid"}
     pre_score = candidate_pre.score()
@@ -539,12 +631,12 @@ def walk_forward_selection(
         return {**enriched, "reason": "horizon_loss_above_cap"}
     if wf_delta + SCORE_TOLERANCE < eff_mean_margin:
         return {**enriched, "reason": "walk_forward_gain_below_margin"}
-    return {
+    return _finalize({
         **enriched,
         "passed": True,
         "reason": "passed",
         **({"pre_noise_tolerated": True} if pre_noise_tolerated else {}),
-    }
+    })
 
 
 def _skip_submission_file(name: str) -> bool:
@@ -2541,6 +2633,7 @@ class EpisodeTools:
                  budget_minutes: float | None = None,
                  deadline_fn: Callable[[], float | None] | None = None,
                  grace_seconds: float = 0.0,
+                 require_probes: bool = False,
                  model_context: Any | None = None) -> None:
         """``start`` is the judged starting program (``starting_program``), if any."""
 
@@ -2560,6 +2653,7 @@ class EpisodeTools:
         self.event = event
         self.start = start
         self.start_cache = start_cache
+        self.require_probes = bool(require_probes)
         self.model_context = _active_model_context(model_context)
         self.selection_policy = selection_policy
         self._reuse_local = (runtime is not None) if reuse_local is None else reuse_local
@@ -2568,12 +2662,15 @@ class EpisodeTools:
         if (self._reuse_local and start and start.get("healthy")
                 and "digest" in start and "report" in start and "evaluation" in start):
             self._local_cache[(start["digest"], LOCAL_STAGE)] = (start["report"], start["evaluation"])
+            if isinstance(start.get("probes"), Mapping):
+                self._local_probe_cache[str(start["digest"])] = copy.deepcopy(dict(start["probes"]))
         self.submissions: list[dict[str, Any]] = []
         self.evaluations = 0
         self.fresh_evaluations = 0  # non-cached evaluate_local calls (so cached re-checks do not trigger follow-ups)
         # digest -> 1-based query index at first healthy evaluation (so later retries do not retroactively raise
         # the Ladder margin for an already-evaluated passing snapshot)
         self._unique_eval_digests: dict[str, int] = {}
+        self._unique_eval_scores: list[tuple[str, float]] = []
         self._best_passing_eval: dict[str, Any] | None = None
         self.notes: list[dict[str, Any]] = []
         self.questions: list[dict[str, Any]] = []
@@ -2740,7 +2837,44 @@ class EpisodeTools:
         selection["unique_evaluations"] = unique_evals
         if reused:
             selection["reused_local"] = True
+        start_digest = self.start.get("digest") if self.start else None
+        if accepted and digest and digest != start_digest:
+            wf_s = selection.get("walk_forward_score")
+            tracked_s = (
+                float(wf_s)
+                if isinstance(wf_s, (int, float)) and math.isfinite(float(wf_s))
+                else float(report["score"])
+            )
+            if math.isfinite(tracked_s):
+                with self._lock:
+                    if not any(d == digest for d, _ in self._unique_eval_scores):
+                        self._unique_eval_scores.append((digest, tracked_s))
         return number, digest, program, summary, accepted, selection, evaluation
+
+    def _start_local_probes(self) -> dict[str, Any] | None:
+        if not self.start or not self.start.get("healthy"):
+            return None
+        if isinstance(self.start.get("probes"), Mapping):
+            return copy.deepcopy(dict(self.start["probes"]))
+        start_dig = str(self.start.get("digest") or "")
+        if not start_dig:
+            return None
+        with self._lock:
+            cached = self._local_probe_cache.get(start_dig)
+        if cached is not None:
+            return copy.deepcopy(cached)
+        start_prog = self.start.get("program")
+        if not start_prog:
+            return None
+        res = self._run_local_probes(
+            Path(start_prog),
+            start_dig,
+            self.start.get("evaluation"),
+            self.start.get("local") or {"status": "ok"},
+        )
+        if res is not None:
+            self.start["probes"] = copy.deepcopy(res)
+        return res
 
     def _run_local_probes(
         self,
@@ -3089,6 +3223,21 @@ class EpisodeTools:
     def evaluate_local(self) -> dict[str, Any]:
         number, digest, program, summary, accepted, selection, evaluation = self._run_local_with_eval("evals")
         local_probes = self._run_local_probes(program, digest, evaluation, summary)
+        probe_guard_warn: str | None = None
+        if (
+            self.selection_policy == WALK_FORWARD_SELECTION
+            and local_probes is not None
+            and (self.require_probes or (self.start is not None and isinstance(self.start.get("probes"), Mapping)))
+        ):
+            if self.require_probes and accepted and selection.get("passed"):
+                start_probes = self._start_local_probes()
+            elif self.start is not None and isinstance(self.start.get("probes"), Mapping):
+                start_probes = copy.deepcopy(dict(self.start["probes"]))
+            else:
+                start_probes = None
+            selection, probe_guard_warn = apply_probe_non_regression_guard(
+                selection, local_probes, start_probes, require_probes=self.require_probes
+            )
         with self._lock:
             self._open()
             self.evaluations += 1
@@ -3108,6 +3257,8 @@ class EpisodeTools:
                     self._best_passing_eval = cand
             unique_evals = len(self._unique_eval_digests)
         audit_warnings, hook_error = self._audit_submission(program, digest, summary, selection)
+        if probe_guard_warn:
+            audit_warnings = [*audit_warnings, probe_guard_warn][:HOOK_MAX_WARNINGS]
         if isinstance(local_probes, Mapping) and local_probes.get("failed_probes"):
             pr = local_probes.get("pass_rate")
             pr_txt = f"{float(pr):.1%}" if isinstance(pr, (int, float)) else "?"
@@ -3146,12 +3297,39 @@ class EpisodeTools:
         number, digest, program, summary, accepted, selection = self._run_local("submissions")
         with self._lock:
             cached_probes = copy.deepcopy(self._local_probe_cache.get(digest))
+            cached_eval_entry = self._local_cache.get((digest, LOCAL_STAGE))
+            evaluation = cached_eval_entry[1] if cached_eval_entry is not None else None
+        if (
+            cached_probes is None
+            and self.require_probes
+            and self.selection_policy == WALK_FORWARD_SELECTION
+            and accepted
+            and selection.get("passed")
+        ):
+            cached_probes = self._run_local_probes(program, digest, evaluation, summary)
+        probe_guard_warn: str | None = None
+        if (
+            self.selection_policy == WALK_FORWARD_SELECTION
+            and cached_probes is not None
+            and (self.require_probes or (self.start is not None and isinstance(self.start.get("probes"), Mapping)))
+        ):
+            if self.require_probes and accepted and selection.get("passed"):
+                start_probes = self._start_local_probes()
+            elif self.start is not None and isinstance(self.start.get("probes"), Mapping):
+                start_probes = copy.deepcopy(dict(self.start["probes"]))
+            else:
+                start_probes = None
+            selection, probe_guard_warn = apply_probe_non_regression_guard(
+                selection, cached_probes, start_probes, require_probes=self.require_probes
+            )
         record = {"n": number, "digest": digest, "program": str(program), "accepted": accepted,
                   "note": str(note)[:4000], "at": time.time(), "local": summary, "local_selection": selection,
                   **({"probes": cached_probes} if cached_probes is not None else {})}
         self._record(self.submissions, record)
         replaces = self.replaces_start(record)
         audit_warnings, hook_error = self._audit_submission(program, digest, summary, selection)
+        if probe_guard_warn:
+            audit_warnings = [*audit_warnings, probe_guard_warn][:HOOK_MAX_WARNINGS]
         rescue = self._pacing_notice()
         wrap_up = self._wrap_up_notice()
         self.event("episode_submitted", {**{key: record[key] for key in ("n", "digest", "accepted", "note", "local",
@@ -3194,6 +3372,13 @@ class EpisodeTools:
             ):
                 detail = (f"：双折平均增益 {selection['walk_forward_delta']:+.4f}，"
                           f"至少需要 {eff_mean_margin:g}")
+            elif reason == "probe_regression_above_cap":
+                c_pr = selection.get("probe_pass_rate")
+                s_pr = selection.get("start_probe_pass_rate")
+                if isinstance(c_pr, (int, float)) and isinstance(s_pr, (int, float)):
+                    detail = f"：本地反事实探针较起始模板大幅退步（{s_pr:.1%} -> {c_pr:.1%}）"
+                else:
+                    detail = "：本地反事实探针较起始模板大幅退步"
             verdict = f"已接受，未达到本地替换条件{detail}。现在评分用{self.scored_text()}。{caution}"
         return {"n": number, "digest": digest[:12], "minutes_left": self._minutes_left(), "accepted": accepted,
                 "replaces_start": replaces, "verdict": verdict, "local_selection": selection, **summary,
@@ -3243,12 +3428,14 @@ __all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "HEADROOM_MARGIN_S
            "LADDER_MAX_PENALTY", "LADDER_STEP_PENALTY", "LOCAL_SELECTION_POLICIES", "MIN_REPLACE_MARGIN",
            "REPLACE_MARGIN", "ROLLING_SELECTION", "SINGLE_WINDOW_SELECTION", "SMALL_WINDOW_ORIGINS_REF",
            "WALK_FORWARD_HORIZON_CAP", "WALK_FORWARD_MEAN_MARGIN", "WALK_FORWARD_PRE_FLOOR",
-           "WALK_FORWARD_PRE_NOISE_FLOOR", "WALK_FORWARD_SELECTION", "WALK_FORWARD_SMALL_WINDOW_LOSS_CAP",
-           "WALK_FORWARD_WINDOW_LOSS_CAP", "EpisodeTools", "StartCache", "builtin_submission_audit",
+           "WALK_FORWARD_PRE_NOISE_FLOOR", "WALK_FORWARD_PROBE_DROP_CAP", "WALK_FORWARD_PROBE_WARN_DROP",
+           "WALK_FORWARD_SELECTION", "WALK_FORWARD_SMALL_WINDOW_LOSS_CAP",
+           "WALK_FORWARD_WINDOW_LOSS_CAP", "EpisodeTools", "StartCache", "apply_probe_non_regression_guard",
+           "build_probe_scenario", "builtin_submission_audit",
            "detect_tsfm_latency_kill_switch", "effective_replace_margin", "find_tsfm_latency_kill_switch_fn",
            "find_tsfm_latency_kill_switch_in_files",
            "instruction_warnings",
-           "is_scalar_only_template_diff", "rolling_selection",
+           "is_scalar_only_template_diff", "reuse_base_predictions", "rolling_selection",
            "run_audit_hook", "run_local_counterfactual_probes", "selection_rule_text", "snapshot",
            "starting_program", "submission_digest_of", "summarize_local_probes",
            "template_structure_warnings", "walk_forward_selection"]

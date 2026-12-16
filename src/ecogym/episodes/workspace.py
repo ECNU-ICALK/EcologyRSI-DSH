@@ -670,6 +670,10 @@ def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: 
             "`forecast(history, future)` / `forecast_step(ts, row, future)` 传入当前起点的 "
             "`pandas.DataFrame`，形状为 `(max_h, C_fut)`，"
             "行 `iloc[h-1]` 对应 `t+h`，列为 `spec['known_future_columns']`）；"
+            "对于单步脉冲/事件型未来控制（仅在某一步触发但影响延续至后续多步，对应 `step_1` 反事实探针），"
+            "除读取 `iloc[h-1]` 终点值外，请务必构造跨区间 `1..h` 的累计和/均值/近度路径特征"
+            "（如 `future[col].iloc[:h].sum()` 或 `mean()`），"
+            "确保单步干预在全部 `h >= 1` 时距上均具一致的物理方向响应；"
             "其余输入列只用到起点为止。"
         )
     elif "action" in task.exogenous_roles:

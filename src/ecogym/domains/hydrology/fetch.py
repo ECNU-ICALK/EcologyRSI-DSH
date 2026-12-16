@@ -29,11 +29,11 @@ from datetime import date
 from pathlib import Path, PurePosixPath
 
 from ...data.catalog import data_root
+from .._loader_utils import download_file
 from .loader import SEC_PER_DAY_TO_MCM
 
 RESOPSUS_ZENODO_RECORD = "5893641"
 RESOPSUS_DOI = "10.5281/zenodo.5893641"
-CARAVAN_ZENODO_RECORD = "6578598"
 CARAVAN_DOI = "10.5281/zenodo.6578598"
 
 _NA_TOKENS = frozenset({"", "na", "nan", "null", "none"})
@@ -195,17 +195,7 @@ def _zenodo_file_url(record_id: str, preferred_suffix: str = ".zip") -> tuple[st
 
 
 def _download_file(url: str, dest: Path) -> Path:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "ecogym-hydrology-fetch/1"})
-    with urllib.request.urlopen(req, timeout=300) as resp, tmp.open("wb") as out:
-        while True:
-            chunk = resp.read(1 << 20)
-            if not chunk:
-                break
-            out.write(chunk)
-    tmp.replace(dest)
-    return dest
+    return download_file(url, dest, user_agent="ecogym-hydrology-fetch/1")
 
 
 def _resolve_dam_ids(zf: zipfile.ZipFile, targets: tuple[ReservoirTarget, ...]) -> dict[str, str]:

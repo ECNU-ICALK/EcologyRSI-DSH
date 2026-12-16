@@ -1324,23 +1324,20 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const seen = new Set();
       const allEntries = [];
       let prunedCount = 0;
-      for (const round of rounds) {
-        for (const stage of round.relay_stages || []) {
-          for (const item of stage.episodes || []) {
-            if (item.reused) continue;
-            if (item.status === "pruned") { prunedCount += 1; continue; }
-            if (item.episode && seen.has(item.episode)) continue;
-            if (item.episode) seen.add(item.episode);
-            allEntries.push(item);
-          }
-        }
-        for (const item of round.episodes || []) {
+      const collectEntries = (items) => {
+        for (const item of items || []) {
           if (item.reused) continue;
           if (item.status === "pruned") { prunedCount += 1; continue; }
           if (item.episode && seen.has(item.episode)) continue;
           if (item.episode) seen.add(item.episode);
           allEntries.push(item);
         }
+      };
+      for (const round of rounds) {
+        for (const stage of round.relay_stages || []) {
+          collectEntries(stage.episodes);
+        }
+        collectEntries(round.episodes);
       }
       const agentEpisodes = allEntries.filter((item) => !item.fast_track);
       const fastCount = allEntries.filter((item) => item.fast_track).length;
@@ -2403,27 +2400,27 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         : round.evolver;
       const recorded = Boolean(evolver?.trajectory?.dir);
       const { data: session, error } = useResource(recorded ? Api.evolverSession(view.run_id, round.generation, false, null, activeBranch) : null);
+      const renderRoundModelArtifacts = () => h(Fragment, null,
+        (round.model_artifacts || []).length ? h(Fragment, null,
+          h("div", { className: "eg-label" }, "本代独立训练模型制品（点击查看详情、谱系与下游采纳状态）"),
+          h(ModelArtifactBadges, {
+            artifacts: round.model_artifacts,
+            usageMap: artifactUsageMap(view),
+            onInspect: onInspectArtifact,
+          })) : null,
+        (round.model_train_failures || []).length ? h(Fragment, null,
+          h("div", { className: "eg-label" }, "本代失败/超时训练记录（避坑记忆，已退还配额）"),
+          h(ModelTrainFailures, {
+            failures: round.model_train_failures,
+            artifacts: view?.model_artifacts || round.model_artifacts,
+            onInspectArtifact,
+          })) : null);
       if (!evolver) {
         const hasRoundArts = Boolean((round.model_artifacts || []).length);
         const hasRoundFails = Boolean((round.model_train_failures || []).length);
         const waitingHint = hint(view.active && !round.finished ? "评审智能体正在阅读证据、编写候选…" : "这一代没有评审记录。");
         if (!hasRoundArts && !hasRoundFails) return waitingHint;
-        return h(Fragment, null,
-          waitingHint,
-          hasRoundArts ? h(Fragment, null,
-            h("div", { className: "eg-label" }, "本代独立训练模型制品（点击查看详情、谱系与下游采纳状态）"),
-            h(ModelArtifactBadges, {
-              artifacts: round.model_artifacts,
-              usageMap: artifactUsageMap(view),
-              onInspect: onInspectArtifact,
-            })) : null,
-          hasRoundFails ? h(Fragment, null,
-            h("div", { className: "eg-label" }, "本代失败/超时训练记录（避坑记忆，已退还配额）"),
-            h(ModelTrainFailures, {
-              failures: round.model_train_failures,
-              artifacts: view?.model_artifacts || round.model_artifacts,
-              onInspectArtifact,
-            })) : null);
+        return h(Fragment, null, waitingHint, renderRoundModelArtifacts());
       }
       const page = () => go({ page: "evolver", id: activeBranch ? `${view.run_id}|${round.generation}||${activeBranch}` : `${view.run_id}|${round.generation}`, back });
       const trouble = sessionTrouble(evolver);
@@ -2469,20 +2466,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             : recorded && !error ? hint("正在读取评审会话…") : null,
         final ? h(Fragment, null, h("div", { className: "eg-label" }, "评审的判断（会话最后的回复）"),
           h(Clamp, { height: 280 }, h(Markdown, { text: final }))) : null,
-        (round.model_artifacts || []).length ? h(Fragment, null,
-          h("div", { className: "eg-label" }, "本代独立训练模型制品（点击查看详情、谱系与下游采纳状态）"),
-          h(ModelArtifactBadges, {
-            artifacts: round.model_artifacts,
-            usageMap: artifactUsageMap(view),
-            onInspect: onInspectArtifact,
-          })) : null,
-        (round.model_train_failures || []).length ? h(Fragment, null,
-          h("div", { className: "eg-label" }, "本代失败/超时训练记录（避坑记忆，已退还配额）"),
-          h(ModelTrainFailures, {
-            failures: round.model_train_failures,
-            artifacts: view?.model_artifacts || round.model_artifacts,
-            onInspectArtifact,
-          })) : null,
+        renderRoundModelArtifacts(),
         (round.notes || []).length ? h(Fragment, null, h("div", { className: "eg-label" }, "评审记下的笔记（以后各代的证据里会出现）"),
           round.notes.map((note, i) => h("div", { key: i, className: "eg-note" }, h("span", { className: "eg-chip" }, NOTE_KIND[note.kind] || note.kind), " ", note.text))) : null);
     }
@@ -6002,25 +5986,25 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         cmds.length ? h("div", { className: "eg-suite-fetch-cmds" },
           cmds.map((cmd) => h("div", { key: cmd }, h("code", null, cmd)))) : null);
     }
+    function formatSuiteDomains(suite) {
+      const domainNames = Array.isArray(suite?.domains) && suite.domains.length
+        ? suite.domains.map(domainLabel).join("、")
+        : "";
+      if (!domainNames) return "";
+      const lodoNames = Array.isArray(suite?.lodo_domains) && suite.lodo_domains.length
+        ? suite.lodo_domains.map(domainLabel).join("、")
+        : "";
+      return lodoNames ? `${domainNames}（留出含 LODO 零样本未见域：${lodoNames}）` : domainNames;
+    }
     function SuiteSummaryBox({ suite, catalog, style }) {
       if (!suite) return null;
       const trainN = (suite.train || []).length;
       const holdN = suite.holdout_tasks ?? 0;
-      const domainNames = Array.isArray(suite.domains) && suite.domains.length
-        ? suite.domains.map(domainLabel).join("、")
-        : "";
-      const lodoNames = Array.isArray(suite.lodo_domains) && suite.lodo_domains.length
-        ? suite.lodo_domains.map(domainLabel).join("、")
-        : "";
+      const domainSummary = formatSuiteDomains(suite);
       const stepHorizonText = formatStepsHorizons(suite, catalog);
       const targetText = summarizeTargets(suite, catalog);
       const facts = [];
-      if (domainNames) {
-        facts.push([
-          "覆盖领域",
-          lodoNames ? `${domainNames}（留出含 LODO 零样本未见域：${lodoNames}）` : domainNames,
-        ]);
-      }
+      if (domainSummary) facts.push(["覆盖领域", domainSummary]);
       facts.push(["任务规模", `训练 ${trainN} 个 / 留出 ${holdN} 个（留出只在最后验证时运行）`]);
       if (stepHorizonText) facts.push(["步长与时距", stepHorizonText]);
       if (targetText) facts.push(["预测目标", targetText]);
@@ -7182,21 +7166,11 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
 
     function SuiteCard({ suite, catalog }) {
-      const domainNames = Array.isArray(suite.domains) && suite.domains.length
-        ? suite.domains.map(domainLabel).join("、")
-        : "";
-      const lodoNames = Array.isArray(suite.lodo_domains) && suite.lodo_domains.length
-        ? suite.lodo_domains.map(domainLabel).join("、")
-        : "";
+      const domainSummary = formatSuiteDomains(suite);
       const stepHorizon = formatStepsHorizons(suite, catalog);
       const targets = summarizeTargets(suite, catalog);
       const pairs = [];
-      if (domainNames) {
-        pairs.push([
-          "覆盖领域",
-          lodoNames ? `${domainNames}（留出含 LODO 零样本未见域：${lodoNames}）` : domainNames,
-        ]);
-      }
+      if (domainSummary) pairs.push(["覆盖领域", domainSummary]);
       if (stepHorizon) pairs.push(["步长与时距", stepHorizon]);
       if (targets) pairs.push(["预测目标", targets]);
       pairs.push(["任务规模", `训练 ${suite.train.length} 个 / 留出 ${suite.holdout_tasks} 个`]);

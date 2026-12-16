@@ -4876,6 +4876,7 @@ class Evolution:
                 task=task.id, harness=harness.digest, minutes=self.config.minutes, tokens=self.config.tokens,
                 model=self.config.model, reasoning_effort=active_effort, label=label, limits=self.config.limits,
                 timeouts=self.config.timeouts, expert_until=snapshot.until, local_selection=self.config.local_selection,
+                require_probes=bool(getattr(getattr(self.suite, "gates", None), "require_probes", False)),
                 model_tools_enabled=self._model_tools_enabled(),
                 model_acquire_enabled=bool(getattr(self.config, "model_acquire_enabled", True)),
                 model_pretrained_enabled=bool(getattr(self.config, "model_pretrained_enabled", False)),

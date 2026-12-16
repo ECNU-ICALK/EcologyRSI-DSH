@@ -20,19 +20,19 @@ from __future__ import annotations
 
 import bisect
 import csv
-import hashlib
 import math
-from collections import defaultdict
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
-from statistics import fmean
 
 import numpy as np
 
 from ...data.frame import Frame
 from ...data.loaders import _normalize, _number, _step_of, register_loader
 from ...data.spec import DatasetSpec, TableSpec
+from .._loader_utils import read_normalized_csv_table
+from .._loader_utils import sorted_quantile as _sorted_quantile
+from .._nwp_utils import make_horizon_gatherer, synoptic_error_matrix
 
 _EPOCH = datetime(1899, 12, 30)
 _ISO_PREFIX = 10  # len("YYYY-MM-DD")
@@ -75,32 +75,6 @@ def _parse_day_step(text: str | None) -> int | None:
     return None
 
 
-def _hash_seed(*parts: object) -> int:
-    token = "|".join(str(part) for part in parts)
-    digest = hashlib.sha256(token.encode("utf-8")).digest()
-    return int.from_bytes(digest[:8], "little", signed=False)
-
-
-def _daily_cycle_run_ar1(
-    dataset_id: str,
-    episode_id: str,
-    channel: str,
-    cycle_day: int,
-    length: int,
-    rho_time: float,
-) -> np.ndarray:
-    """Deterministic unit-variance temporal AR(1) run for daily NWP cycle ``cycle_day``."""
-
-    rng = np.random.default_rng(_hash_seed("ecogym.hydro.nwp/1", dataset_id, episode_id, channel, int(cycle_day)))
-    eta = rng.standard_normal(length)
-    innov_scale = math.sqrt(max(0.0, 1.0 - rho_time * rho_time))
-    out = np.empty(length, dtype=np.float64)
-    out[0] = eta[0]
-    for idx in range(1, length):
-        out[idx] = rho_time * out[idx - 1] + innov_scale * eta[idx]
-    return out
-
-
 def _daily_synoptic_error_matrix(
     dataset_id: str,
     episode_id: str,
@@ -113,39 +87,15 @@ def _daily_synoptic_error_matrix(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(error_z, leads)`` both shaped ``(N, max_horizon)`` with cross-day synoptic coherence."""
 
-    n = days.shape[0]
-    if n == 0:
-        empty = np.zeros((0, max_horizon), dtype=np.float64)
-        return empty, empty
-
-    horizons = np.arange(1, max_horizon + 1, dtype=np.int64)
-    run_length = max_horizon + _CYCLE_MEMORY
-
-    weights = rho_cycle ** np.arange(_CYCLE_MEMORY + 1, dtype=np.float64)
-    weights = weights / math.sqrt(float(np.sum(weights * weights)))
-
-    needed_cycles: set[int] = set()
-    for d in days:
-        d_int = int(d)
-        for m in range(_CYCLE_MEMORY + 1):
-            needed_cycles.add(d_int - m)
-
-    runs = {
-        c: _daily_cycle_run_ar1(dataset_id, episode_id, channel, c, run_length, rho_time=rho_time)
-        for c in sorted(needed_cycles)
-    }
-
-    err = np.empty((n, max_horizon), dtype=np.float64)
-    for idx, d in enumerate(days):
-        d_int = int(d)
-        acc = np.zeros(max_horizon, dtype=np.float64)
-        for m in range(_CYCLE_MEMORY + 1):
-            src = runs[d_int - m]
-            acc += float(weights[m]) * src[horizons + m - 1]
-        err[idx] = acc
-
-    leads = np.broadcast_to(horizons.astype(np.float64)[None, :], (n, max_horizon)).copy()
-    return err, leads
+    return synoptic_error_matrix(
+        ("ecogym.hydro.nwp/1", dataset_id, episode_id, channel),
+        days,
+        max_horizon,
+        cycle_steps=1,
+        cycle_memory=_CYCLE_MEMORY,
+        rho_cycle=rho_cycle,
+        rho_time=rho_time,
+    )
 
 
 def _lead_sigma(leads: np.ndarray, sigma_1: float, sigma_7: float, gamma: float = 0.80) -> np.ndarray:
@@ -174,30 +124,7 @@ def generate_daily_nwp_vintages(
     if n == 0:
         return {nwp: np.zeros((0, max_horizon), dtype=np.float64) for _, nwp in NWP_HYDRO_MAP}
 
-    horizons = np.arange(1, max_horizon + 1, dtype=np.int64)
-    target_steps = steps[:, None] + horizons[None, :]  # (N, H)
-
-    t0 = int(steps[0])
-    span = int(steps[-1] - t0) + 1
-    lookup = np.full(span, -1, dtype=np.int64)
-    lookup[steps - t0] = np.arange(n, dtype=np.int64)
-
-    rel = target_steps - t0
-    in_span = (rel >= 0) & (rel < span)
-    safe_rel = np.where(in_span, rel, 0)
-    target_idx = np.where(in_span, lookup[safe_rel], -1)
-    valid_target = target_idx >= 0
-    safe_idx = np.where(valid_target, target_idx, 0)
-
-    def gather(col: str) -> np.ndarray | None:
-        arr = weather.get(col)
-        if arr is None:
-            return None
-        values = np.asarray(arr, dtype=np.float64)
-        out = np.full((n, max_horizon), np.nan, dtype=np.float64)
-        out[valid_target] = values[safe_idx[valid_target]]
-        return out
-
+    _target_steps, gather = make_horizon_gatherer(steps, max_horizon, weather)
     vintages: dict[str, np.ndarray] = {}
 
     # 1. Air temperature (degC): lead-1 ~0.9 C -> lead-7 ~2.8 C
@@ -245,40 +172,7 @@ def generate_daily_nwp_vintages(
 def _read_daily_csv(path: Path, table: TableSpec, spec: DatasetSpec) -> dict[int, dict[str, float]]:
     """Read one daily hydrology/forcing CSV table keyed by integer day step."""
 
-    if not path.is_file():
-        return {}
-    with path.open(encoding="utf-8-sig", errors="replace", newline="") as stream:
-        reader = csv.DictReader(stream)
-        if not reader.fieldnames:
-            return {}
-        normalized = {_normalize(name): name for name in reader.fieldnames if name}
-        time_aliases = [_normalize(alias) for alias in table.time_columns]
-        time_cols = [normalized[alias] for alias in time_aliases if alias in normalized]
-        if not time_cols:
-            raise ValueError(f"no time column {table.time_columns} in {path}")
-        sources: dict[str, tuple[str, ...]] = {}
-        for col_name in table.columns:
-            col_spec = spec.column(col_name)
-            matches: set[str] = set()
-            for alias in (col_name, *col_spec.aliases):
-                key = _normalize(alias)
-                if key in normalized:
-                    matches.add(normalized[key])
-            sources[col_name] = tuple(sorted(matches))
-        rows = list(reader)
-
-    acc: dict[int, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
-    col_specs = [(name, spec.column(name), sources[name]) for name in table.columns if sources[name]]
-    for row in rows:
-        stamp = next((row.get(tc) for tc in time_cols if row.get(tc)), None)
-        step = _parse_day_step(stamp)
-        if step is None:
-            continue
-        for name, col_spec, matched in col_specs:
-            vals = [v for v in (_number(row.get(src)) for src in matched) if v is not None and col_spec.admits(v)]
-            if vals:
-                acc[step][name].append(fmean(vals))
-    return {step: {name: fmean(vals) for name, vals in by_col.items() if vals} for step, by_col in acc.items()}
+    return read_normalized_csv_table(path, table, spec, _parse_day_step)
 
 
 def _read_real_nwp_vintages(
@@ -356,17 +250,6 @@ def _calendar_harmonics(days: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         doy_sin[idx] = math.sin(angle)
         doy_cos[idx] = math.cos(angle)
     return doy_sin, doy_cos
-
-
-def _sorted_quantile(sorted_vals: list[float], q: float) -> float:
-    """Linear-interpolated quantile on a pre-sorted list (matches ``np.quantile(..., method='linear')``)."""
-
-    m = len(sorted_vals)
-    pos = q * (m - 1)
-    lo = int(pos)
-    hi = min(lo + 1, m - 1)
-    frac = pos - lo
-    return sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
 
 
 def _compute_high_release_flag(

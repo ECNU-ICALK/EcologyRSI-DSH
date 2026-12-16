@@ -32,25 +32,14 @@ loaders:
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
-
-import numpy as np
 
 from ...data.frame import Frame
 from ...data.loaders import register_loader
 from ...data.spec import DatasetSpec
 from .loader import (
-    ACTIVE_DAYS,
     BALANCED_COMMUNITIES_B2,
-    BASE_DAY,
-    LIGHT_COLOR_FLAGS,
-    ND_FILTER_LEVEL,
-    SLOT_DAYS,
-    SPECIES_BY_ID,
-    _read_communities,
-    _read_environments,
-    _read_observations,
+    _assemble_microcosm_frame,
     microcosm_source_files,
 )
 
@@ -189,93 +178,16 @@ def load_microcosm_control_panel(spec: DatasetSpec, root: Path) -> Frame:
     """Build a v2 Control World Model ``Frame`` with atomic daily controls and equal-length episodes."""
 
     config = _control_block_config(spec)
-    env_path = root / "initial_environment.csv"
-    comm_path = root / "initial_community.csv"
-    data_path = root / spec.episodes
-    for required in (env_path, comm_path, data_path):
-        if not required.is_file():
-            raise FileNotFoundError(f"{spec.id}: missing required source file {required}")
-
-    block = int(config["block"])
-    active_species: tuple[int, ...] = config["species"]
-    exclude: frozenset[int] = config["exclude_communities"]
-    failed_missing = bool(config["failed_snapshot_is_missing"])
-
-    environments = _read_environments(env_path)
-    communities = _read_communities(comm_path)
-    observations = _read_observations(data_path, active_species, exclude)
-    column_names = tuple(column.name for column in spec.columns)
-    specs = {column.name: column for column in spec.columns}
-
-    episodes: list[tuple[str, np.ndarray, dict[str, np.ndarray]]] = []
-    for episode_name, trajectories in config["episodes"]:
-        times: list[int] = []
-        buffers: dict[str, list[float]] = {name: [] for name in column_names}
-
-        for slot_index, (env_id, community) in enumerate(trajectories):
-            env_row = environments[(block, env_id)]
-            vols = communities[community]
-            inoculated = [sp_id for sp_id in active_species if vols[sp_id] > 0.0]
-
-            temp_c = float(env_row["temperature_C"])
-            nd_key = env_row["light_filter"].strip().lower()
-            if nd_key not in ND_FILTER_LEVEL:
-                raise ValueError(f"{spec.id}: unknown light_filter {env_row['light_filter']!r}")
-            nd_level = ND_FILTER_LEVEL[nd_key]
-            color_key = env_row["light_color"].strip()
-            if color_key not in LIGHT_COLOR_FLAGS:
-                raise ValueError(f"{spec.id}: unknown light_color {env_row['light_color']!r}")
-            l_white, l_red, l_blue, l_rb = LIGHT_COLOR_FLAGS[color_key]
-            n_pct = float(env_row["nitrogen_wc_percent"])
-            p_pct = float(env_row["phosphorus_wc_percent"])
-            richness = float(len(inoculated))
-
-            for day in range(1, ACTIVE_DAYS + 1):
-                times.append(BASE_DAY + slot_index * SLOT_DAYS + (day - 1))
-                snapshot = observations.get((env_id, community, day), {})
-                failed_capture = failed_missing and bool(inoculated) and all(
-                    snapshot.get(sp_id, (0.0, 0))[1] == 0 for sp_id in inoculated
-                )
-
-                is_dilution = 1.0 if day == 7 else 0.0
-                total_density = 0.0
-                row_values: dict[str, float] = {
-                    "culture_day": float(day),
-                    "dilution_event": is_dilution,
-                    "dilution_shock_flag": is_dilution,
-                    "temperature_c": temp_c,
-                    "nd_filter_level": nd_level,
-                    "light_white": l_white,
-                    "light_red": l_red,
-                    "light_blue": l_blue,
-                    "light_red_blue": l_rb,
-                    "nitrogen_wc_pct": n_pct,
-                    "phosphorus_wc_pct": p_pct,
-                    "richness": richness,
-                }
-                for sp_id in active_species:
-                    code = SPECIES_BY_ID[sp_id]
-                    row_values[f"inoc_{code}_frac"] = vols[sp_id] / 2000.0
-                    if failed_capture:
-                        row_values[f"log_{code}"] = math.nan
-                    elif sp_id not in inoculated:
-                        row_values[f"log_{code}"] = 0.0
-                    else:
-                        density = max(0.0, snapshot.get(sp_id, (0.0, 0))[0])
-                        total_density += density
-                        row_values[f"log_{code}"] = math.log10(1.0 + density)
-                row_values["log_total_density"] = math.nan if failed_capture else math.log10(1.0 + total_density)
-
-                for name in column_names:
-                    value = row_values[name]
-                    if math.isfinite(value) and not specs[name].admits(value):
-                        value = math.nan
-                    buffers[name].append(value)
-
-        arrays = {name: np.asarray(values, dtype=np.float64) for name, values in buffers.items()}
-        episodes.append((episode_name, np.asarray(times, dtype=np.int64), arrays))
-
-    return Frame.build(spec.id, spec.step, episodes, specs)
+    return _assemble_microcosm_frame(
+        spec,
+        root,
+        config,
+        config["episodes"],
+        lambda day: {
+            "dilution_event": 1.0 if day == 7 else 0.0,
+            "dilution_shock_flag": 1.0 if day == 7 else 0.0,
+        },
+    )
 
 
 register_loader("microcosm_control_panel", load_microcosm_control_panel, files=microcosm_source_files)

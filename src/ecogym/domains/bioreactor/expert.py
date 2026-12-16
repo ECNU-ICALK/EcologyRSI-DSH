@@ -42,129 +42,38 @@ from ...evaluation.probes import (
 )
 from ...protocol.baselines import baseline_values
 from ...protocol.origins import eligible
-from ...protocol.views import LeakageError, Origins
+from ...protocol.views import Origins
 from ...solvers.base import Param, SolverContext, SolverError, SolverSpec, register_solver
 from ...solvers.ridge import Standardizer
 from ...task.spec import Cell, TaskSpec
+from .._control_utils import (
+    clamp_delta as _clamp_delta,
+)
+from .._control_utils import (
+    coverage_and_std as _coverage_and_std,
+)
+from .._control_utils import (
+    describe_residual_cell,
+    predict_residual_cell,
+    projected_ridge,
+)
+from .._control_utils import (
+    mean_future as _mean_future,
+)
+from .._control_utils import (
+    safe_future as _safe_future,
+)
+from .._control_utils import (
+    safe_past as _safe_past,
+)
+from .._control_utils import (
+    validate_col_list as _validate_col_list,
+)
+from .._control_utils import (
+    validate_str as _validate_str,
+)
 
 FeatureBuilder = Callable[[Origins, SolverContext], np.ndarray]
-
-
-def _projected_ridge(
-    standardized: np.ndarray,
-    response: np.ndarray,
-    alpha: float,
-    lower: np.ndarray,
-    upper: np.ndarray,
-    *,
-    max_iter: int = 250,
-    tol: float = 1e-10,
-) -> tuple[float, np.ndarray]:
-    """Solve min ||r - b0 - Z b||^2 + alpha ||b||^2 s.t. lower <= b <= upper via coordinate descent."""
-
-    rows, width = standardized.shape
-    if rows == 0:
-        raise ArithmeticError("projected ridge fit has no rows")
-    b0 = float(np.mean(response))
-    if width == 0:
-        return b0, np.zeros(0, dtype=np.float64)
-
-    centered_r = response - b0
-    gram = standardized.T @ standardized
-    diag_idx = np.arange(width)
-    gram[diag_idx, diag_idx] += alpha
-    rhs = standardized.T @ centered_r
-
-    try:
-        unconstrained = np.linalg.solve(gram, rhs)
-    except np.linalg.LinAlgError:
-        unconstrained = np.zeros(width, dtype=np.float64)
-    beta = np.clip(unconstrained, lower, upper)
-
-    if np.all(np.isinf(lower) & (lower < 0)) and np.all(np.isinf(upper) & (upper > 0)):
-        if not np.all(np.isfinite(beta)):
-            raise ArithmeticError("ridge solution is not finite")
-        return b0, beta
-
-    diag = np.diag(gram)
-    for _ in range(max_iter):
-        max_change = 0.0
-        for j in range(width):
-            denom = float(diag[j])
-            if denom <= 0.0:
-                continue
-            old = float(beta[j])
-            residual_j = float(rhs[j] - float(np.dot(gram[j], beta)) + denom * old)
-            new = residual_j / denom
-            if new < lower[j]:
-                new = float(lower[j])
-            elif new > upper[j]:
-                new = float(upper[j])
-            beta[j] = new
-            diff = abs(new - old)
-            if diff > max_change:
-                max_change = diff
-        if max_change <= tol:
-            break
-
-    if not np.all(np.isfinite(beta)):
-        raise ArithmeticError("projected ridge solution is not finite")
-    return b0, beta
-
-
-def _safe_past(origins: Origins, ctx: SolverContext, column: str, k: int) -> np.ndarray:
-    if column in ctx.task.target_names:
-        return origins.past(column, k)
-    if column not in origins.columns:
-        return np.full(origins.size, np.nan, dtype=np.float64)
-    try:
-        return ctx.exogenous(origins, column, k)
-    except (KeyError, SolverError, LeakageError):
-        return np.full(origins.size, np.nan, dtype=np.float64)
-
-
-def _safe_future(origins: Origins, column: str, h: int) -> np.ndarray:
-    try:
-        return origins.future_known(column, h)
-    except (KeyError, LeakageError):
-        return np.full(origins.size, np.nan, dtype=np.float64)
-
-
-def _coverage_and_std(values: np.ndarray) -> tuple[float, float]:
-    if values.size == 0:
-        return 0.0, 0.0
-    fin = values[np.isfinite(values)]
-    cov = float(fin.size) / float(values.size)
-    if fin.size < 2:
-        return cov, 0.0
-    return cov, float(np.std(fin))
-
-
-def _clamp_delta(delta: np.ndarray, clamp: float | None) -> np.ndarray:
-    if clamp is not None:
-        delta = np.clip(delta, -clamp, clamp)
-    return np.where(np.isfinite(delta), delta, 0.0)
-
-
-def _mean_future(origins: Origins, column: str, horizon: int) -> np.ndarray:
-    acc = np.zeros(origins.size, dtype=np.float64)
-    for k in range(1, horizon + 1):
-        acc = acc + _safe_future(origins, column, k)
-    return acc / float(horizon)
-
-
-def _validate_str(value: Any, _task: TaskSpec, *, field: str) -> str:
-    if value is None:
-        return ""
-    if not isinstance(value, str):
-        raise SolverError(f"{field} must be a string")
-    return value.strip()
-
-
-def _validate_col_list(value: Any, _task: TaskSpec, *, field: str) -> list[str]:
-    if not isinstance(value, (list, tuple)) or any(not isinstance(item, str) or not item for item in value):
-        raise SolverError(f"{field} must be a list of non-empty column names")
-    return list(dict.fromkeys(value))
 
 
 def _validate_airflow_signs(value: Any, task: TaskSpec) -> dict[str, dict[str, float | int]]:
@@ -218,38 +127,31 @@ class _BioreactorCellModel:
         return np.column_stack(cols)
 
     def predict(self, origins: Origins, ctx: SolverContext, cell: Cell) -> np.ndarray:
-        anchor = baseline_values(origins, ctx.task, ctx.baselines)[cell.key]
-        out = anchor.copy()
-        if (
-            self.status == "fitted"
-            and self.standardizer is not None
-            and self.coefficients is not None
-            and self.scale != 0.0
-        ):
-            design = self._design(origins, ctx)
-            ok = np.all(np.isfinite(design), axis=1) & np.isfinite(anchor)
-            if ok.any():
-                z = self.standardizer.transform(design[ok])
-                out[ok] = anchor[ok] + self.scale * (self.intercept + z @ self.coefficients)
-        if self.non_negative_clip:
-            lo = 0.0 if self.lo is None else max(0.0, float(self.lo))
-            hi = np.inf if self.hi is None else float(self.hi)
-            out = np.where(np.isfinite(out), np.clip(out, lo, hi), out)
-        return out
+        return predict_residual_cell(
+            origins,
+            ctx,
+            cell,
+            status=self.status,
+            scale=self.scale,
+            design_fn=lambda: self._design(origins, ctx),
+            standardizer=self.standardizer,
+            intercept=self.intercept,
+            coefficients=self.coefficients,
+            lo=self.lo,
+            hi=self.hi,
+            non_negative_clip=self.non_negative_clip,
+        )
 
     def describe(self) -> dict[str, Any]:
-        body: dict[str, Any] = {
-            "status": self.status,
-            "rows": self.rows,
-            "scale": self.scale,
-            "features": list(self.names),
-        }
-        if self.status == "fitted" and self.coefficients is not None:
-            body["intercept"] = self.intercept
-            body["coefficients"] = dict(zip(self.names, self.coefficients.tolist(), strict=True))
-        if self.audit:
-            body["audit"] = self.audit
-        return body
+        return describe_residual_cell(
+            status=self.status,
+            rows=self.rows,
+            scale=self.scale,
+            names=self.names,
+            intercept=self.intercept,
+            coefficients=self.coefficients,
+            audit=self.audit,
+        )
 
 
 def _fit_cell(sub: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str, Any]) -> _BioreactorCellModel:
@@ -388,7 +290,7 @@ def _fit_cell(sub: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str,
                 lower[j] = std_floor
             elif sgn < 0:
                 upper[j] = -std_floor
-        intercept, coef = _projected_ridge(z, obs_sub[ok] - anc_sub[ok], alpha, lower, upper)
+        intercept, coef = projected_ridge(z, obs_sub[ok] - anc_sub[ok], alpha, lower, upper, max_iter=250)
     except ArithmeticError:
         return _BioreactorCellModel(
             "baseline_only", scale, tgt_spec.lo, tgt_spec.hi, non_neg,

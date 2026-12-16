@@ -88,7 +88,8 @@ EVENT_KINDS = frozenset({"episode_started", "episode_evaluated", "episode_submit
                          "expert_question", "episode_scored", "episode_finished"})
 PROMPT = ("请先阅读当前目录下的 TASK.md、AGENTS.md 和 data/profile.md（若 AGENTS.md 与 TASK.md 或工具返回规则不一致，"
           "一律以 TASK.md 和工具返回为准；起始模板的完整本地检验明细已预置在 data/start_eval.json 中，"
-          "切勿在未改代码前空跑 evaluate_local），然后独立完成任务：在拟合期内部切分多窗口验证思路，"
+          "切勿在未改代码前空跑 evaluate_local），并按需通过 skill 工具查阅工作区挂载的 skills/ 技能库，"
+          "然后独立完成任务：在拟合期内部切分多窗口验证思路，"
           "临时脚本与备份放在 ./notes/ 下（严禁写 /tmp/）；每次 ecogym 工具返回都带真实剩余分钟数 minutes_left，"
           "切勿凭步数或感觉估算时间（快模型剩 ≥4 分钟勿提前收尾；慢模型剩 ≤25% 及时收尾记 note 与写报告）；"
           "修改 submission/ 后用 evaluate_local 检验（前 3 次不同代码检验免费），"
@@ -97,6 +98,8 @@ PREDICTIONS = "scored.npz"
 CONTINUE_SHARE = 0.25  # an agent that ends with more than this share of its time left gets a follow-up session
 CONTINUE_MIN_SECONDS_WITH_SUB = 240.0  # avoid launching a rushed continuation (<4 min) once a passing sub is locked
 MAX_CONTINUATIONS = 3
+DIMINISHING_RETURN_GAIN = 0.005  # stop follow-ups early once recent unique evals gain < 0.005
+STRONG_START_EARLY_EXIT_SCORE = 0.15  # strong starting template threshold for post-submission early exit
 STALL_SHARE = 0.5  # an episode whose agent waited on failed model calls for more of its time is infra_failed
 ZERO_PROGRESS_STALL_SHARE = 0.15  # timeout/non-zero exit with zero evals/subs after stalls is infra_failed
 NO_SUBMISSION_TIMEOUT_STALL_SHARE = 0.25  # timeout with 0 passing subs after >=25% uncompensated & >=45% total lost
@@ -326,8 +329,50 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
         tracked_score = _entry_score(final_sub)
         if tracked_score is None:
             tracked_score = _entry_score(best)
-        # From continuation 2 onward, stop if a passing submission exists and the prior continuation made no gain
-        # on the selected scoring submission (not rejected single-window overfits).
+
+        def _extract_unique_eval_scores() -> list[float]:
+            raw_list = getattr(tools, "_unique_eval_scores", None)
+            if not raw_list:
+                return []
+            out_scores: list[float] = []
+            for item in raw_list:
+                val = item[1] if isinstance(item, (tuple, list)) and len(item) >= 2 else item
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                    out_scores.append(float(val))
+            return out_scores
+
+        def _start_local_score() -> float | None:
+            start_info = getattr(tools, "start", None)
+            if not isinstance(start_info, dict) or not start_info.get("healthy"):
+                return None
+            raw_s = (start_info.get("local") or {}).get("score")
+            if isinstance(raw_s, (int, float)) and not isinstance(raw_s, bool) and math.isfinite(float(raw_s)):
+                return float(raw_s)
+            return None
+
+        # Early-exit / diminishing-returns guard starting at n >= 1 once a passing submission is locked:
+        # 1) Stop if the last 2 unique evals gained < DIMINISHING_RETURN_GAIN (0.005) over prior best.
+        # 2) Stop if final_sub already beat a strong starting template (>= 0.15) without recent gains.
+        # 3) From n >= 2 onward, stop if the prior continuation made no meaningful gain on the selected submission.
+        if n >= 1 and final_sub is not None:
+            unique_scores = _extract_unique_eval_scores()
+            if len(unique_scores) >= 3:
+                recent_eval_gain = max(unique_scores[-2:]) - max(unique_scores[:-2])
+            elif len(unique_scores) == 2:
+                recent_eval_gain = unique_scores[-1] - unique_scores[0]
+            else:
+                recent_eval_gain = None
+            has_recent_eval_gain = recent_eval_gain is not None and recent_eval_gain >= DIMINISHING_RETURN_GAIN
+            if recent_eval_gain is not None and not has_recent_eval_gain:
+                return None
+            start_s = _start_local_score()
+            beat_strong_start = (
+                start_s is not None
+                and start_s >= STRONG_START_EARLY_EXIT_SCORE
+                and (tracked_score is None or tracked_score >= start_s)
+            )
+            if beat_strong_start and not has_recent_eval_gain:
+                return None
         if (n >= 2 and final_sub is not None and last_best[0] is not None
                 and (tracked_score is None or tracked_score <= last_best[0] + 1e-6)):
             return None
@@ -373,6 +418,7 @@ class EpisodeConfig:
     context: dict[str, Any] = field(default_factory=dict)  # who ran it: evolution run, round, role, candidate
     expert_until: int | None = None  # expert guidance recorded up to this ledger sequence number (None: all)
     local_selection: str = DEFAULT_LOCAL_SELECTION
+    require_probes: bool = False
     model_tools_enabled: bool = False
     model_acquire_enabled: bool = True
     model_pretrained_enabled: bool = False
@@ -590,7 +636,8 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                              usage=gateway.usage, event=events, start=start, programs=programs,
                              selection_policy=config.local_selection, start_cache=start_cache,
                              budget_minutes=config.minutes, deadline_fn=deadline_fn,
-                             grace_seconds=timeouts.wrap_up_grace, **model_extra)
+                             grace_seconds=timeouts.wrap_up_grace,
+                             require_probes=config.require_probes, **model_extra)
 
         logged = []
         protocol = judge_protocol_for(config.model_tools_enabled)

@@ -26,6 +26,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 
 from ...data.catalog import data_root
+from .._loader_utils import download_file
 
 JENA_WWTP_ZENODO_RECORD = "24832738"
 JENA_WWTP_DOI = "10.5281/zenodo.24832738"
@@ -289,17 +290,7 @@ def _zenodo_files(record_id: str) -> list[tuple[str, str]]:
 
 
 def _download_file(url: str, dest: Path) -> Path:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "ecogym-bioreactor-fetch/1"})
-    with urllib.request.urlopen(req, timeout=300) as resp, tmp.open("wb") as out:
-        while True:
-            chunk = resp.read(1 << 20)
-            if not chunk:
-                break
-            out.write(chunk)
-    tmp.replace(dest)
-    return dest
+    return download_file(url, dest, user_agent="ecogym-bioreactor-fetch/1")
 
 
 def _convert_csv(source_csv: Path, dest_csv: Path) -> int:

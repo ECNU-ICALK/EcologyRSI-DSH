@@ -35,24 +35,7 @@ from ...solvers.base import Param, SolverContext, SolverError, SolverSpec, regis
 from ...solvers.features import ExogenousReads
 from ...solvers.ridge import Standardizer, ridge
 from ...task.spec import Cell, TaskSpec
-
-
-def _validate_target_map(value: Any, task: TaskSpec, *, field: str) -> dict[str, str]:
-    if not isinstance(value, Mapping):
-        raise SolverError(f"{field} must map target names to column names")
-    unknown = sorted(set(value) - set(task.target_names))
-    if unknown:
-        raise SolverError(f"{field} names unknown targets {unknown}")
-    missing = sorted(set(task.target_names) - set(value))
-    if missing:
-        raise SolverError(f"{field} is missing targets {missing}")
-    out: dict[str, str] = {}
-    for target in task.target_names:
-        col = value[target]
-        if not isinstance(col, str) or not col:
-            raise SolverError(f"{field}.{target} must be a non-empty column name")
-        out[target] = col
-    return out
+from .._control_utils import validate_target_map as _validate_target_map
 
 
 def _validate_horizon_map(value: Any, task: TaskSpec, *, field: str) -> dict[str, str]:

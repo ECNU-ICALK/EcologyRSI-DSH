@@ -39,11 +39,29 @@ from ...evaluation.probes import (
     register_diagnostic,
     score_derived_series,
 )
-from ...protocol.views import LeakageError, Origins
+from ...protocol.views import Origins
 from ...solvers.base import Param, SolverContext, SolverError, SolverSpec, register_solver
 from ...solvers.features import finite
 from ...solvers.ridge import Standardizer
 from ...task.spec import Cell, TaskSpec
+from .._control_utils import (
+    clamp_delta as _clamp_delta,
+)
+from .._control_utils import (
+    coverage_and_std as _coverage_and_std,
+)
+from .._control_utils import (
+    projected_ridge as _projected_ridge,
+)
+from .._control_utils import (
+    safe_future as _safe_future,
+)
+from .._control_utils import (
+    safe_past as _safe_past,
+)
+from .._control_utils import (
+    validate_term_specs,
+)
 from .expert import _constrained, validate_profile_days
 from .loader import (
     reconstruct_ah_from_t_vpd,
@@ -71,156 +89,16 @@ FeatureBuilder = Callable[[Origins, SolverContext], np.ndarray]
 
 
 def validate_control_terms(value: Any, task: TaskSpec) -> dict[str, list[dict[str, Any]]]:
-    if not isinstance(value, Mapping):
-        raise SolverError("terms maps target names to lists of control mechanism terms")
-    unknown = sorted(set(value) - set(task.target_names))
-    if unknown:
-        raise SolverError(f"terms names unknown targets {unknown}")
-    result: dict[str, list[dict[str, Any]]] = {}
-    for target in task.target_names:
-        items = value.get(target, [])
-        if not isinstance(items, (list, tuple)):
-            raise SolverError(f"terms.{target} must be a list")
-        normalized: list[dict[str, Any]] = []
-        seen: set[tuple[str, str | None, str | None]] = set()
-        for index, raw in enumerate(items):
-            where = f"terms.{target}[{index}]"
-            if not isinstance(raw, Mapping) or raw.get("op") not in CONTROL_MECHANISMS:
-                raise SolverError(f"{where}.op must be one of {sorted(CONTROL_MECHANISMS)}")
-            req_fields = CONTROL_MECHANISMS[raw["op"]]
-            allowed_keys = {"op", *req_fields, *_OPTIONAL_TERM_FIELDS}
-            missing = [f for f in req_fields if f not in raw]
-            extra = sorted(set(raw) - allowed_keys)
-            if missing or extra:
-                raise SolverError(f"{where} ({raw['op']}): missing={missing}, unexpected={extra}")
-            term: dict[str, Any] = {"op": str(raw["op"])}
-            for col_field in ("col", "past_col"):
-                if col_field in req_fields:
-                    if not isinstance(raw[col_field], str) or not raw[col_field]:
-                        raise SolverError(f"{where}.{col_field} must be a non-empty column name")
-                    term[col_field] = raw[col_field]
-            if "reference" in req_fields:
-                ref = raw["reference"]
-                if isinstance(ref, bool) or not isinstance(ref, (int, float)) or not math.isfinite(float(ref)):
-                    raise SolverError(f"{where}.reference must be a finite number")
-                term["reference"] = float(ref)
-            if "sign" in raw and raw["sign"] is not None:
-                sgn = raw["sign"]
-                if isinstance(sgn, bool) or sgn not in (-1, 0, 1):
-                    raise SolverError(f"{where}.sign must be -1, 0, or 1")
-                term["sign"] = int(sgn)
-            if "clamp" in raw and raw["clamp"] is not None:
-                cl = raw["clamp"]
-                if isinstance(cl, bool) or not isinstance(cl, (int, float)) or not math.isfinite(float(cl)) or cl <= 0:
-                    raise SolverError(f"{where}.clamp must be a positive finite number")
-                term["clamp"] = float(cl)
-            if "prior_min" in raw and raw["prior_min"] is not None:
-                pm = raw["prior_min"]
-                if isinstance(pm, bool) or not isinstance(pm, (int, float)) or not math.isfinite(float(pm)) or pm < 0:
-                    raise SolverError(f"{where}.prior_min must be a non-negative finite number")
-                term["prior_min"] = float(pm)
-            key = (term["op"], term.get("col"), term.get("past_col"))
-            if key in seen:
-                raise SolverError(f"{where}: duplicate control term {key}")
-            seen.add(key)
-            normalized.append(term)
-        result[target] = normalized
-    return result
-
-
-def _projected_ridge(
-    standardized: np.ndarray,
-    response: np.ndarray,
-    alpha: float,
-    lower: np.ndarray,
-    upper: np.ndarray,
-    *,
-    max_iter: int = 200,
-    tol: float = 1e-10,
-) -> tuple[float, np.ndarray]:
-    """Solve min ||r - b0 - Z b||^2 + alpha ||b||^2 s.t. lower <= b <= upper via coordinate descent.
-
-    Since ``standardized`` has zero mean per column on the fit rows, ``b0 = mean(r)``
-    decouples exactly from ``b`` and the objective over ``b`` is strictly convex (``alpha > 0``).
-    """
-
-    rows, width = standardized.shape
-    if rows == 0:
-        raise ArithmeticError("projected ridge fit has no rows")
-    b0 = float(np.mean(response))
-    if width == 0:
-        return b0, np.zeros(0, dtype=np.float64)
-
-    centered_r = response - b0
-    gram = standardized.T @ standardized
-    diag_idx = np.arange(width)
-    gram[diag_idx, diag_idx] += alpha
-    rhs = standardized.T @ centered_r
-
-    # Warm-start from unconstrained ridge projected onto [lower, upper]
-    try:
-        unconstrained = np.linalg.solve(gram, rhs)
-    except np.linalg.LinAlgError:
-        unconstrained = np.zeros(width, dtype=np.float64)
-    beta = np.clip(unconstrained, lower, upper)
-
-    if np.all(np.isinf(lower) & (lower < 0)) and np.all(np.isinf(upper) & (upper > 0)):
-        if not np.all(np.isfinite(beta)):
-            raise ArithmeticError("ridge solution is not finite")
-        return b0, beta
-
-    diag = np.diag(gram)
-    for _ in range(max_iter):
-        max_change = 0.0
-        for j in range(width):
-            denom = float(diag[j])
-            if denom <= 0.0:
-                continue
-            old = float(beta[j])
-            residual_j = float(rhs[j] - float(np.dot(gram[j], beta)) + denom * old)
-            new = residual_j / denom
-            if new < lower[j]:
-                new = float(lower[j])
-            elif new > upper[j]:
-                new = float(upper[j])
-            beta[j] = new
-            diff = abs(new - old)
-            if diff > max_change:
-                max_change = diff
-        if max_change <= tol:
-            break
-
-    if not np.all(np.isfinite(beta)):
-        raise ArithmeticError("projected ridge solution is not finite")
-    return b0, beta
-
-
-def _safe_past(origins: Origins, ctx: SolverContext, column: str, k: int) -> np.ndarray:
-    """Read admissible past exogenous column or target lag; NaN if unavailable."""
-
-    if column in ctx.task.target_names:
-        return origins.past(column, k)
-    if column not in origins.columns:
-        return np.full(origins.size, np.nan, dtype=np.float64)
-    try:
-        return ctx.exogenous(origins, column, k)
-    except (KeyError, SolverError, LeakageError):
-        return np.full(origins.size, np.nan, dtype=np.float64)
-
-
-def _safe_future(origins: Origins, column: str, h: int) -> np.ndarray:
-    """Read known-future column at horizon h >= 1; NaN if unavailable or masked."""
-
-    try:
-        return origins.future_known(column, h)
-    except (KeyError, LeakageError):
-        return np.full(origins.size, np.nan, dtype=np.float64)
-
-
-def _clamp_delta(delta: np.ndarray, clamp: float | None) -> np.ndarray:
-    if clamp is not None:
-        delta = np.clip(delta, -clamp, clamp)
-    return np.where(np.isfinite(delta), delta, 0.0)
+    return validate_term_specs(
+        value,
+        task,
+        ops=CONTROL_MECHANISMS,
+        optional_fields=_OPTIONAL_TERM_FIELDS,
+        string_fields=("col", "past_col"),
+        dedup_fields=("col", "past_col"),
+        allow_reference=True,
+        desc="control mechanism terms",
+    )
 
 
 def _make_past_read(column: str, k: int, median: float) -> FeatureBuilder:
@@ -277,16 +155,6 @@ def _make_future_nwp_override(
         return _clamp_delta(fut - anchor, clamp)
 
     return build
-
-
-def _coverage_and_std(values: np.ndarray) -> tuple[float, float]:
-    if values.size == 0:
-        return 0.0, 0.0
-    fin = values[np.isfinite(values)]
-    cov = float(fin.size) / float(values.size)
-    if fin.size < 2:
-        return cov, 0.0
-    return cov, float(np.std(fin))
 
 
 @dataclass(frozen=True, slots=True)

@@ -35,13 +35,15 @@ Anti-cheat synoptic-cycle coherence:
 
 from __future__ import annotations
 
-import hashlib
 import math
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import numpy as np
+
+from .._nwp_utils import make_horizon_gatherer, synoptic_error_matrix
+from .._nwp_utils import sigmoid as _sigmoid
 
 WAGENINGEN_LAT_DEG = 51.97
 WAGENINGEN_LON_DEG = 5.67
@@ -60,31 +62,6 @@ NWP_COLUMN_MAP: tuple[tuple[str, str], ...] = (
     ("outside_radiation", "nwp_outside_radiation"),
     ("outside_wind_speed", "nwp_outside_wind_speed"),
 )
-
-
-def _hash_seed(*parts: object) -> int:
-    token = "|".join(str(part) for part in parts)
-    digest = hashlib.sha256(token.encode("utf-8")).digest()
-    return int.from_bytes(digest[:8], "little", signed=False)
-
-
-def _cycle_run_ar1(
-    dataset_id: str,
-    channel: str,
-    cycle: int,
-    length: int,
-    rho_time: float,
-) -> np.ndarray:
-    """Deterministic unit-variance temporal AR(1) run for cycle ``cycle`` covering leads 1..length."""
-
-    rng = np.random.default_rng(_hash_seed("ecogym.nwp.run/2", dataset_id, channel, int(cycle)))
-    eta = rng.standard_normal(length)
-    innov_scale = math.sqrt(max(0.0, 1.0 - rho_time * rho_time))
-    out = np.empty(length, dtype=np.float64)
-    out[0] = eta[0]
-    for idx in range(1, length):
-        out[idx] = rho_time * out[idx - 1] + innov_scale * eta[idx]
-    return out
 
 
 def clear_sky_radiation_wageningen(
@@ -165,10 +142,6 @@ def _lead_sigma(leads: np.ndarray, sigma_min: float, sigma_24: float, gamma: flo
     return sigma_min + (sigma_24 - sigma_min) * np.power(np.maximum(leads, 1.0) / 24.0, gamma)
 
 
-def _sigmoid(x: np.ndarray) -> np.ndarray:
-    return 1.0 / (1.0 + np.exp(-np.clip(x, -40.0, 40.0)))
-
-
 def _build_synoptic_error_matrix(
     dataset_id: str,
     channel: str,
@@ -179,60 +152,17 @@ def _build_synoptic_error_matrix(
     rho_cycle: float = DEFAULT_RHO_CYCLE,
     rho_time: float = 0.85,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(error_z, cycle_leads)`` both shaped ``(N, max_horizon)``.
+    """Return ``(error_z, cycle_leads)`` both shaped ``(N, max_horizon)``."""
 
-    Uses a slice-invariant finite-memory cross-cycle AR(1) (``rho_cycle = 0.70``)
-    over independent within-cycle temporal AR(1) trajectories (``rho_time``).
-    Every origin ``t`` inside the same ``cycle_hours`` cycle predicting the same
-    target step ``T = t + h`` receives the *exact same* ``error_z`` and ``cycle_lead``.
-    """
-
-    n = times.shape[0]
-    if n == 0:
-        empty = np.zeros((0, max_horizon), dtype=np.float64)
-        return empty, empty
-
-    horizons = np.arange(1, max_horizon + 1, dtype=np.int64)
-    cycles = (times // cycle_hours) * cycle_hours  # (N,)
-    target_steps = times[:, None] + horizons[None, :]  # (N, H)
-    cycle_leads = target_steps - cycles[:, None]  # (N, H), values in [1, max_horizon + cycle_hours - 1]
-    max_lead = int(max_horizon + cycle_hours - 1)
-    run_length = max_lead + _CYCLE_MEMORY * cycle_hours
-
-    weights = rho_cycle ** np.arange(_CYCLE_MEMORY + 1, dtype=np.float64)
-    weights = weights / math.sqrt(float(np.sum(weights * weights)))
-
-    unique_cycles = np.unique(cycles)
-    needed_runs: set[int] = set()
-    for c in unique_cycles:
-        c_int = int(c)
-        for m in range(_CYCLE_MEMORY + 1):
-            needed_runs.add(c_int - m * cycle_hours)
-
-    runs = {
-        c_run: _cycle_run_ar1(dataset_id, channel, c_run, run_length, rho_time=rho_time)
-        for c_run in sorted(needed_runs)
-    }
-
-    # Pre-combine per unique cycle c for leads L = 1..max_lead
-    lead_grid = np.arange(1, max_lead + 1, dtype=np.int64)
-    combined_by_cycle: dict[int, np.ndarray] = {}
-    for c in unique_cycles:
-        c_int = int(c)
-        acc = np.zeros(max_lead, dtype=np.float64)
-        for m in range(_CYCLE_MEMORY + 1):
-            w_m = float(weights[m])
-            src = runs[c_int - m * cycle_hours]
-            # Target T = c + L has lead L + m * cycle_hours from cycle c - m * cycle_hours
-            acc += w_m * src[lead_grid + m * cycle_hours - 1]
-        combined_by_cycle[c_int] = acc
-
-    err_mat = np.empty((n, max_horizon), dtype=np.float64)
-    for idx in range(n):
-        traj = combined_by_cycle[int(cycles[idx])]
-        err_mat[idx] = traj[cycle_leads[idx] - 1]
-
-    return err_mat, cycle_leads.astype(np.float64)
+    return synoptic_error_matrix(
+        ("ecogym.nwp.run/2", dataset_id, channel),
+        times,
+        max_horizon,
+        cycle_steps=cycle_hours,
+        cycle_memory=_CYCLE_MEMORY,
+        rho_cycle=rho_cycle,
+        rho_time=rho_time,
+    )
 
 
 def generate_nwp_vintages(
@@ -255,31 +185,7 @@ def generate_nwp_vintages(
     if n == 0:
         return {nwp_name: np.zeros((0, max_horizon), dtype=np.float64) for _, nwp_name in NWP_COLUMN_MAP}
 
-    horizons = np.arange(1, max_horizon + 1, dtype=np.int64)
-    target_steps = steps[:, None] + horizons[None, :]  # (N, H)
-
-    # Exact timestamp lookup (safe across DST 1-hour gaps or missing sensor hours)
-    t0 = int(steps[0])
-    span = int(steps[-1] - t0) + 1
-    lookup = np.full(span, -1, dtype=np.int64)
-    lookup[steps - t0] = np.arange(n, dtype=np.int64)
-
-    rel = target_steps - t0
-    in_span = (rel >= 0) & (rel < span)
-    safe_rel = np.where(in_span, rel, 0)
-    target_idx = np.where(in_span, lookup[safe_rel], -1)
-    valid_target = target_idx >= 0
-    safe_idx = np.where(valid_target, target_idx, 0)
-
-    def gather(col: str) -> np.ndarray | None:
-        arr = weather.get(col)
-        if arr is None:
-            return None
-        values = np.asarray(arr, dtype=np.float64)
-        out = np.full((n, max_horizon), np.nan, dtype=np.float64)
-        out[valid_target] = values[safe_idx[valid_target]]
-        return out
-
+    target_steps, gather = make_horizon_gatherer(steps, max_horizon, weather)
     vintages: dict[str, np.ndarray] = {}
 
     # 1. Outside temperature (degC): target RMSE ~0.6 / 1.2 / 2.0 degC at h=1/6/24

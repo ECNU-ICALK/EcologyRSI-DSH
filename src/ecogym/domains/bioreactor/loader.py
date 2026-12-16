@@ -17,18 +17,17 @@ Derived columns computed deterministically on load:
 from __future__ import annotations
 
 import bisect
-import csv
 import math
-from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
-from statistics import fmean
 
 import numpy as np
 
 from ...data.frame import Frame
-from ...data.loaders import _normalize, _number, _step_of, register_loader
+from ...data.loaders import _number, _step_of, register_loader
 from ...data.spec import DatasetSpec, TableSpec
+from .._loader_utils import read_normalized_csv_table
+from .._loader_utils import sorted_quantile as _sorted_quantile
 
 _EPOCH_UTC = datetime(1899, 12, 30, tzinfo=UTC)
 _ISO_PATTERNS = (
@@ -83,63 +82,25 @@ def _parse_utc_hour_step(text: str | None) -> int | None:
 def _read_15min_table(path: Path, table: TableSpec, spec: DatasetSpec) -> dict[int, dict[str, float]]:
     """Pre-clean 15-minute (or hourly) rows and aggregate onto UTC hourly steps."""
 
-    if not path.is_file():
-        return {}
-    with path.open(encoding="utf-8-sig", errors="replace", newline="") as stream:
-        reader = csv.DictReader(stream)
-        if not reader.fieldnames:
-            return {}
-        normalized = {_normalize(name): name for name in reader.fieldnames if name}
-        time_aliases = [_normalize(alias) for alias in table.time_columns]
-        time_cols = [normalized[alias] for alias in time_aliases if alias in normalized]
-        if not time_cols:
-            raise ValueError(f"no time column {table.time_columns} in {path}")
-        sources: dict[str, tuple[str, ...]] = {}
-        for col_name in table.columns:
-            col_spec = spec.column(col_name)
-            matches: set[str] = set()
-            for alias in (col_name, *col_spec.aliases):
-                key = _normalize(alias)
-                if key in normalized:
-                    matches.add(normalized[key])
-            sources[col_name] = tuple(sorted(matches))
-        rows = list(reader)
-
     declared = {col.name for col in spec.columns}
-    acc: dict[int, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
-    col_specs = [(name, spec.column(name), sources[name]) for name in table.columns if sources[name]]
+    has_duty = "aeration_duty_cycle" in declared
 
-    for row in rows:
-        stamp = next((row.get(tc) for tc in time_cols if row.get(tc)), None)
-        step = _parse_utc_hour_step(stamp)
-        if step is None:
-            continue
-        for name, col_spec, matched in col_specs:
-            vals = [v for v in (_number(row.get(src)) for src in matched) if v is not None and col_spec.admits(v)]
-            if not vals:
-                continue
-            val = fmean(vals)
-            acc[step][name].append(val)
-            if name == "aeration_airflow" and "aeration_duty_cycle" in declared:
-                acc[step]["aeration_duty_cycle"].append(1.0 if val > AERATION_ACTIVE_THRESHOLD_M3H else 0.0)
+    def _track_duty(acc: dict[int, dict[str, list[float]]], step: int, name: str, val: float) -> None:
+        if has_duty and name == "aeration_airflow":
+            acc[step]["aeration_duty_cycle"].append(1.0 if val > AERATION_ACTIVE_THRESHOLD_M3H else 0.0)
 
-    return {step: {name: fmean(vals) for name, vals in by_col.items() if vals} for step, by_col in acc.items()}
+    return read_normalized_csv_table(
+        path,
+        table,
+        spec,
+        _parse_utc_hour_step,
+        on_value=_track_duty if has_duty else None,
+    )
 
 
 def _diurnal_harmonics(steps: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     angles = (2.0 * math.pi / 24.0) * (steps % 24).astype(np.float64)
     return np.sin(angles), np.cos(angles)
-
-
-def _sorted_quantile(sorted_vals: list[float], q: float) -> float:
-    """Linear-interpolated quantile on a pre-sorted list (matches ``np.quantile(..., method='linear')``)."""
-
-    m = len(sorted_vals)
-    pos = q * (m - 1)
-    lo = int(pos)
-    hi = min(lo + 1, m - 1)
-    frac = pos - lo
-    return sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
 
 
 def _compute_aeration_override_flag(

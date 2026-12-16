@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import csv
 import gzip
-import hashlib
 import math
 import re
 import struct
@@ -36,6 +35,8 @@ import numpy as np
 from ...data.frame import Frame
 from ...data.loaders import register_loader
 from ...data.spec import ColumnSpec, DatasetSpec
+from .._nwp_utils import make_horizon_gatherer, synoptic_error_matrix
+from .._nwp_utils import sigmoid as _sigmoid
 
 _EPOCH_UTC = datetime(1899, 12, 30, tzinfo=UTC)
 _NORMALIZE = re.compile(r"[^a-z0-9]+")
@@ -154,20 +155,6 @@ USGS_STATIONS: tuple[str, ...] = tuple(USGS_STATION_METADATA)
 
 # Verified NEON EFI chlorophyll_a monitoring network: strictly 7 lakes + 3 non-wadeable rivers.
 # Wadeable streams (e.g. POSE, ARIK, HOPB, KING, SYCA) DO NOT monitor chlorophyll_a in NEON EFI!
-NEON_LAKES: tuple[str, ...] = (
-    "NEON_BARC",
-    "NEON_SUGG",
-    "NEON_CRAM",
-    "NEON_LIRO",
-    "NEON_PRPO",
-    "NEON_PRLA",
-    "NEON_TOOK",
-)
-NEON_NONWADEABLE_RIVERS: tuple[str, ...] = (
-    "NEON_BLWA",
-    "NEON_FLNT",
-    "NEON_TOMB",
-)
 NEON_CHLA_SITES: tuple[str, ...] = (
     "NEON_BARC",
     "NEON_SUGG",
@@ -447,30 +434,6 @@ def compute_aquatic_event_flag(
 # ---- Synoptic-cycle coherent 3D NWP fallback generator -----------------------
 
 
-def _hash_seed(*parts: object) -> int:
-    token = "|".join(str(part) for part in parts)
-    digest = hashlib.sha256(token.encode("utf-8")).digest()
-    return int.from_bytes(digest[:8], "little", signed=False)
-
-
-def _cycle_run_ar1(
-    dataset_id: str,
-    episode: str,
-    channel: str,
-    cycle: int,
-    length: int,
-    rho_time: float,
-) -> np.ndarray:
-    rng = np.random.default_rng(_hash_seed("ecogym.aquatics.nwp/1", dataset_id, episode, channel, int(cycle)))
-    eta = rng.standard_normal(length)
-    innov_scale = math.sqrt(max(0.0, 1.0 - rho_time * rho_time))
-    out = np.empty(length, dtype=np.float64)
-    out[0] = eta[0]
-    for idx in range(1, length):
-        out[idx] = rho_time * out[idx - 1] + innov_scale * eta[idx]
-    return out
-
-
 def _synoptic_error_matrix(
     dataset_id: str,
     episode: str,
@@ -484,58 +447,21 @@ def _synoptic_error_matrix(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Slice-invariant, synoptic-cycle coherent AR(1) error matrix ``(N, max_horizon)``."""
 
-    n = steps.shape[0]
-    if n == 0:
-        empty = np.zeros((0, max_horizon), dtype=np.float64)
-        return empty, empty
-
-    horizons = np.arange(1, max_horizon + 1, dtype=np.int64)
-    cycles = (steps // cycle_steps) * cycle_steps
-    target_steps = steps[:, None] + horizons[None, :]
-    cycle_leads = target_steps - cycles[:, None]
-    max_lead = int(max_horizon + cycle_steps - 1)
-    run_length = max_lead + _CYCLE_MEMORY * cycle_steps
-
-    weights = rho_cycle ** np.arange(_CYCLE_MEMORY + 1, dtype=np.float64)
-    weights = weights / math.sqrt(float(np.sum(weights * weights)))
-
-    unique_cycles = np.unique(cycles)
-    needed_runs: set[int] = set()
-    for c in unique_cycles:
-        c_int = int(c)
-        for m in range(_CYCLE_MEMORY + 1):
-            needed_runs.add(c_int - m * cycle_steps)
-
-    runs = {
-        c_run: _cycle_run_ar1(dataset_id, episode, channel, c_run, run_length, rho_time=rho_time)
-        for c_run in sorted(needed_runs)
-    }
-
-    lead_grid = np.arange(1, max_lead + 1, dtype=np.int64)
-    combined_by_cycle: dict[int, np.ndarray] = {}
-    for c in unique_cycles:
-        c_int = int(c)
-        acc = np.zeros(max_lead, dtype=np.float64)
-        for m in range(_CYCLE_MEMORY + 1):
-            src = runs[c_int - m * cycle_steps]
-            acc += float(weights[m]) * src[lead_grid + m * cycle_steps - 1]
-        combined_by_cycle[c_int] = acc
-
-    err_mat = np.empty((n, max_horizon), dtype=np.float64)
-    for idx in range(n):
-        traj = combined_by_cycle[int(cycles[idx])]
-        err_mat[idx] = traj[cycle_leads[idx] - 1]
-    return err_mat, cycle_leads.astype(np.float64)
+    return synoptic_error_matrix(
+        ("ecogym.aquatics.nwp/1", dataset_id, episode, channel),
+        steps,
+        max_horizon,
+        cycle_steps=cycle_steps,
+        cycle_memory=_CYCLE_MEMORY,
+        rho_cycle=rho_cycle,
+        rho_time=rho_time,
+    )
 
 
 def _lead_sigma(
     leads: np.ndarray, sigma_min: float, sigma_max: float, max_ref: float, gamma: float = 0.72
 ) -> np.ndarray:
     return sigma_min + (sigma_max - sigma_min) * np.power(np.maximum(leads, 1.0) / float(max_ref), gamma)
-
-
-def _sigmoid(x: np.ndarray) -> np.ndarray:
-    return 1.0 / (1.0 + np.exp(-np.clip(x, -40.0, 40.0)))
 
 
 def generate_synoptic_nwp_vintages(
@@ -566,29 +492,7 @@ def generate_synoptic_nwp_vintages(
     if n == 0:
         return {}
 
-    horizons = np.arange(1, max_horizon + 1, dtype=np.int64)
-    target_steps = steps_arr[:, None] + horizons[None, :]
-
-    t0 = int(steps_arr[0])
-    span = int(steps_arr[-1] - t0) + 1
-    lookup = np.full(span, -1, dtype=np.int64)
-    lookup[steps_arr - t0] = np.arange(n, dtype=np.int64)
-
-    rel = target_steps - t0
-    in_span = (rel >= 0) & (rel < span)
-    safe_rel = np.where(in_span, rel, 0)
-    target_idx = np.where(in_span, lookup[safe_rel], -1)
-    valid_target = target_idx >= 0
-    safe_idx = np.where(valid_target, target_idx, 0)
-
-    def gather(col: str) -> np.ndarray | None:
-        arr = weather.get(col)
-        if arr is None:
-            return None
-        values = np.asarray(arr, dtype=np.float64)
-        out = np.full((n, max_horizon), np.nan, dtype=np.float64)
-        out[valid_target] = values[safe_idx[valid_target]]
-        return out
+    _target_steps, gather = make_horizon_gatherer(steps_arr, max_horizon, weather)
 
     is_hourly = steps_per_day >= 24
     cycle_steps = 6 if is_hourly else 1
@@ -1972,8 +1876,6 @@ __all__ = [
     "CFS_TO_CMS",
     "FT_TO_M",
     "NEON_CHLA_SITES",
-    "NEON_LAKES",
-    "NEON_NONWADEABLE_RIVERS",
     "NEON_SITE_METADATA",
     "USGS_STATIONS",
     "USGS_STATION_METADATA",
