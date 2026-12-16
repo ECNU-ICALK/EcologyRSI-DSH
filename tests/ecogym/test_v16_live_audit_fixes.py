@@ -197,7 +197,8 @@ class TestDeviceUsedPropagation(unittest.TestCase):
                 self.assertEqual(m2["metrics"]["device_used"], "cuda")
                 self.assertEqual(mock_call.call_count, 1)
 
-            # Fallback parsing backend="patchtst_revin:cuda" when worker omits explicit device_used.
+            # Fallback parsing backend="patchtst_revin:cuda" when worker omits explicit device_used,
+            # plus canonicalization of "cuda:0" inside worker metrics -> "cuda".
             def _fake_worker_backend_only(op, payload, in_arrays, **kwargs):
                 out_dir = Path(payload["output_dir"])
                 wpath = out_dir / "weights.safetensors"
@@ -207,7 +208,7 @@ class TestDeviceUsedPropagation(unittest.TestCase):
                         "weights_path": str(wpath),
                         "weights_filename": "weights.safetensors",
                         "config": {},
-                        "metrics": {"train_mse": 0.09},
+                        "metrics": {"train_mse": 0.09, "device_used": "cuda:0"},
                         "backend": "patchtst_revin:cuda",
                     },
                     {},
@@ -226,19 +227,29 @@ class TestDeviceUsedPropagation(unittest.TestCase):
                 self.assertEqual(m3["metrics"]["device_used"], "cuda")
 
     def test_evolver_device_resolution_prefers_backend_suffix_over_auto(self) -> None:
-        from ecogym.episodes.models.artifacts import _normalize_device_used
+        from ecogym.evolution.evolver import _normalize_device_used
 
-        # Mirrors evolver.py:7976+ resolution when model_device="auto".
+        # Mirrors evolver.py resolution when model_device="auto" or backend has no colon (e.g. "numpy").
+        self.assertEqual(_normalize_device_used("auto"), "")
+        self.assertEqual(_normalize_device_used("cuda:0"), "cuda")
+        self.assertEqual(_normalize_device_used("mps:0"), "mps")
         manifest = {"metrics": {}, "backend": "dlinear_revin:cuda"}
-        backend_dev = str(manifest.get("backend") or "").rsplit(":", 1)[-1]
-        resolved = (
-            _normalize_device_used(manifest.get("device_used"))
-            or _normalize_device_used((manifest.get("metrics") or {}).get("device_used"))
-            or _normalize_device_used(backend_dev)
-            or _normalize_device_used("auto")
-            or "cpu"
-        )
+        backend_str = str(manifest.get("backend") or "")
+        backend_dev = backend_str.split(":")[-1] if ":" in backend_str else ""
+        resolved = _normalize_device_used(
+            manifest.get("device_used")
+            or (manifest.get("metrics") or {}).get("device_used")
+            or backend_dev
+            or "auto"
+        ) or "cpu"
         self.assertEqual(resolved, "cuda")
+
+        # Backend without ':' must NOT resolve to backend name; falls back to "cpu".
+        manifest_nocolon = {"metrics": {}, "backend": "numpy_seq_ridge_mlp"}
+        b2 = str(manifest_nocolon.get("backend") or "")
+        b2_dev = b2.split(":")[-1] if ":" in b2 else ""
+        resolved2 = _normalize_device_used(b2_dev or "auto") or "cpu"
+        self.assertEqual(resolved2, "cpu")
 
 
 class TestSequenceCovariatesMultiFutureAndActionSlots(unittest.TestCase):
@@ -254,17 +265,19 @@ class TestSequenceCovariatesMultiFutureAndActionSlots(unittest.TestCase):
     def test_dlinear_and_patchtst_use_exog_covariates_and_load_legacy_checkpoints(self) -> None:
         import torch  # type: ignore[import-not-found]
 
+        torch.manual_seed(0)
         for arch in ("dlinear_revin", "patchtst_revin"):
-            net = wm._build_torch_sequence_net(arch, seq_len=16, n_targets=1, n_exog=3, n_horizons=2, config={})
+            net = wm._build_torch_sequence_net(arch, seq_len=16, n_targets=1, n_exog=3, n_horizons=2, cfg={})
             self.assertTrue(hasattr(net, "exog_proj"))
             y_h = torch.randn(4, 16, 1)
             ex_a = torch.zeros(4, 16, 3)
             ex_b = torch.ones(4, 16, 3) * 3.0
 
-            # With non-zero exog_scale + exog_proj weights, output must respond to ex_h.
+            # With non-zero exog_scale + exog_proj parameters, output must respond to ex_h (both Linear & Sequential).
             with torch.no_grad():
                 net.exog_scale.fill_(0.5)
-                net.exog_proj.weight.fill_(0.25)
+                for p in net.exog_proj.parameters():
+                    p.fill_(0.25)
                 out_a = net(y_h, ex_a)
                 out_b = net(y_h, ex_b)
             self.assertFalse(torch.allclose(out_a, out_b, atol=1e-6), f"{arch} ignored ex_h")
@@ -275,14 +288,90 @@ class TestSequenceCovariatesMultiFutureAndActionSlots(unittest.TestCase):
                 for k, v in net.state_dict().items()
                 if not k.startswith("exog_proj.") and k != "exog_scale"
             }
-            fresh = wm._build_torch_sequence_net(arch, seq_len=16, n_targets=1, n_exog=3, n_horizons=2, config={})
+            fresh = wm._build_torch_sequence_net(arch, seq_len=16, n_targets=1, n_exog=3, n_horizons=2, cfg={})
             wm._load_torch_state_dict(fresh, legacy_tensors)
             self.assertEqual(float(fresh.exog_scale.item()), 0.0)
-            self.assertTrue(torch.all(fresh.exog_proj.weight == 0.0))
+            for p in fresh.exog_proj.parameters():
+                self.assertTrue(torch.all(p == 0.0))
+            with torch.no_grad():
+                self.assertTrue(torch.allclose(fresh(y_h, ex_a), fresh(y_h, ex_b), atol=1e-6))
+
+            # Wrapped future-conditioned legacy checkpoint also loads cleanly (base.exog_proj.* / base.exog_scale).
+            wrapped = wm._wrap_torch_future_net(net, n_targets=1, n_fut=2, cfg={})
+            legacy_wrapped = {
+                f"state.{k}": v.detach().cpu().numpy()
+                for k, v in wrapped.state_dict().items()
+                if not k.startswith("base.exog_proj.") and k != "base.exog_scale"
+            }
+            fresh_wrapped = wm._wrap_torch_future_net(
+                wm._build_torch_sequence_net(arch, seq_len=16, n_targets=1, n_exog=3, n_horizons=2, cfg={}),
+                n_targets=1,
+                n_fut=2,
+                cfg={},
+            )
+            wm._load_torch_state_dict(fresh_wrapped, legacy_wrapped)
+            self.assertEqual(float(fresh_wrapped.base.exog_scale.item()), 0.0)
 
             # 0-exog checkpoint has no exog_proj attribute (exact parity).
-            net0 = wm._build_torch_sequence_net(arch, seq_len=16, n_targets=1, n_exog=0, n_horizons=2, config={})
+            net0 = wm._build_torch_sequence_net(arch, seq_len=16, n_targets=1, n_exog=0, n_horizons=2, cfg={})
             self.assertFalse(hasattr(net0, "exog_proj"))
+
+        # End-to-end save + load + predict round-trip with multi-series futures & mixed continuous+episodic pool.
+        rng = np.random.default_rng(19)
+        t_cont = np.cumsum(0.05 * rng.normal(size=90))
+        ex_cont = rng.normal(size=(90, 2))
+        f_cont = rng.normal(size=(90, 2))
+        t_cont[1:] += 1.5 * ex_cont[:-1, 0] + 2.0 * f_cont[:-1, 0]
+        h_cont = np.column_stack([t_cont, ex_cont])
+        ep_blocks, ep_fblocks = [], []
+        for w in range(5):
+            ep_blocks.append(np.column_stack([np.linspace(10.0 * w, 10.0 * w + 1.0, 10), rng.normal(size=(10, 2))]))
+            ep_fblocks.append(rng.normal(size=(10, 2)))
+            if w < 4:
+                ep_blocks.append(np.full((3, 3), np.nan))
+                ep_fblocks.append(np.full((3, 2), np.nan))
+        h_ep = np.vstack(ep_blocks)
+        f_ep = np.vstack(ep_fblocks)
+        with tempfile.TemporaryDirectory() as tmp:
+            res = wm._save_standalone_artifact(
+                "dlinear_revin",
+                "sequence_nn",
+                {"history_0": h_cont, "history_1": h_ep, "future_0": f_cont, "future_1": f_ep},
+                Path(tmp),
+                device="cpu",
+                config={"epochs": 3, "batch_size": 16},
+                seed=0,
+                spec={"targets": ["y"], "horizons": [1, 2], "known_future_columns": ["u0", "u1"]},
+            )
+            self.assertEqual(res["device_used"], "cpu")
+            self.assertEqual(res["config"]["lookback"], 24)
+            self.assertEqual(res["config"]["n_exog"], 2)
+            self.assertEqual(res["config"]["n_fut"], 2)
+            self.assertFalse(res["config"]["episodic_wells"])
+            self.assertTrue(res["config"]["has_episodic_histories"])
+            manifest = {
+                "digest": "b" * 64,
+                "trainer": "dlinear_revin",
+                "kind": "sequence_nn",
+                "weights_file": res["weights_filename"],
+                "config": res["config"],
+            }
+            p_lo, _ = wm._predict_from_artifact(
+                Path(res["weights_path"]),
+                manifest,
+                {"history_tail": h_cont[-30:], "future": np.zeros((2, 2))},
+                device="cpu",
+                spec={"targets": ["y"], "horizons": [1, 2], "known_future_columns": ["u0", "u1"]},
+            )
+            p_hi, _ = wm._predict_from_artifact(
+                Path(res["weights_path"]),
+                manifest,
+                {"history_tail": h_cont[-30:], "future": np.ones((2, 2)) * 5.0},
+                device="cpu",
+                spec={"targets": ["y"], "horizons": [1, 2], "known_future_columns": ["u0", "u1"]},
+            )
+            self.assertTrue(np.all(np.isfinite(p_lo["forecasts"])))
+            self.assertFalse(np.allclose(p_lo["forecasts"], p_hi["forecasts"], atol=1e-6))
 
     def test_multi_series_aligned_futures_propagate_through_dataset_builtin_and_broker(self) -> None:
         rng = np.random.default_rng(11)
@@ -424,14 +513,22 @@ class TestSequenceCovariatesMultiFutureAndActionSlots(unittest.TestCase):
         mat_single = _role_future_series(vals, fit_future[:, :, :1], fut_single)
         self.assertEqual(mat_single.shape, (t_len, 12))
 
-        # Cap at MAX_ACTION_FUTURE_SLOTS when > 6 action controls exist.
-        many_act = [(i, None, 0.0, 1.0) for i in range(MAX_ACTION_FUTURE_SLOTS + 4)]
+        # Cap at MAX_ACTION_FUTURE_SLOTS when > 6 action controls exist AND preserve overflow controls in final slot!
+        n_many = MAX_ACTION_FUTURE_SLOTS + 4
+        many_act = [(i, None, 0.0, 1.0) for i in range(n_many)]
+        many_fut = np.zeros((t_len, 2, n_many), dtype=np.float64)
+        many_fut[:, :, 0] = 2.0
+        many_fut[:, :, MAX_ACTION_FUTURE_SLOTS + 2] = -5.0  # overflow control beyond index 5
         mat_cap = _role_future_series(
             vals,
-            np.ones((t_len, 2, MAX_ACTION_FUTURE_SLOTS + 4), dtype=np.float64),
+            many_fut,
             {"action": many_act, "environment": [], "state": [], "other": []},
         )
         self.assertEqual(mat_cap.shape, (t_len, (MAX_ACTION_FUTURE_SLOTS + 3) * 3))
+        # Slot 0 stays dedicated to control 0 (+2.0); final action slot pools overflow (-5.0 / 5 = -1.0).
+        self.assertTrue(np.allclose(mat_cap[:, 0:3], 2.0))
+        overflow_base = (MAX_ACTION_FUTURE_SLOTS - 1) * 3
+        self.assertTrue(np.allclose(mat_cap[:, overflow_base : overflow_base + 3], -1.0))
 
         # Rendered sequence probe template matches width & preserves opposite-sign controls at forecast time.
         with tempfile.TemporaryDirectory() as tmp:
@@ -519,6 +616,76 @@ class TestSequenceCovariatesMultiFutureAndActionSlots(unittest.TestCase):
             self.assertGreater(float(last_row_fut[0]), 1.0)
             self.assertLess(float(last_row_fut[3]), -1.0)
 
+        # Overflow (> action_future_slots) in rendered template pools extra controls into the final action slot.
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / "tpl_ovf"
+            EvolverTools._render_artifact_probe_template(
+                tdir,
+                "c" * 64,
+                "sequence_nn",
+                "seq_ovf_act",
+                is_sequence=True,
+                channel_independent=True,
+                feature_schema={
+                    "role_semantic_exog": True,
+                    "role_semantic_future": True,
+                    "action_future_slots": 2,
+                },
+            )
+            pred_src = (tdir / "predictor.py").read_text(encoding="utf-8")
+            ast.parse(pred_src)
+            ovf_tail: list[np.ndarray] = []
+            fake_mod = SimpleNamespace(
+                predict_artifact=lambda digest, arrays, spec=None: (
+                    ovf_tail.append(np.asarray(arrays["history_tail"], dtype=np.float64)) or {"y": [1.0, 1.0]}
+                )
+            )
+            ns2: dict[str, object] = {}
+            with patch.dict(sys.modules, {"ecogym_models": fake_mod}):
+                exec(compile(pred_src, str(tdir / "predictor.py"), "exec"), ns2)
+                spec3 = {
+                    "targets": ["y"],
+                    "horizons": [1, 2],
+                    "columns": [
+                        {"name": "y", "role": "target"},
+                        {"name": "u0", "role": "action"},
+                        {"name": "u1", "role": "action"},
+                        {"name": "u2", "role": "action"},
+                    ],
+                    "known_future_columns": ["u0", "u1", "u2"],
+                    "known_future_specs": [
+                        {"name": "u0", "role": "action"},
+                        {"name": "u1", "role": "action"},
+                        {"name": "u2", "role": "action"},
+                    ],
+                    "future_pairings": {"u0": "u0", "u1": "u1", "u2": "u2"},
+                }
+                hist_df3 = _MiniFrame(
+                    {
+                        "y": np.linspace(1.0, 2.0, 10),
+                        "u0": np.linspace(-1.0, 1.0, 10),
+                        "u1": np.linspace(-1.0, 1.0, 10),
+                        "u2": np.linspace(-1.0, 1.0, 10),
+                    },
+                    index=list(range(10)),
+                )
+                p3 = ns2["Predictor"](spec3)  # type: ignore[operator]
+                p3.fit(
+                    hist_df3,
+                    future={"u0": np.zeros((10, 2)), "u1": np.zeros((10, 2)), "u2": np.zeros((10, 2))},
+                )
+                # Perturb ONLY overflow control u2 (+5.0) while u0, u1 stay at current value (1.0): slot 1 must respond!
+                step_fut3 = _MiniFrame(
+                    {"u0": np.array([1.0, 1.0]), "u1": np.array([1.0, 1.0]), "u2": np.array([5.0, 5.0])},
+                    [0, 1],
+                )
+                p3.forecast(hist_df3, future=step_fut3)
+            self.assertEqual(len(ovf_tail), 1)
+            self.assertEqual(ovf_tail[0].shape, (10, 20))
+            ovf_fut = ovf_tail[0][-1, 5:]
+            self.assertAlmostEqual(float(ovf_fut[0]), 0.0, places=5)
+            self.assertGreater(float(ovf_fut[3]), 1.0)
+
 
 class TestPerHistoryEpisodicWellsDetection(unittest.TestCase):
     """A.3: Episodic wells must be detected per history so continuous lookback=24 is preserved."""
@@ -585,6 +752,24 @@ class TestPerHistoryEpisodicWellsDetection(unittest.TestCase):
         )
         # Must NOT cut at row 107 (preserves full 120 rows so last 24 rows are intact).
         self.assertEqual(sliced_cont.shape[0], 120)
+
+        # Continuous 200-row history with an old 3-step outage (40..42) and a recent 2-step dropout (185..186).
+        # Must NOT trigger episodic slicing (median run length >> 30, continuous domain).
+        cont_outage = np.arange(200, dtype=np.float64)[:, None]
+        cont_outage[40:43, 0] = np.nan
+        cont_outage[185:187, 0] = np.nan
+        sliced_outage = wm._slice_episodic_history_tail(
+            cont_outage, n_targets=1, episodic_wells=False, has_episodic_histories=True
+        )
+        self.assertEqual(sliced_outage.shape[0], 200)
+
+        # Short 24-row continuous tail with a single 2-step sensor dropout in the middle must NOT be sliced either.
+        short_cont = np.arange(24, dtype=np.float64)[:, None]
+        short_cont[11:13, 0] = np.nan
+        sliced_short = wm._slice_episodic_history_tail(
+            short_cont, n_targets=1, episodic_wells=False, has_episodic_histories=True
+        )
+        self.assertEqual(sliced_short.shape[0], 24)
 
         # Episodic history tail ending in a 5-step well after a 3-step NaN barrier.
         ep_tail = self._make_episodic_panel(n_wells=3, well_len=12, gap_len=3)[:, :1]
@@ -653,6 +838,24 @@ class TestFollowUpEarlyExitAndSkillsReference(unittest.TestCase):
         tools_nosub = self._make_tools_stub(final_score=None, unique_scores=[0.10, 0.101], start_score=0.20)
         ask_nosub = runner_mod._follow_up(tools_nosub, deadline=1e12, minutes=30.0)  # type: ignore[arg-type]
         self.assertIsNotNone(ask_nosub(1, "done"))
+
+        # 5) Walk-forward scale parity: start_uq=0.30, start_wf=0.20, cand_wf=0.26 (wf_delta=+0.06 >= 0) -> stops!
+        tools_wf_beat = self._make_tools_stub(final_score=0.36, unique_scores=[0.26], start_score=0.30)
+        tools_wf_beat.submissions[0]["local_selection"] = {
+            "walk_forward_score": 0.26,
+            "walk_forward_delta": 0.06,
+        }
+        ask_wf_beat = runner_mod._follow_up(tools_wf_beat, deadline=1e12, minutes=30.0)  # type: ignore[arg-type]
+        self.assertIsNone(ask_wf_beat(1, "done"))
+
+        # Walk-forward regression: start_uq=0.16, start_wf=0.23, cand_wf=0.18 (wf_delta=-0.05) -> keeps going!
+        tools_wf_loss = self._make_tools_stub(final_score=0.18, unique_scores=[0.18], start_score=0.16)
+        tools_wf_loss.submissions[0]["local_selection"] = {
+            "walk_forward_score": 0.18,
+            "walk_forward_delta": -0.05,
+        }
+        ask_wf_loss = runner_mod._follow_up(tools_wf_loss, deadline=1e12, minutes=30.0)  # type: ignore[arg-type]
+        self.assertIsNotNone(ask_wf_loss(1, "done"))
 
     def test_runner_prompt_and_seed_instructions_reference_mounted_skills(self) -> None:
         self.assertIn("skills/", runner_mod.PROMPT)
@@ -775,6 +978,17 @@ class TestProbeQuantizationStep1GuidanceAndGateAlignment(unittest.TestCase):
         self.assertEqual(rep_dead["summary"]["passed"], 0)
         self.assertIn("1", rep_dead["probes"][0]["reason"])
 
+        # Case 4: h=1 is 50/50 split (4 positive, 4 negative -> mean=0, median=0, compliance=0.50) while h=2,3 are 8/8
+        # (aggregate 20/24 = 83.3% >= 80%) -> MUST FAIL (half of h=1 moved in opposite direction)!
+        def _pred_split_h1(orig: Origins, _ctx: SolverContext) -> dict[str, np.ndarray]:
+            u1 = orig.future_known("u", 1)
+            split = np.array([1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0]) * u1
+            return {"y@1": split, "y@2": 1.0 * u1, "y@3": 1.0 * u1}
+
+        rep_split = run_counterfactual_probe(_FnPredictor(_pred_split_h1), origins, ctx, [probe], sample_size=None)
+        self.assertEqual(rep_split["summary"]["passed"], 0)
+        self.assertIn("1", rep_split["probes"][0]["reason"])
+
     def test_invariance_probe_preserves_strict_per_horizon_all_check(self) -> None:
         _, _, origins, ctx = self._make_probe_env(horizons=(1, 2, 3))
         inv_probe = {
@@ -882,15 +1096,107 @@ class TestProbeQuantizationStep1GuidanceAndGateAlignment(unittest.TestCase):
         self.assertTrue(guarded["passed"])
         self.assertIsNotNone(warn_msg)
 
-        # 4) Verify check_candidate warning condition aligns with suite.gates.min_probe_pass_rate (0.70).
-        gate = SuiteGates(require_probes=True, min_probe_pass_rate=0.70)
-        # Passing the lowered 0.50 screening floor (0.60) is still below 0.70 outer gate -> warning required!
-        self.assertLess(0.60, float(gate.min_probe_pass_rate))
-        evolver_src = (Path(__file__).resolve().parents[2] / "src/ecogym/evolution/evolver.py").read_text(
-            encoding="utf-8"
+        # 4) Runtime test of check_candidate emitting < min_probe_pass_rate warning when 0.50 <= cand_r < 0.70.
+        from dataclasses import replace as _dc_replace
+
+        from ecogym.episodes.judge import Run, report_of
+        from ecogym.episodes.tools import WALK_FORWARD_SELECTION
+        from ecogym.harness import Harness, behavior_digest, store
+        from ecogym.solvers.base import Genome
+
+        gate = SuiteGates(require_probes=True, min_probe_pass_rate=0.70, probe_regression_tol=0.02)
+        base_task, frame, _, _ = self._make_probe_env(horizons=(1, 2))
+        probe_task = _dc_replace(
+            base_task,
+            probes=(
+                {
+                    "name": "p1",
+                    "column": "u",
+                    "delta": 1.0,
+                    "target": "y",
+                    "expected_sign": 1,
+                    "horizons": (1, 2),
+                },
+            ),
         )
-        self.assertIn("低于套件目标门控", evolver_src)
-        self.assertIn("min_probe_pass_rate=", evolver_src)
+        bench = Bench(probe_task, frame, optimization=("ep0",))
+
+        def _fake_judge(b, program, stage, rt, *args, **kwargs):
+            stg = b.stage(stage)
+            src_txt = (Path(program) / "predictor.py").read_text(encoding="utf-8")
+            scale = 0.35 if "def feat" in src_txt else 0.25
+            pred = stg.baseline + scale * (stg.observed - stg.baseline)
+            ev = Evaluation(Genome(f"g{scale}"), stg, pred, np.zeros(len(stg.cells), dtype=int))
+            return report_of(b, ev, Run(np.empty(0), "ok", [], 0.01, 0.02, "")), ev
+
+        from ecogym.evaluation.suite import summarize_probes
+
+        fake_probe_summary = summarize_probes({
+            "probes": [
+                *[{"name": f"ok_{i}", "status": "passed", "passed": True} for i in range(6)],
+                *[{"name": f"bad_{i}", "status": "failed", "passed": False} for i in range(4)],
+            ],
+            "summary": {
+                "passed": 6,
+                "failed": 4,
+                "skipped": 0,
+                "total": 10,
+                "all_passed": False,
+                "failed_probes": ["bad_0", "bad_1", "bad_2", "bad_3"],
+            },
+        })
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"ECOGYM_HOME": str(Path(tmp) / "home")}):
+            root = Path(tmp)
+            inc_dir = root / "inc"
+            (inc_dir / "template").mkdir(parents=True)
+            (inc_dir / "harness.toml").write_text('name = "inc"\nsummary = "incumbent summary"\n', encoding="utf-8")
+            (inc_dir / "instructions.md").write_text("# Inc\n", encoding="utf-8")
+            (inc_dir / "template" / "predictor.py").write_text(
+                "class Predictor:\n    def __init__(self, spec): self.spec = spec\n", encoding="utf-8"
+            )
+            inc = store(Harness.load(inc_dir))
+            ws = root / "sess"
+            (ws / "work" / "candidates" / "a" / "template").mkdir(parents=True)
+            (ws / "work" / "proposals").mkdir(parents=True)
+            (ws / "work" / "candidates" / "a" / "harness.toml").write_text(
+                'name = "cand_a"\nsummary = "improved future control path features"\n', encoding="utf-8"
+            )
+            (ws / "work" / "candidates" / "a" / "instructions.md").write_text("# Inc\n", encoding="utf-8")
+            (ws / "work" / "candidates" / "a" / "template" / "predictor.py").write_text(
+                "def feat(x): return x + 1\nclass Predictor:\n    def __init__(self, spec): self.spec = spec\n",
+                encoding="utf-8",
+            )
+            ev_tools = EvolverTools(
+                root=ws,
+                incumbent=inc,
+                names=("a",),
+                tag="rev",
+                smoke=bench,
+                runtime=object(),  # type: ignore[arg-type]
+                limits=Limits(),
+                forbidden=(),
+                deadline=1e12,
+                usage=dict,
+                event=lambda *_: None,
+                generation=1,
+                known={behavior_digest(inc): "在任版本"},
+                local_selection=WALK_FORWARD_SELECTION,
+                suite_gates=gate,
+            )
+            with (
+                patch("ecogym.evolution.evolver.judge_program", side_effect=_fake_judge),
+                patch(
+                    "ecogym.evolution.evolver.run_program_counterfactual_probes",
+                    return_value=dict(fake_probe_summary),
+                ),
+            ):
+                chk = ev_tools.check_candidate("a")
+            self.assertTrue(chk["ok"], f"unexpected problems: {chk.get('problems')}")
+            self.assertTrue(
+                any("min_probe_pass_rate=70.0%" in w and "60.0%" in w for w in chk["warnings"]),
+                f"expected min_probe_pass_rate warning in {chk['warnings']}",
+            )
 
         # 5) Verify EpisodeConfig defaults require_probes=False and supports True propagation.
         cfg_default = runner_mod.EpisodeConfig(task="t1", model="m", minutes=5.0, tokens=1000)
@@ -967,6 +1273,51 @@ class TestRefactoredTier2Utilities(unittest.TestCase):
         )
         encoded = json.dumps({"selection": payload, "warning": warn_msg}, ensure_ascii=False)
         self.assertIn("probe_regression_above_cap", encoded)
+
+    def test_bubblewrap_confine_custom_trainer_delegates_cleanly_without_artifact_dir(self) -> None:
+        from ecogym.episodes import sandbox as sb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_dir = root / "work"
+            work_dir.mkdir()
+            art_dir = root / "art"
+            art_dir.mkdir()
+            prof_custom = root / "custom.bwrap"
+            prof_infer = root / "infer.bwrap"
+            fake_rt = SimpleNamespace(python_roots=[root], model_python_roots=[])
+            backend = sb.BubblewrapBackend()
+            with (
+                patch.object(sb.BubblewrapBackend, "available", return_value=True),
+                patch.object(sb, "_safe_acquired_models_dir", return_value=None),
+                patch.object(sb, "nvidia_devices_accessible", return_value=True),
+                patch.object(sb, "_nvidia_device_nodes", return_value=[Path("/dev/nvidia0")]),
+            ):
+                cmd_custom = backend.confine_custom_trainer(
+                    work_dir, fake_rt, prof_custom, ["python3", "train.py"], allow_gpu=True  # type: ignore[arg-type]
+                )
+                cmd_infer = backend.confine_model_inference(
+                    work_dir, art_dir, fake_rt, prof_infer, ["python3", "train.py"], allow_gpu=True  # type: ignore[arg-type]
+                )
+            self.assertIn("--unshare-net", cmd_custom)
+            self.assertIn("/dev/nvidia0", cmd_custom)
+            self.assertNotIn(str(art_dir.resolve()), cmd_custom)
+            self.assertIn(str(art_dir.resolve()), cmd_infer)
+
+    def test_episode_tools_start_local_probes_does_not_cache_low_budget_skip(self) -> None:
+        import threading
+
+        from ecogym.episodes.tools import EpisodeTools
+
+        et = object.__new__(EpisodeTools)
+        et._lock = threading.Lock()
+        et._local_probe_cache = {}
+        et.start = {"healthy": True, "digest": "s" * 64, "program": "/tmp/p", "local": {"status": "ok"}}
+        et._run_local_probes = lambda *a, **kw: {"status": "skipped_low_budget", "evaluated": 0, "pass_rate": None}
+        out = et._start_local_probes()
+        self.assertEqual(out["status"], "skipped_low_budget")
+        self.assertNotIn("probes", et.start)
+        self.assertNotIn("s" * 64, et._local_probe_cache)
 
 
 if __name__ == "__main__":

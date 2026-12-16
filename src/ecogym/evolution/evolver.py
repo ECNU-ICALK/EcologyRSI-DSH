@@ -1556,9 +1556,15 @@ def _role_future_series(
 
     if eff_action_slots == 1:
         _fill_slot(0, action_entries)
-    else:
-        for si, entry in enumerate(action_entries[:eff_action_slots]):
+    elif len(action_entries) <= eff_action_slots:
+        for si, entry in enumerate(action_entries):
             _fill_slot(si, (entry,))
+    else:
+        # Preserve dedicated signed slots for the first (eff_action_slots - 1) controls and
+        # pool overflow controls into the final action slot so no action channel is silently dropped.
+        for si, entry in enumerate(action_entries[: eff_action_slots - 1]):
+            _fill_slot(si, (entry,))
+        _fill_slot(eff_action_slots - 1, action_entries[eff_action_slots - 1 :])
     for slot_idx, b in enumerate(_ROLE_BUCKETS[1:], start=eff_action_slots):
         _fill_slot(slot_idx, future_buckets.get(b) or ())
     return out
@@ -3755,10 +3761,18 @@ class EvolverTools:
                             f"反事实物理单调性探针门控未通过{rate_desc}：{bad_tasks or probe_verdict.reason}；"
                             "已提前拦截以避免在终审白耗数十回合预算，请先修复已知未来控制变量响应方向后再提交。"
                         )
-                    elif probe_agg is not None and probe_agg.get("passed") is False:
+                    elif (
+                        (probe_agg is not None and probe_agg.get("passed") is False)
+                        or (
+                            isinstance(probe_verdict.candidate_pass_rate, (int, float))
+                            and isinstance(getattr(self.suite_gates, "min_probe_pass_rate", None), (int, float))
+                            and float(probe_verdict.candidate_pass_rate)
+                            < float(self.suite_gates.min_probe_pass_rate) - 1e-9
+                        )
+                    ):
                         bad_tasks = ", ".join(
                             f"{tid}({','.join(names) or 'failed'})"
-                            for tid, names in sorted((probe_agg.get("failed_tasks") or {}).items())
+                            for tid, names in sorted(((probe_agg or {}).get("failed_tasks") or {}).items())
                         )
                         cand_r = probe_verdict.candidate_pass_rate
                         req_r = probe_verdict.required_pass_rate
@@ -3769,10 +3783,11 @@ class EvolverTools:
                             and float(cand_r) < float(target_min_r) - 1e-9
                         ):
                             req_txt = f"{float(req_r):.1%}" if isinstance(req_r, (int, float)) else "降低筛查下限"
+                            bad_txt = f"；未通过项：{bad_tasks}" if bad_tasks else ""
                             warnings.append(
                                 f"⚠ 模板反事实探针通过率 {float(cand_r):.1%} 低于套件目标门控 "
-                                f"min_probe_pass_rate={float(target_min_r):.1%}（当前仅通过校准筛查下限 {req_txt}；"
-                                f"未通过项：{bad_tasks}）；建议先补强已知未来控制符号响应与 1..h 累计路径特征，"
+                                f"min_probe_pass_rate={float(target_min_r):.1%}（当前仅通过校准筛查下限 {req_txt}"
+                                f"{bad_txt}）；建议先补强已知未来控制符号响应与 1..h 累计路径特征，"
                                 "以免后续回合或外循环采纳阶段因探针不达标受阻。"
                             )
                         else:
@@ -6252,10 +6267,13 @@ class EvolverTools:
                 "        act = list(self._fut_buckets.get('action') or [])\n"
                 "        if ACTION_FUTURE_SLOTS == 1:\n"
                 "            groups = [act]\n"
-                "        else:\n"
-                "            groups = [(e,) for e in act[:ACTION_FUTURE_SLOTS]]\n"
+                "        elif len(act) <= ACTION_FUTURE_SLOTS:\n"
+                "            groups = [(e,) for e in act]\n"
                 "            while len(groups) < ACTION_FUTURE_SLOTS:\n"
                 "                groups.append(())\n"
+                "        else:\n"
+                "            groups = [(e,) for e in act[: ACTION_FUTURE_SLOTS - 1]]\n"
+                "            groups.append(tuple(act[ACTION_FUTURE_SLOTS - 1 :]))\n"
                 "        for b in ROLE_BUCKETS[1:]:\n"
                 "            groups.append(self._fut_buckets.get(b) or ())\n"
                 "        return groups\n\n"

@@ -2427,7 +2427,9 @@ def _slice_episodic_history_tail(
     should_cut_episodic = bool(episodic_wells)
     if not should_cut_episodic and bool(has_episodic_histories):
         _runs_t, _rl_t, gl_t, is_ep_tail = _detect_series_runs(arr, n_targets)
-        should_cut_episodic = is_ep_tail or any(g >= 3 for g in gl_t)
+        # Require episodic run structure AND either periodic barriers (>=2 gaps) or a >=3-step well barrier
+        # so long continuous series with an isolated outage or short tails with a 2-step dropout are not sliced.
+        should_cut_episodic = bool(is_ep_tail and gl_t and (len(gl_t) >= 2 or max(gl_t) >= 3))
     if not should_cut_episodic:
         return arr
     fin_tgt = np.all(np.isfinite(arr[:, :n_targets]), axis=1)

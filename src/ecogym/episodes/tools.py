@@ -2872,9 +2872,36 @@ class EpisodeTools:
             self.start.get("evaluation"),
             self.start.get("local") or {"status": "ok"},
         )
-        if res is not None:
-            self.start["probes"] = copy.deepcopy(res)
+        if res is not None and res.get("status") not in ("skipped_low_budget", "skipped_inactive"):
+            with self._lock:
+                self._local_probe_cache[start_dig] = copy.deepcopy(res)
+                self.start["probes"] = copy.deepcopy(res)
         return res
+
+    def _apply_local_probe_guard(
+        self,
+        selection: dict[str, Any],
+        probes: Mapping[str, Any] | None,
+        *,
+        accepted: bool,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Apply ``walk_forward/1`` probe non-regression check/warning against starting template probes."""
+
+        if (
+            self.selection_policy != WALK_FORWARD_SELECTION
+            or probes is None
+            or not (self.require_probes or (self.start is not None and isinstance(self.start.get("probes"), Mapping)))
+        ):
+            return selection, None
+        if self.require_probes and accepted and selection.get("passed"):
+            start_probes = self._start_local_probes()
+        elif self.start is not None and isinstance(self.start.get("probes"), Mapping):
+            start_probes = copy.deepcopy(dict(self.start["probes"]))
+        else:
+            start_probes = None
+        return apply_probe_non_regression_guard(
+            selection, probes, start_probes, require_probes=self.require_probes
+        )
 
     def _run_local_probes(
         self,
@@ -3223,21 +3250,7 @@ class EpisodeTools:
     def evaluate_local(self) -> dict[str, Any]:
         number, digest, program, summary, accepted, selection, evaluation = self._run_local_with_eval("evals")
         local_probes = self._run_local_probes(program, digest, evaluation, summary)
-        probe_guard_warn: str | None = None
-        if (
-            self.selection_policy == WALK_FORWARD_SELECTION
-            and local_probes is not None
-            and (self.require_probes or (self.start is not None and isinstance(self.start.get("probes"), Mapping)))
-        ):
-            if self.require_probes and accepted and selection.get("passed"):
-                start_probes = self._start_local_probes()
-            elif self.start is not None and isinstance(self.start.get("probes"), Mapping):
-                start_probes = copy.deepcopy(dict(self.start["probes"]))
-            else:
-                start_probes = None
-            selection, probe_guard_warn = apply_probe_non_regression_guard(
-                selection, local_probes, start_probes, require_probes=self.require_probes
-            )
+        selection, probe_guard_warn = self._apply_local_probe_guard(selection, local_probes, accepted=accepted)
         with self._lock:
             self._open()
             self.evaluations += 1
@@ -3258,7 +3271,7 @@ class EpisodeTools:
             unique_evals = len(self._unique_eval_digests)
         audit_warnings, hook_error = self._audit_submission(program, digest, summary, selection)
         if probe_guard_warn:
-            audit_warnings = [*audit_warnings, probe_guard_warn][:HOOK_MAX_WARNINGS]
+            audit_warnings = [probe_guard_warn, *audit_warnings][:HOOK_MAX_WARNINGS]
         if isinstance(local_probes, Mapping) and local_probes.get("failed_probes"):
             pr = local_probes.get("pass_rate")
             pr_txt = f"{float(pr):.1%}" if isinstance(pr, (int, float)) else "?"
@@ -3307,21 +3320,7 @@ class EpisodeTools:
             and selection.get("passed")
         ):
             cached_probes = self._run_local_probes(program, digest, evaluation, summary)
-        probe_guard_warn: str | None = None
-        if (
-            self.selection_policy == WALK_FORWARD_SELECTION
-            and cached_probes is not None
-            and (self.require_probes or (self.start is not None and isinstance(self.start.get("probes"), Mapping)))
-        ):
-            if self.require_probes and accepted and selection.get("passed"):
-                start_probes = self._start_local_probes()
-            elif self.start is not None and isinstance(self.start.get("probes"), Mapping):
-                start_probes = copy.deepcopy(dict(self.start["probes"]))
-            else:
-                start_probes = None
-            selection, probe_guard_warn = apply_probe_non_regression_guard(
-                selection, cached_probes, start_probes, require_probes=self.require_probes
-            )
+        selection, probe_guard_warn = self._apply_local_probe_guard(selection, cached_probes, accepted=accepted)
         record = {"n": number, "digest": digest, "program": str(program), "accepted": accepted,
                   "note": str(note)[:4000], "at": time.time(), "local": summary, "local_selection": selection,
                   **({"probes": cached_probes} if cached_probes is not None else {})}
@@ -3329,7 +3328,7 @@ class EpisodeTools:
         replaces = self.replaces_start(record)
         audit_warnings, hook_error = self._audit_submission(program, digest, summary, selection)
         if probe_guard_warn:
-            audit_warnings = [*audit_warnings, probe_guard_warn][:HOOK_MAX_WARNINGS]
+            audit_warnings = [probe_guard_warn, *audit_warnings][:HOOK_MAX_WARNINGS]
         rescue = self._pacing_notice()
         wrap_up = self._wrap_up_notice()
         self.event("episode_submitted", {**{key: record[key] for key in ("n", "digest", "accepted", "note", "local",

@@ -366,11 +366,26 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
             if recent_eval_gain is not None and not has_recent_eval_gain:
                 return None
             start_s = _start_local_score()
-            beat_strong_start = (
-                start_s is not None
-                and start_s >= STRONG_START_EARLY_EXIT_SCORE
-                and (tracked_score is None or tracked_score >= start_s)
+            sel = final_sub.get("local_selection") if isinstance(final_sub, dict) else None
+            wf_delta = sel.get("walk_forward_delta") if isinstance(sel, dict) else None
+            has_wf_delta = (
+                isinstance(wf_delta, (int, float))
+                and not isinstance(wf_delta, bool)
+                and math.isfinite(float(wf_delta))
             )
+            if has_wf_delta and tracked_score is not None:
+                start_wf = tracked_score - float(wf_delta)
+                strong_start = (
+                    (start_s is not None and start_s >= STRONG_START_EARLY_EXIT_SCORE)
+                    or start_wf >= STRONG_START_EARLY_EXIT_SCORE
+                )
+                beat_strong_start = strong_start and float(wf_delta) >= 0.0
+            else:
+                beat_strong_start = (
+                    start_s is not None
+                    and start_s >= STRONG_START_EARLY_EXIT_SCORE
+                    and (tracked_score is None or tracked_score >= start_s)
+                )
             if beat_strong_start and not has_recent_eval_gain:
                 return None
         if (n >= 2 and final_sub is not None and last_best[0] is not None

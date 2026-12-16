@@ -1204,7 +1204,13 @@ def run_counterfactual_probe(
                 and (
                     expected_sign * float(rep["median_delta"]) < -_SIGN_EPS
                     or expected_sign * float(rep["mean_delta"]) < -_SIGN_EPS
-                    or (not rep["passed"] and float(rep["compliance_rate"]) < min(0.5, min_compliance))
+                    or (
+                        not rep["passed"]
+                        and (
+                            float(rep["compliance_rate"]) <= min(0.5, min_compliance)
+                            or expected_sign * float(rep["mean_delta"]) <= _SIGN_EPS
+                        )
+                    )
                 )
             ]
             probe_passed = bool(overall_stats["passed"]) and not opp_or_weak_h

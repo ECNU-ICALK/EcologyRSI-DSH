@@ -4040,7 +4040,7 @@ class ModelBroker:
             cached_dev = _extract_device_used(c_meta)
             cached_metrics = dict(c_meta.get("metrics") or {})
             if cached_dev:
-                cached_metrics.setdefault("device_used", cached_dev)
+                cached_metrics["device_used"] = cached_dev
             manifest = eff_artifacts.save(
                 name=name,
                 kind=kind,
@@ -4086,7 +4086,7 @@ class ModelBroker:
             saved_metrics = dict(res.get("metrics") or {})
             resolved_dev = _extract_device_used(res)
             if resolved_dev:
-                saved_metrics.setdefault("device_used", resolved_dev)
+                saved_metrics["device_used"] = resolved_dev
             raw_bytes = weights_path.read_bytes()
             eff_cache.put(
                 "trained",
