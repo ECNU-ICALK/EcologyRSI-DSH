@@ -1444,6 +1444,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
               : view.error ? h(Alert, { tone: "warning" }, view.error) : null;
       const artList = Array.isArray(view.model_artifacts) ? view.model_artifacts : [];
       const failList = Array.isArray(view.model_train_failures) ? view.model_train_failures : [];
+      const acqEvents = Array.isArray(view.acquired_resources) ? view.acquired_resources : [];
       const artUsage = artList.length ? artifactUsageMap(view) : null;
       const artCardTitle = artList.length && failList.length
         ? `独立训练模型制品（${artList.length} · 失败/超时 ${failList.length}）`
@@ -1495,6 +1496,24 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
               artifacts: artList,
               onInspectArtifact: setInspectedArtifact,
             })) : null) : null,
+          acqEvents.length ? h(Card, {
+            title: `动态获取的框架与权重（${acqEvents.length}）`,
+            hint: "由智能体在 Mode B 进化过程中于宿主机按需安装的 PyPI 包或下载的 HuggingFace 权重（沙箱全程无网只读复用）。",
+          },
+          h("div", { className: "eg-chip-row", style: { flexWrap: "wrap", gap: "6px" } }, acqEvents.map((ev, idx) => {
+            const isPkg = ev.kind === "package";
+            const label = isPkg
+              ? (Array.isArray(ev.packages) ? ev.packages.join(", ") : "package")
+              : `${ev.repo_id || "model"}${ev.revision ? `@${String(ev.revision).slice(0, 12)}` : ""}`;
+            const detail = isPkg
+              ? (ev.ok ? "已安装" : (ev.error || "失败"))
+              : (ev.ok ? `${isNum(ev.size_mb) ? `${Number(ev.size_mb).toFixed(1)} MB` : "已下载"}${ev.cached ? " · 缓存" : ""}` : (ev.error || "失败"));
+            return h(Tag, {
+              key: `${ev.kind || "acq"}-${idx}`,
+              tone: ev.ok ? "success" : "danger",
+              title: ev.reason || ev.error || "",
+            }, `G${ev.generation ?? "?"} · ${isPkg ? "PyPI" : "HF"} · ${label} (${detail})`);
+          }))) : null,
           h(ScoreCard, { view, catalog, onPick: pick, go, liveInfo }),
           h(Verification, { view, catalog, ask, act })),
         h("div", { hidden: section !== "process" }, h(Process, { view, catalog, go, focus, liveInfo, onInspectArtifact: setInspectedArtifact })),
@@ -5345,6 +5364,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         if (cat === "trainer") return trainingOn;
         return true;
       };
+      const acqRes = mt?.acquired_resources || null;
+      const acqPkgs = Array.isArray(acqRes?.packages) ? acqRes.packages : [];
+      const acqModels = Array.isArray(acqRes?.models) ? acqRes.models : [];
       const allReadyModels = Array.isArray(mt?.ready_models)
         ? mt.ready_models
         : groups.flatMap((g) => (g.models || []).filter((m) => m.status === "ready").map((m) => m.id));
@@ -5460,6 +5482,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
               : (mt?.model_runtime_ready ? h("span", { className: "eg-faint" }, "未安装 PyTorch（仅 CPU / GBDT）") : null),
             isNum(mt?.artifact_count) && mt.artifact_count > 0
               ? h("span", { className: "eg-faint" }, `已有 ${mt.artifact_count} 个独立模型制品`)
+              : null,
+            (acqPkgs.length > 0 || acqModels.length > 0)
+              ? h("span", { className: "eg-faint" }, `已动态获取 ${acqPkgs.length} 包 / ${acqModels.length} 权重`)
               : null),
           h(Button, {
             variant: "outline",
@@ -5608,6 +5633,21 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 : (chk.error || `检测未通过（${chk.status || "error"}）`)) : null);
             })));
         })),
+        h("div", { className: "eg-field", style: { marginTop: "10px" } },
+          h("span", null, "宿主已动态获取资源（AcquiredResourceRegistry）"),
+          (acqPkgs.length > 0 || acqModels.length > 0)
+            ? h("div", { className: "eg-chip-row", style: { flexWrap: "wrap", gap: "6px", marginTop: "4px" } },
+              acqPkgs.map((p) => h(Tag, {
+                key: `pkg-${p.name || p.spec}`,
+                tone: "info",
+                title: p.reason || p.spec || "",
+              }, `PyPI: ${p.name || p.spec}${p.version ? `==${p.version}` : ""}`)),
+              acqModels.map((m) => h(Tag, {
+                key: `mod-${m.repo_id}@${m.revision || ""}`,
+                tone: "success",
+                title: m.reason || m.local_path || "",
+              }, `HF: ${m.repo_id}${m.revision ? `@${String(m.revision).slice(0, 12)}` : ""}${isNum(m.size_mb) ? ` (${Number(m.size_mb).toFixed(1)} MB)` : ""}`)))
+            : h("small", null, "当前尚未动态安装额外 PyPI 框架或下载 HuggingFace 权重（零预下载，运行中按需获取后自动登记于此）。")),
         h(Details, { summary: "训练护栏与设备设置（设备选择、单次训练时限、每代最大训练次数）" },
           h("div", { className: "eg-form", style: { marginTop: "10px" } },
             h("label", { className: "eg-field" }, h("span", null, "算力设备 (model_device)"),
@@ -6158,18 +6198,26 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const field = (key, label, attrs = {}, note = "") => h("label", { className: "eg-field", key },
         h("span", null, label), h("input", { className: "eg-input", value: values[key] ?? "", onChange: set(key), ...attrs }),
         note ? h("small", null, note) : null);
-      const suiteNotReady = suite?.data_ready === false;
+      const trainNotReady = suite?.train_data_ready === false
+        || (suite?.train_data_ready === undefined && suite?.data_ready === false);
       const suiteMissing = Array.isArray(suite?.missing_datasets) ? suite.missing_datasets : [];
-      const suiteFetchCmds = suiteNotReady ? fetchHintsForDatasets(suiteMissing) : [];
+      const trainMissing = Array.isArray(suite?.train_missing_datasets) && suite.train_missing_datasets.length
+        ? suite.train_missing_datasets
+        : suiteMissing;
+      const holdoutMissing = Array.isArray(suite?.holdout_missing_datasets) ? suite.holdout_missing_datasets : [];
+      const holdoutNotReady = !trainNotReady && (suite?.holdout_data_ready === false || holdoutMissing.length > 0);
+      const suiteFetchCmds = trainNotReady ? fetchHintsForDatasets(suiteMissing.length ? suiteMissing : trainMissing) : [];
+      const holdoutFetchCmds = holdoutNotReady ? fetchHintsForDatasets(holdoutMissing) : [];
       const submit = async (event) => {
         event?.preventDefault?.();
         if (busy) return;
         setProblem("");
         if (!values.suite) return setProblem("请选择任务组");
-        if (suiteNotReady) {
-          const missText = suiteMissing.length ? `（缺失：${suiteMissing.join("、")}）` : "";
+        if (trainNotReady) {
+          const missList = trainMissing.length ? trainMissing : suiteMissing;
+          const missText = missList.length ? `（缺失：${missList.join("、")}）` : "";
           const cmdText = suiteFetchCmds.length ? ` 请先运行：${suiteFetchCmds.join(" ; ")}` : "";
-          return setProblem(`当前任务组本地数据尚未就绪${missText}。${cmdText}`);
+          return setProblem(`当前任务组本地训练数据尚未就绪${missText}。${cmdText}`);
         }
         const mtEnabled = values.model_tools_enabled === true || values.model_tools_enabled === "true";
         const mtPretrained = values.model_pretrained_enabled === true || values.model_pretrained_enabled === "true";
@@ -6241,6 +6289,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           if (!Number.isInteger(body.model_max_trains_per_gen) || body.model_max_trains_per_gen < 0) {
             return setProblem("每代最大独立训练次数必须是非负整数");
           }
+        } else {
+          body.model_acquire_enabled = false;
         }
         try { localStorage.setItem(SAVED, JSON.stringify({ ...body, label: undefined, _schema: SAVED_SCHEMA })); } catch {}
         setBusy(true);
@@ -6460,23 +6510,28 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             field("fit_seconds", "预测程序 fit 超时（秒）", { type: "number", min: 10, step: 60 }, "单次裁判拟合 fit(history) 允许的最长时间（高并发建议 ≥ 600）"),
             field("forecast_seconds", "单次 forecast 超时（秒）", { type: "number", min: 5, step: 10 }, "单个预测起点调用 forecast 的最长耗时（默认 60）"),
             field("total_seconds", "单任务评分总时限（秒）", { type: "number", min: 30, step: 120 }, "单任务 fit 加全部 forecast 评测的总时限（默认 1800）")))),
-        suiteNotReady ? h(Alert, { tone: "warning" },
+        trainNotReady ? h(Alert, { tone: "warning" },
           h("div", null,
-            h("b", null,
-              suite?.train_data_ready === true && (suite?.holdout_missing_datasets || []).length
-                ? "当前任务组缺少留出 / LODO 验证数据，暂不可启动："
-                : "当前任务组本地数据尚未就绪，暂不可启动："),
-            suiteMissing.length ? suiteMissing.join("、") : "请先准备对应数据集"),
+            h("b", null, "当前任务组本地训练数据尚未就绪，暂不可启动："),
+            (trainMissing.length ? trainMissing : suiteMissing).length
+              ? (trainMissing.length ? trainMissing : suiteMissing).join("、")
+              : "请先准备对应数据集"),
           suiteFetchCmds.length ? h("div", { className: "eg-suite-fetch-cmds", style: { marginTop: "6px" } },
             suiteFetchCmds.map((cmd) => h("div", { key: cmd }, h("code", { className: "eg-mono" }, cmd)))) : null) : null,
+        holdoutNotReady ? h(Alert, { tone: "warning" },
+          h("div", null,
+            h("b", null, "提示：留出 / LODO 验证数据尚未就绪（不阻塞当前启动训练进化，后续留出验证前请拉取）："),
+            holdoutMissing.length ? holdoutMissing.join("、") : "请补充留出验证数据集"),
+          holdoutFetchCmds.length ? h("div", { className: "eg-suite-fetch-cmds", style: { marginTop: "6px" } },
+            holdoutFetchCmds.map((cmd) => h("div", { key: cmd }, h("code", { className: "eg-mono" }, cmd)))) : null) : null,
         problem ? h(Alert, { tone: "danger" }, problem) : null,
         h("div", { className: "eg-actions", style: { marginTop: "16px" } },
           h(Button, {
             variant: "primary",
-            disabled: busy || suiteNotReady,
-            title: suiteNotReady ? "请先拉取缺失数据集后再启动进化" : undefined,
+            disabled: busy || trainNotReady,
+            title: trainNotReady ? "请先拉取缺失训练数据集后再启动进化" : undefined,
             onClick: () => submit(),
-          }, busy ? "正在启动…" : suiteNotReady ? "需先拉取数据" : "开始进化"),
+          }, busy ? "正在启动…" : trainNotReady ? "需先拉取数据" : "开始进化"),
           h(Button, { onClick: () => go({ page: null }) }, "取消"),
           h("span", { className: "eg-hint" }, `${estimate}${checked("auto_resume") ? "停下后会自动继续。" : ""}`)));
     }

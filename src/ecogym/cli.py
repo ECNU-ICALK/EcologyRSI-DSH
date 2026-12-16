@@ -640,9 +640,10 @@ def _add_model_tool_args(parser: argparse.ArgumentParser) -> None:
 def _model_tool_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     from .episodes.models import parse_id_tuple
 
+    mt_enabled = bool(getattr(args, "model_tools", False))
     return {
-        "model_tools_enabled": bool(getattr(args, "model_tools", False)),
-        "model_acquire_enabled": bool(getattr(args, "model_acquire_enabled", True)),
+        "model_tools_enabled": mt_enabled,
+        "model_acquire_enabled": bool(getattr(args, "model_acquire_enabled", True)) if mt_enabled else False,
         "model_pretrained_enabled": bool(getattr(args, "model_pretrained_enabled", False)),
         "model_training_enabled": bool(getattr(args, "model_training_enabled", True)),
         "enabled_models": parse_id_tuple(getattr(args, "enabled_models", "")),
@@ -652,18 +653,6 @@ def _model_tool_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def _model_tool_kwargs_for(config_cls: Any, args: argparse.Namespace) -> dict[str, Any]:
-    from dataclasses import fields as dataclass_fields
-    from dataclasses import is_dataclass
-
-    kwargs = _model_tool_kwargs(args)
-    if is_dataclass(config_cls) and "model_acquire_enabled" not in {
-        f.name for f in dataclass_fields(config_cls)
-    }:
-        kwargs.pop("model_acquire_enabled", None)
-    return kwargs
-
-
 def cmd_episode_run(args: argparse.Namespace) -> int:
     from .episodes.runner import EpisodeConfig, run_episode
 
@@ -671,7 +660,7 @@ def cmd_episode_run(args: argparse.Namespace) -> int:
                            model=args.model, reasoning_effort=getattr(args, "reasoning_effort", None),
                            label=args.label, keep=args.keep,
                            limits=_limits_from_args(args), timeouts=_timeouts_from_args(args),
-                           local_selection=args.local_selection, **_model_tool_kwargs_for(EpisodeConfig, args))
+                           local_selection=args.local_selection, **_model_tool_kwargs(args))
     print(f"episode on {args.task} with harness {args.harness}, {args.minutes:g} min; this runs the agent end to end")
     result = run_episode(config, args.ledger)
     if args.json:
@@ -914,7 +903,7 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
                               relay_stages=args.relay_stages,
                               relay_batch=args.relay_batch,
                               relay_candidates=args.relay_candidates,
-                              **_model_tool_kwargs_for(EvolveConfig, args))
+                              **_model_tool_kwargs(args))
     evolution = Evolution(config, args.ledger, on_event=None if args.json else _progress)
     if run_id is not None:
         try:  # claim only after checking the environment that will resume it

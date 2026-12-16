@@ -14,10 +14,10 @@
     "sm": null
   },
   "synthetic_smoke": false,
-  "results_dir": "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/results_v2_control",
-  "summary_md": "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/results_v2_control/BENCHMARK_SUMMARY.md",
-  "summary_json": "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/results_v2_control/benchmark_summary.json",
-  "plots_dir": "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/results_v2_control/plots",
+  "results_dir": "benchmarks/external_baselines/results_v2_control",
+  "summary_md": "benchmarks/external_baselines/results_v2_control/BENCHMARK_SUMMARY.md",
+  "summary_json": "benchmarks/external_baselines/results_v2_control/benchmark_summary.json",
+  "plots_dir": "benchmarks/external_baselines/results_v2_control/plots",
   "data_report": {
     "microcosm": {
       "tier": "tier1_bundled_microcosm",
@@ -27,7 +27,7 @@
         "microcosm_algae_b1_2026_v2": {
           "dataset": "microcosm_algae_b1_2026_v2",
           "ok": true,
-          "path": "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/src/ecogym/domains/microcosm/data",
+          "path": "src/ecogym/domains/microcosm/data",
           "file_count": 3,
           "episodes_found": [
             "data"
@@ -37,7 +37,7 @@
         "microcosm_algae_b2_2026_v2": {
           "dataset": "microcosm_algae_b2_2026_v2",
           "ok": true,
-          "path": "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/src/ecogym/domains/microcosm/data",
+          "path": "src/ecogym/domains/microcosm/data",
           "file_count": 3,
           "episodes_found": [
             "data"
@@ -49,13 +49,13 @@
     "greenhouse": {
       "tier": "tier2_real_agc_staged",
       "ok": true,
-      "data_root": "/Users/jiezhou/.ecologyrsi-dsh/data",
+      "data_root": "$ECOGYM_DATA_ROOT",
       "synthetic_smoke": false,
       "datasets": {
         "agc_cucumber_2018": {
           "dataset": "agc_cucumber_2018",
           "ok": true,
-          "path": "/Users/jiezhou/.ecologyrsi-dsh/data/greenhouse/agc_cucumber_2018",
+          "path": "$ECOGYM_DATA_ROOT/greenhouse/agc_cucumber_2018",
           "file_count": 37,
           "episodes_found": [
             "AiCU",
@@ -70,7 +70,7 @@
         "agc_tomato_2019": {
           "dataset": "agc_tomato_2019",
           "ok": true,
-          "path": "/Users/jiezhou/.ecologyrsi-dsh/data/greenhouse/agc_tomato_2019",
+          "path": "$ECOGYM_DATA_ROOT/greenhouse/agc_tomato_2019",
           "file_count": 43,
           "episodes_found": [
             "AICU",
@@ -91,11 +91,11 @@
     {
       "label": "Suite: microcosm_cpu (standard, deterministic 1-seed)",
       "cmd": [
-        "/Users/jiezhou/.cache/uv/builds-v0/.tmpbhJhDh/bin/python",
+        "python3",
         "-u",
-        "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/microcosm_cpu.py",
+        "benchmarks/external_baselines/microcosm_cpu.py",
         "--results-dir",
-        "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/results_v2_control",
+        "benchmarks/external_baselines/results_v2_control",
         "--protocol",
         "v2",
         "--probe-sample-size",
@@ -128,11 +128,11 @@
     {
       "label": "Suite: microcosm_cpu (standard, stochastic 3-seed)",
       "cmd": [
-        "/Users/jiezhou/.cache/uv/builds-v0/.tmpbhJhDh/bin/python",
+        "python3",
         "-u",
-        "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/microcosm_cpu.py",
+        "benchmarks/external_baselines/microcosm_cpu.py",
         "--results-dir",
-        "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/results_v2_control",
+        "benchmarks/external_baselines/results_v2_control",
         "--protocol",
         "v2",
         "--probe-sample-size",
@@ -165,11 +165,11 @@
     {
       "label": "Suite: greenhouse_cpu (standard, deterministic 1-seed)",
       "cmd": [
-        "/Users/jiezhou/.cache/uv/builds-v0/.tmpbhJhDh/bin/python",
+        "python3",
         "-u",
-        "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/greenhouse_cpu.py",
+        "benchmarks/external_baselines/greenhouse_cpu.py",
         "--results-dir",
-        "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/results_v2_control",
+        "benchmarks/external_baselines/results_v2_control",
         "--protocol",
         "v2",
         "--probe-sample-size",
@@ -177,7 +177,7 @@
         "--mode",
         "standard",
         "--data-root",
-        "/Users/jiezhou/.ecologyrsi-dsh/data",
+        "$ECOGYM_DATA_ROOT",
         "--n-jobs",
         "6",
         "--seed",
@@ -202,11 +202,11 @@
     {
       "label": "Suite: greenhouse_cpu (standard, stochastic 3-seed)",
       "cmd": [
-        "/Users/jiezhou/.cache/uv/builds-v0/.tmpbhJhDh/bin/python",
+        "python3",
         "-u",
-        "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/greenhouse_cpu.py",
+        "benchmarks/external_baselines/greenhouse_cpu.py",
         "--results-dir",
-        "/Users/jiezhou/Desktop/\u5de5\u4f5c/\u9879\u76ee\u7533\u8bf7/\u519c\u4e1a-\u751f\u6001\u4e16\u754c\u6a21\u578b/EcologyRSI-DSH/benchmarks/external_baselines/results_v2_control",
+        "benchmarks/external_baselines/results_v2_control",
         "--protocol",
         "v2",
         "--probe-sample-size",
@@ -214,7 +214,7 @@
         "--mode",
         "standard",
         "--data-root",
-        "/Users/jiezhou/.ecologyrsi-dsh/data",
+        "$ECOGYM_DATA_ROOT",
         "--n-jobs",
         "6",
         "--seed",

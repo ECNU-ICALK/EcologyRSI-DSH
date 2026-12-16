@@ -47,6 +47,7 @@ _FAMILY_LABELS: dict[str, str] = {
     "deep_tabular": "深度表格网络 (TabM/RealMLP)",
     "sciml_neural": "科学计算神经动力学模型 (MiRNN/NSM-UDE)",
     "standalone_artifact": "独立训练模型制品 (Standalone Artifact)",
+    "custom_model": "自定义因果模型 (fit_custom_model/predict_custom_model)",
 }
 
 _FAMILY_TOKENS: tuple[tuple[str, frozenset[str]], ...] = (
@@ -115,7 +116,13 @@ _FAMILY_TOKENS: tuple[tuple[str, frozenset[str]], ...] = (
 _LINALG_SOLVERS = frozenset({"solve", "lstsq", "cho_solve", "pinv"})
 _ECOGYM_MODEL_CALLS = frozenset({"forecast_tsfm", "fit_tabular", "fit_sequence"})
 _ECOGYM_ARTIFACT_CALLS = frozenset({"predict_artifact", "load_artifact_tensors"})
-_MODE_B_RUNTIME_FAMILIES = frozenset({"tsfm_foundation", "tabfm_foundation", "standalone_artifact"})
+_ECOGYM_CUSTOM_MODEL_CALLS = frozenset({"fit_custom_model", "predict_custom_model"})
+_MODE_B_RUNTIME_FAMILIES = frozenset({
+    "tsfm_foundation",
+    "tabfm_foundation",
+    "standalone_artifact",
+    "custom_model",
+})
 
 _UNKNOWN_CONST = object()
 _DICT_MUTATING_METHODS = frozenset({"update", "pop", "popitem", "clear", "setdefault"})
@@ -765,7 +772,7 @@ def extract_model_families(
     seen_tokens: set[str] = set()
     has_linalg_solve = False
     uses_ecogym_models = False
-    all_em_fns = _ECOGYM_MODEL_CALLS | _ECOGYM_ARTIFACT_CALLS | {
+    all_em_fns = _ECOGYM_MODEL_CALLS | _ECOGYM_ARTIFACT_CALLS | _ECOGYM_CUSTOM_MODEL_CALLS | {
         "list_available",
         "predict_tabular",
         "predict_tabular_batch",
@@ -865,6 +872,10 @@ def extract_model_families(
                 had_active_em_call = True
                 uses_ecogym_models = True
                 families.add("standalone_artifact")
+            elif fn_name in _ECOGYM_CUSTOM_MODEL_CALLS:
+                had_active_em_call = True
+                uses_ecogym_models = True
+                families.add("custom_model")
             elif fn_name in _ECOGYM_MODEL_CALLS:
                 matched_spec = False
                 for candidate_id in resolved_vals:
@@ -2188,7 +2199,13 @@ def operator_schedule_section(
     all_used = sorted({str(f) for f in used_families if f} | set(inc_fams))
     sat_fams = sorted({str(f) for f in saturated_families if f})
     mode_b_fams = frozenset({
-        "tsfm_foundation", "tabfm_foundation", "deep_ts", "deep_tabular", "sciml_neural", "standalone_artifact",
+        "tsfm_foundation",
+        "tabfm_foundation",
+        "deep_ts",
+        "deep_tabular",
+        "sciml_neural",
+        "standalone_artifact",
+        "custom_model",
     })
     mode_b_unexplored = mode_b and not (set(all_used) & mode_b_fams)
     need_standalone_ablation = (

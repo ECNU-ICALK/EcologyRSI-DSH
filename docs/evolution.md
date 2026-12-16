@@ -1,6 +1,6 @@
 # Harness 自进化：内循环、外循环与两类积累
 
-ecogym 0.3.6 · 本文说明 `episodes/`（内循环）、`evolution/`（外循环）、`task/suite.py`（任务组）、`evaluation/suite.py`（多任务比较）和 `episodes/export.py`（训练数据）的设计与用法。
+ecogym 0.6.0 · 本文说明 `episodes/`（内循环）、`evolution/`（外循环）、`task/suite.py`（任务组）、`evaluation/suite.py`（多任务比较）和 `episodes/export.py`（训练数据）的设计与用法。
 
 ## 1. 一句话
 

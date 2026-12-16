@@ -24,8 +24,10 @@ import json
 import math
 import os
 import secrets
+import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -33,7 +35,7 @@ import threading
 import time
 import uuid
 import zipfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -817,6 +819,111 @@ def _build_sparse_causal_windows(
     return windows
 
 
+def _wait_fd_readable(fd: int, timeout: float) -> bool:
+    """Wait until POSIX file descriptor ``fd`` is readable/EOF (supports ``fd >= 1024`` via ``poll``)."""
+
+    wait = max(0.0, float(timeout))
+    if fd < 1024:
+        try:
+            rlist, _, _ = select.select([fd], [], [], wait)
+            return bool(rlist)
+        except InterruptedError:
+            return False
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        try:
+            return bool(poller.poll(wait * 1000.0))
+        except InterruptedError:
+            return False
+    try:
+        rlist, _, _ = select.select([fd], [], [], wait)
+        return bool(rlist)
+    except InterruptedError:
+        return False
+
+
+def _read_pipe_line_bounded(
+    stream: Any,
+    buf: bytearray,
+    *,
+    timeout: float,
+    cancel: threading.Event | None,
+    on_cancel: Callable[[], None],
+    cancel_msg: str,
+    poll_interval: float = 0.1,
+) -> tuple[bool, bytes | Exception | None]:
+    """Read one ``\\n``-terminated line with bounded timeout/cancel using ``select`` on POSIX pipes.
+
+    Avoids spawning a per-call OS reader thread on POSIX pipes (falls back to a daemon thread only
+    for non-POSIX or mock streams without a pipe file descriptor).
+    """
+
+    eff_timeout = max(0.5, float(timeout))
+    deadline = time.monotonic() + eff_timeout
+    fd = -1
+    if os.name == "posix":
+        with contextlib.suppress(Exception):
+            cand_fd = stream.fileno()
+            if isinstance(cand_fd, int) and cand_fd >= 0 and stat.S_ISFIFO(os.fstat(cand_fd).st_mode):
+                fd = cand_fd
+
+    if fd >= 0:
+        while True:
+            nl = buf.find(b"\n")
+            if nl != -1:
+                line = bytes(buf[: nl + 1])
+                del buf[: nl + 1]
+                return True, line
+            if cancel is not None and cancel.is_set():
+                on_cancel()
+                raise RuntimeError(cancel_msg)
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return False, None
+            try:
+                ready = _wait_fd_readable(fd, min(poll_interval, rem))
+            except (OSError, ValueError) as exc:
+                return True, exc
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except InterruptedError:
+                continue
+            except OSError as exc:
+                return True, exc
+            if not chunk:
+                if buf:
+                    line = bytes(buf)
+                    buf.clear()
+                    return True, line
+                return True, b""
+            buf.extend(chunk)
+
+    reply_box: list[bytes | Exception] = []
+
+    def _reader(src: Any, box: list[bytes | Exception]) -> None:
+        try:
+            box.append(src.readline())
+        except Exception as exc:
+            box.append(exc)
+
+    t = threading.Thread(target=_reader, args=(stream, reply_box), daemon=True)
+    t.start()
+    while t.is_alive():
+        if cancel is not None and cancel.is_set():
+            on_cancel()
+            raise RuntimeError(cancel_msg)
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            break
+        t.join(timeout=min(poll_interval, rem))
+    if t.is_alive():
+        return False, None
+    return True, (reply_box[0] if reply_box else b"")
+
+
 class _ResidentWorker:
     """Manages one persistent ``worker_main.py`` subprocess with JSON-line control + ``.npz`` IPC."""
 
@@ -834,6 +941,8 @@ class _ResidentWorker:
         self._on_reset = on_reset
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
+        self._stdout_buf = bytearray()
+        self._pending_recycle = False
         self._stderr_lock = threading.Lock()
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=128)
         self._stderr_thread: threading.Thread | None = None
@@ -866,29 +975,15 @@ class _ResidentWorker:
     ) -> tuple[bool, bytes | Exception | None]:
         """Read one line from ``stream`` polling ``cancel`` and ``timeout``; returns ``(completed, value)``."""
 
-        reply_box: list[bytes | Exception] = []
-
-        def _reader(src: Any, box: list[bytes | Exception]) -> None:
-            try:
-                box.append(src.readline())
-            except Exception as exc:
-                box.append(exc)
-
-        t = threading.Thread(target=_reader, args=(stream, reply_box), daemon=True)
-        t.start()
-        eff_timeout = max(0.5, float(timeout))
-        deadline = time.monotonic() + eff_timeout
-        while t.is_alive():
-            if cancel is not None and cancel.is_set():
-                self._kill_locked(force=True)
-                raise RuntimeError("model broker call cancelled")
-            rem = deadline - time.monotonic()
-            if rem <= 0.0:
-                break
-            t.join(timeout=min(0.2, rem))
-        if t.is_alive():
-            return False, None
-        return True, (reply_box[0] if reply_box else b"")
+        return _read_pipe_line_bounded(
+            stream,
+            self._stdout_buf,
+            timeout=timeout,
+            cancel=cancel,
+            on_cancel=lambda: self._kill_locked(force=True),
+            cancel_msg="model broker call cancelled",
+            poll_interval=0.2,
+        )
 
     def _start_locked(
         self,
@@ -901,6 +996,7 @@ class _ResidentWorker:
                 return
             self._kill_locked()
         self.ipc_root.mkdir(parents=True, exist_ok=True)
+        self._stdout_buf.clear()
         with self._stderr_lock:
             self._stderr_tail.clear()
         env = dict(os.environ)
@@ -949,6 +1045,7 @@ class _ResidentWorker:
     def _kill_locked(self, *, force: bool = False) -> None:
         proc = self._proc
         self._proc = None
+        self._stdout_buf.clear()
         stderr_thread = self._stderr_thread
         self._stderr_thread = None
         if proc is None:
@@ -1019,7 +1116,24 @@ class _ResidentWorker:
                 self._kill_locked()
                 return {"closed": 0}
         finally:
+            if self._pending_recycle:
+                self._pending_recycle = False
+                self._kill_locked()
             self._lock.release()
+
+    def recycle(self) -> bool:
+        """Stop an idle worker immediately so fresh ``site-packages`` are picked up, or defer if busy."""
+
+        if self._lock.acquire(blocking=False):
+            try:
+                self._pending_recycle = False
+                was_alive = self.is_alive()
+                self._kill_locked()
+                return was_alive
+            finally:
+                self._lock.release()
+        self._pending_recycle = True
+        return False
 
     def call(
         self,
@@ -1041,6 +1155,13 @@ class _ResidentWorker:
                 )
             acquired = self._lock.acquire(timeout=min(0.2, rem))
         try:
+            if self._pending_recycle and payload.get("op") not in (
+                "predict_tabular",
+                "predict_tabular_batch",
+                "predict_sequence",
+            ):
+                self._pending_recycle = False
+                self._kill_locked()
             for attempt in range(2):
                 if cancel is not None and cancel.is_set():
                     raise RuntimeError("model broker call cancelled")
@@ -1776,6 +1897,7 @@ class _SandboxedInferenceWorker:
         self._profile_path = self._base_dir / "infer.sb"
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
+        self._stdout_buf = bytearray()
         self._stderr_lock = threading.Lock()
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=64)
         self._stderr_thread: threading.Thread | None = None
@@ -1802,32 +1924,20 @@ class _SandboxedInferenceWorker:
     def _read_line_bounded(
         self, stream: Any, *, timeout: float, cancel: threading.Event | None = None
     ) -> tuple[bool, bytes | Exception | None]:
-        box: list[bytes | Exception] = []
-
-        def _reader() -> None:
-            try:
-                box.append(stream.readline())
-            except Exception as exc:
-                box.append(exc)
-
-        t = threading.Thread(target=_reader, daemon=True)
-        t.start()
-        deadline = time.monotonic() + max(0.5, float(timeout))
-        while t.is_alive():
-            if cancel is not None and cancel.is_set():
-                self._kill_locked(force=True)
-                raise RuntimeError("sandboxed inference call cancelled")
-            rem = deadline - time.monotonic()
-            if rem <= 0.0:
-                break
-            t.join(timeout=min(0.1, rem))
-        if t.is_alive():
-            return False, None
-        return True, (box[0] if box else b"")
+        return _read_pipe_line_bounded(
+            stream,
+            self._stdout_buf,
+            timeout=timeout,
+            cancel=cancel,
+            on_cancel=lambda: self._kill_locked(force=True),
+            cancel_msg="sandboxed inference call cancelled",
+            poll_interval=0.1,
+        )
 
     def _kill_locked(self, *, force: bool = False) -> None:
         proc = self._proc
         self._proc = None
+        self._stdout_buf.clear()
         st_thread = self._stderr_thread
         self._stderr_thread = None
         if proc is None:
@@ -1862,6 +1972,7 @@ class _SandboxedInferenceWorker:
             if self._proc.poll() is None:
                 return
             self._kill_locked()
+        self._stdout_buf.clear()
         with self._stderr_lock:
             self._stderr_tail.clear()
         rt = _sandbox_runtime_for(self._python_exe)
@@ -2029,8 +2140,10 @@ class ModelBroker:
 
         self._sandbox_infer_lock = threading.Lock()
         self._sandbox_infer_lru: collections.OrderedDict[
-            tuple[str, str, str, str], _SandboxedInferenceWorker
+            tuple[Any, ...], _SandboxedInferenceWorker
         ] = collections.OrderedDict()
+        self._sandbox_infer_in_use: dict[int, int] = {}
+        self._sandbox_infer_retired: dict[int, _SandboxedInferenceWorker] = {}
 
         self._artifact_pred_lock = threading.Lock()
         self._artifact_pred_lru: collections.OrderedDict[
@@ -2293,6 +2406,144 @@ class ModelBroker:
         for worker in workers:
             worker.stop()
 
+    def _retire_sandbox_workers_locked(
+        self, workers: Sequence[_SandboxedInferenceWorker]
+    ) -> list[_SandboxedInferenceWorker]:
+        """Mark evicted/invalidated sandbox workers retired; return those immediately idle for ``.stop()``."""
+
+        to_stop: list[_SandboxedInferenceWorker] = []
+        seen: set[int] = set()
+        for w in workers:
+            wid = id(w)
+            if wid in seen:
+                continue
+            seen.add(wid)
+            if self._sandbox_infer_in_use.get(wid, 0) > 0:
+                self._sandbox_infer_retired[wid] = w
+            else:
+                self._sandbox_infer_retired.pop(wid, None)
+                to_stop.append(w)
+        return to_stop
+
+    @contextlib.contextmanager
+    def _borrow_sandbox_worker(
+        self,
+        key: tuple[Any, ...],
+        factory: Callable[[], _SandboxedInferenceWorker],
+    ) -> Iterator[_SandboxedInferenceWorker]:
+        """Borrow a sandboxed inference worker from the bounded ref-counted LRU.
+
+        Evicted workers with in-flight borrowers are NOT stopped until their final borrower
+        exits this context manager, eliminating eviction-vs-``_gpu_slot`` races while capping
+        resident GPU VRAM across both ``predict_custom_model`` and ``predict_artifact``.
+        """
+
+        evicted_to_stop: list[_SandboxedInferenceWorker] = []
+        worker: _SandboxedInferenceWorker | None = None
+        with self._sandbox_infer_lock:
+            if self._closed:
+                raise RuntimeError("ModelBroker is shut down")
+            existing = self._sandbox_infer_lru.get(key)
+            if existing is not None and not existing._closed:
+                self._sandbox_infer_lru.move_to_end(key)
+                wid = id(existing)
+                self._sandbox_infer_in_use[wid] = self._sandbox_infer_in_use.get(wid, 0) + 1
+                worker = existing
+            elif existing is not None:
+                self._sandbox_infer_lru.pop(key, None)
+
+        if worker is None:
+            candidate = factory()
+            redundant: _SandboxedInferenceWorker | None = None
+            with self._sandbox_infer_lock:
+                if self._closed:
+                    redundant = candidate
+                else:
+                    raced = self._sandbox_infer_lru.get(key)
+                    if raced is not None and not raced._closed:
+                        self._sandbox_infer_lru.move_to_end(key)
+                        wid = id(raced)
+                        self._sandbox_infer_in_use[wid] = self._sandbox_infer_in_use.get(wid, 0) + 1
+                        worker = raced
+                        redundant = candidate
+                    else:
+                        if raced is not None:
+                            self._sandbox_infer_lru.pop(key, None)
+                        self._sandbox_infer_lru[key] = candidate
+                        self._sandbox_infer_lru.move_to_end(key)
+                        wid = id(candidate)
+                        self._sandbox_infer_in_use[wid] = self._sandbox_infer_in_use.get(wid, 0) + 1
+                        worker = candidate
+                        evicted: list[_SandboxedInferenceWorker] = []
+                        while len(self._sandbox_infer_lru) > _SANDBOX_INFER_LRU_MAX:
+                            victim_key = None
+                            for cand_key, cand_w in self._sandbox_infer_lru.items():
+                                if cand_key == key:
+                                    continue
+                                if self._sandbox_infer_in_use.get(id(cand_w), 0) == 0:
+                                    victim_key = cand_key
+                                    break
+                            if victim_key is None:
+                                for cand_key in self._sandbox_infer_lru:
+                                    if cand_key != key:
+                                        victim_key = cand_key
+                                        break
+                            if victim_key is None:
+                                break
+                            evicted.append(self._sandbox_infer_lru.pop(victim_key))
+                        evicted_to_stop = self._retire_sandbox_workers_locked(evicted)
+            if redundant is not None:
+                with contextlib.suppress(Exception):
+                    redundant.stop()
+            if worker is None:
+                raise RuntimeError("ModelBroker is shut down")
+            for old_w in evicted_to_stop:
+                with contextlib.suppress(Exception):
+                    old_w.stop()
+
+        try:
+            yield worker
+        finally:
+            retired_to_stop: _SandboxedInferenceWorker | None = None
+            with self._sandbox_infer_lock:
+                wid = id(worker)
+                rem = self._sandbox_infer_in_use.get(wid, 0) - 1
+                if rem <= 0:
+                    self._sandbox_infer_in_use.pop(wid, None)
+                    retired_to_stop = self._sandbox_infer_retired.pop(wid, None)
+                else:
+                    self._sandbox_infer_in_use[wid] = rem
+            if retired_to_stop is not None:
+                with contextlib.suppress(Exception):
+                    retired_to_stop.stop()
+
+    def recycle_workers_after_package_install(self) -> dict[str, int]:
+        """Recycle warm resident & sandbox workers so newly installed packages become visible."""
+
+        recycled_resident = 0
+        deferred_resident = 0
+        with self._worker_lock:
+            workers = [w for w in (self._worker, self._gpu_worker) if w is not None]
+        for w in workers:
+            if w.recycle():
+                recycled_resident += 1
+            elif w._pending_recycle:
+                deferred_resident += 1
+        with self._sandbox_infer_lock:
+            sb_workers = list(self._sandbox_infer_lru.values())
+            self._sandbox_infer_lru.clear()
+            to_stop = self._retire_sandbox_workers_locked(sb_workers)
+            deferred_sb = len(sb_workers) - len(to_stop)
+        for sb_w in to_stop:
+            with contextlib.suppress(Exception):
+                sb_w.stop()
+        return {
+            "resident_recycled": recycled_resident,
+            "resident_deferred": deferred_resident,
+            "sandbox_recycled": len(to_stop),
+            "sandbox_deferred": max(0, deferred_sb),
+        }
+
     def _cleanup_custom_handle_records(self, records: Sequence[Mapping[str, Any]]) -> None:
         scratch_parent = _sandbox.scratch_root()
         for rec in records:
@@ -2323,6 +2574,13 @@ class ModelBroker:
             for ln in lanes:
                 self._pending_close_sessions.setdefault(ln, set()).add(sid)
         if custom_records:
+            with self._sandbox_infer_lock:
+                sess_keys = [k for k in self._sandbox_infer_lru if len(k) >= 2 and k[0] == "custom" and k[1] == sid]
+                evicted = [self._sandbox_infer_lru.pop(k) for k in sess_keys]
+                to_stop = self._retire_sandbox_workers_locked(evicted)
+            for sb_w in to_stop:
+                with contextlib.suppress(Exception):
+                    sb_w.stop()
             self._cleanup_custom_handle_records(custom_records)
         return self._flush_pending_closes(blocking=False)
 
@@ -2343,7 +2601,13 @@ class ModelBroker:
         with self._sandbox_infer_lock:
             sb_workers = list(self._sandbox_infer_lru.values())
             self._sandbox_infer_lru.clear()
-        for sb_w in sb_workers:
+            to_stop = self._retire_sandbox_workers_locked(sb_workers)
+            for wid, rw in list(self._sandbox_infer_retired.items()):
+                if self._sandbox_infer_in_use.get(wid, 0) <= 0:
+                    self._sandbox_infer_retired.pop(wid, None)
+                    if rw not in to_stop:
+                        to_stop.append(rw)
+        for sb_w in to_stop:
             with contextlib.suppress(Exception):
                 sb_w.stop()
         with self._handles_lock:
@@ -3552,7 +3816,6 @@ class ModelBroker:
                     "weights_file": wf,
                     "device_used": str(fit_meta.get("device_used") or "cpu"),
                     "allow_gpu": allow_gpu,
-                    "worker": None,
                 },
             )
             handle_dir = None  # ownership transferred to session handle table
@@ -3586,7 +3849,6 @@ class ModelBroker:
             if live_rec is None or live_rec.get("kind") != "custom":
                 raise KeyError(f"unknown or expired custom model handle {handle!r}")
             fit_fp = str(live_rec["fp"])
-            ro_dir = Path(str(live_rec["ro_dir"]))
             weights_file = str(live_rec["weights_file"])
             allow_gpu = bool(live_rec.get("allow_gpu", False))
 
@@ -3620,28 +3882,29 @@ class ModelBroker:
                 return {k: list(v) for k, v in c_meta["forecasts"].items()}, True
             return c_arrays["predictions"].copy(), True
 
-        worker: _SandboxedInferenceWorker
-        with self._handles_lock:
-            live_rec = self._session_handles.get(sid, {}).get(hid)
-            if live_rec is None or live_rec.get("kind") != "custom":
-                raise KeyError(f"unknown or expired custom model handle {handle!r}")
-            existing = live_rec.get("worker")
-            if isinstance(existing, _SandboxedInferenceWorker) and not existing._closed:
-                worker = existing
-            else:
-                ro_files = {p.name: p for p in ro_dir.iterdir() if p.is_file() and not p.is_symlink()}
-                worker = _SandboxedInferenceWorker(
-                    python_exe=self._resolve_worker_python(),
-                    ro_files=ro_files,
-                    runner_filename="_ecogym_custom_pred_runner.py",
-                    extra_args=["--weights-file", weights_file],
-                    allow_gpu=allow_gpu,
-                    prefix=f"ecogym-sbox-cust-{hid[-8:]}-",
-                )
-                live_rec["worker"] = worker
+        py_exe = self._resolve_worker_python()
+        worker_key = ("custom", sid, hid, fit_fp, str(py_exe))
+
+        def _make_custom_worker() -> _SandboxedInferenceWorker:
+            with self._handles_lock:
+                live = self._session_handles.get(sid, {}).get(hid)
+                if live is None or live.get("kind") != "custom":
+                    raise KeyError(f"unknown or expired custom model handle {handle!r}")
+                live_ro = Path(str(live["ro_dir"]))
+                if not live_ro.is_dir():
+                    raise KeyError(f"unknown or expired custom model handle {handle!r}")
+                ro_files = {p.name: p for p in live_ro.iterdir() if p.is_file() and not p.is_symlink()}
+            return _SandboxedInferenceWorker(
+                python_exe=py_exe,
+                ro_files=ro_files,
+                runner_filename="_ecogym_custom_pred_runner.py",
+                extra_args=["--weights-file", weights_file],
+                allow_gpu=allow_gpu,
+                prefix=f"ecogym-sbox-cust-{hid[-8:]}-",
+            )
 
         slot_cm = _gpu_slot(cancel=cancel) if allow_gpu else _cpu_model_slot(cancel=cancel)
-        with slot_cm:
+        with self._borrow_sandbox_worker(worker_key, _make_custom_worker) as worker, slot_cm:
             res, out_arrays = worker.predict(in_arrays, spec=spec_dict, timeout=timeout, cancel=cancel)
 
         if res.get("output_kind") == "forecasts":
@@ -3807,26 +4070,25 @@ class ModelBroker:
         finally:
             _safe_rmtree_child(out_dir, self._ipc_root)
 
-    def _get_sandbox_model_def_worker(
+    def _borrow_sandbox_model_def_worker(
         self,
         *,
         digest: str,
         weights_path: Path,
         manifest: Mapping[str, Any],
         device: str,
-    ) -> _SandboxedInferenceWorker:
+    ):
+        py_exe = self._resolve_worker_python()
         key = (
+            "model_def",
             str(digest),
             str(manifest.get("weights_sha256") or ""),
             str(manifest.get("model_def_sha256") or ""),
             str(device),
+            str(py_exe),
         )
-        evicted: list[_SandboxedInferenceWorker] = []
-        with self._sandbox_infer_lock:
-            existing = self._sandbox_infer_lru.get(key)
-            if existing is not None and not existing._closed:
-                self._sandbox_infer_lru.move_to_end(key)
-                return existing
+
+        def _make_worker() -> _SandboxedInferenceWorker:
             art_dir = weights_path.parent
             ro_files: dict[str, Path | bytes] = {
                 "manifest.json": art_dir / "manifest.json",
@@ -3839,23 +4101,16 @@ class ModelBroker:
                 ef_path = art_dir / str(ef_name)
                 if ef_path.is_file() and not ef_path.is_symlink():
                     ro_files[str(ef_name)] = ef_path
-            worker = _SandboxedInferenceWorker(
-                python_exe=self._resolve_worker_python(),
+            return _SandboxedInferenceWorker(
+                python_exe=py_exe,
                 ro_files=ro_files,
                 runner_filename="_ecogym_infer_runner.py",
                 extra_args=(),
                 allow_gpu=(str(device).lower() != "cpu"),
                 prefix=f"ecogym-sbox-art-{digest[:10]}-",
             )
-            self._sandbox_infer_lru[key] = worker
-            self._sandbox_infer_lru.move_to_end(key)
-            while len(self._sandbox_infer_lru) > _SANDBOX_INFER_LRU_MAX:
-                _, old_w = self._sandbox_infer_lru.popitem(last=False)
-                evicted.append(old_w)
-        for old_w in evicted:
-            with contextlib.suppress(Exception):
-                old_w.stop()
-        return worker
+
+        return self._borrow_sandbox_worker(key, _make_worker)
 
     def predict_artifact(
         self,
@@ -3936,14 +4191,16 @@ class ModelBroker:
         if is_sandbox_py:
             if not manifest.get("model_def_file") or not info.get("model_def_path"):
                 raise ArtifactError(f"artifact {info['digest']}: sandbox_py inference requires verified model_def.py")
-            sb_worker = self._get_sandbox_model_def_worker(
-                digest=info["digest"],
-                weights_path=Path(weights_path),
-                manifest=manifest,
-                device=eff_device,
-            )
             slot_cm = _gpu_slot(cancel=cancel) if eff_device != "cpu" else _cpu_model_slot(cancel=cancel)
-            with slot_cm:
+            with (
+                self._borrow_sandbox_model_def_worker(
+                    digest=info["digest"],
+                    weights_path=Path(weights_path),
+                    manifest=manifest,
+                    device=eff_device,
+                ) as sb_worker,
+                slot_cm,
+            ):
                 res, out_arrays = sb_worker.predict(
                     in_arrays,
                     spec=(dict(spec) if spec else None),
@@ -4781,6 +5038,16 @@ def has_active_model_broker_sessions() -> bool:
         return bool(broker._http_sessions)
 
 
+def recycle_global_broker_workers() -> dict[str, int]:
+    """Recycle warm resident/sandbox workers on the global ``ModelBroker`` after package installation."""
+
+    with _GLOBAL_BROKER_LOCK:
+        broker = _GLOBAL_BROKER
+    if broker is None or broker._closed:
+        return {"resident_recycled": 0, "resident_deferred": 0, "sandbox_recycled": 0, "sandbox_deferred": 0}
+    return broker.recycle_workers_after_package_install()
+
+
 def shutdown_model_broker() -> None:
     """Cleanly terminate the resident model worker and loopback HTTP server (frees GPU VRAM)."""
 
@@ -4808,6 +5075,7 @@ __all__ = [
     "WarmupCircuitBreakerOpen",
     "get_model_broker",
     "has_active_model_broker_sessions",
+    "recycle_global_broker_workers",
     "shutdown_model_broker",
     "verify_cross_batch_independence",
     "write_broker_auth_file",

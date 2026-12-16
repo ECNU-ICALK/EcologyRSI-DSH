@@ -1236,24 +1236,24 @@ def _resolve_ast_str_values(
     return set()
 
 
-def _scan_python_model_calls(template_dir: Path) -> tuple[bool, list[str], list[str]]:
+def _scan_python_model_calls(template_dir: Path) -> tuple[bool, list[str], list[str], bool]:
     """Two-pass AST scan of Python files for ``ecogym_models`` imports and model/artifact arguments."""
 
     imports_models = False
+    has_custom_model = False
     model_ids: set[str] = set()
     artifact_digests: set[str] = set()
     if not template_dir.is_dir():
-        return False, [], []
+        return False, [], [], False
 
     model_call_names = {"forecast_tsfm", "fit_tabular", "fit_sequence"}
     artifact_call_names = {"predict_artifact", "load_artifact_tensors"}
-    all_call_names = model_call_names | artifact_call_names | {
+    custom_call_names = {"fit_custom_model", "predict_custom_model"}
+    all_call_names = model_call_names | artifact_call_names | custom_call_names | {
         "acquired_model_path",
-        "fit_custom_model",
         "list_acquired_models",
         "list_acquired_packages",
         "list_available",
-        "predict_custom_model",
         "predict_tabular",
         "predict_tabular_batch",
         "predict_sequence",
@@ -1312,11 +1312,18 @@ def _scan_python_model_calls(template_dir: Path) -> tuple[bool, list[str], list[
                 ]
                 for arg_node in arg_nodes:
                     artifact_digests.update(_resolve_ast_str_values(arg_node, name_vals, attr_vals))
+            elif fn_name in custom_call_names:
+                has_custom_model = True
 
-    return imports_models, sorted(model_ids), sorted(artifact_digests)
+    return imports_models, sorted(model_ids), sorted(artifact_digests), has_custom_model
 
 
-def _families_from_ids(model_ids: Iterable[str], has_artifacts: bool) -> set[str]:
+def _families_from_ids(
+    model_ids: Iterable[str],
+    has_artifacts: bool,
+    *,
+    has_custom_model: bool = False,
+) -> set[str]:
     fams: set[str] = set()
     for mid in model_ids:
         spec = ALL_MODEL_TOOLS.get(mid)
@@ -1324,6 +1331,8 @@ def _families_from_ids(model_ids: Iterable[str], has_artifacts: bool) -> set[str
             fams.add(spec.family)
     if has_artifacts:
         fams.add("standalone_artifact")
+    if has_custom_model:
+        fams.add("custom_model")
     return fams
 
 
@@ -1360,10 +1369,10 @@ def scan_harness_model_tools(harness_root: Path | str) -> dict[str, Any]:
         except (OSError, ValueError) as exc:
             manifest_error = f"failed to parse model_tools.json: {exc}"
 
-    imports_models, code_models, code_artifacts = _scan_python_model_calls(template_dir)
+    imports_models, code_models, code_artifacts, has_custom_model = _scan_python_model_calls(template_dir)
     all_models = sorted(set(pretrained_ids) | set(trainer_ids) | set(code_models))
     all_artifacts = sorted(set(artifact_digests) | set(code_artifacts))
-    families = sorted(_families_from_ids(all_models, bool(all_artifacts)))
+    families = sorted(_families_from_ids(all_models, bool(all_artifacts), has_custom_model=has_custom_model))
 
     return {
         "has_manifest": has_manifest,
@@ -1372,6 +1381,7 @@ def scan_harness_model_tools(harness_root: Path | str) -> dict[str, Any]:
         "manifest_error": manifest_error,
         "imports_ecogym_models": imports_models,
         "uses_model_tools": bool(has_manifest or imports_models),
+        "uses_custom_model": has_custom_model,
         "pretrained_ids": sorted(set(pretrained_ids)),
         "trainer_ids": sorted(set(trainer_ids)),
         "artifact_digests": all_artifacts,

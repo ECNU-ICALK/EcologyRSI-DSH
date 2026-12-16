@@ -262,9 +262,10 @@ MECHANISM_TAXONOMY: tuple[tuple[str, str, str, re.Pattern[str]], ...] = (
         "nonlinear_model",
         re.compile(
             r"(?<![A-Za-z0-9_])(fit_tabular|predict_tabular|fit_sequence|predict_sequence|"
+            r"fit_custom_model|predict_custom_model|custom_model|"
             r"patchtst_revin|dlinear_revin|itransformer_revin|timexer_revin|mirnn_masked|"
             r"nsm_ude_pulse|chronos_lora|tabm|realmlp|causal_model_training)(?![A-Za-z0-9_])"
-            r"|因果现训|按任务现训|序列训练器|表格训练器",
+            r"|因果现训|按任务现训|序列训练器|表格训练器|自定义因果模型",
             re.I,
         ),
     ),
@@ -898,7 +899,8 @@ def _active_ast_lines_and_mode_b_tags(
     mode_b_tags: set[str] = set()
     all_em_fns = {
         "forecast_tsfm", "fit_tabular", "predict_tabular", "predict_tabular_batch",
-        "fit_sequence", "predict_sequence", "predict_artifact", "load_artifact_tensors", "list_available",
+        "fit_sequence", "predict_sequence", "fit_custom_model", "predict_custom_model",
+        "predict_artifact", "load_artifact_tensors", "list_available",
     }
     simple_stmt_types = (
         ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Expr, ast.Return,
@@ -994,7 +996,7 @@ def _active_ast_lines_and_mode_b_tags(
                 mode_b_tags.add("standalone_model_artifact")
             elif fn_name == "forecast_tsfm":
                 mode_b_tags.add("pretrained_model_tool")
-            elif fn_name in ("fit_sequence", "predict_sequence"):
+            elif fn_name in ("fit_sequence", "predict_sequence", "fit_custom_model", "predict_custom_model"):
                 mode_b_tags.add("causal_model_training")
             elif fn_name == "fit_tabular":
                 matched_pre = False

@@ -210,22 +210,32 @@ class V16SuiteGatesAndCalibratedProbeGateTests(unittest.TestCase):
         self.assertFalse(v_mid_regress.passed)
         self.assertAlmostEqual(v_mid_regress.required_pass_rate or 0.0, 0.63)
 
-        # 5) Calibrated mode with strong incumbent (>= 0.70, e.g. 0.90) -> must stay >= 0.70
+        # 5) Calibrated mode with strong incumbent (>= 0.70, e.g. 0.90) -> non-regression floor
+        #    required = min(1.0, max(0.70, 0.90 - 0.02)) = 0.88: a 0.90 incumbent cannot regress to 0.72!
         v_strong_ok = evaluate_probe_gate(
-            {"t1": {"probe_passed": False, "probe_pass_rate": 0.72, "probe_status": "failed", "failed_probes": ["a"]}},
+            {"t1": {"probe_passed": False, "probe_pass_rate": 0.89, "probe_status": "failed", "failed_probes": ["a"]}},
             cal_gates,
             incumbent_pass_rate=0.90,
         )
         self.assertTrue(v_strong_ok.passed)
-        self.assertAlmostEqual(v_strong_ok.required_pass_rate or 0.0, 0.70)
+        self.assertAlmostEqual(v_strong_ok.required_pass_rate or 0.0, 0.88)
 
-        v_strong_fail = evaluate_probe_gate(
-            {"t1": {"probe_passed": False, "probe_pass_rate": 0.68, "probe_status": "failed", "failed_probes": ["a"]}},
+        v_strong_regress = evaluate_probe_gate(
+            {"t1": {"probe_passed": False, "probe_pass_rate": 0.72, "probe_status": "failed", "failed_probes": ["a"]}},
             cal_gates,
             incumbent_pass_rate=0.90,
         )
-        self.assertFalse(v_strong_fail.passed)
-        self.assertAlmostEqual(v_strong_fail.required_pass_rate or 0.0, 0.70)
+        self.assertFalse(v_strong_regress.passed)
+        self.assertAlmostEqual(v_strong_regress.required_pass_rate or 0.0, 0.88)
+
+        # Incumbent slightly above min_rate (0.71 - 0.02 = 0.69) is still floored at min_rate (0.70)
+        v_floor_fail = evaluate_probe_gate(
+            {"t1": {"probe_passed": False, "probe_pass_rate": 0.69, "probe_status": "failed", "failed_probes": ["a"]}},
+            cal_gates,
+            incumbent_pass_rate=0.71,
+        )
+        self.assertFalse(v_floor_fail.passed)
+        self.assertAlmostEqual(v_floor_fail.required_pass_rate or 0.0, 0.70)
 
         # 6) Always FAIL CLOSED on probe error or missing even when other tasks average 1.0!
         v_err = evaluate_probe_gate(

@@ -736,6 +736,7 @@ def acquired_model_path(repo_id: str, *, revision: str | None = None) -> str:
     state = _fetch_acquired_state()
     acq_dir_str = str(state.get("acquired_models_dir") or os.environ.get(ACQUIRED_MODELS_DIR_ENV, "")).strip()
     acq_root = Path(acq_dir_str).expanduser().resolve() if acq_dir_str else None
+    fallback_path = ""
     for entry in state.get("models") or []:
         if not isinstance(entry, dict) or entry.get("repo_id") != clean_repo:
             continue
@@ -747,7 +748,12 @@ def acquired_model_path(repo_id: str, *, revision: str | None = None) -> str:
                 resolved_lp = Path(local_path).expanduser().resolve()
                 if not resolved_lp.is_relative_to(acq_root):
                     raise ModelToolError(f"acquired model path for {{clean_repo!r}} escapes acquired_models_dir")
-            return local_path
+            if clean_rev or not entry.get("requested_revision"):
+                return local_path
+            if not fallback_path:
+                fallback_path = local_path
+    if fallback_path:
+        return fallback_path
     if acq_root is not None and not _is_judge_mode():
         owner, repo = clean_repo.split("/", 1)
         base_name = f"{{owner}}__{{repo}}"

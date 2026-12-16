@@ -541,7 +541,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         description="Download real public USGS hourly river and NEON EFI aquatics datasets into $ECOGYM_DATA_ROOT."
     )
     parser.add_argument("--dataset", choices=("usgs", "neon", "all"), default="all")
-    parser.add_argument("--root", type=Path, default=None, help="override ECOGYM_DATA_ROOT")
+    parser.add_argument("--root", "--dest", dest="root", type=Path, default=None, help="override ECOGYM_DATA_ROOT")
     parser.add_argument("--sites", type=str, default="", help="comma-separated USGS_* or NEON_* site IDs")
     parser.add_argument("--start-date", type=str, default="2023-01-01", help="start date YYYY-MM-DD (USGS)")
     parser.add_argument("--end-date", type=str, default="2024-12-31", help="end date YYYY-MM-DD (USGS)")

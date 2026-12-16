@@ -37,6 +37,9 @@ V15_CPU_NOTEBOOKS = (
     COLAB_DIR / "EcologyRSI_Colab_V15_Deliverable_HarnessOnly_CPU.ipynb",
 )
 ALL_V15_NOTEBOOKS = (V15_L4_NOTEBOOK, *V15_CPU_NOTEBOOKS)
+V16_MODE_A_NOTEBOOK = COLAB_DIR / "EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb"
+V16_MODE_B_NOTEBOOK = COLAB_DIR / "EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb"
+ALL_V16_NOTEBOOKS = (V16_MODE_A_NOTEBOOK, V16_MODE_B_NOTEBOOK)
 
 
 def _run_cli(*argv: str) -> tuple[int, str, str]:
@@ -657,6 +660,152 @@ class V15ColabNotebooksTests(unittest.TestCase):
                 self.assertFalse(base_cfg["model_training_enabled"])
                 for suite_id, cfg in domain_cfgs.items():
                     self.assertEqual(cfg["concurrency"], 4, f"{nb_path.name} {suite_id}")
+
+
+class V16AllDomainsColabNotebooksTests(unittest.TestCase):
+    """Validate both V16 AllDomains Colab notebooks (P0-1, P0-2, P1-9, P1-12)."""
+
+    def test_both_v16_notebooks_valid_json_zero_outputs_zero_secrets_and_ast_valid(self) -> None:
+        import re
+
+        secret_patterns = (
+            re.compile(r"\bsk-[A-Za-z0-9]{16,}"),
+            re.compile(r"\bhf_[A-Za-z0-9]{16,}"),
+            re.compile(r"\bghp_[A-Za-z0-9]{16,}"),
+            re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}"),
+        )
+        for nb_path in ALL_V16_NOTEBOOKS:
+            with self.subTest(notebook=nb_path.name):
+                self.assertTrue(nb_path.is_file(), f"Missing V16 notebook: {nb_path}")
+                nb = _load_notebook(nb_path)
+                self.assertIn("cells", nb)
+                self.assertGreaterEqual(len(nb["cells"]), 5)
+                code_cells = 0
+                for idx, cell in enumerate(nb["cells"]):
+                    src = "".join(cell.get("source", []))
+                    for pat in secret_patterns:
+                        self.assertIsNone(pat.search(src), f"Secret-like token found in {nb_path.name}:cell{idx}")
+                    if cell.get("cell_type") == "code":
+                        code_cells += 1
+                        self.assertEqual(cell.get("outputs", []), [], f"Non-empty outputs in {nb_path.name}:cell{idx}")
+                        self.assertIsNone(
+                            cell.get("execution_count"),
+                            f"Non-null execution_count in {nb_path.name}:cell{idx}",
+                        )
+                        tree = ast.parse(src, filename=f"{nb_path.name}:cell{idx}")
+                        compile(tree, f"{nb_path.name}:cell{idx}", "exec")
+                        # Also AST-validate embedded multiline Python helper strings
+                        for node in ast.walk(tree):
+                            if isinstance(node, ast.Assign):
+                                targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                                if (
+                                    isinstance(node.value, ast.Constant)
+                                    and isinstance(node.value.value, str)
+                                    and any(
+                                        name.endswith("_code") or name in ("trainer_check", "check_code")
+                                        for name in targets
+                                    )
+                                ):
+                                    ast.parse(node.value.value, filename=f"{nb_path.name}:cell{idx}:{targets[0]}")
+                self.assertGreaterEqual(code_cells, 4)
+                # EXPECTED_SRC_SHA must be a valid 64-hex SHA256 digest in Cell 2
+                cell2 = _cell_source(nb, 2)
+                m_sha = re.search(r'EXPECTED_SRC_SHA\s*=\s*"([0-9a-f]{64})"', cell2)
+                self.assertIsNotNone(m_sha, f"EXPECTED_SRC_SHA missing or invalid in {nb_path.name}")
+
+    def test_both_v16_notebooks_backup_and_restore_trajectories_and_verifications(self) -> None:
+        for nb_path in ALL_V16_NOTEBOOKS:
+            with self.subTest(notebook=nb_path.name):
+                nb = _load_notebook(nb_path)
+                cell3 = _cell_source(nb, 3)
+                # P0-1: Drive persistence of trajectories/ (workspace.tar.gz + *.npz + *.json) and verifications/
+                for marker in (
+                    "_is_compact_traj_artifact",
+                    "_restore_trajectories_from_drive",
+                    "workspace.tar.gz",
+                    "verifications",
+                    "verifications.tar.gz",
+                    "_SYNCED_TRAJ_STATE",
+                ):
+                    self.assertIn(marker, cell3, f"Missing P0-1 persistence marker {marker!r} in {nb_path.name}")
+
+    def test_v16_mode_a_cpu_notebook_cache_guard_gefs_and_5domain_configs(self) -> None:
+        nb = _load_notebook(V16_MODE_A_NOTEBOOK)
+        cell2 = _cell_source(nb, 2)
+        cell3 = _cell_source(nb, 3)
+        cell4 = _cell_source(nb, 4)
+
+        # P1-9: --include-gefs on aquatics fetch & strict all-5-domain + 15/15 readiness guard before caching
+        self.assertIn("--include-gefs", cell2)
+        self.assertIn("_all5_dirs_ok", cell2)
+        self.assertIn("_all_suites_full_ready", cell2)
+        self.assertIn("ecogym-data-all5.tar.gz", cell2)
+        self.assertIn('"mode": "v16_mode_a_c32"', cell3)
+
+        # P1-9: Clean stale V14/V15 comments and include 5domain/4domain configs with Mode A flags OFF
+        self.assertNotIn("V15:", cell4)
+        self.assertNotIn("concurrency=4", cell4)
+        base_cfg, domain_cfgs = _extract_cell4_configs(cell4)
+        self.assertFalse(base_cfg["model_tools_enabled"])
+        self.assertFalse(base_cfg["model_acquire_enabled"])
+        self.assertFalse(base_cfg["model_pretrained_enabled"])
+        self.assertFalse(base_cfg["model_training_enabled"])
+        for expected_suite in (
+            "ecology.world_model.5domain@1",
+            "ecology.world_model.4domain@1",
+            "ecology.control.cross_domain@1",
+            "microcosm.control.world_model@1",
+        ):
+            self.assertIn(expected_suite, domain_cfgs)
+            self.assertFalse(domain_cfgs[expected_suite]["model_tools_enabled"])
+            self.assertFalse(domain_cfgs[expected_suite]["model_acquire_enabled"])
+
+    def test_v16_mode_b_gpu_notebook_zero_prefetch_replay_autofetch_and_canary_security(self) -> None:
+        nb = _load_notebook(V16_MODE_B_NOTEBOOK)
+        full_text = "\n".join("".join(cell.get("source", [])) for cell in nb["cells"])
+        full_code = "\n".join(
+            "".join(cell.get("source", []))
+            for cell in nb["cells"]
+            if cell.get("cell_type") == "code"
+        )
+        # Zero pre-downloaded foundation models
+        self.assertNotIn("snapshot_download", full_text)
+        for forbidden in ("chronos-forecasting", "chronos3_cov", "tabicl", "tabpfn", "timesfm", "tirex-2"):
+            self.assertNotIn(forbidden, full_code, f"Forbidden token {forbidden!r} in Mode B V16 code")
+
+        cell3 = _cell_source(nb, 3)
+        cell4 = _cell_source(nb, 4)
+
+        # P1-9: Auto-fetch fallback when ecogym-data-all5.tar.gz is absent (Cell 3)
+        self.assertIn("ecogym.domains.aquatics.fetch", cell3)
+        self.assertIn("--include-gefs", cell3)
+        self.assertIn("ecogym.domains.hydrology.fetch", cell3)
+        self.assertIn("ecogym.domains.bioreactor.fetch", cell3)
+        self.assertIn("rdy_ok", cell3)
+
+        # P0-2: Restore acquired_registry.json and replay packages + HF repos before ecogym serve
+        self.assertIn("acquired_registry.json", cell3)
+        self.assertIn("install_model_package", cell3)
+        self.assertIn("download_model_weights", cell3)
+        self.assertIn("ACQUIRED_REPLAY_SUMMARY", cell3)
+        self.assertIn('"mode": "v16_mode_b_gpu_c16"', cell3)
+
+        # P1-12: Canary HF_TOKEN security check using custom_trainer_env(prog, allow_gpu=True)
+        self.assertIn("custom_trainer_env", cell3)
+        self.assertIn("hf_canary_secret_must_never_enter_sandbox", cell3)
+        self.assertIn("HUGGING_FACE_HUB_TOKEN", cell3)
+
+        # Cell 4 config: Mode B autonomous defaults
+        base_cfg, domain_cfgs = _extract_cell4_configs(cell4)
+        self.assertTrue(base_cfg["model_tools_enabled"])
+        self.assertTrue(base_cfg["model_acquire_enabled"])
+        self.assertFalse(base_cfg["model_pretrained_enabled"])
+        self.assertTrue(base_cfg["model_training_enabled"])
+        for suite_id, cfg in domain_cfgs.items():
+            self.assertTrue(cfg["model_tools_enabled"], suite_id)
+            self.assertTrue(cfg["model_acquire_enabled"], suite_id)
+            self.assertFalse(cfg["model_pretrained_enabled"], suite_id)
+            self.assertTrue(cfg["model_training_enabled"], suite_id)
 
 
 if __name__ == "__main__":

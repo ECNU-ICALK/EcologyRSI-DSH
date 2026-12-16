@@ -18,14 +18,17 @@ from __future__ import annotations
 import contextlib
 import copy
 import fnmatch
+import importlib.util
 import inspect
 import json
 import math
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -46,6 +49,14 @@ MAX_PACKAGES_PER_CALL = 8
 MAX_GLOB_PATTERNS = 64
 ACQUIRED_REGISTRY_SCHEMA = "ecogym.acquired-resources/1"
 PROTECTED_PACKAGES: frozenset[str] = frozenset({"ecogym"})
+_CORE_PROTECTED_PACKAGES: tuple[str, ...] = (
+    "torch",
+    "numpy",
+    "scipy",
+    "scikit-learn",
+    "onnxruntime",
+    "safetensors",
+)
 _DOWNLOAD_META_FILENAME = ".ecogym_download_meta.json"
 
 _FORBIDDEN_SPEC_SUBSTRINGS: tuple[str, ...] = (
@@ -85,6 +96,153 @@ _SYSTEM_UNSAFE_CHMOD_ROOTS: frozenset[Path] = frozenset({
 })
 
 _REGISTRY_LOCK = threading.Lock()
+_INSTALL_LOCK = threading.Lock()
+_DOWNLOAD_LOCK = threading.Lock()
+
+
+def _acquire_lock_bounded(
+    lock: threading.Lock,
+    *,
+    timeout: float,
+    cancel: threading.Event | None = None,
+) -> tuple[bool, bool]:
+    """Acquire ``lock`` with bounded ``timeout`` and ``cancel`` polling -> ``(acquired, cancelled)``."""
+
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    while True:
+        if cancel is not None and cancel.is_set():
+            return False, True
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return False, False
+        if lock.acquire(timeout=min(0.15, rem)):
+            if cancel is not None and cancel.is_set():
+                lock.release()
+                return False, True
+            return True, False
+
+
+def _run_subprocess_bounded(
+    cmd: Sequence[str],
+    *,
+    timeout: float,
+    cancel: threading.Event | None = None,
+) -> tuple[subprocess.CompletedProcess[str] | None, bool, bool]:
+    """Run ``cmd`` enforcing ``timeout`` and optional ``cancel`` -> ``(completed, timed_out, cancelled)``.
+
+    Uses ``subprocess.run(..., timeout=...)`` when ``cancel is None`` and a process-group
+    ``subprocess.Popen`` with reader threads + ``SIGKILL`` on timeout/cancel when ``cancel`` is set.
+    """
+
+    eff_timeout = max(0.5, float(timeout))
+    if cancel is None:
+        try:
+            proc = subprocess.run(
+                list(cmd),
+                capture_output=True,
+                text=True,
+                timeout=eff_timeout,
+            )
+            return proc, False, False
+        except subprocess.TimeoutExpired:
+            return None, True, False
+
+    if cancel.is_set():
+        return None, False, True
+
+    proc_p = subprocess.Popen(
+        list(cmd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+
+    def _drain(stream: Any, sink: list[str]) -> None:
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                sink.append(chunk)
+        except Exception:
+            return
+        finally:
+            with contextlib.suppress(OSError):
+                stream.close()
+
+    t_out = threading.Thread(target=_drain, args=(proc_p.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc_p.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    def _kill() -> None:
+        if proc_p.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(proc_p.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                proc_p.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc_p.wait(timeout=3.0)
+
+    deadline = time.monotonic() + eff_timeout
+    timed_out = False
+    cancelled = False
+    while proc_p.poll() is None:
+        if cancel.is_set():
+            cancelled = True
+            _kill()
+            break
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            timed_out = True
+            _kill()
+            break
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc_p.wait(timeout=min(0.15, rem))
+
+    t_out.join(timeout=1.0)
+    t_err.join(timeout=1.0)
+    if cancelled:
+        return None, False, True
+    if timed_out:
+        return None, True, False
+    return (
+        subprocess.CompletedProcess(
+            args=list(cmd),
+            returncode=int(proc_p.returncode or 0),
+            stdout="".join(out_chunks),
+            stderr="".join(err_chunks),
+        ),
+        False,
+        False,
+    )
+
+
+def _call_optional_kwargs(fn: Any, *args: Any, optional_kwargs: Mapping[str, Any], **kwargs: Any) -> Any:
+    """Pass entries of ``optional_kwargs`` only when accepted by ``fn``'s signature (mock-safe)."""
+
+    call_kw = dict(kwargs)
+    target = getattr(fn, "side_effect", None)
+    sig_fn = target if callable(target) else fn
+    try:
+        params = inspect.signature(sig_fn).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = False
+    for k, v in optional_kwargs.items():
+        if v is not None and (has_var_kw or k in params):
+            call_kw[k] = v
+    return fn(*args, **call_kw)
+
+
+def _model_registry_key(clean_repo: str, clean_rev: str | None) -> str:
+    return f"{clean_repo}@{clean_rev}" if clean_rev is not None else clean_repo
 
 
 def acquired_models_root() -> Path:
@@ -306,9 +464,15 @@ def _tree_stats(root: Path, *, exclude_names: frozenset[str] = frozenset()) -> t
     files_count = 0
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         if Path(dirpath) == root and exclude_names:
-            dirnames[:] = [d for d in dirnames if d not in exclude_names and not d.startswith(".staging-")]
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d not in exclude_names and not d.startswith(".staging-") and not d.startswith(".backup-")
+            ]
         else:
-            dirnames[:] = [d for d in dirnames if not d.startswith(".staging-")]
+            dirnames[:] = [
+                d for d in dirnames if not d.startswith(".staging-") and not d.startswith(".backup-")
+            ]
         base = Path(dirpath)
         for fname in filenames:
             if Path(dirpath) == root and fname in exclude_names:
@@ -410,16 +574,27 @@ class AcquiredResourceRegistry:
         clean_rev = validate_revision(revision)
         with _REGISTRY_LOCK:
             state = self._read_locked()
-        entry = state["models"].get(clean_repo)
-        if not isinstance(entry, dict):
+        models = state["models"]
+        if clean_rev is not None:
+            exact = models.get(_model_registry_key(clean_repo, clean_rev))
+            if isinstance(exact, dict):
+                return copy.deepcopy(exact)
+            for key in sorted(models):
+                entry = models.get(key)
+                if not isinstance(entry, dict) or entry.get("repo_id") != clean_repo:
+                    continue
+                if entry.get("revision") == clean_rev or entry.get("resolved_revision") == clean_rev:
+                    return copy.deepcopy(entry)
             return None
-        if (
-            clean_rev is not None
-            and entry.get("revision") != clean_rev
-            and entry.get("resolved_revision") != clean_rev
-        ):
-            return None
-        return copy.deepcopy(entry)
+
+        default_entry = models.get(clean_repo)
+        if isinstance(default_entry, dict):
+            return copy.deepcopy(default_entry)
+        for key in sorted(models):
+            entry = models.get(key)
+            if isinstance(entry, dict) and entry.get("repo_id") == clean_repo:
+                return copy.deepcopy(entry)
+        return None
 
     def record_package(
         self,
@@ -465,9 +640,11 @@ class AcquiredResourceRegistry:
         clean_repo = validate_repo_id(repo_id)
         clean_rev = validate_revision(revision)
         clean_resolved = validate_revision(resolved_revision) if resolved_revision else None
+        reg_key = _model_registry_key(clean_repo, clean_rev)
         size_i = max(0, int(size_bytes))
         entry: dict[str, Any] = {
             "repo_id": clean_repo,
+            "requested_revision": clean_rev or "",
             "revision": clean_rev or clean_resolved or "main",
             "resolved_revision": clean_resolved or clean_rev or "",
             "local_path": str(Path(local_path).expanduser().resolve()),
@@ -483,7 +660,7 @@ class AcquiredResourceRegistry:
             entry["ignore_patterns"] = list(ignore_patterns)
         with _REGISTRY_LOCK:
             state = self._read_locked()
-            state["models"][clean_repo] = entry
+            state["models"][reg_key] = entry
             self._write_locked(state)
         return copy.deepcopy(entry)
 
@@ -556,12 +733,14 @@ def install_model_package(
     timeout: float = 300.0,
     protect_torch: bool = True,
     root: Path | str | None = None,
+    cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Install Agent-chosen PyPI packages into ``model_python`` on the HOST with strict PEP 508 validation.
 
-    When ``protect_torch=True`` and ``torch`` is already installed inside ``model_python``, passes
-    a temporary constraints file ``torch==<installed_version>`` so pip/uv never silently overwrites
-    a CUDA PyTorch wheel with a CPU wheel.
+    Serialized process-wide via ``_INSTALL_LOCK``. When ``protect_torch=True``, probes and pins
+    all already-installed core runtime packages (``torch``, ``numpy``, ``scipy``, ``scikit-learn``,
+    ``onnxruntime``, ``safetensors``) in a temporary constraints file so transitive deps never
+    silently break CUDA wheels or binary ABI mid-run. Recycles warm broker workers on success.
     """
 
     t0 = time.monotonic()
@@ -594,6 +773,7 @@ def install_model_package(
                 "packages": validated_specs,
                 "installed_versions": {},
                 "protected_torch": None,
+                "protected_packages": {},
                 "elapsed_seconds": round(time.monotonic() - t0, 3),
                 "reason": clean_reason,
                 "error": "model_python runtime not found; run `ecogym setup --with-models` or pass model_python",
@@ -607,22 +787,49 @@ def install_model_package(
             "packages": validated_specs,
             "installed_versions": {},
             "protected_torch": None,
+            "protected_packages": {},
             "elapsed_seconds": round(time.monotonic() - t0, 3),
             "reason": clean_reason,
             "error": f"model_python not found or not executable: {py_path}",
         }
 
+    eff_timeout = max(5.0, float(timeout))
+    deadline = t0 + eff_timeout
+    acquired, cancelled_wait = _acquire_lock_bounded(_INSTALL_LOCK, timeout=eff_timeout, cancel=cancel)
+    if not acquired:
+        err_msg = (
+            "package installation cancelled"
+            if cancelled_wait
+            else f"package installation timed out waiting for install lock after {float(timeout):.1f}s"
+        )
+        return {
+            "ok": False,
+            "packages": validated_specs,
+            "installed_versions": {},
+            "protected_torch": None,
+            "protected_packages": {},
+            "elapsed_seconds": round(time.monotonic() - t0, 3),
+            "reason": clean_reason,
+            "error": err_msg,
+        }
+
     protected_torch: str | None = None
+    protected_packages: dict[str, str] = {}
     constraints_path: Path | None = None
     try:
         if protect_torch:
-            torch_ver = _probe_dist_versions(py_path, ["torch"]).get("torch")
-            if torch_ver:
-                protected_torch = torch_ver
-                fd, tmp_name = tempfile.mkstemp(prefix="ecogym-torch-constraints-", suffix=".txt")
+            probed_core = _probe_dist_versions(py_path, _CORE_PROTECTED_PACKAGES)
+            for pkg in _CORE_PROTECTED_PACKAGES:
+                ver = probed_core.get(pkg)
+                if ver:
+                    protected_packages[pkg] = ver
+            protected_torch = protected_packages.get("torch")
+            if protected_packages:
+                fd, tmp_name = tempfile.mkstemp(prefix="ecogym-core-constraints-", suffix=".txt")
                 try:
                     with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                        stream.write(f"torch=={torch_ver}\n")
+                        for pkg, ver in protected_packages.items():
+                            stream.write(f"{pkg}=={ver}\n")
                 except BaseException:
                     with contextlib.suppress(OSError):
                         os.unlink(tmp_name)
@@ -639,32 +846,42 @@ def install_model_package(
             cmd += ["-c", str(constraints_path)]
         cmd += ["--", *validated_specs]
 
+        rem = max(1.0, deadline - time.monotonic())
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=max(5.0, float(timeout)),
-            )
-        except subprocess.TimeoutExpired:
-            return {
-                "ok": False,
-                "packages": validated_specs,
-                "installed_versions": {},
-                "protected_torch": protected_torch,
-                "elapsed_seconds": round(time.monotonic() - t0, 3),
-                "reason": clean_reason,
-                "error": f"package installation timed out after {float(timeout):.1f}s",
-            }
+            proc, timed_out, was_cancelled = _run_subprocess_bounded(cmd, timeout=rem, cancel=cancel)
         except OSError as exc:
             return {
                 "ok": False,
                 "packages": validated_specs,
                 "installed_versions": {},
                 "protected_torch": protected_torch,
+                "protected_packages": dict(protected_packages),
                 "elapsed_seconds": round(time.monotonic() - t0, 3),
                 "reason": clean_reason,
                 "error": f"package installer failed to start: {exc}",
+            }
+
+        if was_cancelled:
+            return {
+                "ok": False,
+                "packages": validated_specs,
+                "installed_versions": {},
+                "protected_torch": protected_torch,
+                "protected_packages": dict(protected_packages),
+                "elapsed_seconds": round(time.monotonic() - t0, 3),
+                "reason": clean_reason,
+                "error": "package installation cancelled",
+            }
+        if timed_out or proc is None:
+            return {
+                "ok": False,
+                "packages": validated_specs,
+                "installed_versions": {},
+                "protected_torch": protected_torch,
+                "protected_packages": dict(protected_packages),
+                "elapsed_seconds": round(time.monotonic() - t0, 3),
+                "reason": clean_reason,
+                "error": f"package installation timed out after {float(timeout):.1f}s",
             }
 
         if proc.returncode != 0:
@@ -674,6 +891,7 @@ def install_model_package(
                 "packages": validated_specs,
                 "installed_versions": {},
                 "protected_torch": protected_torch,
+                "protected_packages": dict(protected_packages),
                 "elapsed_seconds": round(time.monotonic() - t0, 3),
                 "reason": clean_reason,
                 "error": f"package installation failed (code {proc.returncode}): {err_tail}",
@@ -700,15 +918,22 @@ def install_model_package(
 
             invalidate_capability_cache()
 
+        with contextlib.suppress(Exception):
+            from .broker import recycle_global_broker_workers
+
+            recycle_global_broker_workers()
+
         return {
             "ok": True,
             "packages": validated_specs,
             "installed_versions": installed_versions,
             "protected_torch": protected_torch,
+            "protected_packages": dict(protected_packages),
             "elapsed_seconds": round(time.monotonic() - t0, 3),
             "reason": clean_reason,
         }
     finally:
+        _INSTALL_LOCK.release()
         if constraints_path is not None and constraints_path.exists():
             with contextlib.suppress(OSError):
                 constraints_path.unlink()
@@ -745,12 +970,17 @@ def _host_hf_token() -> str | None:
 
 
 def _host_has_huggingface_hub() -> bool:
+    if "huggingface_hub" in sys.modules:
+        return sys.modules["huggingface_hub"] is not None
     try:
-        import huggingface_hub  # noqa: F401
-
-        return True
-    except ImportError:
+        return importlib.util.find_spec("huggingface_hub") is not None
+    except (ImportError, ValueError):
         return False
+
+
+def _is_synthetic_inmemory_hf() -> bool:
+    mod = sys.modules.get("huggingface_hub")
+    return mod is not None and getattr(mod, "__spec__", None) is None and getattr(mod, "__file__", None) is None
 
 
 def _resolve_hf_subprocess_python(model_python: Path | str | None) -> Path | None:
@@ -814,13 +1044,17 @@ def _fetch_hf_model_info(
     allow_patterns: list[str] | None,
     ignore_patterns: list[str] | None,
     model_python: Path | str | None,
+    timeout: float = 60.0,
+    cancel: threading.Event | None = None,
 ) -> dict[str, Any] | None:
-    """Best-effort host-side metadata probe via ``HfApi.model_info(..., files_metadata=True)``."""
+    """Best-effort host-side metadata probe via bounded, timeout-enforced subprocess."""
 
     raw_sha: str | None = None
     siblings: list[tuple[str, int | None]] = []
 
-    if _host_has_huggingface_hub():
+    if _is_synthetic_inmemory_hf():
+        if cancel is not None and cancel.is_set():
+            return None
         try:
             from huggingface_hub import HfApi  # type: ignore[import-not-found]
 
@@ -835,18 +1069,19 @@ def _fetch_hf_model_info(
         except Exception:
             return None
     else:
-        py_exe = _resolve_hf_subprocess_python(model_python)
+        py_exe: Path | None = Path(sys.executable) if _host_has_huggingface_hub() else _resolve_hf_subprocess_python(
+            model_python
+        )
         if py_exe is None:
             return None
         payload = json.dumps({"repo_id": repo_id, "revision": revision})
         try:
-            proc = subprocess.run(
+            proc, timed_out, cancelled = _run_subprocess_bounded(
                 [str(py_exe), "-I", "-c", _HF_MODEL_INFO_SUBPROCESS, payload],
-                capture_output=True,
-                text=True,
-                timeout=60,
+                timeout=max(5.0, float(timeout)),
+                cancel=cancel,
             )
-            if proc.returncode != 0:
+            if cancelled or timed_out or proc is None or proc.returncode != 0:
                 return None
             parsed = json.loads(proc.stdout.strip().splitlines()[-1])
             raw_sha = str(parsed["sha"]) if parsed.get("sha") else None
@@ -880,10 +1115,13 @@ def _download_hf_snapshot(
     ignore_patterns: list[str] | None,
     model_python: Path | str | None,
     timeout: float = 900.0,
+    cancel: threading.Event | None = None,
 ) -> tuple[bool, str]:
-    """Execute ``huggingface_hub.snapshot_download`` strictly on the host into ``local_dir``."""
+    """Execute ``huggingface_hub.snapshot_download`` on the host inside a bounded cancellable subprocess."""
 
-    if _host_has_huggingface_hub():
+    if _is_synthetic_inmemory_hf():
+        if cancel is not None and cancel.is_set():
+            return False, "huggingface_hub download cancelled"
         try:
             from huggingface_hub import snapshot_download  # type: ignore[import-not-found]
 
@@ -908,7 +1146,9 @@ def _download_hf_snapshot(
         except Exception as exc:
             return False, f"huggingface_hub download failed: {type(exc).__name__}: {exc}"
 
-    py_exe = _resolve_hf_subprocess_python(model_python)
+    py_exe: Path | None = Path(sys.executable) if _host_has_huggingface_hub() else _resolve_hf_subprocess_python(
+        model_python
+    )
     if py_exe is None:
         return (
             False,
@@ -922,17 +1162,19 @@ def _download_hf_snapshot(
         "allow_patterns": allow_patterns,
         "ignore_patterns": ignore_patterns,
     })
+    eff_timeout = max(5.0, float(timeout))
     try:
-        proc = subprocess.run(
+        proc, timed_out, cancelled = _run_subprocess_bounded(
             [str(py_exe), "-I", "-c", _HF_SNAPSHOT_SUBPROCESS, payload],
-            capture_output=True,
-            text=True,
-            timeout=max(30.0, float(timeout)),
+            timeout=eff_timeout,
+            cancel=cancel,
         )
-    except subprocess.TimeoutExpired:
-        return False, f"huggingface_hub download timed out after {float(timeout):.1f}s"
     except OSError as exc:
-        return False, f"failed to invoke model_python for download: {exc}"
+        return False, f"failed to invoke Python for download: {exc}"
+    if cancelled:
+        return False, "huggingface_hub download cancelled"
+    if timed_out or proc is None:
+        return False, f"huggingface_hub download timed out after {float(timeout):.1f}s"
     if proc.returncode != 0:
         err_tail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()[-1200:]
         return False, f"huggingface_hub download failed (code {proc.returncode}): {err_tail}"
@@ -997,12 +1239,15 @@ def download_model_weights(
     max_total_gb: float | None = None,
     model_python: Path | str | None = None,
     root: Path | str | None = None,
+    timeout: float = 900.0,
+    cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Download Agent-chosen HuggingFace model weights on the HOST into a read-only offline directory.
 
-    Enforces strict ``repo_id`` / ``revision`` / glob validation, per-repo and total disk quotas,
-    symlink-escape rejection on the downloaded tree, and ``a+rX`` permissions so sandboxed
-    training/inference can load the weights offline via ``ECOGYM_ACQUIRED_MODELS_DIR``.
+    Serialized process-wide via ``_DOWNLOAD_LOCK`` for race-free quota enforcement and atomic swaps.
+    Enforces strict ``repo_id`` / ``revision`` / glob validation, per-repo and fresh post-download
+    total disk quotas, symlink-escape rejection on the downloaded tree, and ``a+rX`` permissions so
+    sandboxed training/inference can load weights offline via ``ECOGYM_ACQUIRED_MODELS_DIR``.
     """
 
     clean_repo = validate_repo_id(repo_id)
@@ -1029,141 +1274,118 @@ def download_model_weights(
     if target_dir.resolve().parent != resolved_root:
         raise ValueError(f"target directory escapes acquired_models_root: {dir_name!r}")
 
-    reg = AcquiredResourceRegistry(dest_root)
-    info = _fetch_hf_model_info(
-        clean_repo,
-        revision=clean_rev,
-        allow_patterns=clean_allow,
-        ignore_patterns=clean_ignore,
-        model_python=model_python,
-    )
-    remote_sha = validate_revision(info.get("sha")) if (info and info.get("sha")) else None
-    resolved_rev = remote_sha or clean_rev
-
-    # Reuse existing cached directory if same (repo_id, resolved_revision) and patterns match.
-    if target_dir.is_dir() and not target_dir.is_symlink():
-        meta = _read_download_meta(target_dir)
-        reg_entry = reg.get_model(clean_repo)
-        cached_meta = meta or (
-            reg_entry
-            if (reg_entry and Path(str(reg_entry.get("local_path", ""))).resolve() == target_dir.resolve())
-            else None
+    eff_timeout = max(5.0, float(timeout))
+    deadline = time.monotonic() + eff_timeout
+    acquired, cancelled_wait = _acquire_lock_bounded(_DOWNLOAD_LOCK, timeout=eff_timeout, cancel=cancel)
+    if not acquired:
+        err_msg = (
+            "huggingface_hub download cancelled"
+            if cancelled_wait
+            else f"huggingface_hub download timed out waiting for download lock after {float(timeout):.1f}s"
         )
-        if cached_meta is not None and cached_meta.get("repo_id") == clean_repo:
-            cached_allow = cached_meta.get("allow_patterns") or None
-            cached_ignore = cached_meta.get("ignore_patterns") or None
-            cached_rev = cached_meta.get("resolved_revision") or cached_meta.get("revision")
-            patterns_match = (cached_allow == clean_allow) and (cached_ignore == clean_ignore)
-            rev_match = (
-                (resolved_rev is None)
-                or (cached_rev == resolved_rev)
-                or (clean_rev is not None and cached_meta.get("revision") == clean_rev)
-            )
-            if patterns_match and rev_match:
-                _verify_no_escaping_symlinks(target_dir)
-                size_bytes, files_count = _tree_stats(target_dir, exclude_names=frozenset({_DOWNLOAD_META_FILENAME}))
-                if files_count > 0:
-                    _chmod_readable_tree(target_dir)
-                    recorded = reg.record_model(
-                        clean_repo,
-                        local_path=target_dir,
-                        revision=clean_rev or str(cached_meta.get("revision") or "main"),
-                        resolved_revision=resolved_rev or str(cached_meta.get("resolved_revision") or ""),
-                        size_bytes=size_bytes,
-                        files_count=files_count,
-                        reason=clean_reason or str(cached_meta.get("reason") or ""),
-                        allow_patterns=clean_allow,
-                        ignore_patterns=clean_ignore,
-                    )
-                    return {
-                        "ok": True,
-                        "repo_id": clean_repo,
-                        "revision": recorded["revision"],
-                        "resolved_revision": recorded["resolved_revision"],
-                        "local_path": recorded["local_path"],
-                        "size_bytes": size_bytes,
-                        "size_mb": recorded["size_mb"],
-                        "files_count": files_count,
-                        "cached": True,
-                        "reason": clean_reason,
-                    }
-
-    # Disk quota pre-check before starting any download.
-    current_total_bytes, _ = _tree_stats(
-        dest_root,
-        exclude_names=frozenset({dir_name, "registry.json"}),
-    )
-    if current_total_bytes >= max_total_bytes:
         return {
             "ok": False,
             "repo_id": clean_repo,
-            "revision": resolved_rev or "main",
-            "resolved_revision": resolved_rev or "",
+            "revision": clean_rev or "main",
+            "resolved_revision": clean_rev or "",
             "local_path": "",
             "size_bytes": 0,
             "size_mb": 0.0,
             "files_count": 0,
             "cached": False,
             "reason": clean_reason,
-            "error": (
-                f"acquired models total disk quota exceeded "
-                f"({current_total_bytes / (1024**3):.2f} GiB >= {eff_max_total_gb:.2f} GiB)"
-            ),
+            "error": err_msg,
         }
 
-    estimated_bytes = info.get("estimated_bytes") if info else None
-    if estimated_bytes is not None:
-        if estimated_bytes > max_repo_bytes:
-            return {
-                "ok": False,
-                "repo_id": clean_repo,
-                "revision": resolved_rev or "main",
-                "resolved_revision": resolved_rev or "",
-                "local_path": "",
-                "size_bytes": int(estimated_bytes),
-                "size_mb": round(int(estimated_bytes) / (1024 * 1024), 2),
-                "files_count": 0,
-                "cached": False,
-                "reason": clean_reason,
-                "error": (
-                    f"repo {clean_repo!r} estimated size ({estimated_bytes / (1024**3):.2f} GiB) "
-                    f"exceeds per-repo quota ({eff_max_repo_gb:.2f} GiB)"
-                ),
-            }
-        if current_total_bytes + estimated_bytes > max_total_bytes:
-            return {
-                "ok": False,
-                "repo_id": clean_repo,
-                "revision": resolved_rev or "main",
-                "resolved_revision": resolved_rev or "",
-                "local_path": "",
-                "size_bytes": int(estimated_bytes),
-                "size_mb": round(int(estimated_bytes) / (1024 * 1024), 2),
-                "files_count": 0,
-                "cached": False,
-                "reason": clean_reason,
-                "error": (
-                    f"downloading {clean_repo!r} ({estimated_bytes / (1024**3):.2f} GiB) would exceed "
-                    f"total disk quota ({eff_max_total_gb:.2f} GiB; "
-                    f"currently {current_total_bytes / (1024**3):.2f} GiB)"
-                ),
-            }
-
-    staging_dir: Path | None = Path(tempfile.mkdtemp(prefix=f".staging-{dir_name}-", dir=dest_root))
     try:
-        ok, err_msg = _download_hf_snapshot(
+        reg = AcquiredResourceRegistry(dest_root)
+        info_timeout = min(60.0, max(5.0, deadline - time.monotonic()))
+        info = _call_optional_kwargs(
+            _fetch_hf_model_info,
             clean_repo,
             revision=clean_rev,
-            local_dir=staging_dir,
             allow_patterns=clean_allow,
             ignore_patterns=clean_ignore,
             model_python=model_python,
+            optional_kwargs={"timeout": info_timeout, "cancel": cancel},
         )
-        if not ok:
+        if cancel is not None and cancel.is_set():
             return {
                 "ok": False,
                 "repo_id": clean_repo,
-                "revision": resolved_rev or "main",
+                "revision": clean_rev or "main",
+                "resolved_revision": clean_rev or "",
+                "local_path": "",
+                "size_bytes": 0,
+                "size_mb": 0.0,
+                "files_count": 0,
+                "cached": False,
+                "reason": clean_reason,
+                "error": "huggingface_hub download cancelled",
+            }
+        remote_sha = validate_revision(info.get("sha")) if (info and info.get("sha")) else None
+        resolved_rev = remote_sha or clean_rev
+
+        # Reuse existing cached directory if same (repo_id, resolved_revision) and patterns match.
+        if target_dir.is_dir() and not target_dir.is_symlink():
+            meta = _read_download_meta(target_dir)
+            reg_entry = reg.get_model(clean_repo, revision=clean_rev)
+            cached_meta = meta or (
+                reg_entry
+                if (reg_entry and Path(str(reg_entry.get("local_path", ""))).resolve() == target_dir.resolve())
+                else None
+            )
+            if cached_meta is not None and cached_meta.get("repo_id") == clean_repo:
+                cached_allow = cached_meta.get("allow_patterns") or None
+                cached_ignore = cached_meta.get("ignore_patterns") or None
+                cached_rev = cached_meta.get("resolved_revision") or cached_meta.get("revision")
+                patterns_match = (cached_allow == clean_allow) and (cached_ignore == clean_ignore)
+                rev_match = (
+                    (resolved_rev is None)
+                    or (cached_rev == resolved_rev)
+                    or (clean_rev is not None and cached_meta.get("revision") == clean_rev)
+                )
+                if patterns_match and rev_match:
+                    _verify_no_escaping_symlinks(target_dir)
+                    size_bytes, files_count = _tree_stats(
+                        target_dir, exclude_names=frozenset({_DOWNLOAD_META_FILENAME})
+                    )
+                    if files_count > 0:
+                        _chmod_readable_tree(target_dir)
+                        recorded = reg.record_model(
+                            clean_repo,
+                            local_path=target_dir,
+                            revision=clean_rev,
+                            resolved_revision=resolved_rev or str(cached_meta.get("resolved_revision") or ""),
+                            size_bytes=size_bytes,
+                            files_count=files_count,
+                            reason=clean_reason or str(cached_meta.get("reason") or ""),
+                            allow_patterns=clean_allow,
+                            ignore_patterns=clean_ignore,
+                        )
+                        return {
+                            "ok": True,
+                            "repo_id": clean_repo,
+                            "revision": recorded["revision"],
+                            "resolved_revision": recorded["resolved_revision"],
+                            "local_path": recorded["local_path"],
+                            "size_bytes": size_bytes,
+                            "size_mb": recorded["size_mb"],
+                            "files_count": files_count,
+                            "cached": True,
+                            "reason": clean_reason,
+                        }
+
+        # Disk quota pre-check before starting any download.
+        current_total_bytes, _ = _tree_stats(
+            dest_root,
+            exclude_names=frozenset({dir_name, "registry.json"}),
+        )
+        if current_total_bytes >= max_total_bytes:
+            return {
+                "ok": False,
+                "repo_id": clean_repo,
+                "revision": clean_rev or resolved_rev or "main",
                 "resolved_revision": resolved_rev or "",
                 "local_path": "",
                 "size_bytes": 0,
@@ -1171,100 +1393,176 @@ def download_model_weights(
                 "files_count": 0,
                 "cached": False,
                 "reason": clean_reason,
-                "error": err_msg,
-            }
-
-        # Strictly reject any symlink inside the downloaded tree that escapes staging_dir.
-        _verify_no_escaping_symlinks(staging_dir)
-
-        # Post-download actual disk quota enforcement (guards when model_info lacked sizes).
-        size_bytes, files_count = _tree_stats(staging_dir, exclude_names=frozenset({_DOWNLOAD_META_FILENAME}))
-        if size_bytes > max_repo_bytes:
-            return {
-                "ok": False,
-                "repo_id": clean_repo,
-                "revision": resolved_rev or "main",
-                "resolved_revision": resolved_rev or "",
-                "local_path": "",
-                "size_bytes": size_bytes,
-                "size_mb": round(size_bytes / (1024 * 1024), 2),
-                "files_count": files_count,
-                "cached": False,
-                "reason": clean_reason,
                 "error": (
-                    f"downloaded repo {clean_repo!r} ({size_bytes / (1024**3):.2f} GiB) "
-                    f"exceeds per-repo quota ({eff_max_repo_gb:.2f} GiB)"
-                ),
-            }
-        if current_total_bytes + size_bytes > max_total_bytes:
-            return {
-                "ok": False,
-                "repo_id": clean_repo,
-                "revision": resolved_rev or "main",
-                "resolved_revision": resolved_rev or "",
-                "local_path": "",
-                "size_bytes": size_bytes,
-                "size_mb": round(size_bytes / (1024 * 1024), 2),
-                "files_count": files_count,
-                "cached": False,
-                "reason": clean_reason,
-                "error": (
-                    f"downloaded repo {clean_repo!r} ({size_bytes / (1024**3):.2f} GiB) exceeds "
-                    f"total disk quota ({eff_max_total_gb:.2f} GiB; "
-                    f"currently {current_total_bytes / (1024**3):.2f} GiB)"
+                    f"acquired models total disk quota exceeded "
+                    f"({current_total_bytes / (1024**3):.2f} GiB >= {eff_max_total_gb:.2f} GiB)"
                 ),
             }
 
-        downloaded_at = datetime.now(UTC).isoformat()
-        meta_payload = {
-            "repo_id": clean_repo,
-            "revision": clean_rev or resolved_rev or "main",
-            "resolved_revision": resolved_rev or "",
-            "allow_patterns": clean_allow,
-            "ignore_patterns": clean_ignore,
-            "reason": clean_reason,
-            "downloaded_at": downloaded_at,
-        }
-        (staging_dir / _DOWNLOAD_META_FILENAME).write_text(
-            json.dumps(meta_payload, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        estimated_bytes = info.get("estimated_bytes") if info else None
+        if estimated_bytes is not None:
+            if estimated_bytes > max_repo_bytes:
+                return {
+                    "ok": False,
+                    "repo_id": clean_repo,
+                    "revision": clean_rev or resolved_rev or "main",
+                    "resolved_revision": resolved_rev or "",
+                    "local_path": "",
+                    "size_bytes": int(estimated_bytes),
+                    "size_mb": round(int(estimated_bytes) / (1024 * 1024), 2),
+                    "files_count": 0,
+                    "cached": False,
+                    "reason": clean_reason,
+                    "error": (
+                        f"repo {clean_repo!r} estimated size ({estimated_bytes / (1024**3):.2f} GiB) "
+                        f"exceeds per-repo quota ({eff_max_repo_gb:.2f} GiB)"
+                    ),
+                }
+            if current_total_bytes + estimated_bytes > max_total_bytes:
+                return {
+                    "ok": False,
+                    "repo_id": clean_repo,
+                    "revision": clean_rev or resolved_rev or "main",
+                    "resolved_revision": resolved_rev or "",
+                    "local_path": "",
+                    "size_bytes": int(estimated_bytes),
+                    "size_mb": round(int(estimated_bytes) / (1024 * 1024), 2),
+                    "files_count": 0,
+                    "cached": False,
+                    "reason": clean_reason,
+                    "error": (
+                        f"downloading {clean_repo!r} ({estimated_bytes / (1024**3):.2f} GiB) would exceed "
+                        f"total disk quota ({eff_max_total_gb:.2f} GiB; "
+                        f"currently {current_total_bytes / (1024**3):.2f} GiB)"
+                    ),
+                }
 
-        _chmod_readable_tree(staging_dir)
-        _swap_dir_atomic(staging_dir, target_dir, dest_root)
-        staging_dir = None
+        staging_dir: Path | None = Path(tempfile.mkdtemp(prefix=f".staging-{dir_name}-", dir=dest_root))
+        try:
+            dl_timeout = max(5.0, deadline - time.monotonic())
+            ok, err_msg = _call_optional_kwargs(
+                _download_hf_snapshot,
+                clean_repo,
+                revision=clean_rev,
+                local_dir=staging_dir,
+                allow_patterns=clean_allow,
+                ignore_patterns=clean_ignore,
+                model_python=model_python,
+                optional_kwargs={"timeout": dl_timeout, "cancel": cancel},
+            )
+            if not ok:
+                return {
+                    "ok": False,
+                    "repo_id": clean_repo,
+                    "revision": clean_rev or resolved_rev or "main",
+                    "resolved_revision": resolved_rev or "",
+                    "local_path": "",
+                    "size_bytes": 0,
+                    "size_mb": 0.0,
+                    "files_count": 0,
+                    "cached": False,
+                    "reason": clean_reason,
+                    "error": err_msg,
+                }
 
-        with contextlib.suppress(OSError):
-            os.chmod(dest_root, stat.S_IMODE(dest_root.stat().st_mode) | 0o555)
-        _chmod_readable_tree(target_dir)
+            # Strictly reject any symlink inside the downloaded tree that escapes staging_dir.
+            _verify_no_escaping_symlinks(staging_dir)
 
-        recorded = reg.record_model(
-            clean_repo,
-            local_path=target_dir,
-            revision=clean_rev or resolved_rev or "main",
-            resolved_revision=resolved_rev or "",
-            size_bytes=size_bytes,
-            files_count=files_count,
-            reason=clean_reason,
-            allow_patterns=clean_allow,
-            ignore_patterns=clean_ignore,
-            downloaded_at=downloaded_at,
-        )
-        return {
-            "ok": True,
-            "repo_id": clean_repo,
-            "revision": recorded["revision"],
-            "resolved_revision": recorded["resolved_revision"],
-            "local_path": recorded["local_path"],
-            "size_bytes": size_bytes,
-            "size_mb": recorded["size_mb"],
-            "files_count": files_count,
-            "cached": False,
-            "reason": clean_reason,
-        }
+            # Post-download actual disk quota enforcement using fresh root size (guards concurrent/external writes).
+            size_bytes, files_count = _tree_stats(staging_dir, exclude_names=frozenset({_DOWNLOAD_META_FILENAME}))
+            if size_bytes > max_repo_bytes:
+                return {
+                    "ok": False,
+                    "repo_id": clean_repo,
+                    "revision": clean_rev or resolved_rev or "main",
+                    "resolved_revision": resolved_rev or "",
+                    "local_path": "",
+                    "size_bytes": size_bytes,
+                    "size_mb": round(size_bytes / (1024 * 1024), 2),
+                    "files_count": files_count,
+                    "cached": False,
+                    "reason": clean_reason,
+                    "error": (
+                        f"downloaded repo {clean_repo!r} ({size_bytes / (1024**3):.2f} GiB) "
+                        f"exceeds per-repo quota ({eff_max_repo_gb:.2f} GiB)"
+                    ),
+                }
+            fresh_total_bytes, _ = _tree_stats(
+                dest_root,
+                exclude_names=frozenset({dir_name, "registry.json"}),
+            )
+            if fresh_total_bytes + size_bytes > max_total_bytes:
+                return {
+                    "ok": False,
+                    "repo_id": clean_repo,
+                    "revision": clean_rev or resolved_rev or "main",
+                    "resolved_revision": resolved_rev or "",
+                    "local_path": "",
+                    "size_bytes": size_bytes,
+                    "size_mb": round(size_bytes / (1024 * 1024), 2),
+                    "files_count": files_count,
+                    "cached": False,
+                    "reason": clean_reason,
+                    "error": (
+                        f"downloaded repo {clean_repo!r} ({size_bytes / (1024**3):.2f} GiB) exceeds "
+                        f"total disk quota ({eff_max_total_gb:.2f} GiB; "
+                        f"currently {fresh_total_bytes / (1024**3):.2f} GiB)"
+                    ),
+                }
+
+            downloaded_at = datetime.now(UTC).isoformat()
+            meta_payload = {
+                "repo_id": clean_repo,
+                "requested_revision": clean_rev or "",
+                "revision": clean_rev or resolved_rev or "main",
+                "resolved_revision": resolved_rev or "",
+                "allow_patterns": clean_allow,
+                "ignore_patterns": clean_ignore,
+                "reason": clean_reason,
+                "downloaded_at": downloaded_at,
+            }
+            (staging_dir / _DOWNLOAD_META_FILENAME).write_text(
+                json.dumps(meta_payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
+            _chmod_readable_tree(staging_dir)
+            _swap_dir_atomic(staging_dir, target_dir, dest_root)
+            staging_dir = None
+
+            with contextlib.suppress(OSError):
+                os.chmod(dest_root, stat.S_IMODE(dest_root.stat().st_mode) | 0o555)
+            _chmod_readable_tree(target_dir)
+
+            recorded = reg.record_model(
+                clean_repo,
+                local_path=target_dir,
+                revision=clean_rev,
+                resolved_revision=resolved_rev or "",
+                size_bytes=size_bytes,
+                files_count=files_count,
+                reason=clean_reason,
+                allow_patterns=clean_allow,
+                ignore_patterns=clean_ignore,
+                downloaded_at=downloaded_at,
+            )
+            return {
+                "ok": True,
+                "repo_id": clean_repo,
+                "revision": recorded["revision"],
+                "resolved_revision": recorded["resolved_revision"],
+                "local_path": recorded["local_path"],
+                "size_bytes": size_bytes,
+                "size_mb": recorded["size_mb"],
+                "files_count": files_count,
+                "cached": False,
+                "reason": clean_reason,
+            }
+        finally:
+            if staging_dir is not None and staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
     finally:
-        if staging_dir is not None and staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
+        _DOWNLOAD_LOCK.release()
 
 
 __all__ = [

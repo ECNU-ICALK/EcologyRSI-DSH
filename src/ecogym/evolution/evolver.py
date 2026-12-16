@@ -72,6 +72,7 @@ from ..episodes import providers
 from ..episodes.agent import AgentCrashed, AgentSpec, Cancelled, make_gateway, run_agent, web_search_disabled
 from ..episodes.classical import classical_reference_tool
 from ..episodes.gateway import STALL_COMPENSATION_SHARE, GatewayTimeouts
+from ..episodes.governor import SlotCancelled, cpu_model_governor, gpu_governor
 from ..episodes.judge import (
     DEFAULT_TOOL_CALL_SECONDS,
     DEFAULT_TSFM_WARMUP_SECONDS,
@@ -111,7 +112,6 @@ from ..episodes.sandbox import (
     check_workers,
     confine_custom_trainer,
     custom_trainer_env,
-    custom_trainer_profile,
     discover_runtime,
     ecogym_home,
     prepare_workspace_tree,
@@ -134,6 +134,7 @@ from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
 from ..evaluation.harness import Bench, Evaluation
 from ..evaluation.suite import (
     adjusted_confidence,
+    evaluate_probe_gate,
     report_horizon_scores,
     signed_rank_critical,
     summarize_diagnostics,
@@ -1846,159 +1847,6 @@ def _aggregate_diagnostic_summaries(by_task: Mapping[str, Mapping[str, Any]]) ->
     }
 
 
-@dataclass(frozen=True, slots=True)
-class _FallbackProbeGateVerdict:
-    passed: bool
-    reason: str
-    mode: str
-    candidate_pass_rate: float | None = None
-    incumbent_pass_rate: float | None = None
-    required_pass_rate: float | None = None
-    probe_errors: dict[str, list[str]] = field(default_factory=dict)
-    probe_failures: dict[str, list[str]] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "passed": self.passed,
-            "reason": self.reason,
-            "mode": self.mode,
-            "candidate_pass_rate": self.candidate_pass_rate,
-            "incumbent_pass_rate": self.incumbent_pass_rate,
-            "required_pass_rate": self.required_pass_rate,
-            "probe_errors": {k: list(v) for k, v in self.probe_errors.items()},
-            "probe_failures": {k: list(v) for k, v in self.probe_failures.items()},
-        }
-
-
-def _evaluate_probe_gate_compat(
-    task_probes: Mapping[str, Mapping[str, Any] | None],
-    gates: SuiteGates | None,
-    *,
-    incumbent_probes: Mapping[str, Mapping[str, Any] | float | None] | None = None,
-    incumbent_pass_rate: float | None = None,
-) -> Any:
-    """Evaluate counterfactual probe gate using ``evaluation.suite.evaluate_probe_gate`` when available,
-    falling back to an identical compatible implementation for standalone pre-merge execution."""
-
-    if gates is None or not bool(getattr(gates, "require_probes", False)):
-        return _FallbackProbeGateVerdict(passed=True, reason="not_required", mode="disabled")
-    try:
-        from ..evaluation import suite as suite_eval_mod
-
-        shared_fn = getattr(suite_eval_mod, "evaluate_probe_gate", None)
-        if callable(shared_fn):
-            return shared_fn(
-                task_probes,
-                gates,
-                incumbent_probes=incumbent_probes,
-                incumbent_pass_rate=incumbent_pass_rate,
-            )
-    except Exception:
-        pass
-
-    probe_errors: dict[str, list[str]] = {}
-    probe_failures: dict[str, list[str]] = {}
-    rates: list[float] = []
-    for tid, psum in sorted(task_probes.items()):
-        if not isinstance(psum, Mapping):
-            probe_errors[tid] = ["probe_missing"]
-            continue
-        pstatus = str(psum.get("probe_status") or "").strip().lower()
-        if pstatus in ("error", "missing"):
-            probe_errors[tid] = list(psum.get("failed_probes") or [f"probe_{pstatus}"])
-            continue
-        pp = psum.get("probe_passed")
-        if pstatus == "skipped_inactive" or pp is None:
-            continue
-        pr = psum.get("probe_pass_rate")
-        if isinstance(pr, (int, float)) and not isinstance(pr, bool) and math.isfinite(float(pr)):
-            rates.append(float(pr))
-        elif pp is True:
-            rates.append(1.0)
-        elif pp is False:
-            rates.append(0.0)
-        if pp is False:
-            probe_failures[tid] = list(psum.get("failed_probes") or ["probe_failed"])
-
-    min_rate_raw = getattr(gates, "min_probe_pass_rate", None)
-    min_rate = (
-        float(min_rate_raw)
-        if isinstance(min_rate_raw, (int, float)) and not isinstance(min_rate_raw, bool)
-        else None
-    )
-    tol = float(getattr(gates, "probe_regression_tol", 0.02))
-    mode = "strict" if min_rate is None else "calibrated"
-
-    inc_rate: float | None = None
-    if isinstance(incumbent_pass_rate, (int, float)) and not isinstance(incumbent_pass_rate, bool):
-        if math.isfinite(float(incumbent_pass_rate)):
-            inc_rate = float(incumbent_pass_rate)
-    elif incumbent_probes:
-        inc_rates: list[float] = []
-        for pitem in incumbent_probes.values():
-            if isinstance(pitem, (int, float)) and not isinstance(pitem, bool) and math.isfinite(float(pitem)):
-                inc_rates.append(float(pitem))
-            elif isinstance(pitem, Mapping):
-                ipstatus = str(pitem.get("probe_status") or "").strip().lower()
-                if ipstatus in ("error", "missing", "skipped_inactive") or pitem.get("probe_passed") is None:
-                    continue
-                ipr = pitem.get("probe_pass_rate")
-                if isinstance(ipr, (int, float)) and not isinstance(ipr, bool) and math.isfinite(float(ipr)):
-                    inc_rates.append(float(ipr))
-        if inc_rates:
-            inc_rate = float(sum(inc_rates) / len(inc_rates))
-
-    cand_rate = float(sum(rates) / len(rates)) if rates else None
-    if probe_errors:
-        return _FallbackProbeGateVerdict(
-            passed=False,
-            reason="probe_gate_failed:" + ",".join(sorted(probe_errors)),
-            mode=mode,
-            candidate_pass_rate=round(cand_rate, 4) if cand_rate is not None else None,
-            incumbent_pass_rate=round(inc_rate, 4) if inc_rate is not None else None,
-            required_pass_rate=round(min_rate, 4) if min_rate is not None else 1.0,
-            probe_errors=probe_errors,
-            probe_failures=probe_failures,
-        )
-    if cand_rate is None:
-        return _FallbackProbeGateVerdict(
-            passed=True,
-            reason="skipped_all",
-            mode=mode,
-            candidate_pass_rate=None,
-            incumbent_pass_rate=round(inc_rate, 4) if inc_rate is not None else None,
-            required_pass_rate=round(min_rate, 4) if min_rate is not None else 1.0,
-        )
-    if min_rate is None:
-        passed = len(probe_failures) == 0
-        reason = "ok" if passed else ("probe_gate_failed:" + ",".join(sorted(probe_failures)))
-        return _FallbackProbeGateVerdict(
-            passed=passed,
-            reason=reason,
-            mode="strict",
-            candidate_pass_rate=round(cand_rate, 4),
-            incumbent_pass_rate=round(inc_rate, 4) if inc_rate is not None else None,
-            required_pass_rate=1.0,
-            probe_failures=probe_failures,
-        )
-    if inc_rate is not None and inc_rate >= min_rate:
-        required = float(min_rate)
-    else:
-        required = min(float(min_rate), max(0.50, (inc_rate - tol) if inc_rate is not None else 0.0))
-    passed = (cand_rate + 1e-9) >= required
-    bad_tasks = sorted(probe_failures) if probe_failures else sorted(task_probes)
-    reason = "ok" if passed else ("probe_gate_failed:" + ",".join(bad_tasks))
-    return _FallbackProbeGateVerdict(
-        passed=passed,
-        reason=reason,
-        mode="calibrated",
-        candidate_pass_rate=round(cand_rate, 4),
-        incumbent_pass_rate=round(inc_rate, 4) if inc_rate is not None else None,
-        required_pass_rate=round(required, 4),
-        probe_failures=probe_failures,
-    )
-
-
 def _normalize_device_used(raw: Any) -> str:
     txt = str(raw or "").strip().lower()
     if txt.startswith("cuda") or txt == "gpu":
@@ -2123,11 +1971,15 @@ def render_acquired_resources_md(
         "",
         "- **优先复用，避免重复下载**：若上方已列出所需包或模型仓库，直接离线加载即可，无需再次调用 "
         "`install_model_package` 或 `download_model_weights`。",
-        "- **无网沙箱内离线加载**：",
-        "  - 在 `template/predictor.py`、`fit_custom_model` 或 Track-2 `model_def.py` 中，可调用 "
-        "`ecogym_models.list_acquired_models()`、`ecogym_models.list_acquired_packages()` 与 "
-        "`ecogym_models.acquired_model_path(repo_id)` 获取本地只读权重目录（或在沙箱内读取 "
-        "`os.environ['ECOGYM_ACQUIRED_MODELS_DIR']`）；加载 HuggingFace 模型时务必传 `local_files_only=True`。",
+        "- **无网沙箱内离线加载（重要：区分执行环境）**：",
+        "  - `template/predictor.py` 主进程运行在轻量核心 `runtime.python` 中，**不直接安装 `model-python` "
+        "动态包、也不直接挂载 `ECOGYM_ACQUIRED_MODELS_DIR`**；在 `predictor.py` 中可调用 "
+        "`ecogym_models.list_acquired_models()` / `list_acquired_packages()` 查询元数据，"
+        "但**实际导入动态安装包并离线加载权重**必须在隔离 `model-python` GPU/CPU 沙箱内完成——"
+        "即通过 `ecogym_models.fit_custom_model` / `predict_custom_model`、Track-2 `model_def.py` "
+        "或 `train_standalone_model(script=...)`（在这些隔离 `model-python` 沙箱内，可直接调用 "
+        "`ecogym_models.acquired_model_path(repo_id)` 或读取 `os.environ['ECOGYM_ACQUIRED_MODELS_DIR']`，"
+        "加载 HuggingFace 模型时务必传 `local_files_only=True`）。",
         "  - 在 `train_standalone_model(script=...)` 中，宿主已在 `config.json` 注入 "
         "`acquired_models_dir`、`acquired_models` 与 `acquired_packages`；"
         "若训练脚本使用了已获取的模型/包，建议在 `output/metrics.json` 中显式写明 "
@@ -2348,7 +2200,7 @@ class EvolverTools:
         self.method_probes: list[dict[str, Any]] = []
         self.model_context = model_context
         self._model_acquire_override = model_acquire_enabled
-        self._acquire_lock = threading.Lock()
+        self._acquire_md_lock = threading.Lock()
         # set when the session ends: the tools refuse, and template checks still running stop
         self.closing = threading.Event()
         self._judge_cancel: threading.Event | None = self.closing  # the run's cancel once the session is over
@@ -3880,7 +3732,7 @@ class EvolverTools:
                     }
                     if not ref_probes:
                         ref_probes = self._incumbent_probe_summaries()
-                    probe_verdict = _evaluate_probe_gate_compat(
+                    probe_verdict = evaluate_probe_gate(
                         cand_task_probes,
                         self.suite_gates,
                         incumbent_probes=ref_probes or None,
@@ -7197,18 +7049,10 @@ class EvolverTools:
                 encoding="utf-8",
             )
             acq_snap = _acquired_resources_snapshot()
-            acq_dir = str(acq_snap.get("acquired_models_dir") or "")
             from ..episodes import sandbox as _sandbox_mod
 
-            safe_acq_fn = getattr(_sandbox_mod, "_safe_acquired_models_dir", None)
-            if callable(safe_acq_fn):
-                try:
-                    safe_acq_path = safe_acq_fn(must_exist=False)
-                except TypeError:
-                    safe_acq_path = safe_acq_fn()
-                eff_acq_dir = str(safe_acq_path) if safe_acq_path is not None else ""
-            else:
-                eff_acq_dir = acq_dir
+            safe_acq_path = _sandbox_mod._safe_acquired_models_dir(must_exist=False)
+            eff_acq_dir = str(safe_acq_path) if safe_acq_path is not None else ""
             acq_models_summary = [dict(m) for m in (acq_snap.get("models") or ()) if isinstance(m, Mapping)]
             acq_packages_summary = [dict(p) for p in (acq_snap.get("packages") or ()) if isinstance(p, Mapping)]
             cfg_path = train_dir / "config.json"
@@ -7260,71 +7104,78 @@ class EvolverTools:
             env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
             env.pop("HF_TOKEN", None)
             env.pop("HUGGING_FACE_HUB_TOKEN", None)
-            profile.write_text(custom_trainer_profile(train_dir, self.runtime), encoding="utf-8")
             cmd = confine_custom_trainer(train_dir, self.runtime, profile, argv, allow_gpu=allow_gpu)
 
             eff_timeout = max(1.0, float(timeout))
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(train_dir),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
+            gov_cancel = self._judge_cancel or self.cancel
+            gov_slot = gpu_governor().slot(cancel=gov_cancel) if allow_gpu else cpu_model_governor().slot(
+                cancel=gov_cancel
             )
-            stdout_chunks: list[bytes] = []
-            stderr_chunks: list[bytes] = []
+            try:
+                with gov_slot:
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(train_dir),
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        start_new_session=True,
+                    )
+                    stdout_chunks: list[bytes] = []
+                    stderr_chunks: list[bytes] = []
 
-            def _drain(stream: Any, sink: list[bytes], limit_bytes: int = 200_000) -> None:
-                total = 0
-                try:
-                    while True:
-                        chunk = stream.read(4096)
-                        if not chunk:
+                    def _drain(stream: Any, sink: list[bytes], limit_bytes: int = 200_000) -> None:
+                        total = 0
+                        try:
+                            while True:
+                                chunk = stream.read(4096)
+                                if not chunk:
+                                    break
+                                if total < limit_bytes:
+                                    sink.append(chunk[: max(0, limit_bytes - total)])
+                                    total += len(chunk)
+                        except Exception:
+                            return
+                        finally:
+                            with contextlib.suppress(OSError):
+                                stream.close()
+
+                    t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
+                    t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+                    t_out.start()
+                    t_err.start()
+
+                    def _kill_tree() -> None:
+                        if proc.poll() is None:
+                            with contextlib.suppress(OSError):
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            with contextlib.suppress(OSError):
+                                proc.kill()
+                            with contextlib.suppress(subprocess.TimeoutExpired):
+                                proc.wait(timeout=3.0)
+
+                    deadline_t = time.monotonic() + eff_timeout
+                    cancelled = False
+                    timed_out = False
+                    while proc.poll() is None:
+                        if (self._judge_cancel is not None and self._judge_cancel.is_set()) or (
+                            self.cancel is not None and self.cancel.is_set()
+                        ):
+                            cancelled = True
+                            _kill_tree()
                             break
-                        if total < limit_bytes:
-                            sink.append(chunk[: max(0, limit_bytes - total)])
-                            total += len(chunk)
-                except Exception:
-                    return
-                finally:
-                    with contextlib.suppress(OSError):
-                        stream.close()
-
-            t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
-            t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
-            t_out.start()
-            t_err.start()
-
-            def _kill_tree() -> None:
-                if proc.poll() is None:
-                    with contextlib.suppress(OSError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    with contextlib.suppress(OSError):
-                        proc.kill()
-                    with contextlib.suppress(subprocess.TimeoutExpired):
-                        proc.wait(timeout=3.0)
-
-            deadline_t = time.monotonic() + eff_timeout
-            cancelled = False
-            timed_out = False
-            while proc.poll() is None:
-                if (self._judge_cancel is not None and self._judge_cancel.is_set()) or (
-                    self.cancel is not None and self.cancel.is_set()
-                ):
-                    cancelled = True
-                    _kill_tree()
-                    break
-                rem = deadline_t - time.monotonic()
-                if rem <= 0.0:
-                    timed_out = True
-                    _kill_tree()
-                    break
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=min(0.2, rem))
-            t_out.join(timeout=1.0)
-            t_err.join(timeout=1.0)
+                        rem = deadline_t - time.monotonic()
+                        if rem <= 0.0:
+                            timed_out = True
+                            _kill_tree()
+                            break
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            proc.wait(timeout=min(0.2, rem))
+                    t_out.join(timeout=1.0)
+                    t_err.join(timeout=1.0)
+            except SlotCancelled:
+                raise Cancelled("custom trainer cancelled") from None
             if cancelled:
                 raise Cancelled("custom trainer cancelled")
             if timed_out:
@@ -7471,18 +7322,6 @@ class EvolverTools:
                 custom_metrics, config, script_text, model_def_text, acq_snap
             )
             art_store = self._artifact_store()
-            save_params = inspect.signature(art_store.save).parameters
-            extra_save_kwargs: dict[str, Any] = {}
-            if model_def_file is not None and "model_def" in save_params:
-                extra_save_kwargs["model_def"] = model_def_file
-            if "inference_track" in save_params:
-                extra_save_kwargs["inference_track"] = inference_track
-            if device_used and "device_used" in save_params:
-                extra_save_kwargs["device_used"] = device_used
-            if prov_models and "acquired_models" in save_params:
-                extra_save_kwargs["acquired_models"] = prov_models
-            if prov_packages and "acquired_packages" in save_params:
-                extra_save_kwargs["acquired_packages"] = prov_packages
             saved_manifest = art_store.save(
                 name=name,
                 kind=kind,
@@ -7497,11 +7336,15 @@ class EvolverTools:
                 code_digest=code_digest,
                 metrics=custom_metrics,
                 trainer_source=script_bytes,
+                model_def=model_def_file,
+                inference_track=inference_track,
+                device_used=device_used,
+                acquired_models=prov_models or None,
+                acquired_packages=prov_packages or None,
                 parent_artifact_digest=parent_artifact_digest,
                 optimization_note=optimization_note,
                 created_by_run=str(getattr(self.model_context, "run_id", "")),
                 created_by_gen=self.generation,
-                **extra_save_kwargs,
             )
             return {
                 "artifact_digest": saved_manifest["digest"],
@@ -7700,38 +7543,46 @@ class EvolverTools:
                 "isolated model-python runtime was not found; cannot install packages into host Python"
             )
         acquire_mod = _import_acquire_module()
-        with self._acquire_lock:
-            self._open()
-            try:
-                raw_res = acquire_mod.install_model_package(
-                    clean_pkgs,
-                    model_python=Path(py_exe),
-                    reason=clean_reason,
-                )
-            except ValueError as exc:
-                raise ToolError(str(exc)) from None
-            except (RuntimeError, OSError, TimeoutError) as exc:
-                raise ToolError(f"install_model_package failed: {exc}") from None
-            res = dict(raw_res) if isinstance(raw_res, Mapping) else {"ok": False, "error": "invalid acquire result"}
-            ok = bool(res.get("ok", False))
-            if ok:
-                with contextlib.suppress(Exception):
-                    invalidate_capability_cache()
-            event_body: dict[str, Any] = {
-                "generation": self.generation,
-                "kind": "package",
-                "ok": ok,
-                "packages": list(res.get("packages") or clean_pkgs),
-                "installed_versions": dict(res.get("installed_versions") or {}),
-                "protected_torch": res.get("protected_torch"),
-                "elapsed_seconds": res.get("elapsed_seconds"),
-                "reason": clean_reason,
-                "at_unix": time.time(),
-                **({"error": str(res["error"])[:600]} if res.get("error") else {}),
-                **({"relay_stage": self.relay_stage} if self.relay_stage is not None else {}),
-            }
+        self._open()
+        inst_fn = acquire_mod.install_model_package
+        inst_kwargs: dict[str, Any] = {
+            "model_python": Path(py_exe),
+            "reason": clean_reason,
+        }
+        if self.cancel is not None:
+            sig_target = getattr(inst_fn, "side_effect", None)
+            sig_fn = sig_target if callable(sig_target) else inst_fn
+            with contextlib.suppress(TypeError, ValueError):
+                params = inspect.signature(sig_fn).parameters
+                if "cancel" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    inst_kwargs["cancel"] = self.cancel
+        try:
+            raw_res = inst_fn(clean_pkgs, **inst_kwargs)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from None
+        except (RuntimeError, OSError, TimeoutError) as exc:
+            raise ToolError(f"install_model_package failed: {exc}") from None
+        res = dict(raw_res) if isinstance(raw_res, Mapping) else {"ok": False, "error": "invalid acquire result"}
+        ok = bool(res.get("ok", False))
+        if ok:
             with contextlib.suppress(Exception):
-                self.event("evolver_resource_acquired", event_body)
+                invalidate_capability_cache()
+        event_body: dict[str, Any] = {
+            "generation": self.generation,
+            "kind": "package",
+            "ok": ok,
+            "packages": list(res.get("packages") or clean_pkgs),
+            "installed_versions": dict(res.get("installed_versions") or {}),
+            "protected_torch": res.get("protected_torch"),
+            "elapsed_seconds": res.get("elapsed_seconds"),
+            "reason": clean_reason,
+            "at_unix": time.time(),
+            **({"error": str(res["error"])[:600]} if res.get("error") else {}),
+            **({"relay_stage": self.relay_stage} if self.relay_stage is not None else {}),
+        }
+        with contextlib.suppress(Exception):
+            self.event("evolver_resource_acquired", event_body)
+        with self._acquire_md_lock:
             self._refresh_acquired_resources_md()
         return {
             **res,
@@ -7781,47 +7632,55 @@ class EvolverTools:
 
         py_exe = getattr(self.runtime, "model_python", None) or resolve_model_python()
         acquire_mod = _import_acquire_module()
-        with self._acquire_lock:
-            self._open()
-            try:
-                raw_res = acquire_mod.download_model_weights(
-                    clean_repo,
-                    revision=clean_rev or None,
-                    allow_patterns=clean_allow,
-                    ignore_patterns=clean_ignore,
-                    reason=clean_reason,
-                    model_python=Path(py_exe) if py_exe is not None else None,
-                )
-            except ValueError as exc:
-                raise ToolError(str(exc)) from None
-            except (RuntimeError, OSError, TimeoutError) as exc:
-                raise ToolError(f"download_model_weights failed: {exc}") from None
-            res = dict(raw_res) if isinstance(raw_res, Mapping) else {"ok": False, "error": "invalid acquire result"}
-            ok = bool(res.get("ok", False))
-            size_bytes = res.get("size_bytes")
-            size_mb = res.get("size_mb")
-            if size_mb is None and isinstance(size_bytes, (int, float)) and not isinstance(size_bytes, bool):
-                size_mb = round(float(size_bytes) / (1024.0 * 1024.0), 2)
-                res["size_mb"] = size_mb
-            event_body: dict[str, Any] = {
-                "generation": self.generation,
-                "kind": "weights",
-                "ok": ok,
-                "repo_id": str(res.get("repo_id") or clean_repo),
-                "revision": res.get("revision") or clean_rev or "",
-                "resolved_revision": res.get("resolved_revision") or "",
-                "local_path": str(res.get("local_path") or ""),
-                **({"size_bytes": int(size_bytes)} if isinstance(size_bytes, int) else {}),
-                **({"size_mb": float(size_mb)} if isinstance(size_mb, (int, float)) else {}),
-                **({"files_count": int(res["files_count"])} if isinstance(res.get("files_count"), int) else {}),
-                "cached": bool(res.get("cached", False)),
-                "reason": clean_reason,
-                "at_unix": time.time(),
-                **({"error": str(res["error"])[:600]} if res.get("error") else {}),
-                **({"relay_stage": self.relay_stage} if self.relay_stage is not None else {}),
-            }
-            with contextlib.suppress(Exception):
-                self.event("evolver_resource_acquired", event_body)
+        self._open()
+        dl_fn = acquire_mod.download_model_weights
+        dl_kwargs: dict[str, Any] = {
+            "revision": clean_rev or None,
+            "allow_patterns": clean_allow,
+            "ignore_patterns": clean_ignore,
+            "reason": clean_reason,
+            "model_python": Path(py_exe) if py_exe is not None else None,
+        }
+        if self.cancel is not None:
+            sig_target = getattr(dl_fn, "side_effect", None)
+            sig_fn = sig_target if callable(sig_target) else dl_fn
+            with contextlib.suppress(TypeError, ValueError):
+                params = inspect.signature(sig_fn).parameters
+                if "cancel" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    dl_kwargs["cancel"] = self.cancel
+        try:
+            raw_res = dl_fn(clean_repo, **dl_kwargs)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from None
+        except (RuntimeError, OSError, TimeoutError) as exc:
+            raise ToolError(f"download_model_weights failed: {exc}") from None
+        res = dict(raw_res) if isinstance(raw_res, Mapping) else {"ok": False, "error": "invalid acquire result"}
+        ok = bool(res.get("ok", False))
+        size_bytes = res.get("size_bytes")
+        size_mb = res.get("size_mb")
+        if size_mb is None and isinstance(size_bytes, (int, float)) and not isinstance(size_bytes, bool):
+            size_mb = round(float(size_bytes) / (1024.0 * 1024.0), 2)
+            res["size_mb"] = size_mb
+        event_body: dict[str, Any] = {
+            "generation": self.generation,
+            "kind": "weights",
+            "ok": ok,
+            "repo_id": str(res.get("repo_id") or clean_repo),
+            "revision": res.get("revision") or clean_rev or "",
+            "resolved_revision": res.get("resolved_revision") or "",
+            "local_path": str(res.get("local_path") or ""),
+            **({"size_bytes": int(size_bytes)} if isinstance(size_bytes, int) else {}),
+            **({"size_mb": float(size_mb)} if isinstance(size_mb, (int, float)) else {}),
+            **({"files_count": int(res["files_count"])} if isinstance(res.get("files_count"), int) else {}),
+            "cached": bool(res.get("cached", False)),
+            "reason": clean_reason,
+            "at_unix": time.time(),
+            **({"error": str(res["error"])[:600]} if res.get("error") else {}),
+            **({"relay_stage": self.relay_stage} if self.relay_stage is not None else {}),
+        }
+        with contextlib.suppress(Exception):
+            self.event("evolver_resource_acquired", event_body)
+        with self._acquire_md_lock:
             self._refresh_acquired_resources_md()
         return {
             **res,
@@ -9463,7 +9322,9 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
             path_b_lines = (
                 [
                     "     - **路径 B（基于调研证据自主动态获取开源框架与权重）**：先读 `METHOD_RESEARCH.md`"
-                    "（或自行 `web_search`）与 `evidence/acquired_resources.md`（优先复用已获取资源），"
+                    "（含独立调研阶段核验并给出的精确 PyPI 包规格与 HuggingFace `owner/repo` ID；"
+                    "若本会话本身开启了 `web_search` 也可补充检索）与 `evidence/acquired_resources.md`"
+                    "（优先复用已获取资源），"
                     "再由你自主决定是否通过 `install_model_package` 安装所需 PyPI 框架、"
                     "通过 `download_model_weights` 下载公开 HuggingFace 权重；"
                     "下载完成后，在无网 GPU 沙箱内通过 `ECOGYM_ACQUIRED_MODELS_DIR` + `local_files_only=True` "
@@ -10346,8 +10207,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                     "**Track-2 `model_def.py` + `.safetensors`/`.npz`**，"
                     "也可在 `template/predictor.py` 中用 `ecogym_models.fit_custom_model` / `predict_custom_model`"
                     "（或带 `future` 的 `fit_sequence` / `fit_tabular`）按任务从零因果现训；\n"
-                    "  2. **路径 B（基于调研证据自主动态获取开源框架与预训练权重）**：根据你自己的 `web_search` / "
-                    "`METHOD_RESEARCH.md` 调研证据，自主决定是否调用宿主机工具 "
+                    "  2. **路径 B（基于调研证据自主动态获取开源框架与预训练权重）**：根据 "
+                    "`METHOD_RESEARCH.md` 中的调研蓝图与精确 `pypi_packages`/`hf_repo_id` 证据"
+                    "（若本会话未运行前置独立调研且开启了 `web_search`，也可补充检索公开包名/仓库 ID），"
+                    "自主决定是否调用宿主机工具 "
                     "`install_model_package(packages, reason)` 按需安装开源 PyPI 框架，以及调用 "
                     "`download_model_weights(repo_id, revision, allow_patterns, ...)` 下载公开 HuggingFace 模型权重"
                     "（先读 `evidence/acquired_resources.md`，已存在的直接复用切勿重复下载）；"
@@ -10727,7 +10590,13 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     )
     if mode_b and not mode_b_pretrained_on:
         mode_b_fams = frozenset({
-            "tsfm_foundation", "tabfm_foundation", "deep_ts", "deep_tabular", "sciml_neural", "standalone_artifact",
+            "tsfm_foundation",
+            "tabfm_foundation",
+            "deep_ts",
+            "deep_tabular",
+            "sciml_neural",
+            "standalone_artifact",
+            "custom_model",
         })
         if not ((set(run_used_families) | set(inc_families)) & mode_b_fams):
             target_slot = names[-1] if len(names) >= 2 else names[0]

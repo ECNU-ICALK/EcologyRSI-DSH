@@ -429,7 +429,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=f"Fetch real Jena WWTP 15-minute aeration dataset ({JENA_WWTP_DOI}, CC-BY-4.0)."
     )
-    parser.add_argument("--dest", type=Path, default=None, help="ECOGYM_DATA_ROOT destination (default: catalog root)")
+    parser.add_argument(
+        "--dest",
+        "--root",
+        dest="dest",
+        type=Path,
+        default=None,
+        help="ECOGYM_DATA_ROOT destination (default: catalog root)",
+    )
     parser.add_argument("--source-csv", type=Path, default=None, help="Path to already-downloaded Jena WWTP CSV")
     parser.add_argument("--episode", default=DEFAULT_EPISODE, help=f"Episode folder name (default: {DEFAULT_EPISODE})")
     args = parser.parse_args(argv)

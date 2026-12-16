@@ -159,7 +159,7 @@ class ModelToolsConfig:
 
 
 def validate_model_tools_config(config: Any) -> None:
-    """Validate all 7 model-tool settings; raises ``ValueError`` on invalid combinations."""
+    """Validate all 8 model-tool settings; raises ``ValueError`` on invalid combinations."""
 
     if config is None:
         return

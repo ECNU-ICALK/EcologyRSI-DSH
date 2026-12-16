@@ -38,7 +38,6 @@ from ecogym.evolution.evidence import model_artifacts_summary
 from ecogym.evolution.evolver import (
     EvolverSettings,
     EvolverTools,
-    _evaluate_probe_gate_compat,
     brief,
     run_evolver,
 )
@@ -988,7 +987,8 @@ class CheckCandidateProbeGateTests(unittest.TestCase):
                 res_cal_block = tools_cal.check_candidate("a")
             self.assertFalse(res_cal_block["ok"])
             self.assertFalse(res_cal_block["smoke"]["probe_gate"]["passed"])
-            self.assertAlmostEqual(res_cal_block["smoke"]["probe_gate"]["required_pass_rate"], 0.70)
+            # P1-13 non-regression floor: inc=0.75, min_rate=0.70, tol=0.02 -> required=0.73
+            self.assertAlmostEqual(res_cal_block["smoke"]["probe_gate"]["required_pass_rate"], 0.73)
 
             rep_err = {
                 **base_rep,
@@ -1003,25 +1003,12 @@ class CheckCandidateProbeGateTests(unittest.TestCase):
             self.assertFalse(res_err_block["ok"])
             self.assertIn(task.id, res_err_block["smoke"]["probe_gate"]["probe_errors"])
 
-    def test_evaluate_probe_gate_compat_delegates_to_shared_suite_helper_when_present(self) -> None:
+    def test_evolver_uses_shared_evaluate_probe_gate_directly(self) -> None:
         from ecogym.evaluation import suite as suite_eval_mod
 
-        sentinel = SimpleNamespace(
-            passed=True,
-            reason="ok",
-            mode="calibrated",
-            candidate_pass_rate=0.8,
-            incumbent_pass_rate=0.75,
-            required_pass_rate=0.70,
-            probe_errors={},
-            probe_failures={},
-            to_dict=lambda: {"passed": True, "delegated": True},
-        )
-        gates = SimpleNamespace(require_probes=True, min_probe_pass_rate=0.70, probe_regression_tol=0.02)
-        with patch.object(suite_eval_mod, "evaluate_probe_gate", create=True, return_value=sentinel) as mocked:
-            out = _evaluate_probe_gate_compat({"t1": {"probe_passed": True, "probe_pass_rate": 0.8}}, gates)
-        mocked.assert_called_once()
-        self.assertIs(out, sentinel)
+        self.assertFalse(hasattr(evolver, "_evaluate_probe_gate_compat"))
+        self.assertFalse(hasattr(evolver, "_FallbackProbeGateVerdict"))
+        self.assertIs(evolver.evaluate_probe_gate, suite_eval_mod.evaluate_probe_gate)
 
 
 if __name__ == "__main__":

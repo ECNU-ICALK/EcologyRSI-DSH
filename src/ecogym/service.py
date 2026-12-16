@@ -40,7 +40,7 @@ import traceback
 import uuid
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, fields, is_dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -577,6 +577,30 @@ def _task_entry(task: TaskSpec, *, ready_cache: dict[Any, bool] | None = None) -
     }
 
 
+def _acquired_resources_payload() -> dict[str, Any]:
+    """Read host-side ``AcquiredResourceRegistry`` for API/UI display (fail-safe empty payload)."""
+
+    try:
+        from .episodes.models.acquire import AcquiredResourceRegistry, acquired_models_root
+
+        root = acquired_models_root()
+        reg = AcquiredResourceRegistry(root)
+        snap = reg.snapshot()
+        return {
+            "acquired_models_dir": str(root),
+            "updated_at": str(snap.get("updated_at") or ""),
+            "packages": reg.list_packages(),
+            "models": reg.list_models(),
+        }
+    except Exception:
+        return {
+            "acquired_models_dir": "",
+            "updated_at": "",
+            "packages": [],
+            "models": [],
+        }
+
+
 def _sse_update_payload(delta: Sequence[Any]) -> dict[str, Any]:
     """Compact SSE update payload summarizing a batch of new ledger events."""
 
@@ -1006,7 +1030,7 @@ class Service:
             "ledger": str(self.ledger_path),
             "harness_model": harness_model,
             "models": providers.describe(),  # model routes for the pickers: DeepSeek and DSH's providers
-            "model_tools": probe_capabilities(),
+            "model_tools": {**probe_capabilities(), "acquired_resources": _acquired_resources_payload()},
             "tasks": [_task_entry(task, ready_cache=ready_cache) for task in all_tasks],
             "suites": [
                 _suite_entry(suite, ready_cache=ready_cache, latest_versions=latest_versions)
@@ -1232,10 +1256,6 @@ class Service:
                         f"请先拉取或放置数据后再启动 / Fetch or place data before starting: {'; '.join(hints)}",
                     )
                 values.setdefault("repeats", suite.repeats)  # the suite's design
-                if is_dataclass(EvolveConfig) and "model_acquire_enabled" not in {
-                    f.name for f in fields(EvolveConfig)
-                }:
-                    values.pop("model_acquire_enabled", None)
                 config = EvolveConfig(suite=str(body["suite"]), method_registry=environ.get("ECOGYM_METHOD_REGISTRY"),
                                       **values)
                 evolution = Evolution(config, self.ledger_path)
@@ -1827,7 +1847,10 @@ class Service:
         with self._state_lock:
             self._model_tool_checks.clear()
         invalidate_capability_cache()
-        return probe_capabilities(refresh=True)
+        return {
+            **probe_capabilities(refresh=True),
+            "acquired_resources": _acquired_resources_payload(),
+        }
 
     def model_tool_check(self, body: dict[str, Any]) -> dict[str, Any]:
         """Smoke-check one predictive model tool or trainer (successful checks cached 10 min)."""

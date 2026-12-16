@@ -43,9 +43,12 @@ AUTONOMOUS_MODE_B_DISCOVERY_PROMPT = (
     "先用 1 次 web_search 检索适配历史观测+已知未来协变量与反事实物理单调性约束的竞争路线"
     "（同等评估值得从零设计的架构与值得按需动态获取的开源框架/预训练权重仓库）；收到结果后，下一步立刻用 1 次 "
     "record_discovery 输出结构化 **Model Architecture Blueprint（模型架构蓝图）**"
-    "（写清过去/未来输入通路、归纳偏置、物理/单调约束、损失函数与适配域/训练轨；若推荐动态获取开源框架或预训练权重，"
-    "一并注明候选 `pypi_packages` / `hf_repo_id`、开源许可与显存/耗时估算）；随后再独立发起第 2 次 web_search "
-    "寻找结构正交的轻量/物理约束路线并调用 record_discovery 记录其蓝图。"
+    "（写清过去/未来输入通路、归纳偏置、物理/单调约束、损失函数与适配域/训练轨；"
+    "**若推荐按需动态获取开源框架或预训练权重，务必在调研阶段通过 `web_search` 核验并输出精确可执行的 "
+    "PEP 508 `pypi_packages` 规格与精确的 HuggingFace `hf_repo_id`（`owner/repo` 格式，"
+    "必要时附 `revision` / `allow_patterns`）、"
+    "开源许可、显存/耗时估算及离线加载 API**，供下游无网隔离构建会话直接消费而无需再做网页检索）；"
+    "随后再独立发起第 2 次 web_search 寻找结构正交的轻量/物理约束路线并调用 record_discovery 记录其蓝图。"
 )
 STAGNATION_DISCOVERY_ROUNDS = 2
 QUERY_SAID = re.compile(r"(?:query|for)\s*[:：]\s*(\S.*)", re.IGNORECASE | re.DOTALL)
@@ -947,8 +950,9 @@ def method_guidance(mode: str, *, generation: int, registry: MethodRegistry | No
     elif discovery is not None and discovery["status"] != "search_unavailable":
         if mode_b_training:
             acquire_clause = (
-                "；也可以依据蓝图中的 `pypi_packages`/`hf_repo_id` 证据或进一步调研，"
-                "按需调用宿主机工具 `install_model_package` 与 `download_model_weights` 动态获取开源框架或预训练权重，"
+                "；也可以直接依据上方冻结蓝图中已核验的精确 `pypi_packages` 与 `hf_repo_id` 证据，"
+                "按需调用宿主机工具 `install_model_package` 与 `download_model_weights` 动态获取开源框架或预训练权重"
+                "（本构建会话不重复开放 `web_search` 以防防泄漏隔离被破坏），"
                 "随后在无网 GPU 沙箱内通过 `ECOGYM_ACQUIRED_MODELS_DIR` + `local_files_only=True` "
                 "离线封装、微调、残差校准或集成（环境不预下载任何模型，是否获取及获取何物完全由你依据证据自主决策）"
                 if eff_acquire

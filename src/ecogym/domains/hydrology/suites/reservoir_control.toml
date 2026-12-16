@@ -35,4 +35,6 @@ confidence = 0.95
 resamples = 2000
 task_cap = 0.03
 require_probes = true
+min_probe_pass_rate = 0.70
+probe_regression_tol = 0.02
 max_diagnostic_violation_rate = 0.05

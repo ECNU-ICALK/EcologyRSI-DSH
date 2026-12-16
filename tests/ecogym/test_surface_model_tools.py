@@ -381,13 +381,13 @@ class CliModelToolsTests(unittest.TestCase):
     def test_episode_and_evolve_run_model_tool_flags_parsing(self) -> None:
         parser = build_parser()
 
-        # Defaults (Mode A; Mode B acquire defaults on, pretrained ablation defaults off)
+        # Defaults (Mode A: model_tools_enabled=False gates model_acquire_enabled=False)
         ep_default = parser.parse_args(["episode", "run", "synthetic@1"])
         self.assertEqual(
             _model_tool_kwargs(ep_default),
             {
                 "model_tools_enabled": False,
-                "model_acquire_enabled": True,
+                "model_acquire_enabled": False,
                 "model_pretrained_enabled": False,
                 "model_training_enabled": True,
                 "enabled_models": (),
@@ -1072,12 +1072,12 @@ class WebUiModelToolsTests(unittest.TestCase):
             assert(toggle, "Missing model_tools_enabled switch");
             assert.strictEqual(toggle.props.checked, false);
 
-            // Submit in Mode A sends all 8 fields with clean defaults (acquire=true, pretrained=false, training=true)
+            // Submit in Mode A sends all 8 fields with model_acquire_enabled gated off while model_tools_enabled=false
             await tree.props.onSubmit({ preventDefault: () => {} });
             assert.strictEqual(fetchCalls.length, 1);
             const sent = JSON.parse(fetchCalls[0].init.body);
             assert.strictEqual(sent.model_tools_enabled, false);
-            assert.strictEqual(sent.model_acquire_enabled, true);
+            assert.strictEqual(sent.model_acquire_enabled, false);
             assert.strictEqual(sent.model_pretrained_enabled, false);
             assert.strictEqual(sent.model_training_enabled, true);
             assert.deepStrictEqual(sent.enabled_models, []);

@@ -229,7 +229,8 @@ def evaluate_probe_gate(
     - When ``gates.min_probe_pass_rate is None``: preserve strict legacy ``failed == 0`` behavior.
     - When ``gates.min_probe_pass_rate is not None``: require aggregate candidate probe pass rate
       to meet the calibrated threshold:
-      * if ``incumbent_pass_rate >= min_probe_pass_rate``: ``required = min_probe_pass_rate``;
+      * if ``incumbent_pass_rate >= min_probe_pass_rate``:
+        ``required = min(1.0, max(min_probe_pass_rate, incumbent_pass_rate - tol))`` (non-regression floor);
       * otherwise (incumbent below threshold or unavailable):
         ``required = min(min_probe_pass_rate, max(0.50, (incumbent_pass_rate - tol) if available else 0.0))``.
     """
@@ -366,7 +367,7 @@ def evaluate_probe_gate(
 
     # Calibrated mode (min_probe_pass_rate is not None)
     if inc_agg is not None and inc_agg >= min_rate:
-        required_rate = round(min_rate, 4)
+        required_rate = round(min(1.0, max(min_rate, inc_agg - tol)), 4)
     else:
         inc_floor = (inc_agg - tol) if inc_agg is not None else 0.0
         required_rate = round(max(0.0, min(min_rate, max(CALIBRATED_PROBE_FLOOR, inc_floor))), 4)

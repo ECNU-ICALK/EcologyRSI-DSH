@@ -457,7 +457,14 @@ def main(argv: list[str] | None = None) -> int:
             f"and optional Caravan/CARS ({CARAVAN_DOI}) forcing."
         )
     )
-    parser.add_argument("--dest", type=Path, default=None, help="ECOGYM_DATA_ROOT destination (default: catalog root)")
+    parser.add_argument(
+        "--dest",
+        "--root",
+        dest="dest",
+        type=Path,
+        default=None,
+        help="ECOGYM_DATA_ROOT destination (default: catalog root)",
+    )
     parser.add_argument("--archive", type=Path, default=None, help="Path to already-downloaded ResOpsUS.zip")
     parser.add_argument("--caravan-dir", type=Path, default=None, help="Optional local Caravan/CARS CSV directory")
     parser.add_argument(

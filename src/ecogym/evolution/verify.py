@@ -492,6 +492,123 @@ def _compare(evaluations: dict[str, dict[str, tuple[Evaluation, ...]]], gates: A
     return compare_suite(pairs, eff_gates, seed).to_dict()
 
 
+def _collect_holdout_diagnostic_probes(
+    ledger_path: Path,
+    results: dict[str, dict[str, dict[str, Any]]],
+    evaluations: dict[str, dict[str, tuple[Evaluation, ...]]],
+    benches: dict[str, Bench],
+    config: EvolveConfig,
+    *,
+    model_context: Any | None = None,
+    cancel: threading.Event | None = None,
+) -> dict[str, Any] | None:
+    """Compute non-blocking diagnostic counterfactual probe pass rates on holdout ``SCORED_STAGE`` only.
+
+    Strictly never touches ``SEALED_STAGES`` and never blocks or fails ``verify_holdout``.
+    """
+
+    probe_tasks = [
+        tid for tid, bench in benches.items()
+        if getattr(getattr(bench, "task", None), "probes", None)
+    ]
+    if not probe_tasks:
+        return None
+    if SCORED_STAGE in SEALED_STAGES:
+        return None
+
+    from .evolver import run_program_counterfactual_probes
+
+    try:
+        runtime = discover_runtime()
+    except Exception:
+        runtime = None
+
+    by_version: dict[str, dict[str, dict[str, Any]]] = {label: {} for label in results}
+    mean_pass_rate: dict[str, float | None] = {}
+
+    ep_ids = [
+        str(entry["episode"])
+        for by_task in results.values()
+        for tid, entry in by_task.items()
+        if tid in probe_tasks and entry.get("episode")
+    ]
+    ep_records: dict[str, dict[str, Any]] = {}
+    if ep_ids:
+        with Ledger(ledger_path) as ledger:
+            grouped = ledger.events_by_runs(ep_ids)
+        for eid, evs in grouped.items():
+            if evs and evs[0].kind == "episode_started":
+                ep_records[eid] = fold_episode(evs)
+
+    for label, by_task in results.items():
+        rates: list[float] = []
+        for tid in probe_tasks:
+            entry = by_task.get(tid)
+            evals = (evaluations.get(label) or {}).get(tid)
+            if not entry or not evals:
+                continue
+            if cancel is not None and cancel.is_set():
+                break
+            rec = ep_records.get(str(entry.get("episode") or ""))
+            if runtime is None or rec is None:
+                by_version[label][tid] = {
+                    "probe_status": "skipped_unavailable",
+                    "probe_pass_rate": None,
+                    "probe_passed": None,
+                }
+                continue
+            finished = rec.get("finished") or {}
+            traj_dir_raw = (finished.get("trajectory") or {}).get("dir")
+            prog_digest = (rec.get("scored") or {}).get("program_digest")
+            if not traj_dir_raw:
+                by_version[label][tid] = {
+                    "probe_status": "skipped_unavailable",
+                    "probe_pass_rate": None,
+                    "probe_passed": None,
+                }
+                continue
+            temp_dir = Path(tempfile.mkdtemp(prefix="ecogym-holdout-probe-", dir=scratch_root()))
+            try:
+                extract_submission(Path(traj_dir_raw), temp_dir, expect=prog_digest)
+                psum = run_program_counterfactual_probes(
+                    benches[tid],
+                    temp_dir,
+                    SCORED_STAGE,
+                    runtime,
+                    limits=config.limits,
+                    base_evaluation=evals[0],
+                    sample_size=32,
+                    cancel=cancel,
+                    model_context=model_context,
+                )
+            except Cancelled:
+                raise
+            except (OSError, ProgramMismatch, Exception) as exc:
+                psum = {
+                    "probe_status": "error",
+                    "probe_pass_rate": None,
+                    "probe_passed": None,
+                    "error": f"{type(exc).__name__}: {exc}"[:300],
+                }
+            finally:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            if isinstance(psum, dict):
+                by_version[label][tid] = psum
+                rate = psum.get("probe_pass_rate")
+                if isinstance(rate, (int, float)) and not isinstance(rate, bool) and np.isfinite(float(rate)):
+                    rates.append(float(rate))
+                    entry["diagnostic_probe_pass_rate"] = round(float(rate), 4)
+        mean_pass_rate[label] = round(float(np.mean(rates)), 4) if rates else None
+
+    return {
+        "stage": SCORED_STAGE,
+        "non_blocking": True,
+        "tasks": probe_tasks,
+        "by_version": by_version,
+        "mean_pass_rate": mean_pass_rate,
+    }
+
+
 def _means(results: dict[str, dict[str, dict[str, Any]]]) -> dict[str, float | None]:
     means = {}
     for label, by_task in results.items():
@@ -746,6 +863,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                                     model_tools_enabled=config.model_tools_enabled,
                                     model_pretrained_enabled=config.model_pretrained_enabled,
                                     model_training_enabled=config.model_training_enabled,
+                                    model_acquire_enabled=config.model_acquire_enabled,
                                     enabled_models=config.enabled_models,
                                     model_device=config.model_device,
                                     model_train_seconds=config.model_train_seconds,
@@ -783,25 +901,34 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
         with ThreadPoolExecutor(max_workers=concurrency or config.concurrency, thread_name_prefix="holdout") as pool:
             for label, task_id, entry in pool.map(run, jobs):
                 results[label][task_id] = entry
+        evaluations: dict[str, dict[str, tuple[Evaluation, ...]]] = {}
+        missing = []
+        for label, by_task in results.items():
+            for task_id, entry in by_task.items():
+                if (entry["status"] in SCORED_STATUSES
+                        and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
+                        and entry.get("predictions")):
+                    try:
+                        evaluation = load_predictions(Path(entry["predictions"]), benches[task_id],
+                                                      expect=entry.get("predictions_digest"))
+                    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
+                        missing.append({"version": label, "task": task_id, "reason": "predictions_unavailable"})
+                    else:
+                        evaluations.setdefault(label, {})[task_id] = (evaluation,)
+                else:
+                    missing.append({"version": label, "task": task_id, "reason": "unscored_episode"})
+        diagnostic_probes = _collect_holdout_diagnostic_probes(
+            ledger_path,
+            results,
+            evaluations,
+            benches,
+            config,
+            model_context=model_context,
+            cancel=cancel,
+        )
     finally:
         if model_context is not None:
             model_context.release_http_session()
-    evaluations: dict[str, dict[str, tuple[Evaluation, ...]]] = {}
-    missing = []
-    for label, by_task in results.items():
-        for task_id, entry in by_task.items():
-            if (entry["status"] in SCORED_STATUSES
-                    and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
-                    and entry.get("predictions")):
-                try:
-                    evaluation = load_predictions(Path(entry["predictions"]), benches[task_id],
-                                                  expect=entry.get("predictions_digest"))
-                except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
-                    missing.append({"version": label, "task": task_id, "reason": "predictions_unavailable"})
-                else:
-                    evaluations.setdefault(label, {})[task_id] = (evaluation,)
-            else:
-                missing.append({"version": label, "task": task_id, "reason": "unscored_episode"})
     protocols = {results[label][task].get("judge_protocol") for label, tasks_ in evaluations.items()
                  for task in tasks_}
     protocol_mismatch = len(protocols) > 1 or any(
@@ -820,6 +947,8 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
             "decision": None if missing else _compare(evaluations, suite.gates, {"holdout": run_id}),
             "missing": missing, "complete": not missing,
             "status": verification_status(missing, complete=not missing)}
+    if diagnostic_probes is not None:
+        body["diagnostic_probes"] = diagnostic_probes
     with Ledger(ledger_path) as ledger:
         if recorded and body == {key: value for key, value in recorded.items() if key != "at"}:
             return recorded

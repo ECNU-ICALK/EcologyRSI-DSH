@@ -1,7 +1,7 @@
 # EcologyRSI-DSH 最近 6 轮进化（V9–V14）逐日复盘、2026-12-15 隔夜实跑瓶颈闭环与全仓冗余代码清理报告
 
 > 审计截止时间：`2026-12-15 14:41 +08:00`（`06:41 UTC`）
-> 数据来源：双 Google Drive 持久化账户（`jiezhousmile@gmail.com` 与 `zhinsist@gmail.com`）最新 **8 个 SQLite 账本（V9–V14，覆盖 2026-12-10 至 2026-12-15 06:41 UTC，共 2,436 个已完成智能体回合 + 快通评测）** 以及 V14 全部 `harnesses.tar.gz`、`model_artifacts.tar.gz`、`meta.json`。
+> 数据来源：双 Google Drive 持久化账户（`Drive 账户 A` 与 `Drive 账户 B`）最新 **8 个 SQLite 账本（V9–V14，覆盖 2026-12-10 至 2026-12-15 06:41 UTC，共 2,436 个已完成智能体回合 + 快通评测）** 以及 V14 全部 `harnesses.tar.gz`、`model_artifacts.tar.gz`、`meta.json`。
 
 ---
 
