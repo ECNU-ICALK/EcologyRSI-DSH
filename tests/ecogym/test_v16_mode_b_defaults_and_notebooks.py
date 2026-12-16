@@ -18,8 +18,14 @@ from unittest.mock import MagicMock, patch
 from ecogym.cli import _model_tool_kwargs, build_parser
 from ecogym.cli import main as cli_main
 from ecogym.domains import load_domains
+from ecogym.episodes.models.catalog import (
+    GENERIC_OPERATOR_PACKAGES,
+    MODEL_PROFILES,
+    OPTIONAL_PRETRAINED_PACKAGES,
+    setup_model_runtime,
+)
 from ecogym.kernel.ledger import Ledger
-from ecogym.service import ApiError, Service
+from ecogym.service import DEFAULT_MODEL_ACQUIRE_ENABLED, ApiError, Service
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CLIENT_JS = REPO_ROOT / "src" / "ecogym" / "web" / "plugin" / "lib" / "client.js"
@@ -64,6 +70,41 @@ def _extract_cell4_configs(cell_source: str) -> tuple[dict[str, Any], dict[str, 
     return ns["_BASE_EVOLVE_CFG"], ns["DOMAIN_EVOLVE_CFGS"]
 
 
+class CatalogGenericOperatorTests(unittest.TestCase):
+    def test_huggingface_hub_in_generic_operators_with_zero_foundation_packages_and_no_default_prefetch(self) -> None:
+        self.assertIn("huggingface_hub", GENERIC_OPERATOR_PACKAGES)
+        self.assertEqual(MODEL_PROFILES["core"], GENERIC_OPERATOR_PACKAGES)
+        # Zero pre-installed foundation model packages in GENERIC_OPERATOR_PACKAGES / core profile
+        for forbidden in ("chronos-forecasting", "tabicl", "tabpfn", "timesfm", "tirex-2"):
+            self.assertFalse(
+                any(forbidden in pkg for pkg in GENERIC_OPERATOR_PACKAGES),
+                f"Foundation package {forbidden!r} must not be pre-installed in GENERIC_OPERATOR_PACKAGES",
+            )
+        self.assertNotIn("huggingface_hub", OPTIONAL_PRETRAINED_PACKAGES)
+        # No duplicate packages in core or all profiles
+        self.assertEqual(len(MODEL_PROFILES["core"]), len(set(MODEL_PROFILES["core"])))
+        self.assertEqual(len(MODEL_PROFILES["all"]), len(set(MODEL_PROFILES["all"])))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_py = Path(tmp) / "venv" / "bin" / "python"
+            fake_py.parent.mkdir(parents=True)
+            fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(fake_py, 0o755)
+            seen_cmds: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **kwargs: Any) -> Any:
+                del kwargs
+                seen_cmds.append(list(cmd))
+                return MagicMock(returncode=0, stdout="", stderr="")
+
+            with patch("ecogym.episodes.models.catalog.subprocess.run", side_effect=fake_run):
+                res = setup_model_runtime(profile="core", python=fake_py)
+            self.assertIn("huggingface_hub", res["packages"])
+            self.assertEqual(res["prefetched"], [])
+            self.assertEqual(res["prefetch_errors"], {})
+            self.assertFalse(any("snapshot_download" in " ".join(c) for c in seen_cmds))
+
+
 class ServiceModeBDefaultsAndReadinessTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -89,7 +130,9 @@ class ServiceModeBDefaultsAndReadinessTests(unittest.TestCase):
                     ):
                         cat = svc.catalog()
                     defaults = cat["evolve_defaults"]
+                    self.assertTrue(DEFAULT_MODEL_ACQUIRE_ENABLED)
                     self.assertFalse(defaults["model_tools_enabled"])
+                    self.assertTrue(defaults["model_acquire_enabled"])
                     self.assertFalse(defaults["model_pretrained_enabled"])
                     self.assertTrue(defaults["model_training_enabled"])
 
@@ -108,7 +151,7 @@ class ServiceModeBDefaultsAndReadinessTests(unittest.TestCase):
                         patch("ecogym.evolution.Evolution", _FakeEvolution),
                         patch.object(svc, "_launch"),
                     ):
-                        # 1. Default Mode B (only model_tools_enabled=True) -> pretrained=False, training=True
+                        # 1. Default Mode B (only model_tools_enabled=True) -> acquire=True, pretrained=False
                         res_auto = svc.start_evolution({
                             "suite": "microcosm.control.world_model@1",
                             "model_tools_enabled": True,
@@ -116,6 +159,8 @@ class ServiceModeBDefaultsAndReadinessTests(unittest.TestCase):
                         self.assertEqual(res_auto["run_id"], "evo:test01")
                         cfg_auto = captured[-1]
                         self.assertTrue(cfg_auto.model_tools_enabled)
+                        if hasattr(cfg_auto, "model_acquire_enabled"):
+                            self.assertTrue(cfg_auto.model_acquire_enabled)
                         self.assertFalse(cfg_auto.model_pretrained_enabled)
                         self.assertTrue(cfg_auto.model_training_enabled)
 
@@ -128,6 +173,8 @@ class ServiceModeBDefaultsAndReadinessTests(unittest.TestCase):
                         self.assertEqual(res_pre["run_id"], "evo:test02")
                         cfg_pre = captured[-1]
                         self.assertTrue(cfg_pre.model_tools_enabled)
+                        if hasattr(cfg_pre, "model_acquire_enabled"):
+                            self.assertTrue(cfg_pre.model_acquire_enabled)
                         self.assertTrue(cfg_pre.model_pretrained_enabled)
                         self.assertTrue(cfg_pre.model_training_enabled)
 
@@ -142,6 +189,39 @@ class ServiceModeBDefaultsAndReadinessTests(unittest.TestCase):
                         cfg_pre_only = captured[-1]
                         self.assertTrue(cfg_pre_only.model_pretrained_enabled)
                         self.assertFalse(cfg_pre_only.model_training_enabled)
+
+                    # 3b. Direct verification of start_evolution's model_acquire_enabled defaults
+                    #     (True when model_tools_enabled=True, False when model_tools_enabled=False,
+                    #      and False when explicitly disabled).
+                    spy_kwargs: list[dict[str, Any]] = []
+
+                    def _spy_evolve_config(**kw: Any) -> Any:
+                        spy_kwargs.append(dict(kw))
+                        return MagicMock(**kw)
+
+                    with (
+                        patch("ecogym.evolution.EvolveConfig", side_effect=_spy_evolve_config),
+                        patch("ecogym.evolution.Evolution", _FakeEvolution),
+                        patch.object(svc, "_launch"),
+                    ):
+                        svc.start_evolution({"suite": "microcosm.control.world_model@1"})
+                        self.assertFalse(spy_kwargs[-1]["model_acquire_enabled"])
+                        svc.start_evolution({
+                            "suite": "microcosm.control.world_model@1",
+                            "model_tools_enabled": False,
+                        })
+                        self.assertFalse(spy_kwargs[-1]["model_acquire_enabled"])
+                        svc.start_evolution({
+                            "suite": "microcosm.control.world_model@1",
+                            "model_tools_enabled": True,
+                        })
+                        self.assertTrue(spy_kwargs[-1]["model_acquire_enabled"])
+                        svc.start_evolution({
+                            "suite": "microcosm.control.world_model@1",
+                            "model_tools_enabled": True,
+                            "model_acquire_enabled": False,
+                        })
+                        self.assertFalse(spy_kwargs[-1]["model_acquire_enabled"])
 
                     # 4. Unready suite (aquatics.usgs.hourly@1 lacking local data) blocked with HTTP 400 + clean ledger
                     with self.assertRaises(ApiError) as caught:
@@ -195,22 +275,37 @@ class CliModeBDefaultsTests(unittest.TestCase):
         evo_mode_b = parser.parse_args(["evolve", "run", "--suite", "demo@1", "--model-tools"])
         kw = _model_tool_kwargs(evo_mode_b)
         self.assertTrue(kw["model_tools_enabled"])
+        self.assertTrue(kw["model_acquire_enabled"])
         self.assertFalse(kw["model_pretrained_enabled"])
         self.assertTrue(kw["model_training_enabled"])
 
+        evo_no_acq = parser.parse_args([
+            "evolve", "run", "--suite", "demo@1", "--model-tools", "--no-model-acquire",
+        ])
+        kw_no_acq = _model_tool_kwargs(evo_no_acq)
+        self.assertTrue(kw_no_acq["model_tools_enabled"])
+        self.assertFalse(kw_no_acq["model_acquire_enabled"])
+        self.assertFalse(kw_no_acq["model_pretrained_enabled"])
+        self.assertTrue(kw_no_acq["model_training_enabled"])
+
         evo_ablation = parser.parse_args([
-            "evolve", "run", "--suite", "demo@1", "--model-tools", "--pretrained-models",
+            "evolve", "run", "--suite", "demo@1", "--model-tools", "--pretrained-models", "--model-acquire",
         ])
         kw_ab = _model_tool_kwargs(evo_ablation)
         self.assertTrue(kw_ab["model_tools_enabled"])
+        self.assertTrue(kw_ab["model_acquire_enabled"])
         self.assertTrue(kw_ab["model_pretrained_enabled"])
         self.assertTrue(kw_ab["model_training_enabled"])
 
         ep_mode_b = parser.parse_args(["episode", "run", "synthetic@1", "--model-tools"])
         kw_ep = _model_tool_kwargs(ep_mode_b)
         self.assertTrue(kw_ep["model_tools_enabled"])
+        self.assertTrue(kw_ep["model_acquire_enabled"])
         self.assertFalse(kw_ep["model_pretrained_enabled"])
         self.assertTrue(kw_ep["model_training_enabled"])
+
+        ep_no_acq = parser.parse_args(["episode", "run", "synthetic@1", "--model-tools", "--no-model-acquire"])
+        self.assertFalse(_model_tool_kwargs(ep_no_acq)["model_acquire_enabled"])
 
         # End-to-end CLI evolve run with --model-tools passes pretrained=False, training=True into EvolveConfig
         captured: dict[str, Any] = {}
@@ -240,6 +335,8 @@ class CliModeBDefaultsTests(unittest.TestCase):
             code, _out, err = _run_cli("evolve", "run", "--suite", "demo@1", "--model-tools", "--json")
         self.assertEqual(code, 0, err)
         self.assertTrue(captured["config"].model_tools_enabled)
+        if hasattr(captured["config"], "model_acquire_enabled"):
+            self.assertTrue(captured["config"].model_acquire_enabled)
         self.assertFalse(captured["config"].model_pretrained_enabled)
         self.assertTrue(captured["config"].model_training_enabled)
 
@@ -307,12 +404,14 @@ sandbox.globalThis = sandbox;
 sandbox.self = sandbox.window;
 const instrumented = src.replace(
   "return module.exports;",
-  "exports.__test = { MODEL_TOOL_DEFAULTS, NewEvolutionForm, modelToolsSummary }; return module.exports;"
+  "exports.__test = { MODEL_TOOL_DEFAULTS, NewEvolutionForm, modelToolsSummary, "
+    + "readText, callTarget, resultBrief }; return module.exports;"
 );
 vm.runInNewContext(instrumented, sandbox);
 const exp = loadedDef.factory((id) => (id === "react" ? React : {})).__test;
 
 assert.strictEqual(exp.MODEL_TOOL_DEFAULTS.model_tools_enabled, false);
+assert.strictEqual(exp.MODEL_TOOL_DEFAULTS.model_acquire_enabled, true);
 assert.strictEqual(exp.MODEL_TOOL_DEFAULTS.model_pretrained_enabled, false);
 assert.strictEqual(exp.MODEL_TOOL_DEFAULTS.model_training_enabled, true);
 
@@ -363,22 +462,58 @@ const findAll = (node, pred, out = []) => {
   tree = expand(exp.NewEvolutionForm({ go: () => {}, catalog }));
 
   const text = renderText(tree);
-  assert(text.includes("Mode B 自主设计并训练模型工具（默认，无预下载基座"), text);
-  assert(text.includes("可选消融：启用外部预训练基座（Chronos/TabPFN 等"), text);
+  const modeBDesc =
+    "Mode B 自主模型工具（不预下载任何模型，由智能体在调研后自主决定设计训练新结构，" +
+    "或按需安装开源框架/下载权重）";
+  assert(text.includes(modeBDesc), text);
+  assert(text.includes("允许按需安装框架与下载权重（model_acquire_enabled，默认开启"), text);
+  assert(text.includes("可选消融：启用预置外部基座封装（model_pretrained_enabled，默认关闭）"), text);
 
   const trChk = findAll(tree, (n) => n.type === "input" && n.props?.name === "model_training_enabled")[0];
+  const acqChk = findAll(tree, (n) => n.type === "input" && n.props?.name === "model_acquire_enabled")[0];
   const preChk = findAll(tree, (n) => n.type === "input" && n.props?.name === "model_pretrained_enabled")[0];
   assert.strictEqual(trChk.props.checked, true);
+  assert.strictEqual(acqChk.props.checked, true);
   assert.strictEqual(preChk.props.checked, false);
 
   await tree.props.onSubmit({ preventDefault: () => {} });
   const sentDefault = JSON.parse(fetchCalls[0].init.body);
   assert.strictEqual(sentDefault.model_tools_enabled, true);
+  assert.strictEqual(sentDefault.model_acquire_enabled, true);
   assert.strictEqual(sentDefault.model_pretrained_enabled, false);
   assert.strictEqual(sentDefault.model_training_enabled, true);
 
   const summaryDefault = exp.modelToolsSummary(sentDefault);
-  assert(summaryDefault.includes("Mode B 自主设计并训练模型工具（默认，无预下载基座）"), summaryDefault);
+  assert(summaryDefault.includes("Mode B 自主模型工具（不预下载任何模型"), summaryDefault);
+
+  // Fresh form: toggling model_acquire_enabled OFF updates summary & submitted payload
+  resetHooks();
+  tree = expand(exp.NewEvolutionForm({ go: () => {}, catalog }));
+  const modeBToggle2 = findAll(tree, (n) => n.type === "input" && n.props?.name === "model_tools_enabled")[0];
+  modeBToggle2.props.onChange({ target: { checked: true } });
+  rerenderReset();
+  tree = expand(exp.NewEvolutionForm({ go: () => {}, catalog }));
+  const acqChk2 = findAll(tree, (n) => n.type === "input" && n.props?.name === "model_acquire_enabled")[0];
+  acqChk2.props.onChange({ target: { checked: false } });
+  rerenderReset();
+  tree = expand(exp.NewEvolutionForm({ go: () => {}, catalog }));
+  const acqOffChk = findAll(tree, (n) => n.type === "input" && n.props?.name === "model_acquire_enabled")[0];
+  assert.strictEqual(acqOffChk.props.checked, false);
+  await tree.props.onSubmit({ preventDefault: () => {} });
+  const sentOffline = JSON.parse(fetchCalls[1].init.body);
+  assert.strictEqual(sentOffline.model_acquire_enabled, false);
+  assert(exp.modelToolsSummary(sentOffline).includes("关闭按需安装与下载"), exp.modelToolsSummary(sentOffline));
+
+  // Verify evidence/tool helpers for dynamic acquisition
+  assert(exp.readText({ kind: "evidence", key: "acquired_resources.md" }).includes("动态获取的框架与权重"));
+  assert.strictEqual(
+    exp.resultBrief("install_model_package", { ok: true, packages: ["timm", "einops"] }),
+    "已装 2 个包",
+  );
+  assert.strictEqual(
+    exp.resultBrief("download_model_weights", { ok: true, repo_id: "org/model", cached: false, files_count: 5 }),
+    "已下载 · 5 文件",
+  );
   process.exit(0);
 })();
 """
@@ -425,15 +560,23 @@ class V15ColabNotebooksTests(unittest.TestCase):
             "timesfm",
             "tirex-2",
             "tirex2",
-            "huggingface_hub",
-            "HF_TOKEN",
             "HF_HOME",
         )
         for token in forbidden_in_code:
-            self.assertNotIn(token, full_code, f"Forbidden pretrained/HF token {token!r} found in L4 code cells")
+            self.assertNotIn(token, full_code, f"Forbidden pretrained package token {token!r} found in L4 code cells")
 
-        # Cell 2 installs pure generic deep-learning/scientific operators and runs sandbox GPU + operator smoke
+        # Cell 0 markdown accurately explains zero pre-downloads + Agent-decided self-design vs on-demand acquisition
+        cell0 = _cell_source(nb, 0)
+        self.assertIn("model_acquire_enabled=True", cell0)
+        self.assertIn("ECOGYM_ACQUIRED_MODELS_DIR", cell0)
+        self.assertIn("acquired_registry.json", cell0)
+        self.assertIn("install_model_package", cell0)
+        self.assertIn("download_model_weights", cell0)
+
+        # Cell 2 installs generic operators + huggingface_hub (strictly as download client)
+        # in both host venv and model-python, creates traversable acquired_models, and runs GPU smoke
         cell2 = _cell_source(nb, 2)
+        self.assertNotIn("snapshot_download", cell2)
         for pkg in (
             "numpy>=1.26",
             "pandas",
@@ -447,8 +590,12 @@ class V15ColabNotebooksTests(unittest.TestCase):
             "catboost",
             "torch",
             "torchdiffeq",
+            "huggingface_hub",
         ):
-            self.assertIn(f'"{pkg}"', cell2, f"Missing generic operator package {pkg!r} in L4 Cell 2")
+            self.assertIn(f'"{pkg}"', cell2, f"Missing generic operator/client package {pkg!r} in L4 Cell 2")
+        self.assertIn('"-e", str(REPO_DIR), "huggingface_hub"', cell2)
+        self.assertIn('ACQUIRED_MODELS_DIR = Path("/opt/ecogym/acquired_models")', cell2)
+        self.assertIn("os.chmod(ACQUIRED_MODELS_DIR, 0o755)", cell2)
 
         for smoke_marker in (
             "torch.cuda.is_available()",
@@ -462,22 +609,34 @@ class V15ColabNotebooksTests(unittest.TestCase):
             "lightgbm",
             "xgboost",
             "catboost",
+            "huggingface_hub",
         ):
             self.assertIn(smoke_marker, cell2, f"Missing autonomous GPU/operator smoke check marker {smoke_marker!r}")
 
-        # Cell 3 bounds concurrency env vars to avoid multi-Colab 429 storms
+        # Cell 3: traversable ECOGYM_ACQUIRED_MODELS_DIR outside 0700 ECOGYM_HOME, host-only optional HF_TOKEN,
+        # atomic Drive backup of acquired_registry.json, and bounded concurrency env vars
         cell3 = _cell_source(nb, 3)
+        self.assertIn('ACQUIRED_MODELS_DIR = Path("/opt/ecogym/acquired_models")', cell3)
+        self.assertIn("os.chmod(ACQUIRED_MODELS_DIR, 0o755)", cell3)
+        self.assertIn('"ECOGYM_ACQUIRED_MODELS_DIR": str(ACQUIRED_MODELS_DIR)', cell3)
+        self.assertIn('base_env["HF_TOKEN"] = hf_token', cell3)
+        self.assertIn("NEVER enters sandbox", cell3)
+        self.assertIn("assert 'HF_TOKEN' not in os.environ", cell3)
+        self.assertIn('ACQUIRED_MODELS_DIR / "registry.json"', cell3)
+        self.assertIn('"acquired_registry.json"', cell3)
         self.assertIn('"ECOGYM_MAX_CONCURRENT_EPISODES": "6"', cell3)
         self.assertIn('"ECOGYM_UPSTREAM_MAX_INFLIGHT": "10"', cell3)
 
-        # Cell 4 config: autonomous Mode B (tools=True, pretrained=False, training=True), concurrency=4
+        # Cell 4 config: autonomous Mode B (tools=True, acquire=True, pretrained=False, training=True), concurrency=4
         cell4 = _cell_source(nb, 4)
         base_cfg, domain_cfgs = _extract_cell4_configs(cell4)
         self.assertTrue(base_cfg["model_tools_enabled"])
+        self.assertTrue(base_cfg["model_acquire_enabled"])
         self.assertFalse(base_cfg["model_pretrained_enabled"])
         self.assertTrue(base_cfg["model_training_enabled"])
         for suite_id, cfg in domain_cfgs.items():
             self.assertTrue(cfg["model_tools_enabled"], suite_id)
+            self.assertTrue(cfg["model_acquire_enabled"], suite_id)
             self.assertFalse(cfg["model_pretrained_enabled"], suite_id)
             self.assertTrue(cfg["model_training_enabled"], suite_id)
             self.assertEqual(cfg["concurrency"], 4, suite_id)

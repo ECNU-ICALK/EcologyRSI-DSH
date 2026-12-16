@@ -589,12 +589,20 @@ def _add_model_tool_args(parser: argparse.ArgumentParser) -> None:
         help="enable Mode B autonomous predictive model tools and self-training (default off; pure Harness Mode A)",
     )
     parser.add_argument(
+        "--model-acquire",
+        dest="model_acquire_enabled",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="allow the Agent to dynamically install PyPI ML frameworks and download HuggingFace model weights "
+             "on demand during research/evolution when --model-tools is enabled (default on; zero pre-downloads)",
+    )
+    parser.add_argument(
         "--pretrained-models",
         dest="model_pretrained_enabled",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="opt-in ablation: enable external pretrained foundation models (e.g. Chronos/TabPFN) "
-             "when --model-tools is enabled (default off; pure autonomous self-design & self-training)",
+        help="opt-in ablation: enable built-in external pretrained foundation model wrappers (e.g. Chronos/TabPFN) "
+             "when --model-tools is enabled (default off; Agent decides self-design or dynamic acquisition)",
     )
     parser.add_argument(
         "--model-training",
@@ -634,6 +642,7 @@ def _model_tool_kwargs(args: argparse.Namespace) -> dict[str, Any]:
 
     return {
         "model_tools_enabled": bool(getattr(args, "model_tools", False)),
+        "model_acquire_enabled": bool(getattr(args, "model_acquire_enabled", True)),
         "model_pretrained_enabled": bool(getattr(args, "model_pretrained_enabled", False)),
         "model_training_enabled": bool(getattr(args, "model_training_enabled", True)),
         "enabled_models": parse_id_tuple(getattr(args, "enabled_models", "")),
@@ -643,6 +652,18 @@ def _model_tool_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _model_tool_kwargs_for(config_cls: Any, args: argparse.Namespace) -> dict[str, Any]:
+    from dataclasses import fields as dataclass_fields
+    from dataclasses import is_dataclass
+
+    kwargs = _model_tool_kwargs(args)
+    if is_dataclass(config_cls) and "model_acquire_enabled" not in {
+        f.name for f in dataclass_fields(config_cls)
+    }:
+        kwargs.pop("model_acquire_enabled", None)
+    return kwargs
+
+
 def cmd_episode_run(args: argparse.Namespace) -> int:
     from .episodes.runner import EpisodeConfig, run_episode
 
@@ -650,7 +671,7 @@ def cmd_episode_run(args: argparse.Namespace) -> int:
                            model=args.model, reasoning_effort=getattr(args, "reasoning_effort", None),
                            label=args.label, keep=args.keep,
                            limits=_limits_from_args(args), timeouts=_timeouts_from_args(args),
-                           local_selection=args.local_selection, **_model_tool_kwargs(args))
+                           local_selection=args.local_selection, **_model_tool_kwargs_for(EpisodeConfig, args))
     print(f"episode on {args.task} with harness {args.harness}, {args.minutes:g} min; this runs the agent end to end")
     result = run_episode(config, args.ledger)
     if args.json:
@@ -841,6 +862,12 @@ def _progress(kind: str, body: dict[str, Any]) -> None:
         trainer = body.get("trainer") or ""
         err = " ".join(str(body.get("error") or "").split())[:140]
         print(f"{stamp}   model train failed {name} ({trainer}): {err}", flush=True)
+    elif kind == "evolver_resource_acquired":
+        rkind = body.get("kind") or "resource"
+        target = body.get("repo_id") or ", ".join(body.get("packages") or ()) or ""
+        ok = body.get("ok", True)
+        status = "acquired" if ok else f"acquire failed ({' '.join(str(body.get('error') or '').split())[:100]})"
+        print(f"{stamp}   {status} {rkind}: {target}", flush=True)
 
 
 def cmd_evolve_run(args: argparse.Namespace) -> int:
@@ -887,7 +914,7 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
                               relay_stages=args.relay_stages,
                               relay_batch=args.relay_batch,
                               relay_candidates=args.relay_candidates,
-                              **_model_tool_kwargs(args))
+                              **_model_tool_kwargs_for(EvolveConfig, args))
     evolution = Evolution(config, args.ledger, on_event=None if args.json else _progress)
     if run_id is not None:
         try:  # claim only after checking the environment that will resume it

@@ -381,12 +381,13 @@ class CliModelToolsTests(unittest.TestCase):
     def test_episode_and_evolve_run_model_tool_flags_parsing(self) -> None:
         parser = build_parser()
 
-        # Defaults (Mode A; Mode B pretrained ablation defaults off)
+        # Defaults (Mode A; Mode B acquire defaults on, pretrained ablation defaults off)
         ep_default = parser.parse_args(["episode", "run", "synthetic@1"])
         self.assertEqual(
             _model_tool_kwargs(ep_default),
             {
                 "model_tools_enabled": False,
+                "model_acquire_enabled": True,
                 "model_pretrained_enabled": False,
                 "model_training_enabled": True,
                 "enabled_models": (),
@@ -410,6 +411,7 @@ class CliModelToolsTests(unittest.TestCase):
             _model_tool_kwargs(ep_mode_b),
             {
                 "model_tools_enabled": True,
+                "model_acquire_enabled": True,
                 "model_pretrained_enabled": False,
                 "model_training_enabled": True,
                 "enabled_models": ("lightgbm", "catboost"),
@@ -419,10 +421,11 @@ class CliModelToolsTests(unittest.TestCase):
             },
         )
 
-        # Mode B flags on evolve run (explicit --pretrained-models ablation + --no-model-training)
+        # Mode B flags on evolve run (explicit --pretrained-models ablation + --no-model-training + --no-model-acquire)
         evo_mode_b = parser.parse_args([
             "evolve", "run", "--suite", "demo.suite@1",
             "--model-tools",
+            "--no-model-acquire",
             "--pretrained-models",
             "--no-model-training",
             "--enabled-models", "chronos3_cov,tabicl_v2",
@@ -434,6 +437,7 @@ class CliModelToolsTests(unittest.TestCase):
             _model_tool_kwargs(evo_mode_b),
             {
                 "model_tools_enabled": True,
+                "model_acquire_enabled": False,
                 "model_pretrained_enabled": True,
                 "model_training_enabled": False,
                 "enabled_models": ("chronos3_cov", "tabicl_v2"),
@@ -616,6 +620,7 @@ class ServiceModelToolsTests(unittest.TestCase):
         self.assertEqual(_id_tuple([]), ())
         for key in (
             "model_tools_enabled",
+            "model_acquire_enabled",
             "model_pretrained_enabled",
             "model_training_enabled",
             "enabled_models",
@@ -641,6 +646,7 @@ class ServiceModelToolsTests(unittest.TestCase):
         self.assertEqual(len(body["model_tools"]["groups"]), 4)
         defaults = body["evolve_defaults"]
         self.assertFalse(defaults["model_tools_enabled"])
+        self.assertTrue(defaults["model_acquire_enabled"])
         self.assertFalse(defaults["model_pretrained_enabled"])
         self.assertTrue(defaults["model_training_enabled"])
         self.assertEqual(defaults["enabled_models"], [])
@@ -1066,11 +1072,12 @@ class WebUiModelToolsTests(unittest.TestCase):
             assert(toggle, "Missing model_tools_enabled switch");
             assert.strictEqual(toggle.props.checked, false);
 
-            // Submit in Mode A sends all 7 fields with clean defaults (pretrained=false, training=true)
+            // Submit in Mode A sends all 8 fields with clean defaults (acquire=true, pretrained=false, training=true)
             await tree.props.onSubmit({ preventDefault: () => {} });
             assert.strictEqual(fetchCalls.length, 1);
             const sent = JSON.parse(fetchCalls[0].init.body);
             assert.strictEqual(sent.model_tools_enabled, false);
+            assert.strictEqual(sent.model_acquire_enabled, true);
             assert.strictEqual(sent.model_pretrained_enabled, false);
             assert.strictEqual(sent.model_training_enabled, true);
             assert.deepStrictEqual(sent.enabled_models, []);
@@ -1142,18 +1149,18 @@ class WebUiModelToolsTests(unittest.TestCase):
             const txt = renderText(tree);
             assert(txt.includes("⚡ NVIDIA L4 (22.0 GB VRAM)"), txt);
             assert(txt.includes("model-python 已就绪"), txt);
-            assert(txt.includes("Mode B 自主设计并训练（默认，无预下载基座）"), txt);
-            assert(txt.includes("自主训练 + 外部预训练基座（消融）"), txt);
-            assert(txt.includes("仅外部预训练基座（消融）"), txt);
+            assert(txt.includes("Mode B 自主模型工具（默认：不预下载，按需自研/获取）"), txt);
+            assert(txt.includes("自主模型工具 + 预置外部基座封装（消融）"), txt);
+            assert(txt.includes("仅预置外部基座封装（消融）"), txt);
             assert(txt.includes("不耽误普通 Harness 进化"), txt);
             assert(txt.includes("就绪") && txt.includes("未缓存") && txt.includes("需令牌"), txt);
 
-            // Click preset "仅外部预训练基座（消融）" -> training becomes false
+            // Click preset "仅预置外部基座封装（消融）" -> training becomes false
             const preOnlyBtn = findAll(
               tree,
-              (n) => n.type === "button" && renderText(n).trim() === "仅外部预训练基座（消融）",
+              (n) => n.type === "button" && renderText(n).trim() === "仅预置外部基座封装（消融）",
             )[0];
-            assert(preOnlyBtn, "Missing 仅外部预训练基座（消融） preset");
+            assert(preOnlyBtn, "Missing 仅预置外部基座封装（消融） preset");
             preOnlyBtn.props.onClick();
             rerenderReset();
             tree = expand(exp.NewEvolutionForm({ go: () => {}, catalog }));
@@ -1170,10 +1177,10 @@ class WebUiModelToolsTests(unittest.TestCase):
             await tree.props.onSubmit({ preventDefault: () => {} });
             assert.strictEqual(fetchCalls.length, 0, "Submit must be prevented when both sub-toggles are false");
 
-            // Click preset "自主训练 + 外部预训练基座（消融）", select chronos3_cov + lightgbm, run per-item check
+            // Click preset "自主模型工具 + 预置外部基座封装（消融）", select models, run per-item check
             const bothBtn = findAll(
               tree,
-              (n) => n.type === "button" && renderText(n).trim() === "自主训练 + 外部预训练基座（消融）",
+              (n) => n.type === "button" && renderText(n).trim() === "自主模型工具 + 预置外部基座封装（消融）",
             )[0];
             bothBtn.props.onClick();
             rerenderReset();
@@ -1226,12 +1233,13 @@ class WebUiModelToolsTests(unittest.TestCase):
             assert(afterRefresh.includes("ecogym setup --with-models"), afterRefresh);
             assert(afterRefresh.includes("仅 CUDA"), afterRefresh);
 
-            // Submit form -> verify exact payload types for all 7 fields
+            // Submit form -> verify exact payload types for all 8 fields
             await tree.props.onSubmit({ preventDefault: () => {} });
             const evoCall = fetchCalls.find((c) => c.url.endsWith("evolutions"));
             assert(evoCall, "Expected POST to evolutions");
             const sent = JSON.parse(evoCall.init.body);
             assert.strictEqual(sent.model_tools_enabled, true);
+            assert.strictEqual(sent.model_acquire_enabled, true);
             assert.strictEqual(sent.model_pretrained_enabled, true);
             assert.strictEqual(sent.model_training_enabled, true);
             assert.deepStrictEqual(sent.enabled_models, ["chronos3_cov", "lightgbm"]);
@@ -1276,7 +1284,10 @@ class WebUiModelToolsTests(unittest.TestCase):
               },
               catalog: {}, go: () => {},
             })));
-            assert(modeBText.includes("自主设计并训练 + 可选消融：启用外部预训练基座（Chronos/TabPFN 等）"), modeBText);
+            const expectedModeB =
+              "Mode B 自主模型工具 + 允许按需安装框架与下载权重 + " +
+              "可选消融：启用预置外部基座封装";
+            assert(modeBText.includes(expectedModeB), modeBText);
             assert(modeBText.includes("chronos3_cov、lightgbm"), modeBText);
             assert(modeBText.includes("设备 cuda"), modeBText);
             assert(modeBText.includes("240s"), modeBText);
@@ -1577,10 +1588,11 @@ class WebUiModelToolsTests(unittest.TestCase):
             )[0];
             assert(renderText(pickReadyAll).includes("（6）"), renderText(pickReadyAll));
 
-            // Switch to autonomous train-only preset -> "勾选已就绪" counts/selects ONLY the 3 ready trainers
+            // Switch to autonomous preset -> "勾选已就绪" counts/selects ONLY the 3 ready trainers
+            const autoLabel = "Mode B 自主模型工具（默认：不预下载，按需自研/获取）";
             const trainOnlyBtn = findAll(
               tree,
-              (n) => n.type === "button" && renderText(n).trim() === "Mode B 自主设计并训练（默认，无预下载基座）",
+              (n) => n.type === "button" && renderText(n).trim() === autoLabel,
             )[0];
             trainOnlyBtn.props.onClick();
             rerenderReset();
@@ -1598,12 +1610,12 @@ class WebUiModelToolsTests(unittest.TestCase):
             assert.strictEqual(lgbBox.props.checked, true);
             assert.strictEqual(c3Box.props.checked, false);
 
-            // Switch to "仅外部预训练基座（消融）" while lightgbm is checked:
+            // Switch to "仅预置外部基座封装（消融）" while lightgbm is checked:
             // - warning should appear (0 active checked models)
             // - lightgbm checkbox stays enabled so user can uncheck it (not stuck disabled!)
             const preOnlyBtn = findAll(
               tree,
-              (n) => n.type === "button" && renderText(n).trim() === "仅外部预训练基座（消融）",
+              (n) => n.type === "button" && renderText(n).trim() === "仅预置外部基座封装（消融）",
             )[0];
             preOnlyBtn.props.onClick();
             rerenderReset();
@@ -1741,10 +1753,10 @@ class WebUiModelToolsTests(unittest.TestCase):
             assert(loraChk && loraChk.props.disabled === true, "chronos_lora check button must be disabled");
             assert.strictEqual(renderText(loraChk).trim(), "暂不支持");
 
-            // Switch to "仅外部预训练基座（消融）": readyModels becomes 0 and button is disabled
+            // Switch to "仅预置外部基座封装（消融）": readyModels becomes 0 and button is disabled
             const preOnlyBtnFresh = findAll(
               tree,
-              (n) => n.type === "button" && renderText(n).trim() === "仅外部预训练基座（消融）",
+              (n) => n.type === "button" && renderText(n).trim() === "仅预置外部基座封装（消融）",
             )[0];
             preOnlyBtnFresh.props.onClick();
             rerenderReset();
