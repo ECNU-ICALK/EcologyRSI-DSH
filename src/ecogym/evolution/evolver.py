@@ -2010,6 +2010,243 @@ def _normalize_device_used(raw: Any) -> str:
     return ""
 
 
+def _import_acquire_module() -> Any:
+    """Import ``ecogym.episodes.models.acquire`` lazily on the host."""
+
+    try:
+        from ..episodes.models import acquire as acquire_mod
+    except ImportError as exc:
+        raise ToolError(f"dynamic model acquisition runtime is unavailable: {exc}") from None
+    return acquire_mod
+
+
+def _acquired_resources_snapshot() -> dict[str, Any]:
+    """Read the host ``AcquiredResourceRegistry`` safely (empty fallback if unavailable)."""
+
+    try:
+        from ..episodes.models import acquire as acquire_mod
+
+        root_path = acquire_mod.acquired_models_root()
+        reg = acquire_mod.AcquiredResourceRegistry(root_path)
+        pkgs = reg.list_packages() if callable(getattr(reg, "list_packages", None)) else []
+        models = reg.list_models() if callable(getattr(reg, "list_models", None)) else []
+        return {
+            "acquired_models_dir": str(root_path),
+            "packages": [dict(p) for p in pkgs if isinstance(p, Mapping)],
+            "models": [dict(m) for m in models if isinstance(m, Mapping)],
+        }
+    except Exception:
+        configured = os.environ.get("ECOGYM_ACQUIRED_MODELS_DIR", "").strip()
+        fallback_dir = str(Path(configured).expanduser()) if configured else str(ecogym_home() / "acquired_models")
+        return {
+            "acquired_models_dir": fallback_dir,
+            "packages": [],
+            "models": [],
+        }
+
+
+def _md_cell(value: Any, *, max_len: int = 120) -> str:
+    text = " ".join(str(value or "").split()).replace("|", "\\|")
+    return text[:max_len] if text else "—"
+
+
+def render_acquired_resources_md(
+    snapshot: Mapping[str, Any] | None = None,
+    *,
+    acquire_enabled: bool = True,
+) -> str:
+    """Render ``evidence/acquired_resources.md`` summarizing agent-acquired PyPI packages and HF weights."""
+
+    snap = dict(snapshot) if snapshot is not None else _acquired_resources_snapshot()
+    acq_dir = str(snap.get("acquired_models_dir") or "")
+    pkgs = [item for item in (snap.get("packages") or ()) if isinstance(item, Mapping)]
+    models = [item for item in (snap.get("models") or ()) if isinstance(item, Mapping)]
+
+    lines = [
+        "# 已动态获取的模型框架与权重（Agent-Driven Acquisition）",
+        "",
+        "- **原则**：系统不预装、不预下载任何外部基础模型权重；"
+        "以下清单完全由智能体在调研与进化过程中按需自主决定并获取。",
+        f"- **动态获取开关**：`{'开启' if acquire_enabled else '关闭'}`"
+        f"（宿主机只读目录 `ECOGYM_ACQUIRED_MODELS_DIR`: `{acq_dir or '未设置'}`）。",
+        "",
+        "## 已安装的 PyPI 建模框架（`model-python`）",
+        "",
+    ]
+    if pkgs:
+        lines.extend([
+            "| 包名 | 请求规格 | 已安装版本 | 获取理由 | 安装时间 |",
+            "|---|---|---|---|---|",
+        ])
+        for pkg in pkgs:
+            lines.append(
+                f"| `{_md_cell(pkg.get('name') or pkg.get('spec'))}` "
+                f"| `{_md_cell(pkg.get('spec') or pkg.get('name'))}` "
+                f"| `{_md_cell(pkg.get('version') or 'unknown')}` "
+                f"| {_md_cell(pkg.get('reason'), max_len=160)} "
+                f"| {_md_cell(pkg.get('installed_at'), max_len=40)} |"
+            )
+    else:
+        lines.append("（尚未动态安装额外 PyPI 建模框架。）")
+
+    lines.extend([
+        "",
+        "## 已下载的 HuggingFace 模型权重（无网沙箱只读缓存）",
+        "",
+    ])
+    if models:
+        lines.extend([
+            "| Repo ID | Revision | 本地路径 | 体积 (MB) | 文件数 | 获取理由 |",
+            "|---|---|---|---|---|---|",
+        ])
+        for mod in models:
+            rev = mod.get("resolved_revision") or mod.get("revision") or "default"
+            size_mb = mod.get("size_mb")
+            if size_mb is None and isinstance(mod.get("size_bytes"), (int, float)):
+                size_mb = round(float(mod["size_bytes"]) / (1024.0 * 1024.0), 2)
+            size_str = f"{float(size_mb):.2f}" if isinstance(size_mb, (int, float)) else "—"
+            files_str = str(mod["files_count"]) if isinstance(mod.get("files_count"), int) else "—"
+            lines.append(
+                f"| `{_md_cell(mod.get('repo_id'))}` "
+                f"| `{_md_cell(rev, max_len=48)}` "
+                f"| `{_md_cell(mod.get('local_path'), max_len=160)}` "
+                f"| {size_str} "
+                f"| {files_str} "
+                f"| {_md_cell(mod.get('reason'), max_len=160)} |"
+            )
+    else:
+        lines.append("（尚未动态下载任何 HuggingFace 模型权重。）")
+
+    lines.extend([
+        "",
+        "## 跨代复用与无网 GPU 沙箱离线加载指引",
+        "",
+        "- **优先复用，避免重复下载**：若上方已列出所需包或模型仓库，直接离线加载即可，无需再次调用 "
+        "`install_model_package` 或 `download_model_weights`。",
+        "- **无网沙箱内离线加载**：",
+        "  - 在 `template/predictor.py`、`fit_custom_model` 或 Track-2 `model_def.py` 中，可调用 "
+        "`ecogym_models.list_acquired_models()`、`ecogym_models.list_acquired_packages()` 与 "
+        "`ecogym_models.acquired_model_path(repo_id)` 获取本地只读权重目录（或在沙箱内读取 "
+        "`os.environ['ECOGYM_ACQUIRED_MODELS_DIR']`）；加载 HuggingFace 模型时务必传 `local_files_only=True`。",
+        "  - 在 `train_standalone_model(script=...)` 中，宿主已在 `config.json` 注入 "
+        "`acquired_models_dir`、`acquired_models` 与 `acquired_packages`；"
+        "若训练脚本使用了已获取的模型/包，建议在 `output/metrics.json` 中显式写明 "
+        "`acquired_models` 与 `acquired_packages` 以便制品清单完整记录来源谱系。",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def _resolve_artifact_acquired_provenance(
+    custom_metrics: Mapping[str, Any],
+    config: Mapping[str, Any],
+    script_text: str,
+    model_def_text: str,
+    snapshot: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Resolve acquired model & package provenance for ``ArtifactStore.save`` from trainer outputs or registry."""
+
+    reg_models = [dict(m) for m in (snapshot.get("models") or ()) if isinstance(m, Mapping) and m.get("repo_id")]
+    reg_models_by_id = {str(m["repo_id"]): m for m in reg_models}
+    reg_pkgs = [dict(p) for p in (snapshot.get("packages") or ()) if isinstance(p, Mapping)]
+
+    def _compact_model(entry: Mapping[str, Any]) -> dict[str, Any]:
+        repo_id = str(entry.get("repo_id") or "").strip()
+        base = dict(reg_models_by_id.get(repo_id) or {})
+        merged = {**base, **{k: v for k, v in entry.items() if v not in (None, "")}}
+        out: dict[str, Any] = {"repo_id": repo_id}
+        for key in ("revision", "resolved_revision", "local_path", "size_bytes", "size_mb", "reason"):
+            if merged.get(key) not in (None, ""):
+                out[key] = merged[key]
+        return out
+
+    raw_declared_models = custom_metrics.get("acquired_models")
+    if raw_declared_models is None:
+        raw_declared_models = config.get("acquired_models")
+    if isinstance(raw_declared_models, str) and raw_declared_models.strip():
+        raw_declared_models = [raw_declared_models.strip()]
+    resolved_models: list[dict[str, Any]] = []
+    seen_model_keys: set[tuple[str, str]] = set()
+    if isinstance(raw_declared_models, (list, tuple)):
+        for item in raw_declared_models:
+            if isinstance(item, str) and item.strip():
+                comp = _compact_model({"repo_id": item.strip()})
+            elif isinstance(item, Mapping) and str(item.get("repo_id") or "").strip():
+                comp = _compact_model(item)
+            else:
+                continue
+            key = (comp["repo_id"], str(comp.get("resolved_revision") or comp.get("revision") or ""))
+            if key not in seen_model_keys:
+                seen_model_keys.add(key)
+                resolved_models.append(comp)
+    else:
+        combined_src = f"{script_text}\n{model_def_text}"
+        matched: list[dict[str, Any]] = []
+        for m in reg_models:
+            rid = str(m.get("repo_id") or "")
+            lpath = str(m.get("local_path") or "")
+            dirname = Path(lpath).name if lpath else ""
+            if (rid and rid in combined_src) or (dirname and dirname in combined_src):
+                matched.append(_compact_model(m))
+        if matched:
+            resolved_models = matched
+        elif reg_models and any(
+            marker in combined_src
+            for marker in (
+                "ECOGYM_ACQUIRED_MODELS_DIR",
+                "acquired_models_dir",
+                "acquired_models",
+                "acquired_model_path",
+                "list_acquired_models",
+            )
+        ):
+            resolved_models = [_compact_model(m) for m in reg_models]
+
+    raw_declared_pkgs = custom_metrics.get("acquired_packages")
+    if raw_declared_pkgs is None:
+        raw_declared_pkgs = config.get("acquired_packages")
+    if isinstance(raw_declared_pkgs, str) and raw_declared_pkgs.strip():
+        raw_declared_pkgs = [raw_declared_pkgs.strip()]
+    resolved_pkgs: list[str] = []
+    seen_pkgs: set[str] = set()
+    if isinstance(raw_declared_pkgs, (list, tuple)):
+        for item in raw_declared_pkgs:
+            if isinstance(item, str) and item.strip():
+                spec = item.strip()[:160]
+            elif isinstance(item, Mapping):
+                spec = str(item.get("spec") or item.get("name") or "").strip()[:160]
+            else:
+                continue
+            if spec and spec not in seen_pkgs:
+                seen_pkgs.add(spec)
+                resolved_pkgs.append(spec)
+    else:
+        combined_src = f"{script_text}\n{model_def_text}"
+        low_src = combined_src.lower()
+        for p in reg_pkgs:
+            name = str(p.get("name") or "").strip()
+            spec = str(p.get("spec") or name).strip()
+            if not spec:
+                continue
+            variants = {v for v in (name.lower(), name.lower().replace("-", "_")) if v}
+            if (
+                any(re.search(rf"(?<![a-z0-9_]){re.escape(v)}(?![a-z0-9_])", low_src) for v in variants)
+                and spec not in seen_pkgs
+            ):
+                seen_pkgs.add(spec)
+                resolved_pkgs.append(spec)
+        if not resolved_pkgs and reg_pkgs and any(
+            marker in combined_src for marker in ("acquired_packages", "list_acquired_packages")
+        ):
+            for p in reg_pkgs:
+                spec = str(p.get("spec") or p.get("name") or "").strip()
+                if spec and spec not in seen_pkgs:
+                    seen_pkgs.add(spec)
+                    resolved_pkgs.append(spec)
+
+    return resolved_models, resolved_pkgs
+
+
 class EvolverTools:
     def __init__(self, *, root: Path, incumbent: Harness, names: Sequence[str], tag: str, smoke: Bench,
                  runtime: Runtime, limits: Limits, forbidden: Sequence[str], deadline: float,
@@ -2029,6 +2266,7 @@ class EvolverTools:
                  relay_stage: int | None = None,
                  fast_track_active: bool = False,
                  model_context: Any | None = None,
+                 model_acquire_enabled: bool | None = None,
                  suite_gates: SuiteGates | None = None,
                  ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
@@ -2109,12 +2347,35 @@ class EvolverTools:
         self.method_records: list[dict[str, Any]] = []
         self.method_probes: list[dict[str, Any]] = []
         self.model_context = model_context
+        self._model_acquire_override = model_acquire_enabled
+        self._acquire_lock = threading.Lock()
         # set when the session ends: the tools refuse, and template checks still running stop
         self.closing = threading.Event()
         self._judge_cancel: threading.Event | None = self.closing  # the run's cancel once the session is over
 
     def _model_tools_enabled(self) -> bool:
         return bool(self.model_context is not None and getattr(self.model_context, "enabled", False))
+
+    def _model_acquire_enabled(self) -> bool:
+        if not self._model_tools_enabled():
+            return False
+        if self._model_acquire_override is not None:
+            return bool(self._model_acquire_override)
+        cfg = getattr(self.model_context, "config", None)
+        return bool(getattr(cfg, "model_acquire_enabled", True))
+
+    def _refresh_acquired_resources_md(self) -> Path | None:
+        ev_dir = self.work / "evidence"
+        try:
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            path = ev_dir / "acquired_resources.md"
+            path.write_text(
+                render_acquired_resources_md(acquire_enabled=self._model_acquire_enabled()),
+                encoding="utf-8",
+            )
+            return path
+        except OSError:
+            return None
 
     def _model_tools_digest(self) -> str:
         if not self._model_tools_enabled():
@@ -2234,13 +2495,20 @@ class EvolverTools:
             cfg = getattr(self.model_context, "config", None)
             pretrained_on = bool(getattr(cfg, "model_pretrained_enabled", False))
             training_on = bool(getattr(cfg, "model_training_enabled", True))
+            acquire_on = self._model_acquire_enabled()
             list_desc = (
                 "列出本轮 Mode B 已启用的开源预训练预测模型（TSFM/TabFM）、因果/独立训练器、"
-                "制品库中已有独立模型制品，以及本代剩余的独立模型训练次数预算。"
+                "制品库中已有独立模型制品、已动态获取的包/权重，以及本代剩余的独立模型训练次数预算。"
                 if pretrained_on
                 else (
                     "列出本轮 Mode B 自主建模算子环境（硬件/CUDA 状态）、可用内置因果训练器、"
-                    "制品库中已有自训模型制品，以及本代剩余的独立模型训练次数预算（零预下载基座权重）。"
+                    "制品库中已有自训模型制品、已按需获取的开源框架/本地权重清单，以及本代剩余的独立模型训练次数预算"
+                    "（零预下载任何模型权重）。"
+                    if acquire_on
+                    else (
+                        "列出本轮 Mode B 自主建模算子环境（硬件/CUDA 状态）、可用内置因果训练器、"
+                        "制品库中已有自训模型制品，以及本代剩余的独立模型训练次数预算（零预下载基座权重）。"
+                    )
                 )
             )
             tools.append(
@@ -2251,6 +2519,81 @@ class EvolverTools:
                     self.list_model_tools,
                 )
             )
+            if acquire_on:
+                tools.append(
+                    Tool(
+                        "install_model_package",
+                        "在宿主机侧受控按需向隔离 `model-python` 环境安装开源 PyPI 建模框架/依赖"
+                        "（严格 PEP 508 校验，拒绝 CLI 参数/URL/本地路径/覆盖核心包，"
+                        "且锁定已有 CUDA PyTorch 版本不降级）。"
+                        "系统不预装任何特定模型包；请先根据调研证据（web_search / METHOD_RESEARCH.md）与 "
+                        "`evidence/acquired_resources.md` 自主决定是否安装，切勿重复安装已存在的包。"
+                        "安装记录会写入账本（evolver_resource_acquired）并更新 `evidence/acquired_resources.md`。",
+                        {
+                            "type": "object",
+                            "required": ["packages"],
+                            "properties": {
+                                "packages": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "minItems": 1,
+                                    "maxItems": 8,
+                                    "description": (
+                                        "待安装的 PyPI PEP 508 包规格列表（最多 8 个，如 ['pkg>=1.0']；"
+                                        "禁止以 '-' 开头、URL、git+ 或本地路径）"
+                                    ),
+                                },
+                                "reason": {
+                                    "type": "string",
+                                    "description": "可选：依据调研证据选择安装这些包的简明理由",
+                                },
+                            },
+                        },
+                        self.install_model_package,
+                    )
+                )
+                tools.append(
+                    Tool(
+                        "download_model_weights",
+                        "在宿主机侧受控按需从 HuggingFace 下载公开模型权重至无网沙箱只读共享目录"
+                        "（`ECOGYM_ACQUIRED_MODELS_DIR`），供后续在隔离 GPU 沙箱内通过 `local_files_only=True` "
+                        "离线加载、封装、微调、校准或集成（训练与推理沙箱全程无网且绝不接触 HF_TOKEN）。"
+                        "系统不预下载任何权重；请先检查 `evidence/acquired_resources.md` 避免重复下载，"
+                        "仅按调研证据下载所需仓库与文件模式（如 `allow_patterns=['*.safetensors', '*.json']`）。"
+                        "下载记录会写入账本（evolver_resource_acquired）并更新 `evidence/acquired_resources.md`。",
+                        {
+                            "type": "object",
+                            "required": ["repo_id"],
+                            "properties": {
+                                "repo_id": {
+                                    "type": "string",
+                                    "description": "HuggingFace 公开仓库 ID（严格 `owner/repo` 格式）",
+                                },
+                                "revision": {
+                                    "type": "string",
+                                    "description": "可选：分支、标签或 commit SHA（留空使用默认修订）",
+                                },
+                                "allow_patterns": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": (
+                                        "可选：仅下载匹配的相对文件 glob 列表（如 ['*.safetensors', '*.json']）"
+                                    ),
+                                },
+                                "ignore_patterns": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "可选：排除的相对文件 glob 列表（如 ['*.bin', '*.msgpack']）",
+                                },
+                                "reason": {
+                                    "type": "string",
+                                    "description": "可选：依据调研证据选择下载该权重的简明理由",
+                                },
+                            },
+                        },
+                        self.download_model_weights,
+                    )
+                )
             if pretrained_on:
                 tools.append(
                     Tool(
@@ -6853,6 +7196,18 @@ class EvolverTools:
                 json.dumps({"schema": "ecogym.prefix-data/2", "tasks": manifest_rows}, indent=2) + "\n",
                 encoding="utf-8",
             )
+            acq_snap = _acquired_resources_snapshot()
+            acq_dir = str(acq_snap.get("acquired_models_dir") or "")
+            from ..episodes import sandbox as _sandbox_mod
+
+            safe_acq_fn = getattr(_sandbox_mod, "_safe_acquired_models_dir", None)
+            if callable(safe_acq_fn):
+                safe_acq_path = safe_acq_fn()
+                eff_acq_dir = str(safe_acq_path) if safe_acq_path is not None else ""
+            else:
+                eff_acq_dir = acq_dir
+            acq_models_summary = [dict(m) for m in (acq_snap.get("models") or ()) if isinstance(m, Mapping)]
+            acq_packages_summary = [dict(p) for p in (acq_snap.get("packages") or ()) if isinstance(p, Mapping)]
             cfg_path = train_dir / "config.json"
             cfg_path.write_text(
                 json.dumps(
@@ -6863,6 +7218,9 @@ class EvolverTools:
                         "config": dict(config),
                         "train_tasks": list(train_task_ids),
                         "max_stage": MAX_STAGE_STANDALONE,
+                        "acquired_models_dir": eff_acq_dir,
+                        "acquired_models": acq_models_summary,
+                        "acquired_packages": acq_packages_summary,
                         **({"parent_artifact_digest": parent_artifact_digest} if parent_artifact_digest else {}),
                         **({"optimization_note": optimization_note} if optimization_note else {}),
                     },
@@ -6892,6 +7250,13 @@ class EvolverTools:
                 "ECOGYM_TRAIN_OUTPUT_DIR": str(out_dir),
                 "ECOGYM_TRAIN_CONFIG": str(cfg_path),
             })
+            if eff_acq_dir:
+                env.setdefault("ECOGYM_ACQUIRED_MODELS_DIR", eff_acq_dir)
+            env.setdefault("HF_HUB_OFFLINE", "1")
+            env.setdefault("TRANSFORMERS_OFFLINE", "1")
+            env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+            env.pop("HF_TOKEN", None)
+            env.pop("HUGGING_FACE_HUB_TOKEN", None)
             profile.write_text(custom_trainer_profile(train_dir, self.runtime), encoding="utf-8")
             cmd = confine_custom_trainer(train_dir, self.runtime, profile, argv, allow_gpu=allow_gpu)
 
@@ -7093,6 +7458,15 @@ class EvolverTools:
                 and p.name != "metrics.json"
                 and p.suffix.lower() in extra_allowed
             ]
+            script_text = script_bytes.decode("utf-8", errors="replace")
+            model_def_text = (
+                model_def_file.read_text(encoding="utf-8", errors="replace")
+                if model_def_file is not None
+                else ""
+            )
+            prov_models, prov_packages = _resolve_artifact_acquired_provenance(
+                custom_metrics, config, script_text, model_def_text, acq_snap
+            )
             art_store = self._artifact_store()
             save_params = inspect.signature(art_store.save).parameters
             extra_save_kwargs: dict[str, Any] = {}
@@ -7102,6 +7476,10 @@ class EvolverTools:
                 extra_save_kwargs["inference_track"] = inference_track
             if device_used and "device_used" in save_params:
                 extra_save_kwargs["device_used"] = device_used
+            if prov_models and "acquired_models" in save_params:
+                extra_save_kwargs["acquired_models"] = prov_models
+            if prov_packages and "acquired_packages" in save_params:
+                extra_save_kwargs["acquired_packages"] = prov_packages
             saved_manifest = art_store.save(
                 name=name,
                 kind=kind,
@@ -7128,6 +7506,8 @@ class EvolverTools:
                 "device_used": str(saved_manifest.get("device_used") or device_used),
                 "inference_track": str(saved_manifest.get("inference_track") or inference_track),
                 "has_model_def": bool(model_def_file is not None or saved_manifest.get("model_def_file")),
+                **({"acquired_models": prov_models} if prov_models else {}),
+                **({"acquired_packages": prov_packages} if prov_packages else {}),
             }
         finally:
             shutil.rmtree(train_dir, ignore_errors=True)
@@ -7264,8 +7644,10 @@ class EvolverTools:
                 "created_by_run": item.get("created_by_run"),
                 "created_by_gen": item.get("created_by_gen"),
             })
+        acq_snap = _acquired_resources_snapshot()
         return {
             "enabled": True,
+            "acquire_enabled": self._model_acquire_enabled(),
             "pretrained_enabled": bool(cfg.model_pretrained_enabled),
             "training_enabled": bool(cfg.model_training_enabled),
             "device": cfg.model_device,
@@ -7278,6 +7660,169 @@ class EvolverTools:
             "trainers": trainers,
             "unavailable_models": unavailable,
             "artifacts": artifacts,
+            "acquired_models_dir": acq_snap["acquired_models_dir"],
+            "acquired_packages": acq_snap["packages"],
+            "acquired_models": acq_snap["models"],
+            **self._clock_hint(with_reminders=True),
+        }
+
+    def install_model_package(
+        self,
+        packages: Sequence[str],
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Host-side controlled installation of agent-chosen PyPI ML packages into isolated ``model-python``."""
+
+        self._open()
+        if not self._model_tools_enabled():
+            raise ToolError("model tools are disabled in Mode A (model_tools_enabled=False)")
+        if not self._model_acquire_enabled():
+            raise ToolError("model_acquire_enabled is False: dynamic package acquisition is disabled")
+        if isinstance(packages, (str, bytes)) or not isinstance(packages, Sequence):
+            raise ToolError("packages must be a non-empty list of PEP 508 package specification strings")
+        clean_pkgs: list[str] = []
+        for item in packages:
+            if not isinstance(item, str) or not item.strip():
+                raise ToolError("each package specification must be a non-empty string")
+            clean_pkgs.append(item.strip())
+        if not clean_pkgs:
+            raise ToolError("packages must contain at least one package specification")
+        clean_reason = " ".join(str(reason or "").split())[:400]
+
+        from ..episodes.models.catalog import invalidate_capability_cache, resolve_model_python
+
+        py_exe = getattr(self.runtime, "model_python", None) or resolve_model_python()
+        if py_exe is None:
+            raise ToolError(
+                "isolated model-python runtime was not found; cannot install packages into host Python"
+            )
+        acquire_mod = _import_acquire_module()
+        with self._acquire_lock:
+            self._open()
+            try:
+                raw_res = acquire_mod.install_model_package(
+                    clean_pkgs,
+                    model_python=Path(py_exe),
+                    reason=clean_reason,
+                )
+            except ValueError as exc:
+                raise ToolError(str(exc)) from None
+            except (RuntimeError, OSError, TimeoutError) as exc:
+                raise ToolError(f"install_model_package failed: {exc}") from None
+            res = dict(raw_res) if isinstance(raw_res, Mapping) else {"ok": False, "error": "invalid acquire result"}
+            ok = bool(res.get("ok", False))
+            if ok:
+                with contextlib.suppress(Exception):
+                    invalidate_capability_cache()
+            event_body: dict[str, Any] = {
+                "generation": self.generation,
+                "kind": "package",
+                "ok": ok,
+                "packages": list(res.get("packages") or clean_pkgs),
+                "installed_versions": dict(res.get("installed_versions") or {}),
+                "protected_torch": res.get("protected_torch"),
+                "elapsed_seconds": res.get("elapsed_seconds"),
+                "reason": clean_reason,
+                "at_unix": time.time(),
+                **({"error": str(res["error"])[:600]} if res.get("error") else {}),
+                **({"relay_stage": self.relay_stage} if self.relay_stage is not None else {}),
+            }
+            with contextlib.suppress(Exception):
+                self.event("evolver_resource_acquired", event_body)
+            self._refresh_acquired_resources_md()
+        return {
+            **res,
+            "kind": "package",
+            **self._clock_hint(with_reminders=True),
+        }
+
+    def download_model_weights(
+        self,
+        repo_id: str,
+        revision: str = "",
+        allow_patterns: Sequence[str] | None = None,
+        ignore_patterns: Sequence[str] | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Host-side controlled download of agent-chosen HuggingFace weights into offline sandbox cache."""
+
+        self._open()
+        if not self._model_tools_enabled():
+            raise ToolError("model tools are disabled in Mode A (model_tools_enabled=False)")
+        if not self._model_acquire_enabled():
+            raise ToolError("model_acquire_enabled is False: dynamic weight acquisition is disabled")
+        if not isinstance(repo_id, str) or not repo_id.strip():
+            raise ToolError("repo_id must be a non-empty 'owner/repo' string")
+        clean_repo = repo_id.strip()
+        if revision is not None and not isinstance(revision, str):
+            raise ToolError("revision must be a string")
+        clean_rev = (revision or "").strip()
+
+        def _norm_patterns(val: Sequence[str] | None, field_name: str) -> list[str] | None:
+            if val is None:
+                return None
+            if isinstance(val, (str, bytes)) or not isinstance(val, Sequence):
+                raise ToolError(f"{field_name} must be a list of glob strings")
+            out: list[str] = []
+            for item in val:
+                if not isinstance(item, str) or not item.strip():
+                    raise ToolError(f"each item in {field_name} must be a non-empty string")
+                out.append(item.strip())
+            return out or None
+
+        clean_allow = _norm_patterns(allow_patterns, "allow_patterns")
+        clean_ignore = _norm_patterns(ignore_patterns, "ignore_patterns")
+        clean_reason = " ".join(str(reason or "").split())[:400]
+
+        from ..episodes.models.catalog import resolve_model_python
+
+        py_exe = getattr(self.runtime, "model_python", None) or resolve_model_python()
+        acquire_mod = _import_acquire_module()
+        with self._acquire_lock:
+            self._open()
+            try:
+                raw_res = acquire_mod.download_model_weights(
+                    clean_repo,
+                    revision=clean_rev or None,
+                    allow_patterns=clean_allow,
+                    ignore_patterns=clean_ignore,
+                    reason=clean_reason,
+                    model_python=Path(py_exe) if py_exe is not None else None,
+                )
+            except ValueError as exc:
+                raise ToolError(str(exc)) from None
+            except (RuntimeError, OSError, TimeoutError) as exc:
+                raise ToolError(f"download_model_weights failed: {exc}") from None
+            res = dict(raw_res) if isinstance(raw_res, Mapping) else {"ok": False, "error": "invalid acquire result"}
+            ok = bool(res.get("ok", False))
+            size_bytes = res.get("size_bytes")
+            size_mb = res.get("size_mb")
+            if size_mb is None and isinstance(size_bytes, (int, float)) and not isinstance(size_bytes, bool):
+                size_mb = round(float(size_bytes) / (1024.0 * 1024.0), 2)
+                res["size_mb"] = size_mb
+            event_body: dict[str, Any] = {
+                "generation": self.generation,
+                "kind": "weights",
+                "ok": ok,
+                "repo_id": str(res.get("repo_id") or clean_repo),
+                "revision": res.get("revision") or clean_rev or "",
+                "resolved_revision": res.get("resolved_revision") or "",
+                "local_path": str(res.get("local_path") or ""),
+                **({"size_bytes": int(size_bytes)} if isinstance(size_bytes, int) else {}),
+                **({"size_mb": float(size_mb)} if isinstance(size_mb, (int, float)) else {}),
+                **({"files_count": int(res["files_count"])} if isinstance(res.get("files_count"), int) else {}),
+                "cached": bool(res.get("cached", False)),
+                "reason": clean_reason,
+                "at_unix": time.time(),
+                **({"error": str(res["error"])[:600]} if res.get("error") else {}),
+                **({"relay_stage": self.relay_stage} if self.relay_stage is not None else {}),
+            }
+            with contextlib.suppress(Exception):
+                self.event("evolver_resource_acquired", event_body)
+            self._refresh_acquired_resources_md()
+        return {
+            **res,
+            "kind": "weights",
             **self._clock_hint(with_reminders=True),
         }
 
@@ -7800,6 +8345,24 @@ class EvolverTools:
             "eval_scope": eval_scope_norm,
             "metrics": dict(manifest.get("metrics") or eval_metrics),
             "train_budget_remaining": int(remaining_budget),
+            **(
+                {"acquired_models": manifest["acquired_models"]}
+                if isinstance(manifest.get("acquired_models"), list) and manifest.get("acquired_models")
+                else (
+                    {"acquired_models": train_out["acquired_models"]}
+                    if isinstance(train_out.get("acquired_models"), list) and train_out.get("acquired_models")
+                    else {}
+                )
+            ),
+            **(
+                {"acquired_packages": manifest["acquired_packages"]}
+                if isinstance(manifest.get("acquired_packages"), list) and manifest.get("acquired_packages")
+                else (
+                    {"acquired_packages": train_out["acquired_packages"]}
+                    if isinstance(train_out.get("acquired_packages"), list) and train_out.get("acquired_packages")
+                    else {}
+                )
+            ),
             **({"relay_stage": self.relay_stage} if self.relay_stage is not None else {}),
         }
         with contextlib.suppress(Exception):
@@ -8657,6 +9220,7 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
           has_trial_journal: bool = False,
           model_context: Any | None = None, has_model_artifacts: bool = False,
           has_model_trainers: bool = False, model_artifact_count: int | None = None,
+          has_acquired_resources: bool = False, model_acquire_enabled: bool | None = None,
           stagnant_rounds: int = 0) -> str:
     gates = suite.gates
     confidence = adjusted_confidence(gates.confidence, len(names))
@@ -8709,6 +9273,11 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         cfg = model_context.config
         pretrained_on = bool(getattr(cfg, "model_pretrained_enabled", False))
         training_on = bool(getattr(cfg, "model_training_enabled", True))
+        acquire_on = (
+            bool(model_acquire_enabled)
+            if model_acquire_enabled is not None
+            else bool(getattr(cfg, "model_acquire_enabled", True))
+        )
         hw_label = f"设备 `{cfg.model_device}`"
         caps_models: dict[str, dict[str, Any]] = {}
         runtime_ready = False
@@ -8856,37 +9425,103 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         else:
             gen2_ablation_lines = (
                 [
-                    f"- **第 {generation} 代自主架构实现与训练指引（当前 `artifacts == 0`）**："
-                    "当前尚无已归档自研模型制品。请阅读 `METHOD_RESEARCH.md` 中的模型架构蓝图，"
-                    "为 **1 个候选槽位** 自主编写自定义训练脚本（读入 `fit_future`，导出 Track-1 `.onnx` 或 "
-                    "Track-2 `model_def.py` + `.safetensors`）并调用 `train_standalone_model(..., eval_scope='fast')` "
-                    "获取真实的 OOF 增益与反事实探针通过率（自动写入 `evidence/model_artifacts.md`），"
-                    "或在 `template/predictor.py` 中实现单任务因果现训 `fit_custom_model`，"
+                    f"- **第 {generation} 代自主建模实证指引（当前 `artifacts == 0`）**："
+                    "当前尚无已归档模型制品。请结合 `METHOD_RESEARCH.md` 蓝图与当前任务形态，"
+                    "为 **1 个候选槽位** 落地一次可定量验证的建模实验——"
+                    "既可自主编写从零训练脚本（读入 `fit_future`，导出 Track-1 `.onnx` 或 "
+                    "Track-2 `model_def.py` + `.safetensors`）并调用 `train_standalone_model(..., eval_scope='fast')`，"
+                    + (
+                        "也可按调研证据通过 `install_model_package` / `download_model_weights` "
+                        "动态获取开源框架或权重并在无网 GPU 沙箱内通过 `train_standalone_model` 或 "
+                        "`fit_custom_model` 离线封装、微调或集成，"
+                        if acquire_on
+                        else ""
+                    )
+                    + "获取真实的 OOF 增益与反事实探针通过率（自动写入 `evidence/model_artifacts.md`），"
                     "再经 `screen_templates` 严格消融。",
                 ]
                 if (training_on and eff_art_count == 0 and (generation >= 2 or stagnant_rounds >= 1))
                 else []
             )
+            acquire_tools_lines = (
+                [
+                    "  - `install_model_package(packages, reason='')`：按你的调研决策，在宿主机受控向隔离 "
+                    "`model-python` 按需安装开源 PyPI 建模框架（严格 PEP 508 校验、锁定 CUDA `torch` 版本、"
+                    "记录至 `evidence/acquired_resources.md`）；",
+                    "  - `download_model_weights(repo_id, revision='', allow_patterns=None, "
+                    "ignore_patterns=None, reason='')`：按你的调研决策，在宿主机受控从 HuggingFace "
+                    "下载公开模型权重至无网沙箱只读目录 `ECOGYM_ACQUIRED_MODELS_DIR`"
+                    "（记录至 `evidence/acquired_resources.md`，后续在隔离 GPU 沙箱内 "
+                    "`local_files_only=True` 离线使用）；",
+                ]
+                if acquire_on
+                else []
+            )
+            path_b_lines = (
+                [
+                    "     - **路径 B（基于调研证据自主动态获取开源框架与权重）**：先读 `METHOD_RESEARCH.md`"
+                    "（或自行 `web_search`）与 `evidence/acquired_resources.md`（优先复用已获取资源），"
+                    "再由你自主决定是否通过 `install_model_package` 安装所需 PyPI 框架、"
+                    "通过 `download_model_weights` 下载公开 HuggingFace 权重；"
+                    "下载完成后，在无网 GPU 沙箱内通过 `ECOGYM_ACQUIRED_MODELS_DIR` + `local_files_only=True` "
+                    "经 `train_standalone_model(script=...)`（导出 `model_def.py` + 权重）或单任务 `fit_custom_model` "
+                    "完成离线封装、微调、残差校准或集成。",
+                ]
+                if acquire_on
+                else [
+                    "     - **路径 B（单任务因果现训）**：针对跨领域异构 Schema，"
+                    "在 `template/predictor.py` 的 `Predictor.fit(history, future=...)` 中用 "
+                    "`ecogym_models.fit_custom_model` / `predict_custom_model`"
+                    "（或带 `future` 的 `fit_sequence` / `fit_tabular`）"
+                    "按任务从零因果现训自研神经网络/状态空间/物理约束模型。",
+                ]
+            )
+            acquire_api_line = (
+                [
+                    "  5. `ecogym_models.list_acquired_models()` / `ecogym_models.list_acquired_packages()` / "
+                    "`ecogym_models.acquired_model_path(repo_id)`：在无网沙箱内只读查询已动态获取的本地模型权重目录"
+                    "与包列表（配合 `ECOGYM_ACQUIRED_MODELS_DIR` 与 `local_files_only=True` 离线加载）。",
+                ]
+                if acquire_on
+                else []
+            )
+            acquire_status_str = (
+                "；按需动态获取开关：`开启`（**环境未预下载任何模型，装什么/下什么完全由你依据调研证据决定**）"
+                if acquire_on
+                else "；按需动态获取开关：`关闭`"
+            )
             mode_b_section = [
-                "## 自主调研 → 架构设计 → 自主训练（Mode B · 零预下载模型权重）",
+                "## 自主调研 → 自主设计训练 或 按需动态获取（Mode B · 零预下载模型权重）"
+                if acquire_on
+                else "## 自主调研 → 架构设计 → 自主训练（Mode B · 零预下载模型权重）",
                 "",
                 f"本轮已启用 **自主建模 Mode B 模式**（宿主硬件：{hw_label}；"
-                "裁判协议 `causal_stream/3`，无网络降权沙箱隔离；**零预下载任何外部基础模型权重**）："
+                "裁判协议 `causal_stream/3`，训练与推理全程无网络降权沙箱隔离；"
+                "**系统未预先下载任何外部基础模型权重**）："
                 "宿主 `model-python` 提供通用深度学习与科学计算算子底座（`torch`、`torchdiffeq`、`lightgbm`、"
                 "`xgboost`、`catboost`、`scikit-learn`、`scipy`、`safetensors`、`onnx`、`onnxruntime`）。"
-                "**自研模型训练与普通 Harness 进化并行协同**（`instructions.md`、`skills/`、`memory/`、`hooks/`、"
+                + (
+                    "**你可以基于调研证据平等自由选择（或组合）：从零自主设计训练新架构，"
+                    "或按需动态安装开源 ML 框架并下载公开预训练权重离线微调/封装/集成**；"
+                    if acquire_on
+                    else ""
+                )
+                + "模型进化与普通 Harness 进化并行协同（`instructions.md`、`skills/`、`memory/`、`hooks/`、"
                 "外生特征工程、物理单调约束与在线残差融合照常演化，并在同一统计门控下配对竞争）。",
                 "",
-                f"- 外部预训练基座开关：`关闭`（纯自主设计+自训）；自主训练开关：`{'开启' if training_on else '关闭'}`"
+                f"- 预置外挂基座开关：`关闭`（零预下载）；自主训练开关：`{'开启' if training_on else '关闭'}`"
                 + (
                     f"（内置训练器：`{', '.join(enabled_tr[:8])}`{'…' if len(enabled_tr) > 8 else ''}；"
                     "且完全开放自定义 `.py` 训练脚本与单任务 `fit_custom_model`）"
                     if enabled_tr else "（完全开放自定义 `.py` 训练脚本与单任务 `fit_custom_model`）"
                 )
+                + acquire_status_str
                 + f"；独立训练护栏：单次 ≤ `{cfg.model_train_seconds:.0f}s`，"
                 f"每代最多 `{cfg.model_max_trains_per_gen}` 次。",
                 "- **专用 MCP 工具**：",
-                "  - `list_model_tools()`：查看硬件/CUDA 状态、可用内置训练器、已有自训制品与本代剩余训练次数；",
+                "  - `list_model_tools()`：查看硬件/CUDA 状态、可用内置训练器、已有自训制品、"
+                "已获取的包/权重与本代剩余训练次数；",
+                *acquire_tools_lines,
                 "  - `train_standalone_model(name, kind, trainer_or_script, feature_schema={}, config={}, "
                 "eval_scope='fast', parent_artifact_digest='', optimization_note='')`：严格仅在训练任务 "
                 "`calibration_fit_prefix`（`ecogym.prefix-data/2`，**完整包含 `fit_future` 与 `future_columns`**）"
@@ -8894,21 +9529,22 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 "**Track-2 `model_def.py` + `.safetensors`/`.npz`** 不可变无 pickle 制品，保存后**自动在 "
                 "`calibration_pre`/`calibration_uq` 上评测 OOF 增益、`err_corr`、`blend_wf_gain` 与反事实探针通过率**"
                 "并回写 `evidence/model_artifacts.md`（源码自动归档至 `evidence/trainers/`）。",
-                "- **自主调研→设计→训练→消融闭环**：",
-                "  1. **依据架构蓝图设计模型**：先读 `METHOD_RESEARCH.md` 中的 **Model Architecture Blueprints**"
-                "（过去/已知未来输入通路、归纳偏置、物理/反事实单调约束、损失函数与目标域），"
-                "在两条自主建模路径中灵活选择或组合：\n"
-                "     - **路径 A（跨任务自研制品）**：编写自定义 `.py` 脚本消费 `values` + `fit_future`，"
-                "用 `train_standalone_model(script=...)` 在 GPU 上从零训练，"
-                "导出 `.onnx` 或 `model_def.py` + `.safetensors`；\n"
-                "     - **路径 B（单任务因果现训）**：针对跨领域异构 Schema（如温室小时级气候 vs 微宇宙日级多物种），"
-                "在 `template/predictor.py` 的 `Predictor.fit(history, future=...)` 中用 "
-                "`ecogym_models.fit_custom_model` / `predict_custom_model`"
-                "（或带 `future` 的 `fit_sequence` / `fit_tabular`）"
-                "按任务从零因果现训自研神经网络/状态空间/物理约束模型。",
-                "  2. **基于实测指标跨代迭代**：每次改进已有自研制品前，先读 `evidence/model_artifacts.md`"
-                "（核查 `device_used`/`inference_track`、`wf`/`err_corr`/`blend_wf`、`probe_pass_rate`、失败避坑记录"
-                "与下游采纳状态）及 `evidence/trainers/` 历史源码，定向迭代架构/损失/单调约束，并传入 "
+                "- **两条平等自主建模路径（无预设偏见，完全由证据驱动）**：",
+                "  1. **依据调研与数据形态自主决策**：先读 `METHOD_RESEARCH.md` 与 `evidence/`，"
+                "在两条平等路径中自由选择或组合：\n"
+                "     - **路径 A（从零自主设计与训练）**：针对任务结构与物理单调性约束，自主设计架构"
+                "（如 PyTorch / Neural ODE / TiDE / N-BEATSx / SSM / 物理单调约束网络 / GBDT），"
+                "经跨任务 `train_standalone_model(script=...)`（读入 `values` + `fit_future`，导出 `.onnx` 或 "
+                "`model_def.py` + `.safetensors`）或单任务 `ecogym_models.fit_custom_model` 从零因果训练；\n"
+                + "\n".join(path_b_lines),
+                "  2. **基于实测指标跨代迭代**：每次改进已有制品前，先读 `evidence/model_artifacts.md`"
+                + (
+                    "与 `evidence/acquired_resources.md`（直接复用已下载权重与已安装包，避免重复下载）"
+                    if acquire_on
+                    else ""
+                )
+                + "（核查 `device_used`/`inference_track`、`wf`/`err_corr`/`blend_wf`、`probe_pass_rate`、失败避坑记录"
+                "与下游采纳状态）及 `evidence/trainers/` 历史源码，定向迭代架构/微调/损失/单调约束，并传入 "
                 "`parent_artifact_digest` 与 `optimization_note` 记录谱系。",
                 "  3. **严格消融与探针校验**：任何写入 `template/model_tools.json` 的制品或 `fit_custom_model` 架构，"
                 "都须在 `variants/` 中用 `screen_templates` 与无该组件基线成对消融，并确保反事实探针合规；"
@@ -8919,13 +9555,14 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 "  1. `fit_custom_model(script_source, history, spec, *, future=None, config=None, "
                 "timeout=180.0) -> handle` / "
                 "`predict_custom_model(handle, history, spec, *, future=None)`："
-                "无网降权 GPU `model-python` 沙箱内按任务从零因果现训"
-                "自研 PyTorch/`torchdiffeq`/单调约束/状态空间模型"
-                "（脚本定义 `fit(history, spec, future=None, config=None)` 与 "
+                "无网降权 GPU `model-python` 沙箱内按任务因果现训、微调或封装"
+                "（支持从零自研 PyTorch/`torchdiffeq`/单调约束/状态空间架构，"
+                + ("以及离线加载 `ECOGYM_ACQUIRED_MODELS_DIR` 中的已获取权重，" if acquire_on else "")
+                + "脚本定义 `fit(history, spec, future=None, config=None)` 与 "
                 "`predict(weights, history, spec, future=None, meta=None)`）；",
                 "  2. `predict_artifact(digest, payload, *, future=None, spec=None)` / "
                 "`load_artifact_tensors(digest)`："
-                "调用跨任务自研无 pickle 制品"
+                "调用跨任务无 pickle 制品"
                 "（Track-1 `.onnx` 或 Track-2 沙箱 `model_def.py` + `.safetensors`/`.npz`）；",
                 "  3. `fit_sequence(trainer_id, history, spec, *, future=None, future_columns=None, "
                 "config=None, seed=0) -> handle` / "
@@ -8934,7 +9571,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 "`predict_tabular(handle, X_test)` / `predict_tabular_batch(requests)`"
                 "（支持 `catboost` / `tabm` / `realmlp` 等；"
                 "轻量 `lightgbm`/`xgboost`/`sklearn` 优先沙箱直调零 IPC；"
-                "多目标务必拼成 `(n_targets, F)` 并调用 `predict_tabular_batch`）。",
+                "多目标务必拼成 `(n_targets, F)` 并调用 `predict_tabular_batch`）；",
+                *acquire_api_line,
                 "- **`template/model_tools.json` 声明规范**：使用 `\"schema\": \"ecogym.model-tools/1\"` 声明 "
                 "`trainers` / `artifacts`。"
                 "**所有 `alias` 与 `kind` 必须为领域无关标识符**"
@@ -9138,6 +9776,14 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
             if has_model_artifacts
             else []
         ),
+        *(
+            [
+                "- `acquired_resources.md`：智能体按需动态安装的 PyPI 建模框架与下载的 HuggingFace 本地只读权重清单"
+                "（含本地路径、版本与用途；后续代优先直接离线复用，切勿重复下载）；"
+            ]
+            if has_acquired_resources
+            else []
+        ),
         "- `innovations.md`："
         "内循环踏脚石代码 Diff 池（自动提取未跨过单回合替换门槛但多窗口一致为正的物理特征与模型改动，"
         "含完整代码路径与 diff；平台期请优先浏览并移植到 `variants/` 做跨任务 `screen_templates` 验证）；",
@@ -9309,6 +9955,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 pre_evals: Mapping[str, Any] | None = None,
                 use_prior_runs: bool | None = None,
                 model_context: Any | None = None,
+                model_acquire_enabled: bool | None = None,
                 ) -> dict[str, Any]:
     """One evolver session. ``inherited_discovery``: the research an earlier relay stage of this generation
     handed over (``fold.round_discovery``); a session that runs no discovery of its own reads it as its handoff,
@@ -9515,37 +10162,65 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     mode_b_training_on = bool(
         mode_b and getattr(getattr(model_context, "config", None), "model_training_enabled", True)
     )
+    mode_b_acquire_on = bool(
+        mode_b
+        and (
+            model_acquire_enabled
+            if model_acquire_enabled is not None
+            else getattr(getattr(model_context, "config", None), "model_acquire_enabled", True)
+        )
+    )
     if method_research != "internal":
         gateway.on_call = observe_search
         base += "\n" + research
         if discovery is None:
             prompt += " 本代先查看 METHOD_RESEARCH.md，按所列模式调研和记录公开方法，再决定是否采用。"
         elif mode_b_training_on:
-            prompt = (
-                "先读 METHOD_RESEARCH.md 中的独立调研交接与 Model Architecture Blueprints（模型架构蓝图），"
-                "结合数据形态与反事实探针约束直接实现并自主训练适配架构（自定义脚本或单任务现训），并保留相应依据。 "
-                + prompt
-            )
+            if mode_b_acquire_on:
+                prompt = (
+                    "先读 METHOD_RESEARCH.md 中的独立调研交接与 Model Architecture Blueprints（模型架构蓝图），"
+                    "结合数据形态与反事实探针约束，自主决定从零实现训练新架构或按需动态安装开源框架/下载公开权重后离线微调封装，"
+                    "并保留相应依据。 "
+                    + prompt
+                )
+            else:
+                prompt = (
+                    "先读 METHOD_RESEARCH.md 中的独立调研交接与 Model Architecture Blueprints（模型架构蓝图），"
+                    "结合数据形态与反事实探针约束直接实现并自主训练适配架构（自定义脚本或单任务现训），"
+                    "并保留相应依据。 "
+                    + prompt
+                )
         else:
             prompt = ("先读 METHOD_RESEARCH.md 中的独立调研交接，判断哪些原理值得借鉴，并保留相应依据。"
                       "公开方法可借鉴、跳过或与内部想法组合，无需复现。 " + prompt)
         guidance = method_guidance(method_research, generation=generation, registry=method_registry,
                                    search=search_available, view=view, discovery=discovery,
                                    search_skip_reason=search_skip_reason,
-                                   mode_b_training=mode_b_training_on)
+                                   mode_b_training=mode_b_training_on,
+                                   mode_b_acquire=mode_b_acquire_on)
         (work / "METHOD_RESEARCH.md").write_text(guidance, encoding="utf-8")
         if discovery is not None:
             discovery["handoff_sha256"] = hashlib.sha256(guidance.encode("utf-8")).hexdigest()
     if mode_b:
         pretrained_on = bool(getattr(getattr(model_context, "config", None), "model_pretrained_enabled", False))
+        acquire_cfg_note = (
+            "  - `config.json` 同时注入 `acquired_models_dir`、`acquired_models` 与 `acquired_packages` 摘要，"
+            "并且沙箱环境变量已设置只读 `ECOGYM_ACQUIRED_MODELS_DIR`、`HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1`"
+            "（无网络且绝不暴露 `HF_TOKEN`）；若脚本使用了已下载权重或已安装包，"
+            "请在 `<output-dir>/metrics.json` 中记录 `acquired_models` / `acquired_packages` 以保留制品谱系。\n"
+            if mode_b_acquire_on
+            else ""
+        )
         custom_trainer_contract = (
             "- **自定义 `.py` 独立训练脚本完整契约（`ecogym.prefix-data/2`）**"
             "（传给 `train_standalone_model(..., trainer_or_script='train_my_model.py')`）：\n"
             "  - 宿主在无网降权 GPU/CPU 沙箱内以 `model-python -I -B trainer.py --data-dir <dir> --output-dir <dir> "
             "--config <path>` 运行（同时注入 `ECOGYM_TRAIN_DATA_DIR` / `ECOGYM_TRAIN_OUTPUT_DIR` / "
             "`ECOGYM_TRAIN_CONFIG`）；**严禁 `import ecogym`**（不在 `sys.path` 中），仅可使用标准库与 "
-            "`numpy`/`scipy`/`torch`/`torchdiffeq`/`lightgbm`/`xgboost`/`catboost`/`safetensors`/`onnx`。\n"
-            "  - `<data-dir>/manifest.json` 结构：`{\"schema\": \"ecogym.prefix-data/2\", \"tasks\": "
+            "`numpy`/`scipy`/`torch`/`torchdiffeq`/`lightgbm`/`xgboost`/`catboost`/`safetensors`/`onnx`"
+            + (" 及你通过 `install_model_package` 按需安装的框架。\n" if mode_b_acquire_on else "。\n")
+            + acquire_cfg_note
+            + "  - `<data-dir>/manifest.json` 结构：`{\"schema\": \"ecogym.prefix-data/2\", \"tasks\": "
             "[{\"task_id\", \"stage\", \"step\", \"columns\", \"future_columns\", \"has_future\", "
             "\"spec\", \"rows\", \"npz\"}]}`；\n"
             "    各 `task_XXX.npz` 含 `time`（1D int64）、`values`（2D float64，列与 `columns` 对齐），"
@@ -9554,9 +10229,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             "  - `<output-dir>` 支持**双轨无 pickle 安全导出**（禁止 `.pkl`/`.pt`/`.pth`/`.joblib`）：\n"
             "    - **轨 1（`.onnx`）**：直接导出标准计算图 `.onnx` 权重文件，"
             "宿主以 `onnxruntime` 推理并自动跑 OOF + 反事实探针评测；\n"
-            "    - **轨 2（`model_def.py` + `.safetensors`/`.npz`）**：复杂物理/Neural ODE/受控状态空间架构可同时写入 "
-            "`model_def.py`（定义顶层 `def predict(weights_path, arrays, manifest, spec)`，其中 `arrays` 含 "
-            "`history_tail`、`values` 及可选 `future`）与 `.safetensors`/`.npz` 权重，"
+            "    - **轨 2（`model_def.py` + `.safetensors`/`.npz`）**：复杂物理/Neural ODE/受控状态空间架构"
+            + ("或基于本地已下载权重的离线适配器/微调封装" if mode_b_acquire_on else "")
+            + "可同时写入 `model_def.py`（定义顶层 `def predict(weights_path, arrays, manifest, spec)`，"
+            "其中 `arrays` 含 `history_tail`、`values` 及可选 `future`）与 `.safetensors`/`.npz` 权重，"
             "宿主在无网降权沙箱内执行前向并自动跑 OOF + 反事实探针评测；\n"
             "    - 务必在 `<output-dir>/metrics.json` 中写入 `device_used`（`'cuda'`/`'cpu'`）与 "
             "`train_loss`/`val_loss` 等诊断；"
@@ -9654,48 +10330,96 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 "集成制品前务必与无制品基线做 screen_templates 消融），并与普通 Harness 进化协同推进。"
             )
         else:
-            base += (
-                "\n\n## 自主建模与自研架构训练（Mode B · 零预下载权重）\n\n"
-                "- 本轮开启了 **自主设计 + 自主训练 Mode B 模式**（**零预下载任何外部基础模型权重**）："
-                "可调用 `list_model_tools` 查看硬件/CUDA 算力、可用内置训练器与已有自训制品，并基于 "
-                "`METHOD_RESEARCH.md` 产出的 **Model Architecture Blueprints（模型架构蓝图）**"
-                "自主实现并训练领域/世界模型架构。\n"
-                "- **两条自主模型进化路径（与普通 Harness 进化并行协同）**：\n"
-                "  1. **跨任务自主训练制品（`train_standalone_model(script=...)`）**：编写无网 GPU Python 脚本读取 "
-                "`values` + `fit_future`（`ecogym.prefix-data/2`），实现带过去/未来双通路与物理单调约束的架构"
-                "（如 TiDE / N-BEATSx / TFT / 受控 Neural ODE / 状态空间 / GBDT 混合），导出 **Track-1 `.onnx`** 或 "
-                "**Track-2 `model_def.py` + `.safetensors`/`.npz`**；"
-                "宿主会自动在 `calibration_pre`/`calibration_uq` "
-                "上评测 OOF 增益、`err_corr`、`blend_wf_gain` 与反事实探针通过率"
-                "并写回 `evidence/model_artifacts.md`。\n"
-                "  2. **单任务因果自研现训（`template/predictor.py` 内调用 `ecogym_models.fit_custom_model`）**："
-                "针对跨领域异构 Schema（目标数、步长、控制变量结构差异大），"
-                "可在 `Predictor.fit(history, future=...)` 中通过 "
-                "`ecogym_models.fit_custom_model(script_source, history, spec, future=..., "
-                "config=..., timeout=180.0)` + "
-                "`predict_custom_model(handle, history, spec, future=...)` "
-                "在隔离 GPU `model-python` 沙箱中针对当前任务从零因果现训，"
-                "或结合带 `future` 的 `fit_sequence` / `fit_tabular` + `predict_tabular_batch`。\n"
-                "- **跨代基于定量实证迭代与严格消融**：\n"
-                "  - 改进已有自研制品前，先读 `evidence/model_artifacts.md`（查看 `device_used`/`inference_track`、"
-                "`wf`/`err_corr`/`blend_wf`、`probe_pass_rate`、失败/超时避坑记录及下游状态）与 `evidence/trainers/` "
-                "历史源码，传入 `parent_artifact_digest` 与 `optimization_note` 记录演进谱系。\n"
-                "  - 任何集成进候选模板的自研制品或 `fit_custom_model` 架构，"
-                "都须在 `variants/` 中用 `screen_templates` "
-                "与不含该组件的基线成对消融，并验证反事实单调性探针合规；无稳定净增益则果断移除。\n"
-                "  - 跨任务独立制品用于下游预测时，搭配严格因果分段块 OOF 门控与本地残差校准以防外推负迁移。\n"
-                "- 模板中通过 `template/model_tools.json`（`schema: \"ecogym.model-tools/1\"`）与 "
-                "`import ecogym_models` "
-                "声明和调用模型工具；所有 `alias` 与制品名称必须保持领域无关以通过 `term_problems` 校验。\n"
-                + custom_trainer_contract
-            )
-            prompt += (
-                " 本轮已开启 Mode B 自主建模与自训模式（零预下载模型权重），请先结合 METHOD_RESEARCH.md 架构蓝图与 "
-                "list_model_tools 算力信息，自主编写并训练模型架构（train_standalone_model 导出 .onnx 或 "
-                "model_def.py + .safetensors，或在 template/predictor.py 中演化单任务 fit_custom_model），"
-                "迭代旧制品时先看 evidence/model_artifacts.md 与 evidence/trainers/，"
-                "集成前务必用 screen_templates 做严格消融。"
-            )
+            if mode_b_acquire_on:
+                base += (
+                    "\n\n## 自主建模、自研训练与按需动态获取（Mode B · 零预下载权重）\n\n"
+                    "- 本轮开启了 **完全自主的 Mode B 模式**（**环境未预先安装或下载任何外部基础模型权重**）："
+                    "可调用 `list_model_tools` 查看硬件/CUDA 算力、可用内置训练器、已有制品与已获取的本地资源，"
+                    "并结合 `METHOD_RESEARCH.md` 与 `evidence/` 在以下**两条平等自主路径**中自由选择或组合：\n"
+                    "  1. **路径 A（从零自主设计与训练）**：针对任务结构与反事实物理单调性约束，自主设计架构"
+                    "（PyTorch / Neural ODE / TiDE / N-BEATSx / SSM / 物理单调约束网络 / GBDT 等），"
+                    "既可通过 `train_standalone_model(script=...)` 读取 `values` + `fit_future`"
+                    "（`ecogym.prefix-data/2`）导出 **Track-1 `.onnx`** 或 "
+                    "**Track-2 `model_def.py` + `.safetensors`/`.npz`**，"
+                    "也可在 `template/predictor.py` 中用 `ecogym_models.fit_custom_model` / `predict_custom_model`"
+                    "（或带 `future` 的 `fit_sequence` / `fit_tabular`）按任务从零因果现训；\n"
+                    "  2. **路径 B（基于调研证据自主动态获取开源框架与预训练权重）**：根据你自己的 `web_search` / "
+                    "`METHOD_RESEARCH.md` 调研证据，自主决定是否调用宿主机工具 "
+                    "`install_model_package(packages, reason)` 按需安装开源 PyPI 框架，以及调用 "
+                    "`download_model_weights(repo_id, revision, allow_patterns, ...)` 下载公开 HuggingFace 模型权重"
+                    "（先读 `evidence/acquired_resources.md`，已存在的直接复用切勿重复下载）；"
+                    "获取后在无网降权 GPU 沙箱内通过 `ECOGYM_ACQUIRED_MODELS_DIR` + `local_files_only=True` "
+                    "经 `train_standalone_model(script=...)`（`model_def.py` + 权重）或 `fit_custom_model` "
+                    "完成离线封装、微调、残差校准或集成。\n"
+                    "- **原则**：没有任何模型为你预下载，也没有预设偏好的特定模型清单；是否安装/下载、选择哪一路径"
+                    "完全由你基于公开调研证据与本地样本外实证自主决策。\n"
+                    "- **跨代基于定量实证迭代与严格消融**：\n"
+                    "  - 改进已有制品前，先读 `evidence/model_artifacts.md`（查看 `device_used`/`inference_track`、"
+                    "`wf`/`err_corr`/`blend_wf`、`probe_pass_rate`、失败/超时避坑记录及下游状态）、"
+                    "`evidence/acquired_resources.md` 与 `evidence/trainers/` "
+                    "历史源码，传入 `parent_artifact_digest` 与 `optimization_note` 记录演进谱系。\n"
+                    "  - 任何集成进候选模板的制品或 `fit_custom_model` 架构，都须在 `variants/` 中用 "
+                    "`screen_templates` 与不含该组件的基线成对消融，并验证反事实单调性探针合规；"
+                    "无稳定净增益则果断移除。\n"
+                    "  - 跨任务独立制品用于下游预测时，搭配严格因果分段块 OOF 门控与本地残差校准以防外推负迁移。\n"
+                    "- 模板中通过 `template/model_tools.json`（`schema: \"ecogym.model-tools/1\"`）与 "
+                    "`import ecogym_models`（含 `list_acquired_models()` / `acquired_model_path(repo_id)`）"
+                    "声明和调用模型工具；所有 `alias` 与制品名称必须保持领域无关以通过 `term_problems` 校验。\n"
+                    + custom_trainer_contract
+                )
+                prompt += (
+                    " 本轮已开启 Mode B 自主建模模式（零预下载任何模型权重；"
+                    "装什么/下什么或是否从零自研均由你依据调研证据自主决定）。"
+                    "请先读 METHOD_RESEARCH.md、evidence/acquired_resources.md 与 list_model_tools 算力信息，"
+                    "自由选择或组合：路径 A 从零设计训练新架构（train_standalone_model 或 fit_custom_model），"
+                    "或路径 B 按调研证据动态调用 install_model_package / download_model_weights 获取开源框架或公开权重"
+                    "并在无网 GPU 沙箱离线微调/封装/集成；迭代旧制品时先看 evidence/model_artifacts.md 与 "
+                    "evidence/trainers/，集成前务必用 screen_templates 做严格消融。"
+                )
+            else:
+                base += (
+                    "\n\n## 自主建模与自研架构训练（Mode B · 零预下载权重）\n\n"
+                    "- 本轮开启了 **自主设计 + 自主训练 Mode B 模式**（**零预下载任何外部基础模型权重**）："
+                    "可调用 `list_model_tools` 查看硬件/CUDA 算力、可用内置训练器与已有自训制品，并基于 "
+                    "`METHOD_RESEARCH.md` 产出的 **Model Architecture Blueprints（模型架构蓝图）**"
+                    "自主实现并训练领域/世界模型架构。\n"
+                    "- **两条自主模型进化路径（与普通 Harness 进化并行协同）**：\n"
+                    "  1. **跨任务自主训练制品（`train_standalone_model(script=...)`）**：编写无网 GPU Python 脚本读取 "
+                    "`values` + `fit_future`（`ecogym.prefix-data/2`），实现带过去/未来双通路与物理单调约束的架构"
+                    "（如 TiDE / N-BEATSx / TFT / 受控 Neural ODE / 状态空间 / GBDT 混合），"
+                    "导出 **Track-1 `.onnx`** 或 **Track-2 `model_def.py` + `.safetensors`/`.npz`**；"
+                    "宿主会自动在 `calibration_pre`/`calibration_uq` "
+                    "上评测 OOF 增益、`err_corr`、`blend_wf_gain` 与反事实探针通过率"
+                    "并写回 `evidence/model_artifacts.md`。\n"
+                    "  2. **单任务因果自研现训（`template/predictor.py` 内调用 `ecogym_models.fit_custom_model`）**："
+                    "针对跨领域异构 Schema（目标数、步长、控制变量结构差异大），"
+                    "可在 `Predictor.fit(history, future=...)` 中通过 "
+                    "`ecogym_models.fit_custom_model(script_source, history, spec, future=..., "
+                    "config=..., timeout=180.0)` + "
+                    "`predict_custom_model(handle, history, spec, future=...)` "
+                    "在隔离 GPU `model-python` 沙箱中针对当前任务从零因果现训，"
+                    "或结合带 `future` 的 `fit_sequence` / `fit_tabular` + `predict_tabular_batch`。\n"
+                    "- **跨代基于定量实证迭代与严格消融**：\n"
+                    "  - 改进已有自研制品前，先读 `evidence/model_artifacts.md`（查看 `device_used`/`inference_track`、"
+                    "`wf`/`err_corr`/`blend_wf`、`probe_pass_rate`、失败/超时避坑记录及下游状态）与 "
+                    "`evidence/trainers/` 历史源码，传入 `parent_artifact_digest` 与 `optimization_note` "
+                    "记录演进谱系。\n"
+                    "  - 任何集成进候选模板的自研制品或 `fit_custom_model` 架构，"
+                    "都须在 `variants/` 中用 `screen_templates` "
+                    "与不含该组件的基线成对消融，并验证反事实单调性探针合规；无稳定净增益则果断移除。\n"
+                    "  - 跨任务独立制品用于下游预测时，搭配严格因果分段块 OOF 门控与本地残差校准以防外推负迁移。\n"
+                    "- 模板中通过 `template/model_tools.json`（`schema: \"ecogym.model-tools/1\"`）与 "
+                    "`import ecogym_models` "
+                    "声明和调用模型工具；所有 `alias` 与制品名称必须保持领域无关以通过 `term_problems` 校验。\n"
+                    + custom_trainer_contract
+                )
+                prompt += (
+                    " 本轮已开启 Mode B 自主建模与自训模式（零预下载模型权重），请先结合 METHOD_RESEARCH.md 架构蓝图与 "
+                    "list_model_tools 算力信息，自主编写并训练模型架构（train_standalone_model 导出 .onnx 或 "
+                    "model_def.py + .safetensors，或在 template/predictor.py 中演化单任务 fit_custom_model），"
+                    "迭代旧制品时先看 evidence/model_artifacts.md 与 evidence/trainers/，"
+                    "集成前务必用 screen_templates 做严格消融。"
+                )
     (work / "AGENTS.md").write_text(base, encoding="utf-8")
     if mode_b:
         from ..episodes.models import install_pyshim
@@ -9923,6 +10647,16 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         )
     if relay_note.strip():
         (work / "evidence" / "relay.md").write_text(relay_note, encoding="utf-8")
+    acq_round_snap = _acquired_resources_snapshot() if mode_b else {"packages": [], "models": []}
+    has_acquired_resources = bool(
+        mode_b and (mode_b_acquire_on or acq_round_snap.get("packages") or acq_round_snap.get("models"))
+    )
+    if has_acquired_resources:
+        (work / "evidence").mkdir(parents=True, exist_ok=True)
+        (work / "evidence" / "acquired_resources.md").write_text(
+            render_acquired_resources_md(acq_round_snap, acquire_enabled=mode_b_acquire_on),
+            encoding="utf-8",
+        )
     crossover_md = render_crossover_brief(
         incumbent, archived, pairs, brief_points,
         diversity=diversity, families_by_label=families_by_label,
@@ -9971,6 +10705,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     )
     is_seed_start = str((view.get("seed") or {}).get("digest") or "") == incumbent.digest
     artifact_count = len(view.get("model_artifacts") or ())
+    mode_b_pretrained_on = bool(
+        mode_b and getattr(getattr(model_context, "config", None), "model_pretrained_enabled", False)
+    )
     op_guide = operator_schedule_section(
         names, points=all_points, children_counts=children, pairs=pairs,
         seeded_bases=custom_seeded_bases, has_crossover_brief=bool(crossover_md),
@@ -9980,11 +10717,31 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         saturated_families=saturated_families, unused_ml_hints=unused_ml_hints,
         structural_directives=struct_directives,
         fast_track_active=bool(fast_track_note),
-        mode_b=mode_b,
+        mode_b=mode_b_pretrained_on,
         mode_b_training=bool(mode_b and model_context is not None and model_context.config.model_training_enabled),
         model_artifact_count=artifact_count,
         stagnant_rounds=stagnant,
     )
+    if mode_b and not mode_b_pretrained_on:
+        mode_b_fams = frozenset({
+            "tsfm_foundation", "tabfm_foundation", "deep_ts", "deep_tabular", "sciml_neural", "standalone_artifact",
+        })
+        if not ((set(run_used_families) | set(inc_families)) & mode_b_fams):
+            target_slot = names[-1] if len(names) >= 2 else names[0]
+            acq_hint = (
+                "，或按调研证据通过 `install_model_package` / `download_model_weights` "
+                "动态获取开源框架与权重并在无网 GPU 沙箱离线微调/封装"
+                if mode_b_acquire_on
+                else ""
+            )
+            mb_note = (
+                f"- **Mode B 自主建模探索提醒**：本运行已开启自主 Mode B（零预下载模型权重），"
+                f"截至目前尚无使用 `ecogym_models` 的候选模板；建议至少在候选 `{target_slot}` "
+                "结合 `METHOD_RESEARCH.md` 与 `list_model_tools()` 验证自主建模路线——"
+                "既可自主设计架构经 `train_standalone_model` / `fit_custom_model` 从零训练"
+                f"{acq_hint}，并在 `variants/` 中用 `screen_templates` 与基线严格消融。"
+            )
+            op_guide = (op_guide.rstrip() + "\n" + mb_note + "\n") if op_guide.strip() else (mb_note + "\n")
     if sat:
         sat_lines = [
             "### 历史饱和死胡同预警（请勿重复微调）",
@@ -10019,6 +10776,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         has_model_artifacts=bool(evidence.get("model_artifacts")),
         has_model_trainers=bool(evidence.get("model_trainers")),
         model_artifact_count=artifact_count,
+        has_acquired_resources=has_acquired_resources,
+        model_acquire_enabled=mode_b_acquire_on,
         stagnant_rounds=stagnant,
     ), encoding="utf-8")
     events = Events(
@@ -10026,6 +10785,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         frozenset({
             "evolver_note", "expert_question", "evolver_screen",
             "evolver_model_trained", "evolver_model_train_failed",
+            "evolver_resource_acquired",
         }),
     )
     known = known_versions(view, incumbent, prior)
@@ -10048,6 +10808,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          relay_stage=relay_stage_num,
                          fast_track_active=bool(fast_track_note),
                          model_context=model_context if mode_b else None,
+                         model_acquire_enabled=mode_b_acquire_on if mode_b else None,
                          suite_gates=suite.gates if suite is not None else None)
     for candidate, base_lbl in seeded_bases.items():
         tools.bases[candidate] = base_lbl
@@ -10227,5 +10988,5 @@ __all__ = ["COLD_START_NAIVE_LOCAL_SCORE", "HARD_OVERLAP_EDITS", "METHOD_RESEARC
            "edit_lines", "edit_overlap", "evaluate_program_diagnostics", "evolver_follow_up",
            "forbidden_terms", "hook_problems",
            "instruction_warnings", "is_scalar_only_template_diff", "known_versions", "non_template_shell_digest",
-           "patch_lines", "placeholder_proposal", "probe_failure_summary", "run_evolver",
-           "run_program_counterfactual_probes"]
+           "patch_lines", "placeholder_proposal", "probe_failure_summary", "render_acquired_resources_md",
+           "run_evolver", "run_program_counterfactual_probes"]

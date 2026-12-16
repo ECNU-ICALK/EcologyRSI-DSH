@@ -13,6 +13,7 @@ from __future__ import annotations
 import csv
 import json
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -317,14 +318,32 @@ def _data_readme(bench: Bench, bounds: dict[str, Any], rows: int, coverage: dict
     return "\n".join(lines) + "\n"
 
 
+def _acquired_resources_summary() -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read host ``AcquiredResourceRegistry`` for TASK.md visibility (safe empty fallback)."""
+
+    try:
+        from .models import acquire as acquire_mod
+
+        root_path = acquire_mod.acquired_models_root()
+        reg = acquire_mod.AcquiredResourceRegistry(root_path)
+        models = [dict(m) for m in reg.list_models() if isinstance(m, Mapping)]
+        packages = [dict(p) for p in reg.list_packages() if isinstance(p, Mapping)]
+        return str(root_path), models, packages
+    except Exception:
+        return "", [], []
+
+
 def _model_tools_section(model_context: Any) -> str:
     """Concise Mode B appendix describing enabled model tools and ``ecogym_models`` usage."""
 
     cfg = getattr(model_context, "config", None)
+    acquire_on = bool(getattr(cfg, "model_acquire_enabled", True))
     pretrained_on = bool(getattr(cfg, "model_pretrained_enabled", False))
     training_on = bool(getattr(cfg, "model_training_enabled", True))
     device = str(getattr(cfg, "model_device", "auto") or "auto")
     allowed = tuple(getattr(model_context, "allowed_models", ()) or ())
+    acq_dir, acq_models, acq_packages = _acquired_resources_summary()
+    show_acquired_docs = bool(acquire_on or acq_models or acq_packages)
 
     hw_label = f"目标设备 `{device}`"
     caps_models: dict[str, dict[str, Any]] = {}
@@ -395,12 +414,61 @@ def _model_tools_section(model_context: Any) -> str:
         submodes.append("开源预训练基座调用")
     if training_on:
         submodes.append("自主架构因果现训与制品推理" if not pretrained_on else "因果现训与制品推理")
+    if acquire_on and not pretrained_on:
+        submodes.append("按需动态获取资源的离线加载")
     submode_text = " + ".join(submodes) if submodes else "未启用子能力"
 
     unavail_line = (
         [f"- **当前不可用（请跳过，切勿调用）**：{'、'.join(unavailable_notes)}。"]
         if unavailable_notes else []
     )
+    acquired_lines: list[str] = []
+    if show_acquired_docs:
+        if acq_models or acq_packages:
+            acquired_lines.append("- **外循环智能体已动态获取的本地只读资源（无网 GPU 沙箱内可直接离线复用）**：")
+            if acq_dir:
+                acquired_lines.append(f"  - **只读权重根目录（`ECOGYM_ACQUIRED_MODELS_DIR`）**：`{acq_dir}`")
+            if acq_packages:
+                pkg_items = []
+                for p in acq_packages[:12]:
+                    pname = str(p.get("name") or p.get("spec") or "").strip()
+                    pver = str(p.get("version") or "").strip()
+                    if pname:
+                        pkg_items.append(f"`{pname}`（`{pver}`）" if pver else f"`{pname}`")
+                if pkg_items:
+                    acquired_lines.append("  - **已安装的 `model-python` PyPI 包**：" + "、".join(pkg_items))
+            if acq_models:
+                mod_items = []
+                for m in acq_models[:12]:
+                    rid = str(m.get("repo_id") or "").strip()
+                    rev = str(m.get("resolved_revision") or m.get("revision") or "").strip()
+                    smb = m.get("size_mb")
+                    if smb is None and isinstance(m.get("size_bytes"), (int, float)):
+                        smb = round(float(m["size_bytes"]) / (1024.0 * 1024.0), 2)
+                    meta_parts = [
+                        p
+                        for p in (
+                            rev[:12] if rev else "",
+                            f"{float(smb):.1f} MB" if isinstance(smb, (int, float)) else "",
+                        )
+                        if p
+                    ]
+                    meta_suffix = f"（{'，'.join(meta_parts)}）" if meta_parts else ""
+                    if rid:
+                        mod_items.append(f"`{rid}`{meta_suffix}")
+                if mod_items:
+                    acquired_lines.append(
+                        "  - **已下载的本地只读权重仓库**："
+                        + "、".join(mod_items)
+                        + "（用 `ecogym_models.acquired_model_path(repo_id)` 获取本地路径并配合 "
+                        "`local_files_only=True` 离线加载）"
+                    )
+        elif not pretrained_on:
+            acquired_lines.append(
+                "- **外循环动态获取的本地资源**：当前尚未下载外部模型权重或安装额外 PyPI 包"
+                "（环境零预下载；可用 `ecogym_models.list_acquired_models()` 实时确认）。"
+            )
+
     if pretrained_on:
         intro_lines = [
             (
@@ -422,26 +490,40 @@ def _model_tools_section(model_context: Any) -> str:
             ),
         ]
     else:
+        acquired_intro_clause = (
+            "；若外循环智能体已基于调研按需安装了开源框架或下载了本地权重，亦可在无网 GPU 沙箱内通过 "
+            "`ecogym_models.list_acquired_models()` / `ecogym_models.acquired_model_path(repo_id)` 与 "
+            "`ECOGYM_ACQUIRED_MODELS_DIR`（`local_files_only=True`）只读离线加载并封装、微调、校准或集成"
+            if show_acquired_docs
+            else ""
+        )
         intro_lines = [
             (
-                f"- **重要（纯自主建模与自训模式 · 零预下载模型权重）**：当前回合已启用 Mode B 自主训练与推理底座"
-                f"（{submode_text}；{hw_label}）。**本环境不预下载、不提供任何外部预训练基座模型**；"
+                f"- **重要（自主建模与自训模式 · 零预下载模型权重）**：当前回合已启用 Mode B 自主训练与推理底座"
+                f"（{submode_text}；{hw_label}）。**本环境不预下载任何外部预训练基座模型**；"
                 "沙箱 Python 预装 `numpy`/`pandas`/`scipy`/`scikit-learn`/`statsmodels`/`lightgbm`/`xgboost`，"
                 "宿主无网降权 GPU/CPU `model-python` 底座额外提供 `torch`/`torchdiffeq`/`catboost`/`onnxruntime`/"
-                "`safetensors` 通用建模算子，在工作区脚本与 `submission/predictor.py` 中直接 `import ecogym_models` "
-                "即可调用，**无需在沙箱内安装任何包**。"
+                "`safetensors` 通用建模算子"
+                f"{acquired_intro_clause}。"
+                "在工作区脚本与 `submission/predictor.py` 中直接 `import ecogym_models` "
+                "即可调用，**无需在沙箱内安装任何包或联网**。"
             ),
             (
-                "- **推荐自主建模闭环（自训制品 + 单任务因果现训 + 轻量模型融合）**："
-                "1) 若外循环已训练并归档跨任务自研制品"
+                "- **推荐自主建模闭环（自研架构现训 + 已获取资源离线复用 + 轻量模型融合）**："
+                "1) 若外循环已训练并归档跨任务模型制品"
                 "（见 `ecogym_models.list_available()` 或 `submission/model_tools.json`），"
                 "优先通过 `predict_artifact` / `load_artifact_tensors` 调用并叠加本地因果残差校准；"
                 "2) 针对当前任务的特定目标/控制/已知未来协变量结构，在 `Predictor.fit(history, future=...)` 中通过 "
                 "`ecogym_models.fit_custom_model` / `predict_custom_model`（无网隔离 GPU `model-python` 沙箱，支持 "
-                "PyTorch / `torchdiffeq` Neural ODE / 单调约束网络 / 状态空间模型）或带 `future` 的 "
-                "`fit_sequence` / `fit_tabular` 从零因果现训自研架构；"
+                "PyTorch / `torchdiffeq` Neural ODE / 单调约束网络 / 状态空间模型"
+                + (
+                    "，且可读取 `ECOGYM_ACQUIRED_MODELS_DIR` 中的外循环已下载权重离线微调/封装"
+                    if show_acquired_docs
+                    else ""
+                )
+                + "）或带 `future` 的 `fit_sequence` / `fit_tabular` 严格因果现训；"
                 "3) 轻量 CPU GBDT（`lightgbm`/`xgboost`/`sklearn`）直接在沙箱进程内运行零 IPC 开销，"
-                "并与自训神经网络/状态空间模型在本地检验期上严格对比消融，只保留带来稳定净增益与高探针合规的组合。"
+                "并与自训或离线加载模型在本地检验期上严格对比消融，只保留带来稳定净增益与高探针合规的组合。"
             ),
         ]
 
@@ -522,6 +604,14 @@ def _model_tools_section(model_context: Any) -> str:
                 "如使用制品，可在 `submission/model_tools.json` 声明领域无关别名）。"
             ),
         ])
+    if show_acquired_docs:
+        api_lines.append(
+            "  - `ecogym_models.list_acquired_models()` / `ecogym_models.list_acquired_packages()` / "
+            "`ecogym_models.acquired_model_path(repo_id, *, revision=None)`："
+            "**离线只读查询外循环智能体已动态获取的本地权重与 PyPI 包**。"
+            "在 `fit_custom_model` / Track-2 `model_def.py` 的无网 GPU 沙箱内同时可通过 "
+            "`os.environ['ECOGYM_ACQUIRED_MODELS_DIR']` 访问只读权重目录，加载时务必设置 `local_files_only=True`。"
+        )
 
     section_title = (
         "## 预测模型工具（Mode B · `ecogym_models`）"
@@ -539,6 +629,7 @@ def _model_tools_section(model_context: Any) -> str:
         *intro_lines,
         ready_heading,
         *grouped_lines,
+        *acquired_lines,
         *unavail_line,
         "- **统一接口（在工作区经本机受控代理、在裁判期经无网络 `causal_stream/3` 协议自动路由）**：",
         *api_lines,
