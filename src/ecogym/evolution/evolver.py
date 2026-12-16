@@ -6534,6 +6534,7 @@ class EvolverTools:
         alias: str,
         *,
         context_length: int = 48,
+        include_values_alias: bool = True,
     ) -> None:
         """Render generic OOF/probe template for Track-1 ``.onnx`` or Track-2 ``model_def.py`` artifacts."""
 
@@ -6543,6 +6544,11 @@ class EvolverTools:
             "artifacts": [{"alias": alias, "digest": artifact_digest, "kind": kind}],
         }
         ctx_len = max(0, int(context_length))
+        payload_init = (
+            "        payload = {'history_tail': vals, 'values': vals}\n"
+            if include_values_alias
+            else "        payload = {'history_tail': vals}\n"
+        )
         code = (
             "from __future__ import annotations\n"
             "import math\n"
@@ -6605,8 +6611,8 @@ class EvolverTools:
             "        horizons = [int(h) for h in (self.spec.get('horizons') or [])]\n"
             "        tail = history.iloc[-CONTEXT_LENGTH:] if CONTEXT_LENGTH > 0 else history\n"
             "        vals = tail.to_numpy(dtype=np.float64, copy=False)\n"
-            "        payload = {'history_tail': vals, 'values': vals}\n"
-            "        if future is not None:\n"
+            + payload_init
+            + "        if future is not None:\n"
             "            fut_arr = (\n"
             "                future.to_numpy(dtype=np.float64, copy=False)\n"
             "                if hasattr(future, 'to_numpy')\n"
@@ -6961,7 +6967,19 @@ class EvolverTools:
                 tail = (stderr_txt or stdout_txt).strip()[-1200:]
                 raise ToolError(f"custom trainer exited with code {proc.returncode}: {tail}")
 
-            out_files = sorted(p for p in out_dir.iterdir() if p.is_file() and not p.is_symlink())
+            train_dir_resolved = train_dir.resolve()
+            if (
+                out_dir.is_symlink()
+                or not out_dir.is_dir()
+                or not out_dir.resolve().is_relative_to(train_dir_resolved)
+            ):
+                raise ToolError("custom trainer replaced or escaped output directory (symlinks forbidden)")
+            out_dir_resolved = out_dir.resolve()
+            out_files = sorted(
+                p
+                for p in out_dir.iterdir()
+                if not p.is_symlink() and p.is_file() and p.resolve().is_relative_to(out_dir_resolved)
+            )
             for cand_f in out_files:
                 if cand_f.suffix.lower() in FORBIDDEN_WEIGHT_SUFFIXES:
                     raise ToolError(
@@ -6970,8 +6988,12 @@ class EvolverTools:
                     )
             model_def_path = out_dir / "model_def.py"
             model_def_file: Path | None = None
-            if model_def_path.exists():
-                if model_def_path.is_symlink() or not model_def_path.is_file():
+            if model_def_path.is_symlink() or model_def_path.exists():
+                if (
+                    model_def_path.is_symlink()
+                    or not model_def_path.is_file()
+                    or not model_def_path.resolve().is_relative_to(out_dir_resolved)
+                ):
                     raise ToolError("custom trainer model_def.py must be a regular file (symlinks forbidden)")
                 md_size = model_def_path.lstat().st_size
                 if md_size > MAX_TRAINER_SOURCE_BYTES:
@@ -7021,7 +7043,11 @@ class EvolverTools:
 
             custom_metrics: dict[str, Any] = {}
             metrics_path = out_dir / "metrics.json"
-            if metrics_path.is_file() and not metrics_path.is_symlink():
+            if (
+                not metrics_path.is_symlink()
+                and metrics_path.is_file()
+                and metrics_path.resolve().is_relative_to(out_dir_resolved)
+            ):
                 try:
                     m_size = metrics_path.lstat().st_size
                     if m_size > 512 * 1024:
@@ -7396,9 +7422,9 @@ class EvolverTools:
                     "use a domain-agnostic identifier (e.g. 'channel_indep_v1')"
                 )
         clean_kind = str(kind or "").strip()
-        if not clean_kind or not re.match(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,63}$", clean_kind):
+        if not clean_kind or not re.match(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}$", clean_kind):
             raise ToolError(
-                "kind must be a non-empty identifier "
+                "kind must be a non-empty identifier starting with a letter "
                 "(e.g. 'custom_tide', 'tabular_regressor', or 'sequence_forecaster')"
             )
         eval_scope_norm = str(eval_scope or "fast").strip().lower()
@@ -7649,6 +7675,7 @@ class EvolverTools:
                             clean_kind,
                             alias,
                             context_length=ctx_len,
+                            include_values_alias=(inference_track != "onnx"),
                         )
                     else:
                         self._render_artifact_probe_template(
@@ -9535,8 +9562,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             "`train_loss`/`val_loss` 等诊断；"
             "评测后的 `wf`/`err_corr`/`blend_wf`/`probe_pass_rate`/`device_used`/`inference_track` 会自动持久化至 "
             "`evidence/model_artifacts.md`。\n"
-            "  - 最小可运行自定义训练脚本模板（含 `fit_future` 读取、GPU 设备检测与 "
-            "Track-2 `model_def.py` + `.npz` 导出）：\n"
+            "  - 最小可运行自定义训练脚本模板（含 `fit_future` 读取、GPU 设备检测与 Track-2 `model_def.py` + "
+            "`.npz` 导出；在 `model-python` 下亦可用 `safetensors.numpy.save_file` 保存 `.safetensors`）：\n"
             "```python\n"
             "import argparse, json\n"
             "from pathlib import Path\n"

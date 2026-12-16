@@ -388,6 +388,27 @@ class CustomTrainerV2FutureAndTracksTests(unittest.TestCase):
                 tools.train_standalone_model("bad_md_v1", "custom_neural", "train_bad_md.py")
             self.assertEqual(ctx.train_budget_remaining, before_rem)
 
+            # 3) Broken symlink model_def.py and symlinked output/ directory are rejected cleanly
+            broken_link = tools.work / "train_broken_md_symlink.py"
+            broken_link.write_text(
+                "import argparse, os, pathlib, numpy as np\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--data-dir'); ap.add_argument('--output-dir'); ap.add_argument('--config')\n"
+                "args = ap.parse_args()\n"
+                "out_dir = pathlib.Path(args.output_dir)\n"
+                "np.savez(out_dir / 'weights.npz', w=np.zeros(1))\n"
+                "os.symlink('/nonexistent/target.py', out_dir / 'model_def.py')\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ToolError, "symlinks forbidden"):
+                tools.train_standalone_model("broken_md_v1", "custom_neural", "train_broken_md_symlink.py")
+            self.assertEqual(ctx.train_budget_remaining, before_rem)
+
+            # 4) Leading-underscore kind is rejected BEFORE consuming training budget (aligned with ArtifactStore)
+            with self.assertRaisesRegex(ToolError, "starting with a letter"):
+                tools.train_standalone_model("bad_kind_v1", "_private_kind", "train_onnx.py")
+            self.assertEqual(ctx.train_budget_remaining, before_rem)
+
     def test_custom_artifact_probe_template_normalizes_dict_and_ndarray_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tpl_dir = Path(tmp) / "tpl"
@@ -425,6 +446,25 @@ class CustomTrainerV2FutureAndTracksTests(unittest.TestCase):
             fake_mod.predict_artifact = fake_predict_arr
             out2 = pred.forecast(hist, future=fut)
             self.assertEqual(out2, {"y1": [3.1, 3.2], "y2": [6.1, 6.2]})
+
+            # 3) Track-1 ONNX mode omits duplicate 'values' alias so 2-input ONNX binds history_tail + future cleanly
+            onnx_tpl = Path(tmp) / "tpl_onnx"
+            EvolverTools._render_custom_artifact_probe_template(
+                onnx_tpl, "b" * 64, "custom_tide", "art_onnx", context_length=16, include_values_alias=False
+            )
+            onnx_src = (onnx_tpl / "predictor.py").read_text(encoding="utf-8")
+            onnx_seen: list[set[str]] = []
+            fake_onnx_mod = SimpleNamespace(
+                predict_artifact=lambda digest, payload, *, future=None, spec=None: (
+                    onnx_seen.append(set(payload.keys())),
+                    {"y1": [1.0, 2.0], "y2": [3.0, 4.0]},
+                )[1]
+            )
+            ns_onnx: dict = {}
+            with patch.dict(sys.modules, {"ecogym_models": fake_onnx_mod}):
+                exec(compile(onnx_src, "predictor.py", "exec"), ns_onnx)
+            ns_onnx["Predictor"](spec).forecast(hist, future=fut)
+            self.assertEqual(onnx_seen[0], {"history_tail", "future"})
 
 
 class PretrainedGatingAndPromptTests(unittest.TestCase):
@@ -660,6 +700,7 @@ class PretrainedGatingAndPromptTests(unittest.TestCase):
             self.assertIn("fit_future", captured["agents_md"])
             self.assertIn("fit_custom_model", captured["agents_md"])
             self.assertIn("model_def.py", captured["agents_md"])
+            self.assertIn("save_file", captured["agents_md"])
 
             # Verify _render_pretrained_probe_template auto-enables use_known_future=True on known-future tasks
             probe_tpl = root / "probe_tpl"
