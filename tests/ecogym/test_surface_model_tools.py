@@ -381,13 +381,13 @@ class CliModelToolsTests(unittest.TestCase):
     def test_episode_and_evolve_run_model_tool_flags_parsing(self) -> None:
         parser = build_parser()
 
-        # Defaults (Mode A)
+        # Defaults (Mode A; Mode B pretrained ablation defaults off)
         ep_default = parser.parse_args(["episode", "run", "synthetic@1"])
         self.assertEqual(
             _model_tool_kwargs(ep_default),
             {
                 "model_tools_enabled": False,
-                "model_pretrained_enabled": True,
+                "model_pretrained_enabled": False,
                 "model_training_enabled": True,
                 "enabled_models": (),
                 "model_device": "auto",
@@ -396,7 +396,7 @@ class CliModelToolsTests(unittest.TestCase):
             },
         )
 
-        # Mode B flags on episode run
+        # Mode B flags on episode run (explicit --no-pretrained-models still accepted)
         ep_mode_b = parser.parse_args([
             "episode", "run", "synthetic@1",
             "--model-tools",
@@ -419,10 +419,11 @@ class CliModelToolsTests(unittest.TestCase):
             },
         )
 
-        # Mode B flags on evolve run
+        # Mode B flags on evolve run (explicit --pretrained-models ablation + --no-model-training)
         evo_mode_b = parser.parse_args([
             "evolve", "run", "--suite", "demo.suite@1",
             "--model-tools",
+            "--pretrained-models",
             "--no-model-training",
             "--enabled-models", "chronos3_cov,tabicl_v2",
             "--model-device", "cuda",
@@ -457,7 +458,7 @@ class CliModelToolsTests(unittest.TestCase):
         ):
             code, _out, err = _run_cli(
                 "episode", "run", "synthetic@1",
-                "--model-tools", "--no-model-training",
+                "--model-tools", "--pretrained-models", "--no-model-training",
                 "--enabled-models", "chronos3_cov",
                 "--model-device", "cpu",
                 "--model-train-seconds", "120",
@@ -640,7 +641,7 @@ class ServiceModelToolsTests(unittest.TestCase):
         self.assertEqual(len(body["model_tools"]["groups"]), 4)
         defaults = body["evolve_defaults"]
         self.assertFalse(defaults["model_tools_enabled"])
-        self.assertTrue(defaults["model_pretrained_enabled"])
+        self.assertFalse(defaults["model_pretrained_enabled"])
         self.assertTrue(defaults["model_training_enabled"])
         self.assertEqual(defaults["enabled_models"], [])
         self.assertEqual(defaults["model_device"], "auto")
@@ -1065,12 +1066,12 @@ class WebUiModelToolsTests(unittest.TestCase):
             assert(toggle, "Missing model_tools_enabled switch");
             assert.strictEqual(toggle.props.checked, false);
 
-            // Submit in Mode A sends all 7 fields with clean defaults
+            // Submit in Mode A sends all 7 fields with clean defaults (pretrained=false, training=true)
             await tree.props.onSubmit({ preventDefault: () => {} });
             assert.strictEqual(fetchCalls.length, 1);
             const sent = JSON.parse(fetchCalls[0].init.body);
             assert.strictEqual(sent.model_tools_enabled, false);
-            assert.strictEqual(sent.model_pretrained_enabled, true);
+            assert.strictEqual(sent.model_pretrained_enabled, false);
             assert.strictEqual(sent.model_training_enabled, true);
             assert.deepStrictEqual(sent.enabled_models, []);
             assert.strictEqual(sent.model_device, "auto");
@@ -1141,18 +1142,18 @@ class WebUiModelToolsTests(unittest.TestCase):
             const txt = renderText(tree);
             assert(txt.includes("⚡ NVIDIA L4 (22.0 GB VRAM)"), txt);
             assert(txt.includes("model-python 已就绪"), txt);
-            assert(txt.includes("仅开源基座调用"), txt);
-            assert(txt.includes("开源基座 + 自主训练"), txt);
-            assert(txt.includes("仅自主训练"), txt);
+            assert(txt.includes("Mode B 自主设计并训练（默认，无预下载基座）"), txt);
+            assert(txt.includes("自主训练 + 外部预训练基座（消融）"), txt);
+            assert(txt.includes("仅外部预训练基座（消融）"), txt);
             assert(txt.includes("不耽误普通 Harness 进化"), txt);
             assert(txt.includes("就绪") && txt.includes("未缓存") && txt.includes("需令牌"), txt);
 
-            // Click preset "仅开源基座调用" -> training becomes false
+            // Click preset "仅外部预训练基座（消融）" -> training becomes false
             const preOnlyBtn = findAll(
               tree,
-              (n) => n.type === "button" && renderText(n).trim() === "仅开源基座调用",
+              (n) => n.type === "button" && renderText(n).trim() === "仅外部预训练基座（消融）",
             )[0];
-            assert(preOnlyBtn, "Missing 仅开源基座调用 preset");
+            assert(preOnlyBtn, "Missing 仅外部预训练基座（消融） preset");
             preOnlyBtn.props.onClick();
             rerenderReset();
             tree = expand(exp.NewEvolutionForm({ go: () => {}, catalog }));
@@ -1169,10 +1170,10 @@ class WebUiModelToolsTests(unittest.TestCase):
             await tree.props.onSubmit({ preventDefault: () => {} });
             assert.strictEqual(fetchCalls.length, 0, "Submit must be prevented when both sub-toggles are false");
 
-            // Click preset "开源基座 + 自主训练", select chronos3_cov + lightgbm, run per-item check
+            // Click preset "自主训练 + 外部预训练基座（消融）", select chronos3_cov + lightgbm, run per-item check
             const bothBtn = findAll(
               tree,
-              (n) => n.type === "button" && renderText(n).trim() === "开源基座 + 自主训练",
+              (n) => n.type === "button" && renderText(n).trim() === "自主训练 + 外部预训练基座（消融）",
             )[0];
             bothBtn.props.onClick();
             rerenderReset();
@@ -1275,7 +1276,7 @@ class WebUiModelToolsTests(unittest.TestCase):
               },
               catalog: {}, go: () => {},
             })));
-            assert(modeBText.includes("开源预训练基座 + 因果现训与独立训练"), modeBText);
+            assert(modeBText.includes("自主设计并训练 + 可选消融：启用外部预训练基座（Chronos/TabPFN 等）"), modeBText);
             assert(modeBText.includes("chronos3_cov、lightgbm"), modeBText);
             assert(modeBText.includes("设备 cuda"), modeBText);
             assert(modeBText.includes("240s"), modeBText);
@@ -1576,10 +1577,10 @@ class WebUiModelToolsTests(unittest.TestCase):
             )[0];
             assert(renderText(pickReadyAll).includes("（6）"), renderText(pickReadyAll));
 
-            // Switch to "仅自主训练" -> "勾选已就绪" should count and select ONLY the 3 ready trainers
+            // Switch to autonomous train-only preset -> "勾选已就绪" counts/selects ONLY the 3 ready trainers
             const trainOnlyBtn = findAll(
               tree,
-              (n) => n.type === "button" && renderText(n).trim() === "仅自主训练",
+              (n) => n.type === "button" && renderText(n).trim() === "Mode B 自主设计并训练（默认，无预下载基座）",
             )[0];
             trainOnlyBtn.props.onClick();
             rerenderReset();
@@ -1597,12 +1598,12 @@ class WebUiModelToolsTests(unittest.TestCase):
             assert.strictEqual(lgbBox.props.checked, true);
             assert.strictEqual(c3Box.props.checked, false);
 
-            // Switch to "仅开源基座调用" while lightgbm is checked:
+            // Switch to "仅外部预训练基座（消融）" while lightgbm is checked:
             // - warning should appear (0 active checked models)
             // - lightgbm checkbox stays enabled so user can uncheck it (not stuck disabled!)
             const preOnlyBtn = findAll(
               tree,
-              (n) => n.type === "button" && renderText(n).trim() === "仅开源基座调用",
+              (n) => n.type === "button" && renderText(n).trim() === "仅外部预训练基座（消融）",
             )[0];
             preOnlyBtn.props.onClick();
             rerenderReset();
@@ -1740,8 +1741,12 @@ class WebUiModelToolsTests(unittest.TestCase):
             assert(loraChk && loraChk.props.disabled === true, "chronos_lora check button must be disabled");
             assert.strictEqual(renderText(loraChk).trim(), "暂不支持");
 
-            // Switch to "仅开源基座调用": readyModels becomes 0 and button is disabled
-            findAll(tree, (n) => n.type === "button" && renderText(n).trim() === "仅开源基座调用")[0].props.onClick();
+            // Switch to "仅外部预训练基座（消融）": readyModels becomes 0 and button is disabled
+            const preOnlyBtnFresh = findAll(
+              tree,
+              (n) => n.type === "button" && renderText(n).trim() === "仅外部预训练基座（消融）",
+            )[0];
+            preOnlyBtnFresh.props.onClick();
             rerenderReset();
             tree = expand(exp.NewEvolutionForm({ go: () => {}, catalog }));
             const pickReadyZero = findAll(

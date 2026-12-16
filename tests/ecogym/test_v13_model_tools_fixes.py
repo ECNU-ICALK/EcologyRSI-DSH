@@ -329,7 +329,11 @@ class P0JudgeWarmupCircuitBreakerAndCovSelectTests(unittest.TestCase):
                 return 0
 
         ctx = ModelToolsContext(
-            config=ModelToolsConfig(model_tools_enabled=True, enabled_models=("chronos3_cov",)),
+            config=ModelToolsConfig(
+                model_tools_enabled=True,
+                model_pretrained_enabled=True,
+                enabled_models=("chronos3_cov",),
+            ),
             allowed_models=("chronos3_cov",),
             broker=_SlowWarmupBroker(),
             tool_call_seconds=300.0,
@@ -389,7 +393,11 @@ class Predictor:
                         return 0
 
                 ctx2 = ModelToolsContext(
-                    config=ModelToolsConfig(model_tools_enabled=True, enabled_models=("chronos3_cov",)),
+                    config=ModelToolsConfig(
+                        model_tools_enabled=True,
+                        model_pretrained_enabled=True,
+                        enabled_models=("chronos3_cov",),
+                    ),
                     allowed_models=("chronos3_cov",),
                     broker=_FastBroker(),
                     tool_call_seconds=300.0,
@@ -1374,7 +1382,11 @@ class V13ReviewRegressionTests(unittest.TestCase):
                 return 0
 
         ctx = ModelToolsContext(
-            config=ModelToolsConfig(model_tools_enabled=True, enabled_models=("chronos3_cov",)),
+            config=ModelToolsConfig(
+                model_tools_enabled=True,
+                model_pretrained_enabled=True,
+                enabled_models=("chronos3_cov",),
+            ),
             allowed_models=("chronos3_cov",),
             broker=_TriggerBlockerBroker(),
             tool_call_seconds=0.3,

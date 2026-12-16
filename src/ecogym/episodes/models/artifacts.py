@@ -36,7 +36,7 @@ from ...harness import Harness, HarnessError, content_files
 from ...harness import resolve as resolve_harness
 from ...harness import store as store_harness
 from ...kernel.canonical import jsonable
-from .catalog import ALL_MODEL_TOOLS, MODEL_CATALOG, TRAINER_CATALOG
+from .catalog import ALL_MODEL_TOOLS, MODEL_CATALOG
 
 ARTIFACT_SCHEMA = "ecogym.model-artifact/1"
 MODEL_TOOLS_MANIFEST_SCHEMA = "ecogym.model-tools/1"
@@ -44,9 +44,13 @@ BUNDLE_SCHEMA = "ecogym.harness-bundle/1"
 MODEL_TOOLS_RELPATH = "template/model_tools.json"
 MAX_STAGE_STANDALONE = "calibration_fit_prefix"
 TRAINER_SOURCE_FILENAME = "trainer_source.py"
+MODEL_DEF_FILENAME = "model_def.py"
 MAX_TRAINER_SOURCE_BYTES = 1_048_576  # 1 MiB cap for archived read-only trainer source
+MAX_MODEL_DEF_BYTES = 1_048_576  # 1 MiB cap for archived read-only Track-2 model_def.py
 _MAX_TRAINER_SOURCE_BYTES = MAX_TRAINER_SOURCE_BYTES
 _MAX_OPTIMIZATION_NOTE_CHARS = 1000
+VALID_INFERENCE_TRACKS: frozenset[str] = frozenset({"onnx", "sandbox_py", "builtin"})
+VALID_DEVICES_USED: frozenset[str] = frozenset({"cuda", "mps", "cpu"})
 
 ALLOWED_WEIGHT_SUFFIXES: frozenset[str] = frozenset({
     ".safetensors",
@@ -71,6 +75,8 @@ FORBIDDEN_WEIGHT_SUFFIXES: frozenset[str] = frozenset({
 
 _DIGEST_RE = re.compile(r"^[0-9a-f]{8,64}$")
 _ALIAS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+_KIND_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}$")
+_CUSTOM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _MAX_SAFETENSORS_HEADER = 64 * 1024 * 1024  # 64 MB safety cap
 
 _DTYPE_TO_ST: dict[str, tuple[str, str]] = {
@@ -136,7 +142,7 @@ def _validate_extra_filename(filename: str, primary_filename: str) -> str:
     clean = str(filename).strip()
     if not clean or "/" in clean or "\\" in clean or clean in (".", "..") or ".." in clean:
         raise ArtifactError(f"invalid extra artifact filename {filename!r}")
-    if clean in ("manifest.json", primary_filename, TRAINER_SOURCE_FILENAME):
+    if clean in ("manifest.json", primary_filename, TRAINER_SOURCE_FILENAME, MODEL_DEF_FILENAME):
         raise ArtifactError(f"extra artifact filename {clean!r} collides with reserved file")
     suffix = Path(clean).suffix.lower()
     if suffix in FORBIDDEN_WEIGHT_SUFFIXES or suffix not in ALLOWED_EXTRA_SUFFIXES:
@@ -303,41 +309,99 @@ def _sha256_file(path: Path) -> str:
     return sha.hexdigest()
 
 
-def _normalize_trainer_source(trainer_source: str | bytes | bytearray | Path | None) -> bytes | None:
-    """Validate and normalize optional custom trainer source into UTF-8 bytes (non-weight metadata)."""
+def _normalize_python_source(
+    source: str | bytes | bytearray | Path | None,
+    *,
+    label: str,
+    max_bytes: int,
+    check_syntax: bool = False,
+) -> bytes | None:
+    """Validate and normalize optional Python source into UTF-8 bytes."""
 
-    if trainer_source is None:
+    if source is None:
         return None
-    if isinstance(trainer_source, Path):
-        if trainer_source.is_symlink() or not trainer_source.is_file():
-            raise ArtifactError(f"trainer_source file {trainer_source} is not a regular file")
-        st = trainer_source.lstat()
-        if st.st_size > _MAX_TRAINER_SOURCE_BYTES:
-            raise ArtifactError(
-                f"trainer_source file exceeds {_MAX_TRAINER_SOURCE_BYTES} bytes ({st.st_size})"
-            )
-        raw = trainer_source.read_bytes()
-    elif isinstance(trainer_source, (bytes, bytearray)):
-        raw = bytes(trainer_source)
-        if len(raw) > _MAX_TRAINER_SOURCE_BYTES:
-            raise ArtifactError(
-                f"trainer_source exceeds {_MAX_TRAINER_SOURCE_BYTES} bytes ({len(raw)})"
-            )
-    elif isinstance(trainer_source, str):
-        raw = trainer_source.encode("utf-8")
-        if len(raw) > _MAX_TRAINER_SOURCE_BYTES:
-            raise ArtifactError(
-                f"trainer_source exceeds {_MAX_TRAINER_SOURCE_BYTES} bytes ({len(raw)})"
-            )
+    if isinstance(source, Path):
+        if source.is_symlink() or not source.is_file():
+            raise ArtifactError(f"{label} file {source} is not a regular file")
+        st = source.lstat()
+        if st.st_size > max_bytes:
+            raise ArtifactError(f"{label} file exceeds {max_bytes} bytes ({st.st_size})")
+        raw = source.read_bytes()
+    elif isinstance(source, (bytes, bytearray)):
+        raw = bytes(source)
+        if len(raw) > max_bytes:
+            raise ArtifactError(f"{label} exceeds {max_bytes} bytes ({len(raw)})")
+    elif isinstance(source, str):
+        raw = source.encode("utf-8")
+        if len(raw) > max_bytes:
+            raise ArtifactError(f"{label} exceeds {max_bytes} bytes ({len(raw)})")
     else:
-        raise ArtifactError(f"trainer_source must be str, bytes, Path, or None, got {type(trainer_source).__name__}")
+        raise ArtifactError(f"{label} must be str, bytes, Path, or None, got {type(source).__name__}")
     if not raw:
         return None
     try:
-        raw.decode("utf-8")
+        text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise ArtifactError(f"trainer_source must be valid UTF-8 text: {exc}") from None
+        raise ArtifactError(f"{label} must be valid UTF-8 text: {exc}") from None
+    if check_syntax:
+        try:
+            ast.parse(text, filename=f"{label}.py")
+        except SyntaxError as exc:
+            raise ArtifactError(f"{label} has invalid Python syntax: {exc}") from None
     return raw
+
+
+def _normalize_trainer_source(trainer_source: str | bytes | bytearray | Path | None) -> bytes | None:
+    """Validate and normalize optional custom trainer source into UTF-8 bytes (non-weight metadata)."""
+
+    return _normalize_python_source(
+        trainer_source, label="trainer_source", max_bytes=_MAX_TRAINER_SOURCE_BYTES, check_syntax=False
+    )
+
+
+def _normalize_model_def(model_def: str | bytes | bytearray | Path | None) -> bytes | None:
+    """Validate and normalize optional Track-2 ``model_def.py`` source into UTF-8 bytes."""
+
+    return _normalize_python_source(
+        model_def, label="model_def", max_bytes=MAX_MODEL_DEF_BYTES, check_syntax=True
+    )
+
+
+def _resolve_inference_track(
+    inference_track: str | None,
+    *,
+    weights_filename: str,
+    has_model_def: bool,
+) -> str:
+    if inference_track is None or not str(inference_track).strip():
+        if has_model_def:
+            return "sandbox_py"
+        if Path(weights_filename).suffix.lower() == ".onnx":
+            return "onnx"
+        return "builtin"
+    clean = str(inference_track).strip().lower()
+    if clean not in VALID_INFERENCE_TRACKS:
+        raise ArtifactError(
+            f"invalid inference_track {inference_track!r}; expected one of {sorted(VALID_INFERENCE_TRACKS)}"
+        )
+    if clean == "sandbox_py" and not has_model_def:
+        raise ArtifactError("inference_track='sandbox_py' requires model_def source (model_def.py)")
+    if clean == "onnx" and Path(weights_filename).suffix.lower() != ".onnx":
+        raise ArtifactError(
+            f"inference_track='onnx' requires a .onnx primary weights file, got {weights_filename!r}"
+        )
+    return clean
+
+
+def _normalize_device_used(device_used: str | None) -> str:
+    clean = str(device_used or "").strip().lower()
+    if not clean:
+        return ""
+    if clean not in VALID_DEVICES_USED:
+        raise ArtifactError(
+            f"invalid device_used {device_used!r}; expected one of {sorted(VALID_DEVICES_USED)} or empty"
+        )
+    return clean
 
 
 class ArtifactStore:
@@ -404,6 +468,9 @@ class ArtifactStore:
         code_digest: str = "",
         metrics: Mapping[str, Any] | None = None,
         trainer_source: str | bytes | bytearray | Path | None = None,
+        model_def: str | bytes | bytearray | Path | None = None,
+        inference_track: str | None = None,
+        device_used: str = "",
         parent_artifact_digest: str = "",
         optimization_note: str = "",
         created_by_run: str = "",
@@ -416,8 +483,8 @@ class ArtifactStore:
         if not clean_name:
             raise ArtifactError("artifact name must be non-empty")
         clean_kind = str(kind).strip()
-        if not clean_kind:
-            raise ArtifactError("artifact kind must be non-empty")
+        if not clean_kind or not _KIND_RE.match(clean_kind):
+            raise ArtifactError(f"invalid artifact kind {kind!r}; expected identifier matching {_KIND_RE.pattern}")
         clean_trainer = str(trainer).strip()
         if not clean_trainer:
             raise ArtifactError("artifact trainer must be non-empty")
@@ -429,6 +496,8 @@ class ArtifactStore:
             raise ArtifactError(f"invalid parent_artifact_digest {parent_artifact_digest!r}")
         clean_opt_note = " ".join(str(optimization_note or "").split())[:_MAX_OPTIMIZATION_NOTE_CHARS]
         trainer_src_bytes = _normalize_trainer_source(trainer_source)
+        model_def_bytes = _normalize_model_def(model_def)
+        clean_device_used = _normalize_device_used(device_used)
 
         self.root.mkdir(parents=True, exist_ok=True)
         staging: Path | None = Path(tempfile.mkdtemp(prefix="artifact-", suffix=".tmp", dir=self.root))
@@ -504,6 +573,19 @@ class ArtifactStore:
                 os.chmod(ts_dest, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
                 trainer_source_sha = _sha256_file(ts_dest)
 
+            model_def_sha = ""
+            if model_def_bytes is not None:
+                md_dest = staging / MODEL_DEF_FILENAME
+                md_dest.write_bytes(model_def_bytes)
+                os.chmod(md_dest, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+                model_def_sha = _sha256_file(md_dest)
+
+            resolved_track = _resolve_inference_track(
+                inference_track,
+                weights_filename=wf,
+                has_model_def=bool(model_def_sha),
+            )
+
             weights_sha = _sha256_file(dest)
             tasks_list = sorted({str(t) for t in train_tasks if str(t).strip()})
             cfg_dict = dict(config or {})
@@ -529,6 +611,9 @@ class ArtifactStore:
             if trainer_source_sha:
                 identity_payload["trainer_source_file"] = TRAINER_SOURCE_FILENAME
                 identity_payload["trainer_source_sha256"] = trainer_source_sha
+            if model_def_sha:
+                identity_payload["model_def_file"] = MODEL_DEF_FILENAME
+                identity_payload["model_def_sha256"] = model_def_sha
             if clean_parent:
                 identity_payload["parent_artifact_digest"] = clean_parent
             if clean_opt_note:
@@ -542,11 +627,14 @@ class ArtifactStore:
                 "schema": ARTIFACT_SCHEMA,
                 "digest": digest,
                 **identity_payload,
+                "inference_track": resolved_track,
                 "metrics": metrics_dict,
                 "created_by_run": str(created_by_run),
                 "created_by_gen": int(created_by_gen),
                 "created_at": created_ts,
             }
+            if clean_device_used:
+                manifest["device_used"] = clean_device_used
             if tensor_schema:
                 manifest["tensor_schema"] = tensor_schema
             (staging / "manifest.json").write_text(
@@ -670,13 +758,20 @@ class ArtifactStore:
                                 if ts_stamp_exp is None
                                 else (self._file_stamp(target / TRAINER_SOURCE_FILENAME) == ts_stamp_exp)
                             )
-                            if ts_ok:
+                            md_stamp_exp = c_stamp[4]
+                            md_ok = (
+                                True
+                                if md_stamp_exp is None
+                                else (self._file_stamp(target / MODEL_DEF_FILENAME) == md_stamp_exp)
+                            )
+                            if ts_ok and md_ok:
                                 self._verify_cache.move_to_end(target.name)
                                 cached_entry = c_payload
 
         if cached_entry is not None:
             manifest = copy.deepcopy(cached_entry["manifest"])
             wpath = Path(cached_entry["weights_path"])
+            md_path_str: str | None = cached_entry.get("model_def_path")
             train_tasks = manifest["train_tasks"]
         else:
             manifest = self._read_manifest(target)
@@ -770,6 +865,51 @@ class ArtifactStore:
                     )
                 verified_ts_sha = str(raw_ts_sha)
 
+            raw_md_file = manifest.get("model_def_file")
+            raw_md_sha = manifest.get("model_def_sha256")
+            md_stamp: tuple[int, int, int, int] | None = None
+            md_path_str = None
+            verified_md_sha = ""
+            if (raw_md_file is not None) != (raw_md_sha is not None):
+                raise ArtifactError(
+                    f"artifact {target.name}: manifest must set both model_def_file and model_def_sha256"
+                )
+            if raw_md_file is not None:
+                if str(raw_md_file) != MODEL_DEF_FILENAME:
+                    raise ArtifactError(
+                        f"artifact {target.name}: invalid model_def_file {raw_md_file!r}, "
+                        f"expected {MODEL_DEF_FILENAME!r}"
+                    )
+                md_path = target / MODEL_DEF_FILENAME
+                md_stamp = self._file_stamp(md_path)
+                if md_stamp is None:
+                    raise ArtifactError(
+                        f"artifact {target.name}: model definition {MODEL_DEF_FILENAME!r} missing or symlink"
+                    )
+                if md_stamp[2] > MAX_MODEL_DEF_BYTES:
+                    raise ArtifactError(
+                        f"artifact {target.name}: model_def.py exceeds {MAX_MODEL_DEF_BYTES} bytes ({md_stamp[2]})"
+                    )
+                actual_md_sha = _sha256_file(md_path)
+                if actual_md_sha != str(raw_md_sha):
+                    raise ArtifactError(
+                        f"artifact {target.name}: model_def.py SHA-256 mismatch "
+                        f"(got {actual_md_sha[:12]}, expected {str(raw_md_sha)[:12]})"
+                    )
+                verified_md_sha = str(raw_md_sha)
+                md_path_str = str(md_path)
+
+            raw_track = manifest.get("inference_track")
+            if raw_track is not None:
+                _resolve_inference_track(
+                    str(raw_track),
+                    weights_filename=wf,
+                    has_model_def=bool(verified_md_sha),
+                )
+            raw_dev_used = manifest.get("device_used")
+            if raw_dev_used is not None:
+                _normalize_device_used(str(raw_dev_used))
+
             parent_dig_raw = manifest.get("parent_artifact_digest")
             verified_parent_dig = ""
             if parent_dig_raw is not None:
@@ -806,6 +946,9 @@ class ArtifactStore:
             if verified_ts_sha:
                 identity_payload["trainer_source_file"] = TRAINER_SOURCE_FILENAME
                 identity_payload["trainer_source_sha256"] = verified_ts_sha
+            if verified_md_sha:
+                identity_payload["model_def_file"] = MODEL_DEF_FILENAME
+                identity_payload["model_def_sha256"] = verified_md_sha
             if verified_parent_dig:
                 identity_payload["parent_artifact_digest"] = verified_parent_dig
             if verified_opt_note:
@@ -823,11 +966,15 @@ class ArtifactStore:
             if wpath.suffix.lower() in (".safetensors", ".npz"):
                 load_weight_tensors(wpath)
 
-            full_stamp = (m_stamp, w_stamp, tuple(extra_stamps), ts_stamp)
+            full_stamp = (m_stamp, w_stamp, tuple(extra_stamps), ts_stamp, md_stamp)
             with self._verify_lock:
                 self._verify_cache[target.name] = (
                     full_stamp,
-                    {"manifest": copy.deepcopy(manifest), "weights_path": str(wpath)},
+                    {
+                        "manifest": copy.deepcopy(manifest),
+                        "weights_path": str(wpath),
+                        "model_def_path": md_path_str,
+                    },
                 )
                 self._verify_cache.move_to_end(target.name)
                 while len(self._verify_cache) > _VERIFY_CACHE_MAX:
@@ -862,6 +1009,7 @@ class ArtifactStore:
             "digest": target.name,
             "manifest": manifest,
             "weights_path": str(wpath),
+            "model_def_path": md_path_str,
         }
 
     def load_tensors(
@@ -912,6 +1060,30 @@ class ArtifactStore:
             return ts_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             raise ArtifactError(f"artifact {info['digest']}: unreadable trainer_source.py ({exc})") from None
+
+    def read_model_def(
+        self,
+        digest: str,
+        *,
+        allowed_tasks: Iterable[str] | None = None,
+        forbidden_tasks: Iterable[str] | None = None,
+        require_prefix_stage: bool = False,
+    ) -> str | None:
+        """Read verified read-only ``model_def.py`` source if archived with this artifact."""
+
+        info = self.verify(
+            digest,
+            allowed_tasks=allowed_tasks,
+            forbidden_tasks=forbidden_tasks,
+            require_prefix_stage=require_prefix_stage,
+        )
+        md_path_str = info.get("model_def_path")
+        if not md_path_str:
+            return None
+        try:
+            return Path(md_path_str).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ArtifactError(f"artifact {info['digest']}: unreadable model_def.py ({exc})") from None
 
 
 def save_artifact(*, store: ArtifactStore | None = None, **kwargs: Any) -> dict[str, Any]:
@@ -1003,7 +1175,9 @@ def _scan_python_model_calls(template_dir: Path) -> tuple[bool, list[str], list[
     model_call_names = {"forecast_tsfm", "fit_tabular", "fit_sequence"}
     artifact_call_names = {"predict_artifact", "load_artifact_tensors"}
     all_call_names = model_call_names | artifact_call_names | {
+        "fit_custom_model",
         "list_available",
+        "predict_custom_model",
         "predict_tabular",
         "predict_tabular_batch",
         "predict_sequence",
@@ -1192,20 +1366,17 @@ def validate_model_tools_manifest(
     if not isinstance(trainers, list):
         problems.append("trainers must be a list")
     else:
-        valid_trainer_ids = set(TRAINER_CATALOG) | {
-            mid for mid, spec in MODEL_CATALOG.items() if spec.interface == "tabular"
-        }
         for item in trainers:
             if not isinstance(item, dict):
                 problems.append("trainers entry must be an object")
                 continue
             check_alias(item, "trainers")
             mid = item.get("model_id")
-            if not isinstance(mid, str) or mid not in valid_trainer_ids:
-                problems.append(f"trainers: unknown trainer model_id {mid!r}")
+            if not isinstance(mid, str) or not _CUSTOM_ID_RE.match(mid.strip()):
+                problems.append(f"trainers: invalid trainer model_id {mid!r}")
             elif mid in ALL_MODEL_TOOLS and not ALL_MODEL_TOOLS[mid].supported:
                 problems.append(f"trainers: model_id {mid!r} is experimental and not supported")
-            elif allowed_set is not None and mid not in allowed_set:
+            elif allowed_set is not None and mid in ALL_MODEL_TOOLS and mid not in allowed_set:
                 problems.append(f"trainers: model_id {mid!r} is not enabled in allowed_models")
             if "config" in item and not isinstance(item["config"], dict):
                 problems.append(f"trainers {mid!r}: config must be an object")
@@ -1260,7 +1431,7 @@ def bundle_harness_with_artifacts(
     scan = scan_harness_model_tools(harness.root)
     digests = list(scan["artifact_digests"])
 
-    verified_artifacts: list[tuple[str, Path, str, tuple[str, ...], bool]] = []
+    verified_artifacts: list[tuple[str, Path, str, tuple[str, ...], bool, bool]] = []
     seen_full_digests: set[str] = set()
     for digest in digests:
         info = art_store.verify(digest, require_prefix_stage=False)
@@ -1272,7 +1443,8 @@ def bundle_harness_with_artifacts(
         wf = str(info["manifest"]["weights_file"])
         extras = tuple(sorted((info["manifest"].get("extra_files") or {}).keys()))
         has_ts = info["manifest"].get("trainer_source_file") == TRAINER_SOURCE_FILENAME
-        verified_artifacts.append((full_digest, art_dir, wf, extras, has_ts))
+        has_md = info["manifest"].get("model_def_file") == MODEL_DEF_FILENAME
+        verified_artifacts.append((full_digest, art_dir, wf, extras, has_ts, has_md))
 
     out = Path(output_path).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1281,7 +1453,7 @@ def bundle_harness_with_artifacts(
         "schema": BUNDLE_SCHEMA,
         "harness_digest": harness.digest,
         "harness_name": harness.name,
-        "artifacts": [d for d, _, _, _, _ in verified_artifacts],
+        "artifacts": [d for d, _, _, _, _, _ in verified_artifacts],
         "created_at": datetime.now(UTC).isoformat(),
     }
 
@@ -1295,7 +1467,7 @@ def bundle_harness_with_artifacts(
             for rel in content_files(harness.root):
                 archive.add(harness.root / rel, arcname=f"harness/{rel.as_posix()}", recursive=False)
 
-            for full_digest, art_dir, wf, extras, has_ts in verified_artifacts:
+            for full_digest, art_dir, wf, extras, has_ts, has_md in verified_artifacts:
                 archive.add(
                     art_dir / "manifest.json",
                     arcname=f"artifacts/{full_digest}/manifest.json",
@@ -1310,6 +1482,12 @@ def bundle_harness_with_artifacts(
                         arcname=f"artifacts/{full_digest}/{TRAINER_SOURCE_FILENAME}",
                         recursive=False,
                     )
+                if has_md:
+                    archive.add(
+                        art_dir / MODEL_DEF_FILENAME,
+                        arcname=f"artifacts/{full_digest}/{MODEL_DEF_FILENAME}",
+                        recursive=False,
+                    )
 
         os.replace(tmp, out)
     finally:
@@ -1321,7 +1499,7 @@ def bundle_harness_with_artifacts(
         "output": str(out),
         "harness_digest": harness.digest,
         "harness_name": harness.name,
-        "artifacts": [d for d, _, _, _, _ in verified_artifacts],
+        "artifacts": [d for d, _, _, _, _, _ in verified_artifacts],
     }
 
 
@@ -1491,6 +1669,28 @@ def import_harness_bundle(
                             f"bundled artifact {entry.name} trainer_source.py SHA-256 mismatch"
                         )
                     ts_path = ts_cand
+                raw_md_file = am.get("model_def_file")
+                raw_md_sha = am.get("model_def_sha256")
+                md_path: Path | None = None
+                if (raw_md_file is not None) != (raw_md_sha is not None):
+                    raise ArtifactError(
+                        f"bundled artifact {entry.name} has inconsistent model_def metadata"
+                    )
+                if raw_md_file is not None:
+                    if str(raw_md_file) != MODEL_DEF_FILENAME:
+                        raise ArtifactError(
+                            f"bundled artifact {entry.name} has invalid model_def_file {raw_md_file!r}"
+                        )
+                    md_cand = entry / MODEL_DEF_FILENAME
+                    if not md_cand.is_file() or md_cand.is_symlink():
+                        raise ArtifactError(f"bundled artifact {entry.name} missing model_def.py")
+                    if md_cand.lstat().st_size > MAX_MODEL_DEF_BYTES:
+                        raise ArtifactError(
+                            f"bundled artifact {entry.name} model_def.py exceeds {MAX_MODEL_DEF_BYTES} bytes"
+                        )
+                    if _sha256_file(md_cand) != str(raw_md_sha):
+                        raise ArtifactError(f"bundled artifact {entry.name} model_def.py SHA-256 mismatch")
+                    md_path = md_cand
                 raw_gen = am.get("created_by_gen", 0)
                 if isinstance(raw_gen, bool) or not isinstance(raw_gen, int):
                     raise ArtifactError(f"bundled artifact {entry.name} has invalid created_by_gen {raw_gen!r}")
@@ -1506,6 +1706,8 @@ def import_harness_bundle(
                 for str_key in (
                     "max_stage",
                     "code_digest",
+                    "inference_track",
+                    "device_used",
                     "parent_artifact_digest",
                     "optimization_note",
                     "created_by_run",
@@ -1528,6 +1730,9 @@ def import_harness_bundle(
                     "code_digest": am.get("code_digest") or "",
                     "metrics": am.get("metrics") or {},
                     "trainer_source": ts_path,
+                    "model_def": md_path,
+                    "inference_track": am.get("inference_track"),
+                    "device_used": am.get("device_used") or "",
                     "parent_artifact_digest": am.get("parent_artifact_digest") or "",
                     "optimization_note": am.get("optimization_note") or "",
                     "created_by_run": am.get("created_by_run") or "",
@@ -1583,11 +1788,15 @@ __all__ = [
     "ARTIFACT_SCHEMA",
     "BUNDLE_SCHEMA",
     "FORBIDDEN_WEIGHT_SUFFIXES",
+    "MAX_MODEL_DEF_BYTES",
     "MAX_STAGE_STANDALONE",
     "MAX_TRAINER_SOURCE_BYTES",
+    "MODEL_DEF_FILENAME",
     "MODEL_TOOLS_MANIFEST_SCHEMA",
     "MODEL_TOOLS_RELPATH",
     "TRAINER_SOURCE_FILENAME",
+    "VALID_DEVICES_USED",
+    "VALID_INFERENCE_TRACKS",
     "ArtifactError",
     "ArtifactStore",
     "_safe_rmtree_child",

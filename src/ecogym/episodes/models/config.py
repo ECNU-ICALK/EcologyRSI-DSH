@@ -63,7 +63,7 @@ class ModelToolsConfig:
     """Dual-mode configuration for pretrained model tools and standalone/causal training."""
 
     model_tools_enabled: bool = False
-    model_pretrained_enabled: bool = True
+    model_pretrained_enabled: bool = False
     model_training_enabled: bool = True
     enabled_models: tuple[str, ...] = ()
     model_device: str = "auto"
@@ -93,7 +93,7 @@ class ModelToolsConfig:
         if isinstance(obj, Mapping):
             if "model_tools_enabled" in obj:
                 enabled = obj.get("model_tools_enabled", False)
-                pretrained = obj.get("model_pretrained_enabled", True)
+                pretrained = obj.get("model_pretrained_enabled", False)
                 training = obj.get("model_training_enabled", True)
                 models = obj.get("enabled_models", ())
                 device = obj.get("model_device", "auto")
@@ -101,7 +101,7 @@ class ModelToolsConfig:
                 max_trains = obj.get("model_max_trains_per_gen", 3)
             elif "enabled" in obj:
                 enabled = obj.get("enabled", False)
-                pretrained = obj.get("pretrained_enabled", True)
+                pretrained = obj.get("pretrained_enabled", False)
                 training = obj.get("training_enabled", True)
                 models = obj.get("enabled_models", ())
                 device = obj.get("device", "auto")
@@ -122,7 +122,7 @@ class ModelToolsConfig:
             )
         return cls(
             model_tools_enabled=bool(getattr(obj, "model_tools_enabled", False)),
-            model_pretrained_enabled=bool(getattr(obj, "model_pretrained_enabled", True)),
+            model_pretrained_enabled=bool(getattr(obj, "model_pretrained_enabled", False)),
             model_training_enabled=bool(getattr(obj, "model_training_enabled", True)),
             enabled_models=parse_id_tuple(getattr(obj, "enabled_models", ())),
             model_device=str(getattr(obj, "model_device", "auto")),
@@ -138,7 +138,7 @@ def validate_model_tools_config(config: Any) -> None:
         return
     if isinstance(config, Mapping):
         raw_enabled = config.get("model_tools_enabled", config.get("enabled", False))
-        raw_pretrained = config.get("model_pretrained_enabled", config.get("pretrained_enabled", True))
+        raw_pretrained = config.get("model_pretrained_enabled", config.get("pretrained_enabled", False))
         raw_training = config.get("model_training_enabled", config.get("training_enabled", True))
         raw_models = config.get("enabled_models", ())
         raw_device = config.get("model_device", config.get("device", "auto"))
@@ -146,7 +146,7 @@ def validate_model_tools_config(config: Any) -> None:
         raw_max_trains = config.get("model_max_trains_per_gen", config.get("max_trains_per_gen", 3))
     else:
         raw_enabled = getattr(config, "model_tools_enabled", False)
-        raw_pretrained = getattr(config, "model_pretrained_enabled", True)
+        raw_pretrained = getattr(config, "model_pretrained_enabled", False)
         raw_training = getattr(config, "model_training_enabled", True)
         raw_models = getattr(config, "enabled_models", ())
         raw_device = getattr(config, "model_device", "auto")
@@ -179,12 +179,9 @@ def validate_model_tools_config(config: Any) -> None:
     if bool(raw_enabled) and parsed_models:
         from .catalog import ALL_MODEL_TOOLS
 
-        unknown = [mid for mid in parsed_models if mid not in ALL_MODEL_TOOLS]
-        if unknown:
-            raise ValueError(
-                f"unknown model_id(s) in enabled_models: {', '.join(unknown)}"
-            )
-        unsupported = [mid for mid in parsed_models if not ALL_MODEL_TOOLS[mid].supported]
+        unsupported = [
+            mid for mid in parsed_models if mid in ALL_MODEL_TOOLS and not ALL_MODEL_TOOLS[mid].supported
+        ]
         if unsupported:
             raise ValueError(
                 f"unsupported/experimental model_id(s) in enabled_models: {', '.join(unsupported)}"
@@ -192,10 +189,14 @@ def validate_model_tools_config(config: Any) -> None:
         active = [
             mid
             for mid in parsed_models
-            if ALL_MODEL_TOOLS[mid].supported
-            and (
-                (ALL_MODEL_TOOLS[mid].category == "pretrained" and bool(raw_pretrained))
-                or (ALL_MODEL_TOOLS[mid].category == "trainer" and bool(raw_training))
+            if (mid not in ALL_MODEL_TOOLS and bool(raw_training))
+            or (
+                mid in ALL_MODEL_TOOLS
+                and ALL_MODEL_TOOLS[mid].supported
+                and (
+                    (ALL_MODEL_TOOLS[mid].category == "pretrained" and bool(raw_pretrained))
+                    or (ALL_MODEL_TOOLS[mid].category == "trainer" and bool(raw_training))
+                )
             )
         ]
         if not active:
@@ -234,7 +235,8 @@ def preflight_model_tools(
             or (spec.category == "trainer" and cfg.model_training_enabled)
         )
     ]
-    only_builtin = bool(active_models) and all(ALL_MODEL_TOOLS[mid].builtin for mid in active_models)
+    has_custom = any(mid not in ALL_MODEL_TOOLS for mid in cfg.enabled_models)
+    only_builtin = bool(active_models) and not has_custom and all(ALL_MODEL_TOOLS[mid].builtin for mid in active_models)
     if only_builtin or os.environ.get("ECOGYM_ALLOW_BUILTIN_MODEL_RUNTIME", "").strip().lower() in (
         "1",
         "true",
@@ -376,16 +378,22 @@ class ModelToolsContext:
         spec = ALL_MODEL_TOOLS.get(model_id)
         if spec is not None and not spec.supported:
             return False
-        effective_category = category or (spec.category if spec is not None else None)
+        effective_category = category or (spec.category if spec is not None else "trainer")
         if effective_category == "pretrained" and not self.config.model_pretrained_enabled:
             return False
         if effective_category == "trainer" and not self.config.model_training_enabled:
             return False
+        if spec is None:
+            if not _MODEL_ID_RE.match(str(model_id)):
+                return False
+            if self.config.enabled_models:
+                return model_id in self.config.enabled_models
+            return bool(self.config.model_training_enabled)
         if self.allowed_models:
             return model_id in self.allowed_models
         if self.config.enabled_models:
             return model_id in self.config.enabled_models
-        return spec is not None
+        return True
 
     def consume_train_budget(self, count: int = 1) -> int:
         """Atomically consume standalone-training budget for the current generation."""
@@ -528,11 +536,14 @@ class ModelToolsContext:
             resolved_allowed = tuple(
                 mid
                 for mid in cfg.enabled_models
-                if mid in ALL_MODEL_TOOLS
-                and ALL_MODEL_TOOLS[mid].supported
-                and (
-                    (ALL_MODEL_TOOLS[mid].category == "pretrained" and cfg.model_pretrained_enabled)
-                    or (ALL_MODEL_TOOLS[mid].category == "trainer" and cfg.model_training_enabled)
+                if (mid not in ALL_MODEL_TOOLS and cfg.model_training_enabled)
+                or (
+                    mid in ALL_MODEL_TOOLS
+                    and ALL_MODEL_TOOLS[mid].supported
+                    and (
+                        (ALL_MODEL_TOOLS[mid].category == "pretrained" and cfg.model_pretrained_enabled)
+                        or (ALL_MODEL_TOOLS[mid].category == "trainer" and cfg.model_training_enabled)
+                    )
                 )
             )
         else:

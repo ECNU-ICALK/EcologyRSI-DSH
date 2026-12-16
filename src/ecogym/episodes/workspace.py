@@ -321,7 +321,7 @@ def _model_tools_section(model_context: Any) -> str:
     """Concise Mode B appendix describing enabled model tools and ``ecogym_models`` usage."""
 
     cfg = getattr(model_context, "config", None)
-    pretrained_on = bool(getattr(cfg, "model_pretrained_enabled", True))
+    pretrained_on = bool(getattr(cfg, "model_pretrained_enabled", False))
     training_on = bool(getattr(cfg, "model_training_enabled", True))
     device = str(getattr(cfg, "model_device", "auto") or "auto")
     allowed = tuple(getattr(model_context, "allowed_models", ()) or ())
@@ -347,11 +347,13 @@ def _model_tools_section(model_context: Any) -> str:
     grouped_lines: list[str] = []
     unavailable_notes: list[str] = []
     try:
-        from .models.catalog import ALL_MODEL_TOOLS, GROUP_META
+        from .models.catalog import ALL_MODEL_TOOLS, GROUP_META, MODEL_CATALOG
 
         buckets: dict[str, list[str]] = {}
         unknown: list[str] = []
         for mid in allowed:
+            if not pretrained_on and mid in MODEL_CATALOG:
+                continue
             spec = ALL_MODEL_TOOLS.get(mid)
             if spec is None:
                 unknown.append(mid)
@@ -380,52 +382,84 @@ def _model_tools_section(model_context: Any) -> str:
         if allowed:
             grouped_lines.append("  - **已启用标识**：" + "、".join(f"`{item}`" for item in allowed))
     if not grouped_lines:
-        grouped_lines.append("  - （当前配置下无可用模型标识，请调用 `ecogym_models.list_available()` 实时查看）")
+        if not pretrained_on and training_on:
+            grouped_lines.append(
+                "  - （零预下载外部基座；支持单任务自定义因果现训 `fit_custom_model`、"
+                "自训制品推理 `predict_artifact` 与内置训练器，调用 `ecogym_models.list_available()` 实时查看）"
+            )
+        else:
+            grouped_lines.append("  - （当前配置下无可用模型标识，请调用 `ecogym_models.list_available()` 实时查看）")
 
     submodes = []
     if pretrained_on:
         submodes.append("开源预训练基座调用")
     if training_on:
-        submodes.append("因果现训与制品推理")
+        submodes.append("自主架构因果现训与制品推理" if not pretrained_on else "因果现训与制品推理")
     submode_text = " + ".join(submodes) if submodes else "未启用子能力"
 
     unavail_line = (
         [f"- **当前不可用（请跳过，切勿调用）**：{'、'.join(unavailable_notes)}。"]
         if unavailable_notes else []
     )
-    lines = [
-        "## 预测模型工具（Mode B · `ecogym_models`）",
-        "",
-        (
-            f"- **重要**：当前回合已启用预测模型工具（{submode_text}；{hw_label}）。"
-            "沙箱 Python 已预装 `numpy`/`pandas`/`scipy`/`scikit-learn`/`statsmodels`/`lightgbm`/`xgboost`，"
-            "同时**宿主常驻 ML/GPU Worker 已预装并缓存了全部以下基座模型与附加训练器**，"
-            "在工作区脚本与 `submission/predictor.py` 中直接 `import ecogym_models`"
-            " 即可跨进程调用，**无需在沙箱内安装任何包**。"
-        ),
-        (
-            "- **强烈建议尽早基准评测 GPU 基座模型（切勿仅停留在纯 CPU 树模型）**："
-            "在早期实验中应尽快实测并对比 GPU 基座模型与本地特征工程/残差校准/融合效果——"
-            "连续高频物理序列优先试 `chronos3_cov`（已知未来任务务必开 `use_known_future=True`）、"
-            "`tirex2` 与 `chronos3_univar` + 因果残差校准；"
-            "表格/批次周期及多协变量控制任务优先试 `tabpfn_v2` / `tabicl_v2`"
-            "（批量推理，保留原生 `NaN` 并注入已知未来特征）及 `catboost` / `realmlp`，"
-            "并在 `Predictor.fit()` 中用全部可见历史重训；"
-            "若某基座模型在本地双折校验上无正增益，请果断舍弃或改为与轻量模型加权集成。"
-        ),
-        "- **当前就绪模型与训练器**：",
-        *grouped_lines,
-        *unavail_line,
-        "- **统一接口（在工作区经本机受控代理、在裁判期经无网络 `causal_stream/3` 协议自动路由）**：",
-        "  - `ecogym_models.list_available()`：查询当前可用的模型、训练器与已有制品列表。",
-        (
+    if pretrained_on:
+        intro_lines = [
+            (
+                f"- **重要**：当前回合已启用预测模型工具（{submode_text}；{hw_label}）。"
+                "沙箱 Python 已预装 `numpy`/`pandas`/`scipy`/`scikit-learn`/`statsmodels`/`lightgbm`/`xgboost`，"
+                "同时**宿主常驻 ML/GPU Worker 已预装并缓存了以下基座模型与附加训练器**，"
+                "在工作区脚本与 `submission/predictor.py` 中直接 `import ecogym_models`"
+                " 即可跨进程调用，**无需在沙箱内安装任何包**。"
+            ),
+            (
+                "- **强烈建议尽早基准评测 GPU 基座模型（切勿仅停留在纯 CPU 树模型）**："
+                "在早期实验中应尽快实测并对比 GPU 基座模型与本地特征工程/残差校准/融合效果——"
+                "连续高频物理序列优先试 `chronos3_cov`（已知未来任务务必开 `use_known_future=True`）、"
+                "`tirex2` 与 `chronos3_univar` + 因果残差校准；"
+                "表格/批次周期及多协变量控制任务优先试 `tabpfn_v2` / `tabicl_v2`"
+                "（批量推理，保留原生 `NaN` 并注入已知未来特征）及 `catboost` / `realmlp`，"
+                "并在 `Predictor.fit()` 中用全部可见历史重训；"
+                "若某基座模型在本地双折校验上无正增益，请果断舍弃或改为与轻量模型加权集成。"
+            ),
+        ]
+    else:
+        intro_lines = [
+            (
+                f"- **重要（纯自主建模与自训模式 · 零预下载模型权重）**：当前回合已启用 Mode B 自主训练与推理底座"
+                f"（{submode_text}；{hw_label}）。**本环境不预下载、不提供任何外部预训练基座模型**；"
+                "沙箱 Python 预装 `numpy`/`pandas`/`scipy`/`scikit-learn`/`statsmodels`/`lightgbm`/`xgboost`，"
+                "宿主无网降权 GPU/CPU `model-python` 底座额外提供 `torch`/`torchdiffeq`/`catboost`/`onnxruntime`/"
+                "`safetensors` 通用建模算子，在工作区脚本与 `submission/predictor.py` 中直接 `import ecogym_models` "
+                "即可调用，**无需在沙箱内安装任何包**。"
+            ),
+            (
+                "- **推荐自主建模闭环（自训制品 + 单任务因果现训 + 轻量模型融合）**："
+                "1) 若外循环已训练并归档跨任务自研制品"
+                "（见 `ecogym_models.list_available()` 或 `submission/model_tools.json`），"
+                "优先通过 `predict_artifact` / `load_artifact_tensors` 调用并叠加本地因果残差校准；"
+                "2) 针对当前任务的特定目标/控制/已知未来协变量结构，在 `Predictor.fit(history, future=...)` 中通过 "
+                "`ecogym_models.fit_custom_model` / `predict_custom_model`（无网隔离 GPU `model-python` 沙箱，支持 "
+                "PyTorch / `torchdiffeq` Neural ODE / 单调约束网络 / 状态空间模型）或带 `future` 的 "
+                "`fit_sequence` / `fit_tabular` 从零因果现训自研架构；"
+                "3) 轻量 CPU GBDT（`lightgbm`/`xgboost`/`sklearn`）直接在沙箱进程内运行零 IPC 开销，"
+                "并与自训神经网络/状态空间模型在本地检验期上严格对比消融，只保留带来稳定净增益与高探针合规的组合。"
+            ),
+        ]
+
+    api_lines = [
+        "  - `ecogym_models.list_available()`：查询当前可用的训练器、能力与已有自训制品列表。"
+        if not pretrained_on
+        else "  - `ecogym_models.list_available()`：查询当前可用的模型、训练器与已有制品列表。",
+    ]
+    if pretrained_on:
+        api_lines.append(
             "  - `ecogym_models.forecast_tsfm(model_id, history, spec, use_raw_history=True, "
-            "use_known_future=False, covariates=None, future_covariates=None, "
+            "use_known_future=None, covariates=None, future_covariates=None, "
             "future_to_past_col_map=None, context_length=512, max_covariates=10, **params)`：调用时序预训练基座；"
             "`use_raw_history=True` 触发零拷贝与宿主全阶段因果预热缓存，"
             "`max_covariates` 自动按拟合期相关性精选 Top-K 物理协变量。"
-            "**【已知未来协变量调用方式】** 含 `known_future_columns` 的任务在裁判期可直接设 "
-            "`use_raw_history=True, use_known_future=True`（宿主自动按当前起点注入对应未来协变量并保持预热缓存）；"
+            "**【已知未来协变量调用方式】** 含 `known_future_columns` 的任务在裁判期默认（`use_known_future=None`）"
+            "或显式设 `use_raw_history=True, use_known_future=True` 时，"
+            "宿主自动按当前起点注入对应未来协变量并保持预热缓存；"
             "在工作区脚本或自定义输入（`use_raw_history=False`）时，"
             "将当前起点 `future` DataFrame（形状 `(max_h, C_fut)`）"
             "传给 `future_covariates=future`（必要时辅以 `future_to_past_col_map`）。"
@@ -434,8 +468,22 @@ def _model_tools_section(model_context: Any) -> str:
             "**严禁编写包含第 1 步在内的平均或单步耗时熔断开关**（如 `total / calls > 2.5` 或 `avg_seconds > 2.5`，"
             "否则在未缓存的隐藏 `model_selection` 阶段第 1 步预热后会立即自我熔断并丢失后续全部 TSFM 预测）；"
             "回退仅使用 `try/except Exception`，或仅统计第 2 步及以后（`calls >= 2`）的缓存读取耗时。"
-        ),
-        (
+        )
+    if training_on:
+        api_lines.append(
+            "  - `handle = ecogym_models.fit_custom_model(script_source, history, spec, *, future=None, "
+            "config=None, timeout=180.0)` + "
+            "`ecogym_models.predict_custom_model(handle, history, spec, *, future=None)`："
+            "**单任务因果自研架构现训与推理**。在无网降权 `model-python` GPU 沙箱中执行你编写的自研模型脚本"
+            "（脚本定义 `fit(history, spec, future=None, config=None) -> dict[str, np.ndarray] | "
+            "tuple[weights, meta]` 与 "
+            "`predict(weights, history, spec, future=None, meta=None) -> dict[str, list[float]] | np.ndarray`；"
+            "可使用 `torch`/`torchdiffeq`/`numpy`/`scipy`/`catboost` 等通用算子），严格仅接收 `Predictor.fit()` / "
+            "`forecast()` 传入的因果 `history` 与 `future`，零未来泄漏，适合针对跨领域异构 Schema 从零训练"
+            "含未来协变量与物理/单调约束的神经网络或状态空间世界模型。"
+        )
+    if pretrained_on:
+        api_lines.append(
             "  - `handle = ecogym_models.fit_tabular(model_id, X_train, y_train, config=None, seed=0)` + "
             "`ecogym_models.predict_tabular(handle, X_test)` / `ecogym_models.predict_tabular_batch(requests)`："
             "在拟合期构建特征并调用表格 ICL 基座或表格训练器。"
@@ -447,16 +495,53 @@ def _model_tools_section(model_context: Any) -> str:
             "循环中逐行 `(1, F)` 调用 `predict_tabular`（会将 TabPFN/TabICL 推理放慢 10–30×）；"
             "请先将同一句柄的全部目标特征拼成 `(n_targets, F)` 批量矩阵，"
             "多句柄时一次调用 `predict_tabular_batch([(h1, X1), ...])` 合并往返。"
-        ),
-        (
-            "  - `handle = ecogym_models.fit_sequence(trainer_id, history, spec, config=None, seed=0)` + "
-            "`ecogym_models.predict_sequence(handle, history_tail)`：在拟合期严格因果现训序列模型。"
-        ),
-        (
-            "  - `ecogym_models.predict_artifact(digest, payload, spec=None)` / "
-            "`ecogym_models.load_artifact_tensors(digest)`：调用或加载已训练的不可变无 pickle 模型制品"
-            "（如使用制品，可在 `submission/model_tools.json` 声明领域无关别名）。"
-        ),
+        )
+    elif training_on:
+        api_lines.append(
+            "  - `handle = ecogym_models.fit_tabular(model_id, X_train, y_train, config=None, seed=0)` + "
+            "`ecogym_models.predict_tabular(handle, X_test)` / `ecogym_models.predict_tabular_batch(requests)`："
+            "在拟合期构建特征（含已知未来控制/外生特征）并调用表格训练器。"
+            "**【轻量 CPU GBDT 优先沙箱直调】** `lightgbm`、`xgboost`、`sklearn` 已预装在沙箱 Python 中，"
+            "进程内直调零 IPC 开销最快；将 `fit_tabular` / `predict_tabular` 保留给 GPU/沙箱未装训练器"
+            "（`catboost`、`tabm`、`realmlp`；均支持原生 `NaN`），"
+            "并在 `forecast()` 内用 `(n_targets, F)` 批量矩阵 + `predict_tabular_batch([(h1, X1), ...])` 合并往返。"
+        )
+    if training_on:
+        api_lines.extend([
+            (
+                "  - `handle = ecogym_models.fit_sequence(trainer_id, history, spec, *, future=None, "
+                "future_columns=None, config=None, seed=0)` + "
+                "`ecogym_models.predict_sequence(handle, history_tail, *, future=None, "
+                "future_columns=None, spec=None)`："
+                "在拟合期严格因果现训内置深度序列模型（支持传入已知未来协变量 `future` 与 `future_columns`）。"
+            ),
+            (
+                "  - `ecogym_models.predict_artifact(digest, payload, *, future=None, spec=None)` / "
+                "`ecogym_models.load_artifact_tensors(digest)`：调用或加载已训练的不可变无 pickle 自研模型制品"
+                "（支持 Track-1 `.onnx` 与 Track-2 无网降权沙箱 `model_def.py` + `.safetensors`/`.npz`；"
+                "如使用制品，可在 `submission/model_tools.json` 声明领域无关别名）。"
+            ),
+        ])
+
+    section_title = (
+        "## 预测模型工具（Mode B · `ecogym_models`）"
+        if pretrained_on
+        else "## 自主建模与自训工具（Mode B · `ecogym_models`，零预下载权重）"
+    )
+    ready_heading = (
+        "- **当前就绪模型与训练器**："
+        if pretrained_on
+        else "- **当前就绪自主训练器与算子能力**："
+    )
+    lines = [
+        section_title,
+        "",
+        *intro_lines,
+        ready_heading,
+        *grouped_lines,
+        *unavail_line,
+        "- **统一接口（在工作区经本机受控代理、在裁判期经无网络 `causal_stream/3` 协议自动路由）**：",
+        *api_lines,
         (
             "- 严禁在 `submission/` 中保存大权重或 `.pkl`/`.pt` 文件；"
             "大张量交换由 `ecogym_models` 自动走沙箱内 `_ecogym_ipc/` 完成。"

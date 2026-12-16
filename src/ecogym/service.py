@@ -131,6 +131,8 @@ EVOLVE_FIELDS = {"harness": str, "generations": _int, "candidates": _int, "repea
                  "model_tools_enabled": _flag, "model_pretrained_enabled": _flag, "model_training_enabled": _flag,
                  "enabled_models": _id_tuple, "model_device": str, "model_train_seconds": _float,
                  "model_max_trains_per_gen": _int}
+DEFAULT_MODEL_PRETRAINED_ENABLED = False
+DEFAULT_MODEL_TRAINING_ENABLED = True
 LIMIT_FIELDS = {"fit_seconds": _float, "forecast_seconds": _float, "total_seconds": _float}
 TIMEOUT_FIELDS = {"connect_timeout": _float, "upstream_timeout": _float, "stream_timeout": _float,
                   "call_timeout": _float, "stream_call_timeout": _float, "wrap_up_grace": _float,
@@ -975,6 +977,8 @@ class Service:
         from .task.suite import suite_specs
 
         defaults = asdict(EvolveConfig(suite=""))
+        defaults["model_pretrained_enabled"] = DEFAULT_MODEL_PRETRAINED_ENABLED
+        defaults["model_training_enabled"] = DEFAULT_MODEL_TRAINING_ENABLED
         try:
             harness_model = resolve("seed").agent.model
         except (HarnessError, OSError, ValueError):
@@ -1191,6 +1195,8 @@ class Service:
             try:
                 values = {key: kind(body[key]) for key, kind in EVOLVE_FIELDS.items()
                           if body.get(key) not in (None, "")}
+                values.setdefault("model_pretrained_enabled", DEFAULT_MODEL_PRETRAINED_ENABLED)
+                values.setdefault("model_training_enabled", DEFAULT_MODEL_TRAINING_ENABLED)
                 raw_limits = dict(body.get("limits")) if isinstance(body.get("limits"), dict) else {}
                 limit_vals = {key: kind(raw_limits[key]) for key, kind in LIMIT_FIELDS.items()
                               if raw_limits.get(key) not in (None, "")}

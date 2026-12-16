@@ -361,17 +361,47 @@ TRAINER_CATALOG: dict[str, ModelToolSpec] = {
 
 ALL_MODEL_TOOLS: dict[str, ModelToolSpec] = {**MODEL_CATALOG, **TRAINER_CATALOG}
 
-_BASE_MODEL_PACKAGES: tuple[str, ...] = ("numpy>=1.26", "pandas", "scipy", "scikit-learn", "safetensors")
+_BASE_MODEL_PACKAGES: tuple[str, ...] = (
+    "numpy>=1.26",
+    "pandas",
+    "scipy",
+    "scikit-learn",
+    "safetensors",
+    "onnx",
+    "onnxruntime",
+)
 _GBDT_MODEL_PACKAGES: tuple[str, ...] = ("lightgbm", "xgboost", "catboost")
+_TORCH_OPERATOR_PACKAGES: tuple[str, ...] = ("torch", "torchdiffeq")
+GENERIC_OPERATOR_PACKAGES: tuple[str, ...] = (
+    *_BASE_MODEL_PACKAGES,
+    *_GBDT_MODEL_PACKAGES,
+    *_TORCH_OPERATOR_PACKAGES,
+)
+OPTIONAL_PRETRAINED_PACKAGES: tuple[str, ...] = (
+    "chronos-forecasting>=2.2",
+    "huggingface_hub",
+    "tabicl",
+    "tabpfn",
+    "pytabkit",
+    "timesfm[torch]",
+    "tirex-2",
+)
 _TSFM_MODEL_PACKAGES: tuple[str, ...] = ("torch", "chronos-forecasting>=2.2", "huggingface_hub")
 _TABFM_MODEL_PACKAGES: tuple[str, ...] = ("torch", "huggingface_hub", "tabicl", "tabpfn", "pytabkit")
 
 MODEL_PROFILES: dict[str, tuple[str, ...]] = {
-    "core": (*_BASE_MODEL_PACKAGES, *_GBDT_MODEL_PACKAGES, "torch"),
+    "core": GENERIC_OPERATOR_PACKAGES,
     "gbdt": (*_BASE_MODEL_PACKAGES, *_GBDT_MODEL_PACKAGES),
     "tsfm": (*_BASE_MODEL_PACKAGES, *_TSFM_MODEL_PACKAGES),
     "tabfm": (*_BASE_MODEL_PACKAGES, *_TABFM_MODEL_PACKAGES),
-    "all": (*_BASE_MODEL_PACKAGES, *_GBDT_MODEL_PACKAGES, *_TSFM_MODEL_PACKAGES, "tabicl", "tabpfn", "pytabkit"),
+    "all": (
+        *GENERIC_OPERATOR_PACKAGES,
+        "chronos-forecasting>=2.2",
+        "huggingface_hub",
+        "tabicl",
+        "tabpfn",
+        "pytabkit",
+    ),
 }
 
 # Best-effort optional packages installed individually after core profile packages so
@@ -393,6 +423,9 @@ _IMPORT_NAME_TO_PIP: dict[str, str] = {
     "xgboost": "xgboost",
     "catboost": "catboost",
     "torch": "torch",
+    "torchdiffeq": "torchdiffeq",
+    "onnx": "onnx",
+    "onnxruntime": "onnxruntime",
     "peft": "peft",
     "numpy": "numpy",
     "safetensors": "safetensors",
@@ -616,8 +649,8 @@ import importlib.util, json, os, platform, sys
 from pathlib import Path
 
 mods = [
-    "numpy", "pandas", "scipy", "sklearn", "safetensors",
-    "torch", "chronos", "timesfm", "tirex2", "tabicl", "tabpfn",
+    "numpy", "pandas", "scipy", "sklearn", "safetensors", "onnx", "onnxruntime",
+    "torch", "torchdiffeq", "chronos", "timesfm", "tirex2", "tabicl", "tabpfn",
     "lightgbm", "xgboost", "catboost", "pytabkit", "peft", "huggingface_hub",
 ]
 present = {m: importlib.util.find_spec(m) is not None for m in mods}
@@ -956,12 +989,20 @@ def probe_capabilities(device: str = "auto", *, refresh: bool = False) -> dict[s
         for gid, glabel, gcat in GROUP_META
     ]
 
+    operators_present = {
+        mod: bool(present.get(mod, False))
+        for mod in (
+            "torch", "torchdiffeq", "lightgbm", "xgboost", "catboost",
+            "sklearn", "scipy", "safetensors", "onnx", "onnxruntime",
+        )
+    }
     result = {
         "model_runtime_ready": model_runtime_ready,
         "model_python": str(model_py) if model_py is not None else None,
         "recommended_setup": "ecogym setup --with-models",
         "hardware": hardware,
         "profiles": list(MODEL_PROFILES.keys()),
+        "operators_present": operators_present,
         "artifact_count": _count_artifacts(),
         "groups": groups,
         "models": models_map,
@@ -1146,10 +1187,12 @@ def _run_worker_smoke(py_exe: Path, model_id: str, device: str, spec: ModelToolS
 
 __all__ = [
     "ALL_MODEL_TOOLS",
+    "GENERIC_OPERATOR_PACKAGES",
     "GROUP_META",
     "MODEL_CATALOG",
     "MODEL_PROFILES",
     "MODEL_PROFILE_OPTIONAL_PACKAGES",
+    "OPTIONAL_PRETRAINED_PACKAGES",
     "TRAINER_CATALOG",
     "ModelToolSpec",
     "check_model_tool",

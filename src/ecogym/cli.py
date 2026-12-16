@@ -586,21 +586,23 @@ def _add_model_tool_args(parser: argparse.ArgumentParser) -> None:
         "--model-tools",
         action="store_true",
         default=False,
-        help="enable open-source predictive model tools and standalone model training (default off)",
+        help="enable Mode B autonomous predictive model tools and self-training (default off; pure Harness Mode A)",
     )
     parser.add_argument(
-        "--no-pretrained-models",
+        "--pretrained-models",
         dest="model_pretrained_enabled",
-        action="store_false",
-        default=True,
-        help="disable open-source pretrained foundation models when --model-tools is enabled",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="opt-in ablation: enable external pretrained foundation models (e.g. Chronos/TabPFN) "
+             "when --model-tools is enabled (default off; pure autonomous self-design & self-training)",
     )
     parser.add_argument(
-        "--no-model-training",
+        "--model-training",
         dest="model_training_enabled",
-        action="store_false",
+        action=argparse.BooleanOptionalAction,
         default=True,
-        help="disable causal on-the-fly and standalone model training when --model-tools is enabled",
+        help="enable autonomous causal on-the-fly and standalone model training when --model-tools is enabled "
+             "(default on)",
     )
     parser.add_argument(
         "--enabled-models",
@@ -632,7 +634,7 @@ def _model_tool_kwargs(args: argparse.Namespace) -> dict[str, Any]:
 
     return {
         "model_tools_enabled": bool(getattr(args, "model_tools", False)),
-        "model_pretrained_enabled": bool(getattr(args, "model_pretrained_enabled", True)),
+        "model_pretrained_enabled": bool(getattr(args, "model_pretrained_enabled", False)),
         "model_training_enabled": bool(getattr(args, "model_training_enabled", True)),
         "enabled_models": parse_id_tuple(getattr(args, "enabled_models", "")),
         "model_device": str(getattr(args, "model_device", "auto")),
@@ -1451,8 +1453,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="also create/update the isolated model-python runtime for predictive model tools")
     setup.add_argument("--profile", choices=("core", "gbdt", "tsfm", "tabfm", "all"), default="core",
                        help="model-python dependency profile when --with-models is set (default core)")
-    setup.add_argument("--prefetch-weights", action="store_true",
-                       help="pre-download selected open-source model checkpoints into the HuggingFace cache")
+    setup.add_argument("--prefetch-weights", action=argparse.BooleanOptionalAction, default=False,
+                       help="opt-in ablation: pre-download selected external HuggingFace model checkpoints "
+                            "(default off; autonomous Mode B requires zero pre-downloaded weights)")
 
     _add_dsh_commands(commands)
 

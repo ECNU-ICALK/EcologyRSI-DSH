@@ -1,0 +1,504 @@
+"""Tests for V16 pure autonomous Mode B defaults (service, CLI, Web UI) and V15 Colab notebooks."""
+
+from __future__ import annotations
+
+import ast
+import io
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+from ecogym.cli import _model_tool_kwargs, build_parser
+from ecogym.cli import main as cli_main
+from ecogym.domains import load_domains
+from ecogym.kernel.ledger import Ledger
+from ecogym.service import ApiError, Service
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CLIENT_JS = REPO_ROOT / "src" / "ecogym" / "web" / "plugin" / "lib" / "client.js"
+COLAB_DIR = REPO_ROOT / "colab"
+
+V15_L4_NOTEBOOK = COLAB_DIR / "EcologyRSI_Colab_V15_ControlV2_L4.ipynb"
+V15_CPU_NOTEBOOKS = (
+    COLAB_DIR / "EcologyRSI_Colab_V15_ControlV2_HarnessOnly_CPU.ipynb",
+    COLAB_DIR / "EcologyRSI_Colab_V15_Deliverable_HarnessOnly_CPU.ipynb",
+)
+ALL_V15_NOTEBOOKS = (V15_L4_NOTEBOOK, *V15_CPU_NOTEBOOKS)
+
+
+def _run_cli(*argv: str) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = cli_main(list(argv))
+    return code, out.getvalue(), err.getvalue()
+
+
+def _load_notebook(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _cell_source(nb: dict[str, Any], index: int) -> str:
+    return "".join(nb["cells"][index].get("source", []))
+
+
+def _extract_cell4_configs(cell_source: str) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Safely evaluate only the static _BASE_EVOLVE_CFG and DOMAIN_EVOLVE_CFGS assignments from Cell 4."""
+
+    tree = ast.parse(cell_source)
+    selected: list[ast.stmt] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            if any(name in ("_BASE_EVOLVE_CFG", "DOMAIN_EVOLVE_CFGS") for name in targets):
+                selected.append(node)
+    mod = ast.Module(body=selected, type_ignores=[])
+    ns: dict[str, Any] = {}
+    exec(compile(mod, "<cell4-configs>", "exec"), {"__builtins__": {}}, ns)
+    return ns["_BASE_EVOLVE_CFG"], ns["DOMAIN_EVOLVE_CFGS"]
+
+
+class ServiceModeBDefaultsAndReadinessTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        load_domains()
+
+    def test_catalog_and_start_evolution_default_to_autonomous_mode_b_without_pretrained(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {
+                "ECOGYM_HOME": str(root),
+                "ECOGYM_DATA_ROOT": str(root / "data"),
+                "ECOGYM_CACHE_DIR": str(root / "cache"),
+            }
+            (root / "data").mkdir()
+            (root / "cache").mkdir()
+
+            with patch.dict(os.environ, env, clear=False):
+                svc = Service(root / "ledger.sqlite3")
+                try:
+                    with patch(
+                        "ecogym.episodes.models.probe_capabilities",
+                        return_value={"hardware": {}, "groups": []},
+                    ):
+                        cat = svc.catalog()
+                    defaults = cat["evolve_defaults"]
+                    self.assertFalse(defaults["model_tools_enabled"])
+                    self.assertFalse(defaults["model_pretrained_enabled"])
+                    self.assertTrue(defaults["model_training_enabled"])
+
+                    captured: list[Any] = []
+
+                    class _FakeEvolution:
+                        def __init__(self, config: Any, ledger_path: Path) -> None:
+                            self.config = config
+                            self.ledger_path = ledger_path
+                            captured.append(config)
+
+                        def start(self, *, label: str = "") -> str:
+                            return f"evo:test{len(captured):02d}"
+
+                    with (
+                        patch("ecogym.evolution.Evolution", _FakeEvolution),
+                        patch.object(svc, "_launch"),
+                    ):
+                        # 1. Default Mode B (only model_tools_enabled=True) -> pretrained=False, training=True
+                        res_auto = svc.start_evolution({
+                            "suite": "microcosm.control.world_model@1",
+                            "model_tools_enabled": True,
+                        })
+                        self.assertEqual(res_auto["run_id"], "evo:test01")
+                        cfg_auto = captured[-1]
+                        self.assertTrue(cfg_auto.model_tools_enabled)
+                        self.assertFalse(cfg_auto.model_pretrained_enabled)
+                        self.assertTrue(cfg_auto.model_training_enabled)
+
+                        # 2. Explicit external pretrained ablation -> pretrained=True still works cleanly
+                        res_pre = svc.start_evolution({
+                            "suite": "microcosm.control.world_model@1",
+                            "model_tools_enabled": True,
+                            "model_pretrained_enabled": True,
+                        })
+                        self.assertEqual(res_pre["run_id"], "evo:test02")
+                        cfg_pre = captured[-1]
+                        self.assertTrue(cfg_pre.model_tools_enabled)
+                        self.assertTrue(cfg_pre.model_pretrained_enabled)
+                        self.assertTrue(cfg_pre.model_training_enabled)
+
+                        # 3. Explicit pretrained-only ablation -> pretrained=True, training=False
+                        res_pre_only = svc.start_evolution({
+                            "suite": "microcosm.control.world_model@1",
+                            "model_tools_enabled": True,
+                            "model_pretrained_enabled": True,
+                            "model_training_enabled": False,
+                        })
+                        self.assertEqual(res_pre_only["run_id"], "evo:test03")
+                        cfg_pre_only = captured[-1]
+                        self.assertTrue(cfg_pre_only.model_pretrained_enabled)
+                        self.assertFalse(cfg_pre_only.model_training_enabled)
+
+                    # 4. Unready suite (aquatics.usgs.hourly@1 lacking local data) blocked with HTTP 400 + clean ledger
+                    with self.assertRaises(ApiError) as caught:
+                        svc.start_evolution({
+                            "suite": "aquatics.usgs.hourly@1",
+                            "model_tools_enabled": True,
+                        })
+                    self.assertEqual(caught.exception.status, 400)
+                    self.assertIn("usgs_river_hourly", str(caught.exception))
+                    self.assertIn("python -m ecogym.domains.aquatics.fetch", str(caught.exception))
+                    with Ledger(root / "ledger.sqlite3") as ledger:
+                        self.assertEqual(ledger.runs(first="evolve_started"), [])
+                finally:
+                    svc.close()
+
+
+class CliModeBDefaultsTests(unittest.TestCase):
+    def test_setup_prefetch_weights_defaults_false_and_supports_opt_in(self) -> None:
+        parser = build_parser()
+        default_setup = parser.parse_args(["setup", "--with-models"])
+        self.assertFalse(default_setup.prefetch_weights)
+        explicit_off = parser.parse_args(["setup", "--with-models", "--no-prefetch-weights"])
+        self.assertFalse(explicit_off.prefetch_weights)
+        explicit_on = parser.parse_args(["setup", "--with-models", "--prefetch-weights"])
+        self.assertTrue(explicit_on.prefetch_weights)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_py = Path(tmp) / "runtime" / "python" / "bin" / "python"
+            fake_py.parent.mkdir(parents=True, exist_ok=True)
+            fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_res = {
+                "python": str(Path(tmp) / "model-python" / "bin" / "python"),
+                "venv": str(Path(tmp) / "model-python"),
+                "profile": "core",
+                "packages": ["numpy>=1.26", "torch"],
+                "created": True,
+                "prefetched": [],
+                "prefetch_errors": {},
+            }
+            with (
+                patch("ecogym.episodes.sandbox.runtime_python", return_value=fake_py),
+                patch("ecogym.episodes.models.setup_model_runtime", return_value=fake_res) as mock_setup,
+            ):
+                code, out, err = _run_cli("setup", "--with-models", "--json")
+            self.assertEqual(code, 0, err)
+            mock_setup.assert_called_once_with(profile="core", prefetch_weights=False, force=False)
+            self.assertEqual(json.loads(out)["model_runtime"]["prefetched"], [])
+
+    def test_evolve_and_episode_mode_b_defaults_pretrained_false_training_true(self) -> None:
+        parser = build_parser()
+        evo_mode_b = parser.parse_args(["evolve", "run", "--suite", "demo@1", "--model-tools"])
+        kw = _model_tool_kwargs(evo_mode_b)
+        self.assertTrue(kw["model_tools_enabled"])
+        self.assertFalse(kw["model_pretrained_enabled"])
+        self.assertTrue(kw["model_training_enabled"])
+
+        evo_ablation = parser.parse_args([
+            "evolve", "run", "--suite", "demo@1", "--model-tools", "--pretrained-models",
+        ])
+        kw_ab = _model_tool_kwargs(evo_ablation)
+        self.assertTrue(kw_ab["model_tools_enabled"])
+        self.assertTrue(kw_ab["model_pretrained_enabled"])
+        self.assertTrue(kw_ab["model_training_enabled"])
+
+        ep_mode_b = parser.parse_args(["episode", "run", "synthetic@1", "--model-tools"])
+        kw_ep = _model_tool_kwargs(ep_mode_b)
+        self.assertTrue(kw_ep["model_tools_enabled"])
+        self.assertFalse(kw_ep["model_pretrained_enabled"])
+        self.assertTrue(kw_ep["model_training_enabled"])
+
+        # End-to-end CLI evolve run with --model-tools passes pretrained=False, training=True into EvolveConfig
+        captured: dict[str, Any] = {}
+
+        class _FakeEvolution:
+            def __init__(self, config: Any, ledger: Path, on_event: Any = None) -> None:
+                captured["config"] = config
+                self.tasks = ["t1", "t2"]
+                self.suite = MagicMock(gates=MagicMock(test="t", confidence=0.95))
+
+            def start(self, label: str = "") -> str:
+                return "evo:v16cli01"
+
+            def view(self, run_id: str) -> dict[str, Any]:
+                return {"seed": {"name": "seed", "digest": "0" * 64}}
+
+            def run(self, run_id: str) -> dict[str, Any]:
+                return {
+                    "seed": "0" * 64, "final": "0" * 64, "adoptions": 0,
+                    "episodes": 0, "attempts": 0, "tokens": 0,
+                }
+
+        with (
+            patch("ecogym.task.suite.suite_spec", return_value=MagicMock(repeats=2)),
+            patch("ecogym.evolution.Evolution", _FakeEvolution),
+        ):
+            code, _out, err = _run_cli("evolve", "run", "--suite", "demo@1", "--model-tools", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(captured["config"].model_tools_enabled)
+        self.assertFalse(captured["config"].model_pretrained_enabled)
+        self.assertTrue(captured["config"].model_training_enabled)
+
+
+class WebUiModeBDefaultsTests(unittest.TestCase):
+    def test_client_js_syntax_and_mode_b_autonomous_defaults_and_labels(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available on PATH")
+
+        chk = subprocess.run([node, "--check", str(CLIENT_JS)], capture_output=True, text=True, check=False)
+        self.assertEqual(chk.returncode, 0, msg=chk.stderr)
+
+        script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const src = fs.readFileSync(process.argv[1], "utf8");
+
+let hookIdx = 0;
+let states = [];
+const resetHooks = () => { hookIdx = 0; states = []; };
+const rerenderReset = () => { hookIdx = 0; };
+const React = {
+  Component: class {},
+  Fragment: Symbol("Fragment"),
+  createElement(type, props, ...children) {
+    return { type, props: props || {}, children: children.flat(Infinity) };
+  },
+  useState(init) {
+    const i = hookIdx++;
+    if (!(i in states)) states[i] = typeof init === "function" ? init() : init;
+    return [states[i], (v) => { states[i] = typeof v === "function" ? v(states[i]) : v; }];
+  },
+  useEffect() {},
+  useRef(v) { return { current: v }; },
+  useMemo(fn) { return fn(); },
+  useCallback(fn) { return fn; },
+};
+
+let loadedDef = null;
+const storage = new Map();
+const fetchCalls = [];
+const sandbox = {
+  window: { __ModuleLoader__: { load(def) { loadedDef = def; } }, location: { hash: "" } },
+  document: { hidden: false, querySelector: () => ({}), addEventListener() {}, removeEventListener() {} },
+  localStorage: {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  },
+  fetch: async (url, init) => {
+    fetchCalls.push({ url, init });
+    return {
+      ok: true,
+      status: 201,
+      headers: { get: () => "application/json" },
+      text: async () => '{"run_id":"evo:v16"}',
+    };
+  },
+  console, setTimeout, clearTimeout, setInterval, clearInterval,
+  Date, Math, Number, String, Boolean, Object, Array, Set, Map, JSON, RegExp, Promise, Error, Intl, Symbol,
+};
+sandbox.globalThis = sandbox;
+sandbox.self = sandbox.window;
+const instrumented = src.replace(
+  "return module.exports;",
+  "exports.__test = { MODEL_TOOL_DEFAULTS, NewEvolutionForm, modelToolsSummary }; return module.exports;"
+);
+vm.runInNewContext(instrumented, sandbox);
+const exp = loadedDef.factory((id) => (id === "react" ? React : {})).__test;
+
+assert.strictEqual(exp.MODEL_TOOL_DEFAULTS.model_tools_enabled, false);
+assert.strictEqual(exp.MODEL_TOOL_DEFAULTS.model_pretrained_enabled, false);
+assert.strictEqual(exp.MODEL_TOOL_DEFAULTS.model_training_enabled, true);
+
+const expand = (node) => {
+  if (node == null || typeof node === "boolean" || typeof node === "string" || typeof node === "number") return node;
+  if (Array.isArray(node)) return node.map(expand);
+  if (typeof node.type === "function") return expand(node.type({ ...(node.props || {}), children: node.children }));
+  return { ...node, children: (node.children || []).map(expand) };
+};
+const renderText = (node) => {
+  if (node == null || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(renderText).join(" ");
+  return (node.children || []).map(renderText).join(" ");
+};
+const findAll = (node, pred, out = []) => {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) { node.forEach((n) => findAll(n, pred, out)); return out; }
+  if (pred(node)) out.push(node);
+  (node.children || []).forEach((c) => findAll(c, pred, out));
+  return out;
+};
+
+(async () => {
+  const catalog = {
+    suites: [{
+      id: "ecology.control.cross_domain@1", title: "跨领域可控世界模型", recommended: true, repeats: 2,
+      data_ready: true, train_data_ready: true, holdout_data_ready: true,
+      train: ["t1", "t2", "t3"], holdout_tasks: 1,
+      gates: { test: "t", min_delta: 0.005, confidence: 0.95, task_cap: 0.03 },
+    }],
+    evolve_defaults: {
+      harness: "seed", generations: 3, candidates: 1, repeats: 2, minutes: 30,
+      tokens: 5000000, model: "", evolver_minutes: 45, evolver_tokens: 6000000,
+      evolver_model: "deepseek-v4-pro", concurrency: 4, retries: 1, outage_minutes: 120,
+      auto_resume: true, check_adoptions: false, method_research: "autonomous",
+      local_selection: "walk_forward/1", template_fast_track: false,
+      auto_fast_track: true, early_prune: true, beam_width: 1, reuse_incumbent: false,
+      use_prior_runs: false, relay_stages: 1, relay_batch: 0, relay_candidates: 0,
+    },
+    models: { routes: [] },
+  };
+  resetHooks();
+  let tree = expand(exp.NewEvolutionForm({ go: () => {}, catalog }));
+  const modeBToggle = findAll(tree, (n) => n.type === "input" && n.props?.name === "model_tools_enabled")[0];
+  modeBToggle.props.onChange({ target: { checked: true } });
+  rerenderReset();
+  tree = expand(exp.NewEvolutionForm({ go: () => {}, catalog }));
+
+  const text = renderText(tree);
+  assert(text.includes("Mode B 自主设计并训练模型工具（默认，无预下载基座"), text);
+  assert(text.includes("可选消融：启用外部预训练基座（Chronos/TabPFN 等"), text);
+
+  const trChk = findAll(tree, (n) => n.type === "input" && n.props?.name === "model_training_enabled")[0];
+  const preChk = findAll(tree, (n) => n.type === "input" && n.props?.name === "model_pretrained_enabled")[0];
+  assert.strictEqual(trChk.props.checked, true);
+  assert.strictEqual(preChk.props.checked, false);
+
+  await tree.props.onSubmit({ preventDefault: () => {} });
+  const sentDefault = JSON.parse(fetchCalls[0].init.body);
+  assert.strictEqual(sentDefault.model_tools_enabled, true);
+  assert.strictEqual(sentDefault.model_pretrained_enabled, false);
+  assert.strictEqual(sentDefault.model_training_enabled, true);
+
+  const summaryDefault = exp.modelToolsSummary(sentDefault);
+  assert(summaryDefault.includes("Mode B 自主设计并训练模型工具（默认，无预下载基座）"), summaryDefault);
+  process.exit(0);
+})();
+"""
+        proc = subprocess.run([node, "-e", script, str(CLIENT_JS)], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+
+
+class V15ColabNotebooksTests(unittest.TestCase):
+    def test_all_v15_notebooks_valid_json_and_all_code_cells_compile(self) -> None:
+        for nb_path in ALL_V15_NOTEBOOKS:
+            with self.subTest(notebook=nb_path.name):
+                self.assertTrue(nb_path.is_file(), f"Missing notebook: {nb_path}")
+                nb = _load_notebook(nb_path)
+                self.assertIn("cells", nb)
+                self.assertGreaterEqual(len(nb["cells"]), 5)
+                code_cells = 0
+                for idx, cell in enumerate(nb["cells"]):
+                    if cell.get("cell_type") == "code":
+                        code_cells += 1
+                        src = "".join(cell.get("source", []))
+                        compile(src, f"{nb_path.name}:cell{idx}", "exec")
+                self.assertGreaterEqual(code_cells, 4)
+
+    def test_mode_b_l4_notebook_has_zero_pretrained_weights_and_has_gpu_sandbox_smoke(self) -> None:
+        nb = _load_notebook(V15_L4_NOTEBOOK)
+        full_code = "\n".join(
+            "".join(cell.get("source", []))
+            for cell in nb["cells"]
+            if cell.get("cell_type") == "code"
+        )
+        full_text = "\n".join("".join(cell.get("source", [])) for cell in nb["cells"])
+
+        # ZERO snapshot_download anywhere in the notebook
+        self.assertNotIn("snapshot_download", full_text)
+
+        # ZERO pre-installed foundation model packages or pretrained smoke assertions in any code cell
+        forbidden_in_code = (
+            "chronos-forecasting",
+            "chronos3_cov",
+            "chronos-2",
+            "chronos-3",
+            "tabicl",
+            "tabpfn",
+            "timesfm",
+            "tirex-2",
+            "tirex2",
+            "huggingface_hub",
+            "HF_TOKEN",
+            "HF_HOME",
+        )
+        for token in forbidden_in_code:
+            self.assertNotIn(token, full_code, f"Forbidden pretrained/HF token {token!r} found in L4 code cells")
+
+        # Cell 2 installs pure generic deep-learning/scientific operators and runs sandbox GPU + operator smoke
+        cell2 = _cell_source(nb, 2)
+        for pkg in (
+            "numpy>=1.26",
+            "pandas",
+            "scipy",
+            "scikit-learn>=1.6,<1.10",
+            "safetensors",
+            "onnx",
+            "onnxruntime",
+            "lightgbm",
+            "xgboost",
+            "catboost",
+            "torch",
+            "torchdiffeq",
+        ):
+            self.assertIn(f'"{pkg}"', cell2, f"Missing generic operator package {pkg!r} in L4 Cell 2")
+
+        for smoke_marker in (
+            "torch.cuda.is_available()",
+            "/dev/nvidia*",
+            "ecogym-agent",
+            "setpriv",
+            "/usr/lib64-nvidia",
+            "onnxruntime",
+            "safetensors",
+            "torchdiffeq",
+            "lightgbm",
+            "xgboost",
+            "catboost",
+        ):
+            self.assertIn(smoke_marker, cell2, f"Missing autonomous GPU/operator smoke check marker {smoke_marker!r}")
+
+        # Cell 3 bounds concurrency env vars to avoid multi-Colab 429 storms
+        cell3 = _cell_source(nb, 3)
+        self.assertIn('"ECOGYM_MAX_CONCURRENT_EPISODES": "6"', cell3)
+        self.assertIn('"ECOGYM_UPSTREAM_MAX_INFLIGHT": "10"', cell3)
+
+        # Cell 4 config: autonomous Mode B (tools=True, pretrained=False, training=True), concurrency=4
+        cell4 = _cell_source(nb, 4)
+        base_cfg, domain_cfgs = _extract_cell4_configs(cell4)
+        self.assertTrue(base_cfg["model_tools_enabled"])
+        self.assertFalse(base_cfg["model_pretrained_enabled"])
+        self.assertTrue(base_cfg["model_training_enabled"])
+        for suite_id, cfg in domain_cfgs.items():
+            self.assertTrue(cfg["model_tools_enabled"], suite_id)
+            self.assertFalse(cfg["model_pretrained_enabled"], suite_id)
+            self.assertTrue(cfg["model_training_enabled"], suite_id)
+            self.assertEqual(cfg["concurrency"], 4, suite_id)
+
+    def test_mode_a_cpu_notebooks_lower_concurrency_to_4_for_rpm_budget(self) -> None:
+        for nb_path in V15_CPU_NOTEBOOKS:
+            with self.subTest(notebook=nb_path.name):
+                nb = _load_notebook(nb_path)
+                cell3 = _cell_source(nb, 3)
+                self.assertIn('"ECOGYM_MAX_CONCURRENT_EPISODES": "6"', cell3)
+                self.assertIn('"ECOGYM_UPSTREAM_MAX_INFLIGHT": "10"', cell3)
+
+                cell4 = _cell_source(nb, 4)
+                self.assertIn("429", cell4)
+                base_cfg, domain_cfgs = _extract_cell4_configs(cell4)
+                self.assertFalse(base_cfg["model_tools_enabled"])
+                self.assertFalse(base_cfg["model_pretrained_enabled"])
+                self.assertFalse(base_cfg["model_training_enabled"])
+                for suite_id, cfg in domain_cfgs.items():
+                    self.assertEqual(cfg["concurrency"], 4, f"{nb_path.name} {suite_id}")
+
+
+if __name__ == "__main__":
+    unittest.main()

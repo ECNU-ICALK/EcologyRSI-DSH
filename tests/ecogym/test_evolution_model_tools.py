@@ -98,7 +98,7 @@ class ConfigAndPreflightTests(unittest.TestCase):
     def test_evolve_config_model_tools_defaults_and_parsing(self) -> None:
         cfg = EvolveConfig(suite="demo")
         self.assertFalse(cfg.model_tools_enabled)
-        self.assertTrue(cfg.model_pretrained_enabled)
+        self.assertEqual(cfg.model_pretrained_enabled, ModelToolsConfig().model_pretrained_enabled)
         self.assertTrue(cfg.model_training_enabled)
         self.assertEqual(cfg.enabled_models, ())
         self.assertEqual(cfg.model_device, "auto")
@@ -108,6 +108,7 @@ class ConfigAndPreflightTests(unittest.TestCase):
         cfg_b = EvolveConfig(
             suite="demo",
             model_tools_enabled=True,
+            model_pretrained_enabled=True,
             enabled_models="chronos3_cov, tabicl_v2; chronos3_cov",  # type: ignore[arg-type]
             model_device="CPU",
             model_train_seconds=120.0,
@@ -172,7 +173,12 @@ class ConfigAndPreflightTests(unittest.TestCase):
 
         # Unsupported chronos_lora is rejected at config construction / validation
         with self.assertRaisesRegex(ValueError, "unsupported"):
-            EvolveConfig(suite="demo", model_tools_enabled=True, enabled_models=("chronos_lora",))
+            EvolveConfig(
+                suite="demo",
+                model_tools_enabled=True,
+                model_pretrained_enabled=True,
+                enabled_models=("chronos_lora",),
+            )
 
     def test_measurement_mode_a_vs_mode_b(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -449,7 +455,7 @@ class VerifyModeBIsolationAndLeakageTests(unittest.TestCase):
         cfg_a = EvolveConfig(suite="demo", model="deepseek-v4-flash", minutes=8, tokens=3000)
         cfg_b = EvolveConfig(
             suite="demo", model="deepseek-v4-flash", minutes=8, tokens=3000,
-            model_tools_enabled=True, enabled_models=("chronos3_cov",),
+            model_tools_enabled=True, model_pretrained_enabled=True, enabled_models=("chronos3_cov",),
         )
         cond_a = verify.holdout_conditions(cfg_a)
         cond_b = verify.holdout_conditions(cfg_b)
@@ -666,7 +672,11 @@ class EvolverModeBTests(unittest.TestCase):
             self.assertNotIn("train_standalone_model", names_a)
 
             ctx = ModelToolsContext.from_config(
-                ModelToolsConfig(model_tools_enabled=True, enabled_models=("chronos3_cov", "builtin_ridge_mlp")),
+                ModelToolsConfig(
+                    model_tools_enabled=True,
+                    model_pretrained_enabled=True,
+                    enabled_models=("chronos3_cov", "builtin_ridge_mlp"),
+                ),
                 run_id="evo:b",
                 generation=1,
                 artifacts=ArtifactStore(root / "arts"),
@@ -716,7 +726,11 @@ class EvolverModeBTests(unittest.TestCase):
                 feature_schema={"columns": ["x1", "x2"]},
             )
             ctx = ModelToolsContext.from_config(
-                ModelToolsConfig(model_tools_enabled=True, enabled_models=("chronos3_cov", "builtin_ridge_mlp")),
+                ModelToolsConfig(
+                    model_tools_enabled=True,
+                    model_pretrained_enabled=True,
+                    enabled_models=("chronos3_cov", "builtin_ridge_mlp"),
+                ),
                 run_id="evo:b", generation=1, artifacts=art_store,
             )
             tools_b = self._make_tools(root / "b", bench=bench, model_context=ctx)
@@ -877,7 +891,11 @@ class EvolverModeBTests(unittest.TestCase):
             self.assertNotIn("ecogym_models", text_a)
 
             ctx = ModelToolsContext.from_config(
-                ModelToolsConfig(model_tools_enabled=True, enabled_models=("chronos3_cov", "builtin_ridge_mlp")),
+                ModelToolsConfig(
+                    model_tools_enabled=True,
+                    model_pretrained_enabled=True,
+                    enabled_models=("chronos3_cov", "builtin_ridge_mlp"),
+                ),
                 run_id="evo:b", generation=1, artifacts=ArtifactStore(root / "arts"),
             )
             text_b = brief(
