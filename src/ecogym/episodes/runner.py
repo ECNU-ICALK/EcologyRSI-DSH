@@ -162,11 +162,13 @@ def _episode_prompt(start: dict[str, Any] | None, *, model_context: Any | None =
         )
     if model_context is not None and getattr(model_context, "enabled", False):
         cfg = getattr(model_context, "config", None)
+        pretrained_on = bool(getattr(cfg, "model_pretrained_enabled", False))
+        training_on = bool(getattr(cfg, "model_training_enabled", True))
         dev = str(getattr(cfg, "model_device", "auto") or "auto")
         hw_desc = f"设备 {dev}"
         ready_preview: list[str] = []
         try:
-            from .models.catalog import ALL_MODEL_TOOLS, probe_capabilities
+            from .models.catalog import ALL_MODEL_TOOLS, MODEL_CATALOG, probe_capabilities
 
             caps = probe_capabilities(dev)
             hw = caps.get("hardware") or {}
@@ -175,6 +177,8 @@ def _episode_prompt(start: dict[str, Any] | None, *, model_context: Any | None =
             models_meta = caps.get("models") or {}
             runtime_ready = bool(caps.get("model_runtime_ready", False))
             for mid in getattr(model_context, "allowed_models", ()) or ():
+                if not pretrained_on and mid in MODEL_CATALOG:
+                    continue
                 spec = ALL_MODEL_TOOLS.get(mid)
                 if spec is None or not spec.supported:
                     continue
@@ -185,16 +189,28 @@ def _episode_prompt(start: dict[str, Any] | None, *, model_context: Any | None =
         except Exception:
             ready_preview = list(getattr(model_context, "allowed_models", ()) or ())[:8]
         preview_str = "、".join(ready_preview[:8]) + (" 等" if len(ready_preview) > 8 else "")
-        text += (
-            f" 【已启用 Mode B 模型工具 `ecogym_models`（宿主硬件：{hw_desc}）】"
-            f"宿主 ML/GPU Worker 已就绪（可用：{preview_str or '见 ecogym_models.list_available()'}），"
-            "可直接 `import ecogym_models` 调用预训练时序基座/表格 ICL/GBDT/深度模型（详见 TASK.md 底部）；"
-            "建议尽早试跑强基座并与特征工程、残差校准或在线适应结合验证，不要只局限于纯 sklearn/numpy。"
-            "【重要·TSFM 批量预热契约】`forecast_tsfm(..., use_raw_history=True)` 第 1 步会在 GPU 上一次性预热整个阶段"
-            "（耗时约 10–200 秒，宿主自动延长看门狗且不计入 `forecast_seconds`），第 2..N 步命中缓存 `<1ms`；"
-            "严禁编写包含第 1 步在内的平均/单步耗时熔断开关（如 `avg_seconds > 2.5`），"
-            "回退仅使用 `try/except Exception` 或仅统计第 2 步及以后（`calls >= 2`）。"
-        )
+        if pretrained_on:
+            text += (
+                f" 【已启用 Mode B 模型工具 `ecogym_models`（宿主硬件：{hw_desc}）】"
+                f"宿主 ML/GPU Worker 已就绪（可用：{preview_str or '见 ecogym_models.list_available()'}），"
+                "可直接 `import ecogym_models` 调用预训练时序基座/表格 ICL/GBDT/深度模型（详见 TASK.md 底部）；"
+                "建议尽早试跑强基座并与特征工程、残差校准或在线适应结合验证，不要只局限于纯 sklearn/numpy。"
+                "【重要·TSFM 批量预热契约】`forecast_tsfm(..., use_raw_history=True)` "
+                "第 1 步会在 GPU 上一次性预热整个阶段"
+                "（耗时约 10–200 秒，宿主自动延长看门狗且不计入 `forecast_seconds`），第 2..N 步命中缓存 `<1ms`；"
+                "严禁编写包含第 1 步在内的平均/单步耗时熔断开关（如 `avg_seconds > 2.5`），"
+                "回退仅使用 `try/except Exception` 或仅统计第 2 步及以后（`calls >= 2`）。"
+            )
+        elif training_on:
+            trainer_clause = f"可用内置训练器：{preview_str}；" if preview_str else ""
+            text += (
+                f" 【已启用 Mode B 自主建模与自训工具 `ecogym_models`（宿主硬件：{hw_desc}；零预下载基座权重）】"
+                f"宿主无网隔离 `model-python` 算子底座（PyTorch/torchdiffeq/GBDT/ONNX/SafeTensors）已就绪"
+                f"（{trainer_clause}详见 TASK.md 底部），**未预下载任何外部预训练模型**；"
+                "可直接 `import ecogym_models` 复用自训模型制品（`predict_artifact` / `load_artifact_tensors`），"
+                "或在 `Predictor.fit(history, future=...)` 中用 `fit_custom_model` / `predict_custom_model`"
+                "（或带 `future` 的 `fit_sequence` / `fit_tabular`）从零因果现训自研架构并与轻量模型融合验证。"
+            )
     return text
 
 
@@ -349,7 +365,7 @@ class EpisodeConfig:
     expert_until: int | None = None  # expert guidance recorded up to this ledger sequence number (None: all)
     local_selection: str = DEFAULT_LOCAL_SELECTION
     model_tools_enabled: bool = False
-    model_pretrained_enabled: bool = True
+    model_pretrained_enabled: bool = False
     model_training_enabled: bool = True
     enabled_models: tuple[str, ...] = ()
     model_device: str = "auto"

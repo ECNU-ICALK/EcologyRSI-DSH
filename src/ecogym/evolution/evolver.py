@@ -48,6 +48,7 @@ import contextlib
 import copy
 import difflib
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -1845,6 +1846,170 @@ def _aggregate_diagnostic_summaries(by_task: Mapping[str, Mapping[str, Any]]) ->
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _FallbackProbeGateVerdict:
+    passed: bool
+    reason: str
+    mode: str
+    candidate_pass_rate: float | None = None
+    incumbent_pass_rate: float | None = None
+    required_pass_rate: float | None = None
+    probe_errors: dict[str, list[str]] = field(default_factory=dict)
+    probe_failures: dict[str, list[str]] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "reason": self.reason,
+            "mode": self.mode,
+            "candidate_pass_rate": self.candidate_pass_rate,
+            "incumbent_pass_rate": self.incumbent_pass_rate,
+            "required_pass_rate": self.required_pass_rate,
+            "probe_errors": {k: list(v) for k, v in self.probe_errors.items()},
+            "probe_failures": {k: list(v) for k, v in self.probe_failures.items()},
+        }
+
+
+def _evaluate_probe_gate_compat(
+    task_probes: Mapping[str, Mapping[str, Any] | None],
+    gates: SuiteGates | None,
+    *,
+    incumbent_probes: Mapping[str, Mapping[str, Any] | float | None] | None = None,
+    incumbent_pass_rate: float | None = None,
+) -> Any:
+    """Evaluate counterfactual probe gate using ``evaluation.suite.evaluate_probe_gate`` when available,
+    falling back to an identical compatible implementation for standalone pre-merge execution."""
+
+    if gates is None or not bool(getattr(gates, "require_probes", False)):
+        return _FallbackProbeGateVerdict(passed=True, reason="not_required", mode="disabled")
+    try:
+        from ..evaluation import suite as suite_eval_mod
+
+        shared_fn = getattr(suite_eval_mod, "evaluate_probe_gate", None)
+        if callable(shared_fn):
+            return shared_fn(
+                task_probes,
+                gates,
+                incumbent_probes=incumbent_probes,
+                incumbent_pass_rate=incumbent_pass_rate,
+            )
+    except Exception:
+        pass
+
+    probe_errors: dict[str, list[str]] = {}
+    probe_failures: dict[str, list[str]] = {}
+    rates: list[float] = []
+    for tid, psum in sorted(task_probes.items()):
+        if not isinstance(psum, Mapping):
+            probe_errors[tid] = ["probe_missing"]
+            continue
+        pstatus = str(psum.get("probe_status") or "").strip().lower()
+        if pstatus in ("error", "missing"):
+            probe_errors[tid] = list(psum.get("failed_probes") or [f"probe_{pstatus}"])
+            continue
+        pp = psum.get("probe_passed")
+        if pstatus == "skipped_inactive" or pp is None:
+            continue
+        pr = psum.get("probe_pass_rate")
+        if isinstance(pr, (int, float)) and not isinstance(pr, bool) and math.isfinite(float(pr)):
+            rates.append(float(pr))
+        elif pp is True:
+            rates.append(1.0)
+        elif pp is False:
+            rates.append(0.0)
+        if pp is False:
+            probe_failures[tid] = list(psum.get("failed_probes") or ["probe_failed"])
+
+    min_rate_raw = getattr(gates, "min_probe_pass_rate", None)
+    min_rate = (
+        float(min_rate_raw)
+        if isinstance(min_rate_raw, (int, float)) and not isinstance(min_rate_raw, bool)
+        else None
+    )
+    tol = float(getattr(gates, "probe_regression_tol", 0.02))
+    mode = "strict" if min_rate is None else "calibrated"
+
+    inc_rate: float | None = None
+    if isinstance(incumbent_pass_rate, (int, float)) and not isinstance(incumbent_pass_rate, bool):
+        if math.isfinite(float(incumbent_pass_rate)):
+            inc_rate = float(incumbent_pass_rate)
+    elif incumbent_probes:
+        inc_rates: list[float] = []
+        for pitem in incumbent_probes.values():
+            if isinstance(pitem, (int, float)) and not isinstance(pitem, bool) and math.isfinite(float(pitem)):
+                inc_rates.append(float(pitem))
+            elif isinstance(pitem, Mapping):
+                ipstatus = str(pitem.get("probe_status") or "").strip().lower()
+                if ipstatus in ("error", "missing", "skipped_inactive") or pitem.get("probe_passed") is None:
+                    continue
+                ipr = pitem.get("probe_pass_rate")
+                if isinstance(ipr, (int, float)) and not isinstance(ipr, bool) and math.isfinite(float(ipr)):
+                    inc_rates.append(float(ipr))
+        if inc_rates:
+            inc_rate = float(sum(inc_rates) / len(inc_rates))
+
+    cand_rate = float(sum(rates) / len(rates)) if rates else None
+    if probe_errors:
+        return _FallbackProbeGateVerdict(
+            passed=False,
+            reason="probe_gate_failed:" + ",".join(sorted(probe_errors)),
+            mode=mode,
+            candidate_pass_rate=round(cand_rate, 4) if cand_rate is not None else None,
+            incumbent_pass_rate=round(inc_rate, 4) if inc_rate is not None else None,
+            required_pass_rate=round(min_rate, 4) if min_rate is not None else 1.0,
+            probe_errors=probe_errors,
+            probe_failures=probe_failures,
+        )
+    if cand_rate is None:
+        return _FallbackProbeGateVerdict(
+            passed=True,
+            reason="skipped_all",
+            mode=mode,
+            candidate_pass_rate=None,
+            incumbent_pass_rate=round(inc_rate, 4) if inc_rate is not None else None,
+            required_pass_rate=round(min_rate, 4) if min_rate is not None else 1.0,
+        )
+    if min_rate is None:
+        passed = len(probe_failures) == 0
+        reason = "ok" if passed else ("probe_gate_failed:" + ",".join(sorted(probe_failures)))
+        return _FallbackProbeGateVerdict(
+            passed=passed,
+            reason=reason,
+            mode="strict",
+            candidate_pass_rate=round(cand_rate, 4),
+            incumbent_pass_rate=round(inc_rate, 4) if inc_rate is not None else None,
+            required_pass_rate=1.0,
+            probe_failures=probe_failures,
+        )
+    if inc_rate is not None and inc_rate >= min_rate:
+        required = float(min_rate)
+    else:
+        required = min(float(min_rate), max(0.50, (inc_rate - tol) if inc_rate is not None else 0.0))
+    passed = (cand_rate + 1e-9) >= required
+    bad_tasks = sorted(probe_failures) if probe_failures else sorted(task_probes)
+    reason = "ok" if passed else ("probe_gate_failed:" + ",".join(bad_tasks))
+    return _FallbackProbeGateVerdict(
+        passed=passed,
+        reason=reason,
+        mode="calibrated",
+        candidate_pass_rate=round(cand_rate, 4),
+        incumbent_pass_rate=round(inc_rate, 4) if inc_rate is not None else None,
+        required_pass_rate=round(required, 4),
+        probe_failures=probe_failures,
+    )
+
+
+def _normalize_device_used(raw: Any) -> str:
+    txt = str(raw or "").strip().lower()
+    if txt.startswith("cuda") or txt == "gpu":
+        return "cuda"
+    if txt.startswith("mps"):
+        return "mps"
+    if txt == "cpu":
+        return "cpu"
+    return ""
+
+
 class EvolverTools:
     def __init__(self, *, root: Path, incumbent: Harness, names: Sequence[str], tag: str, smoke: Bench,
                  runtime: Runtime, limits: Limits, forbidden: Sequence[str], deadline: float,
@@ -1927,6 +2092,7 @@ class EvolverTools:
         self._counter = 0
         self._incumbent_smoke: dict[str, dict[str, Any]] | None = None  # the incumbent template's checks, once
         self._incumbent_pre_smoke: dict[str, dict[str, Any]] | None = None  # incumbent on calibration_pre (lazy)
+        self._incumbent_probes: dict[str, dict[str, Any]] | None = None  # incumbent counterfactual probes (lazy)
         self._archive_smokes: dict[str, dict[str, dict[str, Any]]] = {}
         self._incumbent_lock = threading.Lock()  # held while it is judged
         self._screen_lock = threading.Lock()  # one screen_templates call at a time: each already judges several tasks
@@ -2065,108 +2231,138 @@ class EvolverTools:
                                       "source": {"type": "string"}, "digest": {"type": "string"},
                                       "variant": {"type": "string"}}}, self.probe_method))
         if self._model_tools_enabled():
-            tools.extend([
+            cfg = getattr(self.model_context, "config", None)
+            pretrained_on = bool(getattr(cfg, "model_pretrained_enabled", False))
+            training_on = bool(getattr(cfg, "model_training_enabled", True))
+            list_desc = (
+                "列出本轮 Mode B 已启用的开源预训练预测模型（TSFM/TabFM）、因果/独立训练器、"
+                "制品库中已有独立模型制品，以及本代剩余的独立模型训练次数预算。"
+                if pretrained_on
+                else (
+                    "列出本轮 Mode B 自主建模算子环境（硬件/CUDA 状态）、可用内置因果训练器、"
+                    "制品库中已有自训模型制品，以及本代剩余的独立模型训练次数预算（零预下载基座权重）。"
+                )
+            )
+            tools.append(
                 Tool(
                     "list_model_tools",
-                    "列出本轮 Mode B 已启用的开源预训练预测模型（TSFM/TabFM）、因果/独立训练器、"
-                    "制品库中已有独立模型制品，以及本代剩余的独立模型训练次数预算。",
+                    list_desc,
                     {"type": "object", "properties": {}},
                     self.list_model_tools,
-                ),
-                Tool(
-                    "probe_pretrained_model",
-                    "在训练任务的本地双折（calibration_pre + calibration_uq）上快速探测一个已启用的开源预训练模型"
-                    "（同时预热全行因果缓存），返回单模型平均增益、各任务摘要、与在任模板的误差相关性 err_corr，"
-                    "以及严格在 calibration_pre 拟合权重并在 calibration_uq 评估的因果凸融合增益 blend_wf_gain。",
-                    {
-                        "type": "object",
-                        "required": ["model_id"],
-                        "properties": {
-                            "model_id": {"type": "string", "description": "已启用的开源预训练模型 ID"},
-                            "params": {"type": "object", "description": "可选模型推理参数字典"},
-                            "scope": {
-                                "type": "string",
-                                "enum": ["fast", "full"],
-                                "description": "fast=每组1代表任务快筛（默认）；full=全部训练任务",
+                )
+            )
+            if pretrained_on:
+                tools.append(
+                    Tool(
+                        "probe_pretrained_model",
+                        "在训练任务的本地双折（calibration_pre + calibration_uq）上快速探测一个已启用的开源预训练模型"
+                        "（同时预热全行因果缓存，含已知未来协变量的时序任务默认开启 use_known_future=True），"
+                        "返回单模型平均增益、各任务摘要、与在任模板的误差相关性 err_corr，"
+                        "以及严格在 calibration_pre 拟合权重并在 calibration_uq 评估的因果凸融合增益 blend_wf_gain。",
+                        {
+                            "type": "object",
+                            "required": ["model_id"],
+                            "properties": {
+                                "model_id": {"type": "string", "description": "已启用的开源预训练模型 ID"},
+                                "params": {"type": "object", "description": "可选模型推理参数字典"},
+                                "scope": {
+                                    "type": "string",
+                                    "enum": ["fast", "full"],
+                                    "description": "fast=每组1代表任务快筛（默认）；full=全部训练任务",
+                                },
                             },
                         },
-                    },
-                    self.probe_pretrained_model,
-                ),
-                Tool(
-                    "train_standalone_model",
-                    "严格仅使用各训练任务的 calibration_fit_prefix（绝不接触 calibration_pre/uq/封存/留出任务）"
-                    "独立训练一个模型制品（内置训练器或工作区内自定义无网 .py 脚本），以无 pickle 安全格式写入制品库"
-                    "（自定义 .py 脚本源码自动以只读 trainer_source.py 归档并于下代落盘至 evidence/trainers/），"
-                    "成功时发射 evolver_model_trained 并在 calibration_pre/calibration_uq 上严格样本外评测，"
-                    "失败/超时时发射 evolver_model_train_failed 避坑记录并自动回滚训练配额。"
-                    "受 model_training_enabled、model_max_trains_per_gen 与 model_train_seconds 护栏管控。\n"
-                    "【自定义 .py 训练脚本契约】：宿主通过隔离环境 `model-python -I -B trainer.py "
-                    "--data-dir <dir> --output-dir <dir> --config <path>` 启动（同时设置环境变量 "
-                    "`ECOGYM_TRAIN_DATA_DIR`/`ECOGYM_TRAIN_OUTPUT_DIR`/`ECOGYM_TRAIN_CONFIG`）；"
-                    "**无网络且禁止 `import ecogym`**"
-                    "（仅可用标准库、numpy/scipy/torch/lightgbm/xgboost/catboost/safetensors 等）。"
-                    "`<data-dir>/manifest.json` 格式为 "
-                    "`{\"schema\":\"ecogym.prefix-data/1\",\"tasks\":[{\"task_id\",\"stage\","
-                    "\"step\",\"columns\",\"spec\",\"rows\",\"npz\"}]}`；每个 `task_XXX.npz` 含 "
-                    "`time`（1D int64）与 `values`（2D float64，列顺序与 `columns` 一致）。"
-                    "`<config>` 为 JSON 对象含 `name`/`kind`/`feature_schema`/`config`/`train_tasks`/"
-                    "`max_stage`（以及可选的 `parent_artifact_digest`/`optimization_note`）。"
-                    "脚本须向 `<output-dir>` 写入至少一个无 pickle 权重文件"
-                    "（`.safetensors`/`.npz`/`.cbm`/`.ubj`/`.lgb`，禁止 `.pkl`/`.pt`/`.pth`/`.joblib`），"
-                    "可选写入多个安全权重文件与 `metrics.json`（推荐含 `train_loss`/`val_loss`/`best_epoch`/"
-                    "`early_stopped`/`per_target_rmse` 等诊断字段以便跨代优化）。",
-                    {
-                        "type": "object",
-                        "required": ["name", "kind", "trainer_or_script"],
-                        "properties": {
-                            "name": {"type": "string", "description": "领域无关的制品名称（禁止含任务/领域词）"},
-                            "kind": {
-                                "type": "string",
-                                "description": (
-                                    "制品类型（如 tabular_regressor / sequence_forecaster / residual_forecaster）"
-                                ),
-                            },
-                            "trainer_or_script": {
-                                "type": "string",
-                                "description": (
-                                    "内置训练器 ID（如 lightgbm / catboost / tabm / realmlp / patchtst_revin / "
-                                    "dlinear_revin / builtin_ridge_mlp）或工作区相对 .py 脚本路径"
-                                    "（接收 --data-dir / --output-dir / --config，禁止 import ecogym）"
-                                ),
-                            },
-                            "feature_schema": {
-                                "type": "object",
-                                "description": (
-                                    "可选特征契约（内置训练器支持 channel_independent=False 走共享列交集、"
-                                    "exog_columns 指定外生列子集、univariate_only=True 仅单变量滞后）"
-                                ),
-                            },
-                            "config": {"type": "object", "description": "可选训练超参数字典"},
-                            "eval_scope": {
-                                "type": "string",
-                                "enum": ["fast", "full"],
-                                "description": "fast=每组1代表任务样本外评测（默认）；full=全训练任务",
-                            },
-                            "parent_artifact_digest": {
-                                "type": "string",
-                                "description": (
-                                    "可选：基于历史制品（如 evidence/trainers/ 中旧训练脚本或旧超参）迭代优化时，"
-                                    "传入父制品的完整或前缀 digest 以记录跨代训练谱系"
-                                ),
-                            },
-                            "optimization_note": {
-                                "type": "string",
-                                "description": (
-                                    "可选：简述本次训练或迭代优化的核心假设/改动"
-                                    "（特征/损失/正则/结构/超参），记录于清单与 evidence/model_artifacts.md"
-                                ),
+                        self.probe_pretrained_model,
+                    )
+                )
+            if training_on:
+                tools.append(
+                    Tool(
+                        "train_standalone_model",
+                        "严格仅使用各训练任务的 calibration_fit_prefix（绝不接触 calibration_pre/uq/封存/留出任务）"
+                        "独立训练一个模型制品（内置训练器或工作区内自定义无网 .py 脚本），"
+                        "以无 pickle 安全格式写入制品库"
+                        "（自定义 .py 脚本源码自动以只读 trainer_source.py 归档并于下代落盘至 evidence/trainers/），"
+                        "成功时自动在 calibration_pre/calibration_uq 上做严格样本外评测与反事实探针评估，"
+                        "发射 evolver_model_trained 并将量化指标（含 device_used/inference_track/wf/err_corr/"
+                        "blend_wf/probe_pass_rate）持久化至 evidence/model_artifacts.md；"
+                        "失败/超时时发射 evolver_model_train_failed 避坑记录并自动回滚训练配额。"
+                        "受 model_training_enabled、model_max_trains_per_gen 与 model_train_seconds 护栏管控。\n"
+                        "【自定义 .py 训练脚本契约（ecogym.prefix-data/2）】：宿主通过隔离环境 `model-python -I -B "
+                        "trainer.py --data-dir <dir> --output-dir <dir> --config <path>` 启动（同时设置环境变量 "
+                        "`ECOGYM_TRAIN_DATA_DIR`/`ECOGYM_TRAIN_OUTPUT_DIR`/`ECOGYM_TRAIN_CONFIG`）；"
+                        "**无网络且禁止 `import ecogym`**"
+                        "（仅可用标准库、numpy/scipy/torch/torchdiffeq/"
+                        "lightgbm/xgboost/catboost/safetensors/onnx 等）。"
+                        "`<data-dir>/manifest.json` 格式为 "
+                        "`{\"schema\":\"ecogym.prefix-data/2\",\"tasks\":[{\"task_id\",\"stage\","
+                        "\"step\",\"columns\",\"future_columns\",\"has_future\",\"spec\",\"rows\",\"npz\"}]}`；"
+                        "每个 `task_XXX.npz` 含 `time`（1D int64）、`values`（2D float64，与 `columns` 对齐），"
+                        "以及在 `has_future=true` 时含 `fit_future`（3D float64 `(rows, max_h, len(future_columns))`，"
+                        "越界步严格掩蔽为 NaN）。\n"
+                        "【双轨无 pickle 导出契约】：向 `<output-dir>` 写入：\n"
+                        "- **轨 1（`.onnx`）**：导出标准计算图 `.onnx` 权重文件"
+                        "（可选 `config.output_kind='forecasts'`），"
+                        "由宿主 `onnxruntime` 缓存推理并自动完成 OOF+探针评测；\n"
+                        "- **轨 2（`model_def.py` + `.safetensors`/`.npz`）**：复杂物理/ODE/状态空间架构可附带纯前向 "
+                        "`model_def.py`（定义 `predict(weights_path, arrays, manifest, spec)`）"
+                        "与 `.safetensors`/`.npz` "
+                        "权重，宿主在无网降权沙箱内执行前向并自动完成 OOF+探针评测；\n"
+                        "- 禁止 `.pkl`/`.pt`/`.pth`/`.joblib`；强烈建议在 `<output-dir>/metrics.json` 中记录 "
+                        "`device_used`（`cuda`/`cpu`）、`train_loss`/`val_loss`/`best_epoch`/`early_stopped`。",
+                        {
+                            "type": "object",
+                            "required": ["name", "kind", "trainer_or_script"],
+                            "properties": {
+                                "name": {"type": "string", "description": "领域无关的制品名称（禁止含任务/领域词）"},
+                                "kind": {
+                                    "type": "string",
+                                    "description": (
+                                        "开放制品类型标识（如 custom_tide / custom_ode / custom_neural / "
+                                        "tabular_regressor / sequence_forecaster / residual_forecaster）"
+                                    ),
+                                },
+                                "trainer_or_script": {
+                                    "type": "string",
+                                    "description": (
+                                        "工作区相对 .py 自定义训练脚本路径（接收 --data-dir / --output-dir / --config，"
+                                        "禁止 import ecogym）或内置训练器 ID（如 lightgbm / catboost / tabm / "
+                                        "realmlp / patchtst_revin / dlinear_revin / builtin_ridge_mlp）"
+                                    ),
+                                },
+                                "feature_schema": {
+                                    "type": "object",
+                                    "description": (
+                                        "可选特征与推理契约（自定义制品可声明 context_length / "
+                                        "input_mode='sequence'|'tabular'；"
+                                        "内置训练器支持 channel_independent=False 走共享列交集、exog_columns 等）"
+                                    ),
+                                },
+                                "config": {"type": "object", "description": "可选训练超参数字典"},
+                                "eval_scope": {
+                                    "type": "string",
+                                    "enum": ["fast", "full"],
+                                    "description": "fast=每组1代表任务样本外评测（默认）；full=全训练任务",
+                                },
+                                "parent_artifact_digest": {
+                                    "type": "string",
+                                    "description": (
+                                        "可选：基于历史制品（如 evidence/trainers/ 中旧训练脚本或旧超参）迭代优化时，"
+                                        "传入父制品的完整或前缀 digest 以记录跨代训练谱系"
+                                    ),
+                                },
+                                "optimization_note": {
+                                    "type": "string",
+                                    "description": (
+                                        "可选：简述本次训练或迭代优化的核心假设/改动"
+                                        "（特征/损失/正则/结构/超参），记录于清单与 evidence/model_artifacts.md"
+                                    ),
+                                },
                             },
                         },
-                    },
-                    self.train_standalone_model,
-                ),
-            ])
+                        self.train_standalone_model,
+                    )
+                )
         return tools
 
     def _current_deadline(self) -> float:
@@ -3321,22 +3517,76 @@ class EvolverTools:
                     }
                     for task, item in reports.items()
                 }
+                all_benches = self._all_benches()
                 probe_agg = _aggregate_probe_summaries(
                     {tid: rep["probes"] for tid, rep in reports.items() if rep.get("probes")}
                 )
                 if probe_agg is not None:
                     smoke["probes"] = probe_agg
-                    if probe_agg.get("passed") is False:
+                require_probes = bool(getattr(getattr(self, "suite_gates", None), "require_probes", False))
+                probe_benches = [b for b in all_benches if getattr(b.task, "probes", None)]
+                if require_probes and probe_benches:
+                    cand_task_probes = {
+                        b.task.id: reports.get(b.task.id, {}).get("probes")
+                        for b in probe_benches
+                    }
+                    ref_probes = {
+                        tid: reference[tid]["probes"]
+                        for tid in cand_task_probes
+                        if isinstance(reference.get(tid), Mapping) and reference[tid].get("probes") is not None
+                    }
+                    if not ref_probes:
+                        ref_probes = self._incumbent_probe_summaries()
+                    probe_verdict = _evaluate_probe_gate_compat(
+                        cand_task_probes,
+                        self.suite_gates,
+                        incumbent_probes=ref_probes or None,
+                    )
+                    smoke["probe_gate"] = (
+                        probe_verdict.to_dict()
+                        if hasattr(probe_verdict, "to_dict")
+                        else dict(probe_verdict)
+                    )
+                    if not probe_verdict.passed:
+                        bad_map = probe_verdict.probe_errors or probe_verdict.probe_failures
+                        bad_tasks = ", ".join(
+                            f"{tid}({','.join(names) or 'failed'})"
+                            for tid, names in sorted(bad_map.items())
+                        )
+                        cand_r = probe_verdict.candidate_pass_rate
+                        req_r = probe_verdict.required_pass_rate
+                        inc_r = probe_verdict.incumbent_pass_rate
+                        rate_bits = []
+                        if isinstance(cand_r, (int, float)):
+                            rate_bits.append(f"候选通过率 {cand_r:.1%}")
+                        if isinstance(req_r, (int, float)):
+                            rate_bits.append(f"门控要求 ≥ {req_r:.1%}")
+                        if isinstance(inc_r, (int, float)):
+                            rate_bits.append(f"在任通过率 {inc_r:.1%}")
+                        rate_desc = f"（{'，'.join(rate_bits)}；模式 `{probe_verdict.mode}`）" if rate_bits else ""
+                        problems.append(
+                            f"反事实物理单调性探针门控未通过{rate_desc}：{bad_tasks or probe_verdict.reason}；"
+                            "已提前拦截以避免在终审白耗数十回合预算，请先修复已知未来控制变量响应方向后再提交。"
+                        )
+                    elif probe_agg is not None and probe_agg.get("passed") is False:
                         bad_tasks = ", ".join(
                             f"{tid}({','.join(names) or 'failed'})"
                             for tid, names in sorted((probe_agg.get("failed_tasks") or {}).items())
                         )
-                        gate_note = (
-                            "（本套件启用了 require_probes=true，反事实探针未通过将在外循环采纳门控被拒收）"
-                            if bool(getattr(getattr(self, "suite_gates", None), "require_probes", False))
-                            else ""
+                        cand_r = probe_verdict.candidate_pass_rate
+                        req_r = probe_verdict.required_pass_rate
+                        warnings.append(
+                            f"反事实探针存在局部未通过项（{bad_tasks}），但已满足校准探针门控"
+                            f"（通过率 {cand_r:.1%} ≥ {req_r:.1%}）"
+                            if isinstance(cand_r, (int, float)) and isinstance(req_r, (int, float))
+                            else f"反事实探针存在局部未通过项（{bad_tasks}），但已满足探针门控。"
                         )
-                        warnings.append(f"反事实物理单调性探针未通过：{bad_tasks}{gate_note}")
+                elif probe_agg is not None and probe_agg.get("passed") is False:
+                    bad_tasks = ", ".join(
+                        f"{tid}({','.join(names) or 'failed'})"
+                        for tid, names in sorted((probe_agg.get("failed_tasks") or {}).items())
+                    )
+                    warnings.append(f"反事实物理单调性探针未通过：{bad_tasks}")
                 diag_agg = _aggregate_diagnostic_summaries(
                     {tid: rep["diagnostics"] for tid, rep in reports.items() if rep.get("diagnostics")}
                 )
@@ -3354,7 +3604,6 @@ class EvolverTools:
                             else ""
                         )
                         warnings.append(f"诊断检查发现裁剪前物理/约束违例率最高 {float(max_vr):.2%}{cap_note}")
-                all_benches = self._all_benches()
                 cand_evals = self._get_cached_evals(LOCAL_STAGE, cand_tpl_digest, all_benches)
                 inc_evals = self._get_cached_evals(LOCAL_STAGE, self._incumbent_template_digest(), all_benches)
                 inc_err_corr = multi_task_error_correlation(cand_evals, inc_evals)
@@ -3906,6 +4155,31 @@ class EvolverTools:
                     self.incumbent.root / "template", self.root / "checks" / "incumbent"
                 )
             return self._incumbent_smoke
+
+    def _incumbent_probe_summaries(self) -> dict[str, dict[str, Any]]:
+        """Lazily compute and cache the incumbent template's local counterfactual probe summaries."""
+
+        with self._incumbent_lock:
+            if self._incumbent_probes is not None:
+                return dict(self._incumbent_probes)
+            probe_benches = [b for b in self._all_benches() if getattr(b.task, "probes", None)]
+            inc_root = getattr(self.incumbent, "root", None)
+            template = (inc_root / "template") if isinstance(inc_root, Path) else None
+            if not probe_benches or template is None or not (template / "predictor.py").is_file():
+                self._incumbent_probes = {}
+                return {}
+            reports = self._judge_template(
+                template,
+                self.root / "checks" / "incumbent-probes",
+                benches=probe_benches,
+                run_probes=True,
+            )
+            self._incumbent_probes = {
+                tid: rep["probes"]
+                for tid, rep in reports.items()
+                if isinstance(rep, Mapping) and isinstance(rep.get("probes"), Mapping)
+            }
+            return dict(self._incumbent_probes)
 
     def _archive_smoke(self, label: str) -> dict[str, dict[str, Any]]:
         """Local check reports for an archived harness's template (judged lazily once per label)."""
@@ -4827,11 +5101,14 @@ class EvolverTools:
                 "class Predictor:\n"
                 "    def __init__(self, spec):\n"
                 "        self.spec = spec\n\n"
-                "    def fit(self, history):\n"
+                "    def fit(self, history, future=None):\n"
                 "        return None\n\n"
-                "    def forecast(self, history):\n"
+                "    def forecast(self, history, future=None):\n"
+                "        kw = dict(PARAMS)\n"
+                "        if self.spec.get('known_future_columns') and 'use_known_future' not in kw:\n"
+                "            kw['use_known_future'] = True\n"
                 "        return ecogym_models.forecast_tsfm(\n"
-                "            MODEL_ID, history, self.spec, use_raw_history=True, **PARAMS\n"
+                "            MODEL_ID, history, self.spec, use_raw_history=True, **kw\n"
                 "        )\n"
             )
         else:
@@ -6249,6 +6526,104 @@ class EvolverTools:
         (template_dir / "model_tools.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         (template_dir / "predictor.py").write_text(code, encoding="utf-8")
 
+    @staticmethod
+    def _render_custom_artifact_probe_template(
+        template_dir: Path,
+        artifact_digest: str,
+        kind: str,
+        alias: str,
+        *,
+        context_length: int = 48,
+    ) -> None:
+        """Render generic OOF/probe template for Track-1 ``.onnx`` or Track-2 ``model_def.py`` artifacts."""
+
+        template_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "schema": MODEL_TOOLS_MANIFEST_SCHEMA,
+            "artifacts": [{"alias": alias, "digest": artifact_digest, "kind": kind}],
+        }
+        ctx_len = max(0, int(context_length))
+        code = (
+            "from __future__ import annotations\n"
+            "import math\n"
+            "import numpy as np\n"
+            "import ecogym_models\n\n"
+            f"ARTIFACT_DIGEST = {artifact_digest!r}\n"
+            f"CONTEXT_LENGTH = {ctx_len!r}\n\n"
+            "def _last_finite(history, col):\n"
+            "    if col in history.columns:\n"
+            "        arr = history[col].to_numpy(dtype=np.float64, copy=False)\n"
+            "        fin = arr[np.isfinite(arr)]\n"
+            "        if fin.size:\n"
+            "            return float(fin[-1])\n"
+            "    return 0.0\n\n"
+            "def _normalize_output(raw, history, targets, horizons):\n"
+            "    n_t = len(targets)\n"
+            "    n_h = len(horizons)\n"
+            "    if isinstance(raw, dict):\n"
+            "        out = {}\n"
+            "        for t in targets:\n"
+            "            fb = _last_finite(history, t)\n"
+            "            seq = raw.get(t)\n"
+            "            if seq is None:\n"
+            "                out[t] = [fb for _ in range(n_h)]\n"
+            "            else:\n"
+            "                vals = list(seq)\n"
+            "                out[t] = [\n"
+            "                    float(vals[i]) if i < len(vals) and math.isfinite(float(vals[i])) else fb\n"
+            "                    for i in range(n_h)\n"
+            "                ]\n"
+            "        return out\n"
+            "    arr = np.asarray(raw, dtype=np.float64)\n"
+            "    if arr.ndim == 3 and arr.shape[0] == 1:\n"
+            "        arr = arr[0]\n"
+            "    if arr.shape == (n_t, n_h):\n"
+            "        mat = arr\n"
+            "    elif arr.ndim == 1 and n_t == 1 and arr.size == n_h:\n"
+            "        mat = arr.reshape(1, n_h)\n"
+            "    elif arr.ndim == 1 and n_h == 1 and arr.size == n_t:\n"
+            "        mat = arr.reshape(n_t, 1)\n"
+            "    elif arr.size == n_t * n_h:\n"
+            "        mat = arr.reshape(n_t, n_h)\n"
+            "    else:\n"
+            "        raise ValueError(f'incompatible custom artifact output shape {arr.shape} for ({n_t}, {n_h})')\n"
+            "    out = {}\n"
+            "    for ti, t in enumerate(targets):\n"
+            "        fb = _last_finite(history, t)\n"
+            "        out[t] = [\n"
+            "            float(mat[ti, hi]) if math.isfinite(float(mat[ti, hi])) else fb\n"
+            "            for hi in range(n_h)\n"
+            "        ]\n"
+            "    return out\n\n"
+            "class Predictor:\n"
+            "    def __init__(self, spec):\n"
+            "        self.spec = spec\n\n"
+            "    def fit(self, history, future=None):\n"
+            "        return None\n\n"
+            "    def forecast(self, history, future=None):\n"
+            "        targets = list(self.spec.get('targets') or [])\n"
+            "        horizons = [int(h) for h in (self.spec.get('horizons') or [])]\n"
+            "        tail = history.iloc[-CONTEXT_LENGTH:] if CONTEXT_LENGTH > 0 else history\n"
+            "        vals = tail.to_numpy(dtype=np.float64, copy=False)\n"
+            "        payload = {'history_tail': vals, 'values': vals}\n"
+            "        if future is not None:\n"
+            "            fut_arr = (\n"
+            "                future.to_numpy(dtype=np.float64, copy=False)\n"
+            "                if hasattr(future, 'to_numpy')\n"
+            "                else np.asarray(future, dtype=np.float64)\n"
+            "            )\n"
+            "            payload['future'] = fut_arr\n"
+            "        try:\n"
+            "            raw = ecogym_models.predict_artifact(\n"
+            "                ARTIFACT_DIGEST, payload, future=future, spec=self.spec\n"
+            "            )\n"
+            "        except TypeError:\n"
+            "            raw = ecogym_models.predict_artifact(ARTIFACT_DIGEST, payload, spec=self.spec)\n"
+            "        return _normalize_output(raw, history, targets, horizons)\n"
+        )
+        (template_dir / "model_tools.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        (template_dir / "predictor.py").write_text(code, encoding="utf-8")
+
     def _evaluate_probe_template(
         self,
         template_dir: Path,
@@ -6259,6 +6634,7 @@ class EvolverTools:
         budget_event: threading.Event | None = None,
         task_total_cap: float | None = None,
         budget_seconds: float | None = None,
+        run_probes: bool | None = None,
     ) -> dict[str, Any]:
         """Evaluate a temporary probe template on ``calibration_uq`` + ``calibration_pre`` with causal blend."""
 
@@ -6270,6 +6646,14 @@ class EvolverTools:
         inc_tpl_dig = self._incumbent_template_digest()
         inc_uq_evals = self._get_cached_evals(LOCAL_STAGE, inc_tpl_dig, active_benches)
         folder = self.root / "checks" / f"probe-{self._next():03d}-{self._safe_alias(label, 'p')[:24]}"
+        eff_run_probes = (
+            bool(run_probes)
+            if run_probes is not None
+            else bool(
+                scope == "full"
+                and getattr(getattr(self, "suite_gates", None), "require_probes", False)
+            )
+        )
         try:
             cand_dig = template_digest(template_dir)
             uq_reports = self._judge_template(
@@ -6279,10 +6663,7 @@ class EvolverTools:
                 cancel_override=cancel_override,
                 budget_event=budget_event,
                 total_seconds_cap=task_total_cap,
-                run_probes=bool(
-                    scope == "full"
-                    and getattr(getattr(self, "suite_gates", None), "require_probes", False)
-                ),
+                run_probes=eff_run_probes,
             )
             res = self._screen_result(label, uq_reports, reference, task_groups=task_groups)
             completed_uq = [
@@ -6367,15 +6748,29 @@ class EvolverTools:
                     res["probe_budget_seconds"] = round(float(budget_seconds), 1)
                 res["tasks_completed"] = completed_uq
                 res["tasks_incomplete"] = incomplete_uq
-                res["fallback_suggestions"] = [
-                    "Switch to chronos3_univar (univariate TSFM with much faster warmup)",
-                    "Retry with max_covariates=6 (or context_length=256) to reduce covariate warmup latency",
-                    "On short-trajectory/panel tasks, prefer probe_pretrained_model('tabpfn_v2') or 'tabicl_v2'",
-                ]
-                res["note"] = (
-                    f"probe 触发会话剩余时间硬上限（完成 {len(completed_uq)}/{len(uq_reports)} 个任务），"
-                    "已返回已完成任务的局部结果；建议改用 `chronos3_univar` 或降低 `max_covariates=6` 重试。"
+                pretrained_on = bool(
+                    self._model_tools_enabled()
+                    and getattr(getattr(self.model_context, "config", None), "model_pretrained_enabled", False)
                 )
+                if label.startswith("pretrained:") and pretrained_on:
+                    res["fallback_suggestions"] = [
+                        "Switch to chronos3_univar (univariate TSFM with much faster warmup)",
+                        "Retry with max_covariates=6 (or context_length=256) to reduce covariate warmup latency",
+                        "On short-trajectory/panel tasks, prefer probe_pretrained_model('tabpfn_v2') or 'tabicl_v2'",
+                    ]
+                    res["note"] = (
+                        f"probe 触发会话剩余时间硬上限（完成 {len(completed_uq)}/{len(uq_reports)} 个任务），"
+                        "已返回已完成任务的局部结果；建议改用 `chronos3_univar` 或降低 `max_covariates=6` 重试。"
+                    )
+                else:
+                    res["fallback_suggestions"] = [
+                        "Reduce artifact forward-pass width/context_length or batch inference calls",
+                        "Use eval_scope='fast' during iterative architecture screening",
+                    ]
+                    res["note"] = (
+                        f"样本外评测触发剩余时间上限（完成 {len(completed_uq)}/{len(uq_reports)} 个任务），"
+                        "已返回已完成任务的局部结果；建议精简模型推理开销或使用 `eval_scope='fast'`。"
+                    )
             res["scope"] = scope
             res["tasks_evaluated"] = [b.task.id for b in active_benches]
             return res
@@ -6424,22 +6819,32 @@ class EvolverTools:
             for idx, item in enumerate(train_data):
                 assert item.get("stage") == MAX_STAGE_STANDALONE
                 npz_path = data_dir / f"task_{idx:03d}.npz"
-                np.savez_compressed(
-                    npz_path,
-                    time=np.asarray(item["time"]),
-                    values=np.asarray(item["values"], dtype=np.float64),
-                )
-                manifest_rows.append({
+                npz_payload: dict[str, np.ndarray] = {
+                    "time": np.asarray(item["time"]),
+                    "values": np.asarray(item["values"], dtype=np.float64),
+                }
+                raw_fcols = [str(c) for c in (item.get("future_columns") or ())]
+                raw_fit_future = item.get("fit_future")
+                has_future = bool(raw_fit_future is not None and raw_fcols)
+                row_meta: dict[str, Any] = {
                     "task_id": str(item["task_id"]),
                     "stage": MAX_STAGE_STANDALONE,
                     "step": item.get("step"),
                     "columns": list(item.get("columns") or ()),
+                    "future_columns": raw_fcols if has_future else [],
+                    "has_future": has_future,
                     "spec": dict(item.get("spec") or {}),
                     "rows": int(item.get("rows") or 0),
                     "npz": npz_path.name,
-                })
+                }
+                if has_future:
+                    ff_arr = np.asarray(raw_fit_future, dtype=np.float64)
+                    npz_payload["fit_future"] = ff_arr
+                    row_meta["fit_future_shape"] = [int(d) for d in ff_arr.shape]
+                np.savez_compressed(npz_path, **npz_payload)
+                manifest_rows.append(row_meta)
             (data_dir / "manifest.json").write_text(
-                json.dumps({"schema": "ecogym.prefix-data/1", "tasks": manifest_rows}, indent=2) + "\n",
+                json.dumps({"schema": "ecogym.prefix-data/2", "tasks": manifest_rows}, indent=2) + "\n",
                 encoding="utf-8",
             )
             cfg_path = train_dir / "config.json"
@@ -6563,18 +6968,57 @@ class EvolverTools:
                         f"custom trainer wrote forbidden pickle/unsafe weight format {cand_f.name!r}; "
                         f"only {sorted(ALLOWED_WEIGHT_SUFFIXES)} are allowed"
                     )
+            model_def_path = out_dir / "model_def.py"
+            model_def_file: Path | None = None
+            if model_def_path.exists():
+                if model_def_path.is_symlink() or not model_def_path.is_file():
+                    raise ToolError("custom trainer model_def.py must be a regular file (symlinks forbidden)")
+                md_size = model_def_path.lstat().st_size
+                if md_size > MAX_TRAINER_SOURCE_BYTES:
+                    raise ToolError(f"custom trainer model_def.py exceeds {MAX_TRAINER_SOURCE_BYTES} bytes ({md_size})")
+                try:
+                    md_src = model_def_path.read_bytes().decode("utf-8")
+                    md_tree = ast.parse(md_src, filename="model_def.py")
+                except (UnicodeDecodeError, SyntaxError) as exc:
+                    raise ToolError(f"custom trainer model_def.py is invalid Python UTF-8 source: {exc}") from None
+                has_predict_fn = any(
+                    isinstance(node, ast.FunctionDef) and node.name == "predict"
+                    for node in md_tree.body
+                )
+                if not has_predict_fn:
+                    raise ToolError(
+                        "custom trainer model_def.py must define top-level "
+                        "`def predict(weights_path, arrays, manifest, spec)`"
+                    )
+                model_def_file = model_def_path
+
             weight_files = [p for p in out_files if p.suffix.lower() in ALLOWED_WEIGHT_SUFFIXES]
             if not weight_files:
                 raise ToolError(
                     f"custom trainer produced no safe weights file in output/ "
                     f"(expected one of {sorted(ALLOWED_WEIGHT_SUFFIXES)})"
                 )
+            has_onnx = any(p.suffix.lower() == ".onnx" for p in weight_files)
+
             def _primary_weight_rank(p: Path) -> tuple[int, int, str]:
                 stem_pri = 0 if p.stem.lower() in ("weights", "model") else 1
-                ext_pri = 0 if p.suffix.lower() == ".safetensors" else 1
+                suf = p.suffix.lower()
+                if model_def_file is not None:
+                    ext_pri = 0 if suf == ".safetensors" else (1 if suf == ".npz" else 2)
+                elif has_onnx:
+                    ext_pri = 0 if suf == ".onnx" else (1 if suf == ".safetensors" else 2)
+                else:
+                    ext_pri = 0 if suf == ".safetensors" else 1
                 return (stem_pri, ext_pri, p.name)
 
             weight_file = min(weight_files, key=_primary_weight_rank)
+            if model_def_file is not None:
+                inference_track = "sandbox_py"
+            elif weight_file.suffix.lower() == ".onnx":
+                inference_track = "onnx"
+            else:
+                inference_track = "builtin"
+
             custom_metrics: dict[str, Any] = {}
             metrics_path = out_dir / "metrics.json"
             if metrics_path.is_file() and not metrics_path.is_symlink():
@@ -6588,6 +7032,33 @@ class EvolverTools:
                             custom_metrics = jsonable(parsed_m)
                 except (OSError, ValueError):
                     pass
+
+            device_used = _normalize_device_used(
+                custom_metrics.get("device_used")
+                or custom_metrics.get("device")
+                or custom_metrics.get("torch_device")
+            )
+            if not device_used:
+                if not allow_gpu or env.get("CUDA_VISIBLE_DEVICES") == "":
+                    device_used = "cpu"
+                else:
+                    try:
+                        from ..episodes.models.catalog import probe_capabilities
+
+                        hw = (probe_capabilities(getattr(self.model_context.config, "model_device", "auto")) or {}).get(
+                            "hardware"
+                        ) or {}
+                        if hw.get("cuda_available") and str(hw.get("effective_device") or "") == "cuda":
+                            device_used = "cuda"
+                        elif hw.get("mps_available") and str(hw.get("effective_device") or "") == "mps":
+                            device_used = "mps"
+                        else:
+                            device_used = "cpu"
+                    except Exception:
+                        device_used = "cpu"
+            custom_metrics["device_used"] = device_used
+            custom_metrics["inference_track"] = inference_track
+
             extra_allowed = ALLOWED_WEIGHT_SUFFIXES | {".json"}
             extra_files = [
                 p
@@ -6596,7 +7067,16 @@ class EvolverTools:
                 and p.name != "metrics.json"
                 and p.suffix.lower() in extra_allowed
             ]
-            saved_manifest = self._artifact_store().save(
+            art_store = self._artifact_store()
+            save_params = inspect.signature(art_store.save).parameters
+            extra_save_kwargs: dict[str, Any] = {}
+            if model_def_file is not None and "model_def" in save_params:
+                extra_save_kwargs["model_def"] = model_def_file
+            if "inference_track" in save_params:
+                extra_save_kwargs["inference_track"] = inference_track
+            if device_used and "device_used" in save_params:
+                extra_save_kwargs["device_used"] = device_used
+            saved_manifest = art_store.save(
                 name=name,
                 kind=kind,
                 trainer=f"custom:{raw}",
@@ -6614,8 +7094,15 @@ class EvolverTools:
                 optimization_note=optimization_note,
                 created_by_run=str(getattr(self.model_context, "run_id", "")),
                 created_by_gen=self.generation,
+                **extra_save_kwargs,
             )
-            return {"artifact_digest": saved_manifest["digest"], "manifest": saved_manifest}
+            return {
+                "artifact_digest": saved_manifest["digest"],
+                "manifest": saved_manifest,
+                "device_used": str(saved_manifest.get("device_used") or device_used),
+                "inference_track": str(saved_manifest.get("inference_track") or inference_track),
+                "has_model_def": bool(model_def_file is not None or saved_manifest.get("model_def_file")),
+            }
         finally:
             shutil.rmtree(train_dir, ignore_errors=True)
             with contextlib.suppress(OSError):
@@ -6644,25 +7131,26 @@ class EvolverTools:
 
         unavailable: list[dict[str, Any]] = []
         pretrained = []
-        for spec in MODEL_CATALOG.values():
-            if not ctx.is_model_allowed(spec.id, category="pretrained"):
-                continue
-            meta = caps_models.get(spec.id) or {}
-            st = str(meta.get("status") or ("ready" if spec.builtin else "unknown"))
-            if st in ("gated", "unsupported", "cuda_only") or (runtime_ready and st == "missing_dep"):
-                unavailable.append({"id": spec.id, "status": st, "reason": meta.get("reason") or st})
-                continue
-            pretrained.append({
-                "id": spec.id,
-                "name": spec.name,
-                "group": spec.group,
-                "interface": spec.interface,
-                "family": spec.family,
-                "description": spec.description,
-                "default_params": dict(spec.default_params),
-                "status": st,
-                "runtime_device": meta.get("device"),
-            })
+        if bool(getattr(cfg, "model_pretrained_enabled", False)):
+            for spec in MODEL_CATALOG.values():
+                if not ctx.is_model_allowed(spec.id, category="pretrained"):
+                    continue
+                meta = caps_models.get(spec.id) or {}
+                st = str(meta.get("status") or ("ready" if spec.builtin else "unknown"))
+                if st in ("gated", "unsupported", "cuda_only") or (runtime_ready and st == "missing_dep"):
+                    unavailable.append({"id": spec.id, "status": st, "reason": meta.get("reason") or st})
+                    continue
+                pretrained.append({
+                    "id": spec.id,
+                    "name": spec.name,
+                    "group": spec.group,
+                    "interface": spec.interface,
+                    "family": spec.family,
+                    "description": spec.description,
+                    "default_params": dict(spec.default_params),
+                    "status": st,
+                    "runtime_device": meta.get("device"),
+                })
         trainers = []
         for spec in TRAINER_CATALOG.values():
             if not ctx.is_model_allowed(spec.id, category="trainer"):
@@ -6705,12 +7193,22 @@ class EvolverTools:
                 )
             except ArtifactError:
                 continue
+            item_metrics = item.get("metrics") if isinstance(item.get("metrics"), Mapping) else {}
+            item_dev = str(item.get("device_used") or item_metrics.get("device_used") or "")
+            item_track = str(item.get("inference_track") or item_metrics.get("inference_track") or "")
             artifacts.append({
                 "digest": item.get("digest"),
                 "name": item.get("name"),
                 "kind": item.get("kind"),
                 "trainer": item.get("trainer"),
                 "weights_file": item.get("weights_file"),
+                **({"device_used": item_dev} if item_dev else {}),
+                **({"inference_track": item_track} if item_track else {}),
+                **(
+                    {"has_model_def": True}
+                    if (item.get("model_def_file") or item_metrics.get("model_def_file"))
+                    else {}
+                ),
                 **(
                     {"extra_files": sorted(item["extra_files"].keys())}
                     if isinstance(item.get("extra_files"), Mapping)
@@ -6768,6 +7266,8 @@ class EvolverTools:
         self._open()
         if not self._model_tools_enabled():
             raise ToolError("model tools are disabled in Mode A (model_tools_enabled=False)")
+        if not bool(getattr(self.model_context.config, "model_pretrained_enabled", False)):
+            raise ToolError("model_pretrained_enabled is False: pretrained foundation model probing is disabled")
         mid = str(model_id or "").strip()
         if mid not in MODEL_CATALOG:
             raise ToolError(f"unknown pretrained model_id {mid!r}; call list_model_tools() to see enabled models")
@@ -6896,8 +7396,11 @@ class EvolverTools:
                     "use a domain-agnostic identifier (e.g. 'channel_indep_v1')"
                 )
         clean_kind = str(kind or "").strip()
-        if not clean_kind or not re.match(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$", clean_kind):
-            raise ToolError("kind must be a non-empty identifier (e.g. 'tabular_regressor' or 'sequence_forecaster')")
+        if not clean_kind or not re.match(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,63}$", clean_kind):
+            raise ToolError(
+                "kind must be a non-empty identifier "
+                "(e.g. 'custom_tide', 'tabular_regressor', or 'sequence_forecaster')"
+            )
         eval_scope_norm = str(eval_scope or "fast").strip().lower()
         if eval_scope_norm not in ("fast", "full"):
             raise ToolError("eval_scope must be 'fast' or 'full'")
@@ -7026,6 +7529,14 @@ class EvolverTools:
                 artifact_digest = str(train_out.get("artifact_digest") or train_out.get("digest") or "")
                 manifest = train_out.get("manifest") if isinstance(train_out.get("manifest"), dict) else train_out
                 trainer_label = trainer_ref
+                device_used = _normalize_device_used(
+                    manifest.get("device_used")
+                    or (manifest.get("metrics") or {}).get("device_used")
+                    or train_out.get("device_used")
+                    or self.model_context.config.model_device
+                ) or "cpu"
+                inference_track = str(manifest.get("inference_track") or "builtin")
+                has_model_def = bool(manifest.get("model_def_file"))
             else:
                 try:
                     train_out = self._run_custom_trainer_script(
@@ -7048,6 +7559,17 @@ class EvolverTools:
                 artifact_digest = str(train_out["artifact_digest"])
                 manifest = train_out["manifest"]
                 trainer_label = f"custom:{trainer_ref}"
+                device_used = _normalize_device_used(
+                    train_out.get("device_used")
+                    or manifest.get("device_used")
+                    or (manifest.get("metrics") or {}).get("device_used")
+                ) or "cpu"
+                inference_track = str(
+                    train_out.get("inference_track")
+                    or manifest.get("inference_track")
+                    or "builtin"
+                )
+                has_model_def = bool(train_out.get("has_model_def") or manifest.get("model_def_file"))
 
             art_store = self._artifact_store()
             try:
@@ -7086,35 +7608,72 @@ class EvolverTools:
                 with contextlib.suppress(Exception):
                     self.model_context.refund_train_budget(1)
 
-        # Evaluate strictly out-of-sample on calibration_pre and calibration_uq.
-        # Custom scripts typically define their own feature/tensor contract for load_artifact_tensors()
-        # or custom predict_artifact(), so skip the mismatched built-in lag probe unless explicitly opted in
-        # and NEVER poison a verified custom artifact's manifest with status="failed".
+        # Evaluate strictly out-of-sample on calibration_pre and calibration_uq (+ counterfactual probes if present).
+        # Auto-evaluate built-in trainers, Track-1 .onnx, Track-2 model_def.py, and standard runnable formats;
+        # raw bespoke .npz/.safetensors without model_def.py stay ready for load_artifact_tensors() unless opted in.
         alias = self._safe_alias(clean_name, prefix="artifact")
-        run_generic_probe = is_builtin_trainer or bool(f_schema.get("generic_probe", False))
+        wf_name = str(manifest.get("weights_file") or "")
+        wf_suffix = Path(wf_name).suffix.lower() if wf_name else ""
+        raw_ts = manifest.get("tensor_schema")
+        tensor_keys = set(raw_ts.keys()) if isinstance(raw_ts, Mapping) else set()
+        standard_custom_format = (
+            inference_track in ("onnx", "sandbox_py")
+            or has_model_def
+            or wf_suffix in (".onnx", ".cbm", ".ubj", ".lgb")
+            or "ridge_w" in tensor_keys
+        )
+        run_auto_eval = is_builtin_trainer or standard_custom_format or bool(f_schema.get("generic_probe", False))
+        active_eval_benches = self._fast_benches() if eval_scope_norm == "fast" else self._all_benches()
+        tasks_have_probes = any(bool(getattr(b.task, "probes", None)) for b in active_eval_benches)
         eval_result: dict[str, Any]
-        if run_generic_probe:
+        if run_auto_eval:
             with self._screen_lock:
                 folder = self.root / "checks" / f"art-eval-{self._next():03d}"
                 tpl_dir = folder / "template"
                 try:
-                    self._render_artifact_probe_template(
-                        tpl_dir,
-                        artifact_digest,
-                        clean_kind,
-                        alias,
-                        is_sequence=is_sequence,
-                        channel_independent=channel_independent,
-                        feature_schema=resolved_schema,
+                    use_custom_track_tpl = (
+                        not is_builtin_trainer
+                        and (inference_track in ("onnx", "sandbox_py") or has_model_def)
+                        and str(resolved_schema.get("input_mode") or "").strip().lower() != "tabular"
                     )
+                    if use_custom_track_tpl:
+                        raw_ctx_len = resolved_schema.get("context_length", cfg_dict.get("context_length", 48))
+                        ctx_len = (
+                            int(raw_ctx_len)
+                            if isinstance(raw_ctx_len, int) and not isinstance(raw_ctx_len, bool)
+                            else 48
+                        )
+                        self._render_custom_artifact_probe_template(
+                            tpl_dir,
+                            artifact_digest,
+                            clean_kind,
+                            alias,
+                            context_length=ctx_len,
+                        )
+                    else:
+                        self._render_artifact_probe_template(
+                            tpl_dir,
+                            artifact_digest,
+                            clean_kind,
+                            alias,
+                            is_sequence=is_sequence,
+                            channel_independent=channel_independent,
+                            feature_schema=resolved_schema,
+                        )
                     eval_result = self._evaluate_probe_template(
-                        tpl_dir, label=f"artifact:{clean_name}", scope=eval_scope_norm
+                        tpl_dir,
+                        label=f"artifact:{clean_name}",
+                        scope=eval_scope_norm,
+                        run_probes=tasks_have_probes,
                     )
                 except Exception as exc:
                     eval_result = {
                         "status": "eval_unavailable",
                         "scope": eval_scope_norm,
-                        "note": f"制品已保存，通用探测模板未能直接推理（可用 load_artifact_tensors 自定义推理）：{exc}",
+                        "note": (
+                            "制品已保存，自动 OOF 探测未能直接推理"
+                            f"（可用 load_artifact_tensors 或自定义 predictor 推理）：{exc}"
+                        ),
                     }
                 finally:
                     shutil.rmtree(folder, ignore_errors=True)
@@ -7123,9 +7682,12 @@ class EvolverTools:
                 "status": "custom_artifact_ready",
                 "scope": eval_scope_norm,
                 "note": (
-                    "自定义领域制品已通过无 pickle / SHA-256 校验并入库；"
-                    "请在候选 template/predictor.py 中按你的特征契约调用 ecogym_models.load_artifact_tensors(digest) "
-                    "或 ecogym_models.predict_artifact(digest, ...)，并用 screen_templates 评估严格样本外得分。"
+                    "自定义张量制品已通过无 pickle / SHA-256 校验并入库；"
+                    "若需自动 OOF 与反事实探针评测，请导出 Track-1 `.onnx` 或 "
+                    "Track-2 `model_def.py` + `.safetensors`/`.npz`，"
+                    "否则可在候选 template/predictor.py 中按你的特征契约调用 "
+                    "ecogym_models.load_artifact_tensors(digest) "
+                    "并用 screen_templates 评估严格样本外得分。"
                 ),
             }
 
@@ -7139,6 +7701,19 @@ class EvolverTools:
             )
             if k in eval_result
         }
+        eval_metrics["device_used"] = device_used
+        eval_metrics["inference_track"] = inference_track
+        if has_model_def:
+            eval_metrics["model_def_file"] = str(manifest.get("model_def_file") or "model_def.py")
+        probes_agg = eval_result.get("probes")
+        if isinstance(probes_agg, Mapping):
+            raw_pr = probes_agg.get("pass_rate")
+            if isinstance(raw_pr, (int, float)) and not isinstance(raw_pr, bool):
+                eval_metrics["probe_pass_rate"] = round(float(raw_pr), 4)
+            if probes_agg.get("passed") is not None:
+                eval_metrics["probe_passed"] = bool(probes_agg["passed"])
+            if isinstance(probes_agg.get("evaluated_tasks"), int):
+                eval_metrics["probe_evaluated_tasks"] = int(probes_agg["evaluated_tasks"])
         probe_status = str(eval_result.get("status") or "")
         if probe_status == "ok":
             eval_metrics["status"] = "ok"
@@ -7146,7 +7721,7 @@ class EvolverTools:
             eval_metrics["status"] = "ready"
             eval_metrics["probe_status"] = "custom_artifact_ready"
         elif not is_builtin_trainer:
-            # Never poison a verified custom artifact's manifest with status="failed" when the generic probe mismatches.
+            # Never poison a verified custom artifact's manifest with status="failed" when the auto probe mismatches.
             eval_metrics["status"] = "ready"
             eval_metrics["probe_status"] = "eval_unavailable"
         elif probe_status:
@@ -7167,6 +7742,9 @@ class EvolverTools:
             "artifact_digest": artifact_digest,
             "digest": artifact_digest,
             "weights_file": manifest.get("weights_file"),
+            "device_used": device_used,
+            "inference_track": inference_track,
+            **({"model_def_file": manifest.get("model_def_file") or "model_def.py"} if has_model_def else {}),
             **(
                 {"extra_files": sorted(manifest["extra_files"].keys())}
                 if isinstance(manifest.get("extra_files"), Mapping) and manifest.get("extra_files")
@@ -7208,6 +7786,8 @@ class EvolverTools:
             "ok": True,
             "artifact_digest": artifact_digest,
             "manifest": manifest,
+            "device_used": device_used,
+            "inference_track": inference_track,
             "max_stage": MAX_STAGE_STANDALONE,
             "train_tasks": train_task_ids,
             "seconds": elapsed,
@@ -7521,6 +8101,7 @@ def _template_ast_guardrail_warnings(template_dir: Path) -> list[str]:
 
         skip_callees = {
             "forecast_tsfm", "fit_sequence", "predict_sequence", "predict_artifact",
+            "fit_custom_model", "predict_custom_model",
             "fit", "_fit", "len", "isinstance", "type", "getattr", "hasattr", "dict", "list",
         }
         for stmt in fn.body:
@@ -8026,13 +8607,14 @@ def _discovery_bottleneck_hint(
 def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, settings: EvolverSettings,
                       tasks: Sequence[TaskSpec], benches: dict[str, Bench], limits: Limits, started: float,
                       cancel: threading.Event | None, observe_search: Callable[[dict[str, Any]], None],
-                      bottleneck_hint: str = ""):
+                      bottleneck_hint: str = "", model_context: Any | None = None):
     """``discovery.discover_methods`` with this module's gateway and agent, which tests replace."""
 
     return discover_methods(
         root=root, trajectory=trajectory, runtime=runtime, settings=settings, tasks=tasks, benches=benches,
         limits=limits, started=started, cancel=cancel, observe_search=observe_search,
         make_gateway_fn=make_gateway, run_agent_fn=run_agent, bottleneck_hint=bottleneck_hint,
+        model_context=model_context,
     )
 
 
@@ -8098,6 +8680,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
     mode_b_section: list[str] = []
     if mode_b:
         cfg = model_context.config
+        pretrained_on = bool(getattr(cfg, "model_pretrained_enabled", False))
+        training_on = bool(getattr(cfg, "model_training_enabled", True))
         hw_label = f"设备 `{cfg.model_device}`"
         caps_models: dict[str, dict[str, Any]] = {}
         runtime_ready = False
@@ -8119,103 +8703,217 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 return False
             return not (runtime_ready and st == "missing_dep")
 
-        enabled_pre = [
-            mid for mid in MODEL_CATALOG
-            if model_context.is_model_allowed(mid, category="pretrained") and _is_usable(mid)
-        ]
-        enabled_tr = [
-            mid for mid in TRAINER_CATALOG
-            if model_context.is_model_allowed(mid, category="trainer") and _is_usable(mid)
-        ]
+        enabled_pre = (
+            [
+                mid for mid in MODEL_CATALOG
+                if model_context.is_model_allowed(mid, category="pretrained") and _is_usable(mid)
+            ]
+            if pretrained_on
+            else []
+        )
+        enabled_tr = (
+            [
+                mid for mid in TRAINER_CATALOG
+                if model_context.is_model_allowed(mid, category="trainer") and _is_usable(mid)
+            ]
+            if training_on
+            else []
+        )
         eff_art_count = (
             int(model_artifact_count)
             if model_artifact_count is not None
             else (1 if has_model_artifacts else 0)
         )
-        gen2_ablation_lines = (
-            [
-                f"- **第 {generation} 代轻量独立制品消融指令（当前 `artifacts == 0`）**："
-                "若本轮尚无任何独立训练模型制品，请为 **1 个候选槽位** 安排 1 次快速跨任务独立制品消融——"
-                "先查看 `list_model_tools()` 中的训练器速度档位（`speed_tier`），优先选用轻量内置训练器"
-                "（`dlinear_revin` / `lightgbm` / `tabm`，配 `eval_scope='fast'`，约 20–120s）调用 "
-                "`train_standalone_model`，将真实样本外实证写入 `evidence/model_artifacts.md`，"
-                "再经 `screen_templates` 与无制品基线成对消融决定保留或移除。",
+        if pretrained_on:
+            gen2_ablation_lines = (
+                [
+                    f"- **第 {generation} 代轻量独立制品消融指令（当前 `artifacts == 0`）**："
+                    "若本轮尚无任何独立训练模型制品，请为 **1 个候选槽位** 安排 1 次快速跨任务独立制品消融——"
+                    "先查看 `list_model_tools()` 中的训练器速度档位（`speed_tier`），优先选用自定义架构脚本或轻量训练器"
+                    "（`dlinear_revin` / `lightgbm` / `tabm`，配 `eval_scope='fast'`）调用 "
+                    "`train_standalone_model`，将真实样本外实证写入 `evidence/model_artifacts.md`，"
+                    "再经 `screen_templates` 与无制品基线成对消融决定保留或移除。",
+                ]
+                if (training_on and eff_art_count == 0 and (generation >= 2 or stagnant_rounds >= 1))
+                else []
+            )
+            mode_b_section = [
+                "## 预测模型工具与独立训练（Mode B）",
+                "",
+                f"本轮已启用 **Model-as-Tool 模式**（宿主硬件：{hw_label}；"
+                "裁判协议 `causal_stream/3`，仍保持零网络沙箱隔离）："
+                "**开源预训练模型调用与自主独立模型训练只是候选工具分支之一，绝不耽误普通 Harness 的进化**"
+                "（`instructions.md`、`skills/`、`memory/`、`hooks/`、外生特征工程与在线残差融合照常演化，并在同一统计门控下配对竞争）。",
+                "",
+                "- 预训练基座开关：`开启`"
+                + (
+                    f"（已启用：`{', '.join(enabled_pre[:8])}`{'…' if len(enabled_pre) > 8 else ''}）"
+                    if enabled_pre else ""
+                )
+                + f"；因果现训/独立训练开关：`{'开启' if training_on else '关闭'}`"
+                + (
+                    f"（已启用：`{', '.join(enabled_tr[:8])}`{'…' if len(enabled_tr) > 8 else ''}）"
+                    if enabled_tr else ""
+                )
+                + f"；独立训练护栏：单次 ≤ `{cfg.model_train_seconds:.0f}s`，"
+                f"每代最多 `{cfg.model_max_trains_per_gen}` 次。",
+                "- **专用 MCP 工具**：",
+                "  - `list_model_tools()`：查看本轮启用的预训练基座、训练器（含预估速度档位 `speed_tier`）、"
+                "制品库已有制品与本代剩余训练次数；",
+                "  - `probe_pretrained_model(model_id, params={}, scope='fast'|'full')`："
+                "在本地 `calibration_pre` + `calibration_uq` 上快速探测预训练模型并预热全行因果缓存"
+                "（含 `known_future_columns` 任务自动开启 `use_known_future=True`），"
+                "返回单跑增益、`err_corr` 与严格样本外 `blend_wf_gain`"
+                "（受会话剩余时间硬预算保护，协变量 TSFM 默认 `max_covariates=8`）；",
+                *(
+                    [
+                        "  - `train_standalone_model(name, kind, trainer_or_script, feature_schema={}, config={}, "
+                        "eval_scope='fast', parent_artifact_digest='', optimization_note='')`：严格仅在训练任务 "
+                        "`calibration_fit_prefix`（含 `fit_future` / `future_columns`）上独立训练无 pickle 模型制品"
+                        "（支持工作区自定义无网 `.py` 脚本导出 Track-1 `.onnx` 或 "
+                        "Track-2 `model_def.py` + `.safetensors`/`.npz`，"
+                        "或内置训练器），自动在 `calibration_pre`/`calibration_uq` 与反事实探针上评测并写回 "
+                        "`evidence/model_artifacts.md`。",
+                    ]
+                    if training_on
+                    else []
+                ),
+                "- **自主协同进化三步闭环（不强行炼丹）**：",
+                "  1. **自主决策是否训练**：仅当经典方法、开源预训练基座（`forecast_tsfm` / `tabpfn_v2` / `tabicl_v2`）"
+                "与按任务因果现训（`fit_custom_model` / `fit_tabular` / `fit_sequence`）仍存在跨任务结构性缺口时，"
+                "才启动 `train_standalone_model`；否则优先调用合适工具并协同演化 Harness 主体。",
+                "  2. **跨代迭代优化训练过程**：准备改进已有独立制品时，先读 `evidence/model_artifacts.md`"
+                "（查看 `wf`/`err_corr`/`blend_wf`/`probe_pass_rate`/`device_used`、超参、失败/超时避坑记录及下游状态）"
+                "与 `evidence/trainers/` 中的历史自定义脚本，针对架构、特征、损失或物理约束做定向改进，并传入 "
+                "`parent_artifact_digest` 与 `optimization_note` 记录训练谱系。",
+                "  3. **工具采纳前必须消融**：任何写入 `template/model_tools.json` 的独立制品，都须在 `variants/` 中用 "
+                "`screen_templates` 与**无该制品的基线模板**成对消融（可结合因果分段块 OOF 融合对照）；"
+                "若未能带来稳定净增益，果断从 `template/model_tools.json` 移除，切勿强行保留。",
+                *gen2_ablation_lines,
+                "- **数据形态分工（长连续序列 TSFM vs 短轨迹面板 TabFM）**：",
+                "  - **长连续时序任务**（连续数百步以上）：优先探测 `chronos3_cov`"
+                "（配 `max_covariates=8`，已知未来任务自动 "
+                "`use_known_future=True`）/`chronos3_univar` / `timesfm25` 并结合在线因果残差校准；",
+                "  - **短轨迹/多孔/多工况面板任务**（每单元仅 10–30 步、含 NaN 间隔或周期稀释）："
+                "TSFM 表现偏弱属预期物理规律，**绝不可因此跳过 Mode B**！应优先调用 "
+                "`probe_pretrained_model('tabpfn_v2')` 与 `probe_pretrained_model('tabicl_v2')`"
+                "（保留原生 NaN + 跨目标/时距批量推理），并与经典模型做因果 OOF 融合。",
+                "- **模板内 `ecogym_models` 统一 API**（在 `template/predictor.py` 中直接 `import ecogym_models`）：",
+                "  1. `forecast_tsfm(model_id, history, spec, *, use_raw_history=True, "
+                "use_known_future=None, covariates=None, "
+                "context_length=512, max_covariates=8, **params)`：**批预热契约**——`use_raw_history=True` 会在第 1 步"
+                "一次性批量预热整段评测期（可耗时 10–200s，裁判 watchdog 独立延长不计入纯 Python 预算），"
+                "随后第 2..N 步直接命中内存缓存 `<1ms` 返回；**严禁编写包含第 1 步预热耗时的均时熔断开关**"
+                "（如 `total / calls > 2.5` 关闭 TSFM），否则在未预热的隐藏期 `model_selection` 上必然自我熔断失活！",
+                "  2. `fit_tabular(model_id, X_train, y_train, *, config=None, seed=0) -> handle` / "
+                "`predict_tabular(handle, X_test)` / `predict_tabular_batch(requests)`"
+                "（支持 `tabpfn_v2` / `tabicl_v2` / GBDT / `tabm` / `realmlp`；**批量推理要求**："
+                "在 `forecast()` 内严禁在 `for target ... for horizon ...` 嵌套循环中"
+                "逐行 `(1, F)` 调用 `predict_tabular`，"
+                "须将同一句柄的全部目标拼为 `(n_targets, F)` 并跨句柄一次调用 `predict_tabular_batch`）；",
+                "  3. `fit_sequence(trainer_id, history, spec, *, future=None, future_columns=None, "
+                "config=None, seed=0) -> handle` / "
+                "`predict_sequence(handle, history_tail, *, future=None, future_columns=None, spec=None)`；",
+                "  4. `fit_custom_model(script_source, history, spec, *, future=None, config=None, "
+                "timeout=180.0) -> handle` / "
+                "`predict_custom_model(handle, history, spec, *, future=None)`；",
+                "  5. `predict_artifact(digest, payload, *, future=None, spec=None)` / "
+                "`load_artifact_tensors(digest)`。",
+                "- **`template/model_tools.json` 声明规范**：使用 `\"schema\": \"ecogym.model-tools/1\"` 声明 "
+                "`pretrained` / `trainers` / `artifacts`。"
+                "**所有 `alias` 必须为领域无关标识符**（满足 `term_problems` 校验，禁止出现任务/领域专有词）。"
+                "跨任务独立训练制品应基于列无关/角色投影特征或通道独立时序输入；"
+                "依赖特定列结构的模型请优先使用 `fit_custom_model` / `fit_tabular` / `fit_sequence` 按任务因果现训。",
+                "",
             ]
-            if (cfg.model_training_enabled and eff_art_count == 0 and (generation >= 2 or stagnant_rounds >= 1))
-            else []
-        )
-        mode_b_section = [
-            "## 预测模型工具与独立训练（Mode B）",
-            "",
-            f"本轮已启用 **Model-as-Tool 模式**（宿主硬件：{hw_label}；"
-            "裁判协议 `causal_stream/3`，仍保持零网络沙箱隔离）："
-            "**开源预训练模型调用与独立模型训练只是候选工具分支之一，绝不耽误普通 Harness 的进化**"
-            "（`instructions.md`、`skills/`、`memory/`、`hooks/`、外生特征工程与在线残差融合照常演化，并在同一统计门控下配对竞争）。",
-            "",
-            f"- 预训练基座开关：`{'开启' if cfg.model_pretrained_enabled else '关闭'}`"
-            + (
-                f"（已启用：`{', '.join(enabled_pre[:8])}`{'…' if len(enabled_pre) > 8 else ''}）"
-                if enabled_pre else ""
+        else:
+            gen2_ablation_lines = (
+                [
+                    f"- **第 {generation} 代自主架构实现与训练指引（当前 `artifacts == 0`）**："
+                    "当前尚无已归档自研模型制品。请阅读 `METHOD_RESEARCH.md` 中的模型架构蓝图，"
+                    "为 **1 个候选槽位** 自主编写自定义训练脚本（读入 `fit_future`，导出 Track-1 `.onnx` 或 "
+                    "Track-2 `model_def.py` + `.safetensors`）并调用 `train_standalone_model(..., eval_scope='fast')` "
+                    "获取真实的 OOF 增益与反事实探针通过率（自动写入 `evidence/model_artifacts.md`），"
+                    "或在 `template/predictor.py` 中实现单任务因果现训 `fit_custom_model`，"
+                    "再经 `screen_templates` 严格消融。",
+                ]
+                if (training_on and eff_art_count == 0 and (generation >= 2 or stagnant_rounds >= 1))
+                else []
             )
-            + f"；因果现训/独立训练开关：`{'开启' if cfg.model_training_enabled else '关闭'}`"
-            + (
-                f"（已启用：`{', '.join(enabled_tr[:8])}`{'…' if len(enabled_tr) > 8 else ''}）"
-                if enabled_tr else ""
-            )
-            + f"；独立训练护栏：单次 ≤ `{cfg.model_train_seconds:.0f}s`，"
-            f"每代最多 `{cfg.model_max_trains_per_gen}` 次。",
-            "- **3 个专用 MCP 工具**：",
-            "  - `list_model_tools()`：查看本轮启用的预训练基座、训练器（含预估速度档位 `speed_tier`）、"
-            "制品库已有制品与本代剩余训练次数；",
-            "  - `probe_pretrained_model(model_id, params={}, scope='fast'|'full')`："
-            "在本地 `calibration_pre` + `calibration_uq` 上快速探测预训练模型并预热全行因果缓存，"
-            "返回单跑增益、`err_corr` 与严格样本外 `blend_wf_gain`"
-            "（受会话剩余时间硬预算保护，协变量 TSFM 默认 `max_covariates=8`）；",
-            "  - `train_standalone_model(name, kind, trainer_or_script, feature_schema={}, config={}, "
-            "eval_scope='fast', parent_artifact_digest='', optimization_note='')`：严格仅在训练任务 "
-            "`calibration_fit_prefix` 上独立训练无 pickle 模型制品（支持内置训练器或工作区自定义无网 `.py` 脚本，"
-            "自定义脚本源码自动归档并于下代落盘至 `evidence/trainers/`），保存后在 `calibration_pre`/`calibration_uq` "
-            "严格样本外评测并返回 `artifact_digest` 与 `template/model_tools.json` 片段。",
-            "- **自主协同进化三步闭环（不强行炼丹）**：",
-            "  1. **自主决策是否训练**：仅当经典方法、开源预训练基座（`forecast_tsfm` / `tabpfn_v2` / `tabicl_v2`）"
-            "与按任务因果现训（`fit_tabular` / `fit_sequence`）仍存在跨任务结构性缺口（如极短前缀冷启动或共性残差）时，"
-            "才启动 `train_standalone_model`；否则优先调用合适工具并协同演化 Harness 主体。",
-            "  2. **跨代迭代优化训练过程**：准备改进已有独立制品时，先读 `evidence/model_artifacts.md`"
-            "（查看 `metrics.json` 诊断、关键超参、失败/超时避坑记录及下游采纳/拒收状态）与 `evidence/trainers/` "
-            "中的历史自定义脚本，针对特征、损失、正则、早停或超参做定向改进，并传入 `parent_artifact_digest` 与 "
-            "`optimization_note` 记录训练谱系。",
-            "  3. **工具采纳前必须消融**：任何写入 `template/model_tools.json` 的独立制品，都须在 `variants/` 中用 "
-            "`screen_templates` 与**无该制品的基线模板**成对消融（可结合因果分段块 OOF 融合对照）；"
-            "若未能带来稳定净增益，果断从 `template/model_tools.json` 移除，切勿强行保留。",
-            *gen2_ablation_lines,
-            "- **数据形态分工（长连续序列 TSFM vs 短轨迹面板 TabFM）**：",
-            "  - **长连续时序任务**（连续数百步以上）：优先探测 `chronos3_cov`（配 `max_covariates=8`）/"
-            "`chronos3_univar` / `timesfm25` 并结合在线因果残差校准；",
-            "  - **短轨迹/多孔/多工况面板任务**（每单元仅 10–30 步、含 NaN 间隔或周期稀释）："
-            "TSFM 表现偏弱属预期物理规律，**绝不可因此跳过 Mode B**！应优先调用 "
-            "`probe_pretrained_model('tabpfn_v2')` 与 `probe_pretrained_model('tabicl_v2')`"
-            "（保留原生 NaN + 跨目标/时距批量推理），并与经典模型做因果 OOF 融合。",
-            "- **模板内 `ecogym_models` 4 类统一 API**（在 `template/predictor.py` 中直接 `import ecogym_models`）：",
-            "  1. `forecast_tsfm(model_id, history, spec, *, use_raw_history=True, covariates=None, "
-            "context_length=512, max_covariates=8, **params)`：**批预热契约**——`use_raw_history=True` 会在第 1 步"
-            "一次性批量预热整段评测期（可耗时 10–200s，裁判 watchdog 独立延长不计入纯 Python 预算），"
-            "随后第 2..N 步直接命中内存缓存 `<1ms` 返回；**严禁编写包含第 1 步预热耗时的均时熔断开关**"
-            "（如 `total / calls > 2.5` 关闭 TSFM），否则在未预热的隐藏期 `model_selection` 上必然自我熔断失活！",
-            "  2. `fit_tabular(model_id, X_train, y_train, *, config=None, seed=0) -> handle` / "
-            "`predict_tabular(handle, X_test)` / `predict_tabular_batch(requests)`"
-            "（支持 `tabpfn_v2` / `tabicl_v2` / GBDT / `tabm` / `realmlp`；**批量推理要求**："
-            "在 `forecast()` 内严禁在 `for target ... for horizon ...` 嵌套循环中逐行 `(1, F)` 调用 `predict_tabular`，"
-            "须将同一句柄的全部目标拼为 `(n_targets, F)` 并跨句柄一次调用 `predict_tabular_batch`）；",
-            "  3. `fit_sequence(trainer_id, history, spec, *, config=None, seed=0) -> handle` / "
-            "`predict_sequence(handle, history_tail)`；",
-            "  4. `predict_artifact(digest, payload, *, spec=None)` / `load_artifact_tensors(digest)`。",
-            "- **`template/model_tools.json` 声明规范**：使用 `\"schema\": \"ecogym.model-tools/1\"` 声明 "
-            "`pretrained` / `trainers` / `artifacts`。"
-            "**所有 `alias` 必须为领域无关标识符**（满足 `term_problems` 校验，禁止出现任务/领域专有词）。"
-            "跨任务独立训练制品应基于列无关/角色投影特征或通道独立时序输入；"
-            "依赖特定列结构的模型请优先使用接口 ②/③ 按任务因果现训。",
-            "",
-        ]
+            mode_b_section = [
+                "## 自主调研 → 架构设计 → 自主训练（Mode B · 零预下载模型权重）",
+                "",
+                f"本轮已启用 **自主建模 Mode B 模式**（宿主硬件：{hw_label}；"
+                "裁判协议 `causal_stream/3`，无网络降权沙箱隔离；**零预下载任何外部基础模型权重**）："
+                "宿主 `model-python` 提供通用深度学习与科学计算算子底座（`torch`、`torchdiffeq`、`lightgbm`、"
+                "`xgboost`、`catboost`、`scikit-learn`、`scipy`、`safetensors`、`onnx`、`onnxruntime`）。"
+                "**自研模型训练与普通 Harness 进化并行协同**（`instructions.md`、`skills/`、`memory/`、`hooks/`、"
+                "外生特征工程、物理单调约束与在线残差融合照常演化，并在同一统计门控下配对竞争）。",
+                "",
+                f"- 外部预训练基座开关：`关闭`（纯自主设计+自训）；自主训练开关：`{'开启' if training_on else '关闭'}`"
+                + (
+                    f"（内置训练器：`{', '.join(enabled_tr[:8])}`{'…' if len(enabled_tr) > 8 else ''}；"
+                    "且完全开放自定义 `.py` 训练脚本与单任务 `fit_custom_model`）"
+                    if enabled_tr else "（完全开放自定义 `.py` 训练脚本与单任务 `fit_custom_model`）"
+                )
+                + f"；独立训练护栏：单次 ≤ `{cfg.model_train_seconds:.0f}s`，"
+                f"每代最多 `{cfg.model_max_trains_per_gen}` 次。",
+                "- **专用 MCP 工具**：",
+                "  - `list_model_tools()`：查看硬件/CUDA 状态、可用内置训练器、已有自训制品与本代剩余训练次数；",
+                "  - `train_standalone_model(name, kind, trainer_or_script, feature_schema={}, config={}, "
+                "eval_scope='fast', parent_artifact_digest='', optimization_note='')`：严格仅在训练任务 "
+                "`calibration_fit_prefix`（`ecogym.prefix-data/2`，**完整包含 `fit_future` 与 `future_columns`**）"
+                "上运行你编写的无网自定义 GPU `.py` 训练脚本（或内置训练器），导出 **Track-1 `.onnx`** 或 "
+                "**Track-2 `model_def.py` + `.safetensors`/`.npz`** 不可变无 pickle 制品，保存后**自动在 "
+                "`calibration_pre`/`calibration_uq` 上评测 OOF 增益、`err_corr`、`blend_wf_gain` 与反事实探针通过率**"
+                "并回写 `evidence/model_artifacts.md`（源码自动归档至 `evidence/trainers/`）。",
+                "- **自主调研→设计→训练→消融闭环**：",
+                "  1. **依据架构蓝图设计模型**：先读 `METHOD_RESEARCH.md` 中的 **Model Architecture Blueprints**"
+                "（过去/已知未来输入通路、归纳偏置、物理/反事实单调约束、损失函数与目标域），"
+                "在两条自主建模路径中灵活选择或组合：\n"
+                "     - **路径 A（跨任务自研制品）**：编写自定义 `.py` 脚本消费 `values` + `fit_future`，"
+                "用 `train_standalone_model(script=...)` 在 GPU 上从零训练，"
+                "导出 `.onnx` 或 `model_def.py` + `.safetensors`；\n"
+                "     - **路径 B（单任务因果现训）**：针对跨领域异构 Schema（如温室小时级气候 vs 微宇宙日级多物种），"
+                "在 `template/predictor.py` 的 `Predictor.fit(history, future=...)` 中用 "
+                "`ecogym_models.fit_custom_model` / `predict_custom_model`"
+                "（或带 `future` 的 `fit_sequence` / `fit_tabular`）"
+                "按任务从零因果现训自研神经网络/状态空间/物理约束模型。",
+                "  2. **基于实测指标跨代迭代**：每次改进已有自研制品前，先读 `evidence/model_artifacts.md`"
+                "（核查 `device_used`/`inference_track`、`wf`/`err_corr`/`blend_wf`、`probe_pass_rate`、失败避坑记录"
+                "与下游采纳状态）及 `evidence/trainers/` 历史源码，定向迭代架构/损失/单调约束，并传入 "
+                "`parent_artifact_digest` 与 `optimization_note` 记录谱系。",
+                "  3. **严格消融与探针校验**：任何写入 `template/model_tools.json` 的制品或 `fit_custom_model` 架构，"
+                "都须在 `variants/` 中用 `screen_templates` 与无该组件基线成对消融，并确保反事实探针合规；"
+                "无稳定净增益则果断移除。",
+                *gen2_ablation_lines,
+                "- **模板内 `ecogym_models` 自主建模 API**"
+                "（在 `template/predictor.py` 中直接 `import ecogym_models`）：",
+                "  1. `fit_custom_model(script_source, history, spec, *, future=None, config=None, "
+                "timeout=180.0) -> handle` / "
+                "`predict_custom_model(handle, history, spec, *, future=None)`："
+                "无网降权 GPU `model-python` 沙箱内按任务从零因果现训"
+                "自研 PyTorch/`torchdiffeq`/单调约束/状态空间模型"
+                "（脚本定义 `fit(history, spec, future=None, config=None)` 与 "
+                "`predict(weights, history, spec, future=None, meta=None)`）；",
+                "  2. `predict_artifact(digest, payload, *, future=None, spec=None)` / "
+                "`load_artifact_tensors(digest)`："
+                "调用跨任务自研无 pickle 制品"
+                "（Track-1 `.onnx` 或 Track-2 沙箱 `model_def.py` + `.safetensors`/`.npz`）；",
+                "  3. `fit_sequence(trainer_id, history, spec, *, future=None, future_columns=None, "
+                "config=None, seed=0) -> handle` / "
+                "`predict_sequence(handle, history_tail, *, future=None, future_columns=None, spec=None)`；",
+                "  4. `fit_tabular(model_id, X_train, y_train, *, config=None, seed=0) -> handle` / "
+                "`predict_tabular(handle, X_test)` / `predict_tabular_batch(requests)`"
+                "（支持 `catboost` / `tabm` / `realmlp` 等；"
+                "轻量 `lightgbm`/`xgboost`/`sklearn` 优先沙箱直调零 IPC；"
+                "多目标务必拼成 `(n_targets, F)` 并调用 `predict_tabular_batch`）。",
+                "- **`template/model_tools.json` 声明规范**：使用 `\"schema\": \"ecogym.model-tools/1\"` 声明 "
+                "`trainers` / `artifacts`。"
+                "**所有 `alias` 与 `kind` 必须为领域无关标识符**"
+                "（满足 `term_problems` 校验，禁止出现任务/领域专有词）。",
+                "",
+            ]
     return "\n".join([
         f"# 第 {generation} 代：改进 Harness",
         "",
@@ -8263,7 +8961,19 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
             else []
         ),
         *(
-            ["- 所有声明了反事实物理探针的任务必须通过探针检查（`require_probes = true`）；"]
+            [
+                (
+                    f"- 声明了反事实物理探针的任务必须通过校准探针门控（`require_probes = true`，"
+                    f"目标通过率 ≥ {float(gates.min_probe_pass_rate):.0%} 且不得较在任退步超过 "
+                    f"{float(getattr(gates, 'probe_regression_tol', 0.02)):.0%}，任何探针报错均 fail-closed；"
+                    "`check_candidate` 也会提前拦截未达标候选）；"
+                )
+                if getattr(gates, "min_probe_pass_rate", None) is not None
+                else (
+                    "- 所有声明了反事实物理探针的任务必须通过探针检查"
+                    "（`require_probes = true`，`check_candidate` 会提前拦截未通过候选）；"
+                )
+            ]
             if getattr(gates, "require_probes", False)
             else []
         ),
@@ -8733,6 +9443,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 ),
             )
             disc_extra = {"bottleneck_hint": disc_hint} if disc_hint else {}
+            if mode_b:
+                disc_extra["model_context"] = model_context
             discovery, discovery_session = _discover_methods(
                 root=discovery_root, trajectory=trajectory.with_name(discovery_root.name), runtime=runtime,
                 settings=settings, tasks=tasks, benches=benches, limits=limits, started=clock.now(), cancel=cancel,
@@ -8773,75 +9485,58 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     instructions = resources.files("ecogym.evolution").joinpath("evolver.md").read_text("utf-8")
     base, _, research = instructions.partition(METHOD_RESEARCH_MARKER)
     prompt = PROMPT
+    mode_b_training_on = bool(
+        mode_b and getattr(getattr(model_context, "config", None), "model_training_enabled", True)
+    )
     if method_research != "internal":
         gateway.on_call = observe_search
         base += "\n" + research
         if discovery is None:
             prompt += " 本代先查看 METHOD_RESEARCH.md，按所列模式调研和记录公开方法，再决定是否采用。"
+        elif mode_b_training_on:
+            prompt = (
+                "先读 METHOD_RESEARCH.md 中的独立调研交接与 Model Architecture Blueprints（模型架构蓝图），"
+                "结合数据形态与反事实探针约束直接实现并自主训练适配架构（自定义脚本或单任务现训），并保留相应依据。 "
+                + prompt
+            )
         else:
             prompt = ("先读 METHOD_RESEARCH.md 中的独立调研交接，判断哪些原理值得借鉴，并保留相应依据。"
                       "公开方法可借鉴、跳过或与内部想法组合，无需复现。 " + prompt)
         guidance = method_guidance(method_research, generation=generation, registry=method_registry,
                                    search=search_available, view=view, discovery=discovery,
-                                   search_skip_reason=search_skip_reason)
+                                   search_skip_reason=search_skip_reason,
+                                   mode_b_training=mode_b_training_on)
         (work / "METHOD_RESEARCH.md").write_text(guidance, encoding="utf-8")
         if discovery is not None:
             discovery["handoff_sha256"] = hashlib.sha256(guidance.encode("utf-8")).hexdigest()
     if mode_b:
-        base += (
-            "\n\n## 模型即工具与独立训练（Mode B）\n\n"
-            "- 本轮开启了预测模型工具模式：可调用 `list_model_tools` 查看可用预训练模型与训练器，"
-            "用 `probe_pretrained_model` 快速探测开源基座的误差相关性与因果融合潜力，"
-            "或用 `train_standalone_model` 严格基于 `calibration_fit_prefix` 独立训练无 pickle 模型制品"
-            "（失败训练自动回滚配额）。\n"
-            "- **独立训练只是工具进化分支之一（自主协同进化三步闭环，绝不强行炼丹）**："
-            "切勿把全部名额与时间耗在单次炼丹上而忽略普通 Harness 进化"
-            "（`instructions.md`、`skills/`、`memory/`、`hooks/`、外生特征工程与在线残差融合）。\n"
-            "  1. **自主决策要不要训练**：仅当经典方法、预训练基座（`forecast_tsfm`）或按任务因果现训"
-            "（`fit_tabular` / `fit_sequence`）仍存在跨任务结构性缺口时，才决定调用 `train_standalone_model`；"
-            "单任务前缀已足够独立拟合强模型时，优先使用按任务现训或预训练基座。\n"
-            "  2. **跨代优化训练过程**：需要改进已有制品时，先读取 `evidence/model_artifacts.md`"
-            "（查看 `metrics.json` 诊断、超参、失败/超时避坑记录和下游采纳/拒收状态）与 `evidence/trainers/` "
-            "中的往代自定义训练脚本，定向迭代特征、损失函数、正则化、早停或架构，并在调用 "
-            "`train_standalone_model` 时传入 `parent_artifact_digest` 与 `optimization_note` 记录演进谱系。\n"
-            "  3. **严格消融决定是否留作工具**：任何集成进候选模板的制品，都必须在 `variants/` 中用 "
-            "`screen_templates` 与**不含该制品的基线模板**做配对消融；若不能带来稳定净正增益，"
-            "务必果断从 `template/model_tools.json` 中移除。\n"
-            "- **分工况与性能守则**：\n"
-            "  - **TSFM 批预热契约（严禁含第 1 步的均时熔断）**：`forecast_tsfm(..., use_raw_history=True)` "
-            "在第 1 步一次性批量预热整个阶段（可耗时 10–200s，裁判 watchdog 独立延长），后续第 2..N 步直接命中内存缓存 "
-            "`<1ms`；**绝不可编写包含第 1 步在内的平均耗时熔断开关**（如 `avg > 2.5s` 置 `ok = False`），"
-            "否则在未预热的隐藏期 `model_selection` 上会触发自我熔断导致 TSFM 全程失活。\n"
-            "  - 高维多列连续序列使用 `chronos3_cov` / `chronos2_cov` 时请配合 `max_covariates=8`（探测默认 8）"
-            "精选 Top-K 因果协变量，避免 30+ 列预热超时；存在明显季节/工况漂移时优先采用滚动窗 TSFM + "
-            "近期在线残差校准，切勿在早期短前缀上冻结静态权重硬套后期。\n"
-            "  - **短轨迹/多孔面板任务（每单元 10–30 步）切勿因 TSFM 偏弱而放弃 Mode B**："
-            "TSFM 在极短轨迹上偏弱属预期物理规律，此类任务应优先调用 `probe_pretrained_model('tabpfn_v2')` 与 "
-            "`probe_pretrained_model('tabicl_v2')`（保留原生 NaN + 跨目标/时距批量推理），"
-            "或使用 `fit_tabular` + `predict_tabular_batch` 批量推理。\n"
-            "  - 跨任务/多工况独立制品用于下游预测时，务必搭配**严格因果分段块 OOF 门控**与任务本地残差融合"
-            "以防外推工况负迁移。\n"
-            "  - `tabpfn_v2` / `tabicl_v2` 适合小样本/短面板/低频或批量推理任务；对 500+ 起点流式任务切勿逐起点"
-            "单行无批调用，优先选用 `predict_tabular_batch` 或 `catboost` / `lightgbm` / `tabm` / `realmlp`。\n"
-            "- 模板中通过 `template/model_tools.json`（`schema: \"ecogym.model-tools/1\"`）与 `import ecogym_models` "
-            "调用模型工具；所有 `alias` 与制品名称必须保持领域无关以通过 `term_problems` 校验。\n"
-            "- **自定义 `.py` 独立训练脚本完整契约**"
+        pretrained_on = bool(getattr(getattr(model_context, "config", None), "model_pretrained_enabled", False))
+        custom_trainer_contract = (
+            "- **自定义 `.py` 独立训练脚本完整契约（`ecogym.prefix-data/2`）**"
             "（传给 `train_standalone_model(..., trainer_or_script='train_my_model.py')`）：\n"
-            "  - 宿主在无网沙箱内以 `model-python -I -B trainer.py --data-dir <dir> --output-dir <dir> "
+            "  - 宿主在无网降权 GPU/CPU 沙箱内以 `model-python -I -B trainer.py --data-dir <dir> --output-dir <dir> "
             "--config <path>` 运行（同时注入 `ECOGYM_TRAIN_DATA_DIR` / `ECOGYM_TRAIN_OUTPUT_DIR` / "
             "`ECOGYM_TRAIN_CONFIG`）；**严禁 `import ecogym`**（不在 `sys.path` 中），仅可使用标准库与 "
-            "`numpy`/`scipy`/`torch`/`lightgbm`/`xgboost`/`catboost`/`safetensors`。\n"
-            "  - `<data-dir>/manifest.json` 结构：`{\"schema\": \"ecogym.prefix-data/1\", \"tasks\": "
-            "[{\"task_id\", \"stage\", \"step\", \"columns\", \"spec\", \"rows\", \"npz\"}]}`；各 "
-            "`task_XXX.npz` 含 `time`（1D int64）与 `values`（2D float64，列与 `columns` 对齐）。\n"
-            "  - `<output-dir>` 须至少写入一个无 pickle 权重文件"
-            "（`.safetensors` / `.npz` / `.cbm` / `.ubj` / `.lgb`，禁止 `.pkl`/`.pt`/`.pth`/`.joblib`），"
-            "可同时写入多个安全辅助权重文件及可选 `metrics.json`；制品入库后可在 `predictor.py` 中用 "
-            "`ecogym_models.load_artifact_tensors(DIGEST)`"
-            "（张量键与 shape 自动记录于 `evidence/model_artifacts.md`）或 "
-            "`ecogym_models.predict_artifact(DIGEST, ...)` 调用。\n"
-            "  - 最小可运行自定义训练脚本模板（纯 NumPy 零额外依赖；在 `model-python` 下亦可用 "
-            "`safetensors.numpy.save_file` 保存 `.safetensors`）：\n"
+            "`numpy`/`scipy`/`torch`/`torchdiffeq`/`lightgbm`/`xgboost`/`catboost`/`safetensors`/`onnx`。\n"
+            "  - `<data-dir>/manifest.json` 结构：`{\"schema\": \"ecogym.prefix-data/2\", \"tasks\": "
+            "[{\"task_id\", \"stage\", \"step\", \"columns\", \"future_columns\", \"has_future\", "
+            "\"spec\", \"rows\", \"npz\"}]}`；\n"
+            "    各 `task_XXX.npz` 含 `time`（1D int64）、`values`（2D float64，列与 `columns` 对齐），"
+            "且在 `has_future=true` 时含 **`fit_future`（3D float64 `(rows, max_h, len(future_columns))`，"
+            "越界严格为 NaN）**。\n"
+            "  - `<output-dir>` 支持**双轨无 pickle 安全导出**（禁止 `.pkl`/`.pt`/`.pth`/`.joblib`）：\n"
+            "    - **轨 1（`.onnx`）**：直接导出标准计算图 `.onnx` 权重文件，"
+            "宿主以 `onnxruntime` 推理并自动跑 OOF + 反事实探针评测；\n"
+            "    - **轨 2（`model_def.py` + `.safetensors`/`.npz`）**：复杂物理/Neural ODE/受控状态空间架构可同时写入 "
+            "`model_def.py`（定义顶层 `def predict(weights_path, arrays, manifest, spec)`，其中 `arrays` 含 "
+            "`history_tail`、`values` 及可选 `future`）与 `.safetensors`/`.npz` 权重，"
+            "宿主在无网降权沙箱内执行前向并自动跑 OOF + 反事实探针评测；\n"
+            "    - 务必在 `<output-dir>/metrics.json` 中写入 `device_used`（`'cuda'`/`'cpu'`）与 "
+            "`train_loss`/`val_loss` 等诊断；"
+            "评测后的 `wf`/`err_corr`/`blend_wf`/`probe_pass_rate`/`device_used`/`inference_track` 会自动持久化至 "
+            "`evidence/model_artifacts.md`。\n"
+            "  - 最小可运行自定义训练脚本模板（含 `fit_future` 读取、GPU 设备检测与 "
+            "Track-2 `model_def.py` + `.npz` 导出）：\n"
             "```python\n"
             "import argparse, json\n"
             "from pathlib import Path\n"
@@ -8851,20 +9546,129 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             "ap.add_argument('--output-dir', required=True)\n"
             "ap.add_argument('--config', required=True)\n"
             "args = ap.parse_args()\n"
-            "manifest = json.loads((Path(args.data_dir) / 'manifest.json').read_text())\n"
+            "data_dir, out_dir = Path(args.data_dir), Path(args.output_dir)\n"
+            "manifest = json.loads((data_dir / 'manifest.json').read_text())\n"
             "cfg = json.loads(Path(args.config).read_text())\n"
-            "# 遍历 manifest['tasks'] 读取 np.load(Path(args.data_dir) / t['npz'], allow_pickle=False)['values'] 训练\n"
-            "weights = {'w': np.zeros((4, 1), dtype=np.float32), 'b': np.zeros((1,), dtype=np.float32)}\n"
-            "np.savez(Path(args.output_dir) / 'weights.npz', **weights)\n"
-            "diag = {'tasks': len(manifest['tasks']), 'train_loss': 0.0, 'val_loss': 0.0}\n"
-            "(Path(args.output_dir) / 'metrics.json').write_text(json.dumps(diag))\n"
+            "try:\n"
+            "    import torch\n"
+            "    device_used = 'cuda' if torch.cuda.is_available() else 'cpu'\n"
+            "except Exception:\n"
+            "    device_used = 'cpu'\n"
+            "# 遍历 manifest['tasks']：d = np.load(data_dir / t['npz'], allow_pickle=False)\n"
+            "# values = d['values']  # (T, C)\n"
+            "# fit_future = d['fit_future'] if t.get('has_future') else None  # (T, max_h, C_fut)\n"
+            "np.savez(out_dir / 'weights.npz', bias=np.zeros((1,), dtype=np.float32))\n"
+            "(out_dir / 'model_def.py').write_text(\n"
+            "    'import numpy as np\\n'\n"
+            "    'def predict(weights_path, arrays, manifest, spec):\\n'\n"
+            "    '    vals = np.asarray(arrays[\"history_tail\"], dtype=np.float64)\\n'\n"
+            "    '    cols = [c[\"name\"] for c in (spec.get(\"columns\") or [])]\\n'\n"
+            "    '    cidx = {c: i for i, c in enumerate(cols)}\\n'\n"
+            "    '    out = {}\\n'\n"
+            "    '    for t in spec.get(\"targets\", []):\\n'\n"
+            "    '        col = vals[:, cidx[t]] if t in cidx else np.zeros(1)\\n'\n"
+            "    '        fin = col[np.isfinite(col)]\\n'\n"
+            "    '        last = float(fin[-1]) if fin.size else 0.0\\n'\n"
+            "    '        out[t] = [last for _ in spec.get(\"horizons\", [])]\\n'\n"
+            "    '    return out\\n'\n"
+            ")\n"
+            "diag = {'tasks': len(manifest['tasks']), 'device_used': device_used, 'train_loss': 0.0, 'val_loss': 0.0}\n"
+            "(out_dir / 'metrics.json').write_text(json.dumps(diag))\n"
             "```\n"
         )
-        prompt += (
-            " 本轮已开启 Mode B 模型工具模式，请自主决定是否调用 list_model_tools / probe_pretrained_model / "
-            "train_standalone_model（迭代历史制品时先看 evidence/model_artifacts.md 与 evidence/trainers/，"
-            "集成制品前务必与无制品基线做 screen_templates 消融），并与普通 Harness 进化协同推进。"
-        )
+        if pretrained_on:
+            base += (
+                "\n\n## 模型即工具与独立训练（Mode B）\n\n"
+                "- 本轮开启了预测模型工具模式：可调用 `list_model_tools` 查看可用预训练模型与训练器，"
+                "用 `probe_pretrained_model` 快速探测开源基座的误差相关性与因果融合潜力"
+                "（含已知未来协变量的时序任务自动启用 `use_known_future=True`），"
+                "或用 `train_standalone_model` 严格基于 `calibration_fit_prefix`（含 `fit_future`）"
+                "独立训练无 pickle 模型制品（失败训练自动回滚配额）。\n"
+                "- **独立训练只是工具进化分支之一（自主协同进化三步闭环，绝不强行炼丹）**："
+                "切勿把全部名额与时间耗在单次炼丹上而忽略普通 Harness 进化"
+                "（`instructions.md`、`skills/`、`memory/`、`hooks/`、外生特征工程与在线残差融合）。\n"
+                "  1. **自主决策要不要训练**：仅当经典方法、预训练基座（`forecast_tsfm`）或按任务因果现训"
+                "（`fit_custom_model` / `fit_tabular` / `fit_sequence`）仍存在跨任务结构性缺口时，"
+                "才决定调用 `train_standalone_model`；"
+                "单任务前缀已足够独立拟合强模型时，优先使用按任务现训或预训练基座。\n"
+                "  2. **跨代优化训练过程**：需要改进已有制品时，先读取 `evidence/model_artifacts.md`"
+                "（查看 `metrics.json` 诊断、超参、失败/超时避坑记录和下游采纳/拒收状态）与 `evidence/trainers/` "
+                "中的往代自定义训练脚本，定向迭代特征、损失函数、正则化、早停或架构，并在调用 "
+                "`train_standalone_model` 时传入 `parent_artifact_digest` 与 `optimization_note` 记录演进谱系。\n"
+                "  3. **严格消融决定是否留作工具**：任何集成进候选模板的制品，都必须在 `variants/` 中用 "
+                "`screen_templates` 与**不含该制品的基线模板**做配对消融；若不能带来稳定净正增益，"
+                "务必果断从 `template/model_tools.json` 中移除。\n"
+                "- **分工况与性能守则**：\n"
+                "  - **TSFM 批预热契约（严禁含第 1 步的均时熔断）**：`forecast_tsfm(..., use_raw_history=True)` "
+                "在第 1 步一次性批量预热整个阶段（可耗时 10–200s，裁判 watchdog 独立延长），"
+                "后续第 2..N 步直接命中内存缓存 "
+                "`<1ms`；**绝不可编写包含第 1 步在内的平均耗时熔断开关**（如 `avg > 2.5s` 置 `ok = False`），"
+                "否则在未预热的隐藏期 `model_selection` 上会触发自我熔断导致 TSFM 全程失活。\n"
+                "  - 高维多列连续序列使用 `chronos3_cov` / `chronos2_cov` 时请配合 `max_covariates=8`"
+                "（已知未来任务默认 `use_known_future=True`）精选 Top-K 因果协变量，避免 30+ 列预热超时；"
+                "存在明显季节/工况漂移时优先采用滚动窗 TSFM + "
+                "近期在线残差校准，切勿在早期短前缀上冻结静态权重硬套后期。\n"
+                "  - **短轨迹/多孔面板任务（每单元 10–30 步）切勿因 TSFM 偏弱而放弃 Mode B**："
+                "TSFM 在极短轨迹上偏弱属预期物理规律，此类任务应优先调用 `probe_pretrained_model('tabpfn_v2')` 与 "
+                "`probe_pretrained_model('tabicl_v2')`（保留原生 NaN + 跨目标/时距批量推理），"
+                "或使用 `fit_tabular` + `predict_tabular_batch` 批量推理。\n"
+                "  - 跨任务/多工况独立制品用于下游预测时，务必搭配**严格因果分段块 OOF 门控**与任务本地残差融合"
+                "以防外推工况负迁移。\n"
+                "  - `tabpfn_v2` / `tabicl_v2` 适合小样本/短面板/低频或批量推理任务；对 500+ 起点流式任务切勿逐起点"
+                "单行无批调用，优先选用 `predict_tabular_batch` 或 `catboost` / `lightgbm` / `tabm` / `realmlp`。\n"
+                "- 模板中通过 `template/model_tools.json`（`schema: \"ecogym.model-tools/1\"`）与 "
+                "`import ecogym_models` "
+                "调用模型工具；所有 `alias` 与制品名称必须保持领域无关以通过 `term_problems` 校验。\n"
+                + custom_trainer_contract
+            )
+            prompt += (
+                " 本轮已开启 Mode B 模型工具模式，请自主决定是否调用 list_model_tools / probe_pretrained_model / "
+                "train_standalone_model（迭代历史制品时先看 evidence/model_artifacts.md 与 evidence/trainers/，"
+                "集成制品前务必与无制品基线做 screen_templates 消融），并与普通 Harness 进化协同推进。"
+            )
+        else:
+            base += (
+                "\n\n## 自主建模与自研架构训练（Mode B · 零预下载权重）\n\n"
+                "- 本轮开启了 **自主设计 + 自主训练 Mode B 模式**（**零预下载任何外部基础模型权重**）："
+                "可调用 `list_model_tools` 查看硬件/CUDA 算力、可用内置训练器与已有自训制品，并基于 "
+                "`METHOD_RESEARCH.md` 产出的 **Model Architecture Blueprints（模型架构蓝图）**"
+                "自主实现并训练领域/世界模型架构。\n"
+                "- **两条自主模型进化路径（与普通 Harness 进化并行协同）**：\n"
+                "  1. **跨任务自主训练制品（`train_standalone_model(script=...)`）**：编写无网 GPU Python 脚本读取 "
+                "`values` + `fit_future`（`ecogym.prefix-data/2`），实现带过去/未来双通路与物理单调约束的架构"
+                "（如 TiDE / N-BEATSx / TFT / 受控 Neural ODE / 状态空间 / GBDT 混合），导出 **Track-1 `.onnx`** 或 "
+                "**Track-2 `model_def.py` + `.safetensors`/`.npz`**；"
+                "宿主会自动在 `calibration_pre`/`calibration_uq` "
+                "上评测 OOF 增益、`err_corr`、`blend_wf_gain` 与反事实探针通过率"
+                "并写回 `evidence/model_artifacts.md`。\n"
+                "  2. **单任务因果自研现训（`template/predictor.py` 内调用 `ecogym_models.fit_custom_model`）**："
+                "针对跨领域异构 Schema（目标数、步长、控制变量结构差异大），"
+                "可在 `Predictor.fit(history, future=...)` 中通过 "
+                "`ecogym_models.fit_custom_model(script_source, history, spec, future=..., "
+                "config=..., timeout=180.0)` + "
+                "`predict_custom_model(handle, history, spec, future=...)` "
+                "在隔离 GPU `model-python` 沙箱中针对当前任务从零因果现训，"
+                "或结合带 `future` 的 `fit_sequence` / `fit_tabular` + `predict_tabular_batch`。\n"
+                "- **跨代基于定量实证迭代与严格消融**：\n"
+                "  - 改进已有自研制品前，先读 `evidence/model_artifacts.md`（查看 `device_used`/`inference_track`、"
+                "`wf`/`err_corr`/`blend_wf`、`probe_pass_rate`、失败/超时避坑记录及下游状态）与 `evidence/trainers/` "
+                "历史源码，传入 `parent_artifact_digest` 与 `optimization_note` 记录演进谱系。\n"
+                "  - 任何集成进候选模板的自研制品或 `fit_custom_model` 架构，"
+                "都须在 `variants/` 中用 `screen_templates` "
+                "与不含该组件的基线成对消融，并验证反事实单调性探针合规；无稳定净增益则果断移除。\n"
+                "  - 跨任务独立制品用于下游预测时，搭配严格因果分段块 OOF 门控与本地残差校准以防外推负迁移。\n"
+                "- 模板中通过 `template/model_tools.json`（`schema: \"ecogym.model-tools/1\"`）与 "
+                "`import ecogym_models` "
+                "声明和调用模型工具；所有 `alias` 与制品名称必须保持领域无关以通过 `term_problems` 校验。\n"
+                + custom_trainer_contract
+            )
+            prompt += (
+                " 本轮已开启 Mode B 自主建模与自训模式（零预下载模型权重），请先结合 METHOD_RESEARCH.md 架构蓝图与 "
+                "list_model_tools 算力信息，自主编写并训练模型架构（train_standalone_model 导出 .onnx 或 "
+                "model_def.py + .safetensors，或在 template/predictor.py 中演化单任务 fit_custom_model），"
+                "迭代旧制品时先看 evidence/model_artifacts.md 与 evidence/trainers/，"
+                "集成前务必用 screen_templates 做严格消融。"
+            )
     (work / "AGENTS.md").write_text(base, encoding="utf-8")
     if mode_b:
         from ..episodes.models import install_pyshim
