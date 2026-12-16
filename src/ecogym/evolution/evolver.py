@@ -7202,7 +7202,10 @@ class EvolverTools:
 
             safe_acq_fn = getattr(_sandbox_mod, "_safe_acquired_models_dir", None)
             if callable(safe_acq_fn):
-                safe_acq_path = safe_acq_fn()
+                try:
+                    safe_acq_path = safe_acq_fn(must_exist=False)
+                except TypeError:
+                    safe_acq_path = safe_acq_fn()
                 eff_acq_dir = str(safe_acq_path) if safe_acq_path is not None else ""
             else:
                 eff_acq_dir = acq_dir

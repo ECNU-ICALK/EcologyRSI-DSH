@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
 import os
@@ -224,6 +225,21 @@ def _make_fake_acquire_module(base_dir: Path) -> tuple[types.ModuleType, dict[st
     mod.download_model_weights = download_model_weights  # type: ignore[attr-defined]
     mod._state = state  # type: ignore[attr-defined]
     return mod, calls
+
+
+@contextlib.contextmanager
+def _patch_acquire_module(fake_acq: types.ModuleType, *, acq_dir: Path | None = None):
+    """Patch both ``sys.modules`` and the parent package attribute so ``from ..models import acquire`` always hooks."""
+
+    import ecogym.episodes.models as models_pkg
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch.dict(sys.modules, {"ecogym.episodes.models.acquire": fake_acq}))
+        stack.enter_context(patch.object(models_pkg, "acquire", fake_acq, create=True))
+        if acq_dir is not None:
+            acq_dir.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(patch.dict(os.environ, {"ECOGYM_ACQUIRED_MODELS_DIR": str(acq_dir)}))
+        yield
 
 
 class _ProvenanceArtifactStore(ArtifactStore):
@@ -474,7 +490,7 @@ class EvolverAcquisitionToolsTests(unittest.TestCase):
             self.assertIn("download_model_weights", on_names)
 
             with (
-                patch.dict(sys.modules, {"ecogym.episodes.models.acquire": fake_acq}),
+                _patch_acquire_module(fake_acq, acq_dir=acq_root),
                 patch("ecogym.episodes.models.catalog.invalidate_capability_cache") as mock_inv,
             ):
                 pkg_res = tools.install_model_package(
@@ -628,12 +644,29 @@ class EvolverAcquisitionToolsTests(unittest.TestCase):
             )
 
             with (
-                patch.dict(sys.modules, {"ecogym.episodes.models.acquire": fake_acq}),
+                _patch_acquire_module(fake_acq, acq_dir=acq_root),
                 patch.dict(os.environ, {"HF_TOKEN": "hf_secret_never_leak", "HUGGING_FACE_HUB_TOKEN": "hf_secret_2"}),
             ):
                 res1 = tools.train_standalone_model("adapter_v1", "custom_adapter", "train_declared.py")
                 res2 = tools.train_standalone_model("adapter_v2", "custom_adapter", "train_implicit.py")
                 res3 = tools.train_standalone_model("scratch_v1", "custom_neural", "train_scratch.py")
+
+            # Verify _safe_acquired_models_dir is invoked with must_exist=False so config.json matches env
+            from ecogym.episodes import sandbox as sandbox_mod
+
+            seen_must_exist: list[bool] = []
+
+            def fake_safe_acq(*, must_exist: bool = True):
+                seen_must_exist.append(must_exist)
+                return None if must_exist else acq_root.resolve()
+
+            with (
+                _patch_acquire_module(fake_acq, acq_dir=acq_root),
+                patch.object(sandbox_mod, "_safe_acquired_models_dir", fake_safe_acq, create=True),
+            ):
+                res4 = tools.train_standalone_model("scratch_v2", "custom_neural", "train_scratch.py")
+            self.assertTrue(res4["ok"])
+            self.assertIn(False, seen_must_exist)
 
             self.assertTrue(res1["ok"])
             self.assertTrue(res2["ok"])
@@ -750,7 +783,7 @@ class NeutralPromptsDiscoveryAndWorkspaceTests(unittest.TestCase):
                 tasks=lambda _side="train": [bench.task],
             )
             with (
-                patch.dict(sys.modules, {"ecogym.episodes.models.acquire": fake_acq}),
+                _patch_acquire_module(fake_acq, acq_dir=acq_root),
                 patch.dict(os.environ, {"ECOGYM_HOME": str(root / "home"), "ECOGYM_SCRATCH": str(root / "scratch")}),
                 patch.object(evolver, "discover_runtime", return_value=fake_rt),
                 patch.object(evolver, "make_gateway", return_value=fake_gw),
@@ -961,7 +994,7 @@ class NeutralPromptsDiscoveryAndWorkspaceTests(unittest.TestCase):
             fake_acq, _ = _make_fake_acquire_module(acq_root)
 
             # Empty registry: still documents offline lookup APIs + zero pre-download
-            with patch.dict(sys.modules, {"ecogym.episodes.models.acquire": fake_acq}):
+            with _patch_acquire_module(fake_acq, acq_dir=acq_root):
                 tb_empty = task_brief(
                     bench,
                     {"scored_days": 10},
@@ -984,7 +1017,7 @@ class NeutralPromptsDiscoveryAndWorkspaceTests(unittest.TestCase):
             # Populated registry: TASK.md lists acquired packages & downloaded repos explicitly
             fake_acq.install_model_package(["open-cov-lib>=0.2"], model_python=Path(sys.executable), reason="r")
             fake_acq.download_model_weights("open-org/cov-net-base", revision="v1", reason="r")
-            with patch.dict(sys.modules, {"ecogym.episodes.models.acquire": fake_acq}):
+            with _patch_acquire_module(fake_acq, acq_dir=acq_root):
                 tb_pop = task_brief(
                     bench,
                     {"scored_days": 10},
