@@ -40,7 +40,7 @@ import traceback
 import uuid
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields, is_dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -128,9 +128,11 @@ EVOLVE_FIELDS = {"harness": str, "generations": _int, "candidates": _int, "repea
                  "template_fast_track": _flag, "auto_fast_track": _flag, "early_prune": _flag,
                  "beam_width": _int, "reuse_incumbent": _flag,
                  "use_prior_runs": _flag, "relay_stages": _int, "relay_batch": _int, "relay_candidates": _int,
-                 "model_tools_enabled": _flag, "model_pretrained_enabled": _flag, "model_training_enabled": _flag,
+                 "model_tools_enabled": _flag, "model_acquire_enabled": _flag,
+                 "model_pretrained_enabled": _flag, "model_training_enabled": _flag,
                  "enabled_models": _id_tuple, "model_device": str, "model_train_seconds": _float,
                  "model_max_trains_per_gen": _int}
+DEFAULT_MODEL_ACQUIRE_ENABLED = True
 DEFAULT_MODEL_PRETRAINED_ENABLED = False
 DEFAULT_MODEL_TRAINING_ENABLED = True
 LIMIT_FIELDS = {"fit_seconds": _float, "forecast_seconds": _float, "total_seconds": _float}
@@ -977,6 +979,7 @@ class Service:
         from .task.suite import suite_specs
 
         defaults = asdict(EvolveConfig(suite=""))
+        defaults["model_acquire_enabled"] = DEFAULT_MODEL_ACQUIRE_ENABLED
         defaults["model_pretrained_enabled"] = DEFAULT_MODEL_PRETRAINED_ENABLED
         defaults["model_training_enabled"] = DEFAULT_MODEL_TRAINING_ENABLED
         try:
@@ -1195,6 +1198,11 @@ class Service:
             try:
                 values = {key: kind(body[key]) for key, kind in EVOLVE_FIELDS.items()
                           if body.get(key) not in (None, "")}
+                mt_enabled = bool(values.get("model_tools_enabled", False))
+                values.setdefault(
+                    "model_acquire_enabled",
+                    DEFAULT_MODEL_ACQUIRE_ENABLED if mt_enabled else False,
+                )
                 values.setdefault("model_pretrained_enabled", DEFAULT_MODEL_PRETRAINED_ENABLED)
                 values.setdefault("model_training_enabled", DEFAULT_MODEL_TRAINING_ENABLED)
                 raw_limits = dict(body.get("limits")) if isinstance(body.get("limits"), dict) else {}
@@ -1224,6 +1232,10 @@ class Service:
                         f"请先拉取或放置数据后再启动 / Fetch or place data before starting: {'; '.join(hints)}",
                     )
                 values.setdefault("repeats", suite.repeats)  # the suite's design
+                if is_dataclass(EvolveConfig) and "model_acquire_enabled" not in {
+                    f.name for f in fields(EvolveConfig)
+                }:
+                    values.pop("model_acquire_enabled", None)
                 config = EvolveConfig(suite=str(body["suite"]), method_registry=environ.get("ECOGYM_METHOD_REGISTRY"),
                                       **values)
                 evolution = Evolution(config, self.ledger_path)

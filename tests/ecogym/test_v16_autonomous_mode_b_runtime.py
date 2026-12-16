@@ -380,8 +380,10 @@ class ConfigCatalogAndArtifactOpennessTests(unittest.TestCase):
         core_pkgs = set(MODEL_PROFILES["core"])
         self.assertTrue(required_ops.issubset(core_pkgs), core_pkgs)
         self.assertEqual(MODEL_PROFILES["core"], GENERIC_OPERATOR_PACKAGES)
-        # Zero pretrained foundation packages in core profile!
-        for pre_pkg in ("chronos-forecasting", "tabicl", "tabpfn", "timesfm", "tirex-2", "huggingface_hub"):
+        # huggingface_hub is included strictly as the on-demand download client;
+        # still ZERO pretrained foundation model packages in core profile!
+        self.assertIn("huggingface_hub", MODEL_PROFILES["core"])
+        for pre_pkg in ("chronos-forecasting", "tabicl", "tabpfn", "timesfm", "tirex-2"):
             self.assertFalse(any(pre_pkg in p for p in MODEL_PROFILES["core"]), f"unexpected {pre_pkg} in core")
         self.assertTrue(any("chronos-forecasting" in p for p in OPTIONAL_PRETRAINED_PACKAGES))
 

@@ -414,6 +414,7 @@ class EvolveConfig:
     relay_batch: int = 0  # tasks per relay stage (0: auto stratified ceil(tasks / relay_stages))
     relay_candidates: int = 0  # candidates explored per relay stage (0: auto >= max(2, beam_width+1 if >1))
     model_tools_enabled: bool = False  # Mode A (False, default): pure Harness; Mode B (True): autonomous training
+    model_acquire_enabled: bool = True  # Mode B: allow agent-chosen dynamic framework/weight acquisition on host
     model_pretrained_enabled: bool = False  # Mode B: opt-in external pretrained TSFM / TabFM ablation
     model_training_enabled: bool = True  # Mode B: allow per-task causal training & standalone model training
     enabled_models: tuple[str, ...] = ()  # Mode B allowlist of model/trainer IDs (empty = all allowed)
@@ -435,6 +436,7 @@ class EvolveConfig:
                 self.reuse_incumbent,
                 self.early_prune,
                 self.model_tools_enabled,
+                self.model_acquire_enabled,
                 self.model_pretrained_enabled,
                 self.model_training_enabled,
             )
@@ -3263,7 +3265,12 @@ class Evolution:
                     else self._ensure_model_context(run_id, generation=generation)
                 )
                 ev_extra: dict[str, Any] = (
-                    {"model_context": model_context} if model_context is not None else {}
+                    {
+                        "model_context": model_context,
+                        "model_acquire_enabled": bool(getattr(config, "model_acquire_enabled", True)),
+                    }
+                    if model_context is not None
+                    else {}
                 )
                 outcome = run_evolver(
                     run_id=run_id, generation=generation, incumbent=incumbent, suite=self.suite,
@@ -4870,6 +4877,7 @@ class Evolution:
                 model=self.config.model, reasoning_effort=active_effort, label=label, limits=self.config.limits,
                 timeouts=self.config.timeouts, expert_until=snapshot.until, local_selection=self.config.local_selection,
                 model_tools_enabled=self._model_tools_enabled(),
+                model_acquire_enabled=bool(getattr(self.config, "model_acquire_enabled", True)),
                 model_pretrained_enabled=bool(getattr(self.config, "model_pretrained_enabled", False)),
                 model_training_enabled=bool(getattr(self.config, "model_training_enabled", True)),
                 enabled_models=tuple(getattr(self.config, "enabled_models", ())),

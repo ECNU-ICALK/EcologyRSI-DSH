@@ -162,6 +162,7 @@ def _episode_prompt(start: dict[str, Any] | None, *, model_context: Any | None =
         )
     if model_context is not None and getattr(model_context, "enabled", False):
         cfg = getattr(model_context, "config", None)
+        acquire_on = bool(getattr(cfg, "model_acquire_enabled", True))
         pretrained_on = bool(getattr(cfg, "model_pretrained_enabled", False))
         training_on = bool(getattr(cfg, "model_training_enabled", True))
         dev = str(getattr(cfg, "model_device", "auto") or "auto")
@@ -203,11 +204,19 @@ def _episode_prompt(start: dict[str, Any] | None, *, model_context: Any | None =
             )
         elif training_on:
             trainer_clause = f"可用内置训练器：{preview_str}；" if preview_str else ""
+            acquire_clause = (
+                "若外循环智能体已按需动态安装开源框架或下载本地权重，还可通过 "
+                "`ecogym_models.list_acquired_models()` / `acquired_model_path(repo_id)` "
+                "在无网 GPU 沙箱内离线加载并封装、微调或集成；"
+                if acquire_on
+                else ""
+            )
             text += (
                 f" 【已启用 Mode B 自主建模与自训工具 `ecogym_models`（宿主硬件：{hw_desc}；零预下载基座权重）】"
                 f"宿主无网隔离 `model-python` 算子底座（PyTorch/torchdiffeq/GBDT/ONNX/SafeTensors）已就绪"
                 f"（{trainer_clause}详见 TASK.md 底部），**未预下载任何外部预训练模型**；"
                 "可直接 `import ecogym_models` 复用自训模型制品（`predict_artifact` / `load_artifact_tensors`），"
+                f"{acquire_clause}"
                 "或在 `Predictor.fit(history, future=...)` 中用 `fit_custom_model` / `predict_custom_model`"
                 "（或带 `future` 的 `fit_sequence` / `fit_tabular`）从零因果现训自研架构并与轻量模型融合验证。"
             )
@@ -365,6 +374,7 @@ class EpisodeConfig:
     expert_until: int | None = None  # expert guidance recorded up to this ledger sequence number (None: all)
     local_selection: str = DEFAULT_LOCAL_SELECTION
     model_tools_enabled: bool = False
+    model_acquire_enabled: bool = True
     model_pretrained_enabled: bool = False
     model_training_enabled: bool = True
     enabled_models: tuple[str, ...] = ()
@@ -377,6 +387,7 @@ class EpisodeConfig:
         from .models import parse_id_tuple, validate_model_tools_config
 
         object.__setattr__(self, "model_tools_enabled", bool(self.model_tools_enabled))
+        object.__setattr__(self, "model_acquire_enabled", bool(self.model_acquire_enabled))
         object.__setattr__(self, "model_pretrained_enabled", bool(self.model_pretrained_enabled))
         object.__setattr__(self, "model_training_enabled", bool(self.model_training_enabled))
         object.__setattr__(self, "enabled_models", parse_id_tuple(self.enabled_models))

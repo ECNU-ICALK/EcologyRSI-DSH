@@ -2474,7 +2474,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       "data_atlas.md": "全域数据图谱", "experience_bank.md": "经验库", "attribution_ledger.md": "四维归因账本",
       "trial_journal.md": "试验日志", "lineage_chain.md": "演化谱系", "innovations.md": "踏脚石池",
       "crossover_brief.md": "交叉简报", "lessons.md": "内循环笔记", "contrasts.md": "回合对照",
-      "prior_runs.md": "以往运行", "expert.md": "专家意见", "model_artifacts.md": "独立模型制品与避坑记忆" };
+      "prior_runs.md": "以往运行", "expert.md": "专家意见", "model_artifacts.md": "独立模型制品与避坑记忆",
+      "acquired_resources.md": "动态获取的框架与权重" };
     const whereText = (where) => (where[0] ? `线程 ${where[0] + 1} 第 ${where[1]} 步` : `第 ${where[1]} 步`);
 
     function readText(item) {
@@ -4800,6 +4801,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     /** Dual-mode model-tool defaults, status tags, and fallback catalog when catalog.model_tools is absent. */
     const MODEL_TOOL_DEFAULTS = {
       model_tools_enabled: false,
+      model_acquire_enabled: true,
       model_pretrained_enabled: false,
       model_training_enabled: true,
       enabled_models: [],
@@ -4886,16 +4888,24 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
 
     function modelToolsSummary(config) {
       if (!config?.model_tools_enabled) return "纯 Harness 模式（不训练/不调用外部模型）";
+      const acquireOn = config.model_acquire_enabled !== false;
       const pretrainedOn = config.model_pretrained_enabled === true;
       const trainingOn = config.model_training_enabled !== false;
       const modes = [
-        trainingOn ? (pretrainedOn ? "自主设计并训练" : "Mode B 自主设计并训练模型工具（默认，无预下载基座）") : null,
-        pretrainedOn ? "可选消融：启用外部预训练基座（Chronos/TabPFN 等）" : null,
+        trainingOn
+          ? (pretrainedOn
+            ? "Mode B 自主模型工具"
+            : (acquireOn
+              ? "Mode B 自主模型工具（不预下载任何模型，自主设计训练或按需安装框架/下载权重）"
+              : "Mode B 自主模型工具（仅自研训练，关闭按需安装与下载）"))
+          : null,
+        acquireOn && (!trainingOn || pretrainedOn) ? "允许按需安装框架与下载权重" : null,
+        pretrainedOn ? "可选消融：启用预置外部基座封装" : null,
       ].filter(Boolean);
       const chosen = normalizeIdList(config.enabled_models);
       const poolText = chosen.length
         ? chosen.join("、")
-        : (pretrainedOn ? "后端全部已就绪模型工具" : "通用算子底座（无预下载基座）");
+        : (pretrainedOn ? "后端全部已就绪模型工具" : "通用算子底座（不预下载任何模型）");
       const device = config.model_device || "auto";
       const trainSec = isNum(Number(config.model_train_seconds)) ? Number(config.model_train_seconds) : 300;
       const maxTrains = isNum(Number(config.model_max_trains_per_gen)) ? Number(config.model_max_trains_per_gen) : 3;
@@ -5208,6 +5218,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const extraFilesList = Array.isArray(detail.extra_files)
         ? detail.extra_files
         : (detail.extra_files && typeof detail.extra_files === "object" ? Object.keys(detail.extra_files) : []);
+      const acquiredModels = Array.isArray(detail.acquired_models) ? detail.acquired_models : [];
+      const acquiredPackages = Array.isArray(detail.acquired_packages) ? detail.acquired_packages : [];
       const hasTrainerSrc = Boolean(
         detail.trainer_source_file || detail.has_trainer_source || detail.trainer_source_sha256 || detail.trainer_source,
       );
@@ -5246,6 +5258,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         ["训练任务 (train_tasks)", tasks.length ? tasks.join("、") : "–"],
         ["权重文件", detail.weights_file ? h(Mono, null, detail.weights_file) : "–"],
         ...(extraFilesList.length ? [["附加文件", extraFilesList.map((ef, i) => h(Fragment, { key: ef }, i ? "、" : "", h(Mono, null, ef)))]] : []),
+        ...(acquiredPackages.length ? [["动态安装框架", acquiredPackages.map((pkg, i) => h(Fragment, { key: pkg }, i ? "、" : "", h(Mono, null, pkg)))]] : []),
+        ...(acquiredModels.length ? [["动态下载权重", acquiredModels.map((m, i) => h(Fragment, { key: m?.repo_id || i }, i ? "、" : "", h(Mono, null, m?.repo_id || String(m))))]] : []),
         ["权重 SHA-256", detail.weights_sha256 ? h(Mono, null, detail.weights_sha256) : "–"],
         ...(hasTrainerSrc ? [[
           "训练脚本存档",
@@ -5307,6 +5321,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const probed = externalProbed ?? localProbed;
       const mt = probed || catalog?.model_tools || null;
       const enabled = values.model_tools_enabled === true || values.model_tools_enabled === "true";
+      const acquireOn = values.model_acquire_enabled === true || values.model_acquire_enabled === "true";
       const pretrainedOn = values.model_pretrained_enabled === true || values.model_pretrained_enabled === "true";
       const trainingOn = values.model_training_enabled === true || values.model_training_enabled === "true";
       const selectedList = normalizeIdList(values.enabled_models);
@@ -5383,13 +5398,19 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         });
       };
 
-      const applyPreset = (pre, train) => {
-        setValues((old) => ({ ...old, model_pretrained_enabled: pre, model_training_enabled: train }));
+      const applyPreset = (pre, train, acq = true) => {
+        setValues((old) => ({
+          ...old,
+          model_acquire_enabled: acq,
+          model_pretrained_enabled: pre,
+          model_training_enabled: train,
+        }));
       };
 
       const applyBuiltinOnly = () => {
         setValues((old) => ({
           ...old,
+          model_acquire_enabled: false,
           model_pretrained_enabled: false,
           model_training_enabled: true,
           enabled_models: builtinIds.length ? builtinIds : ["builtin_ridge_mlp"],
@@ -5397,14 +5418,15 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       };
 
       const presets = [
-        { key: "train_only", label: "Mode B 自主设计并训练（默认，无预下载基座）", pre: false, train: true },
-        { key: "both", label: "自主训练 + 外部预训练基座（消融）", pre: true, train: true },
-        { key: "pretrained_only", label: "仅外部预训练基座（消融）", pre: true, train: false },
+        { key: "autonomous", label: "Mode B 自主模型工具（默认：不预下载，按需自研/获取）", pre: false, train: true, acq: true },
+        { key: "train_only_offline", label: "仅纯自研训练（禁按需下载）", pre: false, train: true, acq: false },
+        { key: "both", label: "自主模型工具 + 预置外部基座封装（消融）", pre: true, train: true, acq: true },
+        { key: "pretrained_only", label: "仅预置外部基座封装（消融）", pre: true, train: false, acq: false },
       ];
 
       return h(Card, {
         title: "4. 预测模型工具与独立训练模式",
-        hint: "独立于上方「LLM 智能体模型」：默认采用 Mode B 自主设计并训练模型工具（无预下载基座）；外部预训练基座（Chronos/TabPFN 等）仅作可选消融开关。",
+        hint: "独立于上方「LLM 智能体模型」：Mode B 自主模型工具（不预下载任何模型，由智能体在调研后自主决定设计训练新结构，或按需安装开源框架/下载权重）；预置外部基座封装仅作可选消融开关。",
       },
       h("label", { className: "eg-toggle-row" },
         h("span", { className: "eg-toggle-left" },
@@ -5420,10 +5442,12 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           "启用预测模型工具与独立训练（默认关闭）"),
         h(Tag, { tone: enabled ? "info" : "neutral" },
           enabled
-            ? (pretrainedOn ? "Mode B · 含外部预训练消融" : "Mode B · 自主设计并训练（无预下载基座）")
+            ? (pretrainedOn
+              ? "Mode B · 含预置基座消融"
+              : (acquireOn ? "Mode B · 自主模型工具（不预下载，按需自研/获取）" : "Mode B · 仅纯自研训练"))
             : "Mode A · 纯 Harness")),
       h("p", { className: "eg-hint", style: { marginBottom: enabled ? "8px" : 0 } },
-        "默认关闭，沿用现有不训练的纯 Harness 轻量 CPU 进化方案；开启后默认仅启用通用建模算子底座自主设计并训练模型（无预下载基座），且不耽误普通 Harness 进化。"),
+        "默认关闭，沿用现有不训练的纯 Harness 轻量 CPU 进化方案；开启后默认进入 Mode B 自主模型工具（不预下载任何模型，由智能体在调研后自主决定设计训练新结构，或按需安装开源框架/下载权重），且不耽误普通 Harness 进化。"),
       enabled ? h(Fragment, null,
         h("div", { className: "eg-mt-bar" },
           h("div", { className: "eg-mt-bar-info" },
@@ -5470,8 +5494,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h("span", null, "能力组合预设与子开关"),
           h("div", { className: "eg-actions" }, presets.map((p) => h(Button, {
             key: p.key,
-            variant: pretrainedOn === p.pre && trainingOn === p.train ? "primary" : "outline",
-            onClick: () => applyPreset(p.pre, p.train),
+            variant: pretrainedOn === p.pre && trainingOn === p.train && acquireOn === p.acq ? "primary" : "outline",
+            onClick: () => applyPreset(p.pre, p.train, p.acq),
           }, p.label))),
           h("div", { className: "eg-checks", style: { marginTop: "8px" } },
             h("label", { className: "eg-check" },
@@ -5481,7 +5505,15 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 checked: trainingOn,
                 onChange: (event) => setValues((old) => ({ ...old, model_training_enabled: event.target.checked })),
               }),
-              "Mode B 自主设计并训练模型工具（默认，无预下载基座；因果现训与独立模型制品自训）"),
+              "Mode B 自主模型工具（不预下载任何模型，由智能体在调研后自主决定设计训练新结构，或按需安装开源框架/下载权重）"),
+            h("label", { className: "eg-check" },
+              h("input", {
+                type: "checkbox",
+                name: "model_acquire_enabled",
+                checked: acquireOn,
+                onChange: (event) => setValues((old) => ({ ...old, model_acquire_enabled: event.target.checked })),
+              }),
+              "允许按需安装框架与下载权重（model_acquire_enabled，默认开启；仅在宿主执行，沙箱全程离线只读）"),
             h("label", { className: "eg-check" },
               h("input", {
                 type: "checkbox",
@@ -5489,9 +5521,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 checked: pretrainedOn,
                 onChange: (event) => setValues((old) => ({ ...old, model_pretrained_enabled: event.target.checked })),
               }),
-              "可选消融：启用外部预训练基座（Chronos/TabPFN 等，默认关闭）"))),
+              "可选消融：启用预置外部基座封装（model_pretrained_enabled，默认关闭）"))),
         !pretrainedOn && !trainingOn ? h(Alert, { tone: "danger" },
-          "已开启预测模型工具模式，请至少勾选「Mode B 自主设计并训练模型工具（默认，无预下载基座）」或「可选消融：启用外部预训练基座（Chronos/TabPFN 等）」之一。") : null,
+          "已开启预测模型工具模式，请至少勾选「Mode B 自主模型工具」或「可选消融：启用预置外部基座封装」之一。") : null,
         selectedUnsupported.length > 0 ? h(Alert, { tone: "danger" },
           `当前白名单包含当前版本暂不支持的实验性模型（${selectedUnsupported.join("、")}），请取消勾选后再启动。`) : null,
         selectedUnknown.length > 0 ? h(Alert, { tone: "danger" },
@@ -6143,7 +6175,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         const mtPretrained = values.model_pretrained_enabled === true || values.model_pretrained_enabled === "true";
         const mtTraining = values.model_training_enabled === true || values.model_training_enabled === "true";
         if (mtEnabled && !mtPretrained && !mtTraining) {
-          return setProblem("已开启预测模型工具模式，请至少启用「Mode B 自主设计并训练模型工具（默认，无预下载基座）」或「可选消融：启用外部预训练基座（Chronos/TabPFN 等）」之一");
+          return setProblem("已开启预测模型工具模式，请至少启用「Mode B 自主模型工具」或「可选消融：启用预置外部基座封装」之一");
         }
         const body = { suite: values.suite, label: values.label.trim() };
         for (const key of new Set([...Object.keys(defaults), "evolver_models"])) {
@@ -6608,7 +6640,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       web_search: "网页搜索", web_fetch: "读网页" };
     const ECOGYM_TOOLS = { check_candidate: "检查候选", screen_templates: "批量试模板", reset_candidate: "重置候选", task_info: "剩余预算", note: "记笔记",
       ask_expert: "问专家", evaluate_local: "本地检验", submit: "提交",
-      list_model_tools: "查看模型工具", probe_pretrained_model: "试测预训练模型", train_standalone_model: "训练独立模型" };
+      list_model_tools: "查看模型工具", probe_pretrained_model: "试测预训练模型", train_standalone_model: "训练独立模型",
+      install_model_package: "按需安装框架", download_model_weights: "按需下载权重" };
     const ECOGYM_PREFIX = "mcp__ecogym__";
     const WRITE_TOOLS = ["edit", "multi_edit", "write"];
 
@@ -6641,6 +6674,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         const parentTag = args.parent_artifact_digest ? ` ← ${String(args.parent_artifact_digest).slice(0, 8)}` : "";
         return `${args.name || ""}${args.trainer_or_script ? ` · ${args.trainer_or_script}` : ""}${parentTag}`;
       }
+      if (tool === "install_model_package") return (args.packages || []).join(", ");
+      if (tool === "download_model_weights") return `${args.repo_id || ""}${args.revision ? `@${args.revision}` : ""}`;
       if (args.name) return `候选 ${args.name}`;
       return Object.keys(args).length ? call.target : "";
     }
@@ -6670,6 +6705,14 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       }
       if (tool === "probe_pretrained_model") return isNum(data.gain) ? `增益 ${signed(data.gain, 4)}` : "";
       if (tool === "train_standalone_model") return data.artifact_digest ? `制品 ${short(data.artifact_digest)}` : "";
+      if (tool === "install_model_package") {
+        if (data.ok === false) return "安装失败";
+        return Array.isArray(data.packages) ? `已装 ${data.packages.length} 个包` : "";
+      }
+      if (tool === "download_model_weights") {
+        if (data.ok === false) return "下载失败";
+        if (data.repo_id) return `${data.cached ? "复用缓存" : "已下载"}${isNum(data.files_count) ? ` · ${data.files_count} 文件` : ""}`;
+      }
       return "";
     }
 
@@ -6784,6 +6827,17 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           args.parent_artifact_digest ? h(Fragment, null, " ← ", h(Mono, null, String(args.parent_artifact_digest).slice(0, 8))) : null,
           digest ? h(Fragment, null, " → ", h(Mono, null, short(digest))) : null,
           args.optimization_note ? h("div", { className: "eg-faint" }, `优化说明：${args.optimization_note}`) : null);
+      }
+      if (item.tool === "install_model_package") {
+        const pkgs = Array.isArray(args.packages) ? args.packages : (Array.isArray(result.packages) ? result.packages : []);
+        return h(Fragment, null, head, pkgs.length ? pkgs.join("、") : "–",
+          args.reason ? h("div", { className: "eg-faint" }, `原因：${args.reason}`) : null);
+      }
+      if (item.tool === "download_model_weights") {
+        const repo = args.repo_id || result.repo_id || "–";
+        return h(Fragment, null, head, h(Mono, null, repo),
+          result.cached ? h(Fragment, null, " ", h(Tag, { tone: "info" }, "复用缓存")) : null,
+          args.reason ? h("div", { className: "eg-faint" }, `原因：${args.reason}`) : null);
       }
       return h(Fragment, null, head, h(Mono, null, JSON.stringify(args)));
     }

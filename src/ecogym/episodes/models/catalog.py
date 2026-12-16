@@ -372,14 +372,16 @@ _BASE_MODEL_PACKAGES: tuple[str, ...] = (
 )
 _GBDT_MODEL_PACKAGES: tuple[str, ...] = ("lightgbm", "xgboost", "catboost")
 _TORCH_OPERATOR_PACKAGES: tuple[str, ...] = ("torch", "torchdiffeq")
+# Generic modeling operators + huggingface_hub strictly as the on-demand download client library.
+# Still ZERO pre-installed foundation model packages and ZERO default weight prefetching.
 GENERIC_OPERATOR_PACKAGES: tuple[str, ...] = (
     *_BASE_MODEL_PACKAGES,
     *_GBDT_MODEL_PACKAGES,
     *_TORCH_OPERATOR_PACKAGES,
+    "huggingface_hub",
 )
 OPTIONAL_PRETRAINED_PACKAGES: tuple[str, ...] = (
     "chronos-forecasting>=2.2",
-    "huggingface_hub",
     "tabicl",
     "tabpfn",
     "pytabkit",
@@ -397,7 +399,6 @@ MODEL_PROFILES: dict[str, tuple[str, ...]] = {
     "all": (
         *GENERIC_OPERATOR_PACKAGES,
         "chronos-forecasting>=2.2",
-        "huggingface_hub",
         "tabicl",
         "tabpfn",
         "pytabkit",
@@ -429,6 +430,7 @@ _IMPORT_NAME_TO_PIP: dict[str, str] = {
     "peft": "peft",
     "numpy": "numpy",
     "safetensors": "safetensors",
+    "huggingface_hub": "huggingface_hub",
 }
 
 
@@ -994,6 +996,7 @@ def probe_capabilities(device: str = "auto", *, refresh: bool = False) -> dict[s
         for mod in (
             "torch", "torchdiffeq", "lightgbm", "xgboost", "catboost",
             "sklearn", "scipy", "safetensors", "onnx", "onnxruntime",
+            "huggingface_hub",
         )
     }
     result = {
