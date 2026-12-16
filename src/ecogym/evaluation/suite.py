@@ -312,8 +312,9 @@ def evaluate_probe_gate(
         if p_passed is False or p_status == "failed":
             strict_failures[task_id] = failed_names or ["probe_failed"]
 
-    # Guard against spoofed/stray skipped_early_exit when no real error or strict failure exists.
-    if early_exit_tasks and req_probes and not probe_errors and not strict_failures:
+    # Guard against spoofed/stray skipped_early_exit when no guaranteeing failure exists
+    # (in calibrated mode only probe_errors guarantee failure; in strict mode either probe_errors or strict_failures).
+    if early_exit_tasks and req_probes and not probe_errors and (min_rate is not None or not strict_failures):
         for task_id in early_exit_tasks:
             probe_errors[task_id] = ["probe_missing"]
 

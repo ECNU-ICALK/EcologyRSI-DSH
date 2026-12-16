@@ -257,6 +257,29 @@ class V16SuiteGatesAndCalibratedProbeGateTests(unittest.TestCase):
         self.assertFalse(v_miss.passed)
         self.assertEqual(v_miss.probe_errors, {"t2": ["probe_missing"]})
 
+        # Calibrated mode: stray skipped_early_exit MUST fail closed even when another task had partial failure!
+        v_cal_skip = evaluate_probe_gate(
+            {
+                "t1": {
+                    "probe_passed": False,
+                    "probe_pass_rate": 0.80,
+                    "probe_status": "failed",
+                    "failed_probes": ["minor_p"],
+                },
+                "t2": {
+                    "probe_passed": None,
+                    "probe_pass_rate": None,
+                    "probe_status": "skipped_early_exit",
+                    "failed_probes": [],
+                },
+            },
+            cal_gates,
+            incumbent_pass_rate=0.0,
+        )
+        self.assertFalse(v_cal_skip.passed)
+        self.assertEqual(v_cal_skip.probe_errors, {"t2": ["probe_missing"]})
+        self.assertEqual(v_cal_skip.reason, "probe_gate_failed:t2")
+
         # Custom low min_probe_pass_rate (< 0.50) caps required at min_probe_pass_rate
         low_gates = SuiteGates(require_probes=True, min_probe_pass_rate=0.40)
         v_low = evaluate_probe_gate(
@@ -828,6 +851,65 @@ class V16ParallelProbesAndLoopDefaultsTests(unittest.TestCase):
             )
             self.assertTrue(verdict_cal.passed)
             self.assertAlmostEqual(verdict_cal.candidate_pass_rate or 0.0, round(2.5 / 3, 4))
+
+            # 4) _task_pair_v2_metadata parallel early-exit keeps diagnostics intact & marks queued replicates
+            #    as skipped_early_exit instead of cancelling futures and losing diagnostics / raising probe_missing!
+            diag_task = synthetic_task(
+                id="syn_par_diag@1",
+                known_future_roles=("action",),
+                probes=({"name": "x_pos", "column": "x", "delta": 2.0, "target": "y", "expected_sign": 1},),
+                diagnostics=("microcosm.ecology@1",),
+            )
+            diag_frame = synthetic_frame(days=40, seed=333)
+            diag_bench = synthetic_bench(task=diag_task, frame=diag_frame)
+            diag_naive = diag_bench.genome({
+                "solver": "recipe_ridge@1",
+                "params": {"terms": [{"op": "target_lag", "k": 0}], "scale": 0.0},
+            })
+            diag_ev = diag_bench.evaluate(diag_naive, "model_selection")
+            evo_diag = object.__new__(Evolution)
+            evo_diag.tasks = [diag_task]
+            evo_diag.benches = {diag_task.id: diag_bench}
+            evo_diag.suite = types.SimpleNamespace(
+                gates=SuiteGates(require_probes=True, min_probe_pass_rate=None, max_diagnostic_violation_rate=0.05)
+            )
+            evo_diag.config = types.SimpleNamespace(limits=Limits(), concurrency=2)
+            evo_diag.cancel = threading.Event()
+            evo_diag._ensure_model_context = lambda *_a, **_kw: None  # type: ignore[method-assign]
+            evo_diag._episode_scored_meta = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+            rep_entries = [
+                {"role": "candidate", "candidate": "c1", "task": diag_task.id, "status": "finished", "score": 0.2,
+                 "score_status": "ok", "predictions": f"r{i}.npz", "scored_start": True, "program_digest": f"rd{i}"}
+                for i in range(4)
+            ]
+            diag_ok = {"passed": True, "violation_rate": 0.01, "diagnostic_status": "ok"}
+            with (
+                mock.patch("ecogym.evolution.loop.discover_runtime", return_value=dummy_rt),
+                mock.patch("ecogym.evolution.loop.run_program_counterfactual_probes", side_effect=_fail_first_probe),
+                mock.patch("ecogym.evolution.loop.evaluate_program_diagnostics", return_value=diag_ok),
+            ):
+                meta_diag = evo_diag._task_pair_v2_metadata(
+                    diag_task, rep_entries, [diag_ev] * 4, fake_harness, run_id="r1", generation=1
+                )
+            self.assertEqual(meta_diag["diagnostic_status"], "ok")
+            self.assertAlmostEqual(meta_diag["diagnostic_violation_rate"] or 0.0, 0.01)
+            self.assertEqual(meta_diag["probe_status"], "failed")
+            self.assertTrue(all(isinstance(e.get("diagnostics"), dict) for e in rep_entries))
+            self.assertNotIn("probe_missing_result", meta_diag["failed_probes"])
+
+            # 5) _any_fast_track_passes forwards incumbent_harness into _prefetch_round_v2_metadata
+            seen_inc_harness: list[Any] = []
+
+            def _spy_prefetch(
+                _rid: str, _gen: int, _cands: Any, _ents: Any, incumbent_harness: Any = None
+            ) -> dict[tuple[str, str], dict[str, Any]]:
+                seen_inc_harness.append(incumbent_harness)
+                return {}
+
+            evo_cal._prefetch_round_v2_metadata = _spy_prefetch  # type: ignore[method-assign]
+            evo_cal._any_fast_track_passes("r1", 1, candidates, [], incumbent_harness=fake_harness)
+            self.assertEqual(seen_inc_harness, [fake_harness])
 
 
 class V16RelaySelectionAsymmetryAndSplitTests(unittest.TestCase):

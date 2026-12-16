@@ -1996,9 +1996,6 @@ class Evolution:
                     try:
                         for fut in as_completed(futures):
                             fut.result()
-                            if early_stop.is_set():
-                                for pending_fut in futures:
-                                    pending_fut.cancel()
                     except Cancelled:
                         for pending_fut in futures:
                             pending_fut.cancel()
@@ -2149,6 +2146,8 @@ class Evolution:
         generation: int,
         candidates: Sequence[dict[str, Any]],
         entries: Sequence[dict[str, Any]],
+        *,
+        incumbent_harness: Harness | None = None,
     ) -> bool:
         """Return True when at least one candidate would pass deterministic suite comparison."""
 
@@ -2156,7 +2155,9 @@ class Evolution:
         for entry in entries:
             if entry["role"] == "incumbent" and usable(entry):
                 pool.setdefault(entry["task"], []).append(entry)
-        shared_probe_cache = self._prefetch_round_v2_metadata(run_id, generation, candidates, entries)
+        shared_probe_cache = self._prefetch_round_v2_metadata(
+            run_id, generation, candidates, entries, incumbent_harness=incumbent_harness
+        )
         confidence = adjusted_confidence(self.suite.gates.confidence, len(candidates))
         for candidate in candidates:
             pairs = []
@@ -2347,7 +2348,7 @@ class Evolution:
                     _cleanup_probe()
                     raise
                 if all(usable(entry) for entry in probe_entries) and not self._any_fast_track_passes(
-                    run_id, generation, candidates, probe_entries
+                    run_id, generation, candidates, probe_entries, incumbent_harness=incumbent
                 ):
                     fast_tracked = True
                     plan = probe_plan
