@@ -7107,7 +7107,10 @@ class EvolverTools:
             cmd = confine_custom_trainer(train_dir, self.runtime, profile, argv, allow_gpu=allow_gpu)
 
             eff_timeout = max(1.0, float(timeout))
-            gov_cancel = self._judge_cancel or self.cancel
+            if self._judge_cancel is not None and self.cancel is not None and self._judge_cancel is not self.cancel:
+                gov_cancel: Any = _CompositeCancel(self._judge_cancel, self.cancel)
+            else:
+                gov_cancel = self._judge_cancel or self.cancel
             gov_slot = gpu_governor().slot(cancel=gov_cancel) if allow_gpu else cpu_model_governor().slot(
                 cancel=gov_cancel
             )
@@ -7555,7 +7558,11 @@ class EvolverTools:
             with contextlib.suppress(TypeError, ValueError):
                 params = inspect.signature(sig_fn).parameters
                 if "cancel" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                    inst_kwargs["cancel"] = self.cancel
+                    inst_kwargs["cancel"] = (
+                        _CompositeCancel(self.closing, self.cancel)
+                        if self.closing is not self.cancel
+                        else self.cancel
+                    )
         try:
             raw_res = inst_fn(clean_pkgs, **inst_kwargs)
         except ValueError as exc:
@@ -7647,7 +7654,11 @@ class EvolverTools:
             with contextlib.suppress(TypeError, ValueError):
                 params = inspect.signature(sig_fn).parameters
                 if "cancel" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                    dl_kwargs["cancel"] = self.cancel
+                    dl_kwargs["cancel"] = (
+                        _CompositeCancel(self.closing, self.cancel)
+                        if self.closing is not self.cancel
+                        else self.cancel
+                    )
         try:
             raw_res = dl_fn(clean_repo, **dl_kwargs)
         except ValueError as exc:

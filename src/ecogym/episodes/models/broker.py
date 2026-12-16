@@ -934,11 +934,13 @@ class _ResidentWorker:
         ipc_root: Path,
         *,
         on_reset: Callable[[], None] | None = None,
+        can_recycle: Callable[[], bool] | None = None,
     ) -> None:
         self.python_exe = Path(python_exe)
         self.device = device
         self.ipc_root = ipc_root
         self._on_reset = on_reset
+        self._can_recycle = can_recycle
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._stdout_buf = bytearray()
@@ -1116,7 +1118,7 @@ class _ResidentWorker:
                 self._kill_locked()
                 return {"closed": 0}
         finally:
-            if self._pending_recycle:
+            if self._pending_recycle and (self._can_recycle is None or self._can_recycle()):
                 self._pending_recycle = False
                 self._kill_locked()
             self._lock.release()
@@ -1155,10 +1157,10 @@ class _ResidentWorker:
                 )
             acquired = self._lock.acquire(timeout=min(0.2, rem))
         try:
-            if self._pending_recycle and payload.get("op") not in (
-                "predict_tabular",
-                "predict_tabular_batch",
-                "predict_sequence",
+            if (
+                self._pending_recycle
+                and payload.get("op") not in ("predict_tabular", "predict_tabular_batch", "predict_sequence")
+                and (self._can_recycle is None or self._can_recycle())
             ):
                 self._pending_recycle = False
                 self._kill_locked()
@@ -1214,6 +1216,13 @@ class _ResidentWorker:
                     raise
             raise RuntimeError("model worker failed after restart")
         finally:
+            if (
+                self._pending_recycle
+                and payload.get("op") not in ("fit_tabular", "fit_sequence")
+                and (self._can_recycle is None or self._can_recycle())
+            ):
+                self._pending_recycle = False
+                self._kill_locked()
             self._lock.release()
 
     def stop(self) -> None:
@@ -2130,6 +2139,7 @@ class ModelBroker:
         self._handles_lock = threading.Lock()
         self._session_handles: dict[str, dict[str, dict[str, Any]]] = {}
         self._pending_close_sessions: dict[str, set[str]] = {"cpu": set(), "gpu": set()}
+        self._pending_recycle_lanes: set[str] = set()
 
         self._warmup_lock = threading.Lock()
         self._stage_warmup_lru: collections.OrderedDict[tuple[str, str], np.ndarray] = collections.OrderedDict()
@@ -2249,6 +2259,17 @@ class ModelBroker:
             })
         return out
 
+    def _lane_has_active_handles_locked(self, lane: str) -> bool:
+        for handles in self._session_handles.values():
+            for rec in handles.values():
+                if rec.get("kind") != "custom" and str(rec.get("lane") or "cpu") == lane:
+                    return True
+        return False
+
+    def _lane_has_active_handles(self, lane: str) -> bool:
+        with self._handles_lock:
+            return self._lane_has_active_handles_locked(lane)
+
     def _get_worker(self, lane: str = "cpu") -> _ResidentWorker:
         target_py = self._resolve_worker_python()
         eff_lane = "gpu" if lane == "gpu" else "cpu"
@@ -2268,6 +2289,7 @@ class ModelBroker:
                     worker_dev,
                     self._ipc_root,
                     on_reset=lambda _l=eff_lane: self._clear_lane_session_handles(_l),
+                    can_recycle=lambda _l=eff_lane: not self._lane_has_active_handles(_l),
                 )
                 setattr(self, attr, cur)
             return cur
@@ -2497,11 +2519,11 @@ class ModelBroker:
                     redundant.stop()
             if worker is None:
                 raise RuntimeError("ModelBroker is shut down")
+
+        try:
             for old_w in evicted_to_stop:
                 with contextlib.suppress(Exception):
                     old_w.stop()
-
-        try:
             yield worker
         finally:
             retired_to_stop: _SandboxedInferenceWorker | None = None
@@ -2518,13 +2540,32 @@ class ModelBroker:
                     retired_to_stop.stop()
 
     def recycle_workers_after_package_install(self) -> dict[str, int]:
-        """Recycle warm resident & sandbox workers so newly installed packages become visible."""
+        """Recycle warm resident & sandbox workers so newly installed packages become visible.
+
+        Defer recycling any resident lane that currently holds live session handles so concurrent
+        episodes never lose fitted tabular/sequence handles mid-run; deferred lanes recycle
+        automatically once their final active session closes.
+        """
 
         recycled_resident = 0
         deferred_resident = 0
         with self._worker_lock:
-            workers = [w for w in (self._worker, self._gpu_worker) if w is not None]
-        for w in workers:
+            lane_workers: list[tuple[str, _ResidentWorker]] = []
+            if self._worker is not None:
+                lane_workers.append(("cpu", self._worker))
+            if self._gpu_worker is not None:
+                lane_workers.append(("gpu", self._gpu_worker))
+        for lane, w in lane_workers:
+            with self._handles_lock:
+                has_handles = self._lane_has_active_handles_locked(lane)
+                if has_handles:
+                    self._pending_recycle_lanes.add(lane)
+                    w._pending_recycle = True
+                else:
+                    self._pending_recycle_lanes.discard(lane)
+            if has_handles:
+                deferred_resident += 1
+                continue
             if w.recycle():
                 recycled_resident += 1
             elif w._pending_recycle:
@@ -2561,11 +2602,12 @@ class ModelBroker:
     def close_session(self, session_id: str) -> int:
         sid = str(session_id)
         custom_records: list[dict[str, Any]] = []
+        lanes: set[str] = set()
+        ready_recycle_lanes: list[str] = []
         with self._handles_lock:
             removed = self._session_handles.pop(sid, None)
             if not removed:
                 return 0
-            lanes = set()
             for rec in removed.values():
                 if rec.get("kind") == "custom":
                     custom_records.append(rec)
@@ -2573,6 +2615,9 @@ class ModelBroker:
                     lanes.add(str(rec.get("lane") or "cpu"))
             for ln in lanes:
                 self._pending_close_sessions.setdefault(ln, set()).add(sid)
+                if ln in self._pending_recycle_lanes and not self._lane_has_active_handles_locked(ln):
+                    self._pending_recycle_lanes.discard(ln)
+                    ready_recycle_lanes.append(ln)
         if custom_records:
             with self._sandbox_infer_lock:
                 sess_keys = [k for k in self._sandbox_infer_lru if len(k) >= 2 and k[0] == "custom" and k[1] == sid]
@@ -2582,7 +2627,18 @@ class ModelBroker:
                 with contextlib.suppress(Exception):
                     sb_w.stop()
             self._cleanup_custom_handle_records(custom_records)
-        return self._flush_pending_closes(blocking=False)
+        closed_n = self._flush_pending_closes(blocking=False)
+        if ready_recycle_lanes:
+            with self._worker_lock:
+                workers_to_recycle = [
+                    (ln, self._gpu_worker if ln == "gpu" else self._worker) for ln in ready_recycle_lanes
+                ]
+            for ln, w in workers_to_recycle:
+                if w is None:
+                    continue
+                if not self._lane_has_active_handles(ln):
+                    w.recycle()
+        return closed_n
 
     def close(self) -> None:
         self._closed = True

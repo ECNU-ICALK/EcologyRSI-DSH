@@ -559,7 +559,7 @@ def _collect_holdout_diagnostic_probes(
                 continue
             finished = rec.get("finished") or {}
             traj_dir_raw = (finished.get("trajectory") or {}).get("dir")
-            prog_digest = (rec.get("scored") or {}).get("program_digest")
+            scored = rec.get("scored") or {}
             if not traj_dir_raw:
                 by_version[label][tid] = {
                     "probe_status": "skipped_unavailable",
@@ -567,12 +567,15 @@ def _collect_holdout_diagnostic_probes(
                     "probe_passed": None,
                 }
                 continue
-            temp_dir = Path(tempfile.mkdtemp(prefix="ecogym-holdout-probe-", dir=scratch_root()))
+            scratch_dir = scratch_root()
+            scratch_dir.mkdir(parents=True, exist_ok=True)
+            temp_dir = Path(tempfile.mkdtemp(prefix="ecogym-holdout-probe-", dir=scratch_dir))
             try:
-                extract_submission(Path(traj_dir_raw), temp_dir, expect=prog_digest)
+                prog_dir = temp_dir / "program"
+                extract_submission(Path(traj_dir_raw), scored, prog_dir)
                 psum = run_program_counterfactual_probes(
                     benches[tid],
-                    temp_dir,
+                    prog_dir,
                     SCORED_STAGE,
                     runtime,
                     limits=config.limits,
@@ -583,7 +586,7 @@ def _collect_holdout_diagnostic_probes(
                 )
             except Cancelled:
                 raise
-            except (OSError, ProgramMismatch, Exception) as exc:
+            except (OSError, ProgramMismatch, tarfile.TarError, Exception) as exc:
                 psum = {
                     "probe_status": "error",
                     "probe_pass_rate": None,

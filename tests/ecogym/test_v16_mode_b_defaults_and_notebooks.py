@@ -807,6 +807,187 @@ class V16AllDomainsColabNotebooksTests(unittest.TestCase):
             self.assertFalse(cfg["model_pretrained_enabled"], suite_id)
             self.assertTrue(cfg["model_training_enabled"], suite_id)
 
+    def test_v16_notebooks_backup_restore_and_mode_b_replay_execute_end_to_end(self) -> None:
+        """Execute actual Cell 3 backup/restore helpers from both V16 notebooks and Mode B replay_code."""
+
+        import sqlite3
+        import sys
+        import tarfile
+        import threading
+        import time
+
+        # 1) Both notebooks: backup -> transient Drive error retry -> VM wipe -> restore
+        for nb_path in ALL_V16_NOTEBOOKS:
+            with self.subTest(notebook=nb_path.name), tempfile.TemporaryDirectory() as tmp:
+                nb = _load_notebook(nb_path)
+                cell3 = _cell_source(nb, 3)
+                tree = ast.parse(cell3)
+                fn_srcs = [
+                    ast.get_source_segment(cell3, node)
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef)
+                    and node.name in ("_is_compact_traj_artifact", "_restore_trajectories_from_drive", "_sync_backup")
+                ]
+                self.assertEqual(len(fn_srcs), 3)
+
+                base = Path(tmp)
+                eco, snap, acq = base / "eco", base / "snap", base / "acq"
+                drv_root = base / "drive" / "MyDrive"
+                drv = drv_root / "persist"
+                (eco / "harnesses" / "h1").mkdir(parents=True)
+                (eco / "harnesses" / "h1" / "harness.toml").write_text("name='h1'\n", encoding="utf-8")
+                (eco / "trajectories" / "ep1").mkdir(parents=True)
+                (eco / "trajectories" / "ep1" / "workspace.tar.gz").write_bytes(b"ws-bytes")
+                (eco / "trajectories" / "ep1" / "predictions.npz").write_bytes(b"pred-bytes")
+                (eco / "trajectories" / "ep1" / "meta.json").write_text('{"ok":true}\n', encoding="utf-8")
+                (eco / "trajectories" / "ep1" / "llm_calls.jsonl.gz").write_bytes(b"heavy-log")
+                (eco / "verifications" / "r1" / "validation").mkdir(parents=True)
+                (eco / "verifications" / "r1" / "validation" / "cand-t1-0.npz").write_bytes(b"seal-npz")
+                (eco / "verifications" / "r1" / "validation.lock").write_text("lock", encoding="utf-8")
+                snap.mkdir()
+                acq.mkdir()
+                drv.mkdir(parents=True)
+
+                sim_code = "\n\n".join(fn_srcs).replace('"/content/drive/MyDrive"', repr(str(drv_root)))
+                ns: dict[str, Any] = {
+                    "Path": Path,
+                    "os": os,
+                    "shutil": shutil,
+                    "sqlite3": sqlite3,
+                    "tarfile": tarfile,
+                    "json": json,
+                    "time": time,
+                    "ECOGYM_HOME": eco,
+                    "SNAP_DIR": snap,
+                    "ACQUIRED_MODELS_DIR": acq,
+                    "DRIVE_PERSIST_DIR": drv,
+                    "VM_BORN_FILE": base / "born",
+                    "_BACKUP_LOCK": threading.Lock(),
+                    "_SYNCED_TRAJ_STATE": {},
+                    "_fetch_runs_summary_local": lambda: ["evo:1:running"],
+                }
+                exec(compile(sim_code, f"{nb_path.name}:sim", "exec"), ns)
+
+                # Sync 1: transient Drive error while copying verifications.tar.gz
+                orig_copy2 = shutil.copy2
+
+                def flaky_copy(src: Any, dst: Any, *args: Any, _orig: Any = orig_copy2, **kwargs: Any) -> Any:
+                    if "verifications.tar.gz" in str(dst):
+                        raise OSError("transient Drive FUSE failure")
+                    return _orig(src, dst, *args, **kwargs)
+
+                with patch.object(shutil, "copy2", side_effect=flaky_copy):
+                    r1 = ns["_sync_backup"](runs_summary=["evo:1:running"])
+                self.assertIn("local_only", r1)
+                self.assertFalse((drv / "verifications.tar.gz").is_file())
+
+                # Sync 2: Drive recovers -> verifications.tar.gz MUST be retried and uploaded!
+                r2 = ns["_sync_backup"](runs_summary=["evo:1:running"])
+                self.assertIn("drive_ok", r2)
+                self.assertTrue((drv / "verifications.tar.gz").is_file())
+                self.assertTrue((drv / "trajectories" / "ep1" / "workspace.tar.gz").is_file())
+                self.assertTrue((drv / "trajectories" / "ep1" / "predictions.npz").is_file())
+                self.assertFalse((drv / "trajectories" / "ep1" / "llm_calls.jsonl.gz").exists())
+
+                # Simulate fresh VM recycle: wipe local eco, restore from Drive
+                shutil.rmtree(eco)
+                eco.mkdir(parents=True)
+                restored_n = ns["_restore_trajectories_from_drive"](drv / "trajectories", eco / "trajectories")
+                self.assertEqual(restored_n, 3)
+                self.assertEqual((eco / "trajectories" / "ep1" / "workspace.tar.gz").read_bytes(), b"ws-bytes")
+                self.assertEqual((eco / "trajectories" / "ep1" / "predictions.npz").read_bytes(), b"pred-bytes")
+                with tarfile.open(drv / "verifications.tar.gz", "r:gz") as tf:
+                    tf.extractall(eco, filter="data")
+                self.assertEqual(
+                    (eco / "verifications" / "r1" / "validation" / "cand-t1-0.npz").read_bytes(),
+                    b"seal-npz",
+                )
+                self.assertFalse((eco / "verifications" / "r1" / "validation.lock").exists())
+
+        # 2) Mode B replay_code: handles empty local_path (never scans CWD!), legacy @rev, and no reason stacking
+        nb_b = _load_notebook(V16_MODE_B_NOTEBOOK)
+        cell3_b = _cell_source(nb_b, 3)
+        tree_b = ast.parse(cell3_b)
+        replay_src = None
+        for node in ast.walk(tree_b):
+            if isinstance(node, ast.Assign):
+                targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                if "replay_code" in targets and isinstance(node.value, ast.Constant):
+                    replay_src = str(node.value.value)
+                    break
+        self.assertIsNotNone(replay_src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            acq_dir = Path(tmp) / "acquired_models"
+            acq_dir.mkdir()
+            (acq_dir / "registry.json").write_text(
+                json.dumps({
+                    "schema": "ecogym.acquired-resources/1",
+                    "packages": {
+                        "einops": {
+                            "name": "einops",
+                            "spec": "einops>=0.7",
+                            "reason": "vm-restore: tensor ops",
+                        },
+                    },
+                    "models": {
+                        "org/empty-path": {
+                            "repo_id": "org/empty-path",
+                            "requested_revision": "",
+                            "revision": "main",
+                            "local_path": "",
+                            "reason": "vm-restore: baseline",
+                        },
+                        "org/legacy-pinned@v1": {
+                            "repo_id": "org/legacy-pinned",
+                            "revision": "v1",
+                            "local_path": str(acq_dir / "org__legacy-pinned@v1"),
+                            "reason": "pinned legacy",
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+            dl_calls: list[dict[str, Any]] = []
+            inst_calls: list[dict[str, Any]] = []
+
+            def fake_inst(pkgs: Any, **kw: Any) -> dict[str, Any]:
+                inst_calls.append({"pkgs": list(pkgs), **kw})
+                return {"ok": True}
+
+            def fake_dl(repo_id: str, **kw: Any) -> dict[str, Any]:
+                dl_calls.append({"repo_id": repo_id, **kw})
+                return {"ok": True}
+
+            from ecogym.episodes.models import acquire as acq_mod
+
+            buf = io.StringIO()
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "ECOGYM_ACQUIRED_MODELS_DIR": str(acq_dir),
+                        "ECOGYM_MODEL_RUNTIME_PYTHON": str(sys.executable),
+                    },
+                    clear=False,
+                ),
+                patch.object(acq_mod, "_probe_dist_versions", return_value={"einops": None}),
+                patch.object(acq_mod, "install_model_package", side_effect=fake_inst),
+                patch.object(acq_mod, "download_model_weights", side_effect=fake_dl),
+                redirect_stdout(buf),
+            ):
+                exec(compile(replay_src or "", "mode_b_replay", "exec"), {})
+
+            self.assertIn("packages(replayed=1,skipped=0,failed=0)", buf.getvalue())
+            self.assertIn("models(replayed=2,skipped=0,failed=0)", buf.getvalue())
+            self.assertEqual(inst_calls[0]["reason"], "vm-restore: tensor ops")
+            by_repo = {c["repo_id"]: c for c in dl_calls}
+            self.assertIn("org/empty-path", by_repo)
+            self.assertIsNone(by_repo["org/empty-path"]["revision"])
+            self.assertEqual(by_repo["org/empty-path"]["reason"], "vm-restore: baseline")
+            self.assertEqual(by_repo["org/legacy-pinned"]["revision"], "v1")
+            self.assertEqual(by_repo["org/legacy-pinned"]["reason"], "vm-restore: pinned legacy")
+
 
 if __name__ == "__main__":
     unittest.main()

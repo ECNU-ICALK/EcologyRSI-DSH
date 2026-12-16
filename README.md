@@ -297,7 +297,7 @@ src/ecogym/
 ### 开发与验证
 
 ```bash
-make test                                              # 运行全量单元测试（1,031 项；缺外部数据依赖时自动跳过）
+make test                                              # 运行全量单元测试（1,037 项；缺外部数据依赖时自动跳过）
 make lint                                              # ruff 代码规范检查（0 错误）
 node --check src/ecogym/web/plugin/lib/client.js       # DSH 面板语法检查
 uv lock --check --offline                              # 依赖锁文件一致性校验

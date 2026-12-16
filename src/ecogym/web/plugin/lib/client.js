@@ -5642,8 +5642,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 tone: "info",
                 title: p.reason || p.spec || "",
               }, `PyPI: ${p.name || p.spec}${p.version ? `==${p.version}` : ""}`)),
-              acqModels.map((m) => h(Tag, {
-                key: `mod-${m.repo_id}@${m.revision || ""}`,
+              acqModels.map((m, idx) => h(Tag, {
+                key: `mod-${m.repo_id}@${m.requested_revision || m.revision || ""}-${idx}`,
                 tone: "success",
                 title: m.reason || m.local_path || "",
               }, `HF: ${m.repo_id}${m.revision ? `@${String(m.revision).slice(0, 12)}` : ""}${isNum(m.size_mb) ? ` (${Number(m.size_mb).toFixed(1)} MB)` : ""}`)))
@@ -6206,7 +6206,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         : suiteMissing;
       const holdoutMissing = Array.isArray(suite?.holdout_missing_datasets) ? suite.holdout_missing_datasets : [];
       const holdoutNotReady = !trainNotReady && (suite?.holdout_data_ready === false || holdoutMissing.length > 0);
-      const suiteFetchCmds = trainNotReady ? fetchHintsForDatasets(suiteMissing.length ? suiteMissing : trainMissing) : [];
+      const suiteFetchCmds = trainNotReady ? fetchHintsForDatasets(trainMissing.length ? trainMissing : suiteMissing) : [];
       const holdoutFetchCmds = holdoutNotReady ? fetchHintsForDatasets(holdoutMissing) : [];
       const submit = async (event) => {
         event?.preventDefault?.();

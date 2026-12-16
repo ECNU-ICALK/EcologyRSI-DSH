@@ -1223,10 +1223,10 @@ class Service:
                 values = {key: kind(body[key]) for key, kind in EVOLVE_FIELDS.items()
                           if body.get(key) not in (None, "")}
                 mt_enabled = bool(values.get("model_tools_enabled", False))
-                values.setdefault(
-                    "model_acquire_enabled",
-                    DEFAULT_MODEL_ACQUIRE_ENABLED if mt_enabled else False,
-                )
+                if mt_enabled:
+                    values.setdefault("model_acquire_enabled", DEFAULT_MODEL_ACQUIRE_ENABLED)
+                else:
+                    values["model_acquire_enabled"] = False
                 values.setdefault("model_pretrained_enabled", DEFAULT_MODEL_PRETRAINED_ENABLED)
                 values.setdefault("model_training_enabled", DEFAULT_MODEL_TRAINING_ENABLED)
                 raw_limits = dict(body.get("limits")) if isinstance(body.get("limits"), dict) else {}

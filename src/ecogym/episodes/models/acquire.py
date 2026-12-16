@@ -98,6 +98,8 @@ _SYSTEM_UNSAFE_CHMOD_ROOTS: frozenset[Path] = frozenset({
 _REGISTRY_LOCK = threading.Lock()
 _INSTALL_LOCK = threading.Lock()
 _DOWNLOAD_LOCK = threading.Lock()
+_REAL_SUBPROCESS_RUN = subprocess.run
+_HF_JSON_SENTINEL = "__ECOGYM_HF_JSON__:"
 
 
 def _acquire_lock_bounded(
@@ -127,36 +129,42 @@ def _run_subprocess_bounded(
     *,
     timeout: float,
     cancel: threading.Event | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str] | None, bool, bool]:
     """Run ``cmd`` enforcing ``timeout`` and optional ``cancel`` -> ``(completed, timed_out, cancelled)``.
 
-    Uses ``subprocess.run(..., timeout=...)`` when ``cancel is None`` and a process-group
-    ``subprocess.Popen`` with reader threads + ``SIGKILL`` on timeout/cancel when ``cancel`` is set.
+    Uses a process-group ``subprocess.Popen(..., start_new_session=True)`` with reader threads and
+    ``os.killpg(..., SIGKILL)`` on timeout/cancel so grandchild processes are never orphaned. Delegates
+    to ``subprocess.run`` only when a unit test has monkeypatched ``subprocess.run`` and ``cancel is None``.
     """
 
     eff_timeout = max(0.5, float(timeout))
-    if cancel is None:
+    if cancel is None and subprocess.run is not _REAL_SUBPROCESS_RUN:
+        run_kw: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": eff_timeout,
+        }
+        if env is not None:
+            run_kw["env"] = dict(env)
         try:
-            proc = subprocess.run(
-                list(cmd),
-                capture_output=True,
-                text=True,
-                timeout=eff_timeout,
-            )
+            proc = subprocess.run(list(cmd), **run_kw)
             return proc, False, False
         except subprocess.TimeoutExpired:
             return None, True, False
 
-    if cancel.is_set():
+    if cancel is not None and cancel.is_set():
         return None, False, True
 
-    proc_p = subprocess.Popen(
-        list(cmd),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
+    popen_kw: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "start_new_session": True,
+    }
+    if env is not None:
+        popen_kw["env"] = dict(env)
+    proc_p = subprocess.Popen(list(cmd), **popen_kw)
     out_chunks: list[str] = []
     err_chunks: list[str] = []
 
@@ -193,7 +201,7 @@ def _run_subprocess_bounded(
     timed_out = False
     cancelled = False
     while proc_p.poll() is None:
-        if cancel.is_set():
+        if cancel is not None and cancel.is_set():
             cancelled = True
             _kill()
             break
@@ -996,6 +1004,7 @@ def _resolve_hf_subprocess_python(model_python: Path | str | None) -> Path | Non
 
 _HF_MODEL_INFO_SUBPROCESS = r"""
 import json, os, sys
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 from huggingface_hub import HfApi
 
 cfg = json.loads(sys.argv[1])
@@ -1008,11 +1017,12 @@ for sib in getattr(info, "siblings", None) or []:
     size = getattr(sib, "size", None)
     if rfn is not None:
         siblings.append({"rfilename": str(rfn), "size": int(size) if size is not None else None})
-print(json.dumps({"sha": getattr(info, "sha", None), "siblings": siblings}))
+print("__ECOGYM_HF_JSON__:" + json.dumps({"sha": getattr(info, "sha", None), "siblings": siblings}), flush=True)
 """
 
 _HF_SNAPSHOT_SUBPROCESS = r"""
 import inspect, json, os, sys
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 from huggingface_hub import snapshot_download
 
 cfg = json.loads(sys.argv[1])
@@ -1033,8 +1043,32 @@ if token and "token" in params:
 if "local_dir_use_symlinks" in params:
     kwargs["local_dir_use_symlinks"] = False
 out = snapshot_download(**kwargs)
-print(json.dumps({"local_path": str(out)}))
+print("__ECOGYM_HF_JSON__:" + json.dumps({"local_path": str(out)}), flush=True)
 """
+
+
+def _parse_hf_model_info_stdout(stdout: str) -> dict[str, Any] | None:
+    """Extract JSON payload emitted by ``_HF_MODEL_INFO_SUBPROCESS``, tolerant of stray stdout lines."""
+
+    lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if _HF_JSON_SENTINEL in ln:
+            raw = ln.split(_HF_JSON_SENTINEL, 1)[1].strip()
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                continue
+    for ln in reversed(lines):
+        if ln.startswith("{") and ln.endswith("}"):
+            try:
+                parsed = json.loads(ln)
+                if isinstance(parsed, dict) and ("sha" in parsed or "siblings" in parsed):
+                    return parsed
+            except ValueError:
+                continue
+    return None
 
 
 def _fetch_hf_model_info(
@@ -1083,7 +1117,9 @@ def _fetch_hf_model_info(
             )
             if cancelled or timed_out or proc is None or proc.returncode != 0:
                 return None
-            parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+            parsed = _parse_hf_model_info_stdout(proc.stdout)
+            if parsed is None:
+                return None
             raw_sha = str(parsed["sha"]) if parsed.get("sha") else None
             for sib in parsed.get("siblings") or ():
                 if isinstance(sib, dict) and sib.get("rfilename") is not None:

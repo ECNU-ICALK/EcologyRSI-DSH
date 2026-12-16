@@ -243,6 +243,44 @@ class BrokerLruPipeAndRecycleTests(unittest.TestCase):
             self.assertTrue(w_busy._pending_recycle)
             b.close()
 
+    def test_broker_recycle_defers_while_active_session_holds_handles_and_recycles_on_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ipc_root = Path(tmp)
+            b = ModelBroker()
+            w_cpu = _ResidentWorker(
+                Path(sys.executable),
+                "cpu",
+                ipc_root,
+                on_reset=lambda: b._clear_lane_session_handles("cpu"),
+                can_recycle=lambda: not b._lane_has_active_handles("cpu"),
+            )
+            fake_proc = MagicMock()
+            fake_proc.poll.return_value = None
+            fake_proc.stdin = MagicMock()
+            fake_proc.stdout = MagicMock()
+            fake_proc.stderr = MagicMock()
+            w_cpu._proc = fake_proc
+            b._worker = w_cpu
+
+            # Active session holds a fitted tabular handle while w_cpu._lock is FREE (between fit & predict)
+            with b._handles_lock:
+                b._session_handles["sess-active"] = {
+                    "h1": {"kind": "tabular", "lane": "cpu", "handle": "h1"},
+                }
+
+            stats = b.recycle_workers_after_package_install()
+            self.assertEqual(stats["resident_recycled"], 0)
+            self.assertEqual(stats["resident_deferred"], 1)
+            self.assertIsNotNone(w_cpu._proc, "Must NOT kill resident worker while an active session holds handles")
+            with b._handles_lock:
+                self.assertIn("h1", b._session_handles.get("sess-active", {}))
+
+            # Closing the final active session on that lane automatically recycles the deferred worker
+            with patch.object(b, "_flush_pending_closes", return_value=1):
+                b.close_session("sess-active")
+            self.assertIsNone(w_cpu._proc, "Deferred worker should recycle once active session handles close")
+            b.close()
+
 
 class DynamicAcquisitionHardeningTests(unittest.TestCase):
     """P0-4 & P1-11: process-wide locks, bounded subprocess, core ABI pinning, (repo, rev) keying & quota."""
@@ -516,6 +554,81 @@ class DynamicAcquisitionHardeningTests(unittest.TestCase):
             self.assertFalse(r_quota["ok"])
             self.assertIn("quota", str(r_quota.get("error", "")).lower())
 
+    def test_hf_info_tolerates_noisy_stdout_and_unbounded_cancel_none_kills_process_group(self) -> None:
+        # 1) Sentinel-framed and trailing-noise stdout both parse cleanly
+        noisy_sentinel = subprocess.CompletedProcess(
+            ["py"],
+            0,
+            stdout=(
+                "Downloading metadata...\n"
+                '__ECOGYM_HF_JSON__:{"sha": "deadbeef", "siblings": [{"rfilename": "w.safetensors", "size": 64}]}\n'
+                "UserWarning: atexit cleanup message\n"
+            ),
+            stderr="",
+        )
+        with (
+            patch.object(acquire, "_is_synthetic_inmemory_hf", return_value=False),
+            patch.object(acquire, "_run_subprocess_bounded", return_value=(noisy_sentinel, False, False)),
+        ):
+            info = acquire._fetch_hf_model_info(
+                "org/demo",
+                revision=None,
+                allow_patterns=None,
+                ignore_patterns=None,
+                model_python=Path(sys.executable),
+            )
+        self.assertIsNotNone(info)
+        self.assertEqual(info["sha"], "deadbeef")
+        self.assertEqual(info["estimated_bytes"], 64)
+
+        noisy_legacy = subprocess.CompletedProcess(
+            ["py"],
+            0,
+            stdout='{"sha": "cafe1234", "siblings": []}\nUserWarning: trailing log\n',
+            stderr="",
+        )
+        with (
+            patch.object(acquire, "_is_synthetic_inmemory_hf", return_value=False),
+            patch.object(acquire, "_run_subprocess_bounded", return_value=(noisy_legacy, False, False)),
+        ):
+            info2 = acquire._fetch_hf_model_info(
+                "org/demo",
+                revision=None,
+                allow_patterns=None,
+                ignore_patterns=None,
+                model_python=Path(sys.executable),
+            )
+        self.assertIsNotNone(info2)
+        self.assertEqual(info2["sha"], "cafe1234")
+
+        # 2) cancel=None timeout kills spawned grandchild process group (zero orphans)
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "gc.pid"
+            script = (
+                "import subprocess, sys, time; "
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)']); "
+                f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+                "time.sleep(20)"
+            )
+            proc, timed_out, cancelled = _run_subprocess_bounded(
+                [sys.executable, "-c", script],
+                timeout=0.6,
+                cancel=None,
+            )
+            self.assertIsNone(proc)
+            self.assertTrue(timed_out)
+            self.assertFalse(cancelled)
+            time.sleep(0.15)
+            if pid_file.is_file():
+                gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                try:
+                    os.kill(gc_pid, 0)
+                    alive = True
+                    os.kill(gc_pid, 9)
+                except ProcessLookupError:
+                    alive = False
+                self.assertFalse(alive, f"Grandchild pid {gc_pid} leaked after _run_subprocess_bounded timeout")
+
 
 class CustomTrainerGovernorTests(unittest.TestCase):
     """P0-5: _run_custom_trainer_script wraps subprocess execution in GPU or CPU governor slot."""
@@ -624,6 +737,88 @@ class CustomTrainerGovernorTests(unittest.TestCase):
                         self.assertEqual(slot_events, ["enter:gpu", "exit:gpu"])
                     else:
                         self.assertEqual(slot_events, ["enter:cpu", "exit:cpu"])
+
+    def test_custom_trainer_governor_wait_observes_run_cancel_even_before_closing(self) -> None:
+        from ecogym.episodes.agent import Cancelled
+        from ecogym.episodes.governor import gpu_governor
+
+        task = synthetic_task(id="t1")
+        bench = synthetic_bench(task)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            h_dir = root / "inc"
+            (h_dir / "template").mkdir(parents=True)
+            (h_dir / "harness.toml").write_text('name = "inc"\nsummary = "test"\n', encoding="utf-8")
+            (h_dir / "instructions.md").write_text("# hi\n", encoding="utf-8")
+            (h_dir / "template" / "predictor.py").write_text("class Predictor:\n    pass\n", encoding="utf-8")
+            inc = Harness.load(h_dir)
+
+            run_cancel = threading.Event()
+            tools = EvolverTools(
+                root=root / "work",
+                incumbent=inc,
+                names=("a",),
+                tag="g1",
+                smoke=bench,
+                runtime=SimpleNamespace(python=Path(sys.executable)),
+                limits=Limits(),
+                forbidden=(),
+                deadline=time.monotonic() + 60.0,
+                usage=lambda: {},
+                event=lambda k, b: None,
+                generation=1,
+                cancel=run_cancel,
+                model_context=ModelToolsContext(
+                    config=ModelToolsConfig(
+                        model_tools_enabled=True,
+                        model_training_enabled=True,
+                        model_device="cuda",
+                    ),
+                ),
+            )
+            tools.work.mkdir(parents=True, exist_ok=True)
+            (tools.work / "my_train.py").write_text("print('hi')\n", encoding="utf-8")
+
+            gov = gpu_governor()
+            held_slots = [gov.slot() for _ in range(gov.capacity)]
+            for cm in held_slots:
+                cm.__enter__()
+            caught: list[type[BaseException]] = []
+            try:
+                def _worker() -> None:
+                    try:
+                        with (
+                            patch(
+                                "ecogym.evolution.evolver.confine_custom_trainer",
+                                return_value=[sys.executable, "-c", ""],
+                            ),
+                            patch("ecogym.evolution.evolver.custom_trainer_env", return_value={}),
+                        ):
+                            tools._run_custom_trainer_script(
+                                script_rel="my_train.py",
+                                name="demo",
+                                kind="torch",
+                                train_data=[],
+                                train_task_ids=[task.id],
+                                feature_schema={},
+                                config={},
+                                timeout=5.0,
+                            )
+                    except BaseException as exc:
+                        caught.append(type(exc))
+
+                th = threading.Thread(target=_worker)
+                th.start()
+                time.sleep(0.15)
+                # Set ONLY run-level self.cancel while self.closing remains unset
+                run_cancel.set()
+                th.join(timeout=2.0)
+                self.assertFalse(th.is_alive(), "Governor slot wait ignored run-level self.cancel")
+                self.assertEqual(caught, [Cancelled])
+            finally:
+                tools.closing.set()
+                for cm in reversed(held_slots):
+                    cm.__exit__(None, None, None)
 
 
 class ProbeSuiteCalibrationAndNonRegressionTests(unittest.TestCase):
@@ -869,6 +1064,72 @@ class VerifyHoldoutAndDiagnosticProbesTests(unittest.TestCase):
             )
         self.assertIsNone(out)
 
+    def test_collect_holdout_diagnostic_probes_runs_with_real_extract_submission(self) -> None:
+        """End-to-end unmocked extract_submission test against a real workspace.tar.gz trajectory."""
+
+        from ecogym.episodes import trajectory
+        from ecogym.episodes.tools import snapshot
+
+        task = synthetic_task(id="t_hold_real", probes=({"name": "p1", "expected_sign": 1},))
+        bench = SimpleNamespace(task=task)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger_path = root / "ledger.sqlite3"
+            ep_work = root / "ep_work"
+            sub_dir = ep_work / "submissions" / "001" / "program"
+            sub_dir.mkdir(parents=True)
+            (sub_dir / "predictor.py").write_text("class Predictor:\n    pass\n", encoding="utf-8")
+            snap_tmp = root / "snap_check"
+            snap_tmp.mkdir()
+            prog_digest = snapshot(sub_dir, snap_tmp)
+            traj_dir = root / "trajectories" / "ep-real-holdout"
+            trajectory.store(ep_work, traj_dir, node=None)
+
+            with Ledger(ledger_path) as ledger:
+                ledger.append("ep:real1", "episode_started", {"task": task.id, "harness": "h" * 64})
+                ledger.append("ep:real1", "episode_scored", {
+                    "score": 0.42,
+                    "status": "ok",
+                    "digest": prog_digest,
+                    "n": 1,
+                    "predictions_digest": "p" * 64,
+                })
+                ledger.append("ep:real1", "episode_finished", {
+                    "status": "finished",
+                    "trajectory": {"dir": str(traj_dir)},
+                })
+
+            seen_prog_files: list[bool] = []
+
+            def fake_probes(_bench, prog_dir: Path, stage: str, *args, **kwargs):
+                self.assertEqual(stage, verify.SCORED_STAGE)
+                seen_prog_files.append((prog_dir / "predictor.py").is_file())
+                return {
+                    "probe_status": "ok",
+                    "probe_pass_rate": 0.85,
+                    "probe_passed": True,
+                    "failed_probes": [],
+                }
+
+            results = {"final": {task.id: {"episode": "ep:real1", "score": 0.42}}}
+            evaluations = {"final": {task.id: (SimpleNamespace(score=0.42),)}}
+            with (
+                patch.object(verify, "discover_runtime", return_value=SimpleNamespace(python=Path(sys.executable))),
+                patch("ecogym.evolution.evolver.run_program_counterfactual_probes", side_effect=fake_probes),
+            ):
+                out = verify._collect_holdout_diagnostic_probes(
+                    ledger_path,
+                    results,
+                    evaluations,
+                    {task.id: bench},
+                    SimpleNamespace(limits=None),
+                )
+            self.assertIsNotNone(out)
+            self.assertEqual(seen_prog_files, [True])
+            self.assertEqual(out["by_version"]["final"][task.id]["probe_status"], "ok")
+            self.assertAlmostEqual(out["mean_pass_rate"]["final"], 0.85)
+            self.assertAlmostEqual(results["final"][task.id]["diagnostic_probe_pass_rate"], 0.85)
+
 
 class WebUiFoldServiceAndCliFixesTests(unittest.TestCase):
     """P1-10: fold acquired resources, expose registry in API, train_data_ready UI & CLI gating."""
@@ -940,6 +1201,45 @@ class WebUiFoldServiceAndCliFixesTests(unittest.TestCase):
         kw = _model_tool_kwargs(args)
         self.assertFalse(kw["model_tools_enabled"])
         self.assertFalse(kw["model_acquire_enabled"])
+
+    def test_service_start_evolution_gates_model_acquire_false_when_model_tools_disabled(self) -> None:
+        load_domains()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "data").mkdir()
+            (root / "cache").mkdir()
+            env = {
+                "ECOGYM_HOME": str(root),
+                "ECOGYM_DATA_ROOT": str(root / "data"),
+                "ECOGYM_CACHE_DIR": str(root / "cache"),
+            }
+            captured_cfgs: list[Any] = []
+
+            class _FakeEvo:
+                def __init__(self, config: Any, ledger_path: Path) -> None:
+                    self.config = config
+                    captured_cfgs.append(config)
+
+                def start(self, *, label: str = "") -> str:
+                    return "evo:gate01"
+
+            with patch.dict(os.environ, env, clear=False):
+                svc = Service(root / "ledger.sqlite3")
+                try:
+                    with (
+                        patch("ecogym.evolution.Evolution", _FakeEvo),
+                        patch.object(svc, "_launch"),
+                    ):
+                        svc.start_evolution({
+                            "suite": "microcosm.control.world_model@1",
+                            "model_tools_enabled": False,
+                            "model_acquire_enabled": True,
+                        })
+                    self.assertEqual(len(captured_cfgs), 1)
+                    self.assertFalse(captured_cfgs[0].model_tools_enabled)
+                    self.assertFalse(captured_cfgs[0].model_acquire_enabled)
+                finally:
+                    svc.close()
 
     def test_client_js_train_data_ready_non_blocking_holdout_and_acquired_resources_ui(self) -> None:
         node = shutil.which("node")
