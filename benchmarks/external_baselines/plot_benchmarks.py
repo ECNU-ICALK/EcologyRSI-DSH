@@ -1175,12 +1175,676 @@ def generate_all_plots(
     return {"font": font_used, "lang": eff_lang, "protocol": "v2" if is_v2 else "v1", "plots": written}
 
 
+def _lookup_suite_method(
+    summary: Mapping[str, Any], suite_id: str, method: str
+) -> Mapping[str, Any] | None:
+    suites = summary.get("suites")
+    if not isinstance(suites, Mapping):
+        return None
+    suite = suites.get(suite_id)
+    if not isinstance(suite, Mapping):
+        return None
+    for row in suite.get("methods") or ():
+        if isinstance(row, Mapping) and str(row.get("method") or "") == method:
+            return row
+    return None
+
+
+def plot_readme_v1_evolution_vs_sota(
+    v1_summary: Mapping[str, Any],
+    out_path: Path,
+    *,
+    lang: str = "en",
+) -> Path | None:
+    """Render the concise README v1 summary comparing Mode A / Mode B evolution vs SOTA champions."""
+    _ = lang
+
+    def _m_val(suite_id: str, method: str) -> tuple[float | None, float | None]:
+        row = _lookup_suite_method(v1_summary, suite_id, method)
+        if row is None:
+            return None, None
+        tr = row.get("train_mean")
+        std = row.get("train_std")
+        return (
+            float(tr) if isinstance(tr, (int, float)) and math.isfinite(tr) else None,
+            float(std) if isinstance(std, (int, float)) and math.isfinite(std) and std > 0 else None,
+        )
+
+    def _entry(
+        label: str,
+        val: float | None,
+        cat: str,
+        *,
+        std: float | None = None,
+        seed_val: float | None = None,
+        val_text: str | None = None,
+    ) -> dict[str, Any] | None:
+        if val is None or not math.isfinite(val):
+            return None
+        if val_text is None:
+            val_text = f"{val:.4f}±{std:.3f}" if std is not None else f"{val:.4f}"
+        return {
+            "label": label,
+            "value": float(val),
+            "std": std,
+            "category": cat,
+            "seed_val": seed_val,
+            "val_text": val_text,
+        }
+
+    gh_id = "greenhouse.wide.climate@2"
+    mc_id = "microcosm.community@1"
+
+    gh_exp, _ = _m_val(gh_id, "expert_equal_history")
+    mc_exp, _ = _m_val(mc_id, "expert_equal_history")
+
+    gh_raw = [
+        _entry("Chronos3_Small_Covariates (GPU TSFM)", *_m_val(gh_id, "Chronos3_Small_Covariates")[:1], "tsfm_tabfm"),
+        _entry(
+            "★ Evo Mode B · L4 GPU (V14, Gen 5)",
+            0.2542,
+            "evo_mode_b",
+            seed_val=0.1372,
+            val_text="0.2542  (+0.1170 vs Gen 0)",
+        ),
+        _entry("Chronos3_Small_Univar (GPU TSFM)", *_m_val(gh_id, "Chronos3_Small_Univar")[:1], "tsfm_tabfm"),
+        _entry("Chronos2_Covariates (GPU TSFM)", *_m_val(gh_id, "Chronos2_Covariates")[:1], "tsfm_tabfm"),
+        _entry("Online_Chronos2_BiasCal (GPU Online)", *_m_val(gh_id, "Online_Chronos2_BiasCal")[:1], "tree_online"),
+        _entry(
+            "★ Evo Mode A · CPU 4-Run (Local)",
+            0.2180,
+            "evo_mode_a",
+            val_text="0.2180  (Holdout: 0.2160)",
+        ),
+        _entry(
+            "★ Evo Mode A · CPU 1-Run (V14, Gen 6)",
+            0.2109,
+            "evo_mode_a",
+            seed_val=0.1419,
+            val_text="0.2109  (+0.0690 vs Gen 0)",
+        ),
+        _entry("Online_EW4d_AdaptiveAR (Best CPU Online)", *_m_val(gh_id, "Online_EW4d_AdaptiveAR")[:1], "tree_online"),
+        _entry("EWMA_Diurnal_StaticAR (Best CPU Static)", *_m_val(gh_id, "EWMA_Diurnal_StaticAR")[:1], "gbdt_ml"),
+        _entry("expert_equal_history (Built-in Expert)", gh_exp, "builtin"),
+    ]
+    gh_rows = [r for r in gh_raw if r is not None]
+
+    mc_tabpfn, mc_tabpfn_s = _m_val(mc_id, "TabPFNv2_Pooled")
+    mc_eto, mc_eto_s = _m_val(mc_id, "ExtraTrees_Online")
+    mc_etd, mc_etd_s = _m_val(mc_id, "Pooled_ET_Direct")
+    mc_ticl, mc_ticl_s = _m_val(mc_id, "TabICLv2_Online")
+    mc_mdr, mc_mdr_s = _m_val(mc_id, "MDR_SMap_EN")
+    mc_rmlp, mc_rmlp_s = _m_val(mc_id, "RealMLP_Pooled")
+
+    mc_raw = [
+        _entry(
+            "★ Evo Mode A · CPU (V9, Gen 7)",
+            0.4923,
+            "evo_mode_a",
+            seed_val=0.3878,
+            val_text="0.4923  (#1 Overall, +0.1045)",
+        ),
+        _entry("TabPFNv2_Pooled (GPU TabFM)", mc_tabpfn, "tsfm_tabfm", std=mc_tabpfn_s),
+        _entry("ExtraTrees_Online (Best CPU Online)", mc_eto, "tree_online", std=mc_eto_s),
+        _entry("Pooled_ET_Direct (Best CPU Static)", mc_etd, "gbdt_ml", std=mc_etd_s),
+        _entry("TabICLv2_Online (GPU TabFM Online)", mc_ticl, "tree_online", std=mc_ticl_s),
+        _entry(
+            "★ Evo Mode B · L4 GPU (V14, 2 Gens)",
+            0.4573,
+            "evo_mode_b",
+            seed_val=0.3321,
+            val_text="0.4573  (+0.1252 in 2 gens)",
+        ),
+        _entry("MDR_SMap_EN (Best Ecology Dyn.)", mc_mdr, "gbdt_ml", std=mc_mdr_s),
+        _entry("RealMLP_Pooled (Best Tabular DL)", mc_rmlp, "dl_scratch", std=mc_rmlp_s),
+        _entry("expert_equal_history (Built-in Expert)", mc_exp, "builtin"),
+    ]
+    mc_rows = [r for r in mc_raw if r is not None]
+    if not gh_rows or not mc_rows:
+        return None
+
+    colors = {
+        "evo_mode_b": "#B91C1C",
+        "evo_mode_a": "#E11D48",
+        "tsfm_tabfm": "#2563EB",
+        "tree_online": "#0D9488",
+        "gbdt_ml": "#D97706",
+        "dl_scratch": "#7C3AED",
+        "builtin": "#64748B",
+    }
+
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(17.6, 6.4), dpi=220, facecolor="white")
+    fig.suptitle(
+        "EcologyRSI-DSH (v1) — Self-Evolving Harness vs. External SOTA Track Champions",
+        fontsize=14.0,
+        fontweight="bold",
+        color="#0F172A",
+        y=0.968,
+    )
+    fig.text(
+        0.5,
+        0.922,
+        "Zero-leakage model_selection split (8 train tasks per domain) | "
+        "White circle (o) inside evolved bars marks exact Gen 0 Seed start",
+        ha="center",
+        va="center",
+        fontsize=9.6,
+        color="#475569",
+    )
+
+    def _draw_panel(
+        ax: plt.Axes,
+        rows: list[dict[str, Any]],
+        title: str,
+        exp_val: float | None,
+        xlim_hi: float,
+    ) -> None:
+        ax.set_facecolor("white")
+        y_pos = np.arange(len(rows))
+        for i, r in enumerate(rows):
+            cat = r["category"]
+            is_evo = cat in ("evo_mode_a", "evo_mode_b")
+            ax.barh(
+                i,
+                r["value"],
+                height=0.62,
+                color=colors[cat],
+                edgecolor="#7F1D1D" if is_evo else "none",
+                linewidth=0.9 if is_evo else 0.0,
+                alpha=0.94,
+                zorder=3,
+            )
+            if r.get("std") is not None:
+                ax.errorbar(
+                    r["value"],
+                    i,
+                    xerr=r["std"],
+                    fmt="none",
+                    ecolor="#1E293B",
+                    elinewidth=1.0,
+                    capsize=2.5,
+                    zorder=5,
+                )
+            seed_v = r.get("seed_val")
+            if seed_v is not None and seed_v < r["value"]:
+                ax.plot(
+                    [seed_v, r["value"] - 0.004],
+                    [i, i],
+                    color="#FEF08A",
+                    linewidth=1.5,
+                    alpha=0.88,
+                    zorder=5,
+                )
+                ax.scatter(
+                    [seed_v],
+                    [i],
+                    s=38,
+                    facecolor="white",
+                    edgecolor="#7F1D1D",
+                    linewidth=1.4,
+                    zorder=6,
+                )
+            txt_x = r["value"] + (r["std"] or 0.0) + xlim_hi * 0.015
+            ax.text(
+                txt_x,
+                i,
+                r["val_text"],
+                va="center",
+                ha="left",
+                fontsize=8.6,
+                fontweight="bold" if is_evo else "normal",
+                color="#991B1B" if is_evo else "#1E293B",
+                zorder=6,
+            )
+
+        if exp_val is not None:
+            ax.axvline(exp_val, color="#334155", linestyle="--", linewidth=1.1, alpha=0.85, zorder=4)
+            ax.text(
+                exp_val + xlim_hi * 0.012,
+                -0.68,
+                f"expert_eq ({exp_val:.4f})",
+                fontsize=8.3,
+                style="italic",
+                color="#334155",
+                va="center",
+                ha="left",
+                bbox={"boxstyle": "round,pad=0.22", "facecolor": "#F8FAFC", "edgecolor": "#CBD5E1", "lw": 0.7},
+                zorder=7,
+            )
+
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels([r["label"] for r in rows], fontsize=9.0)
+        for tick, r in zip(ax.get_yticklabels(), rows, strict=False):
+            if r["category"] in ("evo_mode_a", "evo_mode_b"):
+                tick.set_fontweight("bold")
+                tick.set_color("#991B1B")
+            else:
+                tick.set_color("#1E293B")
+        ax.invert_yaxis()
+        ax.set_xlim(0.0, xlim_hi)
+        ax.set_ylim(len(rows) - 0.35, -1.05)
+        ax.set_title(title, fontsize=11.0, fontweight="bold", loc="left", pad=8, color="#0F172A")
+        ax.set_xlabel("Bounded Symmetric RMSE Skill (model_selection, higher is better)", fontsize=9.2, labelpad=6)
+        ax.grid(axis="x", linestyle=":", alpha=0.55, color="#94A3B8", zorder=0)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_color("#CBD5E1")
+        ax.spines["bottom"].set_color("#CBD5E1")
+
+    _draw_panel(ax_l, gh_rows, "A. Greenhouse Climate (8 Train Compartments)", gh_exp, 0.435)
+    _draw_panel(ax_r, mc_rows, "B. Microcosm Community (8 Train Conditions)", mc_exp, 0.80)
+
+    handles = [
+        mpatches.Patch(
+            facecolor=colors["evo_mode_b"],
+            edgecolor="#7F1D1D",
+            label="Track IV: Evo Mode B (Harness × GPU Tools)",
+        ),
+        mpatches.Patch(
+            facecolor=colors["evo_mode_a"],
+            edgecolor="#7F1D1D",
+            label="Track IV: Evo Mode A (Pure CPU Harness)",
+        ),
+        mlines.Line2D(
+            [],
+            [],
+            color="#FEF08A",
+            marker="o",
+            markersize=6.0,
+            markerfacecolor="white",
+            markeredgecolor="#7F1D1D",
+            linewidth=1.6,
+            label="Gen 0 Seed → Adopted Gain",
+        ),
+        mpatches.Patch(facecolor=colors["tsfm_tabfm"], label="Track I: Pretrained Foundation (TSFM / TabFM)"),
+        mpatches.Patch(facecolor=colors["tree_online"], label="Track III: Online Causal Streaming"),
+        mpatches.Patch(facecolor=colors["gbdt_ml"], label="Track II: Scratch Static / Tree / Ecology"),
+        mpatches.Patch(facecolor=colors["dl_scratch"], label="Track II: Scratch Tabular DL"),
+        mpatches.Patch(facecolor=colors["builtin"], label="Built-in Reference Expert"),
+    ]
+    fig.legend(
+        handles=handles,
+        loc="lower center",
+        ncol=4,
+        frameon=True,
+        facecolor="#F8FAFC",
+        edgecolor="#CBD5E1",
+        fontsize=8.5,
+        bbox_to_anchor=(0.5, 0.012),
+    )
+    plt.subplots_adjust(left=0.205, right=0.985, top=0.855, bottom=0.175, wspace=0.52)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=220, facecolor="white")
+    plt.close(fig)
+    return out_path
+
+
+def plot_readme_v2_accuracy_vs_causality(
+    v2_summary: Mapping[str, Any],
+    out_path: Path,
+    *,
+    lang: str = "en",
+) -> Path | None:
+    """Render the README v2 scatter chart: Passive RMSE Skill vs Counterfactual Probe Pass Rate."""
+    _ = lang
+    suites = v2_summary.get("suites")
+    if not isinstance(suites, Mapping):
+        return None
+    gh_suite = suites.get("greenhouse.control.climate@1")
+    mc_suite = suites.get("microcosm.control.world_model@1")
+    if not isinstance(gh_suite, Mapping) or not isinstance(mc_suite, Mapping):
+        return None
+
+    gh_methods = [r for r in (gh_suite.get("methods") or ()) if isinstance(r, Mapping)]
+    mc_methods = [r for r in (mc_suite.get("methods") or ()) if isinstance(r, Mapping)]
+    if not gh_methods or not mc_methods:
+        return None
+
+    # Only sign/ODE-constrained mechanistic/SciML baselines (PySINDy is unconstrained sparse regression)
+    constrained_mech = {"NSM_UDE_Pulse", "gLV_Abundance_Pulse", "MAR1_Gompertz_Pulse", "MiRNN_Masked"}
+
+    def _skill(row: Mapping[str, Any]) -> float:
+        v = row.get("all_mean")
+        if isinstance(v, (int, float)) and math.isfinite(v):
+            return float(v)
+        tr = row.get("train_mean")
+        return float(tr) if isinstance(tr, (int, float)) and math.isfinite(tr) else 0.0
+
+    def _probe_pct(row: Mapping[str, Any]) -> float | None:
+        pr = row.get("probe_pass_rate")
+        return 100.0 * float(pr) if isinstance(pr, (int, float)) and math.isfinite(pr) else None
+
+    builtin_names = ("naive", "recipe_seed_eq", "past_only_expert_equal_history", "expert_equal_history")
+
+    def _cat(row: Mapping[str, Any]) -> str:
+        m = str(row.get("method") or "")
+        tr = str(row.get("track") or "")
+        if tr == "builtin" or m in builtin_names:
+            return "builtin"
+        if m in constrained_mech:
+            return "mechanistic"
+        if tr == "track1_foundation":
+            return "foundation"
+        if tr == "track3_r3_online":
+            return "online"
+        return "scratch_ml"
+
+    # Dynamically compute exact probe ranges across pure ML/Foundation and Top-5 passive leaders
+    all_pure_ml_probes: list[float] = []
+    top5_probes: list[float] = []
+    for rows in (gh_methods, mc_methods):
+        pure = [r for r in rows if _cat(r) not in ("builtin", "mechanistic") and _probe_pct(r) is not None]
+        all_pure_ml_probes.extend(_probe_pct(r) for r in pure if _probe_pct(r) is not None)
+        top5 = sorted(
+            [r for r in rows if _probe_pct(r) is not None],
+            key=_skill,
+            reverse=True,
+        )[:5]
+        top5_probes.extend(_probe_pct(r) for r in top5 if _probe_pct(r) is not None)
+
+    ml_lo, ml_hi = round(min(all_pure_ml_probes)), round(max(all_pure_ml_probes))
+    top5_lo, top5_hi = round(min(top5_probes)), round(max(top5_probes))
+
+    style_map: dict[str, tuple[str, str, float]] = {
+        "foundation": ("o", "#2563EB", 72),
+        "online": ("^", "#0D9488", 78),
+        "scratch_ml": ("o", "#EA580C", 64),
+        "mechanistic": ("D", "#7C3AED", 80),
+        "builtin": ("s", "#475569", 72),
+    }
+
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(17.8, 7.2), dpi=220, facecolor="white")
+    fig.suptitle(
+        "Control World Model (v2) — Observational Accuracy vs. Counterfactual Causality Gap",
+        fontsize=14.2,
+        fontweight="bold",
+        color="#0F172A",
+        y=0.968,
+    )
+    fig.text(
+        0.5,
+        0.922,
+        f"118 valid zero-leakage L4 evaluations (model_selection) | "
+        f"Pure ML/Foundation models pass {ml_lo}%–{ml_hi}% of causal probes "
+        f"(Top-5 passive leaders: {top5_lo}%–{top5_hi}%)",
+        ha="center",
+        va="center",
+        fontsize=9.6,
+        color="#475569",
+    )
+
+    def _draw_scatter(
+        ax: plt.Axes,
+        rows: list[Mapping[str, Any]],
+        title: str,
+        xlim: tuple[float, float],
+        target_box: tuple[float, float, float, float],
+        annotations: list[tuple[str, str, tuple[float, float], bool]],
+    ) -> None:
+        ax.set_facecolor("white")
+        by_name = {str(r.get("method") or ""): r for r in rows}
+        highlighted = {name for name, _, _, _ in annotations}
+
+        # Reference lines
+        past_r = by_name.get("past_only_expert_equal_history")
+        exp_r = by_name.get("expert_equal_history")
+        if past_r is not None:
+            px = _skill(past_r)
+            ax.axvline(px, color="#DC2626", linestyle=":", linewidth=1.2, alpha=0.8, zorder=1)
+            ax.text(
+                px + (xlim[1] - xlim[0]) * 0.012,
+                11.5,
+                f"past_only\n({px:.4f})",
+                fontsize=8.2,
+                color="#DC2626",
+                ha="left",
+                va="bottom",
+                zorder=3,
+            )
+        if exp_r is not None:
+            ex = _skill(exp_r)
+            ax.axvline(ex, color="#475569", linestyle="--", linewidth=1.15, alpha=0.8, zorder=1)
+            ax.text(
+                ex + (xlim[1] - xlim[0]) * 0.012,
+                11.5,
+                f"expert_eq\n({ex:.4f})",
+                fontsize=8.2,
+                color="#334155",
+                ha="left",
+                va="bottom",
+                zorder=3,
+            )
+        ax.axhline(100.0, color="#15803D", linestyle=":", linewidth=1.05, alpha=0.7, zorder=1)
+
+        # Target empty zone box
+        bx, by, bw, bh = target_box
+        rect = mpatches.Rectangle(
+            (bx, by),
+            bw,
+            bh,
+            facecolor="#DCFCE7",
+            edgecolor="#16A34A",
+            linestyle="--",
+            linewidth=1.3,
+            alpha=0.58,
+            zorder=1,
+        )
+        ax.add_patch(rect)
+        ax.text(
+            bx + bw / 2.0,
+            by + bh / 2.0,
+            "Target World Model Zone\nHigh Skill + >=90% Probes\n(Empty for all pure ML / TSFMs)",
+            ha="center",
+            va="center",
+            fontsize=8.8,
+            fontweight="bold",
+            color="#166534",
+            zorder=2,
+        )
+
+        # Plot non-highlighted points first, then highlighted points crisp on top
+        for is_hi in (False, True):
+            for r in rows:
+                name = str(r.get("method") or "")
+                pr = _probe_pct(r)
+                if pr is None:
+                    continue
+                if (name in highlighted) != is_hi:
+                    continue
+                cat = _cat(r)
+                marker, col, sz = style_map[cat]
+                ax.scatter(
+                    [_skill(r)],
+                    [pr],
+                    marker=marker,
+                    s=sz * (1.12 if is_hi else 0.72),
+                    facecolor=col,
+                    edgecolor="#0F172A" if is_hi else "white",
+                    linewidth=1.1 if is_hi else 0.5,
+                    alpha=0.96 if is_hi else 0.48,
+                    zorder=5 if is_hi else 3,
+                )
+
+        # Callout annotations (4-decimal skill + integer probe% matching tables)
+        for name, label_prefix, xytext, bold in annotations:
+            r = by_name.get(name)
+            if r is None:
+                continue
+            x_val = _skill(r)
+            y_val = _probe_pct(r)
+            if y_val is None:
+                continue
+            if "{skill}" in label_prefix:
+                text = label_prefix.format(skill=f"{x_val:.4f}", probe=f"{y_val:.0f}%")
+            else:
+                text = f"{label_prefix}\n({x_val:.4f}, {y_val:.0f}%)"
+            ax.annotate(
+                text,
+                xy=(x_val, y_val),
+                xytext=xytext,
+                ha="center",
+                va="center",
+                fontsize=8.1,
+                fontweight="bold" if bold else "normal",
+                color="#0F172A",
+                bbox={
+                    "boxstyle": "round,pad=0.28",
+                    "facecolor": "#FFFFFF",
+                    "edgecolor": "#94A3B8" if bold else "#CBD5E1",
+                    "lw": 0.9 if bold else 0.75,
+                    "alpha": 0.95,
+                },
+                arrowprops={
+                    "arrowstyle": "-",
+                    "color": "#64748B",
+                    "lw": 0.9,
+                    "shrinkA": 2,
+                    "shrinkB": 4,
+                },
+                zorder=7,
+            )
+
+        ax.set_xlim(*xlim)
+        ax.set_ylim(7.0, 113.0)
+        ax.set_title(title, fontsize=11.0, fontweight="bold", loc="left", pad=8, color="#0F172A")
+        ax.set_xlabel("Passive Prediction RMSE Skill (All Tasks Mean, higher is better)", fontsize=9.2, labelpad=6)
+        ax.set_ylabel("Counterfactual Intervention Probe Pass Rate (%)", fontsize=9.2, labelpad=6)
+        ax.grid(True, linestyle=":", alpha=0.5, color="#94A3B8", zorder=0)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_color("#CBD5E1")
+        ax.spines["bottom"].set_color("#CBD5E1")
+
+    gh_ann = [
+        ("expert_equal_history", "expert_eq (Physics)", (0.125, 96.5), True),
+        ("Chronos3_Small_FutureCov", "Chronos3_FutureCov", (0.422, 62.5), True),
+        ("Chronos2_FutureCov", "Chronos2_FutureCov", (0.405, 25.0), False),
+        ("Online_Control_Ridge", "Online_Control_Ridge", (0.312, 80.5), True),
+        ("TiRex2_Multivar", "TiRex2_Multivar", (0.315, 29.0), False),
+        ("TimesFM25_XReg_Future", "TimesFM25_XReg", (0.165, 65.5), False),
+        ("TabM_Control", "TabM_Control", (0.145, 79.0), False),
+        ("past_only_expert_equal_history", "past_only_eq", (0.065, 52.5), False),
+        ("TimeXer_RevIN_Future", "TimeXer_Future", (0.070, 17.5), False),
+    ]
+    mc_ann = [
+        ("expert_equal_history", "expert_eq (Ecology)", (0.180, 106.5), True),
+        ("NSM_UDE_Pulse", "NSM_UDE_Pulse", (0.180, 95.5), True),
+        ("gLV_Abundance_Pulse", "gLV ({skill}, {probe})\nMAR1 / MiRNN (89%–90%)", (0.145, 82.0), False),
+        ("Pooled_Ridge", "Pooled_Ridge ({skill}, {probe})\nHuber_a10 (70%)", (0.155, 66.5), False),
+        ("EDM_SMap", "EDM_SMap", (0.468, 81.5), False),
+        ("TabPFNv2_Pooled", "TabPFNv2_Pooled", (0.562, 56.5), True),
+        ("TabICLv2_Pooled", "TabICLv2_Pooled", (0.565, 70.0), False),
+        ("ExtraTrees_Online", "ExtraTrees_Online", (0.562, 41.5), False),
+        ("Pooled_ET_Residual", "Pooled_ET_Residual", (0.545, 24.0), False),
+        ("past_only_expert_equal_history", "past_only_eq", (0.095, 20.0), False),
+    ]
+
+    _draw_scatter(
+        ax_l,
+        gh_methods,
+        "A. Greenhouse Control v2 (10 Compartments, 30 Baselines)",
+        (-0.025, 0.495),
+        (0.305, 88.0, 0.180, 20.5),
+        gh_ann,
+    )
+    _draw_scatter(
+        ax_r,
+        mc_methods,
+        "B. Microcosm Control v2 (6 Tasks incl. OOD, 29 Baselines)",
+        (-0.125, 0.655),
+        (0.415, 88.0, 0.225, 20.5),
+        mc_ann,
+    )
+
+    handles = [
+        mlines.Line2D(
+            [], [], color="none", marker="o", markersize=7.5,
+            markerfacecolor="#2563EB", markeredgecolor="#0F172A",
+            label="Track I: Foundation (TSFM / TabFM)",
+        ),
+        mlines.Line2D(
+            [], [], color="none", marker="^", markersize=7.8,
+            markerfacecolor="#0D9488", markeredgecolor="#0F172A",
+            label="Track III: Online Causal Streaming",
+        ),
+        mlines.Line2D(
+            [], [], color="none", marker="o", markersize=7.5,
+            markerfacecolor="#EA580C", markeredgecolor="#0F172A",
+            label="Track II: Scratch ML / Trees / DL / SINDy",
+        ),
+        mlines.Line2D(
+            [], [], color="none", marker="D", markersize=7.5,
+            markerfacecolor="#7C3AED", markeredgecolor="#0F172A",
+            label="Track II: Mechanistic / SciML (UDE, gLV, MAR1, MiRNN)",
+        ),
+        mlines.Line2D(
+            [], [], color="none", marker="s", markersize=7.2,
+            markerfacecolor="#475569", markeredgecolor="#0F172A",
+            label="Built-in Reference (expert_eq / past_only / naive)",
+        ),
+    ]
+    fig.legend(
+        handles=handles,
+        loc="lower center",
+        ncol=3,
+        frameon=True,
+        facecolor="#F8FAFC",
+        edgecolor="#CBD5E1",
+        fontsize=8.6,
+        bbox_to_anchor=(0.5, 0.012),
+    )
+    plt.subplots_adjust(left=0.055, right=0.985, top=0.855, bottom=0.165, wspace=0.16)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=220, facecolor="white")
+    plt.close(fig)
+    return out_path
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate EcologyRSI-DSH fair benchmark comparison charts.")
     parser.add_argument("--summary-json", type=Path, default=DEFAULT_SUMMARY_JSON)
+    parser.add_argument(
+        "--v2-summary-json",
+        type=Path,
+        default=REPO_ROOT / "benchmarks" / "external_baselines" / "results_v2_control" / "benchmark_summary.json",
+    )
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
-    parser.add_argument("--lang", choices=("auto", "en", "zh"), default="auto", help="Chart language (auto uses EN on Linux/Colab without CJK fonts).")
+    parser.add_argument(
+        "--lang",
+        choices=("auto", "en", "zh"),
+        default="auto",
+        help="Chart language (auto uses EN on Linux/Colab without CJK fonts).",
+    )
+    parser.add_argument(
+        "--readme-charts",
+        action="store_true",
+        help="Generate the curated README summary figures (v1 evolution vs SOTA & v2 accuracy vs causality).",
+    )
     args = parser.parse_args(argv)
+
+    if args.readme_charts:
+        font_used, eff_lang = _configure_matplotlib(lang=args.lang)
+        written: list[Path] = []
+        if args.summary_json.is_file():
+            res = plot_readme_v1_evolution_vs_sota(
+                _load_summary(args.summary_json),
+                args.out_dir / "readme-v1-evolution-vs-sota.png",
+                lang=eff_lang,
+            )
+            if res is not None:
+                written.append(res)
+        if args.v2_summary_json.is_file():
+            res = plot_readme_v2_accuracy_vs_causality(
+                _load_summary(args.v2_summary_json),
+                args.out_dir / "readme-v2-accuracy-vs-causality.png",
+                lang=eff_lang,
+            )
+            if res is not None:
+                written.append(res)
+        print(f"[plot-benchmarks] readme-charts font={font_used} plots={len(written)}")
+        for fp in written:
+            print(f"  wrote {fp} ({fp.stat().st_size / 1024:.1f} KB)")
+        return 0
 
     info = generate_all_plots(args.summary_json, args.out_dir, lang=args.lang)
     print(f"[plot-benchmarks] font={info['font']} lang={info['lang']} plots={len(info['plots'])}")

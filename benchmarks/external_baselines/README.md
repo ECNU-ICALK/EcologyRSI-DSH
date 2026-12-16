@@ -203,4 +203,63 @@ python -m benchmarks.external_baselines.runner --mode full --domain all --device
 # Aggregate Four-Track summary & generate Colab-safe Train+Holdout plots
 python -m benchmarks.external_baselines.aggregate --results-dir benchmarks/external_baselines/results
 python benchmarks/external_baselines/plot_benchmarks.py --summary-json benchmarks/external_baselines/results/benchmark_summary.json --out-dir docs/images
+# Regenerate curated README summary figures (v1 evolution vs SOTA & v2 accuracy vs causality)
+python benchmarks/external_baselines/plot_benchmarks.py --readme-charts --lang en --out-dir docs/images
 ```
+
+---
+
+## 7. Baseline Method Families & Verified References (38 Papers)
+
+### Seven Method Families Quick Reference
+
+| Family | Representative Methods | Trained on Dataset? | Summary & Zero-Leakage Protocol |
+| --- | --- | --- | --- |
+| **1. Time-Series Foundation Models (TSFM)** | `Chronos3_Small_FutureCov/Cov/Univar`, `Chronos2_*`, `ChronosBolt_Base`, `TimesFM25_Univar/XReg`, `TiRex2_Univar/Multivar` (`sm >= 8.0`), `Chronos2_ShortSeq_Control` | **No (Zero-Shot)** | Frozen 512h causal inference, 9-quantile mean aligned to RMSE; `verify_batch_independence` cross-sample guard (`Chronos`/`TimesFM_Univar` `max_diff=0.0`; caught `TimesFM25_XReg` in-batch ridge leak at `max_diff=45.1–58.1` and forced `bs=1`). |
+| **2. Tabular Foundation Models & Tabular DL** | `TabPFNv2_Pooled` (open Apache-2.0), `TabPFN25_Pooled` (HF gated `SKIP`), `TabICLv2_Pooled/Control/Online`, `RealMLP_Pooled`, `TabM_Pooled/Control` | TabFM **No** (ICL); RealMLP/TabM **Yes** | Zero-gradient in-context tabular regression with native NaN handling (`TabPFNv2`/`TabICLv2`); `RealMLP`/`TabM` (`pytabkit`) use 5-fold community-grouped CV on Microcosm and 3-fold `max(48, h+24)` embargoed CV on Greenhouse. |
+| **3. From-Scratch Deep TS & Ecological SciML** | `DLinear/PatchTST/iTransformer/TimeXer_RevIN`, `GRU_Residual`, `NSM_UDE_Pulse`, `MiRNN_Masked` | **Yes (per-instance)** | Greenhouse deep models optimize baseline-RMSE-weighted MSE with anchor skip + full refit; Microcosm `NSM_UDE_Pulse` (exact 25x dilution + non-negative saturating medium + RK4) and `MiRNN_Masked` (preserves `dt_obs`). |
+| **4. Tree Ensembles & GBDTs** | `ExtraTrees_Online`, `CatBoost_Online`, `Online_ExtraTrees_Refit`, `Pooled_ET_Direct/Residual`, `CatBoost/XGBoost/LightGBM` | **Yes** (`Online` adds causal refits) | Cross-species pooled 5-fold community-grouped early-stop bagging on Microcosm; causal EWMA anomaly + `horizon+24h` embargoed early stopping + full refit on Greenhouse. |
+| **5. Ecological Dynamics & Sparse Identification** | `MDR_SMap_EN`, `EDM_SMap`, `MAR1_Gompertz_Pulse`, `gLV_Abundance_Pulse`, `PySINDy_Discrete_Pulse` | **Yes (per-instance)** | State-space local linear regression (Sugihara S-Map / multi-view Elastic-Net S-Map), exact 25x pulse dilution + log-linear MAR(1), generalized Lotka-Volterra, and discrete `PySINDy` STLSQ. |
+| **6. Online Adaptive & Classical Statistical / Kernel** | `Online_Chronos2_BiasCal`, `Online_Control_Ridge`, `Online_EW4d_AdaptiveAR`, `Online_EWMA_Anomaly_Ridge`, `EWMA_Diurnal_StaticAR`, `Anomaly-Ridge`, `DHR_TargetOnly`, `StatsForecast_MSTL_ARIMA`, `Pooled_Ridge`, `SVR_RBF`, `GPR_Matern_White`, `Huber_a10`, `Univar_AR1` | **Yes** (Track III adds causal updates) | Causal James-Stein bias calibration over frozen Chronos-2, periodic causal ridge/AR refits, `MSTL(24)+ARIMA(2,0,0)`, hierarchical pooled ridge, RBF SVR, Matérn GP, Huber, and univariate AR(1). |
+| **7. Built-in References & Optional AutoML** | `naive`, `recipe_seed_eq`, `past_only_expert_equal_history`, `expert_equal_history`; optional `AutoGluon` (`--include-automl`) | `naive` **No**; others **Yes** | Deterministic host baselines (with control-aware & past-only ablations on v2). |
+
+### Verified References (38 Papers)
+
+- **Ansari et al. (2024).** *Chronos: Learning the Language of Time Series* (`arXiv:2403.07815`, including Chronos-Bolt).
+- **Ansari et al. (2025).** *Chronos-2: From Univariate to Universal Forecasting.* `arXiv:2510.15821` ([amazon-science/chronos-forecasting](https://github.com/amazon-science/chronos-forecasting)).
+- **Amazon Science (2026).** *Chronos-3 Open-Weight Time Series Foundation Model Family* (`amazon/chronos-3-small`, Apache-2.0; building on Ansari et al. 2024 & 2025).
+- **Auer et al. (2025/2026).** *TiRex* (`arXiv:2505.23719`) & *TiRex-2* (`arXiv:2607.01204`, [NX-AI/tirex-2](https://github.com/NX-AI/tirex-2)).
+- **Bandara, Hyndman & Bergmeir (2021).** *MSTL: A Seasonal-Trend Decomposition Algorithm.* `arXiv:2107.13462`.
+- **Brunton, Proctor & Kutz (2016).** *Discovering governing equations from data by sparse identification of nonlinear dynamical systems.* *PNAS*, 113(15), 3932–3937.
+- **Chang et al. (2021).** *Reconstructing large interaction networks from empirical time series data (MDR S-Map).* *Ecology Letters*, 24(12), 2763–2774.
+- **Chen & Guestrin (2016).** *XGBoost: A Scalable Tree Boosting System.* *KDD 2016*.
+- **Das et al. (2024).** *A decoder-only foundation model for time-series forecasting (TimesFM).* *ICML 2024*, `arXiv:2310.10688` ([google-research/timesfm](https://github.com/google-research/timesfm)).
+- **Drucker et al. (1996).** *Support Vector Regression Machines.* *NeurIPS 1996*.
+- **Garza et al. (2022).** *StatsForecast: Lightning fast forecasting with statistical and econometric models.* Nixtla.
+- **Geurts, Ernst & Wehenkel (2006).** *Extremely randomized trees.* *Machine Learning*, 63(1), 3–42.
+- **Gorishniy, Kotelnikov & Babenko (2025).** *TabM: Advancing Tabular Deep Learning with Parameter-Efficient Ensembling.* *ICLR 2025*.
+- **Grinsztajn et al. (2025).** *TabPFN-2.5: Advancing the State of the Art in Tabular Foundation Models.* `arXiv:2511.08667`.
+- **Hoerl & Kennard (1970).** *Ridge Regression: Biased Estimation for Nonorthogonal Problems.* *Technometrics*, 12(1), 55–67.
+- **Hollmann et al. (2025).** *Accurate predictions on small data with a tabular foundation model (TabPFN v2).* *Nature*, 637, 319–326.
+- **Holzmüller, Grinsztajn & Steinwart (2024).** *Better by Default: Strong Pre-Tuned MLPs and Boosted Trees on Tabular Data (RealMLP / `pytabkit`).* *NeurIPS 2024*.
+- **Huber (1964).** *Robust Estimation of a Location Parameter.* *Annals of Mathematical Statistics*, 35(1), 73–101.
+- **Hyndman et al. (2002).** *A state space framework for automatic forecasting using exponential smoothing methods.* *Int. J. Forecasting*, 18(3), 439–454.
+- **Ives et al. (2003).** *Estimating community stability and ecological interactions from time-series data (MAR(1)).* *Ecological Monographs*, 73(2), 301–330.
+- **Kaptanoglu et al. (2022).** *PySINDy: A comprehensive Python package for robust sparse system identification.* *JOSS*, 7(69), 3994.
+- **Ke et al. (2017).** *LightGBM: A Highly Efficient Gradient Boosting Decision Tree.* *NeurIPS 2017*.
+- **Kim et al. (2022).** *Reversible Instance Normalization for Accurate Time-Series Forecasting against Distribution Shift (RevIN).* *ICLR 2022*.
+- **Liu et al. (2024).** *iTransformer: Inverted Transformers Are Effective for Time Series Forecasting.* *ICLR 2024*.
+- **Nie et al. (2023).** *A Time Series is Worth 64 Words: Long-term Forecasting with Transformers (PatchTST).* *ICLR 2023*.
+- **Prokhorenkova et al. (2018).** *CatBoost: unbiased boosting with categorical features.* *NeurIPS 2018*.
+- **Qu, Holzmüller, Varoquaux & Le Morvan (2026).** *TabICLv2: A better, faster, scalable, and open tabular foundation model.* *ICML 2026*, `arXiv:2602.11139`.
+- **Rackauckas et al. (2020).** *Universal Differential Equations for Scientific Machine Learning.* `arXiv:2001.04385`.
+- **Rasmussen & Williams (2006).** *Gaussian Processes for Machine Learning.* MIT Press.
+- **Sergeev et al. (2026).** *Forecasting Microbial Dynamics: Evaluation Protocol and Prior-Spectrum Benchmark (MicroCastBench).* *NeurIPS 2026*.
+- **Shchur et al. (2023).** *AutoGluon-TimeSeries: AutoML for Probabilistic Time Series Forecasting.* *AutoML 2023*, `arXiv:2308.05566`.
+- **Stein et al. (2013).** *Ecological Modeling from Time-Series Inference (gLV).* *PLOS Comp. Biol.*, 9(12), e1003388.
+- **Sugihara (1994).** *Nonlinear forecasting for the classification of natural time series (S-Map).* *Phil. Trans. R. Soc. A*, 348(1688), 477–495.
+- **Thompson, Zavala & Venturelli (2023).** *Integrating a tailored recurrent neural network with Bayesian experimental design (MiRNN).* *PLOS Comp. Biol.*, 19(9), e1011436.
+- **Thompson et al. (2026).** *Physics-constrained neural ordinary differential equation models to discover and predict microbial community dynamics (NSM).* *PNAS*, 123(13), e2517661123.
+- **Wang et al. (2024).** *TimeXer: Empowering Transformers for Time Series Forecasting with Exogenous Variables.* *NeurIPS 2024*.
+- **Young, Pedregal & Tych (1999).** *Dynamic harmonic regression.* *Journal of Forecasting*, 18(6), 369–394.
+- **Zeng et al. (2023).** *Are Transformers Effective for Time Series Forecasting? (DLinear).* *AAAI 2023*.
