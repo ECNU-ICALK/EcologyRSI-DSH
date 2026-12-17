@@ -40,7 +40,6 @@ from __future__ import annotations
 
 import contextlib
 import math
-import re
 import shutil
 import tempfile
 import threading
@@ -75,6 +74,7 @@ from .mcp import ToolError
 from .sandbox import discover_runtime, ecogym_home, scratch_root
 from .tools import (
     DEFAULT_LOCAL_SELECTION,
+    LADDER_FREE_EVALS,
     REPLACE_MARGIN,
     EpisodeTools,
     StartCache,
@@ -92,31 +92,25 @@ PROMPT = ("请先阅读当前目录下的 TASK.md、AGENTS.md 和 data/profile.m
           "然后独立完成任务：在拟合期内部切分多窗口验证思路，"
           "临时脚本与备份放在 ./notes/ 下（严禁写 /tmp/）；每次 ecogym 工具返回都带真实剩余分钟数 minutes_left，"
           "切勿凭步数或感觉估算时间（快模型剩 ≥4 分钟勿提前收尾；慢模型剩 ≤25% 及时收尾记 note 与写报告）；"
-          "修改 submission/ 后用 evaluate_local 检验（前 3 次不同代码检验免费），"
-          "通过替换门槛时立即调用 submit 锁定里程碑。")
+          "修改 submission/ 后用 evaluate_local 检验（初始免费额度内无额外 Ladder 抬升），"
+          "通过替换门槛时立即调用 submit 锁定里程碑；若充分验证后决定保留有效起始模板，可调用 keep_start(reason)。")
 PREDICTIONS = "scored.npz"
 CONTINUE_SHARE = 0.25  # an agent that ends with more than this share of its time left gets a follow-up session
 CONTINUE_MIN_SECONDS_WITH_SUB = 240.0  # avoid launching a rushed continuation (<4 min) once a passing sub is locked
 CONTINUE_PROVIDER_STALL_SHARE = 0.25  # stop follow-ups once a passing sub is locked and provider is stalling/failing
 MAX_CONTINUATIONS = 3
-DIMINISHING_RETURN_GAIN = 0.005  # stop follow-ups early once recent unique evals gain < 0.005
+DIMINISHING_RETURN_GAIN = 0.005  # scalar fallback when paired block SE is unavailable
+DIMINISHING_RETURN_SE_MULT = 0.50  # stop follow-ups when marginal gain falls inside c * SE_uq_paired noise band
+DIMINISHING_RETURN_SE_FLOOR = 0.001  # minimum noise-band floor on very high-SNR tasks
 STRONG_START_EARLY_EXIT_SCORE = 0.15  # strong starting template threshold for post-submission early exit
 STALL_SHARE = 0.5  # an episode whose agent waited on failed model calls for more of its time is infra_failed
 ZERO_PROGRESS_STALL_SHARE = 0.15  # timeout/non-zero exit with zero evals/subs after stalls is infra_failed
 NO_SUBMISSION_TIMEOUT_STALL_SHARE = 0.25  # timeout with 0 passing subs after >=25% uncompensated & >=45% total lost
 NO_SUBMISSION_TIMEOUT_LOST_SHARE = 0.45
 WEAK_START_THRESHOLD = 0.05  # starting template local score below this is treated as a naive/weak baseline
-STRONG_START_KEEP_SCORE = 0.08  # strong starting template score above which deliberate keep-start ends cleanly
-STRONG_START_KEEP_MIN_REPLY_CHARS = 120  # require a substantive report explaining why alternatives were rejected
+STRONG_START_KEEP_SCORE = 0.08  # starting template threshold for zero-eval stuck guard
 STRONG_START_KEEP_ELAPSED_SHARE = 0.45  # fallback work threshold if agent did not log a note or local eval
 STRONG_START_STUCK_ELAPSED_SHARE = 0.60  # stop forcing continuations if strong-start agent spent >=60% with 0 evals
-_KEEP_START_RE = re.compile(
-    r"(?:保留起始模板|保留原始模板|保持起始模板|沿用起始模板|沿用原模板|继续使用起始模板"
-    r"|回退(?:到|至)?起始模板|scored_now\s*=\s*['\"]?start['\"]?"
-    r"|keep(?:ing)?\s+(?:the\s+)?start(?:ing)?\s+template"
-    r"|retain(?:ing)?\s+(?:the\s+)?start(?:ing)?\s+template)",
-    re.IGNORECASE,
-)
 
 
 def _deliberate_strong_template_keep(
@@ -126,37 +120,51 @@ def _deliberate_strong_template_keep(
     left: float,
     minutes: float,
 ) -> bool:
-    """Whether the agent rationally chose to keep an already-strong starting template after real investigation.
+    """Whether the agent explicitly called ``keep_start(reason)`` after real investigation.
 
-    Prevents forcing a follow-up continuation (which tends to push strong-template episodes into overfitting or
-    hitting the wall-clock timeout) while still nudging premature stops on naive baselines or lazy exits.
+    Uses structured ``tools.kept_start`` state instead of brittle prose regex matching, while still guarding
+    against lazy early quits with zero investigation or premature exits on naive/weak starting baselines.
     """
 
+    del reply
     start = getattr(tools, "start", None)
     if not isinstance(start, dict) or not start.get("healthy"):
         return False
+    kept = getattr(tools, "kept_start", None)
+    if not kept:
+        return False
+    if isinstance(kept, dict) and not str(kept.get("reason") or "").strip():
+        return False
     score = (start.get("local") or {}).get("score")
-    if not isinstance(score, (int, float)) or not math.isfinite(float(score)) or float(score) < STRONG_START_KEEP_SCORE:
-        return False
-    text = (reply or "").strip()
-    if len(text) < STRONG_START_KEEP_MIN_REPLY_CHARS or not _KEEP_START_RE.search(text):
-        return False
     has_eval = int(getattr(tools, "evaluations", 0) or 0) > 0
     has_notes = len(getattr(tools, "notes", ()) or ()) > 0
     elapsed = max(0.0, float(minutes) * 60.0 - float(left))
     spent_meaningful_time = minutes > 0 and elapsed >= STRONG_START_KEEP_ELAPSED_SHARE * float(minutes) * 60.0
+    if not isinstance(score, (int, float)) or not math.isfinite(float(score)):
+        return bool(has_eval and spent_meaningful_time)
+    if float(score) < WEAK_START_THRESHOLD:
+        return bool(has_eval and spent_meaningful_time)
     return bool(has_eval or has_notes or spent_meaningful_time)
 
 
-def _episode_prompt(start: dict[str, Any] | None, *, model_context: Any | None = None) -> str:
-    """Initial prompt; adds fast-milestone and Mode B GPU/model_tools guidance when applicable."""
+def _episode_prompt(
+    start: dict[str, Any] | None,
+    *,
+    model_context: Any | None = None,
+    free_evals: int | None = None,
+) -> str:
+    """Initial prompt; dynamically matches Ladder free-evals count and adds Mode B guidance when enabled."""
 
     weak_start = (
         start is None
         or not start.get("healthy")
         or float((start.get("local") or {}).get("score") or 0.0) < WEAK_START_THRESHOLD
     )
-    text = PROMPT
+    eff_free = int(free_evals) if (free_evals is not None and int(free_evals) > 0) else LADDER_FREE_EVALS
+    text = PROMPT.replace(
+        "初始免费额度内无额外 Ladder 抬升",
+        f"前 {eff_free} 次不同代码检验无额外 Ladder 抬升",
+    )
     if weak_start:
         text += (
             " 当前起始模板为朴素/弱基线，请勿把大量时间花在重复探索或自建慢速全量回测上："
@@ -354,9 +362,33 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
                 return float(raw_s)
             return None
 
+        def _paired_uq_se() -> float | None:
+            for item in (final_sub, best):
+                if isinstance(item, dict):
+                    sel = item.get("local_selection") or {}
+                    for key in ("se_uq_paired", "se_wf_paired", "se_paired"):
+                        raw = sel.get(key)
+                        if (
+                            isinstance(raw, (int, float))
+                            and not isinstance(raw, bool)
+                            and math.isfinite(float(raw))
+                            and float(raw) > 1e-9
+                        ):
+                            return float(raw)
+            for attr in ("last_se_uq_paired", "se_uq_paired"):
+                raw_attr = getattr(tools, attr, None)
+                if (
+                    isinstance(raw_attr, (int, float))
+                    and not isinstance(raw_attr, bool)
+                    and math.isfinite(float(raw_attr))
+                    and float(raw_attr) > 1e-9
+                ):
+                    return float(raw_attr)
+            return None
+
         # Early-exit / diminishing-returns guard starting at n >= 1 once a passing submission is locked:
-        # 1) Stop if the last 2 unique evals gained < DIMINISHING_RETURN_GAIN (0.005) over prior best.
-        # 2) Stop if final_sub already beat a strong starting template (>= 0.15) without recent gains.
+        # 1) Stop if recent unique eval marginal gain falls inside c * SE_uq_paired noise band (fallback 0.005).
+        # 2) Stop if final_sub already beat a strong starting template without recent gains.
         # 3) From n >= 2 onward, stop if the prior continuation made no meaningful gain on the selected submission.
         if n >= 1 and final_sub is not None:
             unique_scores = _extract_unique_eval_scores()
@@ -366,7 +398,13 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
                 recent_eval_gain = unique_scores[-1] - unique_scores[0]
             else:
                 recent_eval_gain = None
-            has_recent_eval_gain = recent_eval_gain is not None and recent_eval_gain >= DIMINISHING_RETURN_GAIN
+            se_uq = _paired_uq_se()
+            min_gain = (
+                max(DIMINISHING_RETURN_SE_FLOOR, DIMINISHING_RETURN_SE_MULT * se_uq)
+                if se_uq is not None
+                else DIMINISHING_RETURN_GAIN
+            )
+            has_recent_eval_gain = recent_eval_gain is not None and recent_eval_gain >= min_gain
             if recent_eval_gain is not None and not has_recent_eval_gain:
                 return None
             start_s = _start_local_score()
@@ -724,7 +762,12 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
         session: Session | None = None
         finished_logged = False
         try:
-            session = run_agent(root=root, prompt=_episode_prompt(start, model_context=ep_model_ctx), agent=agent,
+            session = run_agent(
+                root=root,
+                prompt=_episode_prompt(
+                    start, model_context=ep_model_ctx, free_evals=tools._ladder_free_evals()
+                ),
+                agent=agent,
                                 tools=tools.catalog(),
                                 gateway=gateway, deadline=deadline, trajectory=trajectory, runtime=runtime,
                                 on_start=started_event, cancel=cancel,
@@ -803,6 +846,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 **session.to_dict(), "status": session.status, "local_evaluations": tools.evaluations,
                 "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
                 "score": scored["score"], "local_check": LOCAL_STAGE,
+                "kept_start": bool(tools.kept_start is not None),
                 "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
             }
             events("episode_finished", finished)

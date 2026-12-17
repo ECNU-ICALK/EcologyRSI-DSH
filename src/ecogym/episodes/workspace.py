@@ -30,6 +30,7 @@ from .judge import (
     iso,
     predictor_spec,
     reference_scores,
+    steps_per_day,
     visible_columns,
 )
 
@@ -47,7 +48,7 @@ def boundaries(bench: Bench) -> dict[str, Any]:
     visible_end = intervals[SCORED_STAGE][0]
     local_start, local_end = intervals[LOCAL_STAGE]
     scored_start, scored_end = intervals[SCORED_STAGE]
-    per_day = 24 if step == "1h" else 1
+    per_day = steps_per_day(step)
     stamp = lambda value: iso(np.array([value]), step)[0]  # noqa: E731
     return {
         "episode": episode,
@@ -153,8 +154,7 @@ def data_profile(
         ordered_cells = sorted(cells, key=lambda item: float(item["skill"]))
         if ordered_cells:
             lines += [
-                "- **全格本地技能明细（本地最弱计分格排最前；注意：本地检验期仅 1–2 周，"
-                "单窗弱格在更长隐藏期上未必弱，切勿仅凭单窗把某格残差置零或过度收缩）**：",
+                "- **全格本地技能明细（由低到高；本地检验期较短，请结合多窗验证判断）**：",
                 "",
                 "| 计分格（由低到高） | 技能 | RMSE | 基线 RMSE | 样本数 |",
                 "|---|---:|---:|---:|---:|",
@@ -538,19 +538,10 @@ def _model_tools_section(model_context: Any) -> str:
             "  - `ecogym_models.forecast_tsfm(model_id, history, spec, use_raw_history=True, "
             "use_known_future=None, covariates=None, future_covariates=None, "
             "future_to_past_col_map=None, context_length=512, max_covariates=10, **params)`：调用时序预训练基座；"
-            "`use_raw_history=True` 触发零拷贝与宿主全阶段因果预热缓存，"
-            "`max_covariates` 自动按拟合期相关性精选 Top-K 物理协变量。"
-            "**【已知未来协变量调用方式】** 含 `known_future_columns` 的任务在裁判期默认（`use_known_future=None`）"
-            "或显式设 `use_raw_history=True, use_known_future=True` 时，"
-            "宿主自动按当前起点注入对应未来协变量并保持预热缓存；"
-            "在工作区脚本或自定义输入（`use_raw_history=False`）时，"
-            "将当前起点 `future` DataFrame（形状 `(max_h, C_fut)`）"
-            "传给 `future_covariates=future`（必要时辅以 `future_to_past_col_map`）。"
-            "**【重要·摊销预热契约】** 第 1 步会在 GPU 上一次性批量预热整个阶段（耗时约 10–200 秒，"
-            "宿主已独立延长看门狗且该耗时不计入 `forecast_seconds`），第 2..N 步全部命中内存缓存（`<1ms`）；"
-            "**严禁编写包含第 1 步在内的平均或单步耗时熔断开关**（如 `total / calls > 2.5` 或 `avg_seconds > 2.5`，"
-            "否则在未缓存的隐藏 `model_selection` 阶段第 1 步预热后会立即自我熔断并丢失后续全部 TSFM 预测）；"
-            "回退仅使用 `try/except Exception`，或仅统计第 2 步及以后（`calls >= 2`）的缓存读取耗时。"
+            "`use_raw_history=True` 触发全阶段因果预热缓存（第 1 步在 GPU 批量预热，第 2..N 步命中内存缓存；"
+            "回退仅使用 `try/except Exception`，勿按第 1 步延迟熔断）；"
+            "含 `known_future_columns` 的任务在裁判期默认或设 `use_known_future=True` 自动注入未来协变量，"
+            "自定义输入（`use_raw_history=False`）时传 `future_covariates=future`。"
         )
     if training_on:
         api_lines.append(
@@ -569,15 +560,10 @@ def _model_tools_section(model_context: Any) -> str:
         api_lines.append(
             "  - `handle = ecogym_models.fit_tabular(model_id, X_train, y_train, config=None, seed=0)` + "
             "`ecogym_models.predict_tabular(handle, X_test)` / `ecogym_models.predict_tabular_batch(requests)`："
-            "在拟合期构建特征并调用表格 ICL 基座或表格训练器。"
-            "**【轻量 CPU GBDT 优先沙箱直调】** 轻量 CPU GBDT（`lightgbm`、`xgboost`、`sklearn`）"
-            "已预装在沙箱 Python 中，直接 `import lightgbm` / `xgboost` / `sklearn` 进程内运行零 IPC 开销且最快；"
-            "请将 `ecogym_models.fit_tabular` / `predict_tabular` 保留给 GPU/基座/沙箱未装模型"
-            "（`tabpfn_v2`、`tabicl_v2`、`catboost`、`tabm`、`realmlp`；均支持原生 `NaN`）。"
-            "**【严禁单行嵌套循环推理】** 在 `forecast()` 内切勿于 `for target ... for horizon ...` "
-            "循环中逐行 `(1, F)` 调用 `predict_tabular`（会将 TabPFN/TabICL 推理放慢 10–30×）；"
-            "请先将同一句柄的全部目标特征拼成 `(n_targets, F)` 批量矩阵，"
-            "多句柄时一次调用 `predict_tabular_batch([(h1, X1), ...])` 合并往返。"
+            "轻量 CPU GBDT（`lightgbm`/`xgboost`/`sklearn`）优先沙箱进程内直调；"
+            "`fit_tabular`/`predict_tabular` 保留给 `tabpfn_v2`/`tabicl_v2`/`catboost`/`tabm`/`realmlp`"
+            "（支持原生 `NaN`），"
+            "推理时按句柄批量拼接 `(n_targets, F)` 并优先使用 `predict_tabular_batch`。"
         )
     elif training_on:
         api_lines.append(
@@ -739,21 +725,20 @@ def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: 
 
 ## ecogym 工具（MCP）
 
-- 每个 ecogym 工具的返回结果都包含真实剩余清醒分钟数 `minutes_left`（以工具返回为准）。
-- `task_info`：剩余时间与 token、已提交的版本、最好的本地成绩、现在评分用哪个程序。
-- `classical_reference`：列出持久、季节朴素和任务登记的经典方法；填 `name` 试算一个，只返回本地检验期的汇总成绩。
-- `evaluate_local`：按裁判协议在本地检验期上运行 `submission/`，返回总分、逐格技能、耗时 `seconds` 与 `minutes_left`。
-- `submit`：保存当前 `submission/` 的快照并在本地检验期上运行；{rule}。
-- `note`：记录发现、经验、无效方向（kind = finding / lesson / dead_end）。
-- `ask_expert`：给领域专家留言；不会立即回答，不要等待。回答会出现在以后回合的 `data/expert.md` 里。
+- 每个 ecogym 工具返回均含真实剩余清醒分钟数 `minutes_left`。
+- `task_info`：剩余时间与 token、已提交版本、本地成绩与当前评分对象。
+- `classical_reference`：试算内置经典方法在本地检验期上的汇总成绩。
+- `evaluate_local`：按裁判协议在本地检验期上运行 `submission/`，返回总分、逐格技能、反事实探针摘要（若任务声明）、耗时 `seconds` 与运行期诊断告警。
+- `submit`：保存当前 `submission/` 快照并在本地检验期上运行；{rule}。
+- `keep_start`：在充分验证候选方案均不如当前有效起始模板后，结构化声明保留起始模板（传入 `reason`）并结束本轮调优。
+- `note`：记录发现、经验或无效方向（`finding` / `lesson` / `dead_end`）。
+- `ask_expert`：给领域专家留言（异步，不阻塞当前回合）。
 
 ## 预算
 
-{minutes:.0f} 分钟，截止约 {ends}（机器休眠与上游服务卡顿/排队会自动顺延补偿，**剩余时间一律以工具返回的 `minutes_left` 为准，勿凭步数或钟点估算**）；
-最多 {tokens:,} 个计费 token（命中缓存的输入 token 按 1/10 计）。
-- 若起始模板为朴素/弱基线（本地分近 0）：在前 1/3 时间内优先写出第一版干净有效模型并调用 `evaluate_local`（`walk_forward/1` 已含更早拟合折因果前滚校验）+ `submit` 锁定保底里程碑，避免长时间重复探索或自建慢速回测导致超时归零。
-- 快模型（每步仅数秒）：剩 4 分钟以上且仍有结构性思路时勿提前收尾，`evaluate_local` 实际耗时见返回中的 `seconds`。
-- 慢模型（每步可能 30–60 秒）：启动大网格前先看 `minutes_left`；剩 ≤25% 时间时停止新探索，确认最优通过版本已提交、用 `note` 记录关键数字并写出最终回复，避免超时丢失报告。
+{minutes:.0f} 分钟，截止约 {ends}（休眠与上游卡顿自动顺延，**以工具返回 `minutes_left` 为准**）；最多 {tokens:,} 个计费 token（缓存输入按 1/10 计）。
+- 弱基线起步时，尽早完成第一版可运行模型并调用 `evaluate_local` + `submit` 锁定保底里程碑。
+- 剩 ≥4 分钟且仍有结构性思路可继续迭代；慢模型在剩 ≤25% 时间时停止大网格并完成提交、记 `note` 与最终回复。
 到截止时间时，进程会被终止，{rule}。
 
 ## 最终回复

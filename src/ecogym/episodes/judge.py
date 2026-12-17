@@ -27,6 +27,7 @@ import json
 import math
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -53,6 +54,71 @@ from .agent import Cancelled
 from .governor import SlotCancelled, judge_governor
 from .sandbox import Runtime, confine_program, prepare_workspace_tree, scratch_root, thread_limits
 
+try:
+    from ..data.spec import (
+        parse_step_seconds,
+        step_numpy_timedelta,
+        step_timedelta_str,
+        steps_per_day,
+    )
+except ImportError:  # pragma: no cover - pre-merge fallback shim until protocol lands
+    _STEP_UNIT_SECONDS = {
+        "s": 1,
+        "sec": 1,
+        "secs": 1,
+        "second": 1,
+        "seconds": 1,
+        "m": 60,
+        "min": 60,
+        "mins": 60,
+        "minute": 60,
+        "minutes": 60,
+        "h": 3600,
+        "hr": 3600,
+        "hrs": 3600,
+        "hour": 3600,
+        "hours": 3600,
+        "d": 86400,
+        "day": 86400,
+        "days": 86400,
+        "w": 604800,
+        "wk": 604800,
+        "wks": 604800,
+        "week": 604800,
+        "weeks": 604800,
+    }
+    _STEP_RE = re.compile(r"^\s*(\d+)\s*([a-zA-Z]+)\s*$")
+
+    def parse_step_seconds(step: str) -> int:
+        if not isinstance(step, str):
+            raise ValueError(f"invalid step {step!r}")
+        match = _STEP_RE.match(step)
+        if not match:
+            raise ValueError(f"invalid step {step!r}")
+        count = int(match.group(1))
+        unit = _STEP_UNIT_SECONDS.get(match.group(2).lower())
+        if count <= 0 or unit is None:
+            raise ValueError(f"invalid step {step!r}")
+        return count * unit
+
+    def steps_per_day(step: str) -> float:
+        return 86400.0 / float(parse_step_seconds(step))
+
+    def step_timedelta_str(step: str) -> str:
+        sec = parse_step_seconds(step)
+        if sec % 604800 == 0:
+            return f"{sec // 604800}W"
+        if sec % 86400 == 0:
+            return f"{sec // 86400}D"
+        if sec % 3600 == 0:
+            return f"{sec // 3600}h"
+        if sec % 60 == 0:
+            return f"{sec // 60}min"
+        return f"{sec}s"
+
+    def step_numpy_timedelta(step: str) -> np.timedelta64:
+        return np.timedelta64(parse_step_seconds(step), "s")
+
 JUDGE_PROTOCOL = "causal_stream/2"
 JUDGE_PROTOCOL_MODELS = "causal_stream/3"
 DEFAULT_TOOL_CALL_SECONDS = 300.0
@@ -71,7 +137,12 @@ REPLY_QUEUE = 64  # replies read ahead of the judge; a program that floods its o
 # tasks judged twice each way).
 JUDGE_THREADS = 1
 EPOCH = np.datetime64("1899-12-30T00:00")
-STEP_UNITS = {"1h": "h", "1d": "D"}
+QUADRATIC_PROBE_TRIGGER_MS = 15.0
+QUADRATIC_PROBE_SHORT_ROWS = 64
+QUADRATIC_PROBE_LONG_ROWS = 512
+QUADRATIC_PROBE_STEPS = 3
+QUADRATIC_PROBE_RATIO_THRESHOLD = 4.0
+FUTURE_SENSITIVITY_ORIGINS = 4
 _PRE_STAGE_LOCK = threading.Lock()
 
 
@@ -121,10 +192,11 @@ class Stream:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class ProbeScenario:
-    """One counterfactual probe perturbation group evaluated inside ``run_predictor_scenarios``."""
+    """One counterfactual probe perturbation group evaluated inside ``run_predictor_scenarios`` or inline."""
 
     ask: np.ndarray  # sorted indices into base_stream.time
     stage_future: np.ndarray | None = None  # (T_stage, max_h, C_fut), same length as base_stream.time
+    stage_values: np.ndarray | None = None  # (T_stage, C_vis), optional perturbed historical columns
 
 
 def episode_of(bench: Bench) -> str:
@@ -203,11 +275,13 @@ def extract_future_tensor(
 
 
 def timestamps(steps: np.ndarray, step: str) -> np.ndarray:
-    return EPOCH + steps.astype(np.int64).astype(f"timedelta64[{STEP_UNITS[step]}]")
+    delta = step_numpy_timedelta(step)
+    return EPOCH + np.asarray(steps, dtype=np.int64) * delta
 
 
 def iso(steps: np.ndarray, step: str) -> list[str]:
-    return [str(item) for item in np.datetime_as_string(timestamps(steps, step), unit="m")]
+    unit = "m" if parse_step_seconds(step) % 60 == 0 else "s"
+    return [str(item) for item in np.datetime_as_string(timestamps(steps, step), unit=unit)]
 
 
 def predictor_spec(bench: Bench) -> dict[str, Any]:
@@ -253,10 +327,47 @@ def _calibration_pre_split(
     min_pre_rows = bench.task.max_horizon + max(12, bench.task.block_steps * PRE_MIN_BLOCKS)
     embargo = int(bench.task.protocol.embargo)
 
-    # Detect episodic segment-structured series (e.g. short trajectories separated by all-NaN gaps)
-    # so calibration_fit_prefix and calibration_pre never slice through the middle of a contiguous segment.
+    # Prefer explicit Frame.segment_id boundaries when available so calibration_fit_prefix and
+    # calibration_pre never slice through the middle of a contiguous segment.
+    raw_seg = getattr(bench.frame, "segment_id", None)
+    if raw_seg is not None and in_fit.size >= min_fit_rows + min_pre_rows:
+        seg = np.asarray(raw_seg[rows][in_fit], dtype=np.int64)
+        seg_runs: list[tuple[int, int]] = []
+        s_start: int | None = None
+        prev_val: int | None = None
+        for idx, sval in enumerate(seg.tolist()):
+            if sval >= 0:
+                if s_start is None:
+                    s_start = idx
+                    prev_val = sval
+                elif sval != prev_val:
+                    seg_runs.append((s_start, idx - 1))
+                    s_start = idx
+                    prev_val = sval
+            elif s_start is not None:
+                seg_runs.append((s_start, idx - 1))
+                s_start = None
+                prev_val = None
+        if s_start is not None:
+            seg_runs.append((s_start, int(seg.size) - 1))
+        if len(seg_runs) >= 2:
+            target_k = max(1, min(len(seg_runs) - 1, math.floor(len(seg_runs) * PRE_FIT_SHARE + 0.5)))
+            candidates = sorted(range(1, len(seg_runs)), key=lambda k: (abs(k - target_k), -k))
+            for k in candidates:
+                end_idx = seg_runs[k - 1][1]
+                next_start_idx = seg_runs[k][0]
+                fit_last_c = int(times[in_fit[end_idx]])
+                pre_start_c = int(times[in_fit[next_start_idx]])
+                if pre_start_c < fit_last_c + embargo:
+                    continue
+                prefix_rows = end_idx + 1
+                pre_rows = int(np.count_nonzero(times[in_fit] >= pre_start_c))
+                if prefix_rows >= min_fit_rows and pre_rows >= min_pre_rows:
+                    return fit_last_c, pre_start_c
+
+    # Fallback when segment_id is absent: detect episodic segment-structured series separated by all-NaN gaps.
     target_names = [name for name in bench.task.target_names if name in bench.frame.columns]
-    if target_names and in_fit.size >= min_fit_rows + min_pre_rows:
+    if raw_seg is None and target_names and in_fit.size >= min_fit_rows + min_pre_rows:
         target_mat = np.column_stack([bench.frame.columns[name][rows][in_fit] for name in target_names])
         any_fin = np.any(np.isfinite(target_mat), axis=1)
         runs: list[tuple[int, int]] = []
@@ -427,6 +538,9 @@ def calibration_fit_prefix_data(bench: Bench) -> dict[str, Any]:
         boundary_end = int(selected_times[-1]) + 1 if selected_times.size else int(fit_start)
         result["future_columns"] = fcols
         result["fit_future"] = extract_future_tensor(bench, episode, keep, boundary_end, fcols)
+    raw_seg = getattr(bench.frame, "segment_id", None)
+    if raw_seg is not None:
+        result["segment_id"] = np.asarray(raw_seg[rows][keep], dtype=np.int64).copy()
     return result
 
 
@@ -487,6 +601,17 @@ class Run:
     python_seconds: float | None = None
     model_cache_hits: int = 0
     model_cache_misses: int = 0
+    median_ms_per_origin: float = 0.0
+    stage_steps: int = 0
+    tabular_calls: int = 0
+    tsfm_first_step_calls: int = 0
+    tsfm_subsequent_calls: int = 0
+    tsfm_first_step_uncached: bool = False
+    tsfm_first_step_pos: int | None = None
+    last_stage_step_pos: int | None = None
+    quadratic_probe: dict[str, Any] | None = None
+    future_sensitivity: dict[str, Any] | None = None
+    probe_runs: list[Run] | None = None
 
     def __post_init__(self) -> None:
         if self.python_seconds is None:
@@ -657,6 +782,7 @@ def _execute_judge_tool_call(
     timeout: float,
     cancel: threading.Event | None,
     stage_future_override: np.ndarray | None = None,
+    stage_values_override: np.ndarray | None = None,
     probe_positions: np.ndarray | None = None,
 ) -> dict[str, Any]:
     if broker is None:
@@ -672,6 +798,7 @@ def _execute_judge_tool_call(
         # explicit probe_positions.
         extra_future: dict[str, Any] = {}
         eff_stage_future = stage_future_override if stage_future_override is not None else stream.stage_future
+        eff_stage_values = stage_values_override if stage_values_override is not None else stream.values
         if stream.future_columns or eff_stage_future is not None or stream.fit_future is not None:
             extra_future["future_columns"] = stream.future_columns
             extra_future["fit_future"] = stream.fit_future
@@ -690,7 +817,7 @@ def _execute_judge_tool_call(
             fit_time=stream.fit_time,
             fit_values=stream.fit_values,
             stage_time=stream.time,
-            stage_values=stream.values,
+            stage_values=eff_stage_values,
             step=step,
             spec=spec,
             position=-1 if position is None else position,
@@ -815,7 +942,14 @@ class _JudgeSession:
             else max(limits.total_seconds, self.tool_call_limit)
         )
         self.active_stage_future: np.ndarray | None = stream.stage_future
+        self.active_stage_values: np.ndarray = stream.values
         self.active_probe_positions: np.ndarray | None = None
+        self.collect_stage_telemetry: bool = True
+        self.tabular_calls: int = 0
+        self.tsfm_first_step_calls: int = 0
+        self.tsfm_subsequent_calls: int = 0
+        self.tsfm_first_step_uncached: bool = False
+        self.tsfm_first_step_pos: int | None = None
 
     def stop_if_cancelled(self) -> None:
         if self.cancel is not None and self.cancel.is_set():
@@ -930,6 +1064,7 @@ def _await_predictor_reply(
         extra_kwargs: dict[str, Any] = {}
         if use_probe_overrides:
             extra_kwargs["stage_future_override"] = session.active_stage_future
+            extra_kwargs["stage_values_override"] = session.active_stage_values
             extra_kwargs["probe_positions"] = session.active_probe_positions
         try:
             with judge_governor().yield_slot(cancel=session.cancel):
@@ -967,6 +1102,19 @@ def _await_predictor_reply(
                 session.model_cache_hits += 1
             elif hit is False:
                 session.model_cache_misses += 1
+        if session.collect_stage_telemetry and position is not None and position >= 0:
+            if req_method in ("predict_tabular", "predict_tabular_batch"):
+                session.tabular_calls += 1
+            elif req_method == "forecast_tsfm":
+                pos_int = int(position)
+                if session.tsfm_first_step_pos is None:
+                    session.tsfm_first_step_pos = pos_int
+                if pos_int == session.tsfm_first_step_pos:
+                    session.tsfm_first_step_calls += 1
+                    if isinstance(response, dict) and response.get("cache_hit") is False:
+                        session.tsfm_first_step_uncached = True
+                else:
+                    session.tsfm_subsequent_calls += 1
         ok = bool(isinstance(response, dict) and response.get("ok"))
         if ok:
             result_obj = response.get("result")
@@ -994,34 +1142,577 @@ def _await_predictor_reply(
             return None
 
 
-def run_predictor(program_dir: Path, stream: Stream, spec: dict[str, Any], runtime: Runtime, *,
-                  limits: Limits | None = None, step: str = "1h", cancel: threading.Event | None = None,
-                  model_context: Any | None = None) -> Run:
-    """Fit and stream one predictor; forecasts for origins it misses are NaN.
+def build_joint_future_probe_scenario(
+    stream: Stream,
+    *,
+    max_origins: int = FUTURE_SENSITIVITY_ORIGINS,
+) -> ProbeScenario | None:
+    """Build one small inline ``ProbeScenario`` perturbing all ``known_future_columns`` jointly."""
 
-    The predictor runs in a fresh copy of ``program_dir``, removed afterwards; ``program_dir`` itself is never
-    written. Setting ``cancel`` kills the predictor within a second and raises ``Cancelled``: a run cut short is
-    never scored. The run is killed ``WRITE_GRACE`` seconds after its total time even where the host blocks on it.
-    """
+    if not stream.future_columns or stream.stage_future is None or stream.ask.size == 0:
+        return None
+    finite_ask = np.array(
+        [int(pos) for pos in stream.ask if np.any(np.isfinite(stream.stage_future[int(pos)]))],
+        dtype=np.int64,
+    )
+    if finite_ask.size == 0:
+        return None
+    k = max(1, min(int(max_origins), int(finite_ask.size)))
+    picks = np.unique(np.linspace(0, finite_ask.size - 1, k, dtype=np.int64))
+    ask = finite_ask[picks]
+    pert_future = stream.stage_future.copy()
+    for ci in range(len(stream.future_columns)):
+        parts: list[np.ndarray] = [stream.stage_future[:, :, ci].reshape(-1)]
+        if stream.fit_future is not None and stream.fit_future.size > 0:
+            parts.append(stream.fit_future[:, :, ci].reshape(-1))
+        combined = np.concatenate(parts)
+        fin = combined[np.isfinite(combined)]
+        scale = float(np.std(fin)) if fin.size >= 2 else 0.0
+        if not math.isfinite(scale) or scale <= 1e-8:
+            scale = max(1.0, float(np.max(np.abs(fin)))) if fin.size > 0 else 1.0
+        sub = pert_future[ask, :, ci]
+        pert_future[ask, :, ci] = np.where(np.isfinite(sub), sub + scale, np.nan)
+    return ProbeScenario(ask=ask, stage_future=pert_future)
+
+
+def _synthetic_scaled_stream(stream: Stream, fit_rows: int, stage_rows: int) -> Stream:
+    """Construct a synthetic stream of exact ``fit_rows`` + ``stage_rows`` preserving schema and ranges."""
+
+    total = int(fit_rows) + int(stage_rows)
+    src_vals = stream.fit_values if stream.fit_values.shape[0] > 0 else stream.values
+    n_cols = len(stream.columns)
+    if src_vals.shape[0] == 0:
+        vals = np.zeros((total, n_cols), dtype=np.float64)
+    elif src_vals.shape[0] >= total:
+        vals = np.asarray(src_vals[-total:], dtype=np.float64).copy()
+    else:
+        reps = (total + src_vals.shape[0] - 1) // src_vals.shape[0]
+        tiled = np.tile(np.asarray(src_vals, dtype=np.float64), (reps, 1))[:total].copy()
+        # Add deterministic scale-matched micro-jitter on tiled rows to prevent singular constant design matrices.
+        idx = np.arange(total, dtype=np.float64)[:, None]
+        for ci in range(n_cols):
+            fin = tiled[:, ci][np.isfinite(tiled[:, ci])]
+            std = float(np.std(fin)) if fin.size >= 2 else 0.0
+            eps = (1e-5 * std) if (math.isfinite(std) and std > 0.0) else 0.0
+            if eps > 0.0:
+                mask = np.isfinite(tiled[:, ci])
+                tiled[mask, ci] += eps * np.sin(0.13 * idx[mask, 0] + float(ci))
+        vals = tiled
+
+    fit_fut: np.ndarray | None = None
+    stg_fut: np.ndarray | None = None
+    if stream.future_columns:
+        src_fut = stream.fit_future if (stream.fit_future is not None and stream.fit_future.shape[0] > 0) else (
+            stream.stage_future
+        )
+        if src_fut is not None and src_fut.shape[0] > 0:
+            if src_fut.shape[0] >= total:
+                f_all = np.asarray(src_fut[-total:], dtype=np.float64).copy()
+            else:
+                reps = (total + src_fut.shape[0] - 1) // src_fut.shape[0]
+                f_all = np.tile(np.asarray(src_fut, dtype=np.float64), (reps, 1, 1))[:total].copy()
+            fit_fut = f_all[:fit_rows]
+            stg_fut = f_all[fit_rows:]
+
+    times = np.arange(total, dtype=np.int64)
+    return Stream(
+        stage="synthetic_scaling_probe",
+        columns=stream.columns,
+        fit_time=times[:fit_rows],
+        fit_values=vals[:fit_rows],
+        time=times[fit_rows:],
+        values=vals[fit_rows:],
+        ask=np.arange(stage_rows, dtype=np.int64),
+        future_columns=stream.future_columns,
+        fit_future=fit_fut,
+        stage_future=stg_fut,
+    )
+
+
+def _probe_quadratic_scaling_in_slot(
+    program_dir: Path,
+    stream: Stream,
+    spec: dict[str, Any],
+    runtime: Runtime,
+    *,
+    limits: Limits,
+    step: str,
+    cancel: threading.Event | None,
+    model_context: Any | None = None,
+) -> dict[str, Any]:
+    """2-point synthetic length probe (64 vs 512 rows, 3 steps each) executed inside an already-held slot."""
+
+    probe_limits = Limits(
+        fit_seconds=min(30.0, limits.fit_seconds),
+        forecast_seconds=min(15.0, limits.forecast_seconds),
+        total_seconds=min(45.0, limits.total_seconds),
+        max_error_share=limits.max_error_share,
+    )
+    short_stream = _synthetic_scaled_stream(stream, QUADRATIC_PROBE_SHORT_ROWS, QUADRATIC_PROBE_STEPS)
+    long_stream = _synthetic_scaled_stream(stream, QUADRATIC_PROBE_LONG_ROWS, QUADRATIC_PROBE_STEPS)
+    runs: list[Run] = []
+    for tag, p_stream in (("short", short_stream), ("long", long_stream)):
+        work = Path(tempfile.mkdtemp(prefix=f"judge-scale-{tag}-", dir=scratch_root()))
+        try:
+            run_dir = work / "program"
+            _fresh_copy(Path(program_dir).resolve(), run_dir)
+            runs.append(
+                _run_in(
+                    run_dir,
+                    work / "program.sb",
+                    p_stream,
+                    spec,
+                    runtime,
+                    limits=probe_limits,
+                    step=step,
+                    cancel=cancel,
+                    model_context=model_context,
+                    check_runtime_diagnostics=False,
+                )
+            )
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    run_short, run_long = runs
+    if run_short.status != "ok" or run_long.status != "ok":
+        return {
+            "triggered": True,
+            "status": "skipped",
+            "short_rows": QUADRATIC_PROBE_SHORT_ROWS,
+            "long_rows": QUADRATIC_PROBE_LONG_ROWS,
+            "steps": QUADRATIC_PROBE_STEPS,
+            "short_status": run_short.status,
+            "long_status": run_long.status,
+            "is_quadratic": False,
+        }
+    ms_short = float(run_short.median_ms_per_origin)
+    ms_long = float(run_long.median_ms_per_origin)
+    ratio = ms_long / max(ms_short, 0.05)
+    is_quad = bool(math.isfinite(ratio) and ratio >= QUADRATIC_PROBE_RATIO_THRESHOLD)
+    return {
+        "triggered": True,
+        "status": "ok",
+        "short_rows": QUADRATIC_PROBE_SHORT_ROWS,
+        "long_rows": QUADRATIC_PROBE_LONG_ROWS,
+        "steps": QUADRATIC_PROBE_STEPS,
+        "ms_short": round(ms_short, 3),
+        "ms_long": round(ms_long, 3),
+        "ratio": round(ratio, 3),
+        "is_quadratic": is_quad,
+    }
+
+
+def probe_quadratic_scaling(
+    program_dir: Path,
+    stream: Stream,
+    spec: dict[str, Any],
+    runtime: Runtime,
+    *,
+    limits: Limits | None = None,
+    step: str = "1h",
+    cancel: threading.Event | None = None,
+    model_context: Any | None = None,
+) -> dict[str, Any]:
+    """Run the black-box 2-point length probe (64 vs 512 rows, 3 steps each) to detect O(T^2) inference."""
 
     limits = limits or Limits()
+    try:
+        with judge_governor().slot(cancel=cancel):
+            return _probe_quadratic_scaling_in_slot(
+                program_dir,
+                stream,
+                spec,
+                runtime,
+                limits=limits,
+                step=step,
+                cancel=cancel,
+                model_context=model_context,
+            )
+    except SlotCancelled:
+        raise Cancelled("judging was cancelled") from None
+
+
+def _execute_scenarios_on_session(
+    session: _JudgeSession,
+    base_stream: Stream,
+    scenarios: Sequence[ProbeScenario],
+    *,
+    targets: Sequence[str],
+    horizons: Sequence[int],
+    limits: Limits,
+    step: str,
+    has_step: bool,
+    base_predicted: dict[int, np.ndarray] | None,
+    need_initial_reset: bool,
+    release_snapshot_on_last: bool = True,
+) -> tuple[list[np.ndarray], str, list[str]]:
+    """Run counterfactual ``ProbeScenario`` list on an already-fitted ``_JudgeSession``."""
+
+    predicted_list = [
+        np.full((len(targets), len(horizons), int(scen.ask.size)), np.nan, dtype=np.float64)
+        for scen in scenarios
+    ]
+    if not scenarios:
+        return predicted_list, "ok", []
+    all_ask_lists = [scen.ask for scen in scenarios if scen.ask.size > 0]
+    union_ask = np.unique(np.concatenate(all_ask_lists)) if all_ask_lists else np.empty(0, dtype=np.int64)
+    if union_ask.size == 0:
+        return predicted_list, "ok", []
+
+    prev_collect = session.collect_stage_telemetry
+    session.collect_stage_telemetry = False
+    scen_status = "ok"
+    scen_errors: list[str] = []
+    stamps = iso(base_stream.time, step)
+    base_rows = _rows(base_stream.values)
+    has_base_fut = bool(base_stream.future_columns and base_stream.stage_future is not None)
+    max_err = max(1, int(limits.max_error_share * max(1, int(union_ask.size) * max(1, len(scenarios)))))
+
+    def await_reply(py_budget: float, position: int | None) -> dict[str, Any] | None:
+        return session.await_reply(py_budget, position, use_probe_overrides=True)
+
+    def _reset_runner(*, final_scenario: bool = False) -> bool:
+        nonlocal scen_status
+        session.active_stage_future = base_stream.stage_future
+        session.active_stage_values = base_stream.values
+        session.active_probe_positions = None
+        if not session.program.send({"op": "reset", "final_scenario": bool(final_scenario)}):
+            scen_status = "crashed"
+            return False
+        rep = await_reply(limits.fit_seconds, None)
+        if rep is None:
+            scen_status = "crashed"
+            return False
+        if rep.get("op") == "timeout":
+            scen_status = "timeout"
+            return False
+        if rep.get("op") != "reset_ok":
+            scen_status = "fit_failed" if rep.get("op") == "error" else "crashed"
+            if rep.get("op") == "error":
+                scen_errors.append(str(rep.get("message")))
+            return False
+        return True
+
+    def _stream_single_scenario(g_idx: int, scen: ProbeScenario, *, final_scenario: bool) -> None:
+        nonlocal scen_status
+        if not _reset_runner(final_scenario=final_scenario):
+            return
+        if scen.ask.size == 0:
+            return
+        ask_map = {int(p): i for i, p in enumerate(scen.ask)}
+        scen_max = int(scen.ask[-1])
+        scen_vals = scen.stage_values if scen.stage_values is not None else base_stream.values
+        scen_rows = _rows(scen_vals) if scen.stage_values is not None else base_rows
+        scen_fut = scen.stage_future if scen.stage_future is not None else base_stream.stage_future
+        has_sf = bool(base_stream.future_columns and scen_fut is not None)
+        has_hist_override = scen.stage_values is not None
+        for pos in range(scen_max + 1):
+            session.stop_if_cancelled()
+            session.active_stage_values = scen_vals
+            session.active_stage_future = (
+                scen_fut if (has_hist_override or pos in ask_map) else base_stream.stage_future
+            )
+            session.active_probe_positions = scen.ask if pos in ask_map else None
+            s_msg: dict[str, Any] = {"op": "step", "time": stamps[pos], "values": scen_rows[pos]}
+            if has_sf:
+                assert session.active_stage_future is not None
+                s_msg["future"] = _rows(session.active_stage_future[pos])
+            if not session.program.send(s_msg):
+                scen_status = "crashed"
+                return
+            rep = await_reply(limits.forecast_seconds, pos)
+            if rep is None:
+                scen_status = "crashed"
+                return
+            if rep.get("op") == "timeout":
+                scen_status = "timeout"
+                return
+            if rep.get("op") == "error":
+                scen_errors.append(str(rep.get("message")))
+                if len(scen_errors) > max_err:
+                    scen_status = "too_many_errors"
+                    return
+                continue
+            if pos in ask_map:
+                predicted_list[g_idx][:, :, ask_map[pos]] = _extract_reply_matrix(rep, targets, horizons)
+
+    try:
+        use_sparse = not has_step
+        did_dirty = need_initial_reset
+        if use_sparse and base_predicted is not None:
+            check_pos = int(union_ask[-1])
+            if check_pos > 0 and check_pos in base_predicted:
+                if did_dirty:
+                    if not _reset_runner(final_scenario=False):
+                        return predicted_list, scen_status, scen_errors
+                    did_dirty = False
+                rows_msg = {"op": "rows", "times": stamps[:check_pos], "rows": base_rows[:check_pos]}
+                if not session.program.send(rows_msg):
+                    scen_status = "crashed"
+                if scen_status == "ok":
+                    session.active_stage_values = base_stream.values
+                    session.active_stage_future = base_stream.stage_future
+                    session.active_probe_positions = np.array([check_pos], dtype=np.int64)
+                    check_msg: dict[str, Any] = {
+                        "op": "step",
+                        "time": stamps[check_pos],
+                        "values": base_rows[check_pos],
+                    }
+                    if has_base_fut:
+                        assert base_stream.stage_future is not None
+                        check_msg["future"] = _rows(base_stream.stage_future[check_pos])
+                    if not session.program.send(check_msg):
+                        scen_status = "crashed"
+                    else:
+                        chk_reply = await_reply(limits.forecast_seconds, check_pos)
+                        if chk_reply is None:
+                            scen_status = "crashed"
+                        elif chk_reply.get("op") == "timeout":
+                            scen_status = "timeout"
+                        elif chk_reply.get("op") == "error":
+                            scen_errors.append(str(chk_reply.get("message")))
+                            use_sparse = False
+                        else:
+                            got_mat = _extract_reply_matrix(chk_reply, targets, horizons)
+                            exp_mat = np.asarray(base_predicted[check_pos], dtype=np.float64)
+                            use_sparse = bool(
+                                np.allclose(got_mat, exp_mat, atol=1e-5, rtol=1e-4, equal_nan=True)
+                            )
+                did_dirty = True
+
+        if scen_status == "ok" and use_sparse:
+            for g_idx, scen in enumerate(scenarios):
+                if scen_status != "ok":
+                    break
+                if (g_idx > 0 or did_dirty) and not _reset_runner(
+                    final_scenario=bool(release_snapshot_on_last and g_idx == len(scenarios) - 1)
+                ):
+                    break
+                did_dirty = True
+                if scen.ask.size == 0:
+                    continue
+                scen_vals = scen.stage_values if scen.stage_values is not None else base_stream.values
+                scen_rows = _rows(scen_vals) if scen.stage_values is not None else base_rows
+                session.active_stage_values = scen_vals
+                session.active_stage_future = (
+                    scen.stage_future if scen.stage_future is not None else base_stream.stage_future
+                )
+                session.active_probe_positions = scen.ask
+                has_scen_fut = bool(base_stream.future_columns and session.active_stage_future is not None)
+                prev_pos = -1
+                for ask_idx, raw_pos in enumerate(scen.ask):
+                    pos = int(raw_pos)
+                    session.stop_if_cancelled()
+                    if pos > prev_pos + 1 and not session.program.send({
+                        "op": "rows",
+                        "times": stamps[prev_pos + 1 : pos],
+                        "rows": scen_rows[prev_pos + 1 : pos],
+                    }):
+                        scen_status = "crashed"
+                        break
+                    step_msg: dict[str, Any] = {"op": "step", "time": stamps[pos], "values": scen_rows[pos]}
+                    if has_scen_fut:
+                        assert session.active_stage_future is not None
+                        step_msg["future"] = _rows(session.active_stage_future[pos])
+                    if not session.program.send(step_msg):
+                        scen_status = "crashed"
+                        break
+                    rep = await_reply(limits.forecast_seconds, pos)
+                    if rep is None:
+                        scen_status = "crashed"
+                        break
+                    if rep.get("op") == "timeout":
+                        scen_status = "timeout"
+                        break
+                    if rep.get("op") == "error":
+                        scen_errors.append(str(rep.get("message")))
+                        if len(scen_errors) > max_err:
+                            scen_status = "too_many_errors"
+                            break
+                        prev_pos = pos
+                        continue
+                    predicted_list[g_idx][:, :, ask_idx] = _extract_reply_matrix(rep, targets, horizons)
+                    prev_pos = pos
+        elif scen_status == "ok":
+            # Stateful forecast() or forecast_step() predictors:
+            # 1) Future-only scenarios share one unperturbed streaming pass via non-mutating probe_at clones.
+            # 2) Historical stage_values overrides stream their own perturbed history after reset_to_fit.
+            fut_only_indices = [i for i, sc in enumerate(scenarios) if sc.stage_values is None and sc.ask.size > 0]
+            hist_pert_indices = [i for i, sc in enumerate(scenarios) if sc.stage_values is not None and sc.ask.size > 0]
+
+            if fut_only_indices:
+                if did_dirty:
+                    if not _reset_runner(final_scenario=False):
+                        return predicted_list, scen_status, scen_errors
+                    did_dirty = False
+                ask_maps = {
+                    g_idx: {int(p): i for i, p in enumerate(scenarios[g_idx].ask)}
+                    for g_idx in fut_only_indices
+                }
+                max_pos = max(int(scenarios[g_idx].ask[-1]) for g_idx in fut_only_indices)
+                deepcopy_failed = False
+                for pos in range(max_pos + 1):
+                    session.stop_if_cancelled()
+                    wanting = [g_idx for g_idx in fut_only_indices if pos in ask_maps[g_idx]]
+                    for g_idx in wanting:
+                        scen = scenarios[g_idx]
+                        session.active_stage_values = base_stream.values
+                        session.active_stage_future = (
+                            scen.stage_future if scen.stage_future is not None else base_stream.stage_future
+                        )
+                        session.active_probe_positions = scen.ask
+                        p_msg: dict[str, Any] = {"op": "probe_at", "time": stamps[pos], "values": base_rows[pos]}
+                        if base_stream.future_columns and session.active_stage_future is not None:
+                            p_msg["future"] = _rows(session.active_stage_future[pos])
+                        if not session.program.send(p_msg):
+                            scen_status = "crashed"
+                            break
+                        rep = await_reply(limits.forecast_seconds, pos)
+                        if rep is None:
+                            scen_status = "crashed"
+                            break
+                        if rep.get("op") == "timeout":
+                            scen_status = "timeout"
+                            break
+                        if rep.get("op") == "deepcopy_failed":
+                            deepcopy_failed = True
+                            break
+                        if rep.get("op") == "error":
+                            scen_errors.append(str(rep.get("message")))
+                            if len(scen_errors) > max_err:
+                                scen_status = "too_many_errors"
+                                break
+                            continue
+                        predicted_list[g_idx][:, :, ask_maps[g_idx][pos]] = _extract_reply_matrix(
+                            rep, targets, horizons
+                        )
+                    if scen_status != "ok" or deepcopy_failed:
+                        break
+                    if pos < max_pos:
+                        session.active_stage_values = base_stream.values
+                        session.active_stage_future = base_stream.stage_future
+                        session.active_probe_positions = None
+                        adv_msg: dict[str, Any] = {"op": "step", "time": stamps[pos], "values": base_rows[pos]}
+                        if has_base_fut:
+                            assert base_stream.stage_future is not None
+                            adv_msg["future"] = _rows(base_stream.stage_future[pos])
+                        if not session.program.send(adv_msg):
+                            scen_status = "crashed"
+                            break
+                        adv_rep = await_reply(limits.forecast_seconds, pos)
+                        if adv_rep is None:
+                            scen_status = "crashed"
+                            break
+                        if adv_rep.get("op") == "timeout":
+                            scen_status = "timeout"
+                            break
+                        if adv_rep.get("op") == "error":
+                            scen_errors.append(str(adv_rep.get("message")))
+                            if len(scen_errors) > max_err:
+                                scen_status = "too_many_errors"
+                                break
+                did_dirty = True
+                if scen_status == "ok" and deepcopy_failed:
+                    for k_idx, g_idx in enumerate(fut_only_indices):
+                        if scen_status != "ok":
+                            break
+                        is_last = bool(
+                            release_snapshot_on_last
+                            and (k_idx == len(fut_only_indices) - 1)
+                            and not hist_pert_indices
+                        )
+                        _stream_single_scenario(g_idx, scenarios[g_idx], final_scenario=is_last)
+
+            if scen_status == "ok" and hist_pert_indices:
+                for k_idx, g_idx in enumerate(hist_pert_indices):
+                    if scen_status != "ok":
+                        break
+                    is_last = bool(release_snapshot_on_last and k_idx == len(hist_pert_indices) - 1)
+                    _stream_single_scenario(g_idx, scenarios[g_idx], final_scenario=is_last)
+
+        session.stop_if_cancelled()
+    finally:
+        session.collect_stage_telemetry = prev_collect
+    return predicted_list, scen_status, scen_errors
+
+
+def run_predictor(
+    program_dir: Path,
+    stream: Stream,
+    spec: dict[str, Any],
+    runtime: Runtime,
+    *,
+    limits: Limits | None = None,
+    step: str = "1h",
+    cancel: threading.Event | None = None,
+    model_context: Any | None = None,
+    probe_scenarios: Sequence[ProbeScenario] | None = None,
+    check_runtime_diagnostics: bool = True,
+) -> Run:
+    """Fit and stream one predictor; forecasts for origins it misses are NaN.
+
+    When ``probe_scenarios`` is provided (strictly non-sealed stages only), counterfactual scenarios run
+    inline inside the SAME sandbox session using ``keep_fit_snapshot=True`` so ``fit()`` executes once.
+    """
+
+    if probe_scenarios is not None and stream.stage in SEALED_STAGES:
+        raise PermissionError(f"run_predictor probe_scenarios cannot access sealed stage {stream.stage}")
+    limits = limits or Limits()
+    run_diags = bool(check_runtime_diagnostics and stream.stage not in SEALED_STAGES)
     try:
         with judge_governor().slot(cancel=cancel):
             work = Path(tempfile.mkdtemp(prefix="judge-", dir=scratch_root()))
             try:
                 run_dir = work / "program"
                 _fresh_copy(Path(program_dir).resolve(), run_dir)
-                return _run_in(run_dir, work / "program.sb", stream, spec, runtime, limits=limits, step=step,
-                               cancel=cancel, model_context=model_context)
+                run = _run_in(
+                    run_dir,
+                    work / "program.sb",
+                    stream,
+                    spec,
+                    runtime,
+                    limits=limits,
+                    step=step,
+                    cancel=cancel,
+                    model_context=model_context,
+                    probe_scenarios=probe_scenarios,
+                    check_runtime_diagnostics=run_diags,
+                )
             finally:
                 shutil.rmtree(work, ignore_errors=True)
+            if (
+                run_diags
+                and run.status == "ok"
+                and run.median_ms_per_origin > QUADRATIC_PROBE_TRIGGER_MS
+            ):
+                run.quadratic_probe = _probe_quadratic_scaling_in_slot(
+                    program_dir,
+                    stream,
+                    spec,
+                    runtime,
+                    limits=limits,
+                    step=step,
+                    cancel=cancel,
+                    model_context=model_context,
+                )
+            return run
     except SlotCancelled:
         raise Cancelled("judging was cancelled") from None
 
 
-def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], runtime: Runtime, *,
-            limits: Limits, step: str, cancel: threading.Event | None,
-            model_context: Any | None = None) -> Run:
+def _run_in(
+    run_dir: Path,
+    profile: Path,
+    stream: Stream,
+    spec: dict[str, Any],
+    runtime: Runtime,
+    *,
+    limits: Limits,
+    step: str,
+    cancel: threading.Event | None,
+    model_context: Any | None = None,
+    probe_scenarios: Sequence[ProbeScenario] | None = None,
+    check_runtime_diagnostics: bool = False,
+) -> Run:
     session = _JudgeSession(
         run_dir,
         profile,
@@ -1039,9 +1730,27 @@ def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], 
     predicted = np.full((len(targets), len(horizons), stream.ask.size), np.nan)
     errors: list[str] = []
     fit_seconds: float | None = None
+    step_ms: list[float] = []
+    stage_steps = 0
+    last_stage_step_pos: int | None = None
+
+    user_scenarios = list(probe_scenarios) if probe_scenarios is not None else []
+    joint_future_scen = (
+        build_joint_future_probe_scenario(stream)
+        if (check_runtime_diagnostics and stream.stage not in SEALED_STAGES and stream.future_columns)
+        else None
+    )
+    need_snapshot = bool(user_scenarios or joint_future_scen is not None)
+    main_status = "ok"
+    main_stopped: list[str] = []
+    inline_probe_preds: list[np.ndarray] | None = None
+    inline_probe_status = "ok"
+    inline_probe_errors: list[str] = []
+    user_probes_completed_cleanly = False
+    future_sensitivity: dict[str, Any] | None = None
 
     try:
-        session.program.send(session.build_start_msg())
+        session.program.send(session.build_start_msg(keep_fit_snapshot=need_snapshot))
         reply = session.await_reply(limits.fit_seconds, None)
         session.stop_if_cancelled()
         if not reply or reply.get("op") != "ready":
@@ -1050,8 +1759,11 @@ def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], 
             )
             if reply and reply.get("op") == "error":
                 errors.append(str(reply.get("message")))
+            main_status = session.status
         else:
             fit_seconds = float(reply.get("seconds", 0.0))
+            has_step = bool(reply.get("has_step"))
+            has_fit_snapshot = bool(reply.get("has_fit_snapshot"))
             asked = {int(position): index for index, position in enumerate(stream.ask)}
             stamps = iso(stream.time, step)
             rows = _rows(stream.values)
@@ -1062,10 +1774,15 @@ def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], 
                 if has_stage_future:
                     assert stream.stage_future is not None
                     step_msg["future"] = _rows(stream.stage_future[position])
+                tool_before = session.model_tool_seconds
+                step_t0 = time.monotonic()
                 if not session.program.send(step_msg):
                     session.status = "crashed"
                     break
                 reply = session.await_reply(limits.forecast_seconds, position)
+                step_py_ms = max(
+                    0.0, (time.monotonic() - step_t0) - (session.model_tool_seconds - tool_before)
+                ) * 1000.0
                 if reply is None:
                     session.status = "crashed"
                     break
@@ -1078,13 +1795,122 @@ def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], 
                         session.status = "too_many_errors"
                         break
                     continue
+                stage_steps += 1
+                last_stage_step_pos = position
+                step_ms.append(step_py_ms)
                 if position not in asked:
                     continue
                 predicted[:, :, asked[position]] = _extract_reply_matrix(reply, targets, horizons)
             session.stop_if_cancelled()  # a cancel during the last forecast leaves it missing: not a result either
+            main_status = session.status
+            main_stopped = list(session.stopped)
+
+            # Inline single-fit counterfactual probes + isolated advisory joint all-future sensitivity check
+            if main_status == "ok":
+                run_joint_future = joint_future_scen is not None and (
+                    has_fit_snapshot or (fit_seconds is not None and fit_seconds <= 5.0)
+                )
+                base_pred_map = (
+                    {int(pos): predicted[:, :, idx] for idx, pos in enumerate(stream.ask)}
+                    if (user_scenarios or run_joint_future)
+                    else None
+                )
+                if user_scenarios:
+                    inline_probe_preds, inline_probe_status, inline_probe_errors = _execute_scenarios_on_session(
+                        session,
+                        stream,
+                        user_scenarios,
+                        targets=targets,
+                        horizons=horizons,
+                        limits=limits,
+                        step=step,
+                        has_step=has_step,
+                        base_predicted=base_pred_map,
+                        need_initial_reset=True,
+                        release_snapshot_on_last=not run_joint_future,
+                    )
+                    user_probes_completed_cleanly = bool(inline_probe_status == "ok" and not session.stopped)
+                if (
+                    run_joint_future
+                    and joint_future_scen is not None
+                    and (not user_scenarios or inline_probe_status == "ok")
+                ):
+                    jf_preds, jf_status, _jf_errors = _execute_scenarios_on_session(
+                        session,
+                        stream,
+                        [joint_future_scen],
+                        targets=targets,
+                        horizons=horizons,
+                        limits=limits,
+                        step=step,
+                        has_step=has_step,
+                        base_predicted=base_pred_map,
+                        need_initial_reset=True,
+                        release_snapshot_on_last=True,
+                    )
+                    if jf_status == "ok":
+                        pert_mat = jf_preds[0]
+                        base_mat = np.stack(
+                            [predicted[:, :, asked[int(pos)]] for pos in joint_future_scen.ask], axis=2
+                        )
+                        valid_mask = np.isfinite(base_mat) & np.isfinite(pert_mat)
+                        if np.any(valid_mask):
+                            max_abs = float(np.max(np.abs(pert_mat[valid_mask] - base_mat[valid_mask])))
+                            future_sensitivity = {
+                                "checked": True,
+                                "origins": int(joint_future_scen.ask.size),
+                                "max_abs_delta": round(max_abs, 8) if math.isfinite(max_abs) else None,
+                                "future_ignored": bool(math.isfinite(max_abs) and max_abs <= 1e-12),
+                            }
     finally:
         session.close()
+
+    # Preserve main stage (and already-succeeded user probes) when a later phase triggered a watchdog timeout.
+    if main_status == "ok" and not main_stopped and session.stopped and session.stopped[0] != "cancelled":
+        if user_scenarios and not user_probes_completed_cleanly and inline_probe_status == "ok":
+            inline_probe_status = "timeout"
+        session.stopped.clear()
+        session.status = "ok"
     total_seconds, python_seconds, stderr_tail = session.finalize_status(fit_seconds)
+
+    built_probe_runs: list[Run] | None = None
+    if probe_scenarios is not None:
+        if inline_probe_preds is None:
+            built_probe_runs = [
+                Run(
+                    np.full((len(targets), len(horizons), int(scen.ask.size)), np.nan, dtype=np.float64),
+                    session.status if session.status != "ok" else inline_probe_status,
+                    (errors or inline_probe_errors)[:20],
+                    fit_seconds,
+                    total_seconds,
+                    stderr_tail,
+                    protocol=session.protocol,
+                    model_tool_seconds=session.model_tool_seconds,
+                    python_seconds=python_seconds,
+                    model_cache_hits=session.model_cache_hits,
+                    model_cache_misses=session.model_cache_misses,
+                )
+                for scen in user_scenarios
+            ]
+        else:
+            built_probe_runs = [
+                Run(
+                    pred_arr,
+                    inline_probe_status,
+                    inline_probe_errors[:20],
+                    fit_seconds,
+                    total_seconds,
+                    stderr_tail,
+                    protocol=session.protocol,
+                    model_tool_seconds=session.model_tool_seconds,
+                    python_seconds=python_seconds,
+                    model_cache_hits=session.model_cache_hits,
+                    model_cache_misses=session.model_cache_misses,
+                )
+                for pred_arr in inline_probe_preds
+            ]
+
+    median_ms = float(np.median(step_ms)) if step_ms else 0.0
     return Run(
         predicted,
         session.status,
@@ -1097,6 +1923,16 @@ def _run_in(run_dir: Path, profile: Path, stream: Stream, spec: dict[str, Any], 
         python_seconds=python_seconds,
         model_cache_hits=session.model_cache_hits,
         model_cache_misses=session.model_cache_misses,
+        median_ms_per_origin=median_ms,
+        stage_steps=stage_steps,
+        tabular_calls=session.tabular_calls,
+        tsfm_first_step_calls=session.tsfm_first_step_calls,
+        tsfm_subsequent_calls=session.tsfm_subsequent_calls,
+        tsfm_first_step_uncached=session.tsfm_first_step_uncached,
+        tsfm_first_step_pos=session.tsfm_first_step_pos,
+        last_stage_step_pos=last_stage_step_pos,
+        future_sensitivity=future_sensitivity,
+        probe_runs=built_probe_runs,
     )
 
 
@@ -1129,12 +1965,9 @@ def run_predictor_scenarios(
     - Strictly prohibited on ``SEALED_STAGES``.
     - Runs ``fit()`` once and clones the fitted predictor across scenarios (with automatic re-fit fallback
       for un-deepcopyable custom predictors).
-    - For stateless ``forecast()`` predictors (verified via a 1-point check against ``base_predicted`` when
-      available), skips unasked steps via batch ``rows`` append and evaluates ONLY the asked probe origins.
-    - For stateful ``forecast()`` or ``forecast_step()`` predictors, streams the unperturbed stage once and
-      evaluates each scenario via non-mutating ``probe_at`` clones at asked origins.
+    - Supports both ``stage_future`` and ``stage_values`` (historical column) perturbations.
     - Passes explicit ``probe_positions`` to ``ModelBroker`` so TSFM GPU inference computes ONLY the asked
-      probe origins instead of full 683-1,101 step dense stage warmups per perturbation.
+      probe origins instead of full dense stage warmups per perturbation.
     """
 
     if base_stream.stage in SEALED_STAGES:
@@ -1194,6 +2027,7 @@ def _run_scenarios_in(
         session_prefix="judge-probe",
         watchdog_name="judge-probe-watchdog",
     )
+    session.collect_stage_telemetry = False
     targets, horizons = spec["targets"], spec["horizons"]
     predicted_list = [
         np.full((len(targets), len(horizons), int(scen.ask.size)), np.nan, dtype=np.float64)
@@ -1202,32 +2036,9 @@ def _run_scenarios_in(
     errors: list[str] = []
     fit_seconds: float | None = None
 
-    def await_reply(py_budget: float, position: int | None) -> dict[str, Any] | None:
-        return session.await_reply(py_budget, position, use_probe_overrides=True)
-
-    def _reset_runner(*, final_scenario: bool = False) -> bool:
-        session.active_stage_future = base_stream.stage_future
-        session.active_probe_positions = None
-        if not session.program.send({"op": "reset", "final_scenario": bool(final_scenario)}):
-            session.status = "crashed"
-            return False
-        rep = await_reply(limits.fit_seconds, None)
-        if rep is None:
-            session.status = "crashed"
-            return False
-        if rep.get("op") == "timeout":
-            session.status = "timeout"
-            return False
-        if rep.get("op") != "reset_ok":
-            session.status = "fit_failed" if rep.get("op") == "error" else "crashed"
-            if rep.get("op") == "error":
-                errors.append(str(rep.get("message")))
-            return False
-        return True
-
     try:
         session.program.send(session.build_start_msg(keep_fit_snapshot=True))
-        reply = await_reply(limits.fit_seconds, None)
+        reply = session.await_reply(limits.fit_seconds, None, use_probe_overrides=True)
         session.stop_if_cancelled()
         if not reply or reply.get("op") != "ready":
             session.status = (
@@ -1238,208 +2049,20 @@ def _run_scenarios_in(
         else:
             fit_seconds = float(reply.get("seconds", 0.0))
             has_step = bool(reply.get("has_step"))
-            stamps = iso(base_stream.time, step)
-            rows = _rows(base_stream.values)
-            has_base_fut = bool(base_stream.future_columns and base_stream.stage_future is not None)
-            all_ask_lists = [scen.ask for scen in scenarios if scen.ask.size > 0]
-            union_ask = np.unique(np.concatenate(all_ask_lists)) if all_ask_lists else np.empty(0, dtype=np.int64)
-            max_err = max(1, int(limits.max_error_share * max(1, int(union_ask.size) * max(1, len(scenarios)))))
-
-            if union_ask.size > 0:
-                use_sparse = not has_step
-                did_check = False
-                if use_sparse and base_predicted is not None:
-                    check_pos = int(union_ask[-1])
-                    if check_pos > 0 and check_pos in base_predicted:
-                        did_check = True
-                        rows_msg = {"op": "rows", "times": stamps[:check_pos], "rows": rows[:check_pos]}
-                        if not session.program.send(rows_msg):
-                            session.status = "crashed"
-                        if session.status == "ok":
-                            session.active_stage_future = base_stream.stage_future
-                            session.active_probe_positions = np.array([check_pos], dtype=np.int64)
-                            check_msg: dict[str, Any] = {
-                                "op": "step",
-                                "time": stamps[check_pos],
-                                "values": rows[check_pos],
-                            }
-                            if has_base_fut:
-                                assert base_stream.stage_future is not None
-                                check_msg["future"] = _rows(base_stream.stage_future[check_pos])
-                            if not session.program.send(check_msg):
-                                session.status = "crashed"
-                            else:
-                                chk_reply = await_reply(limits.forecast_seconds, check_pos)
-                                if chk_reply is None:
-                                    session.status = "crashed"
-                                elif chk_reply.get("op") == "timeout":
-                                    session.status = "timeout"
-                                elif chk_reply.get("op") == "error":
-                                    errors.append(str(chk_reply.get("message")))
-                                    use_sparse = False
-                                else:
-                                    got_mat = _extract_reply_matrix(chk_reply, targets, horizons)
-                                    exp_mat = np.asarray(base_predicted[check_pos], dtype=np.float64)
-                                    use_sparse = bool(
-                                        np.allclose(got_mat, exp_mat, atol=1e-5, rtol=1e-4, equal_nan=True)
-                                    )
-                        if session.status == "ok":
-                            _reset_runner(final_scenario=False)
-
-                if session.status == "ok" and use_sparse:
-                    for g_idx, scen in enumerate(scenarios):
-                        if session.status != "ok":
-                            break
-                        if g_idx > 0 and not _reset_runner(final_scenario=(g_idx == len(scenarios) - 1)):
-                            break
-                        if scen.ask.size == 0:
-                            continue
-                        session.active_stage_future = (
-                            scen.stage_future if scen.stage_future is not None else base_stream.stage_future
-                        )
-                        session.active_probe_positions = scen.ask
-                        has_scen_fut = bool(base_stream.future_columns and session.active_stage_future is not None)
-                        prev_pos = -1
-                        for ask_idx, raw_pos in enumerate(scen.ask):
-                            pos = int(raw_pos)
-                            session.stop_if_cancelled()
-                            if pos > prev_pos + 1 and not session.program.send({
-                                "op": "rows",
-                                "times": stamps[prev_pos + 1 : pos],
-                                "rows": rows[prev_pos + 1 : pos],
-                            }):
-                                session.status = "crashed"
-                                break
-                            step_msg: dict[str, Any] = {"op": "step", "time": stamps[pos], "values": rows[pos]}
-                            if has_scen_fut:
-                                assert session.active_stage_future is not None
-                                step_msg["future"] = _rows(session.active_stage_future[pos])
-                            if not session.program.send(step_msg):
-                                session.status = "crashed"
-                                break
-                            rep = await_reply(limits.forecast_seconds, pos)
-                            if rep is None:
-                                session.status = "crashed"
-                                break
-                            if rep.get("op") == "timeout":
-                                session.status = "timeout"
-                                break
-                            if rep.get("op") == "error":
-                                errors.append(str(rep.get("message")))
-                                if len(errors) > max_err:
-                                    session.status = "too_many_errors"
-                                    break
-                                prev_pos = pos
-                                continue
-                            predicted_list[g_idx][:, :, ask_idx] = _extract_reply_matrix(rep, targets, horizons)
-                            prev_pos = pos
-                elif session.status == "ok":
-                    # Single-pass streaming for stateful forecast() or forecast_step() predictors.
-                    ask_maps = [{int(p): i for i, p in enumerate(scen.ask)} for scen in scenarios]
-                    max_pos = int(union_ask[-1])
-                    deepcopy_failed = False
-                    for pos in range(max_pos + 1):
-                        session.stop_if_cancelled()
-                        wanting = [g_idx for g_idx, am in enumerate(ask_maps) if pos in am]
-                        for g_idx in wanting:
-                            scen = scenarios[g_idx]
-                            session.active_stage_future = (
-                                scen.stage_future if scen.stage_future is not None else base_stream.stage_future
-                            )
-                            session.active_probe_positions = scen.ask
-                            p_msg: dict[str, Any] = {"op": "probe_at", "time": stamps[pos], "values": rows[pos]}
-                            if base_stream.future_columns and session.active_stage_future is not None:
-                                p_msg["future"] = _rows(session.active_stage_future[pos])
-                            if not session.program.send(p_msg):
-                                session.status = "crashed"
-                                break
-                            rep = await_reply(limits.forecast_seconds, pos)
-                            if rep is None:
-                                session.status = "crashed"
-                                break
-                            if rep.get("op") == "timeout":
-                                session.status = "timeout"
-                                break
-                            if rep.get("op") == "deepcopy_failed":
-                                deepcopy_failed = True
-                                break
-                            if rep.get("op") == "error":
-                                errors.append(str(rep.get("message")))
-                                if len(errors) > max_err:
-                                    session.status = "too_many_errors"
-                                    break
-                                continue
-                            predicted_list[g_idx][:, :, ask_maps[g_idx][pos]] = _extract_reply_matrix(
-                                rep, targets, horizons
-                            )
-                        if session.status != "ok" or deepcopy_failed:
-                            break
-                        if pos < max_pos:
-                            session.active_stage_future = base_stream.stage_future
-                            session.active_probe_positions = None
-                            adv_msg: dict[str, Any] = {"op": "step", "time": stamps[pos], "values": rows[pos]}
-                            if has_base_fut:
-                                assert base_stream.stage_future is not None
-                                adv_msg["future"] = _rows(base_stream.stage_future[pos])
-                            if not session.program.send(adv_msg):
-                                session.status = "crashed"
-                                break
-                            adv_rep = await_reply(limits.forecast_seconds, pos)
-                            if adv_rep is None:
-                                session.status = "crashed"
-                                break
-                            if adv_rep.get("op") == "timeout":
-                                session.status = "timeout"
-                                break
-                            if adv_rep.get("op") == "error":
-                                errors.append(str(adv_rep.get("message")))
-                                if len(errors) > max_err:
-                                    session.status = "too_many_errors"
-                                    break
-
-                    if session.status == "ok" and deepcopy_failed:
-                        # Fallback when a stateful predictor cannot be deep-copied: reset & stream each scenario.
-                        for g_idx, scen in enumerate(scenarios):
-                            if session.status != "ok":
-                                break
-                            if not _reset_runner(final_scenario=(g_idx == len(scenarios) - 1)):
-                                break
-                            if scen.ask.size == 0:
-                                continue
-                            ask_map = {int(p): i for i, p in enumerate(scen.ask)}
-                            scen_max = int(scen.ask[-1])
-                            scen_fut = scen.stage_future if scen.stage_future is not None else base_stream.stage_future
-                            has_sf = bool(base_stream.future_columns and scen_fut is not None)
-                            for pos in range(scen_max + 1):
-                                session.stop_if_cancelled()
-                                session.active_stage_future = scen_fut if pos in ask_map else base_stream.stage_future
-                                session.active_probe_positions = scen.ask if pos in ask_map else None
-                                s_msg: dict[str, Any] = {"op": "step", "time": stamps[pos], "values": rows[pos]}
-                                if has_sf:
-                                    assert session.active_stage_future is not None
-                                    s_msg["future"] = _rows(session.active_stage_future[pos])
-                                if not session.program.send(s_msg):
-                                    session.status = "crashed"
-                                    break
-                                rep = await_reply(limits.forecast_seconds, pos)
-                                if rep is None:
-                                    session.status = "crashed"
-                                    break
-                                if rep.get("op") == "timeout":
-                                    session.status = "timeout"
-                                    break
-                                if rep.get("op") == "error":
-                                    errors.append(str(rep.get("message")))
-                                    if len(errors) > max_err:
-                                        session.status = "too_many_errors"
-                                        break
-                                    continue
-                                if pos in ask_map:
-                                    predicted_list[g_idx][:, :, ask_map[pos]] = _extract_reply_matrix(
-                                        rep, targets, horizons
-                                    )
-            del did_check
-            session.stop_if_cancelled()
+            predicted_list, scen_status, scen_errors = _execute_scenarios_on_session(
+                session,
+                base_stream,
+                scenarios,
+                targets=targets,
+                horizons=horizons,
+                limits=limits,
+                step=step,
+                has_step=has_step,
+                base_predicted=base_predicted,
+                need_initial_reset=False,
+            )
+            session.status = scen_status
+            errors.extend(scen_errors)
     finally:
         session.close()
 
@@ -1537,11 +2160,12 @@ def report_of(bench: Bench, evaluation: Evaluation, run: Run | None, *,
         else max(0.0, (run.seconds - run.model_tool_seconds) if run is not None else 0.0),
         3,
     )
-    return {
+    out: dict[str, Any] = {
         "stage": stage,
         "judge_protocol": resolved_protocol,
         "status": run.status if run is not None else "no_program",
         "origins": int(evaluation.stage.size),
+        "target_count": len(bench.task.target_names),
         "score": evaluation.score(),
         "interval": [low, high],
         "coverage": float(np.isfinite(evaluation.predicted).mean()) if evaluation.predicted.size else 0.0,
@@ -1552,23 +2176,70 @@ def report_of(bench: Bench, evaluation: Evaluation, run: Run | None, *,
         "model_tool_seconds": tool_seconds,
         "model_cache_hits": int(run.model_cache_hits) if run is not None else 0,
         "model_cache_misses": int(run.model_cache_misses) if run is not None else 0,
+        "median_ms_per_origin": round(float(run.median_ms_per_origin), 3) if run is not None else 0.0,
+        "stage_steps": int(run.stage_steps) if run is not None else 0,
+        "tabular_calls": int(run.tabular_calls) if run is not None else 0,
+        "tsfm_first_step_calls": int(run.tsfm_first_step_calls) if run is not None else 0,
+        "tsfm_subsequent_calls": int(run.tsfm_subsequent_calls) if run is not None else 0,
+        "tsfm_first_step_uncached": bool(run.tsfm_first_step_uncached) if run is not None else False,
+        "tsfm_dropoff": bool(
+            run is not None
+            and (
+                run.last_stage_step_pos > run.tsfm_first_step_pos
+                if (run.tsfm_first_step_pos is not None and run.last_stage_step_pos is not None)
+                else run.stage_steps >= 2
+            )
+            and run.tsfm_first_step_calls > 0
+            and run.tsfm_subsequent_calls == 0
+            and run.tsfm_first_step_uncached
+        ),
         "errors": run.errors if run is not None else [],
         "stderr": run.stderr if run is not None else "",
     }
+    if run is not None and run.quadratic_probe is not None:
+        out["quadratic_probe"] = dict(run.quadratic_probe)
+    if run is not None and run.future_sensitivity is not None:
+        out["future_sensitivity"] = dict(run.future_sensitivity)
+    return out
 
 
-def judge_program(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, *, limits: Limits | None = None,
-                  sealed: SealedAccess | None = None,
-                  cancel: threading.Event | None = None,
-                  model_context: Any | None = None) -> tuple[dict[str, Any], Evaluation]:
-    """Fit and stream one program on ``stage``; the report and the evaluation behind it."""
+def judge_program(
+    bench: Bench,
+    program_dir: Path,
+    stage: str,
+    runtime: Runtime,
+    *,
+    limits: Limits | None = None,
+    sealed: SealedAccess | None = None,
+    cancel: threading.Event | None = None,
+    model_context: Any | None = None,
+    probe_scenarios: Sequence[ProbeScenario] | None = None,
+    check_runtime_diagnostics: bool = True,
+) -> tuple[dict[str, Any], Evaluation] | tuple[dict[str, Any], Evaluation, list[Run]]:
+    """Fit and stream one program on ``stage``; returns ``(report, evaluation)`` or
+    ``(report, evaluation, probe_runs)`` when ``probe_scenarios`` is provided."""
 
+    if probe_scenarios is not None and stage in SEALED_STAGES:
+        raise PermissionError(f"judge_program probe_scenarios cannot access sealed stage {stage}")
     limits = limits or Limits()
     stream, data = stage_stream(bench, stage, sealed=sealed)
-    run = run_predictor(program_dir, stream, predictor_spec(bench), runtime, limits=limits, step=bench.frame.step,
-                        cancel=cancel, model_context=model_context)
+    run = run_predictor(
+        program_dir,
+        stream,
+        predictor_spec(bench),
+        runtime,
+        limits=limits,
+        step=bench.frame.step,
+        cancel=cancel,
+        model_context=model_context,
+        probe_scenarios=probe_scenarios,
+        check_runtime_diagnostics=check_runtime_diagnostics,
+    )
     evaluation = score(bench, data, run, str(program_dir))
-    return report_of(bench, evaluation, run), evaluation
+    report = report_of(bench, evaluation, run)
+    if probe_scenarios is not None:
+        return report, evaluation, list(run.probe_runs or ())
+    return report, evaluation
 
 
 # results the machine's load can cause: a program slowed past the wall-clock limits, or killed (``judge_steady``)
@@ -1665,11 +2336,15 @@ def reference_scores(bench: Bench, stage: str) -> dict[str, float]:
     return scores
 
 
-__all__ = ["DEFAULT_TOOL_CALL_SECONDS", "HOST_SENSITIVE", "JUDGE_PROTOCOL", "JUDGE_PROTOCOL_MODELS",
-           "PRE_LOCAL_STAGE", "SUBMISSION", "Limits", "ProbeScenario", "Run", "Stream", "average",
+__all__ = ["DEFAULT_TOOL_CALL_SECONDS", "FUTURE_SENSITIVITY_ORIGINS", "HOST_SENSITIVE", "JUDGE_PROTOCOL",
+           "JUDGE_PROTOCOL_MODELS", "PRE_LOCAL_STAGE", "QUADRATIC_PROBE_LONG_ROWS", "QUADRATIC_PROBE_RATIO_THRESHOLD",
+           "QUADRATIC_PROBE_SHORT_ROWS", "QUADRATIC_PROBE_STEPS", "QUADRATIC_PROBE_TRIGGER_MS", "SUBMISSION",
+           "Limits", "ProbeScenario", "Run", "Stream", "average", "build_joint_future_probe_scenario",
            "calibration_fit_prefix_data", "calibration_pre_stage", "extract_future_tensor", "file_digest",
            "future_columns", "judge", "judge_program",
            "judge_protocol_for", "judge_steady", "load_predictions",
-           "missing", "predictor_spec", "reference_scores", "report_of", "run_predictor",
+           "missing", "parse_step_seconds", "predictor_spec", "probe_quadratic_scaling", "reference_scores",
+           "report_of", "run_predictor",
            "run_predictor_scenarios", "save_predictions",
-           "score", "score_usable", "stage_stream", "timestamps", "visible_columns"]
+           "score", "score_usable", "stage_stream", "step_numpy_timedelta", "step_timedelta_str", "steps_per_day",
+           "timestamps", "visible_columns"]

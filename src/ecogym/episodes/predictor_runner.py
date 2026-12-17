@@ -237,8 +237,21 @@ def _step_delta(spec, history):
     raw = spec.get("step") if isinstance(spec, dict) else None
     if raw:
         raw_str = str(raw).strip()
-        if len(raw_str) >= 2 and raw_str.endswith("d") and raw_str[:-1].isdigit():
-            raw_str = raw_str[:-1] + "D"
+        split_at = 0
+        while split_at < len(raw_str) and raw_str[split_at].isdigit():
+            split_at += 1
+        if 0 < split_at < len(raw_str):
+            count = int(raw_str[:split_at])
+            unit = raw_str[split_at:].strip().lower()
+            canon = {
+                "s": "s", "sec": "s", "secs": "s", "second": "s", "seconds": "s",
+                "m": "min", "min": "min", "mins": "min", "minute": "min", "minutes": "min",
+                "h": "h", "hr": "h", "hrs": "h", "hour": "h", "hours": "h",
+                "d": "D", "day": "D", "days": "D",
+                "w": "W", "wk": "W", "wks": "W", "week": "W", "weeks": "W",
+            }.get(unit)
+            if count > 0 and canon is not None:
+                return pd.Timedelta(f"{count}{canon}")
         with contextlib.suppress(ValueError):
             delta = pd.Timedelta(raw_str)
             if pd.notna(delta) and delta > pd.Timedelta(0):
@@ -395,6 +408,7 @@ def main():
                     "op": "ready",
                     "seconds": round(time.monotonic() - started, 3),
                     "has_step": bool(has_step),
+                    "has_fit_snapshot": fitted_snapshot is not None,
                 })
             except Exception as error:  # every failure is reported to the judge, never raised
                 send(failure(error))
