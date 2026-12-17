@@ -59,7 +59,6 @@ from ..episodes.tools import (
     REPLACE_MARGIN,
     instruction_warnings,
     selection_rule_text,
-    template_structure_warnings,
 )
 from ..episodes.trajectory import attempt_files, best_attempt_program, submission_files
 from ..episodes.transcripts import session_threads
@@ -1565,14 +1564,14 @@ _STATIC_WARN_MECHANISMS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "跨目标",
         "跨目标耦合",
         re.compile(
-            r"cross_target|other_target|multi_target|coupled_target|跨目标|目标耦合|vpd|vapor_pressure|dewpoint",
+            r"cross_target|other_target|multi_target|coupled_target|跨目标|目标耦合",
             re.I,
         ),
     ),
     (
         "结构衰减提醒",
         "去衰减/混合权重重配",
-        re.compile(r"profile_shrink|direct_w|w_direct|去衰减|衰减|残差收缩|凸堆叠|stacking", re.I),
+        re.compile(r"去衰减|衰减|残差收缩|凸堆叠|stacking|residual_shrink|blend_weight", re.I),
     ),
     (
         "O(T²)",
@@ -1605,7 +1604,7 @@ def _added_diff_lines(patch: str, limit: int = 3000) -> str:
 def _split_demoted_static_warnings(
     view: Mapping[str, Any], warnings: Sequence[str]
 ) -> tuple[list[str], list[str]]:
-    """Demote static ``template_structure_warnings`` whose corresponding mechanism failed in the previous 2 rounds."""
+    """Demote static diagnostic warnings whose corresponding mechanism failed in the previous 2 rounds."""
 
     if not warnings:
         return [], []
@@ -1899,6 +1898,7 @@ def triage(
         "## 1. 失败模式与提交损耗分诊",
         "",
     ]
+    _ = target_count  # preserved in signature; runtime telemetry replaces brittle static template AST checks
     policy = str((view.get("config") or {}).get("local_selection") or DEFAULT_LOCAL_SELECTION)
     inc_harness = (harnesses or {}).get(incumbent)
     inc_root = getattr(inc_harness, "root", None)
@@ -1908,17 +1908,6 @@ def triage(
             lines.append("- ⚠ **在任版本说明/经验存在规则矛盾或高风险指令（建议在本代清理）**：")
             for warn in inc_warnings:
                 lines.append(f"  - {warn}")
-        struct_warnings = template_structure_warnings(Path(inc_root) / "template", target_count=target_count)
-        active_struct, demoted_struct = _split_demoted_static_warnings(view, struct_warnings)
-        if active_struct:
-            lines.append("- ⚠ **在任版本模板存在计算复杂度或结构衰减瓶颈（建议优先优化）**：")
-            for warn in active_struct:
-                lines.append(f"  - {warn}")
-        if demoted_struct:
-            lines.append(
-                f"- ℹ **已降级静态提示（前 2 轮已连续尝试对应修复但未通过采纳门槛，请勿重复同质修补）**："
-                f"{'、'.join(dict.fromkeys(demoted_struct))}。"
-            )
     inc_judge_secs = [
         float(rec["scored"]["seconds"])
         for item, rec in scored_items
@@ -2549,6 +2538,8 @@ def _format_training_diagnostics(metrics: Mapping[str, Any] | None) -> list[str]
         oos_bits.append(f"wf={_signed(metrics.get('walk_forward_gain'), 4)}")
     if is_finite(metrics.get("err_corr")):
         oos_bits.append(f"err_corr={float(metrics['err_corr']):.3f}")
+    if is_finite(metrics.get("blend_uq_gain")):
+        oos_bits.append(f"blend_uq={_signed(metrics.get('blend_uq_gain'), 4)}")
     if is_finite(metrics.get("blend_wf_gain")):
         oos_bits.append(f"blend_wf={_signed(metrics.get('blend_wf_gain'), 4)}")
     if oos_bits:

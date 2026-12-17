@@ -13,7 +13,6 @@ Anti-double-dipping contract (Thresholdout / External Anchor Principle):
 
 from __future__ import annotations
 
-import ast
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -24,11 +23,35 @@ from typing import Any
 import numpy as np
 
 from ..episodes.judge import PRE_LOCAL_STAGE, calibration_pre_stage, episode_of, future_columns, visible_columns
-from ..episodes.tools import _tree_uses_cross_target
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
 from ..evaluation.harness import Bench, Evaluation
 from ..protocol.views import LeakageError
 from ..task.spec import base_id
+
+try:
+    from ..data.spec import parse_step_seconds, steps_per_day
+except ImportError:
+    _FALLBACK_STEP_RE = re.compile(r"^\s*([0-9]+)\s*([a-zA-Z]+)\s*$")
+    _FALLBACK_STEP_UNITS = {
+        "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
+        "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
+        "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
+        "d": 86400, "day": 86400, "days": 86400,
+        "w": 604800, "wk": 604800, "wks": 604800, "week": 604800, "weeks": 604800,
+    }
+
+    def parse_step_seconds(step: str) -> int:
+        m = _FALLBACK_STEP_RE.match(str(step or ""))
+        if not m:
+            raise ValueError(f"invalid step: {step!r}")
+        count = int(m.group(1))
+        unit = m.group(2).lower()
+        if count <= 0 or unit not in _FALLBACK_STEP_UNITS:
+            raise ValueError(f"invalid step: {step!r}")
+        return count * _FALLBACK_STEP_UNITS[unit]
+
+    def steps_per_day(step: str) -> float:
+        return 86400.0 / float(parse_step_seconds(step))
 
 ATLAS_MAX_LINES = 90
 ATLAS_MAX_LINES_CAP = 240
@@ -49,7 +72,7 @@ def atlas_max_lines(n_groups: int) -> int:
 _SAFE_DISCOVERY_ACRONYMS = frozenset({
     "ACF", "AIC", "AR", "ARX", "ARIMA", "ARIMAX", "BIC", "CNN", "EMA", "EWMA",
     "GBDT", "GRU", "HDA", "IQR", "L1", "L2", "LSTM", "MAE", "MAPE", "MLP", "MSE", "NRMSE",
-    "OLS", "PAR", "PACF", "Q1", "Q2", "Q3", "Q4", "RH", "RMSE", "RNN", "SHAP", "STD", "VAR", "VPD",
+    "OLS", "PACF", "Q1", "Q2", "Q3", "Q4", "RMSE", "RNN", "SHAP", "STD", "VAR",
 })
 _YEAR_TOKEN = re.compile(r"\b(?:19|20)\d{2}\b")
 _ACRONYM_TOKEN = re.compile(r"\b[A-Z]{3,}\b")
@@ -212,166 +235,6 @@ def _is_stage_eval(ev: Any, expected_stage: str) -> bool:
     return pred_arr.ndim == 2 and pred_arr.shape == obs_arr.shape and base_arr.shape == obs_arr.shape
 
 
-def _fn_guards_cumulative(fn: ast.FunctionDef) -> bool:
-    """True when an exogenous-selector AST explicitly filters cumulative or monotone-drift columns."""
-
-    has_cum_lit = False
-    has_diff_call = False
-    has_filter_flow = False
-    for sub in ast.walk(fn):
-        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-            val = sub.value.lower()
-            if "cumulative" in val or val.startswith("cum_"):
-                has_cum_lit = True
-        elif isinstance(sub, ast.Call):
-            cname = sub.func.attr if isinstance(sub.func, ast.Attribute) else (
-                sub.func.id if isinstance(sub.func, ast.Name) else ""
-            )
-            if cname == "diff":
-                has_diff_call = True
-            elif cname in ("startswith", "exclude", "drop"):
-                has_filter_flow = True
-        elif isinstance(sub, (ast.Continue, ast.IfExp)) or (
-            isinstance(sub, ast.UnaryOp) and isinstance(sub.op, ast.Not)
-        ):
-            has_filter_flow = True
-    if has_cum_lit and has_filter_flow:
-        return True
-    if has_diff_call and has_filter_flow:
-        # Check for monotonicity threshold check inside the selector (e.g. (np.diff(s) >= ...).mean() >= 0.95)
-        for sub in ast.walk(fn):
-            if (
-                isinstance(sub, ast.Compare)
-                and any(isinstance(op, (ast.GtE, ast.Gt)) for op in sub.ops)
-                and any(
-                    isinstance(c, ast.Constant) and isinstance(c.value, float) and 0.85 <= c.value <= 1.0
-                    for c in sub.comparators
-                )
-            ):
-                return True
-    return False
-
-
-def _extract_template_selectors(template_dir: Path | None) -> dict[str, Any]:
-    """Static AST inspection of incumbent template exogenous column selectors (never executes untrusted code)."""
-
-    info: dict[str, Any] = {
-        "hint_selectors": [],
-        "skips_targets": False,
-        "uses_cross_target": False,
-        "guards_cumulative": False,
-        "generic_exog_iter": False,
-    }
-    if template_dir is None or not template_dir.is_dir():
-        return info
-    py_files = sorted(
-        p for p in template_dir.rglob("*.py")
-        if p.is_file() and not p.is_symlink() and "ecotk" not in p.relative_to(template_dir).parts
-    )
-    for path in py_files:
-        try:
-            src = path.read_text(encoding="utf-8", errors="replace")[:300_000]
-            tree = ast.parse(src, filename=path.name)
-        except (OSError, SyntaxError):
-            continue
-        low = src.lower()
-        if any(
-            tok in low for tok in ("cross_target", "other_target", "vpd", "vapor_pressure", "dewpoint")
-        ) or _tree_uses_cross_target(tree, skip_funcs=("_pick_exog",)):
-            info["uses_cross_target"] = True
-        if ("in self.targets" in src or "not in self.targets" in src) and "_pick_exog" in src:
-            info["skips_targets"] = True
-        if ".columns" in src and ("_pick_exog" in src or "exog" in low):
-            info["generic_exog_iter"] = True
-
-        for fn in ast.walk(tree):
-            if (
-                isinstance(fn, ast.FunctionDef)
-                and ("exog" in fn.name.lower() or "pick" in fn.name.lower() or "select" in fn.name.lower())
-                and _fn_guards_cumulative(fn)
-            ):
-                info["guards_cumulative"] = True
-
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.ClassDef):
-                continue
-            hints: tuple[str, ...] = ()
-            max_exog: int | None = None
-            cov_thresh = 0.90
-            has_pick = False
-            pick_guards_cum = False
-            for item in node.body:
-                if isinstance(item, ast.Assign):
-                    for tgt in item.targets:
-                        if isinstance(tgt, ast.Name) and tgt.id == "EXOG_HINTS":
-                            if isinstance(item.value, (ast.Tuple, ast.List)) and all(
-                                isinstance(el, ast.Constant) and isinstance(el.value, str) for el in item.value.elts
-                            ):
-                                hints = tuple(str(el.value).lower() for el in item.value.elts)
-                        elif (
-                            isinstance(tgt, ast.Name)
-                            and tgt.id == "MAX_EXOG"
-                            and isinstance(item.value, ast.Constant)
-                            and isinstance(item.value.value, int)
-                        ):
-                            max_exog = int(item.value.value)
-                elif isinstance(item, ast.FunctionDef) and item.name == "_pick_exog":
-                    has_pick = True
-                    pick_guards_cum = _fn_guards_cumulative(item)
-                    for sub in ast.walk(item):
-                        if (
-                            isinstance(sub, ast.Compare)
-                            and len(sub.ops) == 1
-                            and isinstance(sub.ops[0], (ast.Lt, ast.LtE))
-                            and len(sub.comparators) == 1
-                            and isinstance(sub.comparators[0], ast.Constant)
-                            and isinstance(sub.comparators[0].value, (int, float))
-                            and 0.1 <= float(sub.comparators[0].value) <= 0.99
-                        ):
-                            seg = ast.get_source_segment(src, sub.left) or ""
-                            if "isfinite" in seg or "mean" in seg or "notna" in seg:
-                                cov_thresh = float(sub.comparators[0].value)
-            if has_pick and hints and max_exog:
-                info["hint_selectors"].append({
-                    "class": node.name,
-                    "file": path.relative_to(template_dir).as_posix(),
-                    "hints": hints,
-                    "max_exog": max_exog,
-                    "cov_thresh": cov_thresh,
-                    "guards_cumulative": pick_guards_cum,
-                })
-    return info
-
-
-def _simulate_hint_selector(
-    selector: Mapping[str, Any],
-    cols_fit: Mapping[str, tuple[float, float]],
-    targets: set[str],
-    cumulative_cols: set[str] | frozenset[str] = frozenset(),
-) -> list[str]:
-    hints: tuple[str, ...] = selector["hints"]
-    max_exog = int(selector["max_exog"])
-    cov_thresh = float(selector["cov_thresh"])
-    skip_cum = bool(selector.get("guards_cumulative"))
-    picked = [
-        name for name, (cov, sd) in cols_fit.items()
-        if name not in targets
-        and cov >= cov_thresh
-        and sd > 0.0
-        and not (skip_cum and name in cumulative_cols)
-    ]
-
-    def _rank(name: str) -> int:
-        low = name.lower()
-        for idx, key in enumerate(hints):
-            if key in low:
-                return idx
-        return len(hints)
-
-    picked.sort(key=lambda n: (_rank(n), n))
-    return picked[:max_exog]
-
-
 def _short_group_label(group_id: str, index: int) -> str:
     return f"G{index + 1}:{group_id}"
 
@@ -379,9 +242,38 @@ def _short_group_label(group_id: str, index: int) -> str:
 def _fmt_gap(steps: int, step_str: str) -> str:
     if steps <= 0:
         return "0"
-    if step_str == "1h" and steps >= 24:
-        return f"{steps / 24.0:.1f}d"
-    return f"{steps}{step_str.lstrip('1') or '步'}"
+    try:
+        step_sec = parse_step_seconds(step_str)
+    except ValueError:
+        return f"{steps}步"
+    total_sec = steps * step_sec
+    if step_sec < 86400 and total_sec >= 86400:
+        return f"{total_sec / 86400.0:.1f}d"
+    if step_sec < 3600 and total_sec >= 3600:
+        return f"{total_sec / 3600.0:.1f}h"
+    if step_sec == 3600:
+        return f"{steps}h"
+    if step_sec == 86400:
+        return f"{steps}d"
+    if step_sec == 604800:
+        return f"{steps}W"
+    if step_sec < 60:
+        return f"{total_sec}s"
+    if step_sec < 3600:
+        return f"{total_sec // 60}min"
+    return f"{steps}×{step_str}"
+
+
+def _is_diurnal_cycle(step_str: str, season_steps: int) -> bool:
+    """True when ``season_steps`` equals one 24-hour diurnal cycle at sub-daily resolution (``>= 4`` steps/day)."""
+
+    if season_steps < 4:
+        return False
+    try:
+        spd = steps_per_day(step_str)
+    except ValueError:
+        return False
+    return spd >= 4.0 and abs(float(season_steps) - spd) < 1e-6
 
 
 def _build_probe_map(
@@ -972,77 +864,49 @@ def build_data_atlas(
             })
         task_fit_cols[task.id] = fit_map
 
-    # 2) Incumbent column selection audit (A_data, static AST simulation)
-    selector_info = _extract_template_selectors(incumbent_template)
+    # 2) Data-driven exogenous column risk audit (A_data: purely statistical, independent of template identifiers)
+    _ = incumbent_template
     audit_findings: list[str] = []
-    cum_selected_any = False
-    if selector_info["hint_selectors"]:
-        for sel in selector_info["hint_selectors"][:2]:
-            sel_by_task = {
-                task.id: _simulate_hint_selector(
-                    sel, task_fit_cols[task.id], set(task.target_names), all_cumulative_cols
-                )
-                for task in valid_tasks
-            }
-            cls_tag = f"`{sel['class']}` (MAX_EXOG={sel['max_exog']}, cov≥{sel['cov_thresh']:.0%})"
-            # Check cumulative columns entering selected slots
-            for cum_col in sorted(all_cumulative_cols):
-                hit_tasks = [tid for tid, picked in sel_by_task.items() if cum_col in picked]
-                if hit_tasks:
-                    cum_selected_any = True
-                    ds_vals = [
-                        row["cohen_d"]
-                        for gid in groups
-                        for row in col_stats_by_group.get(gid, {}).get(cum_col, ())
-                        if row["task"] in hit_tasks and row["cohen_d"] is not None
-                    ]
-                    d_txt = f"，fit→uq 漂移 d={float(np.median(ds_vals)):+.2f}" if ds_vals else ""
-                    slots = [sel_by_task[tid].index(cum_col) + 1 for tid in hit_tasks]
-                    slot_txt = f"第 {min(slots)}–{max(slots)} " if min(slots) != max(slots) else f"第 {slots[0]} "
-                    audit_findings.append(
-                        f"⚠ **累计漂移列误入 {cls_tag}**：`{cum_col}` 在 {len(hit_tasks)}/{len(valid_tasks)} 任务"
-                        f"进入{slot_txt}外生槽位{d_txt}（建议过滤或改步间差分）。"
-                    )
-            # Check hint-matched columns dropped on part of a group due to patchy coverage
-            hints = sel["hints"]
-            for gid, tids in groups.items():
-                if len(tids) < 2:
-                    continue
-                for col, rows in sorted(col_stats_by_group.get(gid, {}).items()):
-                    if rows[0]["is_target"] or col in all_cumulative_cols:
-                        continue
-                    if not any(h in col.lower() for h in hints):
-                        continue
-                    in_cnt = sum(1 for tid in tids if col in sel_by_task[tid])
-                    if 0 < in_cnt < len(tids):
-                        covs = [r["cov_fit"] for r in rows]
-                        max_g = max(r["max_gap"] for r in rows)
-                        step_s = task_step[tids[0]]
-                        audit_findings.append(
-                            f"⚠ **组内覆盖异质导致选列分裂**（{gid}）：`{col}` 仅在 {in_cnt}/{len(tids)} 任务被 "
-                            f"`{sel['class']}` 选中（fit 有效率 {min(covs):.0%}–{max(covs):.0%}，"
-                            f"最大断档 {_fmt_gap(max_g, step_s)}），空缺槽位易由低优先级/累计列顶替。"
-                        )
-                        if len(audit_findings) >= 4:
-                            break
-    elif selector_info["generic_exog_iter"] and not selector_info["guards_cumulative"] and all_cumulative_cols:
-        for cum_col in sorted(all_cumulative_cols):
-            high_cov = [
-                tid for tid in task_fit_cols
-                if task_fit_cols[tid].get(cum_col, (0.0, 0.0))[0] >= 0.90
+    has_cumulative_drift = False
+    for cum_col in sorted(all_cumulative_cols):
+        high_cov = [
+            tid for tid in task_fit_cols
+            if task_fit_cols[tid].get(cum_col, (0.0, 0.0))[0] >= 0.85
+        ]
+        if high_cov:
+            has_cumulative_drift = True
+            ds_vals = [
+                row["cohen_d"]
+                for gid in groups
+                for row in col_stats_by_group.get(gid, {}).get(cum_col, ())
+                if row["task"] in high_cov and row["cohen_d"] is not None
             ]
-            if high_cov:
-                cum_selected_any = True
+            d_txt = f"，fit→uq 漂移 d={float(np.median(ds_vals)):+.2f}" if ds_vals else ""
+            audit_findings.append(
+                f"⚠ **单调累计外生列漂移风险**：`{cum_col}` 在 {len(high_cov)}/{len(valid_tasks)} 任务"
+                f"覆盖率 ≥85%{d_txt}（直接作为原始特征存在跨期漂移风险，建议过滤或改步间差分）。"
+            )
+    for gid, tids in groups.items():
+        if len(tids) < 2:
+            continue
+        step_s = task_step[tids[0]]
+        for col, rows in sorted(col_stats_by_group.get(gid, {}).items()):
+            if rows[0]["is_target"] or col in all_cumulative_cols:
+                continue
+            covs = [r["cov_fit"] for r in rows]
+            min_c, max_c = min(covs), max(covs)
+            if (max_c - min_c >= 0.20) or (min_c < 0.85 and max_c >= 0.85):
+                high_cnt = sum(1 for c in covs if c >= 0.85)
+                max_g = max(r["max_gap"] for r in rows)
                 audit_findings.append(
-                    f"⚠ **模板未过滤单调累计列**：`{cum_col}` 在 {len(high_cov)}/{len(valid_tasks)} 任务覆盖率 ≥90%，"
-                    "直接作为原始特征存在跨期漂移风险（建议剔除或差分）。"
+                    f"⚠ **组内覆盖异质导致选列分裂**（{gid}）：`{col}` 仅在 {high_cnt}/{len(tids)} 任务达到高覆盖"
+                    f"（fit 有效率 {min_c:.0%}–{max_c:.0%}，最大断档 {_fmt_gap(max_g, step_s)}），"
+                    "易在同组不同任务上触发选列不一致或缺失退化。"
                 )
-    if (
-        any(len(t.targets) >= 2 for t in valid_tasks)
-        and selector_info["skips_targets"]
-        and not selector_info["uses_cross_target"]
-    ):
-        audit_findings.append("⚠ **跨目标特征盲区**：在任模板外生选列排除了其余目标列且未构造跨目标耦合项。")
+                if len(audit_findings) >= 5:
+                    break
+        if len(audit_findings) >= 5:
+            break
 
     # 3) Dual-fold residual structure profile (strictly validate stage names!)
     valid_pre: dict[str, Evaluation] = {
@@ -1199,7 +1063,7 @@ def build_data_atlas(
     else:
         lines.append("- 未检测到单调累计列误选或组内选列分裂风险。")
 
-    is_diurnal_hourly = all(task_step[t.id] == "1h" and season_by_task[t.id] == 24 for t in valid_tasks)
+    is_diurnal_cycle = all(_is_diurnal_cycle(task_step[t.id], season_by_task[t.id]) for t in valid_tasks)
     has_resid_struct = any(
         bool(agg.get(k))
         for agg in (pre_agg, uq_agg)
@@ -1227,7 +1091,7 @@ def build_data_atlas(
         if p_phase or u_phase:
             q_names = (
                 {0: "Q1夜间", 1: "Q2上午", 2: "Q3午后", 3: "Q4傍晚"}
-                if is_diurnal_hourly
+                if is_diurnal_cycle
                 else {0: "Q1[0,S/4)", 1: "Q2[S/4,S/2)", 2: "Q3[S/2,3S/4)", 3: "Q4[3S/4,S)"}
             )
             dom_src = u_phase if u_phase else p_phase
@@ -1303,7 +1167,7 @@ def build_data_atlas(
                     2: "正午/午后峰值相位（Q3）",
                     3: "傍晚入夜过渡相位（Q4）",
                 }[dom_q]
-                if is_diurnal_hourly
+                if is_diurnal_cycle
                 else f"周期第 {dom_q + 1} 相位象限（Q{dom_q + 1}）"
             )
             disc_bullets.append(
@@ -1369,7 +1233,7 @@ def build_data_atlas(
         for rows in col_stats_by_group.get(gid, {}).values()
         if not rows[0]["is_target"] and any(r["cohen_d"] is not None for r in rows)
     )
-    if cum_selected_any:
+    if has_cumulative_drift:
         disc_bullets.append(
             "存在非平稳/单调累计外生协变量的跨期漂移（covariate shift）："
             "优先检索非平稳协变量差分去趋势与分布漂移鲁棒正则化（non-stationary covariate shift adaptation）方案。"

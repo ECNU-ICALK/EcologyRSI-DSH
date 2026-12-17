@@ -36,7 +36,14 @@ from typing import Any
 
 from ..episodes.models import ALL_MODEL_TOOLS
 from ..kernel.canonical import finite_float
-from .pareto import collect_live_ast_modules, resolve_live_ecogym_model_calls
+from .pareto import (
+    _FAMILY_LABELS,
+    _FAMILY_TOKENS,
+    collect_live_ast_modules,
+    extract_model_families,
+    filter_families_by_runtime_telemetry,
+    resolve_live_ecogym_model_calls,
+)
 from .playbook import (
     ALL_VERDICTS,
     DIMENSION_LABELS,
@@ -70,230 +77,81 @@ MAX_LEDGER_ROWS = 24
 MAX_JOURNAL_ROWS = 24
 MAX_LINEAGE_HOPS = 16
 
-# Domain-agnostic mechanism taxonomy: (mechanism_id, human_label, parent_dimension, compiled_pattern)
-# Preserves all 5 legacy MECHANISM_CLUSTERS ids while covering real recurring mechanisms observed in ledgers.
-MECHANISM_TAXONOMY: tuple[tuple[str, str, str, re.Pattern[str]], ...] = (
-    (
-        "online_ema_bias",
-        "在线 EMA/递推偏差漂移修正",
-        "residual_dynamics",
-        re.compile(
-            r"(?<![A-Za-z0-9])(ema_bias|bias_ema|online_bias|ewma|kalman_bias|drift_ema)"
-            r"|在线偏差|递推偏差|在线反馈权重",
-            re.I,
-        ),
-    ),
-    (
-        "tail_bias_calibration",
-        "因果尾部均值偏差直接回加",
-        "residual_dynamics",
-        re.compile(
-            r"(?<![A-Za-z0-9])(tail_bias|bias_corr|mean_bias_shift|residual_bias_add)"
-            r"|尾部偏差校准|平均偏差加回|尾部偏差直接加",
-            re.I,
-        ),
-    ),
-    (
-        "horizon_scalar_reweight",
-        "分时距融合/收缩标量微调",
-        "anchor_baseline",
-        re.compile(
-            r"(?<![A-Za-z0-9])(direct_w|w_direct|profile_shrink|blend_w|horizon_weight|shrink_factor|"
-            r"profile_w(?:_mid|_long|_short)?|anomaly_w|anom_w)"
-            r"|按时距分权|廓线权重(?:整体)?上调|残差阻尼|融合权重微调",
-            re.I,
-        ),
-    ),
-    (
-        "profile_anchor_structure",
-        "同相位季节廓线锚点结构调整",
-        "anchor_baseline",
-        re.compile(
-            r"(?<![A-Za-z0-9])(skip_today|profile_anchor|seasonal_anchor|diurnal_anchor|profile_days|profile_k)"
-            r"|同相位廓线锚|同刻廓线锚|跳过当日同相位|廓线\+(?:当日)?异常|输出端.{0,12}廓线.{0,8}收缩",
-            re.I,
-        ),
-    ),
-    (
-        "profile_median_swap",
-        "日廓线均值替换中位数/分位数",
-        "anchor_baseline",
-        re.compile(
-            r"(?<![A-Za-z0-9_])(median_profile|profile_median|profile_quantile|diurnal_median|hod_median|"
-            r"phase_median|trimmed_mean)(?![A-Za-z0-9_])"
-            r"|中位数廓线|分位数廓线"
-            r"|(?<![A-Za-z0-9_])(?:prof(?:ile)?|diurnal|hod|hour|phase|season|slot)(?![A-Za-z0-9_])[^\n]{0,48}"
-            r"(?<![A-Za-z0-9_])(?:nanmedian|nanpercentile)(?![A-Za-z0-9_])"
-            r"|(?<![A-Za-z0-9_])(?:nanmedian|nanpercentile)(?![A-Za-z0-9_])[^\n]{0,48}"
-            r"(?<![A-Za-z0-9_])(?:prof(?:ile)?|diurnal|hod|hour|phase|season|slot)(?![A-Za-z0-9_])",
-            re.I,
-        ),
-    ),
-    (
-        "exog_corr_rerank",
-        "外生变量相关性重排/截断",
-        "input_exog",
-        re.compile(
-            r"(?<![A-Za-z0-9])(corrcoef|spearman|top_k_exog|exog_rank|select_exog)"
-            r"|相关性排序|一阶差分.{0,8}相关.{0,6}排序|相关度排序",
-            re.I,
-        ),
-    ),
-    (
-        "exog_feature_engineering",
-        "外生驱动优先级/同相位代理与列预算扩展",
-        "input_exog",
-        re.compile(
-            r"(?<![A-Za-z0-9])(exog_priority|max_exog|_pick_exog|prev_cycle_exog|same_phase_exog|"
-            r"driver_diff|cumulative_)"
-            r"|物理驱动优先级|同相位外生代理|外生列.{0,10}(?:优先级|扩展|预算|分层)|前一周期.{0,8}外生",
-            re.I,
-        ),
-    ),
-    (
-        "cross_target_coupling",
-        "跨目标因果耦合特征",
-        "cross_target",
-        re.compile(
-            r"(?<![A-Za-z0-9])(cross_target|other_target|multi_target|coupled_target|vpd|dewpoint|"
-            r"vapor_pressure)"
-            r"|跨目标|其它目标|其他目标.{0,10}(?:水平|动量|耦合)|多目标联合",
-            re.I,
-        ),
-    ),
-    (
-        "short_horizon_dynamics",
-        "短时距动量/短差分与残差上限放宽",
-        "residual_dynamics",
-        re.compile(
-            r"(?<![A-Za-z0-9])(momentum|second_diff|short_diff|resid_cap|cap_sigma|max_sigma)"
-            r"|二阶动量|短差分|残差(?:修正)?上限.{0,10}(?:放宽|8σ|σ)|最短时距.{0,10}(?:动量|差分|上限)",
-            re.I,
-        ),
-    ),
-    (
-        "linear_residual_model",
-        "正则化线性残差基线模型（Ridge/ElasticNet/Huber）",
-        "residual_dynamics",
-        re.compile(
-            r"(?<![A-Za-z0-9])(Ridge|RidgeCV|ElasticNet|HuberRegressor|BayesianRidge)"
-            r"|残差岭回归|岭回归残差|逐格岭回归|强正则残差|岭正则",
-            re.I,
-        ),
-    ),
-    (
-        "nonlinear_model_family",
-        "异构非线性模型族与容量扩展",
-        "nonlinear_model",
-        re.compile(
-            r"(?<![A-Za-z0-9])(HistGradientBoostingRegressor|GradientBoostingRegressor|ExtraTreesRegressor|"
-            r"RandomForestRegressor|MLPRegressor|SVR|KernelRidge|KNeighborsRegressor|PLSRegression|"
-            r"SplineTransformer|QuantileRegressor|LGBMRegressor|XGBRegressor|CatBoostRegressor)"
-            r"|梯度提升树|极随机树|极端随机树|随机森林|神经网络|核回归|样条|异构模型族|更高容量.{0,8}树",
-            re.I,
-        ),
-    ),
-    (
-        "multi_scale_ensemble",
-        "多时间尺度/多成员残差集成与 OOF 凸堆叠",
-        "oof_stacking",
-        re.compile(
-            r"(?<![A-Za-z0-9])(nnls|oof_blend|convex_blend|stacking|tau_fast|tau_slow|members|ensemble_weights)"
-            r"|三成员|四成员|双岭回归|多时间尺度|近因时间常数|因果\s*OOF|凸堆叠|凸融合|残差集成",
-            re.I,
-        ),
-    ),
-    (
-        "regime_state_gating",
-        "相位/工况/因果留出验证门控",
-        "residual_dynamics",
-        re.compile(
-            r"(?<![A-Za-z0-9])(regime_gate|phase_gate|holdout_gate|adaptive_weight|per_cell_weight|"
-            r"tail_val_select|causal_gate)"
-            r"|因果门控|状态门控|相位门控|逐格因果|逐目标.{0,10}自动选|尾部验证.{0,8}选|逐格自适应权重",
-            re.I,
-        ),
-    ),
-    (
-        "residual_ar_correction",
-        "长时距因果 AR(1)/残差误差反馈校正",
-        "residual_dynamics",
-        re.compile(
-            r"(?<![A-Za-z0-9])(ar1_corr|ar_resid|error_feedback|lag_error|damped_ar|mean_reversion)"
-            r"|AR\(1\)|误差反馈|状态均值回归|残差自回归",
-            re.I,
-        ),
-    ),
-    (
-        "numeric_hygiene_guard",
-        "数值卫生、外推守卫、锚点一致性与 O(1) 提速",
-        "residual_dynamics",
-        re.compile(
-            r"(?<![A-Za-z0-9])(extrap_guard|z_clip|near_const|tail_rows|tail_window|last_only|"
-            r"anchor_consistent)"
-            r"|数值卫生|外推守卫|锚点一致性|训练.?推理锚|尾部切片|O\(1\)",
-            re.I,
-        ),
-    ),
-    (
-        "cell_zero_gate",
-        "单窗弱格逐格置零门控",
-        "residual_dynamics",
-        re.compile(
-            r"(?<![A-Za-z0-9])(zero_cell|disable_cell|cell_gate|mute_cell)|逐格置零|屏蔽弱格",
-            re.I,
-        ),
-    ),
-    (
-        "pretrained_model_tool",
-        "开源预训练预测模型工具（TSFM/TabFM）",
-        "nonlinear_model",
-        re.compile(
-            r"(?<![A-Za-z0-9_])(forecast_tsfm|chronos2_univar|chronos2_cov|chronos3_univar|"
-            r"chronos3_cov|timesfm25|tirex2|tabicl_v2|tabpfn_v2|tabpfn_25|tsfm_foundation|tabfm_foundation|"
-            r"probe_pretrained_model|pretrained_model_tool)(?![A-Za-z0-9_])"
-            r"|预训练预测模型|开源时序基座|开源表格基座|时序基座工具|表格基座工具",
-            re.I,
-        ),
-    ),
-    (
-        "causal_model_training",
-        "按任务因果现训模型工具（GBDT/深度表格/深度时序/SciML）",
-        "nonlinear_model",
-        re.compile(
-            r"(?<![A-Za-z0-9_])(fit_tabular|predict_tabular|fit_sequence|predict_sequence|"
-            r"fit_custom_model|predict_custom_model|custom_model|"
-            r"patchtst_revin|dlinear_revin|itransformer_revin|timexer_revin|mirnn_masked|"
-            r"nsm_ude_pulse|chronos_lora|tabm|realmlp|causal_model_training)(?![A-Za-z0-9_])"
-            r"|因果现训|按任务现训|序列训练器|表格训练器|自定义因果模型",
-            re.I,
-        ),
-    ),
-    (
-        "standalone_model_artifact",
-        "独立训练模型制品工具（predict_artifact/load_artifact_tensors）",
-        "nonlinear_model",
-        re.compile(
-            r"(?<![A-Za-z0-9_])(predict_artifact|load_artifact_tensors|train_standalone_model|"
-            r"standalone_artifact|standalone_model_artifact)(?![A-Za-z0-9_])"
-            r"|独立训练模型|模型制品工具|独立模型制品",
-            re.I,
-        ),
-    ),
-    (
-        "harness_workflow_prose",
-        "内循环说明、技能、经验或钩子流程调整",
-        "harness_workflow",
-        re.compile(
-            r"(?:instructions\.md|memory/lessons\.md|skills/|hooks/audit_submission|hooks/rescue)"
-            r"|流程候选|审计钩子|救援提示",
-            re.I,
-        ),
-    ),
-)
+# Retired legacy keyword-regex taxonomy (kept empty for backward-compatible imports).
+# Objective experiment attribution uses structured changed files, live model families,
+# per-domain/horizon/probe deltas, err_corr, and local-to-hidden consistency instead.
+MECHANISM_TAXONOMY: tuple[tuple[str, str, str, re.Pattern[str]], ...] = ()
 
-MECHANISM_LABELS: dict[str, str] = {mid: label for mid, label, _dim, _pat in MECHANISM_TAXONOMY}
-MECHANISM_TO_DIM: dict[str, str] = {mid: dim for mid, _label, dim, _pat in MECHANISM_TAXONOMY}
+# Human-readable labels and parent exploration dimensions for objective tags + legacy ledger replay.
+MECHANISM_LABELS: dict[str, str] = {
+    # Objective structural & tool tags
+    **_FAMILY_LABELS,
+    "pretrained_model_tool": "开源预训练预测模型工具（TSFM/TabFM）",
+    "causal_model_training": "按任务因果现训模型工具",
+    "standalone_model_artifact": "独立训练模型制品工具（predict_artifact/load_artifact_tensors）",
+    "template_code_edit": "模板预测代码结构改动",
+    "harness_workflow_prose": "内循环说明、技能、经验或钩子流程调整",
+    # Backward-compatible labels for historical ledger replay
+    "online_ema_bias": "在线偏差漂移修正",
+    "tail_bias_calibration": "因果尾部均值偏差校准",
+    "horizon_scalar_reweight": "分时距融合/收缩权重调整",
+    "profile_anchor_structure": "同相位季节锚点结构调整",
+    "profile_median_swap": "周期锚点稳健分位数替换",
+    "exog_corr_rerank": "外生变量相关性排序/筛选",
+    "exog_feature_engineering": "外生特征构造与列选择",
+    "cross_target_coupling": "跨目标因果耦合特征",
+    "short_horizon_dynamics": "短时距动量与差分特征",
+    "linear_residual_model": "正则化线性残差基线模型",
+    "nonlinear_model_family": "异构非线性模型族",
+    "multi_scale_ensemble": "多尺度/多成员集成与因果 OOF 凸融合",
+    "regime_state_gating": "相位/工况状态门控",
+    "residual_ar_correction": "残差自回归误差反馈校正",
+    "numeric_hygiene_guard": "数值卫生与推理提速",
+    "cell_zero_gate": "单格弱信号屏蔽门控",
+}
+
+MECHANISM_TO_DIM: dict[str, str] = {
+    # Objective model family & tool dimensions
+    "linear_ridge": "residual_dynamics",
+    "gbdt": "nonlinear_model",
+    "random_forest": "nonlinear_model",
+    "mlp_neural": "nonlinear_model",
+    "kernel_svm": "nonlinear_model",
+    "knn_local": "nonlinear_model",
+    "pls_factor": "cross_target",
+    "state_space": "residual_dynamics",
+    "spline_gam": "nonlinear_model",
+    "quantile_robust": "residual_dynamics",
+    "tsfm_foundation": "nonlinear_model",
+    "tabfm_foundation": "nonlinear_model",
+    "deep_ts": "nonlinear_model",
+    "deep_tabular": "nonlinear_model",
+    "sciml_neural": "nonlinear_model",
+    "standalone_artifact": "nonlinear_model",
+    "custom_model": "nonlinear_model",
+    "pretrained_model_tool": "nonlinear_model",
+    "causal_model_training": "nonlinear_model",
+    "standalone_model_artifact": "nonlinear_model",
+    "template_code_edit": "residual_dynamics",
+    "harness_workflow_prose": "harness_workflow",
+    # Backward-compatible dimensions for historical ledger replay
+    "online_ema_bias": "residual_dynamics",
+    "tail_bias_calibration": "residual_dynamics",
+    "horizon_scalar_reweight": "anchor_baseline",
+    "profile_anchor_structure": "anchor_baseline",
+    "profile_median_swap": "anchor_baseline",
+    "exog_corr_rerank": "input_exog",
+    "exog_feature_engineering": "input_exog",
+    "cross_target_coupling": "cross_target",
+    "short_horizon_dynamics": "residual_dynamics",
+    "linear_residual_model": "residual_dynamics",
+    "nonlinear_model_family": "nonlinear_model",
+    "multi_scale_ensemble": "oof_stacking",
+    "regime_state_gating": "residual_dynamics",
+    "residual_ar_correction": "residual_dynamics",
+    "numeric_hygiene_guard": "residual_dynamics",
+    "cell_zero_gate": "residual_dynamics",
+}
 
 PROPOSAL_FRONTMATTER_TEMPLATE = """---
 base: {base}
@@ -776,14 +634,44 @@ _MODE_B_MECH_TAGS = frozenset({
     "standalone_model_artifact",
 })
 _DOCSTRING_OPEN_RE = re.compile(r'^[rRuUfFbB]{0,2}("""|\'\'\')')
-_DEAD_TSFM_CFG_RE = re.compile(
-    r"""(?:["']tsfm_model["']\s*:\s*|TSFM_MODEL\s*=\s*|USE_TSFM\s*=\s*|["']use_tsfm["']\s*:\s*)(?:None|False|""|'')\b"""
-)
-_PRETRAINED_ID_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(chronos2_univar|chronos2_cov|chronos3_univar|chronos3_cov|"
-    r"timesfm25|tirex2|tabicl_v2|tabpfn_v2|tabpfn_25)(?![A-Za-z0-9_])",
-    re.I,
-)
+_IDENT_TOKEN_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+
+
+def _extract_code_model_families(
+    parsed_py_sources: Sequence[tuple[str, ast.Module]],
+    code_blob: str,
+    *,
+    template_dir: Path | None = None,
+    runtime_reports: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Objectively extract live model families from template AST / changed code (zero prose keyword regexes)."""
+
+    found: set[str] = set()
+    if template_dir is not None and template_dir.is_dir():
+        found |= set(extract_model_families(template_dir, require_used=True))
+    elif parsed_py_sources:
+        tokens: set[str] = set()
+        for src_txt, tree in parsed_py_sources:
+            _ = src_txt
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name):
+                    tokens.add(node.id)
+                elif isinstance(node, ast.Attribute):
+                    tokens.add(node.attr)
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        tokens.add(alias.name)
+        for fam, fam_tokens in _FAMILY_TOKENS:
+            if tokens & fam_tokens:
+                found.add(fam)
+    elif code_blob:
+        tokens = set(_IDENT_TOKEN_RE.findall(code_blob))
+        for fam, fam_tokens in _FAMILY_TOKENS:
+            if tokens & fam_tokens:
+                found.add(fam)
+    if runtime_reports:
+        found = set(filter_families_by_runtime_telemetry(found, runtime_reports))
+    return sorted(found)
 
 
 def _strip_python_comments_and_docstrings(lines: Sequence[str]) -> list[str]:
@@ -1099,6 +987,13 @@ def extract_change_profile(
         spec = parse_hypothesis(proposal)
 
     diff_scopes, symbols = extract_diff_symbols(changes)
+    changed_files = sorted({
+        str(ch.get("path") or "").strip()
+        for ch in (changes or ())
+        if isinstance(ch, Mapping)
+        and str(ch.get("path") or "").strip()
+        and str(ch.get("path") or "").strip() != "harness.toml"
+    })
     scopes = list(diff_scopes)
     if spec.edit_scope:
         for sc in spec.edit_scope:
@@ -1189,42 +1084,37 @@ def extract_change_profile(
 
     clean_summary = _strip_unchanged_clauses(summary)
     code_blob = "\n".join(code_parts[:400])
-    blob = "\n".join(part for part in (clean_summary, code_blob) if part)
     zero_runtime_mt = _has_zero_model_tool_telemetry(runtime_reports)
 
     inferred: list[str] = []
+    model_families: list[str] = []
     if not is_prose_only:
-        mt_tags = set(_extract_model_tools_tags(changes, blob=blob, model_artifacts=model_artifacts))
-        summary_matches: set[str] = set()
-        for mid, _label, _dim, pattern in MECHANISM_TAXONOMY:
-            if mid == "harness_workflow_prose":
-                continue
-            if clean_summary and pattern.search(clean_summary):
-                summary_matches.add(mid)
-            if blob and pattern.search(blob):
-                inferred.append(mid)
-        for mt_tag in sorted(mt_tags):
+        mt_tags = set(_extract_model_tools_tags(changes, blob=code_blob, model_artifacts=model_artifacts))
+        model_families = _extract_code_model_families(
+            parsed_py_sources,
+            code_blob,
+            template_dir=template_dir,
+            runtime_reports=runtime_reports,
+        )
+        mode_b_candidates = mt_tags | ast_mode_b_tags
+        if zero_runtime_mt:
+            mode_b_candidates = set()
+        for fam in model_families:
+            if fam not in inferred:
+                inferred.append(fam)
+        for mt_tag in sorted(mode_b_candidates):
             if mt_tag not in inferred:
                 inferred.append(mt_tag)
+        if not inferred and not spec.mechanism_tags and has_template_edit:
+            inferred.append("template_code_edit")
 
-        # Gate Mode B tool mechanisms so dead config branches or zero-telemetry runs do not misattribute them
-        if zero_runtime_mt:
-            inferred = [m for m in inferred if m not in _MODE_B_MECH_TAGS]
-        elif parsed_py_sources and not has_unparsed_py_hunk:
-            allowed_mode_b = mt_tags | ast_mode_b_tags | (summary_matches & _MODE_B_MECH_TAGS)
-            inferred = [m for m in inferred if (m not in _MODE_B_MECH_TAGS or m in allowed_mode_b)]
-        elif (
-            "pretrained_model_tool" in inferred
-            and "pretrained_model_tool" not in mt_tags
-            and "pretrained_model_tool" not in summary_matches
-            and _DEAD_TSFM_CFG_RE.search(code_blob)
-            and not _PRETRAINED_ID_RE.search(code_blob)
-        ):
-            inferred = [m for m in inferred if m != "pretrained_model_tool"]
-
-    if is_prose_only or (not inferred and blob and MECHANISM_TAXONOMY[-1][3].search(blob)):
+    if (
+        (is_prose_only or (not inferred and has_prose_edit and not has_template_edit))
+        and "harness_workflow_prose" not in inferred
+    ):
         inferred.append("harness_workflow_prose")
 
+    _ = (clean_summary, has_unparsed_py_hunk)
     tags = list(dict.fromkeys([*spec.mechanism_tags, *inferred]))
     dims: list[str] = []
     for tag in tags:
@@ -1233,15 +1123,13 @@ def extract_change_profile(
             low = tag.lower()
             if any(k in low for k in ("exog", "feature", "col", "driver", "weather", "input")):
                 dim = "input_exog"
-            elif any(k in low for k in ("cross", "target", "vpd", "coupl", "multi_output")):
+            elif any(k in low for k in ("cross", "target", "coupl", "multi_output")):
                 dim = "cross_target"
             elif any(k in low for k in ("anchor", "profile", "season", "base", "diurnal")):
                 dim = "anchor_baseline"
             elif any(k in low for k in (
                 "tree", "gbdt", "mlp", "neural", "svr", "knn", "spline", "forest", "model",
-                "tsfm", "tabfm", "pretrained", "artifact", "chronos", "timesfm", "tirex",
-                "tabicl", "tabpfn", "patchtst", "dlinear", "itransformer", "timexer",
-                "mirnn", "nsm_ude", "trainer",
+                "tsfm", "tabfm", "pretrained", "artifact", "trainer",
             )):
                 dim = "nonlinear_model"
             elif any(k in low for k in ("blend", "stack", "oof", "ensemble", "combine", "mix")):
@@ -1255,7 +1143,7 @@ def extract_change_profile(
     if not dims and has_prose_edit:
         dims.append("harness_workflow")
 
-    template_tags = [t for t in tags if t != "harness_workflow_prose"]
+    template_tags = [t for t in tags if t not in ("harness_workflow_prose", "template_code_edit")]
     executed_screens = {str(v).strip() for v in (screened_variants or ()) if str(v).strip()}
     verified_ablations = [
         v
@@ -1265,6 +1153,8 @@ def extract_change_profile(
     confounded = len(template_tags) >= 2 and len(verified_ablations) < 2
     return {
         "mechanism_tags": tags,
+        "changed_files": changed_files,
+        "model_families": model_families,
         "edit_scopes": scopes,
         "changed_symbols": symbols,
         "dimensions": dims,
@@ -1958,6 +1848,41 @@ def build_attribution_records(
                 local_uq_delta=local_uq,
             )
             interval = decision.get("interval") or [None, None]
+            cand_probe_rate = finite_float(decision.get("probe_pass_rate"))
+            inc_probe_rate = finite_float(decision.get("incumbent_probe_pass_rate"))
+            if cand_probe_rate is None and isinstance(cand.get("smoke"), Mapping):
+                sm_probes = cand["smoke"].get("probes")
+                if isinstance(sm_probes, Mapping):
+                    cand_probe_rate = finite_float(sm_probes.get("pass_rate"))
+            probe_delta = (
+                round(cand_probe_rate - inc_probe_rate, 4)
+                if cand_probe_rate is not None and inc_probe_rate is not None
+                else None
+            )
+            probe_status: str | None = None
+            if decision.get("probe_gate_passed") is not None:
+                probe_status = "passed" if bool(decision.get("probe_gate_passed")) else "failed"
+            elif isinstance(cand.get("smoke"), Mapping) and isinstance(cand["smoke"].get("probe_gate"), Mapping):
+                pg_ok = cand["smoke"]["probe_gate"].get("passed")
+                if pg_ok is not None:
+                    probe_status = "passed" if bool(pg_ok) else "failed"
+            local_ref = local_wf if local_wf is not None else local_uq
+            if local_ref is None:
+                local_hidden_consistency = "no_local_signal"
+            elif local_ref >= 0.002 and hidden_delta <= -0.001:
+                local_hidden_consistency = "local_to_hidden_reversal"
+            elif local_ref > 0.0 and hidden_delta > 0.0:
+                local_hidden_consistency = "consistent_positive"
+            elif local_ref <= 0.0 and hidden_delta <= 0.0:
+                local_hidden_consistency = "consistent_negative"
+            elif local_ref <= 0.0 and hidden_delta > 0.0:
+                local_hidden_consistency = "hidden_only_positive"
+            else:
+                local_hidden_consistency = "local_only_positive"
+            cand_families = sorted(
+                set(profile.get("model_families") or ())
+                | {str(f) for f in (cand.get("families") or ()) if str(f)}
+            )
             records.append({
                 "generation": gen,
                 "name": name,
@@ -1974,6 +1899,8 @@ def build_attribution_records(
                 "adopted": adopted,
                 "summary": summary,
                 "evidence_refs": list(spec.evidence_refs),
+                "changed_files": list(profile.get("changed_files") or ()),
+                "model_families": cand_families,
                 "mechanism_tags": profile["mechanism_tags"],
                 "edit_scopes": profile["edit_scopes"],
                 "changed_symbols": profile["changed_symbols"],
@@ -1987,8 +1914,12 @@ def build_attribution_records(
                 "local_uq_delta": local_uq,
                 "local_pre_delta": local_pre,
                 "local_wf_gain": local_wf,
+                "local_hidden_consistency": local_hidden_consistency,
                 **({"local_baseline_mismatch": True} if local_baseline_mismatch else {}),
                 "err_corr": err_corr,
+                **({"probe_pass_rate": round(cand_probe_rate, 4)} if cand_probe_rate is not None else {}),
+                **({"probe_delta": probe_delta} if probe_delta is not None else {}),
+                **({"probe_status": probe_status} if probe_status is not None else {}),
                 "hidden_delta": round(hidden_delta, 6),
                 "interval": list(interval) if isinstance(interval, (list, tuple)) else [None, None],
                 "reason": reason,
@@ -2039,8 +1970,8 @@ def render_attribution_ledger(records: Sequence[Mapping[str, Any]]) -> str:
     lines += [f"- **累计对账汇总（{len(records)} 个候选）**：{'；'.join(summary_bits)}。", ""]
 
     lines += [
-        "| 候选 | 起点 | 机制标签 / 符号 | 本地 uq (wf) | 隐藏 Δ (胜率) "
-        "| 分时距 Δ | err_corr | 确认状态 | 备注 / 惊奇核销 |",
+        "| 候选 | 起点 | 文件 / 模型族 / 标签 | 本地 uq (wf) | 隐藏 Δ (胜率) "
+        "| 分时距 Δ | 探针 / err_corr | 确认状态 | 备注 / 一致性核销 |",
         "|---|---|---|---:|---:|---|---:|---|---|",
     ]
     shown_records = [
@@ -2054,9 +1985,16 @@ def render_attribution_ledger(records: Sequence[Mapping[str, Any]]) -> str:
     for rec in shown_records:
         lbl = f"`{rec['label']}`"
         base = f"`{rec.get('base_label') or 'incumbent'}`"
-        mechs = ", ".join(rec.get("mechanism_tags") or ()) or "未分类"
+        fams = list(rec.get("model_families") or ())
+        cfiles = [Path(p).name for p in (rec.get("changed_files") or ())[:2]]
+        mechs = ", ".join(rec.get("mechanism_tags") or fams) or "未分类"
         syms = rec.get("changed_symbols") or ()
-        mech_cell = f"{mechs}" + (f" (`{','.join(syms[:3])}`)" if syms else "")
+        meta_bits: list[str] = []
+        if cfiles:
+            meta_bits.append(f"`{','.join(cfiles)}`")
+        if syms:
+            meta_bits.append(f"`{','.join(syms[:2])}`")
+        mech_cell = f"{mechs}" + (f" ({' '.join(meta_bits)})" if meta_bits else "")
         if rec.get("confounded"):
             mech_cell += " `[CONFOUNDED_BUNDLE]`"
         loc_s = _signed(rec.get("local_uq_delta"), 4)
@@ -2068,9 +2006,20 @@ def render_attribution_ledger(records: Sequence[Mapping[str, Any]]) -> str:
             f"h{h}:{_signed(v, 3)}" for h, v in sorted(h_map.items(), key=lambda kv: _horizon_sort_key(kv[0]))
         ) or "–"
         ec = finite_float(rec.get("err_corr"))
-        ec_s = f"{ec:.3f}" if ec is not None else "–"
+        pr = finite_float(rec.get("probe_pass_rate"))
+        pd = finite_float(rec.get("probe_delta"))
+        diag_bits: list[str] = []
+        if pr is not None:
+            p_txt = f"p={pr:.0%}" + (f"({pd:+.0%})" if pd is not None else "")
+            diag_bits.append(p_txt)
+        if ec is not None:
+            diag_bits.append(f"r={ec:.3f}")
+        ec_s = " / ".join(diag_bits) or "–"
         verdict = str(rec.get("verdict") or "")
         notes_bits: list[str] = list(rec.get("verdict_flags") or ())
+        consistency = str(rec.get("local_hidden_consistency") or "")
+        if consistency and consistency != "no_local_signal":
+            notes_bits.append(f"一致性:{consistency}")
         ev_refs = rec.get("evidence_refs") or (rec.get("hypothesis") or {}).get("evidence_refs") or ()
         if ev_refs:
             notes_bits.append(f"依据:{','.join(str(x) for x in ev_refs[:2])}")
@@ -2646,7 +2595,7 @@ def render_trial_journal(
         "# 本地试错账本与单因子消融记录（`screen_templates` 跨代持久化）",
         "",
         "汇总历代 `screen_templates` 中试过但未全部进入隐藏期的本地变体原型，避免跨代重复造轮子，"
-        "并显式保留低相关性（`err_corr < 0.96`）且因果凸融合为正（`blend_wf_gain > 0`）的正交原型。",
+        "并显式保留低相关性（`err_corr < 0.96`）且严格样本外因果凸融合为正（`blend_uq_gain > 0`）的正交原型。",
         "",
     ]
     if not screens:
@@ -2709,16 +2658,22 @@ def render_trial_journal(
                     return tag_txt
         return "未晋级"
 
+    def _oos_blend_gain(var: Mapping[str, Any]) -> float | None:
+        val = finite_float(var.get("blend_uq_gain"))
+        if val is not None:
+            return val
+        return finite_float(var.get("blend_wf_gain"))
+
     # 1. Promising orthogonal / positive prototypes
     promising: list[dict[str, Any]] = []
     falsified: list[dict[str, Any]] = []
     for var in all_vars:
         status = str(var.get("status") or "")
         wf = finite_float(var.get("walk_forward_gain"))
-        bwf = finite_float(var.get("blend_wf_gain"))
+        buq = _oos_blend_gain(var)
         gain = finite_float(var.get("gain"))
         ec = finite_float(var.get("err_corr"))
-        is_ortho_lead = (ec is not None and ec < 0.96 and bwf is not None and bwf > 0.0005)
+        is_ortho_lead = (ec is not None and ec < 0.96 and buq is not None and buq > 0.0005)
         is_wf_lead = (wf is not None and wf > 0.0015) or (wf is None and gain is not None and gain > 0.003)
         if status == "ok" and (is_ortho_lead or is_wf_lead):
             promising.append(var)
@@ -2727,7 +2682,7 @@ def render_trial_journal(
 
     promising.sort(
         key=lambda v: -(max(
-            float(v["blend_wf_gain"]) if finite_float(v.get("blend_wf_gain")) is not None else -1e9,
+            float(buq_v) if (buq_v := _oos_blend_gain(v)) is not None else -1e9,
             float(v["walk_forward_gain"]) if finite_float(v.get("walk_forward_gain")) is not None else -1e9,
             float(v["gain"]) if finite_float(v.get("gain")) is not None else -1e9,
         ))
@@ -2736,7 +2691,7 @@ def render_trial_journal(
         lines += [
             "## 1. 高价值本地原型（正双折增益或正交凸融合潜力）",
             "",
-            "| 代 | 变体 | 范围 | 机制 / 符号 | uq Δ | pre Δ | wf Δ | err_corr | blend wf Δ | 分组分裂 | 晋级 |",
+            "| 代 | 变体 | 范围 | 机制 / 符号 | uq Δ | pre Δ | wf Δ | err_corr | blend uq Δ | 分组分裂 | 晋级 |",
             "|---:|---|---|---|---:|---:|---:|---:|---:|---|---|",
         ]
         for var in promising[:MAX_JOURNAL_ROWS // 2]:
@@ -2747,7 +2702,7 @@ def render_trial_journal(
             bw = finite_float(var.get("blend_w"))
             if bw is None:
                 bw = finite_float(var.get("blend_weight"))
-            bwf_cell = _signed(var.get("blend_wf_gain"), 4)
+            bwf_cell = _signed(_oos_blend_gain(var), 4)
             if bw is not None and bwf_cell != "–":
                 bwf_cell += f" (w={bw:.2g})"
             split_s = "⚠ 分裂" if var.get("group_split") else "一致"

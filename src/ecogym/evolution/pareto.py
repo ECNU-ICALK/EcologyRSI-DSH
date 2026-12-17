@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from ..episodes.judge import score_usable
 from ..episodes.models import ALL_MODEL_TOOLS, extract_model_tools_families
 from ..kernel.canonical import finite_float
@@ -27,8 +29,98 @@ from .fold import SCORED_STATUSES, round_episodes
 
 HETERO_DROP_FLOOR = -0.03
 SPECIALIST_DROP_FLOOR = -0.025
+HETERO_DROP_RATIO = 0.12
+SPECIALIST_DROP_RATIO = 0.10
+BEHAVIOR_DIST_MIN = 0.015
 CLADE_STAGNANT_CHILDREN = 2
 CLADE_STAGNANT_MIN_GAIN = 0.001
+
+
+def behavior_distance(
+    err_corr: float | None = None,
+    pred_rms_dist: float | None = None,
+) -> float | None:
+    """Dimensionless behavioral distance combining error decorrelation ``(1 - err_corr)`` and normalized
+    prediction RMS distance (strictly invariant to target affine scaling and internal variable renaming)."""
+
+    ec = finite_float(err_corr)
+    rms = finite_float(pred_rms_dist)
+    d_corr = max(0.0, min(2.0, 1.0 - ec)) if ec is not None else None
+    d_rms = max(0.0, min(2.0, rms)) if rms is not None else None
+    if d_corr is not None and d_rms is not None:
+        return round(0.5 * d_corr + 0.5 * d_rms, 6)
+    if d_corr is not None:
+        return round(d_corr, 6)
+    if d_rms is not None:
+        return round(d_rms, 6)
+    return None
+
+
+def prediction_rms_distance(
+    cand_evals: Mapping[str, Any] | None,
+    inc_evals: Mapping[str, Any] | None,
+) -> float | None:
+    """Affine-invariant normalized prediction RMS distance between candidate and incumbent evaluations:
+    mean across shared tasks/cells of ``RMS(pred_cand - pred_inc) / max(RMS(obs - pred_inc), std(obs), eps)``."""
+
+    if not cand_evals or not inc_evals:
+        return None
+    ratios: list[float] = []
+    for tid in sorted(set(cand_evals) & set(inc_evals)):
+        c_ev = cand_evals[tid]
+        i_ev = inc_evals[tid]
+        c_pred = getattr(c_ev, "predicted", None)
+        i_pred = getattr(i_ev, "predicted", None)
+        i_stage = getattr(i_ev, "stage", None)
+        obs = getattr(i_stage, "observed", None) if i_stage is not None else None
+        if c_pred is None or i_pred is None or obs is None:
+            continue
+        cp = np.asarray(c_pred, dtype=np.float64)
+        ip = np.asarray(i_pred, dtype=np.float64)
+        ob = np.asarray(obs, dtype=np.float64)
+        if cp.ndim != 2 or cp.shape != ip.shape or cp.shape != ob.shape:
+            continue
+        for ci in range(cp.shape[0]):
+            mask = np.isfinite(cp[ci]) & np.isfinite(ip[ci]) & np.isfinite(ob[ci])
+            if int(mask.sum()) < 4:
+                continue
+            diff_rms = float(np.sqrt(np.mean((cp[ci, mask] - ip[ci, mask]) ** 2)))
+            err_rms = float(np.sqrt(np.mean((ob[ci, mask] - ip[ci, mask]) ** 2)))
+            obs_sd = float(np.std(ob[ci, mask]))
+            denom = max(err_rms, obs_sd)
+            if denom <= 1e-12:
+                continue
+            ratios.append(diff_rms / denom)
+    if not ratios:
+        return None
+    return round(float(sum(ratios) / len(ratios)), 6)
+
+
+def relative_drop_floor(
+    incumbent_score: float | None,
+    points: Sequence[ArchivePoint] = (),
+    *,
+    ratio: float = HETERO_DROP_RATIO,
+    default_floor: float = HETERO_DROP_FLOOR,
+    max_abs_floor: float = 0.05,
+    min_abs_floor: float = 0.002,
+) -> float:
+    """Scale-adaptive score-drop tolerance proportional to incumbent skill & remaining headroom."""
+
+    inc = finite_float(incumbent_score)
+    scale: float | None = None
+    if inc is not None and inc > 0.0:
+        headroom = max(0.05, 1.0 - inc) if inc < 1.0 else inc
+        scale = min(inc, headroom)
+    else:
+        abs_vals = [v for pt in points if (v := finite_float(pt.abs_score)) is not None]
+        if len(abs_vals) >= 2:
+            spread = max(abs_vals) - min(abs_vals)
+            if spread > 1e-6:
+                scale = spread
+    if scale is None or scale <= 1e-6:
+        return float(default_floor)
+    return round(-min(max_abs_floor, max(min_abs_floor, float(ratio) * scale)), 6)
 
 _FAMILY_LABELS: dict[str, str] = {
     "linear_ridge": "线性/正则回归 (Ridge/ElasticNet/Huber/OLS)",
@@ -1037,6 +1129,7 @@ class ArchivePoint:
     effective_delta: float | None = None
     families: frozenset[str] = field(default_factory=frozenset)
     err_corr: float | None = None
+    pred_rms_dist: float | None = None
     generation: int = 0
 
 
@@ -1397,6 +1490,7 @@ def extract_points(
     abs_by_digest: Mapping[str, Mapping[str, Any]] | None = None,
     families_by_digest: Mapping[str, frozenset[str]] | None = None,
     err_corr_by_digest: Mapping[str, float] | None = None,
+    pred_rms_dist_by_digest: Mapping[str, float] | None = None,
     task_groups: Mapping[str, str] | None = None,
 ) -> list[ArchivePoint]:
     """Build multi-objective points for archived versions that have a complete suite decision.
@@ -1528,6 +1622,7 @@ def extract_points(
 
         fams = (families_by_digest or {}).get(digest_id, frozenset())
         ec = (err_corr_by_digest or {}).get(digest_id)
+        rms_d = (pred_rms_dist_by_digest or {}).get(digest_id)
         points.append(
             ArchivePoint(
                 label=label,
@@ -1546,6 +1641,7 @@ def extract_points(
                 effective_delta=eff_delta,
                 families=frozenset(fams),
                 err_corr=float(ec) if ec is not None and math.isfinite(ec) else None,
+                pred_rms_dist=float(rms_d) if rms_d is not None and math.isfinite(rms_d) else None,
                 generation=_generation_from_label(label, candidate),
             )
         )
@@ -1776,44 +1872,66 @@ def build_island_table(
     incumbent_abs: Mapping[str, Any] | None = None,
     children_counts: Mapping[str, int] | None = None,
     clade_stats: Mapping[str, Mapping[str, Any]] | None = None,
-    hetero_drop_floor: float = HETERO_DROP_FLOOR,
-    specialist_drop_floor: float = SPECIALIST_DROP_FLOOR,
+    hetero_drop_floor: float | None = None,
+    specialist_drop_floor: float | None = None,
 ) -> dict[str, Any]:
     """Build a stateless run-internal 3-niche island table from comparable archived points.
 
     - ``island_0`` (Exploit / Stepping-Stone): CMP-weighted stepping stones decaying stagnant clades.
-    - ``island_1`` (Heterogeneous Paradigm): lowest-``err_corr`` / distinct-model-family niche with
-      widened absolute-score drop tolerance down to ``hetero_drop_floor`` (default ``-0.03``).
+    - ``island_1`` (Heterogeneous Paradigm): behaviorally distant niche (ranked by ``behavior_distance``
+      combining ``1 - err_corr`` and normalized prediction RMS distance) with scale-adaptive drop tolerance.
     - ``island_2`` (Specialist): strongest specialist on the incumbent's weakest horizon or weakest group.
     """
 
     counts = children_counts or {}
     inc_fams = frozenset(incumbent_families)
     pool = [pt for pt in points if pt.digest != incumbent_digest]
+    inc_score = finite_float((incumbent_abs or {}).get("score"))
+    eff_hetero_floor = (
+        float(hetero_drop_floor)
+        if hetero_drop_floor is not None
+        else relative_drop_floor(
+            inc_score, pool, ratio=HETERO_DROP_RATIO, default_floor=HETERO_DROP_FLOOR, max_abs_floor=0.05
+        )
+    )
+    eff_specialist_floor = (
+        float(specialist_drop_floor)
+        if specialist_drop_floor is not None
+        else relative_drop_floor(
+            inc_score, pool, ratio=SPECIALIST_DROP_RATIO, default_floor=SPECIALIST_DROP_FLOOR, max_abs_floor=0.04
+        )
+    )
 
     # Island 0: CMP-weighted stepping stones
-    i0_eligible = [pt for pt in pool if _effective_delta(pt) >= -0.005]
+    i0_floor = max(eff_specialist_floor, -0.005)
+    i0_eligible = [pt for pt in pool if _effective_delta(pt) >= i0_floor]
     i0_ranked = dgm_parent_weights(i0_eligible, counts, clade_stats=clade_stats)
     i0_leader = i0_ranked[0] if i0_ranked else None
 
-    # Island 1: Heterogeneous / lowest err_corr / distinct model family (drop floor down to -0.03)
+    # Island 1: Behaviorally diverse / heterogeneous paradigm niche (scale-adaptive drop floor)
     i1_candidates: list[tuple[tuple[int, float, int, float, str], dict[str, Any]]] = []
     for pt in pool:
         eff_d = _effective_delta(pt)
-        if eff_d < hetero_drop_floor:
+        if eff_d < eff_hetero_floor:
             continue
+        b_dist = behavior_distance(pt.err_corr, pt.pred_rms_dist)
         has_new_family = bool(pt.families - inc_fams) and (pt.err_corr is None or pt.err_corr < 0.992)
-        low_corr = pt.err_corr is not None and pt.err_corr < 0.985
-        if not (low_corr or has_new_family):
+        behaviorally_distinct = b_dist is not None and b_dist >= BEHAVIOR_DIST_MIN
+        if not (behaviorally_distinct or has_new_family):
             continue
         children = max(0, int(counts.get(pt.digest, 0)))
         stagnant_clade = bool(clade_stats and (clade_stats.get(pt.digest) or {}).get("stagnant"))
         exhausted = int(children >= 2 or stagnant_clade)
-        corr_score = pt.err_corr if pt.err_corr is not None else (0.90 if has_new_family else 1.0)
-        novelty_rank = corr_score - (0.04 if has_new_family else 0.0) + 0.02 * min(children, 5)
+        # Prioritize larger behavioral distance (lower novelty_rank is better)
+        eff_dist = b_dist if b_dist is not None else (0.10 if has_new_family else 0.0)
+        novelty_rank = -eff_dist - (0.02 if has_new_family else 0.0) + 0.02 * min(children, 5)
         reason_bits = []
         if pt.err_corr is not None:
             reason_bits.append(f"err_corr={pt.err_corr:.3f}")
+        if pt.pred_rms_dist is not None:
+            reason_bits.append(f"rms_dist={pt.pred_rms_dist:.3f}")
+        if b_dist is not None:
+            reason_bits.append(f"behav_dist={b_dist:.3f}")
         if has_new_family:
             reason_bits.append(f"异构族 {format_families(pt.families)}")
         entry = {
@@ -1822,6 +1940,8 @@ def build_island_table(
             "delta": round(eff_d, 4),
             "abs_score": round(pt.abs_score, 4) if pt.abs_score is not None else None,
             "err_corr": round(pt.err_corr, 4) if pt.err_corr is not None else None,
+            **({"pred_rms_dist": round(pt.pred_rms_dist, 4)} if pt.pred_rms_dist is not None else {}),
+            **({"behavior_dist": round(b_dist, 4)} if b_dist is not None else {}),
             "families": sorted(pt.families),
             "children": children,
             "stagnant_clade": stagnant_clade,
@@ -1855,7 +1975,7 @@ def build_island_table(
     i2_candidates: list[tuple[tuple[int, float, int, float, str], dict[str, Any]]] = []
     for pt in pool:
         eff_d = _effective_delta(pt)
-        if eff_d < specialist_drop_floor:
+        if eff_d < eff_specialist_floor:
             continue
         children = max(0, int(counts.get(pt.digest, 0)))
         stagnant_clade = bool(clade_stats and (clade_stats.get(pt.digest) or {}).get("stagnant"))
@@ -1904,9 +2024,15 @@ def build_island_table(
 
     return {
         "island_0": {"name": "主干踏脚石岛 (CMP 衰减)", "leader": i0_leader, "members": i0_ranked[:4]},
-        "island_1": {"name": "异构正交范式岛 (Δ≥-0.03)", "leader": i1_leader, "members": i1_members},
+        "island_1": {
+            "name": f"异构正交范式岛 (行为距离优先, Δ≥{eff_hetero_floor:+.4f})",
+            "drop_floor": eff_hetero_floor,
+            "leader": i1_leader,
+            "members": i1_members,
+        },
         "island_2": {
             "name": "最弱时距/分组专长岛",
+            "drop_floor": eff_specialist_floor,
             "weakest_horizon": weakest_h,
             "weakest_group": weakest_g,
             "leader": i2_leader,
@@ -1930,9 +2056,9 @@ def build_structural_directives(
 
     if has_attenuation:
         directives.append(
-            "**去衰减 / 直接残差拟合与因果 OOF 凸堆叠算子**：检测到在任模板存在多层衰减"
-            "（`PROFILE_SHRINK × DIRECT_W < 10%`），新特征与新模型信号被压制 90% 以上。"
-            "请解除双重收缩，让新异构基学习器直接拟合 `(y − baseline)` 残差，"
+            "**去衰减 / 直接残差拟合与因果 OOF 凸堆叠算子**：检测到在任模板存在多层残差过度衰减，"
+            "新特征与新模型信号被显著压制。"
+            "请解除多层收缩，让新异构基学习器直接拟合 `(y − baseline)` 残差，"
             "并在 `calibration_fit` 内部按时间前推折（OOF）用非负凸约束"
             "（如 `scipy.optimize.nnls` 或网格单纯形）估计成员融合权重。"
         )
@@ -2040,7 +2166,7 @@ def operator_schedule_section(
         "按数据形态**自主决策工具路线**（绝不强行炼丹）："
         "① **长连续时序任务**（百步以上连续序列）：优先用 `probe_pretrained_model` 探测 "
         "`chronos3_cov`（配 `max_covariates=8`）/ `chronos3_univar` / `timesfm25` 并结合在线因果残差校准；"
-        "② **短轨迹/多孔/多工况面板任务**（每单元仅 10–30 步或含 NaN 间隔）：TSFM 表现偏弱属预期物理规律，"
+        "② **短轨迹/分段面板任务**（每段步数较短或含分段间隔）：TSFM 表现偏弱属预期物理规律，"
         "**切勿因此放弃 Mode B**——应优先用 `probe_pretrained_model('tabpfn_v2')` 与 "
         "`probe_pretrained_model('tabicl_v2')`（保留原生 NaN + 批量推理）以及 `ecogym_models.fit_tabular`"
         "（`tabpfn_v2` / `tabicl_v2` / `catboost` / `realmlp` / `tabm`）；"
@@ -2108,7 +2234,7 @@ def operator_schedule_section(
                     "（并保留改进后的 `instructions.md`、`ecotk/backtest.py` 与规则层）。"
                     f"**饱和模型族禁令**：禁止仅复现或微调 {sat_txt}；请从零构建全新异构模型族或特征范式，"
                     '并通过 `screen_templates(scope="fast")` 检验其与在任模板的误差相关性'
-                    "（硬门禁要求 `err_corr < 0.992`）及因果凸融合增益 `blend_wf_gain`。"
+                    "（硬门禁要求 `err_corr < 0.992`）及严格样本外因果凸融合增益 `blend_uq_gain`。"
                 )
             elif seeded_b:
                 island_tag = ""
@@ -2371,11 +2497,15 @@ def render_pareto_section(
 
 
 __all__ = [
+    "BEHAVIOR_DIST_MIN",
     "CLADE_STAGNANT_CHILDREN",
     "CLADE_STAGNANT_MIN_GAIN",
     "HETERO_DROP_FLOOR",
+    "HETERO_DROP_RATIO",
     "SPECIALIST_DROP_FLOOR",
+    "SPECIALIST_DROP_RATIO",
     "ArchivePoint",
+    "behavior_distance",
     "build_island_table",
     "build_structural_directives",
     "clade_progress",
@@ -2391,6 +2521,8 @@ __all__ = [
     "niche_leaders",
     "operator_schedule_section",
     "pareto_front",
+    "prediction_rms_distance",
+    "relative_drop_floor",
     "render_pareto_section",
     "select_stepping_stone_parent",
     "unused_ml_families",

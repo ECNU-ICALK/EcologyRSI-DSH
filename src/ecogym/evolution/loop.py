@@ -212,14 +212,14 @@ TEMPLATE_ATTRIBUTION_SECONDS = 600.0
 TEMPLATE_ATTRIBUTION_SECONDS_MODELS = 1200.0
 _MODEL_BROKER_REF_LOCK = threading.Lock()
 _ACTIVE_MODEL_RUNS = 0
-# ``auto_fast_track``: the share of the last agent round's episodes scored on their start template from which a
-# round of template-only candidates judges the templates instead. On 8-task × 2-repeat suites (16 incumbent episodes),
-# 0.85 triggers cleanly once >= 14/16 (87.5%) episodes keep the strong starting template (avoiding 40+ min/episode
-# no-op agent loops while keeping genuinely active templates like 10/16 = 62.5% in full agent mode).
-AUTO_FAST_TRACK_KEEP = 0.85
-AUTO_FAST_TRACK_SATURATED_KEEP = 0.65
-AUTO_FAST_TRACK_SATURATED_TEMPLATE_MIN = 0.15
-AUTO_FAST_TRACK_SATURATED_GAIN_CAP = 0.0025  # half of PRACTICAL_DELTA; covers GH G3/G4 (+0.0023) < MC G6 (+0.0037)
+# ``auto_fast_track``: VOI-based automatic fast-track gate using paired UCB over recent agent-round
+# ``episode_over_template`` gains (triggers when ``UCB < gates.min_delta`` AND template keep rate
+# >= ``AUTO_FAST_TRACK_MIN_KEEP``). Falls back to ``AUTO_FAST_TRACK_FALLBACK_KEEP`` only when
+# paired attribution sample count is tiny or unavailable.
+AUTO_FAST_TRACK_MIN_KEEP = 0.60
+AUTO_FAST_TRACK_FALLBACK_KEEP = 0.85
+AUTO_FAST_TRACK_KEEP = AUTO_FAST_TRACK_FALLBACK_KEEP  # backward-compatible alias for stochastic-arm checks
+AUTO_FAST_TRACK_DEFAULT_MIN_DELTA = 0.005
 FAST_TRACK_STALL_RESET = 3  # pause auto_fast_track for 1 agent round after N unadopted fast-track gens
 FAST_TRACK_STALL_RESET_MAX_RUNTIME_SHARE = 0.50  # skip full-ep stall probe if template alone eats >=50% budget
 RELAY_AUTO_FAST_TRACK_KEEP = 0.75  # relay preliminary screening fast-track threshold when template retention is high
@@ -1253,7 +1253,21 @@ class Evolution:
         return digest(payload)
 
     def _auto_fast_track_state(self, view: Mapping[str, Any]) -> tuple[bool, str]:
-        return _auto_fast_track_status(view, max_episode_seconds=self.config.minutes * 60.0)
+        gates = getattr(getattr(self, "suite", None), "gates", None)
+        raw_md = getattr(gates, "min_delta", None)
+        min_delta = (
+            float(raw_md)
+            if isinstance(raw_md, (int, float))
+            and not isinstance(raw_md, bool)
+            and math.isfinite(float(raw_md))
+            and float(raw_md) > 0.0
+            else AUTO_FAST_TRACK_DEFAULT_MIN_DELTA
+        )
+        return _auto_fast_track_status(
+            view,
+            max_episode_seconds=self.config.minutes * 60.0,
+            min_delta=min_delta,
+        )
 
     def _fast_track_regime(self, generation: int, view: dict[str, Any]) -> bool:
         """Whether this generation operates in the high-template-retention fast-track regime, where splitting the
@@ -5184,20 +5198,17 @@ class Evolution:
                 no_submissions = int(result.get("submissions") or 0) == 0
                 raw_evals = result.get("local_evaluations")
                 no_local_evals = isinstance(raw_evals, int) and not isinstance(raw_evals, bool) and raw_evals == 0
-                start_used = bool(scored.get("start"))
-                harness_is_seed = (
-                    generation == 0
-                    or getattr(harness, "name", None) == SEED
-                    or getattr(harness, "digest", None) == SEED
-                )
                 zero_eval_timeout = (
-                    (harness_is_seed or not start_used or score_nonpositive)
-                    and result["status"] == "timeout"
+                    result["status"] == "timeout"
                     and result.get("exit_code") not in (0, None)
                     and no_local_evals
                 )
-                degenerate_tool_loop = (
-                    bool(result.get("tool_loop_aborted"))
+                zero_progress_abort = (
+                    (
+                        bool(result.get("tool_loop_aborted"))
+                        or bool(result.get("token_budget_refused"))
+                        or zero_eval_timeout
+                    )
                     and no_local_evals
                     and no_submissions
                     and no_ratchet
@@ -5212,7 +5223,7 @@ class Evolution:
                     and no_ratchet
                     and score_nonpositive
                 )
-                if (degenerate_zero or degenerate_tool_loop) and degenerate_reruns < 1 and self.config.retries > 0:
+                if (degenerate_zero or zero_progress_abort) and degenerate_reruns < 1 and self.config.retries > 0:
                     degenerate_reruns += 1
                     entry["degenerate_reruns"] = degenerate_reruns
                     cur_effort = active_effort or str(
@@ -5394,34 +5405,59 @@ def _trailing_unadopted_fast_track_rounds(view: Mapping[str, Any]) -> int:
     return count
 
 
-def _recent_template_attribution_saturated(
-    view: Mapping[str, Any], *, min_tasks: int = 4
-) -> tuple[bool, float, float]:
-    """Whether the most recent finished agent round with valid ``template_attribution`` for the current incumbent
-    (or same-shell ``incumbent_after``) shows inner-loop saturation on a strong incumbent template (fixed template
-    >= ``AUTO_FAST_TRACK_SATURATED_TEMPLATE_MIN`` and ``episode_over_template`` <=
-    ``AUTO_FAST_TRACK_SATURATED_GAIN_CAP``).
+_T_CRIT_95_ONE_SIDED: dict[int, float] = {
+    1: 6.3138, 2: 2.9200, 3: 2.3534, 4: 2.1318, 5: 2.0150,
+    6: 1.9432, 7: 1.8946, 8: 1.8595, 9: 1.8331, 10: 1.8125,
+    11: 1.7959, 12: 1.7823, 13: 1.7709, 14: 1.7613, 15: 1.7531,
+    16: 1.7459, 17: 1.7396, 18: 1.7341, 19: 1.7291, 20: 1.7247,
+    25: 1.7081, 30: 1.6973,
+}
 
-    Skips fast-track, relay-only, and incomplete rounds lacking valid ``template_attribution`` via ``continue``.
+
+def _t_upper_crit_95(df: int) -> float:
+    """One-sided 95% Student-t critical value for paired VOI upper confidence bound."""
+
+    if df <= 0:
+        return 6.3138
+    if df in _T_CRIT_95_ONE_SIDED:
+        return _T_CRIT_95_ONE_SIDED[df]
+    if df < 25:
+        return 1.7247 + (1.7081 - 1.7247) * ((df - 20) / 5.0)
+    if df < 30:
+        return 1.7081 + (1.6973 - 1.7081) * ((df - 25) / 5.0)
+    return 1.6449
+
+
+def _recent_template_attribution_voi(
+    view: Mapping[str, Any], *, min_tasks: int = 2
+) -> dict[str, Any] | None:
+    """Compute paired Value-of-Information (VOI) statistics over per-task ``episode_over_template`` gains
+    from the most recent finished agent round(s) measuring the current incumbent.
+
+    Returns ``{"n", "mean_tpl", "mean_over", "se", "ucb", "keep_rate"}`` or ``None`` when fewer than
+    ``min_tasks`` paired tasks are available.
     """
 
     incumbent = view.get("incumbent")
     for round_ in reversed(view.get("rounds") or ()):
         if not round_.get("finished"):
             continue
-        if not _round_agent_episodes(round_):
+        agents = _round_agent_episodes(round_)
+        if not agents:
             continue
         tattr = round_.get("template_attribution")
         arms = (tattr or {}).get("arms") if isinstance(tattr, Mapping) else None
         if not isinstance(arms, Mapping) or not arms:
             continue
         target_arm: Mapping[str, Any] | None = None
+        matched_harness: str | None = None
         for wanted in (incumbent, round_.get("incumbent_after")):
             if not wanted:
                 continue
             for adata in arms.values():
                 if isinstance(adata, Mapping) and adata.get("harness") == wanted:
                     target_arm = adata
+                    matched_harness = str(wanted)
                     break
             if target_arm is not None:
                 break
@@ -5450,16 +5486,51 @@ def _recent_template_attribution_saturated(
                 continue
             tpl_scores.append(float(t_sc))
             ep_overs.append(float(over))
-        if len(tpl_scores) < min_tasks:
+        n = len(ep_overs)
+        if n < max(1, int(min_tasks)):
             continue
-        mean_tpl = sum(tpl_scores) / len(tpl_scores)
-        mean_over = sum(ep_overs) / len(ep_overs)
-        saturated = (
-            mean_tpl >= AUTO_FAST_TRACK_SATURATED_TEMPLATE_MIN
-            and mean_over <= AUTO_FAST_TRACK_SATURATED_GAIN_CAP
+        mean_tpl = sum(tpl_scores) / n
+        mean_over = sum(ep_overs) / n
+        if n >= 2:
+            var = sum((x - mean_over) ** 2 for x in ep_overs) / (n - 1)
+            se = math.sqrt(max(0.0, var) / n)
+            crit = _t_upper_crit_95(n - 1)
+            ucb = mean_over + crit * se
+        else:
+            se = 0.0
+            ucb = mean_over
+        usable_eps = [e for e in agents if usable(e)]
+        arm_eps = [e for e in usable_eps if matched_harness and e.get("harness") == matched_harness] or usable_eps
+        keep_rate = (
+            sum(1 for e in arm_eps if e.get("scored_start")) / len(arm_eps)
+            if arm_eps
+            else None
         )
-        return saturated, mean_tpl, mean_over
-    return False, 0.0, 0.0
+        return {
+            "n": n,
+            "mean_tpl": mean_tpl,
+            "mean_over": mean_over,
+            "se": se,
+            "ucb": ucb,
+            "keep_rate": keep_rate,
+        }
+    return None
+
+
+def _recent_template_attribution_saturated(
+    view: Mapping[str, Any],
+    *,
+    min_tasks: int = 2,
+    min_delta: float = AUTO_FAST_TRACK_DEFAULT_MIN_DELTA,
+) -> tuple[bool, float, float]:
+    """Paired-UCB VOI saturation check: True when the 95% one-sided upper confidence bound on recent
+    agent-round ``episode_over_template`` gains falls strictly below ``min_delta`` (score-scale independent)."""
+
+    voi = _recent_template_attribution_voi(view, min_tasks=min_tasks)
+    if voi is None:
+        return False, 0.0, 0.0
+    saturated = voi["ucb"] < float(min_delta)
+    return saturated, float(voi["mean_tpl"]), float(voi["mean_over"])
 
 
 def _recent_fast_track_median_seconds(view: Mapping[str, Any]) -> float | None:
@@ -5529,8 +5600,11 @@ def _auto_fast_track_status(
     *,
     min_episodes: int = 8,
     max_episode_seconds: float | None = None,
+    min_delta: float = AUTO_FAST_TRACK_DEFAULT_MIN_DELTA,
 ) -> tuple[bool, str]:
-    """Unified auto-fast-track gate: high keep-rate OR strong-template saturation, with runtime-guarded stall reset."""
+    """VOI-based auto-fast-track gate: paired UCB over recent ``episode_over_template`` gains
+    (``UCB < gates.min_delta`` + high template keep rate), with small-sample fallback when paired
+    attribution is unavailable, and runtime-guarded stall reset."""
 
     stalled = _trailing_unadopted_fast_track_rounds(view) >= FAST_TRACK_STALL_RESET
     runtime_guard = ""
@@ -5544,17 +5618,21 @@ def _auto_fast_track_status(
             f"{med_s / max_episode_seconds:.0%}，为避免全回合探针大面积超时，保持快速通道并优先优化模板推理速度）"
         )
     keep = _recent_template_keep_rate(dict(view), min_episodes=min_episodes)
-    if keep >= AUTO_FAST_TRACK_KEEP:
-        return True, f"上一代 {keep:.0%} 的回合按起始模板评分{runtime_guard}"
-    if keep >= AUTO_FAST_TRACK_SATURATED_KEEP:
-        saturated, mean_tpl, mean_over = _recent_template_attribution_saturated(view)
-        if saturated:
+    voi = _recent_template_attribution_voi(view, min_tasks=2)
+    if voi is not None:
+        eff_keep = float(voi["keep_rate"]) if voi.get("keep_rate") is not None else keep
+        if eff_keep >= AUTO_FAST_TRACK_MIN_KEEP and voi["ucb"] < float(min_delta):
             return (
                 True,
-                f"上一代 {keep:.0%} 的回合按起始模板评分，且在任模板固定分已达 {mean_tpl:+.4f}、"
-                f"智能体相对模板净增仅 {mean_over:+.4f}（≤ +{AUTO_FAST_TRACK_SATURATED_GAIN_CAP:g}），"
+                f"上一代 {eff_keep:.0%} 的回合按起始模板评分，且在任模板固定分 {voi['mean_tpl']:+.4f}、"
+                f"智能体相对模板净增 {voi['mean_over']:+.4f}"
+                f"（配对 95% UCB={voi['ucb']:+.4f} < min_delta {float(min_delta):+.4f}），"
                 f"内循环已饱和{runtime_guard}",
             )
+        return False, ""
+    # Small-sample / missing-attribution fallback
+    if keep >= AUTO_FAST_TRACK_FALLBACK_KEEP:
+        return True, f"上一代 {keep:.0%} 的回合按起始模板评分（无配对模板归因，按高留存回退触发）{runtime_guard}"
     return False, ""
 
 
