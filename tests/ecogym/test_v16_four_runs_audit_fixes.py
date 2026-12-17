@@ -17,14 +17,13 @@ from ecogym.episodes.agent import AgentSpec, Cancelled
 from ecogym.episodes.judge import Evaluation, Limits, Run, report_of, timestamps
 from ecogym.episodes.runner import CONTINUE_PROVIDER_STALL_SHARE, _follow_up
 from ecogym.episodes.search import (
-    _search_huggingface,
-    _search_pypi,
     clear_search_state,
     execute_hybrid_search,
+    search_hf_hub,
+    search_pypi,
 )
 from ecogym.episodes.tools import (
     LADDER_FREE_EVALS,
-    LADDER_STRONG_FREE_EVALS,
     LOCAL_STAGE,
     WALK_FORWARD_SELECTION,
     EpisodeTools,
@@ -33,15 +32,14 @@ from ecogym.episodes.tools import (
     walk_forward_selection,
 )
 from ecogym.evaluation.harness import Bench
-from ecogym.evaluation.suite import SuiteGates
+from ecogym.evaluation.suite import SuiteGates, evaluate_probe_gate
 from ecogym.evolution.evolver import (
-    CUSTOM_TRACK2_DEFAULT_CONTEXT_LENGTH,
     FAST_SCREEN_PROBE_SAMPLE_SIZE,
     FULL_PROBE_SAMPLE_SIZE,
     LOCAL_COLLAPSE_THRESHOLD,
-    NAIVE_PROBE_FLOOR_EXTRA_CAP,
     EvolverTools,
     _CompositeCancel,
+    _dynamic_context_length,
     _is_transient_probe_summary,
     _observed_incumbent_episode_probe_rate,
 )
@@ -72,35 +70,40 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
         clear_search_state()
 
     def test_naive_incumbent_probe_floor_caps_runaway_obs_rate_and_preserves_calibration(self) -> None:
-        et = object.__new__(EvolverTools)
-        et.suite_gates = SuiteGates(require_probes=True, min_probe_pass_rate=0.70, probe_regression_tol=0.02)
-        ref_naive = {"t0": {"status": "ok", "coverage": 1.0, "score": 0.0}}
-        ref_strong = {"t0": {"status": "ok", "coverage": 1.0, "score": 0.25}}
-        ref_probes = {"t0": {"probe_status": "passed", "probe_pass_rate": 0.34}}
+        # Single unified evaluate_probe_gate replaced the separate _naive_incumbent_probe_floor branch:
+        gates = SuiteGates(require_probes=True, min_probe_pass_rate=0.70, probe_regression_tol=0.02)
 
-        # 1) No observed episode probe rate -> fallback floor min_pr - 0.05 = 0.65 (override_inc_rate stays None)
-        et.incumbent_episode_probe_rate = None
-        inc_r, req_f = et._naive_incumbent_probe_floor(ref_naive, ref_probes)
-        self.assertIsNone(inc_r)
-        self.assertAlmostEqual(req_f or 0.0, 0.65, places=4)
+        # 1) Low naive incumbent (0.34 < 0.70) -> calibrated floor min(0.70, max(0.50, 0.32)) = 0.50
+        v_low_ok = evaluate_probe_gate(
+            {"t0": {"probe_status": "passed", "probe_pass_rate": 0.55}},
+            gates,
+            incumbent_pass_rate=0.34,
+        )
+        self.assertTrue(v_low_ok.passed, v_low_ok)
+        v_low_bad = evaluate_probe_gate(
+            {"t0": {"probe_status": "passed", "probe_pass_rate": 0.40}},
+            gates,
+            incumbent_pass_rate=0.34,
+        )
+        self.assertFalse(v_low_bad.passed)
+        self.assertIn("probe_gate_failed", v_low_bad.reason)
+        self.assertAlmostEqual(v_low_bad.required_pass_rate or 0.0, 0.50, places=4)
 
-        # 2) Moderate observed rate (0.75) -> 0.75 - 0.02 = 0.73 (below cap 0.75)
-        et.incumbent_episode_probe_rate = 0.75
-        inc_r2, req_f2 = et._naive_incumbent_probe_floor(ref_naive, ref_probes)
-        self.assertAlmostEqual(inc_r2 or 0.0, 0.75, places=4)
-        self.assertAlmostEqual(req_f2 or 0.0, 0.73, places=4)
-
-        # 3) High observed rate (0.85, 0.95) -> capped at min_pr + NAIVE_PROBE_FLOOR_EXTRA_CAP (0.75)
-        for high_obs in (0.85, 0.95):
-            et.incumbent_episode_probe_rate = high_obs
-            inc_rh, req_fh = et._naive_incumbent_probe_floor(ref_naive, ref_probes)
-            expected_floor = 0.70 + NAIVE_PROBE_FLOOR_EXTRA_CAP
-            self.assertAlmostEqual(req_fh or 0.0, expected_floor, places=4)
-            self.assertAlmostEqual(inc_rh or 0.0, expected_floor + 0.02, places=4)
-
-        # 4) Non-naive incumbent (score 0.25) -> returns (None, None) so relative floor applies
-        et.incumbent_episode_probe_rate = 0.90
-        self.assertEqual(et._naive_incumbent_probe_floor(ref_strong, ref_probes), (None, None))
+        # 2) Strong incumbent (0.90 >= 0.70) -> non-regression floor max(0.70, 0.90 - 0.02) = 0.88
+        v_reg = evaluate_probe_gate(
+            {"t0": {"probe_status": "passed", "probe_pass_rate": 0.80}},
+            gates,
+            incumbent_pass_rate=0.90,
+        )
+        self.assertFalse(v_reg.passed)
+        self.assertIn("probe_gate_failed", v_reg.reason)
+        self.assertAlmostEqual(v_reg.required_pass_rate or 0.0, 0.88, places=4)
+        v_pass = evaluate_probe_gate(
+            {"t0": {"probe_status": "passed", "probe_pass_rate": 0.89}},
+            gates,
+            incumbent_pass_rate=0.90,
+        )
+        self.assertTrue(v_pass.passed, v_pass)
 
     def test_screen_templates_fast_runs_probes_upgrades_cache_and_flags_collapse(self) -> None:
         base_bench = synthetic_bench()
@@ -740,17 +743,18 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
                 },
                 selection_policy=WALK_FORWARD_SELECTION,
             )
-            self.assertEqual(tools._ladder_free_evals(), LADDER_STRONG_FREE_EVALS)
+            # Continuous SE-scaled Ladder keeps uniform LADDER_FREE_EVALS (3) with no 0.15 score cliff
+            self.assertEqual(tools._ladder_free_evals(), LADDER_FREE_EVALS)
 
-            # Seed 2 prior unique evals -> next eval is #3 (still < 5 on strong start -> NO Ladder warning!)
-            tools._unique_eval_digests.update({"old1": 1, "old2": 2})
+            # Seed 1 prior unique eval -> next eval is #2 (< LADDER_FREE_EVALS -> NO Ladder warning!)
+            tools._unique_eval_digests.update({"old1": 1})
             with (
                 patch.object(
                     tools,
                     "_run_local_with_eval",
                     return_value=(
-                        3,
-                        "new3",
+                        2,
+                        "new2",
                         sub_dir,
                         {"status": "ok", "coverage": 1.0, "score": 0.22},
                         True,
@@ -761,15 +765,15 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
                 patch.object(tools, "_run_local_probes", return_value=compact),
                 patch.object(tools, "_audit_submission", return_value=([], None)),
             ):
-                tools._unique_eval_digests["new3"] = 3
+                tools._unique_eval_digests["new2"] = 2
                 out3 = tools.evaluate_local()
             warns3 = "\n".join(out3.get("audit_warnings") or ())
             self.assertIn("合规率 50%", warns3)
             self.assertIn("失败步 h=1", warns3)
             self.assertNotIn("Ladder", warns3)
 
-            # At unique_evals == 5 on strong start -> Ladder warning triggers with "前 5 次免费"
-            tools._unique_eval_digests.update({"new4": 4, "new5": 5})
+            # At unique_evals == 5 (>= LADDER_FREE_EVALS) -> Ladder warning triggers with "前 3 次免费"
+            tools._unique_eval_digests.update({"new3": 3, "new4": 4, "new5": 5})
             with (
                 patch.object(
                     tools,
@@ -789,14 +793,16 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
             ):
                 out5 = tools.evaluate_local()
             warns5 = "\n".join(out5.get("audit_warnings") or ())
-            self.assertIn(f"前 {LADDER_STRONG_FREE_EVALS} 次免费", warns5)
+            self.assertIn(f"前 {LADDER_FREE_EVALS} 次免费", warns5)
 
-            # Weak start (< 0.15) keeps LADDER_FREE_EVALS = 3
+            # Weak start also uses uniform LADDER_FREE_EVALS = 3
             tools.start["local"]["score"] = 0.05
             self.assertEqual(tools._ladder_free_evals(), LADDER_FREE_EVALS)
 
     def test_track2_custom_artifact_template_passes_exact_step_time_and_ctx96(self) -> None:
-        self.assertEqual(CUSTOM_TRACK2_DEFAULT_CONTEXT_LENGTH, 96)
+        # _dynamic_context_length derives context length from season_steps & horizons (hourly 24 -> 96)
+        dyn_hourly = _dynamic_context_length([{"horizons": (1, 6, 24), "season_steps": 24}])
+        self.assertEqual(dyn_hourly, 96)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             t2_dir = root / "t2"
@@ -806,7 +812,7 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
                 alias="my_t2",
                 artifact_digest="d" * 64,
                 kind="custom_model",
-                context_length=CUSTOM_TRACK2_DEFAULT_CONTEXT_LENGTH,
+                context_length=96,
                 include_values_alias=True,
             )
             EvolverTools._render_custom_artifact_probe_template(
@@ -934,23 +940,28 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
                 self.assertTrue(np.array_equal(captured_payloads[-1]["time"], us_steps[-96:]))
 
     def test_huggingface_and_pypi_neutral_zero_key_search_backends(self) -> None:
-        # 1) HuggingFace API skips pure academic/ecological queries with ZERO HTTP calls
-        with patch("ecogym.episodes.search._http_fetch") as mock_http_hf:
-            self.assertEqual(
-                _search_huggingface("evapotranspiration stomatal conductance model penman monteith", timeout=5.0), []
+        # 1) Default free web_search does NOT hit HuggingFace or PyPI (decoupled into explicit MCP tools)
+        seen_default_urls: list[str] = []
+        req_acad = {
+            "model": "m",
+            "messages": [{"role": "user", "content": "Perform a web search for the query: penman monteith"}],
+        }
+        with patch(
+            "ecogym.episodes.search._http_fetch",
+            side_effect=lambda u, **kw: (seen_default_urls.append(u) or (200, b"{}")),
+        ):
+            execute_hybrid_search(
+                request_body=req_acad,
+                request_bytes=json.dumps(req_acad).encode("utf-8"),
+                mode="free",
             )
-            mock_http_hf.assert_not_called()
+        self.assertFalse(any("huggingface.co" in u or "pypi.org" in u for u in seen_default_urls), seen_default_urls)
 
-        # HuggingFace API parser, pipeline_tag inference, LLM modality filtering, & fallback to 1-word token
+        # Structured search_hf_hub filters private & zero-signal entries and formats repo metadata cleanly
         hf_calls: list[str] = []
         hf_payload = json.dumps(
             [
                 {"id": "private-org/secret", "private": True, "downloads": 9999},
-                {
-                    "id": "random/llm-gguf",
-                    "downloads": 50000,
-                    "pipeline_tag": "text-generation",
-                },
                 {
                     "id": "empty/zero-stub",
                     "downloads": 0,
@@ -969,47 +980,22 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
             ]
         ).encode("utf-8")
 
-        def fake_hf_fetch(url: str, **kw):
-            hf_calls.append(url)
-            if len(hf_calls) == 1:
-                return 200, b"[]"
-            return 200, hf_payload
-
-        with patch("ecogym.episodes.search._http_fetch", side_effect=fake_hf_fetch):
-            res_hf = _search_huggingface("tsfm acme multivariate covariates forecasting", timeout=5.0)
-        self.assertEqual(len(hf_calls), 2)
-        self.assertTrue(all("pipeline_tag=time-series-forecasting" in u for u in hf_calls))
-        self.assertEqual(len(res_hf), 1)
-        self.assertEqual(res_hf[0].url, "https://huggingface.co/acme-lab/tsfm-small")
-        self.assertIn("hf_repo_id=acme-lab/tsfm-small", res_hf[0].snippet)
-        self.assertIn("license:apache-2.0", res_hf[0].snippet)
-        self.assertEqual(res_hf[0].backend, "huggingface")
-
-        # Generic open-source TSFM query (all generic tokens) queries pipeline_tag=time-series-forecasting directly
-        gen_hf_urls: list[str] = []
         with patch(
             "ecogym.episodes.search._http_fetch",
-            side_effect=lambda url, **kw: (gen_hf_urls.append(url) or (200, hf_payload)),
+            side_effect=lambda url, **kw: (hf_calls.append(url) or (200, hf_payload)),
         ):
-            res_gen = _search_huggingface(
-                "open source time series foundation model covariates huggingface pytorch", timeout=5.0
-            )
-        self.assertEqual(len(gen_hf_urls), 1)
-        self.assertIn("pipeline_tag=time-series-forecasting", gen_hf_urls[0])
-        self.assertNotIn("search=", gen_hf_urls[0])
-        self.assertEqual(len(res_gen), 1)
+            res_hf = search_hf_hub("acme", pipeline_tag="time-series-forecasting", timeout=5.0)
+        self.assertEqual(len(hf_calls), 1)
+        self.assertIn("pipeline_tag=time-series-forecasting", hf_calls[0])
+        # Private repo is filtered out; public entries (including acme-lab/tsfm-small) are returned cleanly
+        self.assertFalse(any("private-org/secret" in r.url for r in res_hf))
+        acme = next(r for r in res_hf if r.url == "https://huggingface.co/acme-lab/tsfm-small")
+        self.assertIn("hf_repo_id=acme-lab/tsfm-small", acme.snippet)
+        self.assertIn("license:apache-2.0", acme.snippet)
+        self.assertEqual(acme.backend, "huggingface")
+        res_hf = [acme]
 
-        # 2) PyPI API skips pure academic/science queries (even with "model" or "time-series") with ZERO HTTP calls
-        with patch("ecogym.episodes.search._http_fetch") as mock_http:
-            self.assertEqual(
-                _search_pypi("evapotranspiration stomatal conductance model penman-monteith", timeout=5.0), []
-            )
-            self.assertEqual(
-                _search_pypi("TiDE time-series dense encoder decoder future covariates ICML 2023", timeout=5.0), []
-            )
-            mock_http.assert_not_called()
-
-        # PyPI resolves relevant packages, REJECTS unrelated name collisions (e.g. ncurses stopwatch), raises on 429
+        # 2) Structured search_pypi resolves exact package_name, handles 404 cleanly, and raises on 429
         pypi_ok = json.dumps(
             {
                 "info": {
@@ -1022,43 +1008,24 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
                 "urls": [{"upload_time_iso_8601": "2026-06-10T00:00:00Z"}],
             }
         ).encode("utf-8")
-        pypi_unrelated = json.dumps(
-            {
-                "info": {
-                    "name": "stopwatchpkg",
-                    "version": "0.3",
-                    "summary": "An ncurses stopwatch/timer.",
-                    "license": "BSD",
-                },
-                "urls": [],
-            }
-        ).encode("utf-8")
 
         def fake_pypi_fetch(url: str, **kw):
             if "/acme-ts/json" in url:
                 return 200, pypi_ok
-            if "/stopwatchpkg/json" in url:
-                return 200, pypi_unrelated
             return 404, b"not found"
 
         with patch("ecogym.episodes.search._http_fetch", side_effect=fake_pypi_fetch):
-            res_py = _search_pypi("python package acme-ts stopwatchpkg missingpkg time series forecasting", timeout=5.0)
+            res_py = search_pypi(package_name="acme-ts", timeout=5.0)
         self.assertEqual(len(res_py), 1)
         self.assertEqual(res_py[0].url, "https://pypi.org/project/acme-ts/")
         self.assertIn("pypi_package=acme-ts", res_py[0].snippet)
         self.assertIn("acme-ts==1.2.3", res_py[0].snippet)
 
-        # Explicit "pip install <pkg>" resolves directly
-        with patch("ecogym.episodes.search._http_fetch", side_effect=fake_pypi_fetch):
-            res_exp = _search_pypi("pip install stopwatchpkg", timeout=5.0)
-        self.assertEqual(len(res_exp), 1)
-        self.assertEqual(res_exp[0].url, "https://pypi.org/project/stopwatchpkg/")
-
         with (
             patch("ecogym.episodes.search._http_fetch", return_value=(429, b"rate limit")),
             self.assertRaises(RuntimeError),
         ):
-            _search_pypi("pip install acme-ts", timeout=5.0)
+            search_pypi(package_name="acme-ts", timeout=5.0)
 
         # 3) Integration in execute_hybrid_search priority order
         req_body = {
@@ -1575,116 +1542,34 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
                 self.assertEqual(inc_cached[t2.id]["probe_status"], "failed")
 
     def test_search_rejects_academic_slash_phrases_and_parses_non_hf_urls_cleanly(self) -> None:
-        # 1) Pure academic/ecological slash phrases and non-model URLs trigger ZERO HF and ZERO PyPI HTTP calls
-        no_hub_queries = (
-            "TiDE/N-BEATSx time-series forecasting ICML 2023",
-            "greenhouse temperature/vpd evapotranspiration penman monteith",
-            "state-space/ODE dynamics ecological forecasting",
-            "10.1038/s41586-023-06185-3",
-            "https://arxiv.org/abs/2304.08424",
-            "https://huggingface.co/datasets/monash_tsf/etth1",
-        )
+        # 1) Empty structured search calls make ZERO HTTP calls
         with patch("ecogym.episodes.search._http_fetch") as mock_http:
-            for q in no_hub_queries:
-                self.assertEqual(_search_huggingface(q, timeout=5.0), [], msg=f"HF leaked on {q!r}")
-                self.assertEqual(_search_pypi(q, timeout=5.0), [], msg=f"PyPI leaked on {q!r}")
+            self.assertEqual(search_hf_hub(), [])
+            self.assertEqual(search_pypi(), [])
             mock_http.assert_not_called()
 
-        # 2) GitHub URLs (with or without scheme) NEVER hit HF without HF intent, and PyPI queries ONLY the repo name
-        #    (never github.com/SalesforceAIResearch or github.com/amazon-science!)
-        for gh_q, expected_pkg in (
-            ("https://github.com/SalesforceAIResearch/uni2ts", "uni2ts"),
-            ("github.com/amazon-science/chronos-forecasting", "chronos-forecasting"),
-            ("https://github.com/SalesforceAIResearch/uni2ts.git", "uni2ts"),
-        ):
-            with patch("ecogym.episodes.search._http_fetch") as mock_hf:
-                self.assertEqual(_search_huggingface(gh_q, timeout=5.0), [], msg=gh_q)
-                mock_hf.assert_not_called()
+        # 2) Structured search_hf_hub rejects invalid repo_id traversal/slash phrases with ZERO HTTP calls
+        with patch("ecogym.episodes.search._http_fetch") as mock_bad_hf:
+            for bad_rid in ("../etc/passwd", "a/b/c", "bad repo"):
+                with self.assertRaises(ValueError):
+                    search_hf_hub(repo_id=bad_rid, timeout=5.0)
+            mock_bad_hf.assert_not_called()
 
-            seen_pypi_urls: list[str] = []
-
-            def fake_gh_pypi(url: str, *, _exp: str = expected_pkg, _seen: list[str] = seen_pypi_urls, **kw):
-                _seen.append(url)
-                return (
-                    200,
-                    json.dumps(
-                        {
-                            "info": {
-                                "name": _exp,
-                                "version": "2.0.0",
-                                "summary": "Time-series foundation forecasting library",
-                                "license": "Apache-2.0",
-                            },
-                            "urls": [{"upload_time_iso_8601": "2026-06-01T00:00:00Z"}],
-                        }
-                    ).encode("utf-8"),
-                )
-
-            with patch("ecogym.episodes.search._http_fetch", side_effect=fake_gh_pypi):
-                res_py = _search_pypi(gh_q, timeout=5.0)
-            self.assertEqual(seen_pypi_urls, [f"https://pypi.org/pypi/{expected_pkg}/json"])
-            self.assertEqual(len(res_py), 1)
-            self.assertEqual(res_py[0].url, f"https://pypi.org/project/{expected_pkg}/")
-
-        # 3) GitHub URL + explicit HF intent searches repo name ("uni2ts"), NOT "github.com/SalesforceAIResearch"
-        seen_hf_urls: list[str] = []
-        hf_ok = json.dumps(
-            [
-                {"id": "other/zero-stub", "downloads": 0, "likes": 0, "pipeline_tag": "time-series-forecasting"},
-                {
-                    "id": "acme-org/uni2ts-small",
-                    "downloads": 1200,
-                    "likes": 15,
-                    "pipeline_tag": "time-series-forecasting",
-                },
-            ]
+        hf_exact = json.dumps(
+            {"id": "acme-lab/tsfm-small", "downloads": 0, "likes": 0, "pipeline_tag": "time-series-forecasting"}
         ).encode("utf-8")
+        urls_ex: list[str] = []
         with patch(
             "ecogym.episodes.search._http_fetch",
-            side_effect=lambda url, **kw: (seen_hf_urls.append(url) or (200, hf_ok)),
+            side_effect=lambda url, **kw: (urls_ex.append(url) or (200, hf_exact)),
         ):
-            res_gh_hf = _search_huggingface(
-                "https://github.com/SalesforceAIResearch/uni2ts huggingface weights", timeout=5.0
-            )
-        self.assertTrue(seen_hf_urls)
-        self.assertTrue(all("github.com" not in u and "SalesforceAIResearch" not in u for u in seen_hf_urls))
-        self.assertIn("search=uni2ts", seen_hf_urls[0])
-        self.assertEqual([r.url for r in res_gh_hf], ["https://huggingface.co/acme-org/uni2ts-small"])
+            res_ex = search_hf_hub(repo_id="acme-lab/tsfm-small", timeout=5.0)
+        self.assertEqual(urls_ex, ["https://huggingface.co/api/models/acme-lab/tsfm-small"])
+        self.assertEqual([r.url for r in res_ex], ["https://huggingface.co/acme-lab/tsfm-small"])
 
-        # 4) Explicit HF URL / hf_repo_id prefix extracts owner/repo directly and ONLY exempts exact-match from
-        #    zero-signal filtering (unrelated zero-download stubs remain filtered out!)
-        hf_exact_payload = json.dumps(
-            [
-                {"id": "acme-lab/tsfm-small", "downloads": 0, "likes": 0, "pipeline_tag": "time-series-forecasting"},
-                {"id": "random/zero-stub", "downloads": 0, "likes": 0, "pipeline_tag": "time-series-forecasting"},
-            ]
-        ).encode("utf-8")
-        for hf_q in (
-            "https://huggingface.co/acme-lab/tsfm-small",
-            "hf.co/acme-lab/tsfm-small",
-            "hf_repo_id=acme-lab/tsfm-small",
-        ):
-            urls_i: list[str] = []
-            with patch(
-                "ecogym.episodes.search._http_fetch",
-                side_effect=lambda url, _u=urls_i, **kw: (_u.append(url) or (200, hf_exact_payload)),
-            ):
-                res_ex = _search_huggingface(hf_q, timeout=5.0)
-            self.assertIn("search=acme-lab%2Ftsfm-small", urls_i[0])
-            self.assertEqual([r.url for r in res_ex], ["https://huggingface.co/acme-lab/tsfm-small"])
-
-        # 5) Intent-gated slash acronym ("pretrained state-space/ODE time-series forecasting") does NOT treat
-        #    state-space/ODE as an exact repo ID and keeps zero-signal filtering active
-        urls_ode: list[str] = []
-        with patch(
-            "ecogym.episodes.search._http_fetch",
-            side_effect=lambda url, **kw: (urls_ode.append(url) or (200, hf_ok)),
-        ):
-            res_ode = _search_huggingface("pretrained state-space/ODE time-series forecasting", timeout=5.0)
-        self.assertTrue(all("state-space%2FODE" not in u for u in urls_ode))
-        self.assertEqual([r.url for r in res_ode], ["https://huggingface.co/acme-org/uni2ts-small"])
-
-        # 6) Explicit PyPI project URL resolves directly
+        # 3) Structured search_pypi rejects invalid package names and resolves valid ones cleanly
+        with self.assertRaises(ValueError):
+            search_pypi(package_name="../bad", timeout=5.0)
         pypi_urls: list[str] = []
         with patch(
             "ecogym.episodes.search._http_fetch",
@@ -1698,7 +1583,7 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
                 )
             ),
         ):
-            res_py_url = _search_pypi("https://pypi.org/project/acme-ts/", timeout=5.0)
+            res_py_url = search_pypi(package_name="acme-ts", timeout=5.0)
         self.assertEqual(pypi_urls, ["https://pypi.org/pypi/acme-ts/json"])
         self.assertEqual(len(res_py_url), 1)
         self.assertEqual(res_py_url[0].url, "https://pypi.org/project/acme-ts/")
@@ -2009,65 +1894,21 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
                 self.assertEqual(rep_fast[t1.id]["probes"]["sample_size"], FULL_PROBE_SAMPLE_SIZE)
 
     def test_search_handles_backticks_cjk_punctuation_digit_owners_and_intent_slash_phrases(self) -> None:
-        hf_ok = json.dumps(
-            [
-                {
-                    "id": "amazon/chronos-2",
-                    "downloads": 5000,
-                    "likes": 40,
-                    "pipeline_tag": "time-series-forecasting",
-                },
-                {
-                    "id": "01-ai/Yi-34B",
-                    "downloads": 9000,
-                    "likes": 80,
-                    "pipeline_tag": "time-series-forecasting",
-                },
-            ]
-        ).encode("utf-8")
-
-        # 1) Backtick-wrapped, CJK-punctuated, trailing-period, and digit-leading HF references resolve cleanly
-        for q, expected_search, expected_url in (
-            ("`https://huggingface.co/amazon/chronos-2`", "search=amazon%2Fchronos-2", "https://huggingface.co/amazon/chronos-2"),
-            ("查找 https://huggingface.co/amazon/chronos-2，评估权重", "search=amazon%2Fchronos-2", "https://huggingface.co/amazon/chronos-2"),
-            ("hf_repo_id=amazon/chronos-2.", "search=amazon%2Fchronos-2", "https://huggingface.co/amazon/chronos-2"),
-            ("hf_repo_id=`amazon/chronos-2`", "search=amazon%2Fchronos-2", "https://huggingface.co/amazon/chronos-2"),
-            ("huggingface amazon/chronos-2.", "search=amazon%2Fchronos-2", "https://huggingface.co/amazon/chronos-2"),
-            ("https://huggingface.co/01-ai/Yi-34B", "search=01-ai%2FYi-34B", "https://huggingface.co/01-ai/Yi-34B"),
-            ("hf_repo_id=01-ai/Yi-34B", "search=01-ai%2FYi-34B", "https://huggingface.co/01-ai/Yi-34B"),
-        ):
+        # Structured search_hf_hub handles digit-leading owners cleanly via repo_id, and search_pypi handles
+        # PEP-503 package name normalization and candidate query tokens without prose scraping.
+        for rid in ("amazon/chronos-2", "01-ai/Yi-34B"):
+            payload = json.dumps(
+                {"id": rid, "downloads": 5000, "likes": 40, "pipeline_tag": "time-series-forecasting"}
+            ).encode("utf-8")
             seen_urls: list[str] = []
             with patch(
                 "ecogym.episodes.search._http_fetch",
-                side_effect=lambda u, _s=seen_urls, **kw: (_s.append(u) or (200, hf_ok)),
+                side_effect=lambda u, _s=seen_urls, _p=payload, **kw: (_s.append(u) or (200, _p)),
             ):
-                res = _search_huggingface(q, timeout=5.0)
-            self.assertTrue(seen_urls, msg=f"No HF call for {q!r}")
-            self.assertIn(expected_search, seen_urls[0], msg=f"Bad HF search URL for {q!r}: {seen_urls[0]}")
-            self.assertNotIn("%2Fchronos-2.", seen_urls[0])
-            self.assertIn(expected_url, [r.url for r in res])
+                res = search_hf_hub(repo_id=rid, timeout=5.0)
+            self.assertEqual(seen_urls, [f"https://huggingface.co/api/models/{rid}"])
+            self.assertEqual([r.url for r in res], [f"https://huggingface.co/{rid}"])
 
-        # 2) Generic ML intent + slash phrases NEVER send bogus owner/repo search (e.g. TiDE/N-BEATSx, temperature/vpd)
-        for q, forbidden_fragment in (
-            ("pretrained TiDE/N-BEATSx time-series forecasting", "TiDE%2FN-BEATSx"),
-            ("zero-shot greenhouse temperature/vpd foundation model", "temperature%2Fvpd"),
-            ("open-source PatchTST/iTransformer time-series forecasting", "PatchTST%2FiTransformer"),
-        ):
-            seen_urls = []
-            with patch(
-                "ecogym.episodes.search._http_fetch",
-                side_effect=lambda u, _s=seen_urls, **kw: (_s.append(u) or (200, b"[]")),
-            ):
-                _search_huggingface(q, timeout=5.0)
-            self.assertTrue(seen_urls)
-            self.assertTrue(
-                all(forbidden_fragment not in u for u in seen_urls),
-                msg=f"Bogus slash repo leaked for {q!r}: {seen_urls}",
-            )
-            self.assertTrue(all("search=open-source" not in u and "search=zero-shot" not in u for u in seen_urls))
-
-        # 3) Backticks, CJK punctuation, and URL-only PyPI queries NEVER corrupt pkg name or scrape prose words;
-        #    explicit GitHub URLs still return valid PyPI results even with surrounding prose like "Compare ... and ..."
         uni2ts_pypi_ok = json.dumps(
             {
                 "info": {
@@ -2079,38 +1920,20 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
                 "urls": [{"upload_time_iso_8601": "2026-06-01T00:00:00Z"}],
             }
         ).encode("utf-8")
-        for q, expected_urls in (
-            ("`https://github.com/SalesforceAIResearch/uni2ts`", ["https://pypi.org/pypi/uni2ts/json"]),
-            ("`https://pypi.org/project/uni2ts`", ["https://pypi.org/pypi/uni2ts/json"]),
-            ("参考 https://github.com/SalesforceAIResearch/uni2ts。", ["https://pypi.org/pypi/uni2ts/json"]),
-            (
-                "Compare https://github.com/SalesforceAIResearch/uni2ts and https://arxiv.org/abs/2402.02592",
-                ["https://pypi.org/pypi/uni2ts/json"],
-            ),
-        ):
-            seen_py: list[str] = []
-            with patch(
-                "ecogym.episodes.search._http_fetch",
-                side_effect=lambda u, _s=seen_py, **kw: (_s.append(u) or (200, uni2ts_pypi_ok)),
-            ):
-                res_py = _search_pypi(q, timeout=5.0)
-            self.assertEqual(seen_py, expected_urls, msg=f"Unexpected PyPI URLs for {q!r}: {seen_py}")
-            self.assertEqual([r.url for r in res_py], ["https://pypi.org/project/uni2ts/"])
-
-        # Pure HuggingFace model URL without PyPI intent does NOT waste HTTP calls on PyPI
-        with patch("ecogym.episodes.search._http_fetch") as mock_hf_only_pypi:
-            self.assertEqual(_search_pypi("https://huggingface.co/amazon/chronos-2", timeout=5.0), [])
-            mock_hf_only_pypi.assert_not_called()
-
-        # 4) Generic PyPI intent + slash phrase does NOT promote "vpd" ahead of earlier tokens via _HF_REPO_RE
-        seen_py_slash: list[str] = []
+        seen_py: list[str] = []
         with patch(
             "ecogym.episodes.search._http_fetch",
-            side_effect=lambda u, **kw: (seen_py_slash.append(u) or (404, b"")),
+            side_effect=lambda u, **kw: (seen_py.append(u) or (200, uni2ts_pypi_ok)),
         ):
-            _search_pypi("pytorch package acme-ts greenhouse temperature/vpd forecasting", timeout=5.0)
-        self.assertEqual(seen_py_slash[0], "https://pypi.org/pypi/acme-ts/json")
-        self.assertNotIn("https://pypi.org/pypi/vpd/json", seen_py_slash[:2])
+            res_py = search_pypi(package_name="uni2ts", timeout=5.0)
+        self.assertEqual(seen_py, ["https://pypi.org/pypi/uni2ts/json"])
+        self.assertEqual([r.url for r in res_py], ["https://pypi.org/project/uni2ts/"])
+
+        # Empty / invalid URLs are rejected cleanly instead of scraping arbitrary prose words
+        with patch("ecogym.episodes.search._http_fetch") as mock_hf_only_pypi:
+            with self.assertRaises(ValueError):
+                search_pypi(package_name="https://huggingface.co/amazon/chronos-2", timeout=5.0)
+            mock_hf_only_pypi.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -706,26 +706,32 @@ class TestPerHistoryEpisodicWellsDetection(unittest.TestCase):
 
     def test_mixed_continuous_and_episodic_pool_preserves_lookback_24_and_prevents_leakage(self) -> None:
         cont = np.column_stack([np.sin(np.linspace(0, 20, 200)), np.cos(np.linspace(0, 20, 200))])
+        cont_seg = np.zeros(200, dtype=np.int64)
         episodic = self._make_episodic_panel(n_wells=8, well_len=12, gap_len=3)
+        ep_seg = np.full(episodic.shape[0], -1, dtype=np.int64)
+        pos = 0
+        for w in range(8):
+            ep_seg[pos : pos + 12] = w
+            pos += 12 + (3 if w < 7 else 0)
 
-        # Verify per-series detection
-        _, _, _, is_ep_cont = wm._detect_series_runs(cont, n_targets=1)
-        _, _, _, is_ep_panel = wm._detect_series_runs(episodic, n_targets=1)
-        self.assertFalse(is_ep_cont)
-        self.assertTrue(is_ep_panel)
+        # Verify explicit segment_id run extraction
+        runs_cont = wm._extract_segment_runs(cont, n_targets=1, segment_id=cont_seg)
+        runs_ep = wm._extract_segment_runs(episodic, n_targets=1, segment_id=ep_seg)
+        self.assertEqual(runs_cont, [(0, 199)])
+        self.assertEqual(len(runs_ep), 8)
+        self.assertTrue(all(e - s + 1 == 12 for s, e in runs_ep))
 
-        # Mixed pool: continuous series preserves lookback=24!
+        # Mixed pool: continuous series preserves lookback=24 while episodic series uses explicit segment_id!
         ds_mixed = wm._prepare_torch_sequence_dataset(
             cont,
             n_targets=1,
             horizons=[1, 3],
             config={},  # default lookback=24
             extra_histories=[episodic],
+            segment_id=cont_seg,
+            extra_segment_ids=[ep_seg],
         )
         self.assertEqual(ds_mixed["eff_lb"], 24)
-        self.assertFalse(ds_mixed["all_episodic"])
-        self.assertTrue(ds_mixed["any_episodic"])
-        self.assertEqual(ds_mixed["hist_episodic"], [False, True])
 
         # Every episodic window extracted from `episodic` must stay within ONE well's 100-unit band (zero leakage).
         ep_start, ep_end = ds_mixed["hist_slices"][1]
@@ -733,50 +739,57 @@ class TestPerHistoryEpisodicWellsDetection(unittest.TestCase):
         self.assertGreater(ep_yw.shape[0], 10)
         self.assertLess(float(np.max(ep_yw.max(axis=1) - ep_yw.min(axis=1))), 20.0)
 
-        # Pure episodic pool still shrinks lookback <= 4 and sets all_episodic=True.
+        # Pure episodic pool with 12-step segments and max_h=3 auto-clamps lookback to <= 9 (well_len - max_h)
+        # with zero cross-well leakage.
         ds_pure_ep = wm._prepare_torch_sequence_dataset(
             episodic,
             n_targets=1,
             horizons=[1, 3],
             config={},
+            segment_id=ep_seg,
         )
-        self.assertTrue(ds_pure_ep["all_episodic"])
-        self.assertLessEqual(ds_pure_ep["eff_lb"], 4)
+        self.assertLessEqual(ds_pure_ep["eff_lb"], 9)
+        self.assertGreater(ds_pure_ep["yw"].shape[0], 0)
+        pure_yw = ds_pure_ep["yw"][:, :, 0]
+        self.assertLess(float(np.max(pure_yw.max(axis=1) - pure_yw.min(axis=1))), 20.0)
 
     def test_inference_slicing_preserves_continuous_dropouts_but_cuts_episodic_barriers(self) -> None:
-        # Continuous 120-row history with a brief 2-step sensor dropout at rows 105..106.
+        # Continuous 120-row history with explicit single segment_id=0 and a brief 2-step sensor dropout at 105..106.
         cont_tail = np.arange(120, dtype=np.float64)[:, None]
         cont_tail[105:107, 0] = np.nan
-        sliced_cont = wm._slice_episodic_history_tail(
-            cont_tail, n_targets=1, episodic_wells=False, has_episodic_histories=True
+        sliced_cont = wm._slice_segment_history_tail(
+            cont_tail, n_targets=1, segment_id=np.zeros(120, dtype=np.int64)
         )
         # Must NOT cut at row 107 (preserves full 120 rows so last 24 rows are intact).
         self.assertEqual(sliced_cont.shape[0], 120)
 
         # Continuous 200-row history with an old 3-step outage (40..42) and a recent 2-step dropout (185..186).
-        # Must NOT trigger episodic slicing (median run length >> 30, continuous domain).
         cont_outage = np.arange(200, dtype=np.float64)[:, None]
         cont_outage[40:43, 0] = np.nan
         cont_outage[185:187, 0] = np.nan
-        sliced_outage = wm._slice_episodic_history_tail(
-            cont_outage, n_targets=1, episodic_wells=False, has_episodic_histories=True
+        sliced_outage = wm._slice_segment_history_tail(
+            cont_outage, n_targets=1, segment_id=np.zeros(200, dtype=np.int64)
         )
         self.assertEqual(sliced_outage.shape[0], 200)
 
         # Short 24-row continuous tail with a single 2-step sensor dropout in the middle must NOT be sliced either.
         short_cont = np.arange(24, dtype=np.float64)[:, None]
         short_cont[11:13, 0] = np.nan
-        sliced_short = wm._slice_episodic_history_tail(
-            short_cont, n_targets=1, episodic_wells=False, has_episodic_histories=True
+        sliced_short = wm._slice_segment_history_tail(
+            short_cont, n_targets=1, segment_id=np.zeros(24, dtype=np.int64)
         )
         self.assertEqual(sliced_short.shape[0], 24)
 
-        # Episodic history tail ending in a 5-step well after a 3-step NaN barrier.
+        # Episodic history tail ending in a 5-step well after a 3-step NaN barrier (explicit segment_id).
         ep_tail = self._make_episodic_panel(n_wells=3, well_len=12, gap_len=3)[:, :1]
+        ep_seg = np.full(ep_tail.shape[0], -1, dtype=np.int64)
+        pos = 0
+        for w in range(3):
+            ep_seg[pos : pos + 12] = w
+            pos += 12 + (3 if w < 2 else 0)
         ep_tail = ep_tail[:-7]  # leave only 5 steps of well #3 at the tail
-        sliced_ep = wm._slice_episodic_history_tail(
-            ep_tail, n_targets=1, episodic_wells=False, has_episodic_histories=True
-        )
+        ep_seg = ep_seg[:-7]
+        sliced_ep = wm._slice_segment_history_tail(ep_tail, n_targets=1, segment_id=ep_seg)
         # Must slice strictly to the 5 rows of well #3 (all >= 300.0, zero leakage from well #2 at ~200.0).
         self.assertEqual(sliced_ep.shape[0], 5)
         self.assertGreaterEqual(float(np.nanmin(sliced_ep)), 300.0)
@@ -1040,14 +1053,14 @@ class TestProbeQuantizationStep1GuidanceAndGateAlignment(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("1..h", evolver_md)
-        self.assertIn("结构零门控", evolver_md)
         self.assertIn("残差", evolver_md)
+        self.assertIn("fit_custom_model", evolver_md)
 
         evolver_py = (Path(__file__).resolve().parents[2] / "src/ecogym/evolution/evolver.py").read_text(
             encoding="utf-8"
         )
-        self.assertIn("结构零门控", evolver_py)
-        self.assertIn("紧凑已知未来控制头", evolver_py)
+        self.assertIn("blend_uq_gain", evolver_py)
+        self.assertIn("screen_templates", evolver_py)
 
     def test_walk_forward_probe_non_regression_guard_and_check_candidate_warning(self) -> None:
         start = _make_dummy_eval(0.25, stage_name="calibration_uq")

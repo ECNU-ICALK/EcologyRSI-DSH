@@ -20,7 +20,7 @@ from .frame import Frame, _frame_digest, _readonly
 from .loaders import LOADERS, source_files
 from .spec import ColumnSpec, DatasetSpec, load_dataset_spec
 
-LOADER_VERSION = "ecogym.loaders/2"
+LOADER_VERSION = "ecogym.loaders/3"
 _SPECS: dict[str, DatasetSpec] = {}
 
 
@@ -103,6 +103,8 @@ def _save(frame: Frame, path: Path) -> None:
                 payload["vintage_names"] = np.array(vnames, dtype=str)
                 for idx, vname in enumerate(vnames):
                     payload[f"vintage_{idx}"] = np.ascontiguousarray(frame.vintages[vname], dtype=np.float64)
+            if frame.segment_id is not None:
+                payload["segment_id"] = np.ascontiguousarray(frame.segment_id, dtype=np.int64)
             np.savez_compressed(stream, **payload)
         temporary.replace(path)
         temporary = None
@@ -138,6 +140,12 @@ def _load(path: Path, spec: DatasetSpec) -> Frame | None:
                     if arr.ndim != 2 or arr.shape[0] != time.shape[0] or arr.shape[1] < 1:
                         return None
                     vintages[vname] = _readonly(arr)
+            segment_id: np.ndarray | None = None
+            if "segment_id" in stored.files:
+                seg_arr = np.ascontiguousarray(stored["segment_id"], dtype=np.int64)
+                if seg_arr.ndim != 1 or seg_arr.shape != time.shape:
+                    return None
+                segment_id = _readonly(seg_arr)
     except (OSError, KeyError, ValueError):
         return None
     try:
@@ -156,6 +164,7 @@ def _load(path: Path, spec: DatasetSpec) -> Frame | None:
         specs,
         vintages=vintages,
         vintage_specs=vintage_specs,
+        segment_id=segment_id,
     )
     if actual != expected:
         return None
@@ -171,6 +180,7 @@ def _load(path: Path, spec: DatasetSpec) -> Frame | None:
         actual,
         vintages=vintages,
         vintage_specs=vintage_specs,
+        segment_id=segment_id,
     )
 
 

@@ -651,16 +651,40 @@ def _extract_code_model_families(
         found |= set(extract_model_families(template_dir, require_used=True))
     elif parsed_py_sources:
         tokens: set[str] = set()
-        for src_txt, tree in parsed_py_sources:
-            _ = src_txt
-            for node in ast.walk(tree):
+        norm_trees: list[ast.Module] = []
+        for _src, t in parsed_py_sources:
+            has_cls = any(isinstance(n, ast.ClassDef) for n in t.body)
+            if has_cls:
+                norm_trees.append(t)
+            else:
+                # Partial diff hunk (no Predictor class in hunk): keep top-level _helpers reachable while still
+                # pruning statically false branches (e.g. if False: / if CONFIG["use_trees"]:).
+                refs = [
+                    ast.Expr(value=ast.Name(id=n.name, ctx=ast.Load()))
+                    for n in t.body
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("_")
+                ]
+                norm_trees.append(ast.Module(body=[*t.body, *refs], type_ignores=[]) if refs else t)
+        for _tree, _const_env, live_nodes in collect_live_ast_modules(norm_trees):
+            has_defs = any(
+                isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                for n in live_nodes
+            )
+            alias_map: dict[str, str] = {}
+            for node in live_nodes:
+                if isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        if alias.asname:
+                            alias_map[alias.asname] = alias.name
+                        if not has_defs:
+                            tokens.add(alias.name)
+            for node in live_nodes:
                 if isinstance(node, ast.Name):
                     tokens.add(node.id)
+                    if node.id in alias_map:
+                        tokens.add(alias_map[node.id])
                 elif isinstance(node, ast.Attribute):
                     tokens.add(node.attr)
-                elif isinstance(node, ast.ImportFrom):
-                    for alias in node.names:
-                        tokens.add(alias.name)
         for fam, fam_tokens in _FAMILY_TOKENS:
             if tokens & fam_tokens:
                 found.add(fam)

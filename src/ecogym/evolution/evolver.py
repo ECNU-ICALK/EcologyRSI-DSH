@@ -67,6 +67,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from ..data.spec import canonical_role
 from ..episodes import providers
 from ..episodes import search as _episodes_search
 from ..episodes.agent import AgentCrashed, AgentSpec, Cancelled, make_gateway, run_agent, web_search_disabled
@@ -128,6 +129,7 @@ from ..episodes.tools import (
     is_scalar_only_template_diff,
     reuse_base_predictions,
     run_audit_hook,
+    runtime_blackbox_warnings,
     selection_rule_text,
 )
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
@@ -206,88 +208,6 @@ from .pareto import (
     unused_ml_families,
 )
 
-try:
-    from ..data.spec import canonical_role, parse_step_seconds, step_timedelta_str, steps_per_day
-except ImportError:
-    _FALLBACK_STEP_RE = re.compile(r"^\s*([0-9]+)\s*([a-zA-Z]+)\s*$")
-    _FALLBACK_STEP_UNITS = {
-        "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
-        "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
-        "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
-        "d": 86400, "day": 86400, "days": 86400,
-        "w": 604800, "wk": 604800, "wks": 604800, "week": 604800, "weeks": 604800,
-    }
-
-    def parse_step_seconds(step: str) -> int:
-        m = _FALLBACK_STEP_RE.match(str(step or ""))
-        if not m:
-            raise ValueError(f"invalid step: {step!r}")
-        count = int(m.group(1))
-        unit = m.group(2).lower()
-        if count <= 0 or unit not in _FALLBACK_STEP_UNITS:
-            raise ValueError(f"invalid step: {step!r}")
-        return count * _FALLBACK_STEP_UNITS[unit]
-
-    def steps_per_day(step: str) -> float:
-        return 86400.0 / float(parse_step_seconds(step))
-
-    def step_timedelta_str(step: str) -> str:
-        secs = parse_step_seconds(step)
-        if secs % 604800 == 0:
-            return f"{secs // 604800}W"
-        if secs % 86400 == 0:
-            return f"{secs // 86400}D"
-        if secs % 3600 == 0:
-            return f"{secs // 3600}h"
-        if secs % 60 == 0:
-            return f"{secs // 60}min"
-        return f"{secs}s"
-
-    def canonical_role(role: str | None) -> str:
-        r = str(role or "").strip().lower()
-        if not r:
-            return "other"
-        if r == "target" or "target" in r:
-            return "target"
-        if any(tok in r for tok in ("action", "actuator", "control", "setpoint", "intervention")):
-            return "action"
-        if "forecast" in r:
-            return "forecast"
-        if any(tok in r for tok in ("env", "weather", "forcing", "climate", "meteo", "driver", "exog", "input")):
-            return "environment"
-        if any(tok in r for tok in ("state", "stock", "observable")):
-            return "state"
-        if any(tok in r for tok in ("calendar", "clock", "date")):
-            return "calendar"
-        if any(tok in r for tok in ("audit", "outcome")):
-            return "audit"
-        return "other"
-
-
-def _search_hf_hub_fallback(
-    query: str = "",
-    *,
-    pipeline_tag: str = "",
-    repo_id: str = "",
-    limit: int = 5,
-    timeout: float = 10.0,
-    proxy: str | None = None,
-) -> list[Any]:
-    _ = (query, pipeline_tag, repo_id, limit, timeout, proxy)
-    return []
-
-
-def _search_pypi_fallback(
-    package_name: str = "",
-    *,
-    query: str = "",
-    limit: int = 5,
-    timeout: float = 10.0,
-    proxy: str | None = None,
-) -> list[Any]:
-    _ = (package_name, query, limit, timeout, proxy)
-    return []
-
 
 def _call_search_hf_hub(
     query: str = "",
@@ -298,9 +218,8 @@ def _call_search_hf_hub(
     timeout: float = 10.0,
     proxy: str | None = None,
 ) -> list[Any]:
-    fn = getattr(_episodes_search, "search_hf_hub", _search_hf_hub_fallback)
     return list(
-        fn(
+        _episodes_search.search_hf_hub(
             query=query,
             pipeline_tag=pipeline_tag,
             repo_id=repo_id,
@@ -319,9 +238,8 @@ def _call_search_pypi(
     timeout: float = 10.0,
     proxy: str | None = None,
 ) -> list[Any]:
-    fn = getattr(_episodes_search, "search_pypi", _search_pypi_fallback)
     return list(
-        fn(
+        _episodes_search.search_pypi(
             package_name=package_name,
             query=query,
             limit=limit,
@@ -6323,8 +6241,11 @@ class EvolverTools:
             seg = np.asarray(segment_id, dtype=np.int64).ravel()
             if seg.shape[0] == n:
                 return fin, seg
-        # Generic fallback: contiguous finite runs (any non-finite break advances run ID).
-        seg_fallback = np.cumsum((~fin).astype(np.int64)) if n > 0 else np.zeros(0, dtype=np.int64)
+        # Generic fallback when segment_id is absent: split on multi-step (>=2) non-finite gaps
+        # so isolated 1-step missing sensor readings do not wipe out continuous h>1 training samples.
+        seg_fallback = np.zeros(n, dtype=np.int64)
+        if n >= 2:
+            seg_fallback[1:] = np.cumsum((~fin[:-1]) & (~fin[1:]), dtype=np.int64)
         return fin, seg_fallback
 
     @staticmethod
@@ -6371,10 +6292,15 @@ class EvolverTools:
                         seg_start = pos + 1
                         break
         else:
+            nan_run = 0
             for pos in range(idx - 1, scan_floor - 1, -1):
                 if not math.isfinite(float(series[pos])):
-                    seg_start = pos + 1
-                    break
+                    nan_run += 1
+                    if nan_run >= 2:
+                        seg_start = pos + nan_run
+                        break
+                else:
+                    nan_run = 0
         win_span = max(lags[-1], 8)
         win = series[max(seg_start, max(0, idx - win_span)) : idx + 1]
         finite_win = win[np.isfinite(win)]
@@ -7430,10 +7356,15 @@ class EvolverTools:
                 "                    seg_start = pos + 1\n"
                 "                    break\n"
                 "    else:\n"
+                "        nan_run = 0\n"
                 "        for pos in range(idx - 1, scan_floor - 1, -1):\n"
                 "            if not math.isfinite(float(series[pos])):\n"
-                "                seg_start = pos + 1\n"
-                "                break\n"
+                "                nan_run += 1\n"
+                "                if nan_run >= 2:\n"
+                "                    seg_start = pos + nan_run\n"
+                "                    break\n"
+                "            else:\n"
+                "                nan_run = 0\n"
                 "    win_span = max(lags[-1], 8)\n"
                 "    win = series[max(seg_start, max(0, idx - win_span)) : idx + 1]\n"
                 "    fin = win[np.isfinite(win)]\n"
@@ -9835,6 +9766,13 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
                 "（如过严门控或异常捕获）；请排查该时距的特征与启用条件。"
             )
     _ = target_count  # preserved in signature for backward compatibility; runtime black-box probes replace static AST
+    seen_rt_warns: set[str] = set()
+    for rep in reports.values():
+        if isinstance(rep, Mapping):
+            for rw in runtime_blackbox_warnings(rep):
+                if rw not in seen_rt_warns:
+                    seen_rt_warns.add(rw)
+                    found.append(rw)
     found.extend(_report_feature_degeneracy_warnings(reports, evals_map))
     if predictor_changed and template_dir is not None and (template_dir / "predictor.py").is_file():
         pred_src = _read_text(template_dir / "predictor.py", 200_000)

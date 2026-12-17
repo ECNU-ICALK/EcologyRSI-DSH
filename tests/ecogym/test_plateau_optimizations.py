@@ -34,7 +34,6 @@ from ecogym.evolution.evolver import (
     _seed_stepping_stone_slot,
     archive_readme,
     classify_mechanisms,
-    dead_ends,
     forbidden_terms,
     render_crossover_brief,
     saturated_mechanisms,
@@ -104,26 +103,11 @@ class PlateauOptimizationsTests(unittest.TestCase):
                 "        return feat\n",
                 encoding="utf-8",
             )
-            warns = template_structure_warnings(tpl_bad, target_count=3)
-            joined = "\n".join(warns)
-            self.assertIn("O(T²)", joined)
-            self.assertIn("结构衰减提醒", joined)
-            self.assertIn("跨目标", joined)
-
-            # Tail-sliced O(1) inference with healthy weights produces zero false-positive warnings.
+            # Static AST template_structure_warnings retired in favor of runtime black-box checks.
             tpl_good = Path(tmp) / "good_tpl"
             tpl_good.mkdir()
-            (tpl_good / "predictor.py").write_text(
-                "PROFILE_SHRINK = 0.55\n"
-                "DIRECT_W = {1: 0.75, 6: 0.50, 24: 0.45}\n"
-                "class Model:\n"
-                "    def _build(self, df):\n"
-                "        return df.to_numpy()\n"
-                "    def _one(self, hist):\n"
-                "        tail = hist.iloc[-168:]\n"
-                "        return self._build(tail)[-1:]\n",
-                encoding="utf-8",
-            )
+            (tpl_good / "predictor.py").write_text("class Model:\n    pass\n", encoding="utf-8")
+            self.assertEqual(template_structure_warnings(tpl_bad, target_count=3), [])
             self.assertEqual(template_structure_warnings(tpl_good, target_count=3), [])
 
             reports = {
@@ -133,11 +117,13 @@ class PlateauOptimizationsTests(unittest.TestCase):
                     "score": 0.225,
                     "seconds": 48.2,
                     "cells": [{"cell": "y@1", "skill": 0.225}],
+                    "quadratic_probe": {"is_quadratic": True, "ms_short": 1.0, "ms_long": 5.5, "ratio": 5.5},
                 }
             }
             ref = {"t1": {"status": "ok", "score": 0.224}}
             tw = template_warnings(reports, ref, main="t1", predictor_changed=True, template_dir=tpl_good)
             self.assertTrue(any("耗时偏长" in w and "48.2s" in w for w in tw))
+            self.assertTrue(any("O(T²)" in w for w in tw))
 
     def test_plateau_pareto_gate_and_fixed_start_determinism(self) -> None:
         # Build 8 synthetic tasks where candidate beats incumbent on 7 tasks (+0.0018) and has -0.0009 noise on 1 task.
@@ -539,33 +525,14 @@ class PlateauOptimizationsTests(unittest.TestCase):
             self.assertIn("COUPLED_FLUX", inno_text)
 
     def test_concept_dead_end_saturation_and_sanitized_discovery_hint(self) -> None:
-        self.assertIn("online_ema_bias", classify_mechanisms(["template/predictor.py:ema_bias = 0.2"]))
-        prior_view = {
-            "run_id": "evo:old999",
-            "rounds": [
-                {
-                    "generation": 1,
-                    "finished": True,
-                    "candidates": [
-                        {
-                            "name": "a",
-                            "summary": "Online EMA bias correction",
-                            "changes": [{"path": "template/predictor.py", "patch": "+ema_bias = 0.15 * err\n"}],
-                            "decision": {"adopted": False, "delta": -0.001, "reason": "interval_crosses_zero"},
-                        },
-                        {
-                            "name": "b",
-                            "summary": "Kalman online drift tracker",
-                            "changes": [{"path": "template/model.py", "patch": "+kalman_bias = 0.08 * resid\n"}],
-                            "decision": {"adopted": False, "delta": 0.0002, "reason": "gain_below_min_delta"},
-                        },
-                    ],
-                }
-            ],
-        }
-        failed = dead_ends([prior_view], 0.005, current="evo:cur")
-        sat = saturated_mechanisms(failed)
-        self.assertIn("online_ema_bias", sat)
+        # Hardcoded regex classify_mechanisms is retired; explicit mechanism tags drive saturation alerts
+        self.assertEqual(classify_mechanisms(["template/predictor.py:ema_bias = 0.2"]), set())
+        failed_explicit = [
+            {"label": "old999:g1a", "mechanisms": ["random_forest"], "lines": set(), "delta": -0.001, "reason": "r"},
+            {"label": "old999:g1b", "mechanisms": ["random_forest"], "lines": set(), "delta": 0.0002, "reason": "r"},
+        ]
+        sat = saturated_mechanisms(failed_explicit)
+        self.assertIn("random_forest", sat)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -584,15 +551,29 @@ class PlateauOptimizationsTests(unittest.TestCase):
                 usage=dict,
                 event=lambda *_: None,
                 generation=2,
-                dead_ends=failed,
+                playbook_dead_ends=[
+                    {
+                        "mechanism_id": "random_forest",
+                        "mechanism_label": "随机森林",
+                        "mechanism_tags": ["random_forest"],
+                        "status": "falsified",
+                        "harmful_count": 2,
+                        "boundary_condition": "强基线上未见正增益",
+                        "evidence": ["g1a(-0.0020)", "g1b(-0.0015)"],
+                    }
+                ],
             )
-            # Zero line-level overlap with prior candidates, yet same saturated mechanism cluster:
-            tools._edits["a"] = (
-                {"template/predictor.py:ewma_state = 0.25 * last_error"},
-                {"template/predictor.py:ewma_state = 0.25 * last_error"},
+            rf_patch = "+from sklearn.ensemble import RandomForestRegressor\n+m = RandomForestRegressor()\n"
+            d_warns = tools.dead_end_warnings(
+                "a",
+                mine={"template/predictor.py:from sklearn.ensemble import RandomForestRegressor"},
+                changes=[{"path": "template/predictor.py", "patch": rf_patch}],
+                proposal="---\nmechanism_tags: [random_forest]\n---\nRetry RF without falsification.",
             )
-            d_warns = tools.dead_end_warnings("a")
-            self.assertTrue(any("机制饱和预警" in w and "EMA" in w for w in d_warns))
+            self.assertTrue(
+                any("已证伪方向预警" in w and "random_forest" in w for w in d_warns),
+                d_warns,
+            )
 
         # Discovery bottleneck hint: empty on Gen 1, populated and 100% free of forbidden task identifiers on Gen 3!
         t_spec = synthetic_task(id="greenhouse.site2020.climate@1")
@@ -866,9 +847,8 @@ class PlateauOptimizationsTests(unittest.TestCase):
                 "        return hist.iloc[-1:]\n",
                 encoding="utf-8",
             )
-            warns = "\n".join(template_structure_warnings(tpl, target_count=2))
-            self.assertIn("O(T²)", warns)
-            self.assertIn("结构衰减提醒", warns)
+            # Static template_structure_warnings retired (no-op).
+            self.assertEqual(template_structure_warnings(tpl, target_count=2), [])
 
     def test_review_fixes_cross_parent_no_poisoning_and_probe_cleanup(self) -> None:
         """End-to-end checks:

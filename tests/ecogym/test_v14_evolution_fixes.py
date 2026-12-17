@@ -294,10 +294,31 @@ class ZeroEvalTimeoutRetryTests(unittest.TestCase):
                 digest="cand123", name="g1a", agent=SimpleNamespace(model=None, reasoning_effort="high")
             )
 
+            # Case 0 (zero-eval timeout on strong template) shares unified retry-once policy with
+            # tool_loop_aborted (no score <= 0.0 cutoff); nonzero evals / finished / ratchet never retry.
+            retry_case = {
+                "status": "timeout", "exit_code": 1, "local_evaluations": 0, "submissions": 0, "score": 0.18,
+                "scored": {"start": True},
+            }
+            retry_calls: list[int] = []
+
+            def fake_retry_run(config, *args, **kwargs):
+                retry_calls.append(config.context["attempt"])
+                return {
+                    "episode": f"ep:retry{len(retry_calls)}", "predictions": None,
+                    "tool_loop_aborted": False, "token_budget_refused": False,
+                    "tokens": 100, "metered_tokens": 50, "seconds": 10.0,
+                    **retry_case,
+                }
+
+            with patch("ecogym.evolution.loop.run_episode", side_effect=fake_retry_run), \
+                 patch.object(evo, "_gate", return_value=None):
+                retry_entry = evo._episode("evo:v13", 1, harness, "candidate", "a", bench.task, 0,
+                                           Snapshot(0, {bench.task.id: None}), "plan", 0)
+            self.assertEqual(retry_calls, [0, 1])
+            self.assertEqual(retry_entry.get("degenerate_reruns"), 1)
+
             cases = [
-                # Strong starting template scored +0.18 > 0
-                {"status": "timeout", "exit_code": 1, "local_evaluations": 0, "submissions": 0, "score": 0.18,
-                 "scored": {"start": True}},
                 # Agent actually performed 1 local evaluation before timing out
                 {"status": "timeout", "exit_code": 1, "local_evaluations": 1, "submissions": 0, "score": 0.0,
                  "scored": {"start": True}},
@@ -542,26 +563,26 @@ class Predictor:
             self._use_tsfm = False
         return res
 """
+        # Static AST kill-switch heuristics retired; runtime black-box tsfm_dropoff telemetry replaces them.
         self.assertIsNone(detect_tsfm_latency_kill_switch(safe_else))
         self.assertIsNone(detect_tsfm_latency_kill_switch(safe_nested))
-        self.assertEqual(find_tsfm_latency_kill_switch_fn(bad_avg_var), "forecast")
-        self.assertEqual(find_tsfm_latency_kill_switch_fn(bad_post_inc_ge1), "forecast")
+        self.assertIsNone(find_tsfm_latency_kill_switch_fn(bad_avg_var))
+        self.assertIsNone(find_tsfm_latency_kill_switch_fn(bad_post_inc_ge1))
 
-        rep = {"t0": {"status": "ok", "score": 0.2, "coverage": 1.0, "seconds": 1.0, "cells": []}}
+        rep_ok = {
+            "t0": {"status": "ok", "score": 0.2, "coverage": 1.0, "seconds": 1.0, "cells": [], "tsfm_dropoff": False}
+        }
+        rep_drop = {
+            "t0": {
+                "status": "ok", "score": 0.2, "coverage": 1.0, "seconds": 1.0, "cells": [],
+                "tsfm_dropoff": True, "tsfm_first_step_calls": 1,
+            }
+        }
         ref = {"t0": {"status": "ok", "score": 0.1}}
-        with tempfile.TemporaryDirectory() as tmp:
-            for name, src, expect_warn in (
-                ("safe_else", safe_else, False),
-                ("safe_nested", safe_nested, False),
-                ("bad_avg_var", bad_avg_var, True),
-                ("bad_post_inc_ge1", bad_post_inc_ge1, True),
-            ):
-                td = Path(tmp) / name
-                td.mkdir()
-                (td / "predictor.py").write_text(src, encoding="utf-8")
-                warns = template_warnings(rep, ref, main="t0", template_dir=td, mode_b=True)
-                has_ks = any("TSFM 预热熔断" in w for w in warns)
-                self.assertEqual(has_ks, expect_warn, f"{name}: warns={warns}")
+        w_ok = template_warnings(rep_ok, ref, main="t0", mode_b=True)
+        w_drop = template_warnings(rep_drop, ref, main="t0", mode_b=True)
+        self.assertFalse(any("TSFM" in w for w in w_ok), w_ok)
+        self.assertTrue(any("TSFM" in w and "forecast_tsfm" in w for w in w_drop), w_drop)
 
     def test_judge_template_stage_propagates_total_seconds_cap_to_model_context_warmup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -995,23 +1016,23 @@ class Predictor:
                 "        return res\n"
             ),
         }
-        self.assertEqual(find_tsfm_latency_kill_switch_in_files(cross_files), [("predictor.py", "forecast")])
-        audit_warns = builtin_submission_audit({"status": "ok", "cells": {}}, {}, files=cross_files)
-        self.assertTrue(any("自杀式延迟熔断" in w for w in audit_warns))
-        with tempfile.TemporaryDirectory() as tmp:
-            td = Path(tmp)
-            (td / "ecotk").mkdir()
-            (td / "ecotk" / "tsfm.py").write_text(cross_files["ecotk/tsfm.py"], encoding="utf-8")
-            (td / "predictor.py").write_text(cross_files["predictor.py"], encoding="utf-8")
-            tpl_warns = template_warnings(
-                {"t0": {"status": "ok", "coverage": 1.0, "score": 0.2, "seconds": 1.0,
-                        "cells": [{"cell": "c0", "skill": 0.2}]}},
-                {"t0": {"status": "ok", "coverage": 1.0, "score": 0.1, "seconds": 1.0}},
-                main="t0",
-                template_dir=td,
-                mode_b=True,
-            )
-            self.assertTrue(any("TSFM 预热熔断反模式" in w for w in tpl_warns))
+        # Static AST cross-module kill-switch detection retired; runtime black-box tsfm_dropoff catches it
+        # identically regardless of module splitting or obfuscation.
+        self.assertEqual(find_tsfm_latency_kill_switch_in_files(cross_files), [])
+        drop_rep = {
+            "status": "ok", "coverage": 1.0, "score": 0.2, "seconds": 1.0,
+            "cells": [{"cell": "c0", "skill": 0.2}],
+            "tsfm_dropoff": True, "tsfm_first_step_calls": 2,
+        }
+        audit_warns = builtin_submission_audit(drop_rep, {})
+        self.assertTrue(any("forecast_tsfm" in w and "熔断" in w for w in audit_warns), audit_warns)
+        tpl_warns = template_warnings(
+            {"t0": drop_rep},
+            {"t0": {"status": "ok", "coverage": 1.0, "score": 0.1, "seconds": 1.0}},
+            main="t0",
+            mode_b=True,
+        )
+        self.assertTrue(any("forecast_tsfm" in w and "熔断" in w for w in tpl_warns), tpl_warns)
 
     def test_experience_zero_telemetry_unwraps_nested_tasks_and_pareto_folds_not_boolop(self) -> None:
         nested_with_status = {
@@ -1241,51 +1262,27 @@ class V14LiveAuditFollowupFixesTests(unittest.TestCase):
 
     def test_unbatched_tabular_predict_ast_guardrail(self) -> None:
         from ecogym.episodes.tools import builtin_submission_audit, find_unbatched_tabular_predict_in_files
-        from ecogym.evolution.evolver import _template_ast_guardrail_warnings
+        from ecogym.evolution.evolver import template_warnings
 
-        bad_wrapped = (
-            "import numpy as np\n"
-            "import ecogym_models\n"
-            "class _Wrap:\n"
-            "    def predict(self, X):\n"
-            "        return ecogym_models.predict_tabular(self.h, X)\n"
-            "class Predictor:\n"
-            "    def _blend(self, ms, X):\n"
-            "        return [m.predict(X) for m in ms]\n"
-            "    def forecast(self, history):\n"
-            "        out = {}\n"
-            "        for t in self.targets:\n"
-            "            for h in self.horizons:\n"
-            "                x = np.zeros((1, 4)).reshape(1, -1)\n"
-            "                self._blend(self.ms[h], x)\n"
-            "        return out\n"
-        )
-        good_batched = (
-            "import numpy as np\n"
-            "import ecogym_models\n"
-            "class Predictor:\n"
-            "    def forecast(self, history):\n"
-            "        rows = []\n"
-            "        for t in self.targets:\n"
-            "            for h in self.horizons:\n"
-            "                rows.append([0.0, 1.0])\n"
-            "        preds = ecogym_models.predict_tabular(self.handle, np.asarray(rows))\n"
-            "        return {'t0': preds.tolist()}\n"
-        )
-        self.assertEqual(
-            find_unbatched_tabular_predict_in_files({"predictor.py": bad_wrapped}),
-            [("predictor.py", "forecast")],
-        )
-        self.assertEqual(find_unbatched_tabular_predict_in_files({"predictor.py": good_batched}), [])
+        # Static AST unbatched-tabular heuristic was retired in favor of runtime telemetry
+        # (tabular_calls / stage_steps > target_count), which is invariant to helper wrapping.
+        self.assertEqual(find_unbatched_tabular_predict_in_files({"predictor.py": "pass\n"}), [])
+        unbatched_rep = {
+            "status": "ok", "coverage": 1.0, "score": 0.2, "seconds": 1.0,
+            "cells": [{"cell": "t0@1", "skill": 0.2}, {"cell": "t1@1", "skill": 0.2}],
+            "tabular_calls": 60, "stage_steps": 10, "target_count": 2,
+        }
+        batched_rep = {
+            "status": "ok", "coverage": 1.0, "score": 0.2, "seconds": 1.0,
+            "cells": [{"cell": "t0@1", "skill": 0.2}, {"cell": "t1@1", "skill": 0.2}],
+            "tabular_calls": 20, "stage_steps": 10, "target_count": 2,
+        }
+        audit_warns = builtin_submission_audit(unbatched_rep, {})
+        self.assertTrue(any("predict_tabular_batch" in w for w in audit_warns), audit_warns)
+        self.assertEqual(builtin_submission_audit(batched_rep, {}), [])
 
-        audit_warns = builtin_submission_audit({"status": "ok", "cells": {}}, {}, files={"predictor.py": bad_wrapped})
-        self.assertTrue(any("未批量单行" in w for w in audit_warns))
-
-        with tempfile.TemporaryDirectory() as tmp:
-            tpl = Path(tmp)
-            (tpl / "predictor.py").write_text(bad_wrapped, encoding="utf-8")
-            ev_warns = _template_ast_guardrail_warnings(tpl)
-            self.assertTrue(any("predict_tabular_batch" in w for w in ev_warns))
+        ev_warns = template_warnings({"t0": unbatched_rep}, {"t0": {"status": "ok", "score": 0.1}}, main="t0")
+        self.assertTrue(any("predict_tabular_batch" in w for w in ev_warns), ev_warns)
 
     def test_tool_loop_breaker_distinct_multiline_python_scripts_not_aborted(self) -> None:
         from ecogym.episodes.gateway import _ToolLoopBreaker
@@ -1329,9 +1326,14 @@ class V14LiveAuditFollowupFixesTests(unittest.TestCase):
         self.assertIsNotNone(hit)
 
     def test_auto_fast_track_saturated_floor_covers_mid_score_strong_templates(self) -> None:
-        from ecogym.evolution.loop import AUTO_FAST_TRACK_SATURATED_TEMPLATE_MIN, _auto_fast_track_status
+        from ecogym.evolution.loop import (
+            AUTO_FAST_TRACK_DEFAULT_MIN_DELTA,
+            AUTO_FAST_TRACK_MIN_KEEP,
+            _auto_fast_track_status,
+        )
 
-        self.assertEqual(AUTO_FAST_TRACK_SATURATED_TEMPLATE_MIN, 0.15)
+        self.assertEqual(AUTO_FAST_TRACK_MIN_KEEP, 0.60)
+        self.assertEqual(AUTO_FAST_TRACK_DEFAULT_MIN_DELTA, 0.005)
 
         def _round(gen: int, kept: int, total: int, tpl: float, over: float) -> dict:
             eps = [
@@ -1363,16 +1365,19 @@ class V14LiveAuditFollowupFixesTests(unittest.TestCase):
                 "template_attribution": {"arms": {"incumbent": {"harness": "inc1", "tasks": tasks}}},
             }
 
-        # Mirrors V11 Greenhouse G5: 11/16 (69%) kept, tpl=0.1872, over=+0.0003 -> now triggers fast-track!
+        # Mirrors V11 Greenhouse G5: 11/16 (69%) kept, tpl=0.1872, over=+0.0003 -> triggers VOI fast-track!
         ok_mid, reason_mid = _auto_fast_track_status(
             {"incumbent": "inc1", "rounds": [_round(5, 11, 16, 0.1872, 0.0003)]}
         )
         self.assertTrue(ok_mid)
         self.assertIn("内循环已饱和", reason_mid)
 
-        # Weak template (0.12 < 0.15) must still NOT trigger saturation fast-track.
-        ok_weak, _ = _auto_fast_track_status({"incumbent": "inc1", "rounds": [_round(2, 12, 16, 0.12, -0.002)]})
-        self.assertFalse(ok_weak)
+        # Score-scale-independent VOI: when agents genuinely beat a weak template (+0.012 >= min_delta),
+        # stay in agent mode; when agents lose (-0.002 < min_delta) with 75% keep, VOI fast-tracks cleanly.
+        ok_weak_gain, _ = _auto_fast_track_status({"incumbent": "inc1", "rounds": [_round(2, 12, 16, 0.12, +0.012)]})
+        self.assertFalse(ok_weak_gain)
+        ok_weak_sat, _ = _auto_fast_track_status({"incumbent": "inc1", "rounds": [_round(2, 12, 16, 0.12, -0.002)]})
+        self.assertTrue(ok_weak_sat)
 
     def test_sse_keepalive_and_empty_delta_pings_do_not_prevent_idle_timeout(self) -> None:
         import contextlib
@@ -1606,28 +1611,16 @@ class V14LiveAuditFollowupFixesTests(unittest.TestCase):
             "            for t in self.targets\n"
             "        }\n"
         )
-        self.assertEqual(
-            find_unbatched_tabular_predict_in_files({"predictor.py": bad_comp}),
-            [("predictor.py", "forecast")],
-        )
+        # Static AST unbatched-tabular detection retired; runtime telemetry handles both comprehensions & wrappers.
+        self.assertEqual(find_unbatched_tabular_predict_in_files({"predictor.py": bad_comp}), [])
+        from ecogym.episodes.tools import runtime_blackbox_warnings
 
-        # FN fix 2: 2-hop wrapper chain `_outer -> _mid -> _Wrap.predict -> predict_tabular`
-        bad_2hop = (
-            "import ecogym_models\n"
-            "class _Wrap:\n"
-            "    def predict(self, X): return ecogym_models.predict_tabular(self.h, X)\n"
-            "class Predictor:\n"
-            "    def _mid(self, w, X): return w.predict(X)\n"
-            "    def _outer(self, w, X): return self._mid(w, X)\n"
-            "    def forecast(self, history):\n"
-            "        out = {}\n"
-            "        for t in self.targets:\n"
-            "            out[t] = [float(self._outer(self.w[h], self._x(t, h))[0]) for h in self.horizons]\n"
-            "        return out\n"
+        self.assertTrue(
+            runtime_blackbox_warnings({"tabular_calls": 30, "stage_steps": 10, "target_count": 2})
         )
         self.assertEqual(
-            find_unbatched_tabular_predict_in_files({"predictor.py": bad_2hop}),
-            [("predictor.py", "forecast")],
+            runtime_blackbox_warnings({"tabular_calls": 20, "stage_steps": 10, "target_count": 2}),
+            [],
         )
 
     def test_inline_ipc_validation_wire_cap_and_handle_judge_call_error_envelope(self) -> None:
@@ -1916,7 +1909,7 @@ class TestV14OvernightAuditFixes(unittest.TestCase):
 
     def test_auto_fast_track_saturated_gain_cap_and_slow_template_stall_guard(self) -> None:
         from ecogym.evolution.loop import (
-            AUTO_FAST_TRACK_SATURATED_GAIN_CAP,
+            AUTO_FAST_TRACK_DEFAULT_MIN_DELTA,
             FAST_TRACK_STALL_RESET,
             Evolution,
             EvolveConfig,
@@ -1924,7 +1917,7 @@ class TestV14OvernightAuditFixes(unittest.TestCase):
             _recent_fast_track_median_seconds,
         )
 
-        self.assertEqual(AUTO_FAST_TRACK_SATURATED_GAIN_CAP, 0.0025)
+        self.assertEqual(AUTO_FAST_TRACK_DEFAULT_MIN_DELTA, 0.005)
 
         def _agent_round(gen: int, inc: str, kept: int, total: int, tpl: float, over: float) -> dict:
             eps = [
@@ -1971,8 +1964,12 @@ class TestV14OvernightAuditFixes(unittest.TestCase):
         self.assertTrue(ok_gh)
         self.assertIn("内循环已饱和", note_gh)
 
-        # V9 Microcosm G6 (+0.0037 over template) still stays in agent mode.
-        mc_g6 = {"incumbent": "mc_g5a", "rounds": [_agent_round(6, "mc_g5a", 12, 16, 0.4153, 0.0037)]}
+        # V9 Microcosm G6 (+0.0037 mean over template with cross-task variance -> UCB > 0.005) stays in agent mode.
+        mc_g6_round = _agent_round(6, "mc_g5a", 12, 16, 0.4153, 0.0037)
+        mc_g6_tasks = mc_g6_round["template_attribution"]["arms"]["incumbent"]["tasks"]
+        for i, (_, tentry) in enumerate(sorted(mc_g6_tasks.items())):
+            tentry["episode_over_template"] = 0.0037 + (0.006 if i % 2 == 0 else -0.006)
+        mc_g6 = {"incumbent": "mc_g5a", "rounds": [mc_g6_round]}
         self.assertFalse(_auto_fast_track_status(mc_g6)[0])
 
         # V14_MC_L4 G6: 3 unadopted fast-track rounds on a slow template (1873s vs 2100s episode budget)

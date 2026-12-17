@@ -4,6 +4,28 @@
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；汇总 V15 五域可控生态世界模型扩展、V16 零预下载自主 GPU 建模与智能体按需动态获取架构重构，以及最终交付前全仓深度审阅 **P0–P2 共 17 项闭环修复** 与 V16 全 5 域最终交付包（`colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`、`colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`、`dist/ecogym-src-v16-final.tar.gz`）：
 
+### V16 全架构泛化重构与域无关不变量 CI 门控（2026-12-18：P0–P2 六大模块闭环重构）
+- **P0-1 / P0-2 / P0-3 任意时间步长、规范列角色与显式分段协议**（`data/spec.py`、`data/catalog.py`、`evaluation/harness.py`、`domains/microcosm/loader.py`、`episodes/predictor_runner.py`、`episodes/models/broker.py`、`worker_main.py`、`evolution/atlas.py`）：
+  - 在 `data/spec.py` 统一提供 `parse_step_seconds`、`steps_per_day`、`step_numpy_timedelta`、`step_timedelta_str`（支持任意 `Ns`/`Nm`/`Nh`/`Nd`/`Nw` 及 `15m`/`5m`/`30m`/`6h`/`2d` 等任意频率）与域无关 `canonical_role`（规范为 `target`/`action`/`exogenous`/`forecast`/`calendar`/`audit`/`other`）；
+  - `Frame` 新增一等显式 `segment_id: np.ndarray | None` 并升级缓存格式至 `LOADER_VERSION = "ecogym.loaders/3"`（保持向后兼容 `ecogym.frame/2` 序列化与 `segment_id` 往返持久化），微宇宙加载器显式输出逐孔 `segment_id`，彻底取代隐式 NaN 长度猜测。
+- **P0-4 / P0-5 统一单侧检验、Pareto 天级分块与平滑秩和接力检验力**（`evaluation/suite.py`、`evolution/relay.py`、`evolution/loop.py`）：
+  - 统一 `compare_suite`、`t` / `signed_rank` 与分层自助法的单侧置信尾（`1 - level`），Pareto 模式引入自适应天级分块门控防止单日偶发噪声伪突破；
+  - `effective_relay_finalists` 与 `select_finalists` 升级为平滑秩和检验力与尺度无关跨阶段锚定校准，消除硬编码 `N=8` 悬崖与 `-0.025` 偏置常数。
+- **P1-1 / P1-2 / P1-3 RevIN 仿射不变性、移除结构零硬钳位与结构化 Hub/PyPI MCP 工具**（`episodes/models/worker_main.py`、`episodes/search.py`、`evolution/evolver.py`）：
+  - 将 `RevIN` 尺度下限升级为严格仿射不变的 `std_floor`（对任意 `y' = a*y + b` 预测满足精确等变），删除破坏平移不变性的 `_structural_zero_clamp_mask` 与 `0.05` 绝对下限；
+  - 将 HuggingFace Hub 与 PyPI 检索从自由文本 `web_search` 正则猜测解耦为结构化工具 `search_hf_hub` 与 `search_pypi`，同时 `evolver.py` 提供 `search_hf_hub`/`search_pypi` MCP 工具并保持 `worker_main.py` 独立无 `ecogym` 依赖的 `PYTHONPATH=""` 运行能力。
+- **P1-4 / P1-5 单次 `fit()` 内联反事实探针、配对自助 SE 前滚门控与结构化 `keep_start`**（`episodes/judge.py`、`episodes/tools.py`、`episodes/runner.py`、`episodes/workspace.py`、`evaluation/probes.py`、`harness/seed/instructions.md`）：
+  - `ProbeScenario` 新增 `stage_values` 支持裁判在同一次 `fit()` 内联完成反事实探针评估（大幅消除重复拟合开销与超时污染）；
+  - `walk_forward_selection` 全面改用配对移动块自助标准误 `SE_paired`（`SE_wf_paired` / `SE_pre_paired`）与平滑连续 Ladder（移除 `0.15` 强弱悬崖及 `SMALL_WINDOW_ORIGINS_REF=35`/`-0.015` 常数），并统一收口至单一 `evaluate_probe_gate`；
+  - 新增内循环结构化工具 `keep_start(reason)` 取代自由文本早停，并统一零进展超时与工具循环中断的重试策略。
+- **P2-1–P2-5 外循环 VOI UCB 快通、纯样本外 `blend_uq_gain`、行为距离 Pareto、运行时黑盒诊断与客观实验账本**（`evolution/loop.py`、`evolver.py`、`pareto.py`、`atlas.py`、`experience.py`、`evidence.py`、`playbook.py`、`evolver.md`）：
+  - `_auto_fast_track_status` 升级为尺度无关的配对 95% UCB VOI 门控（`UCB < min_delta` 且模板留存率 `>= 60%`）；
+  - `screen_templates` 计算严格样本外因果凸融合增益 `blend_uq_gain` 并动态按 `season_steps`/`horizons` 推导上下文与滞后偏移（移除硬编码 `96` 与 `[1, 6, 24]`）；
+  - `pareto.py` 引入仿射不变预测 RMS 行为距离与尺度自适应降幅下限；
+  - 退役静态 AST 规则与 20 项关键词正则分类表（`template_structure_warnings`、TSFM/表格 AST 护栏、`MECHANISM_TAXONOMY`），全面替换为混淆不变的运行时黑盒诊断（`runtime_blackbox_warnings`：`quadratic_probe`、`tsfm_dropoff`、`tabular_calls`、`future_sensitivity`，并贯穿 `builtin_submission_audit` 与 `template_warnings`）及基于活跃 AST 模型家族（经 `collect_live_ast_modules` 死分支剪枝并兼容局部 diff 补丁）、改动文件与显式 YAML frontmatter 的客观实验账本；同步精简 `evolver.md` 与 `seed/instructions.md`。
+- **P2-6 泛化不变量 CI 门控与层边界扩展**（`tests/ecogym/test_generalization_invariants.py`、`tests/ecogym/test_layers.py`、`tests/ecogym/test_{protocol,models_search,judge_probes,evolution}_generalization.py`）：新增域无关不变量 CI 门控（步长任意频率、角色规范化、目标仿射等变、黑盒探针混淆不变性、隐藏期零泄露与核心源码零领域词表泄漏校验）。
+- **验证结果**：`make test`（**1,186 项单元测试全部通过，0 失败 / 0 错误**，50 项按预期跳过，含 `test_generalization_invariants.py` 与 `test_layers.py` 全绿）、`make lint`（`uvx ruff@0.16.7 check src tests`，0 错误）、`node --check src/ecogym/web/plugin/lib/{client,index}.js`（0 错误）、`uv lock --check --offline`（通过）、`worker_main.py` 独立零 `PYTHONPATH` 自检通过，并同步重建精简归档 `dist/ecogym-src-v16-final.tar.gz` 与双 V16 Notebook。
+
 ### V15 里程碑：5 大生态领域 × v2 可控世界模型与反事实物理门控
 - **扩展至 5 大生态领域、12 份数据集、15 套评测基准（含 9 套 v2 可控世界模型套件）**：在温室气候与微宇宙群落基础上新增淡水水域（`aquatics`：USGS 10 站小时河流 + NEON 10 站日尺度湖河及真实 NOAA GEFS 预报）、水文水库（`hydrology`：ResOpsUS + Caravan/CARS 控制调度）与生物反应器（`bioreactor`：Jena WWTP 曝气硝化，作为多域联合套件原生 LODO 零样本留出域），构成 `ecology.world_model.5domain@1` / `ecology.world_model.4domain@1` / `ecology.control.cross_domain@1` 等全谱系基准。
 - **校准反事实探针门控与并行探针执行**：`evaluate_probe_gate` 升级为 fail-closed 校准门控（对 `error`/缺失/非法早退零容忍），并新增本地前滚探针诊断与并行探针调度，V15 Mode A 跨领域首代即在温室与微宇宙双域同步超越手工控制专家（`0.2925` vs `0.2878`，温室探针 `72.5%` 超全部外部温室基线）。

@@ -617,43 +617,16 @@ class V11ToolsPreFoldAndEcotkTests(unittest.TestCase):
             with resources.as_file(resources.files("ecogym.harness").joinpath("seed/template/ecotk")) as stock_dir:
                 shutil.copytree(stock_dir, tpl / "ecotk")
 
-            # 1) Unmodified stock ecotk/*.py produces zero warnings
+            # Static identifier-sensitive AST heuristics in template_structure_warnings are retired
+            # (superseded by runtime black-box quadratic_probe/telemetry checks); verify clean no-op
+            # regardless of ecotk file contents or identifier names.
             self.assertEqual(template_structure_warnings(tpl, target_count=3), [])
-
-            # 2) Newly added ecotk/hybrid.py with O(T^2) rebuild, sort_index, low shrink, & target exclusion IS flagged!
             (tpl / "ecotk" / "hybrid.py").write_text(
-                "PROFILE_SHRINK = 0.15\n"
-                "DIRECT_W = {1: 0.7, 6: 0.2}\n"
                 "class Hybrid:\n"
-                "    def _pick_exog(self, df):\n"
-                "        return [c for c in df.columns if c not in self.targets]\n"
-                "    def _build(self, hist):\n"
-                "        return hist.to_numpy()\n"
-                "    def _one(self, hist):\n"
-                "        hist = hist.sort_index()\n"
-                "        return self._build(hist)[-1:]\n",
+                "    def _build(self, hist): return hist.to_numpy()\n",
                 encoding="utf-8",
             )
-            warns = "\n".join(template_structure_warnings(tpl, target_count=3))
-            self.assertIn("template/ecotk/hybrid.py", warns)
-            self.assertIn("O(T²)", warns)
-            self.assertIn("sort_index", warns)
-            self.assertIn("结构衰减提醒", warns)
-            self.assertIn("跨目标", warns)
-
-            # 3) Modified stock ecotk/models.py is also inspected (digest differs from built-in stock)
-            (tpl / "ecotk" / "hybrid.py").unlink()
-            (tpl / "ecotk" / "models.py").write_text(
-                "class Model:\n"
-                "    def _build(self, hist):\n"
-                "        return hist.to_numpy()\n"
-                "    def forecast(self, hist):\n"
-                "        return self._build(hist)[-1:]\n",
-                encoding="utf-8",
-            )
-            warns_mod = "\n".join(template_structure_warnings(tpl, target_count=1))
-            self.assertIn("template/ecotk/models.py", warns_mod)
-            self.assertIn("O(T²)", warns_mod)
+            self.assertEqual(template_structure_warnings(tpl, target_count=3), [])
 
 
 class V11JudgeGovernorTests(unittest.TestCase):

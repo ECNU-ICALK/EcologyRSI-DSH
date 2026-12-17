@@ -721,13 +721,14 @@ class ReviewHardeningRegressionTests(unittest.TestCase):
             self.assertEqual(effective_relay_finalists(4, tasks=n, test="signed_rank", confidence=0.95), 4)
         for n in (3, 4, 5, 6):
             self.assertEqual(effective_relay_finalists(4, tasks=n, test="signed_rank", confidence=0.99), 4)
-        # N=5..8 at 95% one-sided (and N=7..8 at 99% one-sided): signed_rank active and N<=8 -> caps to 1
+        # N=5..8 at 95% one-sided: signed_rank_critical(N, 0.05/k) >= ceil(N/2) -> caps to 1;
+        # N=8 at 90% one-sided smoothly allows k=3 (no hardcoded N<=8 cliff)
         for n in (5, 6, 7, 8):
             self.assertEqual(effective_relay_finalists(4, tasks=n, test="signed_rank", confidence=0.95), 1)
-        self.assertEqual(effective_relay_finalists(4, tasks=8, test="signed_rank", confidence=0.90), 1)
-        # N=10 at 99% one-sided: c(3)=2, c(4)=1 -> caps to 3; N=11 at 99% one-sided: c(4)=3 -> stays 4
-        self.assertEqual(effective_relay_finalists(4, tasks=10, test="signed_rank", confidence=0.99), 3)
-        self.assertEqual(effective_relay_finalists(4, tasks=11, test="signed_rank", confidence=0.99), 4)
+        self.assertEqual(effective_relay_finalists(4, tasks=8, test="signed_rank", confidence=0.90), 3)
+        # N=10 at 99% one-sided: c(1)=5 >= 5, c(2)=3 < 5 -> 1; N=11 at 99% one-sided: c(1)=7 >= 6, c(2)=5 < 6 -> 1
+        self.assertEqual(effective_relay_finalists(4, tasks=10, test="signed_rank", confidence=0.99), 1)
+        self.assertEqual(effective_relay_finalists(4, tasks=11, test="signed_rank", confidence=0.99), 1)
         # Invalid confidence returns requested unchanged
         self.assertEqual(effective_relay_finalists(4, tasks=8, test="signed_rank", confidence=1.0), 4)
         self.assertEqual(effective_relay_finalists(4, tasks=8, test="signed_rank", confidence=0.0), 4)
@@ -1353,39 +1354,54 @@ class ColabLiveDataAuditFixesTests(unittest.TestCase):
             "因此按防过拟合纪律主动回退并保留起始模板，不浪费 evaluate_local 名额。"
         )
 
-        def _fake_tools(*, start_score: float, healthy: bool = True, evaluations: int = 0, notes: int = 0):
+        def _fake_tools(
+            *,
+            start_score: float,
+            healthy: bool = True,
+            evaluations: int = 0,
+            notes: int = 0,
+            kept_start: dict[str, str] | None = None,
+        ):
             return SimpleNamespace(
                 start={"healthy": healthy, "local": {"score": start_score}},
                 evaluations=evaluations,
                 fresh_evaluations=evaluations,
                 submissions=[],
                 notes=[{"kind": "finding", "text": "tested"}] * notes,
+                kept_start=kept_start,
                 selection_policy="walk_forward/1",
                 best_local=lambda: None,
                 final=lambda: None,
                 scored_text=lambda: "起始模板",
             )
 
-        # 1. Strong template (0.1681) + substantive keep-start report + recorded notes -> NO forced continuation!
-        t_strong = _fake_tools(start_score=0.1681, notes=2)
+        # 1. Strong template (0.1681) + structured keep_start + recorded notes -> NO forced continuation!
+        t_strong = _fake_tools(start_score=0.1681, notes=2, kept_start={"reason": "4 candidates trailed start"})
         ask_strong = _follow_up(t_strong, deadline=now + 1500.0, minutes=45.0)
         self.assertIsNone(ask_strong(1, long_keep_reply))
 
-        # 2. Strong template + substantive keep-start report + meaningful elapsed time (>= 45% of 45m) -> NO follow-up!
-        t_elapsed = _fake_tools(start_score=0.1681, notes=0, evaluations=0)
+        # 1b. Prose mention alone without calling structured keep_start tool does NOT skip continuation
+        t_prose_only = _fake_tools(start_score=0.1681, notes=2, kept_start=None)
+        ask_prose_only = _follow_up(t_prose_only, deadline=now + 1500.0, minutes=45.0)
+        self.assertIsNotNone(ask_prose_only(1, long_keep_reply))
+
+        # 2. Strong template + structured keep_start + meaningful elapsed time (>= 45% of 45m) -> NO follow-up!
+        t_elapsed = _fake_tools(
+            start_score=0.1681, notes=0, evaluations=0, kept_start={"reason": "verified via rolling backtests"}
+        )
         ask_elapsed = _follow_up(t_elapsed, deadline=now + 1200.0, minutes=45.0)  # 25m elapsed (> 20.25m)
         self.assertIsNone(ask_elapsed(1, long_keep_reply))
 
-        # 3. Strong template + lazy early stop (0 notes, 0 evals, < 10% elapsed, short reply) -> MUST continue!
-        t_lazy = _fake_tools(start_score=0.1681, notes=0, evaluations=0)
+        # 3. Strong template + lazy early stop (0 notes, 0 evals, < 10% elapsed) -> MUST continue even with keep_start!
+        t_lazy = _fake_tools(start_score=0.1681, notes=0, evaluations=0, kept_start={"reason": "early exit"})
         ask_lazy_short = _follow_up(t_lazy, deadline=now + 2500.0, minutes=45.0)  # only 3.3m elapsed
         self.assertIsNotNone(ask_lazy_short(1, "我决定保留起始模板。"))
         # Even with a long reply, zero notes/evals after only 3.3m still gets nudged to actually investigate!
         ask_lazy_long = _follow_up(t_lazy, deadline=now + 2500.0, minutes=45.0)
         self.assertIsNotNone(ask_lazy_long(1, long_keep_reply))
 
-        # 4. Naive/weak starting template (0.000) -> NEVER stops early even with long report + notes!
-        t_weak = _fake_tools(start_score=0.0, notes=2)
+        # 4. Naive/weak starting template (0.000) -> NEVER stops early with 0 evals even with keep_start + notes!
+        t_weak = _fake_tools(start_score=0.0, notes=2, kept_start={"reason": "want to stop"})
         ask_weak = _follow_up(t_weak, deadline=now + 1200.0, minutes=45.0)
         self.assertIsNotNone(ask_weak(1, long_keep_reply))
 

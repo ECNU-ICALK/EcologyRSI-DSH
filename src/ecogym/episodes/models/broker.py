@@ -23,7 +23,6 @@ import io
 import json
 import math
 import os
-import re
 import secrets
 import select
 import shutil
@@ -43,6 +42,7 @@ from typing import Any
 
 import numpy as np
 
+from ...data.spec import canonical_role
 from ...kernel.canonical import jsonable
 from ...protocol.partitions import SEALED_STAGES
 from .. import sandbox as _sandbox
@@ -60,53 +60,6 @@ from .artifacts import (
 from .cache import ModelCache, canonical_hash
 from .catalog import ALL_MODEL_TOOLS, resolve_model_python
 from .config import ModelToolsContext
-
-try:
-    from ...data.spec import canonical_role
-except ImportError:
-    _FALLBACK_ROLE_SPLIT = re.compile(r"[^a-z0-9]+")
-    _FALLBACK_ROLE_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
-        ("audit", frozenset({
-            "audit", "strata", "stratum", "outcome", "diagnostic", "diagnostics",
-            "meta", "metadata", "eval", "evaluation",
-        })),
-        ("target", frozenset({"target", "targets", "response", "dependent"})),
-        ("forecast", frozenset({
-            "forecast", "forecasts", "forecasted", "prediction", "predictions", "predicted", "outlook", "nwp",
-        })),
-        ("action", frozenset({
-            "action", "actions", "control", "controls", "controller", "actuator", "actuators",
-            "setpoint", "setpoints", "intervention", "interventions", "treatment", "treatments",
-            "command", "commands", "policy", "decision", "manipulation", "manipulated", "vip",
-        })),
-        ("calendar", frozenset({
-            "calendar", "time", "temporal", "clock", "cyclical", "seasonal", "seasonality", "date",
-        })),
-        ("environment", frozenset({
-            "environment", "environmental", "env", "weather", "forcing", "forcings", "driver", "drivers",
-            "exogenous", "external", "ambient", "boundary", "climate", "meteo", "meteorological",
-            "disturbance", "input", "inputs", "resource", "resources",
-        })),
-        ("state", frozenset({
-            "state", "states", "status", "stock", "stocks", "inventory", "level", "levels",
-            "sensor", "observation", "observations", "internal", "endogenous", "population",
-            "composition", "static",
-        })),
-    )
-
-    def canonical_role(role: str | None) -> str:
-        if role is None:
-            return "other"
-        raw = str(role).strip().lower()
-        if not raw:
-            return "other"
-        tokens = frozenset(tok for tok in _FALLBACK_ROLE_SPLIT.split(raw) if tok)
-        if not tokens:
-            return "other"
-        for canonical_name, group_tokens in _FALLBACK_ROLE_GROUPS:
-            if tokens & group_tokens:
-                return canonical_name
-        return "other"
 
 BROKER_TOKEN_ENV = "ECOGYM_MODEL_BROKER_API_TOKEN"
 BROKER_AUTH_FILE_ENV = "ECOGYM_MODEL_BROKER_AUTH_FILE"

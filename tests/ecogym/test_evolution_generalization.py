@@ -687,12 +687,12 @@ class TestGeneralStepLagRoleSegmentElimination(unittest.TestCase):
         # lag_2 at idx=5 crosses idx=3 (seg_id=-1) and falls back to anchor (delta == 0.0), never seeing 999/50
         self.assertAlmostEqual(float(feat_neg[2]), 0.0, places=6)
 
-        # Fallback when segment_id is absent: splits strictly on contiguous finite runs
-        series_nan = np.array([10.0, 11.0, np.nan, 20.0, 21.0], dtype=np.float64)
+        # Fallback when segment_id is absent: splits on multi-step (>=2) NaN gaps while tolerating 1-step dropouts
+        series_nan = np.array([10.0, 11.0, np.nan, np.nan, 20.0, 21.0], dtype=np.float64)
         _, fallback_segs = EvolverTools._segment_ids_or_runs(series_nan, None)
         self.assertEqual(int(fallback_segs[0]), int(fallback_segs[1]))
-        self.assertNotEqual(int(fallback_segs[1]), int(fallback_segs[3]))
-        self.assertEqual(int(fallback_segs[3]), int(fallback_segs[4]))
+        self.assertNotEqual(int(fallback_segs[1]), int(fallback_segs[4]))
+        self.assertEqual(int(fallback_segs[4]), int(fallback_segs[5]))
 
     def test_canonical_role_bucket_and_domain_neutral_discovery_hint(self) -> None:
         self.assertEqual(_canonical_role_bucket("action"), "action")

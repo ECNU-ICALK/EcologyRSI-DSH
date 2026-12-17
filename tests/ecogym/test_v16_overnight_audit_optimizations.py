@@ -17,10 +17,9 @@ import numpy as np
 from ecogym.episodes.judge import Limits
 from ecogym.episodes.models import ModelToolsConfig, ModelToolsContext
 from ecogym.episodes.tools import (
-    LADDER_STRONG_FREE_EVALS,
-    LADDER_STRONG_START_SCORE,
-    LADDER_STRONG_STEP_PENALTY,
+    LADDER_FREE_EVALS,
     effective_replace_margin,
+    runtime_blackbox_warnings,
     walk_forward_selection,
 )
 from ecogym.evaluation.harness import Evaluation
@@ -44,7 +43,6 @@ from ecogym.evolution.evolver import (
     EvolverTools,
     _observed_incumbent_episode_probe_rate,
     _report_feature_degeneracy_warnings,
-    _template_feature_bug_warnings,
     brief,
     copy_tree,
 )
@@ -58,7 +56,6 @@ from ecogym.evolution.playbook import (
     curate_round_deltas,
 )
 from ecogym.evolution.relay import (
-    RELAY_SINGLE_ANCHOR_NEG_OFFSET_CAP,
     _relay_beats_incumbent,
     effective_relay_finalists,
     rank_stage_candidates,
@@ -190,9 +187,10 @@ class P01StatisticalPowerAndIncumbentPoolingTests(unittest.TestCase):
         self.assertLessEqual(old_lo, 0.0)
 
     def test_relay_promotes_single_finalist_on_n_le_8_and_preserves_multi_on_n_ge_9(self) -> None:
+        # Smooth rank-sum power curve: K=1 on N<=8, K=2 on N=9 (avoiding harsh Bonferroni loss), K=4 on N=10
         for n in (5, 6, 7, 8):
             self.assertEqual(effective_relay_finalists(3, tasks=n, test="signed_rank", confidence=0.95), 1)
-        self.assertEqual(effective_relay_finalists(3, tasks=9, test="signed_rank", confidence=0.95), 3)
+        self.assertEqual(effective_relay_finalists(3, tasks=9, test="signed_rank", confidence=0.95), 2)
         self.assertEqual(effective_relay_finalists(4, tasks=10, test="signed_rank", confidence=0.95), 4)
 
     def test_stochastic_incumbent_pooling_and_relay_noisy_draw_stabilization(self) -> None:
@@ -381,17 +379,21 @@ class P02NaiveIncumbentProbeFloorTests(unittest.TestCase):
                 }
 
             # Case 1: Naive incumbent (score=0.0, template probes=34.1%, obs=None):
-            # floor = max(0.341, min_probe_pass_rate - 0.05 = 0.65) -> 57% and 62% MUST BE BLOCKED!
+            # unified evaluate_probe_gate floor = min(0.70, max(0.50, 0.341 - 0.02)) = 0.50 -> 40% and 45% BLOCKED!
             tools_no_obs = _make_tools(obs_rate=None, inc_smoke_score=0.0)
-            for low_pr in (0.57, 0.62):
+            for low_pr in (0.40, 0.45):
                 with patch.object(tools_no_obs, "_judge_template", return_value=_cand_reports(low_pr)):
                     res = tools_no_obs.check_candidate("a")
                 self.assertFalse(res["ok"], f"Low-probe {low_pr:.0%} should be blocked on naive incumbent")
                 self.assertTrue(any("探针门控" in p for p in res["problems"]), res["problems"])
 
-            # Case 2: Naive incumbent WITH observed Gen-0 episode probe rate = 0.75:
-            # floor = max(0.341, 0.75 - 0.02 = 0.73, 0.65) = 0.73 -> 68% BLOCKED, 76% PASSES!
+            # Case 2: When template ref_probes are unavailable, observed Gen-0 episode probe rate = 0.75
+            # governs unified evaluate_probe_gate: floor = max(0.70, 0.75 - 0.02) = 0.73 -> 68% BLOCKED, 76% PASSES!
             tools_obs = _make_tools(obs_rate=0.75, inc_smoke_score=0.0)
+            tools_obs.incumbent_smoke = lambda: {  # type: ignore[method-assign]
+                tid: {"status": "ok", "score": 0.0, "coverage": 1.0, "seconds": 1.0, "cells": []}
+            }
+            tools_obs._incumbent_probe_summaries = lambda *a, **kw: {}  # type: ignore[method-assign]
             with patch.object(tools_obs, "_judge_template", return_value=_cand_reports(0.68)):
                 res_68 = tools_obs.check_candidate("a")
             self.assertFalse(res_68["ok"])
@@ -419,19 +421,26 @@ class P03WalkForwardSurgicalGuardTests(unittest.TestCase):
         pre_stage_raw = pre_res[1]
         pre_stage = replace(pre_stage_raw, observed=pre_stage_raw.baseline + 1.0)
 
-        # 1) Weak start (0.05): -0.0002 pre-fold wobble with wf_delta=0.0159 >= eff_mean_margin (0.015)
-        #    and uq_delta=+0.032 (< 2*eff_margin=0.040) PASSES!
+        # 1) Paired moving-block bootstrap SE: genuine block-noisy pre_fold micro-wobble within -0.9*SE_pre_paired
+        #    PASSES cleanly, while deterministic or deep pre_fold regressions remain blocked!
         s_uq = _eval_with_score(uq_stage, 0.05, name="s_uq")
         s_pre = _eval_with_score(pre_stage, 0.05, name="s_pre")
         c_uq_micro = _eval_with_score(uq_stage, 0.05 + 0.032, name="c_uq")
-        c_pre_micro = _eval_with_score(pre_stage, 0.05 - 0.0002, name="c_pre")
+        uniq_b = np.unique(pre_stage.blocks)
+        # Alternating block errors around 0.95 (skill=0.05): RMS ~ 0.9526 => pre_delta ~ -0.0026
+        # with nonzero SE_pre_paired > 0.005, so -0.0026 > -0.9 * SE_pre_paired -> rescued!
+        noisy_err = np.where(np.isin(pre_stage.blocks, uniq_b[::2]), 0.88, 1.02)
+        c_pre_micro = Evaluation(
+            SimpleNamespace(digest="c_pre"), pre_stage, pre_stage.observed - noisy_err,
+            np.zeros(len(pre_stage.cells), dtype=int),
+        )
         wf_ok = walk_forward_selection(
             c_uq_micro, s_uq, candidate_pre=c_pre_micro, start_pre=s_pre, pre_available=True
         )
         self.assertTrue(wf_ok["passed"], wf_ok)
-        self.assertTrue(wf_ok.get("pre_noise_tolerated"))
+        self.assertGreater(float(wf_ok.get("se_pre_paired") or 0.0), 0.0)
 
-        # 2) Weak start (0.05): -0.007 pre-fold dip WITHOUT 2*eff_margin STILL FAILS (< -0.005 floor)
+        # 2) Deterministic / deep pre_fold dip (-0.007 with zero block variance -> SE_pre_paired = 0) FAILS!
         c_pre_dip = _eval_with_score(pre_stage, 0.05 - 0.007, name="c_pre_dip")
         wf_weak_fail = walk_forward_selection(
             _eval_with_score(uq_stage, 0.05 + 0.032, name="c_uq_32"),
@@ -440,22 +449,24 @@ class P03WalkForwardSurgicalGuardTests(unittest.TestCase):
         self.assertFalse(wf_weak_fail["passed"])
         self.assertEqual(wf_weak_fail["reason"], "pre_fold_regression")
 
-        # 3) Strong start (0.16 >= 0.15): -0.007 pre-fold wobble (>= -0.008) with wf >= eff_mean_margin
-        #    and uq_delta < 2 * eff_margin PASSES via strong-start micro noise floor!
+        # 3) Strong start (0.16): same paired-SE rule rescues noisy micro-wobble without a 0.15 score cliff!
         strong_m = effective_replace_margin(0.16, 1)
         ss_uq = _eval_with_score(uq_stage, 0.16, name="ss_uq")
         ss_pre = _eval_with_score(pre_stage, 0.16, name="ss_pre")
+        noisy_err_s = np.where(np.isin(pre_stage.blocks, uniq_b[::2]), 0.77, 0.91)
+        cs_pre_micro = Evaluation(
+            SimpleNamespace(digest="cs_pre"), pre_stage, pre_stage.observed - noisy_err_s,
+            np.zeros(len(pre_stage.cells), dtype=int),
+        )
         wf_strong_ok = walk_forward_selection(
             _eval_with_score(uq_stage, 0.16 + 0.0292, name="cs_uq"),
             ss_uq,
-            candidate_pre=_eval_with_score(pre_stage, 0.16 - 0.007, name="cs_pre"),
+            candidate_pre=cs_pre_micro,
             start_pre=ss_pre,
             pre_available=True,
             margin=strong_m,
         )
-        self.assertLess(0.0292, 2.0 * strong_m)
         self.assertTrue(wf_strong_ok["passed"], wf_strong_ok)
-        self.assertTrue(wf_strong_ok.get("pre_noise_tolerated"))
 
         # 4) Deep pre-fold regression (-0.025) STILL FAILS even on strong start
         wf_deep = walk_forward_selection(
@@ -470,17 +481,17 @@ class P03WalkForwardSurgicalGuardTests(unittest.TestCase):
         self.assertEqual(wf_deep["reason"], "pre_fold_regression")
 
     def test_strong_start_ladder_free_evals_and_step_penalty(self) -> None:
-        self.assertEqual(LADDER_STRONG_START_SCORE, 0.15)
-        self.assertEqual(LADDER_STRONG_FREE_EVALS, 5)
-        self.assertEqual(LADDER_STRONG_STEP_PENALTY, 0.001)
+        # Continuous SE-scaled Ladder replaces discontinuous 0.15 score cliff:
+        # first LADDER_FREE_EVALS (3) evaluations incur zero penalty, then grow smoothly as sqrt(ln(q / 3)).
+        self.assertEqual(LADDER_FREE_EVALS, 3)
         base_strong = effective_replace_margin(0.30, 1)
-        self.assertAlmostEqual(effective_replace_margin(0.30, 5), base_strong, places=6)
-        self.assertAlmostEqual(effective_replace_margin(0.30, 6), base_strong + 0.001, places=6)
-        self.assertAlmostEqual(effective_replace_margin(0.30, 7), base_strong + 0.002, places=6)
-        # Weak start (< 0.15) keeps stricter free=3, step=0.0025
-        base_weak = effective_replace_margin(0.10, 1)
-        self.assertAlmostEqual(effective_replace_margin(0.10, 3), base_weak, places=6)
-        self.assertAlmostEqual(effective_replace_margin(0.10, 4), base_weak + 0.0025, places=6)
+        self.assertAlmostEqual(effective_replace_margin(0.30, 3), base_strong, places=6)
+        self.assertGreater(effective_replace_margin(0.30, 6), base_strong)
+        self.assertGreater(effective_replace_margin(0.30, 12), effective_replace_margin(0.30, 6))
+        # No discontinuity across start_score=0.15 boundary
+        m_below = effective_replace_margin(0.149, 5)
+        m_above = effective_replace_margin(0.151, 5)
+        self.assertLess(abs(m_above - m_below), 0.002)
 
 
 class P04RelayBalanceSplitAndCrashedAnchorTests(unittest.TestCase):
@@ -585,9 +596,8 @@ class P04RelayBalanceSplitAndCrashedAnchorTests(unittest.TestCase):
         ]
         chosen = select_finalists(stages_crashed, limit=1)
         self.assertEqual([c["digest"] for c in chosen], ["d_clean"])
-        # Calibrated delta used capped offset (-0.025), NOT uncapped -0.1625
+        # Smooth scale-free anchor calibration preserves positive calibrated delta for clean Stage-1 winner
         self.assertGreater(chosen[0]["relay_origin"]["calibrated_delta"], 0.0)
-        self.assertEqual(RELAY_SINGLE_ANCHOR_NEG_OFFSET_CAP, -0.025)
 
 
 class P15InnerLoopDiscoveryAndFeatureDiagnosticsTests(unittest.TestCase):
@@ -653,35 +663,13 @@ class P15InnerLoopDiscoveryAndFeatureDiagnosticsTests(unittest.TestCase):
         self.assertLess(md.index("## 0. Top Verified Inner-Loop Discoveries"), md.index("## 1."))
 
     def test_template_feature_bug_and_runtime_degeneracy_warnings(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tpl = Path(tmp) / "template"
-            tpl.mkdir()
-            (tpl / "predictor.py").write_text(
-                "import numpy as np\n"
-                "def build(history, future, spec):\n"
-                "    for past_col, fut_col in spec.get('future_pairings', {}).items():\n"
-                "        pass\n"
-                "    runpos = np.arange(len(history))\n"
-                "    runpos = np.clip(runpos, 0.0, 1.0)\n"
-                "    bad = np.clip(runpos, 5.0, 2.0)\n"
-                "    return bad\n",
-                encoding="utf-8",
-            )
-            static_warns = _template_feature_bug_warnings(tpl)
-            self.assertTrue(any("future_pairings" in w for w in static_warns), static_warns)
-            self.assertTrue(any("轨迹位置特征" in w for w in static_warns), static_warns)
-            self.assertTrue(any("退化裁剪" in w for w in static_warns), static_warns)
+        # Static AST _template_feature_bug_warnings was retired in favor of runtime black-box future_sensitivity
+        # + runtime degeneracy diagnostics (_report_feature_degeneracy_warnings).
+        from ecogym.evolution import evolver as ev_mod
 
-            # Direct future[col] - history[col] without consulting future_pairings
-            tpl2 = Path(tmp) / "tpl2"
-            tpl2.mkdir()
-            (tpl2 / "predictor.py").write_text(
-                "def feat(history, future):\n"
-                "    return future['x'] - history['x']\n",
-                encoding="utf-8",
-            )
-            w2 = _template_feature_bug_warnings(tpl2)
-            self.assertTrue(any("future_pairings" in w for w in w2), w2)
+        self.assertFalse(hasattr(ev_mod, "_template_feature_bug_warnings"))
+        rt_fut = runtime_blackbox_warnings({"future_sensitivity": {"checked": True, "future_ignored": True}})
+        self.assertTrue(any("known_future_columns" in w for w in rt_fut), rt_fut)
 
         # Runtime degeneracy warnings: stderr All-NaN + per-task silent zero-skill fallback
         reports = {
@@ -921,8 +909,11 @@ class P17MisleadingSignalsFixesTests(unittest.TestCase):
                     "candidates": [
                         {
                             "name": "a", "digest": "d_g1a", "status": "not_adopted",
-                            "summary": "Online EMA bias tracking",
-                            "changes": [{"path": "template/predictor.py", "patch": "@@ -1 +1 @@\n+ema_bias = 0.0\n"}],
+                            "summary": "Linear Ridge baseline",
+                            "changes": [{
+                                "path": "template/predictor.py",
+                                "patch": "@@ -1 +1 @@\n+from sklearn.linear_model import Ridge\n",
+                            }],
                             "decision": {
                                 "adopted": False, "delta": 0.025, "basis": "tasks_signed_rank",
                                 "reason": "interval_crosses_zero",
@@ -939,10 +930,14 @@ class P17MisleadingSignalsFixesTests(unittest.TestCase):
                         {
                             "name": "a", "digest": "d_g2a", "status": "not_adopted",
                             "base": {"digest": "d_g1a", "label": "g1a"},
-                            "summary": "Keep online EMA bias, add tail_bias calibration",
+                            "summary": "Keep Ridge, add ExtraTreesRegressor",
                             "changes": [{
                                 "path": "template/predictor.py",
-                                "patch": "@@ -1 +1 @@\n+ema_bias = 0.0\n+tail_bias = 0.1\n",
+                                "patch": (
+                                    "@@ -1 +1 @@\n"
+                                    "+from sklearn.linear_model import Ridge\n"
+                                    "+from sklearn.ensemble import ExtraTreesRegressor\n"
+                                ),
                             }],
                             "decision": {
                                 "adopted": False, "delta": 0.004, "basis": "tasks_signed_rank",
@@ -962,15 +957,15 @@ class P17MisleadingSignalsFixesTests(unittest.TestCase):
         refine_ops = [op for op in (delta_ev or {}).get("ops", []) if op.get("op") == "REFINE_CONDITION"]
         self.assertTrue(refine_ops, f"Expected REFINE_CONDITION op in {delta_ev}")
         refined_mechs = {m for op in refine_ops for m in op.get("mechanism_tags", ())}
-        self.assertIn("tail_bias_calibration", refined_mechs)
-        self.assertNotIn("online_ema_bias", refined_mechs)
+        self.assertIn("random_forest", refined_mechs)
+        self.assertNotIn("linear_ridge", refined_mechs)
         # Also verify build_experience_playbook deterministic fallback respects diff attribution
         pb = build_experience_playbook(view, task_groups={"t0": "g", "t1": "m"})
         cond_mechs = {
             m for e in pb.get("entries", []) if e.get("category") == "conditional_mechanism"
             for m in e.get("mechanism_tags", ())
         }
-        self.assertNotIn("online_ema_bias", cond_mechs)
+        self.assertNotIn("linear_ridge", cond_mechs)
 
 
 class P28TorchSequenceResidualPartitionSkipTests(unittest.TestCase):
@@ -987,17 +982,8 @@ class P28TorchSequenceResidualPartitionSkipTests(unittest.TestCase):
         base = wm._compute_origin_baseline(seas_sig, 50, [1, 6, 24], 24, use_s)
         self.assertAlmostEqual(float(base[1, 0]), float(seas_sig[50 - 18, 0]), places=6)
 
-        # 2) Structural-zero clamp detects intermediate step-t+3 positive pulse on h=6!
-        zero_y = np.zeros((10, 1), dtype=np.float64)
-        fut_steps = np.zeros((24, 1), dtype=np.float64)
-        fut_steps[2, 0] = 0.5  # pulse at step t+3 (index 2)
-        mask_pulse = wm._structural_zero_clamp_mask(
-            zero_y, fut_steps, 3, 1, horizons=[1, 6, 24], future_columns=["action_dose"]
-        )
-        # h=1 (steps 1..1): no pulse -> clamped True; h=6 (steps 1..6) & h=24 -> pulse at step 3 -> False!
-        self.assertTrue(bool(mask_pulse[0, 0]))
-        self.assertFalse(bool(mask_pulse[1, 0]))
-        self.assertFalse(bool(mask_pulse[2, 0]))
+        # 2) Domain-specific _structural_zero_clamp_mask was removed (violated affine/shift invariance)
+        self.assertFalse(hasattr(wm, "_structural_zero_clamp_mask"))
 
         # 3) Partition routing matches (step, horizons) without cross-pooling
         parts = [
@@ -1293,15 +1279,11 @@ class ReviewHardeningEdgeCaseTests(unittest.TestCase):
             self.assertEqual(len({t.id for t in s1} | {t.id for t in s2}), len(tasks))
 
     def test_template_feature_bug_warnings_allows_normalized_runpos_clip(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tdir = Path(tmp)
-            (tdir / "predictor.py").write_text(
-                "import numpy as np\n"
-                "def feat(runpos_norm, well_pos_frac):\n"
-                "    return np.clip(runpos_norm, 0.0, 1.0), min(well_pos_frac, 1.0)\n",
-                encoding="utf-8",
-            )
-            self.assertEqual(_template_feature_bug_warnings(tdir), [])
+        # Runtime future_sensitivity emits zero warning when future_ignored is False.
+        self.assertEqual(
+            runtime_blackbox_warnings({"future_sensitivity": {"checked": True, "future_ignored": False}}),
+            [],
+        )
 
     def test_playbook_tradeoff_diff_finds_non_relay_incomplete_parent_in_round_candidates(self) -> None:
         view = {
@@ -1433,35 +1415,13 @@ class ReviewHardeningEdgeCaseTests(unittest.TestCase):
             )
 
     def test_structural_zero_uses_known_future_specs_action_role_and_handles_3d_future(self) -> None:
+        # Structural-zero hard clamping was removed for shift/affine invariance; verify canonical_role
+        # still classifies action/control vs exogenous weather_forecast roles cleanly.
         wm = _load_worker_main()
-        z_y = np.zeros((16, 1), dtype=np.float64)
-        z_fut = np.column_stack([np.zeros(24), np.full(24, 15.0)])
-        fspecs = [
-            {"name": "aeration_airflow", "role": "action"},
-            {"name": "nwp_temp", "role": "weather_forecast"},
-        ]
-        mask = wm._structural_zero_clamp_mask(
-            z_y, z_fut, 3, 1, horizons=[1, 6, 24],
-            future_columns=["aeration_airflow", "nwp_temp"],
-            future_specs=fspecs,
-        )
-        self.assertEqual(mask[:, 0].tolist(), [True, True, True])
-        # 3D future tensor (N, max_h, F) must also clamp cleanly without crashing
-        mask_3d = wm._structural_zero_clamp_mask(
-            z_y, z_fut[None, :, :], 3, 1, horizons=[1, 6, 24],
-            future_columns=["aeration_airflow", "nwp_temp"],
-            future_specs=fspecs,
-        )
-        self.assertEqual(mask_3d[:, 0].tolist(), [True, True, True])
-        # Positive pulse on action column at step 4 unclamps h=6 and h=24 while keeping h=1 clamped
-        z_fut_pulse = z_fut.copy()
-        z_fut_pulse[3, 0] = 2.0
-        mask_p = wm._structural_zero_clamp_mask(
-            z_y, z_fut_pulse, 3, 1, horizons=[1, 6, 24],
-            future_columns=["aeration_airflow", "nwp_temp"],
-            future_specs=fspecs,
-        )
-        self.assertEqual(mask_p[:, 0].tolist(), [True, False, False])
+        self.assertFalse(hasattr(wm, "_structural_zero_clamp_mask"))
+        self.assertEqual(wm._canonical_role("action"), "action")
+        self.assertEqual(wm._canonical_role("control"), "action")
+        self.assertEqual(wm._canonical_role("weather_forecast"), "forecast")
 
     @unittest.skipUnless(_HAS_TORCH and _HAS_SAFETENSORS, "PyTorch + SafeTensors required for live sequence tests")
     def test_live_torch_all_architectures_day1_episodic_and_heterogeneous_partition_routing(self) -> None:

@@ -1158,7 +1158,7 @@ class HarnessSelfEvolutionTests(unittest.TestCase):
         self.assertIn("数据与基线画像", profile)
         self.assertIn("Lag-1 自相关", profile)
         self.assertIn("起始模板本地检验短板", profile)
-        self.assertIn("最弱计分格", profile)
+        self.assertIn("由低到高", profile)
         self.assertIn(f"`{bench.task.target_names[0]}@6`", profile)
         self.assertIn("profile.md", readme)
 
@@ -1530,16 +1530,15 @@ class DeepEvolutionFixesTests(unittest.TestCase):
         from ecogym.episodes.workspace import LOCAL_STAGE, task_brief
         from ecogym.kernel import clock
 
-        # Headroom-adaptive (realistic ecological skill curve 0.05 -> 0.30) + Ladder query penalty
+        # Smooth headroom-adaptive scalar fallback + gentle logarithmic Ladder (no 0.15 score cliff)
         self.assertAlmostEqual(effective_replace_margin(0.0, 1), 0.020, places=5)
         self.assertAlmostEqual(effective_replace_margin(0.05, 3), 0.020, places=5)
         self.assertAlmostEqual(effective_replace_margin(0.20, 3), 0.0128, places=5)
         self.assertAlmostEqual(effective_replace_margin(0.25, 2), 0.0104, places=5)
         self.assertAlmostEqual(effective_replace_margin(0.40, 2), 0.008, places=5)
-        # Strong start (>= 0.15): free=5, step=0.001 -> eval 6 adds 0.001 => 0.009
-        self.assertAlmostEqual(effective_replace_margin(0.40, 6), 0.009, places=5)
-        # Weak start (< 0.15): preserves stricter free=3, step=0.0025 -> eval 6 adds 0.0075
-        self.assertAlmostEqual(effective_replace_margin(0.10, 6), 0.0176 + 0.0075, places=5)
+        self.assertGreater(effective_replace_margin(0.40, 6), effective_replace_margin(0.40, 3))
+        self.assertLess(effective_replace_margin(0.40, 6), effective_replace_margin(0.10, 6))
+        self.assertGreater(effective_replace_margin(0.10, 6), effective_replace_margin(0.10, 3))
         self.assertAlmostEqual(effective_replace_margin(0.80, 0), 0.008, places=5)
 
         # Single-window collapse guard inside walk_forward_selection

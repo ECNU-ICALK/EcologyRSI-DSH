@@ -17,7 +17,6 @@ from ecogym.episodes.agent import AgentSpec, dsh_patch, dsh_version
 from ecogym.episodes.gateway import Gateway, GatewayTimeouts
 from ecogym.episodes.judge import Limits
 from ecogym.episodes.runner import (
-    PROMPT,
     EpisodeConfig,
     _episode_prompt,
     _follow_up,
@@ -392,7 +391,9 @@ class PromptFollowUpEvolverAndCacheTests(unittest.TestCase):
         weak = _episode_prompt({"healthy": True, "local": {"score": 0.0}})
         self.assertIn("前 1/3 时间", weak)
         strong = _episode_prompt({"healthy": True, "local": {"score": 0.18}})
-        self.assertEqual(strong, PROMPT)
+        self.assertNotIn("前 1/3 时间", strong)
+        self.assertIn("前 3 次不同代码检验无额外 Ladder 抬升", strong)
+        self.assertIn("keep_start", strong)
 
     def test_follow_up_respects_dynamic_deadline_and_avoids_rushed_continuation(self):
         now = clock.now()

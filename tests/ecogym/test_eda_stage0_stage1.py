@@ -313,90 +313,22 @@ class Stage0AndStage1Tests(unittest.TestCase):
             )
             self.assertFalse(any("O(T²)" in w for w in template_structure_warnings(tpl_ok)))
 
-            # 2) Direct .tail(...) slicing inside _one -> ZERO O(T²) false positive!
-            tpl_tail = root / "ok_tail"
-            tpl_tail.mkdir()
-            (tpl_tail / "predictor.py").write_text(
-                "class Model:\n"
-                "    def _build(self, hist):\n"
-                "        return hist.to_numpy()\n"
-                "    def _one(self, hist):\n"
-                "        return self._build(hist.tail(200))[-1:]\n",
-                encoding="utf-8",
-            )
-            self.assertFalse(any("O(T²)" in w for w in template_structure_warnings(tpl_tail)))
+            # Static O(T²) AST heuristics were retired in favor of runtime black-box quadratic_probe
+            # telemetry (obfuscation-invariant 64-vs-512 row timing probe). Verify template_structure_warnings
+            # is a clean no-op while runtime_blackbox_warnings catches real O(T²) scaling.
+            from ecogym.episodes.tools import runtime_blackbox_warnings
 
-            # 3) Fake last_only=True where _build never slices -> STILL caught!
-            tpl_fake = root / "fake_last_only"
-            tpl_fake.mkdir()
-            (tpl_fake / "predictor.py").write_text(
-                "class Model:\n"
-                "    def _build(self, hist, last_only=False):\n"
-                "        return hist.to_numpy()\n"
-                "    def _one(self, hist):\n"
-                "        return self._build(hist, last_only=True)[-1:]\n",
-                encoding="utf-8",
+            self.assertEqual(template_structure_warnings(tpl_ok), [])
+            warns_q = runtime_blackbox_warnings({
+                "quadratic_probe": {"is_quadratic": True, "ms_short": 1.2, "ms_long": 8.4, "ratio": 7.0},
+            })
+            self.assertTrue(any("O(T²)" in w for w in warns_q), warns_q)
+            self.assertEqual(
+                runtime_blackbox_warnings({
+                    "quadratic_probe": {"is_quadratic": False, "ms_short": 1.2, "ms_long": 1.5, "ratio": 1.25},
+                }),
+                [],
             )
-            self.assertTrue(any("O(T²)" in w for w in template_structure_warnings(tpl_fake)))
-
-            # 4) Explicitly last_only=False -> STILL caught!
-            tpl_false = root / "false_kw"
-            tpl_false.mkdir()
-            (tpl_false / "predictor.py").write_text(
-                "class Model:\n"
-                "    def _build(self, hist, last_only=False):\n"
-                "        if last_only:\n"
-                "            hist = hist[slice(len(hist) - 10, len(hist))]\n"
-                "        return hist.to_numpy()\n"
-                "    def _one(self, hist):\n"
-                "        return self._build(hist, last_only=False)[-1:]\n",
-                encoding="utf-8",
-            )
-            self.assertTrue(any("O(T²)" in w for w in template_structure_warnings(tpl_false)))
-
-            # 5) Single-row hist['y'].iloc[-1] lookup + full _build(hist) -> STILL caught!
-            tpl_iloc1 = root / "iloc_minus1"
-            tpl_iloc1.mkdir()
-            (tpl_iloc1 / "predictor.py").write_text(
-                "class Model:\n"
-                "    def _build(self, hist):\n"
-                "        return hist.to_numpy()\n"
-                "    def _one(self, hist):\n"
-                "        cur = hist['y'].iloc[-1]\n"
-                "        return self._build(hist)[-1:] + cur\n",
-                encoding="utf-8",
-            )
-            self.assertTrue(any("O(T²)" in w for w in template_structure_warnings(tpl_iloc1)))
-
-            # 6) Fake last_only=True where _build only does forward lag slice a[1 + 1:] or slice(0, 10) -> STILL caught!
-            tpl_add = root / "fake_add_slice"
-            tpl_add.mkdir()
-            (tpl_add / "predictor.py").write_text(
-                "class Model:\n"
-                "    def _build(self, hist, last_only=False):\n"
-                "        a = hist.to_numpy()\n"
-                "        _ = slice(0, 10)\n"
-                "        return a[1 + 1:]\n"
-                "    def _one(self, hist):\n"
-                "        return self._build(hist, last_only=True)[-1:]\n",
-                encoding="utf-8",
-            )
-            self.assertTrue(any("O(T²)" in w for w in template_structure_warnings(tpl_add)))
-
-            # 7) Positional tail-mode arg self._build(hist, True) with real tail slice -> ZERO false positive!
-            tpl_pos = root / "ok_pos_tail"
-            tpl_pos.mkdir()
-            (tpl_pos / "predictor.py").write_text(
-                "class Model:\n"
-                "    def _build(self, hist, last_only=False):\n"
-                "        if last_only:\n"
-                "            hist = hist.iloc[-168:]\n"
-                "        return hist.to_numpy()\n"
-                "    def _one(self, hist):\n"
-                "        return self._build(hist, True)[-1:]\n",
-                encoding="utf-8",
-            )
-            self.assertFalse(any("O(T²)" in w for w in template_structure_warnings(tpl_pos)))
 
     def test_stage0_fast_track_persists_horizons_and_triage_displays_incumbent_horizons(self) -> None:
         bench = synthetic_bench(task=synthetic_task(horizons=(1, 6, 24)))
@@ -680,11 +612,10 @@ class Stage0AndStage1Tests(unittest.TestCase):
             self.assertLessEqual(len(atlas.markdown.splitlines()), ATLAS_MAX_LINES)
             # 2) Effective independent sample size N_eff ≈ 2 reported
             self.assertIn("N_eff ≈ 2", atlas.markdown)
-            # 3) Incumbent A_data audit catches cumulative_irrigation leaking in AND patchy ventilation_setpoint!
+            # 3) Data-driven A_data audit catches monotonic cumulative_irrigation drift AND patchy ventilation_setpoint!
             joined_audit = "\n".join(atlas.audit_findings)
             self.assertIn("cumulative_irrigation", joined_audit)
             self.assertIn("ventilation_setpoint", joined_audit)
-            self.assertIn("跨目标特征盲区", joined_audit)
             # 4) Thresholdout gating: confirms wind on temp@6, rejects spurious_driver, NEVER discovers uq_only_driver!
             confirmed_pairs = {(s["cell"], s["base_col"]) for s in atlas.confirmed_signals}
             self.assertIn(("temp@6", "outside_wind_speed"), confirmed_pairs)
@@ -798,7 +729,9 @@ class Stage0AndStage1Tests(unittest.TestCase):
             )
             atlas_fixed = build_data_atlas(tasks, benches, incumbent_template=tpl)
             audit_joined = "\n".join(atlas_fixed.audit_findings)
-            self.assertNotIn("cumulative_irrigation", audit_joined)
+            # Data-driven audit flags monotonic drift in the data itself regardless of template AST variable names,
+            # and never emits retired AST-based cross-target blindspot warnings.
+            self.assertIn("单调累计外生列漂移风险", audit_joined)
             self.assertNotIn("跨目标特征盲区", audit_joined)
 
         # 2) Multi-group pre signal MUST NOT pass 1-bit uq gate when 3 of 4 tasks (entire 2nd group) are missing on uq!

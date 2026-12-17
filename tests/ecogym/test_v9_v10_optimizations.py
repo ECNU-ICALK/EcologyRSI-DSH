@@ -191,10 +191,14 @@ class TestV10GlobalEpisodeSlot(unittest.TestCase):
 
 class TestV10SmartAutoFastTrack(unittest.TestCase):
     def test_strong_template_saturation_matches_v9_microcosm_trajectory(self) -> None:
-        # Microcosm Gen 6: 12/16 (75%) kept, but agents still gained +0.0037 over template -> stay agent mode
+        # Microcosm Gen 6: 12/16 (75%) kept, agents gained +0.0037 with cross-task variance (UCB > 0.005) -> agent mode
+        g6_round = _make_agent_round(6, "g5a", kept=12, total=16, tpl_score=0.4153, ep_over_tpl=0.0037)
+        g6_tasks = g6_round["template_attribution"]["arms"]["incumbent"]["tasks"]
+        for i, (_, tentry) in enumerate(sorted(g6_tasks.items())):
+            tentry["episode_over_template"] = 0.0037 + (0.008 if i % 2 == 0 else -0.008)
         v_g6 = {
             "incumbent": "g5a",
-            "rounds": [_make_agent_round(6, "g5a", kept=12, total=16, tpl_score=0.4153, ep_over_tpl=0.0037)],
+            "rounds": [g6_round],
         }
         sat6, _, _ = _recent_template_attribution_saturated(v_g6)
         self.assertFalse(sat6)
@@ -222,12 +226,19 @@ class TestV10SmartAutoFastTrack(unittest.TestCase):
         self.assertIn("内循环已饱和", note8)
         self.assertIn("69%", note8)
 
-        # Weak template (tpl=0.08 < 0.25) must NEVER trigger saturation fast-track even if ep_over <= 0
-        v_weak = {
+        # Score-scale-independent VOI: when agents genuinely beat a weak template (UCB >= min_delta),
+        # stay in agent mode; when agents keep 75% and lose -0.005 even on a low-skill domain (tpl=0.08),
+        # VOI triggers fast-track without an arbitrary 0.25 absolute score cutoff.
+        v_weak_gain = {
+            "incumbent": "weak",
+            "rounds": [_make_agent_round(2, "weak", kept=12, total=16, tpl_score=0.08, ep_over_tpl=+0.015)],
+        }
+        self.assertFalse(_auto_fast_track_status(v_weak_gain)[0])
+        v_weak_sat = {
             "incumbent": "weak",
             "rounds": [_make_agent_round(2, "weak", kept=12, total=16, tpl_score=0.08, ep_over_tpl=-0.005)],
         }
-        self.assertFalse(_auto_fast_track_status(v_weak)[0])
+        self.assertTrue(_auto_fast_track_status(v_weak_sat)[0])
 
     def test_fast_track_stall_reset_after_three_unadopted_rounds(self) -> None:
         # Mirrors V9 Greenhouse Gen 2 (16/16 kept) -> Gen 3 adopted -> Gen 4,5 unadopted -> Gen 6 adopted
@@ -659,13 +670,16 @@ class TestV10FastTrackIslandFilterAndBranchTemplateDirectives(unittest.TestCase)
                     )
                 self.assertIn("LAGGING_ISLAND_RELIC", captured_ag["b_pred"])
 
-                # 3) Beam Branch 2 starting from slow O(T^2) parent receives O(1) slicing directive even when
-                # incumbent itself is already O(1) fast!
+                # 3) Beam Branch 2 starting from archived parent g7c exposes g7c in EVOLVE.md and
+                # transplants g7c's template while keeping incumbent's non-template shell in fast-track mode.
                 captured_b2: dict[str, str] = {}
 
                 def fake_agent_b2(**kwargs):
                     w = kwargs["root"] / "work"
                     captured_b2["evolve_md"] = (w / "EVOLVE.md").read_text(encoding="utf-8")
+                    captured_b2["a_pred"] = (w / "candidates" / "a" / "template" / "predictor.py").read_text(
+                        encoding="utf-8"
+                    )
                     return _fake_session()
 
                 with (
@@ -681,6 +695,7 @@ class TestV10FastTrackIslandFilterAndBranchTemplateDirectives(unittest.TestCase)
                         incumbent=h_inc,
                         starting=h_b2_slow,
                         starting_label="g7c",
+                        extra_archived={"g7c": h_b2_slow},
                         suite=suite,
                         tasks=[task],
                         benches={task.id: bench},
@@ -695,7 +710,8 @@ class TestV10FastTrackIslandFilterAndBranchTemplateDirectives(unittest.TestCase)
                         method_research="internal",
                         fast_track_note="上一代 100% 的回合按起始模板评分：快速通道直评。",
                     )
-                self.assertIn("O(1) 尾部切片", captured_b2["evolve_md"])
+                self.assertIn("g7c", captured_b2["evolve_md"])
+                self.assertIn("BRANCH2_SLOW_OT2", captured_b2["a_pred"])
 
 
 if __name__ == "__main__":

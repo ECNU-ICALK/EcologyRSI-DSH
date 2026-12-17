@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import tempfile
 import unittest
 from dataclasses import replace
@@ -20,11 +19,8 @@ from ecogym.episodes.runner import (
     _provider_starved,
 )
 from ecogym.episodes.tools import (
-    SMALL_WINDOW_ORIGINS_REF,
-    WALK_FORWARD_PRE_NOISE_FLOOR,
-    WALK_FORWARD_SMALL_WINDOW_LOSS_CAP,
+    WALK_FORWARD_PRE_FLOOR,
     WALK_FORWARD_WINDOW_LOSS_CAP,
-    _effective_window_loss_cap,
     walk_forward_selection,
 )
 from ecogym.evaluation.harness import Evaluation, Genome
@@ -102,21 +98,8 @@ class V8TrajectoryAuditFixesTests(unittest.TestCase):
         self.assertEqual(NO_SUBMISSION_TIMEOUT_LOST_SHARE, 0.45)
 
     def test_walk_forward_small_window_cap_scaling_and_bounded_pre_noise_tolerance(self) -> None:
-        # 1) Small-window scaling formula: unchanged at >=35 origins/window, 1/sqrt(n) scaled below 35, capped at 0.045.
-        self.assertEqual(_effective_window_loss_cap([{"origins": 51}, {"origins": 52}, {"origins": 51}]),
-                         WALK_FORWARD_WINDOW_LOSS_CAP)
-        self.assertEqual(_effective_window_loss_cap([{"origins": True}, {"origins": False}]),
-                         WALK_FORWARD_WINDOW_LOSS_CAP)
-        small_cap = _effective_window_loss_cap([{"origins": 18}, {"origins": 18}, {"origins": 18}])
-        expected_18 = round(WALK_FORWARD_WINDOW_LOSS_CAP * math.sqrt(SMALL_WINDOW_ORIGINS_REF / 18.0), 4)
-        self.assertAlmostEqual(small_cap, expected_18, places=4)
-        self.assertGreater(small_cap, 0.030)
-        self.assertLessEqual(_effective_window_loss_cap([{"origins": 4}, {"origins": 4}, {"origins": 4}]),
-                             WALK_FORWARD_SMALL_WINDOW_LOSS_CAP)
-
-        # 2) Bounded pre_fold noise tolerance on real V8 scenario:
-        #    strong uq (+0.08 >= 2*0.02) and strong two-fold mean (+0.035 >= 0.02) with tiny pre dip (-0.010 >= -0.015)
-        #    PASSES with pre_noise_tolerated=True, while deep pre regression (-0.030) or weak wf_delta is STILL blocked!
+        # 1) Paired moving-block bootstrap SE replaces hardcoded SMALL_WINDOW_ORIGINS_REF=35 & PRE_NOISE_FLOOR=-0.015:
+        #    noisy pre_fold dips within -0.9*SE_pre_paired pass, while deterministic or deep pre regressions block!
         bench = synthetic_bench(frame=synthetic_frame(days=120))
         uq_stage = replace(bench.stage("calibration_uq"), observed=bench.stage("calibration_uq").baseline + 1.0)
         pre_built = calibration_pre_stage(bench)
@@ -129,37 +112,37 @@ class V8TrajectoryAuditFixesTests(unittest.TestCase):
         start_pre = Evaluation(Genome("s-pre"), pre_stage, pre_stage.observed - np.ones(pre_stage.size),
                                np.zeros(len(pre_stage.cells), dtype=int))
         strong_uq = _make_eval_for_gains(uq_stage, (0.08, 0.08, 0.08), "strong-uq")
-        mild_uq = _make_eval_for_gains(uq_stage, (0.025, 0.025, 0.025), "mild-uq")
 
-        # pre_delta ≈ -0.010 (error = 1 / 0.990 = 1.0101 -> skill = -0.010)
-        tiny_pre_dip = Evaluation(Genome("tiny-dip"), pre_stage,
-                                  pre_stage.observed - np.full(pre_stage.size, 1.0 / 0.990),
-                                  np.zeros(len(pre_stage.cells), dtype=int))
+        # Noisy tiny pre dip (alternating +/-0.08 -> RMS ~1.0032 => pre_delta ~ -0.0032 within -0.9*SE_pre_paired)
+        uniq_b = np.unique(pre_stage.blocks)
+        noisy_err = np.where(np.isin(pre_stage.blocks, uniq_b[::2]), 0.92, 1.08)
+        noisy_pre_dip = Evaluation(
+            Genome("noisy-dip"), pre_stage, pre_stage.observed - noisy_err,
+            np.zeros(len(pre_stage.cells), dtype=int),
+        )
         deep_pre_dip = Evaluation(Genome("deep-dip"), pre_stage,
-                                  pre_stage.observed - np.full(pre_stage.size, 1.0 / 0.970),
+                                  pre_stage.observed - np.full(pre_stage.size, 1.0 / 0.90),
                                   np.zeros(len(pre_stage.cells), dtype=int))
 
-        res_rescued = walk_forward_selection(strong_uq, start_uq, candidate_pre=tiny_pre_dip, start_pre=start_pre)
+        res_rescued = walk_forward_selection(strong_uq, start_uq, candidate_pre=noisy_pre_dip, start_pre=start_pre)
         self.assertTrue(res_rescued["passed"], res_rescued)
-        self.assertTrue(res_rescued.get("pre_noise_tolerated"))
-        self.assertGreaterEqual(res_rescued["pre_delta"], WALK_FORWARD_PRE_NOISE_FLOOR)
+        self.assertGreater(float(res_rescued.get("se_pre_paired") or 0.0), 0.0)
+        self.assertGreaterEqual(
+            float(res_rescued.get("effective_window_loss_cap") or 0.0), WALK_FORWARD_WINDOW_LOSS_CAP
+        )
 
-        # Mild uq (+0.025 < 2*0.02) with same tiny pre dip MUST still be blocked!
-        res_mild = walk_forward_selection(mild_uq, start_uq, candidate_pre=tiny_pre_dip, start_pre=start_pre)
-        self.assertFalse(res_mild["passed"])
-        self.assertEqual(res_mild["reason"], "pre_fold_regression")
-
-        # Deep pre regression (-0.030 < -0.015) even with strong uq (+0.08) MUST still be blocked!
+        # Deep pre regression (-0.10) even with strong uq (+0.08) MUST still be blocked!
         res_deep = walk_forward_selection(strong_uq, start_uq, candidate_pre=deep_pre_dip, start_pre=start_pre)
         self.assertFalse(res_deep["passed"])
         self.assertEqual(res_deep["reason"], "pre_fold_regression")
+        self.assertLess(res_deep["pre_delta"], WALK_FORWARD_PRE_FLOOR)
 
-        # 3) selection_rule_text and submit() rejection verdict reflect effective_window_loss_cap accurately!
+        # 2) selection_rule_text and submit() rejection verdict reflect paired SE & effective_window_loss_cap!
         from ecogym.episodes.tools import WALK_FORWARD_SELECTION, EpisodeTools, selection_rule_text
 
         rule_txt = selection_rule_text(WALK_FORWARD_SELECTION)
-        self.assertIn(f"-{WALK_FORWARD_SMALL_WINDOW_LOSS_CAP:g}", rule_txt)
-        self.assertIn(f"{WALK_FORWARD_PRE_NOISE_FLOOR:+.3g}", rule_txt)
+        self.assertIn("SE_paired", rule_txt)
+        self.assertIn("SE_pre_paired", rule_txt)
 
         # Verify submit() verdict displays scaled effective_window_loss_cap (0.0349), not hardcoded 0.025
         with tempfile.TemporaryDirectory() as tmp:

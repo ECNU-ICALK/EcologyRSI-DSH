@@ -261,7 +261,7 @@ class HypothesisAndTaxonomyTests(unittest.TestCase):
             code_changes,
             summary="加入梯度提升树成员，锚点与数值卫生不变，三成员集成不变",
         )
-        self.assertEqual(prof_code["mechanism_tags"], ["nonlinear_model_family"])
+        self.assertEqual(prof_code["mechanism_tags"], ["gbdt"])
         self.assertNotIn("numeric_hygiene_guard", prof_code["mechanism_tags"])
         self.assertNotIn("multi_scale_ensemble", prof_code["mechanism_tags"])
 
@@ -322,6 +322,7 @@ class AttributionLineagePlaybookTests(unittest.TestCase):
                         _candidate(
                             "b", digest="d_g2b", parent="d_g1a", delta=0.0020, adopted=False,
                             summary="物理驱动优先级外生列扩展",
+                            proposal="---\nmechanism_tags: [exog_feature_engineering]\n---\n外生列扩展",
                             changes=[{"path": "template/predictor.py", "patch": "+exog_priority = ['rad']\n"}],
                             smoke={"score": 0.212, "incumbent_score": 0.210},
                             cells={"air@1": 0.014, "rh@1": 0.012, "air@24": -0.005, "rh@24": -0.004},
@@ -330,6 +331,7 @@ class AttributionLineagePlaybookTests(unittest.TestCase):
                         _candidate(
                             "c", digest="d_g2c", parent="d_g1a", delta=0.0002, adopted=False,
                             summary="在线 EMA 偏差漂移修正",
+                            proposal="---\nmechanism_tags: [online_ema_bias]\n---\nEMA 修正",
                             changes=[{"path": "template/predictor.py", "patch": "+ema_bias = 0.01\n"}],
                             smoke={"score": 0.2101, "incumbent_score": 0.210, "err_corr": 0.9992},
                             tasks=[{"task": f"ecology.dsA.crop@1:t{i}", "delta": 0.0002} for i in range(4)],
@@ -338,6 +340,7 @@ class AttributionLineagePlaybookTests(unittest.TestCase):
                         _candidate(
                             "d", digest="d_g2d", parent="d_g1a", delta=-0.0085, adopted=False,
                             summary="因果尾部均值偏差直接回加",
+                            proposal="---\nmechanism_tags: [tail_bias_calibration]\n---\n尾部偏差回加",
                             changes=[{"path": "template/predictor.py", "patch": "+tail_bias = -0.1\n"}],
                             smoke={"score": 0.205, "incumbent_score": 0.210},
                             tasks=[{"task": "ecology.dsA.crop@1:t0", "delta": -0.02, "reason": "credible_regression"}],
@@ -400,7 +403,7 @@ class AttributionLineagePlaybookTests(unittest.TestCase):
         # Playbook lifecycle & coverage audit
         pb = build_experience_playbook(view)
         entries_by_m = {e["mechanism_id"]: e for e in pb["entries"]}
-        self.assertEqual(entries_by_m["nonlinear_model_family"]["status"], "absorbed_in_incumbent")
+        self.assertEqual(entries_by_m["gbdt"]["status"], "absorbed_in_incumbent")
         self.assertEqual(entries_by_m["horizon_scalar_reweight"]["category"], "overfit_trap")
         self.assertEqual(entries_by_m["tail_bias_calibration"]["status"], "refuted")
         self.assertEqual(entries_by_m["exog_feature_engineering"]["status"], "contested")
@@ -481,6 +484,7 @@ class AttributionLineagePlaybookTests(unittest.TestCase):
         self.assertEqual(pb_with_prior["entries"][0]["status"], "inherited_provisional")
 
     def test_deprecated_lifecycle_after_two_consecutive_post_positive_failures(self) -> None:
+        ct_prop = "---\nmechanism_tags: [cross_target_coupling]\n---\n跨目标特征"
         view = {
             "run_id": "evo:decay",
             "seed": {"digest": "s0", "name": "seed"},
@@ -488,16 +492,19 @@ class AttributionLineagePlaybookTests(unittest.TestCase):
             "rounds": [
                 {"generation": 1, "incumbent": "s0", "finished": True, "candidates": [
                     _candidate("a", digest="d1", parent="s0", delta=0.003, summary="跨目标特征",
+                               proposal=ct_prop,
                                changes=[{"path": "template/predictor.py", "patch": "+cross_target = 1\n"}],
                                smoke={"score": 0.203, "incumbent_score": 0.200}),
                 ]},
                 {"generation": 2, "incumbent": "s0", "finished": True, "candidates": [
                     _candidate("a", digest="d2", parent="s0", delta=0.0001, summary="跨目标特征 v2",
+                               proposal=ct_prop,
                                changes=[{"path": "template/predictor.py", "patch": "+cross_target = 2\n"}],
                                smoke={"score": 0.2001, "incumbent_score": 0.200, "err_corr": 0.999}),
                 ]},
                 {"generation": 3, "incumbent": "s0", "finished": True, "candidates": [
                     _candidate("a", digest="d3", parent="s0", delta=0.0001, summary="跨目标特征 v3",
+                               proposal=ct_prop,
                                changes=[{"path": "template/predictor.py", "patch": "+cross_target = 3\n"}],
                                smoke={"score": 0.2001, "incumbent_score": 0.200, "err_corr": 0.999}),
                 ]},
@@ -736,12 +743,13 @@ class IntegrationAndReplayTests(unittest.TestCase):
                 generation=3,
                 playbook_dead_ends=pb_dead,
             )
-            # Dynamic Playbook warning fires even when MECHANISM_CLUSTERS does NOT include tail_bias_calibration
+            # Dynamic Playbook warning fires via explicit frontmatter mechanism_tags without legacy regex clusters
             tools._edits["a"] = (
                 {"template/predictor.py:tail_bias = float(np.mean(resid[-24:]))"},
                 {"template/predictor.py:tail_bias = float(np.mean(resid[-24:]))"},
             )
-            warns_no_falsif = tools.dead_end_warnings("a")
+            prop_no_falsif = "---\nmechanism_tags: [tail_bias_calibration]\n---\n尝试尾部均值偏差回加"
+            warns_no_falsif = tools.dead_end_warnings("a", proposal=prop_no_falsif)
             self.assertTrue(any("反转陷阱预警" in w and "g2a(-0.0450)" in w for w in warns_no_falsif))
             self.assertTrue(any("falsification" in w for w in warns_no_falsif))
 
@@ -1015,7 +1023,7 @@ class AdversarialAndRegressionTests(unittest.TestCase):
         self.assertIn("ExtraTreesRegressor", syms)
         prof = extract_change_profile(rem_changes, summary="移除尾部偏差校准，加入极端随机树并微调中时距权重")
         self.assertNotIn("tail_bias_calibration", prof["mechanism_tags"])
-        self.assertIn("nonlinear_model_family", prof["mechanism_tags"])
+        self.assertIn("random_forest", prof["mechanism_tags"])
 
     def test_anti_hallucination_polarity_idempotency_forged_add_and_replay(self) -> None:
         rec_win = {
@@ -1067,6 +1075,7 @@ class AdversarialAndRegressionTests(unittest.TestCase):
                 "generation": 1, "incumbent": "s0", "finished": True,
                 "candidates": [_candidate(
                     "a", digest="d1", parent="s0", delta=0.003, summary="跨目标耦合特征",
+                    proposal="---\nmechanism_tags: [cross_target_coupling]\n---\n跨目标耦合",
                     changes=[{"path": "template/predictor.py", "patch": "+cross_target = 1\n"}],
                     smoke={"score": 0.203, "incumbent_score": 0.200},
                 )],
@@ -1104,9 +1113,11 @@ class AdversarialAndRegressionTests(unittest.TestCase):
                 "generation": 1, "incumbent": "s0", "finished": True,
                 "candidates": [
                     _candidate("a", digest="p1a", parent="s0", delta=-0.012, summary="因果尾部均值偏差直接回加",
+                               proposal="---\nmechanism_tags: [tail_bias_calibration]\n---\n尾部偏差",
                                changes=[{"path": "template/predictor.py", "patch": "+tail_bias = -0.1\n"}],
                                smoke={"score": 0.22, "incumbent_score": 0.20}),
                     _candidate("b", digest="p1b", parent="s0", delta=0.004, summary="跨目标耦合特征",
+                               proposal="---\nmechanism_tags: [cross_target_coupling]\n---\n跨目标",
                                changes=[{"path": "template/predictor.py", "patch": "+cross_target = 1\n"}],
                                smoke={"score": 0.204, "incumbent_score": 0.20}),
                 ],
@@ -1118,6 +1129,7 @@ class AdversarialAndRegressionTests(unittest.TestCase):
                 "generation": 1, "incumbent": "s0", "finished": True,
                 "candidates": [
                     _candidate("a", digest="p2a", parent="s0", delta=-0.008, summary="跨目标耦合扩至全时距失败",
+                               proposal="---\nmechanism_tags: [cross_target_coupling]\n---\n跨目标全时距",
                                changes=[{"path": "template/predictor.py", "patch": "+cross_target = 2\n"}],
                                smoke={"score": 0.201, "incumbent_score": 0.20}),
                 ],
@@ -1129,6 +1141,7 @@ class AdversarialAndRegressionTests(unittest.TestCase):
                 "generation": 1, "incumbent": "s0", "finished": True,
                 "candidates": [
                     _candidate("a", digest="c1a", parent="s0", delta=0.004, summary="短时距二阶动量",
+                               proposal="---\nmechanism_tags: [short_horizon_dynamics]\n---\n短时距动量",
                                changes=[{"path": "template/predictor.py", "patch": "+momentum = 1\n"}],
                                smoke={"score": 0.204, "incumbent_score": 0.20}),
                 ],
@@ -1177,9 +1190,12 @@ class AdversarialAndRegressionTests(unittest.TestCase):
                 {"template/predictor.py:ema_bias = 0.3", "template/predictor.py:tail_bias = 0.2"},
                 {"template/predictor.py:ema_bias = 0.3", "template/predictor.py:tail_bias = 0.2"},
             )
-            boiler_prop = "---\nfalsification: '若目标时距在隐藏期未见正增益则推翻'\n---\n"
+            boiler_prop = (
+                "---\nmechanism_tags: [online_ema_bias, tail_bias_calibration]\n"
+                "falsification: '若目标时距在隐藏期未见正增益则推翻'\n---\n"
+            )
             warns = tools.dead_end_warnings("a", proposal=boiler_prop)
-            # online_ema_bias warned ONCE (legacy), not duplicated by playbook; tail_bias warned as cross-run inherited
+            # online_ema_bias warned ONCE (via playbook), tail_bias warned as cross-run inherited
             ema_warns = [w for w in warns if "EMA" in w or "ema" in w.lower()]
             self.assertEqual(len(ema_warns), 1)
             self.assertTrue(any("跨运行历史反转陷阱" in w for w in warns))
@@ -1547,6 +1563,7 @@ class AdversarialAndRegressionTests(unittest.TestCase):
                      ),
                      _candidate("b", digest="d1b", parent="s0", delta=0.0001,
                                 summary="在线 EMA 偏差漂移修正",
+                                proposal="---\nmechanism_tags: [online_ema_bias]\n---\nEMA",
                                 changes=[{"path": "template/predictor.py", "patch": "+ema_bias = 0.01\n"}],
                                 smoke={"err_corr": 0.9995},
                                 tasks=[{"task": "t0", "delta": 0.0001}]),
@@ -1555,6 +1572,7 @@ class AdversarialAndRegressionTests(unittest.TestCase):
                  "candidates": [
                      _candidate("a", digest="d2a", parent="d1a", delta=0.0001,
                                 summary="在线 EMA 偏差漂移修正 v2",
+                                proposal="---\nmechanism_tags: [online_ema_bias]\n---\nEMA v2",
                                 changes=[{"path": "template/predictor.py", "patch": "+ema_bias = 0.02\n"}],
                                 smoke={"err_corr": 0.9996},
                                 tasks=[{"task": "t0", "delta": 0.0001}]),
@@ -1570,8 +1588,8 @@ class AdversarialAndRegressionTests(unittest.TestCase):
         self.assertIsNotNone(ev2)
         replayed1, _ = apply_playbook_deltas([], [ev1], all_p_recs)
         replayed1_by_m = {e["mechanism_id"]: e for e in replayed1}
-        self.assertEqual(replayed1_by_m["nonlinear_model_family"]["helpful_count"], 1)
-        self.assertEqual(replayed1_by_m["nonlinear_model_family"]["status"], "absorbed_in_incumbent")
+        self.assertEqual(replayed1_by_m["gbdt"]["helpful_count"], 1)
+        self.assertEqual(replayed1_by_m["gbdt"]["status"], "absorbed_in_incumbent")
         # 1st NOOP: neutral_count=1, harmful_count=0, still provisional
         self.assertEqual(replayed1_by_m["online_ema_bias"]["harmful_count"], 0)
         self.assertEqual(replayed1_by_m["online_ema_bias"]["neutral_count"], 1)
@@ -1580,7 +1598,7 @@ class AdversarialAndRegressionTests(unittest.TestCase):
         replayed2, _ = apply_playbook_deltas(replayed1, [ev1, ev2], all_p_recs)  # re-apply ev1 to check idempotency
         replayed2_by_m = {e["mechanism_id"]: e for e in replayed2}
         # Full parity with _synthesize_deterministic_entries on both mechanisms!
-        for mid in ("nonlinear_model_family", "online_ema_bias"):
+        for mid in ("gbdt", "online_ema_bias"):
             self.assertEqual(replayed2_by_m[mid]["helpful_count"], synth_by_m[mid]["helpful_count"], msg=mid)
             self.assertEqual(replayed2_by_m[mid]["harmful_count"], synth_by_m[mid]["harmful_count"], msg=mid)
             self.assertEqual(replayed2_by_m[mid]["neutral_count"], synth_by_m[mid]["neutral_count"], msg=mid)
@@ -1690,6 +1708,7 @@ class AdversarialAndRegressionTests(unittest.TestCase):
                     "candidates": [_candidate(
                         "a", digest="d_ptrap", parent=inc_h.digest, delta=-0.015,
                         summary="因果尾部均值偏差直接回加",
+                        proposal="---\nmechanism_tags: [tail_bias_calibration]\n---\n尾部偏差回加",
                         changes=[{"path": "template/predictor.py", "patch": "+tail_bias = -0.2\n"}],
                         smoke={"score": 0.22, "incumbent_score": 0.20},
                     )],
@@ -1734,7 +1753,7 @@ class AdversarialAndRegressionTests(unittest.TestCase):
                 )
             self.assertEqual(spy_prior.call_count, 1)
             self.assertEqual(spy_exp.call_count, 1)
-            self.assertIn("因果尾部均值偏差直接回加", disc_seen["hint"])
+            self.assertIn("因果尾部均值偏差校准", disc_seen["hint"])
 
     def test_ledger_row_cap_and_english_removal_clauses(self) -> None:
         # 1) MAX_LEDGER_ROWS cap keeps full summary across all 30 records while rendering only 24 newest rows
@@ -1761,27 +1780,36 @@ class AdversarialAndRegressionTests(unittest.TestCase):
         self.assertNotIn("| `g1a` |", md)
         self.assertIn(f"仅保留最近 {MAX_LEDGER_ROWS} 条", md)
 
-        # 2) English removal / avoidance / unchanged clauses do not mis-tag removed mechanisms
+        # 2) Prose summary clauses never fabricate mechanism tags; objective AST code changes drive family tags
         cases = [
             (
                 "Remove tail_bias calibration, add ExtraTreesRegressor",
-                "nonlinear_model_family", "tail_bias_calibration",
+                "+from sklearn.ensemble import ExtraTreesRegressor\n",
+                "random_forest", "tail_bias_calibration",
             ),
-            ("Drop ema_bias and add ExtraTreesRegressor", "nonlinear_model_family", "online_ema_bias"),
-            ("Drop ema_bias and tail_bias, add cross_target coupling", "cross_target_coupling", "online_ema_bias"),
-            ("Disable profile_shrink while keeping Ridge", "linear_residual_model", "horizon_scalar_reweight"),
+            (
+                "Drop ema_bias and add ExtraTreesRegressor",
+                "+from sklearn.ensemble import ExtraTreesRegressor\n",
+                "random_forest", "online_ema_bias",
+            ),
+            (
+                "Disable profile_shrink while keeping Ridge",
+                "+from sklearn.linear_model import Ridge\n",
+                "linear_ridge", "horizon_scalar_reweight",
+            ),
             (
                 "Add HistGradientBoostingRegressor without tail_bias",
-                "nonlinear_model_family", "tail_bias_calibration",
+                "+from sklearn.ensemble import HistGradientBoostingRegressor\n",
+                "gbdt", "tail_bias_calibration",
             ),
-            ("Avoid online_ema_bias and use cross_target features", "cross_target_coupling", "online_ema_bias"),
             (
                 "Keep profile_anchor unchanged, add ExtraTreesRegressor",
-                "nonlinear_model_family", "profile_anchor_structure",
+                "+from sklearn.ensemble import ExtraTreesRegressor\n",
+                "random_forest", "profile_anchor_structure",
             ),
         ]
-        tpl_change = [{"path": "template/predictor.py", "patch": "+x = 1\n"}]
-        for summary_txt, expected_tag, excluded_tag in cases:
+        for summary_txt, patch_txt, expected_tag, excluded_tag in cases:
+            tpl_change = [{"path": "template/predictor.py", "patch": patch_txt}]
             prof = extract_change_profile(tpl_change, summary=summary_txt)
             self.assertIn(expected_tag, prof["mechanism_tags"], msg=summary_txt)
             self.assertNotIn(excluded_tag, prof["mechanism_tags"], msg=summary_txt)
@@ -2017,7 +2045,9 @@ class AdversarialAndRegressionTests(unittest.TestCase):
                 {"template/predictor.py:tail_bias = 0.15"},
                 {"template/predictor.py:tail_bias = 0.15"},
             )
-            g2_dead_warns = tools_g2.dead_end_warnings("a")
+            g2_dead_warns = tools_g2.dead_end_warnings(
+                "a", proposal="---\nmechanism_tags: [tail_bias_calibration]\n---\n尝试尾部偏差"
+            )
             self.assertTrue(any("反转陷阱预警" in w and "g1c" in w for w in g2_dead_warns))
 
             # --- GENERATION 2 ROUND EXECUTION ---
@@ -2374,23 +2404,31 @@ class AdversarialAndRegressionTests(unittest.TestCase):
         self.assertNotIn("gain", sb["variants"][0])
         self.assertEqual(sb["variants"][0]["pre_gain"], 0.01)
 
-        # 6) Hard English & mixed Chinese/English unchanged/removal/replacement clauses
-        tpl = [{"path": "template/predictor.py", "patch": "+x = 1\n"}]
+        # 6) Prose summaries NEVER inject retired keyword tags; AST code imports drive objective family tags
         hard_cases = [
-            ("Add Ridge and keep ema_bias unchanged", "linear_residual_model", "online_ema_bias"),
+            ("Add Ridge and keep ema_bias unchanged", "+from sklearn.linear_model import Ridge\n",
+             "linear_ridge", "online_ema_bias"),
             ("Add ExtraTreesRegressor with profile_anchor unchanged",
-             "nonlinear_model_family", "profile_anchor_structure"),
-            ("新增梯度提升树且锚点不变", "nonlinear_model_family", "profile_anchor_structure"),
+             "+from sklearn.ensemble import ExtraTreesRegressor\n",
+             "random_forest", "profile_anchor_structure"),
+            ("新增梯度提升树且锚点不变", "+from sklearn.ensemble import HistGradientBoostingRegressor\n",
+             "gbdt", "profile_anchor_structure"),
             ("Remove ema_bias and train HistGradientBoostingRegressor",
-             "nonlinear_model_family", "online_ema_bias"),
-            ("Drop tail_bias and fit Ridge", "linear_residual_model", "tail_bias_calibration"),
-            ("Remove ema_bias + tail_bias, add Ridge", "linear_residual_model", "tail_bias_calibration"),
-            ("移除 ema_bias, 新增 Ridge", "linear_residual_model", "online_ema_bias"),
-            ("Replace tail_bias with ExtraTreesRegressor", "nonlinear_model_family", "tail_bias_calibration"),
-            ("Use drop_na and dropout with Ridge", "linear_residual_model", None),
+             "+from sklearn.ensemble import HistGradientBoostingRegressor\n",
+             "gbdt", "online_ema_bias"),
+            ("Drop tail_bias and fit Ridge", "+from sklearn.linear_model import Ridge\n",
+             "linear_ridge", "tail_bias_calibration"),
+            ("Remove ema_bias + tail_bias, add Ridge", "+from sklearn.linear_model import Ridge\n",
+             "linear_ridge", "tail_bias_calibration"),
+            ("移除 ema_bias, 新增 Ridge", "+from sklearn.linear_model import Ridge\n",
+             "linear_ridge", "online_ema_bias"),
+            ("Replace tail_bias with ExtraTreesRegressor", "+from sklearn.ensemble import ExtraTreesRegressor\n",
+             "random_forest", "tail_bias_calibration"),
+            ("Use drop_na and dropout with Ridge", "+from sklearn.linear_model import Ridge\n",
+             "linear_ridge", None),
         ]
-        for text, exp_tag, excl_tag in hard_cases:
-            prof = extract_change_profile(tpl, summary=text)
+        for text, patch_txt, exp_tag, excl_tag in hard_cases:
+            prof = extract_change_profile([{"path": "template/predictor.py", "patch": patch_txt}], summary=text)
             self.assertIn(exp_tag, prof["mechanism_tags"], msg=text)
             if excl_tag is not None:
                 self.assertNotIn(excl_tag, prof["mechanism_tags"], msg=text)

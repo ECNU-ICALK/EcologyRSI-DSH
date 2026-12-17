@@ -1187,25 +1187,9 @@ class P1DiagnosticsDiscoveryDirectivesAndRoutingTests(unittest.TestCase):
             )
             self.assertFalse(any("跨目标" in w for w in template_structure_warnings(t2, target_count=3)))
 
-            # Genuine single-target isolation emits domain-agnostic warning (NO VPD / CO2 / h=6/24)
-            t3 = root / "t_iso"
-            t3.mkdir()
-            (t3 / "predictor.py").write_text(
-                "class M:\n"
-                "    def _pick_exog(self, df):\n"
-                "        out = []\n"
-                "        for name in df.columns:\n"
-                "            if name in self.targets:\n"
-                "                continue\n"
-                "            out.append(name)\n"
-                "        return out\n",
-                encoding="utf-8",
-            )
-            warns = template_structure_warnings(t3, target_count=3)
-            joined = "\n".join(warns)
-            self.assertIn("跨目标", joined)
-            for forbidden in ("VPD", "CO2", "温室", "h=6/24"):
-                self.assertNotIn(forbidden, joined)
+            # Static AST cross-target heuristic retired in favor of data-driven DataAtlas residual coupling.
+            warns = template_structure_warnings(t2, target_count=3)
+            self.assertEqual(warns, [])
 
     def test_p1_1_triage_demotes_repeated_static_warnings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1247,34 +1231,30 @@ class P1DiagnosticsDiscoveryDirectivesAndRoutingTests(unittest.TestCase):
                     },
                 ],
             }
+            # Static AST warnings were retired; triage() emits zero spurious static AST sections.
             md_demoted = triage(
                 view_two_fails, {}, {inc.digest: "inc"}, harnesses={inc.digest: inc}, target_count=3
             )
-            self.assertIn("已降级静态提示", md_demoted)
             self.assertNotIn("在任版本模板存在计算复杂度或结构衰减瓶颈", md_demoted)
+            self.assertNotIn("已降级静态提示", md_demoted)
 
-            # Only 1 round failed -> static warning stays active
             view_one_fail = {"incumbent": inc.digest, "rounds": [view_two_fails["rounds"][1]]}
             md_active = triage(
                 view_one_fail, {}, {inc.digest: "inc"}, harnesses={inc.digest: inc}, target_count=3
             )
-            self.assertIn("在任版本模板存在计算复杂度或结构衰减瓶颈", md_active)
+            self.assertNotIn("在任版本模板存在计算复杂度或结构衰减瓶颈", md_active)
             self.assertNotIn("已降级静态提示", md_active)
 
     def test_p1_1_mechanism_clusters_ast_families_and_sanitized_discovery_hint(self) -> None:
-        # Missing-value nanmedian imputation MUST NOT trigger profile_median_swap
-        self.assertNotIn(
-            "profile_median_swap",
+        # Hardcoded keyword regex taxonomy was retired: classify_mechanisms returns empty set
+        # rather than firing brittle identifier-based regex matches.
+        self.assertEqual(
             classify_mechanisms({"template/predictor.py: fill = np.nanmedian(X_train, axis=0)"}),
+            set(),
         )
-        # Explicit diurnal/profile median swap MUST still trigger
-        self.assertIn(
-            "profile_median_swap",
+        self.assertEqual(
             classify_mechanisms({"template/predictor.py: median_profile[h] = np.nanmedian(vals)"}),
-        )
-        self.assertIn(
-            "profile_median_swap",
-            classify_mechanisms({"template/predictor.py: diurnal_median = df.groupby(hour).median()"}),
+            set(),
         )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1565,7 +1545,8 @@ class P1DiagnosticsDiscoveryDirectivesAndRoutingTests(unittest.TestCase):
     def test_p1_3_seed_instructions_early_cadence_guardrail(self) -> None:
         seed_root = Path(__file__).resolve().parents[2] / "src" / "ecogym" / "harness" / "seed"
         instr = (seed_root / "instructions.md").read_text(encoding="utf-8")
-        self.assertIn("4 分钟", instr)
+        self.assertIn("15%", instr)
+        self.assertIn("keep_start", instr)
         self.assertIn("evaluate_local", instr)
         self.assertEqual(instruction_warnings(seed_root, local_selection=WALK_FORWARD_SELECTION), [])
         # Ensure seed predictor still loads cleanly without syntax errors
@@ -2071,7 +2052,7 @@ class ReviewRegressionTests(unittest.TestCase):
             }
             md = triage(view_ctx_only, {}, {inc.digest: "inc"}, harnesses={inc.digest: inc}, target_count=3)
             self.assertNotIn("已降级静态提示", md)
-            self.assertIn("结构衰减提醒", md)
+            self.assertNotIn("结构衰减提醒", md)
 
     def test_evolver_model_routing_deduplicates_json_deserialized_relay_view(self) -> None:
         m1, m2 = "deepseek-v4-pro", "deepseek-v4-flash"

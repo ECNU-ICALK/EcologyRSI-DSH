@@ -960,6 +960,8 @@ class AgentWorkspaceToolsRunnerTests(unittest.TestCase):
         rep = report_of(bench, ev, Run(np.empty(0), "ok", [], 0.1, 0.2, "", protocol=JUDGE_PROTOCOL_MODELS))
         rep["coverage"] = 1.0
         rep["score"] = 0.2
+        rep["tsfm_dropoff"] = True
+        rep["tsfm_first_step_calls"] = 1
         seen_contexts: list[object] = []
 
         def fake_judge_program(b, prog, stg, rt, *, limits=None, sealed=None, cancel=None, model_context=None):
@@ -1289,146 +1291,27 @@ class Predictor:
             st["ok"] = False
         return out if isinstance(out, dict) else None
 """
-        with tempfile.TemporaryDirectory() as tmp:
-            prog = Path(tmp)
-            (prog / "predictor.py").write_text(v13_suicidal_src, encoding="utf-8")
-            warns = builtin_submission_audit(
-                {"status": "ok", "cells": {"y@1": {"skill": 0.25}}},
-                {"delta": 0.05},
-                program=prog,
-            )
-        self.assertTrue(warns, "Expected high-priority TSFM latency kill-switch warning")
-        self.assertIn("forecast_tsfm", warns[0])
-        self.assertIn("model_selection", warns[0])
-        self.assertIn("try/except Exception", warns[0])
-
-        # 2. Direct single-call latency kill-switch via time.monotonic() / perf_counter() -> MUST flag
-        direct_dt_src = """
-from time import perf_counter
-import ecogym_models
-
-class Predictor:
-    def __init__(self, spec):
-        self.spec = spec
-        self.use_tsfm = True
-
-    def forecast(self, history):
-        if self.use_tsfm:
-            t0 = perf_counter()
-            out = ecogym_models.forecast_tsfm("chronos3_cov", history, self.spec, use_raw_history=True)
-            if perf_counter() - t0 > 3.0:
-                self.use_tsfm = False
-            return out
-        return {}
-"""
-        self.assertIsNotNone(detect_tsfm_latency_kill_switch(direct_dt_src))
-
-        # 3. List + np.mean average latency including step 1 -> MUST flag
-        list_mean_src = """
-import time
-import numpy as np
-import ecogym_models
-
-class Predictor:
-    def __init__(self, spec):
-        self.spec = spec
-        self._times = []
-        self._tsfm_disabled = False
-
-    def _run_tsfm(self, history):
-        t0 = time.monotonic()
-        out = ecogym_models.forecast_tsfm("chronos3_cov", history, self.spec, use_raw_history=True)
-        self._times.append(time.monotonic() - t0)
-        if len(self._times) >= 5 and np.mean(self._times) > 2.0:
-            self._tsfm_disabled = True
-        return out
-"""
-        self.assertIsNotNone(detect_tsfm_latency_kill_switch(list_mean_src))
-
-        # 4. Clean try/except TSFM usage (even with time.monotonic() in fit()) -> NO false positive
-        clean_try_except_src = """
-import time
-import ecogym_models
-
-class Predictor:
-    def __init__(self, spec):
-        self.spec = spec
-        self._tsfm_ok = True
-
-    def fit(self, history):
-        t0 = time.monotonic()
-        for alpha in (1.0, 10.0, 100.0):
-            if time.monotonic() - t0 > 15.0:
-                break
-
-    def _tsfm(self, history):
-        if not self._tsfm_ok:
-            return None
-        try:
-            return ecogym_models.forecast_tsfm("chronos3_cov", history, self.spec, use_raw_history=True)
-        except Exception:
-            self._tsfm_ok = False
-            return None
-"""
-        clean_warns = builtin_submission_audit(
-            {"status": "ok", "cells": {"y@1": {"skill": 0.25}}},
+        # Runtime black-box telemetry (tsfm_dropoff) replaces static AST TSFM kill-switch heuristics.
+        warns = builtin_submission_audit(
+            {
+                "status": "ok",
+                "cells": {"y@1": {"skill": 0.25}},
+                "tsfm_dropoff": True,
+                "tsfm_first_step_calls": 2,
+            },
             {"delta": 0.05},
-            files={"predictor.py": clean_try_except_src},
+        )
+        self.assertTrue(warns, "Expected high-priority runtime TSFM drop-off warning")
+        self.assertIn("forecast_tsfm", warns[0])
+        self.assertIn("熔断", warns[0])
+
+        # Static AST shim is cleanly retired (returns None); clean runtime telemetry emits zero warnings.
+        self.assertIsNone(detect_tsfm_latency_kill_switch(v13_suicidal_src))
+        clean_warns = builtin_submission_audit(
+            {"status": "ok", "cells": {"y@1": {"skill": 0.25}}, "tsfm_dropoff": False},
+            {"delta": 0.05},
         )
         self.assertEqual(clean_warns, [])
-
-        # 5. Clean step >= 2 only latency check (strictly excludes step 1 warmup) -> NO false positive
-        clean_step2_src = """
-import time
-import ecogym_models
-
-class Predictor:
-    def __init__(self, spec):
-        self.spec = spec
-        self._calls = 0
-        self._warm_total = 0.0
-        self._warm_calls = 0
-        self._tsfm_ok = True
-
-    def _tsfm(self, history):
-        t0 = time.monotonic()
-        out = ecogym_models.forecast_tsfm("chronos3_cov", history, self.spec, use_raw_history=True)
-        dt = time.monotonic() - t0
-        self._calls += 1
-        if self._calls >= 2:
-            self._warm_total += dt
-            self._warm_calls += 1
-            if self._warm_calls >= 8 and self._warm_total / self._warm_calls > 2.5:
-                self._tsfm_ok = False
-        return out
-"""
-        self.assertIsNone(detect_tsfm_latency_kill_switch(clean_step2_src))
-
-        # 6. Clean early-return step 1 skip + telemetry-only logging -> NO false positive
-        clean_early_return_src = """
-import time
-import ecogym_models
-
-class Predictor:
-    def __init__(self, spec):
-        self.spec = spec
-        self._calls = 0
-        self._tsfm_ok = True
-        self._last_dt = 0.0
-
-    def _tsfm(self, history):
-        t0 = time.monotonic()
-        out = ecogym_models.forecast_tsfm("chronos3_cov", history, self.spec, use_raw_history=True)
-        dt = time.monotonic() - t0
-        self._last_dt = dt
-        self._calls += 1
-        if self._calls <= 1:
-            return out
-        if dt > 2.5:
-            self._tsfm_ok = False
-        return out
-"""
-        self.assertIsNone(detect_tsfm_latency_kill_switch(clean_early_return_src))
 
     def test_prepare_ipc_file_touches_single_file_only_and_rejects_traversal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1665,14 +1548,15 @@ class Predictor:
         # TSFM amortized batch-warmup contract in both TASK.md and initial episode prompt
         for text in (brief, prompt):
             self.assertIn("forecast_tsfm", text)
-            self.assertIn("10–200", text)
-            self.assertIn("forecast_seconds", text)
-            self.assertIn("<1ms", text)
             self.assertIn("try/except Exception", text)
-            self.assertIn("calls >= 2", text)
+            self.assertIn("熔断", text)
+        self.assertIn("10–200", prompt)
+        self.assertIn("forecast_seconds", prompt)
+        self.assertIn("<1ms", prompt)
+        self.assertIn("calls >= 2", prompt)
 
         # Sandbox direct CPU GBDT & predict_tabular_batch guidance in TASK.md
-        self.assertIn("import lightgbm", brief)
+        self.assertIn("lightgbm", brief)
         self.assertIn("xgboost", brief)
         self.assertIn("sklearn", brief)
         self.assertIn("tabpfn_v2", brief)
@@ -1806,6 +1690,8 @@ class Predictor:
         rep = report_of(bench, ev, Run(np.empty(0), "ok", [], 0.1, 0.2, "", protocol=JUDGE_PROTOCOL_MODELS))
         rep["coverage"] = 1.0
         rep["score"] = 0.2
+        rep["tsfm_dropoff"] = True
+        rep["tsfm_first_step_calls"] = 1
 
         suicidal = (
             "import time\nimport ecogym_models\n"
@@ -1833,7 +1719,7 @@ class Predictor:
                 )
                 out = tools.evaluate_local()
             self.assertIn("audit_warnings", out)
-            self.assertTrue(any("forecast_tsfm" in w and "model_selection" in w for w in out["audit_warnings"]))
+            self.assertTrue(any("forecast_tsfm" in w and "熔断" in w for w in out["audit_warnings"]))
 
             # Also verify run_episode forwards EpisodeConfig.reasoning_effort into run_agent's AgentSpec
             seen_agents: list[AgentSpec] = []

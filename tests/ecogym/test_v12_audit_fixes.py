@@ -218,13 +218,13 @@ class ModeBActivationAndProbeTests(unittest.TestCase):
                 self.assertEqual(len(fit_calls), 1)
                 self.assertTrue(np.isnan(fit_calls[0][0]).any(), "native NaN must be preserved for TabICL")
 
-                # 1) Active origin -> single batched predict_tabular call covering all 3 horizons of s1,
-                #    skipping zero-gated s2
+                # 1) Active origin -> single batched predict_tabular call covering all 2 targets x 3 horizons = 6
+                #    (zero-clamping extinct-species hack removed so zero-start dynamics are queried normally)
                 mat_active = np.vstack([mat, np.array([[15.0, 0.0, np.nan]])])
                 out_active = pred.forecast(_FakeFrame(cols, mat_active))
                 self.assertEqual(len(pred_calls), 1)
-                self.assertEqual(pred_calls[0].shape[0], 3)
-                self.assertEqual(out_active["s2"], [0.0, 0.0, 0.0])
+                self.assertEqual(pred_calls[0].shape[0], 6)
+                self.assertEqual(len(out_active["s2"]), 3)
 
                 # 2) NaN gap row -> ZERO predict_tabular calls!
                 mat_gap = np.vstack([mat_active, np.array([[np.nan, np.nan, np.nan]])])

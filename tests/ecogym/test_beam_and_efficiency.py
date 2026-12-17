@@ -2291,11 +2291,11 @@ class ColdStartOverlapRuntimeCapAndPromptTests(unittest.TestCase):
         # 2) evolver.md preserves required markers/headings and prioritizes cold-start vs strong-incumbent tiers
         text = resources.files("ecogym.evolution").joinpath("evolver.md").read_text("utf-8")
         self.assertIn(METHOD_RESEARCH_MARKER, text)
-        self.assertIn("## 增益越来越小时", text)
+        self.assertIn("## 平台期策略", text)
         self.assertIn("## 公开方法调研", text)
         self.assertIn("冷启动", text)
         self.assertIn("外生驱动", text)
-        self.assertIn("强在任或平台期", text)
+        self.assertIn("强在任", text)
 
 
 class DualRunForensicOptimizationTests(unittest.TestCase):
@@ -2863,28 +2863,20 @@ class ColabV4V5ForensicOptimizationTests(unittest.TestCase):
             for builtin in ("__init__.py", "backtest.py", "features.py", "models.py"):
                 (tpl / "ecotk" / builtin).write_text("# builtin\n", encoding="utf-8")
 
-            # 2) Unconditional history.sort_index() inside forecast() triggers O(T^2 log T) warning
-            (tpl / "predictor.py").write_text(
-                "class Predictor:\n"
-                "    def forecast(self, history):\n"
-                "        history = history.sort_index()\n"
-                "        return {'y': [float(history['y'].iloc[-1])]}\n",
-                encoding="utf-8",
-            )
-            warns_bad = template_structure_warnings(tpl)
-            self.assertTrue(any(".sort_index()" in w and "O(T² log T)" in w for w in warns_bad), warns_bad)
+            # 2) Static AST O(T^2) heuristics were replaced by runtime black-box quadratic_probe telemetry
+            from ecogym.episodes.tools import runtime_blackbox_warnings
 
-            # Guarded by is_monotonic_increasing stays silent
-            (tpl / "predictor.py").write_text(
-                "class Predictor:\n"
-                "    def forecast(self, history):\n"
-                "        if not history.index.is_monotonic_increasing:\n"
-                "            history = history.sort_index()\n"
-                "        return {'y': [float(history['y'].iloc[-1])]}\n",
-                encoding="utf-8",
+            self.assertEqual(template_structure_warnings(tpl), [])
+            rt_warns = runtime_blackbox_warnings(
+                {"quadratic_probe": {"is_quadratic": True, "ms_short": 2.0, "ms_long": 20.0, "ratio": 10.0}}
             )
-            warns_ok = template_structure_warnings(tpl)
-            self.assertFalse(any(".sort_index()" in w for w in warns_ok), warns_ok)
+            self.assertTrue(any("O(T²)" in w for w in rt_warns), rt_warns)
+            self.assertEqual(
+                runtime_blackbox_warnings(
+                    {"quadratic_probe": {"is_quadratic": False, "ms_short": 2.0, "ms_long": 2.4, "ratio": 1.2}}
+                ),
+                [],
+            )
 
             # 3) Custom helper module under template/ecotk/ suppresses false "未拆分辅助模块" warning,
             #    while >500-line monolith still receives a targeted reminder naming the helper count.

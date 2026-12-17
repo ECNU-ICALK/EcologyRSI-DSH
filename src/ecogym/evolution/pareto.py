@@ -29,8 +29,8 @@ from .fold import SCORED_STATUSES, round_episodes
 
 HETERO_DROP_FLOOR = -0.03
 SPECIALIST_DROP_FLOOR = -0.025
-HETERO_DROP_RATIO = 0.12
-SPECIALIST_DROP_RATIO = 0.10
+HETERO_DROP_RATIO = 0.15
+SPECIALIST_DROP_RATIO = 0.12
 BEHAVIOR_DIST_MIN = 0.015
 CLADE_STAGNANT_CHILDREN = 2
 CLADE_STAGNANT_MIN_GAIN = 0.001
@@ -114,10 +114,15 @@ def relative_drop_floor(
         scale = min(inc, headroom)
     else:
         abs_vals = [v for pt in points if (v := finite_float(pt.abs_score)) is not None]
-        if len(abs_vals) >= 2:
-            spread = max(abs_vals) - min(abs_vals)
-            if spread > 1e-6:
-                scale = spread
+        if abs_vals:
+            ref_abs = max(abs_vals)
+            if ref_abs > 1e-6:
+                headroom = max(0.05, 1.0 - ref_abs) if ref_abs < 1.0 else ref_abs
+                scale = min(ref_abs, headroom)
+            elif len(abs_vals) >= 2:
+                spread = max(abs_vals) - min(abs_vals)
+                if spread > 1e-6:
+                    scale = spread
     if scale is None or scale <= 1e-6:
         return float(default_floor)
     return round(-min(max_abs_floor, max(min_abs_floor, float(ratio) * scale)), 6)

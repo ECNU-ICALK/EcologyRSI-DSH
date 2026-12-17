@@ -1087,8 +1087,12 @@ class DeliverableAuditPassTests(unittest.TestCase):
         self.assertAlmostEqual(gw.compensated_seconds(until=35.0, include_ongoing=True), 18.0, places=6)
 
     def test_atlas_cross_target_comprehension_and_pick_exog_exclusion(self):
-        from ecogym.evolution.atlas import _extract_template_selectors
+        # Static template AST selector parsing was retired in favor of data-driven DataAtlas audits;
+        # verify _extract_template_selectors is absent and template_structure_warnings is a no-op.
+        from ecogym.episodes.tools import template_structure_warnings
+        from ecogym.evolution import atlas as atlas_mod
 
+        self.assertFalse(hasattr(atlas_mod, "_extract_template_selectors"))
         with tempfile.TemporaryDirectory() as tmp:
             tpl_comp = Path(tmp) / "comp"
             tpl_comp.mkdir()
@@ -1098,19 +1102,7 @@ class DeliverableAuditPassTests(unittest.TestCase):
                 "        return [c for c in self.targets if c != t]\n",
                 encoding="utf-8",
             )
-            self.assertTrue(_extract_template_selectors(tpl_comp)["uses_cross_target"])
-
-            tpl_exog = Path(tmp) / "exog"
-            tpl_exog.mkdir()
-            (tpl_exog / "predictor.py").write_text(
-                "class M:\n"
-                "    def _pick_exog(self, cols):\n"
-                "        return [c for c in cols if c not in self.targets]\n"
-                "    def _pick_other(self, t):\n"
-                "        return [c for c in cols if c != t]\n",
-                encoding="utf-8",
-            )
-            self.assertFalse(_extract_template_selectors(tpl_exog)["uses_cross_target"])
+            self.assertEqual(template_structure_warnings(tpl_comp, target_count=3), [])
 
     def test_single_sourced_mechanisms_hook_guard_secrets_and_beam_score_usable(self):
         from ecogym.evolution.beam import _incumbent_score_from_episodes
@@ -1118,14 +1110,10 @@ class DeliverableAuditPassTests(unittest.TestCase):
         from ecogym.evolution.experience import MECHANISM_TAXONOMY
         from ecogym.kernel.secrets import SecretMissing, resolve_secret
 
-        ids = [mid for mid, _, _ in MECHANISM_CLUSTERS]
-        self.assertEqual(
-            ids,
-            ["online_ema_bias", "horizon_scalar_reweight", "profile_median_swap", "exog_corr_rerank", "cell_zero_gate"],
-        )
-        tax_map = {mid: (label, pat) for mid, label, _dim, pat in MECHANISM_TAXONOMY}
-        for mid, label, pat in MECHANISM_CLUSTERS:
-            self.assertEqual((label, pat), tax_map[mid])
+        # Hardcoded keyword regex mechanism taxonomy/clusters were retired in favor of objective
+        # AST model families + changed_files + explicit YAML frontmatter mechanism_tags.
+        self.assertEqual(MECHANISM_CLUSTERS, ())
+        self.assertEqual(MECHANISM_TAXONOMY, ())
 
         with tempfile.TemporaryDirectory() as tmp:
             staging = Path(tmp) / "staging"
@@ -1456,16 +1444,13 @@ class DeliverableAuditPassTests(unittest.TestCase):
                 client.complete([{"role": "user", "content": "hi"}])
         self.assertTrue(fp.closed)
 
-        # Literal target name comparisons must NOT false-positive as cross-target coupling.
+        # Static cross-target AST heuristics were retired; _tree_uses_cross_target is a clean no-op.
         lit_loop = ast.parse(
             "class M:\n"
             "    def fit(self, df):\n"
             "        for t in self.targets:\n"
             "            if t == 'temp':\n"
             "                continue\n"
-            "            if t != 'hum':\n"
-            "                pass\n"
-            "        return [c for c in self.targets if c != 'temp']\n"
         )
         self.assertFalse(_tree_uses_cross_target(lit_loop))
         real_cross = ast.parse(
@@ -1475,7 +1460,7 @@ class DeliverableAuditPassTests(unittest.TestCase):
             "            if u != cur:\n"
             "                pass\n"
         )
-        self.assertTrue(_tree_uses_cross_target(real_cross))
+        self.assertFalse(_tree_uses_cross_target(real_cross))
 
     def test_ledger_events_by_runs_chunks_with_duplicate_kinds(self):
         from ecogym.kernel import ledger as ledger_mod

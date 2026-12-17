@@ -27,7 +27,6 @@ import json
 import math
 import os
 import queue
-import re
 import shutil
 import signal
 import subprocess
@@ -43,6 +42,12 @@ from typing import Any
 
 import numpy as np
 
+from ..data.spec import (
+    parse_step_seconds,
+    step_numpy_timedelta,
+    step_timedelta_str,
+    steps_per_day,
+)
 from ..evaluation.gates import objective_interval
 from ..evaluation.harness import Bench, Evaluation, StageData
 from ..protocol.baselines import baseline_values
@@ -53,71 +58,6 @@ from ..solvers.base import Genome
 from .agent import Cancelled
 from .governor import SlotCancelled, judge_governor
 from .sandbox import Runtime, confine_program, prepare_workspace_tree, scratch_root, thread_limits
-
-try:
-    from ..data.spec import (
-        parse_step_seconds,
-        step_numpy_timedelta,
-        step_timedelta_str,
-        steps_per_day,
-    )
-except ImportError:  # pragma: no cover - pre-merge fallback shim until protocol lands
-    _STEP_UNIT_SECONDS = {
-        "s": 1,
-        "sec": 1,
-        "secs": 1,
-        "second": 1,
-        "seconds": 1,
-        "m": 60,
-        "min": 60,
-        "mins": 60,
-        "minute": 60,
-        "minutes": 60,
-        "h": 3600,
-        "hr": 3600,
-        "hrs": 3600,
-        "hour": 3600,
-        "hours": 3600,
-        "d": 86400,
-        "day": 86400,
-        "days": 86400,
-        "w": 604800,
-        "wk": 604800,
-        "wks": 604800,
-        "week": 604800,
-        "weeks": 604800,
-    }
-    _STEP_RE = re.compile(r"^\s*(\d+)\s*([a-zA-Z]+)\s*$")
-
-    def parse_step_seconds(step: str) -> int:
-        if not isinstance(step, str):
-            raise ValueError(f"invalid step {step!r}")
-        match = _STEP_RE.match(step)
-        if not match:
-            raise ValueError(f"invalid step {step!r}")
-        count = int(match.group(1))
-        unit = _STEP_UNIT_SECONDS.get(match.group(2).lower())
-        if count <= 0 or unit is None:
-            raise ValueError(f"invalid step {step!r}")
-        return count * unit
-
-    def steps_per_day(step: str) -> float:
-        return 86400.0 / float(parse_step_seconds(step))
-
-    def step_timedelta_str(step: str) -> str:
-        sec = parse_step_seconds(step)
-        if sec % 604800 == 0:
-            return f"{sec // 604800}W"
-        if sec % 86400 == 0:
-            return f"{sec // 86400}D"
-        if sec % 3600 == 0:
-            return f"{sec // 3600}h"
-        if sec % 60 == 0:
-            return f"{sec // 60}min"
-        return f"{sec}s"
-
-    def step_numpy_timedelta(step: str) -> np.timedelta64:
-        return np.timedelta64(parse_step_seconds(step), "s")
 
 JUDGE_PROTOCOL = "causal_stream/2"
 JUDGE_PROTOCOL_MODELS = "causal_stream/3"

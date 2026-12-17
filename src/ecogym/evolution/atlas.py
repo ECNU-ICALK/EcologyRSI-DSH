@@ -22,36 +22,12 @@ from typing import Any
 
 import numpy as np
 
+from ..data.spec import parse_step_seconds, steps_per_day
 from ..episodes.judge import PRE_LOCAL_STAGE, calibration_pre_stage, episode_of, future_columns, visible_columns
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
 from ..evaluation.harness import Bench, Evaluation
 from ..protocol.views import LeakageError
 from ..task.spec import base_id
-
-try:
-    from ..data.spec import parse_step_seconds, steps_per_day
-except ImportError:
-    _FALLBACK_STEP_RE = re.compile(r"^\s*([0-9]+)\s*([a-zA-Z]+)\s*$")
-    _FALLBACK_STEP_UNITS = {
-        "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
-        "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
-        "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
-        "d": 86400, "day": 86400, "days": 86400,
-        "w": 604800, "wk": 604800, "wks": 604800, "week": 604800, "weeks": 604800,
-    }
-
-    def parse_step_seconds(step: str) -> int:
-        m = _FALLBACK_STEP_RE.match(str(step or ""))
-        if not m:
-            raise ValueError(f"invalid step: {step!r}")
-        count = int(m.group(1))
-        unit = m.group(2).lower()
-        if count <= 0 or unit not in _FALLBACK_STEP_UNITS:
-            raise ValueError(f"invalid step: {step!r}")
-        return count * _FALLBACK_STEP_UNITS[unit]
-
-    def steps_per_day(step: str) -> float:
-        return 86400.0 / float(parse_step_seconds(step))
 
 ATLAS_MAX_LINES = 90
 ATLAS_MAX_LINES_CAP = 240

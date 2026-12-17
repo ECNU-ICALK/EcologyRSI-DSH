@@ -794,13 +794,12 @@ class AutonomousCoEvolutionPromptCalibrationTests(unittest.TestCase):
             self.assertIn("parent_artifact_digest", schema_props)
             self.assertIn("optimization_note", schema_props)
 
-            # 2. evolver.md encodes the 3-step autonomous loop cleanly
+            # 2. evolver.md encodes the autonomous Mode B workflow cleanly
             evolver_md = Path("src/ecogym/evolution/evolver.md").read_text(encoding="utf-8")
             for needle in (
-                "绝不强行每代训练",
+                "不强行每代训练",
                 "evidence/trainers/",
                 "parent_artifact_digest",
-                "optimization_note",
                 "screen_templates",
                 "template/model_tools.json",
             ):
@@ -899,9 +898,11 @@ class AutonomousCoEvolutionPromptCalibrationTests(unittest.TestCase):
                     repeats=1, episode_minutes=5, episode_tokens=5000, model="deepseek-chat",
                     limits=Limits(), model_context=ctx,
                 )
-            self.assertIn("自主协同进化三步闭环", str(captured["agents_md"]))
+            self.assertIn("不强行每代训练", str(captured["agents_md"]))
+            self.assertIn("evidence/trainers/", str(captured["agents_md"]))
             self.assertIn("parent_artifact_digest", str(captured["agents_md"]))
-            self.assertIn("screen_templates", str(captured["prompt"]))
+            self.assertIn("screen_templates", str(captured["agents_md"]))
+            self.assertIn("train_standalone_model", str(captured["prompt"]))
             self.assertIn("exited with code 3", str(captured.get("train_err") or ""))
             with Ledger(ledger_p) as db:
                 folded_p = fold(db.events("evo:p"))
@@ -2106,11 +2107,11 @@ class AutonomousCoEvolutionPromptCalibrationTests(unittest.TestCase):
             self.assertNotIn("artifacts == 0", sched_g1)
             self.assertIn("tabpfn_v2", sched_g1)
 
-            # 3. evolver.md encodes anti-CONFIG-monolith rule and strong-template early-stop guidance
+            # 3. evolver.md encodes anti-monolith switch rule and strong-template early-stop guidance
             evolver_md = Path("src/ecogym/evolution/evolver.md").read_text(encoding="utf-8")
-            self.assertIn("CONFIG", evolver_md)
-            self.assertIn("HARD_OVERLAP_EDITS", evolver_md)
-            self.assertIn("前 2 次本地实验", evolver_md)
+            self.assertIn("仅改开关", evolver_md)
+            self.assertIn("删除未启用死分支", evolver_md)
+            self.assertIn("保留起始模板", evolver_md)
 
 
 if __name__ == "__main__":

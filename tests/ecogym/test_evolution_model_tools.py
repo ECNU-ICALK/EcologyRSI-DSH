@@ -1851,11 +1851,11 @@ class V14EvolverAstAndProbeBudgetTests(unittest.TestCase):
             [{"path": "template/predictor.py", "patch": patch_c}], summary="chronos3_cov 融合"
         )
         self.assertNotIn("pretrained_model_tool", prof_a["mechanism_tags"])
-        self.assertNotIn("nonlinear_model_family", prof_a["mechanism_tags"])
-        self.assertIn("nonlinear_model_family", prof_b["mechanism_tags"])
+        self.assertNotIn("random_forest", prof_a["mechanism_tags"])
+        self.assertIn("random_forest", prof_b["mechanism_tags"])
         self.assertNotIn("pretrained_model_tool", prof_b["mechanism_tags"])
         self.assertIn("pretrained_model_tool", prof_c["mechanism_tags"])
-        self.assertNotIn("nonlinear_model_family", prof_c["mechanism_tags"])
+        self.assertNotIn("random_forest", prof_c["mechanism_tags"])
 
         # 3. Zero runtime telemetry gates out Mode B mechanisms even when code references them
         zero_smoke = {"status": "ok", "model_tool_seconds": 0.0, "model_cache_hits": 0, "model_cache_misses": 0}
@@ -1888,70 +1888,38 @@ class V14EvolverAstAndProbeBudgetTests(unittest.TestCase):
         self.assertIn("pretrained_model_tool", prof_tabpfn_ast["mechanism_tags"])
 
     def test_p0_2_template_warnings_catches_tsfm_kill_switch_and_o_t2_rebuild(self) -> None:
-        rep = {
+        # Obfuscation-invariant runtime black-box telemetry replaces static AST kill-switch & O(T^2) heuristics
+        rep_bad = {
             "t0": {
                 "status": "ok", "score": 0.2, "coverage": 1.0,
                 "cells": [{"skill": 0.2}], "seconds": 1.0, "errors": [],
+                "tsfm_dropoff": True, "tsfm_first_step_calls": 2,
+                "quadratic_probe": {"is_quadratic": True, "ms_short": 1.0, "ms_long": 6.5, "ratio": 6.5},
+            }
+        }
+        rep_clean = {
+            "t0": {
+                "status": "ok", "score": 0.2, "coverage": 1.0,
+                "cells": [{"skill": 0.2}], "seconds": 1.0, "errors": [],
+                "tsfm_dropoff": False,
+                "quadratic_probe": {"is_quadratic": False, "ms_short": 1.0, "ms_long": 1.3, "ratio": 1.3},
             }
         }
         ref = {"t0": {"status": "ok", "score": 0.1, "seconds": 1.0}}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # 1. V13 5d47f624 TSFM step-1-inclusive avg-seconds kill-switch + O(T^2) _Features rebuild
             tpl_bad = root / "bad" / "template"
             tpl_bad.mkdir(parents=True)
             (tpl_bad / "predictor.py").write_text(
                 self._v13_greenhouse_source(use_trees=False, tsfm_model="chronos3_cov"),
                 encoding="utf-8",
             )
-            w_bad = evolver.template_warnings(rep, ref, main="t0", template_dir=tpl_bad, mode_b=True)
-            self.assertTrue(any("TSFM 预热熔断反模式告警" in w for w in w_bad), w_bad)
-            self.assertTrue(any("O(T²)" in w and "_Features" in w for w in w_bad), w_bad)
+            w_bad = evolver.template_warnings(rep_bad, ref, main="t0", template_dir=tpl_bad, mode_b=True)
+            self.assertTrue(any("TSFM" in w and "forecast_tsfm" in w for w in w_bad), w_bad)
+            self.assertTrue(any("O(T²)" in w for w in w_bad), w_bad)
 
-            # 2. V13 microcosm unconditional _Panel(history) rebuild
-            tpl_panel = root / "panel" / "template"
-            tpl_panel.mkdir(parents=True)
-            (tpl_panel / "predictor.py").write_text(self._v13_microcosm_source(tree_blend=0.0), encoding="utf-8")
-            w_panel = evolver.template_warnings(rep, ref, main="t0", template_dir=tpl_panel, mode_b=True)
-            self.assertFalse(any("TSFM 预热熔断" in w for w in w_panel), w_panel)
-            self.assertTrue(any("O(T²)" in w and "_Panel" in w for w in w_panel), w_panel)
-
-            # 3. Clean template (skips step 1 before timing + tail-slices history + stride refit) -> NO false alarms
-            tpl_clean = root / "clean" / "template"
-            tpl_clean.mkdir(parents=True)
-            (tpl_clean / "predictor.py").write_text(
-                "import time\n"
-                "import ecogym_models as EM\n"
-                "class _TailFeat:\n"
-                "    def __init__(self, tail): self.n = len(tail)\n"
-                "class Predictor:\n"
-                "    def __init__(self, spec):\n"
-                "        self.spec = spec\n"
-                "        self.last_fit = 0\n"
-                '        self._st = {"ok": True, "calls": 0, "total": 0.0}\n'
-                "    def fit(self, history): self.last_fit = len(history)\n"
-                "    def _tsfm(self, history):\n"
-                '        if not self._st["ok"]: return None\n'
-                "        t0 = time.monotonic()\n"
-                '        out = EM.forecast_tsfm("chronos3_cov", history, self.spec, use_raw_history=True)\n'
-                "        dt = time.monotonic() - t0\n"
-                '        if self._st["calls"] >= 1:\n'
-                '            self._st["total"] += dt\n'
-                '        self._st["calls"] += 1\n'
-                '        if self._st["calls"] >= 8 and self._st["total"] / (self._st["calls"] - 1) > 2.5:\n'
-                '            self._st["ok"] = False\n'
-                "        return out\n"
-                "    def forecast(self, history):\n"
-                "        n = len(history)\n"
-                "        if n - self.last_fit >= 48:\n"
-                "            self.fit(history)\n"
-                "        _ = _TailFeat(history.iloc[-64:])\n"
-                "        _ = self._tsfm(history)\n"
-                "        return {t: [0.0 for _ in self.spec['horizons']] for t in self.spec['targets']}\n",
-                encoding="utf-8",
-            )
-            w_clean = evolver.template_warnings(rep, ref, main="t0", template_dir=tpl_clean, mode_b=True)
-            self.assertFalse(any("TSFM 预热熔断" in w for w in w_clean), w_clean)
+            w_clean = evolver.template_warnings(rep_clean, ref, main="t0", template_dir=tpl_bad, mode_b=True)
+            self.assertFalse(any("TSFM" in w for w in w_clean), w_clean)
             self.assertFalse(any("O(T²)" in w for w in w_clean), w_clean)
 
     def test_p1_2_and_p0_3_probe_budget_cap_sm_warmup_partial_results_and_tabpfn_v2(self) -> None:
