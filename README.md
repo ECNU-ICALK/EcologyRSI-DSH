@@ -6,7 +6,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![macOS & Linux](https://img.shields.io/badge/sandbox-macOS%20%26%20Linux-555555)
 ![Domains: 5 Ecological Domains](https://img.shields.io/badge/domains-5%20Ecological%20Domains-0e8a16)
-![Tests: 1101 OK](https://img.shields.io/badge/tests-1101%20OK-2ea44f)
+![Tests: 1102 OK](https://img.shields.io/badge/tests-1102%20OK-2ea44f)
 ![DeepSeek Harness 0.2.2-rc.5](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-4d6bfe)
 
 > **一句话看懂**：大模型本身权重冻结，进化的对象是智能体带进任务的 **Harness**（普通文件构成的工作说明、技能、代码模板 `template/` 与经验库）。框架支持 **Mode A（纯 CPU 进化 Harness）** 与 **Mode B（零预下载自主 GPU 建模与训练 + 智能体按需动态获取开源 PyPI 框架与 HuggingFace 权重，支持从零自主设计架构或离线封装微调）**，持续沉淀可跨任务迁移的 Harness 资产与带客观结果标注的多轮训练轨迹。
@@ -290,14 +290,14 @@ src/ecogym/
 | --- | --- |
 | [**数据集、套件与防泄漏协议明细**](docs/datasets-and-suites.md) | 全部 5 域 12 份数据集、15 个任务套件名单、五段样本规模与门控公式 |
 | [**外部 SOTA 基线总览与 38 篇文献**](benchmarks/external_baselines/README.md) | 四轨分类法、7 大方法家族、一键 Colab 复现与 38 篇核验参考文献（明细见 [`v1`](benchmarks/external_baselines/results/BENCHMARK_SUMMARY.md) / [`v2`](benchmarks/external_baselines/results_v2_control/BENCHMARK_SUMMARY.md)） |
-| [**V16 四路实跑法医审计与加固（2026-12-17）**](reports/v16-4runs-live-audit-2026-12-17.md) | 4 路跨领域控制实跑逐条法医复盘、9 项 P0–P2 系统级闭环修复与 V16 最终交付验证（历史复盘见 [`2026-12-15`](reports/v9-v14-evolution-audit-2026-12-15.md) / [`2026-12-11`](reports/colab-evolution-review-and-delivery-2026-12-11.md)） |
+| [**V16 四路实跑法医审计与加固（2026-12-17）**](reports/v16-4runs-live-audit-2026-12-17.md) | 4 路跨领域控制实跑逐条法医复盘、10 项 P0–P2 系统级闭环修复与 V16 最终交付验证（历史复盘见 [`2026-12-15`](reports/v9-v14-evolution-audit-2026-12-15.md) / [`2026-12-11`](reports/colab-evolution-review-and-delivery-2026-12-11.md)） |
 | [**VEEL 经验闭环与自进化设计**](docs/evolution-experience-veel.md) | 可验证经验闭环与内外循环机制（另见 [docs/evolution.md](docs/evolution.md) · [docs/architecture.md](docs/architecture.md) · [docs/new-domain.md](docs/new-domain.md)） |
 | [**5 大领域机理与变更记录**](CHANGELOG.md) | 版本演进日志；领域文档见 `src/ecogym/domains/{greenhouse,microcosm,aquatics,hydrology,bioreactor}/knowledge*.md` |
 
 ### 开发与验证
 
 ```bash
-make test                                              # 运行全量单元测试（1,101 项；缺外部数据依赖时自动跳过）
+make test                                              # 运行全量单元测试（1,102 项；缺外部数据依赖时自动跳过）
 make lint                                              # ruff 代码规范检查（0 错误）
 node --check src/ecogym/web/plugin/lib/client.js       # DSH 面板语法检查
 uv lock --check --offline                              # 依赖锁文件一致性校验

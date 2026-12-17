@@ -4494,30 +4494,55 @@ class EvolverTools:
                 )
             return self._incumbent_smoke
 
-    def _incumbent_probe_summaries(self) -> dict[str, dict[str, Any]]:
-        """Lazily compute and cache the incumbent template's local counterfactual probe summaries."""
+    def _incumbent_probe_summaries(
+        self,
+        *,
+        benches: Sequence[Bench] | None = None,
+        probe_sample_size: int = FULL_PROBE_SAMPLE_SIZE,
+        total_seconds_cap: float | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Lazily compute and cache the incumbent template's local counterfactual probe summaries.
 
+        Supports subset evaluation (e.g. ``scope="fast"`` at ``FAST_SCREEN_PROBE_SAMPLE_SIZE``) with
+        per-task caching and sample-size upgrade so ``scope="fast"`` never blocks on evaluating all
+        full-suite tasks at 32 samples, while ``check_candidate`` / ``scope="full"`` upgrades cleanly.
+        """
+
+        eff_sample_size = max(1, int(probe_sample_size))
         with self._incumbent_lock:
-            if self._incumbent_probes is not None:
-                return dict(self._incumbent_probes)
-            probe_benches = [b for b in self._all_benches() if getattr(b.task, "probes", None)]
+            target_benches = list(benches) if benches is not None else self._all_benches()
+            probe_benches = [b for b in target_benches if getattr(b.task, "probes", None)]
             inc_root = getattr(self.incumbent, "root", None)
             template = (inc_root / "template") if isinstance(inc_root, Path) else None
             if not probe_benches or template is None or not (template / "predictor.py").is_file():
-                self._incumbent_probes = {}
+                if self._incumbent_probes is None and benches is None:
+                    self._incumbent_probes = {}
                 return {}
-            reports = self._judge_template(
-                template,
-                self.root / "checks" / "incumbent-probes",
-                benches=probe_benches,
-                run_probes=True,
-            )
-            self._incumbent_probes = {
-                tid: rep["probes"]
-                for tid, rep in reports.items()
-                if isinstance(rep, Mapping) and isinstance(rep.get("probes"), Mapping)
-            }
-            return dict(self._incumbent_probes)
+            cache_map: dict[str, dict[str, Any]] = dict(self._incumbent_probes or {})
+            needed_benches = [
+                b for b in probe_benches
+                if b.task.id not in cache_map
+                or (
+                    isinstance(cache_map[b.task.id].get("sample_size"), int)
+                    and int(cache_map[b.task.id]["sample_size"]) < eff_sample_size
+                )
+            ]
+            if needed_benches:
+                reports = self._judge_template(
+                    template,
+                    self.root / "checks" / "incumbent-probes",
+                    benches=needed_benches,
+                    total_seconds_cap=total_seconds_cap,
+                    run_probes=True,
+                    probe_sample_size=eff_sample_size,
+                )
+                for tid, rep in reports.items():
+                    if isinstance(rep, Mapping) and isinstance(rep.get("probes"), Mapping):
+                        cache_map[tid] = dict(rep["probes"])
+                self._incumbent_probes = cache_map
+            if benches is None:
+                return dict(cache_map)
+            return {b.task.id: cache_map[b.task.id] for b in probe_benches if b.task.id in cache_map}
 
     def _archive_smoke(self, label: str) -> dict[str, dict[str, Any]]:
         """Local check reports for an archived harness's template (judged lazily once per label)."""
@@ -4901,7 +4926,23 @@ class EvolverTools:
                 if isinstance(rep, Mapping) and rep.get("probes") is not None
             }
             if not ref_probes_screen:
-                ref_probes_screen = self._incumbent_probe_summaries()
+                probe_left = self._current_deadline() - clock.now()
+                if probe_left >= SCREEN_RESERVE:
+                    ref_cap = max(30.0, probe_left - SCREEN_RESERVE) if math.isfinite(probe_left) else None
+                    ref_sample = (
+                        FAST_SCREEN_PROBE_SAMPLE_SIZE if scope_norm == "fast" else FULL_PROBE_SAMPLE_SIZE
+                    )
+                    ref_probes_screen = self._incumbent_probe_summaries(
+                        benches=active_benches if scope_norm == "fast" else None,
+                        probe_sample_size=ref_sample,
+                        total_seconds_cap=ref_cap,
+                    )
+                elif isinstance(self._incumbent_probes, Mapping):
+                    ref_probes_screen = {
+                        b.task.id: self._incumbent_probes[b.task.id]
+                        for b in active_benches
+                        if b.task.id in self._incumbent_probes
+                    }
             ov_inc, ov_floor = self._naive_incumbent_probe_floor(reference, ref_probes_screen)
             for item in results:
                 if item.get("status") != "ok":
@@ -7016,11 +7057,29 @@ class EvolverTools:
         ctx_len = max(0, int(context_length))
         if include_values_alias:
             payload_init = (
-                "        if hasattr(tail, 'index') and hasattr(tail.index, 'asi8'):\n"
+                "        _idx = getattr(tail, 'index', None)\n"
+                "        _dt_s = None\n"
+                "        if _idx is not None:\n"
+                "            _dtype = getattr(_idx, 'dtype', None)\n"
+                "            _is_dt = (\n"
+                "                (isinstance(_dtype, np.dtype) and np.issubdtype(_dtype, np.datetime64))\n"
+                "                or (getattr(_dtype, 'kind', None) == 'M')\n"
+                "                or ('datetime64' in str(_dtype or ''))\n"
+                "            )\n"
+                "            if _is_dt:\n"
+                "                if getattr(_idx, 'tz', None) is not None and hasattr(_idx, 'tz_convert'):\n"
+                "                    _idx = _idx.tz_convert('UTC').tz_localize(None)\n"
+                "                if hasattr(_idx, 'to_numpy'):\n"
+                "                    _dt_s = _idx.to_numpy(dtype='datetime64[s]').astype(np.int64)\n"
+                "                elif hasattr(_idx, 'asi8'):\n"
+                "                    _dt_s = np.asarray(_idx.asi8, dtype=np.int64) // 1_000_000_000\n"
+                "            elif _dtype is None and hasattr(_idx, 'asi8'):\n"
+                "                _dt_s = np.asarray(_idx.asi8, dtype=np.int64) // 1_000_000_000\n"
+                "        if _dt_s is not None:\n"
                 "            _epoch_s = int(np.datetime64('1899-12-30T00:00', 's').astype(np.int64))\n"
-                "            _step_s = {'1h': 3600, '1d': 86400}.get(str(self.spec.get('step') or '1h'), 3600)\n"
-                "            _asi8 = np.asarray(tail.index.asi8, dtype=np.int64)\n"
-                "            t_arr = (_asi8 // 1_000_000_000 - _epoch_s) // _step_s\n"
+                "            _step_k = str(self.spec.get('step') or '1h').strip().lower()\n"
+                "            _step_s = {'1h': 3600, '1d': 86400}.get(_step_k, 3600)\n"
+                "            t_arr = (_dt_s - _epoch_s) // _step_s\n"
                 "        else:\n"
                 "            t_arr = np.arange(len(history) - len(tail), len(history), dtype=np.int64)\n"
                 "        payload = {\n"

@@ -236,8 +236,11 @@ def _invoke_with_future(fn, mode, base_args, future_val):
 def _step_delta(spec, history):
     raw = spec.get("step") if isinstance(spec, dict) else None
     if raw:
+        raw_str = str(raw).strip()
+        if len(raw_str) >= 2 and raw_str.endswith("d") and raw_str[:-1].isdigit():
+            raw_str = raw_str[:-1] + "D"
         with contextlib.suppress(ValueError):
-            delta = pd.Timedelta(raw)
+            delta = pd.Timedelta(raw_str)
             if pd.notna(delta) and delta > pd.Timedelta(0):
                 return delta
     if history is not None and history.size >= 2:

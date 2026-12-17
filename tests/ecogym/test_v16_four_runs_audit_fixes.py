@@ -148,11 +148,8 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
             v_bad = et.work / "variants" / "v_bad"
             v_bad.mkdir(parents=True)
             (v_bad / "predictor.py").write_text("# bad\n", encoding="utf-8")
-            et._incumbent_probe_cache = {
-                probe_task.id: {"probe_status": "passed", "probe_pass_rate": 0.90, "sample_size": 32}
-            }
 
-            seen_probe_samples: list[int] = []
+            seen_probe_calls: list[tuple[str, int]] = []
 
             def fake_judge_program(b, program, stage, runtime, limits, **kwargs):
                 src = (Path(program) / "predictor.py").read_text(encoding="utf-8")
@@ -161,7 +158,17 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
                 return _ok_report(b, ev), ev
 
             def fake_probe_runner(b, program, stage, runtime, *, sample_size=32, **kwargs):
-                seen_probe_samples.append(int(sample_size))
+                src = (Path(program) / "predictor.py").read_text(encoding="utf-8")
+                tag = "bad" if "# bad" in src else "inc"
+                seen_probe_calls.append((tag, int(sample_size)))
+                if tag == "inc":
+                    return {
+                        "probe_status": "passed",
+                        "probe_passed": True,
+                        "probe_pass_rate": 0.90,
+                        "failed_probes": [],
+                        "probe_count": 1,
+                    }
                 return {
                     "probe_status": "failed",
                     "probe_passed": False,
@@ -175,9 +182,12 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
                 patch("ecogym.evolution.evolver.run_program_counterfactual_probes", side_effect=fake_probe_runner),
             ):
                 fast_out = et.screen_templates(["v_bad"], scope="fast")
-                # Incumbent smoke ran probes once (FULL=32) or used cache, and v_bad ran with FAST=16
-                self.assertIn(FAST_SCREEN_PROBE_SAMPLE_SIZE, seen_probe_samples)
-                seen_probe_samples.clear()
+                # Both v_bad AND uncached incumbent run lightweight 16-sample probes during scope="fast" (NOT 32!)
+                self.assertEqual(
+                    sorted(seen_probe_calls),
+                    [("bad", FAST_SCREEN_PROBE_SAMPLE_SIZE), ("inc", FAST_SCREEN_PROBE_SAMPLE_SIZE)],
+                )
+                seen_probe_calls.clear()
                 row = fast_out["variants"][0]
                 self.assertIn("probe_warning", row)
                 self.assertIn("collapse_warning", row)
@@ -186,22 +196,34 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
                 self.assertIn("探针", fast_out["note"])
                 self.assertIn("塌陷", fast_out["note"])
 
-                # Now run scope="full" (sample_size=32): MUST upgrade 16-sample cache entry instead of reusing it!
+                # Now run scope="full" (sample_size=32): MUST upgrade BOTH 16-sample cache entries to 32!
                 full_out = et.screen_templates(["v_bad"], scope="full")
-                self.assertEqual(seen_probe_samples, [FULL_PROBE_SAMPLE_SIZE])
+                self.assertEqual(
+                    sorted(seen_probe_calls),
+                    [("bad", FULL_PROBE_SAMPLE_SIZE), ("inc", FULL_PROBE_SAMPLE_SIZE)],
+                )
                 self.assertAlmostEqual(float(full_out["variants"][0]["probes"]["pass_rate"]), 0.0, places=4)
 
                 # Running scope="fast" again now hits the 32-sample cache with ZERO extra probe call!
                 et.screen_templates(["v_bad"], scope="fast")
-                self.assertEqual(seen_probe_samples, [FULL_PROBE_SAMPLE_SIZE])
+                self.assertEqual(
+                    sorted(seen_probe_calls),
+                    [("bad", FULL_PROBE_SAMPLE_SIZE), ("inc", FULL_PROBE_SAMPLE_SIZE)],
+                )
 
                 # Legacy cached dict without "sample_size" also hits cache cleanly
                 for entry_map in et._judged.values():
                     for rep in entry_map.values():
                         if isinstance(rep.get("probes"), dict):
                             rep["probes"].pop("sample_size", None)
+                if isinstance(et._incumbent_probes, dict):
+                    for rep in et._incumbent_probes.values():
+                        rep.pop("sample_size", None)
                 et.screen_templates(["v_bad"], scope="full")
-                self.assertEqual(seen_probe_samples, [FULL_PROBE_SAMPLE_SIZE])
+                self.assertEqual(
+                    sorted(seen_probe_calls),
+                    [("bad", FULL_PROBE_SAMPLE_SIZE), ("inc", FULL_PROBE_SAMPLE_SIZE)],
+                )
 
     def test_gen0_persists_incumbent_probes_in_episodes_finished_and_gen1_reads_them(self) -> None:
         bench = synthetic_bench()
@@ -498,6 +520,34 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
         )
         self.assertTrue(g_naive["passed"])
 
+        # When start_probes ALSO skipped_low_budget (start_pr is None), MUST STILL fail closed!
+        g_unknown_start, w_unk = apply_probe_non_regression_guard(
+            sel, low_budget_probes, low_budget_probes, require_probes=True
+        )
+        self.assertFalse(g_unknown_start["passed"])
+        self.assertEqual(g_unknown_start["reason"], "probe_unverified_low_budget")
+        self.assertIsNotNone(w_unk)
+
+        # Replay run2 ep:6c73ede21200: status="error" (probe_run_fit_timeout, pass_rate=None) MUST fail closed!
+        err_probes = {
+            "status": "error",
+            "error": "probe_run_fit_timeout",
+            "evaluated": 0,
+            "pass_rate": None,
+            "total": 14,
+        }
+        g_err, w_err = apply_probe_non_regression_guard(sel, err_probes, start_probes, require_probes=True)
+        self.assertFalse(g_err["passed"])
+        self.assertEqual(g_err["reason"], "probe_eval_error")
+        self.assertEqual(g_err["probe_error"], "probe_run_fit_timeout")
+        self.assertIn("probe_run_fit_timeout", w_err or "")
+
+        # Recovering an invalid/missing start template stays unblocked even on low budget / probe error
+        g_recover, _ = apply_probe_non_regression_guard(
+            {"passed": True, "reason": "recover_invalid_start"}, err_probes, None, require_probes=True
+        )
+        self.assertTrue(g_recover["passed"])
+
         # 2) Post-timeout evaluate_ratchet_snapshot with require_probes=True runs probes after close() & deadline!
         base_bench = synthetic_bench()
         probe_task = replace(
@@ -575,6 +625,59 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
             self.assertIsNotNone(ok_ratchet)
             assert ok_ratchet is not None
             self.assertTrue(ok_ratchet["auto_workspace_ratchet"])
+
+            # 3) _run_local_probes adapts fit_seconds headroom from summary["fit_seconds"] (fixes run2 fit_timeout!)
+            seen_limits: list[Limits] = []
+
+            def capture_probe_limits(*args, limits=None, **kw):
+                assert limits is not None
+                seen_limits.append(limits)
+                return {"status": "passed", "evaluated": 1, "passed": 1, "failed": 0, "pass_rate": 1.0}
+
+            tools_live = EpisodeTools(
+                bench=bench,
+                root=root,
+                runtime=SimpleNamespace(),  # type: ignore[arg-type]
+                limits=Limits(fit_seconds=600.0, forecast_seconds=60.0, total_seconds=1800.0),
+                deadline=clock.now() + 1800.0,
+                usage=dict,
+                event=lambda *_: None,
+                start=start,
+                selection_policy=WALK_FORWARD_SELECTION,
+                require_probes=True,
+            )
+            with patch("ecogym.episodes.tools.run_local_counterfactual_probes", side_effect=capture_probe_limits):
+                tools_live._run_local_probes(ws_prog, "heavy-fit-dig", cand_uq, {"status": "ok", "fit_seconds": 79.7})
+                tools_live._run_local_probes(ws_prog, "fast-fit-dig", cand_uq, {"status": "ok", "fit_seconds": 1.2})
+            self.assertEqual(len(seen_limits), 2)
+            # Heavy 79.7s model gets generous fit headroom (~134.55s > 79.7s, NOT capped at 30s!)
+            self.assertGreater(seen_limits[0].fit_seconds, 120.0)
+            self.assertGreater(seen_limits[0].total_seconds, seen_limits[0].fit_seconds)
+            # Fast 1.2s model keeps lightweight 30s fit / 60s total limits
+            self.assertAlmostEqual(seen_limits[1].fit_seconds, 30.0, places=1)
+            self.assertAlmostEqual(seen_limits[1].total_seconds, 60.0, places=1)
+
+            # 4) submit() surfaces clear Chinese detail for probe_eval_error and probe_unverified_low_budget
+            tools_live._local_probe_cache["err-sub-dig"] = err_probes
+            with (
+                patch.object(
+                    tools_live,
+                    "_run_local",
+                    return_value=(
+                        1,
+                        "err-sub-dig",
+                        ws_prog,
+                        {"status": "ok", "coverage": 1.0, "score": 0.25},
+                        True,
+                        {"passed": True, "reason": "passed", "candidate_score": 0.25},
+                    ),
+                ),
+                patch.object(tools_live, "_audit_submission", return_value=([], None)),
+            ):
+                sub_res = tools_live.submit("try heavy model")
+            self.assertFalse(sub_res["replaces_start"])
+            self.assertEqual(sub_res["local_selection"]["reason"], "probe_eval_error")
+            self.assertIn("probe_run_fit_timeout", sub_res["verdict"])
 
     def test_actionable_local_probe_warnings_and_strong_ladder_free_evals(self) -> None:
         raw_rep = {
@@ -761,9 +864,10 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
             ns: dict = {}
             with patch.dict("sys.modules", {"ecogym_models": fake_models_mod}):
                 exec(compile(t2_src, str(t2_dir / "predictor.py"), "exec"), ns)
-                for step in ("1h", "1d"):
+                for step in ("1h", "1d", "1D"):
                     steps = np.arange(47100, 47220, dtype=np.int64)
-                    asi8 = timestamps(steps, step).astype("datetime64[ns]").astype(np.int64)
+                    step_norm = step.lower()
+                    asi8 = timestamps(steps, step_norm).astype("datetime64[ns]").astype(np.int64)
                     frame = FakeFrame(np.ones((len(steps), 2)), asi8, ["y", "u"])
                     pred = ns["Predictor"](
                         {"targets": ["y"], "horizons": [1], "step": step, "columns": [{"name": "y"}, {"name": "u"}]}
@@ -775,12 +879,81 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
                     self.assertTrue(np.array_equal(got["time"], steps[-96:]))
                     self.assertEqual(int(got["history_len"][0]), 120)
 
+                # RangeIndex / integer index (HAS .asi8 in real pandas!) must NOT be misparsed as ns timestamps!
+                class RangeLikeIdx:
+                    def __init__(self, n: int) -> None:
+                        self.dtype = np.dtype("int64")
+                        self.asi8 = np.arange(n, dtype=np.int64)
+
+                class TypedFakeFrame(FakeFrame):
+                    def __init__(self, vals: np.ndarray, idx_obj, cols: list[str]) -> None:
+                        self._vals = vals
+                        self.index = idx_obj
+                        self.columns = cols
+                        self.iloc = self
+
+                    def __getitem__(self, key):
+                        if isinstance(key, slice):
+                            sub_idx = SimpleNamespace(
+                                dtype=self.index.dtype,
+                                asi8=self.index.asi8[key],
+                                tz=getattr(self.index, "tz", None),
+                            )
+                            if hasattr(self.index, "to_numpy"):
+                                raw_np = self.index.to_numpy()[key]
+                                sub_idx.to_numpy = lambda dtype=None, _a=raw_np: (
+                                    _a.astype(dtype) if dtype is not None else _a
+                                )
+                            return TypedFakeFrame(self._vals[key], sub_idx, self.columns)
+                        if isinstance(key, list):
+                            idxs = [self.columns.index(c) for c in key]
+                            return TypedFakeFrame(self._vals[:, idxs], self.index, key)
+                        return super().__getitem__(key)
+
+                pred_rng = ns["Predictor"](
+                    {"targets": ["y"], "horizons": [1], "step": "1h", "columns": [{"name": "y"}, {"name": "u"}]}
+                )
+                rng_frame = TypedFakeFrame(np.ones((120, 2)), RangeLikeIdx(120), ["y", "u"])
+                pred_rng.forecast(rng_frame)
+                self.assertTrue(np.array_equal(captured_payloads[-1]["time"], np.arange(24, 120, dtype=np.int64)))
+
+                # Pandas 3.0 datetime64[us] DatetimeIndex must convert cleanly without 1000x ns-division bug!
+                us_steps = np.arange(47100, 47220, dtype=np.int64)
+                us_arr = timestamps(us_steps, "1h").astype("datetime64[us]")
+                us_idx = SimpleNamespace(
+                    dtype=us_arr.dtype,
+                    asi8=us_arr.astype(np.int64),
+                    tz=None,
+                    to_numpy=lambda dtype=None: us_arr.astype(dtype) if dtype is not None else us_arr,
+                )
+                us_frame = TypedFakeFrame(np.ones((120, 2)), us_idx, ["y", "u"])
+                pred_rng.forecast(us_frame)
+                self.assertTrue(np.array_equal(captured_payloads[-1]["time"], us_steps[-96:]))
+
     def test_huggingface_and_pypi_neutral_zero_key_search_backends(self) -> None:
-        # 1) HuggingFace API parser & fallback from 2-word to 1-word non-generic token
+        # 1) HuggingFace API skips pure academic/ecological queries with ZERO HTTP calls
+        with patch("ecogym.episodes.search._http_fetch") as mock_http_hf:
+            self.assertEqual(
+                _search_huggingface("evapotranspiration stomatal conductance model penman monteith", timeout=5.0), []
+            )
+            mock_http_hf.assert_not_called()
+
+        # HuggingFace API parser, pipeline_tag inference, LLM modality filtering, & fallback to 1-word token
         hf_calls: list[str] = []
         hf_payload = json.dumps(
             [
                 {"id": "private-org/secret", "private": True, "downloads": 9999},
+                {
+                    "id": "random/llm-gguf",
+                    "downloads": 50000,
+                    "pipeline_tag": "text-generation",
+                },
+                {
+                    "id": "empty/zero-stub",
+                    "downloads": 0,
+                    "likes": 0,
+                    "pipeline_tag": "time-series-forecasting",
+                },
                 {
                     "id": "acme-lab/tsfm-small",
                     "downloads": 54321,
@@ -802,18 +975,38 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
         with patch("ecogym.episodes.search._http_fetch", side_effect=fake_hf_fetch):
             res_hf = _search_huggingface("tsfm acme multivariate covariates forecasting", timeout=5.0)
         self.assertEqual(len(hf_calls), 2)
+        self.assertTrue(all("pipeline_tag=time-series-forecasting" in u for u in hf_calls))
         self.assertEqual(len(res_hf), 1)
         self.assertEqual(res_hf[0].url, "https://huggingface.co/acme-lab/tsfm-small")
         self.assertIn("hf_repo_id=acme-lab/tsfm-small", res_hf[0].snippet)
         self.assertIn("license:apache-2.0", res_hf[0].snippet)
         self.assertEqual(res_hf[0].backend, "huggingface")
 
-        # 2) PyPI API parser skips pure non-software queries with zero HTTP calls
+        # Generic open-source TSFM query (all generic tokens) queries pipeline_tag=time-series-forecasting directly
+        gen_hf_urls: list[str] = []
+        with patch(
+            "ecogym.episodes.search._http_fetch",
+            side_effect=lambda url, **kw: (gen_hf_urls.append(url) or (200, hf_payload)),
+        ):
+            res_gen = _search_huggingface(
+                "open source time series foundation model covariates huggingface pytorch", timeout=5.0
+            )
+        self.assertEqual(len(gen_hf_urls), 1)
+        self.assertIn("pipeline_tag=time-series-forecasting", gen_hf_urls[0])
+        self.assertNotIn("search=", gen_hf_urls[0])
+        self.assertEqual(len(res_gen), 1)
+
+        # 2) PyPI API skips pure academic/science queries (even with "model" or "time-series") with ZERO HTTP calls
         with patch("ecogym.episodes.search._http_fetch") as mock_http:
-            self.assertEqual(_search_pypi("evapotranspiration stomatal conductance flux", timeout=5.0), [])
+            self.assertEqual(
+                _search_pypi("evapotranspiration stomatal conductance model penman-monteith", timeout=5.0), []
+            )
+            self.assertEqual(
+                _search_pypi("TiDE time-series dense encoder decoder future covariates ICML 2023", timeout=5.0), []
+            )
             mock_http.assert_not_called()
 
-        # PyPI resolves valid packages, ignores 404s cleanly, and raises on 429 for cooldown
+        # PyPI resolves relevant packages, REJECTS unrelated name collisions (e.g. ncurses stopwatch), raises on 429
         pypi_ok = json.dumps(
             {
                 "info": {
@@ -826,18 +1019,37 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
                 "urls": [{"upload_time_iso_8601": "2026-06-10T00:00:00Z"}],
             }
         ).encode("utf-8")
+        pypi_unrelated = json.dumps(
+            {
+                "info": {
+                    "name": "stopwatchpkg",
+                    "version": "0.3",
+                    "summary": "An ncurses stopwatch/timer.",
+                    "license": "BSD",
+                },
+                "urls": [],
+            }
+        ).encode("utf-8")
 
         def fake_pypi_fetch(url: str, **kw):
             if "/acme-ts/json" in url:
                 return 200, pypi_ok
+            if "/stopwatchpkg/json" in url:
+                return 200, pypi_unrelated
             return 404, b"not found"
 
         with patch("ecogym.episodes.search._http_fetch", side_effect=fake_pypi_fetch):
-            res_py = _search_pypi("python package acme-ts missingpkg forecasting", timeout=5.0)
+            res_py = _search_pypi("python package acme-ts stopwatchpkg missingpkg time series forecasting", timeout=5.0)
         self.assertEqual(len(res_py), 1)
         self.assertEqual(res_py[0].url, "https://pypi.org/project/acme-ts/")
         self.assertIn("pypi_package=acme-ts", res_py[0].snippet)
         self.assertIn("acme-ts==1.2.3", res_py[0].snippet)
+
+        # Explicit "pip install <pkg>" resolves directly
+        with patch("ecogym.episodes.search._http_fetch", side_effect=fake_pypi_fetch):
+            res_exp = _search_pypi("pip install stopwatchpkg", timeout=5.0)
+        self.assertEqual(len(res_exp), 1)
+        self.assertEqual(res_exp[0].url, "https://pypi.org/project/stopwatchpkg/")
 
         with (
             patch("ecogym.episodes.search._http_fetch", return_value=(429, b"rate limit")),
@@ -874,6 +1086,10 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
         self.assertEqual(effective_stage_minutes(30.0, 2, 1, front_load=True), MIN_STAGE_MINUTES)
         self.assertEqual(effective_stage_minutes(30.0, 2, 2, front_load=True), MIN_STAGE_MINUTES)
 
+        # Sub-minimum total budget (20m across 2 stages) MUST NOT exceed total (10.0 + 10.0 = 20.0)
+        self.assertEqual(effective_stage_minutes(20.0, 2, 1, front_load=True), 10.0)
+        self.assertEqual(effective_stage_minutes(20.0, 2, 2, front_load=True), 10.0)
+
         # 3 stages with front_load=True (90m -> 37.8 + 26.1 + 26.1 = 90.0)
         t1 = effective_stage_minutes(90.0, 3, 1, front_load=True)
         t2 = effective_stage_minutes(90.0, 3, 2, front_load=True)
@@ -886,6 +1102,119 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
         # front_load=False keeps exact equal split
         self.assertEqual(effective_stage_minutes(85.0, 2, 1, front_load=False), 42.5)
         self.assertEqual(effective_stage_minutes(85.0, 2, 2, front_load=False), 42.5)
+
+    def test_fast_screen_incumbent_probes_stay_subset_scoped_and_step_delta_normalizes_1d(self) -> None:
+        # 1) Multi-bench suite (2 tasks in same dataset): fast_benches picks 1 representative;
+        #    screen_templates(scope="fast") MUST probe incumbent ONLY on that 1 fast bench at 16 samples,
+        #    NOT all benches at 32 samples!
+        base_bench = synthetic_bench()
+        t1 = replace(
+            base_bench.task,
+            id="synth.ds1.a@1",
+            dataset="ds1",
+            probes=({"name": "p1", "column": "u", "delta": 1.0, "target": "y", "expected_sign": 1, "horizons": (1,)},),
+        )
+        t2 = replace(
+            base_bench.task,
+            id="synth.ds1.b@1",
+            dataset="ds1",
+            probes=({"name": "p1", "column": "u", "delta": 1.0, "target": "y", "expected_sign": 1, "horizons": (1,)},),
+        )
+        opt = tuple(base_bench.partitions.intervals["model_selection"].keys())
+        b1 = Bench(t1, base_bench.frame, optimization=opt)
+        b2 = Bench(t2, base_bench.frame, optimization=opt)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inc_root = root / "inc"
+            (inc_root / "template").mkdir(parents=True)
+            (inc_root / "template" / "predictor.py").write_text("# inc\n", encoding="utf-8")
+            inc = SimpleNamespace(
+                root=inc_root,
+                digest="inc_dig",
+                name="seed",
+                agent=AgentSpec(model="deepseek-chat"),
+            )
+            et = EvolverTools(
+                root=root / "evo",
+                incumbent=inc,  # type: ignore[arg-type]
+                names=("a",),
+                tag="t",
+                smoke=b1,
+                others=(b2,),
+                runtime=SimpleNamespace(),  # type: ignore[arg-type]
+                limits=Limits(),
+                forbidden=(),
+                deadline=clock.now() + 1800.0,
+                usage=dict,
+                event=lambda *a, **kw: None,
+                generation=1,
+                suite_gates=SuiteGates(require_probes=True, min_probe_pass_rate=0.70, probe_regression_tol=0.02),
+            )
+            v1 = et.work / "variants" / "v1"
+            v1.mkdir(parents=True)
+            (v1 / "predictor.py").write_text("# v1\n", encoding="utf-8")
+
+            probed_inc: list[tuple[str, int]] = []
+
+            def fake_judge(b, program, stage, runtime, limits, **kwargs):
+                ev = _make_eval_for_scale(b, stage, 0.15)
+                return _ok_report(b, ev), ev
+
+            def fake_probes(b, program, stage, runtime, *, sample_size=32, **kwargs):
+                src = (Path(program) / "predictor.py").read_text(encoding="utf-8")
+                if "# inc" in src:
+                    probed_inc.append((b.task.id, int(sample_size)))
+                return {
+                    "probe_status": "passed",
+                    "probe_passed": True,
+                    "probe_pass_rate": 0.90,
+                    "failed_probes": [],
+                    "probe_count": 1,
+                }
+
+            with (
+                patch("ecogym.evolution.evolver.judge_program", side_effect=fake_judge),
+                patch("ecogym.evolution.evolver.run_program_counterfactual_probes", side_effect=fake_probes),
+            ):
+                et.screen_templates(["v1"], scope="fast")
+                # Only the 1 fast representative bench was probed on incumbent at sample_size=16!
+                self.assertEqual(probed_inc, [(t1.id, FAST_SCREEN_PROBE_SAMPLE_SIZE)])
+                # Later full _incumbent_probe_summaries() upgrades b1 (16->32) and fills b2 (32)
+                full_ref = et._incumbent_probe_summaries()
+                self.assertEqual(sorted(full_ref.keys()), [t1.id, t2.id])
+                self.assertEqual(
+                    sorted(probed_inc),
+                    sorted([
+                        (t1.id, FAST_SCREEN_PROBE_SAMPLE_SIZE),
+                        (t1.id, FULL_PROBE_SAMPLE_SIZE),
+                        (t2.id, FULL_PROBE_SAMPLE_SIZE),
+                    ]),
+                )
+
+        # 2) predictor_runner._step_delta normalizes lowercase "1d" -> "1D" to avoid pandas 3.x Pandas4Warning
+        runner_path = Path(__file__).resolve().parents[2] / "src" / "ecogym" / "episodes" / "predictor_runner.py"
+        runner_src = runner_path.read_text(encoding="utf-8")
+        seen_raw: list[str] = []
+
+        class FakeTimedelta:
+            def __init__(self, val) -> None:
+                seen_raw.append(str(val))
+                self.val = val
+
+            def __gt__(self, other) -> bool:
+                return True
+
+        fake_pd = SimpleNamespace(Timedelta=FakeTimedelta, notna=lambda x: True)
+        # Extract and exec just _step_delta cleanly without running top-level fd dup side effects
+        import ast
+
+        mod_ast = ast.parse(runner_src)
+        fn_node = next(n for n in mod_ast.body if isinstance(n, ast.FunctionDef) and n.name == "_step_delta")
+        mini_mod = ast.Module(body=[fn_node], type_ignores=[])
+        ns = {"contextlib": __import__("contextlib"), "pd": fake_pd, "np": np}
+        exec(compile(mini_mod, "<_step_delta>", "exec"), ns)
+        ns["_step_delta"]({"step": "1d"}, None)
+        self.assertEqual(seen_raw[0], "1D")
 
 
 if __name__ == "__main__":

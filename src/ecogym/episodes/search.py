@@ -72,17 +72,61 @@ _MODEL_HUB_GENERIC_TOKENS = frozenset(
         "pip", "install", "package", "packages", "library", "libraries", "github", "repo",
         "repository", "weights", "checkpoint", "checkpoints", "zero", "shot", "zeroshot",
         "neural", "deep", "learning", "transformer", "transformers", "tabular",
+        "regression", "regressor", "classification", "classifier",
         "climate", "control", "dynamics", "benchmark", "evaluation",
         "comparison", "survey", "review", "code", "implementation", "framework", "sdk", "onnx",
     }
 )
 _HF_REPO_RE = re.compile(r"\b([A-Za-z0-9][A-Za-z0-9_.-]{1,60}/[A-Za-z0-9][A-Za-z0-9_.-]{1,80})\b")
+_HF_INTENT_RE = re.compile(
+    r"\b(?:huggingface|hf|pretrained|pre-trained|foundation|checkpoint|checkpoints|weights|"
+    r"zero[- ]?shot|onnx|pytorch|transformers|model\s+hub|open[- ]?source|tsfm|pypi|package|packages)\b",
+    re.IGNORECASE,
+)
+_HF_TS_QUERY_RE = re.compile(
+    r"\b(?:time[- ]?series|forecast(?:ing|er|s)?|temporal|multivariate|univariate|tsfm)\b",
+    re.IGNORECASE,
+)
+_HF_TABULAR_QUERY_RE = re.compile(
+    r"\b(?:tabular\s+regression|tabular\s+foundation|tabular\s+model)\b",
+    re.IGNORECASE,
+)
+_HF_MISMATCHED_MODALITIES = frozenset(
+    {
+        "text-generation", "text2text-generation", "image-text-to-text", "text-to-image",
+        "image-to-image", "text-to-video", "automatic-speech-recognition", "text-to-speech",
+        "audio-classification", "object-detection", "image-classification", "image-segmentation",
+    }
+)
 _PYPI_INTENT_RE = re.compile(
-    r"\b(?:pypi|pip|python|package|library|install|huggingface|pytorch|onnx|github|repo|framework|sdk|foundation|pretrained|forecasting|model)\b",
+    r"\b(?:pypi|pip|python|package|packages|library|libraries|install|framework|sdk|wheel|pytorch|onnx|github|repo|huggingface)\b",
+    re.IGNORECASE,
+)
+_PYPI_EXPLICIT_PKG_RE = re.compile(
+    r"\b(?:pip\s+install|pypi(?:\s+package)?|install\s+package)\s+([A-Za-z][A-Za-z0-9._-]{1,50})\b",
+    re.IGNORECASE,
+)
+_PYPI_WRAPPER_TOKENS = frozenset(
+    {
+        "pypi", "pip", "python", "package", "packages", "library", "libraries", "install",
+        "framework", "sdk", "wheel", "github", "repo", "repository", "huggingface", "hugging",
+        "face", "open", "source", "opensource", "code", "implementation", "onnx", "pytorch",
+        "time",
+    }
+)
+_PYPI_ML_QUERY_RE = re.compile(
+    r"\b(?:forecast(?:ing|er|s)?|regress(?:ion|or)?|tabular|neural|deep|foundation|pretrained|"
+    r"pre-trained|boosting|monoton(?:e|ic|icity)?|series|covariate|covariates|transformer|"
+    r"multivariate|univariate|machine\s+learning|differential|ode|tsfm)\b",
+    re.IGNORECASE,
+)
+_PYPI_ML_METADATA_RE = re.compile(
+    r"(?:scientific/engineering|artificial intelligence|machine learning|deep learning|"
+    r"gradient boosting|decision tree|neural network|time[- ]series|forecast(?:ing|er)?|"
+    r"differential equation|state[- ]space|regression|tabular|econometric|statistical)",
     re.IGNORECASE,
 )
 _PYPI_TOKEN_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9._-]{2,40})\b")
-_PYPI_HYPHEN_TOKEN_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*[-_][A-Za-z0-9_-]{2,}\b")
 _DDG_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -596,18 +640,30 @@ def _search_github(query: str, *, timeout: float, proxy: str | None = None) -> l
     return out
 
 
+def _infer_hf_pipeline_tag(query: str) -> str:
+    if _HF_TS_QUERY_RE.search(query):
+        return "time-series-forecasting"
+    if _HF_TABULAR_QUERY_RE.search(query):
+        return "tabular-regression"
+    return ""
+
+
 def _search_huggingface(query: str, *, timeout: float, proxy: str | None = None) -> list[SearchResult]:
     """Query HuggingFace Hub's public zero-key models API for exact ``owner/repo`` IDs & metadata."""
+
+    repo_match = _HF_REPO_RE.search(query)
+    if not (repo_match or _HF_INTENT_RE.search(query)):
+        return []
 
     headers: dict[str, str] = {"Accept": "application/json"}
     hf_tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
     if hf_tok:
         headers["Authorization"] = f"Bearer {hf_tok}"
 
-    attempts: list[str] = []
-    repo_match = _HF_REPO_RE.search(query)
+    inferred_tag = _infer_hf_pipeline_tag(query)
+    attempts: list[tuple[str, str]] = []
     if repo_match:
-        attempts.append(repo_match.group(1))
+        attempts.append((repo_match.group(1), ""))
     raw_words = [w for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,40}", query) if not w.isdigit()]
     specific = [
         w
@@ -616,19 +672,47 @@ def _search_huggingface(query: str, *, timeout: float, proxy: str | None = None)
     ]
     if specific:
         pair_q = " ".join(specific[:2])
-        if pair_q not in attempts:
-            attempts.append(pair_q)
-        if len(specific) >= 2 and specific[0] not in attempts:
-            attempts.append(specific[0])
+        if (pair_q, inferred_tag) not in attempts:
+            attempts.append((pair_q, inferred_tag))
+        if len(specific) >= 2 and (specific[0], inferred_tag) not in attempts:
+            attempts.append((specific[0], inferred_tag))
+        elif inferred_tag and (specific[0], "") not in attempts:
+            attempts.append((specific[0], ""))
+    elif inferred_tag:
+        attempts.append(("", inferred_tag))
     else:
         fallback_q = _short_keywords(query, max_words=3)
-        if fallback_q and fallback_q not in attempts:
-            attempts.append(fallback_q)
+        if fallback_q and (fallback_q, "") not in attempts:
+            attempts.append((fallback_q, ""))
 
-    items: list[Any] = []
+    def _filter_hf_items(raw_items: list[Any]) -> list[Mapping[str, Any]]:
+        kept: list[Mapping[str, Any]] = []
+        for item in raw_items:
+            if not isinstance(item, Mapping) or item.get("private"):
+                continue
+            model_id = str(item.get("id") or item.get("modelId") or "").strip()
+            if "/" not in model_id:
+                continue
+            ptag = _clean_text(item.get("pipeline_tag"), limit=40)
+            if inferred_tag and ptag in _HF_MISMATCHED_MODALITIES:
+                continue
+            dl = item.get("downloads")
+            lk = item.get("likes")
+            has_signal = (isinstance(dl, int) and dl > 0) or (isinstance(lk, int) and lk > 0)
+            if not repo_match and not has_signal:
+                continue
+            kept.append(item)
+        return kept
+
+    items: list[Mapping[str, Any]] = []
     per_call_timeout = min(timeout, 6.0)
-    for term in attempts[:2]:
-        params = urllib.parse.urlencode({"search": term, "sort": "downloads", "direction": "-1", "limit": "5"})
+    for term, ptag_filter in attempts[:2]:
+        query_params: dict[str, str] = {"sort": "downloads", "direction": "-1", "limit": "5"}
+        if term:
+            query_params["search"] = term
+        if ptag_filter:
+            query_params["pipeline_tag"] = ptag_filter
+        params = urllib.parse.urlencode(query_params)
         payload = _fetch_json(
             "huggingface",
             f"https://huggingface.co/api/models?{params}",
@@ -637,18 +721,14 @@ def _search_huggingface(query: str, *, timeout: float, proxy: str | None = None)
             proxy=proxy,
         )
         if isinstance(payload, list) and payload:
-            items = payload
-            break
+            filtered = _filter_hf_items(payload)
+            if filtered:
+                items = filtered
+                break
 
     out: list[SearchResult] = []
     for item in items:
-        if not isinstance(item, Mapping):
-            continue
-        if item.get("private"):
-            continue
         model_id = str(item.get("id") or item.get("modelId") or "").strip()
-        if "/" not in model_id:
-            continue
         downloads = item.get("downloads")
         likes = item.get("likes")
         pipeline_tag = _clean_text(item.get("pipeline_tag"), limit=40)
@@ -687,13 +767,59 @@ def _search_huggingface(query: str, *, timeout: float, proxy: str | None = None)
     return out
 
 
+def _pypi_metadata_relevant(info: Mapping[str, Any], pkg: str, query: str) -> bool:
+    """Reject coincidental PyPI name collisions whose metadata shares zero context with ``query``."""
+
+    pkg_low = pkg.lower()
+    pkg_parts = {p for p in re.split(r"[-_.]+", pkg_low) if p}
+    context_words = [
+        w.lower()
+        for w in re.findall(r"[A-Za-z]{4,30}", query)
+        if w.lower() not in _STOPWORDS
+        and w.lower() not in _PYPI_WRAPPER_TOKENS
+        and w.lower() != pkg_low
+        and w.lower() not in pkg_parts
+    ]
+    if not context_words:
+        return True
+    classifiers = info.get("classifiers")
+    cls_text = " ".join(str(c) for c in classifiers) if isinstance(classifiers, list) else ""
+    keywords = info.get("keywords")
+    kw_text = " ".join(str(k) for k in keywords) if isinstance(keywords, list) else str(keywords or "")
+    haystack = " ".join(
+        [
+            str(info.get("summary") or ""),
+            kw_text,
+            cls_text,
+            str(info.get("description") or "")[:1200],
+        ]
+    ).lower()
+    if not haystack.strip():
+        return False
+    if _PYPI_ML_QUERY_RE.search(query) and _PYPI_ML_METADATA_RE.search(haystack):
+        return True
+    for w in dict.fromkeys(context_words):
+        stem = w[:5] if len(w) >= 6 else w
+        if re.search(rf"\b{re.escape(stem)}", haystack):
+            return True
+    return False
+
+
 def _search_pypi(query: str, *, timeout: float, proxy: str | None = None) -> list[SearchResult]:
     """Resolve exact PyPI package metadata for candidate package tokens in software/model queries."""
 
-    if not (_PYPI_INTENT_RE.search(query) or _PYPI_HYPHEN_TOKEN_RE.search(query)):
+    explicit_matches = [m.group(1).strip("._-") for m in _PYPI_EXPLICIT_PKG_RE.finditer(query)]
+    if not (explicit_matches or _PYPI_INTENT_RE.search(query)):
         return []
     candidates: list[str] = []
     seen_low: set[str] = set()
+    explicit_low: set[str] = set()
+    for pkg_exp in explicit_matches:
+        low = pkg_exp.lower()
+        if len(pkg_exp) >= 2 and low not in seen_low and low not in _STOPWORDS:
+            seen_low.add(low)
+            explicit_low.add(low)
+            candidates.append(pkg_exp)
     for match in _HF_REPO_RE.finditer(query):
         repo_part = match.group(1).split("/", 1)[1].strip("._-")
         low = repo_part.lower()
@@ -745,6 +871,8 @@ def _search_pypi(query: str, *, timeout: float, proxy: str | None = None) -> lis
         name = _clean_text(info.get("name"), limit=80)
         version = _clean_text(info.get("version"), limit=40)
         if not name:
+            continue
+        if pkg.lower() not in explicit_low and not _pypi_metadata_relevant(info, pkg, query):
             continue
         summary = _clean_text(info.get("summary"), limit=260)
         lic = _clean_text(info.get("license") or info.get("license_expression"), limit=40)

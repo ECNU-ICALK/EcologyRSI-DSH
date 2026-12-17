@@ -112,7 +112,7 @@ def effective_stage_minutes(
     stages = max(1, int(total_stages))
     if stages <= 1:
         return round(total, 1)
-    if not front_load:
+    if not front_load or total <= stages * MIN_STAGE_MINUTES:
         return round(total / stages, 1)
     reserve_rest = (stages - 1) * MIN_STAGE_MINUTES
     max_s1 = max(MIN_STAGE_MINUTES, total - reserve_rest)

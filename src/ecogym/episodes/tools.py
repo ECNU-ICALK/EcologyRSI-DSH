@@ -103,6 +103,8 @@ WALK_FORWARD_SMALL_WINDOW_LOSS_CAP = 0.045  # cap for 1/sqrt(n) small-window los
 SCORE_TOLERANCE = 1e-12
 LOCAL_PROBE_SAMPLE_SIZE = 8
 LOCAL_PROBE_MAX_SECONDS = 60.0
+LOCAL_PROBE_MAX_FIT_SECONDS = 150.0  # adaptive fit headroom cap for heavier models whose local fit > 30s
+LOCAL_PROBE_MAX_TOTAL_SECONDS = 210.0  # adaptive total cap when fit_seconds exceeds default 30s probe fit cap
 LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS = 15.0
 WALK_FORWARD_PROBE_DROP_CAP = 0.15
 WALK_FORWARD_PROBE_WARN_DROP = 0.05
@@ -529,24 +531,51 @@ def apply_probe_non_regression_guard(
 
     cand_pr = _probe_pass_rate(candidate_probes)
     start_pr = _probe_pass_rate(start_probes)
+    cand_status = (
+        str(candidate_probes.get("status") or "").strip().lower()
+        if isinstance(candidate_probes, Mapping)
+        else ""
+    )
+    recovering_start = selection.get("reason") in ("no_start", "recover_invalid_start")
+    if (
+        require_probes
+        and selection.get("passed")
+        and not recovering_start
+        and cand_status == "error"
+    ):
+        err_msg = str((candidate_probes or {}).get("error") or "probe_error")[:160]
+        updated = {
+            **selection,
+            "passed": False,
+            "reason": "probe_eval_error",
+            "probe_status": "error",
+            "probe_error": err_msg,
+            **({"start_probe_pass_rate": round(start_pr, 4)} if start_pr is not None else {}),
+        }
+        warn = (
+            f"本地反事实探针执行失败（{err_msg}）；"
+            "为防止未通过探针校验的代码覆盖起始模板，require_probes 门控已按 fail-closed 拦截本次替换，"
+            "请检查拟合耗时或程序异常后重试。"
+        )
+        return updated, warn
     if (
         cand_pr is None
         and require_probes
         and selection.get("passed")
-        and start_pr is not None
-        and start_pr > 0.0
-        and isinstance(candidate_probes, Mapping)
-        and candidate_probes.get("status") == "skipped_low_budget"
+        and not recovering_start
+        and (start_pr is None or start_pr > 0.0)
+        and cand_status == "skipped_low_budget"
     ):
         updated = {
             **selection,
             "passed": False,
             "reason": "probe_unverified_low_budget",
-            "start_probe_pass_rate": round(start_pr, 4),
             "probe_status": "skipped_low_budget",
+            **({"start_probe_pass_rate": round(start_pr, 4)} if start_pr is not None else {}),
         }
+        start_desc = f"（起始模板探针 {start_pr:.1%}）" if start_pr is not None else "（起始模板探针未完成校验）"
         warn = (
-            f"剩余预算不足未能完成本地反事实探针校验（起始模板探针 {start_pr:.1%}）；"
+            f"剩余预算不足未能完成本地反事实探针校验{start_desc}；"
             "为防止未校验探针的代码覆盖起始模板，require_probes 门控已拦截本次替换。"
         )
         return updated, warn
@@ -3029,12 +3058,31 @@ class EpisodeTools:
                 "sample_size": LOCAL_PROBE_SAMPLE_SIZE,
                 "failed_probes": [],
             }
-        cap_s = LOCAL_PROBE_MAX_SECONDS if ignore_deadline else min(LOCAL_PROBE_MAX_SECONDS, max(10.0, left - 5.0))
+        raw_obs_fit = summary.get("fit_seconds")
+        obs_fit = (
+            float(raw_obs_fit)
+            if isinstance(raw_obs_fit, (int, float))
+            and not isinstance(raw_obs_fit, bool)
+            and math.isfinite(float(raw_obs_fit))
+            and float(raw_obs_fit) > 0.0
+            else 0.0
+        )
+        desired_fit = max(
+            LOCAL_PROBE_MAX_SECONDS * 0.5,
+            min(LOCAL_PROBE_MAX_FIT_SECONDS, obs_fit * 1.5 + 15.0),
+        )
+        desired_total = max(
+            LOCAL_PROBE_MAX_SECONDS,
+            min(LOCAL_PROBE_MAX_TOTAL_SECONDS, desired_fit + 30.0),
+        )
+        cap_s = desired_total if ignore_deadline else min(desired_total, max(10.0, left - 5.0))
+        fit_cap = min(desired_fit, max(5.0, cap_s - 10.0 if cap_s > 20.0 else cap_s * 0.5))
+        forecast_cap = max(5.0, min(LOCAL_PROBE_MAX_SECONDS * 0.5, cap_s * 0.5))
         probe_limits = replace(
             self.limits,
             total_seconds=min(self.limits.total_seconds, cap_s),
-            fit_seconds=min(self.limits.fit_seconds, max(5.0, cap_s * 0.5)),
-            forecast_seconds=min(self.limits.forecast_seconds, max(5.0, cap_s * 0.5)),
+            fit_seconds=min(self.limits.fit_seconds, fit_cap),
+            forecast_seconds=min(self.limits.forecast_seconds, forecast_cap),
         )
         eff_cancel = self.closing if (cancel is None and check_open) else cancel
         try:
@@ -3517,6 +3565,15 @@ class EpisodeTools:
                     detail = f"：本地反事实探针较起始模板大幅退步（{s_pr:.1%} -> {c_pr:.1%}）"
                 else:
                     detail = "：本地反事实探针较起始模板大幅退步"
+            elif reason == "probe_unverified_low_budget":
+                detail = "：剩余预算不足未能完成本地反事实探针校验，require_probes 门控拦截替换"
+            elif reason == "probe_eval_error":
+                p_err = selection.get("probe_error")
+                detail = (
+                    f"：本地反事实探针执行失败（{p_err}），require_probes 门控按 fail-closed 拦截替换"
+                    if p_err
+                    else "：本地反事实探针执行失败，require_probes 门控按 fail-closed 拦截替换"
+                )
             verdict = f"已接受，未达到本地替换条件{detail}。现在评分用{self.scored_text()}。{caution}"
         return {"n": number, "digest": digest[:12], "minutes_left": self._minutes_left(), "accepted": accepted,
                 "replaces_start": replaces, "verdict": verdict, "local_selection": selection, **summary,
