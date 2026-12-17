@@ -3760,6 +3760,7 @@ class EvolverTools:
                         ref_probes = self._incumbent_probe_summaries()
                     inc_smoke_mean = self._reports_mean_score(reference)
                     override_inc_rate: float | None = None
+                    override_req_floor: float | None = None
                     if inc_smoke_mean is not None and inc_smoke_mean <= COLD_START_NAIVE_LOCAL_SCORE:
                         # When incumbent is still a naive template (e.g. seed at 34.1% probe pass rate), align
                         # check_candidate's probe floor with observed incumbent inner-loop episodes and the
@@ -3793,6 +3794,8 @@ class EvolverTools:
                             else 0.02
                         )
                         obs_ep_rate = self.incumbent_episode_probe_rate
+                        if obs_ep_rate is not None:
+                            override_inc_rate = obs_ep_rate
                         floor_cands = [
                             v
                             for v in (
@@ -3803,19 +3806,13 @@ class EvolverTools:
                             if v is not None
                         ]
                         if floor_cands:
-                            desired_floor = max(0.0, min(1.0, max(floor_cands)))
-                            if obs_ep_rate is not None and (obs_ep_rate - tol) >= desired_floor - 1e-12:
-                                override_inc_rate = obs_ep_rate
-                            elif min_pr is not None and desired_floor < min_pr:
-                                # Pass incumbent_pass_rate so evaluate_probe_gate's (inc - tol) yields desired_floor
-                                override_inc_rate = min(min_pr - 1e-6, desired_floor + tol)
-                            else:
-                                override_inc_rate = min(1.0, desired_floor + tol)
+                            override_req_floor = max(0.0, min(1.0, max(floor_cands)))
                     probe_verdict = evaluate_probe_gate(
                         cand_task_probes,
                         self.suite_gates,
                         incumbent_probes=ref_probes or None,
                         incumbent_pass_rate=override_inc_rate,
+                        min_required_rate=override_req_floor,
                     )
                     smoke["probe_gate"] = (
                         probe_verdict.to_dict()
@@ -8785,6 +8782,7 @@ _STDERR_NAN_WARN_RE = re.compile(
     re.IGNORECASE,
 )
 _RUNPOS_VAR_RE = re.compile(r"(?:^|_)(?:run_?pos|pos_in_run|well_?pos|seg_?pos|run_?age|well_?age)(?:$|_)", re.I)
+_NORMALIZED_VAR_RE = re.compile(r"(?:^|_)(?:norm|frac|ratio|pct|scaled|unit|rel)(?:$|_)", re.I)
 
 
 def _const_num(node: ast.AST) -> float | None:
@@ -8908,6 +8906,7 @@ def _template_feature_bug_warnings(template_dir: Path | None) -> list[str]:
                         target_expr is not None
                         and isinstance(target_expr, ast.Name)
                         and _RUNPOS_VAR_RE.search(target_expr.id)
+                        and not _NORMALIZED_VAR_RE.search(target_expr.id)
                         and hi_val is not None
                         and hi_val <= 2.0
                     ):
@@ -8923,7 +8922,13 @@ def _template_feature_bug_warnings(template_dir: Path | None) -> list[str]:
                     a0, a1 = node.args
                     var_nm = a0.id if isinstance(a0, ast.Name) else (a1.id if isinstance(a1, ast.Name) else "")
                     cap_v = _const_num(a1) if isinstance(a0, ast.Name) else _const_num(a0)
-                    if var_nm and _RUNPOS_VAR_RE.search(var_nm) and cap_v is not None and cap_v <= 2.0:
+                    if (
+                        var_nm
+                        and _RUNPOS_VAR_RE.search(var_nm)
+                        and not _NORMALIZED_VAR_RE.search(var_nm)
+                        and cap_v is not None
+                        and cap_v <= 2.0
+                    ):
                         tag = f"runpos_min:{rel}:{var_nm}"
                         if tag not in seen_tags:
                             seen_tags.add(tag)
@@ -11130,7 +11135,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         for a in (view.get("model_artifacts") or ())
         if isinstance(a, Mapping) and str(a.get("trainer") or "").strip()
     })
-    acquired_res_count = len([r for r in (view.get("acquired_resources") or ()) if isinstance(r, Mapping)])
+    acquired_res_count = max(
+        len([r for r in (view.get("acquired_resources") or ()) if isinstance(r, Mapping)]),
+        len(acq_round_snap.get("packages") or ()) + len(acq_round_snap.get("models") or ()),
+    )
     inc_ep_probe_rate = _observed_incumbent_episode_probe_rate(view, incumbent.digest)
     (work / "EVOLVE.md").write_text(brief(
         generation=generation, suite=suite, tasks=tasks, benches=benches, names=names, repeats=repeats,

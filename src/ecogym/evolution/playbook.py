@@ -179,7 +179,7 @@ def _parent_mechanisms_by_digest(
     attribution_records: Sequence[Mapping[str, Any]],
     view: Mapping[str, Any] | None = None,
 ) -> dict[str, set[str]]:
-    """Map known candidate digests (full-gate records + relay stage candidates) to their mechanism tag sets."""
+    """Map known candidate digests (full-gate records, round candidates, and relay stages) to mechanism tags."""
 
     out: dict[str, set[str]] = {}
     for rec in attribution_records:
@@ -189,22 +189,33 @@ def _parent_mechanisms_by_digest(
     if isinstance(view, Mapping):
         from .experience import extract_change_profile
 
+        view_artifacts = tuple(
+            item for item in (view.get("model_artifacts") or ()) if isinstance(item, Mapping)
+        )
         for round_ in view.get("rounds") or ():
             if not isinstance(round_, Mapping):
                 continue
+            round_artifacts = tuple(
+                item for item in (round_.get("model_artifacts") or ()) if isinstance(item, Mapping)
+            )
+            cand_pools: list[Sequence[Any]] = [round_.get("candidates") or ()]
             for st in round_.get("relay_stages") or ():
-                if not isinstance(st, Mapping):
-                    continue
-                for cand in st.get("candidates") or ():
+                if isinstance(st, Mapping):
+                    cand_pools.append(st.get("candidates") or ())
+            for pool in cand_pools:
+                for cand in pool:
                     if not isinstance(cand, Mapping):
                         continue
                     dig = str(cand.get("digest") or "")
                     if not dig or dig in out:
                         continue
+                    hyp_raw = cand.get("hypothesis")
                     prof = extract_change_profile(
                         cand.get("changes") or (),
                         summary=str(cand.get("summary") or ""),
                         proposal=str(cand.get("proposal") or ""),
+                        hypothesis=hyp_raw if isinstance(hyp_raw, Mapping) else None,
+                        model_artifacts=(*view_artifacts, *round_artifacts),
                     )
                     tags = {str(t) for t in (prof.get("mechanism_tags") or ()) if str(t)}
                     if tags:

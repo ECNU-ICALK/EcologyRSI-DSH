@@ -3103,6 +3103,7 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             *(f.get("digest") for f in (view.get("frontier") or ()) if isinstance(f, Mapping)),
         ) if h
     }
+    tpl_scores = _template_score_map(view, records)
     if len(records) <= MAX_MATERIALIZED_EPISODES:
         materialize_set = set(records)
     else:
@@ -3117,6 +3118,30 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             reverse=True,
         )
         materialize_set = set(ordered_eps[:MAX_MATERIALIZED_EPISODES])
+        pre_scored_items: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        pre_seen: set[str] = set()
+        for round_ in view.get("rounds") or ():
+            round_eps = list(round_.get("episodes") or ())
+            for st in round_.get("relay_stages") or ():
+                round_eps.extend(st.get("episodes") or ())
+            for item in round_eps:
+                ep_id = item.get("episode")
+                if not ep_id or ep_id in pre_seen or item.get("fast_track") or item.get("reused"):
+                    continue
+                rec = records.get(ep_id)
+                if rec is None:
+                    continue
+                pre_seen.add(ep_id)
+                sc = rec.get("scored") or {}
+                if (
+                    item.get("status") in SCORED_STATUSES
+                    and isinstance(sc.get("score"), (int, float))
+                    and _entry_scored_usable(item, sc)
+                ):
+                    pre_scored_items.append((item, rec))
+        for disc in _extract_verified_inner_discoveries(pre_scored_items, tpl_scores, names):
+            if disc["episode"] in records:
+                materialize_set.add(disc["episode"])
 
     episodes_dir = target / "episodes"
     programs: dict[str, dict[str, bytes]] = {}
@@ -3251,7 +3276,6 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
     record = lineage(view, prior_list)
     (target / "overview.md").write_text(overview(view, records, tasks, names, ensembles)
                                         + (f"\n{record}" if record else ""), encoding="utf-8")
-    tpl_scores = _template_score_map(view, records)
     triage_md = triage(
         view, records, names, harnesses=harness_map, transcripts_by_ep=transcripts_by_ep,
         target_count=target_count, local_evals=local_evals, season_by_task=season_by_task,

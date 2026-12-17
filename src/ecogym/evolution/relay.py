@@ -142,21 +142,59 @@ def select_stage_tasks(
     )
     if use_balance and balance_scores is not None:
         n_slots = max(1, int(total_stages))
+        known_vals = [
+            float(balance_scores[t.id])
+            for t in tasks
+            if t.id in balance_scores and is_finite(balance_scores[t.id])
+        ]
+        fallback_score = (sum(known_vals) / len(known_vals)) if known_vals else 0.0
+
+        def _bscore(task: TaskSpec) -> float:
+            raw = balance_scores.get(task.id)
+            return float(raw) if raw is not None and is_finite(raw) else fallback_score
+
+        # Keep dataset stratification for multi-task datasets, coalesce singleton datasets by domain prefix
+        # (e.g. two 1-task datasets sharing a prefix) so every stage balances both domains and baseline difficulty.
+        bal_buckets: list[list[tuple[int, TaskSpec]]] = []
+        small_by_prefix: dict[str, list[tuple[int, TaskSpec]]] = {}
+        for bucket in groups.values():
+            if len(bucket) >= n_slots:
+                bal_buckets.append(list(bucket))
+            else:
+                for orig_idx, task in bucket:
+                    pfx = task.id.split(".", 1)[0] if "." in task.id else ""
+                    small_by_prefix.setdefault(pfx, []).append((orig_idx, task))
+        leftovers: list[tuple[int, TaskSpec]] = []
+        for pfx_bucket in small_by_prefix.values():
+            if len(pfx_bucket) >= 2:
+                bal_buckets.append(pfx_bucket)
+            else:
+                leftovers.extend(pfx_bucket)
+        if leftovers:
+            bal_buckets.append(leftovers)
+
+        sorted_buckets = [
+            sorted(bucket, key=lambda pair: (-_bscore(pair[1]), pair[0]))
+            for bucket in bal_buckets
+        ]
+        # Process highest score-spread buckets first so later smaller-spread buckets fine-tune slot balance.
+        sorted_buckets.sort(
+            key=lambda b: (-(_bscore(b[0][1]) - _bscore(b[-1][1])), b[0][0])
+        )
         stage_slots: list[list[TaskSpec]] = [[] for _ in range(n_slots)]
-        for b_idx, bucket in enumerate(groups.values()):
-            sorted_bucket = sorted(
-                bucket,
-                key=lambda pair: (
-                    -float(balance_scores[pair[1].id])
-                    if pair[1].id in balance_scores and is_finite(balance_scores[pair[1].id])
-                    else 0.0,
-                    pair[0],
-                ),
-            )
-            for pos, (_, task) in enumerate(sorted_bucket):
-                cycle, rem = divmod(pos, n_slots)
-                slot = rem if ((cycle + b_idx) % 2 == 0) else (n_slots - 1 - rem)
-                stage_slots[slot].append(task)
+        slot_sums: list[float] = [0.0 for _ in range(n_slots)]
+        for bucket in sorted_buckets:
+            for start in range(0, len(bucket), n_slots):
+                chunk = bucket[start : start + n_slots]
+                target_slots = sorted(
+                    range(n_slots),
+                    key=lambda s: (len(stage_slots[s]), slot_sums[s], s),
+                )[: len(chunk)]
+                # Pair highest-score task in chunk with lowest-score target slot, down to lowest -> highest.
+                target_slots.sort(key=lambda s: (slot_sums[s], len(stage_slots[s]), s))
+                for (_, task), s in zip(chunk, target_slots, strict=True):
+                    stage_slots[s].append(task)
+                    slot_sums[s] += _bscore(task)
         # Deterministic per-generation cyclic rotation of which balanced slot goes first
         rot = (max(1, generation) - 1) % n_slots
         rotated_slots = [stage_slots[(rot + i) % n_slots] for i in range(n_slots)]

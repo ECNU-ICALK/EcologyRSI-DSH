@@ -221,6 +221,7 @@ def evaluate_probe_gate(
     *,
     incumbent_probes: Mapping[str, Mapping[str, Any] | float | None] | None = None,
     incumbent_pass_rate: float | None = None,
+    min_required_rate: float | None = None,
 ) -> ProbeGateVerdict:
     """Evaluate counterfactual probe gate semantics for both suite adoption and candidate screening.
 
@@ -371,6 +372,9 @@ def evaluate_probe_gate(
     else:
         inc_floor = (inc_agg - tol) if inc_agg is not None else 0.0
         required_rate = round(max(0.0, min(min_rate, max(CALIBRATED_PROBE_FLOOR, inc_floor))), 4)
+    explicit_req_floor = _finite_rate(min_required_rate)
+    if explicit_req_floor is not None:
+        required_rate = round(min(1.0, max(required_rate, explicit_req_floor)), 4)
 
     if probe_errors:
         combined = {**strict_failures, **probe_errors}

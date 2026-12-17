@@ -1248,6 +1248,315 @@ class P29ModeBDiscoveryAndUnbiasedSurfacingTests(unittest.TestCase):
         self.assertIn('"model_max_trains_per_gen": 4', src_b)
         self.assertIn('"model_pretrained_enabled": False', src_b)
         self.assertIn('"enabled_models": []', src_b)
+        self.assertEqual(ModelToolsConfig.from_obj({"enabled": True}).model_max_trains_per_gen, 4)
+
+
+class ReviewHardeningEdgeCaseTests(unittest.TestCase):
+    def test_probe_gate_explicit_min_required_rate_handles_large_tol_without_rounding_jump(self) -> None:
+        from ecogym.evaluation.suite import evaluate_probe_gate
+
+        gates = SuiteGates(
+            min_delta=0.005, confidence=0.95, test="signed_rank",
+            require_probes=True, min_probe_pass_rate=0.70, probe_regression_tol=0.06,
+        )
+        verdict = evaluate_probe_gate(
+            {"t0": {"probe_status": "ok", "probe_pass_rate": 0.66}},
+            gates,
+            min_required_rate=0.65,
+        )
+        self.assertTrue(verdict.passed)
+        self.assertEqual(verdict.required_pass_rate, 0.65)
+        blocked = evaluate_probe_gate(
+            {"t0": {"probe_status": "ok", "probe_pass_rate": 0.62}},
+            gates,
+            min_required_rate=0.65,
+        )
+        self.assertFalse(blocked.passed)
+        self.assertEqual(blocked.required_pass_rate, 0.65)
+
+    def test_relay_balance_handles_singleton_datasets_on_multi_domain_suites(self) -> None:
+        import ecogym.domains as domains
+        from ecogym.task.spec import task_spec
+        from ecogym.task.suite import suite_spec
+
+        domains.load_domains()
+        sample_scores = [0.45, 0.22, 0.55, 0.28, 0.18, 0.05, 0.30, 0.10, 0.40, 0.12]
+        for sid in ("ecology.world_model.4domain@1", "ecology.world_model.5domain@1"):
+            sp = suite_spec(sid)
+            tasks = [task_spec(t) for t in sp.train]
+            bal = {t.id: sample_scores[i] for i, t in enumerate(tasks)}
+            s1 = select_stage_tasks(tasks, generation=1, stage=1, total_stages=2, balance_scores=bal)
+            s2 = select_stage_tasks(tasks, generation=1, stage=2, total_stages=2, balance_scores=bal)
+            m1 = float(np.mean([bal[t.id] for t in s1]))
+            m2 = float(np.mean([bal[t.id] for t in s2]))
+            self.assertLess(abs(m1 - m2), 0.03, f"Expected balanced halves on {sid}, got {m1:.4f} vs {m2:.4f}")
+            self.assertEqual(len({t.id for t in s1} | {t.id for t in s2}), len(tasks))
+
+    def test_template_feature_bug_warnings_allows_normalized_runpos_clip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            (tdir / "predictor.py").write_text(
+                "import numpy as np\n"
+                "def feat(runpos_norm, well_pos_frac):\n"
+                "    return np.clip(runpos_norm, 0.0, 1.0), min(well_pos_frac, 1.0)\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(_template_feature_bug_warnings(tdir), [])
+
+    def test_playbook_tradeoff_diff_finds_non_relay_incomplete_parent_in_round_candidates(self) -> None:
+        view = {
+            "incumbent": "seed_dig",
+            "rounds": [
+                {
+                    "generation": 1, "finished": True, "incumbent": "seed_dig",
+                    "candidates": [{
+                        "name": "a", "digest": "parent_dig", "parent": "seed_dig",
+                        "changes": [
+                            {"path": "template/predictor.py", "diff": "+# seasonal lag ridge\n+def fit(): pass"}
+                        ],
+                        "summary": "seasonal lag ridge",
+                        "proposal": (
+                            "---\nmechanism_tags:\n  - lag_features\n"
+                            "  - ridge_model\n  - seasonal_baseline\n---\np"
+                        ),
+                        "missing": ["t7"],
+                        "decision": {"adopted": False, "reason": "missing_tasks:t7", "delta": 0.02, "tasks": []},
+                    }],
+                },
+                {
+                    "generation": 2, "finished": True, "incumbent": "seed_dig",
+                    "candidates": [{
+                        "name": "a", "digest": "child_dig", "parent": "seed_dig",
+                        "base": {"label": "g1a", "digest": "parent_dig"},
+                        "changes": [{"path": "template/predictor.py", "diff": "+# seasonal lag ridge\n+huber loss"}],
+                        "summary": "added huber loss",
+                        "proposal": (
+                            "---\nmechanism_tags:\n  - lag_features\n  - ridge_model\n"
+                            "  - seasonal_baseline\n  - robust_loss\n---\nc"
+                        ),
+                        "decision": {
+                            "adopted": False, "reason": "task_regression:t1", "delta": 0.012,
+                            "tasks": [
+                                {"task": "t0", "delta": 0.04, "reason": "better"},
+                                {"task": "t1", "delta": -0.04, "reason": "credible_regression"},
+                                {"task": "t2", "delta": 0.036, "reason": "better"},
+                            ],
+                        },
+                    }],
+                },
+            ],
+        }
+        pb = build_experience_playbook(view)
+        self.assertEqual([e["id"] for e in pb.get("entries", [])], ["exp-robust_loss"])
+
+    def test_write_evidence_materializes_older_top_discovery_beyond_max_materialized_cap(self) -> None:
+        import io
+        import tarfile
+
+        from ecogym.evolution.evidence import MAX_MATERIALIZED_EPISODES, write_evidence
+        from ecogym.kernel.ledger import Ledger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ledger = Ledger(tmp_path / "ledger.sqlite")
+            traj_dir = tmp_path / "traj_disc"
+            traj_dir.mkdir(parents=True)
+            payload = b"# verified +0.09 discovery\n"
+            with tarfile.open(traj_dir / "workspace.tar.gz", "w:gz") as tf:
+                ti = tarfile.TarInfo("submissions/001/program/predictor.py")
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+
+            total_eps = MAX_MATERIALIZED_EPISODES + 8
+            g0_eps = []
+            g2_eps = []
+            # Gen 0 discovery episode (oldest, would be evicted without discovery-pinning!)
+            disc_ep = "ep:g0-disc-000"
+            ledger.append(disc_ep, "episode_started", {
+                "task_id": "t0", "harness": {"digest": "h_seed", "name": "seed"},
+                "start": {"local": {"score": 0.0}},
+            })
+            ledger.append(disc_ep, "episode_submitted", {"n": 1, "note": "sparse ffill + Huber"})
+            ledger.append(disc_ep, "episode_scored", {
+                "score": 0.09, "start": False, "n": 1, "digest": "sub_disc_001", "status": "ok",
+            })
+            ledger.append(disc_ep, "episode_finished", {
+                "status": "finished", "trajectory": {"dir": str(traj_dir)},
+            })
+            g0_eps.append({
+                "episode": disc_ep, "task": "t0", "harness": "h_seed", "role": "incumbent",
+                "status": "finished", "score": 0.09, "score_status": "ok", "score_rejudged": False,
+            })
+
+            # Fill MAX_MATERIALIZED_EPISODES + 7 newer Gen 2 episodes to exceed the materialization cap
+            for i in range(total_eps - 1):
+                ep_id = f"ep:g2-fill-{i:03d}"
+                ledger.append(ep_id, "episode_started", {
+                    "task_id": "t0", "harness": {"digest": "h_seed", "name": "seed"},
+                    "start": {"local": {"score": 0.0}},
+                })
+                ledger.append(ep_id, "episode_scored", {
+                    "score": 0.005, "start": True, "digest": f"start_{i}", "status": "ok",
+                })
+                ledger.append(ep_id, "episode_finished", {
+                    "status": "finished", "trajectory": {"dir": ""},
+                })
+                g2_eps.append({
+                    "episode": ep_id, "task": "t0", "harness": "h_seed", "role": "incumbent",
+                    "status": "finished", "score": 0.005, "score_status": "ok", "score_rejudged": False,
+                })
+
+            view = {
+                "run_id": "evo:matcap",
+                "incumbent": "h_seed",
+                "seed": {"digest": "h_seed", "name": "seed"},
+                "config": {},
+                "frontier": [{"digest": "h_seed", "label": "seed"}],
+                "rounds": [
+                    {
+                        "generation": 0, "finished": True, "incumbent": "h_seed",
+                        "episodes": g0_eps, "candidates": [], "notes": [],
+                    },
+                    {
+                        "generation": 2, "finished": True, "incumbent": "h_seed",
+                        "episodes": g2_eps, "candidates": [], "notes": [],
+                    },
+                ],
+            }
+            ev_dir = tmp_path / "evidence"
+            write_evidence(ev_dir, ledger=ledger, view=view, tasks=["t0"], names={"h_seed": "seed"})
+            triage_md = (ev_dir / "triage.md").read_text(encoding="utf-8")
+            self.assertIn("ep-g0-disc-000/submission/", triage_md)
+            self.assertTrue(
+                (ev_dir / "episodes" / "ep-g0-disc-000" / "submission" / "predictor.py").is_file(),
+                "Top discovery pointer in triage.md must be materialized even above MAX_MATERIALIZED_EPISODES",
+            )
+
+    def test_structural_zero_uses_known_future_specs_action_role_and_handles_3d_future(self) -> None:
+        wm = _load_worker_main()
+        z_y = np.zeros((16, 1), dtype=np.float64)
+        z_fut = np.column_stack([np.zeros(24), np.full(24, 15.0)])
+        fspecs = [
+            {"name": "aeration_airflow", "role": "action"},
+            {"name": "nwp_temp", "role": "weather_forecast"},
+        ]
+        mask = wm._structural_zero_clamp_mask(
+            z_y, z_fut, 3, 1, horizons=[1, 6, 24],
+            future_columns=["aeration_airflow", "nwp_temp"],
+            future_specs=fspecs,
+        )
+        self.assertEqual(mask[:, 0].tolist(), [True, True, True])
+        # 3D future tensor (N, max_h, F) must also clamp cleanly without crashing
+        mask_3d = wm._structural_zero_clamp_mask(
+            z_y, z_fut[None, :, :], 3, 1, horizons=[1, 6, 24],
+            future_columns=["aeration_airflow", "nwp_temp"],
+            future_specs=fspecs,
+        )
+        self.assertEqual(mask_3d[:, 0].tolist(), [True, True, True])
+        # Positive pulse on action column at step 4 unclamps h=6 and h=24 while keeping h=1 clamped
+        z_fut_pulse = z_fut.copy()
+        z_fut_pulse[3, 0] = 2.0
+        mask_p = wm._structural_zero_clamp_mask(
+            z_y, z_fut_pulse, 3, 1, horizons=[1, 6, 24],
+            future_columns=["aeration_airflow", "nwp_temp"],
+            future_specs=fspecs,
+        )
+        self.assertEqual(mask_p[:, 0].tolist(), [True, False, False])
+
+    @unittest.skipUnless(_HAS_TORCH and _HAS_SAFETENSORS, "PyTorch + SafeTensors required for live sequence tests")
+    def test_live_torch_all_architectures_day1_episodic_and_heterogeneous_partition_routing(self) -> None:
+        import warnings
+
+        wm = _load_worker_main()
+        rng = np.random.default_rng(7)
+        t_arr = np.arange(120, dtype=np.float64)
+        y_1d = 20.0 + 3.0 * np.sin(2.0 * np.pi * t_arr / 24.0) + rng.normal(0.0, 0.2, 120)
+        ex_1d = np.cos(2.0 * np.pi * t_arr / 24.0)
+        hist_2c = np.column_stack([y_1d, ex_1d])
+        fut_1c = np.sin(2.0 * np.pi * (t_arr + 1) / 24.0)[:, None]
+
+        # 1) All 6 built-in PyTorch architectures train/predict cleanly in residual mode with zero warnings
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for arch in (
+                "dlinear_revin", "patchtst_revin", "itransformer_revin",
+                "timexer_revin", "mirnn_masked", "nsm_ude_pulse",
+            ):
+                ent = wm._fit_sequence_estimator(
+                    arch, hist_2c,
+                    {
+                        "targets": ["y"], "horizons": [1, 6, 24], "season_steps": 24,
+                        "known_future_columns": ["aeration_airflow"],
+                        "known_future_specs": [{"name": "aeration_airflow", "role": "action"}],
+                    },
+                    device="cpu",
+                    config={"epochs": 6, "lookback": 16, "d_model": 16, "nhead": 4, "hidden_dim": 16},
+                    seed=0, future=fut_1c, future_columns=["aeration_airflow"],
+                )
+                self.assertEqual(ent["action_future_indices"], [0])
+                pred = wm._predict_sequence_entry(
+                    ent, hist_2c[-32:], future=fut_1c[-24:], future_columns=["aeration_airflow"]
+                )
+                self.assertEqual(pred.shape, (1, 3))
+                self.assertTrue(np.all(np.isfinite(pred)))
+        self.assertFalse(any("enable_nested_tensor" in str(w.message) for w in caught))
+
+        # 2) Day-1 padded episodic well (zero variance input) must NOT collapse residual output to ~0.002
+        wells = []
+        for w in range(25):
+            y0 = 5.0 + (w % 5)
+            wells.append(np.array([[y0 + 2.0 * d, 0.5] for d in range(8)], dtype=np.float64))
+            wells.append(np.full((3, 2), np.nan, dtype=np.float64))
+        ep_hist = np.vstack(wells)
+        ent_ep = wm._fit_sequence_estimator(
+            "dlinear_revin", ep_hist,
+            {"targets": ["y"], "horizons": [1, 2, 3], "season_steps": 1},
+            device="cpu", config={"epochs": 40, "lookback": 8, "lr": 1e-2}, seed=0,
+        )
+        day1_pred = wm._predict_sequence_entry(ent_ep, np.array([[7.0, 0.5]]))
+        self.assertGreater(float(day1_pred[0, 0] - 7.0), 0.5, f"Day-1 residual collapsed: {day1_pred}")
+
+        # 3) Heterogeneous channel-count partitioned artifact routes by n_cols even when 'step' is omitted,
+        #    and honors predict_residuals=False in top-level saved_cfg.
+        with tempfile.TemporaryDirectory() as tmp:
+            h_1h = np.column_stack([y_1d, ex_1d, ex_1d * 2.0])  # 3 cols
+            h_1d = ep_hist[:, :2]                                # 2 cols
+            saved = wm._save_standalone_artifact(
+                "dlinear_revin", "sequence_forecaster",
+                {"history_0": h_1d, "history_1": h_1h},
+                Path(tmp), device="cpu", config={"epochs": 4, "lookback": 8}, seed=0,
+                spec={
+                    "targets": ["y"], "horizons": [1, 2, 3, 6, 24],
+                    "series_partitions": [
+                        {"step": "1d", "horizons": [1, 2, 3], "season_steps": 1},
+                        {"step": "1h", "horizons": [1, 6, 24], "season_steps": 24},
+                    ],
+                },
+            )
+            manifest = {"trainer": "dlinear_revin", "kind": "sequence_forecaster", "config": saved["config"]}
+            out_arrs, meta = wm._predict_from_artifact(
+                Path(saved["weights_path"]), manifest,
+                {"history_tail": h_1h[-24:]},
+                device="cpu", spec={"targets": ["y"], "horizons": [1]},
+            )
+            self.assertEqual(out_arrs["forecasts"].shape, (1, 1))
+            self.assertTrue(np.all(np.isfinite(out_arrs["forecasts"])))
+            self.assertEqual(meta["horizons"], [1])
+
+            saved_nores = wm._save_standalone_artifact(
+                "dlinear_revin", "sequence_forecaster",
+                {"history_0": h_1d, "history_1": h_1h},
+                Path(tmp) / "nores", device="cpu",
+                config={"epochs": 3, "lookback": 8, "predict_residuals": False}, seed=0,
+                spec={
+                    "targets": ["y"], "horizons": [1, 2, 3, 6, 24],
+                    "series_partitions": [
+                        {"step": "1d", "horizons": [1, 2, 3], "season_steps": 1},
+                        {"step": "1h", "horizons": [1, 6, 24], "season_steps": 24},
+                    ],
+                },
+            )
+            self.assertFalse(saved_nores["config"]["predict_residuals"])
 
 
 if __name__ == "__main__":

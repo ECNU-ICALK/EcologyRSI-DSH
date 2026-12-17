@@ -5668,7 +5668,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 value: values.model_max_trains_per_gen ?? 4,
                 onChange: (event) => setValues((old) => ({ ...old, model_max_trains_per_gen: event.target.value })),
               }),
-              h("small", null, "限制每代发起独立训练的次数，防止挤占普通 Harness 进化预算（默认 3 次）。"))))) : null);
+              h("small", null, "限制每代发起独立训练的次数，防止挤占普通 Harness 进化预算（默认 4 次）。"))))) : null);
     }
 
     /** The run's settings; advice for its agents is written on the 专家 page (one form for every run). */

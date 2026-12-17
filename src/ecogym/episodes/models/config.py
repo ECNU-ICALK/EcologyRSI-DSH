@@ -131,7 +131,7 @@ class ModelToolsConfig:
                 models = obj.get("enabled_models", ())
                 device = obj.get("device", "auto")
                 train_s = obj.get("train_seconds", 300.0)
-                max_trains = obj.get("max_trains_per_gen", 3)
+                max_trains = obj.get("max_trains_per_gen", 4)
             elif isinstance(obj.get("model_tools"), Mapping):
                 return cls.from_obj(obj["model_tools"])
             else:
