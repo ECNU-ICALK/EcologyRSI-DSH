@@ -29,14 +29,14 @@ from typing import Any
 import numpy as np
 
 from ..data.frame import Frame
+from ..data.spec import step_numpy_timedelta
 from ..protocol.views import LeakageError, Origins
 from ..solvers.base import Genome, SolverContext, SolverError, SolverSpec, get_solver
 from ..task.spec import Cell, TaskSpec
 from .harness import Evaluation, StageData
 from .scoring import skill
 
-_EPOCH = np.datetime64("1899-12-30T00:00")
-_STEP_UNITS = {"1h": "h", "1d": "D"}
+_EPOCH = np.datetime64("1899-12-30T00:00:00")
 _SIGN_EPS = 1e-9
 
 DiagnosticFn = Callable[[Evaluation, Mapping[str, Any], np.ndarray | None], dict[str, Any]]
@@ -339,8 +339,7 @@ def _accepts_future_arg(fn: Any, base_positional: int) -> bool:
 
 
 def _steps_to_datetimes(steps: np.ndarray, step: str) -> np.ndarray:
-    unit = _STEP_UNITS.get(step, "h")
-    return _EPOCH + np.asarray(steps, dtype=np.int64).astype(f"timedelta64[{unit}]")
+    return _EPOCH + np.asarray(steps, dtype=np.int64) * step_numpy_timedelta(step)
 
 
 def _predict_streaming_predictor(
@@ -589,7 +588,8 @@ def _make_perturb_fn(
 def _segment_constant_stats(origins: Origins, column: str) -> tuple[bool, float]:
     """Return ``(is_constant_within_segments, cross_segment_std)`` for a 1D column."""
 
-    if column not in origins._frame.columns:
+    frame = origins._frame
+    if column not in frame.columns:
         return False, 0.0
     try:
         p0 = origins.past(column, 0)
@@ -600,14 +600,25 @@ def _segment_constant_stats(origins: Origins, column: str) -> tuple[bool, float]
         f1 = origins.future_known(column, 1)
     except (KeyError, LeakageError):
         f1 = None
+    seg = frame.segment_id
+    rows = origins._rows
+    n_frame = len(frame)
     has_pairs = False
     if f1 is not None:
         m_pf = np.isfinite(p0) & np.isfinite(f1)
+        if seg is not None:
+            next_rows = rows + 1
+            clipped_next = np.clip(next_rows, 0, max(n_frame - 1, 0))
+            m_pf &= (next_rows < n_frame) & (seg[rows] >= 0) & (seg[clipped_next] == seg[rows])
         if np.any(m_pf):
             has_pairs = True
             if not bool(np.all(np.abs(f1[m_pf] - p0[m_pf]) <= 1e-12)):
                 return False, 0.0
     m_pp = np.isfinite(p0) & np.isfinite(p1)
+    if seg is not None:
+        prev_rows = rows - 1
+        clipped_prev = np.clip(prev_rows, 0, max(n_frame - 1, 0))
+        m_pp &= (prev_rows >= 0) & (seg[rows] >= 0) & (seg[clipped_prev] == seg[rows])
     if np.any(m_pp):
         has_pairs = True
         if not bool(np.all(np.abs(p1[m_pp] - p0[m_pp]) <= 1e-12)):
@@ -674,7 +685,77 @@ def _make_perturbed_frame(
         digest=frame.digest,
         vintages=frame.vintages,
         vintage_specs=frame.vintage_specs,
+        segment_id=frame.segment_id,
     )
+
+
+def probe_history_overrides(origins: Origins, base_frame: Frame) -> dict[str, np.ndarray]:
+    """Return perturbed 1D historical column arrays when ``origins`` carries a perturbed ``Frame``.
+
+    Returns an empty dict in O(1) when ``origins._frame is base_frame`` (standard future-only probes).
+    Used by sandboxed probe runners so constant-treatment probes apply identical historical overrides
+    to in-memory solvers.
+    """
+
+    pert_frame = origins._frame
+    if pert_frame is base_frame:
+        return {}
+    overrides: dict[str, np.ndarray] = {}
+    for col, arr in pert_frame.columns.items():
+        base_arr = base_frame.columns.get(col)
+        if base_arr is arr:
+            continue
+        if base_arr is None or not np.array_equal(arr, base_arr, equal_nan=True):
+            overrides[col] = arr
+    return overrides
+
+
+def probe_stage_values(
+    origins: Origins,
+    stage_times: np.ndarray,
+    columns: Sequence[str],
+    *,
+    base_values: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Build a ``(len(stage_times), len(columns))`` historical values override matrix for sandboxed probes.
+
+    Aligns ``origins._frame`` onto ``stage_times`` for the single episode represented by ``origins``.
+    When ``base_values`` is supplied, returns ``None`` if every column matches ``base_values``
+    (zero-copy fast path for future-only probes) and otherwise returns a perturbed copy of ``base_values``.
+    """
+
+    stage_t = np.asarray(stage_times, dtype=np.int64)
+    if origins.size == 0 or stage_t.size == 0 or not columns:
+        return None
+    ep_codes = np.unique(origins.episode)
+    if ep_codes.size != 1:
+        raise ValueError(f"probe_stage_values expects single-episode origins, got {ep_codes.size} episodes")
+    frame = origins._frame
+    ep_rows = np.flatnonzero(frame.episode == int(ep_codes[0]))
+    ep_times = frame.time[ep_rows]
+    pos = np.searchsorted(ep_times, stage_t)
+    if (
+        pos.size != stage_t.size
+        or int(pos.max()) >= ep_times.size
+        or not np.array_equal(ep_times[pos], stage_t)
+    ):
+        raise ValueError("stage_times do not align with origins frame episode timeline")
+    aligned_rows = ep_rows[pos]
+    if base_values is None:
+        return np.column_stack([frame.columns[col][aligned_rows] for col in columns]).astype(np.float64, copy=True)
+    base_arr = np.asarray(base_values, dtype=np.float64)
+    if base_arr.shape != (stage_t.size, len(columns)):
+        raise ValueError(f"base_values shape {base_arr.shape} != expected {(stage_t.size, len(columns))}")
+    out: np.ndarray | None = None
+    for ci, col in enumerate(columns):
+        if col not in frame.columns:
+            continue
+        col_vals = frame.columns[col][aligned_rows]
+        if not np.array_equal(col_vals, base_arr[:, ci], equal_nan=True):
+            if out is None:
+                out = base_arr.copy()
+            out[:, ci] = col_vals
+    return out
 
 
 def _apply_probe_perturbation(
@@ -1764,6 +1845,8 @@ __all__ = [
     "evaluate_strata",
     "evaluation_horizon_slices",
     "get_diagnostic",
+    "probe_history_overrides",
+    "probe_stage_values",
     "register_diagnostic",
     "run_counterfactual_probe",
     "score_derived_series",

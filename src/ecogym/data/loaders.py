@@ -26,10 +26,18 @@ from statistics import fmean
 import numpy as np
 
 from .frame import Frame
-from .spec import DatasetSpec, TableSpec
+from .spec import DatasetSpec, TableSpec, parse_step_seconds
 
 _EPOCH = datetime(1899, 12, 30)
-_DATE_PATTERNS = ("%m/%d/%Y %H:%M", "%m/%d/%Y", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d")
+_DATE_PATTERNS = (
+    "%m/%d/%Y %H:%M",
+    "%m/%d/%Y",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%dT%H:%M",
+)
 _DATE_ONLY_PATTERNS = ("%m/%d/%Y", "%Y-%m-%d")
 _NORMALIZE = re.compile(r"[^a-z0-9]+")
 _MISSING_TOKENS = {"nan", "na", "none", "null"}
@@ -66,11 +74,19 @@ def _date_only(text: str | None) -> bool:
     return False
 
 
-def _step_of(text: str | None, steps_per_day: int) -> int | None:
+def _step_of(
+    text: str | None,
+    steps_per_day: int | float,
+    *,
+    step_seconds: float | None = None,
+) -> int | None:
     """Serial days (spreadsheet epoch 1899-12-30) or a date string -> step index."""
 
+    sec = float(step_seconds) if step_seconds is not None else (86400.0 / float(steps_per_day))
     value = _number(text)
     if value is not None:
+        if step_seconds is not None:
+            return math.floor((value * 86400.0) / sec + 1e-7)
         return math.floor(value * steps_per_day + 1e-7)
     if text is None:
         return None
@@ -79,11 +95,17 @@ def _step_of(text: str | None, steps_per_day: int) -> int | None:
             moment = datetime.strptime(text.strip(), pattern)
         except ValueError:
             continue
-        return math.floor((moment - _EPOCH).total_seconds() / (86400 / steps_per_day))
+        return math.floor((moment - _EPOCH).total_seconds() / sec)
     return None
 
 
-def _week_step(text: str | None, year: int, steps_per_day: int) -> int | None:
+def _week_step(
+    text: str | None,
+    year: int,
+    steps_per_day: int | float,
+    *,
+    step_seconds: float | None = None,
+) -> int | None:
     week = _number(text)
     if week is None:
         return None
@@ -91,7 +113,8 @@ def _week_step(text: str | None, year: int, steps_per_day: int) -> int | None:
         monday = datetime.fromisocalendar(year, int(week), 1)
     except ValueError:
         return None
-    return math.floor((monday - _EPOCH).total_seconds() / (86400 / steps_per_day))
+    sec = float(step_seconds) if step_seconds is not None else (86400.0 / float(steps_per_day))
+    return math.floor((monday - _EPOCH).total_seconds() / sec)
 
 
 def _read_table(path: Path, table: TableSpec, spec: DatasetSpec) -> dict[int, dict[str, float]]:
@@ -122,10 +145,11 @@ def _read_table(path: Path, table: TableSpec, spec: DatasetSpec) -> dict[int, di
     def stamp(row: Mapping[str, str | None]) -> str | None:
         return next((row.get(name) for name in time_columns if row.get(name)), None)
 
-    per_day = spec.steps_per_day
+    step_seconds = parse_step_seconds(spec.step)
+    per_day = 86400.0 / step_seconds
     sub_daily = table.interval_minutes < 1440
     rows_per_day = 1440 // table.interval_minutes
-    step_minutes = 1440 // per_day
+    interval_seconds = table.interval_minutes * 60
     day_offsets: dict[str, int] = {}
     if rows and sub_daily and _date_only(stamp(rows[0])):
         # Date-only stamps on sub-daily rows: spread the rows through the day,
@@ -138,14 +162,14 @@ def _read_table(path: Path, table: TableSpec, spec: DatasetSpec) -> dict[int, di
     for row in rows:
         text = stamp(row)
         if table.time_format == "iso_week":
-            step = _week_step(text, int(table.week_year or 0), per_day)
+            step = _week_step(text, int(table.week_year or 0), per_day, step_seconds=step_seconds)
         else:
-            step = _step_of(text, per_day)
+            step = _step_of(text, per_day, step_seconds=step_seconds)
         if step is None:
             continue
         if sub_daily and _date_only(text):
             day = str(text).strip()
-            step += (day_offsets.get(day, 0) + occurrences[day]) * table.interval_minutes // step_minutes
+            step += int((day_offsets.get(day, 0) + occurrences[day]) * interval_seconds // step_seconds)
             occurrences[day] += 1
         step += table.delay_steps
         for name, column, matched in columns:

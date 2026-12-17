@@ -25,7 +25,7 @@ fixed) can push a candidate that is better on every task below the gate; the
 signed-rank test only uses the signs and the ranks of the gains' sizes. The
 interval runs between order statistics of the Walsh averages (the means of
 every pair of task gains, each gain paired with itself included): its lower
-bound lies above zero exactly when the one-sided test at (1 − level)/2
+bound lies above zero exactly when the one-sided test at ``1 - level``
 rejects, a zero gain counting against the candidate. The exact test cannot
 reject with too few tasks (all N gains positive has probability 2^-N under
 the null); there the t interval is used instead, so the gate's suite loader
@@ -34,9 +34,11 @@ and the evolution loop refuse such a configuration.
 A candidate is adopted only if all hold:
 
 1. the mean gain over the tasks exceeds ``min_delta``;
-2. the suite interval's lower bound lies above zero. The interval is
-   two-sided at ``confidence``, so this is a one-sided test at
-   (1 − confidence)/2: 2.5 % at the default 0.95;
+2. the suite interval's lower bound lies above zero. All suite tests
+   (``tasks_signed_rank``, ``tasks_t``, and ``bootstrap``) use the same
+   one-sided directional adoption tail ``1 - confidence`` (5 % at the default
+   0.95) so small suites and larger suites share identical Type-I error
+   semantics;
 3. no task regresses credibly: a task whose own interval lies below zero and
    whose loss exceeds ``task_cap`` blocks adoption. Task intervals always use
    the gates' own ``confidence``. The veto needs two replicates of each
@@ -436,15 +438,30 @@ def evaluate_probe_gate(
     )
 
 
+_DIAGNOSTIC_ERROR_COUNT_PREFIXES = ("n_viol", "n_fail", "n_err", "n_clip", "n_bad")
+
+
+def _is_empty_diagnostic_block(node: Mapping[str, Any]) -> bool:
+    """Return True when a diagnostic block reports zero evaluated samples via ``n`` or a generic ``n_*`` count."""
+
+    if "n" in node:
+        raw_n = node.get("n")
+        return isinstance(raw_n, (int, float)) and not isinstance(raw_n, bool) and raw_n <= 0
+    for key, raw_n in node.items():
+        skey = str(key)
+        if not skey.startswith("n_") or any(skey.startswith(pfx) for pfx in _DIAGNOSTIC_ERROR_COUNT_PREFIXES):
+            continue
+        if isinstance(raw_n, (int, float)) and not isinstance(raw_n, bool) and raw_n <= 0:
+            return True
+    return False
+
+
 def _collect_pre_clip_violation_rates(node: Any, rates: list[float]) -> None:
     if not isinstance(node, Mapping):
         return
-    # Skip empty check blocks (e.g. n == 0 or n_uninoculated == 0 where violation_rate is NaN/undefined).
-    for count_key in ("n", "n_uninoculated"):
-        if count_key in node:
-            raw_n = node.get(count_key)
-            if isinstance(raw_n, (int, float)) and not isinstance(raw_n, bool) and raw_n <= 0:
-                return
+    # Skip empty check blocks where sample count is zero and violation_rate is NaN/undefined.
+    if _is_empty_diagnostic_block(node):
+        return
     raw_rate = node.get("violation_rate")
     if isinstance(raw_rate, (int, float)) and not isinstance(raw_rate, bool) and math.isfinite(float(raw_rate)):
         rates.append(float(raw_rate))
@@ -626,18 +643,16 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     if not pairs:
         raise ValueError("a suite comparison needs at least one task")
     level = gates.confidence if confidence is None else confidence
-    two_sided_tail = (1.0 - level) / 2.0
-    sr_tail = 1.0 - level  # directional adoption test: one-sided signed-rank keeps exact null FPR <= 1 - level
+    # Unified one-sided directional adoption tail across signed_rank, t, and bootstrap so suites of all sizes
+    # (including small-N t/bootstrap fallbacks) share identical Type-I error semantics (FPR <= 1 - level).
+    tail = 1.0 - level
     task_tail = (1.0 - gates.confidence) / 2.0
     if len(pairs) < 3:
         basis = "bootstrap"
-        tail = two_sided_tail
-    elif gates.test == "signed_rank" and signed_rank_critical(len(pairs), sr_tail) >= 0:
+    elif gates.test == "signed_rank" and signed_rank_critical(len(pairs), tail) >= 0:
         basis = "tasks_signed_rank"
-        tail = sr_tail
     else:  # the t interval, also where the signed-rank test cannot reject with this many tasks
         basis = "tasks_t"
-        tail = two_sided_tail
     smallest = min(tail, task_tail) if basis == "bootstrap" else task_tail
     resamples = max(gates.resamples, math.ceil(MIN_TAIL_DRAWS / smallest) + 1)
     rng = np.random.default_rng(int(digest({"schema": "ecogym.suite-compare/2", "seed": seed})[:16], 16))
@@ -775,7 +790,14 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         else:
             adopted, reason = False, "below_practical_delta"
     elif interval[0] <= 0.0:
-        if (deterministic and not failed and not degraded
+        has_credible_task_gain = any(
+            math.isfinite(verdict.delta)
+            and verdict.delta > 0.0
+            and math.isfinite(verdict.interval[0])
+            and verdict.interval[0] > 0.0
+            for verdict in verdicts
+        )
+        if (deterministic and not failed and not degraded and has_credible_task_gain
                 and all(math.isfinite(verdict.delta) and verdict.delta >= -PARETO_TIE for verdict in verdicts)):
             adopted, reason = True, "pareto_improvement"
         else:

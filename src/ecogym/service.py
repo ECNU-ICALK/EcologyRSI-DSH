@@ -1054,11 +1054,12 @@ class Service:
     def task_stages(self, task_id: str) -> dict[str, Any]:
         """One task's time line: every stage's interval in days from the task's first row (no values)."""
 
+        from .data.spec import steps_per_day
         from .episodes.judge import episode_of, iso
 
         bench = self.bench(task_id)
         episode, step = episode_of(bench), bench.frame.step
-        per_day = 24 if step == "1h" else 1
+        per_day = steps_per_day(step)
         times = bench.frame.time[bench.frame.episode_rows(episode)]
         first, last = int(times[0]), int(times[-1]) + 1
         stages = []

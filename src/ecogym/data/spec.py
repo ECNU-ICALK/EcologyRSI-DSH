@@ -8,13 +8,206 @@ about forecasting; that is the task card's job.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
+
+import numpy as np
 
 from ..kernel.canonical import digest
 from ..kernel.config import ConfigError, Fields, load_toml
 
-STEPS = {"1h": 24, "1d": 1}  # step name -> steps per day
+STEPS = {"1h": 24, "1d": 1}  # step name -> steps per day (legacy compatibility map)
+
+_STEP_RE = re.compile(r"^\s*([+-]?\d+)\s*([a-zA-Z]+)\s*$")
+_STEP_UNIT_TABLE: dict[str, tuple[int, str]] = {
+    "s": (1, "s"),
+    "sec": (1, "s"),
+    "secs": (1, "s"),
+    "second": (1, "s"),
+    "seconds": (1, "s"),
+    "m": (60, "min"),
+    "min": (60, "min"),
+    "mins": (60, "min"),
+    "minute": (60, "min"),
+    "minutes": (60, "min"),
+    "h": (3600, "h"),
+    "hr": (3600, "h"),
+    "hrs": (3600, "h"),
+    "hour": (3600, "h"),
+    "hours": (3600, "h"),
+    "d": (86400, "D"),
+    "day": (86400, "D"),
+    "days": (86400, "D"),
+    "w": (7 * 86400, "W"),
+    "wk": (7 * 86400, "W"),
+    "wks": (7 * 86400, "W"),
+    "week": (7 * 86400, "W"),
+    "weeks": (7 * 86400, "W"),
+}
+
+CANONICAL_ROLES: tuple[str, ...] = (
+    "target",
+    "action",
+    "forecast",
+    "environment",
+    "state",
+    "calendar",
+    "audit",
+    "other",
+)
+
+_ROLE_TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
+_AUDIT_ROLE_TOKENS = frozenset(
+    {"audit", "strata", "stratum", "outcome", "diagnostic", "diagnostics", "meta", "metadata", "eval", "evaluation"}
+)
+_TARGET_ROLE_TOKENS = frozenset({"target", "targets", "response", "dependent"})
+_FORECAST_ROLE_TOKENS = frozenset(
+    {"forecast", "forecasts", "forecasted", "prediction", "predictions", "predicted", "outlook", "nwp"}
+)
+_ACTION_ROLE_TOKENS = frozenset(
+    {
+        "action",
+        "actions",
+        "control",
+        "controls",
+        "controller",
+        "actuator",
+        "actuators",
+        "setpoint",
+        "setpoints",
+        "intervention",
+        "interventions",
+        "treatment",
+        "treatments",
+        "command",
+        "commands",
+        "policy",
+        "decision",
+        "manipulation",
+        "manipulated",
+        "vip",
+    }
+)
+_CALENDAR_ROLE_TOKENS = frozenset(
+    {"calendar", "time", "temporal", "clock", "cyclical", "seasonal", "seasonality", "date"}
+)
+_ENVIRONMENT_ROLE_TOKENS = frozenset(
+    {
+        "environment",
+        "environmental",
+        "env",
+        "weather",
+        "forcing",
+        "forcings",
+        "driver",
+        "drivers",
+        "exogenous",
+        "external",
+        "ambient",
+        "boundary",
+        "climate",
+        "meteo",
+        "meteorological",
+        "disturbance",
+        "input",
+        "inputs",
+        "resource",
+        "resources",
+    }
+)
+_STATE_ROLE_TOKENS = frozenset(
+    {
+        "state",
+        "states",
+        "status",
+        "stock",
+        "stocks",
+        "inventory",
+        "level",
+        "levels",
+        "sensor",
+        "observation",
+        "observations",
+        "internal",
+        "endogenous",
+        "population",
+        "composition",
+        "static",
+    }
+)
+
+
+def _parse_step_parts(step: str) -> tuple[int, int, str]:
+    if not isinstance(step, str):
+        raise ValueError(f"step must be a string, got {type(step).__name__}")
+    match = _STEP_RE.match(step)
+    if match is None:
+        raise ValueError(
+            f"unsupported step {step!r}: expected positive integer and unit (e.g. '30s', '5min', '1h', '1d', '1W')"
+        )
+    count = int(match.group(1))
+    if count <= 0:
+        raise ValueError(f"step must be positive, got {step!r}")
+    entry = _STEP_UNIT_TABLE.get(match.group(2).lower())
+    if entry is None:
+        raise ValueError(f"unsupported step unit in {step!r}")
+    unit_seconds, canonical_unit = entry
+    return count, unit_seconds, canonical_unit
+
+
+def parse_step_seconds(step: str) -> int:
+    """Parse an arbitrary positive time step (e.g. ``'30s'``, ``'5min'``, ``'15m'``, ``'1h'``, ``'1W'``) to seconds."""
+
+    count, unit_seconds, _ = _parse_step_parts(step)
+    return count * unit_seconds
+
+
+def steps_per_day(step: str) -> float:
+    """Number of steps per 24-hour day for any valid time step string."""
+
+    return 86400.0 / parse_step_seconds(step)
+
+
+def step_timedelta_str(step: str) -> str:
+    """Normalize a time step to a pandas-3.x safe timedelta string (e.g. ``'1D'``, ``'1h'``, ``'15min'``, ``'1W'``)."""
+
+    count, _, canonical_unit = _parse_step_parts(step)
+    return f"{count}{canonical_unit}"
+
+
+def step_numpy_timedelta(step: str) -> np.timedelta64:
+    """Exact ``np.timedelta64`` in seconds for timestamp arithmetic."""
+
+    return np.timedelta64(parse_step_seconds(step), "s")
+
+
+def canonical_role(role: str | None) -> str:
+    """Map an arbitrary column role label to one of ``CANONICAL_ROLES`` without domain-specific vocab."""
+
+    if role is None:
+        return "other"
+    raw = str(role).strip().lower()
+    if not raw:
+        return "other"
+    tokens = frozenset(tok for tok in _ROLE_TOKEN_SPLIT.split(raw) if tok)
+    if not tokens:
+        return "other"
+    if tokens & _AUDIT_ROLE_TOKENS:
+        return "audit"
+    if tokens & _TARGET_ROLE_TOKENS:
+        return "target"
+    if tokens & _FORECAST_ROLE_TOKENS:
+        return "forecast"
+    if tokens & _ACTION_ROLE_TOKENS:
+        return "action"
+    if tokens & _CALENDAR_ROLE_TOKENS:
+        return "calendar"
+    if tokens & _ENVIRONMENT_ROLE_TOKENS:
+        return "environment"
+    if tokens & _STATE_ROLE_TOKENS:
+        return "state"
+    return "other"
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,9 +265,13 @@ class DatasetSpec:
     digest: str
     bundled_dir: Path | None = None
 
+    def __post_init__(self) -> None:
+        parse_step_seconds(self.step)
+
     @property
-    def steps_per_day(self) -> int:
-        return STEPS[self.step]
+    def steps_per_day(self) -> int | float:
+        secs = parse_step_seconds(self.step)
+        return 86400 // secs if 86400 % secs == 0 else 86400.0 / secs
 
     @property
     def vintage_columns(self) -> tuple[ColumnSpec, ...]:
@@ -154,13 +351,18 @@ def load_dataset_spec(path: str | Path) -> DatasetSpec:
         raise ConfigError(f"{fields.where}.bundled must be a relative path string")
     bundled_dir = (Path(path).resolve().parent / bundled).resolve() if bundled else None
     digest_body = {key: value for key, value in raw.items() if key != "bundled"}
+    step = fields.str("step")
+    try:
+        parse_step_seconds(step)
+    except ValueError as exc:
+        raise ConfigError(f"{fields.where}.step: {exc}") from None
     spec = DatasetSpec(
         id=fields.str("id"),
         title=fields.str("title"),
         source=fields.raw("source", ""),
         path=fields.str("path"),
         loader=fields.str("loader"),
-        step=fields.str("step", choices=tuple(STEPS)),
+        step=step,
         episodes=fields.str("episodes"),
         external_episodes=fields.strs("external_episodes", ()),
         columns=columns,
@@ -184,4 +386,17 @@ def load_dataset_spec(path: str | Path) -> DatasetSpec:
     return spec
 
 
-__all__ = ["STEPS", "ColumnSpec", "DatasetSpec", "DerivedSpec", "TableSpec", "load_dataset_spec"]
+__all__ = [
+    "CANONICAL_ROLES",
+    "STEPS",
+    "ColumnSpec",
+    "DatasetSpec",
+    "DerivedSpec",
+    "TableSpec",
+    "canonical_role",
+    "load_dataset_spec",
+    "parse_step_seconds",
+    "step_numpy_timedelta",
+    "step_timedelta_str",
+    "steps_per_day",
+]

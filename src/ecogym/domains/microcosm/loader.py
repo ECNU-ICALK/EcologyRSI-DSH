@@ -204,11 +204,16 @@ def _assemble_microcosm_frame(
     specs = {column.name: column for column in spec.columns}
 
     episodes: list[tuple[str, np.ndarray, dict[str, np.ndarray]]] = []
+    segment_ids: dict[str, np.ndarray] = {}
+    next_segment_id = 0
     for episode_name, trajectories in episode_trajectories:
         times: list[int] = []
+        seg_ids: list[int] = []
         buffers: dict[str, list[float]] = {name: [] for name in column_names}
 
         for slot_index, (env_id, community) in enumerate(trajectories):
+            well_segment_id = next_segment_id
+            next_segment_id += 1
             env_row = environments[(block, env_id)]
             vols = communities[community]
             inoculated = [sp_id for sp_id in active_species if vols[sp_id] > 0.0]
@@ -228,6 +233,7 @@ def _assemble_microcosm_frame(
 
             for day in range(1, ACTIVE_DAYS + 1):
                 times.append(BASE_DAY + slot_index * SLOT_DAYS + (day - 1))
+                seg_ids.append(well_segment_id)
                 snapshot = observations.get((env_id, community, day), {})
                 failed_capture = failed_missing and bool(inoculated) and all(
                     snapshot.get(sp_id, (0.0, 0))[1] == 0 for sp_id in inoculated
@@ -268,8 +274,9 @@ def _assemble_microcosm_frame(
 
         arrays = {name: np.asarray(values, dtype=np.float64) for name, values in buffers.items()}
         episodes.append((episode_name, np.asarray(times, dtype=np.int64), arrays))
+        segment_ids[episode_name] = np.asarray(seg_ids, dtype=np.int64)
 
-    return Frame.build(spec.id, spec.step, episodes, specs)
+    return Frame.build(spec.id, spec.step, episodes, specs, segment_ids=segment_ids)
 
 
 def load_microcosm_panel(spec: DatasetSpec, root: Path) -> Frame:

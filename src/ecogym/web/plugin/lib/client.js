@@ -3058,10 +3058,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       };
       const cBest = critOf(1);
       if (cBest < 0) return req; // compare_suite falls back to tasks_t whenever even k=1 cannot run signed_rank
-      if (n <= 8 || cBest === 0) return 1;
-      const targetC = cBest >= 2 ? 2 : 1;
+      const minCritical = Math.ceil(n / 2);
       for (let k = req; k >= 1; k -= 1) {
-        if (critOf(k) >= targetC) return k;
+        if (critOf(k) >= minCritical) return k;
       }
       return 1;
     }
@@ -5941,6 +5940,30 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       }
       return cleaned.join("、");
     }
+    function parseStepSeconds(step) {
+      const m = String(step || "").trim().match(/^(\d+)\s*([a-zA-Z]+)$/);
+      if (!m) return null;
+      const count = Number(m[1]);
+      if (!Number.isFinite(count) || count <= 0) return null;
+      const u = m[2].toLowerCase();
+      const mult =
+        (u === "s" || u === "sec" || u === "secs" || u === "second" || u === "seconds") ? 1
+        : (u === "m" || u === "min" || u === "mins" || u === "minute" || u === "minutes") ? 60
+        : (u === "h" || u === "hr" || u === "hrs" || u === "hour" || u === "hours") ? 3600
+        : (u === "d" || u === "day" || u === "days") ? 86400
+        : (u === "w" || u === "wk" || u === "wks" || u === "week" || u === "weeks") ? 604800
+        : null;
+      return mult === null ? null : count * mult;
+    }
+    function formatStepHorizonUnit(step) {
+      const secs = parseStepSeconds(step);
+      if (secs === 86400) return " 天";
+      if (secs === 3600) return "h";
+      if (secs === 60) return "min";
+      if (secs === 1) return "s";
+      if (secs === 604800) return " 周";
+      return " 步";
+    }
     function formatStepsHorizons(suite, catalog) {
       const byStep = new Map();
       for (const ref of (suite?.train || [])) {
@@ -5950,15 +5973,16 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         for (const hz of (task.horizons || [])) byStep.get(task.step).add(hz);
       }
       if (byStep.size > 0) {
-        const order = ["1h", "1d"];
         const keys = [...byStep.keys()].sort((a, b) => {
-          const ia = order.indexOf(a);
-          const ib = order.indexOf(b);
-          return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || a.localeCompare(b);
+          const sa = parseStepSeconds(a);
+          const sb = parseStepSeconds(b);
+          const ka = sa === null ? Number.POSITIVE_INFINITY : sa;
+          const kb = sb === null ? Number.POSITIVE_INFINITY : sb;
+          return (ka - kb) || a.localeCompare(b);
         });
         return keys.map((step) => {
           const hzs = [...byStep.get(step)].sort((a, b) => a - b);
-          const unit = step === "1d" ? " 天" : step === "1h" ? "h" : " 步";
+          const unit = formatStepHorizonUnit(step);
           return hzs.length ? `${step}（${hzs.join(" / ")}${unit}）` : step;
         }).join(" + ");
       }
@@ -5966,7 +5990,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const horizons = Array.isArray(suite?.horizons) ? suite.horizons : [];
       if (steps.length === 1 && horizons.length) {
         const step = steps[0];
-        const unit = step === "1d" ? " 天" : step === "1h" ? "h" : " 步";
+        const unit = formatStepHorizonUnit(step);
         return `${step}（${horizons.join(" / ")}${unit}）`;
       }
       const parts = [];

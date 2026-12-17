@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ..kernel.canonical import canonical_json
-from .spec import ColumnSpec
+from .spec import ColumnSpec, parse_step_seconds
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -33,6 +33,21 @@ class Frame:
     digest: str
     vintages: Mapping[str, np.ndarray] = field(default_factory=dict)
     vintage_specs: Mapping[str, ColumnSpec] = field(default_factory=dict)
+    segment_id: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        parse_step_seconds(self.step)
+        if self.segment_id is not None and (
+            not isinstance(self.segment_id, np.ndarray)
+            or self.segment_id.ndim != 1
+            or self.segment_id.shape != self.time.shape
+            or self.segment_id.dtype != np.int64
+        ):
+            raise ValueError(
+                "segment_id must be a 1D int64 ndarray aligned to time "
+                f"{self.time.shape}, got {type(self.segment_id).__name__} "
+                f"shape={getattr(self.segment_id, 'shape', None)} dtype={getattr(self.segment_id, 'dtype', None)}"
+            )
 
     def __len__(self) -> int:
         return int(self.time.shape[0])
@@ -47,15 +62,23 @@ class Frame:
         *,
         vintages: Mapping[str, Mapping[str, np.ndarray]] | None = None,
         vintage_specs: Mapping[str, ColumnSpec] | None = None,
+        segment_ids: Mapping[str, np.ndarray] | None = None,
     ) -> Frame:
         """Assemble episodes given as ``(name, sorted unique times, values)``.
 
         Optional ``vintages`` maps ``episode_name -> {column: 2D array (len(times), H)}``
         for horizon-indexed forecast vintages aligned to each episode's present steps.
+        Optional ``segment_ids`` maps ``episode_name -> 1D int64 array (len(times),)``
+        identifying contiguous trajectory segments on present rows (absent rows get ``-1``).
         """
 
+        parse_step_seconds(step)
         names = sorted(set().union(*(values.keys() for _, _, values in episodes))) if episodes else []
         episode_ids = tuple(name for name, _, _ in episodes)
+        if segment_ids is not None:
+            unknown_seg_eps = sorted(set(segment_ids) - set(episode_ids))
+            if unknown_seg_eps:
+                raise ValueError(f"segment_ids references unknown episodes: {unknown_seg_eps}")
         if vintages:
             unknown_eps = sorted(set(vintages) - set(episode_ids))
             if unknown_eps:
@@ -88,6 +111,7 @@ class Frame:
         times, codes, present = [], [], []
         columns: dict[str, list[np.ndarray]] = {name: [] for name in names}
         vintage_parts: dict[str, list[np.ndarray]] = {vcol: [] for vcol in vnames}
+        segment_parts: list[np.ndarray] = []
         for code, (name, episode_times, values) in enumerate(episodes):
             episode_times = np.asarray(episode_times, dtype=np.int64)
             if episode_times.size == 0 or np.any(np.diff(episode_times) <= 0):
@@ -99,6 +123,19 @@ class Frame:
             times.append(dense)
             codes.append(np.full(dense.size, code, dtype=np.int32))
             present.append(mask)
+            if segment_ids is not None:
+                sgrid = np.full(dense.size, -1, dtype=np.int64)
+                if name in segment_ids:
+                    sarr = np.asarray(segment_ids[name], dtype=np.int64)
+                    if sarr.ndim != 1 or sarr.shape[0] != episode_times.size:
+                        raise ValueError(
+                            f"segment_ids for episode {name!r} must have shape "
+                            f"({episode_times.size},), got {sarr.shape}"
+                        )
+                    sgrid[position] = sarr
+                else:
+                    sgrid[position] = 0
+                segment_parts.append(sgrid)
             for column in names:
                 grid = np.full(dense.size, np.nan)
                 if column in values:
@@ -122,6 +159,11 @@ class Frame:
         time = _readonly(np.concatenate(times) if times else np.zeros(0, np.int64))
         episode = _readonly(np.concatenate(codes) if codes else np.zeros(0, np.int32))
         present_rows = _readonly(np.concatenate(present) if present else np.zeros(0, bool))
+        frame_segment_id = (
+            _readonly(np.concatenate(segment_parts) if segment_parts else np.zeros(0, np.int64))
+            if segment_ids is not None
+            else None
+        )
         kept_specs = {name: specs[name] for name in names}
         vspec_source = vintage_specs if vintage_specs is not None else {}
         kept_vintage_specs: dict[str, ColumnSpec] = {}
@@ -152,9 +194,11 @@ class Frame:
                 kept_specs,
                 vintages=frame_vintages,
                 vintage_specs=kept_vintage_specs,
+                segment_id=frame_segment_id,
             ),
             vintages=frame_vintages,
             vintage_specs=kept_vintage_specs,
+            segment_id=frame_segment_id,
         )
 
     def episode_code(self, name: str) -> int:
@@ -176,6 +220,7 @@ class Frame:
 
         episodes = []
         ep_vintages: dict[str, dict[str, np.ndarray]] | None = {} if self.vintages else None
+        ep_segments: dict[str, np.ndarray] | None = {} if self.segment_id is not None else None
         for name in names:
             rows = self.episode_rows(name)
             keep = self.present[rows]
@@ -190,6 +235,8 @@ class Frame:
                 ep_vintages[name] = {
                     vname: arr[rows][keep] for vname, arr in self.vintages.items()
                 }
+            if ep_segments is not None and self.segment_id is not None:
+                ep_segments[name] = self.segment_id[rows][keep]
         return Frame.build(
             self.dataset_id,
             self.step,
@@ -197,6 +244,7 @@ class Frame:
             self.specs,
             vintages=ep_vintages,
             vintage_specs=self.vintage_specs if self.vintages else None,
+            segment_ids=ep_segments,
         )
 
 
@@ -240,6 +288,7 @@ def _frame_digest(
     *,
     vintages: Mapping[str, np.ndarray] | None = None,
     vintage_specs: Mapping[str, ColumnSpec] | None = None,
+    segment_id: np.ndarray | None = None,
     canonicalize: bool = True,
 ) -> str:
     sha = hashlib.sha256()
@@ -251,6 +300,8 @@ def _frame_digest(
             "episodes": list(episode_ids),
             "columns": {name: [specs[name].role, specs[name].unit] for name in sorted(columns)},
         }
+        if segment_id is not None:
+            header["has_segment_id"] = True
         sha.update(canonical_json(header).encode("utf-8"))
         sha.update(time.astype("<i8").tobytes())
         sha.update(episode.astype("<i4").tobytes())
@@ -262,6 +313,8 @@ def _frame_digest(
                 if canonicalize
                 else columns[name].astype("<f8").tobytes()
             )
+        if segment_id is not None:
+            sha.update(b"segment_id:" + segment_id.astype("<i8").tobytes())
         return sha.hexdigest()
     vspecs = vintage_specs if vintage_specs is not None else specs
     header = {
@@ -275,6 +328,8 @@ def _frame_digest(
             for name in sorted(vintages)
         },
     }
+    if segment_id is not None:
+        header["has_segment_id"] = True
     sha.update(canonical_json(header).encode("utf-8"))
     sha.update(time.astype("<i8").tobytes())
     sha.update(episode.astype("<i4").tobytes())
@@ -293,6 +348,8 @@ def _frame_digest(
             if canonicalize
             else np.ascontiguousarray(vintages[name], dtype="<f8").tobytes()
         )
+    if segment_id is not None:
+        sha.update(b"segment_id:" + segment_id.astype("<i8").tobytes())
     return sha.hexdigest()
 
 

@@ -638,17 +638,32 @@ class RelayHelpersTests(unittest.TestCase):
         self.assertTrue(chosen_gate[0]["relay_origin"]["h2h_champion"])
 
     def test_effective_relay_finalists_monotonic_and_avoids_bonferroni_cliff(self):
-        # N=8 signed_rank at 95% one-sided: relay already screened candidates, so N<=8 promotes 1 finalist (c=5)
+        # Continuous signed-rank power criterion: signed_rank_critical(N, (1 - conf) / k) >= ceil(N / 2).
+        # N=8 @ 0.95: c(1)=5 >= 4, c(2)=3 < 4 -> 1 finalist; N=8 @ 0.90: c(1..3)=[8,5,4] >= 4 -> up to 3.
         self.assertEqual(
             [effective_relay_finalists(k, tasks=8, test="signed_rank", confidence=0.95) for k in range(1, 7)],
             [1, 1, 1, 1, 1, 1],
         )
-        # N=10 signed_rank at 95% one-sided: c>=4 even at k=6 -> untouched
+        self.assertEqual(
+            [effective_relay_finalists(k, tasks=8, test="signed_rank", confidence=0.90) for k in range(1, 7)],
+            [1, 2, 3, 3, 3, 3],
+        )
+        # N=9 @ 0.95: ceil(9/2)=5; c(1)=8, c(2)=5 >= 5, c(3)=4 < 5 -> capped smoothly at 2
+        self.assertEqual(
+            [effective_relay_finalists(k, tasks=9, test="signed_rank", confidence=0.95) for k in range(1, 7)],
+            [1, 2, 2, 2, 2, 2],
+        )
+        # N=10 @ 0.95: ceil(10/2)=5; c(1..5) >= 5, c(6)=4 < 5 -> capped at 5
         self.assertEqual(
             [effective_relay_finalists(k, tasks=10, test="signed_rank", confidence=0.95) for k in range(1, 7)],
+            [1, 2, 3, 4, 5, 5],
+        )
+        # N=11 @ 0.95: ceil(11/2)=6; c(1..6) >= 6 -> untouched
+        self.assertEqual(
+            [effective_relay_finalists(k, tasks=11, test="signed_rank", confidence=0.95) for k in range(1, 7)],
             [1, 2, 3, 4, 5, 6],
         )
-        # N=7 signed_rank at 95% one-sided: N<=8 promotes 1 finalist (c=3)
+        # N=7 @ 0.95: c(1)=3 < 4 -> promotes 1 finalist
         self.assertEqual(
             [effective_relay_finalists(k, tasks=7, test="signed_rank", confidence=0.95) for k in range(1, 5)],
             [1, 1, 1, 1],

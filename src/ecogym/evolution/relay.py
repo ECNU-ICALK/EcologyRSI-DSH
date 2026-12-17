@@ -10,7 +10,6 @@ statistical power and zero selection-bias contamination at the final adoption ga
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -41,27 +40,28 @@ def effective_relay_candidates(
 
 MIN_STAGE_MINUTES = 15.0  # evolver minutes each relay stage needs at least; fewer stages run otherwise
 TAIL_TOLERANCE = 0.0005  # single-task dip below this noise floor does not incur tail penalty (matches PARETO_TIE)
-RELAY_SPLIT_MIN_DELTA = 0.002  # minimum mean_delta for a 50%-split (e.g. 2/4) relay batch to count as beating incumbent
-RELAY_SPLIT_STRONG_MEAN = 0.008  # strong mean_delta exempting mild single-task noise on 50% splits
-RELAY_SPLIT_STRONG_HL = 0.005  # strong Hodges-Lehmann median confirming broad lift on 50% splits
-RELAY_SPLIT_SOFT_ROBUST_FLOOR = -0.020  # max robust_delta dip tolerated under strong 50%-split signal
-RELAY_SPLIT_MAX_LOSS = 0.025  # max tolerable single-task dip on a 50%-split candidate
-RELAY_TAIL_CRASH_MIN_DELTA = 0.005  # minimum mean_delta when a single-task crash drives robust_delta <= 0 on >= 4 tasks
-RELAY_STEPPING_STONE_MAX_LOSS = 0.06  # max tolerable single-task dip for an intermediate-stage stepping-stone leader
-RELAY_SINGLE_ANCHOR_NEG_OFFSET_CAP = -0.025  # cap negative stage_offset from a single crashed anchor
+DEFAULT_MIN_DELTA = 0.005  # default practical suite delta (matches SuiteGates.min_delta)
+DEFAULT_TASK_CAP = 0.03  # default per-task regression cap (matches SuiteGates.task_cap)
+SPLIT_MIN_DELTA_SHARE = 0.4  # 50%-split & stepping-stone mean floor relative to practical min_delta
+SPLIT_HL_TO_LOSS_RATIO = 0.30  # dimensionless HL-lift / tail-loss floor on 50%-splits with robust_delta <= 0
+SPLIT_MAX_LOSS_CAP_MULT = 1.5  # max single-task tail loss on a 50%-split relative to task_cap
+MAJORITY_HL_TO_LOSS_RATIO = 0.25  # fallback dimensionless HL / tail-loss floor when practical min_delta == 0
+STEPPING_STONE_LOSS_CAP_MULT = 2.0  # max single-task dip for an intermediate stepping stone (x task_cap)
+RELAY_STEPPING_STONE_MAX_LOSS = STEPPING_STONE_LOSS_CAP_MULT * DEFAULT_TASK_CAP  # default 0.06
+SINGLE_ANCHOR_CRASH_MEAN_MULT = 2.0 / 3.0  # mean drop <= -(2/3) * task_cap signals a crashed single anchor
+SINGLE_ANCHOR_CRASH_MIN_MULT = 2.0  # worst-task drop <= -2 * task_cap signals a crashed single anchor
+SINGLE_ANCHOR_NEG_OFFSET_CAP_MULT = 1.0  # cap negative stage offset from a single crashed anchor at -task_cap
 SEVERE_SLOW_RUNTIME_SECONDS = 75.0  # local runtime above which a runner-up risks hidden judge timeout
-_SLOW_TASK_SEC_RE = re.compile(r"单任务最高耗时\s*([0-9]+(?:\.[0-9]+)?)s")
 _JUDGE_TIMEOUT_STATUSES = frozenset({"timeout", "fit_timeout"})
 
 
 def effective_relay_finalists(requested: int, *, tasks: int, test: str, confidence: float) -> int:
     """Power-preserving cap on relay finalists promoted into the full-suite adoption gate.
 
-    On small-N ``signed_rank`` suites (``N <= 8``, e.g. N=8 at 95% one-sided confidence where ``c=5`` at ``k=1``),
-    relay stages have already screened multiple candidates across complementary mini-batches; promoting more than
-    1 finalist into the full gate splits Bonferroni ``alpha`` in half and destroys adoption power. For ``N <= 8``
-    (whenever one-sided ``signed_rank`` is active at ``k=1``), promote 1 finalist; for ``N >= 9``, cap at the
-    largest ``k <= requested`` keeping ``c >= min(2, c_best)``.
+    Uses the continuous Wilcoxon signed-rank rank-sum power criterion: retain the largest ``k <= requested``
+    such that ``signed_rank_critical(tasks, (1 - confidence) / k) >= math.ceil(tasks / 2)`` (preserving
+    tolerance for a median-rank single-task dip without collapsing adoption power), always returning at least
+    ``1`` whenever one-sided signed-rank is reachable at ``k=1``.
     """
 
     req = max(1, int(requested))
@@ -74,11 +74,9 @@ def effective_relay_finalists(requested: int, *, tasks: int, test: str, confiden
     if c_best < 0:
         # compare_suite falls back to tasks_t whenever even k=1 cannot run signed_rank
         return req
-    if tasks <= 8 or c_best == 0:
-        return 1
-    target_c = 2 if c_best >= 2 else 1
+    min_critical = math.ceil(tasks / 2)
     for k in range(req, 0, -1):
-        if signed_rank_critical(tasks, (1.0 - conf) / k) >= target_c:
+        if signed_rank_critical(tasks, (1.0 - conf) / k) >= min_critical:
             return k
     return 1
 
@@ -311,18 +309,18 @@ def _relay_beats_incumbent(
     robust_delta: float | None,
     total_tasks: int = 0,
     min_delta: float | None = None,
+    practical_delta: float = DEFAULT_MIN_DELTA,
+    task_cap: float = DEFAULT_TASK_CAP,
 ) -> bool:
     """Whether a relay screening candidate shows credible net improvement over incumbent.
 
-    Blocks four observed failure modes from hijacking relay leadership and wasting final-gate episodes:
-    1) Sparse partial coverage (e.g. 1/4 or 2/4 paired tasks due to failed/missing episodes) claiming a win.
-    2) A single-task outlier pulling ``mean_delta > 0`` while the Hodges-Lehmann median ``hl_delta <= 0``.
-    3) Exact 50%-split noise on >= 4 tasks (e.g. 2/4 wins with ``+0.001`` mean and negative ``robust_delta``),
-       while allowing genuinely strong positive 50%-split candidates (``mean_delta >= 0.015`` and
-       ``hl_delta >= 0.010``) that suffer only a mild single-task noise dip (``robust_delta >= -0.020`` and
-       ``min_delta >= -0.06``) instead of discarding them to ``relay_no_viable_candidate``.
-    4) Sub-threshold tail-crashing candidates on >= 4 tasks (e.g. 3/4 with ``mean_delta < 0.005`` AND a single-task
-       regression deep enough to drive ``robust_delta <= 0`` — such as ``g1r1b``'s ``+0.0046`` mean / ``-0.0411`` dip).
+    Uses dimensionless Hodges-Lehmann / ``task_cap``-relative criteria to block:
+    1) Sparse partial coverage (fewer than a strict majority of stage tasks paired);
+    2) Single-task outliers pulling ``mean_delta > 0`` while ``hl_delta <= 0``;
+    3) Noisy 50%-splits or deep tail crashes where worst-task loss dominates the Hodges-Lehmann
+       median lift (``hl_delta < SPLIT_HL_TO_LOSS_RATIO * loss``) or exceeds ``SPLIT_MAX_LOSS_CAP_MULT * task_cap``;
+    4) Sub-threshold tail-crashing majority candidates (``mean_delta < practical_delta`` while
+       ``robust_delta <= 0``).
     """
 
     min_paired = _min_paired_tasks(total_tasks) if total_tasks > 0 else 1
@@ -331,28 +329,31 @@ def _relay_beats_incumbent(
     if hl_delta is not None and hl_delta <= 0.0:
         return False
     if paired >= 4:
+        eff_min = max(0.0, float(practical_delta))
+        eff_cap = max(1e-9, float(task_cap))
+        tail_tol = min(TAIL_TOLERANCE, 0.1 * eff_cap)
+        if min_delta is not None:
+            loss = max(0.0, -float(min_delta) - tail_tol)
+        elif hl_delta is not None and robust_delta is not None:
+            loss = max(0.0, float(hl_delta) - float(robust_delta))
+        else:
+            loss = 0.0
         if better <= paired / 2.0:
-            if mean_delta < RELAY_SPLIT_MIN_DELTA:
+            if mean_delta < SPLIT_MIN_DELTA_SHARE * eff_min:
                 return False
-            if robust_delta is not None and robust_delta <= 0.0:
-                moderate_split = (
-                    mean_delta >= RELAY_SPLIT_STRONG_MEAN
-                    and hl_delta is not None
-                    and hl_delta >= RELAY_SPLIT_STRONG_HL
-                    and robust_delta >= RELAY_SPLIT_SOFT_ROBUST_FLOOR
-                    and (min_delta is None or min_delta >= -RELAY_SPLIT_MAX_LOSS)
-                )
-                strong_split = (
-                    mean_delta >= 0.015
-                    and hl_delta is not None
-                    and hl_delta >= 0.010
-                    and robust_delta >= RELAY_SPLIT_SOFT_ROBUST_FLOOR
-                    and (min_delta is None or min_delta >= -0.04)
-                )
-                if not (moderate_split or strong_split):
+            if robust_delta is not None and robust_delta <= 0.0 and (
+                hl_delta is None
+                or mean_delta < eff_min
+                or loss > SPLIT_MAX_LOSS_CAP_MULT * eff_cap
+                or hl_delta < SPLIT_HL_TO_LOSS_RATIO * loss
+            ):
+                return False
+        elif robust_delta is not None and robust_delta <= 0.0:
+            if eff_min > 0.0:
+                if mean_delta < eff_min:
                     return False
-        elif mean_delta < RELAY_TAIL_CRASH_MIN_DELTA and robust_delta is not None and robust_delta <= 0.0:
-            return False
+            elif hl_delta is None or hl_delta < MAJORITY_HL_TO_LOSS_RATIO * loss:
+                return False
     return True
 
 
@@ -363,9 +364,12 @@ def rank_stage_candidates(
     *,
     incumbent_baseline: Mapping[str, float] | None = None,
     incumbent_prior_scores: Mapping[str, Sequence[float]] | None = None,
+    min_delta: float = DEFAULT_MIN_DELTA,
+    task_cap: float = DEFAULT_TASK_CAP,
 ) -> list[dict[str, Any]]:
     """Score and rank one relay stage's candidates by paired delta against the incumbent on ``tasks``."""
 
+    practical_delta = max(0.0, float(min_delta))
     task_ids = [task.id for task in tasks]
     inc_scores: dict[str, list[float]] = {}
     cand_scores: dict[tuple[str, str], list[float]] = {}
@@ -438,8 +442,8 @@ def rank_stage_candidates(
         hl_delta = _hodges_lehmann(paired_deltas)
         mean_score = sum(raw_means) / len(raw_means) if raw_means else None
         incumbent_mean = sum(inc_means) / len(inc_means) if inc_means else None
-        min_delta = min(paired_deltas) if paired_deltas else None
-        tail_loss = max(0.0, -(min_delta or 0.0) - TAIL_TOLERANCE) if min_delta is not None else 0.0
+        min_task_delta = min(paired_deltas) if paired_deltas else None
+        tail_loss = max(0.0, -(min_task_delta or 0.0) - TAIL_TOLERANCE) if min_task_delta is not None else 0.0
         robust_delta = (hl_delta - tail_loss) if hl_delta is not None else None
         win_rate = better / paired if paired else 0.0
         beats = _relay_beats_incumbent(
@@ -449,7 +453,9 @@ def rank_stage_candidates(
             hl_delta=hl_delta,
             robust_delta=robust_delta,
             total_tasks=len(task_ids),
-            min_delta=min_delta,
+            min_delta=min_task_delta,
+            practical_delta=practical_delta,
+            task_cap=task_cap,
         )
         ranked.append({
             "name": name,
@@ -466,7 +472,7 @@ def rank_stage_candidates(
             "robust_delta": round(robust_delta, 6) if robust_delta is not None else None,
             "mean_score": round(mean_score, 6) if mean_score is not None else None,
             "incumbent_mean": round(incumbent_mean, 6) if incumbent_mean is not None else None,
-            "min_delta": round(min_delta, 6) if min_delta is not None else None,
+            "min_delta": round(min_task_delta, 6) if min_task_delta is not None else None,
             "win_rate": round(win_rate, 4),
             "beats_incumbent": beats,
             "task_deltas": task_deltas,
@@ -498,12 +504,16 @@ def _finite_or_ninf(value: Any) -> float:
     return parsed if parsed is not None else -math.inf
 
 
-def _relay_stepping_stone(row: Mapping[str, Any]) -> bool:
+def _relay_stepping_stone(
+    row: Mapping[str, Any],
+    *,
+    practical_delta: float = DEFAULT_MIN_DELTA,
+    task_cap: float = DEFAULT_TASK_CAP,
+) -> bool:
     """Whether a sub-threshold Stage-1 candidate is still viable as an intermediate stepping stone to Stage 2.
 
-    Used ONLY when zero candidates strictly cleared ``beats_incumbent`` on an intermediate relay stage (e.g. a
-    working 2/4 split with positive mean >= 0.002 and positive Hodges-Lehmann median against a noisy stochastic
-    baseline). Strict ``beats_incumbent`` remains unchanged for final-gate promotion in ``select_finalists``, and
+    Used ONLY when zero candidates strictly cleared ``beats_incumbent`` on an intermediate relay stage.
+    Strict ``beats_incumbent`` remains unchanged for final-gate promotion in ``select_finalists``, and
     the carried stepping stone is cross-checked on the complementary Stage-2 batch before any final-gate cost.
     """
 
@@ -518,11 +528,13 @@ def _relay_stepping_stone(row: Mapping[str, Any]) -> bool:
     min_paired = max(2, _min_paired_tasks(total_tasks)) if total_tasks > 0 else 2
     if paired < min_paired or better < paired / 2.0:
         return False
-    if mean_d is None or mean_d < RELAY_SPLIT_MIN_DELTA:
+    min_mean = SPLIT_MIN_DELTA_SHARE * max(0.0, float(practical_delta))
+    max_loss = STEPPING_STONE_LOSS_CAP_MULT * max(1e-9, float(task_cap))
+    if mean_d is None or mean_d < min_mean:
         return False
     if hl_d is None or hl_d <= 0.0:
         return False
-    return not (min_d is not None and min_d < -RELAY_STEPPING_STONE_MAX_LOSS)
+    return not (min_d is not None and min_d < -max_loss)
 
 
 def pick_stage_elites(
@@ -536,9 +548,9 @@ def pick_stage_elites(
 
     Strictly bounded to ``<= max(1, k)`` entries and deduplicated by ``behavior`` (fallback ``digest``).
     When ``allow_stepping_stone=True`` and zero candidates strictly beat the incumbent, advances at most one
-    positive stepping stone (``mean_delta >= RELAY_SPLIT_MIN_DELTA``, ``hl_delta > 0``, ``better >= paired/2``,
-    ``min_delta >= -RELAY_STEPPING_STONE_MAX_LOSS``) so the next stage refines a working template instead of
-    restarting from a naive seed while keeping ``fallback_elites`` for any remaining beam slots.
+    positive stepping stone (positive ``hl_delta``, ``better >= paired/2``, bounded tail loss relative to
+    ``task_cap``) so the next stage refines a working template instead of restarting from a naive seed while
+    keeping ``fallback_elites`` for any remaining beam slots.
     """
 
     limit = max(1, int(k))
@@ -695,7 +707,13 @@ def _robust_norm_from_deltas(per_task: Sequence[float], norm_per_task: Sequence[
     return round(hl_norm - tail_penalty, 6)
 
 
-def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) -> list[dict[str, Any]]:
+def select_finalists(
+    stage_records: Sequence[Mapping[str, Any]],
+    *,
+    limit: int,
+    min_delta: float = DEFAULT_MIN_DELTA,
+    task_cap: float = DEFAULT_TASK_CAP,
+) -> list[dict[str, Any]]:
     """Select up to ``limit`` best distinct candidates across all completed relay stages for the final gate.
 
     When the same candidate (matched by behavior/digest, e.g. a stage-1 leader cross-checked on stage-2's
@@ -714,6 +732,9 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
 
     if limit <= 0:
         return []
+    eff_min = max(0.0, float(min_delta))
+    eff_cap = max(1e-9, float(task_cap))
+    neg_offset_cap = -SINGLE_ANCHOR_NEG_OFFSET_CAP_MULT * eff_cap
     merged: dict[str, dict[str, Any]] = {}
     final_stage = max((int(sr.get("stage") or 0) for sr in stage_records), default=0)
     final_stage_deltas: dict[str, tuple[bool, float]] = {}  # key -> (beats_incumbent, stage_signal)
@@ -850,6 +871,8 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
                 robust_delta=st_raw_robust,
                 total_tasks=stage_total_tasks.get((key, stage_num), 0),
                 min_delta=st_min,
+                practical_delta=eff_min,
+                task_cap=eff_cap,
             )
         else:
             fbs = stage_fallback_signals.get((key, stage_num))
@@ -902,20 +925,20 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
                 if chosen_shifts:
                     raw_offset = sum(item[0] for item in chosen_shifts) / len(chosen_shifts)
                     crashed_single = False
-                    if len(chosen_shifts) == 1 and raw_offset < RELAY_SINGLE_ANCHOR_NEG_OFFSET_CAP:
+                    if len(chosen_shifts) == 1 and raw_offset < neg_offset_cap:
                         _, anchor_key, later_stage = chosen_shifts[0]
                         a_paired, a_better, a_beats, a_mean, a_min = stage_outcomes.get(
                             (anchor_key, later_stage), (0, 0, False, None, None)
                         )
                         crashed_single = (not a_beats) and (
-                            (a_mean is not None and a_mean <= -0.02)
-                            or (a_min is not None and a_min <= -0.06)
+                            (a_mean is not None and a_mean <= -SINGLE_ANCHOR_CRASH_MEAN_MULT * eff_cap)
+                            or (a_min is not None and a_min <= -SINGLE_ANCHOR_CRASH_MIN_MULT * eff_cap)
                             or (a_paired > 0 and a_better < a_paired / 2.0)
                         )
                     if crashed_single:
-                        # Cap negative stage_offset propagation from a single crashed leader so one
-                        # model-specific Stage-2 collapse cannot auto-kill an untested Stage-1 3/4 winner.
-                        stage_offsets[s] = RELAY_SINGLE_ANCHOR_NEG_OFFSET_CAP
+                        # Cap negative stage_offset propagation from a single crashed leader relative to
+                        # task_cap so one model-specific collapse cannot auto-kill an untested majority winner.
+                        stage_offsets[s] = neg_offset_cap
                         stage_single_crashed_anchor[s] = True
                     else:
                         stage_offsets[s] = raw_offset
@@ -1016,6 +1039,8 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
                 robust_delta=raw_robust_merged,
                 total_tasks=expected_total,
                 min_delta=min_merged,
+                practical_delta=eff_min,
+                task_cap=eff_cap,
             )
             total_tasks = max(paired, expected_total, int(fb.get("total_tasks") or paired))
         else:
@@ -1043,7 +1068,7 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
         # Prevent unverified earlier-stage candidates with sub-threshold or negative anchor-calibrated gains
         # from outranking a Stage-2-verified carried leader that was actually cross-checked across both batches.
         verified_tier = (not unverified_earlier) or (
-            calibrated_delta is not None and float(calibrated_delta) >= RELAY_TAIL_CRASH_MIN_DELTA
+            calibrated_delta is not None and float(calibrated_delta) >= eff_min
         )
         score_key = (
             beats,
@@ -1111,19 +1136,39 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
     if limit <= 1 or len(viable) <= 1:
         return viable[:limit]
 
+    def _structured_runtime_seconds(cand: Mapping[str, Any]) -> list[float]:
+        observed: list[float] = []
+        for key in ("max_task_seconds", "slowest_seconds", "runtime_seconds", "seconds", "fit_seconds"):
+            val = cand.get(key)
+            if is_finite(val):
+                observed.append(float(val))
+        smoke = cand.get("smoke")
+        if isinstance(smoke, Mapping):
+            for key in ("max_task_seconds", "slowest_seconds", "seconds", "fit_seconds"):
+                val = smoke.get(key)
+                if is_finite(val):
+                    observed.append(float(val))
+            tasks_map = smoke.get("tasks")
+            if isinstance(tasks_map, Mapping):
+                for item in tasks_map.values():
+                    if not isinstance(item, Mapping):
+                        continue
+                    for key in ("seconds", "python_seconds", "fit_seconds"):
+                        val = item.get(key)
+                        if is_finite(val):
+                            observed.append(float(val))
+        return observed
+
     def _is_slow_runtime(cand: Mapping[str, Any]) -> bool:
         dig = str(cand.get("digest") or "")
         if dig and dig in timeout_digests:
             return True
         smoke = cand.get("smoke")
-        if isinstance(smoke, Mapping):
-            sec = smoke.get("seconds")
-            if is_finite(sec) and float(sec) >= SEVERE_SLOW_RUNTIME_SECONDS:
-                return True
-        for warn in cand.get("warnings") or ():
-            match = _SLOW_TASK_SEC_RE.search(str(warn))
-            if match and float(match.group(1)) >= SEVERE_SLOW_RUNTIME_SECONDS:
-                return True
+        if isinstance(smoke, Mapping) and str(smoke.get("status") or "") in _JUDGE_TIMEOUT_STATUSES:
+            return True
+        runtimes = _structured_runtime_seconds(cand)
+        if runtimes:
+            return max(runtimes) >= SEVERE_SLOW_RUNTIME_SECONDS
         return False
 
     def _ancestors_of(start_digest: str) -> set[str]:
@@ -1180,10 +1225,10 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             ):
                 continue
             # Once a final-stage verified winner is already chosen, tighten the gate for unverified earlier-stage
-            # runners-up: drop any with sub-threshold calibrated gain (< RELAY_TAIL_CRASH_MIN_DELTA) or whose direct
+            # runners-up: drop any with sub-threshold calibrated gain (< min_delta) or whose direct
             # descendant was tested on final_stage and failed.
             if chosen_has_final_stage_winner and unverified_earlier and ro.get("paired", 0) > 0:
-                if cal is not None and float(cal) < RELAY_TAIL_CRASH_MIN_DELTA:
+                if cal is not None and float(cal) < eff_min:
                     continue
                 if dig and dig in parents_with_failed_final_child:
                     continue
