@@ -1630,6 +1630,27 @@ def probe_failure_summary(bench: Bench, reason: str) -> dict[str, Any]:
     }
 
 
+def _is_transient_probe_summary(psum: Any) -> bool:
+    """True when a probe summary represents an execution/budget error that must not poison caches."""
+
+    if not isinstance(psum, Mapping):
+        return True
+    status = str(psum.get("probe_status") or psum.get("status") or "").strip().lower()
+    return status in ("error", "missing", "skipped_early_exit", "skipped_low_budget")
+
+
+def _cacheable_stage_reports(reports: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Deep-copy stage reports while stripping transient probe errors so later higher-budget calls retry."""
+
+    cleaned: dict[str, dict[str, Any]] = {}
+    for tid, rep in reports.items():
+        rep_copy = copy.deepcopy(dict(rep))
+        if "probes" in rep_copy and _is_transient_probe_summary(rep_copy["probes"]):
+            rep_copy.pop("probes", None)
+        cleaned[tid] = rep_copy
+    return cleaned
+
+
 def run_program_counterfactual_probes(
     bench: Bench,
     program_dir: Path,
@@ -3763,7 +3784,9 @@ class EvolverTools:
                     ref_probes = {
                         tid: reference[tid]["probes"]
                         for tid in cand_task_probes
-                        if isinstance(reference.get(tid), Mapping) and reference[tid].get("probes") is not None
+                        if isinstance(reference.get(tid), Mapping)
+                        and reference[tid].get("probes") is not None
+                        and not _is_transient_probe_summary(reference[tid].get("probes"))
                     }
                     if not ref_probes:
                         ref_probes = self._incumbent_probe_summaries()
@@ -4235,6 +4258,7 @@ class EvolverTools:
                     and result_known.get(b.task.id, {}).get("status") == "ok"
                     and (
                         "probes" not in result_known[b.task.id]
+                        or _is_transient_probe_summary(result_known[b.task.id].get("probes"))
                         or (
                             isinstance(result_known[b.task.id].get("probes"), Mapping)
                             and isinstance(result_known[b.task.id]["probes"].get("sample_size"), int)
@@ -4264,20 +4288,30 @@ class EvolverTools:
                             psum = probe_failure_summary(bench_i, "probe_sandbox_unavailable")
                         except Exception as exc:
                             psum = probe_failure_summary(bench_i, f"probe_error_{type(exc).__name__}")
-                        if isinstance(psum, Mapping) and "sample_size" not in psum:
+                        if (
+                            isinstance(psum, Mapping)
+                            and not _is_transient_probe_summary(psum)
+                            and "sample_size" not in psum
+                        ):
                             psum = {**psum, "sample_size": eff_probe_sample_size}
                         return bench_i.task.id, psum
 
+                    cacheable_known = _cacheable_stage_reports(known)
                     w_cap = self.workers if max_workers is None else max(1, min(self.workers, int(max_workers)))
                     p_workers = min(len(missing_probe_benches), w_cap)
                     with ThreadPoolExecutor(max_workers=p_workers, thread_name_prefix="template-probe") as pool:
                         for tid, psum in pool.map(_fill_probe, missing_probe_benches):
                             if psum is not None:
                                 result_known[tid] = {**result_known[tid], "probes": psum}
+                                if not _is_transient_probe_summary(psum):
+                                    cacheable_known[tid] = {**cacheable_known[tid], "probes": copy.deepcopy(psum)}
                     with self._lock:
-                        cache[cache_key] = copy.deepcopy(result_known)
+                        cache[cache_key] = copy.deepcopy(cacheable_known)
                         if self._shared_judged is not None:
-                            self._shared_judged[shared_key] = copy.deepcopy(result_known)
+                            self._shared_judged.pop(shared_key, None)
+                            while len(self._shared_judged) >= MAX_SHARED_JUDGED:
+                                self._shared_judged.pop(next(iter(self._shared_judged)), None)
+                            self._shared_judged[shared_key] = copy.deepcopy(cacheable_known)
             return result_known
         judge_extra: dict[str, Any] = (
             {"model_context": judge_model_ctx} if self._model_tools_enabled() else {}
@@ -4347,7 +4381,11 @@ class EvolverTools:
                         except Exception as exc:
                             probe_sum = probe_failure_summary(bench_i, f"probe_error_{type(exc).__name__}")
                         if probe_sum is not None:
-                            if isinstance(probe_sum, Mapping) and "sample_size" not in probe_sum:
+                            if (
+                                isinstance(probe_sum, Mapping)
+                                and not _is_transient_probe_summary(probe_sum)
+                                and "sample_size" not in probe_sum
+                            ):
                                 probe_sum = {**probe_sum, "sample_size": eff_probe_sample_size}
                             report = {**report, "probes": probe_sum}
             return report, evaluation
@@ -4364,13 +4402,14 @@ class EvolverTools:
         }
         result = {bench.task.id: report for bench, report in zip(benches, reports, strict=True)}
         if all(report["status"] == "ok" for report in reports):
+            cacheable_result = _cacheable_stage_reports(result)
             with self._lock:
-                cache[cache_key] = copy.deepcopy(result)
+                cache[cache_key] = copy.deepcopy(cacheable_result)
                 if self._shared_judged is not None:
                     self._shared_judged.pop(shared_key, None)
                     while len(self._shared_judged) >= MAX_SHARED_JUDGED:
                         self._shared_judged.pop(next(iter(self._shared_judged)), None)
-                    self._shared_judged[shared_key] = copy.deepcopy(result)
+                    self._shared_judged[shared_key] = copy.deepcopy(cacheable_result)
                 if len(evals) == len(benches):
                     evals_store.pop(shared_key, None)
                     while len(evals_store) >= MAX_SHARED_EVALS:
@@ -4522,6 +4561,7 @@ class EvolverTools:
             needed_benches = [
                 b for b in probe_benches
                 if b.task.id not in cache_map
+                or _is_transient_probe_summary(cache_map[b.task.id])
                 or (
                     isinstance(cache_map[b.task.id].get("sample_size"), int)
                     and int(cache_map[b.task.id]["sample_size"]) < eff_sample_size
@@ -4538,11 +4578,19 @@ class EvolverTools:
                 )
                 for tid, rep in reports.items():
                     if isinstance(rep, Mapping) and isinstance(rep.get("probes"), Mapping):
-                        cache_map[tid] = dict(rep["probes"])
+                        psum = dict(rep["probes"])
+                        if not _is_transient_probe_summary(psum):
+                            cache_map[tid] = psum
+                        elif tid in cache_map and _is_transient_probe_summary(cache_map[tid]):
+                            cache_map.pop(tid, None)
                 self._incumbent_probes = cache_map
             if benches is None:
-                return dict(cache_map)
-            return {b.task.id: cache_map[b.task.id] for b in probe_benches if b.task.id in cache_map}
+                return {tid: val for tid, val in cache_map.items() if not _is_transient_probe_summary(val)}
+            return {
+                b.task.id: cache_map[b.task.id]
+                for b in probe_benches
+                if b.task.id in cache_map and not _is_transient_probe_summary(cache_map[b.task.id])
+            }
 
     def _archive_smoke(self, label: str) -> dict[str, dict[str, Any]]:
         """Local check reports for an archived harness's template (judged lazily once per label)."""
@@ -4923,7 +4971,9 @@ class EvolverTools:
             ref_probes_screen = {
                 tid: rep["probes"]
                 for tid, rep in reference.items()
-                if isinstance(rep, Mapping) and rep.get("probes") is not None
+                if isinstance(rep, Mapping)
+                and rep.get("probes") is not None
+                and not _is_transient_probe_summary(rep.get("probes"))
             }
             if not ref_probes_screen:
                 probe_left = self._current_deadline() - clock.now()
@@ -4942,6 +4992,7 @@ class EvolverTools:
                         b.task.id: self._incumbent_probes[b.task.id]
                         for b in active_benches
                         if b.task.id in self._incumbent_probes
+                        and not _is_transient_probe_summary(self._incumbent_probes[b.task.id])
                     }
             ov_inc, ov_floor = self._naive_incumbent_probe_floor(reference, ref_probes_screen)
             for item in results:

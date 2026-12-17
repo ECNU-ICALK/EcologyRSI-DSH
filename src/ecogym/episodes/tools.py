@@ -109,6 +109,7 @@ LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS = 15.0
 WALK_FORWARD_PROBE_DROP_CAP = 0.15
 WALK_FORWARD_PROBE_WARN_DROP = 0.05
 _PROBE_SIGN_EPS = 1e-9
+_TRANSIENT_LOCAL_PROBE_STATUSES = ("skipped_low_budget", "error")
 
 
 def _observed_sign_from_probe(entry: Mapping[str, Any]) -> int | None:
@@ -508,7 +509,7 @@ def _effective_window_loss_cap(windows: Sequence[Mapping[str, Any]]) -> float:
 def _probe_pass_rate(summary: Mapping[str, Any] | None) -> float | None:
     if not isinstance(summary, Mapping):
         return None
-    if summary.get("status") in ("skipped_low_budget", "skipped_inactive"):
+    if summary.get("status") in ("skipped_low_budget", "skipped_inactive", "error"):
         return None
     evaluated = summary.get("evaluated")
     if isinstance(evaluated, int) and evaluated <= 0:
@@ -534,6 +535,11 @@ def apply_probe_non_regression_guard(
     cand_status = (
         str(candidate_probes.get("status") or "").strip().lower()
         if isinstance(candidate_probes, Mapping)
+        else ""
+    )
+    start_status = (
+        str(start_probes.get("status") or "").strip().lower()
+        if isinstance(start_probes, Mapping)
         else ""
     )
     recovering_start = selection.get("reason") in ("no_start", "recover_invalid_start")
@@ -577,6 +583,42 @@ def apply_probe_non_regression_guard(
         warn = (
             f"剩余预算不足未能完成本地反事实探针校验{start_desc}；"
             "为防止未校验探针的代码覆盖起始模板，require_probes 门控已拦截本次替换。"
+        )
+        return updated, warn
+    if (
+        start_pr is None
+        and cand_pr is not None
+        and require_probes
+        and selection.get("passed")
+        and not recovering_start
+        and start_status in _TRANSIENT_LOCAL_PROBE_STATUSES
+        and (1.0 - cand_pr) > float(drop_cap) + SCORE_TOLERANCE
+    ):
+        if start_status == "error":
+            err_msg = str((start_probes or {}).get("error") or "start_probe_error")[:160]
+            updated = {
+                **selection,
+                "passed": False,
+                "reason": "probe_eval_error",
+                "probe_status": "start_error",
+                "probe_error": err_msg,
+                "probe_pass_rate": round(cand_pr, 4),
+            }
+            warn = (
+                f"起始模板本地反事实探针执行失败（{err_msg}），且候选探针通过率 {cand_pr:.1%} "
+                f"无法排除超过 {drop_cap:.0%} 的退步；require_probes 门控已按 fail-closed 拦截本次替换。"
+            )
+            return updated, warn
+        updated = {
+            **selection,
+            "passed": False,
+            "reason": "probe_unverified_low_budget",
+            "probe_status": "start_skipped_low_budget",
+            "probe_pass_rate": round(cand_pr, 4),
+        }
+        warn = (
+            f"剩余预算不足未能完成起始模板本地反事实探针基线校验，且候选探针通过率 {cand_pr:.1%} "
+            f"无法排除超过 {drop_cap:.0%} 的退步；require_probes 门控已按 fail-closed 拦截本次替换。"
         )
         return updated, warn
     if cand_pr is None or start_pr is None or start_pr <= 0.0:
@@ -2760,7 +2802,10 @@ class EpisodeTools:
         if (self._reuse_local and start and start.get("healthy")
                 and "digest" in start and "report" in start and "evaluation" in start):
             self._local_cache[(start["digest"], LOCAL_STAGE)] = (start["report"], start["evaluation"])
-            if isinstance(start.get("probes"), Mapping):
+            if (
+                isinstance(start.get("probes"), Mapping)
+                and start["probes"].get("status") not in _TRANSIENT_LOCAL_PROBE_STATUSES
+            ):
                 self._local_probe_cache[str(start["digest"])] = copy.deepcopy(dict(start["probes"]))
         self.submissions: list[dict[str, Any]] = []
         self.evaluations = 0
@@ -2967,14 +3012,18 @@ class EpisodeTools:
     ) -> dict[str, Any] | None:
         if not self.start or not self.start.get("healthy"):
             return None
-        if isinstance(self.start.get("probes"), Mapping):
-            return copy.deepcopy(dict(self.start["probes"]))
+        existing_start = self.start.get("probes")
+        if (
+            isinstance(existing_start, Mapping)
+            and existing_start.get("status") not in _TRANSIENT_LOCAL_PROBE_STATUSES
+        ):
+            return copy.deepcopy(dict(existing_start))
         start_dig = str(self.start.get("digest") or "")
         if not start_dig:
             return None
         with self._lock:
             cached = self._local_probe_cache.get(start_dig)
-        if cached is not None:
+        if cached is not None and cached.get("status") not in _TRANSIENT_LOCAL_PROBE_STATUSES:
             return copy.deepcopy(cached)
         start_prog = self.start.get("program")
         if not start_prog:
@@ -2989,7 +3038,7 @@ class EpisodeTools:
             self.start.get("local") or {"status": "ok"},
             **extra_kw,
         )
-        if res is not None and res.get("status") not in ("skipped_low_budget", "skipped_inactive"):
+        if res is not None and res.get("status") not in ("skipped_low_budget", "skipped_inactive", "error"):
             with self._lock:
                 self._local_probe_cache[start_dig] = copy.deepcopy(res)
                 self.start["probes"] = copy.deepcopy(res)
@@ -3017,7 +3066,11 @@ class EpisodeTools:
             start_probes = self._start_local_probes(
                 cancel=cancel, check_open=check_open, ignore_deadline=ignore_deadline
             )
-        elif self.start is not None and isinstance(self.start.get("probes"), Mapping):
+        elif (
+            self.start is not None
+            and isinstance(self.start.get("probes"), Mapping)
+            and self.start["probes"].get("status") not in _TRANSIENT_LOCAL_PROBE_STATUSES
+        ):
             start_probes = copy.deepcopy(dict(self.start["probes"]))
         else:
             start_probes = None
@@ -3042,22 +3095,9 @@ class EpisodeTools:
             return None
         with self._lock:
             cached = self._local_probe_cache.get(digest)
-        if cached is not None:
+        if cached is not None and cached.get("status") not in _TRANSIENT_LOCAL_PROBE_STATUSES:
             return copy.deepcopy(cached)
         left = self._current_deadline() - clock.now()
-        if not ignore_deadline and left < LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS:
-            return {
-                "passed": None,
-                "failed": None,
-                "skipped": None,
-                "evaluated": 0,
-                "total": len(self.bench.task.probes),
-                "pass_rate": None,
-                "all_passed": None,
-                "status": "skipped_low_budget",
-                "sample_size": LOCAL_PROBE_SAMPLE_SIZE,
-                "failed_probes": [],
-            }
         raw_obs_fit = summary.get("fit_seconds")
         obs_fit = (
             float(raw_obs_fit)
@@ -3078,10 +3118,33 @@ class EpisodeTools:
         cap_s = desired_total if ignore_deadline else min(desired_total, max(10.0, left - 5.0))
         fit_cap = min(desired_fit, max(5.0, cap_s - 10.0 if cap_s > 20.0 else cap_s * 0.5))
         forecast_cap = max(5.0, min(LOCAL_PROBE_MAX_SECONDS * 0.5, cap_s * 0.5))
+        eff_fit_cap = min(self.limits.fit_seconds, fit_cap)
+        unclamped_fit = min(self.limits.fit_seconds, desired_fit)
+        min_fit_needed = min(unclamped_fit, obs_fit * 1.1 + 2.0) if obs_fit > 0.0 else 0.0
+        if not ignore_deadline and (
+            left < LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS
+            or (
+                obs_fit > 0.0
+                and fit_cap + SCORE_TOLERANCE < desired_fit
+                and eff_fit_cap + SCORE_TOLERANCE < min_fit_needed
+            )
+        ):
+            return {
+                "passed": None,
+                "failed": None,
+                "skipped": None,
+                "evaluated": 0,
+                "total": len(self.bench.task.probes),
+                "pass_rate": None,
+                "all_passed": None,
+                "status": "skipped_low_budget",
+                "sample_size": LOCAL_PROBE_SAMPLE_SIZE,
+                "failed_probes": [],
+            }
         probe_limits = replace(
             self.limits,
             total_seconds=min(self.limits.total_seconds, cap_s),
-            fit_seconds=min(self.limits.fit_seconds, fit_cap),
+            fit_seconds=eff_fit_cap,
             forecast_seconds=min(self.limits.forecast_seconds, forecast_cap),
         )
         eff_cancel = self.closing if (cancel is None and check_open) else cancel
@@ -3091,7 +3154,7 @@ class EpisodeTools:
                     self._open()
                 with self._lock:
                     cached = self._local_probe_cache.get(digest)
-                if cached is not None:
+                if cached is not None and cached.get("status") not in _TRANSIENT_LOCAL_PROBE_STATUSES:
                     return copy.deepcopy(cached)
                 probe_res = run_local_counterfactual_probes(
                     self.bench,
@@ -3119,7 +3182,7 @@ class EpisodeTools:
                 "sample_size": LOCAL_PROBE_SAMPLE_SIZE,
                 "failed_probes": [],
             }
-        if probe_res is not None:
+        if probe_res is not None and probe_res.get("status") not in _TRANSIENT_LOCAL_PROBE_STATUSES:
             with self._lock:
                 self._local_probe_cache[digest] = copy.deepcopy(probe_res)
         return probe_res

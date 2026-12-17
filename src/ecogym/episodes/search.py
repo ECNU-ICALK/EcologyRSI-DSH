@@ -77,7 +77,42 @@ _MODEL_HUB_GENERIC_TOKENS = frozenset(
         "comparison", "survey", "review", "code", "implementation", "framework", "sdk", "onnx",
     }
 )
-_HF_REPO_RE = re.compile(r"\b([A-Za-z0-9][A-Za-z0-9_.-]{1,60}/[A-Za-z0-9][A-Za-z0-9_.-]{1,80})\b")
+_HF_REPO_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:-])([A-Za-z][A-Za-z0-9_-]{1,59}/[A-Za-z0-9][A-Za-z0-9_.-]{1,80})(?![A-Za-z0-9_./-])"
+)
+_HF_EXPLICIT_REPO_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:-])(?:hf_repo_id|hf_repo|huggingface_repo|repo_id|hf)\s*[:=]\s*[\"'`]?"
+    r"([A-Za-z][A-Za-z0-9_-]{1,59}/[A-Za-z0-9][A-Za-z0-9_.-]{1,80})"
+    r"(?![A-Za-z0-9_./-])",
+    re.IGNORECASE,
+)
+_URL_OR_HOST_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_@.-])(?:https?://)?(?:www\.)?"
+    r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+)"
+    r"(/[^\s\"'<>()\[\]{}]*)?",
+    re.IGNORECASE,
+)
+_HF_HOSTS = frozenset({"huggingface.co", "hf.co"})
+_CODE_HOSTS = frozenset({"github.com", "gitlab.com", "bitbucket.org"})
+_PYPI_HOSTS = frozenset({"pypi.org"})
+_NON_MODEL_TLDS = frozenset(
+    {
+        "com", "org", "net", "io", "ai", "co", "edu", "gov", "dev", "app",
+        "uk", "de", "cn", "fr", "jp", "ch", "ca", "au", "nl", "se", "eu", "info", "me", "tv",
+    }
+)
+_HF_NON_REPO_PREFIXES = frozenset(
+    {
+        "datasets", "spaces", "docs", "blog", "papers", "models", "organizations",
+        "pricing", "join", "login", "settings", "tasks", "api", "collections", "posts",
+    }
+)
+_CODE_HOST_NON_REPO_PREFIXES = frozenset(
+    {
+        "topics", "search", "explore", "marketplace", "sponsors", "features", "pricing",
+        "orgs", "users", "settings", "login", "signup", "about", "blog", "issues", "pulls",
+    }
+)
 _HF_INTENT_RE = re.compile(
     r"\b(?:huggingface|hf|pretrained|pre-trained|foundation|checkpoint|checkpoints|weights|"
     r"zero[- ]?shot|onnx|pytorch|transformers|model\s+hub|open[- ]?source|tsfm|pypi|package|packages)\b",
@@ -111,7 +146,7 @@ _PYPI_WRAPPER_TOKENS = frozenset(
         "pypi", "pip", "python", "package", "packages", "library", "libraries", "install",
         "framework", "sdk", "wheel", "github", "repo", "repository", "huggingface", "hugging",
         "face", "open", "source", "opensource", "code", "implementation", "onnx", "pytorch",
-        "time",
+        "time", "http", "https", "www", "com", "org",
     }
 )
 _PYPI_ML_QUERY_RE = re.compile(
@@ -648,28 +683,160 @@ def _infer_hf_pipeline_tag(query: str) -> str:
     return ""
 
 
+def _is_plausible_bare_repo_pair(owner: str, repo: str) -> bool:
+    """Reject slash-separated prose/acronyms (e.g. ``state-space/ODE``) as bare repo IDs."""
+
+    o_low = owner.lower()
+    r_low = repo.lower()
+    if (
+        not owner
+        or not repo
+        or owner.isdigit()
+        or repo.isdigit()
+        or o_low in _STOPWORDS
+        or r_low in _STOPWORDS
+        or o_low in _MODEL_HUB_GENERIC_TOKENS
+        or r_low in _MODEL_HUB_GENERIC_TOKENS
+    ):
+        return False
+    return not (repo.isupper() and len(repo) <= 4)
+
+
+def _extract_query_refs(query: str) -> dict[str, Any]:
+    """Extract URL-grounded HF/code/PyPI references and return a URL-stripped residual query."""
+
+    hf_repos: list[str] = []
+    code_repos: list[tuple[str, str]] = []
+    pypi_pkgs: list[str] = []
+    seen_hf: set[str] = set()
+    seen_code: set[tuple[str, str]] = set()
+    seen_pypi: set[str] = set()
+    remove_spans: list[tuple[int, int]] = []
+
+    for match in _URL_OR_HOST_PATH_RE.finditer(query):
+        full = match.group(0)
+        host = match.group(1).lower()
+        if host.startswith("www."):
+            host = host[4:]
+        raw_path = match.group(2) or ""
+        has_scheme = full.lower().startswith(("http://", "https://"))
+        tld = host.rsplit(".", 1)[-1]
+        is_url = has_scheme or (bool(raw_path) and tld in _NON_MODEL_TLDS and any(ch.isalpha() for ch in host))
+        if not is_url:
+            continue
+        remove_spans.append(match.span())
+        path_only = raw_path.split("?", 1)[0].split("#", 1)[0].rstrip(".,;:)']\"")
+        segments = [seg for seg in path_only.split("/") if seg]
+        if host in _HF_HOSTS and len(segments) >= 2:
+            owner, repo = segments[0], segments[1]
+            candidate = f"{owner}/{repo}"
+            if (
+                owner.lower() not in _HF_NON_REPO_PREFIXES
+                and _HF_REPO_RE.fullmatch(candidate)
+                and candidate.lower() not in seen_hf
+            ):
+                seen_hf.add(candidate.lower())
+                hf_repos.append(candidate)
+        elif host in _CODE_HOSTS and len(segments) >= 2:
+            owner = segments[0]
+            repo = segments[1].removesuffix(".git").strip("._-")
+            key = (owner.lower(), repo.lower())
+            if (
+                owner.lower() not in _CODE_HOST_NON_REPO_PREFIXES
+                and len(repo) >= 2
+                and key not in seen_code
+            ):
+                seen_code.add(key)
+                code_repos.append((owner, repo))
+        elif host in _PYPI_HOSTS and len(segments) >= 2 and segments[0].lower() in ("project", "pypi"):
+            pkg = segments[1].strip("._-")
+            if len(pkg) >= 2 and pkg.lower() not in seen_pypi:
+                seen_pypi.add(pkg.lower())
+                pypi_pkgs.append(pkg)
+
+    chars = list(query)
+    for start, end in remove_spans:
+        for idx in range(start, end):
+            chars[idx] = " "
+    without_urls = "".join(chars)
+
+    explicit_spans: list[tuple[int, int]] = []
+    for match in _HF_EXPLICIT_REPO_RE.finditer(without_urls):
+        candidate = match.group(1)
+        if candidate.lower() not in seen_hf:
+            seen_hf.add(candidate.lower())
+            hf_repos.append(candidate)
+        explicit_spans.append(match.span())
+
+    if explicit_spans:
+        chars2 = list(without_urls)
+        for start, end in explicit_spans:
+            for idx in range(start, end):
+                chars2[idx] = " "
+        without_urls = "".join(chars2)
+
+    clean_query = _WS_RE.sub(" ", without_urls).strip()
+    return {
+        "hf_repos": hf_repos,
+        "code_repos": code_repos,
+        "pypi_pkgs": pypi_pkgs,
+        "clean_query": clean_query,
+    }
+
+
+def _extract_bare_hf_repo(clean_query: str) -> str | None:
+    """Extract a plausible bare ``owner/repo`` token from an already intent-gated query."""
+
+    for match in _HF_REPO_RE.finditer(clean_query):
+        cand = match.group(1)
+        owner, repo = cand.split("/", 1)
+        if _is_plausible_bare_repo_pair(owner, repo):
+            return cand
+    return None
+
+
 def _search_huggingface(query: str, *, timeout: float, proxy: str | None = None) -> list[SearchResult]:
     """Query HuggingFace Hub's public zero-key models API for exact ``owner/repo`` IDs & metadata."""
 
-    repo_match = _HF_REPO_RE.search(query)
-    if not (repo_match or _HF_INTENT_RE.search(query)):
+    refs = _extract_query_refs(query)
+    explicit_hf_repos: list[str] = refs["hf_repos"]
+    code_repos: list[tuple[str, str]] = refs["code_repos"]
+    clean_query: str = refs["clean_query"]
+    has_hf_intent = bool(_HF_INTENT_RE.search(clean_query))
+    if not (explicit_hf_repos or has_hf_intent):
         return []
+
+    bare_repo = _extract_bare_hf_repo(clean_query) if (has_hf_intent and not explicit_hf_repos) else None
+    exact_repo = explicit_hf_repos[0] if explicit_hf_repos else bare_repo
+    exact_repo_low = exact_repo.lower() if exact_repo else ""
 
     headers: dict[str, str] = {"Accept": "application/json"}
     hf_tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
     if hf_tok:
         headers["Authorization"] = f"Bearer {hf_tok}"
 
-    inferred_tag = _infer_hf_pipeline_tag(query)
+    inferred_tag = _infer_hf_pipeline_tag(clean_query)
     attempts: list[tuple[str, str]] = []
-    if repo_match:
-        attempts.append((repo_match.group(1), ""))
-    raw_words = [w for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,40}", query) if not w.isdigit()]
-    specific = [
-        w
-        for w in raw_words
-        if len(w) >= 3 and w.lower() not in _STOPWORDS and w.lower() not in _MODEL_HUB_GENERIC_TOKENS
-    ]
+    if exact_repo:
+        attempts.append((exact_repo, ""))
+    raw_words = [w for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,40}", clean_query) if not w.isdigit()]
+    specific: list[str] = []
+    seen_spec: set[str] = set()
+    for _owner, repo_name in code_repos:
+        low = repo_name.lower()
+        if (
+            len(repo_name) >= 3
+            and low not in seen_spec
+            and low not in _STOPWORDS
+            and low not in _MODEL_HUB_GENERIC_TOKENS
+        ):
+            seen_spec.add(low)
+            specific.append(repo_name)
+    for w in raw_words:
+        low = w.lower()
+        if len(w) >= 3 and low not in seen_spec and low not in _STOPWORDS and low not in _MODEL_HUB_GENERIC_TOKENS:
+            seen_spec.add(low)
+            specific.append(w)
     if specific:
         pair_q = " ".join(specific[:2])
         if (pair_q, inferred_tag) not in attempts:
@@ -678,10 +845,14 @@ def _search_huggingface(query: str, *, timeout: float, proxy: str | None = None)
             attempts.append((specific[0], inferred_tag))
         elif inferred_tag and (specific[0], "") not in attempts:
             attempts.append((specific[0], ""))
+    elif explicit_hf_repos:
+        repo_part = explicit_hf_repos[0].split("/", 1)[1]
+        if repo_part and (repo_part, inferred_tag) not in attempts:
+            attempts.append((repo_part, inferred_tag))
     elif inferred_tag:
         attempts.append(("", inferred_tag))
     else:
-        fallback_q = _short_keywords(query, max_words=3)
+        fallback_q = _short_keywords(clean_query, max_words=3)
         if fallback_q and (fallback_q, "") not in attempts:
             attempts.append((fallback_q, ""))
 
@@ -699,7 +870,7 @@ def _search_huggingface(query: str, *, timeout: float, proxy: str | None = None)
             dl = item.get("downloads")
             lk = item.get("likes")
             has_signal = (isinstance(dl, int) and dl > 0) or (isinstance(lk, int) and lk > 0)
-            if not repo_match and not has_signal:
+            if not has_signal and (not exact_repo_low or model_id.lower() != exact_repo_low):
                 continue
             kept.append(item)
         return kept
@@ -808,8 +979,11 @@ def _pypi_metadata_relevant(info: Mapping[str, Any], pkg: str, query: str) -> bo
 def _search_pypi(query: str, *, timeout: float, proxy: str | None = None) -> list[SearchResult]:
     """Resolve exact PyPI package metadata for candidate package tokens in software/model queries."""
 
-    explicit_matches = [m.group(1).strip("._-") for m in _PYPI_EXPLICIT_PKG_RE.finditer(query)]
-    if not (explicit_matches or _PYPI_INTENT_RE.search(query)):
+    refs = _extract_query_refs(query)
+    clean_query: str = refs["clean_query"]
+    explicit_matches = [m.group(1).strip("._-") for m in _PYPI_EXPLICIT_PKG_RE.finditer(clean_query)]
+    explicit_matches.extend(refs["pypi_pkgs"])
+    if not (explicit_matches or refs["code_repos"] or refs["hf_repos"] or _PYPI_INTENT_RE.search(clean_query)):
         return []
     candidates: list[str] = []
     seen_low: set[str] = set()
@@ -820,8 +994,18 @@ def _search_pypi(query: str, *, timeout: float, proxy: str | None = None) -> lis
             seen_low.add(low)
             explicit_low.add(low)
             candidates.append(pkg_exp)
-    for match in _HF_REPO_RE.finditer(query):
-        repo_part = match.group(1).split("/", 1)[1].strip("._-")
+    for _owner, repo_part in refs["code_repos"]:
+        low = repo_part.lower()
+        if (
+            len(repo_part) >= 2
+            and low not in seen_low
+            and low not in _STOPWORDS
+            and low not in _MODEL_HUB_GENERIC_TOKENS
+        ):
+            seen_low.add(low)
+            candidates.append(repo_part)
+    for hf_repo in refs["hf_repos"]:
+        repo_part = hf_repo.split("/", 1)[1].strip("._-")
         low = repo_part.lower()
         if (
             len(repo_part) >= 3
@@ -831,7 +1015,18 @@ def _search_pypi(query: str, *, timeout: float, proxy: str | None = None) -> lis
         ):
             seen_low.add(low)
             candidates.append(repo_part)
-    for match in _PYPI_TOKEN_RE.finditer(query):
+    for match in _HF_REPO_RE.finditer(clean_query):
+        owner_part, raw_repo = match.group(1).split("/", 1)
+        repo_part = raw_repo.strip("._-")
+        low = repo_part.lower()
+        if (
+            len(repo_part) >= 3
+            and _is_plausible_bare_repo_pair(owner_part, repo_part)
+            and low not in seen_low
+        ):
+            seen_low.add(low)
+            candidates.append(repo_part)
+    for match in _PYPI_TOKEN_RE.finditer(clean_query):
         tok = match.group(1).strip("._-")
         low = tok.lower()
         if (
@@ -872,7 +1067,7 @@ def _search_pypi(query: str, *, timeout: float, proxy: str | None = None) -> lis
         version = _clean_text(info.get("version"), limit=40)
         if not name:
             continue
-        if pkg.lower() not in explicit_low and not _pypi_metadata_relevant(info, pkg, query):
+        if pkg.lower() not in explicit_low and not _pypi_metadata_relevant(info, pkg, clean_query):
             continue
         summary = _clean_text(info.get("summary"), limit=260)
         lic = _clean_text(info.get("license") or info.get("license_expression"), limit=40)
