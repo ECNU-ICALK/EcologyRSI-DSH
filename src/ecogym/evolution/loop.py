@@ -192,6 +192,7 @@ from .relay import (
     effective_relay_candidates,
     effective_relay_finalists,
     effective_relay_stages,
+    effective_stage_minutes,
     pick_stage_elites,
     pick_stage_leader,
     rank_stage_candidates,
@@ -2402,6 +2403,15 @@ class Evolution:
                 **({"reused_incumbent": reused_incumbent} if reused_incumbent else {}),
                 **({"relay_screened_positive": True} if relay_screened_positive else {}),
             )
+        shared_probe_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        if any(usable(entry) for entry in entries):
+            shared_probe_cache = self._prefetch_round_v2_metadata(
+                run_id,
+                generation,
+                [] if generation == 0 else candidates,
+                entries,
+                incumbent_harness=incumbent,
+            )
         self._log(run_id, "episodes_finished", {
             "generation": generation, "episodes": entries,
             **({"fast_track": True} if fast_tracked else {}),
@@ -2436,9 +2446,6 @@ class Evolution:
         confidence = adjusted_confidence(self.suite.gates.confidence, len(candidates))
         required_replicates = 1 if fast_tracked else self.config.repeats
         max_under_replicated = max(1, len(self.tasks) // 4) if required_replicates >= 2 else 0
-        shared_probe_cache = self._prefetch_round_v2_metadata(
-            run_id, generation, candidates, entries, incumbent_harness=incumbent
-        )
         passing = []
         compared_records: list[dict[str, Any]] = []
         for candidate in candidates:
@@ -4551,7 +4558,7 @@ class Evolution:
         stage_cands = effective_relay_candidates(
             config.candidates, config.relay_candidates, beam_width=config.beam_width
         )
-        stage_minutes = round(config.evolver_minutes / total_stages, 1)  # at least relay.MIN_STAGE_MINUTES
+        front_load_s1 = bool(total_stages >= 2 and (config.method_research != "internal" or generation == 1))
         stage_tokens = max(1, config.evolver_tokens // max(1, total_stages))
         task_by_id = {task.id: task for task in self.tasks}
         baseline = self._incumbent_baseline(
@@ -4606,6 +4613,9 @@ class Evolution:
                 stage_found = [{**cand, "harness": resolve(cand["digest"])} for cand in saved.get("candidates") or ()
                                if cand.get("digest")]
             else:
+                stage_minutes = effective_stage_minutes(
+                    config.evolver_minutes, total_stages, stage, front_load=front_load_s1
+                )
                 stage_plan_id, stage_tasks, stage_found = self._plan_relay_stage(
                     run_id, generation, stage, total_stages, incumbent, starting, starting_label,
                     state, snapshot, measurement, completed_stages, extra_archived, stage_seen,
@@ -5186,6 +5196,12 @@ class Evolution:
                     and result.get("exit_code") not in (0, None)
                     and no_local_evals
                 )
+                degenerate_tool_loop = (
+                    bool(result.get("tool_loop_aborted"))
+                    and no_local_evals
+                    and no_submissions
+                    and no_ratchet
+                )
                 degenerate_zero = (
                     (
                         bool(result.get("tool_loop_aborted"))
@@ -5196,7 +5212,7 @@ class Evolution:
                     and no_ratchet
                     and score_nonpositive
                 )
-                if degenerate_zero and degenerate_reruns < 1 and self.config.retries > 0:
+                if (degenerate_zero or degenerate_tool_loop) and degenerate_reruns < 1 and self.config.retries > 0:
                     degenerate_reruns += 1
                     entry["degenerate_reruns"] = degenerate_reruns
                     cur_effort = active_effort or str(

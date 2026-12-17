@@ -97,6 +97,7 @@ PROMPT = ("请先阅读当前目录下的 TASK.md、AGENTS.md 和 data/profile.m
 PREDICTIONS = "scored.npz"
 CONTINUE_SHARE = 0.25  # an agent that ends with more than this share of its time left gets a follow-up session
 CONTINUE_MIN_SECONDS_WITH_SUB = 240.0  # avoid launching a rushed continuation (<4 min) once a passing sub is locked
+CONTINUE_PROVIDER_STALL_SHARE = 0.25  # stop follow-ups once a passing sub is locked and provider is stalling/failing
 MAX_CONTINUATIONS = 3
 DIMINISHING_RETURN_GAIN = 0.005  # stop follow-ups early once recent unique evals gain < 0.005
 STRONG_START_EARLY_EXIT_SCORE = 0.15  # strong starting template threshold for post-submission early exit
@@ -270,7 +271,8 @@ def _provider_starved(session: Session, tools: EpisodeTools, budget: float) -> s
 
 
 def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
-               deadline_fn: Callable[[], float | None] | None = None):
+               deadline_fn: Callable[[], float | None] | None = None,
+               provider_stalled_fn: Callable[[], bool] | None = None):
     """Prompts for follow-up sessions: agents tend to stop early, so the rest of the time would go unused.
 
     A follow-up is a fresh DSH session in the same workspace: it sees the files, the submissions (task_info)
@@ -292,6 +294,8 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
         best = tools.best_local()
         final_sub = tools.final()
         if final_sub is not None and left < CONTINUE_MIN_SECONDS_WITH_SUB:
+            return None
+        if final_sub is not None and provider_stalled_fn is not None and provider_stalled_fn():
             return None
         if final_sub is None and _deliberate_strong_template_keep(tools, reply, left=left, minutes=minutes):
             return None
@@ -711,6 +715,12 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             except Exception as error:
                 selection_error = error
 
+        def _provider_stalling() -> bool:
+            return bool(
+                gateway.failing
+                or gateway.stalled_seconds() >= CONTINUE_PROVIDER_STALL_SHARE * base_budget
+            )
+
         session: Session | None = None
         finished_logged = False
         try:
@@ -719,7 +729,8 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                                 gateway=gateway, deadline=deadline, trajectory=trajectory, runtime=runtime,
                                 on_start=started_event, cancel=cancel,
                                 follow_up=_follow_up(tools, deadline=deadline, minutes=config.minutes,
-                                                     deadline_fn=deadline_fn),
+                                                     deadline_fn=deadline_fn,
+                                                     provider_stalled_fn=_provider_stalling),
                                 on_close=close_tools, programs=programs, **model_extra)
             if selection_error is not None:
                 raise selection_error

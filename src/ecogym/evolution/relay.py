@@ -83,12 +83,45 @@ def effective_relay_finalists(requested: int, *, tasks: int, test: str, confiden
     return 1
 
 
+STAGE1_FRONT_LOAD_SHARE_2 = 0.56
+STAGE1_FRONT_LOAD_SHARE_N = 0.42
+
+
 def effective_relay_stages(relay_stages: int, evolver_minutes: float) -> int:
     """Relay stages a generation runs: ``relay_stages``, but no more than ``evolver_minutes`` gives each stage
     ``MIN_STAGE_MINUTES``; 1 is a standard round. With 20 minutes split in two, each stage's evolver had 10 (8 at
     least): too little to read the evidence, screen variants and check candidates (2026-11-30 review)."""
 
     return max(1, min(relay_stages, math.floor(evolver_minutes / MIN_STAGE_MINUTES)))
+
+
+def effective_stage_minutes(
+    evolver_minutes: float,
+    total_stages: int,
+    stage: int,
+    *,
+    front_load: bool = False,
+) -> float:
+    """Evolver wall-clock budget for relay ``stage`` (1-indexed), preserving total ``evolver_minutes``.
+
+    When ``front_load`` is True (Stage 1 runs discovery and/or builds Gen 1 templates from cold-start),
+    allocates a slightly larger share to Stage 1 while guaranteeing every stage keeps at least ``MIN_STAGE_MINUTES``.
+    """
+
+    total = float(evolver_minutes)
+    stages = max(1, int(total_stages))
+    if stages <= 1:
+        return round(total, 1)
+    if not front_load:
+        return round(total / stages, 1)
+    reserve_rest = (stages - 1) * MIN_STAGE_MINUTES
+    max_s1 = max(MIN_STAGE_MINUTES, total - reserve_rest)
+    target_share = STAGE1_FRONT_LOAD_SHARE_2 if stages == 2 else STAGE1_FRONT_LOAD_SHARE_N
+    s1 = round(min(max_s1, max(MIN_STAGE_MINUTES, total * target_share)), 1)
+    if int(stage) <= 1:
+        return s1
+    rest_total = max(MIN_STAGE_MINUTES * (stages - 1), total - s1)
+    return round(rest_total / (stages - 1), 1)
 
 
 def effective_relay_batch(total_tasks: int, *, total_stages: int, batch_size: int = 0) -> int:
@@ -1481,6 +1514,7 @@ __all__ = [
     "effective_relay_candidates",
     "effective_relay_finalists",
     "effective_relay_stages",
+    "effective_stage_minutes",
     "pick_stage_elites",
     "pick_stage_leader",
     "rank_stage_candidates",

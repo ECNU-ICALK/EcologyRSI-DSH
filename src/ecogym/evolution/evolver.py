@@ -221,6 +221,11 @@ SCREEN_TASK_FORECAST_SECONDS = 30.0
 SCREEN_TASK_TOTAL_SECONDS_MODELS = 480.0
 SCREEN_TASK_FIT_SECONDS_MODELS = 240.0
 SCREEN_TASK_FORECAST_SECONDS_MODELS = 120.0
+FAST_SCREEN_PROBE_SAMPLE_SIZE = 16  # lightweight counterfactual probe sample size during scope="fast"
+FULL_PROBE_SAMPLE_SIZE = 32  # full counterfactual probe sample size for scope="full" and check_candidate
+LOCAL_COLLAPSE_THRESHOLD = -0.25  # single-task local score collapse threshold (worse than naive by >0.25)
+NAIVE_PROBE_FLOOR_EXTRA_CAP = 0.05  # cap cold-start raw-template probe floor at min_probe_pass_rate + 0.05
+CUSTOM_TRACK2_DEFAULT_CONTEXT_LENGTH = 96  # default Track-2 history tail length (preserves >=3x24h diurnal lags)
 PROBE_MIN_SESSION_REMAINING_SECONDS = 300.0
 PROBE_FAST_BUDGET_CAP_SECONDS = 360.0
 PROBE_FULL_BUDGET_CAP_SECONDS = 600.0
@@ -2506,7 +2511,11 @@ class EvolverTools:
                         "（可选 `config.output_kind='forecasts'`），"
                         "由宿主 `onnxruntime` 缓存推理并自动完成 OOF+探针评测；\n"
                         "- **轨 2（`model_def.py` + `.safetensors`/`.npz`）**：复杂物理/ODE/状态空间架构可附带纯前向 "
-                        "`model_def.py`（定义 `predict(weights_path, arrays, manifest, spec)`）"
+                        "`model_def.py`（定义 `predict(weights_path, arrays, manifest, spec)`；"
+                        "宿主评测端默认传入 `arrays['history_tail']`/`arrays['values']`"
+                        "（默认尾部 96 步，可通过 `config.context_length` 调整）、"
+                        "`arrays['time']`（1D int64 步坐标，与训练 `d['time']` 一致）、"
+                        "`arrays['history_len']`（1D int64 当前因果历史总行数）及 `arrays['future']`）"
                         "与 `.safetensors`/`.npz` "
                         "权重，宿主在无网降权沙箱内执行前向并自动完成 OOF+探针评测；\n"
                         "- 禁止 `.pkl`/`.pt`/`.pth`/`.joblib`；强烈建议在 `<output-dir>/metrics.json` 中记录 "
@@ -3758,55 +3767,7 @@ class EvolverTools:
                     }
                     if not ref_probes:
                         ref_probes = self._incumbent_probe_summaries()
-                    inc_smoke_mean = self._reports_mean_score(reference)
-                    override_inc_rate: float | None = None
-                    override_req_floor: float | None = None
-                    if inc_smoke_mean is not None and inc_smoke_mean <= COLD_START_NAIVE_LOCAL_SCORE:
-                        # When incumbent is still a naive template (e.g. seed at 34.1% probe pass rate), align
-                        # check_candidate's probe floor with observed incumbent inner-loop episodes and the
-                        # suite's calibrated target (min_probe_pass_rate - 0.05) so 57%-62% low-probe templates
-                        # are blocked in 60s instead of burning full-gate episodes.
-                        tpl_rates = [
-                            float(p["probe_pass_rate"])
-                            for p in ref_probes.values()
-                            if isinstance(p, Mapping)
-                            and str(p.get("probe_status") or "").strip().lower()
-                            not in ("error", "missing", "skipped_inactive", "not_declared", "skipped_early_exit")
-                            and isinstance(p.get("probe_pass_rate"), (int, float))
-                            and not isinstance(p.get("probe_pass_rate"), bool)
-                            and math.isfinite(float(p["probe_pass_rate"]))
-                        ]
-                        inc_tpl_rate = (sum(tpl_rates) / len(tpl_rates)) if tpl_rates else None
-                        raw_min_pr = getattr(self.suite_gates, "min_probe_pass_rate", None)
-                        min_pr = (
-                            max(0.0, min(1.0, float(raw_min_pr)))
-                            if isinstance(raw_min_pr, (int, float))
-                            and not isinstance(raw_min_pr, bool)
-                            and math.isfinite(float(raw_min_pr))
-                            else None
-                        )
-                        raw_tol = getattr(self.suite_gates, "probe_regression_tol", 0.02)
-                        tol = (
-                            max(0.0, min(1.0, float(raw_tol)))
-                            if isinstance(raw_tol, (int, float))
-                            and not isinstance(raw_tol, bool)
-                            and math.isfinite(float(raw_tol))
-                            else 0.02
-                        )
-                        obs_ep_rate = self.incumbent_episode_probe_rate
-                        if obs_ep_rate is not None:
-                            override_inc_rate = obs_ep_rate
-                        floor_cands = [
-                            v
-                            for v in (
-                                inc_tpl_rate,
-                                (obs_ep_rate - tol) if obs_ep_rate is not None else None,
-                                (min_pr - 0.05) if min_pr is not None else None,
-                            )
-                            if v is not None
-                        ]
-                        if floor_cands:
-                            override_req_floor = max(0.0, min(1.0, max(floor_cands)))
+                    override_inc_rate, override_req_floor = self._naive_incumbent_probe_floor(reference, ref_probes)
                     probe_verdict = evaluate_probe_gate(
                         cand_task_probes,
                         self.suite_gates,
@@ -4107,6 +4068,72 @@ class EvolverTools:
                 self.checks[name] = {key: value for key, value in result.items() if key != "changes"}
         return result, staging, epoch, raw_proposal, edit_pair, final_sig
 
+    def _naive_incumbent_probe_floor(
+        self,
+        reference: Mapping[str, Mapping[str, Any]],
+        ref_probes: Mapping[str, Any],
+    ) -> tuple[float | None, float | None]:
+        """Compute aligned ``(override_inc_rate, override_req_floor)`` when incumbent is a naive template.
+
+        Aligns candidate screening with observed Gen-0/prior incumbent episode probe rates and
+        ``min_probe_pass_rate - 0.05`` while capping cold-start raw-template floor at
+        ``min_probe_pass_rate + NAIVE_PROBE_FLOOR_EXTRA_CAP`` so high-probe Gen-0 tuned episodes
+        (e.g. 81%-90%) do not force destructive hardcoded floor hacks onto zero-shot starting templates.
+        """
+
+        inc_smoke_mean = self._reports_mean_score(reference)
+        if inc_smoke_mean is None or inc_smoke_mean > COLD_START_NAIVE_LOCAL_SCORE:
+            return None, None
+        tpl_rates = [
+            float(p["probe_pass_rate"])
+            for p in ref_probes.values()
+            if isinstance(p, Mapping)
+            and str(p.get("probe_status") or "").strip().lower()
+            not in ("error", "missing", "skipped_inactive", "not_declared", "skipped_early_exit")
+            and isinstance(p.get("probe_pass_rate"), (int, float))
+            and not isinstance(p.get("probe_pass_rate"), bool)
+            and math.isfinite(float(p["probe_pass_rate"]))
+        ]
+        inc_tpl_rate = (sum(tpl_rates) / len(tpl_rates)) if tpl_rates else None
+        raw_min_pr = getattr(self.suite_gates, "min_probe_pass_rate", None)
+        min_pr = (
+            max(0.0, min(1.0, float(raw_min_pr)))
+            if isinstance(raw_min_pr, (int, float))
+            and not isinstance(raw_min_pr, bool)
+            and math.isfinite(float(raw_min_pr))
+            else None
+        )
+        raw_tol = getattr(self.suite_gates, "probe_regression_tol", 0.02)
+        tol = (
+            max(0.0, min(1.0, float(raw_tol)))
+            if isinstance(raw_tol, (int, float))
+            and not isinstance(raw_tol, bool)
+            and math.isfinite(float(raw_tol))
+            else 0.02
+        )
+        obs_ep_rate = self.incumbent_episode_probe_rate
+        override_inc_rate: float | None = None
+        eff_obs_floor: float | None = None
+        if obs_ep_rate is not None:
+            if min_pr is not None:
+                eff_cap_inc = min(1.0, min_pr + NAIVE_PROBE_FLOOR_EXTRA_CAP + tol)
+                eff_obs = min(obs_ep_rate, eff_cap_inc)
+            else:
+                eff_obs = obs_ep_rate
+            override_inc_rate = eff_obs
+            eff_obs_floor = eff_obs - tol
+        floor_cands = [
+            v
+            for v in (
+                inc_tpl_rate,
+                eff_obs_floor,
+                (min_pr - 0.05) if min_pr is not None else None,
+            )
+            if v is not None
+        ]
+        override_req_floor = max(0.0, min(1.0, max(floor_cands))) if floor_cands else None
+        return override_inc_rate, override_req_floor
+
     def _judge_template_stage(
         self,
         template: Path,
@@ -4121,6 +4148,7 @@ class EvolverTools:
         budget_event: threading.Event | None = None,
         total_seconds_cap: float | None = None,
         run_probes: bool | None = None,
+        probe_sample_size: int = FULL_PROBE_SAMPLE_SIZE,
     ) -> dict[str, dict[str, Any]]:
         """Judge ``template`` on ``stage`` across ``benches`` in parallel with content-digest caching."""
 
@@ -4197,6 +4225,7 @@ class EvolverTools:
                 tool_call_seconds=min(cur_tc, capped_total),
                 warmup_call_seconds=min(cur_wu, capped_total),
             )
+        eff_probe_sample_size = max(1, int(probe_sample_size))
         if known is not None:
             result_known = copy.deepcopy(known)
             if stage == LOCAL_STAGE and want_probes:
@@ -4204,7 +4233,14 @@ class EvolverTools:
                     b for b in benches
                     if getattr(b.task, "probes", None)
                     and result_known.get(b.task.id, {}).get("status") == "ok"
-                    and "probes" not in result_known[b.task.id]
+                    and (
+                        "probes" not in result_known[b.task.id]
+                        or (
+                            isinstance(result_known[b.task.id].get("probes"), Mapping)
+                            and isinstance(result_known[b.task.id]["probes"].get("sample_size"), int)
+                            and int(result_known[b.task.id]["probes"]["sample_size"]) < eff_probe_sample_size
+                        )
+                    )
                 ]
                 if missing_probe_benches:
                     cached_ev_map = self._get_cached_evals(stage, key, benches, allow_subset=True) or {}
@@ -4218,7 +4254,7 @@ class EvolverTools:
                                 self.runtime,
                                 limits=local_limits,
                                 base_evaluation=cached_ev_map.get(bench_i.task.id),
-                                sample_size=32,
+                                sample_size=eff_probe_sample_size,
                                 cancel=cancel,
                                 model_context=judge_model_ctx if self._model_tools_enabled() else None,
                             )
@@ -4228,6 +4264,8 @@ class EvolverTools:
                             psum = probe_failure_summary(bench_i, "probe_sandbox_unavailable")
                         except Exception as exc:
                             psum = probe_failure_summary(bench_i, f"probe_error_{type(exc).__name__}")
+                        if isinstance(psum, Mapping) and "sample_size" not in psum:
+                            psum = {**psum, "sample_size": eff_probe_sample_size}
                         return bench_i.task.id, psum
 
                     w_cap = self.workers if max_workers is None else max(1, min(self.workers, int(max_workers)))
@@ -4298,7 +4336,7 @@ class EvolverTools:
                                 self.runtime,
                                 limits=local_limits,
                                 base_evaluation=evaluation,
-                                sample_size=32,
+                                sample_size=eff_probe_sample_size,
                                 cancel=cancel,
                                 model_context=judge_model_ctx if self._model_tools_enabled() else None,
                             )
@@ -4309,6 +4347,8 @@ class EvolverTools:
                         except Exception as exc:
                             probe_sum = probe_failure_summary(bench_i, f"probe_error_{type(exc).__name__}")
                         if probe_sum is not None:
+                            if isinstance(probe_sum, Mapping) and "sample_size" not in probe_sum:
+                                probe_sum = {**probe_sum, "sample_size": eff_probe_sample_size}
                             report = {**report, "probes": probe_sum}
             return report, evaluation
 
@@ -4352,6 +4392,7 @@ class EvolverTools:
         budget_event: threading.Event | None = None,
         total_seconds_cap: float | None = None,
         run_probes: bool | None = None,
+        probe_sample_size: int = FULL_PROBE_SAMPLE_SIZE,
     ) -> dict[str, dict[str, Any]]:
         """Judge reports of a template on local check across ``benches`` (all check tasks by default)."""
 
@@ -4362,6 +4403,7 @@ class EvolverTools:
             cancel_override=cancel_override, budget_event=budget_event,
             total_seconds_cap=total_seconds_cap,
             run_probes=run_probes,
+            probe_sample_size=probe_sample_size,
         )
 
     def _judge_template_pre(
@@ -4735,8 +4777,12 @@ class EvolverTools:
                 wave = names[index:index + variant_workers]
                 index += len(wave)
                 screen_run_probes = bool(
-                    scope_norm == "full"
-                    and getattr(getattr(self, "suite_gates", None), "require_probes", False)
+                    getattr(getattr(self, "suite_gates", None), "require_probes", False)
+                )
+                screen_probe_sample_size = (
+                    FAST_SCREEN_PROBE_SAMPLE_SIZE
+                    if scope_norm == "fast"
+                    else FULL_PROBE_SAMPLE_SIZE
                 )
                 if len(wave) == 1:
                     began = clock.now()
@@ -4744,17 +4790,22 @@ class EvolverTools:
                         wave[0], reference, benches=active_benches, task_groups=task_groups,
                         inc_evals=inc_uq_evals, max_workers=task_workers, total_seconds_cap=wave_cap,
                         run_probes=screen_run_probes,
+                        probe_sample_size=screen_probe_sample_size,
                     )
                     wave_out = [(wave[0], item_res, cand_dig, clock.now() - began)]
                 else:
                     def _run_screen_variant(
-                        vname: str, _cap: float | None = wave_cap, _rp: bool = screen_run_probes
+                        vname: str,
+                        _cap: float | None = wave_cap,
+                        _rp: bool = screen_run_probes,
+                        _ps: int = screen_probe_sample_size,
                     ) -> tuple[str, dict[str, Any], str | None, float]:
                         t0 = clock.now()
                         res_i, dig_i = self._screen_one(
                             vname, reference, benches=active_benches, task_groups=task_groups,
                             inc_evals=inc_uq_evals, max_workers=task_workers, total_seconds_cap=_cap,
                             run_probes=_rp,
+                            probe_sample_size=_ps,
                         )
                         return vname, res_i, dig_i, clock.now() - t0
 
@@ -4838,6 +4889,73 @@ class EvolverTools:
                                 list(pool.map(_run_pre_variant, p_wave))
         results.sort(key=self._screen_sort_key)
         elapsed_screen = round(time.monotonic() - started, 1)
+        # Early counterfactual probe-gate & single-task collapse diagnostics right inside screen_templates
+        # (including scope="fast") so the evolver fixes control pathways early rather than failing check_candidate late.
+        probe_warn_variants: list[str] = []
+        collapse_warn_variants: list[str] = []
+        suite_gates = getattr(self, "suite_gates", None)
+        if suite_gates is not None and bool(getattr(suite_gates, "require_probes", False)):
+            ref_probes_screen = {
+                tid: rep["probes"]
+                for tid, rep in reference.items()
+                if isinstance(rep, Mapping) and rep.get("probes") is not None
+            }
+            if not ref_probes_screen:
+                ref_probes_screen = self._incumbent_probe_summaries()
+            ov_inc, ov_floor = self._naive_incumbent_probe_floor(reference, ref_probes_screen)
+            for item in results:
+                if item.get("status") != "ok":
+                    continue
+                t_map = item.get("tasks") or {}
+                cand_p = {
+                    tid: t_entry["probes"]
+                    for tid, t_entry in t_map.items()
+                    if isinstance(t_entry, Mapping) and t_entry.get("probes") is not None
+                }
+                if not cand_p:
+                    continue
+                verdict = evaluate_probe_gate(
+                    cand_p,
+                    suite_gates,
+                    incumbent_probes=ref_probes_screen or None,
+                    incumbent_pass_rate=ov_inc,
+                    min_required_rate=ov_floor,
+                )
+                if not verdict.passed:
+                    pr_c = verdict.candidate_pass_rate
+                    pr_req = verdict.required_pass_rate
+                    bad_map = verdict.probe_errors or verdict.probe_failures
+                    bad_preview = "、".join(
+                        f"{tid.split('.')[-1]}({','.join(names[:2])})"
+                        for tid, names in sorted(bad_map.items())[:3]
+                    )
+                    pr_str = f"{pr_c:.1%}" if isinstance(pr_c, (int, float)) else "N/A"
+                    req_str = f"{pr_req:.1%}" if isinstance(pr_req, (int, float)) else "要求"
+                    item["probe_warning"] = (
+                        f"⚠ 反事实探针通过率 {pr_str} 低于 check_candidate 硬门控下限 {req_str}"
+                        + (f"（代表失败项：{bad_preview}）" if bad_preview else "")
+                        + "；直接提交将被拦截，请优先修复已知未来控制变量响应方向与 1..h 累计路径特征。"
+                    )
+                    probe_warn_variants.append(f"{item['name']}({pr_str}<{req_str})")
+        for item in results:
+            if item.get("status") != "ok":
+                continue
+            collapsed = [
+                (tid, float(t_entry["score"]))
+                for tid, t_entry in (item.get("tasks") or {}).items()
+                if isinstance(t_entry, Mapping)
+                and isinstance(t_entry.get("score"), (int, float))
+                and not isinstance(t_entry.get("score"), bool)
+                and float(t_entry["score"]) < LOCAL_COLLAPSE_THRESHOLD
+            ]
+            if collapsed:
+                collapsed.sort(key=lambda pair: pair[1])
+                worst_tid, worst_sc = collapsed[0]
+                item["collapse_warning"] = (
+                    f"⚠ 单任务严重塌陷：{worst_tid} 本地得分 {worst_sc:+.3f}（< {LOCAL_COLLAPSE_THRESHOLD:+.2f}）；"
+                    "切勿用固定大增益硬编码地板覆盖漂移任务，请改用按残差尺度自适应或 OOF 缩放的控制响应。"
+                )
+                collapse_warn_variants.append(f"{item['name']}({worst_tid.split('.')[-1]}={worst_sc:+.3f})")
         if self.stagnant_rounds >= 1:
             slot_hint = (
                 f"（槽位 {'/'.join(sorted(self.paradigm_switch_slots))}）"
@@ -4959,6 +5077,19 @@ class EvolverTools:
             if scope_norm == "fast"
             else ""
         )
+        probe_note = (
+            f"反事实探针预警：变体 {'、'.join(probe_warn_variants[:4])} 未达 check_candidate 门控下限，"
+            "切勿继续盲调超参，请先修复已知未来控制通路并复筛确认达标。"
+            if probe_warn_variants
+            else ""
+        )
+        collapse_note = (
+            f"单任务塌陷预警：变体 {'、'.join(collapse_warn_variants[:4])} "
+            f"在局部任务严重为负（< {LOCAL_COLLAPSE_THRESHOLD:+.2f}），"
+            "提交前请先消除固定增益漂移塌陷。"
+            if collapse_warn_variants
+            else ""
+        )
         return {"scope": scope_norm, "incumbent_mean": base,
                 "tasks": [bench.task.id for bench in active_benches],
                 "variants": results, "left": left_out,
@@ -4968,6 +5099,8 @@ class EvolverTools:
                 **({"high_corr_pairs": high_corr_pairs} if high_corr_pairs else {}),
                 "note": fast_note
                         + cache_note
+                        + probe_note
+                        + collapse_note
                         + dead_h_note
                         + pair_note
                         + "本地检验期比隐藏期短得多：以多个任务的平均增益、双折前滚增益（walk_forward_gain）、"
@@ -5085,6 +5218,7 @@ class EvolverTools:
         max_workers: int | None = None,
         total_seconds_cap: float | None = None,
         run_probes: bool | None = None,
+        probe_sample_size: int = FULL_PROBE_SAMPLE_SIZE,
     ) -> tuple[dict[str, Any], str | None]:
         source = self.work / "variants" / name
         if source.is_symlink() or not source.is_dir():
@@ -5109,6 +5243,7 @@ class EvolverTools:
                 template, folder, benches=active, max_workers=max_workers,
                 total_seconds_cap=total_seconds_cap,
                 run_probes=run_probes,
+                probe_sample_size=probe_sample_size,
             )
             ast_feat_warns = _template_feature_bug_warnings(template)
         finally:
@@ -6879,11 +7014,24 @@ class EvolverTools:
             "artifacts": [{"alias": alias, "digest": artifact_digest, "kind": kind}],
         }
         ctx_len = max(0, int(context_length))
-        payload_init = (
-            "        payload = {'history_tail': vals, 'values': vals}\n"
-            if include_values_alias
-            else "        payload = {'history_tail': vals}\n"
-        )
+        if include_values_alias:
+            payload_init = (
+                "        if hasattr(tail, 'index') and hasattr(tail.index, 'asi8'):\n"
+                "            _epoch_s = int(np.datetime64('1899-12-30T00:00', 's').astype(np.int64))\n"
+                "            _step_s = {'1h': 3600, '1d': 86400}.get(str(self.spec.get('step') or '1h'), 3600)\n"
+                "            _asi8 = np.asarray(tail.index.asi8, dtype=np.int64)\n"
+                "            t_arr = (_asi8 // 1_000_000_000 - _epoch_s) // _step_s\n"
+                "        else:\n"
+                "            t_arr = np.arange(len(history) - len(tail), len(history), dtype=np.int64)\n"
+                "        payload = {\n"
+                "            'history_tail': vals,\n"
+                "            'values': vals,\n"
+                "            'time': t_arr,\n"
+                "            'history_len': np.array([len(history)], dtype=np.int64),\n"
+                "        }\n"
+            )
+        else:
+            payload_init = "        payload = {'history_tail': vals}\n"
         code = (
             "from __future__ import annotations\n"
             "import math\n"
@@ -8208,11 +8356,16 @@ class EvolverTools:
                         and str(resolved_schema.get("input_mode") or "").strip().lower() != "tabular"
                     )
                     if use_custom_track_tpl:
-                        raw_ctx_len = resolved_schema.get("context_length", cfg_dict.get("context_length", 48))
+                        default_ctx_len = (
+                            48 if inference_track == "onnx" else CUSTOM_TRACK2_DEFAULT_CONTEXT_LENGTH
+                        )
+                        raw_ctx_len = resolved_schema.get(
+                            "context_length", cfg_dict.get("context_length", default_ctx_len)
+                        )
                         ctx_len = (
                             int(raw_ctx_len)
                             if isinstance(raw_ctx_len, int) and not isinstance(raw_ctx_len, bool)
-                            else 48
+                            else default_ctx_len
                         )
                         self._render_custom_artifact_probe_template(
                             tpl_dir,
@@ -9986,6 +10139,7 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                     f"- 声明了反事实物理探针的任务必须通过校准探针门控（`require_probes = true`，"
                     f"目标通过率 ≥ {float(gates.min_probe_pass_rate):.0%} 且不得较在任退步超过 "
                     f"{float(getattr(gates, 'probe_regression_tol', 0.02)):.0%}，任何探针报错均 fail-closed；"
+                    "`screen_templates(scope=\"fast\")` 已同步返回探针通过率与失败项预警，请在调优初期即修复控制通路，"
                     "`check_candidate` 也会提前拦截未达标候选）；"
                 )
                 if getattr(gates, "min_probe_pass_rate", None) is not None
@@ -10626,6 +10780,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             "    'import numpy as np\\n'\n"
             "    'def predict(weights_path, arrays, manifest, spec):\\n'\n"
             "    '    vals = np.asarray(arrays[\"history_tail\"], dtype=np.float64)\\n'\n"
+            "    '    # 可选对齐相位: arrays.get(\"time\") (与训练 d[\"time\"] 同步坐标) "
+            "与 arrays.get(\"history_len\")\\n'\n"
             "    '    cols = [c[\"name\"] for c in (spec.get(\"columns\") or [])]\\n'\n"
             "    '    cidx = {c: i for i, c in enumerate(cols)}\\n'\n"
             "    '    out = {}\\n'\n"

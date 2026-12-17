@@ -148,7 +148,18 @@ def summarize_local_probes(
         target = str(item.get("target") or "")
         med = item.get("median_delta")
         comp = item.get("compliance_rate")
-        failed_items.append({
+        reason = str(item.get("reason") or "").strip()
+        raw_horizons = item.get("horizons")
+        failed_horizons: list[int] = []
+        if isinstance(raw_horizons, Mapping):
+            for hk, hrep in raw_horizons.items():
+                if not isinstance(hrep, Mapping):
+                    continue
+                if int(hrep.get("n") or 0) > 0 and hrep.get("passed") is False:
+                    with contextlib.suppress(TypeError, ValueError):
+                        failed_horizons.append(int(hk))
+            failed_horizons.sort()
+        entry: dict[str, Any] = {
             "name": str(item.get("name") or f"{col}->{target}"),
             "relation": f"{col} -> {target}",
             "control": col,
@@ -165,7 +176,12 @@ def summarize_local_probes(
                 if isinstance(comp, (int, float)) and not isinstance(comp, bool) and math.isfinite(float(comp))
                 else None
             ),
-        })
+        }
+        if reason and reason != "ok":
+            entry["reason"] = reason
+        if failed_horizons:
+            entry["failed_horizons"] = failed_horizons
+        failed_items.append(entry)
     return {
         "passed": passed,
         "failed": failed,
@@ -513,6 +529,27 @@ def apply_probe_non_regression_guard(
 
     cand_pr = _probe_pass_rate(candidate_probes)
     start_pr = _probe_pass_rate(start_probes)
+    if (
+        cand_pr is None
+        and require_probes
+        and selection.get("passed")
+        and start_pr is not None
+        and start_pr > 0.0
+        and isinstance(candidate_probes, Mapping)
+        and candidate_probes.get("status") == "skipped_low_budget"
+    ):
+        updated = {
+            **selection,
+            "passed": False,
+            "reason": "probe_unverified_low_budget",
+            "start_probe_pass_rate": round(start_pr, 4),
+            "probe_status": "skipped_low_budget",
+        }
+        warn = (
+            f"剩余预算不足未能完成本地反事实探针校验（起始模板探针 {start_pr:.1%}）；"
+            "为防止未校验探针的代码覆盖起始模板，require_probes 门控已拦截本次替换。"
+        )
+        return updated, warn
     if cand_pr is None or start_pr is None or start_pr <= 0.0:
         return selection, None
     drop = start_pr - cand_pr
@@ -2832,17 +2869,26 @@ class EpisodeTools:
                 return self._unique_eval_digests[digest]
             return len(self._unique_eval_digests)
 
+    def _start_local_score(self) -> float | None:
+        if self.start is None:
+            return None
+        raw = (self.start.get("local") or {}).get("score")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+            return float(raw)
+        if "evaluation" in self.start:
+            val = self.start["evaluation"].score()
+            if math.isfinite(val):
+                return float(val)
+        return None
+
+    def _ladder_free_evals(self) -> int:
+        start_score = self._start_local_score()
+        if start_score is not None and start_score >= LADDER_STRONG_START_SCORE:
+            return LADDER_STRONG_FREE_EVALS
+        return LADDER_FREE_EVALS
+
     def _effective_margin(self, unique_evals: int) -> float:
-        start_score: float | None = None
-        if self.start is not None:
-            raw = (self.start.get("local") or {}).get("score")
-            if isinstance(raw, (int, float)) and math.isfinite(raw):
-                start_score = float(raw)
-            elif "evaluation" in self.start:
-                val = self.start["evaluation"].score()
-                if math.isfinite(val):
-                    start_score = float(val)
-        return effective_replace_margin(start_score, unique_evals)
+        return effective_replace_margin(self._start_local_score(), unique_evals)
 
     def _run_local(self, kind: str) -> tuple[int, str, Path, dict[str, Any], bool, dict[str, Any]]:
         number, digest, program, summary, accepted, selection, _evaluation = self._run_local_with_eval(kind)
@@ -2883,7 +2929,13 @@ class EpisodeTools:
                         self._unique_eval_scores.append((digest, tracked_s))
         return number, digest, program, summary, accepted, selection, evaluation
 
-    def _start_local_probes(self) -> dict[str, Any] | None:
+    def _start_local_probes(
+        self,
+        *,
+        cancel: threading.Event | None = None,
+        check_open: bool = True,
+        ignore_deadline: bool = False,
+    ) -> dict[str, Any] | None:
         if not self.start or not self.start.get("healthy"):
             return None
         if isinstance(self.start.get("probes"), Mapping):
@@ -2898,11 +2950,15 @@ class EpisodeTools:
         start_prog = self.start.get("program")
         if not start_prog:
             return None
+        extra_kw: dict[str, Any] = {}
+        if cancel is not None or not check_open or ignore_deadline:
+            extra_kw = {"cancel": cancel, "check_open": check_open, "ignore_deadline": ignore_deadline}
         res = self._run_local_probes(
             Path(start_prog),
             start_dig,
             self.start.get("evaluation"),
             self.start.get("local") or {"status": "ok"},
+            **extra_kw,
         )
         if res is not None and res.get("status") not in ("skipped_low_budget", "skipped_inactive"):
             with self._lock:
@@ -2916,6 +2972,9 @@ class EpisodeTools:
         probes: Mapping[str, Any] | None,
         *,
         accepted: bool,
+        cancel: threading.Event | None = None,
+        check_open: bool = True,
+        ignore_deadline: bool = False,
     ) -> tuple[dict[str, Any], str | None]:
         """Apply ``walk_forward/1`` probe non-regression check/warning against starting template probes."""
 
@@ -2926,7 +2985,9 @@ class EpisodeTools:
         ):
             return selection, None
         if self.require_probes and accepted and selection.get("passed"):
-            start_probes = self._start_local_probes()
+            start_probes = self._start_local_probes(
+                cancel=cancel, check_open=check_open, ignore_deadline=ignore_deadline
+            )
         elif self.start is not None and isinstance(self.start.get("probes"), Mapping):
             start_probes = copy.deepcopy(dict(self.start["probes"]))
         else:
@@ -2941,6 +3002,10 @@ class EpisodeTools:
         digest: str,
         evaluation: Evaluation | None,
         summary: Mapping[str, Any],
+        *,
+        cancel: threading.Event | None = None,
+        check_open: bool = True,
+        ignore_deadline: bool = False,
     ) -> dict[str, Any] | None:
         if not getattr(self.bench.task, "probes", None):
             return None
@@ -2951,7 +3016,7 @@ class EpisodeTools:
         if cached is not None:
             return copy.deepcopy(cached)
         left = self._current_deadline() - clock.now()
-        if left < LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS:
+        if not ignore_deadline and left < LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS:
             return {
                 "passed": None,
                 "failed": None,
@@ -2964,16 +3029,18 @@ class EpisodeTools:
                 "sample_size": LOCAL_PROBE_SAMPLE_SIZE,
                 "failed_probes": [],
             }
-        cap_s = min(LOCAL_PROBE_MAX_SECONDS, max(10.0, left - 5.0))
+        cap_s = LOCAL_PROBE_MAX_SECONDS if ignore_deadline else min(LOCAL_PROBE_MAX_SECONDS, max(10.0, left - 5.0))
         probe_limits = replace(
             self.limits,
             total_seconds=min(self.limits.total_seconds, cap_s),
             fit_seconds=min(self.limits.fit_seconds, max(5.0, cap_s * 0.5)),
             forecast_seconds=min(self.limits.forecast_seconds, max(5.0, cap_s * 0.5)),
         )
+        eff_cancel = self.closing if (cancel is None and check_open) else cancel
         try:
             with self._slots:
-                self._open()
+                if check_open:
+                    self._open()
                 with self._lock:
                     cached = self._local_probe_cache.get(digest)
                 if cached is not None:
@@ -2985,7 +3052,7 @@ class EpisodeTools:
                     base_evaluation=evaluation,
                     limits=probe_limits,
                     sample_size=LOCAL_PROBE_SAMPLE_SIZE,
-                    cancel=self.closing,
+                    cancel=eff_cancel,
                     model_context=self.model_context,
                 )
         except Cancelled:
@@ -3036,9 +3103,29 @@ class EpisodeTools:
         selection["unique_evaluations"] = unique_evals
         if reused:
             selection["reused_local"] = True
+        local_probes: dict[str, Any] | None = None
+        if self.require_probes and accepted and selection.get("passed"):
+            local_probes = self._run_local_probes(
+                program,
+                digest,
+                evaluation,
+                summary,
+                cancel=cancel,
+                check_open=False,
+                ignore_deadline=True,
+            )
+            selection, _ = self._apply_local_probe_guard(
+                selection,
+                local_probes,
+                accepted=accepted,
+                cancel=cancel,
+                check_open=False,
+                ignore_deadline=True,
+            )
         self.event("episode_evaluated", {
             "n": number, "digest": digest, "local": summary, "local_selection": selection,
             "auto_workspace_check": True,
+            **({"probes": local_probes} if local_probes is not None else {}),
         })
         if accepted and selection.get("passed"):
             return {
@@ -3307,21 +3394,41 @@ class EpisodeTools:
         if isinstance(local_probes, Mapping) and local_probes.get("failed_probes"):
             pr = local_probes.get("pass_rate")
             pr_txt = f"{float(pr):.1%}" if isinstance(pr, (int, float)) else "?"
+
+            def _fmt_failed_probe(fp: Mapping[str, Any]) -> str:
+                exp_s = fp.get("expected_sign")
+                obs_s = fp.get("observed_sign")
+                exp_txt = f"{exp_s:+d}" if isinstance(exp_s, int) else "?"
+                obs_txt = f"{obs_s:+d}" if isinstance(obs_s, int) else "NaN"
+                extras: list[str] = []
+                comp = fp.get("compliance_rate")
+                if isinstance(comp, (int, float)) and not isinstance(comp, bool) and math.isfinite(float(comp)):
+                    extras.append(f"合规率 {float(comp):.0%}")
+                med = fp.get("median_delta")
+                if isinstance(med, (int, float)) and not isinstance(med, bool) and math.isfinite(float(med)):
+                    extras.append(f"中位Δ={float(med):+.4g}")
+                fh = fp.get("failed_horizons")
+                if isinstance(fh, list) and fh:
+                    extras.append("失败步 h=" + ",".join(str(x) for x in fh[:4]))
+                elif isinstance(fp.get("reason"), str) and fp["reason"] and fp["reason"] != "ok":
+                    extras.append(str(fp["reason"]))
+                extra_txt = ("，" + " / ".join(extras)) if extras else ""
+                return f"{fp['relation']}（期望 {exp_txt}，实测 {obs_txt}{extra_txt}）"
+
             details = "；".join(
-                f"{fp['relation']}（期望 {fp['expected_sign']:+d}，实测 "
-                + (f"{fp['observed_sign']:+d}）" if isinstance(fp.get("observed_sign"), int) else "NaN）")
-                for fp in (local_probes.get("failed_probes") or ())[:3]
+                _fmt_failed_probe(fp) for fp in (local_probes.get("failed_probes") or ())[:3]
             )
             audit_warnings = [
                 *audit_warnings,
                 f"本地反事实探针通过 {local_probes.get('passed')}/{local_probes.get('evaluated')} ({pr_txt})，"
                 f"失败项：{details}。请检查已知未来控制特征与符号方向。",
             ][:HOOK_MAX_WARNINGS]
-        if unique_evals >= LADDER_FREE_EVALS and self.selection_policy != SINGLE_WINDOW_SELECTION:
+        free_evals = self._ladder_free_evals()
+        if unique_evals >= free_evals and self.selection_policy != SINGLE_WINDOW_SELECTION:
             next_margin = self._effective_margin(unique_evals + 1)
             audit_warnings = [
                 *audit_warnings,
-                f"已用 {unique_evals} 次不同代码本地检验（前 {LADDER_FREE_EVALS} 次免费）；"
+                f"已用 {unique_evals} 次不同代码本地检验（前 {free_evals} 次免费）；"
                 f"继续新增检验将使替换门槛按 Ladder 规则抬升至 {next_margin:+.4f}，"
                 "建议先在拟合期内部切分滚动窗离线筛优后再调 evaluate_local。",
             ][:HOOK_MAX_WARNINGS]

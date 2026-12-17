@@ -64,6 +64,25 @@ _STOPWORDS = frozenset(
         "method", "methods", "approach", "approaches", "study", "paper", "papers", "model", "models",
     }
 )
+_MODEL_HUB_GENERIC_TOKENS = frozenset(
+    {
+        "time", "series", "forecast", "forecasting", "prediction", "predict", "multivariate",
+        "univariate", "covariate", "covariates", "exogenous", "foundation", "pretrained", "open",
+        "source", "opensource", "python", "pytorch", "huggingface", "hugging", "face", "pypi",
+        "pip", "install", "package", "packages", "library", "libraries", "github", "repo",
+        "repository", "weights", "checkpoint", "checkpoints", "zero", "shot", "zeroshot",
+        "neural", "deep", "learning", "transformer", "transformers", "tabular",
+        "climate", "control", "dynamics", "benchmark", "evaluation",
+        "comparison", "survey", "review", "code", "implementation", "framework", "sdk", "onnx",
+    }
+)
+_HF_REPO_RE = re.compile(r"\b([A-Za-z0-9][A-Za-z0-9_.-]{1,60}/[A-Za-z0-9][A-Za-z0-9_.-]{1,80})\b")
+_PYPI_INTENT_RE = re.compile(
+    r"\b(?:pypi|pip|python|package|library|install|huggingface|pytorch|onnx|github|repo|framework|sdk|foundation|pretrained|forecasting|model)\b",
+    re.IGNORECASE,
+)
+_PYPI_TOKEN_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9._-]{2,40})\b")
+_PYPI_HYPHEN_TOKEN_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*[-_][A-Za-z0-9_-]{2,}\b")
 _DDG_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -574,6 +593,181 @@ def _search_github(query: str, *, timeout: float, proxy: str | None = None) -> l
         tag = f"[{' · '.join(meta)}]"
         snippet = f"{tag} {desc}".strip() if desc else tag
         out.append(SearchResult(url=url, title=full_name, snippet=snippet, page_age=updated, backend="github"))
+    return out
+
+
+def _search_huggingface(query: str, *, timeout: float, proxy: str | None = None) -> list[SearchResult]:
+    """Query HuggingFace Hub's public zero-key models API for exact ``owner/repo`` IDs & metadata."""
+
+    headers: dict[str, str] = {"Accept": "application/json"}
+    hf_tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    if hf_tok:
+        headers["Authorization"] = f"Bearer {hf_tok}"
+
+    attempts: list[str] = []
+    repo_match = _HF_REPO_RE.search(query)
+    if repo_match:
+        attempts.append(repo_match.group(1))
+    raw_words = [w for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,40}", query) if not w.isdigit()]
+    specific = [
+        w
+        for w in raw_words
+        if len(w) >= 3 and w.lower() not in _STOPWORDS and w.lower() not in _MODEL_HUB_GENERIC_TOKENS
+    ]
+    if specific:
+        pair_q = " ".join(specific[:2])
+        if pair_q not in attempts:
+            attempts.append(pair_q)
+        if len(specific) >= 2 and specific[0] not in attempts:
+            attempts.append(specific[0])
+    else:
+        fallback_q = _short_keywords(query, max_words=3)
+        if fallback_q and fallback_q not in attempts:
+            attempts.append(fallback_q)
+
+    items: list[Any] = []
+    per_call_timeout = min(timeout, 6.0)
+    for term in attempts[:2]:
+        params = urllib.parse.urlencode({"search": term, "sort": "downloads", "direction": "-1", "limit": "5"})
+        payload = _fetch_json(
+            "huggingface",
+            f"https://huggingface.co/api/models?{params}",
+            headers=headers,
+            timeout=per_call_timeout,
+            proxy=proxy,
+        )
+        if isinstance(payload, list) and payload:
+            items = payload
+            break
+
+    out: list[SearchResult] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("private"):
+            continue
+        model_id = str(item.get("id") or item.get("modelId") or "").strip()
+        if "/" not in model_id:
+            continue
+        downloads = item.get("downloads")
+        likes = item.get("likes")
+        pipeline_tag = _clean_text(item.get("pipeline_tag"), limit=40)
+        library_name = _clean_text(item.get("library_name"), limit=40)
+        tags = [str(t) for t in (item.get("tags") or ()) if isinstance(t, str)]
+        license_tag = next((t.split(":", 1)[1] for t in tags if t.startswith("license:")), "")
+        gated = bool(item.get("gated"))
+        last_mod = str(item.get("lastModified") or item.get("createdAt") or "")[:10]
+
+        meta = ["HuggingFace"]
+        if isinstance(downloads, int) and downloads > 0:
+            meta.append(f"dl:{downloads}")
+        if isinstance(likes, int) and likes > 0:
+            meta.append(f"♥{likes}")
+        if pipeline_tag:
+            meta.append(pipeline_tag)
+        if library_name:
+            meta.append(f"lib:{library_name}")
+        if license_tag:
+            meta.append(f"license:{license_tag[:30]}")
+        if gated:
+            meta.append("gated")
+
+        tag_line = f"[{' · '.join(meta)}]"
+        extra_tags = ", ".join(t for t in tags if not t.startswith(("region:", "arxiv:", "license:")))[:180]
+        body = f"hf_repo_id={model_id}" + (f" · tags: {extra_tags}" if extra_tags else "")
+        out.append(
+            SearchResult(
+                url=f"https://huggingface.co/{model_id}",
+                title=f"{model_id} (HuggingFace)",
+                snippet=f"{tag_line} {body}",
+                page_age=last_mod,
+                backend="huggingface",
+            )
+        )
+    return out
+
+
+def _search_pypi(query: str, *, timeout: float, proxy: str | None = None) -> list[SearchResult]:
+    """Resolve exact PyPI package metadata for candidate package tokens in software/model queries."""
+
+    if not (_PYPI_INTENT_RE.search(query) or _PYPI_HYPHEN_TOKEN_RE.search(query)):
+        return []
+    candidates: list[str] = []
+    seen_low: set[str] = set()
+    for match in _HF_REPO_RE.finditer(query):
+        repo_part = match.group(1).split("/", 1)[1].strip("._-")
+        low = repo_part.lower()
+        if (
+            len(repo_part) >= 3
+            and low not in seen_low
+            and low not in _STOPWORDS
+            and low not in _MODEL_HUB_GENERIC_TOKENS
+        ):
+            seen_low.add(low)
+            candidates.append(repo_part)
+    for match in _PYPI_TOKEN_RE.finditer(query):
+        tok = match.group(1).strip("._-")
+        low = tok.lower()
+        if (
+            len(tok) < 3
+            or tok.isdigit()
+            or "." in tok
+            or low in seen_low
+            or low in _STOPWORDS
+            or low in _MODEL_HUB_GENERIC_TOKENS
+        ):
+            continue
+        seen_low.add(low)
+        candidates.append(tok)
+    if not candidates:
+        return []
+
+    out: list[SearchResult] = []
+    per_pkg_timeout = min(timeout, 4.0)
+    for pkg in candidates[:3]:
+        status, raw = _http_fetch(
+            f"https://pypi.org/pypi/{urllib.parse.quote(pkg, safe='')}/json",
+            headers={"Accept": "application/json"},
+            timeout=per_pkg_timeout,
+            proxy=proxy,
+        )
+        if status == 429:
+            raise RuntimeError("pypi HTTP 429")
+        if status != 200:
+            continue
+        try:
+            payload = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        info = payload.get("info") if isinstance(payload, Mapping) else None
+        if not isinstance(info, Mapping):
+            continue
+        name = _clean_text(info.get("name"), limit=80)
+        version = _clean_text(info.get("version"), limit=40)
+        if not name:
+            continue
+        summary = _clean_text(info.get("summary"), limit=260)
+        lic = _clean_text(info.get("license") or info.get("license_expression"), limit=40)
+        req_py = _clean_text(info.get("requires_python"), limit=30)
+        meta = ["PyPI", f"{name}=={version}" if version else name]
+        if lic and lic.upper() != "UNKNOWN":
+            meta.append(lic)
+        if req_py:
+            meta.append(f"py{req_py}")
+        page_age = ""
+        urls = payload.get("urls") if isinstance(payload, Mapping) else None
+        if isinstance(urls, list) and urls and isinstance(urls[0], Mapping):
+            page_age = str(urls[0].get("upload_time_iso_8601") or urls[0].get("upload_time") or "")[:10]
+        snippet = f"[{' · '.join(meta)}] pypi_package={name}" + (f" · {summary}" if summary else "")
+        out.append(
+            SearchResult(
+                url=f"https://pypi.org/project/{urllib.parse.quote(name, safe='')}/",
+                title=f"{name} {version} (PyPI)".strip(),
+                snippet=snippet,
+                page_age=page_age,
+                backend="pypi",
+            )
+        )
     return out
 
 
@@ -1222,6 +1416,8 @@ def execute_hybrid_search(
                 ("pubmed", lambda: _search_pubmed(query, timeout=per_timeout, proxy=proxy)),
                 ("europepmc", lambda: _search_europepmc(query, timeout=per_timeout, proxy=proxy)),
                 ("github", lambda: _search_github(query, timeout=per_timeout, proxy=proxy)),
+                ("huggingface", lambda: _search_huggingface(query, timeout=per_timeout, proxy=proxy)),
+                ("pypi", lambda: _search_pypi(query, timeout=per_timeout, proxy=proxy)),
                 ("duckduckgo", lambda: _search_duckduckgo(query, timeout=per_timeout, proxy=proxy)),
                 ("wikipedia", lambda: _search_wikipedia(query, timeout=per_timeout, proxy=proxy)),
             ]
@@ -1238,7 +1434,7 @@ def execute_hybrid_search(
     ds_usage: dict[str, Any] | None = None
 
     if backends_to_run:
-        pool = ThreadPoolExecutor(max_workers=min(12, len(backends_to_run)), thread_name_prefix="ecogym-search")
+        pool = ThreadPoolExecutor(max_workers=min(14, len(backends_to_run)), thread_name_prefix="ecogym-search")
         try:
             futures = {pool.submit(fn): name for name, fn in backends_to_run.items()}
             pending = set(futures.keys())
@@ -1376,6 +1572,8 @@ def execute_hybrid_search(
         "pubmed",
         "europepmc",
         "github",
+        "huggingface",
+        "pypi",
         "duckduckgo",
         "wikipedia",
     )
