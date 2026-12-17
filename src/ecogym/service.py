@@ -478,10 +478,10 @@ def _suite_entry(
 ) -> dict[str, Any]:
     from .evaluation.suite import signed_rank_critical
 
-    # the signed-rank gate's critical count by candidates per round (Bonferroni): adopt when at most this many
-    # Walsh averages of the task gains are <= 0 (the new-run form explains the gate with it)
+    # the one-sided signed-rank gate's critical count by candidates per round (Bonferroni): adopt when at most
+    # this many Walsh averages of the task gains are <= 0 (the new-run form explains the gate with it)
     tasks = len(suite.train)
-    critical = {str(k): signed_rank_critical(tasks, (1 - suite.gates.confidence) / (2 * k)) for k in range(1, 7)} \
+    critical = {str(k): signed_rank_critical(tasks, (1.0 - suite.gates.confidence) / k) for k in range(1, 7)} \
         if suite.gates.test == "signed_rank" and tasks >= 3 else None
 
     domains = sorted({_domain_prefix(ref) for ref in suite.train if ref})

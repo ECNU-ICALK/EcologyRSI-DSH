@@ -441,7 +441,7 @@ class EpisodeConfig:
     enabled_models: tuple[str, ...] = ()
     model_device: str = "auto"
     model_train_seconds: float = 300.0
-    model_max_trains_per_gen: int = 3
+    model_max_trains_per_gen: int = 4
     reasoning_effort: str | None = None
 
     def __post_init__(self) -> None:

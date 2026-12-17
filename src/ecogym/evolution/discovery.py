@@ -204,6 +204,21 @@ def should_discover_methods(
             return False
         return not (round_research(last) or {}).get("discovery")
 
+    adoptions = sum(1 for item in finished if item.get("outcome") == "adopted")
+    cfg = view.get("config") or {}
+    has_valid_artifacts = any(
+        isinstance(a, Mapping) and bool(a.get("digest")) for a in (view.get("model_artifacts") or ())
+    )
+    has_acquisitions = bool(view.get("acquired_resources") or ())
+    mode_b_unexplored = bool(
+        cfg.get("model_tools_enabled") and not has_valid_artifacts and not has_acquisitions
+    )
+    if adoptions == 0 or mode_b_unexplored:
+        last = finished[-1]
+        if last.get("outcome") == "adopted":
+            return False
+        return not (round_research(last) or {}).get("discovery")
+
     if generation <= STAGNATION_DISCOVERY_ROUNDS:
         return False
     if len(finished) < STAGNATION_DISCOVERY_ROUNDS:

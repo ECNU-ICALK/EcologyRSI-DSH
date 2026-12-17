@@ -632,8 +632,8 @@ def _add_model_tool_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model-max-trains-per-gen",
         type=int,
-        default=3,
-        help="maximum standalone model training runs per generation (default 3)",
+        default=4,
+        help="maximum standalone model training runs per generation (default 4)",
     )
 
 
@@ -649,7 +649,7 @@ def _model_tool_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         "enabled_models": parse_id_tuple(getattr(args, "enabled_models", "")),
         "model_device": str(getattr(args, "model_device", "auto")),
         "model_train_seconds": float(getattr(args, "model_train_seconds", 300.0)),
-        "model_max_trains_per_gen": int(getattr(args, "model_max_trains_per_gen", 3)),
+        "model_max_trains_per_gen": int(getattr(args, "model_max_trains_per_gen", 4)),
     }
 
 

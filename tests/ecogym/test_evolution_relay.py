@@ -638,17 +638,17 @@ class RelayHelpersTests(unittest.TestCase):
         self.assertTrue(chosen_gate[0]["relay_origin"]["h2h_champion"])
 
     def test_effective_relay_finalists_monotonic_and_avoids_bonferroni_cliff(self):
-        # N=8 signed_rank at 95%: k=4 hits c=0 cliff -> monotonically capped to k<=2 (c>=2)
+        # N=8 signed_rank at 95% one-sided: relay already screened candidates, so N<=8 promotes 1 finalist (c=5)
         self.assertEqual(
             [effective_relay_finalists(k, tasks=8, test="signed_rank", confidence=0.95) for k in range(1, 7)],
-            [1, 2, 2, 2, 2, 2],
+            [1, 1, 1, 1, 1, 1],
         )
-        # N=10 signed_rank at 95%: c>=3 even at k=6 -> untouched
+        # N=10 signed_rank at 95% one-sided: c>=4 even at k=6 -> untouched
         self.assertEqual(
             [effective_relay_finalists(k, tasks=10, test="signed_rank", confidence=0.95) for k in range(1, 7)],
             [1, 2, 3, 4, 5, 6],
         )
-        # N=7 signed_rank at 95%: c(1)=2, c(2)=1 -> capped to 1
+        # N=7 signed_rank at 95% one-sided: N<=8 promotes 1 finalist (c=3)
         self.assertEqual(
             [effective_relay_finalists(k, tasks=7, test="signed_rank", confidence=0.95) for k in range(1, 5)],
             [1, 1, 1, 1],

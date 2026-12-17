@@ -175,21 +175,91 @@ def _ref_stats(
     }
 
 
+def _parent_mechanisms_by_digest(
+    attribution_records: Sequence[Mapping[str, Any]],
+    view: Mapping[str, Any] | None = None,
+) -> dict[str, set[str]]:
+    """Map known candidate digests (full-gate records + relay stage candidates) to their mechanism tag sets."""
+
+    out: dict[str, set[str]] = {}
+    for rec in attribution_records:
+        dig = str(rec.get("digest") or "")
+        if dig:
+            out.setdefault(dig, set()).update(str(t) for t in (rec.get("mechanism_tags") or ()) if str(t))
+    if isinstance(view, Mapping):
+        from .experience import extract_change_profile
+
+        for round_ in view.get("rounds") or ():
+            if not isinstance(round_, Mapping):
+                continue
+            for st in round_.get("relay_stages") or ():
+                if not isinstance(st, Mapping):
+                    continue
+                for cand in st.get("candidates") or ():
+                    if not isinstance(cand, Mapping):
+                        continue
+                    dig = str(cand.get("digest") or "")
+                    if not dig or dig in out:
+                        continue
+                    prof = extract_change_profile(
+                        cand.get("changes") or (),
+                        summary=str(cand.get("summary") or ""),
+                        proposal=str(cand.get("proposal") or ""),
+                    )
+                    tags = {str(t) for t in (prof.get("mechanism_tags") or ()) if str(t)}
+                    if tags:
+                        out[dig] = tags
+    return out
+
+
+def _tradeoff_diff_mechanisms(
+    rec: Mapping[str, Any],
+    parent_mechs_by_digest: Mapping[str, set[str]],
+) -> list[str]:
+    """Return ONLY mechanisms newly introduced relative to the candidate's direct parent for TRADE_OFF_SPECIALIST."""
+
+    raw_tags = [str(t) for t in (rec.get("mechanism_tags") or ()) if str(t)]
+    if not raw_tags:
+        return []
+    self_dig = str(rec.get("digest") or "")
+    base_dig = str(rec.get("base_digest") or "")
+    parent_dig = str(rec.get("parent") or "")
+    inherited: set[str] | None = None
+    if base_dig and base_dig != self_dig and base_dig in parent_mechs_by_digest:
+        inherited = parent_mechs_by_digest[base_dig]
+    elif parent_dig and parent_dig != self_dig and parent_dig in parent_mechs_by_digest:
+        inherited = parent_mechs_by_digest[parent_dig]
+    if not inherited:
+        return raw_tags
+    return [m for m in raw_tags if m not in inherited]
+
+
 def _synthesize_deterministic_entries(
     attribution_records: Sequence[Mapping[str, Any]],
     *,
     trunk_digests: set[str],
     inherited: bool = False,
+    parent_mechs_by_digest: Mapping[str, set[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministically fold attribution records into lifecycle-managed Playbook entries by mechanism."""
 
     mech_labels, mech_to_dim = _mechanism_maps()
+    parent_map = (
+        parent_mechs_by_digest
+        if parent_mechs_by_digest is not None
+        else _parent_mechanisms_by_digest(attribution_records)
+    )
     buckets: dict[str, list[Mapping[str, Any]]] = {}
     for rec in attribution_records:
         if rec.get("early_pruned") or str(rec.get("reason") or "") == "pruned_after_replicate_0":
             continue
-        for tag in rec.get("mechanism_tags") or ():
-            buckets.setdefault(str(tag), []).append(rec)
+        tags_for_rec = (
+            _tradeoff_diff_mechanisms(rec, parent_map)
+            if str(rec.get("verdict") or "") == VERDICT_TRADE_OFF_SPECIALIST
+            else [str(t) for t in (rec.get("mechanism_tags") or ()) if str(t)]
+        )
+        for tag in tags_for_rec:
+            buckets.setdefault(tag, []).append(rec)
 
     entries: list[dict[str, Any]] = []
     for mech_id, recs in sorted(buckets.items()):
@@ -911,6 +981,7 @@ def curate_round_deltas(
         return None
     chain = build_lineage_chain(view, all_records)
     trunk = chain["trunk_digests"]
+    parent_mechs_by_digest = _parent_mechanisms_by_digest(all_records, view=view)
 
     ops: list[dict[str, Any]] = []
     for rec in round_records:
@@ -923,7 +994,12 @@ def curate_round_deltas(
             "verdict": verdict,
             "delta": round(float(rec["hidden_delta"]), 4),
         }
-        for mech_id in rec.get("mechanism_tags") or ():
+        target_mechs = (
+            _tradeoff_diff_mechanisms(rec, parent_mechs_by_digest)
+            if verdict == VERDICT_TRADE_OFF_SPECIALIST
+            else list(rec.get("mechanism_tags") or ())
+        )
+        for mech_id in target_mechs:
             eid = f"exp-{mech_id}"
             common = {
                 "id": eid,
@@ -1059,7 +1135,12 @@ def build_experience_playbook(
         else build_attribution_records(view, task_groups=task_groups, diversity=diversity)
     )
     chain = build_lineage_chain(view, own_records)
-    own_entries = _synthesize_deterministic_entries(own_records, trunk_digests=chain["trunk_digests"], inherited=False)
+    own_entries = _synthesize_deterministic_entries(
+        own_records,
+        trunk_digests=chain["trunk_digests"],
+        inherited=False,
+        parent_mechs_by_digest=_parent_mechanisms_by_digest(own_records, view=view),
+    )
 
     merged: dict[str, dict[str, Any]] = {e["id"]: e for e in own_entries}
     prior_all_records: list[dict[str, Any]] = []

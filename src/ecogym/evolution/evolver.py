@@ -2118,6 +2118,7 @@ class EvolverTools:
                  model_context: Any | None = None,
                  model_acquire_enabled: bool | None = None,
                  suite_gates: SuiteGates | None = None,
+                 incumbent_episode_probe_rate: float | None = None,
                  ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
@@ -2134,6 +2135,13 @@ class EvolverTools:
         self.relay_stage = relay_stage
         self.fast_track_active = bool(fast_track_active)
         self.suite_gates = suite_gates
+        self.incumbent_episode_probe_rate: float | None = (
+            max(0.0, min(1.0, float(incumbent_episode_probe_rate)))
+            if isinstance(incumbent_episode_probe_rate, (int, float))
+            and not isinstance(incumbent_episode_probe_rate, bool)
+            and math.isfinite(float(incumbent_episode_probe_rate))
+            else None
+        )
         self.workers = check_workers(workers)
         self.cancel = cancel
         self.pinned = pinned
@@ -3022,13 +3030,17 @@ class EvolverTools:
             own = edit_overlap(mine[1], theirs[1])
             return own, own
         raw = edit_overlap(mine[0], theirs[0])
-        if base and other_base and base != other_base and raw < 0.90:
-            # Distinct archived ancestors (e.g. climbing from g1a vs g1r1c while incumbent is still seed) may share
-            # inherited scaffolding relative to incumbent even when their own incremental edits are orthogonal.
+        if base != other_base:
+            # Distinct starting ancestors — including cold-start asymmetric pairs where base=None (incumbent seed)
+            # meets base=<archived> — share inherited scaffolding relative to the tiny seed template even when
+            # their incremental edits are orthogonal. Containment over incremental edits blocks true clones
+            # (where one copied the other's delta) while unblocking genuinely distinct incremental edits.
             mine_tpl = any(line.startswith("template/") for line in mine[1])
             their_tpl = any(line.startswith("template/") for line in theirs[1])
             if mine_tpl and their_tpl:
-                return min(raw, edit_overlap(mine[1], theirs[1])), None
+                denom = min(len(mine[1]), len(theirs[1]))
+                inc_containment = (len(mine[1] & theirs[1]) / denom) if denom > 0 else 0.0
+                return min(raw, inc_containment), None
         return raw, None
 
     def _template_overlap_eligible(
@@ -3299,6 +3311,22 @@ class EvolverTools:
                 or abs(my_mean - other_mean) < CLONAL_SIBLING_SCORE_GAP
             ):
                 return False
+        # Cold-start asymmetric bases (base=None on naive incumbent vs base=<archived> strong template):
+        # allow scaffolding overlap when verified prediction-error correlation is genuinely distinct (< 0.985).
+        base_name = self.bases.get(name)
+        base_other = self.bases.get(other)
+        if bool(base_name) != bool(base_other) and self.smoke is not None and self.incumbent is not None:
+            try:
+                inc_mean_val = self._reports_mean_score(self.incumbent_smoke())
+            except Exception:
+                inc_mean_val = None
+            if (
+                inc_mean_val is not None
+                and inc_mean_val <= COLD_START_NAIVE_LOCAL_SCORE
+                and corr is not None
+                and corr < FAMILY_ORTHOGONAL_ERR_CORR
+            ):
+                return True
         checked_inc = False
         for cand in (name, other):
             base = self.bases.get(cand)
@@ -3730,10 +3758,64 @@ class EvolverTools:
                     }
                     if not ref_probes:
                         ref_probes = self._incumbent_probe_summaries()
+                    inc_smoke_mean = self._reports_mean_score(reference)
+                    override_inc_rate: float | None = None
+                    if inc_smoke_mean is not None and inc_smoke_mean <= COLD_START_NAIVE_LOCAL_SCORE:
+                        # When incumbent is still a naive template (e.g. seed at 34.1% probe pass rate), align
+                        # check_candidate's probe floor with observed incumbent inner-loop episodes and the
+                        # suite's calibrated target (min_probe_pass_rate - 0.05) so 57%-62% low-probe templates
+                        # are blocked in 60s instead of burning full-gate episodes.
+                        tpl_rates = [
+                            float(p["probe_pass_rate"])
+                            for p in ref_probes.values()
+                            if isinstance(p, Mapping)
+                            and str(p.get("probe_status") or "").strip().lower()
+                            not in ("error", "missing", "skipped_inactive", "not_declared", "skipped_early_exit")
+                            and isinstance(p.get("probe_pass_rate"), (int, float))
+                            and not isinstance(p.get("probe_pass_rate"), bool)
+                            and math.isfinite(float(p["probe_pass_rate"]))
+                        ]
+                        inc_tpl_rate = (sum(tpl_rates) / len(tpl_rates)) if tpl_rates else None
+                        raw_min_pr = getattr(self.suite_gates, "min_probe_pass_rate", None)
+                        min_pr = (
+                            max(0.0, min(1.0, float(raw_min_pr)))
+                            if isinstance(raw_min_pr, (int, float))
+                            and not isinstance(raw_min_pr, bool)
+                            and math.isfinite(float(raw_min_pr))
+                            else None
+                        )
+                        raw_tol = getattr(self.suite_gates, "probe_regression_tol", 0.02)
+                        tol = (
+                            max(0.0, min(1.0, float(raw_tol)))
+                            if isinstance(raw_tol, (int, float))
+                            and not isinstance(raw_tol, bool)
+                            and math.isfinite(float(raw_tol))
+                            else 0.02
+                        )
+                        obs_ep_rate = self.incumbent_episode_probe_rate
+                        floor_cands = [
+                            v
+                            for v in (
+                                inc_tpl_rate,
+                                (obs_ep_rate - tol) if obs_ep_rate is not None else None,
+                                (min_pr - 0.05) if min_pr is not None else None,
+                            )
+                            if v is not None
+                        ]
+                        if floor_cands:
+                            desired_floor = max(0.0, min(1.0, max(floor_cands)))
+                            if obs_ep_rate is not None and (obs_ep_rate - tol) >= desired_floor - 1e-12:
+                                override_inc_rate = obs_ep_rate
+                            elif min_pr is not None and desired_floor < min_pr:
+                                # Pass incumbent_pass_rate so evaluate_probe_gate's (inc - tol) yields desired_floor
+                                override_inc_rate = min(min_pr - 1e-6, desired_floor + tol)
+                            else:
+                                override_inc_rate = min(1.0, desired_floor + tol)
                     probe_verdict = evaluate_probe_gate(
                         cand_task_probes,
                         self.suite_gates,
                         incumbent_probes=ref_probes or None,
+                        incumbent_pass_rate=override_inc_rate,
                     )
                     smoke["probe_gate"] = (
                         probe_verdict.to_dict()
@@ -3844,6 +3926,7 @@ class EvolverTools:
                     template_dir=staging / "template",
                     target_count=len(getattr(self.smoke.task, "targets", ())),
                     mode_b=self._model_tools_enabled(),
+                    evals_map=cand_evals,
                 ))
                 task_ids = [bench.task.id for bench in all_benches]
                 sig = _template_signature(reports, task_ids)
@@ -5030,17 +5113,25 @@ class EvolverTools:
                 total_seconds_cap=total_seconds_cap,
                 run_probes=run_probes,
             )
+            ast_feat_warns = _template_feature_bug_warnings(template)
         finally:
             shutil.rmtree(folder, ignore_errors=True)
         res = self._screen_result(name, reports, reference, task_groups=task_groups)
         if cand_dig:
             res["template_digest"] = cand_dig[:12]
         res["cached"] = bool(was_cached)
-        if res.get("status") == "ok" and cand_dig and inc_evals:
-            cand_evals = self._get_cached_evals(LOCAL_STAGE, cand_dig, active)
+        cand_evals = (
+            self._get_cached_evals(LOCAL_STAGE, cand_dig, active)
+            if (res.get("status") == "ok" and cand_dig)
+            else None
+        )
+        if cand_evals and inc_evals:
             ec = multi_task_error_correlation(cand_evals, inc_evals)
             if ec is not None:
                 res["err_corr"] = round(ec, 4)
+        feat_warns = [*ast_feat_warns, *_report_feature_degeneracy_warnings(reports, cand_evals)]
+        if feat_warns:
+            res["feature_warnings"] = list(dict.fromkeys(feat_warns))[:4]
         return res, cand_dig
 
     @staticmethod
@@ -5719,6 +5810,16 @@ class EvolverTools:
                         "stage": MAX_STAGE_STANDALONE,
                     }
                 if tasks_map:
+                    series_parts_multi: list[dict[str, Any]] = []
+                    for _tid in sorted(tasks_map):
+                        t_it = next((x for x in prefix_items if str(x.get("task_id")) == _tid), {})
+                        t_sp = dict(t_it.get("spec") or {})
+                        series_parts_multi.append({
+                            "step": str(t_it.get("step") or t_sp.get("step") or "").strip(),
+                            "horizons": sorted({int(h) for h in (t_sp.get("horizons") or horizons_sorted)}),
+                            "season_steps": int(t_sp.get("season_steps") or 1),
+                        })
+                    primary_spec["series_partitions"] = series_parts_multi
                     resolved_schema["channel_independent"] = False
                     resolved_schema["shared_targets"] = list(shared_targets)
                     resolved_schema["shared_exog"] = list(shared_exog)
@@ -5783,6 +5884,7 @@ class EvolverTools:
 
             action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, max_action_cols)) if use_role_future else 1
             histories: list[np.ndarray] = []
+            series_partitions: list[dict[str, Any]] = []
             for spec, vals, col_idx, ex_order, buckets_i, fit_fut_i, fut_buckets_i in seq_prepared:
                 extra_blocks: list[np.ndarray] = []
                 if use_role_exog and buckets_i is not None:
@@ -5791,6 +5893,11 @@ class EvolverTools:
                     extra_blocks.append(
                         _role_future_series(vals, fit_fut_i, fut_buckets_i, action_slots=action_future_slots)
                     )
+                part_meta = {
+                    "step": str(spec.get("step") or "").strip(),
+                    "horizons": sorted({int(h) for h in (spec.get("horizons") or horizons_sorted)}),
+                    "season_steps": int(spec.get("season_steps") or 1),
+                }
                 for t_name in spec.get("targets") or ():
                     if t_name in col_idx:
                         parts = [vals[:, [col_idx[t_name]]].copy()]
@@ -5798,6 +5905,7 @@ class EvolverTools:
                             parts.append(vals[:, ex_order].copy())
                         parts.extend(extra_blocks)
                         histories.append(np.concatenate(parts, axis=1))
+                        series_partitions.append(dict(part_meta))
             if not histories:
                 raise ToolError("insufficient calibration_fit_prefix history for sequence standalone training")
             resolved_schema["channel_independent"] = True
@@ -5813,7 +5921,11 @@ class EvolverTools:
                 resolved_schema["column_agnostic"] = True
             return {
                 "histories": histories,
-                "spec": {"targets": ["y"], "horizons": horizons_sorted},
+                "spec": {
+                    "targets": ["y"],
+                    "horizons": horizons_sorted,
+                    "series_partitions": series_partitions,
+                },
                 "stage": MAX_STAGE_STANDALONE,
             }, True, resolved_schema
 
@@ -6492,7 +6604,12 @@ class EvolverTools:
                 "            res = ecogym_models.predict_artifact(\n"
                 "                ARTIFACT_DIGEST,\n"
                 "                {'history_tail': arr},\n"
-                "                spec={'targets': ['y'], 'horizons': horizons},\n"
+                "                spec={\n"
+                "                    'targets': ['y'],\n"
+                "                    'horizons': horizons,\n"
+                "                    'step': self.spec.get('step', ''),\n"
+                "                    'season_steps': self.spec.get('season_steps', 1),\n"
+                "                },\n"
                 "            )\n"
                 "            out[t_name] = list(res['y'])\n"
                 "        return out\n"
@@ -8662,10 +8779,314 @@ def _template_ast_guardrail_warnings(template_dir: Path) -> list[str]:
     return warnings
 
 
+_STDERR_NAN_WARN_RE = re.compile(
+    r"(?:All-NaN\s+(?:slice|axis)|Mean\s+of\s+empty\s+slice|Degrees\s+of\s+freedom\s*<=\s*0"
+    r"|invalid\s+value\s+encountered|divide\s+by\s+zero)",
+    re.IGNORECASE,
+)
+_RUNPOS_VAR_RE = re.compile(r"(?:^|_)(?:run_?pos|pos_in_run|well_?pos|seg_?pos|run_?age|well_?age)(?:$|_)", re.I)
+
+
+def _const_num(node: ast.AST) -> float | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.USub, ast.UAdd))
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, (int, float))
+        and not isinstance(node.operand.value, bool)
+    ):
+        val = float(node.operand.value)
+        return -val if isinstance(node.op, ast.USub) else val
+    return None
+
+
+def _template_feature_bug_warnings(template_dir: Path | None) -> list[str]:
+    """Static AST diagnostics for silent NaN / constant-clipped template feature bugs."""
+
+    if template_dir is None or not template_dir.is_dir():
+        return []
+    py_files = sorted(
+        p for p in template_dir.rglob("*.py")
+        if p.is_file()
+        and not p.is_symlink()
+        and "__pycache__" not in p.relative_to(template_dir).parts
+        and p.relative_to(template_dir).as_posix() != "ecotk/backtest.py"
+    )
+    if not py_files:
+        return []
+    parsed: list[tuple[str, str, ast.Module]] = []
+    any_future_pairings_ref = False
+    for path in py_files:
+        rel = path.relative_to(template_dir).as_posix()
+        try:
+            src = path.read_text(encoding="utf-8", errors="replace")[:300_000]
+            tree = ast.parse(src, filename=rel)
+        except (OSError, SyntaxError):
+            continue
+        if "future_pairings" in src:
+            any_future_pairings_ref = True
+        parsed.append((rel, src, tree))
+
+    found: list[str] = []
+    seen_tags: set[str] = set()
+    for rel, _src, tree in parsed:
+        for node in ast.walk(tree):
+            # 1) Inverted future_pairings iteration: future_pairings maps future_col -> past_col
+            if isinstance(node, ast.For) and isinstance(node.target, ast.Tuple) and len(node.target.elts) == 2:
+                k_node, v_node = node.target.elts
+                if (
+                    isinstance(k_node, ast.Name)
+                    and isinstance(v_node, ast.Name)
+                    and isinstance(node.iter, ast.Call)
+                    and isinstance(node.iter.func, ast.Attribute)
+                    and node.iter.func.attr == "items"
+                    and "pairing" in ast.unparse(node.iter.func.value).lower()
+                ):
+                    kn, vn = k_node.id.lower(), v_node.id.lower()
+                    if any(tok in kn for tok in ("past", "hist", "obs")) and "fut" in vn:
+                        tag = f"inv_pairings_for:{rel}"
+                        if tag not in seen_tags:
+                            seen_tags.add(tag)
+                            found.append(
+                                f"特征静默 NaN 风险：`template/{rel}` 遍历 `future_pairings.items()` 时解包为 "
+                                f"`({k_node.id}, {v_node.id})`——`spec['future_pairings']` 的映射方向是 "
+                                "`future_col -> past_col`（键为未来列、值为历史列），"
+                                "反转会导致已知未来差分列 100% NaN。"
+                            )
+
+            # 2) Inverted future_pairings.get(past_col) lookup
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get"
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and "pairing" in ast.unparse(node.func.value).lower()
+            ):
+                arg_nm = node.args[0].id.lower()
+                if any(tok in arg_nm for tok in ("past", "hist", "obs")) and "fut" not in arg_nm:
+                    tag = f"inv_pairings_get:{rel}"
+                    if tag not in seen_tags:
+                        seen_tags.add(tag)
+                        found.append(
+                            f"特征静默 NaN 风险：`template/{rel}` 使用历史列名 `{node.args[0].id}` 查询 "
+                            "`future_pairings.get(...)`——`future_pairings` 的键是未来列名（`future_col -> past_col`），"
+                            "用历史列名查询将始终返回 None 导致未来特征失效。"
+                        )
+
+            # 3) Constant / degenerate clip bounds or tiny-capped runpos feature
+            if isinstance(node, ast.Call):
+                cname = (
+                    node.func.attr
+                    if isinstance(node.func, ast.Attribute)
+                    else (node.func.id if isinstance(node.func, ast.Name) else "")
+                )
+                if cname == "clip":
+                    is_method = isinstance(node.func, ast.Attribute) and not (
+                        isinstance(node.func.value, ast.Name) and node.func.value.id in ("np", "numpy")
+                    )
+                    target_expr = node.func.value if is_method else (node.args[0] if node.args else None)
+                    bound_args = node.args if is_method else node.args[1:]
+                    lo_val = _const_num(bound_args[0]) if len(bound_args) >= 1 else None
+                    hi_val = _const_num(bound_args[1]) if len(bound_args) >= 2 else None
+                    for kw in node.keywords:
+                        if kw.arg in ("a_min", "min", "lower"):
+                            lo_val = _const_num(kw.value)
+                        elif kw.arg in ("a_max", "max", "upper"):
+                            hi_val = _const_num(kw.value)
+                    if lo_val is not None and hi_val is not None and lo_val >= hi_val:
+                        tag = f"const_clip:{rel}"
+                        if tag not in seen_tags:
+                            seen_tags.add(tag)
+                            found.append(
+                                f"常量截断特征告警：`template/{rel}` 存在退化裁剪 `clip(..., {lo_val:g}, {hi_val:g})`"
+                                "（下界 ≥ 上界），输出恒为常数。"
+                            )
+                    elif (
+                        target_expr is not None
+                        and isinstance(target_expr, ast.Name)
+                        and _RUNPOS_VAR_RE.search(target_expr.id)
+                        and hi_val is not None
+                        and hi_val <= 2.0
+                    ):
+                        tag = f"runpos_clip:{rel}:{target_expr.id}"
+                        if tag not in seen_tags:
+                            seen_tags.add(tag)
+                            found.append(
+                                f"常量截断特征告警：`template/{rel}` 将轨迹位置特征 `{target_expr.id}` "
+                                f"裁剪上限设为极小常数 `{hi_val:g}`，"
+                                "导致大部分有效步被压平为常数特征，失去阶段分辨能力。"
+                            )
+                elif cname == "min" and len(node.args) == 2:
+                    a0, a1 = node.args
+                    var_nm = a0.id if isinstance(a0, ast.Name) else (a1.id if isinstance(a1, ast.Name) else "")
+                    cap_v = _const_num(a1) if isinstance(a0, ast.Name) else _const_num(a0)
+                    if var_nm and _RUNPOS_VAR_RE.search(var_nm) and cap_v is not None and cap_v <= 2.0:
+                        tag = f"runpos_min:{rel}:{var_nm}"
+                        if tag not in seen_tags:
+                            seen_tags.add(tag)
+                            found.append(
+                                f"常量截断特征告警：`template/{rel}` 使用 `min({var_nm}, {cap_v:g})` "
+                                "将轨迹位置特征过早截断为常数，请放宽截断上限或按轨迹长度归一化。"
+                            )
+
+            # 4) Direct future[col] - history[col] without consulting future_pairings anywhere
+            if (
+                not any_future_pairings_ref
+                and isinstance(node, ast.BinOp)
+                and isinstance(node.op, ast.Sub)
+                and isinstance(node.left, ast.Subscript)
+                and isinstance(node.right, ast.Subscript)
+                and isinstance(node.left.value, ast.Name)
+                and isinstance(node.right.value, ast.Name)
+            ):
+                lv, rv = node.left.value.id.lower(), node.right.value.id.lower()
+                if (
+                    ("fut" in lv and any(tok in rv for tok in ("hist", "past")))
+                    and ast.dump(node.left.slice) == ast.dump(node.right.slice)
+                ):
+                    tag = f"direct_fut_sub:{rel}"
+                    if tag not in seen_tags:
+                        seen_tags.add(tag)
+                        found.append(
+                            f"特征静默 NaN 风险：`template/{rel}` 直接用相同列名做 `future[col] - history[col]` "
+                            "但未读取 `spec.get('future_pairings')`；"
+                            "当未来预报列与历史观测列命名不同时将全部缺失或静默退化。"
+                        )
+    return found[:4]
+
+
+def _report_feature_degeneracy_warnings(
+    reports: Mapping[str, Mapping[str, Any]],
+    evals_map: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Runtime diagnostics for silent NaN stderr warnings, constant/bound-clipped predictions, and per-task fallback."""
+
+    found: list[str] = []
+    stderr_nan_tasks: list[str] = []
+    zero_skill_tasks: list[str] = []
+    active_skill_tasks = 0
+    for tid, rep in sorted(reports.items()):
+        if not isinstance(rep, Mapping):
+            continue
+        stderr_txt = str(rep.get("stderr") or "")
+        if stderr_txt and _STDERR_NAN_WARN_RE.search(stderr_txt):
+            stderr_nan_tasks.append(tid)
+        cells = rep.get("cells") or ()
+        if rep.get("status") == "ok" and cells:
+            skills = [
+                abs(float(c["skill"]))
+                for c in cells
+                if isinstance(c, Mapping)
+                and isinstance(c.get("skill"), (int, float))
+                and math.isfinite(float(c["skill"]))
+            ]
+            if skills:
+                if max(skills) < 1e-6:
+                    zero_skill_tasks.append(tid)
+                elif max(skills) >= 0.01:
+                    active_skill_tasks += 1
+    if stderr_nan_tasks:
+        shown = "、".join(f"`{t}`" for t in stderr_nan_tasks[:3])
+        found.append(
+            f"静默 NaN/空切片运行警告：{shown} 的 stderr 出现 NumPy/pandas "
+            "`All-NaN / Mean of empty slice / invalid value` 告警，"
+            "表明部分特征或 `future_pairings` 列全为 NaN，请核查列名映射与缺失填充。"
+        )
+    if zero_skill_tasks and active_skill_tasks > 0:
+        shown = "、".join(f"`{t}`" for t in zero_skill_tasks[:3])
+        found.append(
+            f"分任务静默回退基线：{shown} 所有计分格本地技能均为 0.000（其他任务已建模生效），"
+            "常见原因为该域特征全 NaN、列名不匹配或异常被静默吞掉。"
+        )
+    if evals_map:
+        const_cells: list[str] = []
+        clipped_cells: list[str] = []
+        for tid, ev in sorted(evals_map.items()):
+            stage = getattr(ev, "stage", None)
+            pred = getattr(ev, "predicted", None)
+            obs = getattr(stage, "observed", None)
+            clipped = getattr(ev, "clipped", None)
+            if stage is None or pred is None or obs is None:
+                continue
+            pred_arr = np.asarray(pred, dtype=float)
+            obs_arr = np.asarray(obs, dtype=float)
+            n_orig = int(getattr(stage, "size", 0) or (pred_arr.shape[1] if pred_arr.ndim == 2 else 0))
+            if pred_arr.ndim != 2 or obs_arr.shape != pred_arr.shape or n_orig < 8:
+                continue
+            for ci, cell in enumerate(getattr(stage, "cells", ()) or ()):
+                p_row = pred_arr[ci]
+                o_row = obs_arr[ci]
+                fin = np.isfinite(p_row) & np.isfinite(o_row)
+                if int(fin.sum()) < 8:
+                    continue
+                if float(np.std(p_row[fin])) <= 1e-10 and float(np.std(o_row[fin])) > 1e-4:
+                    const_cells.append(f"{tid}:{cell.key}")
+                if clipped is not None and ci < len(clipped) and float(clipped[ci]) / float(n_orig) >= 0.30:
+                    clipped_cells.append(f"{tid}:{cell.key}({float(clipped[ci]) / float(n_orig):.0%})")
+        if const_cells:
+            found.append(
+                f"常量预测输出告警：{', '.join(const_cells[:3])} 预测值在全部起点完全为常数（std≈0），"
+                "请检查特征截断、常数归一化或异常回退逻辑。"
+            )
+        if clipped_cells:
+            found.append(
+                f"高频边界截断告警：{', '.join(clipped_cells[:3])} 超过 30% 预测点触发物理界限截断，"
+                "请检查外推尺度、残差方向或异常特征值。"
+            )
+    return found[:4]
+
+
+def _observed_incumbent_episode_probe_rate(view: Mapping[str, Any], incumbent_digest: str) -> float | None:
+    """Extract the most recent observed incumbent episode counterfactual probe pass rate from ``view``."""
+
+    if not isinstance(view, Mapping) or not incumbent_digest:
+        return None
+    for round_ in reversed(view.get("rounds") or ()):
+        if not isinstance(round_, Mapping):
+            continue
+        # 1) Direct incumbent episode probe summaries on this incumbent digest
+        ep_rates: list[float] = []
+        for ep in round_.get("episodes") or ():
+            if not isinstance(ep, Mapping):
+                continue
+            if ep.get("role") != "incumbent" or ep.get("harness") != incumbent_digest:
+                continue
+            psum = ep.get("probes")
+            if not isinstance(psum, Mapping):
+                continue
+            st = str(psum.get("probe_status") or "").strip().lower()
+            if st in ("error", "missing", "skipped_inactive", "not_declared", "skipped_early_exit"):
+                continue
+            r = psum.get("probe_pass_rate")
+            if isinstance(r, (int, float)) and not isinstance(r, bool) and math.isfinite(float(r)):
+                ep_rates.append(max(0.0, min(1.0, float(r))))
+        if ep_rates:
+            return round(float(sum(ep_rates) / len(ep_rates)), 4)
+        # 2) SuiteDecision.incumbent_probe_pass_rate from compared candidates against this incumbent
+        if str(round_.get("incumbent") or "") == incumbent_digest:
+            dec_rates: list[float] = []
+            for cand in round_.get("candidates") or ():
+                if not isinstance(cand, Mapping):
+                    continue
+                dec = cand.get("decision")
+                if not isinstance(dec, Mapping):
+                    continue
+                r = dec.get("incumbent_probe_pass_rate")
+                if isinstance(r, (int, float)) and not isinstance(r, bool) and math.isfinite(float(r)):
+                    dec_rates.append(max(0.0, min(1.0, float(r))))
+            if dec_rates:
+                return round(float(sum(dec_rates) / len(dec_rates)), 4)
+    return None
+
+
 def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, dict[str, Any]], *, main: str,
                       predictor_changed: bool = True, runtime_changed: bool = False,
                       template_dir: Path | None = None, target_count: int = 0,
-                      mode_b: bool = False) -> list[str]:
+                      mode_b: bool = False,
+                      evals_map: Mapping[str, Any] | None = None) -> list[str]:
     """What a changed template's check runs (judge reports by task, ``main`` first) suggest is wrong, without
     blocking the candidate; ``reference`` holds the incumbent template's status and score by task."""
 
@@ -8687,6 +9108,8 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
     if template_dir is not None:
         found.extend(template_structure_warnings(template_dir, target_count=target_count))
         found.extend(_template_ast_guardrail_warnings(template_dir))
+        found.extend(_template_feature_bug_warnings(template_dir))
+    found.extend(_report_feature_degeneracy_warnings(reports, evals_map))
     if predictor_changed and template_dir is not None and (template_dir / "predictor.py").is_file():
         pred_src = _read_text(template_dir / "predictor.py", 200_000)
         lines = pred_src.splitlines()
@@ -9107,10 +9530,12 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
           model_context: Any | None = None, has_model_artifacts: bool = False,
           has_model_trainers: bool = False, model_artifact_count: int | None = None,
           has_acquired_resources: bool = False, model_acquire_enabled: bool | None = None,
-          stagnant_rounds: int = 0) -> str:
+          stagnant_rounds: int = 0,
+          tested_trainers: Sequence[str] = (),
+          acquired_resource_count: int | None = None) -> str:
     gates = suite.gates
     confidence = adjusted_confidence(gates.confidence, len(names))
-    critical = signed_rank_critical(len(tasks), (1 - confidence) / 2) if gates.test == "signed_rank" else -1
+    critical = signed_rank_critical(len(tasks), 1.0 - confidence) if gates.test == "signed_rank" else -1
     if len(tasks) < 3:
         interval_text = "任务少于 3 个时区间由分层自助法给出（依次重抽任务、回合和天），只反映任务内的随机差异。"
         rank_rule = ""
@@ -9196,7 +9621,9 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         enabled_tr = (
             [
                 mid for mid in TRAINER_CATALOG
-                if model_context.is_model_allowed(mid, category="trainer") and _is_usable(mid)
+                if TRAINER_CATALOG[mid].supported
+                and model_context.is_model_allowed(mid, category="trainer")
+                and _is_usable(mid)
             ]
             if training_on
             else []
@@ -9205,6 +9632,37 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
             int(model_artifact_count)
             if model_artifact_count is not None
             else (1 if has_model_artifacts else 0)
+        )
+        tested_tr_set = {str(t).strip() for t in (tested_trainers or ()) if str(t).strip()}
+        untested_generic_trainers = [
+            mid for mid in enabled_tr if mid != "builtin_ridge_mlp" and mid not in tested_tr_set
+        ]
+        untested_trainer_lines = (
+            [
+                "- **尚未测试的就绪通用 GPU/树训练器**（内置序列训练器已升级为裁判基线残差 + 结构零延续 + "
+                "步长/时距分区 + 线性未来控制跳连，可直接经 `train_standalone_model` / "
+                "`fit_sequence` / `fit_tabular` 评测或与自定义脚本对照）："
+                f"`{', '.join(untested_generic_trainers[:10])}`。",
+            ]
+            if (training_on and untested_generic_trainers)
+            else []
+        )
+        eff_acq_count = (
+            int(acquired_resource_count)
+            if acquired_resource_count is not None
+            else (1 if has_acquired_resources else 0)
+        )
+        zero_acquire_lines = (
+            [
+                "- **宿主动态获取工具提醒（当前已获取资源数 = 0）**：本运行已开启按需动态获取能力，"
+                "截至目前尚未调用过 `install_model_package` 或 `download_model_weights`。"
+                "环境未预下载任何外部模型权重；若你在调研证据（`METHOD_RESEARCH.md`）中"
+                "发现值得对比或离线微调的开源框架/公开权重，可自主调用 `install_model_package` 与 "
+                "`download_model_weights` 获取并在无网 GPU 沙箱内离线封装或微调，"
+                "也完全可继续从零设计并训练新架构（两条路径完全平等，由实证结果决定）。",
+            ]
+            if (acquire_on and eff_acq_count == 0)
+            else []
         )
         if pretrained_on:
             gen2_ablation_lines = (
@@ -9272,6 +9730,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 "`screen_templates` 与**无该制品的基线模板**成对消融（可结合因果分段块 OOF 融合对照）；"
                 "若未能带来稳定净增益，果断从 `template/model_tools.json` 移除，切勿强行保留。",
                 *gen2_ablation_lines,
+                *untested_trainer_lines,
+                *zero_acquire_lines,
                 "- **数据形态分工（长连续序列 TSFM vs 短轨迹面板 TabFM）**：",
                 "  - **长连续时序任务**（连续数百步以上）：优先探测 `chronos3_cov`"
                 "（配 `max_covariates=8`，已知未来任务自动 "
@@ -9438,6 +9898,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 "都须在 `variants/` 中用 `screen_templates` 与无该组件基线成对消融，并确保反事实探针合规；"
                 "无稳定净增益则果断移除。",
                 *gen2_ablation_lines,
+                *untested_trainer_lines,
+                *zero_acquire_lines,
                 "- **模板内 `ecogym_models` 自主建模 API**"
                 "（在 `template/predictor.py` 中直接 `import ecogym_models`）：",
                 "  1. `fit_custom_model(script_source, history, spec, *, future=None, config=None, "
@@ -10663,6 +11125,13 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     # assembly overhead never subtracts from the evolver's allotted minutes.
     deadline = gateway.deadline = clock.now() + base_budget
     deadline_fn = getattr(gateway, "effective_deadline", None)
+    tested_trainers_run = sorted({
+        str(a.get("trainer") or "").strip()
+        for a in (view.get("model_artifacts") or ())
+        if isinstance(a, Mapping) and str(a.get("trainer") or "").strip()
+    })
+    acquired_res_count = len([r for r in (view.get("acquired_resources") or ()) if isinstance(r, Mapping)])
+    inc_ep_probe_rate = _observed_incumbent_episode_probe_rate(view, incumbent.digest)
     (work / "EVOLVE.md").write_text(brief(
         generation=generation, suite=suite, tasks=tasks, benches=benches, names=names, repeats=repeats,
         episode_minutes=episode_minutes, episode_tokens=episode_tokens, model=model, incumbent=incumbent,
@@ -10681,6 +11150,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         has_acquired_resources=has_acquired_resources,
         model_acquire_enabled=mode_b_acquire_on,
         stagnant_rounds=stagnant,
+        tested_trainers=tested_trainers_run,
+        acquired_resource_count=acquired_res_count,
     ), encoding="utf-8")
     events = Events(
         ledger_path, run_id,
@@ -10711,7 +11182,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          fast_track_active=bool(fast_track_note),
                          model_context=model_context if mode_b else None,
                          model_acquire_enabled=mode_b_acquire_on if mode_b else None,
-                         suite_gates=suite.gates if suite is not None else None)
+                         suite_gates=suite.gates if suite is not None else None,
+                         incumbent_episode_probe_rate=inc_ep_probe_rate)
     for candidate, base_lbl in seeded_bases.items():
         tools.bases[candidate] = base_lbl
         if candidate in seeded_scopes:

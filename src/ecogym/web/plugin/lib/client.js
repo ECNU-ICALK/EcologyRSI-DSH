@@ -3054,11 +3054,11 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       if (req <= 1 || test !== "signed_rank" || n < 3 || !isNum(conf) || !(conf > 0 && conf < 1)) return req;
       const critOf = (k) => {
         const mapped = criticalTable?.[String(k)];
-        return Number.isInteger(mapped) ? mapped : signedRankCritical(n, (1 - conf) / (2 * k));
+        return Number.isInteger(mapped) ? mapped : signedRankCritical(n, (1 - conf) / k);
       };
       const cBest = critOf(1);
       if (cBest < 0) return req; // compare_suite falls back to tasks_t whenever even k=1 cannot run signed_rank
-      if (cBest === 0) return 1;
+      if (n <= 8 || cBest === 0) return 1;
       const targetC = cBest >= 2 ? 2 : 1;
       for (let k = req; k >= 1; k -= 1) {
         if (critOf(k) >= targetC) return k;
@@ -3287,8 +3287,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       };
       const maxComparedInRound = Math.max(0, ...rounds.map((r) => roundActualK(r)));
       const effectiveK = maxComparedInRound || plannedFinalK;
-      const srCrit1 = isSignedRank && tasks.length >= 3 ? signedRankCritical(tasks.length, (1 - confidence) / 2) : null;
-      const srTail = (1 - confidence) / (2 * effectiveK);
+      const srCrit1 = isSignedRank && tasks.length >= 3 ? signedRankCritical(tasks.length, 1 - confidence) : null;
+      const srTail = (1 - confidence) / effectiveK;
       const srCritical = isSignedRank && tasks.length >= 3 && srCrit1 !== null && srCrit1 >= 0
         ? signedRankCritical(tasks.length, srTail)
         : null;
@@ -3506,7 +3506,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           ? nearMisses.filter((item) => {
             if (item.decision?.basis && item.decision.basis !== "tasks_signed_rank") return false;
             const roundK = roundActualK(item.round) || effectiveK;
-            return signedRankCritical(tasks.length, (1 - confidence) / (2 * roundK)) === 0;
+            return signedRankCritical(tasks.length, (1 - confidence) / roundK) === 0;
           })
           : [];
         const focusPool = cliffMisses.length ? cliffMisses : nearMisses;
@@ -4810,7 +4810,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       enabled_models: [],
       model_device: "auto",
       model_train_seconds: 300,
-      model_max_trains_per_gen: 3,
+      model_max_trains_per_gen: 4,
     };
     const MODEL_TOOL_STATUS = {
       ready: ["就绪", "success"],
@@ -4911,7 +4911,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         : (pretrainedOn ? "后端全部已就绪模型工具" : "通用算子底座（不预下载任何模型）");
       const device = config.model_device || "auto";
       const trainSec = isNum(Number(config.model_train_seconds)) ? Number(config.model_train_seconds) : 300;
-      const maxTrains = isNum(Number(config.model_max_trains_per_gen)) ? Number(config.model_max_trains_per_gen) : 3;
+      const maxTrains = isNum(Number(config.model_max_trains_per_gen)) ? Number(config.model_max_trains_per_gen) : 4;
       return `模型工具与独立训练模式（${modes.join(" + ") || "未选子模式"}）· 工具池：${poolText} · 设备 ${device}，单次训练 ≤ ${trainSec}s，每代 ≤ ${maxTrains} 次`;
     }
 
@@ -5665,7 +5665,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 min: 0,
                 max: 20,
                 step: 1,
-                value: values.model_max_trains_per_gen ?? 3,
+                value: values.model_max_trains_per_gen ?? 4,
                 onChange: (event) => setValues((old) => ({ ...old, model_max_trains_per_gen: event.target.value })),
               }),
               h("small", null, "限制每代发起独立训练的次数，防止挤占普通 Harness 进化预算（默认 3 次）。"))))) : null);
@@ -5744,7 +5744,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const n = suite?.train?.length || 0;
       if (suite?.gates?.test !== "signed_rank" || n < 3) return null;
       const conf = isNum(suite?.gates?.confidence) ? suite.gates.confidence : 0.95;
-      return signedRankCritical(n, (1 - conf) / (2 * req));
+      return signedRankCritical(n, (1 - conf) / req);
     }
 
     /** A signed-rank suite's gate in words for k candidates a round; "" for a t-interval suite or one that cannot pass. */
@@ -5768,7 +5768,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             : "每个版本每个任务只有 1 个回合时，单任务否决不起作用。");
       }
       const c1 = suite?.gates?.test === "signed_rank" && (suite.train?.length || 0) >= 3
-        ? (rankCritical(suite, 1) ?? signedRankCritical(suite.train.length, (1 - (suite.gates?.confidence ?? 0.95)) / 2))
+        ? (rankCritical(suite, 1) ?? signedRankCritical(suite.train.length, 1 - (suite.gates?.confidence ?? 0.95)))
         : null;
       if (c1 !== null && c1 >= 0 && rankCritical(suite, k) !== null) {
         return `${head}${k || 1} 个候选时，这个任务组的训练任务太少，符号秩检验通不过；请减少每代的候选数。`;
@@ -6117,7 +6117,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const rs = relayCount(values);
       const conf = suite?.gates?.confidence ?? 0.95;
       const isSignedRank = suite?.gates?.test === "signed_rank" && n >= 3;
-      const srCrit1 = isSignedRank ? (rankCritical(suite, 1) ?? signedRankCritical(n, (1 - conf) / 2)) : null;
+      const srCrit1 = isSignedRank ? (rankCritical(suite, 1) ?? signedRankCritical(n, 1 - conf)) : null;
       const srActive = isSignedRank && srCrit1 !== null && srCrit1 >= 0;
       const finalK = k > 0 && rs > 1
         ? effectiveRelayFinalists(k, {
@@ -6128,10 +6128,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         })
         : k;
       const srCritRaw = srActive && k >= 1
-        ? (rankCritical(suite, k) ?? signedRankCritical(n, (1 - conf) / (2 * k)))
+        ? (rankCritical(suite, k) ?? signedRankCritical(n, (1 - conf) / k))
         : null;
       const srCrit = srActive && finalK >= 1
-        ? (rankCritical(suite, finalK) ?? signedRankCritical(n, (1 - conf) / (2 * finalK)))
+        ? (rankCritical(suite, finalK) ?? signedRankCritical(n, (1 - conf) / finalK))
         : null;
       const beamW = Math.max(1, Math.min(4, Math.trunc(Number(values.beam_width) || 1)));
       const rcManual = Math.max(0, Math.trunc(Number(values.relay_candidates) || 0));

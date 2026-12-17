@@ -73,6 +73,9 @@ STRONG_START_FLOOR = 0.05  # start_score threshold below which full REPLACE_MARG
 HEADROOM_MARGIN_SCALE = 0.048  # margin = clip(0.020 - 0.048 * max(0, start_score - 0.05), 0.008, 0.020)
 LADDER_FREE_EVALS = 3  # first N distinct healthy local evaluations incur zero adaptive-query penalty
 LADDER_STEP_PENALTY = 0.0025  # extra margin per distinct healthy query beyond LADDER_FREE_EVALS (The Ladder)
+LADDER_STRONG_START_SCORE = 0.15  # strong-template threshold with gentler Ladder & pre-fold micro-noise tolerance
+LADDER_STRONG_FREE_EVALS = 5  # extra free evaluations when iterating atop a strong (>= 0.15) template
+LADDER_STRONG_STEP_PENALTY = 0.001  # softened Ladder query penalty on strong starts (>= 0.15)
 LADDER_MAX_PENALTY = 0.015
 SINGLE_WINDOW_SELECTION = "single_window/1"
 BEST_LOCAL_SELECTION = "best_local/1"
@@ -90,6 +93,8 @@ MIN_BLOCKS = 2 * WINDOW_COUNT
 WINDOW_LOSS_CAP = 0.02
 WALK_FORWARD_MEAN_MARGIN = 0.015
 WALK_FORWARD_PRE_FLOOR = 0.0
+WALK_FORWARD_PRE_MICRO_NOISE_FLOOR = -0.005  # micro pre-fold wobble tolerance when wf_delta >= eff_mean_margin
+WALK_FORWARD_PRE_STRONG_NOISE_FLOOR = -0.008  # slightly wider micro pre-fold noise floor on strong starts (>= 0.15)
 WALK_FORWARD_PRE_NOISE_FLOOR = -0.015  # bounded pre-fold noise tolerance when two-fold gain clears full margin
 WALK_FORWARD_HORIZON_CAP = 0.05
 WALK_FORWARD_WINDOW_LOSS_CAP = 0.025
@@ -362,14 +367,25 @@ def effective_replace_margin(start_score: float | None, unique_evals: int = 0) -
     Relaxes smoothly from ``REPLACE_MARGIN`` (0.020) at naive/weak starts (``start_score <= 0.05``) down to
     ``MIN_REPLACE_MARGIN`` (0.008) across realistic strong-template skill levels (``0.05 -> 0.30``), while keeping
     walk-forward pre-fold/window/horizon guards and Ladder query penalties intact to deter test-on-gate p-hacking.
+    On strong starts (``start_score >= 0.15``), grants ``LADDER_STRONG_FREE_EVALS`` (5) free queries and softens
+    the per-query step penalty to ``LADDER_STRONG_STEP_PENALTY`` (0.001) to avoid choking legitimate refinement.
     """
 
     if start_score is None or not math.isfinite(start_score):
         base = REPLACE_MARGIN
+        free_evals = LADDER_FREE_EVALS
+        step_penalty = LADDER_STEP_PENALTY
     else:
-        excess = max(0.0, float(start_score) - STRONG_START_FLOOR)
+        s_val = float(start_score)
+        excess = max(0.0, s_val - STRONG_START_FLOOR)
         base = max(MIN_REPLACE_MARGIN, min(REPLACE_MARGIN, REPLACE_MARGIN - HEADROOM_MARGIN_SCALE * excess))
-    penalty = min(LADDER_MAX_PENALTY, LADDER_STEP_PENALTY * max(0, int(unique_evals) - LADDER_FREE_EVALS))
+        if s_val >= LADDER_STRONG_START_SCORE:
+            free_evals = LADDER_STRONG_FREE_EVALS
+            step_penalty = LADDER_STRONG_STEP_PENALTY
+        else:
+            free_evals = LADDER_FREE_EVALS
+            step_penalty = LADDER_STEP_PENALTY
+    penalty = min(LADDER_MAX_PENALTY, step_penalty * max(0, int(unique_evals) - free_evals))
     return round(base + penalty, 6)
 
 
@@ -380,10 +396,14 @@ def selection_rule_text(policy: str) -> str:
         return (
             f"候选须完成本地检验并覆盖所有计分格；相对有效起始程序，近期本地窗口总分须提高至少有效替换门槛"
             f"（常规 {REPLACE_MARGIN:g}，强模板按剩余空间适度放宽至最低 {MIN_REPLACE_MARGIN:g}，"
-            f"前 {LADDER_FREE_EVALS} 次不同代码检验免费，超出后每次 +{LADDER_STEP_PENALTY:g} 防刷分惩罚）、"
+            f"常规前 {LADDER_FREE_EVALS} 次免费/超出 +{LADDER_STEP_PENALTY:g}，"
+            f"强模板 ≥ {LADDER_STRONG_START_SCORE:g} 前 {LADDER_STRONG_FREE_EVALS} 次免费/"
+            f"超出 +{LADDER_STRONG_STEP_PENALTY:g} 防刷分惩罚）、"
             f"3 个子窗口均无严重退化（常规 ≥ -{WALK_FORWARD_WINDOW_LOSS_CAP:g}，"
             f"极小样本子窗按 1/√n 自适应放宽至最多 -{WALK_FORWARD_SMALL_WINDOW_LOSS_CAP:g}）、"
             f"在拟合期内部留出的更早因果前滚折上不退化（≥ {WALK_FORWARD_PRE_FLOOR:+.2g}；"
+            f"若双折均增 ≥ 75%×有效门槛，容忍前折微噪 ≥ {WALK_FORWARD_PRE_MICRO_NOISE_FLOOR:+.3g}，"
+            f"强模板 ≥ {WALK_FORWARD_PRE_STRONG_NOISE_FLOOR:+.3g}；"
             f"若近期增益 ≥ 2×有效门槛且双折均增 ≥ 有效门槛，容忍前折微噪 ≥ {WALK_FORWARD_PRE_NOISE_FLOOR:+.3g}）、"
             f"两折平均增益达到有效门槛的 75%（常规 {WALK_FORWARD_MEAN_MARGIN:g}）、"
             f"近期折及双折平均任一时距退化均不超过 {WALK_FORWARD_HORIZON_CAP:g}。"
@@ -619,12 +639,24 @@ def walk_forward_selection(
     }
     if not math.isfinite(pre_delta) or not math.isfinite(min_pre_h) or not math.isfinite(min_wf_h):
         return {**enriched, "reason": "nonfinite_score"}
-    pre_noise_tolerated = (
+    start_uq_score = float(start.score())
+    micro_pre_floor = (
+        WALK_FORWARD_PRE_STRONG_NOISE_FLOOR
+        if math.isfinite(start_uq_score) and start_uq_score >= LADDER_STRONG_START_SCORE
+        else WALK_FORWARD_PRE_MICRO_NOISE_FLOOR
+    )
+    pre_noise_micro = (
+        pre_delta + SCORE_TOLERANCE < WALK_FORWARD_PRE_FLOOR
+        and pre_delta + SCORE_TOLERANCE >= micro_pre_floor
+        and wf_delta + SCORE_TOLERANCE >= eff_mean_margin
+    )
+    pre_noise_strong_uq = (
         pre_delta + SCORE_TOLERANCE < WALK_FORWARD_PRE_FLOOR
         and pre_delta + SCORE_TOLERANCE >= WALK_FORWARD_PRE_NOISE_FLOOR
         and wf_delta + SCORE_TOLERANCE >= eff_margin
         and uq_delta + SCORE_TOLERANCE >= 2.0 * eff_margin
     )
+    pre_noise_tolerated = pre_noise_micro or pre_noise_strong_uq
     if pre_delta + SCORE_TOLERANCE < WALK_FORWARD_PRE_FLOOR and not pre_noise_tolerated:
         return {**enriched, "reason": "pre_fold_regression"}
     if min_wf_h < -WALK_FORWARD_HORIZON_CAP - SCORE_TOLERANCE:

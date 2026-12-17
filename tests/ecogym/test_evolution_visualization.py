@@ -655,8 +655,13 @@ class EvolutionVisualizationTests(unittest.TestCase):
             const { view, catalog } = payload;
             const picked = [];
             const navigated = [];
-            const analytics = exp.evolutionAnalytics(view, catalog, null);
-            assert.strictEqual(analytics.srCritical, 0, "k=4 on N=8 signed_rank must yield c=0");
+            // Under one-sided signed_rank at 95%, N=8 k=4 gives c=2 (no cliff); at 97.5% (historical 2-sided 95%
+            // equivalent tail=0.025/4=0.00625), k=4 hits the c=0 Bonferroni cliff.
+            const oneSidedAnalytics = exp.evolutionAnalytics(view, catalog, null);
+            assert.strictEqual(oneSidedAnalytics.srCritical, 2, "one-sided k=4 on N=8 95% must yield c=2");
+            const cliffView = { ...view, gates: { ...view.gates, confidence: 0.975 } };
+            const analytics = exp.evolutionAnalytics(cliffView, catalog, null);
+            assert.strictEqual(analytics.srCritical, 0, "k=4 on N=8 at tail=0.00625 signed_rank must yield c=0");
             assert.strictEqual(analytics.frontier.length, 2);
             assert.strictEqual(analytics.frontier[0].label, "g1a");
             assert.strictEqual(analytics.frontier[1].label, "g2a");
@@ -666,7 +671,7 @@ class EvolutionVisualizationTests(unittest.TestCase):
             assert(diagKinds.includes("incumbent_drift"), `Missing incumbent_drift: ${diagKinds}`);
 
             const props = {
-              view,
+              view: cliffView,
               catalog,
               onPick: (p) => picked.push(p),
               go: (g) => navigated.push(g),
@@ -1119,8 +1124,8 @@ class EvolutionVisualizationTests(unittest.TestCase):
         )
         first_r, later_r = cfg_relay.episodes_per_round(8, test="signed_rank", confidence=0.95)
         expected_relay_eps = first_r + cfg_relay.generations * later_r
-        # 8*2 + 6*(8*2*(2+1) + 2*4*4) = 16 + 6*80 = 496 (NOT 688 from raw k=4)
-        self.assertEqual(expected_relay_eps, 496)
+        # N<=8 relay promotes 1 finalist: 8*2 + 6*(8*2*(1+1) + 2*4*4) = 16 + 6*64 = 400 (NOT 688 from raw k=4)
+        self.assertEqual(expected_relay_eps, 400)
 
         cfg_small_t = EvolveConfig(
             suite="small.tfallback@1",
@@ -1132,19 +1137,21 @@ class EvolutionVisualizationTests(unittest.TestCase):
             relay_stages=2,
             concurrency=4,
         )
-        first_s, later_s = cfg_small_t.episodes_per_round(5, test="signed_rank", confidence=0.95)
+        # Under one-sided 95%, N=4 has signed_rank_critical(4, 0.05) == -1 (falls back to tasks_t)
+        first_s, later_s = cfg_small_t.episodes_per_round(4, test="signed_rank", confidence=0.95)
         expected_small_eps = first_s + cfg_small_t.generations * later_s
 
-        # Build a new capped relay run (2 finalists settled in Gen 1) vs historical 4-finalist run
+        # Build a new capped relay run (1 finalist settled in Gen 1) vs historical 4-finalist cliff run
         capped_view = _screenshot_like_view()
         capped_view["config"]["relay_stages"] = 2
         capped_view["config"]["evolver_minutes"] = 60
         capped_view["rounds"] = capped_view["rounds"][:2]
-        capped_view["rounds"][1]["candidates"] = capped_view["rounds"][1]["candidates"][:2]
+        capped_view["rounds"][1]["candidates"] = capped_view["rounds"][1]["candidates"][:1]
 
         historical_view = _screenshot_like_view()
         historical_view["config"]["relay_stages"] = 2
         historical_view["config"]["evolver_minutes"] = 60
+        historical_view["gates"]["confidence"] = 0.975  # historical 2-sided 95% tail (c=0 at k=4)
 
         paused_view = _paused_relay_view()
 
@@ -1156,7 +1163,7 @@ class EvolutionVisualizationTests(unittest.TestCase):
                 id: "greenhouse.wide.climate@2", title: "温室宽任务", recommended: true,
                 repeats: 2, train: ["t0","t1","t2","t3","t4","t5","t6","t7"], holdout_tasks: 2,
                 gates: { test: "signed_rank", min_delta: 0.005, confidence: 0.95, task_cap: 0.03 },
-                signed_rank_critical: { "1": 3, "2": 2, "3": 1, "4": 0, "5": 0, "6": 0 },
+                signed_rank_critical: { "1": 5, "2": 3, "3": 2, "4": 2, "5": 1, "6": 1 },
               }],
               evolve_defaults: {
                 harness: "seed", generations: 6, candidates: 4, repeats: 2, minutes: 30,
@@ -1170,10 +1177,9 @@ class EvolutionVisualizationTests(unittest.TestCase):
               models: { routes: [] },
             };
 
-            // 1. Relay active (rs=2, evolver_minutes=60, k=4 on N=8): capped to finalK=2 (c=2)
-            // Expected hours with finalK=2:
-            // (ceil(16/4)*30 + 6*(60 + ceil(48/4)*30))/60 + 6*(2*ceil(16/4)*30)/60 = 68.0h
-            // (raw k=4 would wrongly give 92.0h)
+            // 1. Relay active (rs=2, evolver_minutes=60, k=4 on N=8): capped to finalK=1 (one-sided c=5)
+            // Expected hours with finalK=1:
+            // (ceil(16/4)*30 + 6*(60 + ceil(32/4)*30))/60 + 6*(2*ceil(16/4)*30)/60 = 56.0h
             resetHooks();
             let tree = expand(exp.NewEvolutionForm({ go: () => {}, catalog: baseCatalog }));
             const relayText = renderText(tree);
@@ -1182,11 +1188,11 @@ class EvolutionVisualizationTests(unittest.TestCase):
               `Expected backend-aligned ${expectedRelayEps} episodes, got: ${relayText}`,
             );
             assert(
-              relayText.includes("约 68.0 小时"),
-              `Expected finalK=2 hours (68.0), got: ${relayText}`,
+              relayText.includes("约 56.0 小时"),
+              `Expected finalK=1 hours (56.0), got: ${relayText}`,
             );
             assert(
-              relayText.includes("上限收敛为 2 个") && relayText.includes("c = 2"),
+              relayText.includes("上限收敛为 1 个") && relayText.includes("c = 5"),
               `Expected auto-cap info notice for relay_stages=2: ${relayText}`,
             );
             assert(
@@ -1202,7 +1208,7 @@ class EvolutionVisualizationTests(unittest.TestCase):
               0,
               "Quick-fix button must not appear when relay auto-cap already avoids c=0",
             );
-            // Expanding gate explanation details should describe capped 2-candidate gate (c=2)
+            // Expanding gate explanation details should describe capped 1-candidate gate (c=5)
             const gateDetails = findAll(
               tree,
               (n) => n.type === "details" && renderText(n).includes("这个任务组怎样决定采纳"),
@@ -1213,17 +1219,17 @@ class EvolutionVisualizationTests(unittest.TestCase):
             tree = expand(exp.NewEvolutionForm({ go: () => {}, catalog: baseCatalog }));
             const openRelayText = renderText(tree);
             assert(
-              openRelayText.includes("2 个候选时") && openRelayText.includes("不超过 2"),
-              `Expected designText aligned with finalK=2: ${openRelayText}`,
+              openRelayText.includes("1 个候选时") && openRelayText.includes("不超过 5"),
+              `Expected designText aligned with finalK=1: ${openRelayText}`,
             );
 
-            // 2. Small signed_rank suite where EVEN k=1 has c < 0 (falls back to tasks_t)
+            // 2. Small signed_rank suite where EVEN k=1 has c < 0 (N=4 at 95% one-sided falls back to tasks_t)
             const fallbackCatalog = {
               ...baseCatalog,
               suites: [{
                 ...baseCatalog.suites[0],
                 id: "small.tfallback@1",
-                train: ["t0","t1","t2","t3","t4"],
+                train: ["t0","t1","t2","t3"],
                 signed_rank_critical: { "1": -1, "2": -1, "3": -1, "4": -1, "5": -1, "6": -1 },
               }],
               evolve_defaults: { ...baseCatalog.evolve_defaults, generations: 4, candidates: 4 },
@@ -1237,7 +1243,7 @@ class EvolutionVisualizationTests(unittest.TestCase):
               tree = expand(exp.NewEvolutionForm({ go: () => {}, catalog: cat }));
               const fbText = renderText(tree);
               assert(
-                !fbText.includes("超过 5 个训练任务的符号秩检验上限"),
+                !fbText.includes("超过 4 个训练任务的符号秩检验上限"),
                 `Must not emit c<0 danger when k=1 falls back to tasks_t: ${fbText}`,
               );
               assert(
@@ -1274,41 +1280,41 @@ class EvolutionVisualizationTests(unittest.TestCase):
             }
 
             // 3. Analytics alignment:
-            // (a) Capped relay run (2 finalists compared): effectiveK=2, srCritical=2, NO bonferroni_cliff
+            // (a) Capped relay run (1 finalist compared): effectiveK=1, srCritical=5, NO bonferroni_cliff
             const aCap = exp.evolutionAnalytics(cappedView, {}, null);
-            assert.strictEqual(aCap.effectiveK, 2);
-            assert.strictEqual(aCap.plannedFinalK, 2);
-            assert.strictEqual(aCap.srCritical, 2);
+            assert.strictEqual(aCap.effectiveK, 1);
+            assert.strictEqual(aCap.plannedFinalK, 1);
+            assert.strictEqual(aCap.srCritical, 5);
             assert(
               !aCap.diagnostics.some((d) => d.kind === "bonferroni_cliff"),
-              `Capped 2-finalist relay must not emit bonferroni_cliff: ${JSON.stringify(aCap.diagnostics)}`,
+              `Capped 1-finalist relay must not emit bonferroni_cliff: ${JSON.stringify(aCap.diagnostics)}`,
             );
             assert(
               aCap.diagnostics.some((d) => d.kind === "single_task_drag"),
-              "Near-miss on c=2 should emit single_task_drag",
+              "Near-miss on c=5 should emit single_task_drag",
             );
 
             // (b) Paused relay run (0 final-gate compared yet, config.candidates=4, rs=2):
-            //     effectiveK uses plannedFinalK=2 (c=2), NOT raw 4 (c=0)
+            //     effectiveK uses plannedFinalK=1 (c=5), NOT raw 4
             const aPaused = exp.evolutionAnalytics(pausedView, {}, null);
-            assert.strictEqual(aPaused.effectiveK, 2);
-            assert.strictEqual(aPaused.plannedFinalK, 2);
-            assert.strictEqual(aPaused.srCritical, 2);
+            assert.strictEqual(aPaused.effectiveK, 1);
+            assert.strictEqual(aPaused.plannedFinalK, 1);
+            assert.strictEqual(aPaused.srCritical, 5);
 
-            // (c) Historical relay run (bf0c6c988b25) that actually evaluated 4 finalists:
-            //     still explains historical c=0 cliff while noting current cap=2
+            // (c) Historical relay run (bf0c6c988b25, 2-sided 95% eq. tail=0.00625) that evaluated 4 finalists:
+            //     still explains historical c=0 cliff while noting current cap=1
             const aHist = exp.evolutionAnalytics(historicalView, {}, null);
             assert.strictEqual(aHist.effectiveK, 4);
-            assert.strictEqual(aHist.plannedFinalK, 2);
+            assert.strictEqual(aHist.plannedFinalK, 1);
             assert.strictEqual(aHist.srCritical, 0);
             const cliff = aHist.diagnostics.find((d) => d.kind === "bonferroni_cliff");
             assert(cliff, "Historical 4-finalist run must still explain bonferroni_cliff");
             assert(cliff.detail.includes("已开启 2 阶段接力快筛"), cliff.detail);
-            assert(cliff.detail.includes("收敛至 2 个"), cliff.detail);
+            assert(cliff.detail.includes("收敛至 1 个"), cliff.detail);
 
-            // (d) ConfigCard reflects effective_relay_finalists cap
+            // (d) ConfigCard reflects effective_relay_finalists cap (1 on N<=8)
             const cfgCard = expand(exp.ConfigCard({ view: pausedView, catalog: {}, go: () => {} }));
-            assert(renderText(cfgCard).includes("终审上限 2（配置 4）候选"), renderText(cfgCard));
+            assert(renderText(cfgCard).includes("终审上限 1（配置 4）候选"), renderText(cfgCard));
 
             return { ok: true };
             """,
@@ -1697,7 +1703,8 @@ class EvolutionVisualizationTests(unittest.TestCase):
                 },
             },
         }
-        # 4) In-progress Gen 3 round
+        # 4) In-progress Gen 3 round; historical bf0c6c988b25 ran under 2-sided 95% (one-sided 0.975 tail)
+        view["gates"]["confidence"] = 0.975
         view["rounds"].append({
             "generation": 3, "incumbent": "seeddigest000000", "finished": False,
             "adopted": None, "candidates": [], "episodes": [], "relay_stages": [],
@@ -1823,17 +1830,18 @@ class EvolutionVisualizationTests(unittest.TestCase):
             const tasks = pausedView.suite.train;
             const g0Eps = pausedView.rounds[0].episodes;
 
-            // 1. rankCritical must NOT clamp k > 6 to key "6" (N=8, conf=0.95 -> k=7,8 => c=-1)
+            // 1. rankCritical must NOT clamp k > 6 to key "6" (one-sided N=8, conf=0.95 -> k=7 => c=0, k=13,14 => c=-1)
             const suite8 = {
               id: "greenhouse.wide.climate@2", title: "温室", recommended: true, repeats: 2,
               train: tasks, holdout_tasks: 2,
               gates: { test: "signed_rank", min_delta: 0.005, confidence: 0.95, task_cap: 0.03 },
-              signed_rank_critical: { "1": 3, "2": 2, "3": 1, "4": 0, "5": 0, "6": 0 },
+              signed_rank_critical: { "1": 5, "2": 3, "3": 2, "4": 2, "5": 1, "6": 1 },
             };
-            assert.strictEqual(exp.rankCritical(suite8, 7), -1);
-            assert.strictEqual(exp.rankCritical(suite8, 8), -1);
+            assert.strictEqual(exp.rankCritical(suite8, 7), 0);
+            assert.strictEqual(exp.rankCritical(suite8, 13), -1);
+            assert.strictEqual(exp.rankCritical(suite8, 14), -1);
             const baseDefaults = {
-              harness: "seed", generations: 4, candidates: 8, repeats: 2, minutes: 30,
+              harness: "seed", generations: 4, candidates: 13, repeats: 2, minutes: 30,
               tokens: 5000000, model: "", evolver_minutes: 60, evolver_tokens: 6000000,
               evolver_model: "deepseek-v4-pro", concurrency: 4, retries: 1, outage_minutes: 120,
               auto_resume: true, check_adoptions: false, method_research: "autonomous",
@@ -1989,13 +1997,13 @@ class EvolutionVisualizationTests(unittest.TestCase):
               liveKpi2,
             );
 
-            // 6. Round with 4 planned candidates where 2 failed still detects bonferroni_cliff
+            // 6. Round with 4 planned candidates where 2 failed still detects bonferroni_cliff (tail=0.00625 -> c=0)
             const partial4View = {
               run_id: "evo:partial4", status: "finished",
               seed: { digest: "s0", name: "seed" }, incumbent: "s0",
               config: { generations: 1, candidates: 4, repeats: 2, relay_stages: 1 },
               suite: { id: "s", train: tasks },
-              gates: { test: "signed_rank", min_delta: 0.005, confidence: 0.95 },
+              gates: { test: "signed_rank", min_delta: 0.005, confidence: 0.975 },
               rounds: [
                 {
                   generation: 0, incumbent: "s0", finished: true,
@@ -2645,7 +2653,7 @@ class EvolutionVisualizationTests(unittest.TestCase):
                 id: "greenhouse.wide.climate@2", title: "温室", recommended: true, repeats: 2,
                 train: ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"], holdout_tasks: 2,
                 gates: { test: "signed_rank", min_delta: 0.005, confidence: 0.95, task_cap: 0.03 },
-                signed_rank_critical: { "1": 3, "2": 2, "3": 1, "4": 0, "5": 0, "6": 0 },
+                signed_rank_critical: { "1": 5, "2": 3, "3": 2, "4": 2, "5": 1, "6": 1 },
               }],
               evolve_defaults: {
                 harness: "seed", generations: 4, candidates: 2, repeats: 2, minutes: 30,
@@ -2659,22 +2667,22 @@ class EvolutionVisualizationTests(unittest.TestCase):
             };
             resetHooks();
             const beamFormTxt = renderText(expand(exp.NewEvolutionForm({ go: () => {}, catalog: beamRelayCat })));
-            // Auto relay_candidates = max(2, beam_width + 1) = 3:
-            // relay eps/gen = 2*4*3 = 24, total = 16 + 4*(32+24) = 240
+            // Auto relay_candidates = max(2, beam_width + 1) = 3; N<=8 relay caps finalK=1 (c=5):
+            // relay eps/gen = 2*4*3 = 24, final gate (reuse_incumbent) = 8*2*1 = 16 -> total = 16 + 4*(16+24) = 176
             // evolver sessions: G1 = 1 + 2 = 3, G2..G4 = 3*(2 + 2) = 12 -> 15
             assert(beamFormTxt.includes("当前自动为 3 个并行候选"), beamFormTxt);
-            assert(beamFormTxt.includes("最多 240 个回合"), beamFormTxt);
+            assert(beamFormTxt.includes("最多 176 个回合"), beamFormTxt);
             assert(beamFormTxt.includes("15 次评审轮次"), beamFormTxt);
 
             // Manual under-budgeted relay_candidates=2 with beam_width=2 warns about Stage 2 carry-slot reduction
-            // and computes Stage 2 as 1 branch: G1 = 1 + 1 = 2, G2..G4 = 3*(2 + 1) = 9 -> 11 sessions, 208 eps
+            // and computes Stage 2 as 1 branch: G1 = 1 + 1 = 2, G2..G4 = 3*(2 + 1) = 9 -> 11 sessions, 144 eps
             const manualUnderCat = {
               ...beamRelayCat,
               evolve_defaults: { ...beamRelayCat.evolve_defaults, relay_candidates: 2 },
             };
             resetHooks();
             const manualUnderTxt = renderText(expand(exp.NewEvolutionForm({ go: () => {}, catalog: manualUnderCat })));
-            assert(manualUnderTxt.includes("最多 208 个回合"), manualUnderTxt);
+            assert(manualUnderTxt.includes("最多 144 个回合"), manualUnderTxt);
             assert(manualUnderTxt.includes("11 次评审轮次"), manualUnderTxt);
             assert(manualUnderTxt.includes("阶段 2+ 须预留 1 槽携带上段优胜者"), manualUnderTxt);
 

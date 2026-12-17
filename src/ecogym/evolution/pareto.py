@@ -1952,16 +1952,22 @@ def build_structural_directives(
         rstats = getattr(atlas, "residual_stats", None) or {}
         pre_agg = rstats.get("pre") or {}
         uq_agg = rstats.get("uq") or {}
-        h_acf = uq_agg.get("h_acf1_med") or pre_agg.get("h_acf1_med") or {}
+        h_acf = (
+            uq_agg.get("h_acf_med")
+            or uq_agg.get("h_acf1_med")
+            or pre_agg.get("h_acf_med")
+            or pre_agg.get("h_acf1_med")
+            or {}
+        )
         long_acfs = [
             (int(h), v)
             for h, v in h_acf.items()
-            if str(h).isdigit() and int(h) > 1 and isinstance(v, (int, float)) and v >= 0.45
+            if str(h).isdigit() and int(h) > 1 and isinstance(v, (int, float)) and v > 0.25
         ]
         if long_acfs:
             top_h, top_v = max(long_acfs, key=lambda kv: kv[1])
             directives.append(
-                f"**长时距 AR(1) 残差误差校正**（`data_atlas.md` 显示 `h={top_h}` 残差 ACF(1)≈{top_v:+.2f}）："
+                f"**长时距 AR(1) 残差误差校正**（`data_atlas.md` 显示 `h={top_h}` 因果残差 ACF(h)≈{top_v:+.2f}）："
                 "利用起点已揭晓的因果历史预测误差 `e(t−h) = y(t) − ŷ(t|t−h)` 引入有界阻尼 AR(1) 误差校正项，"
                 "消除慢漂移持续偏差。"
             )

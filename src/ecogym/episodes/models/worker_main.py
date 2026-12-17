@@ -1937,10 +1937,13 @@ def _build_torch_sequence_net(
     if arch in ("patchtst_revin", "itransformer_revin", "timexer_revin") and d_model % nhead != 0:
         raise ValueError(f"d_model ({d_model}) must be divisible by nhead ({nhead}) for {arch!r}")
 
+    residual_mode = bool(cfg.get("predict_residuals", False))
+
     class RevIN(nn.Module):
         def __init__(self, c: int, eps: float = 1e-5) -> None:
             super().__init__()
             self.eps = eps
+            self.residual_mode = residual_mode
             self.weight = nn.Parameter(torch.ones(1, 1, c))
             self.bias = nn.Parameter(torch.zeros(1, 1, c))
 
@@ -1950,6 +1953,8 @@ def _build_torch_sequence_net(
             return ((x - mean) / std) * self.weight + self.bias, mean, std
 
         def denormalize(self, y: Any, mean: Any, std: Any) -> Any:
+            if self.residual_mode:
+                return (y / (self.weight + self.eps * self.eps)) * std
             return ((y - self.bias) / (self.weight + self.eps * self.eps)) * std + mean
 
     if arch == "dlinear_revin":
@@ -2207,6 +2212,10 @@ def _wrap_torch_future_net(
                 nn.Linear(hid, n_targets),
             )
             self.fut_scale = nn.Parameter(torch.full((1, 1, n_targets), 0.1))
+            # Direct linear future-control skip path (trained with dedicated L2 decay) for crisp
+            # step-response counterfactual sensitivity across known-future covariates.
+            self.fut_linear = nn.Linear(n_fut * 2, n_targets, bias=False)
+            nn.init.zeros_(self.fut_linear.weight)
 
         def forward(self, y_h: Any, ex_h: Any = None, fut_w: Any = None) -> Any:
             base_out = self.base(y_h, ex_h)
@@ -2215,9 +2224,183 @@ def _wrap_torch_future_net(
             fut_mean = fut_w.mean(dim=1, keepdim=True).expand_as(fut_w)
             fut_in = torch.cat([fut_w, fut_mean], dim=-1)
             y_std = torch.sqrt(y_h.var(dim=1, keepdim=True, unbiased=False) + 1e-4)
-            return base_out + self.fut_head(fut_in) * self.fut_scale * y_std
+            y_scale = torch.maximum(y_std, 0.05 * y_h.abs().mean(dim=1, keepdim=True) + 0.05)
+            return base_out + self.fut_head(fut_in) * self.fut_scale * y_std + self.fut_linear(fut_in) * y_scale
 
     return _FutureConditionedSeqNet()
+
+
+_ACTION_FUTURE_TOKENS = (
+    "action", "control", "dose", "feed", "inflow", "outflow", "release",
+    "pump", "valve", "pulse", "inocul", "interven", "event", "setpoint",
+)
+
+
+def _action_future_col_indices(future_columns: Sequence[str] | None, n_fut: int) -> list[int]:
+    if not future_columns or n_fut <= 0:
+        return []
+    return [
+        idx
+        for idx, col in enumerate(list(future_columns)[:n_fut])
+        if any(tok in str(col).lower() for tok in _ACTION_FUTURE_TOKENS)
+    ]
+
+
+def _structural_zero_clamp_mask(
+    raw_y: np.ndarray,
+    raw_fut: np.ndarray | None,
+    n_horizons: int,
+    n_targets: int,
+    *,
+    horizons: Sequence[int] | None = None,
+    future_columns: Sequence[str] | None = None,
+) -> np.ndarray:
+    """Boolean mask (n_horizons, n_targets) where structural-zero continuation clamps residual to 0."""
+
+    mask = np.zeros((n_horizons, n_targets), dtype=bool)
+    if raw_y.size == 0:
+        return mask
+    zero_targets = np.zeros(n_targets, dtype=bool)
+    for ci in range(n_targets):
+        col = raw_y[:, ci]
+        fin = col[np.isfinite(col)]
+        if fin.size > 0 and float(np.max(np.abs(fin))) <= 1e-9:
+            zero_targets[ci] = True
+    if not np.any(zero_targets):
+        return mask
+    if raw_fut is None or raw_fut.size == 0:
+        mask[:, zero_targets] = True
+        return mask
+    rf = np.asarray(raw_fut, dtype=np.float64)
+    if rf.ndim == 1:
+        rf = rf[:, None]
+    n_fut = rf.shape[1]
+    action_idx = _action_future_col_indices(future_columns, n_fut)
+    cols_check = action_idx if action_idx else list(range(n_fut))
+    step_indexed = bool(horizons) and len(horizons) == n_horizons and rf.shape[0] != n_horizons
+    for hi in range(n_horizons):
+        up_to = min(max(1, int(horizons[hi])), rf.shape[0]) if step_indexed and horizons else min(hi + 1, rf.shape[0])
+        sub = rf[:up_to, cols_check] if up_to > 0 else np.empty((0, len(cols_check)), dtype=np.float64)
+        has_pos = bool(sub.size > 0 and np.any(np.isfinite(sub) & (sub > 1e-9)))
+        if not has_pos:
+            mask[hi, zero_targets] = True
+    return mask
+
+
+def _select_use_seasonal_mask(
+    histories: Sequence[np.ndarray],
+    n_targets: int,
+    horizons: Sequence[int],
+    season_steps: int,
+    *,
+    targets: Sequence[str] | None = None,
+    explicit_baselines: Mapping[str, str] | None = None,
+) -> np.ndarray:
+    """Determine per-(horizon, target) whether judge baseline is causal seasonal y(t+h-S) vs persistence y(t)."""
+
+    use_seas = np.zeros((len(horizons), n_targets), dtype=bool)
+    if season_steps <= 1:
+        return use_seas
+    if explicit_baselines and targets and len(targets) == n_targets:
+        matched_any = False
+        for hi, h in enumerate(horizons):
+            for ci, tname in enumerate(targets):
+                kind = explicit_baselines.get(f"{tname}@{int(h)}")
+                if kind is not None:
+                    matched_any = True
+                    use_seas[hi, ci] = (str(kind).strip().lower() == "seasonal" and int(h) < season_steps)
+        if matched_any:
+            return use_seas
+    # Data-driven selection mirroring ecogym.protocol.baselines.select_baselines on visible histories
+    for hi, h in enumerate(horizons):
+        lag = season_steps - int(h)
+        if lag <= 0:
+            continue
+        for ci in range(n_targets):
+            p_sq: list[float] = []
+            s_sq: list[float] = []
+            for hist in histories:
+                if hist.shape[0] <= lag + int(h):
+                    continue
+                y = hist[:, ci]
+                obs = y[lag + int(h) :]
+                pers = y[lag : hist.shape[0] - int(h)]
+                seas = y[: hist.shape[0] - lag - int(h)]
+                ok = np.isfinite(obs) & np.isfinite(pers) & np.isfinite(seas)
+                if np.any(ok):
+                    p_sq.append(float(np.sum((pers[ok] - obs[ok]) ** 2)))
+                    s_sq.append(float(np.sum((seas[ok] - obs[ok]) ** 2)))
+            if p_sq and sum(s_sq) + 1e-12 < sum(p_sq):
+                use_seas[hi, ci] = True
+    return use_seas
+
+
+def _compute_origin_baseline(
+    seg_y: np.ndarray,
+    pos: int,
+    horizons: Sequence[int],
+    season_steps: int,
+    use_seasonal: np.ndarray,
+) -> np.ndarray:
+    """Compute causal judge baseline (len(horizons), n_targets) at origin index ``pos`` in ``seg_y``."""
+
+    n_targets = seg_y.shape[1]
+    cur = np.asarray(seg_y[pos, :n_targets], dtype=np.float64)
+    out = np.repeat(cur[None, :], len(horizons), axis=0)
+    if season_steps <= 1 or not np.any(use_seasonal):
+        return out
+    for hi, h in enumerate(horizons):
+        lag = season_steps - int(h)
+        if lag <= 0 or pos - lag < 0:
+            continue
+        seas_row = seg_y[pos - lag, :n_targets]
+        for ci in range(n_targets):
+            if use_seasonal[hi, ci] and math.isfinite(float(seas_row[ci])):
+                out[hi, ci] = float(seas_row[ci])
+    return out
+
+
+def _partition_key_for(step: str, horizons: Sequence[int]) -> str:
+    h_sorted = sorted({int(h) for h in horizons})
+    return f"{str(step or '').strip()}:{','.join(str(h) for h in h_sorted)}"
+
+
+def _select_partition_entry(
+    partitions: Sequence[Mapping[str, Any]],
+    spec: Mapping[str, Any] | None,
+) -> Mapping[str, Any]:
+    """Match inference request ``(step, horizons)`` to the dedicated step-unit / horizon-grid partition."""
+
+    if len(partitions) == 1 or not isinstance(spec, Mapping):
+        return partitions[0]
+    req_step = str(spec.get("step") or "").strip()
+    req_h_raw = spec.get("horizons")
+    req_h = sorted({int(h) for h in req_h_raw}) if req_h_raw else []
+    req_h_set = set(req_h)
+
+    # 1) Exact (step, horizons) match
+    if req_step and req_h:
+        for part in partitions:
+            if str(part.get("step") or "").strip() == req_step and sorted(part["trained_horizons"]) == req_h:
+                return part
+    # 2) Same step with superset horizons (smallest superset first)
+    if req_step:
+        same_step = [
+            part for part in partitions
+            if str(part.get("step") or "").strip() == req_step
+            and (not req_h_set or req_h_set.issubset(set(part["trained_horizons"])))
+        ]
+        if same_step:
+            return min(same_step, key=lambda p: len(p["trained_horizons"]))
+    # 3) Exact horizons grid match
+    if req_h:
+        for part in partitions:
+            if sorted(part["trained_horizons"]) == req_h:
+                return part
+        supers = [part for part in partitions if req_h_set.issubset(set(part["trained_horizons"]))]
+        if supers:
+            return min(supers, key=lambda p: len(p["trained_horizons"]))
+    return partitions[0]
 
 
 def _prepare_torch_sequence_dataset(
@@ -2230,6 +2413,9 @@ def _prepare_torch_sequence_dataset(
     future: np.ndarray | None = None,
     extra_futures: Sequence[np.ndarray | None] | None = None,
     future_columns: Sequence[str] | None = None,
+    season_steps: int = 1,
+    targets: Sequence[str] | None = None,
+    explicit_baselines: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Pure-NumPy causal window builder with per-history episodic-well handling and multi-series futures."""
 
@@ -2270,11 +2456,22 @@ def _prepare_torch_sequence_dataset(
 
     cat_all = np.vstack(histories)
     col_med, col_mean, col_std = _fit_tabular_scaler(cat_all)
+    eff_season = max(1, int(season_steps or config.get("season_steps", 1) or 1))
+    use_seasonal = _select_use_seasonal_mask(
+        histories,
+        n_targets,
+        horizons,
+        eff_season,
+        targets=targets,
+        explicit_baselines=explicit_baselines,
+    )
 
     y_wins: list[np.ndarray] = []
     ex_wins: list[np.ndarray] = []
     fut_wins: list[np.ndarray] = []
     y_futs: list[np.ndarray] = []
+    y_bases: list[np.ndarray] = []
+    zero_keep_masks: list[np.ndarray] = []
     win_scales: list[np.ndarray] = []
     hist_slices: list[tuple[int, int]] = []
 
@@ -2287,6 +2484,8 @@ def _prepare_torch_sequence_dataset(
         h_ew_local: list[np.ndarray] = []
         h_fw_local: list[np.ndarray] = []
         h_yf_local: list[np.ndarray] = []
+        h_yb_local: list[np.ndarray] = []
+        h_zm_local: list[np.ndarray] = []
         h_fut_arr = aligned_futures[h_idx]
         nan_fut_win = np.full((len(horizons), fut_width), np.nan, dtype=np.float64) if fut_width > 0 else None
 
@@ -2321,10 +2520,28 @@ def _prepare_torch_sequence_dataset(
                             pad_ex = np.repeat(raw_ex[:1], eff_lb - raw_ex.shape[0], axis=0)
                             raw_ex = np.vstack([pad_ex, raw_ex])
                         h_ew_local.append((raw_ex - col_mean[n_targets:]) / col_std[n_targets:])
+                    raw_fw: np.ndarray | None = None
                     if h_fut_arr is not None:
-                        h_fw_local.append(_extract_future_window(h_fut_arr, r_start + pos, horizons))
+                        raw_fw = _extract_future_window(h_fut_arr, r_start + pos, horizons)
+                        h_fw_local.append(raw_fw)
                     elif nan_fut_win is not None:
                         h_fw_local.append(nan_fut_win)
+                    base_w = _compute_origin_baseline(seg[:, :n_targets], pos, horizons, eff_season, use_seasonal)
+                    raw_fut_steps = (
+                        h_fut_arr[r_start + pos + 1 : r_start + pos + max_h + 1]
+                        if (h_fut_arr is not None and h_fut_arr.ndim == 2)
+                        else raw_fw
+                    )
+                    zclamp = _structural_zero_clamp_mask(
+                        seg[: pos + 1, :n_targets],
+                        raw_fut_steps,
+                        len(horizons),
+                        n_targets,
+                        horizons=horizons,
+                        future_columns=future_columns,
+                    )
+                    h_yb_local.append(base_w)
+                    h_zm_local.append((~zclamp).astype(np.float32))
                     h_yf_local.append(fut)
         else:
             imp = np.column_stack([_causal_impute_1d(hist[:, ci], float(col_med[ci])) for ci in range(n_cols)])
@@ -2332,31 +2549,51 @@ def _prepare_torch_sequence_dataset(
                 fut = np.array([hist[idx + h, :n_targets] for h in horizons], dtype=np.float64)
                 if not np.all(np.isfinite(fut)):
                     continue
-                h_yw_local.append(imp[idx - eff_lb + 1 : idx + 1, :n_targets])
+                raw_y = imp[idx - eff_lb + 1 : idx + 1, :n_targets]
+                h_yw_local.append(raw_y)
                 if n_exog > 0:
                     ex_raw = imp[idx - eff_lb + 1 : idx + 1, n_targets:]
                     h_ew_local.append((ex_raw - col_mean[n_targets:]) / col_std[n_targets:])
+                raw_fw = None
                 if h_fut_arr is not None:
-                    h_fw_local.append(_extract_future_window(h_fut_arr, idx, horizons))
+                    raw_fw = _extract_future_window(h_fut_arr, idx, horizons)
+                    h_fw_local.append(raw_fw)
                 elif nan_fut_win is not None:
                     h_fw_local.append(nan_fut_win)
+                base_w = _compute_origin_baseline(imp[:, :n_targets], idx, horizons, eff_season, use_seasonal)
+                raw_fut_steps = (
+                    h_fut_arr[idx + 1 : idx + max_h + 1]
+                    if (h_fut_arr is not None and h_fut_arr.ndim == 2)
+                    else raw_fw
+                )
+                zclamp = _structural_zero_clamp_mask(
+                    raw_y,
+                    raw_fut_steps,
+                    len(horizons),
+                    n_targets,
+                    horizons=horizons,
+                    future_columns=future_columns,
+                )
+                h_yb_local.append(base_w)
+                h_zm_local.append((~zclamp).astype(np.float32))
                 h_yf_local.append(fut)
 
         if h_yw_local:
-            arr_yw = np.asarray(h_yw_local, dtype=np.float32)
             arr_yf = np.asarray(h_yf_local, dtype=np.float32)
-            # Per-series baseline-aligned scale so heterogeneous targets in channel-independent pooling
-            # (e.g. magnitude ~ 600 vs magnitude ~ 20) receive strictly equal normalized gradient weight.
-            h_last = arr_yw[:, -1:, :]
-            h_persist = np.sqrt(np.mean((arr_yf - h_last) ** 2, axis=0))
+            arr_yb = np.asarray(h_yb_local, dtype=np.float32)
+            # Per-series baseline-aligned RMSE scale so heterogeneous targets in channel-independent pooling
+            # (e.g. magnitude ~ 600 vs magnitude ~ 20) directly optimize normalized judge skill weight.
+            h_base_rmse = np.sqrt(np.mean((arr_yf - arr_yb) ** 2, axis=0))
             h_tstd = np.std(arr_yf, axis=(0, 1))[None, :]
-            h_scale = np.maximum(h_persist, np.maximum(0.1 * h_tstd, 1e-4)).astype(np.float32)
+            h_scale = np.maximum(h_base_rmse, np.maximum(0.1 * h_tstd, 1e-4)).astype(np.float32)
             y_wins.extend(h_yw_local)
             if n_exog > 0:
                 ex_wins.extend(h_ew_local)
             if h_fw_local:
                 fut_wins.extend(h_fw_local)
             y_futs.extend(h_yf_local)
+            y_bases.extend(h_yb_local)
+            zero_keep_masks.extend(h_zm_local)
             win_scales.append(np.broadcast_to(h_scale[None, :, :], arr_yf.shape).copy())
             hist_slices.append((slice_start, len(y_wins)))
 
@@ -2366,6 +2603,8 @@ def _prepare_torch_sequence_dataset(
     yw = np.asarray(y_wins, dtype=np.float32)
     ew = np.asarray(ex_wins, dtype=np.float32) if n_exog > 0 else np.zeros((len(y_wins), eff_lb, 0), dtype=np.float32)
     yf = np.asarray(y_futs, dtype=np.float32)
+    yb = np.asarray(y_bases, dtype=np.float32)
+    zm = np.asarray(zero_keep_masks, dtype=np.float32)
     sw = np.concatenate(win_scales, axis=0).astype(np.float32)
 
     has_future = len(fut_wins) == len(y_wins) and len(fut_wins) > 0
@@ -2407,10 +2646,14 @@ def _prepare_torch_sequence_dataset(
         "fut_mean": fut_mean,
         "fut_std": fut_std,
         "future_columns": eff_fut_cols,
+        "season_steps": eff_season,
+        "use_seasonal": use_seasonal,
         "yw": yw,
         "ew": ew,
         "fw": fw,
         "yf": yf,
+        "yb": yb,
+        "zm": zm,
         "sw": sw,
     }
 
@@ -2492,6 +2735,9 @@ def _fit_sequence_estimator(
 
     import torch  # type: ignore[import-not-found]
 
+    predict_residuals = bool(config.get("predict_residuals", True))
+    season_steps = max(1, int(spec.get("season_steps") or config.get("season_steps", 1) or 1))
+    explicit_baselines = spec.get("baselines") if isinstance(spec.get("baselines"), Mapping) else None
     ds = _prepare_torch_sequence_dataset(
         history,
         n_targets,
@@ -2501,6 +2747,9 @@ def _fit_sequence_estimator(
         future=future,
         extra_futures=extra_futures,
         future_columns=future_columns,
+        season_steps=season_steps,
+        targets=targets or None,
+        explicit_baselines=explicit_baselines,
     )
     max_h = max(horizons)
     eff_lb = int(ds["eff_lb"])
@@ -2516,20 +2765,34 @@ def _fit_sequence_estimator(
     fut_mean = ds["fut_mean"]
     fut_std = ds["fut_std"]
     eff_fut_cols = ds["future_columns"]
+    eff_season = int(ds["season_steps"])
+    use_seasonal = ds["use_seasonal"]
     yw = ds["yw"]
     ew = ds["ew"]
     fw = ds["fw"]
     yf = ds["yf"]
+    yb = ds["yb"]
+    zm = ds["zm"]
     sw = ds["sw"]
+    y_target = (yf - yb) if predict_residuals else yf
 
     dev = torch.device(device)
+    arch_cfg = {**dict(config), "predict_residuals": predict_residuals}
     base_net = _build_torch_sequence_net(
-        trainer_id, eff_lb, n_targets, n_exog, len(horizons), config, horizons=horizons
+        trainer_id, eff_lb, n_targets, n_exog, len(horizons), arch_cfg, horizons=horizons
     )
-    net = (_wrap_torch_future_net(base_net, n_targets, n_fut, config) if n_fut > 0 else base_net).to(dev)
+    net = (_wrap_torch_future_net(base_net, n_targets, n_fut, arch_cfg) if n_fut > 0 else base_net).to(dev)
     epochs = int(config.get("epochs", 60))
     lr = float(config.get("lr", 1e-3))
-    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-3)
+    fut_lin_l2 = float(config.get("future_linear_l2", 1e-2))
+    lin_params = [p for nm, p in net.named_parameters() if nm.startswith("fut_linear.")]
+    other_params = [p for nm, p in net.named_parameters() if not nm.startswith("fut_linear.")]
+    param_groups: list[dict[str, Any]] = []
+    if other_params:
+        param_groups.append({"params": other_params, "weight_decay": 1e-3})
+    if lin_params:
+        param_groups.append({"params": lin_params, "weight_decay": fut_lin_l2})
+    opt = torch.optim.AdamW(param_groups, lr=lr)
 
     def _norm_mse(pred_t: Any, target_t: Any, scale_t: Any) -> Any:
         diff = (pred_t - target_t) / scale_t
@@ -2559,20 +2822,23 @@ def _fit_sequence_estimator(
         yt_w = torch.tensor(yw[tr_sel], dtype=torch.float32, device=dev)
         et_w = torch.tensor(ew[tr_sel], dtype=torch.float32, device=dev)
         ft_w = torch.tensor(fw[tr_sel], dtype=torch.float32, device=dev) if n_fut > 0 else None
-        yt_f = torch.tensor(yf[tr_sel], dtype=torch.float32, device=dev)
+        yt_f = torch.tensor(y_target[tr_sel], dtype=torch.float32, device=dev)
+        yt_z = torch.tensor(zm[tr_sel], dtype=torch.float32, device=dev) if predict_residuals else None
         yt_s = torch.tensor(sw[tr_sel], dtype=torch.float32, device=dev)
         yv_w = torch.tensor(yw[va_sel], dtype=torch.float32, device=dev)
         ev_w = torch.tensor(ew[va_sel], dtype=torch.float32, device=dev)
         fv_w = torch.tensor(fw[va_sel], dtype=torch.float32, device=dev) if n_fut > 0 else None
-        yv_f = torch.tensor(yf[va_sel], dtype=torch.float32, device=dev)
+        yv_f = torch.tensor(y_target[va_sel], dtype=torch.float32, device=dev)
+        yv_z = torch.tensor(zm[va_sel], dtype=torch.float32, device=dev) if predict_residuals else None
         yv_s = torch.tensor(sw[va_sel], dtype=torch.float32, device=dev)
     else:
         yt_w = torch.tensor(yw, dtype=torch.float32, device=dev)
         et_w = torch.tensor(ew, dtype=torch.float32, device=dev)
         ft_w = torch.tensor(fw, dtype=torch.float32, device=dev) if n_fut > 0 else None
-        yt_f = torch.tensor(yf, dtype=torch.float32, device=dev)
+        yt_f = torch.tensor(y_target, dtype=torch.float32, device=dev)
+        yt_z = torch.tensor(zm, dtype=torch.float32, device=dev) if predict_residuals else None
         yt_s = torch.tensor(sw, dtype=torch.float32, device=dev)
-        yv_w = ev_w = fv_w = yv_f = yv_s = None
+        yv_w = ev_w = fv_w = yv_f = yv_z = yv_s = None
 
     bs = min(64, max(8, yt_w.shape[0] // 4))
     last_loss = 0.0
@@ -2586,6 +2852,8 @@ def _fit_sequence_estimator(
         for s in range(0, yt_w.shape[0], bs):
             idx = perm[s : s + bs]
             pred = net(yt_w[idx], et_w[idx], ft_w[idx]) if ft_w is not None else net(yt_w[idx], et_w[idx])
+            if yt_z is not None:
+                pred = pred * yt_z[idx]
             loss = _norm_mse(pred, yt_f[idx], yt_s[idx])
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -2596,6 +2864,8 @@ def _fit_sequence_estimator(
             net.eval()
             with torch.no_grad():
                 val_pred = net(yv_w, ev_w, fv_w) if fv_w is not None else net(yv_w, ev_w)
+                if yv_z is not None:
+                    val_pred = val_pred * yv_z
                 val_loss = float(_norm_mse(val_pred, yv_f, yv_s).item())
             if val_loss + 1e-6 < best_val:
                 best_val = val_loss
@@ -2616,7 +2886,10 @@ def _fit_sequence_estimator(
         "fut_med": fut_med, "fut_mean": fut_mean, "fut_std": fut_std,
         "episodic_wells": bool(all_episodic),
         "has_episodic_histories": bool(any_episodic),
-        "col_med": col_med, "col_mean": col_mean, "col_std": col_std, "arch_cfg": dict(config),
+        "predict_residuals": predict_residuals,
+        "season_steps": eff_season,
+        "use_seasonal": use_seasonal.astype(bool).tolist(),
+        "col_med": col_med, "col_mean": col_mean, "col_std": col_std, "arch_cfg": arch_cfg,
         "metrics": {
             "train_mse": last_loss,
             "n_windows": float(len(yw)),
@@ -2661,6 +2934,8 @@ def _predict_sequence_entry(
             episodic_wells=bool(entry.get("episodic_wells", False)),
             has_episodic_histories=bool(entry.get("has_episodic_histories", False)),
         )
+        predict_residuals = bool(entry.get("predict_residuals", False))
+        arr_full_for_base = arr
         if arr.shape[0] < lb:
             pad = np.repeat(arr[:1], lb - arr.shape[0], axis=0)
             arr = np.vstack([pad, arr])
@@ -2697,7 +2972,40 @@ def _predict_sequence_entry(
                 ).cpu().numpy()[0]
             else:
                 pred = net(torch.tensor(yw, device=dev), torch.tensor(ex, device=dev)).cpu().numpy()[0]
-        return pred.T.astype(np.float64)
+        pred_f64 = pred.astype(np.float64)
+        if predict_residuals:
+            full_y_imp = np.column_stack(
+                [_causal_impute_1d(arr_full_for_base[:, ci], float(col_med[ci])) for ci in range(n_targets)]
+            )
+            eff_season = max(1, int(entry.get("season_steps", 1) or 1))
+            raw_use_seas = entry.get("use_seasonal")
+            if raw_use_seas is not None:
+                use_seas_arr = np.asarray(raw_use_seas, dtype=bool)
+                if use_seas_arr.shape != (len(entry["horizons"]), n_targets):
+                    use_seas_arr = np.zeros((len(entry["horizons"]), n_targets), dtype=bool)
+            else:
+                use_seas_arr = np.zeros((len(entry["horizons"]), n_targets), dtype=bool)
+            base_mat = _compute_origin_baseline(
+                full_y_imp, full_y_imp.shape[0] - 1, entry["horizons"], eff_season, use_seas_arr
+            )
+            raw_fut_for_zero: np.ndarray | None = None
+            if future is not None:
+                rf_arr = np.asarray(future, dtype=np.float64)
+                if rf_arr.ndim == 1:
+                    rf_arr = rf_arr[:, None]
+                if rf_arr.shape[0] > 0:
+                    raw_fut_for_zero = rf_arr
+            z_clamp = _structural_zero_clamp_mask(
+                full_y_imp[-lb:, :n_targets],
+                raw_fut_for_zero,
+                len(entry["horizons"]),
+                n_targets,
+                horizons=entry["horizons"],
+                future_columns=future_columns or entry.get("future_columns") or (),
+            )
+            pred_f64 = np.where(z_clamp, 0.0, pred_f64)
+            pred_f64 = base_mat + pred_f64
+        return pred_f64.T.astype(np.float64)
     raise ValueError(f"unknown sequence handle kind {kind!r}")
 
 
@@ -2751,10 +3059,129 @@ def _save_standalone_artifact(
         fut_in = aligned_futs[0] if has_any_fut else None
         extra_futs_in = aligned_futs[1:] if (has_any_fut and extras) else None
         fut_cols_in = list((spec or {}).get("known_future_columns") or ()) if has_any_fut else None
+        raw_parts = (spec or {}).get("series_partitions") if isinstance(spec, Mapping) else None
+        part_groups: dict[str, dict[str, Any]] = {}
+        if (
+            trainer != "builtin_ridge_mlp"
+            and isinstance(raw_parts, Sequence)
+            and len(raw_parts) == len(hist_keys)
+        ):
+            for s_idx, pinfo in enumerate(raw_parts):
+                if not isinstance(pinfo, Mapping):
+                    part_groups = {}
+                    break
+                p_step = str(pinfo.get("step") or "").strip()
+                p_h = sorted({int(h) for h in (pinfo.get("horizons") or (spec or {}).get("horizons") or (1,))})
+                p_seas = max(1, int(pinfo.get("season_steps") or (spec or {}).get("season_steps") or 1))
+                pkey = _partition_key_for(p_step, p_h)
+                grp = part_groups.setdefault(
+                    pkey, {"step": p_step, "horizons": p_h, "season_steps": p_seas, "indices": []}
+                )
+                grp["indices"].append(s_idx)
+
+        wpath = output_dir / "weights.safetensors"
+        if len(part_groups) > 1:
+            all_tensors: dict[str, np.ndarray] = {}
+            parts_meta: list[dict[str, Any]] = []
+            val_losses: list[float] = []
+            train_losses: list[float] = []
+            total_windows = 0.0
+            actual_dev = device
+            for p_idx, (_pkey, grp) in enumerate(sorted(part_groups.items())):
+                idxs = grp["indices"]
+                p_hists = [arrays[hist_keys[i]] for i in idxs]
+                p_futs = [aligned_futs[i] for i in idxs]
+                p_has_fut = any(f is not None for f in p_futs)
+                p_spec = {
+                    **dict(spec or {}),
+                    "step": grp["step"],
+                    "horizons": grp["horizons"],
+                    "season_steps": grp["season_steps"],
+                }
+                p_spec.pop("series_partitions", None)
+                p_entry = _fit_sequence_estimator(
+                    trainer,
+                    p_hists[0],
+                    p_spec,
+                    device=device,
+                    config=config,
+                    seed=seed + p_idx,
+                    extra_histories=p_hists[1:] or None,
+                    future=p_futs[0] if p_has_fut else None,
+                    extra_futures=p_futs[1:] if (p_has_fut and len(p_futs) > 1) else None,
+                    future_columns=fut_cols_in if p_has_fut else None,
+                )
+                pfx = f"part.{p_idx}."
+                for k, v in p_entry["net"].state_dict().items():
+                    all_tensors[f"{pfx}state.{k}"] = v.detach().cpu().numpy()
+                all_tensors[f"{pfx}col_med"] = p_entry["col_med"].astype(np.float64)
+                all_tensors[f"{pfx}col_mean"] = p_entry["col_mean"].astype(np.float64)
+                all_tensors[f"{pfx}col_std"] = p_entry["col_std"].astype(np.float64)
+                if int(p_entry.get("n_fut", 0)) > 0:
+                    all_tensors[f"{pfx}fut_med"] = p_entry["fut_med"].astype(np.float64)
+                    all_tensors[f"{pfx}fut_mean"] = p_entry["fut_mean"].astype(np.float64)
+                    all_tensors[f"{pfx}fut_std"] = p_entry["fut_std"].astype(np.float64)
+                parts_meta.append({
+                    "index": p_idx,
+                    "key": _pkey,
+                    "step": grp["step"],
+                    "horizons": p_entry["horizons"],
+                    "season_steps": int(p_entry.get("season_steps", 1)),
+                    "use_seasonal": p_entry.get("use_seasonal"),
+                    "predict_residuals": bool(p_entry.get("predict_residuals", True)),
+                    "lookback": int(p_entry["lookback"]),
+                    "n_targets": int(p_entry["n_targets"]),
+                    "n_exog": int(p_entry["n_exog"]),
+                    "n_fut": int(p_entry.get("n_fut", 0)),
+                    "future_columns": list(p_entry.get("future_columns") or ()),
+                    "targets": list(p_entry["targets"]),
+                    "episodic_wells": bool(p_entry.get("episodic_wells", False)),
+                    "has_episodic_histories": bool(p_entry.get("has_episodic_histories", False)),
+                })
+                actual_dev = str(p_entry.get("device") or device)
+                pm = p_entry.get("metrics") or {}
+                if "train_mse" in pm:
+                    train_losses.append(float(pm["train_mse"]))
+                if "val_norm_mse" in pm:
+                    val_losses.append(float(pm["val_norm_mse"]))
+                total_windows += float(pm.get("n_windows", 0.0))
+            _save_safetensors(
+                wpath,
+                all_tensors,
+                metadata={"trainer": trainer, "kind": "torch_seq_partitioned"},
+            )
+            union_horizons = sorted({int(h) for pm in parts_meta for h in pm["horizons"]})
+            saved_cfg = {
+                **config,
+                "partitioned": True,
+                "partitions": parts_meta,
+                "targets": parts_meta[0]["targets"],
+                "horizons": union_horizons,
+                "predict_residuals": True,
+            }
+            saved_metrics: dict[str, Any] = {
+                "train_mse": (sum(train_losses) / len(train_losses)) if train_losses else 0.0,
+                "n_windows": total_windows,
+                "n_partitions": float(len(parts_meta)),
+                "device_used": actual_dev,
+                **({"val_norm_mse": sum(val_losses) / len(val_losses)} if val_losses else {}),
+            }
+            return {
+                "weights_path": str(wpath), "weights_filename": wpath.name,
+                "config": saved_cfg, "metrics": saved_metrics,
+                "backend": f"{trainer}:{actual_dev}", "device_used": actual_dev,
+            }
+
+        eff_single_spec = dict(spec or {})
+        if len(part_groups) == 1:
+            only_grp = next(iter(part_groups.values()))
+            eff_single_spec["step"] = only_grp["step"]
+            eff_single_spec["horizons"] = only_grp["horizons"]
+            eff_single_spec["season_steps"] = only_grp["season_steps"]
         entry = _fit_sequence_estimator(
             trainer,
             primary,
-            dict(spec or {}),
+            eff_single_spec,
             device=device,
             config=config,
             seed=seed,
@@ -2763,7 +3190,6 @@ def _save_standalone_artifact(
             extra_futures=extra_futs_in,
             future_columns=fut_cols_in,
         )
-        wpath = output_dir / "weights.safetensors"
         if entry["kind"] == "builtin_seq":
             _save_safetensors(wpath, entry["model"].to_tensors(), metadata={"trainer": trainer, "kind": "builtin_seq"})
             saved_cfg = {
@@ -2790,6 +3216,9 @@ def _save_standalone_artifact(
                 "targets": entry["targets"], "horizons": entry["horizons"],
                 "episodic_wells": bool(entry.get("episodic_wells", False)),
                 "has_episodic_histories": bool(entry.get("has_episodic_histories", False)),
+                "predict_residuals": bool(entry.get("predict_residuals", True)),
+                "season_steps": int(entry.get("season_steps", 1)),
+                "use_seasonal": entry.get("use_seasonal"),
             }
         actual_dev = str(entry.get("device") or ("cpu" if entry["kind"] == "builtin_seq" else device))
         saved_metrics = dict(entry.get("metrics") or {})
@@ -2917,9 +3346,10 @@ def _load_torch_state_dict(net: Any, tensors: Mapping[str, np.ndarray]) -> Any:
     expected_keys = set(net.state_dict().keys())
     missing = expected_keys - set(state.keys())
     unexpected = set(state.keys()) - expected_keys
-    # Backward-compatible loading for legacy DLinearNet/PatchTSTNet checkpoints saved before exog_proj existed.
+    # Backward-compatible loading for legacy checkpoints saved before exog_proj or fut_linear existed.
     if missing and not unexpected and all(
-        k.startswith(("exog_proj.", "base.exog_proj.")) or k in ("exog_scale", "base.exog_scale")
+        k.startswith(("exog_proj.", "base.exog_proj."))
+        or k in ("exog_scale", "base.exog_scale", "fut_linear.weight")
         for k in missing
     ):
         net.load_state_dict(state, strict=False)
@@ -3069,11 +3499,17 @@ def _load_artifact_model_cached(
             trained_targets = list(cfg.get("targets") or [])
             trained_horizons = [int(h) for h in (cfg.get("horizons") or [1])]
             n_fut = int(cfg.get("n_fut", 0))
+            pred_res = bool(cfg.get("predict_residuals", False))
+            load_cfg = {**cfg, "predict_residuals": pred_res}
             base_net = _build_torch_sequence_net(
                 trainer, int(cfg["lookback"]), int(cfg["n_targets"]), int(cfg["n_exog"]),
-                len(trained_horizons), cfg, horizons=trained_horizons,
+                len(trained_horizons), load_cfg, horizons=trained_horizons,
             )
-            seq_net = _wrap_torch_future_net(base_net, int(cfg["n_targets"]), n_fut, cfg) if n_fut > 0 else base_net
+            seq_net = (
+                _wrap_torch_future_net(base_net, int(cfg["n_targets"]), n_fut, load_cfg)
+                if n_fut > 0
+                else base_net
+            )
             net = _load_torch_state_dict(seq_net.to(dev), tensors)
             loaded = {
                 "kind": "torch_seq",
@@ -3091,8 +3527,67 @@ def _load_artifact_model_cached(
                     "fut_std": tensors.get("fut_std", np.ones(0, dtype=np.float64)),
                     "episodic_wells": bool(cfg.get("episodic_wells", False)),
                     "has_episodic_histories": bool(cfg.get("has_episodic_histories", False)),
+                    "predict_residuals": pred_res,
+                    "season_steps": int(cfg.get("season_steps", 1) or 1),
+                    "use_seasonal": cfg.get("use_seasonal"),
                     "col_med": tensors["col_med"], "col_mean": tensors["col_mean"], "col_std": tensors["col_std"],
                 },
+            }
+        elif mkind == "torch_seq_partitioned":
+            import torch  # type: ignore[import-not-found]
+
+            dev = torch.device(device)
+            loaded_parts: list[dict[str, Any]] = []
+            for pmeta in cfg.get("partitions") or ():
+                p_idx = int(pmeta["index"])
+                pfx = f"part.{p_idx}."
+                ptensors = {k[len(pfx) :]: v for k, v in tensors.items() if k.startswith(pfx)}
+                p_targets = list(pmeta.get("targets") or [])
+                p_horizons = [int(h) for h in (pmeta.get("horizons") or [1])]
+                p_nfut = int(pmeta.get("n_fut", 0))
+                p_pred_res = bool(pmeta.get("predict_residuals", True))
+                p_cfg = {**cfg, **pmeta, "predict_residuals": p_pred_res}
+                base_net = _build_torch_sequence_net(
+                    trainer, int(pmeta["lookback"]), int(pmeta["n_targets"]), int(pmeta["n_exog"]),
+                    len(p_horizons), p_cfg, horizons=p_horizons,
+                )
+                seq_net = (
+                    _wrap_torch_future_net(base_net, int(pmeta["n_targets"]), p_nfut, p_cfg)
+                    if p_nfut > 0
+                    else base_net
+                )
+                net = _load_torch_state_dict(seq_net.to(dev), ptensors)
+                loaded_parts.append({
+                    "step": str(pmeta.get("step") or "").strip(),
+                    "trained_targets": p_targets,
+                    "trained_horizons": p_horizons,
+                    "entry": {
+                        "kind": "torch_seq", "net": net, "device": device,
+                        "targets": p_targets, "horizons": p_horizons,
+                        "lookback": int(pmeta["lookback"]),
+                        "n_targets": int(pmeta["n_targets"]),
+                        "n_exog": int(pmeta["n_exog"]),
+                        "n_fut": p_nfut,
+                        "future_columns": list(pmeta.get("future_columns") or ()),
+                        "fut_med": ptensors.get("fut_med", np.zeros(0, dtype=np.float64)),
+                        "fut_mean": ptensors.get("fut_mean", np.zeros(0, dtype=np.float64)),
+                        "fut_std": ptensors.get("fut_std", np.ones(0, dtype=np.float64)),
+                        "episodic_wells": bool(pmeta.get("episodic_wells", False)),
+                        "has_episodic_histories": bool(pmeta.get("has_episodic_histories", False)),
+                        "predict_residuals": p_pred_res,
+                        "season_steps": int(pmeta.get("season_steps", 1) or 1),
+                        "use_seasonal": pmeta.get("use_seasonal"),
+                        "col_med": ptensors["col_med"],
+                        "col_mean": ptensors["col_mean"],
+                        "col_std": ptensors["col_std"],
+                    },
+                })
+            if not loaded_parts:
+                raise ValueError("torch_seq_partitioned artifact contains no partitions")
+            loaded = {
+                "kind": "torch_seq_partitioned",
+                "uses_torch": True,
+                "partitions": loaded_parts,
             }
         else:
             raise ValueError(f"unrecognized SafeTensors artifact metadata kind={mkind!r}")
@@ -3215,6 +3710,26 @@ def _predict_from_artifact(
     if kind == "pytorch_tabm":
         x_in = arrays.get("X_test") if "X_test" in arrays else arrays.get("payload", next(iter(arrays.values())))
         return {"predictions": _predict_tabular_entry(loaded["entry"], x_in)}, {"output_kind": "array"}
+
+    if kind == "torch_seq_partitioned":
+        hist = (
+            arrays["history_tail"]
+            if "history_tail" in arrays
+            else arrays.get("payload", next(iter(arrays.values())))
+        )
+        part = _select_partition_entry(loaded["partitions"], spec)
+        fc_raw = _predict_sequence_entry(
+            part["entry"],
+            hist,
+            future=arrays.get("future"),
+            future_columns=(spec or {}).get("known_future_columns") if isinstance(spec, Mapping) else None,
+        )
+        fc, out_targets, out_horizons = _select_artifact_forecasts(
+            fc_raw, part["trained_targets"], part["trained_horizons"], spec
+        )
+        return {"forecasts": fc}, {
+            "output_kind": "forecasts", "targets": out_targets, "horizons": out_horizons,
+        }
 
     if kind == "torch_seq":
         hist = (

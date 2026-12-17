@@ -69,7 +69,7 @@ class ModelToolsConfig:
     enabled_models: tuple[str, ...] = ()
     model_device: str = "auto"
     model_train_seconds: float = 300.0
-    model_max_trains_per_gen: int = 3
+    model_max_trains_per_gen: int = 4
 
     def __post_init__(self) -> None:
         if not isinstance(self.model_tools_enabled, bool):
@@ -122,7 +122,7 @@ class ModelToolsConfig:
                 models = obj.get("enabled_models", ())
                 device = obj.get("model_device", "auto")
                 train_s = obj.get("model_train_seconds", 300.0)
-                max_trains = obj.get("model_max_trains_per_gen", 3)
+                max_trains = obj.get("model_max_trains_per_gen", 4)
             elif "enabled" in obj:
                 enabled = obj.get("enabled", False)
                 pretrained = obj.get("pretrained_enabled", False)
@@ -154,7 +154,7 @@ class ModelToolsConfig:
             enabled_models=parse_id_tuple(getattr(obj, "enabled_models", ())),
             model_device=str(getattr(obj, "model_device", "auto")),
             model_train_seconds=getattr(obj, "model_train_seconds", 300.0),
-            model_max_trains_per_gen=getattr(obj, "model_max_trains_per_gen", 3),
+            model_max_trains_per_gen=getattr(obj, "model_max_trains_per_gen", 4),
         )
 
 
@@ -170,7 +170,7 @@ def validate_model_tools_config(config: Any) -> None:
         raw_models = config.get("enabled_models", ())
         raw_device = config.get("model_device", config.get("device", "auto"))
         raw_train_s = config.get("model_train_seconds", config.get("train_seconds", 300.0))
-        raw_max_trains = config.get("model_max_trains_per_gen", config.get("max_trains_per_gen", 3))
+        raw_max_trains = config.get("model_max_trains_per_gen", config.get("max_trains_per_gen", 4))
     else:
         raw_enabled = getattr(config, "model_tools_enabled", False)
         raw_pretrained = getattr(config, "model_pretrained_enabled", False)
@@ -178,7 +178,7 @@ def validate_model_tools_config(config: Any) -> None:
         raw_models = getattr(config, "enabled_models", ())
         raw_device = getattr(config, "model_device", "auto")
         raw_train_s = getattr(config, "model_train_seconds", 300.0)
-        raw_max_trains = getattr(config, "model_max_trains_per_gen", 3)
+        raw_max_trains = getattr(config, "model_max_trains_per_gen", 4)
 
     parsed_models = parse_id_tuple(raw_models)
 

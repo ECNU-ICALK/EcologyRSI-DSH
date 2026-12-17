@@ -1536,7 +1536,10 @@ class DeepEvolutionFixesTests(unittest.TestCase):
         self.assertAlmostEqual(effective_replace_margin(0.20, 3), 0.0128, places=5)
         self.assertAlmostEqual(effective_replace_margin(0.25, 2), 0.0104, places=5)
         self.assertAlmostEqual(effective_replace_margin(0.40, 2), 0.008, places=5)
-        self.assertAlmostEqual(effective_replace_margin(0.40, 6), 0.0155, places=5)
+        # Strong start (>= 0.15): free=5, step=0.001 -> eval 6 adds 0.001 => 0.009
+        self.assertAlmostEqual(effective_replace_margin(0.40, 6), 0.009, places=5)
+        # Weak start (< 0.15): preserves stricter free=3, step=0.0025 -> eval 6 adds 0.0075
+        self.assertAlmostEqual(effective_replace_margin(0.10, 6), 0.0176 + 0.0075, places=5)
         self.assertAlmostEqual(effective_replace_margin(0.80, 0), 0.008, places=5)
 
         # Single-window collapse guard inside walk_forward_selection

@@ -412,18 +412,23 @@ class BuilderBudgetTests(unittest.TestCase):
         self.assertTrue(should_discover_methods("autonomous", 1, {"rounds": []}))
         self.assertFalse(should_discover_methods("internal", 1, {"rounds": []}))
         self.assertFalse(should_discover_methods("autonomous", 2, {"rounds": [r1_disc]}))
-        # Gen 3 has r1_disc in its last 2 rounds -> cooldown prevents back-to-back discovery
-        self.assertFalse(should_discover_methods("autonomous", 3, {"rounds": [r1_disc, r2_kept]}))
+        # When adoptions == 0, re-trigger after 1 non-adopting non-discovery round (breaks Gen 2-3 lockout)
+        self.assertTrue(should_discover_methods("autonomous", 3, {"rounds": [r1_disc, r2_kept]}))
+        # Once at least 1 adoption occurred, standard 2-round cooldown still prevents back-to-back discovery at Gen 3
+        r1_disc_adopted = {**r1_disc, "outcome": "adopted"}
+        self.assertFalse(should_discover_methods("autonomous", 3, {"rounds": [r1_disc_adopted, r2_kept]}))
         # Gen 4 after two consecutive non-adopting non-discovery rounds (r2, r3) -> triggers!
-        self.assertTrue(should_discover_methods("autonomous", 4, {"rounds": [r1_disc, r2_kept, r3_kept]}))
+        self.assertTrue(should_discover_methods("autonomous", 4, {"rounds": [r1_disc_adopted, r2_kept, r3_kept]}))
         # Gen 4 when r3 adopted -> does not trigger
         self.assertFalse(should_discover_methods("autonomous", 4, {"rounds": [r1_disc, r2_kept, r3_adopted]}))
-        # a relay round's discovery is its stage 1's; the round's evolver, its last stage, does not hold it
+        # Relay round discovery lives on stage 1; with adoptions >= 1, stage-1 discovery still enforces Gen 3 cooldown
         discovered = {"method_research": {"discovery": {"status": "complete"}}}
-        r1_relay = {"generation": 1, "finished": True, "outcome": "kept", "evolver": {"method_research": {}},
-                    "relay_stages": [{"stage": 1, "evolver": discovered},
-                                     {"stage": 2, "evolver": {"method_research": {}}}]}
-        self.assertFalse(should_discover_methods("autonomous", 3, {"rounds": [r1_relay, r2_kept]}))
+        r1_relay_adopted = {
+            "generation": 1, "finished": True, "outcome": "adopted", "evolver": {"method_research": {}},
+            "relay_stages": [{"stage": 1, "evolver": discovered},
+                             {"stage": 2, "evolver": {"method_research": {}}}],
+        }
+        self.assertFalse(should_discover_methods("autonomous", 3, {"rounds": [r1_relay_adopted, r2_kept]}))
 
     def test_screen_result_and_evidence_expose_per_horizon_gains_and_stepping_stones(self):
         ref = {"t1": {"score": 0.10, "horizons": {1: 0.20, 6: 0.05, 24: 0.05}}}

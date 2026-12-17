@@ -393,7 +393,7 @@ class CliModelToolsTests(unittest.TestCase):
                 "enabled_models": (),
                 "model_device": "auto",
                 "model_train_seconds": 300.0,
-                "model_max_trains_per_gen": 3,
+                "model_max_trains_per_gen": 4,
             },
         )
 
@@ -652,7 +652,7 @@ class ServiceModelToolsTests(unittest.TestCase):
         self.assertEqual(defaults["enabled_models"], [])
         self.assertEqual(defaults["model_device"], "auto")
         self.assertEqual(defaults["model_train_seconds"], 300.0)
-        self.assertEqual(defaults["model_max_trains_per_gen"], 3)
+        self.assertEqual(defaults["model_max_trains_per_gen"], 4)
 
     def test_model_tools_refresh_and_check_caching(self) -> None:
         fake_caps = _sample_capabilities(runtime_ready=True, cuda=False)
@@ -1083,7 +1083,7 @@ class WebUiModelToolsTests(unittest.TestCase):
             assert.deepStrictEqual(sent.enabled_models, []);
             assert.strictEqual(sent.model_device, "auto");
             assert.strictEqual(sent.model_train_seconds, 300);
-            assert.strictEqual(sent.model_max_trains_per_gen, 3);
+            assert.strictEqual(sent.model_max_trains_per_gen, 4);
 
             // Toggling ON even when catalog.model_tools is undefined must NOT crash and renders fallback groups
             toggle.props.onChange({ target: { checked: true } });

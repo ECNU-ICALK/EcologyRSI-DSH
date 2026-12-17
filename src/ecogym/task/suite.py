@@ -69,10 +69,10 @@ def gates_body(gates: SuiteGates) -> dict[str, Any]:
 
 
 def signed_rank_reachable(tasks: int, confidence: float, candidates: int = 1) -> bool:
-    """Whether the exact signed-rank test over ``tasks`` gains can reject at the one-sided level of ``confidence``
+    """Whether the exact one-sided signed-rank test over ``tasks`` gains can reject at ``1 - confidence``
     shared by ``candidates`` (Bonferroni): every gain positive has probability 2^-tasks under the null."""
 
-    return tasks >= 3 and 0.5**tasks <= (1.0 - confidence) / (2.0 * max(1, candidates)) * (1.0 + 1e-9)
+    return tasks >= 3 and 0.5**tasks <= (1.0 - confidence) / max(1, candidates) * (1.0 + 1e-9)
 
 
 @dataclass(frozen=True, slots=True)

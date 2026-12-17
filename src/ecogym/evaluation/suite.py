@@ -622,13 +622,18 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     if not pairs:
         raise ValueError("a suite comparison needs at least one task")
     level = gates.confidence if confidence is None else confidence
-    tail, task_tail = (1.0 - level) / 2.0, (1.0 - gates.confidence) / 2.0
+    two_sided_tail = (1.0 - level) / 2.0
+    sr_tail = 1.0 - level  # directional adoption test: one-sided signed-rank keeps exact null FPR <= 1 - level
+    task_tail = (1.0 - gates.confidence) / 2.0
     if len(pairs) < 3:
         basis = "bootstrap"
-    elif gates.test == "signed_rank" and signed_rank_critical(len(pairs), tail) >= 0:
+        tail = two_sided_tail
+    elif gates.test == "signed_rank" and signed_rank_critical(len(pairs), sr_tail) >= 0:
         basis = "tasks_signed_rank"
+        tail = sr_tail
     else:  # the t interval, also where the signed-rank test cannot reject with this many tasks
         basis = "tasks_t"
+        tail = two_sided_tail
     smallest = min(tail, task_tail) if basis == "bootstrap" else task_tail
     resamples = max(gates.resamples, math.ceil(MIN_TAIL_DRAWS / smallest) + 1)
     rng = np.random.default_rng(int(digest({"schema": "ecogym.suite-compare/2", "seed": seed})[:16], 16))

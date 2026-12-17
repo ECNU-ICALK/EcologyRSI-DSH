@@ -114,7 +114,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.enabled_models, ())
         self.assertEqual(cfg.model_device, "auto")
         self.assertEqual(cfg.model_train_seconds, 300.0)
-        self.assertEqual(cfg.model_max_trains_per_gen, 3)
+        self.assertEqual(cfg.model_max_trains_per_gen, 4)
 
         self.assertIsNone(canonical_model_tools_conditions(cfg))
         self.assertIsNone(canonical_model_tools_conditions({"model_tools_enabled": False}))

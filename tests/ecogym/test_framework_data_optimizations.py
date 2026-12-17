@@ -298,14 +298,14 @@ class RelaySignedRankPowerCapLoopTests(unittest.TestCase):
 
             # Relay stages STILL explore full 4 candidates per stage
             self.assertEqual([c["candidates_requested"] for c in evolver_calls], [4, 4])
-            # Relay brief informs evolver of the power-preserving cap from 4 -> 2
-            self.assertIn("从配置的 4 自动收紧至 2", evolver_calls[0]["relay_note"])
-            # Final gate promoted at most 2 finalists -> Bonferroni confidence 0.975 (c=2), NEVER 0.9875 (c=0)!
+            # Relay brief informs evolver of the power-preserving cap from 4 -> 1 on N<=8
+            self.assertIn("从配置的 4 自动收紧至 1", evolver_calls[0]["relay_note"])
+            # Final gate promoted 1 finalist -> one-sided confidence 0.95 (c=5), preserving full adoption power!
             final_view = evo.view("evo:sr8")
             round1 = final_view["rounds"][-1]
-            self.assertEqual(len(round1["candidates"]), 2)
-            self.assertEqual([c["digest"] for c in round1["candidates"]], ["h_r2d", "h_r2a"])
-            self.assertEqual(compare_confs, [adjusted_confidence(0.95, 2)] * 2)
+            self.assertEqual(len(round1["candidates"]), 1)
+            self.assertEqual([c["digest"] for c in round1["candidates"]], ["h_r2d"])
+            self.assertEqual(compare_confs, [adjusted_confidence(0.95, 1)])
 
 
 class FunctionalOrthogonalityAndRuntimeGuardTests(unittest.TestCase):
@@ -678,15 +678,15 @@ class RealSnapshotReplayTests(unittest.TestCase):
         eff_limit = effective_relay_finalists(
             data["config"]["candidates"], tasks=n_tasks, test=gates["test"], confidence=gates["confidence"],
         )
-        self.assertEqual(eff_limit, 2)
+        self.assertEqual(eff_limit, 1)
         gen1 = data["rounds"][1]
         chosen = select_finalists(gen1["relay_stages"], limit=eff_limit)
         self.assertEqual([c["relay_origin"]["label"] for c in chosen], ["g1r2a"])
-        # Verify counterfactual Gen 1 adoption under k=1 (c=3) vs original k=4 (c=0)
+        # Verify counterfactual Gen 1 adoption under one-sided k=1 (c=5) vs original k=4
         g1a = next(c for c in gen1["candidates"] if c["digest"] == chosen[0]["digest"])
         gains = np.array([t["delta"] for t in g1a["decision"]["tasks"]], dtype=float)
-        tail_1 = (1.0 - adjusted_confidence(gates["confidence"], len(chosen))) / 2.0
-        self.assertEqual(signed_rank_critical(n_tasks, tail_1), 3)
+        tail_1 = 1.0 - adjusted_confidence(gates["confidence"], len(chosen))
+        self.assertEqual(signed_rank_critical(n_tasks, tail_1), 5)
         lo_1, _ = signed_rank_interval(gains, tail_1)
         self.assertGreater(lo_1, 0.0)
         # Verify prior_search_broken trips on Gen 1's 401 search failure
@@ -715,27 +715,29 @@ class ReviewHardeningRegressionTests(unittest.TestCase):
         return report, (ev if ok else None)
 
     def test_effective_relay_finalists_matches_compare_suite_t_fallback_and_episodes_per_round(self) -> None:
-        # For N=3..5 at 95% (and N=3..7 at 99%), signed_rank_critical(N, tail) == -1 even at k=1,
-        # so compare_suite falls back to tasks_t and relay must NOT cap finalists to 1!
-        for n in (3, 4, 5):
+        # For N=3..4 at 95% one-sided (and N=3..6 at 99% one-sided), signed_rank_critical(N, tail) == -1
+        # even at k=1, so compare_suite falls back to tasks_t and relay must NOT cap finalists to 1!
+        for n in (3, 4):
             self.assertEqual(effective_relay_finalists(4, tasks=n, test="signed_rank", confidence=0.95), 4)
-        for n in (3, 4, 5, 6, 7):
+        for n in (3, 4, 5, 6):
             self.assertEqual(effective_relay_finalists(4, tasks=n, test="signed_rank", confidence=0.99), 4)
-        # N=6 at 95%: c(1)=0, c(2)=-1 -> caps to 1; N=8 at 90%: c(4)=2 -> stays 4
-        self.assertEqual(effective_relay_finalists(4, tasks=6, test="signed_rank", confidence=0.95), 1)
-        self.assertEqual(effective_relay_finalists(4, tasks=8, test="signed_rank", confidence=0.90), 4)
-        self.assertEqual(effective_relay_finalists(4, tasks=10, test="signed_rank", confidence=0.99), 1)
-        self.assertEqual(effective_relay_finalists(4, tasks=11, test="signed_rank", confidence=0.99), 3)
+        # N=5..8 at 95% one-sided (and N=7..8 at 99% one-sided): signed_rank active and N<=8 -> caps to 1
+        for n in (5, 6, 7, 8):
+            self.assertEqual(effective_relay_finalists(4, tasks=n, test="signed_rank", confidence=0.95), 1)
+        self.assertEqual(effective_relay_finalists(4, tasks=8, test="signed_rank", confidence=0.90), 1)
+        # N=10 at 99% one-sided: c(3)=2, c(4)=1 -> caps to 3; N=11 at 99% one-sided: c(4)=3 -> stays 4
+        self.assertEqual(effective_relay_finalists(4, tasks=10, test="signed_rank", confidence=0.99), 3)
+        self.assertEqual(effective_relay_finalists(4, tasks=11, test="signed_rank", confidence=0.99), 4)
         # Invalid confidence returns requested unchanged
         self.assertEqual(effective_relay_finalists(4, tasks=8, test="signed_rank", confidence=1.0), 4)
         self.assertEqual(effective_relay_finalists(4, tasks=8, test="signed_rank", confidence=0.0), 4)
 
-        # EvolveConfig.episodes_per_round reflects capped finalists when gate test is passed
+        # EvolveConfig.episodes_per_round reflects capped 1 finalist on N<=8 when gate test is passed
         cfg = EvolveConfig(suite="s", candidates=4, repeats=2, relay_stages=2, evolver_minutes=40)
         self.assertEqual(cfg.episodes_per_round(8), (16, 8 * 2 * 5 + 2 * 4 * 4))
         self.assertEqual(
             cfg.episodes_per_round(8, test="signed_rank", confidence=0.95),
-            (16, 8 * 2 * 3 + 2 * 4 * 4),
+            (16, 8 * 2 * 2 + 2 * 4 * 4),
         )
 
     def test_non_template_clone_cannot_bypass_via_template_orthogonality_and_check_matches_collect(self) -> None:
@@ -994,11 +996,11 @@ class ReviewHardeningRegressionTests(unittest.TestCase):
                 resumed_view = evo.view("evo:sr8res")
                 evo._round("evo:sr8res", resumed_view, evo.state(resumed_view))
 
-            # Stage 1 ran once and was reused on resume; Stage 2 resumed cleanly and promoted <= 2 finalists (c=2)!
+            # Stage 1 ran once and was reused on resume; Stage 2 resumed cleanly and promoted 1 finalist (N<=8, c=5)!
             self.assertEqual(evolver_tags, ["-r1", "-r2", "-r2"])
             final_round = evo.view("evo:sr8res")["rounds"][-1]
-            self.assertEqual(len(final_round["candidates"]), 2)
-            self.assertEqual(compare_confs, [adjusted_confidence(0.95, 2)] * 2)
+            self.assertEqual(len(final_round["candidates"]), 1)
+            self.assertEqual(compare_confs, [adjusted_confidence(0.95, 1)])
 
     def test_dead_end_escape_emits_warning_handles_pure_numpy_and_blocks_non_template_or_unused_import(self) -> None:
         bench = synthetic_bench(frame=synthetic_frame(days=30))

@@ -103,7 +103,7 @@ class ConfigAndPreflightTests(unittest.TestCase):
         self.assertEqual(cfg.enabled_models, ())
         self.assertEqual(cfg.model_device, "auto")
         self.assertEqual(cfg.model_train_seconds, 300.0)
-        self.assertEqual(cfg.model_max_trains_per_gen, 3)
+        self.assertEqual(cfg.model_max_trains_per_gen, 4)
 
         cfg_b = EvolveConfig(
             suite="demo",
@@ -690,7 +690,7 @@ class EvolverModeBTests(unittest.TestCase):
             listed = tools_b.list_model_tools()
             self.assertEqual([m["id"] for m in listed["pretrained_models"]], ["chronos3_cov"])
             self.assertEqual([m["id"] for m in listed["trainers"]], ["builtin_ridge_mlp"])
-            self.assertEqual(listed["train_budget_remaining"], 3)
+            self.assertEqual(listed["train_budget_remaining"], 4)
 
     def test_check_candidate_mode_a_rejects_model_tools_and_mode_b_validates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

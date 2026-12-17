@@ -28,6 +28,7 @@ from .experience import candidate_judge_timeout_info
 
 MAX_BEAM_WIDTH = 4
 ELITE_LAG_TOLERANCE = 0.02  # keep strong non-incumbent elites only within this score gap of current incumbent
+COLD_START_NAIVE_LOCAL_SCORE = 0.05  # incumbent local mean <= this is treated as a naive cold-start template
 HORIZON_COMPLEMENT_MIN_WIN = 0.0015
 HORIZON_COMPLEMENT_MIN_LAG = -0.0015
 HORIZON_SIBLING_CROSSOVER_MIN_WIN = 0.0020
@@ -494,6 +495,7 @@ def render_beam_brief(
     beam_width: int,
     fast_track_active: bool = False,
     incumbent_digest: str | None = None,
+    incumbent_local_score: float | None = None,
 ) -> str:
     """Concise markdown brief for one independent Top-K beam branch evolver."""
 
@@ -531,6 +533,8 @@ def render_beam_brief(
         if fast_track_active and not parent_is_inc
         else f"`candidates/` 下的 {branch_quota} 个候选目录均已初始化为该版本的完整副本。"
     )
+    inc_local = finite_float(incumbent_local_score)
+    incumbent_is_naive = inc_local is not None and inc_local <= COLD_START_NAIVE_LOCAL_SCORE
     crossover_hints: list[str] = []
     if not parent_is_inc:
         p_wins, p_lags, _ = _horizon_complementarity(parent)
@@ -538,11 +542,21 @@ def render_beam_brief(
             win_s = "、".join(f"`h={h}`（{v:+.4f}）" for h, v in p_wins)
             lag_s = "、".join(f"`h={h}`（{v:+.4f}）" for h, v in p_lags)
             lag_hs = "/".join(f"`h={h}`" for h, _ in p_lags)
-            crossover_hints.append(
-                f"- **跨分支分时距互补杂交（高优先）**：本分支相对在任主干已在 {win_s} 显著领先，"
-                f"但背负 {lag_s} 固定负亏空。**切勿只在领先时距上反复微调而永久背负短板**，"
-                f"优先对照当前在任主干 `incumbent/template/` 将其 {lag_hs} 路径定向移植进本分支以消除负亏空。"
-            )
+            if incumbent_is_naive:
+                crossover_hints.append(
+                    f"- **跨分支分时距短板定向补强（冷启动）**：本分支相对在任主干已在 {win_s} 显著领先，"
+                    f"但在 {lag_s} 存在负亏空。当前在任主干模板仍为朴素基线"
+                    f"（本地均分 ≤ {COLD_START_NAIVE_LOCAL_SCORE:.2f}），"
+                    "**切勿从 `incumbent/template/` 移植朴素预测路径**；"
+                    "优先查阅 `evidence/triage.md` 顶部高价值内循环实证与 "
+                    f"`evidence/episodes/*/best_attempt/`（或 `submission/`）中在 {lag_hs} 表现突出的代码定向补强短板。"
+                )
+            else:
+                crossover_hints.append(
+                    f"- **跨分支分时距互补杂交（高优先）**：本分支相对在任主干已在 {win_s} 显著领先，"
+                    f"但背负 {lag_s} 固定负亏空。**切勿只在领先时距上反复微调而永久背负短板**，"
+                    f"优先对照当前在任主干 `incumbent/template/` 将其 {lag_hs} 路径定向移植进本分支以消除负亏空。"
+                )
     else:
         for idx_s, sib in enumerate(frontier):
             if idx_s == branch_index or _is_incumbent(sib, idx_s):
@@ -556,11 +570,21 @@ def render_beam_brief(
                     if s_lags
                     else ""
                 )
-                crossover_hints.append(
-                    f"- **跨分支分时距互补杂交（高优先）**：并行精英分支 `{sib_lbl}` 在 {win_s} 显著领先在任主干"
-                    f"{lag_clause}；优先参考 `archive/{sib_lbl}/template/` 将其领先时距机制定向合入在任主干，"
-                    "同时保留在任主干在优势时距上的表现。"
-                )
+                lag_hs = "/".join(f"`h={h}`" for h, _ in s_lags) if s_lags else "落后时距"
+                if incumbent_is_naive:
+                    crossover_hints.append(
+                        f"- **跨分支分时距互补杂交（冷启动）**：并行精英分支 `{sib_lbl}` 在 {win_s} 显著领先在任主干"
+                        f"{lag_clause}；当前在任主干模板仍为朴素基线（本地均分 ≤ {COLD_START_NAIVE_LOCAL_SCORE:.2f}），"
+                        f"**切勿保留朴素 `incumbent/template/` 路径**，优先参考 `archive/{sib_lbl}/template/` "
+                        f"并结合 `evidence/triage.md` 与 `evidence/episodes/*/best_attempt/`（或 `submission/`）中在 "
+                        f"{lag_hs} 表现突出的内循环实证代码构建强模板。"
+                    )
+                else:
+                    crossover_hints.append(
+                        f"- **跨分支分时距互补杂交（高优先）**：并行精英分支 `{sib_lbl}` 在 {win_s} 显著领先在任主干"
+                        f"{lag_clause}；优先参考 `archive/{sib_lbl}/template/` 将其领先时距机制定向合入在任主干，"
+                        "同时保留在任主干在优势时距上的表现。"
+                    )
 
     lines = [
         f"## 有限宽度 Top-{beam_width} 束进化（第 {generation} 代 · 分支 {branch_index + 1}/{total_branches}）",

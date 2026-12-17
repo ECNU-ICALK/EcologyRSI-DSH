@@ -42,11 +42,13 @@ def effective_relay_candidates(
 MIN_STAGE_MINUTES = 15.0  # evolver minutes each relay stage needs at least; fewer stages run otherwise
 TAIL_TOLERANCE = 0.0005  # single-task dip below this noise floor does not incur tail penalty (matches PARETO_TIE)
 RELAY_SPLIT_MIN_DELTA = 0.002  # minimum mean_delta for a 50%-split (e.g. 2/4) relay batch to count as beating incumbent
-RELAY_SPLIT_STRONG_MEAN = 0.015  # strong mean_delta (3x suite min_delta) exempting mild single-task noise on 50% splits
-RELAY_SPLIT_STRONG_HL = 0.010  # strong Hodges-Lehmann median confirming broad lift on 50% splits
+RELAY_SPLIT_STRONG_MEAN = 0.008  # strong mean_delta exempting mild single-task noise on 50% splits
+RELAY_SPLIT_STRONG_HL = 0.005  # strong Hodges-Lehmann median confirming broad lift on 50% splits
 RELAY_SPLIT_SOFT_ROBUST_FLOOR = -0.020  # max robust_delta dip tolerated under strong 50%-split signal
+RELAY_SPLIT_MAX_LOSS = 0.025  # max tolerable single-task dip on a 50%-split candidate
 RELAY_TAIL_CRASH_MIN_DELTA = 0.005  # minimum mean_delta when a single-task crash drives robust_delta <= 0 on >= 4 tasks
 RELAY_STEPPING_STONE_MAX_LOSS = 0.06  # max tolerable single-task dip for an intermediate-stage stepping-stone leader
+RELAY_SINGLE_ANCHOR_NEG_OFFSET_CAP = -0.025  # cap negative stage_offset from a single crashed anchor
 SEVERE_SLOW_RUNTIME_SECONDS = 75.0  # local runtime above which a runner-up risks hidden judge timeout
 _SLOW_TASK_SEC_RE = re.compile(r"单任务最高耗时\s*([0-9]+(?:\.[0-9]+)?)s")
 _JUDGE_TIMEOUT_STATUSES = frozenset({"timeout", "fit_timeout"})
@@ -55,11 +57,11 @@ _JUDGE_TIMEOUT_STATUSES = frozenset({"timeout", "fit_timeout"})
 def effective_relay_finalists(requested: int, *, tasks: int, test: str, confidence: float) -> int:
     """Power-preserving cap on relay finalists promoted into the full-suite adoption gate.
 
-    On small-N ``signed_rank`` suites (e.g. N=8 at 95% confidence), Bonferroni correction across ``k=4``
-    finalists collapses the Wilcoxon critical rank-sum to ``c=0`` (requiring 8/8 strictly positive tasks with
-    zero noise dips), defeating relay's stated purpose of preserving statistical power. While relay stages still
-    explore full ``relay_candidates``, finalist promotion is monotonically capped at the largest ``k <= requested``
-    keeping ``c >= min(2, c_best)`` (for N=8, 95%: ``k <= 2`` with ``c >= 2``; for N>=10: unchanged).
+    On small-N ``signed_rank`` suites (``N <= 8``, e.g. N=8 at 95% one-sided confidence where ``c=5`` at ``k=1``),
+    relay stages have already screened multiple candidates across complementary mini-batches; promoting more than
+    1 finalist into the full gate splits Bonferroni ``alpha`` in half and destroys adoption power. For ``N <= 8``
+    (whenever one-sided ``signed_rank`` is active at ``k=1``), promote 1 finalist; for ``N >= 9``, cap at the
+    largest ``k <= requested`` keeping ``c >= min(2, c_best)``.
     """
 
     req = max(1, int(requested))
@@ -68,15 +70,15 @@ def effective_relay_finalists(requested: int, *, tasks: int, test: str, confiden
     conf = float(confidence)
     if not (0.0 < conf < 1.0):
         return req
-    c_best = signed_rank_critical(tasks, (1.0 - conf) / 2.0)
+    c_best = signed_rank_critical(tasks, 1.0 - conf)
     if c_best < 0:
         # compare_suite falls back to tasks_t whenever even k=1 cannot run signed_rank
         return req
-    if c_best == 0:
+    if tasks <= 8 or c_best == 0:
         return 1
     target_c = 2 if c_best >= 2 else 1
     for k in range(req, 0, -1):
-        if signed_rank_critical(tasks, (1.0 - conf) / (2.0 * k)) >= target_c:
+        if signed_rank_critical(tasks, (1.0 - conf) / k) >= target_c:
             return k
     return 1
 
@@ -107,13 +109,16 @@ def select_stage_tasks(
     total_stages: int,
     batch_size: int = 0,
     task_difficulty: Mapping[str, float] | None = None,
+    balance_scores: Mapping[str, float] | None = None,
 ) -> list[TaskSpec]:
     """Deterministically pick a stratified, complementary mini-batch of training tasks for a relay stage.
 
     Tasks are interleaved across ``task.dataset`` groups before slicing so every mini-batch balances groups and
-    consecutive stages within a generation draw complementary slices. When ``task_difficulty`` is provided,
-    each dataset bucket is sorted by descending difficulty/regret so Stage 1 screens the highest-regret tasks
-    across every dataset first; otherwise successive generations rotate their starting offset.
+    consecutive stages within a generation draw complementary slices. When ``balance_scores`` (e.g. Gen-0
+    baseline scores) is provided, tasks within each dataset bucket are serpentine-interleaved by score across
+    stages so Stage 1 and Stage 2 have matched baseline difficulty (preventing uncalibrated easy/hard splits).
+    Otherwise, when ``task_difficulty`` is provided, each dataset bucket is sorted by descending difficulty/regret
+    so Stage 1 screens the highest-regret tasks across every dataset first; else successive generations rotate.
     """
 
     if not tasks:
@@ -121,10 +126,60 @@ def select_stage_tasks(
     groups: dict[str, list[tuple[int, TaskSpec]]] = {}
     for idx, task in enumerate(tasks):
         groups.setdefault(task.dataset, []).append((idx, task))
+    count = effective_relay_batch(len(tasks), total_stages=total_stages, batch_size=batch_size)
+    if count >= len(tasks):
+        ring_all: list[TaskSpec] = []
+        raw_buckets = [[t for _, t in bucket] for bucket in groups.values()]
+        max_len_all = max(len(bucket) for bucket in raw_buckets)
+        for index in range(max_len_all):
+            for bucket in raw_buckets:
+                if index < len(bucket):
+                    ring_all.append(bucket[index])
+        return ring_all
+
+    use_balance = bool(
+        balance_scores and any(t.id in balance_scores and is_finite(balance_scores[t.id]) for t in tasks)
+    )
+    if use_balance and balance_scores is not None:
+        n_slots = max(1, int(total_stages))
+        stage_slots: list[list[TaskSpec]] = [[] for _ in range(n_slots)]
+        for b_idx, bucket in enumerate(groups.values()):
+            sorted_bucket = sorted(
+                bucket,
+                key=lambda pair: (
+                    -float(balance_scores[pair[1].id])
+                    if pair[1].id in balance_scores and is_finite(balance_scores[pair[1].id])
+                    else 0.0,
+                    pair[0],
+                ),
+            )
+            for pos, (_, task) in enumerate(sorted_bucket):
+                cycle, rem = divmod(pos, n_slots)
+                slot = rem if ((cycle + b_idx) % 2 == 0) else (n_slots - 1 - rem)
+                stage_slots[slot].append(task)
+        # Deterministic per-generation cyclic rotation of which balanced slot goes first
+        rot = (max(1, generation) - 1) % n_slots
+        rotated_slots = [stage_slots[(rot + i) % n_slots] for i in range(n_slots)]
+        ring_bal: list[TaskSpec] = [t for slot_tasks in rotated_slots for t in slot_tasks]
+        s_idx = (max(1, stage) - 1) % n_slots
+        if batch_size <= 0 and len(rotated_slots[s_idx]) == count:
+            return list(rotated_slots[s_idx])
+        offset_bal = sum(len(rotated_slots[i]) for i in range(s_idx)) % len(ring_bal)
+        chosen_bal: list[TaskSpec] = []
+        seen_bal: set[str] = set()
+        for step in range(len(ring_bal)):
+            task = ring_bal[(offset_bal + step) % len(ring_bal)]
+            if task.id not in seen_bal:
+                seen_bal.add(task.id)
+                chosen_bal.append(task)
+                if len(chosen_bal) >= count:
+                    break
+        return chosen_bal
+
     use_diff = bool(task_difficulty)
     ordered_groups: list[list[TaskSpec]] = []
     for bucket in groups.values():
-        if use_diff:
+        if use_diff and task_difficulty is not None:
             bucket = sorted(
                 bucket,
                 key=lambda pair: (
@@ -141,9 +196,6 @@ def select_stage_tasks(
         for bucket in ordered_groups:
             if index < len(bucket):
                 ring.append(bucket[index])
-    count = effective_relay_batch(len(ring), total_stages=total_stages, batch_size=batch_size)
-    if count >= len(ring):
-        return list(ring)
     if use_diff:
         offset = ((max(1, stage) - 1) * count) % len(ring)
     else:
@@ -212,14 +264,21 @@ def _relay_beats_incumbent(
             if mean_delta < RELAY_SPLIT_MIN_DELTA:
                 return False
             if robust_delta is not None and robust_delta <= 0.0:
-                strong_split = (
+                moderate_split = (
                     mean_delta >= RELAY_SPLIT_STRONG_MEAN
                     and hl_delta is not None
                     and hl_delta >= RELAY_SPLIT_STRONG_HL
                     and robust_delta >= RELAY_SPLIT_SOFT_ROBUST_FLOOR
-                    and (min_delta is None or min_delta >= -RELAY_STEPPING_STONE_MAX_LOSS)
+                    and (min_delta is None or min_delta >= -RELAY_SPLIT_MAX_LOSS)
                 )
-                if not strong_split:
+                strong_split = (
+                    mean_delta >= 0.015
+                    and hl_delta is not None
+                    and hl_delta >= 0.010
+                    and robust_delta >= RELAY_SPLIT_SOFT_ROBUST_FLOOR
+                    and (min_delta is None or min_delta >= -0.04)
+                )
+                if not (moderate_split or strong_split):
                     return False
         elif mean_delta < RELAY_TAIL_CRASH_MIN_DELTA and robust_delta is not None and robust_delta <= 0.0:
             return False
@@ -232,6 +291,7 @@ def rank_stage_candidates(
     tasks: Sequence[TaskSpec],
     *,
     incumbent_baseline: Mapping[str, float] | None = None,
+    incumbent_prior_scores: Mapping[str, Sequence[float]] | None = None,
 ) -> list[dict[str, Any]]:
     """Score and rank one relay stage's candidates by paired delta against the incumbent on ``tasks``."""
 
@@ -256,7 +316,13 @@ def rank_stage_candidates(
     for task_id in task_ids:
         contemporary = inc_scores.get(task_id)
         if contemporary:
-            inc_mean_by_task[task_id] = (sum(contemporary) / len(contemporary), False)
+            prior_vals = [
+                float(v)
+                for v in ((incumbent_prior_scores or {}).get(task_id) or ())
+                if is_finite(v)
+            ]
+            pooled_inc = [*contemporary, *prior_vals] if prior_vals else contemporary
+            inc_mean_by_task[task_id] = (sum(pooled_inc) / len(pooled_inc), False)
         elif incumbent_baseline and is_finite(incumbent_baseline.get(task_id)):
             inc_mean_by_task[task_id] = (float(incumbent_baseline[task_id]), True)
 
@@ -688,6 +754,7 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             if stage_num == final_stage and cand.get("carried_leader"):
                 final_carried_keys.add(key)
 
+    stage_outcomes: dict[tuple[str, int], tuple[int, int, bool, float | None, float | None]] = {}
     for (key, stage_num), st_td in stage_task_deltas.items():
         if st_td:
             stage_per_task = [sum(vals) / len(vals) for vals in st_td.values()]
@@ -718,9 +785,12 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             row_signal = (sum(fbs) / len(fbs)) if fbs else None
             loc_signal = row_signal
             st_paired = stage_fallback_paired.get((key, stage_num), 0)
+            st_better = st_paired
             fb_means = stage_fallback_means.get((key, stage_num))
             st_mean = (sum(fb_means) / len(fb_means)) if fb_means else None
+            st_min = None
             st_beats = stage_beats.get((key, stage_num), False)
+        stage_outcomes[(key, stage_num)] = (st_paired, st_better, st_beats, st_mean, st_min)
         if stage_num == final_stage:
             final_stage_outcomes[key] = (st_paired, st_beats, st_mean)
         if row_signal is not None:
@@ -736,6 +806,7 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
     # same tail-penalty-free stage_loc_scores scale so earlier-stage candidates do not escape final-stage tail
     # penalties while robust_norm_delta remains the tail-penalized tie-breaker and positive-robust gate.
     stage_offsets: dict[int, float] = {}
+    stage_single_crashed_anchor: dict[int, bool] = {}
     if final_stage > 0:
         stage_offsets[final_stage] = 0.0
         all_stages = sorted({s for s_map in stage_scores.values() for s in s_map}, reverse=True)
@@ -745,8 +816,8 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             for s in all_stages:
                 if s in stage_offsets:
                     continue
-                carried_shifts: list[float] = []
-                any_shifts: list[float] = []
+                carried_shifts: list[tuple[float, str, int]] = []
+                any_shifts: list[tuple[float, str, int]] = []
                 for cand_key, s_map in stage_loc_scores.items():
                     if s not in s_map:
                         continue
@@ -754,11 +825,29 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
                         if t in s_map:
                             shift = (s_map[t] + t_offset) - s_map[s]
                             if (t, cand_key) in stage_carried_keys or (s, cand_key) in stage_carried_keys:
-                                carried_shifts.append(shift)
-                            any_shifts.append(shift)
+                                carried_shifts.append((shift, cand_key, t))
+                            any_shifts.append((shift, cand_key, t))
                 chosen_shifts = carried_shifts or any_shifts
                 if chosen_shifts:
-                    stage_offsets[s] = sum(chosen_shifts) / len(chosen_shifts)
+                    raw_offset = sum(item[0] for item in chosen_shifts) / len(chosen_shifts)
+                    crashed_single = False
+                    if len(chosen_shifts) == 1 and raw_offset < RELAY_SINGLE_ANCHOR_NEG_OFFSET_CAP:
+                        _, anchor_key, later_stage = chosen_shifts[0]
+                        a_paired, a_better, a_beats, a_mean, a_min = stage_outcomes.get(
+                            (anchor_key, later_stage), (0, 0, False, None, None)
+                        )
+                        crashed_single = (not a_beats) and (
+                            (a_mean is not None and a_mean <= -0.02)
+                            or (a_min is not None and a_min <= -0.06)
+                            or (a_paired > 0 and a_better < a_paired / 2.0)
+                        )
+                    if crashed_single:
+                        # Cap negative stage_offset propagation from a single crashed leader so one
+                        # model-specific Stage-2 collapse cannot auto-kill an untested Stage-1 3/4 winner.
+                        stage_offsets[s] = RELAY_SINGLE_ANCHOR_NEG_OFFSET_CAP
+                        stage_single_crashed_anchor[s] = True
+                    else:
+                        stage_offsets[s] = raw_offset
                     changed = True
         for s in all_stages:
             stage_offsets.setdefault(s, 0.0)
@@ -919,6 +1008,7 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
         }
         scored.append((score_key, item))
 
+    has_final_stage_winner = any(b for b, _ in final_stage_deltas.values())
     ordered = sorted(scored, key=lambda pair: pair[0], reverse=True)
     viable: list[dict[str, Any]] = []
     for _, item in ordered:
@@ -930,11 +1020,22 @@ def select_finalists(stage_records: Sequence[Mapping[str, Any]], *, limit: int) 
             continue
         # Reject an unverified earlier-stage candidate when cross-stage anchor calibration turns <= 0:
         # escaping Stage-2 cross-checking must never let an unverified Stage-1 runner-up with non-positive
-        # calibrated gain steal final-gate slots over a candidate actually verified across stages.
+        # calibrated gain steal final-gate slots over a candidate actually verified across stages — EXCEPT
+        # do not let a single crashed leader auto-kill a clean untested Stage-1 majority winner
+        # (robust_norm_delta > 0, better > paired/2) when zero final-stage candidates beat incumbent.
         unverified_earlier = final_stage > 1 and final_stage not in (ro.get("stages_tested") or ())
         cal = ro.get("calibrated_delta")
         if unverified_earlier and cal is not None and float(cal) <= 0.0:
-            continue
+            rob_val = ro.get("robust_norm_delta")
+            clean_stage1_majority = (
+                not has_final_stage_winner
+                and stage_single_crashed_anchor.get(int(ro.get("stage") or 0), False)
+                and int(ro.get("better") or 0) > int(ro.get("paired") or 0) / 2.0
+                and rob_val is not None
+                and float(rob_val) > 0.0
+            )
+            if not clean_stage1_majority:
+                continue
         viable.append(item)
     if limit <= 1 or len(viable) <= 1:
         return viable[:limit]

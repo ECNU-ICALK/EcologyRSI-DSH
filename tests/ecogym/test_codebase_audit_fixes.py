@@ -781,7 +781,9 @@ class DeliverableAuditPassTests(unittest.TestCase):
     def test_client_js_round_actual_k_excludes_local_pruned_and_budget_capped(self):
         from .test_evolution_visualization import _run_client_vm
 
-        tasks = [f"t{i}" for i in range(8)]
+        # Under one-sided signed_rank at 95%: N=7 has k=2 -> c=2 (no cliff) and k=4 -> c=0 (bonferroni_cliff);
+        # also verify N=8 k=2 -> c=3 (no cliff).
+        tasks = [f"t{i}" for i in range(7)]
         near_miss_tasks = [{"task": tid, "delta": -0.002 if i == 0 else 0.015} for i, tid in enumerate(tasks)]
         view_pruned = {
             "run_id": "evo:pruned",
@@ -824,25 +826,29 @@ class DeliverableAuditPassTests(unittest.TestCase):
                 ],
             }],
         }
+        view_n8 = {**view_pruned, "suite": {"id": "s8", "train": [f"t{i}" for i in range(8)]}}
         res = _run_client_vm(
             """
             const aPruned = exp.evolutionAnalytics(payload.viewPruned, null);
             const aFailed = exp.evolutionAnalytics(payload.viewFailed, null);
+            const aN8 = exp.evolutionAnalytics(payload.viewN8, null);
             return {
               prunedK: aPruned.effectiveK,
               prunedCrit: aPruned.srCritical,
               prunedCliff: aPruned.diagnostics.some((d) => d.kind === "bonferroni_cliff"),
               failedK: aFailed.effectiveK,
               failedCliff: aFailed.diagnostics.some((d) => d.kind === "bonferroni_cliff"),
+              n8Crit: aN8.srCritical,
             };
             """,
-            {"viewPruned": view_pruned, "viewFailed": view_failed},
+            {"viewPruned": view_pruned, "viewFailed": view_failed, "viewN8": view_n8},
         )
         self.assertEqual(res["prunedK"], 2)
         self.assertEqual(res["prunedCrit"], 2)
         self.assertFalse(res["prunedCliff"])
         self.assertEqual(res["failedK"], 4)
         self.assertTrue(res["failedCliff"])
+        self.assertEqual(res["n8Crit"], 3)
 
     def test_reusable_incumbent_episodes_sorts_before_winners_curse_check(self):
         from ecogym.evolution.loop import Evolution

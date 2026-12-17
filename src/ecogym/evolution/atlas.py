@@ -166,13 +166,33 @@ def _pearson(x: np.ndarray, y: np.ndarray, *, min_n: int = MIN_PROBE_SAMPLES) ->
     return val if math.isfinite(val) else None
 
 
-def _lag1_acf(values: np.ndarray, times: np.ndarray) -> float | None:
+CAUSAL_ACF_DRIFT_THRESHOLD = 0.25  # causal lag-h error autocorrelation corr(e_{t|t-h}, e_{t+h|t}) drift floor
+
+
+def _causal_lag_acf(values: np.ndarray, times: np.ndarray, lag: int) -> float | None:
+    """Causal non-overlapping lag-h error autocorrelation ``corr(e_{t|t-h}, e_{t+h|t})``.
+
+    Avoids the artificial MA(h-1) overlap correlation ``(h-1)/h`` that inflates naive lag-1 ACF on h > 1.
+    """
+
+    lag_i = max(1, int(lag))
     if values.size < MIN_ACF_PAIRS + 1 or times.size != values.size:
         return None
-    step_ok = np.diff(times) == 1
-    a = values[:-1][step_ok]
-    b = values[1:][step_ok]
-    return _pearson(a, b, min_n=MIN_ACF_PAIRS)
+    t_to_idx = {int(t): idx for idx, t in enumerate(times)}
+    a_vals: list[float] = []
+    b_vals: list[float] = []
+    for idx, t in enumerate(times):
+        nxt = t_to_idx.get(int(t) + lag_i)
+        if nxt is not None:
+            a_vals.append(float(values[idx]))
+            b_vals.append(float(values[nxt]))
+    if len(a_vals) < MIN_ACF_PAIRS:
+        return None
+    return _pearson(np.asarray(a_vals, dtype=float), np.asarray(b_vals, dtype=float), min_n=MIN_ACF_PAIRS)
+
+
+def _lag1_acf(values: np.ndarray, times: np.ndarray) -> float | None:
+    return _causal_lag_acf(values, times, 1)
 
 
 def _is_stage_eval(ev: Any, expected_stage: str) -> bool:
@@ -595,10 +615,10 @@ def _aggregate_fold_residuals(
     evals: Mapping[str, Evaluation],
     season_by_task: Mapping[str, int],
 ) -> dict[str, Any]:
-    """Aggregate-only residual structure: per-horizon skill & ACF(1), phase MSE share, cross-target corr."""
+    """Aggregate-only residual structure: per-horizon skill, causal lag-h ACF(h), phase MSE share, cross-target corr."""
 
     h_skills: dict[int, list[float]] = {}
-    h_acf1: dict[int, list[float]] = {}
+    h_acf: dict[int, list[float]] = {}
     phase_mse: dict[int, list[float]] = {0: [], 1: [], 2: [], 3: []}
     cross_corr: dict[tuple[str, str], list[float]] = {}
 
@@ -626,9 +646,9 @@ def _aggregate_fold_residuals(
                 denom = max(rmse, b_rmse)
                 sk = (b_rmse - rmse) / denom if denom > 1e-12 else 0.0
                 h_skills.setdefault(h, []).append(sk)
-            acf = _lag1_acf(r, times)
+            acf = _causal_lag_acf(r, times, h)
             if acf is not None:
-                h_acf1.setdefault(h, []).append(acf)
+                h_acf.setdefault(h, []).append(acf)
             tot_sq = float(np.sum(err[fin] ** 2)) if fin.any() else 0.0
             if season >= 4 and times.size == err.size and tot_sq > 1e-12:
                 q_idx = np.clip((((times + h) % season) * 4) // season, 0, 3)
@@ -646,9 +666,11 @@ def _aggregate_fold_residuals(
                     if r_xy is not None:
                         cross_corr.setdefault((tnames[i], tnames[j]), []).append(r_xy)
 
+    h_acf_med = {h: float(np.median(vals)) for h, vals in sorted(h_acf.items()) if vals}
     return {
         "h_skill_med": {h: float(np.median(vals)) for h, vals in sorted(h_skills.items()) if vals},
-        "h_acf1_med": {h: float(np.median(vals)) for h, vals in sorted(h_acf1.items()) if vals},
+        "h_acf_med": h_acf_med,
+        "h_acf1_med": dict(h_acf_med),  # backward-compatible alias holding causal ACF(h)
         "phase_mse_share": {q: float(np.mean(vals)) for q, vals in phase_mse.items() if vals},
         "cross_corr_med": {pair: float(np.median(vals)) for pair, vals in sorted(cross_corr.items()) if vals},
     }
@@ -1181,21 +1203,23 @@ def build_data_atlas(
     has_resid_struct = any(
         bool(agg.get(k))
         for agg in (pre_agg, uq_agg)
-        for k in ("h_skill_med", "h_acf1_med", "phase_mse_share", "cross_corr_med")
+        for k in ("h_skill_med", "h_acf_med", "h_acf1_med", "phase_mse_share", "cross_corr_med")
     )
-    lines += ["", "## 3. 双折残差结构画像（相位 MSE 占比 · 自相关 · 跨目标耦合）", ""]
+    lines += ["", "## 3. 双折残差结构画像（相位 MSE 占比 · 因果自相关 · 跨目标耦合）", ""]
     if has_resid_struct:
         horizons_all = sorted(set(pre_agg.get("h_skill_med", {})) | set(uq_agg.get("h_skill_med", {})))
         if horizons_all:
             lines += [
-                "| 时距 | pre 中位技能 | uq 中位技能 | pre 残差 ACF(1) | uq 残差 ACF(1) |",
+                "| 时距 | pre 中位技能 | uq 中位技能 | pre 因果残差 ACF(h) | uq 因果残差 ACF(h) |",
                 "|---|---:|---:|---:|---:|",
             ]
+            pre_acf_map = pre_agg.get("h_acf_med") or pre_agg.get("h_acf1_med") or {}
+            uq_acf_map = uq_agg.get("h_acf_med") or uq_agg.get("h_acf1_med") or {}
             for h in horizons_all[:5]:
                 ps = pre_agg.get("h_skill_med", {}).get(h)
                 us = uq_agg.get("h_skill_med", {}).get(h)
-                pa = pre_agg.get("h_acf1_med", {}).get(h)
-                ua = uq_agg.get("h_acf1_med", {}).get(h)
+                pa = pre_acf_map.get(h)
+                ua = uq_acf_map.get(h)
                 fmt = lambda v: f"{v:+.3f}" if v is not None else "–"  # noqa: E731
                 lines.append(f"| `h={h}` | {fmt(ps)} | {fmt(us)} | {fmt(pa)} | {fmt(ua)} |")
         p_phase = pre_agg.get("phase_mse_share", {})
@@ -1286,14 +1310,21 @@ def build_data_atlas(
                 f"误差能量高度集中在{phase_desc}（归一化 MSE 占比达 {dom_phase_src[dom_q]:.0%}）："
                 "优先检索条件异方差/分时段状态门控（regime-switching / phase gating）或非线性驱动耦合残差方法。"
             )
-    # Persistent multi-step residual ACF(1)
+    # Persistent multi-step causal lag-h residual ACF(h) = corr(e_{t|t-h}, e_{t+h|t})
+    acf_src = (
+        uq_agg.get("h_acf_med")
+        or uq_agg.get("h_acf1_med")
+        or pre_agg.get("h_acf_med")
+        or pre_agg.get("h_acf1_med")
+        or {}
+    )
     long_acfs = [
-        v for h, v in (uq_agg.get("h_acf1_med") or pre_agg.get("h_acf1_med") or {}).items()
-        if h > 1 and v >= 0.50
+        v for h, v in acf_src.items()
+        if h > 1 and v > CAUSAL_ACF_DRIFT_THRESHOLD
     ]
     if long_acfs:
         disc_bullets.append(
-            f"中长预报时距（h > 1）残差存在强正 Lag-1 自相关（中位数约 {max(long_acfs):+.2f}）："
+            f"中长预报时距（h > 1）存在显著因果非重叠误差自相关 ACF(h)（中位数最高约 {max(long_acfs):+.2f} > 0.25）："
             "优先检索直接多步（direct multi-horizon）状态空间、ARIMAX/误差校正（error-correction）或在线漂移适应方法。"
         )
     # Cross-target residual coupling

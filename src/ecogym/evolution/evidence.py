@@ -1662,6 +1662,99 @@ def _split_demoted_static_warnings(
     return active, demoted
 
 
+def _episode_has_skill_telemetry(record: Mapping[str, Any], transcript_text: str = "") -> bool:
+    """True when an episode has genuine skill-invocation telemetry (activity, llm_calls, or transcript)."""
+
+    finished = record.get("finished") or {}
+    activity = finished.get("activity") or {}
+    if isinstance(activity.get("skills"), dict) and (activity.get("sessions") or activity["skills"]):
+        return True
+    if _invoked_skills_from_calls(dict(record)) is not None:
+        return True
+    return bool(transcript_text)
+
+
+def _extract_verified_inner_discoveries(
+    scored_items: Sequence[tuple[dict[str, Any], dict[str, Any]]],
+    template_scores: Mapping[tuple[str, str], float],
+    names: Mapping[str, str],
+    *,
+    min_hidden_lift: float = 0.02,
+    max_rows: int = 8,
+) -> list[dict[str, Any]]:
+    """Collect top inner-loop submissions with verified >= +0.02 hidden lift over the starting template."""
+
+    rows: list[dict[str, Any]] = []
+    seen_key: set[tuple[str, str]] = set()
+    for item, rec in scored_items:
+        scored = rec.get("scored") or {}
+        if scored.get("start"):
+            continue
+        hid_raw = scored.get("score")
+        if not isinstance(hid_raw, (int, float)) or not np.isfinite(hid_raw):
+            continue
+        hid_score = float(hid_raw)
+        h_id = str(item.get("harness") or "")
+        tid = str(rec.get("task_id") or "")
+        tpl_score = template_scores.get((h_id, tid))
+        if tpl_score is None:
+            start_local = ((rec.get("start") or {}).get("local") or {}).get("score")
+            if isinstance(start_local, (int, float)) and np.isfinite(start_local) and abs(float(start_local)) <= 1e-4:
+                tpl_score = 0.0
+        if tpl_score is None:
+            continue
+        lift = hid_score - float(tpl_score)
+        if lift < min_hidden_lift - 1e-12:
+            continue
+        ep_id = str(rec.get("episode") or "")
+        dedup_k = (tid, str(scored.get("digest") or ep_id))
+        if dedup_k in seen_key:
+            continue
+        seen_key.add(dedup_k)
+        source_pool = (
+            (rec.get("evaluations") or ())
+            if scored.get("auto_ratchet")
+            else (rec.get("submissions") or ())
+        )
+        sub_rec = next((s for s in source_pool if s.get("n") == scored.get("n")), None)
+        note = str((sub_rec or {}).get("note") or "").strip()
+        if not note:
+            note = next(
+                (
+                    str(n.get("text") or "").strip()
+                    for n in (rec.get("notes") or ())
+                    if n.get("kind") in ("finding", "lesson") and str(n.get("text") or "").strip()
+                ),
+                "",
+            )
+        ep_slug = ep_id.replace(":", "-")
+        rows.append({
+            "episode": ep_id,
+            "ep_slug": ep_slug,
+            "version": f"{names.get(h_id, '')} `{h_id[:8]}`".strip(),
+            "task_id": tid,
+            "template_score": float(tpl_score),
+            "hidden_score": hid_score,
+            "hidden_lift": lift,
+            "code_dir": f"episodes/{ep_slug}/submission/",
+            "best_attempt_dir": f"episodes/{ep_slug}/best_attempt/",
+            "note": note,
+        })
+    rows.sort(key=lambda r: (-r["hidden_lift"], r["task_id"], r["episode"]))
+    # Cap at 2 discoveries per task so one high-headroom task never crowds out other domains.
+    per_task: dict[str, int] = {}
+    selected: list[dict[str, Any]] = []
+    for r in rows:
+        cnt = per_task.get(r["task_id"], 0)
+        if cnt >= 2:
+            continue
+        per_task[r["task_id"]] = cnt + 1
+        selected.append(r)
+        if len(selected) >= max_rows:
+            break
+    return selected
+
+
 def triage(
     view: dict[str, Any],
     records: dict[str, dict[str, Any]],
@@ -1672,6 +1765,9 @@ def triage(
     target_count: int = 0,
     local_evals: Mapping[str, Any] | None = None,
     season_by_task: Mapping[str, int] | None = None,
+    template_scores: Mapping[tuple[str, str], float] | None = None,
+    innovation_entries: Sequence[Mapping[str, Any]] | None = None,
+    generation: int | None = None,
 ) -> str:
     """Zero-LLM failure triage, ACT skill/hook activation attribution, and HDA cost-efficiency metrics."""
 
@@ -1736,9 +1832,70 @@ def triage(
     lines = [
         "# 病灶分诊、激活归因与效率分析（零 LLM 自动生成）",
         "",
-        "基于规则自动汇总失败模式（提交损耗、门控拦截与局部过拟合）、分时距瓶颈、技能/钩子激活归因（ACT）与"
-        "成本效率（HDA），用于优先锁定最确定、最高杠杆的 Harness 改进点。",
+        "基于规则自动汇总高价值内循环实证发现、失败模式（提交损耗、门控拦截与局部过拟合）、分时距瓶颈、"
+        "技能/钩子激活归因（ACT）与成本效率（HDA），用于优先锁定最确定、最高杠杆的 Harness 改进点。",
         "",
+    ]
+    tpl_score_map = (
+        dict(template_scores)
+        if template_scores is not None
+        else _template_score_map(view, records)
+    )
+    top_discoveries = _extract_verified_inner_discoveries(scored_items, tpl_score_map, names)
+    high_local_attempts = [
+        entry
+        for entry in (innovation_entries or ())
+        if isinstance(entry, Mapping)
+        and str(entry.get("code_dir") or "").endswith("best_attempt/")
+        and isinstance(entry.get("delta"), (int, float))
+        and float(entry["delta"]) >= 0.02
+        and (int(entry.get("window_count") or 0) < 3 or int(entry.get("window_wins") or 0) >= 2)
+    ]
+    high_local_attempts.sort(key=lambda e: (-float(e.get("delta") or 0.0), str(e.get("episode") or "")))
+    if top_discoveries or high_local_attempts:
+        lines += [
+            "## 0. Top Verified Inner-Loop Discoveries（相对模板隐藏期增益 ≥ +0.02，优先蒸馏进模板）",
+            "",
+            "以下内循环程序已在本运行中取得显著隐藏期（或高置信多窗本地）实证提升；"
+            "请优先直接阅读对应代码目录并蒸馏其核心特征/损失/建模机制至候选 `template/`，"
+            "切勿忽视已有突破重复从零摸索：",
+            "",
+        ]
+        if top_discoveries:
+            lines += [
+                "| 回合 | 版本 | 任务 | 模板分 | 隐藏得分 | 隐藏增益 Δ | 代码路径 | 提交/发现说明 |",
+                "|---|---|---|---:|---:|---:|---|---|",
+            ]
+            for disc in top_discoveries:
+                note_txt = _clip(disc["note"], 120).replace("|", "/").replace("\n", " ") or "–"
+                lines.append(
+                    f"| `{disc['episode']}` | {disc['version']} | `{disc['task_id']}` | "
+                    f"{_signed(disc['template_score'], 4)} | {_signed(disc['hidden_score'], 4)} | "
+                    f"{disc['hidden_lift']:+.4f} | `evidence/{disc['code_dir']}` | {note_txt} |"
+                )
+            lines.append("")
+        if high_local_attempts:
+            lines += [
+                "### 高增益未替换内循环 `best_attempt/`"
+                "（本地 Δ ≥ +0.02 且多窗一致，含 `episodes/<ep>/best_attempt/` 指针）",
+                "",
+                "| 回合 | 任务 | 本地 Δ | 窗口一致 | 代码目录 | 改动说明 |",
+                "|---|---|---:|---|---|---|",
+            ]
+            for att in high_local_attempts[:4]:
+                wc = int(att.get("window_count") or 0)
+                ww = int(att.get("window_wins") or 0)
+                w_txt = f"{ww}/{wc}" if wc else "–"
+                n_txt = _clip(
+                    str(att.get("note") or att.get("fallback_note") or ""), 120
+                ).replace("|", "/").replace("\n", " ") or "–"
+                lines.append(
+                    f"| `{att.get('episode', '')}` | `{att.get('task_id', '')}` | "
+                    f"{_signed(att.get('delta'), 4)} | {w_txt} | `evidence/{att['code_dir']}` | {n_txt} |"
+                )
+            lines.append("")
+
+    lines += [
         "## 1. 失败模式与提交损耗分诊",
         "",
     ]
@@ -1765,7 +1922,9 @@ def triage(
     inc_judge_secs = [
         float(rec["scored"]["seconds"])
         for item, rec in scored_items
-        if item.get("harness") == incumbent and isinstance((rec.get("scored") or {}).get("seconds"), (int, float))
+        if item.get("harness") == incumbent
+        and bool((rec.get("scored") or {}).get("start"))
+        and isinstance((rec.get("scored") or {}).get("seconds"), (int, float))
     ] + fast_inc_judge_secs
     if inc_judge_secs and max(inc_judge_secs) >= 150.0:
         lines.append(
@@ -1989,7 +2148,32 @@ def triage(
         dead_skills = [f"`{name}`（0/{tot} 回合）" for name, (hit, tot) in sorted(skill_totals.items())
                        if hit == 0 and tot > 0]
         if dead_skills:
-            lines += ["", f"- ⚠ **零激活技能（建议合并或剪枝，避免上下文膨胀）**：{'、'.join(dead_skills)}。"]
+            rounds_list = [r for r in (view.get("rounds") or ()) if isinstance(r, Mapping)]
+            if generation is not None:
+                eff_gen = int(generation)
+            else:
+                unfinished_gens = [int(r.get("generation") or 0) for r in rounds_list if not r.get("finished")]
+                finished_gens = [int(r.get("generation") or 0) for r in rounds_list if r.get("finished")]
+                if unfinished_gens:
+                    eff_gen = max(unfinished_gens)
+                elif finished_gens:
+                    eff_gen = max(finished_gens) + 1
+                else:
+                    eff_gen = 0
+            skill_eps_list = [rec for item, rec in scored_items if item.get("harness") in skill_map]
+            telem_eps = sum(
+                1 for rec in skill_eps_list if _episode_has_skill_telemetry(rec, tx_map.get(rec["episode"], ""))
+            )
+            telemetry_complete = bool(skill_eps_list) and telem_eps == len(skill_eps_list)
+            any_skill_hits = any(hit > 0 for hit, _ in skill_totals.values())
+            if eff_gen > 1 and telemetry_complete:
+                lines += ["", f"- ⚠ **零激活技能（建议合并或剪枝，避免上下文膨胀）**：{'、'.join(dead_skills)}。"]
+            elif eff_gen > 1 and any_skill_hits:
+                lines += [
+                    "",
+                    f"- ℹ **零激活技能观测（遥测不完整 {telem_eps}/{len(skill_eps_list)} 回合，暂勿剪枝）**："
+                    f"{'、'.join(dead_skills)}。",
+                ]
     lines.append("")
 
     # Section 3: HDA Cost-Efficiency Attribution
@@ -3067,9 +3251,11 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
     record = lineage(view, prior_list)
     (target / "overview.md").write_text(overview(view, records, tasks, names, ensembles)
                                         + (f"\n{record}" if record else ""), encoding="utf-8")
+    tpl_scores = _template_score_map(view, records)
     triage_md = triage(
         view, records, names, harnesses=harness_map, transcripts_by_ep=transcripts_by_ep,
         target_count=target_count, local_evals=local_evals, season_by_task=season_by_task,
+        template_scores=tpl_scores, innovation_entries=innovation_entries,
     )
     if innovation_entries:
         triage_md += (
@@ -3082,7 +3268,6 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
         (target / "data_atlas.md").write_text(data_atlas_md, encoding="utf-8")
     (target / "innovations.md").write_text(innovations(innovation_entries), encoding="utf-8")
     (target / "archive.md").write_text(archive(view, archived), encoding="utf-8")
-    tpl_scores = _template_score_map(view, records)
     (target / "lessons.md").write_text(
         lessons(records.values(), names, transcripts_by_ep=transcripts_by_ep, template_scores=tpl_scores),
         encoding="utf-8",
