@@ -1633,10 +1633,39 @@ def probe_failure_summary(bench: Bench, reason: str) -> dict[str, Any]:
 def _is_transient_probe_summary(psum: Any) -> bool:
     """True when a probe summary represents an execution/budget error that must not poison caches."""
 
-    if not isinstance(psum, Mapping):
+    if not isinstance(psum, Mapping) or not psum:
         return True
     status = str(psum.get("probe_status") or psum.get("status") or "").strip().lower()
-    return status in ("error", "missing", "skipped_early_exit", "skipped_low_budget")
+    if status in ("error", "missing", "skipped_early_exit", "skipped_low_budget"):
+        return True
+    return not status and psum.get("probe_passed") is None and psum.get("probe_pass_rate") is None
+
+
+def _probe_sample_size_of(psum: Any) -> int | None:
+    if not isinstance(psum, Mapping):
+        return None
+    raw = psum.get("sample_size")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return int(raw)
+    return None
+
+
+def _prefer_probe_summary(old: Any, new: Any) -> dict[str, Any] | None:
+    """Return the stronger non-transient probe summary (higher sample_size wins; ties prefer newer)."""
+
+    old_ok = isinstance(old, Mapping) and not _is_transient_probe_summary(old)
+    new_ok = isinstance(new, Mapping) and not _is_transient_probe_summary(new)
+    if not old_ok and not new_ok:
+        return None
+    if new_ok and not old_ok:
+        return copy.deepcopy(dict(new))
+    if old_ok and not new_ok:
+        return copy.deepcopy(dict(old))
+    old_sz = _probe_sample_size_of(old) or 0
+    new_sz = _probe_sample_size_of(new) or 0
+    if old_sz > new_sz:
+        return copy.deepcopy(dict(old))
+    return copy.deepcopy(dict(new))
 
 
 def _cacheable_stage_reports(reports: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -1649,6 +1678,27 @@ def _cacheable_stage_reports(reports: Mapping[str, Mapping[str, Any]]) -> dict[s
             rep_copy.pop("probes", None)
         cleaned[tid] = rep_copy
     return cleaned
+
+
+def _merge_cacheable_stage_reports(
+    existing: Mapping[str, Mapping[str, Any]] | None,
+    incoming: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Build cacheable reports from ``incoming`` without downgrading valid probes already in ``existing``."""
+
+    merged = _cacheable_stage_reports(incoming)
+    if not isinstance(existing, Mapping):
+        return merged
+    for tid, rep in merged.items():
+        prev_rep = existing.get(tid)
+        if not isinstance(prev_rep, Mapping):
+            continue
+        best_probe = _prefer_probe_summary(prev_rep.get("probes"), rep.get("probes"))
+        if best_probe is not None:
+            rep["probes"] = best_probe
+        else:
+            rep.pop("probes", None)
+    return merged
 
 
 def run_program_counterfactual_probes(
@@ -4188,32 +4238,81 @@ class EvolverTools:
         cache_key = (key, bench_digs)
         shared_key = smoke_cache_key(stage, key, bench_digs, self.limits, model_tools_digest=mt_dig)
         evals_store = self._evals_store()
+        full_benches = self._stage_benches(stage)
+        is_strict_subset = bool(full_benches and len(full_benches) != len(benches))
+        full_digs = tuple(b.digest for b in full_benches) if is_strict_subset else ()
+        full_cache_key = (key, full_digs) if is_strict_subset else None
+        full_shared_key = (
+            smoke_cache_key(stage, key, full_digs, self.limits, model_tools_digest=mt_dig)
+            if is_strict_subset
+            else None
+        )
         with self._lock:
             known = cache.get(cache_key)
             if known is None and self._shared_judged is not None:
                 known = self._shared_judged.get(shared_key)
                 if known is not None:
                     self._shared_judged[shared_key] = self._shared_judged.pop(shared_key)
-                    cache[cache_key] = copy.deepcopy(known)
-            if known is None:
+                    cache[cache_key] = _cacheable_stage_reports(known)
+            if known is None and is_strict_subset and full_cache_key is not None and full_shared_key is not None:
                 # Subset hit from a full-suite cached evaluation (e.g. scope="fast" after scope="full")
-                full_benches = self._stage_benches(stage)
-                if full_benches and len(full_benches) != len(benches):
-                    full_digs = tuple(b.digest for b in full_benches)
-                    full_cache_key = (key, full_digs)
-                    full_shared_key = smoke_cache_key(
-                        stage, key, full_digs, self.limits, model_tools_digest=mt_dig
-                    )
-                    full_known = cache.get(full_cache_key)
-                    if full_known is None and self._shared_judged is not None:
-                        full_known = self._shared_judged.get(full_shared_key)
-                    if full_known is not None:
-                        sliced = {b.task.id: full_known[b.task.id] for b in benches if b.task.id in full_known}
-                        if len(sliced) == len(benches):
-                            known = sliced
-                            cache[cache_key] = copy.deepcopy(sliced)
+                full_known = cache.get(full_cache_key)
+                if full_known is None and self._shared_judged is not None:
+                    full_known = self._shared_judged.get(full_shared_key)
+                if full_known is not None:
+                    sliced = {b.task.id: full_known[b.task.id] for b in benches if b.task.id in full_known}
+                    if len(sliced) == len(benches):
+                        known = _cacheable_stage_reports(sliced)
+                        cache[cache_key] = copy.deepcopy(known)
             if known is not None and shared_key in evals_store:
                 evals_store[shared_key] = evals_store.pop(shared_key)
+
+        def _parent_cancelled() -> bool:
+            return bool(
+                (self.cancel is not None and self.cancel.is_set())
+                or (self._judge_cancel is not None and self._judge_cancel.is_set())
+            )
+
+        def _budget_expired_only() -> bool:
+            return bool(budget_event is not None and budget_event.is_set() and not _parent_cancelled())
+
+        def _store_cached_reports(incoming: Mapping[str, Mapping[str, Any]]) -> None:
+            merged_local = _merge_cacheable_stage_reports(cache.get(cache_key), incoming)
+            cache[cache_key] = copy.deepcopy(merged_local)
+            if self._shared_judged is not None:
+                existing_shared = self._shared_judged.pop(shared_key, None)
+                merged_shared = _merge_cacheable_stage_reports(existing_shared, merged_local)
+                while len(self._shared_judged) >= MAX_SHARED_JUDGED:
+                    self._shared_judged.pop(next(iter(self._shared_judged)), None)
+                self._shared_judged[shared_key] = copy.deepcopy(merged_shared)
+            # Propagate any valid subset probes back into an existing full-suite cache entry so
+            # subsequent full-suite calls never re-run already-completed tasks (and never downgrade).
+            if is_strict_subset and full_cache_key is not None and full_shared_key is not None:
+                for store_dict, fkey in (
+                    (cache, full_cache_key),
+                    (self._shared_judged, full_shared_key),
+                ):
+                    if store_dict is None or fkey not in store_dict:
+                        continue
+                    full_entry = store_dict[fkey]
+                    if not isinstance(full_entry, dict):
+                        continue
+                    updated_full = dict(full_entry)
+                    changed_full = False
+                    for tid, sub_rep in merged_local.items():
+                        if tid not in updated_full or not isinstance(updated_full[tid], Mapping):
+                            continue
+                        best_p = _prefer_probe_summary(updated_full[tid].get("probes"), sub_rep.get("probes"))
+                        if best_p is not None and best_p != updated_full[tid].get("probes"):
+                            updated_full[tid] = {**updated_full[tid], "probes": best_p}
+                            changed_full = True
+                        elif best_p is None and "probes" in updated_full[tid]:
+                            cleaned_task = dict(updated_full[tid])
+                            cleaned_task.pop("probes", None)
+                            updated_full[tid] = cleaned_task
+                            changed_full = True
+                    if changed_full:
+                        store_dict[fkey] = updated_full
         cancel = cancel_override if cancel_override is not None else self._judge_cancel
         if self._model_tools_enabled():
             local_limits = replace(
@@ -4252,24 +4351,27 @@ class EvolverTools:
         if known is not None:
             result_known = copy.deepcopy(known)
             if stage == LOCAL_STAGE and want_probes:
-                missing_probe_benches = [
-                    b for b in benches
-                    if getattr(b.task, "probes", None)
-                    and result_known.get(b.task.id, {}).get("status") == "ok"
-                    and (
-                        "probes" not in result_known[b.task.id]
-                        or _is_transient_probe_summary(result_known[b.task.id].get("probes"))
-                        or (
-                            isinstance(result_known[b.task.id].get("probes"), Mapping)
-                            and isinstance(result_known[b.task.id]["probes"].get("sample_size"), int)
-                            and int(result_known[b.task.id]["probes"]["sample_size"]) < eff_probe_sample_size
-                        )
-                    )
-                ]
+                missing_probe_benches = []
+                for b in benches:
+                    if not getattr(b.task, "probes", None):
+                        continue
+                    rep_b = result_known.get(b.task.id, {})
+                    if rep_b.get("status") != "ok":
+                        continue
+                    existing_p = rep_b.get("probes")
+                    existing_sz = _probe_sample_size_of(existing_p)
+                    if (
+                        "probes" not in rep_b
+                        or _is_transient_probe_summary(existing_p)
+                        or (existing_sz is not None and existing_sz < eff_probe_sample_size)
+                    ):
+                        missing_probe_benches.append(b)
                 if missing_probe_benches:
                     cached_ev_map = self._get_cached_evals(stage, key, benches, allow_subset=True) or {}
 
                     def _fill_probe(bench_i: Bench) -> tuple[str, dict[str, Any] | None]:
+                        if _budget_expired_only():
+                            return bench_i.task.id, probe_failure_summary(bench_i, "probe_budget_expired")
                         try:
                             psum = run_program_counterfactual_probes(
                                 bench_i,
@@ -4283,7 +4385,10 @@ class EvolverTools:
                                 model_context=judge_model_ctx if self._model_tools_enabled() else None,
                             )
                         except Cancelled:
-                            raise
+                            if _budget_expired_only():
+                                psum = probe_failure_summary(bench_i, "probe_budget_expired")
+                            else:
+                                raise
                         except SandboxUnavailable:
                             psum = probe_failure_summary(bench_i, "probe_sandbox_unavailable")
                         except Exception as exc:
@@ -4306,22 +4411,11 @@ class EvolverTools:
                                 if not _is_transient_probe_summary(psum):
                                     cacheable_known[tid] = {**cacheable_known[tid], "probes": copy.deepcopy(psum)}
                     with self._lock:
-                        cache[cache_key] = copy.deepcopy(cacheable_known)
-                        if self._shared_judged is not None:
-                            self._shared_judged.pop(shared_key, None)
-                            while len(self._shared_judged) >= MAX_SHARED_JUDGED:
-                                self._shared_judged.pop(next(iter(self._shared_judged)), None)
-                            self._shared_judged[shared_key] = copy.deepcopy(cacheable_known)
+                        _store_cached_reports(cacheable_known)
             return result_known
         judge_extra: dict[str, Any] = (
             {"model_context": judge_model_ctx} if self._model_tools_enabled() else {}
         )
-
-        def _parent_cancelled() -> bool:
-            return bool(
-                (self.cancel is not None and self.cancel.is_set())
-                or (self._judge_cancel is not None and self._judge_cancel.is_set())
-            )
 
         def _budget_capped(reason: str) -> tuple[dict[str, Any], Any]:
             return (
@@ -4362,24 +4456,30 @@ class EvolverTools:
                     if diag_sum is not None:
                         report = {**report, "diagnostics": diag_sum}
                     if want_probes and getattr(bench_i.task, "probes", None):
-                        try:
-                            probe_sum = run_program_counterfactual_probes(
-                                bench_i,
-                                program,
-                                stage,
-                                self.runtime,
-                                limits=local_limits,
-                                base_evaluation=evaluation,
-                                sample_size=eff_probe_sample_size,
-                                cancel=cancel,
-                                model_context=judge_model_ctx if self._model_tools_enabled() else None,
-                            )
-                        except Cancelled:
-                            raise
-                        except SandboxUnavailable:
-                            probe_sum = probe_failure_summary(bench_i, "probe_sandbox_unavailable")
-                        except Exception as exc:
-                            probe_sum = probe_failure_summary(bench_i, f"probe_error_{type(exc).__name__}")
+                        if _budget_expired_only():
+                            probe_sum: dict[str, Any] | None = probe_failure_summary(bench_i, "probe_budget_expired")
+                        else:
+                            try:
+                                probe_sum = run_program_counterfactual_probes(
+                                    bench_i,
+                                    program,
+                                    stage,
+                                    self.runtime,
+                                    limits=local_limits,
+                                    base_evaluation=evaluation,
+                                    sample_size=eff_probe_sample_size,
+                                    cancel=cancel,
+                                    model_context=judge_model_ctx if self._model_tools_enabled() else None,
+                                )
+                            except Cancelled:
+                                if _budget_expired_only():
+                                    probe_sum = probe_failure_summary(bench_i, "probe_budget_expired")
+                                else:
+                                    raise
+                            except SandboxUnavailable:
+                                probe_sum = probe_failure_summary(bench_i, "probe_sandbox_unavailable")
+                            except Exception as exc:
+                                probe_sum = probe_failure_summary(bench_i, f"probe_error_{type(exc).__name__}")
                         if probe_sum is not None:
                             if (
                                 isinstance(probe_sum, Mapping)
@@ -4402,14 +4502,8 @@ class EvolverTools:
         }
         result = {bench.task.id: report for bench, report in zip(benches, reports, strict=True)}
         if all(report["status"] == "ok" for report in reports):
-            cacheable_result = _cacheable_stage_reports(result)
             with self._lock:
-                cache[cache_key] = copy.deepcopy(cacheable_result)
-                if self._shared_judged is not None:
-                    self._shared_judged.pop(shared_key, None)
-                    while len(self._shared_judged) >= MAX_SHARED_JUDGED:
-                        self._shared_judged.pop(next(iter(self._shared_judged)), None)
-                    self._shared_judged[shared_key] = copy.deepcopy(cacheable_result)
+                _store_cached_reports(result)
                 if len(evals) == len(benches):
                     evals_store.pop(shared_key, None)
                     while len(evals_store) >= MAX_SHARED_EVALS:
@@ -4558,15 +4652,16 @@ class EvolverTools:
                     self._incumbent_probes = {}
                 return {}
             cache_map: dict[str, dict[str, Any]] = dict(self._incumbent_probes or {})
-            needed_benches = [
-                b for b in probe_benches
-                if b.task.id not in cache_map
-                or _is_transient_probe_summary(cache_map[b.task.id])
-                or (
-                    isinstance(cache_map[b.task.id].get("sample_size"), int)
-                    and int(cache_map[b.task.id]["sample_size"]) < eff_sample_size
-                )
-            ]
+            needed_benches = []
+            for b in probe_benches:
+                existing_p = cache_map.get(b.task.id)
+                existing_sz = _probe_sample_size_of(existing_p)
+                if (
+                    b.task.id not in cache_map
+                    or _is_transient_probe_summary(existing_p)
+                    or (existing_sz is not None and existing_sz < eff_sample_size)
+                ):
+                    needed_benches.append(b)
             if needed_benches:
                 reports = self._judge_template(
                     template,
@@ -4578,10 +4673,10 @@ class EvolverTools:
                 )
                 for tid, rep in reports.items():
                     if isinstance(rep, Mapping) and isinstance(rep.get("probes"), Mapping):
-                        psum = dict(rep["probes"])
-                        if not _is_transient_probe_summary(psum):
-                            cache_map[tid] = psum
-                        elif tid in cache_map and _is_transient_probe_summary(cache_map[tid]):
+                        best_p = _prefer_probe_summary(cache_map.get(tid), rep["probes"])
+                        if best_p is not None:
+                            cache_map[tid] = best_p
+                        else:
                             cache_map.pop(tid, None)
                 self._incumbent_probes = cache_map
             if benches is None:

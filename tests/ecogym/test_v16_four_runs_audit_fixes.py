@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from ecogym.episodes.agent import AgentSpec
+from ecogym.episodes.agent import AgentSpec, Cancelled
 from ecogym.episodes.judge import Evaluation, Limits, Run, report_of, timestamps
 from ecogym.episodes.runner import CONTINUE_PROVIDER_STALL_SHARE, _follow_up
 from ecogym.episodes.search import (
@@ -30,6 +30,7 @@ from ecogym.episodes.tools import (
     EpisodeTools,
     apply_probe_non_regression_guard,
     summarize_local_probes,
+    walk_forward_selection,
 )
 from ecogym.evaluation.harness import Bench
 from ecogym.evaluation.suite import SuiteGates
@@ -40,6 +41,8 @@ from ecogym.evolution.evolver import (
     LOCAL_COLLAPSE_THRESHOLD,
     NAIVE_PROBE_FLOOR_EXTRA_CAP,
     EvolverTools,
+    _CompositeCancel,
+    _is_transient_probe_summary,
     _observed_incumbent_episode_probe_rate,
 )
 from ecogym.evolution.loop import Evolution, EvolveConfig
@@ -1699,6 +1702,415 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
         self.assertEqual(pypi_urls, ["https://pypi.org/pypi/acme-ts/json"])
         self.assertEqual(len(res_py_url), 1)
         self.assertEqual(res_py_url[0].url, "https://pypi.org/project/acme-ts/")
+
+    def test_submit_grace_period_probe_budget_walk_forward_null_start_and_error_short_circuit(self) -> None:
+        base_bench = synthetic_bench()
+        probe_task = replace(
+            base_bench.task,
+            probes=({"name": "p1", "column": "u", "delta": 1.0, "target": "y", "expected_sign": 1, "horizons": (1,)},),
+        )
+        bench = Bench(
+            probe_task,
+            base_bench.frame,
+            optimization=tuple(base_bench.partitions.intervals["model_selection"].keys()),
+        )
+        start_uq = _make_eval_for_scale(bench, LOCAL_STAGE, 0.10)
+        cand_uq = _make_eval_for_scale(bench, LOCAL_STAGE, 0.25)
+
+        # 1) walk_forward_selection with require_probes=True fails closed on candidate error even when start_probes=None
+        wf_err = walk_forward_selection(
+            cand_uq,
+            start_uq,
+            pre_available=False,
+            candidate_probes={"status": "error", "error": "probe_run_fit_timeout", "evaluated": 1, "pass_rate": 0.0},
+            start_probes=None,
+            require_probes=True,
+        )
+        self.assertFalse(wf_err["passed"])
+        self.assertEqual(wf_err["reason"], "probe_eval_error")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            start_prog = root / "start" / "program"
+            sub_dir = root / "work" / "submission"
+            start_prog.mkdir(parents=True)
+            sub_dir.mkdir(parents=True)
+            (start_prog / "predictor.py").write_text("# start\n", encoding="utf-8")
+            (sub_dir / "predictor.py").write_text("# cand\n", encoding="utf-8")
+
+            # 2) submit() during wrap-up grace (deadline passed by 10s, grace=180s) runs probes cleanly & admits pass
+            tools_grace = EpisodeTools(
+                bench=bench,
+                root=root,
+                runtime=SimpleNamespace(),  # type: ignore[arg-type]
+                limits=Limits(fit_seconds=600.0, forecast_seconds=60.0, total_seconds=1800.0),
+                deadline=clock.now() - 10.0,
+                grace_seconds=180.0,
+                usage=dict,
+                event=lambda *_: None,
+                start={
+                    "digest": "start-dig",
+                    "program": str(start_prog),
+                    "healthy": True,
+                    "local": {"score": 0.10, "status": "ok", "fit_seconds": 1.0},
+                    "evaluation": start_uq,
+                    "probes": {"status": "passed", "evaluated": 1, "passed": 1, "pass_rate": 1.0, "total": 1},
+                },
+                selection_policy=WALK_FORWARD_SELECTION,
+                require_probes=True,
+            )
+            probe_runs: list[float] = []
+            with (
+                patch.object(
+                    tools_grace,
+                    "_run_local",
+                    return_value=(
+                        1,
+                        "grace-pass-dig",
+                        sub_dir,
+                        {"status": "ok", "coverage": 1.0, "score": 0.25, "fit_seconds": 1.0},
+                        True,
+                        {"passed": True, "reason": "passed", "candidate_score": 0.25},
+                    ),
+                ),
+                patch(
+                    "ecogym.episodes.tools.run_local_counterfactual_probes",
+                    side_effect=lambda *a, limits=None, **kw: (
+                        probe_runs.append(float(limits.fit_seconds))
+                        or {"status": "passed", "evaluated": 1, "passed": 1, "pass_rate": 1.0, "total": 1}
+                    ),
+                ),
+                patch.object(tools_grace, "_audit_submission", return_value=([], None)),
+            ):
+                res_grace = tools_grace.submit("wrap-up submission")
+            self.assertEqual(len(probe_runs), 1)
+            self.assertTrue(res_grace["replaces_start"])
+            self.assertEqual(res_grace["local_selection"]["reason"], "passed")
+
+            # When remaining grace itself is < 15s (e.g. deadline - 170s, grace = 180s), submit() still skips safely
+            tools_grace.deadline = clock.now() - 170.0
+            probe_runs.clear()
+            with (
+                patch.object(
+                    tools_grace,
+                    "_run_local",
+                    return_value=(
+                        2,
+                        "grace-low-dig",
+                        sub_dir,
+                        {"status": "ok", "coverage": 1.0, "score": 0.25, "fit_seconds": 1.0},
+                        True,
+                        {"passed": True, "reason": "passed", "candidate_score": 0.25},
+                    ),
+                ),
+                patch("ecogym.episodes.tools.run_local_counterfactual_probes") as mock_low,
+                patch.object(tools_grace, "_audit_submission", return_value=([], None)),
+            ):
+                res_grace_low = tools_grace.submit("almost expired grace")
+                mock_low.assert_not_called()
+            self.assertFalse(res_grace_low["replaces_start"])
+            self.assertEqual(res_grace_low["local_selection"]["reason"], "probe_unverified_low_budget")
+
+            # 3) _apply_local_probe_guard does NOT run expensive _start_local_probes when candidate already errored,
+            #    and _start_local_probes falls back to start["report"]["fit_seconds"] when missing from start["local"]
+            tools_err = EpisodeTools(
+                bench=bench,
+                root=root,
+                runtime=SimpleNamespace(),  # type: ignore[arg-type]
+                limits=Limits(fit_seconds=600.0, forecast_seconds=60.0, total_seconds=1800.0),
+                deadline=clock.now() + 25.0,
+                usage=dict,
+                event=lambda *_: None,
+                start={
+                    "digest": "heavy-rep-start",
+                    "program": str(start_prog),
+                    "healthy": True,
+                    "local": {"score": 0.10, "status": "ok"},
+                    "report": {"status": "ok", "fit_seconds": 40.0},
+                    "evaluation": start_uq,
+                },
+                selection_policy=WALK_FORWARD_SELECTION,
+                require_probes=True,
+            )
+            with patch("ecogym.episodes.tools.run_local_counterfactual_probes") as mock_start_probe:
+                sel_err, _ = tools_err._apply_local_probe_guard(
+                    {"passed": True, "reason": "passed"},
+                    {"status": "error", "error": "probe_run_fit_timeout", "pass_rate": 0.0},
+                    accepted=True,
+                )
+                # Also verify _start_local_probes sees report["fit_seconds"]=40.0 and skips at left=25s!
+                res_start_skip = tools_err._start_local_probes()
+                mock_start_probe.assert_not_called()
+            self.assertFalse(sel_err["passed"])
+            self.assertEqual(sel_err["reason"], "probe_eval_error")
+            self.assertIsNotNone(res_start_skip)
+            assert res_start_skip is not None
+            self.assertEqual(res_start_skip["status"], "skipped_low_budget")
+
+    def test_evolver_budget_event_probe_cancel_and_subset_full_cache_propagation(self) -> None:
+        self.assertTrue(_is_transient_probe_summary({}))
+        base_bench = synthetic_bench()
+        probe_def = ({"name": "p1", "column": "u", "delta": 1.0, "target": "y", "expected_sign": 1, "horizons": (1,)},)
+        t1 = replace(base_bench.task, id="synth.ds1.a@1", dataset="ds1", probes=probe_def)
+        t2 = replace(base_bench.task, id="synth.ds2.b@1", dataset="ds2", probes=probe_def)
+        opt = tuple(base_bench.partitions.intervals["model_selection"].keys())
+        b1 = Bench(t1, base_bench.frame, optimization=opt)
+        b2 = Bench(t2, base_bench.frame, optimization=opt)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inc_root = root / "inc"
+            (inc_root / "template").mkdir(parents=True)
+            (inc_root / "template" / "predictor.py").write_text("# inc\n", encoding="utf-8")
+            inc = SimpleNamespace(
+                root=inc_root, digest="inc_dig", name="seed", agent=AgentSpec(model="deepseek-chat")
+            )
+            shared_judged: dict = {}
+            et = EvolverTools(
+                root=root / "evo",
+                incumbent=inc,  # type: ignore[arg-type]
+                names=("a",),
+                tag="t",
+                smoke=b1,
+                others=(b2,),
+                runtime=SimpleNamespace(),  # type: ignore[arg-type]
+                limits=Limits(),
+                forbidden=(),
+                deadline=clock.now() + 1800.0,
+                usage=dict,
+                event=lambda *a, **kw: None,
+                generation=1,
+                suite_gates=SuiteGates(require_probes=True, min_probe_pass_rate=0.70, probe_regression_tol=0.02),
+                shared_judged=shared_judged,
+            )
+            v1 = et.work / "variants" / "v1"
+            v1.mkdir(parents=True)
+            (v1 / "predictor.py").write_text("# v1\n", encoding="utf-8")
+
+            def fake_judge(b, program, stage, runtime, limits, **kwargs):
+                ev = _make_eval_for_scale(b, stage, 0.20)
+                return _ok_report(b, ev), ev
+
+            # 1) budget_event firing during run_program_counterfactual_probes (both fresh and cache-hit backfill)
+            #    MUST return transient probe_status="error" without crashing with Cancelled or poisoning caches!
+            budget_ev = threading.Event()
+            comp_cancel = _CompositeCancel(None, budget_ev)
+
+            def fake_probe_budget_cancel(b, program, stage, runtime, **kwargs):
+                budget_ev.set()
+                raise Cancelled("probe budget expired")
+
+            with (
+                patch("ecogym.evolution.evolver.judge_program", side_effect=fake_judge),
+                patch(
+                    "ecogym.evolution.evolver.run_program_counterfactual_probes",
+                    side_effect=fake_probe_budget_cancel,
+                ),
+            ):
+                rep_fresh = et._judge_template(
+                    v1,
+                    et.root / "checks" / "fresh-bcap",
+                    benches=[b1, b2],
+                    cancel_override=comp_cancel,
+                    budget_event=budget_ev,
+                    run_probes=True,
+                )
+                self.assertEqual(rep_fresh[t1.id]["probes"]["probe_status"], "error")
+                self.assertEqual(rep_fresh[t2.id]["probes"]["probe_status"], "error")
+                for cached_map in (et._judged, shared_judged):
+                    for entry in cached_map.values():
+                        self.assertNotIn("probes", entry[t1.id])
+                        self.assertNotIn("probes", entry[t2.id])
+
+                # Cache-hit backfill path with budget_event also fails closed without raising Cancelled
+                budget_ev.clear()
+                rep_fill = et._judge_template(
+                    v1,
+                    et.root / "checks" / "fill-bcap",
+                    benches=[b1, b2],
+                    cancel_override=comp_cancel,
+                    budget_event=budget_ev,
+                    run_probes=True,
+                )
+                self.assertEqual(rep_fill[t1.id]["probes"]["probe_status"], "error")
+
+            # Real parent cancellation STILL propagates Cancelled
+            parent_cancel = threading.Event()
+            parent_cancel.set()
+            et._judge_cancel = parent_cancel
+            try:
+                with (
+                    patch("ecogym.evolution.evolver.judge_program", side_effect=fake_judge),
+                    patch(
+                        "ecogym.evolution.evolver.run_program_counterfactual_probes",
+                        side_effect=Cancelled("parent cancelled"),
+                    ),
+                    self.assertRaises(Cancelled),
+                ):
+                    et._judge_template(
+                        v1,
+                        et.root / "checks" / "parent-cancel",
+                        benches=[b1, b2],
+                        cancel_override=_CompositeCancel(parent_cancel, budget_ev),
+                        budget_event=budget_ev,
+                        run_probes=True,
+                    )
+            finally:
+                et._judge_cancel = None
+
+            # 2) Subset backfill at sample_size=32 propagates into full-suite cache without re-running b1,
+            #    and a later sample_size=16 subset call NEVER downgrades cached sample_size=32 probes!
+            probe_runs: list[tuple[str, int]] = []
+
+            def fake_probe_ok(b, program, stage, runtime, *, sample_size=32, **kwargs):
+                probe_runs.append((b.task.id, int(sample_size)))
+                return {
+                    "probe_status": "passed",
+                    "probe_passed": True,
+                    "probe_pass_rate": 1.0,
+                    "failed_probes": [],
+                }
+
+            with (
+                patch("ecogym.evolution.evolver.judge_program", side_effect=fake_judge),
+                patch("ecogym.evolution.evolver.run_program_counterfactual_probes", side_effect=fake_probe_ok),
+            ):
+                et._judge_template(
+                    v1,
+                    et.root / "checks" / "sub-32",
+                    benches=[b1],
+                    run_probes=True,
+                    probe_sample_size=FULL_PROBE_SAMPLE_SIZE,
+                )
+                self.assertEqual(probe_runs, [(t1.id, FULL_PROBE_SAMPLE_SIZE)])
+                probe_runs.clear()
+                rep_full = et._judge_template(
+                    v1,
+                    et.root / "checks" / "full-32",
+                    benches=[b1, b2],
+                    run_probes=True,
+                    probe_sample_size=FULL_PROBE_SAMPLE_SIZE,
+                )
+                # Only b2 needed probing because b1's 32-sample probe propagated into the full-suite cache!
+                self.assertEqual(probe_runs, [(t2.id, FULL_PROBE_SAMPLE_SIZE)])
+                self.assertEqual(rep_full[t1.id]["probes"]["sample_size"], FULL_PROBE_SAMPLE_SIZE)
+                self.assertEqual(rep_full[t2.id]["probes"]["sample_size"], FULL_PROBE_SAMPLE_SIZE)
+
+                # Subsequent 16-sample call hits 32-sample cache with 0 extra probe calls and preserves sample_size=32
+                probe_runs.clear()
+                rep_fast = et._judge_template(
+                    v1,
+                    et.root / "checks" / "sub-16",
+                    benches=[b1],
+                    run_probes=True,
+                    probe_sample_size=FAST_SCREEN_PROBE_SAMPLE_SIZE,
+                )
+                self.assertEqual(probe_runs, [])
+                self.assertEqual(rep_fast[t1.id]["probes"]["sample_size"], FULL_PROBE_SAMPLE_SIZE)
+
+    def test_search_handles_backticks_cjk_punctuation_digit_owners_and_intent_slash_phrases(self) -> None:
+        hf_ok = json.dumps(
+            [
+                {
+                    "id": "amazon/chronos-2",
+                    "downloads": 5000,
+                    "likes": 40,
+                    "pipeline_tag": "time-series-forecasting",
+                },
+                {
+                    "id": "01-ai/Yi-34B",
+                    "downloads": 9000,
+                    "likes": 80,
+                    "pipeline_tag": "time-series-forecasting",
+                },
+            ]
+        ).encode("utf-8")
+
+        # 1) Backtick-wrapped, CJK-punctuated, trailing-period, and digit-leading HF references resolve cleanly
+        for q, expected_search, expected_url in (
+            ("`https://huggingface.co/amazon/chronos-2`", "search=amazon%2Fchronos-2", "https://huggingface.co/amazon/chronos-2"),
+            ("查找 https://huggingface.co/amazon/chronos-2，评估权重", "search=amazon%2Fchronos-2", "https://huggingface.co/amazon/chronos-2"),
+            ("hf_repo_id=amazon/chronos-2.", "search=amazon%2Fchronos-2", "https://huggingface.co/amazon/chronos-2"),
+            ("hf_repo_id=`amazon/chronos-2`", "search=amazon%2Fchronos-2", "https://huggingface.co/amazon/chronos-2"),
+            ("huggingface amazon/chronos-2.", "search=amazon%2Fchronos-2", "https://huggingface.co/amazon/chronos-2"),
+            ("https://huggingface.co/01-ai/Yi-34B", "search=01-ai%2FYi-34B", "https://huggingface.co/01-ai/Yi-34B"),
+            ("hf_repo_id=01-ai/Yi-34B", "search=01-ai%2FYi-34B", "https://huggingface.co/01-ai/Yi-34B"),
+        ):
+            seen_urls: list[str] = []
+            with patch(
+                "ecogym.episodes.search._http_fetch",
+                side_effect=lambda u, _s=seen_urls, **kw: (_s.append(u) or (200, hf_ok)),
+            ):
+                res = _search_huggingface(q, timeout=5.0)
+            self.assertTrue(seen_urls, msg=f"No HF call for {q!r}")
+            self.assertIn(expected_search, seen_urls[0], msg=f"Bad HF search URL for {q!r}: {seen_urls[0]}")
+            self.assertNotIn("%2Fchronos-2.", seen_urls[0])
+            self.assertIn(expected_url, [r.url for r in res])
+
+        # 2) Generic ML intent + slash phrases NEVER send bogus owner/repo search (e.g. TiDE/N-BEATSx, temperature/vpd)
+        for q, forbidden_fragment in (
+            ("pretrained TiDE/N-BEATSx time-series forecasting", "TiDE%2FN-BEATSx"),
+            ("zero-shot greenhouse temperature/vpd foundation model", "temperature%2Fvpd"),
+            ("open-source PatchTST/iTransformer time-series forecasting", "PatchTST%2FiTransformer"),
+        ):
+            seen_urls = []
+            with patch(
+                "ecogym.episodes.search._http_fetch",
+                side_effect=lambda u, _s=seen_urls, **kw: (_s.append(u) or (200, b"[]")),
+            ):
+                _search_huggingface(q, timeout=5.0)
+            self.assertTrue(seen_urls)
+            self.assertTrue(
+                all(forbidden_fragment not in u for u in seen_urls),
+                msg=f"Bogus slash repo leaked for {q!r}: {seen_urls}",
+            )
+            self.assertTrue(all("search=open-source" not in u and "search=zero-shot" not in u for u in seen_urls))
+
+        # 3) Backticks, CJK punctuation, and URL-only PyPI queries NEVER corrupt pkg name or scrape prose words;
+        #    explicit GitHub URLs still return valid PyPI results even with surrounding prose like "Compare ... and ..."
+        uni2ts_pypi_ok = json.dumps(
+            {
+                "info": {
+                    "name": "uni2ts",
+                    "version": "2.0.0",
+                    "summary": "Unified Training of Universal Time Series Forecasting Transformers",
+                    "license": "Apache-2.0",
+                },
+                "urls": [{"upload_time_iso_8601": "2026-06-01T00:00:00Z"}],
+            }
+        ).encode("utf-8")
+        for q, expected_urls in (
+            ("`https://github.com/SalesforceAIResearch/uni2ts`", ["https://pypi.org/pypi/uni2ts/json"]),
+            ("`https://pypi.org/project/uni2ts`", ["https://pypi.org/pypi/uni2ts/json"]),
+            ("参考 https://github.com/SalesforceAIResearch/uni2ts。", ["https://pypi.org/pypi/uni2ts/json"]),
+            (
+                "Compare https://github.com/SalesforceAIResearch/uni2ts and https://arxiv.org/abs/2402.02592",
+                ["https://pypi.org/pypi/uni2ts/json"],
+            ),
+        ):
+            seen_py: list[str] = []
+            with patch(
+                "ecogym.episodes.search._http_fetch",
+                side_effect=lambda u, _s=seen_py, **kw: (_s.append(u) or (200, uni2ts_pypi_ok)),
+            ):
+                res_py = _search_pypi(q, timeout=5.0)
+            self.assertEqual(seen_py, expected_urls, msg=f"Unexpected PyPI URLs for {q!r}: {seen_py}")
+            self.assertEqual([r.url for r in res_py], ["https://pypi.org/project/uni2ts/"])
+
+        # Pure HuggingFace model URL without PyPI intent does NOT waste HTTP calls on PyPI
+        with patch("ecogym.episodes.search._http_fetch") as mock_hf_only_pypi:
+            self.assertEqual(_search_pypi("https://huggingface.co/amazon/chronos-2", timeout=5.0), [])
+            mock_hf_only_pypi.assert_not_called()
+
+        # 4) Generic PyPI intent + slash phrase does NOT promote "vpd" ahead of earlier tokens via _HF_REPO_RE
+        seen_py_slash: list[str] = []
+        with patch(
+            "ecogym.episodes.search._http_fetch",
+            side_effect=lambda u, **kw: (seen_py_slash.append(u) or (404, b"")),
+        ):
+            _search_pypi("pytorch package acme-ts greenhouse temperature/vpd forecasting", timeout=5.0)
+        self.assertEqual(seen_py_slash[0], "https://pypi.org/pypi/acme-ts/json")
+        self.assertNotIn("https://pypi.org/pypi/vpd/json", seen_py_slash[:2])
 
 
 if __name__ == "__main__":

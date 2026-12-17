@@ -506,10 +506,16 @@ def _effective_window_loss_cap(windows: Sequence[Mapping[str, Any]]) -> float:
     return round(min(WALK_FORWARD_SMALL_WINDOW_LOSS_CAP, max(WALK_FORWARD_WINDOW_LOSS_CAP, scaled)), 4)
 
 
+def _is_transient_local_probe(summary: Any) -> bool:
+    if not isinstance(summary, Mapping):
+        return False
+    return str(summary.get("status") or "").strip().lower() in _TRANSIENT_LOCAL_PROBE_STATUSES
+
+
 def _probe_pass_rate(summary: Mapping[str, Any] | None) -> float | None:
     if not isinstance(summary, Mapping):
         return None
-    if summary.get("status") in ("skipped_low_budget", "skipped_inactive", "error"):
+    if str(summary.get("status") or "").strip().lower() in ("skipped_low_budget", "skipped_inactive", "error"):
         return None
     evaluated = summary.get("evaluated")
     if isinstance(evaluated, int) and evaluated <= 0:
@@ -665,7 +671,7 @@ def walk_forward_selection(
     """Two-fold causal walk-forward selection across ``calibration_pre`` and ``calibration_uq``."""
 
     def _finalize(res: dict[str, Any]) -> dict[str, Any]:
-        if candidate_probes is not None and start_probes is not None:
+        if candidate_probes is not None and (start_probes is not None or require_probes):
             guarded, warn = apply_probe_non_regression_guard(
                 res,
                 candidate_probes,
@@ -2804,7 +2810,7 @@ class EpisodeTools:
             self._local_cache[(start["digest"], LOCAL_STAGE)] = (start["report"], start["evaluation"])
             if (
                 isinstance(start.get("probes"), Mapping)
-                and start["probes"].get("status") not in _TRANSIENT_LOCAL_PROBE_STATUSES
+                and not _is_transient_local_probe(start.get("probes"))
             ):
                 self._local_probe_cache[str(start["digest"])] = copy.deepcopy(dict(start["probes"]))
         self.submissions: list[dict[str, Any]] = []
@@ -3009,13 +3015,14 @@ class EpisodeTools:
         cancel: threading.Event | None = None,
         check_open: bool = True,
         ignore_deadline: bool = False,
+        grace_seconds: float = 0.0,
     ) -> dict[str, Any] | None:
         if not self.start or not self.start.get("healthy"):
             return None
         existing_start = self.start.get("probes")
         if (
             isinstance(existing_start, Mapping)
-            and existing_start.get("status") not in _TRANSIENT_LOCAL_PROBE_STATUSES
+            and not _is_transient_local_probe(existing_start)
         ):
             return copy.deepcopy(dict(existing_start))
         start_dig = str(self.start.get("digest") or "")
@@ -3023,22 +3030,35 @@ class EpisodeTools:
             return None
         with self._lock:
             cached = self._local_probe_cache.get(start_dig)
-        if cached is not None and cached.get("status") not in _TRANSIENT_LOCAL_PROBE_STATUSES:
+        if cached is not None and not _is_transient_local_probe(cached):
             return copy.deepcopy(cached)
         start_prog = self.start.get("program")
         if not start_prog:
             return None
+        start_summary: dict[str, Any] = dict(self.start.get("local") or {"status": "ok"})
+        if start_summary.get("fit_seconds") is None and isinstance(self.start.get("report"), Mapping):
+            rep_fit = self.start["report"].get("fit_seconds")
+            if rep_fit is not None:
+                start_summary["fit_seconds"] = rep_fit
         extra_kw: dict[str, Any] = {}
-        if cancel is not None or not check_open or ignore_deadline:
-            extra_kw = {"cancel": cancel, "check_open": check_open, "ignore_deadline": ignore_deadline}
+        if cancel is not None or not check_open or ignore_deadline or grace_seconds > 0.0:
+            extra_kw = {
+                "cancel": cancel,
+                "check_open": check_open,
+                "ignore_deadline": ignore_deadline,
+                "grace_seconds": grace_seconds,
+            }
         res = self._run_local_probes(
             Path(start_prog),
             start_dig,
             self.start.get("evaluation"),
-            self.start.get("local") or {"status": "ok"},
+            start_summary,
             **extra_kw,
         )
-        if res is not None and res.get("status") not in ("skipped_low_budget", "skipped_inactive", "error"):
+        if (
+            res is not None
+            and str(res.get("status") or "").strip().lower() not in ("skipped_low_budget", "skipped_inactive", "error")
+        ):
             with self._lock:
                 self._local_probe_cache[start_dig] = copy.deepcopy(res)
                 self.start["probes"] = copy.deepcopy(res)
@@ -3053,6 +3073,7 @@ class EpisodeTools:
         cancel: threading.Event | None = None,
         check_open: bool = True,
         ignore_deadline: bool = False,
+        grace_seconds: float = 0.0,
     ) -> tuple[dict[str, Any], str | None]:
         """Apply ``walk_forward/1`` probe non-regression check/warning against starting template probes."""
 
@@ -3062,14 +3083,18 @@ class EpisodeTools:
             or not (self.require_probes or (self.start is not None and isinstance(self.start.get("probes"), Mapping)))
         ):
             return selection, None
-        if self.require_probes and accepted and selection.get("passed"):
+        cand_status = str(probes.get("status") or "").strip().lower()
+        if self.require_probes and accepted and selection.get("passed") and cand_status != "error":
             start_probes = self._start_local_probes(
-                cancel=cancel, check_open=check_open, ignore_deadline=ignore_deadline
+                cancel=cancel,
+                check_open=check_open,
+                ignore_deadline=ignore_deadline,
+                grace_seconds=grace_seconds,
             )
         elif (
             self.start is not None
             and isinstance(self.start.get("probes"), Mapping)
-            and self.start["probes"].get("status") not in _TRANSIENT_LOCAL_PROBE_STATUSES
+            and not _is_transient_local_probe(self.start.get("probes"))
         ):
             start_probes = copy.deepcopy(dict(self.start["probes"]))
         else:
@@ -3088,6 +3113,7 @@ class EpisodeTools:
         cancel: threading.Event | None = None,
         check_open: bool = True,
         ignore_deadline: bool = False,
+        grace_seconds: float = 0.0,
     ) -> dict[str, Any] | None:
         if not getattr(self.bench.task, "probes", None):
             return None
@@ -3095,9 +3121,9 @@ class EpisodeTools:
             return None
         with self._lock:
             cached = self._local_probe_cache.get(digest)
-        if cached is not None and cached.get("status") not in _TRANSIENT_LOCAL_PROBE_STATUSES:
+        if cached is not None and not _is_transient_local_probe(cached):
             return copy.deepcopy(cached)
-        left = self._current_deadline() - clock.now()
+        left = self._current_deadline() + max(0.0, float(grace_seconds)) - clock.now()
         raw_obs_fit = summary.get("fit_seconds")
         obs_fit = (
             float(raw_obs_fit)
@@ -3154,7 +3180,7 @@ class EpisodeTools:
                     self._open()
                 with self._lock:
                     cached = self._local_probe_cache.get(digest)
-                if cached is not None and cached.get("status") not in _TRANSIENT_LOCAL_PROBE_STATUSES:
+                if cached is not None and not _is_transient_local_probe(cached):
                     return copy.deepcopy(cached)
                 probe_res = run_local_counterfactual_probes(
                     self.bench,
@@ -3182,7 +3208,7 @@ class EpisodeTools:
                 "sample_size": LOCAL_PROBE_SAMPLE_SIZE,
                 "failed_probes": [],
             }
-        if probe_res is not None and probe_res.get("status") not in _TRANSIENT_LOCAL_PROBE_STATUSES:
+        if probe_res is not None and not _is_transient_local_probe(probe_res):
             with self._lock:
                 self._local_probe_cache[digest] = copy.deepcopy(probe_res)
         return probe_res
@@ -3569,8 +3595,12 @@ class EpisodeTools:
             and accepted
             and selection.get("passed")
         ):
-            cached_probes = self._run_local_probes(program, digest, evaluation, summary)
-        selection, probe_guard_warn = self._apply_local_probe_guard(selection, cached_probes, accepted=accepted)
+            cached_probes = self._run_local_probes(
+                program, digest, evaluation, summary, grace_seconds=self.grace_seconds
+            )
+        selection, probe_guard_warn = self._apply_local_probe_guard(
+            selection, cached_probes, accepted=accepted, grace_seconds=self.grace_seconds
+        )
         record = {"n": number, "digest": digest, "program": str(program), "accepted": accepted,
                   "note": str(note)[:4000], "at": time.time(), "local": summary, "local_selection": selection,
                   **({"probes": cached_probes} if cached_probes is not None else {})}
