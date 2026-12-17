@@ -21,6 +21,7 @@ import json
 import math
 import os
 import random
+import re
 import struct
 import sys
 import traceback
@@ -31,6 +32,54 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+# worker_main.py runs standalone inside isolated model-python venvs without ecogym; keep fallback.
+try:
+    from ecogym.data.spec import canonical_role as _canonical_role  # type: ignore[import-not-found]
+except ImportError:
+    _FALLBACK_ROLE_SPLIT = re.compile(r"[^a-z0-9]+")
+    _FALLBACK_ROLE_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
+        ("audit", frozenset({
+            "audit", "strata", "stratum", "outcome", "diagnostic", "diagnostics",
+            "meta", "metadata", "eval", "evaluation",
+        })),
+        ("target", frozenset({"target", "targets", "response", "dependent"})),
+        ("forecast", frozenset({
+            "forecast", "forecasts", "forecasted", "prediction", "predictions", "predicted", "outlook", "nwp",
+        })),
+        ("action", frozenset({
+            "action", "actions", "control", "controls", "controller", "actuator", "actuators",
+            "setpoint", "setpoints", "intervention", "interventions", "treatment", "treatments",
+            "command", "commands", "policy", "decision", "manipulation", "manipulated", "vip",
+        })),
+        ("calendar", frozenset({
+            "calendar", "time", "temporal", "clock", "cyclical", "seasonal", "seasonality", "date",
+        })),
+        ("environment", frozenset({
+            "environment", "environmental", "env", "weather", "forcing", "forcings", "driver", "drivers",
+            "exogenous", "external", "ambient", "boundary", "climate", "meteo", "meteorological",
+            "disturbance", "input", "inputs", "resource", "resources",
+        })),
+        ("state", frozenset({
+            "state", "states", "status", "stock", "stocks", "inventory", "level", "levels",
+            "sensor", "observation", "observations", "internal", "endogenous", "population",
+            "composition", "static",
+        })),
+    )
+
+    def _canonical_role(role: str | None) -> str:
+        if role is None:
+            return "other"
+        raw = str(role).strip().lower()
+        if not raw:
+            return "other"
+        tokens = frozenset(tok for tok in _FALLBACK_ROLE_SPLIT.split(raw) if tok)
+        if not tokens:
+            return "other"
+        for canonical_name, group_tokens in _FALLBACK_ROLE_GROUPS:
+            if tokens & group_tokens:
+                return canonical_name
+        return "other"
 
 # Headless worker: override notebook backends (e.g. Colab's matplotlib_inline) before third-party imports.
 os.environ["MPLBACKEND"] = "Agg"
@@ -663,36 +712,120 @@ def _align_series_futures(
     return parsed
 
 
-def _detect_series_runs(
-    arr: np.ndarray, n_targets: int
-) -> tuple[list[tuple[int, int]], list[int], list[int], bool]:
-    """Return ``(runs, run_lengths, gap_lengths, is_episodic_wells)`` for one 2D series."""
+def _align_series_segment_ids(
+    histories: Sequence[np.ndarray],
+    segment_id: np.ndarray | None,
+    extra_segment_ids: Sequence[np.ndarray | None] | None,
+) -> list[np.ndarray | None]:
+    """Normalize optional per-history 1D ``segment_id`` arrays aligned to ``histories``."""
 
-    fin_mask = np.all(np.isfinite(arr[:, :n_targets]), axis=1)
-    runs_here: list[tuple[int, int]] = []
-    run_lens: list[int] = []
-    gap_lens: list[int] = []
-    r_start: int | None = None
+    n_hist = len(histories)
+    raw_list: list[np.ndarray | None] = [segment_id]
+    if extra_segment_ids is not None:
+        raw_list.extend(list(extra_segment_ids)[: max(0, n_hist - 1)])
+    while len(raw_list) < n_hist:
+        raw_list.append(None)
+
+    parsed: list[np.ndarray | None] = []
+    for hist, raw in zip(histories, raw_list, strict=True):
+        if raw is None:
+            parsed.append(None)
+            continue
+        seg = np.asarray(raw).reshape(-1)
+        if seg.shape[0] != hist.shape[0]:
+            raise ValueError(
+                f"segment_id length ({seg.shape[0]}) must match history length ({hist.shape[0]})"
+            )
+        parsed.append(seg)
+    return parsed
+
+
+def _extract_segment_runs(
+    arr: np.ndarray,
+    n_targets: int,
+    segment_id: np.ndarray | None = None,
+) -> list[tuple[int, int]]:
+    """Return inclusive ``(start, end)`` segment spans from explicit ``segment_id`` or contiguous finite runs."""
+
+    n_rows = int(arr.shape[0])
+    if n_rows == 0:
+        return []
+    if segment_id is not None:
+        seg = np.asarray(segment_id).reshape(-1)
+        if seg.shape[0] != n_rows:
+            raise ValueError(f"segment_id length ({seg.shape[0]}) must match history length ({n_rows})")
+        valid = (np.isfinite(seg) & (seg >= 0)) if np.issubdtype(seg.dtype, np.floating) else (seg >= 0)
+        runs: list[tuple[int, int]] = []
+        r_start: int | None = None
+        cur_val: Any = None
+        for idx_r in range(n_rows):
+            if bool(valid[idx_r]):
+                val = seg[idx_r]
+                if r_start is None:
+                    r_start = idx_r
+                    cur_val = val
+                elif val != cur_val:
+                    runs.append((r_start, idx_r - 1))
+                    r_start = idx_r
+                    cur_val = val
+            elif r_start is not None:
+                runs.append((r_start, idx_r - 1))
+                r_start = None
+                cur_val = None
+        if r_start is not None:
+            runs.append((r_start, n_rows - 1))
+        return runs
+
+    fin_mask = np.any(np.isfinite(arr[:, :n_targets]), axis=1)
+    runs_fin: list[tuple[int, int]] = []
+    r_start = None
     for idx_r, ok in enumerate(fin_mask):
         if ok:
             if r_start is None:
-                if runs_here:
-                    gap_lens.append(idx_r - runs_here[-1][1] - 1)
                 r_start = idx_r
         elif r_start is not None:
-            runs_here.append((r_start, idx_r - 1))
-            run_lens.append(idx_r - r_start)
+            runs_fin.append((r_start, idx_r - 1))
             r_start = None
     if r_start is not None:
-        runs_here.append((r_start, int(fin_mask.size) - 1))
-        run_lens.append(int(fin_mask.size) - r_start)
-    is_episodic = (
-        len(run_lens) >= 2
-        and len(gap_lens) >= 1
-        and float(np.median(gap_lens)) >= 2.0
-        and float(np.median(run_lens)) <= 30.0
-    )
-    return runs_here, run_lens, gap_lens, is_episodic
+        runs_fin.append((r_start, n_rows - 1))
+    return runs_fin
+
+
+def _slice_segment_history_tail(
+    arr: np.ndarray,
+    n_targets: int,
+    *,
+    segment_id: np.ndarray | None = None,
+) -> np.ndarray:
+    """Slice ``arr`` to the active trailing segment while keeping ``arr[-1]`` pinned at origin ``t``."""
+
+    if arr.shape[0] == 0:
+        return arr
+    if segment_id is not None:
+        seg = np.asarray(segment_id).reshape(-1)
+        if seg.shape[0] != arr.shape[0]:
+            raise ValueError(
+                f"segment_id length ({seg.shape[0]}) must match history_tail length ({arr.shape[0]})"
+            )
+        valid = (np.isfinite(seg) & (seg >= 0)) if np.issubdtype(seg.dtype, np.floating) else (seg >= 0)
+        valid_idx = np.flatnonzero(valid)
+        if valid_idx.size == 0:
+            return arr
+        last_v = int(valid_idx[-1])
+        active_seg = seg[last_v]
+        start = last_v
+        while start > 0 and bool(valid[start - 1]) and seg[start - 1] == active_seg:
+            start -= 1
+        return arr[start:]
+
+    fin_tgt = np.any(np.isfinite(arr[:, :n_targets]), axis=1)
+    if np.all(fin_tgt) or not np.any(fin_tgt):
+        return arr
+    last_fin = int(np.flatnonzero(fin_tgt)[-1])
+    start = last_fin
+    while start > 0 and bool(fin_tgt[start - 1]):
+        start -= 1
+    return arr[start:]
 
 
 def _build_sequence_samples(
@@ -701,11 +834,15 @@ def _build_sequence_samples(
     horizons: Sequence[int],
     lookback: int,
     future: np.ndarray | None = None,
+    segment_id: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[np.ndarray]]:
     arr = np.asarray(history, dtype=np.float64)
     t_len, _n_cols = arr.shape
     max_h = max(int(h) for h in horizons)
-    eff_lb = max(2, min(int(lookback), max(2, t_len - max_h - 2)))
+    runs = _extract_segment_runs(arr, n_targets, segment_id)
+    usable_lens = [r_end - r_start + 1 for r_start, r_end in runs if (r_end - r_start + 1) > max_h]
+    max_usable = max(usable_lens) if usable_lens else t_len
+    eff_lb = max(2, min(int(lookback), max(2, max_usable - max_h)))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         col_med = np.nanmedian(arr, axis=0)
@@ -723,15 +860,22 @@ def _build_sequence_samples(
     xs: list[np.ndarray] = []
     ys: list[np.ndarray] = []
     fws: list[np.ndarray] = []
-    for idx in range(eff_lb - 1, t_len - max_h):
-        win = arr[idx - eff_lb + 1 : idx + 1]
-        y_fut = np.array([arr[idx + int(h), :n_targets] for h in horizons], dtype=np.float64)
-        if not np.all(np.isfinite(y_fut)):
+    for r_start, r_end in runs:
+        seg = arr[r_start : r_end + 1]
+        seg_len = seg.shape[0]
+        if seg_len <= max_h:
             continue
-        xs.append(_window_to_seq_features(win, col_med, lag_offsets))
-        ys.append(y_fut.reshape(-1))
-        if fut_arr is not None:
-            fws.append(_extract_future_window(fut_arr, idx, horizons))
+        use_unpadded_only = (len(runs) == 1) and (seg_len - max_h - (eff_lb - 1) >= 4)
+        start_pos = (eff_lb - 1) if use_unpadded_only else 0
+        for pos in range(start_pos, seg_len - max_h):
+            y_fut = np.array([seg[pos + int(h), :n_targets] for h in horizons], dtype=np.float64)
+            if not np.all(np.isfinite(y_fut)):
+                continue
+            win = seg[max(0, pos - eff_lb + 1) : pos + 1]
+            xs.append(_window_to_seq_features(win, col_med, lag_offsets))
+            ys.append(y_fut.reshape(-1))
+            if fut_arr is not None:
+                fws.append(_extract_future_window(fut_arr, r_start + pos, horizons))
     if not xs:
         return (
             np.zeros((0, 1), dtype=np.float64),
@@ -777,6 +921,8 @@ class BuiltinSequenceModel:
         future: np.ndarray | None = None,
         extra_futures: Sequence[np.ndarray | None] | None = None,
         future_columns: Sequence[str] | None = None,
+        segment_id: np.ndarray | None = None,
+        extra_segment_ids: Sequence[np.ndarray | None] | None = None,
     ) -> dict[str, float]:
         def _as_2d(raw: np.ndarray) -> np.ndarray:
             arr = np.asarray(raw, dtype=np.float64)
@@ -785,10 +931,18 @@ class BuiltinSequenceModel:
         histories = [_as_2d(history)]
         if extra_histories:
             histories.extend(_as_2d(h) for h in extra_histories)
+        aligned_segs = _align_series_segment_ids(histories, segment_id, extra_segment_ids)
         n_targets = len(self.targets)
         max_h = max(self.horizons)
+        usable_lens = [
+            r_end - r_start + 1
+            for hist, seg in zip(histories, aligned_segs, strict=True)
+            for r_start, r_end in _extract_segment_runs(hist, n_targets, seg)
+            if (r_end - r_start + 1) > max_h
+        ]
         min_len = min(h.shape[0] for h in histories)
-        eff_lb = max(2, min(self.lookback, max(2, min_len - max_h - 2)))
+        max_usable = max(usable_lens) if usable_lens else min_len
+        eff_lb = max(2, min(self.lookback, max(2, max_usable - max_h)))
         self.lookback = eff_lb
         self.lag_offsets = sorted({
             0, 1, 2, 3, min(6, eff_lb - 1), min(12, eff_lb - 1), min(24, eff_lb - 1), eff_lb - 1,
@@ -799,7 +953,12 @@ class BuiltinSequenceModel:
         all_x, all_y, meds, all_fws = [], [], [], []
         for h_idx, hist in enumerate(histories):
             x, y, med, fws = _build_sequence_samples(
-                hist, n_targets, self.horizons, eff_lb, future=aligned_futures[h_idx]
+                hist,
+                n_targets,
+                self.horizons,
+                eff_lb,
+                future=aligned_futures[h_idx],
+                segment_id=aligned_segs[h_idx],
             )
             meds.append(med)
             if x.shape[0] > 0:
@@ -845,10 +1004,12 @@ class BuiltinSequenceModel:
         *,
         future: np.ndarray | None = None,
         future_columns: Sequence[str] | None = None,
+        segment_id: np.ndarray | None = None,
     ) -> np.ndarray:
         arr = np.asarray(history_tail, dtype=np.float64)
         if arr.ndim == 1:
             arr = arr[:, None]
+        arr = _slice_segment_history_tail(arr, len(self.targets), segment_id=segment_id)
         if arr.shape[0] > self.lookback:
             arr = arr[-self.lookback :]
         feats = _window_to_seq_features(arr, self.col_med, self.lag_offsets)
@@ -1924,6 +2085,7 @@ def _build_torch_sequence_net(
     cfg: Mapping[str, Any],
     *,
     horizons: Sequence[int] | None = None,
+    train_target_std: Sequence[float] | np.ndarray | None = None,
 ) -> Any:
     import torch  # type: ignore[import-not-found]
     import torch.nn as nn  # type: ignore[import-not-found]
@@ -1938,23 +2100,38 @@ def _build_torch_sequence_net(
         raise ValueError(f"d_model ({d_model}) must be divisible by nhead ({nhead}) for {arch!r}")
 
     residual_mode = bool(cfg.get("predict_residuals", False))
+    raw_tstd = train_target_std if train_target_std is not None else cfg.get("train_target_std")
 
     class RevIN(nn.Module):
-        def __init__(self, c: int, eps: float = 1e-5) -> None:
+        def __init__(self, c: int, eps: float = 1e-5, target_std: Any = None) -> None:
             super().__init__()
             self.eps = eps
             self.residual_mode = residual_mode
             self.weight = nn.Parameter(torch.ones(1, 1, c))
             self.bias = nn.Parameter(torch.zeros(1, 1, c))
+            if target_std is not None:
+                arr_std = np.asarray(target_std, dtype=np.float32).reshape(-1)
+                if arr_std.size == c and np.all(np.isfinite(arr_std)):
+                    buf = torch.tensor(arr_std, dtype=torch.float32).reshape(1, 1, c).clamp_min(1e-8)
+                else:
+                    buf = torch.ones(1, 1, c, dtype=torch.float32)
+            else:
+                buf = torch.ones(1, 1, c, dtype=torch.float32)
+            self.register_buffer("train_target_std", buf)
 
         def normalize(self, x: Any) -> tuple[Any, Any, Any]:
-            mean = x.mean(dim=1, keepdim=True)
-            std = torch.sqrt(x.var(dim=1, keepdim=True, unbiased=False) + self.eps)
-            return ((x - mean) / std) * self.weight + self.bias, mean, std
+            x0 = x[:, :1, :]
+            xd = x - x0
+            d_mean = xd.mean(dim=1, keepdim=True)
+            mean = x0 + d_mean
+            xc = xd - d_mean
+            eps_s = self.eps * self.train_target_std.clamp_min(1e-8)
+            std = torch.sqrt((xc * xc).mean(dim=1, keepdim=True) + eps_s * eps_s)
+            return (xc / std) * self.weight + self.bias, mean, std
 
         def denormalize(self, y: Any, mean: Any, std: Any) -> Any:
             if self.residual_mode:
-                res_scale = torch.maximum(std, 0.05 * mean.abs() + 0.05)
+                res_scale = torch.maximum(std, 0.1 * self.train_target_std.clamp_min(1e-8))
                 return (y / (self.weight + self.eps * self.eps)) * res_scale
             return ((y - self.bias) / (self.weight + self.eps * self.eps)) * std + mean
 
@@ -1967,7 +2144,7 @@ def _build_torch_sequence_net(
         class DLinearNet(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                self.revin = RevIN(n_targets)
+                self.revin = RevIN(n_targets, target_std=raw_tstd)
                 self.kernel = kernel
                 self.n_exog = n_exog
                 self.avg = nn.AvgPool1d(kernel_size=kernel, stride=1, padding=0)
@@ -2002,7 +2179,7 @@ def _build_torch_sequence_net(
         class PatchTSTNet(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                self.revin = RevIN(n_targets)
+                self.revin = RevIN(n_targets, target_std=raw_tstd)
                 self.n_exog = n_exog
                 self.patch_len = patch_len
                 self.stride = stride
@@ -2040,7 +2217,7 @@ def _build_torch_sequence_net(
         class InvertedVarNet(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                self.revin = RevIN(n_targets)
+                self.revin = RevIN(n_targets, target_std=raw_tstd)
                 self.n_targets = n_targets
                 self.embed = nn.Linear(seq_len, d_model)
                 self.var_pos = nn.Parameter(torch.randn(1, n_targets + n_exog, d_model) * 0.02)
@@ -2071,7 +2248,7 @@ def _build_torch_sequence_net(
 
             def __init__(self) -> None:
                 super().__init__()
-                self.revin = RevIN(n_targets)
+                self.revin = RevIN(n_targets, target_std=raw_tstd)
                 self.n_targets = n_targets
                 self.n_exog = n_exog
                 self.patch_len = patch_len
@@ -2132,7 +2309,7 @@ def _build_torch_sequence_net(
         class MaskedRNNNet(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                self.revin = RevIN(n_targets)
+                self.revin = RevIN(n_targets, target_std=raw_tstd)
                 self.gru = nn.GRU(n_targets + n_exog, hid, num_layers=1, batch_first=True)
                 self.head = nn.Sequential(nn.Linear(hid, hid), nn.SiLU(), nn.Linear(hid, n_horizons * n_targets))
 
@@ -2164,7 +2341,7 @@ def _build_torch_sequence_net(
 
             def __init__(self) -> None:
                 super().__init__()
-                self.revin = RevIN(n_targets)
+                self.revin = RevIN(n_targets, target_std=raw_tstd)
                 self.seq_enc = nn.GRU(n_targets + n_exog, hid, num_layers=1, batch_first=True)
                 self.drift = nn.Sequential(nn.Linear(hid, hid), nn.Tanh(), nn.Linear(hid, hid))
                 self.dec = nn.Linear(hid, n_targets)
@@ -2197,11 +2374,14 @@ def _wrap_torch_future_net(
     n_targets: int,
     n_fut: int,
     cfg: Mapping[str, Any],
+    *,
+    train_target_std: Sequence[float] | np.ndarray | None = None,
 ) -> Any:
     import torch  # type: ignore[import-not-found]
     import torch.nn as nn  # type: ignore[import-not-found]
 
     hid = max(16, int(cfg.get("future_hidden_dim", 32)))
+    raw_tstd = train_target_std if train_target_std is not None else cfg.get("train_target_std")
 
     class _FutureConditionedSeqNet(nn.Module):
         def __init__(self) -> None:
@@ -2217,6 +2397,22 @@ def _wrap_torch_future_net(
             # step-response counterfactual sensitivity across known-future covariates.
             self.fut_linear = nn.Linear(n_fut * 2, n_targets, bias=False)
             nn.init.zeros_(self.fut_linear.weight)
+            if raw_tstd is not None:
+                arr_std = np.asarray(raw_tstd, dtype=np.float32).reshape(-1)
+                if arr_std.size == n_targets and np.all(np.isfinite(arr_std)):
+                    buf = torch.tensor(arr_std, dtype=torch.float32).reshape(1, 1, n_targets).clamp_min(1e-8)
+                else:
+                    buf = torch.ones(1, 1, n_targets, dtype=torch.float32)
+            else:
+                buf = torch.ones(1, 1, n_targets, dtype=torch.float32)
+            self.register_buffer("_fallback_train_target_std", buf, persistent=False)
+
+        def _target_std(self, ref: Any) -> Any:
+            revin = getattr(self.base, "revin", None)
+            tstd = getattr(revin, "train_target_std", None) if revin is not None else None
+            if tstd is not None:
+                return tstd.to(device=ref.device, dtype=ref.dtype).clamp_min(1e-8)
+            return self._fallback_train_target_std.to(device=ref.device, dtype=ref.dtype).clamp_min(1e-8)
 
         def forward(self, y_h: Any, ex_h: Any = None, fut_w: Any = None) -> Any:
             base_out = self.base(y_h, ex_h)
@@ -2224,18 +2420,15 @@ def _wrap_torch_future_net(
                 return base_out
             fut_mean = fut_w.mean(dim=1, keepdim=True).expand_as(fut_w)
             fut_in = torch.cat([fut_w, fut_mean], dim=-1)
-            y_std = torch.sqrt(y_h.var(dim=1, keepdim=True, unbiased=False) + 1e-4)
-            y_scale = torch.maximum(y_std, 0.05 * y_h.abs().mean(dim=1, keepdim=True) + 0.05)
+            train_std = self._target_std(y_h)
+            yd = y_h - y_h[:, :1, :]
+            yc = yd - yd.mean(dim=1, keepdim=True)
+            eps_s = 1e-5 * train_std
+            y_std = torch.sqrt((yc * yc).mean(dim=1, keepdim=True) + eps_s * eps_s)
+            y_scale = torch.maximum(y_std, 0.1 * train_std)
             return base_out + self.fut_head(fut_in) * self.fut_scale * y_std + self.fut_linear(fut_in) * y_scale
 
     return _FutureConditionedSeqNet()
-
-
-_ACTION_FUTURE_TOKENS = (
-    "action", "control", "dose", "feed", "inflow", "outflow", "release",
-    "pump", "valve", "pulse", "inocul", "interven", "event", "setpoint",
-)
-_ACTION_ROLE_TOKENS = ("action", "actuator", "control", "setpoint")
 
 
 def _action_future_col_indices(
@@ -2256,8 +2449,7 @@ def _action_future_col_indices(
         action_names = {
             str(item.get("name") or "")
             for item in future_specs
-            if isinstance(item, Mapping)
-            and any(tok in str(item.get("role") or "").strip().lower() for tok in _ACTION_ROLE_TOKENS)
+            if isinstance(item, Mapping) and _canonical_role(item.get("role")) == "action"
         }
         if action_names:
             if cols:
@@ -2272,67 +2464,10 @@ def _action_future_col_indices(
                 ]
                 if by_pos:
                     return by_pos
+        return []
     if not cols:
         return []
-    return [
-        idx
-        for idx, col in enumerate(cols)
-        if any(tok in col.lower() for tok in _ACTION_FUTURE_TOKENS) or col.lower().endswith("_sp")
-    ]
-
-
-def _structural_zero_clamp_mask(
-    raw_y: np.ndarray,
-    raw_fut: np.ndarray | None,
-    n_horizons: int,
-    n_targets: int,
-    *,
-    horizons: Sequence[int] | None = None,
-    future_columns: Sequence[str] | None = None,
-    future_specs: Sequence[Mapping[str, Any]] | None = None,
-    action_indices: Sequence[int] | None = None,
-) -> np.ndarray:
-    """Boolean mask (n_horizons, n_targets) where structural-zero continuation clamps residual to 0."""
-
-    mask = np.zeros((n_horizons, n_targets), dtype=bool)
-    if raw_y.size == 0:
-        return mask
-    zero_targets = np.zeros(n_targets, dtype=bool)
-    for ci in range(n_targets):
-        col = raw_y[:, ci]
-        fin = col[np.isfinite(col)]
-        if fin.size > 0 and float(np.max(np.abs(fin))) <= 1e-9:
-            zero_targets[ci] = True
-    if not np.any(zero_targets):
-        return mask
-    if raw_fut is None or raw_fut.size == 0:
-        mask[:, zero_targets] = True
-        return mask
-    rf = np.asarray(raw_fut, dtype=np.float64)
-    if rf.ndim == 3:
-        if rf.shape[0] == 0:
-            mask[:, zero_targets] = True
-            return mask
-        rf = rf[-1]
-    elif rf.ndim == 1:
-        exp_cols = len(future_columns) if future_columns else 0
-        rf = rf[None, :] if (exp_cols > 1 and rf.shape[0] == exp_cols) else rf[:, None]
-    if rf.ndim != 2 or rf.shape[0] == 0 or rf.shape[1] == 0:
-        mask[:, zero_targets] = True
-        return mask
-    n_fut = rf.shape[1]
-    action_idx = _action_future_col_indices(
-        future_columns, n_fut, future_specs=future_specs, explicit_indices=action_indices
-    )
-    cols_check = action_idx if action_idx else list(range(n_fut))
-    step_indexed = bool(horizons) and len(horizons) == n_horizons and rf.shape[0] != n_horizons
-    for hi in range(n_horizons):
-        up_to = min(max(1, int(horizons[hi])), rf.shape[0]) if step_indexed and horizons else min(hi + 1, rf.shape[0])
-        sub = rf[:up_to, cols_check] if up_to > 0 else np.empty((0, len(cols_check)), dtype=np.float64)
-        has_pos = bool(sub.size > 0 and np.any(np.isfinite(sub) & (sub > 1e-9)))
-        if not has_pos:
-            mask[hi, zero_targets] = True
-    return mask
+    return [idx for idx, col in enumerate(cols) if _canonical_role(col) == "action"]
 
 
 def _select_use_seasonal_mask(
@@ -2343,6 +2478,7 @@ def _select_use_seasonal_mask(
     *,
     targets: Sequence[str] | None = None,
     explicit_baselines: Mapping[str, str] | None = None,
+    hist_runs: Sequence[Sequence[tuple[int, int]]] | None = None,
 ) -> np.ndarray:
     """Determine per-(horizon, target) whether judge baseline is causal seasonal y(t+h-S) vs persistence y(t)."""
 
@@ -2359,7 +2495,7 @@ def _select_use_seasonal_mask(
                     use_seas[hi, ci] = (str(kind).strip().lower() == "seasonal" and int(h) < season_steps)
         if matched_any:
             return use_seas
-    # Data-driven selection mirroring ecogym.protocol.baselines.select_baselines on visible histories
+    # Data-driven selection mirroring ecogym.protocol.baselines.select_baselines on visible segments
     for hi, h in enumerate(horizons):
         lag = season_steps - int(h)
         if lag <= 0:
@@ -2367,17 +2503,24 @@ def _select_use_seasonal_mask(
         for ci in range(n_targets):
             p_sq: list[float] = []
             s_sq: list[float] = []
-            for hist in histories:
-                if hist.shape[0] <= lag + int(h):
-                    continue
-                y = hist[:, ci]
-                obs = y[lag + int(h) :]
-                pers = y[lag : hist.shape[0] - int(h)]
-                seas = y[: hist.shape[0] - lag - int(h)]
-                ok = np.isfinite(obs) & np.isfinite(pers) & np.isfinite(seas)
-                if np.any(ok):
-                    p_sq.append(float(np.sum((pers[ok] - obs[ok]) ** 2)))
-                    s_sq.append(float(np.sum((seas[ok] - obs[ok]) ** 2)))
+            for h_idx, hist in enumerate(histories):
+                runs = (
+                    hist_runs[h_idx]
+                    if (hist_runs is not None and h_idx < len(hist_runs))
+                    else [(0, hist.shape[0] - 1)]
+                )
+                for r_start, r_end in runs:
+                    seg = hist[r_start : r_end + 1]
+                    if seg.shape[0] <= lag + int(h):
+                        continue
+                    y = seg[:, ci]
+                    obs = y[lag + int(h) :]
+                    pers = y[lag : seg.shape[0] - int(h)]
+                    seas = y[: seg.shape[0] - lag - int(h)]
+                    ok = np.isfinite(obs) & np.isfinite(pers) & np.isfinite(seas)
+                    if np.any(ok):
+                        p_sq.append(float(np.sum((pers[ok] - obs[ok]) ** 2)))
+                        s_sq.append(float(np.sum((seas[ok] - obs[ok]) ** 2)))
             if p_sq and sum(s_sq) + 1e-12 < sum(p_sq):
                 use_seas[hi, ci] = True
     return use_seas
@@ -2479,8 +2622,10 @@ def _prepare_torch_sequence_dataset(
     season_steps: int = 1,
     targets: Sequence[str] | None = None,
     explicit_baselines: Mapping[str, str] | None = None,
+    segment_id: np.ndarray | None = None,
+    extra_segment_ids: Sequence[np.ndarray | None] | None = None,
 ) -> dict[str, Any]:
-    """Pure-NumPy causal window builder with per-history episodic-well handling and multi-series futures."""
+    """Pure-NumPy causal window builder segmented strictly by explicit ``segment_id`` or contiguous finite runs."""
 
     def _as_2d_hist(raw: np.ndarray) -> np.ndarray:
         arr = np.asarray(raw, dtype=np.float64)
@@ -2490,35 +2635,39 @@ def _prepare_torch_sequence_dataset(
     if extra_histories:
         histories.extend(_as_2d_hist(h) for h in extra_histories)
 
+    aligned_segs = _align_series_segment_ids(histories, segment_id, extra_segment_ids)
+
     lookback = int(config.get("lookback", 24))
     max_h = max(horizons)
     min_len = min(h.shape[0] for h in histories)
 
-    # Detect periodic multi-step NaN gaps PER HISTORY so episodic panels never poison continuous-domain lookbacks.
-    hist_runs: list[list[tuple[int, int]]] = []
-    hist_run_lengths: list[list[int]] = []
-    hist_episodic: list[bool] = []
-    for h_arr in histories:
-        runs_here, run_lens_here, _gap_lens_here, is_ep = _detect_series_runs(h_arr, n_targets)
-        hist_runs.append(runs_here)
-        hist_run_lengths.append(run_lens_here)
-        hist_episodic.append(is_ep)
-
-    all_episodic = bool(hist_episodic) and all(hist_episodic)
-    any_episodic = any(hist_episodic)
-    if all_episodic and "lookback" not in config:
-        ep_runs = [rl for rls in hist_run_lengths for rl in rls]
-        med_run = round(float(np.median(ep_runs)))
-        lookback = min(lookback, max(2, min(4, med_run // 3)))
-    min_lb = 2 if all_episodic else 4
-    cont_lens = [h.shape[0] for h, is_ep in zip(histories, hist_episodic, strict=True) if not is_ep]
-    ref_len = min(cont_lens) if cont_lens else min_len
-    eff_lb = max(min_lb, min(lookback, max(min_lb, ref_len - max_h - 1)))
+    hist_runs: list[list[tuple[int, int]]] = [
+        _extract_segment_runs(h_arr, n_targets, seg)
+        for h_arr, seg in zip(histories, aligned_segs, strict=True)
+    ]
+    usable_run_lens = [
+        r_end - r_start + 1
+        for runs_here in hist_runs
+        for r_start, r_end in runs_here
+        if (r_end - r_start + 1) > max_h
+    ]
+    max_usable_run = max(usable_run_lens) if usable_run_lens else min_len
+    eff_lb = max(2, min(lookback, max(2, max_usable_run - max_h)))
     n_cols = histories[0].shape[1]
     n_exog = max(0, n_cols - n_targets)
 
     cat_all = np.vstack(histories)
     col_med, col_mean, col_std = _fit_tabular_scaler(cat_all)
+    train_target_std = np.empty(n_targets, dtype=np.float64)
+    for ci in range(n_targets):
+        vals = cat_all[:, ci]
+        fin = vals[np.isfinite(vals)]
+        if fin.size >= 2:
+            s = float(np.std(fin))
+            train_target_std[ci] = s if (math.isfinite(s) and s > 1e-8) else 1e-8
+        else:
+            train_target_std[ci] = 1.0
+
     eff_season = max(1, int(season_steps or config.get("season_steps", 1) or 1))
     use_seasonal = _select_use_seasonal_mask(
         histories,
@@ -2527,6 +2676,7 @@ def _prepare_torch_sequence_dataset(
         eff_season,
         targets=targets,
         explicit_baselines=explicit_baselines,
+        hist_runs=hist_runs,
     )
 
     y_wins: list[np.ndarray] = []
@@ -2534,7 +2684,6 @@ def _prepare_torch_sequence_dataset(
     fut_wins: list[np.ndarray] = []
     y_futs: list[np.ndarray] = []
     y_bases: list[np.ndarray] = []
-    zero_keep_masks: list[np.ndarray] = []
     win_scales: list[np.ndarray] = []
     hist_slices: list[tuple[int, int]] = []
 
@@ -2548,109 +2697,61 @@ def _prepare_torch_sequence_dataset(
         h_fw_local: list[np.ndarray] = []
         h_yf_local: list[np.ndarray] = []
         h_yb_local: list[np.ndarray] = []
-        h_zm_local: list[np.ndarray] = []
         h_fut_arr = aligned_futures[h_idx]
         nan_fut_win = np.full((len(horizons), fut_width), np.nan, dtype=np.float64) if fut_width > 0 else None
+        runs_here = hist_runs[h_idx]
 
-        if hist_episodic[h_idx]:
-            # Split strictly at NaN gaps; left-pad early positions within each contiguous segment using ONLY
-            # that segment's own initial observation (zero cross-gap leakage, matching inference-time padding).
-            for r_start, r_end in hist_runs[h_idx]:
-                seg = hist[r_start : r_end + 1]
-                seg_len = seg.shape[0]
-                if seg_len <= max_h:
-                    continue
-                seg_ex_imp = (
-                    np.column_stack(
-                        [_causal_impute_1d(seg[:, ci], float(col_med[ci])) for ci in range(n_targets, n_cols)]
-                    )
-                    if n_exog > 0
-                    else None
+        # Build causal windows strictly inside each segment run (zero cross-segment leakage).
+        for r_start, r_end in runs_here:
+            seg = hist[r_start : r_end + 1]
+            seg_len = seg.shape[0]
+            if seg_len <= max_h:
+                continue
+            seg_y_imp = np.column_stack(
+                [_causal_impute_1d(seg[:, ci], float(col_med[ci])) for ci in range(n_targets)]
+            )
+            seg_ex_imp = (
+                np.column_stack(
+                    [_causal_impute_1d(seg[:, ci], float(col_med[ci])) for ci in range(n_targets, n_cols)]
                 )
-                for pos in range(0, seg_len - max_h):
-                    fut = np.array([seg[pos + h, :n_targets] for h in horizons], dtype=np.float64)
-                    if not np.all(np.isfinite(fut)):
-                        continue
-                    tail_start = max(0, pos - eff_lb + 1)
-                    raw_y = seg[tail_start : pos + 1, :n_targets]
-                    if raw_y.shape[0] < eff_lb:
-                        pad_y = np.repeat(raw_y[:1], eff_lb - raw_y.shape[0], axis=0)
-                        raw_y = np.vstack([pad_y, raw_y])
-                    h_yw_local.append(raw_y)
-                    if n_exog > 0 and seg_ex_imp is not None:
-                        raw_ex = seg_ex_imp[tail_start : pos + 1]
-                        if raw_ex.shape[0] < eff_lb:
-                            pad_ex = np.repeat(raw_ex[:1], eff_lb - raw_ex.shape[0], axis=0)
-                            raw_ex = np.vstack([pad_ex, raw_ex])
-                        h_ew_local.append((raw_ex - col_mean[n_targets:]) / col_std[n_targets:])
-                    raw_fw: np.ndarray | None = None
-                    if h_fut_arr is not None:
-                        raw_fw = _extract_future_window(h_fut_arr, r_start + pos, horizons)
-                        h_fw_local.append(raw_fw)
-                    elif nan_fut_win is not None:
-                        h_fw_local.append(nan_fut_win)
-                    base_w = _compute_origin_baseline(seg[:, :n_targets], pos, horizons, eff_season, use_seasonal)
-                    raw_fut_steps = (
-                        h_fut_arr[r_start + pos + 1 : r_start + pos + max_h + 1]
-                        if (h_fut_arr is not None and h_fut_arr.ndim == 2)
-                        else raw_fw
-                    )
-                    zclamp = _structural_zero_clamp_mask(
-                        seg[: pos + 1, :n_targets],
-                        raw_fut_steps,
-                        len(horizons),
-                        n_targets,
-                        horizons=horizons,
-                        future_columns=future_columns,
-                        future_specs=future_specs,
-                    )
-                    h_yb_local.append(base_w)
-                    h_zm_local.append((~zclamp).astype(np.float32))
-                    h_yf_local.append(fut)
-        else:
-            imp = np.column_stack([_causal_impute_1d(hist[:, ci], float(col_med[ci])) for ci in range(n_cols)])
-            for idx in range(eff_lb - 1, hist.shape[0] - max_h):
-                fut = np.array([hist[idx + h, :n_targets] for h in horizons], dtype=np.float64)
+                if n_exog > 0
+                else None
+            )
+            use_unpadded_only = (len(runs_here) == 1) and (seg_len - max_h - (eff_lb - 1) >= 4)
+            start_pos = (eff_lb - 1) if use_unpadded_only else 0
+            for pos in range(start_pos, seg_len - max_h):
+                fut = np.array([seg[pos + h, :n_targets] for h in horizons], dtype=np.float64)
                 if not np.all(np.isfinite(fut)):
                     continue
-                raw_y = imp[idx - eff_lb + 1 : idx + 1, :n_targets]
+                tail_start = max(0, pos - eff_lb + 1)
+                raw_y = seg_y_imp[tail_start : pos + 1]
+                if raw_y.shape[0] < eff_lb:
+                    pad_y = np.repeat(raw_y[:1], eff_lb - raw_y.shape[0], axis=0)
+                    raw_y = np.vstack([pad_y, raw_y])
                 h_yw_local.append(raw_y)
-                if n_exog > 0:
-                    ex_raw = imp[idx - eff_lb + 1 : idx + 1, n_targets:]
-                    h_ew_local.append((ex_raw - col_mean[n_targets:]) / col_std[n_targets:])
-                raw_fw = None
+                if n_exog > 0 and seg_ex_imp is not None:
+                    raw_ex = seg_ex_imp[tail_start : pos + 1]
+                    if raw_ex.shape[0] < eff_lb:
+                        pad_ex = np.repeat(raw_ex[:1], eff_lb - raw_ex.shape[0], axis=0)
+                        raw_ex = np.vstack([pad_ex, raw_ex])
+                    h_ew_local.append((raw_ex - col_mean[n_targets:]) / col_std[n_targets:])
                 if h_fut_arr is not None:
-                    raw_fw = _extract_future_window(h_fut_arr, idx, horizons)
+                    raw_fw = _extract_future_window(h_fut_arr, r_start + pos, horizons)
                     h_fw_local.append(raw_fw)
                 elif nan_fut_win is not None:
                     h_fw_local.append(nan_fut_win)
-                base_w = _compute_origin_baseline(imp[:, :n_targets], idx, horizons, eff_season, use_seasonal)
-                raw_fut_steps = (
-                    h_fut_arr[idx + 1 : idx + max_h + 1]
-                    if (h_fut_arr is not None and h_fut_arr.ndim == 2)
-                    else raw_fw
-                )
-                zclamp = _structural_zero_clamp_mask(
-                    raw_y,
-                    raw_fut_steps,
-                    len(horizons),
-                    n_targets,
-                    horizons=horizons,
-                    future_columns=future_columns,
-                    future_specs=future_specs,
-                )
+                base_w = _compute_origin_baseline(seg_y_imp, pos, horizons, eff_season, use_seasonal)
                 h_yb_local.append(base_w)
-                h_zm_local.append((~zclamp).astype(np.float32))
                 h_yf_local.append(fut)
 
         if h_yw_local:
             arr_yf = np.asarray(h_yf_local, dtype=np.float32)
             arr_yb = np.asarray(h_yb_local, dtype=np.float32)
             # Per-series baseline-aligned RMSE scale so heterogeneous targets in channel-independent pooling
-            # (e.g. magnitude ~ 600 vs magnitude ~ 20) directly optimize normalized judge skill weight.
+            # directly optimize normalized judge skill weight while remaining strictly affine-invariant.
             h_base_rmse = np.sqrt(np.mean((arr_yf - arr_yb) ** 2, axis=0))
             h_tstd = np.std(arr_yf, axis=(0, 1))[None, :]
-            h_scale = np.maximum(h_base_rmse, np.maximum(0.1 * h_tstd, 1e-4)).astype(np.float32)
+            h_scale = np.maximum(h_base_rmse, np.maximum(0.1 * h_tstd, 1e-8)).astype(np.float32)
             y_wins.extend(h_yw_local)
             if n_exog > 0:
                 ex_wins.extend(h_ew_local)
@@ -2658,7 +2759,6 @@ def _prepare_torch_sequence_dataset(
                 fut_wins.extend(h_fw_local)
             y_futs.extend(h_yf_local)
             y_bases.extend(h_yb_local)
-            zero_keep_masks.extend(h_zm_local)
             win_scales.append(np.broadcast_to(h_scale[None, :, :], arr_yf.shape).copy())
             hist_slices.append((slice_start, len(y_wins)))
 
@@ -2669,7 +2769,6 @@ def _prepare_torch_sequence_dataset(
     ew = np.asarray(ex_wins, dtype=np.float32) if n_exog > 0 else np.zeros((len(y_wins), eff_lb, 0), dtype=np.float32)
     yf = np.asarray(y_futs, dtype=np.float32)
     yb = np.asarray(y_bases, dtype=np.float32)
-    zm = np.asarray(zero_keep_masks, dtype=np.float32)
     sw = np.concatenate(win_scales, axis=0).astype(np.float32)
 
     has_future = len(fut_wins) == len(y_wins) and len(fut_wins) > 0
@@ -2700,13 +2799,11 @@ def _prepare_torch_sequence_dataset(
         "eff_lb": eff_lb,
         "n_exog": n_exog,
         "n_fut": n_fut,
-        "all_episodic": all_episodic,
-        "any_episodic": any_episodic,
-        "hist_episodic": hist_episodic,
         "hist_slices": hist_slices,
         "col_med": col_med,
         "col_mean": col_mean,
         "col_std": col_std,
+        "train_target_std": train_target_std,
         "fut_med": fut_med,
         "fut_mean": fut_mean,
         "fut_std": fut_std,
@@ -2721,44 +2818,8 @@ def _prepare_torch_sequence_dataset(
         "fw": fw,
         "yf": yf,
         "yb": yb,
-        "zm": zm,
         "sw": sw,
     }
-
-
-def _slice_episodic_history_tail(
-    arr: np.ndarray,
-    n_targets: int,
-    *,
-    episodic_wells: bool,
-    has_episodic_histories: bool,
-) -> np.ndarray:
-    """Trim ``arr`` at the most recent episodic well NaN barrier when appropriate."""
-
-    should_cut_episodic = bool(episodic_wells)
-    if not should_cut_episodic and bool(has_episodic_histories):
-        _runs_t, _rl_t, gl_t, is_ep_tail = _detect_series_runs(arr, n_targets)
-        # Require episodic run structure AND either periodic barriers (>=2 gaps) or a >=3-step well barrier
-        # so long continuous series with an isolated outage or short tails with a 2-step dropout are not sliced.
-        should_cut_episodic = bool(is_ep_tail and gl_t and (len(gl_t) >= 2 or max(gl_t) >= 3))
-    if not should_cut_episodic:
-        return arr
-    fin_tgt = np.all(np.isfinite(arr[:, :n_targets]), axis=1)
-    if not np.all(fin_tgt) and np.any(fin_tgt):
-        last_fin = int(np.flatnonzero(fin_tgt)[-1])
-        first_fin = int(np.flatnonzero(fin_tgt)[0])
-        cut = first_fin
-        run_nan = 0
-        for ri in range(first_fin, last_fin + 1):
-            if not fin_tgt[ri]:
-                run_nan += 1
-            else:
-                if run_nan >= 2:
-                    cut = ri
-                run_nan = 0
-        if cut > 0:
-            return arr[cut:]
-    return arr
 
 
 def _fit_sequence_estimator(
@@ -2773,6 +2834,8 @@ def _fit_sequence_estimator(
     future: np.ndarray | None = None,
     extra_futures: Sequence[np.ndarray | None] | None = None,
     future_columns: Sequence[str] | None = None,
+    segment_id: np.ndarray | None = None,
+    extra_segment_ids: Sequence[np.ndarray | None] | None = None,
 ) -> dict[str, Any]:
     _seed_everything(seed)
     targets = list(spec.get("targets") or [])
@@ -2789,6 +2852,8 @@ def _fit_sequence_estimator(
             future=future,
             extra_futures=extra_futures,
             future_columns=future_columns,
+            segment_id=segment_id,
+            extra_segment_ids=extra_segment_ids,
         )
         return {
             "kind": "builtin_seq",
@@ -2807,6 +2872,13 @@ def _fit_sequence_estimator(
     season_steps = max(1, int(spec.get("season_steps") or config.get("season_steps", 1) or 1))
     explicit_baselines = spec.get("baselines") if isinstance(spec.get("baselines"), Mapping) else None
     raw_fut_specs = spec.get("known_future_specs")
+    if not (isinstance(raw_fut_specs, Sequence) and raw_fut_specs):
+        raw_cols = spec.get("columns")
+        if isinstance(raw_cols, Sequence) and future_columns:
+            fut_set = {str(c) for c in future_columns}
+            raw_fut_specs = [
+                item for item in raw_cols if isinstance(item, Mapping) and str(item.get("name") or "") in fut_set
+            ] or None
     fut_specs_in = raw_fut_specs if isinstance(raw_fut_specs, Sequence) else None
     ds = _prepare_torch_sequence_dataset(
         history,
@@ -2821,17 +2893,18 @@ def _fit_sequence_estimator(
         season_steps=season_steps,
         targets=targets or None,
         explicit_baselines=explicit_baselines,
+        segment_id=segment_id,
+        extra_segment_ids=extra_segment_ids,
     )
     max_h = max(horizons)
     eff_lb = int(ds["eff_lb"])
     n_exog = int(ds["n_exog"])
     n_fut = int(ds["n_fut"])
-    all_episodic = bool(ds["all_episodic"])
-    any_episodic = bool(ds["any_episodic"])
     hist_slices = ds["hist_slices"]
     col_med = ds["col_med"]
     col_mean = ds["col_mean"]
     col_std = ds["col_std"]
+    train_target_std = ds["train_target_std"]
     fut_med = ds["fut_med"]
     fut_mean = ds["fut_mean"]
     fut_std = ds["fut_std"]
@@ -2844,16 +2917,26 @@ def _fit_sequence_estimator(
     fw = ds["fw"]
     yf = ds["yf"]
     yb = ds["yb"]
-    zm = ds["zm"]
     sw = ds["sw"]
     y_target = (yf - yb) if predict_residuals else yf
 
     dev = torch.device(device)
     arch_cfg = {**dict(config), "predict_residuals": predict_residuals}
     base_net = _build_torch_sequence_net(
-        trainer_id, eff_lb, n_targets, n_exog, len(horizons), arch_cfg, horizons=horizons
+        trainer_id,
+        eff_lb,
+        n_targets,
+        n_exog,
+        len(horizons),
+        arch_cfg,
+        horizons=horizons,
+        train_target_std=train_target_std,
     )
-    net = (_wrap_torch_future_net(base_net, n_targets, n_fut, arch_cfg) if n_fut > 0 else base_net).to(dev)
+    net = (
+        _wrap_torch_future_net(base_net, n_targets, n_fut, arch_cfg, train_target_std=train_target_std)
+        if n_fut > 0
+        else base_net
+    ).to(dev)
     epochs = int(config.get("epochs", 60))
     lr = float(config.get("lr", 1e-3))
     fut_lin_l2 = float(config.get("future_linear_l2", 1e-2))
@@ -2895,22 +2978,19 @@ def _fit_sequence_estimator(
         et_w = torch.tensor(ew[tr_sel], dtype=torch.float32, device=dev)
         ft_w = torch.tensor(fw[tr_sel], dtype=torch.float32, device=dev) if n_fut > 0 else None
         yt_f = torch.tensor(y_target[tr_sel], dtype=torch.float32, device=dev)
-        yt_z = torch.tensor(zm[tr_sel], dtype=torch.float32, device=dev) if predict_residuals else None
         yt_s = torch.tensor(sw[tr_sel], dtype=torch.float32, device=dev)
         yv_w = torch.tensor(yw[va_sel], dtype=torch.float32, device=dev)
         ev_w = torch.tensor(ew[va_sel], dtype=torch.float32, device=dev)
         fv_w = torch.tensor(fw[va_sel], dtype=torch.float32, device=dev) if n_fut > 0 else None
         yv_f = torch.tensor(y_target[va_sel], dtype=torch.float32, device=dev)
-        yv_z = torch.tensor(zm[va_sel], dtype=torch.float32, device=dev) if predict_residuals else None
         yv_s = torch.tensor(sw[va_sel], dtype=torch.float32, device=dev)
     else:
         yt_w = torch.tensor(yw, dtype=torch.float32, device=dev)
         et_w = torch.tensor(ew, dtype=torch.float32, device=dev)
         ft_w = torch.tensor(fw, dtype=torch.float32, device=dev) if n_fut > 0 else None
         yt_f = torch.tensor(y_target, dtype=torch.float32, device=dev)
-        yt_z = torch.tensor(zm, dtype=torch.float32, device=dev) if predict_residuals else None
         yt_s = torch.tensor(sw, dtype=torch.float32, device=dev)
-        yv_w = ev_w = fv_w = yv_f = yv_z = yv_s = None
+        yv_w = ev_w = fv_w = yv_f = yv_s = None
 
     bs = min(64, max(8, yt_w.shape[0] // 4))
     last_loss = 0.0
@@ -2924,8 +3004,6 @@ def _fit_sequence_estimator(
         for s in range(0, yt_w.shape[0], bs):
             idx = perm[s : s + bs]
             pred = net(yt_w[idx], et_w[idx], ft_w[idx]) if ft_w is not None else net(yt_w[idx], et_w[idx])
-            if yt_z is not None:
-                pred = pred * yt_z[idx]
             loss = _norm_mse(pred, yt_f[idx], yt_s[idx])
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -2936,8 +3014,6 @@ def _fit_sequence_estimator(
             net.eval()
             with torch.no_grad():
                 val_pred = net(yv_w, ev_w, fv_w) if fv_w is not None else net(yv_w, ev_w)
-                if yv_z is not None:
-                    val_pred = val_pred * yv_z
                 val_loss = float(_norm_mse(val_pred, yv_f, yv_s).item())
             if val_loss + 1e-6 < best_val:
                 best_val = val_loss
@@ -2957,8 +3033,7 @@ def _fit_sequence_estimator(
         "future_columns": eff_fut_cols,
         "action_future_indices": action_fut_indices,
         "fut_med": fut_med, "fut_mean": fut_mean, "fut_std": fut_std,
-        "episodic_wells": bool(all_episodic),
-        "has_episodic_histories": bool(any_episodic),
+        "train_target_std": train_target_std,
         "predict_residuals": predict_residuals,
         "season_steps": eff_season,
         "use_seasonal": use_seasonal.astype(bool).tolist(),
@@ -2979,10 +3054,13 @@ def _predict_sequence_entry(
     future: np.ndarray | None = None,
     future_columns: Sequence[str] | None = None,
     future_specs: Sequence[Mapping[str, Any]] | None = None,
+    segment_id: np.ndarray | None = None,
 ) -> np.ndarray:
     kind = entry["kind"]
     if kind == "builtin_seq":
-        return entry["model"].predict(history_tail, future=future, future_columns=future_columns)
+        return entry["model"].predict(
+            history_tail, future=future, future_columns=future_columns, segment_id=segment_id
+        )
     if kind == "torch_seq":
         import torch  # type: ignore[import-not-found]
 
@@ -3000,14 +3078,7 @@ def _predict_sequence_entry(
             raise ValueError(
                 f"history_tail has {arr.shape[1]} columns, expected {col_med.shape[0]}"
             )
-        # Respect episodic well boundaries for pure episodic-well models, or for mixed models when the
-        # incoming history tail itself shows episodic-well NaN barriers (preserving full lookback on continuous series).
-        arr = _slice_episodic_history_tail(
-            arr,
-            n_targets,
-            episodic_wells=bool(entry.get("episodic_wells", False)),
-            has_episodic_histories=bool(entry.get("has_episodic_histories", False)),
-        )
+        arr = _slice_segment_history_tail(arr, n_targets, segment_id=segment_id)
         predict_residuals = bool(entry.get("predict_residuals", False))
         arr_full_for_base = arr
         if arr.shape[0] < lb:
@@ -3062,28 +3133,6 @@ def _predict_sequence_entry(
             base_mat = _compute_origin_baseline(
                 full_y_imp, full_y_imp.shape[0] - 1, entry["horizons"], eff_season, use_seas_arr
             )
-            raw_fut_for_zero: np.ndarray | None = None
-            if future is not None:
-                rf_arr = np.asarray(future, dtype=np.float64)
-                if rf_arr.ndim == 3 and rf_arr.shape[0] > 0:
-                    rf_arr = rf_arr[-1]
-                elif rf_arr.ndim == 1:
-                    eff_fcols_zero = future_columns or entry.get("future_columns") or ()
-                    exp_f = n_fut if n_fut > 0 else len(eff_fcols_zero)
-                    rf_arr = rf_arr[None, :] if (exp_f > 1 and rf_arr.shape[0] == exp_f) else rf_arr[:, None]
-                if rf_arr.ndim == 2 and rf_arr.shape[0] > 0:
-                    raw_fut_for_zero = rf_arr
-            z_clamp = _structural_zero_clamp_mask(
-                full_y_imp[-lb:, :n_targets],
-                raw_fut_for_zero,
-                len(entry["horizons"]),
-                n_targets,
-                horizons=entry["horizons"],
-                future_columns=future_columns or entry.get("future_columns") or (),
-                future_specs=future_specs,
-                action_indices=entry.get("action_future_indices") or (),
-            )
-            pred_f64 = np.where(z_clamp, 0.0, pred_f64)
             pred_f64 = base_mat + pred_f64
         return pred_f64.T.astype(np.float64)
     raise ValueError(f"unknown sequence handle kind {kind!r}")
@@ -3124,21 +3173,32 @@ def _save_standalone_artifact(
         primary = arrays[hist_keys[0]]
         extras = [arrays[k] for k in hist_keys[1:]]
         aligned_futs: list[np.ndarray | None] = []
+        aligned_segs: list[np.ndarray | None] = []
         for hk in hist_keys:
             if hk == "history":
                 f_arr = arrays.get("future")
                 if f_arr is None:
                     f_arr = arrays.get("future_0")
+                s_arr = arrays.get("segment_id")
+                if s_arr is None:
+                    s_arr = arrays.get("segment_id_0")
             else:
                 suffix = hk.removeprefix("history_")
                 f_arr = arrays.get(f"future_{suffix}")
                 if f_arr is None and len(hist_keys) == 1:
                     f_arr = arrays.get("future")
+                s_arr = arrays.get(f"segment_id_{suffix}")
+                if s_arr is None and len(hist_keys) == 1:
+                    s_arr = arrays.get("segment_id")
             aligned_futs.append(f_arr)
+            aligned_segs.append(s_arr)
         has_any_fut = any(f is not None for f in aligned_futs)
         fut_in = aligned_futs[0] if has_any_fut else None
         extra_futs_in = aligned_futs[1:] if (has_any_fut and extras) else None
         fut_cols_in = list((spec or {}).get("known_future_columns") or ()) if has_any_fut else None
+        has_any_seg = any(s is not None for s in aligned_segs)
+        seg_in = aligned_segs[0] if has_any_seg else None
+        extra_segs_in = aligned_segs[1:] if (has_any_seg and extras) else None
         raw_parts = (spec or {}).get("series_partitions") if isinstance(spec, Mapping) else None
         part_groups: dict[str, dict[str, Any]] = {}
         if (
@@ -3172,7 +3232,9 @@ def _save_standalone_artifact(
                 idxs = grp["indices"]
                 p_hists = [arrays[hist_keys[i]] for i in idxs]
                 p_futs = [aligned_futs[i] for i in idxs]
+                p_segs = [aligned_segs[i] for i in idxs]
                 p_has_fut = any(f is not None for f in p_futs)
+                p_has_seg = any(s is not None for s in p_segs)
                 p_spec = {
                     **dict(spec or {}),
                     "step": grp["step"],
@@ -3191,6 +3253,8 @@ def _save_standalone_artifact(
                     future=p_futs[0] if p_has_fut else None,
                     extra_futures=p_futs[1:] if (p_has_fut and len(p_futs) > 1) else None,
                     future_columns=fut_cols_in if p_has_fut else None,
+                    segment_id=p_segs[0] if p_has_seg else None,
+                    extra_segment_ids=p_segs[1:] if (p_has_seg and len(p_segs) > 1) else None,
                 )
                 pfx = f"part.{p_idx}."
                 for k, v in p_entry["net"].state_dict().items():
@@ -3198,6 +3262,7 @@ def _save_standalone_artifact(
                 all_tensors[f"{pfx}col_med"] = p_entry["col_med"].astype(np.float64)
                 all_tensors[f"{pfx}col_mean"] = p_entry["col_mean"].astype(np.float64)
                 all_tensors[f"{pfx}col_std"] = p_entry["col_std"].astype(np.float64)
+                all_tensors[f"{pfx}train_target_std"] = p_entry["train_target_std"].astype(np.float64)
                 if int(p_entry.get("n_fut", 0)) > 0:
                     all_tensors[f"{pfx}fut_med"] = p_entry["fut_med"].astype(np.float64)
                     all_tensors[f"{pfx}fut_mean"] = p_entry["fut_mean"].astype(np.float64)
@@ -3217,8 +3282,6 @@ def _save_standalone_artifact(
                     "future_columns": list(p_entry.get("future_columns") or ()),
                     "action_future_indices": list(p_entry.get("action_future_indices") or ()),
                     "targets": list(p_entry["targets"]),
-                    "episodic_wells": bool(p_entry.get("episodic_wells", False)),
-                    "has_episodic_histories": bool(p_entry.get("has_episodic_histories", False)),
                 })
                 actual_dev = str(p_entry.get("device") or device)
                 pm = p_entry.get("metrics") or {}
@@ -3271,6 +3334,8 @@ def _save_standalone_artifact(
             future=fut_in,
             extra_futures=extra_futs_in,
             future_columns=fut_cols_in,
+            segment_id=seg_in,
+            extra_segment_ids=extra_segs_in,
         )
         if entry["kind"] == "builtin_seq":
             _save_safetensors(wpath, entry["model"].to_tensors(), metadata={"trainer": trainer, "kind": "builtin_seq"})
@@ -3286,6 +3351,7 @@ def _save_standalone_artifact(
             tensors["col_med"] = entry["col_med"].astype(np.float64)
             tensors["col_mean"] = entry["col_mean"].astype(np.float64)
             tensors["col_std"] = entry["col_std"].astype(np.float64)
+            tensors["train_target_std"] = entry["train_target_std"].astype(np.float64)
             if int(entry.get("n_fut", 0)) > 0:
                 tensors["fut_med"] = entry["fut_med"].astype(np.float64)
                 tensors["fut_mean"] = entry["fut_mean"].astype(np.float64)
@@ -3297,8 +3363,6 @@ def _save_standalone_artifact(
                 "future_columns": list(entry.get("future_columns") or ()),
                 "action_future_indices": list(entry.get("action_future_indices") or ()),
                 "targets": entry["targets"], "horizons": entry["horizons"],
-                "episodic_wells": bool(entry.get("episodic_wells", False)),
-                "has_episodic_histories": bool(entry.get("has_episodic_histories", False)),
                 "predict_residuals": bool(entry.get("predict_residuals", True)),
                 "season_steps": int(entry.get("season_steps", 1)),
                 "use_seasonal": entry.get("use_seasonal"),
@@ -3429,16 +3493,22 @@ def _load_torch_state_dict(net: Any, tensors: Mapping[str, np.ndarray]) -> Any:
     expected_keys = set(net.state_dict().keys())
     missing = expected_keys - set(state.keys())
     unexpected = set(state.keys()) - expected_keys
-    # Backward-compatible loading for legacy checkpoints saved before exog_proj or fut_linear existed.
-    if missing and not unexpected and all(
-        k.startswith(("exog_proj.", "base.exog_proj."))
-        or k in ("exog_scale", "base.exog_scale", "fut_linear.weight")
+    # Backward-compatible loading for legacy checkpoints saved before exog_proj, fut_linear,
+    # or RevIN train_target_std existed.
+    legacy_zero_keys = {
+        k
         for k in missing
-    ):
+        if k.startswith(("exog_proj.", "base.exog_proj."))
+        or k in ("exog_scale", "base.exog_scale", "fut_linear.weight")
+    }
+    legacy_keep_buffers = {
+        k for k in missing if k in ("revin.train_target_std", "base.revin.train_target_std")
+    }
+    if missing and not unexpected and missing == (legacy_zero_keys | legacy_keep_buffers):
         net.load_state_dict(state, strict=False)
         with torch.no_grad():
             for name, param in net.named_parameters():
-                if name in missing:
+                if name in legacy_zero_keys:
                     param.zero_()
     else:
         net.load_state_dict(state)
@@ -3581,15 +3651,19 @@ def _load_artifact_model_cached(
             dev = torch.device(device)
             trained_targets = list(cfg.get("targets") or [])
             trained_horizons = [int(h) for h in (cfg.get("horizons") or [1])]
+            n_targets_i = int(cfg["n_targets"])
             n_fut = int(cfg.get("n_fut", 0))
             pred_res = bool(cfg.get("predict_residuals", False))
             load_cfg = {**cfg, "predict_residuals": pred_res}
+            raw_tstd = tensors.get("train_target_std")
+            if raw_tstd is None and "col_std" in tensors:
+                raw_tstd = np.asarray(tensors["col_std"], dtype=np.float64)[:n_targets_i]
             base_net = _build_torch_sequence_net(
-                trainer, int(cfg["lookback"]), int(cfg["n_targets"]), int(cfg["n_exog"]),
-                len(trained_horizons), load_cfg, horizons=trained_horizons,
+                trainer, int(cfg["lookback"]), n_targets_i, int(cfg["n_exog"]),
+                len(trained_horizons), load_cfg, horizons=trained_horizons, train_target_std=raw_tstd,
             )
             seq_net = (
-                _wrap_torch_future_net(base_net, int(cfg["n_targets"]), n_fut, load_cfg)
+                _wrap_torch_future_net(base_net, n_targets_i, n_fut, load_cfg, train_target_std=raw_tstd)
                 if n_fut > 0
                 else base_net
             )
@@ -3602,15 +3676,18 @@ def _load_artifact_model_cached(
                 "entry": {
                     "kind": "torch_seq", "net": net, "device": device,
                     "targets": trained_targets, "horizons": trained_horizons,
-                    "lookback": int(cfg["lookback"]), "n_targets": int(cfg["n_targets"]), "n_exog": int(cfg["n_exog"]),
+                    "lookback": int(cfg["lookback"]), "n_targets": n_targets_i, "n_exog": int(cfg["n_exog"]),
                     "n_fut": n_fut,
                     "future_columns": list(cfg.get("future_columns") or ()),
                     "action_future_indices": list(cfg.get("action_future_indices") or ()),
                     "fut_med": tensors.get("fut_med", np.zeros(0, dtype=np.float64)),
                     "fut_mean": tensors.get("fut_mean", np.zeros(0, dtype=np.float64)),
                     "fut_std": tensors.get("fut_std", np.ones(0, dtype=np.float64)),
-                    "episodic_wells": bool(cfg.get("episodic_wells", False)),
-                    "has_episodic_histories": bool(cfg.get("has_episodic_histories", False)),
+                    "train_target_std": (
+                        np.asarray(raw_tstd, dtype=np.float64)
+                        if raw_tstd is not None
+                        else np.ones(n_targets_i, dtype=np.float64)
+                    ),
                     "predict_residuals": pred_res,
                     "season_steps": int(cfg.get("season_steps", 1) or 1),
                     "use_seasonal": cfg.get("use_seasonal"),
@@ -3628,15 +3705,19 @@ def _load_artifact_model_cached(
                 ptensors = {k[len(pfx) :]: v for k, v in tensors.items() if k.startswith(pfx)}
                 p_targets = list(pmeta.get("targets") or [])
                 p_horizons = [int(h) for h in (pmeta.get("horizons") or [1])]
+                p_ntargets = int(pmeta["n_targets"])
                 p_nfut = int(pmeta.get("n_fut", 0))
                 p_pred_res = bool(pmeta.get("predict_residuals", True))
                 p_cfg = {**cfg, **pmeta, "predict_residuals": p_pred_res}
+                p_tstd = ptensors.get("train_target_std")
+                if p_tstd is None and "col_std" in ptensors:
+                    p_tstd = np.asarray(ptensors["col_std"], dtype=np.float64)[:p_ntargets]
                 base_net = _build_torch_sequence_net(
-                    trainer, int(pmeta["lookback"]), int(pmeta["n_targets"]), int(pmeta["n_exog"]),
-                    len(p_horizons), p_cfg, horizons=p_horizons,
+                    trainer, int(pmeta["lookback"]), p_ntargets, int(pmeta["n_exog"]),
+                    len(p_horizons), p_cfg, horizons=p_horizons, train_target_std=p_tstd,
                 )
                 seq_net = (
-                    _wrap_torch_future_net(base_net, int(pmeta["n_targets"]), p_nfut, p_cfg)
+                    _wrap_torch_future_net(base_net, p_ntargets, p_nfut, p_cfg, train_target_std=p_tstd)
                     if p_nfut > 0
                     else base_net
                 )
@@ -3649,7 +3730,7 @@ def _load_artifact_model_cached(
                         "kind": "torch_seq", "net": net, "device": device,
                         "targets": p_targets, "horizons": p_horizons,
                         "lookback": int(pmeta["lookback"]),
-                        "n_targets": int(pmeta["n_targets"]),
+                        "n_targets": p_ntargets,
                         "n_exog": int(pmeta["n_exog"]),
                         "n_fut": p_nfut,
                         "future_columns": list(pmeta.get("future_columns") or ()),
@@ -3657,8 +3738,11 @@ def _load_artifact_model_cached(
                         "fut_med": ptensors.get("fut_med", np.zeros(0, dtype=np.float64)),
                         "fut_mean": ptensors.get("fut_mean", np.zeros(0, dtype=np.float64)),
                         "fut_std": ptensors.get("fut_std", np.ones(0, dtype=np.float64)),
-                        "episodic_wells": bool(pmeta.get("episodic_wells", False)),
-                        "has_episodic_histories": bool(pmeta.get("has_episodic_histories", False)),
+                        "train_target_std": (
+                            np.asarray(p_tstd, dtype=np.float64)
+                            if p_tstd is not None
+                            else np.ones(p_ntargets, dtype=np.float64)
+                        ),
                         "predict_residuals": p_pred_res,
                         "season_steps": int(pmeta.get("season_steps", 1) or 1),
                         "use_seasonal": pmeta.get("use_seasonal"),
@@ -3784,6 +3868,7 @@ def _predict_from_artifact(
             hist,
             future=arrays.get("future"),
             future_columns=(spec or {}).get("known_future_columns") if isinstance(spec, Mapping) else None,
+            segment_id=arrays.get("segment_id"),
         )
         fc, out_targets, out_horizons = _select_artifact_forecasts(
             fc_raw, seq_model.targets, seq_model.horizons, spec
@@ -3811,6 +3896,7 @@ def _predict_from_artifact(
             future=arrays.get("future"),
             future_columns=(spec or {}).get("known_future_columns") if isinstance(spec, Mapping) else None,
             future_specs=(spec or {}).get("known_future_specs") if isinstance(spec, Mapping) else None,
+            segment_id=arrays.get("segment_id"),
         )
         fc, out_targets, out_horizons = _select_artifact_forecasts(
             fc_raw, part["trained_targets"], part["trained_horizons"], spec
@@ -3831,6 +3917,7 @@ def _predict_from_artifact(
             future=arrays.get("future"),
             future_columns=(spec or {}).get("known_future_columns") if isinstance(spec, Mapping) else None,
             future_specs=(spec or {}).get("known_future_specs") if isinstance(spec, Mapping) else None,
+            segment_id=arrays.get("segment_id"),
         )
         fc, out_targets, out_horizons = _select_artifact_forecasts(
             fc_raw, loaded["trained_targets"], loaded["trained_horizons"], spec
@@ -4104,6 +4191,7 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
             seed=int(msg.get("seed", 0)),
             future=arrays.get("future"),
             future_columns=msg.get("future_columns"),
+            segment_id=arrays.get("segment_id"),
         )
         handle = f"seq_{uuid.uuid4().hex[:16]}"
         _SESSIONS.setdefault(sid, {})[handle] = entry
@@ -4121,6 +4209,7 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
             arrays["history_tail"],
             future=arrays.get("future"),
             future_columns=msg.get("future_columns"),
+            segment_id=arrays.get("segment_id"),
         )
         _save_npz(msg["resp_ipc"], {"forecasts": fc})
         targets = entry["model"].targets if entry["kind"] == "builtin_seq" else list(entry.get("targets") or [])

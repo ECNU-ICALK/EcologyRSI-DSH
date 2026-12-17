@@ -42,6 +42,8 @@ from ecogym.episodes.search import (
     is_deepseek_search_cooled_down,
     merge_search_results,
     resolve_search_mode,
+    search_hf_hub,
+    search_pypi,
     web_search_disabled,
 )
 from ecogym.evolution.discovery import discovery_sources, prior_search_broken, search_source_results
@@ -747,6 +749,68 @@ class HybridSearchUnitTests(unittest.TestCase):
             unlocked_broken = False
         self.assertFalse(unlocked_broken)
         self.assertTrue(getattr(gw_stub, "has_search", gw_stub.has_deepseek))
+
+    def test_structured_hf_hub_and_pypi_lookup_separate_from_hybrid_search(self) -> None:
+        hf_item = json.dumps(
+            {
+                "id": "org/example-model",
+                "downloads": 1234,
+                "likes": 45,
+                "pipeline_tag": "time-series-forecasting",
+                "library_name": "transformers",
+                "tags": ["license:apache-2.0", "pytorch"],
+                "lastModified": "2026-01-10T00:00:00Z",
+            }
+        ).encode()
+        with patch("ecogym.episodes.search._http_fetch", return_value=(200, hf_item)) as mock_hf:
+            hf_res = search_hf_hub(repo_id="org/example-model", timeout=5.0)
+        self.assertEqual(len(hf_res), 1)
+        self.assertEqual(hf_res[0].url, "https://huggingface.co/org/example-model")
+        self.assertIn("hf_repo_id=org/example-model", hf_res[0].snippet)
+        self.assertIn("/api/models/org/example-model", mock_hf.call_args.args[0])
+
+        pypi_item = json.dumps(
+            {
+                "info": {
+                    "name": "acme-pkg",
+                    "version": "1.2.3",
+                    "summary": "Generic numerical library.",
+                    "license": "MIT",
+                    "requires_python": ">=3.10",
+                },
+                "urls": [{"upload_time_iso_8601": "2026-02-01T00:00:00Z"}],
+            }
+        ).encode()
+        with patch("ecogym.episodes.search._http_fetch", return_value=(200, pypi_item)) as mock_pypi:
+            py_res = search_pypi("acme-pkg", timeout=5.0)
+        self.assertEqual(len(py_res), 1)
+        self.assertEqual(py_res[0].url, "https://pypi.org/project/acme-pkg/")
+        self.assertIn("pypi_package=acme-pkg", py_res[0].snippet)
+        self.assertIn("/pypi/acme-pkg/json", mock_pypi.call_args.args[0])
+
+        # Hybrid literature search must NOT invoke HuggingFace or PyPI registry endpoints via free-text guessing.
+        called_urls: list[str] = []
+
+        def _capture_http(url: str, **_kw: object) -> tuple[int, bytes]:
+            called_urls.append(url)
+            return 200, b"{}"
+
+        with (
+            patch.dict(
+                os.environ,
+                {"TAVILY_API_KEY": "", "BRAVE_API_KEY": "", "SERPER_API_KEY": "", "SEARXNG_URL": ""},
+                clear=False,
+            ),
+            patch("ecogym.episodes.search._http_fetch", side_effect=_capture_http),
+            patch("ecogym.episodes.search._search_arxiv", return_value=[]),
+        ):
+            execute_hybrid_search(
+                request_body=_query_payload("huggingface pip install acme-pkg org/example-model"),
+                request_bytes=b"{}",
+                mode="free",
+                timeout=3.0,
+            )
+        self.assertFalse(any("huggingface.co" in u or "pypi.org" in u for u in called_urls), called_urls)
 
 
 if __name__ == "__main__":

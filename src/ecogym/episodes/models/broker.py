@@ -23,6 +23,7 @@ import io
 import json
 import math
 import os
+import re
 import secrets
 import select
 import shutil
@@ -59,6 +60,53 @@ from .artifacts import (
 from .cache import ModelCache, canonical_hash
 from .catalog import ALL_MODEL_TOOLS, resolve_model_python
 from .config import ModelToolsContext
+
+try:
+    from ...data.spec import canonical_role
+except ImportError:
+    _FALLBACK_ROLE_SPLIT = re.compile(r"[^a-z0-9]+")
+    _FALLBACK_ROLE_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
+        ("audit", frozenset({
+            "audit", "strata", "stratum", "outcome", "diagnostic", "diagnostics",
+            "meta", "metadata", "eval", "evaluation",
+        })),
+        ("target", frozenset({"target", "targets", "response", "dependent"})),
+        ("forecast", frozenset({
+            "forecast", "forecasts", "forecasted", "prediction", "predictions", "predicted", "outlook", "nwp",
+        })),
+        ("action", frozenset({
+            "action", "actions", "control", "controls", "controller", "actuator", "actuators",
+            "setpoint", "setpoints", "intervention", "interventions", "treatment", "treatments",
+            "command", "commands", "policy", "decision", "manipulation", "manipulated", "vip",
+        })),
+        ("calendar", frozenset({
+            "calendar", "time", "temporal", "clock", "cyclical", "seasonal", "seasonality", "date",
+        })),
+        ("environment", frozenset({
+            "environment", "environmental", "env", "weather", "forcing", "forcings", "driver", "drivers",
+            "exogenous", "external", "ambient", "boundary", "climate", "meteo", "meteorological",
+            "disturbance", "input", "inputs", "resource", "resources",
+        })),
+        ("state", frozenset({
+            "state", "states", "status", "stock", "stocks", "inventory", "level", "levels",
+            "sensor", "observation", "observations", "internal", "endogenous", "population",
+            "composition", "static",
+        })),
+    )
+
+    def canonical_role(role: str | None) -> str:
+        if role is None:
+            return "other"
+        raw = str(role).strip().lower()
+        if not raw:
+            return "other"
+        tokens = frozenset(tok for tok in _FALLBACK_ROLE_SPLIT.split(raw) if tok)
+        if not tokens:
+            return "other"
+        for canonical_name, group_tokens in _FALLBACK_ROLE_GROUPS:
+            if tokens & group_tokens:
+                return canonical_name
+        return "other"
 
 BROKER_TOKEN_ENV = "ECOGYM_MODEL_BROKER_API_TOKEN"
 BROKER_AUTH_FILE_ENV = "ECOGYM_MODEL_BROKER_AUTH_FILE"
@@ -698,9 +746,13 @@ def _select_tsfm_covariates(
 
     role_by_col: dict[str, str] = {}
     if isinstance(spec, Mapping):
-        for item in spec.get("columns") or ():
-            if isinstance(item, Mapping) and item.get("name"):
-                role_by_col[str(item["name"])] = str(item.get("role") or "").strip().lower()
+        for list_key in ("columns", "known_future_specs"):
+            for item in spec.get(list_key) or ():
+                if isinstance(item, Mapping) and item.get("name"):
+                    cname = str(item["name"])
+                    crole = canonical_role(item.get("role"))
+                    if cname not in role_by_col or role_by_col[cname] == "other":
+                        role_by_col[cname] = crole
     aligned_names: list[str] = []
     if columns:
         col_list = [str(c) for c in columns]
@@ -712,7 +764,7 @@ def _select_tsfm_covariates(
             else:
                 aligned_names = col_list
 
-    preferred_roles = frozenset({"target", "state", "driver", "control", "weather", "exogenous", "input", "forcing"})
+    preferred_roles = frozenset({"target", "action", "forecast", "environment", "state"})
     min_ov = max(8, min(24, int(0.08 * n_rows)))
     selected = np.full((max(1, int(n_targets)), k), -1, dtype=np.int32)
 
@@ -739,7 +791,7 @@ def _select_tsfm_covariates(
                 continue
             r0 = _safe_abs_corr(x_col, y_col, min_overlap=min_ov)
             r1 = _safe_abs_corr(x_col[:-1], y_col[1:], min_overlap=min_ov) if n_rows > min_ov + 1 else 0.0
-            role = role_by_col.get(aligned_names[ci], "") if ci < len(aligned_names) else ""
+            role = role_by_col.get(aligned_names[ci], "other") if ci < len(aligned_names) else "other"
             role_bonus = 0.02 if (ci < n_targets or role in preferred_roles) else 0.0
             score = max(r0, r1) * math.sqrt(max(0.0, cov)) + role_bonus
             scored.append((score, ci))
@@ -3469,6 +3521,7 @@ class ModelBroker:
         future: np.ndarray | None = None,
         future_columns: Sequence[str] | None = None,
         columns: Sequence[str] | None = None,
+        segment_id: np.ndarray | None = None,
         session_id: str = "default",
         config: Mapping[str, Any] | None = None,
         seed: int = 0,
@@ -3487,6 +3540,8 @@ class ModelBroker:
         in_arrays: dict[str, np.ndarray] = {"history": hist_arr}
         if future is not None:
             in_arrays["future"] = np.asarray(future, dtype=np.float64)
+        if segment_id is not None:
+            in_arrays["segment_id"] = np.asarray(segment_id, dtype=np.int64)
         seq_lane = _classify_worker_lane("fit_sequence", {"trainer_id": trainer_id})
         res, _ = self._worker_call_with_arrays(
             "fit_sequence",
@@ -3541,6 +3596,7 @@ class ModelBroker:
         *,
         future: np.ndarray | None = None,
         future_columns: Sequence[str] | None = None,
+        segment_id: np.ndarray | None = None,
         session_id: str = "default",
         cache: ModelCache | None = None,
         timeout: float = 120.0,
@@ -3555,6 +3611,8 @@ class ModelBroker:
         in_arrays: dict[str, np.ndarray] = {"history_tail": arr}
         if future is not None:
             in_arrays["future"] = np.asarray(future, dtype=np.float64)
+        if segment_id is not None:
+            in_arrays["segment_id"] = np.asarray(segment_id, dtype=np.int64)
         mem_key = eff_cache.make_key(
             "infer",
             {
@@ -3995,6 +4053,8 @@ class ModelBroker:
             in_arrays["history"] = np.asarray(train_data["history"], dtype=np.float64)
             if train_data.get("future") is not None:
                 in_arrays["future"] = np.asarray(train_data["future"], dtype=np.float64)
+            if train_data.get("segment_id") is not None:
+                in_arrays["segment_id"] = np.asarray(train_data["segment_id"], dtype=np.int64)
         elif "histories" in train_data:
             for idx, item in enumerate(train_data["histories"]):
                 in_arrays[f"history_{idx}"] = np.asarray(item, dtype=np.float64)
@@ -4003,6 +4063,11 @@ class ModelBroker:
                 for idx, f_item in enumerate(futures_seq):
                     if f_item is not None:
                         in_arrays[f"future_{idx}"] = np.asarray(f_item, dtype=np.float64)
+            seg_seq = train_data.get("segment_ids")
+            if isinstance(seg_seq, Sequence) and not isinstance(seg_seq, (str, bytes)):
+                for idx, s_item in enumerate(seg_seq):
+                    if s_item is not None:
+                        in_arrays[f"segment_id_{idx}"] = np.asarray(s_item, dtype=np.int64)
         elif "tasks" in train_data and isinstance(train_data["tasks"], Mapping):
             for idx, (_tid, tdata) in enumerate(sorted(train_data["tasks"].items())):
                 if isinstance(tdata, Mapping) and "values" in tdata:
@@ -4012,6 +4077,9 @@ class ModelBroker:
                         fut_val = tdata.get("fit_future")
                     if fut_val is not None:
                         in_arrays[f"future_{idx}"] = np.asarray(fut_val, dtype=np.float64)
+                    seg_val = tdata.get("segment_id")
+                    if seg_val is not None:
+                        in_arrays[f"segment_id_{idx}"] = np.asarray(seg_val, dtype=np.int64)
                     if spec is None and "spec" in tdata:
                         spec = tdata["spec"]
         else:
@@ -4197,7 +4265,14 @@ class ModelBroker:
         )
 
         if isinstance(payload, Mapping):
-            in_arrays = {str(k): np.asarray(v, dtype=np.float64) for k, v in payload.items()}
+            in_arrays = {
+                str(k): (
+                    np.asarray(v, dtype=np.int64)
+                    if str(k) == "segment_id" or str(k).startswith("segment_id_")
+                    else np.asarray(v, dtype=np.float64)
+                )
+                for k, v in payload.items()
+            }
         else:
             arr = np.asarray(payload, dtype=np.float64)
             key = "history_tail" if str(manifest.get("kind", "")).startswith("sequence") else "X_test"
@@ -4470,6 +4545,7 @@ class ModelBroker:
                 future=arrays.get("future"),
                 future_columns=payload.get("future_columns"),
                 columns=payload.get("history_columns"),
+                segment_id=arrays.get("segment_id"),
                 session_id=session_id,
                 config=payload.get("config") or {},
                 seed=int(payload.get("seed", 0)),
@@ -4487,6 +4563,7 @@ class ModelBroker:
                 eff_spec,
                 future=arrays.get("future"),
                 future_columns=payload.get("future_columns"),
+                segment_id=arrays.get("segment_id"),
                 session_id=session_id,
                 cache=eff_cache,
                 cancel=cancel,

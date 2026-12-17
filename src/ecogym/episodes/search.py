@@ -5,7 +5,7 @@ the host ``Gateway`` so every agent (Mode A & Mode B; independent discovery, evo
 episodes) gets reliable, sandbox-isolated multi-source search with zero changes to DSH:
 
 - ``hybrid`` (default): runs DeepSeek native search (when a valid key is configured and not
-  auth-broken) **in parallel** with 9 free zero-key open academic, code & web backends (CrossRef,
+  auth-broken) **in parallel** with free zero-key open academic, code & web backends (CrossRef,
   OpenAlex, Semantic Scholar, arXiv, PubMed, Europe PMC, GitHub, Wikipedia, best-effort DuckDuckGo)
   plus any optional web search API keys (``TAVILY_API_KEY``, ``BRAVE_API_KEY``, ``SERPER_API_KEY``,
   ``SEARXNG_URL``) and polite-pool rate-boost keys (``OPENALEX_API_KEY``,
@@ -16,6 +16,9 @@ episodes) gets reliable, sandbox-isolated multi-source search with zero changes 
 - ``free``: skips DeepSeek upstream and queries only the free multi-source (+ optional key) pool.
 - ``deepseek``: legacy upstream-only pass-through to DeepSeek search.
 - ``off``: disables web search completely (also triggered by ``ECOGYM_DISABLE_WEB_SEARCH=1``).
+
+Structured software/model registry metadata lookups are exposed separately via ``search_hf_hub``
+and ``search_pypi`` for explicit MCP tool calls (zero free-text NLP guessing).
 """
 
 from __future__ import annotations
@@ -64,111 +67,9 @@ _STOPWORDS = frozenset(
         "method", "methods", "approach", "approaches", "study", "paper", "papers", "model", "models",
     }
 )
-_MODEL_HUB_GENERIC_TOKENS = frozenset(
-    {
-        "time", "series", "time-series", "forecast", "forecasting", "prediction", "predict",
-        "multivariate", "univariate", "covariate", "covariates", "exogenous", "foundation",
-        "pretrained", "pre-trained", "open", "source", "opensource", "open-source", "python",
-        "pytorch", "huggingface", "hugging", "face", "pypi", "pip", "install", "package",
-        "packages", "library", "libraries", "github", "repo", "repository", "weights",
-        "checkpoint", "checkpoints", "zero", "shot", "zeroshot", "zero-shot", "neural",
-        "deep", "learning", "transformer", "transformers", "tabular",
-        "regression", "regressor", "classification", "classifier",
-        "climate", "control", "dynamics", "benchmark", "evaluation",
-        "comparison", "survey", "review", "code", "implementation", "framework", "sdk", "onnx",
-    }
-)
-_HF_REPO_RE = re.compile(
-    r"(?<![A-Za-z0-9_./:-])([A-Za-z0-9][A-Za-z0-9_-]{1,59}/[A-Za-z0-9][A-Za-z0-9_.-]{0,79}[A-Za-z0-9_])"
-    r"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])"
-)
-_HF_EXPLICIT_REPO_RE = re.compile(
-    r"(?<![A-Za-z0-9_./:-])(?:hf_repo_id|hf_repo|huggingface_repo|repo_id|hf)\s*[:=]\s*[\"'`]?"
-    r"([A-Za-z0-9][A-Za-z0-9_-]{1,59}/[A-Za-z0-9][A-Za-z0-9_.-]{0,79}[A-Za-z0-9_])"
-    r"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])[\"'`]?",
-    re.IGNORECASE,
-)
-_URL_OR_HOST_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_@.-])(?:https?://)?(?:www\.)?"
-    r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+)"
-    r"(/[A-Za-z0-9._~:/?#@!$&*+,;=%-]*)?",
-    re.IGNORECASE,
-)
-_HF_HOSTS = frozenset({"huggingface.co", "hf.co"})
-_CODE_HOSTS = frozenset({"github.com", "gitlab.com", "bitbucket.org"})
-_PYPI_HOSTS = frozenset({"pypi.org"})
-_NON_MODEL_TLDS = frozenset(
-    {
-        "com", "org", "net", "io", "ai", "co", "edu", "gov", "dev", "app", "ac",
-        "uk", "de", "cn", "fr", "jp", "ch", "ca", "au", "nl", "se", "eu", "info", "me", "tv",
-        "press", "science", "xyz", "cc", "gg",
-    }
-)
-_HF_NON_REPO_PREFIXES = frozenset(
-    {
-        "datasets", "spaces", "docs", "blog", "papers", "models", "organizations",
-        "pricing", "join", "login", "settings", "tasks", "api", "collections", "posts",
-    }
-)
-_CODE_HOST_NON_REPO_PREFIXES = frozenset(
-    {
-        "topics", "search", "explore", "marketplace", "sponsors", "features", "pricing",
-        "orgs", "users", "settings", "login", "signup", "about", "blog", "issues", "pulls",
-    }
-)
-_HF_HUB_MENTION_RE = re.compile(
-    r"\b(?:huggingface|hugging\s+face|hf|model\s+hub)\b",
-    re.IGNORECASE,
-)
-_HF_INTENT_RE = re.compile(
-    r"\b(?:huggingface|hf|pretrained|pre-trained|foundation|checkpoint|checkpoints|weights|"
-    r"zero[- ]?shot|onnx|pytorch|transformers|model\s+hub|open[- ]?source|tsfm|pypi|package|packages)\b",
-    re.IGNORECASE,
-)
-_HF_TS_QUERY_RE = re.compile(
-    r"\b(?:time[- ]?series|forecast(?:ing|er|s)?|temporal|multivariate|univariate|tsfm)\b",
-    re.IGNORECASE,
-)
-_HF_TABULAR_QUERY_RE = re.compile(
-    r"\b(?:tabular\s+regression|tabular\s+foundation|tabular\s+model)\b",
-    re.IGNORECASE,
-)
-_HF_MISMATCHED_MODALITIES = frozenset(
-    {
-        "text-generation", "text2text-generation", "image-text-to-text", "text-to-image",
-        "image-to-image", "text-to-video", "automatic-speech-recognition", "text-to-speech",
-        "audio-classification", "object-detection", "image-classification", "image-segmentation",
-    }
-)
-_PYPI_INTENT_RE = re.compile(
-    r"\b(?:pypi|pip|python|package|packages|library|libraries|install|framework|sdk|wheel|pytorch|onnx|github|repo|huggingface)\b",
-    re.IGNORECASE,
-)
-_PYPI_EXPLICIT_PKG_RE = re.compile(
-    r"\b(?:pip\s+install|pypi(?:\s+package)?|install\s+package)\s+([A-Za-z][A-Za-z0-9._-]{1,50})\b",
-    re.IGNORECASE,
-)
-_PYPI_WRAPPER_TOKENS = frozenset(
-    {
-        "pypi", "pip", "python", "package", "packages", "library", "libraries", "install",
-        "framework", "sdk", "wheel", "github", "repo", "repository", "huggingface", "hugging",
-        "face", "open", "source", "opensource", "code", "implementation", "onnx", "pytorch",
-        "time", "http", "https", "www", "com", "org",
-    }
-)
-_PYPI_ML_QUERY_RE = re.compile(
-    r"\b(?:forecast(?:ing|er|s)?|regress(?:ion|or)?|tabular|neural|deep|foundation|pretrained|"
-    r"pre-trained|boosting|monoton(?:e|ic|icity)?|series|covariate|covariates|transformer|"
-    r"multivariate|univariate|machine\s+learning|differential|ode|tsfm)\b",
-    re.IGNORECASE,
-)
-_PYPI_ML_METADATA_RE = re.compile(
-    r"(?:scientific/engineering|artificial intelligence|machine learning|deep learning|"
-    r"gradient boosting|decision tree|neural network|time[- ]series|forecast(?:ing|er)?|"
-    r"differential equation|state[- ]space|regression|tabular|econometric|statistical)",
-    re.IGNORECASE,
-)
-_PYPI_TOKEN_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9._-]{2,40})\b")
+_HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,127})?$")
+_PYPI_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$")
+_PEP503_SEP_RE = re.compile(r"[-_.]+")
 _DDG_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -682,439 +583,275 @@ def _search_github(query: str, *, timeout: float, proxy: str | None = None) -> l
     return out
 
 
-def _infer_hf_pipeline_tag(query: str) -> str:
-    if _HF_TS_QUERY_RE.search(query):
-        return "time-series-forecasting"
-    if _HF_TABULAR_QUERY_RE.search(query):
-        return "tabular-regression"
-    return ""
+def _format_hf_hub_item(item: Mapping[str, Any]) -> SearchResult | None:
+    if not isinstance(item, Mapping) or item.get("private"):
+        return None
+    model_id = str(item.get("id") or item.get("modelId") or "").strip()
+    if not model_id:
+        return None
+    downloads = item.get("downloads")
+    likes = item.get("likes")
+    pipeline_tag = _clean_text(item.get("pipeline_tag"), limit=40)
+    library_name = _clean_text(item.get("library_name"), limit=40)
+    tags = [str(t) for t in (item.get("tags") or ()) if isinstance(t, str)]
+    license_tag = next((t.split(":", 1)[1] for t in tags if t.startswith("license:")), "")
+    gated = bool(item.get("gated"))
+    last_mod = str(item.get("lastModified") or item.get("createdAt") or "")[:10]
+
+    meta = ["HuggingFace"]
+    if isinstance(downloads, int) and downloads > 0:
+        meta.append(f"dl:{downloads}")
+    if isinstance(likes, int) and likes > 0:
+        meta.append(f"♥{likes}")
+    if pipeline_tag:
+        meta.append(pipeline_tag)
+    if library_name:
+        meta.append(f"lib:{library_name}")
+    if license_tag:
+        meta.append(f"license:{license_tag[:30]}")
+    if gated:
+        meta.append("gated")
+
+    tag_line = f"[{' · '.join(meta)}]"
+    extra_tags = ", ".join(t for t in tags if not t.startswith(("region:", "arxiv:", "license:")))[:180]
+    body = f"hf_repo_id={model_id}" + (f" · tags: {extra_tags}" if extra_tags else "")
+    return SearchResult(
+        url=f"https://huggingface.co/{model_id}",
+        title=f"{model_id} (HuggingFace)",
+        snippet=f"{tag_line} {body}",
+        page_age=last_mod,
+        backend="huggingface",
+    )
 
 
-def _is_valid_hf_owner(owner: str) -> bool:
-    return bool(owner) and any(ch.isalpha() for ch in owner)
+def search_hf_hub(
+    query: str = "",
+    *,
+    pipeline_tag: str = "",
+    repo_id: str = "",
+    limit: int = 5,
+    timeout: float = PER_BACKEND_TIMEOUT,
+    proxy: str | None = None,
+) -> list[SearchResult]:
+    """Structured HuggingFace Hub model metadata lookup (exact ``repo_id`` or ``query``/``pipeline_tag``)."""
 
-
-def _is_plausible_bare_repo_pair(owner: str, repo: str) -> bool:
-    """Reject slash-separated prose/acronyms (e.g. ``state-space/ODE``) as bare repo IDs."""
-
-    o_low = owner.lower()
-    r_low = repo.lower()
-    if (
-        not _is_valid_hf_owner(owner)
-        or not repo
-        or repo.isdigit()
-        or o_low in _STOPWORDS
-        or r_low in _STOPWORDS
-        or o_low in _MODEL_HUB_GENERIC_TOKENS
-        or r_low in _MODEL_HUB_GENERIC_TOKENS
-    ):
-        return False
-    return not (repo.isupper() and len(repo) <= 4)
-
-
-def _extract_query_refs(query: str) -> dict[str, Any]:
-    """Extract URL-grounded HF/code/PyPI references and return a URL-stripped residual query."""
-
-    hf_repos: list[str] = []
-    code_repos: list[tuple[str, str]] = []
-    pypi_pkgs: list[str] = []
-    seen_hf: set[str] = set()
-    seen_code: set[tuple[str, str]] = set()
-    seen_pypi: set[str] = set()
-    remove_spans: list[tuple[int, int]] = []
-
-    for match in _URL_OR_HOST_PATH_RE.finditer(query):
-        full = match.group(0)
-        host = match.group(1).lower()
-        if host.startswith("www."):
-            host = host[4:]
-        raw_path = match.group(2) or ""
-        has_scheme = full.lower().startswith(("http://", "https://"))
-        tld = host.rsplit(".", 1)[-1]
-        is_url = has_scheme or (bool(raw_path) and tld in _NON_MODEL_TLDS and any(ch.isalpha() for ch in host))
-        if not is_url:
-            continue
-        remove_spans.append(match.span())
-        path_only = raw_path.split("?", 1)[0].split("#", 1)[0].rstrip(".,;:!?)']\"`")
-        segments = [seg for seg in path_only.split("/") if seg]
-        if host in _HF_HOSTS and len(segments) >= 2:
-            owner, repo = segments[0], segments[1]
-            candidate = f"{owner}/{repo}"
-            if (
-                owner.lower() not in _HF_NON_REPO_PREFIXES
-                and _is_valid_hf_owner(owner)
-                and _HF_REPO_RE.fullmatch(candidate)
-                and candidate.lower() not in seen_hf
-            ):
-                seen_hf.add(candidate.lower())
-                hf_repos.append(candidate)
-        elif host in _CODE_HOSTS and len(segments) >= 2:
-            owner = segments[0]
-            repo = segments[1].removesuffix(".git").strip("._-")
-            key = (owner.lower(), repo.lower())
-            if (
-                owner.lower() not in _CODE_HOST_NON_REPO_PREFIXES
-                and len(repo) >= 2
-                and key not in seen_code
-            ):
-                seen_code.add(key)
-                code_repos.append((owner, repo))
-        elif host in _PYPI_HOSTS and len(segments) >= 2 and segments[0].lower() in ("project", "pypi"):
-            pkg = segments[1].strip("._-")
-            if len(pkg) >= 2 and pkg.lower() not in seen_pypi:
-                seen_pypi.add(pkg.lower())
-                pypi_pkgs.append(pkg)
-
-    chars = list(query)
-    for start, end in remove_spans:
-        for idx in range(start, end):
-            chars[idx] = " "
-    without_urls = "".join(chars)
-
-    explicit_spans: list[tuple[int, int]] = []
-    for match in _HF_EXPLICIT_REPO_RE.finditer(without_urls):
-        candidate = match.group(1)
-        owner = candidate.split("/", 1)[0]
-        if not _is_valid_hf_owner(owner):
-            continue
-        if candidate.lower() not in seen_hf:
-            seen_hf.add(candidate.lower())
-            hf_repos.append(candidate)
-        explicit_spans.append(match.span())
-
-    if explicit_spans:
-        chars2 = list(without_urls)
-        for start, end in explicit_spans:
-            for idx in range(start, end):
-                chars2[idx] = " "
-        without_urls = "".join(chars2)
-
-    clean_query = _WS_RE.sub(" ", without_urls).strip()
-    return {
-        "hf_repos": hf_repos,
-        "code_repos": code_repos,
-        "pypi_pkgs": pypi_pkgs,
-        "clean_query": clean_query,
-    }
-
-
-def _extract_bare_hf_repo(clean_query: str) -> str | None:
-    """Extract a plausible bare ``owner/repo`` token from an already intent-gated query."""
-
-    for match in _HF_REPO_RE.finditer(clean_query):
-        cand = match.group(1)
-        owner, repo = cand.split("/", 1)
-        if _is_plausible_bare_repo_pair(owner, repo):
-            return cand
-    return None
-
-
-def _search_huggingface(query: str, *, timeout: float, proxy: str | None = None) -> list[SearchResult]:
-    """Query HuggingFace Hub's public zero-key models API for exact ``owner/repo`` IDs & metadata."""
-
-    refs = _extract_query_refs(query)
-    explicit_hf_repos: list[str] = refs["hf_repos"]
-    code_repos: list[tuple[str, str]] = refs["code_repos"]
-    clean_query: str = refs["clean_query"]
-    has_hf_intent = bool(_HF_INTENT_RE.search(clean_query))
-    if not (explicit_hf_repos or has_hf_intent):
+    q = str(query or "").strip()
+    ptag = str(pipeline_tag or "").strip()
+    rid = str(repo_id or "").strip().strip("/")
+    if not (q or ptag or rid):
         return []
-
-    has_hf_hub_mention = bool(_HF_HUB_MENTION_RE.search(clean_query))
-    bare_repo = _extract_bare_hf_repo(clean_query) if (has_hf_hub_mention and not explicit_hf_repos) else None
-    exact_repo = explicit_hf_repos[0] if explicit_hf_repos else bare_repo
-    exact_repo_low = exact_repo.lower() if exact_repo else ""
+    eff_limit = max(1, min(int(limit), 25))
 
     headers: dict[str, str] = {"Accept": "application/json"}
     hf_tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
     if hf_tok:
         headers["Authorization"] = f"Bearer {hf_tok}"
 
-    inferred_tag = _infer_hf_pipeline_tag(clean_query)
-    attempts: list[tuple[str, str]] = []
-    if exact_repo:
-        attempts.append((exact_repo, ""))
-    raw_words = [
-        w.strip("._-")
-        for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,40}", clean_query)
-        if w.strip("._-") and not w.strip("._-").isdigit()
-    ]
-    specific: list[str] = []
-    seen_spec: set[str] = set()
-    for _owner, repo_name in code_repos:
-        low = repo_name.lower()
-        if (
-            len(repo_name) >= 3
-            and low not in seen_spec
-            and low not in _STOPWORDS
-            and low not in _MODEL_HUB_GENERIC_TOKENS
-        ):
-            seen_spec.add(low)
-            specific.append(repo_name)
-    for w in raw_words:
-        low = w.lower()
-        if len(w) >= 3 and low not in seen_spec and low not in _STOPWORDS and low not in _MODEL_HUB_GENERIC_TOKENS:
-            seen_spec.add(low)
-            specific.append(w)
-    if specific:
-        pair_q = " ".join(specific[:2])
-        if (pair_q, inferred_tag) not in attempts:
-            attempts.append((pair_q, inferred_tag))
-        if len(specific) >= 2 and (specific[0], inferred_tag) not in attempts:
-            attempts.append((specific[0], inferred_tag))
-        elif inferred_tag and (specific[0], "") not in attempts:
-            attempts.append((specific[0], ""))
-    elif explicit_hf_repos:
-        repo_part = explicit_hf_repos[0].split("/", 1)[1]
-        if repo_part and (repo_part, inferred_tag) not in attempts:
-            attempts.append((repo_part, inferred_tag))
-    elif inferred_tag:
-        attempts.append(("", inferred_tag))
-    else:
-        fallback_q = _short_keywords(clean_query, max_words=3)
-        if fallback_q and (fallback_q, "") not in attempts:
-            attempts.append((fallback_q, ""))
+    out: list[SearchResult] = []
+    seen_ids: set[str] = set()
 
-    def _filter_hf_items(raw_items: list[Any]) -> list[Mapping[str, Any]]:
-        kept: list[Mapping[str, Any]] = []
-        for item in raw_items:
-            if not isinstance(item, Mapping) or item.get("private"):
-                continue
-            model_id = str(item.get("id") or item.get("modelId") or "").strip()
-            if "/" not in model_id:
-                continue
-            ptag = _clean_text(item.get("pipeline_tag"), limit=40)
-            if inferred_tag and ptag in _HF_MISMATCHED_MODALITIES:
-                continue
-            dl = item.get("downloads")
-            lk = item.get("likes")
-            has_signal = (isinstance(dl, int) and dl > 0) or (isinstance(lk, int) and lk > 0)
-            if not has_signal and (not exact_repo_low or model_id.lower() != exact_repo_low):
-                continue
-            kept.append(item)
-        return kept
-
-    items: list[Mapping[str, Any]] = []
-    per_call_timeout = min(timeout, 6.0)
-    for term, ptag_filter in attempts[:2]:
-        query_params: dict[str, str] = {"sort": "downloads", "direction": "-1", "limit": "5"}
-        if term:
-            query_params["search"] = term
-        if ptag_filter:
-            query_params["pipeline_tag"] = ptag_filter
-        params = urllib.parse.urlencode(query_params)
-        payload = _fetch_json(
-            "huggingface",
-            f"https://huggingface.co/api/models?{params}",
+    if rid:
+        if ".." in rid or not _HF_REPO_ID_RE.fullmatch(rid):
+            raise ValueError(f"invalid HuggingFace repo_id: {repo_id!r}")
+        status, raw = _http_fetch(
+            f"https://huggingface.co/api/models/{urllib.parse.quote(rid, safe='/')}",
             headers=headers,
-            timeout=per_call_timeout,
+            timeout=timeout,
             proxy=proxy,
         )
-        if isinstance(payload, list) and payload:
-            filtered = _filter_hf_items(payload)
-            if filtered:
-                items = filtered
+        if status == 404:
+            return []
+        if status != 200:
+            raise RuntimeError(f"huggingface HTTP {status}")
+        payload = json.loads(raw.decode("utf-8", "replace"))
+        raw_items = [payload] if isinstance(payload, Mapping) else (payload if isinstance(payload, list) else [])
+        for item in raw_items:
+            res = _format_hf_hub_item(item)
+            if res is None:
+                continue
+            key = res.url.lower()
+            if key not in seen_ids:
+                seen_ids.add(key)
+                out.append(res)
+                if len(out) >= eff_limit:
+                    break
+        return out
+
+    query_params: dict[str, str] = {
+        "sort": "downloads",
+        "direction": "-1",
+        "limit": str(eff_limit),
+    }
+    if q:
+        query_params["search"] = q
+    if ptag:
+        query_params["pipeline_tag"] = ptag
+    params = urllib.parse.urlencode(query_params)
+    payload = _fetch_json(
+        "huggingface",
+        f"https://huggingface.co/api/models?{params}",
+        headers=headers,
+        timeout=timeout,
+        proxy=proxy,
+    )
+    if not isinstance(payload, list):
+        return []
+    for item in payload:
+        res = _format_hf_hub_item(item)
+        if res is None:
+            continue
+        key = res.url.lower()
+        if key not in seen_ids:
+            seen_ids.add(key)
+            out.append(res)
+            if len(out) >= eff_limit:
                 break
-
-    out: list[SearchResult] = []
-    for item in items:
-        model_id = str(item.get("id") or item.get("modelId") or "").strip()
-        downloads = item.get("downloads")
-        likes = item.get("likes")
-        pipeline_tag = _clean_text(item.get("pipeline_tag"), limit=40)
-        library_name = _clean_text(item.get("library_name"), limit=40)
-        tags = [str(t) for t in (item.get("tags") or ()) if isinstance(t, str)]
-        license_tag = next((t.split(":", 1)[1] for t in tags if t.startswith("license:")), "")
-        gated = bool(item.get("gated"))
-        last_mod = str(item.get("lastModified") or item.get("createdAt") or "")[:10]
-
-        meta = ["HuggingFace"]
-        if isinstance(downloads, int) and downloads > 0:
-            meta.append(f"dl:{downloads}")
-        if isinstance(likes, int) and likes > 0:
-            meta.append(f"♥{likes}")
-        if pipeline_tag:
-            meta.append(pipeline_tag)
-        if library_name:
-            meta.append(f"lib:{library_name}")
-        if license_tag:
-            meta.append(f"license:{license_tag[:30]}")
-        if gated:
-            meta.append("gated")
-
-        tag_line = f"[{' · '.join(meta)}]"
-        extra_tags = ", ".join(t for t in tags if not t.startswith(("region:", "arxiv:", "license:")))[:180]
-        body = f"hf_repo_id={model_id}" + (f" · tags: {extra_tags}" if extra_tags else "")
-        out.append(
-            SearchResult(
-                url=f"https://huggingface.co/{model_id}",
-                title=f"{model_id} (HuggingFace)",
-                snippet=f"{tag_line} {body}",
-                page_age=last_mod,
-                backend="huggingface",
-            )
-        )
     return out
 
 
-def _pypi_metadata_relevant(info: Mapping[str, Any], pkg: str, query: str) -> bool:
-    """Reject coincidental PyPI name collisions whose metadata shares zero context with ``query``."""
-
-    pkg_low = pkg.lower()
-    pkg_parts = {p for p in re.split(r"[-_.]+", pkg_low) if p}
-    context_words = [
-        w.lower()
-        for w in re.findall(r"[A-Za-z]{4,30}", query)
-        if w.lower() not in _STOPWORDS
-        and w.lower() not in _PYPI_WRAPPER_TOKENS
-        and w.lower() != pkg_low
-        and w.lower() not in pkg_parts
-    ]
-    if not context_words:
-        return True
-    classifiers = info.get("classifiers")
-    cls_text = " ".join(str(c) for c in classifiers) if isinstance(classifiers, list) else ""
-    keywords = info.get("keywords")
-    kw_text = " ".join(str(k) for k in keywords) if isinstance(keywords, list) else str(keywords or "")
-    haystack = " ".join(
-        [
-            str(info.get("summary") or ""),
-            kw_text,
-            cls_text,
-            str(info.get("description") or "")[:1200],
-        ]
-    ).lower()
-    if not haystack.strip():
-        return False
-    if _PYPI_ML_QUERY_RE.search(query) and _PYPI_ML_METADATA_RE.search(haystack):
-        return True
-    for w in dict.fromkeys(context_words):
-        stem = w[:5] if len(w) >= 6 else w
-        if re.search(rf"\b{re.escape(stem)}", haystack):
-            return True
-    return False
+def _pep503_normalize(name: str) -> str:
+    return _PEP503_SEP_RE.sub("-", name).lower()
 
 
-def _search_pypi(query: str, *, timeout: float, proxy: str | None = None) -> list[SearchResult]:
-    """Resolve exact PyPI package metadata for candidate package tokens in software/model queries."""
+def _fetch_pypi_package(
+    name: str,
+    *,
+    timeout: float,
+    proxy: str | None = None,
+    strict_http: bool = True,
+) -> SearchResult | None:
+    status, raw = _http_fetch(
+        f"https://pypi.org/pypi/{urllib.parse.quote(name, safe='')}/json",
+        headers={"Accept": "application/json"},
+        timeout=timeout,
+        proxy=proxy,
+    )
+    if status == 429:
+        raise RuntimeError("pypi HTTP 429")
+    if status == 404:
+        return None
+    if status != 200:
+        if strict_http or status >= 500:
+            raise RuntimeError(f"pypi HTTP {status}")
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    info = payload.get("info") if isinstance(payload, Mapping) else None
+    if not isinstance(info, Mapping):
+        return None
+    pkg_name = _clean_text(info.get("name"), limit=80)
+    version = _clean_text(info.get("version"), limit=40)
+    if not pkg_name:
+        return None
+    summary = _clean_text(info.get("summary"), limit=260)
+    lic = _clean_text(info.get("license") or info.get("license_expression"), limit=40)
+    req_py = _clean_text(info.get("requires_python"), limit=30)
+    meta = ["PyPI", f"{pkg_name}=={version}" if version else pkg_name]
+    if lic and lic.upper() != "UNKNOWN":
+        meta.append(lic)
+    if req_py:
+        meta.append(f"py{req_py}")
+    page_age = ""
+    urls = payload.get("urls") if isinstance(payload, Mapping) else None
+    if isinstance(urls, list) and urls and isinstance(urls[0], Mapping):
+        page_age = str(urls[0].get("upload_time_iso_8601") or urls[0].get("upload_time") or "")[:10]
+    snippet = f"[{' · '.join(meta)}] pypi_package={pkg_name}" + (f" · {summary}" if summary else "")
+    return SearchResult(
+        url=f"https://pypi.org/project/{urllib.parse.quote(pkg_name, safe='')}/",
+        title=f"{pkg_name} {version} (PyPI)".strip(),
+        snippet=snippet,
+        page_age=page_age,
+        backend="pypi",
+    )
 
-    refs = _extract_query_refs(query)
-    clean_query: str = refs["clean_query"]
-    explicit_matches = [m.group(1).strip("._-") for m in _PYPI_EXPLICIT_PKG_RE.finditer(clean_query)]
-    explicit_matches.extend(refs["pypi_pkgs"])
-    has_pypi_intent = bool(_PYPI_INTENT_RE.search(clean_query))
-    if not (explicit_matches or refs["code_repos"] or has_pypi_intent):
+
+def search_pypi(
+    package_name: str = "",
+    *,
+    query: str = "",
+    limit: int = 5,
+    timeout: float = PER_BACKEND_TIMEOUT,
+    proxy: str | None = None,
+) -> list[SearchResult]:
+    """Structured PyPI JSON registry lookup by exact ``package_name`` or candidate package tokens in ``query``."""
+
+    pkg = str(package_name or "").strip()
+    q = str(query or "").strip()
+    if not (pkg or q):
         return []
+    eff_limit = max(1, min(int(limit), 25))
+
     candidates: list[str] = []
-    seen_low: set[str] = set()
-    explicit_low: set[str] = set()
-    for pkg_exp in explicit_matches:
-        low = pkg_exp.lower()
-        if len(pkg_exp) >= 2 and low not in seen_low and low not in _STOPWORDS:
-            seen_low.add(low)
-            explicit_low.add(low)
-            candidates.append(pkg_exp)
-    for _owner, repo_part in refs["code_repos"]:
-        low = repo_part.lower()
-        if (
-            len(repo_part) >= 2
-            and low not in seen_low
-            and low not in _STOPWORDS
-            and low not in _MODEL_HUB_GENERIC_TOKENS
-        ):
-            seen_low.add(low)
-            explicit_low.add(low)
-            candidates.append(repo_part)
-    for hf_repo in refs["hf_repos"]:
-        repo_part = hf_repo.split("/", 1)[1].strip("._-")
-        low = repo_part.lower()
-        if (
-            len(repo_part) >= 3
-            and low not in seen_low
-            and low not in _STOPWORDS
-            and low not in _MODEL_HUB_GENERIC_TOKENS
-        ):
-            seen_low.add(low)
-            candidates.append(repo_part)
-    if _HF_HUB_MENTION_RE.search(clean_query):
-        for match in _HF_REPO_RE.finditer(clean_query):
-            owner_part, raw_repo = match.group(1).split("/", 1)
-            repo_part = raw_repo.strip("._-")
-            low = repo_part.lower()
-            if (
-                len(repo_part) >= 3
-                and _is_plausible_bare_repo_pair(owner_part, repo_part)
-                and low not in seen_low
-            ):
-                seen_low.add(low)
-                candidates.append(repo_part)
-    if has_pypi_intent:
-        for match in _PYPI_TOKEN_RE.finditer(clean_query):
-            tok = match.group(1).strip("._-")
-            low = tok.lower()
-            if (
-                len(tok) < 3
-                or tok.isdigit()
-                or "." in tok
-                or low in seen_low
-                or low in _STOPWORDS
-                or low in _MODEL_HUB_GENERIC_TOKENS
-            ):
-                continue
-            seen_low.add(low)
-            candidates.append(tok)
+    seen_cands: set[str] = set()
+    if pkg:
+        if ".." in pkg or not _PYPI_PKG_NAME_RE.fullmatch(pkg):
+            raise ValueError(f"invalid PyPI package name: {package_name!r}")
+        seen_cands.add(_pep503_normalize(pkg))
+        candidates.append(pkg)
+
+    if q:
+        if ".." not in q and _PYPI_PKG_NAME_RE.fullmatch(q):
+            norm_q = _pep503_normalize(q)
+            if norm_q not in seen_cands:
+                seen_cands.add(norm_q)
+                candidates.append(q)
+        else:
+            raw_tokens = [tok.strip("._-") for tok in re.split(r"[\s,;]+", q) if tok.strip("._-")]
+            valid_tokens = [
+                tok
+                for tok in raw_tokens
+                if len(tok) >= 2
+                and ".." not in tok
+                and _PYPI_PKG_NAME_RE.fullmatch(tok)
+                and tok.lower() not in _STOPWORDS
+            ]
+            if 2 <= len(valid_tokens) <= 3:
+                joined = "-".join(valid_tokens)
+                norm_j = _pep503_normalize(joined)
+                if norm_j not in seen_cands:
+                    seen_cands.add(norm_j)
+                    candidates.append(joined)
+            for tok in valid_tokens:
+                norm_t = _pep503_normalize(tok)
+                if norm_t not in seen_cands:
+                    seen_cands.add(norm_t)
+                    candidates.append(tok)
+
     if not candidates:
         return []
 
     out: list[SearchResult] = []
-    per_pkg_timeout = min(timeout, 4.0)
-    for pkg in candidates[:3]:
-        status, raw = _http_fetch(
-            f"https://pypi.org/pypi/{urllib.parse.quote(pkg, safe='')}/json",
-            headers={"Accept": "application/json"},
-            timeout=per_pkg_timeout,
-            proxy=proxy,
-        )
-        if status == 429:
-            raise RuntimeError("pypi HTTP 429")
-        if status != 200:
+    seen_out: set[str] = set()
+    max_probes = max(eff_limit, 5)
+    strict_single = len(candidates) == 1
+    per_probe_timeout = timeout if strict_single else min(timeout, 5.0)
+    for cand in candidates[:max_probes]:
+        res = _fetch_pypi_package(cand, timeout=per_probe_timeout, proxy=proxy, strict_http=strict_single)
+        if res is None:
             continue
-        try:
-            payload = json.loads(raw.decode("utf-8", "replace"))
-        except ValueError:
-            continue
-        info = payload.get("info") if isinstance(payload, Mapping) else None
-        if not isinstance(info, Mapping):
-            continue
-        name = _clean_text(info.get("name"), limit=80)
-        version = _clean_text(info.get("version"), limit=40)
-        if not name:
-            continue
-        if pkg.lower() not in explicit_low and not _pypi_metadata_relevant(info, pkg, clean_query):
-            continue
-        summary = _clean_text(info.get("summary"), limit=260)
-        lic = _clean_text(info.get("license") or info.get("license_expression"), limit=40)
-        req_py = _clean_text(info.get("requires_python"), limit=30)
-        meta = ["PyPI", f"{name}=={version}" if version else name]
-        if lic and lic.upper() != "UNKNOWN":
-            meta.append(lic)
-        if req_py:
-            meta.append(f"py{req_py}")
-        page_age = ""
-        urls = payload.get("urls") if isinstance(payload, Mapping) else None
-        if isinstance(urls, list) and urls and isinstance(urls[0], Mapping):
-            page_age = str(urls[0].get("upload_time_iso_8601") or urls[0].get("upload_time") or "")[:10]
-        snippet = f"[{' · '.join(meta)}] pypi_package={name}" + (f" · {summary}" if summary else "")
-        out.append(
-            SearchResult(
-                url=f"https://pypi.org/project/{urllib.parse.quote(name, safe='')}/",
-                title=f"{name} {version} (PyPI)".strip(),
-                snippet=snippet,
-                page_age=page_age,
-                backend="pypi",
-            )
-        )
+        out_key = _pep503_normalize(res.url.rstrip("/").rsplit("/", 1)[-1])
+        if out_key not in seen_out:
+            seen_out.add(out_key)
+            out.append(res)
+            if len(out) >= eff_limit:
+                break
     return out
+
+
+def _search_huggingface(
+    query: str, *, timeout: float = PER_BACKEND_TIMEOUT, proxy: str | None = None
+) -> list[SearchResult]:
+    """Thin structured wrapper delegating directly to ``search_hf_hub`` (no free-text NLP heuristics)."""
+
+    return search_hf_hub(query, timeout=timeout, proxy=proxy)
+
+
+def _search_pypi(query: str, *, timeout: float = PER_BACKEND_TIMEOUT, proxy: str | None = None) -> list[SearchResult]:
+    """Thin structured wrapper delegating directly to ``search_pypi`` (no free-text NLP heuristics)."""
+
+    return search_pypi(query=query, timeout=timeout, proxy=proxy)
 
 
 def _search_europepmc(query: str, *, timeout: float, proxy: str | None = None) -> list[SearchResult]:
@@ -1762,8 +1499,6 @@ def execute_hybrid_search(
                 ("pubmed", lambda: _search_pubmed(query, timeout=per_timeout, proxy=proxy)),
                 ("europepmc", lambda: _search_europepmc(query, timeout=per_timeout, proxy=proxy)),
                 ("github", lambda: _search_github(query, timeout=per_timeout, proxy=proxy)),
-                ("huggingface", lambda: _search_huggingface(query, timeout=per_timeout, proxy=proxy)),
-                ("pypi", lambda: _search_pypi(query, timeout=per_timeout, proxy=proxy)),
                 ("duckduckgo", lambda: _search_duckduckgo(query, timeout=per_timeout, proxy=proxy)),
                 ("wikipedia", lambda: _search_wikipedia(query, timeout=per_timeout, proxy=proxy)),
             ]
@@ -1918,8 +1653,6 @@ def execute_hybrid_search(
         "pubmed",
         "europepmc",
         "github",
-        "huggingface",
-        "pypi",
         "duckduckgo",
         "wikipedia",
     )
@@ -1984,5 +1717,7 @@ __all__ = [
     "mark_deepseek_search_auth_broken",
     "merge_search_results",
     "resolve_search_mode",
+    "search_hf_hub",
+    "search_pypi",
     "web_search_disabled",
 ]
