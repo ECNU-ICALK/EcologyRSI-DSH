@@ -2379,9 +2379,11 @@ class EpisodeTools:
             cached = self._local_probe_cache.get(start_dig)
         if cached is not None and not _is_transient_local_probe(cached):
             return copy.deepcopy(cached)
-        ctx_extra = {"model_context": self.model_context} if self.model_context is not None else {}
-        if self.start_cache is not None:
-            shared_probes = self.start_cache.get_probes(self.bench, start_dig, self.limits, **ctx_extra)
+        start_cache = getattr(self, "start_cache", None)
+        model_ctx = getattr(self, "model_context", None)
+        ctx_extra = {"model_context": model_ctx} if model_ctx is not None else {}
+        if start_cache is not None:
+            shared_probes = start_cache.get_probes(self.bench, start_dig, self.limits, **ctx_extra)
             if shared_probes is not None and not _is_transient_local_probe(shared_probes):
                 with self._lock:
                     self._local_probe_cache[start_dig] = copy.deepcopy(shared_probes)
@@ -2417,8 +2419,8 @@ class EpisodeTools:
             with self._lock:
                 self._local_probe_cache[start_dig] = copy.deepcopy(res)
                 self.start["probes"] = copy.deepcopy(res)
-            if self.start_cache is not None:
-                self.start_cache.set_probes_if_absent(self.bench, start_dig, self.limits, res, **ctx_extra)
+            if start_cache is not None:
+                start_cache.set_probes_if_absent(self.bench, start_dig, self.limits, res, **ctx_extra)
         return res
 
     def _apply_local_probe_guard(

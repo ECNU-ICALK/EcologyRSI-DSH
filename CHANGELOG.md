@@ -4,6 +4,21 @@
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；汇总 V15 五域可控生态世界模型扩展、V16 零预下载自主 GPU 建模与智能体按需动态获取架构重构，以及最终交付前全仓深度审阅 **P0–P2 共 17 项闭环修复** 与 V16 全 5 域最终交付包（`colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`、`colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`、`dist/ecogym-src-v16-final.tar.gz`）：
 
+### V16 全仓泛化重构深度审阅闭环修复（2026-12-18：P0–P3 共 17 项缺陷修复）
+- **P0 多步长单位时距键与缺省 `segment_id` 单步 NaN 切分修复**（`evolution/{pareto,evolver,evidence,experience,loop}.py`、`web/plugin/lib/client.js`、`episodes/models/worker_main.py`）：
+  - 全链路原生支持 `int | str` 多步长单位时距键（如 `"1h:24"`、`"1d:7"`）：`pareto.py` 新增统一 `_parse_horizon_key`/`_horizon_sort_key`（杜绝混型 `TypeError` 与 `int("1h:24")` 崩溃）、保留多步长前缀不混同 `1h@1`/`1d@1`；`evolver.py`（`archive_readme` 垫脚石 `◇` 徽标与 `screen_templates` `horizon_deltas`）与 `evidence.py`（`triage` 快通及正式分时距汇总）按步长单位分桶；`experience.py` 改为引号感知键值切分使 `"1h:24": "+"` 在行内与块级 YAML 均可精确解析；`client.js` 仅对纯数字步长追加 `" 步"`。
+  - `worker_main.py` 在缺省 `segment_id` 时仅于连续 `>= 2` 步全目标 NaN 屏障处分段（与 `evolver.py` 一致），单步偶发缺失不再打碎连续历史或吞噬 `h=24` 训练样本，同时保持 `PYTHONPATH=""` 独立可运行。
+- **P1 裁判诊断/计时隔离、`predict_artifact` 缓存键、Mode B 角色对齐与端到端 `segment_id` 透传**（`episodes/{judge,predictor_runner,tools,runner}.py`、`episodes/models/{broker,client_shim}.py`、`evolution/evolver.py`）：
+  - `judge.py`/`runner.py`/`loop.py`/`evolver.py` 在 `SCORED_STAGE`（`model_selection`）与 `calibration_pre` 关闭运行时黑盒诊断；`predictor_runner.py` 在 `deepcopy` 之前精确计时 `fit_seconds`；`judge.py` 在内联探针执行前锁定主阶段耗时与缓存遥测并授予有界探针余量；`tools.py` 对瞬态内联探针错误免缓存并回退独立探针（仍维持 fail-closed）。
+  - `broker.py:predict_artifact` 内存 LRU 缓存键纳入 `spec_step`、`spec_season_steps`、规范化 `spec_digest` 与安全转换后的 `segment_id`，杜绝跨任务/跨步长或 `sandbox_py` 自定义 `spec` 碰撞。
+  - `evolver.py` 生成探针模板 `_bucket(role)` 与 `data/spec.py:canonical_role()` 100% 令牌与优先级对齐，消除温室 `resource`/微宇宙 `population` 等角色训练-推理偏移。
+  - 端到端打通 `Frame.segment_id` 契约：`judge.py` → `predictor_runner.py` 经 `history.attrs["segment_id"]`（1D `int64`、不修改 `history.columns`）透传至全部 4 类生成探针模板、`evolver.py` 独立序列训练载荷、`client_shim.py`（`fit_sequence`/`predict_sequence`/`predict_artifact`）与 `broker.py`，统一映射 NaN/Inf/None/`NAType` 至 `-1` 并无损保留大 `int64`。
+- **P2 并发锁、结构指令、离线检索、诊断分母与留出探针一致性**（`episodes/{tools,search}.py`、`evolution/{evolver,pareto,verify}.py`、`evaluation/suite.py`、`harness/seed/template/ecotk/backtest.py`）：
+  - `StartCache` 全面加锁并返回独立快照（`set_probes_if_absent`/`get_probes`/`probes_getter`），消除 C16/C32 并发下字典迭代竞争与重复探针；`run_evolver` 由 `runtime_blackbox_warnings` 填充 `inc_struct_warnings` 并在 `pareto.py` 替换为当前黑盒告警匹配；`search.py` 与 `evolver.py` 严格执行 `ECOGYM_DISABLE_WEB_SEARCH=1` 零外联；`ecotk/backtest.py` 内置 pandas 3.x 无告警步长规范化与短跨度高频窗口动态缩放；`check_candidate` 去重 `future_sensitivity` 告警；`suite.py:_is_empty_diagnostic_block` 排除异常/违约分子计数器避免误判空块；`verify_holdout` 透传 `require_probes` 并纳入 `holdout_conditions`/`_ran_under`。
+- **P3 步长单位、VOI 最小回合门槛与 Colab 并发备份容错**（`evolution/{evolver,loop}.py`、两份 V16 Notebook）：
+  - 生成模板 `_STEP_UNITS` 补齐 `'wks'`；`_auto_fast_track_status` VOI 分支严格执行 `min_episodes`；两份 V16 Colab Notebook Cell 3 `_sync_backup` 为 `harnesses`/`model_artifacts`/`acquired_registry.json`/`verifications` 实时目录打包加独立 `try/except` 并跳过瞬态 `.tmp`/`.lock` 文件，确保并发写入永不阻断 `ledger.sqlite3` 原子同步至 Drive。
+- **验证结果**：`make test`（**1,226 项单元测试全部通过，0 失败 / 0 错误**，50 项按预期跳过，新增 40 项覆盖全部 P0–P3 修复）、`make lint`（`uvx ruff@0.16.7 check src tests`，0 错误）、`node --check src/ecogym/web/plugin/lib/{client,index}.js`（0 错误）、`uv lock --check --offline`（通过）、`worker_main.py` 独立零 `PYTHONPATH` 自检通过，并重建精简归档 `dist/ecogym-src-v16-final.tar.gz` 同步双 V16 Notebook。
+
 ### V16 全架构泛化重构与域无关不变量 CI 门控（2026-12-18：P0–P2 六大模块闭环重构）
 - **P0-1 / P0-2 / P0-3 任意时间步长、规范列角色与显式分段协议**（`data/spec.py`、`data/catalog.py`、`evaluation/harness.py`、`domains/microcosm/loader.py`、`episodes/predictor_runner.py`、`episodes/models/broker.py`、`worker_main.py`、`evolution/atlas.py`）：
   - 在 `data/spec.py` 统一提供 `parse_step_seconds`、`steps_per_day`、`step_numpy_timedelta`、`step_timedelta_str`（支持任意 `Ns`/`Nm`/`Nh`/`Nd`/`Nw` 及 `15m`/`5m`/`30m`/`6h`/`2d` 等任意频率）与域无关 `canonical_role`（规范为 `target`/`action`/`exogenous`/`forecast`/`calendar`/`audit`/`other`）；

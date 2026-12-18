@@ -1355,12 +1355,16 @@ class P1DiagnosticsDiscoveryDirectivesAndRoutingTests(unittest.TestCase):
             audit_findings=["单调累计列 `cum_counter` 存在跨期漂移风险"],
         )
         directives = build_structural_directives(
-            ["结构衰减提醒：PROFILE_SHRINK=0.15 × DIRECT_W=0.10 < 10%"],
+            [
+                "已知未来协变量未生效：联合扰动输出零变化",
+                "自定义结构告警：多层残差收缩导致新特征信号被压制",
+            ],
             max_local_seconds=28.5,
             atlas=atlas,
         )
         joined = "\n".join(directives)
-        self.assertIn("去衰减", joined)
+        self.assertIn("已知未来协变量有效消费算子", joined)
+        self.assertIn("运行期黑盒诊断整改与直接残差 OOF 堆叠算子", joined)
         self.assertIn("nnls", joined)
         self.assertIn("推理提速", joined)
         self.assertIn("28.5s", joined)

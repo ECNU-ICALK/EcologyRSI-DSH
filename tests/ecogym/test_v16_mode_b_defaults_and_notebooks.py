@@ -904,6 +904,51 @@ class V16AllDomainsColabNotebooksTests(unittest.TestCase):
                 )
                 self.assertFalse((eco / "verifications" / "r1" / "validation.lock").exists())
 
+                # P3 #4: Skip transient .tmp/.lock files and ensure tarfile errors never abort ledger Drive upload
+                ledger_path = eco / "ledger.sqlite3"
+                con = sqlite3.connect(str(ledger_path))
+                try:
+                    con.execute("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, kind TEXT)")
+                    con.execute("INSERT INTO events (kind) VALUES ('sync_ok')")
+                    con.commit()
+                finally:
+                    con.close()
+                (eco / "harnesses" / "h1").mkdir(parents=True, exist_ok=True)
+                (eco / "harnesses" / "h1" / "harness.toml").write_text("name='h1'\n", encoding="utf-8")
+                (eco / "harnesses" / "h1" / "staging.tmp").write_text("transient", encoding="utf-8")
+                (eco / "harnesses" / "h1" / "write.lock").write_text("lock", encoding="utf-8")
+                (eco / "model_artifacts" / "a1").mkdir(parents=True, exist_ok=True)
+                (eco / "model_artifacts" / "a1" / "weights.safetensors").write_bytes(b"ok-weights")
+                (eco / "model_artifacts" / "a1" / "weights.safetensors.tmp").write_bytes(b"partial")
+                (eco / "model_artifacts" / "a1" / "artifact.lock").write_text("lock", encoding="utf-8")
+                (drv / "ledger.sqlite3").unlink(missing_ok=True)
+
+                r3 = ns["_sync_backup"](runs_summary=["evo:1:running"])
+                self.assertIn("drive_ok", r3)
+                self.assertTrue((drv / "ledger.sqlite3").is_file())
+                with tarfile.open(drv / "harnesses.tar.gz", "r:gz") as tf:
+                    h_names = tf.getnames()
+                self.assertTrue(any(n.endswith("harness.toml") for n in h_names), h_names)
+                self.assertFalse(any(n.endswith((".tmp", ".lock")) for n in h_names), h_names)
+                if nb_path == V16_MODE_B_NOTEBOOK:
+                    with tarfile.open(drv / "model_artifacts.tar.gz", "r:gz") as tf:
+                        a_names = tf.getnames()
+                    self.assertTrue(any(n.endswith("weights.safetensors") for n in a_names), a_names)
+                    self.assertFalse(any(n.endswith((".tmp", ".lock")) for n in a_names), a_names)
+
+                # Simulate catastrophic tarfile failure on live directories -> ledger.sqlite3 STILL uploads to Drive
+                (drv / "ledger.sqlite3").unlink(missing_ok=True)
+                with patch.object(tarfile, "open", side_effect=FileNotFoundError("concurrent file vanished")):
+                    r4 = ns["_sync_backup"](runs_summary=["evo:1:running"])
+                self.assertIn("drive_ok", r4)
+                self.assertTrue((drv / "ledger.sqlite3").is_file())
+                chk = sqlite3.connect(str(drv / "ledger.sqlite3"))
+                try:
+                    rows = chk.execute("SELECT kind FROM events").fetchall()
+                finally:
+                    chk.close()
+                self.assertEqual(rows, [("sync_ok",)])
+
         # 2) Mode B replay_code: handles empty local_path (never scans CWD!), legacy @rev, and no reason stacking
         nb_b = _load_notebook(V16_MODE_B_NOTEBOOK)
         cell3_b = _cell_source(nb_b, 3)
