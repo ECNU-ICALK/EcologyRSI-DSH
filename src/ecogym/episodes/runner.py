@@ -817,8 +817,10 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             if final is not None:
                 if not session.trajectory["files"].get("workspace.tar.gz"):
                     raise RuntimeError("the selected program could not be archived")
-                report, evaluation = judge_steady(bench, Path(final["program"]), SCORED_STAGE, runtime,
-                                                  limits=config.limits, cancel=cancel, **model_extra)
+                report, evaluation = judge_steady(
+                    bench, Path(final["program"]), SCORED_STAGE, runtime,
+                    limits=config.limits, cancel=cancel, check_runtime_diagnostics=False, **model_extra,
+                )
             else:
                 evaluation = missing(bench.stage(SCORED_STAGE))
                 report = report_of(bench, evaluation, None, protocol=protocol)

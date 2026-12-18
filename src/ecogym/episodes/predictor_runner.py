@@ -125,10 +125,29 @@ def _to_ns(when):
     return ts.asm8
 
 
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+
+
+def _coerce_seg_id(value):
+    if value is None or isinstance(value, (bool, np.bool_)):
+        return -1
+    if isinstance(value, (int, np.integer)):
+        iv = int(value)
+        return iv if _INT64_MIN <= iv <= _INT64_MAX else -1
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return -1
+    if not math.isfinite(numeric) or numeric < float(_INT64_MIN) or numeric >= float(1 << 63):
+        return -1
+    return int(numeric)
+
+
 class History:
     """Rows seen so far, as a time-indexed DataFrame backed by preallocated NumPy buffers."""
 
-    def __init__(self, columns, times, rows, capacity):
+    def __init__(self, columns, times, rows, capacity, segment_ids=None):
         self.columns = list(columns)
         total = len(times) + capacity
         self.values = np.full((total, len(self.columns)), np.nan, dtype=float)
@@ -143,47 +162,72 @@ class History:
                 self.tz = parsed.tz
                 parsed = parsed.tz_convert("UTC").tz_localize(None)
             self.times[: len(times)] = parsed.to_numpy(dtype="datetime64[ns]")
+        self.segment_ids = None
+        if segment_ids is not None:
+            self.segment_ids = np.full(total, -1, dtype=np.int64)
+            n_seg = min(len(times), len(segment_ids))
+            if n_seg > 0:
+                self.segment_ids[:n_seg] = [_coerce_seg_id(item) for item in segment_ids[:n_seg]]
         self.size = len(times)
         self.last_time = times[-1] if times else None
         self.last_values = None
         self._fit_size = self.size
         self._fit_last_time = self.last_time
+        self._fit_has_segment_ids = self.segment_ids is not None
 
-    def append(self, when, values):
+    def _ensure_capacity(self, needed):
+        if needed <= self.values.shape[0]:
+            return
+        new_cap = max(needed, self.values.shape[0] * 2)
+        new_vals = np.full((new_cap, len(self.columns)), np.nan, dtype=float)
+        new_vals[: self.size] = self.values[: self.size]
+        self.values = new_vals
+        new_times = np.empty(new_cap, dtype="datetime64[ns]")
+        new_times[: self.size] = self.times[: self.size]
+        self.times = new_times
+        if self.segment_ids is not None:
+            new_segs = np.full(new_cap, -1, dtype=np.int64)
+            new_segs[: self.size] = self.segment_ids[: self.size]
+            self.segment_ids = new_segs
+
+    def append(self, when, values, segment_id=None):
         row = [np.nan if item is None else float(item) for item in values]
-        if self.size >= self.values.shape[0]:
-            new_cap = max(self.size + 1, self.values.shape[0] * 2)
-            new_vals = np.full((new_cap, len(self.columns)), np.nan, dtype=float)
-            new_vals[: self.size] = self.values[: self.size]
-            self.values = new_vals
-            new_times = np.empty(new_cap, dtype="datetime64[ns]")
-            new_times[: self.size] = self.times[: self.size]
-            self.times = new_times
+        if segment_id is not None and self.segment_ids is None:
+            self.segment_ids = np.full(self.values.shape[0], -1, dtype=np.int64)
+        self._ensure_capacity(self.size + 1)
         self.values[self.size] = row
         self.times[self.size] = _to_ns(when)
+        if self.segment_ids is not None:
+            self.segment_ids[self.size] = _coerce_seg_id(segment_id)
         self.size += 1
         self.last_time = when
         self.last_values = row
 
-    def append_many(self, times_list, rows_list):
+    def append_many(self, times_list, rows_list, segment_ids=None):
         if not times_list:
             return
         k = len(times_list)
         end = self.size + k
-        if end > self.values.shape[0]:
-            new_cap = max(end, self.values.shape[0] * 2)
-            new_vals = np.full((new_cap, len(self.columns)), np.nan, dtype=float)
-            new_vals[: self.size] = self.values[: self.size]
-            self.values = new_vals
-            new_times = np.empty(new_cap, dtype="datetime64[ns]")
-            new_times[: self.size] = self.times[: self.size]
-            self.times = new_times
+        if segment_ids is not None and self.segment_ids is None:
+            self.segment_ids = np.full(self.values.shape[0], -1, dtype=np.int64)
+        self._ensure_capacity(end)
         block = np.array(
             [[np.nan if item is None else float(item) for item in row] for row in rows_list],
             dtype=float,
         )
         self.values[self.size : end] = block
         self.times[self.size : end] = [_to_ns(w) for w in times_list]
+        if self.segment_ids is not None:
+            if segment_ids is not None:
+                n_seg = min(k, len(segment_ids))
+                if n_seg > 0:
+                    self.segment_ids[self.size : self.size + n_seg] = [
+                        _coerce_seg_id(item) for item in segment_ids[:n_seg]
+                    ]
+                if n_seg < k:
+                    self.segment_ids[self.size + n_seg : end] = -1
+            else:
+                self.segment_ids[self.size : end] = -1
         self.size = end
         self.last_time = times_list[-1]
         self.last_values = block[-1].tolist()
@@ -192,13 +236,18 @@ class History:
         self.size = self._fit_size
         self.last_time = self._fit_last_time
         self.last_values = None
+        if not self._fit_has_segment_ids:
+            self.segment_ids = None
 
     def frame(self):
         # Contiguous datetime64[ns] avoids O(N) Python Timestamp conversion on every streaming step.
         index = pd.DatetimeIndex(self.times[: self.size], name="time")
         if self.tz is not None:
             index = index.tz_localize("UTC").tz_convert(self.tz)
-        return pd.DataFrame(self.values[: self.size].copy(), index=index, columns=self.columns)
+        df = pd.DataFrame(self.values[: self.size].copy(), index=index, columns=self.columns)
+        if self.segment_ids is not None:
+            df.attrs["segment_id"] = self.segment_ids[: self.size].copy()
+        return df
 
 
 def _future_dispatch_mode(fn, base_positional):
@@ -378,13 +427,18 @@ def main():
         message = json.loads(line)
         op = message.get("op")
         if op == "start":
-            started = time.monotonic()
             try:
                 spec = message["spec"]
                 loaded = importlib.util.spec_from_file_location("predictor", os.path.join(os.getcwd(), "predictor.py"))
                 module = importlib.util.module_from_spec(loaded)
                 loaded.loader.exec_module(module)
-                history = History(message["columns"], message["time"], message["rows"], int(message["stream"]))
+                history = History(
+                    message["columns"],
+                    message["time"],
+                    message["rows"],
+                    int(message["stream"]),
+                    segment_ids=message.get("segment_id"),
+                )
                 future_columns = list(message.get("future_columns") or spec.get("known_future_columns") or [])
                 step_delta = _step_delta(spec, history)
                 fit_future = _load_fit_future(message, future_columns)
@@ -396,17 +450,23 @@ def main():
                     if has_step
                     else _future_dispatch_mode(predictor.forecast, 1)
                 )
+                fit_started = time.monotonic()
                 _invoke_with_future(predictor.fit, fit_mode, (history.frame(),), fit_future)
+                fit_seconds = round(time.monotonic() - fit_started, 3)
+                snapshot_seconds = 0.0
                 if message.get("keep_fit_snapshot"):
+                    snap_started = time.monotonic()
                     try:
                         fitted_snapshot = copy.deepcopy(predictor)
                         fit_future_cache = None
                     except Exception:
                         fitted_snapshot = None
                         fit_future_cache = fit_future
+                    snapshot_seconds = max(0.0, time.monotonic() - snap_started)
                 send({
                     "op": "ready",
-                    "seconds": round(time.monotonic() - started, 3),
+                    "seconds": fit_seconds,
+                    "snapshot_seconds": round(snapshot_seconds, 4),
                     "has_step": bool(has_step),
                     "has_fit_snapshot": fitted_snapshot is not None,
                 })
@@ -414,7 +474,7 @@ def main():
                 send(failure(error))
                 return
         elif op == "step":
-            history.append(message["time"], message["values"])
+            history.append(message["time"], message["values"], segment_id=message.get("segment_id"))
             fut_frame = _build_future_frame(
                 message["time"], message.get("future"), future_columns, step_delta, tz=history.tz
             )
@@ -423,12 +483,13 @@ def main():
                 predictor, history, spec, use_step=has_step, forecast_mode=forecast_mode, future_frame=fut_frame
             )
         elif op == "row":
-            history.append(message["time"], message["values"])
+            history.append(message["time"], message["values"], segment_id=message.get("segment_id"))
             last_future = _build_future_frame(
                 message["time"], message.get("future"), future_columns, step_delta, tz=history.tz
             )
         elif op == "rows":
-            history.append_many(message.get("times") or [], message.get("rows") or [])
+            row_segs = message.get("segment_ids") if "segment_ids" in message else message.get("segment_id")
+            history.append_many(message.get("times") or [], message.get("rows") or [], segment_ids=row_segs)
             last_future = None
         elif op == "reset":
             started = time.monotonic()
@@ -478,7 +539,8 @@ def main():
                 saved_size = history.size
                 saved_time = history.last_time
                 saved_vals = history.last_values
-                history.append(message["time"], message["values"])
+                saved_had_seg = history.segment_ids is not None
+                history.append(message["time"], message["values"], segment_id=message.get("segment_id"))
                 try:
                     _run_forecast(
                         tmp_pred,
@@ -493,6 +555,8 @@ def main():
                     history.size = saved_size
                     history.last_time = saved_time
                     history.last_values = saved_vals
+                    if not saved_had_seg:
+                        history.segment_ids = None
         elif op == "forecast":
             _run_forecast(
                 predictor, history, spec, use_step=has_step, forecast_mode=forecast_mode, future_frame=last_future

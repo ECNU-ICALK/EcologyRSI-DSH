@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -63,9 +64,12 @@ JUDGE_PROTOCOL = "causal_stream/2"
 JUDGE_PROTOCOL_MODELS = "causal_stream/3"
 DEFAULT_TOOL_CALL_SECONDS = 300.0
 DEFAULT_TSFM_WARMUP_SECONDS = 600.0
+SCORED_STAGE = "model_selection"
 PRE_LOCAL_STAGE = "calibration_pre"
 PRE_FIT_SHARE = 0.55
 PRE_MIN_BLOCKS = 4
+INLINE_PROBE_HEADROOM_SECONDS = 60.0
+ADVISORY_PROBE_HEADROOM_SECONDS = 20.0
 RUNNER = "_ecogym_runner.py"
 WRITE_GRACE = 5.0  # seconds past the total deadline before the watchdog kills a program the host cannot reach
 CLOSE_SECONDS = 10.0  # a finished run's program gets this long to exit after "end"
@@ -128,6 +132,8 @@ class Stream:
     future_columns: tuple[str, ...] = ()
     fit_future: np.ndarray | None = None  # (T_fit, max_h, C_fut), NaN when t + h >= fit_end
     stage_future: np.ndarray | None = None  # (T_stage, max_h, C_fut), NaN when t + h >= stage_end
+    fit_segment_id: np.ndarray | None = None  # (T_fit,) int64 aligned to fit_time
+    stage_segment_id: np.ndarray | None = None  # (T_stage,) int64 aligned to time
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -484,6 +490,36 @@ def calibration_fit_prefix_data(bench: Bench) -> dict[str, Any]:
     return result
 
 
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+
+
+def _coerce_segment_id(raw: Any) -> np.ndarray:
+    arr = np.asarray(raw)
+    if arr.dtype == np.int64:
+        return arr.reshape(-1)
+    if np.issubdtype(arr.dtype, np.integer):
+        return np.asarray(arr, dtype=np.int64).reshape(-1)
+    if np.issubdtype(arr.dtype, np.floating):
+        valid = np.isfinite(arr) & (arr >= float(_INT64_MIN)) & (arr < float(1 << 63))
+        return np.where(valid, arr, -1.0).astype(np.int64).reshape(-1)
+    out = np.full(arr.size, -1, dtype=np.int64)
+    for idx, item in enumerate(arr.reshape(-1).tolist()):
+        if isinstance(item, bool) or item is None:
+            continue
+        if isinstance(item, int):
+            if _INT64_MIN <= item <= _INT64_MAX:
+                out[idx] = item
+        else:
+            try:
+                fval = float(item)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fval) and float(_INT64_MIN) <= fval < float(1 << 63):
+                out[idx] = int(fval)
+    return out
+
+
 def stage_stream(bench: Bench, stage: str, *, sealed: SealedAccess | None = None) -> tuple[Stream, StageData]:
     episode = episode_of(bench)
     if stage == PRE_LOCAL_STAGE:
@@ -510,6 +546,13 @@ def stage_stream(bench: Bench, stage: str, *, sealed: SealedAccess | None = None
     if fcols:
         fit_future = extract_future_tensor(bench, episode, before, start, fcols)
         stage_future = extract_future_tensor(bench, episode, inside, end, fcols)
+    raw_seg = getattr(bench.frame, "segment_id", None)
+    fit_segment_id: np.ndarray | None = None
+    stage_segment_id: np.ndarray | None = None
+    if raw_seg is not None:
+        ep_seg = _coerce_segment_id(raw_seg[rows])
+        fit_segment_id = ep_seg[before].copy()
+        stage_segment_id = ep_seg[inside].copy()
     return Stream(
         stage,
         columns,
@@ -521,6 +564,8 @@ def stage_stream(bench: Bench, stage: str, *, sealed: SealedAccess | None = None
         future_columns=fcols,
         fit_future=fit_future,
         stage_future=stage_future,
+        fit_segment_id=fit_segment_id,
+        stage_segment_id=stage_segment_id,
     ), data
 
 
@@ -913,6 +958,10 @@ class _JudgeSession:
                 msg["fit_future_file"] = self.fit_future_file
             elif self.stream.fit_future is not None:
                 msg["fit_future"] = [_rows(slice_2d) for slice_2d in self.stream.fit_future]
+        if self.stream.fit_segment_id is not None:
+            msg["segment_id"] = [int(v) for v in _coerce_segment_id(self.stream.fit_segment_id).tolist()]
+        elif self.stream.stage_segment_id is not None:
+            msg["segment_id"] = [-1] * int(self.stream.fit_time.size)
         return msg
 
     def await_reply(
@@ -1154,6 +1203,32 @@ def _synthetic_scaled_stream(stream: Stream, fit_rows: int, stage_rows: int) -> 
             fit_fut = f_all[:fit_rows]
             stg_fut = f_all[fit_rows:]
 
+    fit_seg: np.ndarray | None = None
+    stg_seg: np.ndarray | None = None
+    if stream.fit_segment_id is not None or stream.stage_segment_id is not None:
+        src_seg = (
+            stream.fit_segment_id
+            if (stream.fit_segment_id is not None and stream.fit_segment_id.size > 0)
+            else stream.stage_segment_id
+        )
+        if src_seg is None or src_seg.size == 0:
+            seg_all = np.full(total, -1, dtype=np.int64)
+        else:
+            src_arr = _coerce_segment_id(src_seg)
+            if src_arr.size >= total:
+                seg_all = src_arr[-total:].copy()
+            else:
+                reps = (total + src_arr.size - 1) // src_arr.size
+                max_id = int(np.max(src_arr)) if src_arr.size > 0 else 0
+                stride = max(1, max_id + 1)
+                parts = [
+                    np.where(src_arr >= 0, src_arr + rep * stride, -1)
+                    for rep in range(reps)
+                ]
+                seg_all = np.concatenate(parts)[:total].astype(np.int64, copy=False)
+        fit_seg = seg_all[:fit_rows]
+        stg_seg = seg_all[fit_rows:]
+
     times = np.arange(total, dtype=np.int64)
     return Stream(
         stage="synthetic_scaling_probe",
@@ -1166,6 +1241,8 @@ def _synthetic_scaled_stream(stream: Stream, fit_rows: int, stage_rows: int) -> 
         future_columns=stream.future_columns,
         fit_future=fit_fut,
         stage_future=stg_fut,
+        fit_segment_id=fit_seg,
+        stage_segment_id=stg_seg,
     )
 
 
@@ -1304,6 +1381,11 @@ def _execute_scenarios_on_session(
     scen_errors: list[str] = []
     stamps = iso(base_stream.time, step)
     base_rows = _rows(base_stream.values)
+    base_seg_list: list[int] | None = (
+        [int(v) for v in _coerce_segment_id(base_stream.stage_segment_id).tolist()]
+        if base_stream.stage_segment_id is not None
+        else None
+    )
     has_base_fut = bool(base_stream.future_columns and base_stream.stage_future is not None)
     max_err = max(1, int(limits.max_error_share * max(1, int(union_ask.size) * max(1, len(scenarios)))))
 
@@ -1353,6 +1435,8 @@ def _execute_scenarios_on_session(
             )
             session.active_probe_positions = scen.ask if pos in ask_map else None
             s_msg: dict[str, Any] = {"op": "step", "time": stamps[pos], "values": scen_rows[pos]}
+            if base_seg_list is not None:
+                s_msg["segment_id"] = base_seg_list[pos]
             if has_sf:
                 assert session.active_stage_future is not None
                 s_msg["future"] = _rows(session.active_stage_future[pos])
@@ -1385,7 +1469,9 @@ def _execute_scenarios_on_session(
                     if not _reset_runner(final_scenario=False):
                         return predicted_list, scen_status, scen_errors
                     did_dirty = False
-                rows_msg = {"op": "rows", "times": stamps[:check_pos], "rows": base_rows[:check_pos]}
+                rows_msg: dict[str, Any] = {"op": "rows", "times": stamps[:check_pos], "rows": base_rows[:check_pos]}
+                if base_seg_list is not None:
+                    rows_msg["segment_ids"] = base_seg_list[:check_pos]
                 if not session.program.send(rows_msg):
                     scen_status = "crashed"
                 if scen_status == "ok":
@@ -1397,6 +1483,8 @@ def _execute_scenarios_on_session(
                         "time": stamps[check_pos],
                         "values": base_rows[check_pos],
                     }
+                    if base_seg_list is not None:
+                        check_msg["segment_id"] = base_seg_list[check_pos]
                     if has_base_fut:
                         assert base_stream.stage_future is not None
                         check_msg["future"] = _rows(base_stream.stage_future[check_pos])
@@ -1442,14 +1530,20 @@ def _execute_scenarios_on_session(
                 for ask_idx, raw_pos in enumerate(scen.ask):
                     pos = int(raw_pos)
                     session.stop_if_cancelled()
-                    if pos > prev_pos + 1 and not session.program.send({
-                        "op": "rows",
-                        "times": stamps[prev_pos + 1 : pos],
-                        "rows": scen_rows[prev_pos + 1 : pos],
-                    }):
-                        scen_status = "crashed"
-                        break
+                    if pos > prev_pos + 1:
+                        rows_chunk: dict[str, Any] = {
+                            "op": "rows",
+                            "times": stamps[prev_pos + 1 : pos],
+                            "rows": scen_rows[prev_pos + 1 : pos],
+                        }
+                        if base_seg_list is not None:
+                            rows_chunk["segment_ids"] = base_seg_list[prev_pos + 1 : pos]
+                        if not session.program.send(rows_chunk):
+                            scen_status = "crashed"
+                            break
                     step_msg: dict[str, Any] = {"op": "step", "time": stamps[pos], "values": scen_rows[pos]}
+                    if base_seg_list is not None:
+                        step_msg["segment_id"] = base_seg_list[pos]
                     if has_scen_fut:
                         assert session.active_stage_future is not None
                         step_msg["future"] = _rows(session.active_stage_future[pos])
@@ -1501,6 +1595,8 @@ def _execute_scenarios_on_session(
                         )
                         session.active_probe_positions = scen.ask
                         p_msg: dict[str, Any] = {"op": "probe_at", "time": stamps[pos], "values": base_rows[pos]}
+                        if base_seg_list is not None:
+                            p_msg["segment_id"] = base_seg_list[pos]
                         if base_stream.future_columns and session.active_stage_future is not None:
                             p_msg["future"] = _rows(session.active_stage_future[pos])
                         if not session.program.send(p_msg):
@@ -1532,6 +1628,8 @@ def _execute_scenarios_on_session(
                         session.active_stage_future = base_stream.stage_future
                         session.active_probe_positions = None
                         adv_msg: dict[str, Any] = {"op": "step", "time": stamps[pos], "values": base_rows[pos]}
+                        if base_seg_list is not None:
+                            adv_msg["segment_id"] = base_seg_list[pos]
                         if has_base_fut:
                             assert base_stream.stage_future is not None
                             adv_msg["future"] = _rows(base_stream.stage_future[pos])
@@ -1597,7 +1695,11 @@ def run_predictor(
     if probe_scenarios is not None and stream.stage in SEALED_STAGES:
         raise PermissionError(f"run_predictor probe_scenarios cannot access sealed stage {stream.stage}")
     limits = limits or Limits()
-    run_diags = bool(check_runtime_diagnostics and stream.stage not in SEALED_STAGES)
+    run_diags = bool(
+        check_runtime_diagnostics
+        and stream.stage not in SEALED_STAGES
+        and stream.stage != SCORED_STAGE
+    )
     try:
         with judge_governor().slot(cancel=cancel):
             work = Path(tempfile.mkdtemp(prefix="judge-", dir=scratch_root()))
@@ -1677,15 +1779,30 @@ def _run_in(
     user_scenarios = list(probe_scenarios) if probe_scenarios is not None else []
     joint_future_scen = (
         build_joint_future_probe_scenario(stream)
-        if (check_runtime_diagnostics and stream.stage not in SEALED_STAGES and stream.future_columns)
+        if (
+            check_runtime_diagnostics
+            and stream.stage not in SEALED_STAGES
+            and stream.stage != SCORED_STAGE
+            and stream.future_columns
+        )
         else None
     )
     need_snapshot = bool(user_scenarios or joint_future_scen is not None)
     main_status = "ok"
     main_stopped: list[str] = []
+    main_total_seconds: float | None = None
+    main_python_seconds: float | None = None
+    main_model_tool_seconds: float | None = None
+    main_model_cache_hits: int | None = None
+    main_model_cache_misses: int | None = None
     inline_probe_preds: list[np.ndarray] | None = None
     inline_probe_status = "ok"
     inline_probe_errors: list[str] = []
+    probe_total_seconds: float | None = None
+    probe_python_seconds: float | None = None
+    probe_model_tool_seconds: float | None = None
+    probe_model_cache_hits: int | None = None
+    probe_model_cache_misses: int | None = None
     user_probes_completed_cleanly = False
     future_sensitivity: dict[str, Any] | None = None
 
@@ -1702,15 +1819,23 @@ def _run_in(
             main_status = session.status
         else:
             fit_seconds = float(reply.get("seconds", 0.0))
+            snapshot_seconds = max(0.0, float(reply.get("snapshot_seconds") or 0.0))
             has_step = bool(reply.get("has_step"))
             has_fit_snapshot = bool(reply.get("has_fit_snapshot"))
             asked = {int(position): index for index, position in enumerate(stream.ask)}
             stamps = iso(stream.time, step)
             rows = _rows(stream.values)
+            stage_seg_list: list[int] | None = (
+                [int(v) for v in _coerce_segment_id(stream.stage_segment_id).tolist()]
+                if stream.stage_segment_id is not None
+                else None
+            )
             has_stage_future = bool(stream.future_columns and stream.stage_future is not None)
             for position, row in enumerate(rows):
                 session.stop_if_cancelled()
                 step_msg: dict[str, Any] = {"op": "step", "time": stamps[position], "values": row}
+                if stage_seg_list is not None:
+                    step_msg["segment_id"] = stage_seg_list[position]
                 if has_stage_future:
                     assert stream.stage_future is not None
                     step_msg["future"] = _rows(stream.stage_future[position])
@@ -1744,9 +1869,17 @@ def _run_in(
             session.stop_if_cancelled()  # a cancel during the last forecast leaves it missing: not a result either
             main_status = session.status
             main_stopped = list(session.stopped)
+            # Capture main-stage timing and cache telemetry strictly BEFORE inline probes or advisory diagnostics.
+            main_total_seconds = max(0.0, (time.monotonic() - session.started) - snapshot_seconds)
+            main_model_tool_seconds = session.model_tool_seconds
+            main_python_seconds = max(0.0, main_total_seconds - main_model_tool_seconds)
+            main_model_cache_hits = session.model_cache_hits
+            main_model_cache_misses = session.model_cache_misses
 
             # Inline single-fit counterfactual probes + isolated advisory joint all-future sensitivity check
-            if main_status == "ok":
+            if main_status == "ok" and main_stopped and user_scenarios:
+                inline_probe_status = "timeout"
+            if main_status == "ok" and not main_stopped:
                 run_joint_future = joint_future_scen is not None and (
                     has_fit_snapshot or (fit_seconds is not None and fit_seconds <= 5.0)
                 )
@@ -1756,6 +1889,15 @@ def _run_in(
                     else None
                 )
                 if user_scenarios:
+                    # Grant dedicated bounded probe headroom so inline probes are not starved when the main
+                    # stage completes close to limits.total_seconds.
+                    probe_headroom = min(INLINE_PROBE_HEADROOM_SECONDS, float(limits.total_seconds))
+                    session.deadline = max(session.deadline, time.monotonic() + probe_headroom)
+                    session.limit[0] = max(session.limit[0], session.deadline + WRITE_GRACE)
+                    probe_t0 = time.monotonic()
+                    probe_tool_before = session.model_tool_seconds
+                    probe_hits_before = session.model_cache_hits
+                    probe_misses_before = session.model_cache_misses
                     inline_probe_preds, inline_probe_status, inline_probe_errors = _execute_scenarios_on_session(
                         session,
                         stream,
@@ -1769,12 +1911,20 @@ def _run_in(
                         need_initial_reset=True,
                         release_snapshot_on_last=not run_joint_future,
                     )
+                    probe_total_seconds = max(0.0, time.monotonic() - probe_t0)
+                    probe_model_tool_seconds = max(0.0, session.model_tool_seconds - probe_tool_before)
+                    probe_python_seconds = max(0.0, probe_total_seconds - probe_model_tool_seconds)
+                    probe_model_cache_hits = max(0, session.model_cache_hits - probe_hits_before)
+                    probe_model_cache_misses = max(0, session.model_cache_misses - probe_misses_before)
                     user_probes_completed_cleanly = bool(inline_probe_status == "ok" and not session.stopped)
                 if (
                     run_joint_future
                     and joint_future_scen is not None
                     and (not user_scenarios or inline_probe_status == "ok")
                 ):
+                    advisory_headroom = min(ADVISORY_PROBE_HEADROOM_SECONDS, float(limits.total_seconds))
+                    session.deadline = max(session.deadline, time.monotonic() + advisory_headroom)
+                    session.limit[0] = max(session.limit[0], session.deadline + WRITE_GRACE)
                     jf_preds, jf_status, _jf_errors = _execute_scenarios_on_session(
                         session,
                         stream,
@@ -1811,7 +1961,18 @@ def _run_in(
             inline_probe_status = "timeout"
         session.stopped.clear()
         session.status = "ok"
-    total_seconds, python_seconds, stderr_tail = session.finalize_status(fit_seconds)
+    session_total_seconds, session_python_seconds, stderr_tail = session.finalize_status(fit_seconds)
+    total_seconds = main_total_seconds if main_total_seconds is not None else session_total_seconds
+    model_tool_seconds = (
+        main_model_tool_seconds if main_model_tool_seconds is not None else session.model_tool_seconds
+    )
+    python_seconds = main_python_seconds if main_python_seconds is not None else session_python_seconds
+    model_cache_hits = (
+        main_model_cache_hits if main_model_cache_hits is not None else session.model_cache_hits
+    )
+    model_cache_misses = (
+        main_model_cache_misses if main_model_cache_misses is not None else session.model_cache_misses
+    )
 
     built_probe_runs: list[Run] | None = None
     if probe_scenarios is not None:
@@ -1825,27 +1986,32 @@ def _run_in(
                     total_seconds,
                     stderr_tail,
                     protocol=session.protocol,
-                    model_tool_seconds=session.model_tool_seconds,
+                    model_tool_seconds=model_tool_seconds,
                     python_seconds=python_seconds,
-                    model_cache_hits=session.model_cache_hits,
-                    model_cache_misses=session.model_cache_misses,
+                    model_cache_hits=model_cache_hits,
+                    model_cache_misses=model_cache_misses,
                 )
                 for scen in user_scenarios
             ]
         else:
+            p_total = probe_total_seconds if probe_total_seconds is not None else total_seconds
+            p_tool = probe_model_tool_seconds if probe_model_tool_seconds is not None else model_tool_seconds
+            p_py = probe_python_seconds if probe_python_seconds is not None else python_seconds
+            p_hits = probe_model_cache_hits if probe_model_cache_hits is not None else model_cache_hits
+            p_misses = probe_model_cache_misses if probe_model_cache_misses is not None else model_cache_misses
             built_probe_runs = [
                 Run(
                     pred_arr,
                     inline_probe_status,
                     inline_probe_errors[:20],
                     fit_seconds,
-                    total_seconds,
+                    p_total,
                     stderr_tail,
                     protocol=session.protocol,
-                    model_tool_seconds=session.model_tool_seconds,
-                    python_seconds=python_seconds,
-                    model_cache_hits=session.model_cache_hits,
-                    model_cache_misses=session.model_cache_misses,
+                    model_tool_seconds=p_tool,
+                    python_seconds=p_py,
+                    model_cache_hits=p_hits,
+                    model_cache_misses=p_misses,
                 )
                 for pred_arr in inline_probe_preds
             ]
@@ -1859,10 +2025,10 @@ def _run_in(
         total_seconds,
         stderr_tail,
         protocol=session.protocol,
-        model_tool_seconds=session.model_tool_seconds,
+        model_tool_seconds=model_tool_seconds,
         python_seconds=python_seconds,
-        model_cache_hits=session.model_cache_hits,
-        model_cache_misses=session.model_cache_misses,
+        model_cache_hits=model_cache_hits,
+        model_cache_misses=model_cache_misses,
         median_ms_per_origin=median_ms,
         stage_steps=stage_steps,
         tabular_calls=session.tabular_calls,
@@ -2143,6 +2309,14 @@ def report_of(bench: Bench, evaluation: Evaluation, run: Run | None, *,
     return out
 
 
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def judge_program(
     bench: Bench,
     program_dir: Path,
@@ -2162,6 +2336,11 @@ def judge_program(
     if probe_scenarios is not None and stage in SEALED_STAGES:
         raise PermissionError(f"judge_program probe_scenarios cannot access sealed stage {stage}")
     limits = limits or Limits()
+    run_diags = bool(
+        check_runtime_diagnostics
+        and stage not in SEALED_STAGES
+        and stage != SCORED_STAGE
+    )
     stream, data = stage_stream(bench, stage, sealed=sealed)
     run = run_predictor(
         program_dir,
@@ -2173,7 +2352,7 @@ def judge_program(
         cancel=cancel,
         model_context=model_context,
         probe_scenarios=probe_scenarios,
-        check_runtime_diagnostics=check_runtime_diagnostics,
+        check_runtime_diagnostics=run_diags,
     )
     evaluation = score(bench, data, run, str(program_dir))
     report = report_of(bench, evaluation, run)
@@ -2200,7 +2379,8 @@ def judge_steady(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, 
                  sealed: SealedAccess | None = None,
                  cancel: threading.Event | None = None,
                  judge: Any = None,
-                 model_context: Any | None = None) -> tuple[dict[str, Any], Evaluation]:
+                 model_context: Any | None = None,
+                 check_runtime_diagnostics: bool | None = None) -> tuple[dict[str, Any], Evaluation]:
     """``judge_program``, run once more when its result is one the machine's load can cause (``HOST_SENSITIVE``).
 
     The second result stands, the first kept under ``rejudged``; still not ``ok``, the program is too slow or breaks
@@ -2209,7 +2389,11 @@ def judge_steady(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, 
     CPUs, scoring down to -0.74 where the same program on the same task scored +0.17 to +0.27 when judged later."""
 
     fn = judge_program if judge is None else judge
-    extra = {"model_context": model_context} if model_context is not None else {}
+    extra: dict[str, Any] = {"model_context": model_context} if model_context is not None else {}
+    if check_runtime_diagnostics is not None and (
+        fn is judge_program or _accepts_kwarg(fn, "check_runtime_diagnostics")
+    ):
+        extra["check_runtime_diagnostics"] = check_runtime_diagnostics
     report, evaluation = fn(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel, **extra)
     if report["status"] not in HOST_SENSITIVE:
         return report, evaluation
@@ -2222,8 +2406,11 @@ def judge_steady(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, 
 def judge(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, *, limits: Limits | None = None,
           sealed: SealedAccess | None = None, references: bool = True,
           cancel: threading.Event | None = None,
-          model_context: Any | None = None) -> dict[str, Any]:
-    extra = {"model_context": model_context} if model_context is not None else {}
+          model_context: Any | None = None,
+          check_runtime_diagnostics: bool | None = None) -> dict[str, Any]:
+    extra: dict[str, Any] = {"model_context": model_context} if model_context is not None else {}
+    if check_runtime_diagnostics is not None:
+        extra["check_runtime_diagnostics"] = check_runtime_diagnostics
     report, _ = judge_program(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel, **extra)
     if references and sealed is None:
         report["references"] = reference_scores(bench, stage)

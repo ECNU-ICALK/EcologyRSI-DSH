@@ -27,6 +27,48 @@ import pandas as pd
 
 _FIT_END_RE = re.compile(r"拟合用\s+([0-9T:-]+)\s+之前的行")
 _SKILL_EPSILON = 1e-12
+_STEP_RE = re.compile(r"^\s*([+-]?\d*)\s*([a-zA-Z]+)\s*$")
+_STEP_UNIT_MAP = {
+    "ns": "ns", "nsec": "ns", "nsecs": "ns", "nanosecond": "ns", "nanoseconds": "ns",
+    "us": "us", "usec": "us", "usecs": "us", "microsecond": "us", "microseconds": "us",
+    "ms": "ms", "msec": "ms", "msecs": "ms", "millisecond": "ms", "milliseconds": "ms",
+    "s": "s", "sec": "s", "secs": "s", "second": "s", "seconds": "s",
+    "m": "min", "t": "min", "min": "min", "mins": "min", "minute": "min", "minutes": "min",
+    "h": "h", "hr": "h", "hrs": "h", "hour": "h", "hours": "h",
+    "d": "D", "day": "D", "days": "D",
+    "w": "W", "wk": "W", "wks": "W", "week": "W", "weeks": "W",
+}
+
+
+def _normalize_step(step: str) -> str:
+    """Normalize step strings to pandas-3.x-safe timedelta literals without warnings."""
+
+    raw = str(step).strip()
+    match = _STEP_RE.match(raw)
+    if match is not None:
+        count_str, unit_raw = match.group(1), match.group(2)
+        canon = _STEP_UNIT_MAP.get(unit_raw.lower())
+        if canon is not None:
+            if count_str in ("", "+"):
+                count = 1
+            elif count_str == "-":
+                count = -1
+            else:
+                count = int(count_str)
+            return f"{count}{canon}"
+    return raw
+
+
+def _parse_step(step, index: pd.Index | None = None) -> pd.Timedelta:
+    if step is None or (isinstance(step, str) and not step.strip()):
+        if index is None or len(index) < 2:
+            return pd.NaT
+        diffs = pd.Series(index).diff()
+        pos = diffs[diffs > pd.Timedelta(0)]
+        return pos.median() if len(pos) > 0 else pd.NaT
+    if isinstance(step, str):
+        return pd.Timedelta(_normalize_step(step))
+    return pd.Timedelta(step)
 
 
 def _finite_number(value) -> float | None:
@@ -103,23 +145,51 @@ def _align_timestamp(value, index: pd.Index) -> pd.Timestamp:
     return ts
 
 
-def _default_window_days(one: pd.Timedelta, *, span: pd.Timedelta | None = None, count: int = 3, spec=None) -> float:
-    if pd.isna(one) or one <= pd.Timedelta(0):
-        return 5.0
-    if one <= pd.Timedelta(hours=6):
-        return 5.0
+def _min_window_steps(spec=None) -> int:
     horizons = (spec or {}).get("horizons") or (1,)
     max_h = max((int(h) for h in horizons), default=1)
     hist_s = max(1, int((spec or {}).get("history_steps") or 1))
-    min_steps = max(12, max_h + hist_s + 4)
+    return max(12, max_h + hist_s + 4)
+
+
+def _default_window_days(one: pd.Timedelta, *, span: pd.Timedelta | None = None, count: int = 3, spec=None) -> float:
+    if pd.isna(one) or one <= pd.Timedelta(0):
+        return 5.0
+    min_steps = _min_window_steps(spec)
+    min_days = float((one * min_steps) / pd.Timedelta(days=1))
+    if one <= pd.Timedelta(hours=6):
+        if span is None or pd.isna(span) or span >= pd.Timedelta(days=10):
+            return 5.0
+        span_days = float(span / pd.Timedelta(days=1))
+        if span_days <= 0.0:
+            return 5.0
+        denom = max(2, count + max(2, math.ceil(count * 0.35)))
+        scaled = span_days / denom
+        if scaled >= min_days:
+            return min(5.0, scaled)
+        alt = span_days / max(2, count + 1)
+        return min(5.0, max(min_days, alt))
+    horizons = (spec or {}).get("horizons") or (1,)
+    max_h = max((int(h) for h in horizons), default=1)
+    hist_s = max(1, int((spec or {}).get("history_steps") or 1))
     target_steps = max(30, 5 * (max_h + hist_s))
     target_days = float((one * target_steps) / pd.Timedelta(days=1))
-    if span is not None and span > pd.Timedelta(0):
+    if span is not None and pd.notna(span) and span > pd.Timedelta(0):
         max_fit_days = float((span / max(2, count + 1)) / pd.Timedelta(days=1))
-        min_days = float((one * min_steps) / pd.Timedelta(days=1))
         if max_fit_days < target_days:
             target_days = max(min_days, max_fit_days)
     return target_days
+
+
+def _min_train_delta(length: pd.Timedelta, span: pd.Timedelta, one: pd.Timedelta, spec=None) -> pd.Timedelta:
+    if pd.isna(span) or span >= pd.Timedelta(days=10):
+        return max(length, pd.Timedelta(days=5))
+    step_floor = (
+        one * _min_window_steps(spec)
+        if (pd.notna(one) and one > pd.Timedelta(0))
+        else pd.Timedelta(0)
+    )
+    return max(length, step_floor, span * 0.25)
 
 
 def _forecast_items(raw) -> list:
@@ -309,7 +379,7 @@ def run(
     if pd.isna(start) or pd.isna(end):
         raise ValueError("start and end must be valid non-null timestamps")
     embargo_steps = max(0, int(spec.get("embargo") or 0))
-    step = pd.Timedelta(spec["step"]) if spec.get("step") else pd.Series(history.index).diff().median()
+    step = _parse_step(spec.get("step"), history.index)
     use_ts_lookup = pd.notna(step) and step > pd.Timedelta(0)
     fit_cutoff = start - step * embargo_steps if embargo_steps and use_ts_lookup else start
     fit_mask = history.index < fit_cutoff
@@ -551,7 +621,8 @@ def windows(
     if days is not None and float(days) <= 0:
         return []
     history = _prepare_history(history)
-    one = pd.Timedelta(step) if step else pd.Series(history.index).diff().median()
+    step_val = step if step is not None else (spec.get("step") if isinstance(spec, dict) else None)
+    one = _parse_step(step_val, history.index)
     if pd.isna(one) or one <= pd.Timedelta(0):
         return []
     full_end = history.index[-1] + one
@@ -567,7 +638,7 @@ def windows(
             span = full_end - history.index[0]
             default_days = _default_window_days(one, span=span, count=count, spec=spec) if days is None else float(days)
             fallback_len = pd.Timedelta(days=default_days)
-            fallback_min = max(fallback_len, pd.Timedelta(days=5))
+            fallback_min = _min_train_delta(fallback_len, span, one, spec=spec)
             tail = max(fallback_len, span * 0.2)
             if full_end - tail > history.index[0] + fallback_min:
                 end = full_end - tail
@@ -576,7 +647,7 @@ def windows(
     if chosen_days <= 0:
         return []
     length = pd.Timedelta(days=chosen_days)
-    min_train = max(length, pd.Timedelta(days=5))
+    min_train = _min_train_delta(length, fit_span, one, spec=spec)
     available = end - (history.index[0] + min_train)
     if pd.isna(available) or available <= pd.Timedelta(0):
         return []

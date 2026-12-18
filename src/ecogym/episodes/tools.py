@@ -1287,28 +1287,49 @@ class StartCache:
                 lock = self._key_locks[key] = threading.Lock()
             return lock
 
+    @staticmethod
+    def _snapshot_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
+        snap: dict[str, Any] = {
+            "report": entry["report"],
+            "evaluation": entry["evaluation"],
+            "local": copy.deepcopy(entry["local"]),
+        }
+        if "pre_evaluation" in entry:
+            snap["pre_evaluation"] = entry["pre_evaluation"]
+        if "probes" in entry:
+            snap["probes"] = copy.deepcopy(entry["probes"])
+        return snap
+
     def get_or_judge(
         self,
         bench: Bench,
         program_digest: str,
         limits: Limits,
         compute: Callable[[], tuple[dict[str, Any], Evaluation]],
+        *,
+        probes_getter: Callable[[], Mapping[str, Any] | None] | None = None,
         **key_opts: Any,
     ) -> tuple[dict[str, Any], Evaluation, dict[str, Any]]:
         key = self._resolve_key(bench, program_digest, limits, **key_opts)
         with self._lock_for(key):
-            cached = self._entries.get(key)
-            if cached is not None:
-                with self._guard:
+            with self._guard:
+                cached = self._entries.get(key)
+                if cached is not None:
                     self.hits += 1
-                return cached["report"], cached["evaluation"], cached
+                    snap = self._snapshot_entry(cached)
+                    return snap["report"], snap["evaluation"], snap
             report, evaluation = compute()
             entry: dict[str, Any] = {"report": report, "evaluation": evaluation, "local": _summary(report)}
+            if probes_getter is not None:
+                probes = probes_getter()
+                if isinstance(probes, Mapping) and not _is_transient_local_probe(probes):
+                    entry["probes"] = copy.deepcopy(dict(probes))
             with self._guard:
                 self.misses += 1
                 if _healthy(report):
                     self._entries[key] = entry
-            return report, evaluation, entry
+                snap = self._snapshot_entry(entry)
+            return snap["report"], snap["evaluation"], snap
 
     def peek_local(
         self, bench: Bench, program_digest: str, limits: Limits, **key_opts: Any
@@ -1316,7 +1337,7 @@ class StartCache:
         key = self._resolve_key(bench, program_digest, limits, **key_opts)
         with self._guard:
             cached = self._entries.get(key)
-            return dict(cached) if cached is not None else None
+            return self._snapshot_entry(cached) if cached is not None else None
 
     def get_pre(
         self, bench: Bench, program_digest: str, limits: Limits, **key_opts: Any
@@ -1338,6 +1359,35 @@ class StartCache:
             cached = self._entries.get(key)
             if cached is not None and "pre_evaluation" not in cached:
                 cached["pre_evaluation"] = evaluation
+
+    def get_probes(
+        self, bench: Bench, program_digest: str, limits: Limits, **key_opts: Any
+    ) -> dict[str, Any] | None:
+        key = self._resolve_key(bench, program_digest, limits, **key_opts)
+        with self._guard:
+            cached = self._entries.get(key)
+            if cached is not None and "probes" in cached:
+                return copy.deepcopy(cached["probes"])
+        return None
+
+    def set_probes_if_absent(
+        self,
+        bench: Bench,
+        program_digest: str,
+        limits: Limits,
+        probes: Mapping[str, Any] | None,
+        **key_opts: Any,
+    ) -> dict[str, Any] | None:
+        if not isinstance(probes, Mapping) or _is_transient_local_probe(probes):
+            return None
+        key = self._resolve_key(bench, program_digest, limits, **key_opts)
+        with self._guard:
+            cached = self._entries.get(key)
+            if cached is not None:
+                if "probes" not in cached:
+                    cached["probes"] = copy.deepcopy(dict(probes))
+                return copy.deepcopy(cached["probes"])
+        return copy.deepcopy(dict(probes))
 
 
 def _accepts_kwarg(fn: Any, name: str) -> bool:
@@ -1399,19 +1449,24 @@ def starting_program(bench: Bench, root: Path, runtime: Runtime, limits: Limits,
 
     if cache is not None:
         cache_extra = {"model_context": active_ctx} if active_ctx is not None else {}
-        report, evaluation, entry = cache.get_or_judge(bench, digest, limits, _compute, **cache_extra)
-        if (
-            inline_probes_box[0] is not None
-            and not _is_transient_local_probe(inline_probes_box[0])
-            and "probes" not in entry
-        ):
-            entry["probes"] = copy.deepcopy(inline_probes_box[0])
-        local = copy.deepcopy(entry["local"])
+        report, evaluation, entry = cache.get_or_judge(
+            bench,
+            digest,
+            limits,
+            _compute,
+            probes_getter=lambda: inline_probes_box[0],
+            **cache_extra,
+        )
+        local = entry["local"]
         extra: dict[str, Any] = {}
         if "pre_evaluation" in entry:
             extra["pre_evaluation"] = entry["pre_evaluation"]
         if "probes" in entry:
-            extra["probes"] = copy.deepcopy(entry["probes"])
+            extra["probes"] = entry["probes"]
+        elif inline_probes_box[0] is not None and not _is_transient_local_probe(inline_probes_box[0]):
+            stored_probes = cache.set_probes_if_absent(bench, digest, limits, inline_probes_box[0], **cache_extra)
+            if stored_probes is not None:
+                extra["probes"] = stored_probes
     else:
         report, evaluation = _compute()
         local = _summary(report)
@@ -2175,11 +2230,10 @@ class EpisodeTools:
                         "sample_size": LOCAL_PROBE_SAMPLE_SIZE,
                         "failed_probes": [],
                     }
-                if probe_res is not None:
+                if probe_res is not None and not _is_transient_local_probe(probe_res):
                     with self._lock:
                         self._inline_probe_results[digest] = copy.deepcopy(probe_res)
-                        if not _is_transient_local_probe(probe_res):
-                            self._local_probe_cache[digest] = copy.deepcopy(probe_res)
+                        self._local_probe_cache[digest] = copy.deepcopy(probe_res)
         return report, evaluation, False
 
     def _start_pre_evaluation(self, *, cancel: threading.Event | None = None,
@@ -2311,7 +2365,8 @@ class EpisodeTools:
     ) -> dict[str, Any] | None:
         if not self.start or not self.start.get("healthy"):
             return None
-        existing_start = self.start.get("probes")
+        with self._lock:
+            existing_start = self.start.get("probes")
         if (
             isinstance(existing_start, Mapping)
             and not _is_transient_local_probe(existing_start)
@@ -2324,6 +2379,14 @@ class EpisodeTools:
             cached = self._local_probe_cache.get(start_dig)
         if cached is not None and not _is_transient_local_probe(cached):
             return copy.deepcopy(cached)
+        ctx_extra = {"model_context": self.model_context} if self.model_context is not None else {}
+        if self.start_cache is not None:
+            shared_probes = self.start_cache.get_probes(self.bench, start_dig, self.limits, **ctx_extra)
+            if shared_probes is not None and not _is_transient_local_probe(shared_probes):
+                with self._lock:
+                    self._local_probe_cache[start_dig] = copy.deepcopy(shared_probes)
+                    self.start["probes"] = copy.deepcopy(shared_probes)
+                return shared_probes
         start_prog = self.start.get("program")
         if not start_prog:
             return None
@@ -2354,6 +2417,8 @@ class EpisodeTools:
             with self._lock:
                 self._local_probe_cache[start_dig] = copy.deepcopy(res)
                 self.start["probes"] = copy.deepcopy(res)
+            if self.start_cache is not None:
+                self.start_cache.set_probes_if_absent(self.bench, start_dig, self.limits, res, **ctx_extra)
         return res
 
     def _apply_local_probe_guard(
@@ -2414,7 +2479,7 @@ class EpisodeTools:
         with self._lock:
             inline_hit = self._inline_probe_results.pop(digest, None)
             cached = self._local_probe_cache.get(digest)
-        if inline_hit is not None:
+        if inline_hit is not None and not _is_transient_local_probe(inline_hit):
             return copy.deepcopy(inline_hit)
         if cached is not None and not _is_transient_local_probe(cached):
             return copy.deepcopy(cached)
@@ -2903,7 +2968,7 @@ class EpisodeTools:
             inline_hit = self._inline_probe_results.pop(digest, None)
             cached_probes = (
                 copy.deepcopy(inline_hit)
-                if inline_hit is not None
+                if (inline_hit is not None and not _is_transient_local_probe(inline_hit))
                 else copy.deepcopy(self._local_probe_cache.get(digest))
             )
             cached_eval_entry = self._local_cache.get((digest, LOCAL_STAGE))
