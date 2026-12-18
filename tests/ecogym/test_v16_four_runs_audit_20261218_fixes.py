@@ -44,10 +44,13 @@ import numpy as np
 from ecogym.episodes.agent import Session
 from ecogym.episodes.judge import Evaluation, Limits, Run, calibration_pre_stage, report_of
 from ecogym.episodes.models import worker_main
-from ecogym.episodes.tools import LOCAL_STAGE, PRE_LOCAL_STAGE, WALK_FORWARD_SELECTION, EpisodeTools
+from ecogym.episodes.tools import LOCAL_STAGE, PRE_LOCAL_STAGE, WALK_FORWARD_SELECTION, EpisodeTools, StartCache
 from ecogym.evaluation.harness import Bench
-from ecogym.evaluation.suite import SuiteGates
-from ecogym.evolution.discovery import AUTONOMOUS_MODE_B_DISCOVERY_PROMPT
+from ecogym.evaluation.suite import SuiteGates, evaluate_probe_gate
+from ecogym.evolution.discovery import (
+    AUTONOMOUS_MODE_B_DISCOVERY_PROMPT,
+    AUTONOMOUS_MODE_B_NO_ACQUIRE_DISCOVERY_PROMPT,
+)
 from ecogym.evolution.evolver import (
     EvolverSettings,
     EvolverTools,
@@ -346,6 +349,94 @@ class TestCheckCandidateCoverageAndDiagnosticsGate(unittest.TestCase):
             self.assertIn("99.48%", v_item["diagnostic_warning"])
             self.assertIn("诊断违例预警", scr["note"])
 
+    def test_check_candidate_status_regression_simultaneous_timeout_nan_cov_and_none_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            inc = resolve("seed")
+            bench_a = synthetic_bench(task=synthetic_task(id="suite.smoke@1"), frame=synthetic_frame(days=90))
+            bench_b = synthetic_bench(task=synthetic_task(id="suite.timeout@1"), frame=synthetic_frame(days=90, seed=7))
+            bench_c = synthetic_bench(task=synthetic_task(id="suite.lowcov@1"), frame=synthetic_frame(days=90, seed=11))
+            tools = EvolverTools(
+                root=ws,
+                incumbent=inc,
+                names=("a",),
+                tag="edge1218",
+                smoke=bench_a,
+                others=[bench_b, bench_c],
+                runtime=SimpleNamespace(),
+                limits=Limits(),
+                forbidden=(),
+                deadline=clock.now() + 3600.0,
+                usage=dict,
+                event=lambda *_: None,
+                generation=1,
+                suite_gates=None,
+            )
+            _seed_candidate(tools, inc.root, "a", "edge coverage and status regression test")
+            tid_a, tid_b, tid_c = bench_a.task.id, bench_b.task.id, bench_c.task.id
+
+            def _rep(score: float, *, status: str = "ok", cov: float = 1.0, errors: list[str] | None = None) -> dict:
+                return {
+                    "status": status,
+                    "score": score,
+                    "coverage": cov,
+                    "fit_seconds": 0.1,
+                    "seconds": 0.5,
+                    "errors": list(errors or []),
+                    "stderr": "",
+                    "cells": [],
+                }
+
+            # 1) Status regression: incumbent had status="ok", cov=0.85; candidate crashes at same cov -> BLOCKED!
+            inc_low_ok = {tid_a: _rep(0.10), tid_b: _rep(0.10), tid_c: _rep(0.05, status="ok", cov=0.85)}
+            cand_err_same_cov = {
+                tid_a: _rep(0.15),
+                tid_b: _rep(0.15),
+                tid_c: _rep(0.05, status="error", cov=0.85, errors=["RuntimeError"]),
+            }
+            with (
+                patch.object(tools, "incumbent_smoke", return_value=inc_low_ok),
+                patch.object(tools, "_judge_template", return_value=cand_err_same_cov),
+            ):
+                res_sreg = tools.check_candidate("a")
+            self.assertFalse(res_sreg["ok"])
+            self.assertTrue(
+                any("非 smoke 任务" in p and tid_c in p for p in res_sreg["problems"]),
+                res_sreg["problems"],
+            )
+
+            # 2) Simultaneous non-smoke timeout (tid_b) AND low coverage (tid_c) -> both reported, no dup tid_b
+            inc_ok = {tid_a: _rep(0.10), tid_b: _rep(0.10), tid_c: _rep(0.10)}
+            cand_both = {
+                tid_a: _rep(0.15),
+                tid_b: _rep(0.0, status="timeout", cov=0.0, errors=["timeout"]),
+                tid_c: _rep(0.12, status="ok", cov=0.80),
+            }
+            with (
+                patch.object(tools, "incumbent_smoke", return_value=inc_ok),
+                patch.object(tools, "_judge_template", return_value=cand_both),
+            ):
+                res_both = tools.check_candidate("a")
+            self.assertFalse(res_both["ok"])
+            timeout_msgs = [p for p in res_both["problems"] if "裁判超时" in p]
+            cov_msgs = [p for p in res_both["problems"] if "非 smoke 任务" in p]
+            self.assertEqual(len(timeout_msgs), 1)
+            self.assertIn(tid_b, timeout_msgs[0])
+            self.assertEqual(len(cov_msgs), 1)
+            self.assertIn(tid_c, cov_msgs[0])
+            self.assertNotIn(tid_b, cov_msgs[0])
+
+            # 3) NaN coverage on non-smoke task -> min_coverage is finite 0.0 and blocked (suite_gates=None safe)
+            cand_nan = {tid_a: _rep(0.15), tid_b: _rep(0.15), tid_c: _rep(0.10, status="ok", cov=float("nan"))}
+            with (
+                patch.object(tools, "incumbent_smoke", return_value=inc_ok),
+                patch.object(tools, "_judge_template", return_value=cand_nan),
+            ):
+                res_nan = tools.check_candidate("a")
+            self.assertFalse(res_nan["ok"])
+            self.assertEqual(res_nan["smoke"]["min_coverage"], 0.0)
+            self.assertTrue(any("非 smoke 任务" in p and tid_c in p for p in res_nan["problems"]))
+
 
 class TestNaiveIncumbentProbeFloorAlignment(unittest.TestCase):
     def test_naive_seed_incumbent_aligns_with_episode_probe_rate_while_preserving_strong_incumbent(self) -> None:
@@ -389,6 +480,43 @@ class TestNaiveIncumbentProbeFloorAlignment(unittest.TestCase):
         )
         self.assertIs(eff_p_s, ref_strong)
         self.assertIsNone(eff_r_s)
+
+        # 4b) Real cross_domain@1 suite min_probe_pass_rate=0.70:
+        #     Run 3 G0 (ep=0.7725) -> eff=0.70 -> required=70.0%; Run 4 G0 (ep=0.6672) -> eff=0.6672 -> required=64.72%
+        gates_70 = SuiteGates(
+            min_delta=0.005,
+            confidence=0.95,
+            require_probes=True,
+            min_probe_pass_rate=0.70,
+            probe_regression_tol=0.02,
+        )
+        eff_p70_r3, eff_r70_r3 = _resolve_probe_gate_incumbent(
+            ref_naive, gates_70, 0.7725, ref_reports=ref_reports_naive
+        )
+        self.assertIsNone(eff_p70_r3)
+        self.assertAlmostEqual(eff_r70_r3 or 0.0, 0.70, places=4)
+        v_r3 = evaluate_probe_gate(
+            {"t1": {"probe_status": "ok", "probe_pass_rate": 0.65, "probe_passed": False}},
+            gates_70,
+            incumbent_probes=eff_p70_r3,
+            incumbent_pass_rate=eff_r70_r3,
+        )
+        self.assertFalse(v_r3.passed)
+        self.assertAlmostEqual(v_r3.required_pass_rate or 0.0, 0.70, places=4)
+
+        eff_p70_r4, eff_r70_r4 = _resolve_probe_gate_incumbent(
+            ref_naive, gates_70, 0.6672, ref_reports=ref_reports_naive
+        )
+        self.assertIsNone(eff_p70_r4)
+        self.assertAlmostEqual(eff_r70_r4 or 0.0, 0.6672, places=4)
+        v_r4 = evaluate_probe_gate(
+            {"t1": {"probe_status": "ok", "probe_pass_rate": 0.60, "probe_passed": False}},
+            gates_70,
+            incumbent_probes=eff_p70_r4,
+            incumbent_pass_rate=eff_r70_r4,
+        )
+        self.assertFalse(v_r4.passed)
+        self.assertAlmostEqual(v_r4.required_pass_rate or 0.0, 0.6472, places=4)
 
         # 5) End-to-end check_candidate on Run 3 scenario: 60% candidate BLOCKED (floor 75.25%), 76% PASSES!
         with tempfile.TemporaryDirectory() as tmp:
@@ -636,6 +764,131 @@ class TestPreFoldUnavailableDeadlockBreaker(unittest.TestCase):
             self.assertFalse(getattr(tools, "_start_pre_unhealthy", False))
             self.assertFalse(bool(tools.start.get("pre_unhealthy")))
 
+    def test_start_pre_unhealthy_submit_verdict_start_cache_isolation_and_transient_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bench = synthetic_bench(frame=synthetic_frame(days=120))
+            shared_cache = StartCache()
+            cand_uq = _make_eval_for_scale(bench, LOCAL_STAGE, 0.55)
+            cand_uq_rep = _ok_report(bench, cand_uq)
+            start_ev = _make_eval_for_scale(bench, LOCAL_STAGE, 0.20)
+            start_rep = _ok_report(bench, start_ev)
+            cand_pre_good = _make_eval_for_scale(bench, PRE_LOCAL_STAGE, 0.45)
+            cand_pre_collapse = _make_eval_for_scale(bench, PRE_LOCAL_STAGE, -0.50)
+            ok_pre_rep = _ok_report(bench, cand_pre_good)
+            collapse_pre_rep = _ok_report(bench, cand_pre_collapse)
+            timeout_rep = {"status": "fit_timeout", "score": None, "coverage": 0.0, "errors": ["fit_timeout"]}
+
+            def _mk_ep(sub_name: str, start_digest: str) -> EpisodeTools:
+                ep_root = Path(tmp) / sub_name
+                (ep_root / "submission").mkdir(parents=True)
+                (ep_root / "work" / "submission").mkdir(parents=True)
+                start_dir = ep_root / "start"
+                start_dir.mkdir(parents=True)
+                for p in (
+                    ep_root / "submission" / "predictor.py",
+                    ep_root / "work" / "submission" / "predictor.py",
+                    start_dir / "predictor.py",
+                ):
+                    p.write_text("class Predictor:\n    pass\n", encoding="utf-8")
+                return EpisodeTools(
+                    root=ep_root,
+                    bench=bench,
+                    runtime=SimpleNamespace(),
+                    limits=Limits(),
+                    deadline=clock.now() + 3600.0,
+                    usage=dict,
+                    event=lambda *_: None,
+                    start={
+                        "status": "ok",
+                        "healthy": True,
+                        "local": start_rep,
+                        "program": start_dir,
+                        "evaluation": start_ev,
+                        "digest": start_digest,
+                    },
+                    start_cache=shared_cache,
+                    selection_policy=WALK_FORWARD_SELECTION,
+                )
+
+            # 1) Transient timeout then healthy start_pre resets _start_pre_failures to 0 & populates StartCache
+            ep_healthy = _mk_ep("ep_healthy", "healthy_start_dig")
+            shared_cache.get_or_judge(
+                bench, "healthy_start_dig", ep_healthy.limits, lambda: (start_rep, start_ev)
+            )
+            start_pre_ok = _make_eval_for_scale(bench, PRE_LOCAL_STAGE, 0.20)
+            start_pre_ok_rep = _ok_report(bench, start_pre_ok)
+            start_prog_h = Path(ep_healthy.start["program"])
+            start_calls_h = [0]
+
+            def _transient_then_ok(_bench, prog, _stage, *_a, **_kw):
+                if Path(prog) == start_prog_h:
+                    start_calls_h[0] += 1
+                    # judge_steady retries HOST_SENSITIVE once, so fail first 2 start_pre calls (1st _selection)
+                    if start_calls_h[0] <= 2:
+                        return timeout_rep, None
+                    return start_pre_ok_rep, start_pre_ok
+                return ok_pre_rep, cand_pre_good
+
+            with patch("ecogym.episodes.tools.judge_program", side_effect=_transient_then_ok):
+                _a1, s1 = ep_healthy._selection(
+                    cand_uq_rep, cand_uq, cand_uq_rep, program=ep_healthy.root / "submission", digest="d_h1"
+                )
+                self.assertEqual(s1["reason"], "pre_fold_unavailable")
+                self.assertEqual(ep_healthy._start_pre_failures, 1)
+                _a2, s2 = ep_healthy._selection(
+                    cand_uq_rep, cand_uq, cand_uq_rep, program=ep_healthy.root / "submission", digest="d_h2"
+                )
+            self.assertTrue(s2["passed"], s2)
+            self.assertEqual(ep_healthy._start_pre_failures, 0)
+            self.assertFalse(ep_healthy._start_pre_unhealthy)
+            found_h, cached_h = shared_cache.get_pre(bench, "healthy_start_dig", ep_healthy.limits)
+            self.assertTrue(found_h)
+            self.assertIs(cached_h, start_pre_ok)
+
+            # 2) Unhealthy start in another episode does NOT poison StartCache for healthy_start_dig,
+            #    and submit() formats an explicit Chinese verdict when cand_pre collapses (< pre_floor).
+            ep_broken = _mk_ep("ep_broken", "broken_start_dig")
+            ep_broken._start_pre_unhealthy = True
+            ep_broken.start["pre_unhealthy"] = True
+            with (
+                patch.object(
+                    ep_broken,
+                    "_run_local",
+                    return_value=(
+                        1,
+                        "cand_col",
+                        ep_broken.root / "submission",
+                        cand_uq_rep,
+                        True,
+                        {
+                            "policy": WALK_FORWARD_SELECTION,
+                            "passed": False,
+                            "reason": "pre_fold_regression",
+                            "start_pre_unhealthy": True,
+                            "pre_score": round(cand_pre_collapse.score(), 4),
+                            "pre_floor": -0.05,
+                            "candidate_score": cand_uq_rep["score"],
+                        },
+                    ),
+                ),
+                patch.object(ep_broken, "_audit_submission", return_value=([], None)),
+            ):
+                sub_res = ep_broken.submit("collapse check")
+            self.assertFalse(sub_res["replaces_start"])
+            self.assertIn("更早拟合折得分", sub_res["verdict"])
+            self.assertIn("-0.0500", sub_res["verdict"])
+            # Healthy template remains cached and unaffected in shared StartCache
+            found_after, cached_after = shared_cache.get_pre(bench, "healthy_start_dig", ep_healthy.limits)
+            self.assertTrue(found_after)
+            self.assertIs(cached_after, start_pre_ok)
+            # And collapse path in _selection includes pre_floor
+            with patch("ecogym.episodes.tools.judge_program", return_value=(collapse_pre_rep, cand_pre_collapse)):
+                _ac, sel_c = ep_broken._selection(
+                    cand_uq_rep, cand_uq, cand_uq_rep, program=ep_broken.root / "submission", digest="d_col2"
+                )
+            self.assertEqual(sel_c["reason"], "pre_fold_regression")
+            self.assertIn("pre_floor", sel_c)
+
 
 class TestModeBRegistryDiscoveryHandoff(unittest.TestCase):
     def test_hf_and_pypi_tool_urls_and_queries_match_in_discovery_handoff(self) -> None:
@@ -727,6 +980,50 @@ class TestModeBRegistryDiscoveryHandoff(unittest.TestCase):
             self.assertGreaterEqual(handoff["distinct_queries"], 2)
             self.assertGreaterEqual(handoff["sources_returned"], 2)
             self.assertTrue(handoff.get("search_leads"))
+
+    def test_mode_b_no_acquire_prompt_omits_unregistered_registry_tools(self) -> None:
+        self.assertNotIn("search_hf_hub", AUTONOMOUS_MODE_B_NO_ACQUIRE_DISCOVERY_PROMPT)
+        self.assertNotIn("search_pypi", AUTONOMOUS_MODE_B_NO_ACQUIRE_DISCOVERY_PROMPT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            traj = root / "traj"
+            traj.mkdir()
+            bench = synthetic_bench(frame=synthetic_frame(days=90))
+            mctx_no_acq = SimpleNamespace(
+                enabled=True,
+                config=SimpleNamespace(
+                    model_pretrained_enabled=False,
+                    model_training_enabled=True,
+                    model_acquire_enabled=False,
+                ),
+            )
+            seen: dict[str, object] = {}
+
+            def _capture_agent(*, prompt, tools, **_kw):
+                seen["prompt"] = prompt
+                seen["tool_names"] = [t.name for t in tools]
+                return Session("finished", 0, False, 0.5, 50, 50, 1, 1, 0, 0, "done", {}, {})
+
+            with (
+                patch("ecogym.evolution.evolver.make_gateway", return_value=Mock()),
+                patch("ecogym.evolution.evolver.run_agent", side_effect=_capture_agent),
+            ):
+                _discover_methods(
+                    root=root / "disc_no_acq",
+                    trajectory=traj,
+                    runtime=None,  # type: ignore[arg-type]
+                    settings=EvolverSettings(minutes=4, tokens=400),
+                    tasks=[bench.task],
+                    benches={bench.task.id: bench},
+                    limits=Limits(),
+                    started=clock.now(),
+                    cancel=None,
+                    observe_search=Mock(),
+                    model_context=mctx_no_acq,
+                )
+            self.assertEqual(seen["prompt"], AUTONOMOUS_MODE_B_NO_ACQUIRE_DISCOVERY_PROMPT)
+            self.assertNotIn("search_hf_hub", seen["tool_names"])  # type: ignore[arg-type]
+            self.assertNotIn("search_pypi", seen["tool_names"])  # type: ignore[arg-type]
 
 
 class TestModeBSequence3DFutureAndTabularActionSlots(unittest.TestCase):
@@ -1062,6 +1359,359 @@ class TestModeBSequence3DFutureAndTabularActionSlots(unittest.TestCase):
         self.assertEqual([s["role"] for s in specs[:6]], ["action"] * 6)
         self.assertNotIn("action", [s["role"] for s in specs[6:]])
 
+    def test_sequence_horizon_3d_mixed_horizons_never_misaligns_step_indices(self) -> None:
+        # Regression for h_fut == len(trained_horizons) < max(trained_horizons) corruption:
+        # Task 1 horizons=[1, 2, 4] (max=4) + Task 2 horizons=[1, 4, 8] -> union [1, 2, 4, 8] (n_h=4).
+        # Both training and inference must emit H_fut >= 8 so h=4 indexes lead step 4 (index 3), NOT step 3 (index 2)!
+        rng = np.random.default_rng(77)
+        n = 48
+
+        def _mk(tid: str, hs: list[int], step_vals: list[float]) -> dict:
+            vals = np.column_stack([rng.normal(0.0, 1.0, n), rng.normal(0.0, 1.0, n)])
+            vals[-1, 1] = 0.0
+            ff = np.zeros((n, max(hs), 1), dtype=np.float64)
+            for k, sv in enumerate(step_vals):
+                ff[:, k, 0] = sv
+            return {
+                "task_id": tid,
+                "stage": "calibration_fit_prefix",
+                "columns": ["y", "u"],
+                "values": vals,
+                "future_columns": ["u"],
+                "fit_future": ff,
+                "spec": {
+                    "task": tid,
+                    "targets": ["y"],
+                    "horizons": hs,
+                    "step": "1h",
+                    "season_steps": 1,
+                    "columns": [{"name": "y", "role": "target"}, {"name": "u", "role": "action"}],
+                    "known_future_columns": ["u"],
+                    "known_future_specs": [{"name": "u", "role": "action"}],
+                    "future_pairings": {"u": "u"},
+                },
+            }
+
+        it1 = _mk("halign.t1@1", [1, 2, 4], [1.0, 2.0, 3.0, 4.0])
+        it2 = _mk("halign.t2@1", [1, 4, 8], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+        payload, ch_ind, schema = EvolverTools._prepare_standalone_train_data(
+            [it1, it2], is_sequence=True, feature_schema={}
+        )
+        self.assertTrue(ch_ind)
+        self.assertEqual(payload["spec"]["horizons"], [1, 2, 4, 8])
+        self.assertEqual(schema.get("trained_max_horizon"), 8)
+        self.assertEqual(payload["futures"][0].shape, (n, 8, 8))
+        # Training window extraction: index 2 (h=4) must equal step 4 (row[3]), NOT step 3 (row[2])!
+        win = worker_main._extract_future_window(payload["futures"][0], n - 1, [1, 2, 4, 8])
+        self.assertAlmostEqual(float(win[2, 0]), float(payload["futures"][0][-1, 3, 0]), places=10)
+        self.assertGreater(abs(float(win[2, 0]) - float(payload["futures"][0][-1, 2, 0])), 0.2)
+
+        # Inference rendered template must also emit shape (8, 8) and map h=4 -> exact step 4!
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / "tpl_halign"
+            EvolverTools._render_artifact_probe_template(
+                tdir,
+                "a" * 64,
+                "sequence_nn",
+                "seq_halign",
+                is_sequence=True,
+                channel_independent=True,
+                feature_schema=schema,
+            )
+            src = (tdir / "predictor.py").read_text(encoding="utf-8")
+            seen_futs: list[np.ndarray] = []
+            stub_mod = types.ModuleType("ecogym_models")
+            stub_mod.predict_artifact = lambda _d, body, spec=None: (  # type: ignore[attr-defined]
+                seen_futs.append(np.asarray(body["future"], dtype=np.float64).copy()) or {"y": [0.0, 0.0, 0.0]}
+            )
+            ns: dict[str, object] = {}
+            with patch.dict(sys.modules, {"ecogym_models": stub_mod}):
+                exec(compile(src, "predictor.py", "exec"), ns)
+                p = ns["Predictor"](it1["spec"])  # type: ignore[operator]
+                hf1 = _make_col_frame({"y": it1["values"][:, 0], "u": it1["values"][:, 1]})
+                p.fit(hf1, future={"u": it1["fit_future"][:, :, 0]})
+                p.forecast(hf1, future=_make_col_frame({"u": np.array([1.0, 2.0, 3.0, 4.0])}))
+            self.assertEqual(seen_futs[0].shape, (8, 8))
+            np.testing.assert_allclose(seen_futs[0], payload["futures"][0][-1], atol=1e-10)
+            norm_inf = worker_main._normalize_predict_future(
+                seen_futs[0],
+                [1, 2, 4, 8],
+                8,
+                np.zeros(8),
+                np.zeros(8),
+                np.ones(8),
+            )
+            self.assertAlmostEqual(float(norm_inf[2, 0]), float(seen_futs[0][3, 0]), places=10)
+
+    def test_sequence_cross_domain_partitioned_torch_dataset_pure_numpy(self) -> None:
+        # Exercise worker_main._prepare_torch_sequence_dataset (pure NumPy) on a cross-domain suite mirroring
+        # 1h 4-action continuous tasks ([1, 6, 24]) + 1d 1-action segmented tasks ([1, 2, 3], NaN barriers).
+        rng = np.random.default_rng(42)
+        t_a = 120
+        vals_a = rng.normal(10.0, 2.0, (t_a, 11))
+        fut_a = rng.normal(10.0, 2.0, (t_a, 24, 8))
+        item_a = {
+            "task_id": "domA.ctrl@1",
+            "stage": "calibration_fit_prefix",
+            "columns": ["t1", "t2", "t3", "a1", "a2", "a3", "a4", "w1", "w2", "w3", "w4"],
+            "values": vals_a,
+            "future_columns": ["a1", "a2", "a3", "a4", "fw1", "fw2", "fw3", "fw4"],
+            "fit_future": fut_a,
+            "spec": {
+                "task": "domA.ctrl@1",
+                "targets": ["t1", "t2", "t3"],
+                "horizons": [1, 6, 24],
+                "step": "1h",
+                "season_steps": 24,
+                "columns": [
+                    {"name": "t1", "role": "state"}, {"name": "t2", "role": "state"}, {"name": "t3", "role": "state"},
+                    {"name": "a1", "role": "action"}, {"name": "a2", "role": "action"},
+                    {"name": "a3", "role": "action"}, {"name": "a4", "role": "action"},
+                    {"name": "w1", "role": "environment"}, {"name": "w2", "role": "environment"},
+                    {"name": "w3", "role": "environment"}, {"name": "w4", "role": "environment"},
+                    {"name": "fw1", "role": "forecast"}, {"name": "fw2", "role": "forecast"},
+                    {"name": "fw3", "role": "forecast"}, {"name": "fw4", "role": "forecast"},
+                ],
+                "known_future_columns": ["a1", "a2", "a3", "a4", "fw1", "fw2", "fw3", "fw4"],
+                "known_future_specs": [
+                    {"name": "a1", "role": "action"}, {"name": "a2", "role": "action"},
+                    {"name": "a3", "role": "action"}, {"name": "a4", "role": "action"},
+                    {"name": "fw1", "role": "forecast"}, {"name": "fw2", "role": "forecast"},
+                    {"name": "fw3", "role": "forecast"}, {"name": "fw4", "role": "forecast"},
+                ],
+                "future_pairings": {"fw1": "w1", "fw2": "w2", "fw3": "w3", "fw4": "w4"},
+            },
+        }
+        segs: list[int] = []
+        rows_b: list[np.ndarray] = []
+        for w in range(5):
+            blk = rng.normal(3.0, 0.5, (18, 5))
+            blk[:, 2] = (rng.random(18) < 0.2).astype(float)
+            rows_b.append(blk)
+            segs.extend([w] * 18)
+            if w < 4:
+                rows_b.append(np.full((3, 5), np.nan))
+                segs.extend([-1] * 3)
+        vals_b = np.vstack(rows_b)
+        seg_b = np.asarray(segs, dtype=np.int64)
+        t_b = vals_b.shape[0]
+        fut_b = np.full((t_b, 3, 3), np.nan)
+        for i in range(t_b):
+            for h in range(1, 4):
+                if i + h < t_b and seg_b[i] >= 0 and seg_b[i + h] == seg_b[i]:
+                    fut_b[i, h - 1, :] = vals_b[i + h, 2:5]
+        item_b = {
+            "task_id": "domB.ctrl@1",
+            "stage": "calibration_fit_prefix",
+            "columns": ["p1", "p2", "act0", "env1", "env2"],
+            "values": vals_b,
+            "segment_id": seg_b,
+            "future_columns": ["act0", "env1", "env2"],
+            "fit_future": fut_b,
+            "spec": {
+                "task": "domB.ctrl@1",
+                "targets": ["p1", "p2"],
+                "horizons": [1, 2, 3],
+                "step": "1d",
+                "season_steps": 1,
+                "columns": [
+                    {"name": "p1", "role": "state"}, {"name": "p2", "role": "state"},
+                    {"name": "act0", "role": "action"},
+                    {"name": "env1", "role": "environment"}, {"name": "env2", "role": "environment"},
+                ],
+                "known_future_columns": ["act0", "env1", "env2"],
+                "known_future_specs": [
+                    {"name": "act0", "role": "action"},
+                    {"name": "env1", "role": "environment"}, {"name": "env2", "role": "environment"},
+                ],
+                "future_pairings": {},
+            },
+        }
+        payload, ch_ind, schema = EvolverTools._prepare_standalone_train_data(
+            [item_a, item_b], is_sequence=True, feature_schema={}
+        )
+        self.assertTrue(ch_ind)
+        self.assertEqual(schema["action_future_slots"], 4)
+        self.assertEqual(schema["trained_max_horizon"], 24)
+        for f_arr in payload["futures"]:
+            self.assertEqual(f_arr.shape[1:], (24, 14))
+
+        # Partition A (1h, horizons=[1, 6, 24]) and Partition B (1d, horizons=[1, 2, 3])
+        ds_a = worker_main._prepare_torch_sequence_dataset(
+            payload["histories"][0],
+            1,
+            [1, 6, 24],
+            {"lookback": 24},
+            extra_histories=payload["histories"][1:3],
+            future=payload["futures"][0],
+            extra_futures=payload["futures"][1:3],
+            future_columns=payload["spec"]["known_future_columns"],
+            future_specs=payload["spec"]["known_future_specs"],
+            season_steps=24,
+            targets=["y"],
+            segment_id=payload["segment_ids"][0],
+            extra_segment_ids=payload["segment_ids"][1:3],
+        )
+        ds_b = worker_main._prepare_torch_sequence_dataset(
+            payload["histories"][3],
+            1,
+            [1, 2, 3],
+            {"lookback": 12},
+            extra_histories=payload["histories"][4:5],
+            future=payload["futures"][3],
+            extra_futures=payload["futures"][4:5],
+            future_columns=payload["spec"]["known_future_columns"],
+            future_specs=payload["spec"]["known_future_specs"],
+            season_steps=1,
+            targets=["y"],
+            segment_id=payload["segment_ids"][3],
+            extra_segment_ids=payload["segment_ids"][4:5],
+        )
+        for ds in (ds_a, ds_b):
+            self.assertEqual(ds["n_fut"], 14)
+            self.assertEqual(ds["action_future_indices"], [0, 1, 2, 3, 4, 5, 6, 7])
+            self.assertEqual(ds["fw"].shape[1:], (3, 14))
+            self.assertTrue(np.all(np.isfinite(ds["fw"])))
+            self.assertTrue(np.all(np.isfinite(ds["yw"])))
+
+    def test_sequence_multivariate_channel_independent_false_propagates_shared_futures_and_legacy_compat(self) -> None:
+        rng = np.random.default_rng(99)
+        n = 64
+        t = np.arange(n, dtype=np.float64)
+        u0 = np.sin(t / 4.0) + rng.normal(0.0, 0.05, n)
+        e0 = np.cos(t / 6.0)
+        y1 = 0.6 * np.roll(u0, 1) + 1.8 * u0 + rng.normal(0.0, 0.05, n)
+        y2 = -1.4 * u0 + 0.3 * e0 + rng.normal(0.0, 0.05, n)
+        ff = np.zeros((n, 4, 2), dtype=np.float64)
+        for i in range(n):
+            for h in range(1, 5):
+                pos = min(n - 1, i + h)
+                ff[i, h - 1, 0] = u0[pos]
+                ff[i, h - 1, 1] = e0[pos]
+        items = [
+            {
+                "task_id": f"homog.t{k}@1",
+                "stage": "calibration_fit_prefix",
+                "columns": ["y1", "y2", "u0", "e0"],
+                "values": np.column_stack([y1 + k * 0.1, y2 - k * 0.1, u0, e0]),
+                "future_columns": ["u0", "e0"],
+                "fit_future": ff,
+                "spec": {
+                    "task": f"homog.t{k}@1",
+                    "targets": ["y1", "y2"],
+                    "horizons": [1, 2, 4],
+                    "step": "1h",
+                    "season_steps": 1,
+                    "columns": [
+                        {"name": "y1", "role": "target"},
+                        {"name": "y2", "role": "target"},
+                        {"name": "u0", "role": "action"},
+                        {"name": "e0", "role": "environment"},
+                    ],
+                    "known_future_columns": ["u0", "e0"],
+                    "known_future_specs": [
+                        {"name": "u0", "role": "action"},
+                        {"name": "e0", "role": "environment"},
+                    ],
+                },
+            }
+            for k in (1, 2)
+        ]
+        payload, ch_ind, schema = EvolverTools._prepare_standalone_train_data(
+            items, is_sequence=True, feature_schema={"channel_independent": False}
+        )
+        self.assertFalse(ch_ind)
+        self.assertEqual(schema.get("shared_future_columns"), ["u0", "e0"])
+        self.assertEqual(schema.get("trained_max_horizon"), 4)
+        self.assertEqual(payload["spec"].get("known_future_columns"), ["u0", "e0"])
+        self.assertEqual(
+            worker_main._action_future_col_indices(
+                payload["spec"]["known_future_columns"],
+                2,
+                future_specs=payload["spec"]["known_future_specs"],
+            ),
+            [0],
+        )
+        self.assertIn("fit_future", payload["tasks"]["homog.t1@1"])
+        self.assertEqual(payload["tasks"]["homog.t1@1"]["fit_future"].shape, (n, 4, 2))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            art_dir = Path(tmp) / "art_mv"
+            arrays = {}
+            for idx, (_tid, tdata) in enumerate(sorted(payload["tasks"].items())):
+                arrays[f"history_{idx}"] = tdata["values"]
+                arrays[f"future_{idx}"] = tdata["fit_future"]
+            saved = worker_main._save_standalone_artifact(
+                "builtin_ridge_mlp",
+                "sequence_nn",
+                arrays,
+                art_dir,
+                device="cpu",
+                config={"lookback": 8},
+                seed=0,
+                spec=payload["spec"],
+            )
+            self.assertEqual(saved["config"].get("future_columns"), ["u0", "e0"])
+            wpath = art_dir / saved["weights_filename"]
+            art_manifest = {"kind": "sequence_nn", "trainer": "builtin_ridge_mlp", "config": saved["config"]}
+
+            tdir = Path(tmp) / "tpl_mv"
+            EvolverTools._render_artifact_probe_template(
+                tdir,
+                "b" * 64,
+                "sequence_nn",
+                "mv_fut",
+                is_sequence=True,
+                channel_independent=False,
+                feature_schema=schema,
+            )
+            src = (tdir / "predictor.py").read_text(encoding="utf-8")
+            ast.parse(src)
+            seen_mv: list[dict] = []
+
+            def _pred_mv(_d: str, body: dict, *, spec: dict | None = None):
+                seen_mv.append({"body": body, "spec": spec})
+                pa, pm = worker_main._predict_from_artifact(wpath, art_manifest, body, device="cpu", spec=spec)
+                fc = pa["forecasts"]
+                return {tn: fc[i].tolist() for i, tn in enumerate(pm["targets"])}
+
+            stub_mv = types.ModuleType("ecogym_models")
+            stub_mv.predict_artifact = _pred_mv  # type: ignore[attr-defined]
+            ns_mv: dict[str, object] = {}
+            hf = _make_col_frame({"y1": y1, "y2": y2, "u0": u0, "e0": e0})
+            with patch.dict(sys.modules, {"ecogym_models": stub_mv}):
+                exec(compile(src, "predictor.py", "exec"), ns_mv)
+                pmv = ns_mv["Predictor"](items[0]["spec"])  # type: ignore[operator]
+                out_lo = pmv.forecast(hf, future=_make_col_frame({"u0": np.full(4, -2.0), "e0": np.zeros(4)}))
+                out_hi = pmv.forecast(hf, future=_make_col_frame({"u0": np.full(4, 2.0), "e0": np.zeros(4)}))
+            self.assertIn("future", seen_mv[0]["body"])
+            self.assertEqual(seen_mv[0]["body"]["future"].shape, (4, 2))
+            self.assertEqual(seen_mv[0]["spec"]["known_future_columns"], ["u0", "e0"])
+            self.assertFalse(np.allclose(out_lo["y1"], out_hi["y1"]))
+
+            # Legacy multivariate schema (no shared_future_columns) omits payload["future"]
+            leg_dir = Path(tmp) / "tpl_mv_leg"
+            EvolverTools._render_artifact_probe_template(
+                leg_dir,
+                "c" * 64,
+                "sequence_nn",
+                "mv_leg",
+                is_sequence=True,
+                channel_independent=False,
+                feature_schema={"shared_targets": ["y1", "y2"], "shared_exog": ["u0", "e0"]},
+            )
+            leg_bodies: list[dict] = []
+            stub_leg = types.ModuleType("ecogym_models")
+            stub_leg.predict_artifact = lambda _d, body, spec=None: (  # type: ignore[attr-defined]
+                leg_bodies.append(dict(body)) or {"y1": [0.0], "y2": [0.0]}
+            )
+            ns_leg: dict[str, object] = {}
+            with patch.dict(sys.modules, {"ecogym_models": stub_leg}):
+                exec(compile((leg_dir / "predictor.py").read_text(encoding="utf-8"), "predictor.py", "exec"), ns_leg)
+                pl = ns_leg["Predictor"](items[0]["spec"])  # type: ignore[operator]
+                pl.forecast(hf, future=_make_col_frame({"u0": np.full(4, 2.0), "e0": np.zeros(4)}))
+            self.assertNotIn("future", leg_bodies[0])
+
 
 class TestEarlyToolLoopAbortedRetry(unittest.TestCase):
     def test_early_tool_loop_aborted_with_local_eval_retries_once_and_late_abort_does_not(self) -> None:
@@ -1175,6 +1825,33 @@ class TestEarlyToolLoopAbortedRetry(unittest.TestCase):
                 )
             self.assertEqual(calls_sub[0], 1)
             self.assertNotIn("degenerate_reruns", entry_sub)
+
+            # Case 4: Deliberate keep_start=True + early tool_loop_aborted during wrap-up -> NO retry!
+            calls_keep = [0]
+
+            def _run_keep(*_a, **_kw):
+                calls_keep[0] += 1
+                return {
+                    "episode": "ep:keep1",
+                    "status": "finished",
+                    "score": 0.30,
+                    "predictions": None,
+                    "seconds": 400.0,
+                    "tokens": 1000,
+                    "metered_tokens": 1000,
+                    "submissions": 0,
+                    "local_evaluations": 1,
+                    "kept_start": True,
+                    "tool_loop_aborted": True,
+                    "scored": {"status": "ok", "score": 0.30},
+                }
+
+            with patch("ecogym.evolution.loop.run_episode", side_effect=_run_keep):
+                entry_keep = evo._episode(
+                    "evo:test", 1, harness, "candidate", "d", bench.task, 0, snap, "plan:1", 1
+                )
+            self.assertEqual(calls_keep[0], 1)
+            self.assertNotIn("degenerate_reruns", entry_keep)
 
 
 class TestSeedInstructionsTimeDiscipline(unittest.TestCase):

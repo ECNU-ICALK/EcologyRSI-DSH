@@ -5248,10 +5248,12 @@ class Evolution:
                     if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool) and is_finite(raw_sec)
                     else budget_s
                 )
+                not_kept_start = not bool(result.get("kept_start"))
                 early_tool_loop_no_sub = (
                     bool(result.get("tool_loop_aborted"))
                     and no_submissions
                     and no_ratchet
+                    and not_kept_start
                     and elapsed_s < 0.50 * budget_s
                 )
                 zero_progress_abort = (
@@ -5264,6 +5266,7 @@ class Evolution:
                         and no_local_evals
                         and no_submissions
                         and no_ratchet
+                        and not_kept_start
                     )
                     or early_tool_loop_no_sub
                 )

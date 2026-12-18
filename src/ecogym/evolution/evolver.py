@@ -4212,8 +4212,11 @@ class EvolverTools:
             smoke = {key: report[key] for key in ("status", "score", "coverage", "fit_seconds", "seconds")}
             smoke["min_coverage"] = round(
                 min(
-                    (float(item.get("coverage") or 0.0) for item in reports.values()),
-                    default=float(report.get("coverage") or 0.0),
+                    (
+                        cov if (cov := finite_float(item.get("coverage"))) is not None else 0.0
+                        for item in reports.values()
+                    ),
+                    default=finite_float(report.get("coverage")) or 0.0,
                 ),
                 4,
             )
@@ -4308,19 +4311,24 @@ class EvolverTools:
                     if t_id == self.smoke.task.id or t_id in timeout_task_set:
                         continue
                     t_status = str(t_rep.get("status") or "")
-                    t_cov = float(t_rep.get("coverage") or 0.0)
+                    t_cov = finite_float(t_rep.get("coverage"))
+                    t_cov = t_cov if t_cov is not None else 0.0
                     if t_status == "ok" and t_cov >= 0.999:
                         continue
                     ref_t = reference.get(t_id) if isinstance(reference.get(t_id), Mapping) else None
-                    ref_ok = (
-                        ref_t is not None
-                        and str(ref_t.get("status") or "") == "ok"
-                        and float(ref_t.get("coverage") or 0.0) >= 0.999
-                    )
-                    ref_cov = float(ref_t.get("coverage") or 0.0) if ref_t is not None else 1.0
+                    ref_status = str(ref_t.get("status") or "") if ref_t is not None else ""
+                    ref_cov_f = finite_float(ref_t.get("coverage")) if ref_t is not None else 1.0
+                    ref_cov = ref_cov_f if ref_cov_f is not None else 0.0
+                    ref_ok = ref_t is not None and ref_status == "ok" and ref_cov >= 0.999
+                    status_regressed = ref_t is not None and ref_status == "ok" and t_status != "ok"
                     err_hint = f"，错误 {t_rep['errors'][:1]}" if t_rep.get("errors") else ""
                     desc = f"`{t_id}`（状态 {t_status or 'unknown'}，覆盖率 {t_cov:.1%}{err_hint}）"
-                    if ref_ok or ref_t is None or (predictor_code_changed and t_cov < ref_cov - 1e-6):
+                    if (
+                        ref_ok
+                        or ref_t is None
+                        or status_regressed
+                        or (predictor_code_changed and t_cov < ref_cov - 1e-6)
+                    ):
                         unhealthy_blocking.append(desc)
                     else:
                         unhealthy_preexisting.append(desc)
@@ -4332,7 +4340,7 @@ class EvolverTools:
                         "低覆盖/异常起点会触发内循环 recover_invalid_start 旁路并严重拖累隐藏期得分，"
                         "请先修复缺失/异常值回退逻辑确保全任务 coverage ≥ 99.9% 后再提交。"
                     )
-                elif unhealthy_preexisting:
+                if unhealthy_preexisting:
                     shown_pre = "、".join(unhealthy_preexisting[:3])
                     warnings.append(
                         f"非 smoke 任务存在在任模板已有的低覆盖/异常项：{shown_pre}（未较在任退化）。"
@@ -6877,9 +6885,12 @@ class EvolverTools:
             horizons_sorted = sorted(horizons_union) or [1]
 
             if force_multi and shared_targets and not use_role_exog:
-                # Multivariate sequence training over the exact shared (targets + exog) intersection
+                # Multivariate sequence training over the exact shared (targets + exog) intersection,
+                # preserving shared known-future covariates when all tasks supply them.
                 tasks_map: dict[str, dict[str, Any]] = {}
+                kept_items: dict[str, Mapping[str, Any]] = {}
                 shared_cols = [*shared_targets, *shared_exog]
+                max_h_multi = max(horizons_sorted) if horizons_sorted else 1
                 primary_spec = {
                     **dict(prefix_items[0].get("spec") or {}),
                     "targets": list(shared_targets),
@@ -6894,6 +6905,7 @@ class EvolverTools:
                     order = [col_idx[c] for c in shared_cols if c in col_idx]
                     if len(order) != len(shared_cols):
                         continue
+                    tid_s = str(it["task_id"])
                     task_entry: dict[str, Any] = {
                         "values": vals[:, order].copy(),
                         "spec": primary_spec,
@@ -6902,11 +6914,60 @@ class EvolverTools:
                     seg_arr = _coerce_seg(it.get("segment_id"), vals.shape[0])
                     if seg_arr is not None:
                         task_entry["segment_id"] = seg_arr
-                    tasks_map[str(it["task_id"])] = task_entry
+                    tasks_map[tid_s] = task_entry
+                    kept_items[tid_s] = it
                 if tasks_map:
+                    shared_fcols: list[str] = []
+                    shared_fspecs: list[dict[str, str]] = []
+                    if use_role_future:
+                        fcol_lists = [
+                            [str(c) for c in (kept_items[tid_s].get("future_columns") or ())]
+                            for tid_s in sorted(tasks_map)
+                            if kept_items[tid_s].get("fit_future") is not None
+                            and bool(kept_items[tid_s].get("future_columns"))
+                        ]
+                        if len(fcol_lists) == len(tasks_map) and fcol_lists:
+                            common_fset = set(fcol_lists[0])
+                            for fl in fcol_lists[1:]:
+                                common_fset &= set(fl)
+                            shared_fcols = [c for c in fcol_lists[0] if c in common_fset]
+                        if shared_fcols:
+                            first_roles = _task_future_roles(dict(kept_items[sorted(tasks_map)[0]].get("spec") or {}))
+                            shared_fspecs = [
+                                {"name": fc, "role": str(first_roles.get(fc) or "")}
+                                for fc in shared_fcols
+                            ]
+                            valid_all_futs = True
+                            sliced_futs: dict[str, np.ndarray] = {}
+                            for tid_s in sorted(tasks_map):
+                                t_it = kept_items[tid_s]
+                                ff_raw = np.asarray(t_it["fit_future"], dtype=np.float64)
+                                t_fcols = [str(c) for c in (t_it.get("future_columns") or ())]
+                                f_idx = {c: i for i, c in enumerate(t_fcols)}
+                                if (
+                                    ff_raw.ndim != 3
+                                    or ff_raw.shape[0] != tasks_map[tid_s]["values"].shape[0]
+                                    or ff_raw.shape[1] < 1
+                                    or any(c not in f_idx or f_idx[c] >= ff_raw.shape[2] for c in shared_fcols)
+                                ):
+                                    valid_all_futs = False
+                                    break
+                                ff_sel = ff_raw[:, :, [f_idx[c] for c in shared_fcols]].copy()
+                                if ff_sel.shape[1] < max_h_multi:
+                                    pad = np.repeat(ff_sel[:, -1:, :], max_h_multi - ff_sel.shape[1], axis=1)
+                                    ff_sel = np.concatenate([ff_sel, pad], axis=1)
+                                sliced_futs[tid_s] = ff_sel
+                            if valid_all_futs and sliced_futs:
+                                for tid_s, ff_sel in sliced_futs.items():
+                                    tasks_map[tid_s]["fit_future"] = ff_sel
+                                primary_spec["known_future_columns"] = list(shared_fcols)
+                                primary_spec["known_future_specs"] = list(shared_fspecs)
+                                resolved_schema["shared_future_columns"] = list(shared_fcols)
+                                resolved_schema["future_specs"] = list(shared_fspecs)
+                                resolved_schema["trained_max_horizon"] = max_h_multi
                     series_parts_multi: list[dict[str, Any]] = []
                     for _tid in sorted(tasks_map):
-                        t_it = next((x for x in prefix_items if str(x.get("task_id")) == _tid), {})
+                        t_it = kept_items[_tid]
                         t_sp = dict(t_it.get("spec") or {})
                         series_parts_multi.append({
                             "step": str(t_it.get("step") or t_sp.get("step") or "").strip(),
@@ -6992,13 +7053,14 @@ class EvolverTools:
                         _role_future_series(vals, fit_fut_i, fut_buckets_i, action_slots=action_future_slots)
                     )
                 task_horizons = sorted({int(h) for h in (spec.get("horizons") or horizons_sorted)})
+                max_h_all = max(horizons_sorted) if horizons_sorted else 1
                 fut_tensor_i = (
                     _role_future_tensor_3d(
                         vals,
                         fit_fut_i,
                         fut_buckets_i,
                         action_slots=action_future_slots,
-                        min_horizons=max(task_horizons) if task_horizons else 1,
+                        min_horizons=max(max(task_horizons) if task_horizons else 1, max_h_all),
                     )
                     if (use_role_future and fut_buckets_i is not None)
                     else None
@@ -7041,6 +7103,7 @@ class EvolverTools:
                 resolved_schema["future_tensor_mode"] = "horizon_3d"
                 resolved_schema["future_columns"] = fut_cols
                 resolved_schema["future_specs"] = fut_specs
+                resolved_schema["trained_max_horizon"] = max(horizons_sorted) if horizons_sorted else 1
             ci_spec: dict[str, Any] = {
                 "targets": ["y"],
                 "horizons": horizons_sorted,
@@ -7431,6 +7494,8 @@ class EvolverTools:
         role_buckets = list(fs.get("role_buckets") or _ROLE_BUCKETS)
         action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, int(fs.get("action_future_slots", 1))))
         future_tensor_mode = str(fs.get("future_tensor_mode") or "")
+        shared_future_columns = [str(c) for c in (fs.get("shared_future_columns") or ())]
+        trained_max_horizon = max(1, int(fs.get("trained_max_horizon", 1)))
         future_columns = [str(c) for c in (fs.get("future_columns") or ())]
         future_specs = [
             {"name": str(c.get("name") or ""), "role": str(c.get("role") or "")}
@@ -7586,15 +7651,51 @@ class EvolverTools:
                 "import ecogym_models\n\n"
                 f"ARTIFACT_DIGEST = {artifact_digest!r}\n"
                 f"SHARED_TARGETS = {shared_targets!r}\n"
-                f"SHARED_EXOG = {shared_exog!r}\n\n"
+                f"SHARED_EXOG = {shared_exog!r}\n"
+                f"SHARED_FUTURE_COLUMNS = {shared_future_columns!r}\n"
+                f"FUTURE_SPECS = {future_specs!r}\n"
+                f"TRAINED_MAX_HORIZON = {trained_max_horizon!r}\n\n"
                 + seg_extract_fn_src
                 + "class Predictor:\n"
                 "    def __init__(self, spec):\n"
                 "        self.spec = spec\n\n"
                 "    def fit(self, history, future=None):\n"
                 "        return None\n\n"
+                "    def _shared_fut_matrix(self, future, horizons):\n"
+                "        if not SHARED_FUTURE_COLUMNS:\n"
+                "            return None\n"
+                "        h_out = max(max(horizons) if horizons else 1, TRAINED_MAX_HORIZON)\n"
+                "        mat = np.full((h_out, len(SHARED_FUTURE_COLUMNS)), np.nan, dtype=np.float64)\n"
+                "        if future is None:\n"
+                "            return mat\n"
+                "        for fi, fc in enumerate(SHARED_FUTURE_COLUMNS):\n"
+                "            farr = None\n"
+                "            if hasattr(future, 'columns') and fc in future.columns and len(future) >= 1:\n"
+                "                farr = future[fc].to_numpy(dtype=np.float64, copy=False).reshape(-1)\n"
+                "            elif isinstance(future, dict) and fc in future and len(future[fc]) >= 1:\n"
+                "                farr = np.asarray(future[fc], dtype=np.float64).reshape(-1)\n"
+                "            if farr is None or farr.size == 0:\n"
+                "                continue\n"
+                "            if farr.size < h_out:\n"
+                "                tail_pad = np.full(h_out - farr.size, farr[-1], dtype=np.float64)\n"
+                "                farr = np.concatenate([farr, tail_pad])\n"
+                "            else:\n"
+                "                farr = farr[:h_out]\n"
+                "            mat[:, fi] = farr\n"
+                "        return mat\n\n"
                 "    def forecast(self, history, future=None):\n"
                 "        seg_arr = _extract_segment_id(history)\n"
+                "        horizons = [int(h) for h in (self.spec.get('horizons') or [1])]\n"
+                "        fut_mat = self._shared_fut_matrix(future, horizons)\n"
+                "        call_spec = (\n"
+                "            {\n"
+                "                **dict(self.spec),\n"
+                "                'known_future_columns': SHARED_FUTURE_COLUMNS,\n"
+                "                'known_future_specs': FUTURE_SPECS,\n"
+                "            }\n"
+                "            if fut_mat is not None\n"
+                "            else self.spec\n"
+                "        )\n"
                 "        if SHARED_TARGETS:\n"
                 "            n = len(history)\n"
                 "            cols_out = []\n"
@@ -7605,16 +7706,23 @@ class EvolverTools:
                 "                    cols_out.append(np.full(n, np.nan, dtype=np.float64))\n"
                 "            mat = np.column_stack(cols_out)\n"
                 "            payload = {'history_tail': mat}\n"
+                "            if fut_mat is not None:\n"
+                "                payload['future'] = fut_mat\n"
                 "            if seg_arr is not None:\n"
                 "                payload['segment_id'] = seg_arr\n"
                 "            return ecogym_models.predict_artifact(\n"
-                "                ARTIFACT_DIGEST, payload, spec=self.spec\n"
+                "                ARTIFACT_DIGEST, payload, spec=call_spec\n"
                 "            )\n"
-                "        if seg_arr is not None:\n"
+                "        if seg_arr is not None or fut_mat is not None:\n"
+                "            payload = {'history_tail': history}\n"
+                "            if fut_mat is not None:\n"
+                "                payload['future'] = fut_mat\n"
+                "            if seg_arr is not None:\n"
+                "                payload['segment_id'] = seg_arr\n"
                 "            return ecogym_models.predict_artifact(\n"
-                "                ARTIFACT_DIGEST, {'history_tail': history, 'segment_id': seg_arr}, spec=self.spec\n"
+                "                ARTIFACT_DIGEST, payload, spec=call_spec\n"
                 "            )\n"
-                "        return ecogym_models.predict_artifact(ARTIFACT_DIGEST, history, spec=self.spec)\n"
+                "        return ecogym_models.predict_artifact(ARTIFACT_DIGEST, history, spec=call_spec)\n"
             )
         elif is_sequence:
             code = (
@@ -7631,7 +7739,8 @@ class EvolverTools:
                 f"ACTION_FUTURE_SLOTS = {action_future_slots!r}\n"
                 f"FUTURE_TENSOR_MODE = {future_tensor_mode!r}\n"
                 f"FUTURE_COLUMNS = {future_columns!r}\n"
-                f"FUTURE_SPECS = {future_specs!r}\n\n"
+                f"FUTURE_SPECS = {future_specs!r}\n"
+                f"TRAINED_MAX_HORIZON = {trained_max_horizon!r}\n\n"
                 + role_bucket_fn_src
                 + seg_extract_fn_src
                 + "class Predictor:\n"
@@ -7922,7 +8031,11 @@ class EvolverTools:
                 "            extra.append(fmat)\n"
                 "        seg_arr = _extract_segment_id(history)\n"
                 "        fut_mat = (\n"
-                "            self._step_fut_matrix(history, future, max(horizons) if horizons else 1)\n"
+                "            self._step_fut_matrix(\n"
+                "                history,\n"
+                "                future,\n"
+                "                max(max(horizons) if horizons else 1, TRAINED_MAX_HORIZON),\n"
+                "            )\n"
                 "            if (ROLE_SEMANTIC_FUTURE and FUTURE_TENSOR_MODE == 'horizon_3d')\n"
                 "            else None\n"
                 "        )\n"

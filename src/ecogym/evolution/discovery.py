@@ -54,6 +54,15 @@ AUTONOMOUS_MODE_B_DISCOVERY_PROMPT = (
     "开源许可、显存/耗时估算及离线加载 API，供下游无网隔离构建会话直接消费而无需再做网页检索）；"
     "随后再独立发起第 2 次检索寻找结构正交的轻量/物理约束路线并调用 record_discovery 记录其蓝图。"
 )
+AUTONOMOUS_MODE_B_NO_ACQUIRE_DISCOVERY_PROMPT = (
+    "阅读 TASK_PROFILE.md。本阶段为 Mode B 自主建模调研（环境不预下载任何外部模型权重，"
+    "下游进化智能体将在无网 GPU PyTorch/torchdiffeq/GBDT/ONNX/SafeTensors 底座上自主设计并从零训练新架构）。"
+    "**每次仅发起 1 个工具调用**（不要并行发多个调用）。"
+    "先用 1 次 web_search 检索适配历史观测+已知未来协变量与反事实物理单调性约束的竞争路线；"
+    "收到结果后，下一步立刻用 1 次 record_discovery 输出结构化 **Model Architecture Blueprint（模型架构蓝图）**"
+    "（写清过去/未来输入通路、归纳偏置、物理/单调约束、损失函数与适配域/从零训练轨）；"
+    "随后再独立发起第 2 次 web_search 寻找结构正交的轻量/物理约束路线并调用 record_discovery 记录其蓝图。"
+)
 STAGNATION_DISCOVERY_ROUNDS = 2
 QUERY_SAID = re.compile(r"(?:query|for)\s*[:：]\s*(\S.*)", re.IGNORECASE | re.DOTALL)
 _AUTH_ERROR_RE = re.compile(
@@ -903,7 +912,11 @@ def discover_methods(
                                     deadline_fn=deadline_fn, search_abort_fn=_any_auth_failed)
     crashed = ""
     aborted_auth = False
-    prompt_text = AUTONOMOUS_MODE_B_DISCOVERY_PROMPT if mode_b_training else DISCOVERY_PROMPT
+    prompt_text = (
+        (AUTONOMOUS_MODE_B_DISCOVERY_PROMPT if mode_b_acquire else AUTONOMOUS_MODE_B_NO_ACQUIRE_DISCOVERY_PROMPT)
+        if mode_b_training
+        else DISCOVERY_PROMPT
+    )
     try:
         try:
             session = run_agent_fn(root=root, prompt=prompt_text,

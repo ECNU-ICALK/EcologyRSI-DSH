@@ -2752,6 +2752,7 @@ class EpisodeTools:
                             "reason": "pre_fold_regression",
                             "start_pre_unhealthy": True,
                             "pre_score": round(cand_pre_score, 4) if math.isfinite(cand_pre_score) else None,
+                            "pre_floor": round(pre_floor, 4),
                         }
                     res = walk_forward_selection(
                         evaluation,
@@ -3109,6 +3110,15 @@ class EpisodeTools:
             elif reason == "pre_fold_regression" and isinstance(selection.get("pre_delta"), (int, float)):
                 detail = (f"：近期窗口 {gain:+.4f}，但更早拟合折前滚检验 {selection['pre_delta']:+.4f}"
                           "（发生跨时间段退化，疑似过拟合近期窗口）")
+            elif reason == "pre_fold_regression" and selection.get("start_pre_unhealthy"):
+                ps = selection.get("pre_score")
+                pf = selection.get("pre_floor")
+                ps_txt = f"{float(ps):+.4f}" if isinstance(ps, (int, float)) else "NaN"
+                pf_txt = f"{float(pf):+.4f}" if isinstance(pf, (int, float)) else "-0.0500"
+                detail = (
+                    f"：起始程序前折不可用时，候选在更早拟合折得分 {ps_txt} 低于安全底线 {pf_txt}"
+                    "（疑似在历史时段退化，请先修复跨时段稳定性）"
+                )
             elif reason == "horizon_loss_above_cap":
                 eff_h_cap = selection.get("effective_horizon_loss_cap", WALK_FORWARD_HORIZON_CAP)
                 detail = f"：单时距退化超过上限 {eff_h_cap:g}"
