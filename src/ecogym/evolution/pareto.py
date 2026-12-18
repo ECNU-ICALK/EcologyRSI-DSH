@@ -22,10 +22,65 @@ from typing import Any
 
 import numpy as np
 
+from ..data.spec import parse_step_seconds
 from ..episodes.judge import score_usable
 from ..episodes.models import ALL_MODEL_TOOLS, extract_model_tools_families
 from ..kernel.canonical import finite_float
 from .fold import SCORED_STATUSES, round_episodes
+
+HorizonKey = int | str
+
+
+def _parse_horizon_key(raw: Any) -> HorizonKey | None:
+    """Parse a horizon key into an ``int`` (bare numeric step) or canonical ``'<unit>:<h>'`` string."""
+
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.isdigit():
+        val = int(s)
+        return val if val > 0 else None
+    if ":" in s:
+        unit, _, h_part = s.rpartition(":")
+        unit = unit.strip()
+        h_part = h_part.strip()
+        if unit and h_part.isdigit():
+            h_val = int(h_part)
+            if h_val > 0:
+                return f"{unit}:{h_val}"
+    return None
+
+
+def _horizon_step_count(key: HorizonKey) -> int:
+    parsed = _parse_horizon_key(key)
+    if isinstance(parsed, int):
+        return parsed
+    if isinstance(parsed, str) and ":" in parsed:
+        _, _, h_part = parsed.rpartition(":")
+        if h_part.isdigit():
+            return int(h_part)
+    return 0
+
+
+def _horizon_sort_key(key: HorizonKey) -> tuple[int, int, str, int, str]:
+    """Unified deterministic sort key for ``int | str`` horizon keys with no mixed-type ``TypeError``."""
+
+    parsed = _parse_horizon_key(key)
+    if isinstance(parsed, int):
+        return (0, 0, "", parsed, str(parsed))
+    if isinstance(parsed, str) and ":" in parsed:
+        unit, _, h_part = parsed.rpartition(":")
+        try:
+            unit_secs = parse_step_seconds(unit)
+        except ValueError:
+            unit_secs = 10**12
+        return (1, unit_secs, unit, int(h_part), parsed)
+    s = str(key)
+    return (2, 10**12, s, 0, s)
 
 HETERO_DROP_FLOOR = -0.03
 SPECIALIST_DROP_FLOOR = -0.025
@@ -1122,14 +1177,14 @@ class ArchivePoint:
     digest: str
     delta: float
     win_share: float
-    horizons: dict[int, float]
+    horizons: dict[HorizonKey, float]
     groups: dict[str, float]
     status: str
     parent: str
     tasks: dict[str, float] = field(default_factory=dict)
     abs_score: float | None = None
     abs_tasks: dict[str, float] = field(default_factory=dict)
-    abs_horizons: dict[int, float] = field(default_factory=dict)
+    abs_horizons: dict[HorizonKey, float] = field(default_factory=dict)
     abs_groups: dict[str, float] = field(default_factory=dict)
     effective_delta: float | None = None
     families: frozenset[str] = field(default_factory=frozenset)
@@ -1142,6 +1197,7 @@ def extract_absolute_scores(
     view: Mapping[str, Any],
     *,
     task_groups: Mapping[str, str] | None = None,
+    task_steps: Mapping[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Extract comparable per-version absolute task, horizon, and group scores from a folded run view.
 
@@ -1149,25 +1205,101 @@ def extract_absolute_scores(
     (including ``fast_track`` entries with their ``horizons`` / ``cells``), and ``template_attribution`` arms,
     avoiding double-counting between episodes and suite decisions or between ``horizons`` and ``cells``,
     and reconstructing missing horizon absolutes from parent absolutes + horizon deltas to fixed point.
+    Preserves unit-prefixed horizon keys (e.g. ``"1h:24"``, ``"1d:7"``) whenever tasks span multiple
+    distinct step units so horizons of different physical units are never conflated.
     """
 
     task_vals: dict[str, dict[str, list[float]]] = {}
-    horizon_vals: dict[str, dict[int, list[float]]] = {}
-    tpl_fallback_horizons: dict[str, dict[int, list[float]]] = {}
+    horizon_vals: dict[str, dict[HorizonKey, list[float]]] = {}
+    tpl_fallback_horizons: dict[str, dict[HorizonKey, list[float]]] = {}
+
+    step_by_task: dict[str, str] = {}
+    suite_meta = view.get("suite")
+    if isinstance(suite_meta, Mapping) and isinstance(suite_meta.get("task_steps"), Mapping):
+        for tid, raw_step in suite_meta["task_steps"].items():
+            st = str(raw_step or "").strip()
+            if tid and st:
+                step_by_task[str(tid)] = st
+    if task_steps:
+        for tid, raw_step in task_steps.items():
+            st = str(raw_step or "").strip()
+            if tid and st:
+                step_by_task[str(tid)] = st
+
+    has_prefixed_keys = False
+    for round_ in view.get("rounds") or ():
+        if round_.get("finished") is False:
+            continue
+        for cand in round_.get("candidates") or ():
+            dec = cand.get("decision") or {}
+            if isinstance(dec, Mapping):
+                for item in dec.get("tasks") or ():
+                    if isinstance(item, Mapping) and item.get("task") and item.get("step"):
+                        tid_s = str(item["task"])
+                        st = str(item["step"]).strip()
+                        if st and tid_s not in step_by_task:
+                            step_by_task[tid_s] = st
+                h_map_scan = dec.get("horizons") or {}
+                if isinstance(h_map_scan, Mapping) and any(":" in str(k) for k in h_map_scan):
+                    has_prefixed_keys = True
+        for ep in round_episodes(round_):
+            tid_s = str(ep.get("task") or "")
+            st = str(ep.get("step") or "").strip()
+            if tid_s and st and tid_s not in step_by_task:
+                step_by_task[tid_s] = st
+            ep_h_scan = ep.get("horizons") or {}
+            if isinstance(ep_h_scan, Mapping) and any(":" in str(k) for k in ep_h_scan):
+                has_prefixed_keys = True
+        attr_scan = round_.get("template_attribution") or {}
+        for arm in (attr_scan.get("arms") or {}).values():
+            if not isinstance(arm, Mapping):
+                continue
+            for tid_s, row in (arm.get("tasks") or {}).items():
+                if not isinstance(row, Mapping):
+                    continue
+                st = str(row.get("step") or "").strip()
+                if tid_s and st and str(tid_s) not in step_by_task:
+                    step_by_task[str(tid_s)] = st
+                for hm in (row.get("episode_horizons") or {}, (row.get("template") or {}).get("horizons") or {}):
+                    if isinstance(hm, Mapping) and any(":" in str(k) for k in hm):
+                        has_prefixed_keys = True
+
+    distinct_steps = {st for st in step_by_task.values() if st}
+    multi_unit = len(distinct_steps) > 1 or has_prefixed_keys
 
     def _add_task(h_dig: str, tid: str, val: Any) -> None:
         fv = finite_float(val)
         if h_dig and tid and fv is not None:
             task_vals.setdefault(h_dig, {}).setdefault(tid, []).append(fv)
 
-    def _add_horizon(target_map: dict[str, dict[int, list[float]]], h_dig: str, h_key: Any, val: Any) -> None:
+    def _resolve_h_key(h_key: Any, *, task_id: str = "", step_hint: str = "") -> HorizonKey | None:
+        pk = _parse_horizon_key(h_key)
+        if pk is None:
+            return None
+        if isinstance(pk, int) and multi_unit:
+            unit = step_hint.strip() or step_by_task.get(task_id, "")
+            if unit:
+                return f"{unit}:{pk}"
+            if len(distinct_steps) > 1:
+                return f"step:{pk}"
+        return pk
+
+    def _add_horizon(
+        target_map: dict[str, dict[HorizonKey, list[float]]],
+        h_dig: str,
+        h_key: Any,
+        val: Any,
+        *,
+        task_id: str = "",
+        step_hint: str = "",
+    ) -> None:
         fv = finite_float(val)
-        s = str(h_key)
-        if h_dig and s.isdigit() and fv is not None:
-            target_map.setdefault(h_dig, {}).setdefault(int(s), []).append(fv)
+        pk = _resolve_h_key(h_key, task_id=task_id, step_hint=step_hint)
+        if h_dig and pk is not None and fv is not None:
+            target_map.setdefault(h_dig, {}).setdefault(pk, []).append(fv)
 
     # Track parent->child horizon deltas for fallback reconstruction
-    horizon_deltas: list[tuple[str, str, dict[int, float]]] = []
+    horizon_deltas: list[tuple[str, str, dict[HorizonKey, float]]] = []
     # Cross-round deduplication by episode ID so replayed/reused episodes never inflate counts or skew means
     seen_ep_ids: set[str] = set()
 
@@ -1227,9 +1359,9 @@ def extract_absolute_scores(
             h_map = dec.get("horizons") or {}
             if c_dig and c_parent and isinstance(h_map, Mapping):
                 parsed = {
-                    int(k): v
+                    hk: v
                     for k, raw in h_map.items()
-                    if str(k).isdigit() and (v := finite_float(raw)) is not None
+                    if (hk := _parse_horizon_key(k)) is not None and (v := finite_float(raw)) is not None
                 }
                 if parsed:
                     horizon_deltas.append((c_parent, c_dig, parsed))
@@ -1254,21 +1386,25 @@ def extract_absolute_scores(
             tid = str(ep.get("task") or "")
             if h_dig and tid and (sv := finite_float(ep.get("score"))) is not None:
                 round_ep_tasks.setdefault((h_dig, tid), []).append(sv)
+            ep_step = str(ep.get("step") or "").strip()
             ep_h_map = ep.get("horizons") or {}
             if isinstance(ep_h_map, Mapping) and ep_h_map:
                 for h_key, hv in ep_h_map.items():
-                    _add_horizon(horizon_vals, h_dig, h_key, hv)
+                    _add_horizon(horizon_vals, h_dig, h_key, hv, task_id=tid, step_hint=ep_step)
             else:
-                per_ep_h: dict[int, list[float]] = {}
+                per_ep_h: dict[HorizonKey, list[float]] = {}
                 for cell in ep.get("cells") or ():
                     if isinstance(cell, Mapping):
                         _, sep, h_str = str(cell.get("cell") or "").rpartition("@")
-                        if sep and h_str.isdigit():
+                        hk = _resolve_h_key(h_str, task_id=tid, step_hint=ep_step) if sep else None
+                        if hk is not None:
                             raw_val = cell.get("objective", cell.get("skill"))
                             if (cv := finite_float(raw_val)) is not None:
-                                per_ep_h.setdefault(int(h_str), []).append(cv)
-                for h_int, h_list in per_ep_h.items():
-                    _add_horizon(horizon_vals, h_dig, h_int, float(sum(h_list) / len(h_list)))
+                                per_ep_h.setdefault(hk, []).append(cv)
+                for hk, h_list in per_ep_h.items():
+                    _add_horizon(
+                        horizon_vals, h_dig, hk, float(sum(h_list) / len(h_list)), task_id=tid, step_hint=ep_step
+                    )
         for (h_dig, tid), vals in round_ep_tasks.items():
             if (h_dig, tid) not in round_dec_tasks:
                 _add_task(h_dig, tid, float(sum(vals) / len(vals)))
@@ -1283,6 +1419,7 @@ def extract_absolute_scores(
                 if not isinstance(row, Mapping):
                     continue
                 tid_s = str(tid)
+                row_step = str(row.get("step") or "").strip()
                 arm_reused = (a_dig, tid_s) in only_reused_pairs or (
                     round_reused_inc and a_dig == inc_dig and (a_dig, tid_s) not in fresh_ep_pairs
                 )
@@ -1293,20 +1430,28 @@ def extract_absolute_scores(
                 ep_h = row.get("episode_horizons") or {}
                 if ep_h:
                     for h_k, hv in ep_h.items():
-                        _add_horizon(horizon_vals, a_dig, h_k, hv)
+                        _add_horizon(horizon_vals, a_dig, h_k, hv, task_id=tid_s, step_hint=row_step)
                 else:
                     tpl_h = (row.get("template") or {}).get("horizons") or {}
                     for h_k, hv in tpl_h.items():
-                        _add_horizon(tpl_fallback_horizons, a_dig, h_k, hv)
+                        _add_horizon(tpl_fallback_horizons, a_dig, h_k, hv, task_id=tid_s, step_hint=row_step)
 
     # Resolve per-version horizon absolutes (direct episode horizons first, template fallback only when absent)
-    resolved_h: dict[str, dict[int, float]] = {
-        dig: {h: float(sum(vals) / len(vals)) for h, vals in sorted(hmap.items()) if vals}
+    resolved_h: dict[str, dict[HorizonKey, float]] = {
+        dig: {
+            h: float(sum(vals) / len(vals))
+            for h, vals in sorted(hmap.items(), key=lambda kv: _horizon_sort_key(kv[0]))
+            if vals
+        }
         for dig, hmap in horizon_vals.items()
     }
     for dig, hmap in tpl_fallback_horizons.items():
         if not resolved_h.get(dig):
-            resolved_h[dig] = {h: float(sum(vals) / len(vals)) for h, vals in sorted(hmap.items()) if vals}
+            resolved_h[dig] = {
+                h: float(sum(vals) / len(vals))
+                for h, vals in sorted(hmap.items(), key=lambda kv: _horizon_sort_key(kv[0]))
+                if vals
+            }
 
     # Reconstruct candidate horizon absolutes to fixed point across arbitrarily many adoption generations
     max_passes = max(3, len(horizon_deltas) + 1)
@@ -1510,10 +1655,10 @@ def extract_points(
     """
 
     inc_abs_tasks: dict[str, float] = dict((incumbent_abs or {}).get("tasks") or {})
-    inc_abs_horizons: dict[int, float] = {
-        int(k): v
+    inc_abs_horizons: dict[HorizonKey, float] = {
+        hk: v
         for k, raw in ((incumbent_abs or {}).get("horizons") or {}).items()
-        if str(k).isdigit() and (v := finite_float(raw)) is not None
+        if (hk := _parse_horizon_key(k)) is not None and (v := finite_float(raw)) is not None
     }
     inc_abs_groups: dict[str, float] = {
         str(k): v
@@ -1548,10 +1693,10 @@ def extract_points(
                 tid = str(item["task"])
                 if tid not in abs_tasks and (cv := finite_float(item.get("candidate"))) is not None:
                     abs_tasks[tid] = cv
-        abs_horizons: dict[int, float] = {
-            int(k): v
+        abs_horizons: dict[HorizonKey, float] = {
+            hk: v
             for k, raw in (cand_abs_entry.get("horizons") or {}).items()
-            if str(k).isdigit() and (v := finite_float(raw)) is not None
+            if (hk := _parse_horizon_key(k)) is not None and (v := finite_float(raw)) is not None
         }
         abs_groups: dict[str, float] = {
             str(k): v
@@ -1588,7 +1733,7 @@ def extract_points(
                 continue
             horizons = {
                 h: abs_horizons[h] - inc_abs_horizons[h]
-                for h in sorted(set(abs_horizons) & set(inc_abs_horizons))
+                for h in sorted(set(abs_horizons) & set(inc_abs_horizons), key=_horizon_sort_key)
             }
             groups = {
                 g: abs_groups[g] - inc_abs_groups[g]
@@ -1608,8 +1753,8 @@ def extract_points(
                     task_map[str(item["task"])] = t_val
             horizons = {}
             for key, value in (decision.get("horizons") or {}).items():
-                if str(key).isdigit() and (val := finite_float(value)) is not None:
-                    horizons[int(key)] = val
+                if (hk := _parse_horizon_key(key)) is not None and (val := finite_float(value)) is not None:
+                    horizons[hk] = val
             groups = {}
             for key, entry in (decision.get("groups") or {}).items():
                 raw_g = entry.get("delta") if isinstance(entry, dict) else entry
@@ -1657,7 +1802,7 @@ def _effective_delta(point: ArchivePoint) -> float:
     return point.effective_delta if point.effective_delta is not None else point.delta
 
 
-def _objectives(point: ArchivePoint, horizons: Sequence[int], groups: Sequence[str]) -> tuple[float, ...]:
+def _objectives(point: ArchivePoint, horizons: Sequence[HorizonKey], groups: Sequence[str]) -> tuple[float, ...]:
     vals = [_effective_delta(point), point.win_share]
     vals.extend(point.horizons.get(h, -math.inf) for h in horizons)
     vals.extend(point.groups.get(g, -math.inf) for g in groups)
@@ -1669,7 +1814,7 @@ def pareto_front(points: Sequence[ArchivePoint]) -> list[ArchivePoint]:
 
     if len(points) <= 1:
         return list(points)
-    horizons = sorted({h for pt in points for h in pt.horizons})
+    horizons = sorted({h for pt in points for h in pt.horizons}, key=_horizon_sort_key)
     groups = sorted({g for pt in points for g in pt.groups})
     vectors = [_objectives(pt, horizons, groups) for pt in points]
     front: list[ArchivePoint] = []
@@ -1696,7 +1841,7 @@ def niche_leaders(points: Sequence[ArchivePoint]) -> dict[str, ArchivePoint]:
     if not points:
         return leaders
     leaders["overall"] = max(points, key=lambda pt: (_effective_delta(pt), pt.win_share))
-    for h in sorted({h for pt in points for h in pt.horizons}):
+    for h in sorted({h for pt in points for h in pt.horizons}, key=_horizon_sort_key):
         eligible = [pt for pt in points if h in pt.horizons]
         if eligible:
             leaders[f"h={h}"] = max(eligible, key=lambda pt: (pt.horizons[h], _effective_delta(pt)))
@@ -1723,7 +1868,7 @@ def crossover_pairs(
     viable = [pt for pt in points if _effective_delta(pt) > max_overall_drop]
     if len(viable) < 2:
         return []
-    horizons = sorted({h for pt in viable for h in pt.horizons})
+    horizons = sorted({h for pt in viable for h in pt.horizons}, key=_horizon_sort_key)
     groups = sorted({g for pt in viable for g in pt.groups})
     tasks = sorted({t for pt in viable for t in pt.tasks})
     scored: list[tuple[float, dict[str, Any]]] = []
@@ -1747,7 +1892,7 @@ def crossover_pairs(
             g_a, g_b = (a.abs_groups, b.abs_groups) if use_abs_g else (a.groups, b.groups)
             t_a, t_b = (a.abs_tasks, b.abs_tasks) if use_abs_t else (a.tasks, b.tasks)
 
-            h_keys = sorted(set(h_a) & set(h_b)) if use_abs_h else horizons
+            h_keys = sorted(set(h_a) & set(h_b), key=_horizon_sort_key) if use_abs_h else horizons
             g_keys = sorted(set(g_a) & set(g_b)) if use_abs_g else groups
             t_keys = sorted(set(t_a) & set(t_b)) if use_abs_t else tasks
 
@@ -1958,22 +2103,22 @@ def build_island_table(
     i1_leader = i1_members[0] if i1_members else None
 
     # Island 2: Weakest-horizon / weakest-group specialist
-    inc_h: dict[int, float] = {
-        int(k): v
+    inc_h: dict[HorizonKey, float] = {
+        hk: v
         for k, raw in ((incumbent_abs or {}).get("horizons") or {}).items()
-        if str(k).isdigit() and (v := finite_float(raw)) is not None
+        if (hk := _parse_horizon_key(k)) is not None and (v := finite_float(raw)) is not None
     }
     inc_g: dict[str, float] = {
         str(k): v
         for k, raw in ((incumbent_abs or {}).get("groups") or {}).items()
         if (v := finite_float(raw)) is not None
     }
-    all_h = sorted({h for pt in pool for h in pt.horizons})
+    all_h = sorted({h for pt in pool for h in pt.horizons}, key=_horizon_sort_key)
     all_g = sorted({g for pt in pool for g in pt.groups})
     weakest_h = (
-        min(inc_h, key=inc_h.__getitem__)
+        min(inc_h, key=lambda h: (inc_h[h], _horizon_sort_key(h)))
         if inc_h
-        else (max(all_h) if all_h else None)
+        else (all_h[-1] if all_h else None)
     )
     weakest_g = min(inc_g, key=inc_g.__getitem__) if inc_g else (all_g[0] if all_g else None)
 
@@ -2052,31 +2197,62 @@ def build_structural_directives(
     max_local_seconds: float = 0.0,
     atlas: Any = None,
 ) -> list[str]:
-    """Generate domain-agnostic de-damping, residual-fitting, OOF-stacking, and Data-Atlas structural directives."""
+    """Generate domain-agnostic runtime black-box remediation and Data-Atlas structural directives."""
 
     directives: list[str] = []
-    has_attenuation = any("结构衰减提醒" in w for w in struct_warnings)
-    has_o_t2 = any("O(T²" in w for w in struct_warnings)
+    clean_warns = [str(w).strip() for w in struct_warnings if str(w).strip()]
+    has_o_t2 = any(("O(T²" in w or "O(T^2)" in w) for w in clean_warns)
+    has_unbatched_tabular = any("表格推理未批量化" in w for w in clean_warns)
+    has_tsfm_dropoff = any(("TSFM 预热后中断" in w or "tsfm_dropoff" in w) for w in clean_warns)
+    has_unused_future = any(("已知未来特征未使用" in w or "已知未来协变量未生效" in w) for w in clean_warns)
+    other_warns = [
+        w for w in clean_warns
+        if not (
+            "O(T²" in w
+            or "O(T^2)" in w
+            or "表格推理未批量化" in w
+            or "TSFM 预热后中断" in w
+            or "tsfm_dropoff" in w
+            or "已知未来特征未使用" in w
+            or "已知未来协变量未生效" in w
+        )
+    ]
     is_slow = has_o_t2 or max_local_seconds > 20.0
 
-    if has_attenuation:
-        directives.append(
-            "**去衰减 / 直接残差拟合与因果 OOF 凸堆叠算子**：检测到在任模板存在多层残差过度衰减，"
-            "新特征与新模型信号被显著压制。"
-            "请解除多层收缩，让新异构基学习器直接拟合 `(y − baseline)` 残差，"
-            "并在 `calibration_fit` 内部按时间前推折（OOF）用非负凸约束"
-            "（如 `scipy.optimize.nnls` 或网格单纯形）估计成员融合权重。"
-        )
     if is_slow:
         speed_note = (
             f"（当前单任务本地耗时 {max_local_seconds:.1f}s > 20s）"
             if max_local_seconds > 20.0
-            else "（存在 O(T²) 全量重算）"
+            else "（实测存在 O(T²) 推理复杂度）"
         )
         directives.append(
             f"**推理提速与 O(1) 尾部切片算子**{speed_note}：单步 `forecast()` 仅截取最大滞后所需的尾部窗口"
             "并降低不必要的在线重拟合频率，将单任务本地耗时压至 < 5s，"
             "以释放每代 3–5 轮 `screen_templates` 快速原型与堆叠试错空间。"
+        )
+    if has_unbatched_tabular:
+        directives.append(
+            "**表格推理批量化算子**（运行期黑盒遥测检出单步多次零散调用表格模型）："
+            "请将同句柄多目标/多时距特征合并为单次批量矩阵调用 `predict_tabular`，"
+            "多句柄场景改用 `predict_tabular_batch` 合并往返开销。"
+        )
+    if has_tsfm_dropoff:
+        directives.append(
+            "**解除 TSFM 预热熔断算子**（运行期检出第 1 步预热后后续起点 TSFM 调用骤降为 0）："
+            "请移除把首步冷启动/编译耗时计入熔断阈值的延迟熔断逻辑，仅保留异常回退。"
+        )
+    if has_unused_future:
+        directives.append(
+            "**已知未来协变量有效消费算子**（黑盒联合扰动检出 `max|Δy| = 0`）："
+            "请核查 `fit(history, future=...)` 与 `forecast(history, future=...)` 是否正确接入并消费"
+            "`spec['known_future_columns']` 与 `spec['future_pairings']`，避免未来已知信号被静默丢弃。"
+        )
+    if other_warns:
+        summary_txt = "；".join(w[:120] for w in other_warns[:2])
+        directives.append(
+            f"**运行期黑盒诊断整改与直接残差 OOF 堆叠算子**（检出告警：{summary_txt}）："
+            "请优先消除上述运行期/结构告警，让新特征与异构基学习器直接拟合 `(y − baseline)` 残差，"
+            "并在 `calibration_fit` 内部按时间前推折（OOF）用非负凸约束（如 `scipy.optimize.nnls`）估计融合权重。"
         )
 
     if atlas is not None:
@@ -2091,9 +2267,13 @@ def build_structural_directives(
             or {}
         )
         long_acfs = [
-            (int(h), v)
+            (hk, float(v))
             for h, v in h_acf.items()
-            if str(h).isdigit() and int(h) > 1 and isinstance(v, (int, float)) and v > 0.25
+            if (hk := _parse_horizon_key(h)) is not None
+            and _horizon_step_count(hk) > 1
+            and isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and v > 0.25
         ]
         if long_acfs:
             top_h, top_v = max(long_acfs, key=lambda kv: kv[1])
@@ -2484,8 +2664,13 @@ def render_pareto_section(
         if niche == "overall":
             leader_bits.append(f"综合最优 `{pt.label}`（{_effective_delta(pt):+.4f}）")
         elif niche.startswith("h="):
-            h = int(niche[2:])
-            leader_bits.append(f"{niche} 最优 `{pt.label}`（{pt.horizons[h]:+.4f}）")
+            h_raw = niche[2:]
+            h_key = _parse_horizon_key(h_raw)
+            h_val = pt.horizons.get(h_key) if h_key is not None else None
+            if h_val is None:
+                h_val = pt.horizons.get(h_raw)
+            if h_val is not None:
+                leader_bits.append(f"{niche} 最优 `{pt.label}`（{h_val:+.4f}）")
         elif niche.startswith("group:"):
             g = niche[6:]
             leader_bits.append(f"组 `{g}` 最优 `{pt.label}`（{pt.groups[g]:+.4f}）")

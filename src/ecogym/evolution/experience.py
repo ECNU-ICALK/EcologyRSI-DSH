@@ -251,6 +251,63 @@ def _parse_inline_list(raw: str) -> list[str]:
     return parts
 
 
+def _split_top_level_items(raw: str) -> list[str]:
+    """Split comma-separated YAML inline items outside single/double quotes without stripping quotes."""
+
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    escaped = False
+    for ch in raw:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and in_quote is not None:
+            buf.append(ch)
+            escaped = True
+            continue
+        if ch in ("'", '"'):
+            if in_quote is None:
+                in_quote = ch
+            elif in_quote == ch:
+                in_quote = None
+            buf.append(ch)
+        elif ch in (",", "，") and in_quote is None:
+            item = "".join(buf).strip()
+            if item:
+                parts.append(item)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _split_yaml_kv(text: str) -> tuple[str, str] | None:
+    """Split a YAML ``key: value`` entry on the first ``:`` outside single/double quotes."""
+
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_quote is not None:
+            escaped = True
+            continue
+        if ch in ("'", '"'):
+            if in_quote is None:
+                in_quote = ch
+            elif in_quote == ch:
+                in_quote = None
+        elif ch == ":" and in_quote is None:
+            return text[:idx], text[idx + 1 :]
+    return None
+
+
 def _parse_inline_map(raw: str) -> dict[str, str]:
     inner = raw.strip()
     if inner.startswith("{"):
@@ -261,10 +318,11 @@ def _parse_inline_map(raw: str) -> dict[str, str]:
     if not inner:
         return {}
     result: dict[str, str] = {}
-    for pair in _parse_inline_list(f"[{inner}]"):
-        if ":" not in pair:
+    for pair in _split_top_level_items(inner):
+        split = _split_yaml_kv(pair)
+        if split is None:
             continue
-        k, _, v = pair.partition(":")
+        k, v = split
         key = _strip_quotes(k)
         val = _strip_quotes(v)
         if key:
@@ -388,8 +446,9 @@ def parse_hypothesis(proposal_text: str | None) -> HypothesisSpec:
                 existing.append(item)
             continue
         if indent > 0 and current_key is not None:
-            if ":" in cleaned:
-                sk, _, sv = cleaned.partition(":")
+            split = _split_yaml_kv(cleaned)
+            if split is not None:
+                sk, sv = split
                 skey = _strip_quotes(sk)
                 sval = _strip_quotes(sv)
                 if skey:
@@ -1529,6 +1588,7 @@ def _check_expectations(
             return abs(actual) <= 0.0015
         return True
 
+    horizons_lower = {str(hk).lower(): hv for hk, hv in horizons.items()}
     for key, exp_dir in spec.expected_direction.items():
         if exp_dir not in ("+", "-", "0"):
             continue
@@ -1539,6 +1599,9 @@ def _check_expectations(
             label = "overall"
         elif key in horizons:
             actual = horizons[key]
+            label = f"h={key}"
+        elif key.lower() in horizons_lower:
+            actual = horizons_lower[key.lower()]
             label = f"h={key}"
         else:
             digits = key.strip().lower()

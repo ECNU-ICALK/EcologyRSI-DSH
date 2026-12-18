@@ -141,7 +141,7 @@ def exposure_key(bench: Bench, harness: str, stage: str, kind: str, *,
     return digest(body)
 
 
-def holdout_conditions(config: EvolveConfig) -> dict[str, Any]:
+def holdout_conditions(config: EvolveConfig, *, require_probes: bool | None = None) -> dict[str, Any]:
     """The model and budget of a run's holdout episodes: part of their exposure, so a version verified under
     other conditions runs again instead of reusing an episode that measured something else (on 2026-11-01 the
     seed's 4-minute deepseek-v4-flash episode on Sonoma, from the smoke run, stood in an 8-minute pjlab one)."""
@@ -152,6 +152,14 @@ def holdout_conditions(config: EvolveConfig) -> dict[str, Any]:
     mt = canonical_model_tools_conditions(config)
     if mt is not None:
         cond["model_tools"] = mt
+    if require_probes is None:
+        req = False
+        if getattr(config, "suite", None):
+            with contextlib.suppress(Exception):
+                req = bool(getattr(getattr(suite_spec(config.suite), "gates", None), "require_probes", False))
+    else:
+        req = bool(require_probes)
+    cond["require_probes"] = req
     return cond
 
 
@@ -176,6 +184,11 @@ def conditions_of(record: dict[str, Any]) -> dict[str, Any]:
         mt = canonical_model_tools_conditions(raw_mt)
         if mt is not None:
             cond["model_tools"] = mt
+    raw_rp = record.get("require_probes")
+    if raw_rp is None and isinstance(record.get("context"), dict):
+        raw_rp = record["context"].get("require_probes")
+    if raw_rp is not None:
+        cond["require_probes"] = bool(raw_rp)
     return cond
 
 
@@ -755,7 +768,8 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
     tasks = suite.tasks("holdout")
     if not tasks:
         raise ValueError(f"suite {suite.id} has no holdout tasks")
-    conditions = holdout_conditions(config)
+    req_probes = bool(getattr(getattr(suite, "gates", None), "require_probes", False))
+    conditions = holdout_conditions(config, require_probes=req_probes)
     expected_protocol = judge_protocol_for(config.model_tools_enabled)
     recorded = view["verification"]["holdout"] or {}
     version_list = versions(view)
@@ -863,6 +877,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                                     limits=config.limits, timeouts=config.timeouts,
                                     expert_until=expert_until,
                                     local_selection=config.local_selection,
+                                    require_probes=req_probes,
                                     model_tools_enabled=config.model_tools_enabled,
                                     model_pretrained_enabled=config.model_pretrained_enabled,
                                     model_training_enabled=config.model_training_enabled,
@@ -872,7 +887,8 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                                     model_train_seconds=config.model_train_seconds,
                                     model_max_trains_per_gen=config.model_max_trains_per_gen,
                                     context={"evolution": run_id, "role": HOLDOUT, "version": label,
-                                             "exposure": key, "attempt": attempt})
+                                             "exposure": key, "attempt": attempt,
+                                             **({"require_probes": True} if req_probes else {})})
             try:
                 ep_kwargs: dict[str, Any] = {"bench": benches[task.id], "cancel": cancel}
                 if model_context is not None:
@@ -1001,7 +1017,10 @@ def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str
     holdout = view["verification"]["holdout"] or {}
     validation = view["verification"]["sealed"].get("validation") or {}
     config = EvolveConfig.from_dict(view["config"])
-    expected = holdout_conditions(config)
+    expected = holdout_conditions(
+        config,
+        require_probes=bool(getattr(getattr(suite, "gates", None), "require_probes", False)),
+    )
     expected_protocol = judge_protocol_for(config.model_tools_enabled)
     mt_cond = canonical_model_tools_conditions(config)
     train = [task.id for task in suite.tasks("train")]
@@ -1087,6 +1106,7 @@ def _ran_under(conditions: dict[str, Any], expected: dict[str, Any]) -> bool:
     return (conditions["minutes"] == expected["minutes"] and conditions["tokens"] == expected["tokens"]
             and conditions.get("local_selection") == expected.get("local_selection")
             and conditions.get("model_tools") == expected.get("model_tools")
+            and bool(conditions.get("require_probes", False)) == bool(expected.get("require_probes", False))
             and (expected["model"] is None or conditions["model"] == expected["model"]))
 
 

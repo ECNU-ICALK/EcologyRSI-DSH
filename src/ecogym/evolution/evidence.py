@@ -67,6 +67,7 @@ from ..kernel.canonical import finite_float, is_finite
 from ..kernel.ledger import Ledger
 from .experience import build_experience_artifacts, episode_note_veracity_badge
 from .fold import SCORED_STATUSES, fold, round_episodes
+from .pareto import HorizonKey, _horizon_sort_key, _parse_horizon_key
 
 FINAL_REPORT_LIMIT = 6000
 NOTE_LIMIT = 1200
@@ -1764,6 +1765,7 @@ def triage(
     target_count: int = 0,
     local_evals: Mapping[str, Any] | None = None,
     season_by_task: Mapping[str, int] | None = None,
+    task_steps: Mapping[str, str] | None = None,
     template_scores: Mapping[tuple[str, str], float] | None = None,
     innovation_entries: Sequence[Mapping[str, Any]] | None = None,
     generation: int | None = None,
@@ -1773,11 +1775,69 @@ def triage(
     seen_eps: set[str] = set()
     seen_fast: set[tuple[str, str, str]] = set()
     scored_items: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    fast_horizon_skills: dict[int, list[float]] = {}
-    fast_inc_horizon_skills: dict[int, list[float]] = {}
+    fast_horizon_skills: dict[HorizonKey, list[float]] = {}
+    fast_inc_horizon_skills: dict[HorizonKey, list[float]] = {}
     fast_inc_judge_secs: list[float] = []
     incumbent = str(view.get("incumbent") or "")
     unconfirmed_judge = 0
+
+    step_by_task: dict[str, str] = {}
+    suite_meta = view.get("suite")
+    if isinstance(suite_meta, Mapping) and isinstance(suite_meta.get("task_steps"), Mapping):
+        for tid, raw_st in suite_meta["task_steps"].items():
+            st = str(raw_st or "").strip()
+            if tid and st:
+                step_by_task[str(tid)] = st
+    if local_evals:
+        for tid, ev in local_evals.items():
+            origins_obj = getattr(getattr(ev, "stage", None), "origins", None)
+            st = str(getattr(getattr(origins_obj, "_frame", None), "step", "") or "").strip()
+            if tid and st:
+                step_by_task[str(tid)] = st
+    has_prefixed_keys = False
+    for round_ in view.get("rounds") or ():
+        for cand in round_.get("candidates") or ():
+            dec = cand.get("decision") or {}
+            if isinstance(dec, Mapping):
+                h_map_scan = dec.get("horizons") or {}
+                if isinstance(h_map_scan, Mapping) and any(":" in str(k) for k in h_map_scan):
+                    has_prefixed_keys = True
+        for item in round_episodes(round_):
+            tid_s = str(item.get("task") or "")
+            st = str(item.get("step") or "").strip()
+            if tid_s and st and tid_s not in step_by_task:
+                step_by_task[tid_s] = st
+            ih = item.get("horizons") or {}
+            if isinstance(ih, Mapping) and any(":" in str(k) for k in ih):
+                has_prefixed_keys = True
+    for rec in records.values():
+        if not isinstance(rec, Mapping):
+            continue
+        tid_s = str(rec.get("task_id") or "")
+        st = str(rec.get("step") or (rec.get("bench") or {}).get("step") or "").strip()
+        if tid_s and st and tid_s not in step_by_task:
+            step_by_task[tid_s] = st
+    if task_steps:
+        for tid, raw_st in task_steps.items():
+            st = str(raw_st or "").strip()
+            if tid and st:
+                step_by_task[str(tid)] = st
+
+    distinct_steps = {st for st in step_by_task.values() if st}
+    multi_unit = len(distinct_steps) > 1 or has_prefixed_keys
+
+    def _qualify_h(raw_h: Any, task_id: str, step_hint: str = "") -> HorizonKey | None:
+        pk = _parse_horizon_key(raw_h)
+        if pk is None:
+            return None
+        if isinstance(pk, int) and multi_unit:
+            unit = step_hint.strip() or step_by_task.get(task_id, "")
+            if unit:
+                return f"{unit}:{pk}"
+            if len(distinct_steps) > 1:
+                return f"step:{pk}"
+        return pk
+
     for round_ in view.get("rounds") or ():
         for item in round_episodes(round_):
             if item.get("fast_track"):
@@ -1794,25 +1854,36 @@ def triage(
                             and np.isfinite(item["seconds"])
                         ):
                             fast_inc_judge_secs.append(float(item["seconds"]))
+                        tid_s = str(item.get("task") or "")
+                        ep_step = str(item.get("step") or "").strip()
                         raw_cells = item.get("cells") or ()
                         raw_horizons = item.get("horizons") or {}
                         if raw_cells:
                             for cell in raw_cells:
-                                _, _, h_str = str(cell.get("cell") or "").rpartition("@")
+                                _, sep, h_str = str(cell.get("cell") or "").rpartition("@")
                                 skill = cell.get("skill")
-                                if h_str.isdigit() and isinstance(skill, (int, float)) and np.isfinite(skill):
-                                    h = int(h_str)
-                                    fast_horizon_skills.setdefault(h, []).append(float(skill))
+                                hk = _qualify_h(h_str, tid_s, ep_step) if sep else None
+                                if (
+                                    hk is not None
+                                    and isinstance(skill, (int, float))
+                                    and not isinstance(skill, bool)
+                                    and np.isfinite(skill)
+                                ):
+                                    fast_horizon_skills.setdefault(hk, []).append(float(skill))
                                     if item.get("harness") == incumbent:
-                                        fast_inc_horizon_skills.setdefault(h, []).append(float(skill))
+                                        fast_inc_horizon_skills.setdefault(hk, []).append(float(skill))
                         elif isinstance(raw_horizons, Mapping):
                             for h_key, val in raw_horizons.items():
-                                h_str = str(h_key)
-                                if h_str.isdigit() and isinstance(val, (int, float)) and np.isfinite(val):
-                                    h = int(h_str)
-                                    fast_horizon_skills.setdefault(h, []).append(float(val))
+                                hk = _qualify_h(h_key, tid_s, ep_step)
+                                if (
+                                    hk is not None
+                                    and isinstance(val, (int, float))
+                                    and not isinstance(val, bool)
+                                    and np.isfinite(val)
+                                ):
+                                    fast_horizon_skills.setdefault(hk, []).append(float(val))
                                     if item.get("harness") == incumbent:
-                                        fast_inc_horizon_skills.setdefault(h, []).append(float(val))
+                                        fast_inc_horizon_skills.setdefault(hk, []).append(float(val))
                 continue
             ep = item.get("episode")
             if not ep or ep in seen_eps:
@@ -1928,7 +1999,10 @@ def triage(
                       "| 预报时距 | 在任版本均分 | 全部评测均分 | 样本数 |", "|---|---|---|---|"]
             ordered_h = sorted(
                 fast_horizon_skills,
-                key=lambda h: float(np.mean(fast_inc_horizon_skills.get(h) or fast_horizon_skills[h])),
+                key=lambda h: (
+                    float(np.mean(fast_inc_horizon_skills.get(h) or fast_horizon_skills[h])),
+                    _horizon_sort_key(h),
+                ),
             )
             for h in ordered_h:
                 inc_v = _mean(fast_inc_horizon_skills.get(h, []))
@@ -1943,8 +2017,8 @@ def triage(
     # (missed_gain, kind_tag, item, record, start_local, max_eval)
     sub_loss: list[tuple[float, str, dict[str, Any], dict[str, Any], float | None, float | None]] = []
     overfits: list[tuple[float, dict[str, Any], dict[str, Any], float, float]] = []
-    horizon_skills: dict[int, list[float]] = {h: list(vals) for h, vals in fast_horizon_skills.items()}
-    inc_horizon_skills: dict[int, list[float]] = {h: list(vals) for h, vals in fast_inc_horizon_skills.items()}
+    horizon_skills: dict[HorizonKey, list[float]] = {h: list(vals) for h, vals in fast_horizon_skills.items()}
+    inc_horizon_skills: dict[HorizonKey, list[float]] = {h: list(vals) for h, vals in fast_inc_horizon_skills.items()}
     rescued = 0
     hooked = 0
     aborts = 0
@@ -1965,14 +2039,21 @@ def triage(
         if hit_timeout:
             timeouts += 1
 
+        tid_ep = str(item.get("task") or record.get("task_id") or "")
+        ep_step = str(item.get("step") or record.get("step") or "").strip()
         for cell in scored.get("cells") or ():
-            _, _, h_str = str(cell.get("cell") or "").rpartition("@")
+            _, sep, h_str = str(cell.get("cell") or "").rpartition("@")
             skill = cell.get("skill")
-            if h_str.isdigit() and isinstance(skill, (int, float)) and np.isfinite(skill):
-                h = int(h_str)
-                horizon_skills.setdefault(h, []).append(float(skill))
+            hk = _qualify_h(h_str, tid_ep, ep_step) if sep else None
+            if (
+                hk is not None
+                and isinstance(skill, (int, float))
+                and not isinstance(skill, bool)
+                and np.isfinite(skill)
+            ):
+                horizon_skills.setdefault(hk, []).append(float(skill))
                 if item.get("harness") == incumbent:
-                    inc_horizon_skills.setdefault(h, []).append(float(skill))
+                    inc_horizon_skills.setdefault(hk, []).append(float(skill))
 
         start_raw = ((record.get("start") or {}).get("local") or {}).get("score")
         start_local = float(start_raw) if isinstance(start_raw, (int, float)) and np.isfinite(start_raw) else None
@@ -2062,7 +2143,13 @@ def triage(
     if horizon_skills:
         lines += ["", "### 分时距隐藏期瓶颈（由弱到强）", "",
                   "| 预报时距 | 在任版本均分 | 全部回合均分 | 样本数 |", "|---|---|---|---|"]
-        ordered_h = sorted(horizon_skills, key=lambda h: float(np.mean(inc_horizon_skills.get(h) or horizon_skills[h])))
+        ordered_h = sorted(
+            horizon_skills,
+            key=lambda h: (
+                float(np.mean(inc_horizon_skills.get(h) or horizon_skills[h])),
+                _horizon_sort_key(h),
+            ),
+        )
         for h in ordered_h:
             inc_v = _mean(inc_horizon_skills.get(h, []))
             all_v = _mean(horizon_skills[h])
@@ -3039,6 +3126,7 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                    target_count: int = 0,
                    local_evals: Mapping[str, Any] | None = None,
                    season_by_task: Mapping[str, int] | None = None,
+                   task_steps: Mapping[str, str] | None = None,
                    data_atlas_md: str = "",
                    diversity: Mapping[str, Any] | None = None,
                    task_groups: Mapping[str, str] | None = None,
@@ -3270,7 +3358,7 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
     triage_md = triage(
         view, records, names, harnesses=harness_map, transcripts_by_ep=transcripts_by_ep,
         target_count=target_count, local_evals=local_evals, season_by_task=season_by_task,
-        template_scores=tpl_scores, innovation_entries=innovation_entries,
+        task_steps=task_steps, template_scores=tpl_scores, innovation_entries=innovation_entries,
     )
     if innovation_entries:
         triage_md += (

@@ -212,6 +212,22 @@ TEMPLATE_ATTRIBUTION_SECONDS = 600.0
 TEMPLATE_ATTRIBUTION_SECONDS_MODELS = 1200.0
 _MODEL_BROKER_REF_LOCK = threading.Lock()
 _ACTIVE_MODEL_RUNS = 0
+
+
+def _call_judge_program(
+    fn: Any,
+    *args: Any,
+    check_runtime_diagnostics: bool,
+    **kwargs: Any,
+) -> tuple[dict[str, Any], Any]:
+    """Call ``judge_program`` with explicit ``check_runtime_diagnostics`` while tolerating legacy mock signatures."""
+
+    try:
+        return fn(*args, check_runtime_diagnostics=check_runtime_diagnostics, **kwargs)
+    except TypeError as exc:
+        if "check_runtime_diagnostics" not in str(exc):
+            raise
+        return fn(*args, **kwargs)
 # ``auto_fast_track``: VOI-based automatic fast-track gate using paired UCB over recent agent-round
 # ``episode_over_template`` gains (triggers when ``UCB < gates.min_delta`` AND template keep rate
 # >= ``AUTO_FAST_TRACK_MIN_KEEP``). Falls back to ``AUTO_FAST_TRACK_FALLBACK_KEEP`` only when
@@ -1559,13 +1575,15 @@ class Evolution:
                     else:
                         try:
                             extra = {"model_context": model_context} if model_context is not None else {}
-                            _, fresh_ev = judge_program(
+                            _, fresh_ev = _call_judge_program(
+                                judge_program,
                                 bench,
                                 resolved_prog,
                                 SCORED_STAGE,
                                 runtime,
                                 limits=self.config.limits,
                                 cancel=self.cancel,
+                                check_runtime_diagnostics=False,
                                 **extra,
                             )
                             eval_for_diag = fresh_ev
@@ -2791,10 +2809,21 @@ class Evolution:
             capped = replace(limits, total_seconds=seconds, fit_seconds=min(limits.fit_seconds, seconds),
                              forecast_seconds=min(limits.forecast_seconds, seconds))
             try:
-                judge_kwargs: dict[str, Any] = {"limits": capped, "cancel": self.cancel}
+                judge_kwargs: dict[str, Any] = {
+                    "limits": capped,
+                    "cancel": self.cancel,
+                }
                 if model_context is not None:
                     judge_kwargs["model_context"] = model_context
-                report, evaluation = judge_program(bench, template, SCORED_STAGE, runtime, **judge_kwargs)
+                report, evaluation = _call_judge_program(
+                    judge_program,
+                    bench,
+                    template,
+                    SCORED_STAGE,
+                    runtime,
+                    check_runtime_diagnostics=False,
+                    **judge_kwargs,
+                )
             except Cancelled:
                 raise
             except (OSError, ValueError, RuntimeError) as error:
@@ -4918,8 +4947,15 @@ class Evolution:
                 program_dir.mkdir()
                 try:
                     prog_digest = snapshot_program(harness.root / "template", program_dir)
+                    def _scored_judge(*j_args: Any, **j_kwargs: Any) -> tuple[dict[str, Any], Any]:
+                        return _call_judge_program(
+                            judge_program, *j_args, check_runtime_diagnostics=False, **j_kwargs
+                        )
+
                     judge_kwargs: dict[str, Any] = {
-                        "limits": self.config.limits, "cancel": self.cancel, "judge": judge_program,
+                        "limits": self.config.limits,
+                        "cancel": self.cancel,
+                        "judge": _scored_judge,
                     }
                     if model_context is not None:
                         judge_kwargs["model_context"] = model_context
@@ -4994,6 +5030,7 @@ class Evolution:
             pred_path = out_dir / f"{label}-{task.id.replace(':', '_').replace('/', '_')}.npz"
             save_predictions(pred_path, bench, evaluation)
             pred_digest = file_digest(pred_path)
+            ft_step = str(getattr(getattr(bench, "frame", None), "step", "") or "").strip()
             entry.update({
                 "status": "finished",
                 "score": report["score"],
@@ -5007,6 +5044,7 @@ class Evolution:
                 "score_rejudged": "rejudged" in report,
                 "score_limits_match": True,
                 "seconds": report["seconds"],
+                **({"step": ft_step} if ft_step else {}),
                 "horizons": {
                     str(h): round(float(val), 4)
                     for h, val in report_horizon_scores(report).items()
@@ -5429,13 +5467,13 @@ def _t_upper_crit_95(df: int) -> float:
 
 
 def _recent_template_attribution_voi(
-    view: Mapping[str, Any], *, min_tasks: int = 2
+    view: Mapping[str, Any], *, min_tasks: int = 2, min_episodes: int = 1
 ) -> dict[str, Any] | None:
     """Compute paired Value-of-Information (VOI) statistics over per-task ``episode_over_template`` gains
     from the most recent finished agent round(s) measuring the current incumbent.
 
-    Returns ``{"n", "mean_tpl", "mean_over", "se", "ucb", "keep_rate"}`` or ``None`` when fewer than
-    ``min_tasks`` paired tasks are available.
+    Returns ``{"n", "n_episodes", "mean_tpl", "mean_over", "se", "ucb", "keep_rate"}`` or ``None`` when
+    fewer than ``min_tasks`` paired tasks or fewer than ``min_episodes`` usable arm episodes are available.
     """
 
     incumbent = view.get("incumbent")
@@ -5462,6 +5500,10 @@ def _recent_template_attribution_voi(
             if target_arm is not None:
                 break
         if target_arm is None:
+            continue
+        usable_eps = [e for e in agents if usable(e)]
+        arm_eps = [e for e in usable_eps if matched_harness and e.get("harness") == matched_harness] or usable_eps
+        if len(arm_eps) < max(1, int(min_episodes)):
             continue
         tasks_map = target_arm.get("tasks")
         if not isinstance(tasks_map, Mapping):
@@ -5499,8 +5541,6 @@ def _recent_template_attribution_voi(
         else:
             se = 0.0
             ucb = mean_over
-        usable_eps = [e for e in agents if usable(e)]
-        arm_eps = [e for e in usable_eps if matched_harness and e.get("harness") == matched_harness] or usable_eps
         keep_rate = (
             sum(1 for e in arm_eps if e.get("scored_start")) / len(arm_eps)
             if arm_eps
@@ -5508,6 +5548,7 @@ def _recent_template_attribution_voi(
         )
         return {
             "n": n,
+            "n_episodes": len(arm_eps),
             "mean_tpl": mean_tpl,
             "mean_over": mean_over,
             "se": se,
@@ -5618,9 +5659,15 @@ def _auto_fast_track_status(
             f"{med_s / max_episode_seconds:.0%}，为避免全回合探针大面积超时，保持快速通道并优先优化模板推理速度）"
         )
     keep = _recent_template_keep_rate(dict(view), min_episodes=min_episodes)
-    voi = _recent_template_attribution_voi(view, min_tasks=2)
+    voi = _recent_template_attribution_voi(view, min_tasks=2, min_episodes=min_episodes)
     if voi is not None:
-        eff_keep = float(voi["keep_rate"]) if voi.get("keep_rate") is not None else keep
+        if int(voi.get("n_episodes") or 0) < max(1, int(min_episodes)):
+            return False, ""
+        eff_keep = (
+            min(keep, float(voi["keep_rate"]))
+            if voi.get("keep_rate") is not None
+            else keep
+        )
         if eff_keep >= AUTO_FAST_TRACK_MIN_KEEP and voi["ucb"] < float(min_delta):
             return (
                 True,

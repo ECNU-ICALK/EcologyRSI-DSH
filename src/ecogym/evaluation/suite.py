@@ -438,22 +438,38 @@ def evaluate_probe_gate(
     )
 
 
-_DIAGNOSTIC_ERROR_COUNT_PREFIXES = ("n_viol", "n_fail", "n_err", "n_clip", "n_bad")
+_DIAGNOSTIC_ERROR_COUNT_PREFIXES = (
+    "n_viol",
+    "n_fail",
+    "n_err",
+    "n_clip",
+    "n_bad",
+    "n_anom",
+    "n_miss",
+    "n_nan",
+    "n_inf",
+    "n_out",
+    "n_exceed",
+    "n_breach",
+    "n_neg",
+    "n_skip",
+)
 
 
 def _is_empty_diagnostic_block(node: Mapping[str, Any]) -> bool:
-    """Return True when a diagnostic block reports zero evaluated samples via ``n`` or a generic ``n_*`` count."""
+    """Return True when a diagnostic block reports zero evaluated samples via ``n`` or denominator ``n_*`` counts."""
 
     if "n" in node:
         raw_n = node.get("n")
         return isinstance(raw_n, (int, float)) and not isinstance(raw_n, bool) and raw_n <= 0
+    denom_counts: list[float] = []
     for key, raw_n in node.items():
-        skey = str(key)
+        skey = str(key).lower()
         if not skey.startswith("n_") or any(skey.startswith(pfx) for pfx in _DIAGNOSTIC_ERROR_COUNT_PREFIXES):
             continue
-        if isinstance(raw_n, (int, float)) and not isinstance(raw_n, bool) and raw_n <= 0:
-            return True
-    return False
+        if isinstance(raw_n, (int, float)) and not isinstance(raw_n, bool):
+            denom_counts.append(float(raw_n))
+    return bool(denom_counts) and all(val <= 0.0 for val in denom_counts)
 
 
 def _collect_pre_clip_violation_rates(node: Any, rates: list[float]) -> None:

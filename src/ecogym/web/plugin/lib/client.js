@@ -1906,7 +1906,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
 
     function decisionBreakdown(decision) {
       const groups = Object.entries(decision.groups || {}).map(([name, item]) => `${name} ${signed(item.delta, 4)}`);
-      const horizons = Object.entries(decision.horizons || {}).map(([step, value]) => `${step} 步 ${signed(value, 4)}`);
+      const horizons = Object.entries(decision.horizons || {}).map(([step, value]) => {
+        const label = /^\d+$/.test(String(step)) ? `${step} 步` : String(step);
+        return `${label} ${signed(value, 4)}`;
+      });
       return groups.length || horizons.length ? h("div", { className: "eg-faint" },
         groups.length ? h("div", null, `数据组均值 ${groups.join(" · ")}`) : null,
         horizons.length ? h("div", null, `分时距增益 ${horizons.join(" · ")}`) : null) : null;

@@ -191,6 +191,9 @@ from .experience import (
     summarize_screen_batch,
 )
 from .pareto import (
+    HorizonKey,
+    _horizon_sort_key,
+    _parse_horizon_key,
     behavior_distance,
     build_island_table,
     build_structural_directives,
@@ -207,6 +210,22 @@ from .pareto import (
     select_stepping_stone_parent,
     unused_ml_families,
 )
+
+
+def _call_judge_program(
+    fn: Any,
+    *args: Any,
+    check_runtime_diagnostics: bool,
+    **kwargs: Any,
+) -> tuple[dict[str, Any], Any]:
+    """Call ``judge_program`` forwarding ``check_runtime_diagnostics`` while tolerating legacy mock signatures."""
+
+    try:
+        return fn(*args, check_runtime_diagnostics=check_runtime_diagnostics, **kwargs)
+    except TypeError as exc:
+        if "check_runtime_diagnostics" not in str(exc):
+            raise
+        return fn(*args, **kwargs)
 
 
 def _call_search_hf_hub(
@@ -257,6 +276,8 @@ def _execute_search_hf_hub(
     limit: int = 5,
     extra: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    if web_search_disabled():
+        raise ToolError("search_hf_hub is disabled because ECOGYM_DISABLE_WEB_SEARCH is set")
     q = str(query or "").strip()
     ptag = str(pipeline_tag or "").strip()
     rid = str(repo_id or "").strip()
@@ -284,6 +305,8 @@ def _execute_search_pypi(
     limit: int = 5,
     extra: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    if web_search_disabled():
+        raise ToolError("search_pypi is disabled because ECOGYM_DISABLE_WEB_SEARCH is set")
     pkg = str(package_name or "").strip()
     q = str(query or "").strip()
     if not (pkg or q):
@@ -1225,13 +1248,32 @@ def archive_readme(
                                                                           for item in tasks)
         stack = everywhere and candidate.get("status") not in ("adopted", "passed", "relay_screened")
         horizons = decision.get("horizons") or {}
-        parsed_h = sorted((int(k), float(v)) for k, v in horizons.items() if str(k).isdigit()
-                          and isinstance(v, (int, float)))
+        parsed_h = sorted(
+            (
+                (hk, float(v))
+                for k, v in horizons.items()
+                if (hk := _parse_horizon_key(k)) is not None
+                and isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(float(v))
+            ),
+            key=lambda kv: _horizon_sort_key(kv[0]),
+        )
+        # Longest horizon per step unit (for single-unit suites this is simply the single largest horizon)
+        longest_by_unit: dict[str, tuple[HorizonKey, float]] = {}
+        for hk, hv in parsed_h:
+            u_key = hk.rpartition(":")[0] if isinstance(hk, str) and ":" in hk else ""
+            longest_by_unit[u_key] = (hk, hv)
+        best_long = (
+            max(longest_by_unit.values(), key=lambda kv: (kv[1], _horizon_sort_key(kv[0])))
+            if longest_by_unit
+            else None
+        )
         long_stone = (not stack and candidate.get("status") not in ("adopted", "passed")
-                      and bool(parsed_h) and parsed_h[-1][1] >= 0.005
+                      and best_long is not None and best_long[1] >= 0.005
                       and isinstance(decision.get("delta"), (int, float)) and decision["delta"] > -0.01)
         badge = "★ " if stack else "◇ " if long_stone else ""
-        h_note = f"（h={parsed_h[-1][0]} {parsed_h[-1][1]:+.4f}）" if long_stone else ""
+        h_note = f"（h={best_long[0]} {best_long[1]:+.4f}）" if (long_stone and best_long is not None) else ""
         result = ((badge + f"Δ {decision['delta']:+.4f}，{decision.get('reason')}{h_note}"
                   + ("（采纳）" if candidate.get("status") == "adopted" else ""))
                   if isinstance(decision.get("delta"), (int, float)) else "起点版本" if label == "seed" else "–")
@@ -2873,7 +2915,7 @@ class EvolverTools:
                         self.train_standalone_model,
                     )
                 )
-        if self.web_search or self._model_acquire_enabled():
+        if (self.web_search or self._model_acquire_enabled()) and not web_search_disabled():
             tools.extend(_registry_search_tools(check_open=self._open, extra=self._clock_hint))
         return tools
 
@@ -4221,6 +4263,16 @@ class EvolverTools:
                 ]
                 cand_mean = float(sum(ok_scores) / len(ok_scores)) if ok_scores else None
                 inc_mean = float(sum(ref_scores) / len(ref_scores)) if ref_scores else None
+                cand_evals_map = cand_evals or {}
+                fut_benches = (
+                    [
+                        b for b in all_benches
+                        if getattr(b.task, "known_future_roles", ())
+                        and (b.task.id in cand_evals_map or b.task.id in reports)
+                    ]
+                    if (predictor_changed and (staging / "template" / "predictor.py").is_file())
+                    else []
+                )
                 warnings.extend(template_warnings(
                     reports, reference, main=self.smoke.task.id,
                     predictor_changed=predictor_changed,
@@ -4229,40 +4281,44 @@ class EvolverTools:
                     target_count=len(getattr(self.smoke.task, "targets", ())),
                     mode_b=self._model_tools_enabled(),
                     evals_map=cand_evals,
+                    include_future_sensitivity=not bool(fut_benches),
                 ))
-                if predictor_changed and (staging / "template" / "predictor.py").is_file():
-                    cand_evals_map = cand_evals or {}
-                    fut_benches = [
-                        b for b in all_benches
-                        if getattr(b.task, "known_future_roles", ())
-                        and (b.task.id in cand_evals_map or b.task.id in reports)
-                    ]
-                    if fut_benches:
-                        inline_unused: list[str] = []
-                        fallback_benches: list[Bench] = []
-                        for fb in fut_benches:
-                            tid = fb.task.id
-                            fsens = (reports.get(tid) or {}).get("future_sensitivity")
-                            if isinstance(fsens, Mapping) and bool(fsens.get("checked")):
-                                if bool(fsens.get("future_ignored")):
-                                    inline_unused.append(tid)
-                            elif tid in cand_evals_map:
-                                fallback_benches.append(fb)
-                        if inline_unused:
+                if fut_benches:
+                    inline_unused: list[str] = []
+                    fallback_benches: list[Bench] = []
+                    for fb in fut_benches:
+                        tid = fb.task.id
+                        fsens = (reports.get(tid) or {}).get("future_sensitivity")
+                        if isinstance(fsens, Mapping) and bool(fsens.get("checked")):
+                            if bool(fsens.get("future_ignored")):
+                                inline_unused.append(tid)
+                        elif tid in cand_evals_map:
+                            fallback_benches.append(fb)
+                    fb_warns = (
+                        probe_future_sensitivity_warnings(
+                            fallback_benches,
+                            staging / "template",
+                            LOCAL_STAGE,
+                            self.runtime,
+                            limits=self.limits,
+                            evals_map=cand_evals_map,
+                            cancel=self._judge_cancel,
+                            model_context=self.model_context if self._model_tools_enabled() else None,
+                        )
+                        if fallback_benches
+                        else []
+                    )
+                    if inline_unused:
+                        if fb_warns:
+                            extra_tids = [
+                                fb.task.id for fb in fallback_benches
+                                if any(fb.task.id in w for w in fb_warns) and fb.task.id not in inline_unused
+                            ]
+                            warnings.extend(_format_future_sensitivity_warning([*inline_unused, *extra_tids]))
+                        else:
                             warnings.extend(_format_future_sensitivity_warning(inline_unused))
-                        if fallback_benches:
-                            warnings.extend(
-                                probe_future_sensitivity_warnings(
-                                    fallback_benches,
-                                    staging / "template",
-                                    LOCAL_STAGE,
-                                    self.runtime,
-                                    limits=self.limits,
-                                    evals_map=cand_evals_map,
-                                    cancel=self._judge_cancel,
-                                    model_context=self.model_context if self._model_tools_enabled() else None,
-                                )
-                            )
+                    elif fb_warns:
+                        warnings.extend(fb_warns)
                 task_ids = [bench.task.id for bench in all_benches]
                 sig = _template_signature(reports, task_ids)
                 checked_tpl_sig = sig
@@ -4677,8 +4733,16 @@ class EvolverTools:
             shutil.rmtree(program, ignore_errors=True)
             shutil.copytree(template, program)
             try:
-                report, evaluation = judge_program(
-                    benches[index], program, stage, self.runtime, limits=local_limits, cancel=cancel, **judge_extra
+                report, evaluation = _call_judge_program(
+                    judge_program,
+                    benches[index],
+                    program,
+                    stage,
+                    self.runtime,
+                    limits=local_limits,
+                    cancel=cancel,
+                    check_runtime_diagnostics=(stage == LOCAL_STAGE),
+                    **judge_extra,
                 )
             except Cancelled:
                 if budget_event is not None and budget_event.is_set() and not _parent_cancelled():
@@ -5673,7 +5737,11 @@ class EvolverTools:
             )
         finally:
             shutil.rmtree(folder, ignore_errors=True)
-        res = self._screen_result(name, reports, reference, task_groups=task_groups)
+        task_steps = {
+            b.task.id: str(getattr(getattr(b, "frame", None), "step", "") or "").strip()
+            for b in active
+        }
+        res = self._screen_result(name, reports, reference, task_groups=task_groups, task_steps=task_steps)
         if cand_dig:
             res["template_digest"] = cand_dig[:12]
         res["cached"] = bool(was_cached)
@@ -5704,10 +5772,23 @@ class EvolverTools:
         reference: dict[str, dict[str, Any]],
         *,
         task_groups: Mapping[str, str] | None = None,
+        task_steps: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         tasks, failed = {}, []
-        horizon_deltas: dict[int, list[float]] = {}
+        horizon_deltas: dict[HorizonKey, list[float]] = {}
         group_deltas: dict[str, list[float]] = {}
+        step_by_task: dict[str, str] = {}
+        for tid, rep in reports.items():
+            ref_t = reference.get(tid) or {}
+            st = str(
+                (task_steps or {}).get(tid)
+                or (rep.get("step") if isinstance(rep, Mapping) else "")
+                or (ref_t.get("step") if isinstance(ref_t, Mapping) else "")
+                or ""
+            ).strip()
+            if st:
+                step_by_task[tid] = st
+        multi_unit = len({st for st in step_by_task.values() if st}) > 1
         for task, report in reports.items():
             ref_task = reference.get(task) or {}
             incumbent = ref_task.get("score")
@@ -5715,12 +5796,23 @@ class EvolverTools:
             score = report["score"] if ok else None
             cand_h = report_horizon_scores(report) if ok else {}
             ref_h = ref_task.get("horizons") or (report_horizon_scores(ref_task) if ref_task.get("cells") else {})
+            unit = step_by_task.get(task, "")
             task_h_delta = {}
             for h, c_val in sorted(cand_h.items()):
-                if h in ref_h and isinstance(ref_h[h], float):
-                    d_val = c_val - ref_h[h]
-                    task_h_delta[str(h)] = round(d_val, 4)
-                    horizon_deltas.setdefault(h, []).append(d_val)
+                ref_val = ref_h.get(h)
+                if ref_val is None:
+                    ref_val = ref_h.get(str(h))
+                if ref_val is None and unit:
+                    ref_val = ref_h.get(f"{unit}:{h}")
+                if (
+                    isinstance(ref_val, (int, float))
+                    and not isinstance(ref_val, bool)
+                    and math.isfinite(float(ref_val))
+                ):
+                    d_val = c_val - float(ref_val)
+                    agg_key: HorizonKey = f"{unit or 'step'}:{h}" if multi_unit else h
+                    task_h_delta[str(agg_key)] = round(d_val, 4)
+                    horizon_deltas.setdefault(agg_key, []).append(d_val)
             task_delta = score - incumbent if isinstance(score, float) and isinstance(incumbent, float) else None
             if task_delta is not None and task_groups and task in task_groups:
                 group_deltas.setdefault(task_groups[task], []).append(task_delta)
@@ -5743,7 +5835,10 @@ class EvolverTools:
             return {"name": name, "status": "failed", "problem": "；".join(failed[:3]), "tasks": tasks}
         values = [item["score"] for item in tasks.values()]
         deltas = [item["delta"] for item in tasks.values() if item["delta"] is not None]
-        mean_horizons = {str(h): round(float(sum(vals) / len(vals)), 4) for h, vals in sorted(horizon_deltas.items())}
+        mean_horizons = {
+            str(h): round(float(sum(vals) / len(vals)), 4)
+            for h, vals in sorted(horizon_deltas.items(), key=lambda kv: _horizon_sort_key(kv[0]))
+        }
         out: dict[str, Any] = {
             "name": name,
             "status": "ok",
@@ -5818,9 +5913,13 @@ class EvolverTools:
                 reports = self._judge_template(template, folder, run_probes=False)
                 self._screened += 1
                 self._variant_seconds.append(clock.now() - started)
+                method_steps = {
+                    b.task.id: str(getattr(getattr(b, "frame", None), "step", "") or "").strip()
+                    for b in self._all_benches()
+                }
                 result = {"source": source, "status": "evaluated", "method": method.describe(),
                           "template_digest": template_id,
-                          "result": self._screen_result(method.id, reports, reference)}
+                          "result": self._screen_result(method.id, reports, reference, task_steps=method_steps)}
                 self.method_probes.append(result)
                 if variant:
                     self._open()
@@ -6441,6 +6540,37 @@ class EvolverTools:
         )
 
         if is_sequence:
+            def _coerce_seg(raw_seg: Any, n_rows: int) -> np.ndarray | None:
+                if raw_seg is None:
+                    return None
+                s_arr = np.asarray(raw_seg).ravel()
+                if s_arr.shape[0] != n_rows:
+                    return None
+                if np.issubdtype(s_arr.dtype, np.integer) and not np.issubdtype(s_arr.dtype, np.bool_):
+                    return np.asarray(s_arr, dtype=np.int64).copy()
+                if np.issubdtype(s_arr.dtype, np.floating):
+                    ok = (
+                        np.isfinite(s_arr)
+                        & (s_arr >= -9223372036854774784.0)
+                        & (s_arr <= 9223372036854774784.0)
+                    )
+                    return np.where(ok, s_arr, -1.0).astype(np.int64)
+                out_seg = np.full(n_rows, -1, dtype=np.int64)
+                for i, v in enumerate(s_arr.tolist()):
+                    if v is None or isinstance(v, bool):
+                        continue
+                    try:
+                        if isinstance(v, int):
+                            if -9223372036854775808 <= v <= 9223372036854775807:
+                                out_seg[i] = v
+                        else:
+                            fv = float(v)
+                            if math.isfinite(fv) and -9223372036854774784.0 <= fv <= 9223372036854774784.0:
+                                out_seg[i] = int(fv)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                return out_seg
+
             force_multi = feature_schema.get("channel_independent") is False
             horizons_union: set[int] = set()
             for it in prefix_items:
@@ -6466,11 +6596,15 @@ class EvolverTools:
                     order = [col_idx[c] for c in shared_cols if c in col_idx]
                     if len(order) != len(shared_cols):
                         continue
-                    tasks_map[str(it["task_id"])] = {
+                    task_entry: dict[str, Any] = {
                         "values": vals[:, order].copy(),
                         "spec": primary_spec,
                         "stage": MAX_STAGE_STANDALONE,
                     }
+                    seg_arr = _coerce_seg(it.get("segment_id"), vals.shape[0])
+                    if seg_arr is not None:
+                        task_entry["segment_id"] = seg_arr
+                    tasks_map[str(it["task_id"])] = task_entry
                 if tasks_map:
                     series_parts_multi: list[dict[str, Any]] = []
                     for _tid in sorted(tasks_map):
@@ -6508,6 +6642,7 @@ class EvolverTools:
                     dict[str, list[tuple[int, float, float]]] | None,
                     np.ndarray | None,
                     dict[str, list[tuple[int, int | None, float, float]]] | None,
+                    np.ndarray | None,
                 ]
             ] = []
             max_action_cols = 1
@@ -6542,12 +6677,14 @@ class EvolverTools:
                             past_stats,
                         )
                         max_action_cols = max(max_action_cols, len(fut_buckets_i.get("action") or ()))
-                seq_prepared.append((spec, vals, col_idx, ex_order, buckets_i, fit_fut_i, fut_buckets_i))
+                seg_i = _coerce_seg(it.get("segment_id"), vals.shape[0])
+                seq_prepared.append((spec, vals, col_idx, ex_order, buckets_i, fit_fut_i, fut_buckets_i, seg_i))
 
             action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, max_action_cols)) if use_role_future else 1
             histories: list[np.ndarray] = []
             series_partitions: list[dict[str, Any]] = []
-            for spec, vals, col_idx, ex_order, buckets_i, fit_fut_i, fut_buckets_i in seq_prepared:
+            segment_ids_seq: list[np.ndarray | None] = []
+            for spec, vals, col_idx, ex_order, buckets_i, fit_fut_i, fut_buckets_i, seg_i in seq_prepared:
                 extra_blocks: list[np.ndarray] = []
                 if use_role_exog and buckets_i is not None:
                     extra_blocks.append(_role_exog_series(vals, buckets_i))
@@ -6568,6 +6705,7 @@ class EvolverTools:
                         parts.extend(extra_blocks)
                         histories.append(np.concatenate(parts, axis=1))
                         series_partitions.append(dict(part_meta))
+                        segment_ids_seq.append(seg_i.copy() if seg_i is not None else None)
             if not histories:
                 raise ToolError("insufficient calibration_fit_prefix history for sequence standalone training")
             resolved_schema["channel_independent"] = True
@@ -6581,7 +6719,7 @@ class EvolverTools:
                 resolved_schema["role_buckets"] = list(_ROLE_BUCKETS)
                 resolved_schema["action_future_slots"] = action_future_slots
                 resolved_schema["column_agnostic"] = True
-            return {
+            ci_payload: dict[str, Any] = {
                 "histories": histories,
                 "spec": {
                     "targets": ["y"],
@@ -6589,7 +6727,10 @@ class EvolverTools:
                     "series_partitions": series_partitions,
                 },
                 "stage": MAX_STAGE_STANDALONE,
-            }, True, resolved_schema
+            }
+            if any(s is not None for s in segment_ids_seq):
+                ci_payload["segment_ids"] = segment_ids_seq
+            return ci_payload, True, resolved_schema
 
         # Tabular standalone trainer: scale-invariant lag features + per-task season +
         # shared exogenous intersection (or domain-agnostic role-semantic exog) + known-future role deltas.
@@ -6934,17 +7075,94 @@ class EvolverTools:
         action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, int(fs.get("action_future_slots", 1))))
 
         role_bucket_fn_src = (
+            "_ROLE_TOKEN_SPLIT = re.compile(r'[^a-z0-9]+')\n"
+            "_AUDIT_ROLE_TOKENS = frozenset({\n"
+            "    'audit', 'strata', 'stratum', 'outcome', 'diagnostic', 'diagnostics',\n"
+            "    'meta', 'metadata', 'eval', 'evaluation',\n"
+            "})\n"
+            "_TARGET_ROLE_TOKENS = frozenset({'target', 'targets', 'response', 'dependent'})\n"
+            "_FORECAST_ROLE_TOKENS = frozenset({\n"
+            "    'forecast', 'forecasts', 'forecasted', 'prediction', 'predictions', 'predicted', 'outlook', 'nwp',\n"
+            "})\n"
+            "_ACTION_ROLE_TOKENS = frozenset({\n"
+            "    'action', 'actions', 'control', 'controls', 'controller', 'actuator', 'actuators',\n"
+            "    'setpoint', 'setpoints', 'intervention', 'interventions', 'treatment', 'treatments',\n"
+            "    'command', 'commands', 'policy', 'decision', 'manipulation', 'manipulated', 'vip',\n"
+            "})\n"
+            "_CALENDAR_ROLE_TOKENS = frozenset({\n"
+            "    'calendar', 'time', 'temporal', 'clock', 'cyclical', 'seasonal', 'seasonality', 'date',\n"
+            "})\n"
+            "_ENVIRONMENT_ROLE_TOKENS = frozenset({\n"
+            "    'environment', 'environmental', 'env', 'weather', 'forcing', 'forcings', 'driver', 'drivers',\n"
+            "    'exogenous', 'external', 'ambient', 'boundary', 'climate', 'meteo', 'meteorological',\n"
+            "    'disturbance', 'input', 'inputs', 'resource', 'resources',\n"
+            "})\n"
+            "_STATE_ROLE_TOKENS = frozenset({\n"
+            "    'state', 'states', 'status', 'stock', 'stocks', 'inventory', 'level', 'levels',\n"
+            "    'sensor', 'observation', 'observations', 'internal', 'endogenous',\n"
+            "    'population', 'composition', 'static',\n"
+            "})\n\n"
             "def _bucket(role):\n"
-            "    r = str(role or '').strip().lower()\n"
-            "    if any(k in r for k in ('action', 'actuator', 'control', 'setpoint', 'intervention')):\n"
-            "        return 'action'\n"
-            "    if 'forecast' in r or any(\n"
-            "        k in r for k in ('env', 'weather', 'forcing', 'climate', 'meteo', 'driver', 'exog', 'input')\n"
-            "    ):\n"
+            "    if role is None:\n"
+            "        return 'other'\n"
+            "    raw = str(role).strip().lower()\n"
+            "    if not raw:\n"
+            "        return 'other'\n"
+            "    tokens = {tok for tok in _ROLE_TOKEN_SPLIT.split(raw) if tok}\n"
+            "    if not tokens:\n"
+            "        return 'other'\n"
+            "    if tokens & _AUDIT_ROLE_TOKENS:\n"
+            "        return 'other'\n"
+            "    if tokens & _TARGET_ROLE_TOKENS:\n"
+            "        return 'other'\n"
+            "    if tokens & _FORECAST_ROLE_TOKENS:\n"
             "        return 'environment'\n"
-            "    if any(k in r for k in ('state', 'stock', 'observable')):\n"
+            "    if tokens & _ACTION_ROLE_TOKENS:\n"
+            "        return 'action'\n"
+            "    if tokens & _CALENDAR_ROLE_TOKENS:\n"
+            "        return 'other'\n"
+            "    if tokens & _ENVIRONMENT_ROLE_TOKENS:\n"
+            "        return 'environment'\n"
+            "    if tokens & _STATE_ROLE_TOKENS:\n"
             "        return 'state'\n"
             "    return 'other'\n\n"
+        )
+        seg_extract_fn_src = (
+            "def _extract_segment_id(history, tail_len=None):\n"
+            "    raw = None\n"
+            "    attrs = getattr(history, 'attrs', None)\n"
+            "    if attrs is not None and hasattr(attrs, 'get'):\n"
+            "        raw = attrs.get('segment_id')\n"
+            "    if raw is None and hasattr(history, 'columns') and 'segment_id' in history.columns:\n"
+            "        raw = history['segment_id'].to_numpy(copy=False)\n"
+            "    if raw is None:\n"
+            "        return None\n"
+            "    arr = np.asarray(raw).ravel()\n"
+            "    if arr.shape[0] != len(history):\n"
+            "        return None\n"
+            "    if np.issubdtype(arr.dtype, np.integer) and not np.issubdtype(arr.dtype, np.bool_):\n"
+            "        seg = np.asarray(arr, dtype=np.int64)\n"
+            "    elif np.issubdtype(arr.dtype, np.floating):\n"
+            "        ok = np.isfinite(arr) & (arr >= -9223372036854774784.0) & (arr <= 9223372036854774784.0)\n"
+            "        seg = np.where(ok, arr, -1.0).astype(np.int64)\n"
+            "    else:\n"
+            "        seg = np.full(arr.shape[0], -1, dtype=np.int64)\n"
+            "        for _i, _v in enumerate(arr.tolist()):\n"
+            "            if _v is None or isinstance(_v, bool):\n"
+            "                continue\n"
+            "            try:\n"
+            "                if isinstance(_v, int):\n"
+            "                    if -9223372036854775808 <= _v <= 9223372036854775807:\n"
+            "                        seg[_i] = _v\n"
+            "                else:\n"
+            "                    _fv = float(_v)\n"
+            "                    if np.isfinite(_fv) and -9223372036854774784.0 <= _fv <= 9223372036854774784.0:\n"
+            "                        seg[_i] = int(_fv)\n"
+            "            except (TypeError, ValueError, OverflowError):\n"
+            "                continue\n"
+            "    if tail_len is not None:\n"
+            "        return seg[-tail_len:] if tail_len > 0 else seg[:0]\n"
+            "    return seg\n\n"
         )
         role_fit_helper_src = (
             "    def _fit_role_buckets(self, history, future=None):\n"
@@ -6997,12 +7215,14 @@ class EvolverTools:
                 f"ARTIFACT_DIGEST = {artifact_digest!r}\n"
                 f"SHARED_TARGETS = {shared_targets!r}\n"
                 f"SHARED_EXOG = {shared_exog!r}\n\n"
-                "class Predictor:\n"
+                + seg_extract_fn_src
+                + "class Predictor:\n"
                 "    def __init__(self, spec):\n"
                 "        self.spec = spec\n\n"
                 "    def fit(self, history, future=None):\n"
                 "        return None\n\n"
                 "    def forecast(self, history, future=None):\n"
+                "        seg_arr = _extract_segment_id(history)\n"
                 "        if SHARED_TARGETS:\n"
                 "            n = len(history)\n"
                 "            cols_out = []\n"
@@ -7012,8 +7232,15 @@ class EvolverTools:
                 "                else:\n"
                 "                    cols_out.append(np.full(n, np.nan, dtype=np.float64))\n"
                 "            mat = np.column_stack(cols_out)\n"
+                "            payload = {'history_tail': mat}\n"
+                "            if seg_arr is not None:\n"
+                "                payload['segment_id'] = seg_arr\n"
                 "            return ecogym_models.predict_artifact(\n"
-                "                ARTIFACT_DIGEST, {'history_tail': mat}, spec=self.spec\n"
+                "                ARTIFACT_DIGEST, payload, spec=self.spec\n"
+                "            )\n"
+                "        if seg_arr is not None:\n"
+                "            return ecogym_models.predict_artifact(\n"
+                "                ARTIFACT_DIGEST, {'history_tail': history, 'segment_id': seg_arr}, spec=self.spec\n"
                 "            )\n"
                 "        return ecogym_models.predict_artifact(ARTIFACT_DIGEST, history, spec=self.spec)\n"
             )
@@ -7021,6 +7248,7 @@ class EvolverTools:
             code = (
                 "from __future__ import annotations\n"
                 "import math\n"
+                "import re\n"
                 "import numpy as np\n"
                 "import ecogym_models\n\n"
                 f"ARTIFACT_DIGEST = {artifact_digest!r}\n"
@@ -7030,6 +7258,7 @@ class EvolverTools:
                 f"ROLE_BUCKETS = {role_buckets!r}\n"
                 f"ACTION_FUTURE_SLOTS = {action_future_slots!r}\n\n"
                 + role_bucket_fn_src
+                + seg_extract_fn_src
                 + "class Predictor:\n"
                 "    def __init__(self, spec):\n"
                 "        self.spec = spec\n"
@@ -7265,13 +7494,17 @@ class EvolverTools:
                 "                    self._fut_by_ts[last_ts] = cur_f\n"
                 "                    fmat = self._fut_buf[:n]\n"
                 "            extra.append(fmat)\n"
+                "        seg_arr = _extract_segment_id(history)\n"
                 "        out = {}\n"
                 "        for t_name in (self.spec.get('targets') or []):\n"
                 "            t_arr = history[t_name].to_numpy(dtype=np.float64, copy=False)[:, None]\n"
                 "            arr = np.concatenate([t_arr, *extra], axis=1) if extra else t_arr\n"
+                "            payload = {'history_tail': arr}\n"
+                "            if seg_arr is not None:\n"
+                "                payload['segment_id'] = seg_arr\n"
                 "            res = ecogym_models.predict_artifact(\n"
                 "                ARTIFACT_DIGEST,\n"
-                "                {'history_tail': arr},\n"
+                "                payload,\n"
                 "                spec={\n"
                 "                    'targets': ['y'],\n"
                 "                    'horizons': horizons,\n"
@@ -7287,6 +7520,7 @@ class EvolverTools:
             code = (
                 "from __future__ import annotations\n"
                 "import math\n"
+                "import re\n"
                 "import numpy as np\n"
                 "import ecogym_models\n\n"
                 f"ARTIFACT_DIGEST = {artifact_digest!r}\n"
@@ -7305,6 +7539,7 @@ class EvolverTools:
                 f"ROLE_SEMANTIC_FUTURE = {role_semantic_future!r}\n"
                 f"ROLE_BUCKETS = {role_buckets!r}\n\n"
                 + role_bucket_fn_src
+                + seg_extract_fn_src
                 + "def _task_season_cfg(spec):\n"
                 "    raw_s = spec.get('season_steps')\n"
                 "    if isinstance(raw_s, (int, float)) and not isinstance(raw_s, bool):\n"
@@ -7533,11 +7768,7 @@ class EvolverTools:
                 "            else {}\n"
                 "        )\n"
                 "        max_h_val = max(horizons) if horizons else 1\n"
-                "        seg_ids = (\n"
-                "            history['segment_id'].to_numpy(dtype=np.int64, copy=False)\n"
-                "            if 'segment_id' in history.columns\n"
-                "            else None\n"
-                "        )\n"
+                "        seg_ids = _extract_segment_id(history)\n"
                 "        rows, meta = [], []\n"
                 "        for t_name in targets:\n"
                 "            series = history[t_name].to_numpy(dtype=np.float64, copy=False)\n"
@@ -7629,7 +7860,8 @@ class EvolverTools:
             "_STEP_UNITS = {'s': 1, 'sec': 1, 'secs': 1, 'second': 1, 'seconds': 1, "
             "'m': 60, 'min': 60, 'mins': 60, 'minute': 60, 'minutes': 60, "
             "'h': 3600, 'hr': 3600, 'hrs': 3600, 'hour': 3600, 'hours': 3600, "
-            "'d': 86400, 'day': 86400, 'days': 86400, 'w': 604800, 'wk': 604800, 'week': 604800, 'weeks': 604800}\n\n"
+            "'d': 86400, 'day': 86400, 'days': 86400, "
+            "'w': 604800, 'wk': 604800, 'wks': 604800, 'week': 604800, 'weeks': 604800}\n\n"
             "def _parse_step_seconds(step):\n"
             "    m = _STEP_RE.match(str(step or '').strip())\n"
             "    if m:\n"
@@ -7694,7 +7926,45 @@ class EvolverTools:
             "        tail = history.iloc[-CONTEXT_LENGTH:] if CONTEXT_LENGTH > 0 else history\n"
             "        vals = tail.to_numpy(dtype=np.float64, copy=False)\n"
             + payload_init
-            + "        if future is not None:\n"
+            + "        _attrs = getattr(history, 'attrs', None)\n"
+            "        _seg_raw = _attrs.get('segment_id') if (_attrs is not None and hasattr(_attrs, 'get')) else None\n"
+            "        if _seg_raw is None and hasattr(history, 'columns') and 'segment_id' in history.columns:\n"
+            "            _seg_raw = history['segment_id'].to_numpy(copy=False)\n"
+            "        if _seg_raw is not None:\n"
+            "            _seg_a = np.asarray(_seg_raw).ravel()\n"
+            "            if _seg_a.shape[0] == len(history):\n"
+            "                if (\n"
+            "                    np.issubdtype(_seg_a.dtype, np.integer)\n"
+            "                    and not np.issubdtype(_seg_a.dtype, np.bool_)\n"
+            "                ):\n"
+            "                    _seg_i64 = np.asarray(_seg_a, dtype=np.int64)\n"
+            "                elif np.issubdtype(_seg_a.dtype, np.floating):\n"
+            "                    _ok = (\n"
+            "                        np.isfinite(_seg_a)\n"
+            "                        & (_seg_a >= -9223372036854774784.0)\n"
+            "                        & (_seg_a <= 9223372036854774784.0)\n"
+            "                    )\n"
+            "                    _seg_i64 = np.where(_ok, _seg_a, -1.0).astype(np.int64)\n"
+            "                else:\n"
+            "                    _seg_i64 = np.full(_seg_a.shape[0], -1, dtype=np.int64)\n"
+            "                    for _i, _v in enumerate(_seg_a.tolist()):\n"
+            "                        if _v is None or isinstance(_v, bool):\n"
+            "                            continue\n"
+            "                        try:\n"
+            "                            if isinstance(_v, int):\n"
+            "                                if -9223372036854775808 <= _v <= 9223372036854775807:\n"
+            "                                    _seg_i64[_i] = _v\n"
+            "                            else:\n"
+            "                                _fv = float(_v)\n"
+            "                                if (\n"
+            "                                    math.isfinite(_fv)\n"
+            "                                    and -9223372036854774784.0 <= _fv <= 9223372036854774784.0\n"
+            "                                ):\n"
+            "                                    _seg_i64[_i] = int(_fv)\n"
+            "                        except (TypeError, ValueError, OverflowError):\n"
+            "                            continue\n"
+            "                payload['segment_id'] = _seg_i64[-len(tail):] if len(tail) > 0 else _seg_i64[:0]\n"
+            "        if future is not None:\n"
             "            fut_arr = (\n"
             "                future.to_numpy(dtype=np.float64, copy=False)\n"
             "                if hasattr(future, 'to_numpy')\n"
@@ -7753,7 +8023,11 @@ class EvolverTools:
                 total_seconds_cap=task_total_cap,
                 run_probes=eff_run_probes,
             )
-            res = self._screen_result(label, uq_reports, reference, task_groups=task_groups)
+            task_steps = {
+                b.task.id: str(getattr(getattr(b, "frame", None), "step", "") or "").strip()
+                for b in active_benches
+            }
+            res = self._screen_result(label, uq_reports, reference, task_groups=task_groups, task_steps=task_steps)
             completed_uq = [
                 tid
                 for tid, rep in uq_reports.items()
@@ -9746,7 +10020,8 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
                       predictor_changed: bool = True, runtime_changed: bool = False,
                       template_dir: Path | None = None, target_count: int = 0,
                       mode_b: bool = False,
-                      evals_map: Mapping[str, Any] | None = None) -> list[str]:
+                      evals_map: Mapping[str, Any] | None = None,
+                      include_future_sensitivity: bool = True) -> list[str]:
     """What a changed template's check runs (judge reports by task, ``main`` first) suggest is wrong, without
     blocking the candidate; ``reference`` holds the incumbent template's status and score by task."""
 
@@ -9769,7 +10044,12 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
     seen_rt_warns: set[str] = set()
     for rep in reports.values():
         if isinstance(rep, Mapping):
-            for rw in runtime_blackbox_warnings(rep):
+            rep_for_rt = (
+                {k: v for k, v in rep.items() if k != "future_sensitivity"}
+                if not include_future_sensitivity and "future_sensitivity" in rep
+                else rep
+            )
+            for rw in runtime_blackbox_warnings(rep_for_rt):
                 if rw not in seen_rt_warns:
                     seen_rt_warns.add(rw)
                     found.append(rw)
@@ -10179,6 +10459,7 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
         model_context is not None
         and getattr(model_context, "enabled", False)
         and getattr(cfg, "model_acquire_enabled", True)
+        and not web_search_disabled()
     )
 
     def _run_discovery_agent(*args: Any, **kwargs: Any) -> Any:
@@ -10934,8 +11215,16 @@ def _warm_incumbent_evals(
                     if (model_context is not None and getattr(model_context, "enabled", False))
                     else {}
                 )
-                report, evaluation = judge_program(
-                    _benches[index], prog_dir, _stage, runtime, limits=limits, cancel=cancel, **judge_extra
+                report, evaluation = _call_judge_program(
+                    judge_program,
+                    _benches[index],
+                    prog_dir,
+                    _stage,
+                    runtime,
+                    limits=limits,
+                    cancel=cancel,
+                    check_runtime_diagnostics=(_stage == LOCAL_STAGE),
+                    **judge_extra,
                 )
                 if report.get("status") == "ok":
                     fd = _forecast_digest(evaluation)
@@ -11068,7 +11357,11 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         pre_evals=resolved_pre_evals or None, local_evals=resolved_local_evals or None,
     )
     task_groups = {t.id: str(getattr(t, "dataset", "") or base_id(t.id)) for t in tasks}
-    abs_by_digest = extract_absolute_scores(view, task_groups=task_groups)
+    task_steps = {
+        t.id: str(getattr(getattr(benches.get(t.id), "frame", None), "step", "") or "").strip()
+        for t in tasks
+    }
+    abs_by_digest = extract_absolute_scores(view, task_groups=task_groups, task_steps=task_steps)
     inc_abs = abs_by_digest.get(incumbent.digest)
     prediction_cache: dict[str, Evaluation | None] = {}
     diversity = version_diversity(view, benches.__getitem__, incumbent=incumbent.digest, cache=prediction_cache)
@@ -11598,7 +11891,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             ), archived=archived,
             prior=prior,
             incumbent=incumbent, target_count=max_targets, local_evals=resolved_local_evals or None,
-            season_by_task=season_map, data_atlas_md=atlas.markdown,
+            season_by_task=season_map, task_steps=task_steps, data_atlas_md=atlas.markdown,
             diversity=diversity, task_groups=task_groups, experience_artifacts=exp_artifacts,
             artifact_store=(model_context.artifacts if mode_b and model_context is not None else None),
         )
@@ -11643,6 +11936,13 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                     model_tools_digest=(str(getattr(model_context, "digest", "") or "") if mode_b else ""),
                 )
                 cached_reps = session_shared_judged.get(inc_key) or {}
+                seen_inc_warns: set[str] = set()
+                for rep in cached_reps.values():
+                    if isinstance(rep, Mapping):
+                        for rw in runtime_blackbox_warnings(rep):
+                            if rw not in seen_inc_warns:
+                                seen_inc_warns.add(rw)
+                                inc_struct_warnings.append(rw)
                 max_inc_local_sec = max(
                     (
                         float(
@@ -11766,7 +12066,12 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         known.update(extra_known)
     m_stage = re.match(r"^-r(\d+)(?:$|-)", stage_tag)
     relay_stage_num = int(m_stage.group(1)) if m_stage else None
-    agent_web_search = method_research != "supplied" and discovery is None and not search_broken
+    agent_web_search = (
+        method_research != "supplied"
+        and discovery is None
+        and not search_broken
+        and not search_env_off
+    )
     tools = EvolverTools(root=root, incumbent=incumbent, names=names, tag=tag, smoke=benches[tasks[0].id],
                          others=[benches[task.id] for task in tasks[1:]], runtime=runtime, limits=limits,
                          forbidden=forbidden, deadline=deadline, usage=gateway.usage, event=events,
