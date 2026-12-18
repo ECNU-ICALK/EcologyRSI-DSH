@@ -851,6 +851,7 @@ def _build_sequence_samples(
     lookback: int,
     future: np.ndarray | None = None,
     segment_id: np.ndarray | None = None,
+    lag_offsets: Sequence[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[np.ndarray]]:
     arr = np.asarray(history, dtype=np.float64)
     t_len, _n_cols = arr.shape
@@ -858,7 +859,12 @@ def _build_sequence_samples(
     runs = _extract_segment_runs(arr, n_targets, segment_id)
     usable_lens = [r_end - r_start + 1 for r_start, r_end in runs if (r_end - r_start + 1) > max_h]
     max_usable = max(usable_lens) if usable_lens else t_len
-    eff_lb = max(2, min(int(lookback), max(2, max_usable - max_h)))
+    if lag_offsets is not None:
+        eff_lb = max(2, int(lookback))
+        eff_lags = [int(v) for v in lag_offsets]
+    else:
+        eff_lb = max(2, min(int(lookback), max(2, max_usable - max_h)))
+        eff_lags = sorted({0, 1, 2, 3, min(6, eff_lb - 1), min(12, eff_lb - 1), min(24, eff_lb - 1), eff_lb - 1})
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         col_med = np.nanmedian(arr, axis=0)
@@ -872,7 +878,6 @@ def _build_sequence_samples(
         if raw_f.shape[0] == t_len and raw_f.shape[-1] > 0:
             fut_arr = raw_f
 
-    lag_offsets = sorted({0, 1, 2, 3, min(6, eff_lb - 1), min(12, eff_lb - 1), min(24, eff_lb - 1), eff_lb - 1})
     xs: list[np.ndarray] = []
     ys: list[np.ndarray] = []
     fws: list[np.ndarray] = []
@@ -888,7 +893,7 @@ def _build_sequence_samples(
             if not np.all(np.isfinite(y_fut)):
                 continue
             win = seg[max(0, pos - eff_lb + 1) : pos + 1]
-            xs.append(_window_to_seq_features(win, col_med, lag_offsets))
+            xs.append(_window_to_seq_features(win, col_med, eff_lags))
             ys.append(y_fut.reshape(-1))
             if fut_arr is not None:
                 fws.append(_extract_future_window(fut_arr, r_start + pos, horizons))
@@ -975,6 +980,7 @@ class BuiltinSequenceModel:
                 eff_lb,
                 future=aligned_futures[h_idx],
                 segment_id=aligned_segs[h_idx],
+                lag_offsets=self.lag_offsets,
             )
             meds.append(med)
             if x.shape[0] > 0:
@@ -1012,7 +1018,8 @@ class BuiltinSequenceModel:
             self.fut_med = np.zeros(0, dtype=np.float64)
             self.fut_mean = np.zeros(0, dtype=np.float64)
             self.fut_std = np.ones(0, dtype=np.float64)
-        return self.inner.fit(x_mat, y_mat)
+        fit_metrics = self.inner.fit(x_mat, y_mat)
+        return {**fit_metrics, "n_windows": float(x_mat.shape[0])}
 
     def predict(
         self,
@@ -3218,8 +3225,7 @@ def _save_standalone_artifact(
         raw_parts = (spec or {}).get("series_partitions") if isinstance(spec, Mapping) else None
         part_groups: dict[str, dict[str, Any]] = {}
         if (
-            trainer != "builtin_ridge_mlp"
-            and isinstance(raw_parts, Sequence)
+            isinstance(raw_parts, Sequence)
             and len(raw_parts) == len(hist_keys)
         ):
             for s_idx, pinfo in enumerate(raw_parts):
@@ -3244,6 +3250,7 @@ def _save_standalone_artifact(
             train_losses: list[float] = []
             total_windows = 0.0
             actual_dev = device
+            part_kinds: set[str] = set()
             for p_idx, (_pkey, grp) in enumerate(sorted(part_groups.items())):
                 idxs = grp["indices"]
                 p_hists = [arrays[hist_keys[i]] for i in idxs]
@@ -3273,45 +3280,66 @@ def _save_standalone_artifact(
                     extra_segment_ids=p_segs[1:] if (p_has_seg and len(p_segs) > 1) else None,
                 )
                 pfx = f"part.{p_idx}."
-                for k, v in p_entry["net"].state_dict().items():
-                    all_tensors[f"{pfx}state.{k}"] = v.detach().cpu().numpy()
-                all_tensors[f"{pfx}col_med"] = p_entry["col_med"].astype(np.float64)
-                all_tensors[f"{pfx}col_mean"] = p_entry["col_mean"].astype(np.float64)
-                all_tensors[f"{pfx}col_std"] = p_entry["col_std"].astype(np.float64)
-                all_tensors[f"{pfx}train_target_std"] = p_entry["train_target_std"].astype(np.float64)
-                if int(p_entry.get("n_fut", 0)) > 0:
-                    all_tensors[f"{pfx}fut_med"] = p_entry["fut_med"].astype(np.float64)
-                    all_tensors[f"{pfx}fut_mean"] = p_entry["fut_mean"].astype(np.float64)
-                    all_tensors[f"{pfx}fut_std"] = p_entry["fut_std"].astype(np.float64)
-                parts_meta.append({
-                    "index": p_idx,
-                    "key": _pkey,
-                    "step": grp["step"],
-                    "horizons": p_entry["horizons"],
-                    "season_steps": int(p_entry.get("season_steps", 1)),
-                    "use_seasonal": p_entry.get("use_seasonal"),
-                    "predict_residuals": bool(p_entry.get("predict_residuals", True)),
-                    "lookback": int(p_entry["lookback"]),
-                    "n_targets": int(p_entry["n_targets"]),
-                    "n_exog": int(p_entry["n_exog"]),
-                    "n_fut": int(p_entry.get("n_fut", 0)),
-                    "future_columns": list(p_entry.get("future_columns") or ()),
-                    "action_future_indices": list(p_entry.get("action_future_indices") or ()),
-                    "targets": list(p_entry["targets"]),
-                })
-                actual_dev = str(p_entry.get("device") or device)
+                part_kinds.add(str(p_entry["kind"]))
+                if p_entry["kind"] == "builtin_seq":
+                    bmodel = p_entry["model"]
+                    for k, v in bmodel.to_tensors().items():
+                        all_tensors[f"{pfx}{k}"] = v
+                    parts_meta.append({
+                        "index": p_idx,
+                        "key": _pkey,
+                        "kind": "builtin_seq",
+                        "step": grp["step"],
+                        "horizons": list(bmodel.horizons),
+                        "season_steps": int(grp["season_steps"]),
+                        "lookback": int(bmodel.lookback),
+                        "targets": list(bmodel.targets),
+                        "future_columns": list(bmodel.future_columns),
+                    })
+                    actual_dev = "cpu"
+                else:
+                    for k, v in p_entry["net"].state_dict().items():
+                        all_tensors[f"{pfx}state.{k}"] = v.detach().cpu().numpy()
+                    all_tensors[f"{pfx}col_med"] = p_entry["col_med"].astype(np.float64)
+                    all_tensors[f"{pfx}col_mean"] = p_entry["col_mean"].astype(np.float64)
+                    all_tensors[f"{pfx}col_std"] = p_entry["col_std"].astype(np.float64)
+                    all_tensors[f"{pfx}train_target_std"] = p_entry["train_target_std"].astype(np.float64)
+                    if int(p_entry.get("n_fut", 0)) > 0:
+                        all_tensors[f"{pfx}fut_med"] = p_entry["fut_med"].astype(np.float64)
+                        all_tensors[f"{pfx}fut_mean"] = p_entry["fut_mean"].astype(np.float64)
+                        all_tensors[f"{pfx}fut_std"] = p_entry["fut_std"].astype(np.float64)
+                    parts_meta.append({
+                        "index": p_idx,
+                        "key": _pkey,
+                        "kind": "torch_seq",
+                        "step": grp["step"],
+                        "horizons": p_entry["horizons"],
+                        "season_steps": int(p_entry.get("season_steps", 1)),
+                        "use_seasonal": p_entry.get("use_seasonal"),
+                        "predict_residuals": bool(p_entry.get("predict_residuals", True)),
+                        "lookback": int(p_entry["lookback"]),
+                        "n_targets": int(p_entry["n_targets"]),
+                        "n_exog": int(p_entry["n_exog"]),
+                        "n_fut": int(p_entry.get("n_fut", 0)),
+                        "future_columns": list(p_entry.get("future_columns") or ()),
+                        "action_future_indices": list(p_entry.get("action_future_indices") or ()),
+                        "targets": list(p_entry["targets"]),
+                    })
+                    actual_dev = str(p_entry.get("device") or device)
                 pm = p_entry.get("metrics") or {}
                 if "train_mse" in pm:
                     train_losses.append(float(pm["train_mse"]))
                 if "val_norm_mse" in pm:
                     val_losses.append(float(pm["val_norm_mse"]))
                 total_windows += float(pm.get("n_windows", 0.0))
+            meta_kind = "builtin_seq_partitioned" if part_kinds == {"builtin_seq"} else "torch_seq_partitioned"
             _save_safetensors(
                 wpath,
                 all_tensors,
-                metadata={"trainer": trainer, "kind": "torch_seq_partitioned"},
+                metadata={"trainer": trainer, "kind": meta_kind},
             )
             union_horizons = sorted({int(h) for pm in parts_meta for h in pm["horizons"]})
+            top_fut_cols = next((pm["future_columns"] for pm in parts_meta if pm.get("future_columns")), [])
             saved_cfg = {
                 **config,
                 "partitioned": True,
@@ -3319,6 +3347,7 @@ def _save_standalone_artifact(
                 "targets": parts_meta[0]["targets"],
                 "horizons": union_horizons,
                 "predict_residuals": bool(config.get("predict_residuals", True)),
+                **({"future_columns": list(top_fut_cols)} if top_fut_cols else {}),
             }
             saved_metrics: dict[str, Any] = {
                 "train_mse": (sum(train_losses) / len(train_losses)) if train_losses else 0.0,
@@ -3631,6 +3660,31 @@ def _load_artifact_model_cached(
         mkind = meta.get("kind", "")
         if mkind == "builtin_ridge_mlp" or ("ridge_w" in tensors and "seq_meta" not in tensors):
             loaded = {"kind": "builtin_ridge_mlp", "model": BuiltinRidgeMLPModel.from_tensors(tensors)}
+        elif mkind == "builtin_seq_partitioned":
+            loaded_bparts: list[dict[str, Any]] = []
+            for pmeta in cfg.get("partitions") or ():
+                p_idx = int(pmeta["index"])
+                pfx = f"part.{p_idx}."
+                ptensors = {k[len(pfx) :]: v for k, v in tensors.items() if k.startswith(pfx)}
+                p_targets = list(pmeta.get("targets") or [])
+                bmodel = BuiltinSequenceModel.from_tensors(
+                    ptensors,
+                    targets=p_targets or None,
+                    future_columns=pmeta.get("future_columns") or None,
+                )
+                loaded_bparts.append({
+                    "step": str(pmeta.get("step") or "").strip(),
+                    "trained_targets": list(bmodel.targets),
+                    "trained_horizons": list(bmodel.horizons),
+                    "model": bmodel,
+                    "entry": {"col_med": bmodel.col_med},
+                })
+            if not loaded_bparts:
+                raise ValueError("builtin_seq_partitioned artifact contains no partitions")
+            loaded = {
+                "kind": "builtin_seq_partitioned",
+                "partitions": loaded_bparts,
+            }
         elif mkind == "builtin_seq" or "seq_meta" in tensors:
             trained_targets = list(cfg.get("targets") or [])
             seq_model = BuiltinSequenceModel.from_tensors(
@@ -3720,6 +3774,23 @@ def _load_artifact_model_cached(
                 pfx = f"part.{p_idx}."
                 ptensors = {k[len(pfx) :]: v for k, v in tensors.items() if k.startswith(pfx)}
                 p_targets = list(pmeta.get("targets") or [])
+                if str(pmeta.get("kind") or "") == "builtin_seq" or (
+                    "seq_meta" in ptensors and "n_targets" not in pmeta
+                ):
+                    bmodel = BuiltinSequenceModel.from_tensors(
+                        ptensors,
+                        targets=p_targets or None,
+                        future_columns=pmeta.get("future_columns") or None,
+                    )
+                    loaded_parts.append({
+                        "kind": "builtin_seq",
+                        "step": str(pmeta.get("step") or "").strip(),
+                        "trained_targets": list(bmodel.targets),
+                        "trained_horizons": list(bmodel.horizons),
+                        "model": bmodel,
+                        "entry": {"col_med": bmodel.col_med},
+                    })
+                    continue
                 p_horizons = [int(h) for h in (pmeta.get("horizons") or [1])]
                 p_ntargets = int(pmeta["n_targets"])
                 p_nfut = int(pmeta.get("n_fut", 0))
@@ -3873,6 +3944,29 @@ def _predict_from_artifact(
         pred = loaded["model"].predict(x_in)
         return {"predictions": pred}, {"output_kind": "array"}
 
+    if kind == "builtin_seq_partitioned":
+        hist = (
+            arrays["history_tail"]
+            if "history_tail" in arrays
+            else arrays.get("payload", next(iter(arrays.values())))
+        )
+        hist_arr = np.asarray(hist)
+        hist_cols = int(hist_arr.shape[1]) if hist_arr.ndim == 2 else 1
+        part = _select_partition_entry(loaded["partitions"], spec, n_cols=hist_cols)
+        seq_model = part["model"]
+        fc_raw = seq_model.predict(
+            hist,
+            future=arrays.get("future"),
+            future_columns=(spec or {}).get("known_future_columns") if isinstance(spec, Mapping) else None,
+            segment_id=arrays.get("segment_id"),
+        )
+        fc, out_targets, out_horizons = _select_artifact_forecasts(
+            fc_raw, part["trained_targets"], part["trained_horizons"], spec
+        )
+        return {"forecasts": fc}, {
+            "output_kind": "forecasts", "targets": out_targets, "horizons": out_horizons,
+        }
+
     if kind == "builtin_seq":
         hist = (
             arrays["history_tail"]
@@ -3906,14 +4000,22 @@ def _predict_from_artifact(
         hist_arr = np.asarray(hist)
         hist_cols = int(hist_arr.shape[1]) if hist_arr.ndim == 2 else 1
         part = _select_partition_entry(loaded["partitions"], spec, n_cols=hist_cols)
-        fc_raw = _predict_sequence_entry(
-            part["entry"],
-            hist,
-            future=arrays.get("future"),
-            future_columns=(spec or {}).get("known_future_columns") if isinstance(spec, Mapping) else None,
-            future_specs=(spec or {}).get("known_future_specs") if isinstance(spec, Mapping) else None,
-            segment_id=arrays.get("segment_id"),
-        )
+        if part.get("kind") == "builtin_seq" or "model" in part:
+            fc_raw = part["model"].predict(
+                hist,
+                future=arrays.get("future"),
+                future_columns=(spec or {}).get("known_future_columns") if isinstance(spec, Mapping) else None,
+                segment_id=arrays.get("segment_id"),
+            )
+        else:
+            fc_raw = _predict_sequence_entry(
+                part["entry"],
+                hist,
+                future=arrays.get("future"),
+                future_columns=(spec or {}).get("known_future_columns") if isinstance(spec, Mapping) else None,
+                future_specs=(spec or {}).get("known_future_specs") if isinstance(spec, Mapping) else None,
+                segment_id=arrays.get("segment_id"),
+            )
         fc, out_targets, out_horizons = _select_artifact_forecasts(
             fc_raw, part["trained_targets"], part["trained_horizons"], spec
         )

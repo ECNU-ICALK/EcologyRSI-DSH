@@ -1,0 +1,41 @@
+# Standalone Microcosm @2 Control World Model suite (physically well-disjoint train/holdout):
+# 4 training tasks + 2 complementary OOD holdouts.
+#
+# Physical (block, env_id, community) wells in train dev (fit + uq + model_selection) and
+# holdout dev have strictly zero intersection. Every OOD episode keeps calibration_fit +
+# calibration_uq strictly inside E_seen and model_selection strictly inside E_unseen.
+# Sealed validation/final_test communities are preserved verbatim from @1.
+id = "microcosm.control.world_model@2"
+title = "微宇宙控制世界模型 v2（物理孔严格零交集 + 净 OOD 泛化）：两批次、六任务"
+repeats = 2
+notes = """
+Microcosm @2 physically well-disjoint Control World Model standalone suite.
+Training (4): B1_POOLED, B1_OOD_A (Block 1 train community pool {1,12,13,18,19,10}),
+B2_POOLED, B2_OOD_A (Block 2 train community pool {1,12,4,17,8,20}).
+Holdout (2): B1_OOD_B (Block 1 holdout community pool {4,6,14,8,17,2}),
+B2_OOD_B (Block 2 holdout community pool {6,11,5,7,14,18}).
+Physical (block, env_id, community) zero intersection between train and holdout dev pools;
+OOD calibration_fit + calibration_uq contain zero model_selection unseen treatments;
+sealed validation/final_test pools preserved verbatim.
+"""
+train = [
+    "microcosm.b1.control@2",
+    "microcosm.b1.control@2:B1_OOD_A",
+    "microcosm.b2.control@2",
+    "microcosm.b2.control@2:B2_OOD_A",
+]
+holdout = [
+    "microcosm.b1.control@2:B1_OOD_B",
+    "microcosm.b2.control@2:B2_OOD_B",
+]
+
+[gates]
+test = "t"
+min_delta = 0.005
+confidence = 0.95
+resamples = 2000
+task_cap = 0.03
+require_probes = true
+min_probe_pass_rate = 0.70
+probe_regression_tol = 0.02
+max_diagnostic_violation_rate = 0.05

@@ -5788,14 +5788,16 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     };
     const domainLabel = (key) => DOMAIN_LABELS[key] || key;
     const SUITE_DISPLAY = {
-      "ecology.control.cross_domain@1": "双域综合 · 温室 + 微宇宙",
+      "ecology.control.cross_domain@2": "双域综合 · 温室 + 微宇宙（@2 物理孔隔离）",
       "ecology.world_model.4domain@1": "4 域综合 · 跨生态世界模型",
       "ecology.world_model.5domain@1": "5 域旗舰综合 · 跨生态世界模型",
       "greenhouse.control.climate@1": "温室气候 · 可控世界模型",
-      "microcosm.control.world_model@1": "微宇宙藻类群落 · 可控世界模型",
+      "microcosm.control.world_model@2": "微宇宙藻类群落 · 可控世界模型（@2 物理孔隔离）",
       "aquatics.usgs.hourly@1": "USGS 河流水质 · 小时级",
       "aquatics.neon.daily@1": "NEON 湖泊生态 · 日级+GEFS",
       "hydrology.resopsus.control@1": "ResOpsUS 水库调度 · 可控世界模型",
+      "ecology.control.cross_domain@1": "双域综合 · 温室 + 微宇宙（旧版 @1）",
+      "microcosm.control.world_model@1": "微宇宙藻类群落 · 可控世界模型（旧版 @1）",
       "greenhouse.control.compact@1": "温室气候 · 可控世界模型 · 精简变体",
       "greenhouse.wide.climate@2": "温室气候 · 旧版纯历史 v1 · 符号秩",
       "microcosm.community@1": "微宇宙藻类群落 · 旧版纯历史 v1",
@@ -5805,14 +5807,16 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       "greenhouse.wide.climate@1": "温室气候 · 旧版纯历史 v1 · 早期 t 区间",
     };
     const SUITE_ORDER = [
-      "ecology.control.cross_domain@1",
+      "ecology.control.cross_domain@2",
       "ecology.world_model.4domain@1",
       "ecology.world_model.5domain@1",
       "greenhouse.control.climate@1",
-      "microcosm.control.world_model@1",
+      "microcosm.control.world_model@2",
       "aquatics.usgs.hourly@1",
       "aquatics.neon.daily@1",
       "hydrology.resopsus.control@1",
+      "ecology.control.cross_domain@1",
+      "microcosm.control.world_model@1",
       "greenhouse.control.compact@1",
       "greenhouse.wide.climate@2",
       "microcosm.community@1",
@@ -5865,10 +5869,13 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     function pickDefaultSuite(suites) {
       const list = Array.isArray(suites) ? suites : [];
       if (!list.length) return null;
-      const cross = list.find((item) => item.id === "ecology.control.cross_domain@1" && item.data_ready === true);
-      if (cross) return cross;
+      const crossV2 = list.find((item) => item.id === "ecology.control.cross_domain@2" && item.data_ready === true);
+      if (crossV2) return crossV2;
+      const crossV1 = list.find((item) => item.id === "ecology.control.cross_domain@1" && item.data_ready === true && item.is_legacy !== true);
+      if (crossV1) return crossV1;
       const { multi, single } = groupSuites(list);
       const readyModern = [...multi, ...single].find((item) => item.data_ready === true && item.known_future === true)
+        || list.find((item) => item.data_ready === true && item.known_future === true && item.is_legacy !== true)
         || list.find((item) => item.data_ready === true && item.known_future === true);
       if (readyModern) return readyModern;
       return list.find((item) => item.recommended) || list[0];
@@ -6344,7 +6351,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                     multiSuites.map((item) => h("option", { key: item.id, value: item.id }, suiteOptionLabel(item)))) : null,
                   singleSuites.length ? h("optgroup", { label: "单领域任务组（一域一组）" },
                     singleSuites.map((item) => h("option", { key: item.id, value: item.id }, suiteOptionLabel(item)))) : null,
-                  showLegacyGroup ? h("optgroup", { label: "历史旧版 v1 与精简变体（对照用）" },
+                  showLegacyGroup ? h("optgroup", { label: "历史旧版（v1 / @1）与精简变体（对照用）" },
                     legacySuites.map((item) => h("option", { key: item.id, value: item.id }, suiteOptionLabel(item)))) : null)),
               legacySuites.length ? h("label", { className: "eg-check", style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } },
                 h("input", {
@@ -6353,7 +6360,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                   checked: showLegacySuites,
                   onChange: (event) => setShowLegacySuites(event.target.checked),
                 }),
-                `显示历史旧版（v1 纯历史）与精简变体（+${legacySuites.length}）`) : null),
+                `显示历史旧版（v1 纯历史 / @1）与精简变体（+${legacySuites.length}）`) : null),
             field("harness", "起点 Harness", { autoComplete: "off" }, harnessHint),
             suite ? h(SuiteSummaryBox, { suite, catalog, style: { gridColumn: "1 / -1" } }) : null,
             h("label", { className: "eg-field", style: { gridColumn: "1 / -1" } }, h("span", null, "标签（可选）"),
@@ -7234,7 +7241,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h("h2", { className: "eg-section-title" }, `单领域任务组（一域一组 · ${single.length} 个）`),
           single.map((suite) => h(SuiteCard, { key: suite.id, suite, catalog }))) : null,
         legacy.length ? h("div", { style: { marginTop: "18px" } },
-          h(Details, { summary: `历史旧版 v1 与精简变体（对照用 · ${legacy.length} 个）` },
+          h(Details, { summary: `历史旧版（v1 / @1）与精简变体（对照用 · ${legacy.length} 个）` },
             legacy.map((suite) => h(SuiteCard, { key: suite.id, suite, catalog })))) : null,
         tasks.length ? h(Fragment, null,
           h("h2", { className: "eg-section-title" }, `底层任务卡明细（${tasks.length} 个）`),

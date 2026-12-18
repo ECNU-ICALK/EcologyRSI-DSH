@@ -391,11 +391,11 @@ const findAll = (node, pred, out = []) => {
 };
 
 (async () => {
-  // 1. Fresh install defaults to ready bundled microcosm suite -> submit button ENABLED
+  // 1. Fresh install defaults to ready bundled microcosm @2 suite -> submit button ENABLED
   resetHooks();
   let tree = expand(exp.NewEvolutionForm({ go: () => {}, catalog }));
   let suiteSel = findAll(tree, (n) => n.type === "select" && n.props.name === "suite")[0];
-  assert.strictEqual(suiteSel.props.value, "microcosm.control.world_model@1");
+  assert.strictEqual(suiteSel.props.value, "microcosm.control.world_model@2");
   let optgroups = findAll(suiteSel, (n) => n.type === "optgroup");
   assert.deepStrictEqual(
     optgroups.map((g) => g.props.label),
@@ -426,6 +426,36 @@ const findAll = (node, pred, out = []) => {
   // Attempting form submit on unready suite must NOT issue POST /api/evolutions
   await tree.props.onSubmit({ preventDefault: () => {} });
   assert.strictEqual(fetchCalls.length, 0, "Submit on unready suite must not call fetch");
+
+  // 3. Full-data catalog (all suites ready) defaults to non-legacy ecology.control.cross_domain@2,
+  //    keeps legacy optgroup collapsed, and places @2 suites prominently with clean display labels
+  const allReadyCatalog = {
+    ...catalog,
+    suites: catalog.suites.map((s) => ({
+      ...s,
+      data_ready: true,
+      train_data_ready: true,
+      holdout_data_ready: true,
+      missing_datasets: [],
+      train_missing_datasets: [],
+      holdout_missing_datasets: [],
+    })),
+  };
+  resetHooks();
+  tree = expand(exp.NewEvolutionForm({ go: () => {}, catalog: allReadyCatalog }));
+  suiteSel = findAll(tree, (n) => n.type === "select" && n.props.name === "suite")[0];
+  assert.strictEqual(suiteSel.props.value, "ecology.control.cross_domain@2");
+  optgroups = findAll(suiteSel, (n) => n.type === "optgroup");
+  assert.deepStrictEqual(
+    optgroups.map((g) => g.props.label),
+    ["综合总任务组（多领域联合进化）", "单领域任务组（一域一组）"]
+  );
+  const multiOpts = findAll(optgroups[0], (n) => n.type === "option");
+  const singleOpts = findAll(optgroups[1], (n) => n.type === "option");
+  assert.strictEqual(multiOpts[0].props.value, "ecology.control.cross_domain@2");
+  assert(renderText(multiOpts[0]).includes("@2 物理孔隔离"), renderText(multiOpts[0]));
+  assert.strictEqual(singleOpts[1].props.value, "microcosm.control.world_model@2");
+  assert(renderText(singleOpts[1]).includes("@2 物理孔隔离"), renderText(singleOpts[1]));
   process.exit(0);
 })();
 """,

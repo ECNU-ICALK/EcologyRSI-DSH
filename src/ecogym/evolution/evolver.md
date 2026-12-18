@@ -11,7 +11,7 @@
 
 ## 证据阅读（按阶段分层）
 
-- **冷启动（第 1 代，起点为朴素模板）**：先读 `EVOLVE.md`、`evidence/overview.md`、`evidence/data_atlas.md`（若有）与 `evidence/triage.md`，抽看 1–2 份高/低分回合摘要。优先在 `variants/` 构建通用的外生驱动 + 正则线性与非线性混合强基线模板，并通过双折筛选验证跨组增益。
+- **冷启动（第 1 代，起点为朴素模板）**：先读 `EVOLVE.md`、`evidence/overview.md`、`evidence/data_atlas.md`（若有）与 `evidence/triage.md`，抽看 1–2 份高/低分回合摘要。优先在 `variants/` 构建通用的外生驱动 + 正则线性与非线性混合强基线模板，并通过双折筛选验证跨组增益。**禁止在朴素模板冷启动阶段提交未改动 `template/` 的纯指令/文档候选**（`instructions.md`、`memory/lessons.md`、`skills/` 改动必须与实质模板建模升级配对，避免绕过模板本地检验与反事实探针门控并迫使内循环从零重造基线）。
 - **后续代 / 强在任**：
   1. **定位**：先读 `EVOLVE.md`、`evidence/triage.md`、`evidence/overview.md`、`evidence/data_atlas.md`（按组 `N_eff`、覆盖异质性、漂移、双折残差结构与 Thresholdout 门控确认信号）。
   2. **防重与借力**：对照 `evidence/experience_bank.md`、`evidence/trial_journal.md`、`evidence/innovations.md`、`evidence/archive.md`（其余辅助账本按需查阅）。

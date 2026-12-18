@@ -4,6 +4,29 @@
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；汇总 V15 五域可控生态世界模型扩展、V16 零预下载自主 GPU 建模与智能体按需动态获取架构重构，以及最终交付前全仓深度审阅 **P0–P2 共 17 项闭环修复** 与 V16 全 5 域最终交付包（`colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`、`colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`、`dist/ecogym-src-v16-final.tar.gz`）：
 
+### V16 最终交付全面审阅闭环修复（2026-12-18：CPU 6 项 + Batch A 核心/Mode B/Colab 加固 + Batch B 微宇宙 `@2` 物理孔隔离协议 + 9 项对抗审阅加固）
+- **CPU 进化平台期与门控 6 项修复**（`evaluation/suite.py`、`evolution/{evolver,loop}.py`、`evolution/evolver.md`、`episodes/{tools,runner}.py`）：
+  - `compare_suite` 在确定性评测下新增严格平局帕累托解锁（`strict_tie_pareto`）：允许 8 任务存在精确平局（`interval[0] == 0.0`）且至少 1 任务增益 `>= min_delta`、零任务退化超过 `PARETO_TIE` 时以 `pareto_improvement` 采纳（非确定性评测严格禁用）；
+  - `dead_ends` 排除纯净正增益且无探针/单任务退化的 `below_practical_delta` 微步迭代，避免将有效增量误记为死胡同；
+  - `_fast_track_note` 精确呈现 `task_cap`/`PARETO_TIE`/`PLATEAU_TASK_TOLERANCE` 与区间跨 0 口径，新增 `_is_trivial_doc_only_shell_edit` 与 `_fast_track_eligible_candidates` 防止极小文档微调劫持退出快速通道，并统一 `_fast_track_regime` 末代对称性与单波早剪策略；
+  - 冷启动（在任本地均分 `<= 0.05`）纯说明/无模板改动候选在 `evolver.md` 与 `check_candidate` 双端硬拦截；
+  - `EpisodeConfig` / `EpisodeTools` 透传套件 `min_probe_pass_rate`，`apply_probe_non_regression_guard` 为弱起点本地探针引入有界二级棘轮上限。
+- **Batch A 核心门控、进化循环、Mode B 与 `verify.py` / Colab 6 项加固**（`evolution/{evolver,loop,relay,pareto,verify}.py`、`episodes/{tools,judge,search}.py`、`episodes/models/{worker_main,acquire}.py`、两份 V16 Notebook）：
+  - `_smoke_entries` 保留 `coverage`/`origins`/`diagnostics`，`_cacheable_stage_reports` 剔除瞬态诊断错误实现三态缓存并在后续调用自动重试；
+  - `recover_invalid_start` 升级为独立自检（`recovery_score_below_floor`、前折与探针 fail-closed：`probe_eval_error`/`probe_unverified_low_budget`/`probe_below_recovery_floor`）；
+  - `_pool_incumbent_entries` 拒绝缺失 `plan.measurement` 的历史条目，新增对称零进展崩溃过滤 `_filter_degenerate_arm_entries`（保护有产出超时回合）；
+  - `select_finalists` 要求终段完整覆盖方可成为 `h2h_champion`，排名纳入 `full_coverage` 并在多槽位筛选校验 `calibrated_robust > 0`；
+  - `_should_retry_degenerate_episode` 尊重 `kept_start=True`，`_recover_episodes` 仅恢复最新 `attempt` 忽略已废弃零进展尝试，`pareto._incremental_gain` 对零交集任务映射返回 `None` 杜绝跨任务伪增益；
+  - Mode B 修复多控制槽位固定顺序（`action_future_slots` 不被前缀全零截断）、`BuiltinSequenceModel` 支持异构长度历史与按 `(step, horizons)` 分区落盘/推理、`extract_future_tensor` 按 `segment_id` 遮蔽跨段未来、`judge.reference_scores` 委托 `bench.reference_scores`、`acquire.py` 校验远端分支 SHA 防陈旧缓存且对 `installer=0` 但零包核验返回 `ok=False`、`search.py` 新增 `SearchDisabledError`（`raise_if_disabled=True`）并对 PyPI 多候选全失败显式抛错；
+  - `verify_holdout` 优先复用完整未损 `.npz` 回合，全部既有尝试均损坏时严格拒重跑（杜绝留出二次偷看泄漏）；
+  - 两份 V16 Colab Notebook 完成 6 项交付加固：Cell 1/2 写入 Drive 前双向 `EXPECTED_SRC_SHA` 校验防陈旧包覆盖、Cell 2/3 先停旧服务（含 `worker_main`）再替换代码或重启、Cell 3 先恢复 `harnesses`/`trajectories`/`verifications` 再原子 `os.replace` 写入 `ledger.sqlite3`、Mode A/B 彻底隔离本地 `ECOGYM_HOME` 与 `SNAP_DIR`、Mode B Cell 3 回放固定 `resolved_revision` 并重下仅含 `.metadata` 或未核验目录、就绪门控升级至 `17/17` 套件并校验 `@2` 套件加载、Cell 4 接入 `@2` 套件配置且精简源码归档排除 `colab/*.ipynb` 消除自引用。
+- **Batch B 域无关物理单元隔离注册中心与微宇宙 `@2` 物理孔零交集协议**（`task/isolation.py`、`task/suite.py`、`evolution/verify.py`、`domains/microcosm/{__init__,control_loader}.py`、`web/plugin/lib/client.js`、6 份 `@2` TOML、`docs/datasets-and-suites.md`）：
+  - 新增域无关 `src/ecogym/task/isolation.py`（`register_physical_unit_provider`、`check_suite_physical_isolation`、`dev_physical_units`、`sealed_physical_units`、`uses_strict_physical_isolation`），核心模块保持严格零领域词表；
+  - 新增微宇宙 `@2` 物理孔严格无重叠数据集（`microcosm_algae_b1_2026_v2_disjoint`、`microcosm_algae_b2_2026_v2_disjoint`）、任务卡（`microcosm.b1.control@2`、`microcosm.b2.control@2`）与套件（`microcosm.control.world_model@2`、`ecology.control.cross_domain@2`），全仓扩展至 **5 域 · 14 份数据集 · 17 套基准（含 11 套 v2 套件）**，同步更新 DSH 面板（`client.js` 默认优先选中非旧版 `@2` 套件、规范显示名称与排序）与 `docs/datasets-and-suites.md` 目录，完整保留 `@1` 向后兼容；严格保证训练/留出开发物理孔零交集、开发/封存物理孔零交集、OOD `calibration_fit + calibration_uq` 零未见处理泄漏且原样保留封存群落；
+  - `check_suite`、`verify.holdout_leakage`（含跨多跳仅提议祖先追踪）与 `verify._audit_version_artifacts` 全链路拦截 `@1`/`@2` 混用及跨运行物理孔走私（`leakage_kind="physical_well_overlap"`）。
+- **9 项对抗审阅回归加固**：`check_candidate` 对局部缓存 `ref_probes` 自动补拉缺失任务全样本基准；`incumbent_smoke()` 自动刷新瞬态诊断错误；生成探针模板 `_extract_segment_id` 将复用标签规整为连续段 ID；`recover_invalid_start` 对缺失/未验证探针 fail-closed 且显式 `min_probe_pass_rate=0.0` 不归零非退步阈值；`_is_trivial_doc_only_shell_edit` 拒绝 `bool` 行数与空补丁；`worker_main.py` 混合类型分区制品（`torch_seq_partitioned` 内含 `builtin_seq` 分区）正常加载与推理；`v1` 群落 `microcosm_episode_stage_wells` 16/16 真实阶段孔数精确对齐并拒绝非法 episode ID；`holdout_leakage` 多跳祖先与 Mode B 制品物理孔交叉审计；Mode B Cell 3 回放严检 `.ecogym_download.json` `resolved_revision`。
+- **验证与可复现交付**：新增 `tests/ecogym/test_v16_deliverable_audit_fixes.py`（18 项端到端回归测试）；`make test`（**1,264 项单元测试全部通过，0 失败 / 0 错误**，50 项按预期跳过）、`make lint`（0 错误）、`node --check src/ecogym/web/plugin/lib/{client,index}.js`（0 错误）、`uv lock --check --offline`（通过）、`test_layers.py` & `test_generalization_invariants.py`（全绿）、`worker_main.py` 独立零 `PYTHONPATH` 自检通过，并基于提交 `HEAD` 使用 `git archive` 可复现构建精简归档 `dist/ecogym-src-v16-final.tar.gz` 同步双 V16 Notebook。
+
 ### V16 四路实跑二次深度法医审计 8 项闭环修复（2026-12-18：`evo:5c57fd1ed636`、`evo:cb0ea813e194`、`evo:bdb0efc4e43f`、`evo:bddc6182d85f`）
 - **Fix 1 `check_candidate` 全任务非 smoke 覆盖率与诊断违例硬门控 + `screen_templates` 违例预警**（`evolution/evolver.py`）：`check_candidate` 以有限值安全记录全任务 `smoke["min_coverage"]`（杜绝 `NaN` 泄漏），硬拦截任意非 smoke 任务 `status != "ok"` 或 `coverage < 0.999`（杜绝 Run 3 `g1r1c` 微宇宙 81%–85% 覆盖率逃逸并引发 33 次 `recover_invalid_start` 旁路），同步拦截状态退化（`ok -> error`）并硬拦截 `max_violation_rate > suite_gates.max_diagnostic_violation_rate`（杜绝 Run 4 `g1r2b` 99.48% 违例白耗 32 回合终审；当在任已违例/缺损且候选未恶化时仅告警不死锁）；`screen_templates` 同步输出 `diagnostic_warning` 与汇总 `note`。
 - **Fix 2 朴素在任模板下本地探针门控与实跑回合探针对齐**（`evolution/evolver.py`）：新增模块级 `_resolve_probe_gate_incumbent`，仅当在任模板为朴素基线（均分 `<= 0.05` 且模板探针低于 `min_probe_pass_rate`）且观测回合探针更高时，将筛查基准提升至 `min(incumbent_episode_probe_rate, min_probe_pass_rate)`（在套件 `0.70` 阈值下将 Run 3/Run 4 G1 下限由 `50.0%` 恢复至 `70.0%`、Run 4 G0 恢复至 `64.72%`），同时完整保持强在任与非朴素在任模板原行为。

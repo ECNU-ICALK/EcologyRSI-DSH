@@ -667,6 +667,141 @@ def _episode_healthy_for_reuse(
     )
 
 
+TRIVIAL_DOC_SHELL_PATHS = frozenset({"memory/lessons.md", "instructions.md"})
+TRIVIAL_DOC_SHELL_MAX_LINES = 10
+
+
+def _is_trivial_doc_only_shell_edit(changes: Sequence[Mapping[str, Any]], agent_changed: bool) -> bool:
+    """True when a candidate edits ``template/`` plus only a tiny (<=10 lines) doc edit to lessons/instructions."""
+
+    if agent_changed or not changes:
+        return False
+    if not any(str(item.get("path") or "").startswith("template/") for item in changes):
+        return False
+    shell_changes = [
+        item for item in changes
+        if not str(item.get("path") or "").startswith("template/") and str(item.get("path") or "") != "harness.toml"
+    ]
+    if not shell_changes:
+        return False
+    total_lines = 0
+    for item in shell_changes:
+        path = str(item.get("path") or "")
+        if path not in TRIVIAL_DOC_SHELL_PATHS:
+            return False
+        raw_add = item.get("added")
+        raw_rem = item.get("removed")
+        if (
+            isinstance(raw_add, int)
+            and not isinstance(raw_add, bool)
+            and isinstance(raw_rem, int)
+            and not isinstance(raw_rem, bool)
+        ):
+            total_lines += max(0, raw_add) + max(0, raw_rem)
+        else:
+            patch = str(item.get("patch") or "")
+            patch_lines_n = sum(
+                1 for line in patch.splitlines()
+                if (line.startswith("+") and not line.startswith("+++"))
+                or (line.startswith("-") and not line.startswith("---"))
+            )
+            if patch_lines_n == 0 and str(item.get("kind") or "") != "unchanged":
+                return False
+            total_lines += patch_lines_n
+    return total_lines <= TRIVIAL_DOC_SHELL_MAX_LINES
+
+
+def _fast_track_eligible_candidates(candidates: Sequence[Mapping[str, Any]]) -> bool:
+    """True when at least one candidate is pure ``template_only`` and every other candidate has at most a tiny
+    doc-only shell edit, preventing a single minor note edit from hijacking an entire fast-track generation."""
+
+    return (
+        bool(candidates)
+        and any(item.get("template_only") for item in candidates)
+        and all(item.get("template_only") or item.get("trivial_doc_edit") for item in candidates)
+    )
+
+
+def _filter_degenerate_arm_entries(
+    arm_entries: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Symmetrically drop degenerate zero-progress / uncompensated-loss replicates from an arm when at least
+    one healthy replicate remains; never drops timed-out episodes that made progress."""
+
+    entries_list = list(arm_entries)
+    if len(entries_list) <= 1:
+        return entries_list
+    healthy = [entry for entry in entries_list if _episode_healthy_for_reuse(entry)]
+    return healthy if healthy else entries_list
+
+
+def _should_retry_degenerate_episode(
+    finished: Mapping[str, Any],
+    scored: Mapping[str, Any],
+    *,
+    budget_seconds: float,
+    score: Any,
+) -> bool:
+    """True when an episode ended in an unrecovered degenerate loop / zero-progress / non-positive abort."""
+
+    if finished.get("status") == "infra_failed":
+        return False
+    score_nonpositive = score is None or (is_finite(score) and float(score) <= 0.0)
+    no_ratchet = (
+        not bool(scored.get("auto_workspace_ratchet"))
+        and not bool(scored.get("auto_ratchet"))
+    )
+    no_submissions = int(finished.get("submissions") or 0) == 0
+    raw_evals = finished.get("local_evaluations")
+    no_local_evals = isinstance(raw_evals, int) and not isinstance(raw_evals, bool) and raw_evals == 0
+    zero_eval_timeout = (
+        finished.get("status") == "timeout"
+        and finished.get("exit_code") not in (0, None)
+        and no_local_evals
+    )
+    budget_s = max(1.0, float(budget_seconds))
+    raw_sec = finished.get("seconds")
+    elapsed_s = (
+        float(raw_sec)
+        if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool) and is_finite(raw_sec)
+        else budget_s
+    )
+    not_kept_start = not bool(finished.get("kept_start"))
+    early_tool_loop_no_sub = (
+        bool(finished.get("tool_loop_aborted"))
+        and no_submissions
+        and no_ratchet
+        and not_kept_start
+        and elapsed_s < 0.50 * budget_s
+    )
+    zero_progress_abort = (
+        (
+            (
+                bool(finished.get("tool_loop_aborted"))
+                or bool(finished.get("token_budget_refused"))
+                or zero_eval_timeout
+            )
+            and no_local_evals
+            and no_submissions
+            and no_ratchet
+            and not_kept_start
+        )
+        or early_tool_loop_no_sub
+    )
+    degenerate_zero = (
+        (
+            bool(finished.get("tool_loop_aborted"))
+            or bool(finished.get("token_budget_refused"))
+            or zero_eval_timeout
+        )
+        and no_submissions
+        and no_ratchet
+        and not_kept_start
+        and score_nonpositive
+    )
+    return bool(degenerate_zero or zero_progress_abort)
+
+
 def _normalize_template_sig(sig: Any) -> tuple[str, ...] | None:
     if isinstance(sig, str) and sig:
         return (sig,)
@@ -1077,6 +1212,17 @@ class Evolution:
     # ---- the run ----------------------------------------------------------------------------------------------
 
     def start(self, *, label: str = "", run_id: str | None = None) -> str:
+        from ..task.isolation import check_suite_physical_isolation, uses_strict_physical_isolation
+
+        suite_obj = getattr(self, "suite", None)
+        suite_train = tuple(getattr(suite_obj, "train", ()) or ())
+        suite_holdout = tuple(getattr(suite_obj, "holdout", ()) or ())
+        if uses_strict_physical_isolation((*suite_train, *suite_holdout)):
+            iso_violations = check_suite_physical_isolation(
+                suite_train, suite_holdout, suite_id=str(getattr(suite_obj, "id", ""))
+            )
+            if iso_violations:
+                raise ValueError("suite physical isolation violated: " + "; ".join(iso_violations))
         _preflight_model_tools(self.config)
         run_id = run_id or f"evo:{uuid.uuid4().hex[:12]}"
         origin: dict[str, Any] = {}
@@ -1294,19 +1440,20 @@ class Evolution:
             return False
         if self.config.template_fast_track:
             return True
-        if not self.config.auto_fast_track:
+        if not (self.config.auto_fast_track and generation < self.config.generations):
             return False
         eligible, _ = self._auto_fast_track_state(view)
         return eligible
 
     def _fast_track(self, generation: int, candidates: Sequence[dict[str, Any]], view: dict[str, Any]) -> bool:
         """Whether a round judges each version's template once (``_fast_track_templates``) instead of running
-        agent episodes: every candidate changes its template only, and the run asks for it (``template_fast_track``)
-        or, with ``auto_fast_track``, the last agent round's template retention or saturation triggers fast-track
-        without hitting ``FAST_TRACK_STALL_RESET``. Never by itself in the last generation, so that the
-        final version is chosen with agents."""
+        agent episodes: candidates are ``template_only`` (allowing a minor doc-only note edit alongside a
+        ``template_only`` candidate so one tiny doc edit cannot hijack the whole round), and the run asks for it
+        (``template_fast_track``) or, with ``auto_fast_track``, the last agent round's template retention or
+        saturation triggers fast-track without hitting ``FAST_TRACK_STALL_RESET``. Never by itself in the last
+        generation, so that the final version is chosen with agents."""
 
-        if not generation or not candidates or not all(item.get("template_only") for item in candidates):
+        if not generation or not _fast_track_eligible_candidates(candidates):
             return False
         if self.config.template_fast_track:
             return True
@@ -1330,12 +1477,20 @@ class Evolution:
             max(PARETO_MIN_DELTA, PARETO_DELTA_SHARE * self.suite.gates.min_delta)
             if self.suite.gates.min_delta > 0 else 0.0
         )
-        return (f"{when}：这一代的候选如果都只改 `template/`（指令、技能、经验、钩子和 [agent] 都不改），"
-                "就不跑智能体回合，每个版本的模板在每个训练任务的隐藏期上各评一次。"
-                f"这时的比较是确定性的：平均增益大于门槛、没有任务变差超过 {PARETO_TIE}、关键时距没有超限，"
-                "就采纳，不论区间是否跨 0；若平均增益未过实用门槛但区间下限整体大于 0、"
-                f"平均增益大于 {pareto_floor:g} 且没有任务变差超过 {PLATEAU_TASK_TOLERANCE}"
-                "（关键时距未超限），也可作为平台期严格帕累托改进采纳。")
+        task_cap = self.suite.gates.task_cap
+        cap_txt = f"{task_cap:g}" if task_cap is not None else f"{PARETO_TIE:g}"
+        return (
+            f"{when}：这一代的候选如果都只改 `template/`（指令、技能、经验、钩子和 [agent] 都不改），"
+            "就不跑智能体回合，每个版本的模板在每个训练任务的隐藏期上各评一次。"
+            f"这时的比较是确定性的：常规门控要求平均增益大于实用门槛且区间下限大于 0，"
+            f"单任务退步上限为 {cap_txt}（关键时距未超限）；"
+            f"若平均增益大于实用门槛但区间跨 0，只要没有任务变差超过 {PARETO_TIE}（关键时距未超限），"
+            "也可直接按确定性帕累托改进采纳，不论区间是否跨 0；"
+            f"若平均增益未过实用门槛但大于 {pareto_floor:g}（关键时距未超限），"
+            f"只要满足「区间下限大于 0 且无任务变差超过 {PLATEAU_TASK_TOLERANCE}」"
+            f"或「至少一个任务达标提升且无任务变差超过 {PARETO_TIE}」，"
+            "也可作为平台期严格帕累托改进采纳。"
+        )
 
     def _incumbent_has_complete_agent_episodes(self, view: dict[str, Any], incumbent_digest: str) -> bool:
         """Whether ``incumbent_digest`` already has >= ``repeats`` usable non-fast-track episodes on every task."""
@@ -2334,6 +2489,8 @@ class Evolution:
                 row = {key: item[key] for key in ("name", "digest")}
                 if item.get("template_only"):
                     row["template_only"] = True
+                if item.get("trivial_doc_edit"):
+                    row["trivial_doc_edit"] = True
                 if item.get("relay_origin"):
                     row["relay_origin"] = item["relay_origin"]
                 for meta_key in ("beam_branch", "beam_parent", "beam_parent_label", "base"):
@@ -2344,8 +2501,7 @@ class Evolution:
                 not fast_tracked
                 and generation == self.config.generations
                 and self.config.auto_fast_track
-                and candidates
-                and all(item.get("template_only") for item in candidates)
+                and _fast_track_eligible_candidates(candidates)
                 and self._auto_fast_track_state(view)[0]
                 and self._incumbent_has_complete_agent_episodes(view, incumbent.digest)
             ):
@@ -2475,6 +2631,17 @@ class Evolution:
             view, incumbent, snapshot, measurement, generation, entries,
             allow_pool=bool(self.config.reuse_incumbent and not fast_tracked),
         )
+        filtered_pool: dict[str, list[dict[str, Any]]] = {
+            tid: _filter_degenerate_arm_entries(vals) for tid, vals in pool.items()
+        }
+        round_inc_by_task: dict[str, list[dict[str, Any]]] = {}
+        for task in self.tasks:
+            cur_inc = [
+                entry for entry in entries
+                if entry.get("role") == "incumbent" and entry.get("task") == task.id and usable(entry)
+            ]
+            if cur_inc:
+                round_inc_by_task[task.id] = _filter_degenerate_arm_entries(cur_inc)
         confidence = adjusted_confidence(self.suite.gates.confidence, len(candidates))
         required_replicates = 1 if fast_tracked else self.config.repeats
         max_under_replicated = max(1, len(self.tasks) // 4) if required_replicates >= 2 else 0
@@ -2484,10 +2651,16 @@ class Evolution:
             pruned = any(entry.get("status") == "pruned" and entry.get("candidate") == candidate["name"]
                          for entry in entries)
             pairs, missing, under_replicated = [], [], []
+            compared_entries: list[dict[str, Any]] = []
+            within_round_task_deltas: list[float] = []
+            within_round_complete = True
+            inc_pool_count = 0
+            inc_round_count = 0
             for task in self.tasks:
-                own = [entry for entry in entries if entry["role"] == "candidate" and entry["task"] == task.id
-                       and entry["candidate"] == candidate["name"] and usable(entry)]
-                theirs = pool.get(task.id, [])
+                own_raw = [entry for entry in entries if entry["role"] == "candidate" and entry["task"] == task.id
+                           and entry["candidate"] == candidate["name"] and usable(entry)]
+                own = _filter_degenerate_arm_entries(own_raw)
+                theirs = filtered_pool.get(task.id, [])
                 have = min(len(own), len(theirs))
                 needed = 1 if pruned else required_replicates
                 if have < 1:
@@ -2495,6 +2668,19 @@ class Evolution:
                     continue
                 if have < needed:
                     under_replicated.append(task.id)
+                compared_entries.extend(own)
+                compared_entries.extend(theirs)
+                inc_pool_count += len(theirs)
+                cur_inc_entries = round_inc_by_task.get(task.id, [])
+                inc_round_count += len(cur_inc_entries)
+                own_scores = [s for e in own if (s := finite_float(e.get("score"))) is not None]
+                cur_inc_scores = [s for e in cur_inc_entries if (s := finite_float(e.get("score"))) is not None]
+                if own_scores and cur_inc_scores:
+                    within_round_task_deltas.append(
+                        (sum(own_scores) / len(own_scores)) - (sum(cur_inc_scores) / len(cur_inc_scores))
+                    )
+                else:
+                    within_round_complete = False
                 own_evals = tuple(self._evaluation(entry) for entry in own)
                 v2_meta = self._task_pair_v2_metadata(
                     task, own, own_evals, candidate.get("harness"), run_id=run_id, generation=generation,
@@ -2522,13 +2708,22 @@ class Evolution:
             if fast_tracked:
                 body["fast_track"] = True
             if pairs:
-                # template programs judged once each (or agent rounds where every usable episode on both sides scored
-                # on its fixed start template) are deterministic: a Pareto gain may pass (compare_suite)
-                pair_det = fast_tracked or _all_scored_on_fixed_start(entries, candidate["name"], self.tasks)
+                # template programs judged once each (or agent rounds where every compared episode on both sides
+                # — including any pooled incumbent replicates — scored on its fixed start template) are deterministic:
+                # a Pareto gain may pass (compare_suite)
+                pair_det = fast_tracked or _all_scored_on_fixed_start(compared_entries, candidate["name"], self.tasks)
                 decision = compare_suite(pairs, self.suite.gates, {"run": run_id, "generation": generation,
                                                                    "candidate": candidate["name"]},
                                          confidence=confidence,
                                          **({"deterministic": True} if pair_det else {})).to_dict()
+                decision["pooled_delta"] = decision.get("delta")
+                decision["within_round_delta"] = (
+                    round(sum(within_round_task_deltas) / len(within_round_task_deltas), 6)
+                    if (within_round_complete and within_round_task_deltas)
+                    else None
+                )
+                decision["incumbent_pool_count"] = inc_pool_count
+                decision["incumbent_round_count"] = inc_round_count
                 if under_replicated and not too_few_replicates:
                     decision["under_replicated"] = under_replicated
                 if pruned:
@@ -2604,7 +2799,9 @@ class Evolution:
             "frontier": next_frontier,
         })
         if not fast_tracked:
-            self._record_template_attribution(run_id, generation, plan, jobs, entries, view)
+            self._record_template_attribution(
+                run_id, generation, plan, jobs, entries, view, incumbent_pool=filtered_pool
+            )
         self._record_round_playbook(run_id, generation)
         references = self._public_reference(research, entries, adopted["name"] if adopted else None)
         if references:
@@ -2645,9 +2842,12 @@ class Evolution:
 
     def _record_template_attribution(self, run_id: str, generation: int, plan: dict[str, Any],
                                      jobs: list[tuple[Harness, str, str | None]], entries: list[dict[str, Any]],
-                                     view: dict[str, Any]) -> None:
+                                     view: dict[str, Any], *,
+                                     incumbent_pool: Mapping[str, Sequence[dict[str, Any]]] | None = None) -> None:
         try:
-            result = self._template_attribution(jobs, entries, plan["measurement"], view["rounds"])
+            result = self._template_attribution(
+                jobs, entries, plan["measurement"], view["rounds"], incumbent_pool=incumbent_pool
+            )
         except Cancelled:
             raise
         except Exception as error:  # a diagnostic must not block a committed round or the next one
@@ -2657,12 +2857,23 @@ class Evolution:
             "stage": SCORED_STAGE, "judge_protocol": self._judge_protocol(), **result})
 
     def _template_attribution(self, jobs: list[tuple[Harness, str, str | None]], entries: list[dict[str, Any]],
-                              measurement: str, rounds: Sequence[dict[str, Any]]) -> dict[str, Any]:
+                              measurement: str, rounds: Sequence[dict[str, Any]], *,
+                              incumbent_pool: Mapping[str, Sequence[dict[str, Any]]] | None = None) -> dict[str, Any]:
         # A complete reference can be reused across identical programs, even when the surrounding harness changes.
         groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for entry in entries:
             label = "incumbent" if entry["role"] == "incumbent" else entry["candidate"]
+            if label == "incumbent" and incumbent_pool is not None and entry["task"] in incumbent_pool:
+                continue
             groups.setdefault((label, entry["task"]), []).append(entry)
+        if incumbent_pool is not None:
+            for tid, pooled_vals in incumbent_pool.items():
+                groups[("incumbent", tid)] = list(pooled_vals)
+            for key_pair, vals in list(groups.items()):
+                if key_pair[0] != "incumbent":
+                    usable_vals = [e for e in vals if usable(e)]
+                    if usable_vals:
+                        groups[key_pair] = _filter_degenerate_arm_entries(usable_vals)
         prior: dict[str, tuple[int, dict[str, Any]]] = {}
         for round_ in rounds:
             for arm in (round_.get("template_attribution") or {}).get("arms", {}).values():
@@ -3091,7 +3302,7 @@ class Evolution:
                 if src_gen < 0 or src_gen >= generation or (generation - src_gen) > max_pool_age:
                     continue
                 plan_meas = (round_.get("plan") or {}).get("measurement")
-                if plan_meas is not None and plan_meas != measurement:
+                if not plan_meas or plan_meas != measurement:
                     continue
                 for entry in round_.get("episodes") or ():
                     if not isinstance(entry, Mapping) or entry.get("role") != "incumbent":
@@ -3154,7 +3365,7 @@ class Evolution:
                 if src_gen < 0 or src_gen >= generation or (generation - src_gen) > max_pool_age:
                     continue
                 plan_meas = (round_.get("plan") or {}).get("measurement")
-                if measurement is not None and plan_meas is not None and plan_meas != measurement:
+                if measurement is not None and (not plan_meas or plan_meas != measurement):
                     continue
                 for entry in round_.get("episodes") or ():
                     if not isinstance(entry, Mapping) or entry.get("role") != "incumbent":
@@ -3687,6 +3898,10 @@ class Evolution:
             and any(item["path"].startswith("template/") for item in changes)
             and all(item["path"].startswith("template/") or item["path"] == "harness.toml" for item in changes)
         )
+        is_trivial_doc_edit = (
+            not is_template_only_diff
+            and _is_trivial_doc_only_shell_edit(changes, agent_changed)
+        )
         harness_obj = candidate.get("harness")
         shell_dig = candidate.get("non_template_shell_digest") or _safe_shell_digest(harness_obj)
         tpl_dig = candidate.get("template_digest") or _safe_template_digest(harness_obj)
@@ -3743,6 +3958,8 @@ class Evolution:
         if prop_model:
             body["proposer_model"] = prop_model
         template_only = candidate["status"] == "proposed" and is_template_only_diff
+        if candidate["status"] == "proposed" and is_trivial_doc_edit:
+            body["trivial_doc_edit"] = True
         return body, template_only
 
     def _log_evolver_finished(
@@ -4093,6 +4310,7 @@ class Evolution:
                             "digest": candidate["digest"],
                             "harness": candidate["harness"],
                             "template_only": template_only,
+                            **({"trivial_doc_edit": True} if body.get("trivial_doc_edit") else {}),
                             "beam_branch": idx + 1,
                             "beam_parent": parent_harness.digest,
                             "beam_parent_label": p_label,
@@ -4123,7 +4341,7 @@ class Evolution:
                 pending_non_relay,
                 prefer_template_only=prefer_template_only,
                 keep_keys=(
-                    "name", "digest", "harness", "template_only",
+                    "name", "digest", "harness", "template_only", "trivial_doc_edit",
                     "beam_branch", "beam_parent", "beam_parent_label", "base",
                 ),
             ))
@@ -4208,6 +4426,7 @@ class Evolution:
                 pending.append({
                     "name": candidate["name"], "digest": candidate["digest"],
                     "harness": candidate["harness"], "template_only": template_only,
+                    **({"trivial_doc_edit": True} if body.get("trivial_doc_edit") else {}),
                     "smoke": body.get("smoke"),
                     "_body": body, "_candidate": candidate,
                     **({"base": body["base"]} if body.get("base") else {}),
@@ -4219,7 +4438,7 @@ class Evolution:
                 run_id,
                 pending,
                 prefer_template_only=prefer_tpl,
-                keep_keys=("name", "digest", "harness", "template_only", "base"),
+                keep_keys=("name", "digest", "harness", "template_only", "trivial_doc_edit", "base"),
             )
         self._log_evolver_finished(run_id, generation, outcome, model=chosen_model)
         return found
@@ -4513,7 +4732,13 @@ class Evolution:
     ) -> list[dict[str, Any]]:
         """Promote top cross-stage relay finalists as official round candidates (or early-exit if all worse)."""
 
-        finalists = select_finalists(completed_stages, limit=self._relay_finalist_limit())
+        gates = getattr(getattr(self, "suite", None), "gates", None)
+        finalists = select_finalists(
+            completed_stages,
+            limit=self._relay_finalist_limit(),
+            min_delta=getattr(gates, "min_delta", None),
+            task_cap=getattr(gates, "task_cap", None),
+        )
         promoted: list[dict[str, Any]] = []
         for idx, item in enumerate(finalists):
             final_name = NAMES[idx]
@@ -4587,6 +4812,7 @@ class Evolution:
             promoted.append({
                 "name": final_name, "digest": item["digest"], "harness": harness_obj,
                 "template_only": bool(item.get("template_only")), "relay_origin": origin,
+                **({"trivial_doc_edit": True} if item.get("trivial_doc_edit") else {}),
                 **({k: item[k] for k in ("beam_branch", "beam_parent", "beam_parent_label", "base")
                     if item.get(k) is not None}),
             })
@@ -4683,7 +4909,13 @@ class Evolution:
                     tasks=stage_tasks, relay_stage=stage,
                 )
                 _require_replies(stage_entries)
-                ranked = rank_stage_candidates(stage_found, stage_entries, stage_tasks, incumbent_baseline=baseline)
+                stage_gates = getattr(getattr(self, "suite", None), "gates", None)
+                ranked = rank_stage_candidates(
+                    stage_found, stage_entries, stage_tasks,
+                    incumbent_baseline=baseline,
+                    min_delta=getattr(stage_gates, "min_delta", None),
+                    task_cap=getattr(stage_gates, "task_cap", None),
+                )
             else:
                 need_inc_tasks = [task for task in stage_tasks if task.id not in baseline]
                 stage_entries = self._relay_episodes(
@@ -4691,10 +4923,13 @@ class Evolution:
                     stage_tasks, need_inc_tasks, snapshot, stage_plan_id,
                 )
                 _require_replies(stage_entries)
+                stage_gates = getattr(getattr(self, "suite", None), "gates", None)
                 ranked = rank_stage_candidates(
                     stage_found, stage_entries, stage_tasks,
                     incumbent_baseline=baseline,
                     incumbent_prior_scores=prior_inc_scores or None,
+                    min_delta=getattr(stage_gates, "min_delta", None),
+                    task_cap=getattr(stage_gates, "task_cap", None),
                 )
 
             allow_ss = stage < total_stages
@@ -4826,22 +5061,38 @@ class Evolution:
         by_episode: dict[str, list] = {}
         for event in events:
             by_episode.setdefault(event.run_id, []).append(event)
-        recovered, attempts = {}, {}
-        for history in by_episode.values():
+        by_slot: dict[tuple[Any, ...], list[tuple[int, int, list]]] = {}
+        attempts: dict[tuple[Any, ...], int] = {}
+        for order_idx, history in enumerate(by_episode.values()):
             started = history[0].body
             context = started.get("context") or {}
             if context.get("round_plan") != plan_id:
                 continue
             task = started["task_id"]
-            entry = {"task": task, "harness": started["harness"]["digest"], "role": context["role"],
-                     "candidate": context.get("candidate"), "replicate": context["replicate"],
-                     "guidance": snapshot.guidance[task], "attempt": context["attempt"],
-                     **({"relay_stage": context["relay_stage"]} if context.get("relay_stage") is not None else {})}
-            slot = _slot(entry)
-            attempts[slot] = max(attempts.get(slot, 0), context["attempt"] + 1)
-            if slot in recovered:
-                continue
-            record = fold_episode(history)
+            attempt_num = int(context.get("attempt") or 0)
+            key_entry = {
+                "task": task, "harness": started["harness"]["digest"], "role": context["role"],
+                "candidate": context.get("candidate"), "replicate": context["replicate"],
+                **({"relay_stage": context["relay_stage"]} if context.get("relay_stage") is not None else {}),
+            }
+            slot = _slot(key_entry)
+            attempts[slot] = max(attempts.get(slot, 0), attempt_num + 1)
+            by_slot.setdefault(slot, []).append((attempt_num, order_idx, history))
+
+        recovered: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for slot, slot_histories in by_slot.items():
+            # Inspect ONLY the latest attempt per slot so a discarded earlier attempt (e.g., a degenerate
+            # attempt 0 retried as attempt 1) can never be resurrected on resume.
+            slot_histories.sort(key=lambda item: (item[0], item[1]))
+            prior_scored = 0
+            for _, _, prev_hist in slot_histories[:-1]:
+                if fold_episode(prev_hist).get("status") in SCORED_STATUSES:
+                    prior_scored += 1
+            attempt_num, _, latest_history = slot_histories[-1]
+            started = latest_history[0].body
+            context = started.get("context") or {}
+            task = started["task_id"]
+            record = fold_episode(latest_history)
             finished, scored = record.get("finished") or {}, record.get("scored") or {}
             artifact_dir = (finished.get("trajectory") or {}).get("dir")
             if (record["status"] not in SCORED_STATUSES or not artifact_dir or not scored.get("predictions")
@@ -4853,13 +5104,27 @@ class Evolution:
                 if (rec_minutes is not None and rec_minutes > 0)
                 else self.config.minutes * 60.0
             )
-            entry.update({"episode": record["episode"], "status": record["status"], "score": scored["score"],
-                          "predictions": str(Path(artifact_dir) / scored["predictions"]),
-                          "predictions_digest": scored["predictions_digest"], "tokens": finished.get("tokens"),
-                          "metered_tokens": finished.get("metered_tokens"), "seconds": finished.get("seconds"),
-                          **_episode_health_fields(finished, budget_seconds=rec_budget),
-                          **_scored_program(scored),
-                          "score_limits_match": started.get("limits") == asdict(self.config.limits)})
+            if (
+                prior_scored == 0
+                and self.config.retries > 0
+                and _should_retry_degenerate_episode(
+                    finished, scored, budget_seconds=rec_budget, score=scored.get("score")
+                )
+            ):
+                continue
+            entry = {
+                "task": task, "harness": started["harness"]["digest"], "role": context["role"],
+                "candidate": context.get("candidate"), "replicate": context["replicate"],
+                "guidance": snapshot.guidance[task], "attempt": attempt_num,
+                **({"relay_stage": context["relay_stage"]} if context.get("relay_stage") is not None else {}),
+                "episode": record["episode"], "status": record["status"], "score": scored["score"],
+                "predictions": str(Path(artifact_dir) / scored["predictions"]),
+                "predictions_digest": scored["predictions_digest"], "tokens": finished.get("tokens"),
+                "metered_tokens": finished.get("metered_tokens"), "seconds": finished.get("seconds"),
+                **_episode_health_fields(finished, budget_seconds=rec_budget),
+                **_scored_program(scored),
+                "score_limits_match": started.get("limits") == asdict(self.config.limits),
+            }
             if not usable(entry):
                 continue
             try:
@@ -5087,7 +5352,7 @@ class Evolution:
         and conservatively against the agent-derived ``incumbent_baseline``.
         """
 
-        if not (generation > 0 and stage_found and all(item.get("template_only") for item in stage_found)):
+        if not (generation > 0 and _fast_track_eligible_candidates(stage_found)):
             return False, False
         if self.config.template_fast_track:
             return True, True
@@ -5125,13 +5390,12 @@ class Evolution:
         def run_batch(batch: Sequence[tuple[Harness, str, str | None, TaskSpec, int]]) -> list[dict[str, Any]]:
             return self._run_episode_pool(batch, recovered, attempts, run_id, generation, snapshot, plan_id)
 
-        # Avoid doubling wall-clock time on high-concurrency rounds when every finalist already passed positive
-        # multi-task relay screening and all replicates fit in a single concurrency wave.
+        # Avoid doubling wall-clock time on high-concurrency rounds whenever all replicates fit in a single wave.
         should_split_early_prune = (
             self.config.early_prune
             and generation > 0
             and self.config.repeats >= 2
-            and (len(specs) > self.config.concurrency or not relay_screened_positive)
+            and len(specs) > self.config.concurrency
         )
         if not should_split_early_prune:
             return [*reused, *run_batch(specs)]
@@ -5177,6 +5441,7 @@ class Evolution:
                 model=self.config.model, reasoning_effort=active_effort, label=label, limits=self.config.limits,
                 timeouts=self.config.timeouts, expert_until=snapshot.until, local_selection=self.config.local_selection,
                 require_probes=bool(getattr(getattr(self.suite, "gates", None), "require_probes", False)),
+                min_probe_pass_rate=getattr(getattr(self.suite, "gates", None), "min_probe_pass_rate", None),
                 model_tools_enabled=self._model_tools_enabled(),
                 model_acquire_enabled=bool(getattr(self.config, "model_acquire_enabled", True)),
                 model_pretrained_enabled=bool(getattr(self.config, "model_pretrained_enabled", False)),
@@ -5227,60 +5492,16 @@ class Evolution:
             entry.pop("error", None)
             if result["status"] != "infra_failed":
                 entry.pop("upstream_error", None)
-                raw_score = result.get("score")
-                score_nonpositive = raw_score is None or (is_finite(raw_score) and float(raw_score) <= 0.0)
-                no_ratchet = (
-                    not bool(scored.get("auto_workspace_ratchet"))
-                    and not bool(scored.get("auto_ratchet"))
-                )
-                no_submissions = int(result.get("submissions") or 0) == 0
-                raw_evals = result.get("local_evaluations")
-                no_local_evals = isinstance(raw_evals, int) and not isinstance(raw_evals, bool) and raw_evals == 0
-                zero_eval_timeout = (
-                    result["status"] == "timeout"
-                    and result.get("exit_code") not in (0, None)
-                    and no_local_evals
-                )
-                budget_s = max(1.0, float(self.config.minutes) * 60.0)
-                raw_sec = result.get("seconds")
-                elapsed_s = (
-                    float(raw_sec)
-                    if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool) and is_finite(raw_sec)
-                    else budget_s
-                )
-                not_kept_start = not bool(result.get("kept_start"))
-                early_tool_loop_no_sub = (
-                    bool(result.get("tool_loop_aborted"))
-                    and no_submissions
-                    and no_ratchet
-                    and not_kept_start
-                    and elapsed_s < 0.50 * budget_s
-                )
-                zero_progress_abort = (
-                    (
-                        (
-                            bool(result.get("tool_loop_aborted"))
-                            or bool(result.get("token_budget_refused"))
-                            or zero_eval_timeout
-                        )
-                        and no_local_evals
-                        and no_submissions
-                        and no_ratchet
-                        and not_kept_start
+                if (
+                    _should_retry_degenerate_episode(
+                        result,
+                        scored,
+                        budget_seconds=self.config.minutes * 60.0,
+                        score=result.get("score"),
                     )
-                    or early_tool_loop_no_sub
-                )
-                degenerate_zero = (
-                    (
-                        bool(result.get("tool_loop_aborted"))
-                        or bool(result.get("token_budget_refused"))
-                        or zero_eval_timeout
-                    )
-                    and no_submissions
-                    and no_ratchet
-                    and score_nonpositive
-                )
-                if (degenerate_zero or zero_progress_abort) and degenerate_reruns < 1 and self.config.retries > 0:
+                    and degenerate_reruns < 1
+                    and self.config.retries > 0
+                ):
                     degenerate_reruns += 1
                     entry["degenerate_reruns"] = degenerate_reruns
                     cur_effort = active_effort or str(

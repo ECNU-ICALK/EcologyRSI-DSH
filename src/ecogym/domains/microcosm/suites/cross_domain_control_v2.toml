@@ -1,0 +1,43 @@
+# Cross-domain Control World Model @2 suite: 4 Greenhouse v2 + 4 Microcosm @2 (physically well-disjoint)
+# training tasks, 4 holdouts.
+#
+# Preserves ecology.control.cross_domain@1 for historical parity while upgrading the microcosm half to
+# @2 physically well-disjoint train/holdout pools with pure OOD calibration_fit + calibration_uq splits
+# and exact Wilcoxon signed-rank statistical power.
+id = "ecology.control.cross_domain@2"
+title = "跨领域控制世界模型 v2（4 温室 v2 + 4 微宇宙 @2 物理孔隔离、符号秩检验）：四数据集、十二任务"
+repeats = 2
+notes = """
+Balanced cross-domain Control World Model @2 benchmark (50% Greenhouse v2 + 50% Microcosm @2).
+Training (8): Greenhouse cucumber 2018 (AiCU, DeepGreens) + tomato 2019 (AICU, Digilog);
+Microcosm @2 Block 1 (B1_POOLED, B1_OOD_A) + Block 2 (B2_POOLED, B2_OOD_A).
+Holdout (4): High-dynamic greenhouse compartments (Sonoma, Automatoes) + physically disjoint
+microcosm @2 complementary OOD treatment folds (B1_OOD_B, B2_OOD_B).
+"""
+train = [
+    "greenhouse.agc2018.cucumber.control_climate@1",
+    "greenhouse.agc2018.cucumber.control_climate@1:DeepGreens",
+    "greenhouse.agc2019.tomato.control_climate@1",
+    "greenhouse.agc2019.tomato.control_climate@1:Digilog",
+    "microcosm.b1.control@2",
+    "microcosm.b1.control@2:B1_OOD_A",
+    "microcosm.b2.control@2",
+    "microcosm.b2.control@2:B2_OOD_A",
+]
+holdout = [
+    "greenhouse.agc2018.cucumber.control_climate@1:Sonoma",
+    "greenhouse.agc2019.tomato.control_climate@1:Automatoes",
+    "microcosm.b1.control@2:B1_OOD_B",
+    "microcosm.b2.control@2:B2_OOD_B",
+]
+
+[gates]
+test = "signed_rank"
+min_delta = 0.005
+confidence = 0.95
+resamples = 2000
+task_cap = 0.03
+require_probes = true
+min_probe_pass_rate = 0.70
+probe_regression_tol = 0.02
+max_diagnostic_violation_rate = 0.05

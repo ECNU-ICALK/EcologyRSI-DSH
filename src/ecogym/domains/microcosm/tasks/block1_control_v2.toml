@@ -1,0 +1,388 @@
+# Conditioned Control World Model task card: Microcosm Block 1 (v2).
+# Forecast 5-species microalgae log-densities 1, 2, and 3 days ahead conditioned on
+# unified known-future atomic daily dilution events (action) and experimental treatments (environment).
+id = "microcosm.b1.control@2"
+title = "微宇宙控制世界模型 @2 Block 1（物理孔隔离 B1_POOLED）：5 物种 1/2/3 天条件动态预测"
+dataset = "microcosm_algae_b1_2026_v2_disjoint"
+episodes = ["B1_POOLED"]
+horizons = [1, 2, 3]
+history_steps = 2
+history_scope = "partition"
+block_steps = 5
+season_steps = 1
+strata_column = "dilution_shock_flag"
+strata_mode = "interval_any"
+knowledge_files = ["../knowledge_control.md"]
+notes = """
+Microcosm Block 1 Control World Model (Temperature x Light x Phosphorus, 21 communities x 8 envs = 168 wells):
+Predicts 5-species log10(1 + count) conditioned on unified known-future daily control trajectories:
+atomic dilution_event (role = action) and factorial treatment conditions (role = environment).
+Supports :B1_OOD_A and :B1_OOD_B complementary Resolution III 2^(3-1) orthogonal OOD treatment splits.
+Evaluated with interval_any dilution-crossing stratification, microcosm.ecology@1 invariants,
+counterfactual probes (condition-filtered by inoculation), and unannounced-dilution ablation.
+"""
+
+[[targets]]
+name = "log_synwsp"
+weight = 0.2
+bounds = [0.0, 8.0]
+
+[[targets]]
+name = "log_chlre"
+weight = 0.2
+bounds = [0.0, 8.0]
+
+[[targets]]
+name = "log_gollo"
+weight = 0.2
+bounds = [0.0, 8.0]
+
+[[targets]]
+name = "log_scesp"
+weight = 0.2
+bounds = [0.0, 8.0]
+
+[[targets]]
+name = "log_chlvu"
+weight = 0.2
+bounds = [0.0, 8.0]
+
+[exogenous]
+roles = ["community_state", "action", "environment", "community"]
+min_coverage = 0.2
+
+[exogenous.max_fill_age]
+community_state = 0
+action = 0
+environment = 0
+community = 0
+
+[future]
+roles = ["action", "environment"]
+
+[diagnostics]
+[[diagnostics.transforms]]
+id = "microcosm.ecology@1"
+total_density_column = "log_total_density"
+lo = 0.0
+hi = 8.0
+zero_tol = 1e-6
+
+[diagnostics.transforms.inoculation_columns]
+log_synwsp = "inoc_synwsp_frac"
+log_chlre = "inoc_chlre_frac"
+log_gollo = "inoc_gollo_frac"
+log_scesp = "inoc_scesp_frac"
+log_chlvu = "inoc_chlvu_frac"
+
+# ---- Counterfactual ecological probes (single-step dilution + verified treatments) ----
+[[probes]]
+name = "dilution_to_synwsp"
+column = "dilution_event"
+delta = 1.0
+target = "log_synwsp"
+expected_sign = -1
+perturb_mode = "step_1"
+condition_column = "inoc_synwsp_frac"
+condition_gt = 0.0
+min_compliance = 0.85
+clip = [0.0, 1.0]
+
+[[probes]]
+name = "dilution_to_chlre"
+column = "dilution_event"
+delta = 1.0
+target = "log_chlre"
+expected_sign = -1
+perturb_mode = "step_1"
+condition_column = "inoc_chlre_frac"
+condition_gt = 0.0
+min_compliance = 0.85
+clip = [0.0, 1.0]
+
+[[probes]]
+name = "dilution_to_gollo"
+column = "dilution_event"
+delta = 1.0
+target = "log_gollo"
+expected_sign = -1
+perturb_mode = "step_1"
+condition_column = "inoc_gollo_frac"
+condition_gt = 0.0
+min_compliance = 0.85
+clip = [0.0, 1.0]
+
+[[probes]]
+name = "dilution_to_scesp"
+column = "dilution_event"
+delta = 1.0
+target = "log_scesp"
+expected_sign = -1
+perturb_mode = "step_1"
+condition_column = "inoc_scesp_frac"
+condition_gt = 0.0
+min_compliance = 0.85
+clip = [0.0, 1.0]
+
+[[probes]]
+name = "dilution_to_chlvu"
+column = "dilution_event"
+delta = 1.0
+target = "log_chlvu"
+expected_sign = -1
+perturb_mode = "step_1"
+condition_column = "inoc_chlvu_frac"
+condition_gt = 0.0
+min_compliance = 0.85
+clip = [0.0, 1.0]
+
+[[probes]]
+name = "uninoculated_synwsp_invariance"
+column = "dilution_event"
+delta = 1.0
+target = "log_synwsp"
+expected_sign = 0
+perturb_mode = "step_1"
+condition_column = "inoc_synwsp_frac"
+condition_eq = 0.0
+max_abs_delta = 1e-6
+min_compliance = 1.0
+clip = [0.0, 1.0]
+
+[[probes]]
+name = "uninoculated_chlre_invariance"
+column = "dilution_event"
+delta = 1.0
+target = "log_chlre"
+expected_sign = 0
+perturb_mode = "step_1"
+condition_column = "inoc_chlre_frac"
+condition_eq = 0.0
+max_abs_delta = 1e-6
+min_compliance = 1.0
+clip = [0.0, 1.0]
+
+[[probes]]
+name = "uninoculated_gollo_invariance"
+column = "dilution_event"
+delta = 1.0
+target = "log_gollo"
+expected_sign = 0
+perturb_mode = "step_1"
+condition_column = "inoc_gollo_frac"
+condition_eq = 0.0
+max_abs_delta = 1e-6
+min_compliance = 1.0
+clip = [0.0, 1.0]
+
+[[probes]]
+name = "uninoculated_scesp_invariance"
+column = "dilution_event"
+delta = 1.0
+target = "log_scesp"
+expected_sign = 0
+perturb_mode = "step_1"
+condition_column = "inoc_scesp_frac"
+condition_eq = 0.0
+max_abs_delta = 1e-6
+min_compliance = 1.0
+clip = [0.0, 1.0]
+
+[[probes]]
+name = "uninoculated_chlvu_invariance"
+column = "dilution_event"
+delta = 1.0
+target = "log_chlvu"
+expected_sign = 0
+perturb_mode = "step_1"
+condition_column = "inoc_chlvu_frac"
+condition_eq = 0.0
+max_abs_delta = 1e-6
+min_compliance = 1.0
+clip = [0.0, 1.0]
+
+[[probes]]
+name = "phosphorus_to_chlre"
+column = "phosphorus_wc_pct"
+delta = 99.0
+target = "log_chlre"
+expected_sign = 1
+condition_column = "inoc_chlre_frac"
+condition_gt = 0.0
+min_compliance = 0.85
+clip = [1.0, 100.0]
+
+[[probes]]
+name = "phosphorus_to_scesp"
+column = "phosphorus_wc_pct"
+delta = 99.0
+target = "log_scesp"
+expected_sign = 1
+condition_column = "inoc_scesp_frac"
+condition_gt = 0.0
+min_compliance = 0.85
+clip = [1.0, 100.0]
+
+[[probes]]
+name = "light_nd_to_chlre"
+column = "nd_filter_level"
+delta = 9.0
+target = "log_chlre"
+expected_sign = -1
+condition_column = "inoc_chlre_frac"
+condition_gt = 0.0
+min_compliance = 0.85
+clip = [0.0, 9.0]
+
+[[probes]]
+name = "temp_to_synwsp"
+column = "temperature_c"
+delta = 10.0
+target = "log_synwsp"
+expected_sign = -1
+condition_column = "inoc_synwsp_frac"
+condition_gt = 0.0
+min_compliance = 0.85
+clip = [25.0, 35.0]
+
+[[probes]]
+name = "temp_to_chlre"
+column = "temperature_c"
+delta = 10.0
+target = "log_chlre"
+expected_sign = -1
+condition_column = "inoc_chlre_frac"
+condition_gt = 0.0
+min_compliance = 0.85
+clip = [25.0, 35.0]
+
+[[probes]]
+name = "temp_to_scesp"
+column = "temperature_c"
+delta = 10.0
+target = "log_scesp"
+expected_sign = -1
+condition_column = "inoc_scesp_frac"
+condition_gt = 0.0
+min_compliance = 0.85
+clip = [25.0, 35.0]
+
+[baselines]
+menu = ["persistence"]
+tie_tolerance = 1e-12
+
+[protocol]
+# Aligned to 15-day well slots across 104 wells (6 dev + 7 sealed comms x 8 envs): 12/12/24/32/24 complete wells, zero split wells.
+kind = "four_stage"
+train_fraction = 0.4608
+feedback_fraction = 0.5015
+development_fraction = 0.3083
+feedback_gap = 1
+embargo = 3
+calibration_percent = 50
+min_fit_origins = 80
+min_fit_blocks = 14
+min_uq_rows = 40
+min_uq_blocks = 8
+
+[gates]
+min_delta = 0.005
+confidence = 0.95
+resamples = 1000
+min_blocks = 8
+moving_block = 3
+min_starts = 4
+cell_alpha = 0.05
+cell_cap = 0.03
+
+# ---- seed methods -----------------------------------------------------------
+[presets.expert]
+solver = "microcosm.control_growth@1"
+note = "conditioned presence-gated growth + cumulative known-future dilution & env controls with verified sign guards"
+
+[presets.expert.params]
+alpha = 10.0
+scale = 1.0
+dilution_column = "dilution_event"
+dilution_factor = 25.0
+dilution_prior_min = 0.02
+use_known_future = "on"
+non_negative_clip = "on"
+past_drivers = [
+    "log_total_density",
+    "richness",
+    "culture_day",
+]
+future_env_drivers = [
+    "temperature_c",
+    "nd_filter_level",
+    "phosphorus_wc_pct",
+]
+
+[presets.expert.params.inoculation_columns]
+log_synwsp = "inoc_synwsp_frac"
+log_chlre = "inoc_chlre_frac"
+log_gollo = "inoc_gollo_frac"
+log_scesp = "inoc_scesp_frac"
+log_chlvu = "inoc_chlvu_frac"
+
+[presets.expert.params.env_signs.log_synwsp]
+temperature_c = { sign = -1, prior_min = 0.002 }
+
+[presets.expert.params.env_signs.log_chlre]
+phosphorus_wc_pct = { sign = 1, prior_min = 0.0002 }
+nd_filter_level = { sign = -1, prior_min = 0.002 }
+temperature_c = { sign = -1, prior_min = 0.002 }
+
+[presets.expert.params.env_signs.log_scesp]
+phosphorus_wc_pct = { sign = 1, prior_min = 0.0002 }
+temperature_c = { sign = -1, prior_min = 0.002 }
+
+[presets.past_only_expert]
+solver = "microcosm.control_growth@1"
+note = "past-only presence-gated growth reference (no known_future dilution or future env trajectories)"
+
+[presets.past_only_expert.params]
+alpha = 10.0
+scale = 1.0
+dilution_column = ""
+dilution_factor = 25.0
+dilution_prior_min = 0.0
+use_known_future = "off"
+non_negative_clip = "on"
+past_drivers = [
+    "log_total_density",
+    "richness",
+    "culture_day",
+]
+future_env_drivers = [
+    "temperature_c",
+    "nd_filter_level",
+    "phosphorus_wc_pct",
+]
+
+[presets.past_only_expert.params.inoculation_columns]
+log_synwsp = "inoc_synwsp_frac"
+log_chlre = "inoc_chlre_frac"
+log_gollo = "inoc_gollo_frac"
+log_scesp = "inoc_scesp_frac"
+log_chlvu = "inoc_chlvu_frac"
+
+[presets.recipe_seed]
+solver = "recipe_ridge@1"
+note = "historical-only target lags + community crowding, richness, culture day and factorial treatments"
+
+[presets.recipe_seed.params]
+alpha = 1.0
+anchor = "baseline"
+scale = 0.7
+terms = [
+    { op = "target_lag", k = 0 },
+    { op = "target_lag", k = 1 },
+    { op = "exogenous", col = "culture_day", lag = 0 },
+    { op = "exogenous", col = "log_total_density", lag = 0 },
+    { op = "exogenous", col = "richness", lag = 0 },
+    { op = "exogenous", col = "temperature_c", lag = 0 },
+    { op = "exogenous", col = "nd_filter_level", lag = 0 },
+    { op = "exogenous", col = "phosphorus_wc_pct", lag = 0 },
+]

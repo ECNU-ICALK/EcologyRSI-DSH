@@ -495,8 +495,8 @@ class V11ToolsPreFoldAndEcotkTests(unittest.TestCase):
                 if stage == PRE_LOCAL_STAGE:
                     if prog_str == str(start_prog):
                         pre_calls["start"] += 1
-                        # Fail transiently on attempt 1 (and judge_steady re-judge attempt 2), then succeed on attempt 3
-                        if pre_calls["start"] <= 2:
+                        # Fail transiently on attempt 1 (_start_pre_evaluation invokes judge_program once), then succeed
+                        if pre_calls["start"] <= 1:
                             return self._timeout_report(self.start_pre), self.start_pre
                         return self._ok_report(self.start_pre), self.start_pre
                     pre_calls["cand"] += 1

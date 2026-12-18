@@ -215,10 +215,10 @@ class PlateauOptimizationsTests(unittest.TestCase):
                         }
                     ]
                 }
-                # High keep-rate enters fast-track regime (collapsing mini-batch relay), while final gen _fast_track
-                # still requires agent verification when adopting.
+                # High keep-rate enters fast-track regime on intermediate gens, while final gen stays
+                # symmetric with _fast_track (False under auto_fast_track) so full agent verification runs.
                 self.assertTrue(evo._fast_track_regime(2, view_high_keep))
-                self.assertTrue(evo._fast_track_regime(4, view_high_keep))
+                self.assertFalse(evo._fast_track_regime(4, view_high_keep))
                 self.assertFalse(evo._fast_track_regime(2, {"rounds": []}))
                 self.assertTrue(evo._fast_track(2, [{"template_only": True}], view_high_keep))
                 self.assertFalse(evo._fast_track(4, [{"template_only": True}], view_high_keep))

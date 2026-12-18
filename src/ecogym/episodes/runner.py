@@ -476,6 +476,7 @@ class EpisodeConfig:
     expert_until: int | None = None  # expert guidance recorded up to this ledger sequence number (None: all)
     local_selection: str = DEFAULT_LOCAL_SELECTION
     require_probes: bool = False
+    min_probe_pass_rate: float | None = None
     model_tools_enabled: bool = False
     model_acquire_enabled: bool = True
     model_pretrained_enabled: bool = False
@@ -694,7 +695,9 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                              selection_policy=config.local_selection, start_cache=start_cache,
                              budget_minutes=config.minutes, deadline_fn=deadline_fn,
                              grace_seconds=timeouts.wrap_up_grace,
-                             require_probes=config.require_probes, **model_extra)
+                             require_probes=config.require_probes,
+                             min_probe_pass_rate=config.min_probe_pass_rate,
+                             **model_extra)
 
         logged = []
         protocol = judge_protocol_for(config.model_tools_enabled)

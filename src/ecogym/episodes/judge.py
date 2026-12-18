@@ -205,9 +205,23 @@ def extract_future_tensor(
     if origin_idx.size == 0 or not fcols:
         return out
     origin_times = times[origin_idx]
+    seg_raw = getattr(frame, "segment_id", None)
+    runs: np.ndarray | None = None
+    origin_runs: np.ndarray | None = None
+    if seg_raw is not None:
+        seg = np.asarray(seg_raw[rows], dtype=np.int64).ravel()
+        if seg.shape[0] == ep_len:
+            runs = np.zeros(ep_len, dtype=np.int64)
+            if ep_len >= 2:
+                runs[1:] = np.cumsum(seg[1:] != seg[:-1], dtype=np.int64)
+            runs = np.where(seg < 0, -1, runs)
+            origin_runs = runs[origin_idx]
     for h in range(1, max_h + 1):
         target_idx = origin_idx + h
         ok = (target_idx < ep_len) & ((origin_times + h) < boundary_end)
+        if runs is not None and origin_runs is not None:
+            safe_target = np.minimum(target_idx, ep_len - 1)
+            ok = ok & (origin_runs >= 0) & (runs[safe_target] == origin_runs)
         if not np.any(ok):
             continue
         for c_idx, col in enumerate(fcols):
@@ -2455,8 +2469,11 @@ def load_predictions(path: Path, bench: Bench, data: StageData | None = None, *,
 
 
 def reference_scores(bench: Bench, stage: str) -> dict[str, float]:
-    """Built-in methods on the same stage (fitted on calibration_fit only), naive baseline = 0."""
+    """Built-in methods on the same stage (delegates to ``bench.reference_scores`` when available)."""
 
+    bench_fn = getattr(bench, "reference_scores", None)
+    if callable(bench_fn):
+        return bench_fn(stage)
     scores = {"naive": 0.0}
     for name in sorted(bench.task.presets):
         scores[name] = bench.evaluate(bench.preset(name), stage).score()

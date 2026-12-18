@@ -947,9 +947,24 @@ def select_finalists(
             stage_offsets.setdefault(s, 0.0)
 
     # Determine head-to-head champion on the final relay stage when a carried leader was cross-checked there.
+    # Require full coverage on final_stage so a partial-coverage candidate that crashed/missed a task cannot
+    # outrank a full-coverage candidate as h2h champion.
     h2h_champion_key: str | None = None
     if final_stage > 1 and final_carried_keys:
-        beating_final = [(k, d) for k, (b, d) in final_stage_deltas.items() if b]
+        final_stage_task_count = len(stage_task_sets.get(final_stage, ()))
+
+        def _has_full_final_coverage(cand_key: str) -> bool:
+            f_total = max(final_stage_task_count, stage_total_tasks.get((cand_key, final_stage), 0))
+            if f_total <= 0:
+                return True
+            f_paired = final_stage_outcomes.get(cand_key, (0, False, None))[0]
+            return f_paired >= f_total
+
+        beating_final = [
+            (k, d)
+            for k, (b, d) in final_stage_deltas.items()
+            if b and _has_full_final_coverage(k)
+        ]
         if beating_final:
             best_k, best_d = max(beating_final, key=lambda pair: pair[1])
             carried_deltas = [final_stage_deltas[k][1] for k in final_carried_keys if k in final_stage_deltas]
@@ -1081,9 +1096,11 @@ def select_finalists(
             (robust_norm_delta is None or float(robust_norm_delta) > 0.0)
             and (calibrated_robust is None or float(calibrated_robust) > 0.0)
         )
+        full_coverage = total_tasks <= 0 or paired >= total_tasks
         score_key = (
             beats,
             paired > 0,
+            full_coverage,
             is_h2h_champ,
             verified_tier,
             positive_robust,
@@ -1108,6 +1125,7 @@ def select_finalists(
                 "norm_mean_delta": norm_mean_delta,
                 "robust_norm_delta": robust_norm_delta,
                 "calibrated_delta": calibrated_delta,
+                "calibrated_robust": calibrated_robust,
                 "h2h_champion": is_h2h_champ,
                 "better": better,
                 "paired": paired,
@@ -1218,6 +1236,7 @@ def select_finalists(
         ro = item["relay_origin"]
         rob = ro.get("robust_norm_delta")
         cal = ro.get("calibrated_delta")
+        cal_rob = ro.get("calibrated_robust")
         stages_tested = ro.get("stages_tested") or ()
         unverified_earlier = final_stage > 1 and final_stage not in stages_tested
         is_final_stage_winner = (
@@ -1231,6 +1250,7 @@ def select_finalists(
             bool(ro.get("beats_incumbent"))
             and (rob is None or float(rob) > 0.0)
             and (cal is None or float(cal) > 0.0)
+            and (cal_rob is None or float(cal_rob) > 0.0)
         )
         if chosen:
             # Skip a lower-ranked ancestor already superseded by a better descendant in chosen

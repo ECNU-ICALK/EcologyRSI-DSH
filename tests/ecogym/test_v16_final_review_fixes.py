@@ -427,7 +427,11 @@ class DynamicAcquisitionHardeningTests(unittest.TestCase):
                 )
 
             with (
-                patch.object(acquire, "_probe_dist_versions", return_value={}),
+                patch.object(
+                    acquire,
+                    "_probe_dist_versions",
+                    side_effect=lambda _py, names: {n: "1.0.0" for n in names},
+                ),
                 patch.object(acquire, "_run_subprocess_bounded", side_effect=slow_subproc),
                 patch("ecogym.episodes.models.broker.recycle_global_broker_workers"),
             ):

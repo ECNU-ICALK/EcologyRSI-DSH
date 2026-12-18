@@ -920,6 +920,20 @@ def install_model_package(
         pkg_names = [_extract_pkg_name(s) for s in validated_specs]
         probed = _probe_dist_versions(py_path, pkg_names)
         installed_versions = {name: ver for name, ver in probed.items() if ver is not None}
+        if pkg_names and not installed_versions:
+            return {
+                "ok": False,
+                "packages": validated_specs,
+                "installed_versions": {},
+                "protected_torch": protected_torch,
+                "protected_packages": dict(protected_packages),
+                "elapsed_seconds": round(time.monotonic() - t0, 3),
+                "reason": clean_reason,
+                "error": (
+                    "package installer exited 0 but zero requested packages were verified in target environment: "
+                    + ", ".join(pkg_names)
+                ),
+            }
 
         reg = AcquiredResourceRegistry(root=root)
         for spec_str, pkg_name in zip(validated_specs, pkg_names, strict=True):
@@ -1384,13 +1398,17 @@ def download_model_weights(
             if cached_meta is not None and cached_meta.get("repo_id") == clean_repo:
                 cached_allow = cached_meta.get("allow_patterns") or None
                 cached_ignore = cached_meta.get("ignore_patterns") or None
-                cached_rev = cached_meta.get("resolved_revision") or cached_meta.get("revision")
+                cached_resolved = str(cached_meta.get("resolved_revision") or "").strip() or None
+                cached_rev = cached_resolved or (str(cached_meta.get("revision") or "").strip() or None)
                 patterns_match = (cached_allow == clean_allow) and (cached_ignore == clean_ignore)
-                rev_match = (
-                    (resolved_rev is None)
-                    or (cached_rev == resolved_rev)
-                    or (clean_rev is not None and cached_meta.get("revision") == clean_rev)
-                )
+                if remote_sha is not None:
+                    rev_match = cached_rev == remote_sha
+                else:
+                    rev_match = (
+                        (resolved_rev is None)
+                        or (cached_rev == resolved_rev)
+                        or (clean_rev is not None and cached_meta.get("revision") == clean_rev)
+                    )
                 if patterns_match and rev_match:
                     _verify_no_escaping_symlinks(target_dir)
                     size_bytes, files_count = _tree_stats(
@@ -1398,11 +1416,12 @@ def download_model_weights(
                     )
                     if files_count > 0:
                         _chmod_readable_tree(target_dir)
+                        eff_resolved_rev = remote_sha or cached_resolved or resolved_rev or ""
                         recorded = reg.record_model(
                             clean_repo,
                             local_path=target_dir,
                             revision=clean_rev,
-                            resolved_revision=resolved_rev or str(cached_meta.get("resolved_revision") or ""),
+                            resolved_revision=eff_resolved_rev,
                             size_bytes=size_bytes,
                             files_count=files_count,
                             reason=clean_reason or str(cached_meta.get("reason") or ""),

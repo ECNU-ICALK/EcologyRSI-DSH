@@ -32,13 +32,16 @@ loaders:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from ...data.frame import Frame
 from ...data.loaders import register_loader
 from ...data.spec import DatasetSpec
+from ...task.isolation import register_physical_unit_provider
 from .loader import (
     BALANCED_COMMUNITIES_B2,
+    BLOCK_CONFIG,
     _assemble_microcosm_frame,
     microcosm_source_files,
 )
@@ -192,19 +195,469 @@ def load_microcosm_control_panel(spec: DatasetSpec, root: Path) -> Frame:
 
 register_loader("microcosm_control_panel", load_microcosm_control_panel, files=microcosm_source_files)
 
+
+# ---------------------------------------------------------------------------
+# Microcosm Control World Model @2 (physically well-disjoint train / holdout)
+# ---------------------------------------------------------------------------
+# Partitions the development communities into two strictly disjoint 6-community
+# pools (Train vs Holdout) while preserving the exact 7 sealed communities
+# verbatim for validation (4 comms) and final_test (3 comms):
+#   - Block 1 (@2): 104 wells/episode = 12 fit + 12 uq + 24 ms + 32 val + 24 final_test
+#   - Block 2 (@2): 208 wells/episode = 24 fit + 24 uq + 48 ms + 64 val + 48 final_test
+# Every OOD episode keeps calibration_fit + calibration_uq strictly inside E_seen
+# and model_selection strictly inside E_unseen (0 treatment overlap).
+
+B1_V2_TRAIN_FIT_COMMUNITIES: tuple[int, ...] = (1, 12, 13)
+B1_V2_TRAIN_UQ_COMMUNITIES: tuple[int, ...] = (18, 19, 10)
+B1_V2_TRAIN_DEV_COMMUNITIES: tuple[int, ...] = (
+    *B1_V2_TRAIN_FIT_COMMUNITIES,
+    *B1_V2_TRAIN_UQ_COMMUNITIES,
+)
+B1_V2_HOLDOUT_FIT_COMMUNITIES: tuple[int, ...] = (4, 6, 14)
+B1_V2_HOLDOUT_UQ_COMMUNITIES: tuple[int, ...] = (8, 17, 2)
+B1_V2_HOLDOUT_DEV_COMMUNITIES: tuple[int, ...] = (
+    *B1_V2_HOLDOUT_FIT_COMMUNITIES,
+    *B1_V2_HOLDOUT_UQ_COMMUNITIES,
+)
+
+B2_V2_TRAIN_FIT_COMMUNITIES: tuple[int, ...] = (1, 12, 4)
+B2_V2_TRAIN_UQ_COMMUNITIES: tuple[int, ...] = (17, 8, 20)
+B2_V2_TRAIN_DEV_COMMUNITIES: tuple[int, ...] = (
+    *B2_V2_TRAIN_FIT_COMMUNITIES,
+    *B2_V2_TRAIN_UQ_COMMUNITIES,
+)
+B2_V2_HOLDOUT_FIT_COMMUNITIES: tuple[int, ...] = (6, 11, 5)
+B2_V2_HOLDOUT_UQ_COMMUNITIES: tuple[int, ...] = (7, 14, 18)
+B2_V2_HOLDOUT_DEV_COMMUNITIES: tuple[int, ...] = (
+    *B2_V2_HOLDOUT_FIT_COMMUNITIES,
+    *B2_V2_HOLDOUT_UQ_COMMUNITIES,
+)
+
+
+def _pooled_trajectories_v2(
+    fit_uq_communities: tuple[int, int, int],
+    ms_communities: tuple[int, ...],
+    sealed_communities: tuple[int, ...],
+    envs_a: tuple[int, ...],
+    envs_b: tuple[int, ...],
+    all_envs: tuple[int, ...],
+) -> list[tuple[int, int]]:
+    """Build @2 pooled trajectory with balanced full-factorial coverage in fit, uq, and ms.
+
+    Uses only the 6 train development communities so pooled + OOD_A share zero physical wells
+    with the 6 holdout development communities used by OOD_B, while covering all environments
+    and all species (inoculated and uninoculated) inside calibration_fit, calibration_uq, and
+    model_selection.
+    """
+
+    c0, c1, c2 = fit_uq_communities
+    fit_pairs = (
+        [(e, c0) for e in envs_a]
+        + [(e, c1) for e in envs_b]
+        + [(e, c2) for e in envs_a]
+    )
+    uq_pairs = (
+        [(e, c0) for e in envs_b]
+        + [(e, c1) for e in envs_a]
+        + [(e, c2) for e in envs_b]
+    )
+    ms_pairs = [(e, c) for c in ms_communities for e in all_envs]
+    sealed_pairs = [(e, c) for c in sealed_communities for e in all_envs]
+    return [*fit_pairs, *uq_pairs, *ms_pairs, *sealed_pairs]
+
+
+def _ood_trajectories_v2(
+    fit_communities: tuple[int, ...],
+    uq_communities: tuple[int, ...],
+    sealed_communities: tuple[int, ...],
+    seen_envs: tuple[int, ...],
+    unseen_envs: tuple[int, ...],
+    all_envs: tuple[int, ...],
+) -> list[tuple[int, int]]:
+    """Build @2 OOD trajectory with zero unseen treatments in calibration_fit + calibration_uq.
+
+    - ``calibration_fit``: ``fit_communities`` x ``seen_envs``
+    - ``calibration_uq``: ``uq_communities`` x ``seen_envs`` (unseen communities, seen envs only)
+    - ``model_selection``: ``(fit + uq communities)`` x ``unseen_envs`` (100% unseen treatments)
+    - ``validation`` + ``final_test``: ``sealed_communities`` x ``all_envs`` (preserved verbatim)
+    """
+
+    fit_pairs = [(e, c) for c in fit_communities for e in seen_envs]
+    uq_pairs = [(e, c) for c in uq_communities for e in seen_envs]
+    ms_pairs = [(e, c) for c in (*fit_communities, *uq_communities) for e in unseen_envs]
+    sealed_pairs = [(e, c) for c in sealed_communities for e in all_envs]
+    return [*fit_pairs, *uq_pairs, *ms_pairs, *sealed_pairs]
+
+
+CONTROL_BLOCK_CONFIG_V2: dict[str, dict] = {
+    "block1_data.csv": {
+        "block": 1,
+        "species": (1, 2, 3, 4, 5),
+        "exclude_communities": frozenset(),
+        "failed_snapshot_is_missing": False,
+        "stage_well_counts": (12, 12, 24, 32, 24),
+        "episodes": (
+            (
+                "B1_POOLED",
+                _pooled_trajectories_v2(
+                    B1_V2_TRAIN_FIT_COMMUNITIES,
+                    B1_V2_TRAIN_UQ_COMMUNITIES,
+                    B1_SEALED_COMMUNITIES,
+                    B1_OOD_A_SEEN,
+                    B1_OOD_A_UNSEEN,
+                    B1_ALL_ENVS,
+                ),
+            ),
+            (
+                "B1_OOD_A",
+                _ood_trajectories_v2(
+                    B1_V2_TRAIN_FIT_COMMUNITIES,
+                    B1_V2_TRAIN_UQ_COMMUNITIES,
+                    B1_SEALED_COMMUNITIES,
+                    B1_OOD_A_SEEN,
+                    B1_OOD_A_UNSEEN,
+                    B1_ALL_ENVS,
+                ),
+            ),
+            (
+                "B1_OOD_B",
+                _ood_trajectories_v2(
+                    B1_V2_HOLDOUT_FIT_COMMUNITIES,
+                    B1_V2_HOLDOUT_UQ_COMMUNITIES,
+                    B1_SEALED_COMMUNITIES,
+                    B1_OOD_A_UNSEEN,
+                    B1_OOD_A_SEEN,
+                    B1_ALL_ENVS,
+                ),
+            ),
+        ),
+    },
+    "block2_data.csv": {
+        "block": 2,
+        "species": (1, 2, 4, 5),
+        "exclude_communities": frozenset({3}),
+        "failed_snapshot_is_missing": True,
+        "stage_well_counts": (24, 24, 48, 64, 48),
+        "episodes": (
+            (
+                "B2_POOLED",
+                _pooled_trajectories_v2(
+                    B2_V2_TRAIN_FIT_COMMUNITIES,
+                    B2_V2_TRAIN_UQ_COMMUNITIES,
+                    B2_SEALED_COMMUNITIES,
+                    B2_OOD_A_SEEN,
+                    B2_OOD_A_UNSEEN,
+                    B2_ALL_ENVS,
+                ),
+            ),
+            (
+                "B2_OOD_A",
+                _ood_trajectories_v2(
+                    B2_V2_TRAIN_FIT_COMMUNITIES,
+                    B2_V2_TRAIN_UQ_COMMUNITIES,
+                    B2_SEALED_COMMUNITIES,
+                    B2_OOD_A_SEEN,
+                    B2_OOD_A_UNSEEN,
+                    B2_ALL_ENVS,
+                ),
+            ),
+            (
+                "B2_OOD_B",
+                _ood_trajectories_v2(
+                    B2_V2_HOLDOUT_FIT_COMMUNITIES,
+                    B2_V2_HOLDOUT_UQ_COMMUNITIES,
+                    B2_SEALED_COMMUNITIES,
+                    B2_OOD_A_UNSEEN,
+                    B2_OOD_A_SEEN,
+                    B2_ALL_ENVS,
+                ),
+            ),
+        ),
+    },
+}
+
+
+def _control_block_config_v2(spec: DatasetSpec) -> dict:
+    config = CONTROL_BLOCK_CONFIG_V2.get(spec.episodes)
+    if config is None:
+        raise ValueError(f"{spec.id}: unsupported microcosm control v2 data table {spec.episodes!r}")
+    return config
+
+
+def load_microcosm_control_panel_v2(spec: DatasetSpec, root: Path) -> Frame:
+    """Build a @2 physically well-disjoint Control World Model ``Frame``."""
+
+    config = _control_block_config_v2(spec)
+    return _assemble_microcosm_frame(
+        spec,
+        root,
+        config,
+        config["episodes"],
+        lambda day: {
+            "dilution_event": 1.0 if day == 7 else 0.0,
+            "dilution_shock_flag": 1.0 if day == 7 else 0.0,
+        },
+    )
+
+
+register_loader("microcosm_control_panel_v2", load_microcosm_control_panel_v2, files=microcosm_source_files)
+
+
+# ---------------------------------------------------------------------------
+# Physical well inventory & train/holdout/OOD isolation assertions
+# ---------------------------------------------------------------------------
+
+DISJOINT_MICROCOSM_DATASETS: frozenset[str] = frozenset({
+    "microcosm_algae_b1_2026_v2_disjoint",
+    "microcosm_algae_b2_2026_v2_disjoint",
+})
+_STAGE_NAMES: tuple[str, ...] = (
+    "calibration_fit",
+    "calibration_uq",
+    "model_selection",
+    "validation",
+    "final_test",
+)
+_V1_STAGE_COUNTS: dict[str, tuple[str, tuple[int, int, int, int, int]]] = {
+    "microcosm_algae_b1_2026": ("block1_data.csv", (10, 6, 12, 8, 6)),
+    "microcosm_algae_b2_2026": ("block2_data.csv", (10, 8, 8, 8, 6)),
+}
+_V2_STAGE_COUNTS: dict[str, tuple[str, tuple[int, int, int, int, int]]] = {
+    "microcosm_algae_b1_2026_v2": ("block1_data.csv", (48, 32, 32, 32, 24)),
+    "microcosm_algae_b2_2026_v2": ("block2_data.csv", (96, 64, 48, 64, 48)),
+}
+_V2_DISJOINT_TABLES: dict[str, str] = {
+    "microcosm_algae_b1_2026_v2_disjoint": "block1_data.csv",
+    "microcosm_algae_b2_2026_v2_disjoint": "block2_data.csv",
+}
+
+
+def microcosm_episode_stage_wells(
+    dataset_id: str,
+    episode: str,
+) -> dict[str, set[tuple[int, int, int]]] | None:
+    """Return physical ``(block, env_id, community)`` wells per stage for a microcosm ``(dataset, episode)``."""
+
+    if dataset_id in _V2_DISJOINT_TABLES:
+        cfg = CONTROL_BLOCK_CONFIG_V2[_V2_DISJOINT_TABLES[dataset_id]]
+        block = int(cfg["block"])
+        counts = cfg["stage_well_counts"]
+        pairs = next((p for ep_name, p in cfg["episodes"] if ep_name == episode), None)
+        if pairs is None:
+            return None
+        out: dict[str, set[tuple[int, int, int]]] = {}
+        offset = 0
+        for st_name, cnt in zip(_STAGE_NAMES, counts, strict=True):
+            out[st_name] = {(block, int(e), int(c)) for e, c in pairs[offset : offset + cnt]}
+            offset += cnt
+        return out
+
+    if dataset_id in _V2_STAGE_COUNTS:
+        table_name, counts = _V2_STAGE_COUNTS[dataset_id]
+        cfg = CONTROL_BLOCK_CONFIG[table_name]
+        block = int(cfg["block"])
+        pairs = next((p for ep_name, p in cfg["episodes"] if ep_name == episode), None)
+        if pairs is None:
+            return None
+        out = {}
+        offset = 0
+        for st_name, cnt in zip(_STAGE_NAMES, counts, strict=True):
+            out[st_name] = {(block, int(e), int(c)) for e, c in pairs[offset : offset + cnt]}
+            offset += cnt
+        return out
+
+    if dataset_id in _V1_STAGE_COUNTS:
+        table_name, counts = _V1_STAGE_COUNTS[dataset_id]
+        cfg = BLOCK_CONFIG[table_name]
+        block = int(cfg["block"])
+        ep_envs = next((envs for ep_name, envs in cfg["episodes"] if ep_name == episode), None)
+        if ep_envs is None:
+            return None
+        excluded = cfg.get("exclude_communities") or frozenset()
+        comms = [int(c) for c in cfg["communities"] if int(c) not in excluded]
+        pairs = [(int(e), int(c)) for c in comms for e in ep_envs]
+        out = {}
+        offset = 0
+        for st_name, cnt in zip(_STAGE_NAMES, counts, strict=True):
+            out[st_name] = {(block, int(e), int(c)) for e, c in pairs[offset : offset + cnt]}
+            offset += cnt
+        return out
+
+    return None
+
+
+def _resolve_task_stage_wells(task_ref: str) -> tuple[str, str, dict[str, set[tuple[int, int, int]]]] | None:
+    from ...task.spec import task_spec
+
+    try:
+        spec = task_spec(task_ref)
+    except (KeyError, ValueError):
+        return None
+    if len(spec.episodes) != 1:
+        return None
+    ep = spec.episodes[0]
+    wells = microcosm_episode_stage_wells(spec.dataset, ep)
+    if wells is None:
+        return None
+    return spec.dataset, ep, wells
+
+
+def microcosm_dev_physical_wells(task_ref: str) -> set[tuple[int, int, int]]:
+    """Return physical ``(block, env_id, community)`` development wells (fit + uq + ms) for ``task_ref``."""
+
+    resolved = _resolve_task_stage_wells(task_ref)
+    if resolved is None:
+        return set()
+    _, _, stages = resolved
+    return set().union(
+        stages["calibration_fit"],
+        stages["calibration_uq"],
+        stages["model_selection"],
+    )
+
+
+def microcosm_sealed_physical_wells(task_ref: str) -> set[tuple[int, int, int]]:
+    """Return physical ``(block, env_id, community)`` sealed wells (validation + final_test) for ``task_ref``."""
+
+    resolved = _resolve_task_stage_wells(task_ref)
+    if resolved is None:
+        return set()
+    _, _, stages = resolved
+    return set().union(stages["validation"], stages["final_test"])
+
+
+def uses_disjoint_microcosm_protocol(task_refs: Sequence[str]) -> bool:
+    """True when any task reference uses a physically well-disjoint microcosm dataset (``@2``+)."""
+
+    from ...task.spec import task_spec
+
+    for ref in task_refs:
+        try:
+            spec = task_spec(ref)
+        except (KeyError, ValueError):
+            continue
+        if spec.dataset in DISJOINT_MICROCOSM_DATASETS:
+            return True
+    return False
+
+
+def check_microcosm_suite_physical_isolation(
+    train_refs: Sequence[str],
+    holdout_refs: Sequence[str],
+    *,
+    suite_id: str = "",
+) -> list[str]:
+    """Verify physical ``(block, env_id, community)`` train/holdout zero-intersection, sealed protection,
+    and OOD treatment separation (``calibration_fit + calibration_uq`` disjoint from ``model_selection``)."""
+
+    prefix = f"suite {suite_id}: " if suite_id else ""
+    violations: list[str] = []
+    train_dev: set[tuple[int, int, int]] = set()
+    holdout_dev: set[tuple[int, int, int]] = set()
+    sealed_all: set[tuple[int, int, int]] = set()
+
+    for side, refs, dev_acc in (("train", train_refs, train_dev), ("holdout", holdout_refs, holdout_dev)):
+        for ref in refs:
+            resolved = _resolve_task_stage_wells(ref)
+            if resolved is None:
+                continue
+            _ds, ep, stages = resolved
+            dev_wells = set().union(
+                stages["calibration_fit"],
+                stages["calibration_uq"],
+                stages["model_selection"],
+            )
+            sealed_wells = set().union(stages["validation"], stages["final_test"])
+            dev_acc.update(dev_wells)
+            sealed_all.update(sealed_wells)
+            if dev_wells & sealed_wells:
+                violations.append(
+                    f"{prefix}{ref} ({side}) overlaps {len(dev_wells & sealed_wells)} physical dev/sealed wells"
+                )
+            if "_OOD_" in ep:
+                cal_envs = {e for (_b, e, _c) in (stages["calibration_fit"] | stages["calibration_uq"])}
+                ms_envs = {e for (_b, e, _c) in stages["model_selection"]}
+                env_overlap = sorted(cal_envs & ms_envs)
+                if env_overlap:
+                    violations.append(
+                        f"{prefix}{ref} ({side}) OOD calibration_fit+calibration_uq overlaps "
+                        f"model_selection treatments {env_overlap}"
+                    )
+
+    cross_overlap = train_dev & holdout_dev
+    if cross_overlap:
+        violations.append(
+            f"{prefix}train and holdout share {len(cross_overlap)} physical microcosm "
+            f"(block, env_id, community) development wells (must be 0)"
+        )
+    if (train_dev | holdout_dev) & sealed_all:
+        violations.append(
+            f"{prefix}development and sealed pools share {len((train_dev | holdout_dev) & sealed_all)} "
+            "physical microcosm wells (must be 0)"
+        )
+    return violations
+
+
+def _microcosm_ood_treatments(
+    episode: str,
+    stages: dict[str, set[tuple[int, int, int]]],
+) -> tuple[set[int], set[int]] | None:
+    if "_OOD_" not in episode:
+        return None
+    cal_envs = {int(e) for (_b, e, _c) in (stages["calibration_fit"] | stages["calibration_uq"])}
+    ms_envs = {int(e) for (_b, e, _c) in stages["model_selection"]}
+    return cal_envs, ms_envs
+
+
+for _ds_id in (*_V1_STAGE_COUNTS, *_V2_STAGE_COUNTS):
+    register_physical_unit_provider(
+        _ds_id,
+        microcosm_episode_stage_wells,
+        strict_disjoint=False,
+        ood_treatments=_microcosm_ood_treatments,
+    )
+for _ds_id in _V2_DISJOINT_TABLES:
+    register_physical_unit_provider(
+        _ds_id,
+        microcosm_episode_stage_wells,
+        strict_disjoint=True,
+        ood_treatments=_microcosm_ood_treatments,
+    )
+
+
 __all__ = [
     "B1_ALL_ENVS",
     "B1_DEV_COMMUNITIES",
     "B1_OOD_A_SEEN",
     "B1_OOD_A_UNSEEN",
     "B1_SEALED_COMMUNITIES",
+    "B1_V2_HOLDOUT_DEV_COMMUNITIES",
+    "B1_V2_HOLDOUT_FIT_COMMUNITIES",
+    "B1_V2_HOLDOUT_UQ_COMMUNITIES",
+    "B1_V2_TRAIN_DEV_COMMUNITIES",
+    "B1_V2_TRAIN_FIT_COMMUNITIES",
+    "B1_V2_TRAIN_UQ_COMMUNITIES",
     "B2_ALL_ENVS",
     "B2_DEV_COMMUNITIES",
     "B2_OOD_A_SEEN",
     "B2_OOD_A_UNSEEN",
     "B2_SEALED_COMMUNITIES",
+    "B2_V2_HOLDOUT_DEV_COMMUNITIES",
+    "B2_V2_HOLDOUT_FIT_COMMUNITIES",
+    "B2_V2_HOLDOUT_UQ_COMMUNITIES",
+    "B2_V2_TRAIN_DEV_COMMUNITIES",
+    "B2_V2_TRAIN_FIT_COMMUNITIES",
+    "B2_V2_TRAIN_UQ_COMMUNITIES",
     "BALANCED_COMMUNITIES_B1_V2",
     "BALANCED_COMMUNITIES_B2_V2",
     "CONTROL_BLOCK_CONFIG",
+    "CONTROL_BLOCK_CONFIG_V2",
+    "DISJOINT_MICROCOSM_DATASETS",
+    "check_microcosm_suite_physical_isolation",
     "load_microcosm_control_panel",
+    "load_microcosm_control_panel_v2",
+    "microcosm_dev_physical_wells",
+    "microcosm_episode_stage_wells",
+    "microcosm_sealed_physical_wells",
+    "uses_disjoint_microcosm_protocol",
 ]

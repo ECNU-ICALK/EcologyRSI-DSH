@@ -548,11 +548,12 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
         self.assertEqual(g_err["probe_error"], "probe_run_fit_timeout")
         self.assertIn("probe_run_fit_timeout", w_err or "")
 
-        # Recovering an invalid/missing start template stays unblocked even on low budget / probe error
+        # Recovering an invalid/missing start template STILL fails closed on probe error / unverified probes
         g_recover, _ = apply_probe_non_regression_guard(
             {"passed": True, "reason": "recover_invalid_start"}, err_probes, None, require_probes=True
         )
-        self.assertTrue(g_recover["passed"])
+        self.assertFalse(g_recover["passed"])
+        self.assertEqual(g_recover["reason"], "probe_eval_error")
 
         # 2) Post-timeout evaluate_ratchet_snapshot with require_probes=True runs probes after close() & deadline!
         base_bench = synthetic_bench()

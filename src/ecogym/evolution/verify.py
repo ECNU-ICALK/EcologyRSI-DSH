@@ -689,6 +689,36 @@ def _audit_version_artifacts(
                     "artifact_digest": art_digest,
                     "reason": str(exc),
                 })
+                continue
+            if forbidden_set:
+                from ..task.isolation import dev_physical_units, uses_strict_physical_isolation
+
+                if uses_strict_physical_isolation(tuple(forbidden_set)):
+                    manifest = get_artifact(art_digest)
+                    art_tasks = set(manifest.get("train_tasks") or ()) if isinstance(manifest, dict) else set()
+                    art_units = {u for tid in art_tasks for u in dev_physical_units(tid)}
+                    if art_units:
+                        overlap_tasks = sorted(
+                            tid for tid in forbidden_set if (dev_physical_units(tid) & art_units)
+                        )
+                        if overlap_tasks:
+                            shared_n = len({
+                                u for tid in overlap_tasks for u in (dev_physical_units(tid) & art_units)
+                            })
+                            issues.append({
+                                "version": label,
+                                "harness": harness,
+                                "source_run": f"artifact:{art_digest[:12]}",
+                                "source_suite": None,
+                                "tasks": overlap_tasks,
+                                "artifact_digest": art_digest,
+                                "leakage_kind": "physical_well_overlap",
+                                "shared_wells": shared_n,
+                                "reason": (
+                                    f"artifact trained on tasks sharing {shared_n} physical unit(s) "
+                                    f"with holdout task(s): {', '.join(overlap_tasks)}"
+                                ),
+                            })
     return issues
 
 
@@ -704,28 +734,97 @@ def holdout_leakage(ledger: Ledger, view: dict[str, Any], holdout_tasks: Sequenc
         return []
     run_id = view["run_id"]
     proposed_by: dict[str, list[str]] = {}
-    seed_digest = (view.get("seed") or {}).get("digest")
-    if seed_digest:
-        for event in ledger.events(kind="candidate_proposed"):
-            if event.run_id != run_id and event.body.get("digest") == seed_digest:
-                runs = proposed_by.setdefault(seed_digest, [])
-                if event.run_id not in runs:
-                    runs.append(event.run_id)
+    for event in ledger.events(kind="candidate_proposed"):
+        cand_dig = str(event.body.get("digest") or "")
+        if cand_dig and event.run_id != run_id:
+            runs = proposed_by.setdefault(cand_dig, [])
+            if event.run_id not in runs:
+                runs.append(event.run_id)
+    seed_info_cache: dict[str, tuple[str | None, str | None]] = {}
+
+    def _run_seed_info(src_run: str) -> tuple[str | None, str | None]:
+        if src_run in seed_info_cache:
+            return seed_info_cache[src_run]
+        events = ledger.events(src_run, "evolve_started")
+        seed_body = (events[0].body.get("seed") or {}) if events else {}
+        f_run = str(seed_body.get("from_run") or "").strip() or None
+        s_dig = str(seed_body.get("digest") or "").strip() or None
+        seed_info_cache[src_run] = (f_run, s_dig)
+        return f_run, s_dig
+
     leaks: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, str]] = set()
     version_list = versions(view)
+    from ..task.isolation import PhysicalUnit, dev_physical_units, uses_strict_physical_isolation
+
+    check_physical_units = uses_strict_physical_isolation(tuple(holdout_set))
+    holdout_units_by_task: dict[str, set[PhysicalUnit]] = (
+        {tid: dev_physical_units(tid) for tid in sorted(holdout_set)}
+        if check_physical_units
+        else {}
+    )
+    if check_physical_units:
+        cur_train = tuple((view.get("suite") or {}).get("train") or ())
+        cur_train_units = {u for tid in cur_train for u in dev_physical_units(tid)}
+        if cur_train_units:
+            self_overlap = sorted(tid for tid, us in holdout_units_by_task.items() if us & cur_train_units)
+            if self_overlap:
+                shared_n = len({u for tid in self_overlap for u in (holdout_units_by_task[tid] & cur_train_units)})
+                for label, harness in version_list:
+                    leaks.append({
+                        "version": label,
+                        "harness": harness,
+                        "source_run": run_id,
+                        "source_suite": (view.get("suite") or {}).get("id"),
+                        "tasks": self_overlap,
+                        "leakage_kind": "physical_well_overlap",
+                        "shared_wells": shared_n,
+                    })
+
     for label, harness in version_list:
         source_runs: list[str] = []
+        seen_runs: set[str] = {run_id}
+        pending_runs: list[str] = []
+        seen_digests: set[str] = set()
+        pending_digests: list[str] = []
         if label == "seed":
             from_run = (view.get("seed") or {}).get("from_run")
-            if from_run and str(from_run) != run_id:
-                source_runs.append(str(from_run))
-            for other in proposed_by.get(harness, ()):
-                if other not in source_runs:
-                    source_runs.append(other)
-        for step in ancestry(ledger, harness, exclude=run_id, limit=None):
-            if step["run_id"] not in source_runs:
-                source_runs.append(step["run_id"])
+            from_run_s = str(from_run) if from_run else ""
+            if from_run_s and from_run_s not in seen_runs:
+                seen_runs.add(from_run_s)
+                source_runs.append(from_run_s)
+                pending_runs.append(from_run_s)
+        if harness:
+            seen_digests.add(harness)
+            pending_digests.append(harness)
+        while pending_digests or pending_runs:
+            while pending_digests:
+                cur_dig = pending_digests.pop(0)
+                for other in proposed_by.get(cur_dig, ()):
+                    if other and other not in seen_runs:
+                        seen_runs.add(other)
+                        source_runs.append(other)
+                        pending_runs.append(other)
+                for step in ancestry(ledger, cur_dig, exclude=run_id, limit=None):
+                    step_rid = str(step.get("run_id") or "")
+                    if step_rid and step_rid not in seen_runs:
+                        seen_runs.add(step_rid)
+                        source_runs.append(step_rid)
+                        pending_runs.append(step_rid)
+                    step_seed_dig = str((step.get("seed") or {}).get("digest") or "")
+                    if step_seed_dig and step_seed_dig not in seen_digests:
+                        seen_digests.add(step_seed_dig)
+                        pending_digests.append(step_seed_dig)
+            while pending_runs:
+                cur_src = pending_runs.pop(0)
+                parent_run, parent_seed_dig = _run_seed_info(cur_src)
+                if parent_run and parent_run not in seen_runs:
+                    seen_runs.add(parent_run)
+                    source_runs.append(parent_run)
+                    pending_runs.append(parent_run)
+                if parent_seed_dig and parent_seed_dig not in seen_digests:
+                    seen_digests.add(parent_seed_dig)
+                    pending_digests.append(parent_seed_dig)
         for src in source_runs:
             if (label, src) in seen_pairs:
                 continue
@@ -735,6 +834,27 @@ def holdout_leakage(ledger: Ledger, view: dict[str, Any], holdout_tasks: Sequenc
                 seen_pairs.add((label, src))
                 leaks.append({"version": label, "harness": harness, "source_run": src,
                               "source_suite": src_suite, "tasks": overlap})
+                continue
+            if check_physical_units and src_train:
+                src_units = {u for tid in src_train for u in dev_physical_units(tid)}
+                if src_units:
+                    phys_overlap = sorted(
+                        tid for tid, us in holdout_units_by_task.items() if us & src_units
+                    )
+                    if phys_overlap:
+                        seen_pairs.add((label, src))
+                        shared_n = len({
+                            u for tid in phys_overlap for u in (holdout_units_by_task[tid] & src_units)
+                        })
+                        leaks.append({
+                            "version": label,
+                            "harness": harness,
+                            "source_run": src,
+                            "source_suite": src_suite,
+                            "tasks": phys_overlap,
+                            "leakage_kind": "physical_well_overlap",
+                            "shared_wells": shared_n,
+                        })
     # Audit Mode B standalone model artifacts referenced by seed/final harnesses
     leaks.extend(_audit_version_artifacts(version_list, forbidden_tasks=holdout_set))
     return leaks
@@ -784,19 +904,29 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                     if item.get("artifact_digest")
                     else f"{item['version']} ({item['harness'][:12]}) inherited from {item['source_run']}"
                     + (f" [{item['source_suite']}]" if item.get("source_suite") else "")
-                    + f" trained on holdout task(s): {', '.join(item['tasks'])}"
+                    + (
+                        f" shares {item['shared_wells']} physical unit(s) with holdout task(s): "
+                        f"{', '.join(item['tasks'])}"
+                        if item.get("leakage_kind") == "physical_well_overlap"
+                        else f" trained on holdout task(s): {', '.join(item['tasks'])}"
+                    )
                 )
                 for item in leaks
             )
             raise LeakageError(f"holdout isolation violated: {detail}")
         expert_until = _holdout_expert_until(ledger, run_id, recorded)
+        recorded_fallback: dict[tuple[str, str], dict[str, Any]] = {}
         for label, harness in version_list:
             held = ((recorded.get("versions") or {}).get(label) or {}).get("episodes") or {}
             for task in tasks:
                 entry = held.get(task.id) or {}
                 valid = _holdout_record(ledger, entry.get("episode"), harness, task.id, conditions)
                 if valid:
-                    results[label][task.id] = _entry(valid, reused=True)
+                    rec_entry = _entry(valid, reused=True)
+                    if _prediction_intact(rec_entry):
+                        results[label][task.id] = rec_entry
+                    else:
+                        recorded_fallback[(label, task.id)] = rec_entry
     protocols = {entry.get("judge_protocol") for side in results.values() for entry in side.values()}
     protocol_ok = (
         protocols == {expected_protocol}
@@ -827,7 +957,11 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                                      (record.get("scored") or {}).get("rejudged"))
                     and _ran_under(conditions_of(record), conditions)]
             if done:
-                results[label][task.id] = _entry(done[-1], reused=True)
+                done_entries = [_entry(record, reused=True) for record in done]
+                intact = [item for item in done_entries if _prediction_intact(item)]
+                results[label][task.id] = intact[-1] if intact else done_entries[-1]
+            elif (label, task.id) in recorded_fallback:
+                results[label][task.id] = recorded_fallback[(label, task.id)]
             else:
                 jobs.append((label, harness, task, key))
 
@@ -859,7 +993,9 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                                          (record.get("scored") or {}).get("rejudged"))
                         and _ran_under(conditions_of(record), conditions)]
                 if done:  # another verification finished it meanwhile
-                    return label, task.id, _entry(done[-1], reused=True)
+                    done_entries = [_entry(record, reused=True) for record in done]
+                    intact = [item for item in done_entries if _prediction_intact(item)]
+                    return label, task.id, (intact[-1] if intact else done_entries[-1])
                 claim = next((item for item in ledger.exposures(task=task.id) if item["key"] == key), None)
                 live = [record for record in tried
                         if record["status"] not in RETRYABLE
@@ -878,6 +1014,9 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                                     expert_until=expert_until,
                                     local_selection=config.local_selection,
                                     require_probes=req_probes,
+                                    min_probe_pass_rate=getattr(
+                                        getattr(suite, "gates", None), "min_probe_pass_rate", None
+                                    ),
                                     model_tools_enabled=config.model_tools_enabled,
                                     model_pretrained_enabled=config.model_pretrained_enabled,
                                     model_training_enabled=config.model_training_enabled,
@@ -1204,12 +1343,21 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
             missing = [*missing, *unavailable]
             results = {label: results.get(label, {}) for label, _ in versions(view)}
             has_template_direct = any(look.mode == TEMPLATE_DIRECT for look in looks)
-            scope = TEMPLATE_DIRECT if has_template_direct else "fixed_programs"
+            has_non_template = any(look.mode != TEMPLATE_DIRECT for look in looks)
+            if has_template_direct and has_non_template:
+                scope = "mixed"
+                mode_meta: dict[str, Any] = {"mode": "mixed"}
+            elif has_template_direct:
+                scope = TEMPLATE_DIRECT
+                mode_meta = {"mode": TEMPLATE_DIRECT}
+            else:
+                scope = "fixed_programs"
+                mode_meta = {}
             with Ledger(ledger_path) as ledger:
                 body = {"stage": stage, "suite": suite.digest,
                         "tasks": [task.id for task in [*suite.tasks("train"), *suite.tasks("holdout")]],
                         "plan": [look.plan() for look in looks], "scope": scope,
-                        **({"mode": TEMPLATE_DIRECT} if has_template_direct else {}),
+                        **mode_meta,
                         "judge_protocol": expected_protocol,
                         "versions": {label: {"digest": harness, "tasks": results[label]}
                                      for label, harness in versions(view)},

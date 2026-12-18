@@ -1221,12 +1221,12 @@ class P29ModeBDiscoveryAndUnbiasedSurfacingTests(unittest.TestCase):
             self.assertNotIn(forbidden, lower, f"Mode B autonomous brief leaked forbidden brand token {forbidden!r}")
 
     def test_colab_v16_notebooks_preserve_concurrency_and_mode_b_zero_pre_download(self) -> None:
-        nb_a = json.loads(
-            (_REPO_ROOT / "colab" / "EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb").read_text(encoding="utf-8")
-        )
-        nb_b = json.loads(
-            (_REPO_ROOT / "colab" / "EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb").read_text(encoding="utf-8")
-        )
+        nb_a_path = _REPO_ROOT / "colab" / "EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb"
+        nb_b_path = _REPO_ROOT / "colab" / "EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb"
+        if not (_REPO_ROOT / ".git").exists() and not (nb_a_path.is_file() and nb_b_path.is_file()):
+            self.skipTest("Colab notebooks excluded from slim source archive")
+        nb_a = json.loads(nb_a_path.read_text(encoding="utf-8"))
+        nb_b = json.loads(nb_b_path.read_text(encoding="utf-8"))
         src_a = "\n".join("".join(c.get("source", [])) for c in nb_a.get("cells", []))
         src_b = "\n".join("".join(c.get("source", [])) for c in nb_b.get("cells", []))
         self.assertIn('"concurrency": 32', src_a)

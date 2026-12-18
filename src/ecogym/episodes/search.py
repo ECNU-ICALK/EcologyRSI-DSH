@@ -89,6 +89,10 @@ _DDG_SNIPPET_RE = re.compile(
 )
 
 
+class SearchDisabledError(RuntimeError):
+    """Raised when structured registry/web search is invoked while web search is explicitly disabled."""
+
+
 def web_search_disabled() -> bool:
     """True when ``ECOGYM_DISABLE_WEB_SEARCH`` is truthy or ``ECOGYM_SEARCH_MODE=off``."""
 
@@ -632,10 +636,13 @@ def search_hf_hub(
     limit: int = 5,
     timeout: float = PER_BACKEND_TIMEOUT,
     proxy: str | None = None,
+    raise_if_disabled: bool = False,
 ) -> list[SearchResult]:
     """Structured HuggingFace Hub model metadata lookup (exact ``repo_id`` or ``query``/``pipeline_tag``)."""
 
     if web_search_disabled():
+        if raise_if_disabled:
+            raise SearchDisabledError("search_hf_hub is disabled because web search is turned off")
         return []
     q = str(query or "").strip()
     ptag = str(pipeline_tag or "").strip()
@@ -776,10 +783,13 @@ def search_pypi(
     limit: int = 5,
     timeout: float = PER_BACKEND_TIMEOUT,
     proxy: str | None = None,
+    raise_if_disabled: bool = False,
 ) -> list[SearchResult]:
     """Structured PyPI JSON registry lookup by exact ``package_name`` or candidate package tokens in ``query``."""
 
     if web_search_disabled():
+        if raise_if_disabled:
+            raise SearchDisabledError("search_pypi is disabled because web search is turned off")
         return []
     pkg = str(package_name or "").strip()
     q = str(query or "").strip()
@@ -831,8 +841,19 @@ def search_pypi(
     max_probes = max(eff_limit, 5)
     strict_single = len(candidates) == 1
     per_probe_timeout = timeout if strict_single else min(timeout, 5.0)
+    probe_errors: list[str] = []
+    any_succeeded = False
     for cand in candidates[:max_probes]:
-        res = _fetch_pypi_package(cand, timeout=per_probe_timeout, proxy=proxy, strict_http=strict_single)
+        if strict_single:
+            res = _fetch_pypi_package(cand, timeout=per_probe_timeout, proxy=proxy, strict_http=True)
+            any_succeeded = True
+        else:
+            try:
+                res = _fetch_pypi_package(cand, timeout=per_probe_timeout, proxy=proxy, strict_http=False)
+                any_succeeded = True
+            except Exception as exc:
+                probe_errors.append(f"{cand}: {exc}")
+                continue
         if res is None:
             continue
         out_key = _pep503_normalize(res.url.rstrip("/").rsplit("/", 1)[-1])
@@ -841,6 +862,8 @@ def search_pypi(
             out.append(res)
             if len(out) >= eff_limit:
                 break
+    if not out and not any_succeeded and probe_errors:
+        raise RuntimeError(f"pypi lookup failed for all candidates ({'; '.join(probe_errors[:3])})")
     return out
 
 
@@ -1713,6 +1736,7 @@ __all__ = [
     "SEARCH_MODES",
     "SEARCH_MODE_ENV",
     "HybridSearchOutcome",
+    "SearchDisabledError",
     "SearchResult",
     "build_anthropic_search_response",
     "clear_search_state",

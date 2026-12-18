@@ -1516,13 +1516,17 @@ def clade_progress(
             for dig, entry in extract_absolute_scores(other).items():
                 abs_map.setdefault(dig, entry)
 
-    def _incremental_gain(origin: str, child: str, raw_delta: float) -> float:
+    def _incremental_gain(origin: str, child: str, raw_delta: float) -> float | None:
         if origin and child and origin in abs_map and child in abs_map:
             o_tasks = (abs_map[origin].get("tasks") or {})
             c_tasks = (abs_map[child].get("tasks") or {})
             shared = sorted(set(o_tasks) & set(c_tasks))
             if shared:
                 return float(sum(c_tasks[t] - o_tasks[t] for t in shared) / len(shared))
+            # Parent and child were both evaluated on explicit task maps with ZERO overlap:
+            # subtracting raw aggregate scores across disjoint tasks would invent pseudo-gain.
+            if o_tasks and c_tasks:
+                return None
             o_score = finite_float(abs_map[origin].get("score"))
             c_score = finite_float(abs_map[child].get("score"))
             if o_score is not None and c_score is not None:
@@ -1540,6 +1544,8 @@ def clade_progress(
                 return
             seen_edges.add(edge)
         gain = _incremental_gain(origin, child, delta)
+        if gain is None:
+            return
         # Without absolute scores, avoid crediting stale cross-incumbent vs-seed deltas
         if (
             gain == delta

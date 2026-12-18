@@ -2390,7 +2390,7 @@ class DualRunForensicOptimizationTests(unittest.TestCase):
                 )
             self.assertEqual(batch_sizes, [8])  # all 8 specs in ONE single wave!
 
-            # Unscreened (relay_screened_positive=False) still splits wave1/wave2 even when concurrency is high
+            # Unscreened (relay_screened_positive=False) ALSO stays single-wave when len(specs) <= concurrency
             batch_sizes.clear()
             with (
                 patch.object(evo_hi, "_recover_episodes", return_value=({}, {})),
@@ -2398,6 +2398,23 @@ class DualRunForensicOptimizationTests(unittest.TestCase):
             ):
                 evo_hi._episodes(
                     "evo:hi", 1, [(h_a, "candidate", "a")], snap, "p1",
+                    reused_incumbent=[{"role": "incumbent", "task": t.id, "status": "finished", "score": 0.15}
+                                      for t in tasks],
+                    relay_screened_positive=False,
+                )
+            self.assertEqual(batch_sizes, [8])
+
+            # When len(specs) > concurrency (8 > 4), unscreened early_prune still splits wave1/wave2 [4, 4]
+            cfg_lo = EvolveConfig(suite="s", generations=4, repeats=2, concurrency=4, early_prune=True)
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo_lo = Evolution(cfg_lo, lp)
+            batch_sizes.clear()
+            with (
+                patch.object(evo_lo, "_recover_episodes", return_value=({}, {})),
+                patch.object(evo_lo, "_run_episode_pool", side_effect=fake_pool),
+            ):
+                evo_lo._episodes(
+                    "evo:lo", 1, [(h_a, "candidate", "a")], snap, "p1",
                     reused_incumbent=[{"role": "incumbent", "task": t.id, "status": "finished", "score": 0.15}
                                       for t in tasks],
                     relay_screened_positive=False,

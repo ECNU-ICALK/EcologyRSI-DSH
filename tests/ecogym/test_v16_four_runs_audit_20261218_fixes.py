@@ -823,8 +823,8 @@ class TestPreFoldUnavailableDeadlockBreaker(unittest.TestCase):
             def _transient_then_ok(_bench, prog, _stage, *_a, **_kw):
                 if Path(prog) == start_prog_h:
                     start_calls_h[0] += 1
-                    # judge_steady retries HOST_SENSITIVE once, so fail first 2 start_pre calls (1st _selection)
-                    if start_calls_h[0] <= 2:
+                    # _start_pre_evaluation invokes judge_program once per _selection, so fail 1st call
+                    if start_calls_h[0] <= 1:
                         return timeout_rep, None
                     return start_pre_ok_rep, start_pre_ok
                 return ok_pre_rep, cand_pre_good

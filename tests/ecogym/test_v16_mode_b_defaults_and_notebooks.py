@@ -53,6 +53,11 @@ def _load_notebook(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _require_notebooks_or_skip(test: unittest.TestCase, *paths: Path) -> None:
+    if not (REPO_ROOT / ".git").exists() and not all(p.is_file() for p in paths):
+        test.skipTest("Colab notebooks excluded from slim source archive")
+
+
 def _cell_source(nb: dict[str, Any], index: int) -> str:
     return "".join(nb["cells"][index].get("source", []))
 
@@ -526,6 +531,7 @@ const findAll = (node, pred, out = []) => {
 
 class V15ColabNotebooksTests(unittest.TestCase):
     def test_all_v15_notebooks_valid_json_and_all_code_cells_compile(self) -> None:
+        _require_notebooks_or_skip(self, *ALL_V15_NOTEBOOKS)
         for nb_path in ALL_V15_NOTEBOOKS:
             with self.subTest(notebook=nb_path.name):
                 self.assertTrue(nb_path.is_file(), f"Missing notebook: {nb_path}")
@@ -541,6 +547,7 @@ class V15ColabNotebooksTests(unittest.TestCase):
                 self.assertGreaterEqual(code_cells, 4)
 
     def test_mode_b_l4_notebook_has_zero_pretrained_weights_and_has_gpu_sandbox_smoke(self) -> None:
+        _require_notebooks_or_skip(self, V15_L4_NOTEBOOK)
         nb = _load_notebook(V15_L4_NOTEBOOK)
         full_code = "\n".join(
             "".join(cell.get("source", []))
@@ -645,6 +652,7 @@ class V15ColabNotebooksTests(unittest.TestCase):
             self.assertEqual(cfg["concurrency"], 4, suite_id)
 
     def test_mode_a_cpu_notebooks_lower_concurrency_to_4_for_rpm_budget(self) -> None:
+        _require_notebooks_or_skip(self, *V15_CPU_NOTEBOOKS)
         for nb_path in V15_CPU_NOTEBOOKS:
             with self.subTest(notebook=nb_path.name):
                 nb = _load_notebook(nb_path)
@@ -666,6 +674,7 @@ class V16AllDomainsColabNotebooksTests(unittest.TestCase):
     """Validate both V16 AllDomains Colab notebooks (P0-1, P0-2, P1-9, P1-12)."""
 
     def test_both_v16_notebooks_valid_json_zero_outputs_zero_secrets_and_ast_valid(self) -> None:
+        _require_notebooks_or_skip(self, *ALL_V16_NOTEBOOKS)
         import re
 
         secret_patterns = (
@@ -714,6 +723,7 @@ class V16AllDomainsColabNotebooksTests(unittest.TestCase):
                 self.assertIsNotNone(m_sha, f"EXPECTED_SRC_SHA missing or invalid in {nb_path.name}")
 
     def test_both_v16_notebooks_backup_and_restore_trajectories_and_verifications(self) -> None:
+        _require_notebooks_or_skip(self, *ALL_V16_NOTEBOOKS)
         for nb_path in ALL_V16_NOTEBOOKS:
             with self.subTest(notebook=nb_path.name):
                 nb = _load_notebook(nb_path)
@@ -730,6 +740,7 @@ class V16AllDomainsColabNotebooksTests(unittest.TestCase):
                     self.assertIn(marker, cell3, f"Missing P0-1 persistence marker {marker!r} in {nb_path.name}")
 
     def test_v16_mode_a_cpu_notebook_cache_guard_gefs_and_5domain_configs(self) -> None:
+        _require_notebooks_or_skip(self, V16_MODE_A_NOTEBOOK)
         nb = _load_notebook(V16_MODE_A_NOTEBOOK)
         cell2 = _cell_source(nb, 2)
         cell3 = _cell_source(nb, 3)
@@ -761,6 +772,7 @@ class V16AllDomainsColabNotebooksTests(unittest.TestCase):
             self.assertFalse(domain_cfgs[expected_suite]["model_acquire_enabled"])
 
     def test_v16_mode_b_gpu_notebook_zero_prefetch_replay_autofetch_and_canary_security(self) -> None:
+        _require_notebooks_or_skip(self, V16_MODE_B_NOTEBOOK)
         nb = _load_notebook(V16_MODE_B_NOTEBOOK)
         full_text = "\n".join("".join(cell.get("source", [])) for cell in nb["cells"])
         full_code = "\n".join(
@@ -809,6 +821,7 @@ class V16AllDomainsColabNotebooksTests(unittest.TestCase):
 
     def test_v16_notebooks_backup_restore_and_mode_b_replay_execute_end_to_end(self) -> None:
         """Execute actual Cell 3 backup/restore helpers from both V16 notebooks and Mode B replay_code."""
+        _require_notebooks_or_skip(self, *ALL_V16_NOTEBOOKS)
 
         import sqlite3
         import sys

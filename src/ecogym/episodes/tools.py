@@ -42,7 +42,7 @@ import numpy as np
 from ..evaluation.bootstrap import iid_counts, moving_counts
 from ..evaluation.harness import Bench, Evaluation
 from ..evaluation.scoring import BlockSums, cell_objectives, objective
-from ..evaluation.suite import evaluate_probe_gate
+from ..evaluation.suite import CALIBRATED_PROBE_FLOOR, evaluate_probe_gate
 from ..kernel import clock
 from ..kernel.canonical import digest as canonical_digest
 from ..kernel.fs import CopyError, copy_regular_tree, hash_regular_tree
@@ -57,7 +57,6 @@ from .judge import (
     calibration_pre_stage,
     judge_program,
     judge_protocol_for,
-    judge_steady,
     predictor_spec,
     run_predictor_scenarios,
     stage_stream,
@@ -101,6 +100,7 @@ MIN_BLOCKS = 2 * WINDOW_COUNT
 WINDOW_LOSS_CAP = 0.02
 WALK_FORWARD_MEAN_MARGIN = 0.015
 WALK_FORWARD_PRE_FLOOR = 0.0
+RECOVERY_SCORE_FLOOR = -0.05
 WALK_FORWARD_HORIZON_CAP = 0.05
 WALK_FORWARD_WINDOW_LOSS_CAP = 0.025
 SCORE_TOLERANCE = 1e-12
@@ -760,7 +760,6 @@ def apply_probe_non_regression_guard(
     if (
         require_probes
         and selection.get("passed")
-        and not recovering_start
         and cand_status == "error"
     ):
         err_msg = str((candidate_probes or {}).get("error") or "probe_error")[:160]
@@ -782,8 +781,7 @@ def apply_probe_non_regression_guard(
         cand_pr is None
         and require_probes
         and selection.get("passed")
-        and not recovering_start
-        and (start_pr is None or start_pr > 0.0)
+        and (recovering_start or start_pr is None or start_pr > 0.0)
         and cand_status == "skipped_low_budget"
     ):
         updated = {
@@ -809,12 +807,54 @@ def apply_probe_non_regression_guard(
     )
     cand_entry = _to_suite_probe_entry(candidate_probes)
 
+    if recovering_start:
+        if cand_pr is None:
+            if (
+                require_probes
+                and selection.get("passed")
+                and cand_status not in ("skipped_inactive", "not_declared")
+            ):
+                updated = {
+                    **selection,
+                    "passed": False,
+                    "reason": "probe_eval_error",
+                    "probe_status": cand_status or "missing",
+                    "probe_error": str((candidate_probes or {}).get("error") or (cand_status or "missing"))[:160],
+                    **({"start_probe_pass_rate": round(start_pr, 4)} if start_pr is not None else {}),
+                }
+                warn = (
+                    f"恢复无效起始模板时，候选本地反事实探针状态为 {cand_status or 'missing'}（无有效通过率）；"
+                    "为防止未通过探针校验的代码覆盖起始模板，require_probes 门控已按 fail-closed 拦截本次替换。"
+                )
+                return updated, warn
+            return selection, None
+        recovery_floor = round(
+            min(eff_min_rate, CALIBRATED_PROBE_FLOOR)
+            if (min_probe_pass_rate is not None and eff_min_rate > 0.0)
+            else CALIBRATED_PROBE_FLOOR,
+            4,
+        )
+        updated = {
+            **selection,
+            "probe_pass_rate": round(cand_pr, 4),
+            "required_probe_pass_rate": recovery_floor,
+            **({"start_probe_pass_rate": round(start_pr, 4)} if start_pr is not None else {}),
+        }
+        if require_probes and updated.get("passed") and cand_pr + 1e-9 < recovery_floor:
+            updated["passed"] = False
+            updated["reason"] = "probe_below_recovery_floor"
+            warn = (
+                f"恢复无效起始模板时，候选本地反事实探针通过率 {cand_pr:.1%} "
+                f"低于独立安全底线 {recovery_floor:.1%}；require_probes 门控已拦截本次替换。"
+            )
+            return updated, warn
+        return updated, None
+
     if (
         start_pr is None
         and cand_pr is not None
         and require_probes
         and selection.get("passed")
-        and not recovering_start
         and start_status in _TRANSIENT_LOCAL_PROBE_STATUSES
     ):
         worst_case_verdict = evaluate_probe_gate(
@@ -849,29 +889,86 @@ def apply_probe_non_regression_guard(
             )
             return updated, warn
 
+    if (
+        start_pr is None
+        and cand_pr is not None
+        and require_probes
+        and selection.get("passed")
+        and min_probe_pass_rate is not None
+        and eff_min_rate > 0.0
+    ):
+        min_floor = round(min(eff_min_rate, CALIBRATED_PROBE_FLOOR), 4)
+        updated = {
+            **selection,
+            "probe_pass_rate": round(cand_pr, 4),
+            "required_probe_pass_rate": min_floor,
+        }
+        if cand_pr + 1e-9 < min_floor:
+            updated["passed"] = False
+            updated["reason"] = "probe_below_recovery_floor"
+            warn = (
+                f"本地反事实探针通过率 {cand_pr:.1%} 低于最低要求 {min_floor:.1%}，"
+                "已按 require_probes 门控拦截替换。"
+            )
+            return updated, warn
+        return updated, None
+
     if cand_pr is None or start_pr is None or (start_pr <= 0.0 and min_probe_pass_rate is None):
         return selection, None
     drop = start_pr - cand_pr
     verdict = evaluate_probe_gate(
         {"local": cand_entry}, gate_cfg, incumbent_pass_rate=start_pr
     )
+    eff_required = verdict.required_pass_rate
+    eff_passed = verdict.passed
+    if min_probe_pass_rate is not None and eff_min_rate > 0.0 and eff_required is not None:
+        raw_n_eval = (
+            candidate_probes.get("evaluated")
+            if isinstance(candidate_probes, Mapping)
+            else None
+        )
+        if not (isinstance(raw_n_eval, (int, float)) and not isinstance(raw_n_eval, bool) and int(raw_n_eval) > 0):
+            raw_n_eval = (
+                start_probes.get("evaluated")
+                if isinstance(start_probes, Mapping)
+                else None
+            )
+        n_eval = (
+            int(raw_n_eval)
+            if isinstance(raw_n_eval, (int, float)) and not isinstance(raw_n_eval, bool) and int(raw_n_eval) > 0
+            else 0
+        )
+        small_sample_tol = min(1.0 / n_eval, 0.10) if n_eval > 0 else 0.0
+        local_cap = round(
+            max(min(CALIBRATED_PROBE_FLOOR, eff_min_rate), eff_min_rate - small_sample_tol),
+            4,
+        )
+        if eff_required > local_cap:
+            eff_required = local_cap
+            if not verdict.probe_errors and cand_pr + 1e-9 >= eff_required:
+                eff_passed = True
     updated = {
         **selection,
         "probe_pass_rate": round(cand_pr, 4),
         "start_probe_pass_rate": round(start_pr, 4),
         "probe_delta": round(cand_pr - start_pr, 4),
         **(
-            {"required_probe_pass_rate": verdict.required_pass_rate}
-            if verdict.required_pass_rate is not None
+            {"required_probe_pass_rate": eff_required}
+            if eff_required is not None
             else {}
         ),
     }
-    if require_probes and updated.get("passed") and not recovering_start and not verdict.passed:
+    if require_probes and updated.get("passed") and not eff_passed:
         updated["passed"] = False
         updated["reason"] = "probe_regression_above_cap"
+        req_txt = (
+            f"低于门控要求 {eff_required:.1%}"
+            if eff_required is not None
+            else f"下降 {drop:.1%} > {drop_cap:.0%} 容忍度"
+        )
         warn = (
-            f"本地反事实探针未通过门控（{start_pr:.1%} -> {cand_pr:.1%}，下降 {drop:.1%} > "
-            f"{drop_cap:.0%} 容忍度），已按 require_probes 非退步门控拦截替换；"
+            f"本地反事实探针未通过门控（{start_pr:.1%} -> {cand_pr:.1%}，{req_txt}），"
+            "已按 require_probes 非退步门控拦截替换；"
             "请先修复已知未来控制变量符号响应与 1..h 累计路径特征后再提交。"
         )
         return updated, warn
@@ -898,6 +995,7 @@ def walk_forward_selection(
     start_probes: Mapping[str, Any] | None = None,
     require_probes: bool = False,
     probe_drop_cap: float = WALK_FORWARD_PROBE_DROP_CAP,
+    min_probe_pass_rate: float | None = None,
     _two_fold_prelim: bool = False,
 ) -> dict[str, Any]:
     """Two-fold causal walk-forward selection gated by paired moving-block bootstrap ``SE_paired``."""
@@ -910,6 +1008,7 @@ def walk_forward_selection(
                 start_probes,
                 require_probes=require_probes,
                 drop_cap=probe_drop_cap,
+                min_probe_pass_rate=min_probe_pass_rate,
             )
             if warn:
                 guarded = {**guarded, "probe_warning": warn}
@@ -2044,6 +2143,7 @@ class EpisodeTools:
                  deadline_fn: Callable[[], float | None] | None = None,
                  grace_seconds: float = 0.0,
                  require_probes: bool = False,
+                 min_probe_pass_rate: float | None = None,
                  model_context: Any | None = None) -> None:
         """``start`` is the judged starting program (``starting_program``), if any."""
 
@@ -2064,6 +2164,13 @@ class EpisodeTools:
         self.start = start
         self.start_cache = start_cache
         self.require_probes = bool(require_probes)
+        self.min_probe_pass_rate = (
+            float(min_probe_pass_rate)
+            if isinstance(min_probe_pass_rate, (int, float))
+            and not isinstance(min_probe_pass_rate, bool)
+            and math.isfinite(float(min_probe_pass_rate))
+            else None
+        )
         self.model_context = _active_model_context(model_context)
         self.selection_policy = selection_policy
         self._reuse_local = (runtime is not None) if reuse_local is None else reuse_local
@@ -2262,10 +2369,11 @@ class EpisodeTools:
             with self._slots:
                 if check_open:
                     self._open()
-                report, evaluation = judge_steady(
+                raw_pre = judge_program(
                     self.bench, Path(start_program), PRE_LOCAL_STAGE, self.runtime,
-                    limits=self.limits, cancel=stop_event, judge=judge_program, **ctx_extra,
+                    limits=self.limits, cancel=stop_event, **ctx_extra,
                 )
+                report, evaluation = raw_pre[0], raw_pre[1]
             if not _healthy(report):
                 status = str(report.get("status") or "").strip().lower()
                 was_cancelled = status == "cancelled" or (stop_event is not None and stop_event.is_set())
@@ -2479,7 +2587,11 @@ class EpisodeTools:
         else:
             start_probes = None
         return apply_probe_non_regression_guard(
-            selection, probes, start_probes, require_probes=self.require_probes
+            selection,
+            probes,
+            start_probes,
+            require_probes=self.require_probes,
+            min_probe_pass_rate=self.min_probe_pass_rate,
         )
 
     def _run_local_probes(
@@ -2686,6 +2798,56 @@ class EpisodeTools:
             return False, {"policy": policy, "passed": False, "reason": "invalid_submission"}
         if self.start is None or self.start.get("healthy") is False:
             reason = "no_start" if self.start is None else "recover_invalid_start"
+            raw_cand_score = report.get("score")
+            cand_score = (
+                float(raw_cand_score)
+                if isinstance(raw_cand_score, (int, float))
+                and not isinstance(raw_cand_score, bool)
+                and math.isfinite(float(raw_cand_score))
+                else evaluation.score()
+            )
+            recovery_floor = RECOVERY_SCORE_FLOOR
+            if not math.isfinite(cand_score) or cand_score < recovery_floor:
+                return True, {
+                    "policy": policy,
+                    "passed": False,
+                    "reason": "recovery_score_below_floor",
+                    "recovery_reason": reason,
+                    "score_floor": recovery_floor,
+                }
+            if policy == WALK_FORWARD_SELECTION and program is not None:
+                pre_stage = calibration_pre_stage(self.bench)
+                if pre_stage is not None:
+                    pre_report, cand_pre, _ = self._judge_stage(
+                        program, digest, PRE_LOCAL_STAGE, cancel=cancel, check_open=check_open
+                    )
+                    if not _healthy(pre_report):
+                        return True, {
+                            "policy": policy,
+                            "passed": False,
+                            "reason": "pre_fold_invalid",
+                            "recovery_reason": reason,
+                            "pre_available": True,
+                        }
+                    cand_pre_score = cand_pre.score()
+                    if not math.isfinite(cand_pre_score) or cand_pre_score < recovery_floor:
+                        return True, {
+                            "policy": policy,
+                            "passed": False,
+                            "reason": "pre_fold_regression",
+                            "recovery_reason": reason,
+                            "pre_available": True,
+                            "pre_score": round(cand_pre_score, 4) if math.isfinite(cand_pre_score) else None,
+                            "pre_floor": recovery_floor,
+                        }
+                    return True, {
+                        "policy": policy,
+                        "passed": True,
+                        "reason": reason,
+                        "pre_available": True,
+                        "pre_score": round(cand_pre_score, 4),
+                        "walk_forward_score": round(0.5 * (cand_score + cand_pre_score), 6),
+                    }
             return True, {"policy": policy, "passed": True, "reason": reason}
         if "evaluation" not in self.start:
             return True, {"policy": policy, "passed": False, "reason": "missing_start_predictions"}
@@ -2765,6 +2927,7 @@ class EpisodeTools:
                         "start_pre_unhealthy": True,
                         "pre_available": True,
                         "pre_score": round(cand_pre_score, 4),
+                        "walk_forward_score": round(0.5 * (evaluation.score() + cand_pre_score), 6),
                     }
                     self._record_paired_se(res)
                     return True, res
@@ -3136,6 +3299,16 @@ class EpisodeTools:
                     detail = "：本地反事实探针较起始模板大幅退步"
             elif reason == "probe_unverified_low_budget":
                 detail = "：剩余预算不足未能完成本地反事实探针校验，require_probes 门控拦截替换"
+            elif reason == "recovery_score_below_floor":
+                sf = selection.get("score_floor", RECOVERY_SCORE_FLOOR)
+                detail = f"：恢复无效起始模板时，候选本地得分低于安全底线 {float(sf):+.4f}"
+            elif reason == "probe_below_recovery_floor":
+                c_pr = selection.get("probe_pass_rate")
+                req_pr = selection.get("required_probe_pass_rate")
+                if isinstance(c_pr, (int, float)) and isinstance(req_pr, (int, float)):
+                    detail = f"：本地反事实探针通过率 {c_pr:.1%} 低于最低要求 {req_pr:.1%}，require_probes 门控拦截替换"
+                else:
+                    detail = "：本地反事实探针通过率低于最低要求，require_probes 门控拦截替换"
             elif reason == "probe_eval_error":
                 p_err = selection.get("probe_error")
                 detail = (

@@ -1,10 +1,10 @@
 # 数据集、任务套件与防泄漏评测协议明细
 
-本文档收纳 `ecogym` 全部 **5 大生态领域、12 份内置数据集（4 份 v1 预测 + 8 份 v2 可控世界模型）与 15 个任务套件**的完整规格、时间/任务双重防泄漏切分与三层评测门控细则。
+本文档收纳 `ecogym` 全部 **5 大生态领域、14 份内置数据集（4 份 v1 预测 + 10 份 v2 可控世界模型，含微宇宙 `@2` 物理孔严格零交集协议）与 17 个任务套件**的完整规格、时间/任务/物理单元三重防泄漏切分与三层评测门控细则。
 
 ---
 
-## 1. 内置数据集明细（12 份）
+## 1. 内置数据集明细（14 份）
 
 ### 1.1 v1 生态时间序列预测数据集（SHA-256 金标准逐位锁定，零破坏）
 
@@ -23,8 +23,10 @@
 | --- | --- | --- | --- | --- |
 | **`agc_cucumber_2018_v2`**<br>温室控制世界模型 | [AGC 2018](https://doi.org/10.4121/uuid:e4987a7b-04dd-4c89-9b18-883aad30ba9a)（需下载）<br>`1h`（5 分钟预聚合清洗），115 天 | **5 隔间**（`AiCU`/`DeepGreens`/`Croperators`/`Sonoma`/`iGrow`） | **3 × 3 = 9 格**：`air_temperature`、`vpd_kpa`、`co2_concentration`；`h = 1, 6, 24h` | 4 原子设定值 `action` + 4 通道 6h 周期 3D `vintages` NWP；`HumDef_Vip` 单位对齐与 `Routine/Override` 目标时刻分层 |
 | **`agc_tomato_2019_v2`**<br>温室控制世界模型 | [AGC 2019](https://doi.org/10.4121/uuid:88d22c60-21b3-4ea8-90db-20249a5be2a7)（需下载）<br>`1h`（5 分钟预聚合清洗），166 天 | **5 隔间**（`AICU`/`Automatoes`/`Digilog`/`IUACAAS`/`TheAutomators`） | **3 × 3 = 9 格**：同上；`h = 1, 6, 24h` | 同上 4 原子 `*_sp` + 3D NWP；严格隔离 `*_vip`（`controller_vip`）与辐射联锁 `lighting_setpoint`（`reactive_action`）仅作历史输入 |
-| **`microcosm_algae_b1_2026_v2`**<br>微宇宙控制世界模型 | **已内嵌，开箱即跑**<br>`1d`，每实例 168 孔（21 群落 × 8 处理，零切孔 `48/32/32/32/24`） | **3 等长实例**：`B1_POOLED` + 互补正交 `B1_OOD_A` / `B1_OOD_B` | **5 × 3 = 15 格**：5 种微藻 `log₁₀(1+计数)`；`h = 1, 2, 3d` | 统一原子逐日 `dilution_event`（Day 7 为 1）+ 未来温×光×磷 `environment`；`B1_OOD_A/B` 测 100% 未知控制组合外推 |
-| **`microcosm_algae_b2_2026_v2`**<br>微宇宙控制世界模型 | **已内嵌，开箱即跑**<br>`1d`，每实例 320 孔（20 活跃群落 × 16 处理，零切孔 `96/64/48/64/48`） | **3 等长实例**：`B2_POOLED` + 互补正交 `B2_OOD_A` / `B2_OOD_B` | **4 × 3 = 12 格**：4 活跃微藻 `log₁₀(1+cells/mL)`（排除 S3）；`h = 1, 2, 3d` | 同上原子逐日 `dilution_event` + 光色×N/P×光强未来控制；`B2_OOD_A/B` 测未知组合与 `3ND/6ND` 插值 / `9ND` 外推 |
+| **`microcosm_algae_b1_2026_v2`**<br>微宇宙控制世界模型（`@1` 兼容） | **已内嵌，开箱即跑**<br>`1d`，每实例 168 孔（21 群落 × 8 处理，零切孔 `48/32/32/32/24`） | **3 等长实例**：`B1_POOLED` + 互补正交 `B1_OOD_A` / `B1_OOD_B` | **5 × 3 = 15 格**：5 种微藻 `log₁₀(1+计数)`；`h = 1, 2, 3d` | 统一原子逐日 `dilution_event`（Day 7 为 1）+ 未来温×光×磷 `environment`；`B1_OOD_A/B` 测 100% 未知控制组合外推（保留 `@1` 历史可比性） |
+| **`microcosm_algae_b2_2026_v2`**<br>微宇宙控制世界模型（`@1` 兼容） | **已内嵌，开箱即跑**<br>`1d`，每实例 320 孔（20 活跃群落 × 16 处理，零切孔 `96/64/48/64/48`） | **3 等长实例**：`B2_POOLED` + 互补正交 `B2_OOD_A` / `B2_OOD_B` | **4 × 3 = 12 格**：4 活跃微藻 `log₁₀(1+cells/mL)`（排除 S3）；`h = 1, 2, 3d` | 同上原子逐日 `dilution_event` + 光色×N/P×光强未来控制；`B2_OOD_A/B` 测未知组合与 `3ND/6ND` 插值 / `9ND` 外推（保留 `@1` 历史可比性） |
+| **`microcosm_algae_b1_2026_v2_disjoint`**<br>微宇宙控制世界模型（`@2` 物理孔隔离） | **已内嵌，开箱即跑**<br>`1d`，每实例 104 孔（零切孔 `12/12/24/32/24`；训练/留出群落池严格不相交） | **3 等长实例**：`B1_POOLED` + `B1_OOD_A`（训） / `B1_OOD_B`（留） | **5 × 3 = 15 格**：5 种微藻 `log₁₀(1+计数)`；`h = 1, 2, 3d` | 同上控制序列；经 `task/isolation.py` 强制校验训练/留出开发物理孔零交集、开发/封存物理孔零交集、OOD `calibration_fit+uq` 零未见处理泄漏，原样保留封存群落 |
+| **`microcosm_algae_b2_2026_v2_disjoint`**<br>微宇宙控制世界模型（`@2` 物理孔隔离） | **已内嵌，开箱即跑**<br>`1d`，每实例 208 孔（零切孔 `24/24/48/64/48`；训练/留出群落池严格不相交） | **3 等长实例**：`B2_POOLED` + `B2_OOD_A`（训） / `B2_OOD_B`（留） | **4 × 3 = 12 格**：4 活跃微藻 `log₁₀(1+cells/mL)`（排除 S3）；`h = 1, 2, 3d` | 同上物理孔严格零交集与净 OOD 协议（训练群落池 `{1,12,4,17,8,20}` vs 留出群落池 `{6,11,5,7,14,18}`），`check_suite` 与 `verify.py` 全链路拦截 `@1`/`@2` 混用与跨运行走私 |
 | **`usgs_river_hourly`**<br>淡水水域 · USGS 河流 | [USGS OGC API](https://api.waterdata.usgs.gov/ogcapi/v0/)（`fetch.py`）<br>`1h` UTC（15m 预清洗、零 DST 跳表） | **10 独立实测低冰流域站**（8 训 + 留出 `06934500`/`14211720`） | **3 × 3 = 9 格**：`water_temperature`、`dissolved_oxygen`、`log1p_discharge`；`h = 1, 6, 24h` | 3D NWP `(N, 24)` + 可选上游大坝下泄 `upstream_release_log1p`（自流站自动跳过）；`storm_flow_flag` 分层与亨利定律 `water_physics@1` 诊断 |
 | **`neon_aquatics_daily`**<br>淡水水域 · NEON 湖河 | [NEON EFI + NOAA GEFS](https://sdsc.osn.xsede.org/bio230014-bucket01/challenges/targets/project_id=neon4cast/duration=P1D/aquatics-targets.csv.gz)（`fetch.py`）<br>`1d` | **10 实测 `chla` 站点**（7 湖泊 + 3 非涉水河流；涉水溪流不伪造 `chla`） | **3 × 3 = 9 格**（`lakes@1`：`T/DO/chla`）或 **2 × 3 = 6 格**（`thermal_do@1`）；`h = 1, 3, 7d` | 真实 NOAA GEFS 3D `(N, 7)` 预报（自动 `K→°C` 与降水通量换算）+ 年周期日历；`aquatic_event_flag` 分层与 `water_physics@1` 诊断 |
 | **`resopsus_reservoir_daily`**<br>水文水库 · ResOpsUS | [ResOpsUS](https://doi.org/10.5281/zenodo.5893641) + [Caravan/CARS](https://doi.org/10.5281/zenodo.6578598)（`fetch.py`）<br>`1d` | **10 座跨气候美国水库**（`RES_SHASTA`..`RES_HOOVER`） | **2 × 3 = 6 格**：`inflow_m3s` + `storage_mcm`（入库流量严禁进未来）；`h = 1, 3, 7d` | 人工下泄决策 `outflow_m3s`（`action`）+ 7 天 3D NWP `(N, 7)`；`interval_any` `high_release_flag` 分层与 `water_balance@1` 诊断 |
@@ -53,22 +55,24 @@
 
 ---
 
-## 3. 全部 15 个内置任务套件（训练 / 留出与门控）
+## 3. 全部 17 个内置任务套件（训练 / 留出与门控）
 
-进化仅在 `train` 集合上迭代，结束后在未见过的 `holdout`（含跨领域原生 LODO 零样本未见域）与封存期上一次性配对验证；账本自动阻断跨套件留出泄漏。
+进化仅在 `train` 集合上迭代，结束后在未见过的 `holdout`（含跨领域原生 LODO 零样本未见域）与封存期上一次性配对验证；`task/isolation.py` 与账本自动阻断跨套件留出及跨运行/制品物理单元走私泄漏。
 
 ### 3.1 v2 可控生态世界模型套件
 
-共 9 个套件，全部默认启用反事实探针（`require_probes = true`）与裁剪前诊断违约率 `≤ 5%` 硬门控：
+共 11 个套件（含 2 个微宇宙 `@2` 物理孔严格零交集套件），全部默认启用反事实探针（`require_probes = true`）与裁剪前诊断违约率 `≤ 5%` 硬门控：
 
 | 任务套件 ID | 规模（训 / 留） | 训练任务（`train`） | 留出任务（`holdout`） | 统计与物理门控 |
 | --- | --- | --- | --- | --- |
+| `ecology.control.cross_domain@2`（v2 双域联合·**`@2` 物理孔隔离推荐**） | **8 / 4** | 温室 4 隔间 + 微宇宙 `@2` 4 物理孔隔离折（`B1/B2_POOLED`、`B1/B2_OOD_A`） | `Sonoma`、`Automatoes`、`microcosm.b1/b2.control@2:B1/B2_OOD_B` | 符号秩 95% + 探针 + 诊断≤5% + 物理孔零交集 |
 | `ecology.world_model.5domain@1`（旗舰·5 域 LODO） | **10 / 11** | 温室×2 + 微宇宙 OOD×2 + NEON 湖×2 + ResOpsUS×2 + USGS 1h 河流×2 | 10 域内 OOD + **原生 LODO 域** `bioreactor.jena.aeration@1` | 符号秩 95% + 探针 + 诊断≤5% |
 | `ecology.world_model.4domain@1`（Config A·4 域 LODO） | **8 / 10** | 温室×2 + 微宇宙 OOD×2 + NEON 湖×2 + ResOpsUS×2 | 8 域内 OOD + **2 原生 LODO 未见域**（`bioreactor`、`usgs`） | 符号秩 95% + 探针 + 诊断≤5% |
-| `ecology.control.cross_domain@1`（v2 双域联合） | **8 / 4** | 温室 4 隔间 + 微宇宙 4 池化/OOD 折 | `Sonoma`、`Automatoes`、`B1_OOD_B`、`B2_OOD_B` | 符号秩 95% + 探针 + 诊断≤5% |
+| `ecology.control.cross_domain@1`（v2 双域联合·`@1` 兼容） | **8 / 4** | 温室 4 隔间 + 微宇宙 `@1` 4 池化/OOD 折 | `Sonoma`、`Automatoes`、`B1_OOD_B`、`B2_OOD_B` | 符号秩 95% + 探针 + 诊断≤5% |
 | `greenhouse.control.climate@1`（v2 温室） | **8 / 2** | 2018 4 隔间 + 2019 4 隔间 | 高动态 `Sonoma`、`Automatoes` | 符号秩 95% + 探针 + 诊断≤5% |
 | `greenhouse.control.compact@1`（v2 温室精简） | **4 / 2** | 2018 `AiCU/DeepGreens` + 2019 `AICU/Digilog` | 高动态 `Sonoma`、`Automatoes` | 配对 t 95% + 探针 + 诊断≤5% |
-| `microcosm.control.world_model@1`（v2 微宇宙·内嵌） | **4 / 2** | `B1_POOLED`、`B1_OOD_A`、`B2_POOLED`、`B2_OOD_A` | `B1_OOD_B`、`B2_OOD_B` | 配对 t 95% + 探针 + 诊断≤5% |
+| `microcosm.control.world_model@2`（v2 微宇宙·**`@2` 物理孔隔离·内嵌推荐**） | **4 / 2** | `microcosm.b1/b2.control@2`（`POOLED`、`OOD_A`） | `microcosm.b1/b2.control@2`（`B1_OOD_B`、`B2_OOD_B`） | 配对 t 95% + 探针 + 诊断≤5% + 物理孔零交集 |
+| `microcosm.control.world_model@1`（v2 微宇宙·`@1` 兼容·内嵌） | **4 / 2** | `B1_POOLED`、`B1_OOD_A`、`B2_POOLED`、`B2_OOD_A` | `B1_OOD_B`、`B2_OOD_B` | 配对 t 95% + 探针 + 诊断≤5% |
 | `aquatics.usgs.hourly@1`（v2 小时河流） | **8 / 2** | 8 座连续水文站 | `USGS_06934500`、`USGS_14211720` | 符号秩 95% + 探针 + 诊断≤5% |
 | `aquatics.neon.daily@1`（v2 日尺度湖河） | **8 / 2** | 8 座实测 `chla` 站点 | 寒带湖 `NEON_PRLA`、`NEON_TOOK` | 符号秩 95% + 探针 + 诊断≤5% |
 | `hydrology.resopsus.control@1`（v2 水文水库） | **8 / 2** | 8 座跨气候水库 | `RES_FOLSOM`、`RES_HOOVER` | 符号秩 95% + 探针 + 诊断≤5% |

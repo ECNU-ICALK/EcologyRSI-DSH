@@ -799,9 +799,40 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             adopted, reason = False, "diagnostic_gate_failed:" + ",".join(sorted(diagnostic_errors))
     elif delta <= gates.min_delta:
         pareto_floor = max(PARETO_MIN_DELTA, PARETO_DELTA_SHARE * gates.min_delta) if gates.min_delta > 0 else 0.0
-        if (deterministic and not failed and not degraded and interval[0] > 0.0 and delta > pareto_floor
-                and all(math.isfinite(verdict.delta) and verdict.delta >= -PLATEAU_TASK_TOLERANCE
-                        for verdict in verdicts)):
+        has_credible_task_gain = any(
+            math.isfinite(verdict.delta)
+            and verdict.delta > 0.0
+            and math.isfinite(verdict.interval[0])
+            and verdict.interval[0] > 0.0
+            for verdict in verdicts
+        )
+        has_substantial_task_gain = any(
+            math.isfinite(verdict.delta)
+            and verdict.delta >= gates.min_delta
+            and math.isfinite(verdict.interval[0])
+            and verdict.interval[0] > 0.0
+            for verdict in verdicts
+        )
+        suite_wide_plateau = (
+            interval[0] > 0.0
+            and all(
+                math.isfinite(verdict.delta) and verdict.delta >= -PLATEAU_TASK_TOLERANCE
+                for verdict in verdicts
+            )
+        )
+        strict_tie_pareto = (
+            (has_credible_task_gain and interval[0] >= 0.0) or has_substantial_task_gain
+        ) and all(
+            math.isfinite(verdict.delta) and verdict.delta >= -PARETO_TIE
+            for verdict in verdicts
+        )
+        if (
+            deterministic
+            and not failed
+            and not degraded
+            and delta > pareto_floor
+            and (suite_wide_plateau or strict_tie_pareto)
+        ):
             adopted, reason = True, "pareto_improvement"
         else:
             adopted, reason = False, "below_practical_delta"

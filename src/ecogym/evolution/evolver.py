@@ -135,6 +135,7 @@ from ..episodes.tools import (
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
 from ..evaluation.harness import Bench, Evaluation
 from ..evaluation.suite import (
+    PLATEAU_TASK_TOLERANCE,
     adjusted_confidence,
     evaluate_probe_gate,
     report_horizon_scores,
@@ -1003,8 +1004,33 @@ def dead_ends(views: Sequence[dict[str, Any]], min_delta: float, *, current: str
             delta = finite_float(decision.get("delta"))
             if decision.get("adopted") or delta is None or delta >= min_delta:
                 continue
-            if str(decision.get("reason") or "") == "pruned_after_replicate_0":
+            reason = str(decision.get("reason") or "")
+            if reason == "pruned_after_replicate_0":
                 continue  # 1-replicate early-pruned candidate must not hard-block a mechanism as a dead end
+            if reason == "below_practical_delta" and delta > 0.0:
+                task_verdicts = decision.get("tasks") or ()
+                req_pr = finite_float(decision.get("required_probe_pass_rate"))
+                cand_pr = finite_float(decision.get("probe_pass_rate"))
+                probe_ok = (
+                    not bool(decision.get("probe_failures"))
+                    and (req_pr is None or cand_pr is None or cand_pr >= req_pr - 1e-9)
+                )
+                diag_ok = not bool(decision.get("diagnostic_violations")) and not bool(
+                    decision.get("diagnostic_errors")
+                )
+                if (
+                    task_verdicts
+                    and probe_ok
+                    and diag_ok
+                    and all(
+                        isinstance(tv, Mapping)
+                        and tv.get("passed", True) is not False
+                        and (td := finite_float(tv.get("delta"))) is not None
+                        and td >= -PLATEAU_TASK_TOLERANCE
+                        for tv in task_verdicts
+                    )
+                ):
+                    continue  # non-regressing, probe-compliant positive micro-step is not a hard dead end
             timeout_contaminated, _, _ = candidate_judge_timeout_info(round_, candidate)
             if timeout_contaminated:
                 continue  # runtime/judge timeout crash must not block faster algorithmic fixes as dead ends
@@ -1573,15 +1599,21 @@ def _fit_task_exog_stats(
     for ci, col in enumerate(cols):
         if col in target_set or ci >= vals.shape[1]:
             continue
+        bucket = _canonical_role_bucket(col_roles.get(col, ""))
         arr = vals[:, ci]
         fin = arr[np.isfinite(arr)]
         if fin.size == 0:
+            if bucket == "action":
+                buckets[bucket].append((ci, 0.0, 0.0))
+                col_stats[col] = (ci, 0.0, 0.0)
             continue
         med_v = float(np.median(fin))
         std_v = float(np.std(fin))
         if not math.isfinite(std_v) or std_v <= 1e-8:
+            if bucket == "action":
+                buckets[bucket].append((ci, med_v, 0.0))
+                col_stats[col] = (ci, med_v, 0.0)
             continue
-        bucket = _canonical_role_bucket(col_roles.get(col, ""))
         buckets[bucket].append((ci, med_v, std_v))
         col_stats[col] = (ci, med_v, std_v)
     return buckets, col_stats
@@ -1591,10 +1623,20 @@ def _role_exog_vector(
     vals: np.ndarray,
     idx: int,
     buckets: Mapping[str, Sequence[tuple[int, float, float]]],
+    *,
+    segment_id: np.ndarray | None = None,
 ) -> np.ndarray:
     """Fixed-width (16,) domain-agnostic exogenous role summary at ``idx``: [mean(z), std(z), mean(dz), max|dz|] x 4."""
 
-    prev = max(0, idx - 1)
+    same_prev = idx > 0 and (
+        segment_id is None
+        or (
+            segment_id.shape[0] == vals.shape[0]
+            and int(segment_id[idx]) >= 0
+            and int(segment_id[idx - 1]) == int(segment_id[idx])
+        )
+    )
+    prev = (idx - 1) if same_prev else idx
     out = np.zeros(len(_ROLE_BUCKETS) * 4, dtype=np.float64)
     for bi, b in enumerate(_ROLE_BUCKETS):
         entries = buckets.get(b) or ()
@@ -1603,6 +1645,8 @@ def _role_exog_vector(
         zs: list[float] = []
         dzs: list[float] = []
         for ci, med_v, std_v in entries:
+            if not math.isfinite(std_v) or std_v <= 1e-8:
+                continue
             c0 = float(vals[idx, ci])
             if not math.isfinite(c0):
                 continue
@@ -1635,6 +1679,8 @@ def _role_exog_series(
         acc = np.zeros(t_len, dtype=np.float64)
         cnt = np.zeros(t_len, dtype=np.float64)
         for ci, med_v, std_v in entries:
+            if not math.isfinite(std_v) or std_v <= 1e-8:
+                continue
             col = vals[:, ci]
             fin = np.isfinite(col)
             if np.any(fin):
@@ -1653,7 +1699,11 @@ def _fit_task_future_stats(
     pairings: Mapping[str, str],
     past_col_stats: Mapping[str, tuple[int, float, float]],
 ) -> dict[str, list[tuple[int, int | None, float, float]]]:
-    """Per-task causal fit statistics for known-future columns grouped by canonical role bucket."""
+    """Per-task causal fit statistics for known-future columns grouped by canonical role bucket.
+
+    Action columns preserve declaration order via zero-std placeholders when constant/inactive on the fit
+    prefix so dedicated action slot indices never shift between prefix training and full-history inference.
+    """
 
     buckets: dict[str, list[tuple[int, int | None, float, float]]] = {b: [] for b in _ROLE_BUCKETS}
     if not fcols or fit_future is None:
@@ -1667,19 +1717,25 @@ def _fit_task_future_stats(
         bucket = _canonical_role_bucket(future_roles.get(fcol, ""))
         past_name = pairings.get(fcol, fcol)
         p_stat = past_col_stats.get(past_name)
-        if p_stat is not None:
+        if p_stat is not None and math.isfinite(p_stat[2]) and p_stat[2] > 1e-8:
             past_ci, med_v, std_v = p_stat
             buckets[bucket].append((fci, past_ci, med_v, std_v))
             continue
+        past_ci_opt = p_stat[0] if p_stat is not None else None
         sl = arr[:, :, fci]
         fin = sl[np.isfinite(sl)]
         if fin.size == 0:
+            if bucket == "action":
+                med_p = p_stat[1] if p_stat is not None else 0.0
+                buckets[bucket].append((fci, past_ci_opt, med_p, 0.0))
             continue
         med_v = float(np.median(fin))
         std_v = float(np.std(fin))
         if not math.isfinite(std_v) or std_v <= 1e-8:
+            if bucket == "action":
+                buckets[bucket].append((fci, past_ci_opt, med_v, 0.0))
             continue
-        buckets[bucket].append((fci, None, med_v, std_v))
+        buckets[bucket].append((fci, past_ci_opt, med_v, std_v))
     return buckets
 
 
@@ -1744,7 +1800,7 @@ def _role_future_vector(
         fdzs: list[float] = []
         pdzs: list[float] = []
         for fci, past_ci, med_v, std_v in entries:
-            if fci >= fit_future.shape[2]:
+            if fci >= fit_future.shape[2] or not math.isfinite(std_v) or std_v <= 1e-8:
                 continue
             fv = float(fit_future[idx, horizon - 1, fci])
             if not math.isfinite(fv):
@@ -1821,7 +1877,10 @@ def _role_future_tensor_3d(
     t_len = vals.shape[0]
     if fit_future is None or fit_future.ndim != 3 or fit_future.shape[0] != t_len or fit_future.shape[1] < 1:
         return None
-    if not any(future_buckets.get(b) for b in _ROLE_BUCKETS):
+    if not any(
+        any(math.isfinite(e[3]) and e[3] > 1e-8 for e in (future_buckets.get(b) or ()))
+        for b in _ROLE_BUCKETS
+    ):
         return None
     _eff_action_slots, groups = _role_future_slot_groups(future_buckets, action_slots=action_slots)
     h_raw = int(fit_future.shape[1])
@@ -1835,7 +1894,7 @@ def _role_future_tensor_3d(
         acc_path = np.zeros((t_len, h_out), dtype=np.float64)
         cnt_path = np.zeros((t_len, h_out), dtype=np.float64)
         for fci, past_ci, med_v, std_v in entries:
-            if fci >= fit_future.shape[2]:
+            if fci >= fit_future.shape[2] or not math.isfinite(std_v) or std_v <= 1e-8:
                 continue
             fa = fit_future[:, :, fci]
             if h_out > h_raw:
@@ -1905,7 +1964,7 @@ def _role_future_series(
         acc_far = np.zeros(t_len, dtype=np.float64)
         cnt_far = np.zeros(t_len, dtype=np.float64)
         for fci, past_ci, med_v, std_v in entries:
-            if fci >= fit_future.shape[2]:
+            if fci >= fit_future.shape[2] or not math.isfinite(std_v) or std_v <= 1e-8:
                 continue
             fa = fit_future[:, :, fci]
             ok_all = np.isfinite(fa)
@@ -2057,14 +2116,27 @@ def _prefer_probe_summary(old: Any, new: Any) -> dict[str, Any] | None:
     return copy.deepcopy(dict(new))
 
 
+def _is_transient_diagnostic_summary(dsum: Any) -> bool:
+    """True when a diagnostic summary represents an error/missing evaluation that must not poison caches."""
+
+    if not isinstance(dsum, Mapping) or not dsum:
+        return True
+    status = str(dsum.get("diagnostic_status") or "").strip().lower()
+    if status in ("error", "missing"):
+        return True
+    return finite_float(dsum.get("violation_rate")) is None and dsum.get("passed") is False
+
+
 def _cacheable_stage_reports(reports: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Deep-copy stage reports while stripping transient probe errors so later higher-budget calls retry."""
+    """Deep-copy stage reports while stripping transient probe/diagnostic errors so later calls retry."""
 
     cleaned: dict[str, dict[str, Any]] = {}
     for tid, rep in reports.items():
         rep_copy = copy.deepcopy(dict(rep))
         if "probes" in rep_copy and _is_transient_probe_summary(rep_copy["probes"]):
             rep_copy.pop("probes", None)
+        if "diagnostics" in rep_copy and _is_transient_diagnostic_summary(rep_copy["diagnostics"]):
+            rep_copy.pop("diagnostics", None)
         cleaned[tid] = rep_copy
     return cleaned
 
@@ -2073,7 +2145,7 @@ def _merge_cacheable_stage_reports(
     existing: Mapping[str, Mapping[str, Any]] | None,
     incoming: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, dict[str, Any]]:
-    """Build cacheable reports from ``incoming`` without downgrading valid probes already in ``existing``."""
+    """Build cacheable reports from ``incoming`` without downgrading valid probes/diagnostics in ``existing``."""
 
     merged = _cacheable_stage_reports(incoming)
     if not isinstance(existing, Mapping):
@@ -2087,6 +2159,10 @@ def _merge_cacheable_stage_reports(
             rep["probes"] = best_probe
         else:
             rep.pop("probes", None)
+        if "diagnostics" not in rep:
+            prev_diag = prev_rep.get("diagnostics")
+            if prev_diag is not None and not _is_transient_diagnostic_summary(prev_diag):
+                rep["diagnostics"] = copy.deepcopy(dict(prev_diag))
     return merged
 
 
@@ -4204,6 +4280,7 @@ class EvolverTools:
         executed_reports: dict[str, dict[str, Any]] | None = None
         shell_digest = non_template_shell_digest(harness)
         origin_label = f"g{self.generation}{self.stage_prefix}{name}"
+        cold_start_prose_only = False
         if template_changed and not untouched_seeded:
             cand_tpl_digest = cand_tpl_digest_full or template_digest(staging / "template")
             reports = self._judge_template(staging / "template", folder)
@@ -4232,9 +4309,10 @@ class EvolverTools:
             smoke["errors"] = report["errors"][:3]
             smoke["stderr_tail"] = report["stderr"][-1200:]
             smoke["cells"] = {cell["cell"]: round(cell["skill"], 4) for cell in report["cells"]}
-            if report["status"] != "ok" or report["coverage"] < 0.999:
+            smoke_cov = finite_float(report.get("coverage"))
+            if report["status"] != "ok" or smoke_cov is None or smoke_cov < 1.0 - 1e-12:
                 msg = (f"模板程序没有在本地检验期上正常完成：状态 {report['status']}，"
-                       f"覆盖率 {report['coverage']:.0%}，错误 {report['errors'][:1]}")
+                       f"覆盖率 {(smoke_cov or 0.0):.2%}，错误 {report['errors'][:1]}")
                 if report["status"] in ("timeout", "fit_timeout"):
                     if self._model_tools_enabled():
                         local_total = min(float(self.limits.total_seconds), SCREEN_TASK_TOTAL_SECONDS_MODELS)
@@ -4313,19 +4391,21 @@ class EvolverTools:
                     t_status = str(t_rep.get("status") or "")
                     t_cov = finite_float(t_rep.get("coverage"))
                     t_cov = t_cov if t_cov is not None else 0.0
-                    if t_status == "ok" and t_cov >= 0.999:
+                    if t_status == "ok" and t_cov >= 1.0 - 1e-12:
                         continue
                     ref_t = reference.get(t_id) if isinstance(reference.get(t_id), Mapping) else None
                     ref_status = str(ref_t.get("status") or "") if ref_t is not None else ""
-                    ref_cov_f = finite_float(ref_t.get("coverage")) if ref_t is not None else 1.0
-                    ref_cov = ref_cov_f if ref_cov_f is not None else 0.0
-                    ref_ok = ref_t is not None and ref_status == "ok" and ref_cov >= 0.999
+                    ref_cov_f = finite_float(ref_t.get("coverage")) if ref_t is not None else None
+                    # Never treat missing incumbent coverage as 0.0 (fail-closed: assume healthy incumbent = 1.0).
+                    ref_cov = ref_cov_f if ref_cov_f is not None else 1.0
+                    ref_ok = ref_t is not None and ref_status == "ok" and ref_cov >= 1.0 - 1e-12
                     status_regressed = ref_t is not None and ref_status == "ok" and t_status != "ok"
                     err_hint = f"，错误 {t_rep['errors'][:1]}" if t_rep.get("errors") else ""
-                    desc = f"`{t_id}`（状态 {t_status or 'unknown'}，覆盖率 {t_cov:.1%}{err_hint}）"
+                    desc = f"`{t_id}`（状态 {t_status or 'unknown'}，覆盖率 {t_cov:.2%}{err_hint}）"
                     if (
                         ref_ok
                         or ref_t is None
+                        or ref_cov_f is None
                         or status_regressed
                         or (predictor_code_changed and t_cov < ref_cov - 1e-6)
                     ):
@@ -4338,7 +4418,7 @@ class EvolverTools:
                     problems.append(
                         f"模板在非 smoke 任务本地检验期未达到完整覆盖或运行异常：{shown_bad}{extra_bad}；"
                         "低覆盖/异常起点会触发内循环 recover_invalid_start 旁路并严重拖累隐藏期得分，"
-                        "请先修复缺失/异常值回退逻辑确保全任务 coverage ≥ 99.9% 后再提交。"
+                        "请先修复缺失/异常值回退逻辑确保全任务 coverage == 100% 后再提交。"
                     )
                 if unhealthy_preexisting:
                     shown_pre = "、".join(unhealthy_preexisting[:3])
@@ -4376,9 +4456,25 @@ class EvolverTools:
                         if isinstance(reference.get(tid), Mapping)
                         and reference[tid].get("probes") is not None
                         and not _is_transient_probe_summary(reference[tid].get("probes"))
+                        and (
+                            (psz := _probe_sample_size_of(reference[tid].get("probes"))) is None
+                            or psz >= FULL_PROBE_SAMPLE_SIZE
+                        )
                     }
-                    if not ref_probes:
-                        ref_probes = self._incumbent_probe_summaries()
+                    missing_ref_benches = [b for b in probe_benches if b.task.id not in ref_probes]
+                    if missing_ref_benches:
+                        fetched_ref = (
+                            self._incumbent_probe_summaries()
+                            if len(missing_ref_benches) == len(probe_benches)
+                            else self._incumbent_probe_summaries(benches=missing_ref_benches)
+                        )
+                        for tid_f, p_f in (fetched_ref or {}).items():
+                            if (
+                                tid_f in cand_task_probes
+                                and p_f is not None
+                                and not _is_transient_probe_summary(p_f)
+                            ):
+                                ref_probes[tid_f] = p_f
                     eff_ref_probes, eff_inc_rate = _resolve_probe_gate_incumbent(
                         ref_probes,
                         self.suite_gates,
@@ -4462,26 +4558,46 @@ class EvolverTools:
                 diag_agg = _aggregate_diagnostic_summaries(
                     {tid: rep["diagnostics"] for tid, rep in reports.items() if rep.get("diagnostics")}
                 )
+                cap_vr = finite_float(
+                    getattr(getattr(self, "suite_gates", None), "max_diagnostic_violation_rate", None)
+                )
+                diag_benches = [b for b in all_benches if getattr(b.task, "diagnostics", None)]
+                diag_errors: dict[str, str] = {}
+                if cap_vr is not None and diag_benches:
+                    for b in diag_benches:
+                        tid_b = b.task.id
+                        t_rep_b = reports.get(tid_b) if isinstance(reports.get(tid_b), Mapping) else None
+                        if t_rep_b is None or t_rep_b.get("status") != "ok":
+                            continue
+                        d_rep_b = t_rep_b.get("diagnostics")
+                        if not isinstance(d_rep_b, Mapping):
+                            diag_errors[tid_b] = "missing"
+                            continue
+                        d_st = str(d_rep_b.get("diagnostic_status") or "").strip().lower()
+                        d_vr = finite_float(d_rep_b.get("violation_rate"))
+                        if d_st in ("error", "missing") or d_vr is None:
+                            diag_errors[tid_b] = d_st or "missing"
                 if diag_agg is not None:
+                    if diag_errors:
+                        diag_agg = {**diag_agg, "passed": False, "error_tasks": dict(sorted(diag_errors.items()))}
                     smoke["diagnostics"] = diag_agg
-                    max_vr = finite_float(diag_agg.get("max_violation_rate"))
-                    cap_vr = finite_float(
-                        getattr(getattr(self, "suite_gates", None), "max_diagnostic_violation_rate", None)
+                elif diag_errors:
+                    smoke["diagnostics"] = {
+                        "tasks": len(diag_benches),
+                        "passed": False,
+                        "max_violation_rate": None,
+                        "error_tasks": dict(sorted(diag_errors.items())),
+                    }
+                if cap_vr is not None and diag_errors:
+                    err_desc = "、".join(f"`{tid}` ({st})" for tid, st in sorted(diag_errors.items())[:4])
+                    problems.append(
+                        f"模板诊断门控未通过：已声明诊断的任务未能完成有效诊断检查（{err_desc}）；"
+                        "已按 fail-closed 拦截以避免终审诊断门控直接失败，请先修复诊断异常后再提交。"
                     )
+                if diag_agg is not None:
+                    max_vr = finite_float(diag_agg.get("max_violation_rate"))
                     if max_vr is not None and cap_vr is not None and max_vr > cap_vr + 1e-9:
-                        ref_diag_agg = _aggregate_diagnostic_summaries(
-                            {
-                                tid: rep["diagnostics"]
-                                for tid, rep in reference.items()
-                                if isinstance(rep, Mapping) and rep.get("diagnostics")
-                            }
-                        )
-                        inc_max_vr = (
-                            finite_float(ref_diag_agg.get("max_violation_rate"))
-                            if isinstance(ref_diag_agg, Mapping)
-                            else None
-                        )
-                        bad_diag_items = sorted(
+                        exceeded_items = sorted(
                             (
                                 (tid, float(rate))
                                 for tid, rate in (diag_agg.get("nonzero_tasks") or {}).items()
@@ -4491,19 +4607,42 @@ class EvolverTools:
                             ),
                             key=lambda pair: -pair[1],
                         )
-                        bad_diag_desc = "、".join(f"`{tid}` ({rate:.1%})" for tid, rate in bad_diag_items[:4])
-                        bad_diag_clause = f"（超限任务：{bad_diag_desc}）" if bad_diag_desc else ""
-                        if inc_max_vr is None or inc_max_vr <= cap_vr + 1e-9 or max_vr > inc_max_vr + 1e-9:
+                        blocking_diag: list[tuple[str, float]] = []
+                        preexisting_diag: list[tuple[str, float, float]] = []
+                        for tid, rate in exceeded_items:
+                            ref_entry = reference.get(tid) if isinstance(reference.get(tid), Mapping) else None
+                            ref_d = ref_entry.get("diagnostics") if isinstance(ref_entry, Mapping) else None
+                            ref_d_st = (
+                                str(ref_d.get("diagnostic_status") or "ok").strip().lower()
+                                if isinstance(ref_d, Mapping)
+                                else ""
+                            )
+                            ref_vr = (
+                                finite_float(ref_d.get("violation_rate"))
+                                if isinstance(ref_d, Mapping) and ref_d_st not in ("error", "missing")
+                                else None
+                            )
+                            if ref_vr is None or ref_vr <= cap_vr + 1e-9 or rate > ref_vr + 1e-9:
+                                blocking_diag.append((tid, rate))
+                            else:
+                                preexisting_diag.append((tid, rate, ref_vr))
+                        if blocking_diag:
+                            bad_diag_desc = "、".join(f"`{tid}` ({rate:.1%})" for tid, rate in blocking_diag[:4])
+                            bad_diag_clause = f"（超限任务：{bad_diag_desc}）"
                             problems.append(
                                 f"模板诊断门控未通过：裁剪前物理/约束违例率最高 {max_vr:.2%} "
                                 f"> 套件硬上限 {cap_vr:.2%}{bad_diag_clause}；"
                                 "已提前拦截以避免在终审白耗数十回合预算，"
                                 "请先修复预测器越界/物理约束后再提交。"
                             )
-                        else:
+                        elif preexisting_diag:
+                            pre_desc = "、".join(
+                                f"`{tid}` ({rate:.1%} ≤ 在任 {ref_vr:.1%})"
+                                for tid, rate, ref_vr in preexisting_diag[:4]
+                            )
                             warnings.append(
                                 f"诊断检查发现裁剪前物理/约束违例率最高 {max_vr:.2%}"
-                                f"（超过套件上限 {cap_vr:.2%}，未高于在任模板 {inc_max_vr:.2%}{bad_diag_clause}）"
+                                f"（超过套件上限 {cap_vr:.2%}，逐任务未高于在任模板：{pre_desc}）"
                             )
                     elif max_vr is not None and cap_vr is None and max_vr > 0.0:
                         warnings.append(f"诊断检查发现裁剪前物理/约束违例率最高 {max_vr:.2%}")
@@ -4679,6 +4818,27 @@ class EvolverTools:
                     final_sig = sig
                     final_tpl_digest = cand_tpl_digest
                     final_tpl_mean = cand_mean
+        elif (
+            not template_changed
+            and non_template_changed
+            and not untouched_seeded
+            and self.smoke is not None
+            and self.incumbent is not None
+            and (self.pinned or harness.agent.model == self.incumbent.agent.model)
+        ):
+            try:
+                inc_ref = self.incumbent_smoke()
+                inc_ref_mean = self._reports_mean_score(inc_ref)
+            except Exception:
+                inc_ref_mean = None
+            if inc_ref_mean is not None and inc_ref_mean <= COLD_START_NAIVE_LOCAL_SCORE:
+                cold_start_prose_only = not problems
+                problems.append(
+                    f"冷启动纯文稿拦截：当前在任模板仍为朴素基线（本地均分 {inc_ref_mean:.4f} ≤ "
+                    f"{COLD_START_NAIVE_LOCAL_SCORE:.2f}），禁止提交未改动 `template/` 的纯指令/文档候选；"
+                    "纯文稿改动会绕过模板本地检验与反事实探针门控，并迫使内循环每回合从零重造基线。"
+                    "请先在 `variants/` 构建并通过双折筛选与探针门控的通用强基线模板写入 `template/` 后再提交。"
+                )
         proposal = raw_proposal
         is_placeholder_prop = len(_proposal_body_text(proposal)) < PROPOSAL_MIN
         if is_placeholder_prop and changes:
@@ -4720,6 +4880,7 @@ class EvolverTools:
                   "summary": harness.summary, "agent": asdict(harness.agent), "problems": problems,
                   "warnings": warnings, "changes": changes, "smoke": smoke, "proposal": proposal,
                   "scalar_only": scalar_only, "template_only": template_only,
+                  **({"cold_start_prose_only": True} if cold_start_prose_only else {}),
                   "origin_label": origin_label,
                   "non_template_shell_digest": shell_digest,
                   **(
@@ -4872,6 +5033,17 @@ class EvolverTools:
                             cleaned_task.pop("probes", None)
                             updated_full[tid] = cleaned_task
                             changed_full = True
+                        sub_diag = sub_rep.get("diagnostics")
+                        if (
+                            isinstance(sub_diag, Mapping)
+                            and not _is_transient_diagnostic_summary(sub_diag)
+                            and (
+                                "diagnostics" not in updated_full[tid]
+                                or _is_transient_diagnostic_summary(updated_full[tid].get("diagnostics"))
+                            )
+                        ):
+                            updated_full[tid] = {**updated_full[tid], "diagnostics": copy.deepcopy(dict(sub_diag))}
+                            changed_full = True
                     if changed_full:
                         store_dict[fkey] = updated_full
         cancel = cancel_override if cancel_override is not None else self._judge_cancel
@@ -4911,6 +5083,56 @@ class EvolverTools:
         eff_probe_sample_size = max(1, int(probe_sample_size))
         if known is not None:
             result_known = copy.deepcopy(known)
+            cache_dirty = False
+            cacheable_known: dict[str, dict[str, Any]] | None = None
+            if stage == LOCAL_STAGE:
+                missing_diag_benches = []
+                for b in benches:
+                    if not getattr(b.task, "diagnostics", None):
+                        continue
+                    rep_b = result_known.get(b.task.id, {})
+                    if rep_b.get("status") != "ok":
+                        continue
+                    existing_d = rep_b.get("diagnostics")
+                    if "diagnostics" not in rep_b or _is_transient_diagnostic_summary(existing_d):
+                        missing_diag_benches.append(b)
+                if missing_diag_benches:
+                    cached_ev_map_diag = self._get_cached_evals(stage, key, benches, allow_subset=True) or {}
+                    cacheable_known = _cacheable_stage_reports(known)
+                    for b in missing_diag_benches:
+                        ev_b = cached_ev_map_diag.get(b.task.id)
+                        if ev_b is None:
+                            prog_d = folder / f"{prefix}-diag-{b.task.id.replace(':', '_')}"
+                            shutil.rmtree(prog_d, ignore_errors=True)
+                            shutil.copytree(template, prog_d)
+                            try:
+                                _rep_d, ev_b = _call_judge_program(
+                                    judge_program,
+                                    b,
+                                    prog_d,
+                                    stage,
+                                    self.runtime,
+                                    limits=local_limits,
+                                    cancel=cancel,
+                                    check_runtime_diagnostics=True,
+                                    **({"model_context": judge_model_ctx} if self._model_tools_enabled() else {}),
+                                )
+                            except Cancelled:
+                                if _budget_expired_only():
+                                    ev_b = None
+                                else:
+                                    raise
+                            except Exception:
+                                ev_b = None
+                        dsum = evaluate_program_diagnostics(b, ev_b)
+                        if dsum is not None:
+                            result_known[b.task.id] = {**result_known[b.task.id], "diagnostics": dsum}
+                            if not _is_transient_diagnostic_summary(dsum):
+                                cacheable_known[b.task.id] = {
+                                    **cacheable_known[b.task.id],
+                                    "diagnostics": copy.deepcopy(dsum),
+                                }
+                                cache_dirty = True
             if stage == LOCAL_STAGE and want_probes:
                 missing_probe_benches = []
                 for b in benches:
@@ -4962,7 +5184,8 @@ class EvolverTools:
                             psum = {**psum, "sample_size": eff_probe_sample_size}
                         return bench_i.task.id, psum
 
-                    cacheable_known = _cacheable_stage_reports(known)
+                    if cacheable_known is None:
+                        cacheable_known = _cacheable_stage_reports(known)
                     w_cap = self.workers if max_workers is None else max(1, min(self.workers, int(max_workers)))
                     p_workers = min(len(missing_probe_benches), w_cap)
                     with ThreadPoolExecutor(max_workers=p_workers, thread_name_prefix="template-probe") as pool:
@@ -4971,8 +5194,10 @@ class EvolverTools:
                                 result_known[tid] = {**result_known[tid], "probes": psum}
                                 if not _is_transient_probe_summary(psum):
                                     cacheable_known[tid] = {**cacheable_known[tid], "probes": copy.deepcopy(psum)}
-                    with self._lock:
-                        _store_cached_reports(cacheable_known)
+                                    cache_dirty = True
+            if cache_dirty and cacheable_known is not None:
+                with self._lock:
+                    _store_cached_reports(cacheable_known)
             return result_known
         judge_extra: dict[str, Any] = (
             {"model_context": judge_model_ctx} if self._model_tools_enabled() else {}
@@ -5133,11 +5358,16 @@ class EvolverTools:
         entries: dict[str, dict[str, Any]] = {}
         for task, report in reports.items():
             ok = report["status"] == "ok"
+            cov = finite_float(report.get("coverage"))
+            origins_raw = report.get("origins")
             entry: dict[str, Any] = {
                 "status": report["status"],
                 "score": report["score"] if ok else None,
+                "coverage": cov if cov is not None else (0.0 if not ok else None),
                 "horizons": report_horizon_scores(report) if ok else {},
             }
+            if isinstance(origins_raw, int) and not isinstance(origins_raw, bool):
+                entry["origins"] = origins_raw
             if include_details:
                 entry["seconds"] = (
                     float(report["seconds"])
@@ -5145,6 +5375,12 @@ class EvolverTools:
                     else None
                 )
                 entry["forecast_digest"] = report.get("forecast_digest") if ok else None
+                diag = report.get("diagnostics")
+                if isinstance(diag, Mapping) and diag:
+                    entry["diagnostics"] = copy.deepcopy(dict(diag))
+                probes = report.get("probes")
+                if isinstance(probes, Mapping) and probes and not _is_transient_probe_summary(probes):
+                    entry["probes"] = copy.deepcopy(dict(probes))
             entries[task] = entry
         return entries
 
@@ -5179,12 +5415,38 @@ class EvolverTools:
         checks wait for it): the reference for a candidate's template scores."""
 
         with self._incumbent_lock:
+            template = self.incumbent.root / "template"
+            has_tpl = (template / "predictor.py").is_file()
             if benches is not None and self._incumbent_smoke is not None:
+                stale_sub = [
+                    b
+                    for b in benches
+                    if has_tpl
+                    and getattr(b.task, "diagnostics", None)
+                    and b.task.id in self._incumbent_smoke
+                    and self._incumbent_smoke[b.task.id].get("status") == "ok"
+                    and (
+                        "diagnostics" not in self._incumbent_smoke[b.task.id]
+                        or _is_transient_diagnostic_summary(self._incumbent_smoke[b.task.id].get("diagnostics"))
+                    )
+                ]
+                if stale_sub:
+                    refreshed = self._judge_template(
+                        template,
+                        self.root / "checks" / "incumbent-diag-refresh",
+                        benches=stale_sub,
+                        run_probes=False,
+                    )
+                    for tid_r, ent_r in self._smoke_entries(refreshed).items():
+                        if "diagnostics" in ent_r and tid_r in self._incumbent_smoke:
+                            self._incumbent_smoke[tid_r] = {
+                                **self._incumbent_smoke[tid_r],
+                                "diagnostics": ent_r["diagnostics"],
+                            }
                 return {b.task.id: self._incumbent_smoke[b.task.id]
                         for b in benches if b.task.id in self._incumbent_smoke}
             if benches is not None:
-                template = self.incumbent.root / "template"
-                if not (template / "predictor.py").is_file():
+                if not has_tpl:
                     return {b.task.id: {"status": "no_template", "score": None} for b in benches}
                 reports = self._judge_template(
                     template, self.root / "checks" / "incumbent-sub", benches=benches, run_probes=False
@@ -5192,8 +5454,33 @@ class EvolverTools:
                 return self._smoke_entries(reports)
             if self._incumbent_smoke is None:
                 self._incumbent_smoke = self._smoke_summary(
-                    self.incumbent.root / "template", self.root / "checks" / "incumbent"
+                    template, self.root / "checks" / "incumbent"
                 )
+            elif has_tpl:
+                stale_all = [
+                    b
+                    for b in self._all_benches()
+                    if getattr(b.task, "diagnostics", None)
+                    and b.task.id in self._incumbent_smoke
+                    and self._incumbent_smoke[b.task.id].get("status") == "ok"
+                    and (
+                        "diagnostics" not in self._incumbent_smoke[b.task.id]
+                        or _is_transient_diagnostic_summary(self._incumbent_smoke[b.task.id].get("diagnostics"))
+                    )
+                ]
+                if stale_all:
+                    refreshed = self._judge_template(
+                        template,
+                        self.root / "checks" / "incumbent-diag-refresh",
+                        benches=stale_all,
+                        run_probes=False,
+                    )
+                    for tid_r, ent_r in self._smoke_entries(refreshed).items():
+                        if "diagnostics" in ent_r and tid_r in self._incumbent_smoke:
+                            self._incumbent_smoke[tid_r] = {
+                                **self._incumbent_smoke[tid_r],
+                                "diagnostics": ent_r["diagnostics"],
+                            }
             return self._incumbent_smoke
 
     def _incumbent_probe_summaries(
@@ -5636,32 +5923,49 @@ class EvolverTools:
         diag_warn_variants: list[str] = []
         suite_gates = getattr(self, "suite_gates", None)
         if suite_gates is not None and bool(getattr(suite_gates, "require_probes", False)):
+            ref_sample = (
+                FAST_SCREEN_PROBE_SAMPLE_SIZE if scope_norm == "fast" else FULL_PROBE_SAMPLE_SIZE
+            )
             ref_probes_screen = {
                 tid: rep["probes"]
                 for tid, rep in reference.items()
                 if isinstance(rep, Mapping)
                 and rep.get("probes") is not None
                 and not _is_transient_probe_summary(rep.get("probes"))
+                and (
+                    (psz := _probe_sample_size_of(rep.get("probes"))) is None
+                    or psz >= ref_sample
+                )
             }
-            if not ref_probes_screen:
+            target_probe_benches = [
+                b
+                for b in (active_benches if scope_norm == "fast" else self._all_benches())
+                if getattr(b.task, "probes", None)
+            ]
+            missing_screen_ref_benches = [b for b in target_probe_benches if b.task.id not in ref_probes_screen]
+            if missing_screen_ref_benches:
                 probe_left = self._current_deadline() - clock.now()
                 if probe_left >= SCREEN_RESERVE:
                     ref_cap = max(30.0, probe_left - SCREEN_RESERVE) if math.isfinite(probe_left) else None
-                    ref_sample = (
-                        FAST_SCREEN_PROBE_SAMPLE_SIZE if scope_norm == "fast" else FULL_PROBE_SAMPLE_SIZE
-                    )
-                    ref_probes_screen = self._incumbent_probe_summaries(
-                        benches=active_benches if scope_norm == "fast" else None,
+                    fetched_screen_ref = self._incumbent_probe_summaries(
+                        benches=(
+                            None
+                            if (scope_norm != "fast" and len(missing_screen_ref_benches) == len(target_probe_benches))
+                            else missing_screen_ref_benches
+                        ),
                         probe_sample_size=ref_sample,
                         total_seconds_cap=ref_cap,
                     )
+                    for tid_f, p_f in (fetched_screen_ref or {}).items():
+                        if p_f is not None and not _is_transient_probe_summary(p_f):
+                            ref_probes_screen[tid_f] = p_f
                 elif isinstance(self._incumbent_probes, Mapping):
-                    ref_probes_screen = {
-                        b.task.id: self._incumbent_probes[b.task.id]
-                        for b in active_benches
-                        if b.task.id in self._incumbent_probes
-                        and not _is_transient_probe_summary(self._incumbent_probes[b.task.id])
-                    }
+                    for b in missing_screen_ref_benches:
+                        if (
+                            b.task.id in self._incumbent_probes
+                            and not _is_transient_probe_summary(self._incumbent_probes[b.task.id])
+                        ):
+                            ref_probes_screen[b.task.id] = self._incumbent_probes[b.task.id]
             eff_screen_probes, eff_screen_inc_rate = _resolve_probe_gate_incumbent(
                 ref_probes_screen,
                 suite_gates,
@@ -6645,7 +6949,13 @@ class EvolverTools:
         if segment_id is not None:
             seg = np.asarray(segment_id, dtype=np.int64).ravel()
             if seg.shape[0] == n:
-                return fin, seg
+                if n == 0:
+                    return fin, seg
+                runs = np.zeros(n, dtype=np.int64)
+                if n >= 2:
+                    runs[1:] = np.cumsum(seg[1:] != seg[:-1], dtype=np.int64)
+                runs = np.where(seg < 0, -1, runs)
+                return fin, runs
         # Generic fallback when segment_id is absent: split on multi-step (>=2) non-finite gaps
         # so isolated 1-step missing sensor readings do not wipe out continuous h>1 training samples.
         seg_fallback = np.zeros(n, dtype=np.int64)
@@ -7352,7 +7662,7 @@ class EvolverTools:
                             max_horizon=max_h_task,
                             use_seasonal_anchor=use_s_anchor,
                             include_seasonal_slots=has_any_season,
-                            segment_id=seg_id_t,
+                            segment_id=seg_ids,
                         )
                         if built is None:
                             continue
@@ -7363,10 +7673,18 @@ class EvolverTools:
                                 oh[target_onehot_idx[str(t_name)]] = 1.0
                             feat = np.concatenate([feat, oh], axis=0)
                         if use_role_exog:
-                            feat = np.concatenate([feat, _role_exog_vector(vals, idx, role_buckets_t)], axis=0)
+                            feat = np.concatenate(
+                                [feat, _role_exog_vector(vals, idx, role_buckets_t, segment_id=seg_ids)],
+                                axis=0,
+                            )
                         elif ex_indices:
                             cur_ex = vals[idx, ex_indices]
-                            prev_ex = vals[max(0, idx - 1), ex_indices]
+                            prev_idx = (
+                                (idx - 1)
+                                if (idx > 0 and seg_ids[idx] >= 0 and seg_ids[idx - 1] == seg_ids[idx])
+                                else idx
+                            )
+                            prev_ex = vals[prev_idx, ex_indices]
                             cur_imp = np.where(np.isfinite(cur_ex), cur_ex, exog_med_arr)
                             prev_imp = np.where(np.isfinite(prev_ex), prev_ex, cur_imp)
                             ex_z = np.clip((cur_imp - exog_med_arr) / exog_std_arr, -10.0, 10.0)
@@ -7597,6 +7915,11 @@ class EvolverTools:
             "                        seg[_i] = int(_fv)\n"
             "            except (TypeError, ValueError, OverflowError):\n"
             "                continue\n"
+            "    if seg.shape[0] > 0:\n"
+            "        runs = np.zeros(seg.shape[0], dtype=np.int64)\n"
+            "        if seg.shape[0] >= 2:\n"
+            "            runs[1:] = np.cumsum(seg[1:] != seg[:-1], dtype=np.int64)\n"
+            "        seg = np.where(seg < 0, -1, runs)\n"
             "    if tail_len is not None:\n"
             "        return seg[-tail_len:] if tail_len > 0 else seg[:0]\n"
             "    return seg\n\n"
@@ -7612,16 +7935,23 @@ class EvolverTools:
             "        for col in history.columns:\n"
             "            if col in t_set:\n"
             "                continue\n"
+            "            b_key = _bucket(col_roles.get(col, ''))\n"
             "            arr = history[col].to_numpy(dtype=np.float64, copy=False)\n"
             "            fin = arr[np.isfinite(arr)]\n"
             "            if fin.size == 0:\n"
-            "                continue\n"
-            "            sd = float(np.std(fin))\n"
-            "            if not math.isfinite(sd) or sd <= 1e-8:\n"
+            "                if b_key == 'action':\n"
+            "                    self._past_stats[col] = (0.0, 0.0)\n"
+            "                    self._exog_buckets[b_key].append((col, 0.0, 0.0))\n"
             "                continue\n"
             "            med = float(np.median(fin))\n"
+            "            sd = float(np.std(fin))\n"
+            "            if not math.isfinite(sd) or sd <= 1e-8:\n"
+            "                if b_key == 'action':\n"
+            "                    self._past_stats[col] = (med, 0.0)\n"
+            "                    self._exog_buckets[b_key].append((col, med, 0.0))\n"
+            "                continue\n"
             "            self._past_stats[col] = (med, sd)\n"
-            "            self._exog_buckets[_bucket(col_roles.get(col, ''))].append((col, med, sd))\n"
+            "            self._exog_buckets[b_key].append((col, med, sd))\n"
             "        if ROLE_SEMANTIC_FUTURE:\n"
             "            fut_roles = dict(col_roles)\n"
             "            for c in (self.spec.get('known_future_specs') or []):\n"
@@ -7630,18 +7960,29 @@ class EvolverTools:
             "            pairings = dict(self.spec.get('future_pairings') or {})\n"
             "            fcols = list(self.spec.get('known_future_columns') or [])\n"
             "            for fc in fcols:\n"
+            "                b_key = _bucket(fut_roles.get(fc, ''))\n"
             "                pcol = pairings.get(fc, fc)\n"
-            "                if pcol in self._past_stats:\n"
-            "                    med, sd = self._past_stats[pcol]\n"
-            "                    self._fut_buckets[_bucket(fut_roles.get(fc, ''))].append((fc, pcol, med, sd))\n"
-            "                elif isinstance(future, dict) and fc in future:\n"
+            "                p_stat = self._past_stats.get(pcol)\n"
+            "                if p_stat is not None and math.isfinite(p_stat[1]) and p_stat[1] > 1e-8:\n"
+            "                    self._fut_buckets[b_key].append((fc, pcol, p_stat[0], p_stat[1]))\n"
+            "                    continue\n"
+            "                p_ref = pcol if pcol in history.columns else None\n"
+            "                added = False\n"
+            "                if isinstance(future, dict) and fc in future:\n"
             "                    fa = np.asarray(future[fc], dtype=np.float64)\n"
             "                    fin = fa[np.isfinite(fa)]\n"
             "                    if fin.size:\n"
-            "                        sd = float(np.std(fin))\n"
-            "                        if math.isfinite(sd) and sd > 1e-8:\n"
-            "                            b_key = _bucket(fut_roles.get(fc, ''))\n"
-            "                            self._fut_buckets[b_key].append((fc, None, float(np.median(fin)), sd))\n\n"
+            "                        med_f = float(np.median(fin))\n"
+            "                        sd_f = float(np.std(fin))\n"
+            "                        if math.isfinite(sd_f) and sd_f > 1e-8:\n"
+            "                            self._fut_buckets[b_key].append((fc, p_ref, med_f, sd_f))\n"
+            "                            added = True\n"
+            "                        elif b_key == 'action':\n"
+            "                            self._fut_buckets[b_key].append((fc, p_ref, med_f, 0.0))\n"
+            "                            added = True\n"
+            "                if not added and b_key == 'action':\n"
+            "                    med_p = p_stat[0] if p_stat is not None else 0.0\n"
+            "                    self._fut_buckets[b_key].append((fc, p_ref, med_p, 0.0))\n\n"
         )
 
         if is_sequence and not channel_independent:
@@ -7799,7 +8140,7 @@ class EvolverTools:
                 "                    acc_f = np.zeros(n, dtype=np.float64)\n"
                 "                    cnt_f = np.zeros(n, dtype=np.float64)\n"
                 "                    for fc, pcol, med, sd in entries:\n"
-                "                        if fc not in future:\n"
+                "                        if fc not in future or not math.isfinite(sd) or sd <= 1e-8:\n"
                 "                            continue\n"
                 "                        fa = np.asarray(future[fc], dtype=np.float64)\n"
                 "                        if fa.ndim != 2 or fa.shape[0] != n or fa.shape[1] < 1:\n"
@@ -7865,6 +8206,8 @@ class EvolverTools:
                 "        for bi, entries in enumerate(self._fut_slot_groups()):\n"
                 "            near_v, mean_v, far_v = [], [], []\n"
                 "            for fc, pcol, med, sd in entries:\n"
+                "                if not math.isfinite(sd) or sd <= 1e-8:\n"
+                "                    continue\n"
                 "                farr = None\n"
                 "                if hasattr(future, 'columns') and fc in future.columns and len(future) >= 1:\n"
                 "                    farr = future[fc].to_numpy(dtype=np.float64, copy=False).reshape(-1)\n"
@@ -7905,6 +8248,8 @@ class EvolverTools:
                 "            acc_p = np.zeros(h_out, dtype=np.float64)\n"
                 "            cnt_p = np.zeros(h_out, dtype=np.float64)\n"
                 "            for fc, pcol, med, sd in entries:\n"
+                "                if not math.isfinite(sd) or sd <= 1e-8:\n"
+                "                    continue\n"
                 "                farr = None\n"
                 "                if hasattr(future, 'columns') and fc in future.columns and len(future) >= 1:\n"
                 "                    farr = future[fc].to_numpy(dtype=np.float64, copy=False).reshape(-1)\n"
@@ -7954,7 +8299,7 @@ class EvolverTools:
                 "                acc = np.zeros(n, dtype=np.float64)\n"
                 "                cnt = np.zeros(n, dtype=np.float64)\n"
                 "                for col, med, sd in self._exog_buckets[b]:\n"
-                "                    if col not in history.columns:\n"
+                "                    if col not in history.columns or not math.isfinite(sd) or sd <= 1e-8:\n"
                 "                        continue\n"
                 "                    c_arr = history[col].to_numpy(dtype=np.float64, copy=False)\n"
                 "                    ok = np.isfinite(c_arr)\n"
@@ -8118,8 +8463,18 @@ class EvolverTools:
                 "    return tuple(out)\n\n"
                 "def _feat(series, horizon, t_name, task_s, task_sh, max_h=1, seg_ids=None):\n"
                 "    idx = series.shape[0] - 1\n"
-                "    while idx >= 0 and not math.isfinite(float(series[idx])):\n"
-                "        idx -= 1\n"
+                "    has_seg = seg_ids is not None and len(seg_ids) == series.shape[0]\n"
+                "    latest_seg = int(seg_ids[idx]) if (has_seg and idx >= 0) else None\n"
+                "    if latest_seg is not None and latest_seg < 0:\n"
+                "        idx = -1\n"
+                "    else:\n"
+                "        while idx >= 0 and not math.isfinite(float(series[idx])):\n"
+                "            if latest_seg is not None and int(seg_ids[idx]) != latest_seg:\n"
+                "                idx = -1\n"
+                "                break\n"
+                "            idx -= 1\n"
+                "        if idx >= 0 and latest_seg is not None and int(seg_ids[idx]) != latest_seg:\n"
+                "            idx = -1\n"
                 "    base_len = 13 if HAS_SEASONAL_FEATURES else 9\n"
                 "    if idx < 0:\n"
                 "        base_f = np.zeros(base_len + len(SHARED_TARGETS), dtype=np.float64)\n"
@@ -8217,21 +8572,26 @@ class EvolverTools:
                 "        self._past_stats = {}\n"
                 "        self._fut_buckets = {b: [] for b in ROLE_BUCKETS}\n"
                 "        self._ensure_fit(history, future)\n\n"
-                "    def _role_exog_tail(self, history):\n"
+                "    def _role_exog_tail(self, history, seg_ids=None):\n"
                 "        out = np.zeros(len(ROLE_BUCKETS) * 4, dtype=np.float64)\n"
                 "        n = len(history)\n"
                 "        if n == 0:\n"
                 "            return out\n"
+                "        same_prev = n >= 2 and (\n"
+                "            seg_ids is None\n"
+                "            or len(seg_ids) != n\n"
+                "            or (int(seg_ids[-1]) >= 0 and int(seg_ids[-2]) == int(seg_ids[-1]))\n"
+                "        )\n"
                 "        for bi, b in enumerate(ROLE_BUCKETS):\n"
                 "            zs, dzs = [], []\n"
                 "            for col, med, sd in self._exog_buckets[b]:\n"
-                "                if col not in history.columns:\n"
+                "                if col not in history.columns or not math.isfinite(sd) or sd <= 1e-8:\n"
                 "                    continue\n"
                 "                arr = history[col].to_numpy(dtype=np.float64, copy=False)\n"
                 "                c0 = float(arr[-1])\n"
                 "                if not math.isfinite(c0):\n"
                 "                    continue\n"
-                "                c1 = float(arr[-2]) if n >= 2 else c0\n"
+                "                c1 = float(arr[-2]) if same_prev else c0\n"
                 "                zs.append(max(-10.0, min(10.0, (c0 - med) / sd)))\n"
                 "                dzs.append(max(-10.0, min(10.0, (c0 - c1) / sd)) if math.isfinite(c1) else 0.0)\n"
                 "            if zs:\n"
@@ -8263,6 +8623,8 @@ class EvolverTools:
                 "        for bi, entries in enumerate(self._fut_slot_groups()):\n"
                 "            fzs, fdzs, pdzs = [], [], []\n"
                 "            for fc, pcol, med, sd in entries:\n"
+                "                if not math.isfinite(sd) or sd <= 1e-8:\n"
+                "                    continue\n"
                 "                col_vals = None\n"
                 "                if hasattr(future, 'columns') and fc in future.columns:\n"
                 "                    col_vals = future[fc].to_numpy(dtype=np.float64, copy=False)\n"
@@ -8304,17 +8666,23 @@ class EvolverTools:
                 "        targets = list(self.spec.get('targets') or [])\n"
                 "        horizons = [int(h) for h in (self.spec.get('horizons') or [1])]\n"
                 "        task_s, task_sh = _task_season_cfg(self.spec)\n"
+                "        seg_ids = _extract_segment_id(history)\n"
                 "        ex_tail = None\n"
                 "        if ROLE_SEMANTIC_EXOG:\n"
-                "            ex_tail = self._role_exog_tail(history)\n"
+                "            ex_tail = self._role_exog_tail(history, seg_ids=seg_ids)\n"
                 "        elif SHARED_EXOG:\n"
                 "            cur_v, prev_v = [], []\n"
                 "            n = len(history)\n"
+                "            same_prev = n >= 2 and (\n"
+                "                seg_ids is None\n"
+                "                or len(seg_ids) != n\n"
+                "                or (int(seg_ids[-1]) >= 0 and int(seg_ids[-2]) == int(seg_ids[-1]))\n"
+                "            )\n"
                 "            for ei, col in enumerate(SHARED_EXOG):\n"
                 "                if col in history.columns and n > 0:\n"
                 "                    arr_c = history[col].to_numpy(dtype=np.float64, copy=False)\n"
                 "                    c0 = float(arr_c[-1])\n"
-                "                    c1 = float(arr_c[-2]) if n >= 2 else c0\n"
+                "                    c1 = float(arr_c[-2]) if same_prev else c0\n"
                 "                else:\n"
                 "                    c0 = float(EXOG_MED[ei])\n"
                 "                    c1 = c0\n"
@@ -8333,7 +8701,6 @@ class EvolverTools:
                 "            else {}\n"
                 "        )\n"
                 "        max_h_val = max(horizons) if horizons else 1\n"
-                "        seg_ids = _extract_segment_id(history)\n"
                 "        rows, meta = [], []\n"
                 "        for t_name in targets:\n"
                 "            series = history[t_name].to_numpy(dtype=np.float64, copy=False)\n"
@@ -10096,6 +10463,20 @@ class EvolverTools:
         for result in found:
             name = result["name"]
             if not result["ok"] or name not in edits:
+                if (
+                    result.get("cold_start_prose_only")
+                    and result.get("status") == "invalid"
+                    and name in self._edits
+                    and accepted_names
+                ):
+                    prior_edits = {prev: edits[prev] for prev in accepted_names if prev in edits}
+                    hard_overlap = (
+                        self.overlap_problems(name, {**prior_edits, name: self._edits[name]}, use_collected=True)
+                        if prior_edits else []
+                    )
+                    if hard_overlap:
+                        result["status"] = "duplicate"
+                        result["problems"] = [*result.get("problems", []), *hard_overlap]
                 continue
             if self.stagnant_rounds >= 1 and len(self.names) >= 2 and result.get("scalar_only") and accepted_scalar:
                 result["ok"] = False

@@ -593,14 +593,14 @@ class TemplateDirectSealedVerificationTests(unittest.TestCase):
 
         self.assertTrue(val_body["complete"])
         self.assertEqual(val_body["status"], "verified")
-        self.assertEqual(val_body["scope"], verify.TEMPLATE_DIRECT)
-        self.assertEqual(val_body["mode"], verify.TEMPLATE_DIRECT)
+        self.assertEqual(val_body["scope"], "mixed")
+        self.assertEqual(val_body["mode"], "mixed")
         self.assertEqual(val_body["versions"]["final"]["tasks"]["train_a"]["mode"], verify.TEMPLATE_DIRECT)
 
         self.assertTrue(ft_body["complete"])
         self.assertEqual(ft_body["status"], "verified")
-        self.assertEqual(ft_body["scope"], verify.TEMPLATE_DIRECT)
-        self.assertEqual(ft_body["mode"], verify.TEMPLATE_DIRECT)
+        self.assertEqual(ft_body["scope"], "mixed")
+        self.assertEqual(ft_body["mode"], "mixed")
         self.assertEqual(val_body["plan"], ft_body["plan"])
         # Re-running validation/final_test is idempotent and does not re-judge
         with (
@@ -611,8 +611,8 @@ class TemplateDirectSealedVerificationTests(unittest.TestCase):
             val_again = verify.verify_sealed(self.ledger, self.run, "validation")
             ft_again = verify.verify_sealed(self.ledger, self.run, "final_test")
         judge_again.assert_not_called()
-        self.assertEqual(val_again["scope"], verify.TEMPLATE_DIRECT)
-        self.assertEqual(ft_again["scope"], verify.TEMPLATE_DIRECT)
+        self.assertEqual(val_again["scope"], "mixed")
+        self.assertEqual(ft_again["scope"], "mixed")
 
     def test_empty_plan_reports_unverifiable_no_program_status(self):
         self.append(

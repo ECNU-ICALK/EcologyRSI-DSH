@@ -162,6 +162,14 @@ def check_suite(spec: SuiteSpec) -> None:
             seen[key] = f"{ref} ({side})"
     if not spec.train:
         raise ConfigError(f"suite {spec.id} has no training tasks")
+    from .isolation import check_suite_physical_isolation, uses_strict_physical_isolation
+
+    if uses_strict_physical_isolation((*spec.train, *spec.holdout)):
+        violations = check_suite_physical_isolation(
+            spec.train, spec.holdout, suite_id=spec.id
+        )
+        if violations:
+            raise ConfigError("; ".join(violations))
 
 
 _SUITES: dict[str, SuiteSpec] = {}

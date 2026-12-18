@@ -29,12 +29,16 @@ DATASETS = (
     HERE / "microcosm_algae_b2_2026.toml",
     HERE / "microcosm_algae_b1_2026_v2.toml",
     HERE / "microcosm_algae_b2_2026_v2.toml",
+    HERE / "microcosm_algae_b1_2026_v2_disjoint.toml",
+    HERE / "microcosm_algae_b2_2026_v2_disjoint.toml",
 )
 TASKS = (
     HERE / "tasks" / "block1_community.toml",
     HERE / "tasks" / "block2_community.toml",
     HERE / "tasks" / "block1_control.toml",
     HERE / "tasks" / "block2_control.toml",
+    HERE / "tasks" / "block1_control_v2.toml",
+    HERE / "tasks" / "block2_control_v2.toml",
 )
 SUITES = (
     HERE / "suites" / "community.toml",
@@ -42,6 +46,8 @@ SUITES = (
     HERE / "suites" / "all_domains.toml",
     HERE / "suites" / "control_world_model.toml",
     HERE / "suites" / "cross_domain_control.toml",
+    HERE / "suites" / "control_world_model_v2.toml",
+    HERE / "suites" / "cross_domain_control_v2.toml",
 )
 
 __all__ = ["DATASETS", "SUITES", "TASKS"]
