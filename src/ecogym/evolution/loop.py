@@ -5241,15 +5241,31 @@ class Evolution:
                     and result.get("exit_code") not in (0, None)
                     and no_local_evals
                 )
-                zero_progress_abort = (
-                    (
-                        bool(result.get("tool_loop_aborted"))
-                        or bool(result.get("token_budget_refused"))
-                        or zero_eval_timeout
-                    )
-                    and no_local_evals
+                budget_s = max(1.0, float(self.config.minutes) * 60.0)
+                raw_sec = result.get("seconds")
+                elapsed_s = (
+                    float(raw_sec)
+                    if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool) and is_finite(raw_sec)
+                    else budget_s
+                )
+                early_tool_loop_no_sub = (
+                    bool(result.get("tool_loop_aborted"))
                     and no_submissions
                     and no_ratchet
+                    and elapsed_s < 0.50 * budget_s
+                )
+                zero_progress_abort = (
+                    (
+                        (
+                            bool(result.get("tool_loop_aborted"))
+                            or bool(result.get("token_budget_refused"))
+                            or zero_eval_timeout
+                        )
+                        and no_local_evals
+                        and no_submissions
+                        and no_ratchet
+                    )
+                    or early_tool_loop_no_sub
                 )
                 degenerate_zero = (
                     (

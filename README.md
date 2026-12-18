@@ -6,7 +6,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![macOS & Linux](https://img.shields.io/badge/sandbox-macOS%20%26%20Linux-555555)
 ![Domains: 5 Ecological Domains](https://img.shields.io/badge/domains-5%20Ecological%20Domains-0e8a16)
-![Tests: 1226 OK](https://img.shields.io/badge/tests-1226%20OK-2ea44f)
+![Tests: 1240 OK](https://img.shields.io/badge/tests-1240%20OK-2ea44f)
 ![DeepSeek Harness 0.2.2-rc.5](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-4d6bfe)
 
 > **一句话看懂**：大模型本身权重冻结，进化的对象是智能体带进任务的 **Harness**（普通文件构成的工作说明、技能、代码模板 `template/` 与经验库）。框架支持 **Mode A（纯 CPU 进化 Harness）** 与 **Mode B（零预下载自主 GPU 建模与训练 + 智能体按需动态获取开源 PyPI 框架与 HuggingFace 权重，支持从零自主设计架构或离线封装微调）**，持续沉淀可跨任务迁移的 Harness 资产与带客观结果标注的多轮训练轨迹。

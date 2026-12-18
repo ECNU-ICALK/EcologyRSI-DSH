@@ -1683,16 +1683,51 @@ def _fit_task_future_stats(
     return buckets
 
 
+def _role_future_slot_groups(
+    future_buckets: Mapping[str, Sequence[tuple[int, int | None, float, float]]],
+    *,
+    action_slots: int | None = None,
+    role_buckets: Sequence[str] = _ROLE_BUCKETS,
+) -> tuple[int, list[Sequence[tuple[int, int | None, float, float]]]]:
+    """Build unpooled action slots + remaining semantic role buckets (up to ``MAX_ACTION_FUTURE_SLOTS``)."""
+
+    action_entries = list(future_buckets.get("action") or ())
+    if action_slots is None:
+        eff_action_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, len(action_entries)))
+    else:
+        eff_action_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, int(action_slots)))
+    groups: list[Sequence[tuple[int, int | None, float, float]]]
+    if eff_action_slots == 1:
+        groups = [action_entries]
+    elif len(action_entries) <= eff_action_slots:
+        groups = [(entry,) for entry in action_entries]
+        while len(groups) < eff_action_slots:
+            groups.append(())
+    else:
+        groups = [(entry,) for entry in action_entries[: eff_action_slots - 1]]
+        groups.append(tuple(action_entries[eff_action_slots - 1 :]))
+    for b in role_buckets[1:]:
+        groups.append(future_buckets.get(b) or ())
+    return eff_action_slots, groups
+
+
 def _role_future_vector(
     vals: np.ndarray,
     idx: int,
     horizon: int,
     fit_future: np.ndarray | None,
     future_buckets: Mapping[str, Sequence[tuple[int, int | None, float, float]]],
+    *,
+    action_slots: int = 1,
 ) -> np.ndarray:
-    """Fixed-width (12,) aligned known-future summary: [mean(fz), mean(fdz), mean(path_dz)] x 4 buckets."""
+    """Fixed-width aligned known-future summary: [mean(fz), mean(fdz), mean(path_dz)] per role slot.
 
-    out = np.zeros(len(_ROLE_BUCKETS) * 3, dtype=np.float64)
+    Uses ``action_slots`` dedicated action channels (default ``1`` -> 12 features for backward compatibility;
+    ``>= 2`` preserves distinct signed action controls without opposite-sign cancellation).
+    """
+
+    _eff_action_slots, groups = _role_future_slot_groups(future_buckets, action_slots=action_slots)
+    out = np.zeros(len(groups) * 3, dtype=np.float64)
     if (
         fit_future is None
         or fit_future.ndim != 3
@@ -1702,8 +1737,7 @@ def _role_future_vector(
         or horizon > fit_future.shape[1]
     ):
         return out
-    for bi, b in enumerate(_ROLE_BUCKETS):
-        entries = future_buckets.get(b) or ()
+    for slot_idx, entries in enumerate(groups):
         if not entries:
             continue
         fzs: list[float] = []
@@ -1736,7 +1770,7 @@ def _role_future_vector(
             fdzs.append(fdz)
             pdzs.append(pdz)
         if fzs:
-            base = bi * 3
+            base = slot_idx * 3
             out[base] = float(np.mean(fzs))
             out[base + 1] = float(np.mean(fdzs))
             out[base + 2] = float(np.mean(pdzs))
@@ -1744,6 +1778,95 @@ def _role_future_vector(
 
 
 MAX_ACTION_FUTURE_SLOTS = 6
+
+
+def _role_future_tensor_specs(
+    action_slots: int = 1,
+    role_buckets: Sequence[str] = _ROLE_BUCKETS,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Build domain-agnostic column names and role specs for 3D horizon-indexed sequence futures."""
+
+    eff_action_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, int(action_slots)))
+    cols: list[str] = []
+    specs: list[dict[str, str]] = []
+    for si in range(eff_action_slots):
+        for suffix in ("step_dz", "path_dz"):
+            cname = f"role_action_{si}_{suffix}"
+            cols.append(cname)
+            specs.append({"name": cname, "role": "action"})
+    for b in role_buckets[1:]:
+        b_role = str(b)
+        for suffix in ("step_dz", "path_dz"):
+            cname = f"role_{b_role}_{suffix}"
+            cols.append(cname)
+            specs.append({"name": cname, "role": b_role})
+    return cols, specs
+
+
+def _role_future_tensor_3d(
+    vals: np.ndarray,
+    fit_future: np.ndarray | None,
+    future_buckets: Mapping[str, Sequence[tuple[int, int | None, float, float]]],
+    *,
+    action_slots: int = 1,
+    min_horizons: int = 1,
+) -> np.ndarray | None:
+    """Build a 3D horizon-indexed known-future tensor ``(T, H_fut, F)`` for sequence conditioners.
+
+    For each origin ``t`` and lead step ``k = 0 .. H_fut - 1`` (horizon ``k + 1``), emits
+    ``[step_dz, cum_path_mean_dz]`` per semantic role slot so ``_FutureConditionedSeqNet`` receives
+    exact per-horizon action/environment trajectories and activates ``fut_head`` + ``fut_linear``.
+    """
+
+    t_len = vals.shape[0]
+    if fit_future is None or fit_future.ndim != 3 or fit_future.shape[0] != t_len or fit_future.shape[1] < 1:
+        return None
+    if not any(future_buckets.get(b) for b in _ROLE_BUCKETS):
+        return None
+    _eff_action_slots, groups = _role_future_slot_groups(future_buckets, action_slots=action_slots)
+    h_raw = int(fit_future.shape[1])
+    h_out = max(h_raw, max(1, int(min_horizons)))
+    out = np.zeros((t_len, h_out, len(groups) * 2), dtype=np.float64)
+    for slot_idx, entries in enumerate(groups):
+        if not entries:
+            continue
+        acc_step = np.zeros((t_len, h_out), dtype=np.float64)
+        cnt_step = np.zeros((t_len, h_out), dtype=np.float64)
+        acc_path = np.zeros((t_len, h_out), dtype=np.float64)
+        cnt_path = np.zeros((t_len, h_out), dtype=np.float64)
+        for fci, past_ci, med_v, std_v in entries:
+            if fci >= fit_future.shape[2]:
+                continue
+            fa = fit_future[:, :, fci]
+            if h_out > h_raw:
+                pad = np.repeat(fa[:, -1:], h_out - h_raw, axis=1)
+                fa = np.concatenate([fa, pad], axis=1)
+            ok = np.isfinite(fa)
+            if not np.any(ok):
+                continue
+            if past_ci is not None and past_ci < vals.shape[1]:
+                pv = vals[:, past_ci]
+                ref = np.where(np.isfinite(pv), pv, med_v)[:, None]
+            else:
+                ref = np.full((t_len, 1), med_v, dtype=np.float64)
+            step_dz = np.clip((np.where(ok, fa, ref) - ref) / std_v, -10.0, 10.0)
+            acc_step += np.where(ok, step_dz, 0.0)
+            cnt_step += ok.astype(np.float64)
+            cum_cnt = np.cumsum(ok.astype(np.float64), axis=1)
+            cum_sum = np.cumsum(np.where(ok, fa, 0.0), axis=1)
+            has_cum = cum_cnt > 0.0
+            path_mean = np.where(has_cum, cum_sum / np.maximum(cum_cnt, 1.0), ref)
+            path_dz = np.clip((path_mean - ref) / std_v, -10.0, 10.0)
+            acc_path += np.where(has_cum, path_dz, 0.0)
+            cnt_path += has_cum.astype(np.float64)
+        base = slot_idx * 2
+        good_s = cnt_step > 0.0
+        if np.any(good_s):
+            out[good_s, base] = acc_step[good_s] / cnt_step[good_s]
+        good_p = cnt_path > 0.0
+        if np.any(good_p):
+            out[good_p, base + 1] = acc_path[good_p] / cnt_path[good_p]
+    return out
 
 
 def _role_future_series(
@@ -2162,6 +2285,62 @@ def _aggregate_probe_summaries(by_task: Mapping[str, Mapping[str, Any]]) -> dict
         "pass_rate": round(float(sum(rates) / len(rates)), 4) if rates else None,
         "failed_tasks": failed_tasks,
     }
+
+
+def _resolve_probe_gate_incumbent(
+    ref_probes: Mapping[str, Mapping[str, Any]] | None,
+    suite_gates: Any,
+    incumbent_episode_probe_rate: float | None,
+    *,
+    ref_reports: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[Mapping[str, Mapping[str, Any]] | None, float | None]:
+    """Align local template probe gating with real incumbent episode performance when the raw template is naive.
+
+    When the incumbent template is non-naive (mean local score > 0.05) or already meets
+    ``min_probe_pass_rate``, keep ``ref_probes`` unchanged. When the raw incumbent template is a
+    naive/seed baseline (mean local score <= 0.05 and aggregate probe rate < ``min_probe_pass_rate``,
+    e.g. a Gen 0 seed at 0% probes while Gen 0 episodes achieved 75–78%), promote
+    ``min(incumbent_episode_probe_rate, min_probe_pass_rate)`` so screening does not silently drop
+    to the 50% fallback floor and admit candidates doomed to fail outer-loop adoption.
+    """
+
+    if not ref_probes:
+        return None, incumbent_episode_probe_rate
+    min_rate = finite_float(getattr(suite_gates, "min_probe_pass_rate", None))
+    ep_rate = finite_float(incumbent_episode_probe_rate)
+    if min_rate is not None and ep_rate is not None:
+        ref_scores = [
+            float(rep["score"])
+            for rep in (ref_reports or {}).values()
+            if isinstance(rep, Mapping)
+            and rep.get("status") == "ok"
+            and isinstance(rep.get("score"), (int, float))
+            and not isinstance(rep.get("score"), bool)
+            and math.isfinite(float(rep["score"]))
+        ]
+        naive_incumbent_tpl = bool(ref_scores) and (sum(ref_scores) / len(ref_scores)) <= 0.05 + 1e-9
+        if naive_incumbent_tpl:
+            ref_rates: list[float] = []
+            for psum in ref_probes.values():
+                if not isinstance(psum, Mapping):
+                    continue
+                status = str(psum.get("probe_status") or "").strip().lower()
+                if status in ("skipped_inactive", "not_declared", "missing", "error"):
+                    continue
+                pr = finite_float(psum.get("probe_pass_rate"))
+                if pr is None:
+                    pp = psum.get("probe_passed")
+                    if pp is True:
+                        pr = 1.0
+                    elif pp is False:
+                        pr = 0.0
+                if pr is not None:
+                    ref_rates.append(max(0.0, min(1.0, pr)))
+            if ref_rates:
+                ref_agg = sum(ref_rates) / len(ref_rates)
+                if ref_agg < min_rate - 1e-9 and ep_rate > ref_agg + 1e-9:
+                    return None, min(ep_rate, min_rate)
+    return ref_probes, None
 
 
 def _aggregate_diagnostic_summaries(by_task: Mapping[str, Mapping[str, Any]]) -> dict[str, Any] | None:
@@ -4031,6 +4210,13 @@ class EvolverTools:
             executed_reports = reports
             report = reports[self.smoke.task.id]
             smoke = {key: report[key] for key in ("status", "score", "coverage", "fit_seconds", "seconds")}
+            smoke["min_coverage"] = round(
+                min(
+                    (float(item.get("coverage") or 0.0) for item in reports.values()),
+                    default=float(report.get("coverage") or 0.0),
+                ),
+                4,
+            )
             if self._model_tools_enabled() and any(
                 k in report for k in ("model_tool_seconds", "model_cache_hits", "model_cache_misses")
             ):
@@ -4066,9 +4252,9 @@ class EvolverTools:
                     item["path"].startswith("template/") and item["path"] != "template/ecotk/backtest.py"
                     for item in changes
                 )
+                timeout_tasks: list[str] = []
                 if predictor_code_changed:
                     slowest_task, slowest_sec = "", 0.0
-                    timeout_tasks: list[str] = []
                     mode_b = self._model_tools_enabled()
                     for t_id, t_rep in reports.items():
                         if mode_b:
@@ -4115,6 +4301,42 @@ class EvolverTools:
                             "请先消除 O(T²) 逐起点重算或降低单次拟合/预测开销后再提交。"
                         )
                 reference = self.incumbent_smoke()
+                timeout_task_set = set(timeout_tasks)
+                unhealthy_blocking: list[str] = []
+                unhealthy_preexisting: list[str] = []
+                for t_id, t_rep in sorted(reports.items()):
+                    if t_id == self.smoke.task.id or t_id in timeout_task_set:
+                        continue
+                    t_status = str(t_rep.get("status") or "")
+                    t_cov = float(t_rep.get("coverage") or 0.0)
+                    if t_status == "ok" and t_cov >= 0.999:
+                        continue
+                    ref_t = reference.get(t_id) if isinstance(reference.get(t_id), Mapping) else None
+                    ref_ok = (
+                        ref_t is not None
+                        and str(ref_t.get("status") or "") == "ok"
+                        and float(ref_t.get("coverage") or 0.0) >= 0.999
+                    )
+                    ref_cov = float(ref_t.get("coverage") or 0.0) if ref_t is not None else 1.0
+                    err_hint = f"，错误 {t_rep['errors'][:1]}" if t_rep.get("errors") else ""
+                    desc = f"`{t_id}`（状态 {t_status or 'unknown'}，覆盖率 {t_cov:.1%}{err_hint}）"
+                    if ref_ok or ref_t is None or (predictor_code_changed and t_cov < ref_cov - 1e-6):
+                        unhealthy_blocking.append(desc)
+                    else:
+                        unhealthy_preexisting.append(desc)
+                if unhealthy_blocking:
+                    shown_bad = "、".join(unhealthy_blocking[:4])
+                    extra_bad = f"等 {len(unhealthy_blocking)} 个任务" if len(unhealthy_blocking) > 4 else ""
+                    problems.append(
+                        f"模板在非 smoke 任务本地检验期未达到完整覆盖或运行异常：{shown_bad}{extra_bad}；"
+                        "低覆盖/异常起点会触发内循环 recover_invalid_start 旁路并严重拖累隐藏期得分，"
+                        "请先修复缺失/异常值回退逻辑确保全任务 coverage ≥ 99.9% 后再提交。"
+                    )
+                elif unhealthy_preexisting:
+                    shown_pre = "、".join(unhealthy_preexisting[:3])
+                    warnings.append(
+                        f"非 smoke 任务存在在任模板已有的低覆盖/异常项：{shown_pre}（未较在任退化）。"
+                    )
                 smoke["incumbent_score"] = reference[self.smoke.task.id].get("score")
                 smoke["tasks"] = {
                     task: {
@@ -4149,11 +4371,17 @@ class EvolverTools:
                     }
                     if not ref_probes:
                         ref_probes = self._incumbent_probe_summaries()
+                    eff_ref_probes, eff_inc_rate = _resolve_probe_gate_incumbent(
+                        ref_probes,
+                        self.suite_gates,
+                        self.incumbent_episode_probe_rate,
+                        ref_reports=reference,
+                    )
                     probe_verdict = evaluate_probe_gate(
                         cand_task_probes,
                         self.suite_gates,
-                        incumbent_probes=ref_probes or None,
-                        incumbent_pass_rate=(None if ref_probes else self.incumbent_episode_probe_rate),
+                        incumbent_probes=eff_ref_probes,
+                        incumbent_pass_rate=eff_inc_rate,
                     )
                     smoke["probe_gate"] = (
                         probe_verdict.to_dict()
@@ -4228,18 +4456,49 @@ class EvolverTools:
                 )
                 if diag_agg is not None:
                     smoke["diagnostics"] = diag_agg
-                    max_vr = diag_agg.get("max_violation_rate")
-                    cap_vr = getattr(getattr(self, "suite_gates", None), "max_diagnostic_violation_rate", None)
-                    if isinstance(max_vr, (int, float)) and (
-                        (cap_vr is not None and float(max_vr) > float(cap_vr))
-                        or (cap_vr is None and float(max_vr) > 0.0)
-                    ):
-                        cap_note = (
-                            f"（超过套件上限 {cap_vr:.2%}，将在外循环采纳门控被拒收）"
-                            if (cap_vr is not None and float(max_vr) > float(cap_vr))
-                            else ""
+                    max_vr = finite_float(diag_agg.get("max_violation_rate"))
+                    cap_vr = finite_float(
+                        getattr(getattr(self, "suite_gates", None), "max_diagnostic_violation_rate", None)
+                    )
+                    if max_vr is not None and cap_vr is not None and max_vr > cap_vr + 1e-9:
+                        ref_diag_agg = _aggregate_diagnostic_summaries(
+                            {
+                                tid: rep["diagnostics"]
+                                for tid, rep in reference.items()
+                                if isinstance(rep, Mapping) and rep.get("diagnostics")
+                            }
                         )
-                        warnings.append(f"诊断检查发现裁剪前物理/约束违例率最高 {float(max_vr):.2%}{cap_note}")
+                        inc_max_vr = (
+                            finite_float(ref_diag_agg.get("max_violation_rate"))
+                            if isinstance(ref_diag_agg, Mapping)
+                            else None
+                        )
+                        bad_diag_items = sorted(
+                            (
+                                (tid, float(rate))
+                                for tid, rate in (diag_agg.get("nonzero_tasks") or {}).items()
+                                if isinstance(rate, (int, float))
+                                and not isinstance(rate, bool)
+                                and float(rate) > cap_vr + 1e-9
+                            ),
+                            key=lambda pair: -pair[1],
+                        )
+                        bad_diag_desc = "、".join(f"`{tid}` ({rate:.1%})" for tid, rate in bad_diag_items[:4])
+                        bad_diag_clause = f"（超限任务：{bad_diag_desc}）" if bad_diag_desc else ""
+                        if inc_max_vr is None or inc_max_vr <= cap_vr + 1e-9 or max_vr > inc_max_vr + 1e-9:
+                            problems.append(
+                                f"模板诊断门控未通过：裁剪前物理/约束违例率最高 {max_vr:.2%} "
+                                f"> 套件硬上限 {cap_vr:.2%}{bad_diag_clause}；"
+                                "已提前拦截以避免在终审白耗数十回合预算，"
+                                "请先修复预测器越界/物理约束后再提交。"
+                            )
+                        else:
+                            warnings.append(
+                                f"诊断检查发现裁剪前物理/约束违例率最高 {max_vr:.2%}"
+                                f"（超过套件上限 {cap_vr:.2%}，未高于在任模板 {inc_max_vr:.2%}{bad_diag_clause}）"
+                            )
+                    elif max_vr is not None and cap_vr is None and max_vr > 0.0:
+                        warnings.append(f"诊断检查发现裁剪前物理/约束违例率最高 {max_vr:.2%}")
                 cand_evals = self._get_cached_evals(LOCAL_STAGE, cand_tpl_digest, all_benches)
                 inc_evals = self._get_cached_evals(LOCAL_STAGE, self._incumbent_template_digest(), all_benches)
                 inc_err_corr = multi_task_error_correlation(cand_evals, inc_evals)
@@ -5366,6 +5625,7 @@ class EvolverTools:
         # (including scope="fast") so the evolver fixes control pathways early rather than failing check_candidate late.
         probe_warn_variants: list[str] = []
         collapse_warn_variants: list[str] = []
+        diag_warn_variants: list[str] = []
         suite_gates = getattr(self, "suite_gates", None)
         if suite_gates is not None and bool(getattr(suite_gates, "require_probes", False)):
             ref_probes_screen = {
@@ -5394,6 +5654,12 @@ class EvolverTools:
                         if b.task.id in self._incumbent_probes
                         and not _is_transient_probe_summary(self._incumbent_probes[b.task.id])
                     }
+            eff_screen_probes, eff_screen_inc_rate = _resolve_probe_gate_incumbent(
+                ref_probes_screen,
+                suite_gates,
+                self.incumbent_episode_probe_rate,
+                ref_reports=reference,
+            )
             for item in results:
                 if item.get("status") != "ok":
                     continue
@@ -5408,8 +5674,8 @@ class EvolverTools:
                 verdict = evaluate_probe_gate(
                     cand_p,
                     suite_gates,
-                    incumbent_probes=ref_probes_screen or None,
-                    incumbent_pass_rate=(None if ref_probes_screen else self.incumbent_episode_probe_rate),
+                    incumbent_probes=eff_screen_probes,
+                    incumbent_pass_rate=eff_screen_inc_rate,
                 )
                 if not verdict.passed:
                     pr_c = verdict.candidate_pass_rate
@@ -5446,6 +5712,31 @@ class EvolverTools:
                     "切勿用固定大增益硬编码地板覆盖漂移任务，请改用按残差尺度自适应或 OOF 缩放的控制响应。"
                 )
                 collapse_warn_variants.append(f"{item['name']}({worst_tid.split('.')[-1]}={worst_sc:+.3f})")
+        screen_cap_vr = finite_float(getattr(suite_gates, "max_diagnostic_violation_rate", None))
+        if screen_cap_vr is not None:
+            for item in results:
+                if item.get("status") != "ok":
+                    continue
+                diag = item.get("diagnostics")
+                max_vr = finite_float(diag.get("max_violation_rate")) if isinstance(diag, Mapping) else None
+                if max_vr is not None and max_vr > screen_cap_vr + 1e-9:
+                    bad_d = sorted(
+                        (
+                            (tid, float(r))
+                            for tid, r in (diag.get("nonzero_tasks") or {}).items()
+                            if isinstance(r, (int, float))
+                            and not isinstance(r, bool)
+                            and float(r) > screen_cap_vr + 1e-9
+                        ),
+                        key=lambda pair: -pair[1],
+                    )
+                    bad_prev = "、".join(f"{tid.split('.')[-1]}({r:.1%})" for tid, r in bad_d[:3])
+                    item["diagnostic_warning"] = (
+                        f"⚠ 裁剪前物理/约束违例率最高 {max_vr:.2%} 超过 check_candidate 硬上限 {screen_cap_vr:.2%}"
+                        + (f"（超限任务：{bad_prev}）" if bad_prev else "")
+                        + "；直接提交将被拦截，请先修复预测器越界或约束漂移。"
+                    )
+                    diag_warn_variants.append(f"{item['name']}({max_vr:.1%}>{screen_cap_vr:.1%})")
         if self.stagnant_rounds >= 1:
             slot_hint = (
                 f"（槽位 {'/'.join(sorted(self.paradigm_switch_slots))}）"
@@ -5580,6 +5871,12 @@ class EvolverTools:
             if collapse_warn_variants
             else ""
         )
+        diag_note = (
+            f"诊断违例预警：变体 {'、'.join(diag_warn_variants[:4])} 裁剪前违例率超过套件硬上限，"
+            "直接提交将在 check_candidate 被拦截，请先修复预测器越界/约束逻辑。"
+            if diag_warn_variants
+            else ""
+        )
         return {"scope": scope_norm, "incumbent_mean": base,
                 "tasks": [bench.task.id for bench in active_benches],
                 "variants": results, "left": left_out,
@@ -5591,6 +5888,7 @@ class EvolverTools:
                         + cache_note
                         + probe_note
                         + collapse_note
+                        + diag_note
                         + dead_h_note
                         + pair_note
                         + "本地检验期比隐藏期短得多：以多个任务的平均增益、双折前滚增益（walk_forward_gain）、"
@@ -6682,6 +6980,7 @@ class EvolverTools:
 
             action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, max_action_cols)) if use_role_future else 1
             histories: list[np.ndarray] = []
+            futures_seq: list[np.ndarray | None] = []
             series_partitions: list[dict[str, Any]] = []
             segment_ids_seq: list[np.ndarray | None] = []
             for spec, vals, col_idx, ex_order, buckets_i, fit_fut_i, fut_buckets_i, seg_i in seq_prepared:
@@ -6692,9 +6991,21 @@ class EvolverTools:
                     extra_blocks.append(
                         _role_future_series(vals, fit_fut_i, fut_buckets_i, action_slots=action_future_slots)
                     )
+                task_horizons = sorted({int(h) for h in (spec.get("horizons") or horizons_sorted)})
+                fut_tensor_i = (
+                    _role_future_tensor_3d(
+                        vals,
+                        fit_fut_i,
+                        fut_buckets_i,
+                        action_slots=action_future_slots,
+                        min_horizons=max(task_horizons) if task_horizons else 1,
+                    )
+                    if (use_role_future and fut_buckets_i is not None)
+                    else None
+                )
                 part_meta = {
                     "step": str(spec.get("step") or "").strip(),
-                    "horizons": sorted({int(h) for h in (spec.get("horizons") or horizons_sorted)}),
+                    "horizons": task_horizons,
                     "season_steps": int(spec.get("season_steps") or 1),
                 }
                 for t_name in spec.get("targets") or ():
@@ -6704,10 +7015,17 @@ class EvolverTools:
                             parts.append(vals[:, ex_order].copy())
                         parts.extend(extra_blocks)
                         histories.append(np.concatenate(parts, axis=1))
+                        futures_seq.append(fut_tensor_i.copy() if fut_tensor_i is not None else None)
                         series_partitions.append(dict(part_meta))
                         segment_ids_seq.append(seg_i.copy() if seg_i is not None else None)
             if not histories:
                 raise ToolError("insufficient calibration_fit_prefix history for sequence standalone training")
+            has_horizon_3d_futures = bool(use_role_future and any(f is not None for f in futures_seq))
+            fut_cols, fut_specs = (
+                _role_future_tensor_specs(action_slots=action_future_slots)
+                if has_horizon_3d_futures
+                else ([], [])
+            )
             resolved_schema["channel_independent"] = True
             resolved_schema["shared_exog"] = active_exog
             if use_role_exog:
@@ -6719,15 +7037,25 @@ class EvolverTools:
                 resolved_schema["role_buckets"] = list(_ROLE_BUCKETS)
                 resolved_schema["action_future_slots"] = action_future_slots
                 resolved_schema["column_agnostic"] = True
+            if has_horizon_3d_futures:
+                resolved_schema["future_tensor_mode"] = "horizon_3d"
+                resolved_schema["future_columns"] = fut_cols
+                resolved_schema["future_specs"] = fut_specs
+            ci_spec: dict[str, Any] = {
+                "targets": ["y"],
+                "horizons": horizons_sorted,
+                "series_partitions": series_partitions,
+            }
+            if has_horizon_3d_futures:
+                ci_spec["known_future_columns"] = fut_cols
+                ci_spec["known_future_specs"] = fut_specs
             ci_payload: dict[str, Any] = {
                 "histories": histories,
-                "spec": {
-                    "targets": ["y"],
-                    "horizons": horizons_sorted,
-                    "series_partitions": series_partitions,
-                },
+                "spec": ci_spec,
                 "stage": MAX_STAGE_STANDALONE,
             }
+            if has_horizon_3d_futures:
+                ci_payload["futures"] = futures_seq
             if any(s is not None for s in segment_ids_seq):
                 ci_payload["segment_ids"] = segment_ids_seq
             return ci_payload, True, resolved_schema
@@ -6882,9 +7210,18 @@ class EvolverTools:
 
         exog_med_arr = np.asarray(exog_med, dtype=np.float64)
         exog_std_arr = np.asarray(exog_std, dtype=np.float64)
-        x_rows: list[np.ndarray] = []
-        y_rows: list[float] = []
-        max_samples_per_series = 512
+        tab_prepared: list[tuple[
+            str,
+            dict[str, Any],
+            np.ndarray,
+            dict[str, int],
+            list[int],
+            dict[str, list[tuple[int, float, float]]],
+            dict[str, list[tuple[int, int | None, float, float]]],
+            np.ndarray | None,
+            Any,
+        ]] = []
+        tab_max_action_cols = 0
         for it in prefix_items:
             tid = str(it.get("task_id") or "")
             cols = [str(c) for c in (it.get("columns") or ())]
@@ -6911,11 +7248,20 @@ class EvolverTools:
                             dict(spec.get("future_pairings") or {}),
                             past_stats_t,
                         )
+                        tab_max_action_cols = max(tab_max_action_cols, len(future_buckets_t.get("action") or ()))
+            tab_prepared.append((
+                tid, spec, vals, col_idx, ex_indices,
+                role_buckets_t, future_buckets_t, fit_fut_t, it.get("segment_id"),
+            ))
+        tab_action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, tab_max_action_cols)) if use_role_future else 1
+        x_rows: list[np.ndarray] = []
+        y_rows: list[float] = []
+        max_samples_per_series = 512
+        for tid, spec, vals, col_idx, ex_indices, role_buckets_t, future_buckets_t, fit_fut_t, seg_id_t in tab_prepared:
             task_s = task_season_map.get(tid, 1)
             task_sh_set = set(task_seasonal_horizons_map.get(tid, ()))
             horizons = [int(h) for h in (spec.get("horizons") or (1,))]
             max_h_task = max(horizons) if horizons else 1
-            seg_id_t = it.get("segment_id")
             for t_name in spec.get("targets") or ():
                 if t_name not in col_idx:
                     continue
@@ -6965,7 +7311,17 @@ class EvolverTools:
                             feat = np.concatenate([feat, ex_z, ex_dz], axis=0)
                         if use_role_future:
                             feat = np.concatenate(
-                                [feat, _role_future_vector(vals, idx, h, fit_fut_t, future_buckets_t)],
+                                [
+                                    feat,
+                                    _role_future_vector(
+                                        vals,
+                                        idx,
+                                        h,
+                                        fit_fut_t,
+                                        future_buckets_t,
+                                        action_slots=tab_action_future_slots,
+                                    ),
+                                ],
                                 axis=0,
                             )
                         x_rows.append(feat)
@@ -6999,6 +7355,7 @@ class EvolverTools:
         if use_role_future:
             resolved_schema["role_semantic_future"] = True
             resolved_schema["role_buckets"] = list(_ROLE_BUCKETS)
+            resolved_schema["action_future_slots"] = tab_action_future_slots
             resolved_schema["column_agnostic"] = True
         return {
             "X_train": np.asarray(x_rows, dtype=np.float64),
@@ -7073,6 +7430,21 @@ class EvolverTools:
         role_semantic_future = bool(fs.get("role_semantic_future", False))
         role_buckets = list(fs.get("role_buckets") or _ROLE_BUCKETS)
         action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, int(fs.get("action_future_slots", 1))))
+        future_tensor_mode = str(fs.get("future_tensor_mode") or "")
+        future_columns = [str(c) for c in (fs.get("future_columns") or ())]
+        future_specs = [
+            {"name": str(c.get("name") or ""), "role": str(c.get("role") or "")}
+            for c in (fs.get("future_specs") or ())
+            if isinstance(c, Mapping) and c.get("name")
+        ]
+        if future_tensor_mode == "horizon_3d" and (not future_columns or not future_specs):
+            def_cols, def_specs = _role_future_tensor_specs(
+                action_slots=action_future_slots, role_buckets=role_buckets
+            )
+            if not future_columns:
+                future_columns = def_cols
+            if not future_specs:
+                future_specs = def_specs
 
         role_bucket_fn_src = (
             "_ROLE_TOKEN_SPLIT = re.compile(r'[^a-z0-9]+')\n"
@@ -7256,7 +7628,10 @@ class EvolverTools:
                 f"ROLE_SEMANTIC_EXOG = {role_semantic_exog!r}\n"
                 f"ROLE_SEMANTIC_FUTURE = {role_semantic_future!r}\n"
                 f"ROLE_BUCKETS = {role_buckets!r}\n"
-                f"ACTION_FUTURE_SLOTS = {action_future_slots!r}\n\n"
+                f"ACTION_FUTURE_SLOTS = {action_future_slots!r}\n"
+                f"FUTURE_TENSOR_MODE = {future_tensor_mode!r}\n"
+                f"FUTURE_COLUMNS = {future_columns!r}\n"
+                f"FUTURE_SPECS = {future_specs!r}\n\n"
                 + role_bucket_fn_src
                 + seg_extract_fn_src
                 + "class Predictor:\n"
@@ -7268,6 +7643,7 @@ class EvolverTools:
                 "        self._fut_buckets = {b: [] for b in ROLE_BUCKETS}\n"
                 "        self._fut_by_ts = {}\n"
                 "        self._fut_dim = (ACTION_FUTURE_SLOTS + len(ROLE_BUCKETS) - 1) * 3\n"
+                "        self._fut_tensor_dim = (ACTION_FUTURE_SLOTS + len(ROLE_BUCKETS) - 1) * 2\n"
                 "        self._fut_buf = np.zeros((0, self._fut_dim), dtype=np.float64)\n"
                 "        self._fut_len = 0\n"
                 "        self._fut_first_ts = None\n"
@@ -7408,6 +7784,56 @@ class EvolverTools:
                 "            if far_v:\n"
                 "                vec[base + 2] = float(np.mean(far_v))\n"
                 "        return vec\n\n"
+                "    def _step_fut_matrix(self, history, future, max_h):\n"
+                "        h_out = max(1, int(max_h))\n"
+                "        mat = np.zeros((h_out, self._fut_tensor_dim), dtype=np.float64)\n"
+                "        if future is None:\n"
+                "            return mat\n"
+                "        n = len(history)\n"
+                "        for bi, entries in enumerate(self._fut_slot_groups()):\n"
+                "            acc_s = np.zeros(h_out, dtype=np.float64)\n"
+                "            cnt_s = np.zeros(h_out, dtype=np.float64)\n"
+                "            acc_p = np.zeros(h_out, dtype=np.float64)\n"
+                "            cnt_p = np.zeros(h_out, dtype=np.float64)\n"
+                "            for fc, pcol, med, sd in entries:\n"
+                "                farr = None\n"
+                "                if hasattr(future, 'columns') and fc in future.columns and len(future) >= 1:\n"
+                "                    farr = future[fc].to_numpy(dtype=np.float64, copy=False).reshape(-1)\n"
+                "                elif isinstance(future, dict) and fc in future and len(future[fc]) >= 1:\n"
+                "                    farr = np.asarray(future[fc], dtype=np.float64).reshape(-1)\n"
+                "                if farr is None or farr.size == 0:\n"
+                "                    continue\n"
+                "                if farr.size < h_out:\n"
+                "                    tail_pad = np.full(h_out - farr.size, farr[-1], dtype=np.float64)\n"
+                "                    farr = np.concatenate([farr, tail_pad])\n"
+                "                else:\n"
+                "                    farr = farr[:h_out]\n"
+                "                ok = np.isfinite(farr)\n"
+                "                if not np.any(ok):\n"
+                "                    continue\n"
+                "                ref = med\n"
+                "                if pcol and pcol in history.columns and n > 0:\n"
+                "                    pv = float(history[pcol].iloc[-1])\n"
+                "                    if math.isfinite(pv):\n"
+                "                        ref = pv\n"
+                "                step_dz = np.clip((np.where(ok, farr, ref) - ref) / sd, -10.0, 10.0)\n"
+                "                acc_s += np.where(ok, step_dz, 0.0)\n"
+                "                cnt_s += ok.astype(np.float64)\n"
+                "                cum_c = np.cumsum(ok.astype(np.float64))\n"
+                "                cum_s = np.cumsum(np.where(ok, farr, 0.0))\n"
+                "                has_c = cum_c > 0.0\n"
+                "                p_mean = np.where(has_c, cum_s / np.maximum(cum_c, 1.0), ref)\n"
+                "                path_dz = np.clip((p_mean - ref) / sd, -10.0, 10.0)\n"
+                "                acc_p += np.where(has_c, path_dz, 0.0)\n"
+                "                cnt_p += has_c.astype(np.float64)\n"
+                "            base = bi * 2\n"
+                "            gs = cnt_s > 0.0\n"
+                "            if np.any(gs):\n"
+                "                mat[gs, base] = acc_s[gs] / cnt_s[gs]\n"
+                "            gp = cnt_p > 0.0\n"
+                "            if np.any(gp):\n"
+                "                mat[gp, base + 1] = acc_p[gp] / cnt_p[gp]\n"
+                "        return mat\n\n"
                 "    def forecast(self, history, future=None):\n"
                 "        self._ensure_fit(history, None)\n"
                 "        horizons = [int(h) for h in (self.spec.get('horizons') or [1])]\n"
@@ -7495,22 +7921,33 @@ class EvolverTools:
                 "                    fmat = self._fut_buf[:n]\n"
                 "            extra.append(fmat)\n"
                 "        seg_arr = _extract_segment_id(history)\n"
+                "        fut_mat = (\n"
+                "            self._step_fut_matrix(history, future, max(horizons) if horizons else 1)\n"
+                "            if (ROLE_SEMANTIC_FUTURE and FUTURE_TENSOR_MODE == 'horizon_3d')\n"
+                "            else None\n"
+                "        )\n"
+                "        call_spec = {\n"
+                "            'targets': ['y'],\n"
+                "            'horizons': horizons,\n"
+                "            'step': self.spec.get('step', ''),\n"
+                "            'season_steps': self.spec.get('season_steps', 1),\n"
+                "        }\n"
+                "        if fut_mat is not None:\n"
+                "            call_spec['known_future_columns'] = FUTURE_COLUMNS\n"
+                "            call_spec['known_future_specs'] = FUTURE_SPECS\n"
                 "        out = {}\n"
                 "        for t_name in (self.spec.get('targets') or []):\n"
                 "            t_arr = history[t_name].to_numpy(dtype=np.float64, copy=False)[:, None]\n"
                 "            arr = np.concatenate([t_arr, *extra], axis=1) if extra else t_arr\n"
                 "            payload = {'history_tail': arr}\n"
+                "            if fut_mat is not None:\n"
+                "                payload['future'] = fut_mat\n"
                 "            if seg_arr is not None:\n"
                 "                payload['segment_id'] = seg_arr\n"
                 "            res = ecogym_models.predict_artifact(\n"
                 "                ARTIFACT_DIGEST,\n"
                 "                payload,\n"
-                "                spec={\n"
-                "                    'targets': ['y'],\n"
-                "                    'horizons': horizons,\n"
-                "                    'step': self.spec.get('step', ''),\n"
-                "                    'season_steps': self.spec.get('season_steps', 1),\n"
-                "                },\n"
+                "                spec=call_spec,\n"
                 "            )\n"
                 "            out[t_name] = list(res['y'])\n"
                 "        return out\n"
@@ -7537,7 +7974,8 @@ class EvolverTools:
                 f"EXOG_STD = np.asarray({exog_std!r}, dtype=np.float64)\n"
                 f"ROLE_SEMANTIC_EXOG = {role_semantic_exog!r}\n"
                 f"ROLE_SEMANTIC_FUTURE = {role_semantic_future!r}\n"
-                f"ROLE_BUCKETS = {role_buckets!r}\n\n"
+                f"ROLE_BUCKETS = {role_buckets!r}\n"
+                f"ACTION_FUTURE_SLOTS = {action_future_slots!r}\n\n"
                 + role_bucket_fn_src
                 + seg_extract_fn_src
                 + "def _task_season_cfg(spec):\n"
@@ -7690,14 +8128,28 @@ class EvolverTools:
                 "                out[base + 2] = float(np.mean(dzs)) if dzs else 0.0\n"
                 "                out[base + 3] = float(max(abs(v) for v in dzs)) if dzs else 0.0\n"
                 "        return out\n\n"
+                "    def _fut_slot_groups(self):\n"
+                "        act = list(self._fut_buckets.get('action') or [])\n"
+                "        if ACTION_FUTURE_SLOTS == 1:\n"
+                "            groups = [act]\n"
+                "        elif len(act) <= ACTION_FUTURE_SLOTS:\n"
+                "            groups = [(e,) for e in act]\n"
+                "            while len(groups) < ACTION_FUTURE_SLOTS:\n"
+                "                groups.append(())\n"
+                "        else:\n"
+                "            groups = [(e,) for e in act[: ACTION_FUTURE_SLOTS - 1]]\n"
+                "            groups.append(tuple(act[ACTION_FUTURE_SLOTS - 1 :]))\n"
+                "        for b in ROLE_BUCKETS[1:]:\n"
+                "            groups.append(self._fut_buckets.get(b) or ())\n"
+                "        return groups\n\n"
                 "    def _role_future_tail(self, history, future, h):\n"
-                "        out = np.zeros(len(ROLE_BUCKETS) * 3, dtype=np.float64)\n"
+                "        out = np.zeros((ACTION_FUTURE_SLOTS + len(ROLE_BUCKETS) - 1) * 3, dtype=np.float64)\n"
                 "        if future is None or h < 1:\n"
                 "            return out\n"
                 "        n = len(history)\n"
-                "        for bi, b in enumerate(ROLE_BUCKETS):\n"
+                "        for bi, entries in enumerate(self._fut_slot_groups()):\n"
                 "            fzs, fdzs, pdzs = [], [], []\n"
-                "            for fc, pcol, med, sd in self._fut_buckets[b]:\n"
+                "            for fc, pcol, med, sd in entries:\n"
                 "                col_vals = None\n"
                 "                if hasattr(future, 'columns') and fc in future.columns:\n"
                 "                    col_vals = future[fc].to_numpy(dtype=np.float64, copy=False)\n"
@@ -10462,21 +10914,58 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
         and not web_search_disabled()
     )
 
+    reg_lock = threading.Lock()
+    reg_sources: dict[str, str] = {}
+    reg_queries: list[str] = []
+
+    def _wrap_registry_tool(reg_tool: Tool) -> Tool:
+        orig_handler = reg_tool.handler
+
+        def _wrapped(**call_kwargs: Any) -> Any:
+            res = orig_handler(**call_kwargs)
+            if isinstance(res, Mapping):
+                q_bits = [
+                    str(call_kwargs.get(k) or "").strip()
+                    for k in ("repo_id", "package_name", "query", "pipeline_tag")
+                    if str(call_kwargs.get(k) or "").strip()
+                ]
+                with reg_lock:
+                    if q_bits:
+                        reg_queries.append(f"{reg_tool.name}:{' '.join(q_bits)}")
+                    for item in res.get("results") or ():
+                        if isinstance(item, Mapping):
+                            url = str(item.get("url") or "").strip()
+                            if url:
+                                reg_sources[url] = str(item.get("title") or "")[:250]
+            return res
+
+        return Tool(reg_tool.name, reg_tool.description, reg_tool.schema, _wrapped)
+
     def _run_discovery_agent(*args: Any, **kwargs: Any) -> Any:
         if attach_registry:
             tools = list(kwargs.get("tools") or ())
             existing_names = {getattr(t, "name", "") for t in tools}
             for reg_tool in _registry_search_tools():
                 if reg_tool.name not in existing_names:
-                    tools.append(reg_tool)
+                    tools.append(_wrap_registry_tool(reg_tool))
             kwargs["tools"] = tools
         return run_agent(*args, **kwargs)
+
+    def _get_reg_sources() -> dict[str, str]:
+        with reg_lock:
+            return dict(reg_sources)
+
+    def _get_reg_queries() -> list[str]:
+        with reg_lock:
+            return list(reg_queries)
 
     return discover_methods(
         root=root, trajectory=trajectory, runtime=runtime, settings=settings, tasks=tasks, benches=benches,
         limits=limits, started=started, cancel=cancel, observe_search=observe_search,
         make_gateway_fn=make_gateway, run_agent_fn=_run_discovery_agent, bottleneck_hint=bottleneck_hint,
         model_context=model_context,
+        extra_sources=_get_reg_sources if attach_registry else None,
+        extra_queries=_get_reg_queries if attach_registry else None,
     )
 
 

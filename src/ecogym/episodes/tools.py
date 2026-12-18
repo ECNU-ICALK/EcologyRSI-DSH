@@ -2088,6 +2088,8 @@ class EpisodeTools:
         self._best_passing_eval: dict[str, Any] | None = None
         self.last_se_uq_paired: float | None = None
         self.kept_start: dict[str, Any] | None = None
+        self._start_pre_failures = 0
+        self._start_pre_unhealthy = False
         self.notes: list[dict[str, Any]] = []
         self.questions: list[dict[str, Any]] = []
         self.rescue_triggered = False
@@ -2244,6 +2246,8 @@ class EpisodeTools:
             cached = self.start.get("pre_evaluation")
             if cached is not None:
                 return cached
+            if getattr(self, "_start_pre_unhealthy", False) or self.start.get("pre_unhealthy"):
+                return None
             start_digest = self.start.get("digest")
             ctx_extra = {"model_context": self.model_context} if self.model_context is not None else {}
             if self.start_cache is not None and start_digest:
@@ -2263,7 +2267,23 @@ class EpisodeTools:
                     limits=self.limits, cancel=stop_event, judge=judge_program, **ctx_extra,
                 )
             if not _healthy(report):
+                status = str(report.get("status") or "").strip().lower()
+                was_cancelled = status == "cancelled" or (stop_event is not None and stop_event.is_set())
+                if not was_cancelled:
+                    if status not in ("timeout", "fit_timeout"):
+                        # Deterministic non-timeout failure on PRE_LOCAL_STAGE (error/invalid/low coverage):
+                        # mark unhealthy immediately so the episode never deadlocks on a broken start template.
+                        self._start_pre_unhealthy = True
+                        self.start["pre_unhealthy"] = True
+                    else:
+                        fails = int(getattr(self, "_start_pre_failures", 0)) + 1
+                        self._start_pre_failures = fails
+                        if fails >= 2:
+                            # Persistently timing out even after retry: break the infinite pre_fold_unavailable lock.
+                            self._start_pre_unhealthy = True
+                            self.start["pre_unhealthy"] = True
                 return None
+            self._start_pre_failures = 0
             self.start["pre_evaluation"] = evaluation
             if self.start_cache is not None and start_digest:
                 self.start_cache.set_pre(self.bench, start_digest, self.limits, evaluation, **ctx_extra)
@@ -2689,6 +2709,64 @@ class EpisodeTools:
                 return True, {**prelim, "passed": False, "pre_available": True}
             start_pre = self._start_pre_evaluation(cancel=cancel, check_open=check_open)
             if start_pre is None or program is None:
+                start_pre_broken = bool(
+                    getattr(self, "_start_pre_unhealthy", False)
+                    or (isinstance(self.start, Mapping) and self.start.get("pre_unhealthy"))
+                )
+                if start_pre_broken and program is not None:
+                    pre_report, cand_pre, _ = self._judge_stage(
+                        program, digest, PRE_LOCAL_STAGE, cancel=cancel, check_open=check_open
+                    )
+                    if not _healthy(pre_report):
+                        unverified = walk_forward_selection(
+                            evaluation,
+                            self.start["evaluation"],
+                            candidate_pre=None,
+                            start_pre=None,
+                            pre_available=True,
+                            pre_invalid=True,
+                            unique_evals=unique_evals,
+                        )
+                        return True, {
+                            **unverified,
+                            "passed": False,
+                            "reason": "pre_fold_invalid",
+                            "start_pre_unhealthy": True,
+                        }
+                    cand_pre_score = cand_pre.score()
+                    start_loc_score = self._start_local_score()
+                    pre_floor = min(-0.05, (start_loc_score - 0.10) if start_loc_score is not None else -0.05)
+                    if not math.isfinite(cand_pre_score) or cand_pre_score < pre_floor:
+                        unverified = walk_forward_selection(
+                            evaluation,
+                            self.start["evaluation"],
+                            candidate_pre=None,
+                            start_pre=None,
+                            pre_available=True,
+                            pre_invalid=True,
+                            unique_evals=unique_evals,
+                        )
+                        return True, {
+                            **unverified,
+                            "passed": False,
+                            "reason": "pre_fold_regression",
+                            "start_pre_unhealthy": True,
+                            "pre_score": round(cand_pre_score, 4) if math.isfinite(cand_pre_score) else None,
+                        }
+                    res = walk_forward_selection(
+                        evaluation,
+                        self.start["evaluation"],
+                        pre_available=False,
+                        unique_evals=unique_evals,
+                    )
+                    res = {
+                        **res,
+                        "start_pre_unhealthy": True,
+                        "pre_available": True,
+                        "pre_score": round(cand_pre_score, 4),
+                    }
+                    self._record_paired_se(res)
+                    return True, res
                 unverified = walk_forward_selection(
                     evaluation,
                     self.start["evaluation"],

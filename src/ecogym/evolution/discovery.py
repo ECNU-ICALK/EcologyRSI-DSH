@@ -41,14 +41,18 @@ AUTONOMOUS_MODE_B_DISCOVERY_PROMPT = (
     "PyPI 框架与下载 HuggingFace 公开模型权重并在无网 GPU 沙箱内离线封装、微调或集成）。"
     "**每次仅发起 1 个工具调用**（不要并行发多个调用）。"
     "先用 1 次 web_search 检索适配历史观测+已知未来协变量与反事实物理单调性约束的竞争路线"
-    "（同等评估值得从零设计的架构与值得按需动态获取的开源框架/预训练权重仓库）；收到结果后，下一步立刻用 1 次 "
-    "record_discovery 输出结构化 **Model Architecture Blueprint（模型架构蓝图）**"
+    "（同等评估值得从零设计的架构与值得按需动态获取的开源框架/预训练权重仓库）；"
+    "**若需核验或检索开源 PyPI 软件包与 HuggingFace 公开模型仓库，"
+    "请直接调用结构化工具 `search_pypi` 与 `search_hf_hub`**"
+    "（`web_search` 专注学术论文与代码库，不会直接查询 HF/PyPI 注册表；"
+    "`search_hf_hub` / `search_pypi` 返回的官方 URL 可直接写入 `record_discovery` 的 `source` 字段）。"
+    "收到结果后，下一步立刻用 1 次 record_discovery 输出结构化 **Model Architecture Blueprint（模型架构蓝图）**"
     "（写清过去/未来输入通路、归纳偏置、物理/单调约束、损失函数与适配域/训练轨；"
-    "**若推荐按需动态获取开源框架或预训练权重，务必在调研阶段通过 `web_search` 核验并输出精确可执行的 "
+    "若推荐按需动态获取开源框架或预训练权重，务必输出经 `search_pypi` / `search_hf_hub` 核验的精确可执行 "
     "PEP 508 `pypi_packages` 规格与精确的 HuggingFace `hf_repo_id`（`owner/repo` 格式，"
     "必要时附 `revision` / `allow_patterns`）、"
-    "开源许可、显存/耗时估算及离线加载 API**，供下游无网隔离构建会话直接消费而无需再做网页检索）；"
-    "随后再独立发起第 2 次 web_search 寻找结构正交的轻量/物理约束路线并调用 record_discovery 记录其蓝图。"
+    "开源许可、显存/耗时估算及离线加载 API，供下游无网隔离构建会话直接消费而无需再做网页检索）；"
+    "随后再独立发起第 2 次检索寻找结构正交的轻量/物理约束路线并调用 record_discovery 记录其蓝图。"
 )
 STAGNATION_DISCOVERY_ROUNDS = 2
 QUERY_SAID = re.compile(r"(?:query|for)\s*[:：]\s*(\S.*)", re.IGNORECASE | re.DOTALL)
@@ -636,6 +640,8 @@ def discover_methods(
     run_agent_fn: Callable[..., Session],
     bottleneck_hint: str = "",
     model_context: Any | None = None,
+    extra_sources: Mapping[str, str] | Callable[[], Mapping[str, str]] | None = None,
+    extra_queries: Sequence[str] | Callable[[], Sequence[str]] | None = None,
 ) -> tuple[dict[str, Any], Session]:
     minutes = settings.minutes * DISCOVERY_SHARE
     tokens = max(1, int(settings.tokens * DISCOVERY_SHARE))
@@ -819,7 +825,10 @@ def discover_methods(
             "ONNX/SafeTensors 自主编写模型结构，经 `train_standalone_model(script=...)`（接收 `fit_future` 并导出 "
             "Track-1 `.onnx` 或 Track-2 `model_def.py` + `.safetensors`）或单任务 `fit_custom_model` 从零训练；\n"
             "  - **路线 B（依据调研证据动态获取开源框架与权重）**：若公开文献/评测表明某开源 PyPI 建模框架或 "
-            "HuggingFace 公开权重仓库切合当前任务形态，下游进化评审员可在宿主机按需调用 `install_model_package` "
+            "HuggingFace 公开权重仓库切合当前任务形态，"
+            "请直接在本调研会话调用结构化工具 `search_pypi` 与 `search_hf_hub` "
+            "核验精确的包名版本、仓库 ID（`owner/repo`）与开源许可，并通过 `record_discovery` 记录；"
+            "下游进化评审员即可在宿主机按需调用 `install_model_package` "
             "安装框架、调用 `download_model_weights` 下载权重至本地缓存，再在无网 GPU 沙箱内通过 "
             "`ECOGYM_ACQUIRED_MODELS_DIR` + `local_files_only=True` 离线封装、微调、残差校准或集成。"
             "**系统未预装也未预下载任何特定品牌模型，是否获取以及获取哪一个完全由调研证据驱动。**\n"
@@ -925,10 +934,41 @@ def discover_methods(
         session.stalled_seconds = min(float(session.stalled_seconds), cap)
         session.lost_seconds = min(float(session.lost_seconds), cap)
     sources, search_leads, queries = discovery_sources(trajectory)
+    resolved_extra_sources = extra_sources() if callable(extra_sources) else extra_sources
+    extra_added: dict[str, str] = {}
+    if isinstance(resolved_extra_sources, Mapping):
+        for raw_url, raw_title in resolved_extra_sources.items():
+            with contextlib.suppress(MethodError):
+                canon = canonical_source(raw_url)
+                title = str(raw_title or "")[:250]
+                sources[canon] = title
+                extra_added[canon] = title
+    resolved_extra_queries = extra_queries() if callable(extra_queries) else extra_queries
+    extra_q_list = [
+        str(q).strip()[:300]
+        for q in (resolved_extra_queries or ())
+        if isinstance(q, str) and q.strip()
+    ]
+    if extra_added and len(search_leads) < 4:
+        search_leads = [
+            *search_leads,
+            {
+                "query": extra_q_list[0] if extra_q_list else "registry_lookup",
+                "sources": [
+                    {"source": src, "title": ttl}
+                    for src, ttl in list(extra_added.items())[:4]
+                ],
+            },
+        ]
     # and the queries the session's tool calls name: the search log alone depends on how DSH words its request
     issued = [query for query in session.activity.get("web_queries") or () if isinstance(query, str) and query.strip()]
     with lock:
-        handoff = discovery_handoff(records, sources, year=publication_year, queries=[*queries, *issued])
+        handoff = discovery_handoff(
+            records,
+            sources,
+            year=publication_year,
+            queries=[*queries, *extra_q_list, *issued],
+        )
     return {**handoff, "minutes_budget": minutes, "token_budget": tokens, "sealed_at": time.time(),
             "search_leads": search_leads, "session": session.to_dict(),
             **({"search_auth_failed": True} if auth_failed else {}),

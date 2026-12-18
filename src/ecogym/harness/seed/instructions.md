@@ -8,11 +8,11 @@
 2. **确认起点基准。** 起始模板的本地成绩已预置在 `data/start_eval.json` 与 `data/profile.md`，也可调用 `task_info` 确认 `scored_now` 与 `minutes_left`。已有有效起始程序时无需在修改前空跑 `evaluate_local` 或 `submit`；起始程序缺失或无效时才先修复并提交保底基线。
 3. **探索与检索。** 查看 `data/history.csv` 的周期、缺失、变量关系与漂移；必要时用 `web_search` 查阅文献机理并转化为因果特征或物理约束，用 `note` 记录关键发现与来源。
 4. **迭代验证与即时锁定。** 一次验证一个清晰假设：
-   - 先用 `submission/ecotk/backtest.py` 在拟合期内部做多窗口滚动验证，观察总分与各时距表现；
+   - 先用 `submission/ecotk/backtest.py` 在拟合期内部做多窗口滚动验证，观察总分与各时距表现（单次离线脚本保持单线程、轻量快跑，避免长时间超参网格扫参耗尽预算）；
    - 确认有效后调用 `evaluate_local` 按裁判协议检验双折前滚与反事实探针（若任务声明）；
-   - 只要 `local_selection.passed` 为 `true` 且优于当前已提交版本，立即调用 `submit` 锁定里程碑；
+   - 只要 `local_selection.passed` 为 `true` 且优于当前已提交版本，立即调用 `submit` 锁定里程碑，切勿攒到收尾才首次提交；
    - 若经多窗验证确认候选均不如有效起始模板，调用 `keep_start(reason)` 结构化声明保留起始模板即可结束调优。
-5. **收尾。** 截止前留出约 15% 时间（以工具返回 `minutes_left` 为准），调用 `task_info` 确认最终状态，用 `note` 记录有效与无效方向并写出中文最终报告。
+5. **收尾与时间纪律。** 始终以工具返回的真实 `minutes_left` 为准：`minutes_left` 低于 20% 时不再开启大改或长耗时扫参，截止前留出约 15% 时间调用 `task_info` 确认最终提交状态，用 `note` 记录有效与无效方向并写出中文最终报告。
 
 ## 原则
 

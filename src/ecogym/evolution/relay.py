@@ -1058,11 +1058,18 @@ def select_finalists(
         else:
             mean_score = float(fb["mean_score"]) if is_finite(fb.get("mean_score")) else None
         cand_loc_map = stage_loc_scores.get(key) or stage_scores.get(key) or {}
+        own_tail_penalty = 0.0
+        if bucket["task_deltas"] and robust_norm_delta is not None:
+            merged_loc_norm = _hodges_lehmann(norm_per_task or per_task)
+            if merged_loc_norm is not None:
+                own_tail_penalty = max(0.0, float(merged_loc_norm) - float(robust_norm_delta))
         if cand_loc_map:
             cal_vals = [val + stage_offsets.get(s, 0.0) for s, val in cand_loc_map.items()]
             calibrated_delta: float | None = round(sum(cal_vals) / len(cal_vals), 6)
+            calibrated_robust: float | None = round(float(calibrated_delta) - own_tail_penalty, 6)
         else:
             calibrated_delta = robust_norm_delta
+            calibrated_robust = robust_norm_delta
         is_h2h_champ = bool(beats and key == h2h_champion_key and mean_delta is not None and mean_delta > 0.0)
         unverified_earlier = final_stage > 1 and final_stage not in bucket["stages_seen"]
         # Prevent unverified earlier-stage candidates with sub-threshold or negative anchor-calibrated gains
@@ -1070,11 +1077,17 @@ def select_finalists(
         verified_tier = (not unverified_earlier) or (
             calibrated_delta is not None and float(calibrated_delta) >= eff_min
         )
+        positive_robust = (
+            (robust_norm_delta is None or float(robust_norm_delta) > 0.0)
+            and (calibrated_robust is None or float(calibrated_robust) > 0.0)
+        )
         score_key = (
             beats,
             paired > 0,
             is_h2h_champ,
             verified_tier,
+            positive_robust,
+            calibrated_robust if calibrated_robust is not None else -math.inf,
             calibrated_delta if calibrated_delta is not None else -math.inf,
             robust_norm_delta if robust_norm_delta is not None else -math.inf,
             norm_mean_delta if norm_mean_delta is not None else -math.inf,
@@ -1121,17 +1134,30 @@ def select_finalists(
         # (robust_norm_delta > 0, better > paired/2) when zero final-stage candidates beat incumbent.
         unverified_earlier = final_stage > 1 and final_stage not in (ro.get("stages_tested") or ())
         cal = ro.get("calibrated_delta")
+        rob_val = ro.get("robust_norm_delta")
+        dig = str(item.get("digest") or "")
         if unverified_earlier and cal is not None and float(cal) <= 0.0:
-            rob_val = ro.get("robust_norm_delta")
             clean_stage1_majority = (
                 not has_final_stage_winner
                 and stage_single_crashed_anchor.get(int(ro.get("stage") or 0), False)
                 and int(ro.get("better") or 0) > int(ro.get("paired") or 0) / 2.0
                 and rob_val is not None
                 and float(rob_val) > 0.0
+                and not (dig and dig in parents_with_failed_final_child)
             )
             if not clean_stage1_majority:
                 continue
+        if (
+            unverified_earlier
+            and dig
+            and dig in parents_with_failed_final_child
+            and (
+                has_final_stage_winner
+                or (rob_val is not None and float(rob_val) <= 0.0)
+                or (cal is not None and float(cal) < eff_min)
+            )
+        ):
+            continue
         viable.append(item)
     if limit <= 1 or len(viable) <= 1:
         return viable[:limit]
