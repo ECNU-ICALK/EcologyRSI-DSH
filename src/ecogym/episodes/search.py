@@ -635,6 +635,8 @@ def search_hf_hub(
 ) -> list[SearchResult]:
     """Structured HuggingFace Hub model metadata lookup (exact ``repo_id`` or ``query``/``pipeline_tag``)."""
 
+    if web_search_disabled():
+        return []
     q = str(query or "").strip()
     ptag = str(pipeline_tag or "").strip()
     rid = str(repo_id or "").strip().strip("/")
@@ -777,6 +779,8 @@ def search_pypi(
 ) -> list[SearchResult]:
     """Structured PyPI JSON registry lookup by exact ``package_name`` or candidate package tokens in ``query``."""
 
+    if web_search_disabled():
+        return []
     pkg = str(package_name or "").strip()
     q = str(query or "").strip()
     if not (pkg or q):
@@ -845,12 +849,16 @@ def _search_huggingface(
 ) -> list[SearchResult]:
     """Thin structured wrapper delegating directly to ``search_hf_hub`` (no free-text NLP heuristics)."""
 
+    if web_search_disabled():
+        return []
     return search_hf_hub(query, timeout=timeout, proxy=proxy)
 
 
 def _search_pypi(query: str, *, timeout: float = PER_BACKEND_TIMEOUT, proxy: str | None = None) -> list[SearchResult]:
     """Thin structured wrapper delegating directly to ``search_pypi`` (no free-text NLP heuristics)."""
 
+    if web_search_disabled():
+        return []
     return search_pypi(query=query, timeout=timeout, proxy=proxy)
 
 

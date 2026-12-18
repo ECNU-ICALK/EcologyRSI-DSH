@@ -120,6 +120,47 @@ def _to_future_array_with_cols(obj: Any) -> tuple[np.ndarray, list[str]]:
     return np.asarray(obj, dtype=np.float64), []
 
 
+_INT64_MIN_F = -9223372036854775808.0
+_INT64_MAX_BOUND_F = 9223372036854775808.0
+
+
+def _is_segment_id_key(key: str) -> bool:
+    return key == "segment_id" or key.startswith("segment_id_")
+
+
+def _to_segment_id_array(obj: Any) -> np.ndarray:
+    """Coerce a 1D ``segment_id`` sequence/array to ``int64``, mapping non-finite/None values to ``-1``."""
+
+    if isinstance(obj, np.ndarray):
+        arr = obj
+    elif hasattr(obj, "to_numpy"):
+        try:
+            arr = np.asarray(obj.to_numpy())
+        except Exception:
+            arr = np.asarray(obj)
+    else:
+        arr = np.asarray(obj)
+
+    flat = arr.reshape(-1)
+    if flat.size == 0:
+        return np.zeros(0, dtype=np.int64)
+    if np.issubdtype(flat.dtype, np.integer) or flat.dtype == np.bool_:
+        return flat.astype(np.int64, copy=False)
+    if np.issubdtype(flat.dtype, np.floating):
+        ok = np.isfinite(flat) & (flat >= _INT64_MIN_F) & (flat < _INT64_MAX_BOUND_F)
+        return np.where(ok, flat, -1.0).astype(np.int64)
+    out = np.empty(flat.shape[0], dtype=np.int64)
+    for idx, val in enumerate(flat.tolist()):
+        if val is None or type(val).__name__ == "NAType":
+            out[idx] = -1
+        elif isinstance(val, (bool, np.bool_, int, np.integer)):
+            out[idx] = int(val)
+        else:
+            fval = float(val)
+            out[idx] = int(fval) if (math.isfinite(fval) and _INT64_MIN_F <= fval < _INT64_MAX_BOUND_F) else -1
+    return out
+
+
 def _encode_npz_b64(arrays: dict[str, np.ndarray]) -> str:
     buf = io.BytesIO()
     clean = {{}}
@@ -493,6 +534,7 @@ def fit_sequence(
     *,
     future: Any = None,
     future_columns: list[str] | tuple[str, ...] | None = None,
+    segment_id: Any = None,
     config: dict[str, Any] | None = None,
     seed: int = 0,
 ) -> str:
@@ -516,6 +558,8 @@ def fit_sequence(
             payload["future_columns"] = eff_fut_cols
     elif future_columns:
         payload["future_columns"] = [str(c) for c in future_columns]
+    if segment_id is not None:
+        arrays["segment_id"] = _to_segment_id_array(segment_id)
     result, _ = _dispatch("fit_sequence", payload, arrays)
     return str(result["handle"])
 
@@ -526,6 +570,7 @@ def predict_sequence(
     *,
     future: Any = None,
     future_columns: list[str] | tuple[str, ...] | None = None,
+    segment_id: Any = None,
     spec: dict[str, Any] | None = None,
 ) -> dict[str, list[float]]:
     """Predict multi-horizon target forecasts from a fitted sequence handle."""
@@ -542,6 +587,8 @@ def predict_sequence(
             payload["future_columns"] = eff_fut_cols
     elif future_columns:
         payload["future_columns"] = [str(c) for c in future_columns]
+    if segment_id is not None:
+        arrays["segment_id"] = _to_segment_id_array(segment_id)
     result, _ = _dispatch("predict_sequence", payload, arrays)
     return _restore_forecasts(result["forecasts"])
 
@@ -606,6 +653,7 @@ def predict_artifact(
     payload: Any,
     *,
     future: Any = None,
+    segment_id: Any = None,
     spec: dict[str, Any] | None = None,
 ) -> np.ndarray | dict[str, list[float]]:
     """Run inference against an immutable verified standalone model artifact."""
@@ -622,12 +670,19 @@ def predict_artifact(
                     arrays[sk] = _to_numeric_matrix(v, spec)
                 elif sk in ("future", "future_covariates"):
                     arrays[sk] = _to_future_array_with_cols(v)[0]
+                elif _is_segment_id_key(sk):
+                    if v is not None:
+                        arrays[sk] = _to_segment_id_array(v)
                 else:
                     arrays[sk] = _to_array(v)
         elif spec is not None:
             arrays = {{"history_tail": _to_numeric_matrix(payload, spec)}}
         else:
-            arrays = {{str(k): _to_array(v) for k, v in payload.items()}}
+            arrays = {{
+                str(k): (_to_segment_id_array(v) if _is_segment_id_key(str(k)) else _to_array(v))
+                for k, v in payload.items()
+                if not (_is_segment_id_key(str(k)) and v is None)
+            }}
     elif spec is not None and hasattr(payload, "columns"):
         arrays = {{"history_tail": _to_numeric_matrix(payload, spec)}}
     else:
@@ -635,6 +690,8 @@ def predict_artifact(
         arrays = {{"payload": arr}}
     if future is not None and "future" not in arrays:
         arrays["future"] = _to_future_array_with_cols(future)[0]
+    if segment_id is not None and "segment_id" not in arrays:
+        arrays["segment_id"] = _to_segment_id_array(segment_id)
     wire: dict[str, Any] = {{"digest": str(digest)}}
     if spec is not None:
         wire["spec"] = dict(spec)

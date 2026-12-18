@@ -359,6 +359,72 @@ def _decode_inline_arrays(raw_map: Any) -> dict[str, np.ndarray]:
     return out
 
 
+_INT64_MIN_F = -9223372036854775808.0
+_INT64_MAX_BOUND_F = 9223372036854775808.0  # 2**63: strict upper bound for safe float -> int64 cast
+
+
+def _is_segment_id_key(key: str) -> bool:
+    return key == "segment_id" or key.startswith("segment_id_")
+
+
+def _coerce_segment_id_array(raw: Any) -> np.ndarray:
+    """Coerce a 1D ``segment_id`` sequence/array to ``int64``, mapping non-finite/None values to ``-1``."""
+
+    if isinstance(raw, np.ndarray):
+        arr = raw
+    elif hasattr(raw, "to_numpy"):
+        try:
+            arr = np.asarray(raw.to_numpy())
+        except Exception:
+            arr = np.asarray(raw)
+    else:
+        arr = np.asarray(raw)
+
+    flat = arr.reshape(-1)
+    if flat.size == 0:
+        return np.zeros(0, dtype=np.int64)
+    if np.issubdtype(flat.dtype, np.integer) or flat.dtype == np.bool_:
+        return flat.astype(np.int64, copy=False)
+    if np.issubdtype(flat.dtype, np.floating):
+        ok = np.isfinite(flat) & (flat >= _INT64_MIN_F) & (flat < _INT64_MAX_BOUND_F)
+        return np.where(ok, flat, -1.0).astype(np.int64)
+    out = np.empty(flat.shape[0], dtype=np.int64)
+    for idx, val in enumerate(flat.tolist()):
+        if val is None or type(val).__name__ == "NAType":
+            out[idx] = -1
+        elif isinstance(val, (bool, np.bool_, int, np.integer)):
+            out[idx] = int(val)
+        else:
+            fval = float(val)
+            out[idx] = int(fval) if (math.isfinite(fval) and _INT64_MIN_F <= fval < _INT64_MAX_BOUND_F) else -1
+    return out
+
+
+def _normalize_spec_for_cache(spec: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Normalize arbitrary ``spec`` metadata to deterministic JSON-safe data for cache key hashing."""
+
+    if not spec:
+        return None
+    try:
+        normalized = jsonable(dict(spec))
+        return normalized if isinstance(normalized, dict) else {"value": normalized}
+    except TypeError:
+        def _coerce(obj: Any) -> Any:
+            try:
+                return jsonable(obj)
+            except TypeError:
+                if isinstance(obj, Mapping):
+                    return {str(k): _coerce(v) for k, v in obj.items()}
+                if isinstance(obj, (list, tuple)):
+                    return [_coerce(v) for v in obj]
+                if isinstance(obj, (set, frozenset)):
+                    items = [_coerce(v) for v in obj]
+                    return sorted(items, key=lambda x: json.dumps(x, sort_keys=True, allow_nan=False))
+                return repr(obj)
+
+        return _coerce(dict(spec))
+
+
 def _extract_tabular_batch_requests(
     payload: Mapping[str, Any],
     arrays: Mapping[str, np.ndarray],
@@ -3494,7 +3560,7 @@ class ModelBroker:
         if future is not None:
             in_arrays["future"] = np.asarray(future, dtype=np.float64)
         if segment_id is not None:
-            in_arrays["segment_id"] = np.asarray(segment_id, dtype=np.int64)
+            in_arrays["segment_id"] = _coerce_segment_id_array(segment_id)
         seq_lane = _classify_worker_lane("fit_sequence", {"trainer_id": trainer_id})
         res, _ = self._worker_call_with_arrays(
             "fit_sequence",
@@ -3565,7 +3631,7 @@ class ModelBroker:
         if future is not None:
             in_arrays["future"] = np.asarray(future, dtype=np.float64)
         if segment_id is not None:
-            in_arrays["segment_id"] = np.asarray(segment_id, dtype=np.int64)
+            in_arrays["segment_id"] = _coerce_segment_id_array(segment_id)
         mem_key = eff_cache.make_key(
             "infer",
             {
@@ -4007,7 +4073,7 @@ class ModelBroker:
             if train_data.get("future") is not None:
                 in_arrays["future"] = np.asarray(train_data["future"], dtype=np.float64)
             if train_data.get("segment_id") is not None:
-                in_arrays["segment_id"] = np.asarray(train_data["segment_id"], dtype=np.int64)
+                in_arrays["segment_id"] = _coerce_segment_id_array(train_data["segment_id"])
         elif "histories" in train_data:
             for idx, item in enumerate(train_data["histories"]):
                 in_arrays[f"history_{idx}"] = np.asarray(item, dtype=np.float64)
@@ -4020,7 +4086,7 @@ class ModelBroker:
             if isinstance(seg_seq, Sequence) and not isinstance(seg_seq, (str, bytes)):
                 for idx, s_item in enumerate(seg_seq):
                     if s_item is not None:
-                        in_arrays[f"segment_id_{idx}"] = np.asarray(s_item, dtype=np.int64)
+                        in_arrays[f"segment_id_{idx}"] = _coerce_segment_id_array(s_item)
         elif "tasks" in train_data and isinstance(train_data["tasks"], Mapping):
             for idx, (_tid, tdata) in enumerate(sorted(train_data["tasks"].items())):
                 if isinstance(tdata, Mapping) and "values" in tdata:
@@ -4032,13 +4098,14 @@ class ModelBroker:
                         in_arrays[f"future_{idx}"] = np.asarray(fut_val, dtype=np.float64)
                     seg_val = tdata.get("segment_id")
                     if seg_val is not None:
-                        in_arrays[f"segment_id_{idx}"] = np.asarray(seg_val, dtype=np.int64)
+                        in_arrays[f"segment_id_{idx}"] = _coerce_segment_id_array(seg_val)
                     if spec is None and "spec" in tdata:
                         spec = tdata["spec"]
         else:
             for k, v in train_data.items():
                 if k != "spec" and isinstance(v, np.ndarray):
-                    in_arrays[str(k)] = v
+                    sk = str(k)
+                    in_arrays[sk] = _coerce_segment_id_array(v) if _is_segment_id_key(sk) else v
 
         if not in_arrays:
             raise ValueError("train_data must provide numeric training arrays (X_train/y_train or history/tasks)")
@@ -4218,21 +4285,26 @@ class ModelBroker:
         )
 
         if isinstance(payload, Mapping):
-            in_arrays = {
-                str(k): (
-                    np.asarray(v, dtype=np.int64)
-                    if str(k) == "segment_id" or str(k).startswith("segment_id_")
-                    else np.asarray(v, dtype=np.float64)
-                )
-                for k, v in payload.items()
-            }
+            in_arrays = {}
+            for k, v in payload.items():
+                sk = str(k)
+                if _is_segment_id_key(sk):
+                    if v is not None:
+                        in_arrays[sk] = _coerce_segment_id_array(v)
+                else:
+                    in_arrays[sk] = np.asarray(v, dtype=np.float64)
         else:
             arr = np.asarray(payload, dtype=np.float64)
             key = "history_tail" if str(manifest.get("kind", "")).startswith("sequence") else "X_test"
             in_arrays = {key: arr}
 
+        spec_canonical = _normalize_spec_for_cache(spec)
         spec_targets = list(spec.get("targets") or []) if (spec and spec.get("targets")) else None
         spec_horizons = [int(h) for h in (spec.get("horizons") or [])] if (spec and spec.get("horizons")) else None
+        raw_step = spec_canonical.get("step") if isinstance(spec_canonical, dict) else None
+        spec_step = str(raw_step).strip() if (raw_step is not None and str(raw_step).strip()) else None
+        spec_season_steps = spec_canonical.get("season_steps") if isinstance(spec_canonical, dict) else None
+        spec_digest = canonical_hash("spec", spec_canonical) if spec_canonical is not None else ""
         mem_key = eff_cache.make_key(
             "infer",
             {
@@ -4244,6 +4316,9 @@ class ModelBroker:
                 "device": eff_device,
                 "spec_targets": spec_targets,
                 "spec_horizons": spec_horizons,
+                "spec_step": spec_step,
+                "spec_season_steps": spec_season_steps,
+                "spec_digest": spec_digest,
             },
             in_arrays,
         )

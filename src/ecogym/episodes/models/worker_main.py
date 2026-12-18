@@ -745,7 +745,7 @@ def _extract_segment_runs(
     n_targets: int,
     segment_id: np.ndarray | None = None,
 ) -> list[tuple[int, int]]:
-    """Return inclusive ``(start, end)`` segment spans from explicit ``segment_id`` or contiguous finite runs."""
+    """Return inclusive ``(start, end)`` spans from explicit ``segment_id`` or ``>=2`` all-target-NaN barriers."""
 
     n_rows = int(arr.shape[0])
     if n_rows == 0:
@@ -776,18 +776,27 @@ def _extract_segment_runs(
             runs.append((r_start, n_rows - 1))
         return runs
 
+    # Absent explicit segment_id: split ONLY on consecutive >=2 all-target-NaN gap barriers so isolated
+    # 1-step missing sensor readings do not shatter continuous histories or wipe long-horizon samples.
     fin_mask = np.any(np.isfinite(arr[:, :n_targets]), axis=1)
     runs_fin: list[tuple[int, int]] = []
     r_start = None
+    last_fin: int | None = None
+    nan_run = 0
     for idx_r, ok in enumerate(fin_mask):
-        if ok:
+        if bool(ok):
             if r_start is None:
                 r_start = idx_r
-        elif r_start is not None:
-            runs_fin.append((r_start, idx_r - 1))
-            r_start = None
-    if r_start is not None:
-        runs_fin.append((r_start, n_rows - 1))
+            last_fin = idx_r
+            nan_run = 0
+        else:
+            nan_run += 1
+            if nan_run >= 2 and r_start is not None and last_fin is not None:
+                runs_fin.append((r_start, last_fin))
+                r_start = None
+                last_fin = None
+    if r_start is not None and last_fin is not None:
+        runs_fin.append((r_start, last_fin))
     return runs_fin
 
 
@@ -822,9 +831,16 @@ def _slice_segment_history_tail(
     if np.all(fin_tgt) or not np.any(fin_tgt):
         return arr
     last_fin = int(np.flatnonzero(fin_tgt)[-1])
-    start = last_fin
-    while start > 0 and bool(fin_tgt[start - 1]):
-        start -= 1
+    start = 0
+    nan_run = 0
+    for pos in range(last_fin - 1, -1, -1):
+        if not bool(fin_tgt[pos]):
+            nan_run += 1
+            if nan_run >= 2:
+                start = pos + nan_run
+                break
+        else:
+            nan_run = 0
     return arr[start:]
 
 
@@ -2625,7 +2641,7 @@ def _prepare_torch_sequence_dataset(
     segment_id: np.ndarray | None = None,
     extra_segment_ids: Sequence[np.ndarray | None] | None = None,
 ) -> dict[str, Any]:
-    """Pure-NumPy causal window builder segmented strictly by explicit ``segment_id`` or contiguous finite runs."""
+    """Pure-NumPy causal window builder segmented by explicit ``segment_id`` or ``>=2`` all-target-NaN barriers."""
 
     def _as_2d_hist(raw: np.ndarray) -> np.ndarray:
         arr = np.asarray(raw, dtype=np.float64)
