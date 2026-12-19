@@ -67,7 +67,12 @@ def _is_judge_mode() -> bool:
     return os.environ.get(JUDGE_RPC_ENV) == "1"
 
 
-def _to_numeric_matrix_with_cols(obj: Any, spec: dict[str, Any] | None = None) -> tuple[np.ndarray, list[str]]:
+def _to_numeric_matrix_with_cols(
+    obj: Any,
+    spec: dict[str, Any] | None = None,
+    *,
+    align_targets: bool = True,
+) -> tuple[np.ndarray, list[str]]:
     if isinstance(obj, np.ndarray):
         arr = obj.astype(np.float64, copy=False)
         return (arr[:, None] if arr.ndim == 1 else arr), []
@@ -82,14 +87,18 @@ def _to_numeric_matrix_with_cols(obj: Any, spec: dict[str, Any] | None = None) -
             except Exception:
                 numeric_cols = cols
         if spec and isinstance(spec.get("targets"), (list, tuple)):
-            targets = [t for t in spec["targets"] if t in cols]
-            rest = [c for c in numeric_cols if c not in targets]
-            ordered = targets + rest
-            return np.asarray(obj[ordered].to_numpy(dtype=np.float64, copy=False), dtype=np.float64), ordered
+            if align_targets:
+                targets = [t for t in spec["targets"] if t in cols]
+                rest = [c for c in numeric_cols if c not in targets]
+                ordered = targets + rest
+                return np.asarray(obj[ordered].to_numpy(dtype=np.float64, copy=False), dtype=np.float64), ordered
+            keep_set = set(numeric_cols) | {{str(t) for t in spec["targets"]}}
+            preserved = [c for c in cols if c in keep_set]
+            return np.asarray(obj[preserved].to_numpy(dtype=np.float64, copy=False), dtype=np.float64), preserved
         return np.asarray(obj[numeric_cols].to_numpy(dtype=np.float64, copy=False), dtype=np.float64), numeric_cols
     if isinstance(obj, dict):
         keys = [str(k) for k in obj.keys()]
-        if spec and isinstance(spec.get("targets"), (list, tuple)):
+        if align_targets and spec and isinstance(spec.get("targets"), (list, tuple)):
             targets = [t for t in spec["targets"] if t in keys]
             rest = [k for k in keys if k not in targets]
             keys = targets + rest
@@ -124,10 +133,79 @@ def _to_future_array_with_cols(obj: Any) -> tuple[np.ndarray, list[str]]:
 
 _INT64_MIN_F = -9223372036854775808.0
 _INT64_MAX_BOUND_F = 9223372036854775808.0
+_INT64_MAX_I = 9223372036854775807
+_FLOAT_DATA_ARRAY_KEYS = frozenset({{
+    "X_test",
+    "history_tail",
+    "history",
+    "values",
+    "future",
+    "future_covariates",
+    "payload",
+}})
 
 
 def _is_segment_id_key(key: str) -> bool:
     return key == "segment_id" or key.startswith("segment_id_")
+
+
+def _is_int_meta_key(key: str) -> bool:
+    return key in ("time", "history_len") or key.startswith(("time_", "history_len_"))
+
+
+def _raw_array(obj: Any) -> np.ndarray:
+    if isinstance(obj, np.ndarray):
+        return obj
+    if hasattr(obj, "to_numpy"):
+        try:
+            return np.asarray(obj.to_numpy())
+        except Exception:
+            return np.asarray(obj)
+    return np.asarray(obj)
+
+
+def _to_int_meta_array(obj: Any) -> np.ndarray:
+    """Preserve or coerce integer metadata arrays (``time``, ``history_len``) as ``int64``."""
+
+    arr = _raw_array(obj)
+    if arr.size == 0:
+        return arr.astype(np.int64, copy=False)
+    if np.issubdtype(arr.dtype, np.integer):
+        if arr.dtype == np.uint64:
+            return arr.astype(np.int64) if int(np.max(arr)) <= _INT64_MAX_I else arr
+        return arr.astype(np.int64, copy=False)
+    if arr.dtype == np.bool_:
+        return arr.astype(np.int64)
+    if np.issubdtype(arr.dtype, np.floating):
+        ok = (
+            np.isfinite(arr)
+            & (arr == np.trunc(arr))
+            & (arr >= _INT64_MIN_F)
+            & (arr < _INT64_MAX_BOUND_F)
+        )
+        if bool(np.all(ok)):
+            return arr.astype(np.int64)
+        return arr.astype(np.float64, copy=False)
+    try:
+        return np.asarray(arr, dtype=np.int64)
+    except (TypeError, ValueError, OverflowError):
+        return np.asarray(arr, dtype=np.float64)
+
+
+def _to_artifact_array(key: str, obj: Any) -> np.ndarray:
+    if _is_segment_id_key(key):
+        return _to_segment_id_array(obj)
+    if _is_int_meta_key(key):
+        return _to_int_meta_array(obj)
+    if key not in _FLOAT_DATA_ARRAY_KEYS:
+        arr = _raw_array(obj)
+        if np.issubdtype(arr.dtype, np.integer):
+            if arr.dtype == np.uint64:
+                return arr.astype(np.int64) if (arr.size == 0 or int(np.max(arr)) <= _INT64_MAX_I) else arr
+            return arr.astype(np.int64, copy=False)
+        if arr.dtype == np.bool_:
+            return arr
+    return _to_array(obj)
 
 
 def _to_segment_id_array(obj: Any) -> np.ndarray:
@@ -679,24 +757,36 @@ def predict_artifact(
     """Run inference against an immutable verified standalone model artifact."""
 
     _explicit_keys = ("X_test", "history_tail", "history", "future", "future_covariates", "payload")
+    _spec_col_names: set[str] = set()
+    if isinstance(spec, dict):
+        for _c in (spec.get("columns") or ()):
+            if isinstance(_c, dict) and _c.get("name"):
+                _spec_col_names.add(str(_c["name"]))
+            elif isinstance(_c, str) and _c:
+                _spec_col_names.add(_c)
+        for _t in (spec.get("targets") or ()):
+            _spec_col_names.add(str(_t))
     hist_cols: list[str] = []
     fut_cols: list[str] = []
     if isinstance(payload, dict):
         if not payload:
             raise ModelToolError("predict_artifact payload dict must not be empty")
-        if any(k in payload for k in _explicit_keys):
+        is_explicit_payload = any(k in payload for k in _explicit_keys) or (
+            "values" in payload and "values" not in _spec_col_names
+        )
+        if is_explicit_payload:
             arrays = {{}}
             for k, v in payload.items():
                 sk = str(k)
-                if sk in ("history", "history_tail") and (
+                if sk in ("history", "history_tail", "values") and (
                     (hasattr(v, "columns") and hasattr(v, "to_numpy")) or isinstance(v, dict)
                 ):
-                    mat, cols = _to_numeric_matrix_with_cols(v, spec)
+                    mat, cols = _to_numeric_matrix_with_cols(v, spec, align_targets=False)
                     arrays[sk] = mat
                     if cols and not hist_cols:
                         hist_cols = cols
                 elif sk == "payload" and hasattr(v, "columns") and hasattr(v, "to_numpy"):
-                    mat, cols = _to_numeric_matrix_with_cols(v, spec)
+                    mat, cols = _to_numeric_matrix_with_cols(v, spec, align_targets=False)
                     arrays[sk] = mat
                     if cols and not hist_cols:
                         hist_cols = cols
@@ -710,18 +800,18 @@ def predict_artifact(
                     if v is not None:
                         arrays[sk] = _to_segment_id_array(v)
                 else:
-                    arrays[sk] = _to_array(v)
+                    arrays[sk] = _to_artifact_array(sk, v)
         elif spec is not None:
-            mat, hist_cols = _to_numeric_matrix_with_cols(payload, spec)
+            mat, hist_cols = _to_numeric_matrix_with_cols(payload, spec, align_targets=False)
             arrays = {{"history_tail": mat}}
         else:
             arrays = {{
-                str(k): (_to_segment_id_array(v) if _is_segment_id_key(str(k)) else _to_array(v))
+                str(k): _to_artifact_array(str(k), v)
                 for k, v in payload.items()
                 if not (_is_segment_id_key(str(k)) and v is None)
             }}
     elif hasattr(payload, "columns") and hasattr(payload, "to_numpy"):
-        mat, hist_cols = _to_numeric_matrix_with_cols(payload, spec)
+        mat, hist_cols = _to_numeric_matrix_with_cols(payload, spec, align_targets=False)
         arrays = {{"history_tail": mat}} if spec is not None else {{"payload": mat}}
     else:
         arr = _to_array(payload)

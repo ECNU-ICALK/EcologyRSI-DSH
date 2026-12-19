@@ -24,6 +24,7 @@ import random
 import re
 import struct
 import sys
+import time
 import traceback
 import uuid
 import warnings
@@ -1948,6 +1949,33 @@ def _prepare_tabular_xy(
     return x, y, was_1d
 
 
+def _resolve_tabm_batch_size(n_train: int, device_type: str, config: Mapping[str, Any]) -> int:
+    raw_bs = config.get("batch_size")
+    if raw_bs is not None:
+        try:
+            bs_cfg = int(raw_bs)
+            if bs_cfg > 0:
+                return max(1, min(n_train, bs_cfg))
+        except (TypeError, ValueError):
+            pass
+    cap = 512 if str(device_type).lower() == "cuda" else 256
+    return max(1, min(n_train, min(cap, max(64, n_train // 16))))
+
+
+def _resolve_torch_seq_batch_size(n_train: int, device_type: str, config: Mapping[str, Any]) -> int:
+    raw_bs = config.get("batch_size")
+    if raw_bs is not None:
+        try:
+            bs_cfg = int(raw_bs)
+            if bs_cfg > 0:
+                return max(1, min(n_train, bs_cfg))
+        except (TypeError, ValueError):
+            pass
+    if str(device_type).lower() == "cuda":
+        return max(1, min(n_train, min(256, max(64, n_train // 16))))
+    return max(1, min(n_train, min(128, max(32, n_train // 16))))
+
+
 def _fit_pytorch_tabm(
     x_train: np.ndarray, y_train: np.ndarray, *, device: str, seed: int, config: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -1956,29 +1984,66 @@ def _fit_pytorch_tabm(
     import torch  # type: ignore[import-not-found]
     import torch.nn as nn  # type: ignore[import-not-found]
 
-    med, mean, std = _fit_tabular_scaler(x)
-    z = _apply_tabular_scaler(x, med, mean, std).astype(np.float32)
-    y_mean = np.mean(y, axis=0)
-    y_std = np.where(np.std(y, axis=0) > 1e-8, np.std(y, axis=0), 1.0)
-    yn = ((y - y_mean[None, :]) / y_std[None, :]).astype(np.float32)
-
     k_ens = int(config.get("k_ensemble", 8))
     hidden_dim = int(config.get("hidden_dim", 96))
     n_blocks = int(config.get("n_blocks", 2))
-    epochs = int(config.get("epochs", config.get("n_epochs", 80)))
+    epochs = max(0, int(config.get("epochs", config.get("n_epochs", 80))))
     lr = float(config.get("lr", 2.5e-3))
+    patience = max(1, int(config.get("patience", 8)))
+    raw_max_s = config.get("max_seconds", config.get("time_budget_seconds"))
+    max_seconds = float(raw_max_s) if (raw_max_s is not None and float(raw_max_s) > 0.0) else None
+
+    # Strictly causal 15% tail validation holdout (zero future leakage into scaler or weights)
+    n_rows = int(x.shape[0])
+    val_frac = min(0.4, max(0.05, float(config.get("val_fraction", 0.15))))
+    use_es = False
+    n_val = 0
+    if bool(config.get("early_stopping", True)) and n_rows >= 40 and epochs >= 2:
+        cand_val = max(4, round(n_rows * val_frac))
+        if (n_rows - cand_val) >= 24 and cand_val >= 4:
+            use_es = True
+            n_val = cand_val
+    n_tr = n_rows - n_val
+
+    x_tr = x[:n_tr]
+    y_tr = y[:n_tr]
+    med, mean, std = _fit_tabular_scaler(x_tr)
+    z_tr = _apply_tabular_scaler(x_tr, med, mean, std).astype(np.float32)
+    y_mean = np.mean(y_tr, axis=0)
+    y_std_raw = np.std(y_tr, axis=0)
+    y_std = np.where(y_std_raw > 1e-8, y_std_raw, 1.0)
+    yn_tr = ((y_tr - y_mean[None, :]) / y_std[None, :]).astype(np.float32)
+
+    if use_es:
+        z_va: np.ndarray | None = _apply_tabular_scaler(x[n_tr:], med, mean, std).astype(np.float32)
+        yn_va: np.ndarray | None = ((y[n_tr:] - y_mean[None, :]) / y_std[None, :]).astype(np.float32)
+    else:
+        z_va = None
+        yn_va = None
 
     dev = torch.device(device)
     net = _build_pytorch_tabm_net(x.shape[1], y.shape[1], k_ens, hidden_dim, n_blocks).to(dev)
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=2e-3)
     loss_fn = nn.SmoothL1Loss(beta=0.5)
 
-    xt = torch.tensor(z, dtype=torch.float32, device=dev)
-    yt = torch.tensor(yn, dtype=torch.float32, device=dev)
-    bs = min(64, max(16, len(z) // 4))
-    for _ in range(epochs):
+    xt = torch.tensor(z_tr, dtype=torch.float32, device=dev)
+    yt = torch.tensor(yn_tr, dtype=torch.float32, device=dev)
+    xv = torch.tensor(z_va, dtype=torch.float32, device=dev) if z_va is not None else None
+    yv = torch.tensor(yn_va, dtype=torch.float32, device=dev) if yn_va is not None else None
+
+    bs = _resolve_tabm_batch_size(int(xt.shape[0]), dev.type, config)
+    last_loss = float("nan")
+    best_val = float("inf")
+    best_state: dict[str, Any] | None = None
+    bad_epochs = 0
+    epochs_ran = 0
+    t_start = time.monotonic()
+
+    for ep in range(epochs):
         net.train()
         perm = torch.randperm(xt.shape[0], device=dev)
+        epoch_loss: Any = None
+        n_batches = 0
         for s in range(0, xt.shape[0], bs):
             idx = perm[s : s + bs]
             pred_k = net(xt[idx])
@@ -1988,6 +2053,54 @@ def _fit_pytorch_tabm(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
             opt.step()
+            loss_d = loss.detach()
+            epoch_loss = loss_d if epoch_loss is None else (epoch_loss + loss_d)
+            n_batches += 1
+        epochs_ran = ep + 1
+        ep_loss = (
+            float((epoch_loss / float(n_batches)).item())
+            if (epoch_loss is not None and n_batches > 0)
+            else float("nan")
+        )
+        if not math.isfinite(ep_loss):
+            break
+        last_loss = ep_loss
+
+        if xv is not None and yv is not None:
+            net.eval()
+            with torch.no_grad():
+                val_bs = max(bs, 2048)
+                if xv.shape[0] <= val_bs:
+                    val_loss = float(loss_fn(net(xv).mean(dim=1), yv).item())
+                else:
+                    val_sum: Any = None
+                    val_cnt = 0
+                    for vs in range(0, xv.shape[0], val_bs):
+                        vb_x = xv[vs : vs + val_bs]
+                        vb_y = yv[vs : vs + val_bs]
+                        vb_n = int(vb_x.shape[0])
+                        vb_term = loss_fn(net(vb_x).mean(dim=1), vb_y).detach() * float(vb_n)
+                        val_sum = vb_term if val_sum is None else (val_sum + vb_term)
+                        val_cnt += vb_n
+                    val_loss = (
+                        float((val_sum / float(val_cnt)).item())
+                        if (val_sum is not None and val_cnt > 0)
+                        else float("nan")
+                    )
+            if math.isfinite(val_loss) and val_loss + 1e-6 < best_val:
+                best_val = val_loss
+                best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+                bad_epochs = 0
+            else:
+                bad_epochs += 1
+                if bad_epochs >= patience:
+                    break
+
+        if max_seconds is not None and (time.monotonic() - t_start) >= max_seconds:
+            break
+
+    if best_state is not None:
+        net.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
     net.eval()
     return {
         "kind": "pytorch_tabm", "net": net, "device": device,
@@ -1995,6 +2108,14 @@ def _fit_pytorch_tabm(
         "arch_cfg": {
             "in_features": x.shape[1], "out_dim": y.shape[1],
             "k_ensemble": k_ens, "hidden_dim": hidden_dim, "n_blocks": n_blocks,
+        },
+        "metrics": {
+            **({"train_loss": last_loss} if math.isfinite(last_loss) else {}),
+            **({"val_loss": best_val} if math.isfinite(best_val) else {}),
+            "epochs_ran": float(epochs_ran),
+            "batch_size": float(bs),
+            "n_train": float(n_tr),
+            "n_val": float(n_val),
         },
     }
 
@@ -3579,12 +3700,16 @@ def _fit_sequence_estimator(
         for p in ctrl_params:
             p.requires_grad_(False)
 
-    bs = min(64, max(8, yt_w.shape[0] // 4))
-    last_loss = 0.0
+    bs = _resolve_torch_seq_batch_size(int(yt_w.shape[0]), dev.type, config)
+    last_loss = float("nan")
     best_val = float("inf")
     best_state: dict[str, Any] | None = None
     patience = max(4, int(config.get("patience", 8)))
     bad_epochs = 0
+    epochs_ran = 0
+    raw_max_s = config.get("max_seconds", config.get("time_budget_seconds"))
+    max_seconds = float(raw_max_s) if (raw_max_s is not None and float(raw_max_s) > 0.0) else None
+    t_start = time.monotonic()
     for ep in range(epochs):
         if use_two_stage and ep == stage1_epochs:
             net.control_head_active = True
@@ -3596,6 +3721,8 @@ def _fit_sequence_estimator(
             bad_epochs = 0
         net.train()
         perm = torch.randperm(yt_w.shape[0], device=dev)
+        epoch_loss: Any = None
+        n_batches = 0
         for s in range(0, yt_w.shape[0], bs):
             idx = perm[s : s + bs]
             pred = net(yt_w[idx], et_w[idx], ft_w[idx]) if ft_w is not None else net(yt_w[idx], et_w[idx])
@@ -3610,7 +3737,18 @@ def _fit_sequence_estimator(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
             opt.step()
-            last_loss = float(loss.item())
+            loss_d = loss.detach()
+            epoch_loss = loss_d if epoch_loss is None else (epoch_loss + loss_d)
+            n_batches += 1
+        epochs_ran = ep + 1
+        ep_loss = (
+            float((epoch_loss / float(n_batches)).item())
+            if (epoch_loss is not None and n_batches > 0)
+            else float("nan")
+        )
+        if not math.isfinite(ep_loss):
+            break
+        last_loss = ep_loss
         if (
             yv_w is not None
             and ev_w is not None
@@ -3622,7 +3760,7 @@ def _fit_sequence_estimator(
             with torch.no_grad():
                 val_pred = net(yv_w, ev_w, fv_w) if fv_w is not None else net(yv_w, ev_w)
                 val_loss = float(_norm_mse(val_pred, yv_f, yv_s).item())
-            if val_loss + 1e-6 < best_val:
+            if math.isfinite(val_loss) and val_loss + 1e-6 < best_val:
                 best_val = val_loss
                 best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
                 bad_epochs = 0
@@ -3630,6 +3768,8 @@ def _fit_sequence_estimator(
                 bad_epochs += 1
                 if bad_epochs >= patience:
                     break
+        if max_seconds is not None and (time.monotonic() - t_start) >= max_seconds:
+            break
     if hasattr(net, "control_head_active"):
         net.control_head_active = True
     for p in ctrl_params:
@@ -3654,6 +3794,8 @@ def _fit_sequence_estimator(
         "metrics": {
             **({"train_mse": last_loss} if math.isfinite(last_loss) else {}),
             "n_windows": float(len(yw)),
+            "batch_size": float(bs),
+            "epochs_ran": float(epochs_ran),
             **({"val_norm_mse": best_val} if math.isfinite(best_val) else {}),
             **({"stage1_epochs": float(stage1_epochs)} if use_two_stage else {}),
             **({"action_monotonicity_applied": 1.0} if mono_parsed is not None else {}),

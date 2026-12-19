@@ -373,10 +373,83 @@ def _decode_inline_arrays(raw_map: Any) -> dict[str, np.ndarray]:
 
 _INT64_MIN_F = -9223372036854775808.0
 _INT64_MAX_BOUND_F = 9223372036854775808.0  # 2**63: strict upper bound for safe float -> int64 cast
+_INT64_MAX_I = 9223372036854775807
+_FLOAT_DATA_ARRAY_KEYS = frozenset({
+    "X_test",
+    "history_tail",
+    "history",
+    "values",
+    "future",
+    "future_covariates",
+    "payload",
+})
 
 
 def _is_segment_id_key(key: str) -> bool:
     return key == "segment_id" or key.startswith("segment_id_")
+
+
+def _is_int_meta_key(key: str) -> bool:
+    return key in ("time", "history_len") or key.startswith(("time_", "history_len_"))
+
+
+def _coerce_int_meta_array(raw: Any) -> np.ndarray:
+    """Preserve or coerce integer metadata arrays (``time``, ``history_len``, etc.) as ``int64``."""
+
+    if isinstance(raw, np.ndarray):
+        arr = raw
+    elif hasattr(raw, "to_numpy"):
+        try:
+            arr = np.asarray(raw.to_numpy())
+        except Exception:
+            arr = np.asarray(raw)
+    else:
+        arr = np.asarray(raw)
+
+    if arr.size == 0:
+        return arr.astype(np.int64, copy=False)
+    if np.issubdtype(arr.dtype, np.integer):
+        if arr.dtype == np.uint64:
+            return arr.astype(np.int64) if int(np.max(arr)) <= _INT64_MAX_I else arr
+        return arr.astype(np.int64, copy=False)
+    if arr.dtype == np.bool_:
+        return arr.astype(np.int64)
+    if np.issubdtype(arr.dtype, np.floating):
+        ok = (
+            np.isfinite(arr)
+            & (arr == np.trunc(arr))
+            & (arr >= _INT64_MIN_F)
+            & (arr < _INT64_MAX_BOUND_F)
+        )
+        if bool(np.all(ok)):
+            return arr.astype(np.int64)
+        return arr.astype(np.float64, copy=False)
+    try:
+        return np.asarray(arr, dtype=np.int64)
+    except (TypeError, ValueError, OverflowError):
+        return np.asarray(arr, dtype=np.float64)
+
+
+def _coerce_artifact_array(key: str, raw: Any, *, preserve_int: bool = False) -> np.ndarray:
+    if _is_int_meta_key(key):
+        return _coerce_int_meta_array(raw)
+    if preserve_int and key not in _FLOAT_DATA_ARRAY_KEYS:
+        if isinstance(raw, np.ndarray):
+            arr = raw
+        elif hasattr(raw, "to_numpy"):
+            try:
+                arr = np.asarray(raw.to_numpy())
+            except Exception:
+                arr = np.asarray(raw)
+        else:
+            arr = np.asarray(raw)
+        if np.issubdtype(arr.dtype, np.integer):
+            if arr.dtype == np.uint64:
+                return arr.astype(np.int64) if (arr.size == 0 or int(np.max(arr)) <= _INT64_MAX_I) else arr
+            return arr.astype(np.int64, copy=False)
+        if arr.dtype == np.bool_:
+            return arr
+    return np.asarray(raw, dtype=np.float64)
 
 
 def _coerce_segment_id_array(raw: Any) -> np.ndarray:
@@ -687,6 +760,42 @@ def _align_target_columns(
         return arr
     target_set = set(target_indices)
     order = target_indices + [i for i in range(len(col_list)) if i not in target_set]
+    return np.ascontiguousarray(arr[:, order], dtype=np.float64)
+
+
+def _extract_spec_column_names(spec: Mapping[str, Any] | None) -> list[str]:
+    if not isinstance(spec, Mapping):
+        return []
+    raw_cols = spec.get("columns")
+    if not isinstance(raw_cols, (list, tuple)):
+        return []
+    out: list[str] = []
+    for item in raw_cols:
+        if isinstance(item, Mapping) and item.get("name"):
+            out.append(str(item["name"]))
+        elif isinstance(item, str) and item:
+            out.append(item)
+    return out
+
+
+def _align_columns_to_order(
+    values: np.ndarray,
+    columns: Sequence[str],
+    target_order: Sequence[str],
+) -> np.ndarray:
+    """Reorder a 2D array from ``columns`` order to ``target_order`` when they are a 1-to-1 permutation."""
+
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.ndim != 2 or len(columns) != arr.shape[1] or len(columns) != len(target_order):
+        return arr
+    col_list = [str(c) for c in columns]
+    tgt_list = [str(c) for c in target_order]
+    if col_list == tgt_list:
+        return arr
+    col_idx = {c: i for i, c in enumerate(col_list)}
+    if len(col_idx) != len(col_list) or not all(c in col_idx for c in tgt_list):
+        return arr
+    order = [col_idx[c] for c in tgt_list]
     return np.ascontiguousarray(arr[:, order], dtype=np.float64)
 
 
@@ -4377,13 +4486,40 @@ class ModelBroker:
                     if v is not None:
                         in_arrays[sk] = _coerce_segment_id_array(v)
                 else:
-                    in_arrays[sk] = np.asarray(v, dtype=np.float64)
+                    in_arrays[sk] = _coerce_artifact_array(sk, v, preserve_int=is_sandbox_py)
         else:
             arr = np.asarray(payload, dtype=np.float64)
             key = "history_tail" if manifest_kind.startswith("sequence") else "X_test"
             in_arrays = {key: arr}
 
-        if columns and align_targets:
+        if is_sandbox_py:
+            # Track-2 sandbox_py model_def.py indexes arrays via spec["columns"]; never reorder
+            # columns to targets-first via _align_target_columns. Preserve exact spec["columns"]
+            # order across both history_tail and values (mirroring whichever alias was omitted).
+            spec_col_names = _extract_spec_column_names(spec)
+            if columns:
+                col_list = [str(c) for c in columns]
+                if (
+                    spec_col_names
+                    and len(col_list) == len(spec_col_names)
+                    and len(set(col_list)) == len(col_list)
+                    and set(col_list) == set(spec_col_names)
+                ):
+                    if col_list != spec_col_names:
+                        for k in ("history_tail", "history", "values", "payload"):
+                            if k in in_arrays and in_arrays[k].ndim == 2 and in_arrays[k].shape[1] == len(col_list):
+                                in_arrays[k] = _align_columns_to_order(in_arrays[k], col_list, spec_col_names)
+                    aligned_hist_cols = list(spec_col_names)
+                else:
+                    aligned_hist_cols = col_list
+            if "history_tail" in in_arrays and "values" not in in_arrays:
+                in_arrays["values"] = in_arrays["history_tail"]
+            elif "values" in in_arrays and "history_tail" not in in_arrays:
+                in_arrays["history_tail"] = in_arrays["values"]
+            elif columns and "payload" in in_arrays and "history_tail" not in in_arrays and "values" not in in_arrays:
+                in_arrays["history_tail"] = in_arrays["payload"]
+                in_arrays["values"] = in_arrays["payload"]
+        elif columns and align_targets:
             align_spec = {"targets": align_targets}
             align_keys: list[str] = [k for k in ("history_tail", "history") if k in in_arrays]
             if not align_keys and "payload" in in_arrays and (
@@ -4418,6 +4554,7 @@ class ModelBroker:
                 "spec_step": spec_step,
                 "spec_season_steps": spec_season_steps,
                 "spec_digest": spec_digest,
+                "history_columns": aligned_hist_cols,
                 "future_columns": eff_fut_cols,
             },
             in_arrays,
