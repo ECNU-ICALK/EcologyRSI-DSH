@@ -1690,5 +1690,182 @@ console.log(JSON.stringify({ ok: true }));
         self.assertTrue(payload["ok"])
 
 
+class ServiceAndCliBootstrapForwardingTests(unittest.TestCase):
+    """Ensure Service API / HTTP POST and CLI forward bootstrap_max_steps & gen0_auto_repeats."""
+
+    def test_service_and_http_post_forward_bootstrap_max_steps_and_gen0_auto_repeats(self) -> None:
+        import os
+        import threading
+        import urllib.error
+        import urllib.request
+
+        from ecogym.domains import load_domains
+        from ecogym.service import EVOLVE_FIELDS, ApiError, Service, make_server
+
+        load_domains()
+        self.assertIn("bootstrap_max_steps", EVOLVE_FIELDS)
+        self.assertIn("gen0_auto_repeats", EVOLVE_FIELDS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "data").mkdir()
+            (root / "cache").mkdir()
+            env = {
+                "ECOGYM_HOME": str(root),
+                "ECOGYM_DATA_ROOT": str(root / "data"),
+                "ECOGYM_CACHE_DIR": str(root / "cache"),
+            }
+            captured: list[EvolveConfig] = []
+
+            class _FakeEvolution:
+                def __init__(self, config: EvolveConfig, ledger_path: Path) -> None:
+                    self.config = config
+                    self.ledger_path = ledger_path
+                    captured.append(config)
+
+                def start(self, *, label: str = "") -> str:
+                    del label
+                    return f"evo:boot{len(captured):02d}"
+
+            with patch.dict(os.environ, env, clear=False):
+                svc = Service(root / "ledger.sqlite3")
+                server = make_server(svc, "127.0.0.1", 0)
+                base = f"http://127.0.0.1:{server.server_address[1]}"
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+                def post_evolutions(body: dict) -> tuple[int, dict]:
+                    req = urllib.request.Request(
+                        f"{base}/api/evolutions",
+                        data=json.dumps(body).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Ecogym": "1"},
+                        method="POST",
+                    )
+                    try:
+                        with opener.open(req, timeout=10) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as err:
+                        raw = err.read().decode("utf-8")
+                        err.close()
+                        return err.code, json.loads(raw) if raw else {}
+
+                try:
+                    with patch(
+                        "ecogym.episodes.models.probe_capabilities",
+                        return_value={"hardware": {}, "groups": []},
+                    ):
+                        defaults = svc.catalog()["evolve_defaults"]
+                    self.assertEqual(defaults["bootstrap_max_steps"], 3)
+                    self.assertTrue(defaults["gen0_auto_repeats"])
+
+                    suite_id = "microcosm.control.world_model@1"
+                    with (
+                        patch("ecogym.evolution.Evolution", _FakeEvolution),
+                        patch.object(svc, "_launch"),
+                    ):
+                        # Direct Service.start_evolution calls
+                        svc.start_evolution({"suite": suite_id, "bootstrap_max_steps": 0})
+                        self.assertEqual(captured[-1].bootstrap_max_steps, 0)
+                        self.assertTrue(captured[-1].gen0_auto_repeats)
+
+                        svc.start_evolution({"suite": suite_id, "bootstrap_max_steps": 2, "gen0_auto_repeats": False})
+                        self.assertEqual(captured[-1].bootstrap_max_steps, 2)
+                        self.assertFalse(captured[-1].gen0_auto_repeats)
+
+                        # Real HTTP POST /api/evolutions calls
+                        st0, body0 = post_evolutions({"suite": suite_id, "bootstrap_max_steps": 0})
+                        self.assertEqual(st0, 201, body0)
+                        self.assertEqual(captured[-1].bootstrap_max_steps, 0)
+
+                        st2, body2 = post_evolutions({
+                            "suite": suite_id,
+                            "bootstrap_max_steps": 2,
+                            "gen0_auto_repeats": False,
+                        })
+                        self.assertEqual(st2, 201, body2)
+                        self.assertEqual(captured[-1].bootstrap_max_steps, 2)
+                        self.assertFalse(captured[-1].gen0_auto_repeats)
+
+                        # Invalid bootstrap_max_steps values rejected cleanly with HTTP 400
+                        for bad in (-1, 11, True):
+                            with self.assertRaises(ApiError) as caught:
+                                svc.start_evolution({"suite": suite_id, "bootstrap_max_steps": bad})
+                            self.assertEqual(caught.exception.status, 400)
+                            st_bad, _ = post_evolutions({"suite": suite_id, "bootstrap_max_steps": bad})
+                            self.assertEqual(st_bad, 400)
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    svc.close()
+
+    def test_cli_evolve_run_forwards_bootstrap_max_steps_and_gen0_auto_repeats(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest.mock import MagicMock
+
+        from ecogym.cli import build_parser
+        from ecogym.cli import main as cli_main
+
+        parser = build_parser()
+        default_args = parser.parse_args(["evolve", "run", "--suite", "demo@1"])
+        self.assertEqual(default_args.bootstrap_max_steps, 3)
+        self.assertTrue(default_args.gen0_auto_repeats)
+
+        custom_args = parser.parse_args([
+            "evolve", "run", "--suite", "demo@1", "--bootstrap-max-steps", "0", "--no-gen0-auto-repeats",
+        ])
+        self.assertEqual(custom_args.bootstrap_max_steps, 0)
+        self.assertFalse(custom_args.gen0_auto_repeats)
+
+        captured: list[EvolveConfig] = []
+
+        class _FakeEvolution:
+            def __init__(self, config: EvolveConfig, ledger: Path, on_event: object = None) -> None:
+                del ledger, on_event
+                captured.append(config)
+                self.tasks = ["t1", "t2"]
+                self.suite = MagicMock(gates=MagicMock(test="t", confidence=0.95))
+
+            def start(self, label: str = "") -> str:
+                del label
+                return "evo:v17cli01"
+
+            def view(self, run_id: str) -> dict:
+                del run_id
+                return {"seed": {"name": "seed", "digest": "0" * 64}}
+
+            def run(self, run_id: str) -> dict:
+                del run_id
+                return {
+                    "seed": "0" * 64, "final": "0" * 64, "adoptions": 0,
+                    "episodes": 0, "attempts": 0, "tokens": 0,
+                }
+
+        cases = (
+            (
+                [
+                    "evolve", "run", "--suite", "demo@1",
+                    "--bootstrap-max-steps", "0", "--no-gen0-auto-repeats", "--json",
+                ],
+                0,
+                False,
+            ),
+            (["evolve", "run", "--suite", "demo@1", "--bootstrap-max-steps", "2", "--json"], 2, True),
+        )
+        for argv, exp_boot, exp_gen0 in cases:
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                patch("ecogym.task.suite.suite_spec", return_value=MagicMock(repeats=2)),
+                patch("ecogym.evolution.Evolution", _FakeEvolution),
+                redirect_stdout(out),
+                redirect_stderr(err),
+            ):
+                code = cli_main(argv)
+            self.assertEqual(code, 0, err.getvalue())
+            self.assertEqual(captured[-1].bootstrap_max_steps, exp_boot)
+            self.assertEqual(captured[-1].gen0_auto_repeats, exp_gen0)
+
+
 if __name__ == "__main__":
     unittest.main()

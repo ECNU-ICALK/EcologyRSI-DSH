@@ -899,6 +899,8 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
                               early_prune=args.early_prune,
                               beam_width=args.beam_width,
                               reuse_incumbent=args.reuse_incumbent,
+                              gen0_auto_repeats=getattr(args, "gen0_auto_repeats", True),
+                              bootstrap_max_steps=getattr(args, "bootstrap_max_steps", 3),
                               use_prior_runs=args.use_prior_runs,
                               relay_stages=args.relay_stages,
                               relay_batch=args.relay_batch,
@@ -1368,6 +1370,10 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
     start.add_argument("--reuse-incumbent", action=argparse.BooleanOptionalAction, default=False,
                        help="reuse verified recent same-measurement incumbent episodes instead of re-running "
                             "incumbent every generation (off by default)")
+    start.add_argument("--gen0-auto-repeats", action=argparse.BooleanOptionalAction, default=True,
+                       help="expand Gen 0 repeats up to 4 when concurrency >= 2 * tasks (on by default)")
+    start.add_argument("--bootstrap-max-steps", type=int, default=3,
+                       help="cold-start deterministic template bootstrap steps (0-10; 0 disables, default 3)")
     start.add_argument("--use-prior-runs", action=argparse.BooleanOptionalAction, default=False,
                        help="expose prior runs' candidates, archives, and notes to the evolver (off by default so "
                             "each run is independent)")
