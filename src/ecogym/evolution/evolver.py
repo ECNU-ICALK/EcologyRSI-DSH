@@ -8585,7 +8585,7 @@ class EvolverTools:
             and not (budget_event is not None and budget_event.is_set())
             and not self._get_cached_evals(PRE_LOCAL_STAGE, tdig, pre_benches)
         ):
-            with contextlib.suppress(Exception):
+            try:
                 self._judge_template_pre(
                     h_obj.root / "template",
                     folder / f"_frontier_pre_{self._safe_alias(lbl, 'f')[:16]}",
@@ -8594,6 +8594,11 @@ class EvolverTools:
                     budget_event=budget_event,
                     total_seconds_cap=task_total_cap,
                 )
+            except Cancelled:
+                if budget_event is None or not budget_event.is_set():
+                    raise
+            except Exception:
+                pass
         return (lbl, h_obj, tdig, mean_sc)
 
     def _compute_causal_blend(

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import stat
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +26,7 @@ import numpy as np
 
 from ecogym.data.frame import Frame
 from ecogym.data.spec import ColumnSpec
+from ecogym.episodes.agent import Cancelled
 from ecogym.episodes.judge import Limits
 from ecogym.episodes.mcp import ToolError
 from ecogym.episodes.models import ArtifactStore, ModelToolsConfig, ModelToolsContext
@@ -1168,6 +1170,49 @@ class TestV20FastBenchesStickyFastTrackAndPrompt(unittest.TestCase):
         )
         self.assertNotIn("若前 2 次本地实验均无净增益，应及早停止并直接保留起始模板", brief_txt)
         self.assertIn("TASK.md", brief_txt)
+
+    def test_frontier_blend_reference_propagates_session_cancelled_on_pre_judge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench = _make_action_bench(task_id="v20.cancel_pre@1", days=20, seed_val=13)
+            inc = seed()
+            arch_dir = root / "arch_g1a"
+            copy_tree(inc.root, arch_dir)
+            (arch_dir / "template" / "predictor.py").write_text(
+                (arch_dir / "template" / "predictor.py").read_text(encoding="utf-8") + "\n# frontier_var = 1\n",
+                encoding="utf-8",
+            )
+            arch_h = SimpleNamespace(name="g1a", digest="d_g1a_cancel_pre", root=arch_dir)
+            tools = _make_tools(root / "w", benches=[bench], incumbent=inc, archived={"g1a": arch_h})
+            ok_uq = {bench.task.id: {"status": "ok", "score": 0.42, "coverage": 1.0}}
+
+            # Session cancellation (budget_event unset) must propagate out of _judge_template_pre
+            with (
+                patch.object(tools, "_judge_template", return_value=ok_uq),
+                patch.object(tools, "_judge_template_pre", side_effect=Cancelled("session stop")),
+                self.assertRaises(Cancelled),
+            ):
+                tools._resolve_frontier_blend_reference(
+                    [bench], [bench], folder=root / "f_cancel", budget_event=threading.Event()
+                )
+
+            # Budget-driven cancellation (budget_event set) must NOT crash; returns frontier choice gracefully
+            b_ev = threading.Event()
+
+            def _pre_budget_cancel(*_args, **_kwargs):
+                b_ev.set()
+                raise Cancelled("per-call budget reached")
+
+            with (
+                patch.object(tools, "_judge_template", return_value=ok_uq),
+                patch.object(tools, "_judge_template_pre", side_effect=_pre_budget_cancel),
+            ):
+                res = tools._resolve_frontier_blend_reference(
+                    [bench], [bench], folder=root / "f_budget", budget_event=b_ev
+                )
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertEqual(res[0], "g1a")
 
 
 if __name__ == "__main__":

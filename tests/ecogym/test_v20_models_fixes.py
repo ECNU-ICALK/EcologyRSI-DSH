@@ -1138,5 +1138,15 @@ def predict(weights_path, arrays, manifest, spec):
         self.assertTrue(np.all(np.isfinite(fc)))
 
 
+    def test_11_resolve_max_seconds_fallback_and_validation(self) -> None:
+        self.assertIsNone(worker_main._resolve_max_seconds({}))
+        self.assertEqual(worker_main._resolve_max_seconds({"max_seconds": 12.5, "time_budget_seconds": 30.0}), 12.5)
+        self.assertEqual(worker_main._resolve_max_seconds({"max_seconds": None, "time_budget_seconds": 30.0}), 30.0)
+        self.assertIsNone(worker_main._resolve_max_seconds({"max_seconds": True, "time_budget_seconds": False}))
+        self.assertIsNone(worker_main._resolve_max_seconds({"max_seconds": float("inf")}))
+        self.assertIsNone(worker_main._resolve_max_seconds({"max_seconds": float("nan")}))
+        self.assertIsNone(worker_main._resolve_max_seconds({"max_seconds": -5.0, "time_budget_seconds": "bad"}))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -40,13 +40,12 @@ from ecogym.task.suite import SuiteGates
 
 from .helpers import synthetic_bench, synthetic_frame
 
-AUDIT_ROOT = Path(
-    "/Users/jiezhou/.gemini/antigravity/brain/9460883b-791d-4dc9-9fda-d4a55e4c57e7/scratch/v17_audit"
-)
-RUN1_LEDGER = AUDIT_ROOT / "run1_cd_mode_a" / "drive" / "ledger.sqlite3"
-RUN2_LEDGER = AUDIT_ROOT / "run2_cd_mode_b" / "drive" / "ledger.sqlite3"
-RUN3_LEDGER = AUDIT_ROOT / "run3_mc2_mode_a" / "drive" / "ledger.sqlite3"
-RUN4_LEDGER = AUDIT_ROOT / "run4_mc2_mode_b" / "drive" / "ledger.sqlite3"
+_AUDIT_ROOT_ENV = os.environ.get("ECOGYM_V17_AUDIT_ROOT", "").strip()
+AUDIT_ROOT: Path | None = Path(_AUDIT_ROOT_ENV) if _AUDIT_ROOT_ENV else None
+RUN1_LEDGER: Path | None = (AUDIT_ROOT / "run1_cd_mode_a" / "drive" / "ledger.sqlite3") if AUDIT_ROOT else None
+RUN2_LEDGER: Path | None = (AUDIT_ROOT / "run2_cd_mode_b" / "drive" / "ledger.sqlite3") if AUDIT_ROOT else None
+RUN3_LEDGER: Path | None = (AUDIT_ROOT / "run3_mc2_mode_a" / "drive" / "ledger.sqlite3") if AUDIT_ROOT else None
+RUN4_LEDGER: Path | None = (AUDIT_ROOT / "run4_mc2_mode_b" / "drive" / "ledger.sqlite3") if AUDIT_ROOT else None
 
 
 def _make_block_eval(stage, target_skill: float, *, block_jitter_sd: float = 0.0, seed: int = 0) -> Evaluation:
@@ -1101,10 +1100,12 @@ class TestP1BootstrapPlateauAndObservability(unittest.TestCase):
         self.assertEqual(inc_entry["best_candidate_name"], "r1a")
 
     @unittest.skipUnless(
-        all(p.is_file() for p in (RUN1_LEDGER, RUN2_LEDGER, RUN3_LEDGER, RUN4_LEDGER)),
-        "live V17 audit ledger snapshots not present",
+        all(p is not None and p.is_file() for p in (RUN1_LEDGER, RUN2_LEDGER, RUN3_LEDGER, RUN4_LEDGER)),
+        "set ECOGYM_V17_AUDIT_ROOT to run optional live V17 audit ledger replays",
     )
     def test_real_v17_audit_ledgers_replay_fold_process_discovery_and_outlier_health(self) -> None:
+        assert RUN1_LEDGER is not None and RUN2_LEDGER is not None
+        assert RUN3_LEDGER is not None and RUN4_LEDGER is not None
         # 1) All 4 live runs: fold() populates Gen 1 discovery provenance & evolver_session(view, 1) returns non-None!
         for lp in (RUN1_LEDGER, RUN2_LEDGER, RUN3_LEDGER, RUN4_LEDGER):
             with Ledger(lp) as ledger:

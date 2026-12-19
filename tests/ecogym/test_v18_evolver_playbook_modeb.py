@@ -1218,13 +1218,15 @@ class TestP1ModeBControlConditioningDryRunSmokeAndDiscovery(unittest.TestCase):
 
 
 class TestLiveV17LedgerReplays(unittest.TestCase):
-    _AUDIT_ROOT = (
-        Path("/Users/jiezhou/.gemini/antigravity/brain/9460883b-791d-4dc9-9fda-d4a55e4c57e7")
-        / "scratch"
-        / "v17_audit"
+    _AUDIT_ROOT: Path | None = (
+        Path(os.environ["ECOGYM_V17_AUDIT_ROOT"].strip())
+        if os.environ.get("ECOGYM_V17_AUDIT_ROOT", "").strip()
+        else None
     )
 
     def _load_view(self, rel_path: str) -> tuple[str, dict]:
+        if self._AUDIT_ROOT is None:
+            self.skipTest("set ECOGYM_V17_AUDIT_ROOT to run optional offline V17 audit ledger replays")
         ledger_path = self._AUDIT_ROOT / rel_path
         if not ledger_path.is_file():
             self.skipTest(f"audit ledger not present on this host: {ledger_path}")

@@ -6,7 +6,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![macOS & Linux](https://img.shields.io/badge/sandbox-macOS%20%26%20Linux-555555)
 ![Domains: 5 Ecological Domains](https://img.shields.io/badge/domains-5%20Ecological%20Domains-0e8a16)
-![Tests: 1264 OK](https://img.shields.io/badge/tests-1264%20OK-2ea44f)
+![Tests: 1554 OK](https://img.shields.io/badge/tests-1554%20OK-2ea44f)
 ![DeepSeek Harness 0.2.2-rc.5](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-4d6bfe)
 
 > **一句话看懂**：大模型本身权重冻结，进化的对象是智能体带进任务的 **Harness**（普通文件构成的工作说明、技能、代码模板 `template/` 与经验库）。框架支持 **Mode A（纯 CPU 进化 Harness）** 与 **Mode B（零预下载自主 GPU 建模与训练 + 智能体按需动态获取开源 PyPI 框架与 HuggingFace 权重，支持从零自主设计架构或离线封装微调）**，持续沉淀可跨任务迁移的 Harness 资产与带客观结果标注的多轮训练轨迹。
@@ -106,7 +106,7 @@ flowchart LR
 
 - **温室早期对照（Colab V3 → V4）**：引入 `k≤2` Bonferroni 检验力保护后，Colab V3 实现首代采纳，V4（`evo:f517a068ef03`）经 G4a 7/8 胜出与 G7a 8/8 帕累托登顶 `0.2067`（3 次采纳）。
 - **微宇宙早期对照（Colab V8）**：`evo:0ecf11c10dd9` 从 `0.3581` 经 G2a 采纳升至 `0.4033`；未采纳候选 G3a 虽达 `0.4256`，但 95% 区间下限 `-0.00080` 跨 0 被统计门控拦截，体现门控防过拟合约束。
-- **v1 跨领域套件（`ecology.cross_domain@1`）**：`8 训练（4 温室 + 4 微宇宙）/ 6 留出`，全部 17 个套件明细见 [`docs/datasets-and-suites.md`](docs/datasets-and-suites.md)。
+- **v1 跨领域套件（`ecology.cross_domain@1`）**：`8 训练（4 温室 + 4 微宇宙）/ 6 留出`，全部 19 个套件明细见 [`docs/datasets-and-suites.md`](docs/datasets-and-suites.md)。
 
 </details>
 
@@ -150,7 +150,7 @@ v2 将任务升级为**可控生态世界模型（`当前状态 + 未来控制�
 | | `expert_equal_history`（Built-in 生态约束） | `0.3443`（`0.3361`） | `+0.1348` | **`100%`（90/90）** | **`0.00%`** |
 | | `past_only_expert_equal_history`（纯历史对照） | `0.2095`（`0.2046`） | `0.0000` | `30%`（27/90） | `0.00%` |
 
-> 这一实证直接驱动了 `ecogym` 在全部 11 个 v2 套件（含微宇宙 `@2` 物理孔无重叠套件）默认开启 **`require_probes = true` + `max_diagnostic_violation_rate = 0.05`** 硬门控。完整 118 项明细、分层得分（`Routine/Override`、`Dilution Shock`）、失效控制压测及分域柱状图见 [`results_v2_control/BENCHMARK_SUMMARY.md`](benchmarks/external_baselines/results_v2_control/BENCHMARK_SUMMARY.md)。
+> 这一实证直接驱动了 `ecogym` 在全部 13 个 v2 套件（含 4 个微宇宙 `@2` 物理孔无重叠套件）默认开启 **`require_probes = true` + `max_diagnostic_violation_rate = 0.05`** 硬门控。完整 118 项明细、分层得分（`Routine/Override`、`Dilution Shock`）、失效控制压测及分域柱状图见 [`results_v2_control/BENCHMARK_SUMMARY.md`](benchmarks/external_baselines/results_v2_control/BENCHMARK_SUMMARY.md)。
 
 ---
 
@@ -167,13 +167,13 @@ v2 将任务升级为**可控生态世界模型（`当前状态 + 未来控制�
 | **V15 Mode A CPU**（`evo:3ea29ec3b82d` · 第 0 代 → **第 1 代采纳**） | 运行中（第 2 代） | `0.2361 →` **`0.2925`**<br>*（`+0.0563`, 7/8 胜出）* | **`0.2302`** | **`0.3548`** | **`65.2%`**\*（**温室 `72.5%`** / 微宇宙 `57.9%`；合并 `97/160`） | **`0.00%`** |
 | **V15 Mode B L4**（`evo:76166cbca9f4` · **第 0 代基线**） | 运行中（第 2 代） | **`0.2984`**<br>*（较 Mode A G0 `+0.0623`）* | `0.1904` | **`0.4064`** | 尚未触发全套比对* | — |
 
-> \*注：① 两项 V15 运行启动于 `2026-12-15`（早于主干 `7a967e6` 开启套件级 `require_probes = true` 硬门控）；主干现已默认对全部 11 个 v2 套件强制执行 fail-closed 探针与不变量门控。② `evo:76166cbca9f4` 第 1 代 4 任务接力快筛候选最高达 `0.3164`（温室 `0.2372` / 微宇宙 `0.3957`），但尚未进入 8 任务全套比对（`candidate_compared`），故全套探针与诊断统计将在首个终审候选产出后自动记账。
+> \*注：① 两项 V15 运行启动于 `2026-12-15`（早于主干 `7a967e6` 开启套件级 `require_probes = true` 硬门控）；主干现已默认对全部 13 个 v2 套件强制执行 fail-closed 探针与不变量门控。② `evo:76166cbca9f4` 第 1 代 4 任务接力快筛候选最高达 `0.3164`（温室 `0.2372` / 微宇宙 `0.3957`），但尚未进入 8 任务全套比对（`candidate_compared`），故全套探针与诊断统计将在首个终审候选产出后自动记账。
 
 ---
 
 ## 内置领域与评测协议
 
-框架代码严格**零领域硬编码**（由单元测试强制校验），内置 **5 大生态领域、14 份数据集与 17 个任务套件**（含微宇宙 `@2` 物理孔严格零交集套件 `microcosm.control.world_model@2` 与 `ecology.control.cross_domain@2`，完整保留 `@1` 向后兼容）：
+框架代码严格**零领域硬编码**（由单元测试强制校验），内置 **5 大生态领域、14 份数据集与 19 个任务套件**（含 4 个 `@2` 微宇宙物理孔严格零交集套件：`microcosm.control.world_model@2`、`ecology.control.cross_domain@2`、`ecology.world_model.4domain@2` 与 `ecology.world_model.5domain@2`，完整保留 `@1` 向后兼容）：
 
 | 生态领域 | 步长与核心目标 | 核心控制序列与机制亮点 | 数据获取 |
 | --- | --- | --- | --- |
@@ -193,11 +193,11 @@ flowchart LR
   S4 -- 隔离带 --> S5["⑤ final_test<br/>封存终测（val 后开启）"]
 ```
 
-- **时间 × 任务 × 物理单元三重隔离**：时间上 5 段间强制隔离带（温室 `24h`、微宇宙 `3d`）；任务上严格划分 `train` 与未见 `holdout`（含跨领域原生 LODO 域），并通过域无关物理单元隔离注册中心（`task/isolation.py`）在微宇宙 `@2` 套件（`microcosm.control.world_model@2` / `ecology.control.cross_domain@2`）与 `verify.py` 账本审计中强制校验训练/留出及开发/封存物理孔零交集，阻断跨运行与 Mode B 制品物理孔走私。
+- **时间 × 任务 × 物理单元三重隔离**：时间上 5 段间强制隔离带（温室 `24h`、微宇宙 `3d`）；任务上严格划分 `train` 与未见 `holdout`（含跨领域原生 LODO 域），并通过域无关物理单元隔离注册中心（`task/isolation.py`）在全部 4 个 `@2` 套件（`microcosm.control.world_model@2`、`ecology.control.cross_domain@2`、`ecology.world_model.4domain@2`、`ecology.world_model.5domain@2`）与 `verify.py` 账本审计中强制校验训练/留出及开发/封存物理孔零交集，阻断跨运行与 Mode B 制品物理孔走私。
 - **内循环防过拟合（`walk_forward/1`）**：须满足 100% 覆盖、通过本地替换门槛（含超次数阶梯惩罚）、3 子窗一致且早折不退化。
 - **外循环统计与物理门控（`compare_suite`）**：须同时满足均值增益 `> 0.005`、95% 配对区间严正（Bonferroni 校正）、无单任务退化 `> 0.03`；v2 套件额外执行反事实探针与裁剪前诊断违约率 ≤ 5% 硬门控。
 
-> 全部 14 份数据集规格、17 个任务套件（含 `@2` 物理孔隔离套件）训练/留出名单与详细评分公式见 [**docs/datasets-and-suites.md**](docs/datasets-and-suites.md)。
+> 全部 14 份数据集规格、19 个任务套件（含 4 个 `@2` 物理孔隔离套件）训练/留出名单与详细评分公式见 [**docs/datasets-and-suites.md**](docs/datasets-and-suites.md)。
 
 ---
 
@@ -222,10 +222,10 @@ ecogym dsh install    # 将「生态进化」插件安装到 DSH web profile
   ```bash
   ecogym episode run microcosm.b1.control@2          # 单回合快速体验（无需下载外部数据，@2 物理孔隔离协议）
   ecogym evolve run --suite microcosm.control.world_model@2 --harness seed \
-    --generations 6 --candidates 2 --concurrency 8 --minutes 45 --evolver-minutes 60 \
+    --generations 6 --candidates 2 --concurrency 8 --minutes 30 --evolver-minutes 45 \
     --auto-fast-track --reuse-incumbent
   ```
-- **方式 C · Google Colab 云端长跑（内置全 5 域数据缓存、Drive 持久化与远程面板）**：直接打开 [`colab/`](colab/) 中的 **V16 全 5 域最终交付笔记本**——纯 CPU Mode A（[`EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`](colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb)）或 L4 GPU Mode B（[`EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`](colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb)，零预下载、自动回放动态获取资源与轨迹/验收持久化），本地可用 `ecogym dsh remote <URL> --token <TOKEN>` 直连监控。
+- **方式 C · Google Colab 云端长跑（内置全 5 域 19/19 套件数据缓存、Drive 持久化与远程面板）**：直接打开 [`colab/`](colab/) 中的 **最终交付笔记本（已同步至 V20 基线）**——纯 CPU Mode A（[`EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`](colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb)）或 L4 GPU Mode B（[`EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`](colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb)，零预下载、自动回放动态获取资源与轨迹/验收持久化），本地可用 `ecogym dsh remote <URL> --token <TOKEN>` 直连监控。
 
 <details>
 <summary>展开查看外部公开数据一键拉取命令（水域 / 水文 / 生物反应器 / 温室 AGC）</summary>
@@ -277,7 +277,7 @@ src/ecogym/
 <summary>展开查看常用环境变量、关键 CLI 参数与已知限制</summary>
 
 - **主要环境变量**：`ECOGYM_HOME`（默认 `~/.ecogym`）、`ECOGYM_DATA_ROOT`（默认 `~/.ecogym/data`）、`DEEPSEEK_API_KEY`、`ECOGYM_UPSTREAM_MAX_INFLIGHT`（默认 `16`）、`ECOGYM_MAX_JUDGES`（默认 CPU 核数）、`ECOGYM_THREADS`（默认 `1`）、`ECOGYM_SCRATCH`（默认 macOS `/private/tmp/ecogym` / Linux `/tmp/ecogym`）。
-- **`evolve run` 常用参数**：`--harness seed|latest|<digest>`、`--generations`、`--candidates`、`--beam-width 1..4`、`--relay-stages 1..3`、`--repeats`、`--minutes`、`--evolver-minutes`、`--concurrency`、`--episode-reasoning-effort off|low|high|max`、`--auto-fast-track`、`--reuse-incumbent`、`--method-research autonomous|internal|supplied`。
+- **`evolve run` 常用参数**：`--harness seed|latest|<digest>`、`--generations`、`--candidates`、`--beam-width 1..4`、`--relay-stages 1..3`（每阶段至少需 `35` 分钟评审预算）、`--repeats`、`--gen0-auto-repeats`、`--bootstrap-max-steps`、`--minutes`、`--evolver-minutes`、`--concurrency`、`--episode-reasoning-effort off|low|high|max`、`--auto-fast-track`、`--reuse-incumbent`、`--method-research autonomous|internal|supplied`。
 - **已知限制**：① 定位为单机/单用户研究工作台（远程访问通过带 token 的代理完成）；② 强模板平台期微小增益（`+0.005~+0.015`）推荐 8+ 任务符号秩套件以保证检验力；③ 纯快速通道采纳版本在封存验收时按隔离曝光键 `template_direct` 评测，如需完整智能体轨迹验收须经至少一代智能体运行（最后一代默认回归智能体）。
 
 </details>
@@ -288,16 +288,16 @@ src/ecogym/
 
 | 文档 | 内容 |
 | --- | --- |
-| [**数据集、套件与防泄漏协议明细**](docs/datasets-and-suites.md) | 全部 5 域 14 份数据集、17 个任务套件名单（含 `@2` 物理孔隔离套件）、五段样本规模与门控公式 |
+| [**数据集、套件与防泄漏协议明细**](docs/datasets-and-suites.md) | 全部 5 域 14 份数据集、19 个任务套件名单（含 4 个 `@2` 物理孔隔离套件）、五段样本规模与门控公式 |
 | [**外部 SOTA 基线总览与 38 篇文献**](benchmarks/external_baselines/README.md) | 四轨分类法、7 大方法家族、一键 Colab 复现与 38 篇核验参考文献（明细见 [`v1`](benchmarks/external_baselines/results/BENCHMARK_SUMMARY.md) / [`v2`](benchmarks/external_baselines/results_v2_control/BENCHMARK_SUMMARY.md)） |
-| [**V16 四路实跑法医审计与加固（2026-12-17）**](reports/v16-4runs-live-audit-2026-12-17.md) | 4 路跨领域控制实跑逐条法医复盘、10 项 P0–P2 系统级闭环修复与 V16 最终交付验证（历史复盘见 [`2026-12-15`](reports/v9-v14-evolution-audit-2026-12-15.md) / [`2026-12-11`](reports/colab-evolution-review-and-delivery-2026-12-11.md)） |
+| [**实跑法医审计与闭环加固（2026-12-17 / 12-18）**](reports/v16-4runs-live-audit-2026-12-18.md) | 跨领域控制实跑法医复盘与系统级闭环加固（历史复盘见 [`2026-12-17`](reports/v16-4runs-live-audit-2026-12-17.md) / [`2026-12-15`](reports/v9-v14-evolution-audit-2026-12-15.md) / [`2026-12-11`](reports/colab-evolution-review-and-delivery-2026-12-11.md)） |
 | [**VEEL 经验闭环与自进化设计**](docs/evolution-experience-veel.md) | 可验证经验闭环与内外循环机制（另见 [docs/evolution.md](docs/evolution.md) · [docs/architecture.md](docs/architecture.md) · [docs/new-domain.md](docs/new-domain.md)） |
 | [**5 大领域机理与变更记录**](CHANGELOG.md) | 版本演进日志；领域文档见 `src/ecogym/domains/{greenhouse,microcosm,aquatics,hydrology,bioreactor}/knowledge*.md` |
 
 ### 开发与验证
 
 ```bash
-make test                                              # 运行全量单元测试（1,264 项；缺外部数据依赖时自动跳过）
+make test                                              # 运行全量单元测试（1,554 项；缺外部数据依赖时自动跳过）
 make lint                                              # ruff 代码规范检查（0 错误）
 node --check src/ecogym/web/plugin/lib/client.js       # DSH 面板语法检查
 uv lock --check --offline                              # 依赖锁文件一致性校验

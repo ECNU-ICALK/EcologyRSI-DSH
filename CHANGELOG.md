@@ -25,8 +25,10 @@
   - **逐任务/逐格诊断、`Version × Task` 排行榜与退化笔记标注**：`pareto.py` 与 `evidence.py` 在 `archive/README.md` 与 `evidence/archive.md` 顶部渲染有界 `Version × Task` 绝对分数矩阵（标注各任务纪录保持者 `★`），在套件均值下方补报逐任务逐格相对在任与纪录保持者的最差差值，并对引入单任务退化（`< -0.02`）版本的笔记、`lessons.md` 与 `prior_runs.md` 自动附加未核实退化警示徽章；
   - **驱逐耗尽/停滞支系**：`build_island_table()` 与 `select_stepping_stone_parent()` 驱逐已耗尽（`children >= 2`）或停滞支系（`stagnant` 或 `>= 3` 负子代无正后代），杜绝死枝反复占位；
   - **动态暴露全部就绪内置 GPU/神经/表格训练器**：`discovery.py` 动态内省 `TRAINER_CATALOG` 与 `probe_capabilities(device)` 填充 `ready_builtin_trainers` 并在 `TASK_PROFILE.md` 给出精确调用契约，优先复用内置训练器而非重复安装重依赖。
-- **Colab Notebook 同步与可复现交付**：
-  - 双 V16 Colab Notebook（Mode A CPU C32 & Mode B GPU C16）100% 保留 V18/V19 安全加固（`SNAP_DIR`、`/tmp/dsh_web.log`、`/content/ecogym-*.tar.gz` 权限与清理、`concurrency=8`），将所有 `relay_stages=2` 套件配置的 `evolver_minutes` 同步提升至 `75.0`（确保每阶段 `>= 35m` 正常激活双阶段接力）；Mode B Cell 2 新增尽力而为可选 `pytabkit` 安装（开箱支持 `realmlp` 且下载异常不阻断环境构建）；基于 V20 源码提交可复现重建精简归档 `dist/ecogym-src-v16-final.tar.gz` 并同步双 Notebook `EXPECTED_SRC_SHA`。
+- **Colab Notebook 同步与最终全仓发布审阅**：
+  - 双 V16 Colab Notebook（Mode A CPU C32 & Mode B GPU C16）100% 保留 V18/V19 安全加固（`SNAP_DIR`、`/tmp/dsh_web.log`、`/content/ecogym-*.tar.gz` 权限与清理、`concurrency=8`），将所有 `relay_stages=2` 套件配置的 `evolver_minutes` 同步提升至 `75.0`（确保每阶段 `>= 35m` 正常激活双阶段接力）；Mode B Cell 2 新增尽力而为可选 `pytabkit` 安装（开箱支持 `realmlp` 且下载异常不阻断环境构建）；
+  - **发布前整体复核加固**：修复 `evolver.py:_resolve_frontier_blend_reference` 调用 `_judge_template_pre` 误吞 `Cancelled` 会话取消信号、`worker_main.py` 提取 `_resolve_max_seconds()` 修复 `max_seconds=None` 时回退 `time_budget_seconds` 并拒绝非有限/布尔值、同步 `cli.py` `--gen0-auto-repeats` 帮助文案与 V20 行为、将 3 处可选离线账本回放单测改为环境变量配置（清除全部本机路径）、更新 `README.md` 至 19 套基准（13 套 v2、4 套 `@2` 物理孔隔离）与 1,554 项单测基线；
+  - 全仓验证：`make test`（**1,554 项单测全部通过，0 失败 / 0 错误**）、`make lint`（0 错误）、`node --check src/ecogym/web/plugin/lib/{client,index}.js`（0 错误）、`uv lock --check --offline`（通过）、`worker_main.py` 独立零 `PYTHONPATH` 自检通过，并基于最终源码提交通过 `git archive | gzip -9n` 可复现重建精简归档 `dist/ecogym-src-v16-final.tar.gz` 与同步双 Colab Notebook `EXPECTED_SRC_SHA`。
 
 ## ecogym 0.6.0（2026-12-19 V19 全仓逐行深度审阅：沙箱/因果/评测/Mode B/进化/Web 与 Colab 全链路加固）
 

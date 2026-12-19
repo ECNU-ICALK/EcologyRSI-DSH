@@ -1976,6 +1976,22 @@ def _resolve_torch_seq_batch_size(n_train: int, device_type: str, config: Mappin
     return max(1, min(n_train, min(128, max(32, n_train // 16))))
 
 
+def _resolve_max_seconds(config: Mapping[str, Any]) -> float | None:
+    """Resolve optional positive finite training wall-time cap from ``max_seconds`` or ``time_budget_seconds``."""
+
+    for key in ("max_seconds", "time_budget_seconds"):
+        raw = config.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(val) and val > 0.0:
+            return val
+    return None
+
+
 def _fit_pytorch_tabm(
     x_train: np.ndarray, y_train: np.ndarray, *, device: str, seed: int, config: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -1990,8 +2006,7 @@ def _fit_pytorch_tabm(
     epochs = max(0, int(config.get("epochs", config.get("n_epochs", 80))))
     lr = float(config.get("lr", 2.5e-3))
     patience = max(1, int(config.get("patience", 8)))
-    raw_max_s = config.get("max_seconds", config.get("time_budget_seconds"))
-    max_seconds = float(raw_max_s) if (raw_max_s is not None and float(raw_max_s) > 0.0) else None
+    max_seconds = _resolve_max_seconds(config)
 
     # Strictly causal 15% tail validation holdout (zero future leakage into scaler or weights)
     n_rows = int(x.shape[0])
@@ -3707,8 +3722,7 @@ def _fit_sequence_estimator(
     patience = max(4, int(config.get("patience", 8)))
     bad_epochs = 0
     epochs_ran = 0
-    raw_max_s = config.get("max_seconds", config.get("time_budget_seconds"))
-    max_seconds = float(raw_max_s) if (raw_max_s is not None and float(raw_max_s) > 0.0) else None
+    max_seconds = _resolve_max_seconds(config)
     t_start = time.monotonic()
     for ep in range(epochs):
         if use_two_stage and ep == stage1_epochs:

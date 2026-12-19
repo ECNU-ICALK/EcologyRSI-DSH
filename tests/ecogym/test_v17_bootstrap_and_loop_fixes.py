@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -43,9 +44,8 @@ from ecogym.task.suite import SuiteGates
 
 from .helpers import synthetic_bench
 
-REAL_99C4_LEDGER = Path(
-    "/Users/jiezhou/.gemini/antigravity/brain/9460883b-791d-4dc9-9fda-d4a55e4c57e7/scratch/run-mode-a/ledger.sqlite3"
-)
+_REAL_99C4_ENV = os.environ.get("ECOGYM_V17_99C4_LEDGER", "").strip()
+REAL_99C4_LEDGER: Path | None = Path(_REAL_99C4_ENV) if _REAL_99C4_ENV else None
 CLIENT_JS = Path(__file__).resolve().parents[2] / "src" / "ecogym" / "web" / "plugin" / "lib" / "client.js"
 
 
@@ -263,8 +263,12 @@ class Bug3EpisodeHealthAndRetryTests(unittest.TestCase):
                     ledger=ledger,
                 ))
 
-    @unittest.skipUnless(REAL_99C4_LEDGER.is_file(), "real 99c4 scratch ledger not present")
+    @unittest.skipUnless(
+        REAL_99C4_LEDGER is not None and REAL_99C4_LEDGER.is_file(),
+        "set ECOGYM_V17_99C4_LEDGER to run optional offline 99c4 ledger replay",
+    )
     def test_real_99c4_g3_ledger_filters_only_two_zero_fallback_episodes(self) -> None:
+        assert REAL_99C4_LEDGER is not None
         with Ledger(REAL_99C4_LEDGER) as ledger:
             run_ids = sorted({ev.run_id for ev in ledger.events(kind="evolve_started")})
             self.assertTrue(run_ids)
