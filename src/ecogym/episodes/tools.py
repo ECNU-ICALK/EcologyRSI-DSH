@@ -78,6 +78,12 @@ SE_LADDER_C0 = 0.85  # base paired-SE multiplier (calibrated in 0.75-0.95)
 SE_LADDER_C1 = 0.30  # gentle logarithmic Ladder multiplier (calibrated in 0.25-0.35)
 SE_PRE_Z = 0.90  # pre-fold non-regression z-score (calibrated in 0.85-1.0)
 PRE_MAX_LOSS_CAP = 0.025  # hard drawdown cap on pre-fold noise tolerance (aligned with WALK_FORWARD_WINDOW_LOSS_CAP)
+PRE_BLOCK_REF = 30  # well-powered block count reference (n >= 30 uses base SE_PRE_Z; small n scales by 1/sqrt(n))
+PRE_SMALL_BLOCK_MAX_SCALE = 2.0  # upper bound on small-block 1/sqrt(n) scaling of pre-fold tolerance
+NON_TRIVIAL_START_SCORE = 0.01  # minimum start local score to treat start as a non-naive (~0.0) fallback anchor
+NAIVE_START_PRE_SOFT_FLOOR = -PRE_MAX_LOSS_CAP  # bounded pre-fold dip tolerance on naive (~0.0) start when WF is strong
+NAIVE_START_STRONG_WF_SCORE = 0.03  # minimum positive walk-forward score for naive-start small pre-fold blip relaxation
+SUBMISSION_TIE_TOL = 1e-4  # score tie tolerance within which higher probe_pass_rate wins before earliest -n
 SE_WINDOW_Z = 2.0  # sub-window drawdown multiplier on paired sub-window SE
 SE_HORIZON_Z = 2.5  # per-horizon drawdown multiplier on paired horizon SE
 PAIRED_SE_RESAMPLES = 250
@@ -962,17 +968,30 @@ def apply_probe_non_regression_guard(
     }
     if require_probes and updated.get("passed") and not eff_passed:
         updated["passed"] = False
-        updated["reason"] = "probe_regression_above_cap"
-        req_txt = (
-            f"低于门控要求 {eff_required:.1%}"
-            if eff_required is not None
-            else f"下降 {drop:.1%} > {drop_cap:.0%} 容忍度"
+        is_floor_shortfall = bool(
+            eff_required is not None
+            and cand_pr + 1e-9 < eff_required
+            and drop <= drop_cap + 1e-9
         )
-        warn = (
-            f"本地反事实探针未通过门控（{start_pr:.1%} -> {cand_pr:.1%}，{req_txt}），"
-            "已按 require_probes 非退步门控拦截替换；"
-            "请先修复已知未来控制变量符号响应与 1..h 累计路径特征后再提交。"
-        )
+        if is_floor_shortfall and eff_required is not None:
+            updated["reason"] = "probe_below_required_floor"
+            warn = (
+                f"本地反事实探针未达到最低要求（{cand_pr:.1%} < {eff_required:.1%}，起始模板 {start_pr:.1%}），"
+                "已按 require_probes 门控拦截替换；"
+                "请先修复已知未来控制变量符号响应与 1..h 累计路径特征后再提交。"
+            )
+        else:
+            updated["reason"] = "probe_regression_above_cap"
+            req_txt = (
+                f"低于门控要求 {eff_required:.1%}"
+                if eff_required is not None
+                else f"下降 {drop:.1%} > {drop_cap:.0%} 容忍度"
+            )
+            warn = (
+                f"本地反事实探针未通过门控（{start_pr:.1%} -> {cand_pr:.1%}，{req_txt}），"
+                "已按 require_probes 非退步门控拦截替换；"
+                "请先修复已知未来控制变量符号响应与 1..h 累计路径特征后再提交。"
+            )
         return updated, warn
     if drop > WALK_FORWARD_PROBE_WARN_DROP + SCORE_TOLERANCE:
         warn = (
@@ -1172,11 +1191,60 @@ def walk_forward_selection(
     else:
         eff_wf_margin = eff_mean_margin
 
+    eligible_blocks = int(diagnostic.get("eligible_blocks") or 0)
+    raw_pre_blocks = getattr(getattr(candidate_pre, "stage", None), "blocks", None)
+    pre_blocks = int(np.unique(raw_pre_blocks).size) if raw_pre_blocks is not None else 0
+    block_counts = [b for b in (eligible_blocks, pre_blocks) if b > 0]
+    eff_pre_blocks = min(block_counts) if block_counts else 0
+    if eff_pre_blocks > 0:
+        pre_block_scale = min(
+            PRE_SMALL_BLOCK_MAX_SCALE,
+            max(1.0, math.sqrt(float(PRE_BLOCK_REF) / float(eff_pre_blocks))),
+        )
+    else:
+        pre_block_scale = 1.0
+    eff_pre_z = SE_PRE_Z * pre_block_scale
     pre_floor = (
-        round(max(-PRE_MAX_LOSS_CAP, -SE_PRE_Z * se_pre), 6)
+        round(max(-PRE_MAX_LOSS_CAP, -eff_pre_z * se_pre), 6)
         if (has_pre_se and se_pre is not None)
         else WALK_FORWARD_PRE_FLOOR
     )
+
+    start_score = start.score()
+    is_naive_start = bool(
+        math.isfinite(start_score)
+        and start_score <= NON_TRIVIAL_START_SCORE
+        and math.isfinite(pre_base)
+        and pre_base <= NON_TRIVIAL_START_SCORE
+    )
+    cand_pr_for_pre = _probe_pass_rate(candidate_probes)
+    cand_probe_status_for_pre = (
+        str(candidate_probes.get("status") or "").strip().lower()
+        if isinstance(candidate_probes, Mapping)
+        else ""
+    )
+    min_req_for_pre = (
+        min(float(min_probe_pass_rate), CALIBRATED_PROBE_FLOOR)
+        if (min_probe_pass_rate is not None and float(min_probe_pass_rate) > 0.0)
+        else CALIBRATED_PROBE_FLOOR
+    )
+    probes_ok_for_naive_relax = bool(
+        candidate_probes is None
+        or cand_probe_status_for_pre in ("skipped_inactive", "not_declared")
+        or (cand_pr_for_pre is not None and cand_pr_for_pre + 1e-9 >= min_req_for_pre)
+    )
+    naive_start_pre_relaxed = False
+    if (
+        is_naive_start
+        and probes_ok_for_naive_relax
+        and math.isfinite(wf_score)
+        and math.isfinite(wf_delta)
+        and wf_score >= NAIVE_START_STRONG_WF_SCORE
+        and wf_delta + SCORE_TOLERANCE >= eff_wf_margin
+        and pre_floor > NAIVE_START_PRE_SOFT_FLOOR
+    ):
+        pre_floor = round(NAIVE_START_PRE_SOFT_FLOOR, 6)
+        naive_start_pre_relaxed = True
 
     pre_h_se: dict[int, float] = dict(pre_se_stats["horizons"])
     wf_h_caps: dict[int, float] = {}
@@ -1212,6 +1280,8 @@ def walk_forward_selection(
         "pre_score": round(pre_score, 4),
         "pre_start": round(pre_base, 4),
         "pre_delta": pre_delta,
+        **({"pre_blocks": pre_blocks} if pre_blocks > 0 else {}),
+        "pre_block_scale": round(pre_block_scale, 4),
         "pre_horizons": pre_h_deltas,
         "walk_forward_horizons": wf_h_deltas,
         "walk_forward_delta": wf_delta,
@@ -1236,6 +1306,7 @@ def walk_forward_selection(
         "passed": True,
         "reason": "passed",
         **({"pre_noise_tolerated": True} if pre_noise_tolerated else {}),
+        **({"naive_start_pre_relaxed": True} if (naive_start_pre_relaxed and pre_noise_tolerated) else {}),
     })
 
 
@@ -1920,26 +1991,12 @@ def find_unbatched_tabular_predict_in_files(sources: Mapping[str, str]) -> list[
     return []
 
 
-def runtime_blackbox_warnings(summary: Mapping[str, Any]) -> list[str]:
-    """Obfuscation-invariant runtime black-box diagnostics derived purely from judge execution telemetry."""
+def _resolve_warning_task_id(summary: Mapping[str, Any], task_id: str | None = None) -> str:
+    raw = task_id if task_id is not None else (summary.get("task_id") or summary.get("task") or "")
+    return str(raw).strip()
 
-    warnings: list[str] = []
-    # 1) 2-point synthetic length probe (64 vs 512 rows, 3 steps each, ratio >= 4.0 => real O(T^2))
-    qp = summary.get("quadratic_probe")
-    if isinstance(qp, Mapping) and qp.get("is_quadratic"):
-        ms_s = qp.get("ms_short")
-        ms_l = qp.get("ms_long")
-        ratio = qp.get("ratio")
-        timing = (
-            f"（64 行中位 {float(ms_s):.2f}ms → 512 行中位 {float(ms_l):.2f}ms，倍率 {float(ratio):.2f}× ≥ 4.0×）"
-            if all(isinstance(v, (int, float)) for v in (ms_s, ms_l, ratio))
-            else ""
-        )
-        warnings.append(
-            f"性能瓶颈告警（实测 O(T²) 推理复杂度）{timing}：单步预报耗时随历史长度近似线性增长，"
-            "在长隐藏期会显著拖慢或超时；请将单步推理改为仅截取最大滞后所需尾部窗口或 O(1) 增量状态更新。"
-        )
-    # 2) Unbatched tabular inference via runtime telemetry: tabular_calls / origins > len(targets)
+
+def _extract_unbatched_tabular(summary: Mapping[str, Any]) -> tuple[float, int, int, int] | None:
     tab_calls = summary.get("tabular_calls")
     stage_steps = summary.get("stage_steps")
     target_count = summary.get("target_count")
@@ -1956,9 +2013,41 @@ def runtime_blackbox_warnings(summary: Mapping[str, Any]) -> list[str]:
         and target_count > 0
         and (float(tab_calls) / float(stage_steps)) > float(target_count)
     ):
-        per_origin = float(tab_calls) / float(stage_steps)
+        return float(tab_calls) / float(stage_steps), tab_calls, stage_steps, target_count
+    return None
+
+
+def runtime_blackbox_warnings(summary: Mapping[str, Any], *, task_id: str | None = None) -> list[str]:
+    """Obfuscation-invariant runtime black-box diagnostics derived purely from judge execution telemetry."""
+
+    warnings: list[str] = []
+    eff_task = _resolve_warning_task_id(summary, task_id)
+    task_prefix = f"任务 `{eff_task}`，" if eff_task else ""
+    # 1) 2-point synthetic length probe (64 vs 512 rows, 3 steps each, ratio >= 4.0 => real O(T^2))
+    qp = summary.get("quadratic_probe")
+    if isinstance(qp, Mapping) and qp.get("is_quadratic"):
+        ms_s = qp.get("ms_short")
+        ms_l = qp.get("ms_long")
+        ratio = qp.get("ratio")
+        if all(isinstance(v, (int, float)) for v in (ms_s, ms_l, ratio)):
+            timing = (
+                f"（{task_prefix}64 行中位 {float(ms_s):.2f}ms → 512 行中位 {float(ms_l):.2f}ms，"
+                f"倍率 {float(ratio):.2f}× ≥ 4.0×）"
+            )
+        elif eff_task:
+            timing = f"（任务 `{eff_task}`）"
+        else:
+            timing = ""
         warnings.append(
-            f"性能告警（表格推理未批量化）：运行期实测每预测起点平均调用表格推理 {per_origin:.1f} 次"
+            f"性能瓶颈告警（实测 O(T²) 推理复杂度）{timing}：单步预报耗时随历史长度近似线性增长，"
+            "在长隐藏期会显著拖慢或超时；请将单步推理改为仅截取最大滞后所需尾部窗口或 O(1) 增量状态更新。"
+        )
+    # 2) Unbatched tabular inference via runtime telemetry: tabular_calls / origins > len(targets)
+    tab_info = _extract_unbatched_tabular(summary)
+    if tab_info is not None:
+        per_origin, tab_calls, stage_steps, target_count = tab_info
+        warnings.append(
+            f"性能告警（表格推理未批量化）：{task_prefix}运行期实测每预测起点平均调用表格推理 {per_origin:.1f} 次"
             f"（总计 {tab_calls} 次 / {stage_steps} 步 > 目标数 {target_count}）；"
             "请将同句柄特征合并成批量矩阵后调用 `predict_tabular`，多句柄优先用 `predict_tabular_batch` 合并往返。"
         )
@@ -1966,15 +2055,153 @@ def runtime_blackbox_warnings(summary: Mapping[str, Any]) -> list[str]:
     if summary.get("tsfm_dropoff") is True:
         first_calls = int(summary.get("tsfm_first_step_calls") or 0)
         warnings.append(
-            f"高危告警（运行期 TSFM 预热后中断）：第 1 步未缓存预热调用了 {first_calls} 次 `forecast_tsfm`，"
+            f"高危告警（运行期 TSFM 预热后中断）：{task_prefix}第 1 步未缓存预热调用了 "
+            f"{first_calls} 次 `forecast_tsfm`，"
             "但后续全部起点调用次数骤降为 0；请移除包含第 1 步预热耗时在内的延迟熔断开关，仅保留异常回退。"
         )
     # 4) Joint all-future-column perturbation check (max|Δy| == 0 on tasks with known_future_columns)
     fs = summary.get("future_sensitivity")
     if isinstance(fs, Mapping) and fs.get("checked") and fs.get("future_ignored"):
         warnings.append(
-            "已知未来特征未使用告警：对全部 `known_future_columns` 联合施加扰动后，"
+            f"已知未来特征未使用告警：{task_prefix}对全部 `known_future_columns` 联合施加扰动后，"
             "所有目标与时距的预测变化 max|Δy| = 0；请确认 `fit`/`forecast` 已正确接收并使用 `future` 参数。"
+        )
+    return warnings
+
+
+def aggregate_runtime_blackbox_warnings(
+    reports: Mapping[str, Mapping[str, Any]],
+    *,
+    include_future_sensitivity: bool = True,
+) -> list[str]:
+    """Deduplicate and task-label runtime black-box warnings across a multi-task report mapping."""
+
+    quad_hits: list[tuple[str, float | None, float | None, float | None]] = []
+    tab_hits: list[tuple[str, float, int, int, int]] = []
+    tsfm_hits: list[tuple[str, int]] = []
+    future_hits: list[str] = []
+
+    for raw_tid, rep in reports.items():
+        if not isinstance(rep, Mapping):
+            continue
+        tid = _resolve_warning_task_id(rep, str(raw_tid))
+        qp = rep.get("quadratic_probe")
+        if isinstance(qp, Mapping) and qp.get("is_quadratic"):
+            ms_s = qp.get("ms_short")
+            ms_l = qp.get("ms_long")
+            ratio = qp.get("ratio")
+            quad_hits.append((
+                tid,
+                float(ms_s) if isinstance(ms_s, (int, float)) else None,
+                float(ms_l) if isinstance(ms_l, (int, float)) else None,
+                float(ratio) if isinstance(ratio, (int, float)) else None,
+            ))
+        tab_info = _extract_unbatched_tabular(rep)
+        if tab_info is not None:
+            per_origin, tab_calls, stage_steps, target_count = tab_info
+            tab_hits.append((tid, per_origin, tab_calls, stage_steps, target_count))
+        if rep.get("tsfm_dropoff") is True:
+            tsfm_hits.append((tid, int(rep.get("tsfm_first_step_calls") or 0)))
+        if include_future_sensitivity:
+            fs = rep.get("future_sensitivity")
+            if isinstance(fs, Mapping) and fs.get("checked") and fs.get("future_ignored"):
+                future_hits.append(tid)
+
+    warnings: list[str] = []
+    if len(quad_hits) == 1:
+        tid, ms_s, ms_l, ratio = quad_hits[0]
+        warnings.extend(
+            runtime_blackbox_warnings(
+                {
+                    "quadratic_probe": {
+                        "is_quadratic": True,
+                        **({"ms_short": ms_s} if ms_s is not None else {}),
+                        **({"ms_long": ms_l} if ms_l is not None else {}),
+                        **({"ratio": ratio} if ratio is not None else {}),
+                    }
+                },
+                task_id=tid or None,
+            )
+        )
+    elif len(quad_hits) > 1:
+        ordered = sorted(
+            quad_hits,
+            key=lambda item: (
+                -(item[3] if item[3] is not None else -1.0),
+                -(item[2] if item[2] is not None else -1.0),
+                item[0],
+            ),
+        )
+        per_task_parts: list[str] = []
+        for tid, _ms_s, _ms_l, ratio in ordered[:8]:
+            label = f"`{tid}`" if tid else "未命名任务"
+            per_task_parts.append(f"{label} {ratio:.2f}×" if ratio is not None else label)
+        if len(ordered) > 8:
+            per_task_parts.append(f"等共 {len(ordered)} 个任务")
+        w_tid, w_ms_s, w_ms_l, w_ratio = ordered[0]
+        worst_txt = (
+            f"；最严重 `{w_tid}` 64 行中位 {w_ms_s:.2f}ms → 512 行中位 {w_ms_l:.2f}ms（{w_ratio:.2f}×）"
+            if (w_ms_s is not None and w_ms_l is not None and w_ratio is not None)
+            else ""
+        )
+        warnings.append(
+            f"性能瓶颈告警（实测 O(T²) 推理复杂度，影响 {len(ordered)} 个任务："
+            f"{'、'.join(per_task_parts)}{worst_txt}）：单步预报耗时随历史长度近似线性增长，"
+            "在长隐藏期会显著拖慢或超时；请将单步推理改为仅截取最大滞后所需尾部窗口或 O(1) 增量状态更新。"
+        )
+
+    if len(tab_hits) == 1:
+        tid, _per_origin, tab_calls, stage_steps, target_count = tab_hits[0]
+        warnings.extend(
+            runtime_blackbox_warnings(
+                {"tabular_calls": tab_calls, "stage_steps": stage_steps, "target_count": target_count},
+                task_id=tid or None,
+            )
+        )
+    elif len(tab_hits) > 1:
+        ordered_tab = sorted(tab_hits, key=lambda item: (-item[1], item[0]))
+        parts = [f"`{tid}` {po:.1f}次/步" for tid, po, *_ in ordered_tab[:8]]
+        if len(ordered_tab) > 8:
+            parts.append(f"等共 {len(ordered_tab)} 个任务")
+        warnings.append(
+            f"性能告警（表格推理未批量化，影响 {len(ordered_tab)} 个任务：{'、'.join(parts)}）："
+            "请将同句柄特征合并成批量矩阵后调用 `predict_tabular`，多句柄优先用 `predict_tabular_batch` 合并往返。"
+        )
+
+    if len(tsfm_hits) == 1:
+        tid, first_calls = tsfm_hits[0]
+        warnings.extend(
+            runtime_blackbox_warnings(
+                {"tsfm_dropoff": True, "tsfm_first_step_calls": first_calls},
+                task_id=tid or None,
+            )
+        )
+    elif len(tsfm_hits) > 1:
+        ordered_tsfm = sorted(tsfm_hits, key=lambda item: (-item[1], item[0]))
+        parts = [f"`{tid}`({fc}次)" for tid, fc in ordered_tsfm[:8]]
+        if len(ordered_tsfm) > 8:
+            parts.append(f"等共 {len(ordered_tsfm)} 个任务")
+        warnings.append(
+            f"高危告警（运行期 TSFM 预热后中断，影响 {len(ordered_tsfm)} 个任务：{'、'.join(parts)}）："
+            "第 1 步未缓存预热调用了 `forecast_tsfm`，但后续全部起点调用次数骤降为 0；"
+            "请移除包含第 1 步预热耗时在内的延迟熔断开关，仅保留异常回退。"
+        )
+
+    if len(future_hits) == 1:
+        warnings.extend(
+            runtime_blackbox_warnings(
+                {"future_sensitivity": {"checked": True, "future_ignored": True}},
+                task_id=future_hits[0] or None,
+            )
+        )
+    elif len(future_hits) > 1:
+        parts = [f"`{tid}`" for tid in sorted(future_hits)[:8]]
+        if len(future_hits) > 8:
+            parts.append(f"等共 {len(future_hits)} 个任务")
+        warnings.append(
+            f"已知未来特征未使用告警（影响 {len(future_hits)} 个任务：{'、'.join(parts)}）："
+            "对全部 `known_future_columns` 联合施加扰动后，所有目标与时距的预测变化 max|Δy| = 0；"
+            "请确认 `fit`/`forecast` 已正确接收并使用 `future` 参数。"
         )
     return warnings
 
@@ -1990,10 +2217,11 @@ def builtin_submission_audit(
     scalar_only: bool = False,
     program: Path | None = None,
     files: Mapping[str, str] | None = None,
+    task_id: str | None = None,
 ) -> list[str]:
     """Deterministic local-check warnings surfaced directly to the inner agent on evaluate_local/submit."""
 
-    warnings: list[str] = list(runtime_blackbox_warnings(summary))
+    warnings: list[str] = list(runtime_blackbox_warnings(summary, task_id=task_id))
     del program, files
     if start_digest and digest and digest == start_digest:
         warnings.append(
@@ -2137,6 +2365,64 @@ def run_audit_hook(
         return [], "hooks/audit_submission.py output must be a JSON list"
     cleaned = [str(item).strip()[:HOOK_WARNING_CHARS] for item in parsed[:HOOK_MAX_WARNINGS] if str(item).strip()]
     return cleaned, None
+
+
+class _SubmissionRankKey:
+    """Pairwise comparable submission rank key with ``SUBMISSION_TIE_TOL`` probe tie-breaking."""
+
+    __slots__ = ("cand_score", "neg_n", "probe_pass_rate", "wf_score")
+
+    def __init__(self, wf_score: float, cand_score: float, probe_pass_rate: float, neg_n: int) -> None:
+        self.wf_score = wf_score if math.isfinite(wf_score) else float("-inf")
+        self.cand_score = cand_score if math.isfinite(cand_score) else float("-inf")
+        self.probe_pass_rate = probe_pass_rate if math.isfinite(probe_pass_rate) else -1.0
+        self.neg_n = int(neg_n)
+
+    def _cmp(self, other: _SubmissionRankKey) -> int:
+        wf_diff = self.wf_score - other.wf_score
+        if math.isfinite(wf_diff) and abs(wf_diff) > SUBMISSION_TIE_TOL + SCORE_TOLERANCE:
+            return 1 if wf_diff > 0.0 else -1
+        if not math.isfinite(wf_diff) and self.wf_score != other.wf_score:
+            return 1 if self.wf_score > other.wf_score else -1
+        cand_diff = self.cand_score - other.cand_score
+        if math.isfinite(cand_diff) and abs(cand_diff) > SUBMISSION_TIE_TOL + SCORE_TOLERANCE:
+            return 1 if cand_diff > 0.0 else -1
+        if not math.isfinite(cand_diff) and self.cand_score != other.cand_score:
+            return 1 if self.cand_score > other.cand_score else -1
+        lhs = (self.probe_pass_rate, self.wf_score, self.cand_score, self.neg_n)
+        rhs = (other.probe_pass_rate, other.wf_score, other.cand_score, other.neg_n)
+        return (lhs > rhs) - (lhs < rhs)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _SubmissionRankKey):
+            return NotImplemented
+        return self._cmp(other) == 0
+
+    def __lt__(self, other: object) -> bool:
+        if not isinstance(other, _SubmissionRankKey):
+            return NotImplemented
+        return self._cmp(other) < 0
+
+    def __le__(self, other: object) -> bool:
+        if not isinstance(other, _SubmissionRankKey):
+            return NotImplemented
+        return self._cmp(other) <= 0
+
+    def __gt__(self, other: object) -> bool:
+        if not isinstance(other, _SubmissionRankKey):
+            return NotImplemented
+        return self._cmp(other) > 0
+
+    def __ge__(self, other: object) -> bool:
+        if not isinstance(other, _SubmissionRankKey):
+            return NotImplemented
+        return self._cmp(other) >= 0
+
+    def __repr__(self) -> str:
+        return (
+            f"_SubmissionRankKey(wf={self.wf_score!r}, cand={self.cand_score!r}, "
+            f"probe={self.probe_pass_rate!r}, neg_n={self.neg_n!r})"
+        )
 
 
 class EpisodeTools:
@@ -2801,6 +3087,7 @@ class EpisodeTools:
                 "auto_workspace_ratchet": True,
                 "local": summary,
                 "local_selection": selection,
+                **({"probes": local_probes} if local_probes is not None else {}),
             }
         return None
 
@@ -3005,15 +3292,33 @@ class EpisodeTools:
         with self._lock:
             return dict(self._best_passing_eval) if self._best_passing_eval is not None else None
 
-    def _rank_key(self, item: dict[str, Any]) -> tuple[float, float, int]:
+    def _has_nontrivial_start(self) -> bool:
+        """Whether start is healthy AND strictly above naive persistence (> NON_TRIVIAL_START_SCORE)."""
+
+        if self.start is None or not self.start.get("healthy"):
+            return False
+        score = self._start_local_score()
+        return score is not None and score > NON_TRIVIAL_START_SCORE
+
+    def _item_scores(self, item: Mapping[str, Any]) -> tuple[float, float, float, int]:
         sel = item["local_selection"]
-        if self.selection_policy == WALK_FORWARD_SELECTION:
-            return (
-                float(sel.get("walk_forward_score", sel["candidate_score"])),
-                float(sel["candidate_score"]),
-                -int(item["n"]),
-            )
-        return (float(sel["candidate_score"]), float(sel["candidate_score"]), -int(item["n"]))
+        cand_score = float(sel["candidate_score"])
+        wf_score = (
+            float(sel.get("walk_forward_score", cand_score))
+            if self.selection_policy == WALK_FORWARD_SELECTION
+            else cand_score
+        )
+        raw_pr = sel.get("probe_pass_rate")
+        if isinstance(raw_pr, (int, float)) and not isinstance(raw_pr, bool) and math.isfinite(float(raw_pr)):
+            pr = float(raw_pr)
+        else:
+            parsed = _probe_pass_rate(item.get("probes"))
+            pr = float(parsed) if parsed is not None else -1.0
+        return wf_score, cand_score, pr, -int(item["n"])
+
+    def _rank_key(self, item: dict[str, Any]) -> _SubmissionRankKey:
+        wf_score, cand_score, pr, neg_n = self._item_scores(item)
+        return _SubmissionRankKey(wf_score, cand_score, pr, neg_n)
 
     def replaces_start(self, item: dict[str, Any]) -> bool:
         """Whether the submission passed the replacement policy at the time of its local check."""
@@ -3068,25 +3373,49 @@ class EpisodeTools:
         if left <= 0 or left > window:
             return None
         self.rescue_triggered = True
-        has_valid_start = bool(self.start is not None and self.start.get("healthy"))
+        has_healthy_start = bool(self.start is not None and self.start.get("healthy"))
+        start_score = self._start_local_score() if has_healthy_start else None
+        has_valid_start = self._has_nontrivial_start()
         custom = self.root / "harness" / "hooks" / "rescue.md"
         if custom.is_file() and not custom.is_symlink():
             try:
                 text = custom.read_text(encoding="utf-8", errors="replace").strip()[:1500]
                 if text:
-                    anchor = ("（注：当前存在有效起始模板保底，未替换时默认按起始模板评分，不会记 0 分。）\n"
-                              if has_valid_start else "")
+                    if has_valid_start and start_score is not None:
+                        anchor = (
+                            f"（注：当前存在有效非朴素起始模板保底（本地 {start_score:+.4f}），"
+                            "未替换时默认按起始模板评分，不会记 0 分。）\n"
+                        )
+                    elif has_healthy_start:
+                        score_txt = f"（本地 {start_score:+.4f}）" if start_score is not None else ""
+                        anchor = (
+                            f"（警告：当前起始模板为朴素/低分基线{score_txt}，"
+                            "若未提交合格方案，回退至起始模板得分将接近 0 分！"
+                            "请优先将双折 walk_forward 为正且通过探针的最佳已验证模型提交锁定。）\n"
+                        )
+                    else:
+                        anchor = ""
                     return f"[预算告急救援 · 剩 {left / 60:.1f} 分钟]\n{anchor}{text}"
             except OSError:
                 pass
-        if has_valid_start:
+        if has_valid_start and start_score is not None:
             return (
-                f"[预算告急救援 · 剩 {left / 60:.1f} 分钟] 尚无通过替换条件的合格提交（当前自动保底使用起始模板，"
-                "不会记 0 分）。请立即停止开放式探索：若工作区有尚未检验的潜力改动，先调一次 evaluate_local 确认，"
+                f"[预算告急救援 · 剩 {left / 60:.1f} 分钟] 尚无通过替换条件的合格提交"
+                f"（当前自动保底使用起始模板，本地 {start_score:+.4f}，不会记 0 分）。"
+                "请立即停止开放式探索：若工作区有尚未检验的潜力改动，先调一次 evaluate_local 确认，"
                 "仅当 local_selection.passed 为 true 时立即 submit 锁定（复用缓存、零额外耗时）；"
                 "未过替换门槛切勿额外调用 submit，直接用 note 记录关键多窗结果与死路"
                 "（evaluate_local 快照已自动归档供提取），"
                 "并立即写出中文最终回复。"
+            )
+        if has_healthy_start:
+            score_txt = f"（本地 {start_score:+.4f}）" if start_score is not None else ""
+            return (
+                f"[预算告急救援 · 剩 {left / 60:.1f} 分钟] 尚无合格提交，"
+                f"且当前起始模板仅为朴素/近零基线{score_txt}——若不提交，回退到起始模板将只得约 0 分！"
+                "请立即停止开放式探索：优先恢复你已验证、双折 walk_forward 为正且通过本地反事实探针的最佳模型，"
+                "调用 evaluate_local 确认覆盖率与替换条件后立刻 submit 锁定（复用缓存、零额外耗时）；"
+                "切勿空手退出回退到 ~0.0 朴素基线。锁定后用 note 记录要点并写出中文最终回复。"
             )
         return (
             f"[预算告急救援 · 剩 {left / 60:.1f} 分钟] 尚无合格提交且无有效起始模板保底！"
@@ -3107,6 +3436,7 @@ class EpisodeTools:
             summary, selection, start_digest=start_digest, digest=digest,
             start_cells=start_local.get("cells"), start_score=start_local.get("score"),
             scalar_only=scalar_only, program=program,
+            task_id=getattr(getattr(self.bench, "task", None), "id", None),
         )
         hook = self.root / "harness" / "hooks" / "audit_submission.py"
         hook_error: str | None = None
@@ -3114,7 +3444,9 @@ class EpisodeTools:
             final = self.final()
             enriched_sel = {
                 **selection,
-                "has_valid_start": bool(self.start is not None and self.start.get("healthy")),
+                "has_valid_start": self._has_nontrivial_start(),
+                "has_healthy_start": bool(self.start is not None and self.start.get("healthy")),
+                "start_local_score": self._start_local_score(),
                 "scored_now": final["n"] if final is not None else ("start" if self.start is not None else None),
                 "evaluations_count": self.evaluations,
                 "unique_evaluations": len(self._unique_eval_digests),
@@ -3169,6 +3501,7 @@ class EpisodeTools:
                     "auto_ratchet": True,
                     "local": summary,
                     "local_selection": selection,
+                    **({"probes": local_probes} if local_probes is not None else {}),
                 }
                 if (self._best_passing_eval is None
                         or self._rank_key(cand) > self._rank_key(self._best_passing_eval)):
@@ -3315,6 +3648,13 @@ class EpisodeTools:
             ):
                 detail = (f"：双折平均增益 {selection['walk_forward_delta']:+.4f}，"
                           f"至少需要 {eff_mean_margin:g}")
+            elif reason == "probe_below_required_floor":
+                c_pr = selection.get("probe_pass_rate")
+                req_pr = selection.get("required_probe_pass_rate")
+                if isinstance(c_pr, (int, float)) and isinstance(req_pr, (int, float)):
+                    detail = f"：本地反事实探针未达到最低要求（{c_pr:.1%} < {req_pr:.1%}）"
+                else:
+                    detail = "：本地反事实探针未达到最低要求"
             elif reason == "probe_regression_above_cap":
                 c_pr = selection.get("probe_pass_rate")
                 s_pr = selection.get("start_probe_pass_rate")
@@ -3350,22 +3690,27 @@ class EpisodeTools:
                 **({"wrap_up_notice": wrap_up} if wrap_up else {})}
 
     def final(self) -> dict[str, Any] | None:
-        """Pick a qualifying submission under the recorded policy."""
+        """Pick a qualifying submission under the recorded policy.
+
+        Within ``SUBMISSION_TIE_TOL`` (1e-4) on ``(walk_forward_score, candidate_score)``, prefers
+        higher counterfactual ``probe_pass_rate`` before breaking remaining ties by earliest ``-n``.
+        """
 
         passing = [item for item in self.submissions if self.replaces_start(item)]
+        if not passing:
+            return None
         if self.selection_policy == SINGLE_WINDOW_SELECTION:
-            return passing[-1] if passing else None
+            return passing[-1]
+        scored = [(item, self._item_scores(item)) for item in passing]
         if self.selection_policy == WALK_FORWARD_SELECTION:
-            return max(
-                passing,
-                key=lambda item: (
-                    item["local_selection"].get("walk_forward_score", item["local_selection"]["candidate_score"]),
-                    item["local_selection"]["candidate_score"],
-                    -item["n"],
-                ),
-                default=None,
-            )
-        return max(passing, key=lambda item: (item["local_selection"]["candidate_score"], -item["n"]), default=None)
+            best_wf = max(s[0] for _, s in scored)
+            wf_tied = [(item, s) for item, s in scored if best_wf - s[0] <= SUBMISSION_TIE_TOL + SCORE_TOLERANCE]
+            best_cand = max(s[1] for _, s in wf_tied)
+            cand_tied = [(item, s) for item, s in wf_tied if best_cand - s[1] <= SUBMISSION_TIE_TOL + SCORE_TOLERANCE]
+            return max(cand_tied, key=lambda pair: (pair[1][2], pair[1][0], pair[1][1], pair[1][3]))[0]
+        best_cand = max(s[1] for _, s in scored)
+        cand_tied = [(item, s) for item, s in scored if best_cand - s[1] <= SUBMISSION_TIE_TOL + SCORE_TOLERANCE]
+        return max(cand_tied, key=lambda pair: (pair[1][2], pair[1][1], pair[1][3]))[0]
 
     def keep_start(self, reason: str) -> dict[str, Any]:
         """Explicitly declare that the healthy starting template should be kept after investigation."""
@@ -3434,12 +3779,14 @@ class EpisodeTools:
 
 __all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "HEADROOM_MARGIN_SCALE", "LADDER_FREE_EVALS",
            "LADDER_MAX_PENALTY", "LADDER_STEP_PENALTY", "LOCAL_SELECTION_POLICIES", "MIN_PRACTICAL_GAIN",
-           "MIN_REPLACE_MARGIN", "PAIRED_SE_RESAMPLES", "PRE_MAX_LOSS_CAP", "REPLACE_MARGIN", "ROLLING_SELECTION",
+           "MIN_REPLACE_MARGIN", "NAIVE_START_PRE_SOFT_FLOOR", "NAIVE_START_STRONG_WF_SCORE",
+           "NON_TRIVIAL_START_SCORE", "PAIRED_SE_RESAMPLES", "PRE_BLOCK_REF", "PRE_MAX_LOSS_CAP",
+           "PRE_SMALL_BLOCK_MAX_SCALE", "REPLACE_MARGIN", "ROLLING_SELECTION",
            "SE_HORIZON_Z", "SE_LADDER_C0", "SE_LADDER_C1", "SE_PRE_Z", "SE_WINDOW_Z",
-           "SINGLE_WINDOW_SELECTION", "WALK_FORWARD_HORIZON_CAP", "WALK_FORWARD_MEAN_MARGIN",
+           "SINGLE_WINDOW_SELECTION", "SUBMISSION_TIE_TOL", "WALK_FORWARD_HORIZON_CAP", "WALK_FORWARD_MEAN_MARGIN",
            "WALK_FORWARD_PRE_FLOOR", "WALK_FORWARD_PROBE_DROP_CAP", "WALK_FORWARD_PROBE_WARN_DROP",
            "WALK_FORWARD_SELECTION", "WALK_FORWARD_WINDOW_LOSS_CAP",
-           "EpisodeTools", "StartCache", "apply_probe_non_regression_guard",
+           "EpisodeTools", "StartCache", "aggregate_runtime_blackbox_warnings", "apply_probe_non_regression_guard",
            "build_probe_scenario", "builtin_submission_audit",
            "detect_tsfm_latency_kill_switch", "effective_replace_margin", "find_tsfm_latency_kill_switch_fn",
            "find_tsfm_latency_kill_switch_in_files", "find_unbatched_tabular_predict_in_files",
