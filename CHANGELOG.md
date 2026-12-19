@@ -1,5 +1,40 @@
 # Changelog
 
+## ecogym 0.6.0（2026-12-19 V19 全仓逐行深度审阅：沙箱/因果/评测/Mode B/进化/Web 与 Colab 全链路加固）
+
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；在 V18 基础上完成覆盖全仓 8 个模块域的 100% 逐行深度审阅与闭环修复（共落地 8 组源码修复 + 4 项 Colab 安全/持久化加固与 8 套 V19 专项回归测试，升级 `LOADER_VERSION = "ecogym.loaders/5"` 并扩展至 19 套内置基准）：
+
+- **核心协议、内核、评测与物理隔离加固**（`protocol/views.py`、`kernel/{ledger,fs}.py`、`evaluation/{harness,probes,suite}.py`、`task/{isolation,suite}.py`、`arena/genome.py`、`solvers/base.py`、`harness/seed/template/ecotk/features.py`、`data/catalog.py`）：
+  - `Origins.future_known(..., allowed_roles=...)` 严格对 `self._known_future_roles` 取交集，彻底堵死 `known_future_roles` 为空时的未来列泄漏旁路；
+  - `Ledger` 新增 `_harden_sqlite_files()`（以 `O_CREAT|O_EXCL|O_NOFOLLOW` `0o600` 预创建并全生命周期将 `.sqlite3`/`-wal`/`-shm`/`-journal` 锁定为 `0o600`）与 `Ledger.checkpoint(mode)`；`kernel/fs.py` 为安全打开补加 `O_NONBLOCK` 并将全部 `OSError` 规整为 `CopyError`；
+  - `evaluation/{harness,probes}.py` 在 `np.clip` 前将 `+/-inf` 保留为 `np.nan` 以施加缺测罚分 `MISSING_PENALTY = -1.0`，`Bench.__init__` 对空/非有限校准目标保护 `SCALE_FLOOR`；`_predict_streaming_predictor` 按 episode 独立深拷贝并顺序推进全历史行（覆写步前克隆、基线步无污染推进），`deepcopy` 失败时显式抛 `RuntimeError`；`evaluate_probe_gate` 严格模式对 `failed`/未达标/失败探针名 fail-closed；
+  - `task/isolation.py` 对 `strict_disjoint=True` 的多 episode 或未解析单元 fail-closed，按数据池命名空间隔离物理单元，免除非严格 `@1` 套件自检同时持续拦截 `@1 -> @2` 物理单元走私；`task/suite.py` 修正单侧置信水平文案；
+  - `arena/genome.py` 修正 `int` 轴线性与对数映射返回 `int` 及 `edit_from_dict` 校验；`solvers/base.py` 校验 `Genome.from_dict` `Mapping` 字段；`ecotk/features.py:time_of_day` 改用时间差除 `Timedelta(hours=1)` 原生兼容 pandas 3.1 任意时间精度；`data/catalog.py` 升级 `LOADER_VERSION = "ecogym.loaders/5"` 自动失效 V19 之前缓存的水域帧。
+- **领域包与 `@2` 多域物理隔离套件扩展**（`domains/hydrology/{__init__,expert}.py`、`domains/hydrology/suites/world_model_{4,5}domain_v2.toml`、`domains/aquatics/{fetch,loader,expert}.py`、`domains/greenhouse/{loader,control_expert}.py`）：
+  - 新增 `ecology.world_model.4domain@2`（8 训 / 10 留）与 `ecology.world_model.5domain@2`（10 训 / 11 留）绑定微宇宙 `@2` 物理孔严格零交集任务卡，全仓内置套件增至 **19 套**（保留 `@1` 历史兼容）；
+  - `aquatics/fetch.py` 补充 `wind_speed_unit=ms` 修复风速 3.6× 单位错位；`aquatics/loader.py` 消除 `generate_synoptic_nwp_vintages` 全回合 `np.nanmax` 未来泄漏（改用物理晴空包络上限实现严格切片不变性）、将 `compute_storm_flow_flag` 与 `compute_aquatic_event_flag` 升级为严格因果扩张分位数并要求相邻日步长 `diff == 1`、修复 Parquet V1/V2 全空 `RLE_DICTIONARY` 页解码 `IndexError` 与微负 GRIB 降水噪声截零；
+  - `aquatics/expert.py` 按有效 `(op, col, eff_past)` 去重以保留 `h=1` 跨列差分并消歧特征命名；`hydrology/expert.py` 对精确节点命中短路避免 `0.0 * NaN` 污染；`greenhouse/{loader,control_expert}.py` 钳位 Tetens 公式避开 `-237.3 °C` 极点并在诊断中标记越界原始温度。
+- **回合运行时、沙箱与工具链加固**（`episodes/{tools,sandbox,predictor_runner,agent,judge,trajectory,export,gateway,providers,governor,search}.py`）：
+  - `tools.py:run_audit_hook` 改用最小白名单环境变量（零宿主 API Key 泄漏）与 `start_new_session=True` + 退出/超时无条件 `killpg`；`EpisodeTools._selection` 全路径透传 `candidate_probes` 与 `min_probe_pass_rate` 使朴素起点前折放宽真正受探针约束；
+  - `sandbox.py` 为 macOS Seatbelt 封堵 `/private/var/tmp` 并切换为默认拒绝写白名单；`UserIsolationBackend` 硬化 `ledger.sqlite3`/`-wal`/`-shm`/`-journal`（`0o600`）与 `trajectories/`/`harnesses/`（`0o700`）并纳入 `verify_isolation()` 与启动自检；`BubblewrapBackend` 保留并重建受遮蔽软链（兼容轻量运行期桩对象）；
+  - `predictor_runner.py` 与 `_HOOK_RUNNER` 在 `exec_module` 前注册 `sys.modules` 修复 `from __future__ import annotations` + `@dataclass`/`deepcopy`；`agent._stop` 与 `judge._Program.close` 无条件清理整个进程组；`judge._extract_reply_matrix` 拒绝 `+/-Infinity` 防止溢出被裁剪为有限值；
+  - `trajectory.py` 与 `export.py` 准确归因 `auto_workspace_check` 与 `auto_workspace_ratchet`；`gateway.py` 修复含 SSE 心跳/usage 块的 `assemble()` 回复拼接及 `degenerate_graceful_stop` 分片分隔符；`providers.py` 丢弃 `reasoning` 字段并展开 `~`；`governor.py` 按对象身份弹栈；`search.py` 保护 EuropePMC 映射字段并为 arXiv 限流锁接入取消事件。
+- **Mode B 模型代理、工作进程与按需获取加固**（`episodes/models/{worker_main,broker,client_shim,artifacts,acquire,config}.py`）：
+  - `worker_main.py` 全面清理 JSON 输出中的非有限 `NaN`/`Inf`（`allow_nan=False`），修复 `_causal_impute_1d` 首段因果填充、跨批次独立性非有限/OOM 检测、独立制品 `future_columns` 透传、跨 TabM/RealMLP/RidgeMLP/GBDT 统一的 `action_monotonicity` 屏蔽持久化、GBDT `best_it > 0` 判定、空批短路以及 `RevIN` 符号保持分母 / `nsm_ude_pulse` 有序时距 / `TiRex-2` 未配对协变量 / `tabicl_v2` 真实设备记录；
+  - `broker.py` 与 `client_shim.py` 补齐 `predict_sequence`/`predict_artifact` 列对齐与 `future_columns` 透传、修正 `_history_columns` 后对齐键与自定义预测器位置参数绑定，并将预执行算力槽等待超时（`_ComputeSlotWaitTimeoutError`）与预热熔断解耦；
+  - `artifacts.py` 拒绝将预训练 `MODEL_CATALOG` ID 混入 `trainers` 声明；`acquire.py` 为长/清洗修订名追加确定性 SHA-256 后缀并拒绝 0 文件权重替换；`config.py` 加锁同步 `ModelToolsContext.ensure_broker` 与 `release_http_session`。
+- **进化器、主循环与进化情报分析闭环修复**（`evolution/{evolver,loop,verify,relay,fold,process,ensemble,pareto,evidence,experience,playbook,discovery}.py`）：
+  - `evolver.py` 修复无季节特征表格制品推理维度、停滞垫脚石保留在任壳体、活跃 `[agent]` 选项变更检测、7 处宽泛 `except Exception` 前补全 `except Cancelled: raise`、`task_diagnostics` 透传、自定义制品 `dict` 未来输入与 `CONTROL_BLIND` `NaN` 保留、`_transplant_template` 回测保留及 `model_artifacts.md` 文件锁原子写入；
+  - `verify.py`/`loop.py`/`relay.py`/`fold.py`/`process.py`/`ensemble.py` 修复增量刷新合并（不覆盖 Gen 0 多复本）、训练回合 `EpisodeConfig.context` 补齐 `require_probes`、`holdout_leakage` 索引接力与剪枝候选、引导步 `generation=1` 与单调模型上下文、接力 `select_finalists` 任务并集与 `min_delta`/`task_cap` 透传、阶段续跑 `stage_seen` 去重、引导笔记归属隔离、`ThreadPoolExecutor` 异常取消、按时间序聚合 `ensemble_scores` 及在任模型监视刷新；
+  - `pareto.py`/`evidence.py`/`experience.py`/`playbook.py`/`discovery.py` 修复不可哈希 AST 切片（如 `df[["a", "b"]] = 0.0`）崩溃、统一 Mode B 运行时家族表、过滤跨代/非有限目标与按轮去重分时距归因、修正 HDA 直接在任 `decision_delta` 与对比转录本实体化、补强 `experience.py` 缩进恢复/未解析代码双轨扫描与多步长单位 YAML 时距键、`playbook.py` 跳过 `timeout_contaminated` 并按时间顺序继承历史条目、`discovery.py` 覆盖引导步 `prior_search_broken` 与 `search_unavailable`/损坏 gzip 容错。
+- **服务层、CLI、DSH Web 代理与前端修复**（`service.py`、`cli.py`、`web/__init__.py`、`web/plugin/lib/{index,client}.js`）：
+  - `index.js` 在上游断流时及时销毁下游未结束响应（消除 JSON/SSE 永久挂起）并严格校验点段规整后的 `/api/ecogym` 前缀及 `new URL()` 异常处理；
+  - `client.js` 修复 `Scoreboard` 对象型 `harness` 字段提取、Gen 1 引导毕业轮进化器页回退、`useResource` 并发竞态序号保护、后端重启/切换自动失效缓存、`TaskEvolutionMatrix` 重复候选去重、`ready` 状态暴露「重新启动后端」按钮，并在面板中置顶收录 `@2` 四/五域套件；
+  - `service.py` 在 `episode()` 孤立判定前同步读模型、`close()` 有界等待在途 `start_evolution()` 并落盘中断状态、`resume_stopped()` 监视最新在任模型；`web/__init__.py` 修正 `status()` 路径与类型防护并以 `0o600` 原子替换写入 `dsh-plugin.json`；`cli.py` 修复 `episode run`/`runs`/`verify`/`expert answer`/`expert note` 的 `--json` 输出一致性。
+- **Colab Notebook 安全加固与可复现交付**：
+  - 双 V16 Colab Notebook（Mode A CPU C32 & Mode B GPU C16）落地全部 4 项安全与持久化修复：`DSH_WEB_LOG`（`/tmp/dsh_web.log`）改用 `os.open(..., O_WRONLY|O_CREAT|O_TRUNC, 0o600)` + `os.fchmod` 创建并纳入 Cell 3 `ecogym-agent` 隔离金丝雀；`SNAP_DIR` 在创建与 `_sync_backup()` 中强制 `0o700` 并纳入金丝雀探针；同步后将 `/content/ecogym-*.tar.gz` 锁为 `0o600`、临时打包改在 `0o700` 目录内配合 `try/finally` 清理、`TOKEN_FILE` 与 `WEB_URL_FILE` 经 `os.open(..., 0o600)` + `os.fchmod` 无竞态写入；Cell 4 保活循环在 `ecogym serve` 退出 `break` 前执行最终 `sync_fn()` 同步；同步升级至 `19/19` 套件校验与 V19 可复现归档 `dist/ecogym-src-v16-final.tar.gz`；
+  - 新增 8 套 V19 回归测试（`test_v19_{core_data_eval,domains,episodes_runtime,episodes_models,evolver,evolution_loop,evolution_intel,surface_web}_fixes.py`），同步更新 `docs/datasets-and-suites.md` 至 19 套内置基准；全仓 `tests` 单元测试（含 pandas 3.1 运行时验证）、`uvx ruff@0.16.7 check` 与 `node --check` 全部通过（0 失败 / 0 错误）。
+
 ## ecogym 0.6.0（2026-12-19 V18 沙箱安全闭环、数据交错、进化门控与 Mode B 全链路根因修复）
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 4 路 V17 真实运行 SQLite 账本深度审计，完成沙箱隔离防逃逸、微宇宙物理孔轮询交错、内循环诚实救援与小块校准、死胡同与 Playbook 归因修复、Mode B 自定义训练与动态获取闭环、复用指纹与小套件分层采纳门控，以及双 V16 Colab Notebook 安全加固与可复现归档交付：

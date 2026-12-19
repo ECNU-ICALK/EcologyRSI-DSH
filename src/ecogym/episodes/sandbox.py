@@ -692,7 +692,7 @@ class BubblewrapBackend:
         # ``logs`` needs nothing here, as for the agent (``confine_agent``)
         if not self.available():
             raise SandboxUnavailable("bubblewrap (bwrap) is not available on this Linux host")
-        links = tuple(dict.fromkeys([*runtime.links, *self._argv_links(argv)]))
+        links = tuple(dict.fromkeys([*getattr(runtime, "links", ()), *self._argv_links(argv)]))
         cmd = [*self._base_args(list(runtime.python_roots), [program_dir], unshare_net=True, links=links), "--", *argv]
         profile_path.write_text(" ".join(cmd) + "\n", encoding="utf-8")
         return cmd
@@ -702,7 +702,7 @@ class BubblewrapBackend:
         # ``logs`` needs nothing here: masking a path with a tmpfs does not affect descriptors already open on it
         if not self.available():
             raise SandboxUnavailable("bubblewrap (bwrap) is not available on this Linux host")
-        links = tuple(dict.fromkeys([*runtime.links, *self._argv_links(argv)]))
+        links = tuple(dict.fromkeys([*getattr(runtime, "links", ()), *self._argv_links(argv)]))
         cmd = [*self._base_args(list(runtime.read_roots), [episode_dir], unshare_net=False, links=links), "--", *argv]
         profile_path.write_text(" ".join(cmd) + "\n", encoding="utf-8")
         return cmd
@@ -733,12 +733,13 @@ class BubblewrapBackend:
             *([artifact_dir] if artifact_dir is not None else []),
             *([acq_dir] if acq_dir is not None else []),
         ]))
-        extra_links = tuple(symlinks(runtime.model_python)) if runtime.model_python is not None else ()
+        model_py = getattr(runtime, "model_python", None)
+        extra_links = tuple(symlinks(model_py)) if model_py is not None else ()
         if artifact_dir is not None:
             extra_links = (*extra_links, *symlinks(artifact_dir))
         if acq_dir is not None:
             extra_links = (*extra_links, *symlinks(acq_dir))
-        links = tuple(dict.fromkeys([*runtime.links, *extra_links, *self._argv_links(argv)]))
+        links = tuple(dict.fromkeys([*getattr(runtime, "links", ()), *extra_links, *self._argv_links(argv)]))
         base = self._base_args(reads, [work_dir], unshare_net=True, links=links)
         gpu_ok = bool(allow_gpu and nvidia_devices_accessible())
         if gpu_ok:

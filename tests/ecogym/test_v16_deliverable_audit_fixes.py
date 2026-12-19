@@ -140,14 +140,17 @@ class TestCPUReviewFixes(unittest.TestCase):
         dec_reg = compare_suite(pairs_reg, gates, "item1_reg", deterministic=True)
         self.assertFalse(dec_reg.adopted, dec_reg)
 
-        # Tiny negative dip (-0.0005 -> interval[0] < 0) without any task >= min_delta -> below_practical_delta
-        deltas_tiny = [-0.0005, 0.0, 0.0, 0.003, 0.003, 0.003, 0.003, 0.003]
+        # Tiny dips inside PARETO_TIE (-0.0004 > -0.0005) making interval[0] < 0 with no task >= min_delta
+        # must stay below_practical_delta deterministically across float/BLAS builds.
+        deltas_tiny = [-0.0004, -0.0004, -0.0004, 0.003, 0.003, 0.003, 0.003, 0.003]
         pairs_tiny = [
             TaskPair(f"t{i}", (_make_eval_scale(bench, SCORED_STAGE, 0.20 + d),), (inc,))
             for i, d in enumerate(deltas_tiny)
         ]
         dec_tiny = compare_suite(pairs_tiny, gates, "item1_tiny", deterministic=True)
+        self.assertLess(dec_tiny.interval[0], 0.0)
         self.assertFalse(dec_tiny.adopted, dec_tiny)
+        self.assertEqual(dec_tiny.reason, "below_practical_delta")
 
     def test_item2_dead_ends_excludes_clean_positive_below_practical_delta_microstep(self) -> None:
         view = {
@@ -1379,14 +1382,16 @@ class TestV16ColabDeliverableFixes(unittest.TestCase):
         return "".join(nb["cells"][idx].get("source", []))
 
     def test_colab_six_hardening_fixes_and_v2_suite_configs(self) -> None:
-        # Docs catalog parity (14 datasets / 17 suites including @2 well-disjoint protocol)
+        # Docs catalog parity (14 datasets / 19 suites including @2 well-disjoint protocol)
         docs_catalog = (self.REPO_ROOT / "docs" / "datasets-and-suites.md").read_text(encoding="utf-8")
         for expected_doc in (
             "14 份内置数据集",
-            "17 个任务套件",
+            "19 个任务套件",
             "microcosm_algae_b1_2026_v2_disjoint",
             "microcosm_algae_b2_2026_v2_disjoint",
             "ecology.control.cross_domain@2",
+            "ecology.world_model.4domain@2",
+            "ecology.world_model.5domain@2",
             "microcosm.control.world_model@2",
         ):
             self.assertIn(expected_doc, docs_catalog)
@@ -1440,18 +1445,59 @@ class TestV16ColabDeliverableFixes(unittest.TestCase):
 
             # @2 microcosm disjoint suites wired into Cell 4 DOMAIN_EVOLVE_CFGS and verified in Cell 3
             self.assertIn('"ecology.control.cross_domain@2"', c4)
+            self.assertIn('"ecology.world_model.4domain@2"', c4)
+            self.assertIn('"ecology.world_model.5domain@2"', c4)
             self.assertIn('"microcosm.control.world_model@2"', c4)
             self.assertIn('"ecology.control.cross_domain@2" in suites_local', c3)
+            self.assertIn('"ecology.world_model.4domain@2" in suites_local', c3)
+            self.assertIn('"ecology.world_model.5domain@2" in suites_local', c3)
             self.assertIn('"microcosm.control.world_model@2" in suites_local', c3)
             self.assertIn("ecogym.episodes.models.worker_main", c3)
-            # All-5-domain readiness check requires all 17 suites (zero stale 15-suite check)
+            # All-5-domain readiness check requires all 19 suites (zero stale 15/17-suite check)
             if label == "mode_a":
-                self.assertIn('int(_rdy_info.get("total", 0)) >= 17', c2)
+                self.assertIn('int(_rdy_info.get("total", 0)) >= 19', c2)
                 self.assertNotIn('int(_rdy_info.get("total", 0)) >= 15', c2)
+                self.assertNotIn('int(_rdy_info.get("total", 0)) >= 17', c2)
                 self.assertNotIn("15/15", c2)
+                self.assertNotIn("17/17", c2)
             else:
-                self.assertIn('int(rdy_j.get("total", 0)) >= 17', c3)
+                self.assertIn('int(rdy_j.get("total", 0)) >= 19', c3)
                 self.assertNotIn('int(rdy_j.get("total", 0)) >= 15', c3)
+                self.assertNotIn('int(rdy_j.get("total", 0)) >= 17', c3)
+
+            # V19 P0 #1: DSH_WEB_LOG created race-free with os.open(..., 0o600) + os.fchmod and probed in canary
+            self.assertNotIn("DSH_WEB_LOG.write_text(", c3)
+            self.assertIn("os.open(str(DSH_WEB_LOG), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)", c3)
+            self.assertIn("'/tmp/dsh_web.log'", c3)
+            self.assertIn("('/tmp/dsh_web.log', 'BLOCKED')", c3)
+
+            # V19 P0 #2: SNAP_DIR locked 0o700 on creation and inside _sync_backup(), plus probed in canary
+            self.assertGreaterEqual(c3.count("os.chmod(SNAP_DIR, 0o700)"), 2)
+            self.assertIn(f"'{expected_snap}'", c3)
+            self.assertIn(f"({expected_snap!r}, 'BLOCKED')", c3)
+
+            # V19 P1 #3: /content/ecogym-*.tar.gz locked 0o600, temp packing in 0o700 dir with try/finally,
+            # and race-free os.open(..., 0o600) + os.fchmod for TOKEN_FILE & WEB_URL_FILE
+            self.assertIn('glob("ecogym-*.tar.gz")', c1)
+            self.assertIn('glob("ecogym-*.tar.gz")', c2)
+            self.assertIn("0o600", c1)
+            self.assertNotIn('Path("/tmp/ecogym-data-all5.tar.gz")', c2 if label == "mode_a" else c3)
+            self.assertIn("tempfile.mkdtemp(", c2 if label == "mode_a" else c3)
+            self.assertIn("os.chmod(tmp_pack_dir, 0o700)", c2 if label == "mode_a" else c3)
+            self.assertIn("finally:", c2 if label == "mode_a" else c3)
+            self.assertNotIn("TOKEN_FILE.write_text(", c3)
+            self.assertNotIn("WEB_URL_FILE.write_text(", c3)
+            self.assertIn("_write_secret_file(TOKEN_FILE,", c3)
+            self.assertIn("_write_secret_file(WEB_URL_FILE,", c3)
+            self.assertIn("os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)", c3)
+            self.assertIn("os.fchmod(fh.fileno(), 0o600)", c3)
+
+            # V19 P2 #17: Cell 4 keepalive invokes sync_fn() before break on ecogym serve exit
+            idx_exit = c4.find("if srv is None or srv.poll() is not None:")
+            idx_break = c4.find("break", idx_exit)
+            self.assertGreater(idx_exit, 0, f"{label} Cell 4 missing serve exit check")
+            self.assertGreater(idx_break, idx_exit)
+            self.assertIn("sync_fn()", c4[idx_exit:idx_break], f"{label} Cell 4 must call sync_fn() before break")
 
         self.assertEqual(len(shas), 1, f"Mode A and Mode B EXPECTED_SRC_SHA diverged: {shas}")
         expected_sha = next(iter(shas))
@@ -1559,6 +1605,8 @@ class TestV16ColabDeliverableFixes(unittest.TestCase):
             self.assertIn("src/ecogym/task/isolation.py", names)
             self.assertIn("src/ecogym/domains/microcosm/suites/control_world_model_v2.toml", names)
             self.assertIn("src/ecogym/domains/microcosm/suites/cross_domain_control_v2.toml", names)
+            self.assertIn("src/ecogym/domains/hydrology/suites/world_model_4domain_v2.toml", names)
+            self.assertIn("src/ecogym/domains/hydrology/suites/world_model_5domain_v2.toml", names)
 
 
 if __name__ == "__main__":

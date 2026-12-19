@@ -58,7 +58,12 @@ from ecogym.domains.hydrology.expert import _integrate_inflow_volume_mcm
 from ecogym.domains.hydrology.loader import SEC_PER_DAY_TO_MCM
 from ecogym.evaluation.harness import Bench
 from ecogym.solvers.base import Genome
-from ecogym.task.isolation import check_suite_physical_isolation, uses_strict_physical_isolation
+from ecogym.task.isolation import (
+    check_suite_physical_isolation,
+    dev_physical_units,
+    sealed_physical_units,
+    uses_strict_physical_isolation,
+)
 from ecogym.task.spec import task_spec
 from ecogym.task.suite import check_suite, suite_spec
 
@@ -334,9 +339,19 @@ class V19DomainsFixesTests(unittest.TestCase):
                 self.assertAlmostEqual(s2.gates.probe_regression_tol, 0.02)
                 self.assertAlmostEqual(s2.gates.max_diagnostic_violation_rate or 0.0, 0.05)
 
-                # Confirm legacy @1 indeed had isolation violations (justifying @2)
-                v1_violations = check_suite_physical_isolation(s1.train, s1.holdout, suite_id=s1.id)
-                self.assertGreaterEqual(len(v1_violations), 5)
+                # Confirm legacy @1 indeed shared train/holdout physical wells (justifying @2),
+                # stays exempt from self-only strict enforcement, and is blocked if smuggled into @2 holdout
+                self.assertFalse(uses_strict_physical_isolation((*s1.train, *s1.holdout)))
+                s1_train_dev = set().union(*(dev_physical_units(r) for r in s1.train))
+                s1_hold_dev = set().union(*(dev_physical_units(r) for r in s1.holdout))
+                self.assertGreater(len(s1_train_dev & s1_hold_dev), 0)
+                s2_train_dev = set().union(*(dev_physical_units(r) for r in s2.train))
+                s2_hold_dev = set().union(*(dev_physical_units(r) for r in s2.holdout))
+                s2_sealed = set().union(*(sealed_physical_units(r) for r in (*s2.train, *s2.holdout)))
+                self.assertEqual(s2_train_dev & s2_hold_dev, set())
+                self.assertEqual((s2_train_dev | s2_hold_dev) & s2_sealed, set())
+                smuggle_violations = check_suite_physical_isolation(s1.train, s2.holdout, suite_id="smuggle")
+                self.assertTrue(smuggle_violations, f"Expected @1 train -> {sid_v2} holdout smuggling to be blocked")
 
     # ---- Fix 2 [P1]: Open-Meteo wind_speed_unit=ms ----
 

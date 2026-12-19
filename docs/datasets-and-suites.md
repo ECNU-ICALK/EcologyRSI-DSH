@@ -1,6 +1,6 @@
 # 数据集、任务套件与防泄漏评测协议明细
 
-本文档收纳 `ecogym` 全部 **5 大生态领域、14 份内置数据集（4 份 v1 预测 + 10 份 v2 可控世界模型，含微宇宙 `@2` 物理孔严格零交集协议）与 17 个任务套件**的完整规格、时间/任务/物理单元三重防泄漏切分与三层评测门控细则。
+本文档收纳 `ecogym` 全部 **5 大生态领域、14 份内置数据集（4 份 v1 预测 + 10 份 v2 可控世界模型，含微宇宙 `@2` 物理孔严格零交集协议）与 19 个任务套件**的完整规格、时间/任务/物理单元三重防泄漏切分与三层评测门控细则。
 
 ---
 
@@ -55,19 +55,21 @@
 
 ---
 
-## 3. 全部 17 个内置任务套件（训练 / 留出与门控）
+## 3. 全部 19 个内置任务套件（训练 / 留出与门控）
 
 进化仅在 `train` 集合上迭代，结束后在未见过的 `holdout`（含跨领域原生 LODO 零样本未见域）与封存期上一次性配对验证；`task/isolation.py` 与账本自动阻断跨套件留出及跨运行/制品物理单元走私泄漏。
 
 ### 3.1 v2 可控生态世界模型套件
 
-共 11 个套件（含 2 个微宇宙 `@2` 物理孔严格零交集套件），全部默认启用反事实探针（`require_probes = true`）与裁剪前诊断违约率 `≤ 5%` 硬门控：
+共 13 个套件（含 4 个微宇宙 `@2` 物理孔严格零交集套件），全部默认启用反事实探针（`require_probes = true`）与裁剪前诊断违约率 `≤ 5%` 硬门控：
 
 | 任务套件 ID | 规模（训 / 留） | 训练任务（`train`） | 留出任务（`holdout`） | 统计与物理门控 |
 | --- | --- | --- | --- | --- |
 | `ecology.control.cross_domain@2`（v2 双域联合·**`@2` 物理孔隔离推荐**） | **8 / 4** | 温室 4 隔间 + 微宇宙 `@2` 4 物理孔隔离折（`B1/B2_POOLED`、`B1/B2_OOD_A`） | `Sonoma`、`Automatoes`、`microcosm.b1/b2.control@2:B1/B2_OOD_B` | 符号秩 95% + 探针 + 诊断≤5% + 物理孔零交集 |
-| `ecology.world_model.5domain@1`（旗舰·5 域 LODO） | **10 / 11** | 温室×2 + 微宇宙 OOD×2 + NEON 湖×2 + ResOpsUS×2 + USGS 1h 河流×2 | 10 域内 OOD + **原生 LODO 域** `bioreactor.jena.aeration@1` | 符号秩 95% + 探针 + 诊断≤5% |
-| `ecology.world_model.4domain@1`（Config A·4 域 LODO） | **8 / 10** | 温室×2 + 微宇宙 OOD×2 + NEON 湖×2 + ResOpsUS×2 | 8 域内 OOD + **2 原生 LODO 未见域**（`bioreactor`、`usgs`） | 符号秩 95% + 探针 + 诊断≤5% |
+| `ecology.world_model.5domain@2`（旗舰·5 域 LODO·**`@2` 物理孔隔离推荐**） | **10 / 11** | 温室×2 + 微宇宙 `@2` OOD×2 + NEON 湖×2 + ResOpsUS×2 + USGS 1h 河流×2 | 10 域内 OOD（含微宇宙 `@2` 物理孔隔离）+ **原生 LODO 域** `bioreactor.jena.aeration@1` | 符号秩 95% + 探针 + 诊断≤5% + 物理孔零交集 |
+| `ecology.world_model.4domain@2`（Config A·4 域 LODO·**`@2` 物理孔隔离推荐**） | **8 / 10** | 温室×2 + 微宇宙 `@2` OOD×2 + NEON 湖×2 + ResOpsUS×2 | 8 域内 OOD（含微宇宙 `@2` 物理孔隔离）+ **2 原生 LODO 未见域**（`bioreactor`、`usgs`） | 符号秩 95% + 探针 + 诊断≤5% + 物理孔零交集 |
+| `ecology.world_model.5domain@1`（旗舰·5 域 LODO·`@1` 兼容） | **10 / 11** | 温室×2 + 微宇宙 `@1` OOD×2 + NEON 湖×2 + ResOpsUS×2 + USGS 1h 河流×2 | 10 域内 OOD + **原生 LODO 域** `bioreactor.jena.aeration@1` | 符号秩 95% + 探针 + 诊断≤5% |
+| `ecology.world_model.4domain@1`（Config A·4 域 LODO·`@1` 兼容） | **8 / 10** | 温室×2 + 微宇宙 `@1` OOD×2 + NEON 湖×2 + ResOpsUS×2 | 8 域内 OOD + **2 原生 LODO 未见域**（`bioreactor`、`usgs`） | 符号秩 95% + 探针 + 诊断≤5% |
 | `ecology.control.cross_domain@1`（v2 双域联合·`@1` 兼容） | **8 / 4** | 温室 4 隔间 + 微宇宙 `@1` 4 池化/OOD 折 | `Sonoma`、`Automatoes`、`B1_OOD_B`、`B2_OOD_B` | 符号秩 95% + 探针 + 诊断≤5% |
 | `greenhouse.control.climate@1`（v2 温室） | **8 / 2** | 2018 4 隔间 + 2019 4 隔间 | 高动态 `Sonoma`、`Automatoes` | 符号秩 95% + 探针 + 诊断≤5% |
 | `greenhouse.control.compact@1`（v2 温室精简） | **4 / 2** | 2018 `AiCU/DeepGreens` + 2019 `AICU/Digilog` | 高动态 `Sonoma`、`Automatoes` | 配对 t 95% + 探针 + 诊断≤5% |

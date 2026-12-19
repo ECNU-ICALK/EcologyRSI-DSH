@@ -1143,8 +1143,11 @@ class ArtifactTests(unittest.TestCase):
                 )
                 manifest = {
                     "schema": MODEL_TOOLS_MANIFEST_SCHEMA,
-                    "pretrained": [{"alias": "tsfm_a", "model_id": "chronos3_cov", "params": {"context_length": 256}}],
-                    "trainers": [{"alias": "tab_a", "model_id": "tabicl_v2"}],
+                    "pretrained": [
+                        {"alias": "tsfm_a", "model_id": "chronos3_cov", "params": {"context_length": 256}},
+                        {"alias": "tab_a", "model_id": "tabicl_v2"},
+                    ],
+                    "trainers": [{"alias": "seq_a", "model_id": "patchtst_revin"}],
                     "artifacts": [{"alias": "art_a", "digest": art["digest"], "kind": "sequence_forecaster"}],
                 }
                 pred_code = (
@@ -1170,11 +1173,13 @@ class ArtifactTests(unittest.TestCase):
 
                 self.assertEqual(
                     validate_model_tools_manifest(
-                        manifest, allowed_models=["chronos3_cov", "tabicl_v2"], forbidden_tasks=["holdout_1"]
+                        manifest,
+                        allowed_models=["chronos3_cov", "tabicl_v2", "patchtst_revin"],
+                        forbidden_tasks=["holdout_1"],
                     ),
                     [],
                 )
-                errs = validate_model_tools_manifest(manifest, allowed_models=["chronos3_cov"])
+                errs = validate_model_tools_manifest(manifest, allowed_models=["chronos3_cov", "patchtst_revin"])
                 self.assertTrue(any("tabicl_v2" in e for e in errs))
                 leak_errs = validate_model_tools_manifest(manifest, forbidden_tasks=["train_task_1"])
                 self.assertTrue(any("forbidden" in e for e in leak_errs))
