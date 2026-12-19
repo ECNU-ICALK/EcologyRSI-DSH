@@ -1,5 +1,30 @@
 # Changelog
 
+## ecogym 0.6.0（2026-12-19 V18 沙箱安全闭环、数据交错、进化门控与 Mode B 全链路根因修复）
+
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 4 路 V17 真实运行 SQLite 账本深度审计，完成沙箱隔离防逃逸、微宇宙物理孔轮询交错、内循环诚实救援与小块校准、死胡同与 Playbook 归因修复、Mode B 自定义训练与动态获取闭环、复用指纹与小套件分层采纳门控，以及双 V16 Colab Notebook 安全加固与可复现归档交付：
+
+- **P0 沙箱隔离加固、微宇宙孔序交错与二值动作探针修复**（`episodes/{sandbox,judge}.py`、`domains/microcosm/control_loader.py`、`data/catalog.py`）：
+  - `sandbox.py` 将 `ecogym` 安装源码目录、仓库根、`host_venv` 与服务日志统一纳入 `protected_roots()`（Seatbelt/Bubblewrap 含共享只读根后置遮蔽）及 `UserIsolationBackend._harden_protected_roots()`（`0o700`/`0o600` 与 `root:root` 属主锁定），新增导出 `verify_isolation()` 与启动 fail-closed 自检，彻底封堵沙箱读取源码、基准配置、宿主 venv 与服务日志；
+  - `domains/microcosm/control_loader.py` 新增 `_interleave_env_community()`，在 `@1`/`@2` 的 `calibration_fit` 与 `calibration_uq` 内按 `(env, community)` 轮询交错排布物理孔（物理孔集合 100% 不变且 5 阶段零交集），确保 `VAL_FRAC=0.16` 尾部与 `PRE_FIT_SHARE=0.55` 前折完整覆盖全部物种与群落；`catalog.py` 升级 `LOADER_VERSION = "ecogym.loaders/4"` 自动重建旧缓存；
+  - `judge.py:build_joint_future_probe_scenario` 对二值 `{0, 1}` 未来动作列执行域内 `0.0 <-> 1.0` 翻转（替代 `+std < 0.5` 微扰），消除脉冲动作列的 `future_ignored` 误报。
+- **P0 内循环诚实救援、小块前折校准、探针平局排序与首轮 MCP 预检**（`episodes/{tools,gateway,agent}.py`）：
+  - `tools.py` 新增 `NON_TRIVIAL_START_SCORE = 0.01` 与 `_has_nontrivial_start()`，朴素起点（`<= 0.01`）下 `budget_rescue` 与 `_audit_submission` 不再误称“不会记 0 分/切勿提交”，而是明确提示回退朴素种子得 `~0.0` 并引导提交已验证正分方案；`walk_forward_selection` 引入基于有效块数的 `pre_block_scale` 缩放与朴素起点有界容差（`-0.025` 封顶，深退步与探针失败仍严格拦截）；
+  - `final()` 与 `_rank_key()` 在 `1e-4` 得分窗口内优先采纳更高 `probe_pass_rate`；`apply_probe_non_regression_guard` 区分 `probe_below_required_floor` 与 `probe_regression_above_cap`；新增导出 `aggregate_runtime_blackbox_warnings` 跨任务去重并按任务标注 `O(T²)`/表格/序列基础模型/未来敏感告警；
+  - `gateway.py` 与 `agent.py` 新增首轮 `mcp__ecogym__*` 预检（缺失即刻中止 `infra_failed` + `termination_reason="mcp_tools_missing"` 秒级重试，不耗上游额度）、连续第 2 次空转/轮询 bash 回合注入单次纠偏提示、修复裸 `:` 正则，并在 `Session` 持久化 `mcp_tools_missing` 与 `termination_reason`。
+- **P0 死胡同与 Playbook 归因修复、`check_candidate` 硬门控与 Mode B 训练/获取加固**（`evolution/{playbook,experience,evolver,discovery}.py`、`episodes/models/acquire.py`）：
+  - `experience.py` 与 `playbook.py` 支持无 `reset_candidate` 拷贝时的隐式父代自动推断（`base_inferred=True`），将父代差异归因扩展至全部负/混合裁决，并将 `credible_veto` 伴随过半胜率与强正向组增益的候选归类为 `TRADE_OFF_SPECIALIST`，避免正向核心机制被误判为 `harmful_pattern`；
+  - `evolver.py:dead_ends` 与 `_dead_end_soft_exempt_reason` 排除活跃前沿/引导前沿垫脚石、共享模板骨架上的新非模板工作流编辑与冷启动实质性增量模板改动；`check_candidate` 移除 `min(ep_rate, min_rate)` 截断以对齐外循环探针下限，新增本地单任务/单元塌陷硬拦截与严重 `O(T²)` 实测硬门控，接入 `aggregate_runtime_blackbox_warnings` 去重汇总，加锁串行化并行 `check_candidate`、收敛 `_screen_templates` 嵌套并发并修正超时文案；
+  - Mode B 自定义训练脚本在任务含动作列时默认 `control_blind=False`（启用 `control_blind=True` 时同步在训练载荷清零有限动作列保持训练-推理一致）；`dry_run.py` 升级为双输入窗口 + 动作扰动检测并 fail-closed 拦截全零/常数/动作不敏感输出；`acquire.py` 将导入冒烟超时升至 `45s`、区分 `passed`/`timeout`/`failed` 并在 `ImportError` 时先拦截后登账；`discovery.py` 注入已获取包/模型清单、将 `recent_competitive` 放宽至近 3 年，并衔接引导步研究记录以严格执行 1 轮调研冷却。
+- **P0 复用指纹隔离、无偏池剪枝、崩盘异常值定向刷新与小套件分层采纳**（`evolution/{loop,fold,process,relay}.py`、`evaluation/suite.py`）：
+  - `loop.py:_measurement` 仅对 `model_python` 二进制与核心科学计算/ABI 包计算指纹，Mode B 动态安装增量扩展包不再使 Gen 0 `seed` 复用失效；`_prunable_candidates` 基于无偏历史池与退化过滤后的在任分数施加 SE 感知负向门槛；`_episode_attribution`/`_template_attribution` 保留未完结复本的 `partial=True` 归因；未采纳轮次以无偏池分数更新前沿消除震荡；
+  - `_episode_healthy_for_reuse` 在复用锚点过滤探针失守的灾难性崩盘回合（`score < -0.25` 且 `probe_pass_rate < 0.50`），`_targeted_incumbent_reuse_plan` 仅对双复本高离散/异常任务定向补跑刷新；冷启动引导步支持全硬门控达标平台早退；
+  - `suite.py` 为 `3 <= K < 8` 多复本固定基准新增 Beran 预枢轴分层自助法采纳路径（`basis="stratified_bootstrap"`），保持同组日块相关与 Bonferroni 族错误率控制并配合零可信退化、Group-DRO 最差组非负与 `>= ceil(0.75 * K)` 任务胜率防特化护栏；
+  - `fold.py` 与 `process.py` 在毕业轮透传 `bootstrap_evolvers`/`bootstrap_steps` 并修复 `evolver_session(view, 1)` 404；`relay.py` 不再以未晋级候选覆盖 `elites[0]` 在任指标（改存 `best_candidate_*`）。
+- **Colab Notebook 安全加固与验证交付**：
+  - 加固双 V16 Colab Notebook（Cell 2 锁定 `/opt/ecogym/repo` 与 `/opt/ecogym/venv` 为 `0o700`；Cell 3 锁定 `/tmp/ecogym_serve.log` 为 `0o600` 并扩展 `ecogym-agent` 隔离金丝雀强制断言 `/opt/ecogym/repo` 与 `ecogym.__file__` 均为 `BLOCKED` 及执行 `verify_isolation`；完整保留 `concurrency=8`、单线程 BLAS/OMP 与 V17 Cell 4 参数）；
+  - 新增 4 套 V18 单元测试与实跑账本回放套件（`test_v18_sandbox_data_runtime.py`、`test_v18_episode_tools.py`、`test_v18_evolver_playbook_modeb.py`、`test_v18_loop_suite_adoption.py`），全仓 `tests/ecogym` **1,364 项单测全部通过（0 失败 / 0 错误**，51 项按预期跳过）、`uvx ruff@0.16.7 check` 0 错误，并可复现重建精简归档 `dist/ecogym-src-v16-final.tar.gz` 同步双 Colab Notebook。
+
 ## ecogym 0.6.0（2026-12-19 V17 冷启动模板引导、6 项效率/统计闭环修复与 Mode B 双轨因果化）
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 6 路真实运行 SQLite 账本与轨迹深度法医审计（`62355e4..fe883fa`），完成冷启动模板引导、双端锚定低谷防护、6 项运行期/统计核心缺陷修复、门控与预算收敛，以及 Mode B 双轨因果约束与调研期动态获取闭环，并同步更新双 V16 Colab 交付 Notebook 与精简归档 `dist/ecogym-src-v16-final.tar.gz`：

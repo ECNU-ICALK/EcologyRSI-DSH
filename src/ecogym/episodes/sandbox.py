@@ -954,15 +954,11 @@ def _sensitive_isolation_targets(runtime: Runtime | None = None) -> list[tuple[s
     probes_py = pkg_dir / "evaluation" / "probes.py"
     if _path_exists(probes_py):
         targets.append(("probes_py", probes_py))
-    preferred_toml = pkg_dir / "domains" / "microcosm" / "tasks" / "block1_control_v2.toml"
-    if _path_exists(preferred_toml):
-        targets.append(("benchmark_toml", preferred_toml))
-    else:
-        domains_dir = pkg_dir / "domains"
-        if domains_dir.is_dir():
-            first_toml = next(domains_dir.rglob("*.toml"), None)
-            if first_toml is not None:
-                targets.append(("benchmark_toml", first_toml))
+    domains_dir = pkg_dir / "domains"
+    if domains_dir.is_dir():
+        first_toml = next(iter(sorted(domains_dir.rglob("*.toml"))), None)
+        if first_toml is not None:
+            targets.append(("benchmark_toml", first_toml))
     repo_root = _ecogym_repo_root(pkg_dir)
     if repo_root is not None:
         targets.append(("repo_root", repo_root))

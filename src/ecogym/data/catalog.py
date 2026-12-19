@@ -20,7 +20,7 @@ from .frame import Frame, _frame_digest, _readonly
 from .loaders import LOADERS, source_files
 from .spec import ColumnSpec, DatasetSpec, load_dataset_spec
 
-LOADER_VERSION = "ecogym.loaders/3"
+LOADER_VERSION = "ecogym.loaders/4"
 _SPECS: dict[str, DatasetSpec] = {}
 
 
