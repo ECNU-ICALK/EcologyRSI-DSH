@@ -1868,7 +1868,7 @@ class Evolution:
 
         if generation <= 0 or generation >= self.config.generations:
             return False
-        if not self.config.auto_fast_track:
+        if self.config.template_fast_track or not self.config.auto_fast_track:
             return False
         eligible, _ = self._auto_fast_track_state(view)
         return eligible

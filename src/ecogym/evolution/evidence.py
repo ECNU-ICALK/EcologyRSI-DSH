@@ -817,10 +817,10 @@ def _collect_archive_task_cell_intel(
     prior_best_by_gen: dict[int, dict[str, dict[str, Any]]] = {}
     running_best: dict[str, dict[str, Any]] = {}
 
-    if incumbent and incumbent in task_scores and task_scores[incumbent]:
-        inc_lbl = names_by_digest.get(incumbent) or incumbent[:12]
-        for tid, sc in task_scores[incumbent].items():
-            running_best[tid] = {"label": inc_lbl, "digest": incumbent, "score": sc, "generation": 0}
+    if seed_digest and seed_digest in task_scores and task_scores[seed_digest]:
+        seed_lbl = names_by_digest.get(seed_digest) or seed_digest[:12]
+        for tid, sc in task_scores[seed_digest].items():
+            running_best[tid] = {"label": seed_lbl, "digest": seed_digest, "score": sc, "generation": 0}
 
     ordered_rounds = sorted(
         (r for r in (view.get("rounds") or ()) if isinstance(r, Mapping)),
@@ -828,7 +828,7 @@ def _collect_archive_task_cell_intel(
     )
     for round_ in ordered_rounds:
         gen = int(round_.get("generation") or 0)
-        r_inc = str(round_.get("incumbent") or incumbent or "")
+        r_inc = str(round_.get("incumbent") or seed_digest or incumbent or "")
         if gen == 0:
             if r_inc and r_inc in task_scores:
                 inc_lbl = names_by_digest.get(r_inc) or r_inc[:12]
@@ -845,6 +845,9 @@ def _collect_archive_task_cell_intel(
                 prev = prior_snap.get(tid)
                 if prev is None or sc > prev["score"]:
                     prior_snap[tid] = {"label": r_inc_lbl, "digest": r_inc, "score": sc, "generation": 0}
+                prev_rb = running_best.get(tid)
+                if prev_rb is None or sc > prev_rb["score"]:
+                    running_best[tid] = {"label": r_inc_lbl, "digest": r_inc, "score": sc, "generation": 0}
         for cand in round_.get("candidates") or ():
             if not isinstance(cand, Mapping):
                 continue
@@ -863,6 +866,9 @@ def _collect_archive_task_cell_intel(
                     prev = prior_snap.get(tid)
                     if prev is None or inc_sc > prev["score"]:
                         prior_snap[tid] = {"label": r_inc_lbl, "digest": r_inc, "score": inc_sc, "generation": 0}
+                    prev_rb = running_best.get(tid)
+                    if prev_rb is None or inc_sc > prev_rb["score"]:
+                        running_best[tid] = {"label": r_inc_lbl, "digest": r_inc, "score": inc_sc, "generation": 0}
         prior_best_by_gen[gen] = prior_snap
 
         for cand in round_.get("candidates") or ():

@@ -1158,6 +1158,58 @@ def _summarize_eval_diagnostics(eval_result: Mapping[str, Any]) -> tuple[dict[st
     return compact, eval_error
 
 
+def _smoke_reports_have_gate_failure(reports: Mapping[str, Any] | None) -> bool:
+    """True when any task smoke report explicitly failed counterfactual probe or diagnostic gates."""
+
+    if not isinstance(reports, Mapping):
+        return False
+    for rep in reports.values():
+        if not isinstance(rep, Mapping):
+            continue
+        pr = rep.get("probes")
+        if isinstance(pr, Mapping) and pr.get("passed") is False:
+            return True
+        dg = rep.get("diagnostics")
+        if isinstance(dg, Mapping) and dg.get("passed") is False:
+            return True
+    return False
+
+
+def _is_disqualified_frontier_candidate(cand_rec: Mapping[str, Any]) -> bool:
+    """True when an archived candidate failed hard probe/diagnostic gates or regressed on hidden comparison,
+    so its local smoke score must not become a hard-blocking frontier floor for future generations."""
+
+    status = str(cand_rec.get("status") or "").strip().lower()
+    if status in ("invalid", "rejected", "duplicate"):
+        return True
+    sm = cand_rec.get("smoke")
+    if isinstance(sm, Mapping):
+        sm_probes = sm.get("probes")
+        if isinstance(sm_probes, Mapping) and sm_probes.get("passed") is False:
+            return True
+        sm_diags = sm.get("diagnostics")
+        if isinstance(sm_diags, Mapping) and sm_diags.get("passed") is False:
+            return True
+        if _smoke_reports_have_gate_failure(sm.get("tasks")):
+            return True
+    dec = cand_rec.get("decision")
+    if isinstance(dec, Mapping):
+        dec_probes = dec.get("probes")
+        if isinstance(dec_probes, Mapping) and dec_probes.get("passed") is False:
+            return True
+        dec_diags = dec.get("diagnostics")
+        if isinstance(dec_diags, Mapping) and dec_diags.get("passed") is False:
+            return True
+        reason = str(dec.get("reason") or "").strip().lower()
+        if any(tok in reason for tok in ("probe", "diagnostic")):
+            return True
+        if not dec.get("adopted"):
+            delta = finite_float(dec.get("delta"))
+            if delta is not None and delta < 0.0:
+                return True
+    return False
+
+
 def _compared(view: dict[str, Any], *, finished_only: bool = False) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """(round, candidate) for every candidate of a folded run that was compared on all training tasks."""
 
@@ -3634,6 +3686,7 @@ class EvolverTools:
                  stepping_stone_labels: Iterable[str] = (),
                  stepping_stone_digests: Iterable[str] = (),
                  frontier_local_scores: Mapping[str, float] | None = None,
+                 excluded_frontier_digests: Iterable[str] = (),
                  ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
@@ -3752,6 +3805,7 @@ class EvolverTools:
             for lbl, raw_sc in (frontier_local_scores or {}).items()
             if (sc := finite_float(raw_sc)) is not None
         }
+        excluded_f_digests = {str(d) for d in (excluded_frontier_digests or ()) if d}
         if self._shared_judged is not None and self.archived:
             init_benches = self._all_benches()
             if init_benches:
@@ -3759,7 +3813,12 @@ class EvolverTools:
                 init_mt_dig = self._model_tools_digest()
                 init_inc_dig = getattr(self.incumbent, "digest", "")
                 for f_lbl, f_h in sorted(self.archived.items()):
-                    if str(f_lbl) in self.frontier_local_scores or getattr(f_h, "digest", "") == init_inc_dig:
+                    f_dig = str(getattr(f_h, "digest", "") or "")
+                    if (
+                        str(f_lbl) in self.frontier_local_scores
+                        or f_dig == init_inc_dig
+                        or (f_dig and f_dig in excluded_f_digests)
+                    ):
                         continue
                     f_root = getattr(f_h, "root", None)
                     if not isinstance(f_root, Path) or not (f_root / "template" / "predictor.py").is_file():
@@ -3773,7 +3832,11 @@ class EvolverTools:
                             model_tools_digest=init_mt_dig,
                         )
                         f_reps = self._shared_judged.get(f_skey)
-                        if isinstance(f_reps, Mapping) and all(b.task.id in f_reps for b in init_benches):
+                        if (
+                            isinstance(f_reps, Mapping)
+                            and not _smoke_reports_have_gate_failure(f_reps)
+                            and all(b.task.id in f_reps for b in init_benches)
+                        ):
                             f_scs = [
                                 sc
                                 for b in init_benches
@@ -11097,32 +11160,6 @@ class EvolverTools:
         inc_det_score = float(sum(inc_det_scores) / len(inc_det_scores)) if inc_det_scores else None
         inc_is_naive = inc_det_score is None or inc_det_score <= 0.01
         folder = self.root / "checks" / f"probe-{self._next():03d}-{self._safe_alias(label, 'p')[:24]}"
-        frontier_ref: tuple[str, Harness, str, float] | None = None
-        if inc_is_naive and self.archived and not (budget_event is not None and budget_event.is_set()):
-            frontier_ref = self._resolve_frontier_blend_reference(
-                active_benches,
-                pre_benches,
-                folder=folder,
-                cancel_override=cancel_override,
-                budget_event=budget_event,
-                task_total_cap=task_total_cap,
-            )
-        blend_ref_label = (
-            frontier_ref[0]
-            if frontier_ref is not None
-            else str(getattr(self.incumbent, "name", "") or "incumbent")
-        )
-        blend_ref_tpl_dig = frontier_ref[2] if frontier_ref is not None else inc_tpl_dig
-        blend_ref_tpl_dir = (
-            frontier_ref[1].root / "template"
-            if frontier_ref is not None
-            else (self.incumbent.root / "template" if self.incumbent is not None else None)
-        )
-        blend_ref_uq_evals = (
-            self._get_cached_evals(LOCAL_STAGE, blend_ref_tpl_dig, active_benches)
-            if frontier_ref is not None
-            else inc_uq_evals
-        )
         eff_run_probes = (
             bool(run_probes)
             if run_probes is not None
@@ -11132,6 +11169,32 @@ class EvolverTools:
             )
         )
         try:
+            frontier_ref: tuple[str, Harness, str, float] | None = None
+            if inc_is_naive and self.archived and not (budget_event is not None and budget_event.is_set()):
+                frontier_ref = self._resolve_frontier_blend_reference(
+                    active_benches,
+                    pre_benches,
+                    folder=folder,
+                    cancel_override=cancel_override,
+                    budget_event=budget_event,
+                    task_total_cap=task_total_cap,
+                )
+            blend_ref_label = (
+                frontier_ref[0]
+                if frontier_ref is not None
+                else str(getattr(self.incumbent, "name", "") or "incumbent")
+            )
+            blend_ref_tpl_dig = frontier_ref[2] if frontier_ref is not None else inc_tpl_dig
+            blend_ref_tpl_dir = (
+                frontier_ref[1].root / "template"
+                if frontier_ref is not None
+                else (self.incumbent.root / "template" if self.incumbent is not None else None)
+            )
+            blend_ref_uq_evals = (
+                self._get_cached_evals(LOCAL_STAGE, blend_ref_tpl_dig, active_benches)
+                if frontier_ref is not None
+                else inc_uq_evals
+            )
             cand_dig = template_digest(template_dir)
             uq_reports = self._judge_template(
                 template_dir,
@@ -16666,6 +16729,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         and not search_env_off
     )
     frontier_local_scores: dict[str, float] = {}
+    disqualified_frontier_digests: set[str] = set()
     real_benches_for_frontier = [benches[t.id] for t in tasks if isinstance(benches.get(t.id), Bench)]
     if real_benches_for_frontier and archived:
         req_tids = [b.task.id for b in real_benches_for_frontier]
@@ -16682,6 +16746,12 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 f_lbl = archived_by_digest.get(c_dig)
                 if not f_lbl:
                     continue
+                if _is_disqualified_frontier_candidate(cand_rec):
+                    disqualified_frontier_digests.add(c_dig)
+                    frontier_local_scores.pop(f_lbl, None)
+                    continue
+                if c_dig in disqualified_frontier_digests:
+                    continue
                 sm_obj = cand_rec.get("smoke")
                 sm_tasks = sm_obj.get("tasks") if isinstance(sm_obj, Mapping) else None
                 if isinstance(sm_tasks, Mapping) and all(tid in sm_tasks for tid in req_tids):
@@ -16697,7 +16767,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         f_bench_digs = tuple(b.digest for b in real_benches_for_frontier)
         f_mt_dig = str(getattr(model_context, "digest", "") or "") if mode_b else ""
         for f_lbl, f_h in archived.items():
-            if f_h.digest == incumbent.digest:
+            if f_h.digest == incumbent.digest or f_h.digest in disqualified_frontier_digests:
                 continue
             f_tpl = getattr(f_h, "root", None)
             if not isinstance(f_tpl, Path) or not (f_tpl / "template" / "predictor.py").is_file():
@@ -16707,7 +16777,11 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                     LOCAL_STAGE, template_digest(f_tpl / "template"), f_bench_digs, limits, model_tools_digest=f_mt_dig
                 )
                 f_reps = session_shared_judged.get(f_key)
-                if isinstance(f_reps, Mapping) and all(b.task.id in f_reps for b in real_benches_for_frontier):
+                if (
+                    isinstance(f_reps, Mapping)
+                    and not _smoke_reports_have_gate_failure(f_reps)
+                    and all(b.task.id in f_reps for b in real_benches_for_frontier)
+                ):
                     f_scs = [
                         sc
                         for b in real_benches_for_frontier
@@ -16743,7 +16817,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          bootstrap_probe_floor=eff_boot_probe_floor,
                          stepping_stone_labels=active_stone_labels,
                          stepping_stone_digests=active_stone_digests,
-                         frontier_local_scores=frontier_local_scores or None)
+                         frontier_local_scores=frontier_local_scores or None,
+                         excluded_frontier_digests=disqualified_frontier_digests)
     for candidate, base_lbl in seeded_bases.items():
         tools.bases[candidate] = base_lbl
         if candidate in seeded_scopes:

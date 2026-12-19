@@ -1147,6 +1147,123 @@ def predict(weights_path, arrays, manifest, spec):
         self.assertIsNone(worker_main._resolve_max_seconds({"max_seconds": float("nan")}))
         self.assertIsNone(worker_main._resolve_max_seconds({"max_seconds": -5.0, "time_budget_seconds": "bad"}))
 
+    def test_12_batch_size_bool_val_fraction_and_two_stage_early_stage1_exit(self) -> None:
+        # Bool batch_size must be ignored (not coerced to 1)
+        self.assertEqual(worker_main._resolve_tabm_batch_size(2048, "cuda", {"batch_size": True}), 128)
+        self.assertEqual(worker_main._resolve_torch_seq_batch_size(2048, "cuda", {"batch_size": True}), 128)
+        # val_fraction handles None / bool / NaN / Inf / bounds cleanly
+        self.assertAlmostEqual(worker_main._resolve_val_fraction({"val_fraction": None}), 0.15)
+        self.assertAlmostEqual(worker_main._resolve_val_fraction({"val_fraction": True}), 0.15)
+        self.assertAlmostEqual(worker_main._resolve_val_fraction({"val_fraction": float("nan")}), 0.15)
+        self.assertAlmostEqual(worker_main._resolve_val_fraction({"val_fraction": float("inf")}), 0.15)
+        self.assertAlmostEqual(worker_main._resolve_val_fraction({"val_fraction": 0.9}), 0.4)
+        self.assertAlmostEqual(worker_main._resolve_val_fraction({"val_fraction": 0.01}), 0.05)
+
+        # Two-stage sequence training interrupted during Stage 1 (max_seconds expires at ep=0 < stage1_epochs)
+        # must keep control_head_active=False, zero fut_scale/fut_linear, and report stage2_ran=0.0.
+        n_rows = 80
+        rng = np.random.default_rng(7)
+        hist = np.column_stack([
+            10.0 + np.cumsum(rng.normal(0.0, 0.1, size=n_rows)),
+            rng.normal(0.0, 1.0, size=n_rows),
+        ])
+        fut = rng.normal(0.0, 1.0, size=(n_rows, 2, 1))
+        spec = {
+            "targets": ["y0"],
+            "horizons": [1, 2],
+            "step": "1h",
+            "season_steps": 12,
+            "known_future_columns": ["act_u"],
+            "future_columns": [{"name": "act_u", "role": "action"}],
+        }
+        fake_torch, _tracker = _make_fake_torch(device_type="cpu")
+
+        class _Zeroable:
+            def __init__(self, val: float = 0.1) -> None:
+                self.val = val
+                self.zeroed = False
+
+            def zero_(self) -> None:
+                self.val = 0.0
+                self.zeroed = True
+
+        class _TwoStageFakeNet(fake_torch._FakeModule):
+            def __init__(self, out_dim: int, n_horizons: int) -> None:
+                super().__init__(out_dim=out_dim, k_ens=1, n_horizons=n_horizons)
+                self.control_head_active = True
+                self._has_monotonicity = False
+                self.fut_scale = _Zeroable(0.1)
+                self.fut_linear = types.SimpleNamespace(weight=_Zeroable(0.5))
+
+            def named_parameters(self):
+                return [("base.w", self._w), ("fut_scale", self._w)]
+
+        built_nets: list[Any] = []
+
+        def _build_two_stage(arch: str, seq_len: int, n_t: int, n_e: int, n_h: int, cfg: Any, **_kw: Any) -> Any:
+            m = _TwoStageFakeNet(out_dim=n_t, n_horizons=n_h)
+            built_nets.append(m)
+            return m
+
+        # Force monotonic clock to exceed max_seconds right after epoch 0 (stage1_epochs = round(0.3*10) = 3)
+        ticks = iter([100.0, 200.0, 200.0, 200.0])
+        with (
+            mock.patch.dict(sys.modules, fake_torch._fake_submodules),
+            mock.patch.object(worker_main, "_build_torch_sequence_net", side_effect=_build_two_stage),
+            mock.patch.object(worker_main, "_wrap_torch_future_net", side_effect=lambda base, *_a, **_kw: base),
+            mock.patch.object(worker_main.time, "monotonic", side_effect=lambda: next(ticks, 200.0)),
+        ):
+            entry = worker_main._fit_sequence_estimator(
+                "dlinear_revin",
+                hist,
+                spec,
+                future=fut,
+                future_columns=["act_u"],
+                device="cpu",
+                config={
+                    "lookback": 6,
+                    "epochs": 10,
+                    "max_seconds": 1.0,
+                    "two_stage_orthogonal": True,
+                    "early_stopping": False,
+                },
+                seed=0,
+            )
+        self.assertEqual(len(built_nets), 1)
+        net = built_nets[0]
+        self.assertEqual(int(entry["metrics"]["epochs_ran"]), 1)
+        self.assertEqual(entry["metrics"].get("stage2_ran"), 0.0)
+        self.assertFalse(net.control_head_active)
+        self.assertTrue(net.fut_scale.zeroed)
+        self.assertTrue(net.fut_linear.weight.zeroed)
+
+        # When Stage 2 IS entered, control_head_active stays True and fut_scale is NOT zeroed
+        built_nets.clear()
+        with (
+            mock.patch.dict(sys.modules, fake_torch._fake_submodules),
+            mock.patch.object(worker_main, "_build_torch_sequence_net", side_effect=_build_two_stage),
+            mock.patch.object(worker_main, "_wrap_torch_future_net", side_effect=lambda base, *_a, **_kw: base),
+        ):
+            entry_ok = worker_main._fit_sequence_estimator(
+                "dlinear_revin",
+                hist,
+                spec,
+                future=fut,
+                future_columns=["act_u"],
+                device="cpu",
+                config={
+                    "lookback": 6,
+                    "epochs": 6,
+                    "two_stage_orthogonal": True,
+                    "early_stopping": False,
+                },
+                seed=0,
+            )
+        self.assertEqual(len(built_nets), 1)
+        self.assertEqual(entry_ok["metrics"].get("stage2_ran"), 1.0)
+        self.assertTrue(built_nets[0].control_head_active)
+        self.assertFalse(built_nets[0].fut_scale.zeroed)
+
 
 if __name__ == "__main__":
     unittest.main()

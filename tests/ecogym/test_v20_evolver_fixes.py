@@ -178,6 +178,7 @@ def _make_tools(
     force_template_only: bool = False,
     agent_local_baseline: dict[str, float] | None = None,
     frontier_local_scores: dict[str, float] | None = None,
+    excluded_frontier_digests: set[str] | tuple[str, ...] = (),
     shared_judged: dict | None = None,
     clean_slate_slots: tuple[str, ...] = (),
     suite_gates: SuiteGates | None = None,
@@ -212,6 +213,7 @@ def _make_tools(
         force_template_only=force_template_only,
         agent_local_baseline=agent_local_baseline,
         frontier_local_scores=frontier_local_scores,
+        excluded_frontier_digests=excluded_frontier_digests,
         shared_judged=shared_judged,
         clean_slate_slots=clean_slate_slots,
         suite_gates=suite_gates,
@@ -1213,6 +1215,108 @@ class TestV20FastBenchesStickyFastTrackAndPrompt(unittest.TestCase):
             self.assertIsNotNone(res)
             assert res is not None
             self.assertEqual(res[0], "g1a")
+
+    def test_frontier_disqualification_excludes_overfit_and_probe_failing_archive_candidates(self) -> None:
+        from ecogym.evolution.evolver import _is_disqualified_frontier_candidate, _smoke_reports_have_gate_failure
+
+        # Valid stepping stone (positive hidden delta, no gate failures) -> NOT disqualified
+        self.assertFalse(
+            _is_disqualified_frontier_candidate({
+                "status": "not_adopted",
+                "smoke": {"probes": {"passed": True, "pass_rate": 0.9}},
+                "decision": {"adopted": False, "delta": 0.04, "reason": "interval_crosses_zero"},
+            })
+        )
+        # Disqualified cases: probe failure, diagnostic failure, negative hidden delta, rejected status
+        self.assertTrue(
+            _is_disqualified_frontier_candidate({
+                "status": "not_adopted",
+                "decision": {"adopted": False, "delta": 0.05, "reason": "probe_regression"},
+            })
+        )
+        self.assertTrue(
+            _is_disqualified_frontier_candidate({
+                "status": "not_adopted",
+                "decision": {"adopted": False, "delta": -0.08, "reason": "below_incumbent"},
+            })
+        )
+        self.assertTrue(
+            _is_disqualified_frontier_candidate({
+                "status": "not_adopted",
+                "smoke": {"probes": {"passed": False, "pass_rate": 0.2}},
+            })
+        )
+        self.assertTrue(_is_disqualified_frontier_candidate({"status": "rejected"}))
+        self.assertTrue(_smoke_reports_have_gate_failure({"t1": {"status": "ok", "probes": {"passed": False}}}))
+        self.assertFalse(_smoke_reports_have_gate_failure({"t1": {"status": "ok", "probes": {"passed": True}}}))
+
+        # End-to-end EvolverTools.__init__ respects excluded_frontier_digests and probe-failing shared_judged
+        b1 = synthetic_bench(
+            task=synthetic_task(id="v20.fdisq@1", dataset="g1"), frame=synthetic_frame(days=20, seed=7)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            h_bad = _make_custom_harness(root / "h_bad", name="g1bad", predictor_code="class Predictor:\n    pass\n")
+            h_pfail = _make_custom_harness(
+                root / "h_pfail", name="g1pfail", predictor_code="class Predictor:\n    x=1\n"
+            )
+            skey_bad = smoke_cache_key(
+                "calibration_uq", template_digest(h_bad.root / "template"), (b1.digest,), Limits()
+            )
+            skey_pf = smoke_cache_key(
+                "calibration_uq", template_digest(h_pfail.root / "template"), (b1.digest,), Limits()
+            )
+            ok_rep_hi = {
+                b1.task.id: {
+                    "status": "ok", "score": 0.45, "coverage": 1.0, "fit_seconds": 0.1, "seconds": 0.5,
+                    "errors": [], "stderr": "", "cells": [{"cell": "y@1", "skill": 0.45}], "forecast_digest": "fd_hi",
+                }
+            }
+            pfail_rep_hi = {
+                b1.task.id: {
+                    "status": "ok", "score": 0.48, "coverage": 1.0, "fit_seconds": 0.1, "seconds": 0.5,
+                    "errors": [], "stderr": "", "cells": [{"cell": "y@1", "skill": 0.48}],
+                    "probes": {"passed": False, "pass_rate": 0.25}, "forecast_digest": "fd_pf",
+                }
+            }
+            tools = _make_tools(
+                root / "w",
+                benches=[b1],
+                archived={"g1bad": h_bad, "g1pfail": h_pfail},
+                shared_judged={skey_bad: ok_rep_hi, skey_pf: pfail_rep_hi},
+                excluded_frontier_digests={h_bad.digest},
+            )
+            self.assertEqual(tools.frontier_local_scores, {})
+
+    def test_evaluate_probe_template_cleans_temp_folder_on_frontier_cancelled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench = _make_action_bench(task_id="v20.clean_cancel@1", days=20, seed_val=19)
+            inc = seed()
+            arch_dir = root / "arch_g1a"
+            copy_tree(inc.root, arch_dir)
+            (arch_dir / "template" / "predictor.py").write_text(
+                (arch_dir / "template" / "predictor.py").read_text(encoding="utf-8") + "\n# f_clean = 1\n",
+                encoding="utf-8",
+            )
+            arch_h = SimpleNamespace(name="g1a", digest="d_g1a_clean", root=arch_dir)
+            tools = _make_tools(root / "w", benches=[bench], incumbent=inc, archived={"g1a": arch_h})
+            created_folders: list[Path] = []
+
+            def _cancel_after_mkdir(_ab, _pb, *, folder, **_kw):
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "marker.txt").write_text("temp", encoding="utf-8")
+                created_folders.append(folder)
+                raise Cancelled("session aborted during frontier pre-warm")
+
+            with (
+                patch.object(tools, "incumbent_smoke", return_value={bench.task.id: {"status": "ok", "score": 0.0}}),
+                patch.object(tools, "_resolve_frontier_blend_reference", side_effect=_cancel_after_mkdir),
+                self.assertRaises(Cancelled),
+            ):
+                tools._evaluate_probe_template(inc.root / "template", label="cand_clean", scope="full")
+            self.assertEqual(len(created_folders), 1)
+            self.assertFalse(created_folders[0].exists(), f"temp folder leaked: {created_folders[0]}")
 
 
 if __name__ == "__main__":

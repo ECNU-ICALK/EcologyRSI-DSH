@@ -1053,6 +1053,148 @@ class TestV20IntelDiscoveryModeBFixes(unittest.TestCase):
             self.assertNotIn("ready_builtin_trainers", captured_a["profile"])
             self.assertNotIn("已就绪内置 GPU/神经/表格训练器", captured_a["profile"])
 
+    def test_chronological_multi_adoption_never_flags_earlier_winners_against_future_incumbent(self) -> None:
+        """Multi-adoption run (seed -> g1a -> g2a) must not leak future incumbent g2a into Gen 1 prior_best."""
+
+        from ecogym.evolution.evidence import _collect_archive_task_cell_intel
+
+        d_seed = "seed000000000000"
+        d_g1a = "g1a0000000000001"
+        d_g2a = "g2a0000000000002"
+        d_g3a = "g3a0000000000003"
+        records = {
+            "ep_g1a": {
+                "episode": "ep_g1a",
+                "task_id": "t1",
+                "harness": {"digest": d_g1a},
+                "scored": {"score": 0.25, "status": "ok"},
+                "notes": [{"kind": "lesson", "text": "Gen 1 direct multi-horizon ridge boosted t1 cleanly."}],
+            },
+            "ep_g3a": {
+                "episode": "ep_g3a",
+                "task_id": "t1",
+                "harness": {"digest": d_g3a},
+                "scored": {"score": 0.30, "status": "ok"},
+                "notes": [{"kind": "lesson", "text": "Gen 3 aggressive smoother regressed t1."}],
+            },
+        }
+        view = {
+            "run_id": "evo:chrono",
+            "status": "running",
+            "seed": {"digest": d_seed, "name": "seed"},
+            "incumbent": d_g2a,
+            "rounds": [
+                {
+                    "generation": 0,
+                    "incumbent": d_seed,
+                    "finished": True,
+                    "candidates": [],
+                    "episodes": [
+                        {"episode": "e0", "harness": d_seed, "task": "t1", "status": "finished",
+                         "score_status": "ok", "score": 0.10}
+                    ],
+                    "notes": [],
+                },
+                {
+                    "generation": 1,
+                    "incumbent": d_seed,
+                    "finished": True,
+                    "candidates": [{
+                        "name": "a",
+                        "digest": d_g1a,
+                        "parent": d_seed,
+                        "status": "adopted",
+                        "summary": "winning g1a",
+                        "changes": [{"path": "template/predictor.py", "status": "changed", "added": 10, "removed": 2}],
+                        "decision": {
+                            "adopted": True,
+                            "reason": "adopted",
+                            "delta": 0.15,
+                            "interval": [0.10, 0.20],
+                            "tasks": [{"task": "t1", "candidate": 0.25, "incumbent": 0.10, "delta": 0.15}],
+                        },
+                    }],
+                    "episodes": [
+                        {"episode": "ep_g1a", "harness": d_g1a, "task": "t1", "status": "finished",
+                         "score_status": "ok", "score": 0.25}
+                    ],
+                    "notes": [{"generation": 1, "kind": "lesson", "text": "候选a（g1a）显著提升 t1。"}],
+                },
+                {
+                    "generation": 2,
+                    "incumbent": d_g1a,
+                    "finished": True,
+                    "candidates": [{
+                        "name": "a",
+                        "digest": d_g2a,
+                        "parent": d_g1a,
+                        "status": "adopted",
+                        "summary": "winning g2a",
+                        "changes": [{"path": "template/predictor.py", "status": "changed", "added": 12, "removed": 1}],
+                        "decision": {
+                            "adopted": True,
+                            "reason": "adopted",
+                            "delta": 0.15,
+                            "interval": [0.10, 0.20],
+                            "tasks": [{"task": "t1", "candidate": 0.40, "incumbent": 0.25, "delta": 0.15}],
+                        },
+                    }],
+                    "episodes": [
+                        {"episode": "ep_g2a", "harness": d_g2a, "task": "t1", "status": "finished",
+                         "score_status": "ok", "score": 0.40}
+                    ],
+                    "notes": [{"generation": 2, "kind": "lesson", "text": "候选a（g2a）再创新高。"}],
+                },
+                {
+                    "generation": 3,
+                    "incumbent": d_g2a,
+                    "finished": True,
+                    "candidates": [{
+                        "name": "a",
+                        "digest": d_g3a,
+                        "parent": d_g2a,
+                        "status": "not_adopted",
+                        "summary": "regressing g3a",
+                        "changes": [{"path": "template/predictor.py", "status": "changed", "added": 5, "removed": 5}],
+                        "decision": {
+                            "adopted": False,
+                            "reason": "below_incumbent",
+                            "delta": -0.10,
+                            "interval": [-0.15, -0.05],
+                            "tasks": [{"task": "t1", "candidate": 0.30, "incumbent": 0.40, "delta": -0.10}],
+                        },
+                    }],
+                    "episodes": [
+                        {"episode": "ep_g3a", "harness": d_g3a, "task": "t1", "status": "finished",
+                         "score_status": "ok", "score": 0.30}
+                    ],
+                    "notes": [{"generation": 3, "kind": "finding", "text": "候选a（g3a）尝试激进平滑。"}],
+                },
+            ],
+        }
+        intel = _collect_archive_task_cell_intel(view, records)
+        # Earlier monotonic winners g1a and g2a must NOT be flagged against future incumbent g2a!
+        self.assertNotIn((1, "a"), intel["cand_regressions_by_key"])
+        self.assertNotIn((2, "a"), intel["cand_regressions_by_key"])
+        self.assertNotIn(d_g1a, intel["cand_regressions_by_digest"])
+        self.assertNotIn(d_g2a, intel["cand_regressions_by_digest"])
+        # Genuine Gen 3 regression g3a (-0.10 vs g2a) MUST still be flagged!
+        self.assertIn((3, "a"), intel["cand_regressions_by_key"])
+        self.assertIn(d_g3a, intel["cand_regressions_by_digest"])
+
+        arch_md = archive(view, records=records)
+        g1_block = arch_md[arch_md.index("## 第 1 代") : arch_md.index("## 第 2 代")]
+        self.assertNotIn("未核实/含任务退化", g1_block)
+        g3_block = arch_md[arch_md.index("## 第 3 代") :]
+        self.assertIn("未核实/含任务退化", g3_block)
+
+        lessons_md = lessons(records.values(), {d_g1a: "g1a", d_g3a: "g3a"}, view=view)
+        for line in lessons_md.splitlines():
+            if "Gen 1 direct multi-horizon" in line:
+                self.assertNotIn("所属版本含任务退化", line)
+            if "Gen 3 aggressive smoother" in line:
+                self.assertIn("所属版本含任务退化", line)
+
 
 if __name__ == "__main__":
     unittest.main()

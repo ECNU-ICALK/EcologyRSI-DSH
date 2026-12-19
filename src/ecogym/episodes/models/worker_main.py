@@ -1951,7 +1951,7 @@ def _prepare_tabular_xy(
 
 def _resolve_tabm_batch_size(n_train: int, device_type: str, config: Mapping[str, Any]) -> int:
     raw_bs = config.get("batch_size")
-    if raw_bs is not None:
+    if raw_bs is not None and not isinstance(raw_bs, bool):
         try:
             bs_cfg = int(raw_bs)
             if bs_cfg > 0:
@@ -1964,7 +1964,7 @@ def _resolve_tabm_batch_size(n_train: int, device_type: str, config: Mapping[str
 
 def _resolve_torch_seq_batch_size(n_train: int, device_type: str, config: Mapping[str, Any]) -> int:
     raw_bs = config.get("batch_size")
-    if raw_bs is not None:
+    if raw_bs is not None and not isinstance(raw_bs, bool):
         try:
             bs_cfg = int(raw_bs)
             if bs_cfg > 0:
@@ -1974,6 +1974,21 @@ def _resolve_torch_seq_batch_size(n_train: int, device_type: str, config: Mappin
     if str(device_type).lower() == "cuda":
         return max(1, min(n_train, min(256, max(64, n_train // 16))))
     return max(1, min(n_train, min(128, max(32, n_train // 16))))
+
+
+def _resolve_val_fraction(config: Mapping[str, Any], *, default: float = 0.15) -> float:
+    """Resolve finite validation split fraction in ``[0.05, 0.4]``, falling back cleanly on bad/None values."""
+
+    raw = config.get("val_fraction", default)
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return min(0.4, max(0.05, val))
 
 
 def _resolve_max_seconds(config: Mapping[str, Any]) -> float | None:
@@ -2010,7 +2025,7 @@ def _fit_pytorch_tabm(
 
     # Strictly causal 15% tail validation holdout (zero future leakage into scaler or weights)
     n_rows = int(x.shape[0])
-    val_frac = min(0.4, max(0.05, float(config.get("val_fraction", 0.15))))
+    val_frac = _resolve_val_fraction(config)
     use_es = False
     n_val = 0
     if bool(config.get("early_stopping", True)) and n_rows >= 40 and epochs >= 2:
@@ -3722,11 +3737,13 @@ def _fit_sequence_estimator(
     patience = max(4, int(config.get("patience", 8)))
     bad_epochs = 0
     epochs_ran = 0
+    stage2_entered = not use_two_stage
     max_seconds = _resolve_max_seconds(config)
     t_start = time.monotonic()
     for ep in range(epochs):
         if use_two_stage and ep == stage1_epochs:
             net.control_head_active = True
+            stage2_entered = True
             for p in ctrl_params:
                 p.requires_grad_(True)
             # Reset early-stopping trackers so Stage 2 evaluates the unfrozen orthogonalized model cleanly.
@@ -3784,10 +3801,27 @@ def _fit_sequence_estimator(
                     break
         if max_seconds is not None and (time.monotonic() - t_start) >= max_seconds:
             break
-    if hasattr(net, "control_head_active"):
-        net.control_head_active = True
     for p in ctrl_params:
         p.requires_grad_(True)
+    if use_two_stage and not stage2_entered:
+        # Stage 2 never started (e.g. max_seconds expired or NaN during Stage 1): keep the untrained
+        # control head disabled and neutralize random fut_head/fut_linear so reloaded checkpoints stay clean.
+        if hasattr(net, "control_head_active"):
+            net.control_head_active = False
+        with torch.no_grad():
+            fut_scale = getattr(net, "fut_scale", None)
+            if fut_scale is not None and hasattr(fut_scale, "zero_"):
+                fut_scale.zero_()
+            fut_lin = getattr(net, "fut_linear", None)
+            if (
+                fut_lin is not None
+                and not getattr(net, "_has_monotonicity", False)
+                and hasattr(fut_lin, "weight")
+                and hasattr(fut_lin.weight, "zero_")
+            ):
+                fut_lin.weight.zero_()
+    elif hasattr(net, "control_head_active"):
+        net.control_head_active = True
     if best_state is not None:
         net.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
     net.eval()
@@ -3811,7 +3845,11 @@ def _fit_sequence_estimator(
             "batch_size": float(bs),
             "epochs_ran": float(epochs_ran),
             **({"val_norm_mse": best_val} if math.isfinite(best_val) else {}),
-            **({"stage1_epochs": float(stage1_epochs)} if use_two_stage else {}),
+            **(
+                {"stage1_epochs": float(stage1_epochs), "stage2_ran": 1.0 if stage2_entered else 0.0}
+                if use_two_stage
+                else {}
+            ),
             **({"action_monotonicity_applied": 1.0} if mono_parsed is not None else {}),
             **({"control_blind": 1.0} if eff_control_blind else {}),
         },

@@ -1134,6 +1134,25 @@ class TestV20ReuseFilterAndStickyFastTrack(unittest.TestCase):
             self.assertEqual(len(relay_kwargs), 1)
             self.assertTrue(relay_kwargs[0].get("force_template_only"))
 
+    def test_auto_fast_track_force_template_only_respects_explicit_template_fast_track_precedence(self) -> None:
+        """When explicit template_fast_track=True is set, sticky auto-fast-track does not force template-only
+        inconsistently with _fast_track_note()."""
+
+        evo = Evolution.__new__(Evolution)
+        evo.config = EvolveConfig(
+            suite="demo", generations=4, auto_fast_track=True, template_fast_track=True,
+        )
+        evo.suite = SimpleNamespace(gates=SuiteGates())
+        with patch.object(evo, "_auto_fast_track_state", return_value=(True, "retained >= 85%")):
+            self.assertFalse(evo._auto_fast_track_force_template_only(2, {}))
+            self.assertNotIn("force_template_only=True", evo._fast_track_note(2, {}))
+        evo.config = EvolveConfig(
+            suite="demo", generations=4, auto_fast_track=True, template_fast_track=False,
+        )
+        with patch.object(evo, "_auto_fast_track_state", return_value=(True, "retained >= 85%")):
+            self.assertTrue(evo._auto_fast_track_force_template_only(2, {}))
+            self.assertIn("force_template_only=True", evo._fast_track_note(2, {}))
+
 
 if __name__ == "__main__":
     unittest.main()
