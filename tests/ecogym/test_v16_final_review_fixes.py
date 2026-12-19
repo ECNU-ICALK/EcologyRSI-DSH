@@ -371,6 +371,11 @@ class DynamicAcquisitionHardeningTests(unittest.TestCase):
             with (
                 patch.object(acquire, "_probe_dist_versions", return_value=probed),
                 patch.object(acquire, "_run_subprocess_bounded", side_effect=fake_subproc),
+                patch.object(
+                    acquire,
+                    "smoke_check_installed_packages",
+                    return_value={"checked": 1, "status": "passed", "passed": True, "failed": [], "results": []},
+                ),
                 patch("ecogym.episodes.models.broker.recycle_global_broker_workers") as mock_recycle,
             ):
                 res = install_model_package(
@@ -433,6 +438,11 @@ class DynamicAcquisitionHardeningTests(unittest.TestCase):
                     side_effect=lambda _py, names: {n: "1.0.0" for n in names},
                 ),
                 patch.object(acquire, "_run_subprocess_bounded", side_effect=slow_subproc),
+                patch.object(
+                    acquire,
+                    "smoke_check_installed_packages",
+                    return_value={"checked": 1, "status": "passed", "passed": True, "failed": [], "results": []},
+                ),
                 patch("ecogym.episodes.models.broker.recycle_global_broker_workers"),
             ):
                 t1 = threading.Thread(target=_worker, args=("einops",))
@@ -707,6 +717,11 @@ class DynamicAcquisitionHardeningTests(unittest.TestCase):
                 patch.object(acquire.shutil, "which", return_value="/usr/local/bin/uv"),
                 patch.object(acquire, "_probe_dist_versions", return_value={"einops": "0.8.0"}),
                 patch.object(acquire, "_run_subprocess_bounded", side_effect=fake_subproc),
+                patch.object(
+                    acquire,
+                    "smoke_check_installed_packages",
+                    return_value={"checked": 1, "status": "passed", "passed": True, "failed": [], "results": []},
+                ),
                 patch("ecogym.episodes.models.broker.recycle_global_broker_workers"),
             ):
                 res = install_model_package(["einops"], model_python=py, root=reg_dir, protect_torch=False)

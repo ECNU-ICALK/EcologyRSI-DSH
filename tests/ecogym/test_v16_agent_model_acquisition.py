@@ -194,6 +194,12 @@ class InstallModelPackageTests(unittest.TestCase):
                         stdout='{"neuralforecast": "1.7.5", "einops": "0.8.0"}\n',
                         stderr="",
                     )
+                if len(argv) >= 5 and argv[0] == str(py_bin) and argv[1:4] == ["-I", "-B", "-c"]:
+                    smoke_out = (
+                        '[{"distribution": "neuralforecast", "module": "neuralforecast", "ok": true}, '
+                        '{"distribution": "einops", "module": "einops", "ok": true}]\n'
+                    )
+                    return SimpleNamespace(returncode=0, stdout=smoke_out, stderr="")
                 if "-c" in argv:
                     c_path = Path(argv[argv.index("-c") + 1])
                     captured_constraints.append(c_path.read_text(encoding="utf-8"))
@@ -259,6 +265,12 @@ class InstallModelPackageTests(unittest.TestCase):
                 del kwargs
                 argv = [str(c) for c in cmd]
                 seen_cmds.append(argv)
+                if len(argv) >= 5 and argv[1] == "-I" and argv[2] == "-B" and argv[3] == "-c":
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout='[{"distribution": "einops", "module": "einops", "ok": true}]\n',
+                        stderr="",
+                    )
                 if len(argv) >= 3 and argv[1] == "-I":
                     if "sys.prefix" in argv[3]:
                         return SimpleNamespace(returncode=0, stdout=f"{py_bin.parent.parent}\n", stderr="")

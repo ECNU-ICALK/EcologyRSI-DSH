@@ -92,6 +92,12 @@ _BAD_TRAILING_VERDICTS = frozenset({
     VERDICT_LOCAL_TO_HIDDEN_ILLUSION,
     VERDICT_INEFFECTIVE_NOOP,
 })
+_PARENT_DIFF_VERDICTS = frozenset({
+    VERDICT_TRADE_OFF_SPECIALIST,
+    VERDICT_CONFIRMED_REGRESSION,
+    VERDICT_LOCAL_TO_HIDDEN_ILLUSION,
+    VERDICT_INEFFECTIVE_NOOP,
+})
 
 
 def _clip(text: str, limit: int) -> str:
@@ -223,11 +229,92 @@ def _parent_mechanisms_by_digest(
     return out
 
 
+def _inferred_parents_by_digest(
+    attribution_records: Sequence[Mapping[str, Any]],
+    view: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
+    """Infer prior stepping-stone / frontier base digests when copied without ``reset_candidate``."""
+
+    inferred: dict[str, str] = {}
+    if not isinstance(view, Mapping):
+        return inferred
+    from .experience import _infer_prior_base_candidate, _template_added_lines, parse_hypothesis
+
+    prior_candidates: list[tuple[int, str, str, str, set[str]]] = []
+    for round_ in view.get("rounds") or ():
+        if not isinstance(round_, Mapping):
+            continue
+        gen = int(round_.get("generation") or 0)
+        if gen <= 0 or round_.get("finished") is False:
+            continue
+        round_inc = str(round_.get("incumbent") or "")
+        for cand in round_.get("candidates") or ():
+            if not isinstance(cand, Mapping):
+                continue
+            dig = str(cand.get("digest") or "")
+            if not dig:
+                continue
+            name = str(cand.get("name") or "")
+            label = f"g{gen}{name}"
+            origin = str(cand.get("origin_label") or label).strip()
+            parent_dig = str(cand.get("parent") or round_inc)
+            base_obj = cand.get("base") if isinstance(cand.get("base"), Mapping) else {}
+            beam_parent_dig = str(cand.get("beam_parent") or "")
+            tpl_lines = _template_added_lines(cand.get("changes") or ())
+            if not base_obj.get("digest") and not (beam_parent_dig and beam_parent_dig != round_inc):
+                hyp_raw = cand.get("hypothesis")
+                spec_base = (
+                    str(hyp_raw.get("base") or "")
+                    if isinstance(hyp_raw, Mapping)
+                    else parse_hypothesis(str(cand.get("proposal") or "")).base
+                )
+                hit = _infer_prior_base_candidate(
+                    generation=gen,
+                    digest_id=dig,
+                    parent_digest=parent_dig,
+                    spec_base=spec_base,
+                    cand_tpl_lines=tpl_lines,
+                    prior_candidates=prior_candidates,
+                )
+                if hit is not None:
+                    inferred[dig] = hit[1]
+            prior_candidates.append((gen, label, origin, dig, tpl_lines))
+    # Also respect any explicit hypothesis.base on records not found in view
+    rec_by_label: dict[str, tuple[int, str]] = {}
+    for rec in attribution_records:
+        rlbl = str(rec.get("label") or "")
+        rdig = str(rec.get("digest") or "")
+        rgen = int(rec.get("generation") or 0)
+        if rlbl and rdig:
+            rec_by_label[rlbl] = (rgen, rdig)
+        orig = str(rec.get("origin_label") or "")
+        if orig and rdig:
+            rec_by_label[orig] = (rgen, rdig)
+    for rec in attribution_records:
+        rdig = str(rec.get("digest") or "")
+        if not rdig or rdig in inferred:
+            continue
+        rgen = int(rec.get("generation") or 0)
+        hyp = rec.get("hypothesis")
+        sb = str(hyp.get("base") or "").strip() if isinstance(hyp, Mapping) else ""
+        if sb and sb.lower() not in ("incumbent", "seed") and sb in rec_by_label:
+            pgen, pdig = rec_by_label[sb]
+            if pgen < rgen and pdig != rdig:
+                inferred[rdig] = pdig
+    return inferred
+
+
 def _tradeoff_diff_mechanisms(
     rec: Mapping[str, Any],
     parent_mechs_by_digest: Mapping[str, set[str]],
+    inferred_parents_by_digest: Mapping[str, str] | None = None,
 ) -> list[str]:
-    """Return ONLY mechanisms newly introduced relative to the candidate's direct parent for TRADE_OFF_SPECIALIST."""
+    """Return ONLY mechanisms newly introduced relative to the candidate's direct or inferred parent.
+
+    Applied to all negative and mixed verdicts (TRADE_OFF_SPECIALIST, CONFIRMED_REGRESSION,
+    LOCAL_TO_HIDDEN_ILLUSION, INEFFECTIVE_NOOP) so a child's regression never refutes inherited
+    core mechanisms from its winning/stepping-stone parent.
+    """
 
     raw_tags = [str(t) for t in (rec.get("mechanism_tags") or ()) if str(t)]
     if not raw_tags:
@@ -235,11 +322,16 @@ def _tradeoff_diff_mechanisms(
     self_dig = str(rec.get("digest") or "")
     base_dig = str(rec.get("base_digest") or "")
     parent_dig = str(rec.get("parent") or "")
+    inferred_dig = (
+        str(inferred_parents_by_digest.get(self_dig) or "")
+        if (inferred_parents_by_digest and self_dig)
+        else ""
+    )
     inherited: set[str] | None = None
-    if base_dig and base_dig != self_dig and base_dig in parent_mechs_by_digest:
-        inherited = parent_mechs_by_digest[base_dig]
-    elif parent_dig and parent_dig != self_dig and parent_dig in parent_mechs_by_digest:
-        inherited = parent_mechs_by_digest[parent_dig]
+    for cand_parent in (base_dig, inferred_dig, parent_dig):
+        if cand_parent and cand_parent != self_dig and cand_parent in parent_mechs_by_digest:
+            inherited = parent_mechs_by_digest[cand_parent]
+            break
     if not inherited:
         return raw_tags
     return [m for m in raw_tags if m not in inherited]
@@ -251,6 +343,7 @@ def _synthesize_deterministic_entries(
     trunk_digests: set[str],
     inherited: bool = False,
     parent_mechs_by_digest: Mapping[str, set[str]] | None = None,
+    inferred_parents_by_digest: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministically fold attribution records into lifecycle-managed Playbook entries by mechanism."""
 
@@ -260,13 +353,14 @@ def _synthesize_deterministic_entries(
         if parent_mechs_by_digest is not None
         else _parent_mechanisms_by_digest(attribution_records)
     )
+    inferred_map = inferred_parents_by_digest if inferred_parents_by_digest is not None else {}
     buckets: dict[str, list[Mapping[str, Any]]] = {}
     for rec in attribution_records:
         if rec.get("early_pruned") or str(rec.get("reason") or "") == "pruned_after_replicate_0":
             continue
         tags_for_rec = (
-            _tradeoff_diff_mechanisms(rec, parent_map)
-            if str(rec.get("verdict") or "") == VERDICT_TRADE_OFF_SPECIALIST
+            _tradeoff_diff_mechanisms(rec, parent_map, inferred_map)
+            if str(rec.get("verdict") or "") in _PARENT_DIFF_VERDICTS
             else [str(t) for t in (rec.get("mechanism_tags") or ()) if str(t)]
         )
         for tag in tags_for_rec:
@@ -993,6 +1087,7 @@ def curate_round_deltas(
     chain = build_lineage_chain(view, all_records)
     trunk = chain["trunk_digests"]
     parent_mechs_by_digest = _parent_mechanisms_by_digest(all_records, view=view)
+    inferred_parents = _inferred_parents_by_digest(all_records, view=view)
 
     ops: list[dict[str, Any]] = []
     for rec in round_records:
@@ -1006,8 +1101,8 @@ def curate_round_deltas(
             "delta": round(float(rec["hidden_delta"]), 4),
         }
         target_mechs = (
-            _tradeoff_diff_mechanisms(rec, parent_mechs_by_digest)
-            if verdict == VERDICT_TRADE_OFF_SPECIALIST
+            _tradeoff_diff_mechanisms(rec, parent_mechs_by_digest, inferred_parents)
+            if verdict in _PARENT_DIFF_VERDICTS
             else list(rec.get("mechanism_tags") or ())
         )
         for mech_id in target_mechs:
@@ -1151,6 +1246,7 @@ def build_experience_playbook(
         trunk_digests=chain["trunk_digests"],
         inherited=False,
         parent_mechs_by_digest=_parent_mechanisms_by_digest(own_records, view=view),
+        inferred_parents_by_digest=_inferred_parents_by_digest(own_records, view=view),
     )
 
     merged: dict[str, dict[str, Any]] = {e["id"]: e for e in own_entries}

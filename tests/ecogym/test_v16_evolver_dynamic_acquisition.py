@@ -163,6 +163,16 @@ def _make_fake_acquire_module(base_dir: Path) -> tuple[types.ModuleType, dict[st
             "packages": list(packages),
             "installed_versions": installed_versions,
             "protected_torch": "2.4.0+cu121",
+            "import_smoke": {
+                "checked": len(installed_versions),
+                "status": "passed",
+                "passed": True,
+                "failed": [],
+                "results": [
+                    {"distribution": k, "module": k.replace("-", "_"), "ok": True}
+                    for k in installed_versions
+                ],
+            },
             "elapsed_seconds": 3.4,
             "reason": reason,
         }

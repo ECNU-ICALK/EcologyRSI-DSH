@@ -1459,6 +1459,7 @@ def _classify_verdict(
     local_baseline_mismatch: bool = False,
     local_cand_mean: float | None = None,
     hidden_cand_mean: float | None = None,
+    ci_crosses_zero: bool | None = None,
 ) -> tuple[str, list[str]]:
     """Deterministic 6-state confirmation verdict (+ inconclusive noise) and concrete evidence flags."""
 
@@ -1500,9 +1501,20 @@ def _classify_verdict(
         flags.append(f"本地 {local_uq_delta:+.4f} → 隐藏 {hidden_delta:+.4f} 明显反转/缩水")
         return VERDICT_LOCAL_TO_HIDDEN_ILLUSION, flags
 
-    # Confirmed regression vs high-gain trade-off veto
-    if credible_veto and hidden_delta >= 0.005 and win_share >= 0.5:
-        flags.append("触发单任务可信退化否决（高整体增益但存在退化子集，需条件/分组隔离）")
+    # Confirmed regression vs high-gain / mixed-signal trade-off veto
+    max_group_gain = max(groups.values()) if groups else (max(task_deltas) if task_deltas else 0.0)
+    non_neg_or_ci_zero = hidden_delta >= 0.0 or (
+        hidden_delta > -0.002 and (ci_crosses_zero is True or ci_crosses_zero is None)
+    )
+    if credible_veto and win_share >= 0.5 and (
+        hidden_delta >= 0.005
+        or (max_group_gain >= 0.01 and non_neg_or_ci_zero)
+    ):
+        flags.append(
+            "触发单任务可信退化否决（存在显著正向分组增益且整体未明确退化，需条件/分组隔离）"
+            if hidden_delta < 0.005
+            else "触发单任务可信退化否决（高整体增益但存在退化子集，需条件/分组隔离）"
+        )
         return VERDICT_TRADE_OFF_SPECIALIST, flags
     if (
         credible_veto
@@ -1703,6 +1715,67 @@ def _match_screen_for_candidate(
     return best[1] if best is not None else None
 
 
+def _template_added_lines(changes: Sequence[Mapping[str, Any]]) -> set[str]:
+    """Extract normalized added ``template/`` lines from a candidate's recorded diff patches."""
+
+    lines: set[str] = set()
+    for item in changes or ():
+        if not isinstance(item, Mapping):
+            continue
+        path = str(item.get("path") or "")
+        if not path.startswith("template/"):
+            continue
+        patch = str(item.get("patch") or "")
+        for raw in patch.splitlines():
+            if raw.startswith("+") and not raw.startswith("+++"):
+                stripped = raw[1:].strip()
+                if stripped and not stripped.startswith("#"):
+                    lines.add(f"{path}:{stripped}")
+    return lines
+
+
+def _infer_prior_base_candidate(
+    *,
+    generation: int,
+    digest_id: str,
+    parent_digest: str,
+    spec_base: str,
+    cand_tpl_lines: set[str],
+    prior_candidates: Sequence[tuple[int, str, str, str, set[str]]],
+) -> tuple[str, str] | None:
+    """Auto-infer a prior stepping-stone / frontier base when copied without ``reset_candidate``."""
+
+    clean_spec_base = str(spec_base or "").strip()
+    if clean_spec_base and clean_spec_base.lower() not in ("incumbent", "seed"):
+        for prev_gen, prev_lbl, prev_origin, prev_dig, _ in reversed(prior_candidates):
+            if prev_gen >= generation or not prev_dig or prev_dig in (digest_id, parent_digest):
+                continue
+            if clean_spec_base in (prev_lbl, prev_origin):
+                return prev_lbl, prev_dig
+
+    if len(cand_tpl_lines) < 15:
+        return None
+    best_match: tuple[tuple[float, float, int], str, str] | None = None
+    for prev_gen, prev_lbl, _prev_origin, prev_dig, prev_lines in prior_candidates:
+        if prev_gen >= generation or not prev_dig or prev_dig in (digest_id, parent_digest):
+            continue
+        if len(prev_lines) < 15:
+            continue
+        shared = len(cand_tpl_lines & prev_lines)
+        if shared < 12:
+            continue
+        containment = shared / len(prev_lines)
+        union = len(cand_tpl_lines | prev_lines)
+        jaccard = (shared / union) if union > 0 else 0.0
+        if containment >= 0.65 and (jaccard >= 0.40 or containment >= 0.75):
+            rank = (containment, jaccard, prev_gen)
+            if best_match is None or rank > best_match[0]:
+                best_match = (rank, prev_lbl, prev_dig)
+    if best_match is None:
+        return None
+    return best_match[1], best_match[2]
+
+
 def build_attribution_records(
     view: Mapping[str, Any],
     *,
@@ -1727,6 +1800,7 @@ def build_attribution_records(
         item for item in (view.get("model_artifacts") or ()) if isinstance(item, Mapping)
     )
     records: list[dict[str, Any]] = []
+    prior_candidates: list[tuple[int, str, str, str, set[str]]] = []
 
     for round_ in view.get("rounds") or ():
         gen = int(round_.get("generation") or 0)
@@ -1784,6 +1858,7 @@ def build_attribution_records(
             proposal = str(cand.get("proposal") or "")
             summary = str(cand.get("summary") or "")
             changes = cand.get("changes") or ()
+            cand_tpl_lines = _template_added_lines(changes)
             hyp_raw = cand.get("hypothesis")
             spec = parse_hypothesis(proposal) if not isinstance(hyp_raw, Mapping) else HypothesisSpec(
                 has_frontmatter=bool(hyp_raw.get("has_frontmatter")),
@@ -1796,6 +1871,19 @@ def build_attribution_records(
                 falsification=str(hyp_raw.get("falsification") or ""),
                 ablation_variants=tuple(str(x) for x in (hyp_raw.get("ablation_variants") or ())),
             )
+            base_inferred = False
+            if not base_obj.get("digest") and not (beam_parent_dig and beam_parent_dig != round_inc):
+                inferred = _infer_prior_base_candidate(
+                    generation=gen,
+                    digest_id=digest_id,
+                    parent_digest=parent_digest,
+                    spec_base=spec.base,
+                    cand_tpl_lines=cand_tpl_lines,
+                    prior_candidates=prior_candidates,
+                )
+                if inferred is not None:
+                    base_label, base_digest = inferred
+                    base_inferred = True
             round_artifacts = tuple(
                 item for item in (round_.get("model_artifacts") or ()) if isinstance(item, Mapping)
             )
@@ -1904,6 +1992,10 @@ def build_attribution_records(
             confounded = bool(profile["confounded"]) and not stacked_on_verified
             early_pruned = reason == "pruned_after_replicate_0"
             timeout_contaminated, jto_count, cand_ep_total = candidate_judge_timeout_info(round_, cand)
+            interval = decision.get("interval") or [None, None]
+            ci_lo = finite_float(interval[0]) if isinstance(interval, (list, tuple)) and len(interval) >= 2 else None
+            ci_hi = finite_float(interval[1]) if isinstance(interval, (list, tuple)) and len(interval) >= 2 else None
+            ci_crosses_zero = (ci_lo <= 0.0 <= ci_hi) if (ci_lo is not None and ci_hi is not None) else None
             if early_pruned:
                 verdict = VERDICT_INCONCLUSIVE_NOISE
                 verdict_flags = ["仅跑第 0 重复即早剪枝（不计入机制证伪）"]
@@ -1926,6 +2018,7 @@ def build_attribution_records(
                     local_baseline_mismatch=local_baseline_mismatch,
                     local_cand_mean=local_cand_mean,
                     hidden_cand_mean=hidden_cand_mean,
+                    ci_crosses_zero=ci_crosses_zero,
                 )
             exp_check = _check_expectations(
                 spec,
@@ -1934,7 +2027,6 @@ def build_attribution_records(
                 groups=groups,
                 local_uq_delta=local_uq,
             )
-            interval = decision.get("interval") or [None, None]
             cand_probe_rate = finite_float(decision.get("probe_pass_rate"))
             inc_probe_rate = finite_float(decision.get("incumbent_probe_pass_rate"))
             if cand_probe_rate is None and isinstance(cand.get("smoke"), Mapping):
@@ -1979,6 +2071,7 @@ def build_attribution_records(
                 "parent": parent_digest,
                 "base_label": base_label,
                 "base_digest": base_digest,
+                **({"base_inferred": True} if base_inferred else {}),
                 **({"beam_branch": int(cand["beam_branch"])} if cand.get("beam_branch") is not None else {}),
                 **({"beam_parent": str(cand["beam_parent"])} if cand.get("beam_parent") else {}),
                 "status": str(cand.get("status") or ""),
@@ -2023,6 +2116,8 @@ def build_attribution_records(
                 "verdict_flags": verdict_flags,
                 "expectation_check": exp_check,
             })
+            if digest_id:
+                prior_candidates.append((gen, label, origin_label, digest_id, cand_tpl_lines))
     return records
 
 

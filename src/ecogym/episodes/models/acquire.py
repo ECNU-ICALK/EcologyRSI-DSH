@@ -631,6 +631,20 @@ class AcquiredResourceRegistry:
             self._write_locked(state)
         return copy.deepcopy(entry)
 
+    def remove_package(self, name: str) -> bool:
+        """Atomically remove a package entry (e.g. if post-install import smoke fails)."""
+
+        norm_name = _normalize_pkg_name(str(name).strip())
+        if not norm_name:
+            return False
+        with _REGISTRY_LOCK:
+            state = self._read_locked()
+            if norm_name not in state["packages"]:
+                return False
+            state["packages"].pop(norm_name, None)
+            self._write_locked(state)
+        return True
+
     def record_model(
         self,
         repo_id: str,
@@ -733,6 +747,148 @@ def _safe_chmod_venv_prefix(model_python: Path) -> None:
     _chmod_readable_tree(prefix)
 
 
+IMPORT_SMOKE_TIMEOUT_SECONDS = 45.0
+
+_PEP508_DIST_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+_IMPORT_SMOKE_SNIPPET = (
+    "import importlib, importlib.metadata as im, json, sys\n"
+    "specs = json.loads(sys.argv[1])\n"
+    "pkg_map = {}\n"
+    "try:\n"
+    "    for mod, dists in im.packages_distributions().items():\n"
+    "        for d in dists:\n"
+    "            pkg_map.setdefault(d.lower().replace('_', '-'), []).append(mod)\n"
+    "except Exception:\n"
+    "    pass\n"
+    "results = []\n"
+    "for dist in specs:\n"
+    "    norm = dist.lower().replace('_', '-')\n"
+    "    mods = []\n"
+    "    try:\n"
+    "        d_obj = im.distribution(dist)\n"
+    "        tl = d_obj.read_text('top_level.txt') or ''\n"
+    "        mods = [ln.strip() for ln in tl.splitlines() if ln.strip() and not ln.strip().startswith('_')]\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "    if not mods:\n"
+    "        mods = [m for m in pkg_map.get(norm, []) if m and not m.startswith('_')]\n"
+    "    if not mods:\n"
+    "        mods = [dist.replace('-', '_')]\n"
+    "    target_mod = mods[0]\n"
+    "    try:\n"
+    "        importlib.import_module(target_mod)\n"
+    "        results.append({'distribution': dist, 'module': target_mod, 'ok': True})\n"
+    "    except Exception as exc:\n"
+    "        err_s = f'{type(exc).__name__}: {exc}'[:240]\n"
+    "        results.append({'distribution': dist, 'module': target_mod, 'ok': False, 'error': err_s})\n"
+    "print(json.dumps(results))\n"
+)
+
+
+def smoke_check_installed_packages(
+    py_exe: Path | str,
+    packages: Sequence[str],
+    *,
+    timeout: float = IMPORT_SMOKE_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Run a bounded isolated ``import`` smoke check in ``model-python`` for installed PEP 508 specs.
+
+    Distinguishes three explicit outcomes via ``status``:
+    - ``"passed"``: every requested package imported cleanly.
+    - ``"timeout"``: cold-import exceeded ``timeout`` seconds (heavy transitive imports, not an ``ImportError``).
+    - ``"failed"``: genuine ``ImportError`` / module load crash / process launch failure.
+    """
+
+    dist_names: list[str] = []
+    seen: set[str] = set()
+    for spec in packages:
+        m = _PEP508_DIST_RE.match(str(spec or ""))
+        if not m:
+            continue
+        dn = m.group(1)
+        key = dn.lower().replace("_", "-")
+        if key not in seen:
+            seen.add(key)
+            dist_names.append(dn)
+    if not dist_names:
+        return {"checked": 0, "status": "passed", "passed": True, "failed": [], "results": []}
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "PYTHONPATH", "PYTHONHOME")
+    }
+    clean_env["HF_HUB_OFFLINE"] = "1"
+    clean_env["TRANSFORMERS_OFFLINE"] = "1"
+    try:
+        proc = subprocess.run(
+            [str(py_exe), "-I", "-B", "-c", _IMPORT_SMOKE_SNIPPET, json.dumps(dist_names)],
+            capture_output=True,
+            text=True,
+            timeout=max(2.0, float(timeout)),
+            env=clean_env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "checked": len(dist_names),
+            "status": "timeout",
+            "passed": False,
+            "failed": dist_names,
+            "error": f"import smoke check timed out after {float(timeout):.0f}s",
+            "results": [],
+        }
+    except OSError as exc:
+        return {
+            "checked": len(dist_names),
+            "status": "failed",
+            "passed": False,
+            "failed": dist_names,
+            "error": f"import smoke check failed to launch: {exc}",
+            "results": [],
+        }
+    raw_out = (proc.stdout or "").strip()
+    parsed: list[dict[str, Any]] = []
+    if raw_out:
+        with contextlib.suppress(ValueError):
+            last_line = raw_out.splitlines()[-1]
+            obj = json.loads(last_line)
+            if isinstance(obj, list):
+                parsed = [dict(r) for r in obj if isinstance(r, Mapping)]
+    if not parsed:
+        err_tail = (proc.stderr or raw_out or f"exit_code={proc.returncode}").strip()[-300:]
+        return {
+            "checked": len(dist_names),
+            "status": "failed",
+            "passed": False,
+            "failed": dist_names,
+            "error": err_tail,
+            "results": [],
+        }
+    failed_rows = [r for r in parsed if not r.get("ok")]
+    failed = [str(r.get("distribution") or r.get("module") or "") for r in failed_rows]
+    if failed:
+        err_summary = "; ".join(
+            f"{r.get('distribution') or r.get('module')}: {r.get('error') or 'import failed'}"
+            for r in failed_rows
+        )[:480]
+        return {
+            "checked": len(parsed),
+            "status": "failed",
+            "passed": False,
+            "failed": failed,
+            "error": err_summary,
+            "results": parsed,
+        }
+    return {
+        "checked": len(parsed),
+        "status": "passed",
+        "passed": True,
+        "failed": [],
+        "results": parsed,
+    }
+
+
 def install_model_package(
     packages: Sequence[str],
     *,
@@ -742,6 +898,8 @@ def install_model_package(
     protect_torch: bool = True,
     root: Path | str | None = None,
     cancel: threading.Event | None = None,
+    verify_import: bool = True,
+    smoke_timeout: float = IMPORT_SMOKE_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Install Agent-chosen PyPI packages into ``model_python`` on the HOST with strict PEP 508 validation.
 
@@ -935,6 +1093,29 @@ def install_model_package(
                 ),
             }
 
+        import_smoke: dict[str, Any] | None = None
+        if verify_import:
+            import_smoke = smoke_check_installed_packages(
+                py_path, validated_specs, timeout=float(smoke_timeout)
+            )
+            if import_smoke.get("status") == "failed":
+                err_detail = str(
+                    import_smoke.get("error")
+                    or ", ".join(str(x) for x in (import_smoke.get("failed") or ()))
+                    or "import failed"
+                )[:480]
+                return {
+                    "ok": False,
+                    "packages": validated_specs,
+                    "installed_versions": installed_versions,
+                    "protected_torch": protected_torch,
+                    "protected_packages": dict(protected_packages),
+                    "import_smoke": import_smoke,
+                    "elapsed_seconds": round(time.monotonic() - t0, 3),
+                    "reason": clean_reason,
+                    "error": f"package import smoke check failed: {err_detail}",
+                }
+
         reg = AcquiredResourceRegistry(root=root)
         for spec_str, pkg_name in zip(validated_specs, pkg_names, strict=True):
             reg.record_package(
@@ -961,6 +1142,7 @@ def install_model_package(
             "installed_versions": installed_versions,
             "protected_torch": protected_torch,
             "protected_packages": dict(protected_packages),
+            **({"import_smoke": import_smoke} if import_smoke is not None else {}),
             "elapsed_seconds": round(time.monotonic() - t0, 3),
             "reason": clean_reason,
         }
@@ -1635,6 +1817,7 @@ __all__ = [
     "ACQUIRED_REGISTRY_SCHEMA",
     "DEFAULT_MAX_ACQUIRED_REPO_GB",
     "DEFAULT_MAX_ACQUIRED_TOTAL_GB",
+    "IMPORT_SMOKE_TIMEOUT_SECONDS",
     "MAX_ACQUIRED_REPO_GB_ENV",
     "MAX_ACQUIRED_TOTAL_GB_ENV",
     "MAX_PACKAGES_PER_CALL",
@@ -1643,6 +1826,7 @@ __all__ = [
     "acquired_models_root",
     "download_model_weights",
     "install_model_package",
+    "smoke_check_installed_packages",
     "validate_glob_patterns",
     "validate_package_spec",
     "validate_repo_id",

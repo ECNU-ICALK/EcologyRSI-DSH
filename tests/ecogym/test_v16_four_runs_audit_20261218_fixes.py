@@ -457,12 +457,12 @@ class TestNaiveIncumbentProbeFloorAlignment(unittest.TestCase):
         self.assertIsNone(eff_p)
         self.assertAlmostEqual(eff_r or 0.0, 0.7725, places=4)
 
-        # 2) Naive seed incumbent with very high episode probe (0.92 > min_rate 0.80): capped at min_rate (0.80)
+        # 2) Naive seed incumbent with high episode probe (0.92 > min_rate 0.80): preserve true 0.92 (no clamp!)
         eff_p_cap, eff_r_cap = _resolve_probe_gate_incumbent(
             ref_naive, gates, 0.92, ref_reports=ref_reports_naive
         )
         self.assertIsNone(eff_p_cap)
-        self.assertAlmostEqual(eff_r_cap or 0.0, 0.80, places=4)
+        self.assertAlmostEqual(eff_r_cap or 0.0, 0.92, places=4)
 
         # 3) Non-naive tuned incumbent (score=0.25 > 0.05, ref_probes=0.55): keep ref_probes unchanged!
         ref_tuned = {"t1": {"probe_status": "ok", "probe_pass_rate": 0.55, "probe_passed": False}}
@@ -482,7 +482,8 @@ class TestNaiveIncumbentProbeFloorAlignment(unittest.TestCase):
         self.assertIsNone(eff_r_s)
 
         # 4b) Real cross_domain@1 suite min_probe_pass_rate=0.70:
-        #     Run 3 G0 (ep=0.7725) -> eff=0.70 -> required=70.0%; Run 4 G0 (ep=0.6672) -> eff=0.6672 -> required=64.72%
+        #     Run 3 G0 (ep=0.7725) -> eff=0.7725 -> required=max(0.70, 0.7725 - 0.02)=75.25%;
+        #     Run 4 G0 (ep=0.6672) -> eff=0.6672 -> required=64.72%
         gates_70 = SuiteGates(
             min_delta=0.005,
             confidence=0.95,
@@ -494,7 +495,7 @@ class TestNaiveIncumbentProbeFloorAlignment(unittest.TestCase):
             ref_naive, gates_70, 0.7725, ref_reports=ref_reports_naive
         )
         self.assertIsNone(eff_p70_r3)
-        self.assertAlmostEqual(eff_r70_r3 or 0.0, 0.70, places=4)
+        self.assertAlmostEqual(eff_r70_r3 or 0.0, 0.7725, places=4)
         v_r3 = evaluate_probe_gate(
             {"t1": {"probe_status": "ok", "probe_pass_rate": 0.65, "probe_passed": False}},
             gates_70,
@@ -502,7 +503,7 @@ class TestNaiveIncumbentProbeFloorAlignment(unittest.TestCase):
             incumbent_pass_rate=eff_r70_r3,
         )
         self.assertFalse(v_r3.passed)
-        self.assertAlmostEqual(v_r3.required_pass_rate or 0.0, 0.70, places=4)
+        self.assertAlmostEqual(v_r3.required_pass_rate or 0.0, 0.7525, places=4)
 
         eff_p70_r4, eff_r70_r4 = _resolve_probe_gate_incumbent(
             ref_naive, gates_70, 0.6672, ref_reports=ref_reports_naive

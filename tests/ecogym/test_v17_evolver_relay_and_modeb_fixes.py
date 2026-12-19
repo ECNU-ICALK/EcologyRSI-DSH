@@ -1241,8 +1241,11 @@ class TestP2ControlBlindBlendGatesDryRunAndDiscoveryAcquire(unittest.TestCase):
                 "assert cfg['control_blind'] is True, cfg\n"
                 "np.savez(od / 'weights.npz', w=np.array([1.0], dtype=np.float32))\n"
                 "(od / 'model_def.py').write_text(\n"
+                "    'import numpy as np\\n'\n"
                 "    'def predict(weights_path, arrays, manifest, spec):\\n'\n"
-                "    '    return {t: [10.0 for _ in spec[\"horizons\"]] for t in spec[\"targets\"]}\\n'\n"
+                "    '    v = float(np.nanmean(arrays[\"values\"]))\\n'\n"
+                "    '    hs = [v + 0.1 * i for i, _ in enumerate(spec[\"horizons\"])]\\n'\n"
+                "    '    return {t: hs for t in spec[\"targets\"]}\\n'\n"
                 ")\n"
                 "(od / 'metrics.json').write_text(json.dumps({'device_used': 'cpu', 'train_loss': 0.1}))\n",
                 encoding="utf-8",
@@ -1273,7 +1276,7 @@ class TestP2ControlBlindBlendGatesDryRunAndDiscoveryAcquire(unittest.TestCase):
                 }
 
             with patch.object(tools, "_evaluate_probe_template", side_effect=fake_eval_probe):
-                res = tools.train_standalone_model("blend_art_v1", "custom_ode", "train_blend.py")
+                res = tools.train_standalone_model("blend_art_v1", "custom_ode", "train_blend.py", control_blind=True)
 
             self.assertTrue(res["ok"])
             self.assertTrue(res["control_blind"])
@@ -1374,8 +1377,12 @@ class TestP2ControlBlindBlendGatesDryRunAndDiscoveryAcquire(unittest.TestCase):
 
             _write_trainer(
                 "train_ok.py",
+                "import numpy as np\n"
                 "def predict(weights_path, arrays, manifest, spec):\n"
-                "    return {t: [10.0 for _ in spec['horizons']] for t in spec['targets']}\n",
+                "    v = float(np.nanmean(arrays['values']))\n"
+                "    f = float(np.nanmean(arrays['future'])) if 'future' in arrays else 0.0\n"
+                "    hs = [v + 0.5 * f + 0.1 * i for i, _ in enumerate(spec['horizons'])]\n"
+                "    return {t: hs for t in spec['targets']}\n",
             )
             with patch.object(
                 tools, "_evaluate_probe_template", return_value={"status": "ok", "mean": 0.12}

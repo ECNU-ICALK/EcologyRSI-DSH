@@ -479,6 +479,11 @@ SCREEN_TASK_FORECAST_SECONDS_MODELS = 120.0
 FAST_SCREEN_PROBE_SAMPLE_SIZE = 16  # lightweight counterfactual probe sample size during scope="fast"
 FULL_PROBE_SAMPLE_SIZE = 32  # full counterfactual probe sample size for scope="full" and check_candidate
 LOCAL_COLLAPSE_THRESHOLD = -0.25  # single-task local score collapse threshold (worse than naive by >0.25)
+LOCAL_TASK_COLLAPSE_FLOOR = -0.05  # check_candidate per-task collapse floor: min(-0.05, inc_score - 0.15)
+LOCAL_TASK_COLLAPSE_DROP = 0.15  # check_candidate per-task drop below incumbent threshold
+LOCAL_CELL_COLLAPSE_THRESHOLD = -0.50  # check_candidate per-cell catastrophic collapse floor
+QUADRATIC_BLOCK_RATIO_THRESHOLD = 4.0  # confirmed severe O(T^2) ratio threshold for check_candidate hard gate
+QUADRATIC_BLOCK_MS_LONG_THRESHOLD = 20.0  # confirmed severe O(T^2) 512-row median latency floor (ms)
 PROBE_MIN_SESSION_REMAINING_SECONDS = 300.0
 PROBE_FAST_BUDGET_CAP_SECONDS = 360.0
 PROBE_FULL_BUDGET_CAP_SECONDS = 600.0
@@ -1057,33 +1062,76 @@ def dead_ends(
     *,
     current: str,
     task_groups: Mapping[str, str] | None = None,
+    exclude_digests: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Candidates of these runs compared on all their training tasks that did not pass and gained less than
     ``min_delta``, with their added lines (``patch_lines``), classified mechanism clusters, and diagnostic
     failure metrics (``probe_pass_rate``, ``max_violation_rate``, ``min_group_local``) so targeted repairs
-    can downgrade dead-end hard blocks to soft warnings."""
+    can downgrade dead-end hard blocks to soft warnings.
+
+    Excludes active stepping-stone / frontier ancestors and cold-start strong-baseline candidates whose
+    local/deterministic score substantially beat a naive ``0.0`` incumbent while hidden delta stayed within
+    noise, preventing the cold-start dead-end Catch-22.
+    """
+
+    protected_digests: set[str] = {str(d) for d in (exclude_digests or ()) if d}
+    for view in views:
+        if (view.get("run_id") or view.get("id")) != current:
+            continue
+        for entry in view.get("frontier") or ():
+            if isinstance(entry, Mapping) and entry.get("digest"):
+                protected_digests.add(str(entry["digest"]))
+        for entry in view.get("bootstrap_frontier") or ():
+            if isinstance(entry, Mapping) and entry.get("digest"):
+                protected_digests.add(str(entry["digest"]))
 
     found = []
     for view in views:
+        boot_scores_by_digest: dict[str, tuple[float, float | None]] = {}
+        for bstep in view.get("bootstrap_steps") or ():
+            if not isinstance(bstep, Mapping):
+                continue
+            inc_tpl_sc = finite_float(bstep.get("inc_tpl_score"))
+            for bc in bstep.get("candidates") or ():
+                if not isinstance(bc, Mapping) or not bc.get("digest"):
+                    continue
+                bsc = finite_float(bc.get("score"))
+                if bsc is None:
+                    bsc = finite_float(bc.get("det_score"))
+                if bsc is not None:
+                    boot_scores_by_digest[str(bc["digest"])] = (bsc, inc_tpl_sc)
+            grad_c = bstep.get("graduated_candidate")
+            if isinstance(grad_c, Mapping) and grad_c.get("digest"):
+                gsc = finite_float(grad_c.get("score"))
+                if gsc is None:
+                    gsc = finite_float(grad_c.get("det_score"))
+                if gsc is None:
+                    gsc = finite_float(bstep.get("best_score"))
+                if gsc is not None:
+                    boot_scores_by_digest[str(grad_c["digest"])] = (gsc, inc_tpl_sc)
+
         for round_, candidate in _compared(view, finished_only=True):
             decision = candidate["decision"]
             delta = finite_float(decision.get("delta"))
             if decision.get("adopted") or delta is None or delta >= min_delta:
                 continue
+            cand_digest = str(candidate.get("digest") or "")
+            if cand_digest and cand_digest in protected_digests:
+                continue  # active stepping-stone / frontier ancestor must never hard-block follow-up edits
             reason = str(decision.get("reason") or "")
             if reason == "pruned_after_replicate_0":
                 continue  # 1-replicate early-pruned candidate must not hard-block a mechanism as a dead end
+            req_pr = finite_float(decision.get("required_probe_pass_rate"))
+            cand_pr = finite_float(decision.get("probe_pass_rate"))
+            probe_ok = (
+                not bool(decision.get("probe_failures"))
+                and (req_pr is None or cand_pr is None or cand_pr >= req_pr - 1e-9)
+            )
+            diag_ok = not bool(decision.get("diagnostic_violations")) and not bool(
+                decision.get("diagnostic_errors")
+            )
             if reason == "below_practical_delta" and delta > 0.0:
                 task_verdicts = decision.get("tasks") or ()
-                req_pr = finite_float(decision.get("required_probe_pass_rate"))
-                cand_pr = finite_float(decision.get("probe_pass_rate"))
-                probe_ok = (
-                    not bool(decision.get("probe_failures"))
-                    and (req_pr is None or cand_pr is None or cand_pr >= req_pr - 1e-9)
-                )
-                diag_ok = not bool(decision.get("diagnostic_violations")) and not bool(
-                    decision.get("diagnostic_errors")
-                )
                 if (
                     task_verdicts
                     and probe_ok
@@ -1097,18 +1145,65 @@ def dead_ends(
                     )
                 ):
                     continue  # non-regressing, probe-compliant positive micro-step is not a hard dead end
+            smoke_obj = candidate.get("smoke") if isinstance(candidate.get("smoke"), Mapping) else {}
+            # Cold-start strong-baseline exemption: when a candidate substantially beat a naive 0.0 seed
+            # template locally/deterministically and its hidden delta vs agent episodes stayed within noise
+            # (CI crosses zero or below_practical_delta/interval_crosses_zero with delta > -0.005) while
+            # passing probes and diagnostics, do not lock it in as a hard dead end.
+            local_cand_mean: float | None = None
+            local_inc_mean: float | None = None
+            if isinstance(smoke_obj.get("tasks"), Mapping):
+                c_scs = [
+                    sc for te in smoke_obj["tasks"].values()
+                    if isinstance(te, Mapping) and (sc := finite_float(te.get("score"))) is not None
+                ]
+                i_scs = [
+                    sc for te in smoke_obj["tasks"].values()
+                    if isinstance(te, Mapping) and (sc := finite_float(te.get("incumbent_score"))) is not None
+                ]
+                if c_scs:
+                    local_cand_mean = sum(c_scs) / len(c_scs)
+                if i_scs:
+                    local_inc_mean = sum(i_scs) / len(i_scs)
+            if local_cand_mean is None:
+                local_cand_mean = finite_float(smoke_obj.get("suite_score"))
+            if local_cand_mean is None:
+                local_cand_mean = finite_float(smoke_obj.get("score"))
+            if local_inc_mean is None:
+                local_inc_mean = finite_float(smoke_obj.get("incumbent_suite_score"))
+            if local_inc_mean is None:
+                local_inc_mean = finite_float(smoke_obj.get("incumbent_score"))
+            if cand_digest and cand_digest in boot_scores_by_digest:
+                b_sc, b_inc = boot_scores_by_digest[cand_digest]
+                if local_cand_mean is None or b_sc > local_cand_mean:
+                    local_cand_mean = b_sc
+                if local_inc_mean is None and b_inc is not None:
+                    local_inc_mean = b_inc
+            interval = decision.get("interval")
+            ci_lo = finite_float(interval[0]) if isinstance(interval, (list, tuple)) and len(interval) >= 2 else None
+            ci_hi = finite_float(interval[1]) if isinstance(interval, (list, tuple)) and len(interval) >= 2 else None
+            ci_crosses_zero = ci_lo is not None and ci_hi is not None and ci_lo <= 0.0 <= ci_hi
+            if (
+                local_inc_mean is not None
+                and local_inc_mean <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9
+                and local_cand_mean is not None
+                and local_cand_mean >= COLD_START_NAIVE_LOCAL_SCORE + 0.05
+                and delta > -0.005
+                and (ci_crosses_zero or reason in ("below_practical_delta", "interval_crosses_zero"))
+                and probe_ok
+                and diag_ok
+            ):
+                continue
             timeout_contaminated, _, _ = candidate_judge_timeout_info(round_, candidate)
             if timeout_contaminated:
                 continue  # runtime/judge timeout crash must not block faster algorithmic fixes as dead ends
             if lines := patch_lines(candidate.get("changes") or ()):
                 summary = str(candidate.get("summary") or "")
                 families: list[str] | None = None
-                cand_digest = str(candidate.get("digest") or "")
                 if cand_digest:
                     with contextlib.suppress(HarnessError, OSError):
                         h_obj = resolve(cand_digest)
                         families = sorted(extract_model_families(h_obj.root / "template", require_used=True))
-                smoke_obj = candidate.get("smoke") if isinstance(candidate.get("smoke"), Mapping) else {}
                 smoke_pr = finite_float((smoke_obj.get("probes") or {}).get("pass_rate")) if isinstance(
                     smoke_obj.get("probes"), Mapping
                 ) else None
@@ -1149,6 +1244,7 @@ def dead_ends(
                         old_min_group_local = min(sum(vs) / len(vs) for vs in grp_scores.values() if vs)
                 found.append({
                     "label": version_label(view["run_id"], round_["generation"], candidate["name"], current=current),
+                    **({"digest": cand_digest} if cand_digest else {}),
                     "same_run": (view.get("run_id") or view.get("id")) == current,
                     "delta": delta,
                     "reason": str(decision.get("reason") or ""),
@@ -2483,9 +2579,10 @@ def _resolve_probe_gate_incumbent(
     When the incumbent template is non-naive (mean local score > 0.05) or already meets
     ``min_probe_pass_rate``, keep ``ref_probes`` unchanged. When the raw incumbent template is a
     naive/seed baseline (mean local score <= 0.05 and aggregate probe rate < ``min_probe_pass_rate``,
-    e.g. a Gen 0 seed at 0% probes while Gen 0 episodes achieved 75–78%), promote
-    ``min(incumbent_episode_probe_rate, min_probe_pass_rate)`` so screening does not silently drop
-    to the 50% fallback floor and admit candidates doomed to fail outer-loop adoption.
+    e.g. a Gen 0 seed at 0% probes while Gen 0 episodes achieved 87.7%), promote the true observed
+    ``incumbent_episode_probe_rate`` without clamping it down to ``min_probe_pass_rate`` so
+    ``check_candidate`` enforces and displays the exact outer-loop
+    ``required_probe_pass_rate = max(min_rate, ep_rate - tol)`` rather than hiding the real gate.
     """
 
     if not ref_probes:
@@ -2523,7 +2620,7 @@ def _resolve_probe_gate_incumbent(
             if ref_rates:
                 ref_agg = sum(ref_rates) / len(ref_rates)
                 if ref_agg < min_rate - 1e-9 and ep_rate > ref_agg + 1e-9:
-                    return None, min(ep_rate, min_rate)
+                    return None, ep_rate
     return ref_probes, None
 
 
@@ -2608,13 +2705,19 @@ _IMPORT_SMOKE_SNIPPET = (
 )
 
 
+IMPORT_SMOKE_TIMEOUT_SECONDS = 45.0
+
+
 def _smoke_check_installed_packages(
     py_exe: Path,
     packages: Sequence[str],
     *,
-    timeout: float = 15.0,
+    timeout: float = IMPORT_SMOKE_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    """Run a bounded isolated ``import`` smoke check in ``model-python`` for installed PEP 508 specs."""
+    """Run a bounded isolated ``import`` smoke check in ``model-python`` for installed PEP 508 specs.
+
+    Distinguishes ``status`` in ``{"passed", "timeout", "failed"}`` and preserves ``error`` diagnostics.
+    """
 
     dist_names: list[str] = []
     seen: set[str] = set()
@@ -2628,7 +2731,7 @@ def _smoke_check_installed_packages(
             seen.add(key)
             dist_names.append(dn)
     if not dist_names:
-        return {"checked": 0, "passed": True, "failed": [], "results": []}
+        return {"checked": 0, "status": "passed", "passed": True, "failed": [], "results": []}
     clean_env = {
         k: v
         for k, v in os.environ.items()
@@ -2648,14 +2751,16 @@ def _smoke_check_installed_packages(
     except subprocess.TimeoutExpired:
         return {
             "checked": len(dist_names),
+            "status": "timeout",
             "passed": False,
             "failed": dist_names,
-            "error": f"import smoke check timed out after {timeout:.0f}s",
+            "error": f"import smoke check timed out after {float(timeout):.0f}s",
             "results": [],
         }
     except OSError as exc:
         return {
             "checked": len(dist_names),
+            "status": "failed",
             "passed": False,
             "failed": dist_names,
             "error": f"import smoke check failed to launch: {exc}",
@@ -2674,18 +2779,47 @@ def _smoke_check_installed_packages(
         err_tail = (proc.stderr or raw_out or f"exit_code={proc.returncode}").strip()[-300:]
         return {
             "checked": len(dist_names),
+            "status": "failed",
             "passed": False,
             "failed": dist_names,
             "error": err_tail,
             "results": [],
         }
-    failed = [str(r.get("distribution") or r.get("module") or "") for r in parsed if not r.get("ok")]
+    failed_rows = [r for r in parsed if not r.get("ok")]
+    failed = [str(r.get("distribution") or r.get("module") or "") for r in failed_rows]
+    if failed:
+        err_summary = "; ".join(
+            f"{r.get('distribution') or r.get('module')}: {r.get('error') or 'import failed'}"
+            for r in failed_rows
+        )[:480]
+        return {
+            "checked": len(parsed),
+            "status": "failed",
+            "passed": False,
+            "failed": failed,
+            "error": err_summary,
+            "results": parsed,
+        }
     return {
         "checked": len(parsed),
-        "passed": len(failed) == 0,
-        "failed": failed,
+        "status": "passed",
+        "passed": True,
+        "failed": [],
         "results": parsed,
     }
+
+
+def _train_data_has_action_columns(train_data: Sequence[Mapping[str, Any]]) -> bool:
+    """True when any training task exposes known-future action columns."""
+
+    for item in train_data:
+        fcols = [str(c) for c in (item.get("future_columns") or ())]
+        if not fcols or item.get("fit_future") is None:
+            continue
+        f_roles = _task_future_roles(item.get("spec") or {})
+        if any(_canonical_role_bucket(f_roles.get(fc)) == "action" for fc in fcols):
+            return True
+    return False
 
 
 def _build_convex_blend_probe_template(
@@ -3064,6 +3198,8 @@ class EvolverTools:
                  bootstrap_frontier: Sequence[Mapping[str, Any]] = (),
                  force_template_only: bool = False,
                  bootstrap_probe_floor: float | None = None,
+                 stepping_stone_labels: Iterable[str] = (),
+                 stepping_stone_digests: Iterable[str] = (),
                  ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
@@ -3084,6 +3220,17 @@ class EvolverTools:
         self.bootstrap_frontier: tuple[dict[str, Any], ...] = tuple(
             dict(entry) for entry in (bootstrap_frontier or ()) if isinstance(entry, Mapping)
         )
+        self._active_stepping_stone_labels: set[str] = {
+            str(lbl) for lbl in (stepping_stone_labels or ()) if str(lbl)
+        }
+        self._active_stepping_stone_digests: set[str] = {
+            str(dig) for dig in (stepping_stone_digests or ()) if str(dig)
+        } | {
+            str(entry["digest"])
+            for entry in self.bootstrap_frontier
+            if entry.get("digest")
+        }
+        self._archive_tpl_lines: dict[str, set[str]] = {}
         raw_boot_floor = finite_float(bootstrap_probe_floor)
         self.bootstrap_probe_floor: float | None = (
             max(0.0, min(1.0, raw_boot_floor)) if raw_boot_floor is not None else None
@@ -3150,6 +3297,7 @@ class EvolverTools:
         self._incumbent_probes: dict[str, dict[str, Any]] | None = None  # incumbent counterfactual probes (lazy)
         self._archive_smokes: dict[str, dict[str, dict[str, Any]]] = {}
         self._incumbent_lock = threading.Lock()  # held while it is judged
+        self._check_lock = threading.Lock()  # serialize parallel check_candidate calls to prevent N×M judge contention
         self._screen_lock = threading.Lock()  # one screen_templates call at a time: each already judges several tasks
         self._screened: float = 0.0  # variants screened in this session (fractional under scope="fast")
         self._shared_judged = shared_judged
@@ -3844,6 +3992,65 @@ class EvolverTools:
             return f"最差数据组本地得分显著修复（{old_mgl:+.4f} → {cand_mgl:+.4f}）"
         return None
 
+    def _dead_end_soft_exempt_reason(
+        self,
+        name: str,
+        item: Mapping[str, Any],
+        mine: set[str],
+        *,
+        template_changed: bool = True,
+    ) -> str | None:
+        """Return a soft-warning downgrade reason when hard dead-end blocking would create a false Catch-22.
+
+        Downgrades (keeping a soft warning) when:
+        1. ``item`` is an active stepping-stone / frontier ancestor (including any slot's starting base);
+        2. ``mine`` carries genuinely new non-template workflow edits (``skills/``, ``notes/``,
+           ``instructions.md``, ``hooks/``, ``memory/``) sitting on top of a shared template scaffold;
+        3. Cold-start template relaxation (aligned with ``_overlap_score``): the incumbent is still naive
+           (local mean <= ``COLD_START_NAIVE_LOCAL_SCORE``) and the candidate adds substantive net-new
+           template lines on top of the shared scaffold (rather than repeating the dead end verbatim).
+        """
+
+        del name
+        lbl = str(item.get("label") or "")
+        dig = str(item.get("digest") or "")
+        with self._lock:
+            active_base_labels = set(self.bases.values())
+        if (
+            (lbl and (lbl in self._active_stepping_stone_labels or lbl in active_base_labels))
+            or (dig and dig in self._active_stepping_stone_digests)
+        ):
+            return "该历史版本属于当前活跃踏脚石/前沿祖先，仅保留软提醒"
+
+        dead_lines = item.get("lines") or set()
+        mine_non_tpl = {
+            ln for ln in mine
+            if not ln.startswith("template/") and not ln.startswith("harness.toml:")
+        }
+        if mine_non_tpl:
+            dead_non_tpl = {
+                ln for ln in dead_lines
+                if not ln.startswith("template/") and not ln.startswith("harness.toml:")
+            }
+            if not dead_non_tpl or edit_overlap(mine_non_tpl, dead_non_tpl) < HARD_DEAD_END_OVERLAP:
+                return "包含全新的非模板工作流/指令/技能改动，共享底层模板骨架不作硬拦截"
+
+        if template_changed and self.smoke is not None and self.incumbent is not None:
+            mine_tpl = {ln for ln in mine if ln.startswith("template/")}
+            dead_tpl = {ln for ln in dead_lines if ln.startswith("template/")}
+            net_new_tpl = mine_tpl - dead_tpl
+            if mine_tpl and len(net_new_tpl) >= max(15, int(0.15 * len(mine_tpl))):
+                try:
+                    inc_mean = self._reports_mean_score(self.incumbent_smoke())
+                except Exception:
+                    inc_mean = None
+                if inc_mean is not None and inc_mean <= COLD_START_NAIVE_LOCAL_SCORE:
+                    return (
+                        f"当前仍处于朴素模板冷启动起点（本地均分 ≤ {COLD_START_NAIVE_LOCAL_SCORE:.2f}），"
+                        f"且新增 {len(net_new_tpl)} 行实质增量模板改动，降级为软提醒放行"
+                    )
+        return None
+
     def dead_end_problems(
         self,
         name: str,
@@ -3858,7 +4065,10 @@ class EvolverTools:
     ) -> list[str]:
         """Under stagnation (``stagnant_rounds >= 1``), upgrade intra-run dead-end overlap >= 60% to hard rejection.
 
-        Downgrades to a soft warning (instead of hard blocking) when either:
+        Downgrades to a soft warning (instead of hard blocking) when:
+        - ``item`` is an active stepping-stone / frontier ancestor, OR
+        - ``mine`` introduces genuinely new non-template workflow edits on top of a shared template scaffold, OR
+        - cold-start relaxation applies (naive incumbent + substantive net-new incremental template diff), OR
         - the new template-edited candidate introduces a genuinely new model family absent from the dead end, OR
         - post-judge local evaluation verifies a targeted repair (probe pass-rate +0.05, violation cleared to <= cap,
           or worst-group local score +0.03).
@@ -3883,6 +4093,10 @@ class EvolverTools:
                 continue
             share = edit_overlap(mine, item["lines"])
             if share >= HARD_DEAD_END_OVERLAP:
+                if self._dead_end_soft_exempt_reason(
+                    name, item, mine, template_changed=template_changed
+                ):
+                    continue
                 if self._dead_end_family_escaped(item, cand_families, template_changed=template_changed):
                     continue  # genuinely new model family sharing prior scaffolding stays a warning, not a hard block
                 if self._dead_end_targeted_repair(
@@ -3950,16 +4164,29 @@ class EvolverTools:
                 if share >= HARD_DEAD_END_OVERLAP
                 else None
             )
+            soft_exempt = (
+                self._dead_end_soft_exempt_reason(
+                    name, item, mine, template_changed=template_changed
+                )
+                if share >= HARD_DEAD_END_OVERLAP
+                else None
+            )
             if (
                 self.stagnant_rounds >= 1
                 and same_run
                 and share >= HARD_DEAD_END_OVERLAP
+                and not soft_exempt
                 and not self._dead_end_family_escaped(item, cand_families, template_changed=template_changed)
                 and not repair_reason
             ):
                 continue  # already hard-rejected by dead_end_problems
             if share >= SIMILAR_EDITS:
-                if repair_reason:
+                if soft_exempt:
+                    found.append(
+                        f"候选 {name} 与 {item['label']} 共享较多行（重叠 {share:.0%}，"
+                        f"Δ {item['delta']:+.4f}，{item['reason']}）；{soft_exempt}。"
+                    )
+                elif repair_reason:
                     found.append(
                         f"候选 {name} 新增或改动的行有 {share:.0%} 与 {item['label']} 相同"
                         f"（Δ {item['delta']:+.4f}，{item['reason']}），但已验证定向修复：{repair_reason}，"
@@ -4107,6 +4334,62 @@ class EvolverTools:
         refs.discard("")
         return refs
 
+    def _archived_template_lines(self, label: str) -> set[str]:
+        """Cached template-only added lines of ``self.archived[label]`` relative to ``self.incumbent``."""
+
+        with self._lock:
+            cached = self._archive_tpl_lines.get(label)
+        if cached is not None:
+            return cached
+        arch = self.archived.get(label)
+        if arch is None or self.incumbent is None:
+            return set()
+        try:
+            lines = {
+                ln for ln in edit_lines(arch.root, self.incumbent.root)
+                if ln.startswith("template/")
+            }
+        except OSError:
+            lines = set()
+        with self._lock:
+            self._archive_tpl_lines[label] = lines
+        return lines
+
+    def _infer_implicit_base(self, against_incumbent: set[str]) -> str | None:
+        """Infer an archived stepping-stone / frontier base when copied into a candidate without ``reset_candidate``."""
+
+        if not self.archived or self.incumbent is None:
+            return None
+        cand_tpl = {ln for ln in against_incumbent if ln.startswith("template/")}
+        if len(cand_tpl) < 20:
+            return None
+        dead_digests = {str(d.get("digest") or "") for d in self.dead_ends if d.get("digest")}
+        dead_labels = {str(d.get("label") or "") for d in self.dead_ends if d.get("label")}
+        best: tuple[tuple[float, float], str] | None = None
+        for lbl, arch in self.archived.items():
+            if arch.digest == self.incumbent.digest:
+                continue
+            is_active_stone = (
+                lbl in self._active_stepping_stone_labels
+                or arch.digest in self._active_stepping_stone_digests
+            )
+            if not is_active_stone and (arch.digest in dead_digests or lbl in dead_labels):
+                continue
+            arch_tpl = self._archived_template_lines(lbl)
+            if len(arch_tpl) < 20:
+                continue
+            shared = len(cand_tpl & arch_tpl)
+            if shared < 15:
+                continue
+            containment = shared / len(arch_tpl)
+            union = len(cand_tpl | arch_tpl)
+            jaccard = (shared / union) if union > 0 else 0.0
+            if containment >= 0.70 and (jaccard >= 0.45 or containment >= 0.80):
+                rank = (containment, jaccard)
+                if best is None or rank > best[0]:
+                    best = (rank, lbl)
+        return best[1] if best is not None else None
+
     def _edit_sets(
         self,
         name: str,
@@ -4118,8 +4401,8 @@ class EvolverTools:
         use_current_base: bool = True,
     ) -> tuple[set[str], set[str]]:
         """A candidate's added lines relative to the incumbent, and relative to the starting version it was reset
-        to (accounting for ``scope='template'`` hybrids so unchanged incumbent prose/backtest lines never pollute
-        overlap or dead-end checks)."""
+        to (accounting for ``scope='template'`` hybrids and implicit archived stepping-stone copies so unchanged
+        scaffolding never pollutes overlap or dead-end checks)."""
 
         against_incumbent = edit_lines(root, self.incumbent.root)
         if use_current_base:
@@ -4130,6 +4413,14 @@ class EvolverTools:
         else:
             base, scope, upgraded = base_label, base_scope, bool(upgraded_bt)
         if not base or base not in self.archived:
+            inferred = self._infer_implicit_base(against_incumbent)
+            if inferred and inferred in self.archived:
+                against_inf_tpl = {
+                    line for line in edit_lines(root, self.archived[inferred].root)
+                    if line.startswith("template/")
+                }
+                against_inc_other = {line for line in against_incumbent if not line.startswith("template/")}
+                return against_incumbent, against_inf_tpl | against_inc_other
             return against_incumbent, against_incumbent
         if scope == "template":
             against_base_tpl = {
@@ -4807,6 +5098,12 @@ class EvolverTools:
             executed_reports = reports
             report = reports[self.smoke.task.id]
             smoke = {key: report[key] for key in ("status", "score", "coverage", "fit_seconds", "seconds")}
+            suite_ok_scores = [
+                sc for item in reports.values()
+                if item.get("status") == "ok" and (sc := finite_float(item.get("score"))) is not None
+            ]
+            if suite_ok_scores:
+                smoke["suite_score"] = round(sum(suite_ok_scores) / len(suite_ok_scores), 6)
             smoke["min_coverage"] = round(
                 min(
                     (
@@ -4901,6 +5198,29 @@ class EvolverTools:
                             "短本地窗口已超时，在更长的隐藏期和高并发下极易再次超时扣分。"
                             "请先消除 O(T²) 逐起点重算或降低单次拟合/预测开销后再提交。"
                         )
+                    severe_quad_tasks: list[str] = []
+                    for t_id, t_rep in sorted(reports.items()):
+                        qp = t_rep.get("quadratic_probe")
+                        if not isinstance(qp, Mapping) or not bool(qp.get("is_quadratic")):
+                            continue
+                        ratio_q = finite_float(qp.get("ratio"))
+                        ms_long_q = finite_float(qp.get("ms_long"))
+                        if (
+                            ratio_q is not None
+                            and ms_long_q is not None
+                            and ratio_q >= QUADRATIC_BLOCK_RATIO_THRESHOLD - 1e-9
+                            and ms_long_q >= QUADRATIC_BLOCK_MS_LONG_THRESHOLD - 1e-9
+                        ):
+                            severe_quad_tasks.append(f"`{t_id}`({ratio_q:.1f}×, {ms_long_q:.1f}ms@512)")
+                    min_quad_tasks = 2 if len(reports) >= 2 else 1
+                    if len(severe_quad_tasks) >= min_quad_tasks:
+                        problems.append(
+                            f"模板触发严重 O(T²) 推理复杂度硬拦截（{len(severe_quad_tasks)}/{len(reports)} 个任务："
+                            f"{'、'.join(severe_quad_tasks[:4])}；阈值 ratio ≥ {QUADRATIC_BLOCK_RATIO_THRESHOLD:.1f}× "
+                            f"且 512 行中位耗时 ≥ {QUADRATIC_BLOCK_MS_LONG_THRESHOLD:.0f}ms）："
+                            "长历史隐藏期会导致单回合裁判耗时暴涨并超时；"
+                            "请将单步推理改为截取最大滞后窗口或 O(1) 增量更新后再提交。"
+                        )
                 reference = self.incumbent_smoke()
                 timeout_task_set = set(timeout_tasks)
                 unhealthy_blocking: list[str] = []
@@ -4945,7 +5265,74 @@ class EvolverTools:
                     warnings.append(
                         f"非 smoke 任务存在在任模板已有的低覆盖/异常项：{shown_pre}（未较在任退化）。"
                     )
+                if predictor_code_changed:
+                    collapsed_tasks: list[str] = []
+                    collapsed_cells: list[str] = []
+                    for t_id, t_rep in sorted(reports.items()):
+                        if str(t_rep.get("status") or "") != "ok":
+                            continue
+                        t_sc = finite_float(t_rep.get("score"))
+                        ref_t = reference.get(t_id) if isinstance(reference.get(t_id), Mapping) else None
+                        inc_sc = finite_float(ref_t.get("score")) if isinstance(ref_t, Mapping) else None
+                        task_floor = min(
+                            LOCAL_TASK_COLLAPSE_FLOOR,
+                            (inc_sc if inc_sc is not None else 0.0) - LOCAL_TASK_COLLAPSE_DROP,
+                        )
+                        if t_sc is not None and t_sc < task_floor - 1e-9:
+                            inc_note = (
+                                f"（在任 {inc_sc:+.4f}，下限 {task_floor:+.4f}）"
+                                if inc_sc is not None
+                                else f"（下限 {task_floor:+.4f}）"
+                            )
+                            collapsed_tasks.append(f"`{t_id}` 本地得分 {t_sc:+.4f}{inc_note}")
+                        ref_cell_map: dict[str, float] = {}
+                        if isinstance(ref_t, Mapping):
+                            for rc in ref_t.get("cells") or ():
+                                if isinstance(rc, Mapping) and rc.get("cell") is not None:
+                                    rv = finite_float(rc.get("skill"))
+                                    if rv is not None:
+                                        ref_cell_map[str(rc["cell"])] = rv
+                        for cell in t_rep.get("cells") or ():
+                            if not isinstance(cell, Mapping):
+                                continue
+                            c_val = finite_float(cell.get("skill"))
+                            if c_val is None or c_val >= LOCAL_CELL_COLLAPSE_THRESHOLD - 1e-9:
+                                continue
+                            c_name = str(cell.get("cell") or "?")
+                            ref_cv = ref_cell_map.get(c_name)
+                            if ref_cv is not None and ref_cv <= c_val + 0.05:
+                                continue
+                            if (
+                                ref_cv is None
+                                and inc_sc is not None
+                                and inc_sc <= LOCAL_CELL_COLLAPSE_THRESHOLD + 0.15
+                                and t_sc is not None
+                                and t_sc >= inc_sc - 1e-6
+                            ):
+                                continue
+                            collapsed_cells.append(f"`{t_id}` {c_name}={c_val:+.4f}")
+                    if collapsed_tasks or collapsed_cells:
+                        parts: list[str] = []
+                        if collapsed_tasks:
+                            parts.append("任务塌陷：" + "、".join(collapsed_tasks[:4]))
+                        if collapsed_cells:
+                            parts.append(
+                                f"单格严重塌陷（< {LOCAL_CELL_COLLAPSE_THRESHOLD:+.2f}）："
+                                + "、".join(collapsed_cells[:4])
+                            )
+                        problems.append(
+                            "模板本地检验触发局部塌陷硬拦截（"
+                            + "；".join(parts)
+                            + "）：高风险外推/爆炸会导致内循环起始分崩盘并卡死 horizon 门槛，"
+                            "请先修复异常尺度/控制外推与保护裁剪后再提交。"
+                        )
                 smoke["incumbent_score"] = reference[self.smoke.task.id].get("score")
+                inc_ok_scores = [
+                    sc for item in reference.values()
+                    if isinstance(item, Mapping) and (sc := finite_float(item.get("score"))) is not None
+                ]
+                if inc_ok_scores:
+                    smoke["incumbent_suite_score"] = round(sum(inc_ok_scores) / len(inc_ok_scores), 6)
                 smoke["tasks"] = {
                     task: {
                         "status": item["status"],
@@ -5794,7 +6181,7 @@ class EvolverTools:
 
         def one(index: int) -> tuple[dict[str, Any], Any]:
             if budget_event is not None and budget_event.is_set() and not _parent_cancelled():
-                return _budget_capped("probe budget expired before task started")
+                return _budget_capped("variant screening budget expired before task started")
             program = folder / f"{prefix}-{index}"
             shutil.rmtree(program, ignore_errors=True)
             shutil.copytree(template, program)
@@ -5812,7 +6199,7 @@ class EvolverTools:
                 )
             except Cancelled:
                 if budget_event is not None and budget_event.is_set() and not _parent_cancelled():
-                    return _budget_capped("probe budget expired while evaluating task")
+                    return _budget_capped("variant screening budget expired while evaluating task")
                 raise
             if report.get("status") == "ok":
                 fd = _forecast_digest(evaluation)
@@ -5955,6 +6342,17 @@ class EvolverTools:
                 probes = report.get("probes")
                 if isinstance(probes, Mapping) and probes and not _is_transient_probe_summary(probes):
                     entry["probes"] = copy.deepcopy(dict(probes))
+                raw_cells = report.get("cells")
+                if ok and isinstance(raw_cells, Sequence):
+                    clean_cells = [
+                        {"cell": str(c["cell"]), "skill": float(c["skill"])}
+                        for c in raw_cells
+                        if isinstance(c, Mapping)
+                        and c.get("cell") is not None
+                        and finite_float(c.get("skill")) is not None
+                    ]
+                    if clean_cells:
+                        entry["cells"] = clean_cells
             entries[task] = entry
         return entries
 
@@ -6189,6 +6587,11 @@ class EvolverTools:
 
     def check_candidate(self, name: str) -> dict[str, Any]:
         self._open()
+        with self._check_lock:
+            self._open()
+            return self._check_candidate_locked(name)
+
+    def _check_candidate_locked(self, name: str) -> dict[str, Any]:
         result, staging, epoch, raw_proposal, edit_pair, sig = self._inspect(name)
         shown = {key: value for key, value in result.items()
                  if key not in ("changes", "proposal", "template_sig", "non_template_shell_digest")}
@@ -6380,7 +6783,10 @@ class EvolverTools:
             base = float(sum(scores) / len(scores)) if scores else None
             results = []
             tpl_digests: dict[str, str] = {}
-            variant_workers = min(len(names), max(1, self.workers // max(1, len(active_benches))))
+            if len(active_benches) >= max(1, self.workers // 2):
+                variant_workers = 1
+            else:
+                variant_workers = min(len(names), max(1, self.workers // max(1, len(active_benches))))
             task_workers = max(1, self.workers // variant_workers)
             mode_b_screen = self._model_tools_enabled()
             variant_timeout_s = (
@@ -10110,6 +10516,17 @@ class EvolverTools:
                 }
                 if has_future:
                     ff_arr = np.asarray(raw_fit_future, dtype=np.float64)
+                    if control_blind and ff_arr.ndim == 3 and ff_arr.shape[2] == len(raw_fcols):
+                        f_roles_tr = _task_future_roles(item.get("spec") or {})
+                        act_cols_tr = [
+                            ci for ci, fc in enumerate(raw_fcols)
+                            if _canonical_role_bucket(f_roles_tr.get(fc)) == "action"
+                        ]
+                        if act_cols_tr:
+                            ff_arr = ff_arr.copy()
+                            for ci in act_cols_tr:
+                                finite_m = np.isfinite(ff_arr[:, :, ci])
+                                ff_arr[:, :, ci] = np.where(finite_m, 0.0, ff_arr[:, :, ci])
                     npz_payload["fit_future"] = ff_arr
                     row_meta["fit_future_shape"] = [int(d) for d in ff_arr.shape]
                 np.savez_compressed(npz_path, **npz_payload)
@@ -10402,6 +10819,36 @@ class EvolverTools:
                         "time": s_time_tail,
                         "history_len": np.array([s_vals.shape[0]], dtype=np.int64),
                     }
+                    # Build a genuinely distinct second dry-run input window to catch constant / fallback models
+                    mid_end = max(1, s_vals.shape[0] // 2)
+                    alt_start = max(0, mid_end - s_tail.shape[0])
+                    alt_tail = s_vals[alt_start:mid_end].copy()
+                    if alt_tail.shape[0] < 2 or (
+                        alt_tail.shape == s_tail.shape and bool(np.allclose(alt_tail, s_tail, equal_nan=True))
+                    ):
+                        alt_tail = s_tail.copy()
+                        if alt_tail.ndim == 2:
+                            for col_i in range(alt_tail.shape[1]):
+                                col_v = alt_tail[:, col_i]
+                                fin_m = np.isfinite(col_v)
+                                if bool(fin_m.any()):
+                                    std_v = float(np.std(col_v[fin_m]))
+                                    shift = max(1.0, std_v)
+                                    alt_tail[:, col_i] = np.where(fin_m, col_v + shift, col_v)
+                        else:
+                            fin_m = np.isfinite(alt_tail)
+                            alt_tail = np.where(fin_m, alt_tail + 1.0, alt_tail)
+                    alt_time_tail = (
+                        s_time[alt_start:alt_start + alt_tail.shape[0]]
+                        if s_time.shape[0] >= alt_start + alt_tail.shape[0]
+                        else np.arange(alt_start, alt_start + alt_tail.shape[0], dtype=np.int64)
+                    )
+                    dry_npz_alt: dict[str, np.ndarray] = {
+                        "history_tail": alt_tail,
+                        "values": alt_tail,
+                        "time": alt_time_tail,
+                        "history_len": np.array([max(1, mid_end)], dtype=np.int64),
+                    }
                     raw_seg_dr = sample_item.get("segment_id")
                     if raw_seg_dr is not None:
                         seg_dr = np.asarray(raw_seg_dr).ravel()
@@ -10411,28 +10858,65 @@ class EvolverTools:
                             else:
                                 seg_dr = np.asarray(seg_dr, dtype=np.int64)
                             dry_npz["segment_id"] = seg_dr[-s_tail.shape[0]:]
+                            dry_npz_alt["segment_id"] = seg_dr[alt_start:alt_start + alt_tail.shape[0]]
                     fut_shape_desc = "none"
+                    dry_npz_act: dict[str, np.ndarray] | None = None
                     raw_ff_dr = sample_item.get("fit_future")
                     raw_fcols_dr = [str(c) for c in (sample_item.get("future_columns") or ())]
                     if raw_ff_dr is not None and raw_fcols_dr:
                         ff_dr = np.asarray(raw_ff_dr, dtype=np.float64)
                         if ff_dr.ndim == 3 and ff_dr.shape[0] > 0 and ff_dr.shape[2] == len(raw_fcols_dr):
                             picked_f: np.ndarray | None = None
+                            picked_idx = -1
                             for r_i in range(ff_dr.shape[0] - 1, -1, -1):
                                 if bool(np.isfinite(ff_dr[r_i]).any()):
                                     picked_f = np.where(np.isfinite(ff_dr[r_i]), ff_dr[r_i], 0.0).copy()
+                                    picked_idx = r_i
                                     break
                             if picked_f is None:
                                 picked_f = np.zeros((ff_dr.shape[1], ff_dr.shape[2]), dtype=np.float64)
+                            alt_f: np.ndarray | None = None
+                            for r_i in range(max(0, min(mid_end - 1, ff_dr.shape[0] - 1)), -1, -1):
+                                if r_i != picked_idx and bool(np.isfinite(ff_dr[r_i]).any()):
+                                    alt_f = np.where(np.isfinite(ff_dr[r_i]), ff_dr[r_i], 0.0).copy()
+                                    break
+                            if alt_f is None:
+                                alt_f = picked_f.copy()
+                            f_roles_dr = _task_future_roles(sample_spec)
+                            act_idx_dr = [
+                                ci for ci, fc in enumerate(raw_fcols_dr)
+                                if _canonical_role_bucket(f_roles_dr.get(fc)) == "action"
+                            ]
                             if control_blind:
-                                f_roles_dr = _task_future_roles(sample_spec)
-                                for ci, fc in enumerate(raw_fcols_dr):
-                                    if _canonical_role_bucket(f_roles_dr.get(fc)) == "action":
-                                        picked_f[:, ci] = 0.0
+                                for ci in act_idx_dr:
+                                    picked_f[:, ci] = 0.0
+                                    alt_f[:, ci] = 0.0
                             dry_npz["future"] = picked_f
+                            dry_npz_alt["future"] = alt_f
                             fut_shape_desc = str(tuple(int(d) for d in picked_f.shape))
+                            if not control_blind and act_idx_dr:
+                                act_f = picked_f.copy()
+                                for ci in act_idx_dr:
+                                    col_all = ff_dr[:, :, ci]
+                                    fin_vals = col_all[np.isfinite(col_all)]
+                                    is_binary = (
+                                        fin_vals.size > 0
+                                        and bool(np.all((np.abs(fin_vals) <= 1e-6) | (np.abs(fin_vals - 1.0) <= 1e-6)))
+                                    )
+                                    if is_binary:
+                                        act_f[:, ci] = np.where(act_f[:, ci] >= 0.5, 0.0, 1.0)
+                                    else:
+                                        std_c = float(np.std(fin_vals)) if fin_vals.size > 1 else 0.0
+                                        delta_c = max(1.0, std_c)
+                                        act_f[:, ci] = act_f[:, ci] + delta_c
+                                dry_npz_act = {**dry_npz, "future": act_f}
                     dry_inputs_path = dry_dir / "inputs.npz"
                     np.savez(dry_inputs_path, **dry_npz)
+                    dry_inputs_alt_path = dry_dir / "inputs_alt.npz"
+                    np.savez(dry_inputs_alt_path, **dry_npz_alt)
+                    dry_inputs_act_path = dry_dir / "inputs_act.npz"
+                    if dry_npz_act is not None:
+                        np.savez(dry_inputs_act_path, **dry_npz_act)
                     dry_spec_path = dry_dir / "spec.json"
                     dry_spec_path.write_text(json.dumps(sample_spec), encoding="utf-8")
                     dry_manifest_path = dry_dir / "manifest.json"
@@ -10460,54 +10944,55 @@ class EvolverTools:
                         "import importlib.util, json, math, sys, traceback\n"
                         "from pathlib import Path\n"
                         "import numpy as np\n"
-                        "md_path, w_path, inp_path, sp_path, mf_path, out_path = [Path(a) for a in sys.argv[1:7]]\n"
+                        "md_path, w_path, inp1_path, inp2_path, sp_path, mf_path, out_path = [\n"
+                        "    Path(a) for a in sys.argv[1:8]\n"
+                        "]\n"
+                        "act_arg = sys.argv[8] if len(sys.argv) > 8 else ''\n"
+                        "inp_act_path = Path(act_arg) if act_arg else None\n"
                         "spec_d = json.loads(sp_path.read_text(encoding='utf-8'))\n"
                         "manifest_d = json.loads(mf_path.read_text(encoding='utf-8'))\n"
                         "targets = [str(t) for t in (spec_d.get('targets') or [])]\n"
                         "horizons = [int(h) for h in (spec_d.get('horizons') or [])]\n"
-                        "with np.load(inp_path, allow_pickle=False) as z:\n"
-                        "    arrays = {k: z[k] for k in z.files}\n"
+                        "n_t, n_h = len(targets), len(horizons)\n"
+                        "def _load_npz(p):\n"
+                        "    with np.load(p, allow_pickle=False) as z:\n"
+                        "        return {k: z[k] for k in z.files}\n"
+                        "arrays_1 = _load_npz(inp1_path)\n"
+                        "arrays_2 = _load_npz(inp2_path)\n"
+                        "arrays_act = _load_npz(inp_act_path) if (inp_act_path and inp_act_path.is_file()) else None\n"
                         "def _fail(kind, detail, tb=''):\n"
                         "    payload = {'ok': False, 'kind': kind, 'detail': detail, 'traceback': tb}\n"
                         "    out_path.write_text(json.dumps(payload), encoding='utf-8')\n"
                         "    sys.exit(1)\n"
-                        "try:\n"
-                        "    ms = importlib.util.spec_from_file_location('_ecogym_dry_model_def', md_path)\n"
-                        "    if ms is None or ms.loader is None:\n"
-                        "        _fail('import_error', f'could not load {md_path}')\n"
-                        "    mod = importlib.util.module_from_spec(ms)\n"
-                        "    ms.loader.exec_module(mod)\n"
-                        "    fn = getattr(mod, 'predict', None)\n"
-                        "    if not callable(fn):\n"
-                        "        _fail('missing_predict', 'model_def.py does not expose callable predict(...)')\n"
-                        "    raw = fn(str(w_path), arrays, manifest_d, spec_d)\n"
-                        "except BaseException as exc:\n"
-                        "    _fail('exception', f'{type(exc).__name__}: {exc}', traceback.format_exc()[-2400:])\n"
-                        "n_t, n_h = len(targets), len(horizons)\n"
-                        "if isinstance(raw, dict):\n"
-                        "    missing = [t for t in targets if t not in raw]\n"
-                        "    if missing:\n"
-                        "        rkeys = sorted(map(str, raw.keys()))\n"
-                        "        _fail('missing_targets', f'missing target keys {missing}; returned keys={rkeys}')\n"
-                        "    for t in targets:\n"
-                        "        try:\n"
-                        "            vals = np.asarray(list(raw[t]), dtype=np.float64).ravel()\n"
-                        "        except Exception as exc:\n"
-                        "            msg = f'target {t!r} output not convertible to float sequence: {exc}'\n"
-                        "            _fail('invalid_target_value', msg)\n"
-                        "        if vals.size != n_h:\n"
-                        "            msg = f'target {t!r} returned length {vals.size}, expected {n_h} for {horizons}'\n"
-                        "            _fail('shape_mismatch', msg)\n"
-                        "        bad_idx = [i for i, v in enumerate(vals.tolist()) if not math.isfinite(float(v))]\n"
-                        "        if bad_idx:\n"
-                        "            msg = (\n"
-                        "                f'target {t!r} produced {len(bad_idx)} NaN/Inf value(s) '\n"
-                        "                f'at horizon indices {bad_idx}: {vals.tolist()}'\n"
-                        "            )\n"
-                        "            _fail('non_finite_output', msg)\n"
-                        "    ok_d = {'ok': True, 'output_kind': 'dict', 'n_targets': n_t, 'n_horizons': n_h}\n"
-                        "    out_path.write_text(json.dumps(ok_d), encoding='utf-8')\n"
-                        "else:\n"
+                        "def _validate(raw):\n"
+                        "    if isinstance(raw, dict):\n"
+                        "        missing = [t for t in targets if t not in raw]\n"
+                        "        if missing:\n"
+                        "            rkeys = sorted(map(str, raw.keys()))\n"
+                        "            msg = f'missing target keys {missing}; returned keys={rkeys}'\n"
+                        "            _fail('missing_targets', msg)\n"
+                        "        chunks = []\n"
+                        "        for t in targets:\n"
+                        "            try:\n"
+                        "                vals = np.asarray(list(raw[t]), dtype=np.float64).ravel()\n"
+                        "            except Exception as exc:\n"
+                        "                msg = f'target {t!r} output not convertible to float sequence: {exc}'\n"
+                        "                _fail('invalid_target_value', msg)\n"
+                        "            if vals.size != n_h:\n"
+                        "                msg = f'target {t!r} len {vals.size}, expected {n_h} for {horizons}'\n"
+                        "                _fail('shape_mismatch', msg)\n"
+                        "            bad_idx = [\n"
+                        "                i for i, v in enumerate(vals.tolist()) if not math.isfinite(float(v))\n"
+                        "            ]\n"
+                        "            if bad_idx:\n"
+                        "                msg = (\n"
+                        "                    f'target {t!r} produced {len(bad_idx)} NaN/Inf value(s) '\n"
+                        "                    f'at horizon indices {bad_idx}: {vals.tolist()}'\n"
+                        "                )\n"
+                        "                _fail('non_finite_output', msg)\n"
+                        "            chunks.append(vals)\n"
+                        "        vec = np.concatenate(chunks) if chunks else np.zeros((0,), dtype=np.float64)\n"
+                        "        return 'dict', vec, None\n"
                         "    try:\n"
                         "        arr = np.asarray(raw, dtype=np.float64)\n"
                         "    except Exception as exc:\n"
@@ -10532,8 +11017,67 @@ class EvolverTools:
                         "    if non_fin > 0:\n"
                         "        sh = tuple(int(d) for d in arr.shape)\n"
                         "        _fail('non_finite_output', f'ndarray output shape {sh} contains {non_fin} NaN/Inf')\n"
-                        "    ok_a = {'ok': True, 'output_kind': 'ndarray', 'shape': [int(d) for d in arr.shape]}\n"
-                        "    out_path.write_text(json.dumps(ok_a), encoding='utf-8')\n",
+                        "    return 'ndarray', arr.ravel(), [int(d) for d in arr.shape]\n"
+                        "try:\n"
+                        "    ms = importlib.util.spec_from_file_location('_ecogym_dry_model_def', md_path)\n"
+                        "    if ms is None or ms.loader is None:\n"
+                        "        _fail('import_error', f'could not load {md_path}')\n"
+                        "    mod = importlib.util.module_from_spec(ms)\n"
+                        "    ms.loader.exec_module(mod)\n"
+                        "    fn = getattr(mod, 'predict', None)\n"
+                        "    if not callable(fn):\n"
+                        "        _fail('missing_predict', 'model_def.py does not expose callable predict(...)')\n"
+                        "    raw_1 = fn(str(w_path), arrays_1, manifest_d, spec_d)\n"
+                        "except BaseException as exc:\n"
+                        "    _fail('exception', f'{type(exc).__name__}: {exc}', traceback.format_exc()[-2400:])\n"
+                        "out_kind, vec_1, arr_shape = _validate(raw_1)\n"
+                        "if vec_1.size > 0 and float(np.max(np.abs(vec_1))) <= 1e-12:\n"
+                        "    _fail(\n"
+                        "        'constant_zero_output',\n"
+                        "        'predict() returned all zeros on dry-run window 1 '\n"
+                        "        '(likely silent exception fallback or spec[\"columns\"] list-of-dict parsing bug)'\n"
+                        "    )\n"
+                        "try:\n"
+                        "    raw_2 = fn(str(w_path), arrays_2, manifest_d, spec_d)\n"
+                        "except BaseException as exc:\n"
+                        "    tb = traceback.format_exc()[-2400:]\n"
+                        "    _fail('exception', f'window 2: {type(exc).__name__}: {exc}', tb)\n"
+                        "_, vec_2, _ = _validate(raw_2)\n"
+                        "max_in_diff = float(np.max(np.abs(vec_2 - vec_1))) if vec_1.size > 0 else 0.0\n"
+                        "if vec_1.size > 0 and max_in_diff <= 1e-12:\n"
+                        "    _fail(\n"
+                        "        'zero_input_variance',\n"
+                        "        f'predict() returned identical output across 2 distinct input windows '\n"
+                        "        f'(max|dy|={max_in_diff:.2e}; likely constant fallback ignoring history inputs)'\n"
+                        "    )\n"
+                        "max_act_diff = None\n"
+                        "if arrays_act is not None and vec_1.size > 0:\n"
+                        "    try:\n"
+                        "        raw_act = fn(str(w_path), arrays_act, manifest_d, spec_d)\n"
+                        "    except BaseException as exc:\n"
+                        "        tb = traceback.format_exc()[-2400:]\n"
+                        "        _fail('exception', f'action probe: {type(exc).__name__}: {exc}', tb)\n"
+                        "    _, vec_act, _ = _validate(raw_act)\n"
+                        "    max_act_diff = float(np.max(np.abs(vec_act - vec_1)))\n"
+                        "    if max_act_diff <= 1e-12:\n"
+                        "        _fail(\n"
+                        "            'action_invariant_output',\n"
+                        "            f'predict() output was invariant to known-future action perturbation '\n"
+                        "            f'(max|dy|={max_act_diff:.2e}) while control_blind=False; '\n"
+                        "            'wire arrays[\"future\"] action cols into inference or pass control_blind=True'\n"
+                        "        )\n"
+                        "ok_d = {\n"
+                        "    'ok': True,\n"
+                        "    'output_kind': out_kind,\n"
+                        "    'n_targets': n_t,\n"
+                        "    'n_horizons': n_h,\n"
+                        "    'max_input_diff': round(max_in_diff, 6),\n"
+                        "}\n"
+                        "if arr_shape is not None:\n"
+                        "    ok_d['shape'] = arr_shape\n"
+                        "if max_act_diff is not None:\n"
+                        "    ok_d['max_action_diff'] = round(max_act_diff, 6)\n"
+                        "out_path.write_text(json.dumps(ok_d), encoding='utf-8')\n",
                         encoding="utf-8",
                     )
                     dry_argv = [
@@ -10544,9 +11088,11 @@ class EvolverTools:
                         str(model_def_file),
                         str(weight_file),
                         str(dry_inputs_path),
+                        str(dry_inputs_alt_path),
                         str(dry_spec_path),
                         str(dry_manifest_path),
                         str(verdict_path),
+                        str(dry_inputs_act_path) if dry_npz_act is not None else "",
                     ]
                     dry_cmd = confine_custom_trainer(
                         train_dir, self.runtime, dry_profile, dry_argv, allow_gpu=allow_gpu
@@ -10636,6 +11182,16 @@ class EvolverTools:
                         "task_id": sample_tid,
                         "output_kind": str(verdict.get("output_kind") or "ok"),
                         "seconds": dry_elapsed,
+                        **(
+                            {"max_input_diff": float(verdict["max_input_diff"])}
+                            if isinstance(verdict.get("max_input_diff"), (int, float))
+                            else {}
+                        ),
+                        **(
+                            {"max_action_diff": float(verdict["max_action_diff"])}
+                            if isinstance(verdict.get("max_action_diff"), (int, float))
+                            else {}
+                        ),
                     }
 
             extra_allowed = ALLOWED_WEIGHT_SUFFIXES | {".json"}
@@ -10947,10 +11503,42 @@ class EvolverTools:
         if bool(res.get("ok", False)):
             with contextlib.suppress(Exception):
                 invalidate_capability_cache()
-            smoke = _smoke_check_installed_packages(
-                Path(py_exe), list(res.get("packages") or clean_pkgs)
+            smoke = (
+                dict(res["import_smoke"])
+                if isinstance(res.get("import_smoke"), Mapping)
+                else _smoke_check_installed_packages(
+                    Path(py_exe), list(res.get("packages") or clean_pkgs)
+                )
             )
             res["import_smoke"] = smoke
+            smoke_status = str(smoke.get("status") or ("passed" if smoke.get("passed") else "failed"))
+            if smoke_status == "failed":
+                err_detail = str(
+                    smoke.get("error")
+                    or ", ".join(str(x) for x in (smoke.get("failed") or ()))
+                    or "import failed"
+                )[:480]
+                res["ok"] = False
+                res["error"] = f"package import smoke check failed: {err_detail}"
+                with contextlib.suppress(Exception):
+                    reg_cls = getattr(acquire_mod, "AcquiredResourceRegistry", None)
+                    if reg_cls is not None and hasattr(reg_cls, "remove_package"):
+                        reg = reg_cls()
+                        for spec_s in list(res.get("packages") or clean_pkgs):
+                            m_dist = _PEP508_DIST_RE.match(str(spec_s or ""))
+                            if m_dist:
+                                reg.remove_package(m_dist.group(1))
+        smoke_obj = res.get("import_smoke") if isinstance(res.get("import_smoke"), Mapping) else None
+        smoke_status_ev = (
+            str(smoke_obj.get("status") or ("passed" if smoke_obj.get("passed") else "failed"))
+            if smoke_obj is not None
+            else None
+        )
+        smoke_err_ev = (
+            str(smoke_obj["error"])[:600]
+            if smoke_obj is not None and smoke_obj.get("error")
+            else None
+        )
         return self._finalize_acquire_result(
             "package",
             res,
@@ -10960,10 +11548,12 @@ class EvolverTools:
                 "protected_torch": res.get("protected_torch"),
                 "elapsed_seconds": res.get("elapsed_seconds"),
                 **(
-                    {"import_smoke_passed": bool(res["import_smoke"].get("passed"))}
-                    if isinstance(res.get("import_smoke"), Mapping)
+                    {"import_smoke_passed": bool(smoke_obj.get("passed"))}
+                    if smoke_obj is not None
                     else {}
                 ),
+                **({"import_smoke_status": smoke_status_ev} if smoke_status_ev else {}),
+                **({"import_smoke_error": smoke_err_ev} if smoke_err_ev else {}),
             },
             clean_reason,
         )
@@ -11282,10 +11872,13 @@ class EvolverTools:
                 is_builtin_trainer and TRAINER_CATALOG[trainer_ref].interface == "sequence"
             )
             channel_independent = bool(f_schema.get("channel_independent", True))
+            has_action_cols = _train_data_has_action_columns(train_data)
             if control_blind is not None:
                 eff_control_blind = bool(control_blind)
             elif isinstance(f_schema.get("control_blind"), bool):
                 eff_control_blind = bool(f_schema["control_blind"])
+            elif not is_builtin_trainer and has_action_cols:
+                eff_control_blind = False
             else:
                 eff_control_blind = bool(channel_independent)
             f_schema["control_blind"] = eff_control_blind
@@ -12366,18 +12959,43 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
                 "（如过严门控或异常捕获）；请排查该时距的特征与启用条件。"
             )
     _ = target_count  # preserved in signature for backward compatibility; runtime black-box probes replace static AST
-    seen_rt_warns: set[str] = set()
-    for rep in reports.values():
-        if isinstance(rep, Mapping):
-            rep_for_rt = (
-                {k: v for k, v in rep.items() if k != "future_sensitivity"}
-                if not include_future_sensitivity and "future_sensitivity" in rep
-                else rep
-            )
+    from ..episodes import tools as _episodes_tools
+
+    agg_rt_fn = getattr(_episodes_tools, "aggregate_runtime_blackbox_warnings", None)
+    if callable(agg_rt_fn):
+        found.extend(agg_rt_fn(reports, include_future_sensitivity=include_future_sensitivity))
+    else:
+        seen_rt_warns: set[str] = set()
+        quad_hits: list[tuple[str, float, float, float]] = []
+        for tid, rep in sorted(reports.items()):
+            if not isinstance(rep, Mapping):
+                continue
+            qp = rep.get("quadratic_probe")
+            if isinstance(qp, Mapping) and qp.get("is_quadratic"):
+                ms_s = finite_float(qp.get("ms_short")) or 0.0
+                ms_l = finite_float(qp.get("ms_long")) or 0.0
+                rat = finite_float(qp.get("ratio")) or 0.0
+                quad_hits.append((str(tid), ms_s, ms_l, rat))
+            rep_for_rt = {
+                k: v for k, v in rep.items()
+                if k != "quadratic_probe" and (include_future_sensitivity or k != "future_sensitivity")
+            }
             for rw in runtime_blackbox_warnings(rep_for_rt):
                 if rw not in seen_rt_warns:
                     seen_rt_warns.add(rw)
                     found.append(rw)
+        if quad_hits:
+            quad_hits.sort(key=lambda item: (-item[3], -item[2], item[0]))
+            details = "、".join(
+                f"`{tid}`({rat:.2f}×, {ms_s:.2f}→{ms_l:.2f}ms)"
+                for tid, ms_s, ms_l, rat in quad_hits[:4]
+            )
+            extra_q = f" 等 {len(quad_hits)} 个任务" if len(quad_hits) > 4 else ""
+            found.append(
+                f"性能瓶颈告警（实测 O(T²) 推理复杂度，命中 {details}{extra_q}）："
+                "单步预报耗时随历史长度近似线性增长，在长隐藏期会显著拖慢或超时；"
+                "请将单步推理改为仅截取最大滞后所需尾部窗口或 O(1) 增量状态更新。"
+            )
     found.extend(_report_feature_degeneracy_warnings(reports, evals_map))
     if predictor_changed and template_dir is not None and (template_dir / "predictor.py").is_file():
         pred_src = _read_text(template_dir / "predictor.py", 200_000)
@@ -12870,16 +13488,49 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
         if bool(res.get("ok", False)):
             with contextlib.suppress(Exception):
                 invalidate_capability_cache()
-            smoke = _smoke_check_installed_packages(
-                Path(py_exe), list(res.get("packages") or clean_pkgs)
+            smoke = (
+                dict(res["import_smoke"])
+                if isinstance(res.get("import_smoke"), Mapping)
+                else _smoke_check_installed_packages(
+                    Path(py_exe), list(res.get("packages") or clean_pkgs)
+                )
             )
             res["import_smoke"] = smoke
-            with reg_lock:
-                for spec_s in list(res.get("packages") or clean_pkgs):
-                    m_dist = _PEP508_DIST_RE.match(str(spec_s or ""))
-                    if m_dist:
-                        dist_n = m_dist.group(1)
-                        reg_sources.setdefault(f"https://pypi.org/project/{dist_n}/", f"PyPI: {dist_n}")
+            smoke_status = str(smoke.get("status") or ("passed" if smoke.get("passed") else "failed"))
+            if smoke_status == "failed":
+                err_detail = str(
+                    smoke.get("error")
+                    or ", ".join(str(x) for x in (smoke.get("failed") or ()))
+                    or "import failed"
+                )[:480]
+                res["ok"] = False
+                res["error"] = f"package import smoke check failed: {err_detail}"
+                with contextlib.suppress(Exception):
+                    reg_cls = getattr(acquire_mod, "AcquiredResourceRegistry", None)
+                    if reg_cls is not None and hasattr(reg_cls, "remove_package"):
+                        reg = reg_cls()
+                        for spec_s in list(res.get("packages") or clean_pkgs):
+                            m_dist = _PEP508_DIST_RE.match(str(spec_s or ""))
+                            if m_dist:
+                                reg.remove_package(m_dist.group(1))
+            else:
+                with reg_lock:
+                    for spec_s in list(res.get("packages") or clean_pkgs):
+                        m_dist = _PEP508_DIST_RE.match(str(spec_s or ""))
+                        if m_dist:
+                            dist_n = m_dist.group(1)
+                            reg_sources.setdefault(f"https://pypi.org/project/{dist_n}/", f"PyPI: {dist_n}")
+        smoke_obj = res.get("import_smoke") if isinstance(res.get("import_smoke"), Mapping) else None
+        smoke_status_ev = (
+            str(smoke_obj.get("status") or ("passed" if smoke_obj.get("passed") else "failed"))
+            if smoke_obj is not None
+            else None
+        )
+        smoke_err_ev = (
+            str(smoke_obj["error"])[:600]
+            if smoke_obj is not None and smoke_obj.get("error")
+            else None
+        )
         rec_body: dict[str, Any] = {
             "generation": generation,
             "kind": "package",
@@ -12890,10 +13541,12 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
             "protected_torch": res.get("protected_torch"),
             "elapsed_seconds": res.get("elapsed_seconds"),
             **(
-                {"import_smoke_passed": bool(res["import_smoke"].get("passed"))}
-                if isinstance(res.get("import_smoke"), Mapping)
+                {"import_smoke_passed": bool(smoke_obj.get("passed"))}
+                if smoke_obj is not None
                 else {}
             ),
+            **({"import_smoke_status": smoke_status_ev} if smoke_status_ev else {}),
+            **({"import_smoke_error": smoke_err_ev} if smoke_err_ev else {}),
             "reason": clean_reason,
             "at_unix": time.time(),
             **({"error": str(res["error"])[:600]} if res.get("error") else {}),
@@ -14670,11 +15323,23 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     )
     if crossover_md:
         (work / "evidence" / "crossover_brief.md").write_text(crossover_md, encoding="utf-8")
+    active_stone_labels = {
+        lbl for lbl in seeded_bases.values()
+        if lbl and lbl in archived and archived[lbl].digest != incumbent.digest
+    }
+    active_stone_digests = {archived[lbl].digest for lbl in active_stone_labels}
+    for f_entry in view.get("frontier") or ():
+        if isinstance(f_entry, Mapping) and f_entry.get("digest"):
+            active_stone_digests.add(str(f_entry["digest"]))
+    for bf_entry in bootstrap_frontier or ():
+        if isinstance(bf_entry, Mapping) and bf_entry.get("digest"):
+            active_stone_digests.add(str(bf_entry["digest"]))
     failed = dead_ends(
         (*prior, view),
         suite.gates.min_delta if suite is not None else 0.0,
         current=run_id,
         task_groups=task_groups,
+        exclude_digests=active_stone_digests,
     )
     sat = saturated_mechanisms(failed)
     custom_seeded_bases = {c: b for c, b in seeded_bases.items() if b != seed_base_label}
@@ -14861,7 +15526,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          bootstrap_mode=bootstrap_mode,
                          bootstrap_frontier=bootstrap_frontier,
                          force_template_only=force_template_only,
-                         bootstrap_probe_floor=eff_boot_probe_floor)
+                         bootstrap_probe_floor=eff_boot_probe_floor,
+                         stepping_stone_labels=active_stone_labels,
+                         stepping_stone_digests=active_stone_digests)
     for candidate, base_lbl in seeded_bases.items():
         tools.bases[candidate] = base_lbl
         if candidate in seeded_scopes:
