@@ -1,5 +1,33 @@
 # Changelog
 
+## ecogym 0.6.0（2026-12-19 V17 冷启动模板引导、6 项效率/统计闭环修复与 Mode B 双轨因果化）
+
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 6 路真实运行 SQLite 账本与轨迹深度法医审计（`62355e4..fe883fa`），完成冷启动模板引导、双端锚定低谷防护、6 项运行期/统计核心缺陷修复、门控与预算收敛，以及 Mode B 双轨因果约束与调研期动态获取闭环，并同步更新双 V16 Colab 交付 Notebook 与精简归档 `dist/ecogym-src-v16-final.tar.gz`：
+
+- **P0-1 冷启动 Top-2 确定性模板引导 → 正式全智能体毕业验收**（`evolution/{loop,fold,verify,evolver}.py`、`web/plugin/lib/client.js`）：
+  - `EvolveConfig` 新增 `bootstrap_max_steps: int = 3`（设为 `0` 可关闭）；当 `auto_fast_track=True` 且 Gen 0 归因显示在任模板大幅落后智能体基线（`inc_agent_score - inc_tpl_score > 10 * min_delta`）时自动进入冷启动引导态，持久化 `bootstrap_step_started`/`bootstrap_step_finished` 账本事件并由 `fold.py`、`verify.py` 与前端 `client.js` 完整支持断点续跑、账本校验与进度展示；
+  - 维护 Top-2 `bootstrap_frontier` 正交多样性，每步仅执行单阶段 `force_template_only=True` 进化器（渐进预筛探针线 `max(0.55, min_probe_pass_rate - 0.10)`），通过全任务 `model_selection` 确定性直评推进前沿并配备 2 步无进展安全退出；满足全部硬门控且超越在任基线后经正式单侧 Wilcoxon 毕业对照晋升，零门控放松。
+- **P0-2 双端锚定低谷防护与冷启动 Group-DRO 排序**（`evolution/{loop,evolver}.py`、`evolution/evolver.md`、`episodes/{runner,workspace}.py`）：
+  - `loop.py:_extract_agent_local_baseline` 提取严格本地可见的 `calibration_uq` 在任中位基线（零隐藏期泄漏）并透传 `run_evolver`；`screen_templates` 逐任务报告 `agent_local_ref` 与 `gap_vs_agent_local`，在候选陷入中间锚定低谷（`>= 0.05` 且落后本地基线 `> 0.015`）时发出 `anchoring_risk_warning`，冷启动阶段启用 Group-DRO 排序键抑制单组塌陷；`evolver.md` 补充域无关多家族样本外凸融合指引；
+  - `runner.py` 以相对局部参考 `max(WEAK_START_THRESHOLD, max_ref_local)` 触发弱起点快速重写引导；`workspace.py` 提供只读 `notes/start_backup/`（自动排除出 `submission/`）并在 `TASK.md` 增补两轮渐进失败后的干净重写逃生通道与轮询禁令。
+- **P0-3 6 项运行期与统计核心缺陷修复**（`evolution/{evolver,loop}.py`、`episodes/{gateway,runner}.py`）：
+  - **进化器分级超时保护**：`collect()` 为每个候选的 `inspect()` 绑定独立 `_DeadlineCancel`（Mode A `240s` / Mode B `360s`）杜绝超时后长挂；`screen_templates` 引入单变体分级超时（`fast`: `180s/300s`，`full`: `300s/480s`），并保持 `inc_tpl` 在 `sys.path` 上支持懒加载导入；
+  - **VOI 快通解锁**：`_recent_template_attribution_voi` 新增截断正超额 `ucb_pos` 与 `max_over`，`_auto_fast_track_status` 取 `min(ucb, ucb_pos)` 并增加高留存低超额兜底条件（严格保持高噪声场景零误触）；
+  - **零分超时池清洗**：`_episode_health_fields` 持久化 `kept_start`/`auto_ratchet`/`auto_workspace_ratchet`/`start_local_score`，`_episode_healthy_for_reuse` 与 `_should_retry_degenerate_episode` 精准过滤朴素起点零提交超时回退的 `0.0000` 污染条目并保留有效回合；
+  - **健康起点边际收益早退**：`runner.py` 将 `CONTINUE_SHARE` 提升至 `0.35`，健康非弱起点连续多次不同代码本地评估无超噪声增益时主动早退并引导显式调用 `keep_start(reason)`；
+  - **工具轮询死循环熔断**：`gateway.py:_ToolLoopBreaker` 识别 `sleep N` 与复合轮询 shell 命令（含 `/dev/null` 重定向）、将 `noop_threshold` 收紧至 `3`、新增连续轮询累计耗时 `>= 180s` 熔断及连续 3 次重复失败 Action-Error 熔断；
+  - **独立训练 `segment_id` 透传**：`_run_custom_trainer_script` 写入 `int64` `segment_id` 至训练载荷并在 `manifest.json` 标记 `has_segment_id=True`。
+- **P1 内/外循环门控校准、死胡同修复豁免、接力 EB 收缩与预算收敛**（`episodes/tools.py`、`evolution/{evolver,relay,loop}.py`、双 V16 Notebook）：
+  - `tools.py` 更新 `MIN_PRACTICAL_GAIN=0.005`、`SE_LADDER_C0=0.85` 与前折最大退步封顶 `PRE_MAX_LOSS_CAP=0.025`（保留 `SE_PRE_Z=0.90`）；
+  - `evolver.py` 将 `dead_end_problems` 移至 `_judge_template` 与探针/诊断聚合之后，持久化历史探针/违例/最差组指标并对实现定向修复的候选降级为软警告；
+  - `relay.py` 对单锚点 `carried_leader` 施加 `0.25` 经验贝叶斯收缩并避免负偏移误伤未测亚军；
+  - `loop.py` 保留 `STOCHASTIC_INCUMBENT_REUSE_MAX_AGE=2`，缓存过期且历史健康池已有 `>= 2` 复本时仅增量补跑 `1` 复本/任务并入无偏池，并支持高并发 Gen 0 自动扩展至多 4 复本（`gen0_auto_repeats=True`）；双 Colab Notebook 默认预算收敛至 `minutes=30.0`、`evolver_minutes=60.0`（双阶段）/ `45.0`（单阶段）并显式设置 `bootstrap_max_steps=3`。
+- **P2 Mode B 双轨因果约束、Track-2 切片干跑与调研期预置动态获取**（`episodes/models/{worker_main,broker,client_shim}.py`、`evolution/{evolver,discovery}.py`）：
+  - **Track A 跨任务独立训练 `control_blind=True`**：`train_standalone_model` 对通道独立跨任务模型默认启用 `control_blind=True`（经 SafeTensors 清单与 `broker.py` 完整持久化透传，推理期对控制列严格零敏感 `∂g/∂u_action == 0`），并评估最优样本外凸融合输出 `blend_probe_pass_rate` 与 `blend_diagnostic_violation_rate`；
+  - **Track B 单任务因果单调与正交约束**：`fit_sequence`/`fit_tabular` 新增域无关 `action_monotonicity`（`-1 / 0 / +1`），在 `_FutureConditionedSeqNet` 中以 `sign * softplus(W)` 与 `0` 列结构屏蔽保证跨目标中性、配合仿射等变有限差分反事实正则与可选 `two_stage_orthogonal=True`，并在 GBDT 中透传 `monotone_constraints`；
+  - **Track-2 沙箱切片干跑与调研期预置获取**：自定义训练脚本导出 `model_def.py` 后立即在沙箱执行单任务切片契约干跑输出精确诊断；`_discover_methods` 在 `model_acquire_enabled=True` 时预挂 `install_model_package` 与 `download_model_weights`（复用全部安全门控与导入冒烟检查）。
+- **验证与可复现交付**：新增 3 套 V17 回归测试（`test_v17_episodes_and_models_fixes.py`、`test_v17_bootstrap_and_loop_fixes.py`、`test_v17_evolver_relay_and_modeb_fixes.py`）；全仓单测 **1,314 项全部通过（0 失败 / 0 错误**，51 项按预期跳过）、`uvx ruff@0.16.7 check` 0 错误、`node --check src/ecogym/web/plugin/lib/client.js` 通过、6 路真实 SQLite 账本离线回放与无 mock PyTorch/SafeTensors 端到端集成测试全部通过，并基于提交使用 `git archive` 可复现构建精简归档 `dist/ecogym-src-v16-final.tar.gz` 同步双 Colab Notebook。
+
 ## ecogym 0.6.0（2026-12-16 V15 / V16 全 5 域自主建模与最终交付版里程碑）— 零预下载自主 Mode B、按需动态获取与 17 项全仓审阅闭环加固
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；汇总 V15 五域可控生态世界模型扩展、V16 零预下载自主 GPU 建模与智能体按需动态获取架构重构，以及最终交付前全仓深度审阅 **P0–P2 共 17 项闭环修复** 与 V16 全 5 域最终交付包（`colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`、`colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`、`dist/ecogym-src-v16-final.tar.gz`）：
