@@ -46,6 +46,9 @@ AUTONOMOUS_MODE_B_DISCOVERY_PROMPT = (
     "请直接调用结构化工具 `search_pypi` 与 `search_hf_hub`**"
     "（`web_search` 专注学术论文与代码库，不会直接查询 HF/PyPI 注册表；"
     "`search_hf_hub` / `search_pypi` 返回的官方 URL 可直接写入 `record_discovery` 的 `source` 字段）。"
+    "若某个开源框架或公开权重经核验许可与硬件兼容且高度契合任务形态，你也可在调研阶段直接调用 "
+    "`install_model_package`（自动执行最小 `import` 冒烟验证）与 `download_model_weights` "
+    "完成预装预下载，使下游无网 GPU 构建会话第 1 轮即可离线调用。"
     "收到结果后，下一步立刻用 1 次 record_discovery 输出结构化 **Model Architecture Blueprint（模型架构蓝图）**"
     "（写清过去/未来输入通路、归纳偏置、物理/单调约束、损失函数与适配域/训练轨；"
     "若推荐按需动态获取开源框架或预训练权重，务必输出经 `search_pypi` / `search_hf_hub` 核验的精确可执行 "
@@ -837,8 +840,9 @@ def discover_methods(
             "HuggingFace 公开权重仓库切合当前任务形态，"
             "请直接在本调研会话调用结构化工具 `search_pypi` 与 `search_hf_hub` "
             "核验精确的包名版本、仓库 ID（`owner/repo`）与开源许可，并通过 `record_discovery` 记录；"
-            "下游进化评审员即可在宿主机按需调用 `install_model_package` "
-            "安装框架、调用 `download_model_weights` 下载权重至本地缓存，再在无网 GPU 沙箱内通过 "
+            "若确认可立即复用，**你也可在本调研阶段直接调用 `install_model_package`（附自动 `import` 冒烟测试）"
+            "预装框架或调用 `download_model_weights` 预下载权重至本地缓存**，"
+            "下游进化评审员（或自行按需补装/补下后）即可在无网 GPU 沙箱内通过 "
             "`ECOGYM_ACQUIRED_MODELS_DIR` + `local_files_only=True` 离线封装、微调、残差校准或集成。"
             "**系统未预装也未预下载任何特定品牌模型，是否获取以及获取哪一个完全由调研证据驱动。**\n"
             if mode_b_acquire
@@ -1046,9 +1050,14 @@ def method_guidance(mode: str, *, generation: int, registry: MethodRegistry | No
                          "直接基于内部证据、数据图谱和本地实现推进实验。")
         lines.append("`search_leads` 是搜索服务返回的标题和链接，尚未核查方法、成绩或适用性。"
                      "可以把线索用于提出自己的方案，说明实际借鉴和不确定性。")
-        lines.append(json.dumps({"status": discovery["status"], "records": discovery["records"],
-                                 "search_leads": discovery.get("search_leads", [])},
-                                ensure_ascii=False, indent=2))
+        handoff_payload: dict[str, Any] = {
+            "status": discovery["status"],
+            "records": discovery["records"],
+            "search_leads": discovery.get("search_leads", []),
+        }
+        if discovery.get("acquired_resources"):
+            handoff_payload["acquired_resources"] = discovery["acquired_resources"]
+        lines.append(json.dumps(handoff_payload, ensure_ascii=False, indent=2))
     elif search:
         acquire_search_hint = (
             " 若需按需获取开源框架或 HuggingFace 公开模型权重，也可检索其包名、仓库 ID、开源许可、"

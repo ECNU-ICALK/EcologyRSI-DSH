@@ -51,6 +51,7 @@ RELAY_STEPPING_STONE_MAX_LOSS = STEPPING_STONE_LOSS_CAP_MULT * DEFAULT_TASK_CAP 
 SINGLE_ANCHOR_CRASH_MEAN_MULT = 2.0 / 3.0  # mean drop <= -(2/3) * task_cap signals a crashed single anchor
 SINGLE_ANCHOR_CRASH_MIN_MULT = 2.0  # worst-task drop <= -2 * task_cap signals a crashed single anchor
 SINGLE_ANCHOR_NEG_OFFSET_CAP_MULT = 1.0  # cap negative stage offset from a single crashed anchor at -task_cap
+SINGLE_CARRIED_ANCHOR_EB_SHRINK = 0.25  # Empirical Bayes shrinkage on a single S1 carried_leader anchor shift
 SEVERE_SLOW_RUNTIME_SECONDS = 75.0  # local runtime above which a runner-up risks hidden judge timeout
 _JUDGE_TIMEOUT_STATUSES = frozenset({"timeout", "fit_timeout"})
 
@@ -894,6 +895,52 @@ def select_finalists(
             if stage_num == final_stage:
                 final_stage_deltas[key] = (st_beats, float(row_signal))
 
+    # Determine whether any candidate actually verified on final_stage already beats incumbent (either on
+    # final_stage alone or across its merged stages, e.g. a Stage-1+Stage-2 carried leader).
+    has_verified_final_viable = any(b for b, _ in final_stage_deltas.values())
+    if not has_verified_final_viable and final_stage > 0:
+        for _bkey, _bucket in merged.items():
+            if final_stage not in _bucket["stages_seen"]:
+                continue
+            if _bucket["task_deltas"]:
+                _pt = [sum(vs) / len(vs) for vs in _bucket["task_deltas"].values()]
+                _p = len(_pt)
+                _b = sum(1 for d in _pt if d > 0.0)
+                _m = (sum(_pt) / _p) if _p else None
+                _hl = _hodges_lehmann(_pt)
+                _mn = min(_pt) if _pt else None
+                _rob = (
+                    (_hl - max(0.0, -_mn - TAIL_TOLERANCE))
+                    if (_hl is not None and _mn is not None)
+                    else _m
+                )
+                _exp = sum(
+                    len(stage_task_sets.get(s) or stage_inferred_tasks.get(s) or ())
+                    for s in _bucket["stages_seen"]
+                )
+                if _m is not None and _m > 0.0 and _relay_beats_incumbent(
+                    paired=_p,
+                    better=_b,
+                    mean_delta=_m,
+                    hl_delta=_hl,
+                    robust_delta=_rob,
+                    total_tasks=_exp,
+                    min_delta=_mn,
+                    practical_delta=eff_min,
+                    task_cap=eff_cap,
+                ):
+                    has_verified_final_viable = True
+                    break
+            else:
+                _fb = _bucket["fallback_row"]
+                if (
+                    bool(_fb.get("beats_incumbent"))
+                    and is_finite(_fb.get("mean_delta"))
+                    and float(_fb["mean_delta"]) > 0.0
+                ):
+                    has_verified_final_viable = True
+                    break
+
     # Calibrate additive stage difficulty offsets onto the final stage's scale using symmetric Hodges-Lehmann
     # location shifts (without single-task asymmetric crash tail_penalty, so one anchor's single-task crash cannot
     # inject a -0.20 bias onto unrelated earlier-stage model families). Candidate calibrated_delta uses the exact
@@ -901,6 +948,7 @@ def select_finalists(
     # penalties while robust_norm_delta remains the tail-penalized tie-breaker and positive-robust gate.
     stage_offsets: dict[int, float] = {}
     stage_single_crashed_anchor: dict[int, bool] = {}
+    stage_single_eb_neg_anchor: dict[int, bool] = {}
     if final_stage > 0:
         stage_offsets[final_stage] = 0.0
         all_stages = sorted({s for s_map in stage_scores.values() for s in s_map}, reverse=True)
@@ -925,17 +973,37 @@ def select_finalists(
                 if chosen_shifts:
                     raw_offset = sum(item[0] for item in chosen_shifts) / len(chosen_shifts)
                     crashed_single = False
-                    if len(chosen_shifts) == 1 and raw_offset < neg_offset_cap:
+                    single_carried_s1 = False
+                    if len(chosen_shifts) == 1:
                         _, anchor_key, later_stage = chosen_shifts[0]
-                        a_paired, a_better, a_beats, a_mean, a_min = stage_outcomes.get(
-                            (anchor_key, later_stage), (0, 0, False, None, None)
+                        single_carried_s1 = (
+                            bool(carried_shifts)
+                            and s == 1
+                            and later_stage > s
+                            and (later_stage, anchor_key) in stage_carried_keys
                         )
-                        crashed_single = (not a_beats) and (
-                            (a_mean is not None and a_mean <= -SINGLE_ANCHOR_CRASH_MEAN_MULT * eff_cap)
-                            or (a_min is not None and a_min <= -SINGLE_ANCHOR_CRASH_MIN_MULT * eff_cap)
-                            or (a_paired > 0 and a_better < a_paired / 2.0)
-                        )
-                    if crashed_single:
+                        if raw_offset < neg_offset_cap:
+                            a_paired, a_better, a_beats, a_mean, a_min = stage_outcomes.get(
+                                (anchor_key, later_stage), (0, 0, False, None, None)
+                            )
+                            crashed_single = (not a_beats) and (
+                                (a_mean is not None and a_mean <= -SINGLE_ANCHOR_CRASH_MEAN_MULT * eff_cap)
+                                or (a_min is not None and a_min <= -SINGLE_ANCHOR_CRASH_MIN_MULT * eff_cap)
+                                or (a_paired > 0 and a_better < a_paired / 2.0)
+                            )
+                    if single_carried_s1 and not has_verified_final_viable:
+                        # Single S1 carried_leader anchor suffers winner's-curse regression to the mean on S2:
+                        # apply Empirical Bayes shrinkage (0.25x) and prevent negative regression shifts from
+                        # penalizing clean unverified S1 runners-up when no Stage-2-verified winner exists.
+                        eb_offset = SINGLE_CARRIED_ANCHOR_EB_SHRINK * raw_offset
+                        if eb_offset < 0.0:
+                            stage_offsets[s] = 0.0
+                            stage_single_eb_neg_anchor[s] = True
+                            if crashed_single:
+                                stage_single_crashed_anchor[s] = True
+                        else:
+                            stage_offsets[s] = eb_offset
+                    elif crashed_single:
                         # Cap negative stage_offset propagation from a single crashed leader relative to
                         # task_cap so one model-specific collapse cannot auto-kill an untested majority winner.
                         stage_offsets[s] = neg_offset_cap
@@ -1154,6 +1222,15 @@ def select_finalists(
         cal = ro.get("calibrated_delta")
         rob_val = ro.get("robust_norm_delta")
         dig = str(item.get("digest") or "")
+        if (
+            unverified_earlier
+            and stage_single_eb_neg_anchor.get(int(ro.get("stage") or 0), False)
+            and rob_val is not None
+            and float(rob_val) <= 0.0
+        ):
+            # When a single S1 carried_leader's negative regression shift was neutralized by EB shrinkage,
+            # still require unverified earlier-stage survivors to have positive robust_norm_delta (no tail crash).
+            continue
         if unverified_earlier and cal is not None and float(cal) <= 0.0:
             clean_stage1_majority = (
                 not has_final_stage_winner
