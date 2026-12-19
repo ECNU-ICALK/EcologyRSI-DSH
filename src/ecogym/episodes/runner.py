@@ -406,6 +406,17 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
                     out_scores.append(float(val))
             return out_scores
 
+        def _extract_unique_eval_deltas() -> list[float]:
+            raw_list = getattr(tools, "_unique_eval_deltas", None)
+            if not raw_list:
+                return []
+            out_deltas: list[float] = []
+            for item in raw_list:
+                val = item[1] if isinstance(item, (tuple, list)) and len(item) >= 2 else item
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                    out_deltas.append(float(val))
+            return out_deltas
+
         def _start_local_score() -> float | None:
             start_info = getattr(tools, "start", None)
             if not isinstance(start_info, dict) or not start_info.get("healthy"):
@@ -447,15 +458,19 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
         # on a healthy non-weak start template: after >= 3 distinct-code local evals, if the last 2 distinct
         # evaluations both failed to beat the starting template beyond the paired-SE noise band, stop wasting turns.
         if n >= 1 and final_sub is None and healthy_non_weak_start and start_s is not None:
+            unique_deltas = _extract_unique_eval_deltas()
             unique_scores = _extract_unique_eval_scores()
-            if len(unique_scores) >= 3:
+            if len(unique_deltas) >= 3 or len(unique_scores) >= 3:
                 se_uq = _paired_uq_se()
                 min_gain = (
                     max(DIMINISHING_RETURN_SE_FLOOR, DIMINISHING_RETURN_SE_MULT * se_uq)
                     if se_uq is not None
                     else DIMINISHING_RETURN_GAIN
                 )
-                if max(unique_scores[-2:]) <= start_s + min_gain:
+                if len(unique_deltas) >= 3:
+                    if max(unique_deltas[-2:]) <= min_gain:
+                        return None
+                elif max(unique_scores[-2:]) <= start_s + min_gain:
                     return None
 
         # Early-exit / diminishing-returns guard starting at n >= 1 once a passing submission is locked:

@@ -2198,6 +2198,7 @@ class EpisodeTools:
         # the Ladder margin for an already-evaluated passing snapshot)
         self._unique_eval_digests: dict[str, int] = {}
         self._unique_eval_scores: list[tuple[str, float]] = []
+        self._unique_eval_deltas: list[tuple[str, float]] = []
         self._best_passing_eval: dict[str, Any] | None = None
         self.last_se_uq_paired: float | None = None
         self.kept_start: dict[str, Any] | None = None
@@ -2480,13 +2481,31 @@ class EpisodeTools:
             wf_s = selection.get("walk_forward_score")
             tracked_s = (
                 float(wf_s)
-                if isinstance(wf_s, (int, float)) and math.isfinite(float(wf_s))
+                if isinstance(wf_s, (int, float)) and not isinstance(wf_s, bool) and math.isfinite(float(wf_s))
                 else float(report["score"])
             )
-            if math.isfinite(tracked_s):
-                with self._lock:
-                    if not any(d == digest for d, _ in self._unique_eval_scores):
-                        self._unique_eval_scores.append((digest, tracked_s))
+            wf_d = selection.get("walk_forward_delta")
+            tracked_delta: float | None = None
+            if isinstance(wf_d, (int, float)) and not isinstance(wf_d, bool) and math.isfinite(float(wf_d)):
+                tracked_delta = float(wf_d)
+            elif self.start and self.start.get("healthy"):
+                start_uq = (self.start.get("local") or {}).get("score")
+                if (
+                    isinstance(start_uq, (int, float))
+                    and not isinstance(start_uq, bool)
+                    and math.isfinite(float(start_uq))
+                    and math.isfinite(float(report["score"]))
+                ):
+                    tracked_delta = float(report["score"]) - float(start_uq)
+            with self._lock:
+                if math.isfinite(tracked_s) and not any(d == digest for d, _ in self._unique_eval_scores):
+                    self._unique_eval_scores.append((digest, tracked_s))
+                if (
+                    tracked_delta is not None
+                    and math.isfinite(tracked_delta)
+                    and not any(d == digest for d, _ in self._unique_eval_deltas)
+                ):
+                    self._unique_eval_deltas.append((digest, tracked_delta))
         return number, digest, program, summary, accepted, selection, evaluation
 
     def _start_local_probes(

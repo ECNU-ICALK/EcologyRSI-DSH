@@ -812,7 +812,8 @@ def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: 
 ## 提交
 
 {submit_line}
-{rule_line}- **增量修补与洁净重写逃生通道**：若在起始模板上做过 **2 次**局部增量修改经 `evaluate_local` 检验仍未通过替换门槛{relative_weak_note}，请勿继续在冗长模板上盲目微调——直接对照 `notes/start_backup/` 另起一份 150–250 行干净专用 `predictor.py` 做验证对比（裁判在无通过提交时会自动回退使用原起始模板保底，洁净重写零回退风险）；若充分验证后候选仍无法超越健康起始模板，调用 `keep_start(reason)` 干净收尾。- **规则优先级**：若 `AGENTS.md`（可能继承自早期 Harness 版本）中关于评分选择规则、门槛、是否先空跑 `evaluate_local` 或未提交保底的说明与本文件（`TASK.md`）或工具返回不一致，**一律以 `TASK.md` 和工具返回为准**。
+{rule_line}- **增量修补与洁净重写逃生通道**：若在起始模板上做过 **2 次**局部增量修改经 `evaluate_local` 检验仍未通过替换门槛{relative_weak_note}，请勿继续在冗长模板上盲目微调——直接对照 `notes/start_backup/` 另起一份 150–250 行干净专用 `predictor.py` 做验证对比（裁判在无通过提交时会自动回退使用原起始模板保底，洁净重写零回退风险）；若充分验证后候选仍无法超越健康起始模板，调用 `keep_start(reason)` 干净收尾。
+- **规则优先级**：若 `AGENTS.md`（可能继承自早期 Harness 版本）中关于评分选择规则、门槛、是否先空跑 `evaluate_local` 或未提交保底的说明与本文件（`TASK.md`）或工具返回不一致，**一律以 `TASK.md` 和工具返回为准**。
 - 运行环境：Python 3.12，已装 numpy、pandas、scipy、scikit-learn、statsmodels、lightgbm、xgboost；不能安装其他包，不能联网。
 {limit_line}
 - `submission/` 最多 20 MB、300 个文件，不能有符号链接。

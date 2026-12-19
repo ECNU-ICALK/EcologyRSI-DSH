@@ -526,7 +526,7 @@ _POLL_SEGMENT_CMD_RE = re.compile(
     r"cat|tail|head|wc|grep|egrep|fgrep|rg|stat|du|df|test|\[|awk|sed|cut|sort|tr|uniq|kill\s+-0)\b",
     re.IGNORECASE,
 )
-_SAFE_REDIR_RE = re.compile(r"\b2\s*>\s*(?:/dev/null|&1)\b")
+_SAFE_REDIR_RE = re.compile(r"(?:(?:\b[12]|&)\s*)?>>?\s*/dev/null|\b2\s*>\s*&1\b")
 _SHELL_SEG_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||[;|&])\s*")
 _DIGIT_RUN_RE = re.compile(r"\d+")
 _HEX_ADDR_RE = re.compile(r"0x[0-9a-f]+", re.IGNORECASE)

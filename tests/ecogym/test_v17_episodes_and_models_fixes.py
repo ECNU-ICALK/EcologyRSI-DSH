@@ -194,10 +194,13 @@ class TestV17GatewayLoopBreaker(unittest.TestCase):
         self.assertIsNotNone(hit2)
         self.assertIn("polling", str(hit2).lower())
 
-        # Passive inspect followed by sleep also detected
+        # Passive inspect followed by sleep & /dev/null redirections (incl. real ep:b3e3e4d58ede Step 24) detected
         self.assertTrue(gateway_mod._is_polling_bash("ps -ef | grep train.py; sleep 30"))
         self.assertTrue(gateway_mod._is_polling_bash("sleep 10 && cat notes/out.txt 2>/dev/null || true"))
-        # Legitimate work scripts are NOT misclassified as polling
+        self.assertTrue(gateway_mod._is_polling_bash("sleep 45; cat notes/ablate.py > /dev/null; echo waiting"))
+        self.assertTrue(gateway_mod._is_polling_bash("sleep 30 && ls notes/ 1>/dev/null 2>&1"))
+        self.assertTrue(gateway_mod._is_polling_bash("sleep 30 && ps aux &>/dev/null"))
+        # Legitimate work scripts and real file writes are NOT misclassified as polling
         self.assertFalse(gateway_mod._is_polling_bash("python3 notes/train.py && sleep 1"))
         self.assertFalse(gateway_mod._is_polling_bash("sleep 2 && echo done > notes/flag.txt"))
         self.assertFalse(gateway_mod._is_polling_bash("python3 -c 'import time; time.sleep(1)'"))
@@ -404,6 +407,31 @@ class TestV17RunnerAndWorkspaceFixes(unittest.TestCase):
         )
         self.assertIsNotNone(ask_rel_weak(1, "uncanny valley start"))
 
+        # 5) Regime shift (start_pre != start_uq): stage-matched _unique_eval_deltas avoids false stop & false continue!
+        # (a) start_pre=0.15 < start_uq=0.25 -> start_wf=0.20; candidate cand_wf=0.23 has wf_delta=+0.03 >> min_gain:
+        #     even though 0.23 <= start_uq(0.25), stage-matched delta (+0.03) MUST CONTINUE (no false early-exit)!
+        tools_shift_improving = self._tools_stub(
+            start_score=0.25,
+            unique_scores=[0.18, 0.20, 0.23],
+            final_sub=None,
+            se_uq=0.010,  # min_gain = 0.005
+        )
+        tools_shift_improving._unique_eval_deltas = [("d0", -0.02), ("d1", 0.00), ("d2", +0.03)]
+        ask_shift_imp = runner_mod._follow_up(tools_shift_improving, deadline=1e12, minutes=30.0)  # type: ignore[arg-type]
+        self.assertIsNotNone(ask_shift_imp(1, "improving under pre<uq regime shift"))
+
+        # (b) start_pre=0.35 > start_uq=0.25 -> start_wf=0.30; candidate cand_wf=0.28 has wf_delta=-0.02 <= min_gain:
+        #     even though 0.28 > start_uq(0.25), stage-matched delta (-0.02) MUST STOP early!
+        tools_shift_regressing = self._tools_stub(
+            start_score=0.25,
+            unique_scores=[0.27, 0.28, 0.28],
+            final_sub=None,
+            se_uq=0.010,  # min_gain = 0.005
+        )
+        tools_shift_regressing._unique_eval_deltas = [("d0", -0.03), ("d1", -0.02), ("d2", -0.02)]
+        ask_shift_reg = runner_mod._follow_up(tools_shift_regressing, deadline=1e12, minutes=30.0)  # type: ignore[arg-type]
+        self.assertIsNone(ask_shift_reg(1, "regressing under pre>uq regime shift"))
+
     def test_relative_weak_start_guidance_and_empty_nonfinite_guards(self) -> None:
         # Absolute >= 0.05 (0.12) but below max_ref_local (0.26) -> activates weak-start fast-rewrite guidance!
         start_mid = {"healthy": True, "local": {"score": 0.12}}
@@ -477,6 +505,7 @@ class TestV17RunnerAndWorkspaceFixes(unittest.TestCase):
         self.assertIn("自动回退", brief_txt)
         self.assertIn("sleep", brief_txt)
         self.assertIn("keep_start", brief_txt)
+        self.assertIn("干净收尾。\n- **规则优先级**：", brief_txt)
 
 
 # ---------------------------------------------------------------------------
@@ -523,6 +552,91 @@ class TestV17ToolsGatingFixes(unittest.TestCase):
         self.assertEqual(res_cap["effective_pre_floor"], -tools_mod.PRE_MAX_LOSS_CAP)
         self.assertFalse(res_cap["passed"])
         self.assertEqual(res_cap["reason"], "pre_fold_regression")
+
+    def test_episode_tools_records_stage_matched_unique_eval_deltas(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / "work" / "submission"
+            sub.mkdir(parents=True)
+            (sub / "predictor.py").write_text("class Predictor:\n    pass\n", encoding="utf-8")
+            bench = _make_synth_bench()
+            start_ev = _make_block_eval([0.75] * 12)  # score = 0.25
+            start_info = {
+                "healthy": True,
+                "digest": "start_dig",
+                "local": {"score": 0.25},
+                "report": {"status": "ok", "origins": 96, "coverage": 1.0, "score": 0.25},
+                "evaluation": start_ev,
+            }
+            et = tools_mod.EpisodeTools(
+                bench=bench,
+                root=root,
+                runtime=SimpleNamespace(),  # type: ignore[arg-type]
+                limits=Limits(),
+                deadline=clock.now() + 1800.0,
+                usage=lambda: {},
+                event=lambda _k, _b: None,
+                start=start_info,
+                programs=root / "progs",
+            )
+            # Case A: 2-fold walk_forward_delta available (regime shift start_pre=0.15, start_uq=0.25 -> start_wf=0.20,
+            # cand_wf=0.23, walk_forward_delta=+0.03) -> records +0.03 in _unique_eval_deltas!
+            rep_a = {
+                "status": "ok",
+                "origins": 96,
+                "coverage": 1.0,
+                "score": 0.27,
+                "interval": [0.25, 0.29],
+                "cells": [],
+                "seconds": 0.5,
+                "fit_seconds": 0.2,
+                "errors": [],
+                "stderr": "",
+            }
+            with (
+                patch.object(
+                    et, "_judge_stage", return_value=(rep_a, _make_block_eval([0.73] * 12), False)
+                ),
+                patch.object(
+                    et,
+                    "_selection",
+                    return_value=(
+                        True,
+                        {"passed": False, "walk_forward_score": 0.23, "walk_forward_delta": 0.03},
+                    ),
+                ),
+            ):
+                et._run_local("evals")
+            self.assertEqual(len(et._unique_eval_deltas), 1)
+            self.assertAlmostEqual(et._unique_eval_deltas[0][1], 0.03, places=6)
+
+            # Case B: Single-fold / early uq fail (no walk_forward_delta) -> records cand_uq - start_uq = 0.21 - 0.25
+            (sub / "predictor.py").write_text("class Predictor:\n    x = 2\n", encoding="utf-8")
+            rep_b = {
+                "status": "ok",
+                "origins": 96,
+                "coverage": 1.0,
+                "score": 0.21,
+                "interval": [0.19, 0.23],
+                "cells": [],
+                "seconds": 0.5,
+                "fit_seconds": 0.2,
+                "errors": [],
+                "stderr": "",
+            }
+            with (
+                patch.object(
+                    et, "_judge_stage", return_value=(rep_b, _make_block_eval([0.79] * 12), False)
+                ),
+                patch.object(
+                    et,
+                    "_selection",
+                    return_value=(True, {"passed": False, "reason": "overall_gain_below_margin"}),
+                ),
+            ):
+                et._run_local("evals")
+            self.assertEqual(len(et._unique_eval_deltas), 2)
+            self.assertAlmostEqual(et._unique_eval_deltas[1][1], -0.04, places=6)
 
 
 # ---------------------------------------------------------------------------
