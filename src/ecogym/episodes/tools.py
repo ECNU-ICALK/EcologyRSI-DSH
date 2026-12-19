@@ -27,6 +27,7 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import tempfile
 import threading
@@ -1667,6 +1668,7 @@ _HOOK_RUNNER = (
     "payload = json.load(sys.stdin)\n"
     "spec = importlib.util.spec_from_file_location('audit_submission', sys.argv[1])\n"
     "mod = importlib.util.module_from_spec(spec)\n"
+    "sys.modules['audit_submission'] = mod\n"
     "spec.loader.exec_module(mod)\n"
     "fn = getattr(mod, 'audit', None)\n"
     "if not callable(fn):\n"
@@ -2332,6 +2334,7 @@ def run_audit_hook(
     }
     with tempfile.TemporaryDirectory(prefix="ecogym-hook-", dir=scratch_root()) as tmp:
         stage_dir = Path(tmp)
+        (stage_dir / "tmp").mkdir(exist_ok=True)
         target = stage_dir / "audit_submission.py"
         target.write_bytes(source)
         argv = [str(runtime.python), "-I", "-c", _HOOK_RUNNER, str(target)]
@@ -2339,26 +2342,53 @@ def run_audit_hook(
             cmd = confine_program(stage_dir, runtime, stage_dir / "hook.sb", argv)
         except SandboxUnavailable as error:
             return [], str(error)
-        env = {**os.environ, **thread_limits(1), "PYTHONDONTWRITEBYTECODE": "1"}
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(stage_dir),
+            "TMPDIR": str(stage_dir / "tmp"),
+            "LANG": "en_US.UTF-8",
+            "PYTHONHASHSEED": "0",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            **thread_limits(1),
+        }
         try:
-            done = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
-                input=json.dumps(payload, ensure_ascii=False),
-                capture_output=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout,
                 cwd=stage_dir,
                 env=env,
+                start_new_session=True,
             )
-        except subprocess.TimeoutExpired:
-            return [], f"hooks/audit_submission.py timed out after {timeout:g}s"
+            try:
+                stdout, stderr = proc.communicate(input=json.dumps(payload, ensure_ascii=False), timeout=timeout)
+                returncode = proc.returncode
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=5)
+                return [], f"hooks/audit_submission.py timed out after {timeout:g}s"
+            finally:
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=5)
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        with contextlib.suppress(OSError):
+                            pipe.close()
         except OSError as error:
             return [], f"hooks/audit_submission.py failed to launch: {error}"
-    if done.returncode != 0:
-        err = (done.stderr or done.stdout or f"exit {done.returncode}").strip()[-400:]
+    if returncode != 0:
+        err = (stderr or stdout or f"exit {returncode}").strip()[-400:]
         return [], err
     try:
-        parsed = json.loads(done.stdout.strip() or "[]")
+        parsed = json.loads((stdout or "").strip() or "[]")
     except ValueError as error:
         return [], f"hooks/audit_submission.py returned invalid JSON: {error}"
     if not isinstance(parsed, list):
@@ -2748,7 +2778,16 @@ class EpisodeTools:
         wants_inline = bool(
             getattr(self.bench.task, "probes", None)
             and left >= LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS
-            and (kind == "evals" or self.require_probes)
+            and (
+                kind == "evals"
+                or self.require_probes
+                or (
+                    self.selection_policy == WALK_FORWARD_SELECTION
+                    and self.start is not None
+                    and self.start.get("healthy")
+                    and not self._has_nontrivial_start()
+                )
+            )
         )
         report, evaluation, reused = self._judge_stage(
             program, digest, LOCAL_STAGE, run_inline_probes=wants_inline
@@ -3091,6 +3130,18 @@ class EpisodeTools:
             }
         return None
 
+    def _cached_candidate_probes(self, digest: str | None) -> dict[str, Any] | None:
+        if not digest:
+            return None
+        with self._lock:
+            inline_hit = self._inline_probe_results.get(digest)
+            cached = self._local_probe_cache.get(digest)
+        if inline_hit is not None and not _is_transient_local_probe(inline_hit):
+            return copy.deepcopy(inline_hit)
+        if cached is not None and not _is_transient_local_probe(cached):
+            return copy.deepcopy(cached)
+        return None
+
     def _selection(self, report: dict[str, Any], evaluation: Evaluation, summary: dict[str, Any], *,
                    program: Path | None = None, digest: str | None = None,
                    unique_evals: int = 0, cancel: threading.Event | None = None,
@@ -3164,10 +3215,16 @@ class EpisodeTools:
         if "evaluation" not in self.start:
             return True, {"policy": policy, "passed": False, "reason": "missing_start_predictions"}
         if policy == WALK_FORWARD_SELECTION:
+            cand_probes = self._cached_candidate_probes(digest)
             pre_stage = calibration_pre_stage(self.bench)
             if pre_stage is None:
                 res = walk_forward_selection(
-                    evaluation, self.start["evaluation"], pre_available=False, unique_evals=unique_evals
+                    evaluation,
+                    self.start["evaluation"],
+                    pre_available=False,
+                    unique_evals=unique_evals,
+                    candidate_probes=cand_probes,
+                    min_probe_pass_rate=self.min_probe_pass_rate,
                 )
                 self._record_paired_se(res)
                 return True, res
@@ -3176,6 +3233,8 @@ class EpisodeTools:
                 self.start["evaluation"],
                 pre_available=False,
                 unique_evals=unique_evals,
+                candidate_probes=cand_probes,
+                min_probe_pass_rate=self.min_probe_pass_rate,
                 _two_fold_prelim=True,
             )
             self._record_paired_se(prelim)
@@ -3233,6 +3292,8 @@ class EpisodeTools:
                         self.start["evaluation"],
                         pre_available=False,
                         unique_evals=unique_evals,
+                        candidate_probes=cand_probes,
+                        min_probe_pass_rate=self.min_probe_pass_rate,
                     )
                     res = {
                         **res,
@@ -3261,6 +3322,25 @@ class EpisodeTools:
             pre_report, cand_pre, _ = self._judge_stage(
                 program, digest, PRE_LOCAL_STAGE, cancel=cancel, check_open=check_open
             )
+            if (
+                cand_probes is None
+                and digest
+                and getattr(self.bench.task, "probes", None)
+                and _healthy(pre_report)
+                and math.isfinite(self.start["evaluation"].score())
+                and self.start["evaluation"].score() <= NON_TRIVIAL_START_SCORE
+                and math.isfinite(start_pre.score())
+                and start_pre.score() <= NON_TRIVIAL_START_SCORE
+            ):
+                cand_probes = self._run_local_probes(
+                    program,
+                    digest,
+                    evaluation,
+                    summary,
+                    cancel=cancel,
+                    check_open=check_open,
+                    ignore_deadline=not check_open,
+                )
             res = walk_forward_selection(
                 evaluation,
                 self.start["evaluation"],
@@ -3269,6 +3349,8 @@ class EpisodeTools:
                 pre_available=True,
                 pre_invalid=not _healthy(pre_report),
                 unique_evals=unique_evals,
+                candidate_probes=cand_probes,
+                min_probe_pass_rate=self.min_probe_pass_rate,
             )
             self._record_paired_se(res)
             return True, res

@@ -384,8 +384,12 @@ def _search_arxiv(
     cancel: threading.Event | None = None,
 ) -> list[SearchResult]:
     global _ARXIV_LAST_CALL
+    if cancel is not None and cancel.is_set():
+        raise RuntimeError("cancelled")
     # Respect arXiv's polite 3-second spacing between requests to avoid self-triggered 429s.
     with _ARXIV_PACE_LOCK:
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("cancelled")
         now_m = time.monotonic()
         wait_s = ARXIV_MIN_INTERVAL_SECONDS - (now_m - _ARXIV_LAST_CALL)
         if wait_s > 0.0 and wait_s < timeout * 0.5:
@@ -394,6 +398,8 @@ def _search_arxiv(
                     raise RuntimeError("cancelled")
             else:
                 time.sleep(wait_s)
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("cancelled")
         _ARXIV_LAST_CALL = time.monotonic()
     tokens = [tok for tok in re.findall(r"[A-Za-z0-9_+-]+", query) if len(tok) >= 2][:10]
     q_expr = " AND ".join(f"all:{tok}" for tok in tokens) if tokens else f"all:{query}"
@@ -924,7 +930,9 @@ def _search_europepmc(query: str, *, timeout: float, proxy: str | None = None) -
             meta.append(year_str)
         if isinstance(cited, int) and cited > 0:
             meta.append(f"cited:{cited}")
-        journal = _clean_text((item.get("journalInfo") or {}).get("journal", {}).get("title"), limit=55)
+        journal_info = item.get("journalInfo")
+        journal_obj = journal_info.get("journal") if isinstance(journal_info, Mapping) else None
+        journal = _clean_text(journal_obj.get("title") if isinstance(journal_obj, Mapping) else "", limit=55)
         if journal:
             meta.append(journal)
         abstract = _clean_text(item.get("abstractText"), limit=340)
@@ -1515,6 +1523,10 @@ def execute_hybrid_search(
             proxy=proxy,
         )
 
+    local_cancel = threading.Event()
+    if cancel is not None and cancel.is_set():
+        local_cancel.set()
+
     if use_free and query:
         if free_backends is not None:
             for bname, fn in free_backends.items():
@@ -1526,7 +1538,7 @@ def execute_hybrid_search(
                 ("crossref", lambda: _search_crossref(query, timeout=per_timeout, proxy=proxy)),
                 ("openalex", lambda: _search_openalex(query, timeout=per_timeout, proxy=proxy)),
                 ("semanticscholar", lambda: _search_semanticscholar(query, timeout=per_timeout, proxy=proxy)),
-                ("arxiv", lambda: _search_arxiv(query, timeout=per_timeout, proxy=proxy, cancel=cancel)),
+                ("arxiv", lambda: _search_arxiv(query, timeout=per_timeout, proxy=proxy, cancel=local_cancel)),
                 ("pubmed", lambda: _search_pubmed(query, timeout=per_timeout, proxy=proxy)),
                 ("europepmc", lambda: _search_europepmc(query, timeout=per_timeout, proxy=proxy)),
                 ("github", lambda: _search_github(query, timeout=per_timeout, proxy=proxy)),
@@ -1559,6 +1571,7 @@ def execute_hybrid_search(
             hit_threshold = min(6, max(1, int(max_results)))
             while pending:
                 if cancel is not None and cancel.is_set():
+                    local_cancel.set()
                     for fut in pending:
                         backends_failed[futures[fut]] = "cancelled"
                     break
@@ -1619,6 +1632,7 @@ def execute_hybrid_search(
                             results_by_backend[name] = items
                             backends_succeeded.append(name)
         finally:
+            local_cancel.set()
             pool.shutdown(wait=False, cancel_futures=True)
 
     def _make_outcome(

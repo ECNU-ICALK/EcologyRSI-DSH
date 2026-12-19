@@ -49,7 +49,7 @@ SUPPORTED_API = "openai-completions"
 PROVIDER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,127}$")
 DEFAULT_ROUTE_MAX_TOKENS = 32_768  # keep pi-ai custom routes bounded (DSH 0.2 defaults to 128k, amplifying loops)
-SESSION_FIELDS_DROPPED = ("apiKeyEnv", "baseURL", "headers", "models", "modelOverrides")
+SESSION_FIELDS_DROPPED = ("apiKeyEnv", "baseURL", "headers", "models", "modelOverrides", "reasoning")
 READ_SCRIPT = r"""
 const [root, file] = process.argv.slice(1);
 const fs = require("node:fs");
@@ -156,7 +156,7 @@ def _dsh_tools() -> tuple[str, Path]:
     dsh = os.environ.get("ECOGYM_DSH_BIN") or shutil.which("dsh")
     if not dsh:
         raise ModelError("dsh not found; install DeepSeek Harness or set ECOGYM_DSH_BIN")
-    script = Path(os.path.realpath(dsh))
+    script = Path(dsh).expanduser().resolve()
     root = next((parent for parent in script.parents if (parent / "package.json").is_file()), None)
     node = shutil.which("node", path=str(Path(dsh).expanduser().parent)) or shutil.which("node")
     if root is None or node is None:

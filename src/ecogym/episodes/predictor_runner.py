@@ -431,6 +431,7 @@ def main():
                 spec = message["spec"]
                 loaded = importlib.util.spec_from_file_location("predictor", os.path.join(os.getcwd(), "predictor.py"))
                 module = importlib.util.module_from_spec(loaded)
+                sys.modules["predictor"] = module
                 loaded.loader.exec_module(module)
                 history = History(
                     message["columns"],

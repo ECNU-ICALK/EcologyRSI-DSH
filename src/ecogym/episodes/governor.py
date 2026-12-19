@@ -111,8 +111,11 @@ class ComputeGovernor:
         finally:
             with self._cond:
                 stack = self._held.get(tid)
-                if stack and token in stack:
-                    stack.remove(token)
+                if stack:
+                    for idx in range(len(stack) - 1, -1, -1):
+                        if stack[idx] is token:
+                            stack.pop(idx)
+                            break
                     if not stack:
                         self._held.pop(tid, None)
                 if token[0]:

@@ -45,7 +45,7 @@ except ImportError:  # pragma: no cover - non-POSIX
 
 from ..data.catalog import cache_dir, data_root
 
-DENIED_ROOTS = ("/Users", "/Volumes", "/private/var/folders")
+DENIED_ROOTS = ("/Users", "/Volumes", "/private/var/folders", "/private/var/tmp", "/var/tmp")
 LINUX_DENIED_ROOTS = ("/home", "/root", "/mnt", "/media")
 DEFAULT_SANDBOX_USER = "ecogym-agent"
 DEFAULT_SERVE_LOG = Path("/tmp/ecogym_serve.log")
@@ -279,10 +279,11 @@ def discover_runtime() -> Runtime:
             if (parent / "package.json").is_file():
                 dsh_root = parent
                 break
+        links += symlinks(dsh_path)
         node = shutil.which("node", path=str(dsh_path.parent)) or shutil.which("node")
         if node:
             node_root = Path(node).resolve().parent.parent
-            links += symlinks(Path(node)) + symlinks(dsh_path)
+            links += symlinks(Path(node))
     return Runtime(python=python, python_roots=roots, node_root=node_root, dsh=dsh_path,
                    links=tuple(dict.fromkeys(links)), dsh_root=dsh_root,
                    model_python=model_python, model_python_roots=model_roots)
@@ -608,7 +609,13 @@ class BubblewrapBackend:
         return bwrap is not None and _bwrap_usable(bwrap)
 
     @staticmethod
-    def _base_args(reads: list[Path], writes: list[Path], *, unshare_net: bool) -> list[str]:
+    def _base_args(
+        reads: list[Path],
+        writes: list[Path],
+        *,
+        unshare_net: bool,
+        links: Sequence[Path] = (),
+    ) -> list[str]:
         args = ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc"]
         if unshare_net:
             args.append("--unshare-net")
@@ -624,11 +631,13 @@ class BubblewrapBackend:
                 continue
             if any(path == prior or prior in path.parents for prior in masked):
                 continue
+            if path.is_symlink():
+                continue
             if _path_exists(path):
                 if path.is_dir():
                     args += ["--tmpfs", str(path)]
                     masked.append(path)
-                elif path.is_file() and not path.is_symlink() and _path_exists(dev_null):
+                elif path.is_file() and _path_exists(dev_null):
                     args += ["--ro-bind", str(dev_null), str(path)]
         resolved_reads = list(dict.fromkeys(p.resolve() for p in reads))
         resolved_writes = list(dict.fromkeys(p.resolve() for p in writes))
@@ -647,14 +656,44 @@ class BubblewrapBackend:
         for path in resolved_writes:
             if _path_exists(path):
                 args += ["--bind", str(path), str(path)]
+        masked_roots = [Path("/tmp"), *masked]
+        bound_roots = (*resolved_reads, *resolved_writes)
+        seen_links: set[Path] = set()
+        for raw_link in links:
+            link_path = Path(os.path.abspath(raw_link))
+            if link_path in seen_links or not link_path.is_symlink():
+                continue
+            seen_links.add(link_path)
+            if not any(mask in link_path.parents for mask in masked_roots):
+                continue
+            if any(
+                link_path == bound or bound in link_path.parents or link_path in bound.parents
+                for bound in bound_roots
+            ):
+                continue
+            try:
+                target = os.readlink(link_path)
+            except OSError:
+                continue
+            args += ["--symlink", target, str(link_path)]
         return args
+
+    @staticmethod
+    def _argv_links(argv: Sequence[str]) -> tuple[Path, ...]:
+        if not argv:
+            return ()
+        head = Path(argv[0])
+        if not head.is_absolute():
+            return ()
+        return tuple(symlinks(head))
 
     def confine_program(self, program_dir: Path, runtime: Runtime, profile_path: Path, argv: list[str],
                         logs: Sequence[Path] = ()) -> list[str]:
         # ``logs`` needs nothing here, as for the agent (``confine_agent``)
         if not self.available():
             raise SandboxUnavailable("bubblewrap (bwrap) is not available on this Linux host")
-        cmd = [*self._base_args(list(runtime.python_roots), [program_dir], unshare_net=True), "--", *argv]
+        links = tuple(dict.fromkeys([*runtime.links, *self._argv_links(argv)]))
+        cmd = [*self._base_args(list(runtime.python_roots), [program_dir], unshare_net=True, links=links), "--", *argv]
         profile_path.write_text(" ".join(cmd) + "\n", encoding="utf-8")
         return cmd
 
@@ -663,7 +702,8 @@ class BubblewrapBackend:
         # ``logs`` needs nothing here: masking a path with a tmpfs does not affect descriptors already open on it
         if not self.available():
             raise SandboxUnavailable("bubblewrap (bwrap) is not available on this Linux host")
-        cmd = [*self._base_args(list(runtime.read_roots), [episode_dir], unshare_net=False), "--", *argv]
+        links = tuple(dict.fromkeys([*runtime.links, *self._argv_links(argv)]))
+        cmd = [*self._base_args(list(runtime.read_roots), [episode_dir], unshare_net=False, links=links), "--", *argv]
         profile_path.write_text(" ".join(cmd) + "\n", encoding="utf-8")
         return cmd
 
@@ -693,7 +733,13 @@ class BubblewrapBackend:
             *([artifact_dir] if artifact_dir is not None else []),
             *([acq_dir] if acq_dir is not None else []),
         ]))
-        base = self._base_args(reads, [work_dir], unshare_net=True)
+        extra_links = tuple(symlinks(runtime.model_python)) if runtime.model_python is not None else ()
+        if artifact_dir is not None:
+            extra_links = (*extra_links, *symlinks(artifact_dir))
+        if acq_dir is not None:
+            extra_links = (*extra_links, *symlinks(acq_dir))
+        links = tuple(dict.fromkeys([*runtime.links, *extra_links, *self._argv_links(argv)]))
+        base = self._base_args(reads, [work_dir], unshare_net=True, links=links)
         gpu_ok = bool(allow_gpu and nvidia_devices_accessible())
         if gpu_ok:
             for node in _nvidia_device_nodes():
@@ -901,6 +947,49 @@ def _harden_protected_roots(runtime: Runtime) -> None:
             with contextlib.suppress(OSError):
                 os.chmod(child, 0o700 if stat.S_ISDIR(cst.st_mode) else 0o600)
 
+    # Explicitly harden $ECOGYM_HOME ledger files (including SQLite WAL/SHM sidecars) and sensitive subdirs
+    # whenever owned by euid, even when $ECOGYM_HOME is 0o711 (traversable for nested runtime).
+    eco_home_raw = ecogym_home()
+    if _path_exists(eco_home_raw):
+        try:
+            eco_home_res: Path | None = eco_home_raw.resolve()
+        except OSError:
+            eco_home_res = None
+        if eco_home_res is not None and eco_home_res.is_dir():
+            sensitive_home_entries: tuple[tuple[str, bool, int], ...] = (
+                ("ledger.sqlite3", False, 0o600),
+                ("ledger.sqlite3-wal", False, 0o600),
+                ("ledger.sqlite3-shm", False, 0o600),
+                ("ledger.sqlite3-journal", False, 0o600),
+                ("trajectories", True, 0o700),
+                ("harnesses", True, 0o700),
+            )
+            for rel_name, expect_dir, target_mode in sensitive_home_entries:
+                entry = eco_home_res / rel_name
+                if entry.is_symlink() or not _path_exists(entry):
+                    continue
+                try:
+                    est = entry.lstat()
+                except OSError:
+                    continue
+                if expect_dir and not stat.S_ISDIR(est.st_mode):
+                    continue
+                if not expect_dir and not stat.S_ISREG(est.st_mode):
+                    continue
+                if not (euid == 0 or est.st_uid == euid):
+                    continue
+                try:
+                    entry_res = entry.resolve()
+                except OSError:
+                    continue
+                if any(keep == entry_res or entry_res in keep.parents for keep in keep_open):
+                    continue
+                if euid == 0 and est.st_uid != 0:
+                    with contextlib.suppress(OSError):
+                        os.chown(entry, 0, 0, follow_symlinks=False)
+                with contextlib.suppress(OSError):
+                    os.chmod(entry, target_mode)
+
     # Lock down known host serve logs (ECOGYM_SERVE_LOG or /tmp/ecogym_serve.log) to owner-only 0o600.
     for raw_log in _serve_log_paths(include_missing_configured=False):
         if raw_log.is_symlink() or not _path_exists(raw_log):
@@ -972,6 +1061,16 @@ def _sensitive_isolation_targets(runtime: Runtime | None = None) -> list[tuple[s
     d_root = data_root()
     if _path_exists(d_root):
         targets.append(("data_root", d_root))
+    eco_home = ecogym_home()
+    for label, rel in (
+        ("ledger_db", "ledger.sqlite3"),
+        ("ledger_wal", "ledger.sqlite3-wal"),
+        ("ledger_shm", "ledger.sqlite3-shm"),
+        ("trajectories_dir", "trajectories"),
+    ):
+        candidate = eco_home / rel
+        if _path_exists(candidate):
+            targets.append((label, candidate))
     for idx, log_path in enumerate(_serve_log_paths(include_missing_configured=False)):
         targets.append((f"serve_log_{idx}", log_path))
     return targets
@@ -1026,7 +1125,16 @@ def verify_isolation(
                 probe_targets = [
                     (label, str(path))
                     for label, path in targets
-                    if label in ("ecogym_init", "benchmark_toml", "probes_py", "repo_benchmark")
+                    if label in (
+                        "ecogym_init",
+                        "benchmark_toml",
+                        "probes_py",
+                        "repo_benchmark",
+                        "ledger_db",
+                        "ledger_wal",
+                        "ledger_shm",
+                        "trajectories_dir",
+                    )
                     or label.startswith("serve_log_")
                 ]
                 probe_code = (
@@ -1101,15 +1209,26 @@ def verify_isolation(
             probe_targets = [
                 (label, str(path))
                 for label, path in targets
-                if label in ("ecogym_init", "benchmark_toml", "probes_py")
+                if label in (
+                    "ecogym_init",
+                    "benchmark_toml",
+                    "probes_py",
+                    "ledger_db",
+                    "ledger_wal",
+                    "ledger_shm",
+                    "trajectories_dir",
+                )
             ]
             probe_code = (
-                "import json, sys\n"
+                "import json, os, sys\n"
                 "leaks = []\n"
                 "for label, p in json.loads(sys.argv[1]):\n"
                 "    try:\n"
-                "        with open(p, 'rb') as fh:\n"
-                "            fh.read(1)\n"
+                "        if os.path.isdir(p):\n"
+                "            os.listdir(p)\n"
+                "        else:\n"
+                "            with open(p, 'rb') as fh:\n"
+                "                fh.read(1)\n"
                 "        leaks.append({'label': label, 'path': p, 'reason': 'seatbelt probe read succeeded'})\n"
                 "    except OSError:\n"
                 "        pass\n"
@@ -1198,7 +1317,18 @@ class UserIsolationBackend:
         _harden_protected_roots(runtime)
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             for label, target in _sensitive_isolation_targets(runtime):
-                if label in ("ecogym_init", "benchmark_toml", "probes_py") and _can_user_read_path(target, uid, gid):
+                if (
+                    label in (
+                        "ecogym_init",
+                        "benchmark_toml",
+                        "probes_py",
+                        "ledger_db",
+                        "ledger_wal",
+                        "ledger_shm",
+                        "trajectories_dir",
+                    )
+                    and _can_user_read_path(target, uid, gid)
+                ):
                     raise SandboxUnavailable(
                         f"sandbox isolation self-check failed: user {user} (uid={uid}) can still read {target}"
                     )
@@ -1368,15 +1498,24 @@ def _profile(reads: list[Path], writes: list[Path], links: tuple[Path, ...], net
     denied = " ".join(denied_exprs)
     literals = list(links) + _ancestors(reads + writes + list(links))
     literals += [spelling for path in metadata for spelling in _spellings(path)]
+    write_allows = " ".join(
+        [
+            *(f"(subpath {_quote(path)})" for path in writes),
+            '(literal "/dev/null")',
+            '(literal "/dev/zero")',
+            '(literal "/dev/tty")',
+            '(literal "/dev/dtracehelper")',
+        ]
+    )
     lines = [
         "(version 1)",
         "(allow default)",
         f"(deny file-read* {denied})",
-        f"(deny file-write* {denied} (subpath \"/private/tmp\"))",
+        "(deny file-write*)",
         "(allow file-read-metadata " + " ".join(f"(literal {_quote(path)})" for path in literals) + ")",
         "(allow file-read* " + " ".join(f"(literal {_quote(path)})" for path in links)
         + " " + " ".join(f"(subpath {_quote(path)})" for path in reads + writes) + ")",
-        "(allow file-write* " + " ".join(f"(subpath {_quote(path)})" for path in writes) + ")",
+        f"(allow file-write* {write_allows})",
     ]
     pkg_dir = _ecogym_package_dir()
     if (

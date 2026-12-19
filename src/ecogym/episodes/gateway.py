@@ -1414,10 +1414,15 @@ def assemble(text: str, content_type: str) -> dict[str, Any] | None:
     calls: dict[int, dict[str, Any]] = {}
     finish = None
     events = _events(text)
-    if not events or not all(isinstance(event, dict) and "choices" in event for event in events):
+    if not events or not any(isinstance(event, dict) and "choices" in event for event in events):
         return None
     for event in events:
-        for choice in event.get("choices") or []:
+        if not isinstance(event, dict):
+            continue
+        choices = event.get("choices")
+        if not isinstance(choices, list):
+            continue
+        for choice in choices:
             if not isinstance(choice, dict):
                 continue
             delta = choice.get("delta") or {}
@@ -2602,6 +2607,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 recent_window: collections.deque[tuple[float, int]] = collections.deque()
                 recent_bytes = 0
                 trickle_window_seconds = 60.0
+                sent_tail = b""
                 while True:
                     now_mono = time.monotonic()
                     now_awake = clock.now()
@@ -2660,6 +2666,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                             writing_downstream = True
                             self.wfile.write(f"{len(keepalive):X}\r\n".encode() + keepalive + b"\r\n")
                             self.wfile.flush()
+                            sent_tail = (sent_tail + keepalive)[-4:]
                             writing_downstream = False
                             continue
                         if gateway._closed:
@@ -2745,17 +2752,29 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                                 # Consecutive repetition on retry: end SSE cleanly as length-truncated so DSH
                                 # advances instead of re-sending the identical prompt into another loop.
                                 entry["degenerate_graceful_stop"] = True
-                                prefix_sep = b"" if captured.endswith(b"\n\n") else b"\n\n"
-                                stop_evt = (
-                                    prefix_sep
-                                    + b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n'
+                                stop_payload = (
+                                    b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n'
                                     + b"data: [DONE]\n\n"
                                 )
+                                sent_ended_blank = (
+                                    not sent_tail
+                                    or sent_tail.endswith(b"\n\n")
+                                    or sent_tail.endswith(b"\r\n\r\n")
+                                )
+                                prefix_sep = b"" if sent_ended_blank else b"\n\n"
+                                stop_evt = prefix_sep + stop_payload
+                                cap_ended_blank = (
+                                    not captured
+                                    or captured.endswith(b"\n\n")
+                                    or captured.endswith(b"\r\n\r\n")
+                                )
+                                cap_evt = (b"" if cap_ended_blank else b"\n\n") + stop_payload
                                 if len(captured) < CAPTURE_LIMIT:
-                                    captured.extend(stop_evt[: CAPTURE_LIMIT - len(captured)])
+                                    captured.extend(cap_evt[: CAPTURE_LIMIT - len(captured)])
                                 writing_downstream = True
                                 self.wfile.write(f"{len(stop_evt):X}\r\n".encode() + stop_evt + b"\r\n")
                                 self.wfile.flush()
+                                sent_tail = (sent_tail + stop_evt)[-4:]
                                 writing_downstream = False
                                 with contextlib.suppress(Exception):
                                     response.close()
@@ -2797,6 +2816,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     writing_downstream = True
                     self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
                     self.wfile.flush()
+                    sent_tail = (sent_tail + chunk)[-4:]
                     writing_downstream = False
                 keep_alive = (
                     connection is not None

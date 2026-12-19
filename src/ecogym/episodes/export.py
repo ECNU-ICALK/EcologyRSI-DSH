@@ -214,12 +214,13 @@ def _evolver_outcomes(ledger: Ledger) -> dict[str, dict[str, Any]]:
 def _scored_submission(record: dict[str, Any]) -> dict[str, Any] | None:
     scored = record.get("scored") or {}
     number, digest = scored.get("n"), scored.get("digest")
-    if (scored.get("start") or scored.get("auto") or type(number) is not int
-            or not isinstance(digest, str) or not digest):
+    if (scored.get("start") or scored.get("auto") or scored.get("auto_workspace_ratchet")
+            or type(number) is not int or not isinstance(digest, str) or not digest):
         return None
     if scored.get("auto_ratchet"):
         found = next((item for item in record.get("evaluations") or ()
-                      if item.get("n") == number and item.get("digest") == digest), None)
+                      if item.get("n") == number and item.get("digest") == digest
+                      and not item.get("auto_workspace_check")), None)
         return {**found, "_auto_ratchet": True} if found is not None else None
     return next((item for item in record["submissions"] if item.get("accepted") is True
                  and item.get("n") == number and item.get("digest") == digest), None)
@@ -274,6 +275,7 @@ def _episode_meta(record: dict[str, Any]) -> dict[str, Any]:
     usable_score = score_usable(scored.get("status"), scored.get("rejudged"))
     finite_score = isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score)
     ratchet = bool(scored.get("auto_ratchet"))
+    workspace_ratchet = bool(scored.get("auto_workspace_ratchet"))
     model_tools = record.get("model_tools")
     extra_model = (
         {"model_tools_enabled": bool(model_tools.get("enabled", True))}
@@ -295,11 +297,13 @@ def _episode_meta(record: dict[str, Any]) -> dict[str, Any]:
         "submissions": len(record["submissions"]),
         "accepted_submissions": sum(1 for item in record["submissions"] if item.get("accepted")),
         # None: no submission was scored; the judge scored the starting program (start), an auto-ratcheted
-        # passing local evaluation (auto_ratchet), or a legacy snapshot of submission/ (auto)
-        "scored_submission": None if ratchet else scored.get("n"),
-        "scored_evaluation": scored.get("n") if ratchet else None,
+        # passing local evaluation (auto_ratchet), a post-timeout workspace snapshot (auto_workspace_ratchet),
+        # or a legacy snapshot of submission/ (auto)
+        "scored_submission": None if (ratchet or workspace_ratchet) else scored.get("n"),
+        "scored_evaluation": scored.get("n") if (ratchet and not workspace_ratchet) else None,
         "auto": bool(scored.get("auto")),
         "auto_ratchet": ratchet,
+        "auto_workspace_ratchet": workspace_ratchet,
         "start": bool(scored.get("start")),
         **extra_model,
     }

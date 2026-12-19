@@ -344,17 +344,43 @@ def _kill_stragglers(root: Path) -> None:
 
 
 def _stop(process: subprocess.Popen[bytes], root: Path) -> None:
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        if process.poll() is not None:
-            break
-        try:
-            os.killpg(process.pid, sig)
-        except ProcessLookupError:
-            break
-        try:
+    pid = process.pid
+    leader_alive = process.poll() is None
+    pgrp_exists = True
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pgrp_exists = False
+    if leader_alive:
+        with contextlib.suppress(subprocess.TimeoutExpired):
             process.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            continue
+    elif pgrp_exists:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pid, 0)
+            except (ProcessLookupError, PermissionError):
+                pgrp_exists = False
+                break
+            time.sleep(0.05)
+    if pgrp_exists:
+        if leader_alive and process.poll() is not None:
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(pid, 0)
+                except (ProcessLookupError, PermissionError):
+                    pgrp_exists = False
+                    break
+                time.sleep(0.05)
+        if pgrp_exists:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pid, signal.SIGKILL)
+    if process.poll() is None:
+        with contextlib.suppress(OSError):
+            process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=15)
     _kill_stragglers(root)  # agent jobs in other process groups
 
 

@@ -666,7 +666,7 @@ class _Program:
     def kill(self) -> None:
         """Kill the program and whatever it started in its process group (it runs in a session of its own)."""
 
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(self.process.pid, signal.SIGKILL)
         with contextlib.suppress(OSError):
             self.process.kill()
@@ -701,8 +701,11 @@ class _Program:
         except subprocess.TimeoutExpired:
             pass
         finally:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(self.process.pid, signal.SIGKILL)
             if self.process.poll() is None:
-                self.kill()
+                with contextlib.suppress(OSError):
+                    self.process.kill()
             with contextlib.suppress(subprocess.TimeoutExpired):
                 self.process.wait(timeout=CLOSE_SECONDS)
             self._closed.set()
@@ -2072,7 +2075,12 @@ def _extract_reply_matrix(reply: dict[str, Any], targets: Sequence[str], horizon
         found = values.get(target)
         for h, value in enumerate(found[: len(horizons)] if isinstance(found, list) else []):
             if isinstance(value, (int, float)) and not isinstance(value, bool):
-                mat[t, h] = float(value)
+                try:
+                    fval = float(value)
+                except OverflowError:
+                    continue
+                if math.isfinite(fval):
+                    mat[t, h] = fval
     return mat
 
 

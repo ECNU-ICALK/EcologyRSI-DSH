@@ -268,7 +268,7 @@ def best_attempt_program(
             if pre_delta is not None and pre_delta < -0.01:
                 continue
             meta = {
-                "kind": kind,
+                "kind": "timeout-workspace" if item.get("auto_workspace_check") else kind,
                 "n": int(n),
                 "digest": str(dig),
                 "score": float(score),
