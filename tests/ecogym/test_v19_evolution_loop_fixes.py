@@ -1073,7 +1073,10 @@ class TestFix09RelayStageResumePopulatesSeen(unittest.TestCase):
 
             tasks = [SimpleNamespace(id=f"T{i}", dataset="demo") for i in range(4)]
             evo = Evolution.__new__(Evolution)
-            evo.config = EvolveConfig(suite="demo", relay_stages=3, candidates=2, relay_batch=2, beam_width=1)
+            evo.config = EvolveConfig(
+                suite="demo", relay_stages=3, candidates=2, relay_batch=2, beam_width=1, evolver_minutes=105.0,
+            )
+            self.assertEqual(EvolveConfig(suite="demo", relay_stages=3, evolver_minutes=60.0).stages, 1)
             evo.tasks = tasks
             evo.benches = {t.id: SimpleNamespace() for t in tasks}
             evo.suite = SimpleNamespace(id="demo", gates=SuiteGates(), tasks=lambda _s: tasks)

@@ -1,5 +1,33 @@
 # Changelog
 
+## ecogym 0.6.0（2026-12-20 V20 实跑根因闭环修复：单次拟合 O(T²) 探针、Mode B 契约/GPU 训练优化、外循环与接力加固及任务级诊断）
+
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 V19 真实运行 SQLite 账本与轨迹法医审计，完成 5 大工作流根因修复（新增 5 套 V20 专项回归测试 `test_v20_{episodes,models,evolver,loop_relay,intel}_fixes.py`）并同步前端/CLI、遗留单测与双 V16 Colab 交付 Notebook：
+
+- **回合评判与内循环选型修复**（`episodes/{judge,tools,runner}.py`）：
+  - **单次拟合 `quadratic_probe`**：`_probe_quadratic_scaling_in_slot` 改为单会话单次拟合（在完整长前缀 `512` 行上仅 `fit()` 一次，通过快照复原或同实例复用在 `64` 行与 `512` 行尾部历史对比 `forecast()` 耗时），彻底消除带 `fit()` 最小样本守卫的 `O(1)` 集成模型误报 `4.65x–6.93x` 假阳性 `O(T²)` 拦截，同时保留对真实 `O(T²)` 推理循环的完整检出；
+  - **参考基线感知 `keep_start()` 与早退下限**：`EpisodeTools` 接入 `max_ref_local`；`keep_start()` 无条件拒绝 `<= 0.01` 的非平凡下限以下起点，并在 `0` 次本地评估时拒绝低于 `max(0.10, max_ref_local)` 的弱/中游起点；`runner._deliberate_strong_template_keep()` 与 `_follow_up()` 的早退及零评估卡顿门槛同步对齐 `max_ref_local`；
+  - **内循环 `walk_forward_selection` 门控校准**：有 `pre_fold` 时延迟单折 `uq_h` 拦截至双折 `wf_h`（保留单折 `2×` 灾难保护），透传精确的 `tripped_horizon`/`tripped_horizon_cap`/`effective_horizon_loss_cap`；新增受探针约束的有界 `pre_floor` 放宽（负起点转正 `-0.05` 与前折非对称 `-0.025`）及强起点探针修复放行（`probe_gain >= +0.10` 且 `wf_delta > 0`、`uq_delta >= 0`）。
+- **Mode B 代理、客户端垫片与 GPU 训练器修复**（`episodes/models/{broker,client_shim,worker_main}.py`）：
+  - **保留 `sandbox_py` 列顺序与 `int64` 元数据精度**：`client_shim.py:predict_artifact` 传入 `align_targets=False`，`broker.py:predict_artifact` 在 `is_sandbox_py=True` 时跳过目标前置重排、严格保持 `spec["columns"]` 顺序并镜像 `history_tail`/`values`、`mem_key` 纳入 `history_columns`，同时通过 `_to_int_meta_array`/`_coerce_int_meta_array` 保留 `time`/`history_len` 等整数元数据 `np.int64` 精度；
+  - **修复 PyTorch TabM 与序列模型 GPU 训练瓶颈**：新增设备自适应批大小（`_resolve_tabm_batch_size` / `_resolve_torch_seq_batch_size`），为 `_fit_pytorch_tabm` 增补严格因果 15% 尾部验证切分（仅在训练前缀拟合缩放器、零泄漏）、早停（`patience=8`）与 `max_seconds` 预算控制，并消除 `_fit_sequence_estimator` 与 `_fit_pytorch_tabm` 内循环逐批 `.item()` GPU-CPU 同步（改为每 epoch 同步一次 + NaN/Inf 早退）。
+- **进化器 Mode B 契约、`check_candidate` 质量/模块化/防硬编码门控与 OOD 快筛**（`evolution/{evolver.py,evolver.md}`）：
+  - **无条件 Track-2 `sandbox_py` 路由与诊断持久化**：`inference_track == "sandbox_py"` 或含 `model_def.py` 时强制走自定义探针模板，将紧凑 `task_diagnostics` 与 `eval_error` 完整落盘至 `manifest["metrics"]`、账本与 `evidence/model_artifacts.md`；
+  - **自定义训练契约、`train_prefix_schema.json` 与多模式 `dry_run.py`**：重写 `control_blind` 文档与契约说明，内置未来条件化序列训练器在含动作列时默认 `control_blind=False`；工作区就绪时基于 `calibration_fit_prefix` 生成只读（`0o444`）零泄漏 `evidence/train_prefix_schema.json`；`dry_run.py` 覆盖每种唯一 `(group, targets, len(columns))` 模式并在 `control_blind=True` 与动作敏感冲突时快速失败；
+  - **前沿参照自动融合与质量门控升级**：朴素在任时 `train_standalone_model` 改与最佳非朴素存档前沿融合（记录 `frontier_err_corr` / `frontier_blend_*`）；`check_candidate` 强化单任务塌陷下限（`max(-0.05, inc - 0.15)`）、新增零技能格塌陷门控（`>= 25%`）、时距混叠检测（`h_min == h_max`）、`template/predictor.py > 550` 行无 `ecotk` 模块化硬门控、会话起点前沿回撤保护及基于当前套件目标词干动态提取的防硬编码门控（零硬编码领域词）；
+  - **含 OOD 的 `scope="fast"`、粘性 `auto_fast_track` 与提示词更新**：`_fast_benches()` 每组同时纳入基础任务与切片/OOD 任务及最大基线差距任务；`auto_fast_track` 激活后严格强制纯模板路径；更新 `evolver.md` 与 `brief()` 禁止无条件过早 `keep_start`、要求按可观测数据结构分体制记录经验并引导模块化模板。
+- **外循环与接力调度器修复**（`evolution/{loop,relay}.py`、`cli.py`、`web/plugin/lib/client.js`）：
+  - **修复 `_gen0_repeats()` 在 `C=8` 失效**：`gen0_auto_repeats=True`、`n_tasks <= 8`、`concurrency > 4` 且 `concurrency >= n_tasks` 时自动升至 `R=4` 降低种子基线标准误；
+  - **强制 `max_steps` 引导毕业三重门控**：新增 `_bootstrap_max_steps_graduation_reason()` 校验相对在任智能体基线（`>= 0.85 * inc_agent_score`）、最差单任务（`>= -0.05`）与最大组亏空（`<= 0.12`），未达标时诚实拒绝毕业并记录原因；
+  - **封堵接力过半胜尾损漏洞、提升阶段下限至 `35.0` 分钟并引入 SD 感知 `R=1` 垫脚石容差**：`_relay_tail_loss_rejected()` 同时作用于 `_relay_beats_incumbent()` 与 `select_finalists()`（过半胜也拦 `worst_loss > 2.0 * task_cap` 且 `hl_delta < 0.5 * worst_loss`，无条件拦 `> 3.5 * task_cap`）；`MIN_STAGE_MINUTES` 由 `15.0` 升至 `35.0`（同步 `client.js` 与 `cli.py`，使 `evolver_minutes=60` 稳定退化为不饥饿的单段，双阶段自 `>= 70m` 启动）；单复本高胜率垫脚石按在任复本 SD 有界放宽（封顶 `2.5 * task_cap`）；
+  - **崩盘异常值复用过滤与粘性 `auto_fast_track`**：过滤 `tool_loop_aborted=True`、`0-eval/0-sub` `auto_ratchet` 异常及非探针套件同行崩盘异常（`score < -0.25` 且同行正分、极差 `> 0.50`）；`auto_fast_track` 在非末代自动保持 `force_template_only=True`。
+- **进化情报、死枝驱逐与 Mode B 内置 GPU 训练器发现**（`evolution/{evidence,pareto,discovery}.py`）：
+  - **逐任务/逐格诊断、`Version × Task` 排行榜与退化笔记标注**：`pareto.py` 与 `evidence.py` 在 `archive/README.md` 与 `evidence/archive.md` 顶部渲染有界 `Version × Task` 绝对分数矩阵（标注各任务纪录保持者 `★`），在套件均值下方补报逐任务逐格相对在任与纪录保持者的最差差值，并对引入单任务退化（`< -0.02`）版本的笔记、`lessons.md` 与 `prior_runs.md` 自动附加未核实退化警示徽章；
+  - **驱逐耗尽/停滞支系**：`build_island_table()` 与 `select_stepping_stone_parent()` 驱逐已耗尽（`children >= 2`）或停滞支系（`stagnant` 或 `>= 3` 负子代无正后代），杜绝死枝反复占位；
+  - **动态暴露全部就绪内置 GPU/神经/表格训练器**：`discovery.py` 动态内省 `TRAINER_CATALOG` 与 `probe_capabilities(device)` 填充 `ready_builtin_trainers` 并在 `TASK_PROFILE.md` 给出精确调用契约，优先复用内置训练器而非重复安装重依赖。
+- **Colab Notebook 同步与可复现交付**：
+  - 双 V16 Colab Notebook（Mode A CPU C32 & Mode B GPU C16）100% 保留 V18/V19 安全加固（`SNAP_DIR`、`/tmp/dsh_web.log`、`/content/ecogym-*.tar.gz` 权限与清理、`concurrency=8`），将所有 `relay_stages=2` 套件配置的 `evolver_minutes` 同步提升至 `75.0`（确保每阶段 `>= 35m` 正常激活双阶段接力）；Mode B Cell 2 新增尽力而为可选 `pytabkit` 安装（开箱支持 `realmlp` 且下载异常不阻断环境构建）；基于 V20 源码提交可复现重建精简归档 `dist/ecogym-src-v16-final.tar.gz` 并同步双 Notebook `EXPECTED_SRC_SHA`。
+
 ## ecogym 0.6.0（2026-12-19 V19 全仓逐行深度审阅：沙箱/因果/评测/Mode B/进化/Web 与 Colab 全链路加固）
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；在 V18 基础上完成覆盖全仓 8 个模块域的 100% 逐行深度审阅与闭环修复（共落地 8 组源码修复 + 4 项 Colab 安全/持久化加固与 8 套 V19 专项回归测试，升级 `LOADER_VERSION = "ecogym.loaders/5"` 并扩展至 19 套内置基准）：

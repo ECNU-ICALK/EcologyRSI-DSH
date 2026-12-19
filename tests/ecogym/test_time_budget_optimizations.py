@@ -50,9 +50,12 @@ class GenerousDefaultsTests(unittest.TestCase):
                 wrap_up_grace=180.0, stall_compensation_seconds=900.0,
             ),
         )
-        # 60 evolver minutes automatically supports 2-stage and 3-stage relay (15 min/stage minimum)
-        self.assertEqual(EvolveConfig(suite="demo", relay_stages=2).stages, 2)
-        self.assertEqual(EvolveConfig(suite="demo", relay_stages=3).stages, 3)
+        # Under MIN_STAGE_MINUTES=35.0, default 60 evolver minutes collapses cleanly to 1 unstarved stage;
+        # 2-stage and 3-stage relay activate at >= 70.0 and >= 105.0 evolver minutes respectively.
+        self.assertEqual(EvolveConfig(suite="demo", relay_stages=2).stages, 1)
+        self.assertEqual(EvolveConfig(suite="demo", relay_stages=3).stages, 1)
+        self.assertEqual(EvolveConfig(suite="demo", relay_stages=2, evolver_minutes=70.0).stages, 2)
+        self.assertEqual(EvolveConfig(suite="demo", relay_stages=3, evolver_minutes=105.0).stages, 3)
 
         ep_cfg = EpisodeConfig(task="demo")
         self.assertEqual(ep_cfg.minutes, 45.0)

@@ -282,10 +282,11 @@ class Bug3EpisodeHealthAndRetryTests(unittest.TestCase):
                 if not ok:
                     filtered_eps.add(ep_id)
 
-            self.assertEqual(filtered_eps, {"ep:6bc036904f3e", "ep:a3cc07c19a6c"})
+            # V20 also filters ep:f8043ac8a9ba (tool_loop_aborted=True, exit_code=1, 0 eval/0 sub, auto_ratchet=True)
+            self.assertEqual(filtered_eps, {"ep:6bc036904f3e", "ep:a3cc07c19a6c", "ep:f8043ac8a9ba"})
             self.assertTrue(health_by_ep.get("ep:5a92018fc811"))
             self.assertTrue(health_by_ep.get("ep:a0c10c1525bb"))
-            self.assertTrue(health_by_ep.get("ep:f8043ac8a9ba"))
+            self.assertFalse(health_by_ep.get("ep:f8043ac8a9ba"))
 
     def test_should_retry_degenerate_episode_for_naive_start_zero_timeout(self) -> None:
         # Naive-start zero-score timeout MUST retry even when local_evaluations > 0
@@ -374,10 +375,13 @@ class P1EfficiencyAndBaselineTests(unittest.TestCase):
                 evo_c32 = Evolution(EvolveConfig(suite="s8", repeats=2, concurrency=32), lp)
                 evo_c24 = Evolution(EvolveConfig(suite="s8", repeats=2, concurrency=24), lp)
                 evo_c16 = Evolution(EvolveConfig(suite="s8", repeats=2, concurrency=16), lp)
+                evo_c8 = Evolution(EvolveConfig(suite="s8", repeats=2, concurrency=8), lp)
                 evo_off = Evolution(EvolveConfig(suite="s8", repeats=2, concurrency=32, gen0_auto_repeats=False), lp)
+            # V20: K<=8 tasks with concurrency > 4 and concurrency >= K scale Gen 0 baseline to R=4
             self.assertEqual(evo_c32._gen0_repeats(), 4)
-            self.assertEqual(evo_c24._gen0_repeats(), 3)
-            self.assertEqual(evo_c16._gen0_repeats(), 2)
+            self.assertEqual(evo_c24._gen0_repeats(), 4)
+            self.assertEqual(evo_c16._gen0_repeats(), 4)
+            self.assertEqual(evo_c8._gen0_repeats(), 4)
             self.assertEqual(evo_off._gen0_repeats(), 2)
 
             # Small-concurrency (<= 4) with 2 tasks stays untouched at repeats=2
@@ -1348,93 +1352,115 @@ class P01BootstrapAndGraduationTests(unittest.TestCase):
             self.assertEqual(graduated_digests, ["c3"])
 
     def test_bootstrap_invalid_high_score_step1_does_not_poison_valid_step2_step3(self) -> None:
-        # Step 1 produces an INVALID probe-failing candidate (0.30, hard_gates_passed=False).
-        # Step 2 (0.25, valid) and Step 3 (0.265, valid) make strong hard-gate progress and MUST NOT
-        # falsely trip no_progress due to Step 1's invalid high score!
-        with tempfile.TemporaryDirectory() as tmp:
-            evo, run_id, tasks, stage = self._build_cold_start_run(
-                tmp, generations=1, bootstrap_max_steps=3, gen0_agent_score=0.40, gen0_tpl_score=0.0,
-            )
-            harnesses = {
-                "seed": self._make_harness("seed"),
-                "bad1": self._make_harness("bad1"),
-                "ok2": self._make_harness("ok2"),
-                "ok3": self._make_harness("ok3"),
-            }
-            score_map = {"seed": 0.0, "bad1": 0.30, "ok2": 0.25, "ok3": 0.265}
-            probe_map = {"seed": (True, 0.90), "bad1": (False, 0.50), "ok2": (True, 0.90), "ok3": (True, 0.90)}
-            eval_map = {k: _eval_with_score(stage, v) for k, v in score_map.items()}
-            steps_run: list[int] = []
-            graduated_digests: list[str | None] = []
-
-            def fake_ev(rid, gen, inc, view, snap, **kwargs):
-                st = kwargs["bootstrap_step"]
-                steps_run.append(st)
-                dig = {1: "bad1", 2: "ok2", 3: "ok3"}[st]
-                return {
-                    "session": {
-                        "status": "finished", "seconds": 4.0, "tokens": 50,
-                        "metered_tokens": 50, "final_text": "",
-                    },
-                    "candidates": [{
-                        "name": "a", "status": "proposed", "ok": True, "digest": dig,
-                        "harness": harnesses[dig], "agent": {"model": "m", "effort": "low"},
-                        "changes": [{"path": "template/model.py", "patch": f"+# {dig}"}],
-                        "summary": dig, "proposal": "", "problems": [], "warnings": [],
-                    }],
+        # Step 1 produces an INVALID probe-failing candidate (hard_gates_passed=False).
+        # Step 2 and Step 3 make strong valid hard-gate progress and MUST NOT falsely trip no_progress
+        # due to Step 1's invalid high score! V20 also gates forced max_steps graduation:
+        # (a) sub-baseline ok3=0.265 vs gen0_agent_score=0.40 (< 0.85 * 0.40) is declined honestly;
+        # (b) healthy ok3=0.35 (>= 0.85 * 0.40) with healthy tasks/groups graduates cleanly.
+        cases = [
+            (
+                "sub_baseline_declined",
+                {"seed": 0.0, "bad1": 0.30, "ok2": 0.25, "ok3": 0.265},
+                False,
+                "max_steps_below_agent_baseline",
+                None,
+                (0.0, 0.25, 0.015),
+            ),
+            (
+                "healthy_graduated",
+                {"seed": 0.0, "bad1": 0.38, "ok2": 0.32, "ok3": 0.35},
+                True,
+                "max_steps_hard_gates_passed",
+                "ok3",
+                (0.0, 0.32, 0.03),
+            ),
+        ]
+        for label, score_map, expect_grad, expect_reason, expect_digest, expect_gains in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                evo, run_id, tasks, stage = self._build_cold_start_run(
+                    tmp, generations=1, bootstrap_max_steps=3, gen0_agent_score=0.40, gen0_tpl_score=0.0,
+                )
+                harnesses = {
+                    "seed": self._make_harness("seed"),
+                    "bad1": self._make_harness("bad1"),
+                    "ok2": self._make_harness("ok2"),
+                    "ok3": self._make_harness("ok3"),
                 }
+                probe_map = {"seed": (True, 0.90), "bad1": (False, 0.50), "ok2": (True, 0.90), "ok3": (True, 0.90)}
+                eval_map = {k: _eval_with_score(stage, v) for k, v in score_map.items()}
+                steps_run: list[int] = []
+                graduated_digests: list[str | None] = []
 
-            def fake_ft(rid, gen, jobs, snap, plan_id, *, bootstrap_step=None, **kw):
-                out = []
-                for h, role, name in jobs:
-                    p_ok, p_rate = probe_map[h.digest]
-                    for t in tasks:
-                        out.append({
-                            "episode": f"fast:b{bootstrap_step}:{h.digest}:{t.id}",
-                            "task": t.id, "harness": h.digest, "role": role, "candidate": name, "replicate": 0,
-                            "status": "finished", "score": score_map[h.digest],
-                            "fast_track": True, "scored_start": True,
-                            "predictions": "p.npz", "predictions_digest": f"pd_{h.digest}",
-                            "probes": {
-                                "probe_passed": p_ok, "probe_pass_rate": p_rate,
-                                "probe_status": "passed" if p_ok else "failed",
-                                "failed_probes": [] if p_ok else ["p1"],
-                            },
-                            "diagnostics": {"passed": True, "violation_rate": 0.0, "diagnostic_status": "ok"},
-                        })
-                return out
+                def fake_ev(rid, gen, inc, view, snap, _harnesses=harnesses, _steps_run=steps_run, **kwargs):
+                    st = kwargs["bootstrap_step"]
+                    _steps_run.append(st)
+                    dig = {1: "bad1", 2: "ok2", 3: "ok3"}[st]
+                    return {
+                        "session": {
+                            "status": "finished", "seconds": 4.0, "tokens": 50,
+                            "metered_tokens": 50, "final_text": "",
+                        },
+                        "candidates": [{
+                            "name": "a", "status": "proposed", "ok": True, "digest": dig,
+                            "harness": _harnesses[dig], "agent": {"model": "m", "effort": "low"},
+                            "changes": [{"path": "template/model.py", "patch": f"+# {dig}"}],
+                            "summary": dig, "proposal": "", "problems": [], "warnings": [],
+                        }],
+                    }
 
-            def fake_round(rid, v, st, *, graduated_candidate=None):
-                graduated_digests.append(graduated_candidate["digest"] if graduated_candidate else None)
-                evo._log(rid, "round_started", {"generation": 1, "incumbent": "seed"})
-                evo._log(rid, "round_finished", {
-                    "generation": 1, "incumbent": "ok3", "adopted": "a", "outcome": "adopted",
-                })
+                def fake_ft(
+                    rid, gen, jobs, snap, plan_id, *, bootstrap_step=None,
+                    _probe_map=probe_map, _score_map=score_map, _tasks=tasks, **kw,
+                ):
+                    out = []
+                    for h, role, name in jobs:
+                        p_ok, p_rate = _probe_map[h.digest]
+                        for t in _tasks:
+                            out.append({
+                                "episode": f"fast:b{bootstrap_step}:{h.digest}:{t.id}",
+                                "task": t.id, "harness": h.digest, "role": role, "candidate": name, "replicate": 0,
+                                "status": "finished", "score": _score_map[h.digest],
+                                "fast_track": True, "scored_start": True,
+                                "predictions": "p.npz", "predictions_digest": f"pd_{h.digest}",
+                                "probes": {
+                                    "probe_passed": p_ok, "probe_pass_rate": p_rate,
+                                    "probe_status": "passed" if p_ok else "failed",
+                                    "failed_probes": [] if p_ok else ["p1"],
+                                },
+                                "diagnostics": {"passed": True, "violation_rate": 0.0, "diagnostic_status": "ok"},
+                            })
+                    return out
 
-            with (
-                patch("ecogym.evolution.loop.resolve", side_effect=harnesses.get),
-                patch("ecogym.evolution.loop.behavior_digest", side_effect=lambda h: f"beh_{h.digest}"),
-                patch("ecogym.evolution.loop._safe_behavior", side_effect=lambda h, d: f"beh_{d}"),
-                patch("ecogym.evolution.loop._guidance_digest", return_value="g0"),
-                patch("ecogym.episodes.expert.guidance", return_value=[]),
-                patch.object(evo, "_open_benches"),
-                patch.object(evo, "_measurement", return_value="m1"),
-                patch.object(evo, "_run_evolver_session", side_effect=fake_ev),
-                patch.object(evo, "_fast_track_templates", side_effect=fake_ft),
-                patch.object(evo, "_evaluation", side_effect=lambda e: eval_map[e["harness"]]),
-                patch.object(evo, "_round", side_effect=fake_round),
-            ):
-                evo._rounds(run_id, stop=None)
+                def fake_round(rid, v, st, *, graduated_candidate=None, _evo=evo, _grads=graduated_digests):
+                    _grads.append(graduated_candidate["digest"] if graduated_candidate else None)
+                    _evo._log(rid, "round_started", {"generation": 1, "incumbent": "seed"})
+                    _evo._log(rid, "round_finished", {
+                        "generation": 1, "incumbent": "ok3", "adopted": "a", "outcome": "adopted",
+                    })
 
-            self.assertEqual(steps_run, [1, 2, 3])
-            view = evo.view(run_id)
-            self.assertTrue(view["bootstrap_completed"])
-            self.assertTrue(view["bootstrap_graduated"])
-            self.assertEqual(view["bootstrap_exit_reason"], "max_steps_hard_gates_passed")
-            self.assertEqual(graduated_digests, ["ok3"])
-            self.assertAlmostEqual(view["bootstrap_steps"][0]["hard_step_gain"], 0.0, places=6)
-            self.assertAlmostEqual(view["bootstrap_steps"][1]["hard_step_gain"], 0.25, places=6)
-            self.assertAlmostEqual(view["bootstrap_steps"][2]["hard_step_gain"], 0.015, places=6)
+                with (
+                    patch("ecogym.evolution.loop.resolve", side_effect=harnesses.get),
+                    patch("ecogym.evolution.loop.behavior_digest", side_effect=lambda h: f"beh_{h.digest}"),
+                    patch("ecogym.evolution.loop._safe_behavior", side_effect=lambda h, d: f"beh_{d}"),
+                    patch("ecogym.evolution.loop._guidance_digest", return_value="g0"),
+                    patch("ecogym.episodes.expert.guidance", return_value=[]),
+                    patch.object(evo, "_open_benches"),
+                    patch.object(evo, "_measurement", return_value="m1"),
+                    patch.object(evo, "_run_evolver_session", side_effect=fake_ev),
+                    patch.object(evo, "_fast_track_templates", side_effect=fake_ft),
+                    patch.object(evo, "_evaluation", side_effect=lambda e, _em=eval_map: _em[e["harness"]]),
+                    patch.object(evo, "_round", side_effect=fake_round),
+                ):
+                    evo._rounds(run_id, stop=None)
+
+                self.assertEqual(steps_run, [1, 2, 3])
+                view = evo.view(run_id)
+                self.assertTrue(view["bootstrap_completed"])
+                self.assertEqual(view["bootstrap_graduated"], expect_grad)
+                self.assertEqual(view["bootstrap_exit_reason"], expect_reason)
+                self.assertEqual(graduated_digests, [expect_digest])
+                for idx, exp_gain in enumerate(expect_gains):
+                    self.assertAlmostEqual(view["bootstrap_steps"][idx]["hard_step_gain"], exp_gain, places=6)
 
     def test_bootstrap_disabled_when_zero_or_auto_fast_track_off_or_strong_seed(self) -> None:
         cases = [

@@ -534,7 +534,7 @@ def _paused_relay_view(negative_only: bool = False) -> dict[str, Any]:
             "candidates": 4,
             "repeats": 2,
             "relay_stages": 2,
-            "evolver_minutes": 60,
+            "evolver_minutes": 70,
         },
         "suite": {
             "id": "greenhouse.wide.climate@2",
@@ -1112,13 +1112,17 @@ class EvolutionVisualizationTests(unittest.TestCase):
         self.assertTrue(out["ok"])
 
     def test_new_evolution_form_and_analytics_parity_with_effective_relay_finalists(self) -> None:
+        # Under MIN_STAGE_MINUTES=35, evolver_minutes=60 cleanly collapses relay_stages=2 to 1 stage
+        self.assertEqual(
+            EvolveConfig(suite="greenhouse.wide.climate@2", relay_stages=2, evolver_minutes=60).stages, 1
+        )
         cfg_relay = EvolveConfig(
             suite="greenhouse.wide.climate@2",
             generations=6,
             candidates=4,
             repeats=2,
             minutes=30,
-            evolver_minutes=60,
+            evolver_minutes=70,
             relay_stages=2,
             concurrency=4,
         )
@@ -1133,7 +1137,7 @@ class EvolutionVisualizationTests(unittest.TestCase):
             candidates=4,
             repeats=2,
             minutes=30,
-            evolver_minutes=60,
+            evolver_minutes=70,
             relay_stages=2,
             concurrency=4,
         )
@@ -1144,13 +1148,13 @@ class EvolutionVisualizationTests(unittest.TestCase):
         # Build a new capped relay run (1 finalist settled in Gen 1) vs historical 4-finalist cliff run
         capped_view = _screenshot_like_view()
         capped_view["config"]["relay_stages"] = 2
-        capped_view["config"]["evolver_minutes"] = 60
+        capped_view["config"]["evolver_minutes"] = 70
         capped_view["rounds"] = capped_view["rounds"][:2]
         capped_view["rounds"][1]["candidates"] = capped_view["rounds"][1]["candidates"][:1]
 
         historical_view = _screenshot_like_view()
         historical_view["config"]["relay_stages"] = 2
-        historical_view["config"]["evolver_minutes"] = 60
+        historical_view["config"]["evolver_minutes"] = 70
         historical_view["gates"]["confidence"] = 0.975  # historical 2-sided 95% tail (c=0 at k=4)
 
         paused_view = _paused_relay_view()
@@ -1167,7 +1171,7 @@ class EvolutionVisualizationTests(unittest.TestCase):
               }],
               evolve_defaults: {
                 harness: "seed", generations: 6, candidates: 4, repeats: 2, minutes: 30,
-                tokens: 5000000, model: "", evolver_minutes: 60, evolver_tokens: 6000000,
+                tokens: 5000000, model: "", evolver_minutes: 70, evolver_tokens: 6000000,
                 evolver_model: "deepseek-v4-pro", concurrency: 4, retries: 1, outage_minutes: 120,
                 auto_resume: true, check_adoptions: false, method_research: "autonomous",
                 local_selection: "walk_forward/1", template_fast_track: false,
@@ -1177,9 +1181,21 @@ class EvolutionVisualizationTests(unittest.TestCase):
               models: { routes: [] },
             };
 
-            // 1. Relay active (rs=2, evolver_minutes=60, k=4 on N=8): capped to finalK=1 (one-sided c=5)
+            // 0. Under MIN_STAGE_MINUTES=35, relay_stages=2 with evolver_minutes=60 collapses to 1 stage in UI
+            resetHooks();
+            const starvedCat = {
+              ...baseCatalog,
+              evolve_defaults: { ...baseCatalog.evolve_defaults, evolver_minutes: 60, relay_stages: 2 },
+            };
+            const starvedText = renderText(expand(exp.NewEvolutionForm({ go: () => {}, catalog: starvedCat })));
+            assert(
+              starvedText.includes("每阶段的评审至少要 35 分钟") && starvedText.includes("单段全量"),
+              `Expected 60m relay_stages=2 collapse notice in UI: ${starvedText}`,
+            );
+
+            // 1. Relay active (rs=2, evolver_minutes=70, k=4 on N=8): capped to finalK=1 (one-sided c=5)
             // Expected hours with finalK=1:
-            // (ceil(16/4)*30 + 6*(60 + ceil(32/4)*30))/60 + 6*(2*ceil(16/4)*30)/60 = 56.0h
+            // (ceil(16/4)*30 + 6*(70 + ceil(32/4)*30))/60 + 6*(2*ceil(16/4)*30)/60 = 57.0h
             resetHooks();
             let tree = expand(exp.NewEvolutionForm({ go: () => {}, catalog: baseCatalog }));
             const relayText = renderText(tree);
@@ -1188,8 +1204,8 @@ class EvolutionVisualizationTests(unittest.TestCase):
               `Expected backend-aligned ${expectedRelayEps} episodes, got: ${relayText}`,
             );
             assert(
-              relayText.includes("约 56.0 小时"),
-              `Expected finalK=1 hours (56.0), got: ${relayText}`,
+              relayText.includes("约 57.0 小时"),
+              `Expected finalK=1 hours (57.0), got: ${relayText}`,
             );
             assert(
               relayText.includes("上限收敛为 1 个") && relayText.includes("c = 5"),
@@ -1533,7 +1549,7 @@ class EvolutionVisualizationTests(unittest.TestCase):
         view = _screenshot_like_view()
         tasks = view["suite"]["train"]
         view["config"]["relay_stages"] = 2
-        view["config"]["evolver_minutes"] = 60
+        view["config"]["evolver_minutes"] = 70
         # Reproduce exact evo:bf0c6c988b25 quirks:
         # 1) Gen 0/1/2 incumbent overall means close (~0.146/0.154/0.151) while T3 swings -0.103!
         for ep in view["rounds"][0]["episodes"]:
@@ -2220,7 +2236,7 @@ class EvolutionVisualizationTests(unittest.TestCase):
             const stage2View = {
               run_id: "evo:colab2", active: true, incumbent: "d_inc",
               suite: { train: tasks },
-              config: { relay_stages: 2, evolver_minutes: 60, repeats: 2, concurrency: 12 },
+              config: { relay_stages: 2, evolver_minutes: 70, repeats: 2, concurrency: 12 },
               rounds: [stage2Round],
             };
             const rawStage2 = [...stage1Eps, ...stage2Eps];
@@ -2564,7 +2580,7 @@ class EvolutionVisualizationTests(unittest.TestCase):
             // Stepping-stone vs strict-win relay stage rendering in RelayStagesStep & LiveIntraGenPanel
             const relayView = {
               run_id: "evo:ss-ui",
-              config: { relay_stages: 2, evolver_minutes: 60 },
+              config: { relay_stages: 2, evolver_minutes: 70 },
               rounds: [
                 {
                   generation: 1,
@@ -2657,7 +2673,7 @@ class EvolutionVisualizationTests(unittest.TestCase):
               }],
               evolve_defaults: {
                 harness: "seed", generations: 4, candidates: 2, repeats: 2, minutes: 30,
-                tokens: 5000000, model: "", evolver_minutes: 60, evolver_tokens: 6000000,
+                tokens: 5000000, model: "", evolver_minutes: 70, evolver_tokens: 6000000,
                 evolver_model: "deepseek-v4-pro", concurrency: 4, retries: 1, outage_minutes: 120,
                 auto_resume: true, check_adoptions: false, method_research: "autonomous",
                 local_selection: "walk_forward/1", template_fast_track: false,

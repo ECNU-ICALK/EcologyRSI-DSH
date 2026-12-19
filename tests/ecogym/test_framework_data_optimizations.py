@@ -215,7 +215,7 @@ class RelaySignedRankPowerCapLoopTests(unittest.TestCase):
             # User configured candidates=4, relay_stages=2 on an N=8 signed_rank suite (exact evo:bf0c6c988b25 setup)
             config = EvolveConfig(
                 suite=suite.id, generations=1, candidates=4, repeats=1,
-                concurrency=2, relay_stages=2, relay_candidates=0, relay_batch=4, evolver_minutes=30,
+                concurrency=2, relay_stages=2, relay_candidates=0, relay_batch=4, evolver_minutes=70,
             )
             with Ledger(ledger_path) as ledger:
                 ledger.append("evo:sr8", "evolve_started", {
@@ -734,7 +734,9 @@ class ReviewHardeningRegressionTests(unittest.TestCase):
         self.assertEqual(effective_relay_finalists(4, tasks=8, test="signed_rank", confidence=0.0), 4)
 
         # EvolveConfig.episodes_per_round reflects capped 1 finalist on N<=8 when gate test is passed
-        cfg = EvolveConfig(suite="s", candidates=4, repeats=2, relay_stages=2, evolver_minutes=40)
+        # (2-stage relay activates at >= 70m under MIN_STAGE_MINUTES=35; 60m cleanly collapses to 1 stage)
+        self.assertEqual(EvolveConfig(suite="s", candidates=4, repeats=2, relay_stages=2, evolver_minutes=60).stages, 1)
+        cfg = EvolveConfig(suite="s", candidates=4, repeats=2, relay_stages=2, evolver_minutes=70)
         self.assertEqual(cfg.episodes_per_round(8), (16, 8 * 2 * 5 + 2 * 4 * 4))
         self.assertEqual(
             cfg.episodes_per_round(8, test="signed_rank", confidence=0.95),
@@ -915,7 +917,7 @@ class ReviewHardeningRegressionTests(unittest.TestCase):
             ledger_path = root / "ledger.sqlite3"
             config = EvolveConfig(
                 suite=suite.id, generations=1, candidates=4, repeats=1,
-                concurrency=2, relay_stages=2, relay_candidates=0, relay_batch=4, evolver_minutes=30,
+                concurrency=2, relay_stages=2, relay_candidates=0, relay_batch=4, evolver_minutes=70,
             )
             with Ledger(ledger_path) as ledger:
                 ledger.append("evo:sr8res", "evolve_started", {

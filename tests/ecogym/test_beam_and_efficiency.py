@@ -663,7 +663,7 @@ class MultiGenBeamRelayAndReuseTests(unittest.TestCase):
         config = EvolveConfig(
             suite="synthetic.beam", generations=1, candidates=2, repeats=1,
             concurrency=2, beam_width=2, relay_stages=2, relay_candidates=4, relay_batch=2,
-            evolver_minutes=30, reuse_incumbent=True,
+            evolver_minutes=70, reuse_incumbent=True,
         )
         run_id = "evo:beamrelay"
         self._init_run(run_id, config)
@@ -782,8 +782,9 @@ class MultiGenBeamRelayAndReuseTests(unittest.TestCase):
         config = EvolveConfig(
             suite="synthetic.beam", generations=1, candidates=2, repeats=1,
             concurrency=2, beam_width=2, relay_stages=2, relay_candidates=0, relay_batch=4,
-            evolver_minutes=30, reuse_incumbent=True,
+            evolver_minutes=70, reuse_incumbent=True,
         )
+        self.assertEqual(EvolveConfig(suite="synthetic.beam", relay_stages=2, evolver_minutes=60).stages, 1)
         # Episode estimator matches auto stage_cands=3: round0=4, later = 4*1*2 (final, reused inc) + 2*4*3 (relay) = 32
         self.assertEqual(config.episodes_per_round(4), (4, 32))
         run_id = "evo:beamrelayauto"

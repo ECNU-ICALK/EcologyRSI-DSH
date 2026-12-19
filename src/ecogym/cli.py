@@ -938,7 +938,7 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
                   " (latest: no version evolved on these tasks yet)" if seed.get("requested") else "")
         print(f"start {seed.get('name', '')} {seed['digest'][:12]}{origin}", flush=True)
         if config.relay_stages > config.stages:
-            print(f"relay: {config.relay_stages} stages asked, {config.stages} run (each stage needs 15 of the "
+            print(f"relay: {config.relay_stages} stages asked, {config.stages} run (each stage needs 35 of the "
                   f"{config.evolver_minutes:g} evolver minutes)", flush=True)
         print(f"{run_id} on {config.suite}: {len(evolution.tasks)} training tasks, {config.generations} rounds x "
               f"{config.candidates} candidates, {config.repeats} episode(s) per harness and task\n"
@@ -1397,7 +1397,7 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
                             "each run is independent)")
     start.add_argument("--relay-stages", type=int, default=1,
                        help="intra-generation mini-batch relay stages (1: off, 2-3: multi-stage relay); each stage "
-                            "needs 15 of the evolver minutes, fewer stages run otherwise")
+                            "needs 35 of the evolver minutes, fewer stages run otherwise")
     start.add_argument("--relay-batch", type=int, default=0,
                        help="training tasks per relay stage (0: auto stratified ceil(tasks / relay_stages))")
     start.add_argument("--relay-candidates", type=int, default=0,

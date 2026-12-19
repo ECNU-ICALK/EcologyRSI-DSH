@@ -539,10 +539,9 @@ class TestP0OutlierAwareIncumbentReuse(unittest.TestCase):
                     self.assertEqual({e["task"] for e in reused_stable}, {"b1_ood", "b2", "b2_ood"})
                     self.assertEqual(len(reused_stable), 6)
                     self.assertEqual(set(refresh_tasks.keys()), {"b1"})
-                    if mode == "without_probes_extreme_spread":
-                        self.assertEqual(refresh_tasks["b1"], 2)
-                    else:
-                        self.assertEqual(refresh_tasks["b1"], 1)
+                    # V20 filters non-probe peer crash outliers (-0.7049 vs healthy 0.1367),
+                    # leaving 1 healthy peer and refreshing 1 slot across all three modes.
+                    self.assertEqual(refresh_tasks["b1"], 1)
 
                 # Verify _episodes executes ONLY b1 fresh incumbent slot(s) while carrying the 6 reused slots
                 ran_inc: list[tuple[str, int]] = []

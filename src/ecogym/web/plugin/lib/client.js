@@ -5028,10 +5028,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         body) : null);
     }
 
-    /** Relay stages a generation runs (ecogym.evolution.relay.effective_relay_stages): each needs 15 evolver minutes. */
+    /** Relay stages a generation runs (ecogym.evolution.relay.effective_relay_stages): each needs 35 evolver minutes. */
     function relayCount(config) {
       const wanted = Math.max(1, Number(config?.relay_stages) || 1);
-      return Math.max(1, Math.min(wanted, Math.floor((Number(config?.evolver_minutes) || 0) / 15)));
+      return Math.max(1, Math.min(wanted, Math.floor((Number(config?.evolver_minutes) || 0) / 35)));
     }
 
     /** Dual-mode model-tool defaults, status tags, and fallback catalog when catalog.model_tools is absent. */
@@ -5919,7 +5919,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const relayText = stages > 1
         ? `${stages} 阶段接力（每阶段 ${config.relay_candidates || `自动 ${effectiveRelayCandidates(config.candidates, 0, config.beam_width)}`} 候选 × ${config.relay_batch || "自动分层"} 任务） → 终审${finalCap < Number(config.candidates || 1) ? `上限 ${finalCap}（配置 ${config.candidates}）` : ` ${finalCap} `}候选`
         : Number(config.relay_stages || 1) > 1
-          ? `设了 ${config.relay_stages} 阶段，但每代评审 ${config.evolver_minutes} 分钟不够每阶段 15 分钟，0.6.0 起按单段全量运行`
+          ? `设了 ${config.relay_stages} 阶段，但每代评审 ${config.evolver_minutes} 分钟不够每阶段 35 分钟，0.6.0 起按单段全量运行`
           : "关闭（单段全量）";
       const fastText = config.template_fast_track ? "纯模板候选一律走快速通道"
         : config.auto_fast_track ? "智能体 ≥85% 保留模板，或 ≥65% 保留且强模板 ≥0.25、智能体相对模板净增 ≤+0.001 时，纯模板候选自动走快速通道（连续 3 代未采纳回切 1 代智能体探针；最后一代仍跑智能体）" : "常规双层回合";
@@ -6355,9 +6355,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           const next = { ...old, [key]: value };
           const picked = key === "suite" ? suites.find((item) => item.id === value) : null;
           if (picked?.repeats) next.repeats = picked.repeats; // another suite: its own design
-          // each relay stage's evolver needs 15 minutes (relay.MIN_STAGE_MINUTES): give it the time it asks for
+          // each relay stage's evolver needs 35 minutes (relay.MIN_STAGE_MINUTES): give it the time it asks for
           const stages = key === "relay_stages" ? Number(value) || 1 : 1;
-          if (stages > 1 && (Number(old.evolver_minutes) || 0) < 15 * stages) next.evolver_minutes = String(15 * stages);
+          if (stages > 1 && (Number(old.evolver_minutes) || 0) < 35 * stages) next.evolver_minutes = String(35 * stages);
           return next;
         });
       };
@@ -6626,7 +6626,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 h("option", { value: "2" }, "2 阶段接力（互补子集快筛 → 优胜接力 → 全量终审）"),
                 h("option", { value: "3" }, "3 阶段接力（更密迭代：3 轮小批接力 → 全量终审）")),
               h("small", null, rsWanted > rs
-                ? `每阶段的评审至少要 15 分钟：每代评审 ${Number(values.evolver_minutes) || 0} 分钟时按 ${rs > 1 ? `${rs} 阶段` : "单段全量"}运行（请调大每代评审分钟数）`
+                ? `每阶段的评审至少要 35 分钟：每代评审 ${Number(values.evolver_minutes) || 0} 分钟时按 ${rs > 1 ? `${rs} 阶段` : "单段全量"}运行（请调大每代评审分钟数）`
                 : "在单代内部并行多候选快筛并基于优胜版本接力迭代，最后仅选最优者进入全量门控，不增加 Bonferroni 惩罚；评审时间按阶段均分")),
             rs > 1 ? field("relay_candidates", "每接力阶段候选数（0 = 自动）", { type: "number", min: 0, max: 6, step: 1 },
               rcManual > 0 && beamW > 1 && rc < beamW + 1
@@ -6650,7 +6650,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                     candidates: "1",
                     relay_stages: String(stages),
                     relay_candidates: String(keepExplore),
-                    evolver_minutes: String(Math.max(Number(old.evolver_minutes) || 0, 15 * stages)),
+                    evolver_minutes: String(Math.max(Number(old.evolver_minutes) || 0, 35 * stages)),
                   };
                 }),
               }, "改用推荐：终审 1 候选 + 2 阶段接力")) : null) : null,
@@ -6678,7 +6678,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
               variant: m === epMin && em === evMin ? "primary" : "outline",
               onClick: () => setValues((old) => {
                 const stages = Math.max(1, Number(old.relay_stages) || 1);
-                return { ...old, minutes: String(epMin), evolver_minutes: String(Math.max(evMin, stages > 1 ? 15 * stages : evMin)) };
+                return { ...old, minutes: String(epMin), evolver_minutes: String(Math.max(evMin, stages > 1 ? 35 * stages : evMin)) };
               }),
             }, `${name}${note ? ` · ${note}` : ""}`))),
             h("small", null, "时间预算是上限不是强制等待：快模型做完会提前结束；慢推理模型（如 Sage）建议选 30–45 分钟以上，减少「到时结束」。")),

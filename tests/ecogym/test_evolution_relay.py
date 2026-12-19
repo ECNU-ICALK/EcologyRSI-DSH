@@ -757,7 +757,7 @@ class RelayLoopTests(unittest.TestCase):
     def test_two_stage_relay_end_to_end_and_resume(self):
         config = EvolveConfig(
             suite="synthetic.relay", generations=1, candidates=1, repeats=1,
-            concurrency=2, relay_stages=2, relay_candidates=2, relay_batch=2, evolver_minutes=30,
+            concurrency=2, relay_stages=2, relay_candidates=2, relay_batch=2, evolver_minutes=70,
         )
         self._seed_gen0(config)
         with patch("ecogym.evolution.loop.suite_spec", return_value=self.suite):
@@ -859,8 +859,8 @@ class RelayLoopTests(unittest.TestCase):
         self.assertEqual(evolver_calls[1]["extra_archived"], ["g1r1a", "g1r1b"])
         self.assertFalse(evolver_calls[1]["allow_discovery"])
         self.assertIn("g1r1b", evolver_calls[1]["relay_note"])
-        # 30 evolver minutes in two stages of 15; stage 2 reads the research stage 1 handed over
-        self.assertEqual([call["minutes"] for call in evolver_calls], [15.0, 15.0])
+        # 70 evolver minutes in two stages of 35; stage 2 reads the research stage 1 handed over
+        self.assertEqual([call["minutes"] for call in evolver_calls], [35.0, 35.0])
         self.assertIsNone(evolver_calls[0]["inherited"])
         self.assertEqual(evolver_calls[1]["inherited"]["records"], [{"source": "https://example.test/m"}])
 
@@ -925,7 +925,7 @@ class RelayLoopTests(unittest.TestCase):
     def test_relay_resume_after_stage1_reuses_stage1_from_ledger(self):
         config = EvolveConfig(
             suite="synthetic.relay", generations=1, candidates=1, repeats=1,
-            concurrency=2, relay_stages=2, relay_candidates=2, relay_batch=2, evolver_minutes=30,
+            concurrency=2, relay_stages=2, relay_candidates=2, relay_batch=2, evolver_minutes=70,
         )
         self._seed_gen0(config)
         with patch("ecogym.evolution.loop.suite_spec", return_value=self.suite):
@@ -1003,7 +1003,7 @@ class RelayLoopTests(unittest.TestCase):
     def test_relay_all_worse_early_exit_skips_final_gate(self):
         config = EvolveConfig(
             suite="synthetic.relay", generations=1, candidates=1, repeats=1,
-            concurrency=2, relay_stages=2, relay_candidates=2, relay_batch=2, evolver_minutes=30,
+            concurrency=2, relay_stages=2, relay_candidates=2, relay_batch=2, evolver_minutes=70,
         )
         self._seed_gen0(config)
         with patch("ecogym.evolution.loop.suite_spec", return_value=self.suite):
@@ -1066,12 +1066,12 @@ class RelayLoopTests(unittest.TestCase):
             EvolveConfig(suite="s", relay_candidates=7)
         restored = EvolveConfig.from_dict({"suite": "s"})
         self.assertEqual((restored.relay_stages, restored.relay_batch, restored.relay_candidates), (1, 0, 0))
-        # each stage's evolver needs 15 minutes: fewer stages run otherwise, and the episode estimate follows
+        # each stage's evolver needs 35 minutes (MIN_STAGE_MINUTES): 60m collapses cleanly to 1 unstarved stage
         self.assertEqual([EvolveConfig(suite="s", relay_stages=3, evolver_minutes=minutes).stages
-                          for minutes in (14, 20, 30, 44, 45)], [1, 1, 2, 2, 3])
-        self.assertEqual(EvolveConfig(suite="s", relay_stages=2, evolver_minutes=20).episodes_per_round(8),
+                          for minutes in (34, 60, 70, 104, 105)], [1, 1, 2, 2, 3])
+        self.assertEqual(EvolveConfig(suite="s", relay_stages=2, evolver_minutes=60).episodes_per_round(8),
                          EvolveConfig(suite="s").episodes_per_round(8))
-        self.assertEqual(EvolveConfig(suite="s", relay_stages=2, evolver_minutes=30, candidates=2,
+        self.assertEqual(EvolveConfig(suite="s", relay_stages=2, evolver_minutes=70, candidates=2,
                                       repeats=2).episodes_per_round(8), (16, 8 * 2 * 3 + 2 * 4 * 2))
         service = Service(self.ledger_path)
         defaults = service.catalog()["evolve_defaults"]
