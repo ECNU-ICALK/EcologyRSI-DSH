@@ -3344,6 +3344,7 @@ class ModelBroker:
         X_train: np.ndarray,
         y_train: np.ndarray,
         *,
+        action_monotonicity: Sequence[Any] | None = None,
         session_id: str = "default",
         config: Mapping[str, Any] | None = None,
         seed: int = 0,
@@ -3358,6 +3359,8 @@ class ModelBroker:
         x_arr = np.asarray(X_train, dtype=np.float64)
         y_arr = np.asarray(y_train, dtype=np.float64)
         cfg_dict = dict(config or {})
+        if action_monotonicity is not None:
+            cfg_dict["action_monotonicity"] = action_monotonicity
         tab_lane = _classify_worker_lane("fit_tabular", {"model_id": model_id})
         res, _ = self._worker_call_with_arrays(
             "fit_tabular",
@@ -3541,6 +3544,9 @@ class ModelBroker:
         future_columns: Sequence[str] | None = None,
         columns: Sequence[str] | None = None,
         segment_id: np.ndarray | None = None,
+        action_monotonicity: Sequence[Any] | None = None,
+        two_stage_orthogonal: bool | None = None,
+        control_blind: bool | None = None,
         session_id: str = "default",
         config: Mapping[str, Any] | None = None,
         seed: int = 0,
@@ -3554,6 +3560,12 @@ class ModelBroker:
         self._validate_model_interface(str(trainer_id), "fit_sequence")
         hist_arr = _align_target_columns(np.asarray(history, dtype=np.float64), columns, spec)
         cfg_dict = dict(config or {})
+        if action_monotonicity is not None:
+            cfg_dict["action_monotonicity"] = action_monotonicity
+        if two_stage_orthogonal is not None:
+            cfg_dict["two_stage_orthogonal"] = bool(two_stage_orthogonal)
+        if control_blind is not None:
+            cfg_dict["control_blind"] = bool(control_blind)
         spec_dict = dict(spec)
         fut_cols = [str(c) for c in (future_columns or ())]
         in_arrays: dict[str, np.ndarray] = {"history": hist_arr}
@@ -4020,6 +4032,7 @@ class ModelBroker:
         train_data: Mapping[str, Any],
         feature_schema: Mapping[str, Any] | None = None,
         config: Mapping[str, Any] | None = None,
+        control_blind: bool | None = None,
         train_tasks: Sequence[str] = (),
         max_stage: str = MAX_STAGE_STANDALONE,
         created_by_run: str = "",
@@ -4034,6 +4047,10 @@ class ModelBroker:
         cancel: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Train a standalone model strictly on caller-supplied prefix arrays and store as a safe artifact."""
+
+        eff_config = dict(config or {})
+        if control_blind is not None:
+            eff_config["control_blind"] = bool(control_blind)
 
         trainer_spec = ALL_MODEL_TOOLS.get(trainer)
         if trainer_spec is not None and not trainer_spec.supported:
@@ -4115,7 +4132,7 @@ class ModelBroker:
             "trainer": trainer,
             "kind": kind,
             "device": eff_device,
-            "config": dict(config or {}),
+            "config": eff_config,
             "seed": int(seed),
             "spec": dict(spec) if isinstance(spec, Mapping) else None,
         }
@@ -4135,11 +4152,11 @@ class ModelBroker:
                 trainer=trainer,
                 weights=weights_bytes,
                 weights_filename=wf,
-                config=c_meta.get("config") or dict(config or {}),
+                config=c_meta.get("config") or eff_config,
                 train_tasks=list(train_tasks),
                 max_stage=max_stage,
                 feature_schema=feature_schema or {},
-                code_digest=canonical_hash("trainer", {"trainer": trainer, "config": dict(config or {})}),
+                code_digest=canonical_hash("trainer", {"trainer": trainer, "config": eff_config}),
                 metrics=cached_metrics,
                 device_used=cached_dev,
                 parent_artifact_digest=parent_artifact_digest,
@@ -4158,7 +4175,7 @@ class ModelBroker:
                     "trainer": trainer,
                     "kind": kind,
                     "output_dir": str(out_dir),
-                    "config": dict(config or {}),
+                    "config": eff_config,
                     "seed": int(seed),
                     "spec": dict(spec) if isinstance(spec, Mapping) else None,
                 },
@@ -4170,7 +4187,7 @@ class ModelBroker:
             )
             weights_path = Path(res["weights_path"])
             wf = res.get("weights_filename") or weights_path.name
-            saved_cfg = res.get("config") or dict(config or {})
+            saved_cfg = res.get("config") or eff_config
             saved_metrics = dict(res.get("metrics") or {})
             resolved_dev = _extract_device_used(res)
             if resolved_dev:
@@ -4198,7 +4215,7 @@ class ModelBroker:
                 train_tasks=list(train_tasks),
                 max_stage=max_stage,
                 feature_schema=feature_schema or {},
-                code_digest=canonical_hash("trainer", {"trainer": trainer, "config": dict(config or {})}),
+                code_digest=canonical_hash("trainer", {"trainer": trainer, "config": eff_config}),
                 metrics=saved_metrics,
                 device_used=resolved_dev,
                 parent_artifact_digest=parent_artifact_digest,
@@ -4531,6 +4548,7 @@ class ModelBroker:
                 model_id,
                 arrays["X_train"],
                 arrays["y_train"],
+                action_monotonicity=payload.get("action_monotonicity"),
                 session_id=session_id,
                 config=payload.get("config") or {},
                 seed=int(payload.get("seed", 0)),
@@ -4574,6 +4592,13 @@ class ModelBroker:
                 future_columns=payload.get("future_columns"),
                 columns=payload.get("history_columns"),
                 segment_id=arrays.get("segment_id"),
+                action_monotonicity=payload.get("action_monotonicity"),
+                two_stage_orthogonal=(
+                    bool(payload["two_stage_orthogonal"]) if "two_stage_orthogonal" in payload else None
+                ),
+                control_blind=(
+                    bool(payload["control_blind"]) if "control_blind" in payload else None
+                ),
                 session_id=session_id,
                 config=payload.get("config") or {},
                 seed=int(payload.get("seed", 0)),

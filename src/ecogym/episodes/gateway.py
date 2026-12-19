@@ -505,16 +505,237 @@ class _RepetitionBreaker:
 
 
 _NOOP_BASH_RE = re.compile(
-    r"^\s*(?:echo|printf|true|:|pwd|date|whoami|id)\b(?:\s+[^|&;<>`$\n]{0,80})?\s*$",
+    r"^\s*(?:echo|printf|true|:|pwd|date|whoami|id|sleep)\b(?:\s+[^|&;<>`$\n]{0,80})?\s*$",
     re.IGNORECASE,
 )
+_SLEEP_CMD_RE = re.compile(
+    r"\bsleep\s+\d+(?:\.\d+)?[smhd]?\b",
+    re.IGNORECASE,
+)
+_POLL_BASH_RE = re.compile(
+    r"^\s*sleep\s+\d+(?:\.\d+)?[smhd]?"
+    r"(?:\s*(?:&&|\|\||[;&|])\s*"
+    r"(?:echo|printf|true|false|:|pwd|date|whoami|id|ls|ll|ps|pgrep|jobs|"
+    r"cat|tail|head|wc|grep|egrep|fgrep|rg|stat|du|df|test|\[|awk|sed|cut|sort|tr|uniq|kill\s+-0)"
+    r"\b[^\n]{0,160})*"
+    r"\s*$",
+    re.IGNORECASE,
+)
+_POLL_SEGMENT_CMD_RE = re.compile(
+    r"^(?:sleep|echo|printf|true|false|:|pwd|date|whoami|id|ls|ll|ps|pgrep|jobs|"
+    r"cat|tail|head|wc|grep|egrep|fgrep|rg|stat|du|df|test|\[|awk|sed|cut|sort|tr|uniq|kill\s+-0)\b",
+    re.IGNORECASE,
+)
+_SAFE_REDIR_RE = re.compile(r"\b2\s*>\s*(?:/dev/null|&1)\b")
+_SHELL_SEG_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||[;|&])\s*")
 _DIGIT_RUN_RE = re.compile(r"\d+")
+_HEX_ADDR_RE = re.compile(r"0x[0-9a-f]+", re.IGNORECASE)
 _WS_RUN_RE = re.compile(r"\s+")
 _SHELL_TOOL_NAMES = frozenset({"bash", "shell", "sh", "exec", "run_command", "run_shell"})
+_READ_ONLY_TOOL_NAMES = frozenset({"read", "read_file", "view_file", "cat", "list_dir", "ls", "glob", "grep"})
 _WRITE_OR_PROGRESS_TOOLS = frozenset({
     "write", "edit", "write_file", "edit_file", "create_file", "patch", "apply_patch",
     "submit", "evaluate_local", "note", "ask_expert",
 })
+_TOOL_ERROR_PREFIX_RE = re.compile(
+    r"^\s*(?:tool\s+result\s*\([^)]*\)\s*:?\s*)?"
+    r"(?:\[?\s*error\s*\]?\s*:|toolerror\s*:|tool\s+error\s*:|failed\s*:|"
+    r"command\s+failed\b|execution\s+failed\b|traceback\s+\(most\s+recent\s+call\s+last\)\s*:|"
+    r"permission\s+denied\b|file\s+not\s+found\b|no\s+such\s+file\b|old_string\s+not\s+found\b|"
+    r"invalid\s+arguments?\b|❌)",
+    re.IGNORECASE,
+)
+_NONZERO_EXIT_RE = re.compile(
+    r"\b(?:exit\s*(?:code|status)|exited\s+with\s+(?:code|status)|return\s*code)\s*[:=]?\s*(-?[1-9]\d*)\b",
+    re.IGNORECASE,
+)
+_EXCEPTION_LINE_RE = re.compile(
+    r"^\s*(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception))\s*:\s*.+$"
+)
+_SHELL_ERROR_PHRASE_RE = re.compile(
+    r"\b(?:no\s+such\s+file\s+or\s+directory|command\s+not\s+found|permission\s+denied|"
+    r"read-only\s+file\s+system|operation\s+not\s+permitted|old_string\s+not\s+found|"
+    r"not\s+found\s+in\s+file|syntax\s+error\s+near)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_polling_bash(cmd: str) -> bool:
+    """Return True for single-line ``sleep`` or compound ``sleep`` + passive inspection polling commands."""
+
+    stripped = cmd.strip()
+    if not stripped or "\n" in stripped or len(stripped) > 320:
+        return False
+    cleaned = _SAFE_REDIR_RE.sub("", stripped)
+    if ">" in cleaned or "`" in cleaned or "$(" in cleaned:
+        return False
+    if _POLL_BASH_RE.match(cleaned):
+        return True
+    if not _SLEEP_CMD_RE.search(cleaned):
+        return False
+    segments = [seg.strip() for seg in _SHELL_SEG_SPLIT_RE.split(cleaned) if seg.strip()]
+    return bool(segments) and all(bool(_POLL_SEGMENT_CMD_RE.match(seg)) for seg in segments)
+
+
+def _content_to_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                txt = item.get("text")
+                if isinstance(txt, str):
+                    parts.append(txt)
+                elif isinstance(item.get("content"), str):
+                    parts.append(item["content"])
+        return "\n".join(parts)
+    if isinstance(content, dict):
+        return json.dumps(content, sort_keys=True, ensure_ascii=False)
+    return "" if content is None else str(content)
+
+
+def _classify_tool_error(short_name: str, text: str, *, explicit_error: bool = False) -> tuple[bool, str]:
+    """Detect whether a tool result represents a failing error and return a normalized error signature."""
+
+    stripped = text.strip()
+    is_err = bool(explicit_error)
+    if not is_err and stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                if (
+                    parsed.get("error")
+                    or parsed.get("is_error") is True
+                    or parsed.get("ok") is False
+                    or str(parsed.get("status") or "").strip().lower() in ("error", "failed", "failure")
+                ):
+                    is_err = True
+                else:
+                    ec = parsed.get("exit_code")
+                    if isinstance(ec, int) and not isinstance(ec, bool) and ec != 0:
+                        is_err = True
+        except ValueError:
+            pass
+    if not is_err and stripped:
+        if _TOOL_ERROR_PREFIX_RE.search(stripped):
+            is_err = True
+        elif short_name not in _READ_ONLY_TOOL_NAMES:
+            if _NONZERO_EXIT_RE.search(stripped) or "Traceback (most recent call last):" in stripped:
+                is_err = True
+            else:
+                lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+                tail_line = lines[-1] if lines else ""
+                if _EXCEPTION_LINE_RE.match(tail_line) or (
+                    len(stripped) <= 600 and _SHELL_ERROR_PHRASE_RE.search(stripped)
+                ):
+                    is_err = True
+    if not is_err:
+        return False, ""
+    norm = _WS_RUN_RE.sub(" ", _DIGIT_RUN_RE.sub("#", _HEX_ADDR_RE.sub("0x#", stripped.lower()))).strip()
+    err_hash = hashlib.sha256(norm.encode("utf-8", "replace")).hexdigest()[:12]
+    return True, f"{norm[:120]}#{err_hash}"
+
+
+def _extract_trailing_tool_outcomes(request: Any) -> list[tuple[str, str, bool, str]]:
+    """Extract the most recent assistant tool call -> tool result outcomes from a chat request payload.
+
+    Returns a list of ``(tool_name, raw_args, is_error, error_sig)`` for the trailing tool turn only,
+    supporting both OpenAI (``role='tool'``) and Anthropic (``tool_result`` blocks) message formats.
+    """
+
+    if not isinstance(request, dict):
+        return []
+    messages = request.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return []
+
+    # Locate the last assistant message that issued tool calls.
+    asst_idx: int | None = None
+    call_map: dict[str, tuple[str, str]] = {}
+    ordered_calls: list[tuple[str, str, str]] = []
+    for idx in range(len(messages) - 1, -1, -1):
+        msg = messages[idx]
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") != "assistant":
+            continue
+        tcs = msg.get("tool_calls")
+        if isinstance(tcs, list) and tcs:
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                if not isinstance(fn, dict):
+                    continue
+                name = str(fn.get("name") or tc.get("name") or "").strip()
+                if not name:
+                    continue
+                args = fn.get("arguments")
+                arg_str = args if isinstance(args, str) else json.dumps(args, sort_keys=True, ensure_ascii=False)
+                cid = str(tc.get("id") or "")
+                ordered_calls.append((cid, name, arg_str or ""))
+                if cid:
+                    call_map[cid] = (name, arg_str or "")
+        content = msg.get("content")
+        if not ordered_calls and isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") in ("tool_use", "server_tool_use"):
+                    name = str(item.get("name") or "").strip()
+                    if not name:
+                        continue
+                    inp = item.get("input")
+                    arg_str = inp if isinstance(inp, str) else json.dumps(inp, sort_keys=True, ensure_ascii=False)
+                    cid = str(item.get("id") or "")
+                    ordered_calls.append((cid, name, arg_str or ""))
+                    if cid:
+                        call_map[cid] = (name, arg_str or "")
+        if ordered_calls:
+            asst_idx = idx
+            break
+    if asst_idx is None:
+        return []
+
+    outcomes: list[tuple[str, str, bool, str]] = []
+    fallback_pos = 0
+    for msg in messages[asst_idx + 1 :]:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "tool":
+            cid = str(msg.get("tool_call_id") or "")
+            pair = call_map.get(cid)
+            if pair is None and fallback_pos < len(ordered_calls):
+                _, name_f, args_f = ordered_calls[fallback_pos]
+                pair = (name_f, args_f)
+            fallback_pos += 1
+            if pair is None:
+                continue
+            name, arg_str = pair
+            short = name.lower().split("__")[-1].split(":")[-1]
+            txt = _content_to_text(msg.get("content"))
+            is_err, err_sig = _classify_tool_error(short, txt, explicit_error=bool(msg.get("is_error")))
+            outcomes.append((name, arg_str, is_err, err_sig))
+        elif role == "user" and isinstance(msg.get("content"), list):
+            for item in msg["content"]:
+                if not isinstance(item, dict) or item.get("type") != "tool_result":
+                    continue
+                cid = str(item.get("tool_use_id") or "")
+                pair = call_map.get(cid)
+                if pair is None and fallback_pos < len(ordered_calls):
+                    _, name_f, args_f = ordered_calls[fallback_pos]
+                    pair = (name_f, args_f)
+                fallback_pos += 1
+                if pair is None:
+                    continue
+                name, arg_str = pair
+                short = name.lower().split("__")[-1].split(":")[-1]
+                txt = _content_to_text(item.get("content"))
+                is_err, err_sig = _classify_tool_error(short, txt, explicit_error=bool(item.get("is_error")))
+                outcomes.append((name, arg_str, is_err, err_sig))
+    return outcomes
 
 
 def _extract_reply_tool_calls(reply: Any) -> list[tuple[str, str]]:
@@ -552,24 +773,35 @@ def _extract_reply_tool_calls(reply: Any) -> list[tuple[str, str]]:
 
 
 class _ToolLoopBreaker:
-    """Detects runaway repetitive / no-op tool-call loops across consecutive turns.
+    """Detects runaway repetitive / no-op / polling / action-error tool-call loops across consecutive turns.
 
-    Catches degeneracies like repeating ``bash: echo m1``, ``echo m2``, ..., ``echo m730``
-    that otherwise burn through the entire session token budget without making progress.
+    Catches degeneracies like repeating ``bash: echo m1``, ``echo m2``, ..., ``sleep 30 && ps`` polling
+    loops (both turn count and cumulative wall-clock ``>= 180s``), and OpenHands-style repeated identical
+    failing Action-Error streaks that otherwise burn through the session budget without making progress.
     """
 
-    def __init__(self, *, repeat_threshold: int = 10, noop_threshold: int = 6) -> None:
+    def __init__(
+        self,
+        *,
+        repeat_threshold: int = 10,
+        noop_threshold: int = 3,
+        poll_wall_seconds: float = 180.0,
+        error_repeat_threshold: int = 3,
+    ) -> None:
         self.repeat_threshold = max(3, int(repeat_threshold))
-        self.noop_threshold = max(3, int(noop_threshold))
+        self.noop_threshold = max(2, int(noop_threshold))
+        self.poll_wall_seconds = max(1.0, float(poll_wall_seconds))
+        self.error_repeat_threshold = max(2, int(error_repeat_threshold))
         self._history: collections.deque[tuple[str, bool]] = collections.deque(
             maxlen=max(self.repeat_threshold, 16)
         )
+        self._poll_streak_start: float | None = None
+        self._poll_streak_count: int = 0
+        self._error_streak_sig: tuple[str, str] | None = None
+        self._error_streak_count: int = 0
 
     @staticmethod
-    def _normalize_call(name: str, raw_args: str) -> tuple[str, bool, bool]:
-        lname = name.lower()
-        short_name = lname.split("__")[-1].split(":")[-1]
-        is_progress = short_name in _WRITE_OR_PROGRESS_TOOLS or "submit" in short_name or "evaluate" in short_name
+    def _extract_cmd_text(raw_args: str) -> str:
         cmd_text = raw_args
         if raw_args:
             try:
@@ -578,43 +810,118 @@ class _ToolLoopBreaker:
                     for key in ("command", "cmd", "CommandLine", "script"):
                         val = parsed.get(key)
                         if isinstance(val, str):
-                            cmd_text = val
-                            break
+                            return val
             except ValueError:
                 pass
-        stripped = cmd_text.strip()
+        return cmd_text
+
+    @classmethod
+    def _exact_action_sig(cls, name: str, raw_args: str) -> str:
+        short_name = name.lower().split("__")[-1].split(":")[-1]
+        norm_full = _WS_RUN_RE.sub(" ", cls._extract_cmd_text(raw_args).strip())
+        body_hash = hashlib.sha256(norm_full.encode("utf-8", "replace")).hexdigest()[:12]
+        return f"{short_name}:{norm_full[:120]}#{body_hash}"
+
+    @classmethod
+    def _normalize_call(cls, name: str, raw_args: str) -> tuple[str, bool, bool, bool]:
+        lname = name.lower()
+        short_name = lname.split("__")[-1].split(":")[-1]
+        is_progress = short_name in _WRITE_OR_PROGRESS_TOOLS or "submit" in short_name or "evaluate" in short_name
+        stripped = cls._extract_cmd_text(raw_args).strip()
         is_shell = short_name in _SHELL_TOOL_NAMES
-        is_noop = is_shell and bool(_NOOP_BASH_RE.match(stripped))
+        is_poll = is_shell and _is_polling_bash(stripped)
+        is_noop = is_poll or (is_shell and bool(_NOOP_BASH_RE.match(stripped)))
         if not is_noop and (not is_shell or "\n" in stripped or len(stripped) > 160):
             # Preserve exact normalized arguments for non-shell tools (e.g. paginated `read` with
             # advancing offset/limit or distinct file paths) and multi-line / long shell scripts
             # (e.g. Python EDA heredocs sharing identical import headers).
             norm_full = _WS_RUN_RE.sub(" ", stripped)
             body_hash = hashlib.sha256(norm_full.encode("utf-8", "replace")).hexdigest()[:12]
-            return f"{short_name}:{norm_full[:120]}#{body_hash}", False, is_progress
+            return f"{short_name}:{norm_full[:120]}#{body_hash}", False, False, is_progress
         skeleton = _WS_RUN_RE.sub(" ", _DIGIT_RUN_RE.sub("#", stripped))[:160]
-        return f"{short_name}:{skeleton}", is_noop, is_progress
+        return f"{short_name}:{skeleton}", is_noop, is_poll, is_progress
 
-    def observe(self, reply: Any) -> str | None:
+    def _reset_poll(self) -> None:
+        self._poll_streak_start = None
+        self._poll_streak_count = 0
+
+    def _reset_error(self) -> None:
+        self._error_streak_sig = None
+        self._error_streak_count = 0
+
+    def _observe_request_outcomes(self, request: Any) -> str | None:
+        outcomes = _extract_trailing_tool_outcomes(request)
+        if not outcomes:
+            return None
+        # Only track pure-failure turns; any succeeding tool result breaks an action-error loop.
+        if any(not is_err for _n, _a, is_err, _e in outcomes):
+            self._reset_error()
+            return None
+        action_sigs = [self._exact_action_sig(name, raw_args) for name, raw_args, _e, _es in outcomes]
+        err_sigs = [err_sig for _n, _a, _e, err_sig in outcomes]
+        pair = ("|".join(action_sigs), "|".join(err_sigs))
+        if pair == self._error_streak_sig:
+            self._error_streak_count += 1
+        else:
+            self._error_streak_sig = pair
+            self._error_streak_count = 1
+        if self._error_streak_count >= self.error_repeat_threshold:
+            return (
+                f"degenerate repeated action-error loop ({pair[0][:80]!r} failed identically "
+                f"{self._error_streak_count} consecutive turns)"
+            )
+        return None
+
+    def observe(self, reply: Any, *, request: Any = None, now: float | None = None) -> str | None:
         calls = _extract_reply_tool_calls(reply)
         if not calls:
             self._history.clear()
+            self._reset_poll()
+            self._reset_error()
             return None
+
+        # Rule 0 (OpenHands-style): >= error_repeat_threshold consecutive identical failing Action-Error turns
+        # (applies even to progress/write tools such as repeated failing edits or failing bash scripts).
+        err_hit = self._observe_request_outcomes(request)
+        if err_hit is not None:
+            return err_hit
+
         sigs: list[str] = []
         all_noop = True
+        all_poll = True
         any_progress = False
         for name, raw_args in calls:
-            sig, is_noop, is_progress = self._normalize_call(name, raw_args)
+            sig, is_noop, is_poll, is_progress = self._normalize_call(name, raw_args)
             sigs.append(sig)
             all_noop = all_noop and is_noop
+            all_poll = all_poll and is_poll
             any_progress = any_progress or is_progress
         if any_progress:
             self._history.clear()
+            self._reset_poll()
             return None
+
+        # Rule 0b: cumulative consecutive polling bash wall-clock abort (>= poll_wall_seconds, default 180s).
+        if all_poll:
+            ts = clock.now() if now is None else float(now)
+            if self._poll_streak_start is None:
+                self._poll_streak_start = ts
+                self._poll_streak_count = 1
+            else:
+                self._poll_streak_count += 1
+                elapsed_poll = ts - self._poll_streak_start
+                if elapsed_poll >= self.poll_wall_seconds:
+                    return (
+                        f"degenerate polling tool-call loop ({elapsed_poll:.0f}s >= "
+                        f"{self.poll_wall_seconds:.0f}s across {self._poll_streak_count} consecutive polling turns)"
+                    )
+        else:
+            self._reset_poll()
+
         turn_sig = "|".join(sigs)
         self._history.append((turn_sig, all_noop))
 
-        # Rule 1: consecutive identical structural tool-call turns (stricter for pure no-op shell commands).
+        # Rule 1: consecutive identical structural tool-call turns (stricter for pure no-op / polling shell commands).
         streak = 0
         for sig, _noop in reversed(self._history):
             if sig == turn_sig:
@@ -623,10 +930,14 @@ class _ToolLoopBreaker:
                 break
         limit = self.noop_threshold if all_noop else self.repeat_threshold
         if streak >= limit:
-            kind = "no-op tool-call loop" if all_noop else "repetitive tool-call loop"
+            kind = (
+                "polling tool-call loop"
+                if all_poll
+                else ("no-op tool-call loop" if all_noop else "repetitive tool-call loop")
+            )
             return f"degenerate {kind} ({turn_sig[:80]!r} repeated {streak} consecutive turns)"
 
-        # Rule 2: pure no-op streak even if commands vary (e.g., echo/pwd/true cycling).
+        # Rule 2: pure no-op / polling streak even if commands vary (e.g., echo/pwd/sleep cycling).
         noop_streak = 0
         for _sig, is_noop in reversed(self._history):
             if is_noop:
@@ -634,7 +945,8 @@ class _ToolLoopBreaker:
             else:
                 break
         if noop_streak >= self.noop_threshold:
-            return f"degenerate no-op tool-call loop ({noop_streak} consecutive no-op shell turns)"
+            kind = "polling tool-call loop" if all_poll else "no-op tool-call loop"
+            return f"degenerate {kind} ({noop_streak} consecutive no-op/polling shell turns)"
 
         # Rule 3: tight 2-command cycle without progress across >= max(repeat_threshold + 2, 12) turns.
         cycle_win = max(self.repeat_threshold + 2, 12)
@@ -1247,7 +1559,8 @@ class Gateway:
                  connect_timeout: float = CONNECT_TIMEOUT, call_timeout: float = CALL_TIMEOUT,
                  stream_call_timeout: float = STREAM_CALL_TIMEOUT,
                  stall_compensation_cap: float = 0.0, grace_seconds: float = 0.0,
-                 tool_loop_threshold: int = 10, noop_loop_threshold: int = 6,
+                 tool_loop_threshold: int = 10, noop_loop_threshold: int = 3,
+                 poll_loop_wall_seconds: float = 180.0, error_loop_threshold: int = 3,
                  search_mode: str | None = None,
                  free_search_backends: dict[str, Any] | None = None) -> None:
         self.token = token
@@ -1286,6 +1599,8 @@ class Gateway:
         self._tool_loop_breaker = _ToolLoopBreaker(
             repeat_threshold=tool_loop_threshold,
             noop_threshold=noop_loop_threshold,
+            poll_wall_seconds=poll_loop_wall_seconds,
+            error_repeat_threshold=error_loop_threshold,
         )
         self.last_failure = ""  # status and provider message of the latest failed call, for the session record
         self._outcomes: list[tuple[float, bool]] = []  # (awake start, answered) for chronological stall accounting
@@ -1626,7 +1941,11 @@ class Gateway:
                 if valid_reply:
                     self.answered += 1
                     self._outcomes.append((began, True))
-                    loop_hit = self._tool_loop_breaker.observe(entry.get("reply"))
+                    loop_hit = self._tool_loop_breaker.observe(
+                        entry.get("reply"),
+                        request=entry.get("request"),
+                        now=ended if ended is not None else began,
+                    )
                     if loop_hit is not None and not self.tool_loop_aborted:
                         self.tool_loop_aborted = True
                         self.tool_loop_reason = loop_hit

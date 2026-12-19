@@ -14,7 +14,7 @@ The time budget counts awake time (``ecogym.kernel.clock``): a machine that
 sleeps pauses the episode instead of spending its minutes.
 
 Agents tend to declare the task done long before their time is up. An agent
-that ends with more than a quarter of its time left gets a follow-up session
+that ends with more than ``CONTINUE_SHARE`` of its time left gets a follow-up session
 in the same workspace (at most three), told how much time is left, what its
 current submission is and what it last replied; every harness version is
 treated the same, so this does not bias comparisons.
@@ -40,7 +40,9 @@ from __future__ import annotations
 
 import contextlib
 import math
+import os
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -82,7 +84,7 @@ from .tools import (
     snapshot,
     starting_program,
 )
-from .workspace import LOCAL_STAGE, SCORED_STAGE, export_visible, task_brief
+from .workspace import LOCAL_STAGE, SCORED_STAGE, export_visible, provision_start_backup, task_brief
 
 EVENT_KINDS = frozenset({"episode_started", "episode_evaluated", "episode_submitted", "episode_note",
                          "expert_question", "episode_scored", "episode_finished"})
@@ -95,7 +97,7 @@ PROMPT = ("请先阅读当前目录下的 TASK.md、AGENTS.md 和 data/profile.m
           "修改 submission/ 后用 evaluate_local 检验（初始免费额度内无额外 Ladder 抬升），"
           "通过替换门槛时立即调用 submit 锁定里程碑；若充分验证后决定保留有效起始模板，可调用 keep_start(reason)。")
 PREDICTIONS = "scored.npz"
-CONTINUE_SHARE = 0.25  # an agent that ends with more than this share of its time left gets a follow-up session
+CONTINUE_SHARE = 0.35  # an agent that ends with more than this share of its time left gets a follow-up session
 CONTINUE_MIN_SECONDS_WITH_SUB = 240.0  # avoid launching a rushed continuation (<4 min) once a passing sub is locked
 CONTINUE_PROVIDER_STALL_SHARE = 0.25  # stop follow-ups once a passing sub is locked and provider is stalling/failing
 MAX_CONTINUATIONS = 3
@@ -147,31 +149,81 @@ def _deliberate_strong_template_keep(
     return bool(has_eval or has_notes or spent_meaningful_time)
 
 
+def _max_local_reference_score(bench: Bench) -> float | None:
+    """Maximum finite built-in reference score on the visible local stage (zero hidden leakage)."""
+
+    try:
+        refs = reference_scores(bench, LOCAL_STAGE)
+    except Exception:
+        return None
+    if not isinstance(refs, dict):
+        return None
+    vals = [
+        float(v)
+        for v in refs.values()
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+    ]
+    return max(vals) if vals else None
+
+
+def _weak_start_floor(max_ref_local: float | None = None) -> float:
+    if (
+        max_ref_local is not None
+        and isinstance(max_ref_local, (int, float))
+        and not isinstance(max_ref_local, bool)
+        and math.isfinite(float(max_ref_local))
+    ):
+        return max(WEAK_START_THRESHOLD, float(max_ref_local))
+    return WEAK_START_THRESHOLD
+
+
 def _episode_prompt(
     start: dict[str, Any] | None,
     *,
     model_context: Any | None = None,
     free_evals: int | None = None,
+    max_ref_local: float | None = None,
 ) -> str:
     """Initial prompt; dynamically matches Ladder free-evals count and adds Mode B guidance when enabled."""
 
-    weak_start = (
-        start is None
-        or not start.get("healthy")
-        or float((start.get("local") or {}).get("score") or 0.0) < WEAK_START_THRESHOLD
+    weak_floor = _weak_start_floor(max_ref_local)
+    raw_start_score = (start.get("local") or {}).get("score") if isinstance(start, dict) else None
+    start_score = (
+        float(raw_start_score)
+        if isinstance(raw_start_score, (int, float))
+        and not isinstance(raw_start_score, bool)
+        and math.isfinite(float(raw_start_score))
+        else None
     )
+    weak_start = start is None or not start.get("healthy") or start_score is None or start_score < weak_floor
     eff_free = int(free_evals) if (free_evals is not None and int(free_evals) > 0) else LADDER_FREE_EVALS
     text = PROMPT.replace(
         "初始免费额度内无额外 Ladder 抬升",
         f"前 {eff_free} 次不同代码检验无额外 Ladder 抬升",
     )
     if weak_start:
+        rel_clause = (
+            f"（本地分 {start_score:+.4f} 低于本任务参考门槛 {weak_floor:+.4f}）"
+            if (
+                start is not None
+                and start.get("healthy")
+                and start_score is not None
+                and weak_floor > WEAK_START_THRESHOLD
+            )
+            else ""
+        )
         text += (
-            " 当前起始模板为朴素/弱基线，请勿把大量时间花在重复探索或自建慢速全量回测上："
+            f" 当前起始模板为朴素/弱基线{rel_clause}，请勿把大量时间花在重复探索或自建慢速全量回测上："
             "在前 1/3 时间内先实现第一版干净有效模型并直接用 evaluate_local"
             "（walk_forward/1 已含更早拟合折前滚校验）确认，"
             "通过后立刻 submit 锁定保底里程碑，再基于该里程碑逐步迭代。"
         )
+    else:
+        text += (
+            " 起始模板只读备份位于 `notes/start_backup/`；若 2 次局部增量改动仍未过替换门槛，"
+            "可直接尝试干净重写专用脚本对比（无通过提交时裁判自动回退起始模板保底）。"
+        )
+    text += " 严禁使用 `sleep` 循环轮询后台进程，实验脚本请在前台同步运行。"
     if model_context is not None and getattr(model_context, "enabled", False):
         cfg = getattr(model_context, "config", None)
         acquire_on = bool(getattr(cfg, "model_acquire_enabled", True))
@@ -280,7 +332,8 @@ def _provider_starved(session: Session, tools: EpisodeTools, budget: float) -> s
 
 def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
                deadline_fn: Callable[[], float | None] | None = None,
-               provider_stalled_fn: Callable[[], bool] | None = None):
+               provider_stalled_fn: Callable[[], bool] | None = None,
+               max_ref_local: float | None = None):
     """Prompts for follow-up sessions: agents tend to stop early, so the rest of the time would go unused.
 
     A follow-up is a fresh DSH session in the same workspace: it sees the files, the submissions (task_info)
@@ -386,6 +439,25 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
                     return float(raw_attr)
             return None
 
+        weak_floor = _weak_start_floor(max_ref_local)
+        start_s = _start_local_score()
+        healthy_non_weak_start = start_s is not None and start_s >= weak_floor
+
+        # Early-exit / diminishing-returns guard when no passing submission is locked yet (final_sub is None)
+        # on a healthy non-weak start template: after >= 3 distinct-code local evals, if the last 2 distinct
+        # evaluations both failed to beat the starting template beyond the paired-SE noise band, stop wasting turns.
+        if n >= 1 and final_sub is None and healthy_non_weak_start and start_s is not None:
+            unique_scores = _extract_unique_eval_scores()
+            if len(unique_scores) >= 3:
+                se_uq = _paired_uq_se()
+                min_gain = (
+                    max(DIMINISHING_RETURN_SE_FLOOR, DIMINISHING_RETURN_SE_MULT * se_uq)
+                    if se_uq is not None
+                    else DIMINISHING_RETURN_GAIN
+                )
+                if max(unique_scores[-2:]) <= start_s + min_gain:
+                    return None
+
         # Early-exit / diminishing-returns guard starting at n >= 1 once a passing submission is locked:
         # 1) Stop if recent unique eval marginal gain falls inside c * SE_uq_paired noise band (fallback 0.005).
         # 2) Stop if final_sub already beat a strong starting template without recent gains.
@@ -407,7 +479,6 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
             has_recent_eval_gain = recent_eval_gain is not None and recent_eval_gain >= min_gain
             if recent_eval_gain is not None and not has_recent_eval_gain:
                 return None
-            start_s = _start_local_score()
             sel = final_sub.get("local_selection") if isinstance(final_sub, dict) else None
             wf_delta = sel.get("walk_forward_delta") if isinstance(sel, dict) else None
             has_wf_delta = (
@@ -446,6 +517,14 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
             budget_line = ""
         better_key = ("双折均分（walk_forward_score）更高" if tools.selection_policy == "walk_forward/1"
                       else "本地总分更高")
+        keep_start_guidance = (
+            "若在起始模板上做过 2 次局部增量改动仍未过替换门槛，可对照 `notes/start_backup/` 直接尝试一次干净重写"
+            "（无通过提交时裁判会自动保留起始模板保底，无回退风险）；"
+            "若充分验证后的改动均无法超越当前有效起始模板，"
+            "请直接调用 `keep_start(reason)` 干净结束本回合，避免继续空转。"
+            if (final_sub is None and healthy_non_weak_start)
+            else ""
+        )
         return "\n".join([
             f"这是同一个回合的第 {n + 1} 段会话。上一段会话已经结束，但这个回合真实还剩 {left / 60:.1f} 分钟"
             f"（共 {minutes:g} 分钟，以工具返回的 minutes_left 为准，勿凭步数猜时间）。"
@@ -453,8 +532,9 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
             "不必从头重读 TASK.md；直接接着上一段进展改进，优先做结构性或新特征改动而非在本地单窗上反复调标量系数，"
             f"在拟合期内部多个滚动窗口上验证后再用 evaluate_local 确认；"
             f"每次通过替换门槛且{better_key}时立即 submit 锁定（未过门槛切勿额外 submit）。"
+            f"{keep_start_guidance}"
             f"{selection_rule_text(tools.selection_policy)}"
-            "截止前留出时间用 note 记录关键数字并写中文最终回复。",
+            "严禁使用 `sleep` 轮询后台任务；截止前留出时间用 note 记录关键数字并写中文最终回复。",
             "", "上一段会话的最终回复（节选）：", "", reply.strip()[-2500:] or "（没有）",
         ])
 
@@ -553,6 +633,22 @@ def _final_program(tools: EpisodeTools, root: Path, programs: Path, *,
         return None
 
 
+def _rmtree_readonly_safe(root: Path) -> None:
+    if not root.exists():
+        return
+    backup = root / "work" / "notes" / "start_backup"
+    if backup.exists():
+        for dirpath, _dirnames, filenames in os.walk(backup, topdown=True):
+            with contextlib.suppress(OSError):
+                os.chmod(dirpath, 0o700)
+            for fname in filenames:
+                fpath = Path(dirpath) / fname
+                if not fpath.is_symlink():
+                    with contextlib.suppress(OSError):
+                        os.chmod(fpath, stat.S_IRUSR | stat.S_IWUSR)
+    shutil.rmtree(root, ignore_errors=True)
+
+
 def run_episode(config: EpisodeConfig, ledger_path: Path, *, bench: Bench | None = None,
                 cancel: threading.Event | None = None, start_cache: StartCache | None = None,
                 model_context: Any | None = None) -> dict[str, Any]:
@@ -567,7 +663,7 @@ def run_episode(config: EpisodeConfig, ledger_path: Path, *, bench: Bench | None
                                 start_cache=start_cache, model_context=model_context)
     finally:
         if not config.keep:
-            shutil.rmtree(root, ignore_errors=True)
+            _rmtree_readonly_safe(root)
 
 
 class _CombinedCancel:
@@ -689,6 +785,11 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                                                           **model_extra),
                                                encoding="utf-8")
         (root / "work" / "notes").mkdir(exist_ok=True)
+        if start is not None and start.get("program"):
+            provision_start_backup(root / "work", Path(start["program"]))
+        else:
+            provision_start_backup(root / "work")
+        max_ref_local = _max_local_reference_score(bench)
         deadline_fn = getattr(gateway, "effective_deadline", None)
         tools = EpisodeTools(bench=bench, root=root, runtime=runtime, limits=config.limits, deadline=deadline,
                              usage=gateway.usage, event=events, start=start, programs=programs,
@@ -768,7 +869,10 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             session = run_agent(
                 root=root,
                 prompt=_episode_prompt(
-                    start, model_context=ep_model_ctx, free_evals=tools._ladder_free_evals()
+                    start,
+                    model_context=ep_model_ctx,
+                    free_evals=tools._ladder_free_evals(),
+                    max_ref_local=max_ref_local,
                 ),
                 agent=agent,
                                 tools=tools.catalog(),
@@ -776,7 +880,8 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                                 on_start=started_event, cancel=cancel,
                                 follow_up=_follow_up(tools, deadline=deadline, minutes=config.minutes,
                                                      deadline_fn=deadline_fn,
-                                                     provider_stalled_fn=_provider_stalling),
+                                                     provider_stalled_fn=_provider_stalling,
+                                                     max_ref_local=max_ref_local),
                                 on_close=close_tools, programs=programs, **model_extra)
             if selection_error is not None:
                 raise selection_error

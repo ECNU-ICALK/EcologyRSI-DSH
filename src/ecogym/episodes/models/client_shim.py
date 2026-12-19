@@ -473,14 +473,18 @@ def fit_tabular(
     X_train: Any,
     y_train: Any,
     *,
+    action_monotonicity: list[list[int | None]] | list[int | None] | None = None,
     config: dict[str, Any] | None = None,
     seed: int = 0,
 ) -> str:
     """Fit a tabular foundation model or tabular trainer in the host broker; returns an opaque handle."""
 
+    eff_cfg = dict(config or {{}})
+    if action_monotonicity is not None:
+        eff_cfg["action_monotonicity"] = action_monotonicity
     result, _ = _dispatch(
         "fit_tabular",
-        {{"model_id": str(model_id), "config": dict(config or {{}}), "seed": int(seed)}},
+        {{"model_id": str(model_id), "config": eff_cfg, "seed": int(seed)}},
         {{"X_train": _to_array(X_train), "y_train": _to_array(y_train)}},
     )
     return str(result["handle"])
@@ -535,6 +539,9 @@ def fit_sequence(
     future: Any = None,
     future_columns: list[str] | tuple[str, ...] | None = None,
     segment_id: Any = None,
+    action_monotonicity: list[list[int | None]] | list[int | None] | None = None,
+    two_stage_orthogonal: bool = False,
+    control_blind: bool = False,
     config: dict[str, Any] | None = None,
     seed: int = 0,
 ) -> str:
@@ -542,10 +549,17 @@ def fit_sequence(
 
     hist_mat, hist_cols = _to_numeric_matrix_with_cols(history, spec)
     arrays: dict[str, np.ndarray] = {{"history": hist_mat}}
+    eff_cfg = dict(config or {{}})
+    if action_monotonicity is not None:
+        eff_cfg["action_monotonicity"] = action_monotonicity
+    if two_stage_orthogonal:
+        eff_cfg["two_stage_orthogonal"] = True
+    if control_blind:
+        eff_cfg["control_blind"] = True
     payload: dict[str, Any] = {{
         "trainer_id": str(trainer_id),
         "spec": dict(spec),
-        "config": dict(config or {{}}),
+        "config": eff_cfg,
         "seed": int(seed),
     }}
     if hist_cols:

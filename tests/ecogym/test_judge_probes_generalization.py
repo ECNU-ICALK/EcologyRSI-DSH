@@ -433,15 +433,16 @@ class PairedSEWalkForwardAndEarlyStopTests(unittest.TestCase):
         self.assertTrue(res_hi["passed"], res_hi)
         self.assertIn("se_wf_paired", res_hi)
 
-        # 1b) High-SNR, high skill ceiling (~0.85): small real +0.004 gain with tiny block SE (~0.001) PASSES too!
+        # 1b) High-SNR, high skill ceiling (~0.85): small real +0.007 gain (above MIN_PRACTICAL_GAIN=0.005,
+        #     well below static REPLACE_MARGIN=0.02) with tiny block SE (~0.001) PASSES too!
         start_hi_uq = _make_noisy_block_eval(self.uq_stage, block_gains=np.full(n_uq, 0.84), name="s_hi")
         start_hi_pre = _make_noisy_block_eval(self.pre_stage, block_gains=np.full(n_pre, 0.84), name="sp_hi")
         n_hi_uq = rng.normal(0.0, 0.002, size=n_uq)
         n_hi_uq -= n_hi_uq.mean()
         n_hi_pre = rng.normal(0.0, 0.002, size=n_pre)
         n_hi_pre -= n_hi_pre.mean()
-        cand_hi_uq = _make_noisy_block_eval(self.uq_stage, block_gains=0.84 + 0.004 + n_hi_uq, name="c_hi_uq")
-        cand_hi_pre = _make_noisy_block_eval(self.pre_stage, block_gains=0.84 + 0.004 + n_hi_pre, name="c_hi_pre")
+        cand_hi_uq = _make_noisy_block_eval(self.uq_stage, block_gains=0.84 + 0.007 + n_hi_uq, name="c_hi_uq")
+        cand_hi_pre = _make_noisy_block_eval(self.pre_stage, block_gains=0.84 + 0.007 + n_hi_pre, name="c_hi_pre")
         res_hi_ceil = walk_forward_selection(
             cand_hi_uq, start_hi_uq, candidate_pre=cand_hi_pre, start_pre=start_hi_pre, unique_evals=1
         )

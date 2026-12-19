@@ -10,8 +10,13 @@ calibration_uq, exactly as the judge streams the scored stage.
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import json
+import math
+import os
+import shutil
+import stat
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -22,6 +27,7 @@ import numpy as np
 from ..evaluation.harness import Bench
 from ..kernel import clock
 from ..kernel.canonical import finite_float
+from ..kernel.fs import CopyError, copy_regular_tree
 from .judge import (
     Limits,
     episode_of,
@@ -37,6 +43,74 @@ from .judge import (
 SCORED_STAGE = "model_selection"
 LOCAL_STAGE = "calibration_uq"
 UNIT_LABELS = {"degC": "°C", "percent": "%"}
+_BACKUP_SKIP_DIRS = {"__pycache__", ".git", "tmp", ".ipynb_checkpoints"}
+_WEAK_START_FLOOR = 0.05
+
+
+def _make_tree_writable(path: Path) -> None:
+    """Restore owner read/write/traverse bits on a read-only tree so it can be replaced or removed cleanly."""
+
+    if not path.exists():
+        return
+    if path.is_symlink() or path.is_file():
+        with contextlib.suppress(OSError):
+            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+        return
+    for dirpath, _dirnames, filenames in os.walk(path, topdown=True):
+        with contextlib.suppress(OSError):
+            os.chmod(dirpath, 0o700)
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            if not fpath.is_symlink():
+                with contextlib.suppress(OSError):
+                    os.chmod(fpath, 0o600)
+
+
+def _make_tree_readonly(path: Path) -> None:
+    """Apply read-only permissions (0o444 files, 0o555 directories) bottom-up on a backup directory."""
+
+    for dirpath, _dirnames, filenames in os.walk(path, topdown=False):
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            if not fpath.is_symlink():
+                with contextlib.suppress(OSError):
+                    os.chmod(fpath, 0o444)
+        with contextlib.suppress(OSError):
+            os.chmod(dirpath, 0o555)
+
+
+def _skip_backup_file(name: str) -> bool:
+    return name.startswith((".", "_ecogym")) or name.endswith(".pyc") or name == "stderr.log"
+
+
+def provision_start_backup(work_dir: Path, start_program: Path | None = None) -> Path | None:
+    """Copy the starting template into read-only ``notes/start_backup/`` (outside ``submission/``)."""
+
+    src = start_program if (start_program is not None and start_program.is_dir()) else (work_dir / "submission")
+    if src.is_symlink() or not src.is_dir() or not (src / "predictor.py").is_file():
+        return None
+    notes_dir = work_dir / "notes"
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    backup_dir = notes_dir / "start_backup"
+    if backup_dir.exists() or backup_dir.is_symlink():
+        _make_tree_writable(backup_dir)
+        shutil.rmtree(backup_dir, ignore_errors=True)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        copy_regular_tree(
+            src,
+            backup_dir,
+            max_files=300,
+            max_bytes=20_000_000,
+            skip_dirs=_BACKUP_SKIP_DIRS,
+            skip_file=_skip_backup_file,
+        )
+    except CopyError:
+        _make_tree_writable(backup_dir)
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        return None
+    _make_tree_readonly(backup_dir)
+    return backup_dir
 
 
 def boundaries(bench: Bench) -> dict[str, Any]:
@@ -558,18 +632,21 @@ def _model_tools_section(model_context: Any) -> str:
         )
     if pretrained_on:
         api_lines.append(
-            "  - `handle = ecogym_models.fit_tabular(model_id, X_train, y_train, config=None, seed=0)` + "
+            "  - `handle = ecogym_models.fit_tabular(model_id, X_train, y_train, *, action_monotonicity=None, "
+            "config=None, seed=0)` + "
             "`ecogym_models.predict_tabular(handle, X_test)` / `ecogym_models.predict_tabular_batch(requests)`："
             "轻量 CPU GBDT（`lightgbm`/`xgboost`/`sklearn`）优先沙箱进程内直调；"
             "`fit_tabular`/`predict_tabular` 保留给 `tabpfn_v2`/`tabicl_v2`/`catboost`/`tabm`/`realmlp`"
-            "（支持原生 `NaN`），"
+            "（支持原生 `NaN`；可选传 `action_monotonicity` 透传 GBDT 单调约束并屏蔽中性列），"
             "推理时按句柄批量拼接 `(n_targets, F)` 并优先使用 `predict_tabular_batch`。"
         )
     elif training_on:
         api_lines.append(
-            "  - `handle = ecogym_models.fit_tabular(model_id, X_train, y_train, config=None, seed=0)` + "
+            "  - `handle = ecogym_models.fit_tabular(model_id, X_train, y_train, *, action_monotonicity=None, "
+            "config=None, seed=0)` + "
             "`ecogym_models.predict_tabular(handle, X_test)` / `ecogym_models.predict_tabular_batch(requests)`："
-            "在拟合期构建特征（含已知未来控制/外生特征）并调用表格训练器。"
+            "在拟合期构建特征（含已知未来控制/外生特征；可选传 `action_monotonicity` 透传 GBDT 单调约束并屏蔽中性列）"
+            "并调用表格训练器。"
             "**【轻量 CPU GBDT 优先沙箱直调】** `lightgbm`、`xgboost`、`sklearn` 已预装在沙箱 Python 中，"
             "进程内直调零 IPC 开销最快；将 `fit_tabular` / `predict_tabular` 保留给 GPU/沙箱未装训练器"
             "（`catboost`、`tabm`、`realmlp`；均支持原生 `NaN`），"
@@ -579,10 +656,13 @@ def _model_tools_section(model_context: Any) -> str:
         api_lines.extend([
             (
                 "  - `handle = ecogym_models.fit_sequence(trainer_id, history, spec, *, future=None, "
-                "future_columns=None, config=None, seed=0)` + "
+                "future_columns=None, action_monotonicity=None, two_stage_orthogonal=False, "
+                "control_blind=False, config=None, seed=0)` + "
                 "`ecogym_models.predict_sequence(handle, history_tail, *, future=None, "
                 "future_columns=None, spec=None)`："
-                "在拟合期严格因果现训内置深度序列模型（支持传入已知未来协变量 `future` 与 `future_columns`）。"
+                "在拟合期严格因果现训内置深度序列模型（支持传入已知未来协变量 `future` 与 `future_columns`，"
+                "以及领域无关 `action_monotonicity` 符号/中性约束、"
+                "`two_stage_orthogonal` 两阶段正交拟合与 `control_blind` 模式）。"
             ),
             (
                 "  - `ecogym_models.predict_artifact(digest, payload, *, future=None, spec=None)` / "
@@ -673,6 +753,19 @@ def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: 
     horizons = "、".join(f"{h} 步" for h in task.horizons)
     references = reference_scores(bench, LOCAL_STAGE)
     reference_text = "；".join(f"{name} {value:+.3f}" for name, value in references.items())
+    finite_refs = [
+        float(val)
+        for val in references.values()
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+    ]
+    max_ref_local = max(finite_refs) if finite_refs else None
+    ref_weak_floor = max(_WEAK_START_FLOOR, max_ref_local) if max_ref_local is not None else _WEAK_START_FLOOR
+    relative_weak_note = (
+        f"（当前起始模板本地分 {start_local:+.4f} 低于本任务本地参考门槛 {ref_weak_floor:+.4f}，"
+        "建议尽早洁净重写专用建模脚本而非在旧模板上小修小补）"
+        if (start_local is not None and math.isfinite(start_local) and start_local < ref_weak_floor)
+        else ""
+    )
     kinds = "，".join(f"{cell} 用{'季节值' if kind == 'seasonal' else '持续性'}"
                      for cell, kind in bench.baselines.kinds.items())
     ends = time.strftime("%Y-%m-%d %H:%M", time.localtime(clock.wall(deadline)))
@@ -713,12 +806,13 @@ def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: 
 
 - 数据都在 `data/` 下，先读 `data/README.md`、`data/profile.md` 与 `data/start_eval.json`（已预计算各列分布与起始模板全部逐格本地基准，**切勿在未改代码前空跑 `evaluate_local`**）。
 - 预报只能使用起点及以前的观测。{known_now}
-- 沙箱只允许写入当前工作区目录：临时探针脚本、内部交叉验证与代码备份请放在 `./notes/` 或 `$TMPDIR` 下，**严禁读写 `/tmp/`**（`cp … /tmp && 补丁` 会因失败导致补丁静默未执行）；修改代码优先用 `edit` 工具或 Python（macOS 的 BSD `sed -i` 需写 `sed -i ''`）；`PYTHONPATH` 已包含 `submission/`，`from predictor import Predictor` 与 `from ecotk import backtest` 可在工作区任意子目录直接导入；工作区以外的文件和网络均不可访问，`web_search` 可以用来查资料。
+- 沙箱只允许写入当前工作区目录：临时探针脚本、内部交叉验证与代码备份请放在 `./notes/` 或 `$TMPDIR` 下，**严禁读写 `/tmp/`**（`cp … /tmp && 补丁` 会因失败导致补丁静默未执行）；起始模板的只读备份已预置在 `notes/start_backup/`（不包含在 `submission/` 中），供对比或恢复参考；修改代码优先用 `edit` 工具或 Python（macOS 的 BSD `sed -i` 需写 `sed -i ''`）；`PYTHONPATH` 已包含 `submission/`，`from predictor import Predictor` 与 `from ecotk import backtest` 可在工作区任意子目录直接导入；工作区以外的文件和网络均不可访问，`web_search` 可以用来查资料。
+- **严禁 `sleep` 轮询后台进程**：不要把脚本丢到后台再用 `sleep N && ps/tail/ls/cat` 循环空等（连续 `sleep` 轮询会触发网关熔断提前中止回合）；请在前台同步运行有界时长的实验脚本（或使用明确 `timeout`）。
 
 ## 提交
 
 {submit_line}
-{rule_line}- **规则优先级**：若 `AGENTS.md`（可能继承自早期 Harness 版本）中关于评分选择规则、门槛、是否先空跑 `evaluate_local` 或未提交保底的说明与本文件（`TASK.md`）或工具返回不一致，**一律以 `TASK.md` 和工具返回为准**。
+{rule_line}- **增量修补与洁净重写逃生通道**：若在起始模板上做过 **2 次**局部增量修改经 `evaluate_local` 检验仍未通过替换门槛{relative_weak_note}，请勿继续在冗长模板上盲目微调——直接对照 `notes/start_backup/` 另起一份 150–250 行干净专用 `predictor.py` 做验证对比（裁判在无通过提交时会自动回退使用原起始模板保底，洁净重写零回退风险）；若充分验证后候选仍无法超越健康起始模板，调用 `keep_start(reason)` 干净收尾。- **规则优先级**：若 `AGENTS.md`（可能继承自早期 Harness 版本）中关于评分选择规则、门槛、是否先空跑 `evaluate_local` 或未提交保底的说明与本文件（`TASK.md`）或工具返回不一致，**一律以 `TASK.md` 和工具返回为准**。
 - 运行环境：Python 3.12，已装 numpy、pandas、scipy、scikit-learn、statsmodels、lightgbm、xgboost；不能安装其他包，不能联网。
 {limit_line}
 - `submission/` 最多 20 MB、300 个文件，不能有符号链接。
@@ -750,4 +844,12 @@ def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: 
     return base
 
 
-__all__ = ["LOCAL_STAGE", "SCORED_STAGE", "boundaries", "data_profile", "export_visible", "task_brief"]
+__all__ = [
+    "LOCAL_STAGE",
+    "SCORED_STAGE",
+    "boundaries",
+    "data_profile",
+    "export_visible",
+    "provision_start_backup",
+    "task_brief",
+]

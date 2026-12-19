@@ -73,10 +73,11 @@ REPLACE_MARGIN = 0.02  # dimensionless scalar fallback margin when paired block 
 MIN_REPLACE_MARGIN = 0.008  # dimensionless scalar fallback floor
 STRONG_START_FLOOR = 0.05
 HEADROOM_MARGIN_SCALE = 0.048
-MIN_PRACTICAL_GAIN = 0.002  # minimum practical gain floor for paired-SE walk_forward/1 gating
-SE_LADDER_C0 = 0.65  # base paired-SE multiplier (calibrated in 0.5-0.75)
+MIN_PRACTICAL_GAIN = 0.005  # minimum practical gain floor for paired-SE walk_forward/1 gating
+SE_LADDER_C0 = 0.85  # base paired-SE multiplier (calibrated in 0.75-0.95)
 SE_LADDER_C1 = 0.30  # gentle logarithmic Ladder multiplier (calibrated in 0.25-0.35)
 SE_PRE_Z = 0.90  # pre-fold non-regression z-score (calibrated in 0.85-1.0)
+PRE_MAX_LOSS_CAP = 0.025  # hard drawdown cap on pre-fold noise tolerance (aligned with WALK_FORWARD_WINDOW_LOSS_CAP)
 SE_WINDOW_Z = 2.0  # sub-window drawdown multiplier on paired sub-window SE
 SE_HORIZON_Z = 2.5  # per-horizon drawdown multiplier on paired horizon SE
 PAIRED_SE_RESAMPLES = 250
@@ -589,7 +590,7 @@ def effective_replace_margin(
 
     When ``paired_se`` is supplied and positive, applies:
         ``max(min_floor, paired_se * (c_0 + c_1 * sqrt(max(0, log(max(1, q / q_free))))))``
-    with ``c_0 = SE_LADDER_C0`` (0.65), ``c_1 = SE_LADDER_C1`` (0.30), ``q_free = LADDER_FREE_EVALS`` (3).
+    with ``c_0 = SE_LADDER_C0`` (0.85), ``c_1 = SE_LADDER_C1`` (0.30), ``q_free = LADDER_FREE_EVALS`` (3).
     When only scalar ``start_score`` is supplied (legacy unit tests or pre-eval display), uses a continuous
     dimensionless fallback with no score-threshold cliffs.
     """
@@ -622,7 +623,8 @@ def selection_rule_text(policy: str) -> str:
             f"{SE_LADDER_C1:g}√ln(max(1, q/{LADDER_FREE_EVALS}))))"
             f"（前 {LADDER_FREE_EVALS} 次不同代码检验无额外 Ladder 抬升）、"
             f"3 个子窗口与各时距均无超出配对 SE 尺度的显著退化、"
-            f"在拟合期内部留出的更早因果前滚折上不显著退化（pre_delta ≥ -{SE_PRE_Z:g}·SE_pre_paired）。"
+            f"在拟合期内部留出的更早因果前滚折上不显著退化"
+            f"（pre_delta ≥ max(-{PRE_MAX_LOSS_CAP:g}, -{SE_PRE_Z:g}·SE_pre_paired)）。"
             "满足条件的提交中双折均分最高者用于评分，没有通过则继续用起始程序；"
             "拟合期过短不足以切分前滚折时退回近期窗口检验；起始程序无效时可用通过完整性检验的提交恢复。"
         )
@@ -1170,7 +1172,11 @@ def walk_forward_selection(
     else:
         eff_wf_margin = eff_mean_margin
 
-    pre_floor = round(-SE_PRE_Z * se_pre, 6) if (has_pre_se and se_pre is not None) else WALK_FORWARD_PRE_FLOOR
+    pre_floor = (
+        round(max(-PRE_MAX_LOSS_CAP, -SE_PRE_Z * se_pre), 6)
+        if (has_pre_se and se_pre is not None)
+        else WALK_FORWARD_PRE_FLOOR
+    )
 
     pre_h_se: dict[int, float] = dict(pre_se_stats["horizons"])
     wf_h_caps: dict[int, float] = {}
@@ -3409,7 +3415,7 @@ class EpisodeTools:
 
 __all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "HEADROOM_MARGIN_SCALE", "LADDER_FREE_EVALS",
            "LADDER_MAX_PENALTY", "LADDER_STEP_PENALTY", "LOCAL_SELECTION_POLICIES", "MIN_PRACTICAL_GAIN",
-           "MIN_REPLACE_MARGIN", "PAIRED_SE_RESAMPLES", "REPLACE_MARGIN", "ROLLING_SELECTION",
+           "MIN_REPLACE_MARGIN", "PAIRED_SE_RESAMPLES", "PRE_MAX_LOSS_CAP", "REPLACE_MARGIN", "ROLLING_SELECTION",
            "SE_HORIZON_Z", "SE_LADDER_C0", "SE_LADDER_C1", "SE_PRE_Z", "SE_WINDOW_Z",
            "SINGLE_WINDOW_SELECTION", "WALK_FORWARD_HORIZON_CAP", "WALK_FORWARD_MEAN_MARGIN",
            "WALK_FORWARD_PRE_FLOOR", "WALK_FORWARD_PROBE_DROP_CAP", "WALK_FORWARD_PROBE_WARN_DROP",

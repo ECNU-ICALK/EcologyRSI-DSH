@@ -917,6 +917,131 @@ def _window_to_seq_features(win: np.ndarray, col_med: np.ndarray, lag_offsets: S
     return np.concatenate(parts, axis=0).astype(np.float64)
 
 
+class _ConstantTabularPredictor:
+    """Fallback predictor when all input features are structurally masked out for a target."""
+
+    def __init__(self, value: float) -> None:
+        self.value = float(value) if math.isfinite(float(value)) else 0.0
+
+    def predict(self, x: np.ndarray) -> np.ndarray:
+        n_rows = int(np.asarray(x).shape[0]) if np.asarray(x).ndim >= 1 else 1
+        return np.full((n_rows,), self.value, dtype=np.float64)
+
+
+def _parse_action_monotonicity(
+    raw: Any,
+    n_cols: int,
+    n_targets: int,
+    *,
+    col_indices: Sequence[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Validate domain-agnostic ``action_monotonicity`` into ``(sign_mat, constrained_mat)`` of shape
+    ``(n_cols, n_targets)``.
+
+    Values per entry:
+    - ``+1``: constrained non-decreasing (``+softplus(W)`` / GBDT ``+1``)
+    - ``-1``: constrained non-increasing (``-softplus(W)`` / GBDT ``-1``)
+    - ``0``: structurally masked out (exact ``0`` sensitivity / cross-target neutrality)
+    - ``None``: unconstrained (e.g. non-action environment/lag feature)
+    """
+
+    if raw is None:
+        return None
+    if n_cols <= 0 or n_targets <= 0:
+        raise ValueError(f"action_monotonicity requires positive (n_cols, n_targets), got ({n_cols}, {n_targets})")
+
+    def _parse_cell(val: Any) -> tuple[float, bool]:
+        if val is None:
+            return 0.0, False
+        if isinstance(val, bool):
+            raise ValueError(f"action_monotonicity entries must be -1, 0, +1, or None; got bool {val!r}")
+        if isinstance(val, (int, np.integer)):
+            iv = int(val)
+        elif isinstance(val, (float, np.floating)) and math.isfinite(float(val)) and float(val).is_integer():
+            iv = round(float(val))
+        else:
+            raise ValueError(f"action_monotonicity entries must be -1, 0, +1, or None; got {val!r}")
+        if iv not in (-1, 0, 1):
+            raise ValueError(f"action_monotonicity entries must be in (-1, 0, 1); got {iv}")
+        return float(iv), True
+
+    if isinstance(raw, np.ndarray):
+        rows_raw: list[Any] = raw.tolist()
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        rows_raw = list(raw)
+    else:
+        raise ValueError("action_monotonicity must be a 2D sequence of shape (n_cols, n_targets)")
+
+    # Convenience: accept 1D sequence of length M when n_targets == 1
+    if rows_raw and not isinstance(rows_raw[0], (list, tuple, np.ndarray)):
+        if n_targets != 1:
+            raise ValueError(
+                f"1D action_monotonicity is only valid when n_targets == 1 (got n_targets={n_targets})"
+            )
+        rows_raw = [[v] for v in rows_raw]
+
+    sign_mat = np.zeros((n_cols, n_targets), dtype=np.float32)
+    cons_mat = np.zeros((n_cols, n_targets), dtype=bool)
+
+    if col_indices is not None:
+        idx_list = [int(i) for i in col_indices]
+        if len(rows_raw) != len(idx_list):
+            raise ValueError(
+                f"action_monotonicity row count ({len(rows_raw)}) must match "
+                f"action_feature_indices length ({len(idx_list)})"
+            )
+        target_rows = idx_list
+    else:
+        if len(rows_raw) != n_cols:
+            raise ValueError(
+                f"action_monotonicity row count ({len(rows_raw)}) must match expected column count ({n_cols})"
+            )
+        target_rows = list(range(n_cols))
+
+    for src_row, col_i in zip(rows_raw, target_rows, strict=True):
+        if col_i < 0 or col_i >= n_cols:
+            raise ValueError(f"action_monotonicity column index {col_i} out of range [0, {n_cols})")
+        if not isinstance(src_row, Sequence) or isinstance(src_row, (str, bytes)):
+            raise ValueError("each row of action_monotonicity must be a sequence of length n_targets")
+        if len(src_row) != n_targets:
+            raise ValueError(
+                f"action_monotonicity row width ({len(src_row)}) must match n_targets ({n_targets})"
+            )
+        for k, val in enumerate(src_row):
+            sgn, is_cons = _parse_cell(val)
+            sign_mat[col_i, k] = sgn
+            cons_mat[col_i, k] = is_cons
+    return sign_mat, cons_mat
+
+
+def _resolve_control_blind_indices(
+    control_blind: bool,
+    n_fut: int,
+    action_fut_indices: Sequence[int],
+    *,
+    future_columns: Sequence[str] | None = None,
+    future_specs: Sequence[Mapping[str, Any]] | None = None,
+) -> list[int]:
+    """Return future column indices to structurally zero/blind when ``control_blind=True``."""
+
+    if not control_blind or n_fut <= 0:
+        return []
+    valid_act = sorted({int(i) for i in action_fut_indices if 0 <= int(i) < n_fut})
+    if valid_act:
+        return valid_act
+    # If explicit future_specs declared roles and none are action, keep those non-action columns intact.
+    if future_specs:
+        return []
+    cols = [str(c) for c in (future_columns or ())][:n_fut]
+    if cols:
+        keep_roles = frozenset({"environment", "calendar", "forecast"})
+        non_action = [idx for idx, col in enumerate(cols) if _canonical_role(col) in keep_roles]
+        if non_action:
+            non_action_set = set(non_action)
+            return [idx for idx in range(n_fut) if idx not in non_action_set]
+    return list(range(n_fut))
+
+
 class BuiltinSequenceModel:
     """Pure-NumPy causal lag-window sequence forecaster serializable to SafeTensors."""
 
@@ -929,6 +1054,7 @@ class BuiltinSequenceModel:
         self.lag_offsets: list[int] = [0]
         self.n_fut: int = 0
         self.future_columns: list[str] = []
+        self.blinded_future_indices: list[int] = []
         self.fut_med: np.ndarray = np.zeros(0, dtype=np.float64)
         self.fut_mean: np.ndarray = np.zeros(0, dtype=np.float64)
         self.fut_std: np.ndarray = np.ones(0, dtype=np.float64)
@@ -942,6 +1068,8 @@ class BuiltinSequenceModel:
         future: np.ndarray | None = None,
         extra_futures: Sequence[np.ndarray | None] | None = None,
         future_columns: Sequence[str] | None = None,
+        future_specs: Sequence[Mapping[str, Any]] | None = None,
+        control_blind: bool = False,
         segment_id: np.ndarray | None = None,
         extra_segment_ids: Sequence[np.ndarray | None] | None = None,
     ) -> dict[str, float]:
@@ -971,6 +1099,20 @@ class BuiltinSequenceModel:
 
         aligned_futures = _align_series_futures(histories, future, extra_futures)
         fut_width = next((int(f.shape[-1]) for f in aligned_futures if f is not None), 0)
+        eff_fut_cols_in = [str(c) for c in (future_columns or ())]
+        act_idx = _action_future_col_indices(eff_fut_cols_in, fut_width, future_specs=future_specs)
+        blinded_idx = _resolve_control_blind_indices(
+            bool(control_blind),
+            fut_width,
+            act_idx,
+            future_columns=eff_fut_cols_in,
+            future_specs=future_specs,
+        )
+        if bool(control_blind) and fut_width > 0 and len(blinded_idx) >= fut_width:
+            aligned_futures = [None] * len(histories)
+            fut_width = 0
+            blinded_idx = []
+
         all_x, all_y, meds, all_fws = [], [], [], []
         for h_idx, hist in enumerate(histories):
             x, y, med, fws = _build_sequence_samples(
@@ -999,22 +1141,34 @@ class BuiltinSequenceModel:
         if all_fws and len(all_fws) == x_mat.shape[0]:
             f_med, f_mean, f_std = _fit_future_scaler(all_fws)
             self.n_fut = int(all_fws[0].shape[-1])
+            self.blinded_future_indices = list(blinded_idx)
+            if blinded_idx:
+                f_med = f_med.copy()
+                f_mean = f_mean.copy()
+                f_std = f_std.copy()
+                f_med[blinded_idx] = 0.0
+                f_mean[blinded_idx] = 0.0
+                f_std[blinded_idx] = 1.0
             self.fut_med = f_med
             self.fut_mean = f_mean
             self.fut_std = f_std
-            self.future_columns = [str(c) for c in (future_columns or ())]
-            fut_feats = np.vstack([
-                np.clip(
+            self.future_columns = eff_fut_cols_in
+            norm_fws = []
+            for fw in all_fws:
+                nf = np.clip(
                     (np.where(np.isfinite(fw), fw, f_med[None, :]) - f_mean[None, :]) / f_std[None, :],
                     -20.0,
                     20.0,
-                ).reshape(-1)
-                for fw in all_fws
-            ])
+                )
+                if blinded_idx:
+                    nf[:, blinded_idx] = 0.0
+                norm_fws.append(nf.reshape(-1))
+            fut_feats = np.vstack(norm_fws)
             x_mat = np.hstack([x_mat, fut_feats])
         else:
             self.n_fut = 0
             self.future_columns = []
+            self.blinded_future_indices = []
             self.fut_med = np.zeros(0, dtype=np.float64)
             self.fut_mean = np.zeros(0, dtype=np.float64)
             self.fut_std = np.ones(0, dtype=np.float64)
@@ -1047,6 +1201,9 @@ class BuiltinSequenceModel:
                 trained_cols=self.future_columns,
                 req_cols=future_columns or (),
             )
+            if self.blinded_future_indices:
+                fut_norm = fut_norm.copy()
+                fut_norm[:, self.blinded_future_indices] = 0.0
             feats = np.concatenate([feats, fut_norm.reshape(-1)], axis=0)
         pred_flat = self.inner.predict(feats[None, :]).reshape(len(self.horizons), len(self.targets))
         return pred_flat.T
@@ -1061,6 +1218,8 @@ class BuiltinSequenceModel:
             out["seq_fut_med"] = self.fut_med.astype(np.float64)
             out["seq_fut_mean"] = self.fut_mean.astype(np.float64)
             out["seq_fut_std"] = self.fut_std.astype(np.float64)
+            if self.blinded_future_indices:
+                out["seq_blinded_fut_idx"] = np.asarray(self.blinded_future_indices, dtype=np.int64)
         return out
 
     @classmethod
@@ -1083,6 +1242,10 @@ class BuiltinSequenceModel:
             obj.fut_std = np.asarray(tensors["seq_fut_std"], dtype=np.float64)
             obj.n_fut = int(obj.fut_med.size)
             obj.future_columns = [str(c) for c in (future_columns or ())]
+            if "seq_blinded_fut_idx" in tensors:
+                obj.blinded_future_indices = [
+                    int(v) for v in tensors["seq_blinded_fut_idx"].tolist() if 0 <= int(v) < obj.n_fut
+                ]
         inner_tensors = {k: v for k, v in tensors.items() if not k.startswith("seq_")}
         obj.inner = BuiltinRidgeMLPModel.from_tensors(inner_tensors)
         return obj
@@ -1800,15 +1963,61 @@ def _fit_tabular_estimator(
     device: str,
     config: Mapping[str, Any],
     seed: int,
+    action_monotonicity: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     x, y, was_1d = _prepare_tabular_xy(x_train, y_train, seed)
+    raw_mono = action_monotonicity if action_monotonicity is not None else config.get("action_monotonicity")
+    raw_act_idx = config.get("action_feature_indices")
+    mono_parsed = (
+        _parse_action_monotonicity(raw_mono, x.shape[1], y.shape[1], col_indices=raw_act_idx)
+        if raw_mono is not None
+        else None
+    )
+    clean_cfg = {k: v for k, v in config.items() if k not in ("action_monotonicity", "action_feature_indices")}
+
+    kept_cols_per_target: list[list[int]] | None = None
+    mono_vecs_per_target: list[list[int]] | None = None
+    if mono_parsed is not None:
+        sign_np, cons_np = mono_parsed
+        kept_cols_per_target = []
+        mono_vecs_per_target = []
+        for col in range(y.shape[1]):
+            kept = [
+                j for j in range(x.shape[1]) if not (bool(cons_np[j, col]) and float(sign_np[j, col]) == 0.0)
+            ]
+            mvec = [round(float(sign_np[j, col])) if bool(cons_np[j, col]) else 0 for j in kept]
+            kept_cols_per_target.append(kept)
+            mono_vecs_per_target.append(mvec)
 
     if model_id == "builtin_ridge_mlp":
+        if kept_cols_per_target is not None and any(len(kc) != x.shape[1] for kc in kept_cols_per_target):
+            models_rm: list[Any] = []
+            for col in range(y.shape[1]):
+                kcols = kept_cols_per_target[col]
+                if not kcols:
+                    models_rm.append(_ConstantTabularPredictor(float(np.mean(y[:, col]))))
+                    continue
+                mdl = BuiltinRidgeMLPModel(
+                    l2=float(clean_cfg.get("l2", 1.0)),
+                    hidden_dim=int(clean_cfg.get("hidden_dim", 24)),
+                    steps=int(clean_cfg.get("steps", 80)),
+                    lr=float(clean_cfg.get("lr", 0.03)),
+                    seed=seed + col,
+                )
+                mdl.fit(x[:, kcols], y[:, col])
+                models_rm.append(mdl)
+            return {
+                "kind": "sk_multi",
+                "models": models_rm,
+                "was_1d": was_1d,
+                "kept_cols": kept_cols_per_target,
+                "backend": "numpy_ridge_mlp",
+            }
         model = BuiltinRidgeMLPModel(
-            l2=float(config.get("l2", 1.0)),
-            hidden_dim=int(config.get("hidden_dim", 24)),
-            steps=int(config.get("steps", 80)),
-            lr=float(config.get("lr", 0.03)),
+            l2=float(clean_cfg.get("l2", 1.0)),
+            hidden_dim=int(clean_cfg.get("hidden_dim", 24)),
+            steps=int(clean_cfg.get("steps", 80)),
+            lr=float(clean_cfg.get("lr", 0.03)),
             seed=seed,
         )
         metrics = model.fit(x, y[:, 0] if was_1d else y)
@@ -1819,9 +2028,14 @@ def _fit_tabular_estimator(
 
         models = []
         used_kv = False
-        want_kv = config.get("kv_cache", True)
+        want_kv = clean_cfg.get("kv_cache", True)
         for col in range(y.shape[1]):
-            base_kw = {"device": device, "random_state": seed + col, "verbose": False, "kv_cache": want_kv, **config}
+            kcols = kept_cols_per_target[col] if kept_cols_per_target is not None else None
+            if kcols is not None and not kcols:
+                models.append(_ConstantTabularPredictor(float(np.mean(y[:, col]))))
+                continue
+            x_col = x[:, kcols] if kcols is not None else x
+            base_kw = {"device": device, "random_state": seed + col, "verbose": False, "kv_cache": want_kv, **clean_cfg}
             kw = _filter_init_kwargs(TabICLRegressor, base_kw)
             reg = None
             fitted = False
@@ -1832,7 +2046,7 @@ def _fit_tabular_estimator(
             ):
                 try:
                     reg = TabICLRegressor(**attempt_kw)
-                    reg.fit(x.astype(np.float32), y[:, col].astype(np.float32))
+                    reg.fit(x_col.astype(np.float32), y[:, col].astype(np.float32))
                     if bool(attempt_kw.get("kv_cache")):
                         used_kv = True
                     fitted = True
@@ -1845,6 +2059,7 @@ def _fit_tabular_estimator(
             models.append(reg)
         return {
             "kind": "sk_multi", "models": models, "was_1d": was_1d,
+            **({"kept_cols": kept_cols_per_target} if kept_cols_per_target is not None else {}),
             "dtype": "float32", "backend": f"tabicl:{device}{':kv' if used_kv else ''}",
         }
 
@@ -1876,22 +2091,27 @@ def _fit_tabular_estimator(
         if device == "mps":
             os.environ.setdefault("TABPFN_MPS_MEMORY_FRACTION", "0.7")
         models = []
-        used_dev = str(config.get("device") or device)
-        explicit_fit_mode = "fit_mode" in config
+        used_dev = str(clean_cfg.get("device") or device)
+        explicit_fit_mode = "fit_mode" in clean_cfg
         # Precompute & cache training-set KV states during fit() for 5-10x faster streaming predict()
         # (falls back cleanly to fit_preprocessors -> CPU if OOM or unsupported by installed tabpfn).
         allow_kv_cache = (not explicit_fit_mode) and x.shape[0] <= 3000
         kv_cols = 0
         x32 = x.astype(np.float32)
         for col in range(y.shape[1]):
+            kcols = kept_cols_per_target[col] if kept_cols_per_target is not None else None
+            if kcols is not None and not kcols:
+                models.append(_ConstantTabularPredictor(float(np.mean(y[:, col]))))
+                continue
+            x32_col = x32[:, kcols] if kcols is not None else x32
             y32 = y[:, col].astype(np.float32)
             base_kw: dict[str, Any] = {
                 "device": used_dev,
                 "random_state": seed + col,
                 "ignore_pretraining_limits": True,
-                **config,
+                **clean_cfg,
             }
-            if used_dev == "cpu" and str(config.get("device") or "") != "cpu":
+            if used_dev == "cpu" and str(clean_cfg.get("device") or "") != "cpu":
                 base_kw["device"] = "cpu"
             eff_dev = str(base_kw.get("device") or used_dev)
             attempts: list[dict[str, Any]] = []
@@ -1915,7 +2135,7 @@ def _fit_tabular_estimator(
                 seen_filtered.add(sig)
                 try:
                     cand_reg = _instantiate(filt)
-                    cand_reg.fit(x32, y32)
+                    cand_reg.fit(x32_col, y32)
                     reg = cand_reg
                     if filt.get("fit_mode") == "fit_with_cache":
                         kv_cols += 1
@@ -1938,15 +2158,16 @@ def _fit_tabular_estimator(
         backend_prefix = "tabpfn_v2" if model_id == "tabpfn_v2" else "tabpfn"
         return {
             "kind": "sk_multi", "models": models, "was_1d": was_1d,
+            **({"kept_cols": kept_cols_per_target} if kept_cols_per_target is not None else {}),
             "dtype": "float32", "backend": f"{backend_prefix}:{used_dev}",
             "kv_cache": bool(models) and kv_cols == len(models),
         }
 
     def _embargo_val_split(n_rows: int) -> tuple[slice, slice] | None:
-        if n_rows < 60 or not bool(config.get("early_stopping", True)):
+        if n_rows < 60 or not bool(clean_cfg.get("early_stopping", True)):
             return None
         val_n = max(12, round(n_rows * 0.15))
-        embargo = min(24, max(3, int(config.get("embargo", n_rows // 20))))
+        embargo = min(24, max(3, int(clean_cfg.get("embargo", n_rows // 20))))
         tr_end = n_rows - val_n - embargo
         if tr_end < 24:
             return None
@@ -1958,33 +2179,46 @@ def _fit_tabular_estimator(
         *,
         seed_key: str,
         iter_key: str,
-        probe_fit: Callable[[Any, slice, slice, int, dict[str, Any]], int],
+        probe_fit: Callable[[Any, np.ndarray, slice, slice, int, dict[str, Any]], int],
+        mono_as_tuple: bool = False,
     ) -> list[Any]:
-        base_kw = {**defaults, **{k: v for k, v in config.items() if k not in ("early_stopping", "embargo")}}
+        base_kw = {**defaults, **{k: v for k, v in clean_cfg.items() if k not in ("early_stopping", "embargo")}}
         split = _embargo_val_split(x.shape[0])
         models: list[Any] = []
         for col in range(y.shape[1]):
+            kcols = kept_cols_per_target[col] if kept_cols_per_target is not None else None
+            if kcols is not None and not kcols:
+                models.append(_ConstantTabularPredictor(float(np.mean(y[:, col]))))
+                continue
+            x_col = x[:, kcols] if kcols is not None else x
             col_kw = {**base_kw, seed_key: seed + col}
+            if mono_vecs_per_target is not None:
+                mvec = mono_vecs_per_target[col]
+                if any(v != 0 for v in mvec):
+                    col_kw["monotone_constraints"] = tuple(mvec) if mono_as_tuple else list(mvec)
             if split is not None and int(col_kw.get(iter_key, 0)) >= 30:
                 tr_sl, va_sl = split
                 try:
-                    best_it = probe_fit(reg_cls, tr_sl, va_sl, col, col_kw)
+                    best_it = probe_fit(reg_cls, x_col, tr_sl, va_sl, col, col_kw)
                     if best_it >= 10:
                         col_kw[iter_key] = min(int(col_kw[iter_key]), max(10, round(best_it * 1.1)))
                 except Exception:
                     pass
             reg = reg_cls(**_filter_init_kwargs(reg_cls, col_kw))
-            reg.fit(x, y[:, col])
+            reg.fit(x_col, y[:, col])
             models.append(reg)
         return models
 
     if model_id == "lightgbm":
         import lightgbm as lgb  # type: ignore[import-not-found]
 
-        def _lgb_probe(cls: Any, tr: slice, va: slice, col: int, kw: dict[str, Any]) -> int:
+        def _lgb_probe(cls: Any, x_col: np.ndarray, tr: slice, va: slice, col: int, kw: dict[str, Any]) -> int:
             probe = cls(**_filter_init_kwargs(cls, kw))
             probe.fit(
-                x[tr], y[tr, col], eval_set=[(x[va], y[va, col])], callbacks=[lgb.early_stopping(25, verbose=False)]
+                x_col[tr],
+                y[tr, col],
+                eval_set=[(x_col[va], y[va, col])],
+                callbacks=[lgb.early_stopping(25, verbose=False)],
             )
             return int(getattr(probe, "best_iteration_", 0) or 0)
 
@@ -2000,14 +2234,21 @@ def _fit_tabular_estimator(
             iter_key="n_estimators",
             probe_fit=_lgb_probe,
         )
-        return {"kind": "lightgbm", "models": models, "was_1d": was_1d, "backend": "lightgbm"}
+        return {
+            "kind": "lightgbm",
+            "models": models,
+            "was_1d": was_1d,
+            **({"kept_cols": kept_cols_per_target} if kept_cols_per_target is not None else {}),
+            **({"monotone_constraints": mono_vecs_per_target} if mono_vecs_per_target is not None else {}),
+            "backend": "lightgbm",
+        }
 
     if model_id == "xgboost":
         import xgboost as xgb  # type: ignore[import-not-found]
 
-        def _xgb_probe(cls: Any, tr: slice, va: slice, col: int, kw: dict[str, Any]) -> int:
+        def _xgb_probe(cls: Any, x_col: np.ndarray, tr: slice, va: slice, col: int, kw: dict[str, Any]) -> int:
             probe = cls(**_filter_init_kwargs(cls, {**kw, "early_stopping_rounds": 25}))
-            probe.fit(x[tr], y[tr, col], eval_set=[(x[va], y[va, col])], verbose=False)
+            probe.fit(x_col[tr], y[tr, col], eval_set=[(x_col[va], y[va, col])], verbose=False)
             return int(getattr(probe, "best_iteration", -1)) + 1
 
         models = _fit_gbdt_columns(
@@ -2020,15 +2261,23 @@ def _fit_tabular_estimator(
             seed_key="random_state",
             iter_key="n_estimators",
             probe_fit=_xgb_probe,
+            mono_as_tuple=True,
         )
-        return {"kind": "xgboost", "models": models, "was_1d": was_1d, "backend": "xgboost"}
+        return {
+            "kind": "xgboost",
+            "models": models,
+            "was_1d": was_1d,
+            **({"kept_cols": kept_cols_per_target} if kept_cols_per_target is not None else {}),
+            **({"monotone_constraints": mono_vecs_per_target} if mono_vecs_per_target is not None else {}),
+            "backend": "xgboost",
+        }
 
     if model_id == "catboost":
         from catboost import CatBoostRegressor  # type: ignore[import-not-found]
 
-        def _cb_probe(cls: Any, tr: slice, va: slice, col: int, kw: dict[str, Any]) -> int:
+        def _cb_probe(cls: Any, x_col: np.ndarray, tr: slice, va: slice, col: int, kw: dict[str, Any]) -> int:
             probe = cls(**_filter_init_kwargs(cls, kw))
-            probe.fit(x[tr], y[tr, col], eval_set=(x[va], y[va, col]), early_stopping_rounds=25, verbose=False)
+            probe.fit(x_col[tr], y[tr, col], eval_set=(x_col[va], y[va, col]), early_stopping_rounds=25, verbose=False)
             return int(probe.get_best_iteration() or 0) + 1
 
         models = _fit_gbdt_columns(
@@ -2041,7 +2290,14 @@ def _fit_tabular_estimator(
             iter_key="iterations",
             probe_fit=_cb_probe,
         )
-        return {"kind": "catboost", "models": models, "was_1d": was_1d, "backend": "catboost"}
+        return {
+            "kind": "catboost",
+            "models": models,
+            "was_1d": was_1d,
+            **({"kept_cols": kept_cols_per_target} if kept_cols_per_target is not None else {}),
+            **({"monotone_constraints": mono_vecs_per_target} if mono_vecs_per_target is not None else {}),
+            "backend": "catboost",
+        }
 
     if model_id in ("tabm", "realmlp"):
         try:
@@ -2052,20 +2308,44 @@ def _fit_tabular_estimator(
             models = []
             x32 = x.astype(np.float32)
             for col in range(y.shape[1]):
+                kcols = kept_cols_per_target[col] if kept_cols_per_target is not None else None
+                if kcols is not None and not kcols:
+                    models.append(_ConstantTabularPredictor(float(np.mean(y[:, col]))))
+                    continue
+                x32_col = x32[:, kcols] if kcols is not None else x32
                 kw = _filter_init_kwargs(
-                    reg_cls, {"device": device, "verbosity": 0, "random_state": seed + col, **config}
+                    reg_cls, {"device": device, "verbosity": 0, "random_state": seed + col, **clean_cfg}
                 )
                 reg = reg_cls(**kw)
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    reg.fit(x32, y[:, col].astype(np.float32))
+                    reg.fit(x32_col, y[:, col].astype(np.float32))
                 models.append(reg)
             return {
                 "kind": "sk_multi", "models": models, "was_1d": was_1d,
+                **({"kept_cols": kept_cols_per_target} if kept_cols_per_target is not None else {}),
                 "dtype": "float32", "backend": f"pytabkit_{model_id}:{device}",
             }
         except Exception:
-            fb_cfg = config if model_id == "tabm" else {"k_ensemble": 1, **config}
+            fb_cfg = clean_cfg if model_id == "tabm" else {"k_ensemble": 1, **clean_cfg}
+            if kept_cols_per_target is not None and any(len(kc) != x.shape[1] for kc in kept_cols_per_target):
+                models_pt: list[Any] = []
+                for col in range(y.shape[1]):
+                    kcols = kept_cols_per_target[col]
+                    if not kcols:
+                        models_pt.append(_ConstantTabularPredictor(float(np.mean(y[:, col]))))
+                        continue
+                    sub_entry = _fit_pytorch_tabm(
+                        x[:, kcols], y[:, col], device=device, seed=seed + col, config=fb_cfg
+                    )
+                    models_pt.append(sub_entry)
+                return {
+                    "kind": "pytorch_tabm_multi",
+                    "models": models_pt,
+                    "was_1d": was_1d,
+                    "kept_cols": kept_cols_per_target,
+                    "backend": f"pytorch_{model_id}:{device}",
+                }
             entry = _fit_pytorch_tabm(x, y[:, 0] if was_1d else y, device=device, seed=seed, config=fb_cfg)
             entry["backend"] = f"pytorch_{model_id}:{device}"
             return entry
@@ -2082,8 +2362,28 @@ def _predict_tabular_entry(entry: Mapping[str, Any], x_test: np.ndarray) -> np.n
         return entry["model"].predict(x)
     if kind in ("sk_multi", "lightgbm", "xgboost", "catboost"):
         x_in = x.astype(np.float32) if entry.get("dtype") == "float32" else x
-        preds = [np.asarray(m.predict(x_in), dtype=np.float64).reshape(-1) for m in entry["models"]]
+        kept_cols = entry.get("kept_cols")
+        preds: list[np.ndarray] = []
+        for idx, m in enumerate(entry["models"]):
+            if kept_cols is not None and idx < len(kept_cols):
+                kcols = kept_cols[idx]
+                x_slice = x_in[:, kcols] if kcols else x_in[:, :0]
+            else:
+                x_slice = x_in
+            preds.append(np.asarray(m.predict(x_slice), dtype=np.float64).reshape(-1))
         mat = np.column_stack(preds)
+        return mat[:, 0] if entry.get("was_1d") else mat
+    if kind == "pytorch_tabm_multi":
+        kept_cols = entry.get("kept_cols")
+        preds_pt: list[np.ndarray] = []
+        for idx, sub in enumerate(entry["models"]):
+            kcols = kept_cols[idx] if (kept_cols is not None and idx < len(kept_cols)) else None
+            x_slice = x[:, kcols] if (kcols is not None and kcols) else (x[:, :0] if kcols is not None else x)
+            if isinstance(sub, _ConstantTabularPredictor):
+                preds_pt.append(sub.predict(x_slice).reshape(-1))
+            else:
+                preds_pt.append(np.asarray(_predict_tabular_entry(sub, x_slice), dtype=np.float64).reshape(-1))
+        mat = np.column_stack(preds_pt)
         return mat[:, 0] if entry.get("was_1d") else mat
     if kind == "pytorch_tabm":
         import torch  # type: ignore[import-not-found]
@@ -2405,6 +2705,10 @@ def _wrap_torch_future_net(
 
     hid = max(16, int(cfg.get("future_hidden_dim", 32)))
     raw_tstd = train_target_std if train_target_std is not None else cfg.get("train_target_std")
+    mono_parsed = _parse_action_monotonicity(cfg.get("action_monotonicity"), n_fut, n_targets)
+    blinded_indices = sorted(
+        {int(i) for i in (cfg.get("blinded_future_indices") or ()) if 0 <= int(i) < n_fut}
+    )
 
     class _FutureConditionedSeqNet(nn.Module):
         def __init__(self) -> None:
@@ -2419,7 +2723,43 @@ def _wrap_torch_future_net(
             # Direct linear future-control skip path (trained with dedicated L2 decay) for crisp
             # step-response counterfactual sensitivity across known-future covariates.
             self.fut_linear = nn.Linear(n_fut * 2, n_targets, bias=False)
-            nn.init.zeros_(self.fut_linear.weight)
+            self.control_head_active: bool = True
+
+            self._has_blinded_fut = bool(blinded_indices)
+            blind_mask = np.ones((1, 1, n_fut), dtype=np.float32)
+            for bidx in blinded_indices:
+                blind_mask[0, 0, bidx] = 0.0
+            self.register_buffer("_fut_blind_mask", torch.tensor(blind_mask, dtype=torch.float32), persistent=False)
+
+            if mono_parsed is not None:
+                sign_np, cons_np = mono_parsed
+                sign_np = sign_np.copy()
+                cons_np = cons_np.copy()
+                for bidx in blinded_indices:
+                    sign_np[bidx, :] = 0.0
+                    cons_np[bidx, :] = True
+                # Tile (n_fut, n_targets)^T -> (n_targets, 2 * n_fut) matching [fut_w, fut_mean]
+                sign_2 = np.concatenate([sign_np.T, sign_np.T], axis=1).astype(np.float32)
+                cons_2 = np.concatenate([cons_np.T, cons_np.T], axis=1)
+                col_any_cons = np.any(cons_np, axis=1)
+                head_col_mask = np.where(col_any_cons, 0.0, 1.0).astype(np.float32)
+                head_mask_2 = np.concatenate([head_col_mask, head_col_mask], axis=0).reshape(1, 1, 2 * n_fut)
+                self._has_monotonicity = True
+                self._all_fut_constrained = bool(np.all(col_any_cons))
+                self.register_buffer("_mono_sign", torch.tensor(sign_2, dtype=torch.float32), persistent=False)
+                self.register_buffer("_mono_constrained", torch.tensor(cons_2, dtype=torch.bool), persistent=False)
+                self.register_buffer(
+                    "_fut_head_col_mask", torch.tensor(head_mask_2, dtype=torch.float32), persistent=False
+                )
+                with torch.no_grad():
+                    # Initialize signed (+/-1) entries to -2.0 (softplus(-2.0) ~= 0.127) and 0 elsewhere.
+                    init_w = np.where(sign_2 != 0.0, -2.0, 0.0).astype(np.float32)
+                    self.fut_linear.weight.copy_(torch.tensor(init_w, dtype=self.fut_linear.weight.dtype))
+            else:
+                self._has_monotonicity = False
+                self._all_fut_constrained = False
+                nn.init.zeros_(self.fut_linear.weight)
+
             if raw_tstd is not None:
                 arr_std = np.asarray(raw_tstd, dtype=np.float32).reshape(-1)
                 if arr_std.size == n_targets and np.all(np.isfinite(arr_std)):
@@ -2437,19 +2777,46 @@ def _wrap_torch_future_net(
                 return tstd.to(device=ref.device, dtype=ref.dtype).clamp_min(1e-8)
             return self._fallback_train_target_std.to(device=ref.device, dtype=ref.dtype).clamp_min(1e-8)
 
-        def forward(self, y_h: Any, ex_h: Any = None, fut_w: Any = None) -> Any:
-            base_out = self.base(y_h, ex_h)
-            if fut_w is None or fut_w.shape[-1] == 0:
-                return base_out
-            fut_mean = fut_w.mean(dim=1, keepdim=True).expand_as(fut_w)
-            fut_in = torch.cat([fut_w, fut_mean], dim=-1)
+        def effective_fut_linear_weight(self) -> Any:
+            raw_w = self.fut_linear.weight
+            if not self._has_monotonicity:
+                return raw_w
+            pos_w = torch.nn.functional.softplus(raw_w)
+            return torch.where(
+                self._mono_constrained.to(device=raw_w.device),
+                self._mono_sign.to(device=raw_w.device, dtype=raw_w.dtype) * pos_w,
+                raw_w,
+            )
+
+        def future_delta(self, y_h: Any, fut_w: Any) -> Any:
+            if fut_w is None or fut_w.shape[-1] == 0 or not self.control_head_active:
+                return None
+            eff_fut = (
+                fut_w * self._fut_blind_mask.to(device=fut_w.device, dtype=fut_w.dtype)
+                if self._has_blinded_fut
+                else fut_w
+            )
+            fut_mean = eff_fut.mean(dim=1, keepdim=True).expand_as(eff_fut)
+            fut_in = torch.cat([eff_fut, fut_mean], dim=-1)
             train_std = self._target_std(y_h)
             yd = y_h - y_h[:, :1, :]
             yc = yd - yd.mean(dim=1, keepdim=True)
             eps_s = 1e-5 * train_std
             y_std = torch.sqrt((yc * yc).mean(dim=1, keepdim=True) + eps_s * eps_s)
             y_scale = torch.maximum(y_std, 0.1 * train_std)
-            return base_out + self.fut_head(fut_in) * self.fut_scale * y_std + self.fut_linear(fut_in) * y_scale
+            if self._has_monotonicity:
+                eff_w = self.effective_fut_linear_weight()
+                lin_out = torch.nn.functional.linear(fut_in, eff_w) * y_scale
+                if self._all_fut_constrained:
+                    return lin_out
+                head_in = fut_in * self._fut_head_col_mask.to(device=fut_in.device, dtype=fut_in.dtype)
+                return self.fut_head(head_in) * self.fut_scale * y_std + lin_out
+            return self.fut_head(fut_in) * self.fut_scale * y_std + self.fut_linear(fut_in) * y_scale
+
+        def forward(self, y_h: Any, ex_h: Any = None, fut_w: Any = None) -> Any:
+            base_out = self.base(y_h, ex_h)
+            delta = self.future_delta(y_h, fut_w)
+            return base_out if delta is None else (base_out + delta)
 
     return _FutureConditionedSeqNet()
 
@@ -2859,12 +3226,32 @@ def _fit_sequence_estimator(
     future_columns: Sequence[str] | None = None,
     segment_id: np.ndarray | None = None,
     extra_segment_ids: Sequence[np.ndarray | None] | None = None,
+    action_monotonicity: Sequence[Any] | None = None,
+    two_stage_orthogonal: bool | None = None,
+    control_blind: bool | None = None,
 ) -> dict[str, Any]:
     _seed_everything(seed)
     targets = list(spec.get("targets") or [])
     horizons = [int(h) for h in (spec.get("horizons") or [1])]
     n_targets = len(targets) if targets else 1
     lookback = int(config.get("lookback", 24))
+    eff_control_blind = bool(control_blind) if control_blind is not None else bool(config.get("control_blind", False))
+    eff_two_stage = (
+        bool(two_stage_orthogonal)
+        if two_stage_orthogonal is not None
+        else bool(config.get("two_stage_orthogonal", False))
+    )
+    raw_mono = action_monotonicity if action_monotonicity is not None else config.get("action_monotonicity")
+
+    raw_fut_specs = spec.get("known_future_specs")
+    if not (isinstance(raw_fut_specs, Sequence) and raw_fut_specs):
+        raw_cols = spec.get("columns")
+        if isinstance(raw_cols, Sequence) and future_columns:
+            fut_set = {str(c) for c in future_columns}
+            raw_fut_specs = [
+                item for item in raw_cols if isinstance(item, Mapping) and str(item.get("name") or "") in fut_set
+            ] or None
+    fut_specs_in = raw_fut_specs if isinstance(raw_fut_specs, Sequence) else None
 
     if trainer_id == "builtin_ridge_mlp":
         tgt_list = targets or [f"t{i}" for i in range(n_targets)]
@@ -2875,6 +3262,8 @@ def _fit_sequence_estimator(
             future=future,
             extra_futures=extra_futures,
             future_columns=future_columns,
+            future_specs=fut_specs_in,
+            control_blind=eff_control_blind,
             segment_id=segment_id,
             extra_segment_ids=extra_segment_ids,
         )
@@ -2882,6 +3271,7 @@ def _fit_sequence_estimator(
             "kind": "builtin_seq",
             "model": model,
             "device": "cpu",
+            "control_blind": eff_control_blind,
             "metrics": metrics,
             "backend": "numpy_seq_ridge_mlp",
         }
@@ -2894,15 +3284,6 @@ def _fit_sequence_estimator(
     predict_residuals = bool(config.get("predict_residuals", True))
     season_steps = max(1, int(spec.get("season_steps") or config.get("season_steps", 1) or 1))
     explicit_baselines = spec.get("baselines") if isinstance(spec.get("baselines"), Mapping) else None
-    raw_fut_specs = spec.get("known_future_specs")
-    if not (isinstance(raw_fut_specs, Sequence) and raw_fut_specs):
-        raw_cols = spec.get("columns")
-        if isinstance(raw_cols, Sequence) and future_columns:
-            fut_set = {str(c) for c in future_columns}
-            raw_fut_specs = [
-                item for item in raw_cols if isinstance(item, Mapping) and str(item.get("name") or "") in fut_set
-            ] or None
-    fut_specs_in = raw_fut_specs if isinstance(raw_fut_specs, Sequence) else None
     ds = _prepare_torch_sequence_dataset(
         history,
         n_targets,
@@ -2943,8 +3324,54 @@ def _fit_sequence_estimator(
     sw = ds["sw"]
     y_target = (yf - yb) if predict_residuals else yf
 
+    blinded_future_indices = _resolve_control_blind_indices(
+        eff_control_blind,
+        n_fut,
+        action_fut_indices,
+        future_columns=eff_fut_cols,
+        future_specs=fut_specs_in,
+    )
+    if eff_control_blind and n_fut > 0:
+        if len(blinded_future_indices) >= n_fut and raw_mono is None:
+            # All future columns are blinded: drop future head entirely so d(pred)/d(u_action) == 0 bit-for-bit.
+            n_fut = 0
+            fw = np.zeros((len(yw), len(horizons), 0), dtype=np.float32)
+            eff_fut_cols = []
+            fut_med = np.zeros(0, dtype=np.float64)
+            fut_mean = np.zeros(0, dtype=np.float64)
+            fut_std = np.ones(0, dtype=np.float64)
+            blinded_future_indices = []
+        elif blinded_future_indices:
+            fw = fw.copy()
+            fw[:, :, blinded_future_indices] = 0.0
+            fut_med = fut_med.copy()
+            fut_mean = fut_mean.copy()
+            fut_std = fut_std.copy()
+            fut_med[blinded_future_indices] = 0.0
+            fut_mean[blinded_future_indices] = 0.0
+            fut_std[blinded_future_indices] = 1.0
+
+    mono_parsed = (
+        _parse_action_monotonicity(raw_mono, n_fut, n_targets)
+        if (raw_mono is not None and n_fut > 0)
+        else None
+    )
+
     dev = torch.device(device)
-    arch_cfg = {**dict(config), "predict_residuals": predict_residuals}
+    arch_cfg: dict[str, Any] = {
+        **dict(config),
+        "predict_residuals": predict_residuals,
+        "control_blind": eff_control_blind,
+    }
+    if blinded_future_indices:
+        arch_cfg["blinded_future_indices"] = list(blinded_future_indices)
+    if mono_parsed is not None and raw_mono is not None:
+        arch_cfg["action_monotonicity"] = (
+            raw_mono.tolist() if isinstance(raw_mono, np.ndarray) else raw_mono
+        )
+    else:
+        arch_cfg.pop("action_monotonicity", None)
+
     base_net = _build_torch_sequence_net(
         trainer_id,
         eff_lb,
@@ -2969,12 +3396,53 @@ def _fit_sequence_estimator(
     if other_params:
         param_groups.append({"params": other_params, "weight_decay": 1e-3})
     if lin_params:
-        param_groups.append({"params": lin_params, "weight_decay": fut_lin_l2})
+        # When action_monotonicity enforces sign * softplus(raw_W), decaying raw_W toward 0 would pull
+        # softplus(0)=ln(2) instead of 0; apply affine-invariant L2 directly on effective weights instead.
+        param_groups.append({"params": lin_params, "weight_decay": 0.0 if mono_parsed is not None else fut_lin_l2})
     opt = torch.optim.AdamW(param_groups, lr=lr)
 
     def _norm_mse(pred_t: Any, target_t: Any, scale_t: Any) -> Any:
         diff = (pred_t - target_t) / scale_t
         return torch.mean(diff * diff)
+
+    cf_weight = float(config.get("cf_loss_weight", 0.25))
+    cf_margin = float(config.get("cf_margin", 0.01))
+    cf_constrained_cols: list[int] = []
+    mono_sign_np = np.zeros((0, 0), dtype=np.float32)
+    mono_cons_np = np.zeros((0, 0), dtype=bool)
+    if mono_parsed is not None:
+        mono_sign_np, mono_cons_np = mono_parsed
+        cf_constrained_cols = [
+            j for j in range(n_fut) if j not in blinded_future_indices and bool(np.any(mono_cons_np[j, :]))
+        ]
+
+    def _counterfactual_penalty(y_b: Any, f_b: Any, s_b: Any) -> Any:
+        if not cf_constrained_cols or not hasattr(net, "future_delta"):
+            return y_b.new_tensor(0.0)
+        base_delta = net.future_delta(y_b, f_b)
+        if base_delta is None:
+            return y_b.new_tensor(0.0)
+        terms: list[Any] = []
+        for j in cf_constrained_cols:
+            f_pert = f_b.clone()
+            # Raw perturbation delta_j = 0.5 * fut_std_j maps to +0.5 in standardized future space.
+            f_pert[:, :, j] = f_pert[:, :, j] + 0.5
+            pert_delta = net.future_delta(y_b, f_pert)
+            # Divide by per-series target scale s_b for strict affine equivariance (Invariant 1).
+            norm_diff = (pert_delta - base_delta) / s_b
+            for k in range(n_targets):
+                if not bool(mono_cons_np[j, k]):
+                    continue
+                sgn = float(mono_sign_np[j, k])
+                diff_jk = norm_diff[:, :, k]
+                if sgn == 0.0:
+                    terms.append(torch.mean(diff_jk * diff_jk))
+                else:
+                    viol = torch.relu(cf_margin - sgn * diff_jk)
+                    terms.append(torch.mean(viol * viol))
+        if not terms:
+            return y_b.new_tensor(0.0)
+        return torch.stack(terms).mean()
 
     # Per-task / per-series tail 15% + temporal embargo split so early stopping validates fairly across all tasks.
     tr_idx_list: list[int] = []
@@ -3015,25 +3483,56 @@ def _fit_sequence_estimator(
         yt_s = torch.tensor(sw, dtype=torch.float32, device=dev)
         yv_w = ev_w = fv_w = yv_f = yv_s = None
 
+    use_two_stage = bool(eff_two_stage and n_fut > 0 and epochs >= 2)
+    stage1_epochs = max(1, round(0.30 * epochs)) if use_two_stage else 0
+    ctrl_params = [
+        p for nm, p in net.named_parameters()
+        if nm.startswith(("fut_linear.", "fut_head.")) or nm == "fut_scale"
+    ]
+    if use_two_stage:
+        net.control_head_active = False
+        for p in ctrl_params:
+            p.requires_grad_(False)
+
     bs = min(64, max(8, yt_w.shape[0] // 4))
     last_loss = 0.0
     best_val = float("inf")
     best_state: dict[str, Any] | None = None
     patience = max(4, int(config.get("patience", 8)))
     bad_epochs = 0
-    for _ in range(epochs):
+    for ep in range(epochs):
+        if use_two_stage and ep == stage1_epochs:
+            net.control_head_active = True
+            for p in ctrl_params:
+                p.requires_grad_(True)
+            # Reset early-stopping trackers so Stage 2 evaluates the unfrozen orthogonalized model cleanly.
+            best_val = float("inf")
+            best_state = None
+            bad_epochs = 0
         net.train()
         perm = torch.randperm(yt_w.shape[0], device=dev)
         for s in range(0, yt_w.shape[0], bs):
             idx = perm[s : s + bs]
             pred = net(yt_w[idx], et_w[idx], ft_w[idx]) if ft_w is not None else net(yt_w[idx], et_w[idx])
             loss = _norm_mse(pred, yt_f[idx], yt_s[idx])
+            if mono_parsed is not None and ft_w is not None and getattr(net, "control_head_active", True):
+                if cf_weight > 0.0 and cf_constrained_cols:
+                    loss = loss + cf_weight * _counterfactual_penalty(yt_w[idx], ft_w[idx], yt_s[idx])
+                if fut_lin_l2 > 0.0 and hasattr(net, "effective_fut_linear_weight"):
+                    eff_w = net.effective_fut_linear_weight()
+                    loss = loss + 0.5 * fut_lin_l2 * torch.mean(eff_w * eff_w)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
             opt.step()
             last_loss = float(loss.item())
-        if yv_w is not None and ev_w is not None and yv_f is not None and yv_s is not None:
+        if (
+            yv_w is not None
+            and ev_w is not None
+            and yv_f is not None
+            and yv_s is not None
+            and (not use_two_stage or ep >= stage1_epochs)
+        ):
             net.eval()
             with torch.no_grad():
                 val_pred = net(yv_w, ev_w, fv_w) if fv_w is not None else net(yv_w, ev_w)
@@ -3046,6 +3545,10 @@ def _fit_sequence_estimator(
                 bad_epochs += 1
                 if bad_epochs >= patience:
                     break
+    if hasattr(net, "control_head_active"):
+        net.control_head_active = True
+    for p in ctrl_params:
+        p.requires_grad_(True)
     if best_state is not None:
         net.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
     net.eval()
@@ -3055,6 +3558,8 @@ def _fit_sequence_estimator(
         "lookback": eff_lb, "n_targets": n_targets, "n_exog": n_exog, "n_fut": n_fut,
         "future_columns": eff_fut_cols,
         "action_future_indices": action_fut_indices,
+        "control_blind": eff_control_blind,
+        "blinded_future_indices": list(blinded_future_indices),
         "fut_med": fut_med, "fut_mean": fut_mean, "fut_std": fut_std,
         "train_target_std": train_target_std,
         "predict_residuals": predict_residuals,
@@ -3065,6 +3570,9 @@ def _fit_sequence_estimator(
             "train_mse": last_loss,
             "n_windows": float(len(yw)),
             **({"val_norm_mse": best_val} if math.isfinite(best_val) else {}),
+            **({"stage1_epochs": float(stage1_epochs)} if use_two_stage else {}),
+            **({"action_monotonicity_applied": 1.0} if mono_parsed is not None else {}),
+            **({"control_blind": 1.0} if eff_control_blind else {}),
         },
         "backend": f"{trainer_id}:{device}",
     }
@@ -3132,7 +3640,14 @@ def _predict_sequence_entry(
                     entry["fut_std"],
                     trained_cols=entry.get("future_columns") or (),
                     req_cols=future_columns or (),
-                ).astype(np.float32)[None, :, :]
+                ).astype(np.float32)
+                blinded = entry.get("blinded_future_indices") or ()
+                if blinded:
+                    fut_norm = fut_norm.copy()
+                    for bidx in blinded:
+                        if 0 <= int(bidx) < n_fut:
+                            fut_norm[:, int(bidx)] = 0.0
+                fut_norm = fut_norm[None, :, :]
                 pred = net(
                     torch.tensor(yw, device=dev),
                     torch.tensor(ex, device=dev),
@@ -3323,6 +3838,8 @@ def _save_standalone_artifact(
                         "n_fut": int(p_entry.get("n_fut", 0)),
                         "future_columns": list(p_entry.get("future_columns") or ()),
                         "action_future_indices": list(p_entry.get("action_future_indices") or ()),
+                        "control_blind": bool(p_entry.get("control_blind", False)),
+                        "blinded_future_indices": list(p_entry.get("blinded_future_indices") or ()),
                         "targets": list(p_entry["targets"]),
                     })
                     actual_dev = str(p_entry.get("device") or device)
@@ -3407,6 +3924,8 @@ def _save_standalone_artifact(
                 "n_fut": int(entry.get("n_fut", 0)),
                 "future_columns": list(entry.get("future_columns") or ()),
                 "action_future_indices": list(entry.get("action_future_indices") or ()),
+                "control_blind": bool(entry.get("control_blind", False)),
+                "blinded_future_indices": list(entry.get("blinded_future_indices") or ()),
                 "targets": entry["targets"], "horizons": entry["horizons"],
                 "predict_residuals": bool(entry.get("predict_residuals", True)),
                 "season_steps": int(entry.get("season_steps", 1)),
@@ -3470,7 +3989,11 @@ def _save_standalone_artifact(
             mdl.save_model(str(wpath))
         return {
             "weights_path": str(wpath), "weights_filename": wpath.name,
-            "config": dict(config), "metrics": {"device_used": "cpu"}, "backend": ekind, "device_used": "cpu",
+            "config": {
+                **dict(config),
+                **({"kept_cols": entry["kept_cols"]} if entry.get("kept_cols") is not None else {}),
+            },
+            "metrics": {"device_used": "cpu"}, "backend": ekind, "device_used": "cpu",
         }
 
     raise ValueError(
@@ -3750,6 +4273,8 @@ def _load_artifact_model_cached(
                     "n_fut": n_fut,
                     "future_columns": list(cfg.get("future_columns") or ()),
                     "action_future_indices": list(cfg.get("action_future_indices") or ()),
+                    "control_blind": bool(cfg.get("control_blind", False)),
+                    "blinded_future_indices": list(cfg.get("blinded_future_indices") or ()),
                     "fut_med": tensors.get("fut_med", np.zeros(0, dtype=np.float64)),
                     "fut_mean": tensors.get("fut_mean", np.zeros(0, dtype=np.float64)),
                     "fut_std": tensors.get("fut_std", np.ones(0, dtype=np.float64)),
@@ -3822,6 +4347,8 @@ def _load_artifact_model_cached(
                         "n_fut": p_nfut,
                         "future_columns": list(pmeta.get("future_columns") or ()),
                         "action_future_indices": list(pmeta.get("action_future_indices") or ()),
+                        "control_blind": bool(pmeta.get("control_blind", cfg.get("control_blind", False))),
+                        "blinded_future_indices": list(pmeta.get("blinded_future_indices") or ()),
                         "fut_med": ptensors.get("fut_med", np.zeros(0, dtype=np.float64)),
                         "fut_mean": ptensors.get("fut_mean", np.zeros(0, dtype=np.float64)),
                         "fut_std": ptensors.get("fut_std", np.ones(0, dtype=np.float64)),
@@ -3894,19 +4421,31 @@ def _load_artifact_model_cached(
     elif suffix == ".lgb":
         import lightgbm as lgb  # type: ignore[import-not-found]
 
-        loaded = {"kind": "lgb", "model": lgb.Booster(model_file=str(weights_path))}
+        loaded = {
+            "kind": "lgb",
+            "model": lgb.Booster(model_file=str(weights_path)),
+            **({"kept_cols": cfg["kept_cols"]} if cfg.get("kept_cols") is not None else {}),
+        }
     elif suffix == ".ubj":
         import xgboost as xgb  # type: ignore[import-not-found]
 
         reg = xgb.XGBRegressor()
         reg.load_model(str(weights_path))
-        loaded = {"kind": "ubj", "model": reg}
+        loaded = {
+            "kind": "ubj",
+            "model": reg,
+            **({"kept_cols": cfg["kept_cols"]} if cfg.get("kept_cols") is not None else {}),
+        }
     elif suffix == ".cbm":
         from catboost import CatBoostRegressor  # type: ignore[import-not-found]
 
         reg = CatBoostRegressor()
         reg.load_model(str(weights_path), format="cbm")
-        loaded = {"kind": "cbm", "model": reg}
+        loaded = {
+            "kind": "cbm",
+            "model": reg,
+            **({"kept_cols": cfg["kept_cols"]} if cfg.get("kept_cols") is not None else {}),
+        }
     elif suffix == ".npz":
         tensors = _load_npz(weights_path)
         if "ridge_w" in tensors:
@@ -4086,8 +4625,13 @@ def _predict_from_artifact(
         return {"predictions": pred}, {"output_kind": "array"}
 
     if kind in ("lgb", "ubj", "cbm"):
-        x_in = arrays.get("X_test") if "X_test" in arrays else arrays.get("payload", next(iter(arrays.values())))
-        pred = np.asarray(loaded["model"].predict(_as_2d_predict_x(x_in)), dtype=np.float64)
+        x_in = _as_2d_predict_x(
+            arrays.get("X_test") if "X_test" in arrays else arrays.get("payload", next(iter(arrays.values())))
+        )
+        kept_cols = loaded.get("kept_cols")
+        if kept_cols and isinstance(kept_cols, list) and kept_cols[0]:
+            x_in = x_in[:, kept_cols[0]]
+        pred = np.asarray(loaded["model"].predict(x_in), dtype=np.float64)
         return {"predictions": pred}, {"output_kind": "array"}
 
     raise ValueError(f"unsupported cached artifact kind {kind!r}")
