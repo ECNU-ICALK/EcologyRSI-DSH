@@ -59,6 +59,7 @@ from .judge import (
     judge_program,
     judge_protocol_for,
     predictor_spec,
+    reference_scores,
     run_predictor_scenarios,
     stage_stream,
 )
@@ -84,6 +85,12 @@ PRE_SMALL_BLOCK_MAX_SCALE = 2.0  # upper bound on small-block 1/sqrt(n) scaling 
 NON_TRIVIAL_START_SCORE = 0.01  # minimum start local score to treat start as a non-naive (~0.0) fallback anchor
 NAIVE_START_PRE_SOFT_FLOOR = -PRE_MAX_LOSS_CAP  # bounded pre-fold dip tolerance on naive (~0.0) start when WF is strong
 NAIVE_START_STRONG_WF_SCORE = 0.03  # minimum positive walk-forward score for naive-start small pre-fold blip relaxation
+NEGATIVE_START_PRE_SOFT_FLOOR = -2.0 * PRE_MAX_LOSS_CAP  # bounded pre-fold tolerance escaping a broken (<0) start
+PRE_ASYMMETRY_MIN_GAP = 0.05  # minimum (pre_start - start_score) gap signaling pre/uq asymmetry on evolved starts
+PRE_ASYMMETRY_SOFT_FLOOR = -PRE_MAX_LOSS_CAP  # bounded pre-fold tolerance under strong pre/uq asymmetry
+UQ_CATASTROPHIC_HORIZON_MULT = 2.0  # single-fold catastrophic uq horizon guard multiplier when pre_fold is available
+PROBE_FIX_MIN_GAIN = 0.10  # minimum probe pass-rate gain (+10pp) to unblock strong-start probe-fix submissions
+KEEP_START_ZERO_EVAL_FLOOR = 0.10  # minimum start score (raised to max_ref_local) to permit 0-eval keep_start()
 SUBMISSION_TIE_TOL = 1e-4  # score tie tolerance within which higher probe_pass_rate wins before earliest -n
 SE_WINDOW_Z = 2.0  # sub-window drawdown multiplier on paired sub-window SE
 SE_HORIZON_Z = 2.5  # per-horizon drawdown multiplier on paired horizon SE
@@ -1106,9 +1113,43 @@ def walk_forward_selection(
     )
     eff_window_cap = round(max(win_caps), 4) if win_caps else WALK_FORWARD_WINDOW_LOSS_CAP
 
+    start_score = start.score()
+    cand_score = candidate.score()
+    cand_pr_for_pre = _probe_pass_rate(candidate_probes)
+    start_pr_for_pre = _probe_pass_rate(start_probes)
+    cand_probe_status_for_pre = (
+        str(candidate_probes.get("status") or "").strip().lower()
+        if isinstance(candidate_probes, Mapping)
+        else ""
+    )
+    min_req_for_pre = (
+        min(float(min_probe_pass_rate), CALIBRATED_PROBE_FLOOR)
+        if (min_probe_pass_rate is not None and float(min_probe_pass_rate) > 0.0)
+        else CALIBRATED_PROBE_FLOOR
+    )
+    probes_ok_for_relax = bool(
+        candidate_probes is None
+        or cand_probe_status_for_pre in ("skipped_inactive", "not_declared")
+        or (cand_pr_for_pre is not None and cand_pr_for_pre + 1e-9 >= min_req_for_pre)
+    )
+    probe_gain = (
+        (cand_pr_for_pre - start_pr_for_pre)
+        if (cand_pr_for_pre is not None and start_pr_for_pre is not None)
+        else None
+    )
+    strong_start_probe_fix = bool(
+        math.isfinite(start_score)
+        and start_score > STRONG_START_FLOOR
+        and probe_gain is not None
+        and probe_gain + 1e-9 >= PROBE_FIX_MIN_GAIN
+        and cand_pr_for_pre is not None
+        and cand_pr_for_pre + 1e-9 >= min_req_for_pre
+    )
+
     uq_h_se: dict[int, float] = dict(uq_se_stats["horizons"])
     uq_h_caps: dict[int, float] = {}
-    uq_horizon_exceeded = False
+    uq_tripped: list[tuple[int, float, float]] = []
+    uq_catastrophic_tripped: list[tuple[int, float, float]] = []
     for h, h_delta in uq_h_raw.items():
         se_h = uq_h_se.get(h)
         h_cap = (
@@ -1117,8 +1158,15 @@ def walk_forward_selection(
             else WALK_FORWARD_HORIZON_CAP
         )
         uq_h_caps[h] = h_cap
-        if math.isfinite(h_delta) and h_delta < -h_cap - SCORE_TOLERANCE:
-            uq_horizon_exceeded = True
+        if math.isfinite(h_delta):
+            if h_delta < -h_cap - SCORE_TOLERANCE:
+                uq_tripped.append((h, h_delta, h_cap))
+            cat_cap = round(UQ_CATASTROPHIC_HORIZON_MULT * h_cap, 4)
+            if h_delta < -cat_cap - SCORE_TOLERANCE:
+                uq_catastrophic_tripped.append((h, h_delta, cat_cap))
+    uq_horizon_exceeded = bool(uq_tripped)
+    uq_horizon_catastrophic = bool(uq_catastrophic_tripped)
+    uq_h_caps_out = {str(h): cap for h, cap in uq_h_caps.items()}
     eff_horizon_cap = round(max(uq_h_caps.values()), 4) if uq_h_caps else WALK_FORWARD_HORIZON_CAP
 
     base: dict[str, Any] = {
@@ -1129,6 +1177,7 @@ def walk_forward_selection(
         "window_passed": diagnostic["passed"],
         "window_reason": diagnostic["reason"],
         "uq_horizons": uq_h_deltas,
+        "uq_horizon_caps": uq_h_caps_out,
         "pre_available": pre_available,
         "effective_margin": eff_margin,
         "effective_mean_margin": eff_mean_margin,
@@ -1138,16 +1187,56 @@ def walk_forward_selection(
     }
     if not math.isfinite(uq_delta) or not math.isfinite(min_uq_h) or not math.isfinite(min_win):
         return {**base, "reason": "nonfinite_score"}
+    uq_probe_fix_bypass = False
     if uq_delta + SCORE_TOLERANCE < eff_margin:
-        return {**base, "reason": "overall_gain_below_margin"}
+        if strong_start_probe_fix and (
+            (two_fold_scale and uq_delta >= -SCORE_TOLERANCE)
+            or (not two_fold_scale and uq_delta > SCORE_TOLERANCE)
+        ):
+            uq_probe_fix_bypass = True
+        else:
+            return {**base, "reason": "overall_gain_below_margin"}
     if len(win_gains) >= WINDOW_COUNT and window_loss_exceeded:
         return {**base, "reason": "window_loss_above_cap"}
-    if uq_horizon_exceeded:
-        return {**base, "reason": "horizon_loss_above_cap"}
-    if not pre_available:
-        return _finalize(
-            {**base, "passed": True, "reason": "passed_single_fold", "walk_forward_score": candidate.score()}
+    if two_fold_scale:
+        if uq_horizon_catastrophic:
+            tripped_h, tripped_delta, tripped_cap = min(
+                uq_catastrophic_tripped, key=lambda item: (item[1] + item[2], item[0])
+            )
+            return {
+                **base,
+                "reason": "horizon_loss_above_cap",
+                "effective_horizon_loss_cap": tripped_cap,
+                "tripped_horizon": tripped_h,
+                "tripped_horizon_delta": round(tripped_delta, 4),
+                "tripped_horizon_cap": tripped_cap,
+                "tripped_horizon_scope": "uq_catastrophic",
+            }
+    elif uq_horizon_exceeded:
+        tripped_h, tripped_delta, tripped_cap = min(
+            uq_tripped, key=lambda item: (item[1] + item[2], item[0])
         )
+        return {
+            **base,
+            "reason": "horizon_loss_above_cap",
+            "effective_horizon_loss_cap": tripped_cap,
+            "tripped_horizon": tripped_h,
+            "tripped_horizon_delta": round(tripped_delta, 4),
+            "tripped_horizon_cap": tripped_cap,
+            "tripped_horizon_scope": "uq",
+        }
+    if not pre_available:
+        return _finalize({
+            **base,
+            "passed": True,
+            "reason": "passed_single_fold",
+            "walk_forward_score": cand_score,
+            **(
+                {"probe_fix_unblocked": True, "probe_gain": round(float(probe_gain), 4)}
+                if (uq_probe_fix_bypass and not _two_fold_prelim and probe_gain is not None)
+                else {}
+            ),
+        })
     if pre_invalid or candidate_pre is None or start_pre is None:
         return {**base, "reason": "pre_fold_invalid"}
 
@@ -1166,7 +1255,7 @@ def walk_forward_selection(
         min(wf_h_raw.values(), default=0.0) if all(math.isfinite(v) for v in wf_h_raw.values()) else math.nan
     )
     wf_delta = 0.5 * (uq_delta + pre_delta)
-    wf_score = 0.5 * (candidate.score() + pre_score)
+    wf_score = 0.5 * (cand_score + pre_score)
 
     pre_se_stats = paired_block_se_stats(candidate_pre, start_pre)
     raw_se_pre = pre_se_stats["se"]
@@ -1211,33 +1300,16 @@ def walk_forward_selection(
         else WALK_FORWARD_PRE_FLOOR
     )
 
-    start_score = start.score()
     is_naive_start = bool(
         math.isfinite(start_score)
         and start_score <= NON_TRIVIAL_START_SCORE
         and math.isfinite(pre_base)
         and pre_base <= NON_TRIVIAL_START_SCORE
     )
-    cand_pr_for_pre = _probe_pass_rate(candidate_probes)
-    cand_probe_status_for_pre = (
-        str(candidate_probes.get("status") or "").strip().lower()
-        if isinstance(candidate_probes, Mapping)
-        else ""
-    )
-    min_req_for_pre = (
-        min(float(min_probe_pass_rate), CALIBRATED_PROBE_FLOOR)
-        if (min_probe_pass_rate is not None and float(min_probe_pass_rate) > 0.0)
-        else CALIBRATED_PROBE_FLOOR
-    )
-    probes_ok_for_naive_relax = bool(
-        candidate_probes is None
-        or cand_probe_status_for_pre in ("skipped_inactive", "not_declared")
-        or (cand_pr_for_pre is not None and cand_pr_for_pre + 1e-9 >= min_req_for_pre)
-    )
     naive_start_pre_relaxed = False
     if (
         is_naive_start
-        and probes_ok_for_naive_relax
+        and probes_ok_for_relax
         and math.isfinite(wf_score)
         and math.isfinite(wf_delta)
         and wf_score >= NAIVE_START_STRONG_WF_SCORE
@@ -1247,9 +1319,39 @@ def walk_forward_selection(
         pre_floor = round(NAIVE_START_PRE_SOFT_FLOOR, 6)
         naive_start_pre_relaxed = True
 
+    negative_start_pre_relaxed = False
+    if (
+        math.isfinite(start_score)
+        and start_score < 0.0
+        and math.isfinite(cand_score)
+        and cand_score > 0.0
+        and probes_ok_for_relax
+        and math.isfinite(wf_delta)
+        and wf_delta + SCORE_TOLERANCE >= eff_wf_margin
+        and pre_floor > NEGATIVE_START_PRE_SOFT_FLOOR
+    ):
+        pre_floor = round(NEGATIVE_START_PRE_SOFT_FLOOR, 6)
+        negative_start_pre_relaxed = True
+
+    pre_asymmetry_relaxed = False
+    if (
+        math.isfinite(start_score)
+        and start_score > NON_TRIVIAL_START_SCORE
+        and math.isfinite(pre_base)
+        and (pre_base - start_score) >= PRE_ASYMMETRY_MIN_GAP - SCORE_TOLERANCE
+        and probes_ok_for_relax
+        and math.isfinite(uq_delta)
+        and math.isfinite(wf_delta)
+        and uq_delta + SCORE_TOLERANCE >= 2.0 * eff_wf_margin
+        and wf_delta + SCORE_TOLERANCE >= 2.0 * eff_wf_margin
+        and pre_floor > PRE_ASYMMETRY_SOFT_FLOOR
+    ):
+        pre_floor = round(PRE_ASYMMETRY_SOFT_FLOOR, 6)
+        pre_asymmetry_relaxed = True
+
     pre_h_se: dict[int, float] = dict(pre_se_stats["horizons"])
     wf_h_caps: dict[int, float] = {}
-    wf_horizon_exceeded = False
+    wf_tripped: list[tuple[int, float, float]] = []
     for h, wf_h_val in wf_h_raw.items():
         s_u = uq_h_se.get(h)
         s_p = pre_h_se.get(h)
@@ -1270,7 +1372,9 @@ def walk_forward_selection(
         )
         wf_h_caps[h] = h_cap
         if math.isfinite(wf_h_val) and wf_h_val < -h_cap - SCORE_TOLERANCE:
-            wf_horizon_exceeded = True
+            wf_tripped.append((h, wf_h_val, h_cap))
+    wf_horizon_exceeded = bool(wf_tripped)
+    wf_h_caps_out = {str(h): cap for h, cap in wf_h_caps.items()}
     eff_wf_horizon_cap = round(max(wf_h_caps.values()), 4) if wf_h_caps else eff_horizon_cap
 
     enriched: dict[str, Any] = {
@@ -1278,6 +1382,7 @@ def walk_forward_selection(
         "effective_mean_margin": eff_wf_margin,
         "effective_pre_floor": pre_floor,
         "effective_horizon_loss_cap": eff_wf_horizon_cap,
+        "wf_horizon_caps": wf_h_caps_out,
         "pre_score": round(pre_score, 4),
         "pre_start": round(pre_base, 4),
         "pre_delta": pre_delta,
@@ -1299,15 +1404,43 @@ def walk_forward_selection(
     if pre_delta + SCORE_TOLERANCE < pre_floor:
         return {**enriched, "reason": "pre_fold_regression"}
     if wf_horizon_exceeded:
-        return {**enriched, "reason": "horizon_loss_above_cap"}
+        tripped_h, tripped_delta, tripped_cap = min(
+            wf_tripped, key=lambda item: (item[1] + item[2], item[0])
+        )
+        return {
+            **enriched,
+            "reason": "horizon_loss_above_cap",
+            "effective_horizon_loss_cap": tripped_cap,
+            "tripped_horizon": tripped_h,
+            "tripped_horizon_delta": round(tripped_delta, 4),
+            "tripped_horizon_cap": tripped_cap,
+            "tripped_horizon_scope": "walk_forward",
+        }
+    probe_fix_unblocked = False
     if wf_delta + SCORE_TOLERANCE < eff_wf_margin:
-        return {**enriched, "reason": "walk_forward_gain_below_margin"}
+        if (
+            strong_start_probe_fix
+            and math.isfinite(wf_delta)
+            and wf_delta > SCORE_TOLERANCE
+            and math.isfinite(uq_delta)
+            and uq_delta >= -SCORE_TOLERANCE
+        ):
+            probe_fix_unblocked = True
+        else:
+            return {**enriched, "reason": "walk_forward_gain_below_margin"}
     return _finalize({
         **enriched,
         "passed": True,
         "reason": "passed",
         **({"pre_noise_tolerated": True} if pre_noise_tolerated else {}),
         **({"naive_start_pre_relaxed": True} if (naive_start_pre_relaxed and pre_noise_tolerated) else {}),
+        **({"negative_start_pre_relaxed": True} if (negative_start_pre_relaxed and pre_noise_tolerated) else {}),
+        **({"pre_asymmetry_relaxed": True} if (pre_asymmetry_relaxed and pre_noise_tolerated) else {}),
+        **(
+            {"probe_fix_unblocked": True, "probe_gain": round(float(probe_gain), 4)}
+            if ((probe_fix_unblocked or uq_probe_fix_bypass) and probe_gain is not None)
+            else {}
+        ),
     })
 
 
@@ -2466,6 +2599,7 @@ class EpisodeTools:
                  grace_seconds: float = 0.0,
                  require_probes: bool = False,
                  min_probe_pass_rate: float | None = None,
+                 max_ref_local: float | None = None,
                  model_context: Any | None = None) -> None:
         """``start`` is the judged starting program (``starting_program``), if any."""
 
@@ -2493,6 +2627,14 @@ class EpisodeTools:
             and math.isfinite(float(min_probe_pass_rate))
             else None
         )
+        self._max_ref_local_override: float | None = (
+            float(max_ref_local)
+            if isinstance(max_ref_local, (int, float))
+            and not isinstance(max_ref_local, bool)
+            and math.isfinite(float(max_ref_local))
+            else None
+        )
+        self._max_ref_local_cached: tuple[bool, float | None] = (False, None)
         self.model_context = _active_model_context(model_context)
         self.selection_policy = selection_policy
         self._reuse_local = (runtime is not None) if reuse_local is None else reuse_local
@@ -2775,6 +2917,8 @@ class EpisodeTools:
         program = self.programs / kind / f"{number:03d}" / "program"
         program.mkdir(parents=True)
         digest = snapshot(self.root / "work" / "submission", program)
+        cached_sp = self._cached_start_probes()
+        sp_pr = _probe_pass_rate(cached_sp)
         wants_inline = bool(
             getattr(self.bench.task, "probes", None)
             and left >= LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS
@@ -2785,7 +2929,10 @@ class EpisodeTools:
                     self.selection_policy == WALK_FORWARD_SELECTION
                     and self.start is not None
                     and self.start.get("healthy")
-                    and not self._has_nontrivial_start()
+                    and (
+                        not self._has_nontrivial_start()
+                        or (sp_pr is not None and sp_pr <= 1.0 - PROBE_FIX_MIN_GAIN + 1e-9)
+                    )
                 )
             )
         )
@@ -3142,6 +3289,57 @@ class EpisodeTools:
             return copy.deepcopy(cached)
         return None
 
+    def _cached_start_probes(self) -> dict[str, Any] | None:
+        if not self.start or not self.start.get("healthy"):
+            return None
+        with self._lock:
+            existing_start = self.start.get("probes")
+        if isinstance(existing_start, Mapping) and not _is_transient_local_probe(existing_start):
+            return copy.deepcopy(dict(existing_start))
+        start_dig = str(self.start.get("digest") or "")
+        if not start_dig:
+            return None
+        with self._lock:
+            cached = self._local_probe_cache.get(start_dig)
+        if cached is not None and not _is_transient_local_probe(cached):
+            return copy.deepcopy(cached)
+        start_cache = getattr(self, "start_cache", None)
+        if start_cache is not None:
+            model_ctx = getattr(self, "model_context", None)
+            ctx_extra = {"model_context": model_ctx} if model_ctx is not None else {}
+            shared = start_cache.get_probes(self.bench, start_dig, self.limits, **ctx_extra)
+            if shared is not None and not _is_transient_local_probe(shared):
+                return copy.deepcopy(shared)
+        return None
+
+    def _max_ref_local(self) -> float | None:
+        if self._max_ref_local_override is not None:
+            return self._max_ref_local_override
+        cached_done, cached_val = self._max_ref_local_cached
+        if cached_done:
+            return cached_val
+        resolved: float | None = None
+        try:
+            refs = reference_scores(self.bench, LOCAL_STAGE)
+            if isinstance(refs, Mapping):
+                vals = [
+                    float(v)
+                    for v in refs.values()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                ]
+                if vals:
+                    resolved = max(vals)
+        except Exception:
+            resolved = None
+        self._max_ref_local_cached = (True, resolved)
+        return resolved
+
+    def _keep_start_zero_eval_floor(self) -> float:
+        ref = self._max_ref_local()
+        if ref is not None and math.isfinite(ref):
+            return max(KEEP_START_ZERO_EVAL_FLOOR, ref)
+        return KEEP_START_ZERO_EVAL_FLOOR
+
     def _selection(self, report: dict[str, Any], evaluation: Evaluation, summary: dict[str, Any], *,
                    program: Path | None = None, digest: str | None = None,
                    unique_evals: int = 0, cancel: threading.Event | None = None,
@@ -3216,6 +3414,7 @@ class EpisodeTools:
             return True, {"policy": policy, "passed": False, "reason": "missing_start_predictions"}
         if policy == WALK_FORWARD_SELECTION:
             cand_probes = self._cached_candidate_probes(digest)
+            start_probes = self._cached_start_probes()
             pre_stage = calibration_pre_stage(self.bench)
             if pre_stage is None:
                 res = walk_forward_selection(
@@ -3224,6 +3423,7 @@ class EpisodeTools:
                     pre_available=False,
                     unique_evals=unique_evals,
                     candidate_probes=cand_probes,
+                    start_probes=start_probes,
                     min_probe_pass_rate=self.min_probe_pass_rate,
                 )
                 self._record_paired_se(res)
@@ -3234,6 +3434,7 @@ class EpisodeTools:
                 pre_available=False,
                 unique_evals=unique_evals,
                 candidate_probes=cand_probes,
+                start_probes=start_probes,
                 min_probe_pass_rate=self.min_probe_pass_rate,
                 _two_fold_prelim=True,
             )
@@ -3293,6 +3494,7 @@ class EpisodeTools:
                         pre_available=False,
                         unique_evals=unique_evals,
                         candidate_probes=cand_probes,
+                        start_probes=start_probes,
                         min_probe_pass_rate=self.min_probe_pass_rate,
                     )
                     res = {
@@ -3327,20 +3529,43 @@ class EpisodeTools:
                 and digest
                 and getattr(self.bench.task, "probes", None)
                 and _healthy(pre_report)
-                and math.isfinite(self.start["evaluation"].score())
-                and self.start["evaluation"].score() <= NON_TRIVIAL_START_SCORE
-                and math.isfinite(start_pre.score())
-                and start_pre.score() <= NON_TRIVIAL_START_SCORE
             ):
-                cand_probes = self._run_local_probes(
-                    program,
-                    digest,
-                    evaluation,
-                    summary,
-                    cancel=cancel,
-                    check_open=check_open,
-                    ignore_deadline=not check_open,
+                s_uq_val = self.start["evaluation"].score()
+                s_pre_val = start_pre.score()
+                c_uq_val = evaluation.score()
+                c_pre_val = cand_pre.score()
+                sp_rate = _probe_pass_rate(start_probes)
+                need_probe_check = bool(
+                    math.isfinite(s_uq_val)
+                    and math.isfinite(s_pre_val)
+                    and math.isfinite(c_uq_val)
+                    and math.isfinite(c_pre_val)
+                    and (
+                        (s_uq_val <= NON_TRIVIAL_START_SCORE and s_pre_val <= NON_TRIVIAL_START_SCORE)
+                        or (s_uq_val < 0.0 and c_uq_val > 0.0 and c_pre_val < s_pre_val)
+                        or (
+                            s_uq_val > NON_TRIVIAL_START_SCORE
+                            and (s_pre_val - s_uq_val) >= PRE_ASYMMETRY_MIN_GAP - SCORE_TOLERANCE
+                            and c_pre_val < s_pre_val
+                        )
+                        or (
+                            s_uq_val > STRONG_START_FLOOR
+                            and sp_rate is not None
+                            and sp_rate <= 1.0 - PROBE_FIX_MIN_GAIN + 1e-9
+                            and 0.5 * ((c_uq_val - s_uq_val) + (c_pre_val - s_pre_val)) > 0.0
+                        )
+                    )
                 )
+                if need_probe_check:
+                    cand_probes = self._run_local_probes(
+                        program,
+                        digest,
+                        evaluation,
+                        summary,
+                        cancel=cancel,
+                        check_open=check_open,
+                        ignore_deadline=not check_open,
+                    )
             res = walk_forward_selection(
                 evaluation,
                 self.start["evaluation"],
@@ -3350,6 +3575,7 @@ class EpisodeTools:
                 pre_invalid=not _healthy(pre_report),
                 unique_evals=unique_evals,
                 candidate_probes=cand_probes,
+                start_probes=start_probes,
                 min_probe_pass_rate=self.min_probe_pass_rate,
             )
             self._record_paired_se(res)
@@ -3723,8 +3949,15 @@ class EpisodeTools:
                     "（疑似在历史时段退化，请先修复跨时段稳定性）"
                 )
             elif reason == "horizon_loss_above_cap":
-                eff_h_cap = selection.get("effective_horizon_loss_cap", WALK_FORWARD_HORIZON_CAP)
-                detail = f"：单时距退化超过上限 {eff_h_cap:g}"
+                eff_h_cap = selection.get(
+                    "tripped_horizon_cap", selection.get("effective_horizon_loss_cap", WALK_FORWARD_HORIZON_CAP)
+                )
+                tripped_h = selection.get("tripped_horizon")
+                tripped_d = selection.get("tripped_horizon_delta")
+                if tripped_h is not None and isinstance(tripped_d, (int, float)):
+                    detail = f"：单时距 h={tripped_h} 退化 {float(tripped_d):+.4f} 超过上限 {float(eff_h_cap):g}"
+                else:
+                    detail = f"：单时距退化超过上限 {eff_h_cap:g}"
             elif reason == "walk_forward_gain_below_margin" and isinstance(
                 selection.get("walk_forward_delta"), (int, float)
             ):
@@ -3812,10 +4045,43 @@ class EpisodeTools:
                 "minutes_left": self._minutes_left(),
                 "message": f"已有通过替换条件的提交（{self.scored_text()}），当前评分仍使用该提交。",
             }
+        start_score = self._start_local_score()
+        if not self._has_nontrivial_start():
+            score_txt = f"{start_score:+.4f}" if start_score is not None else "NaN"
+            return {
+                "recorded": False,
+                "kept_start": False,
+                "refused_reason": "start_not_nontrivial",
+                "start_score": start_score,
+                "scored_now": "start",
+                "minutes_left": self._minutes_left(),
+                "message": (
+                    f"拒绝 keep_start：当前起始模板本地得分 {score_txt} ≤ {NON_TRIVIAL_START_SCORE:+.2f}"
+                    "（朴素或负分基线不允许直接保留退出）。请构建有效模型，经 evaluate_local 验证后调用 submit 锁定。"
+                ),
+            }
+        zero_eval_floor = self._keep_start_zero_eval_floor()
+        if self.evaluations == 0 and (start_score is None or start_score < zero_eval_floor - SCORE_TOLERANCE):
+            score_txt = f"{start_score:+.4f}" if start_score is not None else "NaN"
+            return {
+                "recorded": False,
+                "kept_start": False,
+                "refused_reason": "zero_eval_below_strong_floor",
+                "start_score": start_score,
+                "required_start_score_for_zero_eval": round(zero_eval_floor, 4),
+                "evaluations": self.evaluations,
+                "scored_now": "start",
+                "minutes_left": self._minutes_left(),
+                "message": (
+                    f"拒绝 0-eval keep_start：当前起始模板本地分 {score_txt} 低于参考强起始门槛 "
+                    f"{zero_eval_floor:+.4f}，且尚未调用 evaluate_local 做实测对比。"
+                    "请先实现改进或干净重写模型并至少运行一次 evaluate_local 对比后再决定。"
+                ),
+            }
         record = {
             "reason": cleaned[:4000],
             "at": time.time(),
-            "start_score": self._start_local_score(),
+            "start_score": start_score,
             "evaluations": self.evaluations,
             "notes": len(self.notes),
         }
@@ -3859,13 +4125,16 @@ class EpisodeTools:
                 "message": "已转给专家；不会立即回答，请继续工作。"}
 
 
-__all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "HEADROOM_MARGIN_SCALE", "LADDER_FREE_EVALS",
+__all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "HEADROOM_MARGIN_SCALE",
+           "KEEP_START_ZERO_EVAL_FLOOR", "LADDER_FREE_EVALS",
            "LADDER_MAX_PENALTY", "LADDER_STEP_PENALTY", "LOCAL_SELECTION_POLICIES", "MIN_PRACTICAL_GAIN",
            "MIN_REPLACE_MARGIN", "NAIVE_START_PRE_SOFT_FLOOR", "NAIVE_START_STRONG_WF_SCORE",
-           "NON_TRIVIAL_START_SCORE", "PAIRED_SE_RESAMPLES", "PRE_BLOCK_REF", "PRE_MAX_LOSS_CAP",
-           "PRE_SMALL_BLOCK_MAX_SCALE", "REPLACE_MARGIN", "ROLLING_SELECTION",
+           "NEGATIVE_START_PRE_SOFT_FLOOR", "NON_TRIVIAL_START_SCORE", "PAIRED_SE_RESAMPLES",
+           "PRE_ASYMMETRY_MIN_GAP", "PRE_ASYMMETRY_SOFT_FLOOR", "PRE_BLOCK_REF", "PRE_MAX_LOSS_CAP",
+           "PRE_SMALL_BLOCK_MAX_SCALE", "PROBE_FIX_MIN_GAIN", "REPLACE_MARGIN", "ROLLING_SELECTION",
            "SE_HORIZON_Z", "SE_LADDER_C0", "SE_LADDER_C1", "SE_PRE_Z", "SE_WINDOW_Z",
-           "SINGLE_WINDOW_SELECTION", "SUBMISSION_TIE_TOL", "WALK_FORWARD_HORIZON_CAP", "WALK_FORWARD_MEAN_MARGIN",
+           "SINGLE_WINDOW_SELECTION", "SUBMISSION_TIE_TOL", "UQ_CATASTROPHIC_HORIZON_MULT",
+           "WALK_FORWARD_HORIZON_CAP", "WALK_FORWARD_MEAN_MARGIN",
            "WALK_FORWARD_PRE_FLOOR", "WALK_FORWARD_PROBE_DROP_CAP", "WALK_FORWARD_PROBE_WARN_DROP",
            "WALK_FORWARD_SELECTION", "WALK_FORWARD_WINDOW_LOSS_CAP",
            "EpisodeTools", "StartCache", "aggregate_runtime_blackbox_warnings", "apply_probe_non_regression_guard",

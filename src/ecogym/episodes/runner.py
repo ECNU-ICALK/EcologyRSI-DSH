@@ -76,7 +76,9 @@ from .mcp import ToolError
 from .sandbox import discover_runtime, ecogym_home, scratch_root
 from .tools import (
     DEFAULT_LOCAL_SELECTION,
+    KEEP_START_ZERO_EVAL_FLOOR,
     LADDER_FREE_EVALS,
+    NON_TRIVIAL_START_SCORE,
     REPLACE_MARGIN,
     EpisodeTools,
     StartCache,
@@ -121,11 +123,13 @@ def _deliberate_strong_template_keep(
     *,
     left: float,
     minutes: float,
+    max_ref_local: float | None = None,
 ) -> bool:
     """Whether the agent explicitly called ``keep_start(reason)`` after real investigation.
 
-    Uses structured ``tools.kept_start`` state instead of brittle prose regex matching, while still guarding
-    against lazy early quits with zero investigation or premature exits on naive/weak starting baselines.
+    Uses structured ``tools.kept_start`` state instead of brittle prose regex matching, while blocking
+    naive/negative starts (<= ``NON_TRIVIAL_START_SCORE``), requiring ``has_eval`` on weak/mid-tier
+    starts below the reference-aware strong floor, and guarding against lazy early quits.
     """
 
     del reply
@@ -138,15 +142,39 @@ def _deliberate_strong_template_keep(
     if isinstance(kept, dict) and not str(kept.get("reason") or "").strip():
         return False
     score = (start.get("local") or {}).get("score")
+    if not isinstance(score, (int, float)) or isinstance(score, bool) or not math.isfinite(float(score)):
+        return False
+    start_score = float(score)
+    if start_score <= NON_TRIVIAL_START_SCORE:
+        return False
     has_eval = int(getattr(tools, "evaluations", 0) or 0) > 0
     has_notes = len(getattr(tools, "notes", ()) or ()) > 0
     elapsed = max(0.0, float(minutes) * 60.0 - float(left))
     spent_meaningful_time = minutes > 0 and elapsed >= STRONG_START_KEEP_ELAPSED_SHARE * float(minutes) * 60.0
-    if not isinstance(score, (int, float)) or not math.isfinite(float(score)):
-        return bool(has_eval and spent_meaningful_time)
-    if float(score) < WEAK_START_THRESHOLD:
+    eff_ref = _resolve_max_ref_local(tools, max_ref_local)
+    keep_floor = _keep_start_strong_floor(eff_ref)
+    if start_score < keep_floor - 1e-12:
         return bool(has_eval and spent_meaningful_time)
     return bool(has_eval or has_notes or spent_meaningful_time)
+
+
+def _resolve_max_ref_local(tools: Any, max_ref_local: float | None) -> float | None:
+    if (
+        max_ref_local is not None
+        and isinstance(max_ref_local, (int, float))
+        and not isinstance(max_ref_local, bool)
+        and math.isfinite(float(max_ref_local))
+    ):
+        return float(max_ref_local)
+    raw_override = getattr(tools, "_max_ref_local_override", None)
+    if (
+        raw_override is not None
+        and isinstance(raw_override, (int, float))
+        and not isinstance(raw_override, bool)
+        and math.isfinite(float(raw_override))
+    ):
+        return float(raw_override)
+    return None
 
 
 def _max_local_reference_score(bench: Bench) -> float | None:
@@ -175,6 +203,28 @@ def _weak_start_floor(max_ref_local: float | None = None) -> float:
     ):
         return max(WEAK_START_THRESHOLD, float(max_ref_local))
     return WEAK_START_THRESHOLD
+
+
+def _keep_start_strong_floor(max_ref_local: float | None = None) -> float:
+    if (
+        max_ref_local is not None
+        and isinstance(max_ref_local, (int, float))
+        and not isinstance(max_ref_local, bool)
+        and math.isfinite(float(max_ref_local))
+    ):
+        return max(KEEP_START_ZERO_EVAL_FLOOR, float(max_ref_local))
+    return KEEP_START_ZERO_EVAL_FLOOR
+
+
+def _strong_start_early_exit_floor(max_ref_local: float | None = None) -> float:
+    if (
+        max_ref_local is not None
+        and isinstance(max_ref_local, (int, float))
+        and not isinstance(max_ref_local, bool)
+        and math.isfinite(float(max_ref_local))
+    ):
+        return max(STRONG_START_EARLY_EXIT_SCORE, float(max_ref_local))
+    return STRONG_START_EARLY_EXIT_SCORE
 
 
 def _episode_prompt(
@@ -358,7 +408,10 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
             return None
         if final_sub is not None and provider_stalled_fn is not None and provider_stalled_fn():
             return None
-        if final_sub is None and _deliberate_strong_template_keep(tools, reply, left=left, minutes=minutes):
+        eff_ref = _resolve_max_ref_local(tools, max_ref_local)
+        if final_sub is None and _deliberate_strong_template_keep(
+            tools, reply, left=left, minutes=minutes, max_ref_local=eff_ref
+        ):
             return None
         # Guard against strong-template episodes stuck in long bash-only loops without a single local eval:
         # forcing another session after >=60% of budget was spent with zero progress wastes wall-clock time.
@@ -371,12 +424,14 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
         ):
             start_info = getattr(tools, "start", None)
             start_score = ((start_info or {}).get("local") or {}).get("score") if isinstance(start_info, dict) else None
+            stuck_floor = max(STRONG_START_KEEP_SCORE, _weak_start_floor(eff_ref))
             if (
                 isinstance(start_info, dict)
                 and start_info.get("healthy")
                 and isinstance(start_score, (int, float))
+                and not isinstance(start_score, bool)
                 and math.isfinite(float(start_score))
-                and float(start_score) >= STRONG_START_KEEP_SCORE
+                and float(start_score) >= stuck_floor
             ):
                 return None
 
@@ -450,7 +505,8 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
                     return float(raw_attr)
             return None
 
-        weak_floor = _weak_start_floor(max_ref_local)
+        weak_floor = _weak_start_floor(eff_ref)
+        strong_exit_floor = _strong_start_early_exit_floor(eff_ref)
         start_s = _start_local_score()
         healthy_non_weak_start = start_s is not None and start_s >= weak_floor
 
@@ -504,14 +560,14 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
             if has_wf_delta and tracked_score is not None:
                 start_wf = tracked_score - float(wf_delta)
                 strong_start = (
-                    (start_s is not None and start_s >= STRONG_START_EARLY_EXIT_SCORE)
-                    or start_wf >= STRONG_START_EARLY_EXIT_SCORE
+                    (start_s is not None and start_s >= strong_exit_floor)
+                    or start_wf >= strong_exit_floor
                 )
                 beat_strong_start = strong_start and float(wf_delta) >= 0.0
             else:
                 beat_strong_start = (
                     start_s is not None
-                    and start_s >= STRONG_START_EARLY_EXIT_SCORE
+                    and start_s >= strong_exit_floor
                     and (tracked_score is None or tracked_score >= start_s)
                 )
             if beat_strong_start and not has_recent_eval_gain:
@@ -813,6 +869,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                              grace_seconds=timeouts.wrap_up_grace,
                              require_probes=config.require_probes,
                              min_probe_pass_rate=config.min_probe_pass_rate,
+                             max_ref_local=max_ref_local,
                              **model_extra)
 
         logged = []

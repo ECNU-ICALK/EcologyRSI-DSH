@@ -71,6 +71,123 @@ PRE_MIN_BLOCKS = 4
 INLINE_PROBE_HEADROOM_SECONDS = 60.0
 ADVISORY_PROBE_HEADROOM_SECONDS = 20.0
 RUNNER = "_ecogym_runner.py"
+SCALE_PROBE_RUNNER = "_ecogym_scale_probe.py"
+_SCALE_PROBE_RUNNER_CODE = """\
+import copy
+import importlib.util
+import json
+import os
+import random
+import sys
+import time
+
+sys.path.insert(0, os.getcwd())
+import _ecogym_runner as r
+
+
+def main():
+    random.seed(0)
+    np = r.np
+    pd = r.pd
+    np.random.seed(0)
+    r._setup_judge_model_rpc()
+    history = None
+    predictor = None
+    spec = None
+    has_step = False
+    forecast_mode = "none"
+    future_columns = []
+    step_delta = pd.Timedelta(hours=1)
+    fitted_snapshot = None
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        message = json.loads(line)
+        op = message.get("op")
+        if op == "start":
+            try:
+                spec = message["spec"]
+                loaded = importlib.util.spec_from_file_location("predictor", os.path.join(os.getcwd(), "predictor.py"))
+                module = importlib.util.module_from_spec(loaded)
+                sys.modules["predictor"] = module
+                loaded.loader.exec_module(module)
+                history = r.History(
+                    message["columns"],
+                    message["time"],
+                    message["rows"],
+                    int(message["stream"]),
+                    segment_ids=message.get("segment_id"),
+                )
+                future_columns = list(message.get("future_columns") or spec.get("known_future_columns") or [])
+                step_delta = r._step_delta(spec, history)
+                fit_future = r._load_fit_future(message, future_columns)
+                predictor = module.Predictor(spec)
+                has_step = callable(getattr(predictor, "forecast_step", None))
+                fit_mode = r._future_dispatch_mode(predictor.fit, 1)
+                forecast_mode = (
+                    r._future_dispatch_mode(predictor.forecast_step, 2)
+                    if has_step
+                    else r._future_dispatch_mode(predictor.forecast, 1)
+                )
+                fit_started = time.monotonic()
+                r._invoke_with_future(predictor.fit, fit_mode, (history.frame(),), fit_future)
+                fit_seconds = round(time.monotonic() - fit_started, 3)
+                snapshot_seconds = 0.0
+                if message.get("keep_fit_snapshot"):
+                    snap_started = time.monotonic()
+                    try:
+                        fitted_snapshot = copy.deepcopy(predictor)
+                    except Exception:
+                        fitted_snapshot = None
+                    snapshot_seconds = max(0.0, time.monotonic() - snap_started)
+                r.send({
+                    "op": "ready",
+                    "seconds": fit_seconds,
+                    "snapshot_seconds": round(snapshot_seconds, 4),
+                    "has_step": bool(has_step),
+                    "has_fit_snapshot": fitted_snapshot is not None,
+                })
+            except Exception as error:
+                r.send(r.failure(error))
+                return
+        elif op == "set_history":
+            started = time.monotonic()
+            try:
+                random.seed(0)
+                np.random.seed(0)
+                if fitted_snapshot is not None:
+                    if message.get("final_phase"):
+                        predictor = fitted_snapshot
+                        fitted_snapshot = None
+                    else:
+                        predictor = copy.deepcopy(fitted_snapshot)
+                history = r.History(
+                    message["columns"],
+                    message["time"],
+                    message["rows"],
+                    int(message["stream"]),
+                    segment_ids=message.get("segment_id"),
+                )
+                r.send({"op": "history_ok", "seconds": round(time.monotonic() - started, 4)})
+            except Exception as error:
+                r.send(r.failure(error))
+                return
+        elif op == "step":
+            history.append(message["time"], message["values"], segment_id=message.get("segment_id"))
+            fut_frame = r._build_future_frame(
+                message["time"], message.get("future"), future_columns, step_delta, tz=history.tz
+            )
+            r._run_forecast(
+                predictor, history, spec, use_step=has_step, forecast_mode=forecast_mode, future_frame=fut_frame
+            )
+        elif op == "end":
+            return
+
+
+if __name__ == "__main__":
+    main()
+"""
 WRITE_GRACE = 5.0  # seconds past the total deadline before the watchdog kills a program the host cannot reach
 CLOSE_SECONDS = 10.0  # a finished run's program gets this long to exit after "end"
 REPLY_LIMIT = 1_000_000  # bytes of one reply line; longer ones are an error
@@ -851,6 +968,7 @@ class _JudgeSession:
         model_context: Any | None = None,
         session_prefix: str = "judge",
         watchdog_name: str = "judge-watchdog",
+        runner_script: str = RUNNER,
     ) -> None:
         self.stream = stream
         self.spec = spec
@@ -918,7 +1036,7 @@ class _JudgeSession:
         # and disabled user site explicitly, without inheriting any other PYTHON* environment variables.
         self.stderr = profile.with_suffix(".stderr")  # outside the program's directory: it may stat it, never read it
         argv = confine_program(
-            run_dir, runtime, profile, [str(runtime.python), "-P", "-s", "-B", RUNNER], logs=(self.stderr,)
+            run_dir, runtime, profile, [str(runtime.python), "-P", "-s", "-B", runner_script], logs=(self.stderr,)
         )
         self.started = time.monotonic()
         self.deadline = self.started + limits.total_seconds
@@ -1283,7 +1401,14 @@ def _probe_quadratic_scaling_in_slot(
     cancel: threading.Event | None,
     model_context: Any | None = None,
 ) -> dict[str, Any]:
-    """2-point synthetic length probe (64 vs 512 rows, 3 steps each) executed inside an already-held slot."""
+    """Single-fit 2-point length probe (64 vs 512 rows, 3 steps each) inside an already-held slot.
+
+    Fits the predictor ONCE on the full long prefix (512 rows), warms up once, and then times ``forecast()``
+    on the trailing 64-row history vs the full 512-row history using the identical fitted model instance
+    (isolated via deepcopy snapshot when available). This eliminates false-positive O(T^2) flags on O(1)
+    ensembles whose ``fit()`` skips model families below minimum-sample guards at 64 rows, while preserving
+    full sensitivity to true O(T)/step (O(T^2) total) ``forecast()`` scans or refits.
+    """
 
     probe_limits = Limits(
         fit_seconds=min(30.0, limits.fit_seconds),
@@ -1291,56 +1416,189 @@ def _probe_quadratic_scaling_in_slot(
         total_seconds=min(45.0, limits.total_seconds),
         max_error_share=limits.max_error_share,
     )
-    short_stream = _synthetic_scaled_stream(stream, QUADRATIC_PROBE_SHORT_ROWS, QUADRATIC_PROBE_STEPS)
     long_stream = _synthetic_scaled_stream(stream, QUADRATIC_PROBE_LONG_ROWS, QUADRATIC_PROBE_STEPS)
-    runs: list[Run] = []
-    for tag, p_stream in (("short", short_stream), ("long", long_stream)):
-        work = Path(tempfile.mkdtemp(prefix=f"judge-scale-{tag}-", dir=scratch_root()))
-        try:
-            run_dir = work / "program"
-            _fresh_copy(Path(program_dir).resolve(), run_dir)
-            runs.append(
-                _run_in(
-                    run_dir,
-                    work / "program.sb",
-                    p_stream,
-                    spec,
-                    runtime,
-                    limits=probe_limits,
-                    step=step,
-                    cancel=cancel,
-                    model_context=model_context,
-                    check_runtime_diagnostics=False,
-                )
-            )
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
-    run_short, run_long = runs
-    if run_short.status != "ok" or run_long.status != "ok":
+    long_rows = int(long_stream.fit_time.size)
+    short_rows = min(QUADRATIC_PROBE_SHORT_ROWS, long_rows)
+
+    def _skipped(short_status: str, long_status: str) -> dict[str, Any]:
         return {
             "triggered": True,
             "status": "skipped",
-            "short_rows": QUADRATIC_PROBE_SHORT_ROWS,
-            "long_rows": QUADRATIC_PROBE_LONG_ROWS,
+            "short_rows": short_rows,
+            "long_rows": long_rows,
             "steps": QUADRATIC_PROBE_STEPS,
-            "short_status": run_short.status,
-            "long_status": run_long.status,
+            "short_status": short_status,
+            "long_status": long_status,
             "is_quadratic": False,
         }
-    ms_short = float(run_short.median_ms_per_origin)
-    ms_long = float(run_long.median_ms_per_origin)
+
+    work = Path(tempfile.mkdtemp(prefix="judge-scale-", dir=scratch_root()))
+    try:
+        run_dir = work / "program"
+        _fresh_copy(Path(program_dir).resolve(), run_dir)
+        (run_dir / SCALE_PROBE_RUNNER).write_text(_SCALE_PROBE_RUNNER_CODE, encoding="utf-8")
+        session = _JudgeSession(
+            run_dir,
+            work / "program.sb",
+            long_stream,
+            spec,
+            runtime,
+            limits=probe_limits,
+            step=step,
+            cancel=cancel,
+            model_context=model_context,
+            session_prefix="judge-scale",
+            watchdog_name="judge-scale-watchdog",
+            runner_script=SCALE_PROBE_RUNNER,
+        )
+        session.collect_stage_telemetry = False
+
+        stamps = iso(long_stream.time, step)
+        stage_rows = _rows(long_stream.values)
+        stage_seg_list: list[int] | None = (
+            [int(v) for v in _coerce_segment_id(long_stream.stage_segment_id).tolist()]
+            if long_stream.stage_segment_id is not None
+            else None
+        )
+        has_stage_future = bool(long_stream.future_columns and long_stream.stage_future is not None)
+
+        def _build_step_msg(pos: int) -> dict[str, Any]:
+            msg: dict[str, Any] = {"op": "step", "time": stamps[pos], "values": stage_rows[pos]}
+            if stage_seg_list is not None:
+                msg["segment_id"] = stage_seg_list[pos]
+            if has_stage_future:
+                assert long_stream.stage_future is not None
+                msg["future"] = _rows(long_stream.stage_future[pos])
+            return msg
+
+        def _build_set_history_msg(n_rows: int, *, final_phase: bool) -> dict[str, Any]:
+            msg: dict[str, Any] = {
+                "op": "set_history",
+                "columns": list(long_stream.columns),
+                "time": iso(long_stream.fit_time[-n_rows:], step),
+                "rows": _rows(long_stream.fit_values[-n_rows:]),
+                "stream": int(long_stream.time.size),
+                "final_phase": bool(final_phase),
+            }
+            if long_stream.fit_segment_id is not None:
+                msg["segment_id"] = [
+                    int(v) for v in _coerce_segment_id(long_stream.fit_segment_id[-n_rows:]).tolist()
+                ]
+            elif long_stream.stage_segment_id is not None:
+                msg["segment_id"] = [-1] * n_rows
+            return msg
+
+        def _run_phase(n_rows: int, *, final_phase: bool) -> tuple[str, list[float]]:
+            if not session.program.send(_build_set_history_msg(n_rows, final_phase=final_phase)):
+                session.status = "crashed"
+                return "crashed", []
+            h_rep = session.await_reply(probe_limits.fit_seconds, None)
+            session.stop_if_cancelled()
+            if h_rep is None:
+                session.status = "crashed"
+                return "crashed", []
+            if h_rep.get("op") == "timeout":
+                session.status = "timeout"
+                return "timeout", []
+            if h_rep.get("op") != "history_ok":
+                status = "error" if h_rep.get("op") == "error" else "crashed"
+                session.status = status
+                return status, []
+            phase_ms: list[float] = []
+            for pos in range(len(stage_rows)):
+                session.stop_if_cancelled()
+                tool_before = session.model_tool_seconds
+                step_t0 = time.monotonic()
+                if not session.program.send(_build_step_msg(pos)):
+                    session.status = "crashed"
+                    return "crashed", phase_ms
+                rep = session.await_reply(probe_limits.forecast_seconds, pos)
+                step_py_ms = max(
+                    0.0, (time.monotonic() - step_t0) - (session.model_tool_seconds - tool_before)
+                ) * 1000.0
+                if rep is None:
+                    session.status = "crashed"
+                    return "crashed", phase_ms
+                if rep.get("op") == "timeout":
+                    session.status = "timeout"
+                    return "timeout", phase_ms
+                if rep.get("op") == "error":
+                    session.status = "error"
+                    return "error", phase_ms
+                phase_ms.append(step_py_ms)
+            return "ok", phase_ms
+
+        short_status = "skipped"
+        long_status = "skipped"
+        short_ms: list[float] = []
+        long_ms: list[float] = []
+        fit_seconds: float | None = None
+        try:
+            session.program.send(session.build_start_msg(keep_fit_snapshot=True))
+            reply = session.await_reply(probe_limits.fit_seconds, None)
+            session.stop_if_cancelled()
+            if not reply or reply.get("op") != "ready":
+                fit_status = (
+                    "fit_failed"
+                    if reply and reply.get("op") == "error"
+                    else "fit_timeout"
+                    if reply
+                    else "crashed"
+                )
+                session.status = fit_status
+                short_status = fit_status
+                long_status = fit_status
+            else:
+                fit_seconds = float(reply.get("seconds", 0.0))
+                # 1-step warmup on the fitted model so cold-cache / lazy-import overhead does not skew timing.
+                warm_ok = True
+                if stage_rows:
+                    if not session.program.send(_build_step_msg(0)):
+                        session.status = "crashed"
+                        short_status = long_status = "crashed"
+                        warm_ok = False
+                    else:
+                        warm_rep = session.await_reply(probe_limits.forecast_seconds, 0)
+                        session.stop_if_cancelled()
+                        if warm_rep is None:
+                            session.status = "crashed"
+                            short_status = long_status = "crashed"
+                            warm_ok = False
+                        elif warm_rep.get("op") == "timeout":
+                            session.status = "timeout"
+                            short_status = long_status = "timeout"
+                            warm_ok = False
+                        elif warm_rep.get("op") == "error":
+                            session.status = "error"
+                            short_status = long_status = "error"
+                            warm_ok = False
+                if warm_ok:
+                    short_status, short_ms = _run_phase(short_rows, final_phase=False)
+                    if short_status == "ok":
+                        long_status, long_ms = _run_phase(long_rows, final_phase=True)
+        finally:
+            session.close()
+        session.finalize_status(fit_seconds)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    if short_status != "ok" or long_status != "ok" or not short_ms or not long_ms:
+        return _skipped(short_status, long_status)
+    ms_short = float(np.median(short_ms))
+    ms_long = float(np.median(long_ms))
     ratio = ms_long / max(ms_short, 0.05)
     is_quad = bool(math.isfinite(ratio) and ratio >= QUADRATIC_PROBE_RATIO_THRESHOLD)
     return {
         "triggered": True,
         "status": "ok",
-        "short_rows": QUADRATIC_PROBE_SHORT_ROWS,
-        "long_rows": QUADRATIC_PROBE_LONG_ROWS,
+        "short_rows": short_rows,
+        "long_rows": long_rows,
         "steps": QUADRATIC_PROBE_STEPS,
         "ms_short": round(ms_short, 3),
         "ms_long": round(ms_long, 3),
         "ratio": round(ratio, 3),
         "is_quadratic": is_quad,
+        "single_fit": True,
     }
 
 
