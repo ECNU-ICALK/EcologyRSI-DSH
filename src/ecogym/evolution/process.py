@@ -330,7 +330,11 @@ def _bootstrap_evolver_session(
         if selected_step is not None and selected_step.get("started_at")
         else (round_.get("started_at") if round_ is not None else view.get("started_at"))
     )
-    notes = list(round_.get("notes") or ()) if round_ is not None else []
+    notes = (
+        list(round_.get("notes") or ())
+        if round_ is not None and round_.get("notes")
+        else (list(selected_step.get("notes") or ()) if selected_step is not None else [])
+    )
     result: dict[str, Any] = {
         "run_id": view["run_id"],
         "generation": generation,
@@ -387,6 +391,23 @@ def evolver_session(view: dict[str, Any], generation: int, *, steps: bool = True
         if stage_entry is None:
             return None
         container = stage_entry
+    elif not round_.get("beam_evolvers"):
+        relay_with_evolver = [
+            item for item in round_.get("relay_stages") or ()
+            if item.get("evolver")
+        ]
+        if relay_with_evolver:
+            ev_stage = (round_.get("evolver") or {}).get("relay_stage")
+            matched_stage = (
+                next((item for item in relay_with_evolver if item.get("stage") == ev_stage), None)
+                if ev_stage is not None
+                else None
+            )
+            latest_stage = matched_stage if matched_stage is not None else max(
+                relay_with_evolver, key=lambda item: int(item.get("stage") or 0)
+            )
+            if latest_stage.get("beam_evolvers"):
+                container = latest_stage
     beam_list = list(container.get("beam_evolvers") or ())
     if branch is not None:
         if beam_list:
@@ -394,7 +415,10 @@ def evolver_session(view: dict[str, Any], generation: int, *, steps: bool = True
             if matched is None:
                 return None
             evolver = matched
-        elif container["evolver"].get("beam_branch") == branch or branch == 1:
+        elif (
+            container["evolver"].get("beam_branch") == branch
+            or (branch == 1 and container["evolver"].get("beam_branch") is None)
+        ):
             evolver = container["evolver"]
         else:
             return None

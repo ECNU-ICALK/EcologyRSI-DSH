@@ -60,7 +60,7 @@ import tempfile
 import threading
 import uuid
 import zipfile
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, is_dataclass, replace
 from datetime import UTC, datetime
@@ -273,7 +273,9 @@ def latest_programs(view: dict[str, Any], harness: str, *, until: int | None = N
     for round_ in view["rounds"]:  # in order: a later round replaces an earlier one, task by task
         if not round_.get("finished") or (until is not None and round_["generation"] > until):
             continue
-        is_inc_refresh = bool((round_.get("plan") or {}).get("incumbent_refresh_repeats"))
+        plan = round_.get("plan") or {}
+        is_inc_refresh = bool(plan.get("incumbent_refresh_repeats"))
+        refresh_tasks = plan.get("incumbent_refresh_tasks")
         here: dict[str, list[str]] = {}
         inc_only_tasks: set[str] = set()
         for entry in round_["episodes"]:
@@ -286,7 +288,10 @@ def latest_programs(view: dict[str, Any], harness: str, *, until: int | None = N
                 if entry.get("role") == "incumbent":
                     inc_only_tasks.add(tid)
         for tid, eps in here.items():
-            if is_inc_refresh and tid in inc_only_tasks and tid in found and len(eps) < len(found[tid]):
+            task_refreshed = is_inc_refresh or (
+                isinstance(refresh_tasks, Mapping) and tid in refresh_tasks
+            )
+            if task_refreshed and tid in inc_only_tasks and tid in found and len(eps) < len(found[tid]):
                 merged = list(found[tid])
                 seen = set(merged)
                 for ep in eps:
@@ -749,30 +754,35 @@ def holdout_leakage(ledger: Ledger, view: dict[str, Any], holdout_tasks: Sequenc
         return []
     run_id = view["run_id"]
     proposed_by: dict[str, list[str]] = {}
-    for event in ledger.events(kind="candidate_proposed"):
-        cand_dig = str(event.body.get("digest") or "")
-        if cand_dig and event.run_id != run_id:
+
+    def _record_proposed(cand_dig: str, src_run: str) -> None:
+        if cand_dig and src_run != run_id:
             runs = proposed_by.setdefault(cand_dig, [])
-            if event.run_id not in runs:
-                runs.append(event.run_id)
+            if src_run not in runs:
+                runs.append(src_run)
+
+    for event in ledger.events(kind="candidate_proposed"):
+        _record_proposed(str(event.body.get("digest") or ""), event.run_id)
     for event in ledger.events(kind="bootstrap_step_finished"):
         if event.run_id == run_id:
             continue
         for cand in (event.body.get("candidates") or ()):
-            if not isinstance(cand, dict):
-                continue
-            cand_dig = str(cand.get("digest") or "")
-            if cand_dig:
-                runs = proposed_by.setdefault(cand_dig, [])
-                if event.run_id not in runs:
-                    runs.append(event.run_id)
+            if isinstance(cand, Mapping):
+                _record_proposed(str(cand.get("digest") or ""), event.run_id)
         grad_cand = event.body.get("graduated_candidate")
-        if isinstance(grad_cand, dict):
-            grad_dig = str(grad_cand.get("digest") or "")
-            if grad_dig:
-                runs = proposed_by.setdefault(grad_dig, [])
-                if event.run_id not in runs:
-                    runs.append(event.run_id)
+        if isinstance(grad_cand, Mapping):
+            _record_proposed(str(grad_cand.get("digest") or ""), event.run_id)
+    for event in ledger.events(kind="relay_stage_planned"):
+        if event.run_id == run_id:
+            continue
+        for cand in (event.body.get("candidates") or ()):
+            if isinstance(cand, Mapping) and not cand.get("carried_leader"):
+                _record_proposed(str(cand.get("digest") or ""), event.run_id)
+    for event in ledger.events(kind="candidate_rejected"):
+        if event.run_id == run_id:
+            continue
+        if event.body.get("status") in ("local_pruned", "budget_capped"):
+            _record_proposed(str(event.body.get("digest") or ""), event.run_id)
     seed_info_cache: dict[str, tuple[str | None, str | None]] = {}
 
     def _run_seed_info(src_run: str) -> tuple[str | None, str | None]:
@@ -998,7 +1008,11 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
             else:
                 jobs.append((label, harness, task, key))
 
+    stop_event = cancel if cancel is not None else threading.Event()
+
     def run(job: tuple[str, str, Any, str]) -> tuple[str, str, dict[str, Any]]:
+        if stop_event.is_set():
+            raise Cancelled("the verification was cancelled")
         key = job[3]
         with _stage_lock(ecogym_home() / "verifications" / "holdout-exposures" / f"{key}.lock", run_id, HOLDOUT):
             return run_claimed(job)
@@ -1016,7 +1030,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
 
     def run_claimed(job: tuple[str, str, Any, str]) -> tuple[str, str, dict[str, Any]]:
         label, harness, task, key = job
-        if cancel is not None and cancel.is_set():
+        if stop_event.is_set():
             raise Cancelled("the verification was cancelled")
         with Ledger(ledger_path) as ledger:  # claimed right before the episode, so a claim soon has an attempt
             if not ledger.claim_exposure(key, task=task.id, stage=HOLDOUT, method=harness, run_id=run_id):
@@ -1062,7 +1076,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                                              "exposure": key, "attempt": attempt,
                                              **({"require_probes": True} if req_probes else {})})
             try:
-                ep_kwargs: dict[str, Any] = {"bench": benches[task.id], "cancel": cancel}
+                ep_kwargs: dict[str, Any] = {"bench": benches[task.id], "cancel": stop_event}
                 if model_context is not None:
                     ep_kwargs["model_context"] = model_context
                 result = run_episode(episode, ledger_path, **ep_kwargs)
@@ -1090,8 +1104,16 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
 
     try:
         with ThreadPoolExecutor(max_workers=concurrency or config.concurrency, thread_name_prefix="holdout") as pool:
-            for label, task_id, entry in pool.map(run, jobs):
-                results[label][task_id] = entry
+            futures = [pool.submit(run, job) for job in jobs]
+            try:
+                for future in futures:
+                    label, task_id, entry = future.result()
+                    results[label][task_id] = entry
+            except BaseException:
+                stop_event.set()
+                for future in futures:
+                    future.cancel()
+                raise
         evaluations: dict[str, dict[str, tuple[Evaluation, ...]]] = {}
         missing = []
         for label, by_task in results.items():
@@ -1115,7 +1137,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
             benches,
             config,
             model_context=model_context,
-            cancel=cancel,
+            cancel=stop_event,
         )
     finally:
         if model_context is not None:

@@ -1436,7 +1436,7 @@ class Evolution:
             else:
                 if rid and not self._run_model_context.run_id:
                     self._run_model_context.run_id = rid
-                if generation is not None and int(generation) != self._run_model_context.generation:
+                if generation is not None and int(generation) > self._run_model_context.generation:
                     self._run_model_context.reset_generation(int(generation))
             return self._run_model_context
 
@@ -1585,10 +1585,10 @@ class Evolution:
                 raise ValueError("the approved method registry differs from the one this run started with")
             if resumed:  # checks an interruption cut short, or that failed, are tried again once per resume
                 resumed = False
-                self._watch(run_id, view)
                 from .verify import unchecked
 
                 self._check_adoptions(run_id, unchecked(view))
+            self._watch(run_id, view)
             state = self.state(view)
             if state.generation > self.config.generations:
                 return None
@@ -1612,10 +1612,11 @@ class Evolution:
             self._round(run_id, view, state)
 
     def _watch(self, run_id: str, view: dict[str, Any]) -> None:
-        """A gate for each model the run was started with: its agents' (pinned, or the seed's) and the evolver's.
+        """A gate for each model the run uses: its agents' (pinned, or the current incumbent's) and the evolver's.
         Sessions on another model (a candidate that names its own) retry as before, without waiting."""
 
-        for key in run_models(self.config, view["seed"]["digest"]):
+        active_harness = view.get("incumbent") or view["seed"]["digest"]
+        for key in run_models(self.config, active_harness):
             if key not in self._gates:
                 self._gates[key] = ServiceGate(key, self.config.outage_minutes * 60,
                                                lambda kind, body: self._log(run_id, kind, body))
@@ -2555,7 +2556,10 @@ class Evolution:
                 try:
                     for fut in as_completed(futures):
                         fut.result()
-                except Cancelled:
+                except BaseException:
+                    cancel_ev = getattr(self, "cancel", None)
+                    if cancel_ev is not None:
+                        cancel_ev.set()
                     for fut in futures:
                         fut.cancel()
                     raise
@@ -2716,7 +2720,10 @@ class Evolution:
                     try:
                         for fut in as_completed(futures):
                             fut.result()
-                    except Cancelled:
+                    except BaseException:
+                        cancel_ev = getattr(self, "cancel", None)
+                        if cancel_ev is not None:
+                            cancel_ev.set()
                         for pending_fut in futures:
                             pending_fut.cancel()
                         raise
@@ -3314,11 +3321,11 @@ class Evolution:
                     (c["harness"], "candidate", c["name"]) for c in valid_cands
                 ]
                 entries = self._fast_track_templates(
-                    run_id, 0, boot_jobs, snapshot, step_plan_id, bootstrap_step=step, notify=False,
+                    run_id, 1, boot_jobs, snapshot, step_plan_id, bootstrap_step=step, notify=False,
                 )
                 shared_probe_cache = (
                     self._prefetch_round_v2_metadata(
-                        run_id, 0, valid_cands, entries, incumbent_harness=incumbent
+                        run_id, 1, valid_cands, entries, incumbent_harness=incumbent
                     )
                     if any(usable(e) for e in entries)
                     else {}
@@ -3351,7 +3358,7 @@ class Evolution:
                         their_evals = tuple(self._evaluation(e) for e in theirs)
                         v2_meta = self._task_pair_v2_metadata(
                             task, own, own_evals, cand.get("harness"),
-                            run_id=run_id, generation=0, incumbent_entries=theirs,
+                            run_id=run_id, generation=1, incumbent_entries=theirs,
                             shared_probe_cache=shared_probe_cache,
                         )
                         sc = float(sum(ev.score() for ev in own_evals) / len(own_evals))
@@ -4493,8 +4500,15 @@ class Evolution:
 
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="template-attribution") as pool:
             futures = {key: pool.submit(replay, *item) for key, item in pending.items()}
-            for key, future in futures.items():
-                references[key].update(future.result())
+            try:
+                for key, future in futures.items():
+                    references[key].update(future.result())
+            except BaseException:
+                if getattr(self, "cancel", None) is not None:
+                    self.cancel.set()
+                for future in futures.values():
+                    future.cancel()
+                raise
 
     def _public_reference(self, research: dict[str, Any] | None, entries: list[dict[str, Any]],
                           adopted: str | None) -> dict[str, Any] | None:
@@ -5613,7 +5627,14 @@ class Evolution:
                         pool.submit(_run_safe, idx, p_info, quota)
                         for idx, (p_info, quota) in enumerate(branch_plan)
                     ]
-                    outcomes = [future.result() for future in futures]
+                    try:
+                        outcomes = [future.result() for future in futures]
+                    except BaseException:
+                        if getattr(self, "cancel", None) is not None:
+                            self.cancel.set()
+                        for future in futures:
+                            future.cancel()
+                        raise
             else:
                 outcomes = [_run_safe(idx, p_info, quota) for idx, (p_info, quota) in enumerate(branch_plan)]
         finally:
@@ -6035,6 +6056,9 @@ class Evolution:
         for prev in completed_stages:
             for prev_cand in prev.get("candidates") or ():
                 if isinstance(prev_cand, Mapping):
+                    prev_beh = prev_cand.get("behavior")
+                    if prev_beh:
+                        seen.add(str(prev_beh))
                     seen_fps.update(_candidate_fp_keys(
                         prev_cand,
                         template_only=bool(prev_cand.get("template_only")),
@@ -6351,6 +6375,15 @@ class Evolution:
                 stage_tasks = [task_by_id[tid] for tid in saved.get("tasks") or () if tid in task_by_id]
                 stage_found = [{**cand, "harness": resolve(cand["digest"])} for cand in saved.get("candidates") or ()
                                if cand.get("digest")]
+                for item in stage_found:
+                    if not item.get("carried_leader"):
+                        stage_seen.add(str(item.get("behavior") or behavior_digest(item["harness"])))
+                        stage_seen_fps.update(_candidate_fp_keys(
+                            item,
+                            harness=item["harness"],
+                            template_only=bool(item.get("template_only")),
+                            fast_track_mode=stage_ft_mode,
+                        ))
             else:
                 stage_minutes = effective_stage_minutes(
                     config.evolver_minutes, total_stages, stage, front_load=front_load_s1
@@ -6367,6 +6400,9 @@ class Evolution:
                 generation, stage_found, completed_stages, self.view(run_id),
                 stage_tasks=stage_tasks, incumbent_baseline=baseline,
             )
+            stage_gates = getattr(getattr(self, "suite", None), "gates", None)
+            stage_min_delta = getattr(stage_gates, "min_delta", None)
+            stage_task_cap = getattr(stage_gates, "task_cap", None)
             if not stage_found:
                 stage_entries: list[dict[str, Any]] = []
                 ranked: list[dict[str, Any]] = []
@@ -6379,12 +6415,11 @@ class Evolution:
                     tasks=stage_tasks, relay_stage=stage,
                 )
                 _require_replies(stage_entries)
-                stage_gates = getattr(getattr(self, "suite", None), "gates", None)
                 ranked = rank_stage_candidates(
                     stage_found, stage_entries, stage_tasks,
                     incumbent_baseline=baseline,
-                    min_delta=getattr(stage_gates, "min_delta", None),
-                    task_cap=getattr(stage_gates, "task_cap", None),
+                    min_delta=stage_min_delta,
+                    task_cap=stage_task_cap,
                 )
             else:
                 need_inc_tasks = [task for task in stage_tasks if task.id not in baseline]
@@ -6393,13 +6428,12 @@ class Evolution:
                     stage_tasks, need_inc_tasks, snapshot, stage_plan_id,
                 )
                 _require_replies(stage_entries)
-                stage_gates = getattr(getattr(self, "suite", None), "gates", None)
                 ranked = rank_stage_candidates(
                     stage_found, stage_entries, stage_tasks,
                     incumbent_baseline=baseline,
                     incumbent_prior_scores=prior_inc_scores or None,
-                    min_delta=getattr(stage_gates, "min_delta", None),
-                    task_cap=getattr(stage_gates, "task_cap", None),
+                    min_delta=stage_min_delta,
+                    task_cap=stage_task_cap,
                 )
 
             allow_ss = stage < total_stages
@@ -6408,6 +6442,8 @@ class Evolution:
                 fallback_digest=starting.digest,
                 fallback_label=starting_label,
                 allow_stepping_stone=allow_ss,
+                min_delta=stage_min_delta,
+                task_cap=stage_task_cap,
             )
             if config.beam_width > 1:
                 stage_elites = pick_stage_elites(
@@ -6415,6 +6451,8 @@ class Evolution:
                     k=config.beam_width,
                     fallback_elites=stage_elites,
                     allow_stepping_stone=allow_ss,
+                    min_delta=stage_min_delta,
+                    task_cap=stage_task_cap,
                 )
             stage_body = {
                 "generation": generation, "stage": stage, "total_stages": total_stages,
@@ -6432,6 +6470,13 @@ class Evolution:
             for item in stage_found:
                 if not item.get("carried_leader"):
                     extra_archived[str(item.get("label") or item["name"])] = item["harness"]
+                    stage_seen.add(str(item.get("behavior") or behavior_digest(item["harness"])))
+                    stage_seen_fps.update(_candidate_fp_keys(
+                        item,
+                        harness=item["harness"],
+                        template_only=bool(item.get("template_only")),
+                        fast_track_mode=stage_ft_mode,
+                    ))
             if leader.get("advanced") and leader.get("digest"):
                 starting = resolve(leader["digest"])
                 starting_label = str(leader.get("label") or leader.get("name") or starting.name)
@@ -6690,6 +6735,8 @@ class Evolution:
         ft_probe_lock = threading.Lock()
 
         def run_one(item: tuple[Harness, str, str | None, TaskSpec]) -> dict[str, Any]:
+            if getattr(self, "cancel", None) is not None and self.cancel.is_set():
+                raise Cancelled("the run was cancelled")
             harness, role, name, task = item
             label = "incumbent" if role == "incumbent" else str(name)
             ep_id = f"fast:{tag}-{gen_part}-{label}-{digest([task.id, harness.digest])[:8]}"
@@ -6826,7 +6873,15 @@ class Evolution:
 
         with ThreadPoolExecutor(max_workers=min(self.config.concurrency, max(1, len(work_items))),
                                 thread_name_prefix="fast-track") as pool:
-            return list(pool.map(run_one, work_items))
+            futures = [pool.submit(run_one, item) for item in work_items]
+            try:
+                return [future.result() for future in futures]
+            except BaseException:
+                if getattr(self, "cancel", None) is not None:
+                    self.cancel.set()
+                for future in futures:
+                    future.cancel()
+                raise
 
     def _relay_stage_fast_track(
         self,
@@ -6956,11 +7011,12 @@ class Evolution:
             stage_text = f"接力{relay_stage}" if relay_stage is not None else ""
             who = "在任" if role == "incumbent" else f"候选{name}"
             label = f"{run_id} 第{generation}代{stage_text} {who} {task.id}"
+            req_probes = bool(getattr(getattr(self.suite, "gates", None), "require_probes", False))
             config = EpisodeConfig(
                 task=task.id, harness=harness.digest, minutes=self.config.minutes, tokens=self.config.tokens,
                 model=self.config.model, reasoning_effort=active_effort, label=label, limits=self.config.limits,
                 timeouts=self.config.timeouts, expert_until=snapshot.until, local_selection=self.config.local_selection,
-                require_probes=bool(getattr(getattr(self.suite, "gates", None), "require_probes", False)),
+                require_probes=req_probes,
                 min_probe_pass_rate=getattr(getattr(self.suite, "gates", None), "min_probe_pass_rate", None),
                 model_tools_enabled=self._model_tools_enabled(),
                 model_acquire_enabled=bool(getattr(self.config, "model_acquire_enabled", True)),
@@ -6972,7 +7028,8 @@ class Evolution:
                 model_max_trains_per_gen=int(getattr(self.config, "model_max_trains_per_gen", 4)),
                 context={"evolution": run_id, "generation": generation, "role": role, "candidate": name,
                          "replicate": replicate, "attempt": attempt, "round_plan": plan_id,
-                         **({"relay_stage": relay_stage} if relay_stage is not None else {})},
+                         **({"relay_stage": relay_stage} if relay_stage is not None else {}),
+                         **({"require_probes": True} if req_probes else {})},
             )
             model_context = self._ensure_model_context(run_id, generation=generation)
             recheck_down = False

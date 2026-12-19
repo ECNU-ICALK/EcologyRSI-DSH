@@ -301,6 +301,16 @@ def _min_paired_tasks(total_tasks: int) -> int:
     return (int(total_tasks) // 2) + 1 if int(total_tasks) > 0 else 1
 
 
+def _coalesce_min_delta(value: float | None) -> float:
+    parsed = finite_float(value)
+    return max(0.0, parsed if parsed is not None else DEFAULT_MIN_DELTA)
+
+
+def _coalesce_task_cap(value: float | None) -> float:
+    parsed = finite_float(value)
+    return max(1e-9, parsed if parsed is not None else DEFAULT_TASK_CAP)
+
+
 def _relay_beats_incumbent(
     *,
     paired: int,
@@ -310,8 +320,8 @@ def _relay_beats_incumbent(
     robust_delta: float | None,
     total_tasks: int = 0,
     min_delta: float | None = None,
-    practical_delta: float = DEFAULT_MIN_DELTA,
-    task_cap: float = DEFAULT_TASK_CAP,
+    practical_delta: float | None = DEFAULT_MIN_DELTA,
+    task_cap: float | None = DEFAULT_TASK_CAP,
 ) -> bool:
     """Whether a relay screening candidate shows credible net improvement over incumbent.
 
@@ -330,8 +340,8 @@ def _relay_beats_incumbent(
     if hl_delta is not None and hl_delta <= 0.0:
         return False
     if paired >= 4:
-        eff_min = max(0.0, float(practical_delta))
-        eff_cap = max(1e-9, float(task_cap))
+        eff_min = _coalesce_min_delta(practical_delta)
+        eff_cap = _coalesce_task_cap(task_cap)
         tail_tol = min(TAIL_TOLERANCE, 0.1 * eff_cap)
         if min_delta is not None:
             loss = max(0.0, -float(min_delta) - tail_tol)
@@ -365,12 +375,13 @@ def rank_stage_candidates(
     *,
     incumbent_baseline: Mapping[str, float] | None = None,
     incumbent_prior_scores: Mapping[str, Sequence[float]] | None = None,
-    min_delta: float = DEFAULT_MIN_DELTA,
-    task_cap: float = DEFAULT_TASK_CAP,
+    min_delta: float | None = DEFAULT_MIN_DELTA,
+    task_cap: float | None = DEFAULT_TASK_CAP,
 ) -> list[dict[str, Any]]:
     """Score and rank one relay stage's candidates by paired delta against the incumbent on ``tasks``."""
 
-    practical_delta = max(0.0, float(min_delta))
+    practical_delta = _coalesce_min_delta(min_delta)
+    eff_cap = _coalesce_task_cap(task_cap)
     task_ids = [task.id for task in tasks]
     inc_scores: dict[str, list[float]] = {}
     cand_scores: dict[tuple[str, str], list[float]] = {}
@@ -456,7 +467,7 @@ def rank_stage_candidates(
             total_tasks=len(task_ids),
             min_delta=min_task_delta,
             practical_delta=practical_delta,
-            task_cap=task_cap,
+            task_cap=eff_cap,
         )
         ranked.append({
             "name": name,
@@ -508,8 +519,8 @@ def _finite_or_ninf(value: Any) -> float:
 def _relay_stepping_stone(
     row: Mapping[str, Any],
     *,
-    practical_delta: float = DEFAULT_MIN_DELTA,
-    task_cap: float = DEFAULT_TASK_CAP,
+    practical_delta: float | None = DEFAULT_MIN_DELTA,
+    task_cap: float | None = DEFAULT_TASK_CAP,
 ) -> bool:
     """Whether a sub-threshold Stage-1 candidate is still viable as an intermediate stepping stone to Stage 2.
 
@@ -529,8 +540,8 @@ def _relay_stepping_stone(
     min_paired = max(2, _min_paired_tasks(total_tasks)) if total_tasks > 0 else 2
     if paired < min_paired or better < paired / 2.0:
         return False
-    min_mean = SPLIT_MIN_DELTA_SHARE * max(0.0, float(practical_delta))
-    max_loss = STEPPING_STONE_LOSS_CAP_MULT * max(1e-9, float(task_cap))
+    min_mean = SPLIT_MIN_DELTA_SHARE * _coalesce_min_delta(practical_delta)
+    max_loss = STEPPING_STONE_LOSS_CAP_MULT * _coalesce_task_cap(task_cap)
     if mean_d is None or mean_d < min_mean:
         return False
     if hl_d is None or hl_d <= 0.0:
@@ -544,6 +555,8 @@ def pick_stage_elites(
     k: int = 1,
     fallback_elites: Sequence[Mapping[str, Any]] = (),
     allow_stepping_stone: bool = False,
+    min_delta: float | None = DEFAULT_MIN_DELTA,
+    task_cap: float | None = DEFAULT_TASK_CAP,
 ) -> list[dict[str, Any]]:
     """Choose up to ``k`` distinct advancing stage elites (``beats_incumbent``) for the next relay stage.
 
@@ -588,7 +601,10 @@ def pick_stage_elites(
         if len(chosen) >= limit:
             break
     if not chosen and allow_stepping_stone:
-        stepping = [row for row in ranked if _relay_stepping_stone(row)]
+        stepping = [
+            row for row in ranked
+            if _relay_stepping_stone(row, practical_delta=min_delta, task_cap=task_cap)
+        ]
         if stepping:
             best_ss = max(
                 stepping,
@@ -693,6 +709,8 @@ def pick_stage_leader(
     fallback_digest: str,
     fallback_label: str,
     allow_stepping_stone: bool = False,
+    min_delta: float | None = DEFAULT_MIN_DELTA,
+    task_cap: float | None = DEFAULT_TASK_CAP,
 ) -> dict[str, Any]:
     """Choose the next relay stage's starting harness: advance on ``beats_incumbent`` (or stepping stone if allowed)."""
 
@@ -701,6 +719,8 @@ def pick_stage_leader(
         k=1,
         fallback_elites=[{"digest": fallback_digest, "label": fallback_label, "behavior": None}],
         allow_stepping_stone=allow_stepping_stone,
+        min_delta=min_delta,
+        task_cap=task_cap,
     )
     return elites[0]
 
@@ -722,8 +742,8 @@ def select_finalists(
     stage_records: Sequence[Mapping[str, Any]],
     *,
     limit: int,
-    min_delta: float = DEFAULT_MIN_DELTA,
-    task_cap: float = DEFAULT_TASK_CAP,
+    min_delta: float | None = DEFAULT_MIN_DELTA,
+    task_cap: float | None = DEFAULT_TASK_CAP,
 ) -> list[dict[str, Any]]:
     """Select up to ``limit`` best distinct candidates across all completed relay stages for the final gate.
 
@@ -743,8 +763,8 @@ def select_finalists(
 
     if limit <= 0:
         return []
-    eff_min = max(0.0, float(min_delta))
-    eff_cap = max(1e-9, float(task_cap))
+    eff_min = _coalesce_min_delta(min_delta)
+    eff_cap = _coalesce_task_cap(task_cap)
     neg_offset_cap = -SINGLE_ANCHOR_NEG_OFFSET_CAP_MULT * eff_cap
     merged: dict[str, dict[str, Any]] = {}
     final_stage = max((int(sr.get("stage") or 0) for sr in stage_records), default=0)
@@ -905,6 +925,22 @@ def select_finalists(
             if stage_num == final_stage:
                 final_stage_deltas[key] = (st_beats, float(row_signal))
 
+    def _expected_stage_tasks(cand_key: str, seen_stages: Sequence[int]) -> int:
+        if not seen_stages:
+            return 0
+        if all(s in stage_task_sets for s in seen_stages):
+            union_tasks: set[str] = set()
+            for s in seen_stages:
+                union_tasks.update(stage_task_sets[s])
+            return len(union_tasks)
+        union_tasks = set()
+        missing_extra = 0
+        for s in seen_stages:
+            known_s = stage_task_sets.get(s) or stage_inferred_tasks.get(s) or set()
+            union_tasks.update(known_s)
+            missing_extra += max(0, stage_total_tasks.get((cand_key, s), 0) - len(known_s))
+        return len(union_tasks) + missing_extra
+
     # Determine whether any candidate actually verified on final_stage already beats incumbent (either on
     # final_stage alone or across its merged stages, e.g. a Stage-1+Stage-2 carried leader).
     has_verified_final_viable = any(b for b, _ in final_stage_deltas.values())
@@ -924,10 +960,7 @@ def select_finalists(
                     if (_hl is not None and _mn is not None)
                     else _m
                 )
-                _exp = sum(
-                    len(stage_task_sets.get(s) or stage_inferred_tasks.get(s) or ())
-                    for s in _bucket["stages_seen"]
-                )
+                _exp = _expected_stage_tasks(_bkey, _bucket["stages_seen"])
                 if _m is not None and _m > 0.0 and _relay_beats_incumbent(
                     paired=_p,
                     better=_b,
@@ -1108,22 +1141,7 @@ def select_finalists(
                 if (hl_merged is not None and min_merged is not None)
                 else robust_norm_delta
             )
-            seen_stages = bucket["stages_seen"]
-            if seen_stages and all(s in stage_task_sets for s in seen_stages):
-                union_tasks: set[str] = set()
-                for s in seen_stages:
-                    union_tasks.update(stage_task_sets[s])
-                expected_total = len(union_tasks)
-            elif seen_stages:
-                union_tasks = set()
-                missing_extra = 0
-                for s in seen_stages:
-                    known_s = stage_task_sets.get(s) or stage_inferred_tasks.get(s) or set()
-                    union_tasks.update(known_s)
-                    missing_extra += max(0, stage_total_tasks.get((key, s), 0) - len(known_s))
-                expected_total = len(union_tasks) + missing_extra
-            else:
-                expected_total = 0
+            expected_total = _expected_stage_tasks(key, bucket["stages_seen"])
             beats = _relay_beats_incumbent(
                 paired=paired,
                 better=better,

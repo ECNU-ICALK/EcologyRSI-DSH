@@ -69,6 +69,13 @@ EVENT_KINDS = frozenset({
 })
 SCORED_STATUSES = ("finished", "timeout")  # the agent ran; its submission counts, whatever its quality
 AFTER_FINISH = frozenset({"holdout_verified", "sealed_task", "sealed_verified", "adoption_checked"})
+_EVOLVER_SIDE_FIELDS = {
+    "evolver_note": "notes",
+    "evolver_screen": "screens",
+    "evolver_model_trained": "model_artifacts",
+    "evolver_model_train_failed": "model_train_failures",
+    "evolver_resource_acquired": "acquired_resources",
+}
 
 
 def _record_beam_evolver(container: dict[str, Any], body: dict[str, Any]) -> None:
@@ -125,6 +132,7 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
         "last_seq": events[-1].seq,
     }
     current: dict[str, Any] | None = None
+    current_bootstrap: dict[str, Any] | None = None
     pending: dict[str, Any] | None = None  # the current round's adoption, applied when the round finishes
     waiting_by_model: dict[str, dict[str, Any]] = {}
     for event in events[1:]:
@@ -216,6 +224,11 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                     "inc_agent_score": body.get("inc_agent_score"),
                     "inc_tpl_score": body.get("inc_tpl_score"),
                     "evolver": None,
+                    "notes": [],
+                    "screens": [],
+                    "model_artifacts": [],
+                    "model_train_failures": [],
+                    "acquired_resources": [],
                     "candidates": [],
                     "episodes": [],
                     "frontier": list(body.get("frontier") or []),
@@ -236,6 +249,7 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                     "finished": False,
                 })
                 existing.pop("finished_at", None)
+            current_bootstrap = existing
             if isinstance(body.get("frontier"), list):
                 view["bootstrap_frontier"] = list(body["frontier"])
             continue
@@ -247,6 +261,11 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                     "step": step_num,
                     "started_at": event.at,
                     "evolver": None,
+                    "notes": [],
+                    "screens": [],
+                    "model_artifacts": [],
+                    "model_train_failures": [],
+                    "acquired_resources": [],
                 }
                 view["bootstrap_steps"].append(existing)
             existing.update({
@@ -304,6 +323,7 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             view["bootstrap_evolvers"].append(body)
             continue
         if event.kind == "round_started":
+            current_bootstrap = None
             waiting_by_model.clear()
             view.pop("waiting", None)
             view.pop("waiting_models", None)
@@ -327,30 +347,19 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                        **({"bootstrap_graduation": True} if body.get("bootstrap_graduation") else {})}
             pending = None
             view["rounds"].append(current)
-        elif event.kind == "evolver_note":
-            view["notes"].append({"at": event.at, **body})
-            if current is not None:
-                current["notes"].append({"at": event.at, **body})
-        elif event.kind == "evolver_screen":
+        elif event.kind in _EVOLVER_SIDE_FIELDS:
+            field = _EVOLVER_SIDE_FIELDS[event.kind]
             entry = {"at": event.at, **body}
-            view["screens"].append(entry)
-            if current is not None:
-                current["screens"].append(entry)
-        elif event.kind == "evolver_model_trained":
-            entry = {"at": event.at, **body}
-            view["model_artifacts"].append(entry)
-            if current is not None:
-                current.setdefault("model_artifacts", []).append(entry)
-        elif event.kind == "evolver_model_train_failed":
-            entry = {"at": event.at, **body}
-            view["model_train_failures"].append(entry)
-            if current is not None:
-                current.setdefault("model_train_failures", []).append(entry)
-        elif event.kind == "evolver_resource_acquired":
-            entry = {"at": event.at, **body}
-            view["acquired_resources"].append(entry)
-            if current is not None:
-                current.setdefault("acquired_resources", []).append(entry)
+            view[field].append(entry)
+            ev_gen = body.get("generation")
+            if (
+                current is not None
+                and not current["finished"]
+                and (ev_gen is None or ev_gen == current["generation"])
+            ):
+                current.setdefault(field, []).append(entry)
+            elif current_bootstrap is not None:
+                current_bootstrap.setdefault(field, []).append(entry)
         elif event.kind == "expert_question":
             view["questions"].append({"id": f"{event.run_id}#{event.seq}", "at": event.at, **body})
         elif current is None:
@@ -473,16 +482,30 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
     boot_steps_with_ev = [
         dict(st) for st in (view.get("bootstrap_steps") or ()) if isinstance(st, Mapping) and st.get("evolver")
     ]
+    boot_side_entries: dict[str, list[dict[str, Any]]] = {
+        field: [
+            item
+            for st in (view.get("bootstrap_steps") or ())
+            if isinstance(st, Mapping)
+            for item in (st.get(field) or ())
+        ]
+        for field in _EVOLVER_SIDE_FIELDS.values()
+    }
     for round_ in view["rounds"]:
         round_["candidates"] = [round_["candidates"][name] for name in sorted(round_["candidates"])]
         is_boot_grad = bool(
             round_.get("bootstrap_graduation")
             or (round_.get("plan") or {}).get("bootstrap_graduation")
         )
-        if is_boot_grad and boot_evolvers and not round_.get("bootstrap_evolvers"):
-            round_["bootstrap_evolvers"] = list(boot_evolvers)
-            if boot_steps_with_ev and not round_.get("bootstrap_steps"):
-                round_["bootstrap_steps"] = list(boot_steps_with_ev)
+        if is_boot_grad:
+            if boot_evolvers and not round_.get("bootstrap_evolvers"):
+                round_["bootstrap_evolvers"] = list(boot_evolvers)
+                if boot_steps_with_ev and not round_.get("bootstrap_steps"):
+                    round_["bootstrap_steps"] = list(boot_steps_with_ev)
+            for field, items in boot_side_entries.items():
+                if items:
+                    existing_items = list(round_.get(field) or ())
+                    round_[field] = [*items, *existing_items]
         if research := round_research(round_):
             round_["method_research"] = research
     return view

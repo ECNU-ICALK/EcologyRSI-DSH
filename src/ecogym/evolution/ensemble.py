@@ -200,10 +200,13 @@ def ensemble_scores(
     fast_latest: dict[tuple[str, str], dict[str, Any]] = {}
     seen_eps: set[str] = set()
     for round_ in view["rounds"]:
-        entries = list(round_.get("episodes") or ())
+        if round_.get("finished") is False:
+            continue
+        entries: list[dict[str, Any]] = []
         if include_fast_track:
             for stage in round_.get("relay_stages") or ():
                 entries.extend(stage.get("episodes") or ())
+        entries.extend(round_.get("episodes") or ())
         for entry in entries:
             if entry.get("reused"):
                 continue
