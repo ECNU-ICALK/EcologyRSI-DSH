@@ -114,6 +114,8 @@ class Session:
     degenerate_aborts: int = 0  # SSE streams or tool-call loops terminated due to degenerate model repetition
     token_budget_refused: bool = False  # True when gateway refused calls due to session token budget exhaustion
     tool_loop_aborted: bool = False  # True when cross-turn repetitive/no-op tool-call breaker tripped
+    mcp_tools_missing: bool = False  # True when turn-1 gateway preflight saw zero required mcp__ecogym__* tools
+    termination_reason: str = ""  # finished|wall_timeout|token_budget_exhausted|tool_loop_aborted|mcp_tools_missing|...
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -692,6 +694,12 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
             mcp_log.flush()
 
     gateway.search_enabled = agent.web_search and not web_search_disabled()
+    if (
+        tools
+        and hasattr(gateway, "require_mcp_tools")
+        and getattr(gateway, "_require_mcp_tools_explicit", None) is not False
+    ):
+        gateway.require_mcp_tools = True
     gateway.start()
     mcp = McpServer(tools, token=secrets.token_urlsafe(24), log=log_call).start()
     exit_code, killed, continuations = None, False, 0
@@ -768,7 +776,8 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                 if (follow_up is not None and not killed and exit_code == 0 and gateway.answered
                         and not getattr(gateway, "deadline_refused", False)
                         and not getattr(gateway, "token_budget_refused", False)
-                        and not getattr(gateway, "tool_loop_aborted", False)):
+                        and not getattr(gateway, "tool_loop_aborted", False)
+                        and not getattr(gateway, "mcp_tools_missing", False)):
                     stdout.flush()
                     reply = _tail(stdout_path, offset)  # this session's reply, at most its last TAIL_BYTES
                     text = follow_up(continuations + 1, reply[-3000:])
@@ -813,18 +822,33 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
     lost_seconds = round(float(lost_fn(stalled_until)), 1) if callable(lost_fn) else stalled_seconds
     budget_refused = bool(getattr(gateway, "token_budget_refused", False))
     tool_loop_aborted = bool(getattr(gateway, "tool_loop_aborted", False))
-    timed_out = (
+    mcp_tools_missing = bool(getattr(gateway, "mcp_tools_missing", False))
+    wall_timed_out = (
         killed
         or bool(getattr(gateway, "deadline_refused", False))
-        or budget_refused
-        or tool_loop_aborted
         or (gateway.refused > 0 and ended >= final_deadline)
     )
+    timed_out = wall_timed_out or budget_refused or tool_loop_aborted
     # not one call entered the gateway (``calls_started`` counts those still unrecorded when it closed), and none
     # was refused: whether the agent failed, exited cleanly or ran out its time, no provider was involved
     crashed = cancelled is None and gateway.calls_started == 0 and gateway.refused == 0
-    status = ("interrupted" if cancelled is not None else "error" if crashed
-              else "infra_failed" if gateway.answered == 0 else "timeout" if timed_out else "finished")
+    status = (
+        "interrupted" if cancelled is not None
+        else "error" if crashed
+        else "infra_failed" if (mcp_tools_missing or gateway.answered == 0)
+        else "timeout" if timed_out
+        else "finished"
+    )
+    termination_reason = (
+        "interrupted" if cancelled is not None
+        else "agent_crashed" if crashed
+        else "mcp_tools_missing" if mcp_tools_missing
+        else "no_model_reply" if gateway.answered == 0
+        else "tool_loop_aborted" if tool_loop_aborted
+        else "token_budget_exhausted" if budget_refused
+        else "wall_timeout" if wall_timed_out
+        else "finished"
+    )
     final_text = _tail(stdout_path)[-8000:]
     session = Session(status=status, exit_code=exit_code, killed=killed, seconds=round(time.time() - started, 1),
                       tokens=gateway.tokens, metered_tokens=gateway.metered, llm_calls=gateway.calls,
@@ -842,7 +866,9 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                       unsettled=unsettled,
                       degenerate_aborts=gateway.degenerate_aborts,
                       token_budget_refused=budget_refused,
-                      tool_loop_aborted=tool_loop_aborted)
+                      tool_loop_aborted=tool_loop_aborted,
+                      mcp_tools_missing=mcp_tools_missing,
+                      termination_reason=termination_reason)
     if cancelled is not None:
         cancelled.session = session
         raise cancelled

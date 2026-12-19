@@ -1170,10 +1170,19 @@ def build_joint_future_probe_scenario(
             parts.append(stream.fit_future[:, :, ci].reshape(-1))
         combined = np.concatenate(parts)
         fin = combined[np.isfinite(combined)]
+        sub = pert_future[ask, :, ci]
+        is_binary_01 = bool(
+            fin.size > 0
+            and np.all(np.isclose(fin, 0.0, atol=1e-9) | np.isclose(fin, 1.0, atol=1e-9))
+        )
+        if is_binary_01:
+            # Binary {0, 1} future action/indicator columns (e.g. dilution_event) have std < 0.5 when sparse;
+            # flip 0 <-> 1 so every finite entry crosses 0.5 decision thresholds while staying in-domain {0, 1}.
+            pert_future[ask, :, ci] = np.where(np.isfinite(sub), np.where(sub >= 0.5, 0.0, 1.0), np.nan)
+            continue
         scale = float(np.std(fin)) if fin.size >= 2 else 0.0
         if not math.isfinite(scale) or scale <= 1e-8:
             scale = max(1.0, float(np.max(np.abs(fin)))) if fin.size > 0 else 1.0
-        sub = pert_future[ask, :, ci]
         pert_future[ask, :, ci] = np.where(np.isfinite(sub), sub + scale, np.nan)
     return ProbeScenario(ask=ask, stage_future=pert_future)
 

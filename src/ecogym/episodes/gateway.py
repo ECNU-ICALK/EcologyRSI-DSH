@@ -64,6 +64,7 @@ from .search import execute_hybrid_search
 PREFIX = "/deepseek"
 ROUTE_PREFIX = "/route/"
 SEARCH_PATH = "/anthropic/v1/"  # DeepSeek's web search, under PREFIX (DSH's web-search-deepseek)
+MCP_TOOL_PREFIX = "mcp__ecogym__"
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding",
        "upgrade", "content-length", "content-encoding", "host", "authorization", "x-api-key", "accept-encoding"}
 REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_text")  # stored as reasoning_content
@@ -505,7 +506,7 @@ class _RepetitionBreaker:
 
 
 _NOOP_BASH_RE = re.compile(
-    r"^\s*(?:echo|printf|true|:|pwd|date|whoami|id|sleep)\b(?:\s+[^|&;<>`$\n]{0,80})?\s*$",
+    r"^\s*(?:(?:echo|printf|true|pwd|date|whoami|id|sleep)\b|:)(?:\s+[^|&;<>`$\n]{0,80})?\s*$",
     re.IGNORECASE,
 )
 _SLEEP_CMD_RE = re.compile(
@@ -738,6 +739,79 @@ def _extract_trailing_tool_outcomes(request: Any) -> list[tuple[str, str, bool, 
     return outcomes
 
 
+def _extract_request_tool_names(request: Any) -> list[str]:
+    """Extract declared tool names from an OpenAI or Anthropic/Responses chat request payload."""
+
+    if not isinstance(request, dict):
+        return []
+    raw_tools = request.get("tools")
+    if not isinstance(raw_tools, list):
+        return []
+    names: list[str] = []
+    for item in raw_tools:
+        if not isinstance(item, dict):
+            continue
+        name = ""
+        fn = item.get("function")
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+            name = fn["name"].strip()
+        elif isinstance(item.get("name"), str):
+            name = item["name"].strip()
+        if name:
+            names.append(name)
+    return names
+
+
+def _inject_tool_hint(request: Any, hint: str) -> dict[str, Any] | None:
+    """Return a shallow-copied chat request with ``hint`` appended to the trailing tool result (or user message)."""
+
+    if not isinstance(request, dict) or not hint:
+        return None
+    messages = request.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return None
+    last = messages[-1]
+    if not isinstance(last, dict):
+        return None
+    role = last.get("role")
+    new_last: dict[str, Any] | None = None
+    if role == "tool":
+        content = last.get("content")
+        if isinstance(content, str):
+            new_last = {**last, "content": f"{content}\n\n{hint}" if content else hint}
+        elif isinstance(content, list):
+            new_last = {**last, "content": [*content, {"type": "text", "text": f"\n\n{hint}"}]}
+        elif content is None:
+            new_last = {**last, "content": hint}
+    elif role == "user":
+        content = last.get("content")
+        if isinstance(content, list):
+            new_blocks = list(content)
+            injected = False
+            for idx in range(len(new_blocks) - 1, -1, -1):
+                blk = new_blocks[idx]
+                if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                    blk_content = blk.get("content")
+                    if isinstance(blk_content, str):
+                        new_blocks[idx] = {**blk, "content": f"{blk_content}\n\n{hint}" if blk_content else hint}
+                    elif isinstance(blk_content, list):
+                        new_blocks[idx] = {**blk, "content": [*blk_content, {"type": "text", "text": f"\n\n{hint}"}]}
+                    elif blk_content is None:
+                        new_blocks[idx] = {**blk, "content": hint}
+                    else:
+                        continue
+                    injected = True
+                    break
+            if injected:
+                new_last = {**last, "content": new_blocks}
+        elif isinstance(content, str):
+            new_last = {**last, "content": f"{content}\n\n{hint}" if content else hint}
+    if new_last is None:
+        return None
+    new_messages = [*messages[:-1], new_last]
+    return {**request, "messages": new_messages}
+
+
 def _extract_reply_tool_calls(reply: Any) -> list[tuple[str, str]]:
     """Extract normalized ``(tool_name, raw_args)`` pairs from an assembled gateway reply."""
 
@@ -799,6 +873,17 @@ class _ToolLoopBreaker:
         self._poll_streak_count: int = 0
         self._error_streak_sig: tuple[str, str] | None = None
         self._error_streak_count: int = 0
+        self._pending_hint: str | None = None
+        self._hint_emitted_for_streak: bool = False
+
+    @property
+    def pending_hint(self) -> str | None:
+        return self._pending_hint
+
+    def consume_hint(self) -> str | None:
+        hint = self._pending_hint
+        self._pending_hint = None
+        return hint
 
     @staticmethod
     def _extract_cmd_text(raw_args: str) -> str:
@@ -849,6 +934,10 @@ class _ToolLoopBreaker:
         self._error_streak_sig = None
         self._error_streak_count = 0
 
+    def _reset_noop_hint(self) -> None:
+        self._pending_hint = None
+        self._hint_emitted_for_streak = False
+
     def _observe_request_outcomes(self, request: Any) -> str | None:
         outcomes = _extract_trailing_tool_outcomes(request)
         if not outcomes:
@@ -878,6 +967,7 @@ class _ToolLoopBreaker:
             self._history.clear()
             self._reset_poll()
             self._reset_error()
+            self._reset_noop_hint()
             return None
 
         # Rule 0 (OpenHands-style): >= error_repeat_threshold consecutive identical failing Action-Error turns
@@ -899,6 +989,7 @@ class _ToolLoopBreaker:
         if any_progress:
             self._history.clear()
             self._reset_poll()
+            self._reset_noop_hint()
             return None
 
         # Rule 0b: cumulative consecutive polling bash wall-clock abort (>= poll_wall_seconds, default 180s).
@@ -947,6 +1038,28 @@ class _ToolLoopBreaker:
         if noop_streak >= self.noop_threshold:
             kind = "polling tool-call loop" if all_poll else "no-op tool-call loop"
             return f"degenerate {kind} ({noop_streak} consecutive no-op/polling shell turns)"
+
+        if all_noop:
+            if (
+                self.noop_threshold >= 3
+                and noop_streak == self.noop_threshold - 1
+                and not self._hint_emitted_for_streak
+            ):
+                self._hint_emitted_for_streak = True
+                if all_poll:
+                    self._pending_hint = (
+                        "[ecogym notice] You issued 2 consecutive sleep/polling shell calls. "
+                        "Stop polling and run substantive work or invoke the intended MCP tool directly; "
+                        "a 3rd consecutive polling/no-op turn will abort the session."
+                    )
+                else:
+                    self._pending_hint = (
+                        "[ecogym notice] You issued 2 consecutive no-op shell commands (e.g. echo/true/:). "
+                        "Do not repeat no-op bash calls — invoke the intended MCP tool (mcp__ecogym__*) "
+                        "or run substantive work directly; a 3rd consecutive no-op turn will abort the session."
+                    )
+        else:
+            self._reset_noop_hint()
 
         # Rule 3: tight 2-command cycle without progress across >= max(repeat_threshold + 2, 12) turns.
         cycle_win = max(self.repeat_threshold + 2, 12)
@@ -1562,7 +1675,9 @@ class Gateway:
                  tool_loop_threshold: int = 10, noop_loop_threshold: int = 3,
                  poll_loop_wall_seconds: float = 180.0, error_loop_threshold: int = 3,
                  search_mode: str | None = None,
-                 free_search_backends: dict[str, Any] | None = None) -> None:
+                 free_search_backends: dict[str, Any] | None = None,
+                 require_mcp_tools: bool | None = None,
+                 required_mcp_tool_prefix: str = MCP_TOOL_PREFIX) -> None:
         self.token = token
         self.chat = chat
         self.search_mode = search_mode
@@ -1596,6 +1711,13 @@ class Gateway:
         self.token_budget_refused = False  # True once any call was refused due to token budget exhaustion
         self.tool_loop_aborted = False  # True once the cross-turn tool-call loop circuit breaker tripped
         self.tool_loop_reason = ""
+        self._require_mcp_tools_explicit: bool | None = require_mcp_tools
+        self.require_mcp_tools = bool(require_mcp_tools)
+        self.required_mcp_tool_prefix = str(required_mcp_tool_prefix or MCP_TOOL_PREFIX)
+        self.mcp_tools_missing = False  # True when turn-1 preflight detected zero required MCP tools
+        self.mcp_tools_missing_reason = ""
+        self._mcp_preflight_checked = False
+        self.noop_hints_emitted = 0
         self._tool_loop_breaker = _ToolLoopBreaker(
             repeat_threshold=tool_loop_threshold,
             noop_threshold=noop_loop_threshold,
@@ -1869,7 +1991,15 @@ class Gateway:
         with self._lock:
             return self._search_http_200 == 0 and self._search_auth_failed >= 2
 
+    def consume_pending_tool_loop_hint(self) -> str | None:
+        """Consume any pending single-turn corrective no-op hint scheduled by the loop breaker."""
+
+        with self._lock:
+            return self._tool_loop_breaker.consume_hint()
+
     def refusal(self) -> str | None:
+        if self.mcp_tools_missing:
+            return self.mcp_tools_missing_reason or f"missing required MCP tools ({self.required_mcp_tool_prefix}*)"
         if self.tool_loop_aborted:
             return self.tool_loop_reason or "degenerate tool-call loop detected"
         now_awake = clock.now()
@@ -1951,12 +2081,18 @@ class Gateway:
                         self.tool_loop_reason = loop_hit
                         self.degenerate_aborts += 1
                         entry["tool_loop_aborted"] = loop_hit
+                    elif self._tool_loop_breaker.pending_hint is not None:
+                        entry["noop_hint_scheduled"] = True
                     queued = float(entry.get("queued_seconds") or 0.0)
                     if queued >= 0.5:
                         q_stop = (min(ended, began + queued) if (ended is not None and ended > began)
                                   else (began + queued))
                         if q_stop > began:
                             self._queued_spans.append((began, q_stop))
+                elif entry.get("mcp_tools_missing"):
+                    # Turn-1 MCP preflight refusal: local harness/DSH startup defect, never an upstream provider outage.
+                    detail = entry.get("error") or self.mcp_tools_missing_reason or "missing required MCP tools"
+                    self.last_failure = f"429: {str(detail).strip()[:400]}"
                 elif entry.get("queue_timeout"):
                     # Local limiter queue wait hit max_wait before deadline: retryable 429; count wait as queued_spans
                     # so compensation and _provider_starved account for it without falsely flipping ``failing``.
@@ -2208,6 +2344,45 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 entry["request"] = body.decode("utf-8", "replace")[:100000]
             if isinstance(entry["request"], dict):
                 entry["model"] = entry["request"].get("model")
+            is_chat_request = method == "POST" and SEARCH_PATH not in path and isinstance(entry["request"], dict)
+            if is_chat_request:
+                with gateway._lock:
+                    should_check_mcp = gateway.require_mcp_tools and not gateway._mcp_preflight_checked
+                if should_check_mcp:
+                    tool_names = _extract_request_tool_names(entry["request"])
+                    req_prefix = gateway.required_mcp_tool_prefix.lower()
+                    has_mcp = any(name.lower().startswith(req_prefix) for name in tool_names)
+                    missing_reason: str | None = None
+                    with gateway._lock:
+                        if not gateway._mcp_preflight_checked:
+                            gateway._mcp_preflight_checked = True
+                            if not has_mcp:
+                                sample = ", ".join(tool_names[:8]) if tool_names else "none"
+                                missing_reason = (
+                                    f"missing required MCP tools ({gateway.required_mcp_tool_prefix}*) on turn 1 "
+                                    f"(saw {len(tool_names)} tools: {sample})"
+                                )
+                                gateway.mcp_tools_missing = True
+                                gateway.mcp_tools_missing_reason = missing_reason
+                                gateway.refused += 1
+                    if missing_reason is not None:
+                        entry["status"] = 429
+                        entry["mcp_tools_missing"] = True
+                        entry["error"] = missing_reason
+                        entry["seconds"] = round(time.monotonic() - started, 3)
+                        gateway.record(entry, started=awake, ended=clock.now())
+                        self._json(429, f"session quota exhausted: {missing_reason}")
+                        return
+            outbound_body = body
+            if is_chat_request:
+                pending_hint = gateway.consume_pending_tool_loop_hint()
+                if pending_hint is not None:
+                    patched = _inject_tool_hint(entry["request"], pending_hint)
+                    if patched is not None:
+                        outbound_body = json.dumps(patched, ensure_ascii=False).encode("utf-8")
+                        entry["noop_hint_injected"] = pending_hint
+                        with gateway._lock:
+                            gateway.noop_hints_emitted += 1
             captured = bytearray()
             content_type = ""
             pool_key = gateway.pool_key(upstream)
@@ -2353,7 +2528,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                                 else gateway.upstream_timeout
                             )
                             connection.sock.settimeout(write_timeout)
-                        connection.request(method, path, body=body or None, headers=headers)
+                        connection.request(method, path, body=outbound_body or None, headers=headers)
                         request_sent = True
                         if connection.sock is not None:
                             connection.sock.settimeout(gateway.upstream_timeout)
@@ -2699,7 +2874,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
 
 
 __all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP", "LOCAL_QUEUE_MAX_WAIT",
-           "MIN_STREAM_BYTES_PER_SEC", "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH",
+           "MCP_TOOL_PREFIX", "MIN_STREAM_BYTES_PER_SEC", "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH",
            "SSE_KEEPALIVE_INTERVAL", "STALL_COMPENSATION_MAX_SECONDS", "STALL_COMPENSATION_SHARE",
            "STREAM_CALL_TIMEOUT", "STREAM_TIMEOUT", "UPSTREAM_MAX_INFLIGHT", "UPSTREAM_MIN_INFLIGHT",
            "UPSTREAM_TIMEOUT", "WRAP_UP_GRACE", "Gateway", "GatewayTimeouts", "_UpstreamLimiter",

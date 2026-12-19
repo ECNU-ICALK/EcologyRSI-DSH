@@ -24,14 +24,18 @@ loaders:
     100% unseen treatment combinations ``E_unseen``, and sealed ``validation``/``final_test``
     preserve v1's exact sealed community sets (with ``7 <-> 15`` swapped inside Block 1 sealed
     to ensure all 5 species are inoculated in ``final_test``).
-- Orders wells **community outer, environment inner** so ``calibration_pre_stage`` (first 55%
-  of ``calibration_fit``) observes every training environment, with 3-day ``NaN`` barriers
-  (15-day slots aligned to ``BASE_DAY``) guaranteeing zero cross-well leakage and zero split
-  wells across all five ``four_stage`` partitions.
+- Interleaves ``(env_id, community)`` wells round-robin inside ``calibration_fit`` and
+  ``calibration_uq`` (keeping physical wells 100% strictly disjoint across all five stages)
+  so both ``calibration_pre_stage`` (first 55% of ``calibration_fit``) and tail validation
+  windows (e.g. ``VAL_FRAC=0.16`` and rolling backtests) observe every active species and
+  balanced training environments, with 3-day ``NaN`` barriers (15-day slots aligned to
+  ``BASE_DAY``) guaranteeing zero cross-well leakage and zero split wells across all five
+  ``four_stage`` partitions.
 """
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -89,13 +93,75 @@ B2_OOD_A_SEEN: tuple[int, ...] = (9, 12, 14, 15, 17, 20, 2, 4)
 B2_OOD_A_UNSEEN: tuple[int, ...] = (10, 11, 13, 16, 18, 19, 21, 22)
 
 
+def _interleave_env_community(pairs: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Interleave ``(env_id, community)`` wells round-robin across communities while balancing environments.
+
+    Preserves the exact set/multiset of physical wells within a single stage (zero cross-stage movement or
+    leakage change), while ensuring every prefix (e.g. ``PRE_FIT_SHARE=0.55``) and every tail window
+    (e.g. ``VAL_FRAC=0.16`` / rolling backtests) spans all active communities/species and training
+    environments rather than trapping a single monoculture community at the tail or omitting species
+    from ``calibration_pre_stage``.
+    """
+
+    if len(pairs) <= 1:
+        return list(pairs)
+    by_comm: dict[int, list[int]] = defaultdict(list)
+    comm_order: list[int] = []
+    env_total: Counter[int] = Counter()
+    for env_id, community in pairs:
+        if community not in by_comm:
+            comm_order.append(community)
+        by_comm[community].append(env_id)
+        env_total[env_id] += 1
+    # Place communities whose environments have lower stage multiplicity first (Python's Timsort preserves
+    # original order on ties), maximizing distinct environment coverage in short prefixes for asymmetric pools
+    # like @2 POOLED while keeping Cartesian grids in exact community order.
+    comm_order.sort(key=lambda comm: sum(env_total[env_id] for env_id in by_comm[comm]))
+    env_seen: Counter[int] = Counter()
+    ordered: list[tuple[int, int]] = []
+    remaining = len(pairs)
+    while remaining > 0:
+        for community in comm_order:
+            avail = by_comm[community]
+            if not avail:
+                continue
+            best_idx = min(range(len(avail)), key=lambda idx: (env_seen[avail[idx]], idx))
+            env_id = avail.pop(best_idx)
+            env_seen[env_id] += 1
+            ordered.append((env_id, community))
+            remaining -= 1
+    return ordered
+
+
+def _interleave_fit_and_uq(
+    pairs: list[tuple[int, int]],
+    *,
+    fit_wells: int | None = None,
+    uq_wells: int | None = None,
+) -> list[tuple[int, int]]:
+    """Apply ``_interleave_env_community`` strictly inside ``calibration_fit`` and ``calibration_uq`` slices."""
+
+    if fit_wells is None:
+        return pairs
+    n_fit = max(0, int(fit_wells))
+    n_uq = max(0, int(uq_wells or 0))
+    fit_slice = _interleave_env_community(pairs[:n_fit])
+    uq_slice = _interleave_env_community(pairs[n_fit : n_fit + n_uq]) if n_uq > 0 else []
+    rest = pairs[n_fit + n_uq :]
+    return [*fit_slice, *uq_slice, *rest]
+
+
 def _pooled_trajectories(
     communities: tuple[int, ...],
     envs: tuple[int, ...],
+    *,
+    fit_wells: int | None = None,
+    uq_wells: int | None = None,
 ) -> list[tuple[int, int]]:
-    """Order wells community-outer, env-inner across all factorial treatments."""
+    """Build pooled trajectories with round-robin ``(env, community)`` interleaving inside fit/uq stages."""
 
-    return [(env_id, community) for community in communities for env_id in envs]
+    pairs = [(env_id, community) for community in communities for env_id in envs]
+    return _interleave_fit_and_uq(pairs, fit_wells=fit_wells, uq_wells=uq_wells)
 
 
 def _ood_trajectories(
@@ -104,11 +170,15 @@ def _ood_trajectories(
     seen_envs: tuple[int, ...],
     unseen_envs: tuple[int, ...],
     all_envs: tuple[int, ...],
+    *,
+    fit_wells: int | None = None,
+    uq_wells: int | None = None,
 ) -> list[tuple[int, int]]:
     """Order dev wells with seen treatments first (for fit) and unseen treatments last (for ms).
 
     Sealed communities appear strictly in the sealed tail across all treatments. Every
-    ``(env_id, community)`` well in the block appears exactly once.
+    ``(env_id, community)`` well in the block appears exactly once, with round-robin
+    ``(env, community)`` interleaving strictly inside ``calibration_fit`` and ``calibration_uq``.
     """
 
     pairs: list[tuple[int, int]] = []
@@ -121,7 +191,7 @@ def _ood_trajectories(
     for community in sealed_communities:
         for env_id in all_envs:
             pairs.append((env_id, community))
-    return pairs
+    return _interleave_fit_and_uq(pairs, fit_wells=fit_wells, uq_wells=uq_wells)
 
 
 CONTROL_BLOCK_CONFIG: dict[str, dict] = {
@@ -131,17 +201,32 @@ CONTROL_BLOCK_CONFIG: dict[str, dict] = {
         "exclude_communities": frozenset(),
         "failed_snapshot_is_missing": False,
         "episodes": (
-            ("B1_POOLED", _pooled_trajectories(BALANCED_COMMUNITIES_B1_V2, B1_ALL_ENVS)),
+            (
+                "B1_POOLED",
+                _pooled_trajectories(BALANCED_COMMUNITIES_B1_V2, B1_ALL_ENVS, fit_wells=48, uq_wells=32),
+            ),
             (
                 "B1_OOD_A",
                 _ood_trajectories(
-                    B1_DEV_COMMUNITIES, B1_SEALED_COMMUNITIES, B1_OOD_A_SEEN, B1_OOD_A_UNSEEN, B1_ALL_ENVS
+                    B1_DEV_COMMUNITIES,
+                    B1_SEALED_COMMUNITIES,
+                    B1_OOD_A_SEEN,
+                    B1_OOD_A_UNSEEN,
+                    B1_ALL_ENVS,
+                    fit_wells=48,
+                    uq_wells=32,
                 ),
             ),
             (
                 "B1_OOD_B",
                 _ood_trajectories(
-                    B1_DEV_COMMUNITIES, B1_SEALED_COMMUNITIES, B1_OOD_A_UNSEEN, B1_OOD_A_SEEN, B1_ALL_ENVS
+                    B1_DEV_COMMUNITIES,
+                    B1_SEALED_COMMUNITIES,
+                    B1_OOD_A_UNSEEN,
+                    B1_OOD_A_SEEN,
+                    B1_ALL_ENVS,
+                    fit_wells=48,
+                    uq_wells=32,
                 ),
             ),
         ),
@@ -152,17 +237,32 @@ CONTROL_BLOCK_CONFIG: dict[str, dict] = {
         "exclude_communities": frozenset({3}),
         "failed_snapshot_is_missing": True,
         "episodes": (
-            ("B2_POOLED", _pooled_trajectories(BALANCED_COMMUNITIES_B2_V2, B2_ALL_ENVS)),
+            (
+                "B2_POOLED",
+                _pooled_trajectories(BALANCED_COMMUNITIES_B2_V2, B2_ALL_ENVS, fit_wells=96, uq_wells=64),
+            ),
             (
                 "B2_OOD_A",
                 _ood_trajectories(
-                    B2_DEV_COMMUNITIES, B2_SEALED_COMMUNITIES, B2_OOD_A_SEEN, B2_OOD_A_UNSEEN, B2_ALL_ENVS
+                    B2_DEV_COMMUNITIES,
+                    B2_SEALED_COMMUNITIES,
+                    B2_OOD_A_SEEN,
+                    B2_OOD_A_UNSEEN,
+                    B2_ALL_ENVS,
+                    fit_wells=96,
+                    uq_wells=64,
                 ),
             ),
             (
                 "B2_OOD_B",
                 _ood_trajectories(
-                    B2_DEV_COMMUNITIES, B2_SEALED_COMMUNITIES, B2_OOD_A_UNSEEN, B2_OOD_A_SEEN, B2_ALL_ENVS
+                    B2_DEV_COMMUNITIES,
+                    B2_SEALED_COMMUNITIES,
+                    B2_OOD_A_UNSEEN,
+                    B2_OOD_A_SEEN,
+                    B2_ALL_ENVS,
+                    fit_wells=96,
+                    uq_wells=64,
                 ),
             ),
         ),
@@ -251,12 +351,12 @@ def _pooled_trajectories_v2(
     """
 
     c0, c1, c2 = fit_uq_communities
-    fit_pairs = (
+    fit_pairs = _interleave_env_community(
         [(e, c0) for e in envs_a]
         + [(e, c1) for e in envs_b]
         + [(e, c2) for e in envs_a]
     )
-    uq_pairs = (
+    uq_pairs = _interleave_env_community(
         [(e, c0) for e in envs_b]
         + [(e, c1) for e in envs_a]
         + [(e, c2) for e in envs_b]
@@ -276,14 +376,14 @@ def _ood_trajectories_v2(
 ) -> list[tuple[int, int]]:
     """Build @2 OOD trajectory with zero unseen treatments in calibration_fit + calibration_uq.
 
-    - ``calibration_fit``: ``fit_communities`` x ``seen_envs``
-    - ``calibration_uq``: ``uq_communities`` x ``seen_envs`` (unseen communities, seen envs only)
+    - ``calibration_fit``: ``fit_communities`` x ``seen_envs`` (interleaved round-robin)
+    - ``calibration_uq``: ``uq_communities`` x ``seen_envs`` (unseen communities, seen envs only, interleaved)
     - ``model_selection``: ``(fit + uq communities)`` x ``unseen_envs`` (100% unseen treatments)
     - ``validation`` + ``final_test``: ``sealed_communities`` x ``all_envs`` (preserved verbatim)
     """
 
-    fit_pairs = [(e, c) for c in fit_communities for e in seen_envs]
-    uq_pairs = [(e, c) for c in uq_communities for e in seen_envs]
+    fit_pairs = _interleave_env_community([(e, c) for c in fit_communities for e in seen_envs])
+    uq_pairs = _interleave_env_community([(e, c) for c in uq_communities for e in seen_envs])
     ms_pairs = [(e, c) for c in (*fit_communities, *uq_communities) for e in unseen_envs]
     sealed_pairs = [(e, c) for c in sealed_communities for e in all_envs]
     return [*fit_pairs, *uq_pairs, *ms_pairs, *sealed_pairs]

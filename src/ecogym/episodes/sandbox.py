@@ -36,7 +36,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 try:
     import pwd
@@ -48,6 +48,37 @@ from ..data.catalog import cache_dir, data_root
 DENIED_ROOTS = ("/Users", "/Volumes", "/private/var/folders")
 LINUX_DENIED_ROOTS = ("/home", "/root", "/mnt", "/media")
 DEFAULT_SANDBOX_USER = "ecogym-agent"
+DEFAULT_SERVE_LOG = Path("/tmp/ecogym_serve.log")
+_UNSAFE_PROTECT_ROOTS: tuple[str, ...] = (
+    "/",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/usr/local",
+    "/opt",
+    "/content",
+    "/lib",
+    "/lib64",
+    "/etc",
+    "/var",
+    "/tmp",
+    "/private",
+    "/private/tmp",
+    "/private/var",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/Users",
+    "/Volumes",
+    "/Library",
+    "/System",
+    "/Applications",
+    "/home",
+    "/root",
+    "/mnt",
+    "/media",
+)
+_REPO_ROOT_MARKERS: tuple[str, ...] = ("pyproject.toml", "benchmarks", "reports", ".git")
 _NVIDIA_LIB_DIRS: tuple[str, ...] = (
     "/usr/lib64-nvidia",
     "/usr/local/nvidia/lib",
@@ -436,6 +467,115 @@ def _path_exists(path: Path) -> bool:
         return False
 
 
+def _is_safe_protect_dir(path: Path) -> bool:
+    """True when ``path`` is a specific non-system directory safe to deny or chmod ``0o700``."""
+
+    try:
+        given = Path(os.path.abspath(path.expanduser()))
+        resolved = given.resolve()
+    except OSError:
+        return False
+    unsafe = {Path(item) for item in _UNSAFE_PROTECT_ROOTS}
+    for item in _UNSAFE_PROTECT_ROOTS:
+        with contextlib.suppress(OSError):
+            unsafe.add(Path(item).resolve())
+    if given in unsafe or resolved in unsafe:
+        return False
+    return len(resolved.parts) >= 3
+
+
+def _ecogym_package_dir() -> Path:
+    """Resolved root directory of the installed ``ecogym`` package (``Path(ecogym.__file__).resolve().parent``)."""
+
+    return Path(__file__).resolve().parents[1]
+
+
+def _host_venv_root(runtime: Runtime | None = None) -> Path | None:
+    """Return the host Python virtualenv prefix when distinct from agent/model runtimes and safe to protect."""
+
+    try:
+        prefix = Path(sys.prefix).resolve()
+        base_prefix = Path(sys.base_prefix).resolve()
+    except OSError:
+        return None
+    if prefix == base_prefix and not (prefix / "pyvenv.cfg").is_file():
+        return None
+    if not _is_safe_protect_dir(prefix):
+        return None
+
+    protected_runtimes: list[Path] = []
+    if runtime is not None:
+        protected_runtimes.extend(p.resolve() for p in (*runtime.python_roots, *runtime.model_python_roots))
+    else:
+        for candidate in (runtime_python(), _resolve_model_python()):
+            if candidate is None:
+                continue
+            with contextlib.suppress(OSError):
+                protected_runtimes.append(Path(os.path.abspath(candidate)).parent.parent)
+                if candidate.exists():
+                    protected_runtimes.append(candidate.resolve().parent.parent)
+    for rt_root in protected_runtimes:
+        if prefix == rt_root or prefix in rt_root.parents or rt_root in prefix.parents:
+            return None
+    return prefix
+
+
+def _ecogym_repo_root(pkg_dir: Path | None = None) -> Path | None:
+    """Return the ``ecogym`` source checkout root (e.g. ``/opt/ecogym/repo``) when running from a repo checkout."""
+
+    configured = os.environ.get("ECOGYM_REPO_ROOT", "").strip()
+    if configured:
+        candidate = Path(configured).expanduser()
+        if _is_safe_protect_dir(candidate) and _path_exists(candidate) and candidate.is_dir():
+            return candidate.resolve()
+
+    pkg = (pkg_dir or _ecogym_package_dir()).resolve()
+    candidates: list[Path] = []
+    if pkg.parent.name == "src":
+        candidates.append(pkg.parent.parent)
+    # Also detect a sibling ``repo/`` checkout next to a non-editable host venv
+    # (e.g. /opt/ecogym/venv alongside /opt/ecogym/repo).
+    try:
+        prefix = Path(sys.prefix).resolve()
+        if (prefix.parent / "repo" / "src" / "ecogym").is_dir():
+            candidates.append(prefix.parent / "repo")
+    except OSError:
+        pass
+    for candidate in candidates:
+        if not _is_safe_protect_dir(candidate) or not _path_exists(candidate) or not candidate.is_dir():
+            continue
+        if any(_path_exists(candidate / marker) for marker in _REPO_ROOT_MARKERS):
+            return candidate.resolve()
+    return None
+
+
+def _serve_log_paths(*, include_missing_configured: bool = False) -> list[Path]:
+    """Return known host serve log file paths (``ECOGYM_SERVE_LOG`` and default ``/tmp/ecogym_serve.log``)."""
+
+    paths: list[Path] = []
+    configured = os.environ.get("ECOGYM_SERVE_LOG", "").strip()
+    if configured:
+        cand = Path(configured).expanduser()
+        if include_missing_configured or (_path_exists(cand) and not cand.is_dir()):
+            paths.append(cand)
+    if _path_exists(DEFAULT_SERVE_LOG) and not DEFAULT_SERVE_LOG.is_dir():
+        paths.append(DEFAULT_SERVE_LOG)
+    deduped: list[Path] = []
+    seen: set[Path] = set()
+    for path in paths:
+        key = Path(os.path.abspath(path))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(path)
+    return deduped
+
+
+def _is_under_tmp(path: Path) -> bool:
+    resolved = path.resolve() if _path_exists(path) else Path(os.path.abspath(path))
+    tmp_roots = (Path("/tmp"), Path("/tmp").resolve())
+    return any(resolved == root or root in resolved.parents for root in tmp_roots)
+
+
 @lru_cache(maxsize=4)
 def _bwrap_usable(bwrap: str) -> bool:
     """Verify ``bwrap`` can create namespaces (restricted containers like Google Colab block them)."""
@@ -478,16 +618,33 @@ class BubblewrapBackend:
             key=lambda p: len(p.parts),
         )
         masked: list[Path] = []
+        dev_null = Path("/dev/null")
         for path in denied:
+            if _is_under_tmp(path):
+                continue
             if any(path == prior or prior in path.parents for prior in masked):
                 continue
             if _path_exists(path):
-                args += ["--tmpfs", str(path)]
-                masked.append(path)
-        for path in dict.fromkeys(p.resolve() for p in reads):
+                if path.is_dir():
+                    args += ["--tmpfs", str(path)]
+                    masked.append(path)
+                elif path.is_file() and not path.is_symlink() and _path_exists(dev_null):
+                    args += ["--ro-bind", str(dev_null), str(path)]
+        resolved_reads = list(dict.fromkeys(p.resolve() for p in reads))
+        resolved_writes = list(dict.fromkeys(p.resolve() for p in writes))
+        for path in resolved_reads:
             if _path_exists(path):
                 args += ["--ro-bind", str(path), str(path)]
-        for path in dict.fromkeys(p.resolve() for p in writes):
+        # Re-mask ecogym package source if it happened to live inside an allowlisted read root (e.g. shared venv).
+        pkg_dir = _ecogym_package_dir()
+        if (
+            _path_exists(pkg_dir)
+            and pkg_dir.is_dir()
+            and any(pkg_dir == r or r in pkg_dir.parents for r in resolved_reads)
+            and not any(pkg_dir == w or w in pkg_dir.parents or pkg_dir in w.parents for w in resolved_writes)
+        ):
+            args += ["--tmpfs", str(pkg_dir)]
+        for path in resolved_writes:
             if _path_exists(path):
                 args += ["--bind", str(path), str(path)]
         return args
@@ -658,7 +815,7 @@ def _ensure_scratch_parents_traversable(work_dir: Path, scratch: Path) -> None:
 
 
 def _harden_protected_roots(runtime: Runtime) -> None:
-    """Lock down host-owned sensitive directories so the unprivileged sandbox user cannot read them."""
+    """Lock down host-owned sensitive directories and serve logs so the unprivileged sandbox user cannot read them."""
 
     euid = os.geteuid() if hasattr(os, "geteuid") else -1
     acq_dir = _safe_acquired_models_dir(must_exist=True)
@@ -668,23 +825,58 @@ def _harden_protected_roots(runtime: Runtime) -> None:
             for p in (*runtime.read_roots, *runtime.model_python_roots, *([acq_dir] if acq_dir is not None else []))
         )
     )
-    for raw in (ecogym_home(), data_root(), cache_dir()):
+    pkg_dir = _ecogym_package_dir()
+    repo_root = _ecogym_repo_root(pkg_dir)
+    host_venv = _host_venv_root(runtime)
+    dir_targets: list[Path] = [ecogym_home(), data_root(), cache_dir()]
+    if _is_safe_protect_dir(pkg_dir):
+        dir_targets.append(pkg_dir)
+    if repo_root is not None:
+        dir_targets.append(repo_root)
+    if host_venv is not None:
+        dir_targets.append(host_venv)
+
+    seen_dirs: set[Path] = set()
+    for raw in dir_targets:
         if raw.is_symlink() or not _path_exists(raw):
             continue
-        resolved = raw.resolve()
+        try:
+            resolved = raw.resolve()
+        except OSError:
+            continue
+        if resolved in seen_dirs or not _is_safe_protect_dir(resolved):
+            continue
+        seen_dirs.add(resolved)
         try:
             st = resolved.lstat()
         except OSError:
             continue
-        if st.st_uid != euid or not stat.S_ISDIR(st.st_mode):
+        can_manage = (euid == 0) or (st.st_uid == euid)
+        if not can_manage or not stat.S_ISDIR(st.st_mode):
             continue
-        contains_runtime = any(keep == resolved or resolved in keep.parents for keep in keep_open)
+        # Never chmod a runtime root itself or anything inside a runtime root, except the isolated ecogym package dir.
+        is_or_inside_runtime = any(resolved == keep or keep in resolved.parents for keep in keep_open)
+        if is_or_inside_runtime:
+            if resolved == pkg_dir and not any(keep == resolved or resolved in keep.parents for keep in keep_open):
+                if euid == 0 and st.st_uid != 0:
+                    with contextlib.suppress(OSError):
+                        os.chown(resolved, 0, 0)
+                with contextlib.suppress(OSError):
+                    os.chmod(resolved, 0o700)
+            continue
+        contains_runtime = any(resolved in keep.parents for keep in keep_open)
         if not contains_runtime:
+            if euid == 0 and st.st_uid != 0:
+                with contextlib.suppress(OSError):
+                    os.chown(resolved, 0, 0)
             with contextlib.suppress(OSError):
                 os.chmod(resolved, 0o700)
             continue
         # Runtime lives under this root (e.g. default $ECOGYM_HOME/runtime): keep root traversable (not listable)
         # and lock down every sibling that is not an ancestor of the runtime.
+        if euid == 0 and st.st_uid != 0:
+            with contextlib.suppress(OSError):
+                os.chown(resolved, 0, 0)
         with contextlib.suppress(OSError):
             os.chmod(resolved, 0o711)
         try:
@@ -698,13 +890,272 @@ def _harden_protected_roots(runtime: Runtime) -> None:
                 cst = child.lstat()
             except OSError:
                 continue
-            if cst.st_uid != euid:
+            if not (euid == 0 or cst.st_uid == euid):
                 continue
             child_resolved = child.resolve()
             if any(keep == child_resolved or child_resolved in keep.parents for keep in keep_open):
                 continue
+            if euid == 0 and cst.st_uid != 0:
+                with contextlib.suppress(OSError):
+                    os.chown(child, 0, 0, follow_symlinks=False)
             with contextlib.suppress(OSError):
                 os.chmod(child, 0o700 if stat.S_ISDIR(cst.st_mode) else 0o600)
+
+    # Lock down known host serve logs (ECOGYM_SERVE_LOG or /tmp/ecogym_serve.log) to owner-only 0o600.
+    for raw_log in _serve_log_paths(include_missing_configured=False):
+        if raw_log.is_symlink() or not _path_exists(raw_log):
+            continue
+        try:
+            lst = raw_log.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(lst.st_mode):
+            continue
+        if not (euid == 0 or lst.st_uid == euid):
+            continue
+        if euid == 0 and lst.st_uid != 0:
+            with contextlib.suppress(OSError):
+                os.chown(raw_log, 0, 0, follow_symlinks=False)
+        with contextlib.suppress(OSError):
+            os.chmod(raw_log, 0o600)
+
+
+def _can_user_read_path(path: Path, uid: int, gid: int) -> bool:
+    """Return True iff POSIX permission bits allow ``(uid, gid)`` to traverse every ancestor and read ``path``."""
+
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    for parent in reversed(resolved.parents):
+        if parent == Path("/"):
+            continue
+        try:
+            pst = parent.stat()
+        except OSError:
+            return False
+        if not _mode_allows(pst, uid, gid, 0o100, 0o010, 0o001):
+            return False
+    try:
+        st = resolved.stat()
+    except OSError:
+        return False
+    return _mode_allows(st, uid, gid, 0o400, 0o040, 0o004)
+
+
+def _sensitive_isolation_targets(runtime: Runtime | None = None) -> list[tuple[str, Path]]:
+    """Return labeled sensitive files/directories that no sandboxed session may read."""
+
+    pkg_dir = _ecogym_package_dir()
+    targets: list[tuple[str, Path]] = []
+    init_py = pkg_dir / "__init__.py"
+    if _path_exists(init_py):
+        targets.append(("ecogym_init", init_py))
+    probes_py = pkg_dir / "evaluation" / "probes.py"
+    if _path_exists(probes_py):
+        targets.append(("probes_py", probes_py))
+    preferred_toml = pkg_dir / "domains" / "microcosm" / "tasks" / "block1_control_v2.toml"
+    if _path_exists(preferred_toml):
+        targets.append(("benchmark_toml", preferred_toml))
+    else:
+        domains_dir = pkg_dir / "domains"
+        if domains_dir.is_dir():
+            first_toml = next(domains_dir.rglob("*.toml"), None)
+            if first_toml is not None:
+                targets.append(("benchmark_toml", first_toml))
+    repo_root = _ecogym_repo_root(pkg_dir)
+    if repo_root is not None:
+        targets.append(("repo_root", repo_root))
+        repo_bench = repo_root / "benchmarks"
+        if repo_bench.is_dir():
+            bench_toml = next(repo_bench.rglob("*.toml"), None)
+            targets.append(("repo_benchmark", bench_toml if bench_toml is not None else repo_bench))
+    host_venv = _host_venv_root(runtime)
+    if host_venv is not None and _path_exists(host_venv):
+        targets.append(("host_venv", host_venv))
+    d_root = data_root()
+    if _path_exists(d_root):
+        targets.append(("data_root", d_root))
+    for idx, log_path in enumerate(_serve_log_paths(include_missing_configured=False)):
+        targets.append((f"serve_log_{idx}", log_path))
+    return targets
+
+
+def verify_isolation(
+    runtime: Runtime | None = None,
+    *,
+    backend: SandboxBackend | None = None,
+    run_subprocess: bool = False,
+    raise_on_failure: bool = False,
+) -> dict[str, Any]:
+    """Verify the active sandbox backend blocks reads of ``ecogym`` source, benchmark TOMLs, repo, and serve logs.
+
+    Callable at startup or in audits. Under ``UserIsolationBackend``, hardens protected roots (when ``runtime`` is
+    given), validates POSIX ancestor traversal + read bits for the sandbox user on every sensitive target, and
+    when ``run_subprocess=True`` executes a live ``setpriv`` probe confirming ``PermissionError``.
+    """
+
+    active = backend if backend is not None else active_backend()
+    if active is None:
+        result: dict[str, Any] = {
+            "ok": False,
+            "backend": "none",
+            "checked": [],
+            "exposed": [{"label": "backend", "path": "", "reason": "no sandbox backend available"}],
+        }
+        if raise_on_failure:
+            raise SandboxUnavailable("no sandbox backend available for isolation verification")
+        return result
+
+    targets = _sensitive_isolation_targets(runtime)
+    checked = [f"{label}:{path}" for label, path in targets]
+    exposed: list[dict[str, str]] = []
+
+    if isinstance(active, UserIsolationBackend):
+        if runtime is not None:
+            _harden_protected_roots(runtime)
+        identity = _sandbox_identity()
+        if identity is None:
+            exposed.append({"label": "sandbox_user", "path": "", "reason": "sandbox user identity unavailable"})
+        else:
+            user, uid, gid = identity
+            for label, target in targets:
+                if _can_user_read_path(target, uid, gid):
+                    exposed.append({
+                        "label": label,
+                        "path": str(target),
+                        "reason": f"sandbox user {user} (uid={uid}, gid={gid}) can read {target}",
+                    })
+            if run_subprocess and active.available() and runtime is not None and runtime.python.exists():
+                probe_targets = [
+                    (label, str(path))
+                    for label, path in targets
+                    if label in ("ecogym_init", "benchmark_toml", "probes_py", "repo_benchmark")
+                    or label.startswith("serve_log_")
+                ]
+                probe_code = (
+                    "import json, os, sys\n"
+                    "items = json.loads(sys.argv[1])\n"
+                    "leaks = []\n"
+                    "for label, p in items:\n"
+                    "    try:\n"
+                    "        if os.path.isdir(p):\n"
+                    "            os.listdir(p)\n"
+                    "        else:\n"
+                    "            with open(p, 'rb') as fh:\n"
+                    "                fh.read(1)\n"
+                    "        leaks.append({'label': label, 'path': p, 'reason': 'setpriv probe read succeeded'})\n"
+                    "    except OSError:\n"
+                    "        pass\n"
+                    "print(json.dumps(leaks))\n"
+                )
+                cmd = [
+                    "setpriv",
+                    f"--reuid={uid}",
+                    f"--regid={gid}",
+                    "--clear-groups",
+                    "--no-new-privs",
+                    "--",
+                    str(runtime.python),
+                    "-I",
+                    "-B",
+                    "-c",
+                    probe_code,
+                    json.dumps(probe_targets),
+                ]
+                try:
+                    done = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                    if done.returncode != 0:
+                        exposed.append({
+                            "label": "setpriv_probe",
+                            "path": str(runtime.python),
+                            "reason": f"setpriv probe exited {done.returncode}: {done.stderr.strip()[:200]}",
+                        })
+                    else:
+                        leaks = json.loads(done.stdout.strip() or "[]")
+                        exposed.extend(leaks)
+                except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                    exposed.append({
+                        "label": "setpriv_probe",
+                        "path": str(runtime.python),
+                        "reason": f"setpriv probe failed: {exc}",
+                    })
+    else:
+        prot = [p.resolve() if _path_exists(p) else Path(os.path.abspath(p)) for p in protected_roots()]
+        for label, target in targets:
+            res = target.resolve() if _path_exists(target) else Path(os.path.abspath(target))
+            covered = any(res == root or root in res.parents for root in prot)
+            if not covered and isinstance(active, BubblewrapBackend) and _is_under_tmp(res):
+                covered = True
+            if not covered:
+                exposed.append({
+                    "label": label,
+                    "path": str(target),
+                    "reason": f"{target} is not covered by protected_roots()",
+                })
+        if (
+            run_subprocess
+            and isinstance(active, SeatbeltBackend)
+            and active.available()
+            and runtime is not None
+            and runtime.python.exists()
+        ):
+            import tempfile
+
+            probe_targets = [
+                (label, str(path))
+                for label, path in targets
+                if label in ("ecogym_init", "benchmark_toml", "probes_py")
+            ]
+            probe_code = (
+                "import json, sys\n"
+                "leaks = []\n"
+                "for label, p in json.loads(sys.argv[1]):\n"
+                "    try:\n"
+                "        with open(p, 'rb') as fh:\n"
+                "            fh.read(1)\n"
+                "        leaks.append({'label': label, 'path': p, 'reason': 'seatbelt probe read succeeded'})\n"
+                "    except OSError:\n"
+                "        pass\n"
+                "print(json.dumps(leaks))\n"
+            )
+            with tempfile.TemporaryDirectory(dir=scratch_root()) as tmp:
+                prog = Path(tmp) / "probe"
+                prog.mkdir()
+                cmd = active.confine_program(
+                    prog,
+                    runtime,
+                    Path(tmp) / "probe.sb",
+                    [str(runtime.python), "-I", "-B", "-c", probe_code, json.dumps(probe_targets)],
+                )
+                try:
+                    done = subprocess.run(cmd, cwd=prog, capture_output=True, text=True, timeout=30)
+                    if done.returncode != 0:
+                        exposed.append({
+                            "label": "seatbelt_probe",
+                            "path": str(runtime.python),
+                            "reason": f"seatbelt probe exited {done.returncode}: {done.stderr.strip()[:200]}",
+                        })
+                    else:
+                        exposed.extend(json.loads(done.stdout.strip() or "[]"))
+                except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                    exposed.append({
+                        "label": "seatbelt_probe",
+                        "path": str(runtime.python),
+                        "reason": f"seatbelt probe failed: {exc}",
+                    })
+
+    ok = len(exposed) == 0
+    result = {
+        "ok": ok,
+        "backend": getattr(active, "name", str(active)),
+        "checked": checked,
+        "exposed": exposed,
+    }
+    if raise_on_failure and not ok:
+        summary = "; ".join(f"{item['label']} ({item['reason']})" for item in exposed[:5])
+        raise SandboxUnavailable(f"sandbox isolation verification failed: {summary}")
+    return result
 
 
 class UserIsolationBackend:
@@ -749,6 +1200,12 @@ class UserIsolationBackend:
         assert identity is not None
         user, uid, gid = identity
         _harden_protected_roots(runtime)
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            for label, target in _sensitive_isolation_targets(runtime):
+                if label in ("ecogym_init", "benchmark_toml", "probes_py") and _can_user_read_path(target, uid, gid):
+                    raise SandboxUnavailable(
+                        f"sandbox isolation self-check failed: user {user} (uid={uid}) can still read {target}"
+                    )
         _check_runtime_accessible(runtime_bins, user, uid, gid)
         _ensure_scratch_parents_traversable(work_dir, scratch_root())
         cmd = ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "--no-new-privs", "--", *argv]
@@ -872,12 +1329,25 @@ def _spellings(path: Path) -> list[Path]:
 
 
 def protected_roots() -> list[Path]:
-    """What no session may read wherever it is configured: ecogym's home, the data root, the frame cache and
-    the scratch root (other sessions' directories). Allowed paths inside them (a session's own directory, a
-    runtime installed under ``$ECOGYM_HOME``) are opened again explicitly after these denials."""
+    """What no session may read wherever it is configured: ecogym's home, the data root, the frame cache,
+    the scratch root (other sessions' directories), the ``ecogym`` package source & repo checkout, the host
+    virtualenv (when distinct from agent/model runtimes), and any configured host serve logs. Allowed paths
+    inside them (a session's own directory, a runtime installed under ``$ECOGYM_HOME``) are opened again
+    explicitly after these denials."""
 
     found: list[Path] = []
-    for root in (ecogym_home(), data_root(), cache_dir(), scratch_root()):
+    pkg_dir = _ecogym_package_dir()
+    repo_root = _ecogym_repo_root(pkg_dir)
+    host_venv = _host_venv_root()
+    roots: list[Path] = [ecogym_home(), data_root(), cache_dir(), scratch_root()]
+    if _is_safe_protect_dir(pkg_dir):
+        roots.append(pkg_dir)
+    if repo_root is not None:
+        roots.append(repo_root)
+    if host_venv is not None:
+        roots.append(host_venv)
+    roots.extend(_serve_log_paths(include_missing_configured=True))
+    for root in roots:
         found.extend(_spellings(root))
     return list(dict.fromkeys(found))
 
@@ -886,7 +1356,20 @@ def _profile(reads: list[Path], writes: list[Path], links: tuple[Path, ...], net
              metadata: Sequence[Path] = ()) -> str:
     reads = [path.resolve() for path in reads]
     writes = [path.resolve() for path in writes]
-    denied = " ".join(f"(subpath {_quote(root)})" for root in [*DENIED_ROOTS, *protected_roots()])
+    serve_logs = {
+        spelling
+        for log_path in _serve_log_paths(include_missing_configured=True)
+        for spelling in _spellings(log_path)
+    }
+    denied_exprs: list[str] = []
+    for root in [*DENIED_ROOTS, *protected_roots()]:
+        root_path = Path(root)
+        is_file_target = (root_path in serve_logs and not root_path.is_dir()) or (
+            _path_exists(root_path) and not root_path.is_dir()
+        )
+        kind = "literal" if is_file_target else "subpath"
+        denied_exprs.append(f"({kind} {_quote(root)})")
+    denied = " ".join(denied_exprs)
     literals = list(links) + _ancestors(reads + writes + list(links))
     literals += [spelling for path in metadata for spelling in _spellings(path)]
     lines = [
@@ -898,8 +1381,16 @@ def _profile(reads: list[Path], writes: list[Path], links: tuple[Path, ...], net
         "(allow file-read* " + " ".join(f"(literal {_quote(path)})" for path in links)
         + " " + " ".join(f"(subpath {_quote(path)})" for path in reads + writes) + ")",
         "(allow file-write* " + " ".join(f"(subpath {_quote(path)})" for path in writes) + ")",
-        network,
     ]
+    pkg_dir = _ecogym_package_dir()
+    if (
+        _is_safe_protect_dir(pkg_dir)
+        and any(pkg_dir == r or r in pkg_dir.parents for r in reads)
+        and not any(pkg_dir == w or w in pkg_dir.parents or pkg_dir in w.parents for w in writes)
+    ):
+        pkg_expr = " ".join(f"(subpath {_quote(sp)})" for sp in _spellings(pkg_dir))
+        lines.append(f"(deny file-read* {pkg_expr})")
+    lines.append(network)
     return "\n".join(lines) + "\n"
 
 
@@ -1106,6 +1597,7 @@ def confine_model_inference(
 
 __all__ = [
     "DEFAULT_SANDBOX_USER",
+    "DEFAULT_SERVE_LOG",
     "BubblewrapBackend",
     "Runtime",
     "SandboxBackend",
@@ -1135,4 +1627,5 @@ __all__ = [
     "runtime_python",
     "scratch_root",
     "thread_limits",
+    "verify_isolation",
 ]
