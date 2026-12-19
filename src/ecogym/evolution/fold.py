@@ -37,6 +37,8 @@ EVENT_KINDS = frozenset({
     START,
     "round_started",
     "round_planned",
+    "bootstrap_step_started",  # cold-start shadow deterministic template bootstrap step
+    "bootstrap_step_finished",
     "relay_stage_planned",
     "relay_stage_finished",
     "evolver_finished",
@@ -93,6 +95,13 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
         "status": "running",
         **start.body,
         "rounds": [],
+        "bootstrap_steps": [],
+        "bootstrap_frontier": [],
+        "bootstrap_completed": False,
+        "bootstrap_graduated": False,
+        "bootstrap_exit_reason": None,
+        "bootstrap_graduated_candidate": None,
+        "bootstrap_evolvers": [],
         "notes": [],
         "screens": [],
         "model_artifacts": [],
@@ -186,6 +195,112 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                     and body["concurrency"] > 0):
                 view["config"] = {**(view.get("config") or {}), "concurrency": body["concurrency"]}
             continue
+        if event.kind == "bootstrap_step_started":
+            waiting_by_model.clear()
+            view.pop("waiting", None)
+            view.pop("waiting_models", None)
+            _running(view)
+            if body.get("owner"):
+                view["owner"] = body.get("owner")
+            step_num = int(body.get("step") or (len(view["bootstrap_steps"]) + 1))
+            existing = next((item for item in view["bootstrap_steps"] if int(item.get("step", -1)) == step_num), None)
+            if existing is None:
+                existing = {
+                    "step": step_num,
+                    "max_steps": body.get("max_steps"),
+                    "incumbent": body.get("incumbent"),
+                    "started_at": event.at,
+                    "measurement": body.get("measurement"),
+                    "expert_until": body.get("expert_until"),
+                    "guidance": body.get("guidance"),
+                    "inc_agent_score": body.get("inc_agent_score"),
+                    "inc_tpl_score": body.get("inc_tpl_score"),
+                    "evolver": None,
+                    "candidates": [],
+                    "episodes": [],
+                    "frontier": list(body.get("frontier") or []),
+                    "finished": False,
+                }
+                view["bootstrap_steps"].append(existing)
+            else:
+                existing.update({
+                    "max_steps": body.get("max_steps", existing.get("max_steps")),
+                    "incumbent": body.get("incumbent", existing.get("incumbent")),
+                    "resumed_at": event.at,
+                    "measurement": body.get("measurement", existing.get("measurement")),
+                    "expert_until": body.get("expert_until", existing.get("expert_until")),
+                    "guidance": body.get("guidance", existing.get("guidance")),
+                    "inc_agent_score": body.get("inc_agent_score", existing.get("inc_agent_score")),
+                    "inc_tpl_score": body.get("inc_tpl_score", existing.get("inc_tpl_score")),
+                    "frontier": list(body.get("frontier") or existing.get("frontier") or []),
+                    "finished": False,
+                })
+                existing.pop("finished_at", None)
+            if isinstance(body.get("frontier"), list):
+                view["bootstrap_frontier"] = list(body["frontier"])
+            continue
+        if event.kind == "bootstrap_step_finished":
+            step_num = int(body.get("step") or len(view["bootstrap_steps"]) or 1)
+            existing = next((item for item in view["bootstrap_steps"] if int(item.get("step", -1)) == step_num), None)
+            if existing is None:
+                existing = {
+                    "step": step_num,
+                    "started_at": event.at,
+                    "evolver": None,
+                }
+                view["bootstrap_steps"].append(existing)
+            existing.update({
+                "max_steps": body.get("max_steps", existing.get("max_steps")),
+                "plan_id": body.get("plan_id", existing.get("plan_id")),
+                "measurement": body.get("measurement", existing.get("measurement")),
+                "candidates": list(body.get("candidates") or []),
+                "episodes": list(body.get("episodes") or []),
+                "frontier": list(body.get("frontier") or []),
+                "best_score": body.get("best_score"),
+                "step_gain": body.get("step_gain"),
+                "inc_agent_score": body.get("inc_agent_score", existing.get("inc_agent_score")),
+                "inc_tpl_score": body.get("inc_tpl_score", existing.get("inc_tpl_score")),
+                "completed": bool(body.get("completed")),
+                "graduated": bool(body.get("graduated")),
+                "exit_reason": body.get("exit_reason"),
+                **(
+                    {"graduated_candidate": dict(body["graduated_candidate"])}
+                    if isinstance(body.get("graduated_candidate"), Mapping)
+                    else {}
+                ),
+                "finished": True,
+                "finished_at": event.at,
+            })
+            if isinstance(body.get("frontier"), list):
+                view["bootstrap_frontier"] = list(body["frontier"])
+            if body.get("completed"):
+                view["bootstrap_completed"] = True
+            if body.get("graduated"):
+                view["bootstrap_graduated"] = True
+            if body.get("exit_reason") is not None:
+                view["bootstrap_exit_reason"] = body.get("exit_reason")
+            if isinstance(body.get("graduated_candidate"), Mapping):
+                view["bootstrap_graduated_candidate"] = dict(body["graduated_candidate"])
+            continue
+        if event.kind == "evolver_finished" and body.get("bootstrap_step") is not None:
+            step_num = int(body["bootstrap_step"])
+            existing = next((item for item in view["bootstrap_steps"] if int(item.get("step", -1)) == step_num), None)
+            if existing is None:
+                existing = {
+                    "step": step_num,
+                    "started_at": event.at,
+                    "evolver": None,
+                    "candidates": [],
+                    "episodes": [],
+                    "frontier": [],
+                    "finished": False,
+                }
+                view["bootstrap_steps"].append(existing)
+            if existing.get("evolver") is not None:
+                existing.setdefault("earlier_evolvers", []).append(existing["evolver"])
+            existing["evolver"] = body
+            view["bootstrap_evolvers"].append(body)
+            continue
         if event.kind == "round_started":
             waiting_by_model.clear()
             view.pop("waiting", None)
@@ -206,7 +321,8 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                        "model_train_failures": [], "acquired_resources": [],
                        "candidates": {}, "episodes": [], "adopted": None,
                        "finished": False, "guidance": body.get("guidance"),
-                       "expert_until": body.get("expert_until"), "relay_stages": []}
+                       "expert_until": body.get("expert_until"), "relay_stages": [],
+                       **({"bootstrap_graduation": True} if body.get("bootstrap_graduation") else {})}
             pending = None
             view["rounds"].append(current)
         elif event.kind == "evolver_note":
@@ -243,6 +359,8 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             continue
         elif event.kind == "round_planned":
             current["plan"] = body
+            if body.get("bootstrap_graduation"):
+                current["bootstrap_graduation"] = True
             if "incumbent_reused" in body:
                 current["incumbent_reused"] = bool(body["incumbent_reused"])
             else:
@@ -491,9 +609,12 @@ def all_round_episodes(view: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def evolver_sessions(view: dict[str, Any]) -> list[dict[str, Any]]:
-    """Every evolver session's record, including reruns after outages, relay stages, and beam branches."""
+    """Every evolver session's record, including reruns after outages, relay stages, beam branches, and bootstrap."""
 
     found: list[dict[str, Any]] = []
+    boot_evs = view.get("bootstrap_evolvers") or []
+    if boot_evs:
+        found.extend(boot_evs)
     for round_ in view["rounds"]:
         found.extend(round_.get("earlier_evolvers", []))
         relay_evs = round_.get("relay_evolvers") or []
@@ -589,6 +710,15 @@ def summary(view: dict[str, Any], spent: dict[str, Any] | None = None) -> dict[s
     extra = {} if spent is None else {"tokens": spent["tokens"], "metered_tokens": spent["metered_tokens"],
                                       "attempts": spent["episodes"]["attempts"] + spent["verification"]["attempts"],
                                       "spent": spent}
+    boot_steps_done = sum(1 for st in (view.get("bootstrap_steps") or ()) if st.get("finished"))
+    boot_meta = (
+        {
+            "bootstrap_steps": boot_steps_done,
+            "bootstrap_graduated": bool(view.get("bootstrap_graduated")),
+        }
+        if boot_steps_done or view.get("bootstrap_completed")
+        else {}
+    )
     return {
         "run_id": view["run_id"], "label": view.get("label", ""), "status": view["status"],
         "started_at": view["started_at"], "updated_at": view["updated_at"], "finished_at": view.get("finished_at"),
@@ -611,6 +741,7 @@ def summary(view: dict[str, Any], spent: dict[str, Any] | None = None) -> dict[s
         "adoption_gains": [item.get("delta") for item in view["adoptions"]],
         "ended_early": bool(view.get("ended_early")),
         "error": (view.get("error") or "")[:300] or None,
+        **boot_meta,
         **timing,
         **extra,
     }

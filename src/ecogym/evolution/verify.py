@@ -273,14 +273,29 @@ def latest_programs(view: dict[str, Any], harness: str, *, until: int | None = N
     for round_ in view["rounds"]:  # in order: a later round replaces an earlier one, task by task
         if not round_.get("finished") or (until is not None and round_["generation"] > until):
             continue
+        is_inc_refresh = bool((round_.get("plan") or {}).get("incumbent_refresh_repeats"))
         here: dict[str, list[str]] = {}
+        inc_only_tasks: set[str] = set()
         for entry in round_["episodes"]:
             # a fast-track entry judged the template without an agent: no episode record holds its program
             if (entry.get("harness") == harness and entry.get("status") in SCORED_STATUSES
                     and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
                     and entry.get("episode") and not entry.get("fast_track")):
-                here.setdefault(entry["task"], []).append(entry["episode"])
-        found.update(here)
+                tid = entry["task"]
+                here.setdefault(tid, []).append(entry["episode"])
+                if entry.get("role") == "incumbent":
+                    inc_only_tasks.add(tid)
+        for tid, eps in here.items():
+            if is_inc_refresh and tid in inc_only_tasks and tid in found and len(eps) < len(found[tid]):
+                merged = list(found[tid])
+                seen = set(merged)
+                for ep in eps:
+                    if ep not in seen:
+                        seen.add(ep)
+                        merged.append(ep)
+                found[tid] = merged
+            else:
+                found[tid] = eps
     return found
 
 
@@ -740,6 +755,24 @@ def holdout_leakage(ledger: Ledger, view: dict[str, Any], holdout_tasks: Sequenc
             runs = proposed_by.setdefault(cand_dig, [])
             if event.run_id not in runs:
                 runs.append(event.run_id)
+    for event in ledger.events(kind="bootstrap_step_finished"):
+        if event.run_id == run_id:
+            continue
+        for cand in (event.body.get("candidates") or ()):
+            if not isinstance(cand, dict):
+                continue
+            cand_dig = str(cand.get("digest") or "")
+            if cand_dig:
+                runs = proposed_by.setdefault(cand_dig, [])
+                if event.run_id not in runs:
+                    runs.append(event.run_id)
+        grad_cand = event.body.get("graduated_candidate")
+        if isinstance(grad_cand, dict):
+            grad_dig = str(grad_cand.get("digest") or "")
+            if grad_dig:
+                runs = proposed_by.setdefault(grad_dig, [])
+                if event.run_id not in runs:
+                    runs.append(event.run_id)
     seed_info_cache: dict[str, tuple[str | None, str | None]] = {}
 
     def _run_seed_info(src_run: str) -> tuple[str | None, str | None]:

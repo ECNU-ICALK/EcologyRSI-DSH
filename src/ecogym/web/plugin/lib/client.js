@@ -1284,6 +1284,14 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       return `后端会在 ${every} 分钟内自动继续这次运行（还能自动继续 ${plan.left} 次）。`;
     }
 
+    const BOOTSTRAP_EXIT_REASONS = {
+      reached_agent_baseline: "达到 Gen 0 智能体基线",
+      max_steps_hard_gates_passed: "满步且硬门禁通过",
+      no_progress: "连续 2 步无显著进展",
+      below_half_agent_baseline: "低于基线 50%",
+      hard_gates_not_passed: "硬门禁未通过",
+    };
+
     function phaseOf(view) {
       const rounds = view.rounds || [];
       const round = rounds[rounds.length - 1];
@@ -1293,10 +1301,31 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         return `第 ${round.generation} 代：模型服务 ${view.waiting.model} 没有回复，等它恢复${down === null ? "" : `（已等 ${duration((Date.now() - down) / 1000)}，`
           + `最多 ${view.waiting.limit_minutes ?? "?"} 分钟）`}；这段时间不开始新回合，被打断的回合恢复后重跑，不算失败`;
       }
-      if (round.finished) return `第 ${round.generation} 代已完成，准备下一代`;
+      const bootSteps = Array.isArray(view.bootstrap_steps) ? view.bootstrap_steps : [];
+      const activeBoot = bootSteps.find((st) => st && !st.finished);
+      if (activeBoot && round.finished && round.generation === 0) {
+        const bootSince = timeOf(activeBoot.started_at);
+        const bootElapsed = bootSince === null ? "" : `（本步已进行 ${duration(Math.max(0, (Date.now() - bootSince) / 1000))}）`;
+        const stepNum = isNum(activeBoot.step) ? activeBoot.step : bootSteps.length;
+        const maxBoot = isNum(activeBoot.max_steps) ? activeBoot.max_steps
+          : (isNum(view.config?.bootstrap_max_steps) ? view.config.bootstrap_max_steps : "?");
+        return `模板引导第 ${stepNum}/${maxBoot} 步：评审智能体正在纯模板影子迭代（确定性验证，不直接采纳）${bootElapsed}`;
+      }
+      if (round.finished) {
+        if (round.generation === 0 && view.bootstrap_completed && view.bootstrap_graduated) {
+          return "模板引导已毕业，准备进入第 1 代正式全智能体对照门禁";
+        }
+        return `第 ${round.generation} 代已完成，准备下一代`;
+      }
       const since = timeOf(round.started_at);
       const elapsed = since === null ? "" : `（这一代已进行 ${duration((Date.now() - since) / 1000)}）`;
       if (round.generation === 0) return `第 0 代基线：起点 Harness 正在各训练任务上运行${elapsed}`;
+      if (round.generation === 1 && (round.bootstrap_graduation || round.plan?.bootstrap_graduation)) {
+        if (!(round.episodes || []).length) {
+          return `第 1 代 · 模板引导毕业门禁：毕业候选与种子正在全部训练任务上正式全智能体配对对比${elapsed}`;
+        }
+        return `第 1 代 · 模板引导毕业门禁：正在按官方 Wilcoxon 门槛比较毕业候选与种子${elapsed}`;
+      }
       const relayTotal = relayCount(view.config);
       if (relayTotal > 1 && !round.plan) {
         const stages = round.relay_stages || [];
@@ -1345,6 +1374,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       // what the run spent: every attempt and evolver session the service counted (view.spent), retries, rounds cut
       // short and holdout episodes included; the rounds alone hold only the episodes the comparisons used
       const spent = view.spent;
+      const bootEvs = Array.isArray(view.bootstrap_evolvers) ? view.bootstrap_evolvers : [];
       const evSessions = rounds.flatMap((round) => {
         const earlier = round.earlier_evolvers || [];
         const relay = round.relay_evolvers || [];
@@ -1358,11 +1388,20 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         return [...earlier, round.evolver].filter(Boolean);
       });
       const used = isNum(spent?.tokens) ? spent.tokens
-        : [...allEntries, ...evSessions].reduce((sum, item) => sum + (item.tokens || 0), 0);
+        : [...allEntries, ...evSessions, ...bootEvs].reduce((sum, item) => sum + (isNum(item?.tokens) ? item.tokens : 0), 0);
       const attempts = (spent?.episodes?.attempts ?? 0) + (spent?.verification?.attempts ?? 0);
       const fastText = fastCount ? `，另 ${fastCount} 次模板直评` : "";
       const prunedText = prunedCount ? `，早剪跳过 ${prunedCount} 个` : "";
       const extra = attempts > agentEpisodes.length ? `，共启动 ${attempts} 次真实回合（含重试、中断和留出验证）` : "";
+      const bootSteps = Array.isArray(view.bootstrap_steps) ? view.bootstrap_steps : [];
+      const bootDone = bootSteps.filter((st) => st && st.finished).length;
+      const bootText = bootDone
+        ? (view.bootstrap_graduated
+          ? `模板引导 ${bootDone} 步（已毕业）`
+          : view.bootstrap_completed
+            ? `模板引导 ${bootDone} 步（已退出）`
+            : `模板引导 ${bootDone} 步`)
+        : null;
       const start = timeOf(view.started_at);
       const end = view.status === "running" ? Date.now() : timeOf(view.finished_at || view.updated_at);
       const wallSec = isNum(view.result?.wall_seconds) ? view.result.wall_seconds : (start !== null && end !== null ? (end - start) / 1000 : null);
@@ -1371,6 +1410,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         ? `用时 ${duration(activeSec)}${wallSec !== null && wallSec - activeSec >= 300 ? `（含中断挂起总跨度 ${duration(wallSec)}）` : ""}`
         : null;
       return [`第 ${done} / ${view.config?.generations ?? "?"} 代`, `采纳 ${(view.adoptions || []).length} 次`,
+        bootText,
         `${agentEpisodes.length} 个回合进入比较${failures ? `（${failures} 个故障或中断）` : ""}${prunedText}${fastText}${extra}`,
         used ? `${tokens(used)} token${spent ? "（全部尝试）" : ""}` : null,
         timeText].filter(Boolean);
@@ -1442,6 +1482,14 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const artList = Array.isArray(view.model_artifacts) ? view.model_artifacts : [];
       const failList = Array.isArray(view.model_train_failures) ? view.model_train_failures : [];
       const acqEvents = Array.isArray(view.acquired_resources) ? view.acquired_resources : [];
+      const bootSteps = Array.isArray(view.bootstrap_steps) ? view.bootstrap_steps : [];
+      const bootBadge = bootSteps.length
+        ? (!view.bootstrap_completed
+          ? h(Tag, { tone: "info" }, `模板引导 ${bootSteps.length}/${view.config?.bootstrap_max_steps ?? "?"}`)
+          : view.bootstrap_graduated
+            ? h(Tag, { tone: "success" }, "模板引导已毕业")
+            : h(Tag, { tone: "warning" }, "模板引导已退出"))
+        : null;
       const artUsage = artList.length ? artifactUsageMap(view) : null;
       const artCardTitle = artList.length && failList.length
         ? `独立训练模型制品（${artList.length} · 失败/超时 ${failList.length}）`
@@ -1453,6 +1501,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         h("div", { className: "eg-head" },
           h("div", { className: "eg-head-main" },
             h("div", { className: "eg-title-line" }, h("h1", null, view.label || view.run_id), h(Tag, { tone }, text),
+              bootBadge,
               view.verifying ? h(Tag, { tone: "info" }, "验证进行中") : null),
             h("div", { className: "eg-meta" },
               h("span", null, h("b", null, "任务组"), view.suite?.title || view.suite?.id),
@@ -1477,6 +1526,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         h("div", { hidden: section !== "overview" },
           view.active ? h(LiveCard, { view, catalog, go, liveEpisodes, liveInfo }) : null,
           h(RunSummary, { view, go }),
+          bootSteps.length ? h(BootstrapCard, { view }) : null,
           (artList.length || failList.length) ? h(Card, {
             title: artCardTitle,
             hint: "在 Mode B 进化过程中严格基于 calibration_fit_prefix 独立训练的无 pickle 安全模型制品与避坑记录；点击徽章查看权重哈希、演进谱系、下游采纳/消融状态、训练脚本与样本外指标。",
@@ -1683,10 +1733,68 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       };
     }
 
+    /** Shadow template bootstrap progress & Top-2 frontier summary (cold-start Gen 0 -> Gen 1). */
+    function BootstrapCard({ view }) {
+      const steps = Array.isArray(view.bootstrap_steps) ? view.bootstrap_steps : [];
+      if (!steps.length) return null;
+      const frontier = Array.isArray(view.bootstrap_frontier) ? view.bootstrap_frontier : [];
+      const lastStep = steps[steps.length - 1] || {};
+      const maxSteps = isNum(lastStep.max_steps) ? lastStep.max_steps
+        : (isNum(view.config?.bootstrap_max_steps) ? view.config.bootstrap_max_steps : steps.length);
+      const statusTag = !view.bootstrap_completed
+        ? h(Tag, { tone: "info" }, `进行中（${steps.length}/${maxSteps} 步）`)
+        : view.bootstrap_graduated
+          ? h(Tag, { tone: "success" }, "已毕业 → 进入 Gen 1 官方门禁")
+          : h(Tag, { tone: "warning" }, "已退出 → 回退常规进化");
+      const exitLabel = view.bootstrap_exit_reason
+        ? (BOOTSTRAP_EXIT_REASONS[view.bootstrap_exit_reason] || String(view.bootstrap_exit_reason))
+        : null;
+      const agentBase = isNum(lastStep.inc_agent_score) ? signed(lastStep.inc_agent_score, 3) : null;
+      const tplBase = isNum(lastStep.inc_tpl_score) ? signed(lastStep.inc_tpl_score, 3) : null;
+      return h(Card, {
+        title: "冷启动模板引导（Shadow Bootstrap）",
+        hint: "在 Gen 0 发现种子模板大幅落后智能体时，于 Gen 1 前执行纯模板影子迭代（确定性验证、不直接采纳），达标后送入官方全智能体 Wilcoxon 门禁。",
+        actions: statusTag,
+      },
+      (agentBase !== null || exitLabel) ? h("div", { className: "eg-meta", style: { marginBottom: "8px" } },
+        tplBase !== null ? h("span", null, h("b", null, "种子模板"), tplBase) : null,
+        agentBase !== null ? h("span", null, h("b", null, "Gen 0 智能体基线"), agentBase) : null,
+        exitLabel ? h("span", null, h("b", null, "状态说明"), exitLabel) : null) : null,
+      h(Table, { head: ["步数", "状态", ["候选", "num"], ["最优确定性分", "num"], ["步增量", "num"], "前沿硬门禁", ["评审用时", "num"]] },
+        steps.map((st, idx) => {
+          const stepNum = isNum(st?.step) ? st.step : idx + 1;
+          const stepMax = isNum(st?.max_steps) ? st.max_steps : maxSteps;
+          const cands = Array.isArray(st?.candidates) ? st.candidates : [];
+          const stepFrontier = Array.isArray(st?.frontier) ? st.frontier : [];
+          const hardOk = stepFrontier.filter((f) => f && f.hard_gates_passed).length;
+          const evSec = isNum(st?.evolver?.seconds) ? duration(st.evolver.seconds) : "–";
+          return h("tr", { key: `boot-${stepNum}` },
+            h("td", null, `Step ${stepNum}/${stepMax}`),
+            h("td", null, st?.finished ? (st.graduated ? h(Tag, { tone: "success" }, "毕业") : h(Tag, { tone: "neutral" }, "完成"))
+              : h(Tag, { tone: "info" }, "进行中")),
+            h("td", { className: "num" }, String(cands.length)),
+            h("td", { className: "num" }, isNum(st?.best_score) ? signed(st.best_score, 3) : "–"),
+            h("td", { className: "num" }, isNum(st?.step_gain) ? signed(st.step_gain, 3) : "–"),
+            h("td", null, stepFrontier.length ? `${hardOk}/${stepFrontier.length} 通过` : "–"),
+            h("td", { className: "num" }, evSec));
+        })),
+      frontier.length ? h("div", { className: "eg-chip-row", style: { marginTop: "8px", flexWrap: "wrap", gap: "6px" } },
+        frontier.map((item, idx) => {
+          const scoreTxt = isNum(item?.det_score) ? signed(item.det_score, 3) : "–";
+          const probeTxt = isNum(item?.probe_pass_rate) ? ` · probe ${Math.round(item.probe_pass_rate * 100)}%` : "";
+          return h(Tag, {
+            key: `boot-f-${item?.digest || idx}`,
+            tone: item?.hard_gates_passed ? "success" : "neutral",
+          }, `Top-${idx + 1} ${item?.label || short(item?.digest)} · ${scoreTxt}${probeTxt}`);
+        })) : null);
+    }
+
     /** What runs now: the current generation's episodes (polled while the run is active), with its progress. */
     function LiveCard({ view, catalog, go, liveEpisodes, liveInfo }) {
       const round = (view.rounds || [])[(view.rounds || []).length - 1];
       const roundFinished = Boolean(round?.finished);
+      const bootSteps = Array.isArray(view.bootstrap_steps) ? view.bootstrap_steps : [];
+      const activeBoot = bootSteps.find((st) => st && !st.finished);
       const mine = round && !roundFinished ? filterRoundEpisodes(round, liveEpisodes) : [];
       const relayTotal = relayCount(view.config);
       const activeStage = !roundFinished && !round?.plan && relayTotal > 1 ? (round?.relay_stages || []).find((st) => !st.finished && st.plan_id) : null;
@@ -1695,8 +1803,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       // one slot per version, task and replicate: an episode tried again after a provider failure counts once, at its end
       const slot = (item) => [item.context?.role, item.context?.candidate, item.task_id, item.context?.replicate].join("|");
       const busy = new Set(live.map(slot));
-      const inRelayReview = !roundFinished && Boolean(round?.generation) && relayTotal > 1 && !round?.plan && !activeStage;
-      const reviewing = inRelayReview || (!roundFinished && Boolean(round?.generation) && relayTotal <= 1 && (!round.evolver || round.evolver.rerun)); // no episodes until it ends
+      const isGraduation = Boolean(round?.bootstrap_graduation || round?.plan?.bootstrap_graduation);
+      const inRelayReview = !roundFinished && !isGraduation && Boolean(round?.generation) && relayTotal > 1 && !round?.plan && !activeStage;
+      const reviewing = !isGraduation && (inRelayReview || (!roundFinished && Boolean(round?.generation) && relayTotal <= 1 && (!round.evolver || round.evolver.rerun))); // no episodes until it ends
       const runnable = Array.isArray(round?.plan?.candidates)
         ? round.plan.candidates.length
         : (round?.candidates || []).filter((candidate) => candidate.status === "proposed" || (candidate.digest && candidate.decision)).length;
@@ -1714,14 +1823,23 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         : (round?.plan || activeStage) ? SCORED.includes(item.status) : item.status !== "running"))
         .map(slot).filter((key) => !busy.has(key))).size;
       const plannedRepeats = round?.plan?.fast_track ? 1 : (view.config?.repeats || 1);
+      const incPlannedReps = !incArm ? 0
+        : (round?.generation === 0 && isNum(round?.plan?.incumbent_repeats)
+          ? round.plan.incumbent_repeats
+          : (round?.generation > 0 && isNum(round?.plan?.incumbent_refresh_repeats)
+            ? round.plan.incumbent_refresh_repeats
+            : plannedRepeats));
+      const trainCount = (view.suite?.train || []).length;
       const total = activeStage
         ? (activeStage.tasks || []).length * (activeStage.candidates || []).length + incSlots
-        : round && !roundFinished && !reviewing && !idle ? (view.suite?.train || []).length * plannedRepeats * (incArm + runnable) : 0;
+        : round && !roundFinished && !reviewing && !idle ? trainCount * (incPlannedReps + plannedRepeats * runnable) : 0;
       const scopeLabel = activeStage ? `接力阶段 ${activeStage.stage}/${relayTotal} ` : "这一代 ";
       const reuseNote = !activeStage && incReused ? "，已复用在任" : "";
-      const quiet = roundFinished ? "本代已完成，正在整理诊断并准备下一代。"
-        : reviewing ? "评审智能体正在读证据、写候选；它结束后回合才开始。"
-          : idle ? "这一代没有可以运行的候选，不跑回合。" : "现在没有运行中的回合。";
+      const quiet = activeBoot && roundFinished
+        ? `正在执行模板引导第 ${activeBoot.step ?? bootSteps.length}/${activeBoot.max_steps ?? view.config?.bootstrap_max_steps ?? "?"} 步（纯模板影子迭代与确定性验证，不消耗全智能体回合）。`
+        : roundFinished ? "本代已完成，正在整理诊断并准备下一代。"
+          : reviewing ? "评审智能体正在读证据、写候选；它结束后回合才开始。"
+            : idle ? "这一代没有可以运行的候选，不跑回合。" : "现在没有运行中的回合。";
       const scoredDone = (liveInfo?.scored || []).slice().sort((a, b) => (timeOf(b.started_at) ?? 0) - (timeOf(a.started_at) ?? 0));
       return h(Card, { title: "正在进行", hint: phaseOf(view) },
         total ? h("div", { className: "eg-live" },
@@ -5715,6 +5833,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             + `${config.auto_resume ? "；停下后后端自动继续" : ""}`],
           ["采纳后自动复核", config.check_adoptions ? "每次采纳后在训练任务的封存时期 validation 上复核" : "不复核（可以在「概览」的独立验证里补做）"],
           ["快速通道 / 早停剪枝", `${fastText}；${config.early_prune ? "第 0 重复后劣势剪枝" : "跑满全部重复"}`],
+          ...(isNum(config.bootstrap_max_steps) ? [["冷启动模板引导", config.bootstrap_max_steps > 0
+            ? `最多 ${config.bootstrap_max_steps} 步纯模板影子引导（达标后经正式 Wilcoxon 门禁对照）`
+            : "关闭"]] : []),
           ["Top-K 束进化 / 在任复用", (() => {
             const beamW = Number(config.beam_width || 1);
             const elites = Array.isArray(view.frontier) && view.frontier.length > 1
