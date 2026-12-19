@@ -2873,7 +2873,9 @@ class Evolution:
             dict(item) for item in (view.get("bootstrap_frontier") or ()) if isinstance(item, Mapping)
         ]
         best_score = inc_tpl_score
+        best_hard_score = inc_tpl_score
         step_gains: list[float] = []
+        hard_step_gains: list[float] = []
         seen_behaviors: set[str] = set(state.tried) | {behavior_digest(incumbent)}
         seen_fps: set[tuple[Any, ...]] = set()
         prior_known: dict[str, str] = {}
@@ -2884,6 +2886,24 @@ class Evolution:
             sg = finite_float(st.get("step_gain"))
             if sg is not None:
                 step_gains.append(sg)
+            bhs = finite_float(st.get("best_hard_score"))
+            if bhs is None:
+                hard_cands = [
+                    sc
+                    for item in (*(st.get("frontier") or ()), *(st.get("candidates") or ()))
+                    if isinstance(item, Mapping)
+                    and item.get("hard_gates_passed")
+                    and (sc := finite_float(item.get("det_score"))) is not None
+                ]
+                if hard_cands:
+                    bhs = max(hard_cands)
+            if bhs is not None:
+                best_hard_score = max(best_hard_score, bhs)
+            hsg = finite_float(st.get("hard_step_gain"))
+            if hsg is not None:
+                hard_step_gains.append(hsg)
+            elif sg is not None:
+                hard_step_gains.append(sg)
             for c in st.get("candidates") or ():
                 if not isinstance(c, Mapping):
                     continue
@@ -3147,7 +3167,9 @@ class Evolution:
                             confidence=conf,
                             deterministic=True,
                         )
-                        probe_verdict = evaluate_probe_gate(pairs, self.suite.gates)
+                        probe_verdict = evaluate_probe_gate(
+                            pairs, self.suite.gates, min_required_rate=min_probe_rate
+                        )
                         probe_passed = bool(probe_verdict.passed)
                         probe_rate = probe_verdict.candidate_pass_rate
                         diag_passed = (not det_obj.diagnostic_violations and not det_obj.diagnostic_errors)
@@ -3238,7 +3260,19 @@ class Evolution:
             best_score = new_best_score
             step_gains.append(step_gain)
 
+            hard_best_vals = [
+                sc for item in (*frontier, *evaluated_records)
+                if item.get("hard_gates_passed") and (sc := finite_float(item.get("det_score"))) is not None
+            ]
+            new_best_hard_score = max([best_hard_score, *hard_best_vals]) if hard_best_vals else best_hard_score
+            hard_step_gain = round(new_best_hard_score - best_hard_score, 6)
+            best_hard_score = new_best_hard_score
+            hard_step_gains.append(hard_step_gain)
+
+            eff_gains = [max(g, hg) for g, hg in zip(step_gains, hard_step_gains, strict=True)]
             best_hard = next((item for item in frontier if item.get("hard_gates_passed")), None)
+            bh_score = finite_float(best_hard.get("det_score")) if best_hard is not None else None
+            plateau_grad_floor = max(inc_tpl_score + 0.05, 0.50 * inc_agent_score)
             completed = False
             graduated = False
             exit_reason: str | None = None
@@ -3246,7 +3280,7 @@ class Evolution:
 
             if (
                 best_hard is not None
-                and (bh_score := finite_float(best_hard.get("det_score"))) is not None
+                and bh_score is not None
                 and bh_score >= inc_agent_score
                 and bool(best_hard.get("group_balanced"))
             ):
@@ -3255,13 +3289,23 @@ class Evolution:
                 exit_reason = "reached_agent_baseline"
                 graduated_cand = dict(best_hard)
             elif step >= 2 and (
-                len(step_gains) >= 2
-                and step_gains[-2] < BOOTSTRAP_NO_PROGRESS_MIN_GAIN
-                and step_gains[-1] < BOOTSTRAP_NO_PROGRESS_MIN_GAIN
+                len(eff_gains) >= 2
+                and eff_gains[-2] < BOOTSTRAP_NO_PROGRESS_MIN_GAIN
+                and eff_gains[-1] < BOOTSTRAP_NO_PROGRESS_MIN_GAIN
             ):
                 completed = True
-                graduated = False
-                exit_reason = "no_progress"
+                if (
+                    best_hard is not None
+                    and bh_score is not None
+                    and bh_score > inc_tpl_score
+                    and bh_score >= plateau_grad_floor
+                ):
+                    graduated = True
+                    exit_reason = "plateau_hard_gates_passed"
+                    graduated_cand = dict(best_hard)
+                else:
+                    graduated = False
+                    exit_reason = "no_progress"
             elif step >= 2 and best_score < 0.50 * inc_agent_score:
                 completed = True
                 graduated = False
@@ -3270,7 +3314,7 @@ class Evolution:
                 completed = True
                 if (
                     best_hard is not None
-                    and (bh_score := finite_float(best_hard.get("det_score"))) is not None
+                    and bh_score is not None
                     and bh_score > inc_tpl_score
                 ):
                     graduated = True
@@ -3289,6 +3333,8 @@ class Evolution:
                 "inc_tpl_score": round(inc_tpl_score, 6),
                 "best_score": round(best_score, 6),
                 "step_gain": step_gain,
+                "best_hard_score": round(best_hard_score, 6),
+                "hard_step_gain": hard_step_gain,
                 "candidates": [*evaluated_records, *rejected_records],
                 "episodes": entries,
                 "frontier": frontier,
@@ -3872,9 +3918,20 @@ class Evolution:
                                      jobs: list[tuple[Harness, str, str | None]], entries: list[dict[str, Any]],
                                      view: dict[str, Any], *,
                                      incumbent_pool: Mapping[str, Sequence[dict[str, Any]]] | None = None) -> None:
+        raw_inc_refresh = plan.get("incumbent_refresh_repeats") if isinstance(plan, Mapping) else None
+        inc_exp_reps = (
+            int(raw_inc_refresh)
+            if isinstance(raw_inc_refresh, int) and not isinstance(raw_inc_refresh, bool) and raw_inc_refresh > 0
+            else None
+        )
         try:
             result = self._template_attribution(
-                jobs, entries, plan["measurement"], view["rounds"], incumbent_pool=incumbent_pool
+                jobs,
+                entries,
+                plan["measurement"],
+                view["rounds"],
+                incumbent_pool=incumbent_pool,
+                incumbent_expected_repeats=inc_exp_reps,
             )
         except Cancelled:
             raise
@@ -3884,9 +3941,16 @@ class Evolution:
             "schema": "ecogym.template-attribution/1", "generation": generation, "round_plan": plan["id"],
             "stage": SCORED_STAGE, "judge_protocol": self._judge_protocol(), **result})
 
-    def _template_attribution(self, jobs: list[tuple[Harness, str, str | None]], entries: list[dict[str, Any]],
-                              measurement: str, rounds: Sequence[dict[str, Any]], *,
-                              incumbent_pool: Mapping[str, Sequence[dict[str, Any]]] | None = None) -> dict[str, Any]:
+    def _template_attribution(
+        self,
+        jobs: list[tuple[Harness, str, str | None]],
+        entries: list[dict[str, Any]],
+        measurement: str,
+        rounds: Sequence[dict[str, Any]],
+        *,
+        incumbent_pool: Mapping[str, Sequence[dict[str, Any]]] | None = None,
+        incumbent_expected_repeats: int | None = None,
+    ) -> dict[str, Any]:
         # A complete reference can be reused across identical programs, even when the surrounding harness changes.
         groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for entry in entries:
@@ -3930,7 +3994,8 @@ class Evolution:
                     bench = self.benches[task.id]
                     key = digest([measurement, bench.digest, SCORED_STAGE, self._judge_protocol(), program])
                     case = groups.get((label, task.id), [])
-                    row, starts = self._episode_attribution(case, program)
+                    arm_exp_reps = incumbent_expected_repeats if label == "incumbent" else None
+                    row, starts = self._episode_attribution(case, program, expected_repeats=arm_exp_reps)
                     reference = {"key": key, "program_digest": program, "bench": bench.digest}
                     if problem:
                         references[key] = {**reference, "status": "invalid_template", "error": problem}
@@ -3984,8 +4049,13 @@ class Evolution:
                 "replay_budget_seconds": attr_budget, "seconds": round(clock.now() - started, 3),
                 "arms": arms, "comparisons": _attribution_summary(arms, self.tasks)}
 
-    def _episode_attribution(self, case: Sequence[dict[str, Any]], program: str | None
-                             ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    def _episode_attribution(
+        self,
+        case: Sequence[dict[str, Any]],
+        program: str | None,
+        *,
+        expected_repeats: int | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         scores, starts, coverage = [], [], []
         horizons: dict[str, list[float]] = {}
         available: set[int] = set()
@@ -4025,7 +4095,8 @@ class Evolution:
                                "horizons": by_horizon,
                                "predictions_digest": entry["predictions_digest"],
                                "forecast_digest": _forecast_fingerprint(evaluation)})
-        complete = set(range(self.config.repeats)).issubset(available) or len(scores) >= self.config.repeats
+        req_reps = max(1, int(expected_repeats)) if expected_repeats is not None else self.config.repeats
+        complete = set(range(req_reps)).issubset(available) or len(scores) >= req_reps
         return {"episode_count": len(scores), "episode_mean": sum(scores) / len(scores) if complete else None,
                 "episode_horizons": {key: sum(values) / len(values) for key, values in horizons.items()
                                      if complete and len(values) == len(scores)},

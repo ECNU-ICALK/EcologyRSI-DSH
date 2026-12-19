@@ -258,6 +258,8 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                 "frontier": list(body.get("frontier") or []),
                 "best_score": body.get("best_score"),
                 "step_gain": body.get("step_gain"),
+                "best_hard_score": body.get("best_hard_score"),
+                "hard_step_gain": body.get("hard_step_gain"),
                 "inc_agent_score": body.get("inc_agent_score", existing.get("inc_agent_score")),
                 "inc_tpl_score": body.get("inc_tpl_score", existing.get("inc_tpl_score")),
                 "completed": bool(body.get("completed")),

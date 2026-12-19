@@ -553,6 +553,87 @@ class P1EfficiencyAndBaselineTests(unittest.TestCase):
             for t in tasks:
                 self.assertEqual(len(seed_progs[t.id]), 3)
 
+    def test_template_attribution_complete_on_incremental_refresh_round(self) -> None:
+        bench = synthetic_bench()
+        stage = bench.stage("model_selection")
+        tasks = [SimpleNamespace(id=f"t{i}", dataset=f"ds{i % 2}") for i in range(4)]
+        suite = SimpleNamespace(
+            id="s4", title="s4", train=[t.id for t in tasks], holdout=[], digest="sd4",
+            gates=SuiteGates(), tasks=lambda _: tasks,
+        )
+        base_eval = _eval_with_score(stage, 0.30)
+        cand_eval = _eval_with_score(stage, 0.35)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = Path(tmp) / "ledger.sqlite3"
+            tpl_root = Path(tmp) / "h_seed"
+            (tpl_root / "template").mkdir(parents=True)
+            (tpl_root / "template" / "predictor.py").write_text("x = 1\n", encoding="utf-8")
+            cfg = EvolveConfig(suite="s4", generations=4, repeats=2, concurrency=2, reuse_incumbent=True)
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo = Evolution(cfg, lp)
+            for t in tasks:
+                evo.benches[t.id] = bench
+            run_id = "evo:inc-tattr"
+            with Ledger(lp) as ledger:
+                ledger.append(run_id, "evolve_started", {
+                    "seed": {"digest": "seed"}, "suite": {"digest": "sd4"}, "config": cfg.to_dict(),
+                })
+                ledger.append(run_id, "round_started", {"generation": 3, "incumbent": "seed"})
+                ledger.append(run_id, "round_planned", {
+                    "id": "p3", "generation": 3, "incumbent": "seed", "measurement": "m1",
+                    "incumbent_refresh_repeats": 1, "candidates": [{"name": "a", "digest": "cand"}],
+                })
+                ledger.append(run_id, "round_finished", {"generation": 3, "incumbent": "seed", "outcome": "kept"})
+
+            h_seed = SimpleNamespace(digest="seed", root=tpl_root)
+            h_cand = SimpleNamespace(digest="cand", root=tpl_root)
+            jobs = [(h_seed, "incumbent", None), (h_cand, "candidate", "a")]
+            # Only 1 incumbent episode/task (incremental refresh) and 2 candidate episodes/task
+            entries = []
+            for t in tasks:
+                entries.append({
+                    "episode": f"ep:inc:{t.id}:0", "task": t.id, "harness": "seed",
+                    "role": "incumbent", "candidate": None, "replicate": 0,
+                    "status": "finished", "score": 0.30, "predictions": "p.npz",
+                    "predictions_digest": "pd_inc", "score_stage": "model_selection",
+                    "score_status": "ok", "score_limits_match": True,
+                    "judge_protocol": evo._judge_protocol(),
+                })
+                for r in range(2):
+                    entries.append({
+                        "episode": f"ep:cand:{t.id}:{r}", "task": t.id, "harness": "cand",
+                        "role": "candidate", "candidate": "a", "replicate": r,
+                        "status": "finished", "score": 0.35, "predictions": "p.npz",
+                        "predictions_digest": "pd_cand", "score_stage": "model_selection",
+                        "score_status": "ok", "score_limits_match": True,
+                        "judge_protocol": evo._judge_protocol(),
+                    })
+            plan = {"id": "p3", "measurement": "m1", "incumbent_refresh_repeats": 1}
+
+            def fake_replay(pending, references, started):
+                for key in pending:
+                    references[key].update({"status": "ok", "source": "fixed_replay", "score": 0.28})
+
+            with (
+                patch.object(
+                    evo,
+                    "_evaluation",
+                    side_effect=lambda e: cand_eval if e.get("role") == "candidate" else base_eval,
+                ),
+                patch.object(evo, "_replay_templates", side_effect=fake_replay),
+            ):
+                evo._record_template_attribution(run_id, 3, plan, jobs, entries, evo.view(run_id), incumbent_pool=None)
+
+            view = evo.view(run_id)
+            tattr = view["rounds"][-1]["template_attribution"]
+            self.assertEqual(tattr["status"], "complete")
+            for t in tasks:
+                inc_row = tattr["arms"]["incumbent"]["tasks"][t.id]
+                self.assertEqual(inc_row["episode_count"], 1)
+                self.assertIsNotNone(inc_row["episode_mean"])
+                self.assertIsNotNone(inc_row["episode_over_template"])
+
     def test_extract_agent_local_baseline_zero_hidden_leakage_and_optional_kwargs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             lp = Path(tmp) / "ledger.sqlite3"
@@ -646,7 +727,15 @@ class P01BootstrapAndGraduationTests(unittest.TestCase):
     ):
         bench = synthetic_bench()
         stage = bench.stage("model_selection")
-        tasks = [SimpleNamespace(id=f"t{i}", dataset=f"grp{i // 4}") for i in range(8)]
+        tasks = [
+            SimpleNamespace(
+                id=f"t{i}",
+                dataset=f"grp{i // 4}",
+                probes=(SimpleNamespace(name="p1"),) if require_probes else (),
+                diagnostics=(SimpleNamespace(name="d1"),),
+            )
+            for i in range(8)
+        ]
         gates = SuiteGates(
             test="signed_rank",
             confidence=0.95,
@@ -1176,6 +1265,176 @@ class P01BootstrapAndGraduationTests(unittest.TestCase):
                 self.assertEqual(view["bootstrap_exit_reason"], expected_reason)
                 self.assertEqual(fallback_round_grad, [None])  # Fell back to normal Gen 1
 
+    def test_bootstrap_plateau_graduates_strong_hard_gate_candidate(self) -> None:
+        # Strong Step 1 (0.258, hard_gates_passed=True, just below inc_agent_score=0.262) followed by
+        # Step 2 (+0.002 -> 0.260) & Step 3 (+0.0005 -> 0.2605): 2-step plateau MUST graduate best_hard!
+        with tempfile.TemporaryDirectory() as tmp:
+            evo, run_id, tasks, stage = self._build_cold_start_run(
+                tmp, generations=1, bootstrap_max_steps=3, gen0_agent_score=0.262, gen0_tpl_score=0.0,
+            )
+            harnesses = {
+                "seed": self._make_harness("seed"),
+                "c1": self._make_harness("c1"),
+                "c2": self._make_harness("c2"),
+                "c3": self._make_harness("c3"),
+            }
+            score_map = {"seed": 0.0, "c1": 0.258, "c2": 0.260, "c3": 0.2605}
+            eval_map = {k: _eval_with_score(stage, v) for k, v in score_map.items()}
+            steps_run: list[int] = []
+            graduated_digests: list[str | None] = []
+
+            def fake_ev(rid, gen, inc, view, snap, **kwargs):
+                st = kwargs["bootstrap_step"]
+                steps_run.append(st)
+                dig = f"c{st}"
+                return {
+                    "session": {
+                        "status": "finished", "seconds": 4.0, "tokens": 50,
+                        "metered_tokens": 50, "final_text": "",
+                    },
+                    "candidates": [{
+                        "name": "a", "status": "proposed", "ok": True, "digest": dig,
+                        "harness": harnesses[dig], "agent": {"model": "m", "effort": "low"},
+                        "changes": [{"path": "template/model.py", "patch": f"+# {dig}"}],
+                        "summary": dig, "proposal": "", "problems": [], "warnings": [],
+                    }],
+                }
+
+            def fake_ft(rid, gen, jobs, snap, plan_id, *, bootstrap_step=None, **kw):
+                return [
+                    {
+                        "episode": f"fast:b{bootstrap_step}:{h.digest}:{t.id}",
+                        "task": t.id, "harness": h.digest, "role": role, "candidate": name, "replicate": 0,
+                        "status": "finished", "score": score_map[h.digest], "fast_track": True, "scored_start": True,
+                        "predictions": "p.npz", "predictions_digest": f"pd_{h.digest}",
+                        "probes": {
+                            "probe_passed": True, "probe_pass_rate": 0.90,
+                            "probe_status": "passed", "failed_probes": [],
+                        },
+                        "diagnostics": {"passed": True, "violation_rate": 0.0, "diagnostic_status": "ok"},
+                    }
+                    for h, role, name in jobs
+                    for t in tasks
+                ]
+
+            def fake_round(rid, v, st, *, graduated_candidate=None):
+                graduated_digests.append(graduated_candidate["digest"] if graduated_candidate else None)
+                evo._log(rid, "round_started", {"generation": 1, "incumbent": "seed"})
+                evo._log(rid, "round_finished", {
+                    "generation": 1, "incumbent": "c3", "adopted": "a", "outcome": "adopted",
+                })
+
+            with (
+                patch("ecogym.evolution.loop.resolve", side_effect=harnesses.get),
+                patch("ecogym.evolution.loop.behavior_digest", side_effect=lambda h: f"beh_{h.digest}"),
+                patch("ecogym.evolution.loop._safe_behavior", side_effect=lambda h, d: f"beh_{d}"),
+                patch("ecogym.evolution.loop._guidance_digest", return_value="g0"),
+                patch("ecogym.episodes.expert.guidance", return_value=[]),
+                patch.object(evo, "_open_benches"),
+                patch.object(evo, "_measurement", return_value="m1"),
+                patch.object(evo, "_run_evolver_session", side_effect=fake_ev),
+                patch.object(evo, "_fast_track_templates", side_effect=fake_ft),
+                patch.object(evo, "_evaluation", side_effect=lambda e: eval_map[e["harness"]]),
+                patch.object(evo, "_round", side_effect=fake_round),
+            ):
+                evo._rounds(run_id, stop=None)
+
+            self.assertEqual(steps_run, [1, 2, 3])
+            view = evo.view(run_id)
+            self.assertTrue(view["bootstrap_completed"])
+            self.assertTrue(view["bootstrap_graduated"])
+            self.assertEqual(view["bootstrap_exit_reason"], "plateau_hard_gates_passed")
+            self.assertEqual(graduated_digests, ["c3"])
+
+    def test_bootstrap_invalid_high_score_step1_does_not_poison_valid_step2_step3(self) -> None:
+        # Step 1 produces an INVALID probe-failing candidate (0.30, hard_gates_passed=False).
+        # Step 2 (0.25, valid) and Step 3 (0.265, valid) make strong hard-gate progress and MUST NOT
+        # falsely trip no_progress due to Step 1's invalid high score!
+        with tempfile.TemporaryDirectory() as tmp:
+            evo, run_id, tasks, stage = self._build_cold_start_run(
+                tmp, generations=1, bootstrap_max_steps=3, gen0_agent_score=0.40, gen0_tpl_score=0.0,
+            )
+            harnesses = {
+                "seed": self._make_harness("seed"),
+                "bad1": self._make_harness("bad1"),
+                "ok2": self._make_harness("ok2"),
+                "ok3": self._make_harness("ok3"),
+            }
+            score_map = {"seed": 0.0, "bad1": 0.30, "ok2": 0.25, "ok3": 0.265}
+            probe_map = {"seed": (True, 0.90), "bad1": (False, 0.50), "ok2": (True, 0.90), "ok3": (True, 0.90)}
+            eval_map = {k: _eval_with_score(stage, v) for k, v in score_map.items()}
+            steps_run: list[int] = []
+            graduated_digests: list[str | None] = []
+
+            def fake_ev(rid, gen, inc, view, snap, **kwargs):
+                st = kwargs["bootstrap_step"]
+                steps_run.append(st)
+                dig = {1: "bad1", 2: "ok2", 3: "ok3"}[st]
+                return {
+                    "session": {
+                        "status": "finished", "seconds": 4.0, "tokens": 50,
+                        "metered_tokens": 50, "final_text": "",
+                    },
+                    "candidates": [{
+                        "name": "a", "status": "proposed", "ok": True, "digest": dig,
+                        "harness": harnesses[dig], "agent": {"model": "m", "effort": "low"},
+                        "changes": [{"path": "template/model.py", "patch": f"+# {dig}"}],
+                        "summary": dig, "proposal": "", "problems": [], "warnings": [],
+                    }],
+                }
+
+            def fake_ft(rid, gen, jobs, snap, plan_id, *, bootstrap_step=None, **kw):
+                out = []
+                for h, role, name in jobs:
+                    p_ok, p_rate = probe_map[h.digest]
+                    for t in tasks:
+                        out.append({
+                            "episode": f"fast:b{bootstrap_step}:{h.digest}:{t.id}",
+                            "task": t.id, "harness": h.digest, "role": role, "candidate": name, "replicate": 0,
+                            "status": "finished", "score": score_map[h.digest],
+                            "fast_track": True, "scored_start": True,
+                            "predictions": "p.npz", "predictions_digest": f"pd_{h.digest}",
+                            "probes": {
+                                "probe_passed": p_ok, "probe_pass_rate": p_rate,
+                                "probe_status": "passed" if p_ok else "failed",
+                                "failed_probes": [] if p_ok else ["p1"],
+                            },
+                            "diagnostics": {"passed": True, "violation_rate": 0.0, "diagnostic_status": "ok"},
+                        })
+                return out
+
+            def fake_round(rid, v, st, *, graduated_candidate=None):
+                graduated_digests.append(graduated_candidate["digest"] if graduated_candidate else None)
+                evo._log(rid, "round_started", {"generation": 1, "incumbent": "seed"})
+                evo._log(rid, "round_finished", {
+                    "generation": 1, "incumbent": "ok3", "adopted": "a", "outcome": "adopted",
+                })
+
+            with (
+                patch("ecogym.evolution.loop.resolve", side_effect=harnesses.get),
+                patch("ecogym.evolution.loop.behavior_digest", side_effect=lambda h: f"beh_{h.digest}"),
+                patch("ecogym.evolution.loop._safe_behavior", side_effect=lambda h, d: f"beh_{d}"),
+                patch("ecogym.evolution.loop._guidance_digest", return_value="g0"),
+                patch("ecogym.episodes.expert.guidance", return_value=[]),
+                patch.object(evo, "_open_benches"),
+                patch.object(evo, "_measurement", return_value="m1"),
+                patch.object(evo, "_run_evolver_session", side_effect=fake_ev),
+                patch.object(evo, "_fast_track_templates", side_effect=fake_ft),
+                patch.object(evo, "_evaluation", side_effect=lambda e: eval_map[e["harness"]]),
+                patch.object(evo, "_round", side_effect=fake_round),
+            ):
+                evo._rounds(run_id, stop=None)
+
+            self.assertEqual(steps_run, [1, 2, 3])
+            view = evo.view(run_id)
+            self.assertTrue(view["bootstrap_completed"])
+            self.assertTrue(view["bootstrap_graduated"])
+            self.assertEqual(view["bootstrap_exit_reason"], "max_steps_hard_gates_passed")
+            self.assertEqual(graduated_digests, ["ok3"])
+            self.assertAlmostEqual(view["bootstrap_steps"][0]["hard_step_gain"], 0.0, places=6)
+            self.assertAlmostEqual(view["bootstrap_steps"][1]["hard_step_gain"], 0.25, places=6)
+            self.assertAlmostEqual(view["bootstrap_steps"][2]["hard_step_gain"], 0.015, places=6)
+
     def test_bootstrap_disabled_when_zero_or_auto_fast_track_off_or_strong_seed(self) -> None:
         cases = [
             ("max_steps_0", {"bootstrap_max_steps": 0, "auto_fast_track": True, "gen0_tpl_score": 0.0}),
@@ -1402,6 +1661,10 @@ assert(!facts.includes("NaN"), facts);
 const bootTxt = flatten(exp.BootstrapCard({ view: gradView }));
 assert(bootTxt.includes("已毕业") && bootTxt.includes("Step 2/3") && bootTxt.includes("probe 88%"), bootTxt);
 assert(!bootTxt.includes("NaN") && !bootTxt.includes("undefined"), bootTxt);
+const plateauBootTxt = flatten(
+  exp.BootstrapCard({ view: { ...gradView, bootstrap_exit_reason: "plateau_hard_gates_passed" } })
+);
+assert(plateauBootTxt.includes("平台期且硬门禁通过"), plateauBootTxt);
 const gradLiveTxt = flatten(
   exp.LiveCard({ view: gradView, catalog: {}, go: () => {}, liveEpisodes: [], liveInfo: null })
 );

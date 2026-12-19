@@ -1286,6 +1286,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
 
     const BOOTSTRAP_EXIT_REASONS = {
       reached_agent_baseline: "达到 Gen 0 智能体基线",
+      plateau_hard_gates_passed: "平台期且硬门禁通过",
       max_steps_hard_gates_passed: "满步且硬门禁通过",
       no_progress: "连续 2 步无显著进展",
       below_half_agent_baseline: "低于基线 50%",
