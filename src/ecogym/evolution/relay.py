@@ -38,7 +38,7 @@ def effective_relay_candidates(
     return min(cap, max(min_auto, candidates))
 
 
-MIN_STAGE_MINUTES = 15.0  # evolver minutes each relay stage needs at least; fewer stages run otherwise
+MIN_STAGE_MINUTES = 35.0  # evolver minutes each relay stage needs at least; fewer stages run otherwise
 TAIL_TOLERANCE = 0.0005  # single-task dip below this noise floor does not incur tail penalty (matches PARETO_TIE)
 DEFAULT_MIN_DELTA = 0.005  # default practical suite delta (matches SuiteGates.min_delta)
 DEFAULT_TASK_CAP = 0.03  # default per-task regression cap (matches SuiteGates.task_cap)
@@ -46,7 +46,12 @@ SPLIT_MIN_DELTA_SHARE = 0.4  # 50%-split & stepping-stone mean floor relative to
 SPLIT_HL_TO_LOSS_RATIO = 0.30  # dimensionless HL-lift / tail-loss floor on 50%-splits with robust_delta <= 0
 SPLIT_MAX_LOSS_CAP_MULT = 1.5  # max single-task tail loss on a 50%-split relative to task_cap
 MAJORITY_HL_TO_LOSS_RATIO = 0.25  # fallback dimensionless HL / tail-loss floor when practical min_delta == 0
-STEPPING_STONE_LOSS_CAP_MULT = 2.0  # max single-task dip for an intermediate stepping stone (x task_cap)
+MAJORITY_MAX_LOSS_CAP_MULT = 2.0  # majority-win worst-task loss threshold requiring >= 0.5x HL lift
+MAJORITY_TAIL_HL_RATIO = 0.50  # required hl_delta / worst_loss when worst_loss > 2.0 * task_cap
+MAJORITY_CATASTROPHIC_LOSS_CAP_MULT = 3.5  # unconditional worst-task crash rejection (> 3.5 * task_cap)
+STEPPING_STONE_LOSS_CAP_MULT = 2.0  # base max single-task dip for an intermediate stepping stone (x task_cap)
+STEPPING_STONE_SD_MAX_LOSS_CAP_MULT = 2.5  # hard ceiling for SD-aware R=1 stepping-stone tolerance (x task_cap)
+STEPPING_STONE_SD_MULT = 2.0  # modest incumbent-SD scaling factor on R=1 screening with better >= 0.75 * paired
 RELAY_STEPPING_STONE_MAX_LOSS = STEPPING_STONE_LOSS_CAP_MULT * DEFAULT_TASK_CAP  # default 0.06
 SINGLE_ANCHOR_CRASH_MEAN_MULT = 2.0 / 3.0  # mean drop <= -(2/3) * task_cap signals a crashed single anchor
 SINGLE_ANCHOR_CRASH_MIN_MULT = 2.0  # worst-task drop <= -2 * task_cap signals a crashed single anchor
@@ -311,6 +316,27 @@ def _coalesce_task_cap(value: float | None) -> float:
     return max(1e-9, parsed if parsed is not None else DEFAULT_TASK_CAP)
 
 
+def _relay_tail_loss_rejected(
+    *,
+    worst_loss: float,
+    hl_delta: float | None,
+    task_cap: float,
+) -> bool:
+    """True when a single-task tail loss violates the relay majority/catastrophic crash guard.
+
+    Always rejects catastrophic single-task crashes (``worst_loss > 3.5 * task_cap``), and rejects deep
+    tail losses (``worst_loss > 2.0 * task_cap``) unless median Hodges-Lehmann lift covers at least half
+    of the worst-task loss (``hl_delta >= 0.5 * worst_loss``).
+    """
+
+    if worst_loss > MAJORITY_CATASTROPHIC_LOSS_CAP_MULT * task_cap:
+        return True
+    return bool(
+        worst_loss > MAJORITY_MAX_LOSS_CAP_MULT * task_cap
+        and (hl_delta is None or hl_delta < MAJORITY_TAIL_HL_RATIO * worst_loss)
+    )
+
+
 def _relay_beats_incumbent(
     *,
     paired: int,
@@ -328,9 +354,11 @@ def _relay_beats_incumbent(
     Uses dimensionless Hodges-Lehmann / ``task_cap``-relative criteria to block:
     1) Sparse partial coverage (fewer than a strict majority of stage tasks paired);
     2) Single-task outliers pulling ``mean_delta > 0`` while ``hl_delta <= 0``;
-    3) Noisy 50%-splits or deep tail crashes where worst-task loss dominates the Hodges-Lehmann
-       median lift (``hl_delta < SPLIT_HL_TO_LOSS_RATIO * loss``) or exceeds ``SPLIT_MAX_LOSS_CAP_MULT * task_cap``;
-    4) Sub-threshold tail-crashing majority candidates (``mean_delta < practical_delta`` while
+    3) Catastrophic single-task crashes (``worst_loss > 3.5 * task_cap``) or deep tail losses
+       (``worst_loss > 2.0 * task_cap`` with ``hl_delta < 0.5 * worst_loss``) even on majority wins;
+    4) Noisy 50%-splits where worst-task loss dominates the Hodges-Lehmann median lift
+       (``hl_delta < SPLIT_HL_TO_LOSS_RATIO * loss``) or exceeds ``SPLIT_MAX_LOSS_CAP_MULT * task_cap``;
+    5) Sub-threshold tail-crashing majority candidates (``mean_delta < practical_delta`` while
        ``robust_delta <= 0``).
     """
 
@@ -339,16 +367,21 @@ def _relay_beats_incumbent(
         return False
     if hl_delta is not None and hl_delta <= 0.0:
         return False
+    eff_min = _coalesce_min_delta(practical_delta)
+    eff_cap = _coalesce_task_cap(task_cap)
+    tail_tol = min(TAIL_TOLERANCE, 0.1 * eff_cap)
+    if min_delta is not None:
+        worst_loss = max(0.0, -float(min_delta))
+        loss = max(0.0, -float(min_delta) - tail_tol)
+    elif hl_delta is not None and robust_delta is not None:
+        loss = max(0.0, float(hl_delta) - float(robust_delta))
+        worst_loss = loss
+    else:
+        loss = 0.0
+        worst_loss = 0.0
+    if _relay_tail_loss_rejected(worst_loss=worst_loss, hl_delta=hl_delta, task_cap=eff_cap):
+        return False
     if paired >= 4:
-        eff_min = _coalesce_min_delta(practical_delta)
-        eff_cap = _coalesce_task_cap(task_cap)
-        tail_tol = min(TAIL_TOLERANCE, 0.1 * eff_cap)
-        if min_delta is not None:
-            loss = max(0.0, -float(min_delta) - tail_tol)
-        elif hl_delta is not None and robust_delta is not None:
-            loss = max(0.0, float(hl_delta) - float(robust_delta))
-        else:
-            loss = 0.0
         if better <= paired / 2.0:
             if mean_delta < SPLIT_MIN_DELTA_SHARE * eff_min:
                 return False
@@ -400,14 +433,20 @@ def rank_stage_candidates(
             cand_scores.setdefault((str(entry["candidate"]), task_id), []).append(score)
 
     inc_mean_by_task: dict[str, tuple[float, bool]] = {}
+    inc_sd_by_task: dict[str, float] = {}
     for task_id in task_ids:
         contemporary = inc_scores.get(task_id)
+        prior_vals = [
+            float(v)
+            for v in ((incumbent_prior_scores or {}).get(task_id) or ())
+            if is_finite(v)
+        ]
+        sd_samples = [*(contemporary or ()), *prior_vals]
+        if len(sd_samples) >= 2:
+            sd_mean = sum(sd_samples) / len(sd_samples)
+            sd_var = sum((x - sd_mean) ** 2 for x in sd_samples) / (len(sd_samples) - 1)
+            inc_sd_by_task[task_id] = math.sqrt(max(0.0, sd_var))
         if contemporary:
-            prior_vals = [
-                float(v)
-                for v in ((incumbent_prior_scores or {}).get(task_id) or ())
-                if is_finite(v)
-            ]
             pooled_inc = [*contemporary, *prior_vals] if prior_vals else contemporary
             inc_mean_by_task[task_id] = (sum(pooled_inc) / len(pooled_inc), False)
         elif incumbent_baseline and is_finite(incumbent_baseline.get(task_id)):
@@ -420,25 +459,36 @@ def rank_stage_candidates(
         raw_means: list[float] = []
         paired_deltas: list[float] = []
         inc_means: list[float] = []
+        cand_rep_counts: list[int] = []
+        worst_task_id: str | None = None
+        worst_task_delta: float | None = None
         for task_id in task_ids:
             values = cand_scores.get((name, task_id))
             if not values:
                 continue
             cand_mean = sum(values) / len(values)
             raw_means.append(cand_mean)
+            cand_rep_counts.append(len(values))
             inc_ref = inc_mean_by_task.get(task_id)
+            task_sd = inc_sd_by_task.get(task_id)
             if inc_ref is not None:
                 inc_val, from_prior = inc_ref
                 delta = cand_mean - inc_val
                 paired_deltas.append(delta)
                 inc_means.append(inc_val)
-                task_deltas.append({
+                if worst_task_delta is None or delta < worst_task_delta:
+                    worst_task_delta = delta
+                    worst_task_id = task_id
+                td_item: dict[str, Any] = {
                     "task": task_id,
                     "candidate": round(cand_mean, 6),
                     "incumbent": round(inc_val, 6),
                     "delta": round(delta, 6),
                     "incumbent_from_prior": from_prior,
-                })
+                }
+                if task_sd is not None:
+                    td_item["incumbent_sd"] = round(task_sd, 6)
+                task_deltas.append(td_item)
             else:
                 task_deltas.append({
                     "task": task_id,
@@ -455,6 +505,7 @@ def rank_stage_candidates(
         mean_score = sum(raw_means) / len(raw_means) if raw_means else None
         incumbent_mean = sum(inc_means) / len(inc_means) if inc_means else None
         min_task_delta = min(paired_deltas) if paired_deltas else None
+        min_delta_task_sd = inc_sd_by_task.get(worst_task_id) if worst_task_id is not None else None
         tail_loss = max(0.0, -(min_task_delta or 0.0) - TAIL_TOLERANCE) if min_task_delta is not None else 0.0
         robust_delta = (hl_delta - tail_loss) if hl_delta is not None else None
         win_rate = better / paired if paired else 0.0
@@ -469,7 +520,7 @@ def rank_stage_candidates(
             practical_delta=practical_delta,
             task_cap=eff_cap,
         )
-        ranked.append({
+        row_out: dict[str, Any] = {
             "name": name,
             "label": str(candidate.get("label") or name),
             "digest": candidate.get("digest"),
@@ -488,7 +539,12 @@ def rank_stage_candidates(
             "win_rate": round(win_rate, 4),
             "beats_incumbent": beats,
             "task_deltas": task_deltas,
-        })
+        }
+        if min_delta_task_sd is not None:
+            row_out["min_delta_task_sd"] = round(min_delta_task_sd, 6)
+        if cand_rep_counts:
+            row_out["candidate_replicates"] = max(cand_rep_counts)
+        ranked.append(row_out)
 
     def _rank_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
         paired = int(row["paired"])
@@ -516,17 +572,63 @@ def _finite_or_ninf(value: Any) -> float:
     return parsed if parsed is not None else -math.inf
 
 
+def _stepping_stone_worst_task_sd(
+    row: Mapping[str, Any],
+    incumbent_task_sd: Mapping[str, float] | float | None = None,
+) -> float | None:
+    """Resolve incumbent replicate SD for the worst-delta task on a relay screening row."""
+
+    if isinstance(incumbent_task_sd, (int, float)) and not isinstance(incumbent_task_sd, bool):
+        val = finite_float(incumbent_task_sd)
+        return val if val is not None and val > 0.0 else None
+    worst_tid: str | None = None
+    worst_td_sd: float | None = None
+    best_td_val: float | None = None
+    for td in row.get("task_deltas") or ():
+        if not isinstance(td, Mapping):
+            continue
+        d_val = finite_float(td.get("delta"))
+        if d_val is None:
+            continue
+        if best_td_val is None or d_val < best_td_val:
+            best_td_val = d_val
+            worst_tid = str(td.get("task") or "") or None
+            worst_td_sd = finite_float(td.get("incumbent_sd"))
+    if isinstance(incumbent_task_sd, Mapping):
+        if worst_tid and worst_tid in incumbent_task_sd:
+            mapped = finite_float(incumbent_task_sd.get(worst_tid))
+            if mapped is not None and mapped > 0.0:
+                return mapped
+        if not worst_tid:
+            vals = [v for raw in incumbent_task_sd.values() if (v := finite_float(raw)) is not None and v > 0.0]
+            if vals:
+                vals.sort()
+                return vals[len(vals) // 2]
+    direct = finite_float(row.get("min_delta_task_sd"))
+    if direct is not None and direct > 0.0:
+        return direct
+    if worst_td_sd is not None and worst_td_sd > 0.0:
+        return worst_td_sd
+    return None
+
+
 def _relay_stepping_stone(
     row: Mapping[str, Any],
     *,
     practical_delta: float | None = DEFAULT_MIN_DELTA,
     task_cap: float | None = DEFAULT_TASK_CAP,
+    incumbent_task_sd: Mapping[str, float] | float | None = None,
+    single_replicate: bool | None = None,
 ) -> bool:
     """Whether a sub-threshold Stage-1 candidate is still viable as an intermediate stepping stone to Stage 2.
 
     Used ONLY when zero candidates strictly cleared ``beats_incumbent`` on an intermediate relay stage.
     Strict ``beats_incumbent`` remains unchanged for final-gate promotion in ``select_finalists``, and
     the carried stepping stone is cross-checked on the complementary Stage-2 batch before any final-gate cost.
+
+    On single-replicate (``R=1``) screening where ``better >= 0.75 * paired``, widens tail tolerance modestly
+    with incumbent task replicate SD (when available), strictly capped at ``2.5 * task_cap`` so genuine crashes
+    are always rejected.
     """
 
     if not row.get("digest"):
@@ -540,8 +642,22 @@ def _relay_stepping_stone(
     min_paired = max(2, _min_paired_tasks(total_tasks)) if total_tasks > 0 else 2
     if paired < min_paired or better < paired / 2.0:
         return False
+    eff_cap = _coalesce_task_cap(task_cap)
     min_mean = SPLIT_MIN_DELTA_SHARE * _coalesce_min_delta(practical_delta)
-    max_loss = STEPPING_STONE_LOSS_CAP_MULT * _coalesce_task_cap(task_cap)
+    max_loss = STEPPING_STONE_LOSS_CAP_MULT * eff_cap
+    raw_reps = row.get("candidate_replicates")
+    is_single_rep = (
+        bool(single_replicate)
+        if single_replicate is not None
+        else (int(raw_reps) == 1 if isinstance(raw_reps, int) and not isinstance(raw_reps, bool) else True)
+    )
+    if is_single_rep and better >= 0.75 * paired:
+        worst_sd = _stepping_stone_worst_task_sd(row, incumbent_task_sd)
+        if worst_sd is not None and worst_sd > 0.0:
+            max_loss = min(
+                STEPPING_STONE_SD_MAX_LOSS_CAP_MULT * eff_cap,
+                max(max_loss, STEPPING_STONE_SD_MULT * worst_sd),
+            )
     if mean_d is None or mean_d < min_mean:
         return False
     if hl_d is None or hl_d <= 0.0:
@@ -557,6 +673,7 @@ def pick_stage_elites(
     allow_stepping_stone: bool = False,
     min_delta: float | None = DEFAULT_MIN_DELTA,
     task_cap: float | None = DEFAULT_TASK_CAP,
+    incumbent_task_sd: Mapping[str, float] | float | None = None,
 ) -> list[dict[str, Any]]:
     """Choose up to ``k`` distinct advancing stage elites (``beats_incumbent``) for the next relay stage.
 
@@ -603,7 +720,12 @@ def pick_stage_elites(
     if not chosen and allow_stepping_stone:
         stepping = [
             row for row in ranked
-            if _relay_stepping_stone(row, practical_delta=min_delta, task_cap=task_cap)
+            if _relay_stepping_stone(
+                row,
+                practical_delta=min_delta,
+                task_cap=task_cap,
+                incumbent_task_sd=incumbent_task_sd,
+            )
         ]
         if stepping:
             best_ss = max(
@@ -711,6 +833,7 @@ def pick_stage_leader(
     allow_stepping_stone: bool = False,
     min_delta: float | None = DEFAULT_MIN_DELTA,
     task_cap: float | None = DEFAULT_TASK_CAP,
+    incumbent_task_sd: Mapping[str, float] | float | None = None,
 ) -> dict[str, Any]:
     """Choose the next relay stage's starting harness: advance on ``beats_incumbent`` (or stepping stone if allowed)."""
 
@@ -721,6 +844,7 @@ def pick_stage_leader(
         allow_stepping_stone=allow_stepping_stone,
         min_delta=min_delta,
         task_cap=task_cap,
+        incumbent_task_sd=incumbent_task_sd,
     )
     return elites[0]
 
@@ -976,8 +1100,14 @@ def select_finalists(
                     break
             else:
                 _fb = _bucket["fallback_row"]
+                _fb_min = finite_float(_fb.get("min_delta"))
+                _fb_hl = finite_float(_fb.get("hl_delta"))
+                _fb_tail_bad = _fb_min is not None and _relay_tail_loss_rejected(
+                    worst_loss=max(0.0, -_fb_min), hl_delta=_fb_hl, task_cap=eff_cap
+                )
                 if (
-                    bool(_fb.get("beats_incumbent"))
+                    not _fb_tail_bad
+                    and bool(_fb.get("beats_incumbent"))
                     and is_finite(_fb.get("mean_delta"))
                     and float(_fb["mean_delta"]) > 0.0
                 ):
@@ -1161,7 +1291,12 @@ def select_finalists(
             norm_mean_delta = mean_delta
             robust_norm_delta = float(fb["robust_delta"]) if is_finite(fb.get("robust_delta")) else norm_mean_delta
             win_rate = float(fb.get("win_rate") or 0.0)
-            beats = bool(fb.get("beats_incumbent"))
+            fb_min = finite_float(fb.get("min_delta"))
+            fb_hl = finite_float(fb.get("hl_delta"))
+            fb_tail_bad = fb_min is not None and _relay_tail_loss_rejected(
+                worst_loss=max(0.0, -fb_min), hl_delta=fb_hl, task_cap=eff_cap
+            )
+            beats = bool(fb.get("beats_incumbent")) and not fb_tail_bad
             total_tasks = int(fb.get("total_tasks") or 0)
         if bucket["raw_scores"]:
             raw_means = [sum(vals) / len(vals) for vals in bucket["raw_scores"].values()]
