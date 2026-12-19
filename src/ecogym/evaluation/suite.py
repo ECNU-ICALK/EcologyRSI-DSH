@@ -316,8 +316,10 @@ def evaluate_probe_gate(
             active_failed_names[task_id] = failed_names
         if inc_r is not None:
             inc_rates_for_active.append(inc_r)
-        if p_passed is False or p_status == "failed":
-            strict_failures[task_id] = failed_names or ["probe_failed"]
+        if p_passed is False or p_status == "failed" or eff_rate < 1.0 - 1e-9 or bool(failed_names):
+            strict_failures[task_id] = failed_names or [
+                f"probe_pass_rate={eff_rate:.2f}<1.00" if eff_rate < 1.0 - 1e-9 else "probe_failed"
+            ]
 
     # Guard against spoofed/stray skipped_early_exit when no guaranteeing failure exists
     # (in calibrated mode only probe_errors guarantee failure; in strict mode either probe_errors or strict_failures).

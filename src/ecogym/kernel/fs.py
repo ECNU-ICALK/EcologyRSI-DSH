@@ -38,31 +38,52 @@ def _walk_regular_tree(
             if skip_file is not None and skip_file(name):
                 continue
             path = Path(directory) / name
-            info = os.lstat(path)
+            relative = path.relative_to(source)
+            try:
+                info = os.lstat(path)
+            except OSError as error:
+                raise CopyError(f"{relative}: {error}") from None
             if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-                raise CopyError(f"{path.relative_to(source)}: only regular files are allowed")
+                raise CopyError(f"{relative}: only regular files are allowed")
             if info.st_nlink > 1:
-                raise CopyError(f"{path.relative_to(source)}: hard links are not allowed")
+                raise CopyError(f"{relative}: hard links are not allowed")
             count += 1
             if count > max_files or total + info.st_size > max_bytes:
                 raise CopyError(f"more than {max_files} files or {max_bytes} bytes")
-            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            open_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
             try:
-                finfo = os.fstat(descriptor)
+                descriptor = os.open(path, open_flags)
+            except OSError as error:
+                raise CopyError(f"{relative}: {error}") from None
+            try:
+                try:
+                    finfo = os.fstat(descriptor)
+                except OSError as error:
+                    raise CopyError(f"{relative}: {error}") from None
                 if not stat.S_ISREG(finfo.st_mode):
-                    raise CopyError(f"{path.relative_to(source)}: only regular files are allowed")
+                    raise CopyError(f"{relative}: only regular files are allowed")
                 if finfo.st_nlink > 1:
-                    raise CopyError(f"{path.relative_to(source)}: hard links are not allowed")
+                    raise CopyError(f"{relative}: hard links are not allowed")
             except BaseException:
                 os.close(descriptor)
                 raise
             remaining = max_bytes - total
-            with os.fdopen(descriptor, "rb") as stream:
-                data = stream.read(remaining + 1)
+            try:
+                stream = os.fdopen(descriptor, "rb")
+            except OSError as error:
+                os.close(descriptor)
+                raise CopyError(f"{relative}: {error}") from None
+            except BaseException:
+                os.close(descriptor)
+                raise
+            try:
+                with stream:
+                    data = stream.read(remaining + 1)
+            except OSError as error:
+                raise CopyError(f"{relative}: {error}") from None
             if len(data) > remaining:
                 raise CopyError(f"more than {max_files} files or {max_bytes} bytes")
             total += len(data)
-            relative = path.relative_to(source)
             if target is not None:
                 destination = target / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)

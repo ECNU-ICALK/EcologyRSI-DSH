@@ -51,12 +51,15 @@ class Axis:
             return (math.log(value) - math.log(self.lo)) / (math.log(self.hi) - math.log(self.lo))
         return (value - self.lo) / (self.hi - self.lo)
 
-    def from_unit(self, unit: float) -> float:
+    def from_unit(self, unit: float) -> int | float:
         unit = min(1.0, max(0.0, unit))
         if self.param.log_scale:
-            return math.exp(math.log(self.lo) + unit * (math.log(self.hi) - math.log(self.lo)))
-        value = self.lo + unit * (self.hi - self.lo)
-        return float(round(value)) if self.param.kind == "int" else value
+            value = math.exp(math.log(self.lo) + unit * (math.log(self.hi) - math.log(self.lo)))
+        else:
+            value = self.lo + unit * (self.hi - self.lo)
+        if self.param.kind == "int":
+            return int(min(int(self.hi), max(int(self.lo), round(value))))
+        return value
 
     def describe(self, max_step: float) -> dict[str, Any]:
         unit = self.to_unit(self.value)
@@ -137,7 +140,15 @@ def check_edit(parent: Genome, child: Genome, *, max_step: float, max_changes: i
 def edit_from_dict(body: Mapping[str, Any]) -> Edit:
     if not isinstance(body, Mapping) or not isinstance(body.get("changes"), Mapping):
         raise SolverError("an edit is {changes: {path: value}, rationale}")
-    return Edit(dict(body["changes"]), str(body.get("rationale", "")), dict(body.get("meta", {})))
+    meta = body.get("meta")
+    if meta is None:
+        meta_dict: dict[str, Any] = {}
+    elif isinstance(meta, Mapping):
+        meta_dict = dict(meta)
+    else:
+        raise SolverError("edit.meta must be a mapping")
+    rationale = body.get("rationale", "")
+    return Edit(dict(body["changes"]), "" if rationale is None else str(rationale), meta_dict)
 
 
 __all__ = ["Axis", "Edit", "apply_edit", "axes", "check_edit", "edit_from_dict"]

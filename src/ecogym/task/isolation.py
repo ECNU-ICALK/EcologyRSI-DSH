@@ -28,9 +28,20 @@ class _PhysicalUnitRegistration:
     provider: StageUnitProvider
     strict_disjoint: bool = False
     ood_treatments: OodTreatmentExtractor | None = None
+    namespace: str | None = None
 
 
 _PROVIDERS: dict[str, _PhysicalUnitRegistration] = {}
+
+
+def _pool_key(reg: _PhysicalUnitRegistration) -> Any:
+    if reg.namespace is not None:
+        return ("ns", reg.namespace)
+    try:
+        hash(reg.provider)
+    except TypeError:
+        return ("id", id(reg.provider))
+    return ("provider", reg.provider)
 
 
 def register_physical_unit_provider(
@@ -39,6 +50,7 @@ def register_physical_unit_provider(
     *,
     strict_disjoint: bool = False,
     ood_treatments: OodTreatmentExtractor | None = None,
+    namespace: str | None = None,
 ) -> None:
     """Register a physical-unit inventory provider for ``dataset_id``."""
 
@@ -46,6 +58,7 @@ def register_physical_unit_provider(
         provider=provider,
         strict_disjoint=bool(strict_disjoint),
         ood_treatments=ood_treatments,
+        namespace=namespace,
     )
 
 
@@ -118,29 +131,63 @@ def check_suite_physical_isolation(
 ) -> list[str]:
     """Verify physical-unit train/holdout zero-intersection, sealed protection, and OOD treatment isolation."""
 
+    from .spec import task_spec
+
     prefix = f"suite {suite_id}: " if suite_id else ""
     violations: list[str] = []
-    train_dev: set[PhysicalUnit] = set()
-    holdout_dev: set[PhysicalUnit] = set()
-    sealed_all: set[PhysicalUnit] = set()
+    strict_train_dev: set[tuple[Any, PhysicalUnit]] = set()
+    strict_holdout_dev: set[tuple[Any, PhysicalUnit]] = set()
+    strict_sealed: set[tuple[Any, PhysicalUnit]] = set()
+    all_train_dev: set[tuple[Any, PhysicalUnit]] = set()
+    all_holdout_dev: set[tuple[Any, PhysicalUnit]] = set()
+    all_sealed: set[tuple[Any, PhysicalUnit]] = set()
 
-    for side, refs, dev_acc in (("train", train_refs, train_dev), ("holdout", holdout_refs, holdout_dev)):
+    for side, refs, strict_dev_acc, all_dev_acc in (
+        ("train", train_refs, strict_train_dev, all_train_dev),
+        ("holdout", holdout_refs, strict_holdout_dev, all_holdout_dev),
+    ):
         for ref in refs:
-            resolved = _resolve_task_units(ref)
-            if resolved is None:
+            try:
+                spec = task_spec(ref)
+            except (KeyError, ValueError):
                 continue
-            _ds, ep, stages, reg = resolved
-            dev_units = set().union(
+            reg = _PROVIDERS.get(spec.dataset)
+            if reg is None:
+                continue
+            if len(spec.episodes) != 1:
+                if reg.strict_disjoint:
+                    violations.append(
+                        f"{prefix}{ref} ({side}) uses strict physical isolation dataset {spec.dataset!r} "
+                        f"but has {len(spec.episodes)} episodes (expected 1)"
+                    )
+                continue
+            ep = spec.episodes[0]
+            stages = reg.provider(spec.dataset, ep)
+            if stages is None:
+                if reg.strict_disjoint:
+                    violations.append(
+                        f"{prefix}{ref} ({side}) uses strict physical isolation dataset {spec.dataset!r} "
+                        f"but physical units could not be resolved for episode {ep!r}"
+                    )
+                continue
+            pool = _pool_key(reg)
+            dev_raw = set().union(
                 stages.get("calibration_fit", set()),
                 stages.get("calibration_uq", set()),
                 stages.get("model_selection", set()),
             )
-            sealed_units = set().union(stages.get("validation", set()), stages.get("final_test", set()))
-            dev_acc.update(dev_units)
-            sealed_all.update(sealed_units)
-            if dev_units & sealed_units:
+            sealed_raw = set().union(stages.get("validation", set()), stages.get("final_test", set()))
+            dev_ns = {(pool, unit) for unit in dev_raw}
+            sealed_ns = {(pool, unit) for unit in sealed_raw}
+            all_dev_acc.update(dev_ns)
+            all_sealed.update(sealed_ns)
+            if not reg.strict_disjoint:
+                continue
+            strict_dev_acc.update(dev_ns)
+            strict_sealed.update(sealed_ns)
+            if dev_raw & sealed_raw:
                 violations.append(
-                    f"{prefix}{ref} ({side}) overlaps {len(dev_units & sealed_units)} physical dev/sealed units"
+                    f"{prefix}{ref} ({side}) overlaps {len(dev_raw & sealed_raw)} physical dev/sealed units"
                 )
             if reg.ood_treatments is not None:
                 pair = reg.ood_treatments(ep, stages)
@@ -153,15 +200,17 @@ def check_suite_physical_isolation(
                             f"model_selection treatments {overlap_t}"
                         )
 
-    cross_overlap = train_dev & holdout_dev
+    cross_overlap = (strict_train_dev & all_holdout_dev) | (all_train_dev & strict_holdout_dev)
     if cross_overlap:
         violations.append(
             f"{prefix}train and holdout share {len(cross_overlap)} physical development units (must be 0)"
         )
-    if (train_dev | holdout_dev) & sealed_all:
+    sealed_overlap = ((strict_train_dev | strict_holdout_dev) & all_sealed) | (
+        (all_train_dev | all_holdout_dev) & strict_sealed
+    )
+    if sealed_overlap:
         violations.append(
-            f"{prefix}development and sealed pools share {len((train_dev | holdout_dev) & sealed_all)} "
-            "physical units (must be 0)"
+            f"{prefix}development and sealed pools share {len(sealed_overlap)} physical units (must be 0)"
         )
     return violations
 

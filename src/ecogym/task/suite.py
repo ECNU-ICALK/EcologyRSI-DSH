@@ -135,7 +135,7 @@ def load_suite_spec(path: str | Path) -> SuiteSpec:
     fields.done()
     if gates.test == "signed_rank" and not signed_rank_reachable(len(spec.train), gates.confidence):
         raise ConfigError(f"suite {spec.id}: {len(spec.train)} training tasks are too few for the signed-rank test "
-                          f"at confidence {gates.confidence} (it needs 0.5^N <= {(1 - gates.confidence) / 2:.4g})")
+                          f"at confidence {gates.confidence} (it needs 0.5^N <= {1 - gates.confidence:.4g})")
     body = {"schema": "ecogym.suite/1", "id": spec.id, "train": spec.train, "holdout": spec.holdout,
             "gates": gates_body(spec.gates)}
     return replace(spec, digest=digest(body))

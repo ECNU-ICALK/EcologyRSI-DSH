@@ -202,9 +202,16 @@ class Genome:
 
     @staticmethod
     def from_dict(body: Mapping[str, Any], task: TaskSpec) -> Genome:
-        if set(body) - {"solver", "params"} or "solver" not in body:
+        if not isinstance(body, Mapping) or set(body) - {"solver", "params"} or "solver" not in body:
             raise SolverError("a genome is {solver, params}")
-        return Genome.build(str(body["solver"]), dict(body.get("params") or {}), task)
+        params = body.get("params")
+        if params is None:
+            params_dict: dict[str, Any] = {}
+        elif isinstance(params, Mapping):
+            params_dict = dict(params)
+        else:
+            raise SolverError("genome.params must be a mapping")
+        return Genome.build(str(body["solver"]), params_dict, task)
 
 
 _SOLVERS: dict[str, SolverSpec] = {}

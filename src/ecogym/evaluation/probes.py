@@ -390,52 +390,16 @@ def _predict_streaming_predictor(
     all_ep = frame.episode
     hist_mask = origins._history
 
-    for i in range(n_origins):
-        t_i = int(origins.time[i])
-        ep_i = int(origins.episode[i])
+    def _make_future_arg(origin_step: int, f_mat: np.ndarray) -> Any:
+        f_steps = np.arange(origin_step + 1, origin_step + max_h + 1, dtype=np.int64)
+        if pd is not None:
+            f_idx = pd.DatetimeIndex(_steps_to_datetimes(f_steps, frame.step), name="time")
+            return pd.DataFrame(f_mat.copy(), index=f_idx, columns=list(future_cols))
+        return {col: f_mat[:, ci].copy() for ci, col in enumerate(future_cols)}
 
-        future_arg: Any = None
-        if pass_future and fut_tensor is not None:
-            f_steps = np.arange(t_i + 1, t_i + max_h + 1, dtype=np.int64)
-            f_mat = fut_tensor[i]
-            if pd is not None:
-                f_idx = pd.DatetimeIndex(_steps_to_datetimes(f_steps, frame.step), name="time")
-                future_arg = pd.DataFrame(f_mat.copy(), index=f_idx, columns=list(future_cols))
-            else:
-                future_arg = {col: f_mat[:, ci].copy() for ci, col in enumerate(future_cols)}
-
-        if use_step:
-            row_idx = int(origins._rows[i])
-            row_map = {col: float(col_arrays[ci][row_idx]) for ci, col in enumerate(visible_cols)}
-            ts_val: Any = (
-                pd.Timestamp(_steps_to_datetimes(np.array([t_i]), frame.step)[0])
-                if pd is not None
-                else int(t_i)
-            )
-            try:
-                runner = copy.deepcopy(predictor)
-            except Exception:
-                runner = predictor
-            raw = runner.forecast_step(ts_val, row_map, future=future_arg) if pass_future else runner.forecast_step(
-                ts_val, row_map
-            )
-        else:
-            sel = (all_ep == ep_i) & (all_times <= t_i) & hist_mask
-            sel_times = all_times[sel]
-            mat = (
-                np.column_stack([arr[sel] for arr in col_arrays])
-                if col_arrays
-                else np.empty((sel_times.size, 0), dtype=np.float64)
-            )
-            if pd is not None:
-                h_idx = pd.DatetimeIndex(_steps_to_datetimes(sel_times, frame.step), name="time")
-                hist_arg: Any = pd.DataFrame(mat.copy(), index=h_idx, columns=list(visible_cols))
-            else:
-                hist_arg = {col: mat[:, ci].copy() for ci, col in enumerate(visible_cols)}
-            raw = predictor.forecast(hist_arg, future=future_arg) if pass_future else predictor.forecast(hist_arg)
-
+    def _record_raw(raw: Any, origin_idx: int) -> None:
         if not isinstance(raw, Mapping):
-            continue
+            return
         for target in task.target_names:
             seq = raw.get(target)
             if seq is None:
@@ -448,7 +412,126 @@ def _predict_streaming_predictor(
                     except (TypeError, ValueError):
                         continue
                     if math.isfinite(fv):
-                        out[f"{target}@{h}"][i] = fv
+                        out[f"{target}@{h}"][origin_idx] = fv
+
+    if use_step:
+        use_override_clones = pass_future and (origins._future_override is not None)
+        ep_to_indices: dict[int, list[int]] = {}
+        for i in range(n_origins):
+            ep_to_indices.setdefault(int(origins.episode[i]), []).append(i)
+
+        for ep_i, orig_indices in ep_to_indices.items():
+            try:
+                runner = copy.deepcopy(predictor)
+            except Exception as error:
+                raise RuntimeError(
+                    f"failed to deepcopy streaming predictor for forecast_step evaluation: {error}"
+                ) from error
+
+            max_t_i = max(int(origins.time[idx]) for idx in orig_indices)
+            row_to_origins: dict[int, list[int]] = {}
+            for idx in orig_indices:
+                row_to_origins.setdefault(int(origins._rows[idx]), []).append(idx)
+
+            step_mask = (all_ep == ep_i) & (all_times <= max_t_i) & hist_mask
+            for r in row_to_origins:
+                step_mask[r] = True
+            step_rows = np.flatnonzero(step_mask)
+            if step_rows.size > 1:
+                step_rows = step_rows[np.argsort(all_times[step_rows], kind="mergesort")]
+
+            base_fut_tensor: np.ndarray | None = None
+            if pass_future:
+                step_base_origins = Origins(
+                    frame,
+                    step_rows,
+                    stage=origins.stage,
+                    history=origins._history,
+                    labels=None,
+                    future_region=origins._future_region,
+                    known_future_roles=origins._known_future_roles,
+                    target_names=origins._target_names,
+                    strata_column=origins._strata_column,
+                    _future_override=None,
+                    _fill_cache=origins._fill_cache,
+                )
+                base_fut_tensor = np.full((step_rows.size, max_h, len(future_cols)), np.nan, dtype=np.float64)
+                for ci, fcol in enumerate(future_cols):
+                    for h in range(1, max_h + 1):
+                        base_fut_tensor[:, h - 1, ci] = step_base_origins.future_known(fcol, h)
+
+            step_dts = _steps_to_datetimes(all_times[step_rows], frame.step) if pd is not None else None
+            last_pos = int(step_rows.size) - 1
+
+            for pos, row_idx_np in enumerate(step_rows):
+                row_idx = int(row_idx_np)
+                t_r = int(all_times[row_idx])
+                row_map = {col: float(col_arrays[ci][row_idx]) for ci, col in enumerate(visible_cols)}
+                ts_val: Any = pd.Timestamp(step_dts[pos]) if (pd is not None and step_dts is not None) else t_r
+                wanting = row_to_origins.get(row_idx)
+
+                if use_override_clones:
+                    if wanting:
+                        for orig_i in wanting:
+                            try:
+                                probe_runner = copy.deepcopy(runner)
+                            except Exception as error:
+                                raise RuntimeError(
+                                    f"failed to deepcopy streaming predictor for forecast_step evaluation: {error}"
+                                ) from error
+                            fut_arg = (
+                                _make_future_arg(t_r, fut_tensor[orig_i])
+                                if fut_tensor is not None
+                                else None
+                            )
+                            raw = probe_runner.forecast_step(ts_val, row_map, future=fut_arg)
+                            _record_raw(raw, orig_i)
+                    if pos < last_pos:
+                        base_fut_arg = (
+                            _make_future_arg(t_r, base_fut_tensor[pos])
+                            if base_fut_tensor is not None
+                            else None
+                        )
+                        runner.forecast_step(ts_val, row_map, future=base_fut_arg)
+                else:
+                    base_fut_arg = (
+                        _make_future_arg(t_r, base_fut_tensor[pos])
+                        if (pass_future and base_fut_tensor is not None)
+                        else None
+                    )
+                    raw = (
+                        runner.forecast_step(ts_val, row_map, future=base_fut_arg)
+                        if pass_future
+                        else runner.forecast_step(ts_val, row_map)
+                    )
+                    if wanting:
+                        for orig_i in wanting:
+                            _record_raw(raw, orig_i)
+        return out
+
+    for i in range(n_origins):
+        t_i = int(origins.time[i])
+        ep_i = int(origins.episode[i])
+
+        future_arg: Any = (
+            _make_future_arg(t_i, fut_tensor[i])
+            if (pass_future and fut_tensor is not None)
+            else None
+        )
+        sel = (all_ep == ep_i) & (all_times <= t_i) & hist_mask
+        sel_times = all_times[sel]
+        mat = (
+            np.column_stack([arr[sel] for arr in col_arrays])
+            if col_arrays
+            else np.empty((sel_times.size, 0), dtype=np.float64)
+        )
+        if pd is not None:
+            h_idx = pd.DatetimeIndex(_steps_to_datetimes(sel_times, frame.step), name="time")
+            hist_arg: Any = pd.DataFrame(mat.copy(), index=h_idx, columns=list(visible_cols))
+        else:
+            hist_arg = {col: mat[:, ci].copy() for ci, col in enumerate(visible_cols)}
+        raw = predictor.forecast(hist_arg, future=future_arg) if pass_future else predictor.forecast(hist_arg)
+        _record_raw(raw, i)
     return out
 
 
@@ -472,7 +555,7 @@ def _clip_prediction_map(
             tgt = ctx.task.target(cell.target)
             lo = -np.inf if tgt.lo is None else tgt.lo
             hi = np.inf if tgt.hi is None else tgt.hi
-            clipped_out[cell.key] = np.clip(vals, lo, hi)
+            clipped_out[cell.key] = np.where(np.isfinite(vals), np.clip(vals, lo, hi), np.nan)
         else:
             clipped_out[cell.key] = vals
     return clipped_out, raw_out

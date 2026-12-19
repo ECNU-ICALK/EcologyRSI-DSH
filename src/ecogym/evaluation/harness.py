@@ -11,6 +11,7 @@ development-stage evaluations are cached by genome digest.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -132,7 +133,8 @@ class Bench:
         for name in task.target_names:
             values = self.frame.columns[name][fit_mask]
             values = values[np.isfinite(values)]
-            self.scales[name] = max(float(np.sqrt(np.mean((values - values.mean()) ** 2))), SCALE_FLOOR)
+            std = float(np.sqrt(np.mean((values - values.mean()) ** 2))) if values.size else 0.0
+            self.scales[name] = max(SCALE_FLOOR, std) if math.isfinite(std) else SCALE_FLOOR
         self._stages: dict[str, StageData] = {}
         self._fits: dict[str, Any] = {}
         self._evaluations: dict[tuple[str, str], Evaluation] = {}
@@ -267,7 +269,7 @@ class Bench:
             target = self.task.target(cell.target)
             low = -np.inf if target.lo is None else target.lo
             high = np.inf if target.hi is None else target.hi
-            bounded = np.clip(values, low, high)
+            bounded = np.where(np.isfinite(values), np.clip(values, low, high), np.nan)
             clipped.append(int(np.sum(np.isfinite(values) & (bounded != values))))
             raw_rows.append(values)
             rows.append(bounded)

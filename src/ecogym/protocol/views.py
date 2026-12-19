@@ -238,14 +238,11 @@ class Origins:
             raise LeakageError(f"future_known() cannot read target column {column!r}")
         if self._is_audit_column(column, spec) or spec.role == "outcome":
             raise LeakageError(f"future_known() cannot read forbidden column {column!r} (role {spec.role!r})")
-        if self._known_future_roles and allowed_roles is not None:
-            effective = self._known_future_roles & frozenset(allowed_roles)
-        elif self._known_future_roles:
-            effective = self._known_future_roles
-        elif allowed_roles is not None:
-            effective = frozenset(allowed_roles)
-        else:
-            effective = frozenset()
+        effective = (
+            self._known_future_roles & frozenset(allowed_roles)
+            if allowed_roles is not None
+            else self._known_future_roles
+        )
         if spec.role not in effective:
             raise LeakageError(
                 f"future_known() denied for column {column!r} (role {spec.role!r}); "

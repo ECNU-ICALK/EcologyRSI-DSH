@@ -13,9 +13,10 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import threading
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -87,12 +88,45 @@ def _event_hash(prev: str, run_id: str, kind: str, at: str, body: str) -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+def _harden_sqlite_files(path: Path) -> None:
+    """Enforce owner-only 0o600 permissions on SQLite DB and WAL/SHM/journal sidecars owned by current euid."""
+
+    euid = os.geteuid() if hasattr(os, "geteuid") else None
+    for candidate in (
+        path,
+        Path(f"{path}-wal"),
+        Path(f"{path}-shm"),
+        Path(f"{path}-journal"),
+    ):
+        try:
+            info = os.lstat(candidate)
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        if euid is not None and info.st_uid != euid:
+            continue
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            with suppress(OSError):
+                os.chmod(candidate, 0o600)
+
+
 class Ledger:
     """One SQLite file holding any number of runs."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._is_memory = str(path) == ":memory:"
+        if not self._is_memory:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            create_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(self.path, create_flags, 0o600)
+            except OSError:
+                pass
+            else:
+                os.close(fd)
+            self._harden_files()
         self._db = sqlite3.connect(self.path, isolation_level=None, timeout=30.0)
         self._db.execute("PRAGMA busy_timeout=30000")
         self._db.execute("PRAGMA synchronous=NORMAL")
@@ -112,20 +146,48 @@ class Ledger:
                         )
                 except BaseException:
                     self._db.close()
+                    self._harden_files()
                     raise
                 new_key = self._file_key()
                 if new_key is not None:
                     _INITIALIZED.add(new_key)
+        self._harden_files()
+
+    def _harden_files(self) -> None:
+        if not self._is_memory:
+            _harden_sqlite_files(self.path)
 
     def _file_key(self) -> tuple[str, int, int] | None:
+        if self._is_memory:
+            return None
         try:
             info = os.stat(self.path)
             return (str(self.path.resolve()), info.st_dev, info.st_ino)
         except OSError:
             return None
 
+    def checkpoint(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
+        """Run a SQLite WAL checkpoint and keep DB/WAL/SHM permissions locked to 0o600."""
+
+        mode_norm = str(mode).upper()
+        if mode_norm not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+            raise ValueError(f"unsupported WAL checkpoint mode {mode!r}")
+        try:
+            row = self._db.execute(f"PRAGMA wal_checkpoint({mode_norm})").fetchone()
+        finally:
+            self._harden_files()
+        if row is None:
+            return (0, 0, 0)
+        return (int(row[0]), int(row[1]), int(row[2]))
+
     def close(self) -> None:
-        self._db.close()
+        try:
+            self._harden_files()
+        finally:
+            try:
+                self._db.close()
+            finally:
+                self._harden_files()
 
     def __enter__(self) -> Ledger:
         return self
@@ -141,7 +203,10 @@ class Ledger:
         except BaseException:
             self._db.execute("ROLLBACK")
             raise
-        self._db.execute("COMMIT")
+        else:
+            self._db.execute("COMMIT")
+        finally:
+            self._harden_files()
 
     def append(self, run_id: str, kind: str, body: Any, *, after: int | None = None) -> Event:
         """Append one event. ``after``: only if the run's newest event still has that sequence number
@@ -309,6 +374,7 @@ class Ledger:
             row = self._db.execute("SELECT seq FROM sqlite_sequence WHERE name = 'events'").fetchone()
         finally:
             self._db.execute("COMMIT")
+            self._harden_files()
         if row is not None and int(row[0]) >= expected:
             missing.append((expected, int(row[0])))
         if missing:
