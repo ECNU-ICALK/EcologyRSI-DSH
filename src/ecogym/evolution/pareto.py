@@ -88,7 +88,9 @@ HETERO_DROP_RATIO = 0.15
 SPECIALIST_DROP_RATIO = 0.12
 BEHAVIOR_DIST_MIN = 0.015
 CLADE_STAGNANT_CHILDREN = 2
+CLADE_EVICT_CHILDREN = 3
 CLADE_STAGNANT_MIN_GAIN = 0.001
+MAX_VERSION_TASK_ROWS = 12
 
 
 def behavior_distance(
@@ -1636,11 +1638,13 @@ def clade_progress(
         count = len(gains)
         max_gain = max(gains) if gains else -math.inf
         pos = sum(1 for g in gains if g >= CLADE_STAGNANT_MIN_GAIN)
+        neg = sum(1 for g in gains if g < 0.0)
         stagnant = count >= CLADE_STAGNANT_CHILDREN and max_gain < CLADE_STAGNANT_MIN_GAIN
         stats[dig] = {
             "children": count,
             "max_gain": round(max_gain, 6) if math.isfinite(max_gain) else None,
             "positive": pos,
+            "negative": neg,
             "stagnant": stagnant,
         }
     return stats
@@ -2046,6 +2050,33 @@ def dgm_parent_weights(
     return ranked
 
 
+def _clade_exhaustion(
+    digest: str,
+    counts: Mapping[str, int],
+    clade_stats: Mapping[str, Mapping[str, Any]] | None,
+) -> tuple[int, bool, bool]:
+    """Return ``(children, stagnant_clade, exhausted)`` for island/stepping-stone eviction.
+
+    A clade is flagged ``stagnant_clade`` when ``clade_stats`` marks ``stagnant=True`` OR when it has
+    accumulated ``>= CLADE_EVICT_CHILDREN`` (3) children with zero positive descendants (all negative/failing).
+    A candidate is ``exhausted`` when it has ``children >= 2`` or ``stagnant_clade`` is True.
+    """
+
+    children = max(0, int(counts.get(digest, 0)))
+    st = (clade_stats.get(digest) or {}) if clade_stats else {}
+    clade_children = max(children, int(st.get("children") or 0))
+    clade_positive = int(st.get("positive") or 0)
+    clade_max_gain = finite_float(st.get("max_gain"))
+    stagnant_clade = bool(st.get("stagnant")) or (
+        bool(st)
+        and clade_children >= CLADE_EVICT_CHILDREN
+        and clade_positive == 0
+        and (clade_max_gain is None or clade_max_gain < CLADE_STAGNANT_MIN_GAIN)
+    )
+    exhausted = bool(children >= 2 or stagnant_clade)
+    return children, stagnant_clade, exhausted
+
+
 def select_stepping_stone_parent(
     points: Sequence[ArchivePoint],
     children_counts: Mapping[str, int] | None = None,
@@ -2054,13 +2085,29 @@ def select_stepping_stone_parent(
     min_win_share: float = 0.5,
     clade_stats: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
-    """Pick the highest-priority stepping-stone parent for host-driven exploration slot initialization."""
+    """Pick the highest-priority non-stagnant stepping-stone parent for exploration slot initialization."""
 
-    eligible = [pt for pt in points if _effective_delta(pt) >= min_delta and pt.win_share >= min_win_share]
+    counts = children_counts or {}
+    eligible: list[ArchivePoint] = []
+    for pt in points:
+        if _effective_delta(pt) < min_delta or pt.win_share < min_win_share:
+            continue
+        children, stagnant_clade, _ = _clade_exhaustion(pt.digest, counts, clade_stats)
+        if stagnant_clade:
+            continue
+        if (
+            children >= CLADE_EVICT_CHILDREN
+            and clade_stats
+            and int((clade_stats.get(pt.digest) or {}).get("positive") or 0) == 0
+        ):
+            continue
+        eligible.append(pt)
     if not eligible:
         return None
-    positive = [pt for pt in eligible if _effective_delta(pt) > 0.0]
-    ranked = dgm_parent_weights(positive or eligible, children_counts, clade_stats=clade_stats)
+    unexhausted = [pt for pt in eligible if not _clade_exhaustion(pt.digest, counts, clade_stats)[2]]
+    pool = unexhausted or eligible
+    positive = [pt for pt in pool if _effective_delta(pt) > 0.0]
+    ranked = dgm_parent_weights(positive or pool, counts, clade_stats=clade_stats)
     return ranked[0] if ranked else None
 
 
@@ -2079,8 +2126,9 @@ def build_island_table(
 
     - ``island_0`` (Exploit / Stepping-Stone): CMP-weighted stepping stones decaying stagnant clades.
     - ``island_1`` (Heterogeneous Paradigm): behaviorally distant niche (ranked by ``behavior_distance``
-      combining ``1 - err_corr`` and normalized prediction RMS distance) with scale-adaptive drop tolerance.
-    - ``island_2`` (Specialist): strongest specialist on the incumbent's weakest horizon or weakest group.
+      combining ``1 - err_corr`` and normalized prediction RMS distance) with scale-adaptive drop tolerance;
+      evicts ``exhausted`` / ``stagnant_clade`` lineages so dead clades cannot stay pinned as ``leader``.
+    - ``island_2`` (Specialist): strongest non-exhausted specialist on the incumbent's weakest horizon or group.
     """
 
     counts = children_counts or {}
@@ -2102,14 +2150,24 @@ def build_island_table(
         )
     )
 
-    # Island 0: CMP-weighted stepping stones
+    # Island 0: CMP-weighted stepping stones (evict severely stagnant clades from leader)
     i0_floor = max(eff_specialist_floor, -0.005)
     i0_eligible = [pt for pt in pool if _effective_delta(pt) >= i0_floor]
     i0_ranked = dgm_parent_weights(i0_eligible, counts, clade_stats=clade_stats)
-    i0_leader = i0_ranked[0] if i0_ranked else None
+    i0_leader = next(
+        (
+            item
+            for item in i0_ranked
+            if not _clade_exhaustion(str(item["digest"]), counts, clade_stats)[1]
+        ),
+        None,
+    )
 
     # Island 1: Behaviorally diverse / heterogeneous paradigm niche (scale-adaptive drop floor)
-    i1_candidates: list[tuple[tuple[int, float, int, float, str], dict[str, Any]]] = []
+    # Exhausted (children >= 2) or stagnant clades are evicted rather than merely deprioritized,
+    # preventing a sole stagnant clade from staying pinned forever as Island 1 leader.
+    i1_candidates: list[tuple[tuple[float, int, float, str], dict[str, Any]]] = []
+    i1_evicted: list[str] = []
     for pt in pool:
         eff_d = _effective_delta(pt)
         if eff_d < eff_hetero_floor:
@@ -2119,9 +2177,10 @@ def build_island_table(
         behaviorally_distinct = b_dist is not None and b_dist >= BEHAVIOR_DIST_MIN
         if not (behaviorally_distinct or has_new_family):
             continue
-        children = max(0, int(counts.get(pt.digest, 0)))
-        stagnant_clade = bool(clade_stats and (clade_stats.get(pt.digest) or {}).get("stagnant"))
-        exhausted = int(children >= 2 or stagnant_clade)
+        children, stagnant_clade, exhausted = _clade_exhaustion(pt.digest, counts, clade_stats)
+        if exhausted:
+            i1_evicted.append(pt.label)
+            continue
         # Prioritize larger behavioral distance (lower novelty_rank is better)
         eff_dist = b_dist if b_dist is not None else (0.10 if has_new_family else 0.0)
         novelty_rank = -eff_dist - (0.02 if has_new_family else 0.0) + 0.02 * min(children, 5)
@@ -2147,7 +2206,7 @@ def build_island_table(
             "stagnant_clade": stagnant_clade,
             "reason": "，".join(reason_bits),
         }
-        i1_candidates.append(((exhausted, novelty_rank, children, -eff_d, pt.label), entry))
+        i1_candidates.append(((novelty_rank, children, -eff_d, pt.label), entry))
     i1_candidates.sort(key=lambda item: item[0])
     i1_members = [entry for _, entry in i1_candidates[:4]]
     i1_leader = i1_members[0] if i1_members else None
@@ -2172,14 +2231,13 @@ def build_island_table(
     )
     weakest_g = min(inc_g, key=inc_g.__getitem__) if inc_g else (all_g[0] if all_g else None)
 
-    i2_candidates: list[tuple[tuple[int, float, int, float, str], dict[str, Any]]] = []
+    i2_candidates: list[tuple[tuple[float, int, float, str], dict[str, Any]]] = []
+    i2_evicted: list[str] = []
     for pt in pool:
         eff_d = _effective_delta(pt)
         if eff_d < eff_specialist_floor:
             continue
-        children = max(0, int(counts.get(pt.digest, 0)))
-        stagnant_clade = bool(clade_stats and (clade_stats.get(pt.digest) or {}).get("stagnant"))
-        exhausted = int(children >= 2 or stagnant_clade)
+        children, stagnant_clade, exhausted = _clade_exhaustion(pt.digest, counts, clade_stats)
         best_gain = -math.inf
         niche_desc = ""
         if weakest_h is not None and weakest_h in pt.horizons and pt.horizons[weakest_h] > 0.0005:
@@ -2199,6 +2257,9 @@ def build_island_table(
                     best_gain = gv
                     niche_desc = f"专长组 {g} ({gv:+.4f})"
         if niche_desc:
+            if exhausted:
+                i2_evicted.append(pt.label)
+                continue
             entry = {
                 "label": pt.label,
                 "digest": pt.digest,
@@ -2208,18 +2269,14 @@ def build_island_table(
                 "niche": niche_desc,
                 "niche_gain": round(best_gain, 4),
             }
-            i2_candidates.append(((exhausted, -best_gain, children, -eff_d, pt.label), entry))
+            i2_candidates.append(((-best_gain, children, -eff_d, pt.label), entry))
     i2_candidates.sort(key=lambda item: item[0])
     i2_members = [entry for _, entry in i2_candidates[:4]]
     # Prefer an unexhausted Island 2 leader distinct from Island 1's leader when multiple specialists exist
     i1_dig = i1_leader["digest"] if i1_leader else None
     i2_leader = (
-        next(
-            (m for m in i2_members if m["digest"] != i1_dig and m["children"] < 2 and not m.get("stagnant_clade")),
-            None,
-        )
-        or next((m for m in i2_members if m["children"] < 2 and not m.get("stagnant_clade")), None)
-        or next((m for m in i2_members if m["digest"] != i1_dig), i2_members[0] if i2_members else None)
+        next((m for m in i2_members if m["digest"] != i1_dig), None)
+        or (i2_members[0] if i2_members else None)
     )
 
     return {
@@ -2229,6 +2286,7 @@ def build_island_table(
             "drop_floor": eff_hetero_floor,
             "leader": i1_leader,
             "members": i1_members,
+            **({"evicted": i1_evicted} if i1_evicted else {}),
         },
         "island_2": {
             "name": "最弱时距/分组专长岛",
@@ -2237,6 +2295,7 @@ def build_island_table(
             "weakest_group": weakest_g,
             "leader": i2_leader,
             "members": i2_members,
+            **({"evicted": i2_evicted} if i2_evicted else {}),
         },
     }
 
@@ -2626,6 +2685,181 @@ def operator_schedule_section(
     return ("\n".join(lines) + "\n") if lines else ""
 
 
+def render_version_task_matrix(
+    points: Sequence[ArchivePoint],
+    *,
+    incumbent_digest: str = "",
+    incumbent_abs: Mapping[str, Any] | None = None,
+    digests: Mapping[str, str] | None = None,
+    by_label: Mapping[str, Mapping[str, Any]] | None = None,
+    max_rows: int = MAX_VERSION_TASK_ROWS,
+) -> str:
+    """Render a compact, bounded, deterministic ``Version x Task`` hidden score matrix for ``archive/README.md``.
+
+    Marks the per-task record-holder with ``★`` and emits a one-line record-holder index so evolvers never lose
+    track of which archived version achieved the best hidden score on each task.
+    """
+
+    inc_tasks: dict[str, float] = {
+        str(k): v
+        for k, raw in ((incumbent_abs or {}).get("tasks") or {}).items()
+        if (v := finite_float(raw)) is not None
+    }
+    if not inc_tasks and by_label:
+        # Fallback when incumbent_abs was not supplied: infer incumbent per-task scores from same-parent decisions
+        for pt in sorted(points, key=lambda p: (p.generation, p.label), reverse=True):
+            if incumbent_digest and pt.parent and pt.parent != incumbent_digest:
+                continue
+            cand = by_label.get(pt.label) or {}
+            dec = cand.get("decision") if isinstance(cand.get("decision"), Mapping) else {}
+            for item in (dec.get("tasks") or ()):
+                if isinstance(item, Mapping) and item.get("task"):
+                    tid = str(item["task"])
+                    if tid not in inc_tasks and (iv := finite_float(item.get("incumbent"))) is not None:
+                        inc_tasks[tid] = iv
+            if inc_tasks:
+                break
+
+    cand_by_digest: dict[str, dict[str, Any]] = {}
+    for pt in points:
+        if incumbent_digest and pt.digest == incumbent_digest:
+            continue
+        if not pt.abs_tasks:
+            continue
+        key = pt.digest or f"label:{pt.label}"
+        prev = cand_by_digest.get(key)
+        if prev is None or (pt.generation, pt.label) < (prev["generation"], prev["label"]):
+            cand_by_digest[key] = {
+                "label": pt.label,
+                "digest": pt.digest,
+                "generation": pt.generation,
+                "is_incumbent": False,
+                "tasks": dict(pt.abs_tasks),
+            }
+        else:
+            prev["tasks"].update(pt.abs_tasks)
+
+    cand_rows = list(cand_by_digest.values())
+    if not cand_rows or (not inc_tasks and len(cand_rows) < 2):
+        return ""
+
+    inc_label = ""
+    if incumbent_digest and digests:
+        inc_label = next((lbl for lbl, dig in digests.items() if dig == incumbent_digest), "")
+    if not inc_label:
+        inc_label = incumbent_digest[:12] if incumbent_digest else "incumbent"
+    inc_row: dict[str, Any] | None = (
+        {
+            "label": inc_label,
+            "digest": incumbent_digest,
+            "generation": 0,
+            "is_incumbent": True,
+            "tasks": inc_tasks,
+        }
+        if inc_tasks
+        else None
+    )
+
+    all_rows = ([inc_row] if inc_row is not None else []) + cand_rows
+    all_tasks = sorted({tid for row in all_rows for tid in row["tasks"]})
+    if not all_tasks:
+        return ""
+
+    task_records: dict[str, dict[str, Any]] = {}
+    for tid in all_tasks:
+        contenders = [row for row in all_rows if tid in row["tasks"]]
+        if not contenders:
+            continue
+        best = max(
+            contenders,
+            key=lambda r: (
+                round(r["tasks"][tid], 6),
+                not r["is_incumbent"],
+                float(sum(r["tasks"].values()) / len(r["tasks"])) if r["tasks"] else -1e9,
+                -r["generation"],
+            ),
+        )
+        task_records[tid] = {
+            "label": best["label"],
+            "digest": best["digest"],
+            "score": best["tasks"][tid],
+        }
+
+    def _mean_val(row: Mapping[str, Any]) -> float:
+        vals = [row["tasks"][t] for t in all_tasks if t in row["tasks"]]
+        return float(sum(vals) / len(vals)) if vals else -1e9
+
+    rec_digests = {str(info["digest"]) for info in task_records.values() if info.get("digest")}
+    rec_labels = {str(info["label"]) for info in task_records.values() if info.get("label")}
+    selected = list(cand_rows)
+    omitted = 0
+    if len(cand_rows) > max_rows:
+        must_keep = [
+            row for row in cand_rows
+            if (row.get("digest") and row["digest"] in rec_digests) or row["label"] in rec_labels
+        ]
+        keep_ids = {id(row) for row in must_keep}
+        remaining = [row for row in cand_rows if id(row) not in keep_ids]
+        by_mean = sorted(remaining, key=lambda r: (-_mean_val(r), -r["generation"], r["label"]))
+        for row in by_mean[:3]:
+            if len(must_keep) >= max_rows:
+                break
+            must_keep.append(row)
+            keep_ids.add(id(row))
+        by_recent = sorted(
+            (row for row in remaining if id(row) not in keep_ids),
+            key=lambda r: (-r["generation"], r["label"]),
+        )
+        for row in by_recent:
+            if len(must_keep) >= max_rows:
+                break
+            must_keep.append(row)
+            keep_ids.add(id(row))
+        selected = must_keep
+        omitted = len(cand_rows) - len(selected)
+
+    selected.sort(key=lambda r: (r["generation"], r["label"]))
+    display_rows = ([inc_row] if inc_row is not None else []) + selected
+
+    lines = [
+        "",
+        "## 版本 × 任务隐藏期绝对成绩榜（★ = 该任务历史最高纪录）",
+        "",
+        "| 版本 | " + " | ".join(f"`{tid}`" for tid in all_tasks) + " | 平均 |",
+        "|---|" + "---:|" * (len(all_tasks) + 1),
+    ]
+    for row in display_rows:
+        lbl_txt = f"在任 (`{row['label']}`)" if row["is_incumbent"] else f"`{row['label']}`"
+        cells_txt: list[str] = []
+        present: list[float] = []
+        for tid in all_tasks:
+            val = row["tasks"].get(tid)
+            if val is None:
+                cells_txt.append("–")
+                continue
+            present.append(val)
+            best_sc = (task_records.get(tid) or {}).get("score")
+            is_best = best_sc is not None and abs(val - best_sc) <= 1e-6
+            cells_txt.append(f"**{val:+.4f} ★**" if is_best else f"{val:+.4f}")
+        mean_str = f"{(sum(present) / len(present)):+.4f}" if present else "–"
+        lines.append(f"| {lbl_txt} | " + " | ".join(cells_txt) + f" | {mean_str} |")
+
+    rec_bits = [
+        f"`{tid}` → `{task_records[tid]['label']}` ({task_records[tid]['score']:+.4f})"
+        for tid in all_tasks
+        if tid in task_records
+    ]
+    if rec_bits:
+        lines.append("")
+        lines.append("- **各任务历史纪录（Record-Holders）**：" + "；".join(rec_bits))
+    if omitted > 0:
+        lines.append(
+            "- 注：已保留在任、全部任务纪录保持者、总分前列与近期版本"
+            f"（展示 {len(selected)}/{len(cand_rows)} 个候选）。"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def render_pareto_section(
     by_label: Mapping[str, dict[str, Any]],
     digests: Mapping[str, str],
@@ -2641,7 +2875,8 @@ def render_pareto_section(
     clade_stats: Mapping[str, Mapping[str, Any]] | None = None,
     islands: Mapping[str, Any] | None = None,
 ) -> str:
-    """Markdown section for multi-objective Pareto frontier, 3-niche islands, stepping stones, and crossover pairs."""
+    """Markdown section for Version x Task leaderboard, multi-objective Pareto frontier, 3-niche islands,
+    stepping stones, and crossover pairs."""
 
     points = extract_points(
         by_label,
@@ -2654,8 +2889,15 @@ def render_pareto_section(
         err_corr_by_digest=err_corr_by_digest,
         task_groups=task_groups,
     )
+    matrix_md = render_version_task_matrix(
+        points,
+        incumbent_digest=parent or "",
+        incumbent_abs=incumbent_abs,
+        digests=digests,
+        by_label=by_label,
+    )
     if len(points) < 2:
-        return ""
+        return matrix_md
     front = pareto_front(points)
     leaders = niche_leaders(points)
     pairs = crossover_pairs(points)
@@ -2724,15 +2966,17 @@ def render_pareto_section(
             lines.append(
                 f"  - `{pair['a']}`（强于 {pair['a_strength']}） × `{pair['b']}`（强于 {pair['b_strength']}）{tag}"
             )
-    return "\n".join(lines) + "\n"
+    return matrix_md + "\n".join(lines) + "\n"
 
 
 __all__ = [
     "BEHAVIOR_DIST_MIN",
+    "CLADE_EVICT_CHILDREN",
     "CLADE_STAGNANT_CHILDREN",
     "CLADE_STAGNANT_MIN_GAIN",
     "HETERO_DROP_FLOOR",
     "HETERO_DROP_RATIO",
+    "MAX_VERSION_TASK_ROWS",
     "SPECIALIST_DROP_FLOOR",
     "SPECIALIST_DROP_RATIO",
     "ArchivePoint",
@@ -2755,6 +2999,7 @@ __all__ = [
     "prediction_rms_distance",
     "relative_drop_floor",
     "render_pareto_section",
+    "render_version_task_matrix",
     "select_stepping_stone_parent",
     "unused_ml_families",
 ]

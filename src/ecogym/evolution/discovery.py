@@ -468,6 +468,65 @@ def method_source(value: str) -> str:
         raise ToolError(str(error)) from None
 
 
+def _collect_ready_builtin_trainers(
+    model_context: Any,
+    caps: Mapping[str, Any] | None,
+    *,
+    eff_device: str,
+) -> list[dict[str, Any]]:
+    """Dynamically introspect ready built-in GPU/neural/tabular trainers from ``ecogym.episodes.models``."""
+
+    try:
+        from ..episodes.models.catalog import TRAINER_CATALOG
+    except Exception:
+        return []
+    caps_models = dict((caps or {}).get("models") or {}) if isinstance(caps, Mapping) else {}
+    is_allowed = getattr(model_context, "is_model_allowed", None)
+    ready: list[dict[str, Any]] = []
+    for trainer_id, spec in TRAINER_CATALOG.items():
+        if not spec.supported:
+            continue
+        if callable(is_allowed) and not is_allowed(trainer_id, category="trainer"):
+            continue
+        cap_entry = caps_models.get(trainer_id)
+        if caps_models:
+            if not isinstance(cap_entry, Mapping) or str(cap_entry.get("status") or "") != "ready":
+                continue
+            dev = str(cap_entry.get("device") or "")
+        else:
+            if not spec.builtin:
+                continue
+            dev = "cpu"
+        if not dev:
+            dev = "cpu" if (spec.builtin or "torch" not in spec.requires_packages) else eff_device
+        is_seq = spec.interface == "sequence"
+        model_type = "sequence_future_conditioned" if is_seq else "tabular"
+        invocation = (
+            f"train_standalone_model(trainer='{trainer_id}', ...) | "
+            f"ecogym_models.fit_sequence('{trainer_id}', history, spec, future=...) + "
+            "ecogym_models.predict_sequence(handle, history, future=...)"
+            if is_seq
+            else (
+                f"train_standalone_model(trainer='{trainer_id}', ...) | "
+                f"ecogym_models.fit_tabular('{trainer_id}', X, y) + "
+                "ecogym_models.predict_tabular(handle, X)"
+            )
+        )
+        ready.append({
+            "id": trainer_id,
+            "name": spec.name,
+            "model_type": model_type,
+            "interface": spec.interface,
+            "family": spec.family,
+            "device": dev,
+            "speed_tier": spec.speed_tier,
+            "future_conditioned": is_seq,
+            "description": spec.description,
+            "invocation": invocation,
+        })
+    return ready
+
+
 def _mode_b_training_profile(model_context: Any | None) -> dict[str, Any] | None:
     """Return sanitized Mode B autonomous GPU self-training capability summary when training is enabled."""
 
@@ -482,6 +541,7 @@ def _mode_b_training_profile(model_context: Any | None) -> dict[str, Any] | None
     eff_device = device
     cuda_available = False
     hw_label = ""
+    caps: dict[str, Any] | None = None
     try:
         from ..episodes.models.catalog import probe_capabilities
 
@@ -491,7 +551,27 @@ def _mode_b_training_profile(model_context: Any | None) -> dict[str, Any] | None
         cuda_available = bool(hw.get("cuda_available", False))
         hw_label = str(hw.get("label") or "").strip()
     except Exception:
-        pass
+        caps = None
+    ready_trainers = _collect_ready_builtin_trainers(model_context, caps, eff_device=eff_device)
+    seq_ids = [t["id"] for t in ready_trainers if t["interface"] == "sequence"]
+    tab_ids = [t["id"] for t in ready_trainers if t["interface"] == "tabular"]
+    training_tracks: list[str] = []
+    if seq_ids:
+        training_tracks.append(
+            "builtin_sequence_future_conditioned "
+            "(train_standalone_model(trainer=<id>) | ecogym_models.fit_sequence(<id>, history, spec, future=...)): "
+            + ", ".join(seq_ids)
+        )
+    if tab_ids:
+        training_tracks.append(
+            "builtin_tabular "
+            "(train_standalone_model(trainer=<id>) | ecogym_models.fit_tabular(<id>, X, y)): "
+            + ", ".join(tab_ids)
+        )
+    training_tracks.extend([
+        "cross_task_custom_trainer (fit_future -> Track-1 .onnx | Track-2 model_def.py + .safetensors/.npz)",
+        "single_task_causal_fit_custom_model (Predictor.fit isolated GPU model-python sandbox)",
+    ])
     profile: dict[str, Any] = {
         "enabled": True,
         "pretrained_weights_preloaded": pretrained_on,
@@ -511,10 +591,8 @@ def _mode_b_training_profile(model_context: Any | None) -> dict[str, Any] | None
             "onnx",
             "onnxruntime",
         ],
-        "training_tracks": [
-            "cross_task_custom_trainer (fit_future -> Track-1 .onnx | Track-2 model_def.py + .safetensors/.npz)",
-            "single_task_causal_fit_custom_model (Predictor.fit isolated GPU model-python sandbox)",
-        ],
+        "ready_builtin_trainers": ready_trainers,
+        "training_tracks": training_tracks,
         "train_seconds_limit": float(getattr(cfg, "model_train_seconds", 300.0) or 300.0),
     }
     if acquire_on:
@@ -1060,11 +1138,60 @@ def discover_methods(
             if mode_b_acquire
             else ""
         )
+        ready_trainers = (
+            list(mode_b_profile.get("ready_builtin_trainers") or ())
+            if isinstance(mode_b_profile, Mapping)
+            else []
+        )
+        builtin_trainers_section = ""
+        if ready_trainers:
+            seq_tr = [t for t in ready_trainers if isinstance(t, Mapping) and t.get("interface") == "sequence"]
+            tab_tr = [t for t in ready_trainers if isinstance(t, Mapping) and t.get("interface") == "tabular"]
+            tr_lines = [
+                f"- **已就绪内置 GPU/神经/表格训练器（共 {len(ready_trainers)} 个，零额外安装即可直接调用）**：",
+            ]
+            if seq_tr:
+                seq_desc = "；".join(
+                    f"`{t['id']}`（{t.get('name', t['id'])}，{t.get('family', '')}，"
+                    f"device=`{t.get('device', '')}`"
+                    + (f"，{t['speed_tier']}" if t.get("speed_tier") else "")
+                    + "）"
+                    for t in seq_tr
+                )
+                tr_lines.append(f"  - **序列/已知未来条件训练器（`sequence_future_conditioned`）**：{seq_desc}")
+                tr_lines.append(
+                    "    - 调用契约：跨任务独立制品 `train_standalone_model(trainer=\"<id>\", ...)`；"
+                    "单任务模板内 `ecogym_models.fit_sequence(\"<id>\", history, spec, future=...)` + "
+                    "`ecogym_models.predict_sequence(handle, history, future=...)`"
+                    "（需在 `template/model_tools.json` 声明 `\"trainers\": [\"<id>\"]`）。"
+                )
+            if tab_tr:
+                tab_desc = "；".join(
+                    f"`{t['id']}`（{t.get('name', t['id'])}，{t.get('family', '')}，"
+                    f"device=`{t.get('device', '')}`"
+                    + (f"，{t['speed_tier']}" if t.get("speed_tier") else "")
+                    + "）"
+                    for t in tab_tr
+                )
+                tr_lines.append(f"  - **表格训练器（`tabular`）**：{tab_desc}")
+                tr_lines.append(
+                    "    - 调用契约：跨任务独立制品 `train_standalone_model(trainer=\"<id>\", ...)`；"
+                    "单任务模板内 `ecogym_models.fit_tabular(\"<id>\", X, y)` + "
+                    "`ecogym_models.predict_tabular(handle, X)`"
+                    "（需在 `template/model_tools.json` 声明 `\"trainers\": [\"<id>\"]`）。"
+                )
+            tr_lines.append(
+                "  - **优先复用原则**：上述内置训练器已在无网沙箱中就绪；"
+                "仅当现有内置训练器与自定义脚本存在明确架构缺口时，"
+                "再推荐额外安装外部 PyPI 框架，避免无谓的包安装绕路。"
+            )
+            builtin_trainers_section = "\n".join(tr_lines) + "\n"
         impl_guidance = (
             f"\n\n## Mode B 自主建模、自训与动态资源获取底座{pretrained_note}\n\n"
             f"- 宿主已提供无网降权隔离的 `model-python` 自主训练与推理算子底座（运行硬件：`{hw_desc}`，"
             "支持 `torch`、`torchdiffeq`、`lightgbm`、`xgboost`、`catboost`、`scikit-learn`、`scipy`、"
             "`safetensors`、`onnx`、`onnxruntime`）。\n"
+            f"{builtin_trainers_section}"
             f"{acquire_guidance}"
             "- **产出要求（Model Architecture Blueprints）**：请不要停留在泛泛概念，务必通过 `record_discovery`"
             "（在 `idea`、`applicability` 与可选 `blueprint` 字段中）"
