@@ -29,6 +29,7 @@ from __future__ import annotations
 import ast
 import math
 import re
+import textwrap
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,8 +38,13 @@ from typing import Any
 from ..episodes.models import ALL_MODEL_TOOLS
 from ..kernel.canonical import finite_float
 from .pareto import (
+    _ECOGYM_ARTIFACT_CALLS,
+    _ECOGYM_CUSTOM_MODEL_CALLS,
+    _ECOGYM_MODEL_CALLS,
     _FAMILY_LABELS,
     _FAMILY_TOKENS,
+    _LINALG_SOLVERS,
+    _parse_horizon_key,
     collect_live_ast_modules,
     extract_model_families,
     filter_families_by_runtime_telemetry,
@@ -287,10 +293,12 @@ def _split_top_level_items(raw: str) -> list[str]:
 
 
 def _split_yaml_kv(text: str) -> tuple[str, str] | None:
-    """Split a YAML ``key: value`` entry on the first ``:`` outside single/double quotes."""
+    """Split a YAML ``key: value`` entry on the first ``:`` outside quotes followed by whitespace/EOL."""
 
     in_quote: str | None = None
     escaped = False
+    fallback_idx: int | None = None
+    n = len(text)
     for idx, ch in enumerate(text):
         if escaped:
             escaped = False
@@ -304,7 +312,12 @@ def _split_yaml_kv(text: str) -> tuple[str, str] | None:
             elif in_quote == ch:
                 in_quote = None
         elif ch == ":" and in_quote is None:
-            return text[:idx], text[idx + 1 :]
+            if idx + 1 == n or text[idx + 1].isspace():
+                return text[:idx], text[idx + 1 :]
+            if fallback_idx is None:
+                fallback_idx = idx
+    if fallback_idx is not None:
+        return text[:fallback_idx], text[fallback_idx + 1 :]
     return None
 
 
@@ -694,12 +707,156 @@ _MODE_B_MECH_TAGS = frozenset({
 })
 _DOCSTRING_OPEN_RE = re.compile(r'^[rRuUfFbB]{0,2}("""|\'\'\')')
 _IDENT_TOKEN_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+_LINALG_SOLVER_RE = re.compile(r"\blinalg\.(?:" + "|".join(sorted(_LINALG_SOLVERS)) + r")\b")
+_EM_CALL_RE = re.compile(
+    r"\b(forecast_tsfm|fit_tabular|fit_sequence|predict_sequence|"
+    r"fit_custom_model|predict_custom_model|predict_artifact|load_artifact_tensors)\s*\(([^)]{0,240})"
+)
+_QUOTED_STR_RE = re.compile(r"""(['"])([^'"\n]+)\1""")
+
+
+def _normalize_diff_trees(parsed_py_sources: Sequence[tuple[str, ast.Module]]) -> list[ast.Module]:
+    """Keep top-level private helper defs reachable in partial diff hunks while preserving dead-branch pruning."""
+
+    norm_trees: list[ast.Module] = []
+    for _src, t in parsed_py_sources:
+        has_cls = any(isinstance(n, ast.ClassDef) for n in t.body)
+        if has_cls:
+            norm_trees.append(t)
+        else:
+            refs = [
+                ast.Expr(value=ast.Name(id=n.name, ctx=ast.Load()))
+                for n in t.body
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("_")
+            ]
+            norm_trees.append(ast.Module(body=[*t.body, *refs], type_ignores=[]) if refs else t)
+    return norm_trees
+
+
+def _try_parse_py_lines(lines: Sequence[str], filename: str) -> tuple[str, ast.Module] | None:
+    """Parse Python lines directly or after ``textwrap.dedent`` for indented diff hunks."""
+
+    raw_src = "\n".join(lines)
+    if not raw_src.strip():
+        return None
+    for candidate in (raw_src, textwrap.dedent(raw_src)):
+        try:
+            return candidate, ast.parse(candidate, filename=filename)
+        except SyntaxError:
+            continue
+    return None
+
+
+def _parse_py_patch_hunks(patch: str, filename: str) -> tuple[list[tuple[str, ast.Module]], list[str]]:
+    """Parse added lines of a unified ``.py`` diff (whole patch -> dedent -> per-hunk dedent -> stripped fallback)."""
+
+    patch_lines = patch.splitlines()
+    raw_added = [
+        line[1:]
+        for line in patch_lines
+        if line.startswith("+") and not line.startswith("+++")
+    ]
+    if not raw_added:
+        return [], []
+    whole = _try_parse_py_lines(raw_added, filename)
+    if whole is not None:
+        return [whole], []
+
+    hunks: list[list[str]] = []
+    cur: list[str] = []
+    for line in patch_lines:
+        if line.startswith("@@"):
+            if cur:
+                hunks.append(cur)
+                cur = []
+        elif line.startswith("+") and not line.startswith("+++"):
+            cur.append(line[1:])
+    if cur:
+        hunks.append(cur)
+
+    parsed: list[tuple[str, ast.Module]] = []
+    unparsed: list[str] = []
+    for hunk_lines in hunks:
+        if not hunk_lines:
+            continue
+        res = _try_parse_py_lines(hunk_lines, filename)
+        if res is not None:
+            parsed.append(res)
+        else:
+            unparsed.extend(_strip_python_comments_and_docstrings(hunk_lines))
+    return parsed, unparsed
+
+
+def _extract_unparsed_code_signals(unparsed_blob: str) -> tuple[set[str], set[str]]:
+    """Extract canonical model families and Mode B mechanism tags from unparsed (comment-stripped) Python text."""
+
+    families: set[str] = set()
+    mode_b_tags: set[str] = set()
+    if not unparsed_blob:
+        return families, mode_b_tags
+
+    tokens = set(_IDENT_TOKEN_RE.findall(unparsed_blob))
+    for fam, fam_tokens in _FAMILY_TOKENS:
+        if tokens & fam_tokens:
+            families.add(fam)
+    if _LINALG_SOLVER_RE.search(unparsed_blob):
+        families.add("linear_ridge")
+
+    for match in _EM_CALL_RE.finditer(unparsed_blob):
+        fn_name = match.group(1)
+        args_text = match.group(2)
+        raw_ids = [m.group(2).strip() for m in _QUOTED_STR_RE.finditer(args_text) if m.group(2).strip()]
+        if fn_name in _ECOGYM_ARTIFACT_CALLS:
+            families.add("standalone_artifact")
+            mode_b_tags.add("standalone_model_artifact")
+        elif fn_name in _ECOGYM_CUSTOM_MODEL_CALLS:
+            families.add("custom_model")
+            mode_b_tags.add("causal_model_training")
+        elif fn_name == "forecast_tsfm":
+            mode_b_tags.add("pretrained_model_tool")
+            matched_spec = False
+            for rid in raw_ids:
+                spec = ALL_MODEL_TOOLS.get(rid) or ALL_MODEL_TOOLS.get(rid.lower())
+                if spec is not None:
+                    families.add(spec.family)
+                    matched_spec = True
+            if not matched_spec:
+                families.add("tsfm_foundation")
+        elif fn_name in ("fit_sequence", "predict_sequence"):
+            mode_b_tags.add("causal_model_training")
+            if fn_name == "fit_sequence":
+                matched_spec = False
+                for rid in raw_ids:
+                    spec = ALL_MODEL_TOOLS.get(rid) or ALL_MODEL_TOOLS.get(rid.lower())
+                    if spec is not None:
+                        families.add(spec.family)
+                        matched_spec = True
+                if not matched_spec:
+                    families.add("deep_ts")
+        elif fn_name == "fit_tabular":
+            matched_pre = False
+            matched_tr = False
+            for rid in raw_ids:
+                spec = ALL_MODEL_TOOLS.get(rid) or ALL_MODEL_TOOLS.get(rid.lower())
+                if spec is not None:
+                    families.add(spec.family)
+                rid_l = rid.lower()
+                if (spec is not None and spec.category == "pretrained") or rid_l in _PRETRAINED_TOOL_IDS:
+                    matched_pre = True
+                else:
+                    matched_tr = True
+            if matched_pre:
+                mode_b_tags.add("pretrained_model_tool")
+            if matched_tr or not matched_pre:
+                mode_b_tags.add("causal_model_training")
+    return families, mode_b_tags
 
 
 def _extract_code_model_families(
     parsed_py_sources: Sequence[tuple[str, ast.Module]],
     code_blob: str,
     *,
+    unparsed_code_blob: str = "",
     template_dir: Path | None = None,
     runtime_reports: Mapping[str, Any] | None = None,
 ) -> list[str]:
@@ -708,50 +865,123 @@ def _extract_code_model_families(
     found: set[str] = set()
     if template_dir is not None and template_dir.is_dir():
         found |= set(extract_model_families(template_dir, require_used=True))
-    elif parsed_py_sources:
-        tokens: set[str] = set()
-        norm_trees: list[ast.Module] = []
-        for _src, t in parsed_py_sources:
-            has_cls = any(isinstance(n, ast.ClassDef) for n in t.body)
-            if has_cls:
-                norm_trees.append(t)
-            else:
-                # Partial diff hunk (no Predictor class in hunk): keep top-level _helpers reachable while still
-                # pruning statically false branches (e.g. if False: / if CONFIG["use_trees"]:).
-                refs = [
-                    ast.Expr(value=ast.Name(id=n.name, ctx=ast.Load()))
-                    for n in t.body
-                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("_")
-                ]
-                norm_trees.append(ast.Module(body=[*t.body, *refs], type_ignores=[]) if refs else t)
-        for _tree, _const_env, live_nodes in collect_live_ast_modules(norm_trees):
-            has_defs = any(
-                isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-                for n in live_nodes
-            )
-            alias_map: dict[str, str] = {}
-            for node in live_nodes:
-                if isinstance(node, ast.ImportFrom):
-                    for alias in node.names:
-                        if alias.asname:
-                            alias_map[alias.asname] = alias.name
-                        if not has_defs:
-                            tokens.add(alias.name)
-            for node in live_nodes:
-                if isinstance(node, ast.Name):
-                    tokens.add(node.id)
-                    if node.id in alias_map:
-                        tokens.add(alias_map[node.id])
-                elif isinstance(node, ast.Attribute):
-                    tokens.add(node.attr)
-        for fam, fam_tokens in _FAMILY_TOKENS:
-            if tokens & fam_tokens:
-                found.add(fam)
-    elif code_blob:
-        tokens = set(_IDENT_TOKEN_RE.findall(code_blob))
-        for fam, fam_tokens in _FAMILY_TOKENS:
-            if tokens & fam_tokens:
-                found.add(fam)
+    else:
+        if parsed_py_sources:
+            tokens: set[str] = set()
+            has_linalg_solve = False
+            all_em_fns = _ECOGYM_MODEL_CALLS | _ECOGYM_ARTIFACT_CALLS | _ECOGYM_CUSTOM_MODEL_CALLS | {
+                "list_available",
+                "predict_tabular",
+                "predict_tabular_batch",
+                "predict_sequence",
+            }
+            norm_trees = _normalize_diff_trees(parsed_py_sources)
+            for _tree, const_env, live_nodes in collect_live_ast_modules(norm_trees):
+                has_defs = any(
+                    isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                    for n in live_nodes
+                )
+                alias_map: dict[str, str] = {}
+                linalg_direct_names: set[str] = set()
+                em_aliases: set[str] = {"ecogym_models"}
+                em_direct_fns: dict[str, str] = {}
+                str_name_vals: dict[str, set[str]] = {}
+                str_attr_vals: dict[str, set[str]] = {}
+                for node in live_nodes:
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            top = alias.name.split(".")[0]
+                            if top == "ecogym_models":
+                                em_aliases.add(alias.asname or top)
+                    elif isinstance(node, ast.ImportFrom):
+                        mod = node.module or ""
+                        mod_top = mod.split(".")[0] if mod else ""
+                        is_linalg_mod = mod == "linalg" or mod.endswith(".linalg")
+                        for alias in node.names:
+                            if mod_top == "ecogym_models":
+                                if alias.name == "*":
+                                    for fn in all_em_fns:
+                                        em_direct_fns[fn] = fn
+                                else:
+                                    em_direct_fns[alias.asname or alias.name] = alias.name
+                            if is_linalg_mod and alias.name in _LINALG_SOLVERS:
+                                linalg_direct_names.add(alias.asname or alias.name)
+                                if not has_defs:
+                                    has_linalg_solve = True
+                            if alias.asname:
+                                alias_map[alias.asname] = alias.name
+                            if not has_defs:
+                                tokens.add(alias.name)
+                    elif isinstance(node, ast.Assign):
+                        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                            txt = node.value.value.strip()
+                            if txt:
+                                for tgt in node.targets:
+                                    if isinstance(tgt, ast.Name):
+                                        str_name_vals.setdefault(tgt.id, set()).add(txt)
+                                    elif isinstance(tgt, ast.Attribute):
+                                        str_attr_vals.setdefault(tgt.attr, set()).add(txt)
+                    elif (
+                        isinstance(node, ast.AnnAssign)
+                        and isinstance(node.value, ast.Constant)
+                        and isinstance(node.value.value, str)
+                    ):
+                        txt = node.value.value.strip()
+                        if txt:
+                            if isinstance(node.target, ast.Name):
+                                str_name_vals.setdefault(node.target.id, set()).add(txt)
+                            elif isinstance(node.target, ast.Attribute):
+                                str_attr_vals.setdefault(node.target.attr, set()).add(txt)
+                for node in live_nodes:
+                    if isinstance(node, ast.Name):
+                        tokens.add(node.id)
+                        if node.id in alias_map:
+                            tokens.add(alias_map[node.id])
+                        if node.id in linalg_direct_names:
+                            has_linalg_solve = True
+                    elif isinstance(node, ast.Attribute):
+                        tokens.add(node.attr)
+                        if node.attr in _LINALG_SOLVERS and (
+                            (isinstance(node.value, ast.Attribute) and node.value.attr == "linalg")
+                            or (isinstance(node.value, ast.Name) and node.value.id == "linalg")
+                        ):
+                            has_linalg_solve = True
+                _had_em, active_em_calls = resolve_live_ecogym_model_calls(
+                    live_nodes,
+                    const_env,
+                    em_aliases=em_aliases,
+                    em_direct_fns=em_direct_fns,
+                    str_name_vals=str_name_vals,
+                    str_attr_vals=str_attr_vals,
+                )
+                for fn_name, resolved_vals in active_em_calls:
+                    if fn_name in _ECOGYM_ARTIFACT_CALLS:
+                        found.add("standalone_artifact")
+                    elif fn_name in _ECOGYM_CUSTOM_MODEL_CALLS:
+                        found.add("custom_model")
+                    elif fn_name in _ECOGYM_MODEL_CALLS:
+                        matched_spec = False
+                        for candidate_id in resolved_vals:
+                            spec = ALL_MODEL_TOOLS.get(candidate_id) or ALL_MODEL_TOOLS.get(candidate_id.lower())
+                            if spec is not None:
+                                found.add(spec.family)
+                                matched_spec = True
+                        if not matched_spec:
+                            if fn_name == "forecast_tsfm":
+                                found.add("tsfm_foundation")
+                            elif fn_name == "fit_sequence":
+                                found.add("deep_ts")
+            for fam, fam_tokens in _FAMILY_TOKENS:
+                if tokens & fam_tokens:
+                    found.add(fam)
+            if has_linalg_solve:
+                found.add("linear_ridge")
+        if unparsed_code_blob:
+            u_fams, _ = _extract_unparsed_code_signals(unparsed_code_blob)
+            found |= u_fams
+        elif not parsed_py_sources and code_blob:
+            u_fams, _ = _extract_unparsed_code_signals(code_blob)
+            found |= u_fams
     if runtime_reports:
         found = set(filter_families_by_runtime_telemetry(found, runtime_reports))
     return sorted(found)
@@ -860,10 +1090,12 @@ def _has_zero_model_tool_telemetry(runtime_reports: Mapping[str, Any] | None) ->
 
 def _active_ast_lines_and_mode_b_tags(
     parsed_sources: Sequence[tuple[str, ast.Module]],
+    *,
+    from_diff: bool = False,
 ) -> tuple[list[str], set[str]]:
     """Extract live-branch code lines (comments/docstrings stripped) and active Mode B mechanism tags."""
 
-    trees = [tree for _src, tree in parsed_sources]
+    trees = _normalize_diff_trees(parsed_sources) if from_diff else [tree for _src, tree in parsed_sources]
     sources = [src for src, _tree in parsed_sources]
     live_modules = collect_live_ast_modules(trees)
     active_lines: list[str] = []
@@ -1097,8 +1329,8 @@ def extract_change_profile(
     # Strip Python comments & docstrings and prune statically false branches on parseable Python files so
     # dead CONFIG branches or comment examples (e.g. `# e.g. "chronos3_cov"`) never mislabel mechanisms.
     code_parts: list[str] = []
+    unparsed_code_parts: list[str] = []
     parsed_py_sources: list[tuple[str, ast.Module]] = []
-    has_unparsed_py_hunk = False
 
     if template_dir is not None and template_dir.is_dir():
         scan_dir = (template_dir / "template") if (template_dir / "template").is_dir() else template_dir
@@ -1126,8 +1358,13 @@ def extract_change_profile(
                     if s_rest:
                         code_parts.append(s_rest)
         if raw_py_added:
-            code_parts.extend(_strip_python_comments_and_docstrings(raw_py_added))
-            has_unparsed_py_hunk = True
+            parsed_added = _try_parse_py_lines(raw_py_added, "<added_lines>")
+            if parsed_added is not None:
+                parsed_py_sources.append(parsed_added)
+            else:
+                stripped_added = _strip_python_comments_and_docstrings(raw_py_added)
+                unparsed_code_parts.extend(stripped_added)
+                code_parts.extend(stripped_added)
 
     for ch in changes or ():
         if not isinstance(ch, Mapping) or ch.get("path") == "harness.toml":
@@ -1135,38 +1372,31 @@ def extract_change_profile(
         path = str(ch.get("path") or "")
         if not path.startswith("template/"):
             continue
-        raw_added = [
-            line[1:]
-            for line in str(ch.get("patch") or "").splitlines()
-            if line.startswith("+") and not line.startswith("+++")
-        ]
-        if not raw_added:
-            continue
+        patch_text = str(ch.get("patch") or "")
         if path.endswith(".py"):
-            candidate_src = "\n".join(raw_added)
-            parsed_tree: ast.Module | None = None
-            try:
-                parsed_tree = ast.parse(candidate_src, filename=path)
-            except SyntaxError:
-                parsed_tree = None
-            if parsed_tree is not None:
-                parsed_py_sources.append((candidate_src, parsed_tree))
-            else:
-                has_unparsed_py_hunk = True
-                code_parts.extend(_strip_python_comments_and_docstrings(raw_added))
+            parsed_hunks, unparsed_lines = _parse_py_patch_hunks(patch_text, path)
+            parsed_py_sources.extend(parsed_hunks)
+            if unparsed_lines:
+                unparsed_code_parts.extend(unparsed_lines)
+                code_parts.extend(unparsed_lines)
         else:
-            for item in raw_added:
-                s_item = item.strip()
-                if s_item:
-                    code_parts.append(s_item)
+            for line in patch_text.splitlines():
+                if line.startswith("+") and not line.startswith("+++"):
+                    s_item = line[1:].strip()
+                    if s_item:
+                        code_parts.append(s_item)
 
     ast_mode_b_tags: set[str] = set()
     if parsed_py_sources:
-        ast_live_lines, ast_mode_b_tags = _active_ast_lines_and_mode_b_tags(parsed_py_sources)
+        ast_live_lines, ast_mode_b_tags = _active_ast_lines_and_mode_b_tags(
+            parsed_py_sources,
+            from_diff=(template_dir is None),
+        )
         code_parts.extend(ast_live_lines)
 
     clean_summary = _strip_unchanged_clauses(summary)
     code_blob = "\n".join(code_parts[:400])
+    unparsed_code_blob = "\n".join(unparsed_code_parts[:400])
     zero_runtime_mt = _has_zero_model_tool_telemetry(runtime_reports)
 
     inferred: list[str] = []
@@ -1176,10 +1406,14 @@ def extract_change_profile(
         model_families = _extract_code_model_families(
             parsed_py_sources,
             code_blob,
+            unparsed_code_blob=unparsed_code_blob,
             template_dir=template_dir,
             runtime_reports=runtime_reports,
         )
-        mode_b_candidates = mt_tags | ast_mode_b_tags
+        unparsed_mode_b_tags: set[str] = set()
+        if template_dir is None and unparsed_code_blob:
+            _, unparsed_mode_b_tags = _extract_unparsed_code_signals(unparsed_code_blob)
+        mode_b_candidates = mt_tags | ast_mode_b_tags | unparsed_mode_b_tags
         if zero_runtime_mt:
             mode_b_candidates = set()
         for fam in model_families:
@@ -1197,7 +1431,7 @@ def extract_change_profile(
     ):
         inferred.append("harness_workflow_prose")
 
-    _ = (clean_summary, has_unparsed_py_hunk)
+    _ = clean_summary
     tags = list(dict.fromkeys([*spec.mechanism_tags, *inferred]))
     dims: list[str] = []
     for tag in tags:
@@ -1600,30 +1834,50 @@ def _check_expectations(
             return abs(actual) <= 0.0015
         return True
 
-    horizons_lower = {str(hk).lower(): hv for hk, hv in horizons.items()}
+    horizons_lower: dict[str, float] = {}
+    for hk, hv in horizons.items():
+        horizons_lower[str(hk).strip().lower()] = hv
+        pk = _parse_horizon_key(hk)
+        if pk is not None:
+            horizons_lower.setdefault(str(pk).lower(), hv)
     for key, exp_dir in spec.expected_direction.items():
         if exp_dir not in ("+", "-", "0"):
             continue
         actual: float | None = None
         label = key
-        if key in ("overall", "total", "mean"):
+        norm_key = str(key).strip().lower()
+        if norm_key in ("overall", "total", "mean"):
             actual = hidden_delta
             label = "overall"
         elif key in horizons:
             actual = horizons[key]
             label = f"h={key}"
-        elif key.lower() in horizons_lower:
-            actual = horizons_lower[key.lower()]
-            label = f"h={key}"
+        elif norm_key in horizons_lower:
+            actual = horizons_lower[norm_key]
+            label = f"h={norm_key}"
         else:
-            digits = key.strip().lower()
+            candidates = [norm_key]
             for pref in ("horizon=", "horizon_", "horizon", "h=", "h_", "h"):
-                if digits.startswith(pref) and digits[len(pref):].isdigit():
-                    digits = digits[len(pref):]
+                if norm_key.startswith(pref):
+                    rest = norm_key[len(pref):].strip()
+                    if rest:
+                        candidates.append(rest)
+            for cand_k in candidates:
+                if cand_k in horizons_lower:
+                    actual = horizons_lower[cand_k]
+                    label = f"h={cand_k}"
                     break
-            if digits.isdigit() and int(digits) in horizons:
-                actual = horizons[int(digits)]
-                label = f"h={digits}"
+                pk = _parse_horizon_key(cand_k)
+                if pk is not None:
+                    pk_str = str(pk).lower()
+                    if pk in horizons:
+                        actual = horizons[pk]
+                        label = f"h={pk}"
+                        break
+                    if pk_str in horizons_lower:
+                        actual = horizons_lower[pk_str]
+                        label = f"h={pk_str}"
+                        break
         if actual is None:
             continue
         checked += 1

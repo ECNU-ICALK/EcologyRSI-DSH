@@ -22,7 +22,7 @@ from ..evaluation.harness import Bench
 from ..kernel import clock
 from ..task.spec import TaskSpec, base_id
 from .atlas import discovery_forbidden_terms, sanitize_discovery_text
-from .fold import round_research
+from .fold import round_discovery, round_research
 from .methods import MethodError, canonical_source
 
 if TYPE_CHECKING:
@@ -112,9 +112,46 @@ def prior_search_broken(view: Mapping[str, Any]) -> tuple[bool, str]:
             if err and _AUTH_ERROR_RE.search(str(err)):
                 saw_auth_error = True
 
+    top_boot_sessions: list[Mapping[str, Any]] = []
+    for ev in view.get("bootstrap_evolvers") or ():
+        if isinstance(ev, Mapping) and id(ev) not in seen_ids:
+            top_boot_sessions.append(ev)
+            _inspect_session(ev)
+    for step in view.get("bootstrap_steps") or ():
+        if not isinstance(step, Mapping):
+            continue
+        for earlier in step.get("earlier_evolvers") or ():
+            if isinstance(earlier, Mapping) and id(earlier) not in seen_ids:
+                top_boot_sessions.append(earlier)
+                _inspect_session(earlier)
+        step_ev = step.get("evolver")
+        if isinstance(step_ev, Mapping) and id(step_ev) not in seen_ids:
+            top_boot_sessions.append(step_ev)
+            _inspect_session(step_ev)
+
     for round_ in view.get("rounds") or ():
         if not isinstance(round_, Mapping):
             continue
+        remaining_top = list(top_boot_sessions)
+
+        def _inspect_round_boot(ev: Any, rem: list[Mapping[str, Any]] = remaining_top) -> None:
+            if not isinstance(ev, Mapping) or id(ev) in seen_ids:
+                return
+            for idx, existing in enumerate(rem):
+                if ev is existing or ev == existing:
+                    rem.pop(idx)
+                    seen_ids.add(id(ev))
+                    return
+            _inspect_session(ev)
+
+        for bev in round_.get("bootstrap_evolvers") or ():
+            _inspect_round_boot(bev)
+        for step in round_.get("bootstrap_steps") or ():
+            if not isinstance(step, Mapping):
+                continue
+            for earlier in step.get("earlier_evolvers") or ():
+                _inspect_round_boot(earlier)
+            _inspect_round_boot(step.get("evolver"))
         for stage in round_.get("relay_stages") or ():
             if not isinstance(stage, Mapping):
                 continue
@@ -173,6 +210,12 @@ class DiscoveryStop(threading.Event):
         return clock.now() >= dl or (self.cancel is not None and self.cancel.is_set())
 
 
+def _is_active_discovery(disc: Any) -> bool:
+    """Whether ``disc`` represents an executed discovery handoff (excluding ``search_unavailable``)."""
+
+    return isinstance(disc, Mapping) and disc.get("status") != "search_unavailable"
+
+
 def _bootstrap_method_research(view: Mapping[str, Any]) -> dict[str, Any] | None:
     """Aggregate method-research provenance across ``bootstrap_evolvers`` and ``bootstrap_steps``."""
 
@@ -200,7 +243,10 @@ def _bootstrap_method_research(view: Mapping[str, Any]) -> dict[str, Any] | None
     if not found:
         return None
     if len(found) == 1:
-        return dict(found[0])
+        single = dict(found[0])
+        if not _is_active_discovery(single.get("discovery")):
+            single.pop("discovery", None)
+        return single
     merged: dict[str, Any] = {**found[-1], "sessions": len(found)}
     for key in ("probes", "records", "web_queries"):
         merged[key] = [item for research in found for item in research.get(key) or ()]
@@ -210,7 +256,10 @@ def _bootstrap_method_research(view: Mapping[str, Any]) -> dict[str, Any] | None
         key: sum(int((research.get("search_responses") or {}).get(key) or 0) for research in found)
         for key in ("attempted", "http_200", "auth_failed")
     }
-    discovery = next((research["discovery"] for research in found if research.get("discovery")), None)
+    discovery = next(
+        (research["discovery"] for research in found if _is_active_discovery(research.get("discovery"))),
+        None,
+    )
     if discovery is not None:
         merged["discovery"] = discovery
     else:
@@ -222,8 +271,11 @@ def _effective_round_research(round_: Mapping[str, Any], view: Mapping[str, Any]
     """Resolve a round's research including ``bootstrap_evolvers``/``bootstrap_steps`` on graduation rounds."""
 
     res = round_research(round_)
-    if res and res.get("discovery"):
+    if res and _is_active_discovery(res.get("discovery")):
         return res
+    active_disc = round_discovery(round_)
+    if active_disc is not None:
+        return {**(res or {}), "discovery": active_disc}
     is_bootstrap_round = bool(round_.get("bootstrap_graduation")) or (
         int(round_.get("generation") or 0) == 1
         and round_.get("evolver") is None
@@ -233,14 +285,18 @@ def _effective_round_research(round_: Mapping[str, Any], view: Mapping[str, Any]
         boot_res = _bootstrap_method_research(view)
         if boot_res:
             if res:
-                disc_override = {"discovery": boot_res["discovery"]} if boot_res.get("discovery") else {}
-                return {**boot_res, **res, **disc_override}
+                boot_disc = boot_res.get("discovery")
+                disc_override = {"discovery": boot_disc} if _is_active_discovery(boot_disc) else {}
+                merged = {**boot_res, **res, **disc_override}
+                if not _is_active_discovery(merged.get("discovery")):
+                    merged.pop("discovery", None)
+                return merged
             return boot_res
     return res
 
 
 def _round_has_discovery(round_: Mapping[str, Any], view: Mapping[str, Any]) -> bool:
-    return bool((_effective_round_research(round_, view) or {}).get("discovery"))
+    return _is_active_discovery((_effective_round_research(round_, view) or {}).get("discovery"))
 
 
 def should_discover_methods(
@@ -294,9 +350,13 @@ def should_discover_methods(
     adoptions = sum(1 for item in finished if item.get("outcome") == "adopted")
     cfg = view.get("config") or {}
     has_valid_artifacts = any(
-        isinstance(a, Mapping) and bool(a.get("digest")) for a in (view.get("model_artifacts") or ())
+        isinstance(a, Mapping) and bool(a.get("artifact_digest") or a.get("digest"))
+        for a in (view.get("model_artifacts") or ())
     )
-    has_acquisitions = bool(view.get("acquired_resources") or ())
+    has_acquisitions = any(
+        isinstance(r, Mapping) and bool(r.get("ok", True))
+        for r in (view.get("acquired_resources") or ())
+    )
     mode_b_unexplored = bool(
         cfg.get("model_tools_enabled") and not has_valid_artifacts and not has_acquisitions
     )
@@ -366,9 +426,14 @@ def discovery_sources(trajectory: Path) -> tuple[dict[str, str], list[dict[str, 
     leads: dict[str, dict[str, Any]] = {}
     queries: dict[str, str] = {}
     log = trajectory / "llm_calls.jsonl.gz"
-    with contextlib.suppress(OSError, ValueError), gzip.open(log, "rt", encoding="utf-8") as stream:
+    with contextlib.suppress(OSError, EOFError, ValueError), gzip.open(log, "rt", encoding="utf-8") as stream:
         for line in stream:
-            call = json.loads(line)
+            try:
+                call = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(call, dict):
+                continue
             found = search_source_results(call)
             if not found:
                 continue

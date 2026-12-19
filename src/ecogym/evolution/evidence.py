@@ -993,11 +993,18 @@ def contrast_pairs(view: dict[str, Any], records: dict[str, dict[str, Any]]) -> 
     return pairs
 
 
-def contrasts(view: dict[str, Any], records: dict[str, dict[str, Any]], names: dict[str, str],
-              programs: dict[str, dict[str, bytes]]) -> str:
+def contrasts(
+    view: dict[str, Any],
+    records: dict[str, dict[str, Any]],
+    names: dict[str, str],
+    programs: dict[str, dict[str, bytes]],
+    *,
+    materialized: Iterable[str] | None = None,
+) -> str:
     """The best and the worst episode of one version on one task, for every such pair far enough apart."""
 
     pairs = contrast_pairs(view, records)
+    mat_set = set(materialized) if materialized is not None else None
     lines = ["# 同一版本、同一任务的回合对照", "",
              "同一版 Harness 在同一个任务上的几个回合，提示完全相同，成绩却常常相差很大："
              "这个差别就是比较里回合间的噪声，也说明同一份说明下智能体有时做对、有时做错。"
@@ -1021,12 +1028,21 @@ def contrasts(view: dict[str, Any], records: dict[str, dict[str, Any]], names: d
                          f"{_scored_source(record)} | {_signed(_scored_local(record), 4)} | "
                          f"{len(record['evaluations'])} / {len(record['submissions'])} | "
                          f"{finished.get('seconds', '–')} | {finished.get('tokens') or 0:,} |")
-        patch = program_diff(programs.get(worst["episode"], {}), programs.get(best["episode"], {}))
+        worst_prog = programs.get(worst["episode"])
+        best_prog = programs.get(best["episode"])
+        patch = program_diff(worst_prog, best_prog) if (worst_prog and best_prog) else ""
         lines += ["", "评分程序的差别（差 → 好）：", ""]
         lines += [FENCE + "diff", patch.replace(FENCE, "~~~~"), FENCE, ""] if patch else [
             "（两个回合评分的程序相同，或其中一个没有存下程序。）", ""]
-        lines += ["会话记录：" + "、".join(f"`episodes/{record['episode'].replace(':', '-')}/transcript.md`"
-                                     for record in (best, worst)), ""]
+        tx_links = [
+            f"`episodes/{record['episode'].replace(':', '-')}/transcript.md`"
+            for record in (best, worst)
+            if mat_set is None or record["episode"] in mat_set
+        ]
+        if tx_links:
+            lines += ["会话记录：" + "、".join(tx_links), ""]
+        else:
+            lines += ["会话记录：（该对照回合未物化完整会话记录。）", ""]
     return "\n".join(lines) + "\n"
 
 
@@ -2260,12 +2276,16 @@ def triage(
         f"若成本倍率 > {HDA_COST_RATIO_WARN:.2f}× 且增益 < {HDA_MIN_GAIN:+.3f}，标记为高成本低增益。",
         "",
     ]
-    by_harness: dict[str, dict[str, list[float]]] = {}
+    by_harness: dict[str, dict[str, Any]] = {}
     for item, rec in scored_items:
         h_id = str(item.get("harness") or "")
         fin = rec.get("finished") or {}
-        bucket = by_harness.setdefault(h_id, {"scores": [], "tokens": [], "seconds": []})
-        bucket["scores"].append(float(rec["scored"]["score"]))
+        bucket = by_harness.setdefault(h_id, {"scores": [], "tokens": [], "seconds": [], "by_task": {}})
+        score_val = float(rec["scored"]["score"])
+        bucket["scores"].append(score_val)
+        tid = str(item.get("task") or rec.get("task_id") or "")
+        if tid:
+            bucket["by_task"].setdefault(tid, []).append(score_val)
         tok = fin.get("tokens")
         if isinstance(tok, (int, float)) and tok > 0:
             bucket["tokens"].append(float(tok))
@@ -2276,13 +2296,24 @@ def triage(
     decision_delta: dict[str, float] = {}
     for round_ in view.get("rounds") or ():
         for cand in round_.get("candidates") or ():
+            if cand.get("missing"):
+                continue
+            cand_parent = str(cand.get("parent") or round_.get("incumbent") or "")
+            if not incumbent or cand_parent != incumbent:
+                continue
             dec = cand.get("decision") or {}
-            if cand.get("digest") and isinstance(dec.get("delta"), (int, float)):
-                decision_delta[str(cand["digest"])] = float(dec["delta"])
+            raw_delta = dec.get("delta")
+            if cand.get("digest") and is_finite(raw_delta):
+                decision_delta[str(cand["digest"])] = float(raw_delta)
 
     inc_bucket = by_harness.get(incumbent) or {}
     inc_score = _mean(inc_bucket.get("scores", []))
     inc_tokens = _mean(inc_bucket.get("tokens", []))
+    inc_task_scores: dict[str, float] = {
+        tid: m
+        for tid, vals in (inc_bucket.get("by_task") or {}).items()
+        if (m := _mean(vals)) is not None
+    }
 
     lines += [
         "| 版本 | 回合数 | 隐藏均分 | 相对在任 Δ | 均值 Token (K) | 均耗 (秒) | 成本倍率 | Δ / MToken | 效率诊断 |",
@@ -2292,11 +2323,23 @@ def triage(
         m_score = _mean(bucket["scores"])
         m_tok = _mean(bucket["tokens"])
         m_sec = _mean(bucket["seconds"])
-        delta = (
-            0.0 if h_id == incumbent else decision_delta.get(
-                h_id, (m_score - inc_score) if (m_score is not None and inc_score is not None) else None
-            )
-        )
+        if h_id == incumbent:
+            delta: float | None = 0.0
+        elif h_id in decision_delta:
+            delta = decision_delta[h_id]
+        else:
+            h_task_scores = {
+                tid: m
+                for tid, vals in (bucket.get("by_task") or {}).items()
+                if (m := _mean(vals)) is not None
+            }
+            shared_tasks = sorted(set(h_task_scores) & set(inc_task_scores))
+            if shared_tasks:
+                delta = _mean([h_task_scores[tid] - inc_task_scores[tid] for tid in shared_tasks])
+            elif m_score is not None and inc_score is not None:
+                delta = m_score - inc_score
+            else:
+                delta = None
         ratio = (m_tok / inc_tokens) if (m_tok and inc_tokens and inc_tokens > 0) else None
         mtok_gain = (delta / max(m_tok / 1_000_000.0, 0.01)) if (delta is not None and m_tok) else None
         mark = "（在任）" if h_id == incumbent else ""
@@ -3221,6 +3264,11 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
         for disc in _extract_verified_inner_discoveries(pre_scored_items, tpl_scores, names):
             if disc["episode"] in records:
                 materialize_set.add(disc["episode"])
+        for _gap, _h, _t, ordered in contrast_pairs(view, records)[:CONTRAST_PAIRS]:
+            for ep_rec in (ordered[-1], ordered[0]):
+                ep_id = ep_rec.get("episode")
+                if ep_id in records:
+                    materialize_set.add(ep_id)
 
     episodes_dir = target / "episodes"
     programs: dict[str, dict[str, bytes]] = {}
@@ -3375,7 +3423,10 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
         lessons(records.values(), names, transcripts_by_ep=transcripts_by_ep, template_scores=tpl_scores),
         encoding="utf-8",
     )
-    (target / "contrasts.md").write_text(contrasts(view, records, names, programs), encoding="utf-8")
+    (target / "contrasts.md").write_text(
+        contrasts(view, records, names, programs, materialized=transcripts_by_ep),
+        encoding="utf-8",
+    )
     exp = (
         dict(experience_artifacts)
         if experience_artifacts is not None

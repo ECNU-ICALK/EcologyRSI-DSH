@@ -272,6 +272,9 @@ _ECOGYM_CUSTOM_MODEL_CALLS = frozenset({"fit_custom_model", "predict_custom_mode
 _MODE_B_RUNTIME_FAMILIES = frozenset({
     "tsfm_foundation",
     "tabfm_foundation",
+    "deep_ts",
+    "deep_tabular",
+    "sciml_neural",
     "standalone_artifact",
     "custom_model",
 })
@@ -325,15 +328,12 @@ def _eval_const_expr(node: ast.AST | None, env: Mapping[str, Any]) -> Any:
                 return _UNKNOWN_CONST
             k_val = _eval_const_expr(k_node, env)
             if k_val is _UNKNOWN_CONST:
-                continue
+                return _UNKNOWN_CONST
             v_val = _eval_const_expr(v_node, env)
-            if v_val is _UNKNOWN_CONST:
-                out[k_val] = _UNKNOWN_CONST
-            else:
-                try:
-                    out[k_val] = v_val
-                except TypeError:
-                    return _UNKNOWN_CONST
+            try:
+                out[k_val] = v_val
+            except TypeError:
+                return _UNKNOWN_CONST
         return out
     if isinstance(node, ast.Call):
         if isinstance(node.func, ast.Name) and node.func.id == "dict" and not node.args:
@@ -378,7 +378,11 @@ def _eval_const_expr(node: ast.AST | None, env: Mapping[str, Any]) -> Any:
                 key_val = _eval_const_expr(node.args[0], env)
                 if key_val is _UNKNOWN_CONST:
                     return _UNKNOWN_CONST
-                if key_val in recv:
+                try:
+                    found_in_recv = key_val in recv
+                except TypeError:
+                    return _UNKNOWN_CONST
+                if found_in_recv:
                     return recv[key_val]
                 if len(node.args) == 2:
                     return _eval_const_expr(node.args[1], env)
@@ -388,7 +392,10 @@ def _eval_const_expr(node: ast.AST | None, env: Mapping[str, Any]) -> Any:
         container = _eval_const_expr(node.value, env)
         key_val = _eval_const_expr(node.slice, env)
         if isinstance(container, dict) and key_val is not _UNKNOWN_CONST:
-            return container.get(key_val, _UNKNOWN_CONST)
+            try:
+                return container.get(key_val, _UNKNOWN_CONST)
+            except TypeError:
+                return _UNKNOWN_CONST
         if isinstance(container, (tuple, list)) and isinstance(key_val, int) and not isinstance(key_val, bool):
             try:
                 return container[key_val]
@@ -506,7 +513,11 @@ def _extract_module_constants(tree: ast.Module) -> dict[str, Any]:
             if key_val is _UNKNOWN_CONST:
                 mutated_names.add(tgt.value.id)
             else:
-                mutated_keys.setdefault(tgt.value.id, set()).add(key_val)
+                try:
+                    hash(key_val)
+                    mutated_keys.setdefault(tgt.value.id, set()).add(key_val)
+                except TypeError:
+                    mutated_names.add(tgt.value.id)
         elif isinstance(tgt, (ast.Tuple, ast.List)):
             for elt in tgt.elts:
                 _mark_target(elt)
@@ -1292,11 +1303,13 @@ def extract_absolute_scores(
         *,
         task_id: str = "",
         step_hint: str = "",
-    ) -> None:
+    ) -> bool:
         fv = finite_float(val)
         pk = _resolve_h_key(h_key, task_id=task_id, step_hint=step_hint)
         if h_dig and pk is not None and fv is not None:
             target_map.setdefault(h_dig, {}).setdefault(pk, []).append(fv)
+            return True
+        return False
 
     # Track parent->child horizon deltas for fallback reconstruction
     horizon_deltas: list[tuple[str, str, dict[HorizonKey, float]]] = []
@@ -1370,6 +1383,7 @@ def extract_absolute_scores(
 
         # 2) Deduplicated usable episodes (including fast_track!), filling tasks not already covered by decisions
         round_ep_tasks: dict[tuple[str, str], list[float]] = {}
+        round_ep_horizon_pairs: set[tuple[str, str]] = set()
         for ep in all_round_eps:
             if ep.get("reused"):
                 continue
@@ -1388,9 +1402,11 @@ def extract_absolute_scores(
                 round_ep_tasks.setdefault((h_dig, tid), []).append(sv)
             ep_step = str(ep.get("step") or "").strip()
             ep_h_map = ep.get("horizons") or {}
+            ep_added_h = False
             if isinstance(ep_h_map, Mapping) and ep_h_map:
                 for h_key, hv in ep_h_map.items():
-                    _add_horizon(horizon_vals, h_dig, h_key, hv, task_id=tid, step_hint=ep_step)
+                    if _add_horizon(horizon_vals, h_dig, h_key, hv, task_id=tid, step_hint=ep_step):
+                        ep_added_h = True
             else:
                 per_ep_h: dict[HorizonKey, list[float]] = {}
                 for cell in ep.get("cells") or ():
@@ -1402,9 +1418,12 @@ def extract_absolute_scores(
                             if (cv := finite_float(raw_val)) is not None:
                                 per_ep_h.setdefault(hk, []).append(cv)
                 for hk, h_list in per_ep_h.items():
-                    _add_horizon(
+                    if _add_horizon(
                         horizon_vals, h_dig, hk, float(sum(h_list) / len(h_list)), task_id=tid, step_hint=ep_step
-                    )
+                    ):
+                        ep_added_h = True
+            if ep_added_h and h_dig and tid:
+                round_ep_horizon_pairs.add((h_dig, tid))
         for (h_dig, tid), vals in round_ep_tasks.items():
             if (h_dig, tid) not in round_dec_tasks:
                 _add_task(h_dig, tid, float(sum(vals) / len(vals)))
@@ -1426,6 +1445,8 @@ def extract_absolute_scores(
                 if a_dig and tid_s not in task_vals.get(a_dig, {}):
                     _add_task(a_dig, tid_s, row.get("episode_mean"))
                 if arm_reused and horizon_vals.get(a_dig):
+                    continue
+                if (a_dig, tid_s) in round_ep_horizon_pairs:
                     continue
                 ep_h = row.get("episode_horizons") or {}
                 if ep_h:
@@ -1512,7 +1533,7 @@ def clade_progress(
 
     abs_map: dict[str, Mapping[str, Any]] = dict(abs_by_digest) if abs_by_digest is not None else {}
     if abs_by_digest is None:
-        for other in (*prior, view):
+        for other in (view, *prior):
             for dig, entry in extract_absolute_scores(other).items():
                 abs_map.setdefault(dig, entry)
 
@@ -1557,40 +1578,46 @@ def clade_progress(
             return
         records.append((origin, child, gain))
 
+    def _resolve_origin(cand: Mapping[str, Any], round_inc: str) -> str:
+        base_obj = cand.get("base") if isinstance(cand.get("base"), Mapping) else {}
+        base_dig = str(base_obj.get("digest") or "")
+        if base_dig:
+            return base_dig
+        beam_parent = str(cand.get("beam_parent") or "")
+        if beam_parent and beam_parent != round_inc:
+            return beam_parent
+        return str(cand.get("parent") or round_inc or "")
+
     for other in (*prior, view):
         cur_inc = str(other.get("incumbent") or "")
         for round_ in other.get("rounds") or ():
             if round_.get("finished") is False:
                 continue
+            round_inc = str(round_.get("incumbent") or "")
             # Prefer authoritative final round decisions over intermediate relay stage records
             for cand in round_.get("candidates") or ():
-                origin = str((cand.get("base") or {}).get("digest") or cand.get("parent") or "")
+                origin = _resolve_origin(cand, round_inc)
                 child = str(cand.get("digest") or "")
                 if child and origin and child != origin:
                     parent_of.setdefault(child, origin)
                 dec = cand.get("decision") or {}
                 delta = finite_float(dec.get("delta"))
                 if origin and delta is not None and not cand.get("missing"):
-                    cand_parent = str(cand.get("parent") or round_.get("incumbent") or "")
+                    cand_parent = str(cand.get("parent") or round_inc)
                     _record_edge(origin, child, delta, cand_parent, cur_inc)
             for stage in round_.get("relay_stages") or ():
                 rankings = {str(r.get("name") or ""): r for r in (stage.get("ranking") or ()) if isinstance(r, Mapping)}
                 for cand in stage.get("candidates") or ():
                     if cand.get("carried_leader"):
                         continue
-                    origin = str(
-                        (cand.get("base") or {}).get("digest")
-                        or cand.get("parent")
-                        or round_.get("incumbent")
-                        or ""
-                    )
+                    origin = _resolve_origin(cand, round_inc)
                     child = str(cand.get("digest") or "")
                     if child and origin and child != origin:
                         parent_of.setdefault(child, origin)
                     rk = rankings.get(str(cand.get("name") or "")) or {}
                     delta = finite_float(rk.get("mean_delta"))
                     if origin and delta is not None:
-                        cand_parent = str(cand.get("parent") or round_.get("incumbent") or "")
+                        cand_parent = str(cand.get("parent") or round_inc)
                         _record_edge(origin, child, delta, cand_parent, cur_inc)
 
     buckets: dict[str, list[float]] = {}
@@ -1660,7 +1687,11 @@ def extract_points(
     incumbents never falsely dominate recent candidates.
     """
 
-    inc_abs_tasks: dict[str, float] = dict((incumbent_abs or {}).get("tasks") or {})
+    inc_abs_tasks: dict[str, float] = {
+        str(k): v
+        for k, raw in ((incumbent_abs or {}).get("tasks") or {}).items()
+        if (v := finite_float(raw)) is not None
+    }
     inc_abs_horizons: dict[HorizonKey, float] = {
         hk: v
         for k, raw in ((incumbent_abs or {}).get("horizons") or {}).items()
@@ -1729,6 +1760,10 @@ def extract_points(
                 task_map = {t: abs_tasks[t] - inc_abs_tasks[t] for t in shared_tasks}
                 eff_delta = float(sum(task_map.values()) / len(task_map))
                 win_share = sum(1 for v in task_map.values() if v > 0.0) / len(task_map)
+            elif abs_tasks and inc_abs_tasks:
+                # Both candidate and incumbent have explicit task maps with zero overlap:
+                # subtracting aggregate scores across disjoint tasks would invent pseudo-gain.
+                continue
             elif abs_score is not None and inc_abs_score is not None:
                 task_map = {}
                 eff_delta = abs_score - inc_abs_score
@@ -1808,21 +1843,30 @@ def _effective_delta(point: ArchivePoint) -> float:
     return point.effective_delta if point.effective_delta is not None else point.delta
 
 
+def _finite_obj(value: Any) -> float:
+    fv = finite_float(value)
+    return fv if fv is not None else -math.inf
+
+
 def _objectives(point: ArchivePoint, horizons: Sequence[HorizonKey], groups: Sequence[str]) -> tuple[float, ...]:
-    vals = [_effective_delta(point), point.win_share]
-    vals.extend(point.horizons.get(h, -math.inf) for h in horizons)
-    vals.extend(point.groups.get(g, -math.inf) for g in groups)
+    vals = [_finite_obj(_effective_delta(point)), _finite_obj(point.win_share)]
+    vals.extend(_finite_obj(point.horizons.get(h)) if h in point.horizons else -math.inf for h in horizons)
+    vals.extend(_finite_obj(point.groups.get(g)) if g in point.groups else -math.inf for g in groups)
     return tuple(vals)
 
 
 def pareto_front(points: Sequence[ArchivePoint]) -> list[ArchivePoint]:
     """Return the non-dominated subset across overall gain, win-rate, per-horizon, and per-group gains."""
 
-    if len(points) <= 1:
-        return list(points)
-    horizons = sorted({h for pt in points for h in pt.horizons}, key=_horizon_sort_key)
-    groups = sorted({g for pt in points for g in pt.groups})
-    vectors = [_objectives(pt, horizons, groups) for pt in points]
+    valid = [
+        pt for pt in points
+        if finite_float(_effective_delta(pt)) is not None and finite_float(pt.win_share) is not None
+    ]
+    if len(valid) <= 1:
+        return valid
+    horizons = sorted({h for pt in valid for h in pt.horizons}, key=_horizon_sort_key)
+    groups = sorted({g for pt in valid for g in pt.groups})
+    vectors = [_objectives(pt, horizons, groups) for pt in valid]
     front: list[ArchivePoint] = []
     for idx, vec_a in enumerate(vectors):
         dominated = False
@@ -1835,7 +1879,7 @@ def pareto_front(points: Sequence[ArchivePoint]) -> list[ArchivePoint]:
                 dominated = True
                 break
         if not dominated:
-            front.append(points[idx])
+            front.append(valid[idx])
     front.sort(key=lambda pt: (-_effective_delta(pt), -pt.win_share, pt.label))
     return front
 
@@ -2521,16 +2565,7 @@ def operator_schedule_section(
     inc_fams = sorted({str(f) for f in incumbent_families if f})
     all_used = sorted({str(f) for f in used_families if f} | set(inc_fams))
     sat_fams = sorted({str(f) for f in saturated_families if f})
-    mode_b_fams = frozenset({
-        "tsfm_foundation",
-        "tabfm_foundation",
-        "deep_ts",
-        "deep_tabular",
-        "sciml_neural",
-        "standalone_artifact",
-        "custom_model",
-    })
-    mode_b_unexplored = mode_b and not (set(all_used) & mode_b_fams)
+    mode_b_unexplored = mode_b and not (set(all_used) & _MODE_B_RUNTIME_FAMILIES)
     need_standalone_ablation = (
         mode_b
         and mode_b_training

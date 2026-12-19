@@ -356,7 +356,11 @@ def _synthesize_deterministic_entries(
     inferred_map = inferred_parents_by_digest if inferred_parents_by_digest is not None else {}
     buckets: dict[str, list[Mapping[str, Any]]] = {}
     for rec in attribution_records:
-        if rec.get("early_pruned") or str(rec.get("reason") or "") == "pruned_after_replicate_0":
+        if (
+            rec.get("early_pruned")
+            or rec.get("timeout_contaminated")
+            or str(rec.get("reason") or "") == "pruned_after_replicate_0"
+        ):
             continue
         tags_for_rec = (
             _tradeoff_diff_mechanisms(rec, parent_map, inferred_map)
@@ -1091,7 +1095,11 @@ def curate_round_deltas(
 
     ops: list[dict[str, Any]] = []
     for rec in round_records:
-        if rec.get("early_pruned") or str(rec.get("reason") or "") == "pruned_after_replicate_0":
+        if (
+            rec.get("early_pruned")
+            or rec.get("timeout_contaminated")
+            or str(rec.get("reason") or "") == "pruned_after_replicate_0"
+        ):
             continue
         verdict = str(rec.get("verdict") or "")
         ref = {
@@ -1185,7 +1193,11 @@ def audit_mechanism_coverage(
         for dim_id, dim_label in EXPLORATION_DIMENSIONS
     }
     for rec in attribution_records:
-        if rec.get("early_pruned") or str(rec.get("reason") or "") == "pruned_after_replicate_0":
+        if (
+            rec.get("early_pruned")
+            or rec.get("timeout_contaminated")
+            or str(rec.get("reason") or "") == "pruned_after_replicate_0"
+        ):
             continue
         verdict = str(rec.get("verdict") or "")
         for dim in rec.get("dimensions") or ():
@@ -1249,11 +1261,12 @@ def build_experience_playbook(
         inferred_parents_by_digest=_inferred_parents_by_digest(own_records, view=view),
     )
 
+    own_ids = {e["id"] for e in own_entries}
     merged: dict[str, dict[str, Any]] = {e["id"]: e for e in own_entries}
     prior_all_records: list[dict[str, Any]] = []
     prior_all_trunks: set[str] = set()
-    prior_curated_entries: list[dict[str, Any]] = []
-    for other in prior or ():
+    prior_curated_by_id: dict[str, dict[str, Any]] = {}
+    for other in reversed(prior or ()):
         p_records = build_attribution_records(other, task_groups=task_groups)
         if not p_records:
             continue
@@ -1266,23 +1279,31 @@ def build_experience_playbook(
         ]
         if p_curated:
             p_base = _synthesize_deterministic_entries(
-                p_records, trunk_digests=p_chain["trunk_digests"], inherited=True
+                p_records,
+                trunk_digests=p_chain["trunk_digests"],
+                inherited=True,
+                parent_mechs_by_digest=_parent_mechanisms_by_digest(p_records, view=other),
+                inferred_parents_by_digest=_inferred_parents_by_digest(p_records, view=other),
             )
+            p_base_by_id = {e["id"]: e for e in p_base}
             p_applied, _ = apply_playbook_deltas(p_base, p_curated, p_records)
             for pe in p_applied:
+                eid = pe["id"]
+                if eid in p_base_by_id and pe == p_base_by_id[eid]:
+                    continue
                 pe["status"] = "inherited_provisional"
                 if not str(pe.get("condition") or "").startswith("[跨运行继承"):
                     pe["condition"] = f"[跨运行继承·待本运行复核] {pe.get('condition') or ''}".strip()
-                prior_curated_entries.append(pe)
+                prior_curated_by_id[eid] = pe
     if prior_all_records:
         for pe in _synthesize_deterministic_entries(
             prior_all_records, trunk_digests=prior_all_trunks, inherited=True
         ):
-            if pe["id"] not in merged:
+            if pe["id"] not in own_ids:
                 merged[pe["id"]] = pe
-    for pe in prior_curated_entries:
-        if pe["id"] not in merged:
-            merged[pe["id"]] = pe
+    for eid, pe in prior_curated_by_id.items():
+        if eid not in own_ids:
+            merged[eid] = pe
 
     curated_events = [
         ev for ev in (view.get("playbook_deltas") or ())
