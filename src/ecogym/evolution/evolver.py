@@ -1748,13 +1748,18 @@ def _transplant_template(
     copy_tree(src_template, target / "template")
     inc_bt = incumbent.root / "template" / "ecotk" / "backtest.py"
     src_bt = target / "template" / "ecotk" / "backtest.py"
-    if inc_bt.is_file() and src_bt.is_file():
+    if inc_bt.is_file() and (src_bt.is_file() or preserve_incumbent_backtest):
         inc_bt_text = _read_text(inc_bt, 120_000)
-        src_bt_text = _read_text(src_bt, 120_000)
-        if (preserve_incumbent_backtest and inc_bt_text != src_bt_text) or (
+        src_bt_text = _read_text(src_bt, 120_000) if src_bt.is_file() else ""
+        if (preserve_incumbent_backtest and (not src_bt.is_file() or inc_bt_text != src_bt_text)) or (
             "local_fit_end" in inc_bt_text and "local_fit_end" not in src_bt_text
         ):
+            created_ecotk = not src_bt.parent.exists()
             src_bt.parent.mkdir(parents=True, exist_ok=True)
+            if created_ecotk:
+                inc_init = incumbent.root / "template" / "ecotk" / "__init__.py"
+                if inc_init.is_file():
+                    shutil.copyfile(inc_init, src_bt.parent / "__init__.py")
             shutil.copyfile(inc_bt, src_bt)
             upgraded_backtest = True
     return upgraded_backtest
@@ -4042,6 +4047,8 @@ class EvolverTools:
             if mine_tpl and len(net_new_tpl) >= max(15, int(0.15 * len(mine_tpl))):
                 try:
                     inc_mean = self._reports_mean_score(self.incumbent_smoke())
+                except Cancelled:
+                    raise
                 except Exception:
                     inc_mean = None
                 if inc_mean is not None and inc_mean <= COLD_START_NAIVE_LOCAL_SCORE:
@@ -4760,6 +4767,8 @@ class EvolverTools:
         if bool(base_name) != bool(base_other) and self.smoke is not None and self.incumbent is not None:
             try:
                 inc_mean_val = self._reports_mean_score(self.incumbent_smoke())
+            except Cancelled:
+                raise
             except Exception:
                 inc_mean_val = None
             if (
@@ -4777,6 +4786,8 @@ class EvolverTools:
                     return False
                 try:
                     ref_mean = self._reports_mean_score(self._archive_smoke(base))
+                except Cancelled:
+                    raise
                 except Exception:
                     return False
             else:
@@ -4786,6 +4797,8 @@ class EvolverTools:
                     return False
                 try:
                     ref_mean = self._reports_mean_score(self.incumbent_smoke())
+                except Cancelled:
+                    raise
                 except Exception:
                     return False
                 checked_inc = True
@@ -5028,10 +5041,15 @@ class EvolverTools:
             for item in changes
             if not item["path"].startswith("template/") and item["path"] != "harness.toml"
         ]
-        agent_changed = asdict(harness.agent) != asdict(self.incumbent.agent)
-        non_template_changed = bool(non_template_paths) or (
-            not self.pinned and harness.agent.model != self.incumbent.agent.model
+        cand_agent_dict = asdict(harness.agent)
+        inc_agent_dict = asdict(self.incumbent.agent)
+        agent_changed = cand_agent_dict != inc_agent_dict
+        effective_agent_changed = any(
+            cand_agent_dict.get(k) != inc_agent_dict.get(k)
+            for k in (set(cand_agent_dict) | set(inc_agent_dict))
+            if not (self.pinned and k == "model")
         )
+        non_template_changed = bool(non_template_paths) or effective_agent_changed
         if bool(getattr(self, "force_template_only", False)) and changes and not untouched_seeded:
             if non_template_paths or agent_changed:
                 offending = [*non_template_paths[:4]]
@@ -5781,6 +5799,8 @@ class EvolverTools:
             try:
                 inc_ref = self.incumbent_smoke()
                 inc_ref_mean = self._reports_mean_score(inc_ref)
+            except Cancelled:
+                raise
             except Exception:
                 inc_ref_mean = None
             if inc_ref_mean is not None and inc_ref_mean <= COLD_START_NAIVE_LOCAL_SCORE:
@@ -9638,6 +9658,8 @@ class EvolverTools:
                 + role_bucket_fn_src
                 + seg_extract_fn_src
                 + "def _task_season_cfg(spec):\n"
+                "    if not HAS_SEASONAL_FEATURES:\n"
+                "        return 1, ()\n"
                 "    raw_s = spec.get('season_steps')\n"
                 "    if isinstance(raw_s, (int, float)) and not isinstance(raw_s, bool):\n"
                 "        task_s = int(raw_s) if int(raw_s) > 1 else 1\n"
@@ -9735,7 +9757,7 @@ class EvolverTools:
                 "        float(run_len) / float(run_cap), math.log1p(float(horizon)), float(horizon) / h_scale,\n"
                 "    ]\n"
                 "    anchor = last\n"
-                "    if task_s > 1:\n"
+                "    if HAS_SEASONAL_FEATURES and task_s > 1:\n"
                 "        s_anc = _v(task_s - horizon) if 0 < horizon <= task_s else last\n"
                 "        s_prev = _v(task_s)\n"
                 "        use_s = horizon in task_sh\n"
@@ -10128,11 +10150,32 @@ class EvolverTools:
             "                payload['segment_id'] = _seg_i64[-len(tail):] if len(tail) > 0 else _seg_i64[:0]\n"
             "        eff_future = future\n"
             "        if future is not None:\n"
-            "            fut_arr = (\n"
-            "                future.to_numpy(dtype=np.float64, copy=False)\n"
-            "                if hasattr(future, 'to_numpy')\n"
-            "                else np.asarray(future, dtype=np.float64)\n"
-            "            )\n"
+            "            _dict_cols = None\n"
+            "            if isinstance(future, dict):\n"
+            "                _dict_cols = [\n"
+            "                    str(_x) for _x in (self.spec.get('known_future_columns') or list(future.keys()))\n"
+            "                ]\n"
+            "                _col_vecs = {}\n"
+            "                _h_len = 0\n"
+            "                for _fc in _dict_cols:\n"
+            "                    if _fc in future:\n"
+            "                        _v = np.asarray(future[_fc], dtype=np.float64).reshape(-1)\n"
+            "                        _col_vecs[_fc] = _v\n"
+            "                        if _v.shape[0] > _h_len:\n"
+            "                            _h_len = int(_v.shape[0])\n"
+            "                if _h_len == 0 and horizons:\n"
+            "                    _h_len = max(horizons)\n"
+            "                fut_arr = np.full((_h_len, len(_dict_cols)), np.nan, dtype=np.float64)\n"
+            "                for _ci, _fc in enumerate(_dict_cols):\n"
+            "                    if _fc in _col_vecs:\n"
+            "                        _v = _col_vecs[_fc]\n"
+            "                        _n = min(_h_len, int(_v.shape[0]))\n"
+            "                        if _n > 0:\n"
+            "                            fut_arr[:_n, _ci] = _v[:_n]\n"
+            "            elif hasattr(future, 'to_numpy'):\n"
+            "                fut_arr = future.to_numpy(dtype=np.float64, copy=False)\n"
+            "            else:\n"
+            "                fut_arr = np.asarray(future, dtype=np.float64)\n"
             "            if CONTROL_BLIND:\n"
             "                fut_arr = np.array(fut_arr, dtype=np.float64, copy=True)\n"
             "                _froles = {}\n"
@@ -10145,7 +10188,11 @@ class EvolverTools:
             "                _fcols = (\n"
             "                    [str(_x) for _x in list(future.columns)]\n"
             "                    if hasattr(future, 'columns')\n"
-            "                    else [str(_x) for _x in (self.spec.get('known_future_columns') or [])]\n"
+            "                    else (\n"
+            "                        list(_dict_cols)\n"
+            "                        if _dict_cols is not None\n"
+            "                        else [str(_x) for _x in (self.spec.get('known_future_columns') or [])]\n"
+            "                    )\n"
             "                )\n"
             "                _act_idx = [\n"
             "                    _ci for _ci, _fc in enumerate(_fcols)\n"
@@ -10154,21 +10201,23 @@ class EvolverTools:
             "                if _act_idx and fut_arr.ndim == 2:\n"
             "                    for _ci in _act_idx:\n"
             "                        if _ci < fut_arr.shape[1]:\n"
-            "                            fut_arr[:, _ci] = 0.0\n"
+            "                            fut_arr[:, _ci] = np.where(\n"
+            "                                np.isfinite(fut_arr[:, _ci]), 0.0, fut_arr[:, _ci]\n"
+            "                            )\n"
             "                    if hasattr(future, 'copy') and hasattr(future, 'columns'):\n"
             "                        eff_future = future.copy()\n"
             "                        for _ci in _act_idx:\n"
             "                            _fc = _fcols[_ci]\n"
             "                            if _fc in eff_future.columns:\n"
-            "                                eff_future[_fc] = 0.0\n"
+            "                                _col_arr = eff_future[_fc].to_numpy(dtype=np.float64, copy=True)\n"
+            "                                eff_future[_fc] = np.where(np.isfinite(_col_arr), 0.0, _col_arr)\n"
             "                    elif isinstance(future, dict):\n"
             "                        eff_future = dict(future)\n"
             "                        for _ci in _act_idx:\n"
             "                            _fc = _fcols[_ci]\n"
             "                            if _fc in eff_future:\n"
-            "                                eff_future[_fc] = np.zeros_like(\n"
-            "                                    np.asarray(eff_future[_fc], dtype=np.float64)\n"
-            "                                )\n"
+            "                                _col_arr = np.asarray(eff_future[_fc], dtype=np.float64)\n"
+            "                                eff_future[_fc] = np.where(np.isfinite(_col_arr), 0.0, _col_arr)\n"
             "                    else:\n"
             "                        eff_future = fut_arr\n"
             "            payload['future'] = fut_arr\n"
@@ -10236,6 +10285,24 @@ class EvolverTools:
                 if rep.get("status") == "ok" and float(rep.get("coverage") or 0.0) >= 0.999
             ]
             incomplete_uq = [tid for tid in uq_reports if tid not in completed_uq]
+            if incomplete_uq:
+                task_diag: dict[str, dict[str, Any]] = {}
+                for tid in incomplete_uq:
+                    rep = uq_reports.get(tid) or {}
+                    raw_errs = rep.get("errors")
+                    if isinstance(raw_errs, (list, tuple)):
+                        errs_list = list(raw_errs[:3])
+                    elif raw_errs:
+                        errs_list = [str(raw_errs)]
+                    else:
+                        errs_list = []
+                    task_diag[tid] = {
+                        "status": rep.get("status"),
+                        "coverage": rep.get("coverage"),
+                        "errors": errs_list,
+                        "stderr_tail": str(rep.get("stderr") or "")[-600:],
+                    }
+                res["task_diagnostics"] = task_diag
             timed_out_uq = bool(
                 budget_event is not None and budget_event.is_set()
             ) or any(rep.get("status") == "budget_capped" for rep in uq_reports.values())
@@ -12083,7 +12150,10 @@ class EvolverTools:
                         run_probes=tasks_have_probes,
                         evaluate_blend_gates=True,
                     )
-                    if eval_result.get("status") not in ("ok", "budget_capped"):
+                    if (
+                        eval_result.get("status") not in ("ok", "budget_capped")
+                        and not eval_result.get("task_diagnostics")
+                    ):
                         task_errs = {
                             tid: (
                                 t_info.get("errors")
@@ -12092,10 +12162,14 @@ class EvolverTools:
                                 or t_info.get("status")
                             )
                             for tid, t_info in (eval_result.get("tasks") or {}).items()
-                            if isinstance(t_info, Mapping) and t_info.get("status") != "ok"
+                            if isinstance(t_info, Mapping)
+                            and t_info.get("status") is not None
+                            and t_info.get("status") != "ok"
                         }
                         if task_errs:
                             eval_result["task_diagnostics"] = task_errs
+                except Cancelled:
+                    raise
                 except Exception as exc:
                     eval_result = {
                         "status": "eval_unavailable",
@@ -12240,32 +12314,43 @@ class EvolverTools:
         # Keep in-session evidence/model_artifacts.md up to date with control_blind & blend gate metrics.
         ev_dir = self.work / "evidence"
         if ev_dir.is_dir():
-            with contextlib.suppress(OSError):
+            meta_bits = [
+                f"digest=`{artifact_digest[:16]}`",
+                f"trainer=`{trainer_label}`",
+                f"control_blind=`{str(eff_control_blind).lower()}`",
+            ]
+            if "blend_w" in eval_result and finite_float(eval_result.get("blend_w")) is not None:
+                meta_bits.append(f"blend_w=`{float(eval_result['blend_w']):.2f}`")
+            if "blend_uq_gain" in eval_result and finite_float(eval_result.get("blend_uq_gain")) is not None:
+                meta_bits.append(f"blend_uq=`{float(eval_result['blend_uq_gain']):+.4f}`")
+            if blend_probe_pass_rate is not None:
+                meta_bits.append(f"blend_probe_pass_rate=`{blend_probe_pass_rate:.4f}`")
+            if blend_diagnostic_violation_rate is not None:
+                meta_bits.append(f"blend_diagnostic_violation_rate=`{blend_diagnostic_violation_rate:.6f}`")
+            note_line = f"- **本代新训 `{clean_name}`**：" + "，".join(meta_bits) + "\n"
+            md_lock = getattr(self, "_acquire_md_lock", None)
+            with (
+                md_lock if md_lock is not None else contextlib.nullcontext(),
+                contextlib.suppress(OSError),
+            ):
                 art_md = ev_dir / "model_artifacts.md"
-                meta_bits = [
-                    f"digest=`{artifact_digest[:16]}`",
-                    f"trainer=`{trainer_label}`",
-                    f"control_blind=`{str(eff_control_blind).lower()}`",
-                ]
-                if "blend_w" in eval_result and finite_float(eval_result.get("blend_w")) is not None:
-                    meta_bits.append(f"blend_w=`{float(eval_result['blend_w']):.2f}`")
-                if "blend_uq_gain" in eval_result and finite_float(eval_result.get("blend_uq_gain")) is not None:
-                    meta_bits.append(f"blend_uq=`{float(eval_result['blend_uq_gain']):+.4f}`")
-                if blend_probe_pass_rate is not None:
-                    meta_bits.append(f"blend_probe_pass_rate=`{blend_probe_pass_rate:.4f}`")
-                if blend_diagnostic_violation_rate is not None:
-                    meta_bits.append(f"blend_diagnostic_violation_rate=`{blend_diagnostic_violation_rate:.6f}`")
-                note_line = f"- **本代新训 `{clean_name}`**：" + "，".join(meta_bits) + "\n"
                 if art_md.is_file():
                     existing = art_md.read_text(encoding="utf-8")
                     if "## 本代新增独立模型制品" not in existing:
                         existing = existing.rstrip() + "\n\n## 本代新增独立模型制品\n\n"
-                    art_md.write_text(existing + note_line, encoding="utf-8")
+                    content = existing + note_line
                 else:
-                    art_md.write_text(
-                        "# 独立训练模型制品汇总（Mode B）\n\n## 本代新增独立模型制品\n\n" + note_line,
-                        encoding="utf-8",
-                    )
+                    content = "# 独立训练模型制品汇总（Mode B）\n\n## 本代新增独立模型制品\n\n" + note_line
+                fd, tmp_name = tempfile.mkstemp(prefix=".model_artifacts.", suffix=".tmp", dir=str(ev_dir))
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(content)
+                    os.replace(tmp_path, art_md)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        tmp_path.unlink(missing_ok=True)
+                    raise
 
         snippet = {
             "schema": MODEL_TOOLS_MANIFEST_SCHEMA,
@@ -12785,6 +12870,8 @@ def probe_future_sensitivity_warnings(
                     continue
                 base_mat = np.asarray(base_run.predicted, dtype=np.float64)
                 pert_mat = np.asarray(pert_run.predicted, dtype=np.float64)
+        except Cancelled:
+            raise
         except Exception:
             continue
         if base_mat.shape != pert_mat.shape:
@@ -13082,14 +13169,20 @@ def _seed_stepping_stone_slot(
     target: Path,
     *,
     local_selection: str = DEFAULT_LOCAL_SELECTION,
+    preserve_incumbent_shell: bool = False,
 ) -> tuple[str, bool]:
     """Initialize a candidate directory from ``source``, preserving ``incumbent``'s clean instruction/backtest layer
-    whenever ``source`` carries legacy instruction contradictions that ``incumbent`` already fixed.
+    whenever ``preserve_incumbent_shell`` is True or ``source`` carries legacy instruction contradictions that
+    ``incumbent`` already fixed.
 
     Returns ``(scope, upgraded_backtest)`` where ``scope`` is ``"template"`` or ``"full"``.
     """
 
     _remove_path(target)
+    src_tpl = source.root / "template"
+    if preserve_incumbent_shell and not src_tpl.is_symlink() and src_tpl.is_dir():
+        upgraded = _transplant_template(incumbent, source, target)
+        return "template", upgraded
     src_warns = instruction_warnings(source.root, local_selection=local_selection)
     inc_warns = instruction_warnings(incumbent.root, local_selection=local_selection)
     if len(src_warns) > len(inc_warns):
@@ -15251,7 +15344,11 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             start_text = f"{custom_base}\n"
         elif custom_base and custom_base != seed_base_label and custom_base in archived:
             slot_scope, slot_upgraded = _seed_stepping_stone_slot(
-                incumbent, archived[custom_base], work / "candidates" / candidate, local_selection=local_selection
+                incumbent,
+                archived[custom_base],
+                work / "candidates" / candidate,
+                local_selection=local_selection,
+                preserve_incumbent_shell=bool(fast_track_note or force_template_only),
             )
             seeded_scopes[candidate] = slot_scope
             if slot_upgraded:
