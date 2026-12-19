@@ -72,6 +72,9 @@ from .scoring import objective
 
 MIN_TAIL_DRAWS = 10  # bootstrap draws beyond the quantile that bounds an interval
 VETO_REPLICATES = 2  # replicates each version needs on a task before its regression can block adoption
+SMALL_FIXED_SUITE_MAX_TASKS = 7  # K < 8 fixed benchmarks use prepivoted stratified fixed-task bootstrap
+STRATIFIED_MIN_WIN_SHARE = 0.75  # anti-specialization task breadth floor for small-K stratified adoption
+STRATIFIED_MAX_RESAMPLES = 20_000  # upper resample cap for prepivoted small-K tail accuracy
 PARETO_TIE = 0.0005  # a deterministic task loss this small counts as no loss (``compare_suite(deterministic=True)``)
 PARETO_MIN_DELTA = 0.001  # minimum mean gain for a strict plateau Pareto improvement below min_delta
 PARETO_DELTA_SHARE = 0.2  # plateau Pareto improvement needs at least 20 % of min_delta when interval[0] > 0
@@ -139,7 +142,7 @@ class SuiteDecision:
     confidence: float  # of the suite interval (Bonferroni-adjusted when given)
     tasks: tuple[TaskVerdict, ...]
     cells: dict[str, float]  # mean per-cell objective gain over the tasks that have the cell
-    basis: str = "tasks_t"  # tasks_t | tasks_signed_rank | bootstrap
+    basis: str = "tasks_t"  # tasks_t | tasks_signed_rank | stratified_bootstrap | bootstrap
     task_confidence: float = 0.95  # of the per-task intervals
     interval_target: str = "mean_task_gain"
     scope: str = "observed_task_suite"
@@ -558,6 +561,25 @@ def _t_central(theta: float, df: int) -> float:
     return 2.0 / math.pi * (theta + sine * total)
 
 
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _norm_ppf(probability: float) -> float:
+    """Inverse standard normal CDF on ``(0, 1)`` via exact bisection (no scipy dependency)."""
+
+    if not 0.0 < probability < 1.0:
+        raise ValueError("_norm_ppf needs 0 < probability < 1")
+    lo, hi = -10.0, 10.0
+    for _ in range(80):
+        mid = (lo + hi) / 2.0
+        if _norm_cdf(mid) < probability:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2.0
+
+
 def t_quantile(probability: float, df: int) -> float:
     """The ``probability`` quantile (at least 0.5) of Student's t with integer ``df`` >= 1."""
 
@@ -663,17 +685,41 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     # (including small-N t/bootstrap fallbacks) share identical Type-I error semantics (FPR <= 1 - level).
     tail = 1.0 - level
     task_tail = (1.0 - gates.confidence) / 2.0
-    if len(pairs) < 3:
+    n_tasks = len(pairs)
+    has_replicated_pairs = all(
+        len(pair.candidate) >= VETO_REPLICATES and len(pair.incumbent) >= VETO_REPLICATES
+        for pair in pairs
+    )
+    if n_tasks < 3:
         basis = "bootstrap"
-    elif gates.test == "signed_rank" and signed_rank_critical(len(pairs), tail) >= 0:
+    elif gates.test == "signed_rank" and signed_rank_critical(n_tasks, tail) >= 0:
         basis = "tasks_signed_rank"
+    elif n_tasks <= SMALL_FIXED_SUITE_MAX_TASKS and has_replicated_pairs:
+        basis = "stratified_bootstrap"
     else:  # the t interval, also where the signed-rank test cannot reject with this many tasks
         basis = "tasks_t"
-    smallest = min(tail, task_tail) if basis == "bootstrap" else task_tail
-    resamples = max(gates.resamples, math.ceil(MIN_TAIL_DRAWS / smallest) + 1)
+    df_rep = sum(max(0, len(pair.candidate) - 1) + max(0, len(pair.incumbent) - 1) for pair in pairs)
+    z_crit = _norm_ppf(1.0 - tail)
+    t_ratio = (t_quantile(1.0 - tail, df_rep) / z_crit) if df_rep >= 1 else 1.0
+    if basis == "stratified_bootstrap":
+        max_var_ratio = max(
+            (math.sqrt(r / (r - 1)) for p in pairs for r in (len(p.candidate), len(p.incumbent)) if r >= 2),
+            default=1.0,
+        )
+        min_tail_eff = max(5e-4, _norm_cdf(-z_crit * max_var_ratio * t_ratio))
+        smallest = min(tail, task_tail, min_tail_eff)
+        resamples = max(
+            gates.resamples,
+            min(STRATIFIED_MAX_RESAMPLES, math.ceil(MIN_TAIL_DRAWS / smallest) + 1),
+        )
+    else:
+        smallest = min(tail, task_tail) if basis == "bootstrap" else task_tail
+        resamples = max(gates.resamples, math.ceil(MIN_TAIL_DRAWS / smallest) + 1)
     rng = np.random.default_rng(int(digest({"schema": "ecogym.suite-compare/2", "seed": seed})[:16], 16))
     columns = np.arange(resamples)[:, None]
-    draws, verdicts = [], []
+    draws, block_draws, verdicts = [], [], []
+    v_rep_true = 0.0
+    v_rep_boot = 0.0
     cell_gains: dict[str, list[float]] = {}
     group_gains: dict[str, list[float]] = {}
     horizon_gains: dict[int, list[float]] = {}
@@ -691,10 +737,21 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         picks_i = rng.integers(0, incumbent.shape[0], size=(resamples, incumbent.shape[0]))
         gain = candidate[picks_c, columns].mean(axis=1) - incumbent[picks_i, columns].mean(axis=1)
         draws.append(gain)
+        block_draws.append(candidate.mean(axis=0) - incumbent.mean(axis=0))
         ordered = np.sort(gain)
         low, high = percentile(ordered, task_tail), percentile(ordered, 1.0 - task_tail)
-        point_c = float(np.mean([item.score() for item in pair.candidate]))
-        point_i = float(np.mean([item.score() for item in pair.incumbent]))
+        cand_scores = [item.score() for item in pair.candidate]
+        inc_scores = [item.score() for item in pair.incumbent]
+        point_c = float(np.mean(cand_scores))
+        point_i = float(np.mean(inc_scores))
+        if len(cand_scores) >= 2 and all(math.isfinite(x) for x in cand_scores):
+            vc = float(np.var(cand_scores, ddof=1)) / len(cand_scores)
+            v_rep_true += vc / (n_tasks * n_tasks)
+            v_rep_boot += (vc * (len(cand_scores) - 1) / len(cand_scores)) / (n_tasks * n_tasks)
+        if len(inc_scores) >= 2 and all(math.isfinite(x) for x in inc_scores):
+            vi = float(np.var(inc_scores, ddof=1)) / len(inc_scores)
+            v_rep_true += vi / (n_tasks * n_tasks)
+            v_rep_boot += (vi * (len(inc_scores) - 1) / len(inc_scores)) / (n_tasks * n_tasks)
         delta = point_c - point_i
         group_gains.setdefault(pair.group or pair.task, []).append(delta)
         if not (math.isfinite(point_c) and math.isfinite(point_i) and math.isfinite(delta)):
@@ -758,6 +815,21 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         interval = (delta - half, delta + half)
     elif basis == "tasks_signed_rank":
         interval = signed_rank_interval(gains, tail)
+    elif basis == "stratified_bootstrap":
+        # Fixed-task stratified replicate+block bootstrap preserving shared-group day-block correlation,
+        # prepivoted (Beran 1987) for small-r replicate variance shrinkage ((r-1)/r) and finite replicate df
+        # so one-sided Type-I error stays <= tail (<= 5% at confidence=0.95) even at r=2 replicates.
+        suite_draws = np.stack(draws).mean(axis=0)
+        suite_block = np.stack(block_draws).mean(axis=0)
+        v_block = float(np.var(suite_block, ddof=1)) if suite_block.size >= 2 else 0.0
+        v_boot_tot = v_block + v_rep_boot
+        v_true_tot = v_block + v_rep_true
+        var_ratio = math.sqrt(v_true_tot / v_boot_tot) if (v_boot_tot > 0.0 and v_true_tot > v_boot_tot) else 1.0
+        rep_share = (v_rep_true / v_true_tot) if v_true_tot > 0.0 else 0.0
+        eff_mult = var_ratio * (1.0 + rep_share * (t_ratio - 1.0))
+        tail_eff = max(1.0 / resamples, min(tail, _norm_cdf(-z_crit * eff_mult)))
+        overall = np.sort(suite_draws)
+        interval = (percentile(overall, tail_eff), percentile(overall, 1.0 - tail_eff))
     else:  # one column per resample for every drawn task: tasks of one group keep their shared day draw
         picks = rng.integers(0, len(pairs), size=(resamples, len(pairs)))
         overall = np.sort(np.stack(draws)[picks, columns].mean(axis=1))
@@ -853,6 +925,39 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         adopted, reason = False, "task_regression:" + ",".join(failed)
     elif degraded:
         adopted, reason = False, "horizon_regression:" + ",".join(degraded)
+    elif basis == "stratified_bootstrap":
+        better_count = sum(1 for verdict in verdicts if math.isfinite(verdict.delta) and verdict.delta > PARETO_TIE)
+        req_better = math.ceil(STRATIFIED_MIN_WIN_SHARE * len(verdicts))
+        regressed_groups = sorted(
+            grp for grp, vals in group_gains.items()
+            if len(vals) >= 2 and float(np.mean(vals)) < -1e-12
+        )
+        uncapped_task_losses = [
+            verdict.task for verdict in verdicts
+            if math.isfinite(verdict.delta) and verdict.delta <= -gates.task_cap
+        ]
+        if uncapped_task_losses:
+            adopted, reason = False, "task_regression:" + ",".join(uncapped_task_losses)
+        elif regressed_groups:
+            adopted, reason = False, "group_regression:" + ",".join(regressed_groups)
+        elif better_count < req_better:
+            has_credible_task_gain = any(
+                math.isfinite(verdict.delta)
+                and verdict.delta > 0.0
+                and math.isfinite(verdict.interval[0])
+                and verdict.interval[0] > 0.0
+                for verdict in verdicts
+            )
+            if (
+                deterministic
+                and has_credible_task_gain
+                and all(math.isfinite(verdict.delta) and verdict.delta >= -PARETO_TIE for verdict in verdicts)
+            ):
+                adopted, reason = True, "pareto_improvement"
+            else:
+                adopted, reason = False, "insufficient_task_breadth"
+        else:
+            adopted, reason = True, "improved"
     else:
         adopted, reason = True, "improved"
     cells = {key: float(np.mean(values)) for key, values in sorted(cell_gains.items())}

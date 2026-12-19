@@ -469,8 +469,20 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             if event.kind in ("evolve_finished", "evolve_failed"):
                 waiting_by_model.clear()
             _closing(view, event)
+    boot_evolvers = [dict(ev) for ev in (view.get("bootstrap_evolvers") or ()) if isinstance(ev, Mapping)]
+    boot_steps_with_ev = [
+        dict(st) for st in (view.get("bootstrap_steps") or ()) if isinstance(st, Mapping) and st.get("evolver")
+    ]
     for round_ in view["rounds"]:
         round_["candidates"] = [round_["candidates"][name] for name in sorted(round_["candidates"])]
+        is_boot_grad = bool(
+            round_.get("bootstrap_graduation")
+            or (round_.get("plan") or {}).get("bootstrap_graduation")
+        )
+        if is_boot_grad and boot_evolvers and not round_.get("bootstrap_evolvers"):
+            round_["bootstrap_evolvers"] = list(boot_evolvers)
+            if boot_steps_with_ev and not round_.get("bootstrap_steps"):
+                round_["bootstrap_steps"] = list(boot_steps_with_ev)
         if research := round_research(round_):
             round_["method_research"] = research
     return view
@@ -478,7 +490,7 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
 
 def round_sessions(round_: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The evolver sessions whose work a round kept: each relay stage's/beam branch's kept session(s), or else the
-    round's last session (a session the service cut short was reviewed again)."""
+    round's last session (including bootstrap evolver sessions attached to a graduation round)."""
 
     stages = sorted((stage for stage in round_.get("relay_stages") or () if stage.get("evolver")),
                     key=lambda stage: int(stage["stage"]))
@@ -494,7 +506,12 @@ def round_sessions(round_: Mapping[str, Any]) -> list[dict[str, Any]]:
     beam_evs = round_.get("beam_evolvers") or []
     if beam_evs:
         return list(beam_evs)
-    return [round_["evolver"]] if round_.get("evolver") else []
+    if round_.get("evolver"):
+        return [round_["evolver"]]
+    boot_evs = round_.get("bootstrap_evolvers") or []
+    if boot_evs:
+        return list(boot_evs)
+    return []
 
 
 def round_discovery(round_: Mapping[str, Any]) -> dict[str, Any] | None:

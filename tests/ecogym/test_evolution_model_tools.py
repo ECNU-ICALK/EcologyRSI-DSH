@@ -188,8 +188,8 @@ class ConfigAndPreflightTests(unittest.TestCase):
             fake_mpy = root / "mpy"
             fake_mpy.write_text("#!/bin/sh\n", encoding="utf-8")
             m_root = root / "mvenv"
-            dist = m_root / "lib" / "python3.12" / "site-packages" / "demo_pkg-1.0.dist-info"
-            dist.mkdir(parents=True)
+            sp = m_root / "lib" / "python3.12" / "site-packages"
+            (sp / "torch-2.6.0.dist-info").mkdir(parents=True)
 
             runtime = SimpleNamespace(
                 python=fake_py,
@@ -213,8 +213,12 @@ class ConfigAndPreflightTests(unittest.TestCase):
                 evo_b.benches = {"t1": SimpleNamespace(identity="b1")}
                 m_b1 = evo_b._measurement()
 
-                # Adding a package in model_python_roots changes Mode B measurement but NOT Mode A
-                (m_root / "lib" / "python3.12" / "site-packages" / "extra_pkg-2.0.dist-info").mkdir()
+                # Purely additive non-core acquired package does NOT churn Mode B measurement
+                (sp / "neuralforecast-3.4.1.dist-info").mkdir()
+                self.assertEqual(evo_b._measurement(), m_b1)
+
+                # Adding/upgrading a core ABI package in model_python_roots changes Mode B measurement but NOT Mode A
+                (sp / "lightgbm-4.5.0.dist-info").mkdir()
                 m_a2 = evo_a._measurement()
                 m_b2 = evo_b._measurement()
 

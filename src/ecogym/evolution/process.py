@@ -13,7 +13,7 @@ The panel's evolver page shows this; the run page shows the reads of each genera
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -204,15 +204,180 @@ SESSION_FIELDS = ("status", "model", "seconds", "tokens", "metered_tokens", "llm
                   "activity", "rerun")
 
 
+def _bootstrap_evolver_session(
+    view: dict[str, Any],
+    generation: int,
+    *,
+    steps: bool = True,
+    stage: int | None = None,
+    branch: int | None = None,
+) -> dict[str, Any] | None:
+    """Resolve cold-start bootstrap evolver session(s) for ``generation`` (typically Gen 1 graduation)."""
+
+    if generation <= 0:
+        return None
+    boot_steps = sorted(
+        (
+            st
+            for st in (view.get("bootstrap_steps") or ())
+            if isinstance(st, Mapping)
+            and isinstance(st.get("evolver"), Mapping)
+            and int((st["evolver"]).get("generation", 1)) == generation
+        ),
+        key=lambda st: int(st.get("step", 0)),
+    )
+    boot_evs = [
+        ev
+        for ev in (view.get("bootstrap_evolvers") or ())
+        if isinstance(ev, Mapping) and int(ev.get("generation", 1)) == generation
+    ]
+    if not boot_steps and not boot_evs:
+        return None
+    if branch is not None and branch != 1:
+        return None
+
+    selected_step: Mapping[str, Any] | None = None
+    evolver: Mapping[str, Any] | None = None
+    if stage is not None:
+        if boot_steps:
+            selected_step = next((st for st in boot_steps if int(st.get("step", -1)) == stage), None)
+            if selected_step is None:
+                return None
+            evolver = selected_step["evolver"]
+        else:
+            evolver = next((ev for ev in boot_evs if int(ev.get("bootstrap_step", -1)) == stage), None)
+            if evolver is None:
+                return None
+    elif boot_steps:
+        selected_step = next(
+            (st for st in reversed(boot_steps) if (st["evolver"].get("trajectory") or {}).get("dir")),
+            boot_steps[-1],
+        )
+        evolver = selected_step["evolver"]
+    else:
+        evolver = next(
+            (ev for ev in reversed(boot_evs) if (ev.get("trajectory") or {}).get("dir")),
+            boot_evs[-1],
+        )
+
+    assert evolver is not None
+    gen_rounds = [r for r in (view.get("rounds") or ()) if int(r.get("generation", -1)) == generation]
+    round_ = gen_rounds[-1] if gen_rounds else None
+    directory = str((evolver.get("trajectory") or {}).get("dir") or "")
+    found = session_threads(Path(directory) / "llm_calls.jsonl.gz", (), PANEL_LIMITS, arguments=True) \
+        if directory else []
+    summary = summarize(found)
+    for thread in found:
+        for item in thread["steps"]:
+            item.pop("arguments", None)
+
+    if stage is not None and selected_step is not None:
+        raw_cands = selected_step.get("candidates") or ()
+        candidates = [
+            {
+                **{
+                    key: cand.get(key)
+                    for key in ("name", "label", "status", "digest", "summary", "det_score", "hard_gates_passed")
+                    if key in cand
+                },
+            }
+            for cand in raw_cands
+            if isinstance(cand, Mapping)
+        ]
+    elif round_ is not None and round_.get("candidates"):
+        candidates = [
+            {
+                **{key: cand.get(key) for key in ("name", "status", "digest", "summary", "base")},
+                **{
+                    key: cand[key]
+                    for key in ("beam_branch", "beam_parent", "beam_parent_label", "hypothesis")
+                    if key in cand
+                },
+            }
+            for cand in round_["candidates"]
+        ]
+    elif selected_step is not None:
+        candidates = [
+            {
+                **{
+                    key: cand.get(key)
+                    for key in ("name", "label", "status", "digest", "summary", "det_score", "hard_gates_passed")
+                    if key in cand
+                },
+            }
+            for cand in (selected_step.get("candidates") or ())
+            if isinstance(cand, Mapping)
+        ]
+    else:
+        candidates = []
+
+    step_num = (
+        int(selected_step["step"])
+        if selected_step is not None and selected_step.get("step") is not None
+        else (int(evolver["bootstrap_step"]) if evolver.get("bootstrap_step") is not None else 1)
+    )
+    incumbent = (
+        round_["incumbent"]
+        if round_ is not None and round_.get("incumbent")
+        else (
+            selected_step.get("incumbent")
+            if selected_step is not None and selected_step.get("incumbent")
+            else view.get("incumbent") or (view.get("seed") or {}).get("digest")
+        )
+    )
+    started_at = (
+        selected_step.get("started_at")
+        if selected_step is not None and selected_step.get("started_at")
+        else (round_.get("started_at") if round_ is not None else view.get("started_at"))
+    )
+    notes = list(round_.get("notes") or ()) if round_ is not None else []
+    result: dict[str, Any] = {
+        "run_id": view["run_id"],
+        "generation": generation,
+        "incumbent": incumbent,
+        "started_at": started_at,
+        "session": {key: evolver.get(key) for key in SESSION_FIELDS},
+        "final_text": evolver.get("final_text") or "",
+        "notes": notes,
+        "candidates": candidates,
+        "turns": len({(index, item["step"]) for index, thread in enumerate(found) for item in thread["steps"]
+                      if "step" in item}),
+        "recorded": bool(found),
+        "bootstrap": True,
+        "bootstrap_step": step_num,
+        **summary,
+    }
+    if boot_steps:
+        result["bootstrap_steps"] = [
+            {
+                "step": st.get("step"),
+                "max_steps": st.get("max_steps"),
+                "best_score": st.get("best_score"),
+                "step_gain": st.get("step_gain"),
+                "graduated": bool(st.get("graduated")),
+                "exit_reason": st.get("exit_reason"),
+                "status": (st.get("evolver") or {}).get("status"),
+                "model": (st.get("evolver") or {}).get("model"),
+                "seconds": (st.get("evolver") or {}).get("seconds"),
+                "tokens": (st.get("evolver") or {}).get("tokens"),
+            }
+            for st in boot_steps
+        ]
+    if steps:
+        result["threads"] = found
+    return result
+
+
 def evolver_session(view: dict[str, Any], generation: int, *, steps: bool = True,
                     stage: int | None = None, branch: int | None = None) -> dict[str, Any] | None:
     """The evolver session of ``generation`` in the run ``view`` (``evolution.fold``): the round's facts, the
-    ``summarize`` of its session and, with ``steps``, its threads (``episodes.transcripts``). None when the
-    generation had no evolver session (generation 0, or a round that ended before one finished)."""
+    ``summarize`` of its session and, with ``steps``, its threads (``episodes.transcripts``). Surfaces cold-start
+    bootstrap evolver sessions for bootstrap-graduated generations (e.g. Gen 1). None when the generation had no
+    evolver session (generation 0, or a round that ended before one finished)."""
 
     rounds = [round_ for round_ in view["rounds"] if round_["generation"] == generation and round_.get("evolver")]
     if not rounds:
-        return None
+        return _bootstrap_evolver_session(view, generation, steps=steps, stage=stage, branch=branch)
     round_ = rounds[-1]  # a round interrupted and run again: the last attempt
     container: dict[str, Any] = round_
     stage_entry: dict[str, Any] | None = None

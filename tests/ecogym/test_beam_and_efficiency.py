@@ -289,14 +289,18 @@ class BeamPrimitivesAndConfigEdgeTests(unittest.TestCase):
         self.assertIn("`g1r1w`（`d_win_123456`，上段胜出分支 #1）（相对在任 +0.0310，上段 4/4 胜）", brief_win)
         self.assertIn("`incumbent`（`seed_inc_123`，在任主干）", brief_win)
 
-        # When 0 candidates advance in Stage 1, fallback slot #2 keeps its own delta instead of failing top's delta
+        # When 0 candidates advance in Stage 1, incumbent keeps its own accurate delta (0.0) while storing top's
+        # summary in best_candidate_delta, and fallback slot #2 keeps its own delta instead of failing top's delta
         zero_adv = pick_stage_elites(
             [{"name": "r1bad", "label": "g1r1bad", "digest": "d_bad", "behavior": "b_bad",
               "beats_incumbent": False, "paired": 4, "better": 1, "total_tasks": 4, "mean_delta": -0.05}],
             k=2, fallback_elites=fallback, allow_stepping_stone=False,
         )
         self.assertEqual([e["digest"] for e in zero_adv], ["seed_inc_1234", "d_prev_elite"])
-        self.assertAlmostEqual(zero_adv[0]["mean_delta"], -0.05, places=6)
+        self.assertAlmostEqual(zero_adv[0]["mean_delta"], 0.0, places=6)
+        self.assertEqual(zero_adv[0]["better"], 0)
+        self.assertAlmostEqual(zero_adv[0]["best_candidate_delta"], -0.05, places=6)
+        self.assertEqual(zero_adv[0]["best_candidate_better"], 1)
         self.assertAlmostEqual(zero_adv[1]["mean_delta"], -0.0026, places=6)
 
         # 3-stage relay: Stage 2 has 0 winners & 0 stepping stones, falling back to Stage 1 stepping stone + incumbent.

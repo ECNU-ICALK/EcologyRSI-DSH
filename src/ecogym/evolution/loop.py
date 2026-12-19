@@ -114,6 +114,7 @@ from ..episodes.models import (
     shutdown_model_broker,
     validate_model_tools_config,
 )
+from ..episodes.models.acquire import _CORE_PROTECTED_PACKAGES, AcquiredResourceRegistry
 from ..episodes.runner import STALL_SHARE, WEAK_START_THRESHOLD, EpisodeConfig, run_episode
 from ..episodes.sandbox import SandboxUnavailable, discover_runtime, ecogym_home, scratch_root
 from ..episodes.tools import (
@@ -243,8 +244,45 @@ FAST_TRACK_STALL_RESET = 3  # pause auto_fast_track for 1 agent round after N un
 FAST_TRACK_STALL_RESET_MAX_RUNTIME_SHARE = 0.50  # skip full-ep stall probe if template alone eats >=50% budget
 RELAY_AUTO_FAST_TRACK_KEEP = 0.75  # relay preliminary screening fast-track threshold when template retention is high
 BOOTSTRAP_NO_PROGRESS_MIN_GAIN = 0.010  # 2 consecutive steps below this gain exit cold-start bootstrap
+BOOTSTRAP_PLATEAU_MIN_GAIN = 0.005  # step>=2 gain below this after strong lift exits bootstrap early
+BOOTSTRAP_PLATEAU_MIN_SCORE_OVER_SEED = 0.15  # required score lift above seed template for plateau early-exit
 BOOTSTRAP_GROUP_TOLERANCE = 0.02  # max allowed group deficit vs Gen 0 agent baseline for early graduation
 BOOTSTRAP_FRONTIER_WIDTH = 2  # Top-2 beam width retained during cold-start shadow bootstrap
+REUSE_CRASH_SCORE_THRESHOLD = -0.25  # catastrophic hidden score crash for reuse anchor gating
+REUSE_CRASH_PROBE_RATE_THRESHOLD = 0.50  # paired low probe pass rate flagging crash-outlier reuse anchor
+REUSE_TASK_MAX_SPREAD = 0.25  # max tolerated replicate spread at low N (<= 2) before targeted refresh
+_MODEL_CORE_RUNTIME_PACKAGES: frozenset[str] = frozenset(_CORE_PROTECTED_PACKAGES) | frozenset({
+    "pandas",
+    "lightgbm",
+    "xgboost",
+    "catboost",
+    "statsmodels",
+    "pyarrow",
+    "numba",
+    "joblib",
+    "torchvision",
+    "torchaudio",
+    "triton",
+})
+_MODEL_CORE_RUNTIME_PREFIXES: tuple[str, ...] = ("nvidia-", "cuda-", "cudnn-", "nccl-")
+
+
+def _dist_info_pkg_name(dist_info_path: Path) -> str:
+    """Extract normalized PEP 503 distribution name from a ``*.dist-info`` directory path."""
+
+    name = dist_info_path.name
+    stem = name[: -len(".dist-info")] if name.endswith(".dist-info") else name
+    raw = re.split(r"-(?=\d)", stem, maxsplit=1)[0]
+    return re.sub(r"[-_.]+", "-", raw).lower()
+
+
+def _is_core_model_library(dist_info_path: Path) -> bool:
+    """True when a ``*.dist-info`` belongs to core ABI / base science runtime packages."""
+
+    pkg = _dist_info_pkg_name(dist_info_path)
+    return pkg in _MODEL_CORE_RUNTIME_PACKAGES or any(
+        pkg.startswith(prefix) for prefix in _MODEL_CORE_RUNTIME_PREFIXES
+    )
 _HIGH_CONCURRENCY_THREAD_VARS = (
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
@@ -706,11 +744,42 @@ def _needs_health_ledger_lookup(entry: Mapping[str, Any]) -> bool:
     return False
 
 
+def _entry_probe_pass_rate(entry: Mapping[str, Any]) -> float | None:
+    """Extract finite counterfactual probe pass rate from an episode entry when probes ran."""
+
+    probes = entry.get("probes")
+    if not isinstance(probes, Mapping):
+        return None
+    status = str(probes.get("probe_status") or "").strip().lower()
+    if status in ("error", "missing", "skipped_inactive", "not_declared", "skipped_early_exit"):
+        return None
+    rate = finite_float(probes.get("probe_pass_rate"))
+    if rate is None:
+        return None
+    return max(0.0, min(1.0, float(rate)))
+
+
+def _task_entries_unstable_for_reuse(entries: Sequence[Mapping[str, Any]]) -> bool:
+    """True when a task's reusable incumbent replicates exhibit extreme low-N dispersion or a crash outlier
+    that should trigger targeted incremental refresh instead of freezing an N<=2 baseline."""
+
+    scores = [s for e in entries if (s := finite_float(e.get("score"))) is not None]
+    if len(scores) < 2:
+        return False
+    if len(scores) <= 2:
+        lo, hi = min(scores), max(scores)
+        if (hi - lo) > REUSE_TASK_MAX_SPREAD:
+            return True
+        if lo < REUSE_CRASH_SCORE_THRESHOLD and hi > 0.0:
+            return True
+    return False
+
+
 def _episode_healthy_for_reuse(
-    entry: Mapping[str, Any], *, ledger: Ledger | None = None
+    entry: Mapping[str, Any], *, ledger: Ledger | None = None, check_crash_outlier: bool = True
 ) -> bool:
     """Return False when an episode entry shows crash/zero-progress, naive-start zero-score timeout fallback,
-    or >25% uncompensated outage/stall loss.
+    >25% uncompensated outage/stall loss, or (when ``check_crash_outlier=True``) a catastrophic probe-failing crash.
 
     Backwards-compatible with legacy ledgers lacking compact health fields: when ``ledger`` is supplied and
     ``entry["episode"]`` exists, inspects its ``episode_started``/``episode_scored``/``episode_finished`` events;
@@ -809,12 +878,18 @@ def _episode_healthy_for_reuse(
         and naive_start
     ):
         return False
-    return not (
+    if (
         uncomp is not None
         and budget_s is not None
         and budget_s > 0.0
         and uncomp > 0.25 * budget_s
-    )
+    ):
+        return False
+    if check_crash_outlier and score_val is not None and score_val < REUSE_CRASH_SCORE_THRESHOLD:
+        probe_rate = _entry_probe_pass_rate(entry)
+        if probe_rate is not None and probe_rate < REUSE_CRASH_PROBE_RATE_THRESHOLD:
+            return False
+    return True
 
 
 TRIVIAL_DOC_SHELL_PATHS = frozenset({"memory/lessons.md", "instructions.md"})
@@ -883,7 +958,10 @@ def _filter_degenerate_arm_entries(
     entries_list = list(arm_entries)
     if len(entries_list) <= 1:
         return entries_list
-    healthy = [entry for entry in entries_list if _episode_healthy_for_reuse(entry, ledger=ledger)]
+    healthy = [
+        entry for entry in entries_list
+        if _episode_healthy_for_reuse(entry, ledger=ledger, check_crash_outlier=False)
+    ]
     return healthy if healthy else entries_list
 
 
@@ -1594,10 +1672,21 @@ class Evolution:
             if not model_roots and model_py is not None:
                 with contextlib.suppress(OSError):
                     model_roots = (Path(model_py).resolve().parent.parent,)
+            # Hash model_python binary + core ABI / base science runtime packages only, excluding purely additive
+            # dynamically acquired packages (and their transitive deps) tracked via AcquiredResourceRegistry so Mode B
+            # install_model_package calls never invalidate incumbent reuse while preserving 100% core ABI safety.
+            acquired_pkgs: set[str] = set()
+            with contextlib.suppress(Exception):
+                for rec in AcquiredResourceRegistry().list_packages():
+                    raw_n = str(rec.get("name") or "").strip()
+                    if raw_n:
+                        acquired_pkgs.add(re.sub(r"[-_.]+", "-", raw_n).lower())
+            non_core_acquired = acquired_pkgs - _MODEL_CORE_RUNTIME_PACKAGES
             model_libraries = sorted(
                 str(path.relative_to(root))
                 for root in model_roots
                 for path in root.glob("lib/python*/site-packages/*.dist-info")
+                if _is_core_model_library(path) and _dist_info_pkg_name(path) not in non_core_acquired
             )
             payload["model_python"] = model_py_info
             payload["model_libraries"] = model_libraries
@@ -1727,15 +1816,15 @@ class Evolution:
             return min(4, max(self.config.repeats, self.config.concurrency // n_tasks))
         return self.config.repeats
 
-    def _unbiased_incumbent_pool_counts(
+    def _unbiased_incumbent_pool_entries(
         self,
         view: Mapping[str, Any],
         incumbent: Harness,
         snapshot: Snapshot,
         measurement: str,
         generation: int,
-    ) -> dict[str, int]:
-        """Count verified unbiased healthy ``role=="incumbent"`` historical replicates per task for ``incumbent``."""
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Collect verified unbiased healthy ``role=="incumbent"`` historical replicates per task for ``incumbent``."""
 
         max_pool_age = max(INCUMBENT_REUSE_MAX_AGE_ROUNDS, 6)
         candidate_hist = [
@@ -1747,7 +1836,7 @@ class Evolution:
         ]
         if not candidate_hist:
             return {}
-        counts: dict[str, int] = {}
+        by_task: dict[str, list[dict[str, Any]]] = {}
         seen_eps: set[str] = set()
         with self._reuse_ledger(candidate_hist) as ledger:
             for round_ in reversed(view.get("rounds") or ()):
@@ -1786,8 +1875,21 @@ class Evolution:
                     except (OSError, ValueError, KeyError, TypeError):
                         continue
                     seen_eps.add(ep_id)
-                    counts[tid] = counts.get(tid, 0) + 1
-        return counts
+                    by_task.setdefault(tid, []).append(dict(entry))
+        return by_task
+
+    def _unbiased_incumbent_pool_counts(
+        self,
+        view: Mapping[str, Any],
+        incumbent: Harness,
+        snapshot: Snapshot,
+        measurement: str,
+        generation: int,
+    ) -> dict[str, int]:
+        """Count verified unbiased healthy ``role=="incumbent"`` historical replicates per task for ``incumbent``."""
+
+        entries_map = self._unbiased_incumbent_pool_entries(view, incumbent, snapshot, measurement, generation)
+        return {tid: len(vals) for tid, vals in entries_map.items()}
 
     def _incremental_incumbent_refresh_repeats(
         self,
@@ -1901,6 +2003,23 @@ class Evolution:
                             continue
                         if (generation - src_gen) > STOCHASTIC_INCUMBENT_REUSE_MAX_AGE:
                             continue
+                    # Dispersion / crash-outlier guard: never blindly freeze an N<=2 unstable task across
+                    # future generations unless wider unbiased history already stabilized that task (>= 3 reps).
+                    unstable_tasks = [
+                        tid for tid in task_ids if _task_entries_unstable_for_reuse(selected_by_task[tid])
+                    ]
+                    if unstable_tasks:
+                        hist_pool = self._unbiased_incumbent_pool_entries(
+                            view, incumbent, snapshot, measurement, generation
+                        )
+                        still_unstable = [
+                            tid
+                            for tid in unstable_tasks
+                            if len(hist_pool.get(tid, ())) <= 2
+                            or _task_entries_unstable_for_reuse(hist_pool.get(tid, ()))
+                        ]
+                        if still_unstable:
+                            continue
                     reused: list[dict[str, Any]] = []
                     for tid in task_ids:
                         for rep_idx, entry in enumerate(selected_by_task[tid]):
@@ -1913,6 +2032,119 @@ class Evolution:
                                 "reused_from_generation": src_gen,
                             })
                     return reused, src_gen
+        return None
+
+    def _targeted_incumbent_reuse_plan(
+        self,
+        view: dict[str, Any],
+        incumbent: Harness,
+        snapshot: Snapshot,
+        measurement: str,
+        generation: int,
+    ) -> tuple[list[dict[str, Any]], dict[str, int]] | None:
+        """When some tasks in the newest valid incumbent round are stable and reusable while 1+ task(s) suffered
+        extreme dispersion or a crash outlier, reuse the stable tasks and schedule targeted incremental refresh
+        replicates ONLY for the unstable/under-replicated task(s)."""
+
+        if not self.config.reuse_incumbent or generation <= 0 or not self.tasks:
+            return None
+        task_ids = [task.id for task in self.tasks]
+        all_round_eps = [
+            e
+            for round_ in (view.get("rounds") or ())
+            if round_.get("finished")
+            for e in (round_.get("episodes") or ())
+            if isinstance(e, Mapping) and e.get("harness") == incumbent.digest
+        ]
+        if not all_round_eps:
+            return None
+        hist_pool = self._unbiased_incumbent_pool_entries(view, incumbent, snapshot, measurement, generation)
+        with self._reuse_ledger(all_round_eps) as ledger:
+            for round_ in reversed(view.get("rounds") or ()):
+                if not round_.get("finished"):
+                    continue
+                src_gen = int(round_.get("generation", -1))
+                if src_gen >= generation:
+                    continue
+                if src_gen < 0 or (generation - src_gen) > INCUMBENT_REUSE_MAX_AGE_ROUNDS:
+                    break
+                if (round_.get("plan") or {}).get("measurement") != measurement:
+                    continue
+                by_task: dict[str, list[dict[str, Any]]] = {}
+                seen_eps: set[str] = set()
+                for entry in round_.get("episodes") or ():
+                    if (
+                        entry.get("harness") != incumbent.digest
+                        or entry.get("fast_track")
+                        or entry.get("reused")
+                        or not usable(entry)
+                        or entry.get("score_limits_match") is False
+                        or entry.get("score_stage") not in (None, SCORED_STAGE)
+                        or entry.get("judge_protocol") not in (None, self._judge_protocol())
+                        or not _episode_healthy_for_reuse(entry, ledger=ledger)
+                    ):
+                        continue
+                    task_id = str(entry.get("task") or "")
+                    if task_id not in snapshot.guidance:
+                        continue
+                    if (entry.get("guidance") or None) != snapshot.guidance.get(task_id):
+                        continue
+                    ep_id = str(entry.get("episode") or "")
+                    if not ep_id or ep_id in seen_eps:
+                        continue
+                    try:
+                        self._evaluation(entry)
+                    except (OSError, ValueError, KeyError, TypeError):
+                        continue
+                    seen_eps.add(ep_id)
+                    by_task.setdefault(task_id, []).append(entry)
+                if not by_task:
+                    continue
+                matched_all = [e for vals in by_task.values() for e in vals]
+                scored_flags = [bool(e.get("scored_start")) for e in matched_all if "scored_start" in e]
+                is_stochastic = bool(scored_flags) and (
+                    sum(scored_flags) / len(scored_flags) < AUTO_FAST_TRACK_KEEP
+                )
+                if is_stochastic:
+                    if all(e.get("role") == "candidate" for e in matched_all):
+                        continue
+                    if (generation - src_gen) > STOCHASTIC_INCUMBENT_REUSE_MAX_AGE:
+                        continue
+                reused_stable: list[dict[str, Any]] = []
+                refresh_tasks: dict[str, int] = {}
+                for tid in task_ids:
+                    t_entries = sorted(by_task.get(tid, ()), key=lambda item: int(item.get("replicate", 0)))
+                    selected = t_entries[: self.config.repeats]
+                    hist_t = hist_pool.get(tid, ())
+                    has_enough = len(selected) >= self.config.repeats
+                    is_unstable = _task_entries_unstable_for_reuse(selected) and (
+                        len(hist_t) <= 2 or _task_entries_unstable_for_reuse(hist_t)
+                    )
+                    if has_enough and not is_unstable:
+                        for rep_idx, entry in enumerate(selected):
+                            reused_stable.append({
+                                **entry,
+                                "role": "incumbent",
+                                "candidate": None,
+                                "replicate": rep_idx,
+                                "reused": True,
+                                "reused_from_generation": src_gen,
+                            })
+                    else:
+                        if not hist_t:
+                            refresh_tasks[tid] = self.config.repeats
+                        else:
+                            has_catastrophic = any(
+                                (sc := finite_float(e.get("score"))) is not None
+                                and sc < REUSE_CRASH_SCORE_THRESHOLD
+                                for e in (*selected, *hist_t)
+                            )
+                            if has_catastrophic and len(hist_t) <= 2:
+                                refresh_tasks[tid] = min(self.config.repeats, 2)
+                            else:
+                                refresh_tasks[tid] = max(1, self.config.repeats - len(hist_t))
+                if reused_stable and refresh_tasks:
+                    return reused_stable, refresh_tasks
         return None
 
     def _episode_scored_meta(self, episode_id: str | None) -> dict[str, Any] | None:
@@ -3272,6 +3504,25 @@ class Evolution:
             eff_gains = [max(g, hg) for g, hg in zip(step_gains, hard_step_gains, strict=True)]
             best_hard = next((item for item in frontier if item.get("hard_gates_passed")), None)
             bh_score = finite_float(best_hard.get("det_score")) if best_hard is not None else None
+            bh_probe_rate = finite_float(best_hard.get("probe_pass_rate")) if best_hard is not None else None
+            bh_probes_ok = bool(best_hard is not None and best_hard.get("probe_passed")) and (
+                min_probe_rate is None or bh_probe_rate is None or bh_probe_rate >= min_probe_rate
+            )
+            bh_strong_above_seed = (
+                best_hard is not None
+                and bh_score is not None
+                and (bh_score - inc_tpl_score) > BOOTSTRAP_PLATEAU_MIN_SCORE_OVER_SEED
+                and bh_probes_ok
+            )
+            bh_all_groups_healthy = (
+                best_hard is not None
+                and isinstance(best_hard.get("group_scores"), Mapping)
+                and bool(best_hard["group_scores"])
+                and all(
+                    (gv := finite_float(v)) is not None and (gv - inc_tpl_score) >= 0.10
+                    for v in best_hard["group_scores"].values()
+                )
+            )
             plateau_grad_floor = max(inc_tpl_score + 0.05, 0.50 * inc_agent_score)
             completed = False
             graduated = False
@@ -3287,6 +3538,19 @@ class Evolution:
                 completed = True
                 graduated = True
                 exit_reason = "reached_agent_baseline"
+                graduated_cand = dict(best_hard)
+            elif (
+                step >= 2
+                and bh_strong_above_seed
+                and bh_score is not None
+                and (
+                    (eff_gains and eff_gains[-1] < BOOTSTRAP_PLATEAU_MIN_GAIN)
+                    or (bh_score >= inc_agent_score and bh_all_groups_healthy)
+                )
+            ):
+                completed = True
+                graduated = True
+                exit_reason = "plateau_hard_gates_passed"
                 graduated_cand = dict(best_hard)
             elif step >= 2 and (
                 len(eff_gains) >= 2
@@ -3400,6 +3664,7 @@ class Evolution:
         pre_entries: list[dict[str, Any]] | None = None
         reused_incumbent: list[dict[str, Any]] | None = None
         inc_refresh_reps: int | None = None
+        inc_refresh_tasks: dict[str, int] | None = None
         gen0_reps = (
             int(plan.get("incumbent_repeats") or self.config.repeats)
             if (generation == 0 and plan)
@@ -3416,37 +3681,51 @@ class Evolution:
 
         def _plan_incumbent_strategy(
             has_candidates: bool, *, is_fast: bool
-        ) -> tuple[list[dict[str, Any]] | None, int | None]:
+        ) -> tuple[list[dict[str, Any]] | None, int | None, dict[str, int] | None]:
             if is_fast or not has_candidates or stall_reset_probe or generation <= 0:
-                return None, None
+                return None, None, None
             reused_pack = self._reusable_incumbent_episodes(view, incumbent, snapshot, measurement, generation)
             if is_graduation:
                 if not self.config.reuse_incumbent:
-                    return None, None
-                pool_counts = self._unbiased_incumbent_pool_counts(view, incumbent, snapshot, measurement, generation)
+                    return None, None, None
+                pool_entries = self._unbiased_incumbent_pool_entries(view, incumbent, snapshot, measurement, generation)
+                pool_counts = {tid: len(vals) for tid, vals in pool_entries.items()}
                 min_hist = min((pool_counts.get(task.id, 0) for task in self.tasks), default=0) if self.tasks else 0
-                if reused_pack is not None and min_hist >= 4:
-                    return reused_pack[0], None
+                has_unstable_hist = any(
+                    _task_entries_unstable_for_reuse(pool_entries.get(task.id, ()))
+                    for task in self.tasks
+                )
+                if reused_pack is not None and min_hist >= 4 and not has_unstable_hist:
+                    return reused_pack[0], None, None
                 if min_hist >= 2 and self.config.repeats >= 2:
-                    return None, 1
-                return None, None
+                    return None, 1, None
+                return None, None, None
             if reused_pack is not None:
-                return reused_pack[0], None
+                return reused_pack[0], None, None
+            targeted = self._targeted_incumbent_reuse_plan(view, incumbent, snapshot, measurement, generation)
+            if targeted is not None:
+                return targeted[0], None, targeted[1]
             refresh = self._incremental_incumbent_refresh_repeats(view, incumbent, snapshot, measurement, generation)
-            return None, refresh
+            return None, refresh, None
 
         same_plan_resume = bool(plan and plan["measurement"] == measurement)
         if same_plan_resume and not bool(plan.get("fast_track")) and plan.get("candidates") and not stall_reset_probe:
-            reused_incumbent, inc_refresh_reps = _plan_incumbent_strategy(True, is_fast=False)
-            if reused_incumbent is None and plan.get("incumbent_refresh_repeats") and inc_refresh_reps is None:
+            reused_incumbent, inc_refresh_reps, inc_refresh_tasks = _plan_incumbent_strategy(True, is_fast=False)
+            if (
+                reused_incumbent is None
+                and not inc_refresh_tasks
+                and plan.get("incumbent_refresh_repeats")
+                and inc_refresh_reps is None
+            ):
                 # Prior plan requested incremental refresh, verify pool still suffices before keeping it
                 counts = self._unbiased_incumbent_pool_counts(view, incumbent, snapshot, measurement, generation)
                 if self.tasks and all(counts.get(t.id, 0) >= 2 for t in self.tasks):
                     inc_refresh_reps = int(plan["incumbent_refresh_repeats"])
+        full_incumbent_reused = bool(reused_incumbent) and not inc_refresh_tasks
         self._log(run_id, "round_started", {"generation": generation, "incumbent": incumbent.digest, "owner": owner(),
                                             "expert_until": snapshot.until, "guidance": snapshot.guidance,
                                             **({"resume_plan": plan["id"],
-                                                **({"incumbent_reused": bool(reused_incumbent)}
+                                                **({"incumbent_reused": full_incumbent_reused}
                                                    if same_plan_resume else {})} if plan else {}),
                                             **({"resume_relay": True} if resuming_relay else {}),
                                             **({"bootstrap_graduation": True} if is_graduation else {})})
@@ -3472,14 +3751,18 @@ class Evolution:
                 # measured again, every slot, under a new plan; nothing of the old one is reused, and its episodes
                 # stay in the ledger and in the run's cost.
                 if not fast_tracked and candidates and not stall_reset_probe:
-                    reused_incumbent, inc_refresh_reps = _plan_incumbent_strategy(True, is_fast=False)
+                    reused_incumbent, inc_refresh_reps, inc_refresh_tasks = _plan_incumbent_strategy(
+                        True, is_fast=False
+                    )
+                full_incumbent_reused = bool(reused_incumbent) and not inc_refresh_tasks
                 plan = {**{key: value for key, value in plan.items()
                            if key not in ("id", "replaces", "reason", "incumbent_reused",
-                                          "incumbent_refresh_repeats")},
+                                          "incumbent_refresh_repeats", "incumbent_refresh_tasks")},
                         "measurement": measurement, "replaces": plan["id"], "reason": "environment_changed",
-                        **({"incumbent_reused": True} if reused_incumbent else {}),
+                        **({"incumbent_reused": True} if full_incumbent_reused else {}),
                         **({"incumbent_refresh_repeats": inc_refresh_reps}
-                           if inc_refresh_reps is not None and not reused_incumbent else {})}
+                           if inc_refresh_reps is not None and not reused_incumbent else {}),
+                        **({"incumbent_refresh_tasks": dict(inc_refresh_tasks)} if inc_refresh_tasks else {})}
                 plan["id"] = digest({"run": run_id, **plan})
                 self._log(run_id, "round_planned", plan)
         else:
@@ -3608,16 +3891,20 @@ class Evolution:
                     _cleanup_probe(probe_entries)
             if not plan:
                 if not fast_tracked and candidates and not stall_reset_probe:
-                    reused_incumbent, inc_refresh_reps = _plan_incumbent_strategy(True, is_fast=False)
+                    reused_incumbent, inc_refresh_reps, inc_refresh_tasks = _plan_incumbent_strategy(
+                        True, is_fast=False
+                    )
+                full_incumbent_reused = bool(reused_incumbent) and not inc_refresh_tasks
                 plan = {"schema": "ecogym.round-plan/1", "generation": generation, "incumbent": incumbent.digest,
                         "measurement": measurement, "expert_until": snapshot.until, "guidance": snapshot.guidance,
                         "candidates": plan_candidates, "fast_track": fast_tracked,
                         **({"bootstrap_graduation": True} if is_graduation else {}),
                         **({"incumbent_repeats": gen0_reps}
                            if generation == 0 and gen0_reps != self.config.repeats else {}),
-                        **({"incumbent_reused": True} if reused_incumbent else {}),
+                        **({"incumbent_reused": True} if full_incumbent_reused else {}),
                         **({"incumbent_refresh_repeats": inc_refresh_reps}
-                           if inc_refresh_reps is not None and not reused_incumbent else {})}
+                           if inc_refresh_reps is not None and not reused_incumbent else {}),
+                        **({"incumbent_refresh_tasks": dict(inc_refresh_tasks)} if inc_refresh_tasks else {})}
                 plan["id"] = digest({"run": run_id, **plan})
             self._log(run_id, "round_planned", plan)
         if generation and not candidates:
@@ -3653,16 +3940,39 @@ class Evolution:
                 if (generation == 0 and gen0_reps != self.config.repeats)
                 else (
                     inc_refresh_reps
-                    if (generation > 0 and not reused_incumbent and inc_refresh_reps is not None
-                        and inc_refresh_reps != self.config.repeats)
+                    if (generation > 0 and not reused_incumbent and not inc_refresh_tasks
+                        and inc_refresh_reps is not None and inc_refresh_reps != self.config.repeats)
                     else None
                 )
             )
+            allow_prune_pool = bool(
+                generation > 0 and (self.config.reuse_incumbent or is_graduation) and not fast_tracked
+            )
+
+            def _build_prune_pool(wave_entries: Sequence[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+                raw_pool = self._pool_incumbent_entries(
+                    view, incumbent, snapshot, measurement, generation, wave_entries, allow_pool=True
+                )
+                with self._reuse_ledger([e for vals in raw_pool.values() for e in vals]) as p_ledger:
+                    return {
+                        tid: _filter_degenerate_arm_entries(vals, ledger=p_ledger)
+                        for tid, vals in raw_pool.items()
+                    }
+
+            ep_opt_kwargs: dict[str, Any] = {}
+            if reused_incumbent:
+                ep_opt_kwargs["reused_incumbent"] = reused_incumbent
+            if relay_screened_positive:
+                ep_opt_kwargs["relay_screened_positive"] = True
+            if inc_reps_kw is not None:
+                ep_opt_kwargs["incumbent_repeats"] = inc_reps_kw
+            if inc_refresh_tasks:
+                ep_opt_kwargs["incumbent_task_repeats"] = inc_refresh_tasks
+            if allow_prune_pool:
+                ep_opt_kwargs["incumbent_pool_fn"] = _build_prune_pool
             entries = self._episodes(
                 run_id, generation, jobs, snapshot, plan["id"],
-                **({"reused_incumbent": reused_incumbent} if reused_incumbent else {}),
-                **({"relay_screened_positive": True} if relay_screened_positive else {}),
-                **({"incumbent_repeats": inc_reps_kw} if inc_reps_kw is not None else {}),
+                **_filter_optional_kwargs(self._episodes, ep_opt_kwargs),
             )
         shared_probe_cache: dict[tuple[str, str], dict[str, Any]] = {}
         if any(usable(entry) for entry in entries):
@@ -3676,7 +3986,7 @@ class Evolution:
         self._log(run_id, "episodes_finished", {
             "generation": generation, "episodes": entries,
             **({"fast_track": True} if fast_tracked else {}),
-            **({"incumbent_reused": True} if reused_incumbent else {}),
+            **({"incumbent_reused": True} if (reused_incumbent and not inc_refresh_tasks) else {}),
         })
         fresh_entries = [entry for entry in entries if not entry.get("reused")]
         _require_replies(fresh_entries or entries)
@@ -3855,6 +4165,20 @@ class Evolution:
                     if cand_scores:
                         final_inc_score = sum(cand_scores) / len(cand_scores)
                     break
+        else:
+            pool_task_means = [
+                sum(sc_vals) / len(sc_vals)
+                for task in self.tasks
+                if (
+                    sc_vals := [
+                        val
+                        for e in filtered_pool.get(task.id, ())
+                        if (val := finite_float(e.get("score"))) is not None
+                    ]
+                )
+            ]
+            if pool_task_means and len(pool_task_means) == len(self.tasks):
+                final_inc_score = sum(pool_task_means) / len(pool_task_means)
         next_frontier = select_top_k_frontier(
             state.frontier,
             incumbent_digest=final_incumbent,
@@ -4038,13 +4362,22 @@ class Evolution:
                                                 else None)
         matched = sum(row["episode_over_template"] is not None
                       for arm in arms.values() for row in arm["tasks"].values())
+        any_partial = any(
+            bool(row.get("partial"))
+            for arm in arms.values() for row in arm["tasks"].values()
+        )
         expected = len(arms) * len(self.tasks)
         attr_budget = (
             TEMPLATE_ATTRIBUTION_SECONDS_MODELS
             if self._model_tools_enabled()
             else TEMPLATE_ATTRIBUTION_SECONDS
         )
-        return {"status": "complete" if matched == expected else "partial" if matched else "unavailable",
+        status = (
+            "complete"
+            if (matched == expected and not any_partial)
+            else ("partial" if matched else "unavailable")
+        )
+        return {"status": status,
                 "matched_arm_tasks": matched, "expected_arm_tasks": expected, "expected_episodes": self.config.repeats,
                 "replay_budget_seconds": attr_budget, "seconds": round(clock.now() - started, 3),
                 "arms": arms, "comparisons": _attribution_summary(arms, self.tasks)}
@@ -4097,12 +4430,15 @@ class Evolution:
                                "forecast_digest": _forecast_fingerprint(evaluation)})
         req_reps = max(1, int(expected_repeats)) if expected_repeats is not None else self.config.repeats
         complete = set(range(req_reps)).issubset(available) or len(scores) >= req_reps
-        return {"episode_count": len(scores), "episode_mean": sum(scores) / len(scores) if complete else None,
+        has_scores = bool(scores)
+        partial = has_scores and not complete
+        return {"episode_count": len(scores), "episode_mean": sum(scores) / len(scores) if has_scores else None,
                 "episode_horizons": {key: sum(values) / len(values) for key, values in horizons.items()
-                                     if complete and len(values) == len(scores)},
+                                     if has_scores and len(values) == len(scores)},
                 "episode_coverage": sum(coverage) / len(coverage) if coverage else None,
                 "scored_start_count": sum(bool(item.get("scored_start")) for item in case if usable(item)),
-                "episodes_unreadable": failed}, starts
+                "episodes_unreadable": failed,
+                **({"partial": True} if partial else {})}, starts
 
     def _replay_templates(self, pending: dict[str, tuple[Bench, Path]], references: dict[str, dict[str, Any]],
                           started: float) -> None:
@@ -6273,23 +6609,38 @@ class Evolution:
             recovered[slot] = entry
         return recovered, attempts
 
-    def _prunable_candidates(self, wave1: Sequence[dict[str, Any]], jobs: Sequence[tuple[Harness, str, str | None]]
-                             ) -> set[str]:
-        """Candidates clearly dominated after replicate 0 (worse on >50% of tasks and mean delta < -min_delta)."""
+    def _prunable_candidates(
+        self,
+        wave1: Sequence[dict[str, Any]],
+        jobs: Sequence[tuple[Harness, str, str | None]],
+        *,
+        incumbent_pool: Mapping[str, Sequence[dict[str, Any]]] | None = None,
+    ) -> set[str]:
+        """Candidates clearly dominated after replicate 0 (worse on >50% of tasks and mean delta below an
+        SE-aware negative margin against the pool-consistent incumbent baseline)."""
 
         if len(self.tasks) < 3:
             return set()
         inc_by_task: dict[str, list[float]] = {}
-        for entry in wave1:
-            if (
-                entry.get("role") == "incumbent"
-                and usable(entry)
-                and (score := finite_float(entry.get("score"))) is not None
-            ):
-                inc_by_task.setdefault(entry["task"], []).append(score)
+        if incumbent_pool is not None:
+            for task_id, pool_entries in incumbent_pool.items():
+                for entry in pool_entries:
+                    if usable(entry) and (score := finite_float(entry.get("score"))) is not None:
+                        inc_by_task.setdefault(str(task_id), []).append(score)
+        else:
+            for entry in wave1:
+                if (
+                    entry.get("role") == "incumbent"
+                    and usable(entry)
+                    and (score := finite_float(entry.get("score"))) is not None
+                ):
+                    inc_by_task.setdefault(entry["task"], []).append(score)
         incumbent_scores = {task_id: sum(vals) / len(vals) for task_id, vals in inc_by_task.items() if vals}
         if len(incumbent_scores) < len(self.tasks):
             return set()
+        min_inc_reps = min(len(inc_by_task[task.id]) for task in self.tasks if task.id in inc_by_task)
+        # Be extra conservative against single-replicate unpooled incumbent refresh noise (N=1)
+        se_mult = 1.5 if min_inc_reps < 2 else 1.0
         pruned: set[str] = set()
         min_delta = float(getattr(self.suite.gates, "min_delta", 0.005))
         for _, role, name in jobs:
@@ -6302,8 +6653,11 @@ class Evolution:
                         and (score := finite_float(entry.get("score"))) is not None):
                     deltas.append(score - incumbent_scores[entry["task"]])
             if len(deltas) == len(self.tasks):
+                mean_d = sum(deltas) / len(deltas)
+                var_d = sum((d - mean_d) ** 2 for d in deltas) / (len(deltas) - 1)
+                se_d = math.sqrt(max(0.0, var_d) / len(deltas))
                 worse = sum(1 for d in deltas if d < 0.0)
-                if worse > len(deltas) / 2.0 and (sum(deltas) / len(deltas)) < -min_delta:
+                if worse > len(deltas) / 2.0 and mean_d < -max(min_delta, se_mult * se_d):
                     pruned.add(name)
         return pruned
 
@@ -6522,19 +6876,33 @@ class Evolution:
         reused_incumbent: Sequence[dict[str, Any]] | None = None,
         relay_screened_positive: bool = False,
         incumbent_repeats: int | None = None,
+        incumbent_task_repeats: Mapping[str, int] | None = None,
+        incumbent_pool_fn: Callable[[Sequence[dict[str, Any]]], Mapping[str, Sequence[dict[str, Any]]]] | None = None,
     ) -> list[dict[str, Any]]:
         # replicate by replicate, task by task, every version in turn: no version waits behind another's queue
         reused = list(reused_incumbent or ())
-        active_jobs = [job for job in jobs if job[1] != "incumbent"] if reused else jobs
-        inc_reps = self.config.repeats if incumbent_repeats is None else max(1, int(incumbent_repeats))
-        max_reps = max(self.config.repeats, inc_reps)
-        specs = [
-            (harness, role, name, task, replicate)
-            for replicate in range(max_reps)
-            for task in self.tasks
-            for harness, role, name in active_jobs
-            if replicate < (inc_reps if role == "incumbent" else self.config.repeats)
-        ]
+        if incumbent_task_repeats is not None:
+            inc_rep_map = {str(tid): max(0, int(cnt)) for tid, cnt in incumbent_task_repeats.items()}
+            active_jobs = [job for job in jobs if job[1] != "incumbent"] if not any(inc_rep_map.values()) else jobs
+            max_reps = max([self.config.repeats, *inc_rep_map.values()])
+            specs = [
+                (harness, role, name, task, replicate)
+                for replicate in range(max_reps)
+                for task in self.tasks
+                for harness, role, name in active_jobs
+                if replicate < (inc_rep_map.get(task.id, 0) if role == "incumbent" else self.config.repeats)
+            ]
+        else:
+            active_jobs = [job for job in jobs if job[1] != "incumbent"] if reused else jobs
+            inc_reps = self.config.repeats if incumbent_repeats is None else max(1, int(incumbent_repeats))
+            max_reps = max(self.config.repeats, inc_reps)
+            specs = [
+                (harness, role, name, task, replicate)
+                for replicate in range(max_reps)
+                for task in self.tasks
+                for harness, role, name in active_jobs
+                if replicate < (inc_reps if role == "incumbent" else self.config.repeats)
+            ]
         recovered, attempts = self._recover_episodes(run_id, generation, plan_id, snapshot)
 
         def run_batch(batch: Sequence[tuple[Harness, str, str | None, TaskSpec, int]]) -> list[dict[str, Any]]:
@@ -6553,7 +6921,9 @@ class Evolution:
         wave1_specs = [spec for spec in specs if spec[4] == 0]
         wave2_specs = [spec for spec in specs if spec[4] > 0]
         wave1_results = run_batch(wave1_specs)
-        pruned = self._prunable_candidates([*reused, *wave1_results], jobs)
+        wave1_combined = [*reused, *wave1_results]
+        prune_pool = incumbent_pool_fn(wave1_combined) if incumbent_pool_fn is not None else None
+        pruned = self._prunable_candidates(wave1_combined, jobs, incumbent_pool=prune_pool)
         if not pruned:
             return [*reused, *wave1_results, *run_batch(wave2_specs)]
         kept_specs = [spec for spec in wave2_specs if spec[2] not in pruned]

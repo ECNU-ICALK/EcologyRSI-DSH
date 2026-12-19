@@ -636,19 +636,29 @@ def pick_stage_elites(
         )
         own_row = (ranked_by_key.get(key) or ranked_by_key.get(dig)) if is_prior_non_inc else None
         use_top = top is not None and not chosen and not is_prior_non_inc
-        src = own_row if own_row is not None else (top if use_top else None)
+        own_delta = (
+            0.0
+            if (prior_role == "incumbent" and item.get("mean_delta") is None and item.get("delta") is None)
+            else item.get("mean_delta", item.get("delta"))
+        )
         entry: dict[str, Any] = {
             "advanced": False,
             "name": None,
             "label": str(item.get("label") or dig[:12]),
             "digest": dig,
             "behavior": item.get("behavior"),
-            "mean_delta": (src.get("mean_delta") if src is not None
-                           else item.get("mean_delta", item.get("delta"))),
-            "better": src.get("better", 0) if src is not None else item.get("better", 0),
-            "paired": src.get("paired", 0) if src is not None else item.get("paired", 0),
-            "total_tasks": src.get("total_tasks", 0) if src is not None else item.get("total_tasks", 0),
+            "mean_delta": (own_row.get("mean_delta") if own_row is not None else own_delta),
+            "better": own_row.get("better", 0) if own_row is not None else item.get("better", 0),
+            "paired": own_row.get("paired", 0) if own_row is not None else item.get("paired", 0),
+            "total_tasks": own_row.get("total_tasks", 0) if own_row is not None else item.get("total_tasks", 0),
         }
+        if use_top and top is not None:
+            entry["best_candidate_name"] = top.get("name")
+            entry["best_candidate_label"] = top.get("label") or top.get("name")
+            entry["best_candidate_delta"] = top.get("mean_delta")
+            entry["best_candidate_better"] = top.get("better", 0)
+            entry["best_candidate_paired"] = top.get("paired", 0)
+            entry["best_candidate_total_tasks"] = top.get("total_tasks", 0)
         if item.get("stepping_stone"):
             entry["stepping_stone"] = True
         if prior_role:

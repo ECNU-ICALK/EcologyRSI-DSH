@@ -1266,8 +1266,9 @@ class P01BootstrapAndGraduationTests(unittest.TestCase):
                 self.assertEqual(fallback_round_grad, [None])  # Fell back to normal Gen 1
 
     def test_bootstrap_plateau_graduates_strong_hard_gate_candidate(self) -> None:
-        # Strong Step 1 (0.258, hard_gates_passed=True, just below inc_agent_score=0.262) followed by
-        # Step 2 (+0.002 -> 0.260) & Step 3 (+0.0005 -> 0.2605): 2-step plateau MUST graduate best_hard!
+        # Strong Step 1 (0.240, hard_gates_passed=True, below inc_agent_score=0.262) followed by
+        # slow sub-0.010 but >=0.005 crawls at Step 2 (+0.007 -> 0.247) & Step 3 (+0.006 -> 0.253):
+        # 2-step slow plateau MUST run through Step 3 and graduate best_hard ("c3")!
         with tempfile.TemporaryDirectory() as tmp:
             evo, run_id, tasks, stage = self._build_cold_start_run(
                 tmp, generations=1, bootstrap_max_steps=3, gen0_agent_score=0.262, gen0_tpl_score=0.0,
@@ -1278,7 +1279,7 @@ class P01BootstrapAndGraduationTests(unittest.TestCase):
                 "c2": self._make_harness("c2"),
                 "c3": self._make_harness("c3"),
             }
-            score_map = {"seed": 0.0, "c1": 0.258, "c2": 0.260, "c3": 0.2605}
+            score_map = {"seed": 0.0, "c1": 0.240, "c2": 0.247, "c3": 0.253}
             eval_map = {k: _eval_with_score(stage, v) for k, v in score_map.items()}
             steps_run: list[int] = []
             graduated_digests: list[str | None] = []
