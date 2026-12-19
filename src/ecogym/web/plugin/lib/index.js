@@ -551,8 +551,17 @@ async function forward(sidecar, req, res, path) {
       }
       res.writeHead(answer.statusCode || 502, out);
       answer.pipe(res);
+      const abortDownstream = () => {
+        if (!res.writableEnded) res.destroy();
+        done();
+      };
+      answer.once("error", abortDownstream);
+      answer.once("aborted", abortDownstream);
       answer.once("end", done);
-      answer.once("close", done);
+      answer.once("close", () => {
+        if (!answer.complete && !res.writableEnded) res.destroy();
+        done();
+      });
     });
     if (!isEventStream) {
       upstream.setTimeout(PROXY_TIMEOUT_MS, () => upstream.destroy(new Error("timeout")));
@@ -574,9 +583,16 @@ async function forward(sidecar, req, res, path) {
 }
 
 async function handle(ctx, sidecar, req, res) {
-  const url = new URL(req.url || API, "http://dsh.local");
+  let url;
+  try {
+    url = new URL(req.url || API, "http://dsh.local");
+  } catch {
+    return sendJson(res, 400, { error: "bad request" });
+  }
+  if (url.pathname !== API && !url.pathname.startsWith(`${API}/`)) {
+    return sendJson(res, 404, { error: "not found" });
+  }
   const rest = url.pathname.slice(API.length);
-  if (rest !== "" && !rest.startsWith("/")) return sendJson(res, 404, { error: "not found" });
   const denied = rejection(ctx, req);
   if (denied !== undefined) {
     const reason = { 401: "unauthorized", 503: "DSH 的登录检查不可用，生态进化接口保持关闭" }[denied] || "forbidden";

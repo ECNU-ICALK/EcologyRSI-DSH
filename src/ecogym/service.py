@@ -824,6 +824,7 @@ class Service:
         self._state_lock = threading.Lock()  # guards _errors, _resume_notes, _model_checks
         self._jobs = threading.RLock()  # held from "is it running?" until the new thread is registered
         self._starting: set[str] = set()  # in-flight start_evolution probes (outside _jobs)
+        self._starting_done = threading.Condition(self._jobs)
         self._stops: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._errors: dict[str, str] = {}  # failures raised before a run could log anything
@@ -1266,11 +1267,12 @@ class Service:
                 raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
             closing = False
             with self._jobs:
-                self._starting.discard(start_token)
                 if self._closing.is_set():
                     closing = True
                 else:
                     self._launch(run_id, evolution)
+                    self._starting.discard(start_token)
+                    self._starting_done.notify_all()
             if closing:
                 with contextlib.suppress(Exception), Ledger(self.ledger_path) as ledger:
                     ledger.append(run_id, "evolve_failed", {
@@ -1279,10 +1281,11 @@ class Service:
                         "reason": "shutdown",
                     })
                 raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "the service is shutting down")
-        except BaseException:
+        finally:
             with self._jobs:
-                self._starting.discard(start_token)
-            raise
+                if start_token in self._starting:
+                    self._starting.discard(start_token)
+                    self._starting_done.notify_all()
         return {"run_id": run_id}
 
     def _launch(self, run_id: str, evolution: Any) -> None:
@@ -1405,7 +1408,8 @@ class Service:
                 continue
             item: dict[str, Any] = {"run_id": view["run_id"], "why": why, "at": datetime.now(UTC).isoformat()}
             if why == "service_down":
-                silent = [ref for ref in run_models(EvolveConfig.from_dict(view["config"]), view["seed"]["digest"])
+                target_harness = view.get("incumbent") or view["seed"]["digest"]
+                silent = [ref for ref in run_models(EvolveConfig.from_dict(view["config"]), target_harness)
                           if providers.answers(ref)[0] != "ok"]
                 if silent:
                     item.update(resumed=False, waiting_for=silent)
@@ -1695,8 +1699,9 @@ class Service:
 
         with Ledger(self.ledger_path) as ledger:
             events = ledger.events(episode_id)
-        if not events or events[0].kind != "episode_started":
-            raise ApiError(HTTPStatus.NOT_FOUND, f"no episode {episode_id}")
+            if not events or events[0].kind != "episode_started":
+                raise ApiError(HTTPStatus.NOT_FOUND, f"no episode {episode_id}")
+            self._sync_read_model(ledger)
         record = fold_episode(events)
         record["orphaned"] = self._orphaned(record)
         return record
@@ -2091,6 +2096,13 @@ class Service:
         deadline = time.monotonic() + timeout
         for thread in threads.values():
             thread.join(max(0.0, deadline - time.monotonic()))
+        with self._starting_done:
+            while self._starting:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._starting_done.wait(remaining)
+            still_starting = bool(self._starting)
         busy = [run_id for run_id, thread in threads.items() if thread.is_alive()]
         for run_id in busy:
             if run_id in evolutions:
@@ -2104,7 +2116,7 @@ class Service:
             shutdown_model_broker()
         except Exception:
             pass
-        return not busy
+        return not busy and not still_starting
 
     def _run_view(self, ledger: Ledger, run_id: str) -> dict[str, Any]:
         events = ledger.events(run_id)

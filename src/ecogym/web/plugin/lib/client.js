@@ -523,6 +523,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           setState({ data: undefined, error: null, path });
         }
         let alive = true;
+        let requestSeq = 0;
         let timer = null;
         let pushTimer = null;
         const schedule = () => {
@@ -536,9 +537,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             schedule();
             return;
           }
+          const mySeq = ++requestSeq;
           try {
             const value = await api(path);
-            if (!alive) return;
+            if (!alive || mySeq !== requestSeq) return;
             const text = JSON.stringify(value);
             if (text !== last.current.text) {
               last.current.text = text;
@@ -547,9 +549,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
               setState((old) => (old.error ? { ...old, error: null } : old));
             }
           } catch (error) {
-            if (alive) setState((old) => (old.path === path ? { ...old, error } : { data: undefined, error, path }));
+            if (!alive || mySeq !== requestSeq) return;
+            setState((old) => (old.path === path ? { ...old, error } : { data: undefined, error, path }));
           }
-          schedule();
+          if (alive && mySeq === requestSeq) schedule();
         };
         const unsub = interval && path !== Api.status ? subscribeLedger(() => {
           if (!alive || document.hidden || pushTimer) return;
@@ -597,18 +600,39 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
 
     let catalogCache = null;
+    let catalogCacheKey = null;
+    const modelChecks = new Map();
+    function invalidateBackendCaches() {
+      catalogCache = null;
+      catalogCacheKey = null;
+      modelChecks.clear();
+    }
     const CATALOG_RETRY_MS = [2000, 5000, 15000, 30000];
-    /** The task catalog, read once; a failure is shown and retried with backoff. */
-    function useCatalog(ready) {
-      const [state, setState] = useState({ catalog: catalogCache, error: null });
+    /** The task catalog, read once per backend session; cleared on restart/disconnect and retried with backoff. */
+    function useCatalog(ready, reloadKey = 0) {
+      const [state, setState] = useState({ catalog: ready && catalogCacheKey === reloadKey ? catalogCache : null, error: null });
       useEffect(() => {
-        if (!ready || catalogCache) return undefined;
+        if (!ready) {
+          invalidateBackendCaches();
+          setState((old) => (old.catalog !== null || old.error !== null ? { catalog: null, error: null } : old));
+          return undefined;
+        }
+        if (catalogCache && catalogCacheKey === reloadKey) {
+          setState((old) => (old.catalog === catalogCache && !old.error ? old : { catalog: catalogCache, error: null }));
+          return undefined;
+        }
+        if (catalogCacheKey !== null && catalogCacheKey !== reloadKey) {
+          invalidateBackendCaches();
+        }
         let alive = true;
         let timer = null;
         let attempt = 0;
+        setState((old) => (old.catalog !== null || old.error !== null ? { catalog: null, error: null } : old));
         const load = () => api(Api.catalog).then((value) => {
+          if (!alive) return;
           catalogCache = value;
-          if (alive) setState({ catalog: value, error: null });
+          catalogCacheKey = reloadKey;
+          setState({ catalog: value, error: null });
         }).catch((error) => {
           if (!alive) return;
           setState({ catalog: null, error });
@@ -619,7 +643,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           alive = false;
           clearTimeout(timer);
         };
-      }, [ready]);
+      }, [ready, reloadKey]);
       return state;
     }
 
@@ -705,7 +729,6 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       return `${route.name} · ${api} · ${route.host} · 密钥 ${route.key_env}${route.key_configured ? " 已配置" : " 未配置"}`;
     }
 
-    const modelChecks = new Map();
     /** The service's answer to "can this model run now?" (it sends one tiny request); only "yes" is kept here. */
     function useModelCheck(ref) {
       const [state, setState] = useState(() => modelChecks.get(ref) || null);
@@ -1617,7 +1640,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       return {
         episode: item.episode,
         task: item.task_id,
-        harness: item.harness,
+        harness: typeof item.harness === "string" ? item.harness : (item.harness?.digest ?? null),
         role: item.context?.role,
         candidate: item.context?.candidate ?? null,
         replicate: item.context?.replicate ?? 0,
@@ -2517,11 +2540,50 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const activeBranch = beamList
         ? (beamList.some((item) => Number(item.beam_branch) === Number(selectedBranch)) ? Number(selectedBranch) : defaultBranch)
         : null;
+      const isBootstrapRound = Boolean(round.bootstrap_graduation || round.plan?.bootstrap_graduation);
+      const rawBootSteps = Array.isArray(round.bootstrap_steps) && round.bootstrap_steps.length
+        ? round.bootstrap_steps
+        : (isBootstrapRound && Array.isArray(view.bootstrap_steps)
+          ? view.bootstrap_steps.filter((st) => st && st.evolver && Number(st.evolver.generation ?? 1) === Number(round.generation))
+          : []);
+      const bootSteps = rawBootSteps
+        .filter((st) => st && st.evolver && typeof st.evolver === "object")
+        .slice()
+        .sort((a, b) => Number(a.step || 0) - Number(b.step || 0));
+      const rawBootEvolvers = Array.isArray(round.bootstrap_evolvers) && round.bootstrap_evolvers.length
+        ? round.bootstrap_evolvers
+        : (isBootstrapRound && Array.isArray(view.bootstrap_evolvers)
+          ? view.bootstrap_evolvers.filter((ev) => ev && Number(ev.generation ?? 1) === Number(round.generation))
+          : []);
+      const bootEntries = bootSteps.length
+        ? bootSteps.map((st, idx) => ({
+          step: Number(st.step ?? st.evolver?.bootstrap_step ?? idx + 1),
+          stepInfo: st,
+          evolver: st.evolver,
+        }))
+        : rawBootEvolvers
+          .filter((ev) => ev && typeof ev === "object")
+          .map((ev, idx) => ({
+            step: Number(ev.bootstrap_step ?? idx + 1),
+            stepInfo: null,
+            evolver: ev,
+          }));
+      const defaultBootStep = bootEntries.length
+        ? ([...bootEntries].reverse().find((item) => item.evolver?.trajectory?.dir) || bootEntries[bootEntries.length - 1]).step
+        : null;
+      const [selectedBootStep, setSelectedBootStep] = useState(defaultBootStep);
+      const activeBootEntry = !beamList && !round.evolver && bootEntries.length
+        ? (bootEntries.find((item) => item.step === Number(selectedBootStep))
+          || bootEntries.find((item) => item.step === defaultBootStep)
+          || bootEntries[bootEntries.length - 1])
+        : null;
+      const usingBootstrap = Boolean(activeBootEntry);
+      const activeBootStage = usingBootstrap && bootEntries.length > 1 ? activeBootEntry.step : null;
       const evolver = beamList
         ? (beamList.find((item) => Number(item.beam_branch) === activeBranch) || round.evolver)
-        : round.evolver;
+        : (round.evolver || activeBootEntry?.evolver || null);
       const recorded = Boolean(evolver?.trajectory?.dir);
-      const { data: session, error } = useResource(recorded ? Api.evolverSession(view.run_id, round.generation, false, null, activeBranch) : null);
+      const { data: session, error } = useResource(recorded ? Api.evolverSession(view.run_id, round.generation, false, activeBootStage, activeBranch) : null);
       const renderRoundModelArtifacts = () => h(Fragment, null,
         (round.model_artifacts || []).length ? h(Fragment, null,
           h("div", { className: "eg-label" }, "本代独立训练模型制品（点击查看详情、谱系与下游采纳状态）"),
@@ -2544,7 +2606,13 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         if (!hasRoundArts && !hasRoundFails) return waitingHint;
         return h(Fragment, null, waitingHint, renderRoundModelArtifacts());
       }
-      const page = () => go({ page: "evolver", id: activeBranch ? `${view.run_id}|${round.generation}||${activeBranch}` : `${view.run_id}|${round.generation}`, back });
+      const page = () => go({
+        page: "evolver",
+        id: activeBranch
+          ? `${view.run_id}|${round.generation}||${activeBranch}`
+          : (activeBootStage ? `${view.run_id}|${round.generation}|${activeBootStage}` : `${view.run_id}|${round.generation}`),
+        back,
+      });
       const trouble = sessionTrouble(evolver);
       const first = (round.earlier_evolvers || []).find((item) => item.rerun);
       const redone = first && !evolver.rerun ? hint(first.status === "error"
@@ -2555,6 +2623,13 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const research = round.method_research || evolver.method_research; // every relay stage's, merged by the fold
       const researched = research?.discovery?.session?.seconds; // part of the session time shown above
       const external = round.public_references;
+      const bootStepInfo = activeBootEntry?.stepInfo || null;
+      const bootMetaParts = usingBootstrap ? [
+        `模板引导第 ${activeBootEntry.step}${bootStepInfo?.max_steps ? `/${bootStepInfo.max_steps}` : ""} 步`,
+        isNum(bootStepInfo?.best_score) ? `最佳模板分 ${signed(bootStepInfo.best_score, 4)}` : null,
+        isNum(bootStepInfo?.step_gain) ? `步增益 ${signed(bootStepInfo.step_gain, 4)}` : null,
+        bootStepInfo?.graduated ? "已毕业晋级终审" : null,
+      ].filter(Boolean) : [];
       return h(Fragment, null,
         beamList ? h("div", { className: "eg-chip-row", style: { marginBottom: 8 } },
           beamList.map((item) => {
@@ -2568,6 +2643,18 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
               onClick: () => setSelectedBranch(b),
             }, `束分支 ${b}${item.beam_parent ? ` (${short(item.beam_parent)})` : ""}`);
           })) : null,
+        usingBootstrap && bootEntries.length > 1 ? h("div", { className: "eg-chip-row", style: { marginBottom: 8 } },
+          bootEntries.map((item) => {
+            const active = item.step === activeBootEntry.step;
+            return h("button", {
+              key: item.step,
+              type: "button",
+              className: `eg-chip${active ? " eg-chip-active" : ""}`,
+              style: active ? { fontWeight: 600, borderColor: "var(--dsw-alias-border-focus, currentColor)" } : undefined,
+              onClick: () => setSelectedBootStep(item.step),
+            }, `引导第 ${item.step} 步${isNum(item.stepInfo?.best_score) ? ` (${signed(item.stepInfo.best_score, 3)})` : ""}`);
+          })) : null,
+        usingBootstrap ? hint(`本代由模板引导直接晋级（${bootMetaParts.join(" · ")}）。`) : null,
         h("div", { className: "eg-story-sub" }, [evolver.status === "finished" ? null : SESSION_STATUS[evolver.status]?.[0] || evolver.status,
           evolver.model || null, duration(evolver.seconds), evolver.tokens ? `${tokens(evolver.tokens)} token` : null, `${evolver.llm_calls ?? "–"} 次模型调用`,
           session?.turns ? `${session.turns} 步` : null, evolver.continuations ? `含 ${evolver.continuations} 段续跑` : null].filter(Boolean).join(" · "),
@@ -4308,12 +4395,16 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         if (round.generation === 0) continue;
         const hasSettled = cols.some((c) => c.generation === round.generation);
         if (hasSettled) continue;
+        const relayCols = [];
+        const seenKeys = new Map();
         for (const pt of relayStagePoints(round, 0)) {
           const byTask = new Map((pt.decision.tasks || []).map((t) => [t.task, t]));
-          cols.push({
+          const idx = relayCols.length;
+          relayCols.push({
             key: `r${round.generation}-${pt.candidate.name}`,
             generation: round.generation,
             name: pt.candidate.name,
+            digest: pt.candidate.digest || null,
             label: `g${round.generation}${pt.candidate.name}`,
             status: "relay",
             decision: pt.decision,
@@ -4321,23 +4412,44 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             byTask,
             provisional: true,
           });
+          if (pt.candidate.name) seenKeys.set(pt.candidate.name, idx);
+          if (pt.candidate.digest) seenKeys.set(pt.candidate.digest, idx);
         }
+        const inFinalGate = Boolean(round.plan);
+        const liveCols = [];
+        const seenLiveKeys = new Set();
         if (!round.finished && liveInfo && liveInfo.generation === round.generation) {
           for (const item of liveInfo.candidates.values()) {
+            if (!item || !item.candidate || item.candidate.carried_leader) continue;
+            const cName = item.candidate.name;
+            const cDigest = item.candidate.digest;
+            if ((cName && seenLiveKeys.has(cName)) || (cDigest && seenLiveKeys.has(cDigest))) continue;
+            const matchIdx = (cName && seenKeys.has(cName))
+              ? seenKeys.get(cName)
+              : ((cDigest && seenKeys.has(cDigest)) ? seenKeys.get(cDigest) : -1);
             const byTask = new Map((item.taskPoints || []).map((t) => [t.task, t]));
-            cols.push({
-              key: `live-${round.generation}-${item.candidate.name}`,
+            const liveCol = {
+              key: `live-${round.generation}-${cName}`,
               generation: round.generation,
-              name: item.candidate.name,
-              label: `g${round.generation}${item.candidate.name}`,
+              name: cName,
+              digest: cDigest || null,
+              label: `g${round.generation}${cName}`,
               status: "live",
               decision: { delta: item.delta, interval: item.interval, reason: "in_progress", tasks: item.taskPoints || [] },
               visualSide: item.side,
               byTask,
               provisional: true,
-            });
+            };
+            if (cName) seenLiveKeys.add(cName);
+            if (cDigest) seenLiveKeys.add(cDigest);
+            if (matchIdx >= 0) {
+              if (inFinalGate) relayCols[matchIdx] = liveCol;
+            } else {
+              liveCols.push(liveCol);
+            }
           }
         }
+        cols.push(...relayCols, ...liveCols);
       }
       if (!tasks.length || !cols.length) {
         return hint("第 1 代候选比较开始后，这里会按训练任务展开每个候选的逐任务增减（Δ），帮助定位哪一个任务拉高或挡下了采纳。");
@@ -7099,13 +7211,30 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const trouble = sessionTrouble(session);
       const calls = session.activity?.tool_calls || {};
       const used = Object.values(calls).reduce((sum, count) => sum + count, 0);
-      const stageLabel = stage ? ` · 接力阶段 ${stage}${data.total_stages ? `/${data.total_stages}` : ""}` : "";
+      const bootStepNum = data.bootstrap ? (stage ? Number(stage) : data.bootstrap_step) : null;
+      const bootSteps = data.bootstrap && Array.isArray(data.bootstrap_steps) && data.bootstrap_steps.length > 1
+        ? data.bootstrap_steps : null;
+      const stageLabel = data.bootstrap
+        ? ` · 模板引导${bootStepNum ? `第 ${bootStepNum} 步` : ""}`
+        : (stage ? ` · 接力阶段 ${stage}${data.total_stages ? `/${data.total_stages}` : ""}` : "");
       const branchNum = branch ? Number(branch) : data.beam_branch;
       const branchLabel = branchNum ? ` · 束分支 ${branchNum}` : "";
       const beamBranches = Array.isArray(data.beam_branches) && data.beam_branches.length > 1 ? data.beam_branches : null;
       return h(Fragment, null, returning,
         h("div", { className: "eg-head" }, h("div", { className: "eg-head-main" },
           h("div", { className: "eg-title-line" }, h("h1", null, `第 ${data.generation} 代${stageLabel}${branchLabel}的评审会话`), h(StatusTag, { map: SESSION_STATUS, keyName: session.status })),
+          bootSteps ? h("div", { className: "eg-chip-row", style: { marginTop: 6, marginBottom: 6 } },
+            bootSteps.map((item) => {
+              const stepIdx = Number(item.step || 0);
+              const active = stepIdx === Number(bootStepNum || 0);
+              return h("button", {
+                key: stepIdx,
+                type: "button",
+                className: `eg-chip${active ? " eg-chip-active" : ""}`,
+                style: active ? { fontWeight: 600, borderColor: "var(--dsw-alias-border-focus, currentColor)" } : undefined,
+                onClick: () => go({ page: "evolver", id: `${run}|${generation}|${stepIdx}`, back }),
+              }, `引导第 ${stepIdx} 步${isNum(item.best_score) ? ` (${signed(item.best_score, 3)})` : ""}`);
+            })) : null,
           beamBranches ? h("div", { className: "eg-chip-row", style: { marginTop: 6, marginBottom: 6 } },
             beamBranches.map((item) => {
               const b = Number(item.branch || 0);
@@ -7121,7 +7250,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h("p", null, "评审智能体在自己的工作区里读证据、在候选目录里改 Harness，用宿主的工具检查。下面依次是它看过的材料、关键动作、产出的候选、最后的总结和完整的每一步。"),
           h("div", { className: "eg-meta" },
             h("span", null, h("b", null, "运行"), h(Link, { onClick: () => go(toRun) }, data.run_id)),
-            stage ? h("span", null, h("b", null, "接力阶段"), `第 ${stage}${data.total_stages ? ` / ${data.total_stages}` : ""} 段`) : null,
+            data.bootstrap ? h("span", null, h("b", null, "模板引导"), `第 ${bootStepNum || 1} 步`)
+              : (stage ? h("span", null, h("b", null, "接力阶段"), `第 ${stage}${data.total_stages ? ` / ${data.total_stages}` : ""} 段`) : null),
             session.model ? h("span", null, h("b", null, "模型"), session.model) : null,
             h("span", null, h("b", null, "这一代的在任"), h(Mono, null, short(data.incumbent))),
             h("span", null, h("b", null, "开始"), when(data.started_at, true))))),
@@ -7497,9 +7627,14 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
 
     function EcogymPanel() {
       const [nav, setNav] = useState(remembered);
+      const [restarting, setRestarting] = useState(false);
+      const [backendEpoch, setBackendEpoch] = useState(0);
       const status = useResource(Api.status, { interval: 4000 });
       const ready = status.data?.state === "ready";
-      const { catalog, error: catalogError } = useCatalog(ready);
+      const backendIdentity = ready
+        ? `${status.data?.mode || "local"}|${status.data?.pid ?? ""}|${status.data?.remote_url || ""}|${status.data?.ready_at || ""}`
+        : "";
+      const { catalog, error: catalogError } = useCatalog(ready, `${backendEpoch}|${backendIdentity}`);
       const expert = useResource(Api.expert, { interval: 30000, enabled: ready });
       const openQuestions = (expert.data?.questions || []).filter((item) => !item.answers.length).length;
       const scroller = useRef(null);
@@ -7513,12 +7648,18 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         if (scroller.current) scroller.current.scrollTop = 0;
       }, []);
       const restart = async () => {
+        if (restarting) return;
+        setRestarting(true);
         try {
           await api(Api.restart, { body: {} });
+          invalidateBackendCaches();
+          setBackendEpoch((value) => value + 1);
           toast("正在重新启动后端");
           status.reload();
         } catch (failure) {
           toast(`重启失败：${failure.message}`, "danger");
+        } finally {
+          setRestarting(false);
         }
       };
       let page;
@@ -7536,6 +7677,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const state = status.data?.state;
       const [pillText, pillDot] = ready ? ["后端运行中", "done"] : state === "starting" ? ["后端启动中", "ongoing"]
         : state === "exited" ? ["后端重启中", "warning"] : status.error ? ["插件未连接", "error"] : ["后端未运行", "error"];
+      const statusTip = status.data?.mode === "remote" && status.data?.remote_url
+        ? `远程后端 ${status.data.remote_url}`
+        : (status.data?.pid ? `pid ${status.data.pid}` : "");
       return h("div", { className: "eg" },
         h("header", { className: "eg-bar" },
           h("span", { className: "eg-brand" }, h(Leaf, { size: 18 }), "生态进化"),
@@ -7544,10 +7688,15 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
             onClick: () => go({ tab: id, page: null }),
           }, label, id === "expert" && openQuestions ? h("span", { className: "eg-count" }, openQuestions) : null))),
           h("span", { className: "eg-spacer" }),
-          h("span", { className: "eg-pill", title: status.data?.pid ? `pid ${status.data.pid}` : "" }, h(Dot, { state: pillDot }), pillText),
+          h("span", { className: "eg-pill", title: statusTip }, h(Dot, { state: pillDot }), pillText),
+          ready ? h(Button, {
+            onClick: restart,
+            disabled: restarting,
+            title: "重新加载 dsh-plugin.json 配置并重启 ecogym 后端（切换本地/远程或更新数据/环境后使用）",
+          }, restarting ? "正在重启后端…" : "重新启动后端") : null,
           ready && nav.page !== "new" ? h(Button, { variant: "primary", onClick: () => go({ tab: "evolutions", page: "new" }) }, "新建进化") : null),
         h("main", { className: "eg-scroll", ref: scroller }, h("div", { className: "eg-page" },
-          h(Boundary, { page: `${nav.tab}/${nav.page}/${nav.id}` }, page))),
+          h(Boundary, { key: backendEpoch, page: `${nav.tab}/${nav.page}/${nav.id}` }, page))),
         h(Toasts, null));
     }
 

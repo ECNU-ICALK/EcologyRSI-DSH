@@ -29,6 +29,7 @@ import json
 import os
 import plistlib
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -170,10 +171,22 @@ def configure_remote(*, url: str | None = None, token: str | None = None, proxy:
             else:
                 settings.pop("remote_proxy", None)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(settings, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    payload = json.dumps(settings, ensure_ascii=False, indent=1) + "\n"
     if settings.get("remote_token"):
-        with contextlib.suppress(OSError):
-            os.chmod(path, 0o600)
+        tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            os.replace(tmp_path, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
+    else:
+        path.write_text(payload, encoding="utf-8")
     return {
         "mode": "remote" if settings.get("remote_url") else "local",
         "remote_url": settings.get("remote_url"),
@@ -188,13 +201,20 @@ def status(*, profile: str = "web") -> dict[str, Any]:
     manifest = _manifest(directory)
     path = settings_path()
     try:
-        settings = json.loads(path.read_text(encoding="utf-8"))
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        settings = loaded if isinstance(loaded, dict) else None
     except (OSError, ValueError):
         settings = None
-    env = (settings or {}).get("env") or {}
-    home = Path((settings or {}).get("home") or Path.home() / ".ecogym")
-    runtime = Path(env.get("ECOGYM_RUNTIME_PYTHON") or home / "runtime" / "python" / "bin" / "python")
+    raw_env = settings.get("env") if settings else None
+    env = raw_env if isinstance(raw_env, dict) else {}
+    raw_home = settings.get("home") if settings else None
+    home = Path(raw_home if isinstance(raw_home, str) and raw_home.strip() else Path.home() / ".ecogym")
+    raw_runtime = env.get("ECOGYM_RUNTIME_PYTHON")
+    runtime = Path(raw_runtime if isinstance(raw_runtime, str) and raw_runtime.strip()
+                   else home / "runtime" / "python" / "bin" / "python")
     remote_url = (settings or {}).get("remote_url") or os.environ.get("ECOGYM_REMOTE_URL") or None
+    py = settings.get("python") if settings else None
+    python_found = isinstance(py, str) and bool(py.strip()) and Path(py).is_file()
     return {
         "mode": "remote" if remote_url else "local",
         "remote_url": remote_url,
@@ -204,8 +224,8 @@ def status(*, profile: str = "web") -> dict[str, Any]:
         "installed": PACKAGE in (manifest.get("dependencies") or {}),
         "layer": PACKAGE in (((manifest.get("dsh") or {}).get("profile") or {}).get("bundles") or []),
         "settings": str(path) if settings is not None else None,
-        "python": (settings or {}).get("python"),
-        "python_found": bool(settings) and Path(settings.get("python", "")).exists(),
+        "python": py,
+        "python_found": python_found,
         "home": str(home),
         "agent_runtime": str(runtime),
         "agent_runtime_found": runtime.exists(),

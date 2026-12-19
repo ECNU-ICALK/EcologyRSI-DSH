@@ -208,6 +208,9 @@ def _fmt_score(value: Any) -> str:
 def cmd_runs(args: argparse.Namespace) -> int:
     with Ledger(args.ledger) as ledger:
         runs = [fold(ledger.events(run_id)) for run_id in ledger.runs(first="run_started")]
+    if args.json:
+        _print_json(runs)
+        return 0
     rows = []
     for run in runs:
         result = run.get("result") or {}
@@ -319,10 +322,17 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     with Ledger(args.ledger) as ledger:
         try:
-            print(f"{ledger.verify()} events verified in {args.ledger}")
+            count = ledger.verify()
         except LedgerError as error:
-            print(f"{args.ledger}: {error}", file=sys.stderr)
+            if args.json:
+                _print_json({"ok": False, "ledger": str(args.ledger), "error": str(error)})
+            else:
+                print(f"{args.ledger}: {error}", file=sys.stderr)
             return 1
+    if args.json:
+        _print_json({"ok": True, "events": count, "ledger": str(args.ledger)})
+        return 0
+    print(f"{count} events verified in {args.ledger}")
     return 0
 
 
@@ -661,7 +671,9 @@ def cmd_episode_run(args: argparse.Namespace) -> int:
                            label=args.label, keep=args.keep,
                            limits=_limits_from_args(args), timeouts=_timeouts_from_args(args),
                            local_selection=args.local_selection, **_model_tool_kwargs(args))
-    print(f"episode on {args.task} with harness {args.harness}, {args.minutes:g} min; this runs the agent end to end")
+    if not args.json:
+        print(f"episode on {args.task} with harness {args.harness}, {args.minutes:g} min; "
+              "this runs the agent end to end")
     result = run_episode(config, args.ledger)
     if args.json:
         _print_json(result)
@@ -1262,6 +1274,9 @@ def cmd_expert_answer(args: argparse.Namespace) -> int:
 
     with Ledger(args.ledger) as ledger:
         body = expert.answer(ledger, args.question, args.text, by=args.by)
+    if args.json:
+        _print_json(body)
+        return 0
     print(f"answered {args.question} (seq {body['seq']}); later episodes on matching tasks will see it")
     return 0
 
@@ -1271,6 +1286,9 @@ def cmd_expert_note(args: argparse.Namespace) -> int:
 
     with Ledger(args.ledger) as ledger:
         body = expert.add_note(ledger, args.scope, args.text, by=args.by)
+    if args.json:
+        _print_json(body)
+        return 0
     print(f"noted for {args.scope} (seq {body['seq']})")
     return 0
 
