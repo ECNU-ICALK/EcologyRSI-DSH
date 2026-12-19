@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import fnmatch
+import hashlib
 import importlib.util
 import inspect
 import json
@@ -1437,8 +1438,13 @@ def _read_download_meta(target_dir: Path) -> dict[str, Any] | None:
 def _target_dir_name(repo_id: str, revision: str | None) -> str:
     owner, repo = repo_id.split("/", 1)
     if revision is not None:
-        short_rev = re.sub(r"[^A-Za-z0-9._-]", "_", revision)[:24]
-        return f"{owner}__{repo}@{short_rev}"
+        safe_rev = re.sub(r"[^A-Za-z0-9._-]", "_", revision)
+        if safe_rev != revision or len(revision) > 16:
+            rev_sha = hashlib.sha256(revision.encode("utf-8")).hexdigest()[:10]
+            rev_part = f"{safe_rev[:16]}_{rev_sha}"
+        else:
+            rev_part = safe_rev
+        return f"{owner}__{repo}@{rev_part}"
     return f"{owner}__{repo}"
 
 
@@ -1717,6 +1723,23 @@ def download_model_weights(
 
             # Post-download actual disk quota enforcement using fresh root size (guards concurrent/external writes).
             size_bytes, files_count = _tree_stats(staging_dir, exclude_names=frozenset({_DOWNLOAD_META_FILENAME}))
+            if files_count == 0:
+                return {
+                    "ok": False,
+                    "repo_id": clean_repo,
+                    "revision": clean_rev or resolved_rev or "main",
+                    "resolved_revision": resolved_rev or "",
+                    "local_path": "",
+                    "size_bytes": 0,
+                    "size_mb": 0.0,
+                    "files_count": 0,
+                    "cached": False,
+                    "reason": clean_reason,
+                    "error": (
+                        f"downloaded repo {clean_repo!r} yielded 0 files "
+                        f"(check revision or allow_patterns/ignore_patterns)"
+                    ),
+                }
             if size_bytes > max_repo_bytes:
                 return {
                     "ok": False,

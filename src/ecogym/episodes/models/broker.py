@@ -113,6 +113,10 @@ class WarmupCircuitBreakerOpen(RuntimeError):
             "is_timeout": self.is_timeout,
         }
 
+class _ComputeSlotWaitTimeoutError(TimeoutError):
+    """Raised when a worker call expires before execution while waiting for a compute slot lock."""
+
+
 _FALLBACK_GPU_LOCK = threading.Lock()
 _FALLBACK_CPU_MODEL_LOCK = threading.Lock()
 _GLOBAL_BROKER_LOCK = threading.Lock()
@@ -259,6 +263,14 @@ def verify_cross_batch_independence(
         return 1, 0.0
     out_a = np.asarray(run_chunk([items[0], items[1]], 2), dtype=np.float64)
     out_b = np.asarray(run_chunk([items[0], _perturb_item(items[1])], 2), dtype=np.float64)
+    if (
+        out_a.shape[0] < 1
+        or out_b.shape[0] < 1
+        or out_a[0].shape != out_b[0].shape
+        or not np.array_equal(np.isnan(out_a[0]), np.isnan(out_b[0]))
+        or not np.array_equal(np.isfinite(out_a[0]), np.isfinite(out_b[0]))
+    ):
+        return 1, float("inf")
     diff = np.abs(out_a[0] - out_b[0])
     max_diff = float(np.nanmax(diff)) if np.any(np.isfinite(diff)) else float("inf")
     scale = max(1.0, float(np.nanmax(np.abs(out_a[0])))) if np.any(np.isfinite(out_a[0])) else 1.0
@@ -1858,25 +1870,53 @@ def _load_safetensors(path: Path) -> dict[str, np.ndarray]:
 def _call_predict(fn: Any, weights_arg: Any, history: np.ndarray, spec: Any, future: Any, meta: dict[str, Any]) -> Any:
     sig = inspect.signature(fn)
     params = list(sig.parameters.values())
+    pos_params = [
+        p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    kwonly_names = {p.name for p in params if p.kind == inspect.Parameter.KEYWORD_ONLY}
     has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
-    param_names = {p.name for p in params}
-    pos_count = sum(
-        1 for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    )
-    if has_var_pos or pos_count >= 5:
-        return fn(weights_arg, history, spec, future, meta)
+    pos_names = {p.name for p in pos_params}
+
+    if has_var_pos or len(pos_params) > 5:
+        kw: dict[str, Any] = {}
+        if "future" in kwonly_names:
+            kw["future"] = future
+        if "meta" in kwonly_names:
+            kw["meta"] = meta
+        return fn(weights_arg, history, spec, future, meta, **kw)
+
+    default_slots = (weights_arg, history, spec, future, meta)
+    named_values = {
+        "spec": spec,
+        "future": future,
+        "meta": meta,
+    }
+    pos_args: list[Any] = []
+    bound_keys: set[str] = set()
+    for idx, p in enumerate(pos_params):
+        if idx >= 2 and p.name in named_values and p.name not in bound_keys:
+            pos_args.append(named_values[p.name])
+            bound_keys.add(p.name)
+        else:
+            pos_args.append(default_slots[idx])
+            if idx == 2:
+                bound_keys.add("spec")
+            elif idx == 3:
+                bound_keys.add("future")
+            elif idx == 4:
+                bound_keys.add("meta")
+
     kwargs: dict[str, Any] = {}
-    if pos_count == 4:
-        if "meta" in param_names or has_var_kw:
-            kwargs["meta"] = meta
-        return fn(weights_arg, history, spec, future, **kwargs)
-    if pos_count == 3:
-        if "future" in param_names or has_var_kw:
-            kwargs["future"] = future
-        if "meta" in param_names or has_var_kw:
-            kwargs["meta"] = meta
-        return fn(weights_arg, history, spec, **kwargs)
+    if "spec" in kwonly_names and "spec" not in bound_keys:
+        kwargs["spec"] = spec
+    if ("future" in kwonly_names or has_var_kw) and "future" not in pos_names and "future" not in bound_keys:
+        kwargs["future"] = future
+    if ("meta" in kwonly_names or has_var_kw) and "meta" not in pos_names and "meta" not in bound_keys:
+        kwargs["meta"] = meta
+
+    if len(pos_params) >= 2:
+        return fn(*pos_args, **kwargs)
     return fn(weights_arg, history, spec, future)
 
 
@@ -2389,7 +2429,10 @@ class ModelBroker:
                             self._flush_pending_closes(lane=eff_lane, blocking=False, cancel=cancel)
                 rem = call_deadline - time.monotonic()
                 if rem <= 0.0:
-                    raise TimeoutError(f"model worker op {op!r} timed out after {eff_timeout:.1f}s")
+                    raise _ComputeSlotWaitTimeoutError(
+                        f"model worker op {op!r} timed out waiting for {eff_lane} compute slot lock "
+                        f"after {eff_timeout:.1f}s"
+                    )
                 result = self._get_worker(lane=eff_lane).call(
                     payload,
                     timeout=rem,
@@ -3092,7 +3135,7 @@ class ModelBroker:
                     cancel=cancel,
                 )
             except (TimeoutError, RuntimeError) as exc:
-                is_lock_wait_timeout = (
+                is_lock_wait_timeout = isinstance(exc, _ComputeSlotWaitTimeoutError) or (
                     isinstance(exc, TimeoutError)
                     and "waiting for" in str(exc).lower()
                     and "lock" in str(exc).lower()
@@ -3625,6 +3668,7 @@ class ModelBroker:
         history_tail: np.ndarray,
         spec: Mapping[str, Any] | None = None,
         *,
+        columns: Sequence[str] | None = None,
         future: np.ndarray | None = None,
         future_columns: Sequence[str] | None = None,
         segment_id: np.ndarray | None = None,
@@ -3637,7 +3681,9 @@ class ModelBroker:
         rec = self._get_handle_record(str(session_id), str(handle), kind="sequence")
         if rec is None:
             raise KeyError(f"unknown or expired sequence handle {handle!r}")
-        arr = np.asarray(history_tail, dtype=np.float64)
+        rec_targets = list(rec.get("targets") or [])
+        align_spec: Mapping[str, Any] = {"targets": rec_targets} if rec_targets else (spec or {})
+        arr = _align_target_columns(np.asarray(history_tail, dtype=np.float64), columns, align_spec)
         fut_cols = [str(c) for c in (future_columns or ())]
         in_arrays: dict[str, np.ndarray] = {"history_tail": arr}
         if future is not None:
@@ -3741,7 +3787,12 @@ class ModelBroker:
         hist_arr = _align_target_columns(np.asarray(history, dtype=np.float64), columns, spec)
         spec_dict = jsonable(dict(spec or {}))
         if columns:
-            spec_dict.setdefault("_history_columns", [str(c) for c in columns])
+            aligned_cols, _ = _column_alignment(
+                columns,
+                spec or {},
+                hist_arr.shape[1] if hist_arr.ndim == 2 else 1,
+            )
+            spec_dict.setdefault("_history_columns", aligned_cols)
         if future_columns:
             spec_dict.setdefault("_future_columns", [str(c) for c in future_columns])
         cfg_dict = jsonable(dict(config or {}))
@@ -3951,7 +4002,12 @@ class ModelBroker:
         hist_arr = _align_target_columns(np.asarray(history, dtype=np.float64), columns, spec or {})
         spec_dict = jsonable(dict(spec or {}))
         if columns:
-            spec_dict.setdefault("_history_columns", [str(c) for c in columns])
+            aligned_cols, _ = _column_alignment(
+                columns,
+                spec or {},
+                hist_arr.shape[1] if hist_arr.ndim == 2 else 1,
+            )
+            spec_dict.setdefault("_history_columns", aligned_cols)
         if future_columns:
             spec_dict.setdefault("_future_columns", [str(c) for c in future_columns])
         in_arrays: dict[str, np.ndarray] = {"history": hist_arr}
@@ -4276,6 +4332,8 @@ class ModelBroker:
         payload: np.ndarray | Mapping[str, np.ndarray],
         *,
         spec: Mapping[str, Any] | None = None,
+        columns: Sequence[str] | None = None,
+        future_columns: Sequence[str] | None = None,
         device: str | None = None,
         cache: ModelCache | None = None,
         artifacts: ArtifactStore | None = None,
@@ -4300,6 +4358,16 @@ class ModelBroker:
             manifest.get("model_def_file")
             or str(manifest.get("inference_track") or "").strip().lower() == "sandbox_py"
         )
+        manifest_kind = str(manifest.get("kind") or "").strip().lower()
+        manifest_cfg = manifest.get("config") if isinstance(manifest.get("config"), Mapping) else {}
+        manifest_fschema = (
+            manifest.get("feature_schema") if isinstance(manifest.get("feature_schema"), Mapping) else {}
+        )
+        manifest_targets = list(manifest_cfg.get("targets") or manifest_fschema.get("targets") or [])
+        spec_targets_raw = list(spec.get("targets") or []) if (spec and spec.get("targets")) else []
+        align_targets = manifest_targets or spec_targets_raw
+        eff_fut_cols = [str(c) for c in (future_columns or ())]
+        aligned_hist_cols: list[str] = []
 
         if isinstance(payload, Mapping):
             in_arrays = {}
@@ -4312,8 +4380,22 @@ class ModelBroker:
                     in_arrays[sk] = np.asarray(v, dtype=np.float64)
         else:
             arr = np.asarray(payload, dtype=np.float64)
-            key = "history_tail" if str(manifest.get("kind", "")).startswith("sequence") else "X_test"
+            key = "history_tail" if manifest_kind.startswith("sequence") else "X_test"
             in_arrays = {key: arr}
+
+        if columns and align_targets:
+            align_spec = {"targets": align_targets}
+            align_keys: list[str] = [k for k in ("history_tail", "history") if k in in_arrays]
+            if not align_keys and "payload" in in_arrays and (
+                manifest_kind.startswith("sequence") or bool(manifest_targets)
+            ):
+                align_keys.append("payload")
+            for k in align_keys:
+                in_arrays[k] = _align_target_columns(in_arrays[k], columns, align_spec)
+                if not aligned_hist_cols and in_arrays[k].ndim == 2:
+                    aligned_hist_cols, _ = _column_alignment(columns, align_spec, in_arrays[k].shape[1])
+        elif columns:
+            aligned_hist_cols = [str(c) for c in columns]
 
         spec_canonical = _normalize_spec_for_cache(spec)
         spec_targets = list(spec.get("targets") or []) if (spec and spec.get("targets")) else None
@@ -4336,6 +4418,7 @@ class ModelBroker:
                 "spec_step": spec_step,
                 "spec_season_steps": spec_season_steps,
                 "spec_digest": spec_digest,
+                "future_columns": eff_fut_cols,
             },
             in_arrays,
         )
@@ -4364,6 +4447,12 @@ class ModelBroker:
         if is_sandbox_py:
             if not manifest.get("model_def_file") or not info.get("model_def_path"):
                 raise ArtifactError(f"artifact {info['digest']}: sandbox_py inference requires verified model_def.py")
+            sb_spec = dict(spec) if spec else {}
+            if aligned_hist_cols:
+                sb_spec.setdefault("_history_columns", aligned_hist_cols)
+            if eff_fut_cols:
+                sb_spec.setdefault("_future_columns", eff_fut_cols)
+                sb_spec.setdefault("known_future_columns", eff_fut_cols)
             slot_cm = _gpu_slot(cancel=cancel) if eff_device != "cpu" else _cpu_model_slot(cancel=cancel)
             with (
                 self._borrow_sandbox_model_def_worker(
@@ -4376,7 +4465,7 @@ class ModelBroker:
             ):
                 res, out_arrays = sb_worker.predict(
                     in_arrays,
-                    spec=(dict(spec) if spec else None),
+                    spec=(sb_spec if sb_spec else None),
                     timeout=timeout,
                     cancel=cancel,
                 )
@@ -4411,6 +4500,7 @@ class ModelBroker:
                 "weights_path": weights_path,
                 "manifest": jsonable(manifest),
                 "spec": jsonable(dict(spec)) if spec else None,
+                **({"future_columns": eff_fut_cols} if eff_fut_cols else {}),
             },
             in_arrays,
             expect_out_arrays=True,
@@ -4614,6 +4704,7 @@ class ModelBroker:
                 str(payload["handle"]),
                 arrays["history_tail"],
                 eff_spec,
+                columns=payload.get("history_columns"),
                 future=arrays.get("future"),
                 future_columns=payload.get("future_columns"),
                 segment_id=arrays.get("segment_id"),
@@ -4666,6 +4757,8 @@ class ModelBroker:
                 str(payload["digest"]),
                 arrays,
                 spec=eff_spec,
+                columns=payload.get("history_columns"),
+                future_columns=payload.get("future_columns"),
                 device=eff_device,
                 cache=eff_cache,
                 artifacts=eff_artifacts,

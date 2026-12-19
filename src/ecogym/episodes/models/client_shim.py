@@ -28,10 +28,12 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import math
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -592,7 +594,10 @@ def predict_sequence(
     payload: dict[str, Any] = {{"handle": str(handle)}}
     if spec is not None:
         payload["spec"] = dict(spec)
-    arrays: dict[str, np.ndarray] = {{"history_tail": _to_numeric_matrix(history_tail, spec)}}
+    hist_mat, hist_cols = _to_numeric_matrix_with_cols(history_tail, spec)
+    arrays: dict[str, np.ndarray] = {{"history_tail": hist_mat}}
+    if hist_cols:
+        payload["history_columns"] = hist_cols
     if future is not None:
         fut_arr, inferred_fut_cols = _to_future_array_with_cols(future)
         arrays["future"] = fut_arr
@@ -667,12 +672,15 @@ def predict_artifact(
     payload: Any,
     *,
     future: Any = None,
+    future_columns: list[str] | tuple[str, ...] | None = None,
     segment_id: Any = None,
     spec: dict[str, Any] | None = None,
 ) -> np.ndarray | dict[str, list[float]]:
     """Run inference against an immutable verified standalone model artifact."""
 
     _explicit_keys = ("X_test", "history_tail", "history", "future", "future_covariates", "payload")
+    hist_cols: list[str] = []
+    fut_cols: list[str] = []
     if isinstance(payload, dict):
         if not payload:
             raise ModelToolError("predict_artifact payload dict must not be empty")
@@ -680,35 +688,60 @@ def predict_artifact(
             arrays = {{}}
             for k, v in payload.items():
                 sk = str(k)
-                if sk in ("history", "history_tail") and hasattr(v, "columns"):
-                    arrays[sk] = _to_numeric_matrix(v, spec)
+                if sk in ("history", "history_tail") and (
+                    (hasattr(v, "columns") and hasattr(v, "to_numpy")) or isinstance(v, dict)
+                ):
+                    mat, cols = _to_numeric_matrix_with_cols(v, spec)
+                    arrays[sk] = mat
+                    if cols and not hist_cols:
+                        hist_cols = cols
+                elif sk == "payload" and hasattr(v, "columns") and hasattr(v, "to_numpy"):
+                    mat, cols = _to_numeric_matrix_with_cols(v, spec)
+                    arrays[sk] = mat
+                    if cols and not hist_cols:
+                        hist_cols = cols
                 elif sk in ("future", "future_covariates"):
-                    arrays[sk] = _to_future_array_with_cols(v)[0]
+                    if v is not None:
+                        fut_arr, cols = _to_future_array_with_cols(v)
+                        arrays[sk] = fut_arr
+                        if cols and not fut_cols:
+                            fut_cols = cols
                 elif _is_segment_id_key(sk):
                     if v is not None:
                         arrays[sk] = _to_segment_id_array(v)
                 else:
                     arrays[sk] = _to_array(v)
         elif spec is not None:
-            arrays = {{"history_tail": _to_numeric_matrix(payload, spec)}}
+            mat, hist_cols = _to_numeric_matrix_with_cols(payload, spec)
+            arrays = {{"history_tail": mat}}
         else:
             arrays = {{
                 str(k): (_to_segment_id_array(v) if _is_segment_id_key(str(k)) else _to_array(v))
                 for k, v in payload.items()
                 if not (_is_segment_id_key(str(k)) and v is None)
             }}
-    elif spec is not None and hasattr(payload, "columns"):
-        arrays = {{"history_tail": _to_numeric_matrix(payload, spec)}}
+    elif hasattr(payload, "columns") and hasattr(payload, "to_numpy"):
+        mat, hist_cols = _to_numeric_matrix_with_cols(payload, spec)
+        arrays = {{"history_tail": mat}} if spec is not None else {{"payload": mat}}
     else:
         arr = _to_array(payload)
         arrays = {{"payload": arr}}
     if future is not None and "future" not in arrays:
-        arrays["future"] = _to_future_array_with_cols(future)[0]
+        fut_arr, inferred_fut_cols = _to_future_array_with_cols(future)
+        arrays["future"] = fut_arr
+        if inferred_fut_cols and not fut_cols:
+            fut_cols = inferred_fut_cols
+    if future_columns:
+        fut_cols = [str(c) for c in future_columns]
     if segment_id is not None and "segment_id" not in arrays:
         arrays["segment_id"] = _to_segment_id_array(segment_id)
     wire: dict[str, Any] = {{"digest": str(digest)}}
     if spec is not None:
         wire["spec"] = dict(spec)
+    if hist_cols:
+        wire["history_columns"] = hist_cols
+    if fut_cols:
+        wire["future_columns"] = fut_cols
     result, out = _dispatch("predict_artifact", wire, arrays)
     if result.get("output_kind") == "forecasts" or "forecasts" in result:
         return _restore_forecasts(result["forecasts"])
@@ -829,8 +862,13 @@ def acquired_model_path(repo_id: str, *, revision: str | None = None) -> str:
         owner, repo = clean_repo.split("/", 1)
         base_name = f"{{owner}}__{{repo}}"
         if clean_rev:
-            safe_rev = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in clean_rev)[:24]
-            cand = acq_root / f"{{base_name}}@{{safe_rev}}"
+            safe_rev = re.sub(r"[^A-Za-z0-9._-]", "_", clean_rev)
+            if safe_rev != clean_rev or len(clean_rev) > 16:
+                rev_sha = hashlib.sha256(clean_rev.encode("utf-8")).hexdigest()[:10]
+                rev_part = f"{{safe_rev[:16]}}_{{rev_sha}}"
+            else:
+                rev_part = safe_rev
+            cand = acq_root / f"{{base_name}}@{{rev_part}}"
         else:
             cand = acq_root / base_name
         if cand.is_dir() and not cand.is_symlink() and cand.resolve().is_relative_to(acq_root):

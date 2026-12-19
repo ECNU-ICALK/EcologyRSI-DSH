@@ -1479,8 +1479,12 @@ def validate_model_tools_manifest(
                 continue
             check_alias(item, "trainers")
             mid = item.get("model_id")
-            if not isinstance(mid, str) or not _CUSTOM_ID_RE.match(mid.strip()):
+            if not isinstance(mid, str) or not _CUSTOM_ID_RE.fullmatch(mid):
                 problems.append(f"trainers: invalid trainer model_id {mid!r}")
+            elif mid in MODEL_CATALOG:
+                problems.append(
+                    f"trainers: model_id {mid!r} is a pretrained model and must be declared under 'pretrained'"
+                )
             elif mid in ALL_MODEL_TOOLS and not ALL_MODEL_TOOLS[mid].supported:
                 problems.append(f"trainers: model_id {mid!r} is experimental and not supported")
             elif allowed_set is not None and mid in ALL_MODEL_TOOLS and mid not in allowed_set:

@@ -502,28 +502,40 @@ class ModelToolsContext:
 
         from .broker import get_model_broker
 
-        if self.broker is None:
-            self.broker = get_model_broker(
-                device=self.config.model_device,
-                cache=self.cache,
-                artifacts=self.artifacts,
-                python_executable=python_executable,
-            )
-        if start_http:
-            info = self.broker.register_http_session(context=self, cancel=cancel)
-            self.http_url = info["url"]
-            self.http_port = info["port"]
-            self.http_token = info["token"]
-        return self.broker
+        old_token: str | None = None
+        old_broker: Any = None
+        with self._lock:
+            if self.broker is None:
+                self.broker = get_model_broker(
+                    device=self.config.model_device,
+                    cache=self.cache,
+                    artifacts=self.artifacts,
+                    python_executable=python_executable,
+                )
+            broker = self.broker
+            if start_http:
+                if self.http_token:
+                    old_token = self.http_token
+                    old_broker = broker
+                info = broker.register_http_session(context=self, cancel=cancel)
+                self.http_url = info["url"]
+                self.http_port = info["port"]
+                self.http_token = info["token"]
+        if old_broker is not None and old_token:
+            old_broker.unregister_http_session(old_token)
+        return broker
 
     def release_http_session(self) -> None:
         """Revoke this context's loopback HTTP bearer token without killing other runs."""
 
-        if self.broker is not None and self.http_token:
-            self.broker.unregister_http_session(self.http_token)
+        with self._lock:
+            broker = self.broker
+            token = self.http_token
             self.http_token = None
             self.http_url = None
             self.http_port = None
+        if broker is not None and token:
+            broker.unregister_http_session(token)
 
     @classmethod
     def from_config(
