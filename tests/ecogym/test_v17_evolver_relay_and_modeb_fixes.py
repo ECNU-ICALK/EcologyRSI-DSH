@@ -41,6 +41,7 @@ from ecogym.evolution.evolver import (
     EvolverTools,
     _build_convex_blend_probe_template,
     _discover_methods,
+    _render_bootstrap_frontier_md,
     _smoke_check_installed_packages,
     brief,
     dead_ends,
@@ -734,6 +735,25 @@ class TestP01BootstrapAndForceTemplateOnly(unittest.TestCase):
             self.assertIn("force_template_only=True", seen_files["evolve_md"])
             self.assertIn("agent_local_baseline", seen_files["evolve_md"])
 
+            # Regression (#31 item 3): _render_bootstrap_frontier_md renders loop.py's delta_vs_seed_tpl &
+            # diagnostic_violations mapping cleanly.
+            loop_frontier_md = _render_bootstrap_frontier_md([
+                {
+                    "label": "b_step1_a",
+                    "digest": "abcdef1234567890",
+                    "step": 1,
+                    "det_score": 0.2345,
+                    "delta_vs_seed_tpl": 0.1845,
+                    "probe_pass_rate": 0.75,
+                    "diagnostic_violations": {"t1": 0.02, "t2": 0.065},
+                    "summary": "step 1 frontier",
+                }
+            ])
+            self.assertIn("det_score=+0.2345", loop_frontier_md)
+            self.assertIn("Δ=+0.1845", loop_frontier_md)
+            self.assertIn("probe=75.0%", loop_frontier_md)
+            self.assertIn("viol=6.50%", loop_frontier_md)
+
 
 class TestP1DeadEndRepairAndRelayEBShrinkage(unittest.TestCase):
     def test_dead_ends_persists_metrics_and_downgrades_on_targeted_repair(self) -> None:
@@ -1059,22 +1079,108 @@ class TestP2ControlBlindBlendGatesDryRunAndDiscoveryAcquire(unittest.TestCase):
             self.assertNotEqual(cb1["y"], cb3["y"])
             self.assertTrue(np.all(seen_futs[1][:, 1] == 0.0))
 
+    def test_builtin_trainer_forwards_control_blind_in_config_and_honors_explicit_multivariate_override(self) -> None:
+        bench = _dual_future_bench(task_id="cb_broker@1", days=20, seed=19, with_probes=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            art_store = ArtifactStore(root / "arts")
+            seen_calls: list[dict] = []
+
+            class _FakeBroker:
+                def train_standalone(self, **kwargs):
+                    seen_calls.append(dict(kwargs))
+                    w_path = root / f"w_{len(seen_calls)}.npz"
+                    np.savez(w_path, w=np.zeros((1,), dtype=np.float32))
+                    mf = art_store.save(
+                        name=kwargs["name"],
+                        kind=kwargs["kind"],
+                        trainer=kwargs["trainer"],
+                        weights=w_path,
+                        weights_filename="weights.npz",
+                        config=kwargs["config"],
+                        train_tasks=kwargs["train_tasks"],
+                        max_stage=kwargs["max_stage"],
+                        feature_schema=kwargs["feature_schema"],
+                        metrics={"device_used": "cpu"},
+                    )
+                    return {"artifact_digest": mf["digest"], "manifest": mf}
+
+            ctx = ModelToolsContext.from_config(
+                ModelToolsConfig(
+                    model_tools_enabled=True,
+                    model_pretrained_enabled=False,
+                    model_training_enabled=True,
+                    enabled_models=("patchtst_revin", "dlinear_revin"),
+                    model_max_trains_per_gen=5,
+                ),
+                run_id="evo:cb_cfg",
+                generation=1,
+                artifacts=art_store,
+                broker=_FakeBroker(),
+            )
+            tools = _make_tools(root / "w", benches=[bench], model_context=ctx)
+            with patch.object(
+                tools, "_evaluate_probe_template", return_value={"status": "ok", "mean": 0.10}
+            ):
+                # 1) Default CI call -> config["control_blind"] == True forwarded to broker.train_standalone
+                r1 = tools.train_standalone_model("ci_default_v1", "sequence_forecaster", "patchtst_revin")
+                # 2) Explicit control_blind=True with channel_independent=False -> honored (not silently forced False)
+                r2 = tools.train_standalone_model(
+                    "multi_cb_v1",
+                    "sequence_forecaster",
+                    "patchtst_revin",
+                    feature_schema={"channel_independent": False},
+                    control_blind=True,
+                )
+                # 3) Default multivariate (control_blind=None, channel_independent=False) -> False
+                r3 = tools.train_standalone_model(
+                    "multi_open_v1",
+                    "sequence_forecaster",
+                    "patchtst_revin",
+                    feature_schema={"channel_independent": False},
+                )
+            self.assertTrue(r1["control_blind"])
+            self.assertTrue(seen_calls[0]["config"]["control_blind"])
+            self.assertTrue(seen_calls[0]["feature_schema"]["control_blind"])
+
+            self.assertTrue(r2["control_blind"])
+            self.assertTrue(seen_calls[1]["config"]["control_blind"])
+            self.assertTrue(seen_calls[1]["feature_schema"]["control_blind"])
+            # Multivariate shared_future_columns excluded action-role column 'u_ctrl', keeping 'w_env'
+            self.assertEqual(seen_calls[1]["feature_schema"].get("shared_future_columns"), ["w_env"])
+
+            self.assertFalse(r3["control_blind"])
+            self.assertFalse(seen_calls[2]["config"]["control_blind"])
+            self.assertEqual(
+                set(seen_calls[2]["feature_schema"].get("shared_future_columns") or ()), {"w_env", "u_ctrl"}
+            )
+
     def test_convex_blend_probe_template_and_train_standalone_blend_gates(self) -> None:
         bench = _dual_future_bench(task_id="blend_g@1", days=30, seed=14, with_probes=True)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # 1) Directly verify _build_convex_blend_probe_template merges manifests and computes (1-w)*inc + w*art
+            # 1) Directly verify _build_convex_blend_probe_template merges manifests, preserves lazy sibling imports
+            #    in incumbent template during fit()/forecast() (#31 item 2), and computes (1-w)*inc + w*art
             inc_tpl = root / "inc_tpl"
             art_tpl = root / "art_tpl"
             inc_tpl.mkdir()
             art_tpl.mkdir()
+            (inc_tpl / "lazy_inc_helper_v17.py").write_text(
+                "def offset_val(u): return 10.0 + float(u)\n", encoding="utf-8"
+            )
             (inc_tpl / "predictor.py").write_text(
                 "class Predictor:\n"
-                "    def __init__(self, spec): self.spec = spec\n"
-                "    def fit(self, history, future=None): pass\n"
+                "    def __init__(self, spec): self.spec = spec; self._helper = None\n"
+                "    def fit(self, history, future=None):\n"
+                "        import lazy_inc_helper_v17\n"
+                "        self._helper = lazy_inc_helper_v17\n"
                 "    def forecast(self, history, future=None):\n"
+                "        if self._helper is None:\n"
+                "            import lazy_inc_helper_v17\n"
+                "            self._helper = lazy_inc_helper_v17\n"
                 "        u = float(future['u_ctrl'].to_numpy()[0]) if future is not None else 0.0\n"
-                "        return {t: [10.0 + u for _ in self.spec['horizons']] for t in self.spec['targets']}\n",
+                "        v = self._helper.offset_val(u)\n"
+                "        return {t: [v for _ in self.spec['horizons']] for t in self.spec['targets']}\n",
                 encoding="utf-8",
             )
             (art_tpl / "predictor.py").write_text(
@@ -1096,11 +1202,16 @@ class TestP2ControlBlindBlendGatesDryRunAndDiscoveryAcquire(unittest.TestCase):
             b_ns: dict = {"__file__": str(blend_dir / "predictor.py")}
             exec(compile((blend_dir / "predictor.py").read_text(encoding="utf-8"), "predictor.py", "exec"), b_ns)
             bp = b_ns["Predictor"]({"targets": ["y"], "horizons": [1, 3]})
+            bp.fit(_FakeFrame({"y": [1.0]}))
             b_out0 = bp.forecast(_FakeFrame({"y": [1.0]}), future=_FakeFrame({"u_ctrl": [0.0, 0.0]}))
             b_out2 = bp.forecast(_FakeFrame({"y": [1.0]}), future=_FakeFrame({"u_ctrl": [2.0, 2.0]}))
             # (1 - 0.4) * 10 + 0.4 * 20 = 14.0; with u_ctrl=+2 -> 0.6 * 12 + 0.4 * 20 = 15.2 (strictly positive!)
             self.assertAlmostEqual(b_out0["y"][0], 14.0, places=6)
             self.assertAlmostEqual(b_out2["y"][0], 15.2, places=6)
+            sys.modules.pop("lazy_inc_helper_v17", None)
+            inc_str = str(blend_dir / "_inc_tpl")
+            if inc_str in sys.path:
+                sys.path.remove(inc_str)
 
             # 2) Verify train_standalone_model exposes blend_probe_pass_rate & blend_diagnostic_violation_rate
             art_store = ArtifactStore(root / "arts")

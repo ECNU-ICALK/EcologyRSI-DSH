@@ -2740,7 +2740,7 @@ def _build_convex_blend_probe_template(
         "from pathlib import Path\n\n"
         f"BLEND_W = {w!r}\n"
         "_HERE = Path(__file__).resolve().parent\n\n"
-        "def _load_predictor_cls(subdir: str, mod_name: str):\n"
+        "def _load_predictor_cls(subdir: str, mod_name: str, *, keep_on_path: bool = False):\n"
         "    root = _HERE / subdir\n"
         "    pred_path = root / 'predictor.py'\n"
         "    root_str = str(root)\n"
@@ -2757,10 +2757,10 @@ def _build_convex_blend_probe_template(
         "        spec.loader.exec_module(mod)\n"
         "        return mod.Predictor\n"
         "    finally:\n"
-        "        if added and root_str in sys.path:\n"
+        "        if added and not keep_on_path and root_str in sys.path:\n"
         "            sys.path.remove(root_str)\n\n"
-        "_INC_CLS = _load_predictor_cls('_inc_tpl', '_ecogym_blend_inc_predictor')\n"
-        "_ART_CLS = _load_predictor_cls('_art_tpl', '_ecogym_blend_art_predictor')\n\n"
+        "_INC_CLS = _load_predictor_cls('_inc_tpl', '_ecogym_blend_inc_predictor', keep_on_path=True)\n"
+        "_ART_CLS = _load_predictor_cls('_art_tpl', '_ecogym_blend_art_predictor', keep_on_path=False)\n\n"
         "class Predictor:\n"
         "    def __init__(self, spec):\n"
         "        self.spec = spec\n"
@@ -11165,7 +11165,7 @@ class EvolverTools:
         eval_scope: str = "fast",
         parent_artifact_digest: str = "",
         optimization_note: str = "",
-        control_blind: bool = True,
+        control_blind: bool | None = None,
     ) -> dict[str, Any]:
         """Train a standalone pickle-free model artifact strictly on ``calibration_fit_prefix``."""
 
@@ -11174,7 +11174,7 @@ class EvolverTools:
             raise ToolError("model tools are disabled in Mode A (model_tools_enabled=False)")
         if not self.model_context.config.model_training_enabled:
             raise ToolError("model_training_enabled is False: standalone model training is disabled")
-        if not isinstance(control_blind, bool):
+        if control_blind is not None and not isinstance(control_blind, bool):
             raise ToolError("control_blind must be a boolean")
         clean_name = str(name or "").strip()
         if not clean_name or not re.match(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$", clean_name):
@@ -11282,11 +11282,14 @@ class EvolverTools:
                 is_builtin_trainer and TRAINER_CATALOG[trainer_ref].interface == "sequence"
             )
             channel_independent = bool(f_schema.get("channel_independent", True))
-            if isinstance(f_schema.get("control_blind"), bool) and control_blind is True:
+            if control_blind is not None:
+                eff_control_blind = bool(control_blind)
+            elif isinstance(f_schema.get("control_blind"), bool):
                 eff_control_blind = bool(f_schema["control_blind"])
             else:
-                eff_control_blind = bool(control_blind) if channel_independent else False
+                eff_control_blind = bool(channel_independent)
             f_schema["control_blind"] = eff_control_blind
+            cfg_dict["control_blind"] = eff_control_blind
             resolved_schema = dict(f_schema)
             if is_builtin_trainer:
                 broker_train_data, channel_independent, resolved_schema = self._prepare_standalone_train_data(
@@ -13085,9 +13088,19 @@ def _render_bootstrap_frontier_md(bootstrap_frontier: Sequence[Mapping[str, Any]
         label = str(item.get("label") or item.get("name") or f"frontier_{rank}")
         dig = str(item.get("digest") or "")[:12]
         score = finite_float(item.get("score", item.get("mean_score", item.get("det_score"))))
-        delta = finite_float(item.get("delta", item.get("mean_delta")))
+        delta = finite_float(item.get("delta", item.get("mean_delta", item.get("delta_vs_seed_tpl"))))
         pr = finite_float(item.get("probe_pass_rate"))
         vr = finite_float(item.get("max_violation_rate", item.get("violation_rate")))
+        if vr is None:
+            raw_dv = item.get("diagnostic_violations")
+            if isinstance(raw_dv, Mapping):
+                dv_vals = [v for v in (finite_float(x) for x in raw_dv.values()) if v is not None]
+                if dv_vals:
+                    vr = max(dv_vals)
+            elif isinstance(raw_dv, (list, tuple)):
+                dv_vals = [v for v in (finite_float(x) for x in raw_dv) if v is not None]
+                if dv_vals:
+                    vr = max(dv_vals)
         step = item.get("step")
         bits: list[str] = []
         if dig:
