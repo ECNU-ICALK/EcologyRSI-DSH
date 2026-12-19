@@ -6,7 +6,8 @@ task card (``hydrology.resopsus.reservoir@1`` predicting both catchment ``inflow
 controlled ``storage_mcm``), mass-balance solver (``hydrology.reservoir_balance@1``),
 water-balance diagnostic (``hydrology.water_balance@1``), standalone suite
 (``hydrology.resopsus.control@1``), and the balanced multi-domain / LODO flagship suites
-(``ecology.world_model.4domain@1`` and ``ecology.world_model.5domain@1``).
+(``ecology.world_model.4domain@2`` and ``ecology.world_model.5domain@2``, plus legacy
+``@1`` suites retained for historical parity).
 """
 
 from __future__ import annotations
@@ -25,6 +26,8 @@ SUITES = (
     HERE / "suites" / "reservoir_control.toml",
     HERE / "suites" / "world_model_4domain.toml",
     HERE / "suites" / "world_model_5domain.toml",
+    HERE / "suites" / "world_model_4domain_v2.toml",
+    HERE / "suites" / "world_model_5domain_v2.toml",
 )
 
 __all__ = ["DATASETS", "SUITES", "TASKS"]

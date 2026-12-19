@@ -49,11 +49,22 @@ OVERRIDE_CO2_THRESHOLD_PPM = 100.0
 # ---- psychrometrics (vectorized pure numpy) ---------------------------------
 
 
-def saturation_vapor_pressure_kpa(temp_c: np.ndarray) -> np.ndarray:
-    """Tetens saturation vapour pressure e_s(T) in kPa for temperature in degC."""
+_TETENS_MIN_TEMP_C = -100.0
+_TETENS_MAX_TEMP_C = 100.0
+
+
+def saturation_vapor_pressure_kpa(temp_c: np.ndarray | float) -> np.ndarray:
+    """Tetens saturation vapour pressure e_s(T) in kPa for temperature in degC.
+
+    Clips temperatures to ``[-100, 100]`` degC to avoid the numerical pole at
+    ``T = -237.3`` degC while preserving NaN propagation for non-finite inputs.
+    """
 
     t = np.asarray(temp_c, dtype=np.float64)
-    return 0.61078 * np.exp((17.27 * t) / (t + 237.3))
+    fin = np.isfinite(t)
+    safe_t = np.where(fin, np.clip(t, _TETENS_MIN_TEMP_C, _TETENS_MAX_TEMP_C), 20.0)
+    es = 0.61078 * np.exp((17.27 * safe_t) / (safe_t + 237.3))
+    return np.where(fin, es, np.nan)
 
 
 def vpd_from_t_rh(temp_c: np.ndarray, rh_pct: np.ndarray) -> np.ndarray:

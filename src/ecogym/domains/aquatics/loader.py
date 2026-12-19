@@ -18,6 +18,7 @@ Registers two loaders:
 
 from __future__ import annotations
 
+import bisect
 import csv
 import gzip
 import math
@@ -35,6 +36,7 @@ import numpy as np
 from ...data.frame import Frame
 from ...data.loaders import register_loader
 from ...data.spec import ColumnSpec, DatasetSpec
+from .._loader_utils import sorted_quantile as _sorted_quantile
 from .._nwp_utils import make_horizon_gatherer, synoptic_error_matrix
 from .._nwp_utils import sigmoid as _sigmoid
 
@@ -361,12 +363,17 @@ def normalize_usgs_site(site_id: str) -> str:
 # ---- Evaluation-only audit strata markers ------------------------------------
 
 
+_STORM_AUDIT_MIN_HISTORY = 48
+_EVENT_CHLA_MIN_HISTORY = 5
+
+
 def compute_storm_flow_flag(log1p_discharge: np.ndarray, steps: np.ndarray) -> np.ndarray:
-    """Evaluation-only hourly storm-flow vs baseflow marker (``1.0`` storm, ``0.0`` baseflow).
+    """Strictly causal hourly storm-flow vs baseflow audit marker (``1.0`` storm, ``0.0`` baseflow).
 
     Flags either a rapid 24-hour rising-limb discharge surge
     (``log1p_q(t) - min_{s in [t-24, t]} log1p_q(s) >= 0.35``) or a sustained high-flow
-    regime (``log1p_q(t) >= p85`` when finite discharge varies by more than 0.1).
+    regime exceeding the causal expanding 85th percentile of past finite discharge
+    (after ``_STORM_AUDIT_MIN_HISTORY`` finite observations with past range ``> 0.1``).
     """
 
     q = np.asarray(log1p_discharge, dtype=np.float64)
@@ -376,22 +383,27 @@ def compute_storm_flow_flag(log1p_discharge: np.ndarray, steps: np.ndarray) -> n
     fin = np.isfinite(q)
     if not np.any(fin):
         return out
-    fin_vals = q[fin]
-    q_range = float(np.max(fin_vals) - np.min(fin_vals))
-    high_thresh = float(np.percentile(fin_vals, 85.0)) if q_range > 0.1 else float("inf")
 
+    past_q: list[float] = []
     left = 0
     for idx in range(n):
         if not fin[idx]:
             continue
+        q_i = float(q[idx])
         cur_step = int(st[idx])
         while left < idx and int(st[left]) < cur_step - 24:
             left += 1
         window = q[left : idx + 1]
         win_fin = window[np.isfinite(window)]
-        surge = float(q[idx] - float(np.min(win_fin))) if win_fin.size > 0 else 0.0
-        is_storm = (surge >= 0.35) or (float(q[idx]) >= high_thresh)
+        surge = float(q_i - float(np.min(win_fin))) if win_fin.size > 0 else 0.0
+        high_thresh = (
+            _sorted_quantile(past_q, 0.85)
+            if len(past_q) >= _STORM_AUDIT_MIN_HISTORY and (past_q[-1] - past_q[0]) > 0.1
+            else float("inf")
+        )
+        is_storm = (surge >= 0.35) or (q_i >= high_thresh)
         out[idx] = 1.0 if is_storm else 0.0
+        bisect.insort(past_q, q_i)
     return out
 
 
@@ -399,35 +411,48 @@ def compute_aquatic_event_flag(
     water_temp: np.ndarray,
     dissolved_oxygen: np.ndarray,
     chlorophyll_a: np.ndarray | None = None,
+    steps: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Evaluation-only daily aquatic event marker (thermal jump, hypoxia/DO swing, or bloom)."""
+    """Strictly causal daily aquatic event audit marker (thermal jump, hypoxia/DO swing, or bloom).
+
+    Uses a causal expanding 85th percentile for chlorophyll blooms and, when ``steps`` is
+    provided, requires strictly consecutive daily steps (``steps[idx] - steps[idx - 1] == 1``)
+    before firing day-to-day temperature or dissolved-oxygen jump flags.
+    """
 
     t = np.asarray(water_temp, dtype=np.float64)
     do = np.asarray(dissolved_oxygen, dtype=np.float64)
     n = t.shape[0]
+    st = np.asarray(steps, dtype=np.int64) if steps is not None else None
+    if st is not None and st.shape[0] != n:
+        raise ValueError(f"steps length {st.shape[0]} does not match water_temp length {n}")
     out = np.full(n, np.nan, dtype=np.float64)
     chla = np.asarray(chlorophyll_a, dtype=np.float64) if chlorophyll_a is not None else None
-    chla_thresh = float("inf")
-    if chla is not None:
-        cfin = chla[np.isfinite(chla)]
-        if cfin.size >= 5 and (float(np.max(cfin)) - float(np.min(cfin))) > 1.0:
-            chla_thresh = max(15.0, float(np.percentile(cfin, 85.0)))
 
+    past_chla: list[float] = []
     for idx in range(n):
-        t_ok = np.isfinite(t[idx])
-        do_ok = np.isfinite(do[idx])
-        if not (t_ok or do_ok):
-            continue
-        event = False
-        if t_ok and idx > 0 and np.isfinite(t[idx - 1]) and abs(float(t[idx] - t[idx - 1])) >= 1.5:
-            event = True
-        if do_ok and float(do[idx]) < 5.0:
-            event = True
-        if do_ok and idx > 0 and np.isfinite(do[idx - 1]) and abs(float(do[idx] - do[idx - 1])) >= 1.0:
-            event = True
-        if chla is not None and np.isfinite(chla[idx]) and float(chla[idx]) >= chla_thresh:
-            event = True
-        out[idx] = 1.0 if event else 0.0
+        t_ok = bool(np.isfinite(t[idx]))
+        do_ok = bool(np.isfinite(do[idx]))
+        chla_val = float(chla[idx]) if (chla is not None and np.isfinite(chla[idx])) else None
+        if t_ok or do_ok:
+            is_consecutive = idx > 0 and (st is None or int(st[idx] - st[idx - 1]) == 1)
+            chla_thresh = (
+                max(15.0, _sorted_quantile(past_chla, 0.85))
+                if len(past_chla) >= _EVENT_CHLA_MIN_HISTORY and (past_chla[-1] - past_chla[0]) > 1.0
+                else float("inf")
+            )
+            event = False
+            if t_ok and is_consecutive and np.isfinite(t[idx - 1]) and abs(float(t[idx] - t[idx - 1])) >= 1.5:
+                event = True
+            if do_ok and float(do[idx]) < 5.0:
+                event = True
+            if do_ok and is_consecutive and np.isfinite(do[idx - 1]) and abs(float(do[idx] - do[idx - 1])) >= 1.0:
+                event = True
+            if chla_val is not None and chla_val >= chla_thresh:
+                event = True
+            out[idx] = 1.0 if event else 0.0
+        if chla_val is not None:
+            bisect.insort(past_chla, chla_val)
     return out
 
 
@@ -541,15 +566,15 @@ def generate_synoptic_nwp_vintages(
                 cycle_steps=cycle_steps, rho_cycle=rho_cycle, rho_time=0.75 if is_hourly else 0.65,
             )
             sigma = _lead_sigma(leads, 0.16 if is_hourly else 0.20, 0.90 if is_hourly else 0.80, max_ref)
+            # Fixed physical clear-sky envelope (1400 W/m^2 hourly, 500 W/m^2 daily mean) ensures
+            # strict slice-invariance with zero full-episode future-peak leakage.
             cap = 1400.0 if is_hourly else 500.0
-            env = max(float(np.nanmax(rad_obs)) * 1.15, 400.0 if not is_hourly else 950.0)
-            env = min(env, cap)
             day = np.isfinite(rad_obs) & (rad_obs > 1e-3)
-            k_obs = np.clip(np.where(day, rad_obs / env, 0.0), 0.02, 0.98)
+            k_obs = np.clip(np.where(day, rad_obs / cap, 0.0), 0.02, 0.98)
             z_obs = np.log(k_obs / (1.0 - k_obs))
             reg = 0.15 * np.minimum(1.0, leads / max_ref)
             k_nwp = _sigmoid((1.0 - reg) * z_obs + sigma * err)
-            pred = np.where(day, np.clip(k_nwp * env, 0.0, cap), 0.0)
+            pred = np.where(day, np.clip(k_nwp * cap, 0.0, cap), 0.0)
             vintages["nwp_solar_radiation"] = np.where(np.isfinite(rad_obs), pred, np.nan)
 
     if "nwp_wind_speed" in target_channels:
@@ -854,7 +879,9 @@ def read_parquet_row_groups(
                     else:
                         def_levels = None
                         n_present = p_cnt
-                    if enc in (2, 8):
+                    if n_present == 0:
+                        present = []
+                    elif enc in (2, 8):
                         assert dictionary is not None
                         bw = page_data[ppos]
                         ppos += 1
@@ -879,22 +906,27 @@ def read_parquet_row_groups(
                     is_comp = bool(dh.get(7, True))
                     dl_bytes = memoryview(page_raw[rl_len : rl_len + dl_len])
                     val_raw = page_raw[rl_len + dl_len :]
-                    val_data = memoryview(_decompress_parquet_page(val_raw, codec) if is_comp else val_raw)
                     if max_def > 0 and dl_len > 0:
                         def_levels, _ = _decode_rle_hybrid(dl_bytes, 0, dl_len, def_bw, p_cnt)
                         n_present = p_cnt - n_nulls
                     else:
                         def_levels = None
                         n_present = p_cnt
-                    if enc in (2, 8):
-                        assert dictionary is not None
-                        bw = val_data[0]
-                        idxs, _ = _decode_rle_hybrid(val_data, 1, len(val_data), bw, n_present)
-                        present = [dictionary[i] for i in idxs]
-                    elif enc == 0:
-                        present, _ = _decode_plain_values(val_data, 0, ptype, n_present)
+                    if n_present == 0:
+                        present = []
                     else:
-                        raise ImportError(f"Parquet V2 encoding {enc} requires 'pyarrow' or 'pandas'")
+                        val_data = memoryview(
+                            _decompress_parquet_page(val_raw, codec) if (is_comp and val_raw) else val_raw
+                        )
+                        if enc in (2, 8):
+                            assert dictionary is not None
+                            bw = val_data[0]
+                            idxs, _ = _decode_rle_hybrid(val_data, 1, len(val_data), bw, n_present)
+                            present = [dictionary[i] for i in idxs]
+                        elif enc == 0:
+                            present, _ = _decode_plain_values(val_data, 0, ptype, n_present)
+                        else:
+                            raise ImportError(f"Parquet V2 encoding {enc} requires 'pyarrow' or 'pandas'")
                     if def_levels is None:
                         vals.extend(present)
                     else:
@@ -1052,6 +1084,8 @@ def _convert_nwp_value(value: float, unit_hint: str, steps_per_day: int) -> floa
     if unit_hint == "temp" and value > 120.0:
         return value - KELVIN_OFFSET
     if unit_hint == "precip_flux":
+        if -1e-6 <= value < 0.0:
+            return 0.0
         return value * (3600.0 if steps_per_day >= 24 else 86400.0)
     return value
 
@@ -1828,7 +1862,7 @@ def load_neon_aquatics_panel(spec: DatasetSpec, root: Path) -> Frame:
         if "aquatic_event_flag" in out:
             chla_arr = out["chlorophyll_a"] if np.any(np.isfinite(out.get("chlorophyll_a", np.empty(0)))) else None
             out["aquatic_event_flag"] = compute_aquatic_event_flag(
-                out["water_temperature"], out["dissolved_oxygen"], chla_arr
+                out["water_temperature"], out["dissolved_oxygen"], chla_arr, steps=steps
             )
 
         kept = {name: arr for name, arr in out.items() if np.any(np.isfinite(arr))}

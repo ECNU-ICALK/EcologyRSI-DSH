@@ -143,8 +143,13 @@ def _integrate_inflow_volume_mcm(
             for idx in range(len(knots_h) - 1):
                 h_lo, h_hi = knots_h[idx], knots_h[idx + 1]
                 if h_lo <= day <= h_hi:
-                    w = float(day - h_lo) / float(h_hi - h_lo)
-                    q_day = (1.0 - w) * knots_q[idx] + w * knots_q[idx + 1]
+                    if day == h_hi:
+                        q_day = knots_q[idx + 1]
+                    elif day == h_lo:
+                        q_day = knots_q[idx]
+                    else:
+                        w = float(day - h_lo) / float(h_hi - h_lo)
+                        q_day = (1.0 - w) * knots_q[idx] + w * knots_q[idx + 1]
                     break
         total_q = total_q + q_day
     return SEC_PER_DAY_TO_MCM * total_q

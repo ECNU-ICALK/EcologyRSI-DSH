@@ -1,0 +1,63 @@
+# Balanced 4-Domain Ecological Control World Model @2 suite (Config A, N=8 train + native LODO holdouts).
+#
+# Preserves ecology.world_model.4domain@1 for historical parity while upgrading the microcosm
+# tasks to @2 physically well-disjoint train/holdout pools with pure OOD calibration_fit +
+# calibration_uq splits (zero shared physical wells, zero OOD treatment leakage under
+# check_suite_physical_isolation()).
+#
+# Equal 2-task representation across 4 ecological domains:
+#   - Greenhouse Climate Control (1h, 2 compartments)
+#   - Freshwater Microalgae Microcosm @2 (1d, 2 physically disjoint OOD factorial folds)
+#   - NEON Freshwater Aquatics Lakes (1d + 3D GEFS vintages, 2 sites)
+#   - ResOpsUS Reservoir Operations (1d + 3D NWP vintages, 2 cross-climate reservoirs)
+#
+# Holdout combines in-domain OOD sites across all 4 training domains PLUS two native
+# Leave-One-Domain-Out (LODO) zero-shot unseen domains:
+#   - Bioreactor Activated Sludge WWTP (`bioreactor.jena.aeration@1`, 1h)
+#   - USGS Hourly Continuous River (`aquatics.usgs.river@1`, 1h)
+id = "ecology.world_model.4domain@2"
+title = "四领域均衡生态控制世界模型 v2（Config A，8 训练 + 微宇宙 @2 物理孔隔离 + 原生 LODO 留出、符号秩检验）"
+repeats = 2
+notes = """
+Config A balanced 4-domain Ecological Control World Model @2 (N=8 train, exact signed-rank power,
+physically well-disjoint microcosm @2 pools with zero shared dev wells and zero OOD treatment overlap):
+Train (8 = 2 per domain): Greenhouse v2 (AiCU, Digilog), Microcosm @2 (B1_OOD_A, B2_OOD_A),
+NEON Lakes (NEON_BARC, NEON_CRAM), ResOpsUS Reservoirs (RES_SHASTA, RES_FONTANA).
+Holdout (10 = 8 in-domain OOD + 2 native LODO zero-shot unseen domains):
+Sonoma, Automatoes, physically disjoint Microcosm @2 (B1_OOD_B, B2_OOD_B), NEON_PRLA, NEON_TOOK,
+RES_FOLSOM, RES_HOOVER, plus LODO bioreactor.jena.aeration@1 (WWTP_JENA_MAIN) and
+LODO aquatics.usgs.river@1 (USGS_01463500).
+"""
+train = [
+    "greenhouse.agc2018.cucumber.control_climate@1",
+    "greenhouse.agc2019.tomato.control_climate@1:Digilog",
+    "microcosm.b1.control@2:B1_OOD_A",
+    "microcosm.b2.control@2:B2_OOD_A",
+    "aquatics.neon.lakes@1",
+    "aquatics.neon.lakes@1:NEON_CRAM",
+    "hydrology.resopsus.reservoir@1",
+    "hydrology.resopsus.reservoir@1:RES_FONTANA",
+]
+holdout = [
+    "greenhouse.agc2018.cucumber.control_climate@1:Sonoma",
+    "greenhouse.agc2019.tomato.control_climate@1:Automatoes",
+    "microcosm.b1.control@2:B1_OOD_B",
+    "microcosm.b2.control@2:B2_OOD_B",
+    "aquatics.neon.lakes@1:NEON_PRLA",
+    "aquatics.neon.lakes@1:NEON_TOOK",
+    "hydrology.resopsus.reservoir@1:RES_FOLSOM",
+    "hydrology.resopsus.reservoir@1:RES_HOOVER",
+    "bioreactor.jena.aeration@1",
+    "aquatics.usgs.river@1",
+]
+
+[gates]
+test = "signed_rank"
+min_delta = 0.005
+confidence = 0.95
+resamples = 2000
+task_cap = 0.03
+require_probes = true
+min_probe_pass_rate = 0.70
+probe_regression_tol = 0.02
+max_diagnostic_violation_rate = 0.05

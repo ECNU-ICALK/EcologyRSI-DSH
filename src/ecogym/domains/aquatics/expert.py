@@ -393,6 +393,12 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
 
     subset = data.take(rows)
     skipped_terms: list[dict[str, Any]] = []
+    future_op_counts: dict[tuple[str, str], int] = {}
+    for term_item in raw_terms:
+        if term_item["op"] in _FUTURE_OPS:
+            key_co = (term_item["col"], term_item["op"])
+            future_op_counts[key_co] = future_op_counts.get(key_co, 0) + 1
+    added_future: set[tuple[str, str, str | None]] = set()
 
     for term in raw_terms:
         op = term["op"]
@@ -495,10 +501,6 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
         if op in _FUTURE_OPS:
             col = term["col"]
             past_col = term.get("past_col")
-            if op == "future_step" and horizon == 1 and f"{col}:future_mean" in names:
-                continue
-            if op == "future_override" and horizon == season and f"{col}:future_step" in names:
-                continue
             if op == "future_mean":
                 raw_fut = _future_mean_raw(subset, col, horizon)
             elif op == "future_sum":
@@ -507,7 +509,9 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
                 raw_fut = _safe_future(subset, col, horizon)
             f_cov, f_std = _coverage_and_std(raw_fut)
             if f_cov < min_cov or f_std <= 1e-8:
-                skipped_terms.append({"op": op, "col": col, "reason": f"fut_cov={f_cov:.3f},std={f_std:.3e}"})
+                skipped_terms.append(
+                    {"op": op, "col": col, "past_col": past_col, "reason": f"fut_cov={f_cov:.3f},std={f_std:.3e}"}
+                )
                 continue
 
             fit_default = float(np.nanmedian(raw_fut))
@@ -516,6 +520,33 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
                 p0 = _safe_past(subset, ctx, past_col, 0)
                 p_cov, _ = _coverage_and_std(p0)
                 use_past = p_cov >= min_cov
+            eff_past = past_col if use_past else None
+
+            if (op, col, eff_past) in added_future:
+                skipped_terms.append({"op": op, "col": col, "past_col": past_col, "reason": "duplicate_effective_term"})
+                continue
+            if op == "future_step" and horizon == 1 and ("future_mean", col, eff_past) in added_future:
+                skipped_terms.append(
+                    {"op": op, "col": col, "past_col": past_col, "reason": "redundant_with_future_mean_at_h1"}
+                )
+                continue
+            if op == "future_mean" and horizon == 1 and ("future_step", col, eff_past) in added_future:
+                skipped_terms.append(
+                    {"op": op, "col": col, "past_col": past_col, "reason": "redundant_with_future_step_at_h1"}
+                )
+                continue
+            if (
+                op == "future_override"
+                and (horizon == season or season <= 1 or horizon > season or not use_past)
+                and (
+                    ("future_step", col, eff_past) in added_future
+                    or (horizon == 1 and ("future_mean", col, eff_past) in added_future)
+                )
+            ):
+                skipped_terms.append(
+                    {"op": op, "col": col, "past_col": past_col, "reason": "redundant_with_future_step_at_season"}
+                )
+                continue
 
             if op == "future_mean":
                 builder = _make_future_mean_builder(col, past_col, horizon, fit_default, clamp, use_past)
@@ -528,11 +559,21 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
 
             feat_fit = builder(subset, ctx)
             if float(np.std(feat_fit)) <= 1e-8:
-                skipped_terms.append({"op": op, "col": col, "reason": "zero_feature_variance"})
+                skipped_terms.append({"op": op, "col": col, "past_col": past_col, "reason": "zero_feature_variance"})
                 continue
-            names.append(f"{col}:{op}")
+            if future_op_counts.get((col, op), 0) > 1:
+                fname = f"{col}:{op}:{past_col}" if past_col is not None else f"{col}:{op}:raw"
+            else:
+                fname = f"{col}:{op}"
+            if fname in names:
+                suffix = 2
+                while f"{fname}#{suffix}" in names:
+                    suffix += 1
+                fname = f"{fname}#{suffix}"
+            names.append(fname)
             builders.append(builder)
             sign_specs.append((sign, prior_min))
+            added_future.add((op, col, eff_past))
 
     observed = labels[rows]
     anchor_vals = ctx.baseline(subset, cell.key)

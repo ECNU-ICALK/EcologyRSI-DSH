@@ -137,6 +137,7 @@ def build_open_meteo_url(
         "start_date": start_date,
         "end_date": end_date,
         "timezone": "UTC",
+        "wind_speed_unit": "ms",
     }
     if hourly:
         query["hourly"] = "temperature_2m,precipitation,shortwave_radiation"

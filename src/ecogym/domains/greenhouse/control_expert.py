@@ -470,6 +470,10 @@ CONTROL_PROFILE = register_solver(
 # ---- Declarative Greenhouse Psychrometrics Diagnostic -----------------------
 
 
+_THERMO_TEMP_MIN_C = -50.0
+_THERMO_TEMP_MAX_C = 100.0
+
+
 def _thermodynamic_rates(temp_c: np.ndarray, vpd_kpa: np.ndarray) -> dict[str, Any]:
     t = np.asarray(temp_c, dtype=np.float64)
     v = np.asarray(vpd_kpa, dtype=np.float64)
@@ -485,6 +489,8 @@ def _thermodynamic_rates(temp_c: np.ndarray, vpd_kpa: np.ndarray) -> dict[str, A
             "vpd_above_es_rate": nan,
             "rh_out_of_bounds_count": 0,
             "rh_out_of_bounds_rate": nan,
+            "temp_out_of_bounds_count": 0,
+            "temp_out_of_bounds_rate": nan,
             "violation_count": 0,
             "violation_rate": nan,
             "valid_rate": nan,
@@ -492,12 +498,13 @@ def _thermodynamic_rates(temp_c: np.ndarray, vpd_kpa: np.ndarray) -> dict[str, A
         }
     t_ok = t[ok]
     v_ok = v[ok]
+    temp_oob = (t_ok < _THERMO_TEMP_MIN_C) | (t_ok > _THERMO_TEMP_MAX_C)
     es = saturation_vapor_pressure_kpa(t_ok)
     below_zero = v_ok < -1e-9
     above_es = v_ok > (es + 1e-9)
     rh_imp = reconstruct_rh_from_t_vpd(t_ok, v_ok)
     rh_oob = (rh_imp < -1e-6) | (rh_imp > 100.0 + 1e-6)
-    viol = below_zero | above_es
+    viol = below_zero | above_es | temp_oob
     n_viol = int(np.count_nonzero(viol))
     return {
         "n": n,
@@ -507,6 +514,8 @@ def _thermodynamic_rates(temp_c: np.ndarray, vpd_kpa: np.ndarray) -> dict[str, A
         "vpd_above_es_rate": float(np.mean(above_es)),
         "rh_out_of_bounds_count": int(np.count_nonzero(rh_oob)),
         "rh_out_of_bounds_rate": float(np.mean(rh_oob)),
+        "temp_out_of_bounds_count": int(np.count_nonzero(temp_oob)),
+        "temp_out_of_bounds_rate": float(np.mean(temp_oob)),
         "violation_count": n_viol,
         "violation_rate": float(n_viol) / float(n),
         "valid_rate": 1.0 - float(n_viol) / float(n),
