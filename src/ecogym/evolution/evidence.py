@@ -65,6 +65,7 @@ from ..episodes.transcripts import session_threads
 from ..episodes.workspace import LOCAL_STAGE
 from ..kernel.canonical import finite_float, is_finite
 from ..kernel.ledger import Ledger
+from .ensemble import EVERY
 from .experience import build_experience_artifacts, episode_note_veracity_badge
 from .fold import SCORED_STATUSES, fold, round_episodes
 from .pareto import (
@@ -636,6 +637,8 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
             values = [_mean(inc_cell_map.get(task, {}).get(key, [])) for task in tasks]
             lines.append(f"| {key} | " + " | ".join(_signed(value) for value in values) + " |")
     averaged = [harness for harness in scores if (ensembles or {}).get(harness)]
+    if (ensembles or {}).get(EVERY):
+        averaged.append(EVERY)
     if averaged:
         lines += ["", "## 平均各回合的预报", "",
                   "同一版本在同一任务上的几个回合各自写程序。把它们在隐藏期上的预报逐时刻平均后的总分，括号里是回合数和"
@@ -646,7 +649,8 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
             row = [f"{_signed(item['score'])}（{item['n']} 个，单个 {_signed(item['mean'])}"
                    + (f"，另有 {item['left_out']} 个缺预报未计入" if item.get("left_out") else "") + "）"
                    if (item := ensembles[harness].get(task)) else "–" for task in tasks]
-            lines.append(f"| {names.get(harness, '')} `{harness[:12]}` | " + " | ".join(row) + " |")
+            label_cell = "全部版本" if harness == EVERY else f"{names.get(harness, '')} `{harness[:12]}`"
+            lines.append(f"| {label_cell} | " + " | ".join(row) + " |")
     finished = [round_ for round_ in view["rounds"] if round_["finished"] and round_["generation"] > 0]
     if finished:
         last = finished[-1]
@@ -787,13 +791,24 @@ def _collect_archive_task_cell_intel(
     if seed_digest:
         names_by_digest[seed_digest] = str(seed_info.get("name") or "seed")
 
-    # 1) Collect per-harness per-task episode scores & per-cell skills from records + fast-track/inline entries
-    ep_task_scores: dict[str, dict[str, list[float]]] = {}
-    ep_cell_scores: dict[str, dict[str, dict[str, list[float]]]] = {}
-    seen_eps: set[str] = set()
-    for round_ in view.get("rounds") or ():
-        if not isinstance(round_, Mapping):
+    # Skip superseded unfinished rounds (an aborted unfinished round at gen g when a later round exists at >= g)
+    raw_rounds = [r for r in (view.get("rounds") or ()) if isinstance(r, Mapping)]
+    active_rounds: list[Mapping[str, Any]] = []
+    for r_idx, rnd in enumerate(raw_rounds):
+        r_gen = int(rnd.get("generation") or 0)
+        if rnd.get("finished") is False and any(
+            int(later.get("generation") or 0) >= r_gen for later in raw_rounds[r_idx + 1:]
+        ):
             continue
+        active_rounds.append(rnd)
+
+    # 1) Collect per-harness per-task agent episode scores/cells separately from deduplicated fast-track replays
+    agent_task_scores: dict[str, dict[str, list[float]]] = {}
+    agent_cell_scores: dict[str, dict[str, dict[str, list[float]]]] = {}
+    fast_task_scores: dict[str, dict[str, float]] = {}
+    fast_cell_means: dict[str, dict[str, dict[str, float]]] = {}
+    seen_eps: set[str] = set()
+    for round_ in active_rounds:
         gen = int(round_.get("generation") or 0)
         for cand in round_.get("candidates") or ():
             if not isinstance(cand, Mapping):
@@ -815,13 +830,28 @@ def _collect_archive_task_cell_intel(
         for item in round_episodes(round_):
             if not isinstance(item, Mapping) or item.get("reused"):
                 continue
+            if item.get("fast_track"):
+                if item.get("status") not in SCORED_STATUSES:
+                    continue
+                if not score_usable(item.get("score_status"), item.get("score_rejudged")):
+                    continue
+                h_dig = str(item.get("harness") or "")
+                tid = str(item.get("task") or "")
+                sc = finite_float(item.get("score"))
+                if h_dig and tid and sc is not None:
+                    fast_task_scores.setdefault(h_dig, {})[tid] = sc
+                if h_dig and tid:
+                    c_map = _extract_cell_skill_map(item.get("cells"))
+                    if c_map:
+                        fast_cell_means.setdefault(h_dig, {})[tid] = dict(c_map)
+                continue
             ep_id = str(item.get("episode") or "")
             if ep_id and ep_id in seen_eps:
                 continue
             if ep_id:
                 seen_eps.add(ep_id)
             rec = rec_map.get(ep_id) if ep_id else None
-            if rec is not None and not item.get("fast_track"):
+            if rec is not None:
                 scored = rec.get("scored") if isinstance(rec.get("scored"), Mapping) else None
                 if not _entry_scored_usable(item, scored):
                     continue
@@ -830,12 +860,12 @@ def _collect_archive_task_cell_intel(
                 tid = str(item.get("task") or rec.get("task_id") or "")
                 sc = finite_float(scored.get("score"))
                 if h_dig and tid and sc is not None:
-                    ep_task_scores.setdefault(h_dig, {}).setdefault(tid, []).append(sc)
+                    agent_task_scores.setdefault(h_dig, {}).setdefault(tid, []).append(sc)
                 if h_dig and tid:
                     for ck, cval in _extract_cell_skill_map(scored.get("cells")).items():
-                        ep_cell_scores.setdefault(h_dig, {}).setdefault(tid, {}).setdefault(ck, []).append(cval)
+                        agent_cell_scores.setdefault(h_dig, {}).setdefault(tid, {}).setdefault(ck, []).append(cval)
                 continue
-            # Fast-track entry or synthetic fixture with inline score/cells directly on episode item
+            # Synthetic non-fast-track fixture with inline score/cells directly on episode item
             if item.get("status") not in SCORED_STATUSES:
                 continue
             if not score_usable(item.get("score_status"), item.get("score_rejudged")):
@@ -844,26 +874,32 @@ def _collect_archive_task_cell_intel(
             tid = str(item.get("task") or "")
             sc = finite_float(item.get("score"))
             if h_dig and tid and sc is not None:
-                ep_task_scores.setdefault(h_dig, {}).setdefault(tid, []).append(sc)
+                agent_task_scores.setdefault(h_dig, {}).setdefault(tid, []).append(sc)
             if h_dig and tid:
                 for ck, cval in _extract_cell_skill_map(item.get("cells")).items():
-                    ep_cell_scores.setdefault(h_dig, {}).setdefault(tid, {}).setdefault(ck, []).append(cval)
+                    agent_cell_scores.setdefault(h_dig, {}).setdefault(tid, {}).setdefault(ck, []).append(cval)
 
-    task_scores: dict[str, dict[str, float]] = {
+    agent_task_means: dict[str, dict[str, float]] = {
         h_dig: {tid: float(np.mean(vals)) for tid, vals in by_task.items() if vals}
-        for h_dig, by_task in ep_task_scores.items()
+        for h_dig, by_task in agent_task_scores.items()
     }
-    cell_means: dict[str, dict[str, dict[str, float]]] = {
+    agent_cell_means: dict[str, dict[str, dict[str, float]]] = {
         h_dig: {
             tid: {ck: float(np.mean(vals)) for ck, vals in by_cell.items() if vals}
             for tid, by_cell in by_task.items()
         }
-        for h_dig, by_task in ep_cell_scores.items()
+        for h_dig, by_task in agent_cell_scores.items()
     }
+    task_scores: dict[str, dict[str, float]] = {
+        h_dig: dict(by_task) for h_dig, by_task in fast_task_scores.items()
+    }
+    for h_dig, by_task in agent_task_means.items():
+        task_scores.setdefault(h_dig, {}).update(by_task)
 
     # 2) Fold candidate decision task absolutes, track version rows and chronological prior records
     version_rows: dict[str, dict[str, Any]] = {}
     decision_inc_tasks: dict[str, dict[str, float]] = {}
+    agent_dec_inc_tasks: dict[str, dict[str, float]] = {}
     # Chronological best task score strictly before generation g: prior_best_by_gen[g][tid]
     prior_best_by_gen: dict[int, dict[str, dict[str, Any]]] = {}
     running_best: dict[str, dict[str, Any]] = {}
@@ -874,12 +910,14 @@ def _collect_archive_task_cell_intel(
             running_best[tid] = {"label": seed_lbl, "digest": seed_digest, "score": sc, "generation": 0}
 
     ordered_rounds = sorted(
-        (r for r in (view.get("rounds") or ()) if isinstance(r, Mapping)),
+        active_rounds,
         key=lambda r: int(r.get("generation") or 0),
     )
     for round_ in ordered_rounds:
         gen = int(round_.get("generation") or 0)
         r_inc = str(round_.get("incumbent") or seed_digest or incumbent or "")
+        r_eps = round_episodes(round_)
+        round_is_pure_fast = bool(r_eps) and all(bool(e.get("fast_track")) for e in r_eps)
         if gen == 0:
             if r_inc and r_inc in task_scores:
                 inc_lbl = names_by_digest.get(r_inc) or r_inc[:12]
@@ -905,6 +943,7 @@ def _collect_archive_task_cell_intel(
             dec = cand.get("decision") if isinstance(cand.get("decision"), Mapping) else None
             if not dec:
                 continue
+            cand_is_ft = bool(cand.get("fast_track")) or round_is_pure_fast
             r_inc_lbl = names_by_digest.get(r_inc) or (r_inc[:12] if r_inc else "在任")
             for t_item in dec.get("tasks") or ():
                 if not isinstance(t_item, Mapping) or not t_item.get("task"):
@@ -914,6 +953,8 @@ def _collect_archive_task_cell_intel(
                 if inc_sc is not None:
                     if r_inc:
                         decision_inc_tasks.setdefault(r_inc, {})[tid] = inc_sc
+                        if not cand_is_ft:
+                            agent_dec_inc_tasks.setdefault(r_inc, {})[tid] = inc_sc
                     prev = prior_snap.get(tid)
                     if prev is None or inc_sc > prev["score"]:
                         prior_snap[tid] = {"label": r_inc_lbl, "digest": r_inc, "score": inc_sc, "generation": 0}
@@ -932,6 +973,7 @@ def _collect_archive_task_cell_intel(
                 promoted_in_round.add(c_dig)
             label = f"g{gen}{cname}" if cname else f"g{gen}"
             dec = cand.get("decision") if isinstance(cand.get("decision"), Mapping) else None
+            cand_is_ft = bool(cand.get("fast_track")) or round_is_pure_fast
             c_tasks: dict[str, float] = dict(task_scores.get(c_dig, {})) if c_dig else {}
             if dec:
                 for t_item in dec.get("tasks") or ():
@@ -941,6 +983,8 @@ def _collect_archive_task_cell_intel(
                     cand_sc = finite_float(t_item.get("candidate"))
                     if cand_sc is not None:
                         c_tasks[tid] = cand_sc
+                        if c_dig and not cand_is_ft:
+                            agent_task_means.setdefault(c_dig, {}).setdefault(tid, cand_sc)
             if c_dig and c_tasks:
                 task_scores.setdefault(c_dig, {}).update(c_tasks)
             row_key = c_dig or f"label:{label}"
@@ -967,6 +1011,7 @@ def _collect_archive_task_cell_intel(
             if not isinstance(st, Mapping):
                 continue
             st_num = st.get("stage", "")
+            st_is_ft = bool(st.get("fast_track")) or round_is_pure_fast
             rankings = {
                 str(r.get("name") or ""): r
                 for r in (st.get("ranking") or ())
@@ -989,19 +1034,24 @@ def _collect_archive_task_cell_intel(
                             if (cand_sc := finite_float(t_item.get("candidate"))) is not None:
                                 c_tasks[tid] = cand_sc
                 rk = rankings.get(cname) or {}
-                if isinstance(rk.get("tasks"), Mapping):
-                    for tid, raw_sc in rk["tasks"].items():
-                        if (sc_v := finite_float(raw_sc)) is not None:
-                            c_tasks.setdefault(str(tid), sc_v)
-                elif isinstance(rk.get("tasks"), Sequence) and not isinstance(rk.get("tasks"), (str, bytes)):
-                    for t_item in rk["tasks"]:
-                        if isinstance(t_item, Mapping) and t_item.get("task"):
-                            tid = str(t_item["task"])
-                            sc_v = finite_float(t_item.get("candidate", t_item.get("score")))
-                            if sc_v is not None:
-                                c_tasks.setdefault(tid, sc_v)
+                for rk_field in ("task_deltas", "tasks"):
+                    rk_val = rk.get(rk_field)
+                    if isinstance(rk_val, Mapping):
+                        for tid, raw_sc in rk_val.items():
+                            if (sc_v := finite_float(raw_sc)) is not None:
+                                c_tasks.setdefault(str(tid), sc_v)
+                    elif isinstance(rk_val, Sequence) and not isinstance(rk_val, (str, bytes)):
+                        for t_item in rk_val:
+                            if isinstance(t_item, Mapping) and t_item.get("task"):
+                                tid = str(t_item["task"])
+                                sc_v = finite_float(t_item.get("candidate", t_item.get("score")))
+                                if sc_v is not None:
+                                    c_tasks.setdefault(tid, sc_v)
                 if c_dig and c_tasks:
                     task_scores.setdefault(c_dig, {}).update(c_tasks)
+                    if not st_is_ft:
+                        for tid, sc_v in c_tasks.items():
+                            agent_task_means.setdefault(c_dig, {}).setdefault(tid, sc_v)
                 row_key = c_dig or f"label:{label}"
                 if c_tasks:
                     prev_row = version_rows.get(row_key)
@@ -1051,7 +1101,7 @@ def _collect_archive_task_cell_intel(
                     "is_incumbent": bool(c_dig == incumbent),
                     "is_relay": False,
                     "tasks": dict(tpl_task_scores[c_dig]),
-                    "ep_tasks": dict(task_scores.get(c_dig, {})),
+                    "ep_tasks": dict(agent_task_means.get(c_dig, {})),
                     "tpl_crashes": dict(tpl_crashes_by_digest.get(c_dig, {})),
                 }
         for st in round_.get("relay_stages") or ():
@@ -1074,12 +1124,18 @@ def _collect_archive_task_cell_intel(
                         "is_incumbent": bool(c_dig == incumbent),
                         "is_relay": True,
                         "tasks": dict(tpl_task_scores[c_dig]),
-                        "ep_tasks": dict(task_scores.get(c_dig, {})),
+                        "ep_tasks": dict(agent_task_means.get(c_dig, {})),
                         "tpl_crashes": dict(tpl_crashes_by_digest.get(c_dig, {})),
                     }
 
-    # Ensure incumbent task scores & row are populated from episodes or latest decision["tasks"][*]["incumbent"]
-    inc_tasks: dict[str, float] = dict(task_scores.get(incumbent, {})) if incumbent else {}
+    # Ensure incumbent task scores & row are populated from agent episodes (falling back to fast-track/decisions)
+    inc_agent_tasks: dict[str, float] = dict(agent_task_means.get(incumbent, {})) if incumbent else {}
+    if incumbent and incumbent in agent_dec_inc_tasks:
+        for tid, sc in agent_dec_inc_tasks[incumbent].items():
+            inc_agent_tasks.setdefault(tid, sc)
+    inc_tasks: dict[str, float] = dict(inc_agent_tasks) if inc_agent_tasks else (
+        dict(task_scores.get(incumbent, {})) if incumbent else {}
+    )
     if incumbent and incumbent in decision_inc_tasks:
         for tid, sc in decision_inc_tasks[incumbent].items():
             inc_tasks.setdefault(tid, sc)
@@ -1105,7 +1161,7 @@ def _collect_archive_task_cell_intel(
             "generation": 0,
             "is_incumbent": True,
             "tasks": dict(inc_tpl_tasks),
-            "ep_tasks": dict(inc_tasks),
+            "ep_tasks": dict(inc_agent_tasks),
             "tpl_crashes": {},
         }
         if (incumbent and inc_tpl_tasks)
@@ -1283,12 +1339,32 @@ def _collect_archive_task_cell_intel(
                 if (d_inc is not None and d_inc < -PER_TASK_CELL_DIAG_THRESHOLD) or (
                     d_glob is not None and d_glob < -PER_TASK_CELL_DIAG_THRESHOLD
                 ):
-                    cand_cells = cell_means.get(c_dig, {}).get(tid, {}) if c_dig else {}
-                    inc_cells = cell_means.get(r_inc, {}).get(tid, {}) if r_inc else {}
+                    r_eps_step4 = round_episodes(round_)
+                    cand_is_ft_s4 = bool(cand.get("fast_track")) or (
+                        bool(r_eps_step4) and all(bool(e.get("fast_track")) for e in r_eps_step4)
+                    ) or (bool(c_dig) and c_dig in fast_cell_means and c_dig not in agent_cell_means)
+
+                    def _pick_cells(
+                        dig: str, *, prefer_fast: bool = cand_is_ft_s4, _tid: str = tid
+                    ) -> dict[str, float]:
+                        if not dig:
+                            return {}
+                        if prefer_fast:
+                            return (
+                                fast_cell_means.get(dig, {}).get(_tid, {})
+                                or agent_cell_means.get(dig, {}).get(_tid, {})
+                            )
+                        return (
+                            agent_cell_means.get(dig, {}).get(_tid, {})
+                            or fast_cell_means.get(dig, {}).get(_tid, {})
+                        )
+
+                    cand_cells = _pick_cells(c_dig)
+                    inc_cells = _pick_cells(r_inc)
                     rec_dig = str(glob_rec["digest"]) if glob_rec else ""
                     rec_lbl = str(glob_rec["label"]) if glob_rec else ""
                     rec_differs_from_inc = bool(glob_rec and rec_dig != r_inc and (not c_dig or rec_dig != c_dig))
-                    rec_cells = cell_means.get(rec_dig, {}).get(tid, {}) if (rec_differs_from_inc and rec_dig) else {}
+                    rec_cells = _pick_cells(rec_dig) if (rec_differs_from_inc and rec_dig) else {}
 
                     inline_cells = _extract_cell_skill_map(
                         t_item.get("cells") if t_item.get("cells") is not None else inline_task_cells_top.get(tid)
@@ -1331,6 +1407,10 @@ def _collect_archive_task_cell_intel(
                 cand_regressions_by_key[(gen, cname)] = reg_items
                 if c_dig:
                     cand_regressions_by_digest[c_dig] = reg_items
+            else:
+                cand_regressions_by_key.pop((gen, cname), None)
+                if c_dig:
+                    cand_regressions_by_digest.pop(c_dig, None)
             if diag_items:
                 diag_items.sort(
                     key=lambda r: (
@@ -1339,6 +1419,8 @@ def _collect_archive_task_cell_intel(
                     )
                 )
                 cand_cell_diags_by_key[(gen, cname)] = diag_items
+            else:
+                cand_cell_diags_by_key.pop((gen, cname), None)
 
     return {
         "incumbent": incumbent,
@@ -2381,6 +2463,7 @@ def _causal_event_column(origins: Any, horizon: int) -> tuple[str, np.ndarray] |
 def render_local_residual_profile(
     local_evals: Mapping[str, Any] | None,
     season_by_task: Mapping[str, int] | None = None,
+    task_steps: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Zero-leakage physical regime & causal transition breakdown strictly from ``LOCAL_STAGE`` (calibration_uq).
 
@@ -2403,20 +2486,37 @@ def render_local_residual_profile(
         (2, "Q3 周期第3象限 [S/2, 3S/4)"),
         (3, "Q4 周期第4象限 [3S/4, S)"),
     )
+    step_by_task: dict[str, str] = {}
+    for tid, ev in local_evals.items():
+        st_obj = getattr(ev, "stage", None)
+        if st_obj is None or getattr(st_obj, "name", None) != LOCAL_STAGE:
+            continue
+        origins_obj = getattr(st_obj, "origins", None)
+        step_s = str(getattr(getattr(origins_obj, "_frame", None), "step", "") or "").strip()
+        if step_s:
+            step_by_task[str(tid)] = step_s
+    if task_steps:
+        for tid, raw_step in task_steps.items():
+            step_s = str(raw_step or "").strip()
+            if step_s:
+                step_by_task[str(tid)] = step_s
+    distinct_steps = {st for st in step_by_task.values() if st}
+    multi_unit = len(distinct_steps) > 1
+
     seen_seasons: set[int] = set()
     phase_vals: dict[int, list[float]] = {0: [], 1: [], 2: [], 3: []}
     phase_mse_shares: dict[int, list[float]] = {0: [], 1: [], 2: [], 3: []}
     phase_base_shares: dict[int, list[float]] = {0: [], 1: [], 2: [], 3: []}
-    jump_by_h: dict[int, list[float]] = {}
-    steady_by_h: dict[int, list[float]] = {}
-    jump_mse_by_h: dict[int, list[float]] = {}
-    high_rad_by_h: dict[int, list[float]] = {}
-    low_rad_by_h: dict[int, list[float]] = {}
-    high_rad_mse_by_h: dict[int, list[float]] = {}
-    event_on_by_h: dict[int, list[float]] = {}
-    event_off_by_h: dict[int, list[float]] = {}
-    event_mse_by_h: dict[int, list[float]] = {}
-    event_cols_by_h: dict[int, set[str]] = {}
+    jump_by_h: dict[HorizonKey, list[float]] = {}
+    steady_by_h: dict[HorizonKey, list[float]] = {}
+    jump_mse_by_h: dict[HorizonKey, list[float]] = {}
+    high_rad_by_h: dict[HorizonKey, list[float]] = {}
+    low_rad_by_h: dict[HorizonKey, list[float]] = {}
+    high_rad_mse_by_h: dict[HorizonKey, list[float]] = {}
+    event_on_by_h: dict[HorizonKey, list[float]] = {}
+    event_off_by_h: dict[HorizonKey, list[float]] = {}
+    event_mse_by_h: dict[HorizonKey, list[float]] = {}
+    event_cols_by_h: dict[HorizonKey, set[str]] = {}
 
     for task_id, ev in local_evals.items():
         stage = getattr(ev, "stage", None)
@@ -2451,11 +2551,13 @@ def render_local_residual_profile(
             except (KeyError, ValueError, TypeError):
                 rad_arr = None
 
+        task_step = step_by_task.get(str(task_id), "")
         event_cache: dict[int, tuple[str, np.ndarray] | None] = {}
         for c_idx, cell in enumerate(cells):
             if c_idx >= err_mat.shape[0]:
                 break
             h = int(getattr(cell, "horizon", 1))
+            hk: HorizonKey = f"{task_step}:{h}" if (multi_unit and task_step) else (f"step:{h}" if multi_unit else h)
             if origins is not None and h not in event_cache:
                 ev_hit = _causal_event_column(origins, h)
                 event_cache[h] = ev_hit if (ev_hit is not None and ev_hit[1].size == err_mat.shape[1]) else None
@@ -2502,11 +2604,11 @@ def render_local_residual_profile(
                     j_sk = _subset_skill(err, b_err, j_mask)
                     s_sk = _subset_skill(err, b_err, s_mask)
                     if j_sk is not None and s_sk is not None:
-                        jump_by_h.setdefault(h, []).append(j_sk)
-                        steady_by_h.setdefault(h, []).append(s_sk)
+                        jump_by_h.setdefault(hk, []).append(j_sk)
+                        steady_by_h.setdefault(hk, []).append(s_sk)
                         c_tot_sq = float(np.sum(err[c_fin] ** 2))
                         if c_tot_sq > 1e-12:
-                            jump_mse_by_h.setdefault(h, []).append(float(np.sum(err[j_mask] ** 2)) / c_tot_sq)
+                            jump_mse_by_h.setdefault(hk, []).append(float(np.sum(err[j_mask] ** 2)) / c_tot_sq)
 
             if rad_arr is not None:
                 r_fin = fin & np.isfinite(rad_arr)
@@ -2518,11 +2620,11 @@ def render_local_residual_profile(
                     hi_sk = _subset_skill(err, b_err, hi_mask)
                     lo_sk = _subset_skill(err, b_err, lo_mask)
                     if hi_sk is not None and lo_sk is not None:
-                        high_rad_by_h.setdefault(h, []).append(hi_sk)
-                        low_rad_by_h.setdefault(h, []).append(lo_sk)
+                        high_rad_by_h.setdefault(hk, []).append(hi_sk)
+                        low_rad_by_h.setdefault(hk, []).append(lo_sk)
                         r_tot_sq = float(np.sum(err[r_fin] ** 2))
                         if r_tot_sq > 1e-12:
-                            high_rad_mse_by_h.setdefault(h, []).append(float(np.sum(err[hi_mask] ** 2)) / r_tot_sq)
+                            high_rad_mse_by_h.setdefault(hk, []).append(float(np.sum(err[hi_mask] ** 2)) / r_tot_sq)
 
             ev_hit = event_cache.get(h)
             if ev_hit is not None:
@@ -2533,12 +2635,12 @@ def render_local_residual_profile(
                 on_sk = _subset_skill(err, b_err, on_mask)
                 off_sk = _subset_skill(err, b_err, off_mask)
                 if on_sk is not None and off_sk is not None:
-                    event_on_by_h.setdefault(h, []).append(on_sk)
-                    event_off_by_h.setdefault(h, []).append(off_sk)
-                    event_cols_by_h.setdefault(h, set()).add(ev_col)
+                    event_on_by_h.setdefault(hk, []).append(on_sk)
+                    event_off_by_h.setdefault(hk, []).append(off_sk)
+                    event_cols_by_h.setdefault(hk, set()).add(ev_col)
                     e_tot_sq = float(np.sum(err[e_fin] ** 2))
                     if e_tot_sq > 1e-12:
-                        event_mse_by_h.setdefault(h, []).append(float(np.sum(err[on_mask] ** 2)) / e_tot_sq)
+                        event_mse_by_h.setdefault(hk, []).append(float(np.sum(err[on_mask] ** 2)) / e_tot_sq)
 
     has_phase = any(phase_vals.values())
     if not has_phase and not jump_by_h and not high_rad_by_h and not event_on_by_h:
@@ -2590,7 +2692,7 @@ def render_local_residual_profile(
             "| 平稳段技能 (其余 75%) | 跃迁 − 平稳差值 | 跃迁段 MSE 占比 |",
             "|---|---:|---:|---:|---:|",
         ]
-        for h in sorted(jump_by_h):
+        for h in sorted(jump_by_h, key=_horizon_sort_key):
             jv = _mean(jump_by_h.get(h, []))
             sv = _mean(steady_by_h.get(h, []))
             diff_v = (jv - sv) if (jv is not None and sv is not None) else None
@@ -2604,7 +2706,7 @@ def render_local_residual_profile(
             "| 强 − 弱差值 | 起点强辐射段 MSE 占比 |",
             "|---|---:|---:|---:|---:|",
         ]
-        for h in sorted(high_rad_by_h):
+        for h in sorted(high_rad_by_h, key=_horizon_sort_key):
             hv = _mean(high_rad_by_h.get(h, []))
             lv = _mean(low_rad_by_h.get(h, []))
             diff_v = (hv - lv) if (hv is not None and lv is not None) else None
@@ -2618,7 +2720,7 @@ def render_local_residual_profile(
             "| 触发 − 常规差值 | 触发段 MSE 占比 | 指示列 |",
             "|---|---:|---:|---:|---:|---|",
         ]
-        for h in sorted(event_on_by_h):
+        for h in sorted(event_on_by_h, key=_horizon_sort_key):
             on_v = _mean(event_on_by_h.get(h, []))
             off_v = _mean(event_off_by_h.get(h, []))
             diff_v = (on_v - off_v) if (on_v is not None and off_v is not None) else None
@@ -2845,7 +2947,6 @@ def triage(
     """Zero-LLM failure triage, ACT skill/hook activation attribution, and HDA cost-efficiency metrics."""
 
     seen_eps: set[str] = set()
-    seen_fast: set[tuple[str, str, str]] = set()
     scored_items: list[tuple[dict[str, Any], dict[str, Any]]] = []
     fast_horizon_skills: dict[HorizonKey, list[float]] = {}
     fast_inc_horizon_skills: dict[HorizonKey, list[float]] = {}
@@ -2910,6 +3011,7 @@ def triage(
                 return f"step:{pk}"
         return pk
 
+    fast_latest: dict[tuple[str, str], Mapping[str, Any]] = {}
     for round_ in view.get("rounds") or ():
         for item in round_episodes(round_):
             if item.get("fast_track"):
@@ -2917,45 +3019,10 @@ def triage(
                     item.get("status") == "finished"
                     and score_usable(item.get("score_status"), item.get("score_rejudged"))
                 ):
-                    fkey = (str(item.get("episode") or ""), str(item.get("task") or ""), str(item.get("harness") or ""))
-                    if fkey not in seen_fast:
-                        seen_fast.add(fkey)
-                        if (
-                            item.get("harness") == incumbent
-                            and isinstance(item.get("seconds"), (int, float))
-                            and np.isfinite(item["seconds"])
-                        ):
-                            fast_inc_judge_secs.append(float(item["seconds"]))
-                        tid_s = str(item.get("task") or "")
-                        ep_step = str(item.get("step") or "").strip()
-                        raw_cells = item.get("cells") or ()
-                        raw_horizons = item.get("horizons") or {}
-                        if raw_cells:
-                            for cell in raw_cells:
-                                _, sep, h_str = str(cell.get("cell") or "").rpartition("@")
-                                skill = cell.get("skill")
-                                hk = _qualify_h(h_str, tid_s, ep_step) if sep else None
-                                if (
-                                    hk is not None
-                                    and isinstance(skill, (int, float))
-                                    and not isinstance(skill, bool)
-                                    and np.isfinite(skill)
-                                ):
-                                    fast_horizon_skills.setdefault(hk, []).append(float(skill))
-                                    if item.get("harness") == incumbent:
-                                        fast_inc_horizon_skills.setdefault(hk, []).append(float(skill))
-                        elif isinstance(raw_horizons, Mapping):
-                            for h_key, val in raw_horizons.items():
-                                hk = _qualify_h(h_key, tid_s, ep_step)
-                                if (
-                                    hk is not None
-                                    and isinstance(val, (int, float))
-                                    and not isinstance(val, bool)
-                                    and np.isfinite(val)
-                                ):
-                                    fast_horizon_skills.setdefault(hk, []).append(float(val))
-                                    if item.get("harness") == incumbent:
-                                        fast_inc_horizon_skills.setdefault(hk, []).append(float(val))
+                    h_dig = str(item.get("harness") or "")
+                    tid_s = str(item.get("task") or "")
+                    if h_dig and tid_s:
+                        fast_latest[(h_dig, tid_s)] = item
                 continue
             ep = item.get("episode")
             if not ep or ep in seen_eps:
@@ -2970,6 +3037,43 @@ def triage(
                     unconfirmed_judge += 1
                     continue
                 scored_items.append((item, record))
+
+    for (h_dig, tid_s), item in fast_latest.items():
+        if (
+            h_dig == incumbent
+            and isinstance(item.get("seconds"), (int, float))
+            and np.isfinite(item["seconds"])
+        ):
+            fast_inc_judge_secs.append(float(item["seconds"]))
+        ep_step = str(item.get("step") or "").strip()
+        raw_cells = item.get("cells") or ()
+        raw_horizons = item.get("horizons") or {}
+        if raw_cells:
+            for cell in raw_cells:
+                _, sep, h_str = str(cell.get("cell") or "").rpartition("@")
+                skill = cell.get("skill")
+                hk = _qualify_h(h_str, tid_s, ep_step) if sep else None
+                if (
+                    hk is not None
+                    and isinstance(skill, (int, float))
+                    and not isinstance(skill, bool)
+                    and np.isfinite(skill)
+                ):
+                    fast_horizon_skills.setdefault(hk, []).append(float(skill))
+                    if h_dig == incumbent:
+                        fast_inc_horizon_skills.setdefault(hk, []).append(float(skill))
+        elif isinstance(raw_horizons, Mapping):
+            for h_key, val in raw_horizons.items():
+                hk = _qualify_h(h_key, tid_s, ep_step)
+                if (
+                    hk is not None
+                    and isinstance(val, (int, float))
+                    and not isinstance(val, bool)
+                    and np.isfinite(val)
+                ):
+                    fast_horizon_skills.setdefault(hk, []).append(float(val))
+                    if h_dig == incumbent:
+                        fast_inc_horizon_skills.setdefault(hk, []).append(float(val))
 
     lines = [
         "# 病灶分诊、激活归因与效率分析（零 LLM 自动生成）",
@@ -3064,6 +3168,34 @@ def triage(
             f"（均值 {_mean(inc_judge_secs) or 0.0:.0f}s），接近超时红线且严重挤压每代 `screen_templates` 试错轮数；"
             "优先将单步预测改为尾部切片 `O(1)` 特征提取或降低在线重拟合频率。"
         )
+    def _latest_weak_cell_diag_lines() -> list[str]:
+        triage_intel = _collect_archive_task_cell_intel(view, records)
+        finished_pos_rounds = [
+            r for r in (view.get("rounds") or ())
+            if isinstance(r, Mapping) and r.get("finished") and int(r.get("generation") or 0) > 0
+        ]
+        if not finished_pos_rounds:
+            return []
+        latest_r = finished_pos_rounds[-1]
+        latest_gen = int(latest_r.get("generation") or 0)
+        latest_diag_blocks: list[str] = []
+        for cand in latest_r.get("candidates") or ():
+            if not isinstance(cand, Mapping):
+                continue
+            cname = str(cand.get("name") or "")
+            d_items = triage_intel["cand_cell_diags_by_key"].get((latest_gen, cname)) or ()
+            if d_items:
+                latest_diag_blocks.append(f"- 候选 `g{latest_gen}{cname}`：")
+                latest_diag_blocks.extend(_format_per_task_cell_diag_lines(d_items))
+        if not latest_diag_blocks:
+            return []
+        return [
+            f"### 最新代（第 {latest_gen} 代）分任务弱格退化诊断（防套件均值掩盖）",
+            "",
+            *latest_diag_blocks,
+            "",
+        ]
+
     if not scored_items:
         lines.append("（暂无已评分回合可供分诊。）")
         if fast_horizon_skills:
@@ -3083,7 +3215,8 @@ def triage(
                     f"| `h={h}` | {_signed(inc_v, 4)} | {_signed(all_v, 4)} | {len(fast_horizon_skills[h])} |"
                 )
             lines.append("")
-        lines += render_local_residual_profile(local_evals, season_by_task)
+        lines += _latest_weak_cell_diag_lines()
+        lines += render_local_residual_profile(local_evals, season_by_task, task_steps=step_by_task)
         return "\n".join(lines) + "\n"
 
     # (missed_gain, kind_tag, item, record, start_local, max_eval)
@@ -3227,31 +3360,8 @@ def triage(
             all_v = _mean(horizon_skills[h])
             lines.append(f"| `h={h}` | {_signed(inc_v, 4)} | {_signed(all_v, 4)} | {len(horizon_skills[h])} |")
         lines.append("")
-    triage_intel = _collect_archive_task_cell_intel(view, records)
-    finished_pos_rounds = [
-        r for r in (view.get("rounds") or ())
-        if isinstance(r, Mapping) and r.get("finished") and int(r.get("generation") or 0) > 0
-    ]
-    if finished_pos_rounds:
-        latest_r = finished_pos_rounds[-1]
-        latest_gen = int(latest_r.get("generation") or 0)
-        latest_diag_blocks: list[str] = []
-        for cand in latest_r.get("candidates") or ():
-            if not isinstance(cand, Mapping):
-                continue
-            cname = str(cand.get("name") or "")
-            d_items = triage_intel["cand_cell_diags_by_key"].get((latest_gen, cname)) or ()
-            if d_items:
-                latest_diag_blocks.append(f"- 候选 `g{latest_gen}{cname}`：")
-                latest_diag_blocks.extend(_format_per_task_cell_diag_lines(d_items))
-        if latest_diag_blocks:
-            lines += [
-                f"### 最新代（第 {latest_gen} 代）分任务弱格退化诊断（防套件均值掩盖）",
-                "",
-                *latest_diag_blocks,
-                "",
-            ]
-    lines += render_local_residual_profile(local_evals, season_by_task)
+    lines += _latest_weak_cell_diag_lines()
+    lines += render_local_residual_profile(local_evals, season_by_task, task_steps=step_by_task)
 
     # Section 2: ACT Skill & Hook Activation Attribution
     lines += ["## 2. 技能与钩子激活归因（ACT Attribution）", ""]
@@ -3662,6 +3772,11 @@ _CONFIG_PRIORITY_KEYS: tuple[str, ...] = (
     "seed",
 )
 _DIAG_PRIORITY_KEYS: tuple[str, ...] = (
+    "probe_pass_rate",
+    "masked_blend_diagnostic_violation_rate",
+    "eval_error",
+    "control_blind",
+    "blend_uq_score",
     "train_loss",
     "val_loss",
     "best_val_loss",
@@ -3695,6 +3810,8 @@ _DIAG_SKIP_KEYS: frozenset[str] = frozenset({
     "blend_pre_gain",
     "blend_uq_gain",
     "blend_wf_gain",
+    "blend_ref_digest",
+    "standalone_probe_note",
 })
 _HEX_TOKEN_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{8,64}(?![0-9a-fA-F])")
 MAX_MATERIALIZED_TRAINERS = 24
@@ -4270,6 +4387,7 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
     target.mkdir(parents=True, exist_ok=True)
     roles: dict[str, str] = {}
     ep_generations: dict[str, int] = {}
+    ep_harnesses: dict[str, str] = {}
     for round_ in view["rounds"]:
         gen = int(round_.get("generation") or 0)
         for stage in round_.get("relay_stages") or ():
@@ -4279,6 +4397,8 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                 role = "在任" if item["role"] == "incumbent" else f"接力候选 {item.get('candidate')}"
                 roles[item["episode"]] = f"第 {gen} 代接力阶段 {stage.get('stage')}，{role}"
                 ep_generations[item["episode"]] = gen
+                if item.get("harness"):
+                    ep_harnesses[item["episode"]] = str(item["harness"])
         for item in round_["episodes"]:
             # no episode: it raised before it could start. A fast-track entry (``fast:``) judged a template
             # without an agent and has no events. A reused incumbent entry belongs to its original generation.
@@ -4287,6 +4407,8 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             role = "在任" if item["role"] == "incumbent" else f"候选 {item.get('candidate')}"
             roles.setdefault(item["episode"], f"第 {gen} 代，{role}")
             ep_generations.setdefault(item["episode"], gen)
+            if item.get("harness"):
+                ep_harnesses.setdefault(item["episode"], str(item["harness"]))
     # a round names every attempt it made, and a ledger can lose an episode's events (on 2026-11-30 the live one
     # had been rewritten without them): an episode with no events of its own has nothing to show
     recorded = ledger.events_by_runs(list(roles))
@@ -4438,9 +4560,28 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                     (folder / "submission.diff").write_text(diff_text, encoding="utf-8")
                     hid_score = scored.get("score")
                     loc_score = _scored_local(record)
-                    # Only promote replacing submissions that did not severely collapse on hidden.
-                    if not (isinstance(loc_score, (int, float)) and isinstance(hid_score, (int, float))
-                            and (float(loc_score) - float(hid_score)) > OVERFIT_GAP):
+                    h_dig = str((record.get("harness") or {}).get("digest") or ep_harnesses.get(episode) or "")
+                    tid = str(record.get("task_id") or "")
+                    tpl_score = tpl_scores.get((h_dig, tid))
+                    hid_usable = (
+                        score_usable(scored.get("status"), scored.get("rejudged"))
+                        and isinstance(hid_score, (int, float))
+                        and not isinstance(hid_score, bool)
+                        and is_finite(hid_score)
+                    )
+                    not_overfit = not (
+                        hid_usable
+                        and isinstance(loc_score, (int, float))
+                        and not isinstance(loc_score, bool)
+                        and is_finite(loc_score)
+                        and (float(loc_score) - float(hid_score)) > OVERFIT_GAP
+                    )
+                    not_hidden_reg = tpl_score is None or (
+                        hid_usable and float(hid_score) >= float(tpl_score) - 0.005
+                    )
+                    # Only promote replacing submissions that have usable finite hidden scores, did not
+                    # severely collapse vs local, and did not regress against the hidden template baseline.
+                    if hid_usable and not_overfit and not_hidden_reg:
                         innovation_entries.append({
                             "episode": episode,
                             "generation": ep_generations.get(episode, 0),
@@ -4457,7 +4598,7 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                             "pre_delta": sel.get("pre_delta"),
                             "note": str((sub_rec or {}).get("note") or "").strip(),
                             "fallback_note": fallback_note,
-                            "hidden_delta": float(hid_score) if isinstance(hid_score, (int, float)) else None,
+                            "hidden_delta": float(hid_score),
                         })
         try:
             text = transcript(record, role=roles[episode])

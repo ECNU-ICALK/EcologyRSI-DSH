@@ -937,7 +937,7 @@ def apply_playbook_deltas(
                         else:
                             tgt_seen[rk] = dict(r)
                             extra_refs.append(dict(r))
-                    ov = _ref_stats(overlap_refs)
+                    ov = _ref_stats(overlap_refs, records_by_key=records_by_key)
                     ov_neu = max(0, len(overlap_refs) - ov["pos"] - ov["neg"] - ov["tradeoffs"])
                     tgt["helpful_count"] = int(tgt.get("helpful_count") or 0) + max(
                         0, int(entry.get("helpful_count") or 0) - ov["pos"]
@@ -956,7 +956,7 @@ def apply_playbook_deltas(
                         tgt_seen[rk] = dict(r)
                         direct_extra.append(dict(r))
                     if direct_extra:
-                        ds = _ref_stats(direct_extra)
+                        ds = _ref_stats(direct_extra, records_by_key=records_by_key)
                         tgt["helpful_count"] = int(tgt.get("helpful_count") or 0) + ds["pos"]
                         tgt["harmful_count"] = int(tgt.get("harmful_count") or 0) + ds["neg"]
                         tgt["neutral_count"] = int(tgt.get("neutral_count") or 0) + max(

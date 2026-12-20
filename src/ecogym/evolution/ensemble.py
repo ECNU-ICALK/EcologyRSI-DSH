@@ -245,13 +245,20 @@ def ensemble_scores(
     for (key, task), entries in groups.items():
         if key == EVERY and len({entry["harness"] for entry in entries}) < 2:
             continue
-        members = [item for item in map(member, entries) if item is not None]
-        complete = [item for item in members if np.isfinite(item.predicted).all()]
-        if len(complete) < 2:
+        loaded_pairs: list[tuple[str, Evaluation]] = []
+        for entry in entries:
+            ev = member(entry)
+            if ev is not None:
+                loaded_pairs.append((str(entry["harness"]), ev))
+        complete_pairs = [(h, ev) for h, ev in loaded_pairs if np.isfinite(ev.predicted).all()]
+        if len(complete_pairs) < 2:
             continue
+        if key == EVERY and len({h for h, _ in complete_pairs}) < 2:
+            continue
+        complete = [ev for _, ev in complete_pairs]
         found.setdefault(key, {})[task] = {"n": len(complete), "score": average(complete).score(),
                                            "mean": float(np.mean([item.score() for item in complete])),
-                                           "left_out": len(members) - len(complete)}
+                                           "left_out": len(loaded_pairs) - len(complete)}
     return found
 
 
@@ -294,7 +301,8 @@ def version_diversity(
     # average cleanly while stale pre-upgrade or unfinished-round replicates don't mix.
     # Also separately track template-direct hidden prediction entries (fast_track, scored_start, or
     # template_attribution stored predictions) so 50/50 blend analysis prefers template-direct truth.
-    by_ht_gen: dict[tuple[str, str], tuple[int, list[dict[str, Any]]]] = {}
+    agent_by_ht_gen: dict[tuple[str, str], tuple[int, list[dict[str, Any]]]] = {}
+    fallback_by_ht_gen: dict[tuple[str, str], tuple[int, list[dict[str, Any]]]] = {}
     tpl_by_ht_gen: dict[tuple[str, str], tuple[int, list[dict[str, Any]]]] = {}
     candidate_digests: set[str] = set()
     has_role_meta = False
@@ -339,7 +347,8 @@ def version_diversity(
                         candidate_digests.add(c_dig)
                         r_cands.add(c_dig)
         all_entries = round_episodes(round_)
-        per_ht: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        per_ht_agent: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        per_ht_fallback: dict[tuple[str, str], list[dict[str, Any]]] = {}
         per_ht_tpl: dict[tuple[str, str], list[dict[str, Any]]] = {}
         r_ep_digs: set[str] = set()
         for entry in all_entries:
@@ -360,10 +369,14 @@ def version_diversity(
                 and entry.get("predictions")
                 and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
             ):
-                per_ht.setdefault((h_dig, task_id), []).append(entry)
                 r_ep_digs.add(h_dig)
-                if entry.get("fast_track") or entry.get("scored_start"):
+                if entry.get("fast_track"):
+                    per_ht_fallback.setdefault((h_dig, task_id), []).append(entry)
                     per_ht_tpl.setdefault((h_dig, task_id), []).append(entry)
+                else:
+                    per_ht_agent.setdefault((h_dig, task_id), []).append(entry)
+                    if entry.get("scored_start"):
+                        per_ht_tpl.setdefault((h_dig, task_id), []).append(entry)
         # Also ingest any stored template-direct predictions attached to template_attribution arms
         attr_pools = [round_.get("template_attribution")] + [
             st.get("template_attribution")
@@ -395,16 +408,23 @@ def version_diversity(
                             "score_status": "ok",
                         }
                         per_ht_tpl.setdefault((h_dig, str(tid)), []).append(syn_entry)
-                        per_ht.setdefault((h_dig, str(tid)), []).append(syn_entry)
-        for key, items in per_ht.items():
-            prev = by_ht_gen.get(key)
+                        per_ht_fallback.setdefault((h_dig, str(tid)), []).append(syn_entry)
+        for key, items in per_ht_agent.items():
+            prev = agent_by_ht_gen.get(key)
             if prev is None or gen >= prev[0]:
-                by_ht_gen[key] = (gen, items)
+                agent_by_ht_gen[key] = (gen, items)
+        for key, items in per_ht_fallback.items():
+            prev = fallback_by_ht_gen.get(key)
+            if prev is None or gen >= prev[0]:
+                fallback_by_ht_gen[key] = (gen, items)
         for key, items in per_ht_tpl.items():
             prev = tpl_by_ht_gen.get(key)
             if prev is None or gen >= prev[0]:
                 tpl_by_ht_gen[key] = (gen, items)
         round_records.append((gen, round_idx, r_inc, r_adopted, r_final_cands, r_cands, r_ep_digs))
+
+    by_ht_gen: dict[tuple[str, str], tuple[int, list[dict[str, Any]]]] = dict(fallback_by_ht_gen)
+    by_ht_gen.update(agent_by_ht_gen)
 
     loaded: dict[str, Evaluation | None] = cache if cache is not None else {}
     reported_failures: set[str] = set()
@@ -554,7 +574,11 @@ def version_diversity(
             ep_stats = _pair_blend_stats(rep_evals.get(da, {}), rep_evals.get(db, {}))
             if tpl_stats is None and ep_stats is None:
                 continue
-            if tpl_stats is not None:
+            use_tpl_pair = tpl_stats is not None and (
+                ep_stats is None or int(tpl_stats["tasks"]) >= int(ep_stats["tasks"])
+            )
+            if use_tpl_pair:
+                assert tpl_stats is not None
                 row: dict[str, Any] = {
                     "a_digest": da,
                     "b_digest": db,
@@ -571,6 +595,8 @@ def version_diversity(
                     **ep_stats,
                     "eval_basis": "episode",
                 }
+                if tpl_stats is not None:
+                    row["template_blend"] = tpl_stats
             crashed_pair = [d for d in (da, db) if d in tpl_crashed and d != inc_digest]
             if crashed_pair:
                 disqualified_pairwise.append({
@@ -580,7 +606,8 @@ def version_diversity(
                 })
                 continue
             pairwise.append(row)
-            if tpl_stats is not None:
+            if use_tpl_pair:
+                assert tpl_stats is not None
                 template_direct_pairwise.append({
                     "a_digest": da,
                     "b_digest": db,

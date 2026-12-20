@@ -1590,7 +1590,7 @@ def _bootstrap_completed_discovery(
         _add(ev)
 
     best: dict[str, Any] | None = None
-    best_rank = (-1, -1)
+    best_rank = (-1, -1, -1)
     for sess in sessions:
         disc = _extract_reusable_discovery(sess, require_records=require_records)
         if disc is None:
@@ -1599,6 +1599,73 @@ def _bootstrap_completed_discovery(
         rank = (
             2 if status == "complete" else (1 if status == "partial" else 0),
             len(disc.get("records") or ()),
+            len(disc.get("search_leads") or ()),
+        )
+        if rank >= best_rank:
+            best = disc
+            best_rank = rank
+    return best
+
+
+def _round_completed_discovery(
+    view: Mapping[str, Any] | None,
+    generation: int,
+    *,
+    relay_stage: int | None = None,
+    require_records: bool = False,
+) -> dict[str, Any] | None:
+    """Return the strongest completed discovery already logged in an unfinished round/stage on resume."""
+
+    if not isinstance(view, Mapping):
+        return None
+    sessions: list[Mapping[str, Any]] = []
+    seen_ids: set[int] = set()
+
+    def _add(ev: Any) -> None:
+        if isinstance(ev, Mapping) and id(ev) not in seen_ids:
+            seen_ids.add(id(ev))
+            sessions.append(ev)
+
+    for rnd in view.get("rounds") or ():
+        if not isinstance(rnd, Mapping) or rnd.get("finished"):
+            continue
+        if int(rnd.get("generation") or -1) != int(generation):
+            continue
+        if relay_stage is not None:
+            for st in rnd.get("relay_stages") or ():
+                if not isinstance(st, Mapping) or int(st.get("stage") or -1) != int(relay_stage):
+                    continue
+                for earlier in st.get("earlier_evolvers") or ():
+                    _add(earlier)
+                for bev in st.get("beam_evolvers") or ():
+                    _add(bev)
+                _add(st.get("evolver"))
+        else:
+            for earlier in rnd.get("earlier_evolvers") or ():
+                _add(earlier)
+            for bev in rnd.get("beam_evolvers") or ():
+                _add(bev)
+            _add(rnd.get("evolver"))
+            for st in rnd.get("relay_stages") or ():
+                if not isinstance(st, Mapping):
+                    continue
+                for earlier in st.get("earlier_evolvers") or ():
+                    _add(earlier)
+                for bev in st.get("beam_evolvers") or ():
+                    _add(bev)
+                _add(st.get("evolver"))
+
+    best: dict[str, Any] | None = None
+    best_rank = (-1, -1, -1)
+    for sess in sessions:
+        disc = _extract_reusable_discovery(sess, require_records=require_records)
+        if disc is None:
+            continue
+        status = str(disc.get("status") or "").strip().lower()
+        rank = (
+            2 if status == "complete" else (1 if status == "partial" else 0),
+            len(disc.get("records") or ()),
+            len(disc.get("search_leads") or ()),
         )
         if rank >= best_rank:
             best = disc
@@ -3920,11 +3987,7 @@ class Evolution:
                 candidates=boot_cands,
                 timeouts=self.config.timeouts,
             )
-            boot_inherited = (
-                _bootstrap_completed_discovery(live_view, require_records=False)
-                if step > 1
-                else None
-            )
+            boot_inherited = _bootstrap_completed_discovery(live_view, require_records=False)
             outcome = self._run_evolver_session(
                 run_id,
                 1,
@@ -3936,7 +3999,7 @@ class Evolution:
                 starting_label=starting_label,
                 extra_archived=extra_archived or None,
                 extra_known=extra_known or None,
-                allow_discovery=(step == 1),
+                allow_discovery=(boot_inherited is None),
                 stage_tag=f"-boot{step}",
                 inherited_discovery=boot_inherited,
                 bootstrap_mode=True,
@@ -4781,11 +4844,51 @@ class Evolution:
         fresh_entries = [entry for entry in entries if not entry.get("reused")]
         _require_replies(fresh_entries or entries)
         if generation == 0:
+            gen0_raw_by_task: dict[str, list[dict[str, Any]]] = {}
+            for entry in entries:
+                if entry.get("role") == "incumbent" and usable(entry):
+                    gen0_raw_by_task.setdefault(str(entry.get("task") or ""), []).append(entry)
+            gen0_peers = _group_usable_task_peers(
+                [e for e in entries if isinstance(e, Mapping) and e.get("role") == "incumbent"],
+                harness=incumbent.digest,
+            )
+            gen0_pool: dict[str, list[dict[str, Any]]] = {}
+            with self._reuse_ledger([e for vals in gen0_raw_by_task.values() for e in vals]) as g0_ledger:
+                for tid, vals in gen0_raw_by_task.items():
+                    deg_ok = _filter_degenerate_arm_entries(vals, ledger=g0_ledger)
+                    if len(deg_ok) > 1:
+                        peers_t = gen0_peers.get(tid) or deg_ok
+                        healthy = [
+                            e for e in deg_ok
+                            if _episode_healthy_for_reuse(
+                                e, ledger=g0_ledger, check_crash_outlier=True, peers=peers_t
+                            )
+                        ]
+                        gen0_pool[tid] = healthy if healthy else deg_ok
+                    else:
+                        gen0_pool[tid] = deg_ok
+            gen0_task_means = [
+                sum(sc_vals) / len(sc_vals)
+                for task in self.tasks
+                if (
+                    sc_vals := [
+                        val
+                        for e in gen0_pool.get(task.id, ())
+                        if (val := finite_float(e.get("score"))) is not None
+                    ]
+                )
+            ]
+            gen0_inc_score = (
+                sum(gen0_task_means) / len(gen0_task_means)
+                if gen0_task_means and len(gen0_task_means) == len(self.tasks)
+                else None
+            )
             next_frontier = select_top_k_frontier(
                 state.frontier,
                 incumbent_digest=incumbent.digest,
                 incumbent_behavior=_safe_behavior(incumbent, incumbent.digest),
                 incumbent_label=str(view["seed"].get("name") or "seed"),
+                incumbent_score=gen0_inc_score,
                 generation=0,
                 round_episodes=entries,
                 beam_width=self.config.beam_width,
@@ -4795,7 +4898,10 @@ class Evolution:
                 "generation": 0, "incumbent": incumbent.digest, "adopted": None,
                 "outcome": "baseline", "frontier": next_frontier,
             })
-            self._record_template_attribution(run_id, generation, plan, jobs, entries, view)
+            self._record_template_attribution(
+                run_id, generation, plan, jobs, entries, view,
+                incumbent_pool=gen0_pool or None,
+            )
             return
         research = None
         if self.method_registry is not None:  # every relay stage's probes, not the last stage's alone
@@ -6804,7 +6910,9 @@ class Evolution:
         chosen_model = self._evolver_model_for(generation, view=view)
         seen = state.tried | {behavior_digest(incumbent)}
         prefer_tpl = bool(self._fast_track_note(generation, view))
-        boot_disc = _bootstrap_completed_discovery(view, require_records=True) if generation == 1 else None
+        boot_disc = _round_completed_discovery(view, generation, require_records=False)
+        if boot_disc is None and generation == 1:
+            boot_disc = _bootstrap_completed_discovery(view, require_records=True)
         propose_allow_disc = boot_disc is None
         if config.beam_width > 1 and config.candidates >= 2:
             resolved_parents = self._resolve_beam_parents(state.frontier, incumbent)
@@ -6982,16 +7090,15 @@ class Evolution:
                     extra_known[beh] = f"本代前序接力阶段候选 {cand.get('label') or cand.get('name')}"
         chosen_model = self._evolver_model_for(generation, relay_stage=stage, view=live_view)
         if stage == 1:
-            boot_disc = (
-                _bootstrap_completed_discovery(live_view, require_records=True)
-                if generation == 1
-                else None
-            )
-            stage_allow_discovery = boot_disc is None
-            inherited = boot_disc
+            inherited = _round_completed_discovery(live_view, generation, relay_stage=1, require_records=False)
+            if inherited is None and generation == 1:
+                inherited = _bootstrap_completed_discovery(live_view, require_records=True)
+            stage_allow_discovery = inherited is None
         else:
             stage_allow_discovery = False
             inherited = round_discovery(live_view["rounds"][-1]) if live_view["rounds"] else None
+            if inherited is None:
+                inherited = _round_completed_discovery(live_view, generation, require_records=False)
             if inherited is None and generation == 1:
                 inherited = _bootstrap_completed_discovery(live_view, require_records=True)
         stage_found: list[dict[str, Any]] = []

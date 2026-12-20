@@ -14,6 +14,7 @@ onto comparable absolute scores, AST model families, and error correlations, com
 from __future__ import annotations
 
 import ast
+import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -24,7 +25,7 @@ import numpy as np
 
 from ..data.spec import parse_step_seconds
 from ..episodes.judge import score_usable
-from ..episodes.models import ALL_MODEL_TOOLS, extract_model_tools_families
+from ..episodes.models import ALL_MODEL_TOOLS
 from ..kernel.canonical import finite_float
 from .fold import SCORED_STATUSES, round_episodes
 
@@ -610,6 +611,76 @@ def _is_private_name(name: str) -> bool:
     return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
 
 
+def _extract_target_names(target: ast.AST, out: set[str]) -> None:
+    if isinstance(target, ast.Name):
+        out.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _extract_target_names(elt, out)
+    elif isinstance(target, ast.Starred):
+        _extract_target_names(target.value, out)
+
+
+def _function_local_shadowed_names(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Return parameter and locally bound variable names in ``fn_node`` (excluding ``global`` declarations)."""
+
+    bound: set[str] = set()
+    args = fn_node.args
+    for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+        bound.add(arg.arg)
+    if args.vararg is not None:
+        bound.add(args.vararg.arg)
+    if args.kwarg is not None:
+        bound.add(args.kwarg.arg)
+
+    globals_decl: set[str] = set()
+
+    def _walk_scope(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+            return
+        if isinstance(node, ast.Lambda):
+            return
+        if isinstance(node, ast.Global):
+            globals_decl.update(node.names)
+            return
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                _extract_target_names(tgt, bound)
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign, ast.For, ast.AsyncFor)):
+            _extract_target_names(node.target, bound)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    _extract_target_names(item.optional_vars, bound)
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name:
+                bound.add(node.name)
+        elif isinstance(node, ast.NamedExpr):
+            _extract_target_names(node.target, bound)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name != "*":
+                    bound.add((alias.asname or alias.name).split(".")[0])
+        elif isinstance(node, ast.Delete):
+            for tgt in node.targets:
+                _extract_target_names(tgt, bound)
+        elif (
+            (hasattr(ast, "MatchAs") and isinstance(node, ast.MatchAs) and node.name)
+            or (hasattr(ast, "MatchStar") and isinstance(node, ast.MatchStar) and node.name)
+        ):
+            bound.add(node.name)
+        elif hasattr(ast, "MatchMapping") and isinstance(node, ast.MatchMapping) and node.rest:
+            bound.add(node.rest)
+        for child in ast.iter_child_nodes(node):
+            _walk_scope(child)
+
+    for st in fn_node.body:
+        _walk_scope(st)
+    bound -= globals_decl
+    return bound
+
+
 def collect_live_ast_modules(
     trees: Sequence[ast.Module],
 ) -> list[tuple[ast.Module, dict[str, Any], list[ast.AST]]]:
@@ -617,57 +688,57 @@ def collect_live_ast_modules(
 
     Across all provided module ASTs, evaluates unambiguous module-level scalar/dict constants (such as
     ``CONFIG = {"use_trees": False, "tsfm_model": None}`` or ``TREE_BLEND = 0.0``), skips statically dead
-    branches, and performs cross-file fixed-point reachability over private helpers (``_helper``) and
-    non-protocol helper methods on Predictor classes (classes defining both ``fit`` and ``forecast``).
+    branches, respects function-scope shadowing of module constants, and performs cross-file fixed-point
+    reachability over private helpers (``_helper``) and non-protocol helper methods on Predictor classes
+    (classes defining both ``fit`` and ``forecast``).
     """
 
     const_envs = [_extract_module_constants(tree) for tree in trees]
     live_nodes_per_tree: list[list[ast.AST]] = [[] for _ in trees]
     global_refs: set[str] = set()
-    # name -> list of (tree_index, def_node, is_class)
-    deferred: dict[str, list[tuple[int, ast.AST, bool]]] = {}
+    # name -> list of (tree_index, def_node, is_class, enclosing_env)
+    deferred: dict[str, list[tuple[int, ast.AST, bool, Mapping[str, Any]]]] = {}
 
-    def _visit_expr_or_node(node: ast.AST, tree_idx: int) -> None:
-        env = const_envs[tree_idx]
+    def _visit_expr_or_node(node: ast.AST, tree_idx: int, env: Mapping[str, Any]) -> None:
         out = live_nodes_per_tree[tree_idx]
         if isinstance(node, ast.If):
             out.append(node)
-            _visit_expr_or_node(node.test, tree_idx)
+            _visit_expr_or_node(node.test, tree_idx, env)
             tv = _eval_truthiness(node.test, env)
             if tv is False:
-                _visit_stmts(node.orelse, tree_idx)
+                _visit_stmts(node.orelse, tree_idx, env)
             elif tv is True:
-                _visit_stmts(node.body, tree_idx)
+                _visit_stmts(node.body, tree_idx, env)
             else:
-                _visit_stmts(node.body, tree_idx)
-                _visit_stmts(node.orelse, tree_idx)
+                _visit_stmts(node.body, tree_idx, env)
+                _visit_stmts(node.orelse, tree_idx, env)
             return
         if isinstance(node, ast.IfExp):
             out.append(node)
-            _visit_expr_or_node(node.test, tree_idx)
+            _visit_expr_or_node(node.test, tree_idx, env)
             tv = _eval_truthiness(node.test, env)
             if tv is False:
-                _visit_expr_or_node(node.orelse, tree_idx)
+                _visit_expr_or_node(node.orelse, tree_idx, env)
             elif tv is True:
-                _visit_expr_or_node(node.body, tree_idx)
+                _visit_expr_or_node(node.body, tree_idx, env)
             else:
-                _visit_expr_or_node(node.body, tree_idx)
-                _visit_expr_or_node(node.orelse, tree_idx)
+                _visit_expr_or_node(node.body, tree_idx, env)
+                _visit_expr_or_node(node.orelse, tree_idx, env)
             return
         if isinstance(node, ast.While):
             out.append(node)
-            _visit_expr_or_node(node.test, tree_idx)
+            _visit_expr_or_node(node.test, tree_idx, env)
             tv = _eval_truthiness(node.test, env)
             if tv is False:
-                _visit_stmts(node.orelse, tree_idx)
+                _visit_stmts(node.orelse, tree_idx, env)
             else:
-                _visit_stmts(node.body, tree_idx)
-                _visit_stmts(node.orelse, tree_idx)
+                _visit_stmts(node.body, tree_idx, env)
+                _visit_stmts(node.orelse, tree_idx, env)
             return
         if isinstance(node, ast.BoolOp):
             out.append(node)
             for val in node.values:
-                _visit_expr_or_node(val, tree_idx)
+                _visit_expr_or_node(val, tree_idx, env)
                 tv = _eval_truthiness(val, env)
                 if isinstance(node.op, ast.And) and tv is False:
                     break
@@ -675,16 +746,32 @@ def collect_live_ast_modules(
                     break
             return
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            # Nested inner functions inside live code are walked immediately
+            # Nested inner functions inside live code are walked immediately with scoped env
             out.append(node)
             for dec in node.decorator_list:
-                _visit_expr_or_node(dec, tree_idx)
+                _visit_expr_or_node(dec, tree_idx, env)
             for dft in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
-                _visit_expr_or_node(dft, tree_idx)
-            _visit_stmts(node.body, tree_idx)
+                _visit_expr_or_node(dft, tree_idx, env)
+            shadowed = _function_local_shadowed_names(node)
+            body_env = {k: v for k, v in env.items() if k not in shadowed} if shadowed else env
+            _visit_stmts(node.body, tree_idx, body_env)
+            return
+        if isinstance(node, ast.Lambda):
+            out.append(node)
+            for dft in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
+                _visit_expr_or_node(dft, tree_idx, env)
+            lam_params: set[str] = {
+                arg.arg for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+            }
+            if node.args.vararg is not None:
+                lam_params.add(node.args.vararg.arg)
+            if node.args.kwarg is not None:
+                lam_params.add(node.args.kwarg.arg)
+            body_env = {k: v for k, v in env.items() if k not in lam_params} if lam_params else env
+            _visit_expr_or_node(node.body, tree_idx, body_env)
             return
         if isinstance(node, ast.ClassDef):
-            _visit_class_def(node, tree_idx)
+            _visit_class_def(node, tree_idx, env)
             return
         out.append(node)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
@@ -701,32 +788,31 @@ def collect_live_ast_modules(
         ):
             global_refs.add(node.args[1].value)
         for child in ast.iter_child_nodes(node):
-            _visit_expr_or_node(child, tree_idx)
+            _visit_expr_or_node(child, tree_idx, env)
 
-    def _visit_stmts(stmts: Sequence[ast.stmt], tree_idx: int) -> None:
-        env = const_envs[tree_idx]
+    def _visit_stmts(stmts: Sequence[ast.stmt], tree_idx: int, env: Mapping[str, Any]) -> None:
         for st in stmts:
             if isinstance(st, ast.If):
                 tv = _eval_truthiness(st.test, env)
-                _visit_expr_or_node(st, tree_idx)
+                _visit_expr_or_node(st, tree_idx, env)
                 if tv is True and _stmt_terminates(st.body):
                     break
                 if tv is False and _stmt_terminates(st.orelse):
                     break
                 continue
-            _visit_expr_or_node(st, tree_idx)
+            _visit_expr_or_node(st, tree_idx, env)
             if isinstance(st, _TERMINATING_STMTS):
                 break
 
-    def _visit_class_def(cls_node: ast.ClassDef, tree_idx: int) -> None:
+    def _visit_class_def(cls_node: ast.ClassDef, tree_idx: int, env: Mapping[str, Any]) -> None:
         out = live_nodes_per_tree[tree_idx]
         out.append(cls_node)
         for dec in cls_node.decorator_list:
-            _visit_expr_or_node(dec, tree_idx)
+            _visit_expr_or_node(dec, tree_idx, env)
         for base in cls_node.bases:
-            _visit_expr_or_node(base, tree_idx)
+            _visit_expr_or_node(base, tree_idx, env)
         for kw in cls_node.keywords:
-            _visit_expr_or_node(kw.value, tree_idx)
+            _visit_expr_or_node(kw.value, tree_idx, env)
         method_names = {
             st.name for st in cls_node.body if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
@@ -740,33 +826,34 @@ def collect_live_ast_modules(
                     else not _is_private_name(st.name)
                 )
                 if is_root:
-                    _visit_expr_or_node(st, tree_idx)
+                    _visit_expr_or_node(st, tree_idx, env)
                 else:
-                    deferred.setdefault(st.name, []).append((tree_idx, st, False))
+                    deferred.setdefault(st.name, []).append((tree_idx, st, False, env))
             elif isinstance(st, ast.ClassDef) and _is_private_name(st.name):
-                deferred.setdefault(st.name, []).append((tree_idx, st, True))
+                deferred.setdefault(st.name, []).append((tree_idx, st, True, env))
             else:
-                _visit_expr_or_node(st, tree_idx)
+                _visit_expr_or_node(st, tree_idx, env)
 
     # Seed pass: module top-level statements + public/protocol roots
     for tree_idx, tree in enumerate(trees):
+        mod_env = const_envs[tree_idx]
         live_nodes_per_tree[tree_idx].append(tree)
         for st in tree.body:
             if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)) and _is_private_name(st.name):
-                deferred.setdefault(st.name, []).append((tree_idx, st, False))
+                deferred.setdefault(st.name, []).append((tree_idx, st, False, mod_env))
             elif isinstance(st, ast.ClassDef) and _is_private_name(st.name):
-                deferred.setdefault(st.name, []).append((tree_idx, st, True))
+                deferred.setdefault(st.name, []).append((tree_idx, st, True, mod_env))
             elif isinstance(st, ast.ClassDef):
-                _visit_class_def(st, tree_idx)
+                _visit_class_def(st, tree_idx, mod_env)
             elif isinstance(st, ast.If):
-                tv = _eval_truthiness(st.test, const_envs[tree_idx])
-                _visit_expr_or_node(st, tree_idx)
+                tv = _eval_truthiness(st.test, mod_env)
+                _visit_expr_or_node(st, tree_idx, mod_env)
                 if tv is True and _stmt_terminates(st.body):
                     break
                 if tv is False and _stmt_terminates(st.orelse):
                     break
             else:
-                _visit_expr_or_node(st, tree_idx)
+                _visit_expr_or_node(st, tree_idx, mod_env)
 
     # Fixed-point reachability over deferred private/helper functions, methods, and classes
     changed = True
@@ -777,16 +864,191 @@ def collect_live_ast_modules(
             if not pending:
                 continue
             changed = True
-            for tree_idx, def_node, is_cls in pending:
+            for tree_idx, def_node, is_cls, def_env in pending:
                 if is_cls and isinstance(def_node, ast.ClassDef):
-                    _visit_class_def(def_node, tree_idx)
+                    _visit_class_def(def_node, tree_idx, def_env)
                 else:
-                    _visit_expr_or_node(def_node, tree_idx)
+                    _visit_expr_or_node(def_node, tree_idx, def_env)
 
     return [
         (tree, const_envs[idx], live_nodes_per_tree[idx])
         for idx, tree in enumerate(trees)
     ]
+
+
+def collect_live_template_py_files(
+    template_dir: Path | None,
+    *,
+    max_bytes: int = 300_000,
+) -> list[tuple[Path, ast.Module]]:
+    """Parse non-``ecotk`` ``template/*.py`` and transitively follow live AST imports into non-``backtest.py``
+    ``template/ecotk/*.py`` helper modules.
+
+    Barrel ``ecotk/__init__.py`` re-exports are expanded selectively for the imported symbol names so
+    ``from ecotk import lag`` pulls in ``ecotk/features.py`` without dragging in unused ``ecotk/models.py``.
+    """
+
+    if template_dir is None or not template_dir.is_dir():
+        return []
+    scan_dir = (template_dir / "template") if (template_dir / "template").is_dir() else template_dir
+    root_files = sorted(
+        p for p in scan_dir.rglob("*.py")
+        if p.is_file() and not p.is_symlink() and "ecotk" not in p.relative_to(scan_dir).parts
+    )
+    if not root_files:
+        return []
+
+    def _parse(path: Path) -> ast.Module | None:
+        try:
+            src = path.read_text(encoding="utf-8", errors="replace")[:max_bytes]
+            return ast.parse(src, filename=path.name)
+        except (OSError, SyntaxError):
+            return None
+
+    def _resolve_ecotk(parts: tuple[str, ...]) -> Path | None:
+        if not parts or parts[0] != "ecotk":
+            return None
+        if parts == ("ecotk", "backtest"):
+            return None
+        cand_py = scan_dir.joinpath(*parts[:-1], f"{parts[-1]}.py")
+        if cand_py.is_file() and not cand_py.is_symlink():
+            try:
+                if cand_py.relative_to(scan_dir) != Path("ecotk/backtest.py"):
+                    return cand_py
+            except ValueError:
+                return None
+        cand_pkg = scan_dir.joinpath(*parts, "__init__.py")
+        if cand_pkg.is_file() and not cand_pkg.is_symlink():
+            return cand_pkg
+        return None
+
+    def _defines_any_symbol(tree: ast.Module, syms: set[str]) -> bool:
+        for st in tree.body:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and st.name in syms:
+                return True
+            if isinstance(st, ast.Assign):
+                names: set[str] = set()
+                for tgt in st.targets:
+                    _extract_target_names(tgt, names)
+                if names & syms:
+                    return True
+            elif isinstance(st, ast.AnnAssign):
+                names = set()
+                _extract_target_names(st.target, names)
+                if names & syms:
+                    return True
+        return False
+
+    parsed_by_path: dict[Path, ast.Module] = {}
+    for p in root_files:
+        tree = _parse(p)
+        if tree is not None:
+            parsed_by_path[p] = tree
+
+    # For ecotk/**/__init__.py: None = full/wildcard import; set[str] = specific requested symbols.
+    init_requests: dict[Path, set[str] | None] = {}
+    explicit_files: set[Path] = set(parsed_by_path)
+
+    for _ in range(32):
+        ordered_paths = sorted(parsed_by_path)
+        live_results = collect_live_ast_modules([parsed_by_path[p] for p in ordered_paths])
+        changed = False
+
+        def _mark_target(target: Path, *, req_sym: str | None = None, wildcard: bool = False) -> None:
+            nonlocal changed
+            if target.name == "__init__.py" and "ecotk" in target.relative_to(scan_dir).parts:
+                if wildcard:
+                    if target not in init_requests or init_requests[target] is not None:
+                        init_requests[target] = None
+                        changed = True
+                elif req_sym is not None:
+                    cur = init_requests.get(target)
+                    if target not in init_requests:
+                        init_requests[target] = {req_sym}
+                        changed = True
+                    elif cur is not None and req_sym not in cur:
+                        cur.add(req_sym)
+                        changed = True
+            else:
+                explicit_files.add(target)
+            if target not in parsed_by_path:
+                parsed = _parse(target)
+                if parsed is not None:
+                    parsed_by_path[target] = parsed
+                    changed = True
+
+        for path, (_tree, _env, live_nodes) in zip(ordered_paths, live_results, strict=True):
+            rel = path.relative_to(scan_dir)
+            pkg_parts = rel.parts[:-1]
+            is_selective_init = (
+                path.name == "__init__.py"
+                and "ecotk" in rel.parts
+                and path in init_requests
+                and init_requests[path] is not None
+            )
+            allowed_syms = init_requests.get(path) if is_selective_init else None
+
+            for node in live_nodes:
+                if isinstance(node, ast.Import):
+                    if allowed_syms is not None:
+                        matched = any((al.asname or al.name.split(".")[0]) in allowed_syms for al in node.names)
+                        if not matched:
+                            continue
+                    for alias in node.names:
+                        mod_parts = tuple(part for part in alias.name.split(".") if part)
+                        if not mod_parts or mod_parts[0] != "ecotk":
+                            continue
+                        target = _resolve_ecotk(mod_parts)
+                        if target is not None:
+                            _mark_target(target, wildcard=True)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level == 0:
+                        mod_parts = tuple(part for part in (node.module or "").split(".") if part)
+                    else:
+                        up = node.level - 1
+                        if up > len(pkg_parts):
+                            continue
+                        base = pkg_parts[: len(pkg_parts) - up]
+                        tail = tuple(part for part in (node.module or "").split(".") if part)
+                        mod_parts = (*base, *tail)
+                    if not mod_parts or mod_parts[0] != "ecotk":
+                        continue
+                    if allowed_syms is not None:
+                        matched_aliases = [
+                            al for al in node.names
+                            if al.name == "*" or (al.asname or al.name) in allowed_syms
+                        ]
+                        if not matched_aliases:
+                            continue
+                    else:
+                        matched_aliases = list(node.names)
+                    for alias in matched_aliases:
+                        if alias.name == "*":
+                            target = _resolve_ecotk(mod_parts)
+                            if target is not None:
+                                _mark_target(target, wildcard=True)
+                            continue
+                        sub_target = _resolve_ecotk((*mod_parts, alias.name))
+                        if sub_target is not None:
+                            _mark_target(sub_target, wildcard=True)
+                        else:
+                            mod_target = _resolve_ecotk(mod_parts)
+                            if mod_target is not None:
+                                _mark_target(mod_target, req_sym=alias.name)
+        if not changed:
+            break
+
+    result: list[tuple[Path, ast.Module]] = []
+    for path in sorted(parsed_by_path):
+        tree = parsed_by_path[path]
+        if path in explicit_files:
+            result.append((path, tree))
+            continue
+        if path in init_requests:
+            reqs = init_requests[path]
+            if reqs is None or _defines_any_symbol(tree, reqs):
+                result.append((path, tree))
+    return result
 
 
 def filter_families_by_runtime_telemetry(
@@ -897,6 +1159,34 @@ def resolve_live_ecogym_model_calls(
     return had_em_call, active
 
 
+def _manifest_only_families(template_dir: Path) -> set[str]:
+    """Extract canonical model families declared in ``template/model_tools.json`` (without scanning dead .py code)."""
+
+    scan_dir = (template_dir / "template") if (template_dir / "template").is_dir() else template_dir
+    manifest_path = scan_dir / "model_tools.json"
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return set()
+    try:
+        loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(loaded, dict):
+        return set()
+    fams: set[str] = set()
+    for section in ("pretrained", "trainers"):
+        for item in loaded.get(section) or ():
+            if isinstance(item, dict) and isinstance(item.get("model_id"), str):
+                spec = ALL_MODEL_TOOLS.get(item["model_id"])
+                if spec is not None:
+                    fams.add(spec.family)
+    if any(
+        isinstance(item, dict) and isinstance(item.get("digest"), str) and item["digest"].strip()
+        for item in (loaded.get("artifacts") or ())
+    ):
+        fams.add("standalone_artifact")
+    return fams
+
+
 def extract_model_families(
     template_dir: Path | None,
     *,
@@ -916,24 +1206,13 @@ def extract_model_families(
 
     if template_dir is None or not template_dir.is_dir():
         return frozenset()
-    scan_dir = (template_dir / "template") if (template_dir / "template").is_dir() else template_dir
-    py_files = sorted(
-        p for p in scan_dir.rglob("*.py")
-        if p.is_file() and not p.is_symlink() and "ecotk" not in p.relative_to(scan_dir).parts
-    )
 
     families: set[str] = set()
-    manifest_families = extract_model_tools_families(template_dir)
+    manifest_families = _manifest_only_families(template_dir)
     if not require_used:
         families.update(manifest_families)
 
-    parsed_trees: list[ast.Module] = []
-    for path in py_files:
-        try:
-            src = path.read_text(encoding="utf-8", errors="replace")[:300_000]
-            parsed_trees.append(ast.parse(src, filename=path.name))
-        except (OSError, SyntaxError):
-            continue
+    parsed_trees: list[ast.Module] = [tree for _path, tree in collect_live_template_py_files(template_dir)]
 
     seen_tokens: set[str] = set()
     has_linalg_solve = False
@@ -1392,13 +1671,13 @@ def detect_template_task_crashes(
                     seen_digs.add(dig)
                     round_cands.append((dig, cname))
 
-        round_new_scores: list[Mapping[str, float]] = []
+        round_new_scores: list[tuple[str, Mapping[str, float]]] = []
         for c_dig, cname in round_cands:
             if not c_dig or c_dig == r_inc:
                 continue
             c_tpl = scores_map.get(c_dig) or {}
             if c_tpl:
-                round_new_scores.append(c_tpl)
+                round_new_scores.append((c_dig, c_tpl))
             comp_tasks = (
                 (comps.get(cname) or {}).get("tasks")
                 if (cname and isinstance(comps.get(cname), Mapping))
@@ -1425,7 +1704,9 @@ def detect_template_task_crashes(
                         if prev_c is None or worst < prev_c:
                             crashes[c_dig][tid_s] = round(worst, 6)
 
-        for c_tpl in round_new_scores:
+        for c_dig, c_tpl in round_new_scores:
+            if c_dig in crashes:
+                continue
             for tid, sc in c_tpl.items():
                 if (fv := finite_float(sc)) is not None:
                     prev = running_best.get(str(tid))
@@ -1439,21 +1720,28 @@ def _prior_best_tpl_by_gen(
     points: Sequence[ArchivePoint],
     *,
     inc_tpl_tasks: Mapping[str, float] | None = None,
+    threshold: float = TEMPLATE_TASK_CRASH_THRESHOLD,
 ) -> dict[int, dict[str, float]]:
-    """Chronological strictly-earlier best template-direct task score per generation."""
+    """Chronological strictly-earlier best healthy template-direct task score per generation."""
 
-    running: dict[str, float] = {
-        str(k): v
-        for k, raw in (inc_tpl_tasks or {}).items()
-        if (v := finite_float(raw)) is not None
-    }
+    del inc_tpl_tasks  # never seed with current/future incumbent scores (retroactively crashes earlier gens)
+    running: dict[str, float] = {}
     by_gen: dict[int, list[ArchivePoint]] = {}
     for pt in points:
         by_gen.setdefault(int(pt.generation or 0), []).append(pt)
     snap_by_gen: dict[int, dict[str, float]] = {}
     for gen in sorted(by_gen):
-        snap_by_gen[gen] = dict(running)
+        prior_snap = dict(running)
+        snap_by_gen[gen] = prior_snap
         for pt in by_gen[gen]:
+            if _point_template_crashes(
+                pt,
+                inc_tpl_tasks=None,
+                prior_best_tpl=prior_snap,
+                check_current_incumbent=False,
+                threshold=threshold,
+            ):
+                continue
             for tid, sc in (pt.tpl_tasks or {}).items():
                 if (fv := finite_float(sc)) is not None:
                     prev = running.get(str(tid))
@@ -1518,8 +1806,8 @@ def extract_absolute_scores(
     """
 
     task_vals: dict[str, dict[str, list[float]]] = {}
-    horizon_vals: dict[str, dict[HorizonKey, list[float]]] = {}
-    tpl_fallback_horizons: dict[str, dict[HorizonKey, list[float]]] = {}
+    horizon_task_vals: dict[str, dict[str, dict[HorizonKey, list[float]]]] = {}
+    tpl_fallback_horizons: dict[str, dict[str, dict[HorizonKey, list[float]]]] = {}
 
     step_by_task: dict[str, str] = {}
     suite_meta = view.get("suite")
@@ -1593,18 +1881,23 @@ def extract_absolute_scores(
         return pk
 
     def _add_horizon(
-        target_map: dict[str, dict[HorizonKey, list[float]]],
+        target_map: dict[str, dict[str, dict[HorizonKey, list[float]]]],
         h_dig: str,
         h_key: Any,
         val: Any,
         *,
         task_id: str = "",
         step_hint: str = "",
+        replace: bool = False,
     ) -> bool:
         fv = finite_float(val)
         pk = _resolve_h_key(h_key, task_id=task_id, step_hint=step_hint)
         if h_dig and pk is not None and fv is not None:
-            target_map.setdefault(h_dig, {}).setdefault(pk, []).append(fv)
+            t_bucket = target_map.setdefault(h_dig, {}).setdefault(task_id or "__all__", {})
+            if replace:
+                t_bucket[pk] = [fv]
+            else:
+                t_bucket.setdefault(pk, []).append(fv)
             return True
         return False
 
@@ -1642,12 +1935,22 @@ def extract_absolute_scores(
         # 1) Authoritative paired task means from suite decisions (deduplicated per (harness, task) within round,
         #    and skipping reused-incumbent/duplicate-episode observations already captured in an earlier round)
         round_dec_tasks: dict[tuple[str, str], list[float]] = {}
+        round_inc_pooled: set[tuple[str, str]] = set()
         for cand in round_.get("candidates") or ():
             c_dig = str(cand.get("digest") or "")
             dec = cand.get("decision") or {}
             if not isinstance(dec, Mapping):
                 continue
             c_parent = str(cand.get("parent") or inc_dig)
+            raw_pool_n = dec.get("incumbent_pool_count")
+            raw_round_n = dec.get("incumbent_round_count")
+            is_cumulative_pool = (
+                isinstance(raw_pool_n, int)
+                and not isinstance(raw_pool_n, bool)
+                and isinstance(raw_round_n, int)
+                and not isinstance(raw_round_n, bool)
+                and raw_pool_n > raw_round_n
+            )
             for item in dec.get("tasks") or ():
                 if not isinstance(item, Mapping) or not item.get("task"):
                     continue
@@ -1664,7 +1967,10 @@ def extract_absolute_scores(
                     inc_is_reused = (c_parent, tid) in only_reused_pairs or (
                         round_reused_inc and c_parent == inc_dig and (c_parent, tid) not in fresh_ep_pairs
                     )
-                    if not (inc_already_seen and inc_is_reused):
+                    if is_cumulative_pool:
+                        round_dec_tasks.setdefault((c_parent, tid), []).append(iv)
+                        round_inc_pooled.add((c_parent, tid))
+                    elif not (inc_already_seen and inc_is_reused):
                         round_dec_tasks.setdefault((c_parent, tid), []).append(iv)
             h_map = dec.get("horizons") or {}
             if c_dig and c_parent and isinstance(h_map, Mapping):
@@ -1676,7 +1982,11 @@ def extract_absolute_scores(
                 if parsed:
                     horizon_deltas.append((c_parent, c_dig, parsed))
         for (h_dig, tid), vals in round_dec_tasks.items():
-            _add_task(h_dig, tid, float(sum(vals) / len(vals)))
+            round_mean = float(sum(vals) / len(vals))
+            if (h_dig, tid) in round_inc_pooled:
+                task_vals.setdefault(h_dig, {})[tid] = [round_mean]
+            else:
+                _add_task(h_dig, tid, round_mean)
 
         # 2) Deduplicated usable episodes (including fast_track!), filling tasks not already covered by decisions
         round_ep_tasks: dict[tuple[str, str], list[float]] = {}
@@ -1702,7 +2012,7 @@ def extract_absolute_scores(
             ep_added_h = False
             if isinstance(ep_h_map, Mapping) and ep_h_map:
                 for h_key, hv in ep_h_map.items():
-                    if _add_horizon(horizon_vals, h_dig, h_key, hv, task_id=tid, step_hint=ep_step):
+                    if _add_horizon(horizon_task_vals, h_dig, h_key, hv, task_id=tid, step_hint=ep_step):
                         ep_added_h = True
             else:
                 per_ep_h: dict[HorizonKey, list[float]] = {}
@@ -1716,7 +2026,7 @@ def extract_absolute_scores(
                                 per_ep_h.setdefault(hk, []).append(cv)
                 for hk, h_list in per_ep_h.items():
                     if _add_horizon(
-                        horizon_vals, h_dig, hk, float(sum(h_list) / len(h_list)), task_id=tid, step_hint=ep_step
+                        horizon_task_vals, h_dig, hk, float(sum(h_list) / len(h_list)), task_id=tid, step_hint=ep_step
                     ):
                         ep_added_h = True
             if ep_added_h and h_dig and tid:
@@ -1739,37 +2049,56 @@ def extract_absolute_scores(
                 arm_reused = (a_dig, tid_s) in only_reused_pairs or (
                     round_reused_inc and a_dig == inc_dig and (a_dig, tid_s) not in fresh_ep_pairs
                 )
+                arm_pooled = (a_dig, tid_s) in round_inc_pooled
                 if a_dig and tid_s not in task_vals.get(a_dig, {}):
                     _add_task(a_dig, tid_s, row.get("episode_mean"))
-                if arm_reused and horizon_vals.get(a_dig):
+                if not arm_pooled and arm_reused and horizon_task_vals.get(a_dig, {}).get(tid_s):
                     continue
-                if (a_dig, tid_s) in round_ep_horizon_pairs:
+                if not arm_pooled and (a_dig, tid_s) in round_ep_horizon_pairs:
                     continue
                 ep_h = row.get("episode_horizons") or {}
                 if ep_h:
                     for h_k, hv in ep_h.items():
-                        _add_horizon(horizon_vals, a_dig, h_k, hv, task_id=tid_s, step_hint=row_step)
+                        _add_horizon(
+                            horizon_task_vals,
+                            a_dig,
+                            h_k,
+                            hv,
+                            task_id=tid_s,
+                            step_hint=row_step,
+                            replace=arm_pooled,
+                        )
                 else:
                     tpl_h = (row.get("template") or {}).get("horizons") or {}
                     for h_k, hv in tpl_h.items():
-                        _add_horizon(tpl_fallback_horizons, a_dig, h_k, hv, task_id=tid_s, step_hint=row_step)
+                        _add_horizon(
+                            tpl_fallback_horizons, a_dig, h_k, hv, task_id=tid_s, step_hint=row_step
+                        )
+
+    def _collapse_horizon_map(
+        src: Mapping[str, Mapping[str, Mapping[HorizonKey, Sequence[float]]]],
+    ) -> dict[str, dict[HorizonKey, float]]:
+        out_h: dict[str, dict[HorizonKey, float]] = {}
+        for dig, by_task in src.items():
+            per_h: dict[HorizonKey, list[float]] = {}
+            for _tid, hmap in by_task.items():
+                for hk, vals in hmap.items():
+                    if vals:
+                        per_h.setdefault(hk, []).extend(vals)
+            if per_h:
+                out_h[dig] = {
+                    h: float(sum(vals) / len(vals))
+                    for h, vals in sorted(per_h.items(), key=lambda kv: _horizon_sort_key(kv[0]))
+                    if vals
+                }
+        return out_h
 
     # Resolve per-version horizon absolutes (direct episode horizons first, template fallback only when absent)
-    resolved_h: dict[str, dict[HorizonKey, float]] = {
-        dig: {
-            h: float(sum(vals) / len(vals))
-            for h, vals in sorted(hmap.items(), key=lambda kv: _horizon_sort_key(kv[0]))
-            if vals
-        }
-        for dig, hmap in horizon_vals.items()
-    }
-    for dig, hmap in tpl_fallback_horizons.items():
+    resolved_h = _collapse_horizon_map(horizon_task_vals)
+    fallback_h = _collapse_horizon_map(tpl_fallback_horizons)
+    for dig, hmap in fallback_h.items():
         if not resolved_h.get(dig):
-            resolved_h[dig] = {
-                h: float(sum(vals) / len(vals))
-                for h, vals in sorted(hmap.items(), key=lambda kv: _horizon_sort_key(kv[0]))
-                if vals
-            }
+            resolved_h[dig] = hmap
 
     # Reconstruct candidate horizon absolutes to fixed point across arbitrarily many adoption generations
     max_passes = max(3, len(horizon_deltas) + 1)
@@ -2226,15 +2555,19 @@ def niche_leaders(points: Sequence[ArchivePoint]) -> dict[str, ArchivePoint]:
     """MAP-Elites style specialist leaders: best overall, best per horizon, and best per task group."""
 
     leaders: dict[str, ArchivePoint] = {}
-    if not points:
+    finite_pts = [pt for pt in points if math.isfinite(_effective_delta(pt))]
+    if not finite_pts:
         return leaders
-    leaders["overall"] = max(points, key=lambda pt: (_effective_delta(pt), pt.win_share))
-    for h in sorted({h for pt in points for h in pt.horizons}, key=_horizon_sort_key):
-        eligible = [pt for pt in points if h in pt.horizons]
+    leaders["overall"] = max(
+        finite_pts,
+        key=lambda pt: (_effective_delta(pt), pt.win_share if math.isfinite(pt.win_share) else -1.0),
+    )
+    for h in sorted({h for pt in finite_pts for h in pt.horizons}, key=_horizon_sort_key):
+        eligible = [pt for pt in finite_pts if h in pt.horizons and math.isfinite(pt.horizons[h])]
         if eligible:
             leaders[f"h={h}"] = max(eligible, key=lambda pt: (pt.horizons[h], _effective_delta(pt)))
-    for g in sorted({g for pt in points for g in pt.groups}):
-        eligible = [pt for pt in points if g in pt.groups]
+    for g in sorted({g for pt in finite_pts for g in pt.groups}):
+        eligible = [pt for pt in finite_pts if g in pt.groups and math.isfinite(pt.groups[g])]
         if eligible:
             leaders[f"group:{g}"] = max(eligible, key=lambda pt: (pt.groups[g], _effective_delta(pt)))
     return leaders
@@ -2251,8 +2584,9 @@ def crossover_pairs(
     """Suggest complementary parent pairs whose strengths lie on different horizons, groups, or tasks.
 
     Cross-generation pairs (different ``parent``) are allowed whenever both points carry comparable
-    absolute scores (``abs_score is not None``), and blocked when absolute scores are absent.
-    Candidates with severe per-task template crashes (``tpl_task_delta < -0.03``) are disqualified.
+    absolute scores (``abs_score is not None``) and comparable absolute breakdowns, and blocked when
+    absolute breakdowns are absent. Candidates with severe per-task template crashes
+    (``tpl_task_delta < -0.03``) are disqualified.
     """
 
     inc_tpl_tasks: dict[str, float] = {
@@ -2264,7 +2598,8 @@ def crossover_pairs(
     viable = [
         pt
         for pt in points
-        if _effective_delta(pt) > max_overall_drop
+        if math.isfinite(_effective_delta(pt))
+        and _effective_delta(pt) > max_overall_drop
         and not _point_template_crashes(
             pt,
             inc_tpl_tasks=inc_tpl_tasks,
@@ -2288,28 +2623,32 @@ def crossover_pairs(
             a_wins: list[tuple[str, float]] = []
             b_wins: list[tuple[str, float]] = []
 
-            # Prefer direct absolute comparison across different parents when available
-            use_abs_h = cross_parent and bool(a.abs_horizons and b.abs_horizons)
-            use_abs_g = cross_parent and bool(a.abs_groups and b.abs_groups)
-            use_abs_t = cross_parent and bool(a.abs_tasks and b.abs_tasks)
-
-            h_a, h_b = (a.abs_horizons, b.abs_horizons) if use_abs_h else (a.horizons, b.horizons)
-            g_a, g_b = (a.abs_groups, b.abs_groups) if use_abs_g else (a.groups, b.groups)
-            t_a, t_b = (a.abs_tasks, b.abs_tasks) if use_abs_t else (a.tasks, b.tasks)
-
-            h_keys = sorted(set(h_a) & set(h_b), key=_horizon_sort_key) if use_abs_h else horizons
-            g_keys = sorted(set(g_a) & set(g_b)) if use_abs_g else groups
-            t_keys = sorted(set(t_a) & set(t_b)) if use_abs_t else tasks
+            # For cross-parent pairs, strictly compare on absolute breakdowns (never fall back to
+            # incomparable relative deltas anchored against different parents).
+            if cross_parent:
+                h_a, h_b = a.abs_horizons, b.abs_horizons
+                g_a, g_b = a.abs_groups, b.abs_groups
+                t_a, t_b = a.abs_tasks, b.abs_tasks
+                h_keys = sorted(set(h_a) & set(h_b), key=_horizon_sort_key)
+                g_keys = sorted(set(g_a) & set(g_b))
+                t_keys = sorted(set(t_a) & set(t_b))
+            else:
+                h_a, h_b = a.horizons, b.horizons
+                g_a, g_b = a.groups, b.groups
+                t_a, t_b = a.tasks, b.tasks
+                h_keys = horizons
+                g_keys = groups
+                t_keys = tasks
 
             for h in h_keys:
-                if h in h_a and h in h_b:
+                if h in h_a and h in h_b and math.isfinite(h_a[h]) and math.isfinite(h_b[h]):
                     diff = h_a[h] - h_b[h]
                     if diff >= min_niche_advantage:
                         a_wins.append((f"h={h}", diff))
                     elif -diff >= min_niche_advantage:
                         b_wins.append((f"h={h}", -diff))
             for g in g_keys:
-                if g in g_a and g in g_b:
+                if g in g_a and g in g_b and math.isfinite(g_a[g]) and math.isfinite(g_b[g]):
                     diff = g_a[g] - g_b[g]
                     if diff >= min_niche_advantage:
                         a_wins.append((f"组 {g}", diff))
@@ -2318,7 +2657,7 @@ def crossover_pairs(
             if not (a_wins and b_wins):
                 task_thresh = max(0.0015, 1.5 * min_niche_advantage)
                 for t in t_keys:
-                    if t in t_a and t in t_b:
+                    if t in t_a and t in t_b and math.isfinite(t_a[t]) and math.isfinite(t_b[t]):
                         diff = t_a[t] - t_b[t]
                         if diff >= task_thresh:
                             a_wins.append((f"任务 {t}", diff))
@@ -2361,12 +2700,13 @@ def dgm_parent_weights(
     children) are decayed strongly while clades showing genuine descendant progress are rewarded.
     """
 
-    if not points:
+    valid_points = [pt for pt in points if math.isfinite(_effective_delta(pt))]
+    if not valid_points:
         return []
     counts = children_counts or {}
-    floor = min(0.0, min(_effective_delta(pt) for pt in points))
+    floor = min(0.0, min(_effective_delta(pt) for pt in valid_points))
     raw: list[tuple[ArchivePoint, int, float, bool]] = []
-    for pt in points:
+    for pt in valid_points:
         children = max(0, int(counts.get(pt.digest, 0)))
         eff_d = _effective_delta(pt)
         quality = max(base_weight, (eff_d - floor) + base_weight)
@@ -2389,7 +2729,7 @@ def dgm_parent_weights(
             "label": pt.label,
             "digest": pt.digest,
             "delta": round(_effective_delta(pt), 6),
-            "win_share": round(pt.win_share, 4),
+            "win_share": round(pt.win_share, 4) if math.isfinite(pt.win_share) else 0.0,
             "children": children,
             "stagnant_clade": stagnant_clade,
             "weight": round(weight, 6),
@@ -2458,7 +2798,10 @@ def select_stepping_stone_parent(
     prior_tpl_by_gen = _prior_best_tpl_by_gen(points, inc_tpl_tasks=inc_tpl_tasks)
     eligible: list[ArchivePoint] = []
     for pt in points:
-        if _effective_delta(pt) < min_delta or pt.win_share < min_win_share:
+        eff_d = _effective_delta(pt)
+        if not math.isfinite(eff_d) or not math.isfinite(pt.win_share):
+            continue
+        if eff_d < min_delta or pt.win_share < min_win_share:
             continue
         if _point_template_crashes(
             pt,
@@ -2509,7 +2852,7 @@ def build_island_table(
 
     counts = children_counts or {}
     inc_fams = frozenset(incumbent_families)
-    pool = [pt for pt in points if pt.digest != incumbent_digest]
+    pool = [pt for pt in points if pt.digest != incumbent_digest and math.isfinite(_effective_delta(pt))]
     inc_score = finite_float((incumbent_abs or {}).get("score"))
     inc_tpl_tasks: dict[str, float] = {
         str(k): v
@@ -2630,30 +2973,42 @@ def build_island_table(
     )
     weakest_g = min(inc_g, key=inc_g.__getitem__) if inc_g else (all_g[0] if all_g else None)
 
-    i2_candidates: list[tuple[tuple[float, int, float, str], dict[str, Any]]] = []
+    i2_candidates: list[tuple[tuple[int, float, int, float, str], dict[str, Any]]] = []
     i2_evicted: list[str] = []
     i2_disqualified_crash: list[str] = []
     for pt in pool:
         eff_d = _effective_delta(pt)
-        if eff_d < eff_specialist_floor:
+        if not math.isfinite(eff_d) or eff_d < eff_specialist_floor:
             continue
         children, stagnant_clade, exhausted = _clade_exhaustion(pt.digest, counts, clade_stats)
         best_gain = -math.inf
         niche_desc = ""
-        if weakest_h is not None and weakest_h in pt.horizons and pt.horizons[weakest_h] > 0.0005:
+        is_fallback = 0
+        if (
+            weakest_h is not None
+            and weakest_h in pt.horizons
+            and math.isfinite(pt.horizons[weakest_h])
+            and pt.horizons[weakest_h] > 0.0005
+        ):
             best_gain = pt.horizons[weakest_h]
             niche_desc = f"最弱时距 h={weakest_h} ({best_gain:+.4f})"
-        if weakest_g is not None and weakest_g in pt.groups and pt.groups[weakest_g] > max(0.0005, best_gain):
+        if (
+            weakest_g is not None
+            and weakest_g in pt.groups
+            and math.isfinite(pt.groups[weakest_g])
+            and pt.groups[weakest_g] > max(0.0005, best_gain)
+        ):
             best_gain = pt.groups[weakest_g]
             niche_desc = f"最弱组 {weakest_g} ({best_gain:+.4f})"
         if not niche_desc:
+            is_fallback = 1
             # Fallback: strongest positive gain on any horizon or group
             for h, hv in pt.horizons.items():
-                if hv > max(0.001, best_gain):
+                if math.isfinite(hv) and hv > max(0.001, best_gain):
                     best_gain = hv
                     niche_desc = f"专长时距 h={h} ({hv:+.4f})"
             for g, gv in pt.groups.items():
-                if gv > max(0.001, best_gain):
+                if math.isfinite(gv) and gv > max(0.001, best_gain):
                     best_gain = gv
                     niche_desc = f"专长组 {g} ({gv:+.4f})"
         if niche_desc:
@@ -2672,7 +3027,7 @@ def build_island_table(
                 "niche": niche_desc,
                 "niche_gain": round(best_gain, 4),
             }
-            i2_candidates.append(((-best_gain, children, -eff_d, pt.label), entry))
+            i2_candidates.append(((is_fallback, -best_gain, children, -eff_d, pt.label), entry))
     i2_candidates.sort(key=lambda item: item[0])
     i2_members = [entry for _, entry in i2_candidates[:4]]
     # Prefer an unexhausted Island 2 leader distinct from Island 1's leader when multiple specialists exist

@@ -222,45 +222,87 @@ def _fit_cell(sub: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str,
 
     # Known-future atomic aeration trajectory (with nitrification stoichiometry sign guards)
     if use_future and airflow_col:
-        def _mean_step(
-            o: Origins,
-            c: SolverContext,
-            ac: str = airflow_col,
-            h: int = horizon,
-            cl: float = airflow_clamp,
-        ) -> np.ndarray:
-            return _clamp_delta(_mean_future(o, ac, h) - _safe_past(o, c, ac, 0), cl)
+        past_air = _safe_past(fit_sub, ctx, airflow_col, 0)
+        past_cov, _ = _coverage_and_std(past_air)
 
-        try_add(f"{airflow_col}:future_mean_step", _mean_step, sign=air_sign, prior_min=air_prior_min)
+        raw_mean_fut = _mean_future(fit_sub, airflow_col, horizon)
+        mean_fut_cov, _ = _coverage_and_std(raw_mean_fut)
+        raw_mean_cov, raw_mean_std = _coverage_and_std(raw_mean_fut - past_air)
+        if mean_fut_cov >= min_cov and past_cov >= min_cov and raw_mean_cov >= min_cov and raw_mean_std > 1e-6:
+            def _mean_step(
+                o: Origins,
+                c: SolverContext,
+                ac: str = airflow_col,
+                h: int = horizon,
+                cl: float = airflow_clamp,
+            ) -> np.ndarray:
+                return _clamp_delta(_mean_future(o, ac, h) - _safe_past(o, c, ac, 0), cl)
+
+            try_add(f"{airflow_col}:future_mean_step", _mean_step, sign=air_sign, prior_min=air_prior_min)
+        else:
+            skipped.append({
+                "feature": f"{airflow_col}:future_mean_step",
+                "reason": (
+                    f"fut_cov={mean_fut_cov:.3f},past_cov={past_cov:.3f},"
+                    f"diff_cov={raw_mean_cov:.3f},std={raw_mean_std:.3e}"
+                ),
+            })
 
         if horizon > 1:
-            def _end_step(
-                o: Origins,
-                c: SolverContext,
-                ac: str = airflow_col,
-                h: int = horizon,
-                cl: float = airflow_clamp,
-            ) -> np.ndarray:
-                return _clamp_delta(_safe_future(o, ac, h) - _safe_past(o, c, ac, 0), cl)
+            raw_end_fut = _safe_future(fit_sub, airflow_col, horizon)
+            end_fut_cov, _ = _coverage_and_std(raw_end_fut)
+            raw_end_cov, raw_end_std = _coverage_and_std(raw_end_fut - past_air)
+            if end_fut_cov >= min_cov and past_cov >= min_cov and raw_end_cov >= min_cov and raw_end_std > 1e-6:
+                def _end_step(
+                    o: Origins,
+                    c: SolverContext,
+                    ac: str = airflow_col,
+                    h: int = horizon,
+                    cl: float = airflow_clamp,
+                ) -> np.ndarray:
+                    return _clamp_delta(_safe_future(o, ac, h) - _safe_past(o, c, ac, 0), cl)
 
-            try_add(f"{airflow_col}:future_end_step", _end_step, sign=air_sign, prior_min=0.0)
+                try_add(f"{airflow_col}:future_end_step", _end_step, sign=air_sign, prior_min=0.0)
+            else:
+                skipped.append({
+                    "feature": f"{airflow_col}:future_end_step",
+                    "reason": (
+                        f"fut_cov={end_fut_cov:.3f},past_cov={past_cov:.3f},"
+                        f"diff_cov={raw_end_cov:.3f},std={raw_end_std:.3e}"
+                    ),
+                })
 
         if season > 1 and horizon < season:
-            def _override_step(
-                o: Origins,
-                c: SolverContext,
-                ac: str = airflow_col,
-                h: int = horizon,
-                s: int = season,
-                cl: float = airflow_clamp,
-            ) -> np.ndarray:
-                fut = _safe_future(o, ac, h)
-                ref = _safe_past(o, c, ac, s - h)
-                cur = _safe_past(o, c, ac, 0)
-                anchor_air = np.where(np.isfinite(ref), ref, cur)
-                return _clamp_delta(fut - anchor_air, cl)
+            raw_ov_fut = _safe_future(fit_sub, airflow_col, horizon)
+            raw_ov_ref = _safe_past(fit_sub, ctx, airflow_col, season - horizon)
+            raw_ov_anchor = np.where(np.isfinite(raw_ov_ref), raw_ov_ref, past_air)
+            ov_fut_cov, _ = _coverage_and_std(raw_ov_fut)
+            ov_anc_cov, _ = _coverage_and_std(raw_ov_anchor)
+            raw_ov_cov, raw_ov_std = _coverage_and_std(raw_ov_fut - raw_ov_anchor)
+            if ov_fut_cov >= min_cov and ov_anc_cov >= min_cov and raw_ov_cov >= min_cov and raw_ov_std > 1e-6:
+                def _override_step(
+                    o: Origins,
+                    c: SolverContext,
+                    ac: str = airflow_col,
+                    h: int = horizon,
+                    s: int = season,
+                    cl: float = airflow_clamp,
+                ) -> np.ndarray:
+                    fut = _safe_future(o, ac, h)
+                    ref = _safe_past(o, c, ac, s - h)
+                    cur = _safe_past(o, c, ac, 0)
+                    anchor_air = np.where(np.isfinite(ref), ref, cur)
+                    return _clamp_delta(fut - anchor_air, cl)
 
-            try_add(f"{airflow_col}:future_override", _override_step, sign=air_sign, prior_min=0.0)
+                try_add(f"{airflow_col}:future_override", _override_step, sign=air_sign, prior_min=0.0)
+            else:
+                skipped.append({
+                    "feature": f"{airflow_col}:future_override",
+                    "reason": (
+                        f"fut_cov={ov_fut_cov:.3f},anchor_cov={ov_anc_cov:.3f},"
+                        f"diff_cov={raw_ov_cov:.3f},std={raw_ov_std:.3e}"
+                    ),
+                })
 
     template = _BioreactorCellModel(
         "baseline_only", scale, tgt_spec.lo, tgt_spec.hi, non_neg,

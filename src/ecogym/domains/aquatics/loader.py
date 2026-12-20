@@ -1080,6 +1080,40 @@ def parse_gefs_filename_metadata(path: Path) -> tuple[str | None, datetime | Non
     return site, ref_dt
 
 
+_INSTANTANEOUS_NWP_BOUNDS: Mapping[str, tuple[float, float]] = {
+    "nwp_air_temperature": (-90.0, 70.0),
+    "nwp_precipitation": (0.0, 5000.0),
+    "nwp_solar_radiation": (0.0, 1500.0),
+    "nwp_wind_speed": (0.0, 120.0),
+}
+
+
+def _admits_nwp_substep(
+    vcol: str,
+    conv: float,
+    col_spec: ColumnSpec,
+    steps_per_day: int,
+) -> bool:
+    """Validate an individual NWP sub-step before bin averaging.
+
+    When aggregating sub-daily/hourly NWP records onto daily steps (``steps_per_day < 24``),
+    instantaneous hourly values (e.g. midday solar radiation 600-1050 W/m² or intense hourly
+    storm bursts converted to mm/d) legitimately exceed daily-mean column bounds. Apply only
+    loose instantaneous physical sanity bounds here and enforce the declared daily-mean
+    ``col_spec.admits(mean_val)`` after averaging in ``_assemble_vintage_arrays``.
+    """
+
+    if not math.isfinite(conv):
+        return False
+    if col_spec.admits(conv):
+        return True
+    if steps_per_day < 24:
+        bounds = _INSTANTANEOUS_NWP_BOUNDS.get(vcol)
+        if bounds is not None:
+            return bounds[0] <= conv <= bounds[1]
+    return False
+
+
 def _convert_nwp_value(value: float, unit_hint: str, steps_per_day: int) -> float:
     if unit_hint == "temp" and value > 120.0:
         return value - KELVIN_OFFSET
@@ -1216,7 +1250,7 @@ def _read_forecast_file(
                 if vcol not in declared_vintages:
                     return
                 conv = _convert_nwp_value(val, unit_hint, steps_per_day)
-                if declared_vintages[vcol].admits(conv):
+                if _admits_nwp_substep(vcol, conv, declared_vintages[vcol], steps_per_day):
                     acc[site][vcol][(issue_step, horizon_val)].append(conv)
             elif want_wind and (norm_var in _WIND_U_ALIASES or norm_var in _WIND_V_ALIASES):
                 ts_token = str(raw_target) if raw_target is not None else ""
@@ -1230,7 +1264,7 @@ def _read_forecast_file(
                 if val is None:
                     continue
                 conv = _convert_nwp_value(val, unit_hint, steps_per_day)
-                if declared_vintages[vcol].admits(conv):
+                if _admits_nwp_substep(vcol, conv, declared_vintages[vcol], steps_per_day):
                     acc[site][vcol][(issue_step, horizon_val)].append(conv)
                     if vcol == "nwp_wind_speed":
                         wrote_wind = True
@@ -1239,7 +1273,9 @@ def _read_forecast_file(
                 v_val = _number(row.get(wide_v_key))
                 if u_val is not None and v_val is not None:
                     speed = math.hypot(u_val, v_val)
-                    if declared_vintages["nwp_wind_speed"].admits(speed):
+                    if _admits_nwp_substep(
+                        "nwp_wind_speed", speed, declared_vintages["nwp_wind_speed"], steps_per_day
+                    ):
                         acc[site]["nwp_wind_speed"][(issue_step, horizon_val)].append(speed)
 
     process_row(first)
@@ -1251,7 +1287,7 @@ def _read_forecast_file(
         for (site, issue_step, horizon_val, _, _), uv in wind_uv.items():
             if "u" in uv and "v" in uv:
                 speed = math.hypot(uv["u"], uv["v"])
-                if wind_spec.admits(speed):
+                if _admits_nwp_substep("nwp_wind_speed", speed, wind_spec, steps_per_day):
                     acc[site]["nwp_wind_speed"][(issue_step, horizon_val)].append(speed)
     return acc
 
@@ -1260,6 +1296,8 @@ def _assemble_vintage_arrays(
     site_records: Mapping[str, Mapping[tuple[int, int], Sequence[float]]],
     steps: np.ndarray,
     max_horizon: int,
+    *,
+    vintage_specs: Mapping[str, ColumnSpec] | None = None,
 ) -> dict[str, np.ndarray]:
     """Pack ``{vcol: {(issue_step, horizon): [vals]}}`` into ``(len(steps), max_horizon)`` arrays."""
 
@@ -1267,13 +1305,17 @@ def _assemble_vintage_arrays(
     n = steps.shape[0]
     out: dict[str, np.ndarray] = {}
     for vcol, entries in site_records.items():
+        vspec = vintage_specs.get(vcol) if vintage_specs is not None else None
         mat = np.full((n, max_horizon), np.nan, dtype=np.float64)
         any_valid = False
         for (issue_step, horizon), vals in entries.items():
             pos = step_to_pos.get(int(issue_step))
             if pos is None or not vals or horizon < 1 or horizon > max_horizon:
                 continue
-            mat[pos, horizon - 1] = fmean(vals)
+            mean_val = fmean(vals)
+            if vspec is not None and not vspec.admits(mean_val):
+                continue
+            mat[pos, horizon - 1] = mean_val
             any_valid = True
         if any_valid:
             out[vcol] = mat
@@ -1537,10 +1579,16 @@ def load_usgs_hourly_tables(spec: DatasetSpec, root: Path) -> Frame:
                     site_normalizer=normalize_usgs_site,
                     default_site=ep_name,
                 )
-                ep_vint.update(_assemble_vintage_arrays(f_recs.get(ep_name, {}), steps, max_h))
+                ep_vint.update(
+                    _assemble_vintage_arrays(
+                        f_recs.get(ep_name, {}), steps, max_h, vintage_specs=vintage_specs
+                    )
+                )
                 break
         if ep_name in shared_forecasts:
-            shared_arrs = _assemble_vintage_arrays(shared_forecasts[ep_name], steps, max_h)
+            shared_arrs = _assemble_vintage_arrays(
+                shared_forecasts[ep_name], steps, max_h, vintage_specs=vintage_specs
+            )
             for vcol, arr in shared_arrs.items():
                 ep_vint.setdefault(vcol, arr)
 
@@ -1869,7 +1917,9 @@ def load_neon_aquatics_panel(spec: DatasetSpec, root: Path) -> Frame:
 
         ep_vint: dict[str, np.ndarray] = {}
         if site in gefs_acc:
-            ep_vint.update(_assemble_vintage_arrays(gefs_acc[site], steps, max_h))
+            ep_vint.update(
+                _assemble_vintage_arrays(gefs_acc[site], steps, max_h, vintage_specs=vintage_specs)
+            )
         missing_vcols = [vcol for vcol in vintage_specs if vcol not in ep_vint]
         if missing_vcols:
             synth = generate_synoptic_nwp_vintages(

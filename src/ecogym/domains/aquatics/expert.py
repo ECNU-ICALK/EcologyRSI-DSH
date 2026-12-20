@@ -371,14 +371,16 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
         builders.append(lambda o, c, t=target, s=season: o.past(t, s))
         sign_specs.append((0, 0.0))
 
+        used_lags: set[int] = {0, season}
         for day in params["profile_days"]:
             lag = season * int(day) - horizon
-            if 0 <= lag <= reach:
+            if 0 < lag <= reach and lag not in used_lags:
                 pname = f"profile_{day}"
                 names.append(pname)
                 builders.append(lambda o, c, t=target, k=lag: o.past(t, k))
                 sign_specs.append((0, 0.0))
                 profiles[lag] = pname
+                used_lags.add(lag)
 
     raw_terms = params["terms"].get(target, [])
     labels = data.label(target, horizon)
@@ -595,7 +597,14 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
     temp = HydroThermalCellModel("fitted", scale, tuple(names), tuple(builders))
     features = temp.features(subset, ctx)
 
-    can_blend_diurnal = use_diurnal and ("lag_0" in names) and any(n.startswith("profile_") for n in names)
+    needs_seasonal_profile = ctx.baselines.kind(cell.key) == "seasonal" and horizon < season
+    has_seasonal_anchor = (not needs_seasonal_profile) or ((season - horizon) in profiles)
+    can_blend_diurnal = (
+        use_diurnal
+        and has_seasonal_anchor
+        and ("lag_0" in names)
+        and any(n.startswith("profile_") for n in names)
+    )
     weight = float(params["ensemble_weight"]) if can_blend_diurnal else 1.0
     eff_w = max(weight, 1e-3)
 
@@ -833,6 +842,8 @@ def _water_physics_rates(
     chla: np.ndarray | None,
     log1p_q: np.ndarray | None,
     max_supersat_ratio: float,
+    temp_lo: float = -2.0,
+    temp_hi: float = 50.0,
     eps: float = 1e-9,
 ) -> dict[str, Any]:
     """Check pre-clip water-chemistry invariants across joint aquatic forecasts."""
@@ -842,6 +853,8 @@ def _water_physics_rates(
         nan = float("nan")
         return {
             "n": 0,
+            "temp_out_of_bounds_count": 0,
+            "temp_out_of_bounds_rate": nan,
             "do_negative_count": 0,
             "do_negative_rate": nan,
             "do_supersat_count": 0,
@@ -859,6 +872,17 @@ def _water_physics_rates(
     length = int(arrays[0].shape[0])
     checked_mask = np.zeros(length, dtype=bool)
     any_viol = np.zeros(length, dtype=bool)
+
+    temp_oob_count = 0
+    temp_n = 0
+    if temp_c is not None:
+        t_arr_bounds = np.asarray(temp_c, dtype=np.float64)
+        ok_t = np.isfinite(t_arr_bounds)
+        temp_n = int(np.count_nonzero(ok_t))
+        bad_t = ok_t & ((t_arr_bounds < temp_lo - eps) | (t_arr_bounds > temp_hi + eps))
+        temp_oob_count = int(np.count_nonzero(bad_t))
+        checked_mask |= ok_t
+        any_viol |= bad_t
 
     do_neg_count = 0
     do_n = 0
@@ -911,6 +935,8 @@ def _water_physics_rates(
     nan = float("nan")
     return {
         "n": n_total,
+        "temp_out_of_bounds_count": temp_oob_count,
+        "temp_out_of_bounds_rate": float(temp_oob_count) / float(temp_n) if temp_n > 0 else nan,
         "do_negative_count": do_neg_count,
         "do_negative_rate": float(do_neg_count) / float(do_n) if do_n > 0 else nan,
         "do_supersat_count": supersat_count,
@@ -938,6 +964,8 @@ def _compute_water_physics_diagnostic(
     chla_target = str(params.get("chla_target", "chlorophyll_a"))
     q_target = str(params.get("discharge_target", "log1p_discharge"))
     max_supersat_ratio = float(params.get("max_supersat_ratio", 1.8))
+    temp_lo = float(params.get("temp_lo", -2.0))
+    temp_hi = float(params.get("temp_hi", 50.0))
 
     slices = evaluation_horizon_slices(evaluation, subset=subset)
 
@@ -987,6 +1015,8 @@ def _compute_water_physics_diagnostic(
                 chla=c_raw,
                 log1p_q=q_raw,
                 max_supersat_ratio=max_supersat_ratio,
+                temp_lo=temp_lo,
+                temp_hi=temp_hi,
             ),
             "post_clip_water_physics": _water_physics_rates(
                 temp_c=t_clip,
@@ -994,6 +1024,8 @@ def _compute_water_physics_diagnostic(
                 chla=c_clip,
                 log1p_q=q_clip,
                 max_supersat_ratio=max_supersat_ratio,
+                temp_lo=temp_lo,
+                temp_hi=temp_hi,
             ),
         }
 
@@ -1014,6 +1046,8 @@ def _compute_water_physics_diagnostic(
         chla=np.concatenate(raw_c_all) if raw_c_all else None,
         log1p_q=np.concatenate(raw_q_all) if raw_q_all else None,
         max_supersat_ratio=max_supersat_ratio,
+        temp_lo=temp_lo,
+        temp_hi=temp_hi,
     )
     agg_post = _water_physics_rates(
         temp_c=np.concatenate(clip_t_all) if clip_t_all else None,
@@ -1021,6 +1055,8 @@ def _compute_water_physics_diagnostic(
         chla=np.concatenate(clip_c_all) if clip_c_all else None,
         log1p_q=np.concatenate(clip_q_all) if clip_q_all else None,
         max_supersat_ratio=max_supersat_ratio,
+        temp_lo=temp_lo,
+        temp_hi=temp_hi,
     )
     agg_pct = (
         score_derived_series(

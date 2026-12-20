@@ -1195,7 +1195,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                     regressed_groups.append(grp)
         uncapped_task_losses = [
             verdict.task for verdict in verdicts
-            if math.isfinite(verdict.delta) and verdict.delta <= -gates.task_cap
+            if math.isfinite(verdict.delta) and -verdict.delta > gates.task_cap
         ]
         if uncapped_task_losses:
             adopted, reason = False, "task_regression:" + ",".join(uncapped_task_losses)

@@ -255,6 +255,7 @@ def _calendar_harmonics(days: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def _compute_high_release_flag(
     inflow: np.ndarray,
     outflow: np.ndarray,
+    steps: np.ndarray | None = None,
 ) -> np.ndarray:
     """Strictly causal audit marker for flood-release / high-inflow operational events.
 
@@ -262,27 +263,41 @@ def _compute_high_release_flag(
     ``[0 .. i]`` (with ``AUDIT_MIN_HISTORY`` warmup):
     - ``outflow(i)`` exceeds the causal expanding 85th percentile of past outflows;
     - ``inflow(i)`` exceeds the causal expanding 85th percentile of past inflows;
-    - ``|outflow(i) - outflow(i - 1)| / max(outflow(i - 1), median_past_outflow, 1.0) >= 0.35``.
+    - ``|outflow(i) - outflow(i - 1)| / max(outflow(i - 1), median_past_outflow, 1.0) >= 0.35``
+      on strictly consecutive valid days (reset across ``NaN`` or missing-date gaps).
     """
 
     n = inflow.shape[0]
     flags = np.zeros(n, dtype=np.float64)
     if n == 0:
         return flags
+    st = np.asarray(steps, dtype=np.int64) if steps is not None else None
+    if st is not None and st.shape[0] != n:
+        raise ValueError(f"steps length {st.shape[0]} does not match inflow length {n}")
 
     past_in: list[float] = []
     past_out: list[float] = []
     prev_out: float | None = None
+    prev_idx: int | None = None
 
     for i in range(n):
         qi = float(inflow[i]) if np.isfinite(inflow[i]) else None
         qo = float(outflow[i]) if np.isfinite(outflow[i]) else None
         flagged = False
+        is_consecutive = (
+            prev_idx is not None
+            and prev_out is not None
+            and (
+                (st is not None and int(st[i] - st[prev_idx]) == 1)
+                or (st is None and i - prev_idx == 1)
+            )
+        )
 
         if len(past_out) >= AUDIT_MIN_HISTORY and qo is not None:
             if qo >= _sorted_quantile(past_out, HIGH_FLOW_QUANTILE):
                 flagged = True
-            elif prev_out is not None:
+            elif is_consecutive:
+                assert prev_out is not None
                 denom = max(abs(prev_out), _sorted_quantile(past_out, 0.5), 1.0)
                 if abs(qo - prev_out) / denom >= RELEASE_STEP_REL_THRESHOLD:
                     flagged = True
@@ -303,6 +318,10 @@ def _compute_high_release_flag(
         if qo is not None:
             bisect.insort(past_out, qo)
             prev_out = qo
+            prev_idx = i
+        else:
+            prev_out = None
+            prev_idx = None
 
     return flags
 
@@ -372,7 +391,9 @@ def load_resopsus_reservoir_tables(spec: DatasetSpec, root: Path) -> Frame:
 
         # Causal audit marker (never exposed to models)
         if "high_release_flag" in declared and "inflow_m3s" in values and "outflow_m3s" in values:
-            values["high_release_flag"] = _compute_high_release_flag(values["inflow_m3s"], values["outflow_m3s"])
+            values["high_release_flag"] = _compute_high_release_flag(
+                values["inflow_m3s"], values["outflow_m3s"], steps=steps
+            )
 
         kept = {name: arr for name, arr in values.items() if np.any(np.isfinite(arr))}
         missing = [

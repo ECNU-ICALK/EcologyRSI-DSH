@@ -46,6 +46,7 @@ from .pareto import (
     _LINALG_SOLVERS,
     _parse_horizon_key,
     collect_live_ast_modules,
+    collect_live_template_py_files,
     extract_model_families,
     filter_families_by_runtime_telemetry,
     resolve_live_ecogym_model_calls,
@@ -1332,27 +1333,26 @@ def extract_change_profile(
     unparsed_code_parts: list[str] = []
     parsed_py_sources: list[tuple[str, ast.Module]] = []
 
-    if template_dir is not None and template_dir.is_dir():
-        scan_dir = (template_dir / "template") if (template_dir / "template").is_dir() else template_dir
-        for py_path in sorted(
-            p for p in scan_dir.rglob("*.py")
-            if p.is_file() and not p.is_symlink() and "ecotk" not in p.relative_to(scan_dir).parts
-        ):
+    has_template_dir = template_dir is not None and template_dir.is_dir()
+    if has_template_dir:
+        for py_path, py_tree in collect_live_template_py_files(template_dir):
             try:
                 src_txt = py_path.read_text(encoding="utf-8", errors="replace")[:300_000]
-                parsed_py_sources.append((src_txt, ast.parse(src_txt, filename=py_path.name)))
-            except (OSError, SyntaxError):
+            except OSError:
                 continue
+            parsed_py_sources.append((src_txt, py_tree))
 
     if added_lines is not None:
         raw_py_added: list[str] = []
         for line in added_lines:
             prefix, sep, rest = line.partition(":")
             if not sep:
-                raw_py_added.append(line)
+                if not has_template_dir:
+                    raw_py_added.append(line)
             elif prefix.startswith("template/"):
                 if prefix.endswith(".py"):
-                    raw_py_added.append(rest)
+                    if not has_template_dir:
+                        raw_py_added.append(rest)
                 else:
                     s_rest = rest.strip()
                     if s_rest:
@@ -1374,11 +1374,12 @@ def extract_change_profile(
             continue
         patch_text = str(ch.get("patch") or "")
         if path.endswith(".py"):
-            parsed_hunks, unparsed_lines = _parse_py_patch_hunks(patch_text, path)
-            parsed_py_sources.extend(parsed_hunks)
-            if unparsed_lines:
-                unparsed_code_parts.extend(unparsed_lines)
-                code_parts.extend(unparsed_lines)
+            if not has_template_dir:
+                parsed_hunks, unparsed_lines = _parse_py_patch_hunks(patch_text, path)
+                parsed_py_sources.extend(parsed_hunks)
+                if unparsed_lines:
+                    unparsed_code_parts.extend(unparsed_lines)
+                    code_parts.extend(unparsed_lines)
         else:
             for line in patch_text.splitlines():
                 if line.startswith("+") and not line.startswith("+++"):
@@ -1687,11 +1688,24 @@ def _extract_candidate_template_gain(
     if isinstance(tattr, Mapping):
         comps = tattr.get("comparisons")
         if isinstance(comps, Mapping) and name and isinstance(comps.get(name), Mapping):
-            mean_matched = comps[name].get("mean_on_matched_tasks")
-            if isinstance(mean_matched, Mapping):
-                tg = finite_float(mean_matched.get("template_gain"))
-                if tg is not None:
-                    return tg
+            comp = comps[name]
+            comp_status = str(comp.get("status") or "").strip().lower()
+            matched_n = comp.get("matched_tasks")
+            expected_n = comp.get("expected_tasks")
+            comp_complete = comp_status not in ("partial", "unavailable")
+            if (
+                isinstance(matched_n, int)
+                and not isinstance(matched_n, bool)
+                and isinstance(expected_n, int)
+                and not isinstance(expected_n, bool)
+            ):
+                comp_complete = comp_complete and (expected_n > 0 and matched_n == expected_n)
+            if comp_complete:
+                mean_matched = comp.get("mean_on_matched_tasks")
+                if isinstance(mean_matched, Mapping):
+                    tg = finite_float(mean_matched.get("template_gain"))
+                    if tg is not None:
+                        return tg
         arms = tattr.get("arms")
         if isinstance(arms, Mapping):
             inc_arm = arms.get("incumbent")
@@ -1708,20 +1722,29 @@ def _extract_candidate_template_gain(
             if isinstance(inc_arm, Mapping) and isinstance(cand_arm, Mapping):
                 inc_tasks = inc_arm.get("tasks") if isinstance(inc_arm.get("tasks"), Mapping) else {}
                 cand_tasks = cand_arm.get("tasks") if isinstance(cand_arm.get("tasks"), Mapping) else {}
+                inc_ok_tasks = [
+                    tid
+                    for tid, i_row in inc_tasks.items()
+                    if isinstance(i_row, Mapping)
+                    and isinstance(i_row.get("template"), Mapping)
+                    and i_row["template"].get("status") == "ok"
+                    and finite_float(i_row["template"].get("score")) is not None
+                ]
                 diffs: list[float] = []
-                for tid, c_row in cand_tasks.items():
-                    i_row = inc_tasks.get(tid)
-                    if not isinstance(c_row, Mapping) or not isinstance(i_row, Mapping):
+                for tid in inc_ok_tasks:
+                    c_row = cand_tasks.get(tid)
+                    i_row = inc_tasks[tid]
+                    if not isinstance(c_row, Mapping):
                         continue
                     c_tpl = c_row.get("template") if isinstance(c_row.get("template"), Mapping) else {}
-                    i_tpl = i_row.get("template") if isinstance(i_row.get("template"), Mapping) else {}
-                    if c_tpl.get("status") != "ok" or i_tpl.get("status") != "ok":
+                    i_tpl = i_row["template"]
+                    if c_tpl.get("status") != "ok":
                         continue
                     c_sc = finite_float(c_tpl.get("score"))
                     i_sc = finite_float(i_tpl.get("score"))
                     if c_sc is not None and i_sc is not None:
                         diffs.append(c_sc - i_sc)
-                if diffs:
+                if inc_ok_tasks and len(diffs) == len(inc_ok_tasks):
                     return float(sum(diffs) / len(diffs))
     tg_direct = finite_float(cand.get("template_gain"))
     if tg_direct is not None:
@@ -1755,11 +1778,19 @@ def _classify_verdict(
     hidden_cand_mean: float | None = None,
     ci_crosses_zero: bool | None = None,
     template_gain: float | None = None,
+    decision_reason: str = "",
 ) -> tuple[str, list[str]]:
     """Deterministic 6-state confirmation verdict (+ inconclusive noise) and concrete evidence flags."""
 
     flags: list[str] = []
-    if adopted or ((passed_gate or status == "passed") and hidden_delta > 0.0):
+    reason_l = str(decision_reason or "").strip().lower()
+    hard_gate_rejected = bool(
+        reason_l.startswith("probe_gate_failed")
+        or reason_l.startswith("diagnostic_violation_above_cap")
+        or reason_l.startswith("diagnostic_gate_failed")
+        or reason_l.startswith("nonfinite_score")
+    )
+    if not hard_gate_rejected and (adopted or ((passed_gate or status == "passed") and hidden_delta > 0.0)):
         if horizons and min(horizons.values()) <= -0.003:
             flags.append("采纳但伴随单时距轻微回撤" if adopted else "过门但伴随单时距轻微回撤")
         return VERDICT_CONFIRMED_WIN, flags
@@ -1900,9 +1931,12 @@ def _classify_verdict(
             flags.append(f"任务分化：最佳 {max(task_deltas):+.4f} vs 最差 {min(task_deltas):+.4f}")
         return VERDICT_TRADE_OFF_SPECIALIST, flags
 
-    # Confirmed stackable micro-step
+    # Confirmed stackable micro-step (never promote probe/diagnostic/nonfinite hard-gate rejects)
     local_ok = local_uq_delta is None or local_uq_delta >= -0.0005
     if hidden_delta > 0.0005 and win_share >= 0.625 and local_ok:
+        if hard_gate_rejected:
+            flags.append(f"触发硬门控拒绝 ({decision_reason})，不可作为可叠加微步踏脚石")
+            return VERDICT_INCONCLUSIVE_NOISE, flags
         flags.append("多任务一致正向，适合作为踏脚石叠加")
         return VERDICT_CONFIRMED_MICRO_STEP, flags
 
@@ -1917,6 +1951,8 @@ def _check_expectations(
     groups: Mapping[str, float],
     local_uq_delta: float | None,
     template_gain: float | None = None,
+    local_baseline_mismatch: bool = False,
+    verdict: str = "",
 ) -> dict[str, Any]:
     """Compare structured pre-test expectations against actual hidden outcomes (IDM Surprise)."""
 
@@ -2004,11 +2040,24 @@ def _check_expectations(
                 else:
                     surprises.append(f"预期组 {hit}:{exp_dir}，实测 {groups[hit]:+.4f}")
 
+    tpl_scissors = template_gain is not None and round(template_gain, 6) >= 0.005
+    tpl_transferred_local = bool(
+        template_gain is not None
+        and local_uq_delta is not None
+        and local_uq_delta > 0.0
+        and template_gain > 0.002
+        and template_gain >= 0.5 * local_uq_delta
+    )
+    suppress_reversal = (
+        tpl_scissors
+        or tpl_transferred_local
+        or (local_baseline_mismatch and verdict != VERDICT_LOCAL_TO_HIDDEN_ILLUSION)
+    )
     if (
         local_uq_delta is not None
         and local_uq_delta >= 0.003
         and hidden_delta <= -0.001
-        and not (template_gain is not None and round(template_gain, 6) >= 0.005)
+        and not suppress_reversal
     ):
         surprises.append(f"本地→隐藏期符号反转（本地 {local_uq_delta:+.4f} vs 隐藏 {hidden_delta:+.4f}）")
     return {"checked": checked, "matched": matched, "surprises": surprises}
@@ -2379,6 +2428,7 @@ def build_attribution_records(
                     hidden_cand_mean=hidden_cand_mean,
                     ci_crosses_zero=ci_crosses_zero,
                     template_gain=template_gain,
+                    decision_reason=reason,
                 )
             exp_check = _check_expectations(
                 spec,
@@ -2387,6 +2437,8 @@ def build_attribution_records(
                 groups=groups,
                 local_uq_delta=local_uq,
                 template_gain=template_gain,
+                local_baseline_mismatch=local_baseline_mismatch,
+                verdict=verdict,
             )
             cand_probe_rate = finite_float(decision.get("probe_pass_rate"))
             inc_probe_rate = finite_float(decision.get("incumbent_probe_pass_rate"))
@@ -2399,19 +2451,36 @@ def build_attribution_records(
                 if cand_probe_rate is not None and inc_probe_rate is not None
                 else None
             )
+            req_probe_rate = finite_float(decision.get("required_probe_pass_rate"))
+            dec_probe_rate = finite_float(decision.get("probe_pass_rate"))
             probe_status: str | None = None
             if decision.get("probe_gate_passed") is not None:
                 probe_status = "passed" if bool(decision.get("probe_gate_passed")) else "failed"
+            elif reason.startswith("probe_gate_failed"):
+                probe_status = "failed"
+            elif dec_probe_rate is not None and req_probe_rate is not None:
+                probe_status = "passed" if dec_probe_rate + 1e-9 >= req_probe_rate else "failed"
             elif isinstance(cand.get("smoke"), Mapping) and isinstance(cand["smoke"].get("probe_gate"), Mapping):
                 pg_ok = cand["smoke"]["probe_gate"].get("passed")
                 if pg_ok is not None:
                     probe_status = "passed" if bool(pg_ok) else "failed"
-            local_ref = local_wf if local_wf is not None else local_uq
+            local_ref = (
+                local_wf if (local_wf is not None and (not screen_unmatched or local_uq is None)) else local_uq
+            )
             tpl_scissors_rec = template_gain is not None and round(template_gain, 6) >= 0.005
+            tpl_transferred_rec = bool(
+                template_gain is not None
+                and local_ref is not None
+                and local_ref > 0.0
+                and template_gain > 0.002
+                and template_gain >= 0.5 * local_ref
+            )
             if local_ref is None:
                 local_hidden_consistency = "no_local_signal"
-            elif tpl_scissors_rec and hidden_delta <= 0.0:
+            elif (tpl_scissors_rec or tpl_transferred_rec) and hidden_delta <= 0.0:
                 local_hidden_consistency = "template_episode_scissors"
+            elif local_baseline_mismatch and verdict != VERDICT_LOCAL_TO_HIDDEN_ILLUSION:
+                local_hidden_consistency = "baseline_mismatch"
             elif local_ref >= 0.002 and hidden_delta <= -0.001:
                 local_hidden_consistency = "local_to_hidden_reversal"
             elif local_ref > 0.0 and hidden_delta > 0.0:
@@ -2691,12 +2760,27 @@ def build_lineage_chain(
 
     hops = list(reversed(hops_rev))
     trunk_digests = {seed_dig, incumbent, *(h["digest"] for h in hops)}
+    for hop in hops:
+        hop["failed_branches"] = [
+            r for r in hop["failed_branches"]
+            if str(r.get("digest") or "") not in trunk_digests
+        ]
+        hop["passed_alternatives"] = [
+            r for r in hop["passed_alternatives"]
+            if str(r.get("digest") or "") not in trunk_digests
+        ]
     return {
         "seed": {
             "digest": seed_dig,
             "name": seed_name,
-            "failed_branches": list(branches_by_origin.get(seed_dig, ())),
-            "passed_alternatives": list(passed_alts_by_origin.get(seed_dig, ())),
+            "failed_branches": [
+                r for r in branches_by_origin.get(seed_dig, ())
+                if str(r.get("digest") or "") not in trunk_digests
+            ],
+            "passed_alternatives": [
+                r for r in passed_alts_by_origin.get(seed_dig, ())
+                if str(r.get("digest") or "") not in trunk_digests
+            ],
         },
         "incumbent": incumbent,
         "hops": hops,
@@ -3004,10 +3088,10 @@ def analyze_screen_ablations(
 
     found: list[dict[str, Any]] = []
     seen_keys: set[tuple[int, str, str, str]] = set()
-    # Prefer full scope over fast scope when the same triplet exists in both
+    # Prefer newest generations first, and full scope over fast scope when the same triplet exists in both
     ordered_groups = sorted(
         groups.items(),
-        key=lambda kv: (kv[0][0], 0 if kv[0][1] == "full" else 1, -kv[0][2], kv[0][3], kv[0][4]),
+        key=lambda kv: (-kv[0][0], 0 if kv[0][1] == "full" else 1, -kv[0][2], kv[0][3], kv[0][4]),
     )
 
     def _try_emit(
@@ -3052,16 +3136,20 @@ def analyze_screen_ablations(
         })
         return True
 
+    # Phase 1: prioritize explicit hypothesis-declared ablation_variants across all groups (newest gen first)
     for (gen, scope, _t_cnt, _tids, _inc_dig), latest in ordered_groups:
         if len(latest) < 3:
             continue
-        # 1) Prioritize explicit hypothesis-declared ablation_variants triplets
         for na, nb, nc in hyp_triplets_by_gen.get(gen, ()):
             if na in latest and nb in latest and nc in latest and len({na, nb, nc}) == 3:
                 _try_emit(gen, scope, latest[na], latest[nb], latest[nc])
                 if len(found) >= 10:
                     return found
-        # 2) Automatic structural/mechanism/naming decomposition within the same compatible group
+
+    # Phase 2: automatic structural/mechanism/naming decomposition across all groups (newest gen first)
+    for (gen, scope, _t_cnt, _tids, _inc_dig), latest in ordered_groups:
+        if len(latest) < 3:
+            continue
         items = list(latest.values())
         for comb in items:
             c_name = str(comb.get("name") or "")
@@ -3153,12 +3241,15 @@ def render_trial_journal(
             lines.extend(art_lines)
         return "\n".join(lines).rstrip() + "\n"
 
-    # Flatten variants (newest generation first, deduplicate by (gen, relay_stage, name, scope))
-    all_vars: list[dict[str, Any]] = []
+    # Flatten variants (newest generation first, retain batch incumbent, deduplicate by (gen, relay_stage, name, scope),
+    # and collapse superseded fast-scope rows when a full-scope row exists for the same variant/digest).
+    cur_inc = str(view.get("incumbent") or "").strip()
+    raw_vars: list[dict[str, Any]] = []
     seen: set[tuple[int, int | None, str, str]] = set()
     for batch in reversed(screens):
         gen = int(batch.get("generation") or 0)
         scope = str(batch.get("scope") or "full")
+        batch_inc = str(batch.get("incumbent") or "").strip()
         rstage = batch.get("relay_stage")
         rstage_int = int(rstage) if isinstance(rstage, int) and not isinstance(rstage, bool) else None
         for var in batch.get("variants") or ():
@@ -3169,7 +3260,36 @@ def render_trial_journal(
             if not vname or key in seen:
                 continue
             seen.add(key)
-            all_vars.append({"generation": gen, "relay_stage": rstage_int, "scope": scope, **var})
+            raw_vars.append({
+                "generation": gen,
+                "relay_stage": rstage_int,
+                "scope": scope,
+                "incumbent": batch_inc,
+                **var,
+            })
+
+    full_name_keys: set[tuple[int, int | None, str]] = {
+        (v["generation"], v["relay_stage"], str(v["name"]))
+        for v in raw_vars
+        if v["scope"] == "full"
+    }
+    full_td_keys: set[tuple[int, str]] = {
+        (v["generation"], td)
+        for v in raw_vars
+        if v["scope"] == "full" and (td := str(v.get("template_digest") or "").strip()[:16])
+    }
+    all_vars: list[dict[str, Any]] = [
+        v
+        for v in raw_vars
+        if v["scope"] == "full"
+        or (
+            (v["generation"], v["relay_stage"], str(v["name"])) not in full_name_keys
+            and not (
+                (td := str(v.get("template_digest") or "").strip()[:16])
+                and (v["generation"], td) in full_td_keys
+            )
+        )
+    ]
 
     # Map screened variants to promoted candidates so unpromoted orthogonal leads stand out clearly
     promoted_by_digest: dict[tuple[int, str], str] = {}
@@ -3229,12 +3349,20 @@ def render_trial_journal(
         elif status == "failed" or (wf is not None and wf <= -0.002) or (gain is not None and gain <= -0.003):
             falsified.append(var)
 
+    def _is_old_incumbent(v: Mapping[str, Any]) -> bool:
+        v_inc = str(v.get("incumbent") or "").strip()
+        return bool(cur_inc and v_inc and v_inc != cur_inc)
+
     promising.sort(
-        key=lambda v: -(max(
-            float(buq_v) if (buq_v := _oos_blend_gain(v)) is not None else -1e9,
-            float(v["walk_forward_gain"]) if finite_float(v.get("walk_forward_gain")) is not None else -1e9,
-            float(v["gain"]) if finite_float(v.get("gain")) is not None else -1e9,
-        ))
+        key=lambda v: (
+            1 if _is_old_incumbent(v) else 0,
+            0 if str(v.get("scope") or "full") == "full" else 1,
+            -(max(
+                float(buq_v) if (buq_v := _oos_blend_gain(v)) is not None else -1e9,
+                float(v["walk_forward_gain"]) if finite_float(v.get("walk_forward_gain")) is not None else -1e9,
+                float(v["gain"]) if finite_float(v.get("gain")) is not None else -1e9,
+            )),
+        )
     )
     if promising:
         lines += [
@@ -3257,8 +3385,9 @@ def render_trial_journal(
             split_s = "⚠ 分裂" if var.get("group_split") else "一致"
             rstage = var.get("relay_stage")
             gen_lbl = f"g{var['generation']}-r{rstage}" if rstage else f"g{var['generation']}"
+            scope_cell = f"{var['scope']} [旧在任]" if _is_old_incumbent(var) else str(var["scope"])
             lines.append(
-                f"| {gen_lbl} | `{var['name']}` | {var['scope']} | {m_cell.replace('|', '/')} | "
+                f"| {gen_lbl} | `{var['name']}` | {scope_cell} | {m_cell.replace('|', '/')} | "
                 f"{_signed(var.get('gain'), 4)} | {_signed(var.get('pre_gain'), 4)} | "
                 f"{_signed(var.get('walk_forward_gain'), 4)} | {f'{ec:.3f}' if ec is not None else '–'} | "
                 f"{bwf_cell} | {split_s} | {_promo_status(var)} |"

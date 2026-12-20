@@ -22,7 +22,7 @@ from ..evaluation.harness import Bench
 from ..kernel import clock
 from ..task.spec import TaskSpec, base_id
 from .atlas import discovery_forbidden_terms, sanitize_discovery_text
-from .fold import round_discovery, round_research
+from .fold import round_discovery, round_research, round_sessions
 from .methods import MethodError, canonical_source
 
 if TYPE_CHECKING:
@@ -216,6 +216,14 @@ def _is_active_discovery(disc: Any) -> bool:
     return isinstance(disc, Mapping) and disc.get("status") != "search_unavailable"
 
 
+def _discovery_rank(disc: Mapping[str, Any]) -> tuple[int, int, int]:
+    """Rank active discovery payloads: complete > partial > other, then records, then search_leads."""
+
+    status = str(disc.get("status") or "").strip().lower()
+    tier = 2 if status == "complete" else (1 if status == "partial" else 0)
+    return (tier, len(disc.get("records") or ()), len(disc.get("search_leads") or ()))
+
+
 def _bootstrap_method_research(view: Mapping[str, Any]) -> dict[str, Any] | None:
     """Aggregate method-research provenance across ``bootstrap_evolvers`` and ``bootstrap_steps``."""
 
@@ -256,9 +264,18 @@ def _bootstrap_method_research(view: Mapping[str, Any]) -> dict[str, Any] | None
         key: sum(int((research.get("search_responses") or {}).get(key) or 0) for research in found)
         for key in ("attempted", "http_200", "auth_failed")
     }
-    discovery = next(
-        (research["discovery"] for research in found if _is_active_discovery(research.get("discovery"))),
-        None,
+    active_discs = [
+        research["discovery"]
+        for research in found
+        if _is_active_discovery(research.get("discovery"))
+    ]
+    discovery = (
+        max(
+            enumerate(active_discs),
+            key=lambda item: (_discovery_rank(item[1]), item[0]),
+        )[1]
+        if active_discs
+        else None
     )
     if discovery is not None:
         merged["discovery"] = discovery
@@ -268,7 +285,7 @@ def _bootstrap_method_research(view: Mapping[str, Any]) -> dict[str, Any] | None
 
 
 def _effective_round_research(round_: Mapping[str, Any], view: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Resolve a round's research including ``bootstrap_evolvers``/``bootstrap_steps`` on graduation rounds."""
+    """Resolve a round's research including inherited and bootstrap discovery on Gen 1 / graduation rounds."""
 
     res = round_research(round_)
     if res and _is_active_discovery(res.get("discovery")):
@@ -276,22 +293,40 @@ def _effective_round_research(round_: Mapping[str, Any], view: Mapping[str, Any]
     active_disc = round_discovery(round_)
     if active_disc is not None:
         return {**(res or {}), "discovery": active_disc}
+    inherited_disc: Mapping[str, Any] | None = None
+    if isinstance(res, Mapping) and _is_active_discovery(res.get("inherited_discovery")):
+        inherited_disc = res["inherited_discovery"]
+    else:
+        for sess in round_sessions(round_):
+            cand = (sess.get("method_research") or {}).get("inherited_discovery")
+            if _is_active_discovery(cand):
+                inherited_disc = cand
+                break
+    is_gen1 = int(round_.get("generation") or 0) == 1
     is_bootstrap_round = bool(round_.get("bootstrap_graduation")) or (
-        int(round_.get("generation") or 0) == 1
+        is_gen1
         and round_.get("evolver") is None
         and not (round_.get("relay_stages") or ())
     )
-    if is_bootstrap_round:
-        boot_res = _bootstrap_method_research(view)
-        if boot_res:
-            if res:
-                boot_disc = boot_res.get("discovery")
-                disc_override = {"discovery": boot_disc} if _is_active_discovery(boot_disc) else {}
-                merged = {**boot_res, **res, **disc_override}
-                if not _is_active_discovery(merged.get("discovery")):
-                    merged.pop("discovery", None)
-                return merged
-            return boot_res
+    boot_res = _bootstrap_method_research(view) if (is_bootstrap_round or is_gen1) else None
+    boot_has_active_disc = bool(boot_res and _is_active_discovery(boot_res.get("discovery")))
+    if boot_res and (is_bootstrap_round or boot_has_active_disc):
+        eff_disc = (
+            inherited_disc
+            if inherited_disc is not None
+            else (boot_res.get("discovery") if boot_has_active_disc else None)
+        )
+        if res:
+            disc_override = {"discovery": eff_disc} if _is_active_discovery(eff_disc) else {}
+            merged = {**boot_res, **res, **disc_override}
+            if not _is_active_discovery(merged.get("discovery")):
+                merged.pop("discovery", None)
+            return merged
+        if _is_active_discovery(eff_disc):
+            return {**boot_res, "discovery": eff_disc}
+        return boot_res
+    if inherited_disc is not None:
+        return {**(res or {}), "discovery": inherited_disc}
     return res
 
 
@@ -502,10 +537,12 @@ def _collect_ready_builtin_trainers(
         is_seq = spec.interface == "sequence"
         model_type = "sequence_future_conditioned" if is_seq else "tabular"
         req_pkgs = tuple(spec.requires_packages)
+        opt_pkgs = tuple(getattr(spec, "optional_packages", ()) or ())
+        all_pkgs = req_pkgs + opt_pkgs
         is_gpu_exclusive = (
             dev == "cuda"
             or "torch" in req_pkgs
-            or "pytabkit" in req_pkgs
+            or "pytabkit" in all_pkgs
         )
         is_pred_venv_native_cpu = (
             not is_gpu_exclusive
@@ -516,7 +553,7 @@ def _collect_ready_builtin_trainers(
             if is_gpu_exclusive
             else ("pred_venv_native_cpu" if is_pred_venv_native_cpu else "sandbox_cpu")
         )
-        backend = "pytabkit" if "pytabkit" in req_pkgs else ("torch" if "torch" in req_pkgs else "")
+        backend = "pytabkit" if "pytabkit" in all_pkgs else ("torch" if "torch" in req_pkgs else "")
         invocation = (
             f"train_standalone_model(trainer='{trainer_id}', ...) | "
             f"ecogym_models.fit_sequence('{trainer_id}', history, spec, future=...) + "

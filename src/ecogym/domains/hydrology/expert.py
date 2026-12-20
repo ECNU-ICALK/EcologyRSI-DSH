@@ -729,7 +729,8 @@ def _compute_water_balance_diagnostic(
 
     raw_in_all: list[np.ndarray] = []
     raw_st_all: list[np.ndarray] = []
-    clip_all: list[np.ndarray] = []
+    clip_in_all: list[np.ndarray] = []
+    clip_st_all: list[np.ndarray] = []
     wb_res_all: list[np.ndarray] = []
     obs_ds_all: list[np.ndarray] = []
     pred_ds_all: list[np.ndarray] = []
@@ -747,17 +748,17 @@ def _compute_water_balance_diagnostic(
         elif subset.ndim == 1:
             sel = subset
         else:
-            first_t = storage_target if f"{storage_target}@{h}" in cell_index else inflow_target
-            sel = subset[cell_index[f"{first_t}@{h}"]]
+            first_key = next((c.key for c in stage.cells if c.horizon == h), f"{stage.cells[0].target}@{h}")
+            sel = subset[cell_index[first_key]]
 
         h_entry: dict[str, Any] = {}
         if inflow_target in raw:
             raw_in_all.append(raw[inflow_target])
-            clip_all.append(pred[inflow_target])
+            clip_in_all.append(pred[inflow_target])
             h_entry["pre_clip_inflow_bounds"] = check_bounds(raw[inflow_target], lo=0.0, hi=inflow_hi)
         if storage_target in raw:
             raw_st_all.append(raw[storage_target])
-            clip_all.append(pred[storage_target])
+            clip_st_all.append(pred[storage_target])
             h_entry["pre_clip_storage_bounds"] = check_bounds(raw[storage_target], lo=0.0, hi=storage_hi)
 
         # Water-balance consistency: ΔS_hat ≈ V_in_hat - V_out_obs - V_evap_obs
@@ -801,9 +802,18 @@ def _compute_water_balance_diagnostic(
         "violation_rate": combined_rate,
         "passed": total_viol == 0,
     }
-    post_clip_bounds = check_bounds(np.concatenate(clip_all) if clip_all else np.empty(0), lo=0.0, hi=max(
-        float(inflow_hi or 1e9), float(storage_hi or 1e9)
-    ))
+    post_in = check_bounds(np.concatenate(clip_in_all) if clip_in_all else np.empty(0), lo=0.0, hi=inflow_hi)
+    post_st = check_bounds(np.concatenate(clip_st_all) if clip_st_all else np.empty(0), lo=0.0, hi=storage_hi)
+    post_n = int(post_in["n"]) + int(post_st["n"])
+    post_viol = int(post_in["violation_count"]) + int(post_st["violation_count"])
+    post_clip_bounds = {
+        "n": post_n,
+        "below_lo_count": int(post_in["below_lo_count"]) + int(post_st["below_lo_count"]),
+        "above_hi_count": int(post_in["above_hi_count"]) + int(post_st["above_hi_count"]),
+        "violation_count": post_viol,
+        "violation_rate": float(post_viol) / float(post_n) if post_n > 0 else float("nan"),
+        "passed": post_viol == 0,
+    }
     agg_wb = (
         _water_balance_metrics(np.concatenate(wb_res_all), np.concatenate(obs_ds_all))
         if wb_res_all
