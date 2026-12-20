@@ -202,6 +202,79 @@ def summarize(threads: Iterable[dict[str, Any]]) -> dict[str, Any]:
 SESSION_FIELDS = ("status", "model", "seconds", "tokens", "metered_tokens", "llm_calls", "answered_calls",
                   "failed_calls", "continuations", "error", "upstream_error", "stalled", "stalled_seconds",
                   "activity", "rerun")
+_BOOTSTRAP_TOKEN_RE = re.compile(
+    r"^(?:(?:bootstrap|boot)(?:[_-]?(\d+))?|b[_-]?(\d+))$",
+    re.IGNORECASE,
+)
+
+
+def _parse_bootstrap_token(raw: str) -> tuple[bool, int | None]:
+    match = _BOOTSTRAP_TOKEN_RE.match(raw)
+    if match is None:
+        return False, None
+    digits = match.group(1) or match.group(2)
+    if digits is None:
+        return True, None
+    step_num = int(digits)
+    if step_num < 1:
+        raise ValueError("bootstrap step must be a positive whole number")
+    return True, step_num
+
+
+def parse_evolver_selector(
+    generation: int | str,
+    *,
+    stage: int | str | None = None,
+    bootstrap: bool = False,
+) -> tuple[int, int | None, bool]:
+    """Normalize ``(generation, stage, bootstrap)`` into ``(generation_num, stage_num, want_bootstrap)``.
+
+    Accepts whole-number ``generation``/``stage`` as well as explicit bootstrap tokens
+    (``bootstrap``, ``bootstrap_1``, ``bootstrap-2``, ``boot``, ``boot_1``, ``b1``, etc.)
+    on either ``generation`` or ``stage`` so bootstrap transcripts stay addressable after Gen 1 starts.
+    """
+
+    gen_boot = False
+    gen_boot_step: int | None = None
+    if isinstance(generation, int) and not isinstance(generation, bool):
+        if generation < 0:
+            raise ValueError("generation must be a whole number")
+        gen_num = generation
+    elif isinstance(generation, str):
+        g_str = generation.strip()
+        if g_str.isascii() and g_str.isdigit():
+            gen_num = int(g_str)
+        else:
+            gen_boot, gen_boot_step = _parse_bootstrap_token(g_str)
+            if not gen_boot:
+                raise ValueError("generation must be a whole number or bootstrap selector")
+            gen_num = 1
+    else:
+        raise ValueError("generation must be a whole number or bootstrap selector")
+
+    stage_boot = False
+    stage_num: int | None = None
+    if stage is None or stage == "":
+        pass
+    elif isinstance(stage, int) and not isinstance(stage, bool):
+        if stage < 0:
+            raise ValueError("stage must be a whole number")
+        stage_num = stage
+    elif isinstance(stage, str):
+        s_str = stage.strip()
+        if s_str.isascii() and s_str.isdigit():
+            stage_num = int(s_str)
+        else:
+            stage_boot, stage_num = _parse_bootstrap_token(s_str)
+            if not stage_boot:
+                raise ValueError("stage must be a whole number or bootstrap selector")
+    else:
+        raise ValueError("stage must be a whole number or bootstrap selector")
+
+    if gen_boot_step is not None and stage_num is not None and gen_boot_step != stage_num:
+        raise ValueError("conflicting bootstrap step in generation and stage")
+    eff_stage = stage_num if stage_num is not None else gen_boot_step
+    return gen_num, eff_stage, bool(bootstrap or gen_boot or stage_boot)
 
 
 def _bootstrap_evolver_session(
@@ -263,6 +336,11 @@ def _bootstrap_evolver_session(
     assert evolver is not None
     gen_rounds = [r for r in (view.get("rounds") or ()) if int(r.get("generation", -1)) == generation]
     round_ = gen_rounds[-1] if gen_rounds else None
+    boot_round = (
+        round_
+        if round_ is not None and (round_.get("bootstrap_graduation") or not round_.get("evolver"))
+        else None
+    )
     directory = str((evolver.get("trajectory") or {}).get("dir") or "")
     found = session_threads(Path(directory) / "llm_calls.jsonl.gz", (), PANEL_LIMITS, arguments=True) \
         if directory else []
@@ -284,7 +362,7 @@ def _bootstrap_evolver_session(
             for cand in raw_cands
             if isinstance(cand, Mapping)
         ]
-    elif round_ is not None and round_.get("candidates"):
+    elif boot_round is not None and boot_round.get("candidates"):
         candidates = [
             {
                 **{key: cand.get(key) for key in ("name", "status", "digest", "summary", "base")},
@@ -294,7 +372,7 @@ def _bootstrap_evolver_session(
                     if key in cand
                 },
             }
-            for cand in round_["candidates"]
+            for cand in boot_round["candidates"]
         ]
     elif selected_step is not None:
         candidates = [
@@ -317,22 +395,26 @@ def _bootstrap_evolver_session(
         else (int(evolver["bootstrap_step"]) if evolver.get("bootstrap_step") is not None else 1)
     )
     incumbent = (
-        round_["incumbent"]
-        if round_ is not None and round_.get("incumbent")
+        selected_step.get("incumbent")
+        if selected_step is not None and selected_step.get("incumbent")
         else (
-            selected_step.get("incumbent")
-            if selected_step is not None and selected_step.get("incumbent")
-            else view.get("incumbent") or (view.get("seed") or {}).get("digest")
+            boot_round["incumbent"]
+            if boot_round is not None and boot_round.get("incumbent")
+            else (
+                round_["incumbent"]
+                if round_ is not None and round_.get("incumbent")
+                else view.get("incumbent") or (view.get("seed") or {}).get("digest")
+            )
         )
     )
     started_at = (
         selected_step.get("started_at")
         if selected_step is not None and selected_step.get("started_at")
-        else (round_.get("started_at") if round_ is not None else view.get("started_at"))
+        else (boot_round.get("started_at") if boot_round is not None else view.get("started_at"))
     )
     notes = (
-        list(round_.get("notes") or ())
-        if round_ is not None and round_.get("notes")
+        list(boot_round.get("notes") or ())
+        if boot_round is not None and boot_round.get("notes")
         else (list(selected_step.get("notes") or ()) if selected_step is not None else [])
     )
     result: dict[str, Any] = {
@@ -372,22 +454,39 @@ def _bootstrap_evolver_session(
     return result
 
 
-def evolver_session(view: dict[str, Any], generation: int, *, steps: bool = True,
-                    stage: int | None = None, branch: int | None = None) -> dict[str, Any] | None:
+def evolver_session(
+    view: dict[str, Any],
+    generation: int | str,
+    *,
+    steps: bool = True,
+    stage: int | str | None = None,
+    branch: int | None = None,
+    bootstrap: bool = False,
+) -> dict[str, Any] | None:
     """The evolver session of ``generation`` in the run ``view`` (``evolution.fold``): the round's facts, the
     ``summarize`` of its session and, with ``steps``, its threads (``episodes.transcripts``). Surfaces cold-start
-    bootstrap evolver sessions for bootstrap-graduated generations (e.g. Gen 1). None when the generation had no
-    evolver session (generation 0, or a round that ended before one finished)."""
+    bootstrap evolver sessions for bootstrap-graduated generations (e.g. Gen 1) or whenever explicitly requested
+    via ``bootstrap=True`` or a bootstrap selector (``stage="bootstrap"`` / ``"bootstrap_1"`` / ``"b1"``, or
+    ``generation="bootstrap"`` / ``"b1"``) even after Gen 1..N have their own rounds. None when the generation
+    had no evolver session (generation 0, or a round that ended before one finished)."""
 
-    rounds = [round_ for round_ in view["rounds"] if round_["generation"] == generation and round_.get("evolver")]
+    try:
+        gen_num, stage_num, want_bootstrap = parse_evolver_selector(
+            generation, stage=stage, bootstrap=bootstrap,
+        )
+    except ValueError:
+        return None
+    if want_bootstrap:
+        return _bootstrap_evolver_session(view, gen_num, steps=steps, stage=stage_num, branch=branch)
+    rounds = [round_ for round_ in view["rounds"] if round_["generation"] == gen_num and round_.get("evolver")]
     if not rounds:
-        return _bootstrap_evolver_session(view, generation, steps=steps, stage=stage, branch=branch)
+        return _bootstrap_evolver_session(view, gen_num, steps=steps, stage=stage_num, branch=branch)
     round_ = rounds[-1]  # a round interrupted and run again: the last attempt
     container: dict[str, Any] = round_
     stage_entry: dict[str, Any] | None = None
-    if stage is not None:
+    if stage_num is not None:
         stage_entry = next((item for item in round_.get("relay_stages") or ()
-                            if item.get("stage") == stage and item.get("evolver")), None)
+                            if item.get("stage") == stage_num and item.get("evolver")), None)
         if stage_entry is None:
             return None
         container = stage_entry
@@ -453,7 +552,7 @@ def evolver_session(view: dict[str, Any], generation: int, *, steps: bool = True
                            if key in candidate})}
                       for candidate in round_["candidates"]]
     result: dict[str, Any] = {
-        "run_id": view["run_id"], "generation": generation, "incumbent": round_["incumbent"],
+        "run_id": view["run_id"], "generation": gen_num, "incumbent": round_["incumbent"],
         "started_at": round_["started_at"], "session": {key: evolver.get(key) for key in SESSION_FIELDS},
         "final_text": evolver.get("final_text") or "", "notes": round_["notes"],
         "candidates": candidates,
@@ -478,7 +577,7 @@ def evolver_session(view: dict[str, Any], generation: int, *, steps: bool = True
             for item in beam_list
         ]
     if stage_entry is not None:
-        result["stage"] = stage
+        result["stage"] = stage_num
         result["total_stages"] = stage_entry.get("total_stages")
         result["stage_tasks"] = stage_entry.get("tasks") or []
     if steps:
@@ -486,4 +585,4 @@ def evolver_session(view: dict[str, Any], generation: int, *, steps: bool = True
     return result
 
 
-__all__ = ["classify", "evolver_session", "summarize", "workspace_paths"]
+__all__ = ["classify", "evolver_session", "parse_evolver_selector", "summarize", "workspace_paths"]

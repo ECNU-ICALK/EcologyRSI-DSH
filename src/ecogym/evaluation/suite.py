@@ -512,15 +512,131 @@ def extract_diagnostic_violation_rate(report: Mapping[str, Any] | None) -> float
     return max(rates) if rates else None
 
 
-def summarize_diagnostics(report: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """Distill an ``evaluate_diagnostics`` report into compact gate metadata."""
+def _extract_check_counts(node: Mapping[str, Any], rate: float) -> tuple[int, int]:
+    """Extract ``(violations, total)`` sample counts from a diagnostic check block without domain assumptions."""
+
+    total: int | None = None
+    for key in ("n", "total", "n_total"):
+        raw = node.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)) and raw >= 0:
+            total = round(float(raw))
+            break
+    if total is None:
+        denom_counts: list[int] = []
+        for key, raw in node.items():
+            skey = str(key).lower()
+            if not skey.startswith("n_") or any(skey.startswith(pfx) for pfx in _DIAGNOSTIC_ERROR_COUNT_PREFIXES):
+                continue
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)) and raw >= 0:
+                denom_counts.append(round(float(raw)))
+        if denom_counts:
+            total = max(denom_counts)
+    eff_total = total if total is not None else 0
+
+    violations: int | None = None
+    for key in ("violation_count", "violations", "n_violations", "n_viol"):
+        raw = node.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)) and raw >= 0:
+            violations = round(float(raw))
+            break
+    if violations is None:
+        violations = round(rate * eff_total) if eff_total > 0 else 0
+    return violations, eff_total
+
+
+def _collect_pre_clip_checks(
+    node: Any,
+    path: tuple[str, ...],
+    out: list[tuple[str, int, int, float]],
+) -> bool:
+    """Collect leaf pre-clip diagnostic checks as ``(check_name, violations, total, rate)``.
+
+    Returns True when ``node`` or any descendant yielded at least one check so parent wrapper blocks
+    that mirror a child check's ``violation_rate`` at top level are not double-counted.
+    """
+
+    if not isinstance(node, Mapping):
+        return False
+    if _is_empty_diagnostic_block(node):
+        return False
+    found_child = False
+    for key, value in node.items():
+        skey = str(key)
+        if skey in ("horizons", "clipped", "post_clip") or skey.startswith("post_clip"):
+            continue
+        if isinstance(value, Mapping) and _collect_pre_clip_checks(value, (*path, skey), out):
+            found_child = True
+    if found_child:
+        return True
+    raw_rate = node.get("violation_rate")
+    if isinstance(raw_rate, (int, float)) and not isinstance(raw_rate, bool) and math.isfinite(float(raw_rate)):
+        rate = float(raw_rate)
+        violations, total = _extract_check_counts(node, rate)
+        out.append((".".join(path), violations, total, rate))
+        return True
+    return False
+
+
+def _merge_check_entries(
+    observations: Sequence[tuple[str, int, int, float, Sequence[str]]],
+) -> dict[str, dict[str, Any]]:
+    """Aggregate check observations into ``by_check`` sorted descending by ``(violation_rate, violations)``."""
+
+    buckets: dict[str, dict[str, Any]] = {}
+    for name, violations, total, rate, tasks in observations:
+        entry = buckets.get(name)
+        if entry is None:
+            entry = {"violations": 0, "total": 0, "rates": [], "tasks": set()}
+            buckets[name] = entry
+        entry["violations"] += int(violations)
+        entry["total"] += int(total)
+        entry["rates"].append(float(rate))
+        if violations > 0 or rate > 0.0:
+            for tid in tasks:
+                if tid:
+                    entry["tasks"].add(str(tid))
+
+    merged: dict[str, dict[str, Any]] = {}
+    for name, entry in buckets.items():
+        rates: list[float] = entry["rates"]
+        total_n = int(entry["total"])
+        viol_n = int(entry["violations"])
+        if len(rates) == 1:
+            agg_rate = rates[0]
+        elif total_n > 0 and (viol_n > 0 or all(r <= 0.0 for r in rates)):
+            agg_rate = float(viol_n) / float(total_n)
+        else:
+            agg_rate = max(rates)
+        merged[name] = {
+            "violations": viol_n,
+            "total": total_n,
+            "violation_rate": float(agg_rate),
+            "tasks": sorted(entry["tasks"]),
+        }
+    return dict(
+        sorted(
+            merged.items(),
+            key=lambda item: (-item[1]["violation_rate"], -item[1]["violations"], item[0]),
+        )
+    )
+
+
+def summarize_diagnostics(
+    report: Mapping[str, Any] | None,
+    *,
+    task_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Distill an ``evaluate_diagnostics`` report into compact gate metadata with per-check breakdown."""
 
     if not isinstance(report, Mapping):
         return None
     diags = report.get("diagnostics")
     if not isinstance(diags, Mapping) or not diags:
         return None
+    eff_task = str(task_id) if task_id else str(report.get("task_id") or report.get("task") or "")
+    task_tuple: tuple[str, ...] = (eff_task,) if eff_task else ()
     by_diag: dict[str, dict[str, Any]] = {}
+    all_check_obs: list[tuple[str, int, int, float, Sequence[str]]] = []
     all_passed = True
     rates: list[float] = []
     for name, body in diags.items():
@@ -534,7 +650,19 @@ def summarize_diagnostics(report: Mapping[str, Any] | None) -> dict[str, Any] | 
         d_passed = bool(body.get("passed", True))
         if not d_passed:
             all_passed = False
-        by_diag[str(name)] = {"passed": d_passed, "violation_rate": d_rate}
+        raw_checks: list[tuple[str, int, int, float]] = []
+        _collect_pre_clip_checks(body, (), raw_checks)
+        d_obs = [
+            (chk_name or str(name), viol, tot, r, task_tuple)
+            for chk_name, viol, tot, r in raw_checks
+        ]
+        all_check_obs.extend(d_obs)
+        d_by_check = _merge_check_entries(d_obs)
+        by_diag[str(name)] = {
+            "passed": d_passed,
+            "violation_rate": d_rate,
+            "by_check": d_by_check,
+        }
     if not by_diag:
         return None
     return {
@@ -542,6 +670,58 @@ def summarize_diagnostics(report: Mapping[str, Any] | None) -> dict[str, Any] | 
         "passed": all_passed,
         "violation_rate": max(rates) if rates else None,
         "by_diagnostic": by_diag,
+        "by_check": _merge_check_entries(all_check_obs),
+    }
+
+
+def aggregate_diagnostic_summaries(by_task: Mapping[str, Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Aggregate per-task ``summarize_diagnostics`` outputs into suite-level counts and ``by_check`` breakdown."""
+
+    if not by_task:
+        return None
+    rates: list[float] = []
+    per_task_rate: dict[str, float] = {}
+    all_passed = True
+    check_obs: list[tuple[str, int, int, float, Sequence[str]]] = []
+    for tid, dsum in sorted(by_task.items()):
+        if not isinstance(dsum, Mapping):
+            continue
+        if dsum.get("passed") is False:
+            all_passed = False
+        vr = dsum.get("violation_rate")
+        if isinstance(vr, (int, float)) and not isinstance(vr, bool) and math.isfinite(float(vr)):
+            fv = float(vr)
+            rates.append(fv)
+            if fv > 0.0:
+                per_task_rate[str(tid)] = round(fv, 6)
+        raw_by_check = dsum.get("by_check")
+        if isinstance(raw_by_check, Mapping):
+            for chk_name, chk_body in raw_by_check.items():
+                if not isinstance(chk_body, Mapping):
+                    continue
+                c_rate = chk_body.get("violation_rate")
+                if not (
+                    isinstance(c_rate, (int, float))
+                    and not isinstance(c_rate, bool)
+                    and math.isfinite(float(c_rate))
+                ):
+                    continue
+                f_rate = float(c_rate)
+                c_viol = chk_body.get("violations")
+                c_tot = chk_body.get("total")
+                iv = int(c_viol) if isinstance(c_viol, (int, float)) and not isinstance(c_viol, bool) else 0
+                it = int(c_tot) if isinstance(c_tot, (int, float)) and not isinstance(c_tot, bool) else 0
+                c_tasks = [str(t) for t in (chk_body.get("tasks") or ()) if t]
+                if (iv > 0 or f_rate > 0.0) and str(tid) not in c_tasks:
+                    c_tasks.append(str(tid))
+                check_obs.append((str(chk_name), iv, it, f_rate, c_tasks))
+    merged_by_check = _merge_check_entries(check_obs)
+    return {
+        "tasks": len(by_task),
+        "passed": all_passed,
+        "max_violation_rate": round(max(rates), 6) if rates else None,
+        **({"nonzero_tasks": per_task_rate} if per_task_rate else {}),
+        **({"by_check": merged_by_check} if merged_by_check else {}),
     }
 
 
@@ -1034,7 +1214,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
 
 __all__ = [
     "CALIBRATED_PROBE_FLOOR", "CALIBRATED_PROBE_RATCHET_CAP", "ProbeGateVerdict", "SuiteDecision",
-    "TaskPair", "TaskVerdict", "adjusted_confidence", "compare_suite", "evaluate_probe_gate",
-    "extract_diagnostic_violation_rate", "report_horizon_scores", "signed_rank_critical",
+    "TaskPair", "TaskVerdict", "adjusted_confidence", "aggregate_diagnostic_summaries", "compare_suite",
+    "evaluate_probe_gate", "extract_diagnostic_violation_rate", "report_horizon_scores", "signed_rank_critical",
     "signed_rank_interval", "summarize_diagnostics", "summarize_probes", "t_quantile",
 ]

@@ -1514,6 +1514,98 @@ def _builder_stalled(outcome: dict[str, Any]) -> float:
     return max(0.0, stalled - float(research.get("stalled_seconds") or 0.0))
 
 
+def _is_reusable_discovery(disc: Any, *, require_records: bool = False) -> bool:
+    """Whether ``disc`` holds a completed discovery handoff worth inheriting instead of re-running web research."""
+
+    if not isinstance(disc, Mapping):
+        return False
+    status = str(disc.get("status") or "").strip().lower()
+    if status == "search_unavailable":
+        return False
+    has_records = bool(disc.get("records"))
+    has_leads = bool(disc.get("search_leads"))
+    has_acquired = bool(disc.get("acquired_resources"))
+    if disc.get("error") and not (has_records or has_leads or has_acquired):
+        return False
+    if require_records:
+        return status == "complete" or (has_records and status != "")
+    return (
+        status in ("complete", "partial")
+        or has_records
+        or has_leads
+        or has_acquired
+        or int(disc.get("distinct_queries") or 0) > 0
+        or int(disc.get("sources_returned") or 0) > 0
+        or bool(disc.get("search_auth_failed"))
+    )
+
+
+def _extract_reusable_discovery(
+    source: Mapping[str, Any] | None,
+    *,
+    require_records: bool = False,
+) -> dict[str, Any] | None:
+    """Extract a session-stripped reusable discovery payload from an evolver outcome or ``method_research`` record."""
+
+    if not isinstance(source, Mapping):
+        return None
+    mr = source.get("method_research") if isinstance(source.get("method_research"), Mapping) else source
+    if not isinstance(mr, Mapping):
+        return None
+    for key in ("discovery", "inherited_discovery"):
+        cand = mr.get(key)
+        if _is_reusable_discovery(cand, require_records=require_records):
+            return {
+                k: v
+                for k, v in cand.items()
+                if k not in ("session", "builder_started_at", "handoff_sha256")
+            }
+    return None
+
+
+def _bootstrap_completed_discovery(
+    view: Mapping[str, Any] | None,
+    *,
+    require_records: bool = True,
+) -> dict[str, Any] | None:
+    """Return the strongest completed discovery recorded during this run's bootstrap phase."""
+
+    if not isinstance(view, Mapping):
+        return None
+    sessions: list[Mapping[str, Any]] = []
+    seen_ids: set[int] = set()
+
+    def _add(ev: Any) -> None:
+        if isinstance(ev, Mapping) and id(ev) not in seen_ids:
+            seen_ids.add(id(ev))
+            sessions.append(ev)
+
+    for st in view.get("bootstrap_steps") or ():
+        if not isinstance(st, Mapping):
+            continue
+        for earlier in st.get("earlier_evolvers") or ():
+            _add(earlier)
+        _add(st.get("evolver"))
+    for ev in view.get("bootstrap_evolvers") or ():
+        _add(ev)
+
+    best: dict[str, Any] | None = None
+    best_rank = (-1, -1)
+    for sess in sessions:
+        disc = _extract_reusable_discovery(sess, require_records=require_records)
+        if disc is None:
+            continue
+        status = str(disc.get("status") or "").strip().lower()
+        rank = (
+            2 if status == "complete" else (1 if status == "partial" else 0),
+            len(disc.get("records") or ()),
+        )
+        if rank >= best_rank:
+            best = disc
+            best_rank = rank
+    return best
+
+
 def _forecast_fingerprint(evaluation: Evaluation) -> str:
     predicted = np.array(evaluation.predicted, dtype="<f8", copy=True, order="C")
     predicted[np.isnan(predicted)] = np.nan
@@ -3828,6 +3920,11 @@ class Evolution:
                 candidates=boot_cands,
                 timeouts=self.config.timeouts,
             )
+            boot_inherited = (
+                _bootstrap_completed_discovery(live_view, require_records=False)
+                if step > 1
+                else None
+            )
             outcome = self._run_evolver_session(
                 run_id,
                 1,
@@ -3841,6 +3938,7 @@ class Evolution:
                 extra_known=extra_known or None,
                 allow_discovery=(step == 1),
                 stage_tag=f"-boot{step}",
+                inherited_discovery=boot_inherited,
                 bootstrap_mode=True,
                 bootstrap_frontier=frontier,
                 force_template_only=True,
@@ -5930,6 +6028,9 @@ class Evolution:
                 session_judged = self._template_smoke_cache
                 session_evals = self._template_eval_cache
         active_settings = settings
+        active_allow_discovery = allow_discovery
+        active_inherited_discovery = inherited_discovery
+        retry_inherited_from_self = False
         gate, reruns, crashes = self._gate(active_settings.model), 0, 0
         while True:
             session_meta = {
@@ -6023,8 +6124,8 @@ class Evolution:
                     method_research=config.method_research,
                     method_registry=self.method_registry, local_selection=config.local_selection,
                     starting=starting, starting_label=starting_label, extra_archived=effective_extra_archived,
-                    extra_known=extra_known, relay_note=relay_note, allow_discovery=allow_discovery,
-                    stage_tag=stage_tag, inherited_discovery=inherited_discovery,
+                    extra_known=extra_known, relay_note=relay_note, allow_discovery=active_allow_discovery,
+                    stage_tag=stage_tag, inherited_discovery=active_inherited_discovery,
                     fast_track_note=ft_note,
                     shared_judged=session_judged,
                     shared_evals=session_evals,
@@ -6109,11 +6210,20 @@ class Evolution:
             ):
                 if active_settings.reasoning_effort != settings.reasoning_effort:
                     session["reasoning_effort"] = active_settings.reasoning_effort
+                if retry_inherited_from_self:
+                    mr = outcome.get("method_research")
+                    if (
+                        isinstance(mr, dict)
+                        and not mr.get("discovery")
+                        and isinstance(mr.get("inherited_discovery"), Mapping)
+                    ):
+                        mr["discovery"] = dict(mr["inherited_discovery"])
                 return outcome
             body = {"generation": generation, **session_meta, **{key: session.get(key) for key in (
                 "status", "seconds", "tokens", "metered_tokens", "llm_calls", "answered_calls", "failed_calls",
                 "trajectory", "activity", "upstream_error", "stalled_seconds", "queued_seconds", "lost_seconds",
-                "extended_seconds")}, "final_text": str(session.get("final_text") or "")[-4000:], "candidates": []}
+                "extended_seconds")}, "final_text": str(session.get("final_text") or "")[-4000:], "candidates": [],
+                **({"method_research": outcome["method_research"]} if "method_research" in outcome else {})}
             if early_abort and session["status"] != "infra_failed" and not crippled:
                 body["early_abort"] = (
                     f"evolver ended early ({session.get('seconds', 0):.1f}s) with 0 candidates after upstream error; "
@@ -6140,6 +6250,14 @@ class Evolution:
             self._log(run_id, "evolver_finished", body)
             if body.get("rerun"):  # one more session, after the outage if the service is down
                 reruns += 1
+                completed_disc = _extract_reusable_discovery(outcome)
+                if completed_disc is not None:
+                    active_inherited_discovery = completed_disc
+                    active_allow_discovery = False
+                    if inherited_discovery is None:
+                        retry_inherited_from_self = True
+                elif active_inherited_discovery is not None:
+                    active_allow_discovery = False
                 if stepped_effort != active_settings.reasoning_effort and (
                     timed_out_empty or crippled or session.get("status") in ("timeout", "infra_failed")
                 ):
@@ -6686,6 +6804,8 @@ class Evolution:
         chosen_model = self._evolver_model_for(generation, view=view)
         seen = state.tried | {behavior_digest(incumbent)}
         prefer_tpl = bool(self._fast_track_note(generation, view))
+        boot_disc = _bootstrap_completed_discovery(view, require_records=True) if generation == 1 else None
+        propose_allow_disc = boot_disc is None
         if config.beam_width > 1 and config.candidates >= 2:
             resolved_parents = self._resolve_beam_parents(state.frontier, incumbent)
             if len(resolved_parents) >= 2:
@@ -6696,6 +6816,8 @@ class Evolution:
                     total_minutes=config.evolver_minutes,
                     total_tokens=config.evolver_tokens,
                     chosen_model=chosen_model,
+                    allow_discovery=propose_allow_disc,
+                    inherited_discovery=boot_disc,
                 )
                 found, _ = self._collect_beam_candidates(
                     run_id, generation, incumbent, branch_results, seen,
@@ -6712,6 +6834,8 @@ class Evolution:
         sticky_force_tpl = self._auto_fast_track_force_template_only(generation, view)
         outcome = self._run_evolver_session(
             run_id, generation, incumbent, view, snapshot, settings=settings,
+            allow_discovery=propose_allow_disc,
+            inherited_discovery=boot_disc,
             **({"force_template_only": True} if sticky_force_tpl else {}),
         )
         found: list[dict[str, Any]] = []
@@ -6857,7 +6981,19 @@ class Evolution:
                 if beh and beh not in extra_known:
                     extra_known[beh] = f"本代前序接力阶段候选 {cand.get('label') or cand.get('name')}"
         chosen_model = self._evolver_model_for(generation, relay_stage=stage, view=live_view)
-        inherited = round_discovery(live_view["rounds"][-1]) if stage > 1 and live_view["rounds"] else None
+        if stage == 1:
+            boot_disc = (
+                _bootstrap_completed_discovery(live_view, require_records=True)
+                if generation == 1
+                else None
+            )
+            stage_allow_discovery = boot_disc is None
+            inherited = boot_disc
+        else:
+            stage_allow_discovery = False
+            inherited = round_discovery(live_view["rounds"][-1]) if live_view["rounds"] else None
+            if inherited is None and generation == 1:
+                inherited = _bootstrap_completed_discovery(live_view, require_records=True)
         stage_found: list[dict[str, Any]] = []
         stage_rejected: list[dict[str, Any]] = []
         seen = state.tried | {behavior_digest(incumbent)} | stage_seen
@@ -6905,7 +7041,7 @@ class Evolution:
                 relay_note=relay_note,
                 extra_archived=extra_archived,
                 extra_known=extra_known,
-                allow_discovery=(stage == 1),
+                allow_discovery=stage_allow_discovery,
                 stage_tag=f"-r{stage}",
                 inherited_discovery=inherited,
             )
@@ -6926,7 +7062,7 @@ class Evolution:
                 settings=settings, relay_stage=stage, starting=starting,
                 starting_label=starting_label if starting.digest != incumbent.digest else None,
                 extra_archived=extra_archived, extra_known=extra_known,
-                relay_note=relay_note, allow_discovery=(stage == 1), stage_tag=f"-r{stage}",
+                relay_note=relay_note, allow_discovery=stage_allow_discovery, stage_tag=f"-r{stage}",
                 inherited_discovery=inherited,
                 **({"force_template_only": True} if sticky_force_tpl else {}),
             )

@@ -194,8 +194,9 @@ ROUTES = (
           "一次进化运行：各代、候选与比较、验证、训练任务的参考成绩、起点是哪些运行进化出来的、后端会不会自动继续它"),
     Route("GET", "evolutions/{run}/evolver/{generation}", "evolver_session", "进化",
           "一代的评审会话：看了哪些证据和版本、调了哪些工具、改了哪些文件，以及每一步（?steps=0 不带每一步，"
-          "?stage=N 选接力阶段，?branch=B 选束进化分支）",
-          query=("steps", "stage", "branch")),
+          "?stage=N 选接力阶段，?stage=bootstrap|bootstrap_N|bN、?bootstrap=1 或 generation=bootstrap|bN "
+          "选模板引导步骤，?branch=B 选束进化分支）",
+          query=("steps", "stage", "branch", "bootstrap")),
     Route("POST", "evolutions/{run}/stop", "stop", "进化", "这一代结束后停止"),
     Route("POST", "evolutions/{run}/abort", "abort", "进化", "立即中止：正在运行的智能体停下，继续时这一代重跑"),
     Route("POST", "evolutions/{run}/resume", "resume_evolution", "进化",
@@ -1181,16 +1182,25 @@ class Service:
         return view
 
     def evolver_session(self, run_id: str, generation: str, *, steps: str | None = None,
-                        stage: str | None = None, branch: str | None = None) -> dict[str, Any]:
-        from .evolution.process import evolver_session
+                        stage: str | None = None, branch: str | None = None,
+                        bootstrap: str | None = None) -> dict[str, Any]:
+        from .evolution.process import evolver_session, parse_evolver_selector
 
-        if not generation.isdigit():
-            raise ApiError(HTTPStatus.BAD_REQUEST, "generation must be a whole number")
-        stage_num: int | None = None
-        if stage is not None and stage != "":
-            if not (stage.isascii() and stage.isdigit()):
-                raise ApiError(HTTPStatus.BAD_REQUEST, "stage must be a whole number")
-            stage_num = int(stage)
+        boot_flag = False
+        if bootstrap is not None and bootstrap != "":
+            low = bootstrap.strip().lower()
+            if low in ("1", "true", "yes"):
+                boot_flag = True
+            elif low in ("0", "false", "no"):
+                boot_flag = False
+            else:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "bootstrap must be a boolean")
+        try:
+            gen_num, stage_num, want_bootstrap = parse_evolver_selector(
+                generation, stage=stage, bootstrap=boot_flag,
+            )
+        except ValueError as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
         branch_num: int | None = None
         if branch is not None and branch != "":
             if not (branch.isascii() and branch.isdigit()) or int(branch) < 1:
@@ -1202,9 +1212,21 @@ class Service:
             view = self._evo_views.get(run_id)
         if view is None:
             raise ApiError(HTTPStatus.NOT_FOUND, f"no evolution run {run_id}")
-        found = evolver_session(view, int(generation), steps=steps not in ("0", "false", "no"),
-                                stage=stage_num, branch=branch_num)
+        found = evolver_session(
+            view,
+            gen_num,
+            steps=steps not in ("0", "false", "no"),
+            stage=stage_num,
+            branch=branch_num,
+            bootstrap=want_bootstrap,
+        )
         if found is None:
+            if want_bootstrap:
+                step_desc = f" step {stage_num}" if stage_num is not None else ""
+                raise ApiError(
+                    HTTPStatus.NOT_FOUND,
+                    f"{run_id} has no finished bootstrap evolver session{step_desc} in generation {gen_num}",
+                )
             raise ApiError(HTTPStatus.NOT_FOUND, f"{run_id} has no finished evolver session in generation {generation}")
         return found
 
