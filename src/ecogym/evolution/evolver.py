@@ -491,6 +491,8 @@ TEMPLATE_MONOLITH_HARD_MAX_LINES = 550  # hard cap on single-file predictor.py w
 TEMPLATE_BLOAT_WARN_LINES = 450  # non-blocking bloat_warnings line threshold on template/predictor.py
 FRONTIER_DROP_BLOCK_THRESHOLD = 0.05  # check_candidate severe drop below archived non-naive frontier best template
 FRONTIER_MIN_NON_NAIVE_SCORE = 0.05  # minimum archived frontier local score to enable frontier drop guard
+FRONTIER_DROP_DISTINCT_ERR_CORR = 0.90  # distinct model family err_corr ceiling softening frontier drop to warning
+AUTO_SEED_TPL_TASK_CRASH_THRESHOLD = -0.03  # severe per-task template-direct drop disqualifying auto-seeding
 TARGET_STEM_HARDCODE_MIN_DISTINCT = 3  # distinct task target stems in template string literals triggering hard block
 BUILTIN_FUTURE_CONDITIONED_SEQUENCE_TRAINERS = frozenset({
     "dlinear_revin",
@@ -592,7 +594,7 @@ WEAK_START_THRESHOLD = 0.05  # visible local score at/above which mid-tier ancho
 ANCHORING_RISK_GAP_THRESHOLD = -0.015  # cand_local - agent_local_ref below this flags anchoring risk
 ANCHORING_BREAKOUT_MARGIN = 0.02  # target breakout margin above visible local agent baseline
 COLD_START_GROUP_DRO_LAMBDA = 0.5  # worst-group gap penalty weight under cold-start Group-DRO ranking
-BOOTSTRAP_PROBE_FLOOR_MIN = 0.55  # minimum progressive probe pre-screen floor during bootstrap
+BOOTSTRAP_PROBE_FLOOR_MIN = 0.60  # minimum progressive probe pre-screen floor during bootstrap
 BOOTSTRAP_PROBE_FLOOR_OFFSET = 0.10  # bootstrap pre-screen relaxation below min_probe_pass_rate
 DEAD_END_REPAIR_PROBE_GAIN = 0.05  # probe pass-rate gain that downgrades dead-end hard block to warning
 DEAD_END_REPAIR_MIN_GROUP_GAIN = 0.03  # worst-group local gain that downgrades dead-end hard block to warning
@@ -743,19 +745,27 @@ def _publish_adapter(root: Path, adapter: Path, variant: str) -> None:
     prepare_workspace_tree(root / "work" / "variants" / variant)
 
 
+_GENERIC_VERSION_TOKEN_RE = re.compile(r"^v\d+$", re.IGNORECASE)
+
+
 def forbidden_terms(tasks: Sequence[TaskSpec]) -> list[str]:
     """Names of the training tasks: dataset, card, task and episode ids, and their identifier-like parts.
 
     A part that mixes letters and digits (``site2018`` in ``domain.site2018.entity.target@1``) names a
-    dataset as surely as the full id; plain words and bare numbers stay allowed, they are domain vocabulary.
+    dataset as surely as the full id; plain words, bare numbers, and generic version tags (``v1``, ``v2``)
+    stay allowed because they are domain-agnostic vocabulary.
     """
 
     terms = set()
     for task in tasks:
         names = {task.dataset, base_id(task.id), task.id, *task.episodes}
         terms |= names
-        terms |= {part for name in names for part in re.split(r"[._@:/-]", name)
-                  if re.search(r"[A-Za-z]", part) and re.search(r"\d", part)}
+        terms |= {
+            part for name in names for part in re.split(r"[._@:/-]", name)
+            if re.search(r"[A-Za-z]", part)
+            and re.search(r"\d", part)
+            and not _GENERIC_VERSION_TOKEN_RE.match(part)
+        }
     return sorted(terms)
 
 
@@ -1057,6 +1067,16 @@ def _build_train_prefix_schema_preview(benches: Sequence[Bench]) -> dict[str, An
             seg_arr = np.asarray(item["segment_id"], dtype=np.int64)
             arrays_meta["segment_id"] = {"shape": [int(d) for d in seg_arr.shape], "dtype": "int64"}
             predict_meta["segment_id"] = {"shape": ["<=context_length"], "dtype": "int64"}
+        spec_cols_list = [dict(c) for c in (spec.get("columns") or ()) if isinstance(c, Mapping)]
+        spec_preview: dict[str, Any] = {
+            "columns": spec_cols_list,
+            "targets": targets,
+            "horizons": horizons,
+            "known_future_columns": fcols if has_future else [],
+            "season_steps": int(spec.get("season_steps") or 1),
+        }
+        if isinstance(spec.get("bounds"), Mapping) and spec.get("bounds"):
+            spec_preview["bounds"] = dict(spec["bounds"])
         task_rows.append({
             "task_id": str(item["task_id"]),
             "group": str(getattr(bench.task, "dataset", "") or base_id(bench.task.id)),
@@ -1064,14 +1084,16 @@ def _build_train_prefix_schema_preview(benches: Sequence[Bench]) -> dict[str, An
             "step": str(item.get("step") or ""),
             "season_steps": int(spec.get("season_steps") or 1),
             "rows": int(item.get("rows") or 0),
-            "columns": cols,
+            "manifest_columns": cols,
+            "columns": spec_cols_list,
+            "spec_columns": spec_cols_list,
+            "spec": spec_preview,
             "targets": targets,
             "horizons": horizons,
             "actions": actions,
             "future_columns": fcols if has_future else [],
             "has_future": has_future,
             "has_segment_id": has_segment_id,
-            "spec_columns": [dict(c) for c in (spec.get("columns") or ()) if isinstance(c, Mapping)],
             "arrays": arrays_meta,
             "predict_arrays": predict_meta,
         })
@@ -1079,7 +1101,12 @@ def _build_train_prefix_schema_preview(benches: Sequence[Bench]) -> dict[str, An
         "schema": "ecogym.train-prefix-schema/1",
         "source_stage": MAX_STAGE_STANDALONE,
         "contract_notes": {
+            "manifest_columns_type": "list[str] matching task['columns'] in <data-dir>/manifest.json",
             "manifest_task_columns_type": "list[str] in <data-dir>/manifest.json",
+            "columns_type": (
+                "list[dict] ({name, role, ...}) matching task['spec']['columns'] "
+                "and model_def.predict(..., spec)['columns']"
+            ),
             "spec_columns_type": (
                 "list[dict] ({name, role, ...}) in task['spec']['columns'] and model_def.predict(..., spec)"
             ),
@@ -1176,12 +1203,26 @@ def _smoke_reports_have_gate_failure(reports: Mapping[str, Any] | None) -> bool:
 
 
 def _is_disqualified_frontier_candidate(cand_rec: Mapping[str, Any]) -> bool:
-    """True when an archived candidate failed hard probe/diagnostic gates or regressed on hidden comparison,
-    so its local smoke score must not become a hard-blocking frontier floor for future generations."""
+    """True when an archived or relay-stage candidate failed hard probe/diagnostic gates or regressed on
+    hidden/relay comparison, so its local smoke score must not become a hard-blocking frontier floor."""
 
     status = str(cand_rec.get("status") or "").strip().lower()
-    if status in ("invalid", "rejected", "duplicate"):
+    if status in ("invalid", "rejected", "duplicate", "failed", "pruned"):
         return True
+    if cand_rec.get("rejected") is True or cand_rec.get("tail_loss_rejected") is True:
+        return True
+    if cand_rec.get("probe_passed") is False or cand_rec.get("diag_passed") is False:
+        return True
+    raw_reason = str(cand_rec.get("reason") or "").strip().lower()
+    if any(tok in raw_reason for tok in ("probe", "diagnostic", "tail_loss", "rejected", "invalid")):
+        return True
+    mean_delta = finite_float(cand_rec.get("mean_delta"))
+    if mean_delta is not None and mean_delta < 0.0:
+        return True
+    if not cand_rec.get("adopted"):
+        top_delta = finite_float(cand_rec.get("delta"))
+        if top_delta is not None and top_delta < 0.0:
+            return True
     sm = cand_rec.get("smoke")
     if isinstance(sm, Mapping):
         sm_probes = sm.get("probes")
@@ -1208,6 +1249,295 @@ def _is_disqualified_frontier_candidate(cand_rec: Mapping[str, Any]) -> bool:
             if delta is not None and delta < 0.0:
                 return True
     return False
+
+
+def _collect_disqualified_frontier_digests(view: Mapping[str, Any]) -> set[str]:
+    """Collect digests of all candidates (round final, relay stage, or failed bootstrap) disqualified from
+    acting as a hard-blocking local frontier floor."""
+
+    disqualified: set[str] = set()
+    if not isinstance(view, Mapping):
+        return disqualified
+    for bstep in view.get("bootstrap_steps") or ():
+        if not isinstance(bstep, Mapping):
+            continue
+        for bc in bstep.get("candidates") or ():
+            if not isinstance(bc, Mapping):
+                continue
+            b_dig = str(bc.get("digest") or "")
+            if not b_dig:
+                continue
+            if _is_disqualified_frontier_candidate(bc):
+                disqualified.add(b_dig)
+    for rd in view.get("rounds") or ():
+        if not isinstance(rd, Mapping):
+            continue
+        for cand_rec in rd.get("candidates") or ():
+            if not isinstance(cand_rec, Mapping):
+                continue
+            c_dig = str(cand_rec.get("digest") or "")
+            if c_dig and _is_disqualified_frontier_candidate(cand_rec):
+                disqualified.add(c_dig)
+        relay_deltas: dict[str, list[float]] = {}
+        for st in rd.get("relay_stages") or ():
+            if not isinstance(st, Mapping):
+                continue
+            for rej in st.get("rejected") or ():
+                if isinstance(rej, Mapping) and rej.get("digest"):
+                    disqualified.add(str(rej["digest"]))
+            name_to_dig: dict[str, str] = {}
+            for rc in st.get("candidates") or ():
+                if not isinstance(rc, Mapping):
+                    continue
+                r_dig = str(rc.get("digest") or "")
+                r_name = str(rc.get("name") or "")
+                if r_name and r_dig:
+                    name_to_dig[r_name] = r_dig
+                if r_dig and _is_disqualified_frontier_candidate(rc):
+                    disqualified.add(r_dig)
+            for rk in st.get("ranking") or ():
+                if not isinstance(rk, Mapping):
+                    continue
+                rk_dig = str(rk.get("digest") or name_to_dig.get(str(rk.get("name") or "")) or "")
+                if not rk_dig:
+                    continue
+                if _is_disqualified_frontier_candidate(rk):
+                    disqualified.add(rk_dig)
+                md = finite_float(rk.get("mean_delta"))
+                if md is not None:
+                    relay_deltas.setdefault(rk_dig, []).append(md)
+        for r_dig, mds in relay_deltas.items():
+            if mds and (sum(mds) / len(mds)) < 0.0:
+                disqualified.add(r_dig)
+    return disqualified
+
+
+def _select_persisted_bootstrap_frontier(
+    view: Mapping[str, Any],
+    explicit_frontier: Sequence[Mapping[str, Any]] = (),
+    *,
+    limit: int = 4,
+) -> list[dict[str, Any]]:
+    """Select strong bootstrap specialists (best overall + best probe + best per-group) to persist post-bootstrap."""
+
+    pool_by_digest: dict[str, dict[str, Any]] = {}
+
+    def _entry_score(item: Mapping[str, Any]) -> float | None:
+        for key in ("det_score", "score", "mean_score", "local_score"):
+            v = finite_float(item.get(key))
+            if v is not None:
+                return v
+        return None
+
+    def _ingest(raw: Mapping[str, Any], *, step_hint: Any = None, from_frontier: bool = False) -> None:
+        if not isinstance(raw, Mapping):
+            return
+        dig = str(raw.get("digest") or "").strip()
+        raw_lbl = str(raw.get("label") or raw.get("name") or "").strip()
+        pool_key = dig or (f"label:{raw_lbl}" if (from_frontier and raw_lbl) else "")
+        if not pool_key:
+            return
+        status = str(raw.get("status") or "").strip().lower()
+        if status in ("invalid", "rejected", "duplicate", "failed"):
+            return
+        if raw.get("diag_passed") is False:
+            return
+        sc = _entry_score(raw)
+        if sc is None or sc <= 0.0:
+            return
+        entry = dict(raw)
+        entry["_pool_key"] = pool_key
+        if step_hint is not None and entry.get("step") is None:
+            entry["step"] = step_hint
+        if not str(entry.get("label") or "").strip():
+            st_n = entry.get("step")
+            nm = str(entry.get("name") or "").strip()
+            if st_n is not None and nm:
+                entry["label"] = f"b{st_n}{nm}"
+            elif nm:
+                entry["label"] = nm
+            else:
+                entry["label"] = f"boot_{dig[:8]}"
+        if from_frontier:
+            entry["_from_frontier"] = True
+        prev = pool_by_digest.get(pool_key)
+        if prev is None:
+            pool_by_digest[pool_key] = entry
+        else:
+            # Prefer richer entry (frontier entry or one with probe_pass_rate / group_scores)
+            merged = {**prev, **{k: v for k, v in entry.items() if v is not None}}
+            if prev.get("_from_frontier") or entry.get("_from_frontier"):
+                merged["_from_frontier"] = True
+            pool_by_digest[pool_key] = merged
+
+    for item in explicit_frontier or ():
+        _ingest(item, from_frontier=True)
+    if isinstance(view, Mapping):
+        for item in view.get("bootstrap_frontier") or ():
+            _ingest(item, from_frontier=True)
+        for bstep in view.get("bootstrap_steps") or ():
+            if not isinstance(bstep, Mapping):
+                continue
+            st_num = bstep.get("step")
+            for item in bstep.get("frontier") or ():
+                _ingest(item, step_hint=st_num, from_frontier=True)
+            for item in bstep.get("candidates") or ():
+                _ingest(item, step_hint=st_num, from_frontier=False)
+            grad = bstep.get("graduated_candidate")
+            if isinstance(grad, Mapping):
+                _ingest(grad, step_hint=st_num, from_frontier=True)
+
+    if not pool_by_digest:
+        return []
+    all_entries = list(pool_by_digest.values())
+    all_entries.sort(
+        key=lambda it: (
+            bool(it.get("hard_gates_passed")),
+            bool(it.get("probe_passed")),
+            bool(it.get("_from_frontier")),
+            _entry_score(it) or -1e9,
+            finite_float(it.get("probe_pass_rate")) or -1.0,
+        ),
+        reverse=True,
+    )
+    chosen: list[dict[str, Any]] = []
+    chosen_digests: set[str] = set()
+
+    def _take(item: dict[str, Any] | None) -> None:
+        if item is None or len(chosen) >= max(1, int(limit)):
+            return
+        key = str(item.get("_pool_key") or item.get("digest") or "").strip()
+        if not key or key in chosen_digests:
+            return
+        chosen_digests.add(key)
+        clean = {k: v for k, v in item.items() if not k.startswith("_")}
+        chosen.append(clean)
+
+    # 1) Best overall candidate (and top explicit frontier lead)
+    _take(all_entries[0])
+
+    # 2) Best probe specialist (high probe_pass_rate with positive score, e.g. Run #1 b3a at 83.4%/85.94%)
+    probe_cands = [
+        it for it in all_entries
+        if (pr := finite_float(it.get("probe_pass_rate"))) is not None
+        and pr >= 0.50
+        and (_entry_score(it) or 0.0) > 0.05
+    ]
+    if probe_cands:
+        best_probe = max(
+            probe_cands,
+            key=lambda it: (finite_float(it.get("probe_pass_rate")) or -1.0, _entry_score(it) or -1e9),
+        )
+        _take(best_probe)
+
+    # 3) Best per-group specialist whenever another bootstrap candidate beat the #1 overall on a group
+    top_groups = all_entries[0].get("group_scores") or all_entries[0].get("groups") or {}
+    all_groups: set[str] = set()
+    for it in all_entries:
+        gs = it.get("group_scores") or it.get("groups")
+        if isinstance(gs, Mapping):
+            all_groups.update(str(k) for k in gs)
+    for grp in sorted(all_groups):
+        if len(chosen) >= max(1, int(limit)):
+            break
+        best_grp_item: dict[str, Any] | None = None
+        best_grp_val: float | None = None
+        for it in all_entries:
+            gs = it.get("group_scores") or it.get("groups")
+            if not isinstance(gs, Mapping) or grp not in gs:
+                continue
+            raw_v = gs[grp]
+            gv = finite_float(raw_v.get("score", raw_v.get("mean")) if isinstance(raw_v, Mapping) else raw_v)
+            if gv is None:
+                continue
+            if best_grp_val is None or gv > best_grp_val + 1e-9:
+                best_grp_val = gv
+                best_grp_item = it
+        top_gv_raw = top_groups.get(grp) if isinstance(top_groups, Mapping) else None
+        top_gv = finite_float(
+            top_gv_raw.get("score", top_gv_raw.get("mean")) if isinstance(top_gv_raw, Mapping) else top_gv_raw
+        )
+        if best_grp_item is not None and best_grp_val is not None and (top_gv is None or best_grp_val > top_gv + 1e-4):
+            _take(best_grp_item)
+
+    # 4) Fill remaining slots from frontier / sorted entries
+    for it in all_entries:
+        if len(chosen) >= max(1, int(limit)):
+            break
+        if it.get("_from_frontier") or it.get("hard_gates_passed"):
+            _take(it)
+    return chosen
+
+
+def _template_crash_digests(
+    view: Mapping[str, Any],
+    incumbent_digest: str,
+    *,
+    crash_threshold: float = AUTO_SEED_TPL_TASK_CRASH_THRESHOLD,
+) -> set[str]:
+    """Return non-incumbent digests that suffered severe per-task template-direct crashes
+    (``tpl_task_delta < -0.03``)."""
+
+    if not isinstance(view, Mapping):
+        return set()
+    tpl_scores: dict[tuple[str, str], float] = {}
+    cand_round_inc: dict[str, str] = {}
+    for rd in view.get("rounds") or ():
+        if not isinstance(rd, Mapping):
+            continue
+        rd_inc = str(rd.get("incumbent") or "")
+        for cand in rd.get("candidates") or ():
+            if isinstance(cand, Mapping) and cand.get("digest") and rd_inc:
+                cand_round_inc.setdefault(str(cand["digest"]), rd_inc)
+        attr = rd.get("template_attribution")
+        if isinstance(attr, Mapping):
+            for arm in (attr.get("arms") or {}).values():
+                if not isinstance(arm, Mapping):
+                    continue
+                h_dig = str(arm.get("harness") or "")
+                if not h_dig:
+                    continue
+                for tid, row in (arm.get("tasks") or {}).items():
+                    tpl = (row.get("template") or {}) if isinstance(row, Mapping) else {}
+                    sc = finite_float(tpl.get("score")) if isinstance(tpl, Mapping) else None
+                    if tpl.get("status") == "ok" and sc is not None:
+                        tpl_scores[(h_dig, str(tid))] = sc
+        for ep in rd.get("episodes") or ():
+            if not isinstance(ep, Mapping):
+                continue
+            if not (ep.get("fast_track") or ep.get("scored_start")):
+                continue
+            if ep.get("status") != "finished":
+                continue
+            h_dig = str(ep.get("harness") or "")
+            tid = str(ep.get("task") or "")
+            sc = finite_float(ep.get("score"))
+            if h_dig and tid and sc is not None:
+                tpl_scores.setdefault((h_dig, tid), sc)
+    if not tpl_scores:
+        return set()
+    seed_dig = str((view.get("seed") or {}).get("digest") or "")
+    inc_by_task: dict[str, float] = {
+        tid: sc for (dig, tid), sc in tpl_scores.items() if dig == incumbent_digest
+    }
+    by_digest: dict[str, dict[str, float]] = {}
+    for (dig, tid), sc in tpl_scores.items():
+        if dig == incumbent_digest:
+            continue
+        by_digest.setdefault(dig, {})[tid] = sc
+    crashed: set[str] = set()
+    for dig, task_map in by_digest.items():
+        round_inc_dig = cand_round_inc.get(dig, "")
+        for tid, sc in task_map.items():
+            ref_sc = inc_by_task.get(tid)
+            if ref_sc is None and round_inc_dig:
+                ref_sc = tpl_scores.get((round_inc_dig, tid))
+            if ref_sc is None and incumbent_digest == seed_dig:
+                ref_sc = 0.0
+            if ref_sc is not None and (sc - ref_sc) < crash_threshold - 1e-9:
+                crashed.add(dig)
+                break
+    return crashed
 
 
 def _compared(view: dict[str, Any], *, finished_only: bool = False) -> list[tuple[dict[str, Any], dict[str, Any]]]:
@@ -1376,6 +1706,8 @@ def archive_versions(view: dict[str, Any], incumbent: Harness,
         own_relay.items(), key=lambda kv: -float((kv[1].get("decision") or {}).get("delta") or 0.0)
     ):
         add(r_label, r_cand.get("digest"))
+    for bf_entry in _select_persisted_bootstrap_frontier(view):
+        add(str(bf_entry.get("label") or ""), bf_entry.get("digest"))
     earlier = [(other, round_, candidate) for other in prior for round_, candidate in _compared(other)]
     earlier.sort(key=lambda item: (item[2].get("parent") != incumbent.digest, -(item[2]["decision"].get("delta") or 0)))
     for other, round_, candidate in earlier:
@@ -2428,31 +2760,57 @@ def _fit_task_future_stats(
     return buckets
 
 
+_ROLE_FUTURE_SLOT_CAPS: dict[str, int] = {
+    "action": 8,
+    "environment": 12,
+    "state": 4,
+    "other": 4,
+}
+
+
 def _role_future_slot_groups(
     future_buckets: Mapping[str, Sequence[tuple[int, int | None, float, float]]],
     *,
     action_slots: int | None = None,
+    role_slots: Mapping[str, int] | None = None,
     role_buckets: Sequence[str] = _ROLE_BUCKETS,
 ) -> tuple[int, list[Sequence[tuple[int, int | None, float, float]]]]:
-    """Build unpooled action slots + remaining semantic role buckets (up to ``MAX_ACTION_FUTURE_SLOTS``)."""
+    """Build unpooled per-role known-future slots (preventing multi-column opposite-sign cancellation)."""
 
     action_entries = list(future_buckets.get("action") or ())
-    if action_slots is None:
+    if role_slots is not None:
+        raw_act = role_slots.get("action", action_slots)
+        cap_act = _ROLE_FUTURE_SLOT_CAPS.get("action", MAX_ACTION_FUTURE_SLOTS)
+        eff_action_slots = max(1, min(cap_act, int(raw_act if raw_act is not None else max(1, len(action_entries)))))
+    elif action_slots is None:
         eff_action_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, len(action_entries)))
     else:
         eff_action_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, int(action_slots)))
-    groups: list[Sequence[tuple[int, int | None, float, float]]]
-    if eff_action_slots == 1:
-        groups = [action_entries]
-    elif len(action_entries) <= eff_action_slots:
-        groups = [(entry,) for entry in action_entries]
-        while len(groups) < eff_action_slots:
-            groups.append(())
-    else:
-        groups = [(entry,) for entry in action_entries[: eff_action_slots - 1]]
-        groups.append(tuple(action_entries[eff_action_slots - 1 :]))
+
+    def _split_entries(
+        entries: Sequence[tuple[int, int | None, float, float]], n_slots: int
+    ) -> list[Sequence[tuple[int, int | None, float, float]]]:
+        items = list(entries)
+        if n_slots <= 1:
+            return [items]
+        if len(items) <= n_slots:
+            out_g: list[Sequence[tuple[int, int | None, float, float]]] = [(entry,) for entry in items]
+            while len(out_g) < n_slots:
+                out_g.append(())
+            return out_g
+        out_g = [(entry,) for entry in items[: n_slots - 1]]
+        out_g.append(tuple(items[n_slots - 1 :]))
+        return out_g
+
+    groups: list[Sequence[tuple[int, int | None, float, float]]] = _split_entries(action_entries, eff_action_slots)
     for b in role_buckets[1:]:
-        groups.append(future_buckets.get(b) or ())
+        b_entries = future_buckets.get(b) or ()
+        if role_slots is not None:
+            b_cap = _ROLE_FUTURE_SLOT_CAPS.get(str(b), 4)
+            b_slots = max(1, min(b_cap, int(role_slots.get(str(b), 1))))
+            groups.extend(_split_entries(b_entries, b_slots))
+        else:
+            groups.append(b_entries)
     return eff_action_slots, groups
 
 
@@ -2464,14 +2822,17 @@ def _role_future_vector(
     future_buckets: Mapping[str, Sequence[tuple[int, int | None, float, float]]],
     *,
     action_slots: int = 1,
+    role_slots: Mapping[str, int] | None = None,
 ) -> np.ndarray:
     """Fixed-width aligned known-future summary: [mean(fz), mean(fdz), mean(path_dz)] per role slot.
 
-    Uses ``action_slots`` dedicated action channels (default ``1`` -> 12 features for backward compatibility;
-    ``>= 2`` preserves distinct signed action controls without opposite-sign cancellation).
+    Uses dedicated per-role slots when ``role_slots`` is supplied (preventing multi-column environment
+    or action opposite-sign averaging) while keeping default ``action_slots=1`` 100% backward compatible.
     """
 
-    _eff_action_slots, groups = _role_future_slot_groups(future_buckets, action_slots=action_slots)
+    _eff_action_slots, groups = _role_future_slot_groups(
+        future_buckets, action_slots=action_slots, role_slots=role_slots
+    )
     out = np.zeros(len(groups) * 3, dtype=np.float64)
     if (
         fit_future is None
@@ -2748,6 +3109,7 @@ def evaluate_program_diagnostics(bench: Bench, evaluation: Evaluation | None) ->
 
 
 _REAL_RUN_PREDICTOR = run_predictor
+_REAL_JUDGE_PROGRAM = judge_program
 
 
 def probe_failure_summary(bench: Bench, reason: str) -> dict[str, Any]:
@@ -3058,22 +3420,28 @@ def _resolve_probe_gate_incumbent(
     incumbent_episode_probe_rate: float | None,
     *,
     ref_reports: Mapping[str, Mapping[str, Any]] | None = None,
+    fast_track: bool = False,
 ) -> tuple[Mapping[str, Mapping[str, Any]] | None, float | None]:
-    """Align local template probe gating with real incumbent episode performance when the raw template is naive.
+    """Align local template probe gating with real incumbent performance while preventing apples-to-oranges deadlocks.
 
     When the incumbent template is non-naive (mean local score > 0.05) or already meets
     ``min_probe_pass_rate``, keep ``ref_probes`` unchanged. When the raw incumbent template is a
-    naive/seed baseline (mean local score <= 0.05 and aggregate probe rate < ``min_probe_pass_rate``,
-    e.g. a Gen 0 seed at 0% probes while Gen 0 episodes achieved 87.7%), promote the true observed
-    ``incumbent_episode_probe_rate`` without clamping it down to ``min_probe_pass_rate`` so
-    ``check_candidate`` enforces and displays the exact outer-loop
-    ``required_probe_pass_rate = max(min_rate, ep_rate - tol)`` rather than hiding the real gate.
+    naive/seed baseline (mean local score <= 0.05 and aggregate probe rate < ``min_probe_pass_rate``):
+    - In ``fast_track`` mode (where bare templates compete directly in ``compare_suite`` without inner-loop
+      agent episodes), promote the full observed ``incumbent_episode_probe_rate`` so ``check_candidate``
+      enforces ``max(min_rate, inc_ep - tol)``.
+    - In non-``fast_track`` mode (pre-episode template gate before agent episodes run), cap the hard
+      ``check_candidate`` requirement at ``min_probe_pass_rate`` (returning ``min(ep_rate, min_rate)``),
+      preventing Gen 0 30-minute agent-episode probe rates from deadlocking bare cross-domain templates
+      while full ``inc_ep - tol`` enforcement stays active in episode ``compare_suite`` and ``fast_track``.
     """
 
-    if not ref_probes:
-        return None, incumbent_episode_probe_rate
     min_rate = finite_float(getattr(suite_gates, "min_probe_pass_rate", None))
     ep_rate = finite_float(incumbent_episode_probe_rate)
+    if not ref_probes:
+        if not fast_track and min_rate is not None and ep_rate is not None:
+            return None, min(ep_rate, min_rate)
+        return None, ep_rate
     if min_rate is not None and ep_rate is not None:
         ref_scores = [
             float(rep["score"])
@@ -3105,7 +3473,9 @@ def _resolve_probe_gate_incumbent(
             if ref_rates:
                 ref_agg = sum(ref_rates) / len(ref_rates)
                 if ref_agg < min_rate - 1e-9 and ep_rate > ref_agg + 1e-9:
-                    return None, ep_rate
+                    if fast_track:
+                        return None, ep_rate
+                    return None, min(ep_rate, min_rate)
     return ref_probes, None
 
 
@@ -3151,6 +3521,17 @@ def _import_acquire_module() -> Any:
     except ImportError as exc:
         raise ToolError(f"dynamic model acquisition runtime is unavailable: {exc}") from None
     return acquire_mod
+
+
+def _import_tabular_features_module() -> Any:
+    """Import shared ``ecogym.episodes.models.tabular_features`` lazily (clean fallback until merged)."""
+
+    try:
+        from ..episodes.models import tabular_features as tf_mod
+
+        return tf_mod
+    except Exception:
+        return None
 
 
 _PEP508_DIST_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
@@ -3800,12 +4181,16 @@ class EvolverTools:
         self.method_probes: list[dict[str, Any]] = []
         self.model_context = model_context
         self._model_acquire_override = model_acquire_enabled
+        self._blackbox_audit_cache: dict[tuple[str, tuple[str, ...]], tuple[list[str], list[str]]] = {}
+        self._model_tool_seconds_total: float = 0.0
+        self._model_devices_used: set[str] = set()
         self.frontier_local_scores: dict[str, float] = {
             str(lbl): float(sc)
             for lbl, raw_sc in (frontier_local_scores or {}).items()
             if (sc := finite_float(raw_sc)) is not None
         }
         excluded_f_digests = {str(d) for d in (excluded_frontier_digests or ()) if d}
+        self._excluded_frontier_digests: frozenset[str] = frozenset(excluded_f_digests)
         if self._shared_judged is not None and self.archived:
             init_benches = self._all_benches()
             if init_benches:
@@ -3868,7 +4253,7 @@ class EvolverTools:
         min_rate = finite_float(getattr(getattr(self, "suite_gates", None), "min_probe_pass_rate", None))
         if min_rate is None:
             return None
-        return round(max(BOOTSTRAP_PROBE_FLOOR_MIN, min_rate - BOOTSTRAP_PROBE_FLOOR_OFFSET), 4)
+        return round(min(min_rate, max(BOOTSTRAP_PROBE_FLOOR_MIN, min_rate - BOOTSTRAP_PROBE_FLOOR_OFFSET)), 4)
 
     def _evaluate_screen_probe_gate(
         self,
@@ -3902,6 +4287,7 @@ class EvolverTools:
             suite_gates,
             getattr(self, "incumbent_episode_probe_rate", None),
             ref_reports=ref_reports,
+            fast_track=bool(getattr(self, "fast_track_active", False)),
         )
         return evaluate_probe_gate(
             cand_task_probes,
@@ -4297,10 +4683,14 @@ class EvolverTools:
                                     "description": (
                                         "可选：是否在训练与自动评测前结构性屏蔽 `arrays['future']` 中全部 "
                                         "`role='action'` 未来列。"
-                                        "自定义 `.py` 脚本在含控制列的任务上**默认 `false`**；"
-                                        "内置未来条件序列训练器（`dlinear_revin`/`itransformer_revin`/"
+                                        "自定义 `.py` 脚本、内置表格训练器（`lightgbm`/`catboost`/`xgboost`/"
+                                        "`tabm`/`realmlp`）"
+                                        "与内置未来条件序列训练器（`dlinear_revin`/`itransformer_revin`/"
                                         "`timexer_revin`/`mirnn_masked`/`nsm_ude_pulse`）"
-                                        "在含未来控制列时默认 `false`，通道独立 `patchtst_revin` 及表格类默认 `true`。"
+                                        "在含未来控制列的任务上**默认 `false`**；"
+                                        "仅无未来控制头的通道独立序列训练器（如 `patchtst_revin`）默认 `true`。"
+                                        "设为 `true` 时单跑动作反事实探针记为 N/A，应重点依据 `blend_uq_score`、"
+                                        "`blend_probe_pass_rate` 与掩码融合诊断违例率决策。"
                                         "⚠ 警告：设为 `true` 时宿主会在 `model_def.predict()` 看到输入前清零 "
                                         "`arrays['future']` 的 action 列；若 `model_def.py` 需要读取 `future` 控制列"
                                         "（如机制控制项 + 控制盲残差 `g`），必须传 `control_blind=false` "
@@ -5053,12 +5443,8 @@ class EvolverTools:
         if not base or base not in self.archived:
             inferred = self._infer_implicit_base(against_incumbent)
             if inferred and inferred in self.archived:
-                against_inf_tpl = {
-                    line for line in edit_lines(root, self.archived[inferred].root)
-                    if line.startswith("template/")
-                }
-                against_inc_other = {line for line in against_incumbent if not line.startswith("template/")}
-                return against_incumbent, against_inf_tpl | against_inc_other
+                against_inf = edit_lines(root, self.archived[inferred].root)
+                return against_incumbent, (against_inf & against_incumbent)
             return against_incumbent, against_incumbent
         if scope == "template":
             against_base_tpl = {
@@ -5096,20 +5482,78 @@ class EvolverTools:
         finally:
             shutil.rmtree(folder, ignore_errors=True)
 
+    def _is_incumbent_naive_local(self) -> bool:
+        """True when incumbent local template mean is known to be naive (<= COLD_START_NAIVE_LOCAL_SCORE)."""
+
+        if self.smoke is None or self.incumbent is None:
+            return False
+        if self._incumbent_smoke is not None:
+            inc_mean = self._reports_mean_score(self._incumbent_smoke)
+            return inc_mean is not None and inc_mean <= COLD_START_NAIVE_LOCAL_SCORE
+        try:
+            inc_mean = self._reports_mean_score(self.incumbent_smoke())
+        except Cancelled:
+            raise
+        except Exception:
+            return False
+        return inc_mean is not None and inc_mean <= COLD_START_NAIVE_LOCAL_SCORE
+
+    def _effective_overlap_base(self, name: str, against_incumbent: set[str]) -> str | None:
+        """Return explicit starting base label or implicitly inferred archived stepping-stone base."""
+
+        base = self.bases.get(name)
+        if base:
+            return base
+        return self._infer_implicit_base(against_incumbent)
+
+    def _net_ecotk_scaffold_overlap(self, first: set[str], second: set[str]) -> float | None:
+        """Overlap net of shared ``template/ecotk/`` helper scaffold while incumbent is naive ``seed``.
+
+        Returns ``None`` unless both candidates share substantial ``template/ecotk/`` scaffold lines
+        AND both contain substantial template edits outside that shared scaffold (so twin clones
+        that duplicate ``predictor.py`` or a whole ``ecotk/`` model module remain strictly blocked).
+        """
+
+        shared_ecotk = {ln for ln in (first & second) if ln.startswith("template/ecotk/")}
+        if len(shared_ecotk) < 15:
+            return None
+        first_net = first - shared_ecotk
+        second_net = second - shared_ecotk
+        if min(len(first_net), len(second_net)) < 10:
+            return None
+        if not any(ln.startswith("template/") for ln in first_net) or not any(
+            ln.startswith("template/") for ln in second_net
+        ):
+            return None
+        if len(first_net) / max(1, len(first)) < 0.15 or len(second_net) / max(1, len(second)) < 0.15:
+            return None
+        if not self._is_incumbent_naive_local():
+            return None
+        return edit_overlap(first_net, second_net)
+
     def _overlap_score(self, name: str, other: str,
                        edits: dict[str, tuple[set[str], set[str]]]) -> tuple[float, float | None]:
-        """Return (effective_overlap, own_overlap_if_same_base); skips unedited sibling directories."""
+        """Return (effective_overlap, own_overlap_if_same_base); skips unedited sibling directories.
+
+        When siblings share an explicit OR implicitly inferred archived stepping-stone base, measures
+        overlap relative to that shared archived base instead of diffing everything against 46L ``seed``.
+        While incumbent is naive, also discounts shared ``template/ecotk/`` utility scaffolding whenever
+        both candidates carry substantial independent template edits outside the shared scaffold.
+        """
 
         mine = edits.get(name, (set(), set()))
         theirs = edits.get(other, (set(), set()))
         if not mine[1] or not theirs[1]:  # sibling has not been modified from its starting base yet
             return 0.0, None
-        base = self.bases.get(name)
-        other_base = self.bases.get(other)
+        base = self._effective_overlap_base(name, mine[0])
+        other_base = self._effective_overlap_base(other, theirs[0])
         if base and other_base == base:
             own = edit_overlap(mine[1], theirs[1])
-            return own, own
+            net = self._net_ecotk_scaffold_overlap(mine[1], theirs[1])
+            eff = min(own, net) if net is not None else own
+            return eff, eff
         raw = edit_overlap(mine[0], theirs[0])
+        eff = raw
         if base != other_base:
             # Distinct starting ancestors — including cold-start asymmetric pairs where base=None (incumbent seed)
             # meets base=<archived> — share inherited scaffolding relative to the tiny seed template even when
@@ -5120,8 +5564,11 @@ class EvolverTools:
             if mine_tpl and their_tpl:
                 denom = min(len(mine[1]), len(theirs[1]))
                 inc_containment = (len(mine[1] & theirs[1]) / denom) if denom > 0 else 0.0
-                return min(raw, inc_containment), None
-        return raw, None
+                eff = min(eff, inc_containment)
+        net = self._net_ecotk_scaffold_overlap(mine[0], theirs[0])
+        if net is not None:
+            eff = min(eff, net)
+        return eff, None
 
     def _template_overlap_eligible(
         self,
@@ -5479,7 +5926,7 @@ class EvolverTools:
                         "已降级为软提醒放行以支持强基线成对对照（逐时刻预测完全一致或同质克隆仍会被拦截）。"
                     )
                     continue
-            base = self.bases.get(name)
+            base = self._effective_overlap_base(name, edits.get(name, (set(), set()))[0])
             if own is not None and base:
                 found.append(f"候选 {name} 和 {other} 都从 {base} 出发，在 {base} 之上各自的改动有 {own:.0%} 相同："
                              "两次比较测到的大部分是同一个方向，会分走同一代的检验力"
@@ -5522,7 +5969,8 @@ class EvolverTools:
                     name, other, edits=edits, use_collected=use_collected
                 ):
                     continue
-                scope = (f"在共同起点 {self.bases[name]} 之上" if own is not None and name in self.bases
+                eff_base = self._effective_overlap_base(name, edits.get(name, (set(), set()))[0])
+                scope = (f"在共同起点 {eff_base} 之上" if own is not None and eff_base
                          else "相对在任版本")
                 problems.append(
                     f"候选 {name} 与 {other} {scope}的改动重叠度高达 {share:.0%}（≥ 硬上限 {HARD_OVERLAP_EDITS:.0%}）："
@@ -6045,7 +6493,41 @@ class EvolverTools:
                         if f_score is not None and f_score > FRONTIER_MIN_NON_NAIVE_SCORE:
                             f_drop = f_score - cand_suite_mean
                             if f_drop > FRONTIER_DROP_BLOCK_THRESHOLD + 1e-9:
-                                if name in self.clean_slate_slots and f_drop <= 0.10:
+                                eff_f_cand_fams = checked_tpl_families or cand_tpl_families
+                                f_all_benches = self._all_benches()
+                                f_cand_evals = self._get_cached_evals(LOCAL_STAGE, cand_tpl_digest, f_all_benches)
+                                f_ref_fams: frozenset[str] = frozenset()
+                                f_ref_evals: dict[str, Any] | None = None
+                                if f_label and f_label in self.archived:
+                                    f_arch_tpl = self.archived[f_label].root / "template"
+                                    f_ref_fams = extract_model_families(f_arch_tpl)
+                                    with contextlib.suppress(OSError):
+                                        f_ref_evals = self._get_cached_evals(
+                                            LOCAL_STAGE, template_digest(f_arch_tpl), f_all_benches
+                                        )
+                                else:
+                                    f_ref_fams = extract_model_families(self.incumbent.root / "template")
+                                if f_ref_evals is None:
+                                    f_ref_evals = self._get_cached_evals(
+                                        LOCAL_STAGE, self._incumbent_template_digest(), f_all_benches
+                                    )
+                                f_err_corr = multi_task_error_correlation(f_cand_evals, f_ref_evals)
+                                f_new_fams = sorted(eff_f_cand_fams - f_ref_fams)
+                                distinct_fam_soft = (
+                                    bool(f_new_fams)
+                                    and f_err_corr is not None
+                                    and f_err_corr < FRONTIER_DROP_DISTINCT_ERR_CORR
+                                    and cand_suite_mean > 0.0
+                                )
+                                if distinct_fam_soft:
+                                    warnings.append(
+                                        f"⚠ 前沿回退软提醒（异构新模型族放行）：候选 {name} 本地套件均分 "
+                                        f"{cand_suite_mean:+.4f} 落后前沿最佳模板 `{f_label}`（{f_score:+.4f}）"
+                                        f"达 {f_drop:.4f}，但引入了新模型族（{', '.join(f_new_fams[:3])}）"
+                                        f"且误差相关性 {f_err_corr:.3f} < {FRONTIER_DROP_DISTINCT_ERR_CORR:.2f}，"
+                                        "已降级为提醒放行探索。"
+                                    )
+                                elif name in self.clean_slate_slots and f_drop <= 0.10:
                                     warnings.append(
                                         f"⚠ 前沿回退提醒：洁净重写候选 {name} 本地均分 {cand_suite_mean:+.4f} "
                                         f"落后已存档前沿最佳模板 `{f_label}`（{f_score:+.4f}）达 {f_drop:.4f}。"
@@ -6144,42 +6626,62 @@ class EvolverTools:
                             f"反事实物理单调性探针门控未通过{rate_desc}：{bad_tasks or probe_verdict.reason}；"
                             "已提前拦截以避免在终审白耗数十回合预算，请先修复已知未来控制变量响应方向后再提交。"
                         )
-                    elif (
-                        (probe_agg is not None and probe_agg.get("passed") is False)
-                        or (
-                            isinstance(probe_verdict.candidate_pass_rate, (int, float))
-                            and isinstance(getattr(self.suite_gates, "min_probe_pass_rate", None), (int, float))
-                            and float(probe_verdict.candidate_pass_rate)
-                            < float(self.suite_gates.min_probe_pass_rate) - 1e-9
-                        )
-                    ):
-                        bad_tasks = ", ".join(
-                            f"{tid}({','.join(names) or 'failed'})"
-                            for tid, names in sorted(((probe_agg or {}).get("failed_tasks") or {}).items())
-                        )
-                        cand_r = probe_verdict.candidate_pass_rate
-                        req_r = probe_verdict.required_pass_rate
-                        target_min_r = getattr(self.suite_gates, "min_probe_pass_rate", None)
+                    else:
+                        inc_ep_rate = finite_float(getattr(self, "incumbent_episode_probe_rate", None))
+                        probe_tol = finite_float(getattr(self.suite_gates, "probe_regression_tol", 0.02))
+                        if probe_tol is None:
+                            probe_tol = 0.02
+                        cand_r_ok = finite_float(probe_verdict.candidate_pass_rate)
                         if (
-                            isinstance(cand_r, (int, float))
-                            and isinstance(target_min_r, (int, float))
-                            and float(cand_r) < float(target_min_r) - 1e-9
+                            not bool(getattr(self, "fast_track_active", False))
+                            and inc_ep_rate is not None
+                            and cand_r_ok is not None
+                            and cand_r_ok + 1e-9 < inc_ep_rate - probe_tol
                         ):
-                            req_txt = f"{float(req_r):.1%}" if isinstance(req_r, (int, float)) else "降低筛查下限"
-                            bad_txt = f"；未通过项：{bad_tasks}" if bad_tasks else ""
+                            ep_req = max(0.0, inc_ep_rate - probe_tol)
                             warnings.append(
-                                f"⚠ 模板反事实探针通过率 {float(cand_r):.1%} 低于套件目标门控 "
-                                f"min_probe_pass_rate={float(target_min_r):.1%}（当前仅通过校准筛查下限 {req_txt}"
-                                f"{bad_txt}）；建议先补强已知未来控制符号响应与 1..h 累计路径特征，"
-                                "以免后续回合或外循环采纳阶段因探针不达标受阻。"
+                                f"⚠ 反事实探针回合参考提醒：模板通过率 {cand_r_ok:.1%} 已通过预筛硬门控"
+                                f"（≥ {float(probe_verdict.required_pass_rate or 0.0):.1%}），"
+                                f"但仍低于在任回合历史探针门槛 {ep_req:.1%}"
+                                f"（在任回合均值 {inc_ep_rate:.1%} − 容差 {probe_tol:.1%}）；"
+                                "已放行进入内循环回合，但终审回合比较仍按在任回合门槛门控，建议同步补强控制响应。"
                             )
-                        else:
-                            warnings.append(
-                                f"反事实探针存在局部未通过项（{bad_tasks}），但已满足校准探针门控"
-                                f"（通过率 {cand_r:.1%} ≥ {req_r:.1%}）"
-                                if isinstance(cand_r, (int, float)) and isinstance(req_r, (int, float))
-                                else f"反事实探针存在局部未通过项（{bad_tasks}），但已满足探针门控。"
+                        if (
+                            (probe_agg is not None and probe_agg.get("passed") is False)
+                            or (
+                                isinstance(probe_verdict.candidate_pass_rate, (int, float))
+                                and isinstance(getattr(self.suite_gates, "min_probe_pass_rate", None), (int, float))
+                                and float(probe_verdict.candidate_pass_rate)
+                                < float(self.suite_gates.min_probe_pass_rate) - 1e-9
                             )
+                        ):
+                            bad_tasks = ", ".join(
+                                f"{tid}({','.join(names) or 'failed'})"
+                                for tid, names in sorted(((probe_agg or {}).get("failed_tasks") or {}).items())
+                            )
+                            cand_r = probe_verdict.candidate_pass_rate
+                            req_r = probe_verdict.required_pass_rate
+                            target_min_r = getattr(self.suite_gates, "min_probe_pass_rate", None)
+                            if (
+                                isinstance(cand_r, (int, float))
+                                and isinstance(target_min_r, (int, float))
+                                and float(cand_r) < float(target_min_r) - 1e-9
+                            ):
+                                req_txt = f"{float(req_r):.1%}" if isinstance(req_r, (int, float)) else "降低筛查下限"
+                                bad_txt = f"；未通过项：{bad_tasks}" if bad_tasks else ""
+                                warnings.append(
+                                    f"⚠ 模板反事实探针通过率 {float(cand_r):.1%} 低于套件目标门控 "
+                                    f"min_probe_pass_rate={float(target_min_r):.1%}（当前仅通过校准筛查下限 {req_txt}"
+                                    f"{bad_txt}）；建议先补强已知未来控制符号响应与 1..h 累计路径特征，"
+                                    "以免后续回合或外循环采纳阶段因探针不达标受阻。"
+                                )
+                            else:
+                                warnings.append(
+                                    f"反事实探针存在局部未通过项（{bad_tasks}），但已满足校准探针门控"
+                                    f"（通过率 {cand_r:.1%} ≥ {req_r:.1%}）"
+                                    if isinstance(cand_r, (int, float)) and isinstance(req_r, (int, float))
+                                    else f"反事实探针存在局部未通过项（{bad_tasks}），但已满足探针门控。"
+                                )
                 elif probe_agg is not None and probe_agg.get("passed") is False:
                     bad_tasks = ", ".join(
                         f"{tid}({','.join(names) or 'failed'})"
@@ -6408,6 +6910,20 @@ class EvolverTools:
                             warnings.extend(_format_future_sensitivity_warning(inline_unused))
                     elif fb_warns:
                         warnings.extend(fb_warns)
+                if (
+                    predictor_changed
+                    and (staging / "template" / "predictor.py").is_file()
+                    and cand_evals_map
+                ):
+                    fk_drop_warns, orig_mut_warns = self._run_cached_blackbox_integrity_audit(
+                        all_benches,
+                        staging / "template",
+                        tpl_digest=cand_tpl_digest,
+                        evals_map=cand_evals_map,
+                        reports=reports,
+                    )
+                    warnings.extend(fk_drop_warns)
+                    warnings.extend(orig_mut_warns)
                 task_ids = [bench.task.id for bench in all_benches]
                 sig = _template_signature(reports, task_ids)
                 checked_tpl_sig = sig
@@ -6490,13 +7006,46 @@ class EvolverTools:
                 ):
                     cand_gain = (cand_mean - inc_mean) if (cand_mean is not None and inc_mean is not None) else 0.0
                     if cand_gain < PARADIGM_SWITCH_BREAKTHROUGH_GAIN:
-                        problems.append(
-                            f"停滞期行为新颖性硬拦截：候选 {name} 为范式切换/岛屿重置槽位，"
-                            f"但与在任模板在本地检验期上的误差相关性高达 {inc_err_corr:.4f}"
-                            f"（≥ 上限 {PARADIGM_SWITCH_MAX_ERR_CORR:.3f}），仍坍缩在原局部最优盆地；"
-                            "请换用异构模型族或特征范式后再提交。"
+                        inc_tpl_fams = extract_model_families(self.incumbent.root / "template")
+                        eff_cand_fams_nov = checked_tpl_families or cand_tpl_families
+                        added_fams = sorted(eff_cand_fams_nov - inc_tpl_fams)
+                        paired_local_deltas = [
+                            float(rep["score"]) - float(reference[tid]["score"])
+                            for tid, rep in reports.items()
+                            if rep.get("status") == "ok"
+                            and isinstance(rep.get("score"), (int, float))
+                            and not isinstance(rep.get("score"), bool)
+                            and isinstance((reference.get(tid) or {}).get("score"), (int, float))
+                            and not isinstance((reference.get(tid) or {}).get("score"), bool)
+                        ]
+                        all_tasks_improved = (
+                            len(paired_local_deltas) >= 2
+                            and len(paired_local_deltas) == len(reports)
+                            and all(d > 0.001 for d in paired_local_deltas)
+                            and cand_gain >= 0.003
                         )
-                        blocked_sig = True
+                        if added_fams or all_tasks_improved:
+                            reason_parts: list[str] = []
+                            if added_fams:
+                                reason_parts.append(f"引入新模型族 {', '.join(added_fams[:3])}")
+                            if all_tasks_improved:
+                                reason_parts.append(
+                                    f"全部 {len(paired_local_deltas)}/{len(reports)} 个任务"
+                                    f"本地一致正向（均增 {cand_gain:+.4f}）"
+                                )
+                            warnings.append(
+                                f"⚠ 停滞期高相关软提醒：候选 {name} 原始本地误差相关性 {inc_err_corr:.4f}"
+                                f"（≥ {PARADIGM_SWITCH_MAX_ERR_CORR:.3f}），但因{'且'.join(reason_parts)}，"
+                                "已降级为提醒放行（切勿为强压相关性而附加破坏性边界清洗或噪声扰动）。"
+                            )
+                        else:
+                            problems.append(
+                                f"停滞期行为新颖性硬拦截：候选 {name} 为范式切换/岛屿重置槽位，"
+                                f"但与在任模板在本地检验期上的误差相关性高达 {inc_err_corr:.4f}"
+                                f"（≥ 上限 {PARADIGM_SWITCH_MAX_ERR_CORR:.3f}），仍坍缩在原局部最优盆地；"
+                                "请换用异构模型族或特征范式后再提交。"
+                            )
+                            blocked_sig = True
                 if not blocked_sig and not non_template_changed and not problems:
                     final_sig = sig
                     final_tpl_digest = cand_tpl_digest
@@ -6983,6 +7532,13 @@ class EvolverTools:
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="template-check") as pool:
             judged_pairs = list(pool.map(one, range(len(benches))))
         reports = [pair[0] for pair in judged_pairs]
+        mt_batch_sec = sum(
+            finite_float(r.get("model_tool_seconds")) or 0.0
+            for r in reports
+            if isinstance(r, Mapping)
+        )
+        if mt_batch_sec > 0.0:
+            self._record_model_telemetry(seconds=mt_batch_sec)
         evals = {
             bench.task.id: pair[1]
             for bench, pair in zip(benches, judged_pairs, strict=True)
@@ -7766,6 +8322,24 @@ class EvolverTools:
                         + "；直接提交将被拦截，请优先修复已知未来控制变量响应方向与 1..h 累计路径特征。"
                     )
                     probe_warn_variants.append(f"{item['name']}({pr_str}<{req_str})")
+                else:
+                    inc_ep_r = finite_float(getattr(self, "incumbent_episode_probe_rate", None))
+                    p_tol = finite_float(getattr(suite_gates, "probe_regression_tol", 0.02))
+                    if p_tol is None:
+                        p_tol = 0.02
+                    pr_c_ok = finite_float(verdict.candidate_pass_rate)
+                    if (
+                        not bool(getattr(self, "fast_track_active", False))
+                        and inc_ep_r is not None
+                        and pr_c_ok is not None
+                        and pr_c_ok + 1e-9 < inc_ep_r - p_tol
+                    ):
+                        item["probe_advisory"] = (
+                            f"提示：模板探针通过率 {pr_c_ok:.1%} 已通过预筛硬门控"
+                            f"（≥ {float(verdict.required_pass_rate or 0.0):.1%}），"
+                            f"但低于在任回合探针门槛 {max(0.0, inc_ep_r - p_tol):.1%}（在任回合均值 {inc_ep_r:.1%}），"
+                            "建议继续增强控制响应以利于终审回合比较。"
+                        )
         for item in results:
             if item.get("status") != "ok":
                 continue
@@ -7816,6 +8390,11 @@ class EvolverTools:
                 if self.paradigm_switch_slots
                 else ""
             )
+            inc_screen_fams = (
+                extract_model_families(self.incumbent.root / "template")
+                if self.incumbent is not None
+                else frozenset()
+            )
             for item in results:
                 ec_val = item.get("err_corr")
                 gain_val = item.get("gain")
@@ -7830,11 +8409,77 @@ class EvolverTools:
                     and float(ec_val) >= PARADIGM_SWITCH_MAX_ERR_CORR
                     and not breakthrough
                 ):
-                    item["novelty_warning"] = (
-                        f"停滞期高相关预警：与在任模板本地误差相关性高达 {float(ec_val):.4f}"
-                        f"（≥ 上限 {PARADIGM_SWITCH_MAX_ERR_CORR}），"
-                        f"若直接放进范式切换槽位{slot_hint}将在 check_candidate 被硬拦截。"
+                    vdir_nov = self.work / "variants" / str(item.get("name") or "")
+                    v_fams = (
+                        extract_model_families(vdir_nov, require_used=True)
+                        if vdir_nov.is_dir()
+                        else frozenset()
                     )
+                    v_added_fams = sorted(v_fams - inc_screen_fams)
+                    t_map_nov = item.get("tasks") or {}
+                    t_deltas_nov = [
+                        float(t_ent["delta"])
+                        for t_ent in t_map_nov.values()
+                        if isinstance(t_ent, Mapping)
+                        and isinstance(t_ent.get("delta"), (int, float))
+                        and not isinstance(t_ent.get("delta"), bool)
+                    ]
+                    v_gain_f = float(gain_val) if isinstance(gain_val, (int, float)) else 0.0
+                    v_all_improved = (
+                        len(t_deltas_nov) >= 2
+                        and len(t_deltas_nov) == len(t_map_nov)
+                        and all(d > 0.001 for d in t_deltas_nov)
+                        and v_gain_f >= 0.003
+                    )
+                    if v_added_fams or v_all_improved:
+                        item["novelty_advisory"] = (
+                            f"停滞期高相关软提醒：原始本地误差相关性 {float(ec_val):.4f}"
+                            f"（≥ {PARADIGM_SWITCH_MAX_ERR_CORR}），但已引入新模型族或全任务一致正向，"
+                            "check_candidate 将仅作软提醒放行（勿为降相关性附加破坏性清洗）。"
+                        )
+                    else:
+                        item["novelty_warning"] = (
+                            f"停滞期高相关预警：与在任模板本地误差相关性高达 {float(ec_val):.4f}"
+                            f"（≥ 上限 {PARADIGM_SWITCH_MAX_ERR_CORR}），"
+                            f"若直接放进范式切换槽位{slot_hint}将在 check_candidate 被硬拦截。"
+                        )
+        fk_drop_warn_variants: list[str] = []
+        orig_mut_warn_variants: list[str] = []
+        if getattr(self, "runtime", None) is not None and judge_program is _REAL_JUDGE_PROGRAM:
+            bb_checked = 0
+            for item in results:
+                if item.get("status") != "ok" or bb_checked >= 3:
+                    continue
+                vname_bb = str(item.get("name") or "")
+                vdig_bb = tpl_digests.get(vname_bb)
+                vdir_bb = self.work / "variants" / vname_bb
+                if not vdig_bb or not (vdir_bb / "predictor.py").is_file():
+                    continue
+                v_evals_bb = self._get_cached_evals(LOCAL_STAGE, vdig_bb, active_benches, allow_subset=True)
+                if not v_evals_bb:
+                    continue
+                v_reps_bb = self._any_cached_template_reports(vdig_bb) or {}
+                max_fit_s = max(
+                    (finite_float(r.get("fit_seconds")) or 0.0 for r in v_reps_bb.values() if isinstance(r, Mapping)),
+                    default=0.0,
+                )
+                if max_fit_s > 20.0:
+                    continue
+                fk_w, om_w = self._run_cached_blackbox_integrity_audit(
+                    active_benches,
+                    vdir_bb,
+                    tpl_digest=vdig_bb,
+                    evals_map=v_evals_bb,
+                    reports=v_reps_bb,
+                    max_tasks=2,
+                )
+                bb_checked += 1
+                if fk_w:
+                    item["future_known_drop_warning"] = fk_w[0]
+                    fk_drop_warn_variants.append(vname_bb)
+                if om_w:
+                    item["origin_mutation_warning"] = om_w[0]
+                    orig_mut_warn_variants.append(vname_bb)
         # Compute zero-extra-cost pairwise error correlations among ok variants in this batch so the evolver
         # spots near-clonal pairs BEFORE copying them to candidates/ and hitting check_candidate overlap rejection.
         ok_digests = [
@@ -7968,6 +8613,18 @@ class EvolverTools:
             for b in active_benches
             if b.task.id in agent_baseline
         }
+        bb_note = ""
+        if fk_drop_warn_variants:
+            bb_note += (
+                f"仅未来可见协变量丢失预警：变体 {'、'.join(fk_drop_warn_variants[:4])} 完全忽略了仅存在于 "
+                "`future`（不在 `history.columns`）中的已知未来列，"
+                "请检查是否误按 `history.columns` 过滤了已知未来特征。"
+            )
+        if orig_mut_warn_variants:
+            bb_note += (
+                f"预测起点篡改预警：变体 {'、'.join(orig_mut_warn_variants[:4])} 在 `forecast()` 边界对单步大幅下跌的 "
+                "起点目标值 `y0` 发生非对称覆写（`fit()` 双向清洗误伤单边推理边界），请移除或改用严格因果边界处理。"
+            )
         return {"scope": scope_norm, "incumbent_mean": base,
                 "tasks": [bench.task.id for bench in active_benches],
                 "variants": results, "left": left_out,
@@ -7983,6 +8640,7 @@ class EvolverTools:
                         + anchoring_note
                         + collapse_note
                         + diag_note
+                        + bb_note
                         + dead_h_note
                         + pair_note
                         + "本地检验期比隐藏期短得多：以多个任务的平均增益、双折前滚增益（walk_forward_gain）、"
@@ -8493,6 +9151,61 @@ class EvolverTools:
         ignored = {"note": "未配置 probe_method，已自动忽略非哈希 digest 参数"} if ignored_digest else {}
         return {"recorded": True, **self._clock_hint(), **ignored}
 
+    def _run_cached_blackbox_integrity_audit(
+        self,
+        benches: Sequence[Bench],
+        program_dir: Path,
+        *,
+        tpl_digest: str,
+        evals_map: Mapping[str, Any] | None,
+        reports: Mapping[str, Mapping[str, Any]] | None = None,
+        max_tasks: int = 2,
+    ) -> tuple[list[str], list[str]]:
+        """Run cached single-fit black-box ``future_known``-drop & origin-mutation audits."""
+
+        rt = getattr(self, "runtime", None)
+        if rt is None or judge_program is not _REAL_JUDGE_PROGRAM:
+            return [], []
+        if not benches or not tpl_digest or not (program_dir / "predictor.py").is_file():
+            return [], []
+        bench_digs = tuple(b.digest for b in benches)
+        cache_key = (tpl_digest, bench_digs)
+        with self._lock:
+            cached = self._blackbox_audit_cache.get(cache_key)
+        if cached is not None:
+            return list(cached[0]), list(cached[1])
+        # Skip tasks whose template already reported all-future ignored to avoid duplicate noise on future_only
+        skip_fut_only_tids: set[str] = set()
+        for tid, rep in (reports or {}).items():
+            if not isinstance(rep, Mapping):
+                continue
+            fs = rep.get("future_sensitivity")
+            if isinstance(fs, Mapping) and bool(fs.get("checked")) and bool(fs.get("future_ignored")):
+                skip_fut_only_tids.add(str(tid))
+        bounded_limits = Limits(
+            fit_seconds=min(float(self.limits.fit_seconds), 25.0),
+            forecast_seconds=min(float(self.limits.forecast_seconds), 5.0),
+            total_seconds=min(float(self.limits.total_seconds), 35.0),
+            max_error_share=self.limits.max_error_share,
+        )
+        fk_warns, om_warns = _probe_blackbox_integrity_warnings(
+            benches,
+            program_dir,
+            LOCAL_STAGE,
+            self.runtime,
+            limits=bounded_limits,
+            evals_map=evals_map,
+            cancel=self._judge_cancel,
+            model_context=self.model_context if self._model_tools_enabled() else None,
+            max_tasks=max_tasks,
+            skip_future_only_tasks=skip_fut_only_tids,
+        )
+        with self._lock:
+            if len(self._blackbox_audit_cache) >= MAX_SHARED_JUDGED:
+                self._blackbox_audit_cache.pop(next(iter(self._blackbox_audit_cache)))
+            self._blackbox_audit_cache[cache_key] = (list(fk_warns), list(om_warns))
+        return fk_warns, om_warns
+
     def _best_archived_frontier_local_score(self) -> tuple[str | None, float | None]:
         """Return ``(label, mean_local_score)`` for the best archived non-naive frontier template on this suite.
 
@@ -8514,8 +9227,16 @@ class EvolverTools:
 
         for lbl, sc in (getattr(self, "frontier_local_scores", None) or {}).items():
             _consider(str(lbl), finite_float(sc))
+        excl_digs = getattr(self, "_excluded_frontier_digests", frozenset())
         for entry in getattr(self, "bootstrap_frontier", ()) or ():
             if not isinstance(entry, Mapping):
+                continue
+            e_dig = str(entry.get("digest") or "")
+            if (
+                (e_dig and e_dig in excl_digs)
+                or entry.get("probe_passed") is False
+                or entry.get("diag_passed") is False
+            ):
                 continue
             lbl = str(entry.get("label") or entry.get("digest") or "bootstrap_frontier")[:24]
             sc = finite_float(entry.get("local_score"))
@@ -8664,6 +9385,33 @@ class EvolverTools:
                 pass
         return (lbl, h_obj, tdig, mean_sc)
 
+    def _record_model_telemetry(self, *, seconds: float = 0.0, device: str = "") -> None:
+        """Accumulate Mode B model-tool wall seconds and active compute devices across the session."""
+
+        sec_v = finite_float(seconds)
+        dev_v = _normalize_device_used(device)
+        with self._lock:
+            if sec_v is not None and sec_v > 0.0:
+                self._model_tool_seconds_total += sec_v
+            if dev_v:
+                self._model_devices_used.add(dev_v)
+
+    def model_telemetry_summary(self) -> dict[str, Any]:
+        """Return rolled-up Mode B ``model_tool_seconds`` and ``device_used`` metadata for ``evolver_finished``."""
+
+        with self._lock:
+            total_sec = round(float(self._model_tool_seconds_total), 3)
+            devs = sorted(self._model_devices_used)
+        primary_dev = (
+            "cuda" if "cuda" in devs
+            else ("mps" if "mps" in devs else ("cpu" if "cpu" in devs else ""))
+        )
+        return {
+            "model_tool_seconds": total_sec,
+            "device_used": primary_dev,
+            "devices_used": devs,
+        }
+
     def _compute_causal_blend(
         self,
         cand_dig: str,
@@ -8715,6 +9463,7 @@ class EvolverTools:
         if best_w is None:
             return {}
         uq_deltas: dict[str, float] = {}
+        uq_blended_scores: list[float] = []
         for tid in shared_uq:
             try:
                 blended_uq = convex_blend_evaluation(inc_uq_evals[tid], cand_uq_evals[tid], best_w)
@@ -8724,9 +9473,11 @@ class EvolverTools:
                 continue
             if np.isfinite(s_bl) and np.isfinite(s_inc):
                 uq_deltas[tid] = float(s_bl - s_inc)
+                uq_blended_scores.append(float(s_bl))
         if not uq_deltas:
             return {}
         blend_uq_gain = float(sum(uq_deltas.values()) / len(uq_deltas))
+        blend_uq_score = float(sum(uq_blended_scores) / len(uq_blended_scores)) if uq_blended_scores else None
         # Use pure out-of-sample blend_uq_gain for blend_wf_gain so in-sample best_pre_gain
         # (maximized over BLEND_WEIGHT_GRID on calibration_pre) never biases ranking or gating.
         blend_wf_gain = blend_uq_gain
@@ -8734,6 +9485,7 @@ class EvolverTools:
             "blend_w": best_w,
             "blend_pre_gain": round(best_pre_gain, 4),
             "blend_uq_gain": round(blend_uq_gain, 4),
+            **({"blend_uq_score": round(blend_uq_score, 4)} if blend_uq_score is not None else {}),
             "blend_wf_gain": round(blend_wf_gain, 4),
         }
         if task_groups:
@@ -9543,8 +10295,30 @@ class EvolverTools:
                 ci_payload["segment_ids"] = segment_ids_seq
             return ci_payload, True, resolved_schema
 
-        # Tabular standalone trainer: scale-invariant lag features + per-task season +
-        # shared exogenous intersection (or domain-agnostic role-semantic exog) + known-future role deltas.
+        # Tabular standalone trainer: delegate to shared ``ecogym.episodes.models.tabular_features``
+        # when available (guarantees exact train/serve parity for ``predict_artifact(digest, history, future, spec)``),
+        # with a V2-compatible fallback (per-role future slots, constant-zero/bounds metadata) until merged.
+        tf_mod = _import_tabular_features_module()
+        if tf_mod is not None and callable(getattr(tf_mod, "build_tabular_train_dataset", None)):
+            try:
+                x_tf, y_tf, tf_schema = tf_mod.build_tabular_train_dataset(
+                    prefix_items, feature_schema=dict(resolved_schema)
+                )
+            except ValueError as exc:
+                raise ToolError(str(exc)) from None
+            resolved_schema.update(dict(tf_schema or {}))
+            if control_blind:
+                resolved_schema["control_blind"] = True
+            r_slots = resolved_schema.get("role_future_slots")
+            if isinstance(r_slots, Mapping) and "action_future_slots" not in resolved_schema:
+                resolved_schema["action_future_slots"] = max(1, int(r_slots.get("action") or 1))
+            return {
+                "X_train": np.asarray(x_tf, dtype=np.float64),
+                "y_train": np.asarray(y_tf, dtype=np.float64),
+                "stage": MAX_STAGE_STANDALONE,
+                "prefix_tasks": [str(it["task_id"]) for it in prefix_items],
+            }, True, resolved_schema
+
         active_exog = [] if use_role_exog else list(shared_exog)
         exog_med: list[float] = []
         exog_std: list[float] = []
@@ -9704,7 +10478,7 @@ class EvolverTools:
             np.ndarray | None,
             Any,
         ]] = []
-        tab_max_action_cols = 0
+        tab_max_role_cols: dict[str, int] = {b: 0 for b in _ROLE_BUCKETS}
         for it in prefix_items:
             tid = str(it.get("task_id") or "")
             cols = [str(c) for c in (it.get("columns") or ())]
@@ -9733,12 +10507,21 @@ class EvolverTools:
                         )
                         if control_blind:
                             future_buckets_t["action"] = []
-                        tab_max_action_cols = max(tab_max_action_cols, len(future_buckets_t.get("action") or ()))
+                        for b in _ROLE_BUCKETS:
+                            tab_max_role_cols[b] = max(tab_max_role_cols[b], len(future_buckets_t.get(b) or ()))
             tab_prepared.append((
                 tid, spec, vals, col_idx, ex_indices,
                 role_buckets_t, future_buckets_t, fit_fut_t, it.get("segment_id"),
             ))
-        tab_action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, tab_max_action_cols)) if use_role_future else 1
+        tab_role_future_slots: dict[str, int] = (
+            {
+                b: max(1, min(_ROLE_FUTURE_SLOT_CAPS.get(b, 4), tab_max_role_cols[b]))
+                for b in _ROLE_BUCKETS
+            }
+            if use_role_future
+            else {b: 1 for b in _ROLE_BUCKETS}
+        )
+        tab_action_future_slots = tab_role_future_slots["action"]
         x_rows: list[np.ndarray] = []
         y_rows: list[float] = []
         max_samples_per_series = 512
@@ -9813,6 +10596,7 @@ class EvolverTools:
                                         fit_fut_t,
                                         future_buckets_t,
                                         action_slots=tab_action_future_slots,
+                                        role_slots=tab_role_future_slots,
                                     ),
                                 ],
                                 axis=0,
@@ -9821,6 +10605,18 @@ class EvolverTools:
                         y_rows.append(max(-5.0, min(5.0, (y_fut - anchor) / scale)))
         if len(y_rows) < 8:
             raise ToolError("insufficient calibration_fit_prefix samples for tabular standalone training")
+        x_arr = np.asarray(x_rows, dtype=np.float64)
+        y_arr = np.asarray(y_rows, dtype=np.float64)
+        trained_targets = sorted({
+            str(t) for it in prefix_items for t in ((it.get("spec") or {}).get("targets") or ())
+        })
+        trained_horizons = sorted({
+            int(h) for it in prefix_items for h in ((it.get("spec") or {}).get("horizons") or (1,))
+        })
+        resolved_schema["tabular_feature_version"] = 2
+        resolved_schema["feature_dim"] = int(x_arr.shape[1]) if x_arr.ndim == 2 else 0
+        resolved_schema["trained_targets"] = trained_targets
+        resolved_schema["trained_horizons"] = trained_horizons
         resolved_schema["shared_exog"] = active_exog
         if target_onehot_names:
             resolved_schema["shared_targets"] = target_onehot_names
@@ -9849,10 +10645,11 @@ class EvolverTools:
             resolved_schema["role_semantic_future"] = True
             resolved_schema["role_buckets"] = list(_ROLE_BUCKETS)
             resolved_schema["action_future_slots"] = tab_action_future_slots
+            resolved_schema["role_future_slots"] = dict(tab_role_future_slots)
             resolved_schema["column_agnostic"] = True
         return {
-            "X_train": np.asarray(x_rows, dtype=np.float64),
-            "y_train": np.asarray(y_rows, dtype=np.float64),
+            "X_train": x_arr,
+            "y_train": y_arr,
             "stage": MAX_STAGE_STANDALONE,
             "prefix_tasks": [str(it["task_id"]) for it in prefix_items],
         }, True, resolved_schema
@@ -9923,7 +10720,28 @@ class EvolverTools:
         role_semantic_future = bool(fs.get("role_semantic_future", False))
         control_blind = bool(fs.get("control_blind", False))
         role_buckets = list(fs.get("role_buckets") or _ROLE_BUCKETS)
-        action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, int(fs.get("action_future_slots", 1))))
+        raw_tab_ver = fs.get("tabular_feature_version")
+        tabular_feature_version = (
+            int(raw_tab_ver) if isinstance(raw_tab_ver, int) and not isinstance(raw_tab_ver, bool) else 1
+        )
+        raw_role_slots = fs.get("role_future_slots")
+        role_future_slots: dict[str, int] | None = None
+        if isinstance(raw_role_slots, Mapping) and raw_role_slots:
+            role_future_slots = {
+                str(b): max(1, min(_ROLE_FUTURE_SLOT_CAPS.get(str(b), 4), int(raw_role_slots.get(b, 1))))
+                for b in role_buckets
+            }
+        act_cap = _ROLE_FUTURE_SLOT_CAPS.get("action", MAX_ACTION_FUTURE_SLOTS)
+        action_future_slots = max(
+            1,
+            min(
+                act_cap,
+                int(
+                    (role_future_slots or {}).get("action")
+                    or fs.get("action_future_slots", 1)
+                ),
+            ),
+        )
         future_tensor_mode = str(fs.get("future_tensor_mode") or "")
         shared_future_columns = [str(c) for c in (fs.get("shared_future_columns") or ())]
         trained_max_horizon = max(1, int(fs.get("trained_max_horizon", 1)))
@@ -10550,9 +11368,82 @@ class EvolverTools:
                 f"ROLE_SEMANTIC_FUTURE = {role_semantic_future!r}\n"
                 f"CONTROL_BLIND = {control_blind!r}\n"
                 f"ROLE_BUCKETS = {role_buckets!r}\n"
-                f"ACTION_FUTURE_SLOTS = {action_future_slots!r}\n\n"
+                f"ACTION_FUTURE_SLOTS = {action_future_slots!r}\n"
+                f"ROLE_FUTURE_SLOTS = {role_future_slots!r}\n"
+                f"TABULAR_FEATURE_VERSION = {tabular_feature_version!r}\n\n"
                 + role_bucket_fn_src
                 + seg_extract_fn_src
+                + "def _parse_target_bounds(spec, t_name):\n"
+                "    bounds = spec.get('bounds') if isinstance(spec, dict) else None\n"
+                "    if not isinstance(bounds, dict) or t_name not in bounds:\n"
+                "        return None, None\n"
+                "    ent = bounds.get(t_name)\n"
+                "    lo = hi = None\n"
+                "    if isinstance(ent, dict):\n"
+                "        raw_lo, raw_hi = ent.get('min'), ent.get('max')\n"
+                "    elif isinstance(ent, (list, tuple)) and len(ent) >= 2:\n"
+                "        raw_lo, raw_hi = ent[0], ent[1]\n"
+                "    else:\n"
+                "        return None, None\n"
+                "    if isinstance(raw_lo, (int, float)) and not isinstance(raw_lo, bool):\n"
+                "        if math.isfinite(float(raw_lo)):\n"
+                "            lo = float(raw_lo)\n"
+                "    if isinstance(raw_hi, (int, float)) and not isinstance(raw_hi, bool):\n"
+                "        if math.isfinite(float(raw_hi)):\n"
+                "            hi = float(raw_hi)\n"
+                "    return lo, hi\n\n"
+                "def _is_constant_zero_target_segment(series, seg_ids=None, lower_bound=None, tail_window=8):\n"
+                "    n = series.shape[0]\n"
+                "    if n == 0:\n"
+                "        return False\n"
+                "    idx = n - 1\n"
+                "    has_seg = seg_ids is not None and len(seg_ids) == n\n"
+                "    latest_seg = int(seg_ids[idx]) if has_seg else None\n"
+                "    if latest_seg is not None and latest_seg < 0:\n"
+                "        return False\n"
+                "    while idx >= 0 and not math.isfinite(float(series[idx])):\n"
+                "        if latest_seg is not None and int(seg_ids[idx]) != latest_seg:\n"
+                "            return False\n"
+                "        idx -= 1\n"
+                "    if idx < 0 or abs(float(series[idx])) > 1e-12:\n"
+                "        return False\n"
+                "    nonneg_series = (lower_bound is not None and lower_bound >= -1e-12)\n"
+                "    if not nonneg_series:\n"
+                "        all_fin = series[np.isfinite(series)]\n"
+                "        nonneg_series = bool(all_fin.size > 0 and float(np.min(all_fin)) >= -1e-12)\n"
+                "    if not nonneg_series:\n"
+                "        return False\n"
+                "    seg_start = max(0, idx - max(2, int(tail_window)) + 1)\n"
+                "    if has_seg:\n"
+                "        for pos in range(idx - 1, seg_start - 1, -1):\n"
+                "            if int(seg_ids[pos]) != latest_seg:\n"
+                "                seg_start = pos + 1\n"
+                "                break\n"
+                "    win = series[seg_start : idx + 1]\n"
+                "    fin = win[np.isfinite(win)]\n"
+                "    if fin.size == 0:\n"
+                "        return False\n"
+                "    return float(np.std(fin)) <= 1e-12 and float(np.max(np.abs(fin))) <= 1e-12\n\n"
+                "def _apply_physical_postprocess(out, history, spec, seg_ids=None):\n"
+                "    cleaned = {}\n"
+                "    for t_name, vals in out.items():\n"
+                "        lo, hi = _parse_target_bounds(spec, t_name)\n"
+                "        zero_seg = False\n"
+                "        if hasattr(history, 'columns') and t_name in history.columns:\n"
+                "            t_ser = history[t_name].to_numpy(dtype=np.float64, copy=False)\n"
+                "            zero_seg = _is_constant_zero_target_segment(t_ser, seg_ids=seg_ids, lower_bound=lo)\n"
+                "        row_out = []\n"
+                "        for v in vals:\n"
+                "            fv = 0.0 if zero_seg else float(v)\n"
+                "            if not math.isfinite(fv):\n"
+                "                fv = 0.0\n"
+                "            if lo is not None and fv < lo:\n"
+                "                fv = lo\n"
+                "            if hi is not None and fv > hi:\n"
+                "                fv = hi\n"
+                "            row_out.append(fv)\n"
+                "        cleaned[t_name] = row_out\n"
+                "    return cleaned\n\n"
                 + "def _task_season_cfg(spec):\n"
                 "    if not HAS_SEASONAL_FEATURES:\n"
                 "        return 1, ()\n"
@@ -10721,25 +11612,34 @@ class EvolverTools:
                 "                out[base + 3] = float(max(abs(v) for v in dzs)) if dzs else 0.0\n"
                 "        return out\n\n"
                 "    def _fut_slot_groups(self):\n"
-                "        act = list(self._fut_buckets.get('action') or [])\n"
-                "        if ACTION_FUTURE_SLOTS == 1:\n"
-                "            groups = [act]\n"
-                "        elif len(act) <= ACTION_FUTURE_SLOTS:\n"
-                "            groups = [(e,) for e in act]\n"
-                "            while len(groups) < ACTION_FUTURE_SLOTS:\n"
-                "                groups.append(())\n"
-                "        else:\n"
-                "            groups = [(e,) for e in act[: ACTION_FUTURE_SLOTS - 1]]\n"
-                "            groups.append(tuple(act[ACTION_FUTURE_SLOTS - 1 :]))\n"
+                "        def _split(items, n_slots):\n"
+                "            items = list(items)\n"
+                "            if n_slots <= 1:\n"
+                "                return [items]\n"
+                "            if len(items) <= n_slots:\n"
+                "                res = [(e,) for e in items]\n"
+                "                while len(res) < n_slots:\n"
+                "                    res.append(())\n"
+                "                return res\n"
+                "            res = [(e,) for e in items[: n_slots - 1]]\n"
+                "            res.append(tuple(items[n_slots - 1 :]))\n"
+                "            return res\n"
+                "        act_slots = int((ROLE_FUTURE_SLOTS or {}).get('action', ACTION_FUTURE_SLOTS))\n"
+                "        groups = _split(self._fut_buckets.get('action') or [], act_slots)\n"
                 "        for b in ROLE_BUCKETS[1:]:\n"
-                "            groups.append(self._fut_buckets.get(b) or ())\n"
+                "            if isinstance(ROLE_FUTURE_SLOTS, dict):\n"
+                "                b_slots = max(1, int(ROLE_FUTURE_SLOTS.get(b, 1)))\n"
+                "                groups.extend(_split(self._fut_buckets.get(b) or [], b_slots))\n"
+                "            else:\n"
+                "                groups.append(self._fut_buckets.get(b) or ())\n"
                 "        return groups\n\n"
                 "    def _role_future_tail(self, history, future, h):\n"
-                "        out = np.zeros((ACTION_FUTURE_SLOTS + len(ROLE_BUCKETS) - 1) * 3, dtype=np.float64)\n"
+                "        groups = self._fut_slot_groups()\n"
+                "        out = np.zeros(len(groups) * 3, dtype=np.float64)\n"
                 "        if future is None or h < 1:\n"
                 "            return out\n"
                 "        n = len(history)\n"
-                "        for bi, entries in enumerate(self._fut_slot_groups()):\n"
+                "        for bi, entries in enumerate(groups):\n"
                 "            fzs, fdzs, pdzs = [], [], []\n"
                 "            for fc, pcol, med, sd in entries:\n"
                 "                if not math.isfinite(sd) or sd <= 1e-8:\n"
@@ -10784,8 +11684,20 @@ class EvolverTools:
                 "        self._ensure_fit(history, None)\n"
                 "        targets = list(self.spec.get('targets') or [])\n"
                 "        horizons = [int(h) for h in (self.spec.get('horizons') or [1])]\n"
-                "        task_s, task_sh = _task_season_cfg(self.spec)\n"
                 "        seg_ids = _extract_segment_id(history)\n"
+                "        if TABULAR_FEATURE_VERSION >= 2:\n"
+                "            try:\n"
+                "                direct = ecogym_models.predict_artifact(\n"
+                "                    ARTIFACT_DIGEST, history, future=future, spec=self.spec\n"
+                "                )\n"
+                "                if (\n"
+                "                    isinstance(direct, dict)\n"
+                "                    and all(t in direct and len(direct[t]) == len(horizons) for t in targets)\n"
+                "                ):\n"
+                "                    return _apply_physical_postprocess(direct, history, self.spec, seg_ids=seg_ids)\n"
+                "            except (TypeError, KeyError, ValueError, RuntimeError):\n"
+                "                pass\n"
+                "        task_s, task_sh = _task_season_cfg(self.spec)\n"
                 "        ex_tail = None\n"
                 "        if ROLE_SEMANTIC_EXOG:\n"
                 "            ex_tail = self._role_exog_tail(history, seg_ids=seg_ids)\n"
@@ -10841,7 +11753,7 @@ class EvolverTools:
                 "            dz = float(preds[i]) if i < preds.size and math.isfinite(float(preds[i])) else 0.0\n"
                 "            dz = max(-5.0, min(5.0, dz))\n"
                 "            out[t_name].append(last + dz * scale)\n"
-                "        return out\n"
+                "        return _apply_physical_postprocess(out, history, self.spec, seg_ids=seg_ids)\n"
             )
         (template_dir / "model_tools.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         (template_dir / "predictor.py").write_text(code, encoding="utf-8")
@@ -11312,6 +12224,7 @@ class EvolverTools:
                                 ("blend_w", "frontier_blend_w"),
                                 ("blend_pre_gain", "frontier_blend_pre_gain"),
                                 ("blend_uq_gain", "frontier_blend_uq_gain"),
+                                ("blend_uq_score", "frontier_blend_uq_score"),
                                 ("blend_wf_gain", "frontier_blend_wf_gain"),
                             ):
                                 if bk in blend_info:
@@ -11322,6 +12235,7 @@ class EvolverTools:
                         cand_uq_evals_b = self._get_cached_evals(LOCAL_STAGE, cand_dig, active_benches)
                         if blend_ref_uq_evals and cand_uq_evals_b:
                             blend_diags_by_task: dict[str, Mapping[str, Any]] = {}
+                            masked_blend_diags_by_task: dict[str, Mapping[str, Any]] = {}
                             for b in active_benches:
                                 tid_b = b.task.id
                                 if tid_b not in blend_ref_uq_evals or tid_b not in cand_uq_evals_b:
@@ -11329,12 +12243,57 @@ class EvolverTools:
                                 if not getattr(b.task, "diagnostics", None):
                                     continue
                                 with contextlib.suppress(ValueError, RuntimeError):
+                                    ref_ev_b = blend_ref_uq_evals[tid_b]
                                     blended_ev = convex_blend_evaluation(
-                                        blend_ref_uq_evals[tid_b], cand_uq_evals_b[tid_b], bw
+                                        ref_ev_b, cand_uq_evals_b[tid_b], bw
                                     )
                                     dsum_b = evaluate_program_diagnostics(b, blended_ev)
                                     if dsum_b is not None:
                                         blend_diags_by_task[tid_b] = dsum_b
+                                    # Also compute masked blend diagnostics (preserving exact 0.0 on constant-zero
+                                    # non-negative cells where reference & baseline are 0.0 + target bounds clipping)
+                                    stg_b = blended_ev.stage
+                                    raw_bp = np.asarray(blended_ev.predicted, dtype=np.float64).copy()
+                                    ref_p = np.asarray(ref_ev_b.predicted, dtype=np.float64)
+                                    base_p = np.asarray(stg_b.baseline, dtype=np.float64)
+                                    t_bounds = {
+                                        str(t.name): (
+                                            finite_float(getattr(t, "lo", None)),
+                                            finite_float(getattr(t, "hi", None)),
+                                        )
+                                        for t in (getattr(b.task, "targets", ()) or ())
+                                    }
+                                    for ci_b, cell_b in enumerate(stg_b.cells):
+                                        lo_b, hi_b = t_bounds.get(str(cell_b.target), (None, None))
+                                        if ci_b < raw_bp.shape[0]:
+                                            row_p = raw_bp[ci_b]
+                                            if (
+                                                lo_b is not None
+                                                and lo_b >= -1e-12
+                                                and ci_b < ref_p.shape[0]
+                                                and ci_b < base_p.shape[0]
+                                            ):
+                                                zero_mask = (
+                                                    np.isfinite(ref_p[ci_b])
+                                                    & np.isfinite(base_p[ci_b])
+                                                    & (np.abs(ref_p[ci_b]) <= 1e-12)
+                                                    & (np.abs(base_p[ci_b]) <= 1e-12)
+                                                )
+                                                row_p = np.where(zero_mask, 0.0, row_p)
+                                            if lo_b is not None:
+                                                row_p = np.where(np.isfinite(row_p), np.maximum(row_p, lo_b), row_p)
+                                            if hi_b is not None:
+                                                row_p = np.where(np.isfinite(row_p), np.minimum(row_p, hi_b), row_p)
+                                            raw_bp[ci_b] = row_p
+                                    masked_ev = Evaluation(
+                                        blended_ev.genome,
+                                        stg_b,
+                                        raw_bp,
+                                        np.zeros(len(stg_b.cells), dtype=np.int64),
+                                    )
+                                    dsum_m = evaluate_program_diagnostics(b, masked_ev)
+                                    if dsum_m is not None:
+                                        masked_blend_diags_by_task[tid_b] = dsum_m
                             if blend_diags_by_task:
                                 blend_diag_agg = _aggregate_diagnostic_summaries(blend_diags_by_task)
                                 if blend_diag_agg is not None:
@@ -11344,6 +12303,15 @@ class EvolverTools:
                                         res["blend_diagnostic_violation_rate"] = round(b_vr, 6)
                                         if frontier_ref is not None:
                                             res["frontier_blend_diagnostic_violation_rate"] = round(b_vr, 6)
+                            if masked_blend_diags_by_task:
+                                masked_diag_agg = _aggregate_diagnostic_summaries(masked_blend_diags_by_task)
+                                if masked_diag_agg is not None:
+                                    res["masked_blend_diagnostics"] = masked_diag_agg
+                                    mb_vr = finite_float(masked_diag_agg.get("max_violation_rate"))
+                                    if mb_vr is not None:
+                                        res["masked_blend_diagnostic_violation_rate"] = round(mb_vr, 6)
+                                        if frontier_ref is not None:
+                                            res["frontier_masked_blend_diagnostic_violation_rate"] = round(mb_vr, 6)
                         if (
                             eff_run_probes
                             and not (budget_event is not None and budget_event.is_set())
@@ -12797,11 +13765,13 @@ class EvolverTools:
         probe_budget = min(budget_ceiling, max(PROBE_MIN_BUDGET_SECONDS, PROBE_SESSION_BUDGET_SHARE * rem))
 
         probe_task_cap = probe_budget
+        probe_dev_used = _normalize_device_used(self.model_context.config.model_device)
         try:
             from ..episodes.models.catalog import probe_capabilities
 
             caps = probe_capabilities(self.model_context.config.model_device)
             hw = caps.get("hardware") or {}
+            probe_dev_used = _normalize_device_used(hw.get("effective_device") or probe_dev_used)
             sm_major = hw.get("cuda_sm_major")
             sm_minor = hw.get("cuda_sm_minor")
             if (
@@ -12841,6 +13811,7 @@ class EvolverTools:
                 timer.cancel()
                 shutil.rmtree(folder, ignore_errors=True)
         elapsed = round(time.monotonic() - started, 1)
+        self._record_model_telemetry(seconds=elapsed, device=probe_dev_used or "cpu")
         alias = self._safe_alias(f"{spec.interface}_{mid}", prefix="tool")
         section = "pretrained" if spec.interface == "tsfm" else "trainers"
         snippet = {
@@ -12885,7 +13856,7 @@ class EvolverTools:
             raise ToolError("name must be a clean domain-agnostic identifier (letters, digits, _, ., -)")
         low_name = clean_name.lower()
         for bad_term in self.forbidden:
-            if bad_term and bad_term.lower() in low_name:
+            if bad_term and not _GENERIC_VERSION_TOKEN_RE.match(bad_term) and bad_term.lower() in low_name:
                 raise ToolError(
                     f"artifact name {clean_name!r} contains forbidden training-task/domain term {bad_term!r}; "
                     "use a domain-agnostic identifier (e.g. 'channel_indep_v1')"
@@ -12993,6 +13964,7 @@ class EvolverTools:
                 eff_control_blind = bool(f_schema["control_blind"])
             elif has_action_cols and (
                 not is_builtin_trainer
+                or not is_sequence
                 or trainer_ref in BUILTIN_FUTURE_CONDITIONED_SEQUENCE_TRAINERS
                 or cfg_dict.get("action_monotonicity") is not None
             ):
@@ -13254,16 +14226,18 @@ class EvolverTools:
             }
 
         elapsed = round(time.monotonic() - started, 2)
+        self._record_model_telemetry(seconds=elapsed, device=device_used)
         eval_metrics: dict[str, Any] = {
             k: eval_result[k]
             for k in (
                 "mean", "gain", "pre_mean", "pre_gain",
                 "walk_forward_gain", "err_corr", "blend_w", "blend_pre_gain",
-                "blend_uq_gain", "blend_wf_gain",
+                "blend_uq_gain", "blend_uq_score", "blend_wf_gain",
                 "blend_ref_version", "blend_ref_digest", "blend_ref_score",
                 "frontier_err_corr", "frontier_blend_w", "frontier_blend_pre_gain",
-                "frontier_blend_uq_gain", "frontier_blend_wf_gain",
+                "frontier_blend_uq_gain", "frontier_blend_uq_score", "frontier_blend_wf_gain",
                 "frontier_blend_probe_pass_rate", "frontier_blend_diagnostic_violation_rate",
+                "masked_blend_diagnostic_violation_rate", "frontier_masked_blend_diagnostic_violation_rate",
             )
             if k in eval_result
         }
@@ -13272,6 +14246,10 @@ class EvolverTools:
         eval_metrics["control_blind"] = eff_control_blind
         if has_model_def:
             eval_metrics["model_def_file"] = str(manifest.get("model_def_file") or "model_def.py")
+        blend_uq_score = finite_float(eval_result.get("blend_uq_score"))
+        if blend_uq_score is not None:
+            blend_uq_score = round(blend_uq_score, 4)
+            eval_metrics["blend_uq_score"] = blend_uq_score
         blend_probe_pass_rate = finite_float(eval_result.get("blend_probe_pass_rate"))
         if blend_probe_pass_rate is not None:
             blend_probe_pass_rate = round(blend_probe_pass_rate, 4)
@@ -13280,6 +14258,21 @@ class EvolverTools:
         if blend_diagnostic_violation_rate is not None:
             blend_diagnostic_violation_rate = round(blend_diagnostic_violation_rate, 6)
             eval_metrics["blend_diagnostic_violation_rate"] = blend_diagnostic_violation_rate
+        masked_blend_diagnostic_violation_rate = finite_float(
+            eval_result.get("masked_blend_diagnostic_violation_rate")
+        )
+        if masked_blend_diagnostic_violation_rate is not None:
+            masked_blend_diagnostic_violation_rate = round(masked_blend_diagnostic_violation_rate, 6)
+            eval_metrics["masked_blend_diagnostic_violation_rate"] = masked_blend_diagnostic_violation_rate
+        if eff_control_blind:
+            eval_result["standalone_action_probes_na"] = True
+            eval_metrics["standalone_action_probes_na"] = True
+            eval_metrics["standalone_probe_note"] = (
+                "control_blind=True: standalone action probes are N/A; "
+                "evaluate integration by blend_uq_score, blend_probe_pass_rate, "
+                "and masked_blend_diagnostic_violation_rate"
+            )
+            eval_result["standalone_probe_note"] = eval_metrics["standalone_probe_note"]
         probes_agg = eval_result.get("probes")
         if isinstance(probes_agg, Mapping):
             raw_pr = probes_agg.get("pass_rate")
@@ -13389,12 +14382,16 @@ class EvolverTools:
                 f"trainer=`{trainer_label}`",
                 f"control_blind=`{str(eff_control_blind).lower()}`",
             ]
+            if eff_control_blind:
+                meta_bits.append("standalone_action_probes=`N/A(control_blind)`")
             if eval_metrics.get("probe_status"):
                 meta_bits.append(f"probe_status=`{eval_metrics['probe_status']}`")
             if eval_result.get("blend_ref_version"):
                 meta_bits.append(f"blend_ref=`{eval_result['blend_ref_version']}`")
             if "blend_w" in eval_result and finite_float(eval_result.get("blend_w")) is not None:
                 meta_bits.append(f"blend_w=`{float(eval_result['blend_w']):.2f}`")
+            if blend_uq_score is not None:
+                meta_bits.append(f"blend_uq_score=`{blend_uq_score:+.4f}`")
             if "blend_uq_gain" in eval_result and finite_float(eval_result.get("blend_uq_gain")) is not None:
                 meta_bits.append(f"blend_uq=`{float(eval_result['blend_uq_gain']):+.4f}`")
             f_blend_gain = finite_float(eval_result.get("frontier_blend_uq_gain"))
@@ -13404,6 +14401,10 @@ class EvolverTools:
                 meta_bits.append(f"blend_probe_pass_rate=`{blend_probe_pass_rate:.4f}`")
             if blend_diagnostic_violation_rate is not None:
                 meta_bits.append(f"blend_diagnostic_violation_rate=`{blend_diagnostic_violation_rate:.6f}`")
+            if masked_blend_diagnostic_violation_rate is not None:
+                meta_bits.append(
+                    f"masked_blend_diagnostic_violation_rate=`{masked_blend_diagnostic_violation_rate:.6f}`"
+                )
             if eval_error_summary and probe_status not in ("ok", "custom_artifact_ready"):
                 meta_bits.append(f"eval_error=`{eval_error_summary[:220]}`")
             note_line = f"- **本代新训 `{clean_name}`**：" + "，".join(meta_bits) + "\n"
@@ -13442,8 +14443,15 @@ class EvolverTools:
             "device_used": device_used,
             "inference_track": inference_track,
             "control_blind": eff_control_blind,
+            **({"standalone_action_probes_na": True} if eff_control_blind else {}),
+            **({"blend_uq_score": blend_uq_score} if blend_uq_score is not None else {}),
             "blend_probe_pass_rate": blend_probe_pass_rate,
             "blend_diagnostic_violation_rate": blend_diagnostic_violation_rate,
+            **(
+                {"masked_blend_diagnostic_violation_rate": masked_blend_diagnostic_violation_rate}
+                if masked_blend_diagnostic_violation_rate is not None
+                else {}
+            ),
             **({"contract_dry_run": train_out["contract_dry_run"]} if train_out.get("contract_dry_run") else {}),
             "max_stage": MAX_STAGE_STANDALONE,
             "train_tasks": train_task_ids,
@@ -13976,6 +14984,421 @@ def _format_future_sensitivity_warning(unused_tasks: Sequence[str]) -> list[str]
     ]
 
 
+def _format_future_known_only_drop_warning(dropped_tasks: Sequence[str]) -> list[str]:
+    if not dropped_tasks:
+        return []
+    shown = "、".join(f"`{t}`" for t in dropped_tasks[:3])
+    return [
+        f"⚠ 仅未来可见协变量被忽略告警（黑盒扰动校验）：在 {shown} 上对仅出现在 `future`"
+        "（不在 `history.columns`）中的已知未来列施加扰动后，全部目标与时距的预测变化 max|Δy|=0；"
+        "常见原因为误按 `history.columns` 统计覆盖率或过滤列导致外生预报特征被静默丢弃，"
+        "请直接基于 `spec['known_future_columns']` 与 `future` 读取这些列。"
+    ]
+
+
+def _format_origin_mutation_warning(mutated_targets: Sequence[str]) -> list[str]:
+    if not mutated_targets:
+        return []
+    shown = "、".join(f"`{t}`" for t in mutated_targets[:4])
+    return [
+        f"⚠ 预测起点非对称篡改告警（黑盒因果边界校验）：在 {shown} 上，当最近两步同步下移时预测随之锚定移动，"
+        "但当仅预测起点 `y0` 发生单步大幅下跌时预测几乎不动（单边推理边界将真实急跌覆写回前值 `y[-1]`）；"
+        "常见原因为 `fit()` 依赖前后邻点的去尖峰/清洗函数在 `forecast()` 无后继点时误伤真实状态突变，"
+        "请移除该清洗逻辑或仅在严格因果双侧确认后处理。"
+    ]
+
+
+def _extract_cached_base_mat(
+    bench: Bench,
+    base_stream: Stream,
+    stage: str,
+    sample_ask: np.ndarray,
+    evals_map: Mapping[str, Any] | None,
+) -> np.ndarray | None:
+    """Slice ``(n_targets, n_horizons, len(sample_ask))`` baseline predictions from ``evals_map`` if aligned."""
+
+    base_ev = (evals_map or {}).get(bench.task.id)
+    if base_ev is None or getattr(base_ev, "stage", None) is None or base_ev.stage.name != stage:
+        return None
+    bpos = np.searchsorted(base_stream.time, base_ev.stage.time)
+    if not (
+        bpos.size == base_ev.stage.size
+        and bpos.size > 0
+        and int(bpos.max()) < base_stream.time.size
+        and np.array_equal(base_stream.time[bpos], base_ev.stage.time)
+    ):
+        return None
+    pos_to_ei = {int(p): ei for ei, p in enumerate(bpos)}
+    if not all(int(p) in pos_to_ei for p in sample_ask):
+        return None
+    src_arr = (
+        base_ev.raw_predicted
+        if getattr(base_ev, "raw_predicted", None) is not None
+        else base_ev.predicted
+    )
+    cell_lookup = {cell.key: ci for ci, cell in enumerate(base_ev.stage.cells)}
+    targets = bench.task.target_names
+    horizons = bench.task.horizons
+    mat = np.full((len(targets), len(horizons), sample_ask.size), np.nan, dtype=np.float64)
+    for si, sp in enumerate(sample_ask):
+        ei = pos_to_ei[int(sp)]
+        for ti, tgt in enumerate(targets):
+            for hi, h in enumerate(horizons):
+                ci = cell_lookup.get(f"{tgt}@{h}")
+                if ci is not None:
+                    mat[ti, hi, si] = float(src_arr[ci, ei])
+    return mat
+
+
+def _probe_blackbox_integrity_warnings(
+    benches: Sequence[Bench],
+    program_dir: Path,
+    stage: str,
+    runtime: Runtime | None,
+    *,
+    limits: Limits | None = None,
+    evals_map: Mapping[str, Any] | None = None,
+    cancel: threading.Event | None = None,
+    model_context: Any | None = None,
+    max_tasks: int = 2,
+    max_origins: int = 3,
+    check_future_only: bool = True,
+    check_origin_mutation: bool = True,
+    skip_future_only_tasks: Iterable[str] = (),
+) -> tuple[list[str], list[str]]:
+    """Combined single-fit black-box runtime audit for (1) dropped ``future``-only columns and
+    (2) asymmetric origin ``y0`` mutation at ``forecast()`` vs ``fit()``.
+
+    100% domain-agnostic, affine-equivariant, and invariant to identifier obfuscation.
+    """
+
+    if stage in SEALED_STAGES:
+        raise PermissionError(f"black-box integrity probe cannot access sealed stage {stage}")
+    if runtime is None or not benches or not (program_dir / "predictor.py").is_file():
+        return [], []
+    if not check_future_only and not check_origin_mutation:
+        return [], []
+    eff_limits = limits or Limits()
+    skip_fk = {str(t) for t in skip_future_only_tasks}
+
+    # Select up to 1 representative task per dataset group, capped at max_tasks
+    selected: list[Bench] = []
+    seen_groups: set[str] = set()
+    for bench in benches:
+        grp = str(getattr(bench.task, "dataset", "") or bench.task.id)
+        if grp in seen_groups:
+            continue
+        seen_groups.add(grp)
+        selected.append(bench)
+        if len(selected) >= max(1, int(max_tasks)):
+            break
+    if not selected:
+        return [], []
+
+    dropped_fk_tasks: list[str] = []
+    mutated_targets: list[str] = []
+
+    for bench in selected:
+        if cancel is not None and cancel.is_set():
+            break
+        try:
+            base_stream, _stage_data = stage_stream(bench, stage)
+        except Exception:
+            continue
+        ask = np.asarray(base_stream.ask, dtype=np.int64)
+        if ask.size == 0:
+            continue
+        spec = predictor_spec(bench)
+        scenarios: list[ProbeScenario] = []
+        fut_only_slot: tuple[int, int | None, np.ndarray, np.ndarray | None] | None = None
+        mut_slot: tuple[
+            int, int, int | None, np.ndarray, np.ndarray | None, dict[tuple[int, int], float]
+        ] | None = None
+
+        # 1) Future-known-only column drop scenario (columns in future_columns NOT in history columns)
+        if (
+            check_future_only
+            and bench.task.id not in skip_fk
+            and base_stream.future_columns
+            and base_stream.stage_future is not None
+        ):
+            hist_cols = set(base_stream.columns)
+            sf = np.asarray(base_stream.stage_future, dtype=np.float64)
+            fut_only_idx = [ci for ci, fc in enumerate(base_stream.future_columns) if fc not in hist_cols]
+            if sf.ndim == 3 and fut_only_idx:
+                valid_fk_ask = [
+                    int(p) for p in ask
+                    if 0 <= int(p) < sf.shape[0] and bool(np.isfinite(sf[int(p), :, fut_only_idx]).any())
+                ]
+                if valid_fk_ask:
+                    if len(valid_fk_ask) > max_origins:
+                        idxs = np.linspace(0, len(valid_fk_ask) - 1, num=max_origins, dtype=int)
+                        sample_fk = np.asarray(
+                            [valid_fk_ask[i] for i in dict.fromkeys(int(x) for x in idxs)], dtype=np.int64
+                        )
+                    else:
+                        sample_fk = np.asarray(valid_fk_ask, dtype=np.int64)
+                    pert_sf = sf.copy()
+                    for ci in fut_only_idx:
+                        col_vals = sf[:, :, ci]
+                        fin_mask = np.isfinite(col_vals)
+                        if not fin_mask.any():
+                            continue
+                        col_sd = float(np.std(col_vals[fin_mask]))
+                        delta_c = col_sd if (math.isfinite(col_sd) and col_sd > 1e-6) else 1.0
+                        pert_sf[fin_mask, ci] = col_vals[fin_mask] + delta_c
+                    base_mat_fk = _extract_cached_base_mat(bench, base_stream, stage, sample_fk, evals_map)
+                    base_fk_idx: int | None = None
+                    if base_mat_fk is None:
+                        base_fk_idx = len(scenarios)
+                        scenarios.append(ProbeScenario(ask=sample_fk, stage_future=sf))
+                    pert_fk_idx = len(scenarios)
+                    scenarios.append(ProbeScenario(ask=sample_fk, stage_future=pert_sf))
+                    fut_only_slot = (pert_fk_idx, base_fk_idx, sample_fk, base_mat_fk)
+
+        # 2) Asymmetric origin-y0 mutation scenario (single-step sharp drop at y0 vs 2-step sustained drop)
+        if check_origin_mutation and base_stream.values is not None:
+            vals = np.asarray(base_stream.values, dtype=np.float64)
+            if vals.ndim == 2 and vals.shape[0] >= 4:
+                seg_raw = getattr(base_stream, "segment_id", None)
+                seg_arr = (
+                    np.asarray(seg_raw, dtype=np.int64).ravel()
+                    if seg_raw is not None and np.asarray(seg_raw).size == vals.shape[0]
+                    else None
+                )
+                col_idx = {c: i for i, c in enumerate(base_stream.columns)}
+                bounds_map = dict(spec.get("bounds") or {}) if isinstance(spec.get("bounds"), Mapping) else {}
+                target_info: list[tuple[int, str, int, float, float | None]] = []
+                for ti_ord, t_name in enumerate(bench.task.target_names):
+                    ci = col_idx.get(t_name)
+                    if ci is None or ci >= vals.shape[1]:
+                        continue
+                    col = vals[:, ci]
+                    fin_col = col[np.isfinite(col)]
+                    if fin_col.size < 8:
+                        continue
+                    t_sd = float(np.std(fin_col))
+                    if not math.isfinite(t_sd) or t_sd <= 1e-6:
+                        continue
+                    b_ent = bounds_map.get(t_name)
+                    lo_v: float | None = None
+                    if isinstance(b_ent, Mapping):
+                        lo_v = finite_float(b_ent.get("min"))
+                    elif isinstance(b_ent, (list, tuple)) and len(b_ent) >= 1:
+                        lo_v = finite_float(b_ent[0])
+                    target_info.append((ti_ord, str(t_name), ci, t_sd, lo_v))
+                if target_info:
+                    # Pick well-spaced origins (>= 3 steps apart) where at least one target is smooth & inside bounds
+                    cand_origins: list[int] = []
+                    for raw_p in ask:
+                        p = int(raw_p)
+                        if p < 1 or p >= vals.shape[0]:
+                            continue
+                        if seg_arr is not None and (int(seg_arr[p]) < 0 or int(seg_arr[p - 1]) != int(seg_arr[p])):
+                            continue
+                        ok_any = False
+                        for _ti, _tn, ci, t_sd, lo_v in target_info:
+                            y0 = float(vals[p, ci])
+                            y1 = float(vals[p - 1, ci])
+                            if not (math.isfinite(y0) and math.isfinite(y1)):
+                                continue
+                            if abs(y0 - y1) > 1.0 * t_sd:
+                                continue
+                            if lo_v is not None and (min(y0, y1) - lo_v) < 2.5 * t_sd:
+                                continue
+                            ok_any = True
+                            break
+                        if ok_any:
+                            cand_origins.append(p)
+                    # Select up to max_origins well-spaced origins
+                    spaced: list[int] = []
+                    if cand_origins:
+                        pick_pool = cand_origins
+                        if len(pick_pool) > max_origins * 2:
+                            idxs_m = np.linspace(0, len(pick_pool) - 1, num=max_origins * 2, dtype=int)
+                            pick_pool = [pick_pool[i] for i in dict.fromkeys(int(x) for x in idxs_m)]
+                        for p in pick_pool:
+                            if not spaced or p - spaced[-1] >= 3:
+                                spaced.append(p)
+                                if len(spaced) >= max_origins:
+                                    break
+                    if spaced:
+                        sample_mut = np.asarray(spaced, dtype=np.int64)
+                        vals_drop1 = vals.copy()
+                        vals_drop2 = vals.copy()
+                        deltas_map: dict[tuple[int, int], float] = {}
+                        for si, p in enumerate(spaced):
+                            for ti_ord, _tn, ci, t_sd, lo_v in target_info:
+                                y0 = float(vals[p, ci])
+                                y1 = float(vals[p - 1, ci])
+                                if not (math.isfinite(y0) and math.isfinite(y1)) or abs(y0 - y1) > 1.0 * t_sd:
+                                    continue
+                                if lo_v is not None:
+                                    headroom = min(y0, y1) - lo_v
+                                    if headroom < 2.5 * t_sd:
+                                        continue
+                                    delta_t = min(4.0 * t_sd, 0.9 * headroom)
+                                else:
+                                    delta_t = 4.0 * t_sd
+                                if delta_t < 2.0 * t_sd:
+                                    continue
+                                vals_drop1[p, ci] = y0 - delta_t
+                                vals_drop2[p - 1, ci] = y1 - delta_t
+                                vals_drop2[p, ci] = y0 - delta_t
+                                deltas_map[(ti_ord, si)] = delta_t
+                        if deltas_map:
+                            base_mat_mut = _extract_cached_base_mat(bench, base_stream, stage, sample_mut, evals_map)
+                            base_mut_idx: int | None = None
+                            if base_mat_mut is None:
+                                base_mut_idx = len(scenarios)
+                                scenarios.append(ProbeScenario(ask=sample_mut))
+                            drop1_idx = len(scenarios)
+                            scenarios.append(ProbeScenario(ask=sample_mut, stage_values=vals_drop1))
+                            drop2_idx = len(scenarios)
+                            scenarios.append(ProbeScenario(ask=sample_mut, stage_values=vals_drop2))
+                            mut_slot = (drop1_idx, drop2_idx, base_mut_idx, sample_mut, base_mat_mut, deltas_map)
+
+        if not scenarios:
+            continue
+        try:
+            runs = run_predictor_scenarios(
+                program_dir,
+                base_stream,
+                scenarios,
+                spec,
+                runtime,
+                limits=eff_limits,
+                step=bench.frame.step,
+                cancel=cancel,
+                model_context=model_context,
+            )
+        except Cancelled:
+            raise
+        except Exception:
+            continue
+
+        if fut_only_slot is not None:
+            pert_fk_idx, base_fk_idx, _sample_fk, base_mat_fk = fut_only_slot
+            pert_run = runs[pert_fk_idx]
+            if pert_run.status == "ok":
+                if base_mat_fk is None and base_fk_idx is not None and runs[base_fk_idx].status == "ok":
+                    base_mat_fk = np.asarray(runs[base_fk_idx].predicted, dtype=np.float64)
+                pert_mat_fk = np.asarray(pert_run.predicted, dtype=np.float64)
+                if base_mat_fk is not None and base_mat_fk.shape == pert_mat_fk.shape:
+                    fin_fk = np.isfinite(base_mat_fk) & np.isfinite(pert_mat_fk)
+                    if fin_fk.any() and float(np.max(np.abs(pert_mat_fk[fin_fk] - base_mat_fk[fin_fk]))) <= 1e-12:
+                        dropped_fk_tasks.append(bench.task.id)
+
+        if mut_slot is not None:
+            drop1_idx, drop2_idx, base_mut_idx, _sample_mut, base_mat_mut, deltas_map = mut_slot
+            r1 = runs[drop1_idx]
+            r2 = runs[drop2_idx]
+            if r1.status == "ok" and r2.status == "ok":
+                if base_mat_mut is None and base_mut_idx is not None and runs[base_mut_idx].status == "ok":
+                    base_mat_mut = np.asarray(runs[base_mut_idx].predicted, dtype=np.float64)
+                m1 = np.asarray(r1.predicted, dtype=np.float64)
+                m2 = np.asarray(r2.predicted, dtype=np.float64)
+                if (
+                    base_mat_mut is not None
+                    and base_mat_mut.shape == m1.shape == m2.shape
+                    and m1.ndim == 3
+                    and m1.shape[1] >= 1
+                ):
+                    by_ti: dict[int, list[tuple[int, float]]] = {}
+                    for (ti_ord, si), dt in deltas_map.items():
+                        by_ti.setdefault(ti_ord, []).append((si, dt))
+                    for ti_ord, pairs_ti in sorted(by_ti.items()):
+                        tested_cnt = 0
+                        flagged_cnt = 0
+                        for si, dt in pairs_ti:
+                            bv = float(base_mat_mut[ti_ord, 0, si])
+                            v1 = float(m1[ti_ord, 0, si])
+                            v2 = float(m2[ti_ord, 0, si])
+                            if not (math.isfinite(bv) and math.isfinite(v1) and math.isfinite(v2)):
+                                continue
+                            tested_cnt += 1
+                            anchor_resp = (bv - v2) / dt
+                            origin_resp = (bv - v1) / dt
+                            if (
+                                anchor_resp >= 0.40
+                                and origin_resp <= min(0.28, 0.32 * anchor_resp)
+                                and (anchor_resp - origin_resp) >= 0.40
+                            ):
+                                flagged_cnt += 1
+                        if tested_cnt >= 1 and flagged_cnt >= max(1, (tested_cnt + 1) // 2):
+                            t_name = bench.task.target_names[ti_ord]
+                            mutated_targets.append(f"{bench.task.id}:{t_name}")
+
+    return (
+        _format_future_known_only_drop_warning(dropped_fk_tasks),
+        _format_origin_mutation_warning(mutated_targets),
+    )
+
+
+def probe_future_known_only_drop_warnings(
+    benches: Sequence[Bench],
+    program_dir: Path,
+    stage: str,
+    runtime: Runtime | None,
+    *,
+    limits: Limits | None = None,
+    evals_map: Mapping[str, Any] | None = None,
+    cancel: threading.Event | None = None,
+    model_context: Any | None = None,
+    max_tasks: int = 2,
+    max_origins: int = 3,
+) -> list[str]:
+    """Black-box runtime check detecting templates that completely ignore ``future``-only columns."""
+
+    fk_warns, _ = _probe_blackbox_integrity_warnings(
+        benches,
+        program_dir,
+        stage,
+        runtime,
+        limits=limits,
+        evals_map=evals_map,
+        cancel=cancel,
+        model_context=model_context,
+        max_tasks=max_tasks,
+        max_origins=max_origins,
+        check_future_only=True,
+        check_origin_mutation=False,
+    )
+    return fk_warns
+
+
+def probe_origin_mutation_warnings(
+    benches: Sequence[Bench],
+    program_dir: Path,
+    stage: str,
+    runtime: Runtime | None,
+    *,
+    limits: Limits | None = None,
+    evals_map: Mapping[str, Any] | None = None,
+    cancel: threading.Event | None = None,
+    model_context: Any | None = None,
+    max_tasks: int = 2,
+    max_origins: int = 3,
+) -> list[str]:
+    """Black-box runtime check detecting asymmetric origin ``y0`` mutation at ``forecast()`` vs ``fit()``."""
+
+    _, om_warns = _probe_blackbox_integrity_warnings(
+        benches,
+        program_dir,
+        stage,
+        runtime,
+        limits=limits,
+        evals_map=evals_map,
+        cancel=cancel,
+        model_context=model_context,
+        max_tasks=max_tasks,
+        max_origins=max_origins,
+        check_future_only=False,
+        check_origin_mutation=True,
+    )
+    return om_warns
+
+
 def _report_feature_degeneracy_warnings(
     reports: Mapping[str, Mapping[str, Any]],
     evals_map: Mapping[str, Any] | None = None,
@@ -14058,15 +15481,27 @@ def _report_feature_degeneracy_warnings(
 
 
 def _observed_incumbent_episode_probe_rate(view: Mapping[str, Any], incumbent_digest: str) -> float | None:
-    """Extract the most recent observed incumbent episode counterfactual probe pass rate from ``view``."""
+    """Pool the observed incumbent episode counterfactual probe pass rate across ALL valid rounds in ``view``.
+
+    Deduplicates reused episode IDs across rounds so a later round's reused subset never overwrites
+    or double-weights the full multi-replicate Gen 0 / refresh incumbent episode pool.
+    """
 
     if not isinstance(view, Mapping) or not incumbent_digest:
         return None
-    for round_ in reversed(view.get("rounds") or ()):
+    seen_ep_ids: set[str] = set()
+    fresh_rates: list[float] = []
+    fresh_by_task: dict[str, list[float]] = {}
+    all_have_task = True
+    reused_untagged_rates: list[float] = []
+    reused_by_task: dict[str, list[float]] = {}
+    reused_all_have_task = True
+    dec_rates: list[float] = []
+
+    for round_ in view.get("rounds") or ():
         if not isinstance(round_, Mapping):
             continue
         # 1) Direct incumbent episode probe summaries on this incumbent digest
-        ep_rates: list[float] = []
         for ep in round_.get("episodes") or ():
             if not isinstance(ep, Mapping):
                 continue
@@ -14079,13 +15514,29 @@ def _observed_incumbent_episode_probe_rate(view: Mapping[str, Any], incumbent_di
             if st in ("error", "missing", "skipped_inactive", "not_declared", "skipped_early_exit"):
                 continue
             r = psum.get("probe_pass_rate")
-            if isinstance(r, (int, float)) and not isinstance(r, bool) and math.isfinite(float(r)):
-                ep_rates.append(max(0.0, min(1.0, float(r))))
-        if ep_rates:
-            return round(float(sum(ep_rates) / len(ep_rates)), 4)
-        # 2) SuiteDecision.incumbent_probe_pass_rate from compared candidates against this incumbent
+            if not (isinstance(r, (int, float)) and not isinstance(r, bool) and math.isfinite(float(r))):
+                continue
+            val = max(0.0, min(1.0, float(r)))
+            ep_id = str(ep.get("episode") or ep.get("id") or "").strip()
+            tid = str(ep.get("task") or "").strip()
+            if ep_id:
+                if ep_id in seen_ep_ids:
+                    continue
+                seen_ep_ids.add(ep_id)
+            elif ep.get("reused"):
+                reused_untagged_rates.append(val)
+                if tid:
+                    reused_by_task.setdefault(tid, []).append(val)
+                else:
+                    reused_all_have_task = False
+                continue
+            fresh_rates.append(val)
+            if tid:
+                fresh_by_task.setdefault(tid, []).append(val)
+            else:
+                all_have_task = False
+        # 2) SuiteDecision.incumbent_probe_pass_rate fallback from compared candidates against this incumbent
         if str(round_.get("incumbent") or "") == incumbent_digest:
-            dec_rates: list[float] = []
             for cand in round_.get("candidates") or ():
                 if not isinstance(cand, Mapping):
                     continue
@@ -14095,8 +15546,19 @@ def _observed_incumbent_episode_probe_rate(view: Mapping[str, Any], incumbent_di
                 r = dec.get("incumbent_probe_pass_rate")
                 if isinstance(r, (int, float)) and not isinstance(r, bool) and math.isfinite(float(r)):
                     dec_rates.append(max(0.0, min(1.0, float(r))))
-            if dec_rates:
-                return round(float(sum(dec_rates) / len(dec_rates)), 4)
+
+    if fresh_rates:
+        if all_have_task and fresh_by_task:
+            per_task = [sum(vs) / len(vs) for vs in fresh_by_task.values() if vs]
+            return round(float(sum(per_task) / len(per_task)), 4)
+        return round(float(sum(fresh_rates) / len(fresh_rates)), 4)
+    if reused_untagged_rates:
+        if reused_all_have_task and reused_by_task:
+            per_task = [sum(vs) / len(vs) for vs in reused_by_task.values() if vs]
+            return round(float(sum(per_task) / len(per_task)), 4)
+        return round(float(sum(reused_untagged_rates) / len(reused_untagged_rates)), 4)
+    if dec_rates:
+        return round(float(sum(dec_rates) / len(dec_rates)), 4)
     return None
 
 
@@ -15123,9 +16585,11 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         ]
         untested_trainer_lines = (
             [
-                "- **尚未测试的就绪通用 GPU/树训练器**（内置序列训练器已升级为裁判基线残差 + 结构零延续 + "
-                "步长/时距分区 + 线性未来控制跳连，可直接经 `train_standalone_model` / "
-                "`fit_sequence` / `fit_tabular` 评测或与自定义脚本对照）："
+                "- **尚未测试的就绪通用 GPU/树训练器**（内置序列与表格训练器均支持统一 "
+                "`predict_artifact(digest, history, future=..., spec=...)` 直接调用、每列独立未来外生/控制特征、"
+                "常量零段延续与 `spec['bounds']` 物理裁剪；优先选用 GPU 独享算子 "
+                "`realmlp`/`tabm`/`dlinear_revin`/`timexer_revin`，"
+                "避免对 `PRED_VENV` 原生已有的 CPU `lightgbm` 做低效逐行 IPC 包装）："
                 f"`{', '.join(untested_generic_trainers[:10])}`。",
             ]
             if (training_on and untested_generic_trainers)
@@ -16287,6 +17751,19 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         install_pyshim(root)
     fork(incumbent, work / "incumbent")
     archived = archive_versions(view, incumbent, prior)
+    eff_bootstrap_frontier = _select_persisted_bootstrap_frontier(view, bootstrap_frontier)
+    for bf_entry in eff_bootstrap_frontier:
+        bf_lbl = str(bf_entry.get("label") or "").strip()
+        bf_dig = str(bf_entry.get("digest") or "").strip()
+        if (
+            bf_lbl
+            and bf_dig
+            and bf_dig != incumbent.digest
+            and bf_lbl not in archived
+            and all(h.digest != bf_dig for h in archived.values())
+        ):
+            with contextlib.suppress(HarnessError):
+                archived[bf_lbl] = resolve(bf_dig)
     if extra_archived:
         for label, version in extra_archived.items():
             if version.digest != incumbent.digest and label not in archived:
@@ -16344,7 +17821,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         children_counts=children,
         clade_stats=clade_stats,
     )
-    if archived or (bootstrap_mode and bootstrap_frontier):
+    if archived or eff_bootstrap_frontier:
         (work / "archive").mkdir(parents=True, exist_ok=True)
         arch_text = (
             archive_readme(
@@ -16356,8 +17833,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             if archived
             else "# 存档（`archive/`）\n"
         )
-        if bootstrap_mode and bootstrap_frontier:
-            arch_text = arch_text.rstrip() + "\n\n" + _render_bootstrap_frontier_md(bootstrap_frontier)
+        if eff_bootstrap_frontier:
+            arch_text = arch_text.rstrip() + "\n\n" + _render_bootstrap_frontier_md(eff_bootstrap_frontier)
         (work / "archive" / "README.md").write_text(arch_text, encoding="utf-8")
     pairs = crossover_pairs(all_points) or (crossover_pairs(cross_points) if cross_points else [])
     brief_points = all_points if len(all_points) >= 2 else [*all_points, *cross_points]
@@ -16385,6 +17862,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             and (seed_arch.root / "template" / "predictor.py").is_file()
         )
 
+        tpl_crash_digests = _template_crash_digests(view, incumbent.digest)
+
         def _eligible_island_member(
             island_key: str,
             *,
@@ -16399,6 +17878,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 clade_stats=clade_stats,
                 min_delta=min_delta,
                 extra_check=extra_check,
+                excluded_digests=tpl_crash_digests,
             )
 
         ft_floor = fast_track_island_floor if fast_track_auto_seed else None
@@ -16442,6 +17922,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                     stone
                     and stone["label"] in archived
                     and archived[stone["label"]].digest != incumbent.digest
+                    and archived[stone["label"]].digest not in tpl_crash_digests
                     and (ft_floor is None or (stone_delta is not None and stone_delta >= ft_floor))
                 ):
                     seeded_bases[names[1]] = str(stone["label"])
@@ -16520,10 +18001,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         )
     if relay_note.strip():
         (work / "evidence" / "relay.md").write_text(relay_note, encoding="utf-8")
-    if bootstrap_mode and bootstrap_frontier:
+    if eff_bootstrap_frontier:
         (work / "evidence").mkdir(parents=True, exist_ok=True)
         (work / "evidence" / "bootstrap_frontier.md").write_text(
-            _render_bootstrap_frontier_md(bootstrap_frontier),
+            _render_bootstrap_frontier_md(eff_bootstrap_frontier),
             encoding="utf-8",
         )
     acq_round_snap = _acquired_resources_snapshot() if mode_b else {"packages": [], "models": []}
@@ -16556,7 +18037,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     for f_entry in view.get("frontier") or ():
         if isinstance(f_entry, Mapping) and f_entry.get("digest"):
             active_stone_digests.add(str(f_entry["digest"]))
-    for bf_entry in bootstrap_frontier or ():
+    for bf_entry in eff_bootstrap_frontier:
         if isinstance(bf_entry, Mapping) and bf_entry.get("digest"):
             active_stone_digests.add(str(bf_entry["digest"]))
     failed = dead_ends(
@@ -16690,7 +18171,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     elif bootstrap_mode and suite is not None:
         suite_min_pr = finite_float(getattr(suite.gates, "min_probe_pass_rate", None))
         if suite_min_pr is not None:
-            eff_boot_probe_floor = round(max(BOOTSTRAP_PROBE_FLOOR_MIN, suite_min_pr - BOOTSTRAP_PROBE_FLOOR_OFFSET), 4)
+            eff_boot_probe_floor = round(
+                min(suite_min_pr, max(BOOTSTRAP_PROBE_FLOOR_MIN, suite_min_pr - BOOTSTRAP_PROBE_FLOOR_OFFSET)), 4
+            )
     (work / "EVOLVE.md").write_text(brief(
         generation=generation, suite=suite, tasks=tasks, benches=benches, names=names, repeats=repeats,
         episode_minutes=episode_minutes, episode_tokens=episode_tokens, model=model, incumbent=incumbent,
@@ -16713,7 +18196,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         acquired_resource_count=acquired_res_count,
         agent_local_baseline=agent_local_baseline,
         bootstrap_mode=bootstrap_mode,
-        bootstrap_frontier=bootstrap_frontier,
+        bootstrap_frontier=eff_bootstrap_frontier,
         force_template_only=force_template_only,
         bootstrap_probe_floor=eff_boot_probe_floor,
     ), encoding="utf-8")
@@ -16729,7 +18212,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         and not search_env_off
     )
     frontier_local_scores: dict[str, float] = {}
-    disqualified_frontier_digests: set[str] = set()
+    disqualified_frontier_digests: set[str] = _collect_disqualified_frontier_digests(view)
     real_benches_for_frontier = [benches[t.id] for t in tasks if isinstance(benches.get(t.id), Bench)]
     if real_benches_for_frontier and archived:
         req_tids = [b.task.id for b in real_benches_for_frontier]
@@ -16746,11 +18229,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 f_lbl = archived_by_digest.get(c_dig)
                 if not f_lbl:
                     continue
-                if _is_disqualified_frontier_candidate(cand_rec):
+                if c_dig in disqualified_frontier_digests or _is_disqualified_frontier_candidate(cand_rec):
                     disqualified_frontier_digests.add(c_dig)
                     frontier_local_scores.pop(f_lbl, None)
-                    continue
-                if c_dig in disqualified_frontier_digests:
                     continue
                 sm_obj = cand_rec.get("smoke")
                 sm_tasks = sm_obj.get("tasks") if isinstance(sm_obj, Mapping) else None
@@ -16812,7 +18293,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          web_search=agent_web_search,
                          agent_local_baseline=agent_local_baseline,
                          bootstrap_mode=bootstrap_mode,
-                         bootstrap_frontier=bootstrap_frontier,
+                         bootstrap_frontier=eff_bootstrap_frontier,
                          force_template_only=force_template_only,
                          bootstrap_probe_floor=eff_boot_probe_floor,
                          stepping_stone_labels=active_stone_labels,
@@ -16909,7 +18390,39 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     builder_searches = (session.activity.get("tool_calls") or {}).get("web_search", 0)
     if discovery_session is not None:
         include_discovery(session, discovery_session)
-    outcome = {"session": session.to_dict(), "candidates": candidates}
+    session_dict = session.to_dict()
+    raw_model_tel = (
+        tools.model_telemetry_summary() if callable(getattr(tools, "model_telemetry_summary", None)) else {}
+    )
+    model_tel: dict[str, Any] = dict(raw_model_tel) if isinstance(raw_model_tel, Mapping) else {}
+    tel_secs = finite_float(model_tel.get("model_tool_seconds")) or 0.0
+    tel_dev = str(model_tel.get("device_used") or "").strip() or None
+    tel_devs = list(model_tel.get("devices_used") or []) if isinstance(model_tel.get("devices_used"), list) else []
+    has_model_tel = bool(mode_b or tel_secs > 0.0 or tel_dev)
+    if has_model_tel:
+        act_dict = dict(session_dict.get("activity") or {})
+        act_dict["model_tool_seconds"] = tel_secs
+        if tel_dev:
+            act_dict["device_used"] = tel_dev
+        if tel_devs:
+            act_dict["devices_used"] = tel_devs
+        session_dict["activity"] = act_dict
+        session_dict["model_tool_seconds"] = tel_secs
+        if tel_dev:
+            session_dict["device_used"] = tel_dev
+    outcome = {
+        "session": session_dict,
+        "candidates": candidates,
+        **(
+            {
+                "model_tool_seconds": tel_secs,
+                **({"device_used": tel_dev} if tel_dev else {}),
+                **({"devices_used": tel_devs} if tel_devs else {}),
+            }
+            if has_model_tel
+            else {}
+        ),
+    }
     if method_research != "internal":
         activity = session.activity
         queries = (activity.get("web_queries") or [])[:METHOD_RECORD_LIMIT]
@@ -16940,14 +18453,17 @@ def _select_eligible_island_member(
     clade_stats: Mapping[str, Any],
     min_delta: float | None = None,
     extra_check: Callable[[Mapping[str, Any]], bool] | None = None,
+    excluded_digests: Iterable[str] | None = None,
 ) -> Mapping[str, Any] | None:
     """Select the first eligible archived member from ``island_key``.
 
     When ``min_delta`` is enforced (e.g. fast-track ``-0.012`` floor), entries with missing/``None`` delta
     are rejected rather than bypassing the floor; missing-delta entries belong strictly in exploration slots
-    where ``min_delta is None``.
+    where ``min_delta is None``. Digests in ``excluded_digests`` (such as candidates with severe per-task
+    template-direct crashes ``tpl_task_delta < -0.03``) are strictly skipped.
     """
 
+    excl_set = {str(d) for d in (excluded_digests or ()) if d}
     island = islands.get(island_key) or {}
     ordered: list[Mapping[str, Any]] = []
     lead = island.get("leader")
@@ -16962,6 +18478,8 @@ def _select_eligible_island_member(
         lbl = str(item.get("label") or "")
         dig = str(item.get("digest") or "")
         if not lbl or lbl not in archived or archived[lbl].digest == incumbent_digest:
+            continue
+        if excl_set and (dig in excl_set or archived[lbl].digest in excl_set):
             continue
         if int(item.get("children") or 0) >= 2:
             continue
