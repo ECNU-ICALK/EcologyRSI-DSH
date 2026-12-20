@@ -1,0 +1,1625 @@
+"""Shared zero-leakage sequence featurizer for Mode B built-in sequence models.
+
+Strictly self-contained (Python stdlib + NumPy + sibling ``tabular_features``; zero
+``ecogym.evolution.*`` or ``pandas`` runtime imports) so it can be imported identically from:
+- Host evolution/training code (``ecogym.evolution.evolver``)
+- Broker request preparation (``ecogym.episodes.models.broker``)
+- Isolated ``model-python`` resident workers (``worker_main.py``)
+
+Domain-agnostic by construction: contains zero domain-specific identifiers or column assumptions.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import numpy as np
+
+try:
+    from . import tabular_features as _tf
+except ImportError:  # standalone isolated model-python worker
+    import tabular_features as _tf  # type: ignore[import-not-found,no-redef]
+
+SEQUENCE_FEATURE_VERSION = 1
+DEFAULT_MAX_EXOG = _tf.DEFAULT_MAX_EXOG
+MAX_ACTION_FUTURE_SLOTS = 6
+ROLE_BUCKETS: tuple[str, ...] = _tf.ROLE_BUCKETS
+
+BUILTIN_SEQUENCE_TRAINERS: frozenset[str] = frozenset({
+    "patchtst_revin",
+    "dlinear_revin",
+    "itransformer_revin",
+    "timexer_revin",
+    "mirnn_masked",
+    "nsm_ude_pulse",
+})
+
+_SEQUENCE_SCHEMA_SENTINEL_KEYS: frozenset[str] = frozenset({
+    "sequence_feature_version",
+    "channel_independent",
+    "shared_targets",
+    "shared_exog",
+    "role_semantic_exog",
+    "role_semantic_future",
+    "future_tensor_mode",
+    "action_future_slots",
+    "shared_future_columns",
+    "role_buckets",
+})
+
+_EXPLICIT_PAYLOAD_KEYS: frozenset[str] = frozenset({
+    "X_test",
+    "history_tail",
+    "history",
+    "future",
+    "future_covariates",
+    "payload",
+})
+
+
+def has_sequence_feature_schema(feature_schema: Mapping[str, Any] | None) -> bool:
+    """Return True when ``feature_schema`` describes a built-in sequence featurizer layout."""
+
+    if not isinstance(feature_schema, Mapping) or not feature_schema:
+        return False
+    return any(k in feature_schema for k in _SEQUENCE_SCHEMA_SENTINEL_KEYS)
+
+
+def _is_records_sequence(obj: Any) -> bool:
+    return (
+        isinstance(obj, Sequence)
+        and not isinstance(obj, (str, bytes, bytearray, np.ndarray))
+        and len(obj) > 0
+        and isinstance(obj[0], Mapping)
+    )
+
+
+def _records_to_matrix_and_cols(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    requested_columns: Sequence[str] | None = None,
+    extract_seg: bool = True,
+) -> tuple[np.ndarray, list[str], np.ndarray | None]:
+    """Convert a sequence of record dicts into ``(2D float64 matrix, col_names, segment_id)``."""
+
+    n_rows = len(records)
+    has_seg = extract_seg and any("segment_id" in rec for rec in records if isinstance(rec, Mapping))
+    seg_arr: np.ndarray | None = None
+    if has_seg:
+        raw_seg = [rec.get("segment_id") if isinstance(rec, Mapping) else None for rec in records]
+        seg_arr = _tf._coerce_segment_id(raw_seg, expected_len=n_rows)
+
+    if requested_columns:
+        cols = [str(c) for c in requested_columns if str(c) != "segment_id"]
+    else:
+        seen: set[str] = set()
+        cols = []
+        for rec in records:
+            if not isinstance(rec, Mapping):
+                continue
+            for k in rec:
+                sk = str(k)
+                if sk == "segment_id" or sk in seen:
+                    continue
+                seen.add(sk)
+                cols.append(sk)
+
+    if not cols:
+        return np.zeros((n_rows, 0), dtype=np.float64), [], seg_arr
+
+    # Keep numeric/convertible columns (skip pure string metadata columns such as timestamps).
+    numeric_cols: list[str] = []
+    col_arrays: list[np.ndarray] = []
+    for col in cols:
+        vec = np.full(n_rows, np.nan, dtype=np.float64)
+        any_valid = False
+        any_non_numeric = False
+        for ri, rec in enumerate(records):
+            if not isinstance(rec, Mapping) or col not in rec:
+                continue
+            val = rec[col]
+            if val is None:
+                continue
+            if isinstance(val, bool):
+                vec[ri] = 1.0 if val else 0.0
+                any_valid = True
+                continue
+            try:
+                fv = float(val)
+                vec[ri] = fv
+                if math.isfinite(fv):
+                    any_valid = True
+            except (TypeError, ValueError):
+                any_non_numeric = True
+        if requested_columns or any_valid or not any_non_numeric:
+            numeric_cols.append(col)
+            col_arrays.append(vec)
+
+    if not col_arrays:
+        return np.zeros((n_rows, 0), dtype=np.float64), [], seg_arr
+    return np.column_stack(col_arrays), numeric_cols, seg_arr
+
+
+def extract_history_matrix_and_cols(
+    history: Any,
+    *,
+    history_columns: Sequence[str] | None = None,
+    spec: Mapping[str, Any] | None = None,
+) -> tuple[np.ndarray, list[str], np.ndarray | None]:
+    """Normalize DataFrame / records list / column dict / ndarray into ``(arr, cols, seg_id)``."""
+
+    if _is_records_sequence(history):
+        return _records_to_matrix_and_cols(history, requested_columns=history_columns, extract_seg=True)
+    return _tf._extract_history_matrix_and_cols(history, history_columns=history_columns, spec=spec)
+
+
+def extract_future_matrix_and_cols(
+    future: Any,
+    *,
+    future_columns: Sequence[str] | None = None,
+    spec: Mapping[str, Any] | None = None,
+) -> tuple[np.ndarray | None, list[str]]:
+    """Normalize DataFrame / records list / column dict / ndarray future into ``(arr, cols)``.
+
+    Unlike ``tabular_features._extract_future_matrix_and_cols``, never fabricates synthetic
+    ``fut_0`` placeholder column names for unnamed raw ndarrays (which would break name-based
+    alignment against trained sequence future columns in ``_normalize_predict_future``).
+    """
+
+    if future is None:
+        return None, []
+    if _is_records_sequence(future):
+        mat, cols, _ = _records_to_matrix_and_cols(
+            future, requested_columns=future_columns, extract_seg=False
+        )
+        return (mat if mat.size > 0 else None), cols
+    if (hasattr(future, "columns") and hasattr(future, "to_numpy")) or isinstance(future, Mapping):
+        return _tf._extract_future_matrix_and_cols(future, future_columns=future_columns, spec=spec)
+    arr = np.asarray(future, dtype=np.float64)
+    if arr.size == 0:
+        return None, []
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    n_f = int(arr.shape[-1])
+    if future_columns:
+        return arr, [str(c) for c in future_columns]
+    if isinstance(spec, Mapping):
+        kfc = [str(c) for c in (spec.get("known_future_columns") or ())]
+        if len(kfc) == n_f:
+            return arr, kfc
+        kfs = [
+            str(e["name"])
+            for e in (spec.get("known_future_specs") or ())
+            if isinstance(e, Mapping) and e.get("name")
+        ]
+        if len(kfs) == n_f:
+            return arr, kfs
+    return arr, []
+
+
+def shared_column_intersection(
+    prefix_items: Sequence[Mapping[str, Any]],
+    feature_schema: Mapping[str, Any],
+    *,
+    max_exog: int = DEFAULT_MAX_EXOG,
+) -> tuple[list[str], list[str]]:
+    """Compute strictly shared target and exogenous columns across all prefix tasks."""
+
+    return _tf._shared_column_intersection(prefix_items, feature_schema, max_exog=max_exog)
+
+
+def fit_task_exog_stats(
+    cols: Sequence[str],
+    vals: np.ndarray,
+    target_set: set[str] | frozenset[str],
+    col_roles: Mapping[str, str],
+) -> tuple[dict[str, list[tuple[int, str, float, float]]], dict[str, tuple[int, float, float]]]:
+    """Per-task causal fit statistics for exogenous columns grouped by canonical role bucket."""
+
+    return _tf._fit_task_exog_stats(cols, vals, target_set, col_roles)
+
+
+def fit_task_future_stats(
+    fcols: Sequence[str],
+    fit_future: np.ndarray | None,
+    future_roles: Mapping[str, str],
+    pairings: Mapping[str, str],
+    past_col_stats: Mapping[str, tuple[int, float, float]],
+) -> dict[str, list[tuple[int, str, int | None, float, float]]]:
+    """Per-task causal fit statistics for known-future columns grouped by canonical role bucket.
+
+    Action columns preserve declaration order via zero-std placeholders when constant/inactive on
+    the fit prefix so dedicated action slot indices never shift between training and serving.
+    """
+
+    return _tf._fit_task_future_stats(
+        fcols,
+        fit_future,
+        future_roles,
+        pairings,
+        past_col_stats,
+        preserve_all_placeholders=False,
+    )
+
+
+def role_exog_series(
+    vals: np.ndarray,
+    buckets: Mapping[str, Sequence[tuple[Any, ...]]],
+    *,
+    role_buckets: Sequence[str] = ROLE_BUCKETS,
+) -> np.ndarray:
+    """Fixed-width ``(T, len(role_buckets))`` standardized exogenous role-mean time series."""
+
+    t_len = vals.shape[0]
+    out = np.zeros((t_len, len(role_buckets)), dtype=np.float64)
+    if t_len == 0 or vals.ndim != 2:
+        return out
+    for bi, b in enumerate(role_buckets):
+        entries = buckets.get(b) or ()
+        if not entries:
+            continue
+        acc = np.zeros(t_len, dtype=np.float64)
+        cnt = np.zeros(t_len, dtype=np.float64)
+        for entry in entries:
+            if len(entry) == 4:
+                ci, _cname, med_v, std_v = entry
+            else:
+                ci, med_v, std_v = entry[0], entry[1], entry[2]
+            ci_i = int(ci)
+            med_f = float(med_v)
+            std_f = float(std_v)
+            if ci_i < 0 or ci_i >= vals.shape[1] or not math.isfinite(std_f) or std_f <= 1e-8:
+                continue
+            col = vals[:, ci_i]
+            fin = np.isfinite(col)
+            if np.any(fin):
+                z = np.clip((np.where(fin, col, med_f) - med_f) / std_f, -10.0, 10.0)
+                acc += np.where(fin, z, 0.0)
+                cnt += fin.astype(np.float64)
+        ok = cnt > 0
+        out[ok, bi] = acc[ok] / cnt[ok]
+    return out
+
+
+def role_future_slot_groups(
+    future_buckets: Mapping[str, Sequence[tuple[Any, ...]]],
+    *,
+    action_slots: int | None = None,
+    role_buckets: Sequence[str] = ROLE_BUCKETS,
+) -> tuple[int, list[Sequence[tuple[Any, ...]]]]:
+    """Build sequence known-future role slot groups matching training and serve-time layouts."""
+
+    action_entries = list(future_buckets.get("action") or ())
+    if action_slots is None:
+        eff_action_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, len(action_entries)))
+    else:
+        eff_action_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, int(action_slots)))
+
+    if eff_action_slots == 1:
+        groups: list[Sequence[tuple[Any, ...]]] = [action_entries]
+    elif len(action_entries) <= eff_action_slots:
+        groups = [(e,) for e in action_entries]
+        while len(groups) < eff_action_slots:
+            groups.append(())
+    else:
+        groups = [(e,) for e in action_entries[: eff_action_slots - 1]]
+        groups.append(tuple(action_entries[eff_action_slots - 1 :]))
+    for b in role_buckets[1:]:
+        groups.append(future_buckets.get(b) or ())
+    return eff_action_slots, groups
+
+
+def role_future_tensor_specs(
+    action_slots: int = 1,
+    role_buckets: Sequence[str] = ROLE_BUCKETS,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Build domain-agnostic column names and role specs for 3D horizon-indexed sequence futures."""
+
+    eff_action_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, int(action_slots)))
+    cols: list[str] = []
+    specs: list[dict[str, str]] = []
+    for si in range(eff_action_slots):
+        for suffix in ("step_dz", "path_dz"):
+            cname = f"role_action_{si}_{suffix}"
+            cols.append(cname)
+            specs.append({"name": cname, "role": "action"})
+    for b in role_buckets[1:]:
+        b_role = str(b)
+        for suffix in ("step_dz", "path_dz"):
+            cname = f"role_{b_role}_{suffix}"
+            cols.append(cname)
+            specs.append({"name": cname, "role": b_role})
+    return cols, specs
+
+
+def _unpack_future_entry(entry: tuple[Any, ...]) -> tuple[int, int | None, float, float]:
+    if len(entry) == 5:
+        fci, _fname, past_ci, med_v, std_v = entry
+    else:
+        fci, past_ci, med_v, std_v = entry[0], entry[1], entry[2], entry[3]
+    return int(fci), (int(past_ci) if past_ci is not None else None), float(med_v), float(std_v)
+
+
+def role_future_tensor_3d(
+    vals: np.ndarray,
+    fit_future: np.ndarray | None,
+    future_buckets: Mapping[str, Sequence[tuple[Any, ...]]],
+    *,
+    action_slots: int = 1,
+    min_horizons: int = 1,
+    role_buckets: Sequence[str] = ROLE_BUCKETS,
+) -> np.ndarray | None:
+    """Build 3D horizon-indexed known-future tensor ``(T, H_fut, F)`` for sequence conditioners."""
+
+    t_len = vals.shape[0]
+    if fit_future is None or fit_future.ndim != 3 or fit_future.shape[0] != t_len or fit_future.shape[1] < 1:
+        return None
+    has_live = False
+    for b in role_buckets:
+        for e in future_buckets.get(b) or ():
+            _, _, _, sd = _unpack_future_entry(e)
+            if math.isfinite(sd) and sd > 1e-8:
+                has_live = True
+                break
+        if has_live:
+            break
+    if not has_live:
+        return None
+
+    _eff_action_slots, groups = role_future_slot_groups(
+        future_buckets, action_slots=action_slots, role_buckets=role_buckets
+    )
+    h_raw = int(fit_future.shape[1])
+    h_out = max(h_raw, max(1, int(min_horizons)))
+    out = np.zeros((t_len, h_out, len(groups) * 2), dtype=np.float64)
+    for slot_idx, entries in enumerate(groups):
+        if not entries:
+            continue
+        acc_step = np.zeros((t_len, h_out), dtype=np.float64)
+        cnt_step = np.zeros((t_len, h_out), dtype=np.float64)
+        acc_path = np.zeros((t_len, h_out), dtype=np.float64)
+        cnt_path = np.zeros((t_len, h_out), dtype=np.float64)
+        for raw_entry in entries:
+            fci, past_ci, med_v, std_v = _unpack_future_entry(raw_entry)
+            if fci < 0 or fci >= fit_future.shape[2] or not math.isfinite(std_v) or std_v <= 1e-8:
+                continue
+            fa = fit_future[:, :, fci]
+            if h_out > h_raw:
+                pad = np.repeat(fa[:, -1:], h_out - h_raw, axis=1)
+                fa = np.concatenate([fa, pad], axis=1)
+            ok = np.isfinite(fa)
+            if not np.any(ok):
+                continue
+            if past_ci is not None and 0 <= past_ci < vals.shape[1]:
+                pv = vals[:, past_ci]
+                ref = np.where(np.isfinite(pv), pv, med_v)[:, None]
+            else:
+                ref = np.full((t_len, 1), med_v, dtype=np.float64)
+            step_dz = np.clip((np.where(ok, fa, ref) - ref) / std_v, -10.0, 10.0)
+            acc_step += np.where(ok, step_dz, 0.0)
+            cnt_step += ok.astype(np.float64)
+            cum_cnt = np.cumsum(ok.astype(np.float64), axis=1)
+            cum_sum = np.cumsum(np.where(ok, fa, 0.0), axis=1)
+            has_cum = cum_cnt > 0.0
+            path_mean = np.where(has_cum, cum_sum / np.maximum(cum_cnt, 1.0), ref)
+            path_dz = np.clip((path_mean - ref) / std_v, -10.0, 10.0)
+            acc_path += np.where(has_cum, path_dz, 0.0)
+            cnt_path += has_cum.astype(np.float64)
+        base = slot_idx * 2
+        good_s = cnt_step > 0.0
+        if np.any(good_s):
+            out[good_s, base] = acc_step[good_s] / cnt_step[good_s]
+        good_p = cnt_path > 0.0
+        if np.any(good_p):
+            out[good_p, base + 1] = acc_path[good_p] / cnt_path[good_p]
+    return out
+
+
+def role_future_series(
+    vals: np.ndarray,
+    fit_future: np.ndarray | None,
+    future_buckets: Mapping[str, Sequence[tuple[Any, ...]]],
+    *,
+    action_slots: int | None = None,
+    role_buckets: Sequence[str] = ROLE_BUCKETS,
+) -> np.ndarray:
+    """Fixed-width multi-horizon known-future delta series: ``[h1_dz, path_mean_dz, far_dz]`` per slot."""
+
+    t_len = vals.shape[0]
+    _eff_action_slots, groups = role_future_slot_groups(
+        future_buckets, action_slots=action_slots, role_buckets=role_buckets
+    )
+    out = np.zeros((t_len, len(groups) * 3), dtype=np.float64)
+    if (
+        fit_future is None
+        or fit_future.ndim != 3
+        or fit_future.shape[0] != t_len
+        or fit_future.shape[1] < 1
+        or t_len == 0
+    ):
+        return out
+    row_idx = np.arange(t_len, dtype=np.int64)
+    for slot_idx, entries in enumerate(groups):
+        if not entries:
+            continue
+        acc_near = np.zeros(t_len, dtype=np.float64)
+        cnt_near = np.zeros(t_len, dtype=np.float64)
+        acc_mean = np.zeros(t_len, dtype=np.float64)
+        cnt_mean = np.zeros(t_len, dtype=np.float64)
+        acc_far = np.zeros(t_len, dtype=np.float64)
+        cnt_far = np.zeros(t_len, dtype=np.float64)
+        for raw_entry in entries:
+            fci, past_ci, med_v, std_v = _unpack_future_entry(raw_entry)
+            if fci < 0 or fci >= fit_future.shape[2] or not math.isfinite(std_v) or std_v <= 1e-8:
+                continue
+            fa = fit_future[:, :, fci]
+            ok_all = np.isfinite(fa)
+            cnt_all = ok_all.sum(axis=1)
+            has_any = cnt_all > 0
+            if not np.any(has_any):
+                continue
+            if past_ci is not None and 0 <= past_ci < vals.shape[1]:
+                pv = vals[:, past_ci]
+                ref = np.where(np.isfinite(pv), pv, med_v)
+            else:
+                ref = np.full(t_len, med_v, dtype=np.float64)
+
+            f_near = fa[:, 0]
+            ok_near = np.isfinite(f_near)
+            if np.any(ok_near):
+                dz_n = np.clip((np.where(ok_near, f_near, ref) - ref) / std_v, -10.0, 10.0)
+                acc_near += np.where(ok_near, dz_n, 0.0)
+                cnt_near += ok_near.astype(np.float64)
+
+            f_mean = np.where(has_any, np.where(ok_all, fa, 0.0).sum(axis=1) / np.maximum(cnt_all, 1), ref)
+            dz_m = np.clip((f_mean - ref) / std_v, -10.0, 10.0)
+            acc_mean += np.where(has_any, dz_m, 0.0)
+            cnt_mean += has_any.astype(np.float64)
+
+            rev_idx = fa.shape[1] - 1 - np.argmax(ok_all[:, ::-1], axis=1)
+            f_far = np.where(has_any, fa[row_idx, rev_idx], ref)
+            dz_f = np.clip((f_far - ref) / std_v, -10.0, 10.0)
+            acc_far += np.where(has_any, dz_f, 0.0)
+            cnt_far += has_any.astype(np.float64)
+
+        base = slot_idx * 3
+        good_n = cnt_near > 0
+        if np.any(good_n):
+            out[good_n, base] = acc_near[good_n] / cnt_near[good_n]
+        good_m = cnt_mean > 0
+        if np.any(good_m):
+            out[good_m, base + 1] = acc_mean[good_m] / cnt_mean[good_m]
+        good_f = cnt_far > 0
+        if np.any(good_f):
+            out[good_f, base + 2] = acc_far[good_f] / cnt_far[good_f]
+    return out
+
+
+def step_role_future_matrix(
+    hist_2d: np.ndarray,
+    fut_2d: np.ndarray | None,
+    future_buckets: Mapping[str, Sequence[tuple[Any, ...]]],
+    *,
+    action_slots: int = 1,
+    max_horizon: int = 1,
+    role_buckets: Sequence[str] = ROLE_BUCKETS,
+) -> np.ndarray:
+    """Build single-origin ``(H_out, total_slots * 2)`` horizon-indexed role-future tensor."""
+
+    h_out = max(1, int(max_horizon))
+    _eff_action_slots, groups = role_future_slot_groups(
+        future_buckets, action_slots=action_slots, role_buckets=role_buckets
+    )
+    mat = np.zeros((h_out, len(groups) * 2), dtype=np.float64)
+    if fut_2d is None or fut_2d.ndim != 2 or fut_2d.shape[0] < 1:
+        return mat
+    n_rows = int(hist_2d.shape[0]) if hist_2d.ndim == 2 else 0
+    for slot_idx, entries in enumerate(groups):
+        if not entries:
+            continue
+        acc_s = np.zeros(h_out, dtype=np.float64)
+        cnt_s = np.zeros(h_out, dtype=np.float64)
+        acc_p = np.zeros(h_out, dtype=np.float64)
+        cnt_p = np.zeros(h_out, dtype=np.float64)
+        for raw_entry in entries:
+            fci, past_ci, med_v, std_v = _unpack_future_entry(raw_entry)
+            if fci < 0 or fci >= fut_2d.shape[1] or not math.isfinite(std_v) or std_v <= 1e-8:
+                continue
+            farr = np.asarray(fut_2d[:, fci], dtype=np.float64).reshape(-1)
+            if farr.size == 0:
+                continue
+            if farr.size < h_out:
+                tail_pad = np.full(h_out - farr.size, farr[-1], dtype=np.float64)
+                farr = np.concatenate([farr, tail_pad])
+            else:
+                farr = farr[:h_out]
+            ok = np.isfinite(farr)
+            if not np.any(ok):
+                continue
+            ref = med_v
+            if past_ci is not None and n_rows > 0 and 0 <= past_ci < hist_2d.shape[1]:
+                pv = float(hist_2d[-1, past_ci])
+                if math.isfinite(pv):
+                    ref = pv
+            step_dz = np.clip((np.where(ok, farr, ref) - ref) / std_v, -10.0, 10.0)
+            acc_s += np.where(ok, step_dz, 0.0)
+            cnt_s += ok.astype(np.float64)
+            cum_c = np.cumsum(ok.astype(np.float64))
+            cum_s = np.cumsum(np.where(ok, farr, 0.0))
+            has_c = cum_c > 0.0
+            p_mean = np.where(has_c, cum_s / np.maximum(cum_c, 1.0), ref)
+            path_dz = np.clip((p_mean - ref) / std_v, -10.0, 10.0)
+            acc_p += np.where(has_c, path_dz, 0.0)
+            cnt_p += has_c.astype(np.float64)
+        base = slot_idx * 2
+        gs = cnt_s > 0.0
+        if np.any(gs):
+            mat[gs, base] = acc_s[gs] / cnt_s[gs]
+        gp = cnt_p > 0.0
+        if np.any(gp):
+            mat[gp, base + 1] = acc_p[gp] / cnt_p[gp]
+    return mat
+
+
+def build_sequence_train_payload(
+    prefix_items: Sequence[Mapping[str, Any]],
+    feature_schema: Mapping[str, Any] | None = None,
+    *,
+    max_exog: int = DEFAULT_MAX_EXOG,
+    stage: str = "calibration_fit_prefix",
+) -> tuple[dict[str, Any], bool, dict[str, Any]]:
+    """Build strictly causal sequence training ``(payload, channel_independent, resolved_schema)``.
+
+    Single source of truth shared between host training (``evolver.py``) and worker serve-time
+    featurization (``worker_main.py``). Records causal prefix column statistics in
+    ``resolved_schema`` so short-tail serve-time inference matches training standardization with
+    zero skew.
+    """
+
+    fschema = dict(feature_schema or {})
+    shared_targets, shared_exog = shared_column_intersection(prefix_items, fschema, max_exog=max_exog)
+    resolved_schema: dict[str, Any] = dict(fschema)
+    control_blind = bool(fschema.get("control_blind", False))
+    if control_blind:
+        resolved_schema["control_blind"] = True
+    univariate_only = fschema.get("univariate_only") is True
+    explicit_empty_exog = (
+        isinstance(fschema.get("exog_columns"), (list, tuple)) and len(fschema["exog_columns"]) == 0
+    )
+    has_any_exog = any(
+        any(
+            str(c) not in {str(t) for t in ((it.get("spec") or {}).get("targets") or ())}
+            and str(c) != "segment_id"
+            for c in (it.get("columns") or ())
+        )
+        for it in prefix_items
+    )
+    use_role_exog = (
+        not univariate_only
+        and not explicit_empty_exog
+        and ((not shared_exog and has_any_exog) or fschema.get("role_semantic_exog") is True)
+    )
+    use_role_future = not univariate_only and any(
+        it.get("fit_future") is not None and bool(it.get("future_columns")) for it in prefix_items
+    )
+
+    force_multi = fschema.get("channel_independent") is False
+    horizons_union: set[int] = set()
+    trained_targets_order: list[str] = []
+    for it in prefix_items:
+        sp_it = it.get("spec") or {}
+        for h in sp_it.get("horizons") or (1,):
+            horizons_union.add(int(h))
+        for t in sp_it.get("targets") or ():
+            ts = str(t)
+            if ts not in trained_targets_order:
+                trained_targets_order.append(ts)
+    horizons_sorted = sorted(horizons_union) or [1]
+
+    if force_multi and shared_targets and not use_role_exog:
+        tasks_map: dict[str, dict[str, Any]] = {}
+        kept_items: dict[str, Mapping[str, Any]] = {}
+        shared_cols = [*shared_targets, *shared_exog]
+        max_h_multi = max(horizons_sorted) if horizons_sorted else 1
+        primary_spec: dict[str, Any] = {
+            **dict(prefix_items[0].get("spec") or {}),
+            "targets": list(shared_targets),
+            "horizons": horizons_sorted,
+        }
+        for it in prefix_items:
+            cols = [str(c) for c in (it.get("columns") or ())]
+            vals = np.asarray(it["values"], dtype=np.float64)
+            if vals.ndim != 2 or vals.shape[0] < 6:
+                continue
+            col_idx = {c: i for i, c in enumerate(cols)}
+            order = [col_idx[c] for c in shared_cols if c in col_idx]
+            if len(order) != len(shared_cols):
+                continue
+            tid_s = str(it["task_id"])
+            task_entry: dict[str, Any] = {
+                "values": vals[:, order].copy(),
+                "spec": primary_spec,
+                "stage": stage,
+            }
+            seg_arr = _tf._coerce_segment_id(it.get("segment_id"), expected_len=vals.shape[0])
+            if seg_arr is not None:
+                task_entry["segment_id"] = seg_arr
+            tasks_map[tid_s] = task_entry
+            kept_items[tid_s] = it
+        if tasks_map:
+            shared_fcols: list[str] = []
+            shared_fspecs: list[dict[str, str]] = []
+            if use_role_future:
+                fcol_lists = [
+                    [str(c) for c in (kept_items[tid_s].get("future_columns") or ())]
+                    for tid_s in sorted(tasks_map)
+                    if kept_items[tid_s].get("fit_future") is not None
+                    and bool(kept_items[tid_s].get("future_columns"))
+                ]
+                if len(fcol_lists) == len(tasks_map) and fcol_lists:
+                    common_fset = set(fcol_lists[0])
+                    for fl in fcol_lists[1:]:
+                        common_fset &= set(fl)
+                    shared_fcols = [c for c in fcol_lists[0] if c in common_fset]
+                if shared_fcols:
+                    first_roles = _tf.task_future_roles(dict(kept_items[sorted(tasks_map)[0]].get("spec") or {}))
+                    if control_blind:
+                        all_task_froles = [
+                            _tf.task_future_roles(dict(kept_items[tid_s].get("spec") or {}))
+                            for tid_s in sorted(tasks_map)
+                        ]
+                        shared_fcols = [
+                            fc
+                            for fc in shared_fcols
+                            if not any(
+                                _tf.canonical_role_bucket(fr.get(fc)) == "action" for fr in all_task_froles
+                            )
+                        ]
+                if shared_fcols:
+                    shared_fspecs = [
+                        {"name": fc, "role": str(first_roles.get(fc) or "")} for fc in shared_fcols
+                    ]
+                    valid_all_futs = True
+                    sliced_futs: dict[str, np.ndarray] = {}
+                    for tid_s in sorted(tasks_map):
+                        t_it = kept_items[tid_s]
+                        ff_raw = np.asarray(t_it["fit_future"], dtype=np.float64)
+                        t_fcols = [str(c) for c in (t_it.get("future_columns") or ())]
+                        f_idx = {c: i for i, c in enumerate(t_fcols)}
+                        if (
+                            ff_raw.ndim != 3
+                            or ff_raw.shape[0] != tasks_map[tid_s]["values"].shape[0]
+                            or ff_raw.shape[1] < 1
+                            or any(c not in f_idx or f_idx[c] >= ff_raw.shape[2] for c in shared_fcols)
+                        ):
+                            valid_all_futs = False
+                            break
+                        ff_sel = ff_raw[:, :, [f_idx[c] for c in shared_fcols]].copy()
+                        if ff_sel.shape[1] < max_h_multi:
+                            pad = np.repeat(ff_sel[:, -1:, :], max_h_multi - ff_sel.shape[1], axis=1)
+                            ff_sel = np.concatenate([ff_sel, pad], axis=1)
+                        sliced_futs[tid_s] = ff_sel
+                    if valid_all_futs and sliced_futs:
+                        for tid_s, ff_sel in sliced_futs.items():
+                            tasks_map[tid_s]["fit_future"] = ff_sel
+                        primary_spec["known_future_columns"] = list(shared_fcols)
+                        primary_spec["known_future_specs"] = list(shared_fspecs)
+                        resolved_schema["shared_future_columns"] = list(shared_fcols)
+                        resolved_schema["future_specs"] = list(shared_fspecs)
+                        resolved_schema["trained_max_horizon"] = max_h_multi
+            series_parts_multi: list[dict[str, Any]] = []
+            for tid_m in sorted(tasks_map):
+                t_it = kept_items[tid_m]
+                t_sp = dict(t_it.get("spec") or {})
+                series_parts_multi.append({
+                    "step": str(t_it.get("step") or t_sp.get("step") or "").strip(),
+                    "horizons": sorted({int(h) for h in (t_sp.get("horizons") or horizons_sorted)}),
+                    "season_steps": int(t_sp.get("season_steps") or 1),
+                })
+            primary_spec["series_partitions"] = series_parts_multi
+            resolved_schema["sequence_feature_version"] = SEQUENCE_FEATURE_VERSION
+            resolved_schema["channel_independent"] = False
+            resolved_schema["shared_targets"] = list(shared_targets)
+            resolved_schema["shared_exog"] = list(shared_exog)
+            resolved_schema["trained_targets"] = list(shared_targets)
+            resolved_schema["trained_horizons"] = list(horizons_sorted)
+            resolved_schema["expected_input_cols"] = len(shared_targets) + len(shared_exog)
+            return (
+                {"tasks": tasks_map, "spec": primary_spec, "stage": stage},
+                False,
+                resolved_schema,
+            )
+
+    # Channel-independent sequence training
+    use_exog = (
+        not use_role_exog
+        and bool(shared_exog)
+        and (force_multi or fschema.get("use_shared_exog", True))
+    )
+    active_exog = list(shared_exog) if use_exog else []
+    seq_prepared: list[
+        tuple[
+            str,
+            dict[str, Any],
+            np.ndarray,
+            dict[str, int],
+            list[int],
+            dict[str, list[tuple[int, str, float, float]]] | None,
+            np.ndarray | None,
+            dict[str, list[tuple[int, str, int | None, float, float]]] | None,
+            np.ndarray | None,
+        ]
+    ] = []
+    max_action_cols = 1
+    exog_col_stats_by_task: dict[str, dict[str, list[float]]] = {}
+    future_col_stats_by_task: dict[str, dict[str, list[float]]] = {}
+    pooled_exog_chunks: dict[str, list[np.ndarray]] = {}
+    pooled_fut_chunks: dict[str, list[np.ndarray]] = {}
+
+    for it in prefix_items:
+        tid = str(it.get("task_id") or "")
+        cols = [str(c) for c in (it.get("columns") or ())]
+        vals = np.asarray(it["values"], dtype=np.float64)
+        spec = dict(it.get("spec") or {})
+        if vals.ndim != 2 or vals.shape[0] < 6:
+            continue
+        col_idx = {c: i for i, c in enumerate(cols)}
+        ex_order = [col_idx[c] for c in active_exog if c in col_idx]
+        if len(ex_order) != len(active_exog):
+            continue
+        buckets_i: dict[str, list[tuple[int, str, float, float]]] | None = None
+        fit_fut_i: np.ndarray | None = None
+        fut_buckets_i: dict[str, list[tuple[int, str, int | None, float, float]]] | None = None
+        if use_role_exog or use_role_future:
+            t_set = {str(t) for t in (spec.get("targets") or ())}
+            buckets_i, past_stats = fit_task_exog_stats(cols, vals, t_set, _tf.task_column_roles(spec))
+            t_ex_stats: dict[str, list[float]] = {}
+            for cname, (ci_p, mv, sv) in past_stats.items():
+                if math.isfinite(sv) and sv > 1e-8:
+                    t_ex_stats[cname] = [mv, sv]
+                if ci_p < vals.shape[1]:
+                    fin_p = vals[:, ci_p]
+                    fin_p = fin_p[np.isfinite(fin_p)]
+                    if fin_p.size:
+                        pooled_exog_chunks.setdefault(cname, []).append(fin_p)
+            if tid and t_ex_stats:
+                exog_col_stats_by_task[tid] = t_ex_stats
+            if use_role_future:
+                fcols = [str(c) for c in (it.get("future_columns") or ())]
+                fit_fut_i = (
+                    np.asarray(it["fit_future"], dtype=np.float64)
+                    if it.get("fit_future") is not None
+                    else None
+                )
+                fut_buckets_i = fit_task_future_stats(
+                    fcols,
+                    fit_fut_i,
+                    _tf.task_future_roles(spec),
+                    dict(spec.get("future_pairings") or {}),
+                    past_stats,
+                )
+                if control_blind:
+                    fut_buckets_i["action"] = []
+                max_action_cols = max(max_action_cols, len(fut_buckets_i.get("action") or ()))
+                t_fut_stats: dict[str, list[float]] = {}
+                for b in ROLE_BUCKETS:
+                    for fci, fname, _pci, mv, sv in fut_buckets_i.get(b) or ():
+                        if math.isfinite(sv) and sv > 1e-8:
+                            t_fut_stats[fname] = [mv, sv]
+                        if fit_fut_i is not None and fit_fut_i.ndim == 3 and fci < fit_fut_i.shape[2]:
+                            sl = fit_fut_i[:, :, fci]
+                            fin_f = sl[np.isfinite(sl)]
+                            if fin_f.size:
+                                pooled_fut_chunks.setdefault(fname, []).append(fin_f)
+                if tid and t_fut_stats:
+                    future_col_stats_by_task[tid] = t_fut_stats
+        seg_i = _tf._coerce_segment_id(it.get("segment_id"), expected_len=vals.shape[0])
+        seq_prepared.append((tid, spec, vals, col_idx, ex_order, buckets_i, fit_fut_i, fut_buckets_i, seg_i))
+
+    exog_col_stats_pooled: dict[str, list[float]] = {}
+    for cname, chunks in pooled_exog_chunks.items():
+        cat_c = np.concatenate(chunks)
+        mv, sv = float(np.median(cat_c)), float(np.std(cat_c))
+        if math.isfinite(sv) and sv > 1e-8:
+            exog_col_stats_pooled[cname] = [mv, sv]
+
+    future_col_stats_pooled: dict[str, list[float]] = {}
+    for fname, chunks in pooled_fut_chunks.items():
+        cat_f = np.concatenate(chunks)
+        mv, sv = float(np.median(cat_f)), float(np.std(cat_f))
+        if math.isfinite(sv) and sv > 1e-8:
+            future_col_stats_pooled[fname] = [mv, sv]
+    for t_map in future_col_stats_by_task.values():
+        for fname, pair_ms in t_map.items():
+            future_col_stats_pooled.setdefault(fname, list(pair_ms))
+
+    action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, max_action_cols)) if use_role_future else 1
+    histories: list[np.ndarray] = []
+    futures_seq: list[np.ndarray | None] = []
+    series_partitions: list[dict[str, Any]] = []
+    segment_ids_seq: list[np.ndarray | None] = []
+    max_h_all = max(horizons_sorted) if horizons_sorted else 1
+    for _tid, spec, vals, col_idx, ex_order, buckets_i, fit_fut_i, fut_buckets_i, seg_i in seq_prepared:
+        extra_blocks: list[np.ndarray] = []
+        if use_role_exog and buckets_i is not None:
+            extra_blocks.append(role_exog_series(vals, buckets_i, role_buckets=ROLE_BUCKETS))
+        if use_role_future and fut_buckets_i is not None:
+            extra_blocks.append(
+                role_future_series(
+                    vals, fit_fut_i, fut_buckets_i, action_slots=action_future_slots, role_buckets=ROLE_BUCKETS
+                )
+            )
+        task_horizons = sorted({int(h) for h in (spec.get("horizons") or horizons_sorted)})
+        fut_tensor_i = (
+            role_future_tensor_3d(
+                vals,
+                fit_fut_i,
+                fut_buckets_i,
+                action_slots=action_future_slots,
+                min_horizons=max(max(task_horizons) if task_horizons else 1, max_h_all),
+                role_buckets=ROLE_BUCKETS,
+            )
+            if (use_role_future and fut_buckets_i is not None)
+            else None
+        )
+        part_meta = {
+            "step": str(spec.get("step") or "").strip(),
+            "horizons": task_horizons,
+            "season_steps": int(spec.get("season_steps") or 1),
+        }
+        for t_name in spec.get("targets") or ():
+            if t_name in col_idx:
+                parts = [vals[:, [col_idx[t_name]]].copy()]
+                if ex_order:
+                    parts.append(vals[:, ex_order].copy())
+                parts.extend(extra_blocks)
+                histories.append(np.concatenate(parts, axis=1))
+                futures_seq.append(fut_tensor_i.copy() if fut_tensor_i is not None else None)
+                series_partitions.append(dict(part_meta))
+                segment_ids_seq.append(seg_i.copy() if seg_i is not None else None)
+    if not histories:
+        raise ValueError("insufficient calibration_fit_prefix history for sequence standalone training")
+
+    has_horizon_3d_futures = bool(use_role_future and any(f is not None for f in futures_seq))
+    fut_cols, fut_specs = (
+        role_future_tensor_specs(action_slots=action_future_slots, role_buckets=ROLE_BUCKETS)
+        if has_horizon_3d_futures
+        else ([], [])
+    )
+    resolved_schema["sequence_feature_version"] = SEQUENCE_FEATURE_VERSION
+    resolved_schema["channel_independent"] = True
+    resolved_schema["shared_exog"] = active_exog
+    if trained_targets_order:
+        resolved_schema["trained_targets"] = trained_targets_order
+    resolved_schema["trained_horizons"] = list(horizons_sorted)
+    resolved_schema["expected_input_cols"] = int(histories[0].shape[1])
+    if use_role_exog:
+        resolved_schema["role_semantic_exog"] = True
+        resolved_schema["role_buckets"] = list(ROLE_BUCKETS)
+        resolved_schema["column_agnostic"] = True
+    if exog_col_stats_pooled:
+        resolved_schema["exog_col_stats"] = exog_col_stats_pooled
+    if exog_col_stats_by_task:
+        resolved_schema["exog_col_stats_by_task"] = exog_col_stats_by_task
+    if use_role_future:
+        resolved_schema["role_semantic_future"] = True
+        resolved_schema["role_buckets"] = list(ROLE_BUCKETS)
+        resolved_schema["action_future_slots"] = action_future_slots
+        resolved_schema["column_agnostic"] = True
+        if future_col_stats_pooled:
+            resolved_schema["future_col_stats"] = future_col_stats_pooled
+        if future_col_stats_by_task:
+            resolved_schema["future_col_stats_by_task"] = future_col_stats_by_task
+    if has_horizon_3d_futures:
+        resolved_schema["future_tensor_mode"] = "horizon_3d"
+        resolved_schema["future_columns"] = fut_cols
+        resolved_schema["future_specs"] = fut_specs
+        resolved_schema["trained_max_horizon"] = max_h_all
+
+    ci_spec: dict[str, Any] = {
+        "targets": ["y"],
+        "horizons": horizons_sorted,
+        "series_partitions": series_partitions,
+    }
+    if has_horizon_3d_futures:
+        ci_spec["known_future_columns"] = fut_cols
+        ci_spec["known_future_specs"] = fut_specs
+    ci_payload: dict[str, Any] = {
+        "histories": histories,
+        "spec": ci_spec,
+        "stage": stage,
+    }
+    if has_horizon_3d_futures:
+        ci_payload["futures"] = futures_seq
+    if any(s is not None for s in segment_ids_seq):
+        ci_payload["segment_ids"] = segment_ids_seq
+    return ci_payload, True, resolved_schema
+
+
+def _build_serve_exog_and_future_buckets(
+    hist_2d: np.ndarray,
+    hist_cols: Sequence[str],
+    fut_2d: np.ndarray | None,
+    fut_cols: Sequence[str],
+    spec: Mapping[str, Any] | None,
+    feature_schema: Mapping[str, Any],
+    *,
+    role_buckets: Sequence[str],
+    target_set: set[str],
+    use_role_exog: bool,
+    use_role_future: bool,
+    control_blind: bool,
+) -> tuple[
+    dict[str, list[tuple[int, str, float, float]]],
+    dict[str, list[tuple[int, str, int | None, float, float]]],
+]:
+    tid = str((spec or {}).get("task") or "") if isinstance(spec, Mapping) else ""
+    saved_ex_task = ((feature_schema.get("exog_col_stats_by_task") or {}).get(tid)) if tid else None
+    saved_ex_pool = feature_schema.get("exog_col_stats") or {}
+    saved_fut_task = ((feature_schema.get("future_col_stats_by_task") or {}).get(tid)) if tid else None
+    saved_fut_pool = feature_schema.get("future_col_stats") or {}
+
+    col_roles = _tf.task_column_roles(spec)
+    ex_buckets: dict[str, list[tuple[int, str, float, float]]] = {b: [] for b in role_buckets}
+    past_stats: dict[str, tuple[int, float, float]] = {}
+
+    if (use_role_exog or use_role_future) and hist_2d.ndim == 2 and hist_2d.shape[0] > 0:
+        for ci, col in enumerate(hist_cols):
+            if col in target_set or ci >= hist_2d.shape[1] or col == "segment_id":
+                continue
+            bucket = _tf.canonical_role_bucket(col_roles.get(col, ""))
+            if bucket not in ex_buckets:
+                bucket = role_buckets[-1]
+            saved_ms = None
+            if isinstance(saved_ex_task, Mapping) and col in saved_ex_task:
+                saved_ms = saved_ex_task[col]
+            elif isinstance(saved_ex_pool, Mapping) and col in saved_ex_pool:
+                saved_ms = saved_ex_pool[col]
+            if isinstance(saved_ms, (list, tuple)) and len(saved_ms) == 2:
+                mv, sv = float(saved_ms[0]), float(saved_ms[1])
+                if math.isfinite(sv) and sv > 1e-8:
+                    ex_buckets[bucket].append((ci, col, mv, sv))
+                    past_stats[col] = (ci, mv, sv)
+                    continue
+            arr = hist_2d[:, ci]
+            fin = arr[np.isfinite(arr)]
+            if fin.size == 0:
+                if bucket == "action":
+                    ex_buckets[bucket].append((ci, col, 0.0, 0.0))
+                    past_stats[col] = (ci, 0.0, 0.0)
+                continue
+            mv = float(np.median(fin))
+            sv = float(np.std(fin))
+            if not math.isfinite(sv) or sv <= 1e-8:
+                if bucket == "action":
+                    ex_buckets[bucket].append((ci, col, mv, 0.0))
+                    past_stats[col] = (ci, mv, 0.0)
+                continue
+            ex_buckets[bucket].append((ci, col, mv, sv))
+            past_stats[col] = (ci, mv, sv)
+
+    fut_buckets: dict[str, list[tuple[int, str, int | None, float, float]]] = {b: [] for b in role_buckets}
+    if use_role_future and fut_cols:
+        fut_roles = _tf.task_future_roles(spec)
+        pairings = dict((spec or {}).get("future_pairings") or {}) if isinstance(spec, Mapping) else {}
+        hist_col_idx = {c: i for i, c in enumerate(hist_cols)}
+        for fci, fcol in enumerate(fut_cols):
+            bucket = _tf.canonical_role_bucket(fut_roles.get(fcol, ""))
+            if bucket not in fut_buckets:
+                bucket = role_buckets[-1]
+            if control_blind and bucket == "action":
+                continue
+            past_name = pairings.get(fcol, fcol)
+            past_ci_opt = hist_col_idx.get(past_name)
+
+            # 1. Saved causal prefix statistics (zero train/serve skew even on short tails)
+            saved_fms = None
+            if isinstance(saved_fut_task, Mapping) and fcol in saved_fut_task:
+                saved_fms = saved_fut_task[fcol]
+            elif isinstance(saved_fut_pool, Mapping) and fcol in saved_fut_pool:
+                saved_fms = saved_fut_pool[fcol]
+            if isinstance(saved_fms, (list, tuple)) and len(saved_fms) == 2:
+                mv, sv = float(saved_fms[0]), float(saved_fms[1])
+                if math.isfinite(sv) and sv > 1e-8:
+                    fut_buckets[bucket].append((fci, fcol, past_ci_opt, mv, sv))
+                    continue
+
+            # 2. Paired past column statistics from history
+            p_stat = past_stats.get(past_name)
+            if p_stat is not None and math.isfinite(p_stat[2]) and p_stat[2] > 1e-8:
+                fut_buckets[bucket].append((fci, fcol, p_stat[0], p_stat[1], p_stat[2]))
+                continue
+
+            # 3. Future window statistics (and legacy short-tail fallback when past is constant
+            #    while future steps to a distinct value, e.g. binary dilution pulse on short tail)
+            if fut_2d is not None and fut_2d.ndim >= 2 and fci < fut_2d.shape[-1]:
+                sl = fut_2d[..., fci]
+                fin = sl[np.isfinite(sl)]
+                if fin.size > 0:
+                    mv = float(np.median(fin))
+                    sv = float(np.std(fin))
+                    if math.isfinite(sv) and sv > 1e-8:
+                        fut_buckets[bucket].append((fci, fcol, past_ci_opt, mv, sv))
+                        continue
+                    if past_ci_opt is not None and hist_2d.ndim == 2 and past_ci_opt < hist_2d.shape[1]:
+                        p_col = hist_2d[:, past_ci_opt]
+                        p_fin = p_col[np.isfinite(p_col)]
+                        if p_fin.size > 0:
+                            comb = np.concatenate([p_fin, fin])
+                            c_sv = float(np.std(comb))
+                            if math.isfinite(c_sv) and c_sv > 1e-8:
+                                fut_buckets[bucket].append((fci, fcol, past_ci_opt, float(np.median(p_fin)), c_sv))
+                                continue
+            if bucket == "action":
+                med_p = p_stat[1] if p_stat is not None else 0.0
+                fut_buckets[bucket].append((fci, fcol, past_ci_opt, med_p, 0.0))
+
+    return ex_buckets, fut_buckets
+
+
+def _row_segment_ids_for_history(
+    hist_2d: np.ndarray,
+    segment_id: np.ndarray | None,
+) -> np.ndarray:
+    """Compute per-row segment IDs respecting explicit ``segment_id`` or ``>=2`` all-NaN row barriers."""
+
+    n_rows = int(hist_2d.shape[0])
+    if n_rows == 0:
+        return np.zeros(0, dtype=np.int64)
+    if segment_id is not None:
+        seg = _tf._coerce_segment_id(segment_id, expected_len=n_rows)
+        if seg is not None:
+            runs = np.zeros(n_rows, dtype=np.int64)
+            if n_rows >= 2:
+                runs[1:] = np.cumsum(seg[1:] != seg[:-1], dtype=np.int64)
+            return np.where(seg < 0, -1, runs)
+    any_fin = np.any(np.isfinite(hist_2d), axis=1) if hist_2d.shape[1] > 0 else np.ones(n_rows, dtype=bool)
+    runs_fb = np.zeros(n_rows, dtype=np.int64)
+    if n_rows >= 2:
+        runs_fb[1:] = np.cumsum((~any_fin[:-1]) & (~any_fin[1:]), dtype=np.int64)
+    return np.where(any_fin, runs_fb, -1)
+
+
+def _build_causal_pseudo_future_3d(
+    hist_tail: np.ndarray,
+    hist_cols: Sequence[str],
+    fut_2d: np.ndarray | None,
+    fut_cols: Sequence[str],
+    spec: Mapping[str, Any] | None,
+    *,
+    segment_id: np.ndarray | None,
+    h_eff: int,
+) -> np.ndarray | None:
+    """Build strictly causal ``(T_tail, h_eff, F)`` role-future array without crossing segment/NaN barriers."""
+
+    t_len = int(hist_tail.shape[0])
+    n_f = len(fut_cols)
+    if t_len == 0 or n_f == 0 or h_eff < 1:
+        return None
+    pairings = dict((spec or {}).get("future_pairings") or {}) if isinstance(spec, Mapping) else {}
+    hist_col_idx = {c: i for i, c in enumerate(hist_cols)}
+    row_seg = _row_segment_ids_for_history(hist_tail, segment_id)
+    last_seg = int(row_seg[-1]) if t_len > 0 else -1
+
+    pseudo = np.full((t_len, h_eff, n_f), np.nan, dtype=np.float64)
+    has_fut_2d = fut_2d is not None and fut_2d.ndim == 2 and fut_2d.shape[0] > 0
+    fut_h = int(fut_2d.shape[0]) if has_fut_2d and fut_2d is not None else 0
+    fut_w = int(fut_2d.shape[1]) if has_fut_2d and fut_2d is not None else 0
+
+    for fci, fcol in enumerate(fut_cols):
+        past_ci = hist_col_idx.get(pairings.get(fcol, fcol))
+        has_past = past_ci is not None and 0 <= past_ci < hist_tail.shape[1]
+        has_cur_fut = has_fut_2d and fci < fut_w
+        if not has_past and not has_cur_fut:
+            continue
+        for r in range(t_len):
+            seg_r = int(row_seg[r])
+            if seg_r < 0:
+                continue
+            for k in range(h_eff):
+                pos = r + 1 + k
+                if pos < t_len:
+                    if has_past and int(row_seg[pos]) == seg_r:
+                        pseudo[r, k, fci] = hist_tail[pos, past_ci]  # type: ignore[index]
+                elif has_cur_fut and fut_2d is not None:
+                    fk = pos - t_len
+                    if fk < fut_h and (r == t_len - 1 or (last_seg >= 0 and seg_r == last_seg)):
+                        pseudo[r, k, fci] = fut_2d[fk, fci]
+    return pseudo
+
+
+def is_prebuilt_sequence_payload(
+    hist_arr: np.ndarray,
+    *,
+    feature_schema: Mapping[str, Any] | None,
+    expected_cols: int,
+    trained_targets: Sequence[str] = (),
+    trained_future_columns: Sequence[str] = (),
+    fut_arr: np.ndarray | None = None,
+    spec: Mapping[str, Any] | None = None,
+    history_columns: Sequence[str] | None = None,
+    future_columns: Sequence[str] | None = None,
+) -> bool:
+    """Return True only when caller explicitly supplied a pre-built numeric model input matrix."""
+
+    if not has_sequence_feature_schema(feature_schema):
+        return True
+    arr = np.asarray(hist_arr)
+    if arr.ndim != 2 or expected_cols <= 0 or arr.shape[1] != expected_cols:
+        return False
+
+    fs = dict(feature_schema or {})
+    channel_independent = bool(fs.get("channel_independent", False))
+    role_exog = bool(fs.get("role_semantic_exog", False))
+    role_fut = bool(fs.get("role_semantic_future", False))
+    tr_targets = [str(t) for t in trained_targets]
+    tr_fcols = [str(c) for c in trained_future_columns]
+    req_targets = [str(t) for t in ((spec or {}).get("targets") or ())] if isinstance(spec, Mapping) else []
+
+    if channel_independent:
+        # Any call supplying raw DataFrame/dict column names or requesting real task targets
+        # (differing from trained_targets=["y"]) MUST go through sequence featurization.
+        if req_targets and tr_targets and req_targets != tr_targets:
+            return False
+        if history_columns:
+            hcols = [str(c) for c in history_columns]
+            if role_exog or role_fut:
+                return False
+            shared_exog = [str(c) for c in (fs.get("shared_exog") or ())]
+            expected_order = [*tr_targets, *shared_exog]
+            if hcols != expected_order:
+                return False
+    else:
+        shared_targets = [str(c) for c in (fs.get("shared_targets") or tr_targets)]
+        shared_exog = [str(c) for c in (fs.get("shared_exog") or ())]
+        expected_order = [*shared_targets, *shared_exog]
+        if history_columns:
+            # Named raw columns can always be extracted/aligned cleanly by featurize_sequence_inference.
+            return False
+        if isinstance(spec, Mapping):
+            spec_cols = _tf._infer_spec_columns(spec, arr.shape[1])
+            raw_spec_cols = spec.get("columns") or ()
+            if raw_spec_cols and len(raw_spec_cols) == arr.shape[1] and spec_cols != expected_order:
+                return False
+
+    if fut_arr is not None and tr_fcols:
+        f_np = np.asarray(fut_arr)
+        if f_np.ndim >= 2 and f_np.shape[-1] != len(tr_fcols):
+            return False
+        if future_columns:
+            fcols = [str(c) for c in future_columns]
+            if fcols != tr_fcols:
+                return False
+    return True
+
+
+def featurize_sequence_inference(
+    history: Any,
+    future: Any = None,
+    spec: Mapping[str, Any] | None = None,
+    feature_schema: Mapping[str, Any] | None = None,
+    *,
+    history_columns: Sequence[str] | None = None,
+    future_columns: Sequence[str] | None = None,
+    segment_id: np.ndarray | Sequence[int] | None = None,
+    trained_targets: Sequence[str] = (),
+    trained_horizons: Sequence[int] = (),
+    trained_future_columns: Sequence[str] = (),
+    expected_input_cols: int | None = None,
+    expected_n_fut: int | None = None,
+    lookback: int | None = None,
+    season_steps: int | None = None,
+) -> dict[str, Any]:
+    """Assemble exact model-ready sequence input matrices from raw ``(history, future, spec)``.
+
+    Handles:
+    - ``channel_independent=True`` (returns one input matrix per requested target so EVERY target
+      in ``spec['targets']`` receives its own forecast, plus optional 3D role-semantic futures).
+    - ``channel_independent=False`` (multivariate ``[*shared_targets, *shared_exog]`` extraction +
+      shared known-future alignment).
+    - DataFrame, column dict, list of record dicts, 2D single-origin, and 3D batched histories.
+    - Missing/extra columns imputed via ``np.nan`` (filled by manifest ``col_med`` in worker) or
+      neutral zeros for role-semantic blocks.
+    - Strict NaN panel barrier and explicit ``segment_id`` isolation.
+    """
+
+    fs = dict(feature_schema or {})
+    hist_arr, hist_cols, hist_seg = extract_history_matrix_and_cols(
+        history, history_columns=history_columns, spec=spec
+    )
+    fut_arr, fut_cols = extract_future_matrix_and_cols(
+        future, future_columns=future_columns, spec=spec
+    )
+    if not fut_cols and isinstance(spec, Mapping):
+        fut_cols = [str(c) for c in (spec.get("known_future_columns") or ())]
+        if not fut_cols:
+            fut_cols = [
+                str(e["name"])
+                for e in (spec.get("known_future_specs") or ())
+                if isinstance(e, Mapping) and e.get("name")
+            ]
+
+    channel_independent = bool(fs.get("channel_independent", False))
+    shared_targets = [str(c) for c in (fs.get("shared_targets") or ())]
+    shared_exog = [str(c) for c in (fs.get("shared_exog") or ())]
+    role_semantic_exog = bool(fs.get("role_semantic_exog", False))
+    role_semantic_future = bool(fs.get("role_semantic_future", False))
+    control_blind = bool(fs.get("control_blind", False))
+    role_buckets = tuple(str(b) for b in (fs.get("role_buckets") or ROLE_BUCKETS))
+    action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, int(fs.get("action_future_slots", 1) or 1)))
+    future_tensor_mode = str(fs.get("future_tensor_mode") or "")
+    shared_future_columns = [str(c) for c in (fs.get("shared_future_columns") or ())]
+    schema_future_columns = [str(c) for c in (fs.get("future_columns") or ())]
+    trained_max_h = max(1, int(fs.get("trained_max_horizon", 1) or 1))
+    tr_targets = [str(t) for t in trained_targets]
+    tr_horizons = [int(h) for h in trained_horizons] if trained_horizons else [
+        int(h) for h in (fs.get("trained_horizons") or (1,))
+    ]
+
+    if isinstance(spec, Mapping) and spec.get("horizons"):
+        eff_horizons = [int(h) for h in spec["horizons"]]
+    else:
+        eff_horizons = list(tr_horizons) or [1]
+    max_h_req = max(eff_horizons) if eff_horizons else 1
+
+    # Resolve target list
+    if channel_independent:
+        if isinstance(spec, Mapping) and spec.get("targets"):
+            eff_targets = [str(t) for t in spec["targets"]]
+        else:
+            schema_tr_t = [str(t) for t in (fs.get("trained_targets") or ())]
+            matched_tr = [t for t in schema_tr_t if t in hist_cols]
+            if matched_tr:
+                eff_targets = matched_tr
+            elif shared_exog and hist_cols:
+                ex_set = set(shared_exog) | {"segment_id"}
+                non_ex = [c for c in hist_cols if c not in ex_set]
+                eff_targets = non_ex or (hist_cols[:1] if hist_cols else (tr_targets or ["y"]))
+            elif hist_cols:
+                eff_targets = [hist_cols[0]]
+            else:
+                eff_targets = tr_targets or ["y"]
+    else:
+        model_targets = shared_targets or tr_targets or [
+            str(t) for t in ((spec or {}).get("targets") or ())
+        ]
+        eff_targets = list(model_targets)
+
+    # Normalize single-origin 2D vs batched 3D history/future/segment inputs
+    if hist_arr.ndim == 3:
+        n_origins = int(hist_arr.shape[0])
+        hist_list = [hist_arr[oi] for oi in range(n_origins)]
+    else:
+        n_origins = 1
+        hist_list = [hist_arr]
+
+    eff_seg_raw = segment_id if segment_id is not None else hist_seg
+    seg_list: list[np.ndarray | None] = []
+    for oi in range(n_origins):
+        n_r = int(hist_list[oi].shape[0]) if hist_list[oi].ndim == 2 else 0
+        if eff_seg_raw is None:
+            seg_list.append(None)
+        elif isinstance(eff_seg_raw, np.ndarray) and eff_seg_raw.ndim == 2 and oi < eff_seg_raw.shape[0]:
+            seg_list.append(_tf._coerce_segment_id(eff_seg_raw[oi], expected_len=n_r))
+        else:
+            seg_list.append(_tf._coerce_segment_id(eff_seg_raw, expected_len=n_r))
+
+    fut_list: list[np.ndarray | None] = []
+    fut_is_per_step_3d = False
+    if n_origins == 1 and fut_arr is not None and fut_arr.ndim == 3 and fut_arr.shape[0] == hist_list[0].shape[0]:
+        fut_is_per_step_3d = True
+        fut_list = [fut_arr]
+    else:
+        for oi in range(n_origins):
+            if fut_arr is None:
+                fut_list.append(None)
+            elif fut_arr.ndim == 3 and oi < fut_arr.shape[0]:
+                fut_list.append(fut_arr[oi])
+            elif fut_arr.ndim == 2:
+                fut_list.append(fut_arr)
+            else:
+                fut_list.append(None)
+
+    col_idx = {c: i for i, c in enumerate(hist_cols)}
+    eff_lb = max(2, int(lookback or 24))
+    eff_seas = max(1, int(season_steps or (spec or {}).get("season_steps") or 1))
+    tail_cap = max(eff_lb + 4, eff_seas + max(max_h_req, trained_max_h) + 4, 64)
+
+    if channel_independent:
+        need_horizon_3d_fut = bool(
+            role_semantic_future
+            and (
+                future_tensor_mode == "horizon_3d"
+                or (expected_n_fut is not None and int(expected_n_fut) > 0)
+            )
+        )
+        if need_horizon_3d_fut:
+            model_fut_cols = (
+                list(trained_future_columns)
+                or list(schema_future_columns)
+                or role_future_tensor_specs(action_slots=action_future_slots, role_buckets=role_buckets)[0]
+            )
+        else:
+            model_fut_cols = list(trained_future_columns)
+
+        target_set = set(eff_targets)
+        model_histories_ci: list[list[np.ndarray]] = []
+        model_segments_ci: list[np.ndarray | None] = []
+        model_futures_ci: list[np.ndarray | None] = []
+
+        for oi in range(n_origins):
+            hist_2d = hist_list[oi]
+            fut_o = fut_list[oi]
+            seg_o = seg_list[oi]
+            n_rows = int(hist_2d.shape[0]) if hist_2d.ndim == 2 else 0
+
+            # Compute role buckets on full passed history first (so legacy manifests without saved
+            # prefix stats see full column distribution), then slice bounded tail for O(1) assembly.
+            ex_buckets, fut_buckets = _build_serve_exog_and_future_buckets(
+                hist_2d,
+                hist_cols,
+                fut_o,
+                fut_cols,
+                spec,
+                fs,
+                role_buckets=role_buckets,
+                target_set=target_set,
+                use_role_exog=role_semantic_exog,
+                use_role_future=role_semantic_future,
+                control_blind=control_blind,
+            )
+
+            if n_rows > tail_cap:
+                hist_tail = hist_2d[-tail_cap:]
+                seg_tail = seg_o[-tail_cap:] if seg_o is not None else None
+                fut_tail_3d = fut_o[-tail_cap:] if (fut_is_per_step_3d and fut_o is not None) else None
+            else:
+                hist_tail = hist_2d
+                seg_tail = seg_o
+                fut_tail_3d = fut_o if fut_is_per_step_3d else None
+            t_tail = int(hist_tail.shape[0])
+
+            extra_blocks: list[np.ndarray] = []
+            if shared_exog and not role_semantic_exog:
+                ex_cols_arr = [
+                    hist_tail[:, col_idx[c]]
+                    if (c in col_idx and col_idx[c] < hist_tail.shape[1])
+                    else np.full(t_tail, np.nan, dtype=np.float64)
+                    for c in shared_exog
+                ]
+                if ex_cols_arr:
+                    extra_blocks.append(np.column_stack(ex_cols_arr))
+            if role_semantic_exog:
+                extra_blocks.append(role_exog_series(hist_tail, ex_buckets, role_buckets=role_buckets))
+            if role_semantic_future:
+                if fut_tail_3d is not None:
+                    fmat_series = role_future_series(
+                        hist_tail,
+                        fut_tail_3d,
+                        fut_buckets,
+                        action_slots=action_future_slots,
+                        role_buckets=role_buckets,
+                    )
+                else:
+                    h_eff_s = max(
+                        int(fut_o.shape[0]) if (fut_o is not None and fut_o.ndim == 2 and fut_o.shape[0] > 0) else 0,
+                        max_h_req,
+                        trained_max_h,
+                    )
+                    pseudo_3d = _build_causal_pseudo_future_3d(
+                        hist_tail,
+                        hist_cols,
+                        fut_o if (fut_o is not None and fut_o.ndim == 2) else None,
+                        fut_cols,
+                        spec,
+                        segment_id=seg_tail,
+                        h_eff=h_eff_s,
+                    )
+                    fmat_series = role_future_series(
+                        hist_tail,
+                        pseudo_3d,
+                        fut_buckets,
+                        action_slots=action_future_slots,
+                        role_buckets=role_buckets,
+                    )
+                extra_blocks.append(fmat_series)
+
+            per_target_mats: list[np.ndarray] = []
+            for t_name in eff_targets:
+                if t_name in col_idx and col_idx[t_name] < hist_tail.shape[1]:
+                    t_col = hist_tail[:, [col_idx[t_name]]].copy()
+                else:
+                    t_col = np.full((t_tail, 1), np.nan, dtype=np.float64)
+                mat_t = np.concatenate([t_col, *extra_blocks], axis=1) if extra_blocks else t_col
+                if (
+                    expected_input_cols is not None
+                    and expected_input_cols > 0
+                    and mat_t.shape[1] != expected_input_cols
+                ):
+                    raise ValueError(
+                        f"sequence_features channel_independent width mismatch: built {mat_t.shape[1]} "
+                        f"columns (target=1, shared_exog={len(shared_exog) if not role_semantic_exog else 0}, "
+                        f"role_exog={role_semantic_exog}, role_future={role_semantic_future}) "
+                        f"but artifact expects {expected_input_cols}"
+                    )
+                per_target_mats.append(mat_t)
+            model_histories_ci.append(per_target_mats)
+            model_segments_ci.append(seg_tail)
+
+            if need_horizon_3d_fut:
+                fut_step_2d = (
+                    fut_o[-1]
+                    if (fut_is_per_step_3d and fut_o is not None and fut_o.ndim == 3 and fut_o.shape[0] > 0)
+                    else (fut_o if (fut_o is not None and fut_o.ndim == 2) else None)
+                )
+                fmat_3d_step = step_role_future_matrix(
+                    hist_tail,
+                    fut_step_2d,
+                    fut_buckets,
+                    action_slots=action_future_slots,
+                    max_horizon=max(max_h_req, trained_max_h),
+                    role_buckets=role_buckets,
+                )
+                model_futures_ci.append(fmat_3d_step)
+            elif expected_n_fut is not None and int(expected_n_fut) > 0:
+                model_futures_ci.append(
+                    _align_shared_future_matrix(
+                        fut_o[-1] if (fut_is_per_step_3d and fut_o is not None and fut_o.ndim == 3) else fut_o,
+                        fut_cols,
+                        model_fut_cols,
+                        max_horizon=max(max_h_req, trained_max_h),
+                        expected_n_fut=int(expected_n_fut),
+                    )
+                )
+            else:
+                model_futures_ci.append(None)
+
+        return {
+            "channel_independent": True,
+            "n_origins": n_origins,
+            "targets": eff_targets,
+            "horizons": eff_horizons,
+            "raw_histories": hist_list,
+            "raw_history_columns": hist_cols,
+            "raw_segments": seg_list,
+            "model_histories": model_histories_ci,
+            "model_segments": model_segments_ci,
+            "model_futures": model_futures_ci,
+            "model_future_columns": model_fut_cols,
+        }
+
+    # Multivariate (channel_independent=False)
+    model_cols = [*eff_targets, *shared_exog]
+    eff_shared_fcols = shared_future_columns or list(trained_future_columns)
+    model_histories_multi: list[np.ndarray] = []
+    model_segments_multi: list[np.ndarray | None] = []
+    model_futures_multi: list[np.ndarray | None] = []
+
+    for oi in range(n_origins):
+        hist_2d = hist_list[oi]
+        fut_o = fut_list[oi]
+        seg_o = seg_list[oi]
+        n_rows = int(hist_2d.shape[0]) if hist_2d.ndim == 2 else 0
+        if n_rows > tail_cap:
+            hist_tail = hist_2d[-tail_cap:]
+            seg_tail = seg_o[-tail_cap:] if seg_o is not None else None
+        else:
+            hist_tail = hist_2d
+            seg_tail = seg_o
+        t_tail = int(hist_tail.shape[0])
+
+        cols_out = [
+            hist_tail[:, col_idx[c]]
+            if (c in col_idx and col_idx[c] < hist_tail.shape[1])
+            else np.full(t_tail, np.nan, dtype=np.float64)
+            for c in model_cols
+        ]
+        mat = np.column_stack(cols_out) if cols_out else np.zeros((t_tail, 0), dtype=np.float64)
+        if expected_input_cols is not None and expected_input_cols > 0 and mat.shape[1] != expected_input_cols:
+            raise ValueError(
+                f"sequence_features multivariate width mismatch: built {mat.shape[1]} columns "
+                f"(targets={len(eff_targets)}, shared_exog={len(shared_exog)}) "
+                f"but artifact expects {expected_input_cols}"
+            )
+        model_histories_multi.append(mat)
+        model_segments_multi.append(seg_tail)
+
+        if eff_shared_fcols or (expected_n_fut is not None and int(expected_n_fut) > 0):
+            fut_step_2d = (
+                fut_o[-1]
+                if (fut_is_per_step_3d and fut_o is not None and fut_o.ndim == 3 and fut_o.shape[0] > 0)
+                else (fut_o if (fut_o is not None and fut_o.ndim == 2) else None)
+            )
+            model_futures_multi.append(
+                _align_shared_future_matrix(
+                    fut_step_2d,
+                    fut_cols,
+                    eff_shared_fcols,
+                    max_horizon=max(max_h_req, trained_max_h),
+                    expected_n_fut=expected_n_fut,
+                )
+            )
+        else:
+            model_futures_multi.append(None)
+
+    return {
+        "channel_independent": False,
+        "n_origins": n_origins,
+        "targets": eff_targets,
+        "horizons": eff_horizons,
+        "raw_histories": hist_list,
+        "raw_history_columns": hist_cols,
+        "raw_segments": seg_list,
+        "model_histories": model_histories_multi,
+        "model_segments": model_segments_multi,
+        "model_futures": model_futures_multi,
+        "model_future_columns": eff_shared_fcols,
+    }
+
+
+def _align_shared_future_matrix(
+    fut_2d: np.ndarray | None,
+    req_cols: Sequence[str],
+    expected_cols: Sequence[str],
+    *,
+    max_horizon: int,
+    expected_n_fut: int | None = None,
+) -> np.ndarray | None:
+    n_f = len(expected_cols) if expected_cols else int(expected_n_fut or 0)
+    if n_f <= 0:
+        return None
+    h_out = max(1, int(max_horizon))
+    mat = np.full((h_out, n_f), np.nan, dtype=np.float64)
+    if fut_2d is None:
+        return mat
+    arr = np.asarray(fut_2d, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[None, :] if arr.shape[0] == n_f else arr[:, None]
+    if arr.ndim != 2 or arr.shape[0] < 1:
+        return mat
+    if expected_cols and req_cols:
+        r_idx = {str(c): i for i, c in enumerate(req_cols)}
+        for fi, fc in enumerate(expected_cols):
+            src_i = r_idx.get(str(fc))
+            if src_i is None or src_i >= arr.shape[1]:
+                continue
+            col_v = arr[:, src_i]
+            if col_v.size < h_out:
+                pad = np.full(h_out - col_v.size, col_v[-1], dtype=np.float64)
+                col_v = np.concatenate([col_v, pad])
+            else:
+                col_v = col_v[:h_out]
+            mat[:, fi] = col_v
+        return mat
+    w = min(n_f, arr.shape[1])
+    h_copy = min(h_out, arr.shape[0])
+    mat[:h_copy, :w] = arr[:h_copy, :w]
+    if h_copy < h_out:
+        mat[h_copy:, :w] = arr[h_copy - 1 : h_copy, :w]
+    return mat
+
+
+__all__ = [
+    "BUILTIN_SEQUENCE_TRAINERS",
+    "DEFAULT_MAX_EXOG",
+    "MAX_ACTION_FUTURE_SLOTS",
+    "ROLE_BUCKETS",
+    "SEQUENCE_FEATURE_VERSION",
+    "build_sequence_train_payload",
+    "extract_future_matrix_and_cols",
+    "extract_history_matrix_and_cols",
+    "featurize_sequence_inference",
+    "fit_task_exog_stats",
+    "fit_task_future_stats",
+    "has_sequence_feature_schema",
+    "is_prebuilt_sequence_payload",
+    "role_exog_series",
+    "role_future_series",
+    "role_future_slot_groups",
+    "role_future_tensor_3d",
+    "role_future_tensor_specs",
+    "shared_column_intersection",
+    "step_role_future_matrix",
+]

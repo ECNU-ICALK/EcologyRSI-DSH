@@ -3088,7 +3088,11 @@ def evaluate_program_diagnostics(bench: Bench, evaluation: Evaluation | None) ->
             "error": "diagnostic_missing_evaluation",
         }
     try:
-        dsum = summarize_diagnostics(bench.evaluate_diagnostics(evaluation))
+        raw_diag = bench.evaluate_diagnostics(evaluation)
+        try:
+            dsum = summarize_diagnostics(raw_diag, task_id=bench.task.id)
+        except TypeError:
+            dsum = summarize_diagnostics(raw_diag)
     except Exception as exc:
         return {
             "count": len(declared),
@@ -3485,7 +3489,10 @@ def _aggregate_diagnostic_summaries(by_task: Mapping[str, Mapping[str, Any]]) ->
     rates: list[float] = []
     per_task_rate: dict[str, float] = {}
     all_passed = True
+    check_acc: dict[str, dict[str, Any]] = {}
     for tid, dsum in sorted(by_task.items()):
+        if not isinstance(dsum, Mapping):
+            continue
         if dsum.get("passed") is False:
             all_passed = False
         vr = dsum.get("violation_rate")
@@ -3494,12 +3501,150 @@ def _aggregate_diagnostic_summaries(by_task: Mapping[str, Mapping[str, Any]]) ->
             rates.append(fv)
             if fv > 0.0:
                 per_task_rate[tid] = round(fv, 6)
+        raw_by_check = dsum.get("by_check")
+        check_sources: list[Mapping[str, Any]] = []
+        if isinstance(raw_by_check, Mapping) and raw_by_check:
+            check_sources.append(raw_by_check)
+        else:
+            by_diag = dsum.get("by_diagnostic")
+            if isinstance(by_diag, Mapping):
+                for diag_body in by_diag.values():
+                    if isinstance(diag_body, Mapping) and isinstance(diag_body.get("by_check"), Mapping):
+                        check_sources.append(diag_body["by_check"])
+        for src in check_sources:
+            for chk_name, chk_val in src.items():
+                if not isinstance(chk_val, Mapping):
+                    continue
+                cname = str(chk_name)
+                acc = check_acc.setdefault(
+                    cname,
+                    {"violations": 0, "total": 0, "max_rate": 0.0, "tasks": set()},
+                )
+                c_viol = int(chk_val.get("violations") or 0)
+                c_tot = int(chk_val.get("total") or 0)
+                c_rate_raw = chk_val.get("violation_rate")
+                c_rate = (
+                    float(c_rate_raw)
+                    if isinstance(c_rate_raw, (int, float))
+                    and not isinstance(c_rate_raw, bool)
+                    and math.isfinite(float(c_rate_raw))
+                    else (float(c_viol) / float(c_tot) if c_tot > 0 else 0.0)
+                )
+                acc["violations"] += c_viol
+                acc["total"] += c_tot
+                if c_rate > acc["max_rate"]:
+                    acc["max_rate"] = c_rate
+                raw_tasks = chk_val.get("tasks")
+                if isinstance(raw_tasks, (list, tuple, set)):
+                    for t_item in raw_tasks:
+                        if t_item:
+                            acc["tasks"].add(str(t_item))
+                if c_viol > 0 or c_rate > 0.0:
+                    acc["tasks"].add(str(tid))
+
+    merged_by_check: dict[str, dict[str, Any]] = {}
+    if check_acc:
+        built_items: list[tuple[str, dict[str, Any]]] = []
+        for cname, acc in check_acc.items():
+            tot = int(acc["total"])
+            viol = int(acc["violations"])
+            rate_v = (float(viol) / float(tot)) if tot > 0 else float(acc["max_rate"])
+            built_items.append((
+                cname,
+                {
+                    "violations": viol,
+                    "total": tot,
+                    "violation_rate": round(rate_v, 6),
+                    "tasks": sorted(acc["tasks"]),
+                },
+            ))
+        built_items.sort(key=lambda kv: (-float(kv[1]["violation_rate"]), -int(kv[1]["violations"]), kv[0]))
+        merged_by_check = dict(built_items)
+
     return {
         "tasks": len(by_task),
         "passed": all_passed,
         "max_violation_rate": round(max(rates), 6) if rates else None,
         **({"nonzero_tasks": per_task_rate} if per_task_rate else {}),
+        **({"by_check": merged_by_check} if merged_by_check else {}),
     }
+
+
+def _format_diagnostic_by_check(
+    diag_agg: Mapping[str, Any] | None,
+) -> tuple[str, str, str]:
+    """Format diagnostic ``by_check`` breakdown into ``(breakdown_clause, action_hint, compact_tag)``."""
+
+    raw_bc = diag_agg.get("by_check") if isinstance(diag_agg, Mapping) else None
+    if not isinstance(raw_bc, Mapping) or not raw_bc:
+        return "", "请先修复预测器越界/物理约束", ""
+
+    parsed: list[tuple[str, float, int, int]] = []
+    for cname, info in raw_bc.items():
+        if not isinstance(info, Mapping):
+            continue
+        rv = finite_float(info.get("violation_rate"))
+        viol = int(info.get("violations") or 0)
+        tot = int(info.get("total") or 0)
+        if rv is None:
+            rv = (float(viol) / float(tot)) if tot > 0 else 0.0
+        parsed.append((str(cname), float(rv), viol, tot))
+    if not parsed:
+        return "", "请先修复预测器越界/物理约束", ""
+
+    parsed.sort(key=lambda it: (-it[1], -it[2], it[0]))
+    parts = [f"{name}={rate:.1%}" for name, rate, _v, _t in parsed[:4]]
+    breakdown_clause = f"；分项违例：{'、'.join(parts)}"
+
+    failing = [(name, rate) for name, rate, viol, _t in parsed if rate > 0.0 or viol > 0]
+    compact_tag = f", {failing[0][0]}={failing[0][1]:.1%}" if failing else ""
+
+    hints: list[str] = []
+    has_zero_inoc = any("zero_inoculation" in name.lower() for name, _ in failing)
+    has_bounds = any("bounds" in name.lower() for name, _ in failing)
+    if has_zero_inoc:
+        hints.append(
+            "修复 `pre_clip_zero_inoculation`：对非负目标的未接种/全零当前段严格保留精确 0.0，"
+            "且必须按 NaN 面板分隔带或 `segment_id` 边界截断当前段尾部"
+            "（严禁对整列做 `values[np.isfinite(values)]` 跨面板拍平）"
+        )
+    if has_bounds:
+        hints.append("修复 `pre_clip_bounds`：在 `forecast()` 返回前显式按 `spec['bounds']` 裁剪预测值")
+    action_hint = "；".join(hints) if hints else "请先修复上述失败子项对应的物理/约束逻辑"
+    return breakdown_clause, action_hint, compact_tag
+
+
+def _collect_model_tool_errors(
+    reports: Mapping[str, Mapping[str, Any]],
+    *,
+    max_items: int = 5,
+) -> tuple[int, list[str], str | None]:
+    """Roll up non-zero ``model_tool_error_count`` and deduplicated error strings across task reports."""
+
+    total_count = 0
+    dedup: list[str] = []
+    last_err: str | None = None
+    for rep in reports.values():
+        if not isinstance(rep, Mapping):
+            continue
+        cnt = int(rep.get("model_tool_error_count") or 0)
+        total_count += max(0, cnt)
+        raw_errs = rep.get("model_tool_errors")
+        if isinstance(raw_errs, (list, tuple)):
+            for item in raw_errs:
+                msg = str(item or "").strip()
+                if not msg:
+                    continue
+                last_err = msg
+                if msg not in dedup and len(dedup) < max_items:
+                    dedup.append(msg)
+        raw_last = rep.get("last_model_tool_error")
+        if isinstance(raw_last, str) and raw_last.strip():
+            msg = raw_last.strip()
+            last_err = msg
+            if msg not in dedup and len(dedup) < max_items:
+                dedup.append(msg)
+    return total_count, dedup, last_err
 
 
 def _normalize_device_used(raw: Any) -> str:
@@ -3530,6 +3675,17 @@ def _import_tabular_features_module() -> Any:
         from ..episodes.models import tabular_features as tf_mod
 
         return tf_mod
+    except Exception:
+        return None
+
+
+def _import_sequence_features_module() -> Any:
+    """Import shared ``ecogym.episodes.models.sequence_features`` lazily."""
+
+    try:
+        from ..episodes.models import sequence_features as sf_mod
+
+        return sf_mod
     except Exception:
         return None
 
@@ -6213,13 +6369,25 @@ class EvolverTools:
                 4,
             )
             if self._model_tools_enabled() and any(
-                k in report for k in ("model_tool_seconds", "model_cache_hits", "model_cache_misses")
+                k in report
+                for k in ("model_tool_seconds", "model_cache_hits", "model_cache_misses", "model_tool_error_count")
             ):
                 smoke["model_tool_seconds"] = round(
                     sum(finite_float(r.get("model_tool_seconds")) or 0.0 for r in reports.values()), 3
                 )
                 smoke["model_cache_hits"] = sum(int(r.get("model_cache_hits") or 0) for r in reports.values())
                 smoke["model_cache_misses"] = sum(int(r.get("model_cache_misses") or 0) for r in reports.values())
+            mt_err_count, mt_errs, mt_last_err = _collect_model_tool_errors(reports)
+            if mt_err_count > 0 or mt_errs:
+                smoke["model_tool_error_count"] = mt_err_count
+                smoke["model_tool_errors"] = mt_errs
+                if mt_last_err:
+                    smoke["last_model_tool_error"] = mt_last_err
+                err_preview = " | ".join(mt_errs[:2]) if mt_errs else (mt_last_err or "unknown error")
+                warnings.append(
+                    f"⚠ 模型工具 RPC 错误警告：本地检验期间共有 {mt_err_count} 次 `ecogym_models` 调用失败"
+                    f"（若模板用 try/except 静默回退，GPU/制品桥接可能完全未生效）；代表错误：{err_preview}"
+                )
             smoke["template_digest"] = cand_tpl_digest[:16]
             smoke["errors"] = report["errors"][:3]
             smoke["stderr_tail"] = report["stderr"][-1200:]
@@ -6762,23 +6930,26 @@ class EvolverTools:
                         if blocking_diag:
                             bad_diag_desc = "、".join(f"`{tid}` ({rate:.1%})" for tid, rate in blocking_diag[:4])
                             bad_diag_clause = f"（超限任务：{bad_diag_desc}）"
+                            bc_clause, bc_hint, _ = _format_diagnostic_by_check(diag_agg)
                             problems.append(
                                 f"模板诊断门控未通过：裁剪前物理/约束违例率最高 {max_vr:.2%} "
-                                f"> 套件硬上限 {cap_vr:.2%}{bad_diag_clause}；"
+                                f"> 套件硬上限 {cap_vr:.2%}{bad_diag_clause}{bc_clause}；"
                                 "已提前拦截以避免在终审白耗数十回合预算，"
-                                "请先修复预测器越界/物理约束后再提交。"
+                                f"{bc_hint}后再提交。"
                             )
                         elif preexisting_diag:
                             pre_desc = "、".join(
                                 f"`{tid}` ({rate:.1%} ≤ 在任 {ref_vr:.1%})"
                                 for tid, rate, ref_vr in preexisting_diag[:4]
                             )
+                            bc_clause, _bc_hint, _ = _format_diagnostic_by_check(diag_agg)
                             warnings.append(
                                 f"诊断检查发现裁剪前物理/约束违例率最高 {max_vr:.2%}"
-                                f"（超过套件上限 {cap_vr:.2%}，逐任务未高于在任模板：{pre_desc}）"
+                                f"（超过套件上限 {cap_vr:.2%}，逐任务未高于在任模板：{pre_desc}）{bc_clause}"
                             )
                     elif max_vr is not None and cap_vr is None and max_vr > 0.0:
-                        warnings.append(f"诊断检查发现裁剪前物理/约束违例率最高 {max_vr:.2%}")
+                        bc_clause, _bc_hint, _ = _format_diagnostic_by_check(diag_agg)
+                        warnings.append(f"诊断检查发现裁剪前物理/约束违例率最高 {max_vr:.2%}{bc_clause}")
                 if changes:
                     cand_de_pr = (
                         finite_float(probe_agg.get("pass_rate"))
@@ -7631,6 +7802,13 @@ class EvolverTools:
                 probes = report.get("probes")
                 if isinstance(probes, Mapping) and probes and not _is_transient_probe_summary(probes):
                     entry["probes"] = copy.deepcopy(dict(probes))
+                mt_ec = int(report.get("model_tool_error_count") or 0)
+                if mt_ec > 0:
+                    entry["model_tool_error_count"] = mt_ec
+                    if report.get("model_tool_errors"):
+                        entry["model_tool_errors"] = list(report["model_tool_errors"][:5])
+                    if report.get("last_model_tool_error"):
+                        entry["last_model_tool_error"] = str(report["last_model_tool_error"])
                 raw_cells = report.get("cells")
                 if ok and isinstance(raw_cells, Sequence):
                     clean_cells = [
@@ -8378,12 +8556,14 @@ class EvolverTools:
                         key=lambda pair: -pair[1],
                     )
                     bad_prev = "、".join(f"{tid.split('.')[-1]}({r:.1%})" for tid, r in bad_d[:3])
+                    bc_clause, bc_hint, bc_tag = _format_diagnostic_by_check(diag)
                     item["diagnostic_warning"] = (
                         f"⚠ 裁剪前物理/约束违例率最高 {max_vr:.2%} 超过 check_candidate 硬上限 {screen_cap_vr:.2%}"
                         + (f"（超限任务：{bad_prev}）" if bad_prev else "")
-                        + "；直接提交将被拦截，请先修复预测器越界或约束漂移。"
+                        + bc_clause
+                        + f"；直接提交将被拦截，{bc_hint}。"
                     )
-                    diag_warn_variants.append(f"{item['name']}({max_vr:.1%}>{screen_cap_vr:.1%})")
+                    diag_warn_variants.append(f"{item['name']}({max_vr:.1%}>{screen_cap_vr:.1%}{bc_tag})")
         if self.stagnant_rounds >= 1:
             slot_hint = (
                 f"（槽位 {'/'.join(sorted(self.paradigm_switch_slots))}）"
@@ -8591,8 +8771,20 @@ class EvolverTools:
         )
         diag_note = (
             f"诊断违例预警：变体 {'、'.join(diag_warn_variants[:4])} 裁剪前违例率超过套件硬上限，"
-            "直接提交将在 check_candidate 被拦截，请先修复预测器越界/约束逻辑。"
+            "直接提交将在 check_candidate 被拦截，请按各变体 `diagnostic_warning` 中的分项违例提示定向修复。"
             if diag_warn_variants
+            else ""
+        )
+        mt_err_warn_variants = [
+            f"{item['name']}({int(item.get('model_tool_error_count') or 0)}次)"
+            for item in results
+            if int(item.get("model_tool_error_count") or 0) > 0
+        ]
+        mt_err_note = (
+            f"模型工具 RPC 错误预警：变体 {'、'.join(mt_err_warn_variants[:4])} 在运行期间触发 `ecogym_models` 调用失败"
+            "（即使状态为 ok 也可能已被模板 try/except 静默回退导致 GPU/制品桥接失效），"
+            "请查看各变体的 `model_tool_errors` 并先修复接口/输入契约。"
+            if mt_err_warn_variants
             else ""
         )
         anchoring_warn_variants = [
@@ -8636,6 +8828,7 @@ class EvolverTools:
                 **({"high_corr_pairs": high_corr_pairs} if high_corr_pairs else {}),
                 "note": fast_note
                         + cache_note
+                        + mt_err_note
                         + probe_note
                         + anchoring_note
                         + collapse_note
@@ -8984,12 +9177,29 @@ class EvolverTools:
                 entry["probes"] = report["probes"]
             if report.get("diagnostics"):
                 entry["diagnostics"] = report["diagnostics"]
+            mt_ec_t = int(report.get("model_tool_error_count") or 0)
+            if mt_ec_t > 0:
+                entry["model_tool_error_count"] = mt_ec_t
+                if report.get("model_tool_errors"):
+                    entry["model_tool_errors"] = list(report["model_tool_errors"][:3])
             tasks[task] = entry
             if not ok:
                 failed.append(f"{task}：状态 {report['status']}，覆盖率 {report['coverage']:.0%}，"
                               f"错误 {report['errors'][:1]}")
+        mt_err_count_all, mt_errs_all, mt_last_err_all = _collect_model_tool_errors(reports)
         if failed:
-            return {"name": name, "status": "failed", "problem": "；".join(failed[:3]), "tasks": tasks}
+            fail_out: dict[str, Any] = {
+                "name": name,
+                "status": "failed",
+                "problem": "；".join(failed[:3]),
+                "tasks": tasks,
+            }
+            if mt_err_count_all > 0 or mt_errs_all:
+                fail_out["model_tool_error_count"] = mt_err_count_all
+                fail_out["model_tool_errors"] = mt_errs_all
+                if mt_last_err_all:
+                    fail_out["last_model_tool_error"] = mt_last_err_all
+            return fail_out
         values = [item["score"] for item in tasks.values()]
         deltas = [item["delta"] for item in tasks.values() if item["delta"] is not None]
         mean_horizons = {
@@ -9063,6 +9273,16 @@ class EvolverTools:
         )
         if diag_agg is not None:
             out["diagnostics"] = diag_agg
+        if mt_err_count_all > 0 or mt_errs_all:
+            out["model_tool_error_count"] = mt_err_count_all
+            out["model_tool_errors"] = mt_errs_all
+            if mt_last_err_all:
+                out["last_model_tool_error"] = mt_last_err_all
+            err_prev = " | ".join(mt_errs_all[:2]) if mt_errs_all else (mt_last_err_all or "unknown error")
+            out["model_tool_error_warning"] = (
+                f"⚠ 模型工具 RPC 失败 {mt_err_count_all} 次（可能被模板内 try/except 静默吞掉导致 GPU/制品未生效）："
+                f"{err_prev}"
+            )
         return out
 
     def probe_method(self, source: str, digest: str = "", variant: str = "") -> dict[str, Any]:
@@ -10002,298 +10222,21 @@ class EvolverTools:
         )
 
         if is_sequence:
-            def _coerce_seg(raw_seg: Any, n_rows: int) -> np.ndarray | None:
-                if raw_seg is None:
-                    return None
-                s_arr = np.asarray(raw_seg).ravel()
-                if s_arr.shape[0] != n_rows:
-                    return None
-                if np.issubdtype(s_arr.dtype, np.integer) and not np.issubdtype(s_arr.dtype, np.bool_):
-                    return np.asarray(s_arr, dtype=np.int64).copy()
-                if np.issubdtype(s_arr.dtype, np.floating):
-                    ok = (
-                        np.isfinite(s_arr)
-                        & (s_arr >= -9223372036854774784.0)
-                        & (s_arr <= 9223372036854774784.0)
+            sf_mod = _import_sequence_features_module()
+            if sf_mod is not None and callable(getattr(sf_mod, "build_sequence_train_payload", None)):
+                try:
+                    seq_payload, seq_ci, sf_schema = sf_mod.build_sequence_train_payload(
+                        prefix_items,
+                        feature_schema=dict(resolved_schema),
+                        stage=MAX_STAGE_STANDALONE,
                     )
-                    return np.where(ok, s_arr, -1.0).astype(np.int64)
-                out_seg = np.full(n_rows, -1, dtype=np.int64)
-                for i, v in enumerate(s_arr.tolist()):
-                    if v is None or isinstance(v, bool):
-                        continue
-                    try:
-                        if isinstance(v, int):
-                            if -9223372036854775808 <= v <= 9223372036854775807:
-                                out_seg[i] = v
-                        else:
-                            fv = float(v)
-                            if math.isfinite(fv) and -9223372036854774784.0 <= fv <= 9223372036854774784.0:
-                                out_seg[i] = int(fv)
-                    except (TypeError, ValueError, OverflowError):
-                        continue
-                return out_seg
-
-            force_multi = feature_schema.get("channel_independent") is False
-            horizons_union: set[int] = set()
-            for it in prefix_items:
-                for h in (it.get("spec") or {}).get("horizons") or (1,):
-                    horizons_union.add(int(h))
-            horizons_sorted = sorted(horizons_union) or [1]
-
-            if force_multi and shared_targets and not use_role_exog:
-                # Multivariate sequence training over the exact shared (targets + exog) intersection,
-                # preserving shared known-future covariates when all tasks supply them.
-                tasks_map: dict[str, dict[str, Any]] = {}
-                kept_items: dict[str, Mapping[str, Any]] = {}
-                shared_cols = [*shared_targets, *shared_exog]
-                max_h_multi = max(horizons_sorted) if horizons_sorted else 1
-                primary_spec = {
-                    **dict(prefix_items[0].get("spec") or {}),
-                    "targets": list(shared_targets),
-                    "horizons": horizons_sorted,
-                }
-                for it in prefix_items:
-                    cols = [str(c) for c in (it.get("columns") or ())]
-                    vals = np.asarray(it["values"], dtype=np.float64)
-                    if vals.ndim != 2 or vals.shape[0] < 6:
-                        continue
-                    col_idx = {c: i for i, c in enumerate(cols)}
-                    order = [col_idx[c] for c in shared_cols if c in col_idx]
-                    if len(order) != len(shared_cols):
-                        continue
-                    tid_s = str(it["task_id"])
-                    task_entry: dict[str, Any] = {
-                        "values": vals[:, order].copy(),
-                        "spec": primary_spec,
-                        "stage": MAX_STAGE_STANDALONE,
-                    }
-                    seg_arr = _coerce_seg(it.get("segment_id"), vals.shape[0])
-                    if seg_arr is not None:
-                        task_entry["segment_id"] = seg_arr
-                    tasks_map[tid_s] = task_entry
-                    kept_items[tid_s] = it
-                if tasks_map:
-                    shared_fcols: list[str] = []
-                    shared_fspecs: list[dict[str, str]] = []
-                    if use_role_future:
-                        fcol_lists = [
-                            [str(c) for c in (kept_items[tid_s].get("future_columns") or ())]
-                            for tid_s in sorted(tasks_map)
-                            if kept_items[tid_s].get("fit_future") is not None
-                            and bool(kept_items[tid_s].get("future_columns"))
-                        ]
-                        if len(fcol_lists) == len(tasks_map) and fcol_lists:
-                            common_fset = set(fcol_lists[0])
-                            for fl in fcol_lists[1:]:
-                                common_fset &= set(fl)
-                            shared_fcols = [c for c in fcol_lists[0] if c in common_fset]
-                        if shared_fcols:
-                            first_roles = _task_future_roles(dict(kept_items[sorted(tasks_map)[0]].get("spec") or {}))
-                            if control_blind:
-                                all_task_froles = [
-                                    _task_future_roles(dict(kept_items[tid_s].get("spec") or {}))
-                                    for tid_s in sorted(tasks_map)
-                                ]
-                                shared_fcols = [
-                                    fc
-                                    for fc in shared_fcols
-                                    if not any(
-                                        _canonical_role_bucket(fr.get(fc)) == "action"
-                                        for fr in all_task_froles
-                                    )
-                                ]
-                        if shared_fcols:
-                            shared_fspecs = [
-                                {"name": fc, "role": str(first_roles.get(fc) or "")}
-                                for fc in shared_fcols
-                            ]
-                            valid_all_futs = True
-                            sliced_futs: dict[str, np.ndarray] = {}
-                            for tid_s in sorted(tasks_map):
-                                t_it = kept_items[tid_s]
-                                ff_raw = np.asarray(t_it["fit_future"], dtype=np.float64)
-                                t_fcols = [str(c) for c in (t_it.get("future_columns") or ())]
-                                f_idx = {c: i for i, c in enumerate(t_fcols)}
-                                if (
-                                    ff_raw.ndim != 3
-                                    or ff_raw.shape[0] != tasks_map[tid_s]["values"].shape[0]
-                                    or ff_raw.shape[1] < 1
-                                    or any(c not in f_idx or f_idx[c] >= ff_raw.shape[2] for c in shared_fcols)
-                                ):
-                                    valid_all_futs = False
-                                    break
-                                ff_sel = ff_raw[:, :, [f_idx[c] for c in shared_fcols]].copy()
-                                if ff_sel.shape[1] < max_h_multi:
-                                    pad = np.repeat(ff_sel[:, -1:, :], max_h_multi - ff_sel.shape[1], axis=1)
-                                    ff_sel = np.concatenate([ff_sel, pad], axis=1)
-                                sliced_futs[tid_s] = ff_sel
-                            if valid_all_futs and sliced_futs:
-                                for tid_s, ff_sel in sliced_futs.items():
-                                    tasks_map[tid_s]["fit_future"] = ff_sel
-                                primary_spec["known_future_columns"] = list(shared_fcols)
-                                primary_spec["known_future_specs"] = list(shared_fspecs)
-                                resolved_schema["shared_future_columns"] = list(shared_fcols)
-                                resolved_schema["future_specs"] = list(shared_fspecs)
-                                resolved_schema["trained_max_horizon"] = max_h_multi
-                    series_parts_multi: list[dict[str, Any]] = []
-                    for _tid in sorted(tasks_map):
-                        t_it = kept_items[_tid]
-                        t_sp = dict(t_it.get("spec") or {})
-                        series_parts_multi.append({
-                            "step": str(t_it.get("step") or t_sp.get("step") or "").strip(),
-                            "horizons": sorted({int(h) for h in (t_sp.get("horizons") or horizons_sorted)}),
-                            "season_steps": int(t_sp.get("season_steps") or 1),
-                        })
-                    primary_spec["series_partitions"] = series_parts_multi
-                    resolved_schema["channel_independent"] = False
-                    resolved_schema["shared_targets"] = list(shared_targets)
-                    resolved_schema["shared_exog"] = list(shared_exog)
-                    return (
-                        {"tasks": tasks_map, "spec": primary_spec, "stage": MAX_STAGE_STANDALONE},
-                        False,
-                        resolved_schema,
-                    )
-
-            # Channel-independent sequence training: shared exogenous intersection when available,
-            # or domain-agnostic role-semantic channels + known-future deltas on heterogeneous suites.
-            use_exog = (
-                not use_role_exog
-                and bool(shared_exog)
-                and (force_multi or feature_schema.get("use_shared_exog", True))
-            )
-            active_exog = list(shared_exog) if use_exog else []
-            seq_prepared: list[
-                tuple[
-                    dict[str, Any],
-                    np.ndarray,
-                    dict[str, int],
-                    list[int],
-                    dict[str, list[tuple[int, float, float]]] | None,
-                    np.ndarray | None,
-                    dict[str, list[tuple[int, int | None, float, float]]] | None,
-                    np.ndarray | None,
-                ]
-            ] = []
-            max_action_cols = 1
-            for it in prefix_items:
-                cols = [str(c) for c in (it.get("columns") or ())]
-                vals = np.asarray(it["values"], dtype=np.float64)
-                spec = dict(it.get("spec") or {})
-                if vals.ndim != 2 or vals.shape[0] < 6:
-                    continue
-                col_idx = {c: i for i, c in enumerate(cols)}
-                ex_order = [col_idx[c] for c in active_exog if c in col_idx]
-                if len(ex_order) != len(active_exog):
-                    continue
-                buckets_i: dict[str, list[tuple[int, float, float]]] | None = None
-                fit_fut_i: np.ndarray | None = None
-                fut_buckets_i: dict[str, list[tuple[int, int | None, float, float]]] | None = None
-                if use_role_exog or use_role_future:
-                    t_set = {str(t) for t in (spec.get("targets") or ())}
-                    buckets_i, past_stats = _fit_task_exog_stats(cols, vals, t_set, _task_column_roles(spec))
-                    if use_role_future:
-                        fcols = [str(c) for c in (it.get("future_columns") or ())]
-                        fit_fut_i = (
-                            np.asarray(it["fit_future"], dtype=np.float64)
-                            if it.get("fit_future") is not None
-                            else None
-                        )
-                        fut_buckets_i = _fit_task_future_stats(
-                            fcols,
-                            fit_fut_i,
-                            _task_future_roles(spec),
-                            dict(spec.get("future_pairings") or {}),
-                            past_stats,
-                        )
-                        if control_blind:
-                            fut_buckets_i["action"] = []
-                        max_action_cols = max(max_action_cols, len(fut_buckets_i.get("action") or ()))
-                seg_i = _coerce_seg(it.get("segment_id"), vals.shape[0])
-                seq_prepared.append((spec, vals, col_idx, ex_order, buckets_i, fit_fut_i, fut_buckets_i, seg_i))
-
-            action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, max_action_cols)) if use_role_future else 1
-            histories: list[np.ndarray] = []
-            futures_seq: list[np.ndarray | None] = []
-            series_partitions: list[dict[str, Any]] = []
-            segment_ids_seq: list[np.ndarray | None] = []
-            for spec, vals, col_idx, ex_order, buckets_i, fit_fut_i, fut_buckets_i, seg_i in seq_prepared:
-                extra_blocks: list[np.ndarray] = []
-                if use_role_exog and buckets_i is not None:
-                    extra_blocks.append(_role_exog_series(vals, buckets_i))
-                if use_role_future and fut_buckets_i is not None:
-                    extra_blocks.append(
-                        _role_future_series(vals, fit_fut_i, fut_buckets_i, action_slots=action_future_slots)
-                    )
-                task_horizons = sorted({int(h) for h in (spec.get("horizons") or horizons_sorted)})
-                max_h_all = max(horizons_sorted) if horizons_sorted else 1
-                fut_tensor_i = (
-                    _role_future_tensor_3d(
-                        vals,
-                        fit_fut_i,
-                        fut_buckets_i,
-                        action_slots=action_future_slots,
-                        min_horizons=max(max(task_horizons) if task_horizons else 1, max_h_all),
-                    )
-                    if (use_role_future and fut_buckets_i is not None)
-                    else None
-                )
-                part_meta = {
-                    "step": str(spec.get("step") or "").strip(),
-                    "horizons": task_horizons,
-                    "season_steps": int(spec.get("season_steps") or 1),
-                }
-                for t_name in spec.get("targets") or ():
-                    if t_name in col_idx:
-                        parts = [vals[:, [col_idx[t_name]]].copy()]
-                        if ex_order:
-                            parts.append(vals[:, ex_order].copy())
-                        parts.extend(extra_blocks)
-                        histories.append(np.concatenate(parts, axis=1))
-                        futures_seq.append(fut_tensor_i.copy() if fut_tensor_i is not None else None)
-                        series_partitions.append(dict(part_meta))
-                        segment_ids_seq.append(seg_i.copy() if seg_i is not None else None)
-            if not histories:
-                raise ToolError("insufficient calibration_fit_prefix history for sequence standalone training")
-            has_horizon_3d_futures = bool(use_role_future and any(f is not None for f in futures_seq))
-            fut_cols, fut_specs = (
-                _role_future_tensor_specs(action_slots=action_future_slots)
-                if has_horizon_3d_futures
-                else ([], [])
-            )
-            resolved_schema["channel_independent"] = True
-            resolved_schema["shared_exog"] = active_exog
-            if use_role_exog:
-                resolved_schema["role_semantic_exog"] = True
-                resolved_schema["role_buckets"] = list(_ROLE_BUCKETS)
-                resolved_schema["column_agnostic"] = True
-            if use_role_future:
-                resolved_schema["role_semantic_future"] = True
-                resolved_schema["role_buckets"] = list(_ROLE_BUCKETS)
-                resolved_schema["action_future_slots"] = action_future_slots
-                resolved_schema["column_agnostic"] = True
-            if has_horizon_3d_futures:
-                resolved_schema["future_tensor_mode"] = "horizon_3d"
-                resolved_schema["future_columns"] = fut_cols
-                resolved_schema["future_specs"] = fut_specs
-                resolved_schema["trained_max_horizon"] = max(horizons_sorted) if horizons_sorted else 1
-            ci_spec: dict[str, Any] = {
-                "targets": ["y"],
-                "horizons": horizons_sorted,
-                "series_partitions": series_partitions,
-            }
-            if has_horizon_3d_futures:
-                ci_spec["known_future_columns"] = fut_cols
-                ci_spec["known_future_specs"] = fut_specs
-            ci_payload: dict[str, Any] = {
-                "histories": histories,
-                "spec": ci_spec,
-                "stage": MAX_STAGE_STANDALONE,
-            }
-            if has_horizon_3d_futures:
-                ci_payload["futures"] = futures_seq
-            if any(s is not None for s in segment_ids_seq):
-                ci_payload["segment_ids"] = segment_ids_seq
-            return ci_payload, True, resolved_schema
+                except ValueError as exc:
+                    raise ToolError(str(exc)) from None
+                resolved_schema.update(dict(sf_schema or {}))
+                if control_blind:
+                    resolved_schema["control_blind"] = True
+                return seq_payload, bool(seq_ci), resolved_schema
+            raise ToolError("shared sequence_features module is unavailable for sequence standalone training")
 
         # Tabular standalone trainer: delegate to shared ``ecogym.episodes.models.tabular_features``
         # when available (guarantees exact train/serve parity for ``predict_artifact(digest, history, future, spec)``),
@@ -10923,9 +10866,94 @@ class EvolverTools:
             "                    self._fut_buckets[b_key].append((fc, p_ref, med_p, 0.0))\n\n"
         )
 
+        phys_postprocess_src = (
+            "def _parse_target_bounds(spec, t_name):\n"
+            "    bounds = spec.get('bounds') if isinstance(spec, dict) else None\n"
+            "    if not isinstance(bounds, dict) or t_name not in bounds:\n"
+            "        return None, None\n"
+            "    ent = bounds.get(t_name)\n"
+            "    lo = hi = None\n"
+            "    if isinstance(ent, dict):\n"
+            "        raw_lo, raw_hi = ent.get('min'), ent.get('max')\n"
+            "    elif isinstance(ent, (list, tuple)) and len(ent) >= 2:\n"
+            "        raw_lo, raw_hi = ent[0], ent[1]\n"
+            "    else:\n"
+            "        return None, None\n"
+            "    if isinstance(raw_lo, (int, float)) and not isinstance(raw_lo, bool):\n"
+            "        if math.isfinite(float(raw_lo)):\n"
+            "            lo = float(raw_lo)\n"
+            "    if isinstance(raw_hi, (int, float)) and not isinstance(raw_hi, bool):\n"
+            "        if math.isfinite(float(raw_hi)):\n"
+            "            hi = float(raw_hi)\n"
+            "    return lo, hi\n\n"
+            "def _is_constant_zero_target_segment(series, seg_ids=None, lower_bound=None, tail_window=8):\n"
+            "    n = series.shape[0]\n"
+            "    if n == 0:\n"
+            "        return False\n"
+            "    idx = n - 1\n"
+            "    has_seg = seg_ids is not None and len(seg_ids) == n\n"
+            "    latest_seg = int(seg_ids[idx]) if has_seg else None\n"
+            "    if latest_seg is not None and latest_seg < 0:\n"
+            "        return False\n"
+            "    while idx >= 0 and not math.isfinite(float(series[idx])):\n"
+            "        if latest_seg is not None and int(seg_ids[idx]) != latest_seg:\n"
+            "            return False\n"
+            "        idx -= 1\n"
+            "    if idx < 0 or abs(float(series[idx])) > 1e-12:\n"
+            "        return False\n"
+            "    nonneg_series = (lower_bound is not None and lower_bound >= -1e-12)\n"
+            "    if not nonneg_series:\n"
+            "        all_fin = series[np.isfinite(series)]\n"
+            "        nonneg_series = bool(all_fin.size > 0 and float(np.min(all_fin)) >= -1e-12)\n"
+            "    if not nonneg_series:\n"
+            "        return False\n"
+            "    seg_start = max(0, idx - max(2, int(tail_window)) + 1)\n"
+            "    if has_seg:\n"
+            "        for pos in range(idx - 1, seg_start - 1, -1):\n"
+            "            if int(seg_ids[pos]) != latest_seg:\n"
+            "                seg_start = pos + 1\n"
+            "                break\n"
+            "    else:\n"
+            "        nan_run = 0\n"
+            "        for pos in range(idx - 1, seg_start - 1, -1):\n"
+            "            if not math.isfinite(float(series[pos])):\n"
+            "                nan_run += 1\n"
+            "                if nan_run >= 2:\n"
+            "                    seg_start = pos + nan_run\n"
+            "                    break\n"
+            "            else:\n"
+            "                nan_run = 0\n"
+            "    win = series[seg_start : idx + 1]\n"
+            "    fin = win[np.isfinite(win)]\n"
+            "    if fin.size == 0:\n"
+            "        return False\n"
+            "    return float(np.std(fin)) <= 1e-12 and float(np.max(np.abs(fin))) <= 1e-12\n\n"
+            "def _apply_physical_postprocess(out, history, spec, seg_ids=None):\n"
+            "    cleaned = {}\n"
+            "    for t_name, vals in out.items():\n"
+            "        lo, hi = _parse_target_bounds(spec, t_name)\n"
+            "        zero_seg = False\n"
+            "        if hasattr(history, 'columns') and t_name in history.columns:\n"
+            "            t_ser = history[t_name].to_numpy(dtype=np.float64, copy=False)\n"
+            "            zero_seg = _is_constant_zero_target_segment(t_ser, seg_ids=seg_ids, lower_bound=lo)\n"
+            "        row_out = []\n"
+            "        for v in vals:\n"
+            "            fv = 0.0 if zero_seg else float(v)\n"
+            "            if not math.isfinite(fv):\n"
+            "                fv = 0.0\n"
+            "            if lo is not None and fv < lo:\n"
+            "                fv = lo\n"
+            "            if hi is not None and fv > hi:\n"
+            "                fv = hi\n"
+            "            row_out.append(fv)\n"
+            "        cleaned[t_name] = row_out\n"
+            "    return cleaned\n\n"
+        )
+
         if is_sequence and not channel_independent:
             code = (
                 "from __future__ import annotations\n"
+                "import math\n"
                 "import numpy as np\n"
                 "import ecogym_models\n\n"
                 f"ARTIFACT_DIGEST = {artifact_digest!r}\n"
@@ -10935,6 +10963,7 @@ class EvolverTools:
                 f"FUTURE_SPECS = {future_specs!r}\n"
                 f"TRAINED_MAX_HORIZON = {trained_max_horizon!r}\n\n"
                 + seg_extract_fn_src
+                + phys_postprocess_src
                 + "class Predictor:\n"
                 "    def __init__(self, spec):\n"
                 "        self.spec = spec\n\n"
@@ -10964,7 +10993,20 @@ class EvolverTools:
                 "        return mat\n\n"
                 "    def forecast(self, history, future=None):\n"
                 "        seg_arr = _extract_segment_id(history)\n"
+                "        targets = list(self.spec.get('targets') or [])\n"
                 "        horizons = [int(h) for h in (self.spec.get('horizons') or [1])]\n"
+                "        try:\n"
+                "            direct = ecogym_models.predict_artifact(\n"
+                "                ARTIFACT_DIGEST, history, future=future, spec=self.spec\n"
+                "            )\n"
+                "            if (\n"
+                "                isinstance(direct, dict)\n"
+                "                and targets\n"
+                "                and all(t in direct and len(direct[t]) == len(horizons) for t in targets)\n"
+                "            ):\n"
+                "                return _apply_physical_postprocess(direct, history, self.spec, seg_ids=seg_arr)\n"
+                "        except (TypeError, KeyError, ValueError, RuntimeError):\n"
+                "            pass\n"
                 "        fut_mat = self._shared_fut_matrix(future, horizons)\n"
                 "        call_spec = (\n"
                 "            {\n"
@@ -10989,19 +11031,22 @@ class EvolverTools:
                 "                payload['future'] = fut_mat\n"
                 "            if seg_arr is not None:\n"
                 "                payload['segment_id'] = seg_arr\n"
-                "            return ecogym_models.predict_artifact(\n"
+                "            out = ecogym_models.predict_artifact(\n"
                 "                ARTIFACT_DIGEST, payload, spec=call_spec\n"
                 "            )\n"
+                "            return _apply_physical_postprocess(out, history, self.spec, seg_ids=seg_arr)\n"
                 "        if seg_arr is not None or fut_mat is not None:\n"
                 "            payload = {'history_tail': history}\n"
                 "            if fut_mat is not None:\n"
                 "                payload['future'] = fut_mat\n"
                 "            if seg_arr is not None:\n"
                 "                payload['segment_id'] = seg_arr\n"
-                "            return ecogym_models.predict_artifact(\n"
+                "            out = ecogym_models.predict_artifact(\n"
                 "                ARTIFACT_DIGEST, payload, spec=call_spec\n"
                 "            )\n"
-                "        return ecogym_models.predict_artifact(ARTIFACT_DIGEST, history, spec=call_spec)\n"
+                "            return _apply_physical_postprocess(out, history, self.spec, seg_ids=seg_arr)\n"
+                "        out = ecogym_models.predict_artifact(ARTIFACT_DIGEST, history, spec=call_spec)\n"
+                "        return _apply_physical_postprocess(out, history, self.spec, seg_ids=seg_arr)\n"
             )
         elif is_sequence:
             code = (
@@ -11023,6 +11068,7 @@ class EvolverTools:
                 f"TRAINED_MAX_HORIZON = {trained_max_horizon!r}\n\n"
                 + role_bucket_fn_src
                 + seg_extract_fn_src
+                + phys_postprocess_src
                 + "class Predictor:\n"
                 "    def __init__(self, spec):\n"
                 "        self.spec = spec\n"
@@ -11228,8 +11274,22 @@ class EvolverTools:
                 "                mat[gp, base + 1] = acc_p[gp] / cnt_p[gp]\n"
                 "        return mat\n\n"
                 "    def forecast(self, history, future=None):\n"
-                "        self._ensure_fit(history, None)\n"
+                "        targets = list(self.spec.get('targets') or [])\n"
                 "        horizons = [int(h) for h in (self.spec.get('horizons') or [1])]\n"
+                "        seg_arr = _extract_segment_id(history)\n"
+                "        try:\n"
+                "            direct = ecogym_models.predict_artifact(\n"
+                "                ARTIFACT_DIGEST, history, future=future, spec=self.spec\n"
+                "            )\n"
+                "            if (\n"
+                "                isinstance(direct, dict)\n"
+                "                and targets\n"
+                "                and all(t in direct and len(direct[t]) == len(horizons) for t in targets)\n"
+                "            ):\n"
+                "                return _apply_physical_postprocess(direct, history, self.spec, seg_ids=seg_arr)\n"
+                "        except (TypeError, KeyError, ValueError, RuntimeError):\n"
+                "            pass\n"
+                "        self._ensure_fit(history, None)\n"
                 "        n = len(history)\n"
                 "        extra = []\n"
                 "        if ROLE_SEMANTIC_EXOG:\n"
@@ -11313,7 +11373,6 @@ class EvolverTools:
                 "                    self._fut_by_ts[last_ts] = cur_f\n"
                 "                    fmat = self._fut_buf[:n]\n"
                 "            extra.append(fmat)\n"
-                "        seg_arr = _extract_segment_id(history)\n"
                 "        fut_mat = (\n"
                 "            self._step_fut_matrix(\n"
                 "                history,\n"
@@ -11333,7 +11392,7 @@ class EvolverTools:
                 "            call_spec['known_future_columns'] = FUTURE_COLUMNS\n"
                 "            call_spec['known_future_specs'] = FUTURE_SPECS\n"
                 "        out = {}\n"
-                "        for t_name in (self.spec.get('targets') or []):\n"
+                "        for t_name in targets:\n"
                 "            t_arr = history[t_name].to_numpy(dtype=np.float64, copy=False)[:, None]\n"
                 "            arr = np.concatenate([t_arr, *extra], axis=1) if extra else t_arr\n"
                 "            payload = {'history_tail': arr}\n"
@@ -11347,7 +11406,7 @@ class EvolverTools:
                 "                spec=call_spec,\n"
                 "            )\n"
                 "            out[t_name] = list(res['y'])\n"
-                "        return out\n"
+                "        return _apply_physical_postprocess(out, history, self.spec, seg_ids=seg_arr)\n"
             )
         else:
             target_onehot = shared_targets if len(shared_targets) > 1 else []
@@ -11378,77 +11437,7 @@ class EvolverTools:
                 f"TABULAR_FEATURE_VERSION = {tabular_feature_version!r}\n\n"
                 + role_bucket_fn_src
                 + seg_extract_fn_src
-                + "def _parse_target_bounds(spec, t_name):\n"
-                "    bounds = spec.get('bounds') if isinstance(spec, dict) else None\n"
-                "    if not isinstance(bounds, dict) or t_name not in bounds:\n"
-                "        return None, None\n"
-                "    ent = bounds.get(t_name)\n"
-                "    lo = hi = None\n"
-                "    if isinstance(ent, dict):\n"
-                "        raw_lo, raw_hi = ent.get('min'), ent.get('max')\n"
-                "    elif isinstance(ent, (list, tuple)) and len(ent) >= 2:\n"
-                "        raw_lo, raw_hi = ent[0], ent[1]\n"
-                "    else:\n"
-                "        return None, None\n"
-                "    if isinstance(raw_lo, (int, float)) and not isinstance(raw_lo, bool):\n"
-                "        if math.isfinite(float(raw_lo)):\n"
-                "            lo = float(raw_lo)\n"
-                "    if isinstance(raw_hi, (int, float)) and not isinstance(raw_hi, bool):\n"
-                "        if math.isfinite(float(raw_hi)):\n"
-                "            hi = float(raw_hi)\n"
-                "    return lo, hi\n\n"
-                "def _is_constant_zero_target_segment(series, seg_ids=None, lower_bound=None, tail_window=8):\n"
-                "    n = series.shape[0]\n"
-                "    if n == 0:\n"
-                "        return False\n"
-                "    idx = n - 1\n"
-                "    has_seg = seg_ids is not None and len(seg_ids) == n\n"
-                "    latest_seg = int(seg_ids[idx]) if has_seg else None\n"
-                "    if latest_seg is not None and latest_seg < 0:\n"
-                "        return False\n"
-                "    while idx >= 0 and not math.isfinite(float(series[idx])):\n"
-                "        if latest_seg is not None and int(seg_ids[idx]) != latest_seg:\n"
-                "            return False\n"
-                "        idx -= 1\n"
-                "    if idx < 0 or abs(float(series[idx])) > 1e-12:\n"
-                "        return False\n"
-                "    nonneg_series = (lower_bound is not None and lower_bound >= -1e-12)\n"
-                "    if not nonneg_series:\n"
-                "        all_fin = series[np.isfinite(series)]\n"
-                "        nonneg_series = bool(all_fin.size > 0 and float(np.min(all_fin)) >= -1e-12)\n"
-                "    if not nonneg_series:\n"
-                "        return False\n"
-                "    seg_start = max(0, idx - max(2, int(tail_window)) + 1)\n"
-                "    if has_seg:\n"
-                "        for pos in range(idx - 1, seg_start - 1, -1):\n"
-                "            if int(seg_ids[pos]) != latest_seg:\n"
-                "                seg_start = pos + 1\n"
-                "                break\n"
-                "    win = series[seg_start : idx + 1]\n"
-                "    fin = win[np.isfinite(win)]\n"
-                "    if fin.size == 0:\n"
-                "        return False\n"
-                "    return float(np.std(fin)) <= 1e-12 and float(np.max(np.abs(fin))) <= 1e-12\n\n"
-                "def _apply_physical_postprocess(out, history, spec, seg_ids=None):\n"
-                "    cleaned = {}\n"
-                "    for t_name, vals in out.items():\n"
-                "        lo, hi = _parse_target_bounds(spec, t_name)\n"
-                "        zero_seg = False\n"
-                "        if hasattr(history, 'columns') and t_name in history.columns:\n"
-                "            t_ser = history[t_name].to_numpy(dtype=np.float64, copy=False)\n"
-                "            zero_seg = _is_constant_zero_target_segment(t_ser, seg_ids=seg_ids, lower_bound=lo)\n"
-                "        row_out = []\n"
-                "        for v in vals:\n"
-                "            fv = 0.0 if zero_seg else float(v)\n"
-                "            if not math.isfinite(fv):\n"
-                "                fv = 0.0\n"
-                "            if lo is not None and fv < lo:\n"
-                "                fv = lo\n"
-                "            if hi is not None and fv > hi:\n"
-                "                fv = hi\n"
-                "            row_out.append(fv)\n"
-                "        cleaned[t_name] = row_out\n"
-                "    return cleaned\n\n"
+                + phys_postprocess_src
                 + "def _task_season_cfg(spec):\n"
                 "    if not HAS_SEASONAL_FEATURES:\n"
                 "        return 1, ()\n"

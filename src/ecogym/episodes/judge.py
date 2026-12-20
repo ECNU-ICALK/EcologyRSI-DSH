@@ -36,7 +36,7 @@ import threading
 import time
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -70,6 +70,8 @@ PRE_FIT_SHARE = 0.55
 PRE_MIN_BLOCKS = 4
 INLINE_PROBE_HEADROOM_SECONDS = 60.0
 ADVISORY_PROBE_HEADROOM_SECONDS = 20.0
+MAX_MODEL_TOOL_ERRORS = 5
+MAX_MODEL_TOOL_ERROR_LEN = 300
 RUNNER = "_ecogym_runner.py"
 SCALE_PROBE_RUNNER = "_ecogym_scale_probe.py"
 _SCALE_PROBE_RUNNER_CODE = """\
@@ -717,6 +719,9 @@ class Run:
     python_seconds: float | None = None
     model_cache_hits: int = 0
     model_cache_misses: int = 0
+    model_tool_error_count: int = 0
+    model_tool_errors: list[str] = field(default_factory=list)
+    last_model_tool_error: str | None = None
     median_ms_per_origin: float = 0.0
     stage_steps: int = 0
     tabular_calls: int = 0
@@ -1055,6 +1060,9 @@ class _JudgeSession:
         self.model_tool_seconds = 0.0
         self.model_cache_hits = 0
         self.model_cache_misses = 0
+        self.model_tool_error_count = 0
+        self.model_tool_errors: list[str] = []
+        self.last_model_tool_error: str | None = None
         self.tool_extension_used = 0.0
         self.max_tool_extension = (
             max(limits.total_seconds, self.warmup_call_limit * 2.0)
@@ -1258,10 +1266,20 @@ def _await_predictor_reply(
         if ok:
             wire["result"] = response.get("result")
         else:
-            wire["error"] = str(
+            raw_err = str(
                 (response.get("error") if isinstance(response, dict) else None)
                 or "model tool call failed"
             )[:2000]
+            wire["error"] = raw_err
+            session.model_tool_error_count += 1
+            labeled_err = f"{req_method}: {raw_err}" if req_method else raw_err
+            compact_err = " ".join(labeled_err.split())[:MAX_MODEL_TOOL_ERROR_LEN]
+            session.last_model_tool_error = compact_err
+            if (
+                compact_err not in session.model_tool_errors
+                and len(session.model_tool_errors) < MAX_MODEL_TOOL_ERRORS
+            ):
+                session.model_tool_errors.append(compact_err)
         if not session.program.send(wire):
             return None
 
@@ -2079,6 +2097,9 @@ def _run_in(
     main_model_tool_seconds: float | None = None
     main_model_cache_hits: int | None = None
     main_model_cache_misses: int | None = None
+    main_model_tool_error_count: int | None = None
+    main_model_tool_errors: list[str] | None = None
+    main_last_model_tool_error: str | None = None
     inline_probe_preds: list[np.ndarray] | None = None
     inline_probe_status = "ok"
     inline_probe_errors: list[str] = []
@@ -2087,6 +2108,9 @@ def _run_in(
     probe_model_tool_seconds: float | None = None
     probe_model_cache_hits: int | None = None
     probe_model_cache_misses: int | None = None
+    probe_model_tool_error_count: int | None = None
+    probe_model_tool_errors: list[str] | None = None
+    probe_last_model_tool_error: str | None = None
     user_probes_completed_cleanly = False
     future_sensitivity: dict[str, Any] | None = None
 
@@ -2159,6 +2183,9 @@ def _run_in(
             main_python_seconds = max(0.0, main_total_seconds - main_model_tool_seconds)
             main_model_cache_hits = session.model_cache_hits
             main_model_cache_misses = session.model_cache_misses
+            main_model_tool_error_count = session.model_tool_error_count
+            main_model_tool_errors = list(session.model_tool_errors)
+            main_last_model_tool_error = session.last_model_tool_error
 
             # Inline single-fit counterfactual probes + isolated advisory joint all-future sensitivity check
             if main_status == "ok" and main_stopped and user_scenarios:
@@ -2182,6 +2209,8 @@ def _run_in(
                     probe_tool_before = session.model_tool_seconds
                     probe_hits_before = session.model_cache_hits
                     probe_misses_before = session.model_cache_misses
+                    probe_err_count_before = session.model_tool_error_count
+                    probe_errs_len_before = len(session.model_tool_errors)
                     inline_probe_preds, inline_probe_status, inline_probe_errors = _execute_scenarios_on_session(
                         session,
                         stream,
@@ -2200,6 +2229,14 @@ def _run_in(
                     probe_python_seconds = max(0.0, probe_total_seconds - probe_model_tool_seconds)
                     probe_model_cache_hits = max(0, session.model_cache_hits - probe_hits_before)
                     probe_model_cache_misses = max(0, session.model_cache_misses - probe_misses_before)
+                    probe_model_tool_error_count = max(0, session.model_tool_error_count - probe_err_count_before)
+                    probe_new_errs = list(session.model_tool_errors[probe_errs_len_before:])
+                    if probe_model_tool_error_count > 0 and not probe_new_errs and session.last_model_tool_error:
+                        probe_new_errs = [session.last_model_tool_error]
+                    probe_model_tool_errors = probe_new_errs
+                    probe_last_model_tool_error = (
+                        session.last_model_tool_error if probe_model_tool_error_count > 0 else None
+                    )
                     user_probes_completed_cleanly = bool(inline_probe_status == "ok" and not session.stopped)
                 if (
                     run_joint_future
@@ -2257,6 +2294,21 @@ def _run_in(
     model_cache_misses = (
         main_model_cache_misses if main_model_cache_misses is not None else session.model_cache_misses
     )
+    model_tool_error_count = (
+        main_model_tool_error_count
+        if main_model_tool_error_count is not None
+        else session.model_tool_error_count
+    )
+    model_tool_errors = (
+        list(main_model_tool_errors)
+        if main_model_tool_errors is not None
+        else list(session.model_tool_errors)
+    )
+    last_model_tool_error = (
+        main_last_model_tool_error
+        if main_model_tool_error_count is not None
+        else session.last_model_tool_error
+    )
 
     built_probe_runs: list[Run] | None = None
     if probe_scenarios is not None:
@@ -2274,6 +2326,9 @@ def _run_in(
                     python_seconds=python_seconds,
                     model_cache_hits=model_cache_hits,
                     model_cache_misses=model_cache_misses,
+                    model_tool_error_count=model_tool_error_count,
+                    model_tool_errors=list(model_tool_errors),
+                    last_model_tool_error=last_model_tool_error,
                 )
                 for scen in user_scenarios
             ]
@@ -2283,6 +2338,21 @@ def _run_in(
             p_py = probe_python_seconds if probe_python_seconds is not None else python_seconds
             p_hits = probe_model_cache_hits if probe_model_cache_hits is not None else model_cache_hits
             p_misses = probe_model_cache_misses if probe_model_cache_misses is not None else model_cache_misses
+            p_err_cnt = (
+                probe_model_tool_error_count
+                if probe_model_tool_error_count is not None
+                else model_tool_error_count
+            )
+            p_errs = (
+                list(probe_model_tool_errors)
+                if probe_model_tool_errors is not None
+                else list(model_tool_errors)
+            )
+            p_last_err = (
+                probe_last_model_tool_error
+                if probe_model_tool_error_count is not None
+                else last_model_tool_error
+            )
             built_probe_runs = [
                 Run(
                     pred_arr,
@@ -2296,6 +2366,9 @@ def _run_in(
                     python_seconds=p_py,
                     model_cache_hits=p_hits,
                     model_cache_misses=p_misses,
+                    model_tool_error_count=p_err_cnt,
+                    model_tool_errors=list(p_errs),
+                    last_model_tool_error=p_last_err,
                 )
                 for pred_arr in inline_probe_preds
             ]
@@ -2313,6 +2386,9 @@ def _run_in(
         python_seconds=python_seconds,
         model_cache_hits=model_cache_hits,
         model_cache_misses=model_cache_misses,
+        model_tool_error_count=model_tool_error_count,
+        model_tool_errors=model_tool_errors,
+        last_model_tool_error=last_model_tool_error,
         median_ms_per_origin=median_ms,
         stage_steps=stage_steps,
         tabular_calls=session.tabular_calls,
@@ -2475,6 +2551,9 @@ def _run_scenarios_in(
             python_seconds=python_seconds,
             model_cache_hits=session.model_cache_hits,
             model_cache_misses=session.model_cache_misses,
+            model_tool_error_count=session.model_tool_error_count,
+            model_tool_errors=list(session.model_tool_errors),
+            last_model_tool_error=session.last_model_tool_error,
         )
         for pred_arr in predicted_list
     ]
@@ -2571,6 +2650,7 @@ def report_of(bench: Bench, evaluation: Evaluation, run: Run | None, *,
         "model_tool_seconds": tool_seconds,
         "model_cache_hits": int(run.model_cache_hits) if run is not None else 0,
         "model_cache_misses": int(run.model_cache_misses) if run is not None else 0,
+        "model_tool_error_count": int(run.model_tool_error_count) if run is not None else 0,
         "median_ms_per_origin": round(float(run.median_ms_per_origin), 3) if run is not None else 0.0,
         "stage_steps": int(run.stage_steps) if run is not None else 0,
         "tabular_calls": int(run.tabular_calls) if run is not None else 0,
@@ -2591,6 +2671,10 @@ def report_of(bench: Bench, evaluation: Evaluation, run: Run | None, *,
         "errors": run.errors if run is not None else [],
         "stderr": run.stderr if run is not None else "",
     }
+    if run is not None and (run.model_tool_error_count > 0 or run.model_tool_errors):
+        out["model_tool_errors"] = list(run.model_tool_errors[:MAX_MODEL_TOOL_ERRORS])
+        if run.last_model_tool_error:
+            out["last_model_tool_error"] = run.last_model_tool_error
     if run is not None and run.quadratic_probe is not None:
         out["quadratic_probe"] = dict(run.quadratic_probe)
     if run is not None and run.future_sensitivity is not None:

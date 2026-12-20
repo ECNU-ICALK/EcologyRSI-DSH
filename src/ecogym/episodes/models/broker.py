@@ -46,6 +46,7 @@ from ...data.spec import canonical_role
 from ...kernel.canonical import jsonable
 from ...protocol.partitions import SEALED_STAGES
 from .. import sandbox as _sandbox
+from . import sequence_features as _sequence_features
 from . import tabular_features as _tabular_features
 from .artifacts import (
     ALLOWED_WEIGHT_SUFFIXES,
@@ -4439,11 +4440,13 @@ class ModelBroker:
     def predict_artifact(
         self,
         digest: str,
-        payload: np.ndarray | Mapping[str, np.ndarray],
+        payload: Any,
         *,
+        future: Any = None,
         spec: Mapping[str, Any] | None = None,
         columns: Sequence[str] | None = None,
         future_columns: Sequence[str] | None = None,
+        segment_id: Any = None,
         device: str | None = None,
         cache: ModelCache | None = None,
         artifacts: ArtifactStore | None = None,
@@ -4469,6 +4472,7 @@ class ModelBroker:
             or str(manifest.get("inference_track") or "").strip().lower() == "sandbox_py"
         )
         manifest_kind = str(manifest.get("kind") or "").strip().lower()
+        manifest_trainer = str(manifest.get("trainer") or "").strip().lower()
         manifest_cfg = manifest.get("config") if isinstance(manifest.get("config"), Mapping) else {}
         manifest_fschema = (
             manifest.get("feature_schema") if isinstance(manifest.get("feature_schema"), Mapping) else {}
@@ -4476,32 +4480,97 @@ class ModelBroker:
         manifest_targets = list(manifest_cfg.get("targets") or manifest_fschema.get("targets") or [])
         spec_targets_raw = list(spec.get("targets") or []) if (spec and spec.get("targets")) else []
         align_targets = manifest_targets or spec_targets_raw
+        eff_hist_cols = [str(c) for c in (columns or ())]
         eff_fut_cols = [str(c) for c in (future_columns or ())]
+        inferred_seg: np.ndarray | None = None
         aligned_hist_cols: list[str] = []
+        is_sequence_kind = manifest_kind.startswith("sequence") or (
+            manifest_trainer in _sequence_features.BUILTIN_SEQUENCE_TRAINERS
+        )
+        is_sequence_featurized = (
+            not is_sandbox_py
+            and is_sequence_kind
+            and _sequence_features.has_sequence_feature_schema(manifest_fschema)
+        )
         is_tabular_featurized = (
             not is_sandbox_py
-            and not manifest_kind.startswith("sequence")
+            and not is_sequence_kind
             and _tabular_features.has_tabular_feature_schema(manifest_fschema)
         )
+        spec_col_names_raw = _extract_spec_column_names(spec)
+        spec_col_names_set = set(spec_col_names_raw) | set(spec_targets_raw)
+        explicit_payload_keys = ("X_test", "history_tail", "history", "future", "future_covariates", "payload")
 
         if isinstance(payload, Mapping):
-            in_arrays = {}
-            for k, v in payload.items():
-                sk = str(k)
-                if _is_segment_id_key(sk):
-                    if v is not None:
-                        in_arrays[sk] = _coerce_segment_id_array(v)
-                else:
-                    in_arrays[sk] = _coerce_artifact_array(sk, v, preserve_int=is_sandbox_py)
+            is_explicit_payload = (
+                any(k in payload for k in explicit_payload_keys)
+                or ("values" in payload and "values" not in spec_col_names_set)
+                or (not (is_sequence_featurized or is_tabular_featurized) and spec is None)
+            )
+            if is_explicit_payload:
+                in_arrays = {}
+                for k, v in payload.items():
+                    sk = str(k)
+                    if sk in ("history_tail", "history", "values", "payload") and (
+                        (hasattr(v, "columns") and hasattr(v, "to_numpy"))
+                        or _sequence_features._is_records_sequence(v)
+                        or isinstance(v, Mapping)
+                    ):
+                        mat_i, cols_i, seg_i = _sequence_features.extract_history_matrix_and_cols(
+                            v, history_columns=(eff_hist_cols or None), spec=spec
+                        )
+                        in_arrays[sk] = mat_i
+                        if cols_i and not eff_hist_cols:
+                            eff_hist_cols = cols_i
+                        if seg_i is not None and inferred_seg is None:
+                            inferred_seg = seg_i
+                    elif sk in ("future", "future_covariates"):
+                        if v is not None:
+                            fut_i, fcols_i = _sequence_features.extract_future_matrix_and_cols(
+                                v, future_columns=(eff_fut_cols or None), spec=spec
+                            )
+                            if fut_i is not None:
+                                in_arrays[sk] = fut_i
+                                if fcols_i and not eff_fut_cols:
+                                    eff_fut_cols = fcols_i
+                    elif _is_segment_id_key(sk):
+                        if v is not None:
+                            in_arrays[sk] = _coerce_segment_id_array(v)
+                    else:
+                        in_arrays[sk] = _coerce_artifact_array(sk, v, preserve_int=is_sandbox_py)
+            else:
+                mat_d, cols_d, seg_d = _sequence_features.extract_history_matrix_and_cols(
+                    payload, history_columns=(eff_hist_cols or None), spec=spec
+                )
+                in_arrays = {"history_tail": mat_d}
+                if cols_d and not eff_hist_cols:
+                    eff_hist_cols = cols_d
+                if seg_d is not None:
+                    inferred_seg = seg_d
+        elif (hasattr(payload, "columns") and hasattr(payload, "to_numpy")) or _sequence_features._is_records_sequence(
+            payload
+        ):
+            mat_r, cols_r, seg_r = _sequence_features.extract_history_matrix_and_cols(
+                payload, history_columns=(eff_hist_cols or None), spec=spec
+            )
+            if cols_r and not eff_hist_cols:
+                eff_hist_cols = cols_r
+            if seg_r is not None:
+                inferred_seg = seg_r
+            key = (
+                "history_tail"
+                if (is_sequence_kind or is_sequence_featurized or is_tabular_featurized or spec is not None)
+                else "X_test"
+            )
+            in_arrays = {key: mat_r}
         else:
             arr = np.asarray(payload, dtype=np.float64)
-            if manifest_kind.startswith("sequence"):
+            if is_sequence_kind or is_sequence_featurized:
                 key = "history_tail"
             elif is_tabular_featurized:
-                spec_col_names_raw = _extract_spec_column_names(spec)
                 exp_fdim = manifest_fschema.get("feature_dim")
                 looks_prefeaturized = (
-                    not columns
+                    not eff_hist_cols
                     and arr.ndim == 2
                     and isinstance(exp_fdim, int)
                     and exp_fdim > 0
@@ -4510,7 +4579,7 @@ class ModelBroker:
                     and len(spec_targets_raw) != exp_fdim
                 )
                 is_raw_history = not looks_prefeaturized and (
-                    bool(columns)
+                    bool(eff_hist_cols)
                     or arr.ndim == 3
                     or (isinstance(spec, Mapping) and bool(spec.get("targets")))
                 )
@@ -4519,13 +4588,26 @@ class ModelBroker:
                 key = "X_test"
             in_arrays = {key: arr}
 
+        if future is not None and "future" not in in_arrays:
+            fut_kw, fcols_kw = _sequence_features.extract_future_matrix_and_cols(
+                future, future_columns=(eff_fut_cols or None), spec=spec
+            )
+            if fut_kw is not None:
+                in_arrays["future"] = fut_kw
+                if fcols_kw and not eff_fut_cols:
+                    eff_fut_cols = fcols_kw
+        if segment_id is not None and "segment_id" not in in_arrays:
+            in_arrays["segment_id"] = _coerce_segment_id_array(segment_id)
+        elif inferred_seg is not None and "segment_id" not in in_arrays:
+            in_arrays["segment_id"] = inferred_seg
+
         if is_sandbox_py:
             # Track-2 sandbox_py model_def.py indexes arrays via spec["columns"]; never reorder
             # columns to targets-first via _align_target_columns. Preserve exact spec["columns"]
             # order across both history_tail and values (mirroring whichever alias was omitted).
-            spec_col_names = _extract_spec_column_names(spec)
-            if columns:
-                col_list = [str(c) for c in columns]
+            spec_col_names = spec_col_names_raw
+            if eff_hist_cols:
+                col_list = list(eff_hist_cols)
                 if (
                     spec_col_names
                     and len(col_list) == len(spec_col_names)
@@ -4543,27 +4625,33 @@ class ModelBroker:
                 in_arrays["values"] = in_arrays["history_tail"]
             elif "values" in in_arrays and "history_tail" not in in_arrays:
                 in_arrays["history_tail"] = in_arrays["values"]
-            elif columns and "payload" in in_arrays and "history_tail" not in in_arrays and "values" not in in_arrays:
+            elif (
+                eff_hist_cols
+                and "payload" in in_arrays
+                and "history_tail" not in in_arrays
+                and "values" not in in_arrays
+            ):
                 in_arrays["history_tail"] = in_arrays["payload"]
                 in_arrays["values"] = in_arrays["payload"]
-        elif is_tabular_featurized:
-            # Built-in tabular artifacts look up columns by exact name in tabular_features;
-            # preserve caller column ordering (also supporting 3D batched histories & 'values').
-            if columns:
-                aligned_hist_cols = [str(c) for c in columns]
-        elif columns and align_targets:
+        elif is_tabular_featurized or is_sequence_featurized:
+            # Built-in tabular & sequence artifacts look up columns by exact name in
+            # tabular_features / sequence_features; preserve caller column ordering
+            # (also supporting 3D batched histories & 'values').
+            if eff_hist_cols:
+                aligned_hist_cols = list(eff_hist_cols)
+        elif eff_hist_cols and align_targets:
             align_spec = {"targets": align_targets}
             align_keys: list[str] = [k for k in ("history_tail", "history") if k in in_arrays]
             if not align_keys and "payload" in in_arrays and (
-                manifest_kind.startswith("sequence") or bool(manifest_targets)
+                is_sequence_kind or bool(manifest_targets)
             ):
                 align_keys.append("payload")
             for k in align_keys:
-                in_arrays[k] = _align_target_columns(in_arrays[k], columns, align_spec)
+                in_arrays[k] = _align_target_columns(in_arrays[k], eff_hist_cols, align_spec)
                 if not aligned_hist_cols and in_arrays[k].ndim == 2:
-                    aligned_hist_cols, _ = _column_alignment(columns, align_spec, in_arrays[k].shape[1])
-        elif columns:
-            aligned_hist_cols = [str(c) for c in columns]
+                    aligned_hist_cols, _ = _column_alignment(eff_hist_cols, align_spec, in_arrays[k].shape[1])
+        elif eff_hist_cols:
+            aligned_hist_cols = list(eff_hist_cols)
 
         spec_canonical = _normalize_spec_for_cache(spec)
         spec_targets = list(spec.get("targets") or []) if (spec and spec.get("targets")) else None
