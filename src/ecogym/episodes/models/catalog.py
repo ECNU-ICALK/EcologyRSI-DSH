@@ -261,7 +261,8 @@ TRAINER_CATALOG: dict[str, ModelToolSpec] = {
         interface="tabular",
         family="deep_tabular",
         description="Tuned deep tabular MLP regressor via pytabkit (falls back cleanly to PyTorch MLP).",
-        requires_packages=("torch", "pytabkit"),
+        requires_packages=("torch",),
+        optional_packages=("pytabkit",),
         speed_tier="fast (~20-90s)",
     ),
     "patchtst_revin": ModelToolSpec(

@@ -433,14 +433,19 @@ def predict(weights_path, arrays, manifest, spec):
     assert np.allclose(vals, tail), "values and history_tail diverged"
     if "_history_columns" in spec:
         assert list(spec["_history_columns"]) == cols, f"_history_columns={spec['_history_columns']} != {cols}"
-    if "time" in arrays:
-        t_arr = arrays["time"]
-        assert t_arr.dtype == np.int64, f"time dtype corrupted: {t_arr.dtype}"
+    assert "time" in arrays, f"missing time key in {sorted(arrays.keys())}"
+    t_arr = arrays["time"]
+    assert t_arr.dtype == np.int64, f"time dtype corrupted: {t_arr.dtype}"
+    assert t_arr.shape == (vals.shape[0],), f"time shape corrupted: {t_arr.shape}"
+    assert "history_len" in arrays, f"missing history_len key in {sorted(arrays.keys())}"
+    hl_arr = arrays["history_len"]
+    assert hl_arr.dtype == np.int64, f"history_len dtype corrupted: {hl_arr.dtype}"
+    hl_val = int(hl_arr.reshape(-1)[0])
+    if hl_val != vals.shape[0]:
         assert int(t_arr[-1]) == (1 << 58) + 13, f"int64 precision lost: {t_arr[-1]}"
-    if "history_len" in arrays:
-        hl_arr = arrays["history_len"]
-        assert hl_arr.dtype == np.int64, f"history_len dtype corrupted: {hl_arr.dtype}"
-        assert int(hl_arr.reshape(-1)[0]) == 987654321012345, f"history_len value corrupted: {hl_arr}"
+        assert hl_val == 987654321012345, f"history_len value corrupted: {hl_arr}"
+    else:
+        assert int(t_arr[-1]) == vals.shape[0] - 1, f"auto time corrupted: {t_arr[-1]}"
     if "well_idx" in arrays:
         wi = arrays["well_idx"]
         assert wi.dtype == np.int64, f"integer metadata well_idx dtype corrupted: {wi.dtype}"

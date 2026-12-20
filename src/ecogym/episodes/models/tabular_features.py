@@ -478,6 +478,51 @@ def is_constant_zero_target_segment(
     return float(np.std(fin_win)) <= zero_tol
 
 
+def _try_numeric_1d(val: Any) -> np.ndarray | None:
+    if val is None or isinstance(val, (str, bytes, bytearray)):
+        return None
+    val_dtype = getattr(val, "dtype", None)
+    if val_dtype is not None:
+        dt_kind = getattr(val_dtype, "kind", None)
+        dt_str = str(val_dtype).lower()
+        if dt_kind in ("M", "m", "U", "S") or any(
+            tok in dt_str for tok in ("datetime", "timedelta", "period", "string", "category")
+        ):
+            return None
+    if hasattr(val, "to_numpy"):
+        try:
+            raw = np.asarray(val.to_numpy(dtype=np.float64, na_value=np.nan))
+        except (TypeError, ValueError):
+            try:
+                raw = np.asarray(val.to_numpy())
+            except Exception:
+                raw = np.asarray(val)
+    else:
+        raw = np.asarray(val)
+    if raw.dtype.kind in ("M", "m", "U", "S"):
+        return None
+    try:
+        return np.asarray(raw, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+
+
+def _select_dataframe_numeric_cols(df: Any, *, skip_segment_id: bool = True) -> tuple[dict[str, Any], list[str]]:
+    col_map: dict[str, Any] = {str(c): c for c in df.columns}
+    raw_cols = list(col_map.keys())
+    if hasattr(df, "select_dtypes"):
+        try:
+            selected = [
+                str(c)
+                for c in df.select_dtypes(include=[np.number, "bool"]).columns
+                if (not skip_segment_id or str(c) != "segment_id")
+            ]
+            return col_map, selected
+        except Exception:
+            pass
+    return col_map, [c for c in raw_cols if (not skip_segment_id or c != "segment_id")]
+
+
 def _extract_history_matrix_and_cols(
     history: Any,
     *,
@@ -489,39 +534,61 @@ def _extract_history_matrix_and_cols(
     seg_from_hist: np.ndarray | None = None
     if hasattr(history, "columns") and hasattr(history, "to_numpy"):
         seg_from_hist = extract_segment_id(history)
-        raw_cols = [str(c) for c in history.columns]
+        col_map, numeric_cols = _select_dataframe_numeric_cols(history, skip_segment_id=True)
+        raw_cols = list(col_map.keys())
+        numeric_set = set(numeric_cols)
+        target_set = (
+            {str(t) for t in spec["targets"] if str(t) != "segment_id"}
+            if (isinstance(spec, Mapping) and isinstance(spec.get("targets"), (list, tuple)))
+            else set()
+        )
+        allowed_set = numeric_set | (target_set & set(raw_cols))
         if history_columns:
-            cols = [str(c) for c in history_columns]
-            keep = [c for c in cols if c in raw_cols]
+            req = [str(c) for c in history_columns if str(c) != "segment_id"]
+            keep = [c for c in req if c in allowed_set]
             if keep:
-                arr = np.asarray(history[keep].to_numpy(dtype=np.float64, copy=False), dtype=np.float64)
+                arr = np.asarray(
+                    history[[col_map[c] for c in keep]].to_numpy(dtype=np.float64, copy=False),
+                    dtype=np.float64,
+                )
                 return arr, keep, seg_from_hist
-        numeric_cols = raw_cols
-        if hasattr(history, "select_dtypes"):
-            try:
-                sel = [str(c) for c in history.select_dtypes(include=[np.number, "bool"]).columns]
-                if sel:
-                    numeric_cols = sel
-            except Exception:
-                numeric_cols = raw_cols
-        if isinstance(spec, Mapping) and isinstance(spec.get("targets"), (list, tuple)):
-            keep_set = set(numeric_cols) | {str(t) for t in spec["targets"]}
-            cols = [c for c in raw_cols if c in keep_set]
-        else:
-            cols = numeric_cols
-        arr = np.asarray(history[cols].to_numpy(dtype=np.float64, copy=False), dtype=np.float64)
+            if (
+                numeric_cols
+                and len(req) == len(numeric_cols)
+                and all(isinstance(col_map[c], (int, np.integer)) for c in numeric_cols)
+            ):
+                arr = np.asarray(
+                    history[[col_map[c] for c in numeric_cols]].to_numpy(dtype=np.float64, copy=False),
+                    dtype=np.float64,
+                )
+                return arr, req, seg_from_hist
+        cols = [c for c in raw_cols if c in allowed_set]
+        if not cols:
+            n_rows = len(history) if hasattr(history, "__len__") else 0
+            return np.zeros((n_rows, 0), dtype=np.float64), [], seg_from_hist
+        arr = np.asarray(
+            history[[col_map[c] for c in cols]].to_numpy(dtype=np.float64, copy=False),
+            dtype=np.float64,
+        )
         return arr, cols, seg_from_hist
 
     if isinstance(history, Mapping):
         seg_from_hist = extract_segment_id(history)
-        keys = [str(k) for k in history if str(k) != "segment_id"]
+        key_map = {str(k): k for k in history if str(k) != "segment_id"}
         if history_columns:
-            req = [str(c) for c in history_columns if str(c) in history]
-            if req:
-                keys = req
-        cols_arr = [np.asarray(history[k], dtype=np.float64).reshape(-1) for k in keys]
+            req = [str(c) for c in history_columns if str(c) != "segment_id" and str(c) in key_map]
+            cand_keys = req if req else list(key_map.keys())
+        else:
+            cand_keys = list(key_map.keys())
+        valid_keys: list[str] = []
+        cols_arr: list[np.ndarray] = []
+        for sk in cand_keys:
+            vec = _try_numeric_1d(history[key_map[sk]])
+            if vec is not None:
+                valid_keys.append(sk)
+                cols_arr.append(vec)
         mat = np.column_stack(cols_arr) if cols_arr else np.zeros((0, 0), dtype=np.float64)
-        return mat, keys, seg_from_hist
+        return mat, valid_keys, seg_from_hist
 
     arr = np.asarray(history, dtype=np.float64)
     if arr.ndim == 1:
@@ -561,16 +628,54 @@ def _extract_future_matrix_and_cols(
     if future is None:
         return None, []
     if hasattr(future, "columns") and hasattr(future, "to_numpy"):
-        cols = [str(c) for c in future.columns]
-        arr = np.asarray(future.to_numpy(dtype=np.float64, copy=False), dtype=np.float64)
-        return arr, [str(c) for c in future_columns] if future_columns else cols
-    if isinstance(future, Mapping):
-        keys = [str(k) for k in future]
-        if not keys:
+        col_map, numeric_cols = _select_dataframe_numeric_cols(future, skip_segment_id=True)
+        numeric_set = set(numeric_cols)
+        if future_columns:
+            req = [str(c) for c in future_columns if str(c) != "segment_id"]
+            keep = [c for c in req if c in numeric_set]
+            if keep:
+                arr = np.asarray(
+                    future[[col_map[c] for c in keep]].to_numpy(dtype=np.float64, copy=False),
+                    dtype=np.float64,
+                )
+                return (arr if arr.size > 0 else None), (keep if arr.size > 0 else [])
+            if (
+                numeric_cols
+                and len(req) == len(numeric_cols)
+                and all(isinstance(col_map[c], (int, np.integer)) for c in numeric_cols)
+            ):
+                arr = np.asarray(
+                    future[[col_map[c] for c in numeric_cols]].to_numpy(dtype=np.float64, copy=False),
+                    dtype=np.float64,
+                )
+                return (arr if arr.size > 0 else None), (req if arr.size > 0 else [])
+        if not numeric_cols:
             return None, []
-        cols_arr = [np.asarray(future[k], dtype=np.float64).reshape(-1) for k in keys]
+        arr = np.asarray(
+            future[[col_map[c] for c in numeric_cols]].to_numpy(dtype=np.float64, copy=False),
+            dtype=np.float64,
+        )
+        return (arr if arr.size > 0 else None), (numeric_cols if arr.size > 0 else [])
+    if isinstance(future, Mapping):
+        key_map = {str(k): k for k in future if str(k) != "segment_id"}
+        if not key_map:
+            return None, []
+        if future_columns:
+            req = [str(c) for c in future_columns if str(c) != "segment_id" and str(c) in key_map]
+            cand_keys = req if req else list(key_map.keys())
+        else:
+            cand_keys = list(key_map.keys())
+        valid_keys: list[str] = []
+        cols_arr: list[np.ndarray] = []
+        for sk in cand_keys:
+            vec = _try_numeric_1d(future[key_map[sk]])
+            if vec is not None:
+                valid_keys.append(sk)
+                cols_arr.append(vec)
+        if not cols_arr:
+            return None, []
         mat = np.column_stack(cols_arr)
-        return mat, [str(c) for c in future_columns] if future_columns else keys
+        return (mat if mat.size > 0 else None), (valid_keys if mat.size > 0 else [])
     arr = np.asarray(future, dtype=np.float64)
     if arr.size == 0:
         return None, []

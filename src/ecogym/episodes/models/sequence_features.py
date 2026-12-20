@@ -1258,6 +1258,11 @@ def featurize_sequence_inference(
         int(h) for h in (fs.get("trained_horizons") or (1,))
     ]
 
+    has_horizon_spec = bool(
+        (isinstance(spec, Mapping) and spec.get("horizons"))
+        or trained_horizons
+        or fs.get("trained_horizons")
+    )
     if isinstance(spec, Mapping) and spec.get("horizons"):
         eff_horizons = [int(h) for h in spec["horizons"]]
     else:
@@ -1403,11 +1408,15 @@ def featurize_sequence_inference(
                         role_buckets=role_buckets,
                     )
                 else:
-                    h_eff_s = max(
-                        int(fut_o.shape[0]) if (fut_o is not None and fut_o.ndim == 2 and fut_o.shape[0] > 0) else 0,
-                        max_h_req,
-                        trained_max_h,
+                    fut_h = (
+                        int(fut_o.shape[0])
+                        if (fut_o is not None and fut_o.ndim == 2 and fut_o.shape[0] > 0)
+                        else 0
                     )
+                    if fut_h > 0 or has_horizon_spec:
+                        h_eff_s = max(1, fut_h, max_h_req if has_horizon_spec else 0)
+                    else:
+                        h_eff_s = trained_max_h
                     pseudo_3d = _build_causal_pseudo_future_3d(
                         hist_tail,
                         hist_cols,

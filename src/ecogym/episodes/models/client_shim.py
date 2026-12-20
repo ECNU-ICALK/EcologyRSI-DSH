@@ -38,6 +38,7 @@ import sys
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -67,45 +68,297 @@ def _is_judge_mode() -> bool:
     return os.environ.get(JUDGE_RPC_ENV) == "1"
 
 
+_STEP_RE = re.compile(r"^\\s*([0-9]+)\\s*([a-zA-Z]+)\\s*$")
+_STEP_UNITS = {{
+    "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
+    "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
+    "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
+    "d": 86400, "day": 86400, "days": 86400,
+    "w": 604800, "wk": 604800, "wks": 604800, "week": 604800, "weeks": 604800,
+}}
+
+
+def _parse_step_seconds(step: Any) -> int:
+    m = _STEP_RE.match(str(step or "").strip())
+    if m:
+        n_val = int(m.group(1))
+        u_val = _STEP_UNITS.get(m.group(2).lower())
+        if n_val > 0 and u_val:
+            return n_val * u_val
+    return 3600
+
+
+def _extract_dataframe_time_coords(obj: Any, spec: dict[str, Any] | None = None) -> np.ndarray | None:
+    if obj is None or not (hasattr(obj, "columns") and hasattr(obj, "to_numpy")):
+        return None
+    idx = getattr(obj, "index", None)
+    if idx is None:
+        return None
+    dtype = getattr(idx, "dtype", None)
+    is_dt = (
+        (isinstance(dtype, np.dtype) and np.issubdtype(dtype, np.datetime64))
+        or (getattr(dtype, "kind", None) == "M")
+        or ("datetime64" in str(dtype or ""))
+    )
+    dt_s: np.ndarray | None = None
+    if is_dt:
+        if getattr(idx, "tz", None) is not None and hasattr(idx, "tz_convert"):
+            idx = idx.tz_convert("UTC").tz_localize(None)
+        if hasattr(idx, "to_numpy"):
+            dt_s = np.asarray(idx.to_numpy(dtype="datetime64[s]"), dtype=np.int64).reshape(-1)
+        elif hasattr(idx, "asi8"):
+            dt_s = (np.asarray(idx.asi8, dtype=np.int64) // 1_000_000_000).reshape(-1)
+    elif dtype is None and hasattr(idx, "asi8"):
+        dt_s = (np.asarray(idx.asi8, dtype=np.int64) // 1_000_000_000).reshape(-1)
+    if dt_s is None:
+        return None
+    epoch_s = int(np.datetime64("1899-12-30T00:00", "s").astype(np.int64))
+    step_s = _parse_step_seconds(spec.get("step") if isinstance(spec, Mapping) else "1h")
+    return ((dt_s - epoch_s) // step_s).astype(np.int64)
+
+
+def _is_records_sequence(obj: Any) -> bool:
+    return (
+        isinstance(obj, Sequence)
+        and not isinstance(obj, (str, bytes, bytearray, np.ndarray))
+        and len(obj) > 0
+        and isinstance(obj[0], Mapping)
+    )
+
+
+def _try_numeric_1d(val: Any) -> np.ndarray | None:
+    if val is None or isinstance(val, (str, bytes, bytearray)):
+        return None
+    val_dtype = getattr(val, "dtype", None)
+    if val_dtype is not None:
+        dt_kind = getattr(val_dtype, "kind", None)
+        dt_str = str(val_dtype).lower()
+        if dt_kind in ("M", "m", "U", "S") or any(
+            tok in dt_str for tok in ("datetime", "timedelta", "period", "string", "category")
+        ):
+            return None
+    if hasattr(val, "to_numpy"):
+        try:
+            raw = np.asarray(val.to_numpy(dtype=np.float64, na_value=np.nan))
+        except (TypeError, ValueError):
+            try:
+                raw = np.asarray(val.to_numpy())
+            except Exception:
+                raw = np.asarray(val)
+    else:
+        raw = np.asarray(val)
+    if raw.dtype.kind in ("M", "m", "U", "S"):
+        return None
+    try:
+        return np.asarray(raw, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+
+
+def _records_to_matrix_and_cols(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    requested_columns: Sequence[str] | None = None,
+    extract_seg: bool = True,
+) -> tuple[np.ndarray, list[str], np.ndarray | None]:
+    n_rows = len(records)
+    has_seg = extract_seg and any("segment_id" in rec for rec in records if isinstance(rec, Mapping))
+    seg_arr: np.ndarray | None = None
+    if has_seg:
+        raw_seg = [rec.get("segment_id") if isinstance(rec, Mapping) else None for rec in records]
+        seg_arr = _to_segment_id_array(raw_seg)
+        if seg_arr.shape[0] != n_rows:
+            seg_arr = None
+
+    seen: set[str] = set()
+    present_cols: list[str] = []
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            continue
+        for k in rec:
+            sk = str(k)
+            if sk == "segment_id" or sk in seen:
+                continue
+            seen.add(sk)
+            present_cols.append(sk)
+
+    if requested_columns:
+        req = [str(c) for c in requested_columns if str(c) != "segment_id" and str(c) in seen]
+        cols = req if req else present_cols
+    else:
+        cols = present_cols
+
+    if not cols:
+        return np.zeros((n_rows, 0), dtype=np.float64), [], seg_arr
+
+    numeric_cols: list[str] = []
+    col_arrays: list[np.ndarray] = []
+    for col in cols:
+        vec = np.full(n_rows, np.nan, dtype=np.float64)
+        any_valid = False
+        any_non_numeric = False
+        for ri, rec in enumerate(records):
+            if not isinstance(rec, Mapping) or col not in rec:
+                continue
+            val = rec[col]
+            if val is None:
+                continue
+            if isinstance(val, (bool, np.bool_)):
+                vec[ri] = 1.0 if val else 0.0
+                any_valid = True
+                continue
+            if isinstance(val, (np.datetime64, np.timedelta64, bytes, bytearray)):
+                any_non_numeric = True
+                continue
+            try:
+                fv = float(val)
+                vec[ri] = fv
+                if math.isfinite(fv):
+                    any_valid = True
+            except (TypeError, ValueError):
+                any_non_numeric = True
+        if any_valid or not any_non_numeric:
+            numeric_cols.append(col)
+            col_arrays.append(vec)
+
+    if not col_arrays:
+        return np.zeros((n_rows, 0), dtype=np.float64), [], seg_arr
+    return np.column_stack(col_arrays), numeric_cols, seg_arr
+
+
 def _to_numeric_matrix_with_cols(
     obj: Any,
     spec: dict[str, Any] | None = None,
     *,
     align_targets: bool = True,
+    requested_columns: Sequence[str] | None = None,
 ) -> tuple[np.ndarray, list[str]]:
     if isinstance(obj, np.ndarray):
         arr = obj.astype(np.float64, copy=False)
-        return (arr[:, None] if arr.ndim == 1 else arr), []
+        cols_out = [str(c) for c in requested_columns] if requested_columns else []
+        return (arr[:, None] if arr.ndim == 1 else arr), cols_out
+    if _is_records_sequence(obj):
+        mat, cols_out, _ = _records_to_matrix_and_cols(
+            obj, requested_columns=requested_columns, extract_seg=False
+        )
+        if (
+            align_targets
+            and not requested_columns
+            and spec
+            and isinstance(spec.get("targets"), (list, tuple))
+            and cols_out
+        ):
+            targets = [str(t) for t in spec["targets"] if str(t) in cols_out]
+            rest = [c for c in cols_out if c not in targets]
+            ordered = targets + rest
+            if ordered != cols_out:
+                cidx = {{c: i for i, c in enumerate(cols_out)}}
+                mat = mat[:, [cidx[c] for c in ordered]]
+                cols_out = ordered
+        return mat, cols_out
     if hasattr(obj, "columns") and hasattr(obj, "to_numpy"):
-        cols = [str(c) for c in obj.columns]
-        numeric_cols = cols
+        col_map = {{str(c): c for c in obj.columns}}
+        raw_cols = list(col_map.keys())
+        numeric_cols = [c for c in raw_cols if c != "segment_id"]
         if hasattr(obj, "select_dtypes"):
             try:
-                selected = [str(c) for c in obj.select_dtypes(include=[np.number, "bool"]).columns]
-                if selected:
-                    numeric_cols = selected
+                numeric_cols = [
+                    str(c)
+                    for c in obj.select_dtypes(include=[np.number, "bool"]).columns
+                    if str(c) != "segment_id"
+                ]
             except Exception:
-                numeric_cols = cols
+                numeric_cols = [c for c in raw_cols if c != "segment_id"]
+        numeric_set = set(numeric_cols)
+        target_set = (
+            {{str(t) for t in spec["targets"] if str(t) != "segment_id"}}
+            if (spec and isinstance(spec.get("targets"), (list, tuple)))
+            else set()
+        )
+        allowed_set = numeric_set | (target_set & set(raw_cols))
+        if requested_columns:
+            req = [str(c) for c in requested_columns if str(c) != "segment_id"]
+            keep = [c for c in req if c in allowed_set]
+            if keep:
+                return (
+                    np.asarray(
+                        obj[[col_map[c] for c in keep]].to_numpy(dtype=np.float64, copy=False),
+                        dtype=np.float64,
+                    ),
+                    keep,
+                )
+            if (
+                numeric_cols
+                and len(req) == len(numeric_cols)
+                and all(isinstance(col_map[c], (int, np.integer)) for c in numeric_cols)
+            ):
+                return (
+                    np.asarray(
+                        obj[[col_map[c] for c in numeric_cols]].to_numpy(dtype=np.float64, copy=False),
+                        dtype=np.float64,
+                    ),
+                    req,
+                )
         if spec and isinstance(spec.get("targets"), (list, tuple)):
             if align_targets:
-                targets = [t for t in spec["targets"] if t in cols]
+                targets = [str(t) for t in spec["targets"] if str(t) in allowed_set]
                 rest = [c for c in numeric_cols if c not in targets]
                 ordered = targets + rest
-                return np.asarray(obj[ordered].to_numpy(dtype=np.float64, copy=False), dtype=np.float64), ordered
-            keep_set = set(numeric_cols) | {{str(t) for t in spec["targets"]}}
-            preserved = [c for c in cols if c in keep_set]
-            return np.asarray(obj[preserved].to_numpy(dtype=np.float64, copy=False), dtype=np.float64), preserved
-        return np.asarray(obj[numeric_cols].to_numpy(dtype=np.float64, copy=False), dtype=np.float64), numeric_cols
-    if isinstance(obj, dict):
-        keys = [str(k) for k in obj.keys()]
-        if align_targets and spec and isinstance(spec.get("targets"), (list, tuple)):
-            targets = [t for t in spec["targets"] if t in keys]
-            rest = [k for k in keys if k not in targets]
-            keys = targets + rest
-        cols_arr = [np.asarray(obj[k], dtype=np.float64).reshape(-1) for k in keys]
-        return np.column_stack(cols_arr), keys
+                if not ordered:
+                    n_rows = len(obj) if hasattr(obj, "__len__") else 0
+                    return np.zeros((n_rows, 0), dtype=np.float64), []
+                return (
+                    np.asarray(
+                        obj[[col_map[c] for c in ordered]].to_numpy(dtype=np.float64, copy=False),
+                        dtype=np.float64,
+                    ),
+                    ordered,
+                )
+            preserved = [c for c in raw_cols if c in allowed_set]
+            if not preserved:
+                n_rows = len(obj) if hasattr(obj, "__len__") else 0
+                return np.zeros((n_rows, 0), dtype=np.float64), []
+            return (
+                np.asarray(
+                    obj[[col_map[c] for c in preserved]].to_numpy(dtype=np.float64, copy=False),
+                    dtype=np.float64,
+                ),
+                preserved,
+            )
+        if not numeric_cols:
+            n_rows = len(obj) if hasattr(obj, "__len__") else 0
+            return np.zeros((n_rows, 0), dtype=np.float64), []
+        return (
+            np.asarray(
+                obj[[col_map[c] for c in numeric_cols]].to_numpy(dtype=np.float64, copy=False),
+                dtype=np.float64,
+            ),
+            numeric_cols,
+        )
+    if isinstance(obj, Mapping):
+        key_map = {{str(k): k for k in obj.keys() if str(k) != "segment_id"}}
+        if requested_columns:
+            req = [str(c) for c in requested_columns if str(c) != "segment_id" and str(c) in key_map]
+            cand_keys = req if req else list(key_map.keys())
+        else:
+            cand_keys = list(key_map.keys())
+            if align_targets and spec and isinstance(spec.get("targets"), (list, tuple)):
+                targets = [str(t) for t in spec["targets"] if str(t) in cand_keys]
+                rest = [k for k in cand_keys if k not in targets]
+                cand_keys = targets + rest
+        valid_keys: list[str] = []
+        cols_arr: list[np.ndarray] = []
+        for sk in cand_keys:
+            vec = _try_numeric_1d(obj[key_map[sk]])
+            if vec is not None:
+                valid_keys.append(sk)
+                cols_arr.append(vec)
+        if not cols_arr:
+            return np.zeros((0, 0), dtype=np.float64), []
+        return np.column_stack(cols_arr), valid_keys
     arr = np.asarray(obj, dtype=np.float64)
-    return (arr[:, None] if arr.ndim == 1 else arr), []
+    cols_out = [str(c) for c in requested_columns] if requested_columns else []
+    return (arr[:, None] if arr.ndim == 1 else arr), cols_out
 
 
 def _to_numeric_matrix(obj: Any, spec: dict[str, Any] | None = None) -> np.ndarray:
@@ -121,14 +374,29 @@ def _to_array(obj: Any) -> np.ndarray:
     return np.asarray(obj, dtype=np.float64)
 
 
-def _to_future_array_with_cols(obj: Any) -> tuple[np.ndarray, list[str]]:
+def _to_future_array_with_cols(
+    obj: Any,
+    *,
+    requested_columns: Sequence[str] | None = None,
+) -> tuple[np.ndarray, list[str]]:
     if isinstance(obj, np.ndarray):
-        return obj.astype(np.float64, copy=False), []
-    if hasattr(obj, "columns") and hasattr(obj, "to_numpy"):
-        return _to_numeric_matrix_with_cols(obj)
-    if isinstance(obj, dict):
-        return _to_numeric_matrix_with_cols(obj)
-    return np.asarray(obj, dtype=np.float64), []
+        return (
+            obj.astype(np.float64, copy=False),
+            [str(c) for c in requested_columns] if requested_columns else [],
+        )
+    if _is_records_sequence(obj):
+        mat, cols_out, _ = _records_to_matrix_and_cols(
+            obj, requested_columns=requested_columns, extract_seg=False
+        )
+        return mat, cols_out
+    if (hasattr(obj, "columns") and hasattr(obj, "to_numpy")) or isinstance(obj, Mapping):
+        return _to_numeric_matrix_with_cols(
+            obj, align_targets=False, requested_columns=requested_columns
+        )
+    return (
+        np.asarray(obj, dtype=np.float64),
+        [str(c) for c in requested_columns] if requested_columns else [],
+    )
 
 
 _INT64_MIN_F = -9223372036854775808.0
@@ -150,7 +418,7 @@ def _is_segment_id_key(key: str) -> bool:
 
 
 def _is_int_meta_key(key: str) -> bool:
-    return key in ("time", "history_len") or key.startswith(("time_", "history_len_"))
+    return key in ("time", "history_len", "_ecogym_inferred_time") or key.startswith(("time_", "history_len_"))
 
 
 def _raw_array(obj: Any) -> np.ndarray:
@@ -645,9 +913,8 @@ def fit_sequence(
     if hist_cols:
         payload["history_columns"] = hist_cols
     if future is not None:
-        fut_arr, inferred_fut_cols = _to_future_array_with_cols(future)
+        fut_arr, eff_fut_cols = _to_future_array_with_cols(future, requested_columns=future_columns)
         arrays["future"] = fut_arr
-        eff_fut_cols = [str(c) for c in (future_columns or inferred_fut_cols)]
         if eff_fut_cols:
             payload["future_columns"] = eff_fut_cols
     elif future_columns:
@@ -677,9 +944,8 @@ def predict_sequence(
     if hist_cols:
         payload["history_columns"] = hist_cols
     if future is not None:
-        fut_arr, inferred_fut_cols = _to_future_array_with_cols(future)
+        fut_arr, eff_fut_cols = _to_future_array_with_cols(future, requested_columns=future_columns)
         arrays["future"] = fut_arr
-        eff_fut_cols = [str(c) for c in (future_columns or inferred_fut_cols)]
         if eff_fut_cols:
             payload["future_columns"] = eff_fut_cols
     elif future_columns:
@@ -748,6 +1014,13 @@ def predict_custom_model(
 def _extract_embedded_segment_id(obj: Any, expected_len: int | None = None) -> np.ndarray | None:
     if obj is None:
         return None
+    if _is_records_sequence(obj):
+        if any("segment_id" in rec for rec in obj if isinstance(rec, Mapping)):
+            raw_seg = [rec.get("segment_id") if isinstance(rec, Mapping) else None for rec in obj]
+            seg = _to_segment_id_array(raw_seg)
+            if expected_len is None or seg.shape[0] == expected_len:
+                return seg
+        return None
     attrs = getattr(obj, "attrs", None)
     if isinstance(attrs, dict) and attrs.get("segment_id") is not None:
         seg = _to_segment_id_array(attrs["segment_id"])
@@ -760,7 +1033,7 @@ def _extract_embedded_segment_id(obj: Any, expected_len: int | None = None) -> n
                 return seg
         except Exception:
             return None
-    if isinstance(obj, dict) and "segment_id" in obj and obj["segment_id"] is not None:
+    if isinstance(obj, Mapping) and "segment_id" in obj and obj["segment_id"] is not None:
         seg = _to_segment_id_array(obj["segment_id"])
         if expected_len is None or seg.shape[0] == expected_len:
             return seg
@@ -792,7 +1065,8 @@ def predict_artifact(
     hist_cols: list[str] = []
     fut_cols: list[str] = []
     inferred_seg: np.ndarray | None = None
-    if isinstance(payload, dict):
+    inferred_time: np.ndarray | None = None
+    if isinstance(payload, Mapping):
         if not payload:
             raise ModelToolError("predict_artifact payload dict must not be empty")
         is_explicit_payload = any(k in payload for k in _explicit_keys) or (
@@ -802,25 +1076,26 @@ def predict_artifact(
             arrays = {{}}
             for k, v in payload.items():
                 sk = str(k)
-                if sk in ("history", "history_tail", "values") and (
-                    (hasattr(v, "columns") and hasattr(v, "to_numpy")) or isinstance(v, dict)
+                if sk in ("history", "history_tail", "values", "payload") and (
+                    (hasattr(v, "columns") and hasattr(v, "to_numpy"))
+                    or _is_records_sequence(v)
+                    or isinstance(v, Mapping)
                 ):
-                    mat, cols = _to_numeric_matrix_with_cols(v, spec, align_targets=False)
+                    mat, cols = _to_numeric_matrix_with_cols(
+                        v, spec, align_targets=False, requested_columns=history_columns
+                    )
                     arrays[sk] = mat
                     if cols and not hist_cols:
                         hist_cols = cols
                     if inferred_seg is None:
                         inferred_seg = _extract_embedded_segment_id(v, expected_len=int(mat.shape[0]))
-                elif sk == "payload" and hasattr(v, "columns") and hasattr(v, "to_numpy"):
-                    mat, cols = _to_numeric_matrix_with_cols(v, spec, align_targets=False)
-                    arrays[sk] = mat
-                    if cols and not hist_cols:
-                        hist_cols = cols
-                    if inferred_seg is None:
-                        inferred_seg = _extract_embedded_segment_id(v, expected_len=int(mat.shape[0]))
+                    if inferred_time is None:
+                        t_df = _extract_dataframe_time_coords(v, spec)
+                        if t_df is not None and t_df.shape[0] == int(mat.shape[0]):
+                            inferred_time = t_df
                 elif sk in ("future", "future_covariates"):
                     if v is not None:
-                        fut_arr, cols = _to_future_array_with_cols(v)
+                        fut_arr, cols = _to_future_array_with_cols(v, requested_columns=future_columns)
                         arrays[sk] = fut_arr
                         if cols and not fut_cols:
                             fut_cols = cols
@@ -829,8 +1104,10 @@ def predict_artifact(
                         arrays[sk] = _to_segment_id_array(v)
                 else:
                     arrays[sk] = _to_artifact_array(sk, v)
-        elif spec is not None:
-            mat, hist_cols = _to_numeric_matrix_with_cols(payload, spec, align_targets=False)
+        elif spec is not None or history_columns is not None:
+            mat, hist_cols = _to_numeric_matrix_with_cols(
+                payload, spec, align_targets=False, requested_columns=history_columns
+            )
             arrays = {{"history_tail": mat}}
             inferred_seg = _extract_embedded_segment_id(payload, expected_len=int(mat.shape[0]))
         else:
@@ -840,25 +1117,37 @@ def predict_artifact(
                 if not (_is_segment_id_key(str(k)) and v is None)
             }}
     elif hasattr(payload, "columns") and hasattr(payload, "to_numpy"):
-        mat, hist_cols = _to_numeric_matrix_with_cols(payload, spec, align_targets=False)
+        mat, hist_cols = _to_numeric_matrix_with_cols(
+            payload, spec, align_targets=False, requested_columns=history_columns
+        )
         arrays = {{"history_tail": mat}} if spec is not None else {{"payload": mat}}
         inferred_seg = _extract_embedded_segment_id(payload, expected_len=int(mat.shape[0]))
+        t_df = _extract_dataframe_time_coords(payload, spec)
+        if t_df is not None and t_df.shape[0] == int(mat.shape[0]):
+            inferred_time = t_df
+    elif _is_records_sequence(payload):
+        mat, hist_cols, inferred_seg = _records_to_matrix_and_cols(
+            payload, requested_columns=history_columns, extract_seg=True
+        )
+        arrays = {{"history_tail": mat}} if spec is not None else {{"payload": mat}}
     else:
         arr = _to_array(payload)
         arrays = {{"payload": arr}}
     if future is not None and "future" not in arrays:
-        fut_arr, inferred_fut_cols = _to_future_array_with_cols(future)
+        fut_arr, inferred_fut_cols = _to_future_array_with_cols(future, requested_columns=future_columns)
         arrays["future"] = fut_arr
         if inferred_fut_cols and not fut_cols:
             fut_cols = inferred_fut_cols
-    if history_columns:
+    if history_columns and not hist_cols:
         hist_cols = [str(c) for c in history_columns]
-    if future_columns:
+    if future_columns and not fut_cols:
         fut_cols = [str(c) for c in future_columns]
     if segment_id is not None and "segment_id" not in arrays:
         arrays["segment_id"] = _to_segment_id_array(segment_id)
     elif inferred_seg is not None and "segment_id" not in arrays:
         arrays["segment_id"] = inferred_seg
+    if inferred_time is not None and "time" not in arrays and "_ecogym_inferred_time" not in arrays:
+        arrays["_ecogym_inferred_time"] = inferred_time
     wire: dict[str, Any] = {{"digest": str(digest)}}
     if spec is not None:
         wire["spec"] = dict(spec)

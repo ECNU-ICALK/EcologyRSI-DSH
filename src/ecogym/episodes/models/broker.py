@@ -23,6 +23,7 @@ import io
 import json
 import math
 import os
+import re
 import secrets
 import select
 import shutil
@@ -391,8 +392,57 @@ def _is_segment_id_key(key: str) -> bool:
     return key == "segment_id" or key.startswith("segment_id_")
 
 
+_STEP_RE = re.compile(r"^\s*([0-9]+)\s*([a-zA-Z]+)\s*$")
+_STEP_UNITS: dict[str, int] = {
+    "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
+    "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
+    "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
+    "d": 86400, "day": 86400, "days": 86400,
+    "w": 604800, "wk": 604800, "wks": 604800, "week": 604800, "weeks": 604800,
+}
+
+
+def _parse_step_seconds(step: Any) -> int:
+    m = _STEP_RE.match(str(step or "").strip())
+    if m:
+        n_val = int(m.group(1))
+        u_val = _STEP_UNITS.get(m.group(2).lower())
+        if n_val > 0 and u_val:
+            return n_val * u_val
+    return 3600
+
+
+def _extract_dataframe_time_coords(obj: Any, spec: Mapping[str, Any] | None = None) -> np.ndarray | None:
+    if obj is None or not (hasattr(obj, "columns") and hasattr(obj, "to_numpy")):
+        return None
+    idx = getattr(obj, "index", None)
+    if idx is None:
+        return None
+    dtype = getattr(idx, "dtype", None)
+    is_dt = (
+        (isinstance(dtype, np.dtype) and np.issubdtype(dtype, np.datetime64))
+        or (getattr(dtype, "kind", None) == "M")
+        or ("datetime64" in str(dtype or ""))
+    )
+    dt_s: np.ndarray | None = None
+    if is_dt:
+        if getattr(idx, "tz", None) is not None and hasattr(idx, "tz_convert"):
+            idx = idx.tz_convert("UTC").tz_localize(None)
+        if hasattr(idx, "to_numpy"):
+            dt_s = np.asarray(idx.to_numpy(dtype="datetime64[s]"), dtype=np.int64).reshape(-1)
+        elif hasattr(idx, "asi8"):
+            dt_s = (np.asarray(idx.asi8, dtype=np.int64) // 1_000_000_000).reshape(-1)
+    elif dtype is None and hasattr(idx, "asi8"):
+        dt_s = (np.asarray(idx.asi8, dtype=np.int64) // 1_000_000_000).reshape(-1)
+    if dt_s is None:
+        return None
+    epoch_s = int(np.datetime64("1899-12-30T00:00", "s").astype(np.int64))
+    step_s = _parse_step_seconds(spec.get("step") if isinstance(spec, Mapping) else "1h")
+    return ((dt_s - epoch_s) // step_s).astype(np.int64)
+
+
 def _is_int_meta_key(key: str) -> bool:
-    return key in ("time", "history_len") or key.startswith(("time_", "history_len_"))
+    return key in ("time", "history_len", "_ecogym_inferred_time") or key.startswith(("time_", "history_len_"))
 
 
 def _coerce_int_meta_array(raw: Any) -> np.ndarray:
@@ -4483,6 +4533,7 @@ class ModelBroker:
         eff_hist_cols = [str(c) for c in (columns or ())]
         eff_fut_cols = [str(c) for c in (future_columns or ())]
         inferred_seg: np.ndarray | None = None
+        inferred_time: np.ndarray | None = None
         aligned_hist_cols: list[str] = []
         is_sequence_kind = manifest_kind.startswith("sequence") or (
             manifest_trainer in _sequence_features.BUILTIN_SEQUENCE_TRAINERS
@@ -4520,10 +4571,14 @@ class ModelBroker:
                             v, history_columns=(eff_hist_cols or None), spec=spec
                         )
                         in_arrays[sk] = mat_i
-                        if cols_i and not eff_hist_cols:
+                        if cols_i:
                             eff_hist_cols = cols_i
                         if seg_i is not None and inferred_seg is None:
                             inferred_seg = seg_i
+                        if inferred_time is None:
+                            t_df = _extract_dataframe_time_coords(v, spec)
+                            if t_df is not None and t_df.shape[0] == int(mat_i.shape[0]):
+                                inferred_time = t_df
                     elif sk in ("future", "future_covariates"):
                         if v is not None:
                             fut_i, fcols_i = _sequence_features.extract_future_matrix_and_cols(
@@ -4531,7 +4586,7 @@ class ModelBroker:
                             )
                             if fut_i is not None:
                                 in_arrays[sk] = fut_i
-                                if fcols_i and not eff_fut_cols:
+                                if fcols_i:
                                     eff_fut_cols = fcols_i
                     elif _is_segment_id_key(sk):
                         if v is not None:
@@ -4543,7 +4598,7 @@ class ModelBroker:
                     payload, history_columns=(eff_hist_cols or None), spec=spec
                 )
                 in_arrays = {"history_tail": mat_d}
-                if cols_d and not eff_hist_cols:
+                if cols_d:
                     eff_hist_cols = cols_d
                 if seg_d is not None:
                     inferred_seg = seg_d
@@ -4553,10 +4608,13 @@ class ModelBroker:
             mat_r, cols_r, seg_r = _sequence_features.extract_history_matrix_and_cols(
                 payload, history_columns=(eff_hist_cols or None), spec=spec
             )
-            if cols_r and not eff_hist_cols:
+            if cols_r:
                 eff_hist_cols = cols_r
             if seg_r is not None:
                 inferred_seg = seg_r
+            t_df = _extract_dataframe_time_coords(payload, spec)
+            if t_df is not None and t_df.shape[0] == int(mat_r.shape[0]):
+                inferred_time = t_df
             key = (
                 "history_tail"
                 if (is_sequence_kind or is_sequence_featurized or is_tabular_featurized or spec is not None)
@@ -4588,13 +4646,17 @@ class ModelBroker:
                 key = "X_test"
             in_arrays = {key: arr}
 
+        shim_inferred_time = in_arrays.pop("_ecogym_inferred_time", None)
+        if inferred_time is None and shim_inferred_time is not None:
+            inferred_time = _coerce_int_meta_array(shim_inferred_time).reshape(-1)
+
         if future is not None and "future" not in in_arrays:
             fut_kw, fcols_kw = _sequence_features.extract_future_matrix_and_cols(
                 future, future_columns=(eff_fut_cols or None), spec=spec
             )
             if fut_kw is not None:
                 in_arrays["future"] = fut_kw
-                if fcols_kw and not eff_fut_cols:
+                if fcols_kw:
                     eff_fut_cols = fcols_kw
         if segment_id is not None and "segment_id" not in in_arrays:
             in_arrays["segment_id"] = _coerce_segment_id_array(segment_id)
@@ -4604,7 +4666,8 @@ class ModelBroker:
         if is_sandbox_py:
             # Track-2 sandbox_py model_def.py indexes arrays via spec["columns"]; never reorder
             # columns to targets-first via _align_target_columns. Preserve exact spec["columns"]
-            # order across both history_tail and values (mirroring whichever alias was omitted).
+            # order across both history_tail and values (mirroring whichever alias was omitted),
+            # and enforce the documented time/history_len/context_length/control_blind contract.
             spec_col_names = spec_col_names_raw
             if eff_hist_cols:
                 col_list = list(eff_hist_cols)
@@ -4615,7 +4678,7 @@ class ModelBroker:
                     and set(col_list) == set(spec_col_names)
                 ):
                     if col_list != spec_col_names:
-                        for k in ("history_tail", "history", "values", "payload"):
+                        for k in ("history_tail", "history", "values", "payload", "X_test"):
                             if k in in_arrays and in_arrays[k].ndim == 2 and in_arrays[k].shape[1] == len(col_list):
                                 in_arrays[k] = _align_columns_to_order(in_arrays[k], col_list, spec_col_names)
                     aligned_hist_cols = list(spec_col_names)
@@ -4626,13 +4689,83 @@ class ModelBroker:
             elif "values" in in_arrays and "history_tail" not in in_arrays:
                 in_arrays["history_tail"] = in_arrays["values"]
             elif (
-                eff_hist_cols
-                and "payload" in in_arrays
+                "payload" in in_arrays
                 and "history_tail" not in in_arrays
                 and "values" not in in_arrays
+                and in_arrays["payload"].ndim == 2
             ):
                 in_arrays["history_tail"] = in_arrays["payload"]
                 in_arrays["values"] = in_arrays["payload"]
+            elif (
+                "X_test" in in_arrays
+                and "history_tail" not in in_arrays
+                and "values" not in in_arrays
+                and in_arrays["X_test"].ndim == 2
+            ):
+                in_arrays["history_tail"] = in_arrays["X_test"]
+                in_arrays["values"] = in_arrays["X_test"]
+
+            hist_ref = in_arrays.get("history_tail")
+            if hist_ref is None:
+                hist_ref = in_arrays.get("values")
+            orig_len = int(hist_ref.shape[0]) if (hist_ref is not None and hist_ref.ndim >= 1) else 0
+            if hist_ref is not None:
+                if "history_len" not in in_arrays:
+                    in_arrays["history_len"] = np.array([orig_len], dtype=np.int64)
+                if "time" not in in_arrays:
+                    if inferred_time is not None and inferred_time.shape[0] == orig_len:
+                        in_arrays["time"] = np.asarray(inferred_time, dtype=np.int64).reshape(-1)
+                    else:
+                        hl_arr = np.asarray(in_arrays["history_len"]).reshape(-1)
+                        total_len = int(hl_arr[0]) if hl_arr.size > 0 else orig_len
+                        start_t = max(0, total_len - orig_len)
+                        in_arrays["time"] = np.arange(start_t, start_t + orig_len, dtype=np.int64)
+
+            raw_ctx = manifest_fschema.get("context_length", manifest_cfg.get("context_length"))
+            ctx_len = (
+                int(raw_ctx)
+                if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0
+                else 0
+            )
+            if ctx_len > 0 and orig_len > ctx_len:
+                for tk in ("history_tail", "values", "history", "payload", "X_test", "time", "segment_id"):
+                    if tk in in_arrays and in_arrays[tk].ndim >= 1 and in_arrays[tk].shape[0] == orig_len:
+                        in_arrays[tk] = in_arrays[tk][-ctx_len:]
+
+            is_sb_control_blind = bool(
+                manifest_fschema.get("control_blind")
+                or manifest_cfg.get("control_blind")
+                or manifest.get("control_blind")
+            )
+            if is_sb_control_blind:
+                froles = _tabular_features.task_future_roles(spec)
+                fcols_cb = list(eff_fut_cols)
+                if not fcols_cb and isinstance(spec, Mapping):
+                    fcols_cb = [str(c) for c in (spec.get("known_future_columns") or ())]
+                    if not fcols_cb:
+                        fcols_cb = [
+                            str(e["name"])
+                            for e in (spec.get("known_future_specs") or ())
+                            if isinstance(e, Mapping) and e.get("name")
+                        ]
+                act_idx_cb = [
+                    ci
+                    for ci, fc in enumerate(fcols_cb)
+                    if _tabular_features.canonical_role_bucket(froles.get(fc)) == "action"
+                ]
+                if act_idx_cb:
+                    for fk in ("future", "future_covariates"):
+                        if fk in in_arrays:
+                            farr_cb = np.array(in_arrays[fk], dtype=np.float64, copy=True)
+                            if farr_cb.ndim >= 2:
+                                for ci in act_idx_cb:
+                                    if ci < farr_cb.shape[-1]:
+                                        farr_cb[..., ci] = np.where(
+                                            np.isfinite(farr_cb[..., ci]), 0.0, farr_cb[..., ci]
+                                        )
+                                in_arrays[fk] = farr_cb
+                            elif farr_cb.ndim == 1 and 0 in act_idx_cb:
+                                in_arrays[fk] = np.where(np.isfinite(farr_cb), 0.0, farr_cb)
         elif is_tabular_featurized or is_sequence_featurized:
             # Built-in tabular & sequence artifacts look up columns by exact name in
             # tabular_features / sequence_features; preserve caller column ordering
