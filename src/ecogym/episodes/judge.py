@@ -30,6 +30,7 @@ import os
 import queue
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -58,7 +59,16 @@ from ..protocol.views import SealedAccess, open_stage
 from ..solvers.base import Genome
 from .agent import Cancelled
 from .governor import SlotCancelled, judge_governor
-from .sandbox import Runtime, confine_program, prepare_workspace_tree, scratch_root, thread_limits
+from .sandbox import (
+    Runtime,
+    confine_program,
+    prepare_workspace_fd,
+    prepare_workspace_tree,
+    scratch_root,
+    thread_limits,
+)
+
+_ORIG_PREPARE_WORKSPACE_TREE = prepare_workspace_tree
 
 JUDGE_PROTOCOL = "causal_stream/2"
 JUDGE_PROTOCOL_MODELS = "causal_stream/3"
@@ -872,24 +882,104 @@ def _fresh_copy(source: Path, target: Path) -> None:
                 shutil.copyfile(path, target / relative / name)
 
 
-def _prepare_ipc_file(ipc_dir: Path, filename: Any) -> Path | None:
+def _is_valid_ipc_dir(ipc_dir: Path, expected_ipc: Path | None = None) -> bool:
+    """Return True iff ``ipc_dir`` is a non-symlink directory matching ``expected_ipc`` (when given)."""
+
+    try:
+        if ipc_dir.is_symlink():
+            return False
+        if expected_ipc is not None and expected_ipc.is_symlink():
+            return False
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        dir_fd = os.open(ipc_dir, dir_flags)
+        try:
+            dir_st = os.fstat(dir_fd)
+            if not stat.S_ISDIR(dir_st.st_mode):
+                return False
+            if expected_ipc is not None:
+                if ipc_dir.resolve() != expected_ipc:
+                    return False
+                exp_st = expected_ipc.lstat()
+                if not stat.S_ISDIR(exp_st.st_mode):
+                    return False
+                if (dir_st.st_dev, dir_st.st_ino) != (exp_st.st_dev, exp_st.st_ino):
+                    return False
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+        return True
+    except OSError:
+        return False
+
+
+def _prepare_ipc_file(ipc_dir: Path, filename: Any, *, expected_ipc: Path | None = None) -> Path | None:
     """Prepare sandbox ownership/permissions on a single host-written IPC file without walking ``ipc_dir``."""
 
     if not isinstance(filename, str):
         return None
     clean = filename.strip()
-    if not clean or "/" in clean or "\\" in clean or ".." in clean:
+    if not clean or clean in (".", "..") or "/" in clean or "\\" in clean or ".." in clean or "\x00" in clean:
         return None
-    base = ipc_dir.resolve()
-    target = (base / clean).resolve()
-    if target.parent != base or target.is_symlink() or not target.is_file():
+    if ipc_dir.is_symlink() or (expected_ipc is not None and expected_ipc.is_symlink()):
         return None
-    prepare_workspace_tree(target)
-    with contextlib.suppress(OSError):
-        mode = target.lstat().st_mode
-        if (mode & 0o644) != 0o644:
-            os.chmod(target, (mode & 0o777) | 0o644)
-    return target
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    file_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        dir_fd = os.open(ipc_dir, dir_flags)
+    except OSError:
+        return None
+    try:
+        dir_st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dir_st.st_mode):
+            return None
+        base = ipc_dir.resolve()
+        if expected_ipc is not None:
+            if base != expected_ipc:
+                return None
+            exp_st = expected_ipc.lstat()
+            if not stat.S_ISDIR(exp_st.st_mode) or (dir_st.st_dev, dir_st.st_ino) != (exp_st.st_dev, exp_st.st_ino):
+                return None
+        try:
+            fd = os.open(clean, file_flags, dir_fd=dir_fd)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            target = base / clean
+            if prepare_workspace_tree is _ORIG_PREPARE_WORKSPACE_TREE:
+                prepare_workspace_fd(fd)
+            else:
+                prepare_workspace_tree(target)
+            mode = stat.S_IMODE(st.st_mode)
+            if (mode & 0o644) != 0o644:
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, mode | 0o644)
+            return target
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    except OSError:
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(dir_fd)
 
 
 def _execute_judge_tool_call(
@@ -899,6 +989,7 @@ def _execute_judge_tool_call(
     request: dict[str, Any],
     session_id: str,
     ipc_dir: Path,
+    expected_ipc: Path | None = None,
     stream: Stream,
     step: str,
     spec: dict[str, Any],
@@ -911,6 +1002,8 @@ def _execute_judge_tool_call(
 ) -> dict[str, Any]:
     if broker is None:
         return {"ok": False, "error": "model broker is unavailable"}
+    if not _is_valid_ipc_dir(ipc_dir, expected_ipc):
+        return {"ok": False, "error": "judge IPC directory is invalid or was replaced"}
     method = str(request.get("method") or "").strip()
     raw_payload = request.get("payload")
     payload = raw_payload if isinstance(raw_payload, dict) else {}
@@ -992,6 +1085,7 @@ class _JudgeSession:
         self.models_active = bool(model_context is not None and getattr(model_context, "enabled", False))
         self.protocol = judge_protocol_for(self.models_active)
         self.ipc_dir: Path | None = None
+        self.expected_ipc_dir: Path | None = None
         self.broker: Any = None
         self.session_id: str | None = None
         self.tool_call_limit = DEFAULT_TOOL_CALL_SECONDS
@@ -1009,7 +1103,10 @@ class _JudgeSession:
 
             install_judge_shim(run_dir)
             self.ipc_dir = run_dir / IPC_DIRNAME
+            if self.ipc_dir.is_symlink():
+                self.ipc_dir.unlink()
             self.ipc_dir.mkdir(parents=True, exist_ok=True)
+            self.expected_ipc_dir = run_dir.resolve() / IPC_DIRNAME
             env[JUDGE_RPC_ENV] = "1"
             env[JUDGE_IPC_DIR_ENV] = str(self.ipc_dir)
             self.session_id = f"{session_prefix}-{uuid.uuid4().hex[:12]}"
@@ -1058,6 +1155,7 @@ class _JudgeSession:
 
         self.status = "ok"
         self.model_tool_seconds = 0.0
+        self.slot_wait_seconds = 0.0
         self.model_cache_hits = 0
         self.model_cache_misses = 0
         self.model_tool_error_count = 0
@@ -1142,7 +1240,7 @@ class _JudgeSession:
             )
         if self.status == "cancelled":
             raise Cancelled("judging was cancelled")
-        total_seconds = time.monotonic() - self.started
+        total_seconds = max(0.0, (time.monotonic() - self.started) - self.slot_wait_seconds)
         python_seconds = max(0.0, total_seconds - self.model_tool_seconds)
         return total_seconds, python_seconds, _tail(self.stderr)
 
@@ -1176,6 +1274,31 @@ def _await_predictor_reply(
             }):
                 return None
             continue
+        expected_ipc = getattr(session, "expected_ipc_dir", None)
+        if (isinstance(session, _JudgeSession) or hasattr(session, "expected_ipc_dir")) and (
+            expected_ipc is None or not _is_valid_ipc_dir(session.ipc_dir, expected_ipc)
+        ):
+            err_msg = "judge IPC directory is invalid or was replaced"
+            req_method_bad = str(msg.get("method") or "").strip()
+            session.model_tool_error_count = int(getattr(session, "model_tool_error_count", 0)) + 1
+            labeled_bad = f"{req_method_bad}: {err_msg}" if req_method_bad else err_msg
+            compact_bad = " ".join(labeled_bad.split())[:MAX_MODEL_TOOL_ERROR_LEN]
+            session.last_model_tool_error = compact_bad
+            errs_list = getattr(session, "model_tool_errors", None)
+            if (
+                isinstance(errs_list, list)
+                and compact_bad not in errs_list
+                and len(errs_list) < MAX_MODEL_TOOL_ERRORS
+            ):
+                errs_list.append(compact_bad)
+            if not session.program.send({
+                "op": "tool_result",
+                "call_id": msg.get("call_id"),
+                "ok": False,
+                "error": err_msg,
+            }):
+                return None
+            continue
         tc_started = time.monotonic()
         req_method = str(msg.get("method") or "").strip()
         req_payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
@@ -1198,34 +1321,43 @@ def _await_predictor_reply(
             extra_kwargs["stage_future_override"] = session.active_stage_future
             extra_kwargs["stage_values_override"] = session.active_stage_values
             extra_kwargs["probe_positions"] = session.active_probe_positions
+        call_done: float | None = None
         try:
             with judge_governor().yield_slot(cancel=session.cancel):
-                response = _execute_judge_tool_call(
-                    broker=session.broker,
-                    model_context=session.model_context,
-                    request=msg,
-                    session_id=session.session_id,
-                    ipc_dir=session.ipc_dir,
-                    stream=session.stream,
-                    step=session.step,
-                    spec=session.spec,
-                    position=position,
-                    timeout=call_timeout,
-                    cancel=session.cancel,
-                    **extra_kwargs,
-                )
-                # Pause wall-clock watchdog while waiting to re-acquire the host judge CPU slot
-                # in yield_slot.__exit__() (cancel is still polled every 0.2s; finally restores limit[0]).
-                session.limit[0] = float("inf")
+                try:
+                    response = _execute_judge_tool_call(
+                        broker=session.broker,
+                        model_context=session.model_context,
+                        request=msg,
+                        session_id=session.session_id,
+                        ipc_dir=session.ipc_dir,
+                        expected_ipc=expected_ipc,
+                        stream=session.stream,
+                        step=session.step,
+                        spec=session.spec,
+                        position=position,
+                        timeout=call_timeout,
+                        cancel=session.cancel,
+                        **extra_kwargs,
+                    )
+                finally:
+                    call_done = time.monotonic()
+                    # Pause wall-clock watchdog while waiting to re-acquire the host judge CPU slot
+                    # in yield_slot.__exit__() (cancel is still polled every 0.2s; finally restores limit[0]).
+                    session.limit[0] = float("inf")
         except SlotCancelled:
             session.status = "cancelled"
             raise Cancelled("judging was cancelled") from None
         finally:
-            tc_elapsed = max(0.0, time.monotonic() - tc_started)
+            finished_at = time.monotonic()
+            tc_end = finished_at if call_done is None else call_done
+            tc_elapsed = max(0.0, tc_end - tc_started)
+            slot_wait = max(0.0, finished_at - tc_end)
             session.model_tool_seconds += tc_elapsed
+            session.slot_wait_seconds = float(getattr(session, "slot_wait_seconds", 0.0)) + slot_wait
             granted = min(tc_elapsed, max(0.0, session.max_tool_extension - session.tool_extension_used))
             session.tool_extension_used += granted
-            session.deadline += granted
+            session.deadline += granted + slot_wait
             session.limit[0] = session.deadline + WRITE_GRACE
         session.stop_if_cancelled()
         if isinstance(response, dict):
@@ -1257,7 +1389,7 @@ def _await_predictor_reply(
                     if isinstance(name, str) and name.strip()
                 }
                 for ipc_name in ipc_names:
-                    _prepare_ipc_file(session.ipc_dir, ipc_name)
+                    _prepare_ipc_file(session.ipc_dir, ipc_name, expected_ipc=expected_ipc)
         wire: dict[str, Any] = {
             "op": "tool_result",
             "call_id": msg.get("call_id"),
@@ -2148,13 +2280,17 @@ def _run_in(
                     assert stream.stage_future is not None
                     step_msg["future"] = _rows(stream.stage_future[position])
                 tool_before = session.model_tool_seconds
+                slot_wait_before = session.slot_wait_seconds
                 step_t0 = time.monotonic()
                 if not session.program.send(step_msg):
                     session.status = "crashed"
                     break
                 reply = session.await_reply(limits.forecast_seconds, position)
                 step_py_ms = max(
-                    0.0, (time.monotonic() - step_t0) - (session.model_tool_seconds - tool_before)
+                    0.0,
+                    (time.monotonic() - step_t0)
+                    - (session.model_tool_seconds - tool_before)
+                    - (session.slot_wait_seconds - slot_wait_before),
                 ) * 1000.0
                 if reply is None:
                     session.status = "crashed"
@@ -2178,7 +2314,9 @@ def _run_in(
             main_status = session.status
             main_stopped = list(session.stopped)
             # Capture main-stage timing and cache telemetry strictly BEFORE inline probes or advisory diagnostics.
-            main_total_seconds = max(0.0, (time.monotonic() - session.started) - snapshot_seconds)
+            main_total_seconds = max(
+                0.0, (time.monotonic() - session.started) - snapshot_seconds - session.slot_wait_seconds
+            )
             main_model_tool_seconds = session.model_tool_seconds
             main_python_seconds = max(0.0, main_total_seconds - main_model_tool_seconds)
             main_model_cache_hits = session.model_cache_hits
@@ -2186,6 +2324,8 @@ def _run_in(
             main_model_tool_error_count = session.model_tool_error_count
             main_model_tool_errors = list(session.model_tool_errors)
             main_last_model_tool_error = session.last_model_tool_error
+            session.model_tool_errors.clear()
+            session.last_model_tool_error = None
 
             # Inline single-fit counterfactual probes + isolated advisory joint all-future sensitivity check
             if main_status == "ok" and main_stopped and user_scenarios:
@@ -2207,6 +2347,7 @@ def _run_in(
                     session.limit[0] = max(session.limit[0], session.deadline + WRITE_GRACE)
                     probe_t0 = time.monotonic()
                     probe_tool_before = session.model_tool_seconds
+                    probe_slot_wait_before = session.slot_wait_seconds
                     probe_hits_before = session.model_cache_hits
                     probe_misses_before = session.model_cache_misses
                     probe_err_count_before = session.model_tool_error_count
@@ -2224,7 +2365,9 @@ def _run_in(
                         need_initial_reset=True,
                         release_snapshot_on_last=not run_joint_future,
                     )
-                    probe_total_seconds = max(0.0, time.monotonic() - probe_t0)
+                    probe_total_seconds = max(
+                        0.0, (time.monotonic() - probe_t0) - (session.slot_wait_seconds - probe_slot_wait_before)
+                    )
                     probe_model_tool_seconds = max(0.0, session.model_tool_seconds - probe_tool_before)
                     probe_python_seconds = max(0.0, probe_total_seconds - probe_model_tool_seconds)
                     probe_model_cache_hits = max(0, session.model_cache_hits - probe_hits_before)
@@ -2278,7 +2421,7 @@ def _run_in(
 
     # Preserve main stage (and already-succeeded user probes) when a later phase triggered a watchdog timeout.
     if main_status == "ok" and not main_stopped and session.stopped and session.stopped[0] != "cancelled":
-        if user_scenarios and not user_probes_completed_cleanly and inline_probe_status == "ok":
+        if user_scenarios and not user_probes_completed_cleanly and inline_probe_status in ("ok", "crashed"):
             inline_probe_status = "timeout"
         session.stopped.clear()
         session.status = "ok"

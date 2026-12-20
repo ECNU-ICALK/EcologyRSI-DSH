@@ -522,42 +522,48 @@ def main():
             fut_frame = _build_future_frame(
                 message["time"], message.get("future"), future_columns, step_delta, tz=history.tz
             )
-            if has_step:
-                row_vals = [np.nan if item is None else float(item) for item in message["values"]]
-                row_map = dict(zip(history.columns, row_vals, strict=True))
-                _run_forecast(
-                    tmp_pred,
-                    history,
-                    spec,
-                    use_step=True,
-                    forecast_mode=forecast_mode,
-                    future_frame=fut_frame,
-                    step_time=message["time"],
-                    step_row=row_map,
-                    started=started,
-                )
-            else:
-                saved_size = history.size
-                saved_time = history.last_time
-                saved_vals = history.last_values
-                saved_had_seg = history.segment_ids is not None
-                history.append(message["time"], message["values"], segment_id=message.get("segment_id"))
-                try:
+            saved_py_rng = random.getstate()
+            saved_np_rng = np.random.get_state()
+            try:
+                if has_step:
+                    row_vals = [np.nan if item is None else float(item) for item in message["values"]]
+                    row_map = dict(zip(history.columns, row_vals, strict=True))
                     _run_forecast(
                         tmp_pred,
                         history,
                         spec,
-                        use_step=False,
+                        use_step=True,
                         forecast_mode=forecast_mode,
                         future_frame=fut_frame,
+                        step_time=message["time"],
+                        step_row=row_map,
                         started=started,
                     )
-                finally:
-                    history.size = saved_size
-                    history.last_time = saved_time
-                    history.last_values = saved_vals
-                    if not saved_had_seg:
-                        history.segment_ids = None
+                else:
+                    saved_size = history.size
+                    saved_time = history.last_time
+                    saved_vals = history.last_values
+                    saved_had_seg = history.segment_ids is not None
+                    history.append(message["time"], message["values"], segment_id=message.get("segment_id"))
+                    try:
+                        _run_forecast(
+                            tmp_pred,
+                            history,
+                            spec,
+                            use_step=False,
+                            forecast_mode=forecast_mode,
+                            future_frame=fut_frame,
+                            started=started,
+                        )
+                    finally:
+                        history.size = saved_size
+                        history.last_time = saved_time
+                        history.last_values = saved_vals
+                        if not saved_had_seg:
+                            history.segment_ids = None
+            finally:
+                random.setstate(saved_py_rng)
+                np.random.set_state(saved_np_rng)
         elif op == "forecast":
             _run_forecast(
                 predictor, history, spec, use_step=has_step, forecast_mode=forecast_mode, future_frame=last_future

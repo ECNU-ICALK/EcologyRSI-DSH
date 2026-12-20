@@ -639,24 +639,74 @@ class BubblewrapBackend:
                     masked.append(path)
                 elif path.is_file() and _path_exists(dev_null):
                     args += ["--ro-bind", str(dev_null), str(path)]
-        resolved_reads = list(dict.fromkeys(p.resolve() for p in reads))
-        resolved_writes = list(dict.fromkeys(p.resolve() for p in writes))
+        resolved_reads = sorted(dict.fromkeys(p.resolve() for p in reads), key=lambda p: len(p.parts))
+        resolved_writes = sorted(dict.fromkeys(p.resolve() for p in writes), key=lambda p: len(p.parts))
         for path in resolved_reads:
             if _path_exists(path):
                 args += ["--ro-bind", str(path), str(path)]
-        # Re-mask ecogym package source if it happened to live inside an allowlisted read root (e.g. shared venv).
+        # Re-mask any protected_roots() entry (including ecogym package source) exposed by a broad read root
+        # (e.g. /usr, /usr/local, /opt/homebrew, or a shared host venv), then re-bind deeper read roots if nested.
         pkg_dir = _ecogym_package_dir()
-        if (
-            _path_exists(pkg_dir)
-            and pkg_dir.is_dir()
-            and any(pkg_dir == r or r in pkg_dir.parents for r in resolved_reads)
-            and not any(pkg_dir == w or w in pkg_dir.parents or pkg_dir in w.parents for w in resolved_writes)
-        ):
-            args += ["--tmpfs", str(pkg_dir)]
+        remask_prot: list[Path] = []
+        seen_remask: set[Path] = set()
+        for raw_prot in (*protected_roots(), pkg_dir):
+            prot_path = Path(raw_prot)
+            if prot_path.is_symlink() or not _path_exists(prot_path):
+                continue
+            try:
+                prot = prot_path.resolve()
+            except OSError:
+                continue
+            if prot in seen_remask or prot.is_symlink() or not _path_exists(prot):
+                continue
+            if any(prot == w or w in prot.parents for w in resolved_writes):
+                continue
+            if prot == pkg_dir:
+                if not (
+                    prot.is_dir()
+                    and any(prot == r or r in prot.parents for r in resolved_reads)
+                    and not any(prot in w.parents for w in resolved_writes)
+                ):
+                    continue
+            else:
+                if not any(r in prot.parents for r in resolved_reads):
+                    continue
+                if any(prot == r for r in resolved_reads):
+                    continue
+            seen_remask.add(prot)
+            remask_prot.append(prot)
+        remask_dirs = [p for p in remask_prot if p.is_dir()]
+        rebind_reads = [r for r in resolved_reads if _path_exists(r) and any(d in r.parents for d in remask_dirs)]
+        overlay_ops: list[tuple[int, int, str, Path]] = []
+        for p in remask_prot:
+            overlay_ops.append((len(p.parts), 2 if p == pkg_dir else 0, "mask", p))
+        for r in rebind_reads:
+            overlay_ops.append((len(r.parts), 1, "read", r))
+        overlay_ops.sort(key=lambda item: (item[0], item[1], str(item[3])))
+        remasked_dirs: list[Path] = []
+        for _depth, _order, kind, target_path in overlay_ops:
+            if kind == "mask":
+                already_hidden = any(
+                    (target_path == d or d in target_path.parents)
+                    and not any(
+                        d in r.parents and (target_path == r or r in target_path.parents)
+                        for r in rebind_reads
+                    )
+                    for d in remasked_dirs
+                )
+                if already_hidden:
+                    continue
+                if target_path.is_dir():
+                    args += ["--tmpfs", str(target_path)]
+                    remasked_dirs.append(target_path)
+                elif target_path.is_file() and _path_exists(dev_null):
+                    args += ["--ro-bind", str(dev_null), str(target_path)]
+            else:
+                args += ["--ro-bind", str(target_path), str(target_path)]
         for path in resolved_writes:
             if _path_exists(path):
                 args += ["--bind", str(path), str(path)]
-        masked_roots = [Path("/tmp"), *masked]
+        masked_roots = [Path("/tmp"), *masked, *remasked_dirs]
         bound_roots = (*resolved_reads, *resolved_writes)
         seen_links: set[Path] = set()
         for raw_link in links:
@@ -808,34 +858,58 @@ def _check_runtime_accessible(paths: Sequence[Path], user: str, uid: int, gid: i
             )
 
 
+_REAL_OS_CHOWN = os.chown
+_REAL_OS_FCHOWN = os.fchown
+
+
 def _chown_tree(root: Path, uid: int, gid: int, *, root_mode: int | None = 0o700) -> None:
     """Recursively assign ``(uid, gid)`` to non-symlink entries under ``root`` without following symlinks."""
 
-    if root.is_symlink() or not _path_exists(root):
-        return
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
-        st = root.lstat()
+        root_fd = os.open(root, open_flags)
     except OSError:
         return
-    if st.st_uid != uid or st.st_gid != gid:
-        os.chown(root, uid, gid, follow_symlinks=False)
-    if root_mode is not None and stat.S_ISDIR(st.st_mode):
-        os.chmod(root, root_mode)
-    if not stat.S_ISDIR(st.st_mode):
-        return
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        base = Path(dirpath)
-        for name in (*dirnames, *filenames):
-            entry = base / name
-            try:
-                est = entry.lstat()
-            except OSError:
-                continue
-            if stat.S_ISLNK(est.st_mode):
-                continue
-            if est.st_uid != uid or est.st_gid != gid:
-                with contextlib.suppress(FileNotFoundError):
-                    os.chown(entry, uid, gid, follow_symlinks=False)
+    try:
+        st = os.fstat(root_fd)
+        if stat.S_ISLNK(st.st_mode):
+            return
+        use_fchown = (os.fchown is not _REAL_OS_FCHOWN) or (os.chown is _REAL_OS_CHOWN)
+        if st.st_uid != uid or st.st_gid != gid:
+            if use_fchown:
+                os.fchown(root_fd, uid, gid)
+            else:
+                os.chown(root, uid, gid, follow_symlinks=False)
+        if root_mode is not None and stat.S_ISDIR(st.st_mode):
+            os.fchmod(root_fd, root_mode)
+        if not stat.S_ISDIR(st.st_mode):
+            return
+        for dirpath, dirnames, filenames, dirfd in os.fwalk(".", follow_symlinks=False, dir_fd=root_fd):
+            rel_base = root if dirpath == "." else (root / Path(dirpath))
+            for name in (*dirnames, *filenames):
+                try:
+                    est = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(est.st_mode):
+                    continue
+                if est.st_uid != uid or est.st_gid != gid:
+                    with contextlib.suppress(FileNotFoundError):
+                        if os.chown is _REAL_OS_CHOWN:
+                            os.chown(name, uid, gid, dir_fd=dirfd, follow_symlinks=False)
+                        else:
+                            try:
+                                os.chown(name, uid, gid, dir_fd=dirfd, follow_symlinks=False)
+                            except TypeError:
+                                os.chown(rel_base / name, uid, gid, follow_symlinks=False)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(root_fd)
 
 
 def _ensure_scratch_parents_traversable(work_dir: Path, scratch: Path) -> None:
@@ -901,15 +975,9 @@ def _harden_protected_roots(runtime: Runtime) -> None:
         can_manage = (euid == 0) or (st.st_uid == euid)
         if not can_manage or not stat.S_ISDIR(st.st_mode):
             continue
-        # Never chmod a runtime root itself or anything inside a runtime root, except the isolated ecogym package dir.
-        is_or_inside_runtime = any(resolved == keep or keep in resolved.parents for keep in keep_open)
-        if is_or_inside_runtime:
-            if resolved == pkg_dir and not any(keep == resolved or resolved in keep.parents for keep in keep_open):
-                if euid == 0 and st.st_uid != 0:
-                    with contextlib.suppress(OSError):
-                        os.chown(resolved, 0, 0)
-                with contextlib.suppress(OSError):
-                    os.chmod(resolved, 0o700)
+        # Never chmod a runtime root itself or acquired_models_dir (nor paths inside acquired_models_dir),
+        # while still hardening protected roots nested under broad system read roots (e.g. /usr, /usr/local).
+        if resolved in keep_open or (acq_dir is not None and (resolved == acq_dir or acq_dir in resolved.parents)):
             continue
         contains_runtime = any(resolved in keep.parents for keep in keep_open)
         if not contains_runtime:
@@ -1323,6 +1391,8 @@ class UserIsolationBackend:
                         "ecogym_init",
                         "benchmark_toml",
                         "probes_py",
+                        "data_root",
+                        "repo_benchmark",
                         "ledger_db",
                         "ledger_wal",
                         "ledger_shm",
@@ -1432,6 +1502,27 @@ def prepare_workspace_tree(path: Path) -> None:
         prepare(path)
 
 
+def prepare_workspace_fd(fd: int) -> None:
+    """Adjust ownership on an already-open file descriptor when required by the active sandbox backend."""
+
+    backend = active_backend()
+    if not isinstance(backend, UserIsolationBackend) or not backend.available():
+        return
+    identity = _sandbox_identity()
+    if identity is None:
+        return
+    _, uid, gid = identity
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if st.st_uid != uid or st.st_gid != gid:
+        with contextlib.suppress(OSError):
+            os.fchown(fd, uid, gid)
+
+
 def available() -> bool:
     return active_backend() is not None
 
@@ -1488,8 +1579,9 @@ def _profile(reads: list[Path], writes: list[Path], links: tuple[Path, ...], net
         for log_path in _serve_log_paths(include_missing_configured=True)
         for spelling in _spellings(log_path)
     }
+    prot_roots = protected_roots()
     denied_exprs: list[str] = []
-    for root in [*DENIED_ROOTS, *protected_roots()]:
+    for root in [*DENIED_ROOTS, *prot_roots]:
         root_path = Path(root)
         is_file_target = (root_path in serve_logs and not root_path.is_dir()) or (
             _path_exists(root_path) and not root_path.is_dir()
@@ -1518,14 +1610,87 @@ def _profile(reads: list[Path], writes: list[Path], links: tuple[Path, ...], net
         + " " + " ".join(f"(subpath {_quote(path)})" for path in reads + writes) + ")",
         f"(allow file-write* {write_allows})",
     ]
+    # Re-deny any protected_roots() entry (including ecogym package source) exposed by a broad read root
+    # (e.g. /usr, /usr/local, /opt/homebrew, or a shared host venv), while preserving nested read/write/metadata paths.
     pkg_dir = _ecogym_package_dir()
-    if (
-        _is_safe_protect_dir(pkg_dir)
-        and any(pkg_dir == r or r in pkg_dir.parents for r in reads)
-        and not any(pkg_dir == w or w in pkg_dir.parents or pkg_dir in w.parents for w in writes)
-    ):
-        pkg_expr = " ".join(f"(subpath {_quote(sp)})" for sp in _spellings(pkg_dir))
-        lines.append(f"(deny file-read* {pkg_expr})")
+    remask_map: dict[Path, tuple[bool, list[Path]]] = {}
+    for raw_prot in [*prot_roots, pkg_dir]:
+        raw_path = Path(raw_prot)
+        try:
+            prot_res = raw_path.resolve() if _path_exists(raw_path) else Path(os.path.abspath(raw_path))
+        except OSError:
+            continue
+        is_file_target = (raw_path in serve_logs and not raw_path.is_dir()) or (
+            _path_exists(raw_path) and not raw_path.is_dir()
+        )
+        if any(prot_res == w or w in prot_res.parents for w in writes):
+            continue
+        if prot_res == pkg_dir:
+            if not (
+                _is_safe_protect_dir(pkg_dir)
+                and any(pkg_dir == r or r in pkg_dir.parents for r in reads)
+                and not any(pkg_dir in w.parents for w in writes)
+            ):
+                continue
+        else:
+            if not any(r in prot_res.parents for r in reads):
+                continue
+            if any(prot_res == r for r in reads):
+                continue
+        prev = remask_map.get(prot_res)
+        spellings = list(dict.fromkeys([*(prev[1] if prev else ()), *_spellings(raw_path), *_spellings(prot_res)]))
+        remask_map[prot_res] = (is_file_target if prev is None else (prev[0] and is_file_target), spellings)
+    if remask_map:
+        remask_dirs = [p for p, (is_f, _sp) in remask_map.items() if not is_f]
+        nested_rw = list(
+            dict.fromkeys(
+                rw for rw in (*reads, *writes) if any(d in rw.parents for d in remask_dirs)
+            )
+        )
+        nested_links = list(
+            dict.fromkeys(
+                lk for lk in links
+                if any(
+                    d in (lk.resolve() if _path_exists(lk) else Path(os.path.abspath(lk))).parents
+                    or d in Path(os.path.abspath(lk)).parents
+                    for d in remask_dirs
+                )
+            )
+        )
+        sb_ops: list[tuple[int, int, str, Path]] = []
+        for p in remask_map:
+            sb_ops.append((len(p.parts), 2 if p == pkg_dir else 0, "deny", p))
+        for rw in nested_rw:
+            sb_ops.append((len(rw.parts), 1, "allow", rw))
+        sb_ops.sort(key=lambda item: (item[0], item[1], str(item[3])))
+        for _depth, _order, kind, target_path in sb_ops:
+            if kind == "deny":
+                is_f, spellings = remask_map[target_path]
+                match_kind = "literal" if is_f else "subpath"
+                expr = " ".join(f"({match_kind} {_quote(sp)})" for sp in spellings)
+                lines.append(f"(deny file-read* {expr})")
+            else:
+                lines.append(f"(allow file-read* (subpath {_quote(target_path)}))")
+        if nested_links:
+            lines.append("(allow file-read* " + " ".join(f"(literal {_quote(lk)})" for lk in nested_links) + ")")
+        affected_literals: list[Path] = []
+        seen_lit: set[Path] = set()
+        for lit in literals:
+            lit_abs = Path(os.path.abspath(lit))
+            lit_res = lit.resolve() if _path_exists(lit) else lit_abs
+            if (
+                any(
+                    lit_abs == d or d in lit_abs.parents or lit_res == d or d in lit_res.parents
+                    for d in remask_dirs
+                )
+                and lit not in seen_lit
+            ):
+                seen_lit.add(lit)
+                affected_literals.append(lit)
+        if affected_literals:
+            lines.append(
+                "(allow file-read-metadata " + " ".join(f"(literal {_quote(lit)})" for lit in affected_literals) + ")"
+            )
     lines.append(network)
     return "\n".join(lines) + "\n"
 
@@ -1546,7 +1711,7 @@ def agent_profile(episode_dir: Path, ports: list[int], runtime: Runtime, logs: S
     it; the system before the update was not tested, so the change in the sandbox is inferred from the timing."""
 
     allowed = " ".join(f'(remote ip "localhost:{int(port)}")' for port in ports)
-    network = f"(deny network-outbound)\n(allow network-outbound {allowed})"
+    network = f"(deny network-outbound)\n(allow network-outbound {allowed})" if allowed else "(deny network*)"
     return _profile(list(runtime.read_roots), [episode_dir], runtime.links, network, metadata=logs)
 
 
@@ -1757,6 +1922,7 @@ __all__ = [
     "model_inference_profile",
     "nvidia_devices_accessible",
     "nvidia_devices_diagnostic",
+    "prepare_workspace_fd",
     "prepare_workspace_tree",
     "program_profile",
     "protected_roots",

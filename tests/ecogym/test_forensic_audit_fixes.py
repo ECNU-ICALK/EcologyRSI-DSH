@@ -325,8 +325,10 @@ class P02QueueAccountingAndCompensationTests(unittest.TestCase):
                 self.assertAlmostEqual(gw2.queued_seconds(until=t0 + 700.0), 300.0, places=2)
                 # lost_seconds = [0, 300] U [200, 500] U [450, 600] = [0, 600] = 600s
                 self.assertAlmostEqual(gw2.lost_seconds(until=t0 + 700.0), 600.0, places=2)
+                # Teardown-cutoff aborted_in_queue [450, 600] is NOT compensated (P1 #12):
+                # compensated_seconds = [0, 300] U [200, 500] = 500s.
                 self.assertAlmostEqual(
-                    gw2.compensated_seconds(until=t0 + 700.0, include_ongoing=False), 600.0, places=2
+                    gw2.compensated_seconds(until=t0 + 700.0, include_ongoing=False), 500.0, places=2
                 )
             finally:
                 gw2.close()

@@ -74,7 +74,7 @@ REDACT = (
         re.compile(r"((?:API_KEY|API_TOKEN|SECRET)[A-Z_]*\\?[\"']?\s*[=:]\s*\\?[\"']?)[A-Za-z0-9._~+/=-]{12,}"),
         r"\1<redacted>",
     ),
-    (re.compile(r"\bsk-[A-Za-z0-9]{20,}"), "<redacted-key>"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"), "<redacted-key>"),
 )
 MESSAGE_KEYS = ("role", "content", "reasoning_content", "tool_calls", "tool_call_id", "name")
 SUBMIT_TOOL = "mcp__ecogym__submit"
@@ -226,12 +226,14 @@ def _scored_submission(record: dict[str, Any]) -> dict[str, Any] | None:
                  and item.get("n") == number and item.get("digest") == digest), None)
 
 
-def _submission_calls(messages: list[dict[str, Any]], submission: dict[str, Any]) -> set[str]:
-    """IDs of actual submit (or auto-ratchet evaluate_local) calls matching the ledger's program digest."""
+def _submission_calls(messages: list[dict[str, Any]], submission: dict[str, Any]) -> list[str]:
+    """Ordered IDs of actual submit (or auto-ratchet evaluate_local) calls matching the ledger's program digest."""
 
     ratchet = bool(submission.get("_auto_ratchet"))
     target_tool = EVAL_TOOL if ratchet else SUBMIT_TOOL
-    submitted, matched = set(), set()
+    submitted: set[str] = set()
+    matched: list[str] = []
+    seen_matched: set[str] = set()
     digest = submission["digest"]
     for message in messages:
         if message.get("role") == "assistant":
@@ -248,11 +250,18 @@ def _submission_calls(messages: list[dict[str, Any]], submission: dict[str, Any]
                 continue
             if not isinstance(reply, dict) or reply.get("digest") not in (digest, digest[:12]):
                 continue
+            cid = message["tool_call_id"]
             if ratchet:
-                if reply.get("status") == "ok" and (reply.get("local_selection") or {}).get("passed") is True:
-                    matched.add(message["tool_call_id"])
-            elif reply.get("accepted") is True and reply.get("n") == submission["n"]:
-                matched.add(message["tool_call_id"])
+                if (
+                    reply.get("status") == "ok"
+                    and (reply.get("local_selection") or {}).get("passed") is True
+                    and cid not in seen_matched
+                ):
+                    seen_matched.add(cid)
+                    matched.append(cid)
+            elif reply.get("accepted") is True and reply.get("n") == submission["n"] and cid not in seen_matched:
+                seen_matched.add(cid)
+                matched.append(cid)
     return matched
 
 
@@ -379,7 +388,11 @@ def export(ledger_path: Path, target: Path, *, min_score: float | None = 0.0, in
                 start_score = ((record.get("start") or {}).get("local") or {}).get("score")
                 local_gain = (local_score - start_score if isinstance(local_score, (float, int))
                               and isinstance(start_score, (float, int)) else None)
-                finite_score = isinstance(meta["score"], (int, float)) and math.isfinite(meta["score"])
+                finite_score = (
+                    isinstance(meta["score"], (int, float))
+                    and not isinstance(meta["score"], bool)
+                    and math.isfinite(meta["score"])
+                )
                 passes = good and submission is not None and (
                     min_score is None or (finite_score and float(meta["score"]) > min_score))
             else:
@@ -413,20 +426,34 @@ def export(ledger_path: Path, target: Path, *, min_score: float | None = 0.0, in
             except (OSError, EOFError, ValueError):
                 skip("unreadable model-call log")
                 continue
-            links = [_submission_calls(chain["messages"], submission) if submission else set() for chain in found]
-            call_ids = set().union(*links)
-            tool_id = next(iter(call_ids)) if len(call_ids) == 1 else None
-            # When subagent_fork clones the parent's prefix, both parent and child contain tool_id; only the
-            # continuing main thread (largest last_seq among complete chains containing tool_id) receives credit.
-            credited_candidates = [
-                index for index, (chain, link) in enumerate(zip(found, links, strict=True))
-                if chain["complete"] and tool_id is not None and tool_id in link
-            ]
-            credited_index = (
-                max(credited_candidates,
-                    key=lambda idx: (found[idx].get("last_seq") or 0, len(found[idx]["messages"])))
-                if credited_candidates else None
-            )
+            links = [_submission_calls(chain["messages"], submission) if submission else [] for chain in found]
+            if submission and submission.get("_auto_ratchet"):
+                # Auto-ratchet credits evaluate_local by digest (no unique submission number n); if the agent
+                # evaluated the same passing digest twice on the main chain, credit its latest matching call_id.
+                credited_candidates = [
+                    index for index, (chain, link) in enumerate(zip(found, links, strict=True))
+                    if chain["complete"] and link
+                ]
+                credited_index = (
+                    max(credited_candidates,
+                        key=lambda idx: (found[idx].get("last_seq") or 0, len(found[idx]["messages"])))
+                    if credited_candidates else None
+                )
+                tool_id = links[credited_index][-1] if credited_index is not None else None
+            else:
+                call_ids = {cid for link in links for cid in link}
+                tool_id = next(iter(call_ids)) if len(call_ids) == 1 else None
+                # When subagent_fork clones the parent's prefix, both parent and child contain tool_id; only the
+                # continuing main thread (largest last_seq among complete chains containing tool_id) receives credit.
+                credited_candidates = [
+                    index for index, (chain, link) in enumerate(zip(found, links, strict=True))
+                    if chain["complete"] and tool_id is not None and tool_id in link
+                ]
+                credited_index = (
+                    max(credited_candidates,
+                        key=lambda idx: (found[idx].get("last_seq") or 0, len(found[idx]["messages"])))
+                    if credited_candidates else None
+                )
             if passes and submission and credited_index is None:
                 skip("episode without an attributable scored submission thread")
             for index, chain in enumerate(found):
@@ -455,7 +482,13 @@ def export(ledger_path: Path, target: Path, *, min_score: float | None = 0.0, in
                 counts["sft"] += 1
                 if session["kind"] == "episode" and thread_passes and session["id"] not in credited_threads:
                     scored = record.get("scored") or {}
-                    if isinstance(meta["score"], float) and scored.get("predictions"):
+                    raw_score = meta["score"]
+                    if (
+                        isinstance(raw_score, (int, float))
+                        and not isinstance(raw_score, bool)
+                        and math.isfinite(raw_score)
+                        and scored.get("predictions")
+                    ):
                         credited_threads[session["id"]] = {"messages": sample["messages"]}
                         scored_episodes.setdefault(record["task_id"], []).append(
                             {**sample["meta"], "predictions": str(session["trajectory"] / scored["predictions"]),
@@ -497,7 +530,13 @@ def _preferences(path: Path, scored: dict[str, list[dict[str, Any]]], main: dict
     written = 0
     with path.open("w", encoding="utf-8") as stream:
         for task_id, items in sorted(scored.items()):
-            items = [item for item in items if item["session"] in main]
+            items = [
+                item for item in items
+                if item["session"] in main
+                and isinstance(item.get("score"), (int, float))
+                and not isinstance(item.get("score"), bool)
+                and math.isfinite(item["score"])
+            ]
             if len(items) < 2:
                 continue
             try:

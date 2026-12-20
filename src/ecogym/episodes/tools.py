@@ -803,7 +803,12 @@ def apply_probe_non_regression_guard(
         cand_pr is None
         and require_probes
         and selection.get("passed")
-        and (recovering_start or start_pr is None or start_pr > 0.0)
+        and (
+            recovering_start
+            or start_pr is None
+            or start_pr > 0.0
+            or (min_probe_pass_rate is not None and float(min_probe_pass_rate) > 0.0)
+        )
         and cand_status == "skipped_low_budget"
     ):
         updated = {
@@ -1586,6 +1591,9 @@ def _summary(report: dict[str, Any]) -> dict[str, Any]:
         "model_tool_seconds",
         "model_cache_hits",
         "model_cache_misses",
+        "model_tool_error_count",
+        "model_tool_errors",
+        "last_model_tool_error",
         "median_ms_per_origin",
         "stage_steps",
         "target_count",
@@ -2299,6 +2307,31 @@ def runtime_blackbox_warnings(summary: Mapping[str, Any], *, task_id: str | None
             f"已知未来特征未使用告警：{task_prefix}对全部 `known_future_columns` 联合施加扰动后，"
             "所有目标与时距的预测变化 max|Δy| = 0；请确认 `fit`/`forecast` 已正确接收并使用 `future` 参数。"
         )
+    # 5) Silent/caught ecogym_models RPC failures during judging (model_tool_error_count > 0)
+    raw_rpc_err_cnt = summary.get("model_tool_error_count")
+    rpc_err_cnt = (
+        int(raw_rpc_err_cnt)
+        if isinstance(raw_rpc_err_cnt, (int, float))
+        and not isinstance(raw_rpc_err_cnt, bool)
+        and math.isfinite(float(raw_rpc_err_cnt))
+        else 0
+    )
+    if rpc_err_cnt > 0:
+        dedup_errs: list[str] = []
+        raw_errs = summary.get("model_tool_errors")
+        if isinstance(raw_errs, (list, tuple)):
+            for item in raw_errs:
+                text = " ".join(str(item).split()).strip()
+                if text and text not in dedup_errs:
+                    dedup_errs.append(text[:160])
+        last_err = summary.get("last_model_tool_error")
+        if not dedup_errs and isinstance(last_err, str) and last_err.strip():
+            dedup_errs.append(" ".join(last_err.split()).strip()[:160])
+        detail = f"（示例：{'；'.join(dedup_errs[:2])}）" if dedup_errs else ""
+        warnings.append(
+            f"高危告警（运行期 `ecogym_models` RPC 失败）：{task_prefix}裁判期间共发生 {rpc_err_cnt} 次 "
+            f"`ecogym_models` 调用失败{detail}；程序可能已静默回退到弱基线，请排查入参格式、制品路径或句柄调用错误。"
+        )
     return warnings
 
 
@@ -2313,6 +2346,7 @@ def aggregate_runtime_blackbox_warnings(
     tab_hits: list[tuple[str, float, int, int, int]] = []
     tsfm_hits: list[tuple[str, int]] = []
     future_hits: list[str] = []
+    rpc_err_hits: list[tuple[str, int, list[str]]] = []
 
     for raw_tid, rep in reports.items():
         if not isinstance(rep, Mapping):
@@ -2339,6 +2373,26 @@ def aggregate_runtime_blackbox_warnings(
             fs = rep.get("future_sensitivity")
             if isinstance(fs, Mapping) and fs.get("checked") and fs.get("future_ignored"):
                 future_hits.append(tid)
+        raw_cnt = rep.get("model_tool_error_count")
+        cnt = (
+            int(raw_cnt)
+            if isinstance(raw_cnt, (int, float))
+            and not isinstance(raw_cnt, bool)
+            and math.isfinite(float(raw_cnt))
+            else 0
+        )
+        if cnt > 0:
+            errs: list[str] = []
+            raw_errs = rep.get("model_tool_errors")
+            if isinstance(raw_errs, (list, tuple)):
+                for item in raw_errs:
+                    txt = " ".join(str(item).split()).strip()
+                    if txt and txt not in errs:
+                        errs.append(txt[:160])
+            last_e = rep.get("last_model_tool_error")
+            if not errs and isinstance(last_e, str) and last_e.strip():
+                errs.append(" ".join(last_e.split()).strip()[:160])
+            rpc_err_hits.append((tid, cnt, errs))
 
     warnings: list[str] = []
     if len(quad_hits) == 1:
@@ -2435,6 +2489,38 @@ def aggregate_runtime_blackbox_warnings(
             f"已知未来特征未使用告警（影响 {len(future_hits)} 个任务：{'、'.join(parts)}）："
             "对全部 `known_future_columns` 联合施加扰动后，所有目标与时距的预测变化 max|Δy| = 0；"
             "请确认 `fit`/`forecast` 已正确接收并使用 `future` 参数。"
+        )
+
+    if len(rpc_err_hits) == 1:
+        tid, cnt, errs = rpc_err_hits[0]
+        warnings.extend(
+            runtime_blackbox_warnings(
+                {
+                    "model_tool_error_count": cnt,
+                    **({"model_tool_errors": errs} if errs else {}),
+                },
+                task_id=tid or None,
+            )
+        )
+    elif len(rpc_err_hits) > 1:
+        ordered_rpc = sorted(rpc_err_hits, key=lambda item: (-item[1], item[0]))
+        total_cnt = sum(item[1] for item in ordered_rpc)
+        parts = [f"`{tid}`({cnt}次)" for tid, cnt, _ in ordered_rpc[:8]]
+        if len(ordered_rpc) > 8:
+            parts.append(f"等共 {len(ordered_rpc)} 个任务")
+        dedup_samples: list[str] = []
+        for _tid, _cnt, errs in ordered_rpc:
+            for e in errs:
+                if e not in dedup_samples:
+                    dedup_samples.append(e)
+                    if len(dedup_samples) >= 2:
+                        break
+            if len(dedup_samples) >= 2:
+                break
+        detail = f"（示例：{'；'.join(dedup_samples)}）" if dedup_samples else ""
+        warnings.append(
+            f"高危告警（运行期 `ecogym_models` RPC 失败，影响 {len(ordered_rpc)} 个任务、累计 {total_cnt} 次："
+            f"{'、'.join(parts)}{detail}）：程序可能已静默回退到弱基线，请排查入参格式、制品路径或句柄调用错误。"
         )
     return warnings
 

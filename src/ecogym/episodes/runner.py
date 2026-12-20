@@ -534,8 +534,13 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
         # 2) Stop if final_sub already beat a strong starting template without recent gains.
         # 3) From n >= 2 onward, stop if the prior continuation made no meaningful gain on the selected submission.
         if n >= 1 and final_sub is not None:
+            unique_deltas = _extract_unique_eval_deltas()
             unique_scores = _extract_unique_eval_scores()
-            if len(unique_scores) >= 3:
+            if len(unique_deltas) >= 3:
+                recent_eval_gain = max(unique_deltas[-2:]) - max(unique_deltas[:-2])
+            elif len(unique_deltas) == 2:
+                recent_eval_gain = unique_deltas[-1] - unique_deltas[0]
+            elif len(unique_scores) >= 3:
                 recent_eval_gain = max(unique_scores[-2:]) - max(unique_scores[:-2])
             elif len(unique_scores) == 2:
                 recent_eval_gain = unique_scores[-1] - unique_scores[0]
@@ -610,6 +615,84 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
         ])
 
     return ask
+
+
+BUDGET_HINT_WARN_SHARE = 0.25
+BUDGET_HINT_WARN_MAX_SECONDS = 360.0
+BUDGET_HINT_URGENT_SHARE = 0.10
+BUDGET_HINT_URGENT_MAX_SECONDS = 120.0
+
+
+def _make_budget_hint_callback(
+    tools: EpisodeTools,
+    *,
+    base_budget: float,
+    deadline_fn: Callable[[], float | None] | None = None,
+    fallback_deadline: Callable[[], float] | None = None,
+) -> Callable[[], str | None]:
+    """One-shot budget pacing hints injected into trailing non-MCP tool turns (e.g. long bash loops).
+
+    Fires at most once at ``<= 25%`` (capped at 6 min) and at most once at ``<= 10%`` (capped at 2 min).
+    """
+
+    budget = max(0.0, float(base_budget))
+    warn_window = min(BUDGET_HINT_WARN_MAX_SECONDS, BUDGET_HINT_WARN_SHARE * budget)
+    urgent_window = min(BUDGET_HINT_URGENT_MAX_SECONDS, BUDGET_HINT_URGENT_SHARE * budget)
+    lock = threading.Lock()
+    state = {"warn": False, "urgent": False}
+
+    def _hint() -> str | None:
+        if budget <= 0.0:
+            return None
+        dl_val = deadline_fn() if callable(deadline_fn) else None
+        if dl_val is None:
+            if callable(fallback_deadline):
+                dl_val = fallback_deadline()
+            else:
+                cur_fn = getattr(tools, "_current_deadline", None)
+                dl_val = cur_fn() if callable(cur_fn) else getattr(tools, "deadline", None)
+        if dl_val is None:
+            return None
+        left = float(dl_val) - clock.now()
+        if left <= 0.0:
+            return None
+        with lock:
+            if left <= urgent_window and not state["urgent"]:
+                state["urgent"] = True
+                state["warn"] = True
+                tier = "urgent"
+            elif left <= warn_window and not state["warn"]:
+                state["warn"] = True
+                tier = "warn"
+            else:
+                return None
+        mins = left / 60.0
+        has_sub = tools.final() is not None
+        if has_sub:
+            scored_txt = tools.scored_text()
+            if tier == "urgent":
+                return (
+                    f"[ecogym 预算提醒 · 仅剩 {mins:.1f} 分钟] 已锁定合格提交（{scored_txt}）。"
+                    "请立即停止新的 bash 探索，尽快调用 mcp__ecogym__note 记录关键发现并输出中文最终回复。"
+                )
+            return (
+                f"[ecogym 预算提醒 · 剩 {mins:.1f} 分钟] 已锁定合格提交（{scored_txt}）。"
+                "请以本提示与 MCP 工具 minutes_left 为准（勿凭步数猜测时间），控制后续实验规模并留出收尾时间。"
+            )
+        evals = int(getattr(tools, "evaluations", 0) or 0)
+        if tier == "urgent":
+            return (
+                f"[ecogym 预算告急 · 仅剩 {mins:.1f} 分钟] 当前尚无已锁定的合格提交（已做 {evals} 次 evaluate_local）！"
+                "请立即停止 bash 循环，立刻将已验证最佳改动调用 mcp__ecogym__evaluate_local 确认并在通过替换门槛后"
+                "立即 mcp__ecogym__submit 锁定，然后用 mcp__ecogym__note 收尾并输出中文最终回复。"
+            )
+        return (
+            f"[ecogym 预算提醒 · 剩 {mins:.1f} 分钟] 当前尚无已锁定的合格提交（已做 {evals} 次 evaluate_local）。"
+            "请以本提示与 MCP 工具 minutes_left 为准（勿凭步数猜测时间）：尽快将最有把握的候选调用 "
+            "mcp__ecogym__evaluate_local 确认，通过替换门槛后立即 mcp__ecogym__submit 锁定。"
+        )
+
+    return _hint
 
 
 @dataclass(frozen=True, slots=True)
@@ -871,6 +954,12 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                              min_probe_pass_rate=config.min_probe_pass_rate,
                              max_ref_local=max_ref_local,
                              **model_extra)
+        gateway.budget_hint_callback = _make_budget_hint_callback(
+            tools,
+            base_budget=base_budget,
+            deadline_fn=deadline_fn,
+            fallback_deadline=lambda: deadline,
+        )
 
         logged = []
         protocol = judge_protocol_for(config.model_tools_enabled)
@@ -1012,7 +1101,15 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                             "coverage", "cells", "fit_seconds", "seconds", "errors", "references")
             }
             if ep_model_ctx is not None:
-                for extra_key in ("python_seconds", "model_tool_seconds", "model_cache_hits", "model_cache_misses"):
+                for extra_key in (
+                    "python_seconds",
+                    "model_tool_seconds",
+                    "model_cache_hits",
+                    "model_cache_misses",
+                    "model_tool_error_count",
+                    "model_tool_errors",
+                    "last_model_tool_error",
+                ):
                     if extra_key in report:
                         scored[extra_key] = report[extra_key]
             if "rejudged" in report:  # the first judging ended as the machine's load can make it end (``judge_steady``)

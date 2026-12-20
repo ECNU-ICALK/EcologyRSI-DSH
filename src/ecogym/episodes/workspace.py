@@ -50,13 +50,14 @@ _WEAK_START_FLOOR = 0.05
 def _make_tree_writable(path: Path) -> None:
     """Restore owner read/write/traverse bits on a read-only tree so it can be replaced or removed cleanly."""
 
-    if not path.exists():
+    if path.is_symlink() or not path.exists():
         return
-    if path.is_symlink() or path.is_file():
+    if path.is_file():
         with contextlib.suppress(OSError):
             os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
         return
-    for dirpath, _dirnames, filenames in os.walk(path, topdown=True):
+    for dirpath, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
+        dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
         with contextlib.suppress(OSError):
             os.chmod(dirpath, 0o700)
         for fname in filenames:
@@ -69,14 +70,16 @@ def _make_tree_writable(path: Path) -> None:
 def _make_tree_readonly(path: Path) -> None:
     """Apply read-only permissions (0o444 files, 0o555 directories) bottom-up on a backup directory."""
 
-    for dirpath, _dirnames, filenames in os.walk(path, topdown=False):
+    for dirpath, dirnames, filenames in os.walk(path, topdown=False, followlinks=False):
+        dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
         for fname in filenames:
             fpath = Path(dirpath) / fname
             if not fpath.is_symlink():
                 with contextlib.suppress(OSError):
                     os.chmod(fpath, 0o444)
-        with contextlib.suppress(OSError):
-            os.chmod(dirpath, 0o555)
+        if not Path(dirpath).is_symlink():
+            with contextlib.suppress(OSError):
+                os.chmod(dirpath, 0o555)
 
 
 def _skip_backup_file(name: str) -> bool:
@@ -92,7 +95,9 @@ def provision_start_backup(work_dir: Path, start_program: Path | None = None) ->
     notes_dir = work_dir / "notes"
     notes_dir.mkdir(parents=True, exist_ok=True)
     backup_dir = notes_dir / "start_backup"
-    if backup_dir.exists() or backup_dir.is_symlink():
+    if backup_dir.is_symlink() or (backup_dir.exists() and not backup_dir.is_dir()):
+        backup_dir.unlink()
+    elif backup_dir.exists():
         _make_tree_writable(backup_dir)
         shutil.rmtree(backup_dir, ignore_errors=True)
     backup_dir.mkdir(parents=True, exist_ok=True)

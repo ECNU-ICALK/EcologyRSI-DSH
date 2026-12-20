@@ -812,6 +812,71 @@ def _inject_tool_hint(request: Any, hint: str) -> dict[str, Any] | None:
     return {**request, "messages": new_messages}
 
 
+def _trailing_non_mcp_tool_turn(request: Any, *, mcp_prefix: str = MCP_TOOL_PREFIX) -> bool:
+    """Return True when ``request`` ends with one or more non-MCP tool results (e.g. ``bash`` loops)."""
+
+    if not isinstance(request, dict):
+        return False
+    messages = request.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return False
+    last = messages[-1]
+    if not isinstance(last, dict):
+        return False
+    prefix_low = str(mcp_prefix or MCP_TOOL_PREFIX).lower()
+    role = last.get("role")
+    if role == "tool":
+        trailing_tools: list[dict[str, Any]] = []
+        idx = len(messages) - 1
+        while idx >= 0 and isinstance(messages[idx], dict) and messages[idx].get("role") == "tool":
+            trailing_tools.append(messages[idx])
+            idx -= 1
+        id_to_name: dict[str, str] = {}
+        if idx >= 0 and isinstance(messages[idx], dict) and messages[idx].get("role") == "assistant":
+            for tc in messages[idx].get("tool_calls") or ():
+                if not isinstance(tc, dict):
+                    continue
+                tc_id = tc.get("id")
+                fn = tc.get("function") or {}
+                tc_name = str(
+                    (fn.get("name") if isinstance(fn, dict) else None) or tc.get("name") or ""
+                ).strip()
+                if isinstance(tc_id, str) and tc_id and tc_name:
+                    id_to_name[tc_id] = tc_name
+        for msg in trailing_tools:
+            name = str(msg.get("name") or "").strip()
+            if not name:
+                tc_id = msg.get("tool_call_id")
+                if isinstance(tc_id, str):
+                    name = id_to_name.get(tc_id, "")
+            if name and name.lower().startswith(prefix_low):
+                return False
+        return True
+    if role == "user" and isinstance(last.get("content"), list):
+        tool_use_ids: list[str] = []
+        has_tool_result = False
+        for blk in last["content"]:
+            if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                has_tool_result = True
+                tu_id = blk.get("tool_use_id")
+                if isinstance(tu_id, str) and tu_id:
+                    tool_use_ids.append(tu_id)
+        if not has_tool_result:
+            return False
+        id_to_name_anth: dict[str, str] = {}
+        if len(messages) >= 2 and isinstance(messages[-2], dict) and messages[-2].get("role") == "assistant":
+            prev_content = messages[-2].get("content")
+            if isinstance(prev_content, list):
+                for item in prev_content:
+                    if isinstance(item, dict) and item.get("type") in ("tool_use", "server_tool_use"):
+                        item_id = item.get("id")
+                        item_name = str(item.get("name") or "").strip()
+                        if isinstance(item_id, str) and item_id and item_name:
+                            id_to_name_anth[item_id] = item_name
+        return all(not id_to_name_anth.get(tu_id, "").lower().startswith(prefix_low) for tu_id in tool_use_ids)
+    return False
+
+
 def _extract_reply_tool_calls(reply: Any) -> list[tuple[str, str]]:
     """Extract normalized ``(tool_name, raw_args)`` pairs from an assembled gateway reply."""
 
@@ -1682,7 +1747,8 @@ class Gateway:
                  search_mode: str | None = None,
                  free_search_backends: dict[str, Any] | None = None,
                  require_mcp_tools: bool | None = None,
-                 required_mcp_tool_prefix: str = MCP_TOOL_PREFIX) -> None:
+                 required_mcp_tool_prefix: str = MCP_TOOL_PREFIX,
+                 budget_hint_callback: Callable[[], str | None] | None = None) -> None:
         self.token = token
         self.chat = chat
         self.search_mode = search_mode
@@ -1723,6 +1789,8 @@ class Gateway:
         self.mcp_tools_missing_reason = ""
         self._mcp_preflight_checked = False
         self.noop_hints_emitted = 0
+        self.budget_hint_callback: Callable[[], str | None] | None = budget_hint_callback
+        self.budget_hints_emitted = 0
         self._tool_loop_breaker = _ToolLoopBreaker(
             repeat_threshold=tool_loop_threshold,
             noop_threshold=noop_loop_threshold,
@@ -1731,8 +1799,10 @@ class Gateway:
         )
         self.last_failure = ""  # status and provider message of the latest failed call, for the session record
         self._outcomes: list[tuple[float, bool]] = []  # (awake start, answered) for chronological stall accounting
-        # bounded awake intervals [start, end] spent queued or waiting unanswered when a call was cut off at close
+        # bounded awake intervals [start, end] spent stalled (recoverable/compensable)
         self._stalled_spans: list[tuple[float, float]] = []
+        # bounded awake intervals [start, end] cut off at session teardown/deadline (counted as lost, never compensated)
+        self._cutoff_stalled_spans: list[tuple[float, float]] = []
         # bounded awake intervals [start, end] spent waiting behind the local upstream concurrency limiter
         self._queued_spans: list[tuple[float, float]] = []
         self._lock = threading.Lock()
@@ -1902,15 +1972,17 @@ class Gateway:
         *,
         include_outcomes: bool = False,
         include_stalled: bool = False,
+        include_cutoff: bool = False,
         include_queued: bool = False,
         include_ongoing: bool = True,
         require_answered: bool = False,
     ) -> float:
-        """Merged awake seconds across requested failing-streak, stalled-span, and limiter-queue intervals."""
+        """Merged awake seconds across requested failing-streak, stalled-span, cutoff-span, and queue intervals."""
 
         with self._lock:
             ordered = sorted(self._outcomes) if include_outcomes else []
             spans = list(self._stalled_spans) if include_stalled else []
+            cutoff_spans = list(getattr(self, "_cutoff_stalled_spans", ())) if include_cutoff else []
             queued = list(self._queued_spans) if include_queued else []
             answered = self.answered
         end = clock.now() if until is None else until
@@ -1932,7 +2004,7 @@ class Gateway:
                 and end > failing_since
             ):
                 intervals.append((failing_since, end))
-        for start, stop in (*spans, *queued):
+        for start, stop in (*spans, *cutoff_spans, *queued):
             clamped = min(stop, end) if until is not None else stop
             if clamped > start:
                 intervals.append((start, clamped))
@@ -1943,7 +2015,7 @@ class Gateway:
         the first to the start of the next answered one, or to ``until`` if the run has not ended) and bounded
         waits of calls cut off while queued or still waiting for a reply when the session closed."""
 
-        return self._wait_seconds(until, include_outcomes=True, include_stalled=True)
+        return self._wait_seconds(until, include_outcomes=True, include_stalled=True, include_cutoff=True)
 
     def queued_seconds(self, until: float | None = None) -> float:
         """Awake seconds calls spent waiting behind the local upstream concurrency limiter."""
@@ -1951,19 +2023,24 @@ class Gateway:
         return self._wait_seconds(until, include_queued=True)
 
     def lost_seconds(self, until: float | None = None) -> float:
-        """Awake seconds lost to provider failures, cut-off waits, and local limiter queueing (exact union
-        matching the un-capped numerator of ``compensated_seconds``)."""
+        """Awake seconds lost to provider failures, cut-off waits, and local limiter queueing."""
 
-        return self._wait_seconds(until, include_outcomes=True, include_stalled=True, include_queued=True)
+        return self._wait_seconds(
+            until,
+            include_outcomes=True,
+            include_stalled=True,
+            include_cutoff=True,
+            include_queued=True,
+        )
 
     def compensated_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
         """Bounded awake seconds returned to the session deadline for upstream stalls and limiter queue waits.
 
         When ``include_ongoing`` is True (live session), an active failing streak is compensated only after the
         session has received at least one answer (so dead providers fail fast while transient mid/late-session
-        502 bursts do not kill an otherwise healthy retry). When ``include_ongoing`` is False (sealed session
-        accounting), only recovered stalls, bounded cut-off waits, and local queue waits count—preventing an
-        unrecovered fatal outage from masking ``_provider_starved``."""
+        502 bursts do not kill an otherwise healthy retry). Teardown-cutoff waits (``_cutoff_stalled_spans``)
+        are excluded because the session died without usable deadline extension—preventing fatal hangs cut off
+        at close/deadline from retroactively inflating ``extended_seconds`` and masking ``_provider_starved``."""
 
         if self.stall_compensation_cap <= 0.0:
             return 0.0
@@ -1971,6 +2048,7 @@ class Gateway:
             until,
             include_outcomes=True,
             include_stalled=True,
+            include_cutoff=False,
             include_queued=True,
             include_ongoing=include_ongoing,
             require_answered=True,
@@ -2110,29 +2188,29 @@ class Gateway:
                     self.last_failure = f"429: {str(detail).strip()[:400]}"
                 elif entry.get("aborted_in_queue"):
                     # Session ended while this call waited behind the upstream concurrency limiter: count the exact
-                    # bounded wait it actually spent without flipping ``failing`` into the future.
+                    # bounded wait it actually spent as a teardown cutoff (lost, never compensated).
                     self.failed += 1
                     waited = float(entry.get("queued_seconds") or entry.get("seconds") or 0.0)
                     stop = ended if ended is not None else (began + waited)
                     if stop > began:
-                        self._stalled_spans.append((began, stop))
+                        self._cutoff_stalled_spans.append((began, stop))
                 elif entry.get("aborted_by_close"):
                     # Interrupted because the session itself closed/timed out: does not flip ``failing`` or extrapolate
-                    # past session end, but time already spent queued, waiting without a first byte, or stalled silent
-                    # before close still counts as bounded stall (35ac72847a97 lost 6 min of in-flight stall otherwise).
+                    # past session end, and never retroactively inflates compensated_seconds, while time already spent
+                    # queued, waiting without a first byte, or stalled silent before close still counts as lost stall.
                     self.failed += 1
                     queued = float(entry.get("queued_seconds") or 0.0)
                     elapsed = float(entry.get("seconds") or 0.0)
                     stop = ended if ended is not None else (began + elapsed)
                     if "first_byte_seconds" not in entry and stop > began:
-                        self._stalled_spans.append((began, stop))
+                        self._cutoff_stalled_spans.append((began, stop))
                     else:
                         if queued > 0.0:
                             q_end = min(stop, began + queued) if stop > began else began + queued
-                            self._stalled_spans.append((began, q_end))
+                            self._cutoff_stalled_spans.append((began, q_end))
                         idle = float(entry.get("stream_idle_seconds") or 0.0)
                         if idle >= 15.0 and stop > began:
-                            self._stalled_spans.append((max(began, stop - idle), stop))
+                            self._cutoff_stalled_spans.append((max(began, stop - idle), stop))
                 else:
                     self.failed += 1
                     self._outcomes.append((began, False))
@@ -2380,14 +2458,33 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         return
             outbound_body = body
             if is_chat_request:
+                patched_request = entry["request"]
                 pending_hint = gateway.consume_pending_tool_loop_hint()
                 if pending_hint is not None:
-                    patched = _inject_tool_hint(entry["request"], pending_hint)
+                    patched = _inject_tool_hint(patched_request, pending_hint)
                     if patched is not None:
-                        outbound_body = json.dumps(patched, ensure_ascii=False).encode("utf-8")
+                        patched_request = patched
                         entry["noop_hint_injected"] = pending_hint
                         with gateway._lock:
                             gateway.noop_hints_emitted += 1
+                budget_cb = gateway.budget_hint_callback
+                if callable(budget_cb) and _trailing_non_mcp_tool_turn(
+                    patched_request, mcp_prefix=gateway.required_mcp_tool_prefix
+                ):
+                    budget_hint: str | None = None
+                    with contextlib.suppress(Exception):
+                        raw_hint = budget_cb()
+                        if isinstance(raw_hint, str) and raw_hint.strip():
+                            budget_hint = raw_hint.strip()
+                    if budget_hint is not None:
+                        patched = _inject_tool_hint(patched_request, budget_hint)
+                        if patched is not None:
+                            patched_request = patched
+                            entry["budget_hint_injected"] = budget_hint
+                            with gateway._lock:
+                                gateway.budget_hints_emitted += 1
+                if patched_request is not entry["request"]:
+                    outbound_body = json.dumps(patched_request, ensure_ascii=False).encode("utf-8")
             captured = bytearray()
             content_type = ""
             pool_key = gateway.pool_key(upstream)
@@ -2662,12 +2759,13 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                                 )
                             if (after_mono - idle_origin) >= idle_budget:
                                 raise TimeoutError(f"upstream stream idle timeout after {idle_budget:.0f}s")
-                            keepalive = b": keepalive\n\n"
-                            writing_downstream = True
-                            self.wfile.write(f"{len(keepalive):X}\r\n".encode() + keepalive + b"\r\n")
-                            self.wfile.flush()
-                            sent_tail = (sent_tail + keepalive)[-4:]
-                            writing_downstream = False
+                            if not sent_tail or sent_tail.endswith((b"\n\n", b"\r\n\r\n")):
+                                keepalive = b": keepalive\n\n"
+                                writing_downstream = True
+                                self.wfile.write(f"{len(keepalive):X}\r\n".encode() + keepalive + b"\r\n")
+                                self.wfile.flush()
+                                sent_tail = (sent_tail + keepalive)[-4:]
+                                writing_downstream = False
                             continue
                         if gateway._closed:
                             after_awake = clock.now()
