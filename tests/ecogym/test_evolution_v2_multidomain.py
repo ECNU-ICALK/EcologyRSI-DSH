@@ -1008,11 +1008,12 @@ class ModeBCrossDomainStandaloneTests(unittest.TestCase):
         self.assertTrue(schema.get("column_agnostic"))
 
         X_train = payload["X_train"]
-        # 9 lag + 4 season + 16 role exog + 12 role future = 41
-        self.assertEqual(X_train.shape[1], 41)
+        # V2 tabular_features: 9 lag + 4 season + 16 role exog + (1 action + 1 env + 0 state + 0 other)*3 = 35
+        self.assertEqual(schema.get("role_future_slots"), {"action": 1, "environment": 1, "state": 0, "other": 0})
+        self.assertEqual(X_train.shape[1], 35)
         self.assertTrue(np.all(np.isfinite(X_train)))
         self.assertGreater(float(np.std(X_train[:, 13:29])), 1e-3, "role_semantic_exog must be active")
-        self.assertGreater(float(np.std(X_train[:, 29:41])), 1e-3, "role_semantic_future must be active")
+        self.assertGreater(float(np.std(X_train[:, 29:35])), 1e-3, "role_semantic_future must be active")
 
         # Verify rendered predictor.py matches exact training feature width on S=24, S=1, AND unseen LODO!
         with tempfile.TemporaryDirectory() as tmp:
@@ -1052,10 +1053,10 @@ class ModeBCrossDomainStandaloneTests(unittest.TestCase):
                 out_d = p_daily.forecast(hist_d, future=_MiniFrame({"dil_b": np.full(7, 0.3)}))
                 self.assertEqual(len(out_d["bio_b"]), 3)
                 self.assertTrue(np.all(np.isfinite(out_d["bio_b"])))
-                self.assertEqual(captured_X[-1].shape, (3, 41))
+                self.assertEqual(captured_X[-1].shape, (3, 35))
                 self.assertTrue(np.allclose(captured_X[-1][:, 9:13], 0.0), "S=1 task must zero-pad seasonal slots")
 
-                # 2) Unseen LODO domain (brand-new columns, season_steps=24): exact width 41 & future-sensitive!
+                # 2) Unseen LODO domain (brand-new columns, season_steps=24): exact width 35 & future-sensitive!
                 lodo_spec = {
                     "task": "unseen.lodo.bioreactor@1",
                     "targets": ["do_lodo"],
@@ -1081,7 +1082,7 @@ class ModeBCrossDomainStandaloneTests(unittest.TestCase):
                 p_lodo.fit(hist_l, future={"air_lodo": np.full((n_l, 24), 4000.0)})
                 out_lo = p_lodo.forecast(hist_l, future=_MiniFrame({"air_lodo": np.full(24, 3000.0)}))
                 out_hi = p_lodo.forecast(hist_l, future=_MiniFrame({"air_lodo": np.full(24, 6000.0)}))
-                self.assertEqual(captured_X[-1].shape, (3, 41))
+                self.assertEqual(captured_X[-1].shape, (3, 35))
                 self.assertTrue(np.all(np.isfinite(out_hi["do_lodo"])))
                 self.assertGreater(out_hi["do_lodo"][0], out_lo["do_lodo"][0])
 

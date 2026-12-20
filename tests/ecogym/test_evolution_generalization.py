@@ -1150,7 +1150,8 @@ class TestLoopVOIFastTrackAndTimeoutRetries(unittest.TestCase):
         self.assertGreaterEqual(voi_up["ucb"], 0.005)
         self.assertFalse(_auto_fast_track_status(high_upside_view, min_delta=0.005)[0])
 
-        # 3) Low keep rate (< AUTO_FAST_TRACK_MIN_KEEP) never fast-tracks even if UCB < min_delta
+        # 3) V21 VOI saturation triggers fast-track even at low keep rate (< 60%) when agents consistently lose
+        #    to the template (no positive upside), while positive-upside low-keep stays in agent mode.
         low_keep_view = {
             "incumbent": "inc_lk",
             "rounds": [
@@ -1165,7 +1166,22 @@ class TestLoopVOIFastTrackAndTimeoutRetries(unittest.TestCase):
             ],
         }
         self.assertLess(3 / 8, AUTO_FAST_TRACK_MIN_KEEP)
-        self.assertFalse(_auto_fast_track_status(low_keep_view, min_delta=0.005)[0])
+        self.assertTrue(_auto_fast_track_status(low_keep_view, min_delta=0.005)[0])
+
+        low_keep_upside_view = {
+            "incumbent": "inc_lk_up",
+            "rounds": [
+                self._agent_round(
+                    2,
+                    "inc_lk_up",
+                    kept=3,
+                    total=8,
+                    tpl_score=0.40,
+                    per_task_overs=[0.015, 0.020, 0.012, 0.018],
+                )
+            ],
+        }
+        self.assertFalse(_auto_fast_track_status(low_keep_upside_view, min_delta=0.005)[0])
 
         # 4) Missing template_attribution falls back cleanly to AUTO_FAST_TRACK_FALLBACK_KEEP
         no_attr_round = self._agent_round(2, "inc_fb", kept=14, total=16, tpl_score=0.20, per_task_overs=[0.0] * 4)

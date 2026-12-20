@@ -865,7 +865,7 @@ def predict(weights_path, arrays, manifest, spec):
             mock.patch.object(worker_main, "_build_pytorch_tabm_net", side_effect=_fake_build_net),
         ):
             entry = worker_main._fit_pytorch_tabm(
-                x, y, device="cuda", seed=0, config={"epochs": 40, "patience": 4}
+                x, y, device="cuda", seed=0, config={"epochs": 40, "patience": 4, "refit_full": False}
             )
 
         # 1. Strictly causal scaler & target stats: computed ONLY on x[:n_tr], y[:n_tr]
@@ -985,7 +985,8 @@ def predict(weights_path, arrays, manifest, spec):
         self.assertAlmostEqual(entry_b["metrics"]["val_loss"], 0.3, places=6)
         self.assertEqual(tracker_b["loaded_state"], 2.0)
         self.assertEqual(tracker_b["item_calls_in_batch"], 0)
-        self.assertEqual(tracker_b["item_calls_total"], 4 * 2)
+        # Phase 1: 4 epochs * 2 (train+val) + Phase 2 refit_full=True: best_epoch=2 epochs * 1 (train only, 0 per-batch)
+        self.assertEqual(tracker_b["item_calls_total"], 4 * 2 + 2)
 
     def test_08_torch_sequence_adaptive_cuda_bs_zero_per_batch_item_sync_and_nan_guard(self) -> None:
         """Torch sequence uses adaptive CUDA bs (up to 256), zero per-batch .item() syncs, and NaN/early-stop guards."""

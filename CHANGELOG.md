@@ -1,5 +1,33 @@
 # Changelog
 
+## ecogym 0.6.0（2026-12-20 V21 四路实跑深度根因闭环修复：确定性分层采纳、Mode B 训练/推理特征一致、探针解耦与进化情报加固）
+
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 4 路 V20 真实运行 SQLite 账本与轨迹深度审计，完成 5 大工作流系统级根因修复（新增 5 套 V21 专项回归测试 `test_v21_{suite_tools,models_modeb,evolver,loop_relay,intel_playbook}_fixes.py`）、跨模块接缝对齐、遗留单测同步与双 V16 Colab 交付 Notebook 更新：
+
+- **统计评测门控与内循环选型修复**（`evaluation/suite.py`、`episodes/tools.py`）：
+  - **快通确定性 `stratified_bootstrap`**：`compare_suite` 在 `n_tasks <= SMALL_FIXED_SUITE_MAX_TASKS` 且 `deterministic=True` 时启用 Beran 有限块预枢轴分层自助法（`(B/(B-1))` 块方差缩放 + Welch-Satterthwaite 自由度，实测 `R=1` 零假设假阳性率 `<= 5%`），并将分组退化判定校准为实质性退化（`< -min(STRATIFIED_GROUP_TOL=0.005, task_cap)`）或统计可信退化（`< -0.002` 且组自助法上界 `< 0`），解锁快通微噪误拦同时严格拦截单组特化；
+  - **封顶校准探针永久单调棘轮**：新增 `CALIBRATED_PROBE_RATCHET_CAP = 0.90`，将校准不退步下限封顶为 `min(inc_agg - tol, max(min_rate, 0.90))`（`<= 0.90` 全段保留严格不退步，解除 `96%+` 候选被 `98.4%` 棘轮锁死，同时持续拦截 `82.9%` 等真实探针坍塌）；
+  - **内循环 `walk_forward/1` 守卫与探针修复容差**：将 SE 放宽后的 `wf_horizon_caps` 封顶至 `0.06`、新增正起点前折灾难下限（`-0.10`）；新增 `negative_pre_probe_relaxed`（负前折起点探针大涨 `>= +0.40` 且达标时放宽 `pre_floor` 至 `-0.05`）与 `strong_start_probe_repair`（修复探针失守强起点且 `probe_gain >= +0.15` 时允许 `uq/wf_delta >= -0.015` 有界技能容差，已通过探针的强起点仍严守 `wf_delta > 0`）。
+- **Mode B 共享零泄漏表格特征器、训练/推理一致与 GPU 训练器升级**（`episodes/models/{tabular_features,worker_main,broker,client_shim}.py`）：
+  - **零泄漏共享表格特征器（`tabular_features.py`，V2）**：纯 NumPy/标准库独立模块（零 `ecogym.*` 导入），按规范角色分配逐列未来槽位（`action <= 8, environment <= 12, state <= 4, other <= 4`）消除 V20 将多列未来环境平均为单标量的缺陷，内置共享物理后处理 `apply_physical_postprocess`（非负常零目标段精确保零 + `spec["bounds"]` 严格裁剪）；
+  - **原生 `predict_artifact(digest, history_df, future=fut, spec=spec)` 端到端一致**：`client_shim.py` 与 `broker.py` 保留 `segment_id` 与列序，`worker_main._predict_from_artifact` 对全部 8 类内置表格制品自动完成零泄漏特征化、预测、重构与物理后处理（彻底消除 Run #4 HTTP 500 `(60,20) vs (1,57)` 维度错配崩溃，100% 兼容旧版 `{"X_test": X}`、V1 57 维清单、`sandbox_py` 与序列制品）；
+  - **`_fit_pytorch_tabm` 100% 全前缀二阶段重训与独立 `realmlp`/`pytabkit` 升级**：保留严格因果 15% 尾部验证早停确定 `best_epoch` 后执行 100% 全前缀因果重训（带剩余预算与 NaN/Inf 保护）；移除独立 `realmlp`/`tabm` 的 `k_ensemble=1` 降级（恢复多头集成与余弦学习率默认配置）；模板内 `fit_tabular("realmlp" | "tabm")` 补全 `pytabkit` 参数翻译、有限中位数插补、CUDA→CPU 回退与显式回退原因上报。
+- **进化器探针解耦、Mode B 契约、前沿持久化、重叠/相关/黑盒告警与 `evolver.md` 升级**（`evolution/{evolver.py,evolver.md}`）：
+  - **非快通探针门控解耦与跨轮在任池化**：非快通模式下面对朴素在任模板，将 `check_candidate`/`screen_templates` 硬探针门控封顶为 `min_probe_pass_rate`（引导期下限 `0.60`）并输出非阻断参考提醒（快通与回合 `compare_suite` 维持完整不退步门控）；`_observed_incumbent_episode_probe_rate` 跨全部轮次去重池化有效在任回合；
+  - **Mode B 独立训练与探针模板全链路接通**：`_prepare_standalone_train_data` 直连共享 `tabular_features.build_tabular_train_dataset`，`_render_artifact_probe_template` 优先直调 `predict_artifact(digest, history, future=fut, spec=spec)` 并同步修复 V2 零槽位回退路径宽度一致；内置表格训练器含动作列时默认 `control_blind=False`（显式 `control_blind=True` 时突出展示融合指标与掩蔽诊断违约率）；对齐 `train_prefix_schema.json` 键名并在 `run_evolver` 汇总 `model_tool_seconds` / `device_used` 遥测；
+  - **引导前沿持久化、接力失格过滤、骨架感知重叠、宽容 `err_corr` 与黑盒完整性告警**：持久化多视角 `bootstrap_frontier`（总分/探针/分组专长）至后引导轮 `archive/` 与 `evidence/bootstrap_frontier.md`；阻止失败接力候选污染前沿基准；对新模型族或全任务一致正增益将 `err_corr >= 0.992` 降级为软告警；剔除版本号词干（`^v\d+$`）防误报；排除模板崩塌候选自动种入 `candidates/b/`；新增域无关单次拟合 `future_known` 丢弃告警与非对称原点 `y0` 变异告警；`evolver.md` 精炼补充 4 套领域通用第一性原理建模范式。
+- **外循环指纹隔离、`auto_fast_track` 解锁、引导毕业统一与复用/接力加固**（`evolution/{loop,relay}.py`）：
+  - **彻底隔离 Mode B 动态安装对 `_measurement()` 的扰动**：将 `_MODEL_CORE_RUNTIME_PACKAGES` 严格收窄至基础 ABI 集合（`numpy`/`scipy`/`torch`/`scikit-learn` + `model_python` + CUDA ABI），并对不使用 `model_tools` 的 Harness（如 `seed`）完全豁免 `model_libraries`/`model_python` 失效；
+  - **消除 `auto_fast_track` 双死锁**：`_fast_track_eligible_candidates` 放行全部为 `template_only` 或 `trivial_doc_edit` 的候选集；`_auto_fast_track_status` 在 VOI 饱和（`eff_ucb < min_delta` 或强模板非正超额）时不再被 `keep_rate >= 60%` 死锁；
+  - **统一引导毕业门控与前沿留存**：提取共享 `_bootstrap_graduation_gate`（早退平台组亏空收紧至 `0.07`）、在 `_frontier_rank` 纳入 Gen 0 探针亏空权重、通过 `_select_bootstrap_frontier` 保留至多 4 路正交引导前沿并由 `_run_evolver_session` 自动透传至后引导轮 `run_evolver`；
+  - **随机在任 `n_pool >= 4` 补齐、门控拒绝防冷重跑、复用崩盘收紧与 SD 感知接力尾损**：随机在任 `< 4` 复本/任务时触发增量补跑至 `>= 4` 再盲复用；已有 `>= 2` 次确定性 `check_candidate` 拒绝时跳过无效冷重跑；`_episode_healthy_for_reuse` 拦截同行正分下的 `0.0` 朴素回退及 `score < -0.15, spread > 0.35` 负向崩盘；`relay.py` 为单复本高胜率（`>= 75%`）候选引入有界 SD 尾损容差同时严守 `3.5 * task_cap` 硬红线。
+- **进化情报、防误证伪 Playbook、模板直评榜、高产支系保留与 GPU 原生发现**（`evolution/{experience,playbook,evidence,pareto,discovery}.py`）：
+  - **Playbook 防误证伪**：提取并记录 `template_gain`，对 `|hidden_delta| < 0.005`、正向模板剪刀差（`template_gain >= +0.005` 或传递 `>= 50%` 本地增益）及跨零 CI 严禁判 `CONFIRMED_REGRESSION`/`LOCAL_TO_HIDDEN_ILLUSION`；拦截单候选多机制捆绑（`>= 3` 标签）、剪刀差与基线失配触发的永久 `REFUTE` / `overfit_trap`；
+  - **一等模板直评 `Version × Task` 排行榜与防崩塌交叉**：提取统一 `TEMPLATE_TASK_CRASH_THRESHOLD = -0.03`，将 `relay_stages` 未晋级候选一并纳入回合与模板直评双榜，剥夺单任务模板崩塌候选的 `★` 纪录与推荐 50/50 融合/交叉资格（优先基于模板直评预测计算 `eval_basis="template_direct"`），并在 `overview.md`/`archive.md`/`archive/README.md` 自动标注“回合重写掩盖模板崩塌”警示；
+  - **高产支系保留与 GPU 原生 Mode B 发现引导**：`_clade_exhaustion` 保留仍有正向产出（`positive > 0` 或 `max_gain >= 0.001`）的高产支系；`build_island_table` 与 `select_stepping_stone_parent` 驱逐模板崩塌候选；`discovery.py` 为就绪内置训练器标注 `execution_tier`（区分 `PRED_VENV` 零 IPC CPU GBDT 与 GPU 专属算子）并在 `TASK_PROFILE.md` 警示避免通过 IPC 封装 CPU GBDT。
+- **全仓验证与交付同步**：
+  - 全仓验证：`make test`（**1,608 项单测全部通过，0 失败 / 0 错误**，57 项按预期跳过）、`make lint`（`uvx ruff@0.16.7 check src tests`，0 错误）、`node --check src/ecogym/web/plugin/lib/{client,index}.js`（0 错误）、`uv lock --check --offline`（通过）、`worker_main.py` 独立隔离自检加载 `tabular_features` v2 通过；基于最终源码提交通过 `git archive | gzip -9n` 可复现重建精简归档 `dist/ecogym-src-v16-final.tar.gz` 并同步双 V16 Colab Notebook `EXPECTED_SRC_SHA` 与 V21 摘要。
+
 ## ecogym 0.6.0（2026-12-20 V20 实跑根因闭环修复：单次拟合 O(T²) 探针、Mode B 契约/GPU 训练优化、外循环与接力加固及任务级诊断）
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 V19 真实运行 SQLite 账本与轨迹法医审计，完成 5 大工作流根因修复（新增 5 套 V20 专项回归测试 `test_v20_{episodes,models,evolver,loop_relay,intel}_fixes.py`）并同步前端/CLI、遗留单测与双 V16 Colab 交付 Notebook：

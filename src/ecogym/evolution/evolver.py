@@ -10728,7 +10728,7 @@ class EvolverTools:
         role_future_slots: dict[str, int] | None = None
         if isinstance(raw_role_slots, Mapping) and raw_role_slots:
             role_future_slots = {
-                str(b): max(1, min(_ROLE_FUTURE_SLOT_CAPS.get(str(b), 4), int(raw_role_slots.get(b, 1))))
+                str(b): max(0, min(_ROLE_FUTURE_SLOT_CAPS.get(str(b), 4), int(raw_role_slots.get(b, 0))))
                 for b in role_buckets
             }
         act_cap = _ROLE_FUTURE_SLOT_CAPS.get("action", MAX_ACTION_FUTURE_SLOTS)
@@ -10743,7 +10743,12 @@ class EvolverTools:
             ),
         )
         future_tensor_mode = str(fs.get("future_tensor_mode") or "")
-        shared_future_columns = [str(c) for c in (fs.get("shared_future_columns") or ())]
+        raw_shared_fcols = fs.get("shared_future_columns")
+        shared_future_columns = (
+            [str(c) for c in raw_shared_fcols]
+            if isinstance(raw_shared_fcols, (list, tuple))
+            else []
+        )
         trained_max_horizon = max(1, int(fs.get("trained_max_horizon", 1)))
         future_columns = [str(c) for c in (fs.get("future_columns") or ())]
         future_specs = [
@@ -11613,8 +11618,10 @@ class EvolverTools:
                 "        return out\n\n"
                 "    def _fut_slot_groups(self):\n"
                 "        def _split(items, n_slots):\n"
+                "            if n_slots <= 0:\n"
+                "                return []\n"
                 "            items = list(items)\n"
-                "            if n_slots <= 1:\n"
+                "            if n_slots == 1:\n"
                 "                return [items]\n"
                 "            if len(items) <= n_slots:\n"
                 "                res = [(e,) for e in items]\n"
@@ -11624,14 +11631,20 @@ class EvolverTools:
                 "            res = [(e,) for e in items[: n_slots - 1]]\n"
                 "            res.append(tuple(items[n_slots - 1 :]))\n"
                 "            return res\n"
-                "        act_slots = int((ROLE_FUTURE_SLOTS or {}).get('action', ACTION_FUTURE_SLOTS))\n"
-                "        groups = _split(self._fut_buckets.get('action') or [], act_slots)\n"
+                "        if isinstance(ROLE_FUTURE_SLOTS, dict):\n"
+                "            groups = []\n"
+                "            for b in ROLE_BUCKETS:\n"
+                "                b_slots = max(0, int(ROLE_FUTURE_SLOTS.get(b, 0)))\n"
+                "                if b_slots > 0:\n"
+                "                    if CONTROL_BLIND and b == 'action':\n"
+                "                        entries = []\n"
+                "                    else:\n"
+                "                        entries = self._fut_buckets.get(b) or []\n"
+                "                    groups.extend(_split(entries, b_slots))\n"
+                "            return groups\n"
+                "        groups = _split(self._fut_buckets.get('action') or [], max(1, int(ACTION_FUTURE_SLOTS)))\n"
                 "        for b in ROLE_BUCKETS[1:]:\n"
-                "            if isinstance(ROLE_FUTURE_SLOTS, dict):\n"
-                "                b_slots = max(1, int(ROLE_FUTURE_SLOTS.get(b, 1)))\n"
-                "                groups.extend(_split(self._fut_buckets.get(b) or [], b_slots))\n"
-                "            else:\n"
-                "                groups.append(self._fut_buckets.get(b) or ())\n"
+                "            groups.append(self._fut_buckets.get(b) or ())\n"
                 "        return groups\n\n"
                 "    def _role_future_tail(self, history, future, h):\n"
                 "        groups = self._fut_slot_groups()\n"

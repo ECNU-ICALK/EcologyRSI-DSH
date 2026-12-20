@@ -213,12 +213,13 @@ class ConfigAndPreflightTests(unittest.TestCase):
                 evo_b.benches = {"t1": SimpleNamespace(identity="b1")}
                 m_b1 = evo_b._measurement()
 
-                # Purely additive non-core acquired package does NOT churn Mode B measurement
+                # Purely additive non-core acquired/optional packages (incl. lightgbm) do NOT churn Mode B measurement
                 (sp / "neuralforecast-3.4.1.dist-info").mkdir()
+                (sp / "lightgbm-4.5.0.dist-info").mkdir()
                 self.assertEqual(evo_b._measurement(), m_b1)
 
-                # Adding/upgrading a core ABI package in model_python_roots changes Mode B measurement but NOT Mode A
-                (sp / "lightgbm-4.5.0.dist-info").mkdir()
+                # Adding/upgrading a core ABI package (numpy/scipy/torch/scikit-learn) changes Mode B but NOT Mode A
+                (sp / "scipy-1.14.1.dist-info").mkdir()
                 m_a2 = evo_a._measurement()
                 m_b2 = evo_b._measurement()
 

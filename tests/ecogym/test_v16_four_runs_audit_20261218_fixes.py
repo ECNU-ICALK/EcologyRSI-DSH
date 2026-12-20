@@ -457,9 +457,17 @@ class TestNaiveIncumbentProbeFloorAlignment(unittest.TestCase):
         self.assertIsNone(eff_p)
         self.assertAlmostEqual(eff_r or 0.0, 0.7725, places=4)
 
-        # 2) Naive seed incumbent with high episode probe (0.92 > min_rate 0.80): preserve true 0.92 (no clamp!)
+        # 2) Naive seed incumbent with high episode probe (0.92 > min_rate 0.80):
+        #    - non-fast-track caps hard floor at min_rate=0.80 (decoupling Run #1 deadlock)
+        #    - fast_track=True preserves full uncapped 0.92!
+        eff_p_nft, eff_r_nft = _resolve_probe_gate_incumbent(
+            ref_naive, gates, 0.92, ref_reports=ref_reports_naive, fast_track=False
+        )
+        self.assertIsNone(eff_p_nft)
+        self.assertAlmostEqual(eff_r_nft or 0.0, 0.80, places=4)
+
         eff_p_cap, eff_r_cap = _resolve_probe_gate_incumbent(
-            ref_naive, gates, 0.92, ref_reports=ref_reports_naive
+            ref_naive, gates, 0.92, ref_reports=ref_reports_naive, fast_track=True
         )
         self.assertIsNone(eff_p_cap)
         self.assertAlmostEqual(eff_r_cap or 0.0, 0.92, places=4)
@@ -491,8 +499,14 @@ class TestNaiveIncumbentProbeFloorAlignment(unittest.TestCase):
             min_probe_pass_rate=0.70,
             probe_regression_tol=0.02,
         )
+        eff_p70_r3_nft, eff_r70_r3_nft = _resolve_probe_gate_incumbent(
+            ref_naive, gates_70, 0.7725, ref_reports=ref_reports_naive, fast_track=False
+        )
+        self.assertIsNone(eff_p70_r3_nft)
+        self.assertAlmostEqual(eff_r70_r3_nft or 0.0, 0.70, places=4)
+
         eff_p70_r3, eff_r70_r3 = _resolve_probe_gate_incumbent(
-            ref_naive, gates_70, 0.7725, ref_reports=ref_reports_naive
+            ref_naive, gates_70, 0.7725, ref_reports=ref_reports_naive, fast_track=True
         )
         self.assertIsNone(eff_p70_r3)
         self.assertAlmostEqual(eff_r70_r3 or 0.0, 0.7725, places=4)
@@ -1260,8 +1274,9 @@ class TestModeBSequence3DFutureAndTabularActionSlots(unittest.TestCase):
         )
         self.assertTrue(ch_ind)
         self.assertEqual(schema.get("action_future_slots"), 2)
-        # 9 lag + 4 season + 16 role exog + (2 action + 3 other)*3 role future = 44 features
-        self.assertEqual(payload["X_train"].shape[1], 44)
+        self.assertEqual(schema.get("role_future_slots"), {"action": 2, "environment": 1, "state": 0, "other": 0})
+        # V2 tabular_features: 9 lag + 4 season + 16 role exog + (2 action + 1 env + 0 empty)*3 = 38 features
+        self.assertEqual(payload["X_train"].shape[1], 38)
         self.assertTrue(np.all(np.isfinite(payload["X_train"])))
 
         # Opposite-sign controls stay unpooled in _role_future_vector(action_slots=2)
@@ -1314,14 +1329,18 @@ class TestModeBSequence3DFutureAndTabularActionSlots(unittest.TestCase):
                         "env_a": np.zeros(6),
                     }),
                 )
-            self.assertEqual(seen_X[0].shape, (3, 44))
+            self.assertEqual(seen_X[0].shape, (3, 38))
             # Slot 0 (u_pos) positive at col 29..31; Slot 1 (u_neg) negative at col 32..34
             self.assertGreater(float(seen_X[0][0, 29]), 1.0)
             self.assertLess(float(seen_X[0][0, 32]), -1.0)
 
-            # Legacy tabular artifact (without action_future_slots) stays 41-wide!
+            # Legacy V1 tabular artifact (without V2 role/version keys) stays 41-wide!
             leg_dir = Path(tmp) / "tab_leg"
-            leg_schema = {k: v for k, v in schema.items() if k != "action_future_slots"}
+            leg_schema = {
+                k: v
+                for k, v in schema.items()
+                if k not in ("action_future_slots", "role_future_slots", "tabular_feature_version")
+            }
             EvolverTools._render_artifact_probe_template(
                 leg_dir,
                 "1" * 64,

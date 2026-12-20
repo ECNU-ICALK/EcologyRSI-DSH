@@ -1013,14 +1013,22 @@ class ProbeSuiteCalibrationAndNonRegressionTests(unittest.TestCase):
         self.assertTrue(v_pass.passed)
         self.assertAlmostEqual(v_pass.required_pass_rate or 0.0, 0.90)
 
-        # inc=1.0 -> req=0.98
+        # inc=1.0 -> V21 caps permanent calibrated probe ratchet at 0.90 (still blocks < 0.90, unblocks >= 0.90)
         v_top = evaluate_probe_gate(
             {"t1": {"probe_passed": False, "probe_pass_rate": 0.97, "probe_status": "failed", "failed_probes": ["p"]}},
             gates,
             incumbent_pass_rate=1.0,
         )
-        self.assertFalse(v_top.passed)
-        self.assertAlmostEqual(v_top.required_pass_rate or 0.0, 0.98)
+        self.assertTrue(v_top.passed)
+        self.assertAlmostEqual(v_top.required_pass_rate or 0.0, 0.90)
+
+        v_top_fail = evaluate_probe_gate(
+            {"t1": {"probe_passed": False, "probe_pass_rate": 0.89, "probe_status": "failed", "failed_probes": ["p"]}},
+            gates,
+            incumbent_pass_rate=1.0,
+        )
+        self.assertFalse(v_top_fail.passed)
+        self.assertAlmostEqual(v_top_fail.required_pass_rate or 0.0, 0.90)
 
         # inc=0.71 -> max(0.70, 0.69) = 0.70
         v_edge = evaluate_probe_gate(

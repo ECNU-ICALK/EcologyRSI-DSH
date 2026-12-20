@@ -872,10 +872,17 @@ class TestV20ReuseFilterAndStickyFastTrack(unittest.TestCase):
         self.assertFalse(_episode_healthy_for_reuse(crash_no_probe, peers=[crash_no_probe, healthy_peer]))
         # Healthy peer itself stays healthy
         self.assertTrue(_episode_healthy_for_reuse(healthy_peer, peers=[crash_no_probe, healthy_peer]))
-        # Spread <= 0.50 is NOT rejected (-0.30 vs +0.10 -> spread 0.40 <= 0.50)
-        self.assertTrue(
+        # V21 tightened peer crash threshold: score < -0.15 & spread > 0.35 against peer > 0.05 -> REJECTED
+        self.assertFalse(
             _episode_healthy_for_reuse(
                 {**crash_no_probe, "score": -0.30},
+                peers=[{**healthy_peer, "score": 0.10}],
+            )
+        )
+        # Spread <= 0.35 is NOT rejected (-0.20 vs +0.10 -> spread 0.30 <= 0.35)
+        self.assertTrue(
+            _episode_healthy_for_reuse(
+                {**crash_no_probe, "score": -0.20},
                 peers=[{**healthy_peer, "score": 0.10}],
             )
         )

@@ -1829,10 +1829,11 @@ class AdversarialAndRegressionTests(unittest.TestCase):
             unscored = np.zeros(len(stage.cells), dtype=int)
             eval_base = Evaluation(Genome("inc"), stage, stage.baseline.copy(), unscored)
             eval_win = Evaluation(Genome("win"), stage, stage.observed.copy(), unscored)
-            # Micro-step: 3/4 tasks positive (+0.0020) and 1/4 tiny dip (-0.0002) -> below min_delta and
-            # not Pareto-passing, yet win_share=0.75 & mean=+0.00145 -> genuine CONFIRMED_MICRO_STEP!
-            pred_micro_pos = stage.baseline + 0.0020 * (stage.observed - stage.baseline)
-            pred_micro_dip = stage.baseline - 0.0002 * (stage.observed - stage.baseline)
+            # Micro-step: 3/4 tasks positive (+0.0028) and 1/4 small dip (-0.0025 > PLATEAU_TASK_TOLERANCE=0.002)
+            # so deterministic stratified_bootstrap does not auto-adopt via pareto_improvement, while both groups stay
+            # positive, below min_delta, win_share=0.75 & mean=+0.001475 -> genuine CONFIRMED_MICRO_STEP!
+            pred_micro_pos = stage.baseline + 0.0028 * (stage.observed - stage.baseline)
+            pred_micro_dip = stage.baseline - 0.0025 * (stage.observed - stage.baseline)
             eval_micro_pos = Evaluation(Genome("micro_pos"), stage, pred_micro_pos, unscored)
             eval_micro_dip = Evaluation(Genome("micro_dip"), stage, pred_micro_dip, unscored)
             # Overfit illusion: negative hidden delta

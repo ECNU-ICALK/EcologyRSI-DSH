@@ -166,8 +166,12 @@ class TestP0ReuseMeasurement(unittest.TestCase):
                 self.assertEqual(m_a0, m_a1)
                 self.assertEqual(m_b0, m_b1, "Purely additive acquired packages must NOT churn Mode B measurement!")
 
-                # Upgrading/adding a core ABI package (e.g., xgboost / torch / nvidia-cublas) MUST flip Mode B!
+                # Optional/transitive GBDT packages (e.g., xgboost) also do NOT churn Mode B measurement in V21
                 (sp / "xgboost-2.1.3.dist-info").mkdir(parents=True)
+                self.assertEqual(evo_b._measurement(), m_b1)
+
+                # Upgrading/adding a core ABI package (numpy/scipy/torch/scikit-learn) MUST flip Mode B!
+                (sp / "scipy-1.15.0.dist-info").mkdir(parents=True)
                 m_a2 = evo_a._measurement()
                 m_b2 = evo_b._measurement()
                 self.assertEqual(m_a0, m_a2)

@@ -204,7 +204,8 @@ class TestV10SmartAutoFastTrack(unittest.TestCase):
         self.assertFalse(sat6)
         self.assertFalse(_auto_fast_track_status(v_g6)[0])
 
-        # Microcosm Gen 7: tpl=0.4938 > ep=0.4923 (-0.0015), but only 7/16 (43.8% < 65%) kept -> stay agent mode
+        # Microcosm Gen 7: tpl=0.4938 > ep=0.4923 (-0.0015), 7/16 (43.8%) kept -> V21 VOI saturation triggers
+        # fast-track without waiting for keep >= 60% because agents consistently lose to the template.
         v_g7 = {
             "incumbent": "g7a",
             "rounds": [
@@ -214,7 +215,9 @@ class TestV10SmartAutoFastTrack(unittest.TestCase):
                 )
             ],
         }
-        self.assertFalse(_auto_fast_track_status(v_g7)[0])
+        ok7, note7 = _auto_fast_track_status(v_g7)
+        self.assertTrue(ok7)
+        self.assertIn("内循环已饱和", note7)
 
         # Microcosm Gen 8: 11/16 (68.8% >= 65%) kept AND tpl=0.4938 >= 0.25 AND ep_over=-0.0009 <= +0.001 -> fast-track!
         v_g8 = {

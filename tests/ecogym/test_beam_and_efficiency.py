@@ -2941,11 +2941,13 @@ class ColabV6ForensicOptimizationTests(unittest.TestCase):
             h_g1b = _fake_harness("g1b", "d_g1b")
             h_g6a = _fake_harness("g6a", "d_g6a")
 
-            def _make_eps(harness: str, role: str, kept_n: int, score: float, gen: int) -> list[dict[str, object]]:
+            def _make_eps(
+                harness: str, role: str, kept_n: int, score: float, gen: int, reps: int = 2
+            ) -> list[dict[str, object]]:
                 eps = []
                 idx = 0
                 for t in tasks:
-                    for rep in range(2):
+                    for rep in range(reps):
                         eps.append({
                             "episode": f"ep:g{gen}:{harness}:{t.id}:{rep}",
                             "task": t.id, "harness": harness, "role": role,
@@ -2969,27 +2971,40 @@ class ColabV6ForensicOptimizationTests(unittest.TestCase):
                 self.assertIsNone(evo._reusable_incumbent_episodes(view_r1, h_g1b, snap, "m1", generation=2))
             self.assertEqual(evo._incumbent_baseline(view_r1, h_g1b, snap), {})
 
-            # 2) Once R2 runs unbiased role="incumbent" episodes (still stochastic kept=2/8), reuse is allowed
-            #    up to STOCHASTIC_INCUMBENT_REUSE_MAX_AGE (2 rounds: R3, R4) and expires at R5!
+            # 2) Once R2 runs unbiased role="incumbent" episodes (still stochastic kept=2/8):
+            #    - V21 under-pooled n=2/task (< STOCHASTIC_INCUMBENT_MIN_POOL_REPS=4) blocks blind reuse at gen=3
+            #      so the loop triggers incremental top-up to n>=4 before blind reuse.
+            #    - Once pooled to n>=4/task, blind reuse unlocks up to STOCHASTIC_INCUMBENT_REUSE_MAX_AGE
+            #      and expires at +1!
             view_r2 = {
                 "rounds": [
                     *view_r1["rounds"],
                     {
                         "generation": 2, "finished": True, "plan": {"measurement": "m1"},
-                        "episodes": _make_eps("d_g1b", "incumbent", kept_n=2, score=0.1915, gen=2),
+                        "episodes": _make_eps("d_g1b", "incumbent", kept_n=2, score=0.1915, gen=2, reps=2),
+                    },
+                ]
+            }
+            view_r2_pooled = {
+                "rounds": [
+                    *view_r1["rounds"],
+                    {
+                        "generation": 2, "finished": True, "plan": {"measurement": "m1"},
+                        "episodes": _make_eps("d_g1b", "incumbent", kept_n=4, score=0.1915, gen=2, reps=4),
                     },
                 ]
             }
             with patch.object(evo, "_evaluation", return_value=object()):
-                self.assertIsNotNone(evo._reusable_incumbent_episodes(view_r2, h_g1b, snap, "m1", generation=3))
+                self.assertIsNone(evo._reusable_incumbent_episodes(view_r2, h_g1b, snap, "m1", generation=3))
+                self.assertIsNotNone(evo._reusable_incumbent_episodes(view_r2_pooled, h_g1b, snap, "m1", generation=3))
                 self.assertIsNotNone(
                     evo._reusable_incumbent_episodes(
-                        view_r2, h_g1b, snap, "m1", generation=2 + STOCHASTIC_INCUMBENT_REUSE_MAX_AGE
+                        view_r2_pooled, h_g1b, snap, "m1", generation=2 + STOCHASTIC_INCUMBENT_REUSE_MAX_AGE
                     )
                 )
                 self.assertIsNone(
                     evo._reusable_incumbent_episodes(
-                        view_r2, h_g1b, snap, "m1", generation=2 + STOCHASTIC_INCUMBENT_REUSE_MAX_AGE + 1
+                        view_r2_pooled, h_g1b, snap, "m1", generation=2 + STOCHASTIC_INCUMBENT_REUSE_MAX_AGE + 1
                     )
                 )
             bl_r2 = evo._incumbent_baseline(view_r2, h_g1b, snap)

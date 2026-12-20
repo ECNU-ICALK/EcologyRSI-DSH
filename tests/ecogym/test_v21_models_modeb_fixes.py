@@ -69,7 +69,10 @@ except Exception:
     _REAL_TORCH = None
     _HAS_TORCH = False
 
-_PY310_TORCH_EXE = Path("/Users/jiezhou/anaconda/envs/py310/bin/python")
+_PY310_TORCH_EXE = Path(
+    os.environ.get("ECOGYM_TEST_TORCH_PYTHON")
+    or (Path.home() / "anaconda" / "envs" / "py310" / "bin" / "python")
+)
 
 
 class _MiniDataFrame:

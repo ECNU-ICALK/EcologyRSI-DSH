@@ -995,7 +995,10 @@ class TestP2ControlBlindBlendGatesDryRunAndDiscoveryAcquire(unittest.TestCase):
         )
         self.assertTrue(ci_cb)
         self.assertTrue(schema_cb["control_blind"])
-        self.assertEqual(schema_cb["action_future_slots"], 1)
+        # V2 tabular_features omits action future slots structurally under control_blind=True (0 slots vs 1 open)
+        self.assertEqual(schema_cb["action_future_slots"], 0)
+        self.assertEqual((schema_cb.get("role_future_slots") or {}).get("action"), 0)
+        self.assertEqual(schema_open["action_future_slots"], 1)
         self.assertFalse(schema_open.get("control_blind", False))
         self.assertEqual(payload_cb["X_train"].shape[0], payload_open["X_train"].shape[0])
 

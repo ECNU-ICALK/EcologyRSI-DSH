@@ -377,8 +377,9 @@ class TestP0PlaybookExperienceAndDeadEndCatch22(unittest.TestCase):
         )
         self.assertEqual(v_r3, VERDICT_TRADE_OFF_SPECIALIST)
 
-        # Genuine regression (strictly negative CI or deep drop <= -0.002 or weak groups) remains CONFIRMED_REGRESSION
-        v_neg_ci, _ = _classify_verdict(
+        # Sub-practical magnitude (|hidden_delta| < 0.005) stays TRADE_OFF_SPECIALIST even if CI doesn't cross 0;
+        # genuine regression (|hidden_delta| >= 0.005 with negative CI or credible veto) is CONFIRMED_REGRESSION
+        v_small_neg_ci, _ = _classify_verdict(
             adopted=False,
             passed_gate=False,
             status="not_adopted",
@@ -388,6 +389,22 @@ class TestP0PlaybookExperienceAndDeadEndCatch22(unittest.TestCase):
             credible_veto=True,
             horizons={},
             groups={"g1": 0.015, "g2": -0.018},
+            local_uq_delta=None,
+            err_corr=None,
+            ci_crosses_zero=False,
+        )
+        self.assertEqual(v_small_neg_ci, VERDICT_TRADE_OFF_SPECIALIST)
+
+        v_neg_ci, _ = _classify_verdict(
+            adopted=False,
+            passed_gate=False,
+            status="not_adopted",
+            hidden_delta=-0.006,
+            win_share=0.5,
+            task_deltas=[0.015, -0.027],
+            credible_veto=True,
+            horizons={},
+            groups={"g1": 0.015, "g2": -0.027},
             local_uq_delta=None,
             err_corr=None,
             ci_crosses_zero=False,
@@ -555,7 +572,17 @@ class TestP1CheckCandidateAndScreeningHardening(unittest.TestCase):
         )
         ref_naive = {"t1": {"probe_status": "failed", "probe_pass_rate": 0.0, "probe_passed": False}}
         ref_reports = {"t1": {"status": "ok", "score": 0.0, "coverage": 1.0}}
-        eff_p, eff_r = _resolve_probe_gate_incumbent(ref_naive, gates, 0.8772, ref_reports=ref_reports)
+        # Non-fast-track V21 decoupling: naive seed incumbent caps check_candidate floor at min_probe_pass_rate=0.70
+        eff_p_nft, eff_r_nft = _resolve_probe_gate_incumbent(
+            ref_naive, gates, 0.8772, ref_reports=ref_reports, fast_track=False
+        )
+        self.assertIsNone(eff_p_nft)
+        self.assertAlmostEqual(eff_r_nft or 0.0, 0.70, places=4)
+
+        # Fast-track preserves full uncapped episode rate 0.8772 -> required=0.8572 (NOT 0.70!)
+        eff_p, eff_r = _resolve_probe_gate_incumbent(
+            ref_naive, gates, 0.8772, ref_reports=ref_reports, fast_track=True
+        )
         self.assertIsNone(eff_p)
         self.assertAlmostEqual(eff_r or 0.0, 0.8772, places=4)
 

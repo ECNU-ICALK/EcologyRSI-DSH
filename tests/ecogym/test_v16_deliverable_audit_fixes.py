@@ -264,12 +264,14 @@ class TestCPUReviewFixes(unittest.TestCase):
                 {"name": "b", "template_only": False, "trivial_doc_edit": False},
             ])
         )
-        # Single candidate with trivial_doc_edit alone does NOT force fast-track
-        self.assertFalse(
+        # Single candidate (or all candidates) with trivial_doc_edit stays fast-track eligible in V21
+        self.assertTrue(
             _fast_track_eligible_candidates([
                 {"name": "a", "template_only": False, "trivial_doc_edit": True},
             ])
         )
+        # Empty candidate list is never fast-track eligible
+        self.assertFalse(_fast_track_eligible_candidates([]))
 
         # Verify _fast_track_note states task_cap, PARETO_TIE, PLATEAU_TASK_TOLERANCE, and "不论区间是否跨 0"
         evo = object.__new__(Evolution)
