@@ -501,6 +501,22 @@ def _collect_ready_builtin_trainers(
             dev = "cpu" if (spec.builtin or "torch" not in spec.requires_packages) else eff_device
         is_seq = spec.interface == "sequence"
         model_type = "sequence_future_conditioned" if is_seq else "tabular"
+        req_pkgs = tuple(spec.requires_packages)
+        is_gpu_exclusive = (
+            dev == "cuda"
+            or "torch" in req_pkgs
+            or "pytabkit" in req_pkgs
+        )
+        is_pred_venv_native_cpu = (
+            not is_gpu_exclusive
+            and trainer_id in ("lightgbm", "xgboost")
+        )
+        execution_tier = (
+            "gpu_exclusive"
+            if is_gpu_exclusive
+            else ("pred_venv_native_cpu" if is_pred_venv_native_cpu else "sandbox_cpu")
+        )
+        backend = "pytabkit" if "pytabkit" in req_pkgs else ("torch" if "torch" in req_pkgs else "")
         invocation = (
             f"train_standalone_model(trainer='{trainer_id}', ...) | "
             f"ecogym_models.fit_sequence('{trainer_id}', history, spec, future=...) + "
@@ -519,6 +535,8 @@ def _collect_ready_builtin_trainers(
             "interface": spec.interface,
             "family": spec.family,
             "device": dev,
+            "execution_tier": execution_tier,
+            **({"backend": backend} if backend else {}),
             "speed_tier": spec.speed_tier,
             "future_conditioned": is_seq,
             "description": spec.description,
@@ -555,6 +573,9 @@ def _mode_b_training_profile(model_context: Any | None) -> dict[str, Any] | None
     ready_trainers = _collect_ready_builtin_trainers(model_context, caps, eff_device=eff_device)
     seq_ids = [t["id"] for t in ready_trainers if t["interface"] == "sequence"]
     tab_ids = [t["id"] for t in ready_trainers if t["interface"] == "tabular"]
+    gpu_exclusive_ids = [t["id"] for t in ready_trainers if t.get("execution_tier") == "gpu_exclusive"]
+    native_cpu_gbdt_ids = [t["id"] for t in ready_trainers if t.get("execution_tier") == "pred_venv_native_cpu"]
+    sandbox_cpu_ids = [t["id"] for t in ready_trainers if t.get("execution_tier") == "sandbox_cpu"]
     training_tracks: list[str] = []
     if seq_ids:
         training_tracks.append(
@@ -572,32 +593,9 @@ def _mode_b_training_profile(model_context: Any | None) -> dict[str, Any] | None
         "cross_task_custom_trainer (fit_future -> Track-1 .onnx | Track-2 model_def.py + .safetensors/.npz)",
         "single_task_causal_fit_custom_model (Predictor.fit isolated GPU model-python sandbox)",
     ])
-    profile: dict[str, Any] = {
-        "enabled": True,
-        "pretrained_weights_preloaded": pretrained_on,
-        "zero_pretrained_default": not pretrained_on,
-        "dynamic_acquisition_enabled": acquire_on,
-        "device": eff_device,
-        "cuda_available": cuda_available,
-        "operators": [
-            "torch",
-            "torchdiffeq",
-            "lightgbm",
-            "xgboost",
-            "catboost",
-            "scikit-learn",
-            "scipy",
-            "safetensors",
-            "onnx",
-            "onnxruntime",
-        ],
-        "ready_builtin_trainers": ready_trainers,
-        "training_tracks": training_tracks,
-        "train_seconds_limit": float(getattr(cfg, "model_train_seconds", 300.0) or 300.0),
-    }
+    acquired_pkgs: list[dict[str, str]] = []
+    acquired_models: list[dict[str, str]] = []
     if acquire_on:
-        acquired_pkgs: list[dict[str, str]] = []
-        acquired_models: list[dict[str, str]] = []
         with contextlib.suppress(Exception):
             from ..episodes.models.acquire import AcquiredResourceRegistry, acquired_models_root
 
@@ -621,6 +619,57 @@ def _mode_b_training_profile(model_context: Any | None) -> dict[str, Any] | None
                         "repo_id": rid,
                         "revision": str(mdl.get("revision") or mdl.get("resolved_revision") or ""),
                     })
+    acquired_gpu_repos = [m["repo_id"] for m in acquired_models if m.get("repo_id")]
+    gpu_ops_desc = ", ".join(gpu_exclusive_ids) if gpu_exclusive_ids else "deep tabular/sequence PyTorch operators"
+    native_gbdt_desc = "/".join(native_cpu_gbdt_ids) if native_cpu_gbdt_ids else "lightgbm/xgboost"
+    execution_tier_guidance: dict[str, Any] = {
+        "pred_venv_native_cpu_gbdts": native_cpu_gbdt_ids,
+        "gpu_exclusive_trainers": gpu_exclusive_ids,
+        **({"sandbox_cpu_trainers": sandbox_cpu_ids} if sandbox_cpu_ids else {}),
+        **({"acquired_gpu_models": acquired_gpu_repos} if acquired_gpu_repos else {}),
+        "ipc_warning": (
+            f"PRED_VENV runs native CPU GBDTs ({native_gbdt_desc}, scikit-learn) in-process with zero IPC "
+            f"overhead. Avoid wrapping CPU {native_gbdt_desc} via row-by-row ecogym_models IPC; reserve "
+            f"the model-python GPU sandbox strictly for GPU-exclusive operators ({gpu_ops_desc}) and "
+            "dynamically acquired open-weight foundation models."
+        ),
+        "batched_gpu_pattern": (
+            "Pack multi-target/multi-horizon queries into a single batched matrix call per origin "
+            "(ecogym_models.predict_tabular / predict_tabular_batch / predict_sequence / predict_artifact); "
+            "never issue per-step or per-target scalar IPC loops."
+        ),
+        "causal_residual_decomposition": (
+            "y_hat = y_anchor + r_action_sign_constrained(u_fut) + g_control_blind(hist, env_fut): "
+            "keep counterfactual probe monotonicity inside a fast sign-constrained action head while "
+            "training batched GPU-exclusive neural/tabular/foundation operators on the smooth control-blind "
+            "residual g_control_blind(hist, env_fut), fused via strictly causal OOF convex weights."
+        ),
+    }
+    profile: dict[str, Any] = {
+        "enabled": True,
+        "pretrained_weights_preloaded": pretrained_on,
+        "zero_pretrained_default": not pretrained_on,
+        "dynamic_acquisition_enabled": acquire_on,
+        "device": eff_device,
+        "cuda_available": cuda_available,
+        "operators": [
+            "torch",
+            "torchdiffeq",
+            "lightgbm",
+            "xgboost",
+            "catboost",
+            "scikit-learn",
+            "scipy",
+            "safetensors",
+            "onnx",
+            "onnxruntime",
+        ],
+        "ready_builtin_trainers": ready_trainers,
+        "execution_tier_guidance": execution_tier_guidance,
+        "training_tracks": training_tracks,
+        "train_seconds_limit": float(getattr(cfg, "model_train_seconds", 300.0) or 300.0),
+    }
+    if acquire_on:
         profile["dynamic_acquisition"] = {
             "enabled": True,
             "host_tools": ["install_model_package", "download_model_weights"],
@@ -1145,41 +1194,93 @@ def discover_methods(
         )
         builtin_trainers_section = ""
         if ready_trainers:
+            def _fmt_trainer(t: Mapping[str, Any]) -> str:
+                bk = f"，backend=`{t['backend']}`" if t.get("backend") else ""
+                sp = f"，{t['speed_tier']}" if t.get("speed_tier") else ""
+                return (
+                    f"`{t['id']}`（{t.get('name', t['id'])}，{t.get('family', '')}，"
+                    f"device=`{t.get('device', '')}`{bk}{sp}）"
+                )
+
             seq_tr = [t for t in ready_trainers if isinstance(t, Mapping) and t.get("interface") == "sequence"]
-            tab_tr = [t for t in ready_trainers if isinstance(t, Mapping) and t.get("interface") == "tabular"]
+            gpu_tab_tr = [
+                t for t in ready_trainers
+                if isinstance(t, Mapping)
+                and t.get("interface") == "tabular"
+                and t.get("execution_tier") == "gpu_exclusive"
+            ]
+            native_cpu_tr = [
+                t for t in ready_trainers
+                if isinstance(t, Mapping) and t.get("execution_tier") == "pred_venv_native_cpu"
+            ]
+            other_cpu_tr = [
+                t for t in ready_trainers
+                if isinstance(t, Mapping)
+                and t.get("interface") == "tabular"
+                and t.get("execution_tier") == "sandbox_cpu"
+            ]
             tr_lines = [
-                f"- **已就绪内置 GPU/神经/表格训练器（共 {len(ready_trainers)} 个，零额外安装即可直接调用）**：",
+                f"- **已就绪内置 GPU/神经/表格训练器（共 {len(ready_trainers)} 个，"
+                "零额外安装即可直接调用；按执行层级区分）**：",
             ]
             if seq_tr:
-                seq_desc = "；".join(
-                    f"`{t['id']}`（{t.get('name', t['id'])}，{t.get('family', '')}，"
-                    f"device=`{t.get('device', '')}`"
-                    + (f"，{t['speed_tier']}" if t.get("speed_tier") else "")
-                    + "）"
-                    for t in seq_tr
+                seq_desc = "；".join(_fmt_trainer(t) for t in seq_tr)
+                tr_lines.append(
+                    f"  - **GPU 独占序列/已知未来条件训练器（`sequence_future_conditioned`）**：{seq_desc}"
                 )
-                tr_lines.append(f"  - **序列/已知未来条件训练器（`sequence_future_conditioned`）**：{seq_desc}")
                 tr_lines.append(
                     "    - 调用契约：跨任务独立制品 `train_standalone_model(trainer=\"<id>\", ...)`；"
                     "单任务模板内 `ecogym_models.fit_sequence(\"<id>\", history, spec, future=...)` + "
                     "`ecogym_models.predict_sequence(handle, history, future=...)`"
                     "（需在 `template/model_tools.json` 声明 `\"trainers\": [\"<id>\"]`）。"
                 )
-            if tab_tr:
-                tab_desc = "；".join(
-                    f"`{t['id']}`（{t.get('name', t['id'])}，{t.get('family', '')}，"
-                    f"device=`{t.get('device', '')}`"
-                    + (f"，{t['speed_tier']}" if t.get("speed_tier") else "")
-                    + "）"
-                    for t in tab_tr
-                )
-                tr_lines.append(f"  - **表格训练器（`tabular`）**：{tab_desc}")
+            if gpu_tab_tr:
+                gpu_tab_desc = "；".join(_fmt_trainer(t) for t in gpu_tab_tr)
+                tr_lines.append(f"  - **GPU 独占深度表格训练器（`deep_tabular`）**：{gpu_tab_desc}")
                 tr_lines.append(
                     "    - 调用契约：跨任务独立制品 `train_standalone_model(trainer=\"<id>\", ...)`；"
                     "单任务模板内 `ecogym_models.fit_tabular(\"<id>\", X, y)` + "
                     "`ecogym_models.predict_tabular(handle, X)`"
                     "（需在 `template/model_tools.json` 声明 `\"trainers\": [\"<id>\"]`）。"
                 )
+            if existing_mdls:
+                acq_mdl_desc = "、".join(
+                    f"`{m['repo_id']}`" for m in existing_mdls if isinstance(m, Mapping) and m.get("repo_id")
+                )
+                if acq_mdl_desc:
+                    tr_lines.append(
+                        f"  - **已获取 GPU 独占开源预训练基座权重**：{acq_mdl_desc}"
+                        "（经 `ECOGYM_ACQUIRED_MODELS_DIR` + `local_files_only=True` 离线 GPU 批量推理或微调）。"
+                    )
+            if native_cpu_tr or other_cpu_tr:
+                cpu_tab_desc = "；".join(_fmt_trainer(t) for t in (*native_cpu_tr, *other_cpu_tr))
+                tr_lines.append(f"  - **CPU 表格训练器（`tabular`）**：{cpu_tab_desc}")
+                tr_lines.append(
+                    "    - 调用契约：跨任务独立制品 `train_standalone_model(trainer=\"<id>\", ...)`；"
+                    "单任务模板内 `ecogym_models.fit_tabular(\"<id>\", X, y)` + "
+                    "`ecogym_models.predict_tabular(handle, X)`"
+                    "（需在 `template/model_tools.json` 声明 `\"trainers\": [\"<id>\"]`）。"
+                )
+            native_names = " / ".join(f"`{t['id']}`" for t in native_cpu_tr) or "`lightgbm` / `xgboost`"
+            tr_lines.append(
+                f"  - **⚠ `PRED_VENV` 原生 CPU GBDT vs GPU 独占算子分工原则（切勿用 IPC 包装 CPU 树模型）**："
+                f"预测沙箱 `PRED_VENV` 已原生内置高速零 IPC 的 CPU GBDT（{native_names}、`scikit-learn`），"
+                f"**严禁把 CPU {native_names} 通过 `ecogym_models` 逐行跨进程 IPC 包装**"
+                "（会引入数百秒通信延迟且无 GPU 收益）；"
+                "请将 `model-python` GPU 沙箱算力集中用于 **GPU 独占算子**"
+                "（上述深度表格/序列神经网及按需动态获取的开源预训练基座）。"
+            )
+            tr_lines.append(
+                "  - **高效集成范式（Batched GPU + Causal-Residual Decomposition）**：\n"
+                "    1) **单次批量 GPU 推理**：在 `forecast()` 中将多目标/多时距查询打包为单个二维矩阵，调用一次 "
+                "`ecogym_models.predict_tabular(...)` / `predict_tabular_batch(...)` / "
+                "`predict_sequence(...)` / `predict_artifact(...)`，禁止逐步/逐目标循环发 IPC；\n"
+                "    2) **因果残差分解（Causal-Residual Decomposition）**："
+                "`y_hat = y_anchor + r_action_sign_constrained(u_fut) + g_control_blind(hist, env_fut)`——"
+                "用轻量符号约束控制头严格保障 `counterfactual_probes` 物理单调性，"
+                "让高容量 GPU 独占算子专注拟合平滑的 `control_blind` 残差 "
+                "`g_control_blind(hist, env_fut)` 并通过严格因果 OOF 凸融合集成。"
+            )
             tr_lines.append(
                 "  - **优先复用原则**：上述内置训练器已在无网沙箱中就绪；"
                 "仅当现有内置训练器与自定义脚本存在明确架构缺口时，"

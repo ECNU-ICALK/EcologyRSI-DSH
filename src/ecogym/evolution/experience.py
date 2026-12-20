@@ -1674,6 +1674,66 @@ def candidate_judge_timeout_info(
     return contaminated, jto_count, total_eps
 
 
+def _extract_candidate_template_gain(
+    round_: Mapping[str, Any],
+    cand: Mapping[str, Any],
+    *,
+    name: str,
+    digest_id: str,
+) -> float | None:
+    """Extract hidden fixed-template gain vs incumbent template for a candidate if available."""
+
+    tattr = round_.get("template_attribution")
+    if isinstance(tattr, Mapping):
+        comps = tattr.get("comparisons")
+        if isinstance(comps, Mapping) and name and isinstance(comps.get(name), Mapping):
+            mean_matched = comps[name].get("mean_on_matched_tasks")
+            if isinstance(mean_matched, Mapping):
+                tg = finite_float(mean_matched.get("template_gain"))
+                if tg is not None:
+                    return tg
+        arms = tattr.get("arms")
+        if isinstance(arms, Mapping):
+            inc_arm = arms.get("incumbent")
+            cand_arm = arms.get(name) if name else None
+            if not isinstance(cand_arm, Mapping) and digest_id:
+                for arm_lbl, arm_val in arms.items():
+                    if (
+                        arm_lbl != "incumbent"
+                        and isinstance(arm_val, Mapping)
+                        and str(arm_val.get("harness") or "") == digest_id
+                    ):
+                        cand_arm = arm_val
+                        break
+            if isinstance(inc_arm, Mapping) and isinstance(cand_arm, Mapping):
+                inc_tasks = inc_arm.get("tasks") if isinstance(inc_arm.get("tasks"), Mapping) else {}
+                cand_tasks = cand_arm.get("tasks") if isinstance(cand_arm.get("tasks"), Mapping) else {}
+                diffs: list[float] = []
+                for tid, c_row in cand_tasks.items():
+                    i_row = inc_tasks.get(tid)
+                    if not isinstance(c_row, Mapping) or not isinstance(i_row, Mapping):
+                        continue
+                    c_tpl = c_row.get("template") if isinstance(c_row.get("template"), Mapping) else {}
+                    i_tpl = i_row.get("template") if isinstance(i_row.get("template"), Mapping) else {}
+                    if c_tpl.get("status") != "ok" or i_tpl.get("status") != "ok":
+                        continue
+                    c_sc = finite_float(c_tpl.get("score"))
+                    i_sc = finite_float(i_tpl.get("score"))
+                    if c_sc is not None and i_sc is not None:
+                        diffs.append(c_sc - i_sc)
+                if diffs:
+                    return float(sum(diffs) / len(diffs))
+    tg_direct = finite_float(cand.get("template_gain"))
+    if tg_direct is not None:
+        return tg_direct
+    dec = cand.get("decision")
+    if isinstance(dec, Mapping):
+        tg_dec = finite_float(dec.get("template_gain"))
+        if tg_dec is not None:
+            return tg_dec
+    return None
+
+
 def _classify_verdict(
     *,
     adopted: bool,
@@ -1694,6 +1754,7 @@ def _classify_verdict(
     local_cand_mean: float | None = None,
     hidden_cand_mean: float | None = None,
     ci_crosses_zero: bool | None = None,
+    template_gain: float | None = None,
 ) -> tuple[str, list[str]]:
     """Deterministic 6-state confirmation verdict (+ inconclusive noise) and concrete evidence flags."""
 
@@ -1710,12 +1771,31 @@ def _classify_verdict(
         )
         return VERDICT_INCONCLUSIVE_NOISE, flags
 
+    # Scissors divergence protection: when fixed-template direct hidden evaluation genuinely improved
+    # (template_gain >= +0.005, or transferred >=50% of positive local gain above +0.002), a negative
+    # noisy episode delta reflects inner-loop episode noise / anchoring rather than a local-to-hidden illusion.
+    tpl_scissors = template_gain is not None and round(template_gain, 6) >= 0.005
+    tpl_transferred_local = bool(
+        template_gain is not None
+        and local_uq_delta is not None
+        and local_uq_delta > 0.0
+        and template_gain > 0.002
+        and template_gain >= 0.5 * local_uq_delta
+    )
+    tpl_not_positive = template_gain is None or template_gain <= 0.0
+
     # Check local-to-hidden illusion (IDM high surprise).
     # When the incumbent template is still naive (local <= 0.05) while hidden evaluation runs full agent
     # episodes (hidden incumbent >= local + 0.05), local_uq_delta (vs 0.0 naive template) and hidden_delta
     # (vs ~0.14 agent baseline) are on incompatible baselines; only flag illusion if the candidate's own
     # absolute score genuinely collapsed from local to hidden.
-    if local_baseline_mismatch:
+    if tpl_scissors or tpl_transferred_local:
+        if hidden_delta <= 0.0 and template_gain is not None:
+            flags.append(
+                f"模板直评正向 ({template_gain:+.4f}) 与噪声回合 ({hidden_delta:+.4f}) 出现剪刀差"
+                "（不判本地→隐藏期假象，不证伪机制）"
+            )
+    elif local_baseline_mismatch:
         if (
             local_cand_mean is not None
             and hidden_cand_mean is not None
@@ -1750,15 +1830,33 @@ def _classify_verdict(
             else "触发单任务可信退化否决（高整体增益但存在退化子集，需条件/分组隔离）"
         )
         return VERDICT_TRADE_OFF_SPECIALIST, flags
+
+    # Never classify as CONFIRMED_REGRESSION when:
+    # (1) fixed-template hidden gain is genuinely positive (scissors divergence), OR
+    # (2) |hidden_delta| < 0.005 (sub-practical noise magnitude), OR
+    # (3) 95% CI crosses zero unless backed by a genuine credible-regression veto AND template_gain <= 0.
+    has_practical_regression_mag = abs(hidden_delta) >= 0.005
+    ci_blocks_regression = (ci_crosses_zero is True) and not (credible_veto and tpl_not_positive)
     if (
-        credible_veto
-        or hidden_delta <= -0.002
-        or (hidden_delta <= -0.0015 and win_share < 0.5)
-        or (hidden_delta < -0.0005 and win_share <= 0.25)
+        not tpl_scissors
+        and has_practical_regression_mag
+        and hidden_delta < 0.0
+        and not ci_blocks_regression
+        and (
+            credible_veto
+            or hidden_delta <= -0.002
+            or (hidden_delta <= -0.0015 and win_share < 0.5)
+            or (hidden_delta < -0.0005 and win_share <= 0.25)
+        )
     ):
         if credible_veto:
             flags.append("触发单任务可信退化否决")
         return VERDICT_CONFIRMED_REGRESSION, flags
+    if not tpl_scissors and hidden_delta < 0.0 and (ci_blocks_regression or not has_practical_regression_mag):
+        if ci_crosses_zero is True:
+            flags.append("95% 置信区间跨零（未触发有效模板退化否决，不判确认退化）")
+        elif not has_practical_regression_mag:
+            flags.append(f"隐藏期幅度 |Δ|={abs(hidden_delta):.4f} < 0.005（噪声量级，不判确认退化）")
 
     # Ineffective no-op (HGM-Dual ineffective edit): genuinely near-identical outputs, not canceling swings
     max_abs_task = max((abs(d) for d in task_deltas), default=abs(hidden_delta))
@@ -1818,6 +1916,7 @@ def _check_expectations(
     horizons: Mapping[int | str, float],
     groups: Mapping[str, float],
     local_uq_delta: float | None,
+    template_gain: float | None = None,
 ) -> dict[str, Any]:
     """Compare structured pre-test expectations against actual hidden outcomes (IDM Surprise)."""
 
@@ -1905,7 +2004,12 @@ def _check_expectations(
                 else:
                     surprises.append(f"预期组 {hit}:{exp_dir}，实测 {groups[hit]:+.4f}")
 
-    if local_uq_delta is not None and local_uq_delta >= 0.003 and hidden_delta <= -0.001:
+    if (
+        local_uq_delta is not None
+        and local_uq_delta >= 0.003
+        and hidden_delta <= -0.001
+        and not (template_gain is not None and round(template_gain, 6) >= 0.005)
+    ):
         surprises.append(f"本地→隐藏期符号反转（本地 {local_uq_delta:+.4f} vs 隐藏 {hidden_delta:+.4f}）")
     return {"checked": checked, "matched": matched, "surprises": surprises}
 
@@ -2246,6 +2350,7 @@ def build_attribution_records(
             confounded = bool(profile["confounded"]) and not stacked_on_verified
             early_pruned = reason == "pruned_after_replicate_0"
             timeout_contaminated, jto_count, cand_ep_total = candidate_judge_timeout_info(round_, cand)
+            template_gain = _extract_candidate_template_gain(round_, cand, name=name, digest_id=digest_id)
             interval = decision.get("interval") or [None, None]
             ci_lo = finite_float(interval[0]) if isinstance(interval, (list, tuple)) and len(interval) >= 2 else None
             ci_hi = finite_float(interval[1]) if isinstance(interval, (list, tuple)) and len(interval) >= 2 else None
@@ -2273,6 +2378,7 @@ def build_attribution_records(
                     local_cand_mean=local_cand_mean,
                     hidden_cand_mean=hidden_cand_mean,
                     ci_crosses_zero=ci_crosses_zero,
+                    template_gain=template_gain,
                 )
             exp_check = _check_expectations(
                 spec,
@@ -2280,6 +2386,7 @@ def build_attribution_records(
                 horizons=horizons,
                 groups=groups,
                 local_uq_delta=local_uq,
+                template_gain=template_gain,
             )
             cand_probe_rate = finite_float(decision.get("probe_pass_rate"))
             inc_probe_rate = finite_float(decision.get("incumbent_probe_pass_rate"))
@@ -2300,8 +2407,11 @@ def build_attribution_records(
                 if pg_ok is not None:
                     probe_status = "passed" if bool(pg_ok) else "failed"
             local_ref = local_wf if local_wf is not None else local_uq
+            tpl_scissors_rec = template_gain is not None and round(template_gain, 6) >= 0.005
             if local_ref is None:
                 local_hidden_consistency = "no_local_signal"
+            elif tpl_scissors_rec and hidden_delta <= 0.0:
+                local_hidden_consistency = "template_episode_scissors"
             elif local_ref >= 0.002 and hidden_delta <= -0.001:
                 local_hidden_consistency = "local_to_hidden_reversal"
             elif local_ref > 0.0 and hidden_delta > 0.0:
@@ -2350,6 +2460,7 @@ def build_attribution_records(
                 "local_wf_gain": local_wf,
                 "local_hidden_consistency": local_hidden_consistency,
                 **({"local_baseline_mismatch": True} if local_baseline_mismatch else {}),
+                **({"template_gain": round(template_gain, 6)} if template_gain is not None else {}),
                 "err_corr": err_corr,
                 **({"probe_pass_rate": round(cand_probe_rate, 4)} if cand_probe_rate is not None else {}),
                 **({"probe_delta": probe_delta} if probe_delta is not None else {}),
@@ -2436,7 +2547,9 @@ def render_attribution_ledger(records: Sequence[Mapping[str, Any]]) -> str:
         loc_s = _signed(rec.get("local_uq_delta"), 4)
         if rec.get("local_wf_gain") is not None:
             loc_s += f" (wf {_signed(rec['local_wf_gain'], 4)})"
-        hid_s = f"{_signed(rec.get('hidden_delta'), 4)} ({rec.get('better', 0)}/{rec.get('tasks', 0)})"
+        tpl_g = finite_float(rec.get("template_gain"))
+        tpl_bit = f", tpl {_signed(tpl_g, 4)}" if tpl_g is not None else ""
+        hid_s = f"{_signed(rec.get('hidden_delta'), 4)} ({rec.get('better', 0)}/{rec.get('tasks', 0)}{tpl_bit})"
         h_map = rec.get("horizons") or {}
         h_cell = " / ".join(
             f"h{h}:{_signed(v, 3)}" for h, v in sorted(h_map.items(), key=lambda kv: _horizon_sort_key(kv[0]))

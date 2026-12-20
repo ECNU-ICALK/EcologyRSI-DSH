@@ -23,6 +23,7 @@ from ..episodes.judge import SUBMISSION, average, load_predictions, score_usable
 from ..evaluation.harness import Bench, Evaluation
 from ..solvers.base import Genome
 from .fold import SCORED_STATUSES, round_episodes
+from .pareto import detect_template_task_crashes, extract_template_direct_scores
 
 EVERY = "all"  # the key of every version's episodes together
 MAX_PAIRWISE_VERSIONS = 16  # cap O(V^2) pairwise blend comparisons to O(1) across long runs
@@ -291,7 +292,10 @@ def version_diversity(
     # Collect usable entries per (harness, task), keeping the latest finished generation's entries
     # (deduplicated by episode id across relay_stages and round episodes) so replicates from one round
     # average cleanly while stale pre-upgrade or unfinished-round replicates don't mix.
+    # Also separately track template-direct hidden prediction entries (fast_track, scored_start, or
+    # template_attribution stored predictions) so 50/50 blend analysis prefers template-direct truth.
     by_ht_gen: dict[tuple[str, str], tuple[int, list[dict[str, Any]]]] = {}
+    tpl_by_ht_gen: dict[tuple[str, str], tuple[int, list[dict[str, Any]]]] = {}
     candidate_digests: set[str] = set()
     has_role_meta = False
     round_records: list[tuple[int, int, str, set[str], set[str], set[str], set[str]]] = []
@@ -336,6 +340,7 @@ def version_diversity(
                         r_cands.add(c_dig)
         all_entries = round_episodes(round_)
         per_ht: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        per_ht_tpl: dict[tuple[str, str], list[dict[str, Any]]] = {}
         r_ep_digs: set[str] = set()
         for entry in all_entries:
             h_dig = str(entry.get("harness") or "")
@@ -357,10 +362,48 @@ def version_diversity(
             ):
                 per_ht.setdefault((h_dig, task_id), []).append(entry)
                 r_ep_digs.add(h_dig)
+                if entry.get("fast_track") or entry.get("scored_start"):
+                    per_ht_tpl.setdefault((h_dig, task_id), []).append(entry)
+        # Also ingest any stored template-direct predictions attached to template_attribution arms
+        attr_pools = [round_.get("template_attribution")] + [
+            st.get("template_attribution")
+            for st in (round_.get("relay_stages") or ())
+            if isinstance(st, Mapping)
+        ]
+        for tattr in attr_pools:
+            if not isinstance(tattr, Mapping):
+                continue
+            for arm in (tattr.get("arms") or {}).values():
+                if not isinstance(arm, Mapping):
+                    continue
+                h_dig = str(arm.get("harness") or "")
+                if not h_dig or (wanted is not None and h_dig not in wanted):
+                    continue
+                for tid, row in (arm.get("tasks") or {}).items():
+                    if not isinstance(row, Mapping):
+                        continue
+                    tpl = row.get("template") if isinstance(row.get("template"), Mapping) else {}
+                    pred_path = str(tpl.get("predictions") or "")
+                    if tpl.get("status") == "ok" and pred_path:
+                        syn_entry = {
+                            "harness": h_dig,
+                            "task": str(tid),
+                            "predictions": pred_path,
+                            "predictions_digest": tpl.get("predictions_digest"),
+                            "fast_track": True,
+                            "status": "finished",
+                            "score_status": "ok",
+                        }
+                        per_ht_tpl.setdefault((h_dig, str(tid)), []).append(syn_entry)
+                        per_ht.setdefault((h_dig, str(tid)), []).append(syn_entry)
         for key, items in per_ht.items():
             prev = by_ht_gen.get(key)
             if prev is None or gen >= prev[0]:
                 by_ht_gen[key] = (gen, items)
+        for key, items in per_ht_tpl.items():
+            prev = tpl_by_ht_gen.get(key)
+            if prev is None or gen >= prev[0]:
+                tpl_by_ht_gen[key] = (gen, items)
         round_records.append((gen, round_idx, r_inc, r_adopted, r_final_cands, r_cands, r_ep_digs))
 
     loaded: dict[str, Evaluation | None] = cache if cache is not None else {}
@@ -378,18 +421,52 @@ def version_diversity(
             continue
         rep_evals.setdefault(h_dig, {})[task_id] = evs[0] if len(evs) == 1 else average(evs, label=h_dig[:12])
 
+    tpl_rep_evals: dict[str, dict[str, Evaluation]] = {}
+    for (h_dig, task_id), (_gen, entries) in tpl_by_ht_gen.items():
+        evs = [ev for ev in (_load(e) for e in entries) if ev is not None and np.isfinite(ev.predicted).all()]
+        if not evs:
+            continue
+        tpl_rep_evals.setdefault(h_dig, {})[task_id] = (
+            evs[0] if len(evs) == 1 else average(evs, label=f"{h_dig[:12]}:tpl")
+        )
+
+    # Detect severe per-task template crashes (< -0.03 vs incumbent or prior best) to disqualify crashed
+    # versions from crossover parent / 50-50 blend recommendations.
+    tpl_score_map = extract_template_direct_scores(view)
+    for h_dig, tmap in tpl_rep_evals.items():
+        dest = tpl_score_map.setdefault(h_dig, {})
+        for tid, ev in tmap.items():
+            if tid not in dest:
+                sc = ev.score()
+                if math.isfinite(sc):
+                    dest[tid] = float(sc)
+    tpl_crashed = detect_template_task_crashes(view, tpl_scores=tpl_score_map)
+
     err_corr_vs_inc: dict[str, float] = {}
     inc_map = rep_evals.get(inc_digest) or {}
-    if inc_map:
-        for h_dig, tmap in rep_evals.items():
+    inc_tpl_map = tpl_rep_evals.get(inc_digest) or {}
+    if inc_map or inc_tpl_map:
+        for h_dig in set(rep_evals) | set(tpl_rep_evals):
             if h_dig == inc_digest:
                 continue
-            corr = multi_task_error_correlation(tmap, inc_map)
+            ep_tmap = rep_evals.get(h_dig) or {}
+            tpl_tmap = tpl_rep_evals.get(h_dig) or {}
+            ep_shared = set(ep_tmap) & set(inc_map)
+            tpl_shared = set(tpl_tmap) & set(inc_tpl_map)
+            use_tpl = bool(tpl_shared) and len(tpl_shared) >= len(ep_shared)
+            corr = (
+                multi_task_error_correlation(tpl_tmap, inc_tpl_map)
+                if use_tpl
+                else multi_task_error_correlation(ep_tmap, inc_map)
+            )
             if corr is not None and math.isfinite(corr):
                 err_corr_vs_inc[h_dig] = round(corr, 4)
 
     # Pairwise error correlation & equal-weight 50/50 blend score across bounded non-seed versions
-    all_version_ids = sorted(d for d in rep_evals if not (seed_digest and d == seed_digest and d != inc_digest))
+    all_version_ids = sorted(
+        d for d in (set(rep_evals) | set(tpl_rep_evals))
+        if not (seed_digest and d == seed_digest and d != inc_digest)
+    )
     if len(all_version_ids) <= MAX_PAIRWISE_VERSIONS:
         version_ids = all_version_ids
     else:
@@ -397,7 +474,7 @@ def version_diversity(
         seen_p: set[str] = set()
 
         def _add_p(dig: str) -> None:
-            if dig and dig in rep_evals and dig not in seen_p and dig in all_version_ids:
+            if dig and dig in all_version_ids and dig not in seen_p:
                 seen_p.add(dig)
                 priority_ids.append(dig)
 
@@ -415,7 +492,8 @@ def version_diversity(
         for dig in all_version_ids:
             if dig in seen_p:
                 continue
-            vals = [s for ev in rep_evals[dig].values() if math.isfinite(s := ev.score())]
+            eval_map = tpl_rep_evals.get(dig) or rep_evals.get(dig) or {}
+            vals = [s for ev in eval_map.values() if math.isfinite(s := ev.score())]
             mean_s = (sum(vals) / len(vals)) if vals else float("-inf")
             scored_rest.append((mean_s, dig))
         scored_rest.sort(key=lambda item: (-item[0], item[1]))
@@ -424,57 +502,103 @@ def version_diversity(
                 break
             priority_ids.append(dig)
         version_ids = sorted(priority_ids[:MAX_PAIRWISE_VERSIONS])
+
+    def _pair_blend_stats(
+        ma: Mapping[str, Evaluation],
+        mb: Mapping[str, Evaluation],
+    ) -> dict[str, Any] | None:
+        shared = sorted(set(ma) & set(mb))
+        if not shared:
+            return None
+        corrs: list[float] = []
+        sa_list: list[float] = []
+        sb_list: list[float] = []
+        blend_list: list[float] = []
+        for tid in shared:
+            eva, evb = ma[tid], mb[tid]
+            c_val = error_correlation(eva, evb)
+            if c_val is not None and math.isfinite(c_val):
+                corrs.append(c_val)
+            try:
+                blended = average([eva, evb], label="pair")
+            except ValueError:
+                continue
+            sa, sb, s_bl = eva.score(), evb.score(), blended.score()
+            if all(math.isfinite(v) for v in (sa, sb, s_bl)):
+                sa_list.append(sa)
+                sb_list.append(sb)
+                blend_list.append(s_bl)
+        if not blend_list:
+            return None
+        mean_a = float(sum(sa_list) / len(sa_list))
+        mean_b = float(sum(sb_list) / len(sb_list))
+        mean_blend = float(sum(blend_list) / len(blend_list))
+        mean_corr = float(sum(corrs) / len(corrs)) if corrs else None
+        return {
+            "tasks": len(blend_list),
+            "err_corr": round(mean_corr, 4) if mean_corr is not None else None,
+            "score_a": round(mean_a, 4),
+            "score_b": round(mean_b, 4),
+            "blend_score": round(mean_blend, 4),
+            "blend_gain": round(mean_blend - max(mean_a, mean_b), 4),
+            "mean_gain": round(mean_blend - 0.5 * (mean_a + mean_b), 4),
+        }
+
     pairwise: list[dict[str, Any]] = []
+    template_direct_pairwise: list[dict[str, Any]] = []
+    disqualified_pairwise: list[dict[str, Any]] = []
     for i in range(len(version_ids)):
         for j in range(i + 1, len(version_ids)):
             da, db = version_ids[i], version_ids[j]
-            ma, mb = rep_evals[da], rep_evals[db]
-            shared = sorted(set(ma) & set(mb))
-            if not shared:
+            tpl_stats = _pair_blend_stats(tpl_rep_evals.get(da, {}), tpl_rep_evals.get(db, {}))
+            ep_stats = _pair_blend_stats(rep_evals.get(da, {}), rep_evals.get(db, {}))
+            if tpl_stats is None and ep_stats is None:
                 continue
-            corrs: list[float] = []
-            sa_list: list[float] = []
-            sb_list: list[float] = []
-            blend_list: list[float] = []
-            for tid in shared:
-                eva, evb = ma[tid], mb[tid]
-                c_val = error_correlation(eva, evb)
-                if c_val is not None and math.isfinite(c_val):
-                    corrs.append(c_val)
-                try:
-                    blended = average([eva, evb], label="pair")
-                except ValueError:
-                    continue
-                sa, sb, s_bl = eva.score(), evb.score(), blended.score()
-                if all(math.isfinite(v) for v in (sa, sb, s_bl)):
-                    sa_list.append(sa)
-                    sb_list.append(sb)
-                    blend_list.append(s_bl)
-            if not blend_list:
+            if tpl_stats is not None:
+                row: dict[str, Any] = {
+                    "a_digest": da,
+                    "b_digest": db,
+                    **tpl_stats,
+                    "eval_basis": "template_direct",
+                }
+                if ep_stats is not None:
+                    row["episode_blend"] = ep_stats
+            else:
+                assert ep_stats is not None
+                row = {
+                    "a_digest": da,
+                    "b_digest": db,
+                    **ep_stats,
+                    "eval_basis": "episode",
+                }
+            crashed_pair = [d for d in (da, db) if d in tpl_crashed and d != inc_digest]
+            if crashed_pair:
+                disqualified_pairwise.append({
+                    **row,
+                    "disqualified_reason": "template_task_crash",
+                    "crashed_digests": crashed_pair,
+                })
                 continue
-            mean_a = float(sum(sa_list) / len(sa_list))
-            mean_b = float(sum(sb_list) / len(sb_list))
-            mean_blend = float(sum(blend_list) / len(blend_list))
-            mean_corr = float(sum(corrs) / len(corrs)) if corrs else None
-            pairwise.append({
-                "a_digest": da,
-                "b_digest": db,
-                "tasks": len(blend_list),
-                "err_corr": round(mean_corr, 4) if mean_corr is not None else None,
-                "score_a": round(mean_a, 4),
-                "score_b": round(mean_b, 4),
-                "blend_score": round(mean_blend, 4),
-                "blend_gain": round(mean_blend - max(mean_a, mean_b), 4),
-                "mean_gain": round(mean_blend - 0.5 * (mean_a + mean_b), 4),
-            })
-    pairwise.sort(
-        key=lambda item: (
-            -(item["blend_gain"]),
-            item["err_corr"] if item["err_corr"] is not None else 1.0,
-            item["a_digest"],
-            item["b_digest"],
+            pairwise.append(row)
+            if tpl_stats is not None:
+                template_direct_pairwise.append({
+                    "a_digest": da,
+                    "b_digest": db,
+                    **tpl_stats,
+                    "eval_basis": "template_direct",
+                })
+
+    def _pair_sort_key(item: Mapping[str, Any]) -> tuple[float, float, str, str]:
+        return (
+            -(float(item["blend_gain"])),
+            float(item["err_corr"]) if item["err_corr"] is not None else 1.0,
+            str(item["a_digest"]),
+            str(item["b_digest"]),
         )
-    )
+
+    pairwise.sort(key=_pair_sort_key)
+    template_direct_pairwise.sort(key=_pair_sort_key)
+    disqualified_pairwise.sort(key=_pair_sort_key)
 
     # Collapse metrics must exclude ``seed`` and ancestor incumbents so Round-0 naive baseline
     # never masks genuine candidate basin collapse onto the current incumbent.
@@ -521,6 +645,9 @@ def version_diversity(
     return {
         "err_corr_vs_incumbent": err_corr_vs_inc,
         "pairwise": pairwise,
+        "template_direct_pairwise": template_direct_pairwise,
+        "disqualified_pairwise": disqualified_pairwise,
+        "template_crashed_digests": tpl_crashed,
         "compared_count": compared_count,
         "min_err_corr": min_corr,
         "max_err_corr": max_corr,

@@ -133,6 +133,60 @@ def _dedup_refs(raw_refs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return deduped
 
 
+def _template_mech_tags(tags: Sequence[Any]) -> list[str]:
+    return [
+        str(t)
+        for t in tags
+        if str(t) and str(t) not in ("harness_workflow_prose", "template_code_edit")
+    ]
+
+
+def _has_positive_template_scissors(rec: Mapping[str, Any] | None) -> bool:
+    """Whether fixed-template direct hidden gain is genuinely positive (>= +0.005), making negative
+    noisy episode outcomes a template-vs-episode scissors divergence rather than a mechanism failure."""
+
+    if not isinstance(rec, Mapping):
+        return False
+    tg = finite_float(rec.get("template_gain"))
+    return tg is not None and round(tg, 6) >= 0.005
+
+
+def _is_non_refutable_single_candidate(
+    rec: Mapping[str, Any] | None,
+    *,
+    target_mechs: Sequence[str] | None = None,
+    verdict: str = "",
+) -> bool:
+    """Whether a single candidate record must NOT emit permanent REFUTE / single-shot refuted status.
+
+    Blocks false refutations from:
+    1) template-positive scissors divergence (`template_gain >= +0.005`),
+    2) multi-mechanism (`>= 3` template tags) bundles from a single candidate,
+    3) naive-template vs strong-agent `local_baseline_mismatch=True` (except isolated single-tag
+       absolute hidden collapse `LOCAL_TO_HIDDEN_ILLUSION` without positive template gain).
+    """
+
+    if not isinstance(rec, Mapping):
+        return False
+    if _has_positive_template_scissors(rec):
+        return True
+    eff_verdict = verdict or str(rec.get("verdict") or "")
+    mechs = _template_mech_tags(
+        target_mechs if target_mechs is not None else (rec.get("mechanism_tags") or ())
+    )
+    if len(mechs) >= 3:
+        return True
+    if rec.get("local_baseline_mismatch"):
+        all_mechs = _template_mech_tags(rec.get("mechanism_tags") or ())
+        if (
+            eff_verdict != VERDICT_LOCAL_TO_HIDDEN_ILLUSION
+            or len(all_mechs) >= 2
+            or bool(rec.get("confounded"))
+        ):
+            return True
+    return False
+
+
 def _ref_stats(
     refs: Sequence[Mapping[str, Any]],
     *,
@@ -147,17 +201,22 @@ def _ref_stats(
         verdict = str(r.get("verdict") or "")
         gen = int(r.get("gen") or 0)
         cand = str(r.get("cand") or "")
+        rec = records_by_key.get((gen, cand)) if records_by_key else None
         if verdict in _POSITIVE_VERDICTS:
             pos += 1
             pos_gens.add(gen)
         elif verdict in _NEGATIVE_VERDICTS:
+            if _has_positive_template_scissors(rec):
+                noise += 1
+                continue
             neg += 1
-            if verdict == VERDICT_LOCAL_TO_HIDDEN_ILLUSION:
+            non_refutable = _is_non_refutable_single_candidate(rec, verdict=verdict)
+            if verdict == VERDICT_LOCAL_TO_HIDDEN_ILLUSION and not non_refutable:
                 illusions += 1
-            if float(r.get("delta") or 0.0) <= -0.005:
-                rec = records_by_key.get((gen, cand)) if records_by_key else None
-                if rec is None or (not rec.get("confounded") and not rec.get("local_baseline_mismatch")):
-                    severe_reg = True
+            if float(r.get("delta") or 0.0) <= -0.005 and (
+                rec is None or (not rec.get("confounded") and not non_refutable)
+            ):
+                severe_reg = True
         elif verdict == VERDICT_INEFFECTIVE_NOOP:
             noops += 1
         elif verdict == VERDICT_INCONCLUSIVE_NOISE:
@@ -166,7 +225,13 @@ def _ref_stats(
             tradeoffs += 1
     ordered = sorted(enumerate(refs), key=lambda ir: (int(ir[1].get("gen") or 0), ir[0]))
     trailing_two_bad = len(ordered) >= 2 and all(
-        str(r.get("verdict") or "") in _BAD_TRAILING_VERDICTS for _, r in ordered[-2:]
+        str(r.get("verdict") or "") in _BAD_TRAILING_VERDICTS
+        and not _has_positive_template_scissors(
+            records_by_key.get((int(r.get("gen") or 0), str(r.get("cand") or "")))
+            if records_by_key
+            else None
+        )
+        for _, r in ordered[-2:]
     )
     return {
         "pos": pos,
@@ -355,6 +420,7 @@ def _synthesize_deterministic_entries(
     )
     inferred_map = inferred_parents_by_digest if inferred_parents_by_digest is not None else {}
     buckets: dict[str, list[Mapping[str, Any]]] = {}
+    tags_by_rec_id: dict[int, list[str]] = {}
     for rec in attribution_records:
         if (
             rec.get("early_pruned")
@@ -367,12 +433,15 @@ def _synthesize_deterministic_entries(
             if str(rec.get("verdict") or "") in _PARENT_DIFF_VERDICTS
             else [str(t) for t in (rec.get("mechanism_tags") or ()) if str(t)]
         )
+        tags_by_rec_id[id(rec)] = tags_for_rec
         for tag in tags_for_rec:
             buckets.setdefault(tag, []).append(rec)
 
     entries: list[dict[str, Any]] = []
     for mech_id, recs in sorted(buckets.items()):
-        helpful = harmful = neutral = l2h_hits = l2h_total = illusions = noops = tradeoffs = pos_tradeoffs = 0
+        helpful = harmful = neutral = l2h_hits = l2h_total = illusions = refutable_illusions = 0
+        noops = tradeoffs = pos_tradeoffs = non_mismatch_harmful = 0
+        severe_unconfounded = False
         adopted_on_trunk = False
         adopted_gens: list[int] = []
         supporting_gens: set[int] = set()
@@ -386,7 +455,9 @@ def _synthesize_deterministic_entries(
             hd = float(rec.get("hidden_delta") or 0.0)
             ld = finite_float(rec.get("local_uq_delta"))
             gen = int(rec.get("generation") or 0)
-            if ld is not None and abs(ld) >= 0.001 and not rec.get("local_baseline_mismatch"):
+            rec_tags = tags_by_rec_id.get(id(rec), [])
+            is_scissors = _has_positive_template_scissors(rec)
+            if ld is not None and abs(ld) >= 0.001 and not rec.get("local_baseline_mismatch") and not is_scissors:
                 l2h_total += 1
                 if (ld > 0 and hd > 0) or (ld < 0 and hd < 0):
                     l2h_hits += 1
@@ -395,10 +466,23 @@ def _synthesize_deterministic_entries(
                 supporting_gens.add(gen)
                 recent_outcomes.append("pos")
             elif verdict in _NEGATIVE_VERDICTS:
-                harmful += 1
-                recent_outcomes.append("neg")
-                if verdict == VERDICT_LOCAL_TO_HIDDEN_ILLUSION:
-                    illusions += 1
+                if is_scissors:
+                    neutral += 1
+                    recent_outcomes.append("noise")
+                else:
+                    harmful += 1
+                    recent_outcomes.append("neg")
+                    non_refutable = _is_non_refutable_single_candidate(
+                        rec, target_mechs=rec_tags, verdict=verdict
+                    )
+                    if not rec.get("local_baseline_mismatch"):
+                        non_mismatch_harmful += 1
+                    if verdict == VERDICT_LOCAL_TO_HIDDEN_ILLUSION:
+                        illusions += 1
+                        if not non_refutable:
+                            refutable_illusions += 1
+                    if hd <= -0.005 and not rec.get("confounded") and not non_refutable:
+                        severe_unconfounded = True
             elif verdict == VERDICT_INEFFECTIVE_NOOP:
                 neutral += 1
                 noops += 1
@@ -434,6 +518,7 @@ def _synthesize_deterministic_entries(
             1 for r in recs
             if int(r.get("generation") or 0) > last_adopted_gen
             and r.get("verdict") in _NEGATIVE_VERDICTS
+            and not _has_positive_template_scissors(r)
         )
         post_adopt_micro = sum(
             1 for r in recs
@@ -451,10 +536,10 @@ def _synthesize_deterministic_entries(
         has_dim_split = bool((pos_h and neg_h) or (pos_g and neg_g))
 
         # Only classify as overfit_trap when local->hidden agreement is no better than coin-flip (<=50%)
-        # and illusions strictly outnumber positive hidden-gain trade-off specialists (prevents a single
-        # buggy/slow candidate from poisoning a core family like Ridge right after Gen 1).
+        # and refutable illusions strictly outnumber positive hidden-gain trade-off specialists (prevents
+        # a single buggy/slow/scissors/multi-tag bundle from poisoning a core family like Ridge right after Gen 1).
         genuine_overfit_trap = (
-            illusions >= 1
+            refutable_illusions >= 1
             and helpful == 0
             and illusions > pos_tradeoffs
             and (l2h_total == 0 or (l2h_hits / l2h_total) <= 0.5)
@@ -463,13 +548,6 @@ def _synthesize_deterministic_entries(
         human = mech_labels.get(mech_id, mech_id)
         dim = mech_to_dim.get(mech_id, "residual_dynamics")
 
-        severe_unconfounded = any(
-            float(r.get("hidden_delta") or 0.0) <= -0.005
-            and not r.get("confounded")
-            and not r.get("local_baseline_mismatch")
-            for r in recs
-            if r.get("verdict") in _NEGATIVE_VERDICTS
-        )
         if adopted_on_trunk and post_adopt_failures == 0 and not has_dim_split and post_adopt_micro == 0:
             status = "absorbed_in_incumbent"
             category = "confirmed_mechanism"
@@ -506,7 +584,11 @@ def _synthesize_deterministic_entries(
             category = "dead_end"
             condition = "早期有正向记录，但最近连续 2 次独立验证均退化或无效果"
             guidance = "该方向边际收益已枯竭，自动清退活跃建议区；转向其他正交维度。"
-        elif (harmful >= 2 or (harmful >= 1 and severe_unconfounded) or noops >= 2) and helpful == 0:
+        elif (
+            non_mismatch_harmful >= 2
+            or (harmful >= 1 and severe_unconfounded)
+            or noops >= 2
+        ) and helpful == 0:
             status = "refuted"
             category = "dead_end"
             condition = f"累计负向/空改 {harmful + noops} 次、零正向兑现"
@@ -667,6 +749,9 @@ def verify_playbook_delta(
                 break
             if op_type in ("REFUTE", "DEPRECATE") and matched.get("timeout_contaminated"):
                 bad_reason = f"timeout_contaminated_evidence:{matched.get('label')}"
+                break
+            if op_type in ("REFUTE", "DEPRECATE") and _has_positive_template_scissors(matched):
+                bad_reason = f"template_positive_scissors_evidence:{matched.get('label')}"
                 break
             if op_type in ("REFUTE", "DEPRECATE") and (
                 matched.get("early_pruned") or str(matched.get("reason") or "") == "pruned_after_replicate_0"
@@ -1130,13 +1215,9 @@ def curate_round_deltas(
                     **common,
                 })
             elif verdict in _BAD_TRAILING_VERDICTS:
-                # Do not emit permanent REFUTE ops from a single confounded naive-incumbent cold-start candidate
-                # whose local template baseline (0.0) differed from the hidden agent baseline (~0.14).
-                if (
-                    verdict != VERDICT_LOCAL_TO_HIDDEN_ILLUSION
-                    and rec.get("confounded")
-                    and rec.get("local_baseline_mismatch")
-                ):
+                # Never emit permanent REFUTE ops from template-positive scissors divergence,
+                # multi-mechanism (>=3 tags) bundles, or naive-incumbent local_baseline_mismatch=True.
+                if _is_non_refutable_single_candidate(rec, target_mechs=target_mechs, verdict=verdict):
                     continue
                 ops.append({
                     "op": "REFUTE",

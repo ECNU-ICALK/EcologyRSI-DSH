@@ -67,7 +67,14 @@ from ..kernel.canonical import finite_float, is_finite
 from ..kernel.ledger import Ledger
 from .experience import build_experience_artifacts, episode_note_veracity_badge
 from .fold import SCORED_STATUSES, fold, round_episodes
-from .pareto import HorizonKey, _horizon_sort_key, _parse_horizon_key
+from .pareto import (
+    TEMPLATE_TASK_CRASH_THRESHOLD,
+    HorizonKey,
+    _horizon_sort_key,
+    _parse_horizon_key,
+    detect_template_task_crashes,
+    extract_template_direct_scores,
+)
 
 FINAL_REPORT_LIMIT = 6000
 NOTE_LIMIT = 1200
@@ -280,6 +287,32 @@ def _sorted_horizon_items(horizons: Mapping[Any, Any] | None) -> list[tuple[str,
                 items.append(((1, unit, int(h_str)), s, float(v)))
     items.sort(key=lambda item: item[0])
     return [(label, val) for _, label, val in items]
+
+
+def _template_crash_masks(
+    comparison: Mapping[str, Any],
+    *,
+    crash_threshold: float = TEMPLATE_TASK_CRASH_THRESHOLD,
+    mask_gap: float = 0.03,
+) -> list[tuple[str, float, float, float]]:
+    """Detect reverse scissors where episode rewrites masked a severe per-task template crash.
+
+    Returns ``[(task_id, template_gain, episode_gain, ep_minus_tpl_gain), ...]`` sorted worst-first.
+    """
+
+    masked: list[tuple[str, float, float, float]] = []
+    for task_id, trow in sorted((comparison.get("tasks") or {}).items()):
+        if not isinstance(trow, Mapping):
+            continue
+        t_gain = finite_float(trow.get("template_gain"))
+        e_gain = finite_float(trow.get("episode_gain"))
+        if t_gain is None or e_gain is None:
+            continue
+        gap = e_gain - t_gain
+        if t_gain < crash_threshold and (gap >= mask_gap or e_gain >= -0.005):
+            masked.append((str(task_id), t_gain, e_gain, gap))
+    masked.sort(key=lambda row: (row[1], -row[3], row[0]))
+    return masked
 
 
 def _scissors_divergences(
@@ -523,6 +556,16 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                         f"但回合分差 {_signed(mean['episode_gain'], 4)} / 相对模板增益差 "
                         f"{_signed(mean['episode_over_template_gain'], 4)} 出现反向拖累。"
                     )
+                masked_tasks = _template_crash_masks(comparison)
+                if masked_tasks:
+                    mask_bits = "；".join(
+                        f"`{tid}`（模板 Δ {_signed(tg, 4)} vs 回合 Δ {_signed(eg, 4)}，回合掩盖差 {_signed(gap, 4)}）"
+                        for tid, tg, eg, gap in masked_tasks
+                    )
+                    lines.append(
+                        f"- **⚠ 模板崩塌被回合改写掩盖**（候选 {name}）：固定模板单任务严重退化（< -0.03），"
+                        f"但智能体回合重写掩盖了该崩塌：{mask_bits}。"
+                    )
             for name, arm in attribution.get("arms", {}).items():
                 drift = [task for task, row in arm["tasks"].items() if row["template"]["status"] == "drift"]
                 if drift:
@@ -545,7 +588,15 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                     for cname, comp in m_comps.items():
                         cmean = comp.get("mean_on_matched_tasks") or {}
                         sc_tasks, sc_mean = _scissors_divergences(comp)
-                        sc_flag = f"⚠ {len(sc_tasks)} 任务" if sc_tasks else ("⚠ 均值" if sc_mean else "否")
+                        m_masks = _template_crash_masks(comp)
+                        flag_bits: list[str] = []
+                        if sc_tasks:
+                            flag_bits.append(f"⚠ 正向模板被抵消({len(sc_tasks)}任务)")
+                        elif sc_mean:
+                            flag_bits.append("⚠ 正向模板被抵消(均值)")
+                        if m_masks:
+                            flag_bits.append(f"⚠ 模板崩塌被回合掩盖({len(m_masks)}任务)")
+                        sc_flag = "；".join(flag_bits) if flag_bits else "否"
                         lines.append(
                             f"| g{m_gen} | `{cname}` | {_signed(cmean.get('template_gain'), 4)} | "
                             f"{_signed(cmean.get('episode_gain'), 4)} | "
@@ -871,11 +922,14 @@ def _collect_archive_task_cell_intel(
                         running_best[tid] = {"label": r_inc_lbl, "digest": r_inc, "score": inc_sc, "generation": 0}
         prior_best_by_gen[gen] = prior_snap
 
+        promoted_in_round: set[str] = set()
         for cand in round_.get("candidates") or ():
             if not isinstance(cand, Mapping):
                 continue
             cname = str(cand.get("name") or "")
             c_dig = str(cand.get("digest") or "")
+            if c_dig:
+                promoted_in_round.add(c_dig)
             label = f"g{gen}{cname}" if cname else f"g{gen}"
             dec = cand.get("decision") if isinstance(cand.get("decision"), Mapping) else None
             c_tasks: dict[str, float] = dict(task_scores.get(c_dig, {})) if c_dig else {}
@@ -898,6 +952,7 @@ def _collect_archive_task_cell_intel(
                         "digest": c_dig,
                         "generation": gen,
                         "is_incumbent": bool(c_dig and c_dig == incumbent),
+                        "is_relay": False,
                         "tasks": dict(c_tasks),
                     }
                 else:
@@ -906,6 +961,122 @@ def _collect_archive_task_cell_intel(
                     prev = running_best.get(tid)
                     if prev is None or sc > prev["score"]:
                         running_best[tid] = {"label": label, "digest": c_dig, "score": sc, "generation": gen}
+
+        # Also include non-promoted relay_stages candidates in Version x Task!
+        for st in round_.get("relay_stages") or ():
+            if not isinstance(st, Mapping):
+                continue
+            st_num = st.get("stage", "")
+            rankings = {
+                str(r.get("name") or ""): r
+                for r in (st.get("ranking") or ())
+                if isinstance(r, Mapping)
+            }
+            for cand in st.get("candidates") or ():
+                if not isinstance(cand, Mapping) or cand.get("carried_leader"):
+                    continue
+                c_dig = str(cand.get("digest") or "")
+                if c_dig and c_dig in promoted_in_round:
+                    continue
+                cname = str(cand.get("name") or "")
+                label = str(cand.get("label") or f"g{gen}r{st_num}{cname}")
+                c_tasks = dict(task_scores.get(c_dig, {})) if c_dig else {}
+                dec = cand.get("decision") if isinstance(cand.get("decision"), Mapping) else None
+                if dec:
+                    for t_item in dec.get("tasks") or ():
+                        if isinstance(t_item, Mapping) and t_item.get("task"):
+                            tid = str(t_item["task"])
+                            if (cand_sc := finite_float(t_item.get("candidate"))) is not None:
+                                c_tasks[tid] = cand_sc
+                rk = rankings.get(cname) or {}
+                if isinstance(rk.get("tasks"), Mapping):
+                    for tid, raw_sc in rk["tasks"].items():
+                        if (sc_v := finite_float(raw_sc)) is not None:
+                            c_tasks.setdefault(str(tid), sc_v)
+                elif isinstance(rk.get("tasks"), Sequence) and not isinstance(rk.get("tasks"), (str, bytes)):
+                    for t_item in rk["tasks"]:
+                        if isinstance(t_item, Mapping) and t_item.get("task"):
+                            tid = str(t_item["task"])
+                            sc_v = finite_float(t_item.get("candidate", t_item.get("score")))
+                            if sc_v is not None:
+                                c_tasks.setdefault(tid, sc_v)
+                if c_dig and c_tasks:
+                    task_scores.setdefault(c_dig, {}).update(c_tasks)
+                row_key = c_dig or f"label:{label}"
+                if c_tasks:
+                    prev_row = version_rows.get(row_key)
+                    if prev_row is None:
+                        version_rows[row_key] = {
+                            "label": label,
+                            "digest": c_dig,
+                            "generation": gen,
+                            "is_incumbent": bool(c_dig and c_dig == incumbent),
+                            "is_relay": True,
+                            "tasks": dict(c_tasks),
+                        }
+                    else:
+                        prev_row["tasks"].update(c_tasks)
+                    for tid, sc in c_tasks.items():
+                        prev = running_best.get(tid)
+                        if prev is None or sc > prev["score"]:
+                            running_best[tid] = {"label": label, "digest": c_dig, "score": sc, "generation": gen}
+
+    # 2b) Collect all-generation Template-Direct hidden scores & severe per-task template crashes (< -0.03)
+    tpl_task_scores = extract_template_direct_scores(view, records=rec_map)
+    tpl_crashes_by_digest = detect_template_task_crashes(
+        view, tpl_scores=tpl_task_scores, records=rec_map
+    )
+    tpl_version_rows: dict[str, dict[str, Any]] = {}
+    for round_ in ordered_rounds:
+        gen = int(round_.get("generation") or 0)
+        if gen == 0:
+            continue
+        promoted_t: set[str] = set()
+        for cand in round_.get("candidates") or ():
+            if not isinstance(cand, Mapping):
+                continue
+            cname = str(cand.get("name") or "")
+            c_dig = str(cand.get("digest") or "")
+            if c_dig:
+                promoted_t.add(c_dig)
+            if not c_dig or c_dig not in tpl_task_scores or not tpl_task_scores[c_dig]:
+                continue
+            label = f"g{gen}{cname}" if cname else f"g{gen}"
+            prev_t = tpl_version_rows.get(c_dig)
+            if prev_t is None or (gen, label) < (prev_t["generation"], prev_t["label"]):
+                tpl_version_rows[c_dig] = {
+                    "label": label,
+                    "digest": c_dig,
+                    "generation": gen,
+                    "is_incumbent": bool(c_dig == incumbent),
+                    "is_relay": False,
+                    "tasks": dict(tpl_task_scores[c_dig]),
+                    "ep_tasks": dict(task_scores.get(c_dig, {})),
+                    "tpl_crashes": dict(tpl_crashes_by_digest.get(c_dig, {})),
+                }
+        for st in round_.get("relay_stages") or ():
+            if not isinstance(st, Mapping):
+                continue
+            st_num = st.get("stage", "")
+            for cand in st.get("candidates") or ():
+                if not isinstance(cand, Mapping) or cand.get("carried_leader"):
+                    continue
+                c_dig = str(cand.get("digest") or "")
+                if not c_dig or c_dig in promoted_t or c_dig not in tpl_task_scores or not tpl_task_scores[c_dig]:
+                    continue
+                cname = str(cand.get("name") or "")
+                label = str(cand.get("label") or f"g{gen}r{st_num}{cname}")
+                if c_dig not in tpl_version_rows:
+                    tpl_version_rows[c_dig] = {
+                        "label": label,
+                        "digest": c_dig,
+                        "generation": gen,
+                        "is_incumbent": bool(c_dig == incumbent),
+                        "is_relay": True,
+                        "tasks": dict(tpl_task_scores[c_dig]),
+                        "ep_tasks": dict(task_scores.get(c_dig, {})),
+                        "tpl_crashes": dict(tpl_crashes_by_digest.get(c_dig, {})),
+                    }
 
     # Ensure incumbent task scores & row are populated from episodes or latest decision["tasks"][*]["incumbent"]
     inc_tasks: dict[str, float] = dict(task_scores.get(incumbent, {})) if incumbent else {}
@@ -921,11 +1092,33 @@ def _collect_archive_task_cell_intel(
             "generation": 0,
             "is_incumbent": True,
             "tasks": dict(inc_tasks),
+            "tpl_crashes": {},
         }
     else:
         inc_row = None
 
-    # 3) Compute global per-task record-holders across incumbent + all compared candidates
+    inc_tpl_tasks: dict[str, float] = dict(tpl_task_scores.get(incumbent, {})) if incumbent else {}
+    tpl_inc_row: dict[str, Any] | None = (
+        {
+            "label": names_by_digest.get(incumbent) or incumbent[:12],
+            "digest": incumbent,
+            "generation": 0,
+            "is_incumbent": True,
+            "tasks": dict(inc_tpl_tasks),
+            "ep_tasks": dict(inc_tasks),
+            "tpl_crashes": {},
+        }
+        if (incumbent and inc_tpl_tasks)
+        else None
+    )
+
+    # Attach template crashes to episode version_rows so crashed candidates are disqualified from ★
+    for row in version_rows.values():
+        rdig = str(row.get("digest") or "")
+        row["tpl_crashes"] = dict(tpl_crashes_by_digest.get(rdig, {})) if (rdig and not row["is_incumbent"]) else {}
+
+    # 3) Compute global per-task record-holders across incumbent + all compared candidates.
+    # Disqualify candidates with severe per-task template crashes (< -0.03) from holding ★ when healthy rows exist.
     all_rows_for_records: list[dict[str, Any]] = []
     if inc_row is not None:
         all_rows_for_records.append(inc_row)
@@ -940,8 +1133,10 @@ def _collect_archive_task_cell_intel(
         contenders = [row for row in all_rows_for_records if tid in row["tasks"]]
         if not contenders:
             continue
+        healthy = [r for r in contenders if r["is_incumbent"] or not r.get("tpl_crashes")]
+        pool_c = healthy or contenders
         best = max(
-            contenders,
+            pool_c,
             key=lambda r: (
                 round(r["tasks"][tid], 6),
                 not r["is_incumbent"],
@@ -956,6 +1151,60 @@ def _collect_archive_task_cell_intel(
             "generation": best["generation"],
             "is_incumbent": best["is_incumbent"],
         }
+
+    all_tpl_rows_for_records: list[dict[str, Any]] = []
+    if tpl_inc_row is not None:
+        all_tpl_rows_for_records.append(tpl_inc_row)
+    for row in tpl_version_rows.values():
+        if incumbent and row["digest"] == incumbent:
+            continue
+        all_tpl_rows_for_records.append(row)
+    all_tpl_tasks = sorted({tid for row in all_tpl_rows_for_records for tid in row["tasks"]})
+    tpl_task_records: dict[str, dict[str, Any]] = {}
+    for tid in all_tpl_tasks:
+        contenders = [row for row in all_tpl_rows_for_records if tid in row["tasks"]]
+        if not contenders:
+            continue
+        healthy = [r for r in contenders if r["is_incumbent"] or not r.get("tpl_crashes")]
+        pool_c = healthy or contenders
+        best = max(
+            pool_c,
+            key=lambda r: (
+                round(r["tasks"][tid], 6),
+                not r["is_incumbent"],
+                float(np.mean(list(r["tasks"].values()))) if r["tasks"] else -1e9,
+                -r["generation"],
+            ),
+        )
+        tpl_task_records[tid] = {
+            "label": best["label"],
+            "digest": best["digest"],
+            "score": best["tasks"][tid],
+            "generation": best["generation"],
+            "is_incumbent": best["is_incumbent"],
+        }
+
+    # Collect masked template-crash scissors (episode Clean Rewrite masking a template crash < -0.03)
+    masked_crash_scissors: list[dict[str, Any]] = []
+    for row in sorted(tpl_version_rows.values(), key=lambda r: (r["generation"], r["label"])):
+        if row["is_incumbent"]:
+            continue
+        row_crashes: Mapping[str, float] = row.get("tpl_crashes") or {}
+        ep_map: Mapping[str, float] = row.get("ep_tasks") or {}
+        for tid, crash_d in sorted(row_crashes.items()):
+            t_sc = row["tasks"].get(tid)
+            e_sc = ep_map.get(tid)
+            if t_sc is not None and e_sc is not None and (e_sc - t_sc) >= 0.03:
+                masked_crash_scissors.append({
+                    "label": row["label"],
+                    "digest": row["digest"],
+                    "generation": row["generation"],
+                    "task": tid,
+                    "tpl_score": t_sc,
+                    "ep_score": e_sc,
+                    "ep_minus_tpl": e_sc - t_sc,
+                    "tpl_crash_delta": crash_d,
+                })
 
     # 4) Compute per-candidate task regressions (for note flagging) and per-task cell diagnostics
     cand_regressions_by_key: dict[tuple[int, str], list[dict[str, Any]]] = {}
@@ -1097,6 +1346,12 @@ def _collect_archive_task_cell_intel(
         "version_rows": list(version_rows.values()),
         "all_tasks": all_tasks,
         "task_records": task_records,
+        "tpl_inc_row": tpl_inc_row,
+        "tpl_version_rows": list(tpl_version_rows.values()),
+        "all_tpl_tasks": all_tpl_tasks,
+        "tpl_task_records": tpl_task_records,
+        "tpl_crashes_by_digest": tpl_crashes_by_digest,
+        "masked_crash_scissors": masked_crash_scissors,
         "names_by_digest": names_by_digest,
         "cand_regressions_by_key": cand_regressions_by_key,
         "cand_regressions_by_digest": cand_regressions_by_digest,
@@ -1109,97 +1364,209 @@ def _render_archive_version_task_matrix(
     *,
     max_rows: int = ARCHIVE_MATRIX_MAX_ROWS,
 ) -> list[str]:
-    """Render compact, bounded, deterministic ``Version x Task`` hidden score leaderboard with record-holders."""
+    """Render compact, bounded, deterministic Episode AND Template-Direct ``Version x Task`` hidden score
+    leaderboards (including ``relay_stages`` candidates), disqualifying template-crashed candidates from ``★``
+    and surfacing scissors divergences where episode rewrites masked a template crash."""
 
-    all_tasks: list[str] = list(intel.get("all_tasks") or ())
-    if not all_tasks:
-        return []
-    inc_row = intel.get("inc_row")
     incumbent = str(intel.get("incumbent") or "")
+
+    def _select_bounded(
+        rows: list[Mapping[str, Any]],
+        tasks_list: list[str],
+        recs: Mapping[str, Mapping[str, Any]],
+    ) -> tuple[list[Mapping[str, Any]], int]:
+        def _row_mean(row: Mapping[str, Any]) -> float:
+            vals = [row["tasks"][t] for t in tasks_list if t in row["tasks"]]
+            return float(np.mean(vals)) if vals else -1e9
+
+        rec_digests = {str(info.get("digest") or "") for info in recs.values() if info.get("digest")}
+        rec_labels = {str(info.get("label") or "") for info in recs.values() if info.get("label")}
+        selected = list(rows)
+        omitted = 0
+        if len(rows) > max_rows:
+            must_keep = [
+                row for row in rows
+                if (row.get("digest") and row["digest"] in rec_digests) or row.get("label") in rec_labels
+            ]
+            keep_ids = {id(row) for row in must_keep}
+            remaining = [row for row in rows if id(row) not in keep_ids]
+            by_mean = sorted(remaining, key=lambda r: (-_row_mean(r), -r["generation"], r["label"]))
+            for row in by_mean[:3]:
+                if len(must_keep) >= max_rows:
+                    break
+                must_keep.append(row)
+                keep_ids.add(id(row))
+            by_recent = sorted(
+                (row for row in remaining if id(row) not in keep_ids),
+                key=lambda r: (-r["generation"], r["label"]),
+            )
+            for row in by_recent:
+                if len(must_keep) >= max_rows:
+                    break
+                must_keep.append(row)
+                keep_ids.add(id(row))
+            selected = must_keep
+            omitted = len(rows) - len(selected)
+        selected.sort(key=lambda r: (r["generation"], r["label"]))
+        return selected, omitted
+
+    lines: list[str] = []
+
+    # 1) Episode Version x Task Leaderboard (including relay_stages; disqualifying template-crashed ★)
+    all_tasks: list[str] = list(intel.get("all_tasks") or ())
+    inc_row = intel.get("inc_row")
     cand_rows = [
         row for row in (intel.get("version_rows") or ())
         if not (incumbent and row.get("digest") == incumbent) and row.get("tasks")
     ]
-    if not cand_rows and inc_row is None:
-        return []
-    if not cand_rows or (inc_row is None and len(cand_rows) < 2):
-        return []
+    if all_tasks and cand_rows and (inc_row is not None or len(cand_rows) >= 2):
+        task_records: Mapping[str, Mapping[str, Any]] = intel.get("task_records") or {}
+        selected, omitted = _select_bounded(cand_rows, all_tasks, task_records)
+        display_rows = ([inc_row] if inc_row is not None else []) + selected
 
-    task_records: Mapping[str, Mapping[str, Any]] = intel.get("task_records") or {}
-    rec_digests = {str(info.get("digest") or "") for info in task_records.values() if info.get("digest")}
-    rec_labels = {str(info.get("label") or "") for info in task_records.values() if info.get("label")}
-
-    def _row_mean(row: Mapping[str, Any]) -> float:
-        vals = [row["tasks"][t] for t in all_tasks if t in row["tasks"]]
-        return float(np.mean(vals)) if vals else -1e9
-
-    selected = list(cand_rows)
-    omitted = 0
-    if len(cand_rows) > max_rows:
-        must_keep = [
-            row for row in cand_rows
-            if (row.get("digest") and row["digest"] in rec_digests) or row.get("label") in rec_labels
+        lines += [
+            "## 版本 × 任务隐藏期绝对成绩榜（★ = 该任务历史最高纪录）",
+            "",
+            "| 版本 | " + " | ".join(f"`{tid}`" for tid in all_tasks) + " | 平均 |",
+            "|---|" + "---:|" * (len(all_tasks) + 1),
         ]
-        keep_ids = {id(row) for row in must_keep}
-        remaining = [row for row in cand_rows if id(row) not in keep_ids]
-        by_mean = sorted(remaining, key=lambda r: (-_row_mean(r), -r["generation"], r["label"]))
-        for row in by_mean[:3]:
-            if len(must_keep) >= max_rows:
-                break
-            must_keep.append(row)
-            keep_ids.add(id(row))
-        by_recent = sorted(
-            (row for row in remaining if id(row) not in keep_ids),
-            key=lambda r: (-r["generation"], r["label"]),
-        )
-        for row in by_recent:
-            if len(must_keep) >= max_rows:
-                break
-            must_keep.append(row)
-            keep_ids.add(id(row))
-        selected = must_keep
-        omitted = len(cand_rows) - len(selected)
+        any_disq = False
+        for row in display_rows:
+            is_inc = bool(row.get("is_incumbent"))
+            is_crashed = bool(row.get("tpl_crashes")) and not is_inc
+            if is_crashed:
+                any_disq = True
+            lbl_txt = (
+                f"在任 (`{row['label']}`)"
+                if is_inc
+                else (f"`{row['label']}` ⚠" if is_crashed else f"`{row['label']}`")
+            )
+            cells_txt: list[str] = []
+            present_vals: list[float] = []
+            for tid in all_tasks:
+                val = row["tasks"].get(tid)
+                if val is None:
+                    cells_txt.append("–")
+                    continue
+                present_vals.append(val)
+                rec_info = task_records.get(tid) or {}
+                best_sc = rec_info.get("score")
+                is_best = (
+                    not is_crashed
+                    and best_sc is not None
+                    and abs(val - best_sc) <= 1e-6
+                    and (not rec_info.get("label") or rec_info["label"] == row["label"])
+                )
+                cells_txt.append(f"**{_signed(val, 4)} ★**" if is_best else _signed(val, 4))
+            mean_v = float(np.mean(present_vals)) if present_vals else None
+            lines.append(f"| {lbl_txt} | " + " | ".join(cells_txt) + f" | {_signed(mean_v, 4)} |")
 
-    selected.sort(key=lambda r: (r["generation"], r["label"]))
-    display_rows = ([inc_row] if inc_row is not None else []) + selected
-
-    lines = [
-        "## 版本 × 任务隐藏期绝对成绩榜（★ = 该任务历史最高纪录）",
-        "",
-        "| 版本 | " + " | ".join(f"`{tid}`" for tid in all_tasks) + " | 平均 |",
-        "|---|" + "---:|" * (len(all_tasks) + 1),
-    ]
-    for row in display_rows:
-        is_inc = bool(row.get("is_incumbent"))
-        lbl_txt = f"在任 (`{row['label']}`)" if is_inc else f"`{row['label']}`"
-        cells_txt: list[str] = []
-        present_vals: list[float] = []
-        for tid in all_tasks:
-            val = row["tasks"].get(tid)
-            if val is None:
-                cells_txt.append("–")
-                continue
-            present_vals.append(val)
-            best_sc = (task_records.get(tid) or {}).get("score")
-            is_best = best_sc is not None and abs(val - best_sc) <= 1e-6
-            cells_txt.append(f"**{_signed(val, 4)} ★**" if is_best else _signed(val, 4))
-        mean_v = float(np.mean(present_vals)) if present_vals else None
-        lines.append(f"| {lbl_txt} | " + " | ".join(cells_txt) + f" | {_signed(mean_v, 4)} |")
-
-    rec_bits = [
-        f"`{tid}` → `{task_records[tid]['label']}` ({_signed(task_records[tid]['score'], 4)})"
-        for tid in all_tasks
-        if tid in task_records
-    ]
-    if rec_bits:
+        rec_bits = [
+            f"`{tid}` → `{task_records[tid]['label']}` ({_signed(task_records[tid]['score'], 4)})"
+            for tid in all_tasks
+            if tid in task_records
+        ]
+        if rec_bits:
+            lines.append("")
+            lines.append("- **各任务历史纪录（Record-Holders）**：" + "；".join(rec_bits))
+        if any_disq:
+            lines.append(
+                "- 注：标 `⚠` 版本存在单任务模板直评崩塌（`tpl_task_delta < -0.03`），"
+                "已取消 `★` 纪录资格与交叉父本资格。"
+            )
+        if omitted > 0:
+            lines.append(
+                "- 注：已保留在任、全部任务纪录保持者、总分前列与近期版本"
+                f"（展示 {len(selected)}/{len(cand_rows)} 个候选）。"
+            )
         lines.append("")
-        lines.append("- **各任务历史纪录（Record-Holders）**：" + "；".join(rec_bits))
-    if omitted > 0:
-        lines.append(
-            "- 注：已保留在任、全部任务纪录保持者、总分前列与近期版本"
-            f"（展示 {len(selected)}/{len(cand_rows)} 个候选）。"
-        )
-    lines.append("")
+
+    # 2) All-Generation Template-Direct Version x Task Hidden Leaderboard
+    all_tpl_tasks: list[str] = list(intel.get("all_tpl_tasks") or ())
+    tpl_inc_row = intel.get("tpl_inc_row")
+    tpl_cand_rows = [
+        row for row in (intel.get("tpl_version_rows") or ())
+        if not (incumbent and row.get("digest") == incumbent) and row.get("tasks")
+    ]
+    if all_tpl_tasks and tpl_cand_rows and (tpl_inc_row is not None or len(tpl_cand_rows) >= 2):
+        tpl_records: Mapping[str, Mapping[str, Any]] = intel.get("tpl_task_records") or {}
+        sel_tpl, omitted_tpl = _select_bounded(tpl_cand_rows, all_tpl_tasks, tpl_records)
+        disp_tpl = ([tpl_inc_row] if tpl_inc_row is not None else []) + sel_tpl
+
+        lines += [
+            "## 版本 × 任务模板直评隐藏期绝对成绩榜（Template-Direct，★ = 无崩塌历史最高纪录）",
+            "",
+            "| 版本 | " + " | ".join(f"`{tid}`" for tid in all_tpl_tasks) + " | 模板均分 | EP−TPL |",
+            "|---|" + "---:|" * (len(all_tpl_tasks) + 2),
+        ]
+        for row in disp_tpl:
+            is_inc = bool(row.get("is_incumbent"))
+            row_crashes: Mapping[str, float] = row.get("tpl_crashes") or {}
+            is_crashed = bool(row_crashes) and not is_inc
+            lbl_txt = (
+                f"在任 (`{row['label']}`)"
+                if is_inc
+                else (f"`{row['label']}` ⚠" if is_crashed else f"`{row['label']}`")
+            )
+            cells_txt = []
+            tpl_vals: list[float] = []
+            ep_diffs: list[float] = []
+            ep_map: Mapping[str, float] = row.get("ep_tasks") or {}
+            for tid in all_tpl_tasks:
+                val = row["tasks"].get(tid)
+                if val is None:
+                    cells_txt.append("–")
+                    continue
+                tpl_vals.append(val)
+                ep_v = ep_map.get(tid)
+                if ep_v is not None:
+                    ep_diffs.append(ep_v - val)
+                rec_info = tpl_records.get(tid) or {}
+                best_sc = rec_info.get("score")
+                if tid in row_crashes and not is_inc:
+                    cells_txt.append(f"{_signed(val, 4)} ⚠")
+                elif (
+                    not is_crashed
+                    and best_sc is not None
+                    and abs(val - best_sc) <= 1e-6
+                    and (not rec_info.get("label") or rec_info["label"] == row["label"])
+                ):
+                    cells_txt.append(f"**{_signed(val, 4)} ★**")
+                else:
+                    cells_txt.append(_signed(val, 4))
+            t_mean = float(np.mean(tpl_vals)) if tpl_vals else None
+            eot_mean = float(np.mean(ep_diffs)) if ep_diffs else None
+            lines.append(
+                f"| {lbl_txt} | " + " | ".join(cells_txt) + f" | {_signed(t_mean, 4)} | {_signed(eot_mean, 4)} |"
+            )
+
+        t_rec_bits = [
+            f"`{tid}` → `{tpl_records[tid]['label']}` ({_signed(tpl_records[tid]['score'], 4)})"
+            for tid in all_tpl_tasks
+            if tid in tpl_records
+        ]
+        if t_rec_bits:
+            lines.append("")
+            lines.append(
+                "- **模板直评各任务历史纪录（Template Record-Holders，已剔除含单任务崩塌 <-0.03 版本）**："
+                + "；".join(t_rec_bits)
+            )
+        masked_items = list(intel.get("masked_crash_scissors") or ())
+        if masked_items:
+            mask_bits = [
+                f"`{m['label']}` @ `{m['task']}`：TPL {_signed(m['tpl_score'], 4)}"
+                f"（Δ {_signed(m['tpl_crash_delta'], 4)}）vs EP {_signed(m['ep_score'], 4)}"
+                f"（EP−TPL {_signed(m['ep_minus_tpl'], 4)}，回合重写掩盖模板崩塌）"
+                for m in masked_items[:6]
+            ]
+            lines.append("- **⚠ 剪刀差警告（回合重写掩盖模板崩塌）**：" + "；".join(mask_bits))
+        if omitted_tpl > 0:
+            lines.append(
+                "- 注：模板直评榜已保留在任、全部无崩塌纪录保持者、总分前列与近期版本"
+                f"（展示 {len(sel_tpl)}/{len(tpl_cand_rows)} 个候选）。"
+            )
+        lines.append("")
+
     return lines
 
 
