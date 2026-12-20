@@ -74,12 +74,14 @@ MIN_TAIL_DRAWS = 10  # bootstrap draws beyond the quantile that bounds an interv
 VETO_REPLICATES = 2  # replicates each version needs on a task before its regression can block adoption
 SMALL_FIXED_SUITE_MAX_TASKS = 7  # K < 8 fixed benchmarks use prepivoted stratified fixed-task bootstrap
 STRATIFIED_MIN_WIN_SHARE = 0.75  # anti-specialization task breadth floor for small-K stratified adoption
+STRATIFIED_GROUP_TOL = 0.005  # material group-mean loss threshold for stratified anti-specialization veto
 STRATIFIED_MAX_RESAMPLES = 20_000  # upper resample cap for prepivoted small-K tail accuracy
 PARETO_TIE = 0.0005  # a deterministic task loss this small counts as no loss (``compare_suite(deterministic=True)``)
 PARETO_MIN_DELTA = 0.001  # minimum mean gain for a strict plateau Pareto improvement below min_delta
 PARETO_DELTA_SHARE = 0.2  # plateau Pareto improvement needs at least 20 % of min_delta when interval[0] > 0
 PLATEAU_TASK_TOLERANCE = 0.002  # max single-task dip tolerated when interval[0] > 0 confirms suite-wide gain
 CALIBRATED_PROBE_FLOOR = 0.50  # minimum pass-rate floor when incumbent is below threshold or unavailable
+CALIBRATED_PROBE_RATCHET_CAP = 0.90  # ceiling on calibrated non-regression ratchet so >90% anchors don't lock out wins
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,7 +238,9 @@ def evaluate_probe_gate(
     - When ``gates.min_probe_pass_rate is not None``: require aggregate candidate probe pass rate
       to meet the calibrated threshold:
       * if ``incumbent_pass_rate >= min_probe_pass_rate``:
-        ``required = min(1.0, max(min_probe_pass_rate, incumbent_pass_rate - tol))`` (non-regression floor);
+        ``required = min(1.0, max(min_probe_pass_rate, min(incumbent_pass_rate - tol, ratchet_cap)))``
+        where ``ratchet_cap = max(min_probe_pass_rate, CALIBRATED_PROBE_RATCHET_CAP)`` (strict non-regression
+        up to 90 %, capped so an ultra-high anchor > 90 % cannot permanently ratchet the gate past 90 %);
       * otherwise (incumbent below threshold or unavailable):
         ``required = min(min_probe_pass_rate, max(0.50, (incumbent_pass_rate - tol) if available else 0.0))``.
     """
@@ -375,7 +379,8 @@ def evaluate_probe_gate(
 
     # Calibrated mode (min_probe_pass_rate is not None)
     if inc_agg is not None and inc_agg >= min_rate:
-        required_rate = round(min(1.0, max(min_rate, inc_agg - tol)), 4)
+        ratchet_cap = max(min_rate, CALIBRATED_PROBE_RATCHET_CAP)
+        required_rate = round(min(1.0, max(min_rate, min(inc_agg - tol, ratchet_cap))), 4)
     else:
         inc_floor = (inc_agg - tol) if inc_agg is not None else 0.0
         required_rate = round(max(0.0, min(min_rate, max(CALIBRATED_PROBE_FLOOR, inc_floor))), 4)
@@ -682,6 +687,8 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
 
     if not pairs:
         raise ValueError("a suite comparison needs at least one task")
+    for pair in pairs:
+        _check(pair)
     level = gates.confidence if confidence is None else confidence
     # Unified one-sided directional adoption tail across signed_rank, t, and bootstrap so suites of all sizes
     # (including small-N t/bootstrap fallbacks) share identical Type-I error semantics (FPR <= 1 - level).
@@ -696,7 +703,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         basis = "bootstrap"
     elif gates.test == "signed_rank" and signed_rank_critical(n_tasks, tail) >= 0:
         basis = "tasks_signed_rank"
-    elif n_tasks <= SMALL_FIXED_SUITE_MAX_TASKS and has_replicated_pairs:
+    elif n_tasks <= SMALL_FIXED_SUITE_MAX_TASKS and (has_replicated_pairs or deterministic):
         basis = "stratified_bootstrap"
     else:  # the t interval, also where the signed-rank test cannot reject with this many tasks
         basis = "tasks_t"
@@ -704,11 +711,21 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     z_crit = _norm_ppf(1.0 - tail)
     t_ratio = (t_quantile(1.0 - tail, df_rep) / z_crit) if df_rep >= 1 else 1.0
     if basis == "stratified_bootstrap":
-        max_var_ratio = max(
-            (math.sqrt(r / (r - 1)) for p in pairs for r in (len(p.candidate), len(p.incumbent)) if r >= 2),
-            default=1.0,
-        )
-        min_tail_eff = max(5e-4, _norm_cdf(-z_crit * max_var_ratio * t_ratio))
+        group_block_sizes: dict[str, int] = {}
+        for p in pairs:
+            grp_key = p.group or p.task
+            b_size = int(p.candidate[0].sums().blocks.size)
+            prev_b = group_block_sizes.get(grp_key)
+            group_block_sizes[grp_key] = b_size if prev_b is None else min(prev_b, b_size)
+        rep_ratios = [
+            math.sqrt(r / (r - 1)) for p in pairs for r in (len(p.candidate), len(p.incumbent)) if r >= 2
+        ]
+        blk_ratios = [math.sqrt(b / (b - 1)) for b in group_block_sizes.values() if b >= 2]
+        max_var_ratio = max((*rep_ratios, *blk_ratios), default=1.0)
+        df_blk_min = min((b - 1 for b in group_block_sizes.values() if b >= 2), default=0)
+        t_blk_worst = (t_quantile(1.0 - tail, df_blk_min) / z_crit) if df_blk_min >= 1 else 1.0
+        max_t_ratio = max(t_ratio, t_blk_worst)
+        min_tail_eff = max(5e-4, _norm_cdf(-z_crit * max_var_ratio * max_t_ratio))
         smallest = min(tail, task_tail, min_tail_eff)
         resamples = max(
             gates.resamples,
@@ -719,7 +736,10 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         resamples = max(gates.resamples, math.ceil(MIN_TAIL_DRAWS / smallest) + 1)
     rng = np.random.default_rng(int(digest({"schema": "ecogym.suite-compare/2", "seed": seed})[:16], 16))
     columns = np.arange(resamples)[:, None]
-    draws, block_draws, verdicts = [], [], []
+    draws, verdicts = [], []
+    group_draws: dict[str, list[np.ndarray]] = {}
+    group_block_draws: dict[str, list[np.ndarray]] = {}
+    group_block_counts: dict[str, int] = {}
     v_rep_true = 0.0
     v_rep_boot = 0.0
     cell_gains: dict[str, list[float]] = {}
@@ -730,7 +750,6 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     diagnostic_violations: dict[str, float] = {}
     diagnostic_errors: dict[str, str] = {}
     for pair in pairs:
-        _check(pair)
         blocks = pair.candidate[0].sums().blocks
         counts = iid_counts(blocks.size, resamples, {"suite": seed, "group": pair.group or pair.task,
                                                      "blocks": blocks})
@@ -738,8 +757,13 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         picks_c = rng.integers(0, candidate.shape[0], size=(resamples, candidate.shape[0]))
         picks_i = rng.integers(0, incumbent.shape[0], size=(resamples, incumbent.shape[0]))
         gain = candidate[picks_c, columns].mean(axis=1) - incumbent[picks_i, columns].mean(axis=1)
+        blk_gain = candidate.mean(axis=0) - incumbent.mean(axis=0)
         draws.append(gain)
-        block_draws.append(candidate.mean(axis=0) - incumbent.mean(axis=0))
+        grp_key = pair.group or pair.task
+        group_draws.setdefault(grp_key, []).append(gain)
+        group_block_draws.setdefault(grp_key, []).append(blk_gain)
+        prev_b = group_block_counts.get(grp_key)
+        group_block_counts[grp_key] = int(blocks.size) if prev_b is None else min(prev_b, int(blocks.size))
         ordered = np.sort(gain)
         low, high = percentile(ordered, task_tail), percentile(ordered, 1.0 - task_tail)
         cand_scores = [item.score() for item in pair.candidate]
@@ -819,16 +843,35 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         interval = signed_rank_interval(gains, tail)
     elif basis == "stratified_bootstrap":
         # Fixed-task stratified replicate+block bootstrap preserving shared-group day-block correlation,
-        # prepivoted (Beran 1987) for small-r replicate variance shrinkage ((r-1)/r) and finite replicate df
-        # so one-sided Type-I error stays <= tail (<= 5% at confidence=0.95) even at r=2 replicates.
+        # prepivoted (Beran 1987) for small-r replicate variance shrinkage ((r-1)/r), finite-block shrinkage
+        # ((B-1)/B), and finite replicate/block df so one-sided Type-I error stays <= tail (<= 5% at
+        # confidence=0.95) for both replicated (r>=2) and deterministic (r=1) fast-track suites.
         suite_draws = np.stack(draws).mean(axis=0)
-        suite_block = np.stack(block_draws).mean(axis=0)
-        v_block = float(np.var(suite_block, ddof=1)) if suite_block.size >= 2 else 0.0
-        v_boot_tot = v_block + v_rep_boot
-        v_true_tot = v_block + v_rep_true
+        v_block_boot = 0.0
+        v_block_true = 0.0
+        ws_denom = 0.0
+        for grp_key, g_blks in group_block_draws.items():
+            g_arr = np.stack(g_blks).sum(axis=0) / float(n_tasks)
+            vg_boot = float(np.var(g_arr, ddof=1)) if g_arr.size >= 2 else 0.0
+            if not math.isfinite(vg_boot) or vg_boot <= 0.0:
+                continue
+            b_cnt = group_block_counts.get(grp_key, 0)
+            vg_true = vg_boot * (float(b_cnt) / float(b_cnt - 1)) if b_cnt >= 2 else vg_boot
+            v_block_boot += vg_boot
+            v_block_true += vg_true
+            if b_cnt >= 2:
+                ws_denom += (vg_true * vg_true) / float(b_cnt - 1)
+        if v_block_true > 0.0 and ws_denom > 0.0:
+            df_block = max(1, round((v_block_true * v_block_true) / ws_denom))
+            t_block_ratio = t_quantile(1.0 - tail, df_block) / z_crit
+        else:
+            t_block_ratio = 1.0
+        v_boot_tot = v_block_boot + v_rep_boot
+        v_true_tot = v_block_true + v_rep_true
         var_ratio = math.sqrt(v_true_tot / v_boot_tot) if (v_boot_tot > 0.0 and v_true_tot > v_boot_tot) else 1.0
         rep_share = (v_rep_true / v_true_tot) if v_true_tot > 0.0 else 0.0
-        eff_mult = var_ratio * (1.0 + rep_share * (t_ratio - 1.0))
+        block_share = (v_block_true / v_true_tot) if v_true_tot > 0.0 else 0.0
+        eff_mult = var_ratio * (1.0 + rep_share * (t_ratio - 1.0) + block_share * (t_block_ratio - 1.0))
         tail_eff = max(1.0 / resamples, min(tail, _norm_cdf(-z_crit * eff_mult)))
         overall = np.sort(suite_draws)
         interval = (percentile(overall, tail_eff), percentile(overall, 1.0 - tail_eff))
@@ -930,10 +973,22 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     elif basis == "stratified_bootstrap":
         better_count = sum(1 for verdict in verdicts if math.isfinite(verdict.delta) and verdict.delta > PARETO_TIE)
         req_better = math.ceil(STRATIFIED_MIN_WIN_SHARE * len(verdicts))
-        regressed_groups = sorted(
-            grp for grp, vals in group_gains.items()
-            if len(vals) >= 2 and float(np.mean(vals)) < -1e-12
-        )
+        group_tol = min(STRATIFIED_GROUP_TOL, gates.task_cap) if gates.task_cap > 0.0 else STRATIFIED_GROUP_TOL
+        regressed_groups: list[str] = []
+        for grp, vals in sorted(group_gains.items()):
+            if len(vals) < 2:
+                continue
+            grp_mean = float(np.mean(vals))
+            if not math.isfinite(grp_mean):
+                regressed_groups.append(grp)
+                continue
+            if grp_mean < -group_tol - 1e-12:
+                regressed_groups.append(grp)
+                continue
+            if grp_mean < -PLATEAU_TASK_TOLERANCE - 1e-12:
+                grp_arr = np.sort(np.stack(group_draws[grp]).mean(axis=0))
+                if percentile(grp_arr, 1.0 - task_tail) < 0.0:
+                    regressed_groups.append(grp)
         uncapped_task_losses = [
             verdict.task for verdict in verdicts
             if math.isfinite(verdict.delta) and verdict.delta <= -gates.task_cap
@@ -978,8 +1033,8 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
 
 
 __all__ = [
-    "CALIBRATED_PROBE_FLOOR", "ProbeGateVerdict", "SuiteDecision", "TaskPair", "TaskVerdict",
-    "adjusted_confidence", "compare_suite", "evaluate_probe_gate",
+    "CALIBRATED_PROBE_FLOOR", "CALIBRATED_PROBE_RATCHET_CAP", "ProbeGateVerdict", "SuiteDecision",
+    "TaskPair", "TaskVerdict", "adjusted_confidence", "compare_suite", "evaluate_probe_gate",
     "extract_diagnostic_violation_rate", "report_horizon_scores", "signed_rank_critical",
     "signed_rank_interval", "summarize_diagnostics", "summarize_probes", "t_quantile",
 ]
