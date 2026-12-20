@@ -1605,6 +1605,7 @@ class TestV16ColabDeliverableFixes(unittest.TestCase):
                 "colab/*.ipynb MUST be excluded from slim archive to avoid self-reference",
             )
             self.assertIn("src/ecogym/task/isolation.py", names)
+            self.assertIn("src/ecogym/episodes/models/sequence_features.py", names)
             self.assertIn("src/ecogym/domains/microcosm/suites/control_world_model_v2.toml", names)
             self.assertIn("src/ecogym/domains/microcosm/suites/cross_domain_control_v2.toml", names)
             self.assertIn("src/ecogym/domains/hydrology/suites/world_model_4domain_v2.toml", names)

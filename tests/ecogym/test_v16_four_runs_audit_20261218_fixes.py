@@ -1186,6 +1186,8 @@ class TestModeBSequence3DFutureAndTabularActionSlots(unittest.TestCase):
             seen_payloads: list[dict] = []
 
             def _real_predict(_dig: str, body: dict, *, spec: dict | None = None, **_kw):
+                if not isinstance(body, dict):
+                    raise TypeError("worker-level mock expects prebuilt dict body")
                 seen_payloads.append({"body": body, "spec": spec})
                 pred_arrays, pred_meta = worker_main._predict_from_artifact(
                     wpath, art_manifest, body, device="cpu", spec=spec

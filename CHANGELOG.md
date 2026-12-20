@@ -1,5 +1,29 @@
 # Changelog
 
+## ecogym 0.6.0（2026-12-21 V22 全仓安全/Mode B 序列推理/进化器加速/领域物理与 Web 遥测闭环修复）
+
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 Run #4 实跑审计与全仓逐模块深度复核，完成 5 大工作流系统级修复（新增 `sequence_features.py` 与 7 套 V22 专项回归测试 `test_sequence_predict_artifact.py`、`test_v22_diag_retry_api.py`、`test_v22_review_{models,episodes_sec,evolver,evo_domains,web_process}.py`）、跨模块接缝对齐与双 V16 Colab 交付 Notebook 同步：
+
+- **Mode B 共享序列特征器与模型运行时加固**（`episodes/models/{sequence_features,tabular_features,client_shim,broker,worker_main,catalog}.py`）：
+  - **共享零泄漏序列特征器（`sequence_features.py`）**：纯 NumPy/标准库独立模块（支持隔离 `model-python` 无 `ecogym` 导入），端到端打通 built-in 序列制品（`timexer_revin`/`patchtst_revin`/`dlinear_revin`/`itransformer_revin`/`mirnn_masked`/`nsm_ude_pulse`）的原生 `predict_artifact(digest, history, future=fut, spec=spec)` 与多目标批推理，修复短时距分区 `h_eff_s` 偏斜、pandas 3.1/非数值元数据列过滤、`list[dict]` 记录序列解析与 `segment_id` 隔离；
+  - **训练/推理正确性与显存预算防护**：持久化并重载 Stage-1 `control_head_active`（加载 `best_state` 后对受约束未来线性层安全置零/中和）；跨分区与多输出回退共享墙钟预算 `_config_with_shared_budget`；完整当前段因果插补后再截取 `lookback`；`_release_model_cache` 驱逐同族旧变体并对 PyTorch TabM（2048）/序列（256）启用分块推理；`realmlp` 将 `pytabkit` 移至 `optional_packages`；`sandbox_py` 保留 `DatetimeIndex` 步坐标 `time`/`history_len`、`context_length` 尾切与 `control_blind=True` 动作列清零。
+- **沙箱安全隔离、评判器 IPC/遥测与网关/导出加固**（`episodes/{judge,sandbox,tools,runner,gateway,predictor_runner,workspace,export}.py`）：
+  - **消除 `_ecogym_ipc` 与 `_chown_tree` 符号链接竞态**：`_JudgeSession` 绑定规范 `run_dir` `(st_dev, st_ino)` 并以 `O_RDONLY|O_DIRECTORY|O_NOFOLLOW` 校验，`_prepare_ipc_file` 全程基于 `dir_fd` + `O_NOFOLLOW` + `fchown`/`fchmod`；`_chown_tree` 改用 `os.fwalk(..., dir_fd=..., follow_symlinks=False)`；
+  - **macOS Seatbelt 与 Linux 沙箱收紧**：修复 Seatbelt `ports=[]` 默认放开外网漏洞（显式 `(deny network*)`）；对宽读根（`/usr`、`/opt/homebrew`、`/usr/local`）下暴露的 `protected_roots()` 在 Bubblewrap/Seatbelt 重掩蔽，收紧 `UserIsolationBackend` 校验；
+  - **评判器 RPC 遥测、槽位计费解耦与网关/导出修复**：全链路透传 `model_tool_error_count`/`model_tool_errors`/`last_model_tool_error` 至 `tools.py`/`runner.py`/黑盒告警；`apply_probe_non_regression_guard` 在 `min_probe_pass_rate > 0` 下对 `skipped_low_budget` 闭环拒放；`slot_wait` 从模型超时/阶段计时完全剔除；网关拆分 `aborted_in_queue`/`aborted_by_close` 截断失速统计、仅在 SSE 帧边界注入心跳并接入尾部非 MCP 工具轮预算提示；`predictor_runner` 恢复 `random`/`np.random` 状态、`export.py` 扩展 `sk-` 密钥脱敏。
+- **进化器快筛提速、探针模板版本门控、前沿过滤与契约对齐**（`evolution/evolver.py`）：
+  - **单次拟合内联反事实探针与双轨快筛**：`_judge_template_stage` 与 `incumbent_smoke` 内联执行反事实探针消除每任务冗余第 2 次沙箱与 `fit()`；多任务全覆盖 `scope="fast"` 启用双轨 Top-3+2 晋级与满额内联探针复用；
+  - **序列/表格探针模板门控与自锁回退**：`_render_artifact_probe_template` 按 `SEQUENCE_FEATURE_VERSION >= 1` / `TABULAR_FEATURE_VERSION >= 2` 门控直调并在不支持直调的旧桩/制品上首调自锁 `_direct_mode=False`，消除重复失败 RPC；
+  - **预训练/独立训练与前沿门控修复**：统一 `probe_pretrained_model` 清单键为 `"pretrained"`、修正文档 `train_standalone_model(trainer_or_script=...)` 与 `control_blind` 签名；符号链接安全 `_resolve_variant_template`；统一 `by_check` 诊断聚合与 `model_tool_error*` 落盘；修复 `_is_disqualified_frontier_candidate`/`_resolve_frontier_blend_reference` 门控、零尾 `dry_run` 误杀及 Island 1/2 支系留存与 `abs_by_digest` 交叉透传。
+- **外循环、帕累托/集成、经验情报与生态领域物理修复**（`evolution/{discovery,fold,loop,playbook,pareto,ensemble,evidence,experience}.py`、`evaluation/suite.py`、`domains/{aquatics,bioreactor,hydrology}/*`）：
+  - **发现继承与外循环复用**：修复 Gen 1/续跑 `inherited_discovery` 复用与 `realmlp` `optional_packages` 识别；`fold.py` 跨引导/接力保留 `base_measurement`；`loop.py` 过滤 Gen 0 退化与崩盘异常复本；`suite.py` 严格 `-verdict.delta > gates.task_cap`；
+  - **帕累托/集成/情报加固**：消除未来在任回灌与死 `.py` 文件家族泄漏、`crossover_pairs` 严守绝对分对比、分离智能体/回退版本多样性、阻断门控拒绝误计 `VERDICT_CONFIRMED_MICRO_STEP` 与快筛覆盖全量；
+  - **水域/生物反应器/水文物理域修复**：水域 GEFS 小时原始值改用瞬时合理边界并对日均值执行 `vspec.admits`、去重日周期锚点并校验原始水温物理边界；生物反应器未来曝气步跃改在截断前判定覆盖率；水文对齐 2D 水平衡目标索引并跨 NaN/断档日重置高泄洪标记。
+- **Web UI、进程视图与打包修复**（`evolution/process.py`、`web/plugin/lib/client.js`、`MANIFEST.in`）：
+  - 打通 `BootstrapCard`/`EvolverStep`/`EvolverPage` 引导转录导航（`bootstrap_<step>` 令牌，修复 `NaN` 跳转与芯片高亮）；隔离未毕业 Gen 1 进行中状态与跨步笔记串扰；`process.py:_condensed` 透传紧凑 `diagnostics.by_check` 与 `model_tool_error*` 并在 `CheckView`/`ToolAction`/`EpisodePage` 渲染告警徽章；`MANIFEST.in` 纳入顶层 `tests/*.py`。
+- **全仓验证与交付同步**：
+  - 全仓验证：`make test`（**1,711 项单测全部通过，0 失败 / 0 错误**，57 项按预期跳过）、`make lint`（`uvx ruff@0.16.7 check src tests`，0 错误）、`node --check src/ecogym/web/plugin/lib/{client,index}.js`（0 错误）、`uv lock --check --offline`（通过）；基于最终源码提交通过 `git archive | gzip -9n` 可复现重建精简归档 `dist/ecogym-src-v16-final.tar.gz`（含 `sequence_features.py` 并纳入 `test_v16_deliverable_audit_fixes.py` 断言）并同步双 V16 Colab Notebook `EXPECTED_SRC_SHA` 与 V22 摘要。
+
 ## ecogym 0.6.0（2026-12-20 V21 四路实跑深度根因闭环修复：确定性分层采纳、Mode B 训练/推理特征一致、探针解耦与进化情报加固）
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 4 路 V20 真实运行 SQLite 账本与轨迹深度审计，完成 5 大工作流系统级根因修复（新增 5 套 V21 专项回归测试 `test_v21_{suite_tools,models_modeb,evolver,loop_relay,intel_playbook}_fixes.py`）、跨模块接缝对齐、遗留单测同步与双 V16 Colab 交付 Notebook 更新：

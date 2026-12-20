@@ -713,6 +713,78 @@ class SequencePredictArtifactTests(unittest.TestCase):
             self.assertIn("_apply_physical_postprocess(", mv_code)
             self.assertIn("nan_run >= 2", mv_code)
 
+            # Behavioral check: V22 sequence_feature_version=1 uses direct raw-DataFrame path
+            # in 1 RPC call and latches _direct_mode=False when direct fails on origin 0.
+            import types
+
+            v22_dir = root / "ci_v22"
+            evolver_mod.EvolverTools._render_artifact_probe_template(
+                v22_dir,
+                "c" * 64,
+                "sequence_forecaster",
+                "timexer_v22",
+                is_sequence=True,
+                channel_independent=True,
+                feature_schema={
+                    "sequence_feature_version": 1,
+                    "channel_independent": True,
+                },
+            )
+            v22_src = (v22_dir / "predictor.py").read_text(encoding="utf-8")
+            class _SeriesCol:
+                def __init__(self, vals: Any) -> None:
+                    self._arr = np.asarray(vals, dtype=np.float64)
+
+                def to_numpy(self, dtype: Any = None, copy: bool = False) -> np.ndarray:
+                    out = np.asarray(self._arr, dtype=dtype)
+                    return out.copy() if copy else out
+
+            class _FrameWithSeries(_MiniDataFrame):
+                def __getitem__(self, cols: Any) -> Any:
+                    if isinstance(cols, (list, tuple)):
+                        return _FrameWithSeries({c: self._data[c] for c in cols}, attrs=self.attrs)
+                    return _SeriesCol(self._data[cols])
+
+            df = _FrameWithSeries({"y": [1.0, 2.0, 3.0], "x": [0.5, 0.6, 0.7]})
+            spec_1 = {"targets": ["y"], "horizons": [1, 2], "bounds": {"y": [0.0, 10.0]}}
+
+            direct_calls: list[Any] = []
+            stub_ok = types.ModuleType("ecogym_models")
+            stub_ok.predict_artifact = lambda _d, payload, **_kw: (  # type: ignore[attr-defined]
+                direct_calls.append(payload) or {"y": [-1.0, 5.0]}
+            )
+            ns_ok: dict[str, Any] = {}
+            with mock.patch.dict(sys.modules, {"ecogym_models": stub_ok}):
+                exec(compile(v22_src, "predictor.py", "exec"), ns_ok)
+                pred_ok = ns_ok["Predictor"](spec_1)
+                out_ok = pred_ok.forecast(df)
+            self.assertEqual(len(direct_calls), 1)
+            self.assertIs(direct_calls[0], df)
+            self.assertEqual(out_ok["y"], [0.0, 5.0])  # bounds post-process clipped -1.0 -> 0.0
+
+            # When direct fails on call 0, _direct_mode latches False so call 1 does not retry direct
+            fb_calls: list[Any] = []
+
+            def _fail_direct(_d: str, payload: Any, **_kw: Any) -> dict[str, list[float]]:
+                fb_calls.append(payload)
+                if not isinstance(payload, dict):
+                    raise TypeError("legacy stub rejects raw DataFrame")
+                return {"y": [3.0, 4.0]}
+
+            stub_fb = types.ModuleType("ecogym_models")
+            stub_fb.predict_artifact = _fail_direct  # type: ignore[attr-defined]
+            ns_fb: dict[str, Any] = {}
+            with mock.patch.dict(sys.modules, {"ecogym_models": stub_fb}):
+                exec(compile(v22_src, "predictor.py", "exec"), ns_fb)
+                pred_fb = ns_fb["Predictor"](spec_1)
+                pred_fb.forecast(df)
+                pred_fb.forecast(df)
+            # Call 0: 1 failed direct + 1 fallback; Call 1: 0 direct + 1 fallback => 3 total (not 4)
+            self.assertEqual(len(fb_calls), 3)
+            self.assertIs(fb_calls[0], df)
+            self.assertIsInstance(fb_calls[1], dict)
+            self.assertIsInstance(fb_calls[2], dict)
+
     # ------------------------------------------------------------------
     # 3. [P1 Bug #2] judge.py model_tool RPC error telemetry + evolver surfacing
     # ------------------------------------------------------------------
