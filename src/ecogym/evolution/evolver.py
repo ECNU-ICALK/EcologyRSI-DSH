@@ -128,6 +128,7 @@ from ..episodes.tools import (
     build_probe_scenario,
     instruction_warnings,
     is_scalar_only_template_diff,
+    plan_local_probe_scenarios,
     reuse_base_predictions,
     run_audit_hook,
     runtime_blackbox_warnings,
@@ -195,6 +196,7 @@ from .experience import (
 )
 from .pareto import (
     HorizonKey,
+    _clade_exhaustion,
     _horizon_sort_key,
     _parse_horizon_key,
     behavior_distance,
@@ -215,20 +217,38 @@ from .pareto import (
 )
 
 
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def _call_judge_program(
     fn: Any,
     *args: Any,
     check_runtime_diagnostics: bool,
+    probe_scenarios: Sequence[ProbeScenario] | None = None,
     **kwargs: Any,
-) -> tuple[dict[str, Any], Any]:
-    """Call ``judge_program`` forwarding ``check_runtime_diagnostics`` while tolerating legacy mock signatures."""
+) -> Any:
+    """Call ``judge_program`` forwarding ``check_runtime_diagnostics`` (and optional ``probe_scenarios``)
+    while tolerating legacy mock signatures."""
 
+    call_kw: dict[str, Any] = dict(kwargs)
+    if probe_scenarios is not None:
+        call_kw["probe_scenarios"] = probe_scenarios
     try:
-        return fn(*args, check_runtime_diagnostics=check_runtime_diagnostics, **kwargs)
+        return fn(*args, check_runtime_diagnostics=check_runtime_diagnostics, **call_kw)
     except TypeError as exc:
-        if "check_runtime_diagnostics" not in str(exc):
+        msg = str(exc)
+        if "check_runtime_diagnostics" not in msg and "probe_scenarios" not in msg:
             raise
-        return fn(*args, **kwargs)
+        if "probe_scenarios" in msg:
+            call_kw.pop("probe_scenarios", None)
+        if "check_runtime_diagnostics" in msg:
+            return fn(*args, **call_kw)
+        return fn(*args, check_runtime_diagnostics=check_runtime_diagnostics, **call_kw)
 
 
 def _call_search_hf_hub(
@@ -1186,6 +1206,21 @@ def _summarize_eval_diagnostics(eval_result: Mapping[str, Any]) -> tuple[dict[st
     return compact, eval_error
 
 
+def _resolve_variant_template(source: Path) -> Path:
+    """Return ``source`` or unwrap nested ``source / 'template'`` when ``cp -r`` nested ``template/``."""
+
+    if not source.is_symlink() and source.is_dir() and not (source / "predictor.py").is_file():
+        nested = source / "template"
+        if (
+            not nested.is_symlink()
+            and nested.is_dir()
+            and (nested / "predictor.py").is_file()
+            and not (nested / "predictor.py").is_symlink()
+        ):
+            return nested
+    return source
+
+
 def _smoke_reports_have_gate_failure(reports: Mapping[str, Any] | None) -> bool:
     """True when any task smoke report explicitly failed counterfactual probe or diagnostic gates."""
 
@@ -1195,7 +1230,28 @@ def _smoke_reports_have_gate_failure(reports: Mapping[str, Any] | None) -> bool:
         if not isinstance(rep, Mapping):
             continue
         pr = rep.get("probes")
-        if isinstance(pr, Mapping) and pr.get("passed") is False:
+        if isinstance(pr, Mapping) and (
+            pr.get("probe_passed") is False
+            or pr.get("passed") is False
+            or str(pr.get("probe_status") or "").strip().lower() == "error"
+        ):
+            return True
+        dg = rep.get("diagnostics")
+        if isinstance(dg, Mapping) and dg.get("passed") is False:
+            return True
+    return False
+
+
+def _smoke_reports_have_diag_or_probe_error(reports: Mapping[str, Any] | None) -> bool:
+    """True when any task report has a hard diagnostic failure or probe execution error."""
+
+    if not isinstance(reports, Mapping):
+        return False
+    for rep in reports.values():
+        if not isinstance(rep, Mapping):
+            continue
+        pr = rep.get("probes")
+        if isinstance(pr, Mapping) and str(pr.get("probe_status") or "").strip().lower() == "error":
             return True
         dg = rep.get("diagnostics")
         if isinstance(dg, Mapping) and dg.get("passed") is False:
@@ -1226,13 +1282,25 @@ def _is_disqualified_frontier_candidate(cand_rec: Mapping[str, Any]) -> bool:
             return True
     sm = cand_rec.get("smoke")
     if isinstance(sm, Mapping):
-        sm_probes = sm.get("probes")
-        if isinstance(sm_probes, Mapping) and sm_probes.get("passed") is False:
+        sm_probe_gate = sm.get("probe_gate")
+        sm_probe_gate_passed = (
+            sm_probe_gate.get("passed") if isinstance(sm_probe_gate, Mapping) else None
+        )
+        if sm_probe_gate_passed is False:
             return True
+        if sm_probe_gate_passed is None:
+            sm_probes = sm.get("probes")
+            if isinstance(sm_probes, Mapping) and (
+                sm_probes.get("passed") is False or sm_probes.get("probe_passed") is False
+            ):
+                return True
         sm_diags = sm.get("diagnostics")
         if isinstance(sm_diags, Mapping) and sm_diags.get("passed") is False:
             return True
-        if _smoke_reports_have_gate_failure(sm.get("tasks")):
+        if sm_probe_gate_passed is True:
+            if _smoke_reports_have_diag_or_probe_error(sm.get("tasks")):
+                return True
+        elif _smoke_reports_have_gate_failure(sm.get("tasks")):
             return True
     dec = cand_rec.get("decision")
     if isinstance(dec, Mapping):
@@ -3233,14 +3301,19 @@ def run_program_counterfactual_probes(
     sample_size: int = 32,
     cancel: threading.Event | None = None,
     model_context: Any | None = None,
+    precomputed_runs: Sequence[Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Run declared task counterfactual probes on a sandboxed ``predictor.py`` directory (never touches sealed)."""
+    """Run declared task counterfactual probes on a sandboxed ``predictor.py`` directory (never touches sealed).
+
+    When ``precomputed_runs`` (from an inline single-``fit()`` ``judge_program(..., probe_scenarios=...)`` call)
+    matches the pending scenarios, scores them directly with zero additional sandbox launch or second ``fit()``.
+    """
 
     if not getattr(bench.task, "probes", None):
         return None
     if stage in SEALED_STAGES:
         raise PermissionError(f"counterfactual probes cannot access sealed stage {stage}")
-    if not (program_dir / "predictor.py").is_file():
+    if precomputed_runs is None and not (program_dir / "predictor.py").is_file():
         return probe_failure_summary(bench, "probe_missing_predictor")
     eff_limits = limits or Limits()
     base_stream, _stage_data = stage_stream(bench, stage)
@@ -3304,7 +3377,16 @@ def run_program_counterfactual_probes(
                 pending.append((idx, self._build_scenario(safe_origins)))
 
             if pending:
-                if run_predictor is _REAL_RUN_PREDICTOR:
+                if (
+                    precomputed_runs is not None
+                    and len(precomputed_runs) == len(pending)
+                    and all(
+                        run.predicted.shape == (len(targets), len(horizons), int(sc.ask.size))
+                        for (_, sc), run in zip(pending, precomputed_runs, strict=True)
+                    )
+                ):
+                    runs = list(precomputed_runs)
+                elif run_predictor is _REAL_RUN_PREDICTOR:
                     runs = run_predictor_scenarios(
                         program_dir,
                         base_stream,
@@ -3392,6 +3474,9 @@ def run_program_counterfactual_probes(
     if summary is None:
         return probe_failure_summary(bench, "probe_empty_summary")
     return summary
+
+
+_REAL_RUN_PROGRAM_PROBES = run_program_counterfactual_probes
 
 
 def _aggregate_probe_summaries(by_task: Mapping[str, Mapping[str, Any]]) -> dict[str, Any] | None:
@@ -3988,10 +4073,10 @@ def render_acquired_resources_md(
         "`ecogym_models.list_acquired_models()` / `list_acquired_packages()` 查询元数据，"
         "但**实际导入动态安装包并离线加载权重**必须在隔离 `model-python` GPU/CPU 沙箱内完成——"
         "即通过 `ecogym_models.fit_custom_model` / `predict_custom_model`、Track-2 `model_def.py` "
-        "或 `train_standalone_model(script=...)`（在这些隔离 `model-python` 沙箱内，可直接调用 "
+        "或 `train_standalone_model(trainer_or_script=...)`（在这些隔离 `model-python` 沙箱内，可直接调用 "
         "`ecogym_models.acquired_model_path(repo_id)` 或读取 `os.environ['ECOGYM_ACQUIRED_MODELS_DIR']`，"
         "加载 HuggingFace 模型时务必传 `local_files_only=True`）。",
-        "  - 在 `train_standalone_model(script=...)` 中，宿主已在 `config.json` 注入 "
+        "  - 在 `train_standalone_model(trainer_or_script=...)` 中，宿主已在 `config.json` 注入 "
         "`acquired_models_dir`、`acquired_models` 与 `acquired_packages`；"
         "若训练脚本使用了已获取的模型/包，建议在 `output/metrics.json` 中显式写明 "
         "`acquired_models` 与 `acquired_packages` 以便制品清单完整记录来源谱系。",
@@ -7553,37 +7638,84 @@ class EvolverTools:
         def one(index: int) -> tuple[dict[str, Any], Any]:
             if budget_event is not None and budget_event.is_set() and not _parent_cancelled():
                 return _budget_capped("variant screening budget expired before task started")
+            bench_i = benches[index]
             program = folder / f"{prefix}-{index}"
             shutil.rmtree(program, ignore_errors=True)
             shutil.copytree(template, program)
+            planned_scenarios: list[ProbeScenario] | None = None
+            if (
+                stage == LOCAL_STAGE
+                and want_probes
+                and getattr(bench_i.task, "probes", None)
+                and self.runtime is not None
+                and run_program_counterfactual_probes is _REAL_RUN_PROGRAM_PROBES
+                and _accepts_kwarg(judge_program, "probe_scenarios")
+                and not _budget_expired_only()
+            ):
+                try:
+                    cand_scenarios = plan_local_probe_scenarios(
+                        bench_i, stage, sample_size=eff_probe_sample_size
+                    )
+                    if cand_scenarios:
+                        planned_scenarios = cand_scenarios
+                except Exception:
+                    planned_scenarios = None
+            inline_runs: list[Any] | None = None
             try:
-                report, evaluation = _call_judge_program(
+                raw_judged = _call_judge_program(
                     judge_program,
-                    benches[index],
+                    bench_i,
                     program,
                     stage,
                     self.runtime,
                     limits=local_limits,
                     cancel=cancel,
                     check_runtime_diagnostics=(stage == LOCAL_STAGE),
+                    probe_scenarios=planned_scenarios,
                     **judge_extra,
                 )
             except Cancelled:
                 if budget_event is not None and budget_event.is_set() and not _parent_cancelled():
                     return _budget_capped("variant screening budget expired while evaluating task")
                 raise
+            if isinstance(raw_judged, tuple) and len(raw_judged) == 3:
+                report, evaluation, inline_runs = raw_judged
+            else:
+                report, evaluation = raw_judged
             if report.get("status") == "ok":
                 fd = _forecast_digest(evaluation)
                 if fd is not None:
                     report = {**report, "forecast_digest": fd}
-                bench_i = benches[index]
                 if stage == LOCAL_STAGE:
                     diag_sum = evaluate_program_diagnostics(bench_i, evaluation)
                     if diag_sum is not None:
                         report = {**report, "diagnostics": diag_sum}
                     if want_probes and getattr(bench_i.task, "probes", None):
-                        if _budget_expired_only():
-                            probe_sum: dict[str, Any] | None = probe_failure_summary(bench_i, "probe_budget_expired")
+                        if inline_runs is not None:
+                            try:
+                                probe_sum: dict[str, Any] | None = run_program_counterfactual_probes(
+                                    bench_i,
+                                    program,
+                                    stage,
+                                    self.runtime,
+                                    limits=local_limits,
+                                    base_evaluation=evaluation,
+                                    sample_size=eff_probe_sample_size,
+                                    cancel=cancel,
+                                    model_context=judge_model_ctx if self._model_tools_enabled() else None,
+                                    precomputed_runs=inline_runs,
+                                )
+                            except Cancelled:
+                                if _budget_expired_only():
+                                    probe_sum = probe_failure_summary(bench_i, "probe_budget_expired")
+                                else:
+                                    raise
+                            except SandboxUnavailable:
+                                probe_sum = probe_failure_summary(bench_i, "probe_sandbox_unavailable")
+                            except Exception as exc:
+                                probe_sum = probe_failure_summary(bench_i, f"probe_error_{type(exc).__name__}")
+                        elif _budget_expired_only():
+                            probe_sum = probe_failure_summary(bench_i, "probe_budget_expired")
                         else:
                             try:
                                 probe_sum = run_program_counterfactual_probes(
@@ -7762,12 +7894,45 @@ class EvolverTools:
                     self._incumbent_pre_smoke = self._smoke_entries(reports, include_details=False)
             return self._incumbent_pre_smoke
 
-    def _smoke_summary(self, template: Path | None, check_dir: Path) -> dict[str, dict[str, Any]]:
+    def _smoke_summary(
+        self,
+        template: Path | None,
+        check_dir: Path,
+        *,
+        run_probes: bool = False,
+        probe_sample_size: int = FULL_PROBE_SAMPLE_SIZE,
+    ) -> dict[str, dict[str, Any]]:
         if template is None or not (template / "predictor.py").is_file():
             return {bench.task.id: {"status": "no_template", "score": None} for bench in (self.smoke, *self.others)}
-        return self._smoke_entries(self._judge_template(template, check_dir, run_probes=False))
+        return self._smoke_entries(
+            self._judge_template(
+                template,
+                check_dir,
+                run_probes=run_probes,
+                probe_sample_size=probe_sample_size,
+            )
+        )
 
-    def incumbent_smoke(self, benches: Sequence[Bench] | None = None) -> dict[str, dict[str, Any]]:
+    def _record_incumbent_probes_from_entries(self, entries: Mapping[str, Mapping[str, Any]]) -> None:
+        cache_map: dict[str, dict[str, Any]] = dict(self._incumbent_probes or {})
+        changed = False
+        for tid, ent in entries.items():
+            if not isinstance(ent, Mapping) or not isinstance(ent.get("probes"), Mapping):
+                continue
+            best_p = _prefer_probe_summary(cache_map.get(tid), ent["probes"])
+            if best_p is not None and best_p != cache_map.get(tid):
+                cache_map[tid] = best_p
+                changed = True
+        if changed:
+            self._incumbent_probes = cache_map
+
+    def incumbent_smoke(
+        self,
+        benches: Sequence[Bench] | None = None,
+        *,
+        run_probes: bool = False,
+        probe_sample_size: int = FULL_PROBE_SAMPLE_SIZE,
+    ) -> dict[str, dict[str, Any]]:
         """The incumbent's own template on the same local checks, by task (judged once per session; concurrent
         checks wait for it): the reference for a candidate's template scores."""
 
@@ -7806,13 +7971,25 @@ class EvolverTools:
                 if not has_tpl:
                     return {b.task.id: {"status": "no_template", "score": None} for b in benches}
                 reports = self._judge_template(
-                    template, self.root / "checks" / "incumbent-sub", benches=benches, run_probes=False
+                    template,
+                    self.root / "checks" / "incumbent-sub",
+                    benches=benches,
+                    run_probes=run_probes,
+                    probe_sample_size=probe_sample_size,
                 )
-                return self._smoke_entries(reports)
+                entries = self._smoke_entries(reports)
+                if run_probes:
+                    self._record_incumbent_probes_from_entries(entries)
+                return entries
             if self._incumbent_smoke is None:
                 self._incumbent_smoke = self._smoke_summary(
-                    template, self.root / "checks" / "incumbent"
+                    template,
+                    self.root / "checks" / "incumbent",
+                    run_probes=run_probes,
+                    probe_sample_size=probe_sample_size,
                 )
+                if run_probes:
+                    self._record_incumbent_probes_from_entries(self._incumbent_smoke)
             elif has_tpl:
                 stale_all = [
                     b
@@ -8172,7 +8349,33 @@ class EvolverTools:
             if self._screened + len(names) * unit_cost > SCREEN_TOTAL + 1e-9:
                 left_val = max(0.0, SCREEN_TOTAL - self._screened)
                 raise ToolError(f"this session may screen {SCREEN_TOTAL} variants; {left_val:g} left")
-            reference = self.incumbent_smoke(active_benches if scope_norm == "fast" else None)
+            screen_run_probes = bool(
+                getattr(getattr(self, "suite_gates", None), "require_probes", False)
+            )
+            fast_covers_all_multi = bool(
+                scope_norm == "fast"
+                and len(active_benches) >= len(all_benches)
+                and len(all_benches) >= 2
+            )
+            screen_probe_sample_size = (
+                FAST_SCREEN_PROBE_SAMPLE_SIZE
+                if (scope_norm == "fast" and not fast_covers_all_multi)
+                else FULL_PROBE_SAMPLE_SIZE
+            )
+            inc_benches_arg = active_benches if scope_norm == "fast" else None
+            inc_left_now = self._current_deadline() - clock.now()
+            if (
+                screen_run_probes
+                and inc_left_now >= SCREEN_RESERVE
+                and _accepts_kwarg(self.incumbent_smoke, "run_probes")
+            ):
+                reference = self.incumbent_smoke(
+                    inc_benches_arg,
+                    run_probes=True,
+                    probe_sample_size=screen_probe_sample_size,
+                )
+            else:
+                reference = self.incumbent_smoke(inc_benches_arg)
             inc_tpl_dig = self._incumbent_template_digest()
             inc_uq_evals = self._get_cached_evals(LOCAL_STAGE, inc_tpl_dig, active_benches)
             scores = [item["score"] for item in reference.values() if isinstance(item.get("score"), float)]
@@ -8209,14 +8412,6 @@ class EvolverTools:
                 eff_var_timeout = min(wave_cap, variant_timeout_s) if wave_cap is not None else variant_timeout_s
                 wave = names[index:index + variant_workers]
                 index += len(wave)
-                screen_run_probes = bool(
-                    getattr(getattr(self, "suite_gates", None), "require_probes", False)
-                )
-                screen_probe_sample_size = (
-                    FAST_SCREEN_PROBE_SAMPLE_SIZE
-                    if scope_norm == "fast"
-                    else FULL_PROBE_SAMPLE_SIZE
-                )
                 if len(wave) == 1:
                     began = clock.now()
                     item_res, cand_dig = self._screen_one(
@@ -8257,11 +8452,22 @@ class EvolverTools:
                         if not item_res.get("timed_out"):
                             self._variant_seconds.append(elapsed_v)
             # Pre-fold walk-forward & strictly causal convex blend evaluation:
-            # - scope="fast": run on every ok variant down to ORTHOGONAL_MIN_SOLO_GAIN
-            # - scope="full": dual-track promotion (Top-3 positive gain + Top-2 orthogonal lowest err_corr)
+            # - scope="fast" (true subset): run on ok variants down to ORTHOGONAL_MIN_SOLO_GAIN
+            # - scope="full" or full-coverage scope="fast" (len(active) == len(all)):
+            #   dual-track promotion (Top-3 positive gain + Top-2 orthogonal lowest err_corr)
             pre_benches = [b for b in active_benches if calibration_pre_stage(b) is not None]
-            if scope_norm == "fast":
-                promising = [item for item in results if item.get("status") == "ok"]
+            use_dual_track_pre = scope_norm == "full" or len(active_benches) >= len(all_benches)
+            if not use_dual_track_pre:
+                promising = [
+                    item
+                    for item in results
+                    if item.get("status") == "ok"
+                    and (
+                        not isinstance(item.get("gain"), (int, float))
+                        or isinstance(item.get("gain"), bool)
+                        or float(item["gain"]) >= ORTHOGONAL_MIN_SOLO_GAIN
+                    )
+                ]
             else:
                 track1 = sorted(
                     (item for item in results if item.get("status") == "ok" and (item.get("gain") or 0.0) > 0.0),
@@ -8343,9 +8549,7 @@ class EvolverTools:
         diag_warn_variants: list[str] = []
         suite_gates = getattr(self, "suite_gates", None)
         if suite_gates is not None and bool(getattr(suite_gates, "require_probes", False)):
-            ref_sample = (
-                FAST_SCREEN_PROBE_SAMPLE_SIZE if scope_norm == "fast" else FULL_PROBE_SAMPLE_SIZE
-            )
+            ref_sample = screen_probe_sample_size
             ref_probes_screen = {
                 tid: rep["probes"]
                 for tid, rep in reference.items()
@@ -8507,7 +8711,7 @@ class EvolverTools:
                     and float(ec_val) >= PARADIGM_SWITCH_MAX_ERR_CORR
                     and not breakthrough
                 ):
-                    vdir_nov = self.work / "variants" / str(item.get("name") or "")
+                    vdir_nov = _resolve_variant_template(self.work / "variants" / str(item.get("name") or ""))
                     v_fams = (
                         extract_model_families(vdir_nov, require_used=True)
                         if vdir_nov.is_dir()
@@ -8550,7 +8754,7 @@ class EvolverTools:
                     continue
                 vname_bb = str(item.get("name") or "")
                 vdig_bb = tpl_digests.get(vname_bb)
-                vdir_bb = self.work / "variants" / vname_bb
+                vdir_bb = _resolve_variant_template(self.work / "variants" / vname_bb)
                 if not vdig_bb or not (vdir_bb / "predictor.py").is_file():
                     continue
                 v_evals_bb = self._get_cached_evals(LOCAL_STAGE, vdig_bb, active_benches, allow_subset=True)
@@ -8647,7 +8851,9 @@ class EvolverTools:
             if vname and item.get("status") in ("ok", "failed"):
                 with contextlib.suppress(OSError, HarnessError):
                     variant_diffs[vname] = _variant_diff_meta(
-                        inc_tpl_dir, self.work / "variants" / vname, tpl_digests.get(vname)
+                        inc_tpl_dir,
+                        _resolve_variant_template(self.work / "variants" / vname),
+                        tpl_digests.get(vname),
                     )
         screen_event = summarize_screen_batch(
             generation=self.generation,
@@ -8780,7 +8986,10 @@ class EvolverTools:
     ) -> None:
         if not pre_ref:
             return
-        source = self.work / "variants" / item["name"]
+        raw_source = self.work / "variants" / item["name"]
+        if raw_source.is_symlink() or not raw_source.is_dir():
+            return
+        source = _resolve_variant_template(raw_source)
         if source.is_symlink() or not source.is_dir():
             return
         folder = self.root / "checks" / f"screen-pre-{self._next():03d}-{item['name']}"
@@ -8898,9 +9107,10 @@ class EvolverTools:
         variant_timeout_seconds: float | None = None,
         scope_label: str = "full",
     ) -> tuple[dict[str, Any], str | None]:
-        source = self.work / "variants" / name
-        if source.is_symlink() or not source.is_dir():
+        raw_source = self.work / "variants" / name
+        if raw_source.is_symlink() or not raw_source.is_dir():
             return {"name": name, "status": "missing", "problem": f"variants/{name}/ 不存在或不是目录"}, None
+        source = _resolve_variant_template(raw_source)
         folder = self.root / "checks" / f"screen-{self._next():03d}-{name}"
         template = folder / "template"
         cand_dig: str | None = None
@@ -8925,8 +9135,9 @@ class EvolverTools:
                 return {"name": name, "status": "invalid", "problem": str(error)}, None
             if not (template / "predictor.py").is_file():
                 return {"name": name, "status": "invalid",
-                        "problem": "没有 predictor.py：变体应是一个完整的 template/ 目录副本，例如 "
-                                   f"cp -r candidates/a/template variants/{name}"}, None
+                        "problem": "没有 predictor.py：变体应是扁平的 template/ 目录副本（predictor.py 直接位于 "
+                                   f"variants/{name}/ 根目录），例如 "
+                                   f"rm -rf variants/{name} && cp -r candidates/a/template variants/{name}"}, None
             cand_dig = template_digest(template)
             was_cached = self._is_stage_cached(cand_dig, active, stage=LOCAL_STAGE, cache=self._judged)
             try:
@@ -9399,10 +9610,20 @@ class EvolverTools:
             return None
         inc_dig = getattr(self.incumbent, "digest", "")
         inc_tpl_dig = self._incumbent_template_digest()
+        excluded_digests = getattr(self, "_excluded_frontier_digests", frozenset()) or frozenset()
+        validated_frontier_labels = set((getattr(self, "frontier_local_scores", None) or {}).keys())
         score_hints: dict[str, float] = dict(getattr(self, "frontier_local_scores", None) or {})
         digest_hints: dict[str, float] = {}
         for entry in getattr(self, "bootstrap_frontier", ()) or ():
             if not isinstance(entry, Mapping):
+                continue
+            e_dig = str(entry.get("digest") or "")
+            if (
+                (e_dig and e_dig in excluded_digests)
+                or entry.get("probe_passed") is False
+                or entry.get("diag_passed") is False
+                or _is_disqualified_frontier_candidate(entry)
+            ):
                 continue
             sc = finite_float(entry.get("local_score"))
             if sc is None:
@@ -9411,15 +9632,15 @@ class EvolverTools:
                 continue
             if entry.get("label"):
                 score_hints.setdefault(str(entry["label"]), sc)
-            if entry.get("digest"):
-                digest_hints.setdefault(str(entry["digest"]), sc)
+            if e_dig:
+                digest_hints.setdefault(e_dig, sc)
 
         candidates: list[tuple[int, float, str, Harness, str]] = []
         bench_digs = tuple(b.digest for b in active_benches)
         mt_dig = self._model_tools_digest()
         for lbl, h_obj in sorted(self.archived.items()):
             h_dig = str(getattr(h_obj, "digest", "") or "")
-            if h_dig == inc_dig:
+            if h_dig == inc_dig or (h_dig and h_dig in excluded_digests):
                 continue
             h_root = getattr(h_obj, "root", None)
             if not isinstance(h_root, Path):
@@ -9433,25 +9654,30 @@ class EvolverTools:
                 continue
             if inc_tpl_dig and tdig == inc_tpl_dig:
                 continue
+            cached = self._judged.get((tdig, bench_digs))
+            if cached is None and self._shared_judged is not None:
+                cached = self._shared_judged.get(
+                    smoke_cache_key(LOCAL_STAGE, tdig, bench_digs, self.limits, model_tools_digest=mt_dig)
+                )
+            if isinstance(cached, Mapping):
+                if lbl in validated_frontier_labels:
+                    if _smoke_reports_have_diag_or_probe_error(cached):
+                        continue
+                elif _smoke_reports_have_gate_failure(cached):
+                    continue
             hint = score_hints.get(lbl)
             if hint is None and h_dig:
                 hint = digest_hints.get(h_dig)
-            if hint is None:
-                cached = self._judged.get((tdig, bench_digs))
-                if cached is None and self._shared_judged is not None:
-                    cached = self._shared_judged.get(
-                        smoke_cache_key(LOCAL_STAGE, tdig, bench_digs, self.limits, model_tools_digest=mt_dig)
-                    )
-                if isinstance(cached, Mapping):
-                    scs = [
-                        sc
-                        for b in active_benches
-                        if isinstance(cached.get(b.task.id), Mapping)
-                        and cached[b.task.id].get("status") == "ok"
-                        and (sc := finite_float(cached[b.task.id].get("score"))) is not None
-                    ]
-                    if scs:
-                        hint = float(sum(scs) / len(scs))
+            if hint is None and isinstance(cached, Mapping):
+                scs = [
+                    sc
+                    for b in active_benches
+                    if isinstance(cached.get(b.task.id), Mapping)
+                    and cached[b.task.id].get("status") == "ok"
+                    and (sc := finite_float(cached[b.task.id].get("score"))) is not None
+                ]
+                if scs:
+                    hint = float(sum(scs) / len(scs))
             is_stone = int(
                 lbl in getattr(self, "_active_stepping_stone_labels", ())
                 or (h_dig and h_dig in getattr(self, "_active_stepping_stone_digests", ()))
@@ -9482,6 +9708,11 @@ class EvolverTools:
                     break
                 raise
             except Exception:
+                continue
+            if lbl in validated_frontier_labels:
+                if _smoke_reports_have_diag_or_probe_error(f_reps):
+                    continue
+            elif _smoke_reports_have_gate_failure(f_reps):
                 continue
             ok_scs = [
                 sc
@@ -9652,9 +9883,11 @@ class EvolverTools:
         spec = MODEL_CATALOG[model_id]
         template_dir.mkdir(parents=True, exist_ok=True)
         alias = EvolverTools._safe_alias(f"probe_{model_id}", prefix="probe")
-        manifest: dict[str, Any] = {"schema": MODEL_TOOLS_MANIFEST_SCHEMA}
+        manifest: dict[str, Any] = {
+            "schema": MODEL_TOOLS_MANIFEST_SCHEMA,
+            "pretrained": [{"alias": alias, "model_id": model_id, "params": dict(params)}],
+        }
         if spec.interface == "tsfm":
-            manifest["pretrained"] = [{"alias": alias, "model_id": model_id, "params": dict(params)}]
             code = (
                 "from __future__ import annotations\n"
                 "import ecogym_models\n\n"
@@ -9674,7 +9907,6 @@ class EvolverTools:
                 "        )\n"
             )
         else:
-            manifest["trainers"] = [{"alias": alias, "model_id": model_id, "params": dict(params)}]
             code = (
                 "from __future__ import annotations\n"
                 "import math\n"
@@ -12106,6 +12338,18 @@ class EvolverTools:
                     budget_event=budget_event,
                     total_seconds_cap=task_total_cap,
                 )
+                pre_mt_cnt, pre_mt_errs, pre_mt_last = _collect_model_tool_errors(pre_reports)
+                if pre_mt_cnt > 0:
+                    prev_mt_cnt = int(res.get("model_tool_error_count") or 0)
+                    res["model_tool_error_count"] = prev_mt_cnt + pre_mt_cnt
+                    merged_mt_errs = list(res.get("model_tool_errors") or [])
+                    for err_s in pre_mt_errs:
+                        if err_s not in merged_mt_errs and len(merged_mt_errs) < 5:
+                            merged_mt_errs.append(err_s)
+                    if merged_mt_errs:
+                        res["model_tool_errors"] = merged_mt_errs
+                    if pre_mt_last:
+                        res["last_model_tool_error"] = pre_mt_last
                 pre_scores: list[float] = []
                 pre_deltas: list[float] = []
                 for tid, rep in pre_reports.items():
@@ -12738,21 +12982,51 @@ class EvolverTools:
                         sample_targets = [str(t) for t in (sample_spec.get("targets") or ())]
                         sample_horizons = [int(h) for h in (sample_spec.get("horizons") or (1,))]
                         s_vals = np.asarray(sample_item["values"], dtype=np.float64)
-                        s_tail = s_vals[-ctx_dr:] if ctx_dr > 0 else s_vals
+                        sample_cols = [str(c) for c in (sample_item.get("columns") or ())]
+                        if not sample_cols:
+                            for c_ent in sample_spec.get("columns") or ():
+                                if isinstance(c_ent, Mapping) and c_ent.get("name"):
+                                    sample_cols.append(str(c_ent["name"]))
+                                elif isinstance(c_ent, str) and c_ent:
+                                    sample_cols.append(c_ent)
+                        tgt_col_idx = [
+                            ci for ci, cname in enumerate(sample_cols)
+                            if cname in sample_targets and ci < s_vals.shape[1]
+                        ]
+
+                        def _has_nonzero_targets(mat: np.ndarray, _tidx: list[int] = tgt_col_idx) -> bool:
+                            if mat.ndim != 2 or mat.shape[0] == 0:
+                                return False
+                            sub = mat[:, _tidx] if _tidx else mat
+                            fin = np.isfinite(sub)
+                            return bool(np.any(fin) and float(np.max(np.abs(sub[fin]))) > 1e-12)
+
+                        w1_end = int(s_vals.shape[0])
+                        w1_start = max(0, w1_end - ctx_dr) if ctx_dr > 0 else 0
+                        s_tail = s_vals[w1_start:w1_end]
+                        if tgt_col_idx and not _has_nonzero_targets(s_tail):
+                            t_sub = s_vals[:, tgt_col_idx]
+                            nz_rows = np.flatnonzero(
+                                np.any(np.isfinite(t_sub) & (np.abs(t_sub) > 1e-12), axis=1)
+                            )
+                            if nz_rows.size > 0:
+                                w1_end = int(nz_rows[-1]) + 1
+                                w1_start = max(0, w1_end - ctx_dr) if ctx_dr > 0 else 0
+                                s_tail = s_vals[w1_start:w1_end]
                         s_time = np.asarray(sample_item.get("time", np.arange(s_vals.shape[0])), dtype=np.int64).ravel()
                         s_time_tail = (
-                            s_time[-s_tail.shape[0]:]
+                            s_time[w1_start:w1_end]
                             if s_time.shape[0] == s_vals.shape[0]
-                            else np.arange(s_vals.shape[0] - s_tail.shape[0], s_vals.shape[0], dtype=np.int64)
+                            else np.arange(w1_start, w1_end, dtype=np.int64)
                         )
                         dry_npz: dict[str, np.ndarray] = {
                             "history_tail": s_tail,
                             "values": s_tail,
                             "time": s_time_tail,
-                            "history_len": np.array([s_vals.shape[0]], dtype=np.int64),
+                            "history_len": np.array([w1_end], dtype=np.int64),
                         }
                         # Build a genuinely distinct second dry-run input window to catch constant / fallback models
-                        mid_end = max(1, s_vals.shape[0] // 2)
+                        mid_end = max(1, w1_end // 2)
                         alt_start = max(0, mid_end - s_tail.shape[0])
                         alt_tail = s_vals[alt_start:mid_end].copy()
                         if alt_tail.shape[0] < 2 or (
@@ -12789,7 +13063,7 @@ class EvolverTools:
                                     seg_dr = np.where(np.isfinite(seg_dr), seg_dr, -1.0).astype(np.int64)
                                 else:
                                     seg_dr = np.asarray(seg_dr, dtype=np.int64)
-                                dry_npz["segment_id"] = seg_dr[-s_tail.shape[0]:]
+                                dry_npz["segment_id"] = seg_dr[w1_start:w1_end]
                                 dry_npz_alt["segment_id"] = seg_dr[alt_start:alt_start + alt_tail.shape[0]]
                         fut_shape_desc = "none"
                         dry_npz_act: dict[str, np.ndarray] | None = None
@@ -12801,11 +13075,18 @@ class EvolverTools:
                             if ff_dr.ndim == 3 and ff_dr.shape[0] > 0 and ff_dr.shape[2] == len(raw_fcols_dr):
                                 picked_f: np.ndarray | None = None
                                 picked_idx = -1
-                                for r_i in range(ff_dr.shape[0] - 1, -1, -1):
+                                first_f_idx = max(0, min(w1_end - 1, ff_dr.shape[0] - 1))
+                                for r_i in range(first_f_idx, -1, -1):
                                     if bool(np.isfinite(ff_dr[r_i]).any()):
                                         picked_f = np.where(np.isfinite(ff_dr[r_i]), ff_dr[r_i], 0.0).copy()
                                         picked_idx = r_i
                                         break
+                                if picked_f is None:
+                                    for r_i in range(ff_dr.shape[0] - 1, first_f_idx, -1):
+                                        if bool(np.isfinite(ff_dr[r_i]).any()):
+                                            picked_f = np.where(np.isfinite(ff_dr[r_i]), ff_dr[r_i], 0.0).copy()
+                                            picked_idx = r_i
+                                            break
                                 if picked_f is None:
                                     picked_f = np.zeros((ff_dr.shape[1], ff_dr.shape[2]), dtype=np.float64)
                                 alt_f: np.ndarray | None = None
@@ -12878,6 +13159,8 @@ class EvolverTools:
                             "inputs_alt": str(p_inp2),
                             "inputs_act": p_act_str,
                             "act_mode": act_mode,
+                            "win1_has_nonzero_target": _has_nonzero_targets(s_tail),
+                            "win2_has_nonzero_target": _has_nonzero_targets(alt_tail),
                             "spec": str(p_spec),
                         })
                     dry_cases_path = dry_dir / "cases.json"
@@ -13010,19 +13293,26 @@ class EvolverTools:
                         "    if c_idx == 0:\n"
                         "        first_out_kind = out_kind\n"
                         "        first_n_t, first_n_h, first_shape = len(targets), len(horizons), arr_shape\n"
-                        "    if vec_1.size > 0 and float(np.max(np.abs(vec_1))) <= 1e-12:\n"
-                        "        _fail(\n"
-                        "            'constant_zero_output',\n"
-                        "            'predict() returned all zeros on dry-run window 1 '\n"
-                        "            '(likely silent fallback or spec[\"columns\"] list-of-dict bug)',\n"
-                        "            case_d=case_d,\n"
-                        "        )\n"
                         "    try:\n"
                         "        raw_2 = fn(str(w_path), arrays_2, manifest_d, spec_d)\n"
                         "    except BaseException as exc:\n"
                         "        tb = traceback.format_exc()[-2400:]\n"
                         "        _fail('exception', f'window 2: {type(exc).__name__}: {exc}', tb, case_d=case_d)\n"
                         "    _, vec_2, _ = _validate(raw_2, targets, horizons, case_d)\n"
+                        "    w1_nz = bool(case_d.get('win1_has_nonzero_target', True))\n"
+                        "    w2_nz = bool(case_d.get('win2_has_nonzero_target', True))\n"
+                        "    nz_zero_flags = []\n"
+                        "    if w1_nz:\n"
+                        "        nz_zero_flags.append(float(np.max(np.abs(vec_1))) <= 1e-12)\n"
+                        "    if w2_nz:\n"
+                        "        nz_zero_flags.append(float(np.max(np.abs(vec_2))) <= 1e-12)\n"
+                        "    if vec_1.size > 0 and nz_zero_flags and all(nz_zero_flags):\n"
+                        "        _fail(\n"
+                        "            'constant_zero_output',\n"
+                        "            'predict() returned all zeros on dry-run windows with non-zero input targets '\n"
+                        "            '(likely silent fallback or spec[\"columns\"] list-of-dict bug)',\n"
+                        "            case_d=case_d,\n"
+                        "        )\n"
                         "    max_in_diff = float(np.max(np.abs(vec_2 - vec_1))) if vec_1.size > 0 else 0.0\n"
                         "    if vec_1.size > 0 and max_in_diff <= 1e-12:\n"
                         "        _fail(\n"
@@ -13733,10 +14023,9 @@ class EvolverTools:
         elapsed = round(time.monotonic() - started, 1)
         self._record_model_telemetry(seconds=elapsed, device=probe_dev_used or "cpu")
         alias = self._safe_alias(f"{spec.interface}_{mid}", prefix="tool")
-        section = "pretrained" if spec.interface == "tsfm" else "trainers"
         snippet = {
             "schema": MODEL_TOOLS_MANIFEST_SCHEMA,
-            section: [{"alias": alias, "model_id": mid, "params": clean_params}],
+            "pretrained": [{"alias": alias, "model_id": mid, "params": clean_params}],
         }
         return {
             "model_id": mid,
@@ -14164,6 +14453,19 @@ class EvolverTools:
         eval_metrics["device_used"] = device_used
         eval_metrics["inference_track"] = inference_track
         eval_metrics["control_blind"] = eff_control_blind
+        mt_err_count = int(eval_result.get("model_tool_error_count") or 0)
+        mt_errors = [
+            str(err_s).strip()
+            for err_s in (eval_result.get("model_tool_errors") or ())
+            if str(err_s).strip()
+        ][:5]
+        mt_last_err = str(eval_result.get("last_model_tool_error") or "").strip()
+        if mt_err_count > 0:
+            eval_metrics["model_tool_error_count"] = mt_err_count
+            if mt_errors:
+                eval_metrics["model_tool_errors"] = mt_errors
+            if mt_last_err:
+                eval_metrics["last_model_tool_error"] = mt_last_err
         if has_model_def:
             eval_metrics["model_def_file"] = str(manifest.get("model_def_file") or "model_def.py")
         blend_uq_score = finite_float(eval_result.get("blend_uq_score"))
@@ -14271,6 +14573,9 @@ class EvolverTools:
                 else {}
             ),
             **({"task_diagnostics": compact_task_diag} if compact_task_diag else {}),
+            **({"model_tool_error_count": mt_err_count} if mt_err_count > 0 else {}),
+            **({"model_tool_errors": mt_errors} if mt_err_count > 0 and mt_errors else {}),
+            **({"last_model_tool_error": mt_last_err} if mt_err_count > 0 and mt_last_err else {}),
             "train_budget_remaining": int(remaining_budget),
             **(
                 {"acquired_models": manifest["acquired_models"]}
@@ -14327,6 +14632,12 @@ class EvolverTools:
                 )
             if eval_error_summary and probe_status not in ("ok", "custom_artifact_ready"):
                 meta_bits.append(f"eval_error=`{eval_error_summary[:220]}`")
+            if mt_err_count > 0:
+                meta_bits.append(f"model_tool_error_count=`{mt_err_count}`")
+                if mt_last_err:
+                    meta_bits.append(f"last_model_tool_error=`{mt_last_err[:180]}`")
+                elif mt_errors:
+                    meta_bits.append(f"model_tool_errors=`{'; '.join(mt_errors)[:180]}`")
             note_line = f"- **本代新训 `{clean_name}`**：" + "，".join(meta_bits) + "\n"
             md_lock = getattr(self, "_acquire_md_lock", None)
             with (
@@ -14377,6 +14688,9 @@ class EvolverTools:
             "train_tasks": train_task_ids,
             "seconds": elapsed,
             "train_budget_remaining": int(remaining_budget),
+            **({"model_tool_error_count": mt_err_count} if mt_err_count > 0 else {}),
+            **({"model_tool_errors": mt_errors} if mt_err_count > 0 and mt_errors else {}),
+            **({"last_model_tool_error": mt_last_err} if mt_err_count > 0 and mt_last_err else {}),
             "evaluation": eval_result,
             "model_tools_snippet": snippet,
             "naming_reminder": (
@@ -15885,7 +16199,8 @@ def _discovery_bottleneck_hint(
         bullets = list(clean_atlas)
         if not any("O(1)" in item for item in bullets):
             bullets.append(
-                "必须在标准 Python 科学计算栈（numpy / scipy / scikit-learn / statsmodels）内实现 O(1) 单步在线推理，"
+                "必须在标准 Python 科学计算栈（numpy / pandas / scipy / scikit-learn / statsmodels / "
+                "lightgbm / xgboost）内实现 O(1) 单步在线推理，"
                 "避免在每个预报起点重算全量历史特征矩阵。"
             )
     else:
@@ -15895,7 +16210,8 @@ def _discovery_bottleneck_hint(
             "优先检索直接多步（direct multi-horizon）状态空间、物理守恒耦合或分时距异构子模型方法。",
             "高变化率或工况跃变时段的残差远大于平稳期：优先检索状态门控"
             "（regime-switching / threshold gating）、非对称/鲁棒损失或分段线性+梯度提升混合残差结构。",
-            "必须在标准 Python 科学计算栈（numpy / scipy / scikit-learn / statsmodels）内实现 O(1) 单步在线推理，"
+            "必须在标准 Python 科学计算栈（numpy / pandas / scipy / scikit-learn / statsmodels / "
+            "lightgbm / xgboost）内实现 O(1) 单步在线推理，"
             "避免在每个预报起点重算全量历史特征矩阵（O(T²)）。",
         ]
         if multi_target:
@@ -16506,7 +16822,9 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         untested_trainer_lines = (
             [
                 "- **尚未测试的就绪通用 GPU/树训练器**（内置序列与表格训练器均支持统一 "
-                "`predict_artifact(digest, history, future=..., spec=...)` 直接调用、每列独立未来外生/控制特征、"
+                "`predict_artifact(digest, history, future=..., spec=...)` 原始历史直调"
+                "（序列训练器支持最多 4 路独立动作槽位 + 按角色聚合的非动作未来特征，"
+                "表格训练器支持逐列未来外生/控制特征）、"
                 "常量零段延续与 `spec['bounds']` 物理裁剪；优先选用 GPU 独享算子 "
                 "`realmlp`/`tabm`/`dlinear_revin`/`timexer_revin`，"
                 "避免对 `PRED_VENV` 原生已有的 CPU `lightgbm` 做低效逐行 IPC 包装）："
@@ -16537,8 +16855,9 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 [
                     f"- **第 {generation} 代轻量独立制品消融指令（当前 `artifacts == 0`）**："
                     "若本轮尚无任何独立训练模型制品，请为 **1 个候选槽位** 安排 1 次快速跨任务独立制品消融——"
-                    "先查看 `list_model_tools()` 中的训练器速度档位（`speed_tier`），优先选用自定义架构脚本或轻量训练器"
-                    "（`dlinear_revin` / `lightgbm` / `tabm`，配 `eval_scope='fast'`）调用 "
+                    "先查看 `list_model_tools()` 中的训练器速度档位（`speed_tier`），"
+                    "优先选用自定义架构脚本或 GPU 轻量训练器"
+                    "（`dlinear_revin` / `realmlp` / `tabm`，配 `eval_scope='fast'`）调用 "
                     "`train_standalone_model`，将真实样本外实证写入 `evidence/model_artifacts.md`，"
                     "再经 `screen_templates` 与无制品基线成对消融决定保留或移除。",
                 ]
@@ -16576,7 +16895,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 *(
                     [
                         "  - `train_standalone_model(name, kind, trainer_or_script, feature_schema={}, config={}, "
-                        "eval_scope='fast', parent_artifact_digest='', optimization_note='')`：严格仅在训练任务 "
+                        "eval_scope='fast', parent_artifact_digest='', optimization_note='', control_blind=None)`："
+                        "严格仅在训练任务 "
                         "`calibration_fit_prefix`（含 `fit_future` / `future_columns`）上独立训练无 pickle 模型制品"
                         "（支持工作区自定义无网 `.py` 脚本导出 Track-1 `.onnx` 或 "
                         "Track-2 `model_def.py` + `.safetensors`/`.npz`，"
@@ -16625,8 +16945,10 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 "  4. `fit_custom_model(script_source, history, spec, *, future=None, config=None, "
                 "timeout=180.0) -> handle` / "
                 "`predict_custom_model(handle, history, spec, *, future=None)`；",
-                "  5. `predict_artifact(digest, payload, *, future=None, spec=None)` / "
-                "`load_artifact_tensors(digest)`。",
+                "  5. `predict_artifact(digest, payload, *, future=None, history_columns=None, "
+                "future_columns=None, segment_id=None, spec=None)` / "
+                "`load_artifact_tensors(digest)`（内置序列/表格制品均支持直接传原始 `history` + `future` + `spec` "
+                "调用，亦支持 Track-1 `.onnx` 与 Track-2 `model_def.py` 制品）。",
                 "- **`template/model_tools.json` 声明规范**：使用 `\"schema\": \"ecogym.model-tools/1\"` 声明 "
                 "`pretrained` / `trainers` / `artifacts`。"
                 "**所有 `alias` 必须为领域无关标识符**（满足 `term_problems` 校验，禁止出现任务/领域专有词）。"
@@ -16681,7 +17003,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                     "再由你自主决定是否通过 `install_model_package` 安装所需 PyPI 框架、"
                     "通过 `download_model_weights` 下载公开 HuggingFace 权重；"
                     "下载完成后，在无网 GPU 沙箱内通过 `ECOGYM_ACQUIRED_MODELS_DIR` + `local_files_only=True` "
-                    "经 `train_standalone_model(script=...)`（导出 `model_def.py` + 权重）或单任务 `fit_custom_model` "
+                    "经 `train_standalone_model(trainer_or_script=...)`"
+                    "（导出 `model_def.py` + 权重）或单任务 `fit_custom_model` "
                     "完成离线封装、微调、残差校准或集成。",
                 ]
                 if acquire_on
@@ -16740,7 +17063,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 "已获取的包/权重与本代剩余训练次数；",
                 *acquire_tools_lines,
                 "  - `train_standalone_model(name, kind, trainer_or_script, feature_schema={}, config={}, "
-                "eval_scope='fast', parent_artifact_digest='', optimization_note='')`：严格仅在训练任务 "
+                "eval_scope='fast', parent_artifact_digest='', optimization_note='', control_blind=None)`："
+                "严格仅在训练任务 "
                 "`calibration_fit_prefix`（`ecogym.prefix-data/2`，**完整包含 `fit_future` 与 `future_columns`**）"
                 "上运行你编写的无网自定义 GPU `.py` 训练脚本（或内置训练器），导出 **Track-1 `.onnx`** 或 "
                 "**Track-2 `model_def.py` + `.safetensors`/`.npz`** 不可变无 pickle 制品，保存后**自动在 "
@@ -16751,7 +17075,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 "在两条平等路径中自由选择或组合：\n"
                 "     - **路径 A（从零自主设计与训练）**：针对任务结构与物理单调性约束，自主设计架构"
                 "（如 PyTorch / Neural ODE / TiDE / N-BEATSx / SSM / 物理单调约束网络 / GBDT），"
-                "经跨任务 `train_standalone_model(script=...)`（读入 `values` + `fit_future`，导出 `.onnx` 或 "
+                "经跨任务 `train_standalone_model(trainer_or_script=...)`"
+                "（读入 `values` + `fit_future`，导出 `.onnx` 或 "
                 "`model_def.py` + `.safetensors`）或单任务 `ecogym_models.fit_custom_model` 从零因果训练；\n"
                 + "\n".join(path_b_lines),
                 "  2. **基于实测指标跨代迭代**：每次改进已有制品前，先读 `evidence/model_artifacts.md`"
@@ -16779,10 +17104,12 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 + ("以及离线加载 `ECOGYM_ACQUIRED_MODELS_DIR` 中的已获取权重，" if acquire_on else "")
                 + "脚本定义 `fit(history, spec, future=None, config=None)` 与 "
                 "`predict(weights, history, spec, future=None, meta=None)`）；",
-                "  2. `predict_artifact(digest, payload, *, future=None, spec=None)` / "
+                "  2. `predict_artifact(digest, payload, *, future=None, history_columns=None, "
+                "future_columns=None, segment_id=None, spec=None)` / "
                 "`load_artifact_tensors(digest)`："
                 "调用跨任务无 pickle 制品"
-                "（Track-1 `.onnx` 或 Track-2 沙箱 `model_def.py` + `.safetensors`/`.npz`）；",
+                "（支持内置序列/表格制品直接传原始 `history` + `future` + `spec`，"
+                "以及 Track-1 `.onnx` 或 Track-2 沙箱 `model_def.py` + `.safetensors`/`.npz`）；",
                 "  3. `fit_sequence(trainer_id, history, spec, *, future=None, future_columns=None, "
                 "config=None, seed=0) -> handle` / "
                 "`predict_sequence(handle, history_tail, *, future=None, future_columns=None, spec=None)`；",
@@ -16932,8 +17259,9 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "## 批量试模板（`variants/`）",
         "",
         f"每个候选要 {repeats} × {len(tasks)} 个回合、约一小时才知道结果，每代只有 {len(names)} 个；"
-        "模板在本地检验期上跑一遍只要几秒。所以先在 `variants/` 里多试：把模板复制成几个目录"
-        "（`cp -r candidates/a/template variants/<名字>`），各改一处，调用 `screen_templates` 比较"
+        "模板在本地检验期上跑一遍只要几秒。所以先在 `variants/` 里多试：把模板复制成扁平目录"
+        "（`rm -rf variants/<名字> && cp -r candidates/a/template variants/<名字>`，"
+        "确保 `predictor.py` 直接位于 `variants/<名字>/` 根目录），各改一处，调用 `screen_templates` 比较"
         f"（单次最多 {SCREEN_LIMIT} 个，每个会话总配额 {SCREEN_TOTAL} 个），再把最好的复制进候选。"
         "**多变体探索请先调用 `screen_templates(variants, scope=\"fast\")`**（每数据集组抽 1 个代表任务先做快筛、"
         "按比例扣减配额并节省时间），筛选出入围变体后再调用 `screen_templates(variants, scope=\"full\")` "
@@ -16956,7 +17284,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "## 限制",
         "",
         "- 文件类型 .md .py .toml .txt .json .yaml .yml .csv；最多 300 个文件、4 MB；不能有符号链接。",
-        "- 预测程序在裁判的沙箱里运行：只有 Python 标准库和 numpy、pandas、scipy、scikit-learn、statsmodels"
+        "- 预测程序在裁判的沙箱里运行：只有 Python 标准库和 numpy、pandas、scipy、scikit-learn、statsmodels、"
+        "lightgbm、xgboost"
         + (" 以及宿主注入的 `ecogym_models` 工具客户端" if mode_b else "")
         + "，不能联网；"
         f"fit ≤ {limits.fit_seconds:.0f} 秒，单次 forecast ≤ {limits.forecast_seconds:.0f} 秒，"
@@ -17647,7 +17976,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             else:
                 base += (
                     "\n\n## Mode B 自主建模与自研训练契约（零预下载权重，详见 EVOLVE.md）\n\n"
-                    "- 支持跨任务 `train_standalone_model(script=...)`"
+                    "- 支持跨任务 `train_standalone_model(trainer_or_script=...)`"
                     "（读 `values` + `fit_future`，导出 Track-1 `.onnx` 或 "
                     "Track-2 `model_def.py` + `.safetensors`/`.npz`）与单任务 "
                     "`ecogym_models.fit_custom_model` / "
@@ -17730,7 +18059,17 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     if len(all_points) < 2 and archived:
         known_lbls = {pt.label for pt in all_points}
         cross_points = [
-            pt for pt in extract_points(by_label, archived_digests, parent=None)
+            pt
+            for pt in extract_points(
+                by_label,
+                archived_digests,
+                parent=None,
+                incumbent_abs=inc_abs,
+                abs_by_digest=abs_by_digest,
+                families_by_digest=families_by_digest,
+                err_corr_by_digest=diversity["err_corr_vs_incumbent"],
+                task_groups=task_groups,
+            )
             if pt.label not in known_lbls and pt.delta > 0.0
         ]
     islands = build_island_table(
@@ -17756,7 +18095,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         if eff_bootstrap_frontier:
             arch_text = arch_text.rstrip() + "\n\n" + _render_bootstrap_frontier_md(eff_bootstrap_frontier)
         (work / "archive" / "README.md").write_text(arch_text, encoding="utf-8")
-    pairs = crossover_pairs(all_points) or (crossover_pairs(cross_points) if cross_points else [])
+    pairs = (
+        crossover_pairs(all_points, incumbent_abs=inc_abs)
+        or (crossover_pairs(cross_points, incumbent_abs=inc_abs) if cross_points else [])
+    )
     brief_points = all_points if len(all_points) >= 2 else [*all_points, *cross_points]
     stagnant = _trailing_stagnant_rounds(view)
     seeded_bases: dict[str, str] = {}
@@ -17834,8 +18176,12 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 seeded_bases[names[1]] = str(i2_pick["label"])
             else:
                 stone = (
-                    select_stepping_stone_parent(own_points, children, clade_stats=clade_stats)
-                    or select_stepping_stone_parent(all_points, children, clade_stats=clade_stats)
+                    select_stepping_stone_parent(
+                        own_points, children, clade_stats=clade_stats, incumbent_abs=inc_abs
+                    )
+                    or select_stepping_stone_parent(
+                        all_points, children, clade_stats=clade_stats, incumbent_abs=inc_abs
+                    )
                 )
                 stone_delta = finite_float(stone.get("delta")) if isinstance(stone, Mapping) else None
                 if (
@@ -18401,9 +18747,14 @@ def _select_eligible_island_member(
             continue
         if excl_set and (dig in excl_set or archived[lbl].digest in excl_set):
             continue
-        if int(item.get("children") or 0) >= 2:
-            continue
-        if dig and bool((clade_stats.get(dig) or {}).get("stagnant")):
+        item_children = max(0, int(item.get("children") or 0))
+        eff_dig = dig or archived[lbl].digest
+        _, stagnant_clade, exhausted = _clade_exhaustion(
+            eff_dig,
+            {eff_dig: item_children},
+            clade_stats,
+        )
+        if stagnant_clade or exhausted:
             continue
         item_delta = finite_float(item.get("delta"))
         if min_delta is not None and (item_delta is None or item_delta < min_delta):

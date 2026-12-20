@@ -2718,15 +2718,28 @@ class ReviewRegressionTests(unittest.TestCase):
                 self.assertIn("SEED_BASELINE_TEMPLATE", cap_stagnant["b_pred"])
                 self.assertIn("Clean-Slate", cap_stagnant["evolve_md"])
 
-                # Case C: h_het has 2 DIRECT children (children == 2) even though clade is NOT stagnant
-                # (child1 improved +0.005 over h_het, yet collapsed in err_corr) -> stops at 2 children & Clean-Slates!
-                view_two_children = copy.deepcopy(view_clade_stagnant)
-                view_two_children["rounds"][1]["episodes"][1]["score"] = 0.200
-                view_two_children["rounds"][1]["candidates"][1]["decision"] = {
+                # Case C: h_het has 2 DIRECT children (children == 2) AND a productive clade
+                # (child1 improved +0.005 over h_het, stagnant=False) -> pareto._clade_exhaustion retains it!
+                view_two_productive = copy.deepcopy(view_clade_stagnant)
+                view_two_productive["rounds"][1]["episodes"][1]["score"] = 0.200
+                view_two_productive["rounds"][1]["candidates"][1]["decision"] = {
                     "adopted": False, "delta": -0.010, "interval": [-0.02, 0.0], "reason": "kept",
                     "tasks": [{"task": task.id, "candidate": 0.200, "incumbent": 0.210, "delta": -0.010}],
                 }
-                view_two_children["rounds"][2]["candidates"][1]["base"] = {"label": "g1b", "digest": h_het.digest}
+                view_two_productive["rounds"][2]["candidates"][1]["base"] = {"label": "g1b", "digest": h_het.digest}
+                cap_prod = _run_and_capture(view_two_productive, 4)
+                self.assertIn("ISLAND1_HETERO", cap_prod["b_pred"])
+                self.assertIn("Island 1 异构正交岛", cap_prod["evolve_md"])
+                self.assertNotIn("Clean-Slate", cap_prod["evolve_md"])
+
+                # Case C2: h_het has 2 DIRECT children with zero progress (both <= h_het's 0.195) ->
+                # exhausted by pareto._clade_exhaustion & triggers Clean-Slate!
+                view_two_children = copy.deepcopy(view_two_productive)
+                view_two_children["rounds"][1]["episodes"][1]["score"] = 0.194
+                view_two_children["rounds"][1]["candidates"][1]["decision"] = {
+                    "adopted": False, "delta": -0.016, "interval": [-0.03, 0.0], "reason": "kept",
+                    "tasks": [{"task": task.id, "candidate": 0.194, "incumbent": 0.210, "delta": -0.016}],
+                }
                 cap_two = _run_and_capture(view_two_children, 4)
                 self.assertIn("SEED_BASELINE_TEMPLATE", cap_two["b_pred"])
                 self.assertIn("Clean-Slate", cap_two["evolve_md"])
