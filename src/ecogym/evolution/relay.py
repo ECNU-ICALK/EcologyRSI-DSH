@@ -49,6 +49,8 @@ MAJORITY_HL_TO_LOSS_RATIO = 0.25  # fallback dimensionless HL / tail-loss floor 
 MAJORITY_MAX_LOSS_CAP_MULT = 2.0  # majority-win worst-task loss threshold requiring >= 0.5x HL lift
 MAJORITY_TAIL_HL_RATIO = 0.50  # required hl_delta / worst_loss when worst_loss > 2.0 * task_cap
 MAJORITY_CATASTROPHIC_LOSS_CAP_MULT = 3.5  # unconditional worst-task crash rejection (> 3.5 * task_cap)
+MAJORITY_SD_TAIL_RELAX_MULT = 1.5  # modest R=1 incumbent-SD relaxation on non-catastrophic 2.0*task_cap tail bound
+MAJORITY_SD_TAIL_RELAX_CAP_MULT = 1.0  # cap SD relaxation at +1.0 * task_cap (keeping 3.5*task_cap hard ceiling)
 STEPPING_STONE_LOSS_CAP_MULT = 2.0  # base max single-task dip for an intermediate stepping stone (x task_cap)
 STEPPING_STONE_SD_MAX_LOSS_CAP_MULT = 2.5  # hard ceiling for SD-aware R=1 stepping-stone tolerance (x task_cap)
 STEPPING_STONE_SD_MULT = 2.0  # modest incumbent-SD scaling factor on R=1 screening with better >= 0.75 * paired
@@ -321,18 +323,46 @@ def _relay_tail_loss_rejected(
     worst_loss: float,
     hl_delta: float | None,
     task_cap: float,
+    worst_task_sd: float | None = None,
+    candidate_replicates: int | None = None,
+    better: int | None = None,
+    paired: int | None = None,
 ) -> bool:
     """True when a single-task tail loss violates the relay majority/catastrophic crash guard.
 
     Always rejects catastrophic single-task crashes (``worst_loss > 3.5 * task_cap``), and rejects deep
     tail losses (``worst_loss > 2.0 * task_cap``) unless median Hodges-Lehmann lift covers at least half
     of the worst-task loss (``hl_delta >= 0.5 * worst_loss``).
+
+    On single-replicate (``candidate_replicates == 1``) screening where ``better >= 0.75 * paired`` and
+    per-task incumbent replicate SD is known, modestly relaxes the non-catastrophic ``2.0 * task_cap``
+    bound by ``min(1.5 * worst_task_sd, 1.0 * task_cap)`` while ALWAYS enforcing the ``3.5 * task_cap``
+    catastrophic ceiling.
     """
 
     if worst_loss > MAJORITY_CATASTROPHIC_LOSS_CAP_MULT * task_cap:
         return True
+    tail_limit = MAJORITY_MAX_LOSS_CAP_MULT * task_cap
+    sd_val = finite_float(worst_task_sd)
+    if (
+        candidate_replicates == 1
+        and sd_val is not None
+        and sd_val > 0.0
+        and paired is not None
+        and paired > 0
+        and better is not None
+        and better >= 0.75 * paired
+    ):
+        sd_relax = min(
+            MAJORITY_SD_TAIL_RELAX_MULT * sd_val,
+            MAJORITY_SD_TAIL_RELAX_CAP_MULT * task_cap,
+        )
+        tail_limit = min(
+            MAJORITY_CATASTROPHIC_LOSS_CAP_MULT * task_cap,
+            tail_limit + sd_relax,
+        )
     return bool(
-        worst_loss > MAJORITY_MAX_LOSS_CAP_MULT * task_cap
+        worst_loss > tail_limit
         and (hl_delta is None or hl_delta < MAJORITY_TAIL_HL_RATIO * worst_loss)
     )
 
@@ -348,6 +378,8 @@ def _relay_beats_incumbent(
     min_delta: float | None = None,
     practical_delta: float | None = DEFAULT_MIN_DELTA,
     task_cap: float | None = DEFAULT_TASK_CAP,
+    worst_task_sd: float | None = None,
+    candidate_replicates: int | None = None,
 ) -> bool:
     """Whether a relay screening candidate shows credible net improvement over incumbent.
 
@@ -355,7 +387,8 @@ def _relay_beats_incumbent(
     1) Sparse partial coverage (fewer than a strict majority of stage tasks paired);
     2) Single-task outliers pulling ``mean_delta > 0`` while ``hl_delta <= 0``;
     3) Catastrophic single-task crashes (``worst_loss > 3.5 * task_cap``) or deep tail losses
-       (``worst_loss > 2.0 * task_cap`` with ``hl_delta < 0.5 * worst_loss``) even on majority wins;
+       (``worst_loss > 2.0 * task_cap``, modestly SD-relaxed on ``R=1`` when ``better >= 0.75 * paired``,
+       with ``hl_delta < 0.5 * worst_loss``) even on majority wins;
     4) Noisy 50%-splits where worst-task loss dominates the Hodges-Lehmann median lift
        (``hl_delta < SPLIT_HL_TO_LOSS_RATIO * loss``) or exceeds ``SPLIT_MAX_LOSS_CAP_MULT * task_cap``;
     5) Sub-threshold tail-crashing majority candidates (``mean_delta < practical_delta`` while
@@ -379,7 +412,15 @@ def _relay_beats_incumbent(
     else:
         loss = 0.0
         worst_loss = 0.0
-    if _relay_tail_loss_rejected(worst_loss=worst_loss, hl_delta=hl_delta, task_cap=eff_cap):
+    if _relay_tail_loss_rejected(
+        worst_loss=worst_loss,
+        hl_delta=hl_delta,
+        task_cap=eff_cap,
+        worst_task_sd=worst_task_sd,
+        candidate_replicates=candidate_replicates,
+        better=better,
+        paired=paired,
+    ):
         return False
     if paired >= 4:
         if better <= paired / 2.0:
@@ -485,6 +526,7 @@ def rank_stage_candidates(
                     "incumbent": round(inc_val, 6),
                     "delta": round(delta, 6),
                     "incumbent_from_prior": from_prior,
+                    "candidate_replicates": len(values),
                 }
                 if task_sd is not None:
                     td_item["incumbent_sd"] = round(task_sd, 6)
@@ -506,6 +548,7 @@ def rank_stage_candidates(
         incumbent_mean = sum(inc_means) / len(inc_means) if inc_means else None
         min_task_delta = min(paired_deltas) if paired_deltas else None
         min_delta_task_sd = inc_sd_by_task.get(worst_task_id) if worst_task_id is not None else None
+        worst_task_reps = len(cand_scores.get((name, worst_task_id), ())) if worst_task_id is not None else None
         tail_loss = max(0.0, -(min_task_delta or 0.0) - TAIL_TOLERANCE) if min_task_delta is not None else 0.0
         robust_delta = (hl_delta - tail_loss) if hl_delta is not None else None
         win_rate = better / paired if paired else 0.0
@@ -519,6 +562,8 @@ def rank_stage_candidates(
             min_delta=min_task_delta,
             practical_delta=practical_delta,
             task_cap=eff_cap,
+            worst_task_sd=min_delta_task_sd,
+            candidate_replicates=worst_task_reps,
         )
         row_out: dict[str, Any] = {
             "name": name,
@@ -898,6 +943,8 @@ def select_finalists(
     stage_loc_scores: dict[str, dict[int, float]] = {}  # key -> {stage_num -> pure HL norm location (no tail crash)}
     stage_task_deltas: dict[tuple[str, int], dict[str, list[float]]] = {}
     stage_task_norm_deltas: dict[tuple[str, int], dict[str, list[float]]] = {}
+    stage_task_inc_sd: dict[tuple[str, int], dict[str, list[float]]] = {}
+    stage_task_reps: dict[tuple[str, int], dict[str, list[int]]] = {}
     stage_fallback_signals: dict[tuple[str, int], list[float]] = {}
     stage_fallback_paired: dict[tuple[str, int], int] = {}
     stage_fallback_means: dict[tuple[str, int], list[float]] = {}
@@ -947,6 +994,8 @@ def select_finalists(
                     "name": str(cand["name"]),
                     "task_deltas": {},  # task_id -> list[float]
                     "task_norm_deltas": {},  # task_id -> list[float]
+                    "task_inc_sd": {},  # task_id -> list[float]
+                    "task_reps": {},  # task_id -> list[int]
                     "raw_scores": {},  # task_id -> list[float]
                     "stages_seen": [],
                     "fallback_row": row,
@@ -962,6 +1011,14 @@ def select_finalists(
                 bucket["stages_seen"].append(stage_num)
             st_td = stage_task_deltas.setdefault((key, stage_num), {})
             st_norm = stage_task_norm_deltas.setdefault((key, stage_num), {})
+            st_sd = stage_task_inc_sd.setdefault((key, stage_num), {})
+            st_reps = stage_task_reps.setdefault((key, stage_num), {})
+            raw_row_reps = row.get("candidate_replicates")
+            row_reps = (
+                int(raw_row_reps)
+                if isinstance(raw_row_reps, int) and not isinstance(raw_row_reps, bool) and raw_row_reps > 0
+                else None
+            )
             row_has_tasks = False
             for td in row.get("task_deltas") or ():
                 tid = str(td.get("task") or "")
@@ -973,6 +1030,19 @@ def select_finalists(
                     d_val = float(td["delta"])
                     bucket["task_deltas"].setdefault(tid, []).append(d_val)
                     st_td.setdefault(tid, []).append(d_val)
+                    td_sd = finite_float(td.get("incumbent_sd"))
+                    if td_sd is not None and td_sd > 0.0:
+                        bucket["task_inc_sd"].setdefault(tid, []).append(td_sd)
+                        st_sd.setdefault(tid, []).append(td_sd)
+                    raw_td_reps = td.get("candidate_replicates")
+                    td_reps = (
+                        int(raw_td_reps)
+                        if isinstance(raw_td_reps, int) and not isinstance(raw_td_reps, bool) and raw_td_reps > 0
+                        else row_reps
+                    )
+                    if td_reps is not None:
+                        bucket["task_reps"].setdefault(tid, []).append(td_reps)
+                        st_reps.setdefault(tid, []).append(td_reps)
                     inc_val = td.get("incumbent")
                     if is_finite(inc_val):
                         headroom = max(0.20, 1.0 - max(0.0, float(inc_val)))
@@ -1001,6 +1071,42 @@ def select_finalists(
             if stage_num == final_stage and cand.get("carried_leader"):
                 final_carried_keys.add(key)
 
+    def _worst_task_sd_and_reps(
+        td_map: Mapping[str, Sequence[float]],
+        sd_map: Mapping[str, Sequence[float]],
+        reps_map: Mapping[str, Sequence[int]],
+    ) -> tuple[float | None, int | None]:
+        worst_tid: str | None = None
+        worst_val: float | None = None
+        for tid, vals in td_map.items():
+            if not vals:
+                continue
+            mean_v = sum(vals) / len(vals)
+            if worst_val is None or mean_v < worst_val:
+                worst_val = mean_v
+                worst_tid = tid
+        if worst_tid is None:
+            return None, None
+        sd_vals = sd_map.get(worst_tid) or ()
+        rep_vals = reps_map.get(worst_tid) or ()
+        w_sd = max(sd_vals) if sd_vals else None
+        w_reps = sum(rep_vals) if rep_vals else None
+        return w_sd, w_reps
+
+    def _fallback_sd_and_reps(fb_row: Mapping[str, Any]) -> tuple[float | None, int | None, int, int]:
+        raw_reps = fb_row.get("candidate_replicates")
+        fb_reps = (
+            int(raw_reps)
+            if isinstance(raw_reps, int) and not isinstance(raw_reps, bool) and raw_reps > 0
+            else None
+        )
+        return (
+            _stepping_stone_worst_task_sd(fb_row),
+            fb_reps,
+            int(fb_row.get("better") or 0),
+            int(fb_row.get("paired") or 0),
+        )
+
     stage_outcomes: dict[tuple[str, int], tuple[int, int, bool, float | None, float | None]] = {}
     for (key, stage_num), st_td in stage_task_deltas.items():
         if st_td:
@@ -1018,6 +1124,11 @@ def select_finalists(
                 if (st_hl is not None and st_min is not None)
                 else row_signal
             )
+            st_w_sd, st_w_reps = _worst_task_sd_and_reps(
+                st_td,
+                stage_task_inc_sd.get((key, stage_num), {}),
+                stage_task_reps.get((key, stage_num), {}),
+            )
             st_beats = _relay_beats_incumbent(
                 paired=st_paired,
                 better=st_better,
@@ -1028,6 +1139,8 @@ def select_finalists(
                 min_delta=st_min,
                 practical_delta=eff_min,
                 task_cap=eff_cap,
+                worst_task_sd=st_w_sd,
+                candidate_replicates=st_w_reps,
             )
         else:
             fbs = stage_fallback_signals.get((key, stage_num))
@@ -1085,6 +1198,11 @@ def select_finalists(
                     else _m
                 )
                 _exp = _expected_stage_tasks(_bkey, _bucket["stages_seen"])
+                _w_sd, _w_reps = _worst_task_sd_and_reps(
+                    _bucket["task_deltas"],
+                    _bucket["task_inc_sd"],
+                    _bucket["task_reps"],
+                )
                 if _m is not None and _m > 0.0 and _relay_beats_incumbent(
                     paired=_p,
                     better=_b,
@@ -1095,6 +1213,8 @@ def select_finalists(
                     min_delta=_mn,
                     practical_delta=eff_min,
                     task_cap=eff_cap,
+                    worst_task_sd=_w_sd,
+                    candidate_replicates=_w_reps,
                 ):
                     has_verified_final_viable = True
                     break
@@ -1102,8 +1222,15 @@ def select_finalists(
                 _fb = _bucket["fallback_row"]
                 _fb_min = finite_float(_fb.get("min_delta"))
                 _fb_hl = finite_float(_fb.get("hl_delta"))
+                _fb_sd, _fb_reps, _fb_b, _fb_p = _fallback_sd_and_reps(_fb)
                 _fb_tail_bad = _fb_min is not None and _relay_tail_loss_rejected(
-                    worst_loss=max(0.0, -_fb_min), hl_delta=_fb_hl, task_cap=eff_cap
+                    worst_loss=max(0.0, -_fb_min),
+                    hl_delta=_fb_hl,
+                    task_cap=eff_cap,
+                    worst_task_sd=_fb_sd,
+                    candidate_replicates=_fb_reps,
+                    better=_fb_b,
+                    paired=_fb_p,
                 )
                 if (
                     not _fb_tail_bad
@@ -1272,6 +1399,11 @@ def select_finalists(
                 else robust_norm_delta
             )
             expected_total = _expected_stage_tasks(key, bucket["stages_seen"])
+            m_w_sd, m_w_reps = _worst_task_sd_and_reps(
+                bucket["task_deltas"],
+                bucket["task_inc_sd"],
+                bucket["task_reps"],
+            )
             beats = _relay_beats_incumbent(
                 paired=paired,
                 better=better,
@@ -1282,6 +1414,8 @@ def select_finalists(
                 min_delta=min_merged,
                 practical_delta=eff_min,
                 task_cap=eff_cap,
+                worst_task_sd=m_w_sd,
+                candidate_replicates=m_w_reps,
             )
             total_tasks = max(paired, expected_total, int(fb.get("total_tasks") or paired))
         else:
@@ -1293,8 +1427,15 @@ def select_finalists(
             win_rate = float(fb.get("win_rate") or 0.0)
             fb_min = finite_float(fb.get("min_delta"))
             fb_hl = finite_float(fb.get("hl_delta"))
+            fb_sd, fb_reps, fb_b, fb_p = _fallback_sd_and_reps(fb)
             fb_tail_bad = fb_min is not None and _relay_tail_loss_rejected(
-                worst_loss=max(0.0, -fb_min), hl_delta=fb_hl, task_cap=eff_cap
+                worst_loss=max(0.0, -fb_min),
+                hl_delta=fb_hl,
+                task_cap=eff_cap,
+                worst_task_sd=fb_sd,
+                candidate_replicates=fb_reps,
+                better=fb_b,
+                paired=fb_p,
             )
             beats = bool(fb.get("beats_incumbent")) and not fb_tail_bad
             total_tasks = int(fb.get("total_tasks") or 0)

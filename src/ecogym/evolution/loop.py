@@ -114,7 +114,7 @@ from ..episodes.models import (
     shutdown_model_broker,
     validate_model_tools_config,
 )
-from ..episodes.models.acquire import _CORE_PROTECTED_PACKAGES, AcquiredResourceRegistry
+from ..episodes.models.acquire import AcquiredResourceRegistry
 from ..episodes.runner import STALL_SHARE, WEAK_START_THRESHOLD, EpisodeConfig, run_episode
 from ..episodes.sandbox import SandboxUnavailable, discover_runtime, ecogym_home, scratch_root
 from ..episodes.tools import (
@@ -240,6 +240,7 @@ AUTO_FAST_TRACK_FALLBACK_KEEP = 0.85
 AUTO_FAST_TRACK_KEEP = AUTO_FAST_TRACK_FALLBACK_KEEP  # backward-compatible alias for stochastic-arm checks
 AUTO_FAST_TRACK_DEFAULT_MIN_DELTA = 0.005
 AUTO_FAST_TRACK_DEFAULT_TASK_CAP = 0.03
+AUTO_FAST_TRACK_NONPOSITIVE_TPL_FLOOR = 0.15  # positive template floor for mean_over <= 0 VOI fast-track
 FAST_TRACK_STALL_RESET = 3  # pause auto_fast_track for 1 agent round after N unadopted fast-track gens
 FAST_TRACK_STALL_RESET_MAX_RUNTIME_SHARE = 0.50  # skip full-ep stall probe if template alone eats >=50% budget
 RELAY_AUTO_FAST_TRACK_KEEP = 0.75  # relay preliminary screening fast-track threshold when template retention is high
@@ -248,27 +249,26 @@ BOOTSTRAP_PLATEAU_MIN_GAIN = 0.005  # step>=2 gain below this after strong lift 
 BOOTSTRAP_PLATEAU_MIN_SCORE_OVER_SEED = 0.15  # required score lift above seed template for plateau early-exit
 BOOTSTRAP_GROUP_TOLERANCE = 0.02  # max allowed group deficit vs Gen 0 agent baseline for early graduation
 BOOTSTRAP_FRONTIER_WIDTH = 2  # Top-2 beam width retained during cold-start shadow bootstrap
-BOOTSTRAP_MAX_STEPS_MIN_AGENT_SHARE = 0.85  # min bh_score / inc_agent_score for forced max_steps graduation
+BOOTSTRAP_FRONTIER_MAX_SAVED = 4  # max retained bootstrap frontier specialists (overall + probe + per-group)
+BOOTSTRAP_PROBE_RANK_PENALTY = 0.25  # probe-deficit weight when ranking top bootstrap candidates
+BOOTSTRAP_MAX_STEPS_MIN_AGENT_SHARE = 0.85  # min bh_score / inc_agent_score for unified bootstrap graduation
 BOOTSTRAP_MAX_STEPS_AGENT_BASELINE_FLOOR = 0.05  # apply agent-share floor when inc_agent_score > 0.05
-BOOTSTRAP_MAX_STEPS_MIN_TASK_SCORE = -0.05  # block max_steps graduation on catastrophic negative task score
-BOOTSTRAP_MAX_STEPS_MAX_GROUP_DEFICIT = 0.12  # max allowed group deficit vs group_inc_agent at max_steps
-REUSE_CRASH_SCORE_THRESHOLD = -0.25  # catastrophic hidden score crash for reuse anchor gating
-REUSE_CRASH_PROBE_RATE_THRESHOLD = 0.50  # paired low probe pass rate flagging crash-outlier reuse anchor
-REUSE_PEER_CRASH_SPREAD_THRESHOLD = 0.50  # min positive-peer spread for non-probe crash-outlier rejection
+BOOTSTRAP_MAX_STEPS_MIN_TASK_SCORE = -0.05  # block bootstrap graduation on catastrophic negative task score
+BOOTSTRAP_MAX_STEPS_MAX_GROUP_DEFICIT = 0.12  # max allowed group deficit vs group_inc_agent at max_steps/2-step stall
+BOOTSTRAP_EARLY_PLATEAU_MAX_GROUP_DEFICIT = 0.07  # stricter group-deficit cap for early (< max_steps) plateau exit
+REUSE_CRASH_SCORE_THRESHOLD = -0.25  # catastrophic hidden score crash for standalone probe-failing reuse gating
+REUSE_CRASH_PROBE_RATE_THRESHOLD = 0.50  # paired low probe pass rate flagging crash-outlier / naive-zero reuse anchor
+REUSE_PEER_CRASH_SCORE_THRESHOLD = -0.15  # negative score threshold for peer-divergent crash-outlier rejection
+REUSE_PEER_CRASH_MIN_PEER_SCORE = 0.05  # min healthy same-task peer score for peer-divergent / naive-zero rejection
+REUSE_PEER_CRASH_SPREAD_THRESHOLD = 0.35  # min positive-peer spread for peer-divergent negative crash rejection
+REUSE_NAIVE_ZERO_EPS = 1e-6  # |score| <= eps identifying exact 0.0 naive-fallback episodes
 REUSE_RATCHET_PEER_DROP_THRESHOLD = 0.15  # min positive-peer drop flagging a 0-eval/0-sub ratchet outlier
 REUSE_TASK_MAX_SPREAD = 0.25  # max tolerated replicate spread at low N (<= 2) before targeted refresh
-_MODEL_CORE_RUNTIME_PACKAGES: frozenset[str] = frozenset(_CORE_PROTECTED_PACKAGES) | frozenset({
-    "pandas",
-    "lightgbm",
-    "xgboost",
-    "catboost",
-    "statsmodels",
-    "pyarrow",
-    "numba",
-    "joblib",
-    "torchvision",
-    "torchaudio",
-    "triton",
+_MODEL_CORE_RUNTIME_PACKAGES: frozenset[str] = frozenset({
+    "numpy",
+    "scipy",
+    "torch",
+    "scikit-learn",
 })
 _MODEL_CORE_RUNTIME_PREFIXES: tuple[str, ...] = ("nvidia-", "cuda-", "cudnn-", "nccl-")
 
@@ -445,6 +445,7 @@ LATEST = "latest"  # ``EvolveConfig.harness``: opt-in to start from the newest v
 SEED = "seed"  # ``EvolveConfig.harness``: default independent start from the built-in original harness
 INCUMBENT_REUSE_MAX_AGE_ROUNDS = 4  # refresh reused template-kept incumbent episodes after this many generations
 STOCHASTIC_INCUMBENT_REUSE_MAX_AGE = 2  # shorter refresh horizon for agent-edited (non-template-kept) incumbents
+STOCHASTIC_INCUMBENT_MIN_POOL_REPS = 4  # top up stochastic incumbents (1 rep/task) until n_pool >= 4/task
 
 
 _MODEL_SEP = re.compile(r"[,，]")
@@ -822,8 +823,9 @@ def _has_healthy_positive_crash_peer(
     *,
     ledger: Ledger | None = None,
     min_spread: float = REUSE_PEER_CRASH_SPREAD_THRESHOLD,
+    min_peer_score: float = 0.0,
 ) -> bool:
-    """True when a healthy same-task peer scores > 0.0 and exceeds ``score_val`` by more than ``min_spread``."""
+    """True when a healthy same-task peer scores > ``min_peer_score`` and exceeds ``score_val`` by > ``min_spread``."""
 
     entry_ep = str(entry.get("episode") or "")
     entry_task = entry.get("task")
@@ -835,7 +837,7 @@ def _has_healthy_positive_crash_peer(
         if entry_task is not None and peer.get("task") is not None and peer.get("task") != entry_task:
             continue
         peer_sc = finite_float(peer.get("score"))
-        if peer_sc is None or peer_sc <= 0.0 or (peer_sc - score_val) <= min_spread:
+        if peer_sc is None or peer_sc <= min_peer_score or (peer_sc - score_val) <= min_spread:
             continue
         if _episode_healthy_for_reuse(peer, ledger=ledger, check_crash_outlier=False):
             return True
@@ -985,26 +987,58 @@ def _episode_healthy_for_reuse(
         and uncomp > 0.25 * budget_s
     ):
         return False
-    if check_crash_outlier and score_val is not None and score_val < REUSE_CRASH_SCORE_THRESHOLD:
+    if check_crash_outlier and score_val is not None:
         probe_rate = _entry_probe_pass_rate(entry)
-        if probe_rate is not None and probe_rate < REUSE_CRASH_PROBE_RATE_THRESHOLD:
+        if (
+            score_val < REUSE_CRASH_SCORE_THRESHOLD
+            and probe_rate is not None
+            and probe_rate < REUSE_CRASH_PROBE_RATE_THRESHOLD
+        ):
             return False
-        if peers and _has_healthy_positive_crash_peer(entry, score_val, peers, ledger=ledger):
+        if abs(score_val) <= REUSE_NAIVE_ZERO_EPS and peers:
+            is_naive_scored_start = (scored_start is True) and (
+                start_local is None or start_local <= WEAK_START_THRESHOLD
+            )
+            is_low_probe_zero = probe_rate is not None and probe_rate < REUSE_CRASH_PROBE_RATE_THRESHOLD
+            if (is_naive_scored_start or is_low_probe_zero) and _has_healthy_positive_crash_peer(
+                entry,
+                score_val,
+                peers,
+                ledger=ledger,
+                min_spread=0.0,
+                min_peer_score=REUSE_PEER_CRASH_MIN_PEER_SCORE,
+            ):
+                return False
+        if (
+            score_val < REUSE_PEER_CRASH_SCORE_THRESHOLD
+            and peers
+            and _has_healthy_positive_crash_peer(
+                entry,
+                score_val,
+                peers,
+                ledger=ledger,
+                min_spread=REUSE_PEER_CRASH_SPREAD_THRESHOLD,
+                min_peer_score=REUSE_PEER_CRASH_MIN_PEER_SCORE,
+            )
+        ):
             return False
     return True
 
 
-def _bootstrap_max_steps_graduation_reason(
+def _bootstrap_graduation_gate(
     best_hard: Mapping[str, Any] | None,
     *,
     inc_tpl_score: float,
     inc_agent_score: float,
     group_inc_agent: Mapping[str, float] | None = None,
+    max_group_deficit: float = BOOTSTRAP_MAX_STEPS_MAX_GROUP_DEFICIT,
+    reason_prefix: str = "max_steps",
 ) -> tuple[bool, str]:
-    """Gate forced ``max_steps`` bootstrap graduation on baseline closeness, task non-collapse, and group balance.
+    """Unified bootstrap graduation gate enforcing baseline closeness, task non-collapse, and group balance.
 
-    Prevents graduating broken sub-baseline templates (e.g. ``det_score << inc_agent_score``, negative-task collapse,
-    or severe domain-group deficit) into expensive full-episode anchoring-valley rounds.
+    Applied identically to early plateau graduation, 2-step stall graduation, and forced ``max_steps`` graduation
+    so sub-baseline templates, single-task collapses (< -0.05), or severe domain-group deficits can never graduate
+    into an expensive full-episode anchoring valley.
     """
 
     if best_hard is None:
@@ -1014,14 +1048,14 @@ def _bootstrap_max_steps_graduation_reason(
         return False, "hard_gates_not_passed"
     if inc_agent_score > BOOTSTRAP_MAX_STEPS_AGENT_BASELINE_FLOOR:
         if bh_score < BOOTSTRAP_MAX_STEPS_MIN_AGENT_SHARE * inc_agent_score:
-            return False, "max_steps_below_agent_baseline"
+            return False, f"{reason_prefix}_below_agent_baseline"
     elif bh_score <= 0.0:
-        return False, "max_steps_below_agent_baseline"
+        return False, f"{reason_prefix}_below_agent_baseline"
     raw_tasks = best_hard.get("task_scores")
     if isinstance(raw_tasks, Mapping) and raw_tasks:
         task_vals = [sc for v in raw_tasks.values() if (sc := finite_float(v)) is not None]
         if task_vals and min(task_vals) < BOOTSTRAP_MAX_STEPS_MIN_TASK_SCORE:
-            return False, "max_steps_task_collapse"
+            return False, f"{reason_prefix}_task_collapse"
     raw_groups = best_hard.get("group_scores")
     if isinstance(raw_groups, Mapping) and raw_groups and group_inc_agent:
         deficits = [
@@ -1029,9 +1063,171 @@ def _bootstrap_max_steps_graduation_reason(
             for grp, inc_g in group_inc_agent.items()
             if grp in raw_groups and is_finite(inc_g) and (gv := finite_float(raw_groups[grp])) is not None
         ]
-        if deficits and max(deficits) > BOOTSTRAP_MAX_STEPS_MAX_GROUP_DEFICIT:
-            return False, "max_steps_group_deficit"
-    return True, "max_steps_hard_gates_passed"
+        if deficits and max(deficits) > float(max_group_deficit):
+            return False, f"{reason_prefix}_group_deficit"
+    return True, f"{reason_prefix}_hard_gates_passed"
+
+
+def _bootstrap_max_steps_graduation_reason(
+    best_hard: Mapping[str, Any] | None,
+    *,
+    inc_tpl_score: float,
+    inc_agent_score: float,
+    group_inc_agent: Mapping[str, float] | None = None,
+) -> tuple[bool, str]:
+    """Gate forced ``max_steps`` bootstrap graduation on baseline closeness, task non-collapse, and group balance."""
+
+    return _bootstrap_graduation_gate(
+        best_hard,
+        inc_tpl_score=inc_tpl_score,
+        inc_agent_score=inc_agent_score,
+        group_inc_agent=group_inc_agent,
+        max_group_deficit=BOOTSTRAP_MAX_STEPS_MAX_GROUP_DEFICIT,
+        reason_prefix="max_steps",
+    )
+
+
+def _select_bootstrap_frontier(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    rank_fn: Callable[[Mapping[str, Any]], tuple[Any, ...]],
+    inc_tpl_score: float,
+    group_names: Sequence[str] = (),
+    base_width: int = BOOTSTRAP_FRONTIER_WIDTH,
+    max_saved: int = BOOTSTRAP_FRONTIER_MAX_SAVED,
+) -> list[dict[str, Any]]:
+    """Retain the overall bootstrap leader plus distinct probe and per-group specialists (bounded by ``max_saved``).
+
+    Preserves complementary specialists (e.g. a high-probe / strong-group specialist alongside the top overall
+    candidate) so post-bootstrap generations can cross-breed or route across regimes instead of erasing them.
+    """
+
+    ranked = sorted((dict(item) for item in candidates), key=rank_fn, reverse=True)
+    if not ranked:
+        return []
+    cap = max(max(1, int(base_width)), int(max_saved))
+    selected: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    def _key(item: Mapping[str, Any]) -> str:
+        return str(item.get("behavior") or item.get("digest") or item.get("label") or "")
+
+    def _add(item: Mapping[str, Any], role: str) -> None:
+        k = _key(item)
+        if not k or k in seen_keys or len(selected) >= cap:
+            return
+        seen_keys.add(k)
+        rec = dict(item)
+        rec.setdefault("frontier_role", role)
+        selected.append(rec)
+
+    _add(ranked[0], "overall")
+
+    # Eligible specialist pool: positive gain over seed template and clean diagnostics (preferring hard_gates_passed)
+    specialist_pool = [
+        item for item in ranked
+        if (sc := finite_float(item.get("det_score"))) is not None
+        and sc > inc_tpl_score
+        and (item.get("hard_gates_passed") or item.get("diag_passed"))
+    ]
+
+    # 1) Best counterfactual probe specialist (when meaningfully higher probe rate than already selected)
+    best_sel_probe = max(
+        (pr for it in selected if (pr := finite_float(it.get("probe_pass_rate"))) is not None),
+        default=-1.0,
+    )
+    probe_cands = [
+        item for item in specialist_pool
+        if _key(item) not in seen_keys and (pr := finite_float(item.get("probe_pass_rate"))) is not None
+        and pr >= best_sel_probe + 0.02
+    ]
+    if probe_cands:
+        probe_best = max(
+            probe_cands,
+            key=lambda it: (
+                1 if it.get("hard_gates_passed") else 0,
+                finite_float(it.get("probe_pass_rate")) or -1.0,
+                rank_fn(it),
+            ),
+        )
+        _add(probe_best, "probe_specialist")
+
+    # 2) Best per-group specialist for each domain group (when meaningfully beating all already-selected entries)
+    all_groups = sorted(
+        {str(g) for g in group_names if g}
+        | {
+            str(g)
+            for item in specialist_pool
+            if isinstance(item.get("group_scores"), Mapping)
+            for g in item["group_scores"]
+        }
+    )
+    for grp in all_groups:
+        if len(selected) >= cap:
+            break
+        best_sel_grp = max(
+            (
+                gv
+                for it in selected
+                if isinstance(it.get("group_scores"), Mapping)
+                and (gv := finite_float(it["group_scores"].get(grp))) is not None
+            ),
+            default=float("-inf"),
+        )
+        grp_cands = [
+            item for item in specialist_pool
+            if _key(item) not in seen_keys
+            and isinstance(item.get("group_scores"), Mapping)
+            and (gv := finite_float(item["group_scores"].get(grp))) is not None
+            and gv >= best_sel_grp + 0.01
+        ]
+        if grp_cands:
+            grp_best = max(
+                grp_cands,
+                key=lambda it, g=grp: (
+                    1 if it.get("hard_gates_passed") else 0,
+                    finite_float((it.get("group_scores") or {}).get(g)) or float("-inf"),
+                    rank_fn(it),
+                ),
+            )
+            _add(grp_best, f"group_specialist:{grp}")
+
+    # 3) Fill remaining core beam slots up to base_width with top overall runners-up
+    for item in ranked[1:]:
+        if len(selected) >= max(1, int(base_width)):
+            break
+        _add(item, "runner_up")
+
+    if len(selected) > 1:
+        selected = [selected[0], *sorted(selected[1:], key=rank_fn, reverse=True)]
+    return selected
+
+
+def _has_deterministic_gate_rejections(outcome: Mapping[str, Any], *, min_failures: int = 2) -> bool:
+    """True when an evolver session with 0 proposed candidates already failed >= ``min_failures`` deterministic
+    ``check_candidate`` quality/probe gates (rather than stalling before checking candidates)."""
+
+    threshold = max(1, int(min_failures))
+    explicit = outcome.get("check_candidate_failures")
+    if isinstance(explicit, int) and not isinstance(explicit, bool) and explicit >= threshold:
+        return True
+    candidates = outcome.get("candidates") or ()
+    invalid_gate_cands = sum(
+        1
+        for item in candidates
+        if isinstance(item, Mapping)
+        and item.get("status") == "invalid"
+        and bool(item.get("problems"))
+        and not bool(item.get("collect_timed_out"))
+    )
+    if invalid_gate_cands >= threshold:
+        return True
+    session = outcome.get("session")
+    activity = session.get("activity") if isinstance(session, Mapping) else None
+    tool_calls = activity.get("tool_calls") if isinstance(activity, Mapping) else None
+    raw_checks = tool_calls.get("check_candidate") if isinstance(tool_calls, Mapping) else None
+    check_calls = int(raw_checks) if isinstance(raw_checks, int) and not isinstance(raw_checks, bool) else 0
+    return check_calls >= threshold and invalid_gate_cands >= 1
 
 
 TRIVIAL_DOC_SHELL_PATHS = frozenset({"memory/lessons.md", "instructions.md"})
@@ -1079,13 +1275,12 @@ def _is_trivial_doc_only_shell_edit(changes: Sequence[Mapping[str, Any]], agent_
 
 
 def _fast_track_eligible_candidates(candidates: Sequence[Mapping[str, Any]]) -> bool:
-    """True when at least one candidate is pure ``template_only`` and every other candidate has at most a tiny
-    doc-only shell edit, preventing a single minor note edit from hijacking an entire fast-track generation."""
+    """True when every candidate is pure ``template_only`` or has at most a tiny doc-only shell edit
+    (<=10 lines in ``memory/lessons.md`` or ``instructions.md``), preventing routine minor lesson notes
+    across all candidates from deadlocking fast-track."""
 
-    return (
-        bool(candidates)
-        and any(item.get("template_only") for item in candidates)
-        and all(item.get("template_only") or item.get("trivial_doc_edit") for item in candidates)
+    return bool(candidates) and all(
+        item.get("template_only") or item.get("trivial_doc_edit") for item in candidates
     )
 
 
@@ -1780,8 +1975,25 @@ class Evolution:
         frontier = tuple(extract_frontier(view, beam_width=self.config.beam_width))
         return State(generation, incumbent, tried, frontier)
 
-    def _measurement(self) -> str:
-        """Identity of the inputs and local software allowed to fill the same round plan."""
+    @staticmethod
+    def _harness_uses_model_tools(harness: Harness | None) -> bool:
+        """True when ``harness`` declares ``template/model_tools.json`` or imports ``ecogym_models``."""
+
+        if harness is None:
+            return False
+        root = getattr(harness, "root", None)
+        if not isinstance(root, Path) or not root.is_dir():
+            return False
+        if (root / "template" / "model_tools.json").is_file():
+            return True
+        try:
+            info = scan_harness_model_tools(root)
+        except Exception:
+            return False
+        return bool(info.get("uses_model_tools") or info.get("has_manifest"))
+
+    def _measurement_payload(self, *, include_model_runtime: bool) -> dict[str, Any]:
+        """Build the canonical measurement identity payload, optionally including core Mode B runtime ABI."""
 
         package = Path(__file__).resolve().parents[1]
         sources = measured_sources(package)
@@ -1803,7 +2015,7 @@ class Evolution:
                         for path in sources},
             "interpreters": interpreters, "libraries": libraries,
         }
-        if self._model_tools_enabled():
+        if include_model_runtime:
             model_py = getattr(runtime, "model_python", None) or resolve_model_python()
             model_py_info: dict[str, Any] | None = None
             if model_py is not None:
@@ -1815,9 +2027,9 @@ class Evolution:
             if not model_roots and model_py is not None:
                 with contextlib.suppress(OSError):
                     model_roots = (Path(model_py).resolve().parent.parent,)
-            # Hash model_python binary + core ABI / base science runtime packages only, excluding purely additive
-            # dynamically acquired packages (and their transitive deps) tracked via AcquiredResourceRegistry so Mode B
-            # install_model_package calls never invalidate incumbent reuse while preserving 100% core ABI safety.
+            # Hash model_python binary + strictly core base ABI packages (numpy/scipy/torch/scikit-learn +
+            # CUDA ABI prefixes) only, never optional/transitive packages (statsmodels/pyarrow/pandas/etc.)
+            # pulled in by dynamic Mode B install_model_package calls.
             acquired_pkgs: set[str] = set()
             with contextlib.suppress(Exception):
                 for rec in AcquiredResourceRegistry().list_packages():
@@ -1833,7 +2045,56 @@ class Evolution:
             )
             payload["model_python"] = model_py_info
             payload["model_libraries"] = model_libraries
-        return digest(payload)
+        return payload
+
+    def _measurement(self, harness: Harness | None = None) -> str:
+        """Identity of the inputs and local software allowed to fill the same round plan.
+
+        Harnesses that do not use Mode B model tools (no ``template/model_tools.json`` and no
+        ``ecogym_models`` imports, e.g. ``seed``) are exempt from ``model_python``/``model_libraries``
+        invalidation when ``harness`` is supplied (or via ``base_measurement`` plan matching).
+        """
+
+        include_model = self._model_tools_enabled() and (
+            harness is None or self._harness_uses_model_tools(harness)
+        )
+        return digest(self._measurement_payload(include_model_runtime=include_model))
+
+    def _base_measurement(self) -> str | None:
+        """Mode-B-runtime-independent measurement digest for exempting non-model-tools harnesses (e.g. ``seed``)."""
+
+        if not self._model_tools_enabled():
+            return None
+        try:
+            return digest(self._measurement_payload(include_model_runtime=False))
+        except Exception:
+            return None
+
+    def _plan_measurement_matches(
+        self,
+        plan_like: Mapping[str, Any] | None,
+        *,
+        measurement: str,
+        harness: Harness | None = None,
+        base_measurement: str | None = None,
+    ) -> bool:
+        """True when ``plan_like`` shares the same measurement (or same ``base_measurement`` for a harness that
+        does not use Mode B model tools, preventing ``MODEL_VENV`` changes from discarding ``seed`` baselines)."""
+
+        if not isinstance(plan_like, Mapping):
+            return False
+        plan_meas = plan_like.get("measurement")
+        if not plan_meas:
+            return False
+        if plan_meas == measurement:
+            return True
+        if self._model_tools_enabled() and harness is not None and not self._harness_uses_model_tools(harness):
+            plan_base = plan_like.get("base_measurement")
+            if plan_base:
+                cur_base = base_measurement if base_measurement is not None else self._base_measurement()
+                if cur_base and plan_base == cur_base:
+                    return True
+        return False
 
     def _auto_fast_track_state(self, view: Mapping[str, Any]) -> tuple[bool, str]:
         gates = getattr(getattr(self, "suite", None), "gates", None)
@@ -2001,12 +2262,18 @@ class Evolution:
             return {}
         by_task: dict[str, list[dict[str, Any]]] = {}
         seen_eps: set[str] = set()
+        base_meas = self._base_measurement()
         peer_pool = _group_usable_task_peers(
             [
                 e
                 for round_ in (view.get("rounds") or ())
                 if round_.get("finished")
-                and (round_.get("plan") or {}).get("measurement") == measurement
+                and self._plan_measurement_matches(
+                    round_.get("plan"),
+                    measurement=measurement,
+                    harness=incumbent,
+                    base_measurement=base_meas,
+                )
                 for e in (round_.get("episodes") or ())
                 if isinstance(e, Mapping)
                 and e.get("harness") == incumbent.digest
@@ -2021,8 +2288,12 @@ class Evolution:
                 src_gen = int(round_.get("generation", -1))
                 if src_gen < 0 or src_gen >= generation or (generation - src_gen) > max_pool_age:
                     continue
-                plan_meas = (round_.get("plan") or {}).get("measurement")
-                if not plan_meas or plan_meas != measurement:
+                if not self._plan_measurement_matches(
+                    round_.get("plan"),
+                    measurement=measurement,
+                    harness=incumbent,
+                    base_measurement=base_meas,
+                ):
                     continue
                 for entry in round_.get("episodes") or ():
                     if not isinstance(entry, Mapping) or entry.get("role") != "incumbent":
@@ -2122,17 +2393,34 @@ class Evolution:
             for e in (round_.get("episodes") or ())
             if isinstance(e, Mapping) and e.get("harness") == incumbent.digest
         ]
+        base_meas = self._base_measurement()
         peer_pool = _group_usable_task_peers(
             [
                 e
                 for round_ in (view.get("rounds") or ())
                 if round_.get("finished")
-                and (round_.get("plan") or {}).get("measurement") == measurement
+                and self._plan_measurement_matches(
+                    round_.get("plan"),
+                    measurement=measurement,
+                    harness=incumbent,
+                    base_measurement=base_meas,
+                )
                 for e in (round_.get("episodes") or ())
                 if isinstance(e, Mapping) and e.get("harness") == incumbent.digest
             ],
             harness=incumbent.digest,
         )
+        hist_pool_cache: dict[str, list[dict[str, Any]]] | None = None
+
+        def _get_hist_pool() -> dict[str, list[dict[str, Any]]]:
+            nonlocal hist_pool_cache
+            if hist_pool_cache is None:
+                hist_pool_cache = self._unbiased_incumbent_pool_entries(
+                    view, incumbent, snapshot, measurement, generation
+                )
+            return hist_pool_cache
+
+        newest_inc_gen_by_task: dict[str, int] = {}
         with self._reuse_ledger(all_round_eps) as ledger:
             for round_ in reversed(view.get("rounds") or ()):
                 if not round_.get("finished"):
@@ -2142,7 +2430,12 @@ class Evolution:
                     continue
                 if src_gen < 0 or (generation - src_gen) > INCUMBENT_REUSE_MAX_AGE_ROUNDS:
                     break
-                if (round_.get("plan") or {}).get("measurement") != measurement:
+                if not self._plan_measurement_matches(
+                    round_.get("plan"),
+                    measurement=measurement,
+                    harness=incumbent,
+                    base_measurement=base_meas,
+                ):
                     continue
                 by_task: dict[str, list[dict[str, Any]]] = {}
                 seen_eps: set[str] = set()
@@ -2172,6 +2465,8 @@ class Evolution:
                         continue
                     seen_eps.add(ep_id)
                     by_task.setdefault(task_id, []).append(entry)
+                    if entry.get("role") == "incumbent" and task_id not in newest_inc_gen_by_task:
+                        newest_inc_gen_by_task[task_id] = src_gen
                 if all(len(by_task.get(tid, ())) >= self.config.repeats for tid in task_ids):
                     selected_by_task = {
                         tid: sorted(by_task[tid], key=lambda item: int(item.get("replicate", 0)))[: self.config.repeats]
@@ -2190,15 +2485,22 @@ class Evolution:
                             continue
                         if (generation - src_gen) > STOCHASTIC_INCUMBENT_REUSE_MAX_AGE:
                             continue
+                        # Incremental top-up guard: never freeze an under-pooled (n_pool < 4/task) stochastic
+                        # incumbent across generations; let incremental refresh add 1 rep/task until n_pool >= 4.
+                        if self.config.repeats >= 2:
+                            hist_pool = _get_hist_pool()
+                            if any(
+                                len(hist_pool.get(tid, ())) < STOCHASTIC_INCUMBENT_MIN_POOL_REPS
+                                for tid in task_ids
+                            ):
+                                continue
                     # Dispersion / crash-outlier guard: never blindly freeze an N<=2 unstable task across
                     # future generations unless wider unbiased history already stabilized that task (>= 3 reps).
                     unstable_tasks = [
                         tid for tid in task_ids if _task_entries_unstable_for_reuse(selected_by_task[tid])
                     ]
                     if unstable_tasks:
-                        hist_pool = self._unbiased_incumbent_pool_entries(
-                            view, incumbent, snapshot, measurement, generation
-                        )
+                        hist_pool = _get_hist_pool()
                         still_unstable = [
                             tid
                             for tid in unstable_tasks
@@ -2219,6 +2521,34 @@ class Evolution:
                                 "reused_from_generation": src_gen,
                             })
                     return reused, src_gen
+        # Pooled-refresh reuse: after incremental 1-rep/task top-ups accumulate >= 4 unbiased healthy reps/task
+        # (no single recent round had >= repeats reps alone), reuse cleanly while the newest refresh is within age.
+        if (
+            self.config.repeats >= 2
+            and task_ids
+            and all(tid in newest_inc_gen_by_task for tid in task_ids)
+        ):
+            fresh_gen = min(newest_inc_gen_by_task[tid] for tid in task_ids)
+            if (generation - fresh_gen) <= STOCHASTIC_INCUMBENT_REUSE_MAX_AGE:
+                hist_pool = _get_hist_pool()
+                min_needed = max(self.config.repeats, STOCHASTIC_INCUMBENT_MIN_POOL_REPS)
+                if all(
+                    len(hist_pool.get(tid, ())) >= min_needed
+                    and not _task_entries_unstable_for_reuse(hist_pool[tid])
+                    for tid in task_ids
+                ):
+                    reused_pooled: list[dict[str, Any]] = []
+                    for tid in task_ids:
+                        for rep_idx, entry in enumerate(hist_pool[tid][: self.config.repeats]):
+                            reused_pooled.append({
+                                **entry,
+                                "role": "incumbent",
+                                "candidate": None,
+                                "replicate": rep_idx,
+                                "reused": True,
+                                "reused_from_generation": fresh_gen,
+                            })
+                    return reused_pooled, fresh_gen
         return None
 
     def _targeted_incumbent_reuse_plan(
@@ -2246,12 +2576,18 @@ class Evolution:
         if not all_round_eps:
             return None
         hist_pool = self._unbiased_incumbent_pool_entries(view, incumbent, snapshot, measurement, generation)
+        base_meas = self._base_measurement()
         peer_pool = _group_usable_task_peers(
             [
                 e
                 for round_ in (view.get("rounds") or ())
                 if round_.get("finished")
-                and (round_.get("plan") or {}).get("measurement") == measurement
+                and self._plan_measurement_matches(
+                    round_.get("plan"),
+                    measurement=measurement,
+                    harness=incumbent,
+                    base_measurement=base_meas,
+                )
                 for e in (round_.get("episodes") or ())
                 if isinstance(e, Mapping) and e.get("harness") == incumbent.digest
             ],
@@ -2266,7 +2602,12 @@ class Evolution:
                     continue
                 if src_gen < 0 or (generation - src_gen) > INCUMBENT_REUSE_MAX_AGE_ROUNDS:
                     break
-                if (round_.get("plan") or {}).get("measurement") != measurement:
+                if not self._plan_measurement_matches(
+                    round_.get("plan"),
+                    measurement=measurement,
+                    harness=incumbent,
+                    base_measurement=base_meas,
+                ):
                     continue
                 by_task: dict[str, list[dict[str, Any]]] = {}
                 seen_eps: set[str] = set()
@@ -2341,6 +2682,20 @@ class Evolution:
                                 refresh_tasks[tid] = min(self.config.repeats, 2)
                             else:
                                 refresh_tasks[tid] = max(1, self.config.repeats - len(hist_t))
+                if (
+                    not refresh_tasks
+                    and is_stochastic
+                    and self.config.repeats >= 2
+                    and any(len(hist_pool.get(tid, ())) >= STOCHASTIC_INCUMBENT_MIN_POOL_REPS for tid in task_ids)
+                    and any(len(hist_pool.get(tid, ())) < STOCHASTIC_INCUMBENT_MIN_POOL_REPS for tid in task_ids)
+                ):
+                    reused_stable = [
+                        e for e in reused_stable
+                        if len(hist_pool.get(str(e.get("task") or ""), ())) >= STOCHASTIC_INCUMBENT_MIN_POOL_REPS
+                    ]
+                    for tid in task_ids:
+                        if len(hist_pool.get(tid, ())) < STOCHASTIC_INCUMBENT_MIN_POOL_REPS:
+                            refresh_tasks[tid] = 1
                 if reused_stable and refresh_tasks:
                     return reused_stable, refresh_tasks
         return None
@@ -3181,12 +3536,25 @@ class Evolution:
         inc_agent_score = sum(inc_agent_scores.values()) / len(inc_agent_scores)
         inc_tpl_score = sum(inc_tpl_scores.values()) / len(inc_tpl_scores)
         group_inc_agent = {g: sum(vs) / len(vs) for g, vs in group_vals.items() if vs}
+        gen0_probe_rates = [
+            pr
+            for ep in (gen0_round.get("episodes") or ())
+            if isinstance(ep, Mapping)
+            and not ep.get("fast_track")
+            and usable(ep)
+            and (not seed_digest or ep.get("harness") == seed_digest)
+            and (pr := _entry_probe_pass_rate(ep)) is not None
+        ]
+        inc_agent_probe_rate = (
+            sum(gen0_probe_rates) / len(gen0_probe_rates) if gen0_probe_rates else None
+        )
         return {
             "inc_agent_score": float(inc_agent_score),
             "inc_tpl_score": float(inc_tpl_score),
             "inc_agent_scores": inc_agent_scores,
             "inc_tpl_scores": inc_tpl_scores,
             "group_inc_agent": group_inc_agent,
+            "inc_agent_probe_rate": inc_agent_probe_rate,
             "matched_tasks": len(inc_agent_scores),
         }
 
@@ -3271,15 +3639,17 @@ class Evolution:
                 f"- 毕业硬门槛要求反事实探针通过率 ≥ `{min_probe_pass_rate:.2f}` 且诊断违例率达标{floor_txt}。"
             )
         if frontier:
-            lines.append("- 当前模板引导前沿（Top-2）：")
-            for idx, item in enumerate(frontier[:BOOTSTRAP_FRONTIER_WIDTH], start=1):
+            lines.append("- 当前模板引导前沿（综合领跑与专精前哨）：")
+            for idx, item in enumerate(frontier[:BOOTSTRAP_FRONTIER_MAX_SAVED], start=1):
                 lbl = str(item.get("label") or f"f{idx}")
                 sc = finite_float(item.get("det_score"))
                 sc_txt = f"{sc:.4f}" if sc is not None else "n/a"
                 pr = finite_float(item.get("probe_pass_rate"))
                 pr_txt = f", probe={pr:.2f}" if pr is not None else ""
+                role_val = str(item.get("frontier_role") or "")
+                role_txt = f", role={role_val}" if role_val else ""
                 hg_txt = "硬门禁通过" if item.get("hard_gates_passed") else "硬门禁未过"
-                lines.append(f"  {idx}. `{lbl}` (score={sc_txt}{pr_txt}, {hg_txt})")
+                lines.append(f"  {idx}. `{lbl}` (score={sc_txt}{pr_txt}{role_txt}, {hg_txt})")
         return "\n".join(lines) + "\n"
 
     def _run_bootstrap(
@@ -3298,6 +3668,7 @@ class Evolution:
         inc_agent_score = float(baseline["inc_agent_score"])
         inc_tpl_score = float(baseline["inc_tpl_score"])
         group_inc_agent: dict[str, float] = dict(baseline["group_inc_agent"])
+        inc_agent_probe_rate = finite_float(baseline.get("inc_agent_probe_rate"))
         incumbent = resolve(state.incumbent)
         max_steps = max(1, int(self.config.bootstrap_max_steps))
 
@@ -3359,6 +3730,12 @@ class Evolution:
         )
         boot_probe_floor = round(max(0.55, min_probe_rate - 0.10), 4) if min_probe_rate is not None else None
 
+        probe_target_rate: float | None = None
+        if inc_agent_probe_rate is not None:
+            probe_target_rate = min(0.90, max(min_probe_rate or 0.0, inc_agent_probe_rate - 0.02))
+        elif min_probe_rate is not None:
+            probe_target_rate = float(min_probe_rate)
+
         def _frontier_rank(item: Mapping[str, Any]) -> tuple[int, int, float, float]:
             det_s = finite_float(item.get("det_score"))
             det_v = det_s if det_s is not None else float("-inf")
@@ -3369,10 +3746,16 @@ class Evolution:
             )
             if not math.isfinite(max_def):
                 max_def = 1e6
+            pr_val = finite_float(item.get("probe_pass_rate"))
+            probe_def = (
+                max(0.0, probe_target_rate - pr_val)
+                if (probe_target_rate is not None and pr_val is not None)
+                else 0.0
+            )
             return (
                 1 if item.get("hard_gates_passed") else 0,
                 1 if item.get("diag_passed") else 0,
-                det_v - 0.5 * max_def,
+                det_v - 0.5 * max_def - BOOTSTRAP_PROBE_RANK_PENALTY * probe_def,
                 det_v,
             )
 
@@ -3381,6 +3764,7 @@ class Evolution:
                 raise RunStopped(f"stopped before bootstrap step {step}")
             live_view = self.view(run_id)
             measurement = self._measurement()
+            base_measurement = self._base_measurement()
             with Ledger(self.ledger_path) as ledger:
                 until = ledger.last_seq()
                 snapshot = Snapshot(until, {task.id: _guidance_digest(expert.guidance(ledger, task, until=until))
@@ -3391,6 +3775,7 @@ class Evolution:
                 "incumbent": incumbent.digest,
                 "owner": owner(),
                 "measurement": measurement,
+                **({"base_measurement": base_measurement} if base_measurement is not None else {}),
                 "expert_until": snapshot.until,
                 "guidance": snapshot.guidance,
                 "inc_agent_score": round(inc_agent_score, 6),
@@ -3402,13 +3787,15 @@ class Evolution:
             starting_label: str | None = None
             extra_archived: dict[str, Harness] = {}
             extra_known: dict[str, str] = dict(prior_known)
-            for f_idx, f_item in enumerate(frontier[:BOOTSTRAP_FRONTIER_WIDTH]):
+            for f_idx, f_item in enumerate(frontier[:BOOTSTRAP_FRONTIER_MAX_SAVED]):
                 f_dig = str(f_item.get("digest") or "")
                 if not f_dig:
                     continue
                 try:
                     f_harness = incumbent if f_dig == incumbent.digest else resolve(f_dig)
                 except HarnessError:
+                    continue
+                if f_harness is None or not getattr(f_harness, "digest", None):
                     continue
                 f_label = str(f_item.get("label") or f"boot_f{f_idx + 1}")
                 if f_harness.digest != incumbent.digest:
@@ -3674,7 +4061,7 @@ class Evolution:
                     }
                     evaluated_records.append(rec)
 
-            # Update Top-2 bootstrap frontier (distinct behaviors, preferring hard_gates_passed & group balance)
+            # Update specialist-preserving bootstrap frontier (overall leader + distinct probe/group specialists)
             merged_by_beh: dict[str, dict[str, Any]] = {}
             for existing_item in (*frontier, *evaluated_records):
                 if finite_float(existing_item.get("det_score")) is None:
@@ -3685,7 +4072,14 @@ class Evolution:
                 prev_item = merged_by_beh.get(beh_key)
                 if prev_item is None or _frontier_rank(existing_item) > _frontier_rank(prev_item):
                     merged_by_beh[beh_key] = dict(existing_item)
-            frontier = sorted(merged_by_beh.values(), key=_frontier_rank, reverse=True)[:BOOTSTRAP_FRONTIER_WIDTH]
+            frontier = _select_bootstrap_frontier(
+                list(merged_by_beh.values()),
+                rank_fn=_frontier_rank,
+                inc_tpl_score=inc_tpl_score,
+                group_names=tuple(sorted(group_inc_agent.keys())),
+                base_width=BOOTSTRAP_FRONTIER_WIDTH,
+                max_saved=BOOTSTRAP_FRONTIER_MAX_SAVED,
+            )
 
             step_best_vals = [
                 sc for item in (*frontier, *evaluated_records)
@@ -3706,99 +4100,147 @@ class Evolution:
             hard_step_gains.append(hard_step_gain)
 
             eff_gains = [max(g, hg) for g, hg in zip(step_gains, hard_step_gains, strict=True)]
-            best_hard = next((item for item in frontier if item.get("hard_gates_passed")), None)
+            hard_frontier = [item for item in frontier if item.get("hard_gates_passed")]
+            best_hard = hard_frontier[0] if hard_frontier else None
             bh_score = finite_float(best_hard.get("det_score")) if best_hard is not None else None
-            bh_probe_rate = finite_float(best_hard.get("probe_pass_rate")) if best_hard is not None else None
-            bh_probes_ok = bool(best_hard is not None and best_hard.get("probe_passed")) and (
-                min_probe_rate is None or bh_probe_rate is None or bh_probe_rate >= min_probe_rate
-            )
-            bh_strong_above_seed = (
-                best_hard is not None
-                and bh_score is not None
-                and (bh_score - inc_tpl_score) > BOOTSTRAP_PLATEAU_MIN_SCORE_OVER_SEED
-                and bh_probes_ok
-            )
-            bh_all_groups_healthy = (
-                best_hard is not None
-                and isinstance(best_hard.get("group_scores"), Mapping)
-                and bool(best_hard["group_scores"])
-                and all(
-                    (gv := finite_float(v)) is not None and (gv - inc_tpl_score) >= 0.10
-                    for v in best_hard["group_scores"].values()
-                )
-            )
             plateau_grad_floor = max(inc_tpl_score + 0.05, 0.50 * inc_agent_score)
+
+            def _cand_strong_and_healthy(item: Mapping[str, Any] | None) -> tuple[bool, bool, float | None]:
+                if item is None:
+                    return False, False, None
+                sc = finite_float(item.get("det_score"))
+                pr = finite_float(item.get("probe_pass_rate"))
+                probes_ok = bool(item.get("probe_passed")) and (
+                    min_probe_rate is None or pr is None or pr >= min_probe_rate
+                )
+                strong = (
+                    sc is not None
+                    and (sc - inc_tpl_score) > BOOTSTRAP_PLATEAU_MIN_SCORE_OVER_SEED
+                    and probes_ok
+                )
+                groups_ok = (
+                    isinstance(item.get("group_scores"), Mapping)
+                    and bool(item["group_scores"])
+                    and all(
+                        (gv := finite_float(v)) is not None and (gv - inc_tpl_score) >= 0.10
+                        for v in item["group_scores"].values()
+                    )
+                )
+                return strong, groups_ok, sc
+
+            def _pick_graduatable(
+                *,
+                max_group_deficit: float,
+                reason_prefix: str,
+                candidates_hard: Sequence[Mapping[str, Any]] = hard_frontier,
+            ) -> tuple[dict[str, Any] | None, bool, str]:
+                if not candidates_hard:
+                    return None, False, "hard_gates_not_passed"
+                first_reason = "hard_gates_not_passed"
+                for idx_h, cand_h in enumerate(candidates_hard):
+                    ok_h, reason_h = _bootstrap_graduation_gate(
+                        cand_h,
+                        inc_tpl_score=inc_tpl_score,
+                        inc_agent_score=inc_agent_score,
+                        group_inc_agent=group_inc_agent,
+                        max_group_deficit=max_group_deficit,
+                        reason_prefix=reason_prefix,
+                    )
+                    if idx_h == 0:
+                        first_reason = reason_h
+                    if ok_h:
+                        return dict(cand_h), True, reason_h
+                return dict(candidates_hard[0]), False, first_reason
+
             completed = False
             graduated = False
             exit_reason: str | None = None
             graduated_cand: dict[str, Any] | None = None
 
+            base_cand, base_ok, _ = _pick_graduatable(
+                max_group_deficit=BOOTSTRAP_EARLY_PLATEAU_MAX_GROUP_DEFICIT,
+                reason_prefix="plateau",
+            )
+            early_strong, early_groups_healthy, early_score = _cand_strong_and_healthy(base_cand)
+
             if (
-                best_hard is not None
-                and bh_score is not None
-                and bh_score >= inc_agent_score
-                and bool(best_hard.get("group_balanced"))
+                base_ok
+                and base_cand is not None
+                and early_score is not None
+                and early_score >= inc_agent_score
+                and bool(base_cand.get("group_balanced"))
             ):
                 completed = True
                 graduated = True
                 exit_reason = "reached_agent_baseline"
-                graduated_cand = dict(best_hard)
+                graduated_cand = dict(base_cand)
             elif (
                 step >= 2
-                and bh_strong_above_seed
-                and bh_score is not None
+                and base_ok
+                and base_cand is not None
+                and early_strong
+                and early_score is not None
                 and (
                     (eff_gains and eff_gains[-1] < BOOTSTRAP_PLATEAU_MIN_GAIN)
-                    or (bh_score >= inc_agent_score and bh_all_groups_healthy)
+                    or (early_score >= inc_agent_score and early_groups_healthy)
                 )
             ):
                 completed = True
                 graduated = True
                 exit_reason = "plateau_hard_gates_passed"
-                graduated_cand = dict(best_hard)
+                graduated_cand = dict(base_cand)
             elif step >= 2 and (
                 len(eff_gains) >= 2
                 and eff_gains[-2] < BOOTSTRAP_NO_PROGRESS_MIN_GAIN
                 and eff_gains[-1] < BOOTSTRAP_NO_PROGRESS_MIN_GAIN
             ):
                 completed = True
+                plat_cand, plat_ok, plat_reason = _pick_graduatable(
+                    max_group_deficit=BOOTSTRAP_MAX_STEPS_MAX_GROUP_DEFICIT,
+                    reason_prefix="plateau",
+                )
+                plat_score = finite_float(plat_cand.get("det_score")) if plat_cand is not None else None
                 if (
-                    best_hard is not None
-                    and bh_score is not None
-                    and bh_score > inc_tpl_score
-                    and bh_score >= plateau_grad_floor
+                    plat_ok
+                    and plat_cand is not None
+                    and plat_score is not None
+                    and plat_score > inc_tpl_score
+                    and plat_score >= plateau_grad_floor
                 ):
                     graduated = True
                     exit_reason = "plateau_hard_gates_passed"
-                    graduated_cand = dict(best_hard)
+                    graduated_cand = dict(plat_cand)
                 else:
                     graduated = False
-                    exit_reason = "no_progress"
+                    exit_reason = (
+                        "no_progress"
+                        if (best_hard is None or bh_score is None or bh_score < plateau_grad_floor)
+                        else plat_reason
+                    )
             elif step >= 2 and best_score < 0.50 * inc_agent_score:
                 completed = True
                 graduated = False
                 exit_reason = "below_half_agent_baseline"
             elif step >= max_steps:
                 completed = True
-                can_grad, grad_reason = _bootstrap_max_steps_graduation_reason(
-                    best_hard,
-                    inc_tpl_score=inc_tpl_score,
-                    inc_agent_score=inc_agent_score,
-                    group_inc_agent=group_inc_agent,
+                max_cand, max_ok, max_reason = _pick_graduatable(
+                    max_group_deficit=BOOTSTRAP_MAX_STEPS_MAX_GROUP_DEFICIT,
+                    reason_prefix="max_steps",
                 )
-                if can_grad and best_hard is not None:
+                if max_ok and max_cand is not None:
                     graduated = True
-                    exit_reason = grad_reason
-                    graduated_cand = dict(best_hard)
+                    exit_reason = max_reason
+                    graduated_cand = dict(max_cand)
                 else:
                     graduated = False
-                    exit_reason = grad_reason
+                    exit_reason = max_reason
 
             self._log(run_id, "bootstrap_step_finished", {
                 "step": step,
                 "max_steps": max_steps,
                 "plan_id": step_plan_id,
                 "measurement": measurement,
+                **({"base_measurement": base_measurement} if base_measurement is not None else {}),
                 "inc_agent_score": round(inc_agent_score, 6),
                 "inc_tpl_score": round(inc_tpl_score, 6),
                 "best_score": round(best_score, 6),
@@ -3839,6 +4281,7 @@ class Evolution:
         unfinished_same = last if last.get("generation") == generation and not last["finished"] else {}
         plan = unfinished_same.get("plan")
         measurement = self._measurement()
+        base_measurement = self._base_measurement()
         is_graduation = (
             bool(plan.get("bootstrap_graduation"))
             if plan
@@ -3850,7 +4293,15 @@ class Evolution:
             and generation > 0
             and self.config.stages > 1
             and bool(unfinished_same.get("relay_stages"))
-            and any(st.get("measurement") == measurement for st in (unfinished_same.get("relay_stages") or ()))
+            and any(
+                self._plan_measurement_matches(
+                    st,
+                    measurement=measurement,
+                    harness=incumbent,
+                    base_measurement=base_measurement,
+                )
+                for st in (unfinished_same.get("relay_stages") or ())
+            )
             and unfinished_same.get("incumbent") == incumbent.digest
             and unfinished_same.get("expert_until") is not None
             and isinstance(unfinished_same.get("guidance"), dict)
@@ -3914,7 +4365,36 @@ class Evolution:
             refresh = self._incremental_incumbent_refresh_repeats(view, incumbent, snapshot, measurement, generation)
             return None, refresh, None
 
-        same_plan_resume = bool(plan and plan["measurement"] == measurement)
+        def _round_plan_matches_env(
+            plan_obj: Mapping[str, Any] | None,
+            cand_objs: Sequence[Mapping[str, Any]] = (),
+        ) -> bool:
+            if not isinstance(plan_obj, Mapping):
+                return False
+            if plan_obj.get("measurement") == measurement:
+                return True
+            if self._model_tools_enabled() and not self._harness_uses_model_tools(incumbent):
+                plan_base = plan_obj.get("base_measurement")
+                if (
+                    plan_base
+                    and base_measurement
+                    and plan_base == base_measurement
+                    and not any(
+                        self._harness_uses_model_tools(item.get("harness"))
+                        for item in cand_objs
+                        if isinstance(item, Mapping)
+                    )
+                ):
+                    return True
+            return False
+
+        plan_cand_harnesses: list[dict[str, Any]] = []
+        if plan and plan.get("measurement") != measurement and self._model_tools_enabled():
+            for item in plan.get("candidates") or ():
+                if isinstance(item, Mapping) and item.get("digest"):
+                    with contextlib.suppress(HarnessError):
+                        plan_cand_harnesses.append({"harness": resolve(item["digest"])})
+        same_plan_resume = bool(plan and _round_plan_matches_env(plan, plan_cand_harnesses))
         if same_plan_resume and not bool(plan.get("fast_track")) and plan.get("candidates") and not stall_reset_probe:
             reused_incumbent, inc_refresh_reps, inc_refresh_tasks = _plan_incumbent_strategy(True, is_fast=False)
             if (
@@ -3951,7 +4431,7 @@ class Evolution:
                             merged[meta_key] = prior_c[meta_key]
                 candidates.append(merged)
             fast_tracked = bool(plan.get("fast_track"))
-            if plan["measurement"] != measurement:
+            if not _round_plan_matches_env(plan, candidates):
                 # the data, code or runtime changed while the round was interrupted (an upgrade, a new DSH): its
                 # episodes so far measured something else. The same candidates under the same expert guidance are
                 # measured again, every slot, under a new plan; nothing of the old one is reused, and its episodes
@@ -3962,9 +4442,11 @@ class Evolution:
                     )
                 full_incumbent_reused = bool(reused_incumbent) and not inc_refresh_tasks
                 plan = {**{key: value for key, value in plan.items()
-                           if key not in ("id", "replaces", "reason", "incumbent_reused",
+                           if key not in ("id", "replaces", "reason", "base_measurement", "incumbent_reused",
                                           "incumbent_refresh_repeats", "incumbent_refresh_tasks")},
-                        "measurement": measurement, "replaces": plan["id"], "reason": "environment_changed",
+                        "measurement": measurement,
+                        **({"base_measurement": base_measurement} if base_measurement is not None else {}),
+                        "replaces": plan["id"], "reason": "environment_changed",
                         **({"incumbent_reused": True} if full_incumbent_reused else {}),
                         **({"incumbent_refresh_repeats": inc_refresh_reps}
                            if inc_refresh_reps is not None and not reused_incumbent else {}),
@@ -4055,7 +4537,9 @@ class Evolution:
             ):
                 probe_plan = {
                     "schema": "ecogym.round-plan/1", "generation": generation, "incumbent": incumbent.digest,
-                    "measurement": measurement, "expert_until": snapshot.until, "guidance": snapshot.guidance,
+                    "measurement": measurement,
+                    **({"base_measurement": base_measurement} if base_measurement is not None else {}),
+                    "expert_until": snapshot.until, "guidance": snapshot.guidance,
                     "candidates": plan_candidates, "fast_track": True,
                 }
                 probe_plan["id"] = digest({"run": run_id, **probe_plan})
@@ -4102,7 +4586,9 @@ class Evolution:
                     )
                 full_incumbent_reused = bool(reused_incumbent) and not inc_refresh_tasks
                 plan = {"schema": "ecogym.round-plan/1", "generation": generation, "incumbent": incumbent.digest,
-                        "measurement": measurement, "expert_until": snapshot.until, "guidance": snapshot.guidance,
+                        "measurement": measurement,
+                        **({"base_measurement": base_measurement} if base_measurement is not None else {}),
+                        "expert_until": snapshot.until, "guidance": snapshot.guidance,
                         "candidates": plan_candidates, "fast_track": fast_tracked,
                         **({"bootstrap_graduation": True} if is_graduation else {}),
                         **({"incumbent_repeats": gen0_reps}
@@ -4849,6 +5335,7 @@ class Evolution:
                         by_task.setdefault(entry["task"], []).append(score)
                         matched_entries.append(dict(entry))
 
+            base_meas = self._base_measurement()
             for round_ in reversed(view.get("rounds") or ()):
                 if not round_.get("finished"):
                     continue
@@ -4860,8 +5347,18 @@ class Evolution:
                 by_task: dict[str, list[float]] = {}
                 matched_entries: list[dict[str, Any]] = []
                 round_seen: set[str] = set()
-                plan_meas = (round_.get("plan") or {}).get("measurement")
-                if measurement is None or plan_meas is None or plan_meas == measurement:
+                plan_obj = round_.get("plan")
+                plan_meas = (plan_obj or {}).get("measurement") if isinstance(plan_obj, Mapping) else None
+                if (
+                    measurement is None
+                    or plan_meas is None
+                    or self._plan_measurement_matches(
+                        plan_obj,
+                        measurement=measurement,
+                        harness=incumbent,
+                        base_measurement=base_meas,
+                    )
+                ):
                     _collect(round_.get("episodes") or (), by_task, matched_entries, round_seen, incumbent_only=False)
                 if len(by_task) < len(self.tasks):
                     relay_eps = [
@@ -4871,7 +5368,12 @@ class Evolution:
                         and (
                             measurement is None
                             or st.get("measurement") is None
-                            or st.get("measurement") == measurement
+                            or self._plan_measurement_matches(
+                                st,
+                                measurement=measurement,
+                                harness=incumbent,
+                                base_measurement=base_meas,
+                            )
                         )
                         for ep in (st.get("episodes") or ())
                     ]
@@ -4952,6 +5454,7 @@ class Evolution:
         ]
         if not candidate_hist:
             return pool
+        base_meas = self._base_measurement()
         peer_pool = _group_usable_task_peers(
             [
                 *(e for e in current_entries if isinstance(e, Mapping) and e.get("role") == "incumbent"),
@@ -4959,7 +5462,12 @@ class Evolution:
                     e
                     for round_ in (view.get("rounds") or ())
                     if round_.get("finished")
-                    and (round_.get("plan") or {}).get("measurement") == measurement
+                    and self._plan_measurement_matches(
+                        round_.get("plan"),
+                        measurement=measurement,
+                        harness=incumbent,
+                        base_measurement=base_meas,
+                    )
                     for e in (round_.get("episodes") or ())
                     if isinstance(e, Mapping)
                     and e.get("harness") == incumbent.digest
@@ -4975,8 +5483,12 @@ class Evolution:
                 src_gen = int(round_.get("generation", -1))
                 if src_gen < 0 or src_gen >= generation or (generation - src_gen) > max_pool_age:
                     continue
-                plan_meas = (round_.get("plan") or {}).get("measurement")
-                if not plan_meas or plan_meas != measurement:
+                if not self._plan_measurement_matches(
+                    round_.get("plan"),
+                    measurement=measurement,
+                    harness=incumbent,
+                    base_measurement=base_meas,
+                ):
                     continue
                 for entry in round_.get("episodes") or ():
                     if not isinstance(entry, Mapping) or entry.get("role") != "incumbent":
@@ -5031,12 +5543,21 @@ class Evolution:
             return {}
         out: dict[str, list[float]] = {}
         seen_eps: set[str] = set()
+        base_meas = self._base_measurement()
         peer_pool = _group_usable_task_peers(
             [
                 e
                 for round_ in (view.get("rounds") or ())
                 if round_.get("finished")
-                and (measurement is None or (round_.get("plan") or {}).get("measurement") == measurement)
+                and (
+                    measurement is None
+                    or self._plan_measurement_matches(
+                        round_.get("plan"),
+                        measurement=measurement,
+                        harness=incumbent,
+                        base_measurement=base_meas,
+                    )
+                )
                 for e in (round_.get("episodes") or ())
                 if isinstance(e, Mapping)
                 and e.get("harness") == incumbent.digest
@@ -5051,8 +5572,12 @@ class Evolution:
                 src_gen = int(round_.get("generation", -1))
                 if src_gen < 0 or src_gen >= generation or (generation - src_gen) > max_pool_age:
                     continue
-                plan_meas = (round_.get("plan") or {}).get("measurement")
-                if measurement is not None and (not plan_meas or plan_meas != measurement):
+                if measurement is not None and not self._plan_measurement_matches(
+                    round_.get("plan"),
+                    measurement=measurement,
+                    harness=incumbent,
+                    base_measurement=base_meas,
+                ):
                     continue
                 for entry in round_.get("episodes") or ():
                     if not isinstance(entry, Mapping) or entry.get("role") != "incumbent":
@@ -5438,13 +5963,46 @@ class Evolution:
                     if force_template_only is not None
                     else self._auto_fast_track_force_template_only(generation, view)
                 )
+                effective_bf: tuple[dict[str, Any], ...] = tuple(
+                    dict(item) for item in (bootstrap_frontier or ()) if isinstance(item, Mapping)
+                )
+                if not effective_bf and not bootstrap_mode:
+                    raw_vbf = view.get("bootstrap_frontier") or ()
+                    effective_bf = tuple(
+                        dict(item)
+                        for item in raw_vbf[:BOOTSTRAP_FRONTIER_MAX_SAVED]
+                        if isinstance(item, Mapping) and item.get("digest")
+                    )
+                effective_extra_archived: dict[str, Harness] | None = (
+                    dict(extra_archived) if extra_archived else None
+                )
+                if effective_bf and not bootstrap_mode:
+                    arch_map = dict(effective_extra_archived or {})
+                    seen_arch_digests = {incumbent.digest, *(h.digest for h in arch_map.values())}
+                    for f_idx, f_item in enumerate(effective_bf):
+                        f_dig = str(f_item.get("digest") or "")
+                        if not f_dig or f_dig in seen_arch_digests:
+                            continue
+                        try:
+                            f_harness = resolve(f_dig)
+                        except HarnessError:
+                            continue
+                        if f_harness is None or not getattr(f_harness, "digest", None):
+                            continue
+                        f_label = str(f_item.get("label") or f"boot_f{f_idx + 1}")
+                        if f_label in arch_map:
+                            f_label = f"boot_{f_label}"
+                        if f_label not in arch_map:
+                            arch_map[f_label] = f_harness
+                            seen_arch_digests.add(f_harness.digest)
+                    effective_extra_archived = arch_map or None
                 ev_extra.update(
                     _filter_optional_kwargs(
                         run_evolver,
                         {
                             "agent_local_baseline": agent_local_baseline or None,
                             "bootstrap_mode": bool(bootstrap_mode),
-                            "bootstrap_frontier": tuple(bootstrap_frontier),
+                            "bootstrap_frontier": effective_bf,
                             "force_template_only": eff_force_template_only,
                             "bootstrap_probe_floor": bootstrap_probe_floor,
                         },
@@ -5464,7 +6022,7 @@ class Evolution:
                     workers=workers if workers is not None else config.concurrency,
                     method_research=config.method_research,
                     method_registry=self.method_registry, local_selection=config.local_selection,
-                    starting=starting, starting_label=starting_label, extra_archived=extra_archived,
+                    starting=starting, starting_label=starting_label, extra_archived=effective_extra_archived,
                     extra_known=extra_known, relay_note=relay_note, allow_discovery=allow_discovery,
                     stage_tag=stage_tag, inherited_discovery=inherited_discovery,
                     fast_track_note=ft_note,
@@ -5535,10 +6093,12 @@ class Evolution:
                 )
             )
             stepped_effort = _step_down_reasoning_effort(active_settings.reasoning_effort)
+            gate_deadlocked = stalled <= 0.0 and _has_deterministic_gate_rejections(outcome, min_failures=2)
             timed_out_empty = (
                 session.get("status") == "timeout"
                 and no_proposed
                 and not reruns
+                and not gate_deadlocked
                 and (stepped_effort != active_settings.reasoning_effort or stalled > 0.20 * budget)
             )
             if (
@@ -6459,9 +7019,11 @@ class Evolution:
             if (stage_found and not stage_fast_planned and incumbent_baseline is not None)
             else []
         )
+        base_meas = self._base_measurement()
         self._log(run_id, "relay_stage_planned", {
             "generation": generation, "stage": stage, "total_stages": total_stages,
             "plan_id": stage_plan_id, "measurement": measurement,
+            **({"base_measurement": base_meas} if base_meas is not None else {}),
             "tasks": [task.id for task in stage_tasks],
             "incumbent_tasks": incumbent_tasks,
             "starting": {"digest": starting.digest, "label": starting_label},
@@ -6585,10 +7147,16 @@ class Evolution:
         difficulty = self._task_difficulty(view, incumbent, baseline)
         balance_scores = self._gen0_balance_scores(view, baseline, prior_inc_scores)
         current_round = (self.view(run_id).get("rounds") or [{}])[-1]
+        base_meas = self._base_measurement()
         saved_stages = {
             int(item["stage"]): item
             for item in current_round.get("relay_stages") or ()
-            if item.get("measurement") == measurement
+            if self._plan_measurement_matches(
+                item,
+                measurement=measurement,
+                harness=incumbent,
+                base_measurement=base_meas,
+            )
         }
         starting, starting_label = incumbent, "incumbent"
         stage_elites: list[dict[str, Any]] = [dict(item) for item in state.frontier[: config.beam_width]]
@@ -7864,10 +8432,11 @@ def _auto_fast_track_status(
     min_delta: float = AUTO_FAST_TRACK_DEFAULT_MIN_DELTA,
     task_cap: float | None = None,
 ) -> tuple[bool, str]:
-    """VOI-based auto-fast-track gate: effective paired UCB ``min(ucb, ucb_pos)`` over recent
-    ``episode_over_template`` gains (``eff_ucb < gates.min_delta`` + ``keep >= 60%``), plus high-retention
-    capped-upside unlock (``keep >= 85%`` + ``mean_over < 0.5 * min_delta`` + ``max_over < task_cap``),
-    small-sample fallback when paired attribution is unavailable, and runtime-guarded stall reset."""
+    """VOI-based auto-fast-track gate: effective paired UCB ``min(ucb, ucb_pos) < gates.min_delta`` or
+    non-positive ``mean_over <= 0.0`` over a strong template (``mean_tpl >= 0.15``) triggers fast-track
+    without requiring ``keep >= 60%``; preserves high-retention capped-upside unlock
+    (``keep >= 85%`` + ``mean_over < 0.5 * min_delta`` + ``max_over < task_cap``), small-sample fallback
+    when paired attribution is unavailable, and runtime-guarded stall reset."""
 
     stalled = _trailing_unadopted_fast_track_rounds(view) >= FAST_TRACK_STALL_RESET
     runtime_guard = ""
@@ -7899,23 +8468,33 @@ def _auto_fast_track_status(
             else keep
         )
         eff_ucb = min(float(voi["ucb"]), float(voi.get("ucb_pos", voi["ucb"])))
-        max_over = float(voi.get("max_over", voi["mean_over"]))
-        if eff_keep >= AUTO_FAST_TRACK_MIN_KEEP and eff_ucb < float(min_delta):
+        mean_tpl = float(voi["mean_tpl"])
+        mean_over = float(voi["mean_over"])
+        max_over = float(voi.get("max_over", mean_over))
+        if eff_ucb < float(min_delta):
             return (
                 True,
-                f"上一代 {eff_keep:.0%} 的回合按起始模板评分，且在任模板固定分 {voi['mean_tpl']:+.4f}、"
-                f"智能体相对模板净增 {voi['mean_over']:+.4f}"
+                f"上一代 {eff_keep:.0%} 的回合按起始模板评分，且在任模板固定分 {mean_tpl:+.4f}、"
+                f"智能体相对模板净增 {mean_over:+.4f}"
                 f"（配对 95% UCB={eff_ucb:+.4f} < min_delta {float(min_delta):+.4f}），"
+                f"内循环已饱和{runtime_guard}",
+            )
+        if mean_over <= 0.0 and mean_tpl >= AUTO_FAST_TRACK_NONPOSITIVE_TPL_FLOOR:
+            return (
+                True,
+                f"上一代 {eff_keep:.0%} 的回合按起始模板评分，且在任模板固定分 {mean_tpl:+.4f}"
+                f"（≥ {AUTO_FAST_TRACK_NONPOSITIVE_TPL_FLOOR:.2f}）上智能体相对模板净增非正"
+                f"（{mean_over:+.4f} ≤ 0，配对 95% UCB={eff_ucb:+.4f}），"
                 f"内循环已饱和{runtime_guard}",
             )
         if (
             eff_keep >= AUTO_FAST_TRACK_FALLBACK_KEEP
-            and float(voi["mean_over"]) < 0.5 * float(min_delta)
+            and mean_over < 0.5 * float(min_delta)
             and max_over < eff_task_cap
         ):
             return (
                 True,
-                f"上一代 {eff_keep:.0%} 的回合按起始模板评分，且智能体相对模板净增 {voi['mean_over']:+.4f}"
+                f"上一代 {eff_keep:.0%} 的回合按起始模板评分，且智能体相对模板净增 {mean_over:+.4f}"
                 f"（最大单任务净增 {max_over:+.4f} < 上限 {eff_task_cap:+.4f}），"
                 f"高留存内循环已饱和{runtime_guard}",
             )
